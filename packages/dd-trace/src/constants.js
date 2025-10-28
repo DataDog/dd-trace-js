@@ -33,6 +33,7 @@ module.exports = {
   ERROR_TYPE: 'error.type',
   ERROR_MESSAGE: 'error.message',
   ERROR_STACK: 'error.stack',
+  ERROR_FULL_SERIALIZED: 'error.full_serialized',
   IGNORE_OTEL_ERROR: Symbol('ignore.otel.error'),
   // Marks an `Http2Server` that another instrumentation (currently @grpc/grpc-js)
   // owns and traces through its own span lifecycle over the raw HTTP/2 stream

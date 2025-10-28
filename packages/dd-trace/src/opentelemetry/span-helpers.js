@@ -4,13 +4,13 @@ const { performance } = require('node:perf_hooks')
 
 const { timeInputToHrTime } = require('../../../../vendor/dist/@opentelemetry/core')
 
-const { ERROR_MESSAGE, ERROR_STACK, ERROR_TYPE, IGNORE_OTEL_ERROR } = require('../constants')
+const { ERROR_MESSAGE, IGNORE_OTEL_ERROR } = require('../constants')
 const DatadogSpanContext = require('../opentracing/span_context')
 const TraceState = require('../opentracing/propagation/tracestate')
 const { DD_MAJOR } = require('../../../../version')
 
 const id = require('../id')
-const { getErrorType } = require('../util')
+const { addErrorTagsToSpan } = require('../util')
 
 const { timeOrigin } = performance
 
@@ -236,12 +236,8 @@ function recordException (ddSpan, exception, timeInput, otelTraceSemanticsEnable
   if (!isWritable(ddSpan)) return
 
   if (!otelTraceSemanticsEnabled) {
-    ddSpan.addTags({
-      [ERROR_TYPE]: getErrorType(exception),
-      [ERROR_MESSAGE]: exception.message,
-      [ERROR_STACK]: exception.stack,
-      [IGNORE_OTEL_ERROR]: ddSpan.context().getTag(IGNORE_OTEL_ERROR) ?? true,
-    })
+    addErrorTagsToSpan(ddSpan, exception)
+    ddSpan.setTag(IGNORE_OTEL_ERROR, ddSpan.context().getTag(IGNORE_OTEL_ERROR) ?? true)
   }
 
   const attributes = {}

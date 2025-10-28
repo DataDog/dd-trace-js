@@ -16,9 +16,9 @@ const {
 const { getClientStatusValidator } = require('../../dd-trace/src/plugins/util/status-validator')
 const { buildClientHttpUrl, getQsObfuscator } = require('../../dd-trace/src/plugins/util/url')
 const { clientResourceName } = require('../../dd-trace/src/plugins/util/path-quantization')
-const { getErrorType, stripQueryAndFragment } = require('../../dd-trace/src/util')
+const { addErrorTagsToSpan, stripQueryAndFragment } = require('../../dd-trace/src/util')
 const { isAwsSdkRequest, setHttpClientCheckpoint } = require('../../dd-trace/src/datastreams')
-const { CLIENT_PORT_KEY, COMPONENT, ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = require('../../dd-trace/src/constants')
+const { CLIENT_PORT_KEY, COMPONENT } = require('../../dd-trace/src/constants')
 
 const HTTP_STATUS_CODE = tags.HTTP_STATUS_CODE
 const HTTP_REQUEST_HEADERS = tags.HTTP_REQUEST_HEADERS
@@ -160,11 +160,7 @@ class HttpClientPlugin extends ClientPlugin {
   error ({ span, error }) {
     if (!span) return
     if (error) {
-      span.addTags({
-        [ERROR_TYPE]: getErrorType(error),
-        [ERROR_MESSAGE]: error.message || error.code,
-        [ERROR_STACK]: error.stack,
-      })
+      addErrorTagsToSpan(span, error)
     }
   }
 

@@ -1,7 +1,9 @@
 'use strict'
 
 const path = require('path')
-const { types: { isTypedArray } } = require('node:util')
+const { inspect, types: { isTypedArray } } = require('node:util')
+
+const { ERROR_STACK, ERROR_MESSAGE, ERROR_TYPE, ERROR_FULL_SERIALIZED } = require('./constants')
 
 /**
  * @typedef {Int8Array | Uint8Array | Uint8ClampedArray | Int16Array | Uint16Array | Int32Array | Uint32Array |
@@ -196,6 +198,23 @@ function normalizePluginEnvName (envPluginName, makeLowercase = false) {
   return makeLowercase ? envPluginName.toLowerCase() : envPluginName
 }
 
+function addErrorProperties (object, error) {
+  object[ERROR_MESSAGE] = error.message || (error.code ?? '')
+  object[ERROR_TYPE] = getErrorType(error) ?? ''
+  object[ERROR_STACK] = error.stack ?? ''
+  object[ERROR_FULL_SERIALIZED] = inspect(error, { colors: true })
+  return object
+}
+
+function addErrorTagsToSpan (span, error) {
+  if (isError(error)) {
+    // TODO: Do not create a new object here, just add the properties to the span
+    span.addTags(addErrorProperties({}, error))
+  } else {
+    span.addTag(ERROR_FULL_SERIALIZED, inspect(error, { colors: true }))
+  }
+}
+
 /**
  * Formats a sampling rate as a string with up to 6 decimal digits and no trailing zeros.
  *
@@ -260,6 +279,8 @@ function decodeFileUrl (url) {
 }
 
 module.exports = {
+  addErrorProperties,
+  addErrorTagsToSpan,
   isEmpty,
   isTrue,
   isFalse,

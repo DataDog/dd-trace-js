@@ -1,5 +1,7 @@
 'use strict'
 
+const { inspect } = require('node:util')
+
 const tags = require('../../../ext/tags')
 const constants = require('./constants')
 const {
@@ -9,7 +11,7 @@ const {
   MAX_METRIC_KEY_LENGTH,
 } = require('./encode/tags-processors')
 const id = require('./id')
-const { getErrorType, isError } = require('./util')
+const { addErrorProperties, isError } = require('./util')
 const { registerExtraService } = require('./service-naming/extra-services')
 const { TRACING_FIELD_NAME } = require('./process-tags')
 
@@ -29,6 +31,7 @@ const PROCESS_ID = constants.PROCESS_ID
 const ERROR_MESSAGE = constants.ERROR_MESSAGE
 const ERROR_STACK = constants.ERROR_STACK
 const ERROR_TYPE = constants.ERROR_TYPE
+const ERROR_FULL_SERIALIZED = constants.ERROR_FULL_SERIALIZED
 const { IGNORE_OTEL_ERROR } = constants
 
 /**
@@ -361,22 +364,21 @@ function extractError (formattedSpan, error) {
 
   formattedSpan.error = 1
 
+  const meta = formattedSpan.meta
   if (isError(error)) {
-    // AggregateError only has a code and no message.
-    // TODO(BridgeAR)[31.03.2025]: An AggregateError can have a message. Should
-    // the code just generally be added, if available?
-    const meta = formattedSpan.meta
-    const message = error.message || error.code
-    if (message != null) writeErrorMeta(meta, ERROR_MESSAGE, message)
-    const type = getErrorType(error)
-    if (type != null) writeErrorMeta(meta, ERROR_TYPE, type)
-    if (error.stack != null) writeErrorMeta(meta, ERROR_STACK, error.stack)
+    const errorTags = {}
+    addErrorProperties(errorTags, error)
+    for (const [key, value] of Object.entries(errorTags)) {
+      writeErrorMeta(meta, key, value)
+    }
+  } else {
+    writeErrorMeta(meta, ERROR_FULL_SERIALIZED, inspect(error))
   }
 }
 
 /**
  * Coerces `value` to string and truncates at `MAX_META_VALUE_LENGTH` before
- * writing it to one of the three error meta fields.
+ * writing it to one of the error meta fields.
  *
  * @param {Record<string, string>} meta
  * @param {string} key

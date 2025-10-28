@@ -11,8 +11,9 @@ const {
   ERROR_MESSAGE,
   ERROR_TYPE,
   ERROR_STACK,
+  ERROR_FULL_SERIALIZED,
 } = require('../constants')
-const { getErrorType } = require('../util')
+const { addErrorProperties, getErrorType } = require('../util')
 const {
   SPAN_KIND,
   MODEL_NAME,
@@ -306,11 +307,16 @@ class LLMObsSpanProcessor {
       outputType = 'value'
     }
 
-    const error = spanTags.error || spanTags[ERROR_TYPE]
-    if (error) {
-      meta[ERROR_MESSAGE] = spanTags[ERROR_MESSAGE] || error.message || error.code
-      meta[ERROR_TYPE] = spanTags[ERROR_TYPE] || getErrorType(error)
-      meta[ERROR_STACK] = spanTags[ERROR_STACK] || error.stack
+    let error = false
+    if (spanTags[ERROR_TYPE]) {
+      error = true
+      meta[ERROR_MESSAGE] = spanTags[ERROR_MESSAGE]
+      meta[ERROR_TYPE] = spanTags[ERROR_TYPE]
+      meta[ERROR_STACK] = spanTags[ERROR_STACK]
+      meta[ERROR_FULL_SERIALIZED] = spanTags[ERROR_FULL_SERIALIZED]
+    } else if (spanTags.error) {
+      error = true
+      addErrorProperties(meta, spanTags.error)
     }
 
     const metrics = mlObsTags[METRICS] || {}
