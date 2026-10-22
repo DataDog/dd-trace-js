@@ -57,30 +57,33 @@ for (const external of Object.keys(externals)) {
 run()
 
 async function run () {
+  const filter = process.env.PLUGINS?.split('|')
+  const moduleNames = getInstrumentationNames().filter(name => !filter || filter.includes(name))
+  const packages = collectPackages(moduleNames)
+
+  // Resolving every declared range throws for a hooked package without a pinned latest version, so lint can catch
+  // the missing pin before CI reaches the install step.
+  if (process.argv.includes('--check')) {
+    for (const { name, range } of packages) {
+      getCappedRange(name, range)
+    }
+    return
+  }
+
   // Bun reuses ABI-specific native builds after Node changes. Force their postinstalls before reusing this tree.
   const nodeAbiFile = join(__dirname, '..', 'versions', '.node-abi')
   const recordedAbi = existsSync(nodeAbiFile) ? readFileSync(nodeAbiFile, 'utf8').trim() : undefined
   const force = recordedAbi !== undefined && recordedAbi !== process.versions.modules
-  await assertPrerequisites()
+
+  applyExternalConfiguration(moduleNames, packages)
+  await mapWithConcurrency(packages, FS_CONCURRENCY, assertPackage)
+  await assertWorkspaces()
   install(force)
   const changed = await assertPeerDependencies(join(__dirname, '..', 'versions'))
   // The peer-dependency install only does something when patching actually changed a manifest. Targeted
   // installs for plugins without external peer dependencies (the common CI matrix case) skip it entirely.
   if (changed) install(force)
   writeFileSync(nodeAbiFile, process.versions.modules)
-}
-
-async function assertPrerequisites () {
-  const filter = process.env.PLUGINS?.split('|')
-
-  const moduleNames = getInstrumentationNames().filter(name => !filter || filter.includes(name))
-
-  const packages = collectPackages(moduleNames)
-
-  applyExternalConfiguration(moduleNames, packages)
-  await mapWithConcurrency(packages, FS_CONCURRENCY, assertPackage)
-
-  await assertWorkspaces()
 }
 
 /**
