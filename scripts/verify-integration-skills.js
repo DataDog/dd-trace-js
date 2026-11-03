@@ -2,6 +2,7 @@
 
 'use strict'
 
+const { spawnSync } = require('node:child_process')
 const {
   existsSync,
   lstatSync,
@@ -124,6 +125,7 @@ const failures = []
 /** @typedef {import('estree').Node & { range: [number, number] }} RangedNode */
 
 /** @typedef {{ request: string, node: import('estree').CallExpression }} StaticRequire */
+/** @typedef {{ source: string, activationModules: string[] | undefined }} RewriterRegistration */
 
 /**
  * @typedef {object} IntegrationRegistrations
@@ -225,6 +227,9 @@ let pluginRegistrations
 
 /** @type {Map<string, import('eslint').SourceCode | undefined>} */
 const sourceCodes = new Map()
+
+/** @type {Map<string, string | undefined>} */
+const sourcePaths = new Map()
 
 /**
  * @param {string} filename
@@ -540,6 +545,36 @@ function findPropertyName (property) {
 }
 
 /**
+ * @param {import('estree').Node | undefined} object
+ * @param {string} name
+ */
+function findObjectPropertyValue (object, name) {
+  if (object?.type === 'ObjectExpression') {
+    return object.properties.find(property => property.type === 'Property' && findPropertyName(property) === name)
+      ?.value
+  }
+}
+
+/**
+ * @param {import('estree').Node | undefined} entry
+ */
+function findStaticActivationModules (entry) {
+  const activate = findObjectPropertyValue(entry, 'activate')
+  const modules = findObjectPropertyValue(activate, 'modules')
+  if (modules?.type !== 'ArrayExpression' || modules.elements.length === 0) return
+
+  const names = []
+  for (const element of modules.elements) {
+    if (!element || element.type === 'SpreadElement') return
+
+    const name = findStaticString(element)
+    if (name === undefined) return
+    names.push(name)
+  }
+  return names
+}
+
+/**
  * @param {import('estree').Node} node
  * @returns {{ name: string, value: string } | undefined}
  */
@@ -637,6 +672,7 @@ function resolveLocalSource (filename, request) {
 
   const target = path.posix.normalize(path.posix.join(path.posix.dirname(filename), request))
   if (target === '..' || target.startsWith('../')) return
+  if (sourcePaths.has(target)) return sourcePaths.get(target)
 
   const candidates = [target]
   if (!path.posix.extname(target)) {
@@ -644,7 +680,9 @@ function resolveLocalSource (filename, request) {
     for (const suffix of SOURCE_SUFFIXES) candidates.push(path.posix.join(target, `index${suffix}`))
   }
 
-  return candidates.find(isFile)
+  const source = candidates.find(isFile)
+  sourcePaths.set(target, source)
+  return source
 }
 
 /**
@@ -664,8 +702,7 @@ function findHookRegistrations () {
 
     const packageName = findPropertyName(property)
     const loader = property.value.type === 'ObjectExpression'
-      ? property.value.properties.find(property => property.type === 'Property' &&
-        findPropertyName(property) === 'fn')?.value
+      ? findObjectPropertyValue(property.value, 'fn')
       : property.value
     if (!packageName || (loader?.type !== 'ArrowFunctionExpression' && loader?.type !== 'FunctionExpression')) continue
 
@@ -765,7 +802,7 @@ function findIntegrationRegistrations (integration) {
 
 /**
  * @param {string} integration
- * @returns {string[]}
+ * @returns {RewriterRegistration[]}
  */
 function findRewriterRegistrations (integration) {
   const filename = 'packages/datadog-instrumentations/src/helpers/rewriter/instrumentation-registry.js'
@@ -777,8 +814,12 @@ function findRewriterRegistrations (integration) {
   for (const { request, node } of findStaticRequires(sourceCode)) {
     if (resolveLocalSource(filename, request) !== target) continue
 
+    const [entry, property] = sourceCode.getAncestors(node).slice(-2)
+    const activationModules = property?.type === 'Property' && findPropertyName(property) === 'instrumentations'
+      ? findStaticActivationModules(entry)
+      : undefined
     const location = /** @type {import('estree').SourceLocation} */ (node.loc)
-    registrations.push(`${filename}:${location.start.line}`)
+    registrations.push({ source: `${filename}:${location.start.line}`, activationModules })
   }
   return registrations
 }
@@ -805,7 +846,12 @@ function findRewriterPackages (integration) {
   const names = new Set()
   const rewriter = resolveLocalSource(`${INSTRUMENTATION_DIRECTORY}/helpers/rewriter/instrumentations/index.js`,
     `./${integration}`)
-  const sourceCode = rewriter && findRewriterRegistrations(integration).length > 0 && parseJavaScript(rewriter)
+  if (!rewriter) return names
+
+  const registrations = findRewriterRegistrations(integration)
+  if (registrations.length === 0) return names
+
+  const sourceCode = parseJavaScript(rewriter)
   if (sourceCode) {
     for (const step of sourceCode.traverse()) {
       if (step.type !== 'visit' || step.phase !== 1) continue
@@ -826,6 +872,13 @@ function findRewriterPackages (integration) {
         const name = findStaticString(property.value)
         if (name !== undefined) names.add(name)
       }
+    }
+  }
+
+  if (registrations.every(({ activationModules }) => activationModules !== undefined)) {
+    const activeNames = new Set(registrations.flatMap(({ activationModules }) => activationModules))
+    for (const name of names) {
+      if (!activeNames.has(name)) names.delete(name)
     }
   }
   return names
@@ -881,7 +934,9 @@ function findContractSources (sources, pluginDirectories) {
         !dependency.slice(PLUGIN_BASE_DIRECTORY.length).includes('/')
       const isCrossPlugin = dependency.startsWith('packages/datadog-plugin-') &&
         !pluginDirectories.some(directory => dependency.startsWith(`${directory}/`))
-      if (!isBase && !isCrossPlugin) continue
+      const isInstrumentation = dependency.startsWith(`${INSTRUMENTATION_DIRECTORY}/`) &&
+        !dependency.startsWith(`${INSTRUMENTATION_DIRECTORY}/helpers/`)
+      if (!isBase && !isCrossPlugin && !isInstrumentation) continue
 
       visited.add(dependency)
       contracts.add(dependency)
@@ -1288,7 +1343,10 @@ function inspectIntegration (integration, packageName, mode, traits) {
     ...TEST_SUFFIXES.map(suffix => existingPath(`packages/datadog-instrumentations/test/${integration}${suffix}`)),
     ...listRelativeFiles(`packages/datadog-instrumentations/test/${integration}`, TEST_SUFFIXES),
   ])
-  const { sources: contractSources } = findContractSources(plugins, packageRegistrations.pluginDirectories)
+  const { sources: contractSources } = findContractSources(
+    compactPaths([instrumentation, rewriter, ...plugins]),
+    packageRegistrations.pluginDirectories
+  )
   const { publicIds } = packageRegistrations
   const ledger = findRegistrationLedger(publicIds)
   const channelSources = compactPaths([
@@ -1315,7 +1373,7 @@ function inspectIntegration (integration, packageName, mode, traits) {
       channelAnchors: findChannelAnchors(channelSources),
     },
     registrations: {
-      rewriter: findRewriterRegistrations(integration),
+      rewriter: findRewriterRegistrations(integration).map(({ source }) => source),
       ...ledger,
       schemas: findSchemaRegistrations([...plugins, ...contractSources], publicIds),
     },
@@ -1423,15 +1481,32 @@ function renderInspection (packet) {
  */
 function verifySymlink (link, target) {
   const absoluteLink = path.join(root, link)
+  const missingLink = `missing discovery link ${link}`
   const linkExists = existsSync(absoluteLink)
-  check(linkExists, `missing discovery link ${link}`)
+  check(linkExists, missingLink)
   if (!linkExists) return
 
-  const isSymbolicLink = lstatSync(absoluteLink).isSymbolicLink()
-  check(isSymbolicLink, `${link}: must be a symbolic link`)
-  if (!isSymbolicLink) return
+  const entry = lstatSync(absoluteLink)
+  const wrongTarget = `${link}: must point to ${target}`
+  if (entry.isSymbolicLink()) {
+    check(path.normalize(readlinkSync(absoluteLink)) === path.normalize(target), wrongTarget)
+    return
+  }
 
-  check(path.normalize(readlinkSync(absoluteLink)) === path.normalize(target), `${link}: must point to ${target}`)
+  // Git checks out a symlink as a text file when core.symlinks is false.
+  if (entry.isFile()) {
+    const { status, stdout } = spawnSync('git', ['ls-files', '--stage', '--', link], { cwd: root, encoding: 'utf8' })
+    if (status === 0 && /^120000 [\da-f]+ 0\t/.test(stdout)) {
+      if (read(link) === target) {
+        check(existsSync(path.resolve(path.dirname(absoluteLink), target)), missingLink)
+      } else {
+        failures.push(wrongTarget)
+      }
+      return
+    }
+  }
+
+  failures.push(`${link}: must be a symbolic link`)
 }
 
 function verifySourceContracts () {

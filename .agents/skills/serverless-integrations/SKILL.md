@@ -21,8 +21,8 @@ anchors; registry package names are authoritative.
 
 - Plugin-backed runtime: runtime registration/execution → trace-agnostic instrumentation → tracing channel → plugin
   → invocation span.
-- AWS Lambda bootstrap: handler resolution, runtime patching, timeout signaling, and crash flushing under
-  `packages/dd-trace/src/lambda/`. This path does not currently create the invocation span.
+- Automatic Lambda hooks resolve and monitor the handler. The legacy `datadog-lambda-js` shim owns the invocation span.
+- Explicit Lambda wrapping through `facade.wrap` sends the invocation to the AWS Lambda plugin, which owns the span.
 
 Do not copy the Lambda bootstrap into an npm-package integration or add an invocation span there without first
 tracing the active-span owner through the extension and runtime path.
@@ -50,18 +50,16 @@ shape from adjacent entries rather than copying a stored scaffold.
 
 ## Lambda bootstrap invariants
 
-Read `packages/dd-trace/src/lambda/index.js`, `packages/dd-trace/src/lambda/runtime/patch.js`,
-`packages/dd-trace/src/lambda/handler.js`, and their tests as one path. Preserve the disabled-instrumentation gate
-and handler loading on hook failures. Use fake timers for timeout deadlines and pin the last safe point plus the
-first timeout point.
+Follow the automatic or facade entry point in the testing guide. Preserve the disabled-instrumentation gate and
+handler loading on hook failures. Use fake timers to test the last safe point and the first timeout point.
 
 Verify writer/flush behavior against lifecycle the local runtime can reproduce. Use deployed verification only for
 provider-owned behavior such as freeze timing or injected metadata.
 
 ## Proof
 
-Read [Testing serverless integrations](references/testing-guide.md). Exercise the provider runtime or emulator, not
-a direct call to an exported helper. Cover supported success/error/completion paths, disabled instrumentation,
+Read [Testing serverless integrations](references/testing-guide.md). Exercise the runtime, emulator, or Lambda
+handler entry point. Cover supported success/error/completion paths, disabled instrumentation,
 parenting, carriers/links, HTTP behavior where applicable, duplicate wrapping, and exactly-once finish.
 
 For a review, return ownership and lifecycle findings only. For a design, return the owner, boundary, real test
