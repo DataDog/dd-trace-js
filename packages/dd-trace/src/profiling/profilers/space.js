@@ -113,6 +113,10 @@ class NativeSpaceProfiler {
 
   getInfo () {}
 
+  refreshExportConfiguration () {
+    this.#identityRefreshListener?.()
+  }
+
   stop () {
     if (!this.#started) return
 
