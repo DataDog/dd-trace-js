@@ -61,7 +61,7 @@ class DatadogTracer extends Tracer {
     const { env, sampler } = config
     this._prioritySampler.configure(env, sampler, config)
     this.#configureDataStreams(config.dsmEnabled)
-    if (this.#url !== config.url) {
+    if (config.url !== undefined && this.#url !== config.url) {
       const exporter = /** @type {typeof this._exporter & ConfigurableExporter} */ (this._exporter)
       if (exporter.configure) {
         exporter.configure(config)
