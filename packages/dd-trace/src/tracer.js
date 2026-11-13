@@ -25,7 +25,7 @@ const RESOURCE_NAME = tags.RESOURCE_NAME
 const SERVICE_NAME = tags.SERVICE_NAME
 const MEASURED = tags.MEASURED
 
-/** @typedef {Partial<Pick<import('./exporters/agent'), 'configure' | 'setUrl'>>} ConfigurableExporter */
+/** @typedef {Partial<Pick<import('./exporters/agent'), 'configure'>>} ConfigurableExporter */
 
 class DatadogTracer extends Tracer {
   // Last applied DSM state; lets configure() skip loading the lazy processor when nothing changed.
@@ -63,11 +63,7 @@ class DatadogTracer extends Tracer {
     this.#configureDataStreams(config.dsmEnabled)
     if (config.url !== undefined && this.#url !== config.url) {
       const exporter = /** @type {typeof this._exporter & ConfigurableExporter} */ (this._exporter)
-      if (exporter.configure) {
-        exporter.configure(config)
-      } else if (config.hasRuntimeUrlOverride()) {
-        exporter.setUrl?.(config.url)
-      }
+      exporter.configure?.(config)
       this.#url = config.url
     }
   }
