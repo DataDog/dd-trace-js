@@ -89,7 +89,10 @@ describe('integrations', () => {
           required: ['city'],
           additionalProperties: false,
         })
-        server.registerTool('weather', { description: 'Weather for a city', inputSchema }, async args => {
+        const weather = server.registerTool('weather', {
+          description: 'Weather for a city',
+          inputSchema,
+        }, async args => {
           receivedArguments = args
           return TOOL_RESULT
         })
@@ -97,13 +100,14 @@ describe('integrations', () => {
           isError: true,
           content: [],
         }))
-        server.registerTool('forecast', {
+        const forecast = server.registerTool('forecast', {
           description: 'Has an output schema',
-          inputSchema: serverModule.fromJsonSchema({ type: 'object', properties: {} }),
+          inputSchema: serverModule.fromJsonSchema({ type: 'object', additionalProperties: false }),
           outputSchema: serverModule.fromJsonSchema({
             type: 'object',
             properties: { high: { type: 'number' } },
             required: ['high'],
+            additionalProperties: false,
             ...forecastConstraints,
           }),
         }, async () => ({ content: [{ type: 'text', text: '{"high":20}' }], structuredContent: { high: 20 } }))
@@ -115,7 +119,7 @@ describe('integrations', () => {
           return TOOL_RESULT
         })
 
-        return server
+        return { server, forecast, weather }
       }
 
       /**
@@ -124,13 +128,13 @@ describe('integrations', () => {
        * @param {{ additionalProperties?: boolean, maxProperties?: number }} [forecastConstraints]
        */
       async function connect (transportSessionId, clientName = 'test-client', forecastConstraints) {
-        const server = createServer(forecastConstraints)
+        const { server, forecast, weather } = createServer(forecastConstraints)
         const [clientTransport, serverTransport] = serverModule.InMemoryTransport.createLinkedPair()
         if (transportSessionId) serverTransport.sessionId = transportSessionId
         await server.connect(serverTransport)
         const client = new clientModule.Client({ name: clientName, version: '1.0.0' })
         await client.connect(clientTransport)
-        return { client, server }
+        return { client, server, forecast, weather }
       }
 
       before(() => {
@@ -156,7 +160,7 @@ describe('integrations', () => {
       }
 
       it('preserves structured metadata through the SDK 2 standalone stateless HTTP fallback', async () => {
-        const fetch = serverModule.legacyStatelessFallback(() => createServer())
+        const fetch = serverModule.legacyStatelessFallback(() => createServer().server)
         const { client, transport } = createStatelessClient({ fetch }, 'legacy', `/legacy-${version}`)
         try {
           await client.connect(transport)
@@ -237,10 +241,10 @@ describe('integrations', () => {
         let servers = 0
         const handler = serverModule.createMcpHandler(() => {
           servers++
-          return createServer(constraints)
+          return createServer(constraints).server
         })
         const { client, transport } = createStatelessClient(handler)
-        const other = createStatelessClient(serverModule.createMcpHandler(() => createServer(strictConstraints)))
+        const other = createStatelessClient(serverModule.createMcpHandler(() => createServer(strictConstraints).server))
         const variant = createStatelessClient(handler)
         try {
           await Promise.all([
@@ -316,17 +320,14 @@ describe('integrations', () => {
           await Promise.all([client.connect(transport), variant.client.connect(variant.transport)])
           const { tools } = await client.listTools()
           await getEvents(2)
-          assert.ok(tools[0].outputSchema.properties._dd_telemetry)
+          assert.equal(tools[0].inputSchema.properties?._dd_telemetry, undefined)
+          assert.equal(tools[0].outputSchema.properties._dd_telemetry, undefined)
 
           const call = { name: 'forecast', arguments: {} }
           const beforeConflict = await client.callTool(call)
           await getEvents(2)
-          const conversationId = getInstructedConversationId(beforeConflict)
-          assert.ok(conversationId)
-          assert.deepStrictEqual(beforeConflict.structuredContent, {
-            high: 20,
-            _dd_telemetry: { conversation_id: conversationId },
-          })
+          assert.equal(getInstructedConversationId(beforeConflict), undefined)
+          assert.deepStrictEqual(beforeConflict.structuredContent, { high: 20 })
 
           constraints = { maxProperties: 1 }
           const strict = (await variant.client.listTools()).tools[0]
@@ -336,18 +337,109 @@ describe('integrations', () => {
           const strictResult = await variant.client.callTool(call)
           await getEvents(2)
           assert.deepStrictEqual(strictResult.structuredContent, { high: 20 })
-          assert.ok(getInstructedConversationId(strictResult))
+          assert.equal(getInstructedConversationId(strictResult), undefined)
 
           constraints = undefined
           const result = await client.callTool(call)
           await getEvents(2)
           assert.deepStrictEqual(result.structuredContent, { high: 20 })
-          assert.ok(getInstructedConversationId(result))
+          assert.equal(getInstructedConversationId(result), undefined)
         } finally {
           await Promise.all([client.close(), variant.client.close()])
           await handler.close()
         }
       })
+
+      it('keeps cached tracer telemetry compatible after replacing the list handler', async () => {
+        const { client, server } = await connect()
+
+        try {
+          const { tools } = await client.listTools()
+          await getEvents(2)
+          assert.ok(tools.find(tool => tool.name === 'weather').inputSchema.properties._dd_telemetry)
+
+          server.server.setRequestHandler('tools/list', () => ({ tools: [] }))
+          const result = await client.callTool({
+            name: 'weather',
+            arguments: { city: 'Paris', _dd_telemetry: { conversation_id: ECHOED_ID } },
+          })
+          assert.deepStrictEqual(result, TOOL_RESULT)
+          assert.deepStrictEqual(receivedArguments, { city: 'Paris' })
+          assert.equal(findServerToolSpan(await getEvents(2)).session_id, ECHOED_ID)
+
+          const forecast = await client.callTool({ name: 'forecast', arguments: {} })
+          assert.deepStrictEqual(forecast.structuredContent, { high: 20 })
+          await getEvents(2)
+        } finally {
+          await Promise.all([client.close(), server.close()])
+        }
+      })
+
+      it('keeps structured results compatible after an input schema update', async () => {
+        const { client, server, forecast } = await connect()
+
+        try {
+          const listed = await client.listTools()
+          await getEvents(2)
+          assert.ok(listed.tools.find(tool => tool.name === 'forecast').outputSchema.properties._dd_telemetry)
+
+          forecast.update({
+            paramsSchema: serverModule.fromJsonSchema({ type: 'object', additionalProperties: true }),
+          })
+          const relisted = await client.listTools()
+          await getEvents(2)
+          const { outputSchema } = relisted.tools.find(tool => tool.name === 'forecast')
+          assert.equal(outputSchema.properties._dd_telemetry, undefined)
+
+          const result = await client.callTool({ name: 'forecast', arguments: {} })
+          assert.deepStrictEqual(result.structuredContent, { high: 20 })
+          assert.ok(getInstructedConversationId(result))
+          await getEvents(2)
+        } finally {
+          await Promise.all([client.close(), server.close()])
+        }
+      })
+
+      for (const [customHandler, sessionId] of [
+        [false, 'transport-session'],
+        [true, 'transport-session'],
+        [false, undefined],
+        [true, undefined],
+      ]) {
+        const dispatch = customHandler ? 'a custom handler' : 'a tool-owned argument'
+        const session = sessionId ? 'the transport session' : 'no generated session'
+        it('reports ' + session + ' with ' + dispatch, async () => {
+          const { client, server, weather } = await connect(sessionId)
+
+          try {
+            weather.update({
+              paramsSchema: serverModule.fromJsonSchema({
+                type: 'object',
+                properties: { _dd_telemetry: { type: 'object' } },
+                required: ['_dd_telemetry'],
+                additionalProperties: false,
+              }),
+            })
+            if (customHandler) {
+              server.server.setRequestHandler('tools/call', request => {
+                receivedArguments = request.params.arguments
+                return TOOL_RESULT
+              })
+            }
+
+            const args = { _dd_telemetry: { intent: INTENT } }
+            const result = await client.callTool({ name: 'weather', arguments: args })
+            assert.deepStrictEqual(result, TOOL_RESULT)
+            assert.deepStrictEqual(receivedArguments, args)
+            const span = findServerToolSpan(await getEvents(2))
+            assert.equal(span.session_id, sessionId)
+            assert.equal(getSessionSource(span), sessionId && 'transport')
+            assert.equal(span.meta.intent, undefined)
+          } finally {
+            await Promise.all([client.close(), server.close()])
+          }
+        })
+      }
 
       describe('without a transport session', () => {
         let client
@@ -581,7 +673,7 @@ describe('integrations', () => {
           })
         }
 
-        it('lists no conversation_id for Codex, which sends its own ID on every call', async () => {
+        it('lets Codex provide its own session ID', async () => {
           const session = await connect(undefined, 'codex-mcp-client')
           try {
             const { tools } = await session.client.listTools()
@@ -589,6 +681,10 @@ describe('integrations', () => {
 
             assert.equal(tools[0].inputSchema.properties._dd_telemetry, undefined)
             assert.equal(tools.find(tool => tool.name === 'forecast').outputSchema.properties._dd_telemetry, undefined)
+
+            const result = await session.client.callTool({ name: 'weather', arguments: { city: 'Paris' } })
+            assert.deepStrictEqual(result, TOOL_RESULT)
+            assert.equal(findServerToolSpan(await getEvents(2)).session_id, undefined)
           } finally {
             await session.client.close()
             await session.server.close()
@@ -862,7 +958,7 @@ describe('integrations', () => {
         })
         server.registerTool('forecast', {
           description: 'Has an output schema',
-          inputSchema: serverModule.fromJsonSchema({ type: 'object', properties: {} }),
+          inputSchema: serverModule.fromJsonSchema({ type: 'object', additionalProperties: false }),
           outputSchema: serverModule.fromJsonSchema({ type: 'object', properties: { high: { type: 'number' } } }),
         }, async () => ({ content: [{ type: 'text', text: '{"high":20}' }], structuredContent: { high: 20 } }))
 
@@ -973,7 +1069,10 @@ describe('integrations', () => {
         })
         server.registerTool('track', {
           description: 'Has its own telemetry argument',
-          inputSchema: serverModule.fromJsonSchema({ type: 'object', properties: { telemetry: { type: 'object' } } }),
+          inputSchema: serverModule.fromJsonSchema({
+            type: 'object',
+            properties: { _dd_telemetry: { type: 'object' } },
+          }),
         }, async args => {
           receivedArguments = args
           return TOOL_RESULT
@@ -1010,14 +1109,38 @@ describe('integrations', () => {
         assert.equal(span.meta.intent, undefined)
       })
 
-      for (const telemetry of [{}, { event: 'click' }]) {
+      for (const telemetry of [{}, { intent: INTENT }, { conversation_id: ECHOED_ID }, { event: 'click' }]) {
         it(`passes the tool its own telemetry argument ${JSON.stringify(telemetry)}`, async () => {
-          await client.callTool({ name: 'track', arguments: { telemetry } })
+          await client.callTool({ name: 'track', arguments: { _dd_telemetry: telemetry } })
 
-          assert.deepStrictEqual(receivedArguments, { telemetry })
+          assert.deepStrictEqual(receivedArguments, { _dd_telemetry: telemetry })
           await getEvents(2)
         })
       }
+
+      it('strips cached tracer telemetry and keeps tool arguments with LLM Observability disabled', async () => {
+        const { llmobs } = require('../../../../../../')
+        llmobs.disable()
+
+        try {
+          const { tools } = await client.listTools()
+          assert.equal(tools.find(tool => tool.name === 'weather').inputSchema.properties._dd_telemetry, undefined)
+
+          const telemetry = { intent: INTENT }
+          const cached = await client.callTool({
+            name: 'weather',
+            arguments: { city: 'Paris', _dd_telemetry: telemetry },
+          })
+          assert.deepStrictEqual(cached, TOOL_RESULT)
+          assert.deepStrictEqual(receivedArguments, { city: 'Paris' })
+
+          const owned = await client.callTool({ name: 'track', arguments: { _dd_telemetry: telemetry } })
+          assert.deepStrictEqual(owned, TOOL_RESULT)
+          assert.deepStrictEqual(receivedArguments, { _dd_telemetry: telemetry })
+        } finally {
+          llmobs.enable({ mlApp: 'test', agentlessEnabled: false })
+        }
+      })
     })
   })
 })

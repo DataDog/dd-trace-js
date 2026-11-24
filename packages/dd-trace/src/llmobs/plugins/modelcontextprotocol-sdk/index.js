@@ -7,6 +7,7 @@ const shimmer = require('../../../../../datadog-shimmer')
 const LLMObsPlugin = require('../base')
 const {
   addConversationId,
+  canEnrichTool,
   canExtendOutputSchema,
   formatInput,
   formatOutput,
@@ -142,9 +143,12 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
   start (ctx) {
     super.start(ctx)
     const method = ctx.request?.method
+    if (method !== 'tools/list' && method !== 'tools/call') return
+    const getTool = ctx.managedToolResolver(ctx.server, method)
+
     if (!ctx.llmobs) {
       // LLM Observability can be turned off while clients keep a tools/list listed with it on
-      const stripped = method === 'tools/call' ? stripTelemetry(ctx.request) : undefined
+      const stripped = method === 'tools/call' && getTool ? stripTelemetry(ctx.request, getTool) : undefined
       if (stripped && !stripped.empty) ctx.request = stripped.request
       return
     }
@@ -154,28 +158,22 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     const options = { intent: enrichment && (mcpConfig?.DD_MCP_CAPTURE_INTENT ?? true), session: enrichment }
 
     if (method === 'tools/list') {
+      if (!enrichment) return
       // stdio has no User-Agent, so the client name from the handshake can be the only way to recognize the client.
       // Clients that send their own ID on every call, and stateful transports, need no conversation_id.
       const sendsOwnId = recognizeClient(getUserAgent(ctx.extra), getClientName(ctx))?.sendsOnEveryCall
       const listOptions = { ...options, session: enrichment && !sendsOwnId && !getTransportSessionId(ctx) }
-      if (enrichment) {
-        ctx.transformResult = result => injectTelemetrySchema(
-          result, listOptions, listOptions.session ? this.#getStructuredTools(ctx, true) : undefined
-        )
-      }
-    } else if (method === 'tools/call') {
-      const stripped = stripTelemetry(ctx.request)
-      // Any other value is the tool's own telemetry argument, so the call is left as it is
-      if (!stripped && hasTelemetryArgument(ctx.request)) return
-      if (stripped) {
-        // Removed even when enrichment is off, since clients can keep a schema listed while it was on. Such clients
-        // send at least one field, so an empty value is left for the tool in that case.
-        if (!enrichment && stripped.empty) return
-        ctx.request = stripped.request
-      }
+      if (!getTool && !listOptions.session) return
+      ctx.transformResult = result => injectTelemetrySchema(
+        result, listOptions, getTool, listOptions.session ? this.#getStructuredTools(ctx, true) : undefined
+      )
+    } else {
+      const stripped = getTool && stripTelemetry(ctx.request, getTool)
+      // Clients can keep a schema from before enrichment was turned off, including its telemetry argument.
+      if (stripped && (enrichment || !stripped.empty)) ctx.request = stripped.request
       if (!enrichment) return
       if (options.intent) ctx.llmobs.intent = stripped?.intent
-      this.#captureSession(ctx, options, stripped)
+      this.#captureSession(ctx, options, Boolean(getTool), stripped)
     }
   }
 
@@ -219,9 +217,10 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
    *
    * @param {object} ctx
    * @param {{ intent?: boolean }} options
+   * @param {boolean} sdkManaged
    * @param {{ conversationId?: string }} [stripped] The telemetry argument of the call, if it had one
    */
-  #captureSession (ctx, options, stripped) {
+  #captureSession (ctx, options, sdkManaged, stripped) {
     let conversationId = stripped?.conversationId
     const span = ctx.currentStore?.span
     if (!span || this._tagger.getSessionId(span)) return
@@ -241,13 +240,14 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
       this._tagger.tagSessionId(span, String(transportSessionId))
       return
     }
-    if (row?.sendsOnEveryCall) return
+    if (row?.sendsOnEveryCall || !sdkManaged || (!stripped && hasTelemetryArgument(request))) return
 
     // With intent capture, a call without telemetry can come from a client that listed the tools before enrichment
     // changed their outputSchema, and would reject an undeclared structuredContent property
     const toolName = request?.params?.name
     const tools = stripped || !options.intent ? this.#getStructuredTools(ctx) : undefined
-    const advertised = tools?.get(toolName) === true
+    const getListedTool = tools?.get(toolName) === true && ctx.managedToolResolver(ctx.server, 'tools/list')
+    const advertised = Boolean(getListedTool && (stripped || canEnrichTool(getListedTool(toolName))))
     // A stateless factory can register a different schema for the same name on the next request.
     const checkSchema = advertised && extra?.http?.req
     if (checkSchema) {

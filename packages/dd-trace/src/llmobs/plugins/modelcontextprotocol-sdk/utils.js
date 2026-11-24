@@ -314,11 +314,15 @@ function isObject (value) {
 }
 
 /**
- * UI-only tools cannot be called by the model, so they get no telemetry parameter.
- *
- * @param {{ _meta?: { ui?: { visibility?: unknown } } }} tool
+ * @typedef {{ properties?: object, _meta?: { ui?: { visibility?: unknown } } }} ManagedTool
+ * @typedef {(name: string, listedSchema?: object) => ManagedTool | undefined} GetManagedTool
  */
-function isModelCallable (tool) {
+
+/**
+ * @param {ManagedTool | undefined} tool
+ */
+function canEnrichTool (tool) {
+  if (!tool || (tool.properties && Object.hasOwn(tool.properties, TELEMETRY_KEY))) return false
   const visibility = tool._meta?.ui?.visibility
   return !Array.isArray(visibility) || visibility.includes('model')
 }
@@ -329,19 +333,21 @@ function isModelCallable (tool) {
  *
  * @param {{ tools?: unknown }} result
  * @param {TelemetryOptions} options
+ * @param {GetManagedTool | undefined} getTool
  * @param {StructuredToolRegistry} [structuredTools]
  */
-function injectTelemetrySchema (result, options, structuredTools) {
+function injectTelemetrySchema (result, options, getTool, structuredTools) {
   if (!isObject(result) || !Array.isArray(result.tools) || (!options.intent && !options.session)) return result
 
-  const telemetrySchema = getTelemetrySchema(options)
+  if (!getTool && !structuredTools) return result
+
+  const telemetrySchema = getTool && getTelemetrySchema(options)
 
   const tools = result.tools.map(tool => {
     if (!isObject(tool)) return tool
 
-    const modelCallable = isModelCallable(tool)
-    const inputSchema = modelCallable && isObject(tool.inputSchema) ? tool.inputSchema : undefined
-    const enrichInput = modelCallable && (
+    const inputSchema = isObject(tool.inputSchema) ? tool.inputSchema : undefined
+    const enrichInput = canEnrichTool(getTool?.(tool.name, tool.inputSchema)) && (
       !inputSchema || (canExtendSchema(inputSchema) && !hasUnsafeInputReferences(inputSchema))
     )
     const outputSchema = options.session && structuredTools
@@ -363,7 +369,7 @@ function injectTelemetrySchema (result, options, structuredTools) {
     if (outputSchema) enriched.outputSchema = outputSchema
     return enriched
   })
-  return { ...result, tools }
+  return getTool ? { ...result, tools } : result
 }
 
 /**
@@ -484,13 +490,14 @@ function isInjectedTelemetry (telemetry) {
  * `undefined` when the request has no `_dd_telemetry` argument of the injected shape. Other values belong to the
  * tool.
  *
- * @param {{ params?: { arguments?: unknown } }} request
+ * @param {{ params?: { name: string, arguments?: unknown } }} request
+ * @param {GetManagedTool} getTool
  * @returns {{ request: object, empty: boolean, intent?: string, conversationId?: string } | undefined}
  */
-function stripTelemetry (request) {
+function stripTelemetry (request, getTool) {
   if (!hasTelemetryArgument(request)) return
   const args = /** @type {Record<string, unknown>} */ (request.params.arguments)
-  if (!isInjectedTelemetry(args[TELEMETRY_KEY])) return
+  if (!isInjectedTelemetry(args[TELEMETRY_KEY]) || !canEnrichTool(getTool(request.params.name))) return
 
   const { [TELEMETRY_KEY]: telemetry, ...rest } = args
   const empty = telemetry === null ||
@@ -548,6 +555,7 @@ function addConversationId (result, conversationId, { text, structured }) {
 
 module.exports = {
   addConversationId,
+  canEnrichTool,
   canExtendOutputSchema,
   formatInput,
   formatOutput,

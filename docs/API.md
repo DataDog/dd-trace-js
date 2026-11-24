@@ -357,13 +357,15 @@ affected.
 <h5 id="modelcontextprotocol-sdk"></h5>
 
 With LLM Observability enabled, MCP server enrichment is on by default
-(`DD_MCP_ENRICHMENT_ENABLED=true`). A model-callable tool in a `tools/list`
-result gets a `_dd_telemetry` argument if the tracer can safely extend its input
-schema. The argument carries a required `intent` and an optional
-`conversation_id`. The tracer removes the argument before the tool runs and
-records the intent on the tool span. Tools that declare their own `_dd_telemetry`
-argument are not changed. The tracer serves input schemas that reference
-their own root as written so nested arguments keep their original requirements.
+(`DD_MCP_ENRICHMENT_ENABLED=true`). The tracer enriches model-callable tools
+that use the SDK's built-in handlers. It adds `_dd_telemetry` when the registered
+tool definition lets the tracer establish ownership of the argument and safely
+extend the input schema. The tracer serves input schemas that reference their
+own root as written so nested arguments keep their original requirements.
+With intent capture enabled, the argument requires `intent`. Session capture
+can add `conversation_id`. The tracer removes its argument before the tool runs
+and records intent during default span processing.
+The tracer omits the intent field when you register a user span processor.
 
 The tool span gets a session ID from the first of these sources:
 
@@ -390,8 +392,8 @@ The `mcp_session_source` tag names the source.
 
 Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn enrichment off, or
 `DD_MCP_CAPTURE_INTENT=false` to keep sessions without intent capture. With
-enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument of the
-injected shape that a client kept from an earlier `tools/list`.
+enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument
+that it owns if a client kept it from an earlier `tools/list`.
 
 If you used intent capture before it switched from `telemetry` to
 `_dd_telemetry`, refresh your clients' tool lists after upgrading. Clients that
