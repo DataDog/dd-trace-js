@@ -112,6 +112,9 @@ workspaces, Prisma clients outside `node_modules`, and Yarn Plug'n'Play packages
 For Node.js applications built with Vite 6 or newer, use `datadogVite` from `dd-trace/vite.js`.
 See the [Vite setup and limitations](https://datadoghq.dev/dd-trace-js/#vite).
 
+For Node.js applications built with Rolldown, use `datadogRolldown` from `dd-trace/rolldown.js`.
+See the [Rolldown setup and limitations](https://datadoghq.dev/dd-trace-js/#rolldown).
+
 ## Security Vulnerabilities
 
 Please refer to the [SECURITY.md](https://github.com/DataDog/dd-trace-js/blob/master/SECURITY.md) document if you have found a security issue.
