@@ -105,6 +105,7 @@
 /index.electron.js @DataDog/apm-idm-js
 /integration-tests/electron/ @DataDog/apm-idm-js
 /integration-tests/esbuild/ @DataDog/apm-idm-js
+/integration-tests/rolldown/ @DataDog/lang-platform-js
 /integration-tests/turbopack/ @DataDog/apm-idm-js
 /integration-tests/vite/ @DataDog/lang-platform-js
 /integration-tests/webpack/ @DataDog/apm-idm-js
@@ -112,6 +113,7 @@
 /integration-tests/pino.spec.js @DataDog/apm-idm-js
 
 /packages/datadog-esbuild/ @DataDog/apm-idm-js
+/packages/datadog-rolldown/ @DataDog/lang-platform-js
 /packages/datadog-turbopack/ @DataDog/apm-idm-js
 /packages/datadog-vite/ @DataDog/lang-platform-js
 /packages/datadog-webpack/ @DataDog/apm-idm-js
