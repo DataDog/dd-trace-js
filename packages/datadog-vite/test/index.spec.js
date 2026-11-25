@@ -126,7 +126,7 @@ describe('datadogVite', () => {
           },
         }
       })
-      const { datadogVite } = proxyquire('../index', { 'node:module': { createRequire } })
+      const { datadogVite } = loadPlugin({ 'node:module': { createRequire } })
       const configure = (context, config) => {
         return configureEnvironment(context, config, 'ssr', datadogVite()).build
       }
@@ -364,7 +364,7 @@ describe('datadogVite', () => {
       const tracerDependency = path.join(fs.realpathSync(path.join(__dirname, '../../..')),
         'node_modules/express/lib/express.js')
       const instrument = sinon.spy()
-      const plugin = loadPlugin({ instrument }).datadogVite()
+      const plugin = loadPlugin({ './bundler-transform': { instrument } }).datadogVite()
 
       for (const id of [
         unrelatedPath,
@@ -447,7 +447,7 @@ describe('datadogVite', () => {
         warn(new Error('rewriter warning'))
         return { code: 'module.exports = { rewritten: true }\n', map }
       })
-      const plugin = loadPlugin({ instrument }).datadogVite()
+      const plugin = loadPlugin({ './bundler-transform': { instrument } }).datadogVite()
 
       const { result, warn } = runTransform(plugin, 'module.exports = {}\n', resourcePath)
 
@@ -665,8 +665,8 @@ describe('datadogVite', () => {
       write(path.dirname(honoPath), 'star.js', 'export * from "./nested.js";\n')
       write(path.dirname(honoPath), 'nested.js', 'export const star = "nested";\n')
       const resolvers = []
-      const { datadogVite } = proxyquire('../index', {
-        '../datadog-instrumentations/src/helpers/bundler-esm-exports': {
+      const { datadogVite } = loadPlugin({
+        './bundler-esm-exports': {
           createEsmResolver: () => {
             const resolver = {
               close: sinon.stub().rejects(new Error('closed')),
@@ -735,7 +735,7 @@ describe('datadogVite', () => {
     it('sets the git metadata banner once per entry chunk', () => {
       const banner = 'process.env.DD_GIT_COMMIT_SHA = "abc123";\n'
       const getGitMetadataBanner = sinon.stub().returns(banner)
-      const plugin = loadPlugin({ getGitMetadataBanner }).datadogVite()
+      const plugin = loadPlugin({ './bundler-utils': { getGitMetadataBanner } }).datadogVite()
 
       assert.equal(plugin.intro({ isEntry: false }), '')
       assert.equal(plugin.intro({ isEntry: true }), banner)
@@ -745,7 +745,7 @@ describe('datadogVite', () => {
 
     it('looks up missing git metadata only once', () => {
       const getGitMetadataBanner = sinon.stub().returns('')
-      const plugin = loadPlugin({ getGitMetadataBanner }).datadogVite()
+      const plugin = loadPlugin({ './bundler-utils': { getGitMetadataBanner } }).datadogVite()
 
       assert.equal(plugin.intro({ isEntry: true }), '')
       assert.equal(plugin.intro({ isEntry: true }), '')
@@ -755,7 +755,7 @@ describe('datadogVite', () => {
     it('skips git metadata when DD_BUNDLER_INJECT_GIT_METADATA=false', () => {
       process.env.DD_BUNDLER_INJECT_GIT_METADATA = 'false'
       const getGitMetadataBanner = sinon.stub().returns('process.env.DD_GIT_COMMIT_SHA = "abc123";\n')
-      const plugin = loadPlugin({ getGitMetadataBanner }).datadogVite()
+      const plugin = loadPlugin({ './bundler-utils': { getGitMetadataBanner } }).datadogVite()
 
       assert.equal(plugin.intro({ isEntry: true }), '')
       sinon.assert.notCalled(getGitMetadataBanner)
@@ -764,16 +764,14 @@ describe('datadogVite', () => {
 })
 
 /**
- * @param {{ getGitMetadataBanner?: Function, instrument?: Function }} stubs
+ * Loads the plugin with stubs for the modules required by the shared Rollup-compatible hooks.
+ *
+ * @param {Record<string, object>} stubs
  * @returns {{ datadogVite: typeof datadogVite }}
  */
-function loadPlugin ({ getGitMetadataBanner, instrument }) {
-  const stubs = {}
-  if (getGitMetadataBanner) {
-    stubs['../datadog-instrumentations/src/helpers/bundler-utils'] = { getGitMetadataBanner }
-  }
-  if (instrument) stubs['../datadog-instrumentations/src/helpers/bundler-transform'] = { instrument }
-  return proxyquire('../index', stubs)
+function loadPlugin (stubs) {
+  const hooks = proxyquire('../../datadog-instrumentations/src/helpers/bundler-rollup-hooks', stubs)
+  return proxyquire('../index', { '../datadog-instrumentations/src/helpers/bundler-rollup-hooks': hooks })
 }
 
 /**
