@@ -1,14 +1,21 @@
 'use strict'
 
-const { createHash } = require('node:crypto')
-const { basename } = require('node:path')
-
 const { storage } = require('../../../datadog-core')
 const log = require('../log')
 
 /**
+ * @typedef {object} ClientServer The data of a client-managed server, without the request-local ID.
+ * @property {'client'} managed_by
+ * @property {string} [name]
+ * @property {string} [url]
+ * @property {'streamable_http'|'sse'|'stdio'|'in_process'|'unknown'} transport
+ * @property {string} [command]
+ * @property {string[]} [args]
+ */
+
+/**
  * @typedef {object} McpServer
- * @property {string} id
+ * @property {string} id The request-local ID that the mcp.server_id of the tool calls references.
  * @property {'client'} managed_by
  * @property {string} [name]
  * @property {string} [url]
@@ -29,12 +36,13 @@ const log = require('../log')
 /**
  * @typedef {object} ListedTool
  * @property {number} connectionId The ID of the client connection that listed the tool.
- * @property {McpServer} server The server of the client, without tools.
+ * @property {ClientServer} server The server of the client, without ID and tools.
  * @property {string} originalName
  */
 
 /**
  * @typedef {object} ConversationMcp
+ * @property {Array<object>} messages The conversation, with an mcp.server_id on each MCP tool call.
  * @property {McpServer[]} servers The servers that the tool calls of the conversation reference.
  * @property {() => void} [onAllowed] Runs when the evaluation completes without a block.
  */
@@ -50,9 +58,17 @@ const log = require('../log')
  * @typedef {{ context: () => { _trace: { started: unknown[] } } }} TraceSpan
  */
 
-const DEFAULT_PORTS = { 'http:': '80', 'https:': '443', 'ws:': '80', 'wss:': '443' }
+// The WHATWG URL Standard parses the host of these schemes as a domain or an IP address.
+const SPECIAL_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:'])
 // A host label that starts with xn-- is the punycode form of an IDN label.
 const IDN_LABEL = /(?:^|\.)xn--/
+// A percent-encoded byte of a non-ASCII character, in the opaque host of other schemes.
+const ENCODED_NON_ASCII = /%[89a-f][0-9a-f]/i
+// The scheme and the authority of a URL string, as a parser that follows RFC 3986 reads them. Such a
+// parser does not stop the authority at a backslash. The WHATWG parser does.
+const RAW_AUTHORITY = /^[a-z][a-z0-9+.-]*:([/\\]*)([^/?#]*)/i
+// Both separators, because a Windows command path uses backslashes.
+const PATH_SEPARATOR = /[/\\]/
 const TRANSPORTS = new Set(['streamable_http', 'sse', 'stdio', 'in_process'])
 
 // Package runners run the package of their first argument that is not a flag.
@@ -83,50 +99,123 @@ const connectionIds = new WeakMap()
 let lastConnectionId = 0
 
 /**
- * Returns the origin of a URL: the lowercase scheme and host, and the port when it is not the
- * default port of the scheme. It never keeps userinfo, path, parameters, query or fragment.
- * URL.prototype.origin is not used: it returns "null" for other schemes and keeps their host case.
+ * Returns the URL of a remote server that is safe to send: the scheme, the host, the port when it
+ * is not the default port of the scheme, and the path. It never keeps the user information, the
+ * query or the fragment.
  *
- * The MCP SDK gets URL objects that the platform already normalized, so the original spelling of
- * the host is gone. The tracers agree on this rule: an IP literal keeps its canonical form, and a
- * host with an IDN label gets no origin.
+ * The rules follow the WHATWG URL Standard, which the URL class of Node.js implements. For http,
+ * https, ws and wss, the parser percent-decodes the host and maps it to ASCII, writes an IPv4
+ * address as a dotted quad and an IPv6 address in the compressed form, rejects an IPv4 address that
+ * is not valid and a host character that is not permitted, resolves the dot segments of the path,
+ * reads a backslash in the path as a slash, and writes / for an empty path. Other schemes keep the
+ * host in lowercase and the path as the parser writes it.
+ *
+ * The MCP SDK can keep the URL as a string or as a URL object. A URL object was already parsed, so
+ * its original authority is gone and the rule for a backslash in the authority applies only to a
+ * string.
+ *
+ * There is no URL when the URL is not valid, is relative, has no host, has a backslash in the
+ * authority, or has an internationalized domain name.
  *
  * @param {unknown} url
- * @returns {string|undefined} undefined when the URL is not valid, is relative, has no host, or has
- *   an IDN host.
  */
-function urlOrigin (url) {
-  if (typeof url !== 'string' || url === '') return
+function serverUrl (url) {
+  let href
+  // The path as written, for a string with a scheme that is not special.
+  let writtenPath
+  if (typeof url === 'string') {
+    // The same preprocessing as the WHATWG parser, so that the checks read the same characters.
+    href = preprocessUrl(url)
+    const authority = RAW_AUTHORITY.exec(href)
+    // A client that follows RFC 3986 can read another host from this authority than WHATWG does.
+    if (authority && (authority[1].includes('\\') || authority[2].includes('\\'))) return
+    if (authority) writtenPath = pathAfter(href, authority[0].length)
+  } else {
+    href = urlString(url)
+  }
+  if (href === undefined || href === '') return
 
   let parsed
   try {
-    parsed = new URL(url)
+    parsed = new URL(href)
   } catch {
     return
   }
 
-  const { protocol, hostname, port } = parsed
+  const { protocol, hostname, port, pathname } = parsed
   if (!hostname) return
 
   // The parser lowercases the scheme, and the host of special schemes only.
   const host = hostname.toLowerCase()
-  // The parser converts a Unicode host to punycode, so each IDN label starts with xn--.
+  // The parser converts a Unicode domain of a special scheme to punycode, so each IDN label starts
+  // with xn--. The opaque host of other schemes keeps a non-ASCII character percent-encoded.
   if (IDN_LABEL.test(host)) return
-  return port === '' || DEFAULT_PORTS[protocol] === port ? `${protocol}//${host}` : `${protocol}//${host}:${port}`
+  if (!SPECIAL_SCHEMES.has(protocol) && ENCODED_NON_ASCII.test(host)) return
+
+  // The parser removes the default port of a special scheme. Other schemes have no default port.
+  const authority = port === '' ? host : `${host}:${port}`
+  if (SPECIAL_SCHEMES.has(protocol)) return `${protocol}//${authority}${pathname || '/'}`
+
+  // Other schemes keep the path as written. A URL object was already parsed, so its written path is
+  // not available, and its parsed path is the nearest value.
+  return `${protocol}//${authority}${writtenPath ?? pathname}`
+}
+
+/**
+ * Removes the characters that the WHATWG parser removes before it parses: the leading and trailing
+ * C0 control or space characters, and each ASCII tab or newline.
+ *
+ * @param {string} url
+ */
+function preprocessUrl (url) {
+  let start = 0
+  let end = url.length
+  while (start < end && url.charCodeAt(start) <= 0x20) start++
+  while (end > start && url.charCodeAt(end - 1) <= 0x20) end--
+  let text = start === 0 && end === url.length ? url : url.slice(start, end)
+  for (const character of ['\t', '\n', '\r']) {
+    if (text.includes(character)) text = text.replaceAll(character, '')
+  }
+  return text
+}
+
+/**
+ * Returns the part of a URL string from an index to the first query or fragment.
+ *
+ * @param {string} href
+ * @param {number} start
+ */
+function pathAfter (href, start) {
+  let end = href.length
+  for (const separator of ['?', '#']) {
+    const index = href.indexOf(separator, start)
+    if (index !== -1 && index < end) end = index
+  }
+  return href.slice(start, end)
+}
+
+/**
+ * Returns the program name of a command: its last path segment. It is empty when the command ends
+ * with a separator.
+ *
+ * @param {string} command
+ */
+function programName (command) {
+  return command.split(PATH_SEPARATOR).at(-1)
 }
 
 /**
  * Returns the stdio arguments that are safe to send: the package that a package runner starts,
  * or the module that python -m starts. Other arguments can contain paths, tokens or secrets.
  *
- * @param {string} command
+ * @param {string} command The program name.
  * @param {unknown} args
  * @returns {string[]}
  */
 function safeStdioArgs (command, args) {
   if (!Array.isArray(args)) return []
 
-  let program = basename(command).toLowerCase()
+  let program = command.toLowerCase()
   if (program.endsWith('.exe')) program = program.slice(0, -4)
   if (program.endsWith('.cmd')) program = program.slice(0, -4)
 
@@ -147,27 +236,6 @@ function safeStdioArgs (command, args) {
 }
 
 /**
- * Returns the server ID from the first key that applies: the URL origin, then the stdio command
- * and its safe arguments, then the configured name. The transport is not part of the key.
- *
- * @param {{ url?: string, command?: string, args?: string[], name?: string }} server
- * @returns {string|undefined} undefined when no key applies.
- */
-function mcpServerId ({ url, command, args = [], name }) {
-  let key
-  if (url) {
-    key = `url|${url}`
-  } else if (command) {
-    key = ['stdio', command, ...args].join('|')
-  } else if (name) {
-    key = `name|${name}`
-  } else {
-    return
-  }
-  return 'mcp_' + createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 16)
-}
-
-/**
  * Returns the URL of a remote transport as a string. The SDK keeps it as a URL object.
  *
  * @param {unknown} url
@@ -180,12 +248,15 @@ function urlString (url) {
 }
 
 /**
- * Builds the mcp_servers entry of a client-managed server from raw transport values. It keeps only
- * the URL origin and the safe stdio arguments. The entry has no tools: each request adds its own.
+ * Builds the data of a client-managed server from raw transport values. It keeps only the safe URL,
+ * the program name and the safe stdio arguments. The data has no ID and no tools: each request
+ * gives its servers their IDs and adds the tools that it calls.
  *
  * @param {TransportInfo|undefined} info
  * @param {string} [name] The configured server name.
- * @returns {McpServer|undefined} undefined when no key identifies the server.
+ * @returns {ClientServer|undefined} undefined when no URL, command or name identifies the server.
+ *   Then no policy can identify the server, and its tool calls get the evaluation of ordinary tool
+ *   calls.
  */
 function createClientServer (info, name) {
   const type = info?.type
@@ -196,19 +267,18 @@ function createClientServer (info, name) {
   if (info?.type === 'stdio') {
     const stdioCommand = info.command
     if (typeof stdioCommand === 'string' && stdioCommand !== '') {
-      command = stdioCommand
-      args = safeStdioArgs(stdioCommand, info.args)
+      command = programName(stdioCommand) || undefined
+      if (command) args = safeStdioArgs(command, info.args)
     }
   } else if (type !== 'in_process') {
-    url = urlOrigin(urlString(info?.url))
+    url = serverUrl(info?.url)
   }
 
-  const id = mcpServerId({ url, command, args, name })
-  if (!id) return
+  if (!url && !command && !name) return
 
-  const transport = type && TRANSPORTS.has(type) ? /** @type {McpServer['transport']} */ (type) : 'unknown'
-  /** @type {McpServer} */
-  const server = { id, managed_by: 'client', transport }
+  const transport = type && TRANSPORTS.has(type) ? /** @type {ClientServer['transport']} */ (type) : 'unknown'
+  /** @type {ClientServer} */
+  const server = { managed_by: 'client', transport }
   if (name) server.name = name
   if (url) server.url = url
   if (command) {
@@ -216,6 +286,56 @@ function createClientServer (info, name) {
     if (args.length > 0) server.args = args
   }
   return server
+}
+
+/**
+ * Returns the key of a server inside one request. Two servers with the same data are the same
+ * server for a policy, so they get one entry and one ID.
+ *
+ * @param {ClientServer} server
+ */
+function serverKey (server) {
+  return JSON.stringify([server.managed_by, server.transport, server.name, server.url, server.command, server.args])
+}
+
+/**
+ * Collects the servers of one request. It gives each server an ID in the order of its first
+ * reference: mcp_1, mcp_2 and so on. The IDs only join the tool calls of the request to their entry.
+ */
+class RequestServers {
+  /** @type {Map<string, McpServer>} */
+  #entries = new Map()
+
+  /**
+   * Returns the ID of a server, and adds the server and the tool to the entries of the request.
+   *
+   * @param {ClientServer} server
+   * @param {string} functionName The name of the tool that the model or the application calls.
+   * @param {string} originalName The original MCP tool name.
+   */
+  reference (server, functionName, originalName) {
+    const key = serverKey(server)
+    let entry = this.#entries.get(key)
+    if (!entry) {
+      entry = { id: `mcp_${this.#entries.size + 1}`, ...server, tools: {} }
+      this.#entries.set(key, entry)
+    }
+    // A tool named __proto__ stays an own key, as JSON.parse makes it.
+    Object.defineProperty(entry.tools, functionName, {
+      value: originalName,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    })
+    return entry.id
+  }
+
+  /**
+   * @returns {McpServer[]|undefined} undefined when no tool call references a server.
+   */
+  list () {
+    return this.#entries.size > 0 ? [...this.#entries.values()] : undefined
+  }
 }
 
 /**
@@ -237,7 +357,7 @@ function getConnectionId (transport) {
  * to its MCP server by schema identity.
  *
  * @param {unknown} transport The transport of the connection that listed the tools.
- * @param {McpServer|undefined} server
+ * @param {ClientServer|undefined} server
  * @param {unknown} tools
  */
 function recordListedTools (transport, server, tools) {
@@ -394,6 +514,9 @@ function consumeMark (trace, transport, name, args) {
 class McpToolLink {
   #tools
   #trace
+  // The copies of the tool calls that attach selected, and the listed tool of each copy.
+  /** @type {WeakMap<object, ListedTool>} */
+  #linked = new WeakMap()
 
   /**
    * @param {Map<string, ListedTool>} tools
@@ -405,8 +528,9 @@ class McpToolLink {
   }
 
   /**
-   * Returns the messages with an mcp reference on each tool call of a linked tool. It copies the
-   * changed messages and tool calls, and keeps the objects of the application unchanged.
+   * Returns the messages with a copy of each tool call of a linked tool. The evaluation of a
+   * conversation then gives these tool calls their mcp reference. It copies the changed messages and
+   * tool calls, and keeps the objects of the application unchanged.
    *
    * @param {Array<object>} messages
    * @param {(toolCall: object) => boolean} isFunctionCall Selects the tool calls of function tools.
@@ -442,7 +566,9 @@ class McpToolLink {
         if (!listed || !isFunctionCall(toolCall)) continue
 
         attachedCalls ??= [...toolCalls]
-        attachedCalls[j] = { ...toolCall, mcp: { server_id: listed.server.id } }
+        const copy = { ...toolCall }
+        this.#linked.set(copy, listed)
+        attachedCalls[j] = copy
       }
       if (!attachedCalls) continue
 
@@ -453,53 +579,49 @@ class McpToolLink {
   }
 
   /**
-   * Returns the MCP options of one evaluation.
+   * Returns the messages and the MCP servers of one evaluation request. The servers of the request
+   * get the IDs mcp_1, mcp_2 and so on, in the order of their first tool call in the conversation.
    *
    * @param {Array<object>} conversation The evaluated messages, after attach.
-   * @param {Array<object>} [outputs] The model outputs. They get marks when the evaluation allows them.
+   * @param {Array<object>} [outputs] The model outputs, after attach. They get marks when the
+   *   evaluation allows them.
    * @returns {ConversationMcp|undefined} undefined when no tool call references a server.
    */
   evaluation (conversation, outputs) {
-    const servers = this.#referencedServers(conversation)
-    if (!servers) return
-    return outputs ? { servers, onAllowed: () => this.#mark(outputs) } : { servers }
-  }
-
-  /**
-   * Returns the servers that the tool calls reference, each with only the tools that they call.
-   *
-   * @param {Array<object>} messages
-   * @returns {McpServer[]|undefined}
-   */
-  #referencedServers (messages) {
-    // Clients can reach the same server, so the entries merge by server ID.
-    /** @type {Map<string, { server: McpServer, tools: Record<string, string> }>|undefined} */
-    let referenced
-    for (const message of messages) {
+    const servers = new RequestServers()
+    let messages
+    for (let i = 0; i < conversation.length; i++) {
+      const message = conversation[i]
       const toolCalls = message?.tool_calls
       if (!Array.isArray(toolCalls)) continue
 
-      for (const toolCall of toolCalls) {
-        const name = toolCall?.function?.name
-        const listed = toolCall?.mcp && this.#tools.get(name)
-        if (!listed || listed.server.id !== toolCall.mcp.server_id) continue
-
-        referenced ??= new Map()
-        let entry = referenced.get(listed.server.id)
-        if (!entry) {
-          entry = { server: listed.server, tools: {} }
-          referenced.set(listed.server.id, entry)
+      let referencedCalls
+      for (let j = 0; j < toolCalls.length; j++) {
+        const toolCall = toolCalls[j]
+        const listed = toolCall && this.#linked.get(toolCall)
+        if (listed) {
+          const serverId = servers.reference(listed.server, toolCall.function.name, listed.originalName)
+          referencedCalls ??= [...toolCalls]
+          referencedCalls[j] = { ...toolCall, mcp: { server_id: serverId } }
+        } else if (toolCall !== null && typeof toolCall === 'object' && Object.hasOwn(toolCall, 'mcp')) {
+          // An mcp reference that the request did not make, for example in replayed history, can
+          // reference another server of this request. The copy goes without it.
+          const { mcp, ...unlinked } = toolCall
+          referencedCalls ??= [...toolCalls]
+          referencedCalls[j] = unlinked
         }
-        entry.tools[name] = listed.originalName
       }
-    }
-    if (!referenced) return
+      if (!referencedCalls) continue
 
-    const servers = []
-    for (const { server, tools } of referenced.values()) {
-      servers.push({ ...server, tools })
+      messages ??= [...conversation]
+      messages[i] = { ...message, tool_calls: referencedCalls }
     }
-    return servers
+
+    const list = servers.list()
+    if (!messages || !list) return
+    return outputs
+      ? { messages, servers: list, onAllowed: () => this.#mark(outputs) }
+      : { messages, servers: list }
   }
 
   /**
@@ -514,7 +636,7 @@ class McpToolLink {
       if (!Array.isArray(toolCalls)) continue
 
       for (const toolCall of toolCalls) {
-        const listed = toolCall?.mcp && this.#tools.get(toolCall.function?.name)
+        const listed = toolCall && this.#linked.get(toolCall)
         if (!listed) continue
 
         const args = canonicalArguments(toolCall.function.arguments)
@@ -528,6 +650,7 @@ class McpToolLink {
 
 module.exports = {
   McpToolLink,
+  RequestServers,
   activeTrace,
   consumeMark,
   createClientServer,

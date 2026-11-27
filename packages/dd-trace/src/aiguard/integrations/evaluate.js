@@ -34,7 +34,9 @@ function evaluate (interceptCtx, aiguard, conversations, opts, mcp) {
     if (conversationMcp) {
       allowedCallbacks ??= []
       allowedCallbacks[evaluations.length] = conversationMcp.onAllowed
-      evaluations.push(evaluateOne(aiguard, messages, { ...evaluateOpts, mcpServers: conversationMcp.servers }))
+      // The MCP messages are the same conversation, with the mcp references of the request.
+      const mcpOpts = { ...evaluateOpts, mcpServers: conversationMcp.servers }
+      evaluations.push(evaluateOne(aiguard, conversationMcp.messages, mcpOpts))
     } else {
       evaluations.push(evaluateOne(aiguard, messages, evaluateOpts))
     }

@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict')
 const buffer = require('node:buffer')
-const { createHash, createSecretKey } = require('node:crypto')
+const { createSecretKey } = require('node:crypto')
 const { BlockList } = require('node:net')
 const { createHistogram } = require('node:perf_hooks')
 
@@ -35,18 +35,12 @@ const TYPED_ARRAYS = [
 
 const MCP_OPTS = { block: true, source: SOURCE_AUTO, integration: 'mcp' }
 const OPENAI_OPTS = { block: true, source: SOURCE_AUTO, integration: 'openai' }
-const REMOTE_URL = 'https://user:secret@mcp.example.com/api/s3cr3t-t0ken/mcp?token=abc#frag'
-const REMOTE_SERVER_ID = 'mcp_b77bc22583ac5006'
+const REMOTE_URL = 'https://user:secret@mcp.example.com/api/mcp?token=abc#frag'
+// The sent URL: the path stays, and the user information, the query and the fragment go.
+const REMOTE_SERVER_URL = 'https://mcp.example.com/api/mcp'
+// The servers of each evaluation request get request-local IDs. A request with one server has mcp_1.
+const REMOTE_SERVER_ID = 'mcp_1'
 const LOCAL_ID = /^dd_mcp_[0-9a-f]{32}$/
-
-/**
- * The server ID rule of the wire contract, computed without the tracer.
- *
- * @param {string} key
- */
-function serverId (key) {
-  return 'mcp_' + createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 16)
-}
 
 class FakeStream {
   constructor (chunks) {
@@ -198,11 +192,19 @@ describe('AIGuard MCP integration', () => {
         mcpServers: [{
           id: REMOTE_SERVER_ID,
           managed_by: 'client',
-          url: 'https://mcp.example.com',
+          url: REMOTE_SERVER_URL,
           transport: 'streamable_http',
           tools: { search: 'search' },
         }],
       })
+    })
+
+    it('keeps a tool named __proto__ as an own key of the server tools', async () => {
+      await callTool(remote(), { name: '__proto__', arguments: {} })
+
+      const [server] = evaluate.firstCall.args[1].mcpServers
+      assert.ok(Object.hasOwn(server.tools, '__proto__'))
+      assert.strictEqual(JSON.stringify(server.tools), '{"__proto__":"__proto__"}')
     })
 
     it('gives each direct call its own local ID and empty arguments by default', async () => {
@@ -259,7 +261,7 @@ describe('AIGuard MCP integration', () => {
       sinon.assert.notCalled(evaluate)
     })
 
-    it('evaluates a server that no key identifies as an ordinary tool call', async () => {
+    it('evaluates a server without a URL, a command or a name as an ordinary tool call', async () => {
       await callTool(createClient({ type: 'in_process' }), { name: 'search', arguments: { q: 'x' } })
 
       const [messages, opts] = evaluate.firstCall.args
@@ -270,18 +272,17 @@ describe('AIGuard MCP integration', () => {
       assert.deepStrictEqual(opts, MCP_OPTS)
     })
 
-    it('sends only the command and the safe arguments of a stdio server', async () => {
+    it('sends only the program name and the safe arguments of a stdio server', async () => {
       const client = createClient({
         type: 'stdio',
-        command: 'npx',
+        command: '/Users/alice/.nvm/versions/node/v22.1.0/bin/npx',
         args: ['-y', '@scope/pkg@1.2.3', '--api-key', 'secret'],
       })
 
       await callTool(client, { name: 'search', arguments: {} })
 
-      const npxServerId = serverId('stdio|npx|@scope/pkg@1.2.3')
       assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{
-        id: npxServerId,
+        id: 'mcp_1',
         managed_by: 'client',
         transport: 'stdio',
         command: 'npx',
@@ -298,9 +299,10 @@ describe('AIGuard MCP integration', () => {
       await callTool(second, { name: 'search', arguments: {} })
 
       const servers = evaluate.getCalls().map(call => call.args[1].mcpServers[0])
-      assert.deepStrictEqual(servers.map(server => [server.id, server.transport]), [
-        [serverId('url|https://one.example.com'), 'sse'],
-        ['mcp_0f2f11f8cafdbcc5', 'stdio'],
+      // Each evaluation request numbers its own servers, so both have mcp_1.
+      assert.deepStrictEqual(servers.map(server => [server.id, server.transport, server.url ?? server.command]), [
+        ['mcp_1', 'sse', 'https://one.example.com/sse'],
+        ['mcp_1', 'stdio', 'uvx'],
       ])
     })
 
@@ -311,8 +313,8 @@ describe('AIGuard MCP integration', () => {
 
       await callTool(client, { name: 'search', arguments: {} })
 
-      const ids = evaluate.getCalls().map(call => call.args[1].mcpServers[0].id)
-      assert.deepStrictEqual(ids, [REMOTE_SERVER_ID, REMOTE_SERVER_ID])
+      const urls = evaluate.getCalls().map(call => call.args[1].mcpServers[0].url)
+      assert.deepStrictEqual(urls, [REMOTE_SERVER_URL, REMOTE_SERVER_URL])
     })
 
     it('does not change the call arguments', async () => {
@@ -1343,7 +1345,7 @@ describe('AIGuard MCP integration', () => {
         await callFromAgent(stdio(), { name: 'local-files' })
 
         assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{
-          id: serverId('stdio|npx|pkg'),
+          id: 'mcp_1',
           managed_by: 'client',
           transport: 'stdio',
           name: 'local-files',
@@ -1361,10 +1363,16 @@ describe('AIGuard MCP integration', () => {
         })
       }
 
-      it('uses the name in the ID only when no URL or command identifies the server', async () => {
+      it('sends a server that only its name identifies', async () => {
         await callFromAgent(createClient({ type: 'in_process' }), { name: 'atlassian' })
 
-        assert.strictEqual(evaluate.firstCall.args[1].mcpServers[0].id, 'mcp_4b1df2a2d821278c')
+        assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{
+          id: 'mcp_1',
+          managed_by: 'client',
+          transport: 'in_process',
+          name: 'atlassian',
+          tools: { search: 'search' },
+        }])
       })
 
       it('keeps one entry for each name on the same transport', async () => {
@@ -1405,7 +1413,7 @@ describe('AIGuard MCP integration', () => {
     const mcpServer = {
       id: REMOTE_SERVER_ID,
       managed_by: 'client',
-      url: 'https://mcp.example.com',
+      url: REMOTE_SERVER_URL,
       transport: 'streamable_http',
     }
 
@@ -1645,14 +1653,14 @@ describe('AIGuard MCP integration', () => {
         const [messages, opts] = evaluations[1].args
         assert.deepStrictEqual(messages[0].tool_calls[0].function, { name: 'search', arguments: '{"q":"x"}' })
         assert.deepStrictEqual(opts.mcpServers, [{
-          id: 'mcp_0f2f11f8cafdbcc5',
+          id: 'mcp_1',
           managed_by: 'client',
           transport: 'stdio',
           command: 'uvx',
           args: ['mcp-example'],
           tools: { search: 'search' },
         }])
-        assert.strictEqual(messages[0].tool_calls[0].mcp.server_id, 'mcp_0f2f11f8cafdbcc5')
+        assert.strictEqual(messages[0].tool_calls[0].mcp.server_id, 'mcp_1')
 
         // The mark of the first connection stays, so a call on that connection still skips its check.
         assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root), undefined)
@@ -1719,14 +1727,11 @@ describe('AIGuard MCP integration', () => {
       await ctx.onResult(body)
 
       const [messages, opts] = evaluate.firstCall.args
-      const githubId = serverId('url|https://github.example.com')
-      assert.deepStrictEqual(messages[1].tool_calls.map(toolCall => toolCall.mcp.server_id), [
-        githubId,
-        'mcp_0f2f11f8cafdbcc5',
-      ])
-      assert.deepStrictEqual(opts.mcpServers.map(server => [server.id, server.tools]), [
-        [githubId, { github__search: 'search' }],
-        ['mcp_0f2f11f8cafdbcc5', { 'jira-search': 'search' }],
+      // Two different servers of one request get two entries, in the order of their tool calls.
+      assert.deepStrictEqual(messages[1].tool_calls.map(toolCall => toolCall.mcp.server_id), ['mcp_1', 'mcp_2'])
+      assert.deepStrictEqual(opts.mcpServers.map(server => [server.id, server.url ?? server.command, server.tools]), [
+        ['mcp_1', 'https://github.example.com/mcp', { github__search: 'search' }],
+        ['mcp_2', 'uvx', { 'jira-search': 'search' }],
       ])
 
       // Each client consumes its own mark.
@@ -1734,6 +1739,115 @@ describe('AIGuard MCP integration', () => {
       assert.strictEqual(await callTool(github, { name: 'search', arguments: { q: 'x' } }, root), undefined)
       sinon.assert.calledOnce(evaluate)
     })
+
+    it('does not link when the model request span is the root of its trace', async () => {
+      const [tool] = listTools(remote, ['search'])
+      // The OpenAI request span is the root: no outer operation keeps the marks for a later callTool.
+      const { root } = createTrace()
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, root)
+
+      await ctx.onResult(chatBody('search', '{"q":"x"}'))
+      await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root)
+
+      sinon.assert.calledTwice(evaluate)
+      assert.strictEqual(evaluate.firstCall.args[0][1].tool_calls[0].mcp, undefined)
+      assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1], 'mcpServers'), false)
+      // The later callTool gets its own check.
+      assert.deepStrictEqual(evaluate.secondCall.args[1].mcpServers, [{ ...mcpServer, tools: { search: 'search' } }])
+    })
+
+    it('links when the model request span has a parent span', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, span())
+
+      await ctx.onResult(chatBody('search', '{"q":"x"}'))
+      await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root)
+
+      sinon.assert.calledOnce(evaluate)
+      assert.deepStrictEqual(evaluate.firstCall.args[0][1].tool_calls[0].mcp, { server_id: REMOTE_SERVER_ID })
+    })
+
+    it('gives one entry to two tool calls of one server, in the history and in the response', async () => {
+      const [search, read] = listTools(remote, ['search', 'read'])
+      const { span } = createTrace()
+      const ctx = interceptChat({
+        messages: [
+          { role: 'user', content: 'Find x' },
+          {
+            role: 'assistant',
+            tool_calls: [{ id: 'call_h', type: 'function', function: { name: 'read', arguments: '{}' } }],
+          },
+          { role: 'tool', tool_call_id: 'call_h', content: 'x' },
+        ],
+        tools: [chatTool('search', search.inputSchema), chatTool('read', read.inputSchema)],
+      }, span())
+
+      await ctx.beforeResult()
+      await ctx.onResult(chatBody('search', '{"q":"x"}'))
+
+      const [input, output] = evaluate.getCalls().map(call => call.args)
+      assert.deepStrictEqual(input[1].mcpServers, [{ ...mcpServer, tools: { read: 'read' } }])
+      assert.deepStrictEqual(output[1].mcpServers, [{ ...mcpServer, tools: { read: 'read', search: 'search' } }])
+      const references = output[0].flatMap(message => message.tool_calls ?? []).map(toolCall => toolCall.mcp)
+      assert.deepStrictEqual(references, [{ server_id: 'mcp_1' }, { server_id: 'mcp_1' }])
+    })
+
+    // The chat completions tool runner of openai (src/lib/AbstractChatCompletionRunner.ts) gives each
+    // model request new tool objects, with the parameters object of the application.
+    for (const stream of [false, true]) {
+      it(`links the tools that the chat completions tool runner sends (stream: ${stream})`, async () => {
+        mcp.disable()
+        openai.disable()
+        openai.enable({ evaluate }, true, stream, true)
+        mcp.enable({ evaluate }, true)
+        const [tool] = listTools(remote, ['search'])
+        const { root, span } = createTrace()
+        const runnerTool = {
+          type: 'function',
+          function: { name: 'search', parameters: tool.inputSchema, description: undefined, strict: undefined },
+        }
+        const ctx = interceptChat({
+          messages: [{ role: 'user', content: 'Find x' }],
+          tools: [runnerTool],
+          tool_choice: 'auto',
+          stream,
+        }, span())
+
+        if (stream) {
+          const chunk = {
+            choices: [{
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [{
+                  index: 0,
+                  id: 'call_model',
+                  type: 'function',
+                  function: { name: 'search', arguments: '{"q":"x"}' },
+                }],
+              },
+              finish_reason: 'tool_calls',
+            }],
+          }
+          const body = await ctx.onResult(new FakeStream([chunk]))
+          for await (const received of body) assert.ok(received)
+        } else {
+          await ctx.onResult(chatBody('search', '{"q":"x"}'))
+        }
+        // The runner runs the tool after the response evaluation, in the same trace.
+        assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root), undefined)
+
+        sinon.assert.calledOnce(evaluate)
+        assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{ ...mcpServer, tools: { search: 'search' } }])
+      })
+    }
 
     it('falls back to the callTool check for cloned schemas', async () => {
       const [tool] = listTools(remote, ['search'])

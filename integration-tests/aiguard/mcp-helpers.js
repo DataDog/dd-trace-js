@@ -1,7 +1,6 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { createHash } = require('node:crypto')
 const path = require('node:path')
 
 const express = require('express')
@@ -14,20 +13,16 @@ const { executeRequest } = require('./util')
 // Every value that AI Guard must never receive contains this marker. mcp-app.js uses the same value.
 const SECRET = 'SECRET-VALUE'
 const LOCAL_ID = /^dd_mcp_[0-9a-f]{32}$/
-const LOCAL_ORIGIN = /^http:\/\/127\.0\.0\.1:\d+$/
-
-/**
- * The server ID rule of the wire contract, computed independently of the tracer.
- *
- * @param {string} key
- */
-function serverId (key) {
-  return 'mcp_' + createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 16)
+// The URLs of the remote servers of mcp-app.js, without their query and fragment.
+const LOCAL_URLS = {
+  sse: /^http:\/\/127\.0\.0\.1:\d+\/sse$/,
+  streamable_http: /^http:\/\/127\.0\.0\.1:\d+\/mcp\/server$/,
 }
 
 /**
  * A chat completions model that calls the first tool with the JSON after "CALL " in the last
- * user message, and answers "done" once it gets the tool result.
+ * user message, and answers "done" once it gets the tool result. A streamed request gets the same
+ * message in one chunk.
  *
  * @returns {Promise<import('node:http').Server>}
  */
@@ -35,38 +30,48 @@ function startModelMock () {
   const app = express()
   app.use(express.json())
   app.post('/v1/chat/completions', (req, res) => {
-    const { messages = [], tools = [], model } = req.body
-    const base = {
-      id: 'chatcmpl-mcp',
-      object: 'chat.completion',
-      created: 0,
-      model,
-      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-    }
+    const { messages = [], tools = [], model, stream } = req.body
+    const base = { id: 'chatcmpl-mcp', created: 0, model }
+    let message
+    let finishReason
     if (messages.at(-1)?.role === 'tool' || tools.length === 0) {
-      const message = { role: 'assistant', content: 'done' }
-      res.json({ ...base, choices: [{ index: 0, message, finish_reason: 'stop' }] })
+      message = { role: 'assistant', content: 'done' }
+      finishReason = 'stop'
+    } else {
+      const user = messages.findLast(message => message.role === 'user')
+      const content = typeof user?.content === 'string' ? user.content : ''
+      const args = content.startsWith('CALL ') ? content.slice(5) : '{}'
+      message = {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{
+          id: 'call_mcp_1',
+          type: 'function',
+          function: { name: tools[0].function.name, arguments: args },
+        }],
+      }
+      finishReason = 'tool_calls'
+    }
+
+    if (stream) {
+      const delta = message.tool_calls
+        ? { ...message, tool_calls: message.tool_calls.map((toolCall, index) => ({ index, ...toolCall })) }
+        : message
+      const chunk = {
+        ...base,
+        object: 'chat.completion.chunk',
+        choices: [{ index: 0, delta, finish_reason: finishReason }],
+      }
+      res.setHeader('content-type', 'text/event-stream')
+      res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`)
       return
     }
 
-    const user = messages.findLast(message => message.role === 'user')
-    const content = typeof user?.content === 'string' ? user.content : ''
-    const args = content.startsWith('CALL ') ? content.slice(5) : '{}'
     res.json({
       ...base,
-      choices: [{
-        index: 0,
-        message: {
-          role: 'assistant',
-          content: null,
-          tool_calls: [{
-            id: 'call_mcp_1',
-            type: 'function',
-            function: { name: tools[0].function.name, arguments: args },
-          }],
-        },
-        finish_reason: 'tool_calls',
-      }],
+      object: 'chat.completion',
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      choices: [{ index: 0, message, finish_reason: finishReason }],
     })
   })
   return new Promise(resolve => {
@@ -219,17 +224,20 @@ function useMcpApp (dependencies) {
 }
 
 /**
- * Returns the server entry that a call of the mcp-app.js server of a transport kind must send.
+ * Returns the server entry that a call of the mcp-app.js server of a transport kind must send. A
+ * request with one server gives it the ID mcp_1.
  *
  * @param {string} transport
- * @param {{ url?: string }} sent The sent entry. It gives the local origin of a remote server.
+ * @param {{ url?: string }} sent The sent entry. It gives the local port of a remote server.
  * @param {string} [name]
  */
 function expectedServer (transport, sent, name) {
+  // The stdio server runs with the Node.js executable. Only its program name is sent, and the
+  // arguments are not a package, so none is sent.
   const server = transport === 'stdio'
-    ? { id: serverId(`stdio|${process.execPath}`), managed_by: 'client', transport, command: process.execPath }
-    : { id: serverId(`url|${sent.url}`), managed_by: 'client', transport, url: sent.url }
-  if (transport !== 'stdio') assert.match(String(sent.url), LOCAL_ORIGIN)
+    ? { id: 'mcp_1', managed_by: 'client', transport, command: path.basename(process.execPath) }
+    : { id: 'mcp_1', managed_by: 'client', transport, url: sent.url }
+  if (transport !== 'stdio') assert.match(String(sent.url), LOCAL_URLS[transport])
   return { ...server, ...(name && { name }), tools: { write_file: 'write_file' } }
 }
 
@@ -328,12 +336,11 @@ function itChecksAgentsMcpToolCalls (harness, blockedToolOutputs) {
 
 module.exports = {
   LOCAL_ID,
-  LOCAL_ORIGIN,
+  LOCAL_URLS,
   SECRET,
   expectedServer,
   itChecksAgentsMcpToolCalls,
   itReportsAgentsMcpServerName,
-  serverId,
   startModelMock,
   useMcpApp,
 }

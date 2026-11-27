@@ -11,7 +11,7 @@ const msgpack = require('@msgpack/msgpack')
 const { after, before, beforeEach, describe, it } = require('mocha')
 
 const { spawnProcAndExpectExit } = require('../helpers')
-const { LOCAL_ORIGIN, expectedServer, itChecksAgentsMcpToolCalls, serverId, useMcpApp } = require('./mcp-helpers')
+const { LOCAL_URLS, expectedServer, itChecksAgentsMcpToolCalls, useMcpApp } = require('./mcp-helpers')
 
 const SDKS = ['v1', 'v2']
 
@@ -146,7 +146,7 @@ describe('AIGuard MCP client tool calls', () => {
       assert.deepStrictEqual((await state()).stdio, ['stdio:pkg'])
       const [evaluation] = attributes()
       assert.deepStrictEqual(assertDirectCall(evaluation, 'pkg'), {
-        id: serverId('stdio|npx|@scope/pkg@1.2.3'),
+        id: 'mcp_1',
         managed_by: 'client',
         transport: 'stdio',
         command: 'npx',
@@ -163,7 +163,9 @@ describe('AIGuard MCP client tool calls', () => {
       const [first, second] = attributes()
       assert.strictEqual(assertDirectCall(first, 'one').transport, 'stdio')
       assert.strictEqual(assertDirectCall(second, 'two').transport, 'sse')
-      assert.notStrictEqual(first.mcp_servers[0].id, second.mcp_servers[0].id)
+      // Each evaluation request numbers its own servers. Policies identify the server from its data.
+      assert.deepStrictEqual([first.mcp_servers[0].id, second.mcp_servers[0].id], ['mcp_1', 'mcp_1'])
+      assert.notDeepStrictEqual(first.mcp_servers[0], second.mcp_servers[0])
     })
 
     it('keeps the MCP span of an allowed call and creates none for a blocked call', async () => {
@@ -351,7 +353,7 @@ describe('AIGuard MCP client tool calls', () => {
         assert.strictEqual(response.status, 200)
         assert.strictEqual(response.body.result, 'wrote idn')
         assert.deepStrictEqual((await state()).inProcess, ['streamable_http:idn'])
-        // No key identifies the server, so the call gets the evaluation of an ordinary tool call.
+        // No URL, command or name identifies the server, so the call gets the evaluation of an ordinary tool call.
         const evaluations = attributes()
         assert.strictEqual(evaluations.length, 1)
         assert.ok(!Object.hasOwn(evaluations[0], 'mcp_servers'))
@@ -388,9 +390,9 @@ describe('AIGuard MCP client tool calls', () => {
         assert.strictEqual(directCalls().length, 0)
         assert.ok(!Object.hasOwn(evaluations[0], 'mcp_servers'))
         const [server] = evaluations[1].mcp_servers
-        assert.match(server.url, LOCAL_ORIGIN)
+        assert.match(server.url, LOCAL_URLS.streamable_http)
         assert.deepStrictEqual(evaluations[1].mcp_servers, [{
-          id: serverId(`url|${server.url}`),
+          id: 'mcp_1',
           managed_by: 'client',
           url: server.url,
           transport: 'streamable_http',
@@ -452,7 +454,69 @@ describe('AIGuard MCP client tool calls', () => {
           assert.strictEqual(attributes().length, 2)
           assert.strictEqual(directCalls().length, 0)
         })
+
+      it(`links the tool calls of the chat completions tool runner (${sdk})`, async () => {
+        const response = await get(`/mcp/runtools?sdk=${sdk}&text=runner`)
+
+        assert.strictEqual(response.status, 200)
+        assert.deepStrictEqual(response.body, { blocked: false, content: 'done', calls: ['wrote runner'] })
+        assert.deepStrictEqual((await state()).inProcess, ['streamable_http:runner'])
+        // Two model calls make four evaluations. The runner keeps the listed parameters object, so the
+        // response links the tool call and the callTool of the runner needs no evaluation.
+        const evaluations = attributes()
+        assert.strictEqual(evaluations.length, 4)
+        assert.strictEqual(directCalls().length, 0)
+        // The response of the first model call, then the input and the response of the second model
+        // call, because their history has the tool call.
+        const linked = mcpEvaluations()
+        assert.strictEqual(linked.length, 3)
+        for (const evaluation of linked) {
+          assert.deepStrictEqual(evaluation.mcp_servers.map(server => [server.id, server.tools]), [
+            ['mcp_1', { write_file: 'write_file' }],
+          ])
+          const references = evaluation.messages.flatMap(message => message.tool_calls ?? [])
+          assert.deepStrictEqual(references.map(toolCall => toolCall.mcp), [{ server_id: 'mcp_1' }])
+        }
+        assertNoSecrets()
+      })
+
+      it(`checks each call of the streaming tool runner itself when stream analysis is off (${sdk})`, async () => {
+        const response = await get(`/mcp/runtools?sdk=${sdk}&text=runner&stream=true`)
+
+        assert.strictEqual(response.status, 200)
+        assert.deepStrictEqual(response.body.calls, ['wrote runner'])
+        // Without stream analysis, the streamed response gets no evaluation, so the callTool check runs.
+        assert.strictEqual(directCalls().length, 1)
+        assertDirectCall(directCalls()[0], 'runner')
+      })
     }
+
+    describe('with stream analysis on', () => {
+      before(() => {
+        harness.envOverrides = { DD_AI_GUARD_ANALYZE_STREAM_RESPONSES_ENABLED: 'true' }
+      })
+
+      after(() => {
+        harness.envOverrides = {}
+      })
+
+      beforeEach(harness.startApp)
+
+      for (const sdk of SDKS) {
+        it(`links the tool calls of the streaming chat completions tool runner (${sdk})`, async () => {
+          const response = await get(`/mcp/runtools?sdk=${sdk}&text=runner&stream=true`)
+
+          assert.strictEqual(response.status, 200)
+          assert.deepStrictEqual(response.body, { blocked: false, content: 'done', calls: ['wrote runner'] })
+          assert.strictEqual(attributes().length, 4)
+          assert.strictEqual(directCalls().length, 0)
+          const [output] = mcpEvaluations()
+          assert.deepStrictEqual(output.mcp_servers.map(server => server.id), ['mcp_1'])
+          assert.deepStrictEqual(output.messages.at(-1).tool_calls[0].mcp, { server_id: 'mcp_1' })
+          assertNoSecrets()
+        })
+      }
+    })
 
     describe('of @openai/agents 0.14.3, which uses MCP v1', () => {
       // This version gives the model the text of the tool error. Its streamable HTTP server object

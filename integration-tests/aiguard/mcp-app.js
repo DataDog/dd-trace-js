@@ -197,7 +197,9 @@ const mcpListener = mcpApp.listen(0, '127.0.0.1')
  */
 function streamableHttpUrl () {
   const { port } = /** @type {import('net').AddressInfo} */ (mcpListener.address())
-  return new URL(`http://127.0.0.1:${port}/mcp/${SECRET}?token=${SECRET}#${SECRET}`)
+  // AI Guard gets the path of the URL. The query and the fragment have the secret, and AI Guard never
+  // gets them.
+  return new URL(`http://127.0.0.1:${port}/mcp/server?token=${SECRET}#${SECRET}`)
 }
 
 /**
@@ -219,8 +221,9 @@ function createTransport (kind, sdkName) {
         cwd: __dirname,
       })
     case 'npx':
+      // The full path of the command. AI Guard gets only its program name.
       return new sdk.StdioClientTransport({
-        command: 'npx',
+        command: path.join(npxDir, 'npx'),
         args: ['-y', '@scope/pkg@1.2.3', '--api-key', SECRET],
         // The fake npx runs with the node binary of this process.
         env: { ...env, PATH: [npxDir, path.dirname(process.execPath)].join(path.delimiter) },
@@ -584,6 +587,41 @@ app.get('/mcp/openai', async (req, res) => {
     sendError(res, error)
   } finally {
     if (reconnect) await client?.close()
+  }
+})
+
+// The chat completions tool runner of openai calls the model, runs the MCP tool and calls the model
+// again with the result. The runner gives the model a new tool object, but it keeps the listed
+// parameters object. With stream=true, the streaming runner reads the response as a stream.
+app.get('/mcp/runtools', async (req, res) => {
+  try {
+    const client = await connect('streamable_http', sdkOf(req))
+    const { tools } = await client.listTools()
+    const tool = tools.find(candidate => candidate.name === 'write_file')
+    const calls = []
+    const runner = openai.chat.completions.runTools({
+      model: 'gpt-4o-mini',
+      stream: req.query.stream === 'true',
+      messages: [{ role: 'user', content: `CALL ${JSON.stringify({ text: String(req.query.text) })}` }],
+      tools: [{
+        type: 'function',
+        function: {
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.inputSchema,
+          parse: JSON.parse,
+          function: async args => {
+            const result = await client.callTool({ name: tool.name, arguments: args })
+            calls.push(result.content[0].text)
+            return result.content[0].text
+          },
+        },
+      }],
+    })
+    const content = await runner.finalContent()
+    res.json({ blocked: false, content, calls })
+  } catch (error) {
+    sendError(res, error)
   }
 })
 

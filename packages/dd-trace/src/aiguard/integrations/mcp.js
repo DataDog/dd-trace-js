@@ -7,7 +7,7 @@ const { channel, tracingChannel } = require('dc-polyfill')
 
 const { storage } = require('../../../../datadog-core')
 const log = require('../../log')
-const { activeTrace, consumeMark, createClientServer, recordListedTools } = require('../mcp')
+const { RequestServers, activeTrace, consumeMark, createClientServer, recordListedTools } = require('../mcp')
 const { SOURCE_AUTO } = require('../tags')
 
 const callToolInterceptChannel = channel('dd-trace:mcp:callTool:intercept')
@@ -43,7 +43,7 @@ const WRITE_TEXT = 1
 const WRITE_VALUE = 2
 const LEAVE = 3
 
-/** @typedef {import('../mcp').McpServer} McpServer */
+/** @typedef {import('../mcp').ClientServer} ClientServer */
 /** @typedef {import('../mcp').TransportInfo} TransportInfo */
 
 /**
@@ -76,7 +76,7 @@ const LEAVE = 3
  * @property {Set<object>} ancestors
  */
 
-/** @type {WeakMap<object, Map<string|undefined, McpServer|undefined>>} */
+/** @type {WeakMap<object, Map<string|undefined, ClientServer|undefined>>} */
 const serversByTransport = new WeakMap()
 
 let isEnabled = false
@@ -154,7 +154,7 @@ function getConfiguredServerName () {
  * @param {unknown} transport
  * @param {TransportInfo|undefined} info
  * @param {string} [name] The configured server name.
- * @returns {McpServer|undefined}
+ * @returns {ClientServer|undefined}
  */
 function resolveServer (transport, info, name) {
   if (transport === null || typeof transport !== 'object') return createClientServer(info, name)
@@ -248,11 +248,13 @@ function evaluateToolCall (ctx) {
   const toolCall = { id: `dd_mcp_${randomUUID().replaceAll('-', '')}`, function: { name, arguments: args } }
   const messages = [{ role: 'assistant', tool_calls: [toolCall] }]
   const server = resolveServer(ctx.transport, ctx.transportInfo, getConfiguredServerName())
-  // A server that no key identifies gets the evaluation of an ordinary tool call.
+  // No policy can identify a server without a URL, a command or a name, so its call gets the
+  // evaluation of an ordinary tool call.
   if (!server) return aiguard.evaluate(messages, opts)
 
-  toolCall.mcp = { server_id: server.id }
-  return aiguard.evaluate(messages, { ...opts, mcpServers: [{ ...server, tools: { [name]: name } }] })
+  const servers = new RequestServers()
+  toolCall.mcp = { server_id: servers.reference(server, name, name) }
+  return aiguard.evaluate(messages, { ...opts, mcpServers: servers.list() })
 }
 
 /**
