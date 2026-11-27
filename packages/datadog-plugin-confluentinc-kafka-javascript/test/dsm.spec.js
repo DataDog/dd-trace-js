@@ -14,7 +14,7 @@ const { computePathwayHash } = require('../../dd-trace/src/datastreams/pathway')
 const { ENTRY_PARENT_HASH, DataStreamsProcessor } = require('../../dd-trace/src/datastreams/processor')
 const processTags = require('../../dd-trace/src/process-tags')
 const propagationHash = require('../../dd-trace/src/propagation-hash')
-const { waitForTopicReady } = require('./helpers')
+const { connectAndWaitForClusterId, waitForTopicReady } = require('./helpers')
 
 const getDsmPathwayHash = (testTopic, isProducer, parentHash, clusterId) => {
   let edgeTags
@@ -99,7 +99,7 @@ describe('Plugin', () => {
           consumer = kafka.consumer({
             kafkaJS: { groupId, fromBeginning: true },
           })
-          await consumer.connect()
+          await connectAndWaitForClusterId(consumer)
           await consumer.subscribe({ topic: testTopic })
         })
 
@@ -127,27 +127,6 @@ describe('Plugin', () => {
             const messages = [{ key: 'consumerDSM1', value: 'test2' }]
             await sendMessages(kafka, testTopic, messages)
             assert.strictEqual(setDataStreamsContextSpy.args[0][0].hash, expectedProducerHash)
-          })
-
-          it('Should give the first native produce after ready the pathway hash of later ones', async () => {
-            const producer = new nativeApi.Producer({ 'bootstrap.servers': '127.0.0.1:9092', dr_cb: true })
-            const hashes = []
-            const produce = () => {
-              producer.produce(testTopic, null, Buffer.from('native'), 'native-key')
-              hashes.push(setDataStreamsContextSpy.lastCall.args[0].hash)
-            }
-
-            await /** @type {Promise<void>} */ (new Promise((resolve, reject) => {
-              producer.once('ready', () => {
-                produce()
-                resolve()
-              })
-              producer.connect({}, (error) => { if (error) reject(error) })
-            }))
-            produce()
-            await new Promise((resolve) => producer.disconnect(resolve))
-
-            assert.deepStrictEqual(hashes, [expectedProducerHash, expectedProducerHash])
           })
 
           it('Should set a checkpoint on consume (eachMessage)', async () => {
@@ -256,29 +235,17 @@ describe('Plugin', () => {
 
             await consumerRunPromise
 
-            // wait for the message to be processed before continuing
-            await sendMessages(kafka, testTopic, messages)
-            await messageProcessedPromise
-            await consumer.disconnect()
+            await Promise.all([sendMessages(kafka, testTopic, messages), messageProcessedPromise])
 
             for (const call of setOffsetSpy.getCalls()) {
               assert.notStrictEqual(call.args[0]?.type, 'kafka_commit')
             }
 
-            const newConsumer = kafka.consumer({
-              kafkaJS: { groupId, fromBeginning: true, autoCommit: false },
-            })
-            await newConsumer.connect()
-            await sendMessages(kafka, testTopic, [{ key: 'key1', value: 'test2' }])
-            await newConsumer.run({
-              eachMessage: async () => {
-                await newConsumer.disconnect()
-              },
-            })
             setOffsetSpy.resetHistory()
-            await newConsumer.commitOffsets()
+            await consumer.commitOffsets([{ ...commitMeta, offset: String(commitMeta.offset + 1) }])
 
             // Check our work
+            sinon.assert.calledOnce(setOffsetSpy)
             const runArg = setOffsetSpy.lastCall.args[0]
             assert.strictEqual(runArg?.offset, commitMeta.offset)
             assert.strictEqual(runArg?.partition, commitMeta.partition)
@@ -396,7 +363,7 @@ describe('Plugin', () => {
 
 async function sendMessages (kafka, topic, messages) {
   const producer = kafka.producer()
-  await producer.connect()
+  await connectAndWaitForClusterId(producer)
   await producer.send({
     topic,
     messages,
