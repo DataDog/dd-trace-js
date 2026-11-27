@@ -1,6 +1,8 @@
 'use strict'
 
-const externals = {
+const azureFunctionsCoreTools = [{ name: 'azure-functions-core-tools', version: '4', integrationOnly: true }]
+
+module.exports = {
   '@aws/durable-execution-sdk-js': [
     {
       name: '@aws/durable-execution-sdk-js-testing',
@@ -101,6 +103,8 @@ const externals = {
       versions: ['>=3.422.0', '>=3.785.0'],
     },
   ],
+  'azure-durable-functions': azureFunctionsCoreTools,
+  'azure-functions': azureFunctionsCoreTools,
   bullmq: [
     {
       name: 'ioredis',
@@ -842,12 +846,3 @@ const externals = {
     },
   ],
 }
-
-const fixtures = {
-  'azure-functions-core-tools': {
-    range: '4',
-    specs: 'packages/datadog-plugin-@(azure-functions|azure-durable-functions)/test/integration-test/**/*.spec.js',
-  },
-}
-
-module.exports = { externals, fixtures }
