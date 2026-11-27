@@ -20,9 +20,10 @@ function enable (tracer, config) {
     const block = config.aiguard.DD_AI_GUARD_BLOCK !== false
     const analyzeStreamResponses = config.aiguard.DD_AI_GUARD_ANALYZE_STREAM_RESPONSES_ENABLED
     const mcpEnabled = config.aiguard.DD_AI_GUARD_MCP_ENABLED !== false
+    const disabledIntegrations = config.aiguard.DD_AI_GUARD_DISABLED_INTEGRATIONS
 
     incomingHttpRequestStart.subscribe(onIncomingHttpRequestStart)
-    integrations.enable(aiguard, block, analyzeStreamResponses, mcpEnabled)
+    integrations.enable(aiguard, block, analyzeStreamResponses, disabledIntegrations, mcpEnabled)
 
     isEnabled = true
   } catch (err) {

@@ -150,7 +150,6 @@ describe('AI Guard client transport', () => {
       { data: { attributes: { messages, meta } } },
       { data: { attributes: { messages, meta } } },
     ])
-    assert.ok(!Object.hasOwn(received[1].body.data.attributes, 'mcp_servers'))
   })
 
   it('uses direct transport without relying on global fetch when no proxy is configured', async () => {

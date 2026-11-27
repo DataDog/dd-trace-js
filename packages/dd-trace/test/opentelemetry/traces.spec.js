@@ -3,7 +3,9 @@
 const assert = require('node:assert/strict')
 const http = require('node:http')
 const https = require('node:https')
+const { format, inspect } = require('node:util')
 
+const msgpack = require('@msgpack/msgpack')
 const { describe, it, beforeEach, afterEach } = require('mocha')
 const sinon = require('sinon')
 const proxyquire = require('proxyquire')
@@ -13,8 +15,12 @@ require('../setup/core')
 const { assertObjectContains } = require('../../../../integration-tests/helpers')
 const { HTTP_STATUS_CODE } = require('../../../../ext/tags')
 const { getConfigFresh } = require('../helpers/config')
+const { AgentEncoder } = require('../../src/encode/0.4')
 const id = require('../../src/id')
+const log = require('../../src/log')
+const { MAX_SIZE, MsgpackChunk, OverflowError } = require('../../src/msgpack')
 const { createOtlpSpanStatsExporter } = require('../../src/opentelemetry/metrics')
+const { getProtobufTypes } = require('../../src/opentelemetry/otlp/protobuf_loader')
 const OtlpHttpTraceExporter = require('../../src/opentelemetry/trace/otlp_http_trace_exporter')
 const { createOtlpTraceExporter } = require('../../src/opentelemetry/trace')
 const { HTTP_STATUS_ERROR, applyHttpOtelSemantics } = require('../../src/plugins/util/http-otel-semantics')
@@ -22,6 +28,19 @@ const processTags = require('../../src/process-tags')
 const { SpanBuckets } = require('../../src/span_stats')
 
 const identityRefreshChannel = channel('datadog:identity:refresh')
+const { protoTraceService } = getProtobufTypes()
+
+/**
+ * Decodes an OTLP protobuf trace payload into a plain object. Longs become numbers so
+ * nanosecond timestamps compare equal to the DD span numbers they were encoded from,
+ * and bytes fields stay Buffers.
+ *
+ * @param {Buffer} payload - The protobuf-encoded ExportTraceServiceRequest
+ * @returns {object} Decoded request
+ */
+function decodeProtobufPayload (payload) {
+  return protoTraceService.toObject(protoTraceService.decode(payload), { longs: Number })
+}
 
 const OTEL_ENV_KEYS = [
   'OTEL_TRACES_EXPORTER',
@@ -95,7 +114,9 @@ describe('OpenTelemetry Traces', () => {
         const mockReq = {
           write: (data) => { capturedPayload = data },
           end: () => {
-            const decoded = JSON.parse(capturedPayload.toString())
+            const decoded = capturedHeaders['Content-Type'] === 'application/x-protobuf'
+              ? decodeProtobufPayload(capturedPayload)
+              : JSON.parse(capturedPayload.toString())
             validator(decoded, capturedHeaders)
             validatorCalled = true
           },
@@ -137,6 +158,22 @@ describe('OpenTelemetry Traces', () => {
     return createOtlpTraceExporter(getConfigFresh())
   }
 
+  /**
+   * Exports one span through an exporter built from `env` and returns the captured request.
+   * Assertions run on the result rather than inside the request stub, where the exporter
+   * would swallow their errors.
+   *
+   * @param {Record<string, string>} env - Extra environment variables
+   */
+  function exportAndCapture (env) {
+    let request
+    const verify = mockOtlpExport((decoded, headers) => { request = { decoded, headers } })
+    const exporter = buildExporter({ OTEL_TRACES_EXPORTER: 'otlp', ...env })
+    exporter.export([createMockSpan()])
+    verify()
+    return { exporter, ...request, otlpSpan: request.decoded.resourceSpans[0].scopeSpans[0].spans[0] }
+  }
+
   beforeEach(() => {
     originalEnv = { ...process.env }
     // Clear OTEL env vars that may be set by the host environment to prevent test pollution.
@@ -150,7 +187,6 @@ describe('OpenTelemetry Traces', () => {
 
   describe('Transformer', () => {
     const OtlpTraceTransformer = require('../../src/opentelemetry/trace/otlp_transformer')
-    const { getProtobufTypes } = require('../../src/opentelemetry/otlp/protobuf_loader')
     const { protoSpanKind } = getProtobufTypes()
     const {
       SPAN_KIND_UNSPECIFIED,
@@ -192,7 +228,7 @@ describe('OpenTelemetry Traces', () => {
     }
 
     it('transforms a basic span to OTLP JSON format', () => {
-      const transformer = new OtlpTraceTransformer({ 'service.name': 'test-service' })
+      const transformer = new OtlpTraceTransformer({ 'service.name': 'test-service' }, 'http/json')
       const span = createMockSpan()
 
       const decoded = decodePayload(transformer.transformSpans([span]))
@@ -232,7 +268,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('exports W3C tracestate and the sampled flag as first-class OTLP fields', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
       const traceState = 'dd=s:1,ot=rv:ef284ace7a91e1;th:e6666666666668'
       const span = createMockSpan({
         trace_state: traceState,
@@ -248,7 +284,7 @@ describe('OpenTelemetry Traces', () => {
 
     for (const priority of [-1, 0, 1, 2, undefined]) {
       it(`exports the sampled flag for priority ${priority}`, () => {
-        const transformer = new OtlpTraceTransformer({})
+        const transformer = new OtlpTraceTransformer({}, 'http/json')
         const span = createMockSpan({ metrics: { _sampling_priority_v1: priority } })
         const decoded = decodePayload(transformer.transformSpans([span]))
         const otlpSpan = decoded.resourceSpans[0].scopeSpans[0].spans[0]
@@ -259,7 +295,7 @@ describe('OpenTelemetry Traces', () => {
     }
 
     it('maps span kind correctly', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
 
       const kinds = ['internal', 'server', 'client', 'producer', 'consumer']
       const expected = [SPAN_KIND_INTERNAL, SPAN_KIND_SERVER, SPAN_KIND_CLIENT, SPAN_KIND_PRODUCER, SPAN_KIND_CONSUMER]
@@ -272,7 +308,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('defaults to SPAN_KIND_UNSPECIFIED when no span.kind', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
       const span = createMockSpan({ meta: {} })
 
       const decoded = decodePayload(transformer.transformSpans([span]))
@@ -280,7 +316,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('maps error status correctly', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
 
       const okSpan = createMockSpan({ error: 0 })
       const okDecoded = decodePayload(transformer.transformSpans([okSpan]))
@@ -295,7 +331,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('combines error.type and error.message in status message', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
 
       const span = createMockSpan({
         error: 1,
@@ -309,7 +345,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('falls back to error.type when no error.message is present', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
 
       const span = createMockSpan({ error: 1, meta: { 'error.type': 'TypeError' } })
       const decoded = decodePayload(transformer.transformSpans([span]))
@@ -320,7 +356,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('omits parentSpanId for root spans (zero parent ID)', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
       const span = createMockSpan({ parent_id: id('0') })
 
       const decoded = decodePayload(transformer.transformSpans([span]))
@@ -330,7 +366,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('includes meta and metrics as attributes', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
       const span = createMockSpan({
         meta: {
           'http.method': 'POST',
@@ -355,8 +391,8 @@ describe('OpenTelemetry Traces', () => {
       })
     })
 
-    it('encodes meta_struct values as base64 bytesValue attributes', () => {
-      const transformer = new OtlpTraceTransformer({})
+    it('encodes meta_struct entries as base64 MessagePack bytes', () => {
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
       const span = createMockSpan({
         meta_struct: {
           '_dd.stack': { nodejs: [{ id: 1, text: 'fn', file: 'a.js', line: 10 }] },
@@ -367,21 +403,146 @@ describe('OpenTelemetry Traces', () => {
       const decoded = decodePayload(transformer.transformSpans([span]))
       const attrs = decoded.resourceSpans[0].scopeSpans[0].spans[0].attributes
 
-      const stackAttr = attrs.find(a => a.key === '_dd.stack')
-      assert.ok(stackAttr, '_dd.stack attribute should be present')
-      assert.notStrictEqual(stackAttr.value.bytesValue, undefined, '_dd.stack should have bytesValue')
-      const stackDecoded = JSON.parse(Buffer.from(stackAttr.value.bytesValue, 'base64').toString())
-      assert.deepStrictEqual(stackDecoded, { nodejs: [{ id: 1, text: 'fn', file: 'a.js', line: 10 }] })
+      for (const [key, expected] of Object.entries(span.meta_struct)) {
+        const attr = attrs.find(a => a.key === key)
+        assert.equal(typeof attr?.value.bytesValue, 'string', key)
+        assert.deepStrictEqual(msgpack.decode(Buffer.from(attr.value.bytesValue, 'base64')), expected)
+      }
+    })
 
-      const bodyAttr = attrs.find(a => a.key === 'http.request.body')
-      assert.ok(bodyAttr, 'http.request.body attribute should be present')
-      assert.notStrictEqual(bodyAttr.value.bytesValue, undefined, 'http.request.body should have bytesValue')
-      const bodyDecoded = JSON.parse(Buffer.from(bodyAttr.value.bytesValue, 'base64').toString())
-      assert.deepStrictEqual(bodyDecoded, { key: 'value' })
+    it('matches the v0.4 agent encoder for meta_struct edge cases', () => {
+      const circular = { keep: 'ok' }
+      circular.self = circular
+
+      const metaStruct = {
+        '_dd.stack': {
+          exploit: [{
+            id: 'stack-1',
+            language: 'nodejs',
+            frames: [{
+              id: 0,
+              file: 'app.js',
+              line: 42,
+              function: null,
+              class_name: undefined,
+              isNative: false,
+            }],
+          }],
+        },
+        'http.request.body': {
+          maxInt64Plus: 2 ** 63,
+          uint64Overflow: 2 ** 64,
+          hugePositive: 1e20,
+          minInt64Minus: -(2 ** 63) - 2048,
+          hugeNegative: -1e20,
+          notANumber: Number.NaN,
+          items: [1, null, undefined, 'two', 1, 'two'],
+          circular,
+        },
+        droppedNull: null,
+        droppedUndefined: undefined,
+      }
+
+      const span = createMockSpan({ meta_struct: metaStruct })
+
+      const agentEncoder = new AgentEncoder({ flush: () => {} })
+      agentEncoder.encode([span])
+      const agentSpan = msgpack.decode(agentEncoder.makePayload())[0][0]
+
+      const jsonTransformer = new OtlpTraceTransformer({}, 'http/json')
+      const protoTransformer = new OtlpTraceTransformer({}, 'http/protobuf')
+      const jsonAttrs = decodePayload(jsonTransformer.transformSpans([span]))
+        .resourceSpans[0].scopeSpans[0].spans[0].attributes
+      const protoAttrs = decodeProtobufPayload(protoTransformer.transformSpans([span]))
+        .resourceSpans[0].scopeSpans[0].spans[0].attributes
+
+      for (const attrs of [jsonAttrs, protoAttrs]) {
+        assert.strictEqual(attrs.find(a => a.key === 'droppedNull'), undefined)
+        assert.strictEqual(attrs.find(a => a.key === 'droppedUndefined'), undefined)
+      }
+
+      for (const key of ['_dd.stack', 'http.request.body']) {
+        const expectedBytes = Buffer.from(agentSpan.meta_struct[key])
+        const jsonBytes = Buffer.from(jsonAttrs.find(a => a.key === key).value.bytesValue, 'base64')
+        const protoBytes = Buffer.from(protoAttrs.find(a => a.key === key).value.bytesValue)
+
+        assert.deepStrictEqual(jsonBytes, expectedBytes, `http/json byte parity for ${key}`)
+        assert.deepStrictEqual(protoBytes, expectedBytes, `http/protobuf byte parity for ${key}`)
+      }
+
+      const decodedBody = msgpack.decode(protoAttrs.find(a => a.key === 'http.request.body').value.bytesValue)
+      assert.strictEqual(decodedBody.maxInt64Plus, 2 ** 63)
+      assert.strictEqual(decodedBody.uint64Overflow, 2 ** 64)
+      assert.strictEqual(decodedBody.hugePositive, 1e20)
+      assert.strictEqual(decodedBody.minInt64Minus, -(2 ** 63) - 2048)
+      assert.strictEqual(decodedBody.hugeNegative, -1e20)
+      assert.ok(Number.isNaN(decodedBody.notANumber))
+      assert.deepStrictEqual(decodedBody.items, [1, 'two', 1, 'two'])
+      assert.deepStrictEqual(decodedBody.circular, { keep: 'ok' })
+
+      const decodedStack = msgpack.decode(protoAttrs.find(a => a.key === '_dd.stack').value.bytesValue)
+      assert.deepStrictEqual(decodedStack.exploit[0].frames[0], {
+        id: 0,
+        file: 'app.js',
+        line: 42,
+        isNative: false,
+      })
+    })
+
+    it('ignores array meta_struct like the v0.4 agent encoder', () => {
+      const span = createMockSpan({ meta_struct: ['ignored'] })
+      const protoTransformer = new OtlpTraceTransformer({}, 'http/protobuf')
+      const protoAttrs = decodeProtobufPayload(protoTransformer.transformSpans([span]))
+        .resourceSpans[0].scopeSpans[0].spans[0].attributes
+
+      assert.strictEqual(protoAttrs.find(a => a.key === '0'), undefined)
+    })
+
+    it('drops oversized meta_struct entries on ERR_MSGPACK_CHUNK_OVERFLOW and logs an error', () => {
+      const logError = sinon.stub(log, 'error')
+      const originalReserve = MsgpackChunk.prototype.reserve
+      let triggered = false
+      sinon.stub(MsgpackChunk.prototype, 'reserve').callsFake(function (size) {
+        if (!triggered) {
+          triggered = true
+          throw new OverflowError(MAX_SIZE + 1)
+        }
+        return originalReserve.call(this, size)
+      })
+
+      const span = createMockSpan({
+        meta_struct: {
+          oversized: { data: 'too big' },
+          '_dd.stack': { nodejs: [{ id: 1, file: 'a.js', line: 10 }] },
+        },
+      })
+
+      const protoTransformer = new OtlpTraceTransformer({}, 'http/protobuf')
+      const attrs = decodeProtobufPayload(protoTransformer.transformSpans([span]))
+        .resourceSpans[0].scopeSpans[0].spans[0].attributes
+
+      assert.strictEqual(attrs.find(a => a.key === 'oversized'), undefined)
+      const stackAttr = attrs.find(a => a.key === '_dd.stack')
+      assert.ok(stackAttr, 'remaining meta_struct entries should still be encoded')
+      assert.deepStrictEqual(msgpack.decode(stackAttr.value.bytesValue), span.meta_struct['_dd.stack'])
+
+      sinon.assert.calledOnce(logError)
+      assert.match(logError.firstCall.args[0], /chunk cap/)
+      assert.strictEqual(logError.firstCall.args[1], 'oversized')
+      assert.strictEqual(logError.firstCall.args[2], MAX_SIZE)
+    })
+
+    it('rethrows non-overflow errors when encoding meta_struct', () => {
+      sinon.stub(MsgpackChunk.prototype, 'reserve').throws(new Error('unexpected failure'))
+
+      const span = createMockSpan({ meta_struct: { '_dd.stack': { nodejs: [] } } })
+      const protoTransformer = new OtlpTraceTransformer({}, 'http/protobuf')
+
+      assert.throws(() => protoTransformer.transformSpans([span]), { message: 'unexpected failure' })
     })
 
     it('excludes _dd.span_links and span.kind from attributes', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
       const span = createMockSpan({
         meta: {
           'span.kind': 'client',
@@ -399,7 +560,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('includes resource, service, type, and operation name as attributes', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
       const span = createMockSpan()
 
       const decoded = decodePayload(transformer.transformSpans([span]))
@@ -422,7 +583,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('transforms span events', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
       // Raw events carry startTime; the transformer derives timeUnixNano = round(startTime * 1e6).
       const span = createMockSpan({
         span_events: [{
@@ -450,7 +611,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('transforms span links from _dd.span_links JSON', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
       const links = JSON.stringify([{
         trace_id: 'aabbccddaabbccddaabbccddaabbccdd',
         span_id: '1122334455667788',
@@ -477,7 +638,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('maps timestamps correctly', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
       const beforeNs = Date.now() * 1e6
       const durationNs = 50000000 // 50ms
       const span = createMockSpan({
@@ -495,7 +656,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('handles empty span array', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
       const decoded = decodePayload(transformer.transformSpans([]))
 
       assert.strictEqual(decoded.resourceSpans.length, 1)
@@ -503,7 +664,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('handles multiple spans', () => {
-      const transformer = new OtlpTraceTransformer({})
+      const transformer = new OtlpTraceTransformer({}, 'http/json')
       const spans = [
         createMockSpan({ resource: '/api/first' }),
         createMockSpan({ resource: '/api/second', span_id: id('bbbbbbbbbbbbbbbb') }),
@@ -521,7 +682,7 @@ describe('OpenTelemetry Traces', () => {
 
     describe('resource attribute deduplication', () => {
       it('omits span tags the resource carries with the same value', () => {
-        const transformer = new OtlpTraceTransformer({ team: 'core', region: 'us1' })
+        const transformer = new OtlpTraceTransformer({ team: 'core', region: 'us1' }, 'http/json')
         const span = createMockSpan({
           meta: { 'span.kind': 'server', 'http.method': 'GET', team: 'core', region: 'us1' },
         })
@@ -537,7 +698,7 @@ describe('OpenTelemetry Traces', () => {
       })
 
       it('keeps span tags whose value differs from the resource', () => {
-        const transformer = new OtlpTraceTransformer({ team: 'core', region: 'us1' })
+        const transformer = new OtlpTraceTransformer({ team: 'core', region: 'us1' }, 'http/json')
         const span = createMockSpan({ meta: { team: 'core', region: 'eu1' } })
 
         const decoded = decodePayload(transformer.transformSpans([span]))
@@ -551,7 +712,7 @@ describe('OpenTelemetry Traces', () => {
         const transformer = new OtlpTraceTransformer({
           'deployment.environment.name': 'prod',
           'service.version': '1.0.0',
-        })
+        }, 'http/json')
         const span = createMockSpan({ meta: { env: 'prod', version: '1.0.0' } })
 
         const decoded = decodePayload(transformer.transformSpans([span]))
@@ -561,7 +722,7 @@ describe('OpenTelemetry Traces', () => {
       })
 
       it('compares against the resource attributes after an update', () => {
-        const transformer = new OtlpTraceTransformer({ 'runtime-id': 'initial-id' })
+        const transformer = new OtlpTraceTransformer({ 'runtime-id': 'initial-id' }, 'http/json')
         transformer.updateResourceAttributes({ 'runtime-id': 'refreshed-id' })
 
         const spans = [
@@ -586,7 +747,7 @@ describe('OpenTelemetry Traces', () => {
       // to find `_dd.p.tid` and then apply it to every span.
 
       it('reconstructs the full 128-bit traceId for every span in a batch from _dd.p.tid', () => {
-        const transformer = new OtlpTraceTransformer({})
+        const transformer = new OtlpTraceTransformer({}, 'http/json')
         const lowHex = 'abcdef0123456789'
         const tidHigh = '1234567890abcdef'
         const traceIdLow = id(lowHex)
@@ -616,7 +777,7 @@ describe('OpenTelemetry Traces', () => {
       })
 
       it('drops _dd.p.tid from OTLP attributes once consumed into traceId', () => {
-        const transformer = new OtlpTraceTransformer({})
+        const transformer = new OtlpTraceTransformer({}, 'http/json')
         const span = createMockSpan({
           trace_id: id('abcdef0123456789'),
           meta: { 'span.kind': 'internal', '_dd.p.tid': '1234567890abcdef' },
@@ -629,7 +790,7 @@ describe('OpenTelemetry Traces', () => {
       })
 
       it('zero-pads traceId to 32 hex chars when no _dd.p.tid is present', () => {
-        const transformer = new OtlpTraceTransformer({})
+        const transformer = new OtlpTraceTransformer({}, 'http/json')
         const span = createMockSpan({
           trace_id: id('abcdef0123456789'),
           meta: { 'span.kind': 'internal' },
@@ -642,7 +803,7 @@ describe('OpenTelemetry Traces', () => {
       })
 
       it('lowercases an uppercase _dd.p.tid so the OTLP traceId is canonical lowercase hex', () => {
-        const transformer = new OtlpTraceTransformer({})
+        const transformer = new OtlpTraceTransformer({}, 'http/json')
         const lowHex = 'abcdef0123456789'
         const span = createMockSpan({
           trace_id: id(lowHex),
@@ -656,7 +817,7 @@ describe('OpenTelemetry Traces', () => {
       })
 
       it('uses a full 16-byte trace_id buffer directly without consulting _dd.p.tid', () => {
-        const transformer = new OtlpTraceTransformer({})
+        const transformer = new OtlpTraceTransformer({}, 'http/json')
         const unusedTidHigh = '1000000000000000'
         const span = createMockSpan({
           trace_id: id('1234567890abcdef1234567890abcdef'),
@@ -673,7 +834,7 @@ describe('OpenTelemetry Traces', () => {
     describe('otelTraceSemanticsEnabled', () => {
       for (const [kind, statusCode] of [['server', 500], ['server', 599], ['client', 400], ['client', 500]]) {
         it(`leaves the status description empty for an HTTP ${kind} ${statusCode} error`, () => {
-          const transformer = new OtlpTraceTransformer({}, true)
+          const transformer = new OtlpTraceTransformer({}, 'http/json', true)
           const span = createMockSpan({
             error: 1,
             meta: {
@@ -749,7 +910,7 @@ describe('OpenTelemetry Traces', () => {
         },
       ]) {
         it(`preserves the status when ${description}`, () => {
-          const transformer = new OtlpTraceTransformer({}, semantics)
+          const transformer = new OtlpTraceTransformer({}, 'http/json', semantics)
           const span = createMockSpan({ error, meta, metrics })
 
           const decoded = decodePayload(transformer.transformSpans([span]))
@@ -761,7 +922,7 @@ describe('OpenTelemetry Traces', () => {
       }
 
       it('omits service.name, operation.name, resource.name, span.type, and span.kind from attributes', () => {
-        const transformer = new OtlpTraceTransformer({}, true)
+        const transformer = new OtlpTraceTransformer({}, 'http/json', true)
         const span = createMockSpan({ type: 'web', meta: { 'span.kind': 'server' } })
 
         const decoded = decodePayload(transformer.transformSpans([span]))
@@ -778,7 +939,7 @@ describe('OpenTelemetry Traces', () => {
       })
 
       it('still emits non-DD meta tags and metrics as attributes', () => {
-        const transformer = new OtlpTraceTransformer({}, true)
+        const transformer = new OtlpTraceTransformer({}, 'http/json', true)
         const span = createMockSpan({
           meta: { 'span.kind': 'server', 'http.method': 'GET', 'http.url': 'http://localhost/api' },
           metrics: { 'http.status_code': 200 },
@@ -793,7 +954,7 @@ describe('OpenTelemetry Traces', () => {
       })
 
       it('excludes error.message from attributes but still populates OTLP status', () => {
-        const transformer = new OtlpTraceTransformer({}, true)
+        const transformer = new OtlpTraceTransformer({}, 'http/json', true)
         const span = createMockSpan({
           error: 1,
           meta: {
@@ -815,84 +976,254 @@ describe('OpenTelemetry Traces', () => {
         }, 'OTLP status must still be populated from error.message')
       })
     })
+
+    describe('int64 range', () => {
+      // Doubles adjacent to the signed 64-bit bounds: the last accepted values and the first rejected ones.
+      const INT64_VALUES = { min: -(2 ** 63), max: 2 ** 63 - 1024 }
+      const OUT_OF_RANGE_VALUES = { below_min: -(2 ** 63) - 2048, above_max: 2 ** 63, huge: 1e20 }
+      const values = { ...INT64_VALUES, ...OUT_OF_RANGE_VALUES }
+      const expected = Object.entries(values).map(([key, value]) => ({
+        key,
+        value: key in INT64_VALUES ? { intValue: value } : { doubleValue: value },
+      }))
+
+      /** @param {object[]} attributes */
+      function pickValueAttributes (attributes) {
+        return attributes
+          .filter(({ key }) => key in values)
+          .map(({ key, value }) => ({ key, value }))
+      }
+
+      for (const protocol of ['http/json', 'http/protobuf']) {
+        it(`exports integers outside the int64 range as doubles with ${protocol}`, () => {
+          const transformer = new OtlpTraceTransformer(values, protocol)
+          const span = createMockSpan({
+            metrics: values,
+            span_events: [{ name: 'event', startTime: 1700000000010, attributes: values }],
+          })
+
+          const payload = transformer.transformSpans([span])
+          const decoded = protocol === 'http/json' ? decodePayload(payload) : decodeProtobufPayload(payload)
+          const { resource, scopeSpans } = decoded.resourceSpans[0]
+          const otlpSpan = scopeSpans[0].spans[0]
+
+          assert.deepStrictEqual(pickValueAttributes(otlpSpan.attributes), expected)
+          assert.deepStrictEqual(pickValueAttributes(resource.attributes), expected)
+          assert.deepStrictEqual(pickValueAttributes(otlpSpan.events[0].attributes), expected)
+        })
+      }
+    })
+
+    describe('http/protobuf', () => {
+      /**
+       * @param {object[]} spans - DD-formatted spans
+       * @param {import('@opentelemetry/api').Attributes} [resourceAttributes]
+       * @returns {object} Decoded ExportTraceServiceRequest
+       */
+      function transformToProtobuf (spans, resourceAttributes = {}) {
+        const transformer = new OtlpTraceTransformer(resourceAttributes, 'http/protobuf')
+        return decodeProtobufPayload(transformer.transformSpans(spans))
+      }
+
+      /** @param {Uint8Array} bytes */
+      function toHex (bytes) {
+        return Buffer.from(bytes).toString('hex')
+      }
+
+      it('encodes span fields as an OTLP protobuf ExportTraceServiceRequest', () => {
+        const span = createMockSpan({
+          error: 1,
+          trace_state: 'dd=s:1',
+          meta: {
+            'span.kind': 'client',
+            'http.method': 'GET',
+            'error.type': 'TypeError',
+            'error.message': 'cannot read properties',
+          },
+          metrics: { _sampling_priority_v1: 1, 'http.status_code': 200, ratio: 0.5 },
+          span_events: [{ name: 'exception', startTime: 1700000000010, attributes: { 'exception.escaped': true } }],
+        })
+
+        const decoded = transformToProtobuf([span], { 'service.name': 'test-service' })
+        const { resource, scopeSpans } = decoded.resourceSpans[0]
+        const otlpSpan = scopeSpans[0].spans[0]
+
+        assert.strictEqual(extractAttrs(resource.attributes)['service.name'], 'test-service')
+        assert.strictEqual(scopeSpans[0].scope.name, 'dd-trace-js')
+        assertObjectContains(otlpSpan, {
+          name: '/api/test',
+          kind: SPAN_KIND_CLIENT,
+          startTimeUnixNano: 1700000000000000000,
+          endTimeUnixNano: 1700000000050000000,
+          traceState: 'dd=s:1',
+          flags: 1,
+          status: { code: 2, message: 'TypeError: cannot read properties' },
+        })
+        assertObjectContains(extractAttrs(otlpSpan.attributes), {
+          'service.name': 'test-service',
+          'operation.name': 'test.operation',
+          'http.method': 'GET',
+          'http.status_code': 200,
+          ratio: 0.5,
+        })
+        assert.strictEqual(otlpSpan.events.length, 1)
+        assertObjectContains(otlpSpan.events[0], { name: 'exception', timeUnixNano: 1700000000010000000 })
+        assert.deepStrictEqual(otlpSpan.events[0].attributes, [
+          { key: 'exception.escaped', value: { boolValue: true } },
+        ])
+      })
+
+      it('encodes trace, span, and parent IDs as raw bytes', () => {
+        const span = createMockSpan()
+
+        const otlpSpan = transformToProtobuf([span]).resourceSpans[0].scopeSpans[0].spans[0]
+
+        assert.strictEqual(toHex(otlpSpan.traceId), '1234567890abcdef1234567890abcdef')
+        assert.strictEqual(toHex(otlpSpan.spanId), 'abcdef1234567890')
+        assert.strictEqual(toHex(otlpSpan.parentSpanId), '1111111111111111')
+      })
+
+      it('omits parentSpanId for root spans', () => {
+        const span = createMockSpan({ parent_id: id('0') })
+
+        const otlpSpan = transformToProtobuf([span]).resourceSpans[0].scopeSpans[0].spans[0]
+
+        assert.strictEqual(otlpSpan.parentSpanId, undefined)
+      })
+
+      it('encodes 16-byte trace IDs from _dd.p.tid and zero-pads 64-bit trace IDs', () => {
+        const lowHex = 'abcdef0123456789'
+        const spans = [
+          createMockSpan({ trace_id: id(lowHex), meta: { '_dd.p.tid': '1234567890ABCDEF' } }),
+          createMockSpan({ trace_id: id(lowHex), span_id: id('bbbbbbbbbbbbbbbb'), meta: {} }),
+          createMockSpan({ trace_id: id('0123456789abcdef'), span_id: id('cccccccccccccccc'), meta: {} }),
+        ]
+
+        const otlpSpans = transformToProtobuf(spans).resourceSpans[0].scopeSpans[0].spans
+
+        assert.deepStrictEqual(otlpSpans.map(otlpSpan => toHex(otlpSpan.traceId)), [
+          '1234567890abcdef' + lowHex,
+          '1234567890abcdef' + lowHex,
+          '00000000000000000123456789abcdef',
+        ])
+      })
+
+      it('encodes span link IDs as raw bytes', () => {
+        const span = createMockSpan({
+          meta: {
+            '_dd.span_links': JSON.stringify([
+              { trace_id: 'aabbccddaabbccddaabbccddaabbccdd', span_id: '1122334455667788', tracestate: 'dd=s:1' },
+              { trace_id: '0x1', span_id: '2' },
+            ]),
+          },
+        })
+
+        const { links } = transformToProtobuf([span]).resourceSpans[0].scopeSpans[0].spans[0]
+        const hexLinks = links.map(link => ({ ...link, traceId: toHex(link.traceId), spanId: toHex(link.spanId) }))
+
+        assert.deepStrictEqual(hexLinks, [
+          { traceId: 'aabbccddaabbccddaabbccddaabbccdd', spanId: '1122334455667788', traceState: 'dd=s:1' },
+          { traceId: '00000000000000000000000000000001', spanId: '0000000000000002' },
+        ])
+      })
+
+      it('encodes meta_struct entries as raw MessagePack bytes', () => {
+        const stack = { nodejs: [{ id: 1, text: 'fn', file: 'a.js', line: 10 }] }
+        const span = createMockSpan({ meta_struct: { '_dd.stack': stack } })
+
+        const { attributes } = transformToProtobuf([span]).resourceSpans[0].scopeSpans[0].spans[0]
+        const stackAttr = attributes.find(attribute => attribute.key === '_dd.stack')
+
+        assert.ok(stackAttr, '_dd.stack attribute should be present')
+        assert.deepStrictEqual(msgpack.decode(stackAttr.value.bytesValue), stack)
+      })
+    })
   })
 
   describe('Exporter', () => {
-    it('exports spans via OTLP HTTP with JSON encoding', () => {
-      mockOtlpExport((decoded) => {
-        const otlpSpan = decoded.resourceSpans[0].scopeSpans[0].spans[0]
+    for (const env of [
+      {},
+      { OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: 'http/protobuf' },
+      { OTEL_EXPORTER_OTLP_PROTOCOL: 'http/protobuf' },
+      { OTEL_EXPORTER_OTLP_PROTOCOL: 'http/json', OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: 'http/protobuf' },
+    ]) {
+      it(`exports protobuf-encoded spans with ${JSON.stringify(env)}`, () => {
+        const warn = sinon.spy(log, 'warn')
+        const { exporter, headers, otlpSpan } = exportAndCapture(env)
+
+        assert.strictEqual(headers['Content-Type'], 'application/x-protobuf')
         assert.strictEqual(otlpSpan.name, '/api/test')
+        assert.strictEqual(Buffer.from(otlpSpan.spanId).toString('hex'), 'abcdef1234567890')
+        assert.strictEqual(exporter.protocol, 'http/protobuf')
+        assert.ok(exporter.telemetryTags.includes('encoding:protobuf'))
+        sinon.assert.notCalled(warn)
       })
+    }
 
-      const exporter = buildExporter({ OTEL_TRACES_EXPORTER: 'otlp' })
+    for (const env of [
+      { OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: 'http/json' },
+      { OTEL_EXPORTER_OTLP_PROTOCOL: 'http/json' },
+      { OTEL_EXPORTER_OTLP_PROTOCOL: 'http/protobuf', OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: 'http/json' },
+    ]) {
+      it(`exports JSON-encoded spans with ${JSON.stringify(env)}`, () => {
+        const { exporter, headers, otlpSpan } = exportAndCapture(env)
 
-      const span = createMockSpan({ name: 'http.request' })
-      exporter.export([span])
-    })
-
-    it('sends JSON content-type header', () => {
-      mockOtlpExport((decoded, headers) => {
         assert.strictEqual(headers['Content-Type'], 'application/json')
+        assert.strictEqual(otlpSpan.name, '/api/test')
+        assert.strictEqual(otlpSpan.spanId, 'abcdef1234567890')
+        assert.strictEqual(exporter.protocol, 'http/json')
+        assert.ok(exporter.telemetryTags.includes('encoding:json'))
       })
+    }
 
-      const exporter = buildExporter({ OTEL_TRACES_EXPORTER: 'otlp' })
+    for (const env of [
+      { OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: 'grpc' },
+      { OTEL_EXPORTER_OTLP_PROTOCOL: 'grpc' },
+      { OTEL_EXPORTER_OTLP_PROTOCOL: 'http/json', OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: 'grpc' },
+    ]) {
+      it(`warns and falls back to protobuf-encoded spans with ${JSON.stringify(env)}`, () => {
+        const warn = sinon.spy(log, 'warn')
+        const { exporter, headers, otlpSpan } = exportAndCapture(env)
 
-      exporter.export([createMockSpan()])
-    })
+        assert.strictEqual(headers['Content-Type'], 'application/x-protobuf')
+        assert.strictEqual(Buffer.from(otlpSpan.spanId).toString('hex'), 'abcdef1234567890')
+        assert.strictEqual(exporter.protocol, 'http/protobuf')
+        const expected = 'OTLP gRPC protocol is not supported for traces. ' +
+          'Defaulting to http/protobuf. gRPC protobuf support may be added in a future release.'
+        const messages = warn.getCalls().map(call => format(...call.args))
+        assert.ok(messages.includes(expected), inspect(messages))
+      })
+    }
 
     it('includes custom headers from OTEL_EXPORTER_OTLP_TRACES_HEADERS', () => {
-      mockOtlpExport((decoded, headers) => {
-        assert.strictEqual(headers['x-api-key'], 'secret123')
-      })
+      const { headers } = exportAndCapture({ OTEL_EXPORTER_OTLP_TRACES_HEADERS: 'x-api-key=secret123' })
 
-      const exporter = buildExporter({
-        OTEL_TRACES_EXPORTER: 'otlp',
-        OTEL_EXPORTER_OTLP_TRACES_HEADERS: 'x-api-key=secret123',
-      })
-
-      exporter.export([createMockSpan()])
+      assert.strictEqual(headers['x-api-key'], 'secret123')
     })
 
     it('includes multiple comma-separated custom headers from OTEL_EXPORTER_OTLP_TRACES_HEADERS', () => {
-      mockOtlpExport((decoded, headers) => {
-        assert.strictEqual(headers['x-api-key'], 'secret123')
-        assert.strictEqual(headers['other-config-value'], 'value')
-      })
-
-      const exporter = buildExporter({
-        OTEL_TRACES_EXPORTER: 'otlp',
+      const { headers } = exportAndCapture({
         OTEL_EXPORTER_OTLP_TRACES_HEADERS: 'x-api-key=secret123,other-config-value=value',
       })
 
-      exporter.export([createMockSpan()])
+      assert.strictEqual(headers['x-api-key'], 'secret123')
+      assert.strictEqual(headers['other-config-value'], 'value')
     })
 
     it('includes custom headers from OTEL_EXPORTER_OTLP_HEADERS when traces-specific header is not set', () => {
-      mockOtlpExport((decoded, headers) => {
-        assert.strictEqual(headers['x-generic-key'], 'generic-value')
-      })
+      const { headers } = exportAndCapture({ OTEL_EXPORTER_OTLP_HEADERS: 'x-generic-key=generic-value' })
 
-      const exporter = buildExporter({
-        OTEL_TRACES_EXPORTER: 'otlp',
-        OTEL_EXPORTER_OTLP_HEADERS: 'x-generic-key=generic-value',
-      })
-
-      exporter.export([createMockSpan()])
+      assert.strictEqual(headers['x-generic-key'], 'generic-value')
     })
 
     it('uses OTEL_EXPORTER_OTLP_TRACES_HEADERS over OTEL_EXPORTER_OTLP_HEADERS when both are set', () => {
-      mockOtlpExport((decoded, headers) => {
-        assert.strictEqual(headers['x-traces-key'], 'traces-value')
-        assert.strictEqual(headers['x-generic-key'], undefined)
-      })
-
-      const exporter = buildExporter({
-        OTEL_TRACES_EXPORTER: 'otlp',
+      const { headers } = exportAndCapture({
         OTEL_EXPORTER_OTLP_HEADERS: 'x-generic-key=generic-value',
         OTEL_EXPORTER_OTLP_TRACES_HEADERS: 'x-traces-key=traces-value',
       })
 
-      exporter.export([createMockSpan()])
+      assert.strictEqual(headers['x-traces-key'], 'traces-value')
+      assert.strictEqual(headers['x-generic-key'], undefined)
     })
 
     it('does not export empty span arrays', () => {
@@ -902,7 +1233,7 @@ describe('OpenTelemetry Traces', () => {
         return { write: () => {}, end: () => {}, on: () => {}, once: () => {}, setTimeout: () => {} }
       })
 
-      const exporter = new OtlpHttpTraceExporter('http://localhost:4318/v1/traces', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('http://localhost:4318/v1/traces', {}, 1000, 'http/json', {})
 
       exporter.export([])
       assert(!exportCalled, 'No HTTP request should be made for empty span arrays')
@@ -915,7 +1246,7 @@ describe('OpenTelemetry Traces', () => {
         return { write: () => {}, end: () => {}, on: () => {}, once: () => {}, setTimeout: () => {} }
       })
 
-      const exporter = new OtlpHttpTraceExporter('http://localhost:4318/v1/traces', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('http://localhost:4318/v1/traces', {}, 1000, 'http/json', {})
 
       exporter.export([createMockSpan({ metrics: { _sampling_priority_v1: 0 } })])
       assert(!exportCalled, 'No HTTP request should be made for rejected traces')
@@ -928,7 +1259,7 @@ describe('OpenTelemetry Traces', () => {
         return { write: () => {}, end: () => {}, on: () => {}, once: () => {}, setTimeout: () => {} }
       })
 
-      const exporter = new OtlpHttpTraceExporter('http://localhost:4318/v1/traces', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('http://localhost:4318/v1/traces', {}, 1000, 'http/json', {})
 
       exporter.export([createMockSpan({ metrics: { _sampling_priority_v1: -1 } })])
       assert(!exportCalled, 'No HTTP request should be made for user-rejected traces')
@@ -969,7 +1300,7 @@ describe('OpenTelemetry Traces', () => {
       }).finish()
 
       sinon.assert.calledOnce(sendPayload)
-      const payload = JSON.parse(sendPayload.firstCall.args[0])
+      const payload = decodeProtobufPayload(sendPayload.firstCall.args[0])
       const [span] = payload.resourceSpans[0].scopeSpans[0].spans
       assert.strictEqual(span.name, 'GET /wire')
       assert.deepStrictEqual(span.attributes.find(attribute => attribute.key === 'http.request.method').value,
@@ -1010,11 +1341,9 @@ describe('OpenTelemetry Traces', () => {
   })
 
   describe('Configurations', () => {
-    // Only http/json is currently supported. Other protocols (grpc, http/protobuf)
-    // are not yet implemented and will be added in a future release.
-    it('uses default http/json protocol', () => {
+    it('uses default http/protobuf protocol', () => {
       const config = getConfigFresh()
-      assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, 'http/json')
+      assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, 'http/protobuf')
     })
 
     it('uses port 4318 for default OTLP HTTP endpoint', () => {
@@ -1046,22 +1375,22 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('exporter setUrl preserves a bare URL as-is without adding a signal path', () => {
-      const exporter = new OtlpHttpTraceExporter('http://collector:4318', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('http://collector:4318', {}, 1000, 'http/json', {})
       assert.strictEqual(exporter.options.path, '/')
     })
 
     it('exporter setUrl preserves an explicit signal-specific path as-is', () => {
-      const exporter = new OtlpHttpTraceExporter('http://collector:4318/custom', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('http://collector:4318/custom', {}, 1000, 'http/json', {})
       assert.strictEqual(exporter.options.path, '/custom')
     })
 
     it('exporter setUrl preserves a trailing-slash signal-specific path', () => {
-      const exporter = new OtlpHttpTraceExporter('http://collector:4318/v1/traces/', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('http://collector:4318/v1/traces/', {}, 1000, 'http/json', {})
       assert.strictEqual(exporter.options.path, '/v1/traces/')
     })
 
     it('exporter setUrl keeps /v1/traces when already present', () => {
-      const exporter = new OtlpHttpTraceExporter('http://collector:4318/v1/traces', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('http://collector:4318/v1/traces', {}, 1000, 'http/json', {})
       assert.strictEqual(exporter.options.path, '/v1/traces')
     })
 
@@ -1071,35 +1400,30 @@ describe('OpenTelemetry Traces', () => {
       process.env.DD_ENV = 'staging'
       process.env.DD_TRACE_REPORT_HOSTNAME = 'true'
 
-      mockOtlpExport((decoded) => {
-        const resource = decoded.resourceSpans[0].resource
-        const resourceAttrs = {}
-        resource.attributes.forEach(attr => {
-          resourceAttrs[attr.key] = attr.value.stringValue
-        })
-
-        assert.deepStrictEqual(
-          {
-            'service.name': resourceAttrs['service.name'],
-            'service.version': resourceAttrs['service.version'],
-            'deployment.environment.name': resourceAttrs['deployment.environment.name'],
-            'telemetry.sdk.name': resourceAttrs['telemetry.sdk.name'],
-            'telemetry.sdk.language': resourceAttrs['telemetry.sdk.language'],
-          },
-          {
-            'service.name': 'my-trace-service',
-            'service.version': 'v2.0.0',
-            'deployment.environment.name': 'staging',
-            'telemetry.sdk.name': 'datadog',
-            'telemetry.sdk.language': 'nodejs',
-          }
-        )
-        assert.ok(resourceAttrs['telemetry.sdk.version'], 'telemetry.sdk.version should be set')
+      const { decoded } = exportAndCapture({})
+      const resource = decoded.resourceSpans[0].resource
+      const resourceAttrs = {}
+      resource.attributes.forEach(attr => {
+        resourceAttrs[attr.key] = attr.value.stringValue
       })
 
-      const exporter = buildExporter({ OTEL_TRACES_EXPORTER: 'otlp' })
-
-      exporter.export([createMockSpan()])
+      assert.deepStrictEqual(
+        {
+          'service.name': resourceAttrs['service.name'],
+          'service.version': resourceAttrs['service.version'],
+          'deployment.environment.name': resourceAttrs['deployment.environment.name'],
+          'telemetry.sdk.name': resourceAttrs['telemetry.sdk.name'],
+          'telemetry.sdk.language': resourceAttrs['telemetry.sdk.language'],
+        },
+        {
+          'service.name': 'my-trace-service',
+          'service.version': 'v2.0.0',
+          'deployment.environment.name': 'staging',
+          'telemetry.sdk.name': 'datadog',
+          'telemetry.sdk.language': 'nodejs',
+        }
+      )
+      assert.ok(resourceAttrs['telemetry.sdk.version'], 'telemetry.sdk.version should be set')
     })
 
     describe('SDK adoption markers', () => {
@@ -1149,13 +1473,13 @@ describe('OpenTelemetry Traces', () => {
 
   describe('Telemetry Metrics', () => {
     it('sets protocol:http tag for http:// endpoint', () => {
-      const exporter = new OtlpHttpTraceExporter('http://collector.example/v1/traces', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('http://collector.example/v1/traces', {}, 1000, 'http/json', {})
 
       assert.ok(exporter.telemetryTags.includes('protocol:http'))
     })
 
     it('sets protocol:https tag for https:// endpoint', () => {
-      const exporter = new OtlpHttpTraceExporter('https://collector.example/v1/traces', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('https://collector.example/v1/traces', {}, 1000, 'http/json', {})
 
       assert.ok(exporter.telemetryTags.includes('protocol:https'))
     })
@@ -1170,7 +1494,7 @@ describe('OpenTelemetry Traces', () => {
         }),
       })
 
-      const exporter = new MockedExporter('http://localhost:4318/v1/traces', {}, 1000, {})
+      const exporter = new MockedExporter('http://localhost:4318/v1/traces', {}, 1000, 'http/json', {})
       exporter.export([createMockSpan()])
 
       assert(telemetryMetrics.manager.namespace().count().inc.calledWith(1))
@@ -1179,7 +1503,7 @@ describe('OpenTelemetry Traces', () => {
 
   describe('setUrl', () => {
     it('retargets hostname and port and preserves an explicit custom path as-is', () => {
-      const exporter = new OtlpHttpTraceExporter('http://localhost:4318/v1/traces', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('http://localhost:4318/v1/traces', {}, 1000, 'http/json', {})
 
       exporter.setUrl('http://otel-collector:9999/custom/path')
 
@@ -1189,7 +1513,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('uses a bare URL as-is without adding a signal path', () => {
-      const exporter = new OtlpHttpTraceExporter('http://localhost:4318/v1/traces', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('http://localhost:4318/v1/traces', {}, 1000, 'http/json', {})
 
       exporter.setUrl('http://otel-collector:9999')
 
@@ -1197,7 +1521,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('keeps /v1/traces when already present and preserves the query string', () => {
-      const exporter = new OtlpHttpTraceExporter('http://localhost:4318/v1/traces', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('http://localhost:4318/v1/traces', {}, 1000, 'http/json', {})
 
       exporter.setUrl('http://otel-collector:9999/v1/traces?token=abc')
 
@@ -1205,7 +1529,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('selects http transport for http:// URLs', () => {
-      const exporter = new OtlpHttpTraceExporter('http://collector.example/v1/traces', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('http://collector.example/v1/traces', {}, 1000, 'http/json', {})
       const mockReq = { write: () => {}, end: () => {}, on: () => mockReq, once: () => mockReq }
       const httpStub = sinon.stub(http, 'request').returns(mockReq)
       sinon.stub(https, 'request').returns(mockReq)
@@ -1216,7 +1540,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('selects https transport for https:// URLs', () => {
-      const exporter = new OtlpHttpTraceExporter('https://collector.example/v1/traces', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('https://collector.example/v1/traces', {}, 1000, 'http/json', {})
       const mockReq = { write: () => {}, end: () => {}, on: () => mockReq, once: () => mockReq }
       sinon.stub(http, 'request').returns(mockReq)
       const httpsStub = sinon.stub(https, 'request').returns(mockReq)
@@ -1227,7 +1551,7 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('switches transport when setUrl is called with a different scheme', () => {
-      const exporter = new OtlpHttpTraceExporter('http://collector.example/v1/traces', {}, 1000, {})
+      const exporter = new OtlpHttpTraceExporter('http://collector.example/v1/traces', {}, 1000, 'http/json', {})
       const mockReq = { write: () => {}, end: () => {}, on: () => mockReq, once: () => mockReq }
       sinon.stub(http, 'request').returns(mockReq)
       const httpsStub = sinon.stub(https, 'request').returns(mockReq)
@@ -1296,7 +1620,9 @@ describe('OpenTelemetry Traces', () => {
           once: () => response,
         }
         const request = {
-          write: data => payloads.set(options.path, JSON.parse(data.toString())),
+          write: data => payloads.set(options.path, options.headers['Content-Type'] === 'application/x-protobuf'
+            ? decodeProtobufPayload(data)
+            : JSON.parse(data.toString())),
           end: () => {},
           on: () => request,
           once: () => request,

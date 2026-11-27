@@ -7,7 +7,7 @@ const { channel, tracingChannel } = require('dc-polyfill')
 
 const { storage } = require('../../../../datadog-core')
 const log = require('../../log')
-const { MCP_SERVERS, activeTrace, consumeMark, createClientServer, recordListedTools } = require('../mcp')
+const { activeTrace, consumeMark, createClientServer, recordListedTools } = require('../mcp')
 const { SOURCE_AUTO } = require('../tags')
 
 const callToolInterceptChannel = channel('dd-trace:mcp:callTool:intercept')
@@ -252,7 +252,7 @@ function evaluateToolCall (ctx) {
   if (!server) return aiguard.evaluate(messages, opts)
 
   toolCall.mcp = { server_id: server.id }
-  return aiguard.evaluate(messages, { ...opts, [MCP_SERVERS]: [{ ...server, tools: { [name]: name } }] })
+  return aiguard.evaluate(messages, { ...opts, mcpServers: [{ ...server, tools: { [name]: name } }] })
 }
 
 /**

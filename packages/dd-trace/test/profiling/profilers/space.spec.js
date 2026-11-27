@@ -102,6 +102,16 @@ describe('profilers/native/space', () => {
     sinon.assert.calledOnceWithExactly(pprof.heap.start, 512 * 1024, 64, true)
   })
 
+  it('should report whether it collects allocations, as started', () => {
+    const profiler = makeSpace(NativeSpaceProfiler, { allocationProfilingEnabled: true })
+    assert.strictEqual(profiler.collectsAllocations, false)
+
+    profiler.start()
+    assert.strictEqual(profiler.collectsAllocations, true)
+
+    assert.strictEqual(makeSpace(NativeSpaceProfiler, { allocationProfilingEnabled: false }).collectsAllocations, false)
+  })
+
   it('should stop the internal space profiler', () => {
     const profiler = makeSpace(NativeSpaceProfiler)
 
@@ -165,6 +175,15 @@ describe('profilers/native/space', () => {
     profiler.profile(true)
 
     sinon.assert.calledWith(pprof.heap.profile, undefined, mapper)
+  })
+
+  it('should record the columns of frames for server-side unminification in their own field', () => {
+    const profiler = makeSpace(NativeSpaceProfiler)
+
+    profiler.start()
+    profiler.profile(true)
+
+    assert.strictEqual(pprof.heap.profile.firstCall.args[3], 'emit')
   })
 
   it('should not monitor out of memory when OOM monitoring is disabled', () => {

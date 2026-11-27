@@ -468,33 +468,38 @@ describe('AIGuard MCP client tool calls', () => {
     })
   })
 
-  describe('with the MCP kill switch off', () => {
-    before(() => {
-      harness.envOverrides = { DD_AI_GUARD_MCP_ENABLED: 'false' }
-    })
-
-    after(() => {
-      harness.envOverrides = {}
-    })
-
-    beforeEach(harness.startApp)
-
-    for (const sdk of SDKS) {
-      it(`sends no MCP metadata and makes no MCP check (${sdk})`, async () => {
-        const direct = await get(`/mcp/call?sdk=${sdk}&transport=stdio&text=${encodeURIComponent('bad [deny]')}`)
-        const model = await get(`/mcp/openai?sdk=${sdk}&text=hello`)
-
-        assert.strictEqual(direct.status, 200)
-        assert.strictEqual(model.status, 200)
-        assert.deepStrictEqual((await state()).stdio, ['stdio:bad [deny]'])
-        // Only the generic input and output evaluations of the model call remain.
-        assert.strictEqual(attributes().length, 2)
-        const sent = JSON.stringify(harness.requests())
-        assert.ok(!sent.includes('"mcp"') && !sent.includes('"mcp_servers"'))
-        assert.strictEqual(directCalls().length, 0)
+  for (const [label, envOverrides] of [
+    ['with the MCP kill switch off', { DD_AI_GUARD_MCP_ENABLED: 'false' }],
+    ['with mcp in the disabled AI Guard integrations', { DD_AI_GUARD_DISABLED_INTEGRATIONS: 'mcp' }],
+  ]) {
+    describe(label, () => {
+      before(() => {
+        harness.envOverrides = envOverrides
       })
-    }
-  })
+
+      after(() => {
+        harness.envOverrides = {}
+      })
+
+      beforeEach(harness.startApp)
+
+      for (const sdk of SDKS) {
+        it(`sends no MCP metadata and makes no MCP check (${sdk})`, async () => {
+          const direct = await get(`/mcp/call?sdk=${sdk}&transport=stdio&text=${encodeURIComponent('bad [deny]')}`)
+          const model = await get(`/mcp/openai?sdk=${sdk}&text=hello`)
+
+          assert.strictEqual(direct.status, 200)
+          assert.strictEqual(model.status, 200)
+          assert.deepStrictEqual((await state()).stdio, ['stdio:bad [deny]'])
+          // Only the generic input and output evaluations of the model call remain.
+          assert.strictEqual(attributes().length, 2)
+          const sent = JSON.stringify(harness.requests())
+          assert.ok(!sent.includes('"mcp"') && !sent.includes('"mcp_servers"'))
+          assert.strictEqual(directCalls().length, 0)
+        })
+      }
+    })
+  }
 
   describe('with the MCP tracing plugin disabled', () => {
     before(() => {

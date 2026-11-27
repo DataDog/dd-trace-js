@@ -12,7 +12,6 @@ const sinon = require('sinon')
 
 const { storage } = require('../../../datadog-core')
 const aiguardAutoInstrumentation = require('../../src/aiguard')
-const { MCP_SERVERS } = require('../../src/aiguard/mcp')
 const NoopAIGuard = require('../../src/aiguard/noop')
 const { withRequest } = require('../../src/appsec/store')
 const agent = require('../plugins/agent')
@@ -1644,7 +1643,7 @@ describe('AIGuard SDK', () => {
     it('sends mcp_servers after the messages and the meta', async () => {
       mockRequest(allow)
 
-      await aiguard.evaluate(mcpToolCall, { [MCP_SERVERS]: mcpServers })
+      await aiguard.evaluate(mcpToolCall, { mcpServers })
 
       sinon.assert.calledOnce(request)
       assert.strictEqual(
@@ -1657,7 +1656,7 @@ describe('AIGuard SDK', () => {
       it(`sends the payload of earlier versions with ${JSON.stringify(servers)} servers`, async () => {
         mockRequest(allow)
 
-        await aiguard.evaluate(toolCall, { [MCP_SERVERS]: servers })
+        await aiguard.evaluate(toolCall, { mcpServers: servers })
 
         assertRequest(toolCall)
         await assertAIGuardSpan({ 'ai_guard.target': 'tool' }, { messages: toolCall })
@@ -1667,7 +1666,7 @@ describe('AIGuard SDK', () => {
     it('reports the sent mcp_servers and the mcp references in the meta-struct', async () => {
       mockRequest(allow)
 
-      await aiguard.evaluate(mcpToolCall, { [MCP_SERVERS]: mcpServers })
+      await aiguard.evaluate(mcpToolCall, { mcpServers })
 
       await assertAIGuardSpan(
         { 'ai_guard.target': 'tool', 'ai_guard.tool_name': 'search', 'ai_guard.action': 'ALLOW' },
@@ -1678,7 +1677,7 @@ describe('AIGuard SDK', () => {
     it('reports mcp_servers for a failed evaluation', async () => {
       mockRequest({ status: 503, body: { errors: [{ title: 'Unavailable' }] } })
 
-      await rejects(() => aiguard.evaluate(mcpToolCall, { [MCP_SERVERS]: mcpServers }), { name: 'AIGuardClientError' })
+      await rejects(() => aiguard.evaluate(mcpToolCall, { mcpServers }), { name: 'AIGuardClientError' })
 
       await assertAIGuardSpan(
         { 'ai_guard.target': 'tool', 'error.type': 'AIGuardClientError' },
@@ -1689,7 +1688,7 @@ describe('AIGuard SDK', () => {
     it('reports mcp_servers for a blocked evaluation', async () => {
       mockRequest({ body: { data: { attributes: { action: 'DENY', reason: 'No', is_blocking_enabled: true } } } })
 
-      await rejects(() => aiguard.evaluate(mcpToolCall, { [MCP_SERVERS]: mcpServers }), { name: 'AIGuardAbortError' })
+      await rejects(() => aiguard.evaluate(mcpToolCall, { mcpServers }), { name: 'AIGuardAbortError' })
 
       await assertAIGuardSpan(
         { 'ai_guard.action': 'DENY', 'ai_guard.blocked': 'true' },
@@ -1712,7 +1711,7 @@ describe('AIGuard SDK', () => {
         })
         const messages = withServers ? mcpToolCall : toolCall
 
-        await aiguard.evaluate(messages, withServers ? { [MCP_SERVERS]: mcpServers } : undefined)
+        await aiguard.evaluate(messages, withServers ? { mcpServers } : undefined)
 
         await assertAIGuardSpan(
           { 'ai_guard.action': 'ALLOW' },
@@ -1721,12 +1720,26 @@ describe('AIGuard SDK', () => {
       })
     }
 
-    it('ignores a string key with the name of the internal option', async () => {
+    it('sends the payload of earlier versions when mcpServers is not an array', async () => {
       mockRequest(allow)
+      const notAList = /** @type {never} */ (/** @type {unknown} */ ('mcp_b77bc22583ac5006'))
 
-      await aiguard.evaluate(toolCall, { mcpServers, mcp_servers: mcpServers })
+      await aiguard.evaluate(toolCall, { mcpServers: notAList })
 
       assertRequest(toolCall)
+    })
+
+    it('reports the sent mcp_servers when the caller changes them while evaluation is pending', async () => {
+      const servers = structuredClone(mcpServers)
+      const resolveRequest = mockDeferredRequest()
+
+      const evaluation = aiguard.evaluate(mcpToolCall, { mcpServers: servers })
+      servers[0].tools.search = 'changed'
+      resolveRequest(allow)
+      await evaluation
+
+      assert.deepStrictEqual(JSON.parse(request.firstCall.args[0]).data.attributes.mcp_servers, mcpServers)
+      await assertAIGuardSpan({ 'ai_guard.action': 'ALLOW' }, { messages: mcpToolCall, mcp_servers: mcpServers })
     })
   })
 

@@ -88,7 +88,7 @@ class AIGuardClient {
    *
    * @param {import('../../../../index').aiguard.Message[]} messages
    * @param {{ service: string, env: string }} meta
-   * @param {import('./mcp').McpServer[]} [mcpServers] The servers that the MCP tool calls reference.
+   * @param {import('../../../../index').aiguard.McpServer[]} [mcpServers] Servers that the MCP tool calls reference.
    * @returns {Promise<NonNullable<ReturnType<typeof parseEvaluationResponse>>>}
    */
   evaluate (messages, meta, mcpServers) {

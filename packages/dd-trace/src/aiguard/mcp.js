@@ -50,9 +50,6 @@ const log = require('../log')
  * @typedef {{ context: () => { _trace: { started: unknown[] } } }} TraceSpan
  */
 
-// Internal evaluate option. A symbol key keeps it out of the public evaluate options.
-const MCP_SERVERS = Symbol('dd-trace.aiguard.mcpServers')
-
 const DEFAULT_PORTS = { 'http:': '80', 'https:': '443', 'ws:': '80', 'wss:': '443' }
 // A host label that starts with xn-- is the punycode form of an IDN label.
 const IDN_LABEL = /(?:^|\.)xn--/
@@ -530,7 +527,6 @@ class McpToolLink {
 }
 
 module.exports = {
-  MCP_SERVERS,
   McpToolLink,
   activeTrace,
   consumeMark,

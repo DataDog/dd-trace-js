@@ -40,7 +40,7 @@ const SUITES = [
   {
     packageName: '@modelcontextprotocol/sdk',
     subModule: '@modelcontextprotocol/sdk/client',
-    // Only MCP v1 has the MCP tracing plugin, and the client check of task-based tools.
+    // Only MCP v1 has the client check of task-based tools.
     v1: true,
     load (meta) {
       const sdkDir = sdkRoot(meta.versionMod.getPath('@modelcontextprotocol/sdk/client'))
@@ -251,18 +251,16 @@ for (const suite of SUITES) {
         assert.deepStrictEqual(calls, ['runs'])
       })
 
-      if (suite.v1) {
-        it('keeps the client span of an allowed call', async () => {
-          subscribe(callToolInterceptCh, ctx => {
-            ctx.beforeCall = () => Promise.resolve()
-          })
-          const span = expectSomeSpan(agent, { name: 'mcp.request', resource: 'client_tool_call' })
-
-          await client.callTool({ name: 'echo', arguments: { text: 'traced' } })
-
-          await span
+      it('keeps the client span of an allowed call', async () => {
+        subscribe(callToolInterceptCh, ctx => {
+          ctx.beforeCall = () => Promise.resolve()
         })
-      }
+        const span = expectSomeSpan(agent, { name: 'mcp.request', resource: 'client_tool_call' })
+
+        await client.callTool({ name: 'echo', arguments: { text: 'traced' } })
+
+        await span
+      })
 
       it('publishes no call of a client that is not connected or is closed', async () => {
         const published = []

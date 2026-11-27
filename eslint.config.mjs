@@ -63,11 +63,10 @@ const PROCESS_ENV_DISABLE_ALLOW_FILES = [
   'ci/vitest-no-worker-init-setup.mjs',
   'nyc.config.js',
   'packages/datadog-esbuild/index.js',
-  'packages/datadog-esbuild/src/log.js',
+  'packages/datadog-instrumentations/src/helpers/bundler-log.js',
   'packages/datadog-instrumentations/src/cypress-config.js',
   'packages/datadog-instrumentations/src/mocha/main.js',
   'packages/datadog-instrumentations/src/vitest.js',
-  'packages/datadog-webpack/src/log.js',
   'packages/dd-trace/src/ci-visibility/test-optimization-cache.js',
   'packages/dd-trace/src/ci-visibility/test-optimization-http-cache.js',
   'packages/dd-trace/src/config/helper.js',
@@ -351,6 +350,11 @@ export default [
           {
             pattern: 'dd-trace',
             group: 'builtin',
+            position: 'before',
+          },
+          {
+            pattern: '@actions/**',
+            group: 'external',
             position: 'before',
           },
         ],
@@ -856,6 +860,7 @@ export default [
       'unicorn/prefer-module': 'off', // We use CJS
       'unicorn/prefer-node-protocol': 'off', // May not be used due to guardrails
       'unicorn/prefer-number-coercion': 'off', // Number() is not a 1-to-1 replacement for parseInt/parseFloat
+      'unicorn/prefer-options-parameter': 'off',
       'unicorn/prefer-private-class-fields': 'off', // Many `_underscore` fields cross module boundaries
       'unicorn/prefer-reflect-apply': 'off', // lots | questionable benefit
       'unicorn/prefer-short-arrow-method': 'off', // Method shorthand is intentional; arrow properties change `this`
@@ -863,6 +868,7 @@ export default [
       'unicorn/prefer-switch': 'off', // Questionable benefit
       'unicorn/prefer-top-level-await': 'off', // Only useful when using ESM
       'unicorn/prefer-unicode-code-point-escapes': 'off', // Replaces the dropped no-hex-escape; questionable benefit
+      'unicorn/require-spread-parentheses': 'off',
       'unicorn/switch-case-braces': 'off', // Questionable benefit
 
       // These remaining rules need focused rewrites before activation.
@@ -1011,7 +1017,7 @@ export default [
       n: eslintPluginN,
     },
     files: [
-      'packages/datadog-plugin-cypress/src/support.js',
+      'packages/datadog-plugin-cypress/src/support.mjs',
     ],
     settings: {
       node: {
@@ -1047,7 +1053,7 @@ export default [
     ...eslintPluginCypress.configs.recommended,
     files: [
       'integration-tests/cypress/**/*.jsx',
-      'packages/datadog-plugin-cypress/src/support.js',
+      'packages/datadog-plugin-cypress/src/support.mjs',
     ],
   },
   {
@@ -1259,7 +1265,7 @@ export default [
     // These fixture apps import dd-trace the way a customer does
     // (`require('dd-trace')`), so dd-trace never appears in their own manifest.
     // Both extraneous-require rules must be off; otherwise the rule fires
-    // whenever dd-trace happens to be resolvable locally (e.g. `yarn link`),
+    // whenever dd-trace happens to be resolvable through a local package link,
     // even though CI's clean install keeps it unresolvable.
     name: 'dd-trace/tests/integration-and-resources',
     plugins: {
@@ -1298,10 +1304,7 @@ export default [
   },
   ...carrierFieldsConfig,
   {
-    // The Next.js fixture apps import dd-trace the way a customer does
-    // (`require('dd-trace')`). The package is supplied to the app at runtime via a
-    // stub written into node_modules (see test/index.spec.js), so it never appears
-    // in a manifest the extraneous-dependency rules can read.
+    // The Next.js sandbox provides the checkout tracer at test time.
     name: 'dd-trace/datadog-plugin-next/fixtures',
     plugins: {
       import: eslintPluginImport,
@@ -1309,6 +1312,7 @@ export default [
     files: [
       'packages/datadog-plugin-next/test/app/**/*.js',
       'packages/datadog-plugin-next/test/**/pages/**/*.js',
+      'packages/datadog-plugin-next/test/datadog.js',
     ],
     rules: {
       'import/no-extraneous-dependencies': 'off',

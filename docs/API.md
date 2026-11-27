@@ -6,6 +6,22 @@ This is the API documentation for the Datadog JavaScript Tracer. If you are just
 
 The module exported by this library is an instance of the [Tracer](./interfaces/Tracer.html) class.
 
+<h2 id="ai-guard-integrations">AI Guard integrations</h2>
+
+Set `DD_AI_GUARD_DISABLED_INTEGRATIONS` before tracer initialization to disable AI Guard automatic evaluation for
+specific integrations. It accepts a comma-separated list of names: `anthropic`, `openai`, `ai` (Vercel AI SDK), and
+`mcp` (tool calls of MCP SDK clients). Disabling `mcp` also stops linking model tool calls to their MCP servers.
+Names are case-sensitive; surrounding whitespace and empty entries are ignored. Unknown names have no effect.
+When unset or empty, all supported integrations are evaluated when AI Guard is enabled.
+
+```bash
+DD_AI_GUARD_ENABLED=true DD_AI_GUARD_DISABLED_INTEGRATIONS=anthropic,openai node app.js
+```
+
+APM spans, LLMObs traces, other AI Guard integrations, and manual `tracer.aiguard.evaluate()` calls remain enabled.
+Setting `DD_AI_GUARD_ENABLED=false` disables AI Guard entirely, regardless of this list.
+AI Guard is disabled by default and requires its API and application keys when enabled.
+
 <h2 id="agentless-mode">Agentless mode</h2>
 
 Set `DD_AGENTLESS_ENABLED=true` to send supported telemetry directly to Datadog without a local Agent.
@@ -143,9 +159,13 @@ file does not automatically include the worker; the Datadog esbuild plugin does 
 external to the bundle with its installed package available. If the worker cannot load, `flagevaluation` track EVP events
 are disabled for that provider and a bounded warning is logged; flag evaluations and existing exposure events continue.
 
-By default, the Datadog esbuild and webpack plugins inject `DD_GIT_COMMIT_SHA` and `DD_GIT_REPOSITORY_URL` into the
-bundle for Source Code Integration. Set `DD_BUNDLER_INJECT_GIT_METADATA=false` to skip that injection when you need
+By default, the Datadog esbuild, [Vite](#vite) and webpack plugins inject `DD_GIT_COMMIT_SHA` and `DD_GIT_REPOSITORY_URL` into
+the bundle for Source Code Integration. Set `DD_BUNDLER_INJECT_GIT_METADATA=false` to skip that injection when you need
 stable artifact hashes across commits (for example, content-addressed Lambda deployments).
+The tracer reads these variables when it initializes, so it only sees them when it is bundled and initialized by an
+entry chunk: CommonJS output, or ESM output with `dd-trace` bundled into that entry chunk. Otherwise, such as when it
+is loaded with `--import`, kept external, or split into a shared chunk, set `DD_GIT_COMMIT_SHA` and
+`DD_GIT_REPOSITORY_URL` in the runtime environment instead.
 
 <h3 id="feature-flag-evaluation-telemetry-opt-out">Per-subject Evaluation Telemetry Opt-out</h3>
 
@@ -539,6 +559,42 @@ also cover the assumed corrected comparison, without changing the SDK's behavior
 
 Configure the integration with `tracer.use('elevenlabs', { llmobs: false })` to disable LLM Observability for it.
 
+<h2 id="vite">Vite</h2>
+
+Use the Datadog Vite plugin to instrument CommonJS and ES module dependencies bundled into Node.js SSR or library
+builds with Vite 6 or newer:
+
+```javascript
+// vite.config.mjs
+import { defineConfig } from 'vite'
+import { datadogVite } from 'dd-trace/vite.js'
+
+export default defineConfig({
+  plugins: [datadogVite()],
+  build: { ssr: 'src/server.js' }
+})
+```
+
+The plugin does not load the tracer. Import a module that initializes `dd-trace` with `tracer.init()` before other
+application modules.
+
+SSR dependencies stay external by default (`ssr.noExternal` controls bundling). To instrument external packages,
+preload `--import dd-trace/initialize.mjs` for ESM or `--require dd-trace/init` for CommonJS. External packages may
+load before a bundled tracer starts and miss instrumentation.
+
+<h3 id="vite-limitations">Limitations</h3>
+
+* Only Node.js builds are instrumented, not client builds or the development server (`vite dev`).
+* Optional native dependencies stay external; deploy them separately when needed. Features using worker threads
+  require an external tracer with its installed package available.
+* Intercepted ES modules retain their unused exports. Their wrappers and the tracer must share one
+  `import-in-the-middle` runtime, and their `package.json` files must remain accessible at their build-time paths.
+* Packages outside `node_modules`, such as linked workspace packages, and Yarn Plug'n'Play installations are not
+  instrumented.
+* Node.js builds using a client environment, such as library mode, should produce CommonJS output.
+* Vite 6.0.0 cannot bundle Node.js built-ins with `ssr.noExternal: true` unless they are listed in
+  `build.rollupOptions.external`.
+
 <h2 id="manual-instrumentation">Manual Instrumentation</h2>
 
 If you aren’t using supported library instrumentation (see [Compatibility](https://docs.datadoghq.com/tracing/trace_collection/compatibility/nodejs/)), you may want to manually instrument your code.
@@ -553,7 +609,7 @@ This method allows you to trace a specific operation at the moment it is execute
 
 <h4 id="sync">Synchronous</h4>
 
-To trace synchronously, simply call `tracer.trace()` without passing a function to the callback.
+For synchronous operations, use a callback with at most one declared parameter. The span finishes when the callback returns.
 
 ```javascript
 function handle (err) {
@@ -567,7 +623,7 @@ If an error is thrown in the callback, it will be automatically added to the spa
 
 <h4 id="callback">Callback</h4>
 
-The most basic approach to trace asynchronous operations is to pass a function to the callback provided to the method.
+Declare a second parameter to receive the completion callback. Call it when the operation ends, including error paths.
 
 ```javascript
 function handle (err) {
@@ -579,6 +635,8 @@ function handle (err) {
 ```
 
 Errors passed to the callback will automatically be added to the span.
+
+This mode takes precedence over a returned promise or thenable. The return value passes through unchanged, and the span waits for the completion callback. A default or rest parameter does not contribute to JavaScript's `Function.length`, which selects this mode.
 
 <h4 id="promise">Promise</h4>
 
@@ -595,6 +653,22 @@ function handle () {
 ```
 
 Any error from rejected promises will automatically be added to the span.
+
+In this mode, `tracer.trace()` returns the result of calling the returned value's `.then()` method. A custom thenable can therefore lose methods or change type, as with `neverthrow.ResultAsync`.
+
+To preserve a custom thenable, use explicit completion and return the original value:
+
+```javascript
+function handleWithTrace (...args) {
+  return tracer.trace('web.request', (span, done) => {
+    const result = handle.apply(this, args)
+    result.then(() => done(), error => done(error))
+    return result
+  })
+}
+```
+
+This adapter handles rejections to record the span error. Callers still receive the original thenable, but an ignored rejection can now count as handled.
 
 <h4 id="async-await">Async/await</h4>
 
@@ -641,7 +715,7 @@ function handle () {
 const handleWithTrace = tracer.wrap('web.request', handle)
 ```
 
-Similar to `tracer.trace()`, it handles synchronous calls, callbacks, promises and async/await. The only difference being that if the last argument of the wrapped function is a callback, the span will only be finished when that callback is called.
+Similar to `tracer.trace()`, it handles synchronous calls, callbacks, promises and async/await. If the final argument at a call site is a function, `tracer.wrap()` replaces it with a completion callback. The span finishes when that callback runs, even if the wrapped function also returns a promise. The first callback argument supplies the span error.
 
 For example:
 
@@ -653,6 +727,26 @@ function handle (a, b, c, callback) {
 
 const handleWithTrace = tracer.wrap('web.request', handle)
 ```
+
+When a final function argument is data, such as a class constructor, use `tracer.trace()` inside an adapter. This preserves the receiver and arguments of a synchronous or promise-returning function:
+
+```javascript
+function handleWithTrace (...args) {
+  return tracer.trace('web.request', () => handle.apply(this, args))
+}
+```
+
+Middleware that ends a response without calling `next()` needs an explicit span completion point. For a synchronous terminal error handler, trace the work inside the handler:
+
+```javascript
+function errorHandler (error, request, response, next) {
+  return tracer.trace('error.middleware', () => {
+    response.status(500).send(error.message)
+  })
+}
+```
+
+This span ends when the traced callback returns. It does not wait for the response to finish sending. For asynchronous or streaming work, use the completion callback from `tracer.trace()` and call it from the application's completion path. `tracer.wrap()` does not infer completion from HTTP response events.
 
 <h3 id="scope-manager">tracer.scope()</h3>
 

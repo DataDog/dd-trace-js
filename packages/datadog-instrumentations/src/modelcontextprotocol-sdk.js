@@ -35,7 +35,6 @@ const listToolsResultCh = channel('dd-trace:mcp:listTools:result')
 const DISTRIBUTED_TRACE_META_KEY = '_dd_trace_context'
 const TRACED_METHOD_PREFIX = /^(?:tools|resources|prompts)\//
 const SDK_VERSIONS = ['>=1.27.1']
-const CLIENT_V2_VERSIONS = ['>=2.0.0']
 
 // The client transports by the type that subscribers get. The CommonJS and ESM builds load
 // different classes, so each build adds its own entry.
@@ -45,12 +44,6 @@ const TRANSPORT_EXPORTS = [
   ['client/streamableHttp.js', 'StreamableHTTPClientTransport', 'streamable_http'],
   ['client/websocket.js', 'WebSocketClientTransport', 'websocket'],
   ['inMemory.js', 'InMemoryTransport', 'in_process'],
-]
-// MCP v2 has no WebSocket transport. Its main entry exports the other transports.
-const V2_TRANSPORT_EXPORTS = [
-  ['SSEClientTransport', 'sse'],
-  ['StreamableHTTPClientTransport', 'streamable_http'],
-  ['InMemoryTransport', 'in_process'],
 ]
 const transportClasses = new Map()
 const transportInfos = new WeakMap()
@@ -89,6 +82,30 @@ function finishServerRequest (protocol, requestId) {
   serverRequestCh.asyncEnd.publish(ctx)
 }
 
+/**
+ * Plugins can replace the request a handler gets and the result the SDK sends. A failing transform keeps the result.
+ *
+ * @param {{ request: object, transformResult?: (result: unknown) => unknown }} ctx
+ * @param {Function} handler
+ * @param {object} thisArg
+ * @param {unknown[]} args
+ */
+function callRequestHandler (ctx, handler, thisArg, args) {
+  const result = args[0] === ctx.request
+    ? handler.apply(thisArg, args)
+    : handler.call(thisArg, ctx.request, ...Array.prototype.slice.call(args, 1))
+  const { transformResult } = ctx
+  if (!transformResult) return result
+
+  return Promise.resolve(result).then(value => {
+    try {
+      return transformResult(value)
+    } catch {
+      return value
+    }
+  })
+}
+
 function wrapRequestHandler (protocol, handler) {
   if (wrappedRequestHandlers.has(handler)) return handler
 
@@ -98,7 +115,7 @@ function wrapRequestHandler (protocol, handler) {
 
     let result
     try {
-      result = handler.apply(this, arguments)
+      result = callRequestHandler(ctx, handler, this, arguments)
     } catch (err) {
       ctx.error = err
       throw err
@@ -187,7 +204,7 @@ function wrapProtocol (Protocol) {
       }
 
       wrapAbortControllers(this)
-      const ctx = { request, extra }
+      const ctx = { request, extra, server: this }
       serverRequestCh.start.runStores(ctx, () => {
         let pending = pendingContexts.get(this)
         if (!pending) {
@@ -202,6 +219,10 @@ function wrapProtocol (Protocol) {
           ctx.error = err
           finishServerRequest(this, request.id)
           throw err
+        } finally {
+          // runStores restores only the APM store. `end` lets the LLM Obs plugin restore its own store. The handler
+          // keeps the server span because the SDK schedules it before `_onrequest` returns.
+          serverRequestCh.end.publish(ctx)
         }
 
         // The SDK registers an AbortController only when it actually dispatches a handler.
@@ -343,9 +364,8 @@ function isTaskRequired (client, params) {
 // Shimmer, not Orchestrion, like the other AI Guard interceptors. The call waits for an asynchronous
 // check before tools/call is sent. A rejected check must cancel the call, and the original must get
 // the params that the subscriber put in ctx.arguments. The awaitContextCallback rewriter transform
-// can hold a call, but it ignores a rejection and cannot replace the arguments. Orchestrion also
-// cannot find the Client class of MCP v2, because the chunk file names of that bundle change between
-// releases. So this check runs before the Orchestrion span of Client_callTool starts.
+// can hold a call, but it ignores a rejection and cannot replace the arguments. The wrapper is on the
+// exported Client class, so this check runs before the Orchestrion span of Client_callTool starts.
 /**
  * @param {Function} callTool
  */
@@ -437,27 +457,6 @@ for (const build of ['cjs', 'esm']) {
   }
 }
 
-// MCP v2 is a bundle, and the names of its chunk files change between releases. The hooks use the
-// entry files of the package exports, which re-export the classes of the chunks. The require hook
-// gives the main CommonJS entry the package name, so that hook has no file.
-for (const file of [undefined, 'dist/index.mjs']) {
-  addHook({ name: '@modelcontextprotocol/client', versions: CLIENT_V2_VERSIONS, file }, exports => {
-    const moduleExports = /** @type {Record<string, unknown>} */ (exports)
-    wrapClient(/** @type {Function|undefined} */ (moduleExports.Client))
-    for (const [exportName, type] of V2_TRANSPORT_EXPORTS) {
-      captureTransport(moduleExports[exportName], type)
-    }
-    return exports
-  })
-}
-
-for (const file of ['dist/stdio.cjs', 'dist/stdio.mjs']) {
-  addHook({ name: '@modelcontextprotocol/client', versions: CLIENT_V2_VERSIONS, file }, exports => {
-    captureTransport(/** @type {Record<string, unknown>} */ (exports).StdioClientTransport, 'stdio')
-    return exports
-  })
-}
-
 addHook({
   name: '@modelcontextprotocol/sdk',
   versions: ['>=1.27.1'],
@@ -493,3 +492,5 @@ addHook({
   wrapMcpServer(exports.McpServer)
   return exports
 })
+
+module.exports = { addTraceContextToRequest, callRequestHandler, captureTransport, wrapClient }

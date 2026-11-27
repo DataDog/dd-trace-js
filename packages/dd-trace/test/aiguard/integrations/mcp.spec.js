@@ -13,7 +13,6 @@ const sinon = require('sinon')
 
 const { storage } = require('../../../../datadog-core')
 const { AIGuardAbortError, AIGuardClientError } = require('../../../src/aiguard/errors')
-const { MCP_SERVERS } = require('../../../src/aiguard/mcp')
 const { SOURCE_AUTO } = require('../../../src/aiguard/tags')
 
 const callToolInterceptChannel = channel('dd-trace:mcp:callTool:intercept')
@@ -196,7 +195,7 @@ describe('AIGuard MCP integration', () => {
       }])
       assert.deepStrictEqual(opts, {
         ...MCP_OPTS,
-        [MCP_SERVERS]: [{
+        mcpServers: [{
           id: REMOTE_SERVER_ID,
           managed_by: 'client',
           url: 'https://mcp.example.com',
@@ -269,7 +268,6 @@ describe('AIGuard MCP integration', () => {
         tool_calls: [{ id: messages[0].tool_calls[0].id, function: { name: 'search', arguments: '{"q":"x"}' } }],
       }])
       assert.deepStrictEqual(opts, MCP_OPTS)
-      assert.strictEqual(Object.getOwnPropertySymbols(opts).length, 0)
     })
 
     it('sends only the command and the safe arguments of a stdio server', async () => {
@@ -282,7 +280,7 @@ describe('AIGuard MCP integration', () => {
       await callTool(client, { name: 'search', arguments: {} })
 
       const npxServerId = serverId('stdio|npx|@scope/pkg@1.2.3')
-      assert.deepStrictEqual(evaluate.firstCall.args[1][MCP_SERVERS], [{
+      assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{
         id: npxServerId,
         managed_by: 'client',
         transport: 'stdio',
@@ -299,7 +297,7 @@ describe('AIGuard MCP integration', () => {
       await callTool(first, { name: 'search', arguments: {} })
       await callTool(second, { name: 'search', arguments: {} })
 
-      const servers = evaluate.getCalls().map(call => call.args[1][MCP_SERVERS][0])
+      const servers = evaluate.getCalls().map(call => call.args[1].mcpServers[0])
       assert.deepStrictEqual(servers.map(server => [server.id, server.transport]), [
         [serverId('url|https://one.example.com'), 'sse'],
         ['mcp_0f2f11f8cafdbcc5', 'stdio'],
@@ -313,7 +311,7 @@ describe('AIGuard MCP integration', () => {
 
       await callTool(client, { name: 'search', arguments: {} })
 
-      const ids = evaluate.getCalls().map(call => call.args[1][MCP_SERVERS][0].id)
+      const ids = evaluate.getCalls().map(call => call.args[1].mcpServers[0].id)
       assert.deepStrictEqual(ids, [REMOTE_SERVER_ID, REMOTE_SERVER_ID])
     })
 
@@ -1327,7 +1325,7 @@ describe('AIGuard MCP integration', () => {
         it(`reads the server object of the call on ${startChannel.name}`, async () => {
           await startChannel.runStores({ self: { name: 'local-files' } }, () => callTool(stdio(), { name: 'search' }))
 
-          assert.strictEqual(evaluate.firstCall.args[1][MCP_SERVERS][0].name, 'local-files')
+          assert.strictEqual(evaluate.firstCall.args[1].mcpServers[0].name, 'local-files')
         })
       }
 
@@ -1337,14 +1335,14 @@ describe('AIGuard MCP integration', () => {
         await callFromAgent(client, { name: 'local-files' })
         await callTool(client, { name: 'search' })
 
-        const names = evaluate.getCalls().map(call => call.args[1][MCP_SERVERS][0].name)
+        const names = evaluate.getCalls().map(call => call.args[1].mcpServers[0].name)
         assert.deepStrictEqual(names, ['local-files', undefined])
       })
 
       it('adds the configured name to the server entry', async () => {
         await callFromAgent(stdio(), { name: 'local-files' })
 
-        assert.deepStrictEqual(evaluate.firstCall.args[1][MCP_SERVERS], [{
+        assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{
           id: serverId('stdio|npx|pkg'),
           managed_by: 'client',
           transport: 'stdio',
@@ -1359,14 +1357,14 @@ describe('AIGuard MCP integration', () => {
         it(`drops the name ${JSON.stringify(name)}`, async () => {
           await callFromAgent(stdio(), { name })
 
-          assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1][MCP_SERVERS][0], 'name'), false)
+          assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1].mcpServers[0], 'name'), false)
         })
       }
 
       it('uses the name in the ID only when no URL or command identifies the server', async () => {
         await callFromAgent(createClient({ type: 'in_process' }), { name: 'atlassian' })
 
-        assert.strictEqual(evaluate.firstCall.args[1][MCP_SERVERS][0].id, 'mcp_4b1df2a2d821278c')
+        assert.strictEqual(evaluate.firstCall.args[1].mcpServers[0].id, 'mcp_4b1df2a2d821278c')
       })
 
       it('keeps one entry for each name on the same transport', async () => {
@@ -1376,14 +1374,14 @@ describe('AIGuard MCP integration', () => {
         await callTool(client, { name: 'search' })
         await callFromAgent(client, { name: 'second' })
 
-        const names = evaluate.getCalls().map(call => call.args[1][MCP_SERVERS][0].name)
+        const names = evaluate.getCalls().map(call => call.args[1].mcpServers[0].name)
         assert.deepStrictEqual(names, ['first', undefined, 'second'])
       })
 
       it('fails open when the name getter throws', async () => {
         await callFromAgent(stdio(), { get name () { throw new Error('closed') } })
 
-        assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1][MCP_SERVERS][0], 'name'), false)
+        assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1].mcpServers[0], 'name'), false)
       })
 
       it('unbinds the store when the integration is disabled', () => {
@@ -1462,7 +1460,7 @@ describe('AIGuard MCP integration', () => {
     }
 
     function mcpEvaluations () {
-      return evaluate.getCalls().filter(call => call.args[1][MCP_SERVERS])
+      return evaluate.getCalls().filter(call => call.args[1].mcpServers)
     }
 
     it('attaches the server to the model tool call and skips the later callTool check', async () => {
@@ -1487,7 +1485,7 @@ describe('AIGuard MCP integration', () => {
           }],
         },
       ])
-      assert.deepStrictEqual(evaluate.firstCall.args[1][MCP_SERVERS], [{ ...mcpServer, tools: { search: 'search' } }])
+      assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{ ...mcpServer, tools: { search: 'search' } }])
 
       assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root), undefined)
       sinon.assert.calledOnce(evaluate)
@@ -1563,7 +1561,7 @@ describe('AIGuard MCP integration', () => {
         ['call_f', { server_id: REMOTE_SERVER_ID }],
       ])
       assert.strictEqual(evaluate.firstCall.args[0][1].tool_calls[0].mcp, undefined)
-      assert.strictEqual(Object.getOwnPropertySymbols(evaluate.firstCall.args[1]).length, 0)
+      assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1], 'mcpServers'), false)
 
       // Only the function call has a mark. The call with the arguments of the hosted call gets its own check.
       assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'local' } }, root), undefined)
@@ -1601,7 +1599,7 @@ describe('AIGuard MCP integration', () => {
       await ctx.beforeResult()
 
       assert.strictEqual(evaluate.firstCall.args[0][1].tool_calls[0].mcp, undefined)
-      assert.strictEqual(Object.getOwnPropertySymbols(evaluate.firstCall.args[1]).length, 0)
+      assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1], 'mcpServers'), false)
     })
 
     it('evaluates a later call that has other arguments, another client or another trace', async () => {
@@ -1643,10 +1641,10 @@ describe('AIGuard MCP integration', () => {
 
         const evaluations = mcpEvaluations()
         assert.strictEqual(evaluations.length, 2)
-        assert.deepStrictEqual(evaluations[0].args[1][MCP_SERVERS], [{ ...mcpServer, tools: { search: 'search' } }])
+        assert.deepStrictEqual(evaluations[0].args[1].mcpServers, [{ ...mcpServer, tools: { search: 'search' } }])
         const [messages, opts] = evaluations[1].args
         assert.deepStrictEqual(messages[0].tool_calls[0].function, { name: 'search', arguments: '{"q":"x"}' })
-        assert.deepStrictEqual(opts[MCP_SERVERS], [{
+        assert.deepStrictEqual(opts.mcpServers, [{
           id: 'mcp_0f2f11f8cafdbcc5',
           managed_by: 'client',
           transport: 'stdio',
@@ -1726,7 +1724,7 @@ describe('AIGuard MCP integration', () => {
         githubId,
         'mcp_0f2f11f8cafdbcc5',
       ])
-      assert.deepStrictEqual(opts[MCP_SERVERS].map(server => [server.id, server.tools]), [
+      assert.deepStrictEqual(opts.mcpServers.map(server => [server.id, server.tools]), [
         [githubId, { github__search: 'search' }],
         ['mcp_0f2f11f8cafdbcc5', { 'jira-search': 'search' }],
       ])
@@ -1751,8 +1749,8 @@ describe('AIGuard MCP integration', () => {
       await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root)
 
       sinon.assert.calledThrice(evaluate)
-      assert.strictEqual(Object.getOwnPropertySymbols(evaluate.firstCall.args[1]).length, 0)
-      assert.strictEqual(Object.getOwnPropertySymbols(evaluate.secondCall.args[1]).length, 0)
+      assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1], 'mcpServers'), false)
+      assert.strictEqual(Object.hasOwn(evaluate.secondCall.args[1], 'mcpServers'), false)
       assert.strictEqual(evaluate.secondCall.args[0][1].tool_calls[0].mcp, undefined)
       assert.strictEqual(mcpEvaluations().length, 1)
     })
@@ -1800,7 +1798,7 @@ describe('AIGuard MCP integration', () => {
       assert.deepStrictEqual(opts, {
         ...OPENAI_OPTS,
         childOf: ctx.tracingContext.currentStore.span,
-        [MCP_SERVERS]: [{ ...mcpServer, tools: { search: 'search' } }],
+        mcpServers: [{ ...mcpServer, tools: { search: 'search' } }],
       })
       assert.deepStrictEqual(params, snapshot)
       assert.strictEqual(params.messages[1], history)
@@ -1894,7 +1892,7 @@ describe('AIGuard MCP integration', () => {
             mcp: { server_id: REMOTE_SERVER_ID },
           }],
         })
-        assert.deepStrictEqual(opts[MCP_SERVERS], [{ ...mcpServer, tools: { srv_search: 'search' } }])
+        assert.deepStrictEqual(opts.mcpServers, [{ ...mcpServer, tools: { srv_search: 'search' } }])
         assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root), undefined)
         sinon.assert.calledOnce(evaluate)
       })
@@ -1913,7 +1911,7 @@ describe('AIGuard MCP integration', () => {
       await ctx.onResult(chatBody('search', '{"q":"x"}'))
 
       assert.strictEqual(evaluate.firstCall.args[0][1].tool_calls[0].mcp, undefined)
-      assert.strictEqual(Object.getOwnPropertySymbols(evaluate.firstCall.args[1]).length, 0)
+      assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1], 'mcpServers'), false)
     })
   })
 })

@@ -62,6 +62,76 @@ describe('AIGuard integration wiring', () => {
     sinon.assert.calledTwice(evaluate)
   })
 
+  for (const disabled of [
+    [],
+    ['anthropic'],
+    ['openai'],
+    ['ai'],
+    ['anthropic', 'openai'],
+    ['anthropic', 'openai', 'ai'],
+    ['openai', 'openai', 'unknown'],
+    ['unknown', 'OpenAI'],
+  ]) {
+    it(`only subscribes enabled integrations with disabled list ${JSON.stringify(disabled)}`, async () => {
+      aiguard.enable({}, {
+        aiguard: { ...config.aiguard, DD_AI_GUARD_DISABLED_INTEGRATIONS: disabled },
+      })
+
+      const cases = [
+        ['anthropic', 'dd-trace:anthropic:messages:intercept', { messages: [{ role: 'user', content: 'Hello' }] }],
+        ['openai', 'dd-trace:openai:chat.completions:intercept', { messages: [{ role: 'user', content: 'Hello' }] }],
+        ['openai', 'dd-trace:openai:responses:intercept', { input: 'Hello' }],
+        ['ai', 'dd-trace:vercel-ai:model:intercept', {
+          prompt: [{ role: 'user', content: [{ type: 'text', text: 'Hello' }] }],
+        }],
+      ]
+
+      let evaluations = 0
+      for (const [name, channelName, options] of cases) {
+        const interceptChannel = channel(channelName)
+        const ctx = { arguments: [options], method: 'doGenerate' }
+        interceptChannel.publish(ctx)
+        if (disabled.includes(name)) {
+          assert.strictEqual(interceptChannel.hasSubscribers, false)
+          assert.strictEqual(ctx.beforeResult, undefined)
+          assert.strictEqual(ctx.onResult, undefined)
+        } else {
+          assert.strictEqual(typeof ctx.onResult, 'function')
+          await ctx.beforeResult()
+          evaluations++
+          assert.strictEqual(evaluate.lastCall.args[1].integration, name)
+        }
+      }
+      sinon.assert.callCount(evaluate, evaluations)
+      assert.strictEqual(channel('dd-trace:anthropic:messages:prepare').hasSubscribers, !disabled.includes('anthropic'))
+
+      aiguard.disable()
+      for (const [, channelName] of cases) {
+        assert.strictEqual(channel(channelName).hasSubscribers, false)
+      }
+      assert.strictEqual(channel('dd-trace:anthropic:messages:prepare').hasSubscribers, false)
+    })
+  }
+
+  it('applies a new disabled list after disabling and re-enabling AI Guard', async () => {
+    aiguard.enable({}, {
+      aiguard: { ...config.aiguard, DD_AI_GUARD_DISABLED_INTEGRATIONS: ['openai'] },
+    })
+    assert.strictEqual(publishChatIntercept().intercepted, false)
+
+    aiguard.disable()
+    aiguard.enable({}, config)
+    await publishChatIntercept().ctx.beforeResult()
+    sinon.assert.calledOnce(evaluate)
+
+    aiguard.disable()
+    aiguard.enable({}, {
+      aiguard: { ...config.aiguard, DD_AI_GUARD_DISABLED_INTEGRATIONS: ['openai'] },
+    })
+    assert.strictEqual(publishChatIntercept().intercepted, false)
+    sinon.assert.calledOnce(evaluate)
+  })
+
   function stubIntegrations () {
     const stubs = {
       anthropic: { enable: sinon.stub(), disable: sinon.stub() },
@@ -82,7 +152,7 @@ describe('AIGuard integration wiring', () => {
     const { integrations, anthropic, mcp, openai, vercelAi } = stubIntegrations()
     const aiguard = { evaluate }
 
-    integrations.enable(aiguard, true, true, true)
+    integrations.enable(aiguard, true, true, [], true)
     integrations.disable()
 
     sinon.assert.calledOnceWithExactly(anthropic.enable, aiguard, true, true)
@@ -109,10 +179,32 @@ describe('AIGuard integration wiring', () => {
     const { integrations, mcp, openai } = stubIntegrations()
     const aiguard = { evaluate }
 
-    integrations.enable(aiguard, true, true, false)
+    integrations.enable(aiguard, true, true, [], false)
 
     sinon.assert.notCalled(mcp.enable)
     sinon.assert.calledOnceWithExactly(openai.enable, aiguard, true, true, false)
+  })
+
+  it('does not enable the MCP checks or the OpenAI MCP link when mcp is a disabled integration', () => {
+    const { integrations, anthropic, mcp, openai, vercelAi } = stubIntegrations()
+    const aiguard = { evaluate }
+
+    integrations.enable(aiguard, true, true, ['mcp'], true)
+
+    sinon.assert.notCalled(mcp.enable)
+    sinon.assert.calledOnceWithExactly(openai.enable, aiguard, true, true, false)
+    sinon.assert.calledOnceWithExactly(anthropic.enable, aiguard, true, true)
+    sinon.assert.calledOnceWithExactly(vercelAi.enable, aiguard, true, true)
+  })
+
+  it('enables the MCP checks when only openai is a disabled integration', () => {
+    const { integrations, mcp, openai } = stubIntegrations()
+    const aiguard = { evaluate }
+
+    integrations.enable(aiguard, true, true, ['openai'], true)
+
+    sinon.assert.notCalled(openai.enable)
+    sinon.assert.calledOnceWithExactly(mcp.enable, aiguard, true)
   })
 
   for (const [value, expected] of [[undefined, true], [true, true], [false, false]]) {
@@ -127,9 +219,23 @@ describe('AIGuard integration wiring', () => {
       wiring.enable({}, { aiguard: { ...config.aiguard, DD_AI_GUARD_MCP_ENABLED: value } })
       wiring.disable()
 
-      sinon.assert.calledOnceWithExactly(integrations.enable, sinon.match.object, true, true, expected)
+      sinon.assert.calledOnceWithExactly(integrations.enable, sinon.match.object, true, true, undefined, expected)
     })
   }
+
+  it('passes the disabled integrations and the MCP kill switch to the integrations', () => {
+    const integrations = { enable: sinon.stub(), disable: sinon.stub() }
+    const wiring = proxyquire('../../../src/aiguard/index', {
+      '../log': { error: sinon.stub() },
+      './integrations': integrations,
+      './sdk': AIGuard,
+    })
+
+    wiring.enable({}, { aiguard: { ...config.aiguard, DD_AI_GUARD_DISABLED_INTEGRATIONS: ['mcp'] } })
+    wiring.disable()
+
+    sinon.assert.calledOnceWithExactly(integrations.enable, sinon.match.object, true, true, ['mcp'], true)
+  })
 
   describe('with the MCP kill switch off', () => {
     const callToolInterceptChannel = channel('dd-trace:mcp:callTool:intercept')
@@ -137,6 +243,14 @@ describe('AIGuard integration wiring', () => {
 
     it('subscribes to no MCP channel', () => {
       aiguard.enable({}, { aiguard: { ...config.aiguard, DD_AI_GUARD_MCP_ENABLED: false } })
+
+      assert.strictEqual(callToolInterceptChannel.hasSubscribers, false)
+      assert.strictEqual(listToolsResultChannel.hasSubscribers, false)
+      assert.strictEqual(publishChatIntercept().intercepted, true)
+    })
+
+    it('subscribes to no MCP channel when mcp is a disabled integration', () => {
+      aiguard.enable({}, { aiguard: { ...config.aiguard, DD_AI_GUARD_DISABLED_INTEGRATIONS: ['mcp'] } })
 
       assert.strictEqual(callToolInterceptChannel.hasSubscribers, false)
       assert.strictEqual(listToolsResultChannel.hasSubscribers, false)

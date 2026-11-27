@@ -1,7 +1,6 @@
 'use strict'
 
 const log = require('../../log')
-const { MCP_SERVERS } = require('../mcp')
 
 /** @typedef {import('../mcp').ConversationMcp} ConversationMcp */
 
@@ -35,7 +34,7 @@ function evaluate (interceptCtx, aiguard, conversations, opts, mcp) {
     if (conversationMcp) {
       allowedCallbacks ??= []
       allowedCallbacks[evaluations.length] = conversationMcp.onAllowed
-      evaluations.push(evaluateOne(aiguard, messages, { ...evaluateOpts, [MCP_SERVERS]: conversationMcp.servers }))
+      evaluations.push(evaluateOne(aiguard, messages, { ...evaluateOpts, mcpServers: conversationMcp.servers }))
     } else {
       evaluations.push(evaluateOne(aiguard, messages, evaluateOpts))
     }
