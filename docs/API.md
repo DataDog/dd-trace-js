@@ -382,6 +382,10 @@ Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn enrichment off, or
 enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument of the
 injected shape that a client kept from an earlier `tools/list`.
 
+By default, the tracer propagates trace context through metadata on instrumented MCP requests.
+Set `DD_MCP_DISTRIBUTED_TRACING=false` to disable injection and extraction.
+The tracer continues to create MCP spans and use the active transport span as a local parent.
+
 <h5 id="moleculer"></h5>
 <h5 id="mongodb-core"></h5>
 <h5 id="mongoose"></h5>
