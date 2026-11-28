@@ -959,12 +959,11 @@ function writeCachedCode (directory, key, code) {
  * @param {string} code
  * @param {string} filename
  * @param {boolean} isModule
- * @param {boolean} importsRun
  * @param {object | string | undefined} sourceMap
  */
-function getCacheKey (salt, code, filename, isModule, importsRun, sourceMap) {
+function getCacheKey (salt, code, filename, isModule, sourceMap) {
   return createHash('sha1')
-    .update(`${salt}\0${rootPrefix}\0${filename}\0${isModule}\0${importsRun}\0`)
+    .update(`${salt}\0${rootPrefix}\0${filename}\0${isModule}\0`)
     .update(typeof sourceMap === 'string' ? sourceMap : JSON.stringify(sourceMap ?? null))
     .update('\0')
     .update(code)
@@ -987,16 +986,12 @@ function getCacheKey (salt, code, filename, isModule, importsRun, sourceMap) {
  *   is not probed.
  * @param {string} [options.cacheDirectory] a directory to keep instrumented code in, for other
  *   processes that instrument the same code
- * @param {boolean} [options.importsRun] the module's imports and re-exports will run as calls, as Vite's module
- *   runner makes them, so their lines count
  */
-function instrumentSource (code, filename, {
-  isModule = false, reuse = false, sourceMap, cacheDirectory, importsRun = false,
-} = {}) {
+function instrumentSource (code, filename, { isModule = false, reuse = false, sourceMap, cacheDirectory } = {}) {
   if (reuse) {
     const cached = instrumentedByFilename.get(filename)
     if (cached !== undefined && cached.code === code) return cached.instrumented
-    const instrumented = instrumentSource(code, filename, { isModule, sourceMap, cacheDirectory, importsRun })
+    const instrumented = instrumentSource(code, filename, { isModule, sourceMap, cacheDirectory })
     instrumentedByFilename.set(filename, { code, instrumented })
     return instrumented
   }
@@ -1014,7 +1009,7 @@ function instrumentSource (code, filename, {
     if (salt === null) {
       key = String(nextModuleKey++)
     } else {
-      key = getCacheKey(salt, code, filename, isModule, importsRun, sourceMap)
+      key = getCacheKey(salt, code, filename, isModule, sourceMap)
       const cached = readCachedCode(cacheDirectory, key)
       if (cached !== undefined) {
         stats.cacheHits++
@@ -1045,7 +1040,6 @@ function instrumentSource (code, filename, {
       sources,
       mapPosition,
       isSourceInitialiser,
-      importsRun,
     })
     // The salt is dropped when the parser it names fails to load.
     if (salt !== null && cacheSalt !== null) writeCachedCode(cacheDirectory, key, result ? result.code : '')
