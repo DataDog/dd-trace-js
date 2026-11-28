@@ -21,14 +21,21 @@ const CoverageWriter = require('../../../../src/ci-visibility/exporters/agentles
 const AgentWriter = require('../../../../src/exporters/agent/writer')
 const { clearCache } = require('../../../../src/agent/info')
 const id = require('../../../../src/id')
-const { defaults: { hostname, port } } = require('../../../../src/config/defaults')
+const { defaults } = require('../../../../src/config/defaults')
 const log = require('../../../../src/log')
+
+const { hostname, port } = defaults
+const defaultFlushInterval = defaults['flush.DD_TRACE_FLUSH_INTERVAL']
 
 // The real tracer Config always carries a `testOptimization` namespace object.
 // Default it here so the partial config stand-ins below mirror that guarantee.
 class AgentProxyCiVisibilityExporter extends AgentProxyCiVisibilityExporterBase {
   constructor (config, prioritySampler) {
-    super({ testOptimization: {}, ...config }, prioritySampler)
+    super({
+      testOptimization: {},
+      flush: { DD_TRACE_FLUSH_INTERVAL: defaultFlushInterval },
+      ...config,
+    }, prioritySampler)
   }
 }
 
@@ -71,7 +78,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
     })
     class ControlledExporter extends ControlledExporterBase {
       constructor (config) {
-        super({ testOptimization: {}, ...config })
+        super({ testOptimization: {}, flush: { DD_TRACE_FLUSH_INTERVAL: defaultFlushInterval }, ...config })
       }
     }
 
@@ -523,7 +530,11 @@ describe('AgentProxyCiVisibilityExporter', () => {
         .reply(200, JSON.stringify({
           endpoints: ['/evp_proxy/v2/'],
         }))
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, flushInterval, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        url,
+        flush: { DD_TRACE_FLUSH_INTERVAL: flushInterval },
+        tags,
+      })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
 
       agentProxyCiVisibilityExporter._writer = mockWriter
@@ -548,7 +559,11 @@ describe('AgentProxyCiVisibilityExporter', () => {
           endpoints: ['/evp_proxy/v2/'],
         }))
 
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, flushInterval, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        url,
+        flush: { DD_TRACE_FLUSH_INTERVAL: flushInterval },
+        tags,
+      })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
 
       agentProxyCiVisibilityExporter._writer = mockWriter
