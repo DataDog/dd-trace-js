@@ -28,6 +28,7 @@ const baseConfig = {
   env: 'test',
   service: 'service1',
   flushInterval: 1000,
+  dataStreams: { DD_DATA_STREAMS_ENABLED: false },
 }
 
 describe('Data Streams Monitoring runtime toggle', () => {
@@ -45,7 +46,7 @@ describe('Data Streams Monitoring runtime toggle', () => {
 
   describe('DataStreamsProcessor', () => {
     it('records nothing and flushes nothing while inactive', () => {
-      const processor = new DataStreamsProcessor({ ...baseConfig, dsmEnabled: false })
+      const processor = new DataStreamsProcessor(baseConfig)
 
       assert.strictEqual(processor.setCheckpoint(edgeTags, null, null), undefined)
       processor.setOffset({ topic: 't', partition: 0, type: 'kafka_commit', offset: 1 })
@@ -57,7 +58,7 @@ describe('Data Streams Monitoring runtime toggle', () => {
     })
 
     it('records and flushes periodically after start', () => {
-      const processor = new DataStreamsProcessor({ ...baseConfig, dsmEnabled: false })
+      const processor = new DataStreamsProcessor(baseConfig)
 
       processor.start()
       const ctx = processor.setCheckpoint(edgeTags, null, null)
@@ -69,7 +70,7 @@ describe('Data Streams Monitoring runtime toggle', () => {
     })
 
     it('flushes what was recorded on stop and records nothing afterwards', () => {
-      const processor = new DataStreamsProcessor({ ...baseConfig, dsmEnabled: true })
+      const processor = new DataStreamsProcessor({ ...baseConfig, dataStreams: { DD_DATA_STREAMS_ENABLED: true } })
       processor.setCheckpoint(edgeTags, null, null)
 
       processor.stop()
@@ -82,7 +83,7 @@ describe('Data Streams Monitoring runtime toggle', () => {
     })
 
     it('records again after a stop and start cycle', () => {
-      const processor = new DataStreamsProcessor({ ...baseConfig, dsmEnabled: true })
+      const processor = new DataStreamsProcessor({ ...baseConfig, dataStreams: { DD_DATA_STREAMS_ENABLED: true } })
 
       processor.stop()
       processor.start()
@@ -95,7 +96,7 @@ describe('Data Streams Monitoring runtime toggle', () => {
     })
 
     it('does not arm a second timer on repeated start or stop twice', () => {
-      const processor = new DataStreamsProcessor({ ...baseConfig, dsmEnabled: false })
+      const processor = new DataStreamsProcessor(baseConfig)
 
       processor.start()
       const timer = processor.timer
@@ -109,7 +110,7 @@ describe('Data Streams Monitoring runtime toggle', () => {
     })
 
     it('does not arm a timer for flush-on-write when started', () => {
-      const processor = new DataStreamsProcessor({ ...baseConfig, dsmEnabled: false, flushInterval: 0 })
+      const processor = new DataStreamsProcessor({ ...baseConfig, flushInterval: 0 })
 
       processor.start()
       processor.setCheckpoint(edgeTags, null, null)
@@ -119,7 +120,7 @@ describe('Data Streams Monitoring runtime toggle', () => {
     })
 
     it('exposes start and stop through the lazy class', () => {
-      const processor = new lazyDatastreams.DataStreamsProcessor({ ...baseConfig, dsmEnabled: false })
+      const processor = new lazyDatastreams.DataStreamsProcessor(baseConfig)
 
       processor.start()
       assert.strictEqual(processor.enabled, true)
