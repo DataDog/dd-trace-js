@@ -145,6 +145,9 @@ class DatadogTracer {
       }
 
       if (format !== formats.LOG && context instanceof NoopSpanContext) {
+        if (format === formats.TEXT_MAP || format === formats.HTTP_HEADERS) {
+          return this._propagators[format].inject(null, carrier)
+        }
         return
       }
 

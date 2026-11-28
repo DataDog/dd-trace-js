@@ -9,7 +9,11 @@ const proxyquire = require('proxyquire')
 
 const opentracing = require('opentracing')
 require('../setup/core')
+const { setBaggageItem, removeAllBaggageItems } = require('../../src/baggage')
+const getConfig = require('../../src/config')
 const NoopSpan = require('../../src/noop/span')
+const RealHttpPropagator = require('../../src/opentracing/propagation/http')
+const RealTextMapPropagator = require('../../src/opentracing/propagation/text_map')
 const SpanContext = require('../../src/opentracing/span_context')
 const formats = require('../../../../ext/formats')
 
@@ -558,38 +562,82 @@ describe('Tracer', () => {
       sinon.assert.notCalled(log.error)
     })
 
-    for (const [label, format, getPropagatorStub] of [
-      ['text map', opentracing.FORMAT_TEXT_MAP, () => TextMapPropagator],
-      ['http headers', opentracing.FORMAT_HTTP_HEADERS, () => HttpPropagator],
+    for (const [label, format, getPropagatorStub, RealPropagator] of [
+      ['text map', opentracing.FORMAT_TEXT_MAP, () => TextMapPropagator, RealTextMapPropagator],
+      ['http headers', opentracing.FORMAT_HTTP_HEADERS, () => HttpPropagator, RealHttpPropagator],
     ]) {
-      it(`should not inject distributed trace headers for a NoopSpan in ${label} format`, () => {
+      it(`should delegate baggage-only injection for a NoopSpan in ${label} format`, () => {
         getPropagatorStub().returns(propagator)
+        propagator.inject.returns(carrier)
         const noopSpan = new NoopSpan()
 
         tracer = new Tracer(config)
         const result = tracer.inject(noopSpan, format, carrier)
 
-        assert.strictEqual(result, undefined)
-        assert.deepStrictEqual(carrier, {})
+        assert.strictEqual(result, carrier)
         sinon.assert.notCalled(prioritySampler.sample)
-        sinon.assert.notCalled(propagator.inject)
+        sinon.assert.calledOnceWithExactly(propagator.inject, null, carrier)
         sinon.assert.notCalled(log.error)
       })
 
-      it(`should not inject distributed trace headers for a NoopSpanContext in ${label} format`, () => {
+      it(`should delegate baggage-only injection for a NoopSpanContext in ${label} format`, () => {
         getPropagatorStub().returns(propagator)
+        propagator.inject.returns(carrier)
         const noopSpan = new NoopSpan()
 
         tracer = new Tracer(config)
         const result = tracer.inject(noopSpan.context(), format, carrier)
 
-        assert.strictEqual(result, undefined)
-        assert.deepStrictEqual(carrier, {})
+        assert.strictEqual(result, carrier)
         sinon.assert.notCalled(prioritySampler.sample)
-        sinon.assert.notCalled(propagator.inject)
+        sinon.assert.calledOnceWithExactly(propagator.inject, null, carrier)
         sinon.assert.notCalled(log.error)
       })
+
+      it(`should preserve W3C baggage while suppressing trace headers for a NoopSpan in ${label} format`, () => {
+        const realConfig = getConfig({
+          tracePropagationStyle: { inject: ['datadog', 'tracecontext', 'b3', 'b3multi', 'baggage'] },
+        })
+        getPropagatorStub().returns(new RealPropagator(realConfig))
+        const noopSpan = new NoopSpan()
+
+        tracer = new Tracer(config)
+        removeAllBaggageItems()
+        try {
+          const emptyCarrier = {}
+          assert.strictEqual(tracer.inject(noopSpan, format, emptyCarrier), undefined)
+          assert.deepStrictEqual(emptyCarrier, {})
+
+          setBaggageItem('user.id', '123')
+
+          const spanCarrier = {}
+          assert.strictEqual(tracer.inject(noopSpan, format, spanCarrier), spanCarrier)
+          assert.deepStrictEqual(spanCarrier, { baggage: 'user.id=123' })
+
+          const contextCarrier = {}
+          assert.strictEqual(tracer.inject(noopSpan.context(), format, contextCarrier), contextCarrier)
+          assert.deepStrictEqual(contextCarrier, { baggage: 'user.id=123' })
+
+          sinon.assert.notCalled(prioritySampler.sample)
+          sinon.assert.notCalled(log.error)
+        } finally {
+          removeAllBaggageItems()
+        }
+      })
     }
+
+    it('should ignore NoopSpan for binary and DSM formats without errors', () => {
+      BinaryPropagator.returns(propagator)
+      const noopSpan = new NoopSpan()
+
+      tracer = new Tracer(config)
+      assert.strictEqual(tracer.inject(noopSpan, opentracing.FORMAT_BINARY, carrier), undefined)
+      assert.strictEqual(tracer.inject(noopSpan, formats.TEXT_MAP_DSM, carrier), undefined)
+
+      sinon.assert.notCalled(prioritySampler.sample)
+      sinon.assert.notCalled(propagator.inject)
+      sinon.assert.notCalled(log.error)
+    })
 
     it('should unwrap a custom span-like object for text map propagation', () => {
       TextMapPropagator.returns(propagator)
