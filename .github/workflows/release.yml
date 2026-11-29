@@ -85,6 +85,7 @@ jobs:
       - uses: ./.github/actions/node
         with:
           registry-url: https://registry.npmjs.org
+      - uses: ./.github/actions/install
       - id: pkg
         run: |
           content=$(tr '\n' ' ' < ./package.json)
