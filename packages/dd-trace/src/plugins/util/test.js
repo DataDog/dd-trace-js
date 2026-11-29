@@ -2283,12 +2283,14 @@ async function getPullRequestBaseBranchAsync (pullRequestBaseBranch, gitRoot, op
   const localOnly = Boolean(options?.localOnly)
   const verifyShallowAncestry = Boolean(options?.verifyShallowAncestry)
 
-  const acceptCandidate = async (candidate, baseSha) => {
-    if (!baseSha) return null
+  // Check shallow boundaries before computing ancestry: unshallowing only adds parents
+  // (never removes them), so checking first avoids a TOCTOU race where concurrent recovery
+  // clears a boundary after getMergeBaseAsync already computed an older shallow merge base.
+  const resolveCandidateBase = async candidate => {
     if (verifyShallowAncestry && await hasShallowBoundaryInRangeAsync(candidate, sourceBranch, gitRoot)) {
       return null
     }
-    return baseSha
+    return (await getMergeBaseAsync(candidate, sourceBranch, gitRoot)) || null
   }
 
   if (pullRequestBaseBranch) {
@@ -2308,7 +2310,7 @@ async function getPullRequestBaseBranchAsync (pullRequestBaseBranch, gitRoot, op
         ? pullRequestBaseBranch
         : `${remoteName}/${pullRequestBaseBranch}`
     }
-    return await acceptCandidate(candidate, await getMergeBaseAsync(candidate, sourceBranch, gitRoot))
+    return await resolveCandidateBase(candidate)
   }
 
   let localBranches = await getLocalBranchesAsync(remoteName, gitRoot)
@@ -2370,19 +2372,19 @@ async function getPullRequestBaseBranchAsync (pullRequestBaseBranch, gitRoot, op
     return null
   }
   if (candidateBranches.length === 1 && !(localOnly && hasMissingBaseBranch)) {
-    return await acceptCandidate(
-      candidateBranches[0],
-      await getMergeBaseAsync(candidateBranches[0], sourceBranch, gitRoot)
-    )
+    return await resolveCandidateBase(candidateBranches[0])
   }
 
   const evaluateCandidate = async candidate => {
+    if (verifyShallowAncestry && await hasShallowBoundaryInRangeAsync(candidate, sourceBranch, gitRoot)) {
+      return { branch: candidate, baseSha: '', ahead: null, hasShallowBoundary: true }
+    }
     const baseSha = await getMergeBaseAsync(candidate, sourceBranch, gitRoot)
     if (!baseSha) {
-      return { branch: candidate, baseSha: '', ahead: null }
+      return { branch: candidate, baseSha: '', ahead: null, hasShallowBoundary: false }
     }
     const counts = await getCountsAsync(sourceBranch, candidate, gitRoot)
-    return { branch: candidate, baseSha, ahead: counts ? counts.ahead : null }
+    return { branch: candidate, baseSha, ahead: counts ? counts.ahead : null, hasShallowBoundary: false }
   }
 
   const defaultCandidates = []
@@ -2400,7 +2402,7 @@ async function getPullRequestBaseBranchAsync (pullRequestBaseBranch, gitRoot, op
     evaluation => evaluation.baseSha && evaluation.ahead === 0
   )
   if (zeroAheadDefault) {
-    return await acceptCandidate(zeroAheadDefault.branch, zeroAheadDefault.baseSha)
+    return zeroAheadDefault.baseSha
   }
 
   // When running local-only with unfetched remote base branches, defer non-zero-ahead selection
@@ -2411,16 +2413,10 @@ async function getPullRequestBaseBranchAsync (pullRequestBaseBranch, gitRoot, op
 
   const otherEvaluations = await Promise.all(otherCandidates.map(evaluateCandidate))
   const allEvaluations = [...defaultEvaluations, ...otherEvaluations]
-  if (verifyShallowAncestry) {
-    if (allEvaluations.some(evaluation => !evaluation.baseSha || evaluation.ahead === null)) {
-      return null
-    }
-    const boundaryChecks = await Promise.all(
-      allEvaluations.map(evaluation => hasShallowBoundaryInRangeAsync(evaluation.branch, sourceBranch, gitRoot))
-    )
-    if (boundaryChecks.some(Boolean)) {
-      return null
-    }
+  if (verifyShallowAncestry && allEvaluations.some(
+    evaluation => evaluation.hasShallowBoundary || !evaluation.baseSha || evaluation.ahead === null
+  )) {
+    return null
   }
 
   return selectBestBaseSha(allEvaluations, remoteName, defaultRemoteBranch)

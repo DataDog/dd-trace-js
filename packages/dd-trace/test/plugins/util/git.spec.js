@@ -1068,6 +1068,33 @@ describe('checkAndFetchBranch', () => {
     ])
   })
 
+  it('probes local refs via show-ref asynchronously when existingRemoteBranches is omitted', async () => {
+    const execFileStub = sinon.stub()
+    execFileStub.callsFake((_cmd, flags, _options, cb) => {
+      if (flags[0] === 'show-ref') {
+        return flags[3] === 'refs/remotes/origin/master'
+          ? cb(null, '')
+          : cb(new Error('not found'))
+      }
+      if (flags[0] === 'rev-parse') return cb(null, 'false')
+      return cb(null, '')
+    })
+    const cachedExecAsyncStub = sinon.stub().resolves(`${'a'.repeat(40)}\trefs/heads/main\n`)
+    const { checkAndFetchBranchesAsync } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFile: execFileStub },
+      './git-cache': { cachedExecAsync: cachedExecAsyncStub },
+    })
+
+    await checkAndFetchBranchesAsync(['main', 'master'], 'origin')
+
+    sinon.assert.calledOnceWithMatch(cachedExecAsyncStub, 'git', [
+      'ls-remote',
+      '--heads',
+      'origin',
+      'refs/heads/main',
+    ])
+  })
+
   it('does nothing if the branch does not exist locally or on remote', () => {
     const execFileSyncStub = sinon.stub()
     execFileSyncStub.onCall(0).throws() // local show-ref check fails (uncached)
@@ -1401,6 +1428,58 @@ describe('fetchHeadCommitSha', () => {
     fetchHeadCommitSha('abc123')
 
     assert.deepStrictEqual(probeStates, [true])
+  })
+})
+
+describe('hasShallowBoundaryInRangeAsync', () => {
+  it('returns true when rev-list reports a 0-parent commit and false when empty', async () => {
+    const execFileStub = sinon.stub()
+    execFileStub.onCall(0).callsFake((_cmd, _flags, _options, cb) => cb(null, `${'a'.repeat(40)}\n`))
+    execFileStub.onCall(1).callsFake((_cmd, _flags, _options, cb) => cb(null, ''))
+    const { hasShallowBoundaryInRangeAsync } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFile: execFileStub },
+    })
+
+    assert.strictEqual(await hasShallowBoundaryInRangeAsync('origin/main', 'feature', '/repo'), true)
+    assert.strictEqual(await hasShallowBoundaryInRangeAsync('origin/main', 'feature', '/repo'), false)
+    sinon.assert.calledWithMatch(execFileStub.firstCall, 'git', [
+      'rev-list', '--max-count=1', '--max-parents=0', 'origin/main...feature', '--',
+    ])
+  })
+
+  it('fails closed and returns true when rev-list errors', async () => {
+    const execFileStub = sinon.stub().callsFake((_cmd, _flags, _options, cb) => cb(new Error('bad revision')))
+    const { hasShallowBoundaryInRangeAsync } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFile: execFileStub },
+    })
+
+    assert.strictEqual(await hasShallowBoundaryInRangeAsync('origin/main', 'feature', '/repo'), true)
+  })
+})
+
+describe('fetchHeadCommitShaAsync', () => {
+  it('retries without --depth=1 after a bounded fetch fails and returns false when all attempts fail', async () => {
+    const execFileStub = sinon.stub()
+    execFileStub.onCall(0).callsFake((_cmd, _flags, _options, cb) => cb(new Error('shallow lock')))
+    execFileStub.onCall(1).callsFake((_cmd, _flags, _options, cb) => cb(null, ''))
+    execFileStub.onCall(2).callsFake((_cmd, _flags, _options, cb) => cb(new Error('bounded failed')))
+    execFileStub.onCall(3).callsFake((_cmd, _flags, _options, cb) => cb(new Error('unbounded failed')))
+    const { fetchHeadCommitShaAsync } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFile: execFileStub },
+    })
+
+    assert.strictEqual(
+      await fetchHeadCommitShaAsync('abc123', true, '/repo', { remoteName: 'origin', isLocal: false }),
+      false
+    )
+    assert.ok(execFileStub.getCall(0).args[1].includes('--depth=1'))
+    assert.ok(!execFileStub.getCall(1).args[1].includes('--depth=1'))
+
+    assert.strictEqual(
+      await fetchHeadCommitShaAsync('def456', true, '/repo', { remoteName: 'origin', isLocal: false }),
+      false
+    )
+    assert.strictEqual(execFileStub.callCount, 4)
   })
 })
 

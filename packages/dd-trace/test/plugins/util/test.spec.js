@@ -2635,22 +2635,23 @@ describe('getModifiedFilesForCheckout', () => {
 
   it('rejects a shallow merge base when a shallow boundary lies in range and recomputes after recovery', async () => {
     const events = []
+    let historyRecovered = false
     let resolveHistoryRecovery
     const historyRecoveryPromise = new Promise(resolve => {
       resolveHistoryRecovery = () => {
+        historyRecovered = true
         events.push('history-recovery-done')
         resolve()
       }
     })
 
-    const getMergeBaseAsyncStub = sinon.stub()
-    getMergeBaseAsyncStub.onCall(0).callsFake(async () => {
-      events.push('stale-merge-base')
-      return '1'.repeat(40)
+    const hasShallowBoundaryInRangeAsyncStub = sinon.stub().callsFake(async () => {
+      events.push('boundary-check')
+      return !historyRecovered
     })
-    getMergeBaseAsyncStub.onCall(1).callsFake(async () => {
-      events.push('true-merge-base')
-      return '2'.repeat(40)
+    const getMergeBaseAsyncStub = sinon.stub().callsFake(async () => {
+      events.push(historyRecovered ? 'true-merge-base' : 'stale-merge-base')
+      return historyRecovered ? '2'.repeat(40) : '1'.repeat(40)
     })
     const getGitDiffAsyncStub = sinon.stub().callsFake(async baseSha => {
       events.push(`diff:${baseSha}`)
@@ -2664,7 +2665,7 @@ describe('getModifiedFilesForCheckout', () => {
         getSourceBranchAsync: sinon.stub().resolves('feature'),
         hasLocalGitObjectAsync: sinon.stub().resolves(true),
         getMergeBaseAsync: getMergeBaseAsyncStub,
-        hasShallowBoundaryInRangeAsync: sinon.stub().resolves(true),
+        hasShallowBoundaryInRangeAsync: hasShallowBoundaryInRangeAsyncStub,
         getGitDiffAsync: getGitDiffAsyncStub,
       },
       '../../ci-visibility/requests/fs-cache': {
@@ -2685,13 +2686,14 @@ describe('getModifiedFilesForCheckout', () => {
     })
 
     await new Promise(resolve => setImmediate(resolve))
-    assert.deepStrictEqual(events, ['stale-merge-base'])
+    // Boundary check must run BEFORE getMergeBaseAsync so concurrent recovery cannot hide a stale base.
+    assert.deepStrictEqual(events, ['boundary-check'])
 
     resolveHistoryRecovery()
     const modifiedFiles = await pending
     assert.deepStrictEqual(modifiedFiles, { 'test/real.spec.js': [1] })
     assert.deepStrictEqual(events, [
-      'stale-merge-base',
+      'boundary-check',
       'history-recovery-done',
       'true-merge-base',
       `diff:${'2'.repeat(40)}`,
@@ -2699,6 +2701,7 @@ describe('getModifiedFilesForCheckout', () => {
   })
 
   it('defers multi-candidate selection when another local candidate has a shallow boundary', async () => {
+    const events = []
     let historyRecovered = false
     let resolveHistoryRecovery
     const historyRecoveryPromise = new Promise(resolve => {
@@ -2708,6 +2711,7 @@ describe('getModifiedFilesForCheckout', () => {
       }
     })
     const getMergeBaseAsyncStub = sinon.stub().callsFake(async candidate => {
+      events.push(`merge-base:${candidate}:${historyRecovered ? 'after' : 'before'}`)
       if (candidate === 'origin/main') {
         return '1'.repeat(40)
       }
@@ -2726,6 +2730,7 @@ describe('getModifiedFilesForCheckout', () => {
       return { ahead: 10, behind: 0 }
     })
     const hasShallowBoundaryInRangeAsyncStub = sinon.stub().callsFake(async candidate => {
+      events.push(`boundary:${candidate}`)
       return candidate === 'origin/release/1.0'
     })
     const getGitDiffAsyncStub = sinon.stub().callsFake(async baseSha => {
@@ -2768,6 +2773,10 @@ describe('getModifiedFilesForCheckout', () => {
 
     await new Promise(resolve => setImmediate(resolve))
     sinon.assert.notCalled(getGitDiffAsyncStub)
+    // Boundary validation must happen before merge-base evaluation for every candidate.
+    assert.ok(events.includes('boundary:origin/release/1.0'))
+    assert.ok(!events.includes('merge-base:origin/release/1.0:before'))
+    assert.ok(events.indexOf('boundary:origin/main') < events.indexOf('merge-base:origin/main:before'))
 
     resolveHistoryRecovery()
     const modifiedFiles = await pending
