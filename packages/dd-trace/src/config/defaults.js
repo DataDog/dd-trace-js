@@ -85,8 +85,9 @@ for (const [name, value = null] of Object.entries(defaults)) {
  * @param {unknown} value
  * @param {string} origin
  * @param {string} optionName
+ * @param {string} [configId]
  */
-function generateTelemetry (value = null, origin, optionName) {
+function generateTelemetry (value = null, origin, optionName, configId) {
   const tableEntry = configurationsTable[optionName]
   const { type, canonicalName = optionName } = tableEntry ?? { type: typeof value }
   const error = parseErrors.get(`${canonicalName}${origin}`)
@@ -121,6 +122,9 @@ function generateTelemetry (value = null, origin, optionName) {
     value,
     origin,
     seq_id: seqId++,
+  }
+  if (configId !== undefined) {
+    telemetryEntry.config_id = configId
   }
   if (error) {
     parseErrors.delete(`${canonicalName}${origin}`)

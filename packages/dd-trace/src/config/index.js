@@ -98,7 +98,8 @@ const tracerMetrics = telemetryMetrics.manager.namespace('tracers')
  * @typedef {import('./config-types').ConfigurationOption} ConfigurationOption
  * @typedef {{
  *   value: import('./config-types').ConfigPathValue<ConfigPath>,
- *   source: TelemetrySource
+ *   source: TelemetrySource,
+ *   configId?: string,
  * }} TrackedConfigEntry
  * @typedef {{
  *   baseValuesByPath: Partial<Record<ConfigPath, TrackedConfigEntry>>,
@@ -134,8 +135,12 @@ function undo (config, source) {
   for (const name of changeTracker[source]) {
     if (trackedConfigOrigins.get(name) !== source) continue
 
-    const entry = changeTracker.baseValuesByPath[name] ?? { source: 'default', value: defaults[name] }
-    setAndTrack(config, name, entry.value, undefined, entry.source)
+    const entry = changeTracker.baseValuesByPath[name] ?? {
+      source: 'default',
+      value: defaults[name],
+      configId: undefined,
+    }
+    setAndTrack(config, name, entry.value, undefined, entry.source, entry.configId)
   }
 }
 
@@ -162,14 +167,15 @@ function get (object, path) {
  * @param {import('./config-types').ConfigPathValue<TPath>} value
  * @param {unknown} [rawValue]
  * @param {TelemetrySource} [source]
+ * @param {string} [configId]
  */
-function setAndTrack (config, name, value, rawValue = value, source = 'calculated') {
+function setAndTrack (config, name, value, rawValue = value, source = 'calculated', configId) {
   // envs can not be undefined
   if (value == null) {
     // TODO: This works as before while ignoring undefined programmatic options is not ideal.
     if (source !== 'default') {
       if (rawValue !== value) {
-        generateTelemetry(rawValue, source, name)
+        generateTelemetry(rawValue, source, name, configId)
       }
       return
     }
@@ -186,11 +192,11 @@ function setAndTrack (config, name, value, rawValue = value, source = 'calculate
     const copy = typeof value === 'object' && value !== null && name in configurationsTable
       ? rfdc(value)
       : value
-    changeTracker.baseValuesByPath[name] = { value: copy, source }
+    changeTracker.baseValuesByPath[name] = { value: copy, source, configId }
   }
   set(config, name, value)
 
-  generateTelemetry(rawValue, source, name)
+  generateTelemetry(rawValue, source, name, configId)
   if (source === 'default') {
     trackedConfigOrigins.delete(name)
   } else {
@@ -337,7 +343,7 @@ class Config extends ConfigBase {
     }
 
     this.#applyDefaults()
-    this.#applyStartupEnvs()
+    this.#applyStartupEnvs(configEnvSources.localConfigId, configEnvSources.fleetConfigId)
 
     // Experimental options are applied first, so they can be overridden by non-experimental options.
     // TODO: When using programmatic options, check if there is a higher
@@ -361,7 +367,11 @@ class Config extends ConfigBase {
     }
   }
 
-  #applyStartupEnvs () {
+  /**
+   * @param {string | undefined} localConfigId
+   * @param {string | undefined} fleetConfigId
+   */
+  #applyStartupEnvs (localConfigId, fleetConfigId) {
     // Log callbacks can change later environment sources during startup.
     const hasLogSubscribers = warnChannel.hasSubscribers || errorChannel.hasSubscribers ||
       errorRecordChannel.hasSubscribers
@@ -377,16 +387,17 @@ class Config extends ConfigBase {
      *   import('./helper').TracerEnv,
      *   Exclude<import('./startup').StartOrigin, 'code'>,
      *   typeof process.env | undefined,
+     *   string | undefined,
      * ]>}
      */
     const sources = [
-      [getEnvironmentVariables(localEntries, true, onDeprecation), 'local_stable_config', localEntries],
-      [getEnvironmentVariables(undefined, true, onDeprecation), 'env_var', undefined],
-      [getEnvironmentVariables(fleetEntries, true, onDeprecation), 'fleet_stable_config', fleetEntries],
+      [getEnvironmentVariables(localEntries, true, onDeprecation), 'local_stable_config', localEntries, localConfigId],
+      [getEnvironmentVariables(undefined, true, onDeprecation), 'env_var', undefined, undefined],
+      [getEnvironmentVariables(fleetEntries, true, onDeprecation), 'fleet_stable_config', fleetEntries, fleetConfigId],
     ]
-    const layers = sources.map(([envs, origin]) => {
+    const layers = sources.map(([envs, origin, , configId]) => {
       const entries = /** @type {Array<[string, string]>} */ (Object.entries(envs))
-      return { origin, entries: entries.map(([name, value]) => ({ name, value })) }
+      return { origin, entries: entries.map(([name, value]) => ({ name, value, config_id: configId })) }
     })
     const snapshot = hasDeprecation
       ? undefined
@@ -399,8 +410,8 @@ class Config extends ConfigBase {
         log
       )
     if (snapshot === undefined || hasLogSubscribers && snapshot.diagnostics.length > 0) {
-      for (const [envs, origin, source] of sources) {
-        this.#applyEnvs(hasLogSubscribers ? getEnvironmentVariables(source, true) : envs, origin)
+      for (const [envs, origin, source, configId] of sources) {
+        this.#applyEnvs(hasLogSubscribers ? getEnvironmentVariables(source, true) : envs, origin, configId)
       }
       return
     }
@@ -417,18 +428,18 @@ class Config extends ConfigBase {
     }
 
     const tracked = new Set()
-    for (const { name, origin, value: encoded, parsed, input } of events) {
+    for (const { name, origin, value: encoded, parsed, input, config_id: configId } of events) {
       const value = decodeValue(encoded, hostValues)
       const rawValue = value !== null && typeof value === 'object'
         ? input
         : decodeValue(parsed, hostValues) ?? value
-      setAndTrack(this, configurationsTable[name].property ?? name, value, rawValue, origin)
+      setAndTrack(this, configurationsTable[name].property ?? name, value, rawValue, origin, configId)
       tracked.add(name)
     }
     for (const { name, property, resolved } of settings) {
       if (resolved && !tracked.has(name)) {
         const path = /** @type {ConfigPath} */ (property)
-        setAndTrack(this, path, decodeValue(resolved.value, hostValues), undefined, resolved.origin)
+        setAndTrack(this, path, decodeValue(resolved.value, hostValues), undefined, resolved.origin, resolved.config_id)
       }
     }
   }
@@ -436,14 +447,15 @@ class Config extends ConfigBase {
   /**
    * @param {import('./helper').TracerEnv} envs
    * @param {'env_var' | 'local_stable_config' | 'fleet_stable_config' | 'remote_config'} source
+   * @param {string} [configId]
    */
-  #applyEnvs (envs, source) {
+  #applyEnvs (envs, source, configId) {
     for (const [name, value] of Object.entries(envs)) {
       const entry = configurationsTable[name]
       const parsed = entry.parser(value, name, source)
       const transformed = parsed !== undefined && entry.transformer ? entry.transformer(parsed, name, source) : parsed
       const rawValue = transformed !== null && typeof transformed === 'object' ? value : parsed
-      setAndTrack(this, entry.property ?? name, transformed, rawValue, source)
+      setAndTrack(this, entry.property ?? name, transformed, rawValue, source, configId)
     }
   }
 

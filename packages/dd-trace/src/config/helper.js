@@ -95,6 +95,8 @@ for (const deprecation of Object.keys(deprecations)) {
 
 let localStableConfig
 let fleetStableConfig
+let localConfigId
+let fleetConfigId
 let stableConfigWarnings
 let stableConfigLoaded = false
 
@@ -112,6 +114,8 @@ function loadStableConfig () {
   const instance = new StableConfig()
   localStableConfig = instance.localEntries
   fleetStableConfig = instance.fleetEntries
+  localConfigId = instance.localConfigId || undefined
+  fleetConfigId = instance.fleetConfigId || undefined
   stableConfigWarnings = instance.warnings
 }
 
@@ -299,7 +303,8 @@ module.exports = {
    * Expose raw stable config maps and warnings for consumers that need
    * per-source access (e.g. telemetry in Config).
    *
-   * @returns {{ localStableConfig: object, fleetStableConfig: object, stableConfigWarnings: string[] }}
+   * @returns {{ localStableConfig: object, fleetStableConfig: object, localConfigId?: string, fleetConfigId?: string,
+   *   stableConfigWarnings: string[] }}
    */
   getStableConfigSources () {
     if (!stableConfigLoaded) {
@@ -308,6 +313,8 @@ module.exports = {
     return {
       localStableConfig,
       fleetStableConfig,
+      localConfigId,
+      fleetConfigId,
       stableConfigWarnings,
     }
   },
