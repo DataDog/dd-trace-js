@@ -3,10 +3,17 @@
 const { URL } = require('node:url')
 const os = require('node:os')
 
+const { channel } = require('dc-polyfill')
+
 const log = require('../../log')
 const { containerId } = require('../common/docker')
 const Writer = require('./writer')
 const { computeIntakeUrl } = require('./intake')
+
+// Only one exporter is live in a process, so a MicroVM identity refresh drops the latest one's spans
+// buffered before the snapshot.
+let liveWriter
+channel('datadog:identity:refresh').subscribe(() => liveWriter?.resetPendingBatch())
 
 /**
  * Agentless exporter for APM trace intake.
@@ -51,6 +58,7 @@ class AgentlessExporter {
       site,
       metadata,
     })
+    liveWriter = this._writer
 
     const ddTrace = globalThis[Symbol.for('dd-trace')]
     if (ddTrace?.beforeExitHandlers) {

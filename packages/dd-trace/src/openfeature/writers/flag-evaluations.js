@@ -8,6 +8,7 @@ const { FLAG_EVALUATION_FLUSH_INTERVAL, FLAG_EVALUATION_QUEUE_CAP } = require('.
 const { EVP_PROXY_PATH_V2 } = require('../../evp_proxy/constants')
 const { getEnvironmentVariables } = require('../../config/helper')
 const log = require('../../log')
+const { isFrozen } = require('../../microvm-lifecycle')
 const { normalizeFlagEvaluationEvent, normalizeTargetingKey } = require('./flag-evaluation-pii')
 const {
   collectWorkerTelemetry, createWorkerState, recordDropped, recordTargetingKeyOmitted,
@@ -15,6 +16,9 @@ const {
 
 const telemetryAppClosingCh = channel('datadog:telemetry:app-closing')
 const flushCh = channel('ffe:writers:flush')
+const freezeCh = channel('datadog:microvm:freeze')
+const thawCh = channel('datadog:microvm:thaw')
+const identityRefreshCh = channel('datadog:identity:refresh')
 
 // Share clone/wakeup costs across event-loop turns without delaying sparse evaluations indefinitely.
 const BATCH_SIZE = 64
@@ -147,6 +151,21 @@ class FlagEvaluationsWriter {
     globalThis[Symbol.for('dd-trace')].beforeExitHandlers.add(this.#destroyer)
     telemetryAppClosingCh.subscribe(this.#onAppClosing)
     flushCh.subscribe(this.#onFlush)
+    freezeCh.subscribe(this.#onFreeze)
+    thawCh.subscribe(this.#onThaw)
+    identityRefreshCh.subscribe(this.#onIdentityRefresh)
+  }
+
+  // The worker sends through its own copy of request.js, which the MicroVM freeze does not reach.
+  #onFreeze = () => this.#post({ type: 'freeze' })
+  #onThaw = () => this.#post({ type: 'thaw' })
+
+  // Evaluations recorded before a MicroVM snapshot would be sent once per clone. Batches posted
+  // earlier reach the worker before the reset, so it drops them too.
+  #onIdentityRefresh = () => {
+    if (this.#closed || this.#failed) return
+    if (this.#batch.length > 0) this.#discardPartial('unavailable')
+    this.#post({ type: 'reset' })
   }
 
   hasCapacity () {
@@ -302,6 +321,7 @@ class FlagEvaluationsWriter {
         else this.#onRouteMessage(message)
       })
       this.#worker.once('exit', () => this.#exited())
+      if (isFrozen()) this.#post({ type: 'freeze' })
       this.#worker.unref?.()
       this.#periodic = setInterval(() => collectWorkerTelemetry(this.#state), FLAG_EVALUATION_FLUSH_INTERVAL)
       this.#periodic.unref?.()
@@ -365,6 +385,9 @@ class FlagEvaluationsWriter {
     globalThis[Symbol.for('dd-trace')].beforeExitHandlers.delete(this.#destroyer)
     telemetryAppClosingCh.unsubscribe(this.#onAppClosing)
     flushCh.unsubscribe(this.#onFlush)
+    freezeCh.unsubscribe(this.#onFreeze)
+    thawCh.unsubscribe(this.#onThaw)
+    identityRefreshCh.unsubscribe(this.#onIdentityRefresh)
     collectWorkerTelemetry(this.#state)
   }
 

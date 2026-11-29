@@ -72,6 +72,10 @@
 /packages/dd-trace/test/fixtures/vercel-telemetry-coalescing.js @DataDog/apm-serverless
 /packages/dd-trace/test/serverless.spec.js @DataDog/apm-serverless
 /packages/dd-trace/test/plugins/util/inferred_proxy.spec.js @DataDog/serverless-aws @DataDog/apm-serverless
+/integration-tests/aws-lambda-microvm/ @DataDog/serverless-aws @DataDog/apm-serverless
+/packages/dd-trace/src/microvm-lifecycle.js @DataDog/serverless-aws @DataDog/apm-serverless
+/packages/dd-trace/test/microvm-lifecycle.spec.js @DataDog/serverless-aws @DataDog/apm-serverless
+/packages/dd-trace/test/*-microvm-*.spec.js @DataDog/serverless-aws @DataDog/apm-serverless
 
 # IDM
 /.agents/skills/apm-integrations/ @DataDog/apm-idm-js

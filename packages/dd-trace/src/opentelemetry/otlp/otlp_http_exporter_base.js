@@ -5,7 +5,8 @@ const https = require('node:https')
 const { URL } = require('node:url')
 const { storage } = require('../../../../datadog-core')
 const log = require('../../log')
-const { createServerlessDeliveryTracker } = require('../../serverless')
+const { createFrozenError, isFrozen, registerCancel, unregisterCancel } = require('../../microvm-lifecycle')
+const { createServerlessDeliveryTracker, IS_AWS_LAMBDA_MICROVM } = require('../../serverless')
 const { getHttpsProxyAgent } = require('../../exporters/common/proxy')
 const telemetryMetrics = require('../../telemetry/metrics')
 const { version: tracerVersion } = require('../../../../../package.json')
@@ -116,12 +117,16 @@ class OtlpHttpExporterBase {
     }
 
     let completed = false
+    let cancel
     const complete = result => {
       if (completed) return
       completed = true
+      unregisterCancel(cancel)
       resultCallback(result)
       done?.()
     }
+
+    if (isFrozen()) return complete({ code: 1, error: createFrozenError() })
 
     try {
       legacyStorage.run({ noop: true }, () => {
@@ -147,7 +152,17 @@ class OtlpHttpExporterBase {
           })
         })
 
+        // Cancels the export in flight when the MicroVM freezes before its image snapshot.
+        if (IS_AWS_LAMBDA_MICROVM) {
+          cancel = () => {
+            complete({ code: 1, error: createFrozenError() })
+            req.destroy()
+          }
+          registerCancel(cancel)
+        }
+
         req.on('error', (error) => {
+          if (completed) return
           log.error('Error sending OTLP %s:', this.signalType, error)
           complete({ code: 1, error })
         })

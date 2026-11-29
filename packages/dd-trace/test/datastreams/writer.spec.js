@@ -9,6 +9,7 @@ const proxyquire = require('proxyquire')
 
 require('../setup/core')
 const pkg = require('../../../../package.json')
+const { createFrozenError } = require('../../src/microvm-lifecycle')
 const { MAX_SIZE, OverflowError } = require('../../src/msgpack')
 
 const stubRequest = sinon.stub()
@@ -79,6 +80,27 @@ describe('DataStreamWriter unix', () => {
 
     sinon.assert.notCalled(localStubRequest)
     sinon.assert.calledOnce(errorLog)
+  })
+
+  it('logs a failed send but not one refused while the MicroVM is frozen', () => {
+    const errorLog = sinon.stub()
+    const sendError = new Error('connection refused')
+    const failingRequest = sinon.stub()
+      .onFirstCall().yields(sendError)
+      .onSecondCall().yields(createFrozenError())
+    const { DataStreamsWriter: LoggingWriter } = proxyquire(
+      '../../src/datastreams/writer', {
+        '../exporters/common/request': failingRequest,
+        '../log': { error: errorLog, debug: sinon.stub() },
+        zlib: stubZlib,
+      })
+    const logging = new LoggingWriter(unixConfig)
+
+    logging.flush({})
+    logging.flush({})
+
+    sinon.assert.calledTwice(failingRequest)
+    sinon.assert.calledOnceWithExactly(errorLog, 'Error sending datastream', sendError)
   })
 
   it('rethrows non-overflow encoding errors', () => {

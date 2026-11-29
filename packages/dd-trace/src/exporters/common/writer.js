@@ -97,6 +97,13 @@ class Writer {
   setUrl (url) {
     this._url = url
   }
+
+  /**
+   * Drops the queued payloads, e.g. buffered before a MicroVM snapshot, so no clone sends them.
+   */
+  resetPendingBatch () {
+    this._encoder.reset()
+  }
 }
 
 module.exports = Writer

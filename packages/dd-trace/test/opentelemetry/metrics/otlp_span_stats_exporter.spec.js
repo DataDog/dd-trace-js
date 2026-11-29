@@ -270,6 +270,29 @@ describe('OtlpStatsExporter', () => {
     assert.ok(httpStub.calledOnce)
   })
 
+  it('does not log or send an export refused while the MicroVM is frozen', () => {
+    const load = proxyquire.noPreserveCache()
+    const lifecycle = load('../../../src/microvm-lifecycle', {})
+    const log = { error: sinon.spy() }
+    const OtlpHttpExporterBase = load('../../../src/opentelemetry/otlp/otlp_http_exporter_base', {
+      '../../microvm-lifecycle': lifecycle,
+    })
+    const { OtlpStatsExporter: FrozenExporter } = load('../../../src/opentelemetry/metrics/otlp_span_stats_exporter', {
+      '../../log': log,
+      '../../microvm-lifecycle': lifecycle,
+      '../otlp/otlp_http_exporter_base': OtlpHttpExporterBase,
+    })
+    const frozenExporter = new FrozenExporter('http://localhost:4318/v1/metrics', 'http/json', RESOURCE_ATTRS)
+    const done = sinon.spy()
+    lifecycle.freeze()
+
+    frozenExporter.export(makeDrained([makeSpan()]), BUCKET_SIZE_NS, done)
+
+    sinon.assert.notCalled(httpStub)
+    sinon.assert.notCalled(log.error)
+    sinon.assert.calledOnce(done)
+  })
+
   it('flushes after an in-flight HTTP export completes', () => {
     let onEnd
     httpStub.callsFake((options, callback) => {

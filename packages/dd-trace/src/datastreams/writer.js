@@ -3,6 +3,7 @@
 const zlib = require('zlib')
 const pkg = require('../../../../package.json')
 const log = require('../log')
+const { isFrozenError } = require('../microvm-lifecycle')
 const request = require('../exporters/common/request')
 const { encode: encodeMsgpack, MAX_SIZE: MAX_CHUNK_SIZE } = require('../msgpack')
 
@@ -57,7 +58,7 @@ class DataStreamsWriter {
       }
       makeRequest(compressedData, this._url, (err, res) => {
         log.debug('Response from the agent:', res)
-        if (err) {
+        if (err && !isFrozenError(err)) {
           log.error('Error sending datastream', err)
         }
       })

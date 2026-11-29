@@ -92,7 +92,7 @@ class FlagEvaluationConsumer extends BaseFFEWriter {
    */
   setEnabled (enabled, route) {
     if (route) this.#setRoute(route)
-    if (!enabled && this.#enabled) this.#discardBuffered('unavailable')
+    if (!enabled && this.#enabled) this.#discardBuffered()
     this.#enabled = enabled && !this.#closed
   }
 
@@ -121,6 +121,13 @@ class FlagEvaluationConsumer extends BaseFFEWriter {
       this.#immediate.unref?.()
     }
     return true
+  }
+
+  /**
+   * Drops the evaluations recorded before a MicroVM snapshot, so no clone sends them.
+   */
+  reset () {
+    this.#discardBuffered()
   }
 
   flush () {
@@ -216,8 +223,7 @@ class FlagEvaluationConsumer extends BaseFFEWriter {
     }
   }
 
-  /** @param {string} reason */
-  #discardBuffered (reason) {
+  #discardBuffered () {
     this.#cancelImmediate()
     const count = this.#queue.length + this.#aggregator.clear() + this.#pendingCount
     this.#pending?.return()
@@ -226,7 +232,7 @@ class FlagEvaluationConsumer extends BaseFFEWriter {
     this.#flushRequested = false
     this.#onProcessed?.(this.#queue.length)
     this.#queue = []
-    recordDropped(reason, count)
+    recordDropped('unavailable', count)
   }
 }
 

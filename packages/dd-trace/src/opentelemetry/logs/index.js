@@ -1,6 +1,7 @@
 'use strict'
 
 const { logs } = require('@opentelemetry/api-logs')
+const { channel } = require('dc-polyfill')
 
 const { buildResourceAttributes, registerResourceAttributeRefresh } = require('../resource-attributes')
 
@@ -33,6 +34,10 @@ const { registerTelemetryFlusher } = require('../../flush')
 const LoggerProvider = require('./logger_provider')
 const BatchLogRecordProcessor = require('./batch_log_processor')
 const OtlpHttpLogExporter = require('./otlp_http_log_exporter')
+
+// Re-initialization replaces the processor, so a MicroVM identity refresh resets the latest one.
+let liveProcessor
+channel('datadog:identity:refresh').subscribe(() => liveProcessor?.resetPendingState())
 
 /**
  * Initializes OpenTelemetry Logs support
@@ -69,6 +74,7 @@ function initializeOpenTelemetryLogs (config) {
   registerTelemetryFlusher(done => loggerProvider.forceFlush(done))
 
   registerResourceAttributeRefresh(exporter, () => buildResourceAttributes(config))
+  liveProcessor = processor
   if (!registered) return
   return {
     protocol: exporter.transformer.protocol,

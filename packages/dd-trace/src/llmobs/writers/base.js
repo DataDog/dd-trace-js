@@ -2,6 +2,9 @@
 
 const { URL, format } = require('node:url')
 const path = require('node:path')
+
+const { channel } = require('dc-polyfill')
+
 const request = require('../../exporters/common/request')
 const { getEnvironmentVariable } = require('../../config/helper')
 const { createServerlessDeliveryTracker, IS_STANDARD_AWS_LAMBDA } = require('../../serverless')
@@ -18,6 +21,8 @@ const {
 const { parseResponseAndLog } = require('./util')
 
 const MAX_BUFFER_EVENTS = 1000
+
+const identityRefreshChannel = channel('datadog:identity:refresh')
 
 class LLMObsBuffer {
   /**
@@ -40,6 +45,12 @@ class LLMObsBuffer {
 
 class BaseLLMObsWriter {
   #destroyer
+  // Events buffered before the MicroVM snapshot would be sent once per clone.
+  #onIdentityRefresh = () => {
+    this._buffer.clear()
+    this.#multiTenantBuffers.clear()
+  }
+
   /** @type {Function[]} */
   #pendingFlushes = []
   #serverlessDeliveryTracker = createServerlessDeliveryTracker()
@@ -70,6 +81,7 @@ class BaseLLMObsWriter {
     globalThis[Symbol.for('dd-trace')].beforeExitHandlers.add(destroyer)
 
     this.#destroyer = destroyer
+    identityRefreshChannel.subscribe(this.#onIdentityRefresh)
   }
 
   // Split on protocol separator to preserve it
@@ -230,6 +242,7 @@ class BaseLLMObsWriter {
       logger.debug(`Stopping ${this.constructor.name}`)
       clearInterval(this._periodic)
       globalThis[Symbol.for('dd-trace')].beforeExitHandlers.delete(this.#destroyer)
+      identityRefreshChannel.unsubscribe(this.#onIdentityRefresh)
       this.flush(done)
       this.#destroyer = undefined
     } else {

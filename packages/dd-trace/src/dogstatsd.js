@@ -10,6 +10,7 @@ const tracerVersion = require('../../../package.json').version
 const { storage } = require('../../datadog-core')
 const request = require('./exporters/common/request')
 const log = require('./log')
+const { isFrozen, isFrozenError } = require('./microvm-lifecycle')
 const Histogram = require('./histogram')
 const { entityId } = require('./exporters/common/docker')
 const { registerTelemetryFlusher } = require('./flush')
@@ -144,28 +145,33 @@ class DogStatsDClient {
    * Recomputes the cached tags and tag-prefix (mirrors the constructor) after a `config.tags`
    * change, e.g. a MicroVM clone resume.
    *
-   * Buffered lines have the old prefix baked in, and on a clone resume they were produced during
-   * the image build, so every clone holds the same bytes — flushing them would submit one identical
-   * copy per clone. Dropping is right here for that reason only: for a tag change on a live process
-   * the buffer holds unique data whose old tags are still correct, so that case wants a flush
-   * before the swap.
+   * This is only called on a MicroVM identity refresh, so buffered lines and client telemetry always
+   * describe activity from before the snapshot, which every clone holds. They are dropped even when
+   * the serialized prefix is unchanged, e.g. with runtime-id tagging disabled.
    *
    * @param {string[]} tags - DogStatsD-formatted tags (e.g. `['key:value']`)
    */
   updateTags (tags) {
     const tagsPrefix = tags.length ? `|#${tags.join(',')}` : ''
-    if (tagsPrefix === this.#tagsPrefix) return
+    if (tagsPrefix !== this.#tagsPrefix) this.#updateTagPrefixes(tagsPrefix)
 
-    this.#updateTagPrefixes(tagsPrefix)
     this.#metrics.queue = []
     this.#metrics.message = ''
     this.#metrics.offset = 0
 
-    const payload = this.telemetry?.payload
-    if (payload) {
-      payload.queue = []
-      payload.message = ''
-      payload.offset = 0
+    const telemetry = this.telemetry
+    if (telemetry) {
+      telemetry.payload.queue = []
+      telemetry.payload.message = ''
+      telemetry.payload.offset = 0
+      telemetry.bytesSent = 0
+      telemetry.bytesDropped = 0
+      telemetry.packetsSent = 0
+      telemetry.packetsDropped = 0
+      for (let index = 0; index < TYPE_LABELS.length; index++) {
+        telemetry.aggregatedContextsByType[index] = 0
+        telemetry.metricsByType[index] = 0
+      }
     }
   }
 
@@ -299,6 +305,9 @@ class DogStatsDClient {
 
     state.queue = []
 
+    // Dropped, not kept: the identity refresh at /run would discard it anyway.
+    if (isFrozen()) return
+
     const send = complete => {
       if (this.#httpOptions) this._sendHttp(queue, recordTelemetry, complete)
       else this._sendUdp(queue, recordTelemetry, complete)
@@ -341,7 +350,9 @@ class DogStatsDClient {
   _sendHttp (queue, recordTelemetry, done) {
     const buffer = Buffer.concat(queue)
     request(buffer, this.#httpOptions, (error, _result, _statusCode, _headers, dropped) => {
-      if (dropped) {
+      if (isFrozenError(error)) {
+        done?.()
+      } else if (dropped) {
         if (recordTelemetry && this.telemetry) {
           this.#recordDropped(buffer.length)
         }
@@ -407,6 +418,9 @@ class DogStatsDClient {
    * @memberof DogStatsDClient
    */
   _sendUdpFromQueue (queue, address, family, recordTelemetry, done) {
+    // A host lookup started before the freeze can complete after it.
+    if (isFrozen()) return done?.()
+
     const socket = family === 6 ? this.#udp6 : this.#udp4
     let pending = queue.length
     const complete = () => {
@@ -584,11 +598,13 @@ class MetricsAggregationClient {
   }
 
   /**
-   * Recomputes the wrapped client's cached tags (e.g. after a MicroVM clone resume).
+   * Recomputes the wrapped client's cached tags after a MicroVM clone resume, and drops the
+   * counters, gauges and histograms aggregated before the snapshot.
    * @param {string[]} tags - DogStatsD-formatted tags (e.g. `['key:value']`)
    */
   updateTags (tags) {
     this._client.updateTags(tags)
+    this.reset()
   }
 
   /**

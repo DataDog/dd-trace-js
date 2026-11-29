@@ -1,7 +1,14 @@
 'use strict'
 
 const https = require('https')
+
+const { channel } = require('dc-polyfill')
+
 const tracerLogger = require('../../log')// path to require tracer logger
+const { isFrozen } = require('../../microvm-lifecycle')
+
+const freezeChannel = channel('datadog:microvm:freeze')
+const thawChannel = channel('datadog:microvm:thaw')
 
 class ExternalLogger {
   // Note: these attribute names match the corresponding entry in the JSON payload.
@@ -24,12 +31,26 @@ class ExternalLogger {
       'DD-API-KEY': apiKey,
       'Content-Type': 'application/json',
     }
+    this.#startTimer()
+    freezeChannel.subscribe(this.#onFreeze)
+    thawChannel.subscribe(this.#onThaw)
+
+    tracerLogger.debug(`started log writer to https://${this.intake}${this.endpoint}`)
+  }
+
+  #onFreeze = () => clearInterval(this.timer)
+
+  // Logs queued before the MicroVM snapshot would be sent once per clone.
+  #onThaw = () => {
+    this.queue = []
+    this.#startTimer()
+  }
+
+  #startTimer () {
     this.timer = setInterval(() => {
       this.flush()
     }, this.interval)
     this.timer.unref?.()
-
-    tracerLogger.debug(`started log writer to https://${this.intake}${this.endpoint}`)
   }
 
   static tagString (tags) {
@@ -74,6 +95,8 @@ class ExternalLogger {
 
   shutdown () {
     clearInterval(this.timer)
+    freezeChannel.unsubscribe(this.#onFreeze)
+    thawChannel.unsubscribe(this.#onThaw)
     this.flush()
   }
 
@@ -81,6 +104,8 @@ class ExternalLogger {
   flush (cb = () => {}) {
     let numLogs
     let encodedLogs
+
+    if (isFrozen()) this.queue = []
 
     if (!this.queue.length) {
       setImmediate(() => cb())

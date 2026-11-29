@@ -2,6 +2,7 @@
 
 const util = require('util')
 const { AUTO_KEEP } = require('../../../../ext/priority')
+const { identityGeneration } = require('../microvm-lifecycle')
 
 // the lowercase, hex encoded upper 64 bits of a 128-bit trace id, if present
 const TRACE_ID_128 = '_dd.p.tid'
@@ -28,6 +29,7 @@ class DatadogSpanContext {
       started: [],
       finished: [],
       tags: {},
+      generation: identityGeneration(),
     }
     this._otelSpanContext = undefined
     this._otelActiveSpan = undefined

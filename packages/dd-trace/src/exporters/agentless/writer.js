@@ -1,8 +1,11 @@
 'use strict'
 
+const { channel } = require('dc-polyfill')
+
 const { storage } = require('../../../../datadog-core')
 const getConfig = require('../../config')
 const log = require('../../log')
+const { isFrozen } = require('../../microvm-lifecycle')
 const tracerVersion = require('../../../../../package.json').version
 
 const { canSendApiKey } = require('../common/url')
@@ -12,6 +15,11 @@ const { AgentEncoder } = require('../../encode/0.4')
 const { computeIntakeUrl, INTAKE_PATH } = require('./intake')
 
 const legacyStorage = storage('legacy')
+
+// The libdatadog exporter sends through its own transport, not request.js. Closing it cancels its
+// in-flight requests and retries before the MicroVM snapshot. Only one writer is live in a process.
+let closeLiveExporter
+channel('datadog:microvm:freeze').subscribe(() => closeLiveExporter?.())
 
 /**
  * Writer for agentless APM trace intake.
@@ -38,6 +46,7 @@ class AgentlessWriter extends BaseWriter {
     super({ url })
     this.#metadata = metadata
     this._encoder = new AgentEncoder(this)
+    closeLiveExporter = () => this.#closeExporter()
 
     if (!url) {
       try {
@@ -75,6 +84,12 @@ class AgentlessWriter extends BaseWriter {
    * @param {() => void} done - Callback invoked after delivery completes or fails.
    */
   _sendPayload (data, count, done) {
+    // Also keeps a frozen flush from recreating the exporter closed at freeze.
+    if (isFrozen()) {
+      done()
+      return
+    }
+
     if (!this._url) {
       if (!this.#urlMissing) {
         this.#urlMissing = true

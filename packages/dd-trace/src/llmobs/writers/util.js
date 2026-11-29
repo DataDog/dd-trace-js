@@ -1,6 +1,7 @@
 'use strict'
 
 const logger = require('../../log')
+const { isFrozenError } = require('../../microvm-lifecycle')
 const { EVP_PROXY_AGENT_BASE_PATH } = require('../constants/writers')
 const telemetry = require('../telemetry')
 const { fetchAgentInfo } = require('../../agent/info')
@@ -32,6 +33,7 @@ function setAgentStrategy (config, setWritersAgentlessValue) {
 }
 
 function parseResponseAndLog (err, code, eventsLength, url, eventType) {
+  if (isFrozenError(err)) return
   if (code === 403 && err.message.includes('API key is invalid')) {
     logger.error(
       '[LLMObs] The provided Datadog API key is invalid (likely due to an API key and DD_SITE mismatch). ' +

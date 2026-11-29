@@ -3,6 +3,7 @@
 const os = require('os')
 
 const { metrics } = require('@opentelemetry/api')
+const { channel } = require('dc-polyfill')
 
 const { VERSION } = require('../../../../../version')
 const processTags = require('../../process-tags')
@@ -16,6 +17,10 @@ const PeriodicMetricReader = require('./periodic_metric_reader')
 const OtlpHttpMetricExporter = require('./otlp_http_metric_exporter')
 
 const RESERVED_TRACER_TAGS = new Set(['service', 'env', 'version', 'runtime_id', 'runtime-id'])
+
+// Re-initialization replaces the reader, so a MicroVM identity refresh resets the latest one.
+let liveReader
+channel('datadog:identity:refresh').subscribe(() => liveReader?.resetPendingState())
 /**
  * @typedef {import('../../config')} Config
  */
@@ -70,6 +75,7 @@ function initializeOpenTelemetryMetrics (config) {
   registerTelemetryFlusher(done => reader.forceFlush(done))
 
   registerResourceAttributeRefresh(exporter, () => buildGeneralResourceAttributes(config))
+  liveReader = reader
   if (!registered) return
   return {
     protocol: exporter.transformer.protocol,

@@ -8,6 +8,7 @@ const getConfig = require('./config')
 const { reseed } = require('./id')
 const runtimeMetrics = require('./runtime_metrics')
 const log = require('./log')
+const lifecycle = require('./microvm-lifecycle')
 const { setStartupLogConfig, setStartupLogPluginManager, startupLog } = require('./startup-log')
 const telemetry = require('./telemetry')
 const nomenclature = require('./service-naming')
@@ -327,8 +328,8 @@ class Tracer extends NoopProxy {
   }
 
   /**
-   * Listens for the MicroVM /run lifecycle event and triggers a one-time
-   * identity reset on first fire.
+   * Listens for the MicroVM /ready and /run lifecycle events. /ready freezes every transport
+   * before the image snapshot; the first /run resets the identity, then thaws.
    *
    * @param {import('./config/config-base')} config
    */
@@ -354,18 +355,28 @@ class Tracer extends NoopProxy {
     const ch = channel('http.server.request.start')
 
     const onHttpRequest = ({ request }) => {
-      if (request.method === 'POST' && request.url === '/aws/lambda-microvms/runtime/v1/run') {
+      if (request.method !== 'POST') return
+      if (request.url === '/aws/lambda-microvms/runtime/v1/ready') {
+        lifecycle.freeze()
+      } else if (request.url === '/aws/lambda-microvms/runtime/v1/run') {
         ch.unsubscribe(onHttpRequest)
-        drainUuidPool()
-        reseed()
-        channel('datadog:identity:update').publish(config)
-        if (this._tracingInitialized) {
-          const metadata = storeTracerMetadata(config)
-          if (metadata === undefined) {
-            log.warn('Could not store tracer configuration for service discovery')
+        // A /run without /ready still aborts the requests in flight before buffers are dropped.
+        lifecycle.freeze()
+        // A failed refresh must not leave the clone frozen, dropping every send for its lifetime.
+        try {
+          drainUuidPool()
+          reseed()
+          channel('datadog:identity:update').publish(config)
+          if (this._tracingInitialized) {
+            const metadata = storeTracerMetadata(config)
+            if (metadata === undefined) {
+              log.warn('Could not store tracer configuration for service discovery')
+            }
           }
+          channel('datadog:identity:refresh').publish(config)
+        } finally {
+          lifecycle.thaw()
         }
-        channel('datadog:identity:refresh').publish(config)
       }
     }
 

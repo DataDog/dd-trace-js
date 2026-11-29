@@ -8,6 +8,7 @@ const proxyquire = require('proxyquire')
 
 require('../../setup/core')
 const pkg = require('../../../../../package.json')
+const { createFrozenError } = require('../../../src/microvm-lifecycle')
 
 let Writer
 let writer
@@ -140,6 +141,17 @@ describe('span-stats writer', () => {
 
         writer.flush(() => {
           sinon.assert.calledWith(log.error, 'Error sending span stats', error)
+          done()
+        })
+      })
+
+      it('should not log a send refused while the MicroVM is frozen', done => {
+        request.yields(createFrozenError())
+
+        encoder.count.returns(1)
+
+        writer.flush(() => {
+          sinon.assert.notCalled(log.error)
           done()
         })
       })

@@ -1339,7 +1339,7 @@ describe('dogstatsd', () => {
       assert.strictEqual(udp4.send.firstCall.args[0].toString(), 'test.avg:20|g\n')
     })
 
-    it('should preserve buffered metrics when an identity refresh does not change its tags', () => {
+    it('should drop buffered metrics on identity refresh even when its tags are unchanged', () => {
       const config = {
         dogstatsd: {
           hostname: '127.0.0.1',
@@ -1356,7 +1356,7 @@ describe('dogstatsd', () => {
       identityRefreshChannel.publish(config)
       client.flush()
 
-      assert.strictEqual(udp4.send.firstCall.args[0].toString(), 'test.buffered:1|d|#runtime-id:initial-id\n')
+      sinon.assert.notCalled(udp4.send)
     })
   })
 

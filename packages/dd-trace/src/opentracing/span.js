@@ -9,6 +9,7 @@ const id = require('../id')
 const tagger = require('../tagger')
 const runtimeMetrics = require('../runtime_metrics')
 const log = require('../log')
+const { identityGeneration } = require('../microvm-lifecycle')
 const { storage } = require('../../../datadog-core')
 const { resolveServiceSource } = require('../service-naming/source-resolver')
 const telemetryMetrics = require('../telemetry/metrics')
@@ -474,6 +475,8 @@ class DatadogSpan {
     }
 
     spanContext._trace.ticks ||= now()
+    // Trace objects passed in through props.trace (e.g. Pub/Sub) skip the span_context literal.
+    spanContext._trace.generation ??= identityGeneration()
     if (startTime) {
       spanContext._trace.startTime = startTime
     }

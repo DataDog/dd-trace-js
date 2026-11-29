@@ -200,6 +200,7 @@ describe('LogPropagator', () => {
           tags: {
             '_dd.p.tid': '8765432187654321',
           },
+          generation: 0,
         },
       }))
     })

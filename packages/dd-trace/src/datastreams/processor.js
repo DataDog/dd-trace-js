@@ -1,6 +1,9 @@
 'use strict'
 
 const os = require('os')
+
+const { channel } = require('dc-polyfill')
+
 const pkg = require('../../../../package.json')
 
 const { LogCollapsingLowestDenseDDSketch } = require('../../../../vendor/dist/@datadog/sketches-js')
@@ -202,6 +205,13 @@ class StatsBucket {
   }
 }
 
+// Only one processor is live in a process. Buckets recorded before a MicroVM snapshot would
+// otherwise be serialized by every clone.
+let liveProcessor
+channel('datadog:identity:refresh').subscribe(() => {
+  if (liveProcessor?.enabled) liveProcessor.buckets = new TimeBuckets()
+})
+
 class TimeBuckets extends Map {
   forTime (time) {
     if (!this.has(time)) {
@@ -251,6 +261,7 @@ class DataStreamsProcessor {
       this.timer.unref?.()
     }
     globalThis[Symbol.for('dd-trace')].beforeExitHandlers.add(this.onInterval.bind(this))
+    liveProcessor = this
   }
 
   onInterval () {
