@@ -25,6 +25,16 @@
     ],
     "noop.ts": [
       "export default function noop() {}"
+    ],
+    "loop.ts": [
+      "export const callbacks: Array<() => number> = []",
+      "for (let i = 0; i < 3; i++) {",
+      "  callbacks.push(() => i)",
+      "}",
+      "",
+      "export function count () {",
+      "  return callbacks.length",
+      "}"
     ]
   },
   "compilers": {
@@ -83,6 +93,35 @@
             "mappings": ";;;AAKA,sBAEC;AAPD,IAAY,KAGX;AAHD,WAAY,KAAK;IACf,+BAAG,CAAA;IACH,wBAAe,CAAA;AACjB,CAAC,EAHW,KAAK,qBAAL,KAAK,QAGhB;AAED,SAAgB,KAAK,CAAE,KAAY;IACjC,OAAO,KAAK,KAAK,KAAK,CAAC,GAAG,CAAA;AAC5B,CAAC",
             "sourcesContent": [
               "export enum Color {\n  Red,\n  Green = 'green',\n}\n\nexport function isRed (color: Color) {\n  return color === Color.Red\n}\n"
+            ]
+          }
+        },
+        "loop.ts": {
+          "code": [
+            "\"use strict\";",
+            "Object.defineProperty(exports, \"__esModule\", { value: true });",
+            "exports.callbacks = void 0;",
+            "exports.count = count;",
+            "exports.callbacks = [];",
+            "var _loop_1 = function (i) {",
+            "    exports.callbacks.push(function () { return i; });",
+            "};",
+            "for (var i = 0; i < 3; i++) {",
+            "    _loop_1(i);",
+            "}",
+            "function count() {",
+            "    return exports.callbacks.length;",
+            "}"
+          ],
+          "map": {
+            "version": 3,
+            "sources": [
+              "loop.ts"
+            ],
+            "names": [],
+            "mappings": ";;;AAKA,sBAEC;AAPY,QAAA,SAAS,GAAwB,EAAE,CAAA;wBACvC,CAAC;IACR,iBAAS,CAAC,IAAI,CAAC,cAAM,OAAA,CAAC,EAAD,CAAC,CAAC,CAAA;;AADzB,KAAK,IAAI,CAAC,GAAG,CAAC,EAAE,CAAC,GAAG,CAAC,EAAE,CAAC,EAAE;YAAjB,CAAC;CAET;AAED,SAAgB,KAAK;IACnB,OAAO,iBAAS,CAAC,MAAM,CAAA;AACzB,CAAC",
+            "sourcesContent": [
+              "export const callbacks: Array<() => number> = []\nfor (let i = 0; i < 3; i++) {\n  callbacks.push(() => i)\n}\n\nexport function count () {\n  return callbacks.length\n}\n"
             ]
           }
         }
