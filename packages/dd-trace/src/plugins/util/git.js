@@ -1194,7 +1194,7 @@ function generatePackFilesForCommits (commitsToUpload, cwd) {
     /** @type {import('node:child_process').ExecFileSyncOptionsWithBufferEncoding} */
     const options = { stdio: 'pipe', input: commitsToUpload.join('\n'), env: getGitEnvironment() }
     if (cwd) options.cwd = cwd
-    return cachedExec(
+    return legacyStorage.run({ noop: true }, () => execFileSync(
       'git',
       [
         'pack-objects',
@@ -1203,7 +1203,7 @@ function generatePackFilesForCommits (commitsToUpload, cwd) {
         targetPath,
       ],
       options
-    ).toString().split('\n').filter(Boolean).map(commit => `${targetPath}-${commit}.pack`)
+    )).toString().split('\n').filter(Boolean).map(commit => `${targetPath}-${commit}.pack`)
   }
 
   try {
@@ -1337,21 +1337,22 @@ function getGitMetadata (ciMetadata) {
   // With stdio: 'pipe', errors in this command will not be output to the parent process,
   // so if `git` is not present in the env, we won't show a warning to the user.
   const [
-    authorName,
-    authorEmail,
-    authorDate,
-    committerName,
-    committerEmail,
-    committerDate,
+    gitCommitSha = '',
+    authorName = '',
+    authorEmail = '',
+    authorDate = '',
+    committerName = '',
+    committerEmail = '',
+    committerDate = '',
+    ...commitMessageParts
   ] = readCheckout([
-    'show', '-s', '--no-show-signature', '--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI',
-  ], true, gitRoot).split('\0')
+    'show', '-s', '--no-show-signature', '--format=%H%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B',
+  ], false, gitRoot).split('\0')
 
   const tags = {
-    [GIT_COMMIT_MESSAGE]:
-      commitMessage || readCheckout(['show', '-s', '--no-show-signature', '--format=%B'], false, gitRoot),
+    [GIT_COMMIT_MESSAGE]: commitMessage || commitMessageParts.join('\0'),
     [GIT_BRANCH]: branch || readCheckout(['rev-parse', '--abbrev-ref', 'HEAD'], true, gitRoot),
-    [GIT_COMMIT_SHA]: commitSHA || readCheckout(['rev-parse', 'HEAD'], true, gitRoot),
+    [GIT_COMMIT_SHA]: commitSHA || gitCommitSha.trim(),
     [CI_WORKSPACE_PATH]: ciWorkspacePath || gitRoot,
   }
 

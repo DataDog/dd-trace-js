@@ -29,7 +29,9 @@ describe('git_metadata', () => {
   ]
 
   const temporaryPackFile = `${os.tmpdir()}/1111-87ce64f636853fbebc05edfcefe9cccc28a7968b.pack`
+  const temporaryIdxFile = `${os.tmpdir()}/1111-87ce64f636853fbebc05edfcefe9cccc28a7968b.idx`
   const secondTemporaryPackFile = `${os.tmpdir()}/1111-cc424c261da5e261b76d982d5d361a023556e2aa.pack`
+  const secondTemporaryIdxFile = `${os.tmpdir()}/1111-cc424c261da5e261b76d982d5d361a023556e2aa.idx`
 
   let getLatestCommitsStub
   let hasGitRepositoryStub
@@ -42,20 +44,21 @@ describe('git_metadata', () => {
   let fakeConfig
 
   before(() => {
-    fs.writeFileSync(temporaryPackFile, '')
-    fs.writeFileSync(secondTemporaryPackFile, '')
     // The retry test uses nock; disableNetConnect ensures escaped requests fail
     // immediately rather than hanging for the 15 s request timeout.
     nock.disableNetConnect()
   })
 
   after(() => {
-    fs.unlinkSync(temporaryPackFile)
-    fs.unlinkSync(secondTemporaryPackFile)
     nock.enableNetConnect()
   })
 
   beforeEach(() => {
+    fs.writeFileSync(temporaryPackFile, '')
+    fs.writeFileSync(temporaryIdxFile, '')
+    fs.writeFileSync(secondTemporaryPackFile, '')
+    fs.writeFileSync(secondTemporaryIdxFile, '')
+
     getLatestCommitsStub = sinon.stub().returns(latestCommits)
     hasGitRepositoryStub = sinon.stub().returns(true)
     getCommitsRevListStub = sinon.stub().returns(latestCommits)
@@ -108,6 +111,10 @@ describe('git_metadata', () => {
   })
 
   afterEach(() => {
+    fs.rmSync(temporaryPackFile, { force: true })
+    fs.rmSync(temporaryIdxFile, { force: true })
+    fs.rmSync(secondTemporaryPackFile, { force: true })
+    fs.rmSync(secondTemporaryIdxFile, { force: true })
     nock.cleanAll()
   })
 
@@ -152,31 +159,80 @@ describe('git_metadata', () => {
         if (recovery === 'available' && sha === selected) getLatestCommitsStub.returns(expected)
       })
       requestStub.onCall(0).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
-      requestStub.onCall(1).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
-      requestStub.onCall(2).callsArgWith(2, null, '', 204)
+      if (recovery === 'disabled') {
+        requestStub.onCall(1).callsArgWith(2, null, '', 204)
+      } else {
+        requestStub.onCall(1).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
+        requestStub.onCall(2).callsArgWith(2, null, '', 204)
+      }
 
       gitMetadata.sendGitMetadata(new URL('https://api.test.com'), { isEvpProxy: false }, '', (err) => {
         assert.strictEqual(err, null)
-        assert.deepStrictEqual(JSON.parse(requestStub.getCall(1).args[0]).data.map(({ id }) => id), expected)
+        const searchCallIndex = recovery === 'disabled' ? 0 : 1
+        assert.deepStrictEqual(
+          JSON.parse(requestStub.getCall(searchCallIndex).args[0]).data.map(({ id }) => id),
+          expected
+        )
         sinon.assert.calledOnceWithExactly(generatePackFilesForCommitsStub, expected, process.cwd())
-        if (recovery === 'disabled') sinon.assert.notCalled(unshallowRepositoryStub)
-        else sinon.assert.calledOnceWithExactly(unshallowRepositoryStub, false, selected, process.cwd())
+        if (recovery === 'disabled') {
+          sinon.assert.notCalled(unshallowRepositoryStub)
+          sinon.assert.notCalled(isShallowRepositoryStub)
+          sinon.assert.calledOnce(getLatestCommitsStub)
+          sinon.assert.calledTwice(requestStub)
+        } else {
+          sinon.assert.calledOnceWithExactly(unshallowRepositoryStub, false, selected, process.cwd())
+          sinon.assert.calledThrice(requestStub)
+        }
         done()
       }, selected)
     })
   }
 
-  it('should not unshallow if the parameter to enable unshallow is false', (done) => {
+  it('should not unshallow or re-query commits if unshallow is disabled', (done) => {
     fakeConfig.testOptimization.DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED = false
     requestStub.onCall(0).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
-    requestStub.onCall(1).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
-    requestStub.onCall(2).callsArgWith(2, null, '', 204)
+    requestStub.onCall(1).callsArgWith(2, null, '', 204)
 
     isShallowRepositoryStub.returns(true)
     gitMetadata.sendGitMetadata(new URL('https://api.test.com'), { isEvpProxy: false }, '', (err) => {
       sinon.assert.notCalled(unshallowRepositoryStub)
+      sinon.assert.notCalled(isShallowRepositoryStub)
+      sinon.assert.calledOnce(getLatestCommitsStub)
       assert.strictEqual(err, null)
-      sinon.assert.calledThrice(requestStub)
+      sinon.assert.calledTwice(requestStub)
+      assert.match(requestStub.getCall(0).args[1].path, /\/api\/v2\/git\/repository\/search_commits/)
+      assert.match(requestStub.getCall(1).args[1].path, /\/api\/v2\/git\/repository\/packfile/)
+      done()
+    })
+  })
+
+  it('cleans up generated pack and idx files after successful upload', (done) => {
+    requestStub.onCall(0).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
+    requestStub.onCall(1).callsArgWith(2, null, '', 204)
+    requestStub.onCall(2).callsArgWith(2, null, '', 204)
+    generatePackFilesForCommitsStub.returns([temporaryPackFile, secondTemporaryPackFile])
+
+    gitMetadata.sendGitMetadata(new URL('https://api.test.com'), { isEvpProxy: false }, '', (err) => {
+      assert.strictEqual(err, null)
+      assert.strictEqual(fs.existsSync(temporaryPackFile), false)
+      assert.strictEqual(fs.existsSync(temporaryIdxFile), false)
+      assert.strictEqual(fs.existsSync(secondTemporaryPackFile), false)
+      assert.strictEqual(fs.existsSync(secondTemporaryIdxFile), false)
+      done()
+    })
+  })
+
+  it('cleans up all generated pack and idx files even when an upload fails', (done) => {
+    requestStub.onCall(0).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
+    requestStub.onCall(1).callsArgWith(2, Object.assign(new Error('502 Bad Gateway'), { status: 502 }), null, 502)
+    generatePackFilesForCommitsStub.returns([temporaryPackFile, secondTemporaryPackFile])
+
+    gitMetadata.sendGitMetadata(new URL('https://api.test.com'), { isEvpProxy: false }, '', (err) => {
+      assert.match(err.message, /Could not upload packfiles: status code 502/)
+      assert.strictEqual(fs.existsSync(temporaryPackFile), false)
+      assert.strictEqual(fs.existsSync(temporaryIdxFile), false)
+      assert.strictEqual(fs.existsSync(secondTemporaryPackFile), false)
+      assert.strictEqual(fs.existsSync(secondTemporaryIdxFile), false)
       done()
     })
   })

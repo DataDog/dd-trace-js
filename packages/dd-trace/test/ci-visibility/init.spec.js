@@ -91,7 +91,7 @@ describe('Test Optimization initialization', () => {
       use: sinon.stub(),
     }
 
-    proxyquire('../../../../ci/init', {
+    const exported = proxyquire('../../../../ci/init', {
       '../packages/dd-trace': tracer,
       '../packages/dd-trace/src/config/helper': {
         getEnvironmentVariable: () => undefined,
@@ -101,5 +101,107 @@ describe('Test Optimization initialization', () => {
     })
 
     sinon.assert.notCalled(tracer.init)
+    assert.notStrictEqual(exported, tracer)
+    assert.strictEqual(typeof exported.init, 'function')
+    assert.strictEqual(typeof exported.use, 'function')
+  })
+
+  it('disables fs and child_process plugins before calling tracer.init', () => {
+    const tracer = {
+      init: sinon.stub(),
+      use: sinon.stub(),
+    }
+
+    proxyquire('../../../../ci/init', {
+      '../packages/dd-trace': tracer,
+      '../packages/dd-trace/src/config/helper': {
+        getEnvironmentVariable: () => undefined,
+        getValueFromEnvSources: (name, skipDefault) => skipDefault,
+      },
+      '../packages/dd-trace/src/log': { debug: sinon.stub() },
+    })
+
+    sinon.assert.calledWithExactly(tracer.use.firstCall, 'fs', false)
+    sinon.assert.calledWithExactly(tracer.use.secondCall, 'child_process', false)
+    sinon.assert.callOrder(tracer.use, tracer.init)
+  })
+
+  for (const argv1 of [
+    '/usr/local/bin/npm',
+    './node_modules/.bin/yarn',
+    '/opt/node/pnpm/bin/pnpm.mjs',
+    String.raw`C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js`,
+    String.raw`C:\repo\node_modules\.bin\yarn`,
+    String.raw`C:\repo\node_modules\pnpm\bin\pnpm.cjs`,
+  ]) {
+    it(`skips loading dd-trace and logger in package manager process: ${argv1}`, () => {
+      const originalArgv1 = process.argv[1]
+      const tracer = { init: sinon.stub(), use: sinon.stub() }
+      const logDebug = sinon.stub()
+      process.argv[1] = argv1
+
+      try {
+        const exported = proxyquire('../../../../ci/init', {
+          '../packages/dd-trace': tracer,
+          '../packages/dd-trace/src/config/helper': {
+            getEnvironmentVariable: () => undefined,
+            getValueFromEnvSources: (name, skipDefault) => skipDefault,
+          },
+          '../packages/dd-trace/src/log': { debug: logDebug },
+        })
+
+        sinon.assert.notCalled(tracer.init)
+        sinon.assert.notCalled(logDebug)
+        assert.notStrictEqual(exported, tracer)
+      } finally {
+        process.argv[1] = originalArgv1
+      }
+    })
+  }
+
+  it('logs debug message when skipping package manager with DD_TRACE_DEBUG enabled', () => {
+    const originalArgv1 = process.argv[1]
+    const tracer = { init: sinon.stub(), use: sinon.stub() }
+    const logDebug = sinon.stub()
+    process.argv[1] = String.raw`C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js`
+
+    try {
+      const exported = proxyquire('../../../../ci/init', {
+        '../packages/dd-trace': tracer,
+        '../packages/dd-trace/src/config/helper': {
+          getEnvironmentVariable: () => undefined,
+          getValueFromEnvSources: (name, skipDefault) => name === 'DD_TRACE_DEBUG' ? true : skipDefault,
+        },
+        '../packages/dd-trace/src/log': { debug: logDebug },
+      })
+
+      sinon.assert.notCalled(tracer.init)
+      sinon.assert.calledOnceWithExactly(logDebug, 'dd-trace is not initialized in a package manager.')
+      assert.notStrictEqual(exported, tracer)
+    } finally {
+      process.argv[1] = originalArgv1
+    }
+  })
+
+  it('does not skip initialization in a test worker even when argv matches a package manager path', () => {
+    const originalArgv1 = process.argv[1]
+    const tracer = { init: sinon.stub(), use: sinon.stub() }
+    process.argv[1] = '/usr/local/bin/npm'
+
+    try {
+      const exported = proxyquire('../../../../ci/init', {
+        '../packages/dd-trace': tracer,
+        '../packages/dd-trace/src/config/helper': {
+          getEnvironmentVariable: name => name === 'JEST_WORKER_ID' ? '1' : undefined,
+          getValueFromEnvSources: (name, skipDefault) => skipDefault,
+        },
+        '../packages/dd-trace/src/log': { debug: sinon.stub() },
+      })
+
+      assert.strictEqual(exported, tracer)
+      sinon.assert.calledOnce(tracer.init)
+    } finally {
+      process.argv[1] = originalArgv1
+    }
   })
 })

@@ -2,11 +2,10 @@
 
 /* eslint-disable no-console */
 const exporters = require('../ext/exporters')
-const log = require('../packages/dd-trace/src/log')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../packages/dd-trace/src/config/helper')
 const { isTrue } = require('../packages/dd-trace/src/util')
 
-const PACKAGE_MANAGERS = ['npm', 'yarn', 'pnpm']
+const PACKAGE_MANAGER_REGEX = /bin[/\\](?:npm|yarn|pnpm)/
 const DEFAULT_FLUSH_INTERVAL = 10_000
 const JEST_FLUSH_INTERVAL = 0
 const VITEST_NO_WORKER_INIT_ACTIVE_ENV = 'DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE'
@@ -19,9 +18,7 @@ const EXPORTER_MAP = {
 }
 
 function isPackageManager () {
-  return PACKAGE_MANAGERS.some(packageManager =>
-    process.argv[1]?.includes(`bin/${packageManager}`)
-  )
+  return Boolean(process.argv[1] && PACKAGE_MANAGER_REGEX.test(process.argv[1]))
 }
 
 function detectTestWorkerType () {
@@ -51,7 +48,9 @@ const isAgentlessEnabled = isGlobalAgentlessEnabled ||
   getValueFromEnvSources('DD_CIVISIBILITY_AGENTLESS_ENABLED')
 
 if (!isTestWorker && isPackageManager()) {
-  log.debug('dd-trace is not initialized in a package manager.')
+  if (getValueFromEnvSources('DD_TRACE_DEBUG') || getValueFromEnvSources('DD_TRACE_LOG_LEVEL', true) === 'debug') {
+    require('../packages/dd-trace/src/log').debug('dd-trace is not initialized in a package manager.')
+  }
   shouldInit = false
 }
 
@@ -84,17 +83,18 @@ if (isTestWorker) {
 }
 
 const skipVitestWorkerInit = shouldSkipVitestWorkerInit()
-const tracer = skipVitestWorkerInit
-  ? {
+const shouldInitializeTracer = shouldInit && !skipVitestWorkerInit
+const tracer = shouldInitializeTracer
+  ? require('../packages/dd-trace')
+  : {
       init () {},
       use () {},
     }
-  : require('../packages/dd-trace')
 
-if (shouldInit && !skipVitestWorkerInit) {
-  tracer.init(baseOptions)
+if (shouldInitializeTracer) {
   tracer.use('fs', false)
   tracer.use('child_process', false)
+  tracer.init(baseOptions)
 }
 
 module.exports = tracer
