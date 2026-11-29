@@ -1,9 +1,13 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { readFileSync } = require('node:fs')
 
 const proxyquire = require('proxyquire').noCallThru().noPreserveCache()
 const sinon = require('sinon')
+
+const { DD_MAJOR } = require('../../../../version')
+const prepareManifest = require('../../src/config/prepare-core-manifest')
 
 const artifact = JSON.stringify({ major: 7, bindings: [] })
 const layers = [{ origin: 'env_var', entries: [{ name: 'DD_ENV', value: 'production' }] }]
@@ -20,6 +24,57 @@ function startup (readFileSync, maybeLoad = () => undefined) {
 }
 
 describe('resolve startup configuration', () => {
+  it('resolves explicit logger bootstrap values in read order', () => {
+    const source = JSON.parse(readFileSync(require.resolve('../../src/config/supported-configurations.json'), 'utf8'))
+    const { bootstrap } = prepareManifest(source, DD_MAJOR)
+    const request = sinon.spy(/** @param {Buffer} input */ input => {
+      const [{ entries: [{ name, value }] }] = JSON.parse(input.toString()).inputs.layers
+      const encoded = name === 'DD_TRACE_DEBUG'
+        ? { kind: 'boolean', value: value === 'true' }
+        : { kind: 'string', value }
+      return Buffer.from(JSON.stringify({
+        status: 'complete', settings: [{ name, resolved: { value: encoded } }], diagnostics: [], sources: [],
+      }))
+    })
+    const prepared = JSON.stringify({ major: DD_MAJOR, bindings: [], bootstrap })
+    const resolver = startup(() => prepared, () => ({
+      JsConfigResolver: class {
+        request = request
+      },
+    }))
+    const env = { DD_TRACE_LOG_LEVEL: 'info', DD_TRACE_DEBUG: 'true' }
+    const restoreEnv = sinon.stub(process, 'env').value(env)
+    try {
+      const helper = proxyquire('../../src/config/helper', {
+        './startup': resolver,
+        '../serverless': { IS_SERVERLESS: true },
+      })
+      const configure = sinon.spy()
+      const log = proxyquire('../../src/log', {
+        '../config/helper': helper,
+        '../config/defaults': { defaults: { logLevel: 'debug', DD_TRACE_DEBUG: false } },
+        './writer': { configure },
+      })
+
+      sinon.assert.notCalled(request)
+      assert.strictEqual(log.configure({}, 'bootstrap'), true)
+      env.DD_TRACE_DEBUG = 'false'
+      assert.strictEqual(log.configure({ logLevel: 'warn' }, 'bootstrap'), false)
+      sinon.assert.calledWithExactly(configure.firstCall, true, 'info', undefined)
+      sinon.assert.calledWithExactly(configure.secondCall, true, 'info', undefined)
+      sinon.assert.calledWithExactly(configure.thirdCall, false, 'warn', undefined)
+      const calls = request.args.map(([input]) => JSON.parse(input.toString()))
+      assert.deepStrictEqual(calls.map(call => call.operation), ['initialize', 'resolve', 'resolve'])
+      assert.deepStrictEqual(calls.map(call => call.inputs.layers[0].entries[0]), [
+        { name: 'DD_TRACE_LOG_LEVEL', value: 'info' },
+        { name: 'DD_TRACE_DEBUG', value: 'true' },
+        { name: 'DD_TRACE_DEBUG', value: 'false' },
+      ])
+    } finally {
+      restoreEnv.restore()
+    }
+  })
+
   it('uses the tracer fallback when the prepared asset is absent', () => {
     const { resolveStartup } = startup(() => {
       throw Object.assign(new Error('file missing'), { code: 'ENOENT' })

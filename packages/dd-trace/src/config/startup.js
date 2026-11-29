@@ -35,9 +35,11 @@ const manifestPath = join(__dirname, 'supported-configurations.prepared.json')
  * @typedef {{
  *   request: (request: Buffer) => Buffer,
  * }} NativeResolver
+ * @typedef {{ manifest: string, names: string[] }} BootstrapManifest
  * @typedef {{
  *   major: number,
  *   bindings: object[],
+ *   bootstrap?: BootstrapManifest,
  *   codeRules?: Record<string, import('./prepare-core-manifest').CodeRule>,
  *   defaults?: Record<string, WireValue | null>,
  * }} CoreManifestMetadata
@@ -46,6 +48,19 @@ const manifestPath = join(__dirname, 'supported-configurations.prepared.json')
 
 /** @type {CoreArtifacts | undefined} */
 let artifacts
+/** @type {NativeResolver | null | undefined} */
+let bootstrapResolver
+
+/** @type {StartupLogger} */
+const bootstrapLog = {
+  /**
+   * @param {string} message
+   * @param {string} detail
+   */
+  debug (message, detail) {
+    return require('../log').debug(message, detail)
+  },
+}
 
 function loadCoreArtifacts () {
   try {
@@ -167,6 +182,42 @@ function resolveRequest (resolver, input, transform, log) {
 }
 
 /**
+ * @param {BootstrapManifest} bootstrap
+ * @param {string} name
+ * @param {string} value
+ * @param {Exclude<StartOrigin, 'code'>} origin
+ * @returns {string | boolean | undefined}
+ */
+function resolveBootstrapValue (bootstrap, name, value, origin) {
+  if (bootstrapResolver === null) {
+    return
+  }
+  const initialized = bootstrapResolver !== undefined
+  const retained = bootstrapResolver
+  // A native error can load the logger, which reads bootstrap settings itself.
+  bootstrapResolver = null
+  const resolver = retained ?? openResolver(bootstrapLog)
+  if (!resolver) {
+    return
+  }
+  const inputs = { layers: [{ origin, entries: [{ name, value }] }], skip_defaults: true }
+  const input = initialized
+    ? { operation: 'resolve', resolved_only: true, inputs }
+    : {
+        operation: 'initialize',
+        resolved_only: true,
+        inputs,
+        manifest: { kind: 'json', value: bootstrap.manifest },
+        policy: { numbers: 'ecma_script' },
+      }
+  const snapshot = resolveRequest(resolver, input, undefined, bootstrapLog)
+  if (snapshot) {
+    bootstrapResolver = resolver
+    return /** @type {string | boolean | undefined} */ (decodeValue(snapshot.settings[0]?.resolved?.value))
+  }
+}
+
+/**
  * @param {StartLayer[]} layers
  * @param {number} major
  * @param {HostTransformer | undefined} transform
@@ -224,4 +275,4 @@ function createStartupSession (major, log) {
   }
 }
 
-module.exports = { createStartupSession, decodeValue, getCoreArtifacts, request, resolveStartup }
+module.exports = { createStartupSession, decodeValue, getCoreArtifacts, request, resolveBootstrapValue, resolveStartup }

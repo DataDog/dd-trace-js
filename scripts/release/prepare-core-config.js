@@ -9,7 +9,7 @@ const { DD_MAJOR } = require('../../version')
 
 const directory = resolve(__dirname, '../../packages/dd-trace/src/config')
 const source = JSON.parse(readFileSync(resolve(directory, 'supported-configurations.json'), 'utf8'))
-const { manifest, hostTransforms, codeRules } = prepareManifest(source)
+const { manifest, hostTransforms, codeRules, bootstrap } = prepareManifest(source)
 
 const manifestPath = resolve(directory, 'supported-configurations.prepared.json')
 writeFileSync(manifestPath, JSON.stringify(manifest))
@@ -17,6 +17,7 @@ writeFileSync(resolve(directory, 'core-config-transforms.json'), JSON.stringify(
   major: DD_MAJOR,
   bindings: hostTransforms,
   codeRules,
+  bootstrap,
   defaults: compileDefaults(manifestPath, hostTransforms),
 }))
 

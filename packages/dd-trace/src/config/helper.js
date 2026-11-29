@@ -24,6 +24,8 @@
  */
 
 const { deprecate } = require('util')
+const { DD_MAJOR } = require('../../../../version')
+const { getCoreArtifacts, resolveBootstrapValue } = require('./startup')
 const {
   supportedConfigurations,
 } = /** @type {SupportedConfigurationsJson} */ (require('./supported-configurations.json'))
@@ -181,12 +183,22 @@ function loadConfigurationsTable () {
  * @param {string} value Raw value read from an environment source.
  * @param {'env_var'|'fleet_stable_config'|'local_stable_config'} source Source the value was read from.
  * @param {boolean} [reportInvalid] Whether invalid values should produce configuration diagnostics.
+ * @param {'bootstrap'} [phase]
  * @returns {string | number | boolean | object | undefined}
  */
-function parseConfigurationValue (name, value, source, reportInvalid = true) {
+function parseConfigurationValue (name, value, source, reportInvalid = true, phase) {
   loadConfigurationsTable()
   const canonical = aliasToCanonical[name] ?? name
   const entry = configurationsTable[canonical]
+  if (phase === 'bootstrap') {
+    const bootstrap = getCoreArtifacts(DD_MAJOR).config?.bootstrap
+    if (bootstrap?.names.includes(canonical)) {
+      const parsed = resolveBootstrapValue(bootstrap, canonical, value, source)
+      if (parsed !== undefined) {
+        return parsed
+      }
+    }
+  }
   const parsed = entry.parser(value, canonical, source, reportInvalid)
   return parsed !== undefined && entry.transformer
     ? entry.transformer(parsed, canonical, source, reportInvalid)
@@ -234,20 +246,23 @@ function getRegisteredDefault (name) {
  * @overload
  * @param {TName} name Environment variable name
  * @param {boolean} skipDefault Return `undefined` instead of the registered default when unset.
+ * @param {'bootstrap'} [phase]
  * @returns {GeneratedEnvVarConfig[TName] | undefined}
  */
 /**
  * @overload
  * @param {string} name Environment variable name
  * @param {boolean} [skipDefault] Return `undefined` instead of the registered default when unset.
+ * @param {'bootstrap'} [phase]
  * @returns {string | number | boolean | object | undefined}
  */
 /**
  * @param {string} name
  * @param {boolean} [skipDefault]
+ * @param {'bootstrap'} [phase]
  * @throws {Error} if the configuration is not supported
  */
-function getValueFromEnvSources (name, skipDefault) {
+function getValueFromEnvSources (name, skipDefault, phase) {
   validateAccess(name)
 
   if (!stableConfigLoaded) {
@@ -263,7 +278,7 @@ function getValueFromEnvSources (name, skipDefault) {
   if (fleetStableConfig !== undefined) {
     const fromFleet = getValueFromSource(name, fleetStableConfig)
     if (fromFleet !== undefined) {
-      const parsed = parseConfigurationValue(name, fromFleet, 'fleet_stable_config')
+      const parsed = parseConfigurationValue(name, fromFleet, 'fleet_stable_config', true, phase)
       if (parsed !== undefined) {
         return parsed
       }
@@ -272,7 +287,7 @@ function getValueFromEnvSources (name, skipDefault) {
 
   const fromEnv = getValueFromSource(name, process.env)
   if (fromEnv !== undefined) {
-    const parsed = parseConfigurationValue(name, fromEnv, 'env_var')
+    const parsed = parseConfigurationValue(name, fromEnv, 'env_var', true, phase)
     if (parsed !== undefined) {
       return parsed
     }
@@ -281,7 +296,7 @@ function getValueFromEnvSources (name, skipDefault) {
   if (localStableConfig !== undefined) {
     const fromLocal = getValueFromSource(name, localStableConfig)
     if (fromLocal !== undefined) {
-      const parsed = parseConfigurationValue(name, fromLocal, 'local_stable_config')
+      const parsed = parseConfigurationValue(name, fromLocal, 'local_stable_config', true, phase)
       if (parsed !== undefined) {
         return parsed
       }
