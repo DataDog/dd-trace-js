@@ -6,13 +6,13 @@ const { join } = require('node:path')
 /**
  * @typedef {'env_var' | 'local_stable_config' | 'fleet_stable_config' | 'code'} StartOrigin
  * @typedef {StartOrigin | 'default'} CoreOrigin
- * @typedef {{ name: string, value: string | WireValue }} StartEntry
+ * @typedef {{ name: string, value: string | WireValue, config_id?: string }} StartEntry
  * @typedef {{ origin: StartOrigin, entries: StartEntry[] }} StartLayer
  * @typedef {{ kind: 'boolean', value: boolean } | { kind: 'number', value: number | 'Infinity' | '-Infinity' | '-0' }
  * | { kind: 'string' | 'json', value: string } | { kind: 'host', value: number }
  * | { kind: 'array', value: WireValue[] } | { kind: 'map', value: Record<string, string> }} WireValue
- * @typedef {{ name: string, input_name?: string, origin: CoreOrigin, input: string | WireValue, parsed?: WireValue,
- *   value: WireValue | null }} SourceEvent
+ * @typedef {{ name: string, input_name?: string, origin: CoreOrigin, config_id?: string, input: string | WireValue,
+ *   parsed?: WireValue, value: WireValue | null }} SourceEvent
  * @typedef {{ kind: 'invalid_value' | 'disallowed_value' | 'transform_rejected' | 'unknown_option' }
  * | { kind: 'transform_warning', message: string }} DiagnosticProblem
  * @typedef {{
@@ -21,7 +21,8 @@ const { join } = require('node:path')
  *   origin: CoreOrigin,
  *   problem: DiagnosticProblem,
  * }} Diagnostic
- * @typedef {{ name: string, property: string, resolved: { origin: CoreOrigin, value: WireValue } | null }} Setting
+ * @typedef {{ name: string, property: string, resolved: { origin: CoreOrigin, value: WireValue, config_id?: string }
+ *   | null }} Setting
  * @typedef {{ status: 'complete', settings: Setting[], diagnostics: Diagnostic[], sources: SourceEvent[] }} Snapshot
  * @typedef {{ status: 'pending', requests: { slot: number, key: string, origin: CoreOrigin, value: WireValue }[] }}
  *   Pending

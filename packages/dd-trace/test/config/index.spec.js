@@ -6048,6 +6048,82 @@ apm_configuration_default:
       assert.strictEqual(config.runtimeMetrics.enabled, true)
     })
 
+    for (const mode of ['installed resolver', 'fallback', 'native snapshot']) {
+      it(`reports Stable Config file IDs on the corresponding source attempts with ${mode}`, () => {
+        fs.writeFileSync(
+          localConfigPath,
+          'config_id: local-1\napm_configuration_default:\n  DD_SERVICE: local-service\n',
+        )
+        fs.writeFileSync(
+          fleetConfigPath,
+          'config_id: fleet-1\napm_configuration_default:\n  DD_ENV: fleet-env\n',
+        )
+        process.env.DD_SERVICE = 'process-service'
+        const startup = mode === 'installed resolver' ? undefined : { resolveStartup: sinon.stub() }
+        if (mode === 'native snapshot') {
+          startup.resolveStartup.returns({
+            status: 'complete',
+            settings: [],
+            diagnostics: [],
+            sources: [
+              {
+                name: 'DD_SERVICE',
+                origin: 'local_stable_config',
+                config_id: 'local-1',
+                value: { kind: 'string', value: 'local-service' },
+              },
+              { name: 'DD_SERVICE', origin: 'env_var', value: { kind: 'string', value: 'process-service' } },
+              {
+                name: 'DD_ENV',
+                origin: 'fleet_stable_config',
+                config_id: 'fleet-1',
+                value: { kind: 'string', value: 'fleet-env' },
+              },
+            ],
+          })
+        }
+
+        const config = getConfig(undefined, { startup })
+
+        if (startup) {
+          sinon.assert.calledOnce(startup.resolveStartup)
+          const [local, , fleet] = startup.resolveStartup.firstCall.args[0]
+          assert.deepStrictEqual(local.entries, [{ name: 'DD_SERVICE', value: 'local-service', config_id: 'local-1' }])
+          assert.deepStrictEqual(fleet.entries, [{ name: 'DD_ENV', value: 'fleet-env', config_id: 'fleet-1' }])
+        }
+        assert.strictEqual(config.service, 'process-service')
+        assert.strictEqual(config.env, 'fleet-env')
+        const entries = updateConfig.lastCall.args[0]
+        const processEntry = entries.find(entry => entry.name === 'DD_SERVICE' && entry.origin === 'env_var')
+        assert.strictEqual(Object.hasOwn(processEntry, 'config_id'), false)
+        assertConfigUpdateContains(entries, [
+          { name: 'DD_SERVICE', value: 'local-service', origin: 'local_stable_config', config_id: 'local-1' },
+          { name: 'DD_ENV', value: 'fleet-env', origin: 'fleet_stable_config', config_id: 'fleet-1' },
+        ])
+      })
+    }
+
+    for (const source of ['local', 'fleet']) {
+      it(`keeps the ${source} Stable Config file ID when removing a remote override`, () => {
+        fs.writeFileSync(
+          source === 'local' ? localConfigPath : fleetConfigPath,
+          'config_id: policy-1\napm_configuration_default:\n  DD_TRACE_SAMPLE_RATE: "0.3"\n',
+        )
+        const config = getConfig()
+        const origin = `${source}_stable_config`
+        assert.strictEqual(config.sampleRate, 0.3)
+
+        config.setRemoteConfig({ DD_TRACE_SAMPLE_RATE: '0.6' })
+        assert.strictEqual(config.sampleRate, 0.6)
+
+        config.setRemoteConfig(null)
+        assert.strictEqual(config.sampleRate, 0.3)
+        assertConfigUpdateContains(updateConfig.lastCall.args[0], [
+          { name: 'DD_TRACE_SAMPLE_RATE', value: 0.3, origin, config_id: 'policy-1' },
+        ])
+      })
+    }
+
     for (const deprecated of [false, true]) {
       const label = deprecated ? ' without warning about a removed key' : ''
       it(`reads process environment after reporting a local Stable Config warning${label}`, () => {
