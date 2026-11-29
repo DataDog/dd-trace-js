@@ -25,7 +25,7 @@
 //
 // Inserted text never contains a newline, so line numbers stay intact.
 
-const { COLLECTOR_LOOKUP } = require('./collector')
+const { COLLECTOR_LOOKUP, encodeTable } = require('./collector')
 
 const UNMAPPED = -2
 const TOUCHED = -1
@@ -296,16 +296,18 @@ class Instrumenter {
     if (this.points.length === 0) return
     this.emit()
     this.guardStatementStarts()
-    const words = []
-    for (let slot = 0; slot < this.slots.length; slot++) {
-      const word = Math.floor(slot / SLOTS_PER_WORD)
-      if (this.slots[slot].probed && words.at(-1) !== word) words.push(word)
+    let wordCount = 0
+    for (let slot = this.slots.length - 1; slot >= 0; slot--) {
+      if (this.slots[slot].probed) {
+        wordCount = Math.floor(slot / SLOTS_PER_WORD) + 1
+        break
+      }
     }
     this.edits.push({
       at: headerOffset,
       end: headerOffset,
       rank: -1,
-      text: this.header(words),
+      text: this.header(wordCount),
       spanStart: 0,
       spanEnd: 0,
       sub: 0,
@@ -1427,48 +1429,45 @@ class Instrumenter {
     }
   }
 
-  // Declares the slot words, the touch function and the reader. The functions are hoisted, so code
-  // that runs before the header (hoisted functions called through a circular require) works. The
-  // first touch gives the collector the module's key and slot table, and keeps the id it returns:
-  // the code does not depend on the process that instrumented it, so it can be cached. The reader
-  // writes the module id into `o`, then a word index and its bits for each word with slots that
-  // ran, clears them, and returns the number of entries it wrote. It returns 0 when it already ran
-  // for boundary `g`.
-  header (words) {
+  // Declares the slot words and the module's function, which touches the module when called without
+  // arguments and is the module's reader when the collector calls it. It is hoisted, so code that runs
+  // before the header (hoisted functions called through a circular require) works. The first touch
+  // gives the collector the module's key and slot table, and keeps the id it returns: the code does
+  // not depend on the process that instrumented it, so it can be cached. The reader writes the module
+  // id into `o[0]` and word `i` into `o[i + 1]`, clears the words, and returns the number of entries
+  // it wrote. It returns 0 when it already ran for boundary `g`. Every module copy compiles the
+  // header, and one function compiles faster than several.
+  header (wordCount) {
     const p = this.prefix
-    let reader = `function ${p}x(o,g){if(${p}g===g)return 0;${p}g=g;o[0]=${p}m;var n=1;`
     // The id has no initialiser, so the header keeps one that a touch before it set.
     let names = `${p}t=0,${p}g=0,${p}c,${p}m`
-    for (const word of words) {
-      reader += `if(${p}${word}){o[n++]=${word};o[n++]=${p}${word};${p}${word}=0}`
+    let reader = `if(${p}g===g)return 0;${p}g=g;o[0]=${p}m;`
+    let clear = ''
+    for (let word = 0; word < wordCount; word++) {
       // Starting at 0 keeps `|=` on small integers.
       names += `,${p}${word}=0`
+      reader += `o[${word + 1}]=${p}${word};`
+      clear += `${p}${word}=`
+      // A chain of assignments nests in the parser: a long one would overflow its stack.
+      if (word % 100 === 99 || word === wordCount - 1) {
+        reader += `${clear}0;`
+        clear = ''
+      }
     }
-    reader += `${p}t=0;return n}`
-    const touch = `function ${p}r(){var c=${p}c||(${p}c=${COLLECTOR_LOOKUP});` +
-      `if(c){if(${p}m===void 0)${p}m=${p}d(c);${p}t=c.touch(${p}m,${p}x)}else ${p}t=1}`
-    const define = `function ${p}d(c){return c.define(${this.describe()})}`
+    reader += `${p}t=0;return ${wordCount + 1}`
+    const touch = `var c=${p}c||(${p}c=${COLLECTOR_LOOKUP});if(c){if(${p}m===void 0)${p}m=c.define(` +
+      `${this.describe()});${p}t=c.touch(${p}m,${p}r)}else ${p}t=1;return`
     // Passes a value on, so probes can run right after the expression that computes it.
     const identity = `function ${p}a(v){return v}`
-    return `;var ${names};${touch}${define}${reader}${identity}`
+    return `;var ${names};function ${p}r(o,g){if(o===void 0){${touch}}${reader}}${identity}`
   }
 
   // The arguments of the collector's `define`: the module key, the sources, the line of each slot,
-  // negated for initialiser lines, and, when slots come from more than one source, the source of
-  // each slot.
+  // and, when slots come from more than one source, the source of each slot.
   describe () {
-    let lines = ''
-    let sources = ''
-    let several = false
-    for (let i = 0; i < this.slots.length; i++) {
-      const { source, line, init } = this.slots[i]
-      const separator = i === 0 ? '' : ','
-      lines += separator + (init ? -line : line)
-      sources += separator + source
-      if (source !== 0) several = true
-    }
-    let text = `${JSON.stringify(this.moduleKey)},${JSON.stringify(this.sources)},[${lines}]`
-    if (several) text += `,[${sources}]`
+    const { lines, sourceOfSlot } = encodeTable(this.slots)
+    let text = `${JSON.stringify(this.moduleKey)},${JSON.stringify(this.sources)},"${lines}"`
+    if (sourceOfSlot !== undefined) text += `,"${sourceOfSlot}"`
     return text
   }
 }
