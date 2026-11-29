@@ -2,15 +2,17 @@
 
 const assert = require('node:assert/strict')
 
-const { describe, it, beforeEach } = require('mocha')
+const { describe, it, beforeEach, afterEach } = require('mocha')
 const msgpack = require('@msgpack/msgpack')
 const sinon = require('sinon')
 const proxyquire = require('proxyquire')
 
 const { assertObjectContains } = require('../../../../integration-tests/helpers')
 require('../setup/core')
+const { TELEMETRY_ENDPOINT_PAYLOAD_SERIALIZATION_MS } = require('../../src/ci-visibility/telemetry')
 const id = require('../../src/id')
 const { MAX_SIZE, OverflowError } = require('../../src/msgpack')
+const telemetryMetrics = require('../../src/telemetry/metrics')
 
 /**
  * @typedef {{
@@ -254,5 +256,76 @@ describe('coverage-ci-visibility', () => {
       Buffer.from(decodedCoverages.coverages[0].files[0].bitmap),
       Buffer.from([0, 0, 0, 0x40, 0x01, 0x60])
     )
+  })
+
+  describe('serialization time telemetry', () => {
+    const tags = ['endpoint:code_coverage']
+    let clock
+    let serialization
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers()
+      serialization = telemetryMetrics.manager.namespace('civisibility')
+        .distribution(TELEMETRY_ENDPOINT_PAYLOAD_SERIALIZATION_MS, tags)
+      serialization.reset()
+    })
+
+    afterEach(() => {
+      clock.restore()
+    })
+
+    /**
+     * @param {number[]} durationsMs - How long each record's encoding takes on the fake clock
+     */
+    function encodeRecordsTaking (durationsMs) {
+      let index = 0
+      const encodeCodeCoverage = sinon.stub(encoder, 'encodeCodeCoverage').callsFake(function (bytes, coverage) {
+        clock.tick(durationsMs[index++])
+        return encodeCodeCoverage.wrappedMethod.call(this, bytes, coverage)
+      })
+      for (let i = 0; i < durationsMs.length; i++) {
+        encoder.encode(formattedCoverageTest)
+      }
+      encodeCodeCoverage.restore()
+    }
+
+    /**
+     * @param {number[]} durationsMs
+     */
+    function trackEachRecord (durationsMs) {
+      const distribution = new telemetryMetrics.DistributionMetric(
+        'civisibility', TELEMETRY_ENDPOINT_PAYLOAD_SERIALIZATION_MS, true, tags
+      )
+      for (const durationMs of durationsMs) {
+        distribution.track(durationMs)
+      }
+      return distribution
+    }
+
+    it('reports the times once per payload, with the values a call per record reported', () => {
+      const durationsMs = [0, 2, 0, 1, 5, 1, 0]
+
+      encodeRecordsTaking(durationsMs)
+
+      assert.strictEqual(serialization.hasPoints(), false)
+
+      encoder.makePayload()
+
+      assert.deepStrictEqual(serialization.toJSON(), trackEachRecord(durationsMs).toJSON())
+      const { count, sum, min, max } = serialization.sketch
+      assert.deepStrictEqual({ count, sum, min, max }, { count: 7, sum: 9, min: 0, max: 5 })
+    })
+
+    it('reports the times of a payload it drops, once', () => {
+      encodeRecordsTaking([3, 1])
+
+      // What the writer does when it cannot send a payload.
+      encoder.reset()
+      encoder.makePayload()
+
+      assert.deepStrictEqual(serialization.toJSON(), trackEachRecord([3, 1]).toJSON())
+      const { count, sum } = serialization.sketch
+      assert.deepStrictEqual({ count, sum }, { count: 2, sum: 4 })
+    })
   })
 })
