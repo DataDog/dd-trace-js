@@ -41,6 +41,49 @@ describe('resolve startup configuration', () => {
     assert.strictEqual(resolveStartup(layers, 7, undefined, { debug: sinon.spy() }), undefined)
   })
 
+  it('sends successive inputs to one retained schema', () => {
+    const request = sinon.stub().returns(Buffer.from(JSON.stringify({
+      status: 'complete', settings: [], sources: [], diagnostics: [],
+    })))
+    const { createStartupSession } = startup(() => artifact, () => ({
+      JsConfigResolver: class {
+        request = request
+      },
+    }))
+    const resolve = createStartupSession(7, { debug: sinon.spy() })
+    resolve(layers[0], () => {})
+    resolve({ ...layers[0], origin: 'fleet_stable_config' }, () => {})
+
+    const [initialize, processEnv, fleet] = request.args.map(([input]) => JSON.parse(input))
+    assert.strictEqual(initialize.operation, 'initialize')
+    assert.deepStrictEqual(initialize.inputs, { skip_defaults: true })
+    assert.strictEqual(initialize.manifest.kind, 'path')
+    assert.deepStrictEqual(processEnv, {
+      version: 1,
+      operation: 'resolve',
+      resolved_only: true,
+      inputs: { layers, skip_defaults: true, report_sources: true },
+    })
+    assert.strictEqual(fleet.inputs.layers[0].origin, 'fleet_stable_config')
+  })
+
+  it('uses the tracer fallback when the retained schema cannot be opened', () => {
+    const { createStartupSession } = startup(() => artifact, () => ({
+      JsConfigResolver: class {
+        request () {
+          return Buffer.from(JSON.stringify({ status: 'error', message: 'manifest unavailable' }))
+        }
+      },
+    }))
+    const debug = sinon.spy()
+    assert.strictEqual(createStartupSession(7, { debug }), undefined)
+    sinon.assert.calledOnceWithExactly(
+      debug,
+      'Cannot use the native configuration resolver: %s',
+      'manifest unavailable',
+    )
+  })
+
   it('reports an addon load error and uses the tracer fallback', () => {
     const { resolveStartup } = startup(() => artifact, () => {
       throw new Error('cannot load addon')

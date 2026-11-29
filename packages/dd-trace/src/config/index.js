@@ -51,7 +51,7 @@ const {
 } = require('./defaults')
 const { normalizeService } = require('./normalize-service')
 const { programmaticTypeCoercions, transformers } = require('./parsers')
-const { decodeValue, getCoreArtifacts, resolveStartup } = require('./startup')
+const { createStartupSession, decodeValue, getCoreArtifacts, resolveStartup } = require('./startup')
 
 const rfdc = createRfdc({
   proto: false,
@@ -92,6 +92,8 @@ const tracerMetrics = telemetryMetrics.manager.namespace('tracers')
  * | 'local_stable_config'
  * | 'fleet_stable_config'} TelemetrySource
  * @typedef {'remote_config' | 'calculated'} RevertibleTelemetrySource
+ * @typedef {Exclude<import('./startup').StartOrigin, 'code'>} StartupEnvOrigin
+ * @typedef {[typeof process.env | undefined, StartupEnvOrigin, string | undefined]} StartupEnvSource
  * @typedef {import('../../../../index').TracerOptions} TracerOptions
  * @typedef {import('./config-types').ConfigKey} ConfigKey
  * @typedef {import('./config-types').ConfigPath} ConfigPath
@@ -224,6 +226,15 @@ function warnStartupDiagnostic (problem, name, origin, type, input, parsed) {
       warnInvalidValue(parsed, name, origin, problem.message)
       break
   }
+}
+
+/**
+ * @param {string} name
+ * @param {unknown} value
+ * @param {import('./startup').CoreOrigin} origin
+ */
+function transformEnvironment (name, value, origin) {
+  return configurationsTable[name].transformer(value, name, origin)
 }
 
 /** @typedef {import('./startup').SourceEvent & {problem?: import('./startup').DiagnosticProblem}} ResolvedOption */
@@ -372,50 +383,73 @@ class Config extends ConfigBase {
    * @param {string | undefined} fleetConfigId
    */
   #applyStartupEnvs (localConfigId, fleetConfigId) {
-    // Log callbacks can change later environment sources during startup.
-    const hasLogSubscribers = warnChannel.hasSubscribers || errorChannel.hasSubscribers ||
-      errorRecordChannel.hasSubscribers
-    let hasDeprecation = false
-    const onDeprecation = hasLogSubscribers
-      ? () => {
-          hasDeprecation = true
-        }
-      : undefined
     const { localEntries, fleetEntries } = this.stableConfig
-    /**
-     * @type {Array<[
-     *   import('./helper').TracerEnv,
-     *   Exclude<import('./startup').StartOrigin, 'code'>,
-     *   typeof process.env | undefined,
-     *   string | undefined,
-     * ]>}
-     */
+    /** @type {StartupEnvSource[]} */
     const sources = [
-      [getEnvironmentVariables(localEntries, true, onDeprecation), 'local_stable_config', localEntries, localConfigId],
-      [getEnvironmentVariables(undefined, true, onDeprecation), 'env_var', undefined, undefined],
-      [getEnvironmentVariables(fleetEntries, true, onDeprecation), 'fleet_stable_config', fleetEntries, fleetConfigId],
+      [localEntries, 'local_stable_config', localConfigId],
+      [undefined, 'env_var', undefined],
+      [fleetEntries, 'fleet_stable_config', fleetConfigId],
     ]
-    const layers = sources.map(([envs, origin, , configId]) => {
-      const entries = /** @type {Array<[string, string]>} */ (Object.entries(envs))
-      return { origin, entries: entries.map(([name, value]) => ({ name, value, config_id: configId })) }
-    })
-    const snapshot = hasDeprecation
-      ? undefined
-      : resolveStartup(
-        layers,
-        DD_MAJOR,
-        hasLogSubscribers
-          ? undefined
-          : (name, value, origin) => configurationsTable[name].transformer(value, name, origin),
-        log
-      )
-    if (snapshot === undefined || hasLogSubscribers && snapshot.diagnostics.length > 0) {
-      for (const [envs, origin, source, configId] of sources) {
-        this.#applyEnvs(hasLogSubscribers ? getEnvironmentVariables(source, true) : envs, origin, configId)
-      }
+
+    // Log callbacks can change later environment sources during startup.
+    if (warnChannel.hasSubscribers || errorChannel.hasSubscribers || errorRecordChannel.hasSubscribers) {
+      this.#applyOrderedStartupEnvs(sources)
       return
     }
 
+    const layers = sources.map(([source, origin, configId]) => {
+      const entries = /** @type {Array<[string, string]>} */ (Object.entries(getEnvironmentVariables(source, true)))
+      return { origin, entries: entries.map(([name, value]) => ({ name, value, config_id: configId })) }
+    })
+    const snapshot = resolveStartup(layers, DD_MAJOR, transformEnvironment, log)
+    if (snapshot) {
+      this.#applyStartupSnapshot(snapshot)
+    } else {
+      for (const { origin, entries } of layers) {
+        for (const { name, value, config_id: configId } of entries) {
+          this.#applyEnv(name, value, origin, configId)
+        }
+      }
+    }
+  }
+
+  /**
+   * @param {StartupEnvSource[]} sources
+   */
+  #applyOrderedStartupEnvs (sources) {
+    let resolve
+    /** @type {{ parsed: unknown, transformed: unknown } | undefined} */
+    let hostResult
+    /** @type {import('./startup').HostTransformer} */
+    const transform = (name, value, origin) => {
+      const transformed = transformEnvironment(name, value, origin)
+      hostResult = { parsed: value, transformed }
+      return transformed
+    }
+
+    for (const [source, origin, configId] of sources) {
+      const entries = /** @type {Array<[string, string]>} */ (Object.entries(getEnvironmentVariables(source, true)))
+      for (const [name, value] of entries) {
+        resolve ??= createStartupSession(DD_MAJOR, log) ?? false
+        hostResult = undefined
+        if (resolve) {
+          const snapshot = resolve({ origin, entries: [{ name, value, config_id: configId }] }, transform)
+          if (snapshot) {
+            this.#applyStartupSnapshot(snapshot)
+            continue
+          }
+          resolve = false
+        }
+        // A failed resume can follow an already executed host callback.
+        this.#applyEnv(name, value, origin, configId, hostResult)
+      }
+    }
+  }
+
+  /**
+   * @param {import('./startup').StartupSnapshot} snapshot
+   */
+  #applyStartupSnapshot (snapshot) {
     const { settings, diagnostics, sources: events, hostValues } = snapshot
     for (const { name, origin, problem } of diagnostics) {
       if (problem.kind === 'transform_rejected') {
@@ -451,12 +485,25 @@ class Config extends ConfigBase {
    */
   #applyEnvs (envs, source, configId) {
     for (const [name, value] of Object.entries(envs)) {
-      const entry = configurationsTable[name]
-      const parsed = entry.parser(value, name, source)
-      const transformed = parsed !== undefined && entry.transformer ? entry.transformer(parsed, name, source) : parsed
-      const rawValue = transformed !== null && typeof transformed === 'object' ? value : parsed
-      setAndTrack(this, entry.property ?? name, transformed, rawValue, source, configId)
+      this.#applyEnv(name, value, source, configId)
     }
+  }
+
+  /**
+   * @param {string} name
+   * @param {string} value
+   * @param {StartupEnvOrigin | 'remote_config'} source
+   * @param {string} [configId]
+   * @param {{ parsed: unknown, transformed: unknown }} [hostResult]
+   */
+  #applyEnv (name, value, source, configId, hostResult) {
+    const entry = configurationsTable[name]
+    const parsed = hostResult ? hostResult.parsed : entry.parser(value, name, source)
+    const transformed = hostResult
+      ? hostResult.transformed
+      : parsed !== undefined && entry.transformer ? entry.transformer(parsed, name, source) : parsed
+    const rawValue = transformed !== null && typeof transformed === 'object' ? value : parsed
+    setAndTrack(this, entry.property ?? name, transformed, rawValue, source, configId)
   }
 
   /**

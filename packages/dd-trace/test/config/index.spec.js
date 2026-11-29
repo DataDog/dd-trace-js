@@ -75,6 +75,7 @@ describe('Config', () => {
   const getConfig = (options, overrides = {}) => {
     const {
       ddMajor = DD_MAJOR,
+      logChannels,
       startup,
     } = overrides
 
@@ -110,6 +111,7 @@ describe('Config', () => {
       '../serverless': serverless,
       'node:fs': fs,
       './helper': configHelper,
+      ...(logChannels && { '../log/channels': logChannels }),
       ...(startup && { './startup': startup }),
       '../pkg': pkg,
       '../../../../version': { DD_MAJOR: ddMajor },
@@ -6094,7 +6096,9 @@ apm_configuration_default:
           })
         }
 
-        const config = getConfig(undefined, { startup })
+        const channelState = { hasSubscribers: false }
+        const logChannels = { warnChannel: channelState, errorChannel: channelState, errorRecordChannel: channelState }
+        const config = getConfig(undefined, { startup, logChannels })
 
         if (startup) {
           sinon.assert.calledOnce(startup.resolveStartup)
@@ -6145,16 +6149,17 @@ apm_configuration_default:
           process.env[deprecatedKey] = 'false'
         }
         const name = 'DD_RUNTIME_METRICS_ENABLED'
-        const origin = 'local_stable_config'
-        const resolveStartup = sinon.stub().returns({
-          status: 'complete',
-          settings: [],
-          diagnostics: [{ name, origin, problem: { kind: 'invalid_value' } }],
-          sources: [
-            { name, origin, input: 'maybe', value: null },
-            { name: 'DD_SERVICE', origin: 'env_var', input: 'before', value: { kind: 'string', value: 'before' } },
-          ],
+        const resolve = sinon.stub().callsFake(({ origin, entries: [entry] }) => {
+          const snapshot = { status: 'complete', settings: [], diagnostics: [], sources: [], hostValues: [] }
+          if (entry.name === name) {
+            snapshot.diagnostics.push({ name, origin, problem: { kind: 'invalid_value' } })
+            snapshot.sources.push({ name, origin, input: entry.value, value: null })
+          } else if (entry.name === 'DD_SERVICE') {
+            snapshot.sources.push({ name: entry.name, origin, value: { kind: 'string', value: entry.value } })
+          }
+          return snapshot
         })
+        const createStartupSession = sinon.stub().returns(resolve)
         const warnChannel = channel('datadog:log:warn')
         const onWarning = sinon.spy(message => {
           if (message.includes(name)) {
@@ -6165,23 +6170,48 @@ apm_configuration_default:
         const emitWarning = sinon.spy(process, 'emitWarning')
         warnChannel.subscribe(onWarning)
         try {
-          const config = getConfig(undefined, { startup: { resolveStartup } })
+          const config = getConfig(undefined, { startup: { createStartupSession } })
 
           sinon.assert.neverCalledWithMatch(emitWarning, sinon.match(deprecatedKey))
           assert.strictEqual(config.service, 'after-warning')
           assert.strictEqual(config.getOrigin('service'), 'env_var')
           sinon.assert.calledWithMatch(onWarning, sinon.match(name))
-          if (deprecated) {
-            sinon.assert.notCalled(resolveStartup)
-          } else {
-            sinon.assert.calledOnce(resolveStartup)
-          }
+          sinon.assert.calledOnce(createStartupSession)
+          sinon.assert.calledWithMatch(resolve, {
+            origin: 'env_var',
+            entries: [{ name: 'DD_SERVICE', value: 'after-warning', config_id: undefined }],
+          })
         } finally {
           warnChannel.unsubscribe(onWarning)
           emitWarning.restore()
         }
       })
     }
+
+    it('keeps the result of a startup host transform when its native resume fails', () => {
+      const template = path.join(tempDir, 'custom.html')
+      fs.writeFileSync(template, 'custom response')
+      const name = 'DD_APPSEC_HTTP_BLOCKED_TEMPLATE_HTML'
+      fs.writeFileSync(localConfigPath, `apm_configuration_default:\n  ${name}: ${JSON.stringify(template)}\n`)
+      const resolve = sinon.stub().callsFake(({ origin, entries: [entry] }, transform) => {
+        assert.strictEqual(entry.name, name)
+        transform(name, entry.value, origin)
+        fs.rmSync(template)
+      })
+      const createStartupSession = sinon.stub().returns(resolve)
+      const subscriber = sinon.spy()
+      const warnChannel = channel('datadog:log:warn')
+      warnChannel.subscribe(subscriber)
+      try {
+        const config = getConfig(undefined, { startup: { createStartupSession } })
+
+        assert.strictEqual(config.appsec.DD_APPSEC_HTTP_BLOCKED_TEMPLATE_HTML, 'custom response')
+        assert.strictEqual(config.getOrigin(`appsec.${name}`), 'local_stable_config')
+        sinon.assert.calledOnce(resolve)
+      } finally {
+        warnChannel.unsubscribe(subscriber)
+      }
+    })
 
     it('should normalize stable site and OTLP protocol configuration', () => {
       fs.writeFileSync(

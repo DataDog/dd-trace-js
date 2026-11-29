@@ -3,6 +3,8 @@
 const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
 
+const manifestPath = join(__dirname, 'supported-configurations.prepared.json')
+
 /**
  * @typedef {'env_var' | 'local_stable_config' | 'fleet_stable_config' | 'code'} StartOrigin
  * @typedef {StartOrigin | 'default'} CoreOrigin
@@ -27,6 +29,9 @@ const { join } = require('node:path')
  * @typedef {{ status: 'pending', requests: { slot: number, key: string, origin: CoreOrigin, value: WireValue }[] }}
  *   Pending
  * @typedef {{ status: 'error', message: string }} Failure
+ * @typedef {Snapshot & { hostValues: unknown[] }} StartupSnapshot
+ * @typedef {(name: string, value: unknown, origin: CoreOrigin) => unknown} HostTransformer
+ * @typedef {Pick<typeof import('../log'), 'debug'>} StartupLogger
  * @typedef {{
  *   request: (request: Buffer) => Buffer,
  * }} NativeResolver
@@ -96,39 +101,44 @@ function request (resolver, body) {
 }
 
 /**
- * @param {StartLayer[]} layers
  * @param {number} major
- * @param {((name: string, value: unknown, origin: CoreOrigin) => unknown) | undefined} transform
- * @param {Pick<typeof import('../log'), 'debug'>} log
- * @param {Record<string, import('./prepare-core-manifest').PreparedDefinition[]>} [codeRules]
+ * @param {StartupLogger} log
  */
-function resolveStartup (layers, major, transform, log, codeRules) {
+function startupConfig (major, log) {
   const { config, failure } = getCoreArtifacts(major)
   if (failure) {
     log.debug('Cannot load the prepared configuration manifest: %s', failure.message)
   }
-  if (!config || layers.every(({ entries }) => entries.length === 0)) {
-    return
-  }
+  return config
+}
 
-  let resolver
-  let reply
+/**
+ * @param {StartupLogger} log
+ * @returns {NativeResolver | undefined}
+ */
+function openResolver (log) {
   try {
     const extras = require('@datadog/libdatadog-extras')
     const binding = extras.maybeLoad('config_core')
-    if (binding === undefined) {
-      return
+    if (binding !== undefined) {
+      return new binding.JsConfigResolver()
     }
-    resolver = new binding.JsConfigResolver()
-    reply = request(resolver, {
-      operation: 'resolve_once',
-      manifest: codeRules === undefined
-        ? { kind: 'path', value: join(__dirname, 'supported-configurations.prepared.json') }
-        : { kind: 'json', value: JSON.stringify({ version: '2', supportedConfigurations: codeRules }) },
-      policy: { numbers: 'ecma_script', coerce_code: codeRules !== undefined },
-      host_transforms: codeRules === undefined ? config.bindings : undefined,
-      inputs: { layers, skip_defaults: true, report_sources: true },
-    })
+  } catch (error) {
+    log.debug('Cannot use the native configuration resolver: %s', error.message)
+  }
+}
+
+/**
+ * @param {NativeResolver} resolver
+ * @param {object} input
+ * @param {HostTransformer | undefined} transform
+ * @param {StartupLogger} log
+ * @returns {StartupSnapshot | undefined}
+ */
+function resolveRequest (resolver, input, transform, log) {
+  let reply
+  try {
+    reply = request(resolver, input)
   } catch (error) {
     log.debug('Cannot use the native configuration resolver: %s', error.message)
     return
@@ -156,4 +166,62 @@ function resolveStartup (layers, major, transform, log, codeRules) {
   return { ...reply, hostValues }
 }
 
-module.exports = { decodeValue, getCoreArtifacts, request, resolveStartup }
+/**
+ * @param {StartLayer[]} layers
+ * @param {number} major
+ * @param {HostTransformer | undefined} transform
+ * @param {StartupLogger} log
+ * @param {Record<string, import('./prepare-core-manifest').PreparedDefinition[]>} [codeRules]
+ */
+function resolveStartup (layers, major, transform, log, codeRules) {
+  const config = startupConfig(major, log)
+  if (!config || layers.every(({ entries }) => entries.length === 0)) {
+    return
+  }
+  const resolver = openResolver(log)
+  if (resolver) {
+    return resolveRequest(resolver, {
+      operation: 'resolve_once',
+      resolved_only: true,
+      manifest: codeRules === undefined
+        ? { kind: 'path', value: manifestPath }
+        : { kind: 'json', value: JSON.stringify({ version: '2', supportedConfigurations: codeRules }) },
+      policy: { numbers: 'ecma_script', coerce_code: codeRules !== undefined },
+      host_transforms: codeRules === undefined ? config.bindings : undefined,
+      inputs: { layers, skip_defaults: true, report_sources: true },
+    }, transform, log)
+  }
+}
+
+/**
+ * @param {number} major
+ * @param {StartupLogger} log
+ * @returns {((layer: StartLayer, transform: HostTransformer) => StartupSnapshot | undefined) | undefined}
+ */
+function createStartupSession (major, log) {
+  const config = startupConfig(major, log)
+  if (!config) {
+    return
+  }
+  const resolver = openResolver(log)
+  if (!resolver) {
+    return
+  }
+  const initialized = resolveRequest(resolver, {
+    operation: 'initialize',
+    resolved_only: true,
+    manifest: { kind: 'path', value: manifestPath },
+    policy: { numbers: 'ecma_script' },
+    host_transforms: config.bindings,
+    inputs: { skip_defaults: true },
+  }, undefined, log)
+  if (initialized) {
+    return (layer, transform) => resolveRequest(resolver, {
+      operation: 'resolve',
+      resolved_only: true,
+      inputs: { layers: [layer], skip_defaults: true, report_sources: true },
+    }, transform, log)
+  }
+}
+
+module.exports = { createStartupSession, decodeValue, getCoreArtifacts, request, resolveStartup }
