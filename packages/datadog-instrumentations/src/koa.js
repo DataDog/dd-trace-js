@@ -10,6 +10,7 @@ const nextChannel = channel('apm:koa:middleware:next')
 const finishChannel = channel('apm:koa:middleware:finish')
 const handleChannel = channel('apm:koa:request:handle')
 const routeChannel = channel('apm:koa:request:route')
+const contextChannel = channel('apm:koa:request:context')
 const publishError = createErrorPublisher(errorChannel)
 
 const originals = new WeakMap()
@@ -25,6 +26,18 @@ function wrapCallback (callback) {
 
       return handleRequest.apply(this, arguments)
     }
+  }
+}
+
+function wrapCreateContext (createContext) {
+  return function createContextWithTrace (req) {
+    const ctx = createContext.apply(this, arguments)
+
+    if (contextChannel.hasSubscribers) {
+      contextChannel.publish({ req, ctx })
+    }
+
+    return ctx
   }
 }
 
@@ -154,6 +167,7 @@ function wrapNext (req, next) {
 
 addHook({ name: 'koa', versions: ['>=2'] }, Koa => {
   shimmer.wrap(Koa.prototype, 'callback', wrapCallback)
+  shimmer.wrap(Koa.prototype, 'createContext', wrapCreateContext)
   shimmer.wrap(Koa.prototype, 'use', wrapUse)
 
   return Koa
