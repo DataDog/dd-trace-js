@@ -25,6 +25,9 @@
 
 const GLOBAL_KEY = Symbol.for('dd-trace.line-coverage')
 
+// How instrumented code finds the collector. Code that contains it is instrumented already.
+const COLLECTOR_LOOKUP = "globalThis[Symbol.for('dd-trace.line-coverage')]"
+
 const SLOTS_PER_WORD = 30
 
 /**
@@ -470,4 +473,4 @@ function getCollector () {
   return collector
 }
 
-module.exports = { getCollector, LineCoverageCollector, LineSet, Owner, GLOBAL_KEY }
+module.exports = { getCollector, LineCoverageCollector, LineSet, Owner, GLOBAL_KEY, COLLECTOR_LOOKUP }
