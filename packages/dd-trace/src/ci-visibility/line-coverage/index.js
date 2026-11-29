@@ -799,7 +799,7 @@ function loadOxcPackage () {
 }
 
 /**
- * @param {ReturnType<typeof import('./source-map').createPositionMapper>} mapper
+ * @param {import('./source-map').PositionMapper} mapper
  * @param {unknown} sourcesContent the source map's texts of its sources
  * @param {OxcParse} parseWithOxc
  * @returns {NonNullable<import('./instrument').InstrumentOptions['isSourceInitialiser']>}
@@ -1020,6 +1020,8 @@ function instrumentSource (code, filename, { isModule = false, reuse = false, so
     }
     if (sourceMap === undefined && url !== undefined) sourceMap = readSourceMapUrl(url, filename)
     const map = toSourceMap(sourceMap)
+    const { hasMovedTopLevelCode, instrument } = require('./instrument')
+    const program = parse(code, isModule)
     let sources = [filename]
     let mapPosition
     let isSourceInitialiser
@@ -1032,12 +1034,11 @@ function instrumentSource (code, filename, { isModule = false, reuse = false, so
       }
       // Only oxc-parser reads TypeScript.
       const parseWithOxc = getOxcParse()
-      if (parseWithOxc !== null) {
+      if (parseWithOxc !== null && hasMovedTopLevelCode(code, program, mapper, map.sourcesContent)) {
         isSourceInitialiser = createSourceInitialiserCheck(mapper, map.sourcesContent, parseWithOxc)
       }
     }
-    const result = require('./instrument').instrument(code, {
-      parse: source => parse(source, isModule),
+    const result = instrument(code, program, {
       moduleKey: key,
       sources,
       mapPosition,

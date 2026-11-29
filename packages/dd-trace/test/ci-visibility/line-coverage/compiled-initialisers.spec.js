@@ -53,6 +53,18 @@ describe('line coverage of compiled code that moves the source\'s top level into
     assert.deepStrictEqual(lines, { 'color.ts': [1, 2, 3, 6, 7] })
   })
 
+  it('keeps the lines of a loop body that TypeScript moves into a function it adds', () => {
+    // loop.ts runs a loop on lines 2 to 4 at its top level, and declares `count` on line 6. TypeScript's ES5
+    // output gives each turn of the loop its own closure: it runs the body in a function that the source
+    // map gives no position, since the source has none.
+    const lines = runTest('typescript 6.0.3', {
+      loadFirst: ['loop.ts'],
+      test: load => load('loop.ts').count(),
+    })
+
+    assert.deepStrictEqual(lines, { 'loop.ts': [1, 2, 3, 6, 7] })
+  })
+
   it('gives the line of a one-line function to the test that calls it when SWC maps its body to its name', () => {
     const lines = runTest('swc 1.15.41', {
       loadFirst: ['noop.ts'],
