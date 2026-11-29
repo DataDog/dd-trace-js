@@ -16,7 +16,7 @@ runs:
   steps:
     - name: Get Datadog API key
       id: dd-wif
-      uses: DataDog/datadog-workload-identity-federation-github-action/intake@c9456387851248e0a5452f99085b16ad14fc3acb # v1.0.0
+      uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
       with:
         org_uuid: ${{ inputs.org_uuid }}
         site: datadoghq.com
