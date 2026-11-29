@@ -52,8 +52,9 @@ const RANK_REPLACE = 3
 const FUNCTION_TYPES = new Set(['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression'])
 
 // The text of a source where a function that is not a method starts: an `async` or `function` keyword, the
-// parameters of an arrow, or its one parameter. Some compilers map a declaration to the `export` before it.
-const FUNCTION_START = /(export\s+(?:default\s+)?)?(?:async\b|function\b|\(|[\w$]+\s*=>)/y
+// parameters of an arrow or the type parameters before them, or its one parameter. Some compilers map a
+// declaration to the `export` before it.
+const FUNCTION_START = /(export\s+(?:default\s+)?)?(?:async\b|function\b|\(|<|[\w$]+\s*=>)/y
 // The text of a source from where the block body of a function maps to: the brace that opens the body.
 const BLOCK_BODY_START = /[^{\n]*\{/y
 // The text of a source from the start of an arrow to where its expression body maps to.
@@ -94,11 +95,12 @@ function instrument (code, program, options) {
  * Whether the structure of the sources may tell initialiser code apart differently than the structure of
  * the code does. It may when a compiler moves code from the top level of a source into a function, as when
  * it compiles a class, an enum, a namespace or a static block into a function that it calls at once, and
- * when the map puts the body of a function at or before the start of the function in the source, or on
- * another line than the brace that opens the body there. Otherwise each function holds code of the function
- * of the source that it starts at, and code inside that function is not initialiser code either way. A
- * function in which the map credits nothing runs no code of the sources, and other functions are inside
- * one of these.
+ * when the map puts the body of a function before the start of the function in the source, or on another
+ * line than the brace that opens the body there. Otherwise each function holds code of the function of the
+ * source that it starts at, and code inside that function is not initialiser code either way. A map that
+ * puts the body at the same place as the start, as SWC maps `() => {` in one segment, is too coarse to tell
+ * the body from the header, and the structure of the code is kept for it. A function in which the map
+ * credits nothing runs no code of the sources, and other functions are inside one of these.
  *
  * @param {string} code
  * @param {object} program the ESTree Program of `code`, with UTF-16 `start` and `end`
@@ -157,7 +159,9 @@ function hasMovedTopLevelCode (code, program, mapper, sourcesContent) {
     if (functionStart === -1) return true
     const body = mapToSource(node.body.start)
     if (body === undefined) continue
-    if (body === null || body.text !== text || body.offset <= functionStart) return true
+    if (body === null || body.text !== text) return true
+    if (body.offset === start.offset) continue
+    if (body.offset <= functionStart) return true
     let isBodyInSource
     if (node.body.type === 'BlockStatement') {
       BLOCK_BODY_START.lastIndex = body.offset
