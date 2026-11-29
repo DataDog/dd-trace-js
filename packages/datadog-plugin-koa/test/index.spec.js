@@ -735,6 +735,52 @@ describe('Plugin', () => {
         })
       })
 
+      describe('with a request hook', () => {
+        let hook
+
+        before(() => {
+          hook = sinon.spy()
+
+          return agent.load(['koa', 'http'], [{ hooks: { request: hook } }, { client: false }])
+        })
+
+        beforeEach(() => hook.resetHistory())
+
+        after(() => agent.close())
+
+        it('should pass the Koa context as the fourth argument', done => {
+          const app = new Koa()
+
+          app.use(function handle (ctx) {
+            ctx.state.marker = 'seen'
+            ctx.body = ''
+          })
+
+          appListener = app.listen(0, 'localhost', () => {
+            const port = appListener.address().port
+
+            agent
+              .assertSomeTraces(() => {
+                sinon.assert.calledOnce(hook)
+
+                const [span, req, res, ctx] = hook.firstCall.args
+
+                assert.strictEqual(span.context()._name, 'koa.request')
+                assert.strictEqual(ctx.req, req)
+                assert.strictEqual(ctx.res, res)
+                assert.strictEqual(ctx.path, '/user')
+                assert.strictEqual(ctx.state.marker, 'seen')
+              })
+              .then(done)
+              .catch(done)
+
+            httpRequest
+              .get(`http://localhost:${port}/user`)
+              .catch(done)
+          })
+        })
+      })
+
       describe('with configuration', () => {
         before(() => agent.load(['koa', 'http'], [{ middleware: false }, { client: false }]))
 
