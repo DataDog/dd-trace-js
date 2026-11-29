@@ -4,6 +4,16 @@ const { storage } = require('../../datadog-core')
 const { CLIENT_PORT_KEY, SVC_SRC_KEY } = require('../../dd-trace/src/constants')
 const DatabasePlugin = require('../../dd-trace/src/plugins/database')
 
+/** @typedef {{ database?: string, user?: string, host?: string, port?: number }} ConnectionParameters */
+
+/**
+ * @typedef {import('../../dd-trace/src/plugins/database').PoolAcquireContext & {
+ *   poolOptions?: ConnectionParameters,
+ *   params?: ConnectionParameters,
+ *   deferServiceResolution?: boolean
+ * }} AcquireContext
+ */
+
 class PGPlugin extends DatabasePlugin {
   static id = 'pg'
   static operation = 'query'
@@ -18,7 +28,7 @@ class PGPlugin extends DatabasePlugin {
     })
     this.addBind('apm:pg:pool:connect:finish', ctx => ctx.parentStore)
 
-    this.addSub('apm:pg:pool:acquire:start', ctx => {
+    const startAcquire = /** @param {AcquireContext} ctx */ ctx => {
       const params = ctx.poolOptions
       const operationName = this.operationName({ operation: 'pool.acquire' })
       const deferServiceResolution = typeof this.config.service === 'function'
@@ -38,8 +48,8 @@ class PGPlugin extends DatabasePlugin {
           ...connectionMeta(params),
         },
       }, ctx)
-    }, 'poolAcquire')
-    this.addSub('apm:pg:pool:acquire:finish', ctx => {
+    }
+    this.addPoolAcquireSubscriptions(startAcquire, ctx => {
       const span = ctx.currentStore?.span
       if (span === undefined) return
 
@@ -103,7 +113,7 @@ class PGPlugin extends DatabasePlugin {
 /**
  * `Pool.options` and `Client.connectionParameters` are pg internals, so either can be missing.
  *
- * @param {{ database?: string, user?: string, host?: string, port?: number } | undefined} params
+ * @param {ConnectionParameters | undefined} params
  */
 function connectionMeta (params) {
   return {

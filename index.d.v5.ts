@@ -3415,6 +3415,7 @@ declare namespace tracer {
       /**
        * Record pool acquisition spans and wait time on queries that own an acquisition.
        * Uses DD_TRACE_DB_POOL_ACQUIRE_ENABLED when omitted.
+       * When enabled, DD_TRACE_DB_POOL_ACQUIRE_MIN_WAIT_MS can set a minimum wait in milliseconds.
        *
        * @default true
        */
@@ -3513,6 +3514,7 @@ declare namespace tracer {
       /**
        * Record pool acquisition spans and wait time on queries that own an acquisition.
        * Uses DD_TRACE_DB_POOL_ACQUIRE_ENABLED when omitted.
+       * When enabled, DD_TRACE_DB_POOL_ACQUIRE_MIN_WAIT_MS can set a minimum wait in milliseconds.
        *
        * @default true
        */

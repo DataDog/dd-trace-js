@@ -243,6 +243,7 @@ export interface GeneratedConfig {
   DD_TRACE_CUCUMBER_ENABLED: boolean;
   DD_TRACE_CYPRESS_ENABLED: boolean;
   DD_TRACE_DB_POOL_ACQUIRE_ENABLED: boolean | undefined;
+  DD_TRACE_DB_POOL_ACQUIRE_MIN_WAIT_MS: number;
   DD_TRACE_DEBUG: boolean;
   DD_TRACE_DISABLED_INSTRUMENTATIONS: string;
   DD_TRACE_DISABLED_PLUGINS: string | undefined;
@@ -1001,6 +1002,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_CUCUMBER_ENABLED: boolean;
   DD_TRACE_CYPRESS_ENABLED: boolean;
   DD_TRACE_DB_POOL_ACQUIRE_ENABLED: boolean | undefined;
+  DD_TRACE_DB_POOL_ACQUIRE_MIN_WAIT_MS: number;
   DD_TRACE_DEBUG: boolean;
   DD_TRACE_DISABLED_INSTRUMENTATIONS: string;
   DD_TRACE_DISABLED_PLUGINS: string | undefined;

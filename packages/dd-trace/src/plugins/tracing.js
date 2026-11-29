@@ -8,6 +8,12 @@ const Plugin = require('./plugin')
 
 const legacyStorage = storage('legacy')
 
+/**
+ * @typedef {{ context: () => import('../opentracing/span_context') }
+ *   & (import('../../../..').Span | import('../opentracing/span'))} PluginSpan
+ */
+/** @typedef {{ currentStore?: { span?: PluginSpan }, finishTime?: number }} FinishContext */
+
 class TracingPlugin extends Plugin {
   constructor (...args) {
     super(...args)
@@ -19,7 +25,7 @@ class TracingPlugin extends Plugin {
   }
 
   get activeSpan () {
-    const store = /** @type {{ span?: import('../../../..').Span }} */ (legacyStorage.getStore())
+    const store = /** @type {{ span?: PluginSpan }} */ (legacyStorage.getStore())
 
     return store?.span
   }
@@ -75,11 +81,11 @@ class TracingPlugin extends Plugin {
   start () {} // implemented by individual plugins
 
   /**
-   * @param {{ currentStore?: { span: import('../../../..').Span } }} ctx
+   * @param {FinishContext} ctx
    */
   finish (ctx) {
     const span = ctx?.currentStore?.span || this.activeSpan
-    span?.finish()
+    span?.finish(ctx?.finishTime)
   }
 
   /**
@@ -166,7 +172,7 @@ class TracingPlugin extends Plugin {
 
   /**
    * @param {unknown} error
-   * @param {import('../../../..').Span} [span]
+   * @param {PluginSpan} [span]
    */
   addError (error, span = this.activeSpan) {
     if (span && !span.context().getTag('error')) {

@@ -4813,6 +4813,27 @@ describe('Config', () => {
 
       assert.strictEqual(config.DD_TRACE_DB_POOL_ACQUIRE_ENABLED, undefined)
     })
+
+    for (const [value, expected] of [
+      ['0', 0],
+      ['0.5', 0.5],
+      ['1e-7', 1e-7],
+      ['-0.5', 0],
+      ['Infinity', 0],
+      ['invalid', 0],
+    ]) {
+      it(`reads the database pool acquisition minimum wait from ${value}`, () => {
+        process.env.DD_TRACE_DB_POOL_ACQUIRE_MIN_WAIT_MS = value
+
+        assert.strictEqual(getConfig().DD_TRACE_DB_POOL_ACQUIRE_MIN_WAIT_MS, expected)
+      })
+    }
+
+    it('accepts the database pool acquisition minimum wait only from the environment', () => {
+      const config = getConfig({ dbPoolAcquireMinWaitMs: 0.5, DD_TRACE_DB_POOL_ACQUIRE_MIN_WAIT_MS: 0.5 })
+
+      assert.strictEqual(config.DD_TRACE_DB_POOL_ACQUIRE_MIN_WAIT_MS, 0)
+    })
   })
 
   describe('graphql plugin config env vars', () => {

@@ -106,11 +106,11 @@ class OutboundPlugin extends TracingPlugin {
   }
 
   /**
-   * @param {{ currentStore?: { span: import('../../../..').Span } }} ctx
+   * @param {import('./tracing').FinishContext} ctx
    */
   finish (ctx) {
     const span = ctx?.currentStore?.span || this.activeSpan
-    this.tagPeerService(span)
+    this.tagPeerService(/** @type {import('./tracing').PluginSpan} */ (span))
 
     if (IS_SERVERLESS) {
       const peerHostname = storage('peerServerless').getStore()?.peerHostname
@@ -121,7 +121,7 @@ class OutboundPlugin extends TracingPlugin {
   }
 
   /**
-   * @param {import('../../../..').Span} span
+   * @param {import('./tracing').PluginSpan} span
    */
   tagPeerService (span) {
     if (this._tracerConfig.spanComputePeerService) {
