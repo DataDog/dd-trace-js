@@ -338,6 +338,81 @@ describe('Plugin', () => {
         }
       })
 
+      it('applies the minimum wait after resolving the MySQL poolAcquire setting', async () => {
+        const previous = new Map()
+        for (const [name, value] of Object.entries({
+          DD_TRACE_DB_POOL_ACQUIRE_ENABLED: 'false',
+          DD_TRACE_DB_POOL_ACQUIRE_MIN_WAIT_MS: '0.5',
+          DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: 'true',
+        })) {
+          previous.set(name, process.env[name])
+          process.env[name] = value
+        }
+        const startChannel = dc.channel('dd-trace:span:start')
+        const finishChannel = dc.channel('dd-trace:span:finish')
+        const starts = []
+        const finishes = []
+        const onStart = ({ span }) => {
+          if (span.context()._name === 'mysql.pool.acquire') starts.push(span)
+        }
+        const onFinish = span => {
+          if (span.context()._name === 'mysql.pool.acquire') finishes.push(span)
+        }
+        let pool
+
+        try {
+          const configuredTracer = await agent.load('mysql')
+          const driver = require(`../../../versions/mysql@${version}`).get()
+          pool = driver.createPool({ host: '127.0.0.1', user: 'root', database: 'db', connectionLimit: 1 })
+          const borrow = promisify(pool.getConnection).bind(pool)
+          startChannel.subscribe(onStart)
+          finishChannel.subscribe(onFinish)
+
+          for (const [poolAcquire, wait, expected] of [[undefined, 0.5, 0], [true, 0.25, 0], [true, 0.5, 1]]) {
+            configuredTracer.use('mysql', { poolAcquire })
+            const holder = await borrow()
+            starts.length = 0
+            finishes.length = 0
+            const clock = sinon.stub(performance, 'now').returns(100)
+
+            try {
+              const pending = borrow()
+              const eagerStarts = starts.length
+              const clockReads = clock.callCount
+              clock.returns(100 + wait)
+              holder.release()
+              const connection = await pending
+              connection.release()
+
+              if (poolAcquire === undefined) assert.strictEqual(clockReads, 0)
+              assert.strictEqual(eagerStarts, 0)
+              assert.strictEqual(starts.length, expected)
+              assert.strictEqual(finishes.length, expected)
+              if (expected === 1) {
+                assert.strictEqual(finishes[0], starts[0])
+                assert.strictEqual(finishes[0].context().getTag('mysql.pool.wait_time'), wait)
+                assert.strictEqual(finishes[0].context().getTag('peer.service'), 'db')
+                assert.strictEqual(finishes[0]._duration, wait)
+              }
+            } finally {
+              clock.restore()
+            }
+          }
+        } finally {
+          startChannel.unsubscribe(onStart)
+          finishChannel.unsubscribe(onFinish)
+          for (const [name, value] of previous) {
+            if (value === undefined) delete process.env[name]
+            else process.env[name] = value
+          }
+          if (pool) {
+            const end = promisify(pool.end)
+            await end.call(pool)
+          }
+          await agent.close()
+        }
+      })
+
       describe('with a connection pool', () => {
         let pool
 

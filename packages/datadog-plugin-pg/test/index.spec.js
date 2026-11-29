@@ -42,13 +42,13 @@ function poolOptions (overrides) {
 
 /**
  * @param {number} start
- * @param {(advanceTo: (value: number) => void) => Promise<unknown>} run
+ * @param {(advanceTo: (value: number) => void, clock: import('sinon').SinonStub) => Promise<unknown>} run
  */
 async function withFakeNow (start, run) {
   const nowStub = sinon.stub(performance, 'now').returns(start)
 
   try {
-    await run(value => nowStub.returns(value))
+    await run(value => nowStub.returns(value), nowStub)
   } finally {
     nowStub.restore()
   }
@@ -511,6 +511,142 @@ describe('Plugin', () => {
           }
         })
       }
+
+      describe('with a positive pool acquire minimum wait', () => {
+        const startChannel = dc.channel('dd-trace:span:start')
+        const finishChannel = dc.channel('dd-trace:span:finish')
+        let driver
+        let starts
+        let finishes
+
+        function countStart ({ span }) {
+          if (span.context()._name === 'pg.pool.acquire') starts.push(span)
+        }
+
+        function countFinish (span) {
+          if (span.context()._name === 'pg.pool.acquire') finishes.push(span)
+        }
+
+        before(async () => {
+          const variable = 'DD_TRACE_DB_POOL_ACQUIRE_MIN_WAIT_MS'
+          const previous = process.env[variable]
+          process.env[variable] = '0.5'
+          try {
+            await agent.load('pg')
+            driver = require(`../../../versions/pg@${version}`).get()
+          } finally {
+            if (previous === undefined) delete process.env[variable]
+            else process.env[variable] = previous
+          }
+        })
+
+        after(() => agent.close())
+
+        beforeEach(() => {
+          starts = []
+          finishes = []
+          startChannel.subscribe(countStart)
+          finishChannel.subscribe(countFinish)
+        })
+
+        afterEach(() => {
+          startChannel.unsubscribe(countStart)
+          finishChannel.unsubscribe(countFinish)
+          tracer.use('pg', {})
+        })
+
+        for (const method of ['callback', 'promise']) {
+          it(`creates ${method} acquire spans only when the recorded wait reaches the minimum`, async () => {
+            await withPool(new driver.Pool(poolOptions()), async pool => {
+              const borrow = method === 'callback'
+                ? () => acquireWithCallback(pool, (client, release) => release())
+                : async () => (await pool.connect()).release()
+
+              for (const wait of [0.499, 0.5, 0.501]) {
+                const holder = await pool.connect()
+                starts.length = 0
+                finishes.length = 0
+                const parent = tracer.startSpan('checkout caller')
+                await withFakeNow(101, async (advanceTo, clock) => {
+                  // The driver's wait starts before the first subscriber can read the clock.
+                  clock.onFirstCall().returns(100)
+                  const pending = tracer.scope().activate(parent, borrow)
+                  const startsBeforeRelease = starts.length
+                  parent.finish()
+                  if (wait > 0.5) tracer.use('pg', { poolAcquire: false })
+
+                  advanceTo(100 + wait)
+                  holder.release()
+                  await pending
+                  tracer.use('pg', {})
+
+                  assert.strictEqual(startsBeforeRelease, 0)
+                  const expectedCount = wait < 0.5 ? 0 : 1
+                  assert.strictEqual(starts.length, expectedCount)
+                  assert.strictEqual(finishes.length, expectedCount)
+                  if (expectedCount === 1) {
+                    const [child] = finishes
+                    assert.strictEqual(child, starts[0])
+                    assert.strictEqual(child.context().toTraceId(), parent.context().toTraceId())
+                    assert.strictEqual(child.context()._parentId.toString(10), parent.context().toSpanId())
+                    assert.strictEqual(child._startTime, performance.timeOrigin + 100)
+                    assert.ok(Math.abs(child._duration - wait) < 0.001)
+                  }
+                })
+              }
+            })
+          })
+        }
+
+        it('keeps the existing wait on a pooled query even below the minimum', async () => {
+          await withPool(new driver.Pool(poolOptions()), async pool => {
+            const holder = await pool.connect()
+            starts.length = 0
+            await withFakeNow(100, async advanceTo => {
+              const trace = agent.assertSomeTraces(traces => {
+                assert.strictEqual(traces[0][0].metrics['db.pool.wait_time_ms'], 0.25)
+              }, { spanResourceMatch: /^SELECT 42 AS short_wait$/ })
+              const query = pool.query('SELECT 42 AS short_wait')
+              advanceTo(100.25)
+              holder.release()
+              const [result] = await Promise.all([query, trace])
+              assert.strictEqual(result.rows[0].short_wait, 42)
+              assert.strictEqual(starts.length, 0)
+            })
+          })
+        })
+
+        it('keeps a terminal acquire error only when its wait reaches the minimum', async () => {
+          await withUnreachablePort(async port => {
+            for (const wait of [0.25, 0.5]) {
+              await withFakeNow(100, async advanceTo => {
+                class TimedFailureClient extends driver.Client {
+                  connect (callback) {
+                    return super.connect(error => {
+                      advanceTo(100 + wait)
+                      callback(error)
+                    })
+                  }
+                }
+
+                const pool = new driver.Pool(poolOptions({ port, Client: TimedFailureClient }))
+                await withPool(pool, async () => {
+                  await assert.rejects(pool.query('SELECT 1'), /Connection terminated unexpectedly|ECONNRESET/i)
+                  const expectedCount = wait < 0.5 ? 0 : 1
+                  assert.strictEqual(starts.length, expectedCount)
+                  assert.strictEqual(finishes.length, expectedCount)
+                  if (expectedCount === 1) {
+                    const [child] = finishes
+                    assert.match(child.context().getTag('error').message, /Connection terminated unexpectedly|ECONNRESET/i)
+                    assert.strictEqual(child._startTime, performance.timeOrigin + 100)
+                    assert.strictEqual(child._duration, wait)
+                  }
+                })
+              })
+            }
+          })
+        })
+      })
 
       describe('when using a connection pool', () => {
         let pool

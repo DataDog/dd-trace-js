@@ -3038,6 +3038,15 @@
         "default": null
       }
     ],
+    "DD_TRACE_DB_POOL_ACQUIRE_MIN_WAIT_MS": [
+      {
+        "implementation": "A",
+        "type": "decimal",
+        "default": "0",
+        "allowed": "\\d+(\\.\\d+)?(e[+-]?\\d+)?",
+        "description": "Minimum measured wait in milliseconds for a pool acquire span. Zero keeps eager span creation."
+      }
+    ],
     "DD_TRACE_DEBUG": [
       {
         "implementation": "B",

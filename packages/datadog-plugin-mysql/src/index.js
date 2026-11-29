@@ -13,6 +13,13 @@ const DatabasePlugin = require('../../dd-trace/src/plugins/database')
  * }} ConnectionConfig
  */
 
+/**
+ * @typedef {import('../../dd-trace/src/plugins/database').PoolAcquireContext & {
+ *   conf: ConnectionConfig,
+ *   connectionConfig?: ConnectionConfig
+ * }} AcquireContext
+ */
+
 class MySQLPlugin extends DatabasePlugin {
   static id = 'mysql'
   static system = 'mysql'
@@ -34,7 +41,7 @@ class MySQLPlugin extends DatabasePlugin {
 
     // Explicit getConnection calls get an acquire span. Pool queries report their internal acquire
     // on the query span instead, so each acquire is counted once.
-    this.addSub(`apm:${this.component}:pool:acquire:start`, ctx => {
+    const startAcquire = /** @param {AcquireContext} ctx */ ctx => {
       const operation = `${this.component}.pool.acquire`
 
       this.startSpan(operation, {
@@ -45,9 +52,9 @@ class MySQLPlugin extends DatabasePlugin {
         kind: 'client',
         meta: connectionMeta(this.system, ctx.conf),
       }, ctx)
-    }, 'poolAcquire')
+    }
 
-    this.addSub(`apm:${this.component}:pool:acquire:finish`, ctx => {
+    this.addPoolAcquireSubscriptions(startAcquire, ctx => {
       const span = ctx.currentStore?.span
       if (span === undefined) return
 

@@ -1,12 +1,25 @@
 'use strict'
 
+const { performance } = require('node:perf_hooks')
 const { toUSVString } = require('node:util')
 
 const { LRUCache } = require('../../../../vendor/dist/lru-cache')
+const { storage } = require('../../../datadog-core')
 const { PEER_SERVICE_KEY, PEER_SERVICE_SOURCE_KEY } = require('../constants')
 const propagationHash = require('../propagation-hash')
 const { truncateString } = require('../util')
 const StoragePlugin = require('./storage')
+
+const legacyStorage = storage('legacy')
+
+/**
+ * @typedef {import('./tracing').FinishContext & {
+ *   startTime?: number,
+ *   parentStore?: ReturnType<typeof legacyStorage.getStore>,
+ *   currentStore?: { span?: import('../opentracing/span') },
+ *   error?: unknown
+ * }} PoolAcquireContext
+ */
 
 // Unreserved RFC 3986 set that `encodeURIComponent` leaves untouched (a conservative subset:
 // `! * ' ( )` are also untouched but rarely appear in db / host / service names so we skip them).
@@ -51,6 +64,42 @@ class DatabasePlugin extends StoragePlugin {
     this.#dbmEnvFragment = `,dde='${encode(this.tracer._env)}',`
     this.#dbmEndFragment = `,ddps='${encode(this.tracer._service)}',ddpv='${encode(String(this.tracer._version))}'`
     this.#dbmPrefixCache.clear()
+  }
+
+  /**
+   * @template {PoolAcquireContext} Context
+   * @param {(ctx: Context) => void} start
+   * @param {(ctx: Context & { poolWaitTime: number }) => void} finish
+   */
+  addPoolAcquireSubscriptions (start, finish) {
+    const startChannel = `apm:${this.component}:pool:acquire:start`
+    const finishChannel = `apm:${this.component}:pool:acquire:finish`
+    const minimum = this._tracerConfig.DD_TRACE_DB_POOL_ACQUIRE_MIN_WAIT_MS
+
+    if (minimum === 0) {
+      this.addSub(startChannel, start, 'poolAcquire')
+      this.addSub(finishChannel, finish)
+      return
+    }
+
+    this.addSub(startChannel, /** @param {Context} ctx */ ctx => {
+      ctx.parentStore = legacyStorage.getStore()
+    }, 'poolAcquire')
+
+    // A disabled start subscription can still have an admitted checkout to finish.
+    this.addSub(finishChannel, /** @param {Context & { poolWaitTime: number }} ctx */ ctx => {
+      if (!(ctx.poolWaitTime >= minimum) || !Object.hasOwn(ctx, 'parentStore')) return
+
+      if (ctx.startTime === undefined) {
+        ctx.finishTime = performance.timeOrigin + performance.now()
+        ctx.startTime = ctx.finishTime - ctx.poolWaitTime
+      } else {
+        ctx.finishTime = ctx.startTime + ctx.poolWaitTime
+      }
+      const parentStore = /** @type {NonNullable<PoolAcquireContext['parentStore']>} */ (ctx.parentStore)
+      legacyStorage.run(parentStore, start, ctx)
+      finish(ctx)
+    })
   }
 
   /**
