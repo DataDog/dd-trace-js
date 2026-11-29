@@ -1,5 +1,7 @@
 'use strict'
 
+const { fileURLToPath } = require('node:url')
+
 const CiPlugin = require('../../dd-trace/src/plugins/ci_plugin')
 const { storage } = require('../../datadog-core')
 const { writeDatadogParentId, writeDatadogTraceId } = require('../../dd-trace/src/carrier')
@@ -79,6 +81,20 @@ const MILLISECONDS_TO_SUBTRACT_FROM_FAILED_TEST_DURATION = 5
 function * enclosingSuites (task) {
   for (let suite = task.suite; suite; suite = suite.suite) yield suite
   if (task.file) yield task.file
+}
+
+/**
+ * @param {string} id what Vite's module runner imports through Node's loader: a path, a file URL or a
+ *   built-in module, maybe with a query
+ */
+function getExternalModuleFilename (id) {
+  const [location] = id.split('?', 1)
+  if (!location.startsWith('file:')) return location
+  try {
+    return fileURLToPath(location)
+  } catch {
+    return location
+  }
 }
 
 function setBrowserTags (tags, browserEnvironment, includeParameters) {
@@ -716,7 +732,9 @@ class VitestPlugin extends CiPlugin {
     this.addSub('ci:vitest:line-coverage:instrument', (ctx) => {
       this.#lineCoverage ??= require('../../dd-trace/src/ci-visibility/line-coverage')
       const lineCoverage = this.#lineCoverage
-      if (!lineCoverage.isActive()) lineCoverage.enable({ root: ctx.repositoryRoot })
+      if (!lineCoverage.isActive()) {
+        lineCoverage.enable({ root: ctx.repositoryRoot, deferModuleHooks: ctx.reportsExternalModules === true })
+      }
       if (ctx.realm) lineCoverage.installGlobal(ctx.realm)
       if (!lineCoverage.shouldInstrument(ctx.filename) || lineCoverage.isInstrumented(ctx.code)) return
       // Without the map, lines of the transformed module cannot be mapped to lines of the file.
@@ -728,6 +746,13 @@ class VitestPlugin extends CiPlugin {
         sourceMap,
         cacheDirectory: lineCoverage.getDefaultCacheDirectory(),
       })
+    })
+
+    // The runner leaves a repo module to Node's loader, through `server.deps` settings for instance.
+    this.addSub('ci:vitest:line-coverage:external-module', ({ id }) => {
+      const lineCoverage = this.#lineCoverage
+      if (!lineCoverage?.isActive() || typeof id !== 'string') return
+      if (lineCoverage.shouldInstrument(getExternalModuleFilename(id))) lineCoverage.instrumentModulesOnLoad()
     })
 
     this.addBind('ci:vitest:line-coverage:suite-setup:start', ({ suite }) => {
