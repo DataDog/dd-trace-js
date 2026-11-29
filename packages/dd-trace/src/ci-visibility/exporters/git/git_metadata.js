@@ -273,11 +273,23 @@ function generateAndUploadPackFiles ({
  * @param {(error?: Error | null) => void} callback
  * @param {string=} configCommitSha
  * @param {string=} gitRoot
+ * @param {() => void} [onHistoryReady] Called once any shallow-history recovery has finished (before packfile upload)
  */
 function sendGitMetadata (url, { isEvpProxy, evpProxyPrefix }, configRepositoryUrl, callback,
-  configCommitSha, gitRoot = process.cwd()) {
+  configCommitSha, gitRoot = process.cwd(), onHistoryReady) {
+  let historyReadyCalled = false
+  const notifyHistoryReady = () => {
+    if (historyReadyCalled) return
+    historyReadyCalled = true
+    onHistoryReady?.()
+  }
+  const done = (err) => {
+    notifyHistoryReady()
+    callback(err)
+  }
+
   if (!isGitAvailable()) {
-    return callback(new Error('Git is not available'))
+    return done(new Error('Git is not available'))
   }
   if (!hasGitRepository(gitRoot)) {
     return callback(Object.assign(new Error('Selected Git commit is unavailable'), {
@@ -293,12 +305,13 @@ function sendGitMetadata (url, { isEvpProxy, evpProxyPrefix }, configRepositoryU
   log.debug('Uploading git history for repository', repositoryUrl)
 
   if (!repositoryUrl || !validateGitRepositoryUrl(repositoryUrl)) {
-    return callback(new Error('Repository URL is empty'))
+    return done(new Error('Repository URL is empty'))
   }
 
   let latestCommits = getLatestCommits(configCommitSha, gitRoot)
   let recoveredSelectedCommit = false
-  if (!latestCommits.length && getConfig().testOptimization.DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED &&
+  const unshallowEnabled = getConfig().testOptimization.DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED
+  if (!latestCommits.length && unshallowEnabled &&
     validateGitCommitSha(configCommitSha)) {
     if (isShallowRepository(true, gitRoot)) unshallowRepository(false, configCommitSha, gitRoot)
     else fetchHeadCommitSha(configCommitSha, false, gitRoot)
@@ -306,24 +319,28 @@ function sendGitMetadata (url, { isEvpProxy, evpProxyPrefix }, configRepositoryU
     recoveredSelectedCommit = true
   }
   if (!latestCommits.length) {
-    return callback(Object.assign(new Error('Selected Git commit is unavailable'), {
+    return done(Object.assign(new Error('Selected Git commit is unavailable'), {
       code: 'ERR_GIT_COMMIT_UNAVAILABLE',
     }))
+  }
+  if (recoveredSelectedCommit || !unshallowEnabled || !isShallowRepository(false, gitRoot)) {
+    notifyHistoryReady()
   }
   log.debug('There were %s commits since last month.', latestCommits.length)
 
   const getOnFinishGetCommitsToUpload = (hasCheckedShallow) => (err, commitsToUpload) => {
     if (err) {
-      return callback(err)
+      return done(err)
     }
 
     if (!commitsToUpload.length) {
       log.debug('No commits to upload')
-      return callback(null)
+      return done(null)
     }
 
     // If it has already unshallowed or the clone is not shallow, we move on
     if (hasCheckedShallow || !isShallowRepository(false, gitRoot)) {
+      notifyHistoryReady()
       const headCommit = configCommitSha || latestCommits[0]
       return generateAndUploadPackFiles({
         url,
@@ -333,13 +350,14 @@ function sendGitMetadata (url, { isEvpProxy, evpProxyPrefix }, configRepositoryU
         repositoryUrl,
         headCommit,
         gitRoot,
-      }, callback)
+      }, done)
     }
     // Otherwise we unshallow and get commits to upload again
     log.debug('It is shallow clone, unshallowing...')
     if (getConfig().testOptimization.DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED) {
       unshallowRepository(false, configCommitSha, gitRoot)
     }
+    notifyHistoryReady()
 
     // The latest commits change after unshallowing
     latestCommits = getLatestCommits(configCommitSha, gitRoot)

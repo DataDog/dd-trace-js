@@ -821,6 +821,33 @@ async function hasWorkingTreeChangesAsync (cwd) {
 }
 
 /**
+ * Checks whether any shallow-boundary (0-parent grafted) commit lies in the symmetric
+ * difference between `baseRef` and `targetRef`. When true on a shallow clone, a closer
+ * common ancestor may still be hidden behind a shallow boundary.
+ * Fails closed (`true`) if Git cannot inspect the commit range.
+ *
+ * @param {string} baseRef
+ * @param {string} targetRef
+ * @param {string} [cwd]
+ * @returns {Promise<boolean>}
+ */
+async function hasShallowBoundaryInRangeAsync (baseRef, targetRef, cwd) {
+  try {
+    const output = await sanitizedExecAsync(
+      ['rev-list', '--max-count=1', '--max-parents=0', `${baseRef}...${targetRef}`, '--'],
+      { name: TELEMETRY_GIT_COMMAND, tags: { command: 'has_shallow_boundary' } },
+      { name: TELEMETRY_GIT_COMMAND_MS, tags: { command: 'has_shallow_boundary' } },
+      { name: TELEMETRY_GIT_COMMAND_ERRORS, tags: { command: 'has_shallow_boundary' } },
+      true,
+      { localOnly: true, uncached: true, throwOnError: true, cwd }
+    )
+    return output.length > 0
+  } catch {
+    return true
+  }
+}
+
+/**
  * @param {string} remoteHeads
  * @param {string[]} requestedBranches
  * @returns {string[]}
@@ -1597,6 +1624,7 @@ module.exports = {
   getRevParse,
   getRevParseAsync,
   hasWorkingTreeChangesAsync,
+  hasShallowBoundaryInRangeAsync,
   getSourceBranch,
   getSourceBranchAsync,
   checkAndFetchBranch,

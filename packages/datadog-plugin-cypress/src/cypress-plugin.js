@@ -1356,8 +1356,8 @@ class CypressPlugin {
       testEnvironmentMetadata: this.testEnvironmentMetadata,
       gitRoot: this.repositoryRoot,
       testFramework: TEST_FRAMEWORK_NAME,
-      waitForGitUpload: this.tracer?._tracer?._exporter?.waitForGitUpload
-        ? () => this.tracer._tracer._exporter.waitForGitUpload()
+      waitForGitHistoryRecovery: this.tracer?._tracer?._exporter?.waitForGitHistoryRecovery
+        ? () => this.tracer._tracer._exporter.waitForGitHistoryRecovery()
         : undefined,
       getUserProvidedGitMetadata: getUserProviderGitMetadata,
     }).then(

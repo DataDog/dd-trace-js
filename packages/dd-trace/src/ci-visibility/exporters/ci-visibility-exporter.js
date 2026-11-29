@@ -211,6 +211,8 @@ class CiVisibilityExporter extends BufferingExporter {
   #mediaFlushWaiters = new Set()
   #deferredTestSuiteSpans = new Map()
   #gitUploadTimeoutId
+  #gitHistoryReadyPromise
+  #resolveGitHistoryReady
 
   constructor (config) {
     super(config)
@@ -248,10 +250,15 @@ class CiVisibilityExporter extends BufferingExporter {
     }, CAN_USE_CI_VIS_PROTOCOL_TIMEOUT)
     canUseCiVisProtocolTimeoutId.unref?.()
 
+    this.#gitHistoryReadyPromise = new Promise(resolve => {
+      this.#resolveGitHistoryReady = () => resolve()
+    })
+
     this._gitUploadPromise = new Promise(resolve => {
       this._resolveGit = (err) => {
         clearTimeout(this.#gitUploadTimeoutId)
         this.#gitUploadTimeoutId = null
+        this.#resolveGitHistoryReady()
         resolve(err)
       }
     })
@@ -581,16 +588,17 @@ class CiVisibilityExporter extends BufferingExporter {
   }
 
   /**
-   * Resolves once an in-flight git metadata upload (and any shallow-history recovery) has settled.
+   * Resolves once any shallow-history recovery during an in-flight git metadata upload has settled,
+   * without waiting for subsequent packfile generation or upload.
    * Resolves immediately when no upload was started.
    *
    * @returns {Promise<void>}
    */
-  waitForGitUpload () {
+  waitForGitHistoryRecovery () {
     if (this.#gitUploadTimeoutId === undefined) {
       return Promise.resolve()
     }
-    return this._gitUploadPromise.then(() => {})
+    return this.#gitHistoryReadyPromise
   }
 
   sendGitMetadata (repositoryUrl, sha, gitRoot = process.cwd()) {
@@ -607,6 +615,7 @@ class CiVisibilityExporter extends BufferingExporter {
     }
     this._canUseCiVisProtocolPromise.then((canUseCiVisProtocol) => {
       if (!canUseCiVisProtocol) {
+        this.#resolveGitHistoryReady()
         return
       }
       sendGitMetadataRequest(
@@ -622,7 +631,8 @@ class CiVisibilityExporter extends BufferingExporter {
           this._resolveGit(err)
         },
         sha,
-        gitRoot
+        gitRoot,
+        () => this.#resolveGitHistoryReady()
       )
     })
   }

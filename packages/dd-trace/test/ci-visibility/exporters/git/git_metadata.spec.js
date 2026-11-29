@@ -702,4 +702,38 @@ hello
         done()
       })
   })
+
+  it('notifies onHistoryReady right after unshallowing before subsequent upload requests finish', () => {
+    isShallowRepositoryStub.returns(true)
+    const events = []
+    unshallowRepositoryStub.callsFake(() => {
+      events.push('unshallow')
+    })
+    let finishSecondSearch
+    requestStub.onCall(0).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
+    requestStub.onCall(1).callsFake((_body, _opts, cb) => {
+      events.push('second-search-started')
+      finishSecondSearch = () => cb(null, JSON.stringify({ data: ['commit1', 'commit2'] }), 200)
+    })
+
+    let uploadFinished = false
+    gitMetadata.sendGitMetadata(
+      new URL('https://api.test.com'),
+      { isEvpProxy: false },
+      '',
+      () => {
+        uploadFinished = true
+      },
+      undefined,
+      undefined,
+      () => {
+        events.push('history-ready')
+      }
+    )
+
+    assert.strictEqual(uploadFinished, false)
+    assert.deepStrictEqual(events, ['unshallow', 'history-ready', 'second-search-started'])
+    finishSecondSearch()
+    assert.strictEqual(uploadFinished, true)
+  })
 })

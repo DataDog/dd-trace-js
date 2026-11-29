@@ -27,6 +27,8 @@ const { defaults: { hostname, port } } = require('../../../src/config/defaults')
 const ciVisibilityLog = require('../../../src/log')
 const telemetry = require('../../../src/telemetry')
 const { incrementCountMetric: actualIncrementCountMetric } = require('../../../src/ci-visibility/telemetry')
+const { sendGitMetadata: actualSendGitMetadataRequest } =
+  require('../../../src/ci-visibility/exporters/git/git_metadata')
 const { uploadCoverageReport: actualUploadCoverageReportRequest } =
   require('../../../src/ci-visibility/requests/upload-coverage-report')
 const {
@@ -37,6 +39,7 @@ const {
 
 const sketchesJsPath = require.resolve('../../../../../vendor/dist/@datadog/sketches-js')
 
+let sendGitMetadataRequest = actualSendGitMetadataRequest
 let uploadCoverageReportRequest = actualUploadCoverageReportRequest
 let uploadTestScreenshotRequest = actualUploadTestScreenshotRequest
 let uploadTestSuiteVideoRequest = actualUploadTestSuiteVideoRequest
@@ -44,6 +47,11 @@ let uploadTestVideoRequest = actualUploadTestVideoRequest
 let incrementCountMetric = actualIncrementCountMetric
 let recordDynamicAtrRetries = () => {}
 const CiVisibilityExporterBase = proxyquire('../../../src/ci-visibility/exporters/ci-visibility-exporter', {
+  './git/git_metadata': {
+    sendGitMetadata (...args) {
+      return sendGitMetadataRequest(...args)
+    },
+  },
   '../telemetry': {
     incrementCountMetric (...args) {
       return incrementCountMetric(...args)
@@ -99,6 +107,7 @@ describe('CI Visibility Exporter', () => {
     originalApiKey = config.DD_API_KEY
     config.DD_API_KEY = '1'
     nock.cleanAll()
+    sendGitMetadataRequest = actualSendGitMetadataRequest
     uploadCoverageReportRequest = actualUploadCoverageReportRequest
     uploadTestScreenshotRequest = actualUploadTestScreenshotRequest
     uploadTestSuiteVideoRequest = actualUploadTestSuiteVideoRequest
@@ -2434,31 +2443,68 @@ describe('CI Visibility Exporter', () => {
     })
   })
 
-  describe('waitForGitUpload', () => {
+  describe('waitForGitHistoryRecovery', () => {
     it('resolves immediately when no git upload has been started', async () => {
       const exporter = new CiVisibilityExporter({ url, env: 'test' })
-      await exporter.waitForGitUpload()
+      await exporter.waitForGitHistoryRecovery()
     })
 
-    it('waits until an in-flight git upload settles', async () => {
+    it('resolves once history recovery settles without waiting for packfile upload', async () => {
+      let finishUpload
+      let triggerHistoryReady
+      sendGitMetadataRequest = (_url, _evp, _repo, cb, _sha, _gitRoot, onHistoryReady) => {
+        triggerHistoryReady = onHistoryReady
+        finishUpload = cb
+      }
+      const exporter = new CiVisibilityExporter({
+        url,
+        env: 'test',
+        testOptimization: { DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true },
+      })
+      exporter._resolveCanUseCiVisProtocol(true)
+      exporter.sendGitMetadata('https://github.com/example/repo.git', 'a'.repeat(40))
+
+      let historySettled = false
+      let uploadSettled = false
+      const pendingHistory = exporter.waitForGitHistoryRecovery().then(() => {
+        historySettled = true
+      })
+      const pendingUpload = exporter._gitUploadPromise.then(() => {
+        uploadSettled = true
+      })
+
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(historySettled, false)
+
+      triggerHistoryReady()
+      await pendingHistory
+      assert.strictEqual(historySettled, true)
+      assert.strictEqual(uploadSettled, false)
+
+      finishUpload(null)
+      await pendingUpload
+      assert.strictEqual(uploadSettled, true)
+    })
+
+    it('resolves when CI Visibility protocol is unavailable or upload settles with error', async () => {
       const exporter = new CiVisibilityExporter({
         url,
         env: 'test',
         testOptimization: { DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true },
       })
       exporter.sendGitMetadata('https://github.com/example/repo.git', 'a'.repeat(40))
+      exporter._resolveCanUseCiVisProtocol(false)
+      await exporter.waitForGitHistoryRecovery()
 
-      let settled = false
-      const pending = exporter.waitForGitUpload().then(() => {
-        settled = true
+      const failingExporter = new CiVisibilityExporter({
+        url,
+        env: 'test',
+        testOptimization: { DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true },
       })
-
-      await new Promise(resolve => setImmediate(resolve))
-      assert.strictEqual(settled, false)
-
-      exporter._resolveGit(new Error('upload failed'))
+      failingExporter.sendGitMetadata('https://github.com/example/repo.git', 'a'.repeat(40))
+      const pending = failingExporter.waitForGitHistoryRecovery()
+      failingExporter._resolveGit(new Error('upload failed'))
       await pending
-      assert.strictEqual(settled, true)
     })
   })
 })

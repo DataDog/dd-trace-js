@@ -478,8 +478,8 @@ module.exports = class CiPlugin extends Plugin {
         gitRoot: this.repositoryRoot,
         testFramework: this.constructor.id,
         candidateFiles,
-        waitForGitUpload: this.tracer?._exporter?.waitForGitUpload
-          ? () => this.tracer._exporter.waitForGitUpload()
+        waitForGitHistoryRecovery: this.tracer?._exporter?.waitForGitHistoryRecovery
+          ? () => this.tracer._exporter.waitForGitHistoryRecovery()
           : undefined,
         getUserProvidedGitMetadata: getUserProviderGitMetadata,
       }).then(

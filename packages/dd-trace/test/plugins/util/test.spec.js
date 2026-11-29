@@ -2510,9 +2510,11 @@ describe('getModifiedFilesForCheckout', () => {
     sinon.assert.calledTwice(getGitDiffAsyncStub)
   })
 
-  it('skips waiting for pending git upload on shallow checkouts when local ancestry already resolves', async () => {
-    const waitForGitUploadStub = sinon.stub().returns(new Promise(() => {}))
+  it('skips waiting for history recovery on shallow checkouts when local ancestry is complete', async () => {
+    const waitForGitHistoryRecoveryStub = sinon.stub().returns(new Promise(() => {}))
+    const checkAndFetchBranchesAsyncStub = sinon.stub().resolves()
     const getMergeBaseAsyncStub = sinon.stub().resolves('7'.repeat(40))
+    const hasShallowBoundaryInRangeAsyncStub = sinon.stub().resolves(false)
     const getGitDiffAsyncStub = sinon.stub().resolves('test/local-shallow.spec.js\n')
 
     const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
@@ -2520,12 +2522,9 @@ describe('getModifiedFilesForCheckout', () => {
         isShallowRepositoryAsync: sinon.stub().resolves(true),
         getGitRemoteNameAsync: sinon.stub().resolves('origin'),
         getSourceBranchAsync: sinon.stub().resolves('feature'),
-        getDefaultRemoteBranchAsync: sinon.stub().resolves('main'),
-        getLocalBranchesAsync: sinon.stub().resolves(['origin/main']),
-        checkAndFetchBranchesAsync: sinon.stub().resolves(),
+        checkAndFetchBranchesAsync: checkAndFetchBranchesAsyncStub,
         getMergeBaseAsync: getMergeBaseAsyncStub,
-        getCountsAsync: sinon.stub().resolves({ ahead: 1, behind: 0 }),
-        getRevParseAsync: sinon.stub().resolves('8'.repeat(40)),
+        hasShallowBoundaryInRangeAsync: hasShallowBoundaryInRangeAsyncStub,
         hasLocalGitObjectAsync: sinon.stub().resolves(true),
         getGitDiffAsync: getGitDiffAsyncStub,
       },
@@ -2538,54 +2537,66 @@ describe('getModifiedFilesForCheckout', () => {
       testEnvironmentMetadata: {
         'git.commit.sha': '8'.repeat(40),
         'git.branch': 'feature',
+        'git.pull_request.base_branch': 'main',
       },
       gitRoot: '/repo',
       testFramework: 'vitest',
-      waitForGitUpload: waitForGitUploadStub,
+      waitForGitHistoryRecovery: waitForGitHistoryRecoveryStub,
       getUserProvidedGitMetadata: () => ({}),
     })
 
     assert.deepStrictEqual(modifiedFiles, { 'test/local-shallow.spec.js': [1] })
     sinon.assert.calledOnce(getMergeBaseAsyncStub)
-    sinon.assert.notCalled(waitForGitUploadStub)
+    sinon.assert.calledOnceWithExactly(hasShallowBoundaryInRangeAsyncStub, 'main', 'feature', '/repo')
+    sinon.assert.notCalled(checkAndFetchBranchesAsyncStub)
+    sinon.assert.notCalled(waitForGitHistoryRecoveryStub)
   })
 
-  it('waits for pending git upload and retries ancestry discovery on shallow checkouts when local ancestry is missing',
+  it('keeps pre-recovery shallow discovery local-only and retries even if unshallow finishes during pass 1',
     async () => {
       const events = []
-      let resolveGitUpload
-      const gitUploadPromise = new Promise(resolve => {
-        resolveGitUpload = () => {
-          events.push('git-upload-done')
+      let resolveHistoryRecovery
+      const historyRecoveryPromise = new Promise(resolve => {
+        resolveHistoryRecovery = () => {
+          events.push('history-recovery-done')
           resolve()
         }
       })
 
+      const isShallowRepositoryAsyncStub = sinon.stub()
+      isShallowRepositoryAsyncStub.onCall(0).resolves(true)
+      // Simulate concurrent unshallowing completing before the post-pass check.
+      isShallowRepositoryAsyncStub.onCall(1).resolves(false)
+
+      const checkAndFetchBranchesAsyncStub = sinon.stub().callsFake(async () => {
+        events.push('fetch-branches')
+      })
       const getGitDiffAsyncStub = sinon.stub().callsFake(async () => {
         events.push('diff')
         return 'test/shallow.spec.js\n'
       })
       const getMergeBaseAsyncStub = sinon.stub()
       getMergeBaseAsyncStub.onCall(0).callsFake(async () => {
-        events.push('merge-base-miss')
-        return ''
+        events.push('merge-base-pass1')
+        return '6'.repeat(40)
       })
       getMergeBaseAsyncStub.onCall(1).callsFake(async () => {
-        events.push('merge-base-hit')
+        events.push('merge-base-pass2')
         return '7'.repeat(40)
       })
 
       const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
         './git': {
-          isShallowRepositoryAsync: sinon.stub().resolves(true),
+          isShallowRepositoryAsync: isShallowRepositoryAsyncStub,
           getGitRemoteNameAsync: sinon.stub().resolves('origin'),
           getSourceBranchAsync: sinon.stub().resolves('feature'),
           getDefaultRemoteBranchAsync: sinon.stub().resolves('main'),
           getLocalBranchesAsync: sinon.stub().resolves(['origin/main']),
-          checkAndFetchBranchesAsync: sinon.stub().resolves(),
+          checkAndFetchBranchesAsync: checkAndFetchBranchesAsyncStub,
           getMergeBaseAsync: getMergeBaseAsyncStub,
           getCountsAsync: sinon.stub().resolves({ ahead: 1, behind: 0 }),
           getRevParseAsync: sinon.stub().resolves('8'.repeat(40)),
+          hasShallowBoundaryInRangeAsync: sinon.stub().resolves(false),
           hasLocalGitObjectAsync: sinon.stub().resolves(true),
           getGitDiffAsync: getGitDiffAsyncStub,
         },
@@ -2601,23 +2612,177 @@ describe('getModifiedFilesForCheckout', () => {
         },
         gitRoot: '/repo',
         testFramework: 'vitest',
-        waitForGitUpload: () => gitUploadPromise,
+        waitForGitHistoryRecovery: () => historyRecoveryPromise,
         getUserProvidedGitMetadata: () => ({}),
       })
 
       await new Promise(resolve => setImmediate(resolve))
-      sinon.assert.calledOnce(getMergeBaseAsyncStub)
-      assert.deepStrictEqual(events, ['merge-base-miss'])
+      // Pass 1 must not call checkAndFetchBranchesAsync while upload recovery is still pending.
+      sinon.assert.notCalled(checkAndFetchBranchesAsyncStub)
 
-      resolveGitUpload()
+      resolveHistoryRecovery()
       const modifiedFiles = await pending
       assert.deepStrictEqual(modifiedFiles, { 'test/shallow.spec.js': [1] })
-      sinon.assert.calledTwice(getMergeBaseAsyncStub)
-      assert.deepStrictEqual(events, ['merge-base-miss', 'git-upload-done', 'merge-base-hit', 'diff'])
+      sinon.assert.calledOnce(checkAndFetchBranchesAsyncStub)
+      assert.deepStrictEqual(events, [
+        'merge-base-pass1',
+        'history-recovery-done',
+        'fetch-branches',
+        'merge-base-pass2',
+        'diff',
+      ])
     })
 
-  it('does not wait for pending git upload on non-shallow checkouts', async () => {
-    const waitForGitUploadStub = sinon.stub().returns(new Promise(() => {}))
+  it('rejects a shallow merge base when a shallow boundary lies in range and recomputes after recovery', async () => {
+    const events = []
+    let resolveHistoryRecovery
+    const historyRecoveryPromise = new Promise(resolve => {
+      resolveHistoryRecovery = () => {
+        events.push('history-recovery-done')
+        resolve()
+      }
+    })
+
+    const getMergeBaseAsyncStub = sinon.stub()
+    getMergeBaseAsyncStub.onCall(0).callsFake(async () => {
+      events.push('stale-merge-base')
+      return '1'.repeat(40)
+    })
+    getMergeBaseAsyncStub.onCall(1).callsFake(async () => {
+      events.push('true-merge-base')
+      return '2'.repeat(40)
+    })
+    const getGitDiffAsyncStub = sinon.stub().callsFake(async baseSha => {
+      events.push(`diff:${baseSha}`)
+      return 'test/real.spec.js\n'
+    })
+
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        isShallowRepositoryAsync: sinon.stub().resolves(true),
+        getGitRemoteNameAsync: sinon.stub().resolves('origin'),
+        getSourceBranchAsync: sinon.stub().resolves('feature'),
+        hasLocalGitObjectAsync: sinon.stub().resolves(true),
+        getMergeBaseAsync: getMergeBaseAsyncStub,
+        hasShallowBoundaryInRangeAsync: sinon.stub().resolves(true),
+        getGitDiffAsync: getGitDiffAsyncStub,
+      },
+      '../../ci-visibility/requests/fs-cache': {
+        isCacheEnabled: () => false,
+      },
+    })
+
+    const pending = getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': '8'.repeat(40),
+        'git.branch': 'feature',
+        'git.pull_request.base_branch': 'main',
+      },
+      gitRoot: '/repo',
+      testFramework: 'vitest',
+      waitForGitHistoryRecovery: () => historyRecoveryPromise,
+      getUserProvidedGitMetadata: () => ({}),
+    })
+
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepStrictEqual(events, ['stale-merge-base'])
+
+    resolveHistoryRecovery()
+    const modifiedFiles = await pending
+    assert.deepStrictEqual(modifiedFiles, { 'test/real.spec.js': [1] })
+    assert.deepStrictEqual(events, [
+      'stale-merge-base',
+      'history-recovery-done',
+      'true-merge-base',
+      `diff:${'2'.repeat(40)}`,
+    ])
+  })
+
+  it('defers multi-candidate selection when another local candidate has a shallow boundary', async () => {
+    let historyRecovered = false
+    let resolveHistoryRecovery
+    const historyRecoveryPromise = new Promise(resolve => {
+      resolveHistoryRecovery = () => {
+        historyRecovered = true
+        resolve()
+      }
+    })
+    const getMergeBaseAsyncStub = sinon.stub().callsFake(async candidate => {
+      if (candidate === 'origin/main') {
+        return '1'.repeat(40)
+      }
+      if (candidate === 'origin/release/1.0') {
+        return historyRecovered ? '2'.repeat(40) : '3'.repeat(40)
+      }
+      return '4'.repeat(40)
+    })
+    const getCountsAsyncStub = sinon.stub().callsFake(async (_source, candidate) => {
+      if (candidate === 'origin/main') {
+        return { ahead: 5, behind: 0 }
+      }
+      if (candidate === 'origin/release/1.0') {
+        return { ahead: historyRecovered ? 1 : 9, behind: 0 }
+      }
+      return { ahead: 10, behind: 0 }
+    })
+    const hasShallowBoundaryInRangeAsyncStub = sinon.stub().callsFake(async candidate => {
+      return candidate === 'origin/release/1.0'
+    })
+    const getGitDiffAsyncStub = sinon.stub().callsFake(async baseSha => {
+      return baseSha === '2'.repeat(40) ? 'test/release.spec.js\n' : 'test/main.spec.js\n'
+    })
+
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        isShallowRepositoryAsync: sinon.stub().resolves(true),
+        getGitRemoteNameAsync: sinon.stub().resolves('origin'),
+        getSourceBranchAsync: sinon.stub().resolves('feature'),
+        getDefaultRemoteBranchAsync: sinon.stub().resolves('main'),
+        getLocalBranchesAsync: sinon.stub().resolves([
+          'origin/main', 'origin/release/1.0', 'origin/master', 'origin/preprod',
+          'origin/prod', 'origin/dev', 'origin/development', 'origin/trunk',
+        ]),
+        checkAndFetchBranchesAsync: sinon.stub().resolves(),
+        getMergeBaseAsync: getMergeBaseAsyncStub,
+        getCountsAsync: getCountsAsyncStub,
+        hasShallowBoundaryInRangeAsync: hasShallowBoundaryInRangeAsyncStub,
+        getRevParseAsync: sinon.stub().resolves('9'.repeat(40)),
+        hasLocalGitObjectAsync: sinon.stub().resolves(true),
+        getGitDiffAsync: getGitDiffAsyncStub,
+      },
+      '../../ci-visibility/requests/fs-cache': {
+        isCacheEnabled: () => false,
+      },
+    })
+
+    const pending = getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': '8'.repeat(40),
+        'git.branch': 'feature',
+      },
+      gitRoot: '/repo',
+      testFramework: 'vitest',
+      waitForGitHistoryRecovery: () => historyRecoveryPromise,
+      getUserProvidedGitMetadata: () => ({}),
+    })
+
+    await new Promise(resolve => setImmediate(resolve))
+    sinon.assert.notCalled(getGitDiffAsyncStub)
+
+    resolveHistoryRecovery()
+    const modifiedFiles = await pending
+    assert.deepStrictEqual(modifiedFiles, { 'test/release.spec.js': [1] })
+    sinon.assert.calledWithExactly(hasShallowBoundaryInRangeAsyncStub, 'origin/release/1.0', 'feature', '/repo')
+    sinon.assert.calledOnceWithExactly(getGitDiffAsyncStub, '2'.repeat(40), undefined, '/repo', {
+      nameOnly: true,
+      remoteName: 'origin',
+      skipFetchCheck: false,
+      throwOnError: true,
+    })
+  })
+
+  it('does not wait for pending git history recovery on non-shallow checkouts', async () => {
+    const waitForGitHistoryRecoveryStub = sinon.stub().returns(new Promise(() => {}))
     const getMergeBaseAsyncStub = sinon.stub().resolves('')
     const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
       './git': {
@@ -2646,14 +2811,14 @@ describe('getModifiedFilesForCheckout', () => {
         },
         gitRoot: '/repo',
         testFramework: 'vitest',
-        waitForGitUpload: waitForGitUploadStub,
+        waitForGitHistoryRecovery: waitForGitHistoryRecoveryStub,
         getUserProvidedGitMetadata: () => ({}),
       }),
       /No modified tests could have been retrieved/
     )
 
     sinon.assert.calledOnce(getMergeBaseAsyncStub)
-    sinon.assert.notCalled(waitForGitUploadStub)
+    sinon.assert.notCalled(waitForGitHistoryRecoveryStub)
   })
 })
 

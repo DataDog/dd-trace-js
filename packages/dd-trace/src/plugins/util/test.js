@@ -88,6 +88,7 @@ const {
   getRevParse,
   getRevParseAsync,
   hasWorkingTreeChangesAsync,
+  hasShallowBoundaryInRangeAsync,
   isShallowRepositoryAsync,
   getSourceBranch,
   getSourceBranchAsync,
@@ -2148,12 +2149,6 @@ function selectCandidateBranches (localBranches, remoteName, defaultRemoteBranch
   return [...defaultCandidates, ...mainlineCandidates, ...releaseCandidates]
 }
 
-/**
- * @param {Array<{ branch: string, baseSha: string, ahead: number | null }>} evaluations
- * @param {string} remoteName
- * @param {string | undefined} defaultRemoteBranch
- * @returns {string | null}
- */
 function selectBestBaseSha (evaluations, remoteName, defaultRemoteBranch) {
   let bestBranch = null
   let bestScore = Infinity
@@ -2274,6 +2269,8 @@ function getPullRequestBaseBranch (pullRequestBaseBranch, gitRoot, options) {
  *   sourceBranch?: string,
  *   currentBranch?: string,
  *   defaultRemoteBranch?: string,
+ *   localOnly?: boolean,
+ *   verifyShallowAncestry?: boolean,
  * }} [options]
  * @returns {Promise<string | null>}
  */
@@ -2283,18 +2280,35 @@ async function getPullRequestBaseBranchAsync (pullRequestBaseBranch, gitRoot, op
     options?.sourceBranch ? Promise.resolve(options.sourceBranch) : getSourceBranchAsync(gitRoot),
   ])
   const defaultRemoteBranch = options?.defaultRemoteBranch
+  const localOnly = Boolean(options?.localOnly)
+  const verifyShallowAncestry = Boolean(options?.verifyShallowAncestry)
+
+  const acceptCandidate = async (candidate, baseSha) => {
+    if (!baseSha) return null
+    if (verifyShallowAncestry && await hasShallowBoundaryInRangeAsync(candidate, sourceBranch, gitRoot)) {
+      return null
+    }
+    return baseSha
+  }
 
   if (pullRequestBaseBranch) {
     let candidate
     if (await hasLocalGitObjectAsync(pullRequestBaseBranch, gitRoot)) {
       candidate = pullRequestBaseBranch
+    } else if (localOnly) {
+      const remoteRef = `${remoteName}/${pullRequestBaseBranch}`
+      if (await hasLocalGitObjectAsync(remoteRef, gitRoot)) {
+        candidate = remoteRef
+      } else {
+        return null
+      }
     } else {
       await checkAndFetchBranchesAsync([pullRequestBaseBranch], remoteName, gitRoot)
       candidate = (await hasLocalGitObjectAsync(pullRequestBaseBranch, gitRoot))
         ? pullRequestBaseBranch
         : `${remoteName}/${pullRequestBaseBranch}`
     }
-    return (await getMergeBaseAsync(candidate, sourceBranch, gitRoot)) || null
+    return await acceptCandidate(candidate, await getMergeBaseAsync(candidate, sourceBranch, gitRoot))
   }
 
   let localBranches = await getLocalBranchesAsync(remoteName, gitRoot)
@@ -2303,7 +2317,7 @@ async function getPullRequestBaseBranchAsync (pullRequestBaseBranch, gitRoot, op
     ? [defaultRemoteBranch, ...POSSIBLE_BASE_BRANCHES]
     : POSSIBLE_BASE_BRANCHES
   const hasMissingBaseBranch = branchesToProbe.some(branch => !existingRemoteBranches.has(branch))
-  if (hasMissingBaseBranch) {
+  if (hasMissingBaseBranch && !localOnly) {
     await checkAndFetchBranchesAsync(branchesToProbe, remoteName, gitRoot, { existingRemoteBranches })
     localBranches = await getLocalBranchesAsync(remoteName, gitRoot)
   }
@@ -2355,8 +2369,11 @@ async function getPullRequestBaseBranchAsync (pullRequestBaseBranch, gitRoot, op
   if (!candidateBranches.length) {
     return null
   }
-  if (candidateBranches.length === 1) {
-    return (await getMergeBaseAsync(candidateBranches[0], sourceBranch, gitRoot)) || null
+  if (candidateBranches.length === 1 && !(localOnly && hasMissingBaseBranch)) {
+    return await acceptCandidate(
+      candidateBranches[0],
+      await getMergeBaseAsync(candidateBranches[0], sourceBranch, gitRoot)
+    )
   }
 
   const evaluateCandidate = async candidate => {
@@ -2379,14 +2396,34 @@ async function getPullRequestBaseBranchAsync (pullRequestBaseBranch, gitRoot, op
   }
 
   const defaultEvaluations = await Promise.all(defaultCandidates.map(evaluateCandidate))
-  for (const evaluation of defaultEvaluations) {
-    if (evaluation.baseSha && evaluation.ahead === 0) {
-      return evaluation.baseSha
-    }
+  const zeroAheadDefault = defaultEvaluations.find(
+    evaluation => evaluation.baseSha && evaluation.ahead === 0
+  )
+  if (zeroAheadDefault) {
+    return await acceptCandidate(zeroAheadDefault.branch, zeroAheadDefault.baseSha)
+  }
+
+  // When running local-only with unfetched remote base branches, defer non-zero-ahead selection
+  // until shallow recovery settles and remote base branches can be probed safely.
+  if (localOnly && hasMissingBaseBranch) {
+    return null
   }
 
   const otherEvaluations = await Promise.all(otherCandidates.map(evaluateCandidate))
-  return selectBestBaseSha([...defaultEvaluations, ...otherEvaluations], remoteName, defaultRemoteBranch)
+  const allEvaluations = [...defaultEvaluations, ...otherEvaluations]
+  if (verifyShallowAncestry) {
+    if (allEvaluations.some(evaluation => !evaluation.baseSha || evaluation.ahead === null)) {
+      return null
+    }
+    const boundaryChecks = await Promise.all(
+      allEvaluations.map(evaluation => hasShallowBoundaryInRangeAsync(evaluation.branch, sourceBranch, gitRoot))
+    )
+    if (boundaryChecks.some(Boolean)) {
+      return null
+    }
+  }
+
+  return selectBestBaseSha(allEvaluations, remoteName, defaultRemoteBranch)
 }
 
 function getPullRequestDiff (baseCommit, targetCommit, gitRoot) {
@@ -2428,7 +2465,7 @@ function buildFileLevelModifiedFiles (changedFiles) {
  *   gitRoot: string | undefined,
  *   testFramework?: string,
  *   candidateFiles?: string[],
- *   waitForGitUpload?: () => Promise<void>,
+ *   waitForGitHistoryRecovery?: () => Promise<void>,
  *   getUserProvidedGitMetadata?: () => Record<string, string | undefined>,
  * }} options
  * @returns {Promise<Record<string, number[]>>}
@@ -2438,7 +2475,7 @@ async function getModifiedFilesForCheckout ({
   gitRoot,
   testFramework,
   candidateFiles,
-  waitForGitUpload,
+  waitForGitHistoryRecovery,
   getUserProvidedGitMetadata = getUserProviderGitMetadata,
 }) {
   const startTime = Date.now()
@@ -2471,16 +2508,18 @@ async function getModifiedFilesForCheckout ({
       let sourceBranch
       let defaultRemoteBranch
       let skipStage1FetchCheck = false
-      let waitedForGitUpload = false
+      let waitedForHistoryRecovery = false
 
-      const ensureShallowHistoryReady = async () => {
-        if (waitedForGitUpload || typeof waitForGitUpload !== 'function') return false
-        waitedForGitUpload = true
-        if (typeof isShallowRepositoryAsync === 'function' && await isShallowRepositoryAsync(true, gitRoot)) {
+      const ensureShallowHistoryReady = async (knownShallow = false) => {
+        if (waitedForHistoryRecovery || typeof waitForGitHistoryRecovery !== 'function') return false
+        waitedForHistoryRecovery = true
+        const shallow = knownShallow ||
+          (typeof isShallowRepositoryAsync === 'function' && await isShallowRepositoryAsync(true, gitRoot))
+        if (shallow) {
           try {
-            await waitForGitUpload()
+            await waitForGitHistoryRecovery()
           } catch {
-            // Proceed with local discovery even if git upload failed.
+            // Proceed with local discovery even if git history recovery failed.
           }
           return true
         }
@@ -2545,15 +2584,37 @@ async function getModifiedFilesForCheckout ({
         if (!remoteName) {
           remoteName = await getGitRemoteNameAsync(gitRoot)
         }
-        const discoverBaseBranch = () => getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
-          remoteName,
-          sourceBranch,
-          currentBranch: isCustomCheckout ? undefined : branch,
-          defaultRemoteBranch,
-        })
-        baseBranchSha = await discoverBaseBranch()
-        if (!baseBranchSha && await ensureShallowHistoryReady()) {
-          baseBranchSha = await discoverBaseBranch()
+        const canWaitForHistoryRecovery = !waitedForHistoryRecovery && typeof waitForGitHistoryRecovery === 'function'
+        const wasShallow = canWaitForHistoryRecovery &&
+          typeof isShallowRepositoryAsync === 'function' &&
+          await isShallowRepositoryAsync(true, gitRoot)
+        if (wasShallow) {
+          // Probe local history first without fetching (to avoid .git/shallow.lock contention)
+          // and only accept results whose commit range has no shallow boundary commits.
+          baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
+            remoteName,
+            sourceBranch,
+            currentBranch: isCustomCheckout ? undefined : branch,
+            defaultRemoteBranch,
+            localOnly: true,
+            verifyShallowAncestry: true,
+          })
+          if (!baseBranchSha) {
+            await ensureShallowHistoryReady(true)
+            baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
+              remoteName,
+              sourceBranch,
+              currentBranch: isCustomCheckout ? undefined : branch,
+              defaultRemoteBranch,
+            })
+          }
+        } else {
+          baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
+            remoteName,
+            sourceBranch,
+            currentBranch: isCustomCheckout ? undefined : branch,
+            defaultRemoteBranch,
+          })
         }
       }
 
@@ -2561,7 +2622,7 @@ async function getModifiedFilesForCheckout ({
         throw new Error('No modified tests could have been retrieved')
       }
 
-      if (!skipStage1FetchCheck && !waitedForGitUpload && typeof waitForGitUpload === 'function') {
+      if (!skipStage1FetchCheck && !waitedForHistoryRecovery && typeof waitForGitHistoryRecovery === 'function') {
         const neededCommits = [baseBranchSha, diffTargetCommit].filter(Boolean)
         let hasAllLocal = false
         if (typeof hasLocalGitObjectAsync === 'function') {

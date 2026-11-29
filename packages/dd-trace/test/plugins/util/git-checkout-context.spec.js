@@ -1261,11 +1261,11 @@ describe('selected checkout context', () => {
       }
     })
 
-  it('forwards exporter waitForGitUpload from both CiPlugin and CypressPlugin to getModifiedFilesForCheckout',
+  it('forwards exporter waitForGitHistoryRecovery from both CiPlugin and CypressPlugin to getModifiedFilesForCheckout',
     async () => {
       const ciWaitStub = sinon.stub().resolves()
       const ciGetModifiedFilesStub = sinon.stub().callsFake(async (options) => {
-        await options.waitForGitUpload()
+        await options.waitForGitHistoryRecovery()
         return {}
       })
       const CiPlugin = proxyquire('../../../src/plugins/ci_plugin', {
@@ -1278,7 +1278,7 @@ describe('selected checkout context', () => {
       class TestCiPlugin extends CiPlugin {
         static id = 'vitest'
       }
-      const ciPlugin = new TestCiPlugin({ _exporter: { waitForGitUpload: ciWaitStub } })
+      const ciPlugin = new TestCiPlugin({ _exporter: { waitForGitHistoryRecovery: ciWaitStub } })
       ciPlugin.configure({ enabled: true, tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: 'vitest_worker' } })
       try {
         const result = await new Promise(resolve => {
@@ -1293,7 +1293,7 @@ describe('selected checkout context', () => {
 
       const cypressWaitStub = sinon.stub().resolves()
       const cypressGetModifiedFilesStub = sinon.stub().callsFake(async (options) => {
-        await options.waitForGitUpload()
+        await options.waitForGitHistoryRecovery()
         return {}
       })
       const stop = new Error('stop after modified-file discovery')
@@ -1307,9 +1307,78 @@ describe('selected checkout context', () => {
       })
       cypressPlugin._isInit = true
       cypressPlugin.isImpactedTestsEnabled = true
-      cypressPlugin.tracer = { _tracer: { _exporter: { waitForGitUpload: cypressWaitStub } } }
+      cypressPlugin.tracer = { _tracer: { _exporter: { waitForGitHistoryRecovery: cypressWaitStub } } }
       await assert.rejects(cypressPlugin.beforeRun({}), error => error === stop)
       sinon.assert.calledOnce(cypressGetModifiedFilesStub)
       sinon.assert.calledOnce(cypressWaitStub)
     })
+
+  it('detects shallow boundary commits in merge-heavy shallow clones and recomputes after unshallowing', async () => {
+    const remote = path.join(directory, 'shallow-merge-remote')
+    const clone = path.join(directory, 'shallow-merge-clone')
+    fs.mkdirSync(remote)
+    git(remote, ['init', '-b', 'main'])
+    const commitFile = (file, content, msg) => {
+      fs.writeFileSync(path.join(remote, file), content)
+      git(remote, ['add', file])
+      git(remote, [
+        '-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+        'commit', '-m', msg,
+      ])
+      return git(remote, ['rev-parse', 'HEAD'])
+    }
+
+    commitFile('root.spec.js', 'test("root", () => {})\n', 'root')
+    const oldBase = commitFile('old.spec.js', 'test("old", () => {})\n', 'old base')
+    const closerBase = commitFile('main-only.spec.js', 'test("main", () => {})\n', 'closer base')
+    commitFile('main-tip.spec.js', 'test("main tip", () => {})\n', 'main tip')
+
+    git(remote, ['checkout', '-b', 'side', closerBase])
+    commitFile('side-1.spec.js', 'test("side 1", () => {})\n', 'side 1')
+    const sideTip = commitFile('side-2.spec.js', 'test("side 2", () => {})\n', 'side 2')
+
+    git(remote, ['checkout', '-b', 'feature', oldBase])
+    git(remote, [
+      '-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+      'merge', '--no-ff', sideTip, '-m', 'merge side',
+    ])
+    const featureHead = commitFile('feature-tip.spec.js', 'test("tip", () => {})\n', 'feature tip')
+
+    // Natural depth-4 shallow clone: first-parent path reaches oldBase (depth 3), while the merged
+    // side-branch path is cut at side-1 (depth 4), hiding closerBase (depth 5) behind a shallow boundary.
+    git(directory, ['clone', '--depth=4', '-b', 'feature', pathToFileURL(remote).href, clone])
+    git(clone, ['fetch', '--depth=4', 'origin', 'refs/heads/main:refs/remotes/origin/main'])
+
+    const { hasShallowBoundaryInRangeAsync } = require('../../../src/plugins/util/git')
+    const { getModifiedFilesForCheckout } = require('../../../src/plugins/util/test')
+
+    // Confirm real git sees the stale shallow merge base AND our range check catches the shallow boundary.
+    assert.strictEqual(git(clone, ['merge-base', 'origin/main', 'feature']), oldBase)
+    assert.strictEqual(await hasShallowBoundaryInRangeAsync('origin/main', 'feature', clone), true)
+
+    let unshallowed = false
+    const modifiedFiles = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': featureHead,
+        'git.branch': 'feature',
+        'git.pull_request.base_branch': 'main',
+      },
+      gitRoot: clone,
+      testFramework: 'vitest',
+      waitForGitHistoryRecovery: async () => {
+        git(clone, ['fetch', '--unshallow', 'origin'])
+        unshallowed = true
+      },
+      getUserProvidedGitMetadata: () => ({}),
+    })
+
+    assert.strictEqual(unshallowed, true)
+    assert.strictEqual(git(clone, ['merge-base', 'origin/main', 'feature']), closerBase)
+    assert.strictEqual(await hasShallowBoundaryInRangeAsync('origin/main', 'feature', clone), false)
+    assert.deepStrictEqual(modifiedFiles, {
+      'feature-tip.spec.js': [1],
+      'side-1.spec.js': [1],
+      'side-2.spec.js': [1],
+    })
+  })
 })
