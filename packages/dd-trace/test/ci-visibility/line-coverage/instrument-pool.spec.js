@@ -83,7 +83,7 @@ describe('line coverage instrument pool', () => {
 
     const inProcess = instrumentInChild(0)
     const oneThread = instrumentInChild(1)
-    const threeThreads = instrumentInChild(3)
+    const twoThreads = instrumentInChild(2)
 
     const modules = Object.keys(inProcess.hashes).length
     assert.equal(modules, 19)
@@ -91,8 +91,8 @@ describe('line coverage instrument pool', () => {
     assert.equal(inProcess.instrumentedHere, modules)
     assert.deepEqual(oneThread.hashes, inProcess.hashes)
     assert.equal(oneThread.instrumentedHere, 0)
-    assert.deepEqual(threeThreads.hashes, inProcess.hashes)
-    assert.equal(threeThreads.instrumentedHere, 0)
+    assert.deepEqual(twoThreads.hashes, inProcess.hashes)
+    assert.equal(twoThreads.instrumentedHere, 0)
   })
 
   it('instruments code in its own thread when the code cannot be sent to another', function () {
@@ -156,11 +156,12 @@ describe('line coverage instrument pool', () => {
       if (process.platform !== 'linux') this.skip()
     })
 
-    it('leaves a core to the process\'s own thread, up to four threads', () => {
+    it('leaves a core to the process\'s own thread, up to two threads', () => {
       const unlimited = { '/proc/self/cgroup': '0::/ci\n', '/sys/fs/cgroup/ci/cpu.max': 'max 100000\n' }
 
-      assert.equal(startThreads(16, unlimited), 4)
+      assert.equal(startThreads(16, unlimited), 2)
       assert.equal(startThreads(3, unlimited), 2)
+      assert.equal(startThreads(2, unlimited), 1)
       assert.equal(startThreads(1, unlimited), 0)
     })
 
@@ -168,8 +169,8 @@ describe('line coverage instrument pool', () => {
       assert.equal(startThreads(16, {
         '/proc/self/cgroup': '0::/ci/job\n',
         '/sys/fs/cgroup/ci/job/cpu.max': 'max 100000\n',
-        '/sys/fs/cgroup/ci/cpu.max': '300000 100000\n',
-      }), 2)
+        '/sys/fs/cgroup/ci/cpu.max': '200000 100000\n',
+      }), 1)
       // In a container, its own cgroup can be at the mount point.
       assert.equal(startThreads(16, {
         '/proc/self/cgroup': '0::/docker/1f2e\n',
@@ -186,7 +187,7 @@ describe('line coverage instrument pool', () => {
       assert.equal(startThreads(16, files), 1)
 
       files['/sys/fs/cgroup/cpu/job/cpu.cfs_quota_us'] = '-1\n'
-      assert.equal(startThreads(16, files), 4)
+      assert.equal(startThreads(16, files), 2)
     })
   })
 })

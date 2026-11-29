@@ -18,8 +18,9 @@ const log = require('../../log')
 const { availableParallelism } = require('../../profiling/libuv-size')
 const { getInstrumentedCodeKey, getRootPrefix, instrumentSource } = require('./instrument-source')
 
-// Each thread costs tens of milliseconds of CPU time to start, and a run instruments a few hundred modules at most.
-const MAX_THREADS = 4
+// Each thread costs tens of milliseconds of CPU time to start, and a run instruments a few hundred modules at most:
+// a third or fourth thread adds CPU time without shortening the run.
+const MAX_THREADS = 2
 
 /**
  * @typedef {{ worker: Worker, pending: number }} Thread
