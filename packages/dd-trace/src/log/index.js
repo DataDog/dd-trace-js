@@ -79,12 +79,16 @@ const log = {
     return log
   },
 
-  configure (options) {
+  /**
+   * @param {Pick<import('../../../../index').TracerOptions, 'logger' | 'logLevel'>} options
+   * @param {'bootstrap'} [phase]
+   */
+  configure (options, phase) {
     const logger = options.logger
     const logLevel = options.logLevel ??
-        getValueFromEnvSources('DD_TRACE_LOG_LEVEL', true) ??
+        getValueFromEnvSources('DD_TRACE_LOG_LEVEL', true, phase) ??
         defaults?.logLevel
-    const enabled = getValueFromEnvSources('DD_TRACE_DEBUG', true) ??
+    const enabled = getValueFromEnvSources('DD_TRACE_DEBUG', true, phase) ??
       // TODO: Handle this by adding a log buffer so that configure may be called with the actual configurations.
       // eslint-disable-next-line eslint-rules/eslint-process-env
       (process.env.OTEL_LOG_LEVEL === 'debug' || defaults?.DD_TRACE_DEBUG)

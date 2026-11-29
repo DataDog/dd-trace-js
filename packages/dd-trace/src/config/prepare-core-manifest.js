@@ -4,6 +4,7 @@ const applyMajorOverrides = require('./major-overrides')
 
 const nativeTransforms = new Set(['sampleRate', 'toLowerCase', 'toUpperCase'])
 const portableCodeTypes = new Set(['boolean', 'decimal', 'int', 'string'])
+const bootstrapTypes = { DD_TRACE_DEBUG: 'boolean', DD_TRACE_LOG_LEVEL: 'string' }
 
 /**
  * @typedef {import('./helper').SupportedConfigurationsJson} SupportedConfigurationsJson
@@ -53,6 +54,8 @@ function prepareManifest (source, major) {
   const hostTransforms = new Map()
   /** @type {Record<string, CodeRule>} */
   const codeRules = Object.create(null)
+  /** @type {Record<string, PreparedDefinition[]>} */
+  const bootstrapDefinitions = Object.create(null)
   const prepared = {}
   for (const [name, entries] of Object.entries(supportedConfigurations)) {
     prepared[name] = entries.map(entry => {
@@ -93,6 +96,15 @@ function prepareManifest (source, major) {
       } else if (name === 'DD_TAGS') {
         rule.parse = { mapSyntax: 'colon_or_space_separated' }
       }
+      if (rule.type === bootstrapTypes[name] && entries.length === 1 &&
+        !rule.aliasOnly && !entry.sensitive && !hostAllowed && originalTransform === undefined) {
+        bootstrapDefinitions[name] = [{
+          implementation: entry.implementation,
+          type: rule.type,
+          default: null,
+          allowed: rule.allowed,
+        }]
+      }
       if (!useHost && !rule.aliasOnly && !entry.sensitive && entry.configurationNames &&
         portableCodeTypes.has(rule.type)) {
         codeRules[name] = {
@@ -108,6 +120,10 @@ function prepareManifest (source, major) {
     manifest: { ...source, supportedConfigurations: prepared },
     hostTransforms: [...hostTransforms.values()],
     codeRules,
+    bootstrap: {
+      manifest: JSON.stringify({ version: '2', supportedConfigurations: bootstrapDefinitions }),
+      names: Object.keys(bootstrapDefinitions),
+    },
   }
 }
 

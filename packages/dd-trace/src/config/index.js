@@ -343,7 +343,7 @@ class Config extends ConfigBase {
     // is not deactivated, the buffered logs would be discarded. That way stable
     // config warnings can also be logged directly and do not need special
     // handling.
-    this.debug = log.configure(options)
+    this.debug = log.configure(options, 'bootstrap')
 
     // Process stable config warnings, if any
     const stableConfigWarnings = this.stableConfig?.warnings
@@ -481,11 +481,10 @@ class Config extends ConfigBase {
   /**
    * @param {import('./helper').TracerEnv} envs
    * @param {'env_var' | 'local_stable_config' | 'fleet_stable_config' | 'remote_config'} source
-   * @param {string} [configId]
    */
-  #applyEnvs (envs, source, configId) {
+  #applyEnvs (envs, source) {
     for (const [name, value] of Object.entries(envs)) {
-      this.#applyEnv(name, value, source, configId)
+      this.#applyEnv(name, value, source)
     }
   }
 
