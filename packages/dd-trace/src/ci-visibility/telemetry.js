@@ -71,8 +71,8 @@ function incrementCountMetric (name, tags = {}, value = 1) {
   ciVisibilityMetrics.count(name, formatMetricTags(tags)).inc(value)
 }
 
-function distributionMetric (name, tags, measure) {
-  ciVisibilityMetrics.distribution(name, formatMetricTags(tags)).track(measure)
+function distributionMetric (name, tags, measure, count) {
+  ciVisibilityMetrics.distribution(name, formatMetricTags(tags)).track(measure, count)
 }
 
 /**
