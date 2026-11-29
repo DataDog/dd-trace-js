@@ -21,6 +21,8 @@ const DBM_PREFIX_CACHE_MAX = 256
 class DatabasePlugin extends StoragePlugin {
   static operation = 'query'
   static peerServicePrecursors = ['db.name']
+  /** @type {boolean | undefined} */
+  static poolAcquireDefault = undefined
 
   // dde / ddps / ddpv are tracer-process constants. They are baked in at `configure()` time as
   // two pre-templated fragments — `dbmEnvFragment` splices between dddbs and ddh; `dbmEndFragment`
@@ -34,9 +36,17 @@ class DatabasePlugin extends StoragePlugin {
 
   /**
    * @override
-   * @param {boolean | import('../config/config-base') & {enabled: boolean}} config
+   * @param {boolean | import('../config/config-base') & {enabled: boolean, poolAcquire?: boolean}} config
    */
   configure (config) {
+    const { poolAcquireDefault } = /** @type {typeof DatabasePlugin} */ (this.constructor)
+    if (typeof config !== 'boolean' && poolAcquireDefault !== undefined) {
+      config = {
+        ...config,
+        poolAcquire: config.poolAcquire ?? this._tracerConfig.DD_TRACE_DB_POOL_ACQUIRE_ENABLED ?? poolAcquireDefault,
+      }
+    }
+
     super.configure(config)
     this.#dbmEnvFragment = `,dde='${encode(this.tracer._env)}',`
     this.#dbmEndFragment = `,ddps='${encode(this.tracer._service)}',ddpv='${encode(String(this.tracer._version))}'`

@@ -470,6 +470,48 @@ describe('Plugin', () => {
         })
       })
 
+      for (const enabled of [true, false]) {
+        it(`uses the database pool acquisition environment default ${enabled} unless pg overrides it`, async () => {
+          const variable = 'DD_TRACE_DB_POOL_ACQUIRE_ENABLED'
+          const previous = process.env[variable]
+          process.env[variable] = String(enabled)
+          const spanFinish = dc.channel('dd-trace:span:finish')
+          let acquireCount = 0
+          const countAcquire = span => {
+            if (span.context()._name === 'pg.pool.acquire') acquireCount++
+          }
+
+          try {
+            const configuredTracer = await agent.load('pg')
+            const driver = require(`../../../versions/pg@${version}`).get()
+            const closedPool = new driver.Pool()
+            await closedPool.end()
+            spanFinish.subscribe(countAcquire)
+
+            /** @param {boolean} expected */
+            async function checkAcquire (expected) {
+              const before = acquireCount
+              await assert.rejects(closedPool.connect(), /cannot use a pool after calling end/i)
+              assert.strictEqual(acquireCount - before, expected ? 1 : 0)
+            }
+
+            await checkAcquire(enabled)
+            configuredTracer.use('pg', { poolAcquire: !enabled })
+            await checkAcquire(!enabled)
+            configuredTracer.use('pg', { poolAcquire: undefined })
+            await checkAcquire(enabled)
+          } finally {
+            spanFinish.unsubscribe(countAcquire)
+            if (previous === undefined) {
+              delete process.env[variable]
+            } else {
+              process.env[variable] = previous
+            }
+            await agent.close()
+          }
+        })
+      }
+
       describe('when using a connection pool', () => {
         let pool
 

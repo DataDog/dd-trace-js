@@ -16,6 +16,7 @@ const DatabasePlugin = require('../../dd-trace/src/plugins/database')
 class MySQLPlugin extends DatabasePlugin {
   static id = 'mysql'
   static system = 'mysql'
+  static poolAcquireDefault = true
 
   constructor () {
     super(...arguments)

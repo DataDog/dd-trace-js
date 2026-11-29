@@ -3031,6 +3031,13 @@
         "default": "true"
       }
     ],
+    "DD_TRACE_DB_POOL_ACQUIRE_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": null
+      }
+    ],
     "DD_TRACE_DEBUG": [
       {
         "implementation": "B",
