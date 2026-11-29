@@ -30,6 +30,77 @@ const COLLECTOR_LOOKUP = "globalThis[Symbol.for('dd-trace.line-coverage')]"
 
 const SLOTS_PER_WORD = 30
 
+// The digits of the numbers in a slot table. Instrumented code holds its table as text: every module
+// copy compiles the table, and a string literal compiles faster than an array literal.
+const TABLE_DIGITS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+const TABLE_DIGIT_VALUES = new Int8Array(128).fill(-1)
+for (let digit = 0; digit < TABLE_DIGITS.length; digit++) {
+  TABLE_DIGIT_VALUES[TABLE_DIGITS.charCodeAt(digit)] = digit
+}
+
+/**
+ * Writes a slot table as the text `define` takes. Each slot's line is the change from the previous
+ * slot's line, zigzag-coded, times two, plus one for an initialiser line.
+ *
+ * @param {Array<{ source: number, line: number, init: boolean }>} slots
+ * @returns {{ lines: string, sourceOfSlot: string | undefined }} the source of each slot is only
+ *   written when there is more than one source
+ */
+function encodeTable (slots) {
+  let lines = ''
+  let sourceOfSlot = ''
+  let several = false
+  let previous = 0
+  for (const { source, line, init } of slots) {
+    const change = line - previous
+    previous = line
+    lines = appendNumber(lines, (change < 0 ? -4 * change - 2 : 4 * change) + (init ? 1 : 0))
+    sourceOfSlot = appendNumber(sourceOfSlot, source)
+    if (source !== 0) several = true
+  }
+  return { lines, sourceOfSlot: several ? sourceOfSlot : undefined }
+}
+
+/**
+ * Appends a number as base-32 digits, low digits first: a digit of 32 or more has more digits after it.
+ *
+ * @param {string} text
+ * @param {number} number a non-negative integer
+ */
+function appendNumber (text, number) {
+  while (number >= 32) {
+    text += TABLE_DIGITS[32 | (number & 31)]
+    number >>>= 5
+  }
+  return text + TABLE_DIGITS[number]
+}
+
+/**
+ * @param {string} text numbers as `appendNumber` writes them
+ */
+function decodeNumbers (text) {
+  let count = 0
+  for (let i = 0; i < text.length; i++) {
+    if (TABLE_DIGIT_VALUES[text.charCodeAt(i)] < 32) count++
+  }
+  const numbers = new Int32Array(count)
+  let number = 0
+  let shift = 0
+  let index = 0
+  for (let i = 0; i < text.length; i++) {
+    const digit = TABLE_DIGIT_VALUES[text.charCodeAt(i)]
+    number |= (digit & 31) << shift
+    if (digit < 32) {
+      numbers[index++] = number
+      number = 0
+      shift = 0
+    } else {
+      shift += 5
+    }
+  }
+  return numbers
+}
+
 /**
  * Lines per file, as bitmaps keyed by the collector's file index: bit `1 << (line & 7)` of byte
  * `line >> 3`, the layout of the coverage payload.
@@ -196,8 +267,8 @@ class LineCoverageCollector {
    * @param {string} key identifies the instrumented code
    * @param {Array<string | null>} sources the file each source stands for, null for a source whose
    *   lines count nowhere
-   * @param {number[]} lines the line of each slot, negated for initialiser lines
-   * @param {number[]} [sourceOfSlot] the source of each slot, when there is more than one
+   * @param {string} lines the line of each slot, as `encodeTable` writes them
+   * @param {string} [sourceOfSlot] the source of each slot, as `encodeTable` writes them
    */
   define (key, sources, lines, sourceOfSlot) {
     let table = this.#tables.get(key)
@@ -216,21 +287,33 @@ class LineCoverageCollector {
 
   /**
    * @param {Array<string | null>} sources
-   * @param {number[]} lines
-   * @param {number[]} [sourceOfSlot]
+   * @param {string} lineText
+   * @param {string} [sourceText]
    * @returns {ModuleTable | undefined} undefined when the table is not valid: what the module records
    *   then counts nowhere
    */
-  #createTable (sources, lines, sourceOfSlot) {
+  #createTable (sources, lineText, sourceText) {
     try {
       const fileOfSource = sources.map(source => typeof source === 'string' ? this.fileIndex(source) : -1)
+      const lines = decodeNumbers(lineText)
+      const sourceOfSlot = sourceText === undefined ? undefined : decodeNumbers(sourceText)
       const files = new Int32Array(lines.length)
       const initMasks = new Int32Array(Math.ceil(lines.length / SLOTS_PER_WORD))
+      let line = 0
       for (let slot = 0; slot < lines.length; slot++) {
+        const value = lines[slot]
+        const zigzag = value >>> 1
+        line += (zigzag >>> 1) ^ -(zigzag & 1)
+        // Initialiser lines are negated.
+        if ((value & 1) === 1) {
+          lines[slot] = -line
+          initMasks[Math.floor(slot / SLOTS_PER_WORD)] |= 1 << (slot % SLOTS_PER_WORD)
+        } else {
+          lines[slot] = line
+        }
         files[slot] = fileOfSource[sourceOfSlot === undefined ? 0 : sourceOfSlot[slot]] ?? -1
-        if (lines[slot] < 0) initMasks[Math.floor(slot / SLOTS_PER_WORD)] |= 1 << (slot % SLOTS_PER_WORD)
       }
-      return { files, lines: Int32Array.from(lines), initMasks }
+      return { files, lines, initMasks }
     } catch {}
   }
 
@@ -361,7 +444,8 @@ class LineCoverageCollector {
 
   /**
    * Calls `reader` and moves the slots it reports to the module's owner. Returns the module id, or
-   * -1 when the reader already ran for `generation`.
+   * -1 when the reader already ran for `generation`. The reader writes the module id, then each word
+   * of the module in order.
    *
    * @param {Function} reader
    * @param {number} generation
@@ -372,7 +456,9 @@ class LineCoverageCollector {
     if (count === 0) return -1
     const id = scratch[0]
     this.stats.readerCalls++
-    if (count === 1) return id
+    let i = 1
+    while (i < count && scratch[i] === 0) i++
+    if (i === count) return id
     const module = this.#modules[id]
     if (module === undefined) return id
     let owner = this.#owners[id]
@@ -386,9 +472,10 @@ class LineCoverageCollector {
     }
     const initMasks = module.initMasks
     const initToOwner = this.initToOwner
-    for (let i = 1; i < count; i += 2) {
-      const word = scratch[i]
-      const bits = scratch[i + 1]
+    for (; i < count; i++) {
+      const bits = scratch[i]
+      if (bits === 0) continue
+      const word = i - 1
       const init = initToOwner ? 0 : bits & initMasks[word]
       if (init !== 0) this.#addInit(module, word, init)
       words[word] |= bits & ~init
@@ -473,4 +560,4 @@ function getCollector () {
   return collector
 }
 
-module.exports = { getCollector, LineCoverageCollector, LineSet, Owner, GLOBAL_KEY, COLLECTOR_LOOKUP }
+module.exports = { getCollector, encodeTable, LineCoverageCollector, LineSet, Owner, GLOBAL_KEY, COLLECTOR_LOOKUP }
