@@ -4795,6 +4795,26 @@ describe('Config', () => {
     assert.strictEqual(config.remoteConfig.DD_REMOTE_CONFIGURATION_ENABLED, false)
   })
 
+  describe('database pool acquisition configuration', () => {
+    it('leaves pool acquisition enablement to the driver by default', () => {
+      assert.strictEqual(getConfig().DD_TRACE_DB_POOL_ACQUIRE_ENABLED, undefined)
+    })
+
+    for (const [value, expected] of [['true', true], ['false', false], ['invalid', undefined]]) {
+      it(`reads database pool acquisition enablement from ${value}`, () => {
+        process.env.DD_TRACE_DB_POOL_ACQUIRE_ENABLED = value
+
+        assert.strictEqual(getConfig().DD_TRACE_DB_POOL_ACQUIRE_ENABLED, expected)
+      })
+    }
+
+    it('accepts global pool acquisition enablement only from the environment', () => {
+      const config = getConfig({ dbPoolAcquireEnabled: false, DD_TRACE_DB_POOL_ACQUIRE_ENABLED: false })
+
+      assert.strictEqual(config.DD_TRACE_DB_POOL_ACQUIRE_ENABLED, undefined)
+    })
+  })
+
   describe('graphql plugin config env vars', () => {
     it('parses the defaults onto the config object', () => {
       const config = getConfig()

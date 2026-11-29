@@ -8,6 +8,7 @@ class PGPlugin extends DatabasePlugin {
   static id = 'pg'
   static operation = 'query'
   static system = 'postgres'
+  static poolAcquireDefault = true
 
   constructor () {
     super(...arguments)

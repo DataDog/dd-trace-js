@@ -301,6 +301,43 @@ describe('Plugin', () => {
         })
       })
 
+      it('inherits the database pool acquisition environment default', async () => {
+        const variable = 'DD_TRACE_DB_POOL_ACQUIRE_ENABLED'
+        const previous = process.env[variable]
+        process.env[variable] = 'false'
+        const spanFinish = dc.channel('dd-trace:span:finish')
+        let acquireCount = 0
+        const countAcquire = span => {
+          if (span.context()._name === 'mysql.pool.acquire') acquireCount++
+        }
+
+        try {
+          const configuredTracer = await agent.load('mysql')
+          const driver = require(`../../../versions/mysql@${version}`).get()
+          const pool = driver.createPool({})
+          pool.end()
+          const borrow = promisify(pool.getConnection).bind(pool)
+          spanFinish.subscribe(countAcquire)
+
+          await assert.rejects(borrow(), { message: 'Pool is closed.' })
+          assert.strictEqual(acquireCount, 0)
+          configuredTracer.use('mysql', { poolAcquire: true })
+          await assert.rejects(borrow(), { message: 'Pool is closed.' })
+          assert.strictEqual(acquireCount, 1)
+          configuredTracer.use('mysql', { poolAcquire: undefined })
+          await assert.rejects(borrow(), { message: 'Pool is closed.' })
+          assert.strictEqual(acquireCount, 1)
+        } finally {
+          spanFinish.unsubscribe(countAcquire)
+          if (previous === undefined) {
+            delete process.env[variable]
+          } else {
+            process.env[variable] = previous
+          }
+          await agent.close()
+        }
+      })
+
       describe('with a connection pool', () => {
         let pool
 

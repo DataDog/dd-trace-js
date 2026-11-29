@@ -3245,6 +3245,7 @@ declare namespace tracer {
       service?: string | ((params: any) => string);
       /**
        * Record pool acquisition spans and wait time on queries that own an acquisition.
+       * Uses DD_TRACE_DB_POOL_ACQUIRE_ENABLED when omitted.
        *
        * @default true
        */
@@ -3342,6 +3343,8 @@ declare namespace tracer {
     interface pg extends DatabaseInstrumentation {
       /**
        * Record pool acquisition spans and wait time on queries that own an acquisition.
+       * Uses DD_TRACE_DB_POOL_ACQUIRE_ENABLED when omitted.
+       *
        * @default true
        */
       poolAcquire?: boolean;
