@@ -151,6 +151,8 @@ class LineSet {
   }
 }
 
+const EMPTY_BITMAP = new Uint8Array(0)
+
 /**
  * @param {Uint8Array} bitmap
  * @param {number} minLength
@@ -512,13 +514,17 @@ class LineCoverageCollector {
   takeLines (owner, target) {
     /** @type {Set<number> | undefined} */
     const filesRun = owner === this.unowned ? undefined : new Set()
+    const bitmaps = target.bitmaps
     for (const id of owner.modules) {
       const words = owner.words[id]
       const module = this.#modules[id]
       owner.words[id] = undefined
       if (words === undefined || module === undefined) continue
       const { files, lines } = module
-      let previousFile = -1
+      // Most slots of a module stand for the same file, so the file's bitmap is looked up only
+      // when the file changes.
+      let currentFile = -1
+      let bitmap = EMPTY_BITMAP
       for (let word = 0; word < words.length; word++) {
         let bits = words[word]
         const base = word * SLOTS_PER_WORD
@@ -529,11 +535,18 @@ class LineCoverageCollector {
           const file = files[slot]
           if (file === -1) continue
           // Initialiser lines are negated; they are in `words` only when `initToOwner` is set.
-          target.add(file, Math.abs(lines[slot]))
-          if (filesRun !== undefined && file !== previousFile) {
-            previousFile = file
-            filesRun.add(file)
+          const line = Math.abs(lines[slot])
+          const byte = line >> 3
+          if (file !== currentFile) {
+            currentFile = file
+            filesRun?.add(file)
+            bitmap = bitmaps.get(file) ?? EMPTY_BITMAP
           }
+          if (byte >= bitmap.length) {
+            bitmap = bitmap.length === 0 ? new Uint8Array(byte < 32 ? 32 : byte + 1) : grow(bitmap, byte + 1)
+            bitmaps.set(file, bitmap)
+          }
+          bitmap[byte] |= 1 << (line & 7)
         }
       }
     }

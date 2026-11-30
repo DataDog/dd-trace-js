@@ -6,7 +6,7 @@ const vm = require('node:vm')
 const { describe, it } = require('mocha')
 
 const { instrumentSource } = require('../../../src/ci-visibility/line-coverage')
-const { LineCoverageCollector, LineSet } = require('../../../src/ci-visibility/line-coverage/collector')
+const { encodeTable, LineCoverageCollector, LineSet } = require('../../../src/ci-visibility/line-coverage/collector')
 
 const FILENAME = '/repository/branches.js'
 
@@ -128,5 +128,70 @@ describe('line coverage of a large module', () => {
 
     assert.deepStrictEqual(runTest([0, 1, 599, 1170, 1199]), linesOf([0, 1, 599, 1170, 1199]))
     assert.deepStrictEqual(runTest([2, 1180]), linesOf([2, 1180]))
+  })
+})
+
+describe('line coverage of a module whose slots stand for several files', () => {
+  it('takes the same bitmaps as adding each line, when the file changes between slots', () => {
+    const filenames = ['/repository/a.js', '/repository/b.js']
+    // The first two slots are initialiser lines. The lines of b.js start past a new bitmap's first 32 bytes and
+    // later need a larger one.
+    const slots = [
+      { source: 0, line: 1, init: true },
+      { source: 1, line: 2, init: true },
+      { source: 0, line: 5 },
+      { source: 0, line: 9 },
+      { source: 1, line: 300 },
+      { source: 0, line: 12 },
+      { source: 1, line: 301 },
+      { source: 1, line: 700 },
+      { source: 0, line: 3 },
+    ]
+    const { lines, sourceOfSlot } = encodeTable(slots)
+    const collector = new LineCoverageCollector()
+    const id = collector.define('several-files', filenames, lines, sourceOfSlot)
+    let owner = collector.unowned
+    collector.resolveOwner = () => owner
+
+    // Stands for the module's instrumented code: it reports its word, then clears it.
+    const words = new Int32Array(1)
+    let readGeneration = 0
+    const reader = (scratch, generation) => {
+      if (generation === readGeneration) return 0
+      readGeneration = generation
+      scratch[0] = id
+      scratch[1] = words[0]
+      words[0] = 0
+      return 2
+    }
+    const run = slotIndexes => {
+      collector.touch(id, reader)
+      for (const slot of slotIndexes) words[0] |= 1 << slot
+      collector.boundary()
+    }
+
+    run([0, 1])
+    const test = collector.createOwner()
+    owner = test
+    collector.boundary()
+    run([2, 3, 4, 5, 6, 7, 8])
+    owner = collector.unowned
+    test.open = false
+
+    const [a, b] = filenames.map(filename => collector.fileIndex(filename))
+    const taken = new LineSet()
+    taken.add(a, 40)
+    collector.takeLines(test, taken)
+
+    const expected = new LineSet()
+    expected.add(a, 40)
+    for (const slot of [2, 3, 4, 5, 6, 7, 8]) expected.add(slots[slot].source === 0 ? a : b, slots[slot].line)
+    for (const file of [a, b]) expected.addBitmap(file, collector.init.bitmaps.get(file))
+
+    assert.deepStrictEqual(taken.bitmaps, expected.bitmaps)
+    assert.deepStrictEqual(toLines(taken, collector), {
+      [filenames[0]]: [1, 3, 5, 9, 12, 40],
+      [filenames[1]]: [2, 300, 301, 700],
+    })
   })
 })
