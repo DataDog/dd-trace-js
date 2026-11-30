@@ -83,7 +83,9 @@ function assertVersionedSchema (data, major) {
   // eslint-disable-next-line eslint-rules/eslint-env-aliases -- Assert the literal alias shipped to v5.
   const legacyCpuAlias = 'DD_PROFILING_EXPERIMENTAL_CPU_ENABLED'
 
-  assert.strictEqual(schema.DD_TRACE_ELECTRON_ENABLED[0].default, String(major < 7))
+  const [electron] = schema.DD_TRACE_ELECTRON_ENABLED
+  assert.strictEqual(electron.implementation, major < 7 ? 'A' : 'B')
+  assert.strictEqual(electron.default, String(major < 7))
   assert.strictEqual(schema.DD_TRACE_STARTUP_LOGS[0].default, String(major >= 6))
   assert.strictEqual(Object.hasOwn(schema, 'DD_TRACE_EXPERIMENTAL_B3_ENABLED'), major === 5)
   assert.strictEqual(Object.hasOwn(schema, legacyCpuAlias), major === 5)
