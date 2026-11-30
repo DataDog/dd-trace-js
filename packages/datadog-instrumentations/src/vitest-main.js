@@ -129,7 +129,8 @@ let lineCoverageRoot
 /** @type {{ root: string, key: string | false } | undefined} */
 let lineCoverageCacheKey
 
-const QUERY_START_RE = /[?#]/
+/** @type {WeakSet<object>} the Vite environments whose transformed modules are instrumented */
+const lineCoverageEnvironments = new WeakSet()
 
 /**
  * Part of the key Vitest files a transformed module under in its module cache, which outlives the run. While
@@ -152,14 +153,15 @@ function getLineCoverageCacheKey () {
 }
 
 /**
- * Instruments each repository module for line coverage once, as Vite transforms it for the workers, instead of
- * in every worker that runs it. It runs after the other plugins, so it sees the code the workers get, before Vite
- * rewrites its imports and exports. A module transformed before line coverage is on, or by a server without this
- * plugin, reaches the workers as it is, and they instrument it.
+ * Instruments each repository module for line coverage once, in the main process, instead of in every worker
+ * that runs it. What it instruments is the code a worker runs: the module as the environment's transformRequest
+ * returns it, after every plugin and after Vite rewrites it for the module runner, with the final source map.
+ * Lines then count as they do when a worker instruments the module, including the lines of statements that a
+ * step after the plugins adds, such as the empty statements Vite leaves after blocks. A module transformed by a
+ * server without this plugin reaches the workers as it is, and they instrument it.
  */
 const LINE_COVERAGE_VITE_PLUGIN = {
   name: 'datadog:line-coverage',
-  enforce: 'post',
   /**
    * @param {{ defineCacheKeyGenerator?: Function, experimental_defineCacheKeyGenerator?: Function }} context
    */
@@ -169,27 +171,54 @@ const LINE_COVERAGE_VITE_PLUGIN = {
     if (typeof defineCacheKeyGenerator === 'function') defineCacheKeyGenerator(getLineCoverageCacheKey)
   },
   /**
-   * @this {{ originalCode?: string, getCombinedSourcemap?: () => object }}
-   * @param {string} code
-   * @param {string} id
+   * @param {{ environments?: Record<string, object> }} server
    */
-  transform (code, id) {
-    if (lineCoverageRoot === undefined || !lineCoverageInstrumentMainCh.hasSubscribers) return
-    const queryStart = id.search(QUERY_START_RE)
-    const filename = queryStart === -1 ? id : id.slice(0, queryStart)
-    if (!path.isAbsolute(filename)) return
-    // Code no plugin changed is the file itself, and needs no map.
-    const hasMap = code !== this.originalCode && typeof this.getCombinedSourcemap === 'function'
-    const ctx = {
-      code,
-      filename,
-      repositoryRoot: lineCoverageRoot,
-      sourceMap: hasMap ? () => this.getCombinedSourcemap() : undefined,
-    }
-    lineCoverageInstrumentMainCh.publish(ctx)
-    // Probes add no line, so the map of the code before them still gives every line.
-    if (ctx.code !== code) return { code: ctx.code, map: null }
+  configureServer (server) {
+    // Vite 5 has no environments: its workers instrument what they run.
+    if (!server.environments) return
+    for (const environment of Object.values(server.environments)) wrapTransformRequest(environment)
   },
+}
+
+/**
+ * @param {{ transformRequest?: Function }} environment
+ */
+function wrapTransformRequest (environment) {
+  if (typeof environment?.transformRequest !== 'function' || lineCoverageEnvironments.has(environment)) return
+  lineCoverageEnvironments.add(environment)
+  shimmer.wrap(environment, 'transformRequest', transformRequest => async function (url) {
+    const result = await transformRequest.apply(this, arguments)
+    if (result && lineCoverageRoot !== undefined && lineCoverageInstrumentMainCh.hasSubscribers) {
+      await instrumentTransformResult(this, url, result)
+    }
+    return result
+  })
+}
+
+/**
+ * Instruments the code of a transform result in place. Vite keeps the result as the module's, and Vitest sends
+ * the workers the code it holds, so a later request for the module returns the instrumented code.
+ *
+ * @param {{ moduleGraph?: { getModuleByUrl?: (url: string) => Promise<{ file?: string } | undefined> } }} environment
+ * @param {string} url
+ * @param {{ code?: string, map?: { mappings?: string, version?: number } | null }} result
+ */
+async function instrumentTransformResult (environment, url, result) {
+  const map = result.map
+  // Vitest inlines no map when there is none, and a worker instruments no code without a map.
+  if (typeof map?.mappings !== 'string' || map.version === undefined) return
+  const module = await environment.moduleGraph?.getModuleByUrl?.(url)
+  const filename = module?.file
+  if (typeof filename !== 'string' || !path.isAbsolute(filename) || typeof result.code !== 'string') return
+  const ctx = {
+    code: result.code,
+    filename,
+    repositoryRoot: lineCoverageRoot,
+    // A worker reads lines through the map Vitest inlines, which maps a first line that has no mapping to itself.
+    sourceMap: map.mappings[0] === ';' ? { ...map, mappings: `AAAA,CAAA${map.mappings}` } : map,
+  }
+  lineCoverageInstrumentMainCh.publish(ctx)
+  result.code = ctx.code
 }
 
 /**
