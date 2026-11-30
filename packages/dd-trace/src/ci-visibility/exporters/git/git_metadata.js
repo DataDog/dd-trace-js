@@ -292,7 +292,7 @@ function sendGitMetadata (url, { isEvpProxy, evpProxyPrefix }, configRepositoryU
     return done(new Error('Git is not available'))
   }
   if (!hasGitRepository(gitRoot)) {
-    return callback(Object.assign(new Error('Selected Git commit is unavailable'), {
+    return done(Object.assign(new Error('Selected Git commit is unavailable'), {
       code: 'ERR_GIT_COMMIT_UNAVAILABLE',
     }))
   }

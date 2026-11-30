@@ -519,6 +519,7 @@ describe('git_metadata', () => {
 
   it('returns ERR_GIT_COMMIT_UNAVAILABLE immediately when gitRoot is not a git repository', (done) => {
     hasGitRepositoryStub.returns(false)
+    const onHistoryReady = sinon.spy()
 
     gitMetadata.sendGitMetadata(
       new URL('https://api.test.com'),
@@ -526,6 +527,7 @@ describe('git_metadata', () => {
       'https://github.com/DataDog/dd-trace-js.git',
       (err) => {
         assert.strictEqual(err?.code, 'ERR_GIT_COMMIT_UNAVAILABLE')
+        sinon.assert.calledOnce(onHistoryReady)
         sinon.assert.calledOnceWithExactly(hasGitRepositoryStub, '/non-git-dir')
         sinon.assert.notCalled(getRepositoryUrlStub)
         sinon.assert.notCalled(getLatestCommitsStub)
@@ -536,7 +538,8 @@ describe('git_metadata', () => {
         done()
       },
       'a'.repeat(40),
-      '/non-git-dir'
+      '/non-git-dir',
+      onHistoryReady
     )
   })
 
