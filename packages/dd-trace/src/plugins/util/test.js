@@ -723,7 +723,16 @@ function removeInvalidMetadata (metadata) {
   }, {})
 }
 
-function checkShaDiscrepancies (ciMetadata, userProvidedGitMetadata) {
+/**
+ * @param {Record<string, string | undefined>} ciMetadata
+ * @param {Record<string, string | undefined>} userProvidedGitMetadata
+ * @param {{ gitRepositoryUrl?: string, gitCommitSHA?: string }} [gitInfo]
+ */
+function checkShaDiscrepancies (
+  ciMetadata,
+  userProvidedGitMetadata,
+  gitInfo = getGitInformationDiscrepancy()
+) {
   const {
     [GIT_COMMIT_SHA]: ciCommitSHA,
     [GIT_REPOSITORY_URL]: ciRepositoryUrl,
@@ -732,7 +741,7 @@ function checkShaDiscrepancies (ciMetadata, userProvidedGitMetadata) {
     [GIT_COMMIT_SHA]: userProvidedCommitSHA,
     [GIT_REPOSITORY_URL]: userProvidedRepositoryUrl,
   } = userProvidedGitMetadata
-  const { gitRepositoryUrl, gitCommitSHA } = getGitInformationDiscrepancy()
+  const { gitRepositoryUrl, gitCommitSHA } = gitInfo
 
   const checkDiscrepancyAndSendMetrics = (
     valueExpected,
@@ -827,7 +836,7 @@ function checkShaDiscrepancies (ciMetadata, userProvidedGitMetadata) {
  * @returns {TestEnvironmentMetadata}
  */
 function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadataExtraction = false) {
-  const ciMetadata = getCIMetadata()
+  const ciMetadata = getCIMetadata({ skipFilesystemReads: shouldSkipGitMetadataExtraction })
   const userProvidedGitMetadata = getUserProviderGitMetadata()
 
   let gitMetadata = {}
@@ -835,13 +844,16 @@ function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadat
   // We don't execute git in test framework workers since the information is in the parent process
   // and git metadata does not affect the execution of the tests
   if (!shouldSkipGitMetadataExtraction) {
-    checkShaDiscrepancies(ciMetadata, userProvidedGitMetadata)
-
     gitMetadata = getGitMetadata({
       ciWorkspacePath: ciMetadata[CI_WORKSPACE_PATH],
       headCommitSha: ciMetadata[GIT_COMMIT_HEAD_SHA],
       pullRequestBaseBranchSha: userProvidedGitMetadata[GIT_PULL_REQUEST_BASE_BRANCH_SHA] ||
         ciMetadata[GIT_PULL_REQUEST_BASE_BRANCH_SHA],
+    })
+
+    checkShaDiscrepancies(ciMetadata, userProvidedGitMetadata, {
+      gitRepositoryUrl: gitMetadata[GIT_REPOSITORY_URL],
+      gitCommitSHA: gitMetadata[GIT_COMMIT_SHA],
     })
   }
 

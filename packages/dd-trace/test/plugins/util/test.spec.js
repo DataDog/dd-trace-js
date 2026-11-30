@@ -2940,6 +2940,77 @@ describe('checkShaDiscrepancies', () => {
 
     sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_SHA_MATCH, { matched: true })
   })
+
+  it('accepts pre-extracted git metadata without invoking getGitInformationDiscrepancy', () => {
+    incrementCountMetricStub.resetHistory()
+    const getGitInformationDiscrepancyStub = sinon.stub()
+    const { checkShaDiscrepancies } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        getGitInformationDiscrepancy: getGitInformationDiscrepancyStub,
+      },
+      '../../ci-visibility/telemetry': {
+        incrementCountMetric: incrementCountMetricStub,
+      },
+    })
+
+    checkShaDiscrepancies(
+      {
+        [GIT_COMMIT_SHA]: 'abcd',
+        [GIT_REPOSITORY_URL]: 'https://github.com/datadog/dd-trace-js.git',
+      },
+      {},
+      {
+        gitCommitSHA: 'efgh',
+        gitRepositoryUrl: 'https://github.com/datadog/dd-trace-js.git',
+      }
+    )
+
+    sinon.assert.notCalled(getGitInformationDiscrepancyStub)
+    sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_COMMIT_SHA_DISCREPANCY, {
+      type: 'commit_discrepancy',
+      expected_provider: 'git_client',
+      discrepant_provider: 'ci_provider',
+    })
+    sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_SHA_MATCH, { matched: false })
+  })
+
+  it('reuses getGitMetadata in getTestEnvironmentMetadata without calling getGitInformationDiscrepancy', () => {
+    incrementCountMetricStub.resetHistory()
+    const getGitInformationDiscrepancyStub = sinon.stub()
+    const getGitMetadataStub = sinon.stub().returns({
+      [GIT_COMMIT_SHA]: '1111111111111111111111111111111111111111',
+      [GIT_REPOSITORY_URL]: 'https://github.com/datadog/dd-trace-js.git',
+    })
+    const { getTestEnvironmentMetadata } = proxyquire('../../../src/plugins/util/test', {
+      './ci': {
+        getCIMetadata: sinon.stub().returns({
+          [GIT_COMMIT_SHA]: '2222222222222222222222222222222222222222',
+          [GIT_REPOSITORY_URL]: 'https://github.com/datadog/dd-trace-js.git',
+        }),
+      },
+      './user-provided-git': {
+        getUserProviderGitMetadata: sinon.stub().returns({}),
+      },
+      './git': {
+        getGitMetadata: getGitMetadataStub,
+        getGitInformationDiscrepancy: getGitInformationDiscrepancyStub,
+      },
+      '../../ci-visibility/telemetry': {
+        incrementCountMetric: incrementCountMetricStub,
+      },
+    })
+
+    getTestEnvironmentMetadata('jest', {}, false)
+
+    sinon.assert.calledOnce(getGitMetadataStub)
+    sinon.assert.notCalled(getGitInformationDiscrepancyStub)
+    sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_COMMIT_SHA_DISCREPANCY, {
+      type: 'commit_discrepancy',
+      expected_provider: 'git_client',
+      discrepant_provider: 'ci_provider',
+    })
+    sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_SHA_MATCH, { matched: false })
+  })
 })
 
 describe('getTestLineStart', () => {
