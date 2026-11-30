@@ -2592,6 +2592,7 @@ describe('git telemetry and repository gating', () => {
   it('emits unshallow error metric only when targeted recovery fallback fails', () => {
     const selected = 'a'.repeat(40)
     const { gitUtils, execStub, incrementCountMetric, distributionMetric } = createGitModule()
+    const clock = sinon.useFakeTimers({ now: 1_000_000, toFake: ['Date'] })
     const setupTargeted = () => {
       execStub.withArgs('git', ['version']).returns('git version 2.39.0')
       execStub.withArgs('git', ['symbolic-ref', '--quiet', 'HEAD']).returns('refs/heads/main')
@@ -2601,51 +2602,91 @@ describe('git telemetry and repository gating', () => {
       execStub.withArgs('git', ['cat-file', '-e', selected]).throws(new Error('missing'))
     }
 
-    setupTargeted()
-    execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
-      .onFirstCall().throws(Object.assign(new Error('outside window'), { status: 128 }))
-      .onSecondCall().returns('')
+    try {
+      setupTargeted()
+      execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
+        .onFirstCall().callsFake(() => {
+          clock.tick(1000)
+          throw Object.assign(new Error('outside window'), { status: 128 })
+        })
+        .onSecondCall().callsFake(() => {
+          clock.tick(250)
+          return ''
+        })
 
-    gitUtils.unshallowRepository(false, selected)
-    sinon.assert.neverCalledWithMatch(incrementCountMetric, TELEMETRY_GIT_COMMAND_ERRORS)
-    sinon.assert.calledWithMatch(distributionMetric, TELEMETRY_GIT_COMMAND_MS, { command: 'unshallow' })
+      gitUtils.unshallowRepository(false, selected)
+      sinon.assert.neverCalledWithMatch(incrementCountMetric, TELEMETRY_GIT_COMMAND_ERRORS)
+      sinon.assert.calledWithExactly(distributionMetric, TELEMETRY_GIT_COMMAND_MS, { command: 'unshallow' }, 1250)
 
-    execStub.reset()
-    incrementCountMetric.resetHistory()
-    distributionMetric.resetHistory()
-    setupTargeted()
-    execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
-      .onFirstCall().throws(Object.assign(new Error('outside window'), { status: 128 }))
-      .onSecondCall().throws(Object.assign(new Error('depth=1 failed'), { code: 'ETIMEDOUT', status: 124 }))
+      execStub.reset()
+      incrementCountMetric.resetHistory()
+      distributionMetric.resetHistory()
+      setupTargeted()
+      execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
+        .onFirstCall().callsFake(() => {
+          clock.tick(1000)
+          throw Object.assign(new Error('outside window'), { status: 128 })
+        })
+        .onSecondCall().callsFake(() => {
+          clock.tick(500)
+          throw Object.assign(new Error('depth=1 failed'), { code: 'ETIMEDOUT', status: 124 })
+        })
 
-    gitUtils.unshallowRepository(false, selected)
-    const errorCalls = incrementCountMetric.getCalls().filter(c => c.args[0] === TELEMETRY_GIT_COMMAND_ERRORS)
-    assert.strictEqual(errorCalls.length, 1)
-    assert.deepStrictEqual(errorCalls[0].args[1], {
-      command: 'unshallow',
-      errorType: 'ETIMEDOUT',
-      exitCode: 124,
-    })
-    sinon.assert.calledWithMatch(distributionMetric, TELEMETRY_GIT_COMMAND_MS, { command: 'unshallow' })
+      gitUtils.unshallowRepository(false, selected)
+      const errorCalls = incrementCountMetric.getCalls().filter(c => c.args[0] === TELEMETRY_GIT_COMMAND_ERRORS)
+      assert.strictEqual(errorCalls.length, 1)
+      assert.deepStrictEqual(errorCalls[0].args[1], {
+        command: 'unshallow',
+        errorType: 'ETIMEDOUT',
+        exitCode: 124,
+      })
+      sinon.assert.calledWithExactly(distributionMetric, TELEMETRY_GIT_COMMAND_MS, { command: 'unshallow' }, 1500)
 
-    execStub.reset()
-    incrementCountMetric.resetHistory()
-    distributionMetric.resetHistory()
-    setupTargeted()
-    execStub.withArgs('git', ['cat-file', '-e', selected]).returns('')
-    execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
-      .throws(Object.assign(new Error('outside window'), { code: 'ERR_GIT', status: 128 }))
+      execStub.reset()
+      incrementCountMetric.resetHistory()
+      distributionMetric.resetHistory()
+      setupTargeted()
+      execStub.withArgs('git', ['cat-file', '-e', selected]).returns('')
+      execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
+        .throws(Object.assign(new Error('outside window'), { code: 'ERR_GIT', status: 128 }))
 
-    gitUtils.unshallowRepository(false, selected)
-    const skippedFallbackErrors = incrementCountMetric.getCalls()
-      .filter(c => c.args[0] === TELEMETRY_GIT_COMMAND_ERRORS)
-    assert.strictEqual(skippedFallbackErrors.length, 1)
-    assert.deepStrictEqual(skippedFallbackErrors[0].args[1], {
-      command: 'unshallow',
-      errorType: 'ERR_GIT',
-      exitCode: 128,
-    })
-    sinon.assert.calledWithMatch(distributionMetric, TELEMETRY_GIT_COMMAND_MS, { command: 'unshallow' })
+      gitUtils.unshallowRepository(false, selected)
+      const skippedFallbackErrors = incrementCountMetric.getCalls()
+        .filter(c => c.args[0] === TELEMETRY_GIT_COMMAND_ERRORS)
+      assert.strictEqual(skippedFallbackErrors.length, 1)
+      assert.deepStrictEqual(skippedFallbackErrors[0].args[1], {
+        command: 'unshallow',
+        errorType: 'ERR_GIT',
+        exitCode: 128,
+      })
+      sinon.assert.calledWithExactly(distributionMetric, TELEMETRY_GIT_COMMAND_MS, { command: 'unshallow' }, 0)
+
+      execStub.reset()
+      incrementCountMetric.resetHistory()
+      distributionMetric.resetHistory()
+      setupTargeted()
+      execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
+        .callsFake(() => {
+          clock.tick(5000)
+          throw Object.assign(new Error('budget exhausted'), { code: 'ETIMEDOUT', status: 124 })
+        })
+
+      gitUtils.unshallowRepository(false, selected)
+      const fetchCalls = execStub.getCalls()
+        .filter(c => c.args[0] === 'git' && Array.isArray(c.args[1]) && c.args[1][0] === 'fetch')
+      assert.strictEqual(fetchCalls.length, 1)
+      const budgetExhaustedErrors = incrementCountMetric.getCalls()
+        .filter(c => c.args[0] === TELEMETRY_GIT_COMMAND_ERRORS)
+      assert.strictEqual(budgetExhaustedErrors.length, 1)
+      assert.deepStrictEqual(budgetExhaustedErrors[0].args[1], {
+        command: 'unshallow',
+        errorType: 'ETIMEDOUT',
+        exitCode: 124,
+      })
+      sinon.assert.calledWithExactly(distributionMetric, TELEMETRY_GIT_COMMAND_MS, { command: 'unshallow' }, 5000)
+    } finally {
+      clock.restore()
+    }
   })
 
   it('emits fetch_head_commit_sha error metric only when the final retry fails', () => {
