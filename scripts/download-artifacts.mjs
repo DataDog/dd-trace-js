@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
+import { parseJunitArtifactName } from './junit-artifacts.mjs'
 import { Semaphore } from './semaphore.mjs'
 
 /* eslint-disable no-console */
@@ -144,8 +145,7 @@ export async function downloadArtifacts (
     for (const artifact of artifacts) {
       if (!artifact.name.startsWith('junit-') && !artifact.name.startsWith('coverage-')) continue
 
-      const retry = artifact.name.match(RETRY_PATTERN)
-      const name = retry ? artifact.name.slice(0, -retry[0].length) : artifact.name
+      const name = parseJunitArtifactName(artifact.name)?.name ?? artifact.name.replace(RETRY_PATTERN, '')
       const existing = artifactsByName.get(name)
       if (!existing || artifact.id > existing.id) artifactsByName.set(name, artifact)
     }
