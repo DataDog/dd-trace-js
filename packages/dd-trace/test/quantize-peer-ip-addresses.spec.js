@@ -65,6 +65,14 @@ const cases = [
   ['::1%lo0', 'blocked-ip-address'],
   ['fe80::1%', 'fe80::1%'],
   ['fe80::1%eth_0,10.0.0.1', 'blocked-ip-address'],
+  // Preserve malformed address-like values.
+  ['abc[def:443', 'abc[def:443'],
+  ['abc]def:443', 'abc]def:443'],
+  ['abcd%eth0', 'abcd%eth0'],
+  ['01.2.3.4', '01.2.3.4'],
+  ['1..2.3.4', '1..2.3.4'],
+  ['1.2.3.', '1.2.3.'],
+  ['1.2.3', '1.2.3'],
 ]
 
 describe('quantizePeerIpAddresses', () => {
