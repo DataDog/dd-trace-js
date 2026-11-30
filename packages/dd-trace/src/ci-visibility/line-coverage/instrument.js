@@ -59,6 +59,8 @@ const FUNCTION_START = /(export\s+(?:default\s+)?)?(?:async\b|function\b|\(|<|[\
 const BLOCK_BODY_START = /[^{\n]*\{/y
 // The text of a source from the start of an arrow to where its expression body maps to.
 const ARROW_BODY_START = /=>[\s(]*$/
+// Code that awaits or yields has one of these keywords, which cannot be written with escapes.
+const SUSPENSION_KEYWORD = /await|yield/g
 
 /**
  * @typedef {object} InstrumentOptions
@@ -185,20 +187,32 @@ function hasMovedTopLevelCode (code, program, mapper, sourcesContent) {
 function getTopLevelFunctions (program) {
   /** @type {Array<{ node: object, member: object | undefined }>} */
   const functions = []
+  // A program gives every node of a type the same fields, apart from fields that never hold a node, such as a
+  // literal's `regex`: the fields of the first node of a type that hold no string, number or boolean are the
+  // fields to look in for all of them.
+  /** @type {Map<string, string[]>} */
+  const keysByType = new Map()
   /**
    * @param {object} node
    * @param {object | undefined} member
    * @param {object[] | undefined} skipped
    */
   const visit = (node, member, skipped) => {
-    if (FUNCTION_TYPES.has(node.type)) {
+    const type = node.type
+    if (FUNCTION_TYPES.has(type)) {
       if (!skipped?.includes(node)) functions.push({ node, member })
       return
     }
-    const isMember = node.type === 'MethodDefinition' ||
-      (node.type === 'Property' && (node.method || node.kind !== 'init'))
-    for (const key of Object.keys(node)) {
-      if (key === 'type' || key === 'start' || key === 'end' || key === 'range' || key === 'loc') continue
+    let keys = keysByType.get(type)
+    if (keys === undefined) {
+      keys = Object.keys(node).filter(key => {
+        const kind = typeof node[key]
+        return kind !== 'string' && kind !== 'number' && kind !== 'boolean'
+      })
+      keysByType.set(type, keys)
+    }
+    const isMember = type === 'MethodDefinition' || (type === 'Property' && (node.method || node.kind !== 'init'))
+    for (const key of keys) {
       const value = node[key]
       if (Array.isArray(value)) {
         for (const item of value) {
@@ -276,6 +290,8 @@ class Instrumenter {
     this.chain = null
     this.inChain = false
     this.inWith = 0
+    /** @type {number[] | undefined} the offsets of SUSPENSION_KEYWORD in the code, once a loop needs them */
+    this.suspensionKeywords = undefined
   }
 
   run () {
@@ -475,6 +491,35 @@ class Instrumenter {
   }
 
   /**
+   * Whether `node` awaits or yields, not counting nested functions. Only code that has a suspension keyword
+   * between its start and its end is walked to find out.
+   *
+   * @param {object | null | undefined} node
+   */
+  suspends (node) {
+    if (!node) return false
+    const code = this.code
+    let keywords = this.suspensionKeywords
+    if (keywords === undefined) {
+      keywords = []
+      SUSPENSION_KEYWORD.lastIndex = 0
+      for (let match = SUSPENSION_KEYWORD.exec(code); match !== null; match = SUSPENSION_KEYWORD.exec(code)) {
+        keywords.push(match.index)
+      }
+      this.suspensionKeywords = keywords
+    }
+    // The first keyword at or after the start of the node.
+    let low = 0
+    let high = keywords.length
+    while (low < high) {
+      const middle = (low + high) >> 1
+      if (keywords[middle] < node.start) low = middle + 1
+      else high = middle
+    }
+    return low < keywords.length && keywords[low] < node.end && containsSuspension(node)
+  }
+
+  /**
    * @param {() => void} walk
    * @param {boolean} [isJob] whether the activation starts a job of its own
    */
@@ -651,7 +696,7 @@ class Instrumenter {
       }
       case 'WhileStatement': {
         this.position(node, opener)
-        if (containsSuspension(node)) this.suspend()
+        if (this.suspends(node)) this.suspend()
         this.expression(node.test, true, null)
         const snapshot = this.branch()
         this.slotStatement(node.body)
@@ -660,7 +705,7 @@ class Instrumenter {
       }
       case 'DoWhileStatement': {
         this.position(node, opener)
-        if (containsSuspension(node)) this.suspend()
+        if (this.suspends(node)) this.suspend()
         const snapshot = this.snapshot()
         this.slotStatement(node.body)
         this.unsafe()
@@ -677,7 +722,7 @@ class Instrumenter {
             this.expression(node.init, true, opener)
           }
         }
-        if (containsSuspension(node.test) || containsSuspension(node.update) || containsSuspension(node.body)) {
+        if (this.suspends(node.test) || this.suspends(node.update) || this.suspends(node.body)) {
           this.suspend()
         }
         if (node.test) this.expression(node.test, true, null)
@@ -695,7 +740,7 @@ class Instrumenter {
         this.position(node, opener)
         this.expression(node.right, true, opener)
         this.unsafe()
-        if (node.await || containsSuspension(node.left) || containsSuspension(node.body)) this.suspend()
+        if (node.await || this.suspends(node.left) || this.suspends(node.body)) this.suspend()
         const snapshot = this.branch()
         const left = node.left
         if (left.type === 'VariableDeclaration') {
@@ -1316,12 +1361,21 @@ class Instrumenter {
     let text = ''
     if (point.touch === TOUCH_IF_CLEAR) text = `${p}t||${p}r()`
     else if (point.touch === TOUCH_ALWAYS) text = `${p}r()`
-    const masks = new Map()
+    // Each word once, in the order of its first slot, with the bits of all its slots.
+    const words = []
+    const masks = []
     for (const slot of point.slots) {
       const word = Math.floor(slot / SLOTS_PER_WORD)
-      masks.set(word, (masks.get(word) ?? 0) | (1 << (slot % SLOTS_PER_WORD)))
+      const bit = 1 << (slot % SLOTS_PER_WORD)
+      const index = words.indexOf(word)
+      if (index === -1) {
+        words.push(word)
+        masks.push(bit)
+      } else {
+        masks[index] |= bit
+      }
     }
-    for (const [word, mask] of masks) text += `${text ? ',' : ''}${p}${word}|=${mask}`
+    for (let i = 0; i < words.length; i++) text += `${text ? ',' : ''}${p}${words[i]}|=${masks[i]}`
     return text
   }
 
