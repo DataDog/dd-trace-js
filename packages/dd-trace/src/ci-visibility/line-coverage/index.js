@@ -77,6 +77,8 @@ const CHILD_ROOT = '_DD_LINE_COVERAGE_ROOT'
 
 let enabled = false
 let rootPrefix = ''
+/** @type {Map<string, boolean>} shouldInstrument's answer for each filename, for the current root */
+const shouldInstrumentByFilename = new Map()
 const stats = { files: 0, instrumentNs: 0n, failures: 0, bytesIn: 0, bytesOut: 0, cacheHits: 0, cacheWrites: 0 }
 
 let unownedLines = new LineSet()
@@ -672,9 +674,23 @@ function writeDump () {
  * Whether `filename` is a file of the repository: under the root, outside `node_modules` and
  * outside directories whose name starts with a dot.
  *
+ * Jest asks for every module that each test file loads, so the answer is kept per filename.
+ *
  * @param {string} filename an absolute path
  */
 function shouldInstrument (filename) {
+  let result = shouldInstrumentByFilename.get(filename)
+  if (result === undefined) {
+    result = isRepositoryPath(filename)
+    shouldInstrumentByFilename.set(filename, result)
+  }
+  return result
+}
+
+/**
+ * @param {string} filename an absolute path
+ */
+function isRepositoryPath (filename) {
   if (!filename.startsWith(rootPrefix)) return false
   const parts = filename.slice(rootPrefix.length).split(sep)
   for (let i = 0; i < parts.length; i++) {
@@ -1176,6 +1192,7 @@ function setRoot (root) {
     realRoot = realpathSync(root)
   } catch {}
   rootPrefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep
+  shouldInstrumentByFilename.clear()
   defaultCacheDirectory = undefined
   try {
     const modules = `${rootPrefix}node_modules`
