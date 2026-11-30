@@ -23,6 +23,8 @@ const id = require('../id')
 const { OS_VERSION, OS_PLATFORM, OS_ARCHITECTURE, RUNTIME_NAME, RUNTIME_VERSION } = require('./util/env')
 const {
   CI_PROVIDER_NAME,
+  CI_JOB_ID,
+  CI_JOB_URL,
   GIT_REPOSITORY_URL,
   GIT_CHECKOUT_ROOT,
   GIT_CHECKOUT_IS_CUSTOM,
@@ -696,7 +698,13 @@ module.exports = class CiPlugin extends Plugin {
         for (const key of Object.keys(this.testEnvironmentMetadata)) {
           // CAREFUL: this bypasses the metadata/metrics distinction
           // Be careful not to pass numbers in `meta`
-          if (key.startsWith('git.') || key === CI_WORKSPACE_PATH || key === CI_GIT_MERGE_COMMIT_SHA) {
+          if (
+            key.startsWith('git.') ||
+            key === CI_WORKSPACE_PATH ||
+            key === CI_GIT_MERGE_COMMIT_SHA ||
+            key === CI_JOB_ID ||
+            key === CI_JOB_URL
+          ) {
             span.meta[key] = this.testEnvironmentMetadata[key]
           }
         }

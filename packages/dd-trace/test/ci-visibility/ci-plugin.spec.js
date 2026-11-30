@@ -475,12 +475,14 @@ describe('CiPlugin', () => {
     assert.strictEqual(span.meta['git.custom'], 'retained')
   })
 
-  it('propagates checkout and provider merge context to every worker test level', () => {
+  it('propagates checkout, provider merge, and CI job context to every worker test level', () => {
     const expected = {
       'git.checkout.root': '/workspace/tools',
       'git.checkout.is_custom': 'true',
       'ci.workspace_path': '/workspace',
       'ci.git.merge_commit_sha': 'a'.repeat(40),
+      'ci.job.id': '9876543210',
+      'ci.job.url': 'https://github.com/org/repo/actions/runs/42/job/9876543210',
     }
     getTestEnvironmentMetadata.returns({ ...getTestEnvironmentMetadataPayload(), ...expected })
     const plugin = createPlugin('jest_worker')
