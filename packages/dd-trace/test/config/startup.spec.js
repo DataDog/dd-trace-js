@@ -24,6 +24,31 @@ function startup (readFileSync, maybeLoad = () => undefined) {
 }
 
 describe('resolve startup configuration', () => {
+  for (const [name, value] of [
+    ['DD_TRACE_ENABLED', 'false'],
+    ['OTEL_SDK_DISABLED', 'true'],
+    ['OTEL_TRACES_EXPORTER', ' NONE, ,none '],
+  ]) {
+    it(`selects the no-op tracer for ${name} without loading full defaults`, () => {
+      const loadTable = sinon.spy(() => {
+        throw new Error('tracer selection loaded the full configuration table')
+      })
+      const defaults = Object.defineProperty({}, 'configurationsTable', { get: loadTable })
+      const restoreEnv = sinon.stub(process, 'env').value({ [name]: value })
+      try {
+        const helper = proxyquire('../../src/config/helper', {
+          './defaults': defaults,
+          '../serverless': { IS_SERVERLESS: true },
+        })
+        const Tracer = proxyquire('../../src/index', { './config/helper': helper })
+        assert.strictEqual(Tracer.name, 'NoopProxy')
+        sinon.assert.notCalled(loadTable)
+      } finally {
+        restoreEnv.restore()
+      }
+    })
+  }
+
   it('resolves explicit logger bootstrap values in read order', () => {
     const source = JSON.parse(readFileSync(require.resolve('../../src/config/supported-configurations.json'), 'utf8'))
     const { bootstrap } = prepareManifest(source, DD_MAJOR)
@@ -92,8 +117,13 @@ describe('resolve startup configuration', () => {
   })
 
   it('uses the tracer fallback when the platform has no native addon', () => {
-    const { resolveStartup } = startup(() => artifact)
-    assert.strictEqual(resolveStartup(layers, 7, undefined, { debug: sinon.spy() }), undefined)
+    const maybeLoad = sinon.spy(() => undefined)
+    const { hasStartupResolver, resolveStartup } = startup(() => artifact, maybeLoad)
+    const log = { debug: sinon.spy() }
+    assert.strictEqual(resolveStartup(layers, 7, undefined, log), undefined)
+    assert.strictEqual(hasStartupResolver(7, log), false)
+    assert.strictEqual(resolveStartup(layers, 7, undefined, log), undefined)
+    sinon.assert.calledOnceWithExactly(maybeLoad, 'config_core')
   })
 
   it('sends successive inputs to one retained schema', () => {
@@ -146,6 +176,31 @@ describe('resolve startup configuration', () => {
     const debug = sinon.spy()
     assert.strictEqual(resolveStartup(layers, 7, undefined, { debug }), undefined)
     sinon.assert.calledOnceWithExactly(debug, 'Cannot use the native configuration resolver: %s', 'cannot load addon')
+  })
+
+  it('uses the tracer fallback after construction fails and retries the cached factory', () => {
+    const construct = sinon.stub()
+    construct.onFirstCall().throws(new Error('constructor failed'))
+    const request = sinon.stub().returns(Buffer.from(JSON.stringify({
+      status: 'complete', settings: [], sources: [], diagnostics: [],
+    })))
+    const maybeLoad = sinon.spy(() => ({
+      JsConfigResolver: class {
+        request = request
+
+        constructor () {
+          construct()
+        }
+      },
+    }))
+    const { createStartupSession } = startup(() => artifact, maybeLoad)
+    const debug = sinon.spy()
+    assert.strictEqual(createStartupSession(7, { debug }), undefined)
+    assert.strictEqual(typeof createStartupSession(7, { debug }), 'function')
+    sinon.assert.calledOnceWithExactly(debug, 'Cannot use the native configuration resolver: %s', 'constructor failed')
+    sinon.assert.calledTwice(construct)
+    sinon.assert.calledOnceWithExactly(maybeLoad, 'config_core')
+    sinon.assert.calledOnce(request)
   })
 
   it('leaves programmatic options to the tracer when a host transform is required', () => {

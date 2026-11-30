@@ -51,7 +51,7 @@ const {
 } = require('./defaults')
 const { normalizeService } = require('./normalize-service')
 const { programmaticTypeCoercions, transformers } = require('./parsers')
-const { createStartupSession, decodeValue, getCoreArtifacts, resolveStartup } = require('./startup')
+const { createStartupSession, decodeValue, getCoreArtifacts, hasStartupResolver, resolveStartup } = require('./startup')
 
 const rfdc = createRfdc({
   proto: false,
@@ -306,6 +306,58 @@ function resolvePortableOptions (entries, root) {
     if (result) result.problem = problem
   }
   return results
+}
+
+/**
+ * @param {import('./config-types').ConfigurationOption} entry
+ * @param {string} name
+ * @param {unknown} value
+ * @param {import('./startup').CoreOrigin} origin
+ */
+function transformProgrammaticOption (entry, name, value, origin) {
+  const coerced = programmaticTypeCoercions[entry.type](value)
+  if (coerced === undefined && value !== undefined) {
+    warnInvalidValue(value, name, origin, `Invalid ${entry.type} input`)
+  }
+  return coerced !== undefined && entry.transformer ? entry.transformer(coerced, name, origin) : coerced
+}
+
+/**
+ * @param {import('./config-types').ConfigurationOption} entry
+ * @param {string} name
+ * @param {unknown} value
+ */
+function resolveHostOption (entry, name, value) {
+  if (value === undefined) {
+    return
+  }
+  if (!hasStartupResolver(DD_MAJOR, log)) {
+    return transformProgrammaticOption(entry, name, value, 'code')
+  }
+
+  let completed = false
+  /** @type {unknown} */
+  let result
+  /** @type {import('./startup').HostTransformer} */
+  const transform = (_canonicalName, input, origin) => {
+    result = transformProgrammaticOption(entry, name, input, origin)
+    completed = true
+    return result
+  }
+
+  const snapshot = resolveStartup([{ origin: 'code', entries: [{ name, value: { kind: 'host', value: 0 } }] }],
+    DD_MAJOR, transform, log, {
+      [entry.canonicalName ?? name]: [{
+        type: 'host',
+        configurationNames: [name],
+        internalPropertyName: entry.property,
+        transform: 'node.programmatic',
+      }],
+    }, [value])
+  if (!completed) {
+    return transformProgrammaticOption(entry, name, value, 'code')
+  }
+  return snapshot ? decodeValue(snapshot.settings[0]?.resolved?.value, snapshot.hostValues) : result
 }
 
 module.exports = getConfig
@@ -568,13 +620,7 @@ class Config extends ConfigBase {
         }
         transformed = decodeValue(resolved.value)
       } else {
-        const coerced = programmaticTypeCoercions[entry.type](value)
-        if (coerced === undefined && value !== undefined) {
-          warnInvalidValue(value, fullName, 'code', `Invalid ${entry.type} input`)
-        }
-        transformed = coerced !== undefined && entry.transformer
-          ? entry.transformer(coerced, fullName, 'code')
-          : coerced
+        transformed = resolveHostOption(entry, fullName, value)
       }
       setAndTrack(this, entry.property ?? name, transformed, value, 'code')
     }

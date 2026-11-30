@@ -3215,6 +3215,9 @@ describe('Config', () => {
   })
 
   it('should transform safe programmatic option types', () => {
+    const baggageTagKeys = ['valid', 1, true]
+    const iterate = sinon.spy(Array.prototype[Symbol.iterator])
+    Object.defineProperty(baggageTagKeys, Symbol.iterator, { value: iterate })
     const config = getConfig({
       startupLogs: 'False',
       flushInterval: '1234.9',
@@ -3223,7 +3226,7 @@ describe('Config', () => {
       },
       profiling: true,
       service: 1234,
-      baggageTagKeys: ['valid', 1, true],
+      baggageTagKeys,
     })
 
     assert.strictEqual(config.startupLogs, false)
@@ -3231,7 +3234,9 @@ describe('Config', () => {
     assert.strictEqual(config.remoteConfig.pollInterval, 2.5)
     assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'true')
     assert.strictEqual(config.service, '1234')
+    assert.strictEqual(config.baggageTagKeys, baggageTagKeys)
     assert.deepStrictEqual(config.baggageTagKeys, ['valid', 1, true])
+    sinon.assert.calledOnce(iterate)
   })
 
   it('should accept infinite numeric programmatic option values', () => {
@@ -3245,6 +3250,48 @@ describe('Config', () => {
     assert.strictEqual(config.flushInterval, Infinity)
     assert.strictEqual(config.remoteConfig.pollInterval, -Infinity)
   })
+
+  for (const failResume of [false, true]) {
+    it(`should apply a native programmatic host option once when resume ${failResume ? 'fails' : 'succeeds'}`, () => {
+      const baggageTagKeys = ['propagated']
+      const iterate = sinon.spy(Array.prototype[Symbol.iterator])
+      Object.defineProperty(baggageTagKeys, Symbol.iterator, { value: iterate })
+      const request = sinon.stub()
+      request.onFirstCall().returns(Buffer.from(JSON.stringify({
+        status: 'pending',
+        requests: [{ slot: 0, key: 'DD_TRACE_BAGGAGE_TAG_KEYS', origin: 'code', value: { kind: 'host', value: 0 } }],
+      })))
+      request.onSecondCall().returns(Buffer.from(JSON.stringify(failResume
+        ? { status: 'error', message: 'resume failed' }
+        : {
+            status: 'complete',
+            settings: [{ resolved: { value: { kind: 'host', value: 1 } } }],
+            sources: [],
+            diagnostics: [],
+          })))
+      const maybeLoad = sinon.stub().returns({ JsConfigResolver: class { request = request } })
+      const loadStartup = proxyquire.noPreserveCache()
+      const startup = loadStartup('../../src/config/startup', {
+        'node:fs': { readFileSync: () => JSON.stringify({ major: DD_MAJOR, bindings: [] }) },
+        '@datadog/libdatadog-extras': { maybeLoad },
+      })
+
+      const config = getConfig({ baggageTagKeys }, { startup })
+
+      assert.strictEqual(config.baggageTagKeys, baggageTagKeys)
+      sinon.assert.calledOnce(iterate)
+      sinon.assert.calledOnceWithExactly(maybeLoad, 'config_core')
+      sinon.assert.calledTwice(request)
+      const [initial, resume] = request.args.map(([buffer]) => JSON.parse(buffer.toString()))
+      assert.strictEqual(initial.operation, 'resolve_once')
+      assert.deepStrictEqual(initial.inputs.layers, [{
+        origin: 'code',
+        entries: [{ name: 'baggageTagKeys', value: { kind: 'host', value: 0 } }],
+      }])
+      assert.strictEqual(resume.operation, 'resume')
+      assert.deepStrictEqual(resume.outcomes, [{ status: 'accept', value: { kind: 'host', value: 1 } }])
+    })
+  }
 
   it('should preserve negative zero in numeric programmatic options', () => {
     const config = getConfig({

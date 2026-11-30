@@ -44,12 +44,17 @@ const manifestPath = join(__dirname, 'supported-configurations.prepared.json')
  *   defaults?: Record<string, WireValue | null>,
  * }} CoreManifestMetadata
  * @typedef {{ config?: CoreManifestMetadata, failure?: Error }} CoreArtifacts
+ * @typedef {{
+ *   type: 'host', configurationNames: string[], internalPropertyName?: string, transform: 'node.programmatic',
+ * }} ProgrammaticHostDefinition
  */
 
 /** @type {CoreArtifacts | undefined} */
 let artifacts
 /** @type {NativeResolver | null | undefined} */
 let bootstrapResolver
+/** @type {(new () => NativeResolver) | null | undefined} */
+let ConfigResolver
 
 /** @type {StartupLogger} */
 const bootstrapLog = {
@@ -129,18 +134,43 @@ function startupConfig (major, log) {
 
 /**
  * @param {StartupLogger} log
- * @returns {NativeResolver | undefined}
  */
-function openResolver (log) {
+function getResolverFactory (log) {
+  if (ConfigResolver !== undefined) {
+    return ConfigResolver
+  }
+  // Discovery probes the installed prebuild directories, including when the capability is absent.
+  ConfigResolver = null
   try {
     const extras = require('@datadog/libdatadog-extras')
-    const binding = extras.maybeLoad('config_core')
-    if (binding !== undefined) {
-      return new binding.JsConfigResolver()
-    }
+    ConfigResolver = extras.maybeLoad('config_core')?.JsConfigResolver ?? null
   } catch (error) {
     log.debug('Cannot use the native configuration resolver: %s', error.message)
   }
+  return ConfigResolver
+}
+
+/**
+ * @param {StartupLogger} log
+ * @returns {NativeResolver | undefined}
+ */
+function openResolver (log) {
+  const Resolver = getResolverFactory(log)
+  if (Resolver !== null) {
+    try {
+      return new Resolver()
+    } catch (error) {
+      log.debug('Cannot use the native configuration resolver: %s', error.message)
+    }
+  }
+}
+
+/**
+ * @param {number} major
+ * @param {StartupLogger} log
+ */
+function hasStartupResolver (major, log) {
+  return startupConfig(major, log) !== undefined && getResolverFactory(log) !== null
 }
 
 /**
@@ -148,9 +178,10 @@ function openResolver (log) {
  * @param {object} input
  * @param {HostTransformer | undefined} transform
  * @param {StartupLogger} log
+ * @param {unknown[]} [hostValues]
  * @returns {StartupSnapshot | undefined}
  */
-function resolveRequest (resolver, input, transform, log) {
+function resolveRequest (resolver, input, transform, log, hostValues) {
   let reply
   try {
     reply = request(resolver, input)
@@ -159,8 +190,7 @@ function resolveRequest (resolver, input, transform, log) {
     return
   }
 
-  /** @type {unknown[]} */
-  const hostValues = []
+  hostValues ??= []
   if (reply.status === 'pending') {
     if (transform === undefined) {
       return
@@ -222,9 +252,11 @@ function resolveBootstrapValue (bootstrap, name, value, origin) {
  * @param {number} major
  * @param {HostTransformer | undefined} transform
  * @param {StartupLogger} log
- * @param {Record<string, import('./prepare-core-manifest').PreparedDefinition[]>} [codeRules]
+ * @param {Record<string, Array<import('./prepare-core-manifest').PreparedDefinition | ProgrammaticHostDefinition>>}
+ *   [codeRules]
+ * @param {unknown[]} [hostValues]
  */
-function resolveStartup (layers, major, transform, log, codeRules) {
+function resolveStartup (layers, major, transform, log, codeRules, hostValues) {
   const config = startupConfig(major, log)
   if (!config || layers.every(({ entries }) => entries.length === 0)) {
     return
@@ -238,9 +270,11 @@ function resolveStartup (layers, major, transform, log, codeRules) {
         ? { kind: 'path', value: manifestPath }
         : { kind: 'json', value: JSON.stringify({ version: '2', supportedConfigurations: codeRules }) },
       policy: { numbers: 'ecma_script', coerce_code: codeRules !== undefined },
-      host_transforms: codeRules === undefined ? config.bindings : undefined,
+      host_transforms: codeRules === undefined
+        ? config.bindings
+        : hostValues && [{ name: 'node.programmatic', input: 'host', output: 'host', slot: 0 }],
       inputs: { layers, skip_defaults: true, report_sources: true },
-    }, transform, log)
+    }, transform, log, hostValues)
   }
 }
 
@@ -275,4 +309,12 @@ function createStartupSession (major, log) {
   }
 }
 
-module.exports = { createStartupSession, decodeValue, getCoreArtifacts, request, resolveBootstrapValue, resolveStartup }
+module.exports = {
+  createStartupSession,
+  decodeValue,
+  getCoreArtifacts,
+  hasStartupResolver,
+  request,
+  resolveBootstrapValue,
+  resolveStartup,
+}
