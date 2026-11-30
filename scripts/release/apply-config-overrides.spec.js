@@ -106,11 +106,18 @@ describe('release config schema', function () {
   for (const major of [5, 6, 7]) {
     it('packs the v' + major + ' schema and declarations', () => {
       withFixture(major, directory => {
+        const snapshotPath = path.join(directory, 'release-config.json')
+        execFileSync(process.execPath, [
+          'scripts/release/apply-config-overrides.js', '--output', snapshotPath,
+        ], { cwd: directory })
+        assert.strictEqual(readFileSync(path.join(directory, schemaPath), 'utf8'), source)
+
         const [pack] = JSON.parse(runNpm(directory, ['pack', '--json']))
         const { filename } = pack
         const tarball = path.join(directory, filename)
         const config = execFileSync('tar', ['-xOzf', tarball, 'package/' + schemaPath], { encoding: 'utf8' })
         const types = execFileSync('tar', ['-xOzf', tarball, 'package/index.d.ts'], { encoding: 'utf8' })
+        assert.strictEqual(readFileSync(snapshotPath, 'utf8'), config)
 
         const schemas = pack.files.filter(file => file.path.endsWith('/supported-configurations.json'))
         assert.deepStrictEqual(schemas.map(file => file.path), [schemaPath])

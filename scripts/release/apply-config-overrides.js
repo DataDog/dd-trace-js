@@ -52,20 +52,22 @@ function applyConfigOverrides (supportedConfigurations, major) {
 // npm runs prepare alone when it packs a Git dependency.
 if (require.main === module && (process.argv[2] !== '--prepare' || process.env.npm_package_resolved)) {
   const { DD_MAJOR } = require('../../version')
-  if (getConfigOverrides(DD_MAJOR) !== undefined) {
+  const outputPath = process.argv[2] === '--output' ? path.resolve(process.argv[3]) : undefined
+
+  if (outputPath !== undefined || getConfigOverrides(DD_MAJOR) !== undefined) {
     const filename = path.join(__dirname, '../../packages/dd-trace/src/config/supported-configurations.json')
     const source = readFileSync(filename, 'utf8')
     const schema = JSON.parse(source)
     applyConfigOverrides(schema.supportedConfigurations, DD_MAJOR)
     const output = JSON.stringify(schema, null, 2) + '\n'
 
-    if (output !== source) {
+    if (outputPath !== undefined || output !== source) {
       // The package file list excludes release scripts and their temporary files.
       const temporaryDirectory = mkdtempSync(path.join(__dirname, '.config-schema-'))
       try {
         const temporaryFile = path.join(temporaryDirectory, 'supported-configurations.json')
         writeFileSync(temporaryFile, output)
-        renameSync(temporaryFile, filename)
+        renameSync(temporaryFile, outputPath ?? filename)
       } finally {
         rmSync(temporaryDirectory, { recursive: true, force: true })
       }

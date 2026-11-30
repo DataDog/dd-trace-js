@@ -331,6 +331,20 @@ describe('release proposal', () => {
     assert.strictEqual(createReleaseChangelog.firstCall.args[1], hydrateReleaseEntries.secondCall.returnValue)
   })
 
+  it('commits the registry snapshot for the new release version', () => {
+    const { fail, run } = loadProposalForPullRequest()
+
+    assert.strictEqual(fail.called, false, fail.firstCall?.args[0]?.stack)
+    const registryPath = '.gitlab/release-supported-configurations.json'
+    const versionPaths = `package.json ${registryPath}`
+    sinon.assert.callOrder(
+      run.withArgs('npm version --allow-same-version --git-tag-version=false 5.127.0'),
+      run.withArgs(`node scripts/release/apply-config-overrides.js --output ${registryPath}`),
+      run.withArgs(`git add -- ${registryPath}`),
+      run.withArgs(`git diff --quiet HEAD -- ${versionPaths} || git commit -uno -m v5.127.0 -- ${versionPaths}`)
+    )
+  })
+
   it('labels new release proposal pull requests', () => {
     const { fail, run } = loadProposalForPullRequest()
 
@@ -369,6 +383,7 @@ function loadProposalForPullRequest (pullRequestExists = false) {
   loadProposal('./proposal', {
     fs: {
       appendFileSync: sinon.stub(),
+      existsSync: sinon.stub().returns(true),
       mkdirSync: sinon.stub(),
       writeFileSync: sinon.stub(),
     },
