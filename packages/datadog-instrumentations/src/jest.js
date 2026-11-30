@@ -384,6 +384,47 @@ function getLineCoverage () {
 }
 
 /**
+ * What the main process instruments for the test workers once the first test file goes to a worker: code that they
+ * would each instrument for line coverage after loading the instrumenter cold (see instrument-requests.js).
+ *
+ * @type {{ root: string, cacheDirectories: string[] } | undefined}
+ */
+let lineCoverageRequests
+
+/**
+ * Plans to instrument code for the test workers when line coverage is collected, the workers are child processes,
+ * and Jest caches transformed code, where the workers cache instrumented code.
+ *
+ * @param {{ runInBand?: boolean, workerThreads?: boolean, maxWorkers?: number }} globalConfig
+ * @param {Array<{ cache?: boolean, cacheDirectory?: string }>} configs
+ */
+function planLineCoverageRequests (globalConfig, configs) {
+  lineCoverageRequests = undefined
+  if (!shouldCollectLineCoverage() || globalConfig.runInBand || globalConfig.workerThreads ||
+      !(globalConfig.maxWorkers > 1)) {
+    return
+  }
+  const cacheDirectories = new Set()
+  for (const config of configs) {
+    if (config.cache !== false && typeof config.cacheDirectory === 'string') cacheDirectories.add(config.cacheDirectory)
+  }
+  if (cacheDirectories.size > 0) {
+    lineCoverageRequests = { root: repositoryRoot || process.cwd(), cacheDirectories: [...cacheDirectories] }
+  }
+}
+
+function serveLineCoverageRequests () {
+  const { root, cacheDirectories } = lineCoverageRequests
+  lineCoverageRequests = undefined
+  try {
+    require('../../dd-trace/src/ci-visibility/line-coverage/instrument-requests')
+      .serveInstrumentRequests(root, cacheDirectories)
+  } catch (error) {
+    log.debug('Line coverage could not instrument code for the test workers: %s', error.message)
+  }
+}
+
+/**
  * Source maps by path, null for a path with no file: Jest names its cache files after a hash of
  * their content.
  *
@@ -4103,6 +4144,7 @@ function configureTestEnvironment (readConfigsResult) {
   readConfigsResult.configs = configs
   testSessionConfigurationCh.publish(readConfigsResult.configs.map(config => config.testEnvironmentOptions))
   repositoryRoot = getJestRepositoryRoot(readConfigsResult)
+  planLineCoverageRequests(readConfigsResult.globalConfig, configs)
 
   if (readConfigsResult.globalConfig.forceExit) {
     log.warn("Jest's '--forceExit' flag has been passed. This may cause loss of data.")
@@ -4829,6 +4871,8 @@ function onMessageWrapper (onMessage) {
 
 function sendWrapper (send) {
   return function (request) {
+    // The workers start while the first test file is sent, and ask for code once it runs.
+    if (lineCoverageRequests !== undefined) serveLineCoverageRequests()
     if (!isKnownTestsEnabled && !isTestManagementTestsEnabled && !isImpactedTestsEnabled) {
       return send.apply(this, arguments)
     }

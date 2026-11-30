@@ -1,8 +1,9 @@
 'use strict'
 
 // Instruments code for line coverage in worker threads, for a process that instruments the modules of a run for
-// the processes that run them, like Vitest's main process. There, instrumenting one module after another holds up
-// every test worker that waits for a module.
+// the processes that run them, like Vitest's main process, or a Jest main process for the code its test workers ask
+// for (see instrument-requests.js). There, instrumenting one module after another holds up every test worker that
+// waits for a module.
 //
 // A module goes to a thread only when its instrumented code is the same whichever thread instruments it: with a
 // cache directory, the key of a module is a hash of everything its instrumented code depends on, and each thread
@@ -16,7 +17,12 @@ const { Worker } = require('node:worker_threads')
 const { getEnvironmentVariable, getEnvironmentVariables } = require('../../config/helper')
 const log = require('../../log')
 const { availableParallelism } = require('../../profiling/libuv-size')
-const { getInstrumentedCodeKey, getRootPrefix, instrumentSource } = require('./instrument-source')
+const {
+  getInstrumentedCodeKey,
+  getRootPrefix,
+  instrumentSource,
+  releaseRequestedCode,
+} = require('./instrument-source')
 
 // Each thread costs tens of milliseconds of CPU time to start, and a run instruments a few hundred modules at most:
 // a third or fourth thread adds CPU time without shortening the run.
@@ -25,7 +31,12 @@ const MAX_THREADS = 2
 /**
  * @typedef {{ worker: Worker, pending: number }} Thread
  * @typedef {{ isModule?: boolean, sourceMap?: object, cacheDirectory?: string }} ThreadOptions
- * @typedef {{ code: string, filename: string, options: ThreadOptions, resolve: (code: string) => void }} Request
+ * @typedef {{ id?: number, code?: string, written?: boolean, debug?: [string, ...unknown[]] }} ThreadMessage
+ * @typedef {{
+ *   resolve: (value: unknown) => void,
+ *   answer: (message: ThreadMessage) => unknown,
+ *   answerHere: () => unknown
+ * }} Request what a thread was asked: how to read its answer, and how this thread answers when no thread does
  */
 
 /** @type {Thread[] | undefined} undefined before the threads start, empty when no thread instruments code */
@@ -88,30 +99,69 @@ function startInstrumentThreads (cacheDirectory) {
 function instrumentSourceInThreads (code, filename, options) {
   startInstrumentThreads(options.cacheDirectory)
   if (threads.length === 0 || options.cacheDirectory === undefined) return instrumentSource(code, filename, options)
+  const { isModule, sourceMap, cacheDirectory } = options
+  const message = { code, filename, root: getRootPrefix(), isModule, sourceMap, cacheDirectory }
+  return askThread(message, {
+    answer: reply => reply.code ?? code,
+    answerHere: () => instrumentSource(code, filename, options),
+  })
+}
+
+/**
+ * Has a thread instrument the code that a child process asked for in the cache entry `key` (see
+ * instrumentRequestedCode), when threads instrument code.
+ *
+ * @param {string} cacheDirectory
+ * @param {string} key
+ * @returns {Promise<boolean> | undefined} whether the entry was written; undefined when no thread instruments code,
+ *   and the entry is released for the child
+ */
+function instrumentRequestInThreads (cacheDirectory, key) {
+  if (threads === undefined || threads.length === 0) {
+    releaseRequestedCode(cacheDirectory, key)
+    return
+  }
+  return askThread({ cacheDirectory, requestedKey: key }, {
+    answer: reply => reply.written === true,
+    answerHere: () => {
+      releaseRequestedCode(cacheDirectory, key)
+      return false
+    },
+  })
+}
+
+/**
+ * Sends `message` to the thread with the fewest requests pending.
+ *
+ * @template T
+ * @param {{ filename?: string, requestedKey?: string }} message
+ * @param {{ answer: (reply: ThreadMessage) => T, answerHere: () => T }} request
+ * @returns {Promise<T>}
+ */
+function askThread (message, { answer, answerHere }) {
   let thread = threads[0]
   for (let i = 1; i < threads.length; i++) {
     if (threads[i].pending < thread.pending) thread = threads[i]
   }
   const id = nextRequestId++
-  const { isModule, sourceMap, cacheDirectory } = options
-  const message = { id, code, filename, root: getRootPrefix(), isModule, sourceMap, cacheDirectory }
   return new Promise(resolve => {
     try {
-      thread.worker.postMessage(message)
+      thread.worker.postMessage({ id, ...message })
     } catch (error) {
       // A source map that cannot be copied to another thread, for one.
-      log.debug('Line coverage could not send %s to a thread: %s', filename, error.message)
-      resolve(instrumentSource(code, filename, options))
+      const name = message.filename ?? message.requestedKey
+      log.debug('Line coverage could not send %s to a thread: %s', name, error.message)
+      resolve(answerHere())
       return
     }
-    requests.set(id, { code, filename, options, resolve })
+    requests.set(id, { resolve, answer, answerHere })
     if (thread.pending++ === 0) thread.worker.ref?.()
   })
 }
 
 /**
  * @param {Thread} thread
- * @param {{ id?: number, code?: string, debug?: [string, ...unknown[]] }} message
+ * @param {ThreadMessage} message
  */
 function onMessage (thread, message) {
   if (message.debug !== undefined) {
@@ -123,7 +173,7 @@ function onMessage (thread, message) {
   if (request === undefined) return
   requests.delete(message.id)
   if (--thread.pending === 0) thread.worker.unref?.()
-  request.resolve(message.code ?? request.code)
+  request.resolve(request.answer(message))
 }
 
 /**
@@ -138,7 +188,12 @@ function stopThreads (reason) {
   threads = []
   const pending = [...requests.values()]
   requests.clear()
-  for (const { code, filename, options, resolve } of pending) resolve(instrumentSource(code, filename, options))
+  for (const { resolve, answerHere } of pending) resolve(answerHere())
+}
+
+/** Whether threads instrument code, after startInstrumentThreads. */
+function isInstrumentingInThreads () {
+  return threads !== undefined && threads.length > 0
 }
 
 function getThreadCount () {
@@ -214,4 +269,9 @@ function readCpuQuota (directory, isVersion2) {
   }
 }
 
-module.exports = { instrumentSourceInThreads, startInstrumentThreads }
+module.exports = {
+  instrumentRequestInThreads,
+  instrumentSourceInThreads,
+  isInstrumentingInThreads,
+  startInstrumentThreads,
+}

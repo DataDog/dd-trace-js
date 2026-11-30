@@ -5,7 +5,13 @@
 
 const { parentPort, workerData } = require('node:worker_threads')
 
-const { configure, getInstrumentedCodeKey, instrumentSource, setRoot } = require('./instrument-source')
+const {
+  configure,
+  getInstrumentedCodeKey,
+  instrumentRequestedCode,
+  instrumentSource,
+  setRoot,
+} = require('./instrument-source')
 
 configure({
   debug: (format, ...args) => parentPort.postMessage({ debug: [format, ...args] }),
@@ -19,7 +25,12 @@ if (key !== workerData.key) {
   throw new Error(`A thread would key instrumented modules by ${key}, its parent by ${workerData.key}`)
 }
 
-parentPort.on('message', ({ id, code, filename, root, isModule, sourceMap, cacheDirectory }) => {
+parentPort.on('message', ({ id, code, filename, root, isModule, sourceMap, cacheDirectory, requestedKey }) => {
+  // A request of a child process names the entry it locked, and the request beside the entry holds the code.
+  if (requestedKey !== undefined) {
+    parentPort.postMessage({ id, written: instrumentRequestedCode(cacheDirectory, requestedKey) })
+    return
+  }
   setRoot(root)
   const instrumented = instrumentSource(code, filename, { isModule, sourceMap, cacheDirectory })
   parentPort.postMessage({ id, code: instrumented === code ? undefined : instrumented })

@@ -7,8 +7,19 @@
 // instruments code: a process that runs only code instrumented elsewhere, like a Vitest worker, never needs them.
 
 const { createHash } = require('node:crypto')
-const { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs')
+const {
+  appendFileSync,
+  constants,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} = require('node:fs')
 const { dirname, join, resolve, sep } = require('node:path')
+const { deserialize, serialize } = require('node:v8')
 const { threadId } = require('node:worker_threads')
 
 const { COLLECTOR_LOOKUP } = require('./collector')
@@ -25,6 +36,12 @@ const CACHE_NAME = 'dd-trace-line-coverage'
  */
 const CACHE_LOCK_TIMEOUT_MS = 2000
 const CACHE_LOCK_TIMEOUT_NS = BigInt(CACHE_LOCK_TIMEOUT_MS) * 1_000_000n
+
+/** Waits for a cache entry that take longer than this are counted apart. */
+const LONG_WAIT_NS = 100_000_000n
+
+/** Opens a file to add to its end, and fails when the file does not exist. */
+const APPEND_TO_EXISTING_FILE = constants.O_WRONLY | constants.O_APPEND
 
 /**
  * What the process that loads this module provides: where debug messages go, and napi-rs's variable that names a
@@ -60,6 +77,16 @@ const stats = {
   // Times this thread found a cache entry locked by another, and how long it waited.
   cacheWaits: 0,
   cacheWaitNs: 0n,
+  longWaits: 0,
+  maxWaitNs: 0n,
+  // Code this thread instrumented itself, whether or not it needed probes.
+  instrumentedHere: 0,
+  // Code this thread asked its parent process for (see askParentForCode): what arrived, what this thread then
+  // instrumented itself, and requests that could not be made.
+  requests: 0,
+  requestHits: 0,
+  requestFallbacks: 0,
+  requestErrors: 0,
 }
 
 /** @type {Map<string, { code: string, instrumented: string }>} */
@@ -77,6 +104,19 @@ const cacheDirectories = new Set()
 
 /** @type {Int32Array | undefined} what a thread that waits for a cache entry sleeps on */
 let sleepCell
+
+/**
+ * @typedef {{ code: string, filename: string, isModule: boolean, sourceMap: unknown, root: string }} CodeRequest
+ *   what a process asks its parent to instrument, with the root that the code's key depends on
+ */
+
+/**
+ * Per cache directory, the request log of the process that started this one, or null when this process instruments
+ * its code itself.
+ *
+ * @type {Map<string, string | null>}
+ */
+const parentRequestLogs = new Map()
 
 /**
  * Where code that no framework caches is kept, for the other processes of a run and for later runs:
@@ -453,8 +493,11 @@ function waitForCachedCode (directory, key) {
       if (hrtime() - start > CACHE_LOCK_TIMEOUT_NS) return
     }
   } finally {
+    const waited = hrtime() - start
     stats.cacheWaits++
-    stats.cacheWaitNs += hrtime() - start
+    stats.cacheWaitNs += waited
+    if (waited > LONG_WAIT_NS) stats.longWaits++
+    if (waited > stats.maxWaitNs) stats.maxWaitNs = waited
   }
 }
 
@@ -501,6 +544,177 @@ function writeCachedCode (directory, key, code) {
 }
 
 /**
+ * The file in which the child processes of process `pid` ask it for code in `directory`, while it instruments code
+ * for them (see instrument-requests.js). Its first line is the cache salt of that process, then each line is the key
+ * of a request.
+ *
+ * @param {string} directory a cache directory
+ * @param {number} pid
+ */
+function getRequestLogPath (directory, pid) {
+  return join(directory, CACHE_NAME, `requests-${pid}.log`)
+}
+
+/**
+ * The request log of the process that started this one, when that process instruments code in `directory` for its
+ * children with the same cache salt as this process.
+ *
+ * @param {string} directory
+ * @param {string} salt
+ * @returns {string | null}
+ */
+function getParentRequestLog (directory, salt) {
+  let log = parentRequestLogs.get(directory)
+  if (log === undefined) {
+    log = getRequestLogPath(directory, process.ppid)
+    let text
+    try {
+      text = readFileSync(log, 'latin1')
+    } catch {
+      text = ''
+    }
+    if (!text.startsWith(`${salt}\n`)) log = null
+    parentRequestLogs.set(directory, log)
+  }
+  return log
+}
+
+/**
+ * From now on, this process instruments its code in `directory` itself.
+ *
+ * @param {string} directory
+ * @param {string} reason
+ */
+function stopAskingParent (directory, reason) {
+  parentRequestLogs.set(directory, null)
+  host.debug('Line coverage instruments code itself from now on: %s', reason)
+}
+
+/**
+ * Asks the process that started this one to instrument code into the cache entry `key` that this thread locked,
+ * when that process instruments code for its children: leaves the request beside the entry, and adds the key to the
+ * request log of that process. The lock passes to that process, which releases it once it has written the entry.
+ * Returns whether it asked: when it did not, this thread still holds the lock.
+ *
+ * @param {string} directory
+ * @param {string} salt
+ * @param {string} key
+ * @param {CodeRequest} request
+ */
+function askParentForCode (directory, salt, key, request) {
+  const log = getParentRequestLog(directory, salt)
+  if (log === null) return false
+  let data
+  try {
+    // The values that postMessage would copy to a thread.
+    data = serialize(request)
+  } catch (error) {
+    // A source map that cannot be copied, for one.
+    stats.requestErrors++
+    host.debug('Line coverage could not ask for %s: %s', request.filename, error.message)
+    return false
+  }
+  const file = `${getCachePath(directory, key)}.request`
+  const temporary = `${file}.${process.pid}-${threadId}`
+  try {
+    // The parent reads the whole request or none.
+    writeFileSync(temporary, data)
+    renameSync(temporary, file)
+    // A parent that stops instrumenting code removes its log, and the request then fails.
+    appendFileSync(log, `${key}\n`, { flag: APPEND_TO_EXISTING_FILE })
+  } catch (error) {
+    stats.requestErrors++
+    removeFile(temporary)
+    removeFile(file)
+    stopAskingParent(directory, error.message)
+    return false
+  }
+  stats.requests++
+  return true
+}
+
+/**
+ * Waits for the cache entry `key` that askParentForCode asked for.
+ *
+ * @param {string} directory
+ * @param {string} key
+ * @returns {string | undefined} what waitForCachedCode returns
+ */
+function receiveParentCode (directory, key) {
+  const code = waitForCachedCode(directory, key)
+  if (code !== undefined) {
+    stats.requestHits++
+    return code
+  }
+  stats.requestFallbacks++
+  const entry = getCachePath(directory, key)
+  removeFile(`${entry}.request`)
+  // A parent that released the lock without writing the entry, as for code it cannot instrument, is asked again.
+  let isReleased = false
+  try {
+    isReleased = statSync(`${entry}.lock`, { throwIfNoEntry: false }) === undefined
+  } catch {}
+  if (!isReleased) stopAskingParent(directory, `the entry ${key} did not arrive in time`)
+}
+
+/**
+ * Instruments the code that a child process asked for in the cache entry `key` (see askParentForCode), in the root
+ * that the child instruments code for. The child passed the lock of the entry to this process. Returns whether the
+ * entry was written.
+ *
+ * @param {string} directory
+ * @param {string} key
+ */
+function instrumentRequestedCode (directory, key) {
+  const file = `${getCachePath(directory, key)}.request`
+  let request
+  try {
+    request = deserialize(readFileSync(file))
+  } catch (error) {
+    host.debug('Line coverage could not read the request %s: %s', file, error.message)
+  }
+  removeFile(file)
+  if (typeof request?.code !== 'string' || typeof request.filename !== 'string' ||
+      typeof request.root !== 'string') {
+    unlockCachedCode(directory, key)
+    return false
+  }
+  const writes = stats.cacheWrites
+  setRoot(request.root)
+  instrumentSource(request.code, request.filename, {
+    isModule: request.isModule,
+    sourceMap: request.sourceMap,
+    cacheDirectory: directory,
+    requestedKey: key,
+  })
+  if (stats.cacheWrites > writes) return true
+  // The child instruments the code itself.
+  unlockCachedCode(directory, key)
+  return false
+}
+
+/**
+ * Gives back the lock of the cache entry `key` that a child process asked for, when this process cannot instrument
+ * the code: the child then instruments it itself.
+ *
+ * @param {string} directory
+ * @param {string} key
+ */
+function releaseRequestedCode (directory, key) {
+  removeFile(`${getCachePath(directory, key)}.request`)
+  unlockCachedCode(directory, key)
+}
+
+/**
+ * @param {string} path
+ */
+function removeFile (path) {
+  try {
+    rmSync(path, { force: true })
+  } catch {}
+}
+
+/**
  * The key of instrumented code in a cache shared with other processes: a hash of everything the
  * code depends on.
  *
@@ -538,11 +752,13 @@ function getCacheKey (salt, code, filename, isModule, sourceMap) {
  *   same code wait for it.
  * @param {boolean} [options.writeCache] false to read code from the cache directory but write none there, for code
  *   that no other process loads before the cache is emptied
+ * @param {string} [options.requestedKey] the key of the cache entry whose lock a child process passed to this process
+ *   with a request: the code is instrumented into that entry when it has that key
  */
 function instrumentSource (
   code,
   filename,
-  { isModule = false, reuse = false, sourceMap, cacheDirectory, writeCache = true } = {}
+  { isModule = false, reuse = false, sourceMap, cacheDirectory, writeCache = true, requestedKey } = {}
 ) {
   if (reuse) {
     const cached = instrumentedByFilename.get(filename)
@@ -568,25 +784,42 @@ function instrumentSource (
       key = String(nextModuleKey++)
     } else {
       key = getCacheKey(salt, code, filename, isModule, sourceMap)
-      let cached = readCachedCode(cacheDirectory, key)
-      if (cached === undefined && writeCache) {
-        const locked = lockCachedCode(cacheDirectory, key)
-        if (locked === true) {
-          isLocked = true
-          // The holder of an earlier lock may have written the entry since it was read.
-          cached = readCachedCode(cacheDirectory, key)
-        } else if (locked === false) {
-          cached = waitForCachedCode(cacheDirectory, key)
+      if (requestedKey === undefined) {
+        let cached = readCachedCode(cacheDirectory, key)
+        if (cached === undefined && writeCache) {
+          const locked = lockCachedCode(cacheDirectory, key)
+          if (locked === true) {
+            isLocked = true
+            // The holder of an earlier lock may have written the entry since it was read.
+            cached = readCachedCode(cacheDirectory, key)
+            if (cached === undefined) {
+              const request = { code, filename, isModule, sourceMap, root: rootPrefix }
+              if (askParentForCode(cacheDirectory, salt, key, request)) {
+                cached = receiveParentCode(cacheDirectory, key)
+                // The parent released the lock when it wrote the entry. Without the entry, this thread instruments the
+                // code itself and releases the lock, which a parent that did not answer in time still holds.
+                isLocked = cached === undefined
+              }
+            }
+          } else if (locked === false) {
+            cached = waitForCachedCode(cacheDirectory, key)
+          }
         }
-      }
-      if (cached !== undefined) {
-        stats.cacheHits++
-        return cached === '' ? code : cached
+        if (cached !== undefined) {
+          stats.cacheHits++
+          return cached === '' ? code : cached
+        }
+      } else {
+        // The child that asked waits until the lock is released, and instruments the code itself when the entry is
+        // missing then.
+        isLocked = true
+        if (key !== requestedKey) throw new Error(`the code has the key ${key}, not ${requestedKey}`)
       }
     }
     if (sourceMap === undefined && url !== undefined) sourceMap = readSourceMapUrl(url, filename)
     const map = toSourceMap(sourceMap)
     const { hasMovedTopLevelCode, instrument } = require('./instrument')
+    stats.instrumentedHere++
     const program = parse(code, isModule)
     let sources = [filename]
     let mapPosition
@@ -672,10 +905,13 @@ module.exports = {
   getInstrumentedCodeKey,
   getParserInUse,
   getRepositoryFile,
+  getRequestLogPath,
   getRootPrefix,
   hasCachedCode,
+  instrumentRequestedCode,
   instrumentSource,
   isInstrumented,
+  releaseRequestedCode,
   setRoot,
   shouldInstrument,
   stats,
