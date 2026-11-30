@@ -101,11 +101,9 @@ class AwsLambdaPlugin extends TracingPlugin {
     }
     let meta = {}
     try {
+      meta = getInvocationTags(context.context, context.stepFunctionContext, context.config?.datadogLambdaVersion)
       context.triggerTags = extractTriggerTags(context.event, context.context, parseEventSource(context.event))
-      meta = {
-        ...getInvocationTags(context.context, context.stepFunctionContext, context.config?.datadogLambdaVersion),
-        ...context.triggerTags,
-      }
+      Object.assign(meta, context.triggerTags)
       context.durableFunctionContext = extractDurableFunctionContext(context.event)
     } catch (error) {
       log.debug('Unable to prepare Lambda invocation metadata: %s', error)

@@ -59,19 +59,25 @@ describe('Lambda invocation metadata', () => {
     return assertExactlyOneLambdaSpan(traces)
   }
 
-  it('applies source function, qualifier, request and version tags', async () => {
-    const span = await invoke()
-    assert.strictEqual(span.meta['span.kind'], 'server')
-    assert.strictEqual(span.meta.function_arn, 'arn:aws:lambda:us-east-1:123456789012:function:mixedcase-function')
-    assert.strictEqual(span.meta.function_version, 'prod')
-    assert.strictEqual(span.meta.functionname, 'mixedcase-function')
-    assert.strictEqual(span.meta.resource_names, 'MixedCase-Function')
-    assert.strictEqual(span.meta.request_id, 'request-id')
-    assert.strictEqual(span.meta.dd_trace, VERSION)
-    assert.strictEqual(span.meta.datadog_lambda, shimVersion)
-    assert.strictEqual(span.meta.cold_start, undefined)
-    assert.strictEqual(span.meta.proactive_initialization, undefined)
-  })
+  for (const [name, input] of [
+    ['an object payload', {}],
+    ['a null payload', null],
+    ['a null request context', { requestContext: null }],
+  ]) {
+    it(`applies function, qualifier, request and version tags for ${name}`, async () => {
+      const span = await invoke(input)
+      assert.strictEqual(span.meta['span.kind'], 'server')
+      assert.strictEqual(span.meta.function_arn, 'arn:aws:lambda:us-east-1:123456789012:function:mixedcase-function')
+      assert.strictEqual(span.meta.function_version, 'prod')
+      assert.strictEqual(span.meta.functionname, 'mixedcase-function')
+      assert.strictEqual(span.meta.resource_names, 'MixedCase-Function')
+      assert.strictEqual(span.meta.request_id, 'request-id')
+      assert.strictEqual(span.meta.dd_trace, VERSION)
+      assert.strictEqual(span.meta.datadog_lambda, shimVersion)
+      assert.strictEqual(span.meta.cold_start, undefined)
+      assert.strictEqual(span.meta.proactive_initialization, undefined)
+    })
+  }
 
   for (const [suffix, expected] of [['', '$LATEST'], [':7', '7'], [':$LATEST', '$latest'], [':ALIAS', 'alias']]) {
     it(`preserves the source qualifier behavior for ${suffix || 'unqualified'}`, async () => {
