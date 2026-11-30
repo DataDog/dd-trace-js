@@ -25,6 +25,8 @@
 //
 // Inserted text never contains a newline, so line numbers stay intact.
 
+const { COLLECTOR_LOOKUP } = require('./collector')
+
 const UNMAPPED = -2
 const TOUCHED = -1
 
@@ -48,9 +50,6 @@ const RANK_OPENER = 2
 const RANK_REPLACE = 3
 
 const FUNCTION_TYPES = new Set(['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression'])
-
-// How instrumented code finds the collector. Code that contains it is instrumented already.
-const COLLECTOR_LOOKUP = "globalThis[Symbol.for('dd-trace.line-coverage')]"
 
 /**
  * @typedef {object} InstrumentOptions
@@ -1712,13 +1711,4 @@ function containsSuspension (node) {
   return false
 }
 
-/**
- * Whether `code` is instrumented already, as when another process instrumented it before handing it over.
- *
- * @param {string} code
- */
-function isInstrumented (code) {
-  return code.includes(COLLECTOR_LOOKUP)
-}
-
-module.exports = { instrument, isInstrumented }
+module.exports = { instrument }
