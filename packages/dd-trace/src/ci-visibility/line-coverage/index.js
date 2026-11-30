@@ -46,12 +46,12 @@ const { storage } = require('../../../../datadog-core')
 const { addChildProcessEnv } = require('../../child-process-env')
 const { getEnvironmentVariable } = require('../../config/helper')
 const log = require('../../log')
-const { getCollector, LineSet } = require('./collector')
+const { COLLECTOR_LOOKUP, getCollector, LineSet } = require('./collector')
 const { showOriginalFunctionSource } = require('./function-source')
-const { instrument, isInstrumented } = require('./instrument')
-const { createPositionTable, isOriginalInitialiser } = require('./original-positions')
-const { createPositionMapper, getSourceMappingUrl, readSourceMapUrl } = require('./source-map')
 const { followWorkers, getParentSettings, reportToParent } = require('./worker-threads')
+// The modules that instrument code (./instrument, ./original-positions and ./source-map) are loaded
+// when a process first instruments code: a process that runs only code instrumented elsewhere, like
+// a Vitest worker, never needs them.
 
 /**
  * @typedef {{ filename: string, bitmap: Buffer }} FileCoverage
@@ -799,12 +799,13 @@ function loadOxcPackage () {
 }
 
 /**
- * @param {ReturnType<typeof createPositionMapper>} mapper
+ * @param {ReturnType<typeof import('./source-map').createPositionMapper>} mapper
  * @param {unknown} sourcesContent the source map's texts of its sources
  * @param {OxcParse} parseWithOxc
  * @returns {NonNullable<import('./instrument').InstrumentOptions['isSourceInitialiser']>}
  */
 function createSourceInitialiserCheck (mapper, sourcesContent, parseWithOxc) {
+  const { createPositionTable, isOriginalInitialiser } = require('./original-positions')
   /** @type {import('./original-positions').ParseOriginal} */
   const parseOriginal = (code, lang, sourceType) => parseWithOxc(code, { lang, sourceType, preserveParens: false })
   const contents = Array.isArray(sourcesContent) ? sourcesContent : []
@@ -997,6 +998,7 @@ function instrumentSource (code, filename, { isModule = false, reuse = false, so
   }
   const start = hrtime()
   try {
+    const { createPositionMapper, getSourceMappingUrl, readSourceMapUrl } = require('./source-map')
     if (typeof sourceMap === 'function') sourceMap = sourceMap()
     let url
     if (sourceMap === undefined) {
@@ -1034,7 +1036,7 @@ function instrumentSource (code, filename, { isModule = false, reuse = false, so
         isSourceInitialiser = createSourceInitialiserCheck(mapper, map.sourcesContent, parseWithOxc)
       }
     }
-    const result = instrument(code, {
+    const result = require('./instrument').instrument(code, {
       parse: source => parse(source, isModule),
       moduleKey: key,
       sources,
@@ -1055,6 +1057,15 @@ function instrumentSource (code, filename, { isModule = false, reuse = false, so
   } finally {
     stats.instrumentNs += hrtime() - start
   }
+}
+
+/**
+ * Whether `code` is instrumented already, as when another process instrumented it before handing it over.
+ *
+ * @param {string} code
+ */
+function isInstrumented (code) {
+  return code.includes(COLLECTOR_LOOKUP)
 }
 
 /**
