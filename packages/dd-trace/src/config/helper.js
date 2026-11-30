@@ -178,6 +178,28 @@ function loadConfigurationsTable () {
 }
 
 /**
+ * @param {string} name
+ * @param {string} value
+ * @param {string} source
+ */
+function parseTracerSelectionValue (name, value, source) {
+  const definition = supportedConfigurations[name][0]
+  if (definition.allowed === undefined) {
+    const { parsers, transformers } = require('./parsers')
+    if (definition.type === 'boolean' && definition.transform === undefined) {
+      return parsers.BOOLEAN(value)
+    }
+    if (definition.type === 'array' && definition.transform === 'parseOtelExporterList') {
+      const parsed = transformers.parseOtelExporterList(parsers.ARRAY(value, name), name, source, false)
+      // Only the none result guarantees that exporter validation has no warning to report.
+      if (parsed === 'none') {
+        return parsed
+      }
+    }
+  }
+}
+
+/**
  * Parses and transforms a raw environment value with the same parser and
  * transformer Config applies when it reads environment sources, so callers
  * receive the typed value instead of the raw string.
@@ -186,12 +208,18 @@ function loadConfigurationsTable () {
  * @param {string} value Raw value read from an environment source.
  * @param {'env_var'|'fleet_stable_config'|'local_stable_config'} source Source the value was read from.
  * @param {boolean} [reportInvalid] Whether invalid values should produce configuration diagnostics.
- * @param {'bootstrap'} [phase]
+ * @param {'bootstrap' | 'tracer-selection'} [phase]
  * @returns {string | number | boolean | object | undefined}
  */
 function parseConfigurationValue (name, value, source, reportInvalid = true, phase) {
-  loadConfigurationsTable()
   const canonical = aliasToCanonical[name] ?? name
+  if (phase === 'tracer-selection') {
+    const parsed = parseTracerSelectionValue(canonical, value, source)
+    if (parsed !== undefined) {
+      return parsed
+    }
+  }
+  loadConfigurationsTable()
   const entry = configurationsTable[canonical]
   if (phase === 'bootstrap') {
     const bootstrap = getCoreArtifacts(DD_MAJOR).config?.bootstrap
@@ -213,11 +241,24 @@ function parseConfigurationValue (name, value, source, reportInvalid = true, pha
  * resolves when no environment source sets it.
  *
  * @param {string} name Canonical or alias environment variable name.
+ * @param {'bootstrap' | 'tracer-selection'} [phase]
  * @returns {string | number | boolean | object | undefined}
  */
-function getRegisteredDefault (name) {
-  loadConfigurationsTable()
+function getRegisteredDefault (name, phase) {
   const canonical = aliasToCanonical[name] ?? name
+  if (phase === 'tracer-selection') {
+    const { default: raw } = supportedConfigurations[canonical][0]
+    if (raw === null) {
+      return
+    }
+    if (typeof raw === 'string') {
+      const parsed = parseTracerSelectionValue(canonical, raw, 'default')
+      if (parsed !== undefined) {
+        return parsed
+      }
+    }
+  }
+  loadConfigurationsTable()
   const entry = configurationsTable[canonical]
   return configDefaults[entry.property ?? canonical]
 }
@@ -249,20 +290,20 @@ function getRegisteredDefault (name) {
  * @overload
  * @param {TName} name Environment variable name
  * @param {boolean} skipDefault Return `undefined` instead of the registered default when unset.
- * @param {'bootstrap'} [phase]
+ * @param {'bootstrap' | 'tracer-selection'} [phase]
  * @returns {GeneratedEnvVarConfig[TName] | undefined}
  */
 /**
  * @overload
  * @param {string} name Environment variable name
  * @param {boolean} [skipDefault] Return `undefined` instead of the registered default when unset.
- * @param {'bootstrap'} [phase]
+ * @param {'bootstrap' | 'tracer-selection'} [phase]
  * @returns {string | number | boolean | object | undefined}
  */
 /**
  * @param {string} name
  * @param {boolean} [skipDefault]
- * @param {'bootstrap'} [phase]
+ * @param {'bootstrap' | 'tracer-selection'} [phase]
  * @throws {Error} if the configuration is not supported
  */
 function getValueFromEnvSources (name, skipDefault, phase) {
@@ -306,7 +347,7 @@ function getValueFromEnvSources (name, skipDefault, phase) {
     }
   }
 
-  return skipDefault ? undefined : getRegisteredDefault(name)
+  return skipDefault ? undefined : getRegisteredDefault(name, phase)
 }
 
 module.exports = {
