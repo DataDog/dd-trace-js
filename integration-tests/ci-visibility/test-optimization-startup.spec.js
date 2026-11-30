@@ -116,4 +116,18 @@ describe('test optimization startup', () => {
     assert.match(processOutput, /hello!/)
     assert.doesNotMatch(processOutput, /Unknown option telemetry/)
   })
+
+  it('skips initialization in the Jest node:fs eval probe', async () => {
+    const exitCode = await runCommand(
+      'node --eval \'import("node:fs").then(() => console.log(true), () => console.log(false));\'',
+      {
+        DD_TRACE_DEBUG: '1',
+        DD_CIVISIBILITY_AGENTLESS_ENABLED: '1',
+        DD_API_KEY: '',
+      }
+    )
+
+    assert.strictEqual(exitCode, 0, processOutput)
+    assert.strictEqual(processOutput.trim(), 'true')
+  })
 })

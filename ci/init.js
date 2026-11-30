@@ -1,6 +1,34 @@
 'use strict'
 
 /* eslint-disable no-console */
+
+// Jest 27.5–28.x (jest-runtime) synchronously spawns a throwaway `node --eval` probe on module
+// load in both the main process and every worker to detect `node:` ESM prefix support. Skip
+// loading dd-trace in that probe so NODE_OPTIONS=-r dd-trace/ci/init does not pay full tracer
+// startup on every Jest process and worker.
+const JEST_NODE_PREFIX_PROBE =
+  'import("node:fs").then(() => console.log(true), () => console.log(false));'
+
+function isJestNodePrefixProbe () {
+  if (process.argv.length !== 1) return false
+
+  for (let i = 0; i < process.execArgv.length; i++) {
+    if (process.execArgv[i] === '--eval' && process.execArgv[i + 1] === JEST_NODE_PREFIX_PROBE) {
+      return true
+    }
+  }
+
+  return false
+}
+
+if (isJestNodePrefixProbe()) {
+  module.exports = {
+    init () {},
+    use () {},
+  }
+  return
+}
+
 const exporters = require('../ext/exporters')
 const log = require('../packages/dd-trace/src/log')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../packages/dd-trace/src/config/helper')

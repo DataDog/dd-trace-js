@@ -102,4 +102,88 @@ describe('Test Optimization initialization', () => {
 
     sinon.assert.notCalled(tracer.init)
   })
+
+  for (const jestWorkerId of [undefined, '1']) {
+    it(`skips loading dd-trace in the Jest node:fs eval probe (JEST_WORKER_ID=${jestWorkerId ?? 'unset'})`, () => {
+      const tracer = {
+        init: sinon.stub(),
+        use: sinon.stub(),
+      }
+      const probe = 'import("node:fs").then(() => console.log(true), () => console.log(false));'
+      const argvStub = sinon.stub(process, 'argv').value([process.execPath])
+      const execArgvStub = sinon.stub(process, 'execArgv').value(['--eval', probe])
+
+      try {
+        const exported = proxyquire('../../../../ci/init', {
+          '../packages/dd-trace': tracer,
+          '../packages/dd-trace/src/config/helper': {
+            getEnvironmentVariable: name => name === 'JEST_WORKER_ID' ? jestWorkerId : undefined,
+            getValueFromEnvSources: (name, skipDefault) => skipDefault,
+          },
+          '../packages/dd-trace/src/log': { debug: sinon.stub() },
+        })
+
+        sinon.assert.notCalled(tracer.init)
+        assert.notStrictEqual(exported, tracer)
+        assert.strictEqual(typeof exported.init, 'function')
+        assert.strictEqual(typeof exported.use, 'function')
+      } finally {
+        argvStub.restore()
+        execArgvStub.restore()
+      }
+    })
+  }
+
+  it('still initializes dd-trace for non-probe --eval invocations', () => {
+    const tracer = {
+      init: sinon.stub(),
+      use: sinon.stub(),
+    }
+    const argvStub = sinon.stub(process, 'argv').value([process.execPath])
+    const execArgvStub = sinon.stub(process, 'execArgv').value(['--eval', 'console.log(1)'])
+
+    try {
+      const exported = proxyquire('../../../../ci/init', {
+        '../packages/dd-trace': tracer,
+        '../packages/dd-trace/src/config/helper': {
+          getEnvironmentVariable: () => undefined,
+          getValueFromEnvSources: (name, skipDefault) => skipDefault,
+        },
+        '../packages/dd-trace/src/log': { debug: sinon.stub() },
+      })
+
+      assert.strictEqual(exported, tracer)
+      sinon.assert.calledOnce(tracer.init)
+    } finally {
+      argvStub.restore()
+      execArgvStub.restore()
+    }
+  })
+
+  it('still initializes dd-trace when extra argv entries are present alongside the probe', () => {
+    const tracer = {
+      init: sinon.stub(),
+      use: sinon.stub(),
+    }
+    const probe = 'import("node:fs").then(() => console.log(true), () => console.log(false));'
+    const argvStub = sinon.stub(process, 'argv').value([process.execPath, 'script.js'])
+    const execArgvStub = sinon.stub(process, 'execArgv').value(['--eval', probe])
+
+    try {
+      const exported = proxyquire('../../../../ci/init', {
+        '../packages/dd-trace': tracer,
+        '../packages/dd-trace/src/config/helper': {
+          getEnvironmentVariable: () => undefined,
+          getValueFromEnvSources: (name, skipDefault) => skipDefault,
+        },
+        '../packages/dd-trace/src/log': { debug: sinon.stub() },
+      })
+
+      assert.strictEqual(exported, tracer)
+      sinon.assert.calledOnce(tracer.init)
+    } finally {
+      argvStub.restore()
+      execArgvStub.restore()
+    }
+  })
 })
