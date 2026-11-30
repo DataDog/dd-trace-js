@@ -157,9 +157,9 @@ describe('execInProcessGroup', () => {
     let escapedPid
 
     try {
-      const [chunk] = await once(proc.stdout, 'data')
+      const exited = proc.exitCode === null && proc.signalCode === null ? once(proc, 'exit') : Promise.resolve()
+      const [[chunk]] = await Promise.all([once(proc.stdout, 'data'), exited])
       escapedPid = Number(chunk)
-      await once(proc, 'exit')
       const stopped = assert.rejects(stopProc(proc, { timeoutMs: 100 }), {
         message: `Process group ${proc.pid} did not close after SIGKILL`,
       })
@@ -265,9 +265,9 @@ describe('withReceiver', () => {
         "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], " +
         "{ detached: true, stdio: ['ignore', process.stdout, process.stderr] }); " +
         'process.stdout.write(String(child.pid), () => process.exit(0))' + '"')
-      const [chunk] = await once(proc.stdout, 'data')
+      const exited = proc.exitCode === null && proc.signalCode === null ? once(proc, 'exit') : Promise.resolve()
+      const [[chunk]] = await Promise.all([once(proc.stdout, 'data'), exited])
       escapedPid = Number(chunk)
-      await once(proc, 'exit')
       ready()
     })
 
@@ -740,6 +740,160 @@ describe('createParallelIt', () => {
         mocha.dispose()
         await Promise.allSettled(procs.map(proc => stopProc(proc)))
       }
+    }
+  })
+
+  it('respects a nested suite bail(false) override under a bailing parent', async () => {
+    const mocha = new Mocha({ reporter: class {}, bail: true })
+    const childSuite = Mocha.Suite.create(mocha.suite, 'non-bailing child')
+    childSuite.bail(false)
+    const started = []
+    const passed = []
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      childSuite.addTest(test)
+      return test
+    }, { concurrency: 1 })
+
+    parallelIt('fails in non-bailing child', async () => {
+      started.push('fails in non-bailing child')
+      throw new Error('child failure')
+    })
+    parallelIt('continues in non-bailing child', async () => {
+      started.push('continues in non-bailing child')
+    })
+
+    try {
+      const failures = await new Promise(resolve => {
+        mocha.run(resolve).on('pass', test => passed.push(test.title))
+      })
+      assert.strictEqual(failures, 1)
+      assert.deepStrictEqual(started, ['fails in non-bailing child', 'continues in non-bailing child'])
+      assert.deepStrictEqual(passed, ['continues in non-bailing child'])
+    } finally {
+      mocha.dispose()
+    }
+  })
+
+  it('does not launch queued scenarios while bail cleanup is pending', async () => {
+    const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const timeoutMs = 5_000
+    const mocha = new Mocha({ reporter: class {}, bail: true, timeout: timeoutMs })
+    const started = []
+    let markFirstStarted
+    let markSecondStarted
+    let resolveSibling
+    let resolveCleanup
+    const firstStarted = new Promise(resolve => { markFirstStarted = resolve })
+    const secondStarted = new Promise(resolve => { markSecondStarted = resolve })
+    const siblingDone = new Promise(resolve => { resolveSibling = resolve })
+    const cleanupDone = new Promise(resolve => { resolveCleanup = resolve })
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 2 })
+
+    parallelIt('times out with pending cleanup', (_signal, registerCleanup) => {
+      started.push('times out with pending cleanup')
+      registerCleanup(() => cleanupDone)
+      markFirstStarted()
+      return new Promise(() => {})
+    })
+    parallelIt('finishes during cleanup', async () => {
+      started.push('finishes during cleanup')
+      markSecondStarted()
+      await siblingDone
+    })
+    parallelIt('queued after bail', async () => {
+      started.push('queued after bail')
+    })
+
+    try {
+      const runDone = new Promise(resolve => mocha.run(resolve))
+      await Promise.all([firstStarted, secondStarted])
+      await clock.tickAsync(timeoutMs)
+
+      // Sibling finishes while the timed-out scenario's cleanup is still pending.
+      resolveSibling()
+      await new Promise(resolve => setImmediate(resolve))
+      resolveCleanup()
+
+      const failures = await runDone
+      assert.strictEqual(failures, 1)
+      assert.deepStrictEqual(started, ['times out with pending cleanup', 'finishes during cleanup'])
+      assert.strictEqual(clock.countTimers(), 0)
+    } finally {
+      clock.restore()
+      mocha.dispose()
+    }
+  })
+
+  it('removes a timed-out queued retry from the scheduler queue', async () => {
+    const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const timeoutMs = 5_000
+    const mocha = new Mocha({ reporter: class {}, timeout: timeoutMs })
+    let retryAttempts = 0
+    let markHolderStarted
+    let markRetryEntered
+    let releaseHolder
+    const holderStarted = new Promise(resolve => { markHolderStarted = resolve })
+    const retryEntered = new Promise(resolve => { markRetryEntered = resolve })
+    const holderDone = new Promise(resolve => { releaseHolder = resolve })
+    const passed = []
+
+    // Yield past setImmediate in afterEach so the queued sibling acquires the sole
+    // slot before Mocha starts the retry attempt, queuing the retry behind it.
+    mocha.suite.afterEach(async function () {
+      if (this.currentTest?.title === 'retried scenario' && retryAttempts === 1) {
+        await new Promise(resolve => setImmediate(resolve))
+      }
+    })
+
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, function () {
+        const result = fn.call(this)
+        if (this.test.title === 'retried scenario' && this.test.currentRetry() === 1) {
+          markRetryEntered()
+        }
+        return result
+      })
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 1 })
+
+    parallelIt('retried scenario', async () => {
+      retryAttempts++
+      throw new Error(`attempt ${retryAttempts} failed`)
+    }, { retries: 1 })
+    const slotHolderTest = parallelIt('slot holder', async () => {
+      markHolderStarted()
+      await holderDone
+    })
+    slotHolderTest.timeout(timeoutMs * 2)
+
+    let runDone
+    try {
+      runDone = new Promise(resolve => {
+        mocha.run(resolve).on('pass', test => passed.push(test.title))
+      })
+      await Promise.all([holderStarted, retryEntered])
+      assert.strictEqual(clock.countTimers(), 2)
+      await clock.tickAsync(timeoutMs)
+      assert.strictEqual(clock.countTimers(), 1)
+      // Release the slot after the retry timed out; the cancelled retry must not start.
+      releaseHolder()
+
+      const failures = await runDone
+      assert.strictEqual(failures, 1)
+      assert.strictEqual(retryAttempts, 1)
+      assert.deepStrictEqual(passed, ['slot holder'])
+      assert.strictEqual(clock.countTimers(), 0)
+    } finally {
+      releaseHolder()
+      clock.restore()
+      if (runDone) await runDone
+      mocha.dispose()
     }
   })
 })
