@@ -129,6 +129,13 @@ class VitestPlugin extends CiPlugin {
    */
   #lineCoverage
 
+  /**
+   * The threads that instrument modules for line coverage in the main process, loaded there only.
+   *
+   * @type {typeof import('../../dd-trace/src/ci-visibility/line-coverage/instrument-pool') | undefined}
+   */
+  #instrumentPool
+
   /** @type {WeakMap<object, object>} line coverage of running tests, by span */
   #lineCoverageTests = new WeakMap()
 
@@ -709,13 +716,21 @@ class VitestPlugin extends CiPlugin {
   }
 
   #subscribeToLineCoverage () {
+    this.addSub('ci:vitest:line-coverage:instrument-main:start', ({ repositoryRoot }) => {
+      this.#lineCoverage ??= require('../../dd-trace/src/ci-visibility/line-coverage')
+      this.#lineCoverage.setRoot(repositoryRoot)
+      this.#instrumentPool ??= require('../../dd-trace/src/ci-visibility/line-coverage/instrument-pool')
+      this.#instrumentPool.startInstrumentThreads(this.#lineCoverage.getDefaultCacheDirectory())
+    })
+
     // In the main process, with the code a worker runs and its map: the workers then run it as it comes.
     this.addSub('ci:vitest:line-coverage:instrument-main', (ctx) => {
       this.#lineCoverage ??= require('../../dd-trace/src/ci-visibility/line-coverage')
       const lineCoverage = this.#lineCoverage
       lineCoverage.setRoot(ctx.repositoryRoot)
       if (!lineCoverage.shouldInstrument(ctx.filename) || lineCoverage.isInstrumented(ctx.code)) return
-      ctx.code = lineCoverage.instrumentSource(ctx.code, ctx.filename, {
+      this.#instrumentPool ??= require('../../dd-trace/src/ci-visibility/line-coverage/instrument-pool')
+      ctx.code = this.#instrumentPool.instrumentSourceInThreads(ctx.code, ctx.filename, {
         isModule: true,
         sourceMap: ctx.sourceMap,
         cacheDirectory: lineCoverage.getDefaultCacheDirectory(),

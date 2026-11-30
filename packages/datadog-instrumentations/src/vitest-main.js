@@ -121,6 +121,7 @@ const tinyPoolClassWrappers = new WeakMap()
 const itrSkippedSuitesCh = channel('ci:vitest:itr:skipped-suites')
 const skippableSuitesCh = channel('ci:vitest:test-suite:skippable')
 const lineCoverageInstrumentMainCh = channel('ci:vitest:line-coverage:instrument-main')
+const lineCoverageInstrumentMainStartCh = channel('ci:vitest:line-coverage:instrument-main:start')
 const lineCoverageCacheKeyCh = channel('ci:vitest:line-coverage:cache-key')
 
 /** @type {string | undefined} the repository whose modules are instrumented for line coverage, while it is on */
@@ -131,6 +132,9 @@ let lineCoverageCacheKey
 
 /** @type {WeakSet<object>} the Vite environments whose transformed modules are instrumented */
 const lineCoverageEnvironments = new WeakSet()
+
+/** @type {WeakMap<object, Promise<void>>} transform results being instrumented, or instrumented, by their result */
+const instrumentedTransformResults = new WeakMap()
 
 /**
  * Part of the key Vitest files a transformed module under in its module cache, which outlives the run. While
@@ -189,7 +193,13 @@ function wrapTransformRequest (environment) {
   shimmer.wrap(environment, 'transformRequest', transformRequest => async function (url) {
     const result = await transformRequest.apply(this, arguments)
     if (result && lineCoverageRoot !== undefined && lineCoverageInstrumentMainCh.hasSubscribers) {
-      await instrumentTransformResult(this, url, result)
+      // Requests for a module that is being transformed get the same result, and each would instrument it again.
+      let instrumented = instrumentedTransformResults.get(result)
+      if (instrumented === undefined) {
+        instrumented = instrumentTransformResult(this, url, result)
+        instrumentedTransformResults.set(result, instrumented)
+      }
+      await instrumented
     }
     return result
   })
@@ -197,7 +207,8 @@ function wrapTransformRequest (environment) {
 
 /**
  * Instruments the code of a transform result in place. Vite keeps the result as the module's, and Vitest sends
- * the workers the code it holds, so a later request for the module returns the instrumented code.
+ * the workers the code it holds, so a later request for the module returns the instrumented code. A subscriber
+ * that instruments the code in another thread leaves a promise of it.
  *
  * @param {{ moduleGraph?: { getModuleByUrl?: (url: string) => Promise<{ file?: string } | undefined> } }} environment
  * @param {string} url
@@ -218,7 +229,7 @@ async function instrumentTransformResult (environment, url, result) {
     sourceMap: map.mappings[0] === ';' ? { ...map, mappings: `AAAA,CAAA${map.mappings}` } : map,
   }
   lineCoverageInstrumentMainCh.publish(ctx)
-  result.code = ctx.code
+  result.code = await ctx.code
 }
 
 /**
@@ -922,6 +933,10 @@ async function runMainProcessSetup (
   }
   tiaRepositoryRoot = realpath(repositoryRoot)
   lineCoverageRoot = isLineCoverageEnabled ? repositoryRoot : undefined
+  // What instruments modules gets ready while the run is set up, before workers ask for the first module.
+  if (lineCoverageRoot !== undefined && lineCoverageInstrumentMainStartCh.hasSubscribers) {
+    lineCoverageInstrumentMainStartCh.publish({ repositoryRoot: lineCoverageRoot })
+  }
 
   const {
     knownTestsResponse,
