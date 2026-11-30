@@ -246,9 +246,12 @@ const githubWellKnownDiagnosticDirPatternsUnix = [
 ]
 const githubWellKnownDiagnosticDirPatternsWin = ['C:/actions-runner/*/_diag', 'C:/actions-runner/*/*/_diag']
 
-const githubJobIDRegex = /"job":\s*\{[\s\S]*?"v"\s*:\s*(\d+)(?:\.0)?/
+const githubJobStartRegex = /"job":\s*\{/
+const githubJobStartPrefixRegex = /"job":\s*$/
+const githubJobValueRegex = /"v"\s*:\s*(\d+)(?:\.0)?/
+const githubJobValueColonPrefixRegex = /"v"\s*:\s*$/
+const githubJobValueKeyPrefixRegex = /"v"\s*$/
 const WORKER_LOG_CHUNK_SIZE = 64 * 1024
-const WORKER_LOG_OVERLAP_SIZE = 4 * 1024
 
 /**
  * Streams a GitHub Actions worker diagnostic log in bounded chunks until the job ID is found.
@@ -261,26 +264,41 @@ function readJobIDFromWorkerLog (filePath) {
     fd = openSync(filePath, 'r')
     const buffer = Buffer.allocUnsafe(WORKER_LOG_CHUNK_SIZE)
     const decoder = new StringDecoder('utf8')
+    let foundJob = false
     let tail = ''
 
     while (true) {
       const bytesRead = readSync(fd, buffer, 0, WORKER_LOG_CHUNK_SIZE, null)
       const chunk = bytesRead > 0 ? decoder.write(buffer.subarray(0, bytesRead)) : decoder.end()
       if (chunk || (bytesRead === 0 && tail)) {
-        const windowText = tail + chunk
-        const match = windowText.match(githubJobIDRegex)
-        if (match?.[1]) {
-          const matchEnd = (match.index ?? 0) + match[0].length
-          if (bytesRead === 0 || matchEnd < windowText.length || match[0].endsWith('.0')) {
-            return match[1]
+        let searchText = tail + chunk
+
+        if (!foundJob) {
+          const jobMatch = searchText.match(githubJobStartRegex)
+          if (!jobMatch) {
+            tail = githubJobStartPrefixRegex.test(searchText) ? '"job":' : searchText.slice(-5)
+            if (bytesRead === 0) break
+            continue
           }
-          // Digits ended right on the chunk boundary; carry a compact prefix and the digits
-          // seen so far so the next chunk can append any remaining digits before returning.
-          tail = `"job":{"v":${match[1]}`
+          foundJob = true
+          searchText = searchText.slice((jobMatch.index ?? 0) + jobMatch[0].length)
+        }
+
+        const valueMatch = searchText.match(githubJobValueRegex)
+        if (valueMatch?.[1]) {
+          const matchEnd = (valueMatch.index ?? 0) + valueMatch[0].length
+          if (bytesRead === 0 || matchEnd < searchText.length || valueMatch[0].endsWith('.0')) {
+            return valueMatch[1]
+          }
+          // Digits ended right on the chunk boundary; carry the digits seen so far so the next
+          // chunk can append any remaining digits before returning.
+          tail = `"v":${valueMatch[1]}`
+        } else if (githubJobValueColonPrefixRegex.test(searchText)) {
+          tail = '"v":'
+        } else if (githubJobValueKeyPrefixRegex.test(searchText)) {
+          tail = '"v"'
         } else {
-          tail = windowText.length > WORKER_LOG_OVERLAP_SIZE
-            ? windowText.slice(-WORKER_LOG_OVERLAP_SIZE)
-            : windowText
+          tail = searchText.slice(-2)
         }
       }
       if (bytesRead === 0) break

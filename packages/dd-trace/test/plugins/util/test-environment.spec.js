@@ -775,6 +775,61 @@ describe('getJobIDFromDiagFile Windows branch', () => {
     sinon.assert.calledOnce(closeSyncStub)
   })
 
+  it('preserves a job section larger than 4 KB when the first digit begins in the next chunk', () => {
+    process.env.RUNNER_TEMP = 'C:/runner_large_section/work/_temp'
+    existsSyncStub.withArgs('C:/runner_large_section/work/_temp').returns(true)
+    readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+      { isFile: () => true, name: 'Worker_large_section.log' },
+    ])
+    const jobSectionBeforeDigits = `"job": {\n"details": "${'x'.repeat(5 * 1024)}",\n"v": `
+    const prefix = 'a'.repeat(64 * 1024 - jobSectionBeforeDigits.length)
+    stubLogFile(
+      'C:/actions-runner/_diag/Worker_large_section.log',
+      `${prefix}${jobSectionBeforeDigits}9876543210\n}`
+    )
+
+    assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
+    sinon.assert.calledTwice(readSyncStub)
+    sinon.assert.calledOnce(closeSyncStub)
+  })
+
+  it('preserves job section state across multiple 64 KB chunks and ignores earlier "v" fields', () => {
+    process.env.RUNNER_TEMP = 'C:/runner_multi_chunk/work/_temp'
+    existsSyncStub.withArgs('C:/runner_multi_chunk/work/_temp').returns(true)
+    readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+      { isFile: () => true, name: 'Worker_multi_chunk.log' },
+    ])
+    stubLogFile(
+      'C:/actions-runner/_diag/Worker_multi_chunk.log',
+      `"v": 111111\n"job": {\n"payload": "${'x'.repeat(70 * 1024)}",\n"v": 9876543210\n}`
+    )
+
+    assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
+    sinon.assert.calledTwice(readSyncStub)
+    sinon.assert.calledOnce(closeSyncStub)
+  })
+
+  for (const [label, chunk1Tail, chunk2Head] of [
+    ['split "job": opener token', '"jo', 'b": {"v": 9876543210}'],
+    ['split "job": whitespace before brace', '"job":   ', '   {"v": 9876543210}'],
+    ['split "v" key token', '"job": {"v', '": 9876543210}'],
+    ['split "v" whitespace before colon', '"job": {"v"   ', '   : 9876543210}'],
+  ]) {
+    it(`handles chunk boundary for ${label}`, () => {
+      process.env.RUNNER_TEMP = 'C:/runner_split_token/work/_temp'
+      existsSyncStub.withArgs('C:/runner_split_token/work/_temp').returns(true)
+      readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+        { isFile: () => true, name: 'Worker_split_token.log' },
+      ])
+      const prefix = 'a'.repeat(64 * 1024 - chunk1Tail.length)
+      stubLogFile('C:/actions-runner/_diag/Worker_split_token.log', `${prefix}${chunk1Tail}${chunk2Head}`)
+
+      assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
+      sinon.assert.calledTwice(readSyncStub)
+      sinon.assert.calledOnce(closeSyncStub)
+    })
+  }
+
   it('skips unreadable Worker log files without throwing and continues to the next log', () => {
     process.env.RUNNER_TEMP = 'C:/runner_eacces/work/_temp'
     existsSyncStub.withArgs('C:/runner_eacces/work/_temp').returns(true)

@@ -86,10 +86,7 @@ const skipVitestWorkerInit = shouldSkipVitestWorkerInit()
 const shouldInitializeTracer = shouldInit && !skipVitestWorkerInit
 const tracer = shouldInitializeTracer
   ? require('../packages/dd-trace')
-  : {
-      init () {},
-      use () {},
-    }
+  : createLazyNoopTracer()
 
 if (shouldInitializeTracer) {
   tracer.use('fs', false)
@@ -98,6 +95,49 @@ if (shouldInitializeTracer) {
 }
 
 module.exports = tracer
+
+function createLazyNoopTracer () {
+  let noopTracer
+  const getNoopTracer = () => {
+    if (!noopTracer) {
+      const NoopProxy = require('../packages/dd-trace/src/noop/proxy')
+      noopTracer = new NoopProxy()
+      noopTracer.tracer = proxy
+      noopTracer.default = proxy
+    }
+    return noopTracer
+  }
+
+  const proxy = new Proxy({}, {
+    get (_target, prop, receiver) {
+      if (prop === 'then') return
+      return Reflect.get(getNoopTracer(), prop, receiver)
+    },
+    set (_target, prop, value) {
+      return Reflect.set(getNoopTracer(), prop, value)
+    },
+    has (_target, prop) {
+      return Reflect.has(getNoopTracer(), prop)
+    },
+    ownKeys () {
+      return Reflect.ownKeys(getNoopTracer())
+    },
+    getOwnPropertyDescriptor (_target, prop) {
+      return Reflect.getOwnPropertyDescriptor(getNoopTracer(), prop)
+    },
+    defineProperty (_target, prop, descriptor) {
+      return Reflect.defineProperty(getNoopTracer(), prop, descriptor)
+    },
+    deleteProperty (_target, prop) {
+      return Reflect.deleteProperty(getNoopTracer(), prop)
+    },
+    getPrototypeOf () {
+      return Reflect.getPrototypeOf(getNoopTracer())
+    },
+  })
+
+  return proxy
+}
 
 function shouldSkipVitestWorkerInit () {
   return getValueFromEnvSources('DD_VITEST_WORKER') &&
