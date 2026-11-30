@@ -618,6 +618,9 @@ class MochaPlugin extends CiPlugin {
       }
       const testSuite = getTestSuitePath(suiteFile, this.sourceRoot)
       const testSuiteSpan = this._testSuiteSpansByTestSuite.get(testSuite)
+      if (!testSuiteSpan) {
+        return
+      }
 
       if (!coverageFiles.length) {
         this.telemetry.count(TELEMETRY_CODE_COVERAGE_EMPTY)
@@ -896,7 +899,7 @@ class MochaPlugin extends CiPlugin {
       const span = ctx.currentStore?.span
 
       if (err && span) {
-        if (err.constructor.name === 'Pending' && !this.forbidPending) {
+        if (err.constructor?.name === 'Pending' && !this.forbidPending) {
           span.setTag(TEST_STATUS, 'skip')
         } else {
           span.setTag(TEST_STATUS, 'fail')

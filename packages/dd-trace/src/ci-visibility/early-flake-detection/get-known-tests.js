@@ -39,21 +39,48 @@ function mergeKnownTests (aggregate, page) {
   for (const [moduleName, suites] of Object.entries(page)) {
     if (!suites) continue
 
-    if (!aggregate[moduleName]) {
+    if (!Object.hasOwn(aggregate, moduleName) || !aggregate[moduleName]) {
       aggregate[moduleName] = suites
       continue
     }
 
+    const aggregateModule = aggregate[moduleName]
     for (const [suiteName, tests] of Object.entries(suites)) {
       if (!tests || tests.length === 0) continue
 
-      aggregate[moduleName][suiteName] = aggregate[moduleName][suiteName]
-        ? [...aggregate[moduleName][suiteName], ...tests]
-        : tests
+      if (Object.hasOwn(aggregateModule, suiteName) && Array.isArray(aggregateModule[suiteName])) {
+        const existingTests = aggregateModule[suiteName]
+        for (let i = 0; i < tests.length; i++) {
+          existingTests.push(tests[i])
+        }
+      } else {
+        aggregateModule[suiteName] = tests
+      }
     }
   }
 
   return aggregate
+}
+
+/**
+ * Validates that a filesystem-cached known tests payload has the expected shape.
+ *
+ * @param {unknown} data
+ */
+function isValidCachedKnownTests (data) {
+  if (data === null) return true
+  if (typeof data !== 'object' || Array.isArray(data)) return false
+  for (const suites of Object.values(data)) {
+    if (suites === null) continue
+    if (typeof suites !== 'object' || Array.isArray(suites)) return false
+    for (const tests of Object.values(suites)) {
+      if (!Array.isArray(tests)) return false
+      for (const testName of tests) {
+        if (typeof testName !== 'string') return false
+      }
+    }
+  }
+  return true
 }
 
 function parseJsonResponse (rawJson) {
@@ -108,7 +135,7 @@ function getKnownTests ({
       custom,
       cacheKey: activeCacheKey,
     }, cb)
-  }, done)
+  }, done, undefined, isValidCachedKnownTests)
 }
 
 /**
