@@ -94,6 +94,7 @@ const tracerMetrics = telemetryMetrics.manager.namespace('tracers')
  * @typedef {'remote_config' | 'calculated'} RevertibleTelemetrySource
  * @typedef {Exclude<import('./startup').StartOrigin, 'code'>} StartupEnvOrigin
  * @typedef {[typeof process.env | undefined, StartupEnvOrigin, string | undefined]} StartupEnvSource
+ * @typedef {{ parsed: unknown, transformed: unknown }} StartupHostResult
  * @typedef {import('../../../../index').TracerOptions} TracerOptions
  * @typedef {import('./config-types').ConfigKey} ConfigKey
  * @typedef {import('./config-types').ConfigPath} ConfigPath
@@ -249,10 +250,11 @@ function resolvePortableOptions (entries, root) {
   const codeRules = getCoreArtifacts(DD_MAJOR).config?.codeRules
   if (codeRules === undefined) return
 
-  /** @type {Record<string, import('./prepare-core-manifest').PreparedDefinition[]>} */
-  const selected = Object.create(null)
-  /** @type {import('./startup').StartEntry[] | undefined} */
-  let inputs
+  /**
+   * @type {{ entries: import('./startup').StartEntry[],
+   *   rules: Record<string, import('./prepare-core-manifest').PreparedDefinition[]> } | undefined}
+   */
+  let selected
   for (const [name, value] of entries) {
     const fullName = root ? `${root}.${name}` : name
     const entry = optionsTable[fullName]
@@ -264,36 +266,40 @@ function resolvePortableOptions (entries, root) {
     if (rule === undefined || (rule.asciiOnly && typeof value === 'string' && /[\u0080-\uFFFF]/.test(value))) {
       continue
     }
+    if (typeof value !== 'string' && typeof value !== 'boolean' &&
+      (typeof value !== 'number' || Number.isNaN(value))) {
+      continue
+    }
+    if (selected === undefined) {
+      if (!hasStartupResolver(DD_MAJOR, log)) {
+        return
+      }
+      selected = { entries: [], rules: Object.create(null) }
+    }
 
-    /** @type {import('./startup').WireValue | undefined} */
+    /** @type {import('./startup').WireValue} */
     let encoded
     if (typeof value === 'string') {
       encoded = { kind: 'string', value }
     } else if (typeof value === 'boolean') {
       encoded = { kind: 'boolean', value }
-    } else if (typeof value === 'number') {
-      if (Number.isFinite(value)) {
-        if (Object.is(value, -0) && (entry.type === 'INT' || entry.type === 'DECIMAL')) {
-          // JSON serializes negative zero as zero. The core's numeric parser can preserve the sign.
-          encoded = { kind: 'string', value: '-0' }
-        } else {
-          encoded = { kind: 'number', value }
-        }
-      } else if (!Number.isNaN(value)) {
-        encoded = { kind: 'number', value: value < 0 ? '-Infinity' : 'Infinity' }
-      }
+    } else if (!Number.isFinite(value)) {
+      encoded = { kind: 'number', value: value < 0 ? '-Infinity' : 'Infinity' }
+    } else if (Object.is(value, -0) && (entry.type === 'INT' || entry.type === 'DECIMAL')) {
+      // JSON serializes negative zero as zero. The core's numeric parser can preserve the sign.
+      encoded = { kind: 'string', value: '-0' }
+    } else {
+      encoded = { kind: 'number', value }
     }
-    if (encoded) {
-      inputs ??= []
-      inputs.push({ name: fullName, value: encoded })
-      selected[entry.canonicalName] = rule.definitions
-    }
+    selected.entries.push({ name: fullName, value: encoded })
+    selected.rules[entry.canonicalName] = rule.definitions
   }
-  if (inputs === undefined) {
+  if (selected === undefined) {
     return
   }
 
-  const snapshot = resolveStartup([{ origin: 'code', entries: inputs }], DD_MAJOR, undefined, log, selected)
+  const snapshot = resolveStartup([{ origin: 'code', entries: selected.entries }],
+    DD_MAJOR, undefined, log, selected.rules)
   if (snapshot === undefined) return
 
   /** @type {Map<string, ResolvedOption>} */
@@ -458,18 +464,41 @@ class Config extends ConfigBase {
       return
     }
 
-    const layers = sources.map(([source, origin, configId]) => {
+    /** @type {Array<{ origin: StartupEnvOrigin, configId?: string, entries: Array<[string, string]> }>} */
+    const batches = []
+    for (const [source, origin, configId] of sources) {
       const entries = /** @type {Array<[string, string]>} */ (Object.entries(getEnvironmentVariables(source, true)))
-      return { origin, entries: entries.map(([name, value]) => ({ name, value, config_id: configId })) }
-    })
-    const snapshot = resolveStartup(layers, DD_MAJOR, transformEnvironment, log)
-    if (snapshot) {
-      this.#applyStartupSnapshot(snapshot)
-    } else {
-      for (const { origin, entries } of layers) {
-        for (const { name, value, config_id: configId } of entries) {
-          this.#applyEnv(name, value, origin, configId)
-        }
+      if (entries.length > 0) {
+        batches.push({ origin, configId, entries })
+      }
+    }
+    if (batches.length === 0) {
+      return
+    }
+
+    /** @type {Map<string, StartupHostResult> | undefined} */
+    let hostResults
+    if (hasStartupResolver(DD_MAJOR, log)) {
+      const layers = batches.map(({ origin, configId, entries }) => ({
+        origin,
+        entries: entries.map(([name, value]) => ({ name, value, config_id: configId })),
+      }))
+      /** @type {import('./startup').HostTransformer} */
+      const transform = (name, parsed, origin) => {
+        const transformed = transformEnvironment(name, parsed, origin)
+        hostResults ??= new Map()
+        hostResults.set(`${origin}:${name}`, { parsed, transformed })
+        return transformed
+      }
+      const snapshot = resolveStartup(layers, DD_MAJOR, transform, log)
+      if (snapshot) {
+        this.#applyStartupSnapshot(snapshot)
+        return
+      }
+    }
+    for (const { origin, configId, entries } of batches) {
+      for (const [name, value] of entries) {
+        this.#applyEnv(name, value, origin, configId, hostResults?.get(`${origin}:${name}`))
       }
     }
   }
@@ -479,7 +508,7 @@ class Config extends ConfigBase {
    */
   #applyOrderedStartupEnvs (sources) {
     let resolve
-    /** @type {{ parsed: unknown, transformed: unknown } | undefined} */
+    /** @type {StartupHostResult | undefined} */
     let hostResult
     /** @type {import('./startup').HostTransformer} */
     const transform = (name, value, origin) => {
@@ -554,7 +583,7 @@ class Config extends ConfigBase {
    * @param {string} value
    * @param {StartupEnvOrigin | 'remote_config'} source
    * @param {string} [configId]
-   * @param {{ parsed: unknown, transformed: unknown }} [hostResult]
+   * @param {StartupHostResult} [hostResult]
    */
   #applyEnv (name, value, source, configId, hostResult) {
     const entry = configurationsTable[name]
