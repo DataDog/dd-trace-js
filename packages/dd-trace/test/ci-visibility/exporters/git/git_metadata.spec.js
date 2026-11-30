@@ -237,6 +237,81 @@ describe('git_metadata', () => {
     })
   })
 
+  it('keeps concurrent packfile uploads isolated so one failure cannot delete another run\'s packs', async () => {
+    const isolatedTmpDir = fs.mkdtempSync(`${os.tmpdir()}/dd-git-pack-concurrent-`)
+    const packCallbacks = []
+    const concurrentRequestStub = sinon.stub().callsFake((_payload, options, callback) => {
+      if (options.path.endsWith('/search_commits')) {
+        callback(null, JSON.stringify({ data: [] }), 200)
+        return
+      }
+      packCallbacks.push(callback)
+    })
+
+    const randomStub = sinon.stub(Math, 'random').returns(0.5)
+    const tmpdirStub = sinon.stub(os, 'tmpdir').returns(isolatedTmpDir)
+
+    try {
+      const gitUtil = proxyquire('../../../../src/plugins/util/git', {
+        'node:child_process': {
+          execFileSync: (_cmd, args) => {
+            const targetPath = args[args.length - 1]
+            for (const sha of latestCommits) {
+              fs.writeFileSync(`${targetPath}-${sha}.pack`, `pack-${sha}`)
+              fs.writeFileSync(`${targetPath}-${sha}.idx`, `idx-${sha}`)
+            }
+            return Buffer.from(`${latestCommits.join('\n')}\n`)
+          },
+        },
+      })
+
+      const concurrentGitMetadata = proxyquire('../../../../src/ci-visibility/exporters/git/git_metadata', {
+        '../../../config': () => fakeConfig,
+        '../../../exporters/common/request': concurrentRequestStub,
+        '../../../plugins/util/git': {
+          getLatestCommits: getLatestCommitsStub,
+          getRepositoryUrl: getRepositoryUrlStub,
+          getCommitsRevList: getCommitsRevListStub,
+          generatePackFilesForCommits: gitUtil.generatePackFilesForCommits,
+          isShallowRepository: isShallowRepositoryStub,
+          unshallowRepository: unshallowRepositoryStub,
+          fetchHeadCommitSha: fetchHeadCommitShaStub,
+          isGitAvailable: () => true,
+        },
+      })
+
+      const runA = new Promise(resolve => {
+        concurrentGitMetadata.sendGitMetadata(
+          new URL('https://api.test.com'), { isEvpProxy: false }, '', resolve
+        )
+      })
+      const runB = new Promise(resolve => {
+        concurrentGitMetadata.sendGitMetadata(
+          new URL('https://api.test.com'), { isEvpProxy: false }, '', resolve
+        )
+      })
+
+      assert.strictEqual(packCallbacks.length, 2)
+      // Fail run A's first pack upload, triggering cleanup of run A's packfiles while run B is in flight.
+      packCallbacks[0](Object.assign(new Error('502 Bad Gateway'), { status: 502 }), null, 502)
+      const errA = await runA
+      assert.match(errA.message, /Could not upload packfiles: status code 502/)
+
+      // Complete run B's first and second pack uploads; run B's files must still exist until B finishes.
+      packCallbacks[1](null, '', 204)
+      assert.strictEqual(packCallbacks.length, 3)
+      packCallbacks[2](null, '', 204)
+
+      const errB = await runB
+      assert.strictEqual(errB, null)
+      assert.deepStrictEqual(fs.readdirSync(isolatedTmpDir), [])
+    } finally {
+      randomStub.restore()
+      tmpdirStub.restore()
+      fs.rmSync(isolatedTmpDir, { recursive: true, force: true })
+    }
+  })
+
   it('should request to /api/v2/git/repository/search_commits and /api/v2/git/repository/packfile', (done) => {
     requestStub.onCall(0).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
     requestStub.onCall(1).callsArgWith(2, null, '', 204)

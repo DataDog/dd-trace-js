@@ -346,7 +346,6 @@ describe('generatePackFilesForCommits', () => {
   const fakeDirectory = getFakeDirectory()
 
   beforeEach(() => {
-    sinon.stub(Math, 'random').returns('0.1234')
     tmpdirStub = sinon.stub(os, 'tmpdir').returns(fakeDirectory)
     sinon.stub(process, 'cwd').returns('cwd')
     const realStatSync = fs.statSync
@@ -364,11 +363,15 @@ describe('generatePackFilesForCommits', () => {
   it('creates pack files in temporary path without using git cache', () => {
     const execFileSyncSpy = sinon.stub().returns(Buffer.from('commitSHA\n'))
     const cachedExecSpy = sinon.stub()
+    const randomUUID = sinon.stub().returns('11111111-2222-4333-8444-555555555555')
 
     const { generatePackFilesForCommits } = proxyquire('../../../src/plugins/util/git',
       {
         'node:child_process': {
           execFileSync: execFileSyncSpy,
+        },
+        'node:crypto': {
+          randomUUID,
         },
         './git-cache': {
           cachedExec: cachedExecSpy,
@@ -376,23 +379,29 @@ describe('generatePackFilesForCommits', () => {
       }
     )
 
-    const temporaryPath = path.join(fakeDirectory, '1234')
+    const temporaryPath = path.join(fakeDirectory, '11111111222243338444555555555555')
     const packFilesToUpload = generatePackFilesForCommits(['commitSHA'])
     assert.deepStrictEqual(packFilesToUpload, [`${temporaryPath}-commitSHA.pack`])
     sinon.assert.calledOnce(execFileSyncSpy)
     sinon.assert.notCalled(cachedExecSpy)
   })
 
-  it('creates pack files in cwd if the temporary path fails', () => {
+  it('creates pack files in cwd with an exclusive prefix if the temporary path fails', () => {
     const execFileSyncSpy = sinon.stub().onCall(0).throws().onCall(1).returns(Buffer.from('commitSHA\n'))
     const logError = sinon.spy()
+    const randomUUID = sinon.stub()
+      .onCall(0).returns('11111111-2222-4333-8444-555555555555')
+      .onCall(1).returns('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
 
-    const cwdPath = path.join('cwd', '1234')
+    const cwdPath = path.join('cwd', 'aaaaaaaabbbb4ccc8dddeeeeeeeeeeee')
 
     const { generatePackFilesForCommits } = proxyquire('../../../src/plugins/util/git',
       {
         'node:child_process': {
           execFileSync: execFileSyncSpy,
+        },
+        'node:crypto': {
+          randomUUID,
         },
         '../../log': { error: logError },
       }
@@ -401,6 +410,24 @@ describe('generatePackFilesForCommits', () => {
     const packFilesToUpload = generatePackFilesForCommits(['commitSHA'])
     assert.deepStrictEqual(packFilesToUpload, [`${cwdPath}-commitSHA.pack`])
     sinon.assert.notCalled(logError)
+  })
+
+  it('generates distinct hyphen-free packfile prefixes for concurrent invocations', () => {
+    sinon.stub(Math, 'random').returns(0.1234)
+    const execFileSyncSpy = sinon.stub().returns(Buffer.from('commitSHA\n'))
+
+    const { generatePackFilesForCommits } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFileSync: execFileSyncSpy },
+    })
+
+    const first = generatePackFilesForCommits(['commitSHA'])
+    const second = generatePackFilesForCommits(['commitSHA'])
+
+    assert.strictEqual(first.length, 1)
+    assert.strictEqual(second.length, 1)
+    assert.notStrictEqual(first[0], second[0])
+    assert.strictEqual(path.basename(first[0]).split('-')[1], 'commitSHA.pack')
+    assert.strictEqual(path.basename(second[0]).split('-')[1], 'commitSHA.pack')
   })
 
   it('reports an error when both packfile locations fail', () => {

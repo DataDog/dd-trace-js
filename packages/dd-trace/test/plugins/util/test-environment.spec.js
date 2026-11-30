@@ -724,6 +724,57 @@ describe('getJobIDFromDiagFile Windows branch', () => {
     sinon.assert.calledOnce(closeSyncStub)
   })
 
+  it('waits for remaining digits when a job ID value straddles the 64 KB chunk boundary', () => {
+    process.env.RUNNER_TEMP = 'C:/runner_digits_boundary/work/_temp'
+    existsSyncStub.withArgs('C:/runner_digits_boundary/work/_temp').returns(true)
+    readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+      { isFile: () => true, name: 'Worker_digits_boundary.log' },
+    ])
+    const markerBeforeDigits = '"job": {\n"v": 98765'
+    const prefix = 'a'.repeat(64 * 1024 - markerBeforeDigits.length)
+    stubLogFile(
+      'C:/actions-runner/_diag/Worker_digits_boundary.log',
+      `${prefix}${markerBeforeDigits}43210\n}`
+    )
+
+    assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
+    sinon.assert.calledTwice(readSyncStub)
+    sinon.assert.calledOnce(closeSyncStub)
+  })
+
+  it('matches digits straddling the 64 KB chunk boundary even when "job": { precedes the overlap window', () => {
+    process.env.RUNNER_TEMP = 'C:/runner_wide_boundary/work/_temp'
+    existsSyncStub.withArgs('C:/runner_wide_boundary/work/_temp').returns(true)
+    readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+      { isFile: () => true, name: 'Worker_wide_boundary.log' },
+    ])
+    const jobSectionBeforeDigits = `"job": {${' '.repeat(5 * 1024)}"v": 98765`
+    const prefix = 'a'.repeat(64 * 1024 - jobSectionBeforeDigits.length)
+    stubLogFile(
+      'C:/actions-runner/_diag/Worker_wide_boundary.log',
+      `${prefix}${jobSectionBeforeDigits}43210.0}`
+    )
+
+    assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
+    sinon.assert.calledTwice(readSyncStub)
+    sinon.assert.calledOnce(closeSyncStub)
+  })
+
+  it('returns the matched job ID when digits end right at EOF on a 64 KB boundary', () => {
+    process.env.RUNNER_TEMP = 'C:/runner_eof_boundary/work/_temp'
+    existsSyncStub.withArgs('C:/runner_eof_boundary/work/_temp').returns(true)
+    readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+      { isFile: () => true, name: 'Worker_eof_boundary.log' },
+    ])
+    const jobSection = '"job": {\n"v": 98765'
+    const prefix = 'a'.repeat(64 * 1024 - jobSection.length)
+    stubLogFile('C:/actions-runner/_diag/Worker_eof_boundary.log', `${prefix}${jobSection}`)
+
+    assert.strictEqual(getJobIDFromDiagFileWin(), '98765')
+    sinon.assert.calledTwice(readSyncStub)
+    sinon.assert.calledOnce(closeSyncStub)
+  })
+
   it('skips unreadable Worker log files without throwing and continues to the next log', () => {
     process.env.RUNNER_TEMP = 'C:/runner_eacces/work/_temp'
     existsSyncStub.withArgs('C:/runner_eacces/work/_temp').returns(true)

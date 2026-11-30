@@ -63,6 +63,55 @@ describe('test-optimization-cache', () => {
     assert.deepStrictEqual(fs.readdirSync(tempDir), [])
   })
 
+  it('swallows cleanup errors when both rename and temporary-file removal fail', () => {
+    const cachePath = path.join(tempDir, 'settings-cache.json')
+    process.env.DD_EXPERIMENTAL_TEST_OPT_SETTINGS_CACHE = cachePath
+
+    const cache = proxyquire('../../src/ci-visibility/test-optimization-cache', {
+      'node:fs': {
+        ...fs,
+        renameSync: () => {
+          throw new Error('EACCES')
+        },
+        rmSync: () => {
+          throw new Error('EBUSY')
+        },
+      },
+    })
+
+    cache.writeSettingsToCache({ itrEnabled: true })
+    assert.strictEqual(fs.existsSync(cachePath), false)
+  })
+
+  it('swallows cleanup errors during process exit for auto-generated cache files', () => {
+    const exitListeners = []
+    const originalOnce = process.once
+    process.once = (event, listener) => {
+      if (event === 'exit') {
+        exitListeners.push(listener)
+        return process
+      }
+      return originalOnce.call(process, event, listener)
+    }
+
+    try {
+      const cache = proxyquire('../../src/ci-visibility/test-optimization-cache', {
+        'node:fs': {
+          ...fs,
+          rmSync: () => {
+            throw new Error('EPERM')
+          },
+        },
+      })
+      const generatedPath = cache.setupSettingsCachePath()
+      assert.match(generatedPath, /\.json$/)
+      assert.strictEqual(exitListeners.length, 1)
+      exitListeners[0]()
+    } finally {
+      process.once = originalOnce
+    }
+  })
+
   it('removes auto-generated temp settings cache file on process exit', () => {
     const cachePath = execFileSync(
       process.execPath,

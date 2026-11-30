@@ -266,13 +266,22 @@ function readJobIDFromWorkerLog (filePath) {
     while (true) {
       const bytesRead = readSync(fd, buffer, 0, WORKER_LOG_CHUNK_SIZE, null)
       const chunk = bytesRead > 0 ? decoder.write(buffer.subarray(0, bytesRead)) : decoder.end()
-      if (chunk) {
+      if (chunk || (bytesRead === 0 && tail)) {
         const windowText = tail + chunk
         const match = windowText.match(githubJobIDRegex)
-        if (match?.[1]) return match[1]
-        tail = windowText.length > WORKER_LOG_OVERLAP_SIZE
-          ? windowText.slice(-WORKER_LOG_OVERLAP_SIZE)
-          : windowText
+        if (match?.[1]) {
+          const matchEnd = (match.index ?? 0) + match[0].length
+          if (bytesRead === 0 || matchEnd < windowText.length || match[0].endsWith('.0')) {
+            return match[1]
+          }
+          // Digits ended right on the chunk boundary; carry a compact prefix and the digits
+          // seen so far so the next chunk can append any remaining digits before returning.
+          tail = `"job":{"v":${match[1]}`
+        } else {
+          tail = windowText.length > WORKER_LOG_OVERLAP_SIZE
+            ? windowText.slice(-WORKER_LOG_OVERLAP_SIZE)
+            : windowText
+        }
       }
       if (bytesRead === 0) break
     }
