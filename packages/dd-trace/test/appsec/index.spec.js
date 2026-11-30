@@ -16,6 +16,7 @@ const {
   cookieParser,
   incomingHttpRequestStart,
   incomingHttpRequestEnd,
+  fastifyRequestHandle,
   passportVerify,
   passportUser,
   expressSession,
@@ -27,6 +28,7 @@ const {
   nextAppRouteResponse,
   expressProcessParams,
   routerParam,
+  routerRouteCreate,
   responseBody,
   responseWriteHead,
   responseSetHeader,
@@ -238,6 +240,7 @@ describe('AppSec Index', function () {
       assert.strictEqual(nextQueryParsed.hasSubscribers, false)
       assert.strictEqual(expressProcessParams.hasSubscribers, false)
       assert.strictEqual(routerParam.hasSubscribers, false)
+      assert.strictEqual(routerRouteCreate.hasSubscribers, false)
       assert.strictEqual(responseWriteHead.hasSubscribers, false)
       assert.strictEqual(responseSetHeader.hasSubscribers, false)
       assert.strictEqual(informationalResponse.hasSubscribers, false)
@@ -254,9 +257,22 @@ describe('AppSec Index', function () {
       assert.strictEqual(nextQueryParsed.hasSubscribers, true)
       assert.strictEqual(expressProcessParams.hasSubscribers, true)
       assert.strictEqual(routerParam.hasSubscribers, true)
+      assert.strictEqual(routerRouteCreate.hasSubscribers, true)
       assert.strictEqual(responseWriteHead.hasSubscribers, true)
       assert.strictEqual(responseSetHeader.hasSubscribers, true)
       assert.strictEqual(informationalResponse.hasSubscribers, true)
+    })
+
+    it('subscribes route capture only while AppSec and API Security are enabled', () => {
+      for (const enabled of [false, true, false]) {
+        assert.equal(fastifyRequestHandle.hasSubscribers, false)
+        config.appsec.DD_API_SECURITY_ENABLED = enabled
+        AppSec.enable(config)
+        AppSec.enable(config)
+        assert.equal(fastifyRequestHandle.hasSubscribers, enabled)
+        AppSec.disable()
+        assert.equal(fastifyRequestHandle.hasSubscribers, false)
+      }
     })
 
     it('should still subscribe to passportVerify if eventTracking is disabled', () => {
@@ -338,6 +354,7 @@ describe('AppSec Index', function () {
       assert.strictEqual(nextQueryParsed.hasSubscribers, false)
       assert.strictEqual(expressProcessParams.hasSubscribers, false)
       assert.strictEqual(routerParam.hasSubscribers, false)
+      assert.strictEqual(routerRouteCreate.hasSubscribers, false)
       assert.strictEqual(responseWriteHead.hasSubscribers, false)
       assert.strictEqual(responseSetHeader.hasSubscribers, false)
       assert.strictEqual(informationalResponse.hasSubscribers, false)

@@ -35,12 +35,11 @@ function getCanForwardDebuggerLogs (err, agentInfo) {
 }
 
 class AgentProxyCiVisibilityExporter extends CiVisibilityExporter {
-  constructor (config) {
+  constructor (config, prioritySampler) {
     super(config)
 
     const {
       tags,
-      prioritySampler,
       lookup,
       protocolVersion,
       headers,
@@ -83,6 +82,7 @@ class AgentProxyCiVisibilityExporter extends CiVisibilityExporter {
           url: this._url,
           tags,
           evpProxyPrefix,
+          isGzipCompatible: this._isGzipCompatible,
         })
         this._coverageWriter = new CoverageWriter({
           url: this._url,

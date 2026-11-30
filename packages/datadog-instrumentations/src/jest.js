@@ -3361,13 +3361,16 @@ function getCliWrapper (isNewJestVersion) {
         knownTestsResponse,
         testManagementTestsResponse,
         skippableSuitesResponse,
+        modifiedFilesResponse,
       } = await getTestOptimizationRequestResults({
         isKnownTestsEnabled,
         isTestManagementTestsEnabled,
         isSuitesSkippingEnabled,
+        isImpactedTestsEnabled,
         getKnownTests: () => getChannelPromise(knownTestsCh),
         getTestManagementTests: () => getChannelPromise(testManagementTestsCh),
         getSkippableSuites: () => getChannelPromise(skippableSuitesCh),
+        getModifiedFiles: () => getChannelPromise(modifiedFilesCh),
       })
 
       if (isKnownTestsEnabled) {
@@ -3422,7 +3425,8 @@ function getCliWrapper (isNewJestVersion) {
 
       if (isImpactedTestsEnabled) {
         try {
-          const { err, modifiedFiles: receivedModifiedFiles } = await getChannelPromise(modifiedFilesCh)
+          const { err, modifiedFiles: receivedModifiedFiles } =
+            modifiedFilesResponse || await getChannelPromise(modifiedFilesCh)
           if (!err) {
             modifiedFiles = receivedModifiedFiles
           }
@@ -4648,7 +4652,7 @@ function onMessageWrapper (onMessage) {
     const [code, data] = response
     if (code === JEST_WORKER_TRACE_PAYLOAD_CODE) { // datadog trace payload
       collectTestOptimizationSummariesFromTraces(data, { newTestsWithDynamicNames })
-      workerReportTraceCh.publish(data)
+      workerReportTraceCh.publish({ traces: data })
       return
     }
     if (code === JEST_WORKER_COVERAGE_PAYLOAD_CODE) { // datadog coverage payload
