@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import { describe, it } from 'mocha'
 import YAML from 'yaml'
 
+const junitActionPath = '../.github/actions/upload-junit-artifacts/action.yml'
+
 /**
  * @param {string} value
  */
@@ -20,7 +22,7 @@ const actions = [
   },
   {
     name: 'JUnit',
-    path: '../.github/actions/upload-junit-artifacts/action.yml',
+    path: junitActionPath,
     primary: `junit-${expression('inputs.id')}-attempt-${expression('github.run_attempt')}-` +
       `check-run-${expression('job.check_run_id')}`,
     retrySuffix: '-retry',
@@ -46,21 +48,19 @@ for (const { name, path, primary, retrySuffix } of actions) {
 }
 
 describe('JUnit artifact retention', () => {
-  const callers = [
-    'instrumentations/test',
-    'plugins/integration-test',
-    'plugins/integration-test-newest-lts',
-    'plugins/test',
-    'plugins/test-and-upstream',
-    'plugins/upstream',
-  ]
-  for (const path of callers) {
-    it(`passes failure status from the ${path} composite`, () => {
-      const action = YAML.parse(
-        fs.readFileSync(new URL(`../.github/actions/${path}/action.yml`, import.meta.url), 'utf8')
-      )
-      const upload = action.runs.steps.find(step => step.uses === './.github/actions/upload-junit-artifacts')
-      assert.strictEqual(upload.with.failed, expression("github.action_status == 'failure'"))
-    })
-  }
+  it('defaults to the enclosing composite failure status', () => {
+    const action = YAML.parse(fs.readFileSync(new URL(junitActionPath, import.meta.url), 'utf8'))
+    const failedDefault = expression("github.action_status == 'failure' && 'true' || 'false'")
+    const retention = expression(
+      "(inputs.failed == 'true' || job.status == 'failure' || github.run_attempt != '1') && 14 || 1"
+    )
+    const check = action.runs.steps.find(step => step.id === 'check')
+    const uploads = action.runs.steps.filter(step => step.uses?.startsWith('actions/upload-artifact@'))
+    const retentionOutput = expression('steps.check.outputs.retention_days')
+
+    assert.strictEqual(action.inputs.failed.default, failedDefault)
+    assert.strictEqual(check.env.RETENTION_DAYS, retention)
+    assert.match(check.run, /echo "retention_days=\$RETENTION_DAYS" >> "\$GITHUB_OUTPUT"/)
+    assert.deepStrictEqual(uploads.map(step => step.with['retention-days']), [retentionOutput, retentionOutput])
+  })
 })

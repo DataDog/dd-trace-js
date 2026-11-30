@@ -7,7 +7,8 @@ inputs:
     required: true
   failed:
     description: Whether an enclosing composite action has failed
-    default: 'false'
+    # The runner evaluates defaults in the caller's context before starting this composite.
+    default: ${{ github.action_status == 'failure' && 'true' || 'false' }}
 
 runs:
   using: composite

@@ -28,5 +28,4 @@ runs:
     - uses: ./.github/actions/upload-junit-artifacts
       if: "!cancelled()"
       with:
-        failed: ${{ github.action_status == 'failure' }}
         id: ${{ github.job }}-instrumentation${{ inputs.suffix != '' && format('-{0}', inputs.suffix) || '' }}
