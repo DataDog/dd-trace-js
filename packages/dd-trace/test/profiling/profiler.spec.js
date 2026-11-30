@@ -668,7 +668,7 @@ describe('profiler', function () {
       sinon.assert.calledOnce(exporter.export)
     })
 
-    it('should keep the configured source code and function resource attributes in OTLP profiles', async () => {
+    it('should keep the configured source code, function and Azure resource attributes in OTLP profiles', async () => {
       const pprof = require('@datadog/pprof')
       initProfiler({
         '@datadog/pprof': {
@@ -694,9 +694,13 @@ describe('profiler', function () {
         service: 'otlp-service',
         'faas.name': 'configured-function',
         'vcs.ref.head.revision': 'def456',
+        'cloud.account.id': 'configured-subscription',
       }
 
       process.env.AWS_LAMBDA_FUNCTION_NAME = 'lambda-function'
+      // An Azure App Service app
+      process.env.WEBSITE_SITE_NAME = 'website_name'
+      process.env.WEBSITE_OWNER_NAME = 'subscription_id+resource_group-regionwebspace'
       try {
         await profiler.start(makeStartOptions({ service: 'otlp-service', tags }))
         clock.tick(interval)
@@ -705,6 +709,8 @@ describe('profiler', function () {
         }
       } finally {
         delete process.env.AWS_LAMBDA_FUNCTION_NAME
+        delete process.env.WEBSITE_SITE_NAME
+        delete process.env.WEBSITE_OWNER_NAME
       }
 
       sinon.assert.calledOnce(exporter.export)
@@ -717,6 +723,13 @@ describe('profiler', function () {
       assert.strictEqual(resource['vcs.ref.head.revision'].stringValue, 'def456')
       // The resolved Git metadata isn't mixed into the configured source code
       assert.strictEqual(resource['vcs.repository.url.full'], undefined)
+      // The Azure metadata, except where configured
+      assert.strictEqual(resource['cloud.platform'].stringValue, 'azure.app_service')
+      assert.strictEqual(
+        resource['cloud.resource_id'].stringValue,
+        '/subscriptions/subscription_id/resourcegroups/resource_group/providers/microsoft.web/sites/website_name'
+      )
+      assert.strictEqual(resource['cloud.account.id'].stringValue, 'configured-subscription')
     })
 
     it('should export a cycle as one OTLP request with OTLP export enabled', async () => {
