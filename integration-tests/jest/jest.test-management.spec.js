@@ -67,7 +67,6 @@ const supportsImportedGlobals = JEST_VERSION === 'latest' || satisfies(JEST_VERS
 const supportsConcurrentSnapshots = JEST_VERSION === 'latest' || satisfies(JEST_VERSION, '>=28.0.0')
 // Jest resets the snapshot state of retried tests since 24.9.0
 const itIfRetriesResetSnapshots = JEST_VERSION === 'latest' || satisfies(JEST_VERSION, '>=24.9.0') ? it : it.skip
-const shouldInstallJestEnvironmentJsdom = JEST_VERSION === 'latest' || Number(JEST_VERSION.split('.')[0]) >= 28
 
 // TODO: add ESM tests
 describe(`jest@${JEST_VERSION} commonJS`, () => {
@@ -76,16 +75,11 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
   let cwd
   useSandbox([
     `jest@${JEST_VERSION}`,
-    `jest-jasmine2@${JEST_VERSION}`,
     `babel-jest@${JEST_VERSION}`,
-    // jest-environment-jsdom is included in older versions of jest
-    shouldInstallJestEnvironmentJsdom ? `jest-environment-jsdom@${JEST_VERSION}` : '',
     // jest-circus is not included in older versions of jest
     JEST_VERSION !== 'latest' ? `jest-circus@${JEST_VERSION}` : '',
     ...getBabelDependencies(JEST_VERSION),
-    '@happy-dom/jest-environment',
     'jest-image-snapshot',
-    'office-addin-mock',
   ].filter(Boolean), true)
 
   before(function () {
