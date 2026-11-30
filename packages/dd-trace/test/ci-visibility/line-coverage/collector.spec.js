@@ -85,3 +85,48 @@ describe('line coverage of initialiser lines', () => {
     assert.deepStrictEqual(toLines(collector.sharedInit, collector), { [FILENAME]: [1, 3, 4, 5, 6, 7, 10] })
   })
 })
+
+describe('line coverage of a large module', () => {
+  it('records the lines of a module whose slots take more than a hundred words', () => {
+    // Function `i` starts on line 13 * i + 11, after ten empty lines, so a change of line between slots
+    // can take more than one digit of the slot table.
+    const functionCount = 1200
+    const gap = '\n'.repeat(10)
+    let source = ''
+    for (let i = 0; i < functionCount; i++) source += `${gap}function f${i} (x) {\n  return x + ${i}\n}\n`
+    source += `module.exports = [${Array.from({ length: functionCount }, (_, i) => `f${i}`).join(', ')}]\n`
+    const instrumented = instrumentSource(source, FILENAME, {})
+    const collector = new LineCoverageCollector()
+    let owner = collector.unowned
+    collector.resolveOwner = () => owner
+    const context = vm.createContext({})
+    collector.install(vm.runInContext('this', context))
+    const module = { exports: {} }
+    const evaluate = vm.runInContext(`(function (exports, require, module) {${instrumented}\n})`, context)
+    evaluate(module.exports, require, module)
+    collector.boundary()
+
+    const runTest = called => {
+      const test = collector.createOwner()
+      owner = test
+      collector.boundary()
+      for (const i of called) module.exports[i](1)
+      collector.boundary()
+      owner = collector.unowned
+      test.open = false
+      const lines = new LineSet()
+      collector.takeLines(test, lines)
+      return toLines(lines, collector)
+    }
+    // The file's initialiser lines, its declarations and its export, and the body of each function called.
+    const linesOf = called => {
+      const lines = [13 * functionCount + 1]
+      for (let i = 0; i < functionCount; i++) lines.push(13 * i + 11)
+      for (const i of called) lines.push(13 * i + 12)
+      return { [FILENAME]: lines.sort((a, b) => a - b) }
+    }
+
+    assert.deepStrictEqual(runTest([0, 1, 599, 1170, 1199]), linesOf([0, 1, 599, 1170, 1199]))
+    assert.deepStrictEqual(runTest([2, 1180]), linesOf([2, 1180]))
+  })
+})
