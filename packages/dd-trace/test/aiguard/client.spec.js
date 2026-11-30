@@ -133,7 +133,7 @@ describe('AI Guard client transport', () => {
 
   it('sends mcp_servers only when the list is not empty', async () => {
     const mcpServers = [{
-      id: 'mcp_1',
+      id: 'mcp_0f2f11f8cafdbcc5',
       managed_by: 'client',
       transport: 'stdio',
       command: 'uvx',

@@ -1623,9 +1623,9 @@ describe('AIGuard SDK', () => {
 
   describe('MCP servers', () => {
     const mcpServers = [{
-      id: 'mcp_1',
+      id: 'mcp_b77bc22583ac5006',
       managed_by: 'client',
-      url: 'https://mcp.example.com/mcp',
+      url: 'https://mcp.example.com',
       transport: 'streamable_http',
       tools: { search: 'search' },
     }]
@@ -1634,7 +1634,7 @@ describe('AIGuard SDK', () => {
       tool_calls: [{
         id: 'dd_mcp_1',
         function: { name: 'search', arguments: '{"q":"x"}' },
-        mcp: { server_id: 'mcp_1' },
+        mcp: { server_id: 'mcp_b77bc22583ac5006' },
       }],
     }]
     const allow = { body: { data: { attributes: { action: 'ALLOW', reason: 'OK', is_blocking_enabled: false } } } }
@@ -1683,7 +1683,7 @@ describe('AIGuard SDK', () => {
         enumerable: true,
         configurable: true,
       })
-      const servers = [{ id: 'mcp_1', managed_by: 'client', transport: 'stdio', command: 'uvx', tools }]
+      const servers = [{ id: 'mcp_b77bc22583ac5006', managed_by: 'client', transport: 'stdio', command: 'uvx', tools }]
 
       await aiguard.evaluate(mcpToolCall, { mcpServers: servers })
 
@@ -1744,7 +1744,7 @@ describe('AIGuard SDK', () => {
 
     it('sends the payload of earlier versions when mcpServers is not an array', async () => {
       mockRequest(allow)
-      const notAList = /** @type {never} */ (/** @type {unknown} */ ('mcp_1'))
+      const notAList = /** @type {never} */ (/** @type {unknown} */ ('mcp_b77bc22583ac5006'))
 
       await aiguard.evaluate(toolCall, { mcpServers: notAList })
 
