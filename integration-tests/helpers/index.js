@@ -1425,6 +1425,20 @@ function getRootSuite (suite) {
 }
 
 /**
+ * @param {import('mocha').Suite | undefined} suite
+ */
+function isSuiteBailing (suite) {
+  let current = suite
+  while (current) {
+    if (typeof current.bail === 'function' && current.bail()) {
+      return true
+    }
+    current = current.parent
+  }
+  return false
+}
+
+/**
  * @param {import('mocha').Test} test
  * @param {import('mocha').Suite | undefined} rootSuite
  */
@@ -1484,10 +1498,13 @@ function createParallelIt (
   function getState (suite) {
     if (!suiteStates.has(suite)) {
       suiteStates.set(suite, {
+        suite,
         launched: false,
+        closed: false,
         active: 0,
+        activeEntries: new Set(),
         waiting: [],
-        afterEachRegistered: false,
+        hooksRegistered: false,
       })
     }
     return suiteStates.get(suite)
@@ -1499,6 +1516,7 @@ function createParallelIt (
     entry.done = false
     entry.rejected = false
     state.active++
+    state.activeEntries.add(entry)
 
     const controller = new AbortController()
     let settled = false
@@ -1517,13 +1535,21 @@ function createParallelIt (
         entry.done = true
         if (isError) entry.rejected = true
       }
+      state.activeEntries.delete(entry)
       state.active--
       if (isError) {
         reject(value)
+        const configuredRetries = typeof entry.test?.retries === 'function' ? entry.test.retries() : 0
+        const maxRetries = Math.max(0, configuredRetries, entry.optsRetries ?? 0)
+        if (entry.observed && isSuiteBailing(state.suite) && entry.retryCount >= maxRetries) {
+          state.closed = true
+        }
         // Give Mocha a chance to enqueue a retry before another scenario
         // consumes the freed slot. A terminal failure resumes the queue on
         // the next turn without delaying successful scenarios.
-        setImmediate(() => flush(state))
+        if (!state.closed) {
+          setImmediate(() => flush(state))
+        }
       } else {
         flush(state)
         resolve(value)
@@ -1565,12 +1591,17 @@ function createParallelIt (
     Promise.resolve()
       .then(() => entry.fn(controller.signal, (fn) => { cleanupFn = fn }))
       .then(
-        (val) => finish(false, val),
-        (err) => finish(true, err)
+        (val) => {
+          if (!controller.signal.aborted) finish(false, val)
+        },
+        (err) => {
+          if (!controller.signal.aborted) finish(true, err)
+        }
       )
   }
 
   function flush (state) {
+    if (state.closed) return
     while (state.waiting.length > 0 && state.active < concurrency) {
       const { entry, resolve, reject } = state.waiting.shift()
       startNow(entry, state, resolve, reject)
@@ -1578,6 +1609,14 @@ function createParallelIt (
   }
 
   function schedule (entry, state, priority = false) {
+    if (state.closed) {
+      const bailError = new Error('Suite aborted before scenario started')
+      entry.done = true
+      entry.rejected = true
+      entry.promise = Promise.reject(bailError)
+      entry.promise.catch(() => {})
+      return
+    }
     entry.promise = new Promise((resolve, reject) => {
       if (state.active < concurrency) {
         startNow(entry, state, resolve, reject)
@@ -1592,10 +1631,35 @@ function createParallelIt (
     entry.promise.catch(() => {})
   }
 
-  function ensureCleanup (entry) {
+  function ensureCleanup (entry, reason) {
     if (entry.abortPromise) return entry.abortPromise
-    if (!entry.done && entry.abort) return entry.abort()
+    if (!entry.done && entry.abort) return entry.abort(reason)
     return null
+  }
+
+  function extendCleanupTimeout (ctx) {
+    const currentTimeout = ctx.timeout()
+    if (currentTimeout > 0) {
+      ctx.timeout(Math.max(currentTimeout, defaultStopProcTimeoutMs * 2 + 1_000))
+    }
+  }
+
+  async function abortSuite (state, reason) {
+    state.closed = true
+    const queued = state.waiting.splice(0)
+    for (const { entry, reject } of queued) {
+      entry.done = true
+      entry.rejected = true
+      reject(reason)
+    }
+    const cleanups = []
+    for (const activeEntry of Array.from(state.activeEntries)) {
+      const pending = ensureCleanup(activeEntry, reason)
+      if (pending) cleanups.push(pending)
+    }
+    if (cleanups.length > 0) {
+      await Promise.allSettled(cleanups)
+    }
   }
 
   return function it (name, fn, opts = {}) {
@@ -1603,11 +1667,13 @@ function createParallelIt (
     const entry = {
       name,
       fn: wrappedFn,
+      test: null,
       promise: null,
       done: false,
       observed: false,
       rejected: false,
       retryCount: 0,
+      optsRetries: opts.retries,
       timeoutMs: 0,
       abort: null,
       abortPromise: null,
@@ -1619,6 +1685,7 @@ function createParallelIt (
         this.retries(opts.retries)
       }
       const currentTest = this.test
+      entry.test = currentTest
       entriesByTest.set(currentTest, entry)
       const suite = currentTest.parent
       const state = getState(suite)
@@ -1683,21 +1750,33 @@ function createParallelIt (
     }
 
     const state = getState(suite)
-    if (!state.afterEachRegistered && typeof suite?.afterEach === 'function') {
-      state.afterEachRegistered = true
-      suite.afterEach('cleanup timed-out parallel scenario', async function () {
-        const testEntry = entriesByTest.get(this.currentTest)
-        if (!testEntry) return
-        const pendingCleanup = ensureCleanup(testEntry)
-        if (!pendingCleanup) return
-        const currentTimeout = this.timeout()
-        if (currentTimeout > 0) {
-          this.timeout(Math.max(currentTimeout, defaultStopProcTimeoutMs * 2 + 1_000))
-        }
-        await pendingCleanup
-      })
+    if (!state.hooksRegistered) {
+      state.hooksRegistered = true
+      if (typeof suite?.afterEach === 'function') {
+        suite.afterEach('cleanup parallel scenario', async function () {
+          const testEntry = entriesByTest.get(this.currentTest)
+          const pendingCleanup = testEntry ? ensureCleanup(testEntry) : null
+          const shouldBail = this.currentTest?.state === 'failed' && isSuiteBailing(suite)
+          if (!pendingCleanup && !shouldBail) return
+          extendCleanupTimeout(this)
+          if (pendingCleanup) {
+            await pendingCleanup
+          }
+          if (shouldBail) {
+            await abortSuite(state, new Error('Mocha bailed'))
+          }
+        })
+      }
+      if (typeof suite?.afterAll === 'function') {
+        suite.afterAll('cleanup remaining parallel scenarios', async function () {
+          if (state.waiting.length === 0 && state.activeEntries.size === 0) return
+          extendCleanupTimeout(this)
+          await abortSuite(state, new Error('Suite ended before scenario completed'))
+        })
+      }
     }
 
+    entry.test = test
     entriesByTest.set(test, entry)
     return test
   }
@@ -1751,7 +1830,9 @@ function withReceiver (fn) {
             procs.push(lastProc)
           }
           try {
-            await Promise.allSettled(procs.map(proc => stopProc(proc)))
+            const results = await Promise.allSettled(procs.map(proc => stopProc(proc)))
+            const failedStop = results.find(result => result.status === 'rejected')
+            if (failedStop) throw failedStop.reason
           } finally {
             await startPromise?.catch(() => {})
             if (receiverStarted) {

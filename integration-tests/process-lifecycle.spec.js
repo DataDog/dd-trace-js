@@ -251,6 +251,48 @@ describe('withReceiver', () => {
     }
   })
 
+  posixIt('propagates subprocess cleanup failures and still stops the receiver', async () => {
+    const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let proc
+    let escapedPid
+    let activeReceiver
+    let ready
+    const started = new Promise(resolve => { ready = resolve })
+    const runTest = withReceiver(async (receiver, run) => {
+      activeReceiver = receiver
+      proc = run('node -e "' +
+        "const { spawn } = require('node:child_process'); " +
+        "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], " +
+        "{ detached: true, stdio: ['ignore', process.stdout, process.stderr] }); " +
+        'process.stdout.write(String(child.pid), () => process.exit(0))' + '"')
+      const [chunk] = await once(proc.stdout, 'data')
+      escapedPid = Number(chunk)
+      await once(proc, 'exit')
+      ready()
+    })
+
+    const rejected = assert.rejects(runTest(), (error) => {
+      assert.strictEqual(error.message, `Process group ${proc.pid} did not close after SIGKILL`)
+      return true
+    })
+
+    try {
+      await started
+      await clock.tickAsync(4_000)
+      await rejected
+      assert.strictEqual(activeReceiver.server.listening, false, 'receiver must stop even if stopProc rejects')
+    } finally {
+      clock.restore()
+      const closed = !proc || proc.stdout.destroyed ? undefined : once(proc, 'close')
+      try {
+        if (escapedPid) process.kill(-escapedPid, 'SIGKILL')
+      } catch (error) {
+        assert.strictEqual(error.code, 'ESRCH')
+      }
+      if (closed) await closed
+    }
+  })
+
   it('preserves a failure and starts a fresh retry after closing a pending request', async () => {
     const mocha = new Mocha({ reporter: class {} })
     const parallelIt = createParallelIt((name, fn) => {
@@ -452,9 +494,15 @@ describe('createParallelIt', () => {
   })
 
   it('releases scheduler slots when scenarios time out', async () => {
-    const mocha = new Mocha({ reporter: class {}, timeout: 50 })
+    const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const timeoutMs = 5_000
+    const mocha = new Mocha({ reporter: class {}, timeout: timeoutMs })
     const started = []
     const passed = []
+    let markFirstStarted
+    let markSecondStarted
+    const firstStarted = new Promise(resolve => { markFirstStarted = resolve })
+    const secondStarted = new Promise(resolve => { markSecondStarted = resolve })
     const parallelIt = createParallelIt((name, fn) => {
       const test = new Mocha.Test(name, fn)
       mocha.suite.addTest(test)
@@ -463,10 +511,12 @@ describe('createParallelIt', () => {
 
     parallelIt('hangs first', () => {
       started.push('hangs first')
+      markFirstStarted()
       return new Promise(() => {})
     })
     parallelIt('hangs second', () => {
       started.push('hangs second')
+      markSecondStarted()
       return new Promise(() => {})
     })
     parallelIt('queued scenario runs after timeout', async () => {
@@ -474,9 +524,14 @@ describe('createParallelIt', () => {
     })
 
     try {
-      const failures = await new Promise(resolve => {
+      const runDone = new Promise(resolve => {
         mocha.run(resolve).on('pass', test => passed.push(test.title))
       })
+      await Promise.all([firstStarted, secondStarted])
+      assert.deepStrictEqual(started, ['hangs first', 'hangs second'])
+
+      await clock.tickAsync(timeoutMs)
+      const failures = await runDone
       assert.strictEqual(failures, 2)
       assert.deepStrictEqual(passed, ['queued scenario runs after timeout'])
       assert.deepStrictEqual(started, [
@@ -484,17 +539,61 @@ describe('createParallelIt', () => {
         'hangs second',
         'queued scenario runs after timeout',
       ])
+      assert.strictEqual(clock.countTimers(), 0)
     } finally {
+      clock.restore()
+      mocha.dispose()
+    }
+  })
+
+  it('preserves the timeout failure when cleanup finishes after the deadline', async () => {
+    const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const timeoutMs = 5_000
+    const mocha = new Mocha({ reporter: class {}, timeout: timeoutMs })
+    const failedMessages = []
+    let markInCleanup
+    let finishCleanup
+    const inCleanup = new Promise(resolve => { markInCleanup = resolve })
+    const cleanupPromise = new Promise(resolve => { finishCleanup = resolve })
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 1 })
+
+    parallelIt('times out during cleanup', async (_signal, registerCleanup) => {
+      registerCleanup(() => cleanupPromise)
+      markInCleanup()
+      await cleanupPromise
+    })
+
+    try {
+      const runDone = new Promise(resolve => {
+        mocha.run(resolve).on('fail', (_test, err) => failedMessages.push(err.message))
+      })
+      await inCleanup
+      await clock.tickAsync(timeoutMs)
+      finishCleanup()
+
+      const failures = await runDone
+      assert.strictEqual(failures, 1)
+      assert.deepStrictEqual(failedMessages, [`Timeout of ${timeoutMs}ms exceeded.`])
+      assert.strictEqual(clock.countTimers(), 0)
+    } finally {
+      clock.restore()
       mocha.dispose()
     }
   })
 
   const posixIt = process.platform === 'win32' ? it.skip : it
   posixIt('cleans up timed-out withReceiver subprocesses so queued scenarios run', async () => {
-    const mocha = new Mocha({ reporter: class {}, timeout: 250 })
+    const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const timeoutMs = 5_000
+    const mocha = new Mocha({ reporter: class {}, timeout: timeoutMs })
     const procs = []
     const receivers = []
     const passed = []
+    const readyPromises = []
     const parallelIt = createParallelIt((name, fn) => {
       const test = new Mocha.Test(name, fn)
       mocha.suite.addTest(test)
@@ -502,10 +601,14 @@ describe('createParallelIt', () => {
     }, { concurrency: 2, withReceiver: true })
 
     for (const label of ['hung child 1', 'hung child 2']) {
+      let markReady
+      readyPromises.push(new Promise(resolve => { markReady = resolve }))
       parallelIt(label, async (receiver, run) => {
         receivers.push(receiver)
         const proc = run('node -e "process.stdout.write(\'ready\'); setInterval(() => {}, 1000)"')
         procs.push(proc)
+        await once(proc.stdout, 'data')
+        markReady()
         await once(proc, 'exit')
       })
     }
@@ -514,9 +617,13 @@ describe('createParallelIt', () => {
     })
 
     try {
-      const failures = await new Promise(resolve => {
+      const runDone = new Promise(resolve => {
         mocha.run(resolve).on('pass', test => passed.push(test.title))
       })
+      await Promise.all(readyPromises)
+      await clock.tickAsync(timeoutMs)
+
+      const failures = await runDone
       assert.strictEqual(failures, 2)
       assert.deepStrictEqual(passed, ['queued scenario after hung children'])
       assert.strictEqual(procs.length, 2)
@@ -527,15 +634,21 @@ describe('createParallelIt', () => {
       for (const receiver of receivers) {
         assert.strictEqual(receiver.server.listening, false, 'timed-out receiver server must stop')
       }
+      assert.strictEqual(clock.countTimers(), 0)
     } finally {
+      clock.restore()
       mocha.dispose()
       await Promise.allSettled(procs.map(proc => stopProc(proc)))
     }
   })
 
   it('retries a scenario cleanly after a timeout', async () => {
-    const mocha = new Mocha({ reporter: class {}, timeout: 50 })
+    const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const timeoutMs = 5_000
+    const mocha = new Mocha({ reporter: class {}, timeout: timeoutMs })
     let attempts = 0
+    let markFirstAttempt
+    const firstAttempt = new Promise(resolve => { markFirstAttempt = resolve })
     const parallelIt = createParallelIt((name, fn) => {
       const test = new Mocha.Test(name, fn)
       mocha.suite.addTest(test)
@@ -544,16 +657,89 @@ describe('createParallelIt', () => {
 
     parallelIt('recovers on retry after timeout', () => {
       attempts++
-      if (attempts === 1) return new Promise(() => {})
+      if (attempts === 1) {
+        markFirstAttempt()
+        return new Promise(() => {})
+      }
       return Promise.resolve()
     }, { retries: 1 })
 
     try {
-      const failures = await new Promise(resolve => mocha.run(resolve))
+      const runDone = new Promise(resolve => mocha.run(resolve))
+      await firstAttempt
+      await clock.tickAsync(timeoutMs)
+
+      const failures = await runDone
       assert.strictEqual(failures, 0)
       assert.strictEqual(attempts, 2)
+      assert.strictEqual(clock.countTimers(), 0)
     } finally {
+      clock.restore()
       mocha.dispose()
+    }
+  })
+
+  posixIt('stops active and queued scenarios before after hooks when Mocha bails', async () => {
+    for (const concurrency of [1, 2]) {
+      const mocha = new Mocha({ reporter: class {}, bail: true })
+      const started = []
+      const procs = []
+      const receivers = []
+      let siblingReady
+      const siblingStarted = new Promise(resolve => { siblingReady = resolve })
+      let stateDuringAfter
+
+      // Register afterAll before parallelIt to match useSandbox() hook order.
+      mocha.suite.afterAll(() => {
+        stateDuringAfter = {
+          started: [...started],
+          allPipesClosed: procs.every(proc => proc.stdout.destroyed),
+          allExited: procs.every(proc => proc.exitCode !== null || proc.signalCode !== null),
+          allReceiversStopped: receivers.every(receiver => !receiver.server.listening),
+        }
+      })
+
+      const parallelIt = createParallelIt((name, fn) => {
+        const test = new Mocha.Test(name, fn)
+        mocha.suite.addTest(test)
+        return test
+      }, { concurrency, withReceiver: true })
+
+      parallelIt('fails immediately', async () => {
+        started.push('fails immediately')
+        if (concurrency > 1) {
+          await siblingStarted
+        }
+        throw new Error('bail trigger')
+      })
+      parallelIt('sibling scenario', async (receiver, run) => {
+        started.push('sibling scenario')
+        receivers.push(receiver)
+        const proc = run('node -e "process.stdout.write(\'ready\'); setInterval(() => {}, 1000)"')
+        procs.push(proc)
+        await once(proc.stdout, 'data')
+        siblingReady()
+        await once(proc, 'exit')
+      })
+      parallelIt('queued scenario', async () => {
+        started.push('queued scenario')
+      })
+
+      try {
+        const failures = await new Promise(resolve => mocha.run(resolve))
+        assert.strictEqual(failures, 1)
+        assert.deepStrictEqual(
+          stateDuringAfter.started,
+          concurrency === 1 ? ['fails immediately'] : ['fails immediately', 'sibling scenario']
+        )
+        assert.strictEqual(stateDuringAfter.allPipesClosed, true)
+        assert.strictEqual(stateDuringAfter.allExited, true)
+        assert.strictEqual(stateDuringAfter.allReceiversStopped, true)
+        assert.strictEqual(started.includes('queued scenario'), false)
+      } finally {
+        mocha.dispose()
+        await Promise.allSettled(procs.map(proc => stopProc(proc)))
+      }
     }
   })
 })
