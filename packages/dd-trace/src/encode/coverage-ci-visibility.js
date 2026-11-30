@@ -31,6 +31,9 @@ function getBitmapBuffer (bitmap) {
 
 class CoverageCIVisibilityEncoder extends AgentEncoder {
   #writer
+  // Serialization time in milliseconds -> number of queued records that took it. With per-test coverage there is a
+  // record per test, so the times are reported once per payload rather than with a telemetry call per record.
+  #serializationMsCounts = new Map()
 
   constructor (writer) {
     super(...arguments)
@@ -68,11 +71,8 @@ class CoverageCIVisibilityEncoder extends AgentEncoder {
       return
     }
 
-    distributionMetric(
-      TELEMETRY_ENDPOINT_PAYLOAD_SERIALIZATION_MS,
-      { endpoint: 'code_coverage' },
-      Date.now() - startTime
-    )
+    const serializationMs = Date.now() - startTime
+    this.#serializationMsCounts.set(serializationMs, (this.#serializationMsCounts.get(serializationMs) ?? 0) + 1)
 
     if (this._coverageBytes.length > SOFT_LIMIT) {
       this.#writer.flush()
@@ -124,12 +124,26 @@ class CoverageCIVisibilityEncoder extends AgentEncoder {
   }
 
   reset () {
+    // A payload ends here whether it was sent or dropped, so each record's time is reported exactly once.
+    this.#reportSerializationTimes()
     this._reset()
     if (this._coverageBytes) {
       this._coverageBytes.reset()
     }
     this._coveragesCount = 0
     this._encodePayloadStart(this._coverageBytes)
+  }
+
+  #reportSerializationTimes () {
+    for (const [serializationMs, count] of this.#serializationMsCounts) {
+      distributionMetric(
+        TELEMETRY_ENDPOINT_PAYLOAD_SERIALIZATION_MS,
+        { endpoint: 'code_coverage' },
+        serializationMs,
+        count
+      )
+    }
+    this.#serializationMsCounts.clear()
   }
 
   _encodePayloadStart (bytes) {
