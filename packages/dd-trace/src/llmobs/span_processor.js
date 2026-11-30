@@ -12,6 +12,9 @@ const {
   ERROR_TYPE,
   ERROR_STACK,
 } = require('../constants')
+const { getActiveRequest } = require('../appsec/store')
+const { extractIp } = require('../plugins/util/ip_extractor')
+const { HTTP_CLIENT_IP, NETWORK_CLIENT_IP } = require('../../../../ext/tags')
 const {
   SPAN_KIND,
   MODEL_NAME,
@@ -601,6 +604,8 @@ class LLMObsSpanProcessor {
     const integration = LLMObsTagger.tagMap.get(span)?.[INTEGRATION]
     if (integration) tags.integration = integration
 
+    Object.assign(tags, this.#getClientIpTags(span))
+
     const existingTags = LLMObsTagger.tagMap.get(span)?.[TAGS] || {}
     if (existingTags) tags = { ...tags, ...existingTags }
 
@@ -614,6 +619,30 @@ class LLMObsSpanProcessor {
     if (agentVersion) tags[AGENT_VERSION_TAG_KEY] = agentVersion
 
     return tags
+  }
+
+  /**
+   * Client IP tags from the local root span (set by AppSec or DD_TRACE_CLIENT_IP_ENABLED), else resolved from the
+   * inbound request on the active store (kept there while LLMObs is enabled, see `llmobs/index.js`).
+   * Outbound client spans never have an inbound request, so they cannot produce these tags.
+   *
+   * @param {import('../opentracing/span')} span
+   */
+  #getClientIpTags (span) {
+    const rootTags = span.context()._trace?.started?.[0]?.context().getTags()
+    let httpClientIp = rootTags?.[HTTP_CLIENT_IP]
+    let networkClientIp = rootTags?.[NETWORK_CLIENT_IP]
+
+    const req = httpClientIp && networkClientIp ? undefined : getActiveRequest()
+    if (req) {
+      httpClientIp ||= extractIp(this.#config, req)
+      networkClientIp ||= req.socket?.remoteAddress
+    }
+
+    const ipTags = {}
+    if (httpClientIp) ipTags[HTTP_CLIENT_IP] = httpClientIp
+    if (networkClientIp) ipTags[NETWORK_CLIENT_IP] = networkClientIp
+    return ipTags
   }
 
   /**
