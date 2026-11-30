@@ -1623,9 +1623,9 @@ describe('AIGuard SDK', () => {
 
   describe('MCP servers', () => {
     const mcpServers = [{
-      id: 'mcp_b77bc22583ac5006',
+      id: 'mcp_1',
       managed_by: 'client',
-      url: 'https://mcp.example.com',
+      url: 'https://mcp.example.com/mcp',
       transport: 'streamable_http',
       tools: { search: 'search' },
     }]
@@ -1634,7 +1634,7 @@ describe('AIGuard SDK', () => {
       tool_calls: [{
         id: 'dd_mcp_1',
         function: { name: 'search', arguments: '{"q":"x"}' },
-        mcp: { server_id: 'mcp_b77bc22583ac5006' },
+        mcp: { server_id: 'mcp_1' },
       }],
     }]
     const allow = { body: { data: { attributes: { action: 'ALLOW', reason: 'OK', is_blocking_enabled: false } } } }
@@ -1672,6 +1672,28 @@ describe('AIGuard SDK', () => {
         { 'ai_guard.target': 'tool', 'ai_guard.tool_name': 'search', 'ai_guard.action': 'ALLOW' },
         { messages: mcpToolCall, mcp_servers: mcpServers }
       )
+    })
+
+    it('keeps a tool named __proto__ as an own key in the request and in the meta-struct', async () => {
+      mockRequest(allow)
+      const tools = {}
+      Object.defineProperty(tools, '__proto__', {
+        value: 'proto_tool',
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      })
+      const servers = [{ id: 'mcp_1', managed_by: 'client', transport: 'stdio', command: 'uvx', tools }]
+
+      await aiguard.evaluate(mcpToolCall, { mcpServers: servers })
+
+      assert.ok(request.firstCall.args[0].includes('"tools":{"__proto__":"proto_tool"}'))
+      // The msgpack decoder of the tests rejects a __proto__ key, so the test reads the encoded bytes.
+      await agent.assertFirstTraceSpan(span => {
+        const encoded = Buffer.from(span.meta_struct.ai_guard)
+        const pair = Buffer.concat([msgpack.encode('__proto__'), msgpack.encode('proto_tool')])
+        assert.ok(encoded.includes(pair))
+      }, { rejectFirst: true })
     })
 
     it('reports mcp_servers for a failed evaluation', async () => {
@@ -1722,7 +1744,7 @@ describe('AIGuard SDK', () => {
 
     it('sends the payload of earlier versions when mcpServers is not an array', async () => {
       mockRequest(allow)
-      const notAList = /** @type {never} */ (/** @type {unknown} */ ('mcp_b77bc22583ac5006'))
+      const notAList = /** @type {never} */ (/** @type {unknown} */ ('mcp_1'))
 
       await aiguard.evaluate(toolCall, { mcpServers: notAList })
 

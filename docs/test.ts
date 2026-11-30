@@ -1052,7 +1052,7 @@ aiguard.evaluate([
 ], { block: false, tags: { 'app.flow': 'checkout', 'app.attempt': 2, 'app.retry': false } })
 
 const mcpServers: ddTrace.aiguard.McpServer[] = [{
-  id: 'mcp_0f2f11f8cafdbcc5',
+  id: 'mcp_1',
   managed_by: 'client',
   transport: 'stdio',
   name: 'local-docs',
@@ -1068,7 +1068,7 @@ aiguard.evaluate([
       {
         id: 'call_2',
         function: { name: 'local_search', arguments: '{"query":"APPSEC"}' },
-        mcp: { server_id: 'mcp_0f2f11f8cafdbcc5' },
+        mcp: { server_id: 'mcp_1' },
       },
     ],
   }
