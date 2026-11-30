@@ -2,7 +2,8 @@
 
 const assert = require('node:assert/strict')
 
-const { describe, it } = require('mocha')
+const { channel } = require('dc-polyfill')
+const { after, before, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
@@ -13,11 +14,11 @@ describe('weak-cipher-analyzer', () => {
   const VULNERABLE_CIPHER = 'des-ede-cbc'
   const NON_VULNERABLE_CIPHER = 'sha512'
 
-  weakCipherAnalyzer.configure(true)
+  before(() => weakCipherAnalyzer.configure(true))
+  after(() => weakCipherAnalyzer.configure(false))
 
-  it('should subscribe to crypto hashing channel', () => {
-    assert.strictEqual(weakCipherAnalyzer._subscriptions.length, 1)
-    assert.strictEqual(weakCipherAnalyzer._subscriptions[0]._channel.name, 'datadog:crypto:cipher:start')
+  it('should subscribe to crypto cipher channel', () => {
+    assert.strictEqual(channel('datadog:crypto:cipher:start').hasSubscribers, true)
   })
 
   it('should not detect vulnerability when no algorithm', () => {

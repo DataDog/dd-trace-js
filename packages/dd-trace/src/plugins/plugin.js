@@ -53,7 +53,8 @@ class Subscription {
    * @param {PluginConfig} config
    */
   configure (config) {
-    const enabled = config.enabled && (this.#disableOption === undefined || config[this.#disableOption] !== false)
+    const enabled = Boolean(config.enabled) &&
+      (this.#disableOption === undefined || config[this.#disableOption] !== false)
     if (enabled === this.#enabled) return
 
     // The channel methods support Node.js versions before 18.6.0.
@@ -185,7 +186,7 @@ module.exports = class Plugin {
     }
     this.config = config
     const wasEnabled = this._enabled
-    const enabled = config.enabled
+    const enabled = Boolean(config.enabled)
     this._enabled = enabled
 
     if (enabled || wasEnabled) {

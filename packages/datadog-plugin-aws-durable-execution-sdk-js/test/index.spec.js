@@ -3,6 +3,9 @@
 const assert = require('node:assert/strict')
 const { inspect } = require('node:util')
 
+const { channel } = require('dc-polyfill')
+const sinon = require('sinon')
+
 const { NODE_MAJOR } = require('../../../version')
 
 // @aws/durable-execution-sdk-js >=1.1.0 (our minimum supported version) requires Node.js >=22.
@@ -53,26 +56,16 @@ createIntegrationTestSuite('aws-durable-execution-sdk-js', '@aws/durable-executi
 }, (meta) => {
   const { agent } = meta
 
-  // Run with the cross-invocation trace-context checkpoint feature (default-on) disabled.
-  // The feature is gated at plugin-construction time: the handler plugin subscribes to the
-  // terminate channel only when enabled, and the instrumentation wraps terminate() only while
-  // that channel has subscribers. So we disable for a single invocation by unsubscribing that
-  // one subscription, then restore it.
+  // Disable the terminate wrapper for tests that drive resumption externally.
   // TODO: Remove this once the bug is fixed upstream in aws/aws-durable-execution-sdk-js#544.
-  const TERMINATE_CHANNEL = 'apm:aws-durable-execution-sdk-js:terminate'
-
-  function terminateSubscription () {
-    const composite = meta.tracer._pluginManager?._pluginsByName?.['aws-durable-execution-sdk-js']
-    return composite?.handler?._subscriptions?.find(sub => sub._channel?.name === TERMINATE_CHANNEL)
-  }
+  const terminateChannel = channel('apm:aws-durable-execution-sdk-js:terminate')
 
   async function withCrossInvocationTracingDisabled (fn) {
-    const subscription = terminateSubscription()
-    subscription?.disable()
+    const hasSubscribers = sinon.stub(terminateChannel, 'hasSubscribers').get(() => false)
     try {
       return await fn()
     } finally {
-      subscription?.enable()
+      hasSubscribers.restore()
     }
   }
 
