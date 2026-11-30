@@ -131,7 +131,6 @@ class NativeWallProfiler {
 
     this.#pprof.time.start({
       collectCpuTime: this.collectsCpuTime,
-      columnNumbers: 'emit',
       durationMillis: this.#flushIntervalMillis,
       intervalMicros: this.#samplingIntervalMicros,
       lineNumbers: false,
