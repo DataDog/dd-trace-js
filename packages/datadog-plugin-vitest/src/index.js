@@ -693,15 +693,14 @@ class VitestPlugin extends CiPlugin {
   }
 
   #subscribeToLineCoverage () {
-    // In the main process, as Vite transforms a module for the workers: they then run it as it comes.
+    // In the main process, with the code a worker runs and its map: the workers then run it as it comes.
     this.addSub('ci:vitest:line-coverage:instrument-main', (ctx) => {
       this.#lineCoverage ??= require('../../dd-trace/src/ci-visibility/line-coverage')
       const lineCoverage = this.#lineCoverage
       lineCoverage.setRoot(ctx.repositoryRoot)
-      if (!lineCoverage.shouldInstrument(ctx.filename)) return
+      if (!lineCoverage.shouldInstrument(ctx.filename) || lineCoverage.isInstrumented(ctx.code)) return
       ctx.code = lineCoverage.instrumentSource(ctx.code, ctx.filename, {
         isModule: true,
-        importsRun: true,
         sourceMap: ctx.sourceMap,
         cacheDirectory: lineCoverage.getDefaultCacheDirectory(),
       })
