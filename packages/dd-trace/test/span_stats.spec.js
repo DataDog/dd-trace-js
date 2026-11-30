@@ -1346,6 +1346,31 @@ describe('SpanStatsProcessor', () => {
       assert.deepStrictEqual(peerTags.filter(tags => tags[0] === 'tracer_blocked_value'), [['tracer_blocked_value']])
     })
 
+    it('clears the quantized value cache when a new value exceeds the entry limit', () => {
+      fetchAgentInfo.callsFake((url, callback) => callback(null, agentInfo))
+      const quantize = sinon.stub().callsFake(value => value)
+      const { SpanStatsProcessor } = proxyquire('../src/span_stats', {
+        './agent/info': { fetchAgentInfo },
+        './exporters/span-stats': { SpanStatsExporter },
+        './quantize-peer-ip-addresses': { quantizePeerIpAddresses: quantize },
+      })
+      const processor = new SpanStatsProcessor(config)
+      clearInterval(processor.timer)
+      const record = value => processor.onSpanFinished({
+        ...clientSpan,
+        meta: { ...clientSpan.meta, 'peer.service': value },
+      })
+
+      for (let i = 0; i < 1000; i++) record(`peer-${i}`)
+      record('peer-0')
+      sinon.assert.callCount(quantize, 1000)
+
+      record('peer-1000')
+      record('peer-0')
+      assert.deepStrictEqual(quantize.args.slice(-2), [['peer-1000'], ['peer-0']])
+      sinon.assert.callCount(quantize, 1002)
+    })
+
     it('should not read /info without an Agent URL', () => {
       const p = new SpanStatsProcessor({ ...config, url: undefined })
       clearTimeout(p.timer)
