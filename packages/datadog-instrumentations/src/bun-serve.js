@@ -15,7 +15,6 @@ const finish = channel('apm:http:server:request:finish')
 const errorChannel = channel('apm:bun:server:request:error')
 const routeChannel = channel('apm:bun:server:request:route')
 const load = channel('dd-trace:instrumentation:load')
-const incomingRequest = channel('dd-trace:incomingHttpRequestStart')
 
 // Bun.serve is a native runtime function, so source rewriting cannot intercept it.
 shimmer.wrap(globalThis.Bun, 'serve', serve => function (options, ...args) {
@@ -72,7 +71,6 @@ function wrapOptions (options, errors, upgraded, handlers) {
     }
     const res = new ResponseAdapter()
     const ctx = { req, res }
-    if (incomingRequest.hasSubscribers) ctx.abortController = new AbortController()
     requests.set(request, req)
     let finished = false
     let signal
@@ -141,22 +139,18 @@ function wrapOptions (options, errors, upgraded, handlers) {
       throw error
     }
 
-    const resource = new AsyncResource('Bun.serve')
-    return resource.runInAsyncScope(() => {
-      start.publish(ctx)
-      if (route) routeChannel.publish({ req, route })
-      try {
-        const result = fetch.call(this, request, server)
-        return result && typeof result.then === 'function'
-          ? wait(result)
-          : complete(result)
-      } catch (error) {
-        return fail(error)
-      } finally {
-        exit.publish(ctx)
-        resource.emitDestroy()
-      }
-    })
+    start.publish(ctx)
+    if (route) routeChannel.publish({ req, route })
+    try {
+      const result = fetch.call(this, request, server)
+      return result && typeof result.then === 'function'
+        ? wait(result)
+        : complete(result)
+    } catch (error) {
+      return fail(error)
+    } finally {
+      exit.publish(ctx)
+    }
   }
   const wrappedOptions = {
     ...options,
