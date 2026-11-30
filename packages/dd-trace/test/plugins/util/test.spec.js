@@ -2204,13 +2204,9 @@ describe('getPullRequestBaseBranch', () => {
 describe('getModifiedFilesForCheckout', () => {
   it('uses name-only diffs for file-level frameworks without running a line-level diff', async () => {
     const getGitDiffAsyncStub = sinon.stub().resolves('test/a.spec.js\ntest/b.spec.js\n')
-    const distributionMetricStub = sinon.stub()
     const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
       './git': {
         getGitDiffAsync: getGitDiffAsyncStub,
-      },
-      '../../ci-visibility/telemetry': {
-        distributionMetric: distributionMetricStub,
       },
       '../../ci-visibility/requests/fs-cache': {
         isCacheEnabled: () => false,
@@ -2235,7 +2231,6 @@ describe('getModifiedFilesForCheckout', () => {
       nameOnly: true,
       throwOnError: true,
     })
-    sinon.assert.calledOnceWithMatch(distributionMetricStub, 'impacted_tests.ms', { testFramework: 'vitest' })
   })
 
   it('uses two-stage diffs for line-level frameworks and scopes stage 2 to candidateFiles', async () => {

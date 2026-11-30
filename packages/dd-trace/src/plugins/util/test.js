@@ -18,10 +18,8 @@ const { writeDatadogParentId, writeDatadogTraceId } = require('../../carrier')
 const id = require('../../id')
 const {
   incrementCountMetric,
-  distributionMetric,
   TELEMETRY_GIT_COMMIT_SHA_DISCREPANCY,
   TELEMETRY_GIT_SHA_MATCH,
-  TELEMETRY_IMPACTED_TESTS_MS,
 } = require('../../ci-visibility/telemetry')
 const {
   buildCacheKey,
@@ -2474,288 +2472,283 @@ async function getModifiedFilesForCheckout ({
   waitForGitHistoryRecovery,
   getUserProvidedGitMetadata = getUserProviderGitMetadata,
 }) {
-  const startTime = Date.now()
-  try {
-    const isCustomCheckout = testEnvironmentMetadata[GIT_CHECKOUT_IS_CUSTOM] === 'true'
-    const userProvidedGitMetadata = getUserProvidedGitMetadata()
-    const diffMetadata = isCustomCheckout ? userProvidedGitMetadata : testEnvironmentMetadata
-    const {
-      [GIT_PULL_REQUEST_BASE_BRANCH]: pullRequestBaseBranch,
-      [GIT_PULL_REQUEST_BASE_BRANCH_SHA]: pullRequestBaseBranchSha,
-      [GIT_PULL_REQUEST_BASE_BRANCH_HEAD_SHA]: pullRequestBaseBranchHeadSha,
-      [GIT_COMMIT_HEAD_SHA]: commitHeadSha,
-    } = diffMetadata
-    const commitSha = testEnvironmentMetadata[GIT_COMMIT_SHA]
-    const branch = testEnvironmentMetadata[GIT_BRANCH]
-    const ciGitMergeCommitSha = isCustomCheckout ? undefined : testEnvironmentMetadata[CI_GIT_MERGE_COMMIT_SHA]
-    const targetCommit = commitHeadSha ||
-      (isCustomCheckout && validateGitCommitSha(commitSha) ? commitSha : undefined)
-    const isLineLevel = isLineLevelImpactedTestsFramework(testFramework)
-    const normalizedCandidateFiles = isLineLevel && Array.isArray(candidateFiles) && candidateFiles.length
-      ? [...new Set(candidateFiles)].sort()
-      : undefined
-    const hasExplicitBaseBranchOverride = Boolean(!isCustomCheckout &&
-      userProvidedGitMetadata?.[GIT_PULL_REQUEST_BASE_BRANCH])
+  const isCustomCheckout = testEnvironmentMetadata[GIT_CHECKOUT_IS_CUSTOM] === 'true'
+  const userProvidedGitMetadata = getUserProvidedGitMetadata()
+  const diffMetadata = isCustomCheckout ? userProvidedGitMetadata : testEnvironmentMetadata
+  const {
+    [GIT_PULL_REQUEST_BASE_BRANCH]: pullRequestBaseBranch,
+    [GIT_PULL_REQUEST_BASE_BRANCH_SHA]: pullRequestBaseBranchSha,
+    [GIT_PULL_REQUEST_BASE_BRANCH_HEAD_SHA]: pullRequestBaseBranchHeadSha,
+    [GIT_COMMIT_HEAD_SHA]: commitHeadSha,
+  } = diffMetadata
+  const commitSha = testEnvironmentMetadata[GIT_COMMIT_SHA]
+  const branch = testEnvironmentMetadata[GIT_BRANCH]
+  const ciGitMergeCommitSha = isCustomCheckout ? undefined : testEnvironmentMetadata[CI_GIT_MERGE_COMMIT_SHA]
+  const targetCommit = commitHeadSha ||
+    (isCustomCheckout && validateGitCommitSha(commitSha) ? commitSha : undefined)
+  const isLineLevel = isLineLevelImpactedTestsFramework(testFramework)
+  const normalizedCandidateFiles = isLineLevel && Array.isArray(candidateFiles) && candidateFiles.length
+    ? [...new Set(candidateFiles)].sort()
+    : undefined
+  const hasExplicitBaseBranchOverride = Boolean(!isCustomCheckout &&
+    userProvidedGitMetadata?.[GIT_PULL_REQUEST_BASE_BRANCH])
 
-    const computeModifiedFiles = async () => {
-      let baseBranchSha = pullRequestBaseBranchSha
-      let diffTargetCommit = targetCommit
-      let remoteName
-      let sourceBranch
-      let defaultRemoteBranch
-      let skipStage1FetchCheck = false
-      let waitedForHistoryRecovery = false
+  const computeModifiedFiles = async () => {
+    let baseBranchSha = pullRequestBaseBranchSha
+    let diffTargetCommit = targetCommit
+    let remoteName
+    let sourceBranch
+    let defaultRemoteBranch
+    let skipStage1FetchCheck = false
+    let waitedForHistoryRecovery = false
 
-      const ensureShallowHistoryReady = async (knownShallow = false) => {
-        if (waitedForHistoryRecovery || typeof waitForGitHistoryRecovery !== 'function') return false
-        waitedForHistoryRecovery = true
-        const shallow = knownShallow ||
-          (typeof isShallowRepositoryAsync === 'function' && await isShallowRepositoryAsync(true, gitRoot))
-        if (shallow) {
-          try {
-            await waitForGitHistoryRecovery()
-          } catch {
-            // Proceed with local discovery even if git history recovery failed.
-          }
-          return true
+    const ensureShallowHistoryReady = async (knownShallow = false) => {
+      if (waitedForHistoryRecovery || typeof waitForGitHistoryRecovery !== 'function') return false
+      waitedForHistoryRecovery = true
+      const shallow = knownShallow ||
+        (typeof isShallowRepositoryAsync === 'function' && await isShallowRepositoryAsync(true, gitRoot))
+      if (shallow) {
+        try {
+          await waitForGitHistoryRecovery()
+        } catch {
+          // Proceed with local discovery even if git history recovery failed.
         }
-        return false
+        return true
       }
+      return false
+    }
 
-      // Fast path 1: CI PR merge commit (e.g. GitHub Actions refs/pull/N/merge) where HEAD's first parent
-      // is the base branch tip and second parent is the PR head. Diffing firstParent..HEAD matches the PR changes
-      // without ls-remote or fetching the base branch ref.
-      if (
-        !baseBranchSha &&
-        !isCustomCheckout &&
-        !hasExplicitBaseBranchOverride &&
-        ciGitMergeCommitSha &&
-        commitSha &&
-        commitSha === ciGitMergeCommitSha
-      ) {
-        const parents = await getCommitParentsAsync(commitSha, gitRoot)
-        if (parents.length === 2) {
-          const [firstParent, secondParent] = parents
-          const headMatches = !commitHeadSha || secondParent === commitHeadSha
-          const baseMatches = !pullRequestBaseBranchHeadSha || firstParent === pullRequestBaseBranchHeadSha
-          if ((commitHeadSha || pullRequestBaseBranchHeadSha) && headMatches && baseMatches) {
-            baseBranchSha = firstParent
-            diffTargetCommit = commitSha
-          }
+    // Fast path 1: CI PR merge commit (e.g. GitHub Actions refs/pull/N/merge) where HEAD's first parent
+    // is the base branch tip and second parent is the PR head. Diffing firstParent..HEAD matches the PR changes
+    // without ls-remote or fetching the base branch ref.
+    if (
+      !baseBranchSha &&
+      !isCustomCheckout &&
+      !hasExplicitBaseBranchOverride &&
+      ciGitMergeCommitSha &&
+      commitSha &&
+      commitSha === ciGitMergeCommitSha
+    ) {
+      const parents = await getCommitParentsAsync(commitSha, gitRoot)
+      if (parents.length === 2) {
+        const [firstParent, secondParent] = parents
+        const headMatches = !commitHeadSha || secondParent === commitHeadSha
+        const baseMatches = !pullRequestBaseBranchHeadSha || firstParent === pullRequestBaseBranchHeadSha
+        if ((commitHeadSha || pullRequestBaseBranchHeadSha) && headMatches && baseMatches) {
+          baseBranchSha = firstParent
+          diffTargetCommit = commitSha
         }
       }
+    }
 
-      // Fast path 2: Non-PR run at the exact tip of the remote's default branch can skip candidate branch
-      // probing and fetches. When an explicit target commit matches the remote tip, the commit-to-commit diff
-      // is guaranteed empty; otherwise reuse remoteDefaultSha as baseBranchSha so Stage 1 still checks tracked
-      // working-tree edits locally without hitting the network.
-      if (!baseBranchSha && !pullRequestBaseBranch) {
-        remoteName = await getGitRemoteNameAsync(gitRoot)
-        ;[sourceBranch, defaultRemoteBranch] = await Promise.all([
-          getSourceBranchAsync(gitRoot),
-          getDefaultRemoteBranchAsync(remoteName, gitRoot),
+    // Fast path 2: Non-PR run at the exact tip of the remote's default branch can skip candidate branch
+    // probing and fetches. When an explicit target commit matches the remote tip, the commit-to-commit diff
+    // is guaranteed empty; otherwise reuse remoteDefaultSha as baseBranchSha so Stage 1 still checks tracked
+    // working-tree edits locally without hitting the network.
+    if (!baseBranchSha && !pullRequestBaseBranch) {
+      remoteName = await getGitRemoteNameAsync(gitRoot)
+      ;[sourceBranch, defaultRemoteBranch] = await Promise.all([
+        getSourceBranchAsync(gitRoot),
+        getDefaultRemoteBranchAsync(remoteName, gitRoot),
+      ])
+      const isOnDefaultBranch = Boolean(
+        defaultRemoteBranch &&
+        (sourceBranch === defaultRemoteBranch ||
+          (sourceBranch === 'HEAD' && !isCustomCheckout &&
+            normalizeShortBranchName(branch, remoteName) === defaultRemoteBranch))
+      )
+      if (isOnDefaultBranch) {
+        const [headSha, remoteDefaultSha] = await Promise.all([
+          getRevParseAsync(diffTargetCommit || 'HEAD', gitRoot),
+          getRevParseAsync(`refs/remotes/${remoteName}/${defaultRemoteBranch}`, gitRoot),
         ])
-        const isOnDefaultBranch = Boolean(
-          defaultRemoteBranch &&
-          (sourceBranch === defaultRemoteBranch ||
-            (sourceBranch === 'HEAD' && !isCustomCheckout &&
-              normalizeShortBranchName(branch, remoteName) === defaultRemoteBranch))
-        )
-        if (isOnDefaultBranch) {
-          const [headSha, remoteDefaultSha] = await Promise.all([
-            getRevParseAsync(diffTargetCommit || 'HEAD', gitRoot),
-            getRevParseAsync(`refs/remotes/${remoteName}/${defaultRemoteBranch}`, gitRoot),
-          ])
-          if (headSha && remoteDefaultSha && headSha === remoteDefaultSha) {
-            if (diffTargetCommit) {
-              return {}
-            }
-            baseBranchSha = remoteDefaultSha
-            skipStage1FetchCheck = true
+        if (headSha && remoteDefaultSha && headSha === remoteDefaultSha) {
+          if (diffTargetCommit) {
+            return {}
           }
-        }
-      }
-
-      if (!baseBranchSha) {
-        if (!remoteName) {
-          remoteName = await getGitRemoteNameAsync(gitRoot)
-        }
-        const canWaitForHistoryRecovery = !waitedForHistoryRecovery && typeof waitForGitHistoryRecovery === 'function'
-        const wasShallow = canWaitForHistoryRecovery &&
-          typeof isShallowRepositoryAsync === 'function' &&
-          await isShallowRepositoryAsync(true, gitRoot)
-        if (wasShallow) {
-          // Probe local history first without fetching (to avoid .git/shallow.lock contention)
-          // and only accept results whose commit range has no shallow boundary commits.
-          baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
-            remoteName,
-            sourceBranch,
-            currentBranch: isCustomCheckout ? undefined : branch,
-            defaultRemoteBranch,
-            localOnly: true,
-            verifyShallowAncestry: true,
-          })
-          if (!baseBranchSha) {
-            await ensureShallowHistoryReady(true)
-            baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
-              remoteName,
-              sourceBranch,
-              currentBranch: isCustomCheckout ? undefined : branch,
-              defaultRemoteBranch,
-            })
-          }
-        } else {
-          baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
-            remoteName,
-            sourceBranch,
-            currentBranch: isCustomCheckout ? undefined : branch,
-            defaultRemoteBranch,
-          })
-        }
-      }
-
-      if (!baseBranchSha) {
-        throw new Error('No modified tests could have been retrieved')
-      }
-
-      if (!skipStage1FetchCheck && !waitedForHistoryRecovery && typeof waitForGitHistoryRecovery === 'function') {
-        const neededCommits = [baseBranchSha, diffTargetCommit].filter(Boolean)
-        let hasAllLocal = false
-        if (typeof hasLocalGitObjectAsync === 'function') {
-          const localChecks = await Promise.all(neededCommits.map(commit => hasLocalGitObjectAsync(commit, gitRoot)))
-          hasAllLocal = localChecks.every(Boolean)
-        }
-        if (hasAllLocal) {
+          baseBranchSha = remoteDefaultSha
           skipStage1FetchCheck = true
-        } else {
-          await ensureShallowHistoryReady()
         }
       }
+    }
 
-      // Stage 1: tree-only --name-only --no-renames diff triggers zero blob reads/fetches in partial clones.
-      let namesOutput
-      try {
-        namesOutput = await getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
-          nameOnly: true,
-          remoteName,
-          skipFetchCheck: skipStage1FetchCheck,
-          throwOnError: true,
-        })
-      } catch {
-        throw new Error('No modified tests could have been retrieved')
+    if (!baseBranchSha) {
+      if (!remoteName) {
+        remoteName = await getGitRemoteNameAsync(gitRoot)
       }
+      const canWaitForHistoryRecovery = !waitedForHistoryRecovery && typeof waitForGitHistoryRecovery === 'function'
+      const wasShallow = canWaitForHistoryRecovery &&
+        typeof isShallowRepositoryAsync === 'function' &&
+        await isShallowRepositoryAsync(true, gitRoot)
+      if (wasShallow) {
+        // Probe local history first without fetching (to avoid .git/shallow.lock contention)
+        // and only accept results whose commit range has no shallow boundary commits.
+        baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
+          remoteName,
+          sourceBranch,
+          currentBranch: isCustomCheckout ? undefined : branch,
+          defaultRemoteBranch,
+          localOnly: true,
+          verifyShallowAncestry: true,
+        })
+        if (!baseBranchSha) {
+          await ensureShallowHistoryReady(true)
+          baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
+            remoteName,
+            sourceBranch,
+            currentBranch: isCustomCheckout ? undefined : branch,
+            defaultRemoteBranch,
+          })
+        }
+      } else {
+        baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
+          remoteName,
+          sourceBranch,
+          currentBranch: isCustomCheckout ? undefined : branch,
+          defaultRemoteBranch,
+        })
+      }
+    }
 
-      const changedFiles = parseNameOnlyDiff(namesOutput)
-      if (!changedFiles.length) {
+    if (!baseBranchSha) {
+      throw new Error('No modified tests could have been retrieved')
+    }
+
+    if (!skipStage1FetchCheck && !waitedForHistoryRecovery && typeof waitForGitHistoryRecovery === 'function') {
+      const neededCommits = [baseBranchSha, diffTargetCommit].filter(Boolean)
+      let hasAllLocal = false
+      if (typeof hasLocalGitObjectAsync === 'function') {
+        const localChecks = await Promise.all(neededCommits.map(commit => hasLocalGitObjectAsync(commit, gitRoot)))
+        hasAllLocal = localChecks.every(Boolean)
+      }
+      if (hasAllLocal) {
+        skipStage1FetchCheck = true
+      } else {
+        await ensureShallowHistoryReady()
+      }
+    }
+
+    // Stage 1: tree-only --name-only --no-renames diff triggers zero blob reads/fetches in partial clones.
+    let namesOutput
+    try {
+      namesOutput = await getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
+        nameOnly: true,
+        remoteName,
+        skipFetchCheck: skipStage1FetchCheck,
+        throwOnError: true,
+      })
+    } catch {
+      throw new Error('No modified tests could have been retrieved')
+    }
+
+    const changedFiles = parseNameOnlyDiff(namesOutput)
+    if (!changedFiles.length) {
+      return {}
+    }
+
+    if (!isLineLevel) {
+      return buildFileLevelModifiedFiles(changedFiles)
+    }
+
+    // Stage 2 (line-level frameworks only): run -U0 --no-renames, narrowed to candidate files when known.
+    if (normalizedCandidateFiles) {
+      const candidateSet = new Set(normalizedCandidateFiles)
+      const matchedFiles = changedFiles.filter(file => candidateSet.has(file))
+      if (!matchedFiles.length) {
         return {}
       }
-
-      if (!isLineLevel) {
-        return buildFileLevelModifiedFiles(changedFiles)
+      const pathChunks = []
+      for (let i = 0; i < matchedFiles.length; i += GIT_DIFF_PATHS_CHUNK_SIZE) {
+        pathChunks.push(matchedFiles.slice(i, i + GIT_DIFF_PATHS_CHUNK_SIZE))
       }
-
-      // Stage 2 (line-level frameworks only): run -U0 --no-renames, narrowed to candidate files when known.
-      if (normalizedCandidateFiles) {
-        const candidateSet = new Set(normalizedCandidateFiles)
-        const matchedFiles = changedFiles.filter(file => candidateSet.has(file))
-        if (!matchedFiles.length) {
-          return {}
-        }
-        const pathChunks = []
-        for (let i = 0; i < matchedFiles.length; i += GIT_DIFF_PATHS_CHUNK_SIZE) {
-          pathChunks.push(matchedFiles.slice(i, i + GIT_DIFF_PATHS_CHUNK_SIZE))
-        }
-        let chunkDiffs
-        try {
-          chunkDiffs = await Promise.all(pathChunks.map(paths =>
-            getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
-              paths,
-              remoteName,
-              skipFetchCheck: true,
-              throwOnError: true,
-            })
-          ))
-        } catch {
-          throw new Error('No modified tests could have been retrieved')
-        }
-        /** @type {Record<string, number[]>} */
-        const merged = {}
-        for (const chunkDiff of chunkDiffs) {
-          const chunkModified = getModifiedFilesFromDiff(chunkDiff)
-          if (chunkModified) {
-            Object.assign(merged, chunkModified)
-          }
-        }
-        return merged
-      }
-
-      let diff
+      let chunkDiffs
       try {
-        diff = await getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
-          remoteName,
-          skipFetchCheck: true,
-          throwOnError: true,
-        })
+        chunkDiffs = await Promise.all(pathChunks.map(paths =>
+          getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
+            paths,
+            remoteName,
+            skipFetchCheck: true,
+            throwOnError: true,
+          })
+        ))
       } catch {
         throw new Error('No modified tests could have been retrieved')
       }
-
-      return getModifiedFilesFromDiff(diff) || {}
-    }
-
-    const hasPinnedBaseSha = validateGitCommitSha(pullRequestBaseBranchSha)
-    const hasValidTargetCommit = !targetCommit || validateGitCommitSha(targetCommit)
-    let currentHeadSha = ''
-    let canUseFsCache = Boolean(isCacheEnabled() && commitSha && hasPinnedBaseSha && hasValidTargetCommit)
-    if (canUseFsCache && !targetCommit) {
-      const [hasWorkingTreeChanges, headSha] = await Promise.all([
-        hasWorkingTreeChangesAsync(gitRoot),
-        getRevParseAsync('HEAD', gitRoot),
-      ])
-      if (hasWorkingTreeChanges || !headSha) {
-        canUseFsCache = false
-      } else {
-        currentHeadSha = headSha
+      /** @type {Record<string, number[]>} */
+      const merged = {}
+      for (const chunkDiff of chunkDiffs) {
+        const chunkModified = getModifiedFilesFromDiff(chunkDiff)
+        if (chunkModified) {
+          Object.assign(merged, chunkModified)
+        }
       }
-    }
-    if (!canUseFsCache) {
-      return await computeModifiedFiles()
+      return merged
     }
 
-    const cacheKey = buildCacheKey('modified-files', [
-      gitRoot ? path.resolve(gitRoot) : process.cwd(),
-      commitSha,
-      branch || '',
-      targetCommit || '',
-      currentHeadSha,
-      pullRequestBaseBranch || '',
-      pullRequestBaseBranchSha || '',
-      pullRequestBaseBranchHeadSha || '',
-      ciGitMergeCommitSha || '',
-      hasExplicitBaseBranchOverride,
-      isLineLevel ? 'line' : 'file',
-      normalizedCandidateFiles || null,
-    ])
-
-    return await new Promise((resolve, reject) => {
-      withCache(cacheKey, (activeCacheKey, done) => {
-        computeModifiedFiles().then(
-          modifiedFiles => {
-            if (activeCacheKey) {
-              writeToCache(activeCacheKey, modifiedFiles)
-            }
-            done(null, modifiedFiles)
-          },
-          err => done(err)
-        )
-      }, (err, modifiedFiles) => {
-        if (err) return reject(err)
-        resolve(modifiedFiles)
+    let diff
+    try {
+      diff = await getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
+        remoteName,
+        skipFetchCheck: true,
+        throwOnError: true,
       })
-    })
-  } finally {
-    distributionMetric(TELEMETRY_IMPACTED_TESTS_MS, { testFramework }, Date.now() - startTime)
+    } catch {
+      throw new Error('No modified tests could have been retrieved')
+    }
+
+    return getModifiedFilesFromDiff(diff) || {}
   }
+
+  const hasPinnedBaseSha = validateGitCommitSha(pullRequestBaseBranchSha)
+  const hasValidTargetCommit = !targetCommit || validateGitCommitSha(targetCommit)
+  let currentHeadSha = ''
+  let canUseFsCache = Boolean(isCacheEnabled() && commitSha && hasPinnedBaseSha && hasValidTargetCommit)
+  if (canUseFsCache && !targetCommit) {
+    const [hasWorkingTreeChanges, headSha] = await Promise.all([
+      hasWorkingTreeChangesAsync(gitRoot),
+      getRevParseAsync('HEAD', gitRoot),
+    ])
+    if (hasWorkingTreeChanges || !headSha) {
+      canUseFsCache = false
+    } else {
+      currentHeadSha = headSha
+    }
+  }
+  if (!canUseFsCache) {
+    return await computeModifiedFiles()
+  }
+
+  const cacheKey = buildCacheKey('modified-files', [
+    gitRoot ? path.resolve(gitRoot) : process.cwd(),
+    commitSha,
+    branch || '',
+    targetCommit || '',
+    currentHeadSha,
+    pullRequestBaseBranch || '',
+    pullRequestBaseBranchSha || '',
+    pullRequestBaseBranchHeadSha || '',
+    ciGitMergeCommitSha || '',
+    hasExplicitBaseBranchOverride,
+    isLineLevel ? 'line' : 'file',
+    normalizedCandidateFiles || null,
+  ])
+
+  return await new Promise((resolve, reject) => {
+    withCache(cacheKey, (activeCacheKey, done) => {
+      computeModifiedFiles().then(
+        modifiedFiles => {
+          if (activeCacheKey) {
+            writeToCache(activeCacheKey, modifiedFiles)
+          }
+          done(null, modifiedFiles)
+        },
+        err => done(err)
+      )
+    }, (err, modifiedFiles) => {
+      if (err) return reject(err)
+      resolve(modifiedFiles)
+    })
+  })
 }
 
 function getModifiedFilesFromDiff (diff) {
