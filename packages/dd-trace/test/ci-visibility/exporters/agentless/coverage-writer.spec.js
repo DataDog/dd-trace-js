@@ -11,6 +11,7 @@ const id = require('../../../../src/id')
 
 let CoverageWriter
 let coverageWriter
+let loadCoverageWriter
 let request
 let encoder
 let url
@@ -51,13 +52,17 @@ describe('CI Visibility Coverage Writer', () => {
       return encoder
     }
 
-    CoverageWriter = proxyquire('../../../../src/ci-visibility/exporters/agentless/coverage-writer.js', {
-      '../agents': { getAgent },
-      '../request': request,
-      '../../../encode/coverage-ci-visibility': { CoverageCIVisibilityEncoder },
-      '../../../ci-visibility/telemetry': { incrementCountMetric, distributionMetric },
-      '../../../log': log,
-    })
+    loadCoverageWriter = (telemetryOverrides = {}) => proxyquire(
+      '../../../../src/ci-visibility/exporters/agentless/coverage-writer.js',
+      {
+        '../agents': { getAgent },
+        '../request': request,
+        '../../../encode/coverage-ci-visibility': { CoverageCIVisibilityEncoder },
+        '../../../ci-visibility/telemetry': { incrementCountMetric, distributionMetric, ...telemetryOverrides },
+        '../../../log': log,
+      }
+    )
+    CoverageWriter = loadCoverageWriter()
     coverageWriter = new CoverageWriter({ url })
   })
 
@@ -140,31 +145,46 @@ describe('CI Visibility Coverage Writer', () => {
     })
 
     it('should not skew request duration telemetry when fake timers shift Date.now mid-request', () => {
-      const clock = sinon.useFakeTimers({
-        now: 0,
-        toFake: ['Date', 'performance', 'hrtime'],
-      })
+      const originalHrtimeBigint = process.hrtime.bigint
+      let nativeTimeNs = 10_000_000n
+      let clock
 
       try {
+        process.hrtime.bigint = () => nativeTimeNs
+        const { monotonicNow } = proxyquire('../../../../src/ci-visibility/telemetry', {
+          '../telemetry/metrics': {
+            manager: { namespace: sinon.stub().returns({ count: sinon.stub(), distribution: sinon.stub() }) },
+          },
+        })
+        process.hrtime.bigint = originalHrtimeBigint
+
+        const IsolatedCoverageWriter = loadCoverageWriter({ monotonicNow })
+        const isolatedCoverageWriter = new IsolatedCoverageWriter({ url })
+
+        clock = sinon.useFakeTimers({
+          now: 0,
+          toFake: ['Date', 'performance', 'hrtime'],
+        })
+
         request.callsFake((_data, _options, callback) => {
+          clock.tick(60_000)
           clock.restore()
+          nativeTimeNs += 37_500_000n
           callback(null, 'OK', 200)
         })
         encoder.count.returns(1)
 
-        coverageWriter.flush()
+        isolatedCoverageWriter.flush()
 
         const durationCall = distributionMetric.getCalls()
           .find(call => call.args[0] === 'endpoint_payload.requests_ms')
 
         assert.ok(durationCall)
         assert.deepStrictEqual(durationCall.args[1], { endpoint: 'code_coverage' })
-        assert.ok(
-          durationCall.args[2] >= 0 && durationCall.args[2] < 10_000,
-          `Expected unskewed duration ms, got ${durationCall.args[2]}`
-        )
+        assert.strictEqual(durationCall.args[2], 37.5)
       } finally {
-        clock.restore()
+        clock?.restore()
+        process.hrtime.bigint = originalHrtimeBigint
       }
     })
   })

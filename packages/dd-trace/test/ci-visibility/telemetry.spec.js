@@ -11,7 +11,6 @@ require('../setup/core')
 describe('Test Optimization telemetry', () => {
   let count
   let incrementCountMetric
-  let monotonicNow
   let namespace
 
   beforeEach(() => {
@@ -21,7 +20,6 @@ describe('Test Optimization telemetry', () => {
       '../telemetry/metrics': { manager: { namespace: sinon.stub().returns(namespace) } },
     })
     incrementCountMetric = telemetry.incrementCountMetric
-    monotonicNow = telemetry.monotonicNow
   })
 
   it('reports the HTTP status and status class for endpoint failures', () => {
@@ -65,27 +63,46 @@ describe('Test Optimization telemetry', () => {
   })
 
   it('ignores fake timers when measuring elapsed durations with monotonicNow', () => {
-    const clock = sinon.useFakeTimers({
-      now: 0,
-      toFake: ['Date', 'performance', 'hrtime'],
-    })
+    const originalHrtimeBigint = process.hrtime.bigint
+    let nativeTimeNs = 10_000_000n
+    let clock
 
     try {
+      process.hrtime.bigint = () => nativeTimeNs
+      const { monotonicNow } = proxyquire('../../src/ci-visibility/telemetry', {
+        '../telemetry/metrics': { manager: { namespace: sinon.stub().returns(namespace) } },
+      })
+      process.hrtime.bigint = originalHrtimeBigint
+
+      clock = sinon.useFakeTimers({
+        now: 0,
+        toFake: ['Date', 'performance', 'hrtime'],
+      })
+
+      nativeTimeNs = 25_000_000n
       const start = monotonicNow()
       const fakeDateStart = Date.now()
       const fakePerfStart = globalThis.performance.now()
       const fakeHrtimeStart = process.hrtime.bigint()
 
       clock.tick(1_000_000_000)
+      nativeTimeNs = 67_500_000n
 
-      const elapsed = monotonicNow() - start
+      const elapsedWhileFaked = monotonicNow() - start
 
       assert.strictEqual(Date.now() - fakeDateStart, 1_000_000_000)
       assert.strictEqual(globalThis.performance.now() - fakePerfStart, 1_000_000_000)
       assert.strictEqual(process.hrtime.bigint() - fakeHrtimeStart, 1_000_000_000_000_000n)
-      assert.ok(elapsed >= 0 && elapsed < 10_000, `Expected real monotonic elapsed ms, got ${elapsed}`)
-    } finally {
+      assert.strictEqual(start, 15)
+      assert.strictEqual(elapsedWhileFaked, 42.5)
+
       clock.restore()
+      nativeTimeNs = 80_000_000n
+
+      assert.strictEqual(monotonicNow() - start, 55)
+    } finally {
+      clock?.restore()
+      process.hrtime.bigint = originalHrtimeBigint
     }
   })
 })
