@@ -1082,14 +1082,18 @@ function installGlobal (globalObject) {
 /**
  * Starts collecting: instruments CommonJS modules under `root` as they are compiled.
  *
- * @param {{ root: string, patchModuleLoader?: boolean }} options
+ * @param {{ root: string, patchModuleLoader?: boolean, deferModuleHooks?: boolean }} options
  *   `patchModuleLoader: false` leaves Node's loader alone, for frameworks that compile repo modules
  *   themselves and call instrumentSource: code they load through Node's own loader (transformers,
  *   configuration files) is not what the tests cover.
+ *   `deferModuleHooks: true` instruments ECMAScript modules that Node's loader loads only once
+ *   instrumentModulesOnLoad is called, or once it compiles a CommonJS module under `root`, for
+ *   frameworks that evaluate repo modules themselves and say which ones they leave to Node's loader.
+ *   Module hooks slow down every module that Node's loader loads.
  */
-function enable ({ root, patchModuleLoader = true }) {
+function enable ({ root, patchModuleLoader = true, deferModuleHooks = false }) {
   if (enabled) return
-  startCollecting(root, patchModuleLoader)
+  startCollecting(root, patchModuleLoader, deferModuleHooks)
   childProcessChannel.subscribe({ start: onChildProcessStart })
   process.once('exit', removeChildDirectory)
   followWorkers(workerHost, rootPrefix)
@@ -1110,8 +1114,9 @@ function enableWorker () {
 /**
  * @param {string} root
  * @param {boolean} patchModuleLoader
+ * @param {boolean} [deferModuleHooks]
  */
-function startCollecting (root, patchModuleLoader) {
+function startCollecting (root, patchModuleLoader, deferModuleHooks = false) {
   enabled = true
   const collector = getCollector()
   collector.resolveOwner = resolveOwner
@@ -1122,11 +1127,13 @@ function startCollecting (root, patchModuleLoader) {
     const compile = Module.prototype._compile
     Module.prototype._compile = function (content, filename, ...rest) {
       if (typeof content === 'string' && shouldInstrument(filename)) {
+        // A repo module that Node's loader runs can load repo ECMAScript modules through it too.
+        instrumentModulesOnLoad()
         content = instrumentSource(content, filename, { cacheDirectory: defaultCacheDirectory })
       }
       return compile.call(this, content, filename, ...rest)
     }
-    instrumentModulesOnLoad()
+    if (!deferModuleHooks) instrumentModulesOnLoad()
   }
   // A worker thread reports to its parent, which writes the dump.
   if (dumpPath && threadId === 0) process.once('exit', writeDump)
@@ -1175,11 +1182,16 @@ function setRoot (root) {
   } catch {}
 }
 
+/** Whether instrumentModulesOnLoad ran, whether or not Node.js had usable hooks */
+let isInstrumentingModulesOnLoad = false
+
 /**
- * Instruments ECMAScript modules under the root as Node.js loads them, through module hooks that run
- * in the thread that loads them. Node.js versions without usable hooks load them as they are.
+ * Instruments ECMAScript modules under the root as Node.js loads them from now on, through module hooks
+ * that run in the thread that loads them. Node.js versions without usable hooks load them as they are.
  */
 function instrumentModulesOnLoad () {
+  if (isInstrumentingModulesOnLoad) return
+  isInstrumentingModulesOnLoad = true
   // Node.js 22.15 and 23.5 added in-thread hooks.
   // eslint-disable-next-line n/no-unsupported-features/node-builtins
   const { registerHooks } = Module
@@ -1277,6 +1289,7 @@ module.exports = {
   getInstrumentedCodeKey,
   getParserInUse,
   installGlobal,
+  instrumentModulesOnLoad,
   instrumentSource,
   isActive,
   isInstrumented,
