@@ -4,6 +4,7 @@ const assert = require('node:assert/strict')
 const { exec } = require('node:child_process')
 const { once } = require('node:events')
 const fs = require('node:fs')
+const Module = require('node:module')
 const path = require('node:path')
 
 const {
@@ -25,6 +26,16 @@ const FIXTURE = 'ci-visibility/vitest-line-coverage/src/fixture.mjs'
 const ANSWER = 'ci-visibility/vitest-line-coverage/src/answer.mjs'
 const FILE_HOOKS_TEST_FILES = 'ci-visibility/vitest-line-coverage/*file-hooks.test.ts'
 const HOOKS = 'ci-visibility/vitest-line-coverage/src/hooks.mjs'
+const EXTERNAL_MODULE_TEST_FILE = 'ci-visibility/vitest-line-coverage/external-module.test.ts'
+const EXTERNAL = 'ci-visibility/vitest-line-coverage/src/external.mjs'
+
+// Line coverage instruments the ECMAScript modules that Node.js's loader loads only where Node.js runs module
+// hooks in the thread that loads modules (from 22.15 and 23.5) and those hooks accept the null source of
+// CommonJS modules (from 22.22.3, 24.11.1 and 25.1.0).
+// eslint-disable-next-line n/no-unsupported-features/node-builtins
+const hasModuleHooks = typeof Module.registerHooks === 'function' &&
+  require('import-in-the-middle/supports-sync-hooks.mjs').supportsSyncHooks()
+const itWithModuleHooks = hasModuleHooks ? it : it.skip
 
 // Lines of the function bodies in src/arithmetic.ts
 const ADD_LINE = 2
@@ -125,8 +136,11 @@ for (const version of getVitestVersions()) {
      * @param {string} pool
      * @param {boolean} [isCodeCoverageEnabled] whether the settings ask for coverage, which line coverage needs
      * @param {string} [testFile]
+     * @param {Record<string, string>} [env] more environment variables for the run
      */
-    async function runFixtureSuite (isLineCoverageEnabled, pool, isCodeCoverageEnabled = true, testFile = TEST_FILE) {
+    async function runFixtureSuite (
+      isLineCoverageEnabled, pool, isCodeCoverageEnabled = true, testFile = TEST_FILE, env = {}
+    ) {
       receiver.setSettings({ itr_enabled: true, code_coverage: isCodeCoverageEnabled, tests_skipping: false })
       childProcess = exec('./node_modules/.bin/vitest run', {
         cwd,
@@ -136,6 +150,7 @@ for (const version of getVitestVersions()) {
           TEST_DIR: testFile,
           POOL_CONFIG: pool,
           ...(isLineCoverageEnabled ? { DD_TEST_LINE_COVERAGE_ENABLED: '1' } : {}),
+          ...env,
         },
       })
       childProcess.stdout.on('data', chunk => { testOutput += chunk })
@@ -277,6 +292,19 @@ for (const version of getVitestVersions()) {
         // The body of `double`, loaded while fs and path functions were replaced.
         assert.ok(getLines(filesOf('fs and path functions are replaced'), LAZY).has(2), testOutput)
         assert.ok(getLines(filesOf('with every timer faked'), ARITHMETIC).has(ADD_LINE), testOutput)
+      })
+
+      itWithModuleHooks(`reports the lines of repo modules that Vitest leaves to Node.js (${pool})`, async () => {
+        // Vitest imports modules that server.deps.external matches through Node.js's loader.
+        const { tests, coverages } = await runFixtureSuite(true, pool, true, EXTERNAL_MODULE_TEST_FILE, {
+          VITEST_EXTERNAL_DEPS: 'vitest-line-coverage/src/external\\.mjs$',
+        })
+
+        assert.strictEqual(tests.length, 1, testOutput)
+        assert.strictEqual(tests[0].meta[TEST_STATUS], 'pass', testOutput)
+        const matching = coverages.filter(coverage => coverage.span_id === Number(tests[0].span_id))
+        assert.strictEqual(matching.length, 1, testOutput)
+        assert.ok(getLines(matching[0].files, EXTERNAL).has(2), testOutput)
       })
 
       it(`reports the same tests whether or not line coverage is on (${pool})`, async () => {
