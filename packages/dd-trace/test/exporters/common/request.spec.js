@@ -843,6 +843,22 @@ describe('request', function () {
     })
   })
 
+  it('reports the connected address before completing the response', async () => {
+    const shutdown = await initHTTPServer()
+    const onResponseAddress = sinon.spy()
+    try {
+      await new Promise((resolve, reject) => {
+        request('', {
+          url: new URL(`http://127.0.0.1:${shutdown.port}`),
+          onResponseAddress,
+        }, error => error ? reject(error) : resolve())
+      })
+      sinon.assert.calledOnceWithExactly(onResponseAddress, '127.0.0.1')
+    } finally {
+      shutdown()
+    }
+  })
+
   it('should be able to send concurrent requests to different hosts', function (done) {
     Promise.all([initHTTPServer(), initHTTPServer()]).then(([shutdownFirst, shutdownSecond]) => {
       // this interval is blocking a socket for the other request

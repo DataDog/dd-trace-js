@@ -114,6 +114,22 @@ describe('agent/info', () => {
       }, options, request)
     })
 
+    it('caches Agent capabilities per address lookup', async () => {
+      const request = sinon.stub()
+      request.onFirstCall().yieldsAsync(null, '{"version":"first"}')
+      request.onSecondCall().yieldsAsync(null, '{"version":"second"}')
+      const first = sinon.stub()
+      const second = sinon.stub()
+      const fetchInfo = lookup => new Promise((resolve, reject) => {
+        fetchAgentInfo(new URL(url), (error, info) => error ? reject(error) : resolve(info), { lookup }, request)
+      })
+
+      assert.deepStrictEqual(await fetchInfo(first), { version: 'first' })
+      assert.deepStrictEqual(await fetchInfo(first), { version: 'first' })
+      assert.deepStrictEqual(await fetchInfo(second), { version: 'second' })
+      sinon.assert.calledTwice(request)
+    })
+
     describe('caching', () => {
       let clock
       const fetchInfo = (agentUrl, options) => new Promise((resolve, reject) => {
