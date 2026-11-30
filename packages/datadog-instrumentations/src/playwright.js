@@ -408,19 +408,16 @@ function shouldRequestEfdRetryCount (test) {
 }
 
 function waitForEfdRetryCount (test) {
-  if (!process.send || !shouldRequestEfdRetryCount(test)) {
+  if (!process.send || process.connected === false || !shouldRequestEfdRetryCount(test)) {
     return Promise.resolve()
   }
 
   const testEfdKey = getTestEfdKey(test)
   return new Promise(resolve => {
     let settled = false
-    const timeout = realSetTimeout(() => finish(), DD_PROPERTIES_TIMEOUT)
-    timeout.unref?.()
     const finish = () => {
       if (settled) return
       settled = true
-      realClearTimeout(timeout)
       process.removeListener('message', messageHandler)
       process.removeListener('disconnect', finish)
       resolve()
@@ -2771,7 +2768,7 @@ function instrumentWorkerMainMethods (workerMain) {
 
     const { status, error, annotations, retry, testId } = testInfo
 
-    if (!hasDdProperties && process.send) {
+    if (!hasDdProperties && process.send && process.connected !== false) {
       try {
         process.send({
           type: DD_PROPERTIES_REQUEST,

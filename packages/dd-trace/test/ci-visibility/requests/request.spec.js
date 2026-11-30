@@ -291,6 +291,10 @@ describe('ci-visibility/requests/request', () => {
   })
 
   it('settles once and retries when a response stream aborts mid-body', () => {
+    timeoutStub.restore()
+    clock.restore()
+    clock = sinon.useFakeTimers({ now: 1_700_000_000_000 })
+
     const { EventEmitter } = require('node:events')
     const attempts = []
     const fakeHttp = {
@@ -326,30 +330,23 @@ describe('ci-visibility/requests/request', () => {
     attempts[0].res.emit('end')
     attempts[0].req.emit('error', new Error('socket hang up'))
 
-    // Wait until the scheduled retry runs and verify it resolves cleanly once.
-    return new Promise((resolve, reject) => {
-      const checkRetry = () => {
-        if (attempts.length < 2) {
-          setImmediate(checkRetry)
-          return
-        }
-        try {
-          attempts[1].res.emit('data', Buffer.from('recovered'))
-          attempts[1].res.emit('end')
-          // Duplicate error after settlement must not re-invoke callback.
-          attempts[1].req.emit('error', new Error('late error'))
+    assert.strictEqual(attempts.length, 1)
+    clock.tick(10_000)
+    assert.strictEqual(attempts.length, 2)
 
-          sinon.assert.calledOnceWithExactly(callback, null, 'recovered', 200)
-          resolve()
-        } catch (error) {
-          reject(error)
-        }
-      }
-      checkRetry()
-    })
+    attempts[1].res.emit('data', Buffer.from('recovered'))
+    attempts[1].res.emit('end')
+    // Duplicate error after settlement must not re-invoke callback.
+    attempts[1].req.emit('error', new Error('late error'))
+
+    sinon.assert.calledOnceWithExactly(callback, null, 'recovered', 200)
   })
 
   it('destroys the request and settles once when response timeout fires', () => {
+    timeoutStub.restore()
+    clock.restore()
+    clock = sinon.useFakeTimers({ now: 1_700_000_000_000 })
+
     const { EventEmitter } = require('node:events')
     const attempts = []
     const fakeHttp = {
@@ -387,23 +384,13 @@ describe('ci-visibility/requests/request', () => {
     attempts[0].res._onTimeout()
     sinon.assert.calledOnce(attempts[0].req.destroy)
 
-    return new Promise((resolve, reject) => {
-      const checkRetry = () => {
-        if (attempts.length < 2) {
-          setImmediate(checkRetry)
-          return
-        }
-        try {
-          attempts[1].res._onTimeout()
-          sinon.assert.calledOnce(callback)
-          assert.strictEqual(callback.firstCall.args[0].code, 'ETIMEDOUT')
-          assert.strictEqual(callback.firstCall.args[1], null)
-          resolve()
-        } catch (error) {
-          reject(error)
-        }
-      }
-      checkRetry()
-    })
+    assert.strictEqual(attempts.length, 1)
+    clock.tick(10_000)
+    assert.strictEqual(attempts.length, 2)
+
+    attempts[1].res._onTimeout()
+    sinon.assert.calledOnce(callback)
+    assert.strictEqual(callback.firstCall.args[0].code, 'ETIMEDOUT')
+    assert.strictEqual(callback.firstCall.args[1], null)
   })
 })

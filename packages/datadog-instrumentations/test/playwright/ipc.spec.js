@@ -130,49 +130,83 @@ describe('Playwright IPC safety guards', () => {
       return new WorkerMain()
     }
 
-    it('settles waitForEfdRetryCount on timeout, disconnect, and synchronous process.send error', async () => {
+    it('waits for slow original EFD budgets and settles on disconnect, closed channel, or send error', async () => {
       clock = sinon.useFakeTimers()
       originalSend = process.send || null
+      const originalConnectedDescriptor = Object.getOwnPropertyDescriptor(process, 'connected')
       const baseMessageListeners = process.listenerCount('message')
       const baseDisconnectListeners = process.listenerCount('disconnect')
 
-      const workerMain = setupWorkerMain(async function () {
+      const runTestSpy = sinon.spy(async function () {
         return 'ran'
       })
+      const workerMain = setupWorkerMain(runTestSpy)
 
-      // 1. Timeout when main never responds (ignoring non-object IPC messages in the meantime).
-      process.send = sinon.stub()
-      const timedOutTest = createTestFixture({ id: 'efd-timeout', repeatEachIndex: 1, expectedStatus: 'skipped' })
-      const timeoutPromise = workerMain._runTest(timedOutTest)
-      process.emit('message', null)
-      process.emit('message', 'not-an-object')
-      await clock.tickAsync(5000)
-      assert.strictEqual(await timeoutPromise, 'ran')
-      assert.strictEqual(process.listenerCount('message'), baseMessageListeners)
-      assert.strictEqual(process.listenerCount('disconnect'), baseDisconnectListeners)
+      try {
+        // 1. Keep waiting past 5s while a slow original test is still running (ignoring non-object IPC messages),
+        // then apply the zero-retry budget once the main process responds.
+        process.send = sinon.stub()
+        const slowOriginalClone = createTestFixture({ id: 'efd-slow-original', repeatEachIndex: 1 })
+        const slowClonePromise = workerMain._runTest(slowOriginalClone)
+        process.emit('message', null)
+        process.emit('message', 'not-an-object')
+        await clock.tickAsync(11_000)
+        sinon.assert.notCalled(runTestSpy)
 
-      // 2. Disconnect while awaiting EFD retry count.
-      const disconnectedTest = createTestFixture({
-        id: 'efd-disconnect',
-        repeatEachIndex: 1,
-        expectedStatus: 'skipped',
-      })
-      const disconnectPromise = workerMain._runTest(disconnectedTest)
-      process.emit('disconnect')
-      assert.strictEqual(await disconnectPromise, 'ran')
-      assert.strictEqual(process.listenerCount('message'), baseMessageListeners)
-      assert.strictEqual(process.listenerCount('disconnect'), baseDisconnectListeners)
+        process.emit('message', {
+          type: 'ddEfdRetryCountResponse',
+          testId: 'efd-slow-original',
+          isEfdRetry: true,
+          retryIndex: 1,
+          retryCount: 0,
+        })
+        assert.strictEqual(await slowClonePromise, 'ran')
+        assert.strictEqual(slowOriginalClone._ddShouldSkipEfdRetry, true)
+        assert.strictEqual(slowOriginalClone.expectedStatus, 'skipped')
+        assert.strictEqual(process.listenerCount('message'), baseMessageListeners)
+        assert.strictEqual(process.listenerCount('disconnect'), baseDisconnectListeners)
 
-      // 3. Synchronous process.send failure (e.g. ERR_IPC_CHANNEL_CLOSED).
-      process.send = sinon.stub().throws(Object.assign(new Error('Channel closed'), { code: 'ERR_IPC_CHANNEL_CLOSED' }))
-      const sendThrowTest = createTestFixture({
-        id: 'efd-send-throw',
-        repeatEachIndex: 1,
-        expectedStatus: 'skipped',
-      })
-      assert.strictEqual(await workerMain._runTest(sendThrowTest), 'ran')
-      assert.strictEqual(process.listenerCount('message'), baseMessageListeners)
-      assert.strictEqual(process.listenerCount('disconnect'), baseDisconnectListeners)
+        // 2. Disconnect while awaiting EFD retry count.
+        const disconnectedTest = createTestFixture({
+          id: 'efd-disconnect',
+          repeatEachIndex: 1,
+          expectedStatus: 'skipped',
+        })
+        const disconnectPromise = workerMain._runTest(disconnectedTest)
+        process.emit('disconnect')
+        assert.strictEqual(await disconnectPromise, 'ran')
+        assert.strictEqual(process.listenerCount('message'), baseMessageListeners)
+        assert.strictEqual(process.listenerCount('disconnect'), baseDisconnectListeners)
+
+        // 3. Synchronous process.send failure (e.g. ERR_IPC_CHANNEL_CLOSED).
+        process.send = sinon.stub().throws(Object.assign(new Error('Channel closed'), {
+          code: 'ERR_IPC_CHANNEL_CLOSED',
+        }))
+        const sendThrowTest = createTestFixture({
+          id: 'efd-send-throw',
+          repeatEachIndex: 1,
+          expectedStatus: 'skipped',
+        })
+        assert.strictEqual(await workerMain._runTest(sendThrowTest), 'ran')
+        assert.strictEqual(process.listenerCount('message'), baseMessageListeners)
+        assert.strictEqual(process.listenerCount('disconnect'), baseDisconnectListeners)
+
+        // 4. Already-disconnected IPC channel short-circuits without calling process.send or registering listeners.
+        process.send = sinon.stub()
+        Object.defineProperty(process, 'connected', { value: false, configurable: true })
+        const closedChannelTest = createTestFixture({
+          id: 'efd-closed-channel',
+          repeatEachIndex: 1,
+          expectedStatus: 'skipped',
+        })
+        assert.strictEqual(await workerMain._runTest(closedChannelTest), 'ran')
+        sinon.assert.notCalled(process.send)
+        assert.strictEqual(process.listenerCount('message'), baseMessageListeners)
+        assert.strictEqual(process.listenerCount('disconnect'), baseDisconnectListeners)
+      } finally {
+        if (originalConnectedDescriptor) Object.defineProperty(process, 'connected', originalConnectedDescriptor)
+        else delete process.connected
+      }
     })
 
     it('cleans up ddProperties listeners on _runTest rejection and ignores non-object IPC messages', async () => {
@@ -194,9 +228,10 @@ describe('Playwright IPC safety guards', () => {
       assert.strictEqual(process.listenerCount('disconnect'), baseDisconnectListeners)
     })
 
-    it('settles ddProperties request immediately if process.send throws synchronously', async () => {
+    it('settles ddProperties request immediately if process.send throws or channel is closed', async () => {
       clock = sinon.useFakeTimers()
       originalSend = process.send || null
+      const originalConnectedDescriptor = Object.getOwnPropertyDescriptor(process, 'connected')
       const baseMessageListeners = process.listenerCount('message')
       const baseDisconnectListeners = process.listenerCount('disconnect')
 
@@ -211,11 +246,26 @@ describe('Playwright IPC safety guards', () => {
         return 'ok'
       })
 
-      process.send = sinon.stub().throws(Object.assign(new Error('Channel closed'), { code: 'ERR_IPC_CHANNEL_CLOSED' }))
-      const test = createTestFixture({ id: 'props-send-throw' })
-      assert.strictEqual(await workerMain._runTest(test), 'ok')
-      assert.strictEqual(process.listenerCount('message'), baseMessageListeners)
-      assert.strictEqual(process.listenerCount('disconnect'), baseDisconnectListeners)
+      try {
+        process.send = sinon.stub().throws(Object.assign(new Error('Channel closed'), {
+          code: 'ERR_IPC_CHANNEL_CLOSED',
+        }))
+        const test = createTestFixture({ id: 'props-send-throw' })
+        assert.strictEqual(await workerMain._runTest(test), 'ok')
+        assert.strictEqual(process.listenerCount('message'), baseMessageListeners)
+        assert.strictEqual(process.listenerCount('disconnect'), baseDisconnectListeners)
+
+        process.send = sinon.stub()
+        Object.defineProperty(process, 'connected', { value: false, configurable: true })
+        const closedChannelTest = createTestFixture({ id: 'props-closed-channel' })
+        assert.strictEqual(await workerMain._runTest(closedChannelTest), 'ok')
+        sinon.assert.notCalled(process.send)
+        assert.strictEqual(process.listenerCount('message'), baseMessageListeners)
+        assert.strictEqual(process.listenerCount('disconnect'), baseDisconnectListeners)
+      } finally {
+        if (originalConnectedDescriptor) Object.defineProperty(process, 'connected', originalConnectedDescriptor)
+        else delete process.connected
+      }
     })
   })
 })
