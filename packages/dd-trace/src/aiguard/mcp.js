@@ -1,25 +1,12 @@
 'use strict'
 
 /**
- * @typedef {object} ClientServer The data of a client-managed server, without the request-local ID.
- * @property {'client'} managed_by
- * @property {string} [name]
- * @property {string} [url]
- * @property {'streamable_http'|'sse'|'stdio'|'in_process'|'unknown'} transport
- * @property {string} [command]
- * @property {string[]} [args]
+ * @typedef {import('../../../../index').aiguard.McpServer} McpServer
  */
 
 /**
- * @typedef {object} McpServer
- * @property {string} id The request-local ID that the mcp.server_id of the tool calls references.
- * @property {'client'} managed_by
- * @property {string} [name]
- * @property {string} [url]
- * @property {'streamable_http'|'sse'|'stdio'|'in_process'|'unknown'} transport
- * @property {string} [command]
- * @property {string[]} [args]
- * @property {Record<string, string>} [tools] The original MCP tool name of each model-visible function name.
+ * @typedef {Omit<McpServer, 'id' | 'tools'>} ClientServer The data of a client-managed server, without the
+ *   request-local ID and the tools.
  */
 
 /**
@@ -39,8 +26,6 @@ const ENCODED_NON_ASCII = /%[89a-f][0-9a-f]/i
 // The scheme and the authority of a URL string, as a parser that follows RFC 3986 reads them. Such a
 // parser does not stop the authority at a backslash. The WHATWG parser does.
 const RAW_AUTHORITY = /^[a-z][a-z0-9+.-]*:([/\\]*)([^/?#]*)/i
-// Both separators, because a Windows command path uses backslashes.
-const PATH_SEPARATOR = /[/\\]/
 const TRANSPORTS = new Set(['streamable_http', 'sse', 'stdio', 'in_process'])
 
 // Package runners run the package of their first argument that is not a flag.
@@ -60,7 +45,7 @@ const PYTHON_MODULE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/
  * address as a dotted quad and an IPv6 address in the compressed form, rejects an IPv4 address that
  * is not valid and a host character that is not permitted, resolves the dot segments of the path,
  * reads a backslash in the path as a slash, and writes / for an empty path. Other schemes keep the
- * host in lowercase and the path as the parser writes it.
+ * host in lowercase, and the path as written in a string or as the parser writes it in a URL object.
  *
  * The MCP SDK can keep the URL as a string or as a URL object. A URL object was already parsed, so
  * its original authority is gone and the rule for a backslash in the authority applies only to a
@@ -147,29 +132,30 @@ function pathAfter (href, start) {
 }
 
 /**
- * Returns the program name of a command: its last path segment. It is empty when the command ends
+ * Returns the program name of a command: its last path segment, after a slash or a backslash
+ * because a Windows command path uses backslashes. The name is lowercase and has no .exe or .cmd
+ * suffix, so that all tracers and platforms send the same name. It is empty when the command ends
  * with a separator.
  *
  * @param {string} command
  */
 function programName (command) {
-  return command.split(PATH_SEPARATOR).at(-1)
+  let program = command.slice(Math.max(command.lastIndexOf('/'), command.lastIndexOf('\\')) + 1).toLowerCase()
+  if (program.endsWith('.exe')) program = program.slice(0, -4)
+  if (program.endsWith('.cmd')) program = program.slice(0, -4)
+  return program
 }
 
 /**
  * Returns the stdio arguments that are safe to send: the package that a package runner starts,
  * or the module that python -m starts. Other arguments can contain paths, tokens or secrets.
  *
- * @param {string} command The program name.
+ * @param {string} program The program name, see programName.
  * @param {unknown} args
  * @returns {string[]}
  */
-function safeStdioArgs (command, args) {
+function safeStdioArgs (program, args) {
   if (!Array.isArray(args)) return []
-
-  let program = command.toLowerCase()
-  if (program.endsWith('.exe')) program = program.slice(0, -4)
-  if (program.endsWith('.cmd')) program = program.slice(0, -4)
 
   if (PACKAGE_RUNNERS.has(program)) {
     for (const arg of args) {

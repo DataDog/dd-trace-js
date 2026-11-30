@@ -44,9 +44,11 @@ describe('AI Guard MCP helpers', () => {
       ['ht\ttp://evil.com\\@good.com/', undefined],
       ['h\nttp://evil.com\\@good.com/', undefined],
       ['http://evil.com\r\\@good.com/', undefined],
+      ['h\rttp://evil.com\\@good.com/', undefined],
       ['\x01 http://mcp.example.com/mcp \x1f', 'http://mcp.example.com/mcp'],
       ['ht\ttp://mcp.exa\nmple.com/m\rcp', 'http://mcp.example.com/mcp'],
       ['foo://h/a\tb', 'foo://h/ab'],
+      ['foo://h/x ', 'foo://h/x'],
       ['https://mcp.example.com:notaport/mcp', undefined],
       ['/relative/path', undefined],
       ['not a url', undefined],
@@ -55,6 +57,8 @@ describe('AI Guard MCP helpers', () => {
       ['ws://mcp.example.com:8080/ws', 'ws://mcp.example.com:8080/ws'],
       ['wss://user:secret@mcp.example.com:443/ws', 'wss://mcp.example.com/ws'],
       ['wss://mcp.example.com:8443/ws', 'wss://mcp.example.com:8443/ws'],
+      ['ws://mcp.example.com', 'ws://mcp.example.com/'],
+      ['wss://mcp.example.com', 'wss://mcp.example.com/'],
       // A default port of another scheme is not dropped.
       ['http://mcp.example.com:443/mcp', 'http://mcp.example.com:443/mcp'],
       // Other schemes keep their port and the path as written, and their host is lowercased too.
@@ -66,6 +70,9 @@ describe('AI Guard MCP helpers', () => {
       ['foo://h#f/x', 'foo://h'],
       ['custom://bücher.example/mcp', undefined],
       ['custom://xn--bcher-kva.example/mcp', undefined],
+      // In the opaque host of other schemes, the last ASCII byte stays and the first non-ASCII byte gives no URL.
+      ['custom://a%7Fb/x', 'custom://a%7fb/x'],
+      ['custom://a%80b/x', undefined],
       ['file:///tmp/server.sock', undefined],
       // Each number form of an IPv4 address becomes a dotted quad.
       ['http://0x7f.1/mcp', 'http://127.0.0.1/mcp'],
@@ -171,15 +178,17 @@ describe('AI Guard MCP helpers', () => {
       ['/Users/alice/.nvm/versions/node/v22.1.0/bin/npx', ['-y', '@acme/docs'], 'npx', ['@acme/docs']],
       ['npx', ['-y', '@scope/pkg@1.2.3', '--api-key', 'secret'], 'npx', ['@scope/pkg@1.2.3']],
       ['npx', ['--yes', '-q', 'mcp-server-fetch'], 'npx', ['mcp-server-fetch']],
-      ['/usr/local/bin/NPX.CMD', ['--quiet', 'pkg'], 'NPX.CMD', ['pkg']],
-      ['C:\\Program Files\\nodejs\\npx.cmd', ['-y', 'pkg'], 'npx.cmd', ['pkg']],
       ['bunx', ['pkg@latest'], 'bunx', ['pkg@latest']],
       ['pnpx', ['@modelcontextprotocol/server-everything'], 'pnpx', ['@modelcontextprotocol/server-everything']],
       ['uvx', ['mcp-example', '--token', 'secret'], 'uvx', ['mcp-example']],
-      ['uvx.exe', ['mcp-example'], 'uvx.exe', ['mcp-example']],
       ['python', ['-m', 'mcp_server.main', '--token', 'secret'], 'python', ['mcp_server.main']],
       ['python3', ['-m', 'mcp_server'], 'python3', ['mcp_server']],
       ['/usr/bin/python3.12', ['-m', 'pkg.module'], 'python3.12', ['pkg.module']],
+      // The program name is lowercase and has no .exe or .cmd suffix, so that all tracers send the same name.
+      ['/usr/local/bin/NPX.CMD', ['--quiet', 'pkg'], 'npx', ['pkg']],
+      ['C:\\Program Files\\nodejs\\npx.cmd', ['-y', 'pkg'], 'npx', ['pkg']],
+      ['uvx.exe', ['mcp-example'], 'uvx', ['mcp-example']],
+      ['C:\\Python312\\PYTHON.EXE', ['-m', 'mcp_server'], 'python', ['mcp_server']],
       // The first argument that is not a flag must be a package, or no argument is safe.
       ['npx', ['-y', './local/server.js'], 'npx', []],
       ['npx', ['--registry', 'https://user:token@registry.example.com', 'pkg'], 'npx', []],
@@ -215,6 +224,16 @@ describe('AI Guard MCP helpers', () => {
       assert.deepStrictEqual(createClientServer({ type: 'in_process' }, 'atlassian'), {
         managed_by: 'client',
         name: 'atlassian',
+        transport: 'in_process',
+      })
+    })
+
+    it('never sends a URL for an in-process transport', () => {
+      const info = { type: 'in_process', url: 'https://mcp.example.com/mcp' }
+
+      assert.deepStrictEqual(createClientServer(info, 'local-tools'), {
+        managed_by: 'client',
+        name: 'local-tools',
         transport: 'in_process',
       })
     })
@@ -260,17 +279,21 @@ describe('AI Guard MCP helpers', () => {
       assert.strictEqual(servers.list()?.length, 1)
     })
 
-    for (const [description, info, name] of /** @type {Array<[string, TransportInfo, string?]>} */ ([
-      ['another path', { type: 'sse', url: 'https://mcp.example.com/other' }],
-      ['another transport', { type: 'streamable_http', url: 'https://mcp.example.com/mcp' }],
-      ['a name', { type: 'sse', url: 'https://mcp.example.com/mcp' }, 'docs'],
-    ])) {
+    /** @type {Array<[string, ClientServer, TransportInfo, string?]>} */
+    const distinct = [
+      ['another path', remote, { type: 'sse', url: 'https://mcp.example.com/other' }],
+      ['another transport', remote, { type: 'streamable_http', url: 'https://mcp.example.com/mcp' }],
+      ['a name', remote, { type: 'sse', url: 'https://mcp.example.com/mcp' }, 'docs'],
+      ['another package', local, { type: 'stdio', command: 'uvx', args: ['other-pkg'] }],
+      ['another command', local, { type: 'stdio', command: 'npx', args: ['pkg'] }],
+    ]
+    for (const [description, base, info, name] of distinct) {
       it(`gives two entries to two servers with ${description}`, () => {
         const servers = new RequestServers()
         const server = /** @type {ClientServer} */ (createClientServer(info, name))
 
-        assert.strictEqual(servers.reference(remote, 'a_search', 'search'), 'mcp_1')
-        assert.strictEqual(servers.reference(server, 'b_search', 'search'), 'mcp_2')
+        assert.strictEqual(servers.reference(base, 'a_tool', 'tool'), 'mcp_1')
+        assert.strictEqual(servers.reference(server, 'b_tool', 'tool'), 'mcp_2')
       })
     }
 
