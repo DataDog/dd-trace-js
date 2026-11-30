@@ -438,8 +438,8 @@ describe('unshallowRepository', () => {
       .onCall(0).returns(
         'git version 2.39.0'
       )
-      .onCall(1).returns('refs/heads/main')
-      .onCall(2).returns('origin\nupstream')
+      .onCall(1).returns('origin\nupstream')
+      .onCall(2).returns('refs/heads/main')
       .onCall(3).returns('origin')
       .onCall(4).returns('daede5785233abb1a3cb76b9453d4eb5b98290b3')
 
@@ -460,8 +460,8 @@ describe('unshallowRepository', () => {
   it('bounds targeted recovery without shortening an ordinary unshallow fetch', () => {
     const selected = 'a'.repeat(40)
     cachedExecStub.onCall(0).returns('git version 2.39.0')
-    cachedExecStub.onCall(1).returns('refs/heads/main')
-    cachedExecStub.onCall(2).returns('origin\nupstream')
+    cachedExecStub.onCall(1).returns('origin\nupstream')
+    cachedExecStub.onCall(2).returns('refs/heads/main')
     cachedExecStub.onCall(3).returns('upstream')
     cachedExecStub.onCall(4).returns('b'.repeat(40))
 
@@ -476,8 +476,8 @@ describe('unshallowRepository', () => {
   it('keeps ordinary unshallow timing when the selected SHA is HEAD', () => {
     const selected = 'a'.repeat(40)
     cachedExecStub.onCall(0).returns('git version 2.39.0')
-    cachedExecStub.onCall(1).returns('refs/heads/main')
-    cachedExecStub.onCall(2).returns('origin\nupstream')
+    cachedExecStub.onCall(1).returns('origin\nupstream')
+    cachedExecStub.onCall(2).returns('refs/heads/main')
     cachedExecStub.onCall(3).returns('origin')
     cachedExecStub.onCall(4).returns(selected)
 
@@ -495,8 +495,8 @@ describe('unshallowRepository', () => {
       try {
         const selected = 'a'.repeat(40)
         cachedExecStub.onCall(0).returns('git version 2.39.0')
-        cachedExecStub.onCall(1).returns('refs/heads/main')
-        cachedExecStub.onCall(2).returns('origin\nupstream')
+        cachedExecStub.onCall(1).returns('origin\nupstream')
+        cachedExecStub.onCall(2).returns('refs/heads/main')
         cachedExecStub.onCall(3).returns('origin')
         cachedExecStub.onCall(4).returns('b'.repeat(40))
         cachedExecStub.onCall(5).callsFake(() => {
@@ -527,8 +527,8 @@ describe('unshallowRepository', () => {
       .onCall(0).returns(
         'git version 2.39.0'
       )
-      .onCall(1).returns('refs/heads/main')
-      .onCall(2).returns('origin\nupstream')
+      .onCall(1).returns('origin\nupstream')
+      .onCall(2).returns('refs/heads/main')
       .onCall(3).returns('origin')
       .onCall(4).returns('daede5785233abb1a3cb76b9453d4eb5b98290b3')
 
@@ -551,8 +551,8 @@ describe('unshallowRepository', () => {
       .onCall(0).returns(
         'git version 2.39.0'
       )
-      .onCall(1).returns('refs/heads/main')
-      .onCall(2).returns('origin\nupstream')
+      .onCall(1).returns('origin\nupstream')
+      .onCall(2).returns('refs/heads/main')
       .onCall(3).returns('origin')
       .onCall(4).returns('daede5785233abb1a3cb76b9453d4eb5b98290b3')
       .onCall(5).throws()
@@ -577,8 +577,8 @@ describe('unshallowRepository', () => {
       .onCall(0).returns(
         'git version 2.39.0'
       )
-      .onCall(1).returns('refs/heads/main')
-      .onCall(2).returns('origin\nupstream')
+      .onCall(1).returns('origin\nupstream')
+      .onCall(2).returns('refs/heads/main')
       .onCall(3).returns('origin')
       .onCall(4).returns('daede5785233abb1a3cb76b9453d4eb5b98290b3')
       .onCall(5).throws()
@@ -673,9 +673,11 @@ describe('getGitDiff', () => {
 
     assert.strictEqual(diff, expectedDiff)
     sinon.assert.calledWith(cachedExecStub, 'git', [
+      '-c',
+      'core.quotepath=false',
       'diff',
       '-U0',
-      '--word-diff=porcelain',
+      '--no-renames',
       'base-commit',
       'target-commit',
     ])
@@ -686,7 +688,44 @@ describe('getGitDiff', () => {
     cachedExecStub.returns(expectedDiff)
     const diff = getGitDiff('base-commit')
     assert.strictEqual(diff, expectedDiff)
-    sinon.assert.calledWith(cachedExecStub, 'git', ['diff', '-U0', '--word-diff=porcelain', 'base-commit'])
+    sinon.assert.calledWith(cachedExecStub, 'git', [
+      '-c',
+      'core.quotepath=false',
+      'diff',
+      '-U0',
+      '--no-renames',
+      'base-commit',
+    ])
+  })
+
+  it('supports name-only diffs and path filters', () => {
+    cachedExecStub.returns('src/a.js\nsrc/b.js\n')
+    const names = getGitDiff('base-commit', 'target-commit', undefined, { nameOnly: true })
+    assert.strictEqual(names, 'src/a.js\nsrc/b.js\n')
+    sinon.assert.calledWith(cachedExecStub, 'git', [
+      '-c',
+      'core.quotepath=false',
+      'diff',
+      '--name-only',
+      '--no-renames',
+      'base-commit',
+      'target-commit',
+    ])
+
+    cachedExecStub.resetHistory()
+    getGitDiff('base-commit', 'target-commit', undefined, { paths: ['src/a.js'], skipFetchCheck: true })
+    sinon.assert.calledWith(cachedExecStub, 'git', [
+      '-c',
+      'core.quotepath=false',
+      'diff',
+      '-U0',
+      '--no-renames',
+      'base-commit',
+      'target-commit',
+      '--',
+      'src/a.js',
+    ])
+    sinon.assert.neverCalledWith(cachedExecStub, 'git', ['cat-file', '-e', 'base-commit'])
   })
 
   it('returns an empty string when git command fails because SHAs could not be found', () => {
@@ -717,33 +756,39 @@ describe('getGitRemoteName', () => {
     cachedExecStub.reset()
   })
 
-  it('returns upstream remote name when available', () => {
-    cachedExecStub.onCall(0).returns('refs/heads/main')
-    cachedExecStub.onCall(1).returns('origin\n')
-    cachedExecStub.onCall(2).returns('origin')
+  it('short-circuits with a single git remote command when only one remote exists', () => {
+    cachedExecStub.onCall(0).returns('upstream\n')
 
-    const { getGitRemoteName } = proxyquire('../../../src/plugins/util/git',
-      {
-        'node:child_process': { execFileSync: cachedExecStub },
-        './git-cache': {
-          cachedExec: cachedExecStub,
-        },
-      }
-    )
+    const { getGitRemoteName } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFileSync: cachedExecStub },
+      './git-cache': { cachedExec: cachedExecStub },
+    })
 
-    const remoteName = getGitRemoteName()
-    assert.strictEqual(remoteName, 'origin')
-    sinon.assert.calledWith(cachedExecStub, 'git',
-      ['config', '--get', 'branch.main.remote'])
+    assert.strictEqual(getGitRemoteName(), 'upstream')
+    sinon.assert.calledOnceWithMatch(cachedExecStub, 'git', ['remote'])
+  })
+
+  it('returns effective branch remote when multiple remotes exist', () => {
+    cachedExecStub.onCall(0).returns('origin\nupstream\n')
+    cachedExecStub.onCall(1).returns('refs/heads/main')
+    cachedExecStub.onCall(2).returns('upstream')
+
+    const { getGitRemoteName } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFileSync: cachedExecStub },
+      './git-cache': { cachedExec: cachedExecStub },
+    })
+
+    assert.strictEqual(getGitRemoteName(), 'upstream')
+    sinon.assert.calledWith(cachedExecStub, 'git', ['config', '--get', 'branch.main.remote'])
+    sinon.assert.callCount(cachedExecStub, 3)
   })
 
   for (const branch of ['main', 'backup/local-base', 'missing-upstream']) {
     it(`falls back to a configured remote for local upstream of ${branch}`, () => {
-      cachedExecStub.onCall(0).returns(`refs/heads/${branch}`)
-      cachedExecStub.onCall(1).returns('backup\norigin\nupstream\n')
+      cachedExecStub.onCall(0).returns('backup\norigin\nupstream\n')
+      cachedExecStub.onCall(1).returns(`refs/heads/${branch}`)
       cachedExecStub.onCall(2).returns('.')
-      cachedExecStub.onCall(3).throws()
-      cachedExecStub.onCall(4).returns(`branch.${branch}.remote .\n`)
+      cachedExecStub.onCall(3).returns(`branch.${branch}.remote .\n`)
       const { getGitRemoteName } = proxyquire('../../../src/plugins/util/git', {
         'node:child_process': { execFileSync: cachedExecStub },
         './git-cache': { cachedExec: cachedExecStub },
@@ -756,8 +801,8 @@ describe('getGitRemoteName', () => {
   it('prefers origin when upstream and a configured clone remote are not available', () => {
     const logError = sinon.spy()
     cachedExecStub
-      .onCall(0).throws()
-      .onCall(1).returns('upstream\norigin')
+      .onCall(0).returns('upstream\norigin')
+      .onCall(1).throws()
       .onCall(2).throws()
 
     const { getGitRemoteName } = proxyquire('../../../src/plugins/util/git',
@@ -784,16 +829,21 @@ describe('getGitRemoteName', () => {
     { configured: '', remotes: 'backup\nupstream\n', expected: 'backup' },
   ]) {
     it(`selects ${expected} from ${JSON.stringify(remotes)} with configured remote ${configured}`, () => {
-      cachedExecStub.onCall(0).throws()
-      cachedExecStub.onCall(1).returns(remotes)
-      cachedExecStub.onCall(2).returns(configured)
+      cachedExecStub.onCall(0).returns(remotes)
+      cachedExecStub.onCall(1).throws()
+      cachedExecStub.onCall(2).returns(configured ? `clone.defaultremotename ${configured}\n` : '')
       const { getGitRemoteName } = proxyquire('../../../src/plugins/util/git', {
         'node:child_process': { execFileSync: cachedExecStub },
         './git-cache': { cachedExec: cachedExecStub },
       })
 
       assert.strictEqual(getGitRemoteName(), expected)
-      sinon.assert.calledWith(cachedExecStub, 'git', ['config', '--local', '--get', 'clone.defaultRemoteName'])
+      sinon.assert.calledWith(cachedExecStub, 'git', [
+        'config',
+        '--local',
+        '--get-regexp',
+        String.raw`^(clone\.defaultremotename|branch\..*\.remote)$`,
+      ])
     })
   }
 
@@ -802,17 +852,15 @@ describe('getGitRemoteName', () => {
     { tracking: 'branch.main.remote upstream\nbranch.other.remote backup\n', expected: 'origin' },
   ]) {
     it(`uses unambiguous checkout-local tracking configuration before falling back to ${expected}`, () => {
-      cachedExecStub.onCall(0).throws()
-      cachedExecStub.onCall(1).returns('backup\norigin\nupstream\n')
-      cachedExecStub.onCall(2).throws()
-      cachedExecStub.onCall(3).returns(tracking)
+      cachedExecStub.onCall(0).returns('backup\norigin\nupstream\n')
+      cachedExecStub.onCall(1).throws()
+      cachedExecStub.onCall(2).returns(tracking)
       const { getGitRemoteName } = proxyquire('../../../src/plugins/util/git', {
         'node:child_process': { execFileSync: cachedExecStub },
         './git-cache': { cachedExec: cachedExecStub },
       })
 
       assert.strictEqual(getGitRemoteName(), expected)
-      sinon.assert.calledWith(cachedExecStub, 'git', ['config', '--local', '--get', 'clone.defaultRemoteName'])
     })
   }
 
@@ -831,9 +879,7 @@ describe('getGitRemoteName', () => {
   })
 
   it('returns origin when no remotes are available', () => {
-    cachedExecStub
-      .onCall(0).throws()
-      .onCall(1).returns('')
+    cachedExecStub.onCall(0).returns('')
 
     const { getGitRemoteName } = proxyquire('../../../src/plugins/util/git',
       {
@@ -894,92 +940,198 @@ describe('checkAndFetchBranch', () => {
   it('does nothing if the branch exists locally', () => {
     cachedExecStub.returns('')
     const { checkAndFetchBranch } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFileSync: cachedExecStub },
       './git-cache': { cachedExec: cachedExecStub },
     })
     checkAndFetchBranch('my-branch', 'origin')
-    sinon.assert.calledWith(cachedExecStub,
+    sinon.assert.calledOnceWithMatch(cachedExecStub,
       'git',
       ['show-ref', '--verify', '--quiet', 'refs/remotes/origin/my-branch']
-    )
-    sinon.assert.neverCalledWith(cachedExecStub,
-      'git',
-      ['ls-remote', '--heads', 'origin', 'my-branch'],
-      { stdio: 'pipe', env: getEnvironmentVariables(), timeout: 2000 }
-    )
-    // Should not call fetch
-    sinon.assert.neverCalledWith(cachedExecStub,
-      'git',
-      ['fetch', '--depth', '1', 'origin', 'my-branch'],
-      { stdio: 'pipe', env: getEnvironmentVariables(), timeout: 5000 }
     )
   })
 
   it('fetches the branch if it does not exist locally but exists on remote', () => {
+    const execFileSyncStub = sinon.stub()
+    execFileSyncStub.onCall(0).throws() // local show-ref check fails (uncached)
+    execFileSyncStub.onCall(1).returns('true') // isShallowRepository
+    execFileSyncStub.onCall(2).returns('') // fetch
     cachedExecStub
-      .onCall(0).throws() // local check fails
-      .onCall(1).returns('something') // remote check passes
-      .onCall(2).returns('') // fetch
+      .onCall(0).returns(`${'a'.repeat(40)}\trefs/heads/my-branch\n`) // remote ls-remote check passes
+    const incrementCountMetricStub = sinon.stub()
+    const distributionMetricStub = sinon.stub()
     const { checkAndFetchBranch } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFileSync: execFileSyncStub },
       './git-cache': { cachedExec: cachedExecStub },
+      '../../ci-visibility/telemetry': {
+        incrementCountMetric: incrementCountMetricStub,
+        distributionMetric: distributionMetricStub,
+      },
     })
     checkAndFetchBranch('my-branch', 'origin')
-    sinon.assert.calledWith(cachedExecStub,
+    sinon.assert.calledWith(execFileSyncStub,
       'git',
       ['show-ref', '--verify', '--quiet', 'refs/remotes/origin/my-branch']
     )
     sinon.assert.calledWith(cachedExecStub,
       'git',
-      ['ls-remote', '--heads', 'origin', 'my-branch'],
+      ['ls-remote', '--heads', 'origin', 'refs/heads/my-branch'],
       { stdio: 'pipe', env: getEnvironmentVariables(), timeout: 2000 }
     )
-    sinon.assert.calledWith(cachedExecStub, 'git', ['fetch', '--depth', '1', 'origin', 'my-branch'])
+    sinon.assert.calledWith(execFileSyncStub, 'git', [
+      'fetch',
+      '--depth=1',
+      '--update-shallow',
+      '--filter=blob:none',
+      '--no-tags',
+      '--recurse-submodules=no',
+      '--no-write-fetch-head',
+      'origin',
+      'refs/heads/my-branch:refs/remotes/origin/my-branch',
+    ], { stdio: 'pipe', env: getEnvironmentVariables(), timeout: 5000 })
+    sinon.assert.calledWith(incrementCountMetricStub, 'git.command', { command: 'show_ref' })
+    sinon.assert.calledWith(incrementCountMetricStub, 'git.command', { command: 'ls_remote' })
+    sinon.assert.calledWith(incrementCountMetricStub, 'git.command', { command: 'fetch_branch' })
+    sinon.assert.calledWith(distributionMetricStub, 'git.command_ms', { command: 'fetch_branch' })
+  })
+
+  it('batches multiple missing branches into one ls-remote and one blobless fetch', () => {
+    const execFileSyncStub = sinon.stub()
+    execFileSyncStub.onCall(0).returns('false') // non-shallow clone preserves full history
+    execFileSyncStub.onCall(1).returns('')
+    cachedExecStub.onCall(0).returns(
+      `${'a'.repeat(40)}\trefs/heads/main\n${'b'.repeat(40)}\trefs/heads/dev\n`
+    )
+    const { checkAndFetchBranches } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFileSync: execFileSyncStub },
+      './git-cache': { cachedExec: cachedExecStub },
+    })
+
+    checkAndFetchBranches(['main', 'master', 'dev', 'trunk'], 'origin', undefined, {
+      existingRemoteBranches: new Set(['master']),
+    })
+
+    sinon.assert.calledOnceWithMatch(cachedExecStub, 'git', [
+      'ls-remote',
+      '--heads',
+      'origin',
+      'refs/heads/main',
+      'refs/heads/dev',
+      'refs/heads/trunk',
+    ])
+    sinon.assert.calledWith(execFileSyncStub, 'git', [
+      'fetch',
+      '--filter=blob:none',
+      '--no-tags',
+      '--recurse-submodules=no',
+      '--no-write-fetch-head',
+      'origin',
+      'refs/heads/main:refs/remotes/origin/main',
+      'refs/heads/dev:refs/remotes/origin/dev',
+    ])
+  })
+
+  it('batches missing branches asynchronously into one ls-remote and one blobless fetch', async () => {
+    const execFileStub = sinon.stub()
+    execFileStub.callsFake((_cmd, flags, _options, cb) => {
+      if (flags[0] === 'rev-parse') return cb(null, 'true')
+      return cb(null, '')
+    })
+    const cachedExecAsyncStub = sinon.stub().resolves(
+      `${'a'.repeat(40)}\trefs/heads/main\n`
+    )
+    const { checkAndFetchBranchesAsync } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFile: execFileStub },
+      './git-cache': { cachedExecAsync: cachedExecAsyncStub },
+    })
+
+    await checkAndFetchBranchesAsync(['main', 'master', 'trunk'], 'origin', undefined, {
+      existingRemoteBranches: new Set(['master']),
+    })
+
+    sinon.assert.calledOnceWithMatch(cachedExecAsyncStub, 'git', [
+      'ls-remote',
+      '--heads',
+      'origin',
+      'refs/heads/main',
+      'refs/heads/trunk',
+    ])
+    sinon.assert.calledWithMatch(execFileStub, 'git', [
+      'fetch',
+      '--depth=1',
+      '--update-shallow',
+      '--filter=blob:none',
+      '--no-tags',
+      '--recurse-submodules=no',
+      '--no-write-fetch-head',
+      'origin',
+      'refs/heads/main:refs/remotes/origin/main',
+    ])
+  })
+
+  it('probes local refs via show-ref asynchronously when existingRemoteBranches is omitted', async () => {
+    const execFileStub = sinon.stub()
+    execFileStub.callsFake((_cmd, flags, _options, cb) => {
+      if (flags[0] === 'show-ref') {
+        return flags[3] === 'refs/remotes/origin/master'
+          ? cb(null, '')
+          : cb(new Error('not found'))
+      }
+      if (flags[0] === 'rev-parse') return cb(null, 'false')
+      return cb(null, '')
+    })
+    const cachedExecAsyncStub = sinon.stub().resolves(`${'a'.repeat(40)}\trefs/heads/main\n`)
+    const { checkAndFetchBranchesAsync } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFile: execFileStub },
+      './git-cache': { cachedExecAsync: cachedExecAsyncStub },
+    })
+
+    await checkAndFetchBranchesAsync(['main', 'master'], 'origin')
+
+    sinon.assert.calledOnceWithMatch(cachedExecAsyncStub, 'git', [
+      'ls-remote',
+      '--heads',
+      'origin',
+      'refs/heads/main',
+    ])
   })
 
   it('does nothing if the branch does not exist locally or on remote', () => {
-    cachedExecStub
-      .onCall(0).throws() // local check fails
-      .onCall(1).returns('') // remote check fails
+    const execFileSyncStub = sinon.stub()
+    execFileSyncStub.onCall(0).throws() // local show-ref check fails (uncached)
+    cachedExecStub.onCall(0).returns('') // remote ls-remote check finds no branch
     const { checkAndFetchBranch } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFileSync: execFileSyncStub },
       './git-cache': { cachedExec: cachedExecStub },
     })
     checkAndFetchBranch('my-branch', 'origin')
-    sinon.assert.calledWith(cachedExecStub,
+    sinon.assert.calledOnceWithMatch(execFileSyncStub,
       'git',
       ['show-ref', '--verify', '--quiet', 'refs/remotes/origin/my-branch']
     )
     sinon.assert.calledWith(cachedExecStub,
       'git',
-      ['ls-remote', '--heads', 'origin', 'my-branch'],
+      ['ls-remote', '--heads', 'origin', 'refs/heads/my-branch'],
       { stdio: 'pipe', env: getEnvironmentVariables(), timeout: 2000 }
-    )
-    sinon.assert.neverCalledWith(cachedExecStub,
-      'git',
-      ['fetch', '--depth', '1', 'origin', 'my-branch'],
-      { stdio: 'pipe', env: getEnvironmentVariables(), timeout: 5000 }
     )
   })
 
   it('does nothing if the remote does not exist', () => {
-    cachedExecStub
-      .onCall(0).throws() // local check fails
-      .onCall(1).throws('') // remote does not exist
+    const execFileSyncStub = sinon.stub()
+    execFileSyncStub.onCall(0).throws() // local show-ref check fails (uncached)
+    cachedExecStub.onCall(0).throws(new Error('remote does not exist'))
     const { checkAndFetchBranch } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFileSync: execFileSyncStub },
       './git-cache': { cachedExec: cachedExecStub },
     })
     checkAndFetchBranch('my-branch', 'origin')
-    sinon.assert.calledWith(cachedExecStub,
+    sinon.assert.calledOnceWithMatch(execFileSyncStub,
       'git',
       ['show-ref', '--verify', '--quiet', 'refs/remotes/origin/my-branch']
     )
     sinon.assert.calledWith(cachedExecStub,
       'git',
-      ['ls-remote', '--heads', 'origin', 'my-branch'],
+      ['ls-remote', '--heads', 'origin', 'refs/heads/my-branch'],
       { stdio: 'pipe', env: getEnvironmentVariables(), timeout: 2000 }
-    )
-    sinon.assert.neverCalledWith(cachedExecStub,
-      'git',
-      ['fetch', '--depth', '1', 'origin', 'my-branch'],
-      { stdio: 'pipe', env: getEnvironmentVariables(), timeout: 5000 }
     )
   })
 
@@ -987,6 +1139,7 @@ describe('checkAndFetchBranch', () => {
     const logDebugSpy = sinon.spy()
     cachedExecStub.throws(new Error('git command failed'))
     const { checkAndFetchBranch } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFileSync: cachedExecStub },
       './git-cache': { cachedExec: cachedExecStub },
       '../../log': { debug: logDebugSpy },
     })
@@ -1000,28 +1153,32 @@ describe('getLocalBranches', () => {
     cachedExecStub.reset()
   })
 
-  it('returns a list of local branches', () => {
-    cachedExecStub.returns('branch1\nbranch2\nbranch3')
+  it('returns a list of local branches sorted by committer date excluding remote HEAD without caching', () => {
+    const execFileSyncStub = sinon.stub()
+      .returns('my-origin/HEAD\nmy-origin/branch1\nmy-origin/branch2\nmy-origin/branch3')
     const { getLocalBranches } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFileSync: execFileSyncStub },
       './git-cache': { cachedExec: cachedExecStub },
     })
     const branches = getLocalBranches('my-origin')
-    assert.deepStrictEqual(branches, ['branch1', 'branch2', 'branch3'])
-    sinon.assert.calledWith(cachedExecStub,
+    assert.deepStrictEqual(branches, ['my-origin/branch1', 'my-origin/branch2', 'my-origin/branch3'])
+    sinon.assert.calledWith(execFileSyncStub,
       'git',
       [
         'for-each-ref',
+        '--sort=-committerdate',
         '--format=%(refname:short)',
         'refs/remotes/my-origin',
       ]
     )
+    sinon.assert.notCalled(cachedExecStub)
   })
 
   it('returns empty array if command throws and logs an error', () => {
     const logErrorSpy = sinon.spy()
-    cachedExecStub.throws(new Error('git command failed'))
+    const execFileSyncStub = sinon.stub().throws(new Error('git command failed'))
     const { getLocalBranches } = proxyquire('../../../src/plugins/util/git', {
-      './git-cache': { cachedExec: cachedExecStub },
+      'node:child_process': { execFileSync: execFileSyncStub },
       '../../log': { error: logErrorSpy },
     })
     const branches = getLocalBranches('origin')
@@ -1101,6 +1258,7 @@ describe('getGitInformationDiscrepancy', () => {
   )
 
   it('returns git repository URL and commit SHA', () => {
+    cachedExecStub.withArgs('git', ['rev-parse', '--git-dir']).returns('.git')
     cachedExecStub.withArgs('git', ['remote']).returns('origin')
     cachedExecStub.withArgs('git', ['remote', 'get-url', 'origin'])
       .returns('https://github.com/datadog/safe-repository.git')
@@ -1270,6 +1428,58 @@ describe('fetchHeadCommitSha', () => {
     fetchHeadCommitSha('abc123')
 
     assert.deepStrictEqual(probeStates, [true])
+  })
+})
+
+describe('hasShallowBoundaryInRangeAsync', () => {
+  it('returns true when rev-list reports a 0-parent commit and false when empty', async () => {
+    const execFileStub = sinon.stub()
+    execFileStub.onCall(0).callsFake((_cmd, _flags, _options, cb) => cb(null, `${'a'.repeat(40)}\n`))
+    execFileStub.onCall(1).callsFake((_cmd, _flags, _options, cb) => cb(null, ''))
+    const { hasShallowBoundaryInRangeAsync } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFile: execFileStub },
+    })
+
+    assert.strictEqual(await hasShallowBoundaryInRangeAsync('origin/main', 'feature', '/repo'), true)
+    assert.strictEqual(await hasShallowBoundaryInRangeAsync('origin/main', 'feature', '/repo'), false)
+    sinon.assert.calledWithMatch(execFileStub.firstCall, 'git', [
+      'rev-list', '--max-count=1', '--max-parents=0', 'origin/main...feature', '--',
+    ])
+  })
+
+  it('fails closed and returns true when rev-list errors', async () => {
+    const execFileStub = sinon.stub().callsFake((_cmd, _flags, _options, cb) => cb(new Error('bad revision')))
+    const { hasShallowBoundaryInRangeAsync } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFile: execFileStub },
+    })
+
+    assert.strictEqual(await hasShallowBoundaryInRangeAsync('origin/main', 'feature', '/repo'), true)
+  })
+})
+
+describe('fetchHeadCommitShaAsync', () => {
+  it('retries without --depth=1 after a bounded fetch fails and returns false when all attempts fail', async () => {
+    const execFileStub = sinon.stub()
+    execFileStub.onCall(0).callsFake((_cmd, _flags, _options, cb) => cb(new Error('shallow lock')))
+    execFileStub.onCall(1).callsFake((_cmd, _flags, _options, cb) => cb(null, ''))
+    execFileStub.onCall(2).callsFake((_cmd, _flags, _options, cb) => cb(new Error('bounded failed')))
+    execFileStub.onCall(3).callsFake((_cmd, _flags, _options, cb) => cb(new Error('unbounded failed')))
+    const { fetchHeadCommitShaAsync } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFile: execFileStub },
+    })
+
+    assert.strictEqual(
+      await fetchHeadCommitShaAsync('abc123', true, '/repo', { remoteName: 'origin', isLocal: false }),
+      false
+    )
+    assert.ok(execFileStub.getCall(0).args[1].includes('--depth=1'))
+    assert.ok(!execFileStub.getCall(1).args[1].includes('--depth=1'))
+
+    assert.strictEqual(
+      await fetchHeadCommitShaAsync('def456', true, '/repo', { remoteName: 'origin', isLocal: false }),
+      false
+    )
+    assert.strictEqual(execFileStub.callCount, 4)
   })
 })
 
@@ -1850,6 +2060,22 @@ done
     assert.match(diff, /\+head/)
   })
 
+  it('skips eager diff base fetch when impacted tests detection is disabled', () => {
+    git(remote, ['config', 'uploadpack.allowFilter', 'false'])
+    const gitUtils = proxyquire('../../../src/plugins/util/git', {
+      './git-cache': { cachedExec: cachedExecSpy },
+      'node:child_process': { execFileSync: cachedExecSpy },
+      '../../config': () => ({
+        testOptimization: { DD_CIVISIBILITY_IMPACTED_TESTS_DETECTION_ENABLED: false },
+      }),
+    })
+
+    const metadata = gitUtils.getGitMetadata({ headCommitSha: headSha, pullRequestBaseBranchSha: baseSha })
+
+    assert.strictEqual(metadata[GIT_COMMIT_HEAD_MESSAGE], 'PR head DD_abc123\n')
+    assert.strictEqual(gitUtils.hasLocalGitObject(baseSha, checkout), false)
+  })
+
   it('fetches missing diff snapshots without relying on metadata extraction', () => {
     git(remote, ['config', 'uploadpack.allowFilter', 'false'])
 
@@ -2369,6 +2595,492 @@ current
       const fetchedCommits = git(checkout, ['cat-file', '--batch-all-objects', '--batch-check=%(objecttype)'])
         .split('\n').filter(type => type === 'commit')
       assert.strictEqual(fetchedCommits.length, 2)
+    })
+  }
+
+  it('matches normalized clone.defaultRemoteName in detached multi-remote checkouts', async () => {
+    git(checkout, ['remote', 'add', 'custom', pathToFileURL(remote).href])
+    git(checkout, ['config', '--local', 'clone.defaultRemoteName', 'custom'])
+    git(checkout, ['checkout', '--detach', 'HEAD'])
+
+    const { getGitRemoteName, getGitRemoteNameAsync } = require('../../../src/plugins/util/git')
+    assert.strictEqual(getGitRemoteName(checkout), 'custom')
+    assert.strictEqual(await getGitRemoteNameAsync(checkout), 'custom')
+  })
+
+  it('preserves GIT_CONFIG_COUNT effective branch remote precedence over local config', async () => {
+    const branch = 'juan-fernandez/merge'
+    git(checkout, ['symbolic-ref', 'HEAD', `refs/heads/${branch}`])
+    git(checkout, ['remote', 'add', 'upstream', pathToFileURL(remote).href])
+    git(checkout, ['config', '--local', `branch.${branch}.remote`, 'origin'])
+
+    const previousCount = process.env.GIT_CONFIG_COUNT
+    const previousKey = process.env.GIT_CONFIG_KEY_0
+    const previousValue = process.env.GIT_CONFIG_VALUE_0
+    try {
+      process.env.GIT_CONFIG_COUNT = '1'
+      process.env.GIT_CONFIG_KEY_0 = `branch.${branch}.remote`
+      process.env.GIT_CONFIG_VALUE_0 = 'upstream'
+      const { getGitRemoteName, getGitRemoteNameAsync } = require('../../../src/plugins/util/git')
+      assert.strictEqual(getGitRemoteName(checkout), 'upstream')
+      assert.strictEqual(await getGitRemoteNameAsync(checkout), 'upstream')
+    } finally {
+      if (previousCount === undefined) delete process.env.GIT_CONFIG_COUNT
+      else process.env.GIT_CONFIG_COUNT = previousCount
+      if (previousKey === undefined) delete process.env.GIT_CONFIG_KEY_0
+      else process.env.GIT_CONFIG_KEY_0 = previousKey
+      if (previousValue === undefined) delete process.env.GIT_CONFIG_VALUE_0
+      else process.env.GIT_CONFIG_VALUE_0 = previousValue
+    }
+  })
+})
+
+describe('git telemetry and repository gating', () => {
+  const {
+    TELEMETRY_GIT_COMMAND,
+    TELEMETRY_GIT_COMMAND_MS,
+    TELEMETRY_GIT_COMMAND_ERRORS,
+  } = require('../../../src/ci-visibility/telemetry')
+
+  function createGitModule (overrides = {}) {
+    const execStub = sinon.stub()
+    const incrementCountMetric = sinon.spy()
+    const distributionMetric = sinon.spy()
+    const logError = sinon.spy()
+    const logDebug = sinon.spy()
+    const logWarn = sinon.spy()
+    const { telemetry: telemetryOverrides, ...moduleOverrides } = overrides
+
+    const gitUtils = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFileSync: execStub },
+      './git-cache': { cachedExec: execStub },
+      '../../log': { error: logError, debug: logDebug, warn: logWarn },
+      '../../ci-visibility/telemetry': {
+        incrementCountMetric,
+        distributionMetric,
+        TELEMETRY_GIT_COMMAND,
+        TELEMETRY_GIT_COMMAND_MS,
+        TELEMETRY_GIT_COMMAND_ERRORS,
+        ...telemetryOverrides,
+      },
+      ...moduleOverrides,
+    })
+
+    return { gitUtils, execStub, incrementCountMetric, distributionMetric, logError, logDebug, logWarn }
+  }
+
+  it('does not count expected probe failures in getGitRemoteName and emits one command metric', () => {
+    let monotonicTime = 100
+    const { gitUtils, execStub, incrementCountMetric, distributionMetric, logError } = createGitModule({
+      telemetry: { monotonicNow: () => monotonicTime },
+    })
+    const clock = sinon.useFakeTimers({ now: 1_000_000, toFake: ['Date'] })
+    execStub.withArgs('git', ['symbolic-ref', '--quiet', 'HEAD'])
+      .throws(Object.assign(new Error('detached HEAD'), { status: 1 }))
+    execStub.withArgs('git', ['remote']).callsFake(() => {
+      clock.tick(60_000)
+      monotonicTime += 12
+      return 'origin\n'
+    })
+    execStub.withArgs('git', ['config', '--local', '--get', 'clone.defaultRemoteName'])
+      .throws(Object.assign(new Error('unset'), { status: 1 }))
+    execStub.withArgs('git', ['config', '--local', '--get-regexp', String.raw`^branch\..*\.remote$`])
+      .throws(Object.assign(new Error('unset'), { status: 1 }))
+
+    try {
+      assert.strictEqual(gitUtils.getGitRemoteName(), 'origin')
+
+      sinon.assert.notCalled(logError)
+      sinon.assert.calledOnceWithExactly(incrementCountMetric, TELEMETRY_GIT_COMMAND, { command: 'get_remote_name' })
+      sinon.assert.calledOnceWithExactly(
+        distributionMetric,
+        TELEMETRY_GIT_COMMAND_MS,
+        { command: 'get_remote_name' },
+        12
+      )
+    } finally {
+      clock.restore()
+    }
+  })
+
+  it('records one get_remote_name error metric when git remote fails', () => {
+    const { gitUtils, execStub, incrementCountMetric, distributionMetric, logError } = createGitModule()
+    execStub.withArgs('git', ['symbolic-ref', '--quiet', 'HEAD'])
+      .throws(Object.assign(new Error('detached HEAD'), { status: 1 }))
+    execStub.withArgs('git', ['remote'])
+      .throws(Object.assign(new Error('not a git repository'), { status: 128 }))
+
+    assert.strictEqual(gitUtils.getGitRemoteName(), 'origin')
+
+    sinon.assert.calledOnce(logError)
+    sinon.assert.calledTwice(incrementCountMetric)
+    sinon.assert.calledWithExactly(incrementCountMetric, TELEMETRY_GIT_COMMAND, { command: 'get_remote_name' })
+    sinon.assert.calledWithExactly(incrementCountMetric, TELEMETRY_GIT_COMMAND_ERRORS, {
+      command: 'get_remote_name',
+      errorType: undefined,
+      exitCode: 128,
+    })
+    sinon.assert.calledOnceWithMatch(distributionMetric, TELEMETRY_GIT_COMMAND_MS, { command: 'get_remote_name' })
+  })
+
+  it('short-circuits getGitMetadata without errors when outside a git repository', () => {
+    const { gitUtils, execStub, incrementCountMetric, logError } = createGitModule()
+    execStub.throws(Object.assign(new Error('not a git repository'), { status: 128 }))
+
+    const metadata = gitUtils.getGitMetadata({
+      commitSHA: 'a'.repeat(40),
+      branch: 'HEAD',
+      repositoryUrl: 'https://user:secret@github.com/org/repo.git',
+      tag: 'v1.0.0',
+      commitMessage: 'release',
+      authorName: 'Author',
+      authorEmail: 'author@example.com',
+      ciWorkspacePath: '/workspace',
+      headCommitSha: 'b'.repeat(40),
+    })
+
+    assert.deepStrictEqual(metadata, {
+      [GIT_COMMIT_MESSAGE]: 'release',
+      [GIT_COMMIT_SHA]: 'a'.repeat(40),
+      [CI_WORKSPACE_PATH]: '/workspace',
+      [GIT_REPOSITORY_URL]: 'https://github.com/org/repo.git',
+      [GIT_COMMIT_AUTHOR_NAME]: 'Author',
+      [GIT_COMMIT_AUTHOR_EMAIL]: 'author@example.com',
+      [GIT_TAG]: 'v1.0.0',
+    })
+    sinon.assert.calledTwice(execStub)
+    sinon.assert.calledWithMatch(execStub.firstCall, 'git', ['rev-parse', '--show-toplevel'])
+    sinon.assert.calledWithMatch(execStub.secondCall, 'git', ['rev-parse', '--git-dir'])
+    sinon.assert.notCalled(logError)
+    sinon.assert.notCalled(incrementCountMetric)
+  })
+
+  it('short-circuits getGitInformationDiscrepancy and getRepositoryRoot cleanly outside a git repository', () => {
+    const { gitUtils, execStub, incrementCountMetric, logError } = createGitModule()
+    execStub.throws(Object.assign(new Error('spawnSync git ENOENT'), { code: 'ENOENT', errno: -2 }))
+
+    assert.strictEqual(gitUtils.getRepositoryRoot('/workspace'), '')
+    assert.strictEqual(gitUtils.hasGitRepository('/workspace'), false)
+    assert.deepStrictEqual(gitUtils.getGitInformationDiscrepancy('/workspace'), {
+      gitRepositoryUrl: '',
+      gitCommitSHA: '',
+    })
+
+    sinon.assert.calledThrice(execStub)
+    sinon.assert.notCalled(logError)
+    sinon.assert.notCalled(incrementCountMetric)
+  })
+
+  it('records exitCode and errorType when getLatestCommits fails', () => {
+    const { gitUtils, execStub, incrementCountMetric, logError } = createGitModule()
+    execStub.throws(Object.assign(new Error('git log failed'), { code: 'ERR_GIT', status: 128 }))
+
+    assert.deepStrictEqual(gitUtils.getLatestCommits(), [])
+
+    sinon.assert.calledOnce(logError)
+    sinon.assert.calledWithExactly(incrementCountMetric, TELEMETRY_GIT_COMMAND_ERRORS, {
+      command: 'get_local_commits',
+      errorType: 'ERR_GIT',
+      exitCode: 128,
+    })
+  })
+
+  it('records errno as exitCode when getLatestCommits fails without status', () => {
+    const { gitUtils, execStub, incrementCountMetric } = createGitModule()
+    execStub.throws(Object.assign(new Error('spawnSync git ENOENT'), { code: 'ENOENT', errno: -2 }))
+
+    assert.deepStrictEqual(gitUtils.getLatestCommits(), [])
+
+    sinon.assert.calledWithExactly(incrementCountMetric, TELEMETRY_GIT_COMMAND_ERRORS, {
+      command: 'get_local_commits',
+      errorType: 'ENOENT',
+      exitCode: -2,
+    })
+  })
+
+  it('does not emit pack_objects error metric when cwd fallback succeeds', () => {
+    const { gitUtils, execStub, incrementCountMetric, logError } = createGitModule({
+      os: { tmpdir: () => getFakeDirectory() },
+      fs: { statSync: () => ({ isDirectory: () => true }) },
+    })
+    execStub.onCall(0).throws(Object.assign(new Error('EXDEV'), { status: 128 }))
+    execStub.onCall(1).returns('abc123')
+
+    const packFiles = gitUtils.generatePackFilesForCommits(['abc123'])
+
+    assert.strictEqual(packFiles.length, 1)
+    sinon.assert.notCalled(logError)
+    sinon.assert.neverCalledWithMatch(incrementCountMetric, TELEMETRY_GIT_COMMAND_ERRORS)
+  })
+
+  it('emits one pack_objects error metric when both packfile locations fail', () => {
+    const { gitUtils, execStub, incrementCountMetric, logError } = createGitModule({
+      os: { tmpdir: () => getFakeDirectory() },
+      fs: { statSync: () => ({ isDirectory: () => true }) },
+    })
+    execStub.onCall(0).throws(Object.assign(new Error('EXDEV'), { status: 1 }))
+    execStub.onCall(1).throws(Object.assign(new Error('EACCES'), { code: 'EACCES', status: 128 }))
+
+    assert.deepStrictEqual(gitUtils.generatePackFilesForCommits(['abc123']), [])
+
+    sinon.assert.calledOnce(logError)
+    sinon.assert.calledWithExactly(incrementCountMetric, TELEMETRY_GIT_COMMAND_ERRORS, {
+      command: 'pack_objects',
+      errorType: 'EACCES',
+      exitCode: 128,
+    })
+    const errorCalls = incrementCountMetric.getCalls().filter(c => c.args[0] === TELEMETRY_GIT_COMMAND_ERRORS)
+    assert.strictEqual(errorCalls.length, 1)
+  })
+
+  it('emits unshallow error metric only when all non-targeted fallbacks fail', () => {
+    const { gitUtils, execStub, incrementCountMetric } = createGitModule()
+    const setupUnshallow = () => {
+      execStub.withArgs('git', ['version']).returns('git version 2.39.0')
+      execStub.withArgs('git', ['symbolic-ref', '--quiet', 'HEAD']).returns('refs/heads/main')
+      execStub.withArgs('git', ['remote']).returns('origin')
+      execStub.withArgs('git', ['config', '--get', 'branch.main.remote']).returns('origin')
+      execStub.withArgs('git', ['rev-parse', 'HEAD']).returns('a'.repeat(40))
+      execStub.withArgs('git', ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'])
+        .returns('origin/main')
+    }
+
+    setupUnshallow()
+    execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
+      .onFirstCall().throws(Object.assign(new Error('head unpushed'), { status: 128 }))
+      .onSecondCall().returns('')
+
+    gitUtils.unshallowRepository(false)
+    sinon.assert.neverCalledWithMatch(incrementCountMetric, TELEMETRY_GIT_COMMAND_ERRORS)
+
+    execStub.reset()
+    incrementCountMetric.resetHistory()
+    setupUnshallow()
+    execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
+      .throws(Object.assign(new Error('remote unreachable'), { status: 128 }))
+
+    gitUtils.unshallowRepository(false)
+    const errorCalls = incrementCountMetric.getCalls().filter(c => c.args[0] === TELEMETRY_GIT_COMMAND_ERRORS)
+    assert.strictEqual(errorCalls.length, 1)
+    assert.deepStrictEqual(errorCalls[0].args[1], {
+      command: 'unshallow',
+      errorType: undefined,
+      exitCode: 128,
+    })
+  })
+
+  it('emits unshallow error metric only when targeted recovery fallback fails', () => {
+    const selected = 'a'.repeat(40)
+    let monotonicTime = 100
+    const { gitUtils, execStub, incrementCountMetric, distributionMetric } = createGitModule({
+      telemetry: { monotonicNow: () => monotonicTime },
+    })
+    const clock = sinon.useFakeTimers({ now: 1_000_000, toFake: ['Date'] })
+    const setupTargeted = () => {
+      execStub.withArgs('git', ['version']).returns('git version 2.39.0')
+      execStub.withArgs('git', ['symbolic-ref', '--quiet', 'HEAD']).returns('refs/heads/main')
+      execStub.withArgs('git', ['remote']).returns('origin')
+      execStub.withArgs('git', ['config', '--get', 'branch.main.remote']).returns('origin')
+      execStub.withArgs('git', ['rev-parse', 'HEAD']).returns('b'.repeat(40))
+      execStub.withArgs('git', ['cat-file', '-e', selected]).throws(new Error('missing'))
+    }
+
+    try {
+      setupTargeted()
+      execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
+        .onFirstCall().callsFake(() => {
+          clock.tick(1000)
+          monotonicTime += 1000
+          throw Object.assign(new Error('outside window'), { status: 128 })
+        })
+        .onSecondCall().callsFake(() => {
+          clock.tick(250)
+          monotonicTime += 250
+          return ''
+        })
+
+      gitUtils.unshallowRepository(false, selected)
+      sinon.assert.neverCalledWithMatch(incrementCountMetric, TELEMETRY_GIT_COMMAND_ERRORS)
+      sinon.assert.calledWithExactly(distributionMetric, TELEMETRY_GIT_COMMAND_MS, { command: 'unshallow' }, 1250)
+
+      execStub.reset()
+      incrementCountMetric.resetHistory()
+      distributionMetric.resetHistory()
+      setupTargeted()
+      execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
+        .onFirstCall().callsFake(() => {
+          clock.tick(1000)
+          monotonicTime += 1000
+          throw Object.assign(new Error('outside window'), { status: 128 })
+        })
+        .onSecondCall().callsFake(() => {
+          clock.tick(500)
+          monotonicTime += 500
+          throw Object.assign(new Error('depth=1 failed'), { code: 'ETIMEDOUT', status: 124 })
+        })
+
+      gitUtils.unshallowRepository(false, selected)
+      const errorCalls = incrementCountMetric.getCalls().filter(c => c.args[0] === TELEMETRY_GIT_COMMAND_ERRORS)
+      assert.strictEqual(errorCalls.length, 1)
+      assert.deepStrictEqual(errorCalls[0].args[1], {
+        command: 'unshallow',
+        errorType: 'ETIMEDOUT',
+        exitCode: 124,
+      })
+      sinon.assert.calledWithExactly(distributionMetric, TELEMETRY_GIT_COMMAND_MS, { command: 'unshallow' }, 1500)
+
+      execStub.reset()
+      incrementCountMetric.resetHistory()
+      distributionMetric.resetHistory()
+      setupTargeted()
+      execStub.withArgs('git', ['cat-file', '-e', selected]).returns('')
+      execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
+        .throws(Object.assign(new Error('outside window'), { code: 'ERR_GIT', status: 128 }))
+
+      gitUtils.unshallowRepository(false, selected)
+      const skippedFallbackErrors = incrementCountMetric.getCalls()
+        .filter(c => c.args[0] === TELEMETRY_GIT_COMMAND_ERRORS)
+      assert.strictEqual(skippedFallbackErrors.length, 1)
+      assert.deepStrictEqual(skippedFallbackErrors[0].args[1], {
+        command: 'unshallow',
+        errorType: 'ERR_GIT',
+        exitCode: 128,
+      })
+      sinon.assert.calledWithExactly(distributionMetric, TELEMETRY_GIT_COMMAND_MS, { command: 'unshallow' }, 0)
+
+      execStub.reset()
+      incrementCountMetric.resetHistory()
+      distributionMetric.resetHistory()
+      setupTargeted()
+      execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
+        .callsFake(() => {
+          clock.tick(5000)
+          monotonicTime += 5000
+          throw Object.assign(new Error('budget exhausted'), { code: 'ETIMEDOUT', status: 124 })
+        })
+
+      gitUtils.unshallowRepository(false, selected)
+      const fetchCalls = execStub.getCalls()
+        .filter(c => c.args[0] === 'git' && Array.isArray(c.args[1]) && c.args[1][0] === 'fetch')
+      assert.strictEqual(fetchCalls.length, 1)
+      const budgetExhaustedErrors = incrementCountMetric.getCalls()
+        .filter(c => c.args[0] === TELEMETRY_GIT_COMMAND_ERRORS)
+      assert.strictEqual(budgetExhaustedErrors.length, 1)
+      assert.deepStrictEqual(budgetExhaustedErrors[0].args[1], {
+        command: 'unshallow',
+        errorType: 'ETIMEDOUT',
+        exitCode: 124,
+      })
+      sinon.assert.calledWithExactly(distributionMetric, TELEMETRY_GIT_COMMAND_MS, { command: 'unshallow' }, 5000)
+    } finally {
+      clock.restore()
+    }
+  })
+
+  it('emits fetch_head_commit_sha error metric only when the final retry fails', () => {
+    const sha = 'a'.repeat(40)
+    const { gitUtils, execStub, incrementCountMetric } = createGitModule()
+    execStub.returns('')
+    execStub.withArgs('git', ['remote']).returns('origin')
+    execStub.withArgs('git', ['cat-file', '-e', sha]).throws(new Error('missing'))
+    execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
+      .onFirstCall().throws(Object.assign(new Error('shallow unsupported'), { status: 128 }))
+      .onSecondCall().returns('')
+
+    assert.strictEqual(gitUtils.fetchHeadCommitSha(sha), false)
+    sinon.assert.neverCalledWithMatch(incrementCountMetric, TELEMETRY_GIT_COMMAND_ERRORS)
+
+    execStub.reset()
+    incrementCountMetric.resetHistory()
+    execStub.returns('')
+    execStub.withArgs('git', ['remote']).returns('origin')
+    execStub.withArgs('git', ['cat-file', '-e', sha]).throws(new Error('missing'))
+    execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
+      .throws(Object.assign(new Error('remote unavailable'), { status: 128 }))
+
+    assert.strictEqual(gitUtils.fetchHeadCommitSha(sha), false)
+    const errorCalls = incrementCountMetric.getCalls().filter(c => c.args[0] === TELEMETRY_GIT_COMMAND_ERRORS)
+    assert.strictEqual(errorCalls.length, 1)
+    assert.deepStrictEqual(errorCalls[0].args[1], {
+      command: 'fetch_head_commit_sha',
+      errorType: undefined,
+      exitCode: 128,
+    })
+  })
+
+  for (const mode of ['bare', 'inside-git-dir']) {
+    it(`reads metadata and discrepancy without errors in a readable repository without a worktree (${mode})`, () => {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), `dd-trace-git-${mode}-`))
+      const originalCwd = process.cwd()
+      const logError = sinon.spy()
+      const incrementCountMetric = sinon.spy()
+      const distributionMetric = sinon.spy()
+
+      try {
+        const repoPath = path.join(directory, mode === 'bare' ? 'repo.git' : 'checkout')
+        const initFlags = mode === 'bare' ? ['init', '--bare', repoPath] : ['init', repoPath]
+        execFileSync('git', initFlags, { stdio: 'pipe' })
+        execFileSync('git', ['remote', 'add', 'origin', 'https://example.com/org/repo.git'], {
+          cwd: repoPath,
+          stdio: 'pipe',
+        })
+        execFileSync('git', ['fast-import', '--quiet'], {
+          cwd: repoPath,
+          stdio: 'pipe',
+          input: `commit refs/heads/main
+mark :1
+author Repo Author <author@example.com> 1700000000 +0000
+committer Repo Committer <committer@example.com> 1700000001 +0000
+data 11
+bare commit
+M 100644 inline README.md
+data 5
+hello
+`,
+        })
+        execFileSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/main'], { cwd: repoPath, stdio: 'pipe' })
+        const commitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoPath, stdio: 'pipe' }).toString().trim()
+
+        const targetCwd = mode === 'bare' ? repoPath : path.join(repoPath, '.git')
+        process.chdir(targetCwd)
+
+        const realGitUtils = proxyquire('../../../src/plugins/util/git', {
+          '../../log': { error: logError, debug: sinon.spy(), warn: sinon.spy() },
+          '../../ci-visibility/telemetry': {
+            incrementCountMetric,
+            distributionMetric,
+            TELEMETRY_GIT_COMMAND,
+            TELEMETRY_GIT_COMMAND_MS,
+            TELEMETRY_GIT_COMMAND_ERRORS,
+          },
+        })
+
+        assert.strictEqual(realGitUtils.getRepositoryRoot(), '')
+        assert.strictEqual(realGitUtils.hasGitRepository(), true)
+
+        const metadata = realGitUtils.getGitMetadata({})
+        assert.strictEqual(metadata[GIT_COMMIT_SHA], commitSha)
+        assert.strictEqual(metadata[GIT_BRANCH], 'main')
+        assert.strictEqual(metadata[GIT_COMMIT_MESSAGE], 'bare commit\n')
+        assert.strictEqual(metadata[GIT_COMMIT_AUTHOR_NAME], 'Repo Author')
+        assert.strictEqual(metadata[GIT_COMMIT_AUTHOR_EMAIL], 'author@example.com')
+        assert.strictEqual(metadata[GIT_COMMIT_COMMITTER_NAME], 'Repo Committer')
+        assert.strictEqual(metadata[GIT_COMMIT_COMMITTER_EMAIL], 'committer@example.com')
+        assert.strictEqual(metadata[GIT_REPOSITORY_URL], 'https://example.com/org/repo.git')
+        assert.strictEqual(metadata[GIT_CHECKOUT_ROOT], undefined)
+        assert.strictEqual(metadata[CI_WORKSPACE_PATH], '')
+
+        assert.deepStrictEqual(realGitUtils.getGitInformationDiscrepancy(), {
+          gitRepositoryUrl: 'https://example.com/org/repo.git',
+          gitCommitSHA: commitSha,
+        })
+
+        sinon.assert.notCalled(logError)
+        sinon.assert.neverCalledWithMatch(incrementCountMetric, TELEMETRY_GIT_COMMAND_ERRORS)
+      } finally {
+        process.chdir(originalCwd)
+        fs.rmSync(directory, { recursive: true, force: true })
+      }
     })
   }
 })
