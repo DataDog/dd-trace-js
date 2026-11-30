@@ -464,12 +464,21 @@ class Config extends ConfigBase {
       return
     }
 
-    /** @type {Array<{ origin: StartupEnvOrigin, configId?: string, entries: Array<[string, string]> }>} */
+    /**
+     * @type {Array<{ origin: StartupEnvOrigin, configId?: string, entries: Array<[string, string]>,
+     *   originalEntries?: Array<[string, string]> }>}
+     */
     const batches = []
     for (const [source, origin, configId] of sources) {
-      const entries = /** @type {Array<[string, string]>} */ (Object.entries(getEnvironmentVariables(source, true)))
+      /** @type {import('./helper').StartupEnvInputs} */
+      const startupInputs = {}
+      const envs = getEnvironmentVariables(source, true, startupInputs)
+      const entries = /** @type {Array<[string, string]>} */ (Object.entries(envs))
       if (entries.length > 0) {
-        batches.push({ origin, configId, entries })
+        const originalEntries = startupInputs.entries?.every(([, value]) => typeof value === 'string')
+          ? /** @type {Array<[string, string]>} */ (startupInputs.entries)
+          : undefined
+        batches.push({ origin, configId, entries, originalEntries })
       }
     }
     if (batches.length === 0) {
@@ -479,9 +488,9 @@ class Config extends ConfigBase {
     /** @type {Map<string, StartupHostResult> | undefined} */
     let hostResults
     if (hasStartupResolver(DD_MAJOR, log)) {
-      const layers = batches.map(({ origin, configId, entries }) => ({
+      const layers = batches.map(({ origin, configId, entries, originalEntries }) => ({
         origin,
-        entries: entries.map(([name, value]) => ({ name, value, config_id: configId })),
+        entries: (originalEntries ?? entries).map(([name, value]) => ({ name, value, config_id: configId })),
       }))
       /** @type {import('./startup').HostTransformer} */
       const transform = (name, parsed, origin) => {

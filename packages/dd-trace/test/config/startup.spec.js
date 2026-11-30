@@ -100,6 +100,26 @@ describe('resolve startup configuration', () => {
     }
   })
 
+  it('decodes prepared map defaults with ordinary JavaScript keys', () => {
+    const prepared = JSON.stringify({
+      major: DD_MAJOR,
+      bindings: [],
+      defaults: {
+        OTEL_EXPORTER_OTLP_HEADERS: {
+          kind: 'map',
+          value: { ['__proto__']: 'excluded', 'x-tenant': 'example' },
+        },
+      },
+    })
+    const resolver = startup(() => prepared)
+    const { defaults } = proxyquire('../../src/config/defaults', { './startup': resolver })
+    const headers = defaults.OTEL_EXPORTER_OTLP_HEADERS
+
+    assert.strictEqual(Object.hasOwn(headers, '__proto__'), false)
+    assert.deepStrictEqual(headers, { 'x-tenant': 'example' })
+    assert.notStrictEqual(headers, resolver.getCoreArtifacts(DD_MAJOR).config.defaults.OTEL_EXPORTER_OTLP_HEADERS.value)
+  })
+
   it('uses the tracer fallback when the prepared asset is absent', () => {
     const { resolveStartup } = startup(() => {
       throw Object.assign(new Error('file missing'), { code: 'ENOENT' })

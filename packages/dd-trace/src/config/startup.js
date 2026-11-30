@@ -99,6 +99,10 @@ function decodeValue (encoded, hostValues) {
       return JSON.parse(encoded.value)
     case 'array':
       return encoded.value.map(item => decodeValue(item, hostValues))
+    case 'map':
+      // Assigning string values to an ordinary object ignores the __proto__ key.
+      Reflect.deleteProperty(encoded.value, '__proto__')
+      return encoded.value
     case 'host':
       return hostValues?.[encoded.value]
     default:
