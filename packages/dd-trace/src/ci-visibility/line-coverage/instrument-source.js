@@ -141,6 +141,17 @@ let oxcParse
 /** @type {'oxc-binding' | 'oxc-parser' | 'meriyah' | undefined} */
 let parserInUse
 
+/** What a process may name as the parser it instruments its children's code with (see getRequestParserPath). */
+const PARSER_NAMES = new Set(['oxc-binding', 'oxc-parser', 'meriyah'])
+
+/**
+ * The parser of the process that started this one, read once that process has instrumented code for this one; null
+ * when it names none.
+ *
+ * @type {string | null | undefined}
+ */
+let parentParser
+
 /**
  * @returns {string | undefined} the directory to keep instrumented code in when the framework has no
  *   cache of its own
@@ -209,11 +220,12 @@ function getOxcParse () {
 }
 
 /**
- * The parser this process instruments with, or 'none' while it has parsed nothing, as when every module it ran
- * came from the cache. Coverage records carry it so a run can tell a fallback parser from the native binding.
+ * The parser this process instruments with. Until it has parsed anything, the parser of its parent once the parent
+ * has instrumented code for it (see receiveParentCode), else 'none', as when every module it ran came from the cache.
+ * Coverage records carry it so a run can tell a fallback parser from the native binding.
  */
 function getParserInUse () {
-  return parserInUse ?? 'none'
+  return parserInUse ?? parentParser ?? 'none'
 }
 
 /**
@@ -556,6 +568,31 @@ function getRequestLogPath (directory, pid) {
 }
 
 /**
+ * The file in which process `pid` names the parser that it instruments the code its children ask for in `directory`
+ * with (see getRequestLogPath).
+ *
+ * @param {string} directory a cache directory
+ * @param {number} pid
+ */
+function getRequestParserPath (directory, pid) {
+  return join(directory, CACHE_NAME, `requests-${pid}.parser`)
+}
+
+/**
+ * @param {string} directory
+ * @returns {string | null} the parser that the process that started this one names in `directory`, or null
+ */
+function readParentParser (directory) {
+  let name
+  try {
+    name = readFileSync(getRequestParserPath(directory, process.ppid), 'latin1')
+  } catch {
+    return null
+  }
+  return PARSER_NAMES.has(name) ? name : null
+}
+
+/**
  * The request log of the process that started this one, when that process instruments code in `directory` for its
  * children with the same cache salt as this process.
  *
@@ -644,6 +681,7 @@ function receiveParentCode (directory, key) {
   const code = waitForCachedCode(directory, key)
   if (code !== undefined) {
     stats.requestHits++
+    if (parentParser === undefined) parentParser = readParentParser(directory)
     return code
   }
   stats.requestFallbacks++
@@ -907,6 +945,7 @@ module.exports = {
   getParserInUse,
   getRepositoryFile,
   getRequestLogPath,
+  getRequestParserPath,
   getRootPrefix,
   hasCachedCode,
   instrumentRequestedCode,

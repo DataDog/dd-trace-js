@@ -102,8 +102,8 @@ class CoverageCIVisibilityEncoder extends AgentEncoder {
       this._encodeString(bytes, 'shared')
       this._encodeString(bytes, coverage.shared)
     }
-    // The parser the producing process instruments with: 'oxc-binding', 'oxc-parser', 'meriyah', or
-    // 'none' while it has parsed nothing.
+    // The parser the producing process instruments with, or its parent's for code the parent instrumented for it:
+    // 'oxc-binding', 'oxc-parser', 'meriyah', or 'none' while neither has parsed anything for it.
     if (coverage.parser) {
       this._encodeString(bytes, 'parser')
       this._encodeString(bytes, coverage.parser)

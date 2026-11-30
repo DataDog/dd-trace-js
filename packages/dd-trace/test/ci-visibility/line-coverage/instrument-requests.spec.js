@@ -19,12 +19,12 @@ const CACHE_NAME = 'dd-trace-line-coverage'
 // `first`, `all` without a cache (`no-cache`), `all` without writing them to the cache (`uncached`, as a Jest worker
 // instruments its test file in a cold run), or `all` after a module that cannot be parsed (`invalid`). With
 // `gated`, it first instruments a module of its own through the cache, so that it has read its parent's request log,
-// then prints `ready` and waits for a byte on its standard input. Prints the instrumented code of each module, and
-// the counts of the modules it was asked for.
+// then prints `ready` and waits for a byte on its standard input. Prints the instrumented code of each module, the
+// counts of the modules it was asked for, and the parser it reports.
 const CHILD = `
   const fs = require('node:fs')
   const path = require('node:path')
-  const { instrumentSource, setRoot, stats } = require(${JSON.stringify(INSTRUMENT_SOURCE)})
+  const { getParserInUse, instrumentSource, setRoot, stats } = require(${JSON.stringify(INSTRUMENT_SOURCE)})
   const [directory, which, gate] = process.argv.slice(1)
   const modules = []
   for (const fixture of ['compiled-exports.json', 'compiled-initialisers.json']) {
@@ -62,27 +62,38 @@ const CHILD = `
   const outputs = which === 'first' ? [instrument(modules[0])] : modules.map(instrument)
   const after = counts()
   for (const name of COUNTS) after[name] -= before[name]
-  process.stdout.write(JSON.stringify({ outputs, stats: after, maxWaitMs: Number(stats.maxWaitNs) / 1e6 }) + '\\n')
+  const maxWaitMs = Number(stats.maxWaitNs) / 1e6
+  process.stdout.write(JSON.stringify({ outputs, stats: after, maxWaitMs, parser: getParserInUse() }) + '\\n')
 `
 
 // Starts `count` gated children that instrument `which` modules, as a Jest main process starts its test workers.
 // With `serve`, it instruments the code they ask for; with `not-serving`, it does not; with `stop`, it removes its
 // request log once the children have read it, as when it stops instrumenting code; with `stale`, it first writes a
-// request log as an earlier process with the same id would have left it. Prints each child's output, and whether its
-// request log is there once the children have exited.
+// request log and a parser name as an earlier process with the same id would have left them; with `unnamed`, it
+// serves without the file that names its parser; with `misnamed`, it serves with a parser name it does not use.
+// Prints each child's output, whether its request log is there once the children have exited, and its own parser.
 const PARENT = `
   const { spawn } = require('node:child_process')
   const fs = require('node:fs')
   const path = require('node:path')
-  const { getInstrumentedCodeKey, getRequestLogPath } = require(${JSON.stringify(INSTRUMENT_SOURCE)})
+  const {
+    getInstrumentedCodeKey,
+    getParserInUse,
+    getRequestLogPath,
+    getRequestParserPath,
+  } = require(${JSON.stringify(INSTRUMENT_SOURCE)})
   const { serveInstrumentRequests } = require(${JSON.stringify(INSTRUMENT_REQUESTS)})
   const [cacheDirectory, mode, count, which] = process.argv.slice(1)
   const log = getRequestLogPath(cacheDirectory, process.pid)
+  const parserFile = getRequestParserPath(cacheDirectory, process.pid)
   if (mode === 'stale') {
     fs.mkdirSync(path.dirname(log), { recursive: true })
     fs.writeFileSync(log, getInstrumentedCodeKey(cacheDirectory) + '\\n')
+    fs.writeFileSync(parserFile, 'meriyah')
   }
   if (mode !== 'not-serving') serveInstrumentRequests('/repository', [cacheDirectory])
+  if (mode === 'unnamed') fs.rmSync(parserFile)
+  if (mode === 'misnamed') fs.writeFileSync(parserFile, 'another parser')
   const children = Array.from({ length: Number(count) }, () => {
     const child = spawn(process.execPath, ['-e', ${JSON.stringify(CHILD)}, cacheDirectory, which, 'gated'], {
       stdio: ['pipe', 'pipe', 'inherit'],
@@ -106,7 +117,7 @@ const PARENT = `
     for (const { child } of children) child.stdin.end('1')
     return Promise.all(children.map(({ result }) => result))
   }).then(results => {
-    process.stdout.write(JSON.stringify({ results, isLogKept: fs.existsSync(log) }) + '\\n')
+    process.stdout.write(JSON.stringify({ results, isLogKept: fs.existsSync(log), parser: getParserInUse() }) + '\\n')
   })
 `
 
@@ -144,7 +155,7 @@ describe('line coverage instrumenting for child processes', () => {
    *   requestFallbacks: number,
    *   requestErrors: number
    * }} ChildCounts
-   * @typedef {{ outputs: string[], stats: ChildCounts, maxWaitMs: number }} ChildRun
+   * @typedef {{ outputs: string[], stats: ChildCounts, maxWaitMs: number, parser: string }} ChildRun
    * @typedef {{ requests: number, written: number, notWritten: number }} ServedCounts
    */
 
@@ -169,12 +180,18 @@ describe('line coverage instrumenting for child processes', () => {
 
   /**
    * @param {string} directory
-   * @param {'serve' | 'not-serving' | 'stop' | 'stale'} mode
+   * @param {'serve' | 'not-serving' | 'stop' | 'stale' | 'unnamed' | 'misnamed'} mode
    * @param {object} [options]
    * @param {number} [options.children]
    * @param {'all' | 'no-cache' | 'uncached' | 'invalid'} [options.which]
    * @param {number} [options.threads]
-   * @returns {{ runs: ChildRun[], isLogKept: boolean, served: ServedCounts | undefined, parentPid: number }}
+   * @returns {{
+   *   runs: ChildRun[],
+   *   isLogKept: boolean,
+   *   served: ServedCounts | undefined,
+   *   parentPid: number,
+   *   parser: string
+   * }}
    */
   function runParent (directory, mode, { children = 1, which = 'all', threads = 2 } = {}) {
     const { pid, status, stdout, stderr } = spawnSync(
@@ -186,7 +203,7 @@ describe('line coverage instrumenting for child processes', () => {
       }
     )
     assert.equal(status, 0, stderr)
-    const { results, isLogKept } = JSON.parse(stdout.trim().split('\n').pop())
+    const { results, isLogKept, parser } = JSON.parse(stdout.trim().split('\n').pop())
     const runs = results.map(({ exitCode, output }) => {
       assert.equal(exitCode, 0)
       return parseRun(output)
@@ -194,7 +211,7 @@ describe('line coverage instrumenting for child processes', () => {
     const prefix = '[line-coverage requests] '
     const line = stderr.split('\n').find(line => line.startsWith(prefix))
     const served = line === undefined ? undefined : JSON.parse(line.slice(prefix.length))
-    return { runs, isLogKept, served, parentPid: pid }
+    return { runs, isLogKept, served, parentPid: pid, parser }
   }
 
   /**
@@ -254,7 +271,8 @@ describe('line coverage instrumenting for child processes', () => {
 
   /**
    * @param {string} directory
-   * @returns {string[]} the request logs in the cache directory
+   * @returns {string[]} the request logs in the cache directory, and the files that name the parsers of their
+   *   processes
    */
   function listRequestLogs (directory) {
     const root = path.join(directory, CACHE_NAME)
@@ -323,6 +341,44 @@ describe('line coverage instrumenting for child processes', () => {
     assert.equal(listCacheFiles(directory).length, MODULES + 1)
     assert.deepEqual(listOtherCacheFiles(directory), [])
   })
+
+  it('reports the parser of its parent once its parent has instrumented code for it', function () {
+    this.timeout(60_000)
+    const directory = makeDirectory()
+
+    const { runs: [{ stats, parser }], parser: parentParser } = runParent(directory, 'serve')
+
+    assert.equal(stats.instrumentedHere, 0)
+    assert.equal(stats.requestHits, MODULES)
+    assert.ok(['oxc-binding', 'oxc-parser', 'meriyah'].includes(parentParser), parentParser)
+    assert.equal(parser, parentParser)
+    assert.deepEqual(listRequestLogs(directory), [])
+  })
+
+  it('reports no parser for the code its parent instrumented when its parent names no parser', function () {
+    this.timeout(60_000)
+    const directory = makeDirectory()
+
+    const { runs: [{ stats, parser }] } = runParent(directory, 'unnamed')
+
+    assert.equal(stats.instrumentedHere, 0)
+    assert.equal(stats.requestHits, MODULES)
+    assert.equal(parser, 'none')
+    assert.deepEqual(listRequestLogs(directory), [])
+  })
+
+  it('reports no parser for the code its parent instrumented when its parent names a parser it does not know',
+    function () {
+      this.timeout(60_000)
+      const directory = makeDirectory()
+
+      const { runs: [{ stats, parser }] } = runParent(directory, 'misnamed')
+
+      assert.equal(stats.instrumentedHere, 0)
+      assert.equal(stats.requestHits, MODULES)
+      assert.equal(parser, 'none')
+      assert.deepEqual(listRequestLogs(directory), [])
+    })
 
   it('instruments code it does not write to the cache itself, without a lock, when its parent instruments no code ' +
     'for it', function () {
@@ -443,6 +499,7 @@ describe('line coverage instrumenting for child processes', () => {
     assert.equal(stats.instrumentedHere, MODULES)
     assert.equal(served.requests, 1)
     assert.deepEqual(listOtherCacheFiles(directory), [])
+    assert.deepEqual(listRequestLogs(directory), [])
   })
 
   it('removes a request log of an earlier process with its id when no thread instruments code', function () {
@@ -457,6 +514,7 @@ describe('line coverage instrumenting for child processes', () => {
     assert.equal(stats.instrumentedHere, MODULES)
     assert.equal(isLogKept, false)
     assert.equal(served, undefined)
+    assert.deepEqual(listRequestLogs(directory), [])
   })
 
   it('asks for the next module after its parent could not instrument one', function () {

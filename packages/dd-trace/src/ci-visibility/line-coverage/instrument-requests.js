@@ -25,7 +25,13 @@ const { dirname } = require('node:path')
 
 const { getEnvironmentVariable } = require('../../config/helper')
 const log = require('../../log')
-const { getInstrumentedCodeKey, getRequestLogPath, setRoot } = require('./instrument-source')
+const {
+  getInstrumentedCodeKey,
+  getParserInUse,
+  getRequestLogPath,
+  getRequestParserPath,
+  setRoot,
+} = require('./instrument-source')
 const { instrumentRequestInThreads, isInstrumentingInThreads, startInstrumentThreads } = require('./instrument-pool')
 
 const hrtime = process.hrtime.bigint
@@ -37,6 +43,7 @@ const REQUEST = /^[\da-f]{40}$/
  * @typedef {{
  *   directory: string,
  *   path: string,
+ *   parserPath: string,
  *   fd: number,
  *   offset: number,
  *   rest: string,
@@ -70,21 +77,22 @@ function serveInstrumentRequests (root, cacheDirectories) {
   const salt = getInstrumentedCodeKey(cacheDirectories[0])
   for (const directory of cacheDirectories) {
     const path = getRequestLogPath(directory, process.pid)
+    const parserPath = getRequestParserPath(directory, process.pid)
     if (salt === null || !isInstrumentingInThreads()) {
       // A log that an earlier process with the same id left would hold up the children.
-      removeFile(path)
+      removeFiles(path, parserPath)
       continue
     }
     try {
-      requestLogs.push(openRequestLog(directory, path, salt))
+      requestLogs.push(openRequestLog(directory, path, parserPath, salt))
     } catch (error) {
       log.debug('Line coverage could not take requests for %s: %s', directory, error.message)
-      removeFile(path)
+      removeFiles(path, parserPath)
     }
   }
   if (requestLogs.length === 0) return
   process.once('exit', () => {
-    for (const { path } of requestLogs) removeFile(path)
+    for (const { path, parserPath } of requestLogs) removeFiles(path, parserPath)
     if (getEnvironmentVariable('_DD_LINE_COVERAGE_STATS')) {
       // eslint-disable-next-line no-console
       console.error('[line-coverage requests]', JSON.stringify({
@@ -101,17 +109,21 @@ function serveInstrumentRequests (root, cacheDirectories) {
 /**
  * @param {string} directory
  * @param {string} path
+ * @param {string} parserPath
  * @param {string} salt
  * @returns {RequestLog}
  */
-function openRequestLog (directory, path, salt) {
+function openRequestLog (directory, path, parserPath, salt) {
   const header = `${salt}\n`
   const temporary = `${path}.${process.pid}`
   mkdirSync(dirname(path), { recursive: true })
+  // The parser this thread loaded, as its threads load it. A child reads it only once this process has written code
+  // it asked for, so after the log below exists.
+  writeFileSync(parserPath, getParserInUse())
   // Children read the whole header or no log.
   writeFileSync(temporary, header)
   renameSync(temporary, path)
-  const requestLog = { directory, path, fd: openSync(path, 'r'), offset: header.length, rest: '' }
+  const requestLog = { directory, path, parserPath, fd: openSync(path, 'r'), offset: header.length, rest: '' }
   try {
     requestLog.watcher = watch(path, () => readRequests(requestLog))
   } catch (error) {
@@ -188,7 +200,7 @@ function stopServing (reason) {
   requestLogs = []
   // A child that adds a request to a removed log instruments the code itself.
   for (const requestLog of stopped) {
-    removeFile(requestLog.path)
+    removeFiles(requestLog.path, requestLog.parserPath)
     requestLog.watcher?.close()
   }
   for (const requestLog of stopped) {
@@ -200,12 +212,14 @@ function stopServing (reason) {
 }
 
 /**
- * @param {string} path
+ * @param {...string} paths
  */
-function removeFile (path) {
-  try {
-    rmSync(path, { force: true })
-  } catch {}
+function removeFiles (...paths) {
+  for (const path of paths) {
+    try {
+      rmSync(path, { force: true })
+    } catch {}
+  }
 }
 
 module.exports = { serveInstrumentRequests }
