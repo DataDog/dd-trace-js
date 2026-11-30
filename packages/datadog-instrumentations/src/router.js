@@ -1,12 +1,12 @@
 'use strict'
 
-const { join } = require('node:path')
+const log = require('../../dd-trace/src/log')
 
 const METHODS = [...require('http').METHODS.map(v => v.toLowerCase()), 'all']
 const ROUTE_RESOLUTION_FAILED = Symbol('routeResolutionFailed')
 const shimmer = require('../../datadog-shimmer')
 const { addHook, channel, createErrorPublisher } = require('./helpers/instrument')
-const { getCompileToRegexp, getRouterRouteCompiler } = require('./path-to-regexp')
+const { getCompileToRegexp } = require('./path-to-regexp')
 
 const {
   getRouterMountPaths,
@@ -19,14 +19,17 @@ const {
   getRouteFullPaths,
   wrapRouteMethodsAndPublish,
   collectRoutesFromRouter,
+  legacyMatchKey,
 } = require('./helpers/router-helper')
+
+const legacyMatch = Symbol.for(legacyMatchKey)
 
 function isFastStar (layer, matchers) {
   return layer.regexp?.fast_star ?? matchers.hasStarPath
 }
 
 function isFastSlash (layer, matchers) {
-  return layer.regexp?.fast_slash ?? matchers.hasSlashPath
+  return layer.regexp?.fast_slash ?? layer.slash ?? matchers.hasSlashPath
 }
 
 /**
@@ -35,7 +38,7 @@ function isFastSlash (layer, matchers) {
  * layer back to the user handler by scanning the handle, so the handle has to
  * stay the user's function.
  *
- * @param {{ handle: Function, name?: string, path?: string,
+ * @param {{ handle: Function, name?: string, path?: string, slash?: boolean,
  *   regexp?: { fast_star?: boolean, fast_slash?: boolean } }} layer
  * @param {import('./helpers/router-helper').LayerMatchers} matchers
  */
@@ -57,26 +60,48 @@ function annotateLayer (layer, matchers) {
 }
 
 /**
- * Single-pattern layers carry a constant route. Multi-pattern layers use the
- * host's request-local pattern when available, or match its legacy `layer.path`.
+ * Router 2 carries the native selection to dispatch. Only older hosts fall
+ * back to matching the consumed `layer.path`.
  *
  * @param {{ captureRoute?: string, needMultiMatch: boolean,
  *   matchers: import('./helpers/router-helper').LayerMatchers }} meta
  * @param {{ path?: string }} layer
  * @param {import('node:http').IncomingMessage} [req]
  * @param {symbol} [matchedRoute]
+ * @param {number} [routeIndex]
+ * @param {string} [pathname]
  * @returns {string | undefined}
  */
-function resolveLayerRoute (meta, layer, req, matchedRoute) {
+function resolveLayerRoute (meta, layer, req, matchedRoute, routeIndex, pathname) {
   if (!meta.needMultiMatch) return meta.captureRoute
 
-  const pattern = matchedRoute && req[matchedRoute]
-  if (typeof pattern === 'string') return pattern
-
-  for (const matcher of meta.matchers) {
-    if (matchedRoute ? matcher.regex === pattern : (matcher.rematch ?? matcher.regex)?.test(layer.path)) {
-      return matcher.path
+  const { matchers } = meta
+  if (matchedRoute !== undefined) {
+    const pattern = req[matchedRoute]
+    if (typeof pattern === 'string') return pattern
+    if (pattern !== undefined) {
+      for (const matcher of matchers) {
+        if (matcher.regex === pattern) return matcher.path
+      }
     }
+    return
+  }
+
+  if (matchers.nativeRouteMatch) {
+    if (!matchers.legacyRouteMatch || pathname === undefined) return
+    const index = routeIndex ?? 0
+    if (matchers.groups === undefined) return matchers[index]?.path
+
+    const group = matchers.groups[index]
+    if (!Array.isArray(group)) return group
+    for (const matcher of group) {
+      if (matcher.regex?.test(pathname)) return matcher.path
+    }
+    return
+  }
+
+  for (const matcher of matchers) {
+    if ((matcher.rematch ?? matcher.regex)?.test(layer.path)) return matcher.path
   }
 }
 
@@ -90,12 +115,18 @@ function resolveLayerRoute (meta, layer, req, matchedRoute) {
  * @param {Function} next
  * @param {import('node:http').IncomingMessage} req
  * @param {symbol | undefined} matchedRoute
+ * @param {number} [routeIndex]
+ * @param {string} [pathname]
  * @returns {string | undefined | typeof ROUTE_RESOLUTION_FAILED}
  */
-function resolveLayerRouteOrForwardError (meta, layer, next, req, matchedRoute) {
+function resolveLayerRouteOrForwardError (meta, layer, next, req, matchedRoute, routeIndex, pathname) {
   try {
-    return resolveLayerRoute(meta, layer, req, matchedRoute)
+    return resolveLayerRoute(meta, layer, req, matchedRoute, routeIndex, pathname)
   } catch (error) {
+    if (meta.matchers.nativeRouteMatch) {
+      log.error('Error resolving the selected router route: %s', error)
+      return
+    }
     next(error)
     return ROUTE_RESOLUTION_FAILED
   }
@@ -199,7 +230,7 @@ function createLayerDispatchWrappers (name, matchedRoute) {
 
       let route = meta.captureRoute
       if (meta.needMultiMatch) {
-        route = resolveLayerRouteOrForwardError(meta, this, next, req, matchedRoute)
+        route = resolveLayerRouteOrForwardError(meta, this, next, req, matchedRoute, arguments[3], arguments[4])
         if (route === ROUTE_RESOLUTION_FAILED) return
       }
 
@@ -228,7 +259,7 @@ function createLayerDispatchWrappers (name, matchedRoute) {
 
       let route = meta.captureRoute
       if (meta.needMultiMatch) {
-        route = resolveLayerRouteOrForwardError(meta, this, next, req, matchedRoute)
+        route = resolveLayerRouteOrForwardError(meta, this, next, req, matchedRoute, arguments[4], arguments[5])
         if (route === ROUTE_RESOLUTION_FAILED) return
       }
 
@@ -430,7 +461,7 @@ function hasLayerDispatch (layer) {
 // TODO: Move this function to a shared file between Express and Router
 /**
  * @param {string} name Channel namespace (`apm:<name>:middleware:*`).
- * @param {import('./path-to-regexp').RouteCompiler | undefined} compile
+ * @param {((pattern: string | RegExp) => RegExp | undefined) | undefined} compile
  *   Host-resolved path-to-regexp compile adapter, or undefined when the host
  *   instance ships no path-to-regexp. Captured here so each express/router
  *   instance keeps the dialect it actually loaded.
@@ -438,9 +469,10 @@ function hasLayerDispatch (layer) {
  *   [wrapLegacyHandle]
  *   Fallback that replaces `layer.handle` for hosts without a `Layer` prototype
  *   dispatch (express <4.6.0). Omitted for hosts that always ship one.
+ * @param {boolean} [nativeRouteMatch] Router 2 carries the selected matcher to dispatch.
  * @returns {(original: Function) => Function}
  */
-function createWrapRouterMethod (name, compile, wrapLegacyHandle) {
+function createWrapRouterMethod (name, compile, wrapLegacyHandle, nativeRouteMatch = false) {
   const routeAddedChannel = channel(`apm:${name}:route:added`)
 
   function wrapStack (layers, matchers) {
@@ -470,7 +502,7 @@ function createWrapRouterMethod (name, compile, wrapLegacyHandle) {
   /**
    * @param {string | RegExp | Function | Array<string | RegExp>} fn
    * @param {{ caseSensitive?: boolean, strict?: boolean }} router
-   * @param {{ route?: object, matchers?: Function[] }} layer
+   * @param {{ route?: object, match?: { [legacyMatch]?: import('./helpers/router-helper').CompileRoute } }} layer
    */
   function extractMatchers (fn, router, layer) {
     const arg = Array.isArray(fn) ? fn.flat(Infinity) : [fn]
@@ -492,10 +524,6 @@ function createWrapRouterMethod (name, compile, wrapLegacyHandle) {
     // would otherwise re-run on every request.
     let hasStarPath = false
     let hasSlashPath = false
-    const end = layer.route !== undefined
-    const options = layer.matchers === undefined
-      ? undefined
-      : { sensitive: router.caseSensitive, end, trailing: !end || !router.strict }
     const matchers = arg.map(pattern => {
       const isRegExp = pattern instanceof RegExp
       const path = isRegExp ? `(${pattern})` : pattern
@@ -504,8 +532,9 @@ function createWrapRouterMethod (name, compile, wrapLegacyHandle) {
       } else if (path === '/') {
         hasSlashPath = true
       }
+      if (nativeRouteMatch) return { path, regex: isRegExp ? pattern : undefined }
       if (isRegExp && (pattern.global || pattern.sticky)) {
-        // Keep the original RegExp for native match identity and leave its lastIndex with the router.
+        // Legacy dispatch rematches the consumed path and must leave the original lastIndex alone.
         const copy = new RegExp(pattern.source, pattern.flags)
         return {
           path,
@@ -519,18 +548,34 @@ function createWrapRouterMethod (name, compile, wrapLegacyHandle) {
           },
         }
       }
-      let candidate = pattern
-      if (options?.trailing && typeof pattern === 'string' && pattern !== '/') {
-        let length = pattern.length
-        while (pattern[length - 1] === '/') {
-          length--
-        }
-        candidate = pattern.slice(0, length)
-      }
-      return { path, regex: isRegExp ? pattern : compile?.(candidate, options) }
+      return { path, regex: isRegExp ? pattern : compile?.(pattern) }
     })
     matchers.hasStarPath = hasStarPath
     matchers.hasSlashPath = hasSlashPath
+    if (nativeRouteMatch) {
+      matchers.nativeRouteMatch = true
+      const compileGroup = layer.match?.[legacyMatch]
+      if (compileGroup !== undefined) {
+        matchers.legacyRouteMatch = true
+        if (Array.isArray(fn) && fn.some(Array.isArray)) {
+          const end = layer.route !== undefined
+          const options = { sensitive: router.caseSensitive, end, trailing: !end || !router.strict }
+          let index = 0
+          try {
+            matchers.groups = fn.map(entry => {
+              if (!Array.isArray(entry)) return matchers[index++].path
+              return entry.flat(Infinity).map(pattern => ({
+                path: matchers[index++].path,
+                regex: typeof pattern === 'string' ? compileGroup(pattern, options) : undefined,
+              }))
+            })
+          } catch (error) {
+            matchers.legacyRouteMatch = false
+            log.error('Error compiling grouped router routes: %s', error)
+          }
+        }
+      }
+    }
     return matchers
   }
 
@@ -628,11 +673,8 @@ addHook({ name: 'router', file: 'lib/layer.js', versions: ['>=1 <2'] }, Layer =>
 const queryParserReadCh = channel('datadog:query:read:finish')
 const routeCreateCh = channel('datadog:router:route:create')
 
-addHook({ name: 'router', versions: ['>=2'] }, (Router, version, isIitm, { moduleBaseDir } = {}) => {
-  const compile = moduleBaseDir === undefined
-    ? getCompileToRegexp()
-    : getRouterRouteCompiler(join(moduleBaseDir, 'lib/layer.js'))
-  const wrapRouterMethod = createWrapRouterMethod('router', compile)
+addHook({ name: 'router', versions: ['>=2'] }, Router => {
+  const wrapRouterMethod = createWrapRouterMethod('router', undefined, undefined, true)
 
   const WrappedRouter = shimmer.wrapFunction(Router, function (originalRouter) {
     return function wrappedMethod (...args) {
@@ -706,22 +748,29 @@ function wrapHandleRequest (original) {
 /** @type {Map<string | undefined, symbol>} */
 const matchedRouteSymbols = new Map()
 
-addHook({ name: 'router', file: 'lib/symbols.js', versions: ['>=2'] },
+addHook({ name: 'router', file: 'lib/symbols.js', versions: ['>=2.3'] },
   /**
    * @param {{ matchedRoute: symbol }} symbols
    * @param {string} version
    * @param {boolean} isIitm
-   * @param {{ moduleBaseDir?: string }} hookMeta
+   * @param {{ moduleBaseDir?: string }} [hookMeta]
    */
-  function captureMatchedRoute (symbols, version, isIitm, { moduleBaseDir }) {
+  function captureMatchedRoute (symbols, version, isIitm, { moduleBaseDir } = {}) {
     matchedRouteSymbols.set(moduleBaseDir, symbols.matchedRoute)
     return symbols
   })
 
-addHook({
-  name: 'router', file: 'lib/layer.js', versions: ['>=2'],
-}, (Layer, version, isIitm, { moduleBaseDir }) => {
-  const matchedRoute = matchedRouteSymbols.get(moduleBaseDir)
+addHook({ name: 'router', file: 'lib/layer.js', versions: ['>=2 <2.3'] }, Layer => wrapRouter2Layer(Layer))
+addHook({ name: 'router', file: 'lib/layer.js', versions: ['>=2.3'] },
+  (Layer, version, isIitm, { moduleBaseDir } = {}) => {
+    return wrapRouter2Layer(Layer, matchedRouteSymbols.get(moduleBaseDir))
+  })
+
+/**
+ * @param {{ prototype: { handleRequest: Function, handleError: Function } }} Layer
+ * @param {symbol} [matchedRoute]
+ */
+function wrapRouter2Layer (Layer, matchedRoute) {
   const { wrapLayerRequest, wrapLayerError } = createLayerDispatchWrappers('router', matchedRoute)
 
   // `handleRequest` carries two concerns: the middleware dispatch span and the
@@ -732,7 +781,7 @@ addHook({
   shimmer.wrap(Layer.prototype, 'handleError', wrapLayerError)
   shimmer.wrap(Layer.prototype, 'handleRequest', wrapHandleRequest)
   return Layer
-})
+}
 
 function wrapParam (original) {
   return function wrappedProcessParams (...args) {
