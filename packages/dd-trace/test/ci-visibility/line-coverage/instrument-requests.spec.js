@@ -16,7 +16,8 @@ const FIXTURES = path.join(__dirname, 'fixtures')
 const CACHE_NAME = 'dd-trace-line-coverage'
 
 // Instruments compiler fixture modules in a fresh process, with the cache directory it is given: `all` of them, the
-// `first`, `all` without a cache (`no-cache`), or `all` after a module that cannot be parsed (`invalid`). With
+// `first`, `all` without a cache (`no-cache`), `all` without writing them to the cache (`uncached`, as a Jest worker
+// instruments its test file in a cold run), or `all` after a module that cannot be parsed (`invalid`). With
 // `gated`, it first instruments a module of its own through the cache, so that it has read its parent's request log,
 // then prints `ready` and waits for a byte on its standard input. Prints the instrumented code of each module, and
 // the counts of the modules it was asked for.
@@ -38,7 +39,9 @@ const CHILD = `
   if (which === 'invalid') modules.unshift({ filename: '/repository/dist/invalid.js', code: 'export default (' })
   setRoot('/repository')
   const cacheDirectory = which === 'no-cache' ? undefined : directory
-  const instrument = ({ code, filename, map }) => instrumentSource(code, filename, { sourceMap: map, cacheDirectory })
+  const writeCache = which !== 'uncached'
+  const instrument = ({ code, filename, map }) =>
+    instrumentSource(code, filename, { sourceMap: map, cacheDirectory, writeCache })
   const COUNTS = ['files', 'failures', 'cacheHits', 'cacheWrites', 'cacheWaits', 'longWaits', 'instrumentedHere',
     'requests', 'requestHits', 'requestFallbacks', 'requestErrors']
   const counts = () => Object.fromEntries(COUNTS.map(name => [name, stats[name]]))
@@ -169,7 +172,7 @@ describe('line coverage instrumenting for child processes', () => {
    * @param {'serve' | 'not-serving' | 'stop' | 'stale'} mode
    * @param {object} [options]
    * @param {number} [options.children]
-   * @param {'all' | 'no-cache' | 'invalid'} [options.which]
+   * @param {'all' | 'no-cache' | 'uncached' | 'invalid'} [options.which]
    * @param {number} [options.threads]
    * @returns {{ runs: ChildRun[], isLogKept: boolean, served: ServedCounts | undefined, parentPid: number }}
    */
@@ -302,6 +305,39 @@ describe('line coverage instrumenting for child processes', () => {
     assert.deepEqual(listOtherCacheFiles(directory), [])
     assert.equal(existsSync(requestLogPath(directory, parentPid)), false)
     assert.deepEqual(listRequestLogs(directory), [])
+  })
+
+  it('asks for code it does not write to the cache, which its parent then writes there', function () {
+    this.timeout(60_000)
+    const alone = run(makeDirectory(), 'all')
+    const directory = makeDirectory()
+
+    const { runs: [{ outputs, stats }], served } = runParent(directory, 'serve', { which: 'uncached' })
+
+    assert.deepEqual(outputs, alone.outputs)
+    assert.equal(stats.instrumentedHere, 0)
+    assert.equal(stats.cacheWrites, 0)
+    assert.equal(stats.requests, MODULES)
+    assert.equal(stats.requestHits, MODULES)
+    assert.equal(served.written, MODULES + 1)
+    assert.equal(listCacheFiles(directory).length, MODULES + 1)
+    assert.deepEqual(listOtherCacheFiles(directory), [])
+  })
+
+  it('instruments code it does not write to the cache itself, without a lock, when its parent instruments no code ' +
+    'for it', function () {
+    this.timeout(60_000)
+    const alone = run(makeDirectory(), 'all')
+    const directory = makeDirectory()
+
+    const { runs: [{ outputs, stats }] } = runParent(directory, 'not-serving', { which: 'uncached' })
+
+    assert.deepEqual(outputs, alone.outputs)
+    assert.equal(stats.instrumentedHere, MODULES)
+    assert.equal(stats.requests, 0)
+    assert.equal(stats.cacheWaits, 0)
+    // Taking a lock makes the directory of its entry.
+    assert.equal(existsSync(path.join(directory, CACHE_NAME)), false)
   })
 
   it('instruments code itself when its parent instruments no code for it', function () {

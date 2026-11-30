@@ -786,7 +786,8 @@ function instrumentSource (
       key = getCacheKey(salt, code, filename, isModule, sourceMap)
       if (requestedKey === undefined) {
         let cached = readCachedCode(cacheDirectory, key)
-        if (cached === undefined && writeCache) {
+        // Code that this process would not cache is asked for too: the entry the parent writes is how it arrives.
+        if (cached === undefined && (writeCache || getParentRequestLog(cacheDirectory, salt) !== null)) {
           const locked = lockCachedCode(cacheDirectory, key)
           if (locked === true) {
             isLocked = true
