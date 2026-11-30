@@ -21,7 +21,7 @@ function hasTopLevelAlternation (pattern) {
 }
 
 function resolveJestRoots (testsToRun) {
-  if (process.env.ENABLE_CODE_COVERAGE || process.env.SETUP_FILES_AFTER_ENV) {
+  if (process.env.ENABLE_CODE_COVERAGE || process.env.SETUP_FILES_AFTER_ENV || process.argv.length > 2) {
     return undefined
   }
   if (!testsToRun) {
@@ -105,12 +105,6 @@ const options = {
 const roots = resolveJestRoots(process.env.TESTS_TO_RUN)
 if (roots) {
   options.roots = roots
-}
-
-if (!options.coverage) {
-  // All run-jest.js fixtures are plain JS/MJS; skipping default babel-jest transforms avoids
-  // loading @babel/core on every Jest process when Babel coverage instrumentation is not needed.
-  options.transform = JSON.stringify({})
 }
 
 if (process.env.RUN_IN_PARALLEL) {
