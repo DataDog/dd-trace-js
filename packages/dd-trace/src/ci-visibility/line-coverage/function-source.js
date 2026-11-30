@@ -13,22 +13,30 @@
 // A touch, word updates, or both.
 const LIST = String.raw`\$dd\d*\$(?:t\|\|\$dd\d*\$r\(\)|r\(\)|\d+\|=\d+)(?:,\$dd\d*\$\d+\|=\d+)*`
 
-const REMOVALS = [
-  // `;probes;` before a statement
-  [new RegExp(`;${LIST};`, 'g'), ''],
-  // `($dd$a(expression,probes))`, which runs probes after the expression
-  [/\(\$dd\d*\$a\(/g, ''],
-  [new RegExp(String.raw`,${LIST}\)\)`, 'g'), ''],
-  // `$dd$d0=(probes,void 0),` before a declarator
-  [new RegExp(String.raw`\$dd\d*\$d\d+=\(${LIST},void 0\),`, 'g'), ''],
-  // `;#$dd$f0=(probes,void 0);` before a class field
-  [new RegExp(String.raw`;(?:static )?#\$dd\d*\$f\d+=\(${LIST},void 0\);`, 'g'), ''],
-  // `name:(probes,name)` for a shorthand property
-  [new RegExp(String.raw`(?<![$\p{ID_Continue}])([$\p{ID_Continue}]+):\(${LIST},\1\)`, 'gu'), '$1'],
-  [new RegExp(String.raw`\["__proto__"\]:\(${LIST},__proto__\)`, 'g'), '__proto__'],
-  // The rest: `(probes,` and `{probes;`. The lookahead keeps a list from ending before its last word.
-  [new RegExp(String.raw`(?<=[({])${LIST}(?!,\$dd\d*\$\d)[,;]`, 'g'), ''],
-]
+// Built at the first use: every process with line coverage loads this module, few read the source of an
+// instrumented function, and building the patterns costs more than loading the rest of the module.
+/** @type {Array<[RegExp, string]> | undefined} */
+let removals
+
+function getRemovals () {
+  removals ??= [
+    // `;probes;` before a statement
+    [new RegExp(`;${LIST};`, 'g'), ''],
+    // `($dd$a(expression,probes))`, which runs probes after the expression
+    [/\(\$dd\d*\$a\(/g, ''],
+    [new RegExp(String.raw`,${LIST}\)\)`, 'g'), ''],
+    // `$dd$d0=(probes,void 0),` before a declarator
+    [new RegExp(String.raw`\$dd\d*\$d\d+=\(${LIST},void 0\),`, 'g'), ''],
+    // `;#$dd$f0=(probes,void 0);` before a class field
+    [new RegExp(String.raw`;(?:static )?#\$dd\d*\$f\d+=\(${LIST},void 0\);`, 'g'), ''],
+    // `name:(probes,name)` for a shorthand property
+    [new RegExp(String.raw`(?<![$\p{ID_Continue}])([$\p{ID_Continue}]+):\(${LIST},\1\)`, 'gu'), '$1'],
+    [new RegExp(String.raw`\["__proto__"\]:\(${LIST},__proto__\)`, 'g'), '__proto__'],
+    // The rest: `(probes,` and `{probes;`. The lookahead keeps a list from ending before its last word.
+    [new RegExp(String.raw`(?<=[({])${LIST}(?!,\$dd\d*\$\d)[,;]`, 'g'), ''],
+  ]
+  return removals
+}
 
 /** @type {WeakSet<Function>} */
 const replacements = new WeakSet()
@@ -37,7 +45,7 @@ const replacements = new WeakSet()
  * @param {string} source the source of an instrumented function
  */
 function removeProbes (source) {
-  for (const [pattern, replacement] of REMOVALS) source = source.replace(pattern, replacement)
+  for (const [pattern, replacement] of getRemovals()) source = source.replace(pattern, replacement)
   return source
 }
 
