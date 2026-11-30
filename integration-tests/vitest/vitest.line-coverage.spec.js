@@ -193,9 +193,16 @@ for (const version of getVitestVersions()) {
           assert.ok(test, `no test named ${name}`)
           const matching = coverages.filter(coverage => coverage.span_id === Number(test.span_id))
           assert.strictEqual(matching.length, 1, `${name}: ${matching.length} records\n${testOutput}`)
-          assert.strictEqual(matching[0].test_suite_id, Number(test.parent_id), testOutput)
+          // The coverage payload is decoded without 64-bit integers, so ids lose their low digits there.
+          assert.strictEqual(matching[0].test_session_id, Number(test.test_session_id), testOutput)
+          assert.strictEqual(matching[0].test_suite_id, Number(test.test_suite_id), testOutput)
           return matching[0].files
         }
+
+        // Records of tests and of what ran outside them name the session the test events name.
+        const sessionIds = new Set(tests.map(test => Number(test.test_session_id)))
+        assert.strictEqual(sessionIds.size, 1, testOutput)
+        assert.ok(coverages.every(coverage => sessionIds.has(coverage.test_session_id)), testOutput)
 
         // A test gets the lines it ran, in the original TypeScript file, and the suite setup it depends on.
         const adds = coverageOf('adds')

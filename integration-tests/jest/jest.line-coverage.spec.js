@@ -74,7 +74,8 @@ describe(`jest@${JEST_VERSION} per-test line coverage`, () => {
   for (const [mode, command] of modes) {
     it(`reports a record per test, with the lines it ran, and Shared ${mode}`, async () => {
       const coverageRecords = []
-      const testSpanIds = new Set()
+      // The session and suite that each test's event names, by the test's span id.
+      const testEventIds = new Map()
 
       const coveragePromise = receiver.gatherPayloadsMaxTimeout(
         ({ url }) => url === '/api/v2/citestcov',
@@ -90,14 +91,19 @@ describe(`jest@${JEST_VERSION} per-test line coverage`, () => {
       const eventsPromise = receiver.gatherPayloadsMaxTimeout(
         ({ url }) => url === '/api/v2/citestcycle',
         (payloads) => {
-          testSpanIds.clear()
+          testEventIds.clear()
           for (const { payload } of payloads) {
             for (const { type, content } of payload.events) {
               // The coverage payload is decoded without 64-bit integers, so ids lose their low digits there.
-              if (type === 'test') testSpanIds.add(String(Number(content.span_id)))
+              if (type === 'test') {
+                testEventIds.set(String(Number(content.span_id)), {
+                  sessionId: String(Number(content.test_session_id)),
+                  suiteId: String(Number(content.test_suite_id)),
+                })
+              }
             }
           }
-          assert.strictEqual(testSpanIds.size, 2)
+          assert.strictEqual(testEventIds.size, 2)
         },
         SUMMARY_TIMEOUT_MS
       )
@@ -114,13 +120,19 @@ describe(`jest@${JEST_VERSION} per-test line coverage`, () => {
       const testRecords = coverageRecords.filter(({ span_id: spanId }) => spanId !== undefined)
       assert.deepStrictEqual(
         new Set(testRecords.map(({ span_id: spanId }) => spanId.toString())),
-        testSpanIds,
+        new Set(testEventIds.keys()),
         'every test has exactly one record'
       )
-      assert.strictEqual(testRecords.length, testSpanIds.size)
+      assert.strictEqual(testRecords.length, testEventIds.size)
+      const sessionIds = new Set([...testEventIds.values()].map(({ sessionId }) => sessionId))
+      assert.strictEqual(sessionIds.size, 1)
+      const [sessionId] = sessionIds
       for (const record of testRecords) {
-        assert.ok(record.test_session_id)
-        assert.ok(record.test_suite_id)
+        assert.deepStrictEqual(
+          { sessionId: record.test_session_id?.toString(), suiteId: record.test_suite_id?.toString() },
+          testEventIds.get(record.span_id.toString()),
+          'a test record names the session and suite that its test event names'
+        )
         assert.strictEqual(record.shared, undefined)
         assertObjectContains(PARSERS, [record.parser])
         // Each test file calls sum.js and has its own lines: more than one covered file, with bitmaps.
@@ -137,7 +149,7 @@ describe(`jest@${JEST_VERSION} per-test line coverage`, () => {
         assertObjectContains(['init', 'suiteSetup', 'unowned'], [record.shared])
         assert.strictEqual(record.span_id, undefined)
         assert.strictEqual(record.test_suite_id, undefined)
-        assert.ok(record.test_session_id)
+        assert.strictEqual(record.test_session_id?.toString(), sessionId)
         assertObjectContains(PARSERS, [record.parser])
       }
     })

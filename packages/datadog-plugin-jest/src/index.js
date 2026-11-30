@@ -44,6 +44,7 @@ const {
   TEST_RETRY_REASON_TYPES,
   TEST_IS_MODIFIED,
   setExpectedEmptyTestSessionTags,
+  getTestCoverageIds,
 } = require('../../dd-trace/src/plugins/util/test')
 const { COMPONENT } = require('../../dd-trace/src/constants')
 const id = require('../../dd-trace/src/id')
@@ -83,7 +84,7 @@ class JestPlugin extends CiPlugin {
    */
   #lineCoverage
 
-  /** @type {WeakMap<object, { coverage: object, describeBlock: object | undefined, suiteId: object | undefined }>} */
+  /** @type {WeakMap<object, { coverage: object, describeBlock: object | undefined }>} */
   #lineCoverageTests = new WeakMap()
 
   /** Tests whose window is open: the ones a finished test file must still close. */
@@ -116,11 +117,8 @@ class JestPlugin extends CiPlugin {
     this.#openLineCoverageTests.delete(test)
     const files = this.#lineCoverage.finishTest(test.coverage, enclosingDescribeBlocks(test.describeBlock))
     if (files.length === 0) return
-    const context = span.context()
     this.tracer._exporter.exportCoverage({
-      sessionId: context._traceId,
-      suiteId: test.suiteId,
-      testId: context._spanId,
+      ...getTestCoverageIds(span),
       parser: this.#lineCoverage.getParserInUse(),
       files,
     })
@@ -494,11 +492,7 @@ class JestPlugin extends CiPlugin {
       const store = storage('legacy').getStore()
       const span = this.startTestSpan(ctx)
       const test = this.#lineCoverage?.isActive()
-        ? {
-            coverage: this.#lineCoverage.startTest(span),
-            describeBlock: ctx.describeBlock,
-            suiteId: this.testSuiteSpanPerTestSuiteAbsolutePath.get(ctx.testSuiteAbsolutePath)?.context()._spanId,
-          }
+        ? { coverage: this.#lineCoverage.startTest(span), describeBlock: ctx.describeBlock }
         : undefined
       if (test) {
         this.#lineCoverageTests.set(span, test)

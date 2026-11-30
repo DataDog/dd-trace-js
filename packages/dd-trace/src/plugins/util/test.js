@@ -533,6 +533,7 @@ module.exports = {
   getTestParametersString,
   finishAllTraceSpans,
   getTestParentSpan,
+  getTestCoverageIds,
   isMarkedAsUnskippable,
   getTestSuitePath,
   getCodeOwnersFileEntries,
@@ -1025,6 +1026,29 @@ function getTestParentSpan (tracer, testExecutionId) {
   writeDatadogTraceId(carrier, testExecutionId || id().toString(10))
   writeDatadogParentId(carrier, '0000000000000000')
   return tracer.extract('text_map', carrier)
+}
+
+/**
+ * The ids of a test's own coverage record: the session and the suite that the test span names in its tags, and the
+ * span itself. The span's trace and parent are its own, not the session's or the suite's (see getTestParentSpan).
+ *
+ * @param {import('../../opentracing/span')} testSpan a span that CiPlugin's startTestSpan started
+ * @returns {{
+ *   sessionId: import('../../id').Identifier,
+ *   suiteId: import('../../id').Identifier | undefined,
+ *   testId: import('../../id').Identifier
+ * }}
+ */
+function getTestCoverageIds (testSpan) {
+  const context = testSpan.context()
+  const sessionId = /** @type {string | undefined} */ (context.getTag(TEST_SESSION_ID))
+  const suiteId = /** @type {string | undefined} */ (context.getTag(TEST_SUITE_ID))
+  return {
+    // A test started without a suite span has no session tag: its record names the test's own trace.
+    sessionId: sessionId === undefined ? context._traceId : id(sessionId, 10),
+    suiteId: suiteId === undefined ? undefined : id(suiteId, 10),
+    testId: context._spanId,
+  }
 }
 
 function getTestCommonTags (name, suite, version, testFramework) {

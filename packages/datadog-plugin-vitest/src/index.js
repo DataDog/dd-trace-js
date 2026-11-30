@@ -49,6 +49,7 @@ const {
   TEST_ITR_FORCED_RUN,
   ITR_CORRELATION_ID,
   setExpectedEmptyTestSessionTags,
+  getTestCoverageIds,
 } = require('../../dd-trace/src/plugins/util/test')
 const { COMPONENT } = require('../../dd-trace/src/constants')
 const id = require('../../dd-trace/src/id')
@@ -800,11 +801,8 @@ class VitestPlugin extends CiPlugin {
     this.#lineCoverageTests.delete(startedSpan)
     const files = this.#lineCoverage.finishTest(test, enclosingSuites(task))
     if (files.length === 0) return
-    const context = reportedSpan.context()
     this.tracer._exporter.exportCoverage({
-      sessionId: context._traceId,
-      suiteId: context._parentId,
-      testId: context._spanId,
+      ...getTestCoverageIds(reportedSpan),
       parser: this.#lineCoverage.getParserInUse(),
       files,
     })

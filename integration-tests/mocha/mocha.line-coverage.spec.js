@@ -113,10 +113,16 @@ describe(`mocha@${MOCHA_VERSION} per-test line coverage`, () => {
       // The coverage payload is decoded without 64-bit integers, so ids lose their low digits there.
       const record = coverageRecords.find(({ span_id: spanId }) => String(spanId) === String(Number(test.span_id)))
       assert.ok(record, `no record for ${name}`)
+      assert.strictEqual(String(record.test_session_id), String(Number(test.test_session_id)))
+      assert.strictEqual(String(record.test_suite_id), String(Number(test.test_suite_id)))
       return record.files
     }
     const adds = coverageOf('adds')
     const multiplies = coverageOf('multiplies')
+    // Records of tests and of what ran outside them name the session the test events name.
+    const sessionIds = new Set([...testsByName.values()].map(test => String(Number(test.test_session_id))))
+    assert.strictEqual(sessionIds.size, 1)
+    assert.ok(coverageRecords.every(({ test_session_id: sessionId }) => sessionIds.has(String(sessionId))))
     const ARITHMETIC = 'ci-visibility/line-coverage-esm/arithmetic.mjs'
     const TESTS = 'ci-visibility/line-coverage-esm/arithmetic.test.mjs'
     // Each test ran its own body and the body of the function it calls, and not the other's.

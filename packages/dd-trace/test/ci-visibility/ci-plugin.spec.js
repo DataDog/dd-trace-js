@@ -11,6 +11,8 @@ const sinon = require('sinon')
 
 require('../setup/core')
 
+const getConfig = require('../../src/config')
+const DatadogTracer = require('../../src/opentracing/tracer')
 const {
   OS_ARCHITECTURE,
   OS_PLATFORM,
@@ -42,6 +44,7 @@ const {
   DI_DEBUG_ERROR_PREFIX,
   DI_DEBUG_ERROR_SNAPSHOT_ID_SUFFIX,
   DI_ERROR_DEBUG_INFO_CAPTURED,
+  getTestCoverageIds,
 } = require('../../src/plugins/util/test')
 
 describe('CiPlugin', () => {
@@ -1042,12 +1045,39 @@ describe('CiPlugin', () => {
     assert.deepStrictEqual(testSpan.setTag.withArgs(snapshotTag).lastCall.args, [snapshotTag, 'failing-call'])
   })
 
-  function createPlugin (exporter, enabled = false) {
+  it('gives a test\'s coverage record the session and suite of its suite span, not its own trace', () => {
+    const tracer = new DatadogTracer(getConfig())
+    const plugin = createPlugin(undefined, false, tracer)
+    const sessionSpan = tracer.startSpan('vitest.test_session')
+    const suiteSpan = tracer.startSpan('vitest.test_suite', { childOf: sessionSpan })
+
+    const testSpan = plugin.startTestSpan('adds', 'math.spec.js', suiteSpan)
+    const { sessionId, suiteId, testId } = getTestCoverageIds(testSpan)
+
+    assert.notStrictEqual(testSpan.context().toTraceId(), sessionSpan.context().toTraceId())
+    assert.strictEqual(sessionId.toString(), sessionSpan.context()._traceId.toString())
+    assert.strictEqual(suiteId?.toString(), suiteSpan.context()._spanId.toString())
+    assert.strictEqual(testId, testSpan.context()._spanId)
+  })
+
+  it('gives a test started without a suite span its own trace and no suite in its coverage record', () => {
+    const tracer = new DatadogTracer(getConfig())
+    const plugin = createPlugin(undefined, false, tracer)
+
+    const testSpan = plugin.startTestSpan('adds', 'math.spec.js')
+    const { sessionId, suiteId, testId } = getTestCoverageIds(testSpan)
+
+    assert.strictEqual(sessionId, testSpan.context()._traceId)
+    assert.strictEqual(suiteId, undefined)
+    assert.strictEqual(testId, testSpan.context()._spanId)
+  })
+
+  function createPlugin (exporter, enabled = false, tracer = { _exporter: {} }) {
     class TestPlugin extends CiPlugin {
       static id = 'vitest'
     }
 
-    const plugin = new TestPlugin({ _exporter: {} })
+    const plugin = new TestPlugin(tracer)
     plugin.configure({
       enabled,
       tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: exporter },

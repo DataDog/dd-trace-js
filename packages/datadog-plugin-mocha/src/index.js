@@ -75,6 +75,7 @@ const {
   TEST_BROWSER_VERSION,
   TEST_IS_RUM_ACTIVE,
   setExpectedEmptyTestSessionTags,
+  getTestCoverageIds,
 } = require('../../dd-trace/src/plugins/util/test')
 const { COMPONENT } = require('../../dd-trace/src/constants')
 const {
@@ -1709,11 +1710,8 @@ class MochaPlugin extends CiPlugin {
     this.#lineCoverageTests.delete(span)
     const files = this.#lineCoverage.finishTest(test.coverage, enclosingSuites(test.suite))
     if (files.length === 0) return
-    const context = span.context()
     this.tracer._exporter.exportCoverage({
-      sessionId: context._traceId,
-      suiteId: context._parentId,
-      testId: context._spanId,
+      ...getTestCoverageIds(span),
       parser: this.#lineCoverage.getParserInUse(),
       files,
     })
