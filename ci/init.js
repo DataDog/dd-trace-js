@@ -97,42 +97,55 @@ if (shouldInitializeTracer) {
 module.exports = tracer
 
 function createLazyNoopTracer () {
-  let noopTracer
-  const getNoopTracer = () => {
-    if (!noopTracer) {
+  let initialized = false
+  const target = {}
+  const ensureInitialized = () => {
+    if (!initialized) {
       const NoopProxy = require('../packages/dd-trace/src/noop/proxy')
-      noopTracer = new NoopProxy()
-      noopTracer.tracer = proxy
-      noopTracer.default = proxy
+      const noopTracer = new NoopProxy()
+      Object.setPrototypeOf(target, Object.getPrototypeOf(noopTracer))
+      Object.defineProperties(target, Object.getOwnPropertyDescriptors(noopTracer))
+      target.tracer = proxy
+      target.default = proxy
+      initialized = true
     }
-    return noopTracer
+    return target
   }
 
-  const proxy = new Proxy({}, {
+  const proxy = new Proxy(target, {
     get (_target, prop, receiver) {
-      if (prop === 'then') return
-      return Reflect.get(getNoopTracer(), prop, receiver)
+      if (prop === 'then' && !initialized) return
+      return Reflect.get(ensureInitialized(), prop, receiver)
     },
     set (_target, prop, value) {
-      return Reflect.set(getNoopTracer(), prop, value)
+      return Reflect.set(ensureInitialized(), prop, value)
     },
     has (_target, prop) {
-      return Reflect.has(getNoopTracer(), prop)
+      return Reflect.has(ensureInitialized(), prop)
     },
     ownKeys () {
-      return Reflect.ownKeys(getNoopTracer())
+      return Reflect.ownKeys(ensureInitialized())
     },
     getOwnPropertyDescriptor (_target, prop) {
-      return Reflect.getOwnPropertyDescriptor(getNoopTracer(), prop)
+      return Reflect.getOwnPropertyDescriptor(ensureInitialized(), prop)
     },
     defineProperty (_target, prop, descriptor) {
-      return Reflect.defineProperty(getNoopTracer(), prop, descriptor)
+      return Reflect.defineProperty(ensureInitialized(), prop, descriptor)
     },
     deleteProperty (_target, prop) {
-      return Reflect.deleteProperty(getNoopTracer(), prop)
+      return Reflect.deleteProperty(ensureInitialized(), prop)
     },
     getPrototypeOf () {
-      return Reflect.getPrototypeOf(getNoopTracer())
+      return Reflect.getPrototypeOf(ensureInitialized())
+    },
+    setPrototypeOf (_target, proto) {
+      return Reflect.setPrototypeOf(ensureInitialized(), proto)
+    },
+    isExtensible () {
+      return Reflect.isExtensible(ensureInitialized())
+    },
+    preventExtensions () {
+      return Reflect.preventExtensions(ensureInitialized())
     },
   })
 

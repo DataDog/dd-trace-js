@@ -36,7 +36,21 @@ function assertNoopTracerInterface (exported) {
   Object.defineProperty(exported, '_definedProp', { value: 'y', configurable: true })
   assert.strictEqual(exported._definedProp, 'y')
   delete exported._definedProp
-  assert.strictEqual(typeof Object.getPrototypeOf(exported).trace, 'function')
+  Object.defineProperty(exported, '_nonConfigurableMarker', { value: 1 })
+  assert.deepStrictEqual(Object.getOwnPropertyDescriptor(exported, '_nonConfigurableMarker'), {
+    value: 1,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  })
+  assert.ok(Object.keys(exported).includes('dogstatsd'))
+  assert.ok(Reflect.ownKeys(exported).includes('_nonConfigurableMarker'))
+  const proto = Object.getPrototypeOf(exported)
+  assert.strictEqual(typeof proto.trace, 'function')
+  assert.strictEqual(Object.isExtensible(exported), true)
+  Object.setPrototypeOf(exported, proto)
+  Object.preventExtensions(exported)
+  assert.strictEqual(Object.isExtensible(exported), false)
 }
 
 describe('Test Optimization initialization', () => {
@@ -263,6 +277,14 @@ describe('Test Optimization initialization', () => {
         assert.strictEqual(tracer._customProp, 'x')
         delete tracer._customProp
         assert.strictEqual(tracer._customProp, undefined)
+        Object.defineProperty(tracer, 'marker', { value: 1 })
+        assert.deepStrictEqual(Object.getOwnPropertyDescriptor(tracer, 'marker'), {
+          value: 1,
+          writable: false,
+          enumerable: false,
+          configurable: false,
+        })
+        assert.ok(Object.keys(tracer).includes('dogstatsd'))
         assert.strictEqual(Object.getPrototypeOf(tracer), require(${JSON.stringify(noopProxyPath)}).prototype)
         assert.strictEqual(require.cache[${JSON.stringify(fullProxyPath)}], undefined)
         assert.notStrictEqual(require.cache[${JSON.stringify(noopProxyPath)}], undefined)
