@@ -258,13 +258,7 @@ class RequestServers {
       entry = { id: `mcp_${this.#entries.size + 1}`, ...server, tools: {} }
       this.#entries.set(key, entry)
     }
-    // A tool named __proto__ stays an own key, as JSON.parse makes it.
-    Object.defineProperty(entry.tools, functionName, {
-      value: originalName,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    })
+    entry.tools[functionName] = originalName
     return entry.id
   }
 

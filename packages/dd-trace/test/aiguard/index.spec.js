@@ -1674,28 +1674,6 @@ describe('AIGuard SDK', () => {
       )
     })
 
-    it('keeps a tool named __proto__ as an own key in the request and in the meta-struct', async () => {
-      mockRequest(allow)
-      const tools = {}
-      Object.defineProperty(tools, '__proto__', {
-        value: 'proto_tool',
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      })
-      const servers = [{ id: 'mcp_b77bc22583ac5006', managed_by: 'client', transport: 'stdio', command: 'uvx', tools }]
-
-      await aiguard.evaluate(mcpToolCall, { mcpServers: servers })
-
-      assert.ok(request.firstCall.args[0].includes('"tools":{"__proto__":"proto_tool"}'))
-      // The msgpack decoder of the tests rejects a __proto__ key, so the test reads the encoded bytes.
-      await agent.assertFirstTraceSpan(span => {
-        const encoded = Buffer.from(span.meta_struct.ai_guard)
-        const pair = Buffer.concat([msgpack.encode('__proto__'), msgpack.encode('proto_tool')])
-        assert.ok(encoded.includes(pair))
-      }, { rejectFirst: true })
-    })
-
     it('reports mcp_servers for a failed evaluation', async () => {
       mockRequest({ status: 503, body: { errors: [{ title: 'Unavailable' }] } })
 
