@@ -111,20 +111,23 @@ class AwsLambdaPlugin extends TracingPlugin {
     if (context.parent && (context.parentSource === 'event' || context.parentSource === 'xray')) {
       meta['_dd.parent_source'] = context.parentSource
     }
-    const span = this.startSpan('aws.lambda', {
+    const injectLogs = context.config?.injectLogContext ?? context.config?.logInjection ??
+      this.config.injectLogContext ?? this.config.logInjection
+    context.lambdaLogContext = injectLogs ? { active: true } : undefined
+    // Reactivating a span restores its creation store, so include the shared marker before creating it.
+    const span = legacyStorage.run({
+      ...legacyStorage.getStore(),
+      lambdaLogContext: context.lambdaLogContext,
+    }, () => this.startSpan('aws.lambda', {
       childOf: context.inferredSpan?.span || context.parent || null,
       meta,
       kind: 'server',
       resource: functionName,
       service: resolveServiceName(functionName, this.config, context.config),
       type: 'serverless',
-    }, context)
+    }, context))
 
     context.lambdaSpan = span
-    const injectLogs = context.config?.injectLogContext ?? context.config?.logInjection ??
-      this.config.injectLogContext ?? this.config.logInjection
-    context.lambdaLogContext = injectLogs ? { active: true } : undefined
-    context.currentStore.lambdaLogContext = context.lambdaLogContext
     if (injectLogs) {
       try {
         patchConsole(console, getConsoleTraceContext)

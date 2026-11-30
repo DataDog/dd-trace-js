@@ -324,6 +324,79 @@ describe('Lambda invocation metadata', () => {
     })
   }
 
+  for (const method of ['bind', 'activate', 'bind child']) {
+    for (const injectLogContext of [false, true]) {
+      it(`preserves console correlation through scope ${method} with injection=${injectLogContext}`, async () => {
+        const sink = sinon.stub(console, 'log')
+        // Install the process-wide patch so the disabled cases also exercise its context check.
+        await invoke({}, { injectLogContext: true })
+        traces.length = 0
+        let resume, selectedSpan, started
+        const ready = new Promise(resolve => { started = resolve })
+        const wrapped = facade.wrap(() => new Promise(resolve => {
+          selectedSpan = method === 'bind child' ? tracer.startSpan('child') : tracer.scope().active()
+          const callback = () => {
+            assert.strictEqual(tracer.scope().active(), selectedSpan)
+            console.log('resumed')
+            if (method === 'bind child') selectedSpan.finish()
+            resolve('ok')
+          }
+          resume = method === 'activate'
+            ? () => tracer.scope().activate(selectedSpan, callback)
+            : method === 'bind child'
+              ? tracer.scope().activate(selectedSpan, () => tracer.scope().bind(callback))
+              : tracer.scope().bind(callback)
+          started()
+        }), { injectLogContext })
+        const pending = wrapped({}, { ...defaultContext })
+        const delivery = ready.then(() => {
+          assert.strictEqual(tracer.scope().active(), null)
+          resume()
+          const context = selectedSpan.context()
+          assert.deepStrictEqual(sink.lastCall.args, [injectLogContext
+            ? `[dd.trace_id=${context.toTraceId()} dd.span_id=${context.toSpanId()}] resumed`
+            : 'resumed'])
+          assert.strictEqual(tracer.scope().active(), null)
+        })
+        const [result] = await Promise.all([pending, delivery])
+        assert.strictEqual(result, 'ok')
+        assertExactlyOneLambdaSpan(traces)
+        assert.strictEqual(clock.countTimers(), 0)
+        resume()
+        assert.deepStrictEqual(sink.lastCall.args, ['resumed'])
+        assert.strictEqual(tracer.scope().active(), null)
+      })
+    }
+  }
+
+  it('keeps a completed bound callback out of the next invocation after a handler failure', async () => {
+    const sink = sinon.stub(console, 'log')
+    const failure = Error('customer failure')
+    let late
+    const failed = facade.wrap(() => {
+      late = tracer.scope().bind(() => { console.log('late') })
+      throw failure
+    }, { injectLogContext: true })
+    await assert.rejects(failed({}, { ...defaultContext }), error => error === failure)
+    assertExactlyOneLambdaSpan(traces)
+    traces.length = 0
+    const next = facade.wrap(() => {
+      const span = tracer.scope().active()
+      late()
+      assert.deepStrictEqual(sink.lastCall.args, ['late'])
+      assert.strictEqual(tracer.scope().active(), span)
+      console.log('next')
+      const context = span.context()
+      assert.deepStrictEqual(sink.lastCall.args, [
+        `[dd.trace_id=${context.toTraceId()} dd.span_id=${context.toSpanId()}] next`,
+      ])
+      return 'ok'
+    }, { injectLogContext: true })
+    assert.strictEqual(await next({}, { ...defaultContext, awsRequestId: 'next-request' }), 'ok')
+    assertExactlyOneLambdaSpan(traces)
+    assert.strictEqual(clock.countTimers(), 0)
+  })
+
   it('keeps disabled and completed invocations out of an already-installed console patch', async () => {
     const sink = sinon.stub(console, 'log')
     const enabled = facade.wrap(() => { console.log('enabled'); return 'ok' }, { injectLogContext: true })
