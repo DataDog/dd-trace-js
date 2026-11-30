@@ -10,6 +10,8 @@ import pLimit from 'p-limit'
 import { listJunitArtifacts, readJunitArtifact } from './junit-artifacts.mjs'
 import { getFailedJobIds } from './workflow-jobs.mjs'
 
+/** @typedef {Map<number, ReturnType<Octokit['rest']['actions']['getJobForWorkflowRun']>>} JobRequests */
+
 const {
   BRANCH,
   CI,
@@ -103,42 +105,59 @@ async function checkWorkflowRuns (id, page = 1) {
 
 async function checkWorkflowJobs (run) {
   const jobIds = await limit(() => getFailedJobIds(octokit, run))
+  /** @type {JobRequests} */
+  const jobRequests = new Map()
   // GraphQL cannot filter by attempt. Successful runs can still contain allowed failures.
   const jobs = await Promise.all(jobIds.map(async jobId => {
-    const { data: job } = await getWorkflowJob(jobId)
+    const { data: job } = await getWorkflowJob(jobId, jobRequests)
     if (!Number.isSafeInteger(job?.run_attempt)) {
       throw new TypeError(`Missing attempt for workflow job ${jobId}.`)
     }
-    return job.run_attempt < run.run_attempt ? { ...job, id: jobId } : undefined
+    return { jobId, job }
   }))
-  const earlierJobs = jobs.filter(Boolean)
-  if (earlierJobs.length === 0) return
+  const earlierJobs = new Map()
+  for (const { jobId, job } of jobs) {
+    if (job.run_attempt >= run.run_attempt) {
+      continue
+    }
+    earlierJobs.set(jobId, job)
+    const workflow = job.workflow_name ?? run.name
+    // Merge matrix runs of same job together.
+    const name = MERGE === 'true' ? job.name.split(' ', 1)[0] : job.name
+    if (!flaky.has(workflow)) {
+      flaky.set(workflow, new Map())
+    }
+    const failuresByName = flaky.get(workflow)
+    if (!failuresByName.has(name)) {
+      failuresByName.set(name, [])
+    }
+    failuresByName.get(name).push(job.html_url)
+  }
+  if (earlierJobs.size === 0) {
+    return
+  }
 
-  let artifacts
+  let reportsByName
   try {
-    artifacts = await limit(() => listJunitArtifacts(octokit, run.id, run.run_attempt))
+    reportsByName = await limit(() => listJunitArtifacts(octokit, run.id, run.run_attempt))
   } catch (error) {
     console.warn('Could not list JUnit artifacts for workflow run %d (%s).', run.id, error.status ?? error.name)
+    return
   }
 
   /** @type {Map<number, ReturnType<typeof readJunitArtifact>>} */
   const reads = new Map()
   const comparisons = []
-  for (const job of earlierJobs) {
-    const workflow = job.workflow_name ?? run.name
-    // Merge matrix runs of same job together.
-    const name = MERGE === 'true' ? job.name.split(' ', 1)[0] : job.name
-    if (!flaky.has(workflow)) flaky.set(workflow, new Map())
-    const failuresByName = flaky.get(workflow)
-    if (!failuresByName.has(name)) failuresByName.set(name, [])
-    failuresByName.get(name).push(job.html_url)
-
-    const reports = artifacts?.byJob.get(job.id)
-    if (!reports) continue
+  for (const reports of reportsByName.values()) {
     for (const failed of reports.values()) {
-      const retry = artifacts.latestByName.get(failed.name)
-      if (failed.attempt === job.run_attempt && retry?.attempt > failed.attempt) {
-        comparisons.push(recordRecoveredTests(failed, retry, job, reads))
+      const job = earlierJobs.get(failed.jobId)
+      if (!job || failed.attempt !== job.run_attempt) {
+        continue
+      }
+      for (const retry of reports.values()) {
+        if (retry.attempt > failed.attempt) {
+          comparisons.push(recordRecoveredTests(failed, retry, job, jobRequests, reads))
+        }
       }
     }
   }
@@ -147,22 +166,29 @@ async function checkWorkflowJobs (run) {
 
 /**
  * @param {number} id
+ * @param {JobRequests} requests
  */
-function getWorkflowJob (id) {
-  return limit(() => octokit.rest.actions.getJobForWorkflowRun({
-    owner: 'DataDog', repo: 'dd-trace-js', job_id: id,
-  }))
+function getWorkflowJob (id, requests) {
+  let request = requests.get(id)
+  if (request === undefined) {
+    request = limit(() => octokit.rest.actions.getJobForWorkflowRun({
+      owner: 'DataDog', repo: 'dd-trace-js', job_id: id,
+    }))
+    requests.set(id, request)
+  }
+  return request
 }
 
 /**
  * @param {import('./junit-artifacts.mjs').JunitArtifact} failed
  * @param {import('./junit-artifacts.mjs').JunitArtifact} retry
  * @param {{ name: string, html_url: string, run_id: number }} job
+ * @param {JobRequests} jobRequests
  * @param {Map<number, ReturnType<typeof readJunitArtifact>>} reads
  */
-async function recordRecoveredTests (failed, retry, job, reads) {
+async function recordRecoveredTests (failed, retry, job, jobRequests, reads) {
   try {
-    const { data: rerun } = await getWorkflowJob(retry.jobId)
+    const { data: rerun } = await getWorkflowJob(retry.jobId, jobRequests)
     if (rerun.run_id !== job.run_id || rerun.name !== job.name || rerun.run_attempt !== retry.attempt ||
         rerun.conclusion !== 'success') {
       return
@@ -217,7 +243,6 @@ const pipelineBadge = pipelineSuccessRate >= 85 ? '🟢' : pipelineSuccessRate >
 let markdown = ''
 let slack = ''
 
-const attributedUrls = new Set()
 for (const [owners, tests] of [...testsByOwner].sort(([left], [right]) => left.localeCompare(right))) {
   const recurring = [...tests.values()].filter(({ urls }) => urls.size >= OCCURRENCES)
   if (recurring.length === 0) continue
@@ -225,7 +250,6 @@ for (const [owners, tests] of [...testsByOwner].sort(([left], [right]) => left.l
   markdown += `* ${owners}\n`
   slack += String.raw`  ●   ${owners} (${recurring.length} ${recurring.length === 1 ? 'test' : 'tests'})\n`
   for (const { result, urls } of recurring) {
-    for (const url of urls) attributedUrls.add(url)
     const label = markdownText([result.file, result.suite, result.name].filter(Boolean).join(' › '))
     const links = [...urls].sort().map((url, index) => `[${index + 1}](${url})`)
     markdown += `    * ${label} (${links.join(', ')})\n`
@@ -245,8 +269,9 @@ for (const [workflow, jobs] of [...flaky].sort()) {
   /** @type {Array<[string, string[]]>} */
   const entries = []
   for (const [name, urls] of jobs) {
-    const remaining = urls.filter(url => !attributedUrls.has(url))
-    if (remaining.length >= OCCURRENCES) entries.push([name, remaining])
+    if (urls.length >= OCCURRENCES) {
+      entries.push([name, urls])
+    }
   }
   if (entries.length === 0) continue
 
