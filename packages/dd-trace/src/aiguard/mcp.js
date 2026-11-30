@@ -26,6 +26,10 @@ const ENCODED_NON_ASCII = /%[89a-f][0-9a-f]/i
 // The scheme and the authority of a URL string, as a parser that follows RFC 3986 reads them. Such a
 // parser does not stop the authority at a backslash. The WHATWG parser does.
 const RAW_AUTHORITY = /^[a-z][a-z0-9+.-]*:([/\\]*)([^/?#]*)/i
+// The ASCII tab and newline characters, which the WHATWG parser removes from a URL.
+const TAB_AND_NEWLINES = ['\t', '\n', '\r']
+// The characters that start the query and the fragment, and so end the path of a URL.
+const PATH_ENDS = ['?', '#']
 const TRANSPORTS = new Set(['streamable_http', 'sse', 'stdio', 'in_process'])
 
 // Package runners run the package of their first argument that is not a flag.
@@ -56,7 +60,7 @@ const PYTHON_MODULE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/
  *
  * @param {unknown} url
  */
-function serverUrl (url) {
+function canonicalizeServerUrl (url) {
   let href
   // The path as written, for a string with a scheme that is not special.
   let writtenPath
@@ -66,9 +70,9 @@ function serverUrl (url) {
     const authority = RAW_AUTHORITY.exec(href)
     // A client that follows RFC 3986 can read another host from this authority than WHATWG does.
     if (authority && (authority[1].includes('\\') || authority[2].includes('\\'))) return
-    if (authority) writtenPath = pathAfter(href, authority[0].length)
+    if (authority) writtenPath = getWrittenPath(href, authority[0].length)
   } else {
-    href = urlString(url)
+    href = toUrlString(url)
   }
   if (href === undefined || href === '') return
 
@@ -110,7 +114,7 @@ function preprocessUrl (url) {
   while (start < end && url.charCodeAt(start) <= 0x20) start++
   while (end > start && url.charCodeAt(end - 1) <= 0x20) end--
   let text = start === 0 && end === url.length ? url : url.slice(start, end)
-  for (const character of ['\t', '\n', '\r']) {
+  for (const character of TAB_AND_NEWLINES) {
     if (text.includes(character)) text = text.replaceAll(character, '')
   }
   return text
@@ -122,9 +126,9 @@ function preprocessUrl (url) {
  * @param {string} href
  * @param {number} start
  */
-function pathAfter (href, start) {
+function getWrittenPath (href, start) {
   let end = href.length
-  for (const separator of ['?', '#']) {
+  for (const separator of PATH_ENDS) {
     const index = href.indexOf(separator, start)
     if (index !== -1 && index < end) end = index
   }
@@ -139,8 +143,9 @@ function pathAfter (href, start) {
  *
  * @param {string} command
  */
-function programName (command) {
-  let program = command.slice(Math.max(command.lastIndexOf('/'), command.lastIndexOf('\\')) + 1).toLowerCase()
+function getProgramName (command) {
+  const start = Math.max(command.lastIndexOf('/'), command.lastIndexOf('\\')) + 1
+  let program = command.slice(start).toLowerCase()
   if (program.endsWith('.exe')) program = program.slice(0, -4)
   if (program.endsWith('.cmd')) program = program.slice(0, -4)
   return program
@@ -150,11 +155,11 @@ function programName (command) {
  * Returns the stdio arguments that are safe to send: the package that a package runner starts,
  * or the module that python -m starts. Other arguments can contain paths, tokens or secrets.
  *
- * @param {string} program The program name, see programName.
+ * @param {string} program The program name, see getProgramName.
  * @param {unknown} args
  * @returns {string[]}
  */
-function safeStdioArgs (program, args) {
+function pickSafeStdioArgs (program, args) {
   if (!Array.isArray(args)) return []
 
   if (PACKAGE_RUNNERS.has(program)) {
@@ -177,9 +182,8 @@ function safeStdioArgs (program, args) {
  * Returns the URL of a remote transport as a string. The SDK keeps it as a URL object.
  *
  * @param {unknown} url
- * @returns {string|undefined}
  */
-function urlString (url) {
+function toUrlString (url) {
   if (typeof url === 'string') return url
   const href = /** @type {{ href?: unknown }|undefined} */ (url)?.href
   return typeof href === 'string' ? href : undefined
@@ -205,16 +209,18 @@ function createClientServer (info, name) {
   if (info?.type === 'stdio') {
     const stdioCommand = info.command
     if (typeof stdioCommand === 'string' && stdioCommand !== '') {
-      command = programName(stdioCommand) || undefined
-      if (command) args = safeStdioArgs(command, info.args)
+      command = getProgramName(stdioCommand) || undefined
+      if (command) args = pickSafeStdioArgs(command, info.args)
     }
   } else if (type !== 'in_process') {
-    url = serverUrl(info?.url)
+    url = canonicalizeServerUrl(info?.url)
   }
 
   if (!url && !command && !name) return
 
-  const transport = type && TRANSPORTS.has(type) ? /** @type {ClientServer['transport']} */ (type) : 'unknown'
+  const transport = type && TRANSPORTS.has(type)
+    ? /** @type {ClientServer['transport']} */ (type)
+    : 'unknown'
   /** @type {ClientServer} */
   const server = { managed_by: 'client', transport }
   if (name) server.name = name
@@ -232,8 +238,15 @@ function createClientServer (info, name) {
  *
  * @param {ClientServer} server
  */
-function serverKey (server) {
-  return JSON.stringify([server.managed_by, server.transport, server.name, server.url, server.command, server.args])
+function getServerKey (server) {
+  return JSON.stringify([
+    server.managed_by,
+    server.transport,
+    server.name,
+    server.url,
+    server.command,
+    server.args,
+  ])
 }
 
 /**
@@ -252,7 +265,7 @@ class RequestServers {
    * @param {string} originalName The original MCP tool name.
    */
   reference (server, functionName, originalName) {
-    const key = serverKey(server)
+    const key = getServerKey(server)
     let entry = this.#entries.get(key)
     if (!entry) {
       entry = { id: `mcp_${this.#entries.size + 1}`, ...server, tools: {} }
