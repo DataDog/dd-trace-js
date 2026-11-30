@@ -17,7 +17,6 @@ const {
   useSandbox,
   getCiVisAgentlessConfig,
   getCiVisEvpProxyConfig,
-  withReceiver,
 } = require('../helpers')
 const {
   TEST_SUITE,
@@ -111,9 +110,7 @@ function getUniqueOutputDir (cwd, prefix) {
  * }} [options]
  */
 function createScenarioIt (baseIt, { concurrency = DEFAULT_CONCURRENCY, setup } = {}) {
-  const register = concurrency === 1
-    ? (name, fn) => baseIt(name, withReceiver(fn))
-    : createParallelIt(baseIt, { concurrency, withReceiver: true })
+  const register = createParallelIt(baseIt, { concurrency, withReceiver: true })
 
   const scenarioIt = (name, fn) => register(name, async (currentReceiver, run) => {
     if (setup) {

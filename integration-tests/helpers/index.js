@@ -1384,6 +1384,63 @@ function deepFreeze (value) {
   return value
 }
 
+const mochaFilterByRootSuite = new WeakMap()
+let isMochaFilterTracked = false
+
+function trackMochaFilter () {
+  if (isMochaFilterTracked) return
+  isMochaFilterTracked = true
+
+  let Mocha
+  try {
+    Mocha = require('mocha')
+  } catch {
+    return
+  }
+
+  const Runner = Mocha?.Runner
+  if (typeof Runner?.prototype?.grep !== 'function') return
+
+  const originalGrep = Runner.prototype.grep
+  Runner.prototype.grep = function (re, invert) {
+    if (this.suite) {
+      mochaFilterByRootSuite.set(this.suite, {
+        grep: re,
+        invert: Boolean(invert),
+      })
+    }
+    return originalGrep.apply(this, arguments)
+  }
+}
+
+/**
+ * @param {import('mocha').Suite | undefined} suite
+ */
+function getRootSuite (suite) {
+  let root = suite
+  while (root?.parent) {
+    root = root.parent
+  }
+  return root
+}
+
+/**
+ * @param {import('mocha').Test} test
+ * @param {import('mocha').Suite | undefined} rootSuite
+ */
+function isTestSelectedByMocha (test, rootSuite) {
+  if (typeof test.isPending === 'function' ? test.isPending() : test.pending) {
+    return false
+  }
+  const filter = mochaFilterByRootSuite.get(rootSuite)
+  if (!filter?.grep || typeof test.fullTitle !== 'function') return true
+  if (filter.grep.global || filter.grep.sticky) {
+    filter.grep.lastIndex = 0
+  }
+  const matched = filter.grep.test(test.fullTitle())
+  return filter.invert ? !matched : matched
+}
+
 /**
  * Wraps Mocha's `it` so that all tests in the same suite start concurrently
  * when the first body executes (i.e. after `before()` hooks). Each subsequent
@@ -1416,6 +1473,8 @@ function createParallelIt (
   mochaIt,
   { concurrency = 2, withReceiver: useReceiver = false, shard } = {}
 ) {
+  trackMochaFilter()
+
   // Keyed by Mocha Suite object; populated lazily on first run within each suite.
   const suiteStates = new Map()
   const shardStatesBySuite = new Map()
@@ -1424,28 +1483,91 @@ function createParallelIt (
 
   function getState (suite) {
     if (!suiteStates.has(suite)) {
-      suiteStates.set(suite, { launched: false, active: 0, waiting: [] })
+      suiteStates.set(suite, {
+        launched: false,
+        active: 0,
+        waiting: [],
+        afterEachRegistered: false,
+      })
     }
     return suiteStates.get(suite)
   }
 
   function startNow (entry, state, resolve, reject) {
+    const runToken = {}
+    entry.runToken = runToken
     entry.done = false
     entry.rejected = false
     state.active++
-    Promise.resolve(entry.fn()).then(
-      (val) => { entry.done = true; state.active--; flush(state); resolve(val) },
-      (err) => {
+
+    const controller = new AbortController()
+    let settled = false
+    let timeoutId
+    let cleanupFn
+
+    const finish = (isError, value) => {
+      if (settled) return
+      settled = true
+      if (timeoutId) {
+        clearTimeout(timeoutId)
+        timeoutId = undefined
+      }
+      if (entry.runToken === runToken) {
+        entry.abort = null
         entry.done = true
-        entry.rejected = true
-        state.active--
-        reject(err)
+        if (isError) entry.rejected = true
+      }
+      state.active--
+      if (isError) {
+        reject(value)
         // Give Mocha a chance to enqueue a retry before another scenario
         // consumes the freed slot. A terminal failure resumes the queue on
         // the next turn without delaying successful scenarios.
         setImmediate(() => flush(state))
+      } else {
+        flush(state)
+        resolve(value)
       }
-    )
+    }
+
+    const abortRun = (reason) => {
+      if (entry.runToken === runToken && entry.abortPromise) {
+        return entry.abortPromise
+      }
+      if (settled) return Promise.resolve()
+      const timeoutError = reason || new Error(`Timeout of ${entry.timeoutMs}ms exceeded.`)
+      if (!controller.signal.aborted) {
+        controller.abort(timeoutError)
+      }
+      const abortPromise = (cleanupFn
+        ? Promise.resolve().then(() => cleanupFn()).catch(() => {})
+        : Promise.resolve()
+      ).then(() => finish(true, timeoutError))
+        .finally(() => {
+          if (entry.runToken === runToken && entry.abortPromise === abortPromise) {
+            entry.abortPromise = null
+          }
+        })
+      if (entry.runToken === runToken) {
+        entry.abortPromise = abortPromise
+      }
+      return abortPromise
+    }
+    entry.abort = abortRun
+    entry.abortPromise = null
+
+    if (entry.timeoutMs > 0) {
+      timeoutId = setTimeout(() => {
+        abortRun(new Error(`Timeout of ${entry.timeoutMs}ms exceeded.`))
+      }, entry.timeoutMs)
+    }
+
+    Promise.resolve()
+      .then(() => entry.fn(controller.signal, (fn) => { cleanupFn = fn }))
+      .then(
+        (val) => finish(false, val),
+        (err) => finish(true, err)
+      )
   }
 
   function flush (state) {
@@ -1470,25 +1592,74 @@ function createParallelIt (
     entry.promise.catch(() => {})
   }
 
+  function ensureCleanup (entry) {
+    if (entry.abortPromise) return entry.abortPromise
+    if (!entry.done && entry.abort) return entry.abort()
+    return null
+  }
+
   return function it (name, fn, opts = {}) {
     const wrappedFn = useReceiver ? withReceiver(fn) : fn
-    const entry = { name, fn: wrappedFn, promise: null, done: false, observed: false, rejected: false }
+    const entry = {
+      name,
+      fn: wrappedFn,
+      promise: null,
+      done: false,
+      observed: false,
+      rejected: false,
+      retryCount: 0,
+      timeoutMs: 0,
+      abort: null,
+      abortPromise: null,
+      runToken: null,
+    }
 
     const test = mochaIt(name, function () {
       if (opts.retries !== undefined) {
         this.retries(opts.retries)
       }
-      const suite = this.test.parent
+      const currentTest = this.test
+      entriesByTest.set(currentTest, entry)
+      const suite = currentTest.parent
       const state = getState(suite)
+      const currentRetry = typeof currentTest.currentRetry === 'function'
+        ? currentTest.currentRetry()
+        : 0
+      const currentTimeoutMs = typeof currentTest.timeout === 'function'
+        ? currentTest.timeout()
+        : 0
+
       if (!state.launched) {
         state.launched = true
-        for (const test of suite.tests) {
-          const registeredEntry = entriesByTest.get(test)
-          if (registeredEntry) schedule(registeredEntry, state)
+        const rootSuite = getRootSuite(suite)
+        for (const suiteTest of suite.tests) {
+          const registeredEntry = entriesByTest.get(suiteTest)
+          if (!registeredEntry) continue
+          if (suiteTest !== currentTest && !isTestSelectedByMocha(suiteTest, rootSuite)) {
+            continue
+          }
+          registeredEntry.timeoutMs = typeof suiteTest.timeout === 'function'
+            ? suiteTest.timeout()
+            : 0
+          schedule(registeredEntry, state)
         }
-      } else if (entry.observed && entry.done && entry.rejected) {
-        // Mocha is retrying a failed test — restart only this scenario
-        schedule(entry, state, true)
+      } else if (entry.observed && (currentRetry > entry.retryCount || (entry.done && entry.rejected))) {
+        // Mocha is retrying a failed or timed-out test — restart only this scenario
+        entry.retryCount = currentRetry
+        entry.timeoutMs = currentTimeoutMs
+        const pendingCleanup = ensureCleanup(entry)
+        if (pendingCleanup) {
+          entry.promise = pendingCleanup.then(() => {
+            schedule(entry, state, true)
+            return entry.promise
+          })
+          entry.promise.catch(() => {})
+        } else {
+          schedule(entry, state, true)
+        }
+      } else if (!entry.promise) {
+        entry.timeoutMs = currentTimeoutMs
+        schedule(entry, state)
       }
       entry.observed = true
       // If done && !rejected: already passed, return resolved promise
@@ -1511,6 +1682,22 @@ function createParallelIt (
       return test
     }
 
+    const state = getState(suite)
+    if (!state.afterEachRegistered && typeof suite?.afterEach === 'function') {
+      state.afterEachRegistered = true
+      suite.afterEach('cleanup timed-out parallel scenario', async function () {
+        const testEntry = entriesByTest.get(this.currentTest)
+        if (!testEntry) return
+        const pendingCleanup = ensureCleanup(testEntry)
+        if (!pendingCleanup) return
+        const currentTimeout = this.timeout()
+        if (currentTimeout > 0) {
+          this.timeout(Math.max(currentTimeout, defaultStopProcTimeoutMs * 2 + 1_000))
+        }
+        await pendingCleanup
+      })
+    }
+
     entriesByTest.set(test, entry)
     return test
   }
@@ -1529,12 +1716,25 @@ function createParallelIt (
  * @returns {() => Promise<void>}
  */
 function withReceiver (fn) {
-  return async () => {
-    const receiver = await new FakeCiVisIntake().start()
+  return async function (...args) {
+    const signal = args[0] instanceof AbortSignal ? args[0] : undefined
+    const registerCleanup = typeof args[1] === 'function' ? args[1] : undefined
+    const receiver = new FakeCiVisIntake()
+    let receiverStarted = false
+    let startPromise
+    const activeProcs = new Set()
     let lastProc
+    let cleanupPromise
+
     const run = (cmd, opts) => {
-      lastProc = execInProcessGroup(cmd, opts)
-      return lastProc
+      if (signal?.aborted) {
+        throw signal.reason || new Error('Test scenario timed out')
+      }
+      const proc = execInProcessGroup(cmd, opts)
+      lastProc = proc
+      activeProcs.add(proc)
+      proc.once('close', () => { activeProcs.delete(proc) })
+      return proc
     }
 
     async function stopLastProcess () {
@@ -1542,14 +1742,66 @@ function withReceiver (fn) {
     }
     run.stop = stopLastProcess
 
-    try {
-      await fn(receiver, run)
-    } finally {
-      try {
-        await stopLastProcess()
-      } finally {
-        await receiver.stop()
+    function cleanup () {
+      if (!cleanupPromise) {
+        cleanupPromise = (async () => {
+          const procs = Array.from(activeProcs)
+          activeProcs.clear()
+          if (lastProc && !procs.includes(lastProc)) {
+            procs.push(lastProc)
+          }
+          try {
+            await Promise.allSettled(procs.map(proc => stopProc(proc)))
+          } finally {
+            await startPromise?.catch(() => {})
+            if (receiverStarted) {
+              await receiver.stop()
+            }
+          }
+        })()
       }
+      return cleanupPromise
+    }
+
+    registerCleanup?.(cleanup)
+
+    let onAbort
+    let abortPromise
+    if (signal) {
+      abortPromise = new Promise((_resolve, reject) => {
+        onAbort = () => {
+          reject(signal.reason || new Error('Test scenario timed out'))
+        }
+        if (signal.aborted) {
+          onAbort()
+        } else {
+          signal.addEventListener('abort', onAbort, { once: true })
+        }
+      })
+      abortPromise.catch(() => {})
+    }
+
+    try {
+      startPromise = receiver.start().then(() => {
+        receiverStarted = true
+      })
+      await startPromise
+      if (signal?.aborted) {
+        throw signal.reason || new Error('Test scenario timed out')
+      }
+      if (abortPromise) {
+        const bodyPromise = Promise.resolve().then(() => fn(receiver, run))
+        // Suppress late rejection if the body fails after timeout has already settled the race.
+        bodyPromise.catch(() => {})
+        await Promise.race([bodyPromise, abortPromise])
+      } else {
+        await fn(receiver, run)
+      }
+    } finally {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort)
+      }
+      await cleanup()
     }
   }
 }
