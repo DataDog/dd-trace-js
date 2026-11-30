@@ -19,6 +19,7 @@ const {
 } = require('../../../plugins/util/test')
 const getConfig = require('../../../config')
 const { getEnvironmentVariable } = require('../../../config/helper')
+const { CoverageFileEncoder } = require('./coverage-files')
 const Writer = require('./writer')
 
 function getInterprocessTraceCode () {
@@ -86,29 +87,13 @@ function getInterprocessTelemetryCode () {
 }
 
 /**
- * Replaces each line bitmap with its base64 text, which crosses to the main process as one JSON
- * string, where a Buffer would be an array of numbers.
- *
- * @param {Array<string | { filename: string, bitmap?: Uint8Array | string }>} files
- */
-function encodeBitmaps (files) {
-  for (let i = 0; i < files.length; i++) {
-    const bitmap = files[i]?.bitmap
-    if (bitmap instanceof Uint8Array) {
-      files[i] = {
-        filename: files[i].filename,
-        bitmap: Buffer.from(bitmap.buffer, bitmap.byteOffset, bitmap.byteLength).toString('base64'),
-      }
-    }
-  }
-}
-
-/**
  * Lightweight exporter whose writers only do simple JSON serialization
  * of trace, coverage and logs payloads, which they send to the test framework's main process.
  * Currently used by Jest, Cucumber and Mocha workers.
  */
 class TestWorkerCiVisibilityExporter {
+  #coverageFiles = new CoverageFileEncoder()
+
   constructor () {
     const interprocessTraceCode = getInterprocessTraceCode()
     const interprocessCoverageCode = getInterprocessCoverageCode()
@@ -131,7 +116,7 @@ class TestWorkerCiVisibilityExporter {
   }
 
   exportCoverage (formattedCoverage) {
-    encodeBitmaps(formattedCoverage.files)
+    this.#coverageFiles.encode(formattedCoverage.files)
     this._coverageWriter.append(formattedCoverage)
   }
 
@@ -146,6 +131,7 @@ class TestWorkerCiVisibilityExporter {
     if (!onDone) {
       this._writer.flush()
       this._coverageWriter.flush()
+      this.#coverageFiles.reset()
       this._logsWriter.flush()
       if (this._telemetryWriter) {
         this._telemetryWriter.flush()
@@ -163,6 +149,7 @@ class TestWorkerCiVisibilityExporter {
 
     this._writer.flush(onWriterFlushed)
     this._coverageWriter.flush(onWriterFlushed)
+    this.#coverageFiles.reset()
     this._logsWriter.flush(onWriterFlushed)
     this._telemetryWriter?.flush(onWriterFlushed)
   }

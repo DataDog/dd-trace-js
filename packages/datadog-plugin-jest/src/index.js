@@ -58,6 +58,7 @@ const {
   TELEMETRY_CODE_COVERAGE_NUM_FILES,
   TELEMETRY_TEST_SESSION,
 } = require('../../dd-trace/src/ci-visibility/telemetry')
+const { decodeCoverageFiles } = require('../../dd-trace/src/ci-visibility/exporters/test-worker/coverage-files')
 const log = require('../../dd-trace/src/log')
 
 const isJestWorker = !!getEnvironmentVariable('JEST_WORKER_ID')
@@ -373,7 +374,7 @@ class JestPlugin extends CiPlugin {
     })
 
     this.addSub('ci:jest:worker-report:coverage', data => {
-      const formattedCoverages = JSON.parse(data).map(coverage => {
+      const formattedCoverages = decodeCoverageFiles(JSON.parse(data)).map(coverage => {
         const formattedCoverage = { sessionId: id(coverage.sessionId), files: coverage.files }
         // Line coverage records have a test id, or none and a `shared` part instead of a suite id.
         if (coverage.suiteId) formattedCoverage.suiteId = id(coverage.suiteId)

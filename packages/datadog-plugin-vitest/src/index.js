@@ -52,6 +52,7 @@ const {
 } = require('../../dd-trace/src/plugins/util/test')
 const { COMPONENT } = require('../../dd-trace/src/constants')
 const id = require('../../dd-trace/src/id')
+const { decodeCoverageFiles } = require('../../dd-trace/src/ci-visibility/exporters/test-worker/coverage-files')
 const { getInlineSourceMap } = require('../../dd-trace/src/ci-visibility/line-coverage/inline-source-map')
 const { getEnvironmentVariable } = require('../../dd-trace/src/config/helper')
 const {
@@ -606,7 +607,7 @@ class VitestPlugin extends CiPlugin {
     })
 
     this.addSub('ci:vitest:worker-report:coverage', data => {
-      const formattedCoverages = JSON.parse(data).map(coverage => ({
+      const formattedCoverages = decodeCoverageFiles(JSON.parse(data)).map(coverage => ({
         sessionId: id(coverage.sessionId),
         suiteId: coverage.suiteId && id(coverage.suiteId),
         testId: coverage.testId && id(coverage.testId),

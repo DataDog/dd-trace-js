@@ -93,6 +93,82 @@ describe('CI Visibility Test Worker Exporter', () => {
       }])])
     })
 
+    it('sends an entry already in the payload as its number', () => {
+      const jestWorkerExporter = new TestWorkerCiVisibilityExporter()
+      jestWorkerExporter.exportCoverage({
+        sessionId: '1',
+        testId: '2',
+        files: [
+          { filename: 'a.js', bitmap: Buffer.from([0x80]) },
+          { filename: 'b.js', bitmap: Buffer.from([0x01]) },
+        ],
+      })
+      jestWorkerExporter.exportCoverage({
+        sessionId: '1',
+        testId: '3',
+        files: [
+          { filename: 'a.js', bitmap: Buffer.from([0x80]) },
+          { filename: 'b.js', bitmap: Buffer.from([0x02]) },
+          { filename: 'c.js', bitmap: Buffer.from([0x80]) },
+          { filename: 'd.js' },
+          'e.js',
+        ],
+      })
+      jestWorkerExporter.exportCoverage({
+        sessionId: '1',
+        shared: 'init',
+        files: [{ filename: 'b.js', bitmap: Buffer.from([0x01]) }, { filename: 'b.js', bitmap: 'Ag==' }],
+      })
+      jestWorkerExporter.flush()
+
+      sinon.assert.calledOnce(send)
+      sinon.assert.calledWith(send, [JEST_WORKER_COVERAGE_PAYLOAD_CODE, JSON.stringify([
+        {
+          sessionId: '1',
+          testId: '2',
+          files: [{ filename: 'a.js', bitmap: 'gA==' }, { filename: 'b.js', bitmap: 'AQ==' }],
+        },
+        {
+          sessionId: '1',
+          testId: '3',
+          files: [
+            0,
+            { filename: 'b.js', bitmap: 'Ag==' },
+            { filename: 'c.js', bitmap: 'gA==' },
+            { filename: 'd.js' },
+            'e.js',
+          ],
+        },
+        { sessionId: '1', shared: 'init', files: [1, 2] },
+      ])])
+    })
+
+    it('numbers the entries of each payload from zero', () => {
+      const jestWorkerExporter = new TestWorkerCiVisibilityExporter()
+      const exportCoverage = () => jestWorkerExporter.exportCoverage({
+        sessionId: '1',
+        testId: '2',
+        files: [{ filename: 'a.js', bitmap: Buffer.from([0x80]) }],
+      })
+      const payload = [JEST_WORKER_COVERAGE_PAYLOAD_CODE, JSON.stringify([{
+        sessionId: '1',
+        testId: '2',
+        files: [{ filename: 'a.js', bitmap: 'gA==' }],
+      }])]
+
+      exportCoverage()
+      jestWorkerExporter.flush()
+      exportCoverage()
+      jestWorkerExporter.flush(() => {})
+      exportCoverage()
+      jestWorkerExporter.flush()
+
+      sinon.assert.calledThrice(send)
+      for (const call of send.getCalls()) {
+        assert.deepStrictEqual(call.args[0], payload)
+      }
+    })
+
     it('signals completion after all queued payloads flush', () => {
       const callbacks = []
       send = sinon.stub().callsFake((payload, callback) => {
