@@ -96,10 +96,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
     // jest-circus is not included in older versions of jest
     JEST_VERSION !== 'latest' ? `jest-circus@${JEST_VERSION}` : '',
     ...getBabelDependencies(JEST_VERSION),
-    '@happy-dom/jest-environment',
     'bunyan',
-    'jest-image-snapshot',
-    'office-addin-mock',
     'pino',
     'winston',
   ].filter(Boolean), true)
