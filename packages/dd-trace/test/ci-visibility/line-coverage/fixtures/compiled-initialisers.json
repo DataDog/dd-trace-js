@@ -35,6 +35,9 @@
       "export function count () {",
       "  return callbacks.length",
       "}"
+    ],
+    "arrow.ts": [
+      "export const noop = () => {}"
     ]
   },
   "compilers": {
@@ -155,6 +158,34 @@
             "mappings": ";;;;+BAAA;;;eAAwBA;;;AAAT,SAASA,QAAQ",
             "sourcesContent": [
               "export default function noop() {}\n"
+            ]
+          }
+        },
+        "arrow.ts": {
+          "code": [
+            "\"use strict\";",
+            "Object.defineProperty(exports, \"__esModule\", {",
+            "    value: true",
+            "});",
+            "Object.defineProperty(exports, \"noop\", {",
+            "    enumerable: true,",
+            "    get: function() {",
+            "        return noop;",
+            "    }",
+            "});",
+            "const noop = ()=>{};"
+          ],
+          "map": {
+            "version": 3,
+            "sources": [
+              "arrow.ts"
+            ],
+            "names": [
+              "noop"
+            ],
+            "mappings": ";;;;+BAAaA;;;eAAAA;;;AAAN,MAAMA,OAAO,KAAO",
+            "sourcesContent": [
+              "export const noop = () => {}\n"
             ]
           }
         }
