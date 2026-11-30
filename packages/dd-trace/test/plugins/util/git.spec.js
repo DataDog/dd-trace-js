@@ -2388,6 +2388,7 @@ describe('git telemetry and repository gating', () => {
     const logError = sinon.spy()
     const logDebug = sinon.spy()
     const logWarn = sinon.spy()
+    const { telemetry: telemetryOverrides, ...moduleOverrides } = overrides
 
     const gitUtils = proxyquire('../../../src/plugins/util/git', {
       'node:child_process': { execFileSync: execStub },
@@ -2399,28 +2400,46 @@ describe('git telemetry and repository gating', () => {
         TELEMETRY_GIT_COMMAND,
         TELEMETRY_GIT_COMMAND_MS,
         TELEMETRY_GIT_COMMAND_ERRORS,
+        ...telemetryOverrides,
       },
-      ...overrides,
+      ...moduleOverrides,
     })
 
     return { gitUtils, execStub, incrementCountMetric, distributionMetric, logError, logDebug, logWarn }
   }
 
   it('does not count expected probe failures in getGitRemoteName and emits one command metric', () => {
-    const { gitUtils, execStub, incrementCountMetric, distributionMetric, logError } = createGitModule()
+    let monotonicTime = 100
+    const { gitUtils, execStub, incrementCountMetric, distributionMetric, logError } = createGitModule({
+      telemetry: { monotonicNow: () => monotonicTime },
+    })
+    const clock = sinon.useFakeTimers({ now: 1_000_000, toFake: ['Date'] })
     execStub.withArgs('git', ['symbolic-ref', '--quiet', 'HEAD'])
       .throws(Object.assign(new Error('detached HEAD'), { status: 1 }))
-    execStub.withArgs('git', ['remote']).returns('origin\n')
+    execStub.withArgs('git', ['remote']).callsFake(() => {
+      clock.tick(60_000)
+      monotonicTime += 12
+      return 'origin\n'
+    })
     execStub.withArgs('git', ['config', '--local', '--get', 'clone.defaultRemoteName'])
       .throws(Object.assign(new Error('unset'), { status: 1 }))
     execStub.withArgs('git', ['config', '--local', '--get-regexp', String.raw`^branch\..*\.remote$`])
       .throws(Object.assign(new Error('unset'), { status: 1 }))
 
-    assert.strictEqual(gitUtils.getGitRemoteName(), 'origin')
+    try {
+      assert.strictEqual(gitUtils.getGitRemoteName(), 'origin')
 
-    sinon.assert.notCalled(logError)
-    sinon.assert.calledOnceWithExactly(incrementCountMetric, TELEMETRY_GIT_COMMAND, { command: 'get_remote_name' })
-    sinon.assert.calledOnceWithMatch(distributionMetric, TELEMETRY_GIT_COMMAND_MS, { command: 'get_remote_name' })
+      sinon.assert.notCalled(logError)
+      sinon.assert.calledOnceWithExactly(incrementCountMetric, TELEMETRY_GIT_COMMAND, { command: 'get_remote_name' })
+      sinon.assert.calledOnceWithExactly(
+        distributionMetric,
+        TELEMETRY_GIT_COMMAND_MS,
+        { command: 'get_remote_name' },
+        12
+      )
+    } finally {
+      clock.restore()
+    }
   })
 
   it('records one get_remote_name error metric when git remote fails', () => {
@@ -2591,7 +2610,10 @@ describe('git telemetry and repository gating', () => {
 
   it('emits unshallow error metric only when targeted recovery fallback fails', () => {
     const selected = 'a'.repeat(40)
-    const { gitUtils, execStub, incrementCountMetric, distributionMetric } = createGitModule()
+    let monotonicTime = 100
+    const { gitUtils, execStub, incrementCountMetric, distributionMetric } = createGitModule({
+      telemetry: { monotonicNow: () => monotonicTime },
+    })
     const clock = sinon.useFakeTimers({ now: 1_000_000, toFake: ['Date'] })
     const setupTargeted = () => {
       execStub.withArgs('git', ['version']).returns('git version 2.39.0')
@@ -2607,10 +2629,12 @@ describe('git telemetry and repository gating', () => {
       execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
         .onFirstCall().callsFake(() => {
           clock.tick(1000)
+          monotonicTime += 1000
           throw Object.assign(new Error('outside window'), { status: 128 })
         })
         .onSecondCall().callsFake(() => {
           clock.tick(250)
+          monotonicTime += 250
           return ''
         })
 
@@ -2625,10 +2649,12 @@ describe('git telemetry and repository gating', () => {
       execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
         .onFirstCall().callsFake(() => {
           clock.tick(1000)
+          monotonicTime += 1000
           throw Object.assign(new Error('outside window'), { status: 128 })
         })
         .onSecondCall().callsFake(() => {
           clock.tick(500)
+          monotonicTime += 500
           throw Object.assign(new Error('depth=1 failed'), { code: 'ETIMEDOUT', status: 124 })
         })
 
@@ -2668,6 +2694,7 @@ describe('git telemetry and repository gating', () => {
       execStub.withArgs('git', sinon.match.array.startsWith(['fetch']))
         .callsFake(() => {
           clock.tick(5000)
+          monotonicTime += 5000
           throw Object.assign(new Error('budget exhausted'), { code: 'ETIMEDOUT', status: 124 })
         })
 
