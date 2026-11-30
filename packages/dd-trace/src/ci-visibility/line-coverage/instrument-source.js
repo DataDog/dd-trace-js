@@ -7,8 +7,17 @@
 // instruments code: a process that runs only code instrumented elsewhere, like a Vitest worker, never needs them.
 
 const { createHash } = require('node:crypto')
-const { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs')
-const { dirname, join, resolve, sep } = require('node:path')
+const {
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} = require('node:fs')
+const { basename, dirname, join, resolve, sep } = require('node:path')
 const { threadId } = require('node:worker_threads')
 
 const { COLLECTOR_LOOKUP } = require('./collector')
@@ -49,6 +58,8 @@ function configure ({ debug, nativeLibraryPath }) {
 let rootPrefix = ''
 /** @type {Map<string, boolean>} shouldInstrument's answer for each filename, for the current root */
 const shouldInstrumentByFilename = new Map()
+/** @type {Map<string, string | null>} the real path of each directory, null where realpathSync throws */
+const realDirectoryByDirectory = new Map()
 const stats = {
   files: 0,
   instrumentNs: 0n,
@@ -143,13 +154,42 @@ function isRepositoryPath (filename) {
  * @returns {string | undefined} the real path, when it is a file of the repository
  */
 function getRepositoryFile (filename) {
-  let real
-  try {
-    real = realpathSync(filename)
-  } catch {
-    real = resolve(filename)
-  }
+  const real = getRealPath(filename)
   return shouldInstrument(real) ? real : undefined
+}
+
+/**
+ * What `realpathSync` returns for `filename`, or the absolute path when that throws. `realpathSync` checks every
+ * directory of a path, one lstat each, for every source of every file. As Node does for the paths of modules, a
+ * directory's real path is found once per process, and each file costs one lstat.
+ *
+ * @param {string} filename
+ */
+function getRealPath (filename) {
+  const absolute = resolve(filename)
+  const directory = dirname(absolute)
+  let realDirectory = realDirectoryByDirectory.get(directory)
+  if (realDirectory === undefined) {
+    try {
+      realDirectory = realpathSync(directory)
+    } catch {
+      realDirectory = null
+    }
+    realDirectoryByDirectory.set(directory, realDirectory)
+  }
+  if (realDirectory !== null) {
+    try {
+      if (lstatSync(absolute, { throwIfNoEntry: false })?.isSymbolicLink() === false) {
+        const name = basename(absolute)
+        return realDirectory.endsWith(sep) ? realDirectory + name : realDirectory + sep + name
+      }
+    } catch {}
+  }
+  try {
+    return realpathSync(filename)
+  } catch {
+    return absolute
+  }
 }
 
 /** @returns {OxcParse | null} null when oxc-parser cannot be loaded */
