@@ -4,6 +4,7 @@ const { channel } = require('dc-polyfill')
 
 const { AUTO_KEEP, AUTO_REJECT } = require('../../../ext/priority')
 const log = require('./log')
+const { identityGeneration } = require('./microvm-lifecycle')
 const { usesOtlpTraceExporter } = require('./exporter')
 const spanFormat = require('./span_format')
 const SpanSampler = require('./span_sampler')
@@ -106,7 +107,8 @@ class SpanProcessor {
     const { started, finished } = trace
 
     if (trace.record === false) return
-    if (DD_TRACE_ENABLED === false) {
+    // Started before the MicroVM snapshot: every clone would export it with the same IDs.
+    if (DD_TRACE_ENABLED === false || trace.generation < identityGeneration()) {
       this._erase(trace, active)
       return
     }

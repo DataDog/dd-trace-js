@@ -7,6 +7,7 @@ const commonRequest = require('../common/request')
 const { logIntegrations, logAgentError } = require('../../startup-log')
 const runtimeMetrics = require('../../runtime_metrics')
 const log = require('../../log')
+const { isFrozenError } = require('../../microvm-lifecycle')
 const tracerVersion = require('../../../../../package.json').version
 const BaseWriter = require('../common/writer')
 const propagationHash = require('../../propagation-hash')
@@ -58,6 +59,11 @@ class AgentWriter extends BaseWriter {
 
     const { _headers, _lookup, _protocolVersion, _url } = this
     const onResponse = (err, res, status, headers) => {
+      if (isFrozenError(err)) {
+        done()
+        return
+      }
+
       if (status) {
         runtimeMetrics.increment(`${METRIC_PREFIX}.responses`, true)
         runtimeMetrics.increment(`${METRIC_PREFIX}.responses.by.status`, `status:${status}`, true)
@@ -158,6 +164,11 @@ function makeRequest (version, data, count, url, headers, lookup, flushOptions, 
   log.debug('Request to the agent: %j', options)
 
   const onResponse = (err, res, status, headers) => {
+    if (isFrozenError(err)) {
+      cb(err, res, status, headers)
+      return
+    }
+
     logIntegrations()
     if (status !== 404 && status !== 200 && err) {
       logAgentError({ status, message: err.message ?? inspect(err) })

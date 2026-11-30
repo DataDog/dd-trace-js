@@ -102,6 +102,14 @@ class BatchLogRecordProcessor {
   }
 
   /**
+   * Drops the queued records, e.g. recorded before a MicroVM snapshot, so no clone exports them.
+   */
+  resetPendingState () {
+    this.#logRecords = []
+    this.#clearTimer()
+  }
+
+  /**
    * Starts the batch timeout timer.
    * @private
    */

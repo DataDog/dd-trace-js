@@ -226,6 +226,13 @@ class PeriodicMetricReader {
   }
 
   /**
+   * Drops the measurements queued before a MicroVM snapshot, so no clone exports them.
+   */
+  resetPendingState () {
+    this.#measurements = []
+  }
+
+  /**
    * Shuts down the reader and stops periodic collection.
    * @param {(error: Error | null) => void} [done] Called after the final export and exporter shutdown complete
    */

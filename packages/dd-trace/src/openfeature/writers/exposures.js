@@ -1,5 +1,7 @@
 'use strict'
 
+const { channel } = require('dc-polyfill')
+
 const {
   EXPOSURES_ENDPOINT,
   EVP_PAYLOAD_SIZE_LIMIT,
@@ -14,6 +16,8 @@ const { joinEVPProxyPath } = require('../../evp_proxy/path')
 const log = require('../../log')
 const { snapshotFeatures } = require('./split-features')
 const BaseFFEWriter = require('./base')
+
+const identityRefreshChannel = channel('datadog:identity:refresh')
 
 // Disabled-state cap. Drops invalidate experiment results because the provider's
 // exposure dedupe cache keeps masking dropped events after recovery. The first
@@ -133,6 +137,14 @@ class ExposuresWriter extends BaseFFEWriter {
     }
 
     this.#context = context
+    identityRefreshChannel.subscribe(this.#onIdentityRefresh)
+  }
+
+  // The base writer clears its buffer. Exposures held while delivery is disabled or queued for
+  // delivery before a MicroVM snapshot would be sent once per clone too.
+  #onIdentityRefresh = () => {
+    this.#pendingEvents = []
+    this.#discardDelivery()
   }
 
   /**
@@ -242,6 +254,7 @@ class ExposuresWriter extends BaseFFEWriter {
   destroy () {
     if (this.#closed) return
     this.#closed = true
+    identityRefreshChannel.unsubscribe(this.#onIdentityRefresh)
     this.#shutdownDeadline = Date.now() + this._timeout
     this.#shutdownTimer = setTimeout(() => {
       this.#shutdownTimer = undefined

@@ -7,6 +7,7 @@ const pkg = require('../../../../../package.json')
 const BaseWriter = require('../common/writer')
 const request = require('../common/request')
 const log = require('../../log')
+const { isFrozenError } = require('../../microvm-lifecycle')
 
 class Writer extends BaseWriter {
   constructor ({ url }) {
@@ -18,7 +19,7 @@ class Writer extends BaseWriter {
   _sendPayload (data, _, done) {
     makeRequest(data, this._url, (err, res) => {
       if (err) {
-        log.error('Error sending span stats', err)
+        if (!isFrozenError(err)) log.error('Error sending span stats', err)
         done()
         return
       }

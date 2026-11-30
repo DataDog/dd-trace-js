@@ -1,5 +1,7 @@
 'use strict'
 
+const { channel } = require('dc-polyfill')
+
 const {
   EVP_EVENT_PLATFORM_SUBDOMAIN,
   EVP_ORIGIN_HEADER_NAME,
@@ -11,10 +13,12 @@ const {
 const { createDirectEVPRoute } = require('../../evp_proxy/direct')
 const { discoverEVPProxy } = require('../../evp_proxy/discovery')
 const logger = require('../../log')
+const { isFrozenError } = require('../../microvm-lifecycle')
 
 const ROUTE_DISCOVERY_COOLDOWN_MS = 60_000
 const REQUIRED_LOCAL_HEADERS = [EVP_ORIGIN_HEADER_NAME, EVP_ORIGIN_VERSION_HEADER_NAME]
 const STOP_NOOP = () => {}
+const thawChannel = channel('datadog:microvm:thaw')
 
 /**
  * @typedef {(enabled: boolean, route?: import('./flag-evaluations').FlagEvaluationRoute) => void} DeliverySubscriber
@@ -44,15 +48,36 @@ function warnEventDeliveryUnavailable () {
 }
 
 /**
+ * Runs `retry` once on the next MicroVM thaw. A discovery refused by the snapshot freeze says
+ * nothing about the receiver, and a route chosen from it would be copied into every clone.
+ *
+ * @param {() => void} retry
+ * @returns {() => void} Cancels the retry
+ */
+function retryOnThaw (retry) {
+  const onThaw = () => {
+    thawChannel.unsubscribe(onThaw)
+    retry()
+  }
+  thawChannel.subscribe(onThaw)
+  return () => thawChannel.unsubscribe(onThaw)
+}
+
+/**
  * Preserves the one-time EVP v2 capability check for the Remote Configuration source.
  *
  * @param {import('../../config/config-base')} config - Tracer configuration object
  * @param {Function} setWriterEnabledValue - Callback to set the writer enabled state
  */
 function setAgentStrategy (config, setWriterEnabledValue) {
-  discoverEVPProxy(config.url, {
+  let cancelRetry = STOP_NOOP
+  const discover = () => discoverEVPProxy(config.url, {
     supportedPaths: [EVP_PROXY_PATH_V2],
   }, (error, route) => {
+    if (isFrozenError(error)) {
+      cancelRetry = retryOnThaw(discover)
+      return
+    }
     if (error) {
       logger.debug('FFE Writer disabled - error getting agent info: %s', error.message)
       setWriterEnabledValue(false)
@@ -67,7 +92,8 @@ function setAgentStrategy (config, setWriterEnabledValue) {
       setWriterEnabledValue(false)
     }
   })
-  return STOP_NOOP
+  discover()
+  return () => cancelRetry()
 }
 
 /**
@@ -81,6 +107,7 @@ function setAgentStrategy (config, setWriterEnabledValue) {
  */
 function setAgentlessStrategy (config, setWriterEnabledValue) {
   const directRoute = createDirectEVPRoute(config, EVP_EVENT_PLATFORM_SUBDOMAIN)
+  let cancelRetry = STOP_NOOP
   let discovering = false
   let recoveryTimer
   let state = 'unknown'
@@ -90,6 +117,7 @@ function setAgentlessStrategy (config, setWriterEnabledValue) {
     stopped = true
     clearTimeout(recoveryTimer)
     recoveryTimer = undefined
+    cancelRetry()
   }
 
   const scheduleRecovery = () => {
@@ -150,6 +178,10 @@ function setAgentlessStrategy (config, setWriterEnabledValue) {
     }, (error, localRoute) => {
       discovering = false
       if (stopped || state === 'direct') return
+      if (isFrozenError(error)) {
+        cancelRetry = retryOnThaw(discover)
+        return
+      }
 
       if (localRoute) {
         activateLocal(localRoute)

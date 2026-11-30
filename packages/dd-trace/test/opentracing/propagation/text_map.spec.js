@@ -47,7 +47,7 @@ describe('TextMapPropagator', () => {
   let telemetryMetrics
 
   const createContext = (params = {}) => {
-    const trace = { started: [], finished: [], tags: {} }
+    const trace = { started: [], finished: [], tags: {}, generation: 0 }
     return new SpanContext({
       traceId: id('123', 10),
       spanId: id('456', 10),

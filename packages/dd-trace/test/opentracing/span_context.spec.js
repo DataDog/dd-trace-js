@@ -94,6 +94,7 @@ describe('SpanContext', () => {
         started: [],
         finished: [],
         tags: {},
+        generation: 0,
       },
       _traceparent: undefined,
       _tracestate: undefined,

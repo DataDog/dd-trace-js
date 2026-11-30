@@ -12,6 +12,8 @@ const { isWebServerSpan, endpointNameFromTags, getStartedSpans } = require('./we
 
 const profileSubmittedChannel = dc.channel('datadog:profiling:profile-submitted')
 const spanFinishedChannel = dc.channel('dd-trace:span:finish')
+const freezeChannel = dc.channel('datadog:microvm:freeze')
+const thawChannel = dc.channel('datadog:microvm:thaw')
 
 function findWebSpan (startedSpans, spanId) {
   for (let i = startedSpans.length; --i >= 0;) {
@@ -75,6 +77,28 @@ class Profiler extends EventEmitter {
   constructor () {
     super()
     this._timeoutInterval = undefined
+  }
+
+  // The collection timer is stopped for the MicroVM snapshot and re-armed in each clone.
+  #onFreeze = () => {
+    clearTimeout(this.#timer)
+    this.#timer = undefined
+  }
+
+  // The samples and endpoint counts recorded before the snapshot belong to no clone. The heap
+  // profile is a snapshot of live allocations, so discarding one would not change the next.
+  #onThaw = () => {
+    const startDate = this.#lastStart
+    const endDate = new Date()
+    crashtracker.withProfilerSerializing(() => {
+      for (const profiler of this.#profilers) {
+        if (profiler.type !== 'space') profiler.profile(true, startDate, endDate)
+      }
+    })
+    this.#endpointCounts.clear()
+    // Thaw runs after the identity refresh, so this picks up the clone's runtime-id.
+    this.#currentSnapshotTags = getProfilingTags(this.#config)
+    this._capture(this._timeoutInterval, endDate)
   }
 
   get serverless () { return false }
@@ -286,6 +310,9 @@ class Profiler extends EventEmitter {
         spanFinishedChannel.subscribe(this.#spanFinishListener)
       }
 
+      freezeChannel.subscribe(this.#onFreeze)
+      thawChannel.subscribe(this.#onThaw)
+
       this._capture(this._timeoutInterval, start)
     } catch (error) {
       log.error(error)
@@ -358,6 +385,9 @@ class Profiler extends EventEmitter {
       spanFinishedChannel.unsubscribe(this.#spanFinishListener)
       this.#spanFinishListener = undefined
     }
+
+    freezeChannel.unsubscribe(this.#onFreeze)
+    thawChannel.unsubscribe(this.#onThaw)
 
     for (const profiler of this.#profilers) {
       profiler.stop()

@@ -11,6 +11,8 @@ const zlib = require('zlib')
 
 const { storage } = require('../../../../datadog-core')
 const log = require('../../log')
+const { createFrozenError, isFrozen, registerCancel, unregisterCancel } = require('../../microvm-lifecycle')
+const { IS_AWS_LAMBDA_MICROVM } = require('../../serverless')
 const { canSendApiKey, parseUrl } = require('./url')
 const docker = require('./docker')
 const { httpAgent, httpsAgent } = require('./agents')
@@ -212,6 +214,8 @@ function request (data, options, callback) {
   // outside AsyncContextFrame, so a synchronous re-entry would lose the store.
   /** @param {number} attemptIndex */
   const attempt = attemptIndex => {
+    if (isFrozen()) return callback(createFrozenError())
+
     if (activeBufferSize + contentLength > maxActiveBufferSize) {
       const error = new log.NoTransmitError('Maximum active request buffer size reached: payload is discarded.')
       error.code = 'ERR_DD_REQUEST_BUFFER_FULL'
@@ -225,10 +229,12 @@ function request (data, options, callback) {
       let finished = false
       let settled = false
       let timeoutImmediate
+      let cancel
       const finalize = () => {
         if (finished) return
         finished = true
         activeBufferSize -= contentLength
+        unregisterCancel(cancel)
       }
 
       /**
@@ -257,7 +263,18 @@ function request (data, options, callback) {
             isRetriableNetworkError(error)) {
           settled = true
           finalize()
-          const retryTimer = setTimeout(attempt, getRetryDelay(connectionOptions, attemptIndex), attemptIndex + 1)
+          let cancelRetry
+          const retryTimer = setTimeout(() => {
+            unregisterCancel(cancelRetry)
+            attempt(attemptIndex + 1)
+          }, getRetryDelay(connectionOptions, attemptIndex))
+          if (IS_AWS_LAMBDA_MICROVM) {
+            cancelRetry = () => {
+              clearTimeout(retryTimer)
+              callback(createFrozenError())
+            }
+            registerCancel(cancelRetry)
+          }
           // Background retries must not keep the host process alive. Lifecycle-owned
           // requests can opt in when their final result must be observed.
           if (!connectionOptions.keepProcessAlive) retryTimer.unref?.()
@@ -283,6 +300,18 @@ function request (data, options, callback) {
         } catch {
           // ignore
         }
+      }
+
+      if (IS_AWS_LAMBDA_MICROVM) {
+        cancel = () => {
+          if (settled) return
+          settled = true
+          clearImmediate(timeoutImmediate)
+          finalize()
+          req.destroy()
+          callback(createFrozenError())
+        }
+        registerCancel(cancel)
       }
 
       req.setTimeout(timeout, () => {

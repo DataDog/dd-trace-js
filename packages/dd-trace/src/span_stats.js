@@ -1,6 +1,9 @@
 'use strict'
 
 const os = require('node:os')
+
+const { channel } = require('dc-polyfill')
+
 const pkg = require('../../../package.json')
 
 const { LogCollapsingLowestDenseDDSketch } = require('../../../vendor/dist/@datadog/sketches-js')
@@ -28,6 +31,13 @@ const {
   DEFAULT_SPAN_NAME,
   DEFAULT_SERVICE_NAME,
 } = require('./encode/tags-processors')
+
+// Only one processor is live in a process, so a MicroVM identity refresh drops the latest one's
+// buckets aggregated before the snapshot.
+let liveProcessor
+channel('datadog:identity:refresh').subscribe(() => {
+  if (liveProcessor) liveProcessor.buckets = new TimeBuckets(Boolean(liveProcessor.otlpExporter))
+})
 
 class SpanAggStats {
   constructor (aggKey) {
@@ -258,6 +268,7 @@ class SpanStatsProcessor {
       this.timer = setInterval(this.onInterval.bind(this), intervalMs)
       this.timer.unref?.()
     }
+    liveProcessor = this
   }
 
   onInterval () {

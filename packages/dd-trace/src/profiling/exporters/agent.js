@@ -10,6 +10,7 @@ const docker = require('../../exporters/common/docker')
 const FormData = require('../../exporters/common/form-data')
 const { parseUrl } = require('../../exporters/common/url')
 const log = require('../../log')
+const { isFrozen } = require('../../microvm-lifecycle')
 const { storage } = require('../../../../datadog-core')
 const version = require('../../../../../package.json').version
 const telemetryMetrics = require('../../telemetry/metrics')
@@ -132,6 +133,8 @@ class AgentExporter extends EventSerializer {
   }
 
   export (exportSpec) {
+    if (isFrozen()) return Promise.resolve()
+
     const { profiles } = exportSpec
     const fields = []
 
@@ -166,6 +169,9 @@ class AgentExporter extends EventSerializer {
       })
 
       operation.attempt((attempt) => {
+        // A retry can fire after the MicroVM froze for its snapshot.
+        if (isFrozen()) return resolve()
+
         const form = new FormData()
 
         for (const [key, value, options] of fields) {

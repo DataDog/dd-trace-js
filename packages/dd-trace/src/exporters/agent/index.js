@@ -1,9 +1,17 @@
 'use strict'
 
 const { URL } = require('url')
+
+const { channel } = require('dc-polyfill')
+
 const log = require('../../log')
 const { createServerlessDeliveryTracker } = require('../../serverless')
 const Writer = require('./writer')
+
+// Only one exporter is live in a process, so a MicroVM identity refresh drops the latest one's spans
+// buffered before the snapshot.
+let liveWriter
+channel('datadog:identity:refresh').subscribe(() => liveWriter?.resetPendingBatch())
 
 class AgentExporter {
   #timer
@@ -29,6 +37,7 @@ class AgentExporter {
       headers,
       deliveryTracker: this.#serverlessDeliveryTracker,
     })
+    liveWriter = this._writer
 
     globalThis[Symbol.for('dd-trace')].beforeExitHandlers.add(this.flush.bind(this))
   }

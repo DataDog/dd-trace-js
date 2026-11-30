@@ -7,6 +7,7 @@ const port = /** @type {import('node:worker_threads').MessagePort} */ (parentPor
 globalThis[Symbol.for('dd-trace')] = { beforeExitHandlers: new Set() }
 
 const logWriter = require('../../log/writer')
+const { freeze, thaw } = require('../../microvm-lifecycle')
 const { configureWorkerTelemetry } = require('./flag-evaluation-telemetry')
 const state = new Int32Array(workerData.state)
 configureWorkerTelemetry(state)
@@ -72,6 +73,17 @@ port.on('message', message => {
       break
     case 'close':
       consumer.destroy()
+      break
+    // This thread has its own copy of the MicroVM lifecycle, which the parent's /ready and /run
+    // hooks do not reach.
+    case 'freeze':
+      freeze()
+      break
+    case 'reset':
+      consumer.reset()
+      break
+    case 'thaw':
+      thaw()
       break
   }
 })

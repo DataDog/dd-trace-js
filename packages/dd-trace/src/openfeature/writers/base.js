@@ -1,9 +1,14 @@
 'use strict'
 
+const { channel } = require('dc-polyfill')
+
 const request = require('../../exporters/common/request')
 
 const log = require('../../log')
+const { isFrozenError } = require('../../microvm-lifecycle')
 const tracerVersion = require('../../../../../package.json').version
+
+const identityRefreshChannel = channel('datadog:identity:refresh')
 
 const EVP_ORIGIN_HEADERS = {
   'DD-EVP-ORIGIN': 'dd-trace-js',
@@ -127,6 +132,13 @@ class BaseFFEWriter {
 
     this.#destroyer = destroyer
     this._droppedEvents = 0
+    identityRefreshChannel.subscribe(this.#onIdentityRefresh)
+  }
+
+  // Events buffered before a MicroVM snapshot would be sent once per clone.
+  #onIdentityRefresh = () => {
+    this._buffer = []
+    this._bufferSize = 0
   }
 
   /**
@@ -215,6 +227,7 @@ class BaseFFEWriter {
       log.debug('%s stopping with %d buffered events; final flush requested without awaiting delivery',
         this.constructor.name, this._buffer.length)
       clearInterval(this._periodic)
+      identityRefreshChannel.unsubscribe(this.#onIdentityRefresh)
       this.flush()
       globalThis[Symbol.for('dd-trace')].beforeExitHandlers.delete(this.#destroyer)
       this.#destroyer = undefined
@@ -330,6 +343,12 @@ class BaseFFEWriter {
    */
   #sendRequest (payload, eventCount, route, fallbackRoute, onComplete) {
     request(payload, route.requestOptions, (error, response, statusCode) => {
+      // A send refused by the MicroVM snapshot freeze says nothing about the route. Switching or
+      // disabling it here would be copied into every clone.
+      if (isFrozenError(error)) {
+        onComplete?.(false)
+        return
+      }
       const errorMessage = error && (this.#formatError
         ? this.#formatError(error, statusCode)
         : error.message)

@@ -1,6 +1,7 @@
 'use strict'
 
 const log = require('../../log')
+const { isFrozenError } = require('../../microvm-lifecycle')
 const OtlpHttpExporterBase = require('../otlp/otlp_http_exporter_base')
 const OtlpStatsTransformer = require('./otlp_span_stats_transformer')
 
@@ -41,7 +42,7 @@ class OtlpStatsExporter extends OtlpHttpExporterBase {
     if (drained.length === 0) return done?.()
     const payload = this.#transformer.transform(drained, bucketSizeNs)
     this.sendPayload(payload, (result) => {
-      if (result.code !== 0) {
+      if (result.code !== 0 && !isFrozenError(result.error)) {
         log.error('Failed to export span stats: %s', result.error?.message)
       }
       done?.()
