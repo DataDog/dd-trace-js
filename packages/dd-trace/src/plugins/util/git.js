@@ -226,7 +226,7 @@ function unshallowRepository (parentOnly = false, commitSha, cwd) {
           { command: 'unshallow', errorType: err.code, exitCode: err.status || err.errno }
         )
       }
-      distributionMetric(TELEMETRY_GIT_COMMAND_MS, { command: 'unshallow' }, Date.now() - start)
+      distributionMetric(TELEMETRY_GIT_COMMAND_MS, { command: 'unshallow' }, monotonicNow() - start)
       return
     }
     const upstreamRemote = sanitizedExec(
@@ -330,7 +330,7 @@ function getGitDiff (baseCommit, targetCommit, cwd) {
 
 function getGitRemoteName (cwd) {
   incrementCountMetric(TELEMETRY_GIT_COMMAND, { command: 'get_remote_name' })
-  const startTime = Date.now()
+  const startTime = monotonicNow()
   try {
     const branchRef = sanitizedExec(
       ['symbolic-ref', '--quiet', 'HEAD'],
@@ -390,7 +390,7 @@ function getGitRemoteName (cwd) {
     if (trackingRemotes.size === 1) return trackingRemotes.values().next().value
     return remoteNames.includes('origin') ? 'origin' : remoteNames[0] || 'origin'
   } finally {
-    distributionMetric(TELEMETRY_GIT_COMMAND_MS, { command: 'get_remote_name' }, Date.now() - startTime)
+    distributionMetric(TELEMETRY_GIT_COMMAND_MS, { command: 'get_remote_name' }, monotonicNow() - startTime)
   }
 }
 
