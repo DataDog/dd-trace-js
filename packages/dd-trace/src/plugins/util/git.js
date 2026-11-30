@@ -1338,6 +1338,12 @@ function getGitMetadata (ciMetadata) {
 
   // With stdio: 'pipe', errors in this command will not be output to the parent process,
   // so if `git` is not present in the env, we won't show a warning to the user.
+  const headIdentityFormat = '--format=%H%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI'
+  const headShowFlags = ['show', '-s', '--no-show-signature']
+  const rawHeadMetadata = commitMessage
+    ? readCheckout([...headShowFlags, headIdentityFormat], true, gitRoot)
+    : (readCheckout([...headShowFlags, `${headIdentityFormat}%x00%B`], false, gitRoot) ||
+      readCheckout([...headShowFlags, headIdentityFormat], true, gitRoot))
   const [
     gitCommitSha = '',
     authorName = '',
@@ -1347,9 +1353,7 @@ function getGitMetadata (ciMetadata) {
     committerEmail = '',
     committerDate = '',
     ...commitMessageParts
-  ] = readCheckout([
-    'show', '-s', '--no-show-signature', '--format=%H%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B',
-  ], false, gitRoot).split('\0')
+  ] = rawHeadMetadata.split('\0')
 
   const tags = {
     [GIT_COMMIT_MESSAGE]: commitMessage || commitMessageParts.join('\0'),

@@ -22,6 +22,7 @@ const cachedExecStub = sinon.stub().returns('')
 const {
   GIT_COMMIT_SHA,
   GIT_CHECKOUT_ROOT,
+  GIT_CHECKOUT_IS_CUSTOM,
   GIT_BRANCH,
   GIT_TAG,
   GIT_REPOSITORY_URL,
@@ -99,6 +100,8 @@ describe('git', () => {
     assert.notStrictEqual(metadata[GIT_REPOSITORY_URL], 'ciRepositoryUrl')
     sinon.assert.calledWith(cachedExecStub, 'git', ['remote', 'get-url', 'origin'])
     sinon.assert.calledWith(cachedExecStub, 'git',
+      ['show', '-s', '--no-show-signature', '--format=%H%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI'])
+    sinon.assert.neverCalledWith(cachedExecStub, 'git',
       ['show', '-s', '--no-show-signature', '--format=%H%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B'])
     sinon.assert.neverCalledWith(cachedExecStub, 'git', ['show', '-s', '--no-show-signature', '--format=%B'])
     sinon.assert.neverCalledWith(cachedExecStub, 'git', ['rev-parse', 'HEAD'])
@@ -3127,4 +3130,106 @@ hello
       }
     })
   }
+
+  it('preserves checkout identity metadata when HEAD commit message overflows execFileSync maxBuffer', () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dd-trace-git-large-msg-')))
+    const originalCwd = process.cwd()
+    const logError = sinon.spy()
+
+    try {
+      const workspacePath = path.join(directory, 'workspace')
+      const repoPath = path.join(directory, 'custom-checkout')
+      fs.mkdirSync(workspacePath, { recursive: true })
+      execFileSync('git', ['init', '-b', 'main', repoPath], { stdio: 'pipe' })
+      execFileSync('git', ['remote', 'add', 'origin', 'https://example.com/org/repo.git'], {
+        cwd: repoPath,
+        stdio: 'pipe',
+      })
+      const largeMessage = `oversized commit\n\n${'x'.repeat(2 * 1024 * 1024)}`
+      execFileSync('git', ['fast-import', '--quiet'], {
+        cwd: repoPath,
+        stdio: 'pipe',
+        input: `commit refs/heads/main
+mark :1
+author Repo Author <author@example.com> 1700000000 +0000
+committer Repo Committer <committer@example.com> 1700000001 +0000
+data ${Buffer.byteLength(largeMessage)}
+${largeMessage}
+M 100644 inline README.md
+data 5
+hello
+`,
+      })
+      execFileSync('git', ['reset', '--hard', '--quiet', 'HEAD'], { cwd: repoPath, stdio: 'pipe' })
+      const commitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoPath, stdio: 'pipe' }).toString().trim()
+      const expectedAuthorDate = execFileSync('git', ['show', '-s', '--format=%aI', 'HEAD'], {
+        cwd: repoPath,
+        stdio: 'pipe',
+      }).toString().trim()
+      const expectedCommitterDate = execFileSync('git', ['show', '-s', '--format=%cI', 'HEAD'], {
+        cwd: repoPath,
+        stdio: 'pipe',
+      }).toString().trim()
+      const expectedRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+        cwd: repoPath,
+        stdio: 'pipe',
+      }).toString().trim()
+
+      process.chdir(repoPath)
+
+      const realGitUtils = proxyquire('../../../src/plugins/util/git', {
+        '../../log': { error: logError, debug: sinon.spy(), warn: sinon.spy() },
+      })
+
+      const localMetadata = realGitUtils.getGitMetadata({})
+      assert.strictEqual(localMetadata[GIT_COMMIT_SHA], commitSha)
+      assert.strictEqual(localMetadata[GIT_BRANCH], 'main')
+      assert.strictEqual(localMetadata[GIT_COMMIT_MESSAGE], '')
+      assert.strictEqual(localMetadata[GIT_COMMIT_AUTHOR_NAME], 'Repo Author')
+      assert.strictEqual(localMetadata[GIT_COMMIT_AUTHOR_EMAIL], 'author@example.com')
+      assert.strictEqual(localMetadata[GIT_COMMIT_AUTHOR_DATE], expectedAuthorDate)
+      assert.strictEqual(localMetadata[GIT_COMMIT_COMMITTER_NAME], 'Repo Committer')
+      assert.strictEqual(localMetadata[GIT_COMMIT_COMMITTER_EMAIL], 'committer@example.com')
+      assert.strictEqual(localMetadata[GIT_COMMIT_COMMITTER_DATE], expectedCommitterDate)
+      assert.strictEqual(localMetadata[GIT_REPOSITORY_URL], 'https://example.com/org/repo.git')
+      assert.strictEqual(localMetadata[GIT_CHECKOUT_ROOT], expectedRoot)
+      sinon.assert.calledOnce(logError)
+      assert.strictEqual(logError.firstCall.args[1].code, 'ENOBUFS')
+
+      logError.resetHistory()
+      const withCiMessage = realGitUtils.getGitMetadata({ commitMessage: 'ci message' })
+      assert.strictEqual(withCiMessage[GIT_COMMIT_SHA], commitSha)
+      assert.strictEqual(withCiMessage[GIT_COMMIT_MESSAGE], 'ci message')
+      assert.strictEqual(withCiMessage[GIT_COMMIT_AUTHOR_NAME], 'Repo Author')
+      assert.strictEqual(withCiMessage[GIT_COMMIT_COMMITTER_DATE], expectedCommitterDate)
+      sinon.assert.notCalled(logError)
+
+      const providerSha = 'a'.repeat(40)
+      assert.notStrictEqual(providerSha, commitSha)
+      const { getTestEnvironmentMetadata } = proxyquire('../../../src/plugins/util/test', {
+        './ci': proxyquire('../../../src/plugins/util/ci', {
+          '../../config/helper': {
+            getEnvironmentVariables: () => ({
+              GITHUB_ACTIONS: 'true',
+              GITHUB_SHA: providerSha,
+              GITHUB_REF: 'refs/heads/provider-branch',
+              GITHUB_REPOSITORY: 'example/provider',
+              GITHUB_SERVER_URL: 'https://github.com',
+              GITHUB_WORKSPACE: workspacePath,
+            }),
+          },
+        }),
+        './git': realGitUtils,
+        './user-provided-git': { getUserProviderGitMetadata: () => ({}) },
+      })
+      const envMetadata = getTestEnvironmentMetadata('mocha')
+      assert.strictEqual(envMetadata[GIT_COMMIT_SHA], commitSha)
+      assert.strictEqual(envMetadata[GIT_CHECKOUT_IS_CUSTOM], 'true')
+      assert.strictEqual(envMetadata[GIT_COMMIT_AUTHOR_NAME], 'Repo Author')
+      assert.strictEqual(envMetadata[GIT_COMMIT_COMMITTER_DATE], expectedCommitterDate)
+    } finally {
+      process.chdir(originalCwd)
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
 })
