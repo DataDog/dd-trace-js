@@ -69,13 +69,21 @@ function isWhitespace (c) {
 }
 
 /**
+ * @typedef {object} PositionMapper
+ * @property {string[]} sources the absolute path of each source
+ * @property {(line: number, column: number) =>
+ *   ({ source: number, line: number, column: number, start: number, end: number } | undefined)} mapPosition
+ *   the lookup of a generated position (1-based line, 0-based column) as a source index, 1-based line and
+ *   0-based column, with the columns of the generated line between which every position maps the same
+ * @property {(startLine: number, startColumn: number, endLine: number, endColumn: number) => boolean}
+ *   hasMappingBetween whether a segment with a source starts between two generated positions (1-based
+ *   lines, 0-based columns), the end excluded
+ */
+
+/**
  * @param {object} map a parsed source map with a `sources` array
  * @param {string} filename the file of the code the map describes, which relative sources resolve against
- * @returns {{ sources: string[], mapPosition: (line: number, column: number) =>
- *   ({ source: number, line: number, column: number, start: number, end: number } | undefined) }} the
- *   absolute path of each source, and the lookup of a generated position (1-based line, 0-based column)
- *   as a source index, 1-based line and 0-based column, with the columns of the generated line between
- *   which every position maps the same
+ * @returns {PositionMapper}
  */
 function createPositionMapper (map, filename) {
   const directory = dirname(filename)
@@ -85,6 +93,16 @@ function createPositionMapper (map, filename) {
   const { lines, unsortedLines } = decodeMappings(typeof map.mappings === 'string' ? map.mappings : '')
   return {
     sources,
+    hasMappingBetween (startLine, startColumn, endLine, endColumn) {
+      for (let line = startLine; line <= endLine && line <= lines.length; line++) {
+        const segments = lines[line - 1]
+        for (let i = 0; i < segments.length; i += 4) {
+          const column = segments[i]
+          if ((line > startLine || column >= startColumn) && (line < endLine || column < endColumn)) return true
+        }
+      }
+      return false
+    },
     mapPosition (line, column) {
       const segments = lines[line - 1]
       if (segments === undefined) return

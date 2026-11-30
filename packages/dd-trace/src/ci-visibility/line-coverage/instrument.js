@@ -51,9 +51,16 @@ const RANK_REPLACE = 3
 
 const FUNCTION_TYPES = new Set(['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression'])
 
+// The text of a source where a function that is not a method starts: an `async` or `function` keyword, the
+// parameters of an arrow, or its one parameter. Some compilers map a declaration to the `export` before it.
+const FUNCTION_START = /(export\s+(?:default\s+)?)?(?:async\b|function\b|\(|[\w$]+\s*=>)/y
+// The text of a source from where the block body of a function maps to: the brace that opens the body.
+const BLOCK_BODY_START = /[^{\n]*\{/y
+// The text of a source from the start of an arrow to where its expression body maps to.
+const ARROW_BODY_START = /=>[\s(]*$/
+
 /**
  * @typedef {object} InstrumentOptions
- * @property {(code: string) => object} parse returns an ESTree Program with UTF-16 `start` and `end`
  * @property {string} [moduleKey] identifies the instrumented code: the module gives it to the collector,
  *   with its slot table, the first time it runs
  * @property {Array<string | null>} [sources] the file each source stands for, null for a source whose
@@ -74,12 +81,134 @@ const FUNCTION_TYPES = new Set(['FunctionDeclaration', 'FunctionExpression', 'Ar
 
 /**
  * @param {string} code
+ * @param {object} program the ESTree Program of `code`, with UTF-16 `start` and `end`
  * @param {InstrumentOptions} options
  * @returns {{ code: string, slots: Slot[], unprobed: number } | undefined} undefined when nothing is
  *   probed. Slot `i` is bit `i % 30` of word `Math.floor(i / 30)` in what the reader writes.
  */
-function instrument (code, options) {
-  return new Instrumenter(code, options.parse(code), options).run()
+function instrument (code, program, options) {
+  return new Instrumenter(code, program, options).run()
+}
+
+/**
+ * Whether the structure of the sources may tell initialiser code apart differently than the structure of
+ * the code does. It may when a compiler moves code from the top level of a source into a function, as when
+ * it compiles a class, an enum, a namespace or a static block into a function that it calls at once, and
+ * when the map puts the body of a function at or before the start of the function in the source, or on
+ * another line than the brace that opens the body there. Otherwise each function holds code of the function
+ * of the source that it starts at, and code inside that function is not initialiser code either way. A
+ * function in which the map credits nothing runs no code of the sources, and other functions are inside
+ * one of these.
+ *
+ * @param {string} code
+ * @param {object} program the ESTree Program of `code`, with UTF-16 `start` and `end`
+ * @param {import('./source-map').PositionMapper} mapper the source map of `code`
+ * @param {unknown} sourcesContent the source map's texts of its sources
+ */
+function hasMovedTopLevelCode (code, program, mapper, sourcesContent) {
+  const contents = Array.isArray(sourcesContent) ? sourcesContent : []
+  const lineStarts = getNewlineStarts(code)
+  /** @type {number[][]} */
+  const sourceLineStarts = []
+  /**
+   * The text of the source that an offset of the code maps to, and the offset there: undefined when the
+   * offset maps to nothing, null when the map has no text for the position.
+   *
+   * @param {number} offset
+   * @returns {{ text: string, offset: number } | null | undefined}
+   */
+  const mapToSource = offset => {
+    const line = lineAt(lineStarts, offset)
+    const mapped = mapper.mapPosition(line, offset - lineStarts[line - 1])
+    if (mapped === undefined) return
+    const text = contents[mapped.source]
+    if (typeof text !== 'string') return null
+    sourceLineStarts[mapped.source] ??= getNewlineStarts(text)
+    const lineStart = sourceLineStarts[mapped.source][mapped.line - 1]
+    return lineStart === undefined ? null : { text, offset: lineStart + mapped.column }
+  }
+  for (const { node, member } of getTopLevelFunctions(program)) {
+    const start = mapToSource(node.start)
+    if (start === undefined) {
+      const startLine = lineAt(lineStarts, node.start)
+      const endLine = lineAt(lineStarts, node.end)
+      const startColumn = node.start - lineStarts[startLine - 1]
+      if (mapper.hasMappingBetween(startLine, startColumn, endLine, node.end - lineStarts[endLine - 1])) return true
+      continue
+    }
+    if (start === null) return true
+    const { text } = start
+    let functionStart = -1
+    if (member === undefined) {
+      FUNCTION_START.lastIndex = start.offset
+      const match = FUNCTION_START.exec(text)
+      if (match !== null) functionStart = start.offset + (match[1]?.length ?? 0)
+    } else if (text[start.offset] === '(') {
+      functionStart = start.offset
+    } else {
+      // A method starts at its parameters, which a compiler can map to the key or to a modifier before them.
+      const header = mapToSource(member.start)
+      const headerText = code.slice(member.start, node.start)
+      if (header?.text === text && text.startsWith(headerText, header.offset)) {
+        functionStart = skipTrivia(text, header.offset + headerText.length)
+        if (text[functionStart] !== '(') functionStart = -1
+      }
+    }
+    if (functionStart === -1) return true
+    const body = mapToSource(node.body.start)
+    if (body === undefined) continue
+    if (body === null || body.text !== text || body.offset <= functionStart) return true
+    let isBodyInSource
+    if (node.body.type === 'BlockStatement') {
+      BLOCK_BODY_START.lastIndex = body.offset
+      isBodyInSource = BLOCK_BODY_START.test(text)
+    } else {
+      // The body of an arrow can start with a binding that the compiler renamed.
+      isBodyInSource = ARROW_BODY_START.test(text.slice(functionStart, body.offset))
+    }
+    if (!isBodyInSource) return true
+  }
+  return false
+}
+
+/**
+ * The functions of a program that no other function contains and whose bodies get probes, each with the
+ * method or accessor definition that it is the value of.
+ *
+ * @param {object} program
+ * @returns {Array<{ node: object, member: object | undefined }>}
+ */
+function getTopLevelFunctions (program) {
+  /** @type {Array<{ node: object, member: object | undefined }>} */
+  const functions = []
+  /**
+   * @param {object} node
+   * @param {object | undefined} member
+   * @param {object[] | undefined} skipped
+   */
+  const visit = (node, member, skipped) => {
+    if (FUNCTION_TYPES.has(node.type)) {
+      if (!skipped?.includes(node)) functions.push({ node, member })
+      return
+    }
+    const isMember = node.type === 'MethodDefinition' ||
+      (node.type === 'Property' && (node.method || node.kind !== 'init'))
+    for (const key of Object.keys(node)) {
+      if (key === 'type' || key === 'start' || key === 'end' || key === 'range' || key === 'loc') continue
+      const value = node[key]
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (typeof item?.type === 'string') visit(item, undefined, skipped)
+        }
+      } else if (typeof value?.type === 'string') {
+        visit(value, isMember && key === 'value' ? node : undefined, skipped)
+      }
+    }
+  }
+  for (const statement of program.body) {
+    if (!isViteExportDefinition(statement)) visit(statement, undefined, getCommonJsExportFunctions(statement))
+  }
+  return functions
 }
 
 class Instrumenter {
@@ -1711,4 +1840,4 @@ function containsSuspension (node) {
   return false
 }
 
-module.exports = { instrument }
+module.exports = { hasMovedTopLevelCode, instrument }
