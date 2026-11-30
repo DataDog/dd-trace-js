@@ -38,6 +38,7 @@ applyMajorOverrides(supportedConfigurations, DD_MAJOR)
  *
  * @typedef {keyof typeof supportedConfigurations} SupportedEnvKey
  * @typedef {Partial<typeof process.env> & Partial<Record<SupportedEnvKey, string|undefined>>} TracerEnv
+ * @typedef {{ entries?: Array<[string, string | undefined]> }} StartupEnvInputs
  */
 
 // Backwards-compatible views for old helper logic:
@@ -381,22 +382,35 @@ module.exports = {
    *
    * @param {typeof process.env} [source] The environment to read from
    * @param {boolean} [internalOnly] Only return configurations marked as internal
+   * @param {StartupEnvInputs} [startupInputs] Retain original names for startup layers that contain aliases
    * @returns {TracerEnv} The environment variables
    */
-  getEnvironmentVariables (source = process.env, internalOnly = false) {
+  getEnvironmentVariables (source = process.env, internalOnly = false, startupInputs) {
     const configs = {}
-    for (const [key, value] of Object.entries(source)) {
-      if (key.startsWith('DD_') || key.startsWith('OTEL_') || aliasToCanonical[key]) {
+    for (const entry of Object.entries(source)) {
+      const [key, value] = entry
+      const canonical = aliasToCanonical[key]
+      if (key.startsWith('DD_') || key.startsWith('OTEL_') || canonical) {
         if (supportedConfigurations[key]) {
           configs[key] = value
-        } else if (aliasToCanonical[key] && configs[aliasToCanonical[key]] === undefined) {
-          // The alias should only be used if the actual configuration is not set
-          // In case that more than a single alias exist, use the one defined first in our own order
-          for (const alias of aliases[aliasToCanonical[key]]) {
-            if (source[alias] !== undefined) {
-              configs[aliasToCanonical[key]] = value
-              break
+          startupInputs?.entries?.push(entry)
+        } else if (canonical) {
+          const hasValue = configs[canonical] !== undefined
+          let selected = false
+          if (!hasValue) {
+            for (const alias of aliases[canonical]) {
+              if (source[alias] !== undefined) {
+                selected = true
+                break
+              }
             }
+          }
+          if (startupInputs && (selected || (hasValue && typeof value === 'string'))) {
+            startupInputs.entries ??= Object.entries(configs)
+            startupInputs.entries.push(entry)
+          }
+          if (selected) {
+            configs[canonical] = value
           }
         // TODO(BridgeAR) Implement logging. It would have to use a timeout to
         // lazily log the message after all loading being done otherwise.

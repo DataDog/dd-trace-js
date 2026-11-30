@@ -6094,6 +6094,20 @@ describe('Config', () => {
     let localConfigPath
     let fleetConfigPath
 
+    function logChannelsWithoutSubscribers () {
+      const channelState = { hasSubscribers: false }
+      return { warnChannel: channelState, errorChannel: channelState, errorRecordChannel: channelState }
+    }
+
+    /** @param {import('mocha').Context} test */
+    function getNativeStartup (test) {
+      const startup = require('../../src/config/startup')
+      if (!startup.hasStartupResolver(DD_MAJOR, log)) {
+        test.skip()
+      }
+      return { ...startup, resolveStartup: sinon.spy(startup.resolveStartup) }
+    }
+
     beforeEach(() => {
       env = process.env
       tempDir = fs.mkdtempSync(path.join(baseTempDir, 'config-test-'))
@@ -6120,20 +6134,38 @@ apm_configuration_default:
       assert.strictEqual(config.runtimeMetrics.enabled, true)
     })
 
-    for (const mode of ['installed resolver', 'fallback', 'native snapshot']) {
-      it(`reports Stable Config file IDs on the corresponding source attempts with ${mode}`, () => {
+    it('decodes native startup maps with the same keys as the JavaScript parser', function () {
+      const startup = getNativeStartup(this)
+      process.env.DD_TAGS = '__proto__:excluded,team:checkout,constructor:kept'
+      process.env.OTEL_EXPORTER_OTLP_HEADERS = '%5F%5Fproto%5F%5F=excluded,constructor=kept,x-tenant=abc'
+
+      const config = getConfig(undefined, { startup, logChannels: logChannelsWithoutSubscribers() })
+
+      sinon.assert.calledOnce(startup.resolveStartup)
+      assert.strictEqual(startup.resolveStartup.firstCall.returnValue?.status, 'complete')
+      assert.strictEqual(Object.hasOwn(config.OTEL_EXPORTER_OTLP_HEADERS, '__proto__'), false)
+      assert.strictEqual(Object.getPrototypeOf(config.OTEL_EXPORTER_OTLP_HEADERS), Object.prototype)
+      assert.deepStrictEqual(config.OTEL_EXPORTER_OTLP_HEADERS, { constructor: 'kept', 'x-tenant': 'abc' })
+      assert.strictEqual(Object.hasOwn(config.tags, '__proto__'), false)
+      assert.deepStrictEqual(config.parsedDdTags, { team: 'checkout', constructor: 'kept' })
+    })
+
+    for (const mode of ['paired resolver', 'fallback', 'native snapshot']) {
+      it(`reports Stable Config file IDs and preserves startup aliases with ${mode}`, function () {
+        const startup = mode === 'paired resolver'
+          ? getNativeStartup(this)
+          : { hasStartupResolver: () => true, resolveStartup: sinon.stub() }
         fs.writeFileSync(
           localConfigPath,
-          'config_id: local-1\napm_configuration_default:\n  DD_SERVICE: local-service\n',
+          'config_id: local-1\napm_configuration_default:\n  DD_SERVICE_NAME: local-service\n',
         )
         fs.writeFileSync(
           fleetConfigPath,
           'config_id: fleet-1\napm_configuration_default:\n  DD_ENV: fleet-env\n',
         )
-        process.env.DD_SERVICE = 'process-service'
-        const startup = mode === 'installed resolver'
-          ? undefined
-          : { hasStartupResolver: () => true, resolveStartup: sinon.stub() }
+        process.env.OTEL_SERVICE_NAME = 'process-service'
+        process.env.DD_SERVICE_NAME = 'later-alias'
+        process.env.DD_ENV = 'process-env'
         if (mode === 'native snapshot') {
           startup.resolveStartup.returns({
             status: 'complete',
@@ -6157,26 +6189,68 @@ apm_configuration_default:
           })
         }
 
-        const channelState = { hasSubscribers: false }
-        const logChannels = { warnChannel: channelState, errorChannel: channelState, errorRecordChannel: channelState }
+        const logChannels = logChannelsWithoutSubscribers()
         const config = getConfig(undefined, { startup, logChannels })
 
-        if (startup) {
-          sinon.assert.calledOnce(startup.resolveStartup)
-          const [local, , fleet] = startup.resolveStartup.firstCall.args[0]
-          assert.deepStrictEqual(local.entries, [{ name: 'DD_SERVICE', value: 'local-service', config_id: 'local-1' }])
-          assert.deepStrictEqual(fleet.entries, [{ name: 'DD_ENV', value: 'fleet-env', config_id: 'fleet-1' }])
+        sinon.assert.calledOnce(startup.resolveStartup)
+        const [local, environment, fleet] = startup.resolveStartup.firstCall.args[0]
+        assert.deepStrictEqual(local.entries, [
+          { name: 'DD_SERVICE_NAME', value: 'local-service', config_id: 'local-1' },
+        ])
+        assert.deepStrictEqual(environment.entries.filter(({ name }) => name.endsWith('SERVICE_NAME')), [
+          { name: 'OTEL_SERVICE_NAME', value: 'process-service', config_id: undefined },
+          { name: 'DD_SERVICE_NAME', value: 'later-alias', config_id: undefined },
+        ])
+        assert.deepStrictEqual(fleet.entries, [{ name: 'DD_ENV', value: 'fleet-env', config_id: 'fleet-1' }])
+        if (mode === 'paired resolver') {
+          const result = startup.resolveStartup.firstCall.returnValue
+          assert.strictEqual(result?.status, 'complete')
+          assert.deepStrictEqual(result.sources
+            .filter(({ name }) => name === 'DD_SERVICE')
+            .map(({ input_name: inputName }) => inputName), ['DD_SERVICE_NAME', 'OTEL_SERVICE_NAME'])
         }
         assert.strictEqual(config.service, 'process-service')
         assert.strictEqual(config.env, 'fleet-env')
         const entries = updateConfig.lastCall.args[0]
         const processEntry = entries.find(entry => entry.name === 'DD_SERVICE' && entry.origin === 'env_var')
         assert.strictEqual(Object.hasOwn(processEntry, 'config_id'), false)
+        assert.strictEqual(processEntry.value, 'process-service')
         assertConfigUpdateContains(entries, [
           { name: 'DD_SERVICE', value: 'local-service', origin: 'local_stable_config', config_id: 'local-1' },
           { name: 'DD_ENV', value: 'fleet-env', origin: 'fleet_stable_config', config_id: 'fleet-1' },
         ])
       })
+    }
+
+    for (const aliasFirst of [true, false]) {
+      it(`does not serialize a shadowed alias placed ${aliasFirst ? 'before' : 'after'} its canonical key`,
+        () => {
+          const alias = {
+            toJSON () {
+              assert.fail('The shadowed environment value was serialized')
+            },
+          }
+          process.env = {
+            ...process.env,
+            ...(aliasFirst
+              ? { DD_SERVICE_NAME: alias, DD_SERVICE: 'canonical' }
+              : { DD_SERVICE: 'canonical', DD_SERVICE_NAME: alias }),
+          }
+          const startup = {
+            hasStartupResolver: () => true,
+            resolveStartup: sinon.spy(layers => { JSON.stringify(layers) }),
+          }
+          const logChannels = logChannelsWithoutSubscribers()
+
+          const config = getConfig(undefined, { startup, logChannels })
+
+          sinon.assert.calledOnce(startup.resolveStartup)
+          const [[environment]] = startup.resolveStartup.firstCall.args
+          assert.deepStrictEqual(environment.entries.filter(({ name }) => name.startsWith('DD_SERVICE')), [
+            { name: 'DD_SERVICE', value: 'canonical', config_id: undefined },
+          ])
+          assert.strictEqual(config.service, 'canonical')
+        })
     }
 
     for (const source of ['local', 'fleet']) {
@@ -6310,8 +6384,7 @@ apm_configuration_default:
         'node:fs': { readFileSync: () => JSON.stringify({ major: DD_MAJOR, bindings: [] }) },
         '@datadog/libdatadog-extras': { maybeLoad: () => ({ JsConfigResolver: class { request = request } }) },
       })
-      const channelState = { hasSubscribers: false }
-      const logChannels = { warnChannel: channelState, errorChannel: channelState, errorRecordChannel: channelState }
+      const logChannels = logChannelsWithoutSubscribers()
       const readFile = sinon.spy(require('node:fs'), 'readFileSync')
       try {
         const config = getConfig(undefined, { startup, logChannels })
@@ -6350,8 +6423,7 @@ apm_configuration_default:
         hasStartupResolver: () => false,
         resolveStartup: sinon.spy(),
       }
-      const channelState = { hasSubscribers: false }
-      const logChannels = { warnChannel: channelState, errorChannel: channelState, errorRecordChannel: channelState }
+      const logChannels = logChannelsWithoutSubscribers()
 
       const config = getConfig({ env: 'code-env' }, { startup, logChannels })
 

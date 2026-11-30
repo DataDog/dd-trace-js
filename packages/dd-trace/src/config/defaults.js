@@ -285,7 +285,10 @@ for (const [canonicalName, entries] of Object.entries(supportedConfigurations)) 
 
     if (preparedDefaults && Object.hasOwn(preparedDefaults, canonicalName)) {
       const prepared = preparedDefaults[canonicalName]
-      defaults[fullPropertyName] = prepared?.kind === 'map' ? { ...prepared.value } : decodeValue(prepared)
+      const value = decodeValue(prepared)
+      defaults[fullPropertyName] = prepared?.kind === 'map'
+        ? { .../** @type {Record<string, string>} */ (value) }
+        : value
     } else if (entry.default === null) {
       defaults[fullPropertyName] = undefined
     } else {
