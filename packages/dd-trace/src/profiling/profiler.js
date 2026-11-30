@@ -48,13 +48,15 @@ function findWebSpan (startedSpans, spanId) {
  * The OTLP resource of the profiles: the attributes the other OTLP signals send, the SDK's, and what pprof uploads
  * have as tags, as semantic-convention attributes: the process's (process_id and runtime_version), the source code's
  * Git metadata (git.commit.sha and git.repository_url) and the AWS Lambda function's name (functionname). The backend
- * turns them back into those tags. Unset values are left out.
+ * turns them back into those tags. Where the configured resource attributes have the source code's or the function's,
+ * as the other signals send them, they're kept. Unset values are left out.
  *
  * @param {import('../config/config-base')} config
  */
 function buildOtlpResourceAttributes (config) {
+  const resourceAttributes = buildResourceAttributes(config)
   const attributes = {
-    ...buildResourceAttributes(config),
+    ...resourceAttributes,
     'telemetry.sdk.name': 'datadog',
     'telemetry.sdk.language': 'nodejs',
     'telemetry.sdk.version': version,
@@ -62,10 +64,12 @@ function buildOtlpResourceAttributes (config) {
     'process.runtime.name': 'nodejs',
     // Without process.version's "v", as the semantic conventions and the OpenTelemetry SDK have it
     'process.runtime.version': process.versions.node,
-    'faas.name': getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME'),
+    'faas.name': resourceAttributes['faas.name'] ?? getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME'),
   }
   const { commitSHA, repositoryUrl } = getGitMetadata(config)
-  if (repositoryUrl && commitSHA) {
+  const configuredSource = resourceAttributes['vcs.ref.head.revision'] !== undefined ||
+    resourceAttributes['vcs.repository.url.full'] !== undefined
+  if (repositoryUrl && commitSHA && !configuredSource) {
     attributes['vcs.ref.head.revision'] = commitSHA
     attributes['vcs.repository.url.full'] = repositoryUrl
   }

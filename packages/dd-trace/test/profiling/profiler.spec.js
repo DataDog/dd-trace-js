@@ -668,6 +668,57 @@ describe('profiler', function () {
       sinon.assert.calledOnce(exporter.export)
     })
 
+    it('should keep the configured source code and function resource attributes in OTLP profiles', async () => {
+      const pprof = require('@datadog/pprof')
+      initProfiler({
+        '@datadog/pprof': {
+          SourceMapper: SourceMapperStub,
+          setLogger: sinon.stub(),
+          PprofProfileBuilder: FakePprofProfileBuilder,
+          OtelProfilesBuilder: pprof.OtelProfilesBuilder,
+        },
+        '../git_metadata': () => ({ commitSHA: 'abc123', repositoryUrl: 'https://github.com/org/repo' }),
+      })
+      otlp = true
+      const wall = { type: 'wall', unit: 'nanoseconds' }
+      wallProfiler.capture.returns({
+        visit (visitor) {
+          visitor.metadata({ sampleTypes: [wall], periodType: wall, period: 10_000_000, timeNanos: 0n })
+          visitor.end({ hasMissingMapFiles: false })
+          return { hasMissingMapFiles: false }
+        },
+      })
+      profilers = [wallProfiler]
+      // As OTEL_RESOURCE_ATTRIBUTES or DD_TAGS configure them, for every OTLP signal
+      const tags = {
+        service: 'otlp-service',
+        'faas.name': 'configured-function',
+        'vcs.ref.head.revision': 'def456',
+      }
+
+      process.env.AWS_LAMBDA_FUNCTION_NAME = 'lambda-function'
+      try {
+        await profiler.start(makeStartOptions({ service: 'otlp-service', tags }))
+        clock.tick(interval)
+        for (let i = 0; i < 100 && exporter.export.notCalled; i++) {
+          await new Promise(resolve => setImmediate(resolve))
+        }
+      } finally {
+        delete process.env.AWS_LAMBDA_FUNCTION_NAME
+      }
+
+      sinon.assert.calledOnce(exporter.export)
+      const { ExportProfilesServiceRequest } = require(
+        require.resolve('pprof-format/otel', { paths: [path.dirname(require.resolve('@datadog/pprof'))] })
+      )
+      const request = ExportProfilesServiceRequest.decode(exporter.export.firstCall.args[0].otlp)
+      const resource = Object.fromEntries(request.resourceProfiles[0].resource.attributes.map(a => [a.key, a.value]))
+      assert.strictEqual(resource['faas.name'].stringValue, 'configured-function')
+      assert.strictEqual(resource['vcs.ref.head.revision'].stringValue, 'def456')
+      // The resolved Git metadata isn't mixed into the configured source code
+      assert.strictEqual(resource['vcs.repository.url.full'], undefined)
+    })
+
     it('should export a cycle as one OTLP request with OTLP export enabled', async () => {
       const pprof = require('@datadog/pprof')
       initProfiler({
