@@ -161,6 +161,8 @@ let coverageBackfillFiles
 let coverageReporterClass
 let coverageReporterRequire
 let activeTestSuiteAbsolutePath
+/** Whether line coverage caches the instrumented code of the test file that runs, for later runs. */
+let isTestFileCached = true
 let isConsoleErrorWrapped = false
 
 const testContexts = new WeakMap()
@@ -468,6 +470,7 @@ function instrumentTransformResult (transformer, filename, options, result) {
       sourceMap: () => getTransformedSourceMap(result.code, result.sourceMapPath),
       // Instrumented code is cached where Jest caches transformed code, and only when Jest does.
       cacheDirectory: transformer?._config?.cache === false ? undefined : transformer?._config?.cacheDirectory,
+      writeCache: isTestFileCached || filename !== activeTestSuiteAbsolutePath,
     }),
   }
 }
@@ -827,6 +830,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       this.testEnvironmentOptions = getTestEnvironmentOptions(config)
       this.#isLineCoverageEnabled = this.testEnvironmentOptions._ddLineCoverageEnabled === true
       if (this.#isLineCoverageEnabled) getLineCoverage()?.installGlobal(this.global)
+      isTestFileCached = this.testEnvironmentOptions._ddLineCoverageCachesTestFiles !== false
 
       const repositoryRoot = this.testEnvironmentOptions._ddRepositoryRoot
       this.testSuite = getTestSuitePath(context.testPath, rootDir)
@@ -4084,6 +4088,12 @@ function configureTestEnvironment (readConfigsResult) {
     testEnvironmentOptions._ddRepositoryRoot = repositoryRoot
     testEnvironmentOptions._ddTestCodeCoverageEnabled = shouldReportJestSuiteCoverageForTia()
     testEnvironmentOptions._ddLineCoverageEnabled = shouldCollectLineCoverage()
+    if (testEnvironmentOptions._ddLineCoverageEnabled && typeof config.cacheDirectory === 'string') {
+      // A run loads each test file in one process, so the instrumented code of test files serves later runs only:
+      // it is cached when the cache already holds code from an earlier run, as a cache kept between runs does.
+      // Decided here, before the test workers start, so that every worker of the run decides alike.
+      testEnvironmentOptions._ddLineCoverageCachesTestFiles = getLineCoverage().hasCachedCode(config.cacheDirectory)
+    }
 
     return {
       ...config,
@@ -4142,6 +4152,7 @@ const DD_TEST_ENVIRONMENT_OPTION_KEYS = [
   '_ddRepositoryRoot',
   '_ddTestCodeCoverageEnabled',
   '_ddLineCoverageEnabled',
+  '_ddLineCoverageCachesTestFiles',
   '_ddIsFlakyTestRetriesEnabled',
   '_ddFlakyTestRetriesCount',
   '_ddIsDynamicAtrEnabled',

@@ -14,6 +14,17 @@ const { threadId } = require('node:worker_threads')
 const { COLLECTOR_LOOKUP } = require('./collector')
 
 const hrtime = process.hrtime.bigint
+const now = Date.now
+
+/** The directory in a cache directory that holds instrumented code. */
+const CACHE_NAME = 'dd-trace-line-coverage'
+
+/**
+ * How long other processes wait for the process that locked a cache entry to write it. When it takes longer, or
+ * dies, each instruments the code itself.
+ */
+const CACHE_LOCK_TIMEOUT_MS = 2000
+const CACHE_LOCK_TIMEOUT_NS = BigInt(CACHE_LOCK_TIMEOUT_MS) * 1_000_000n
 
 /**
  * What the process that loads this module provides: where debug messages go, and napi-rs's variable that names a
@@ -38,7 +49,18 @@ function configure ({ debug, nativeLibraryPath }) {
 let rootPrefix = ''
 /** @type {Map<string, boolean>} shouldInstrument's answer for each filename, for the current root */
 const shouldInstrumentByFilename = new Map()
-const stats = { files: 0, instrumentNs: 0n, failures: 0, bytesIn: 0, bytesOut: 0, cacheHits: 0, cacheWrites: 0 }
+const stats = {
+  files: 0,
+  instrumentNs: 0n,
+  failures: 0,
+  bytesIn: 0,
+  bytesOut: 0,
+  cacheHits: 0,
+  cacheWrites: 0,
+  // Times this thread found a cache entry locked by another, and how long it waited.
+  cacheWaits: 0,
+  cacheWaitNs: 0n,
+}
 
 /** @type {Map<string, { code: string, instrumented: string }>} */
 const instrumentedByFilename = new Map()
@@ -52,6 +74,9 @@ let isOxcInCacheSalt = false
 
 /** @type {Set<string>} cache directories known to exist */
 const cacheDirectories = new Set()
+
+/** @type {Int32Array | undefined} what a thread that waits for a cache entry sleeps on */
+let sleepCell
 
 /**
  * Where code that no framework caches is kept, for the other processes of a run and for later runs:
@@ -322,7 +347,115 @@ function getInstrumentedCodeKey (cacheDirectory) {
  * @param {string} key
  */
 function getCachePath (directory, key) {
-  return join(directory, 'dd-trace-line-coverage', key.slice(0, 2), key)
+  return join(directory, CACHE_NAME, key.slice(0, 2), key)
+}
+
+/**
+ * Whether `directory` holds instrumented code, as when an earlier run cached code there.
+ *
+ * @param {string} directory a cache directory
+ */
+function hasCachedCode (directory) {
+  try {
+    return statSync(join(directory, CACHE_NAME), { throwIfNoEntry: false })?.isDirectory() === true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * @param {string} file a cache file
+ */
+function makeCacheDirectory (file) {
+  const parent = dirname(file)
+  if (!cacheDirectories.has(parent)) {
+    mkdirSync(parent, { recursive: true })
+    cacheDirectories.add(parent)
+  }
+}
+
+/**
+ * Locks the cache entry `key` while this thread instruments its code, so that the other processes and threads
+ * that load the same code wait for the entry rather than instrument the code too.
+ *
+ * @param {string} directory
+ * @param {string} key
+ * @returns {boolean | undefined} true when this thread took the lock, false when another holds it, undefined when
+ *   the directory cannot hold one
+ */
+function lockCachedCode (directory, key) {
+  const file = getCachePath(directory, key)
+  let isCreating = false
+  try {
+    makeCacheDirectory(file)
+    isCreating = true
+    writeFileSync(`${file}.lock`, String(process.pid), { flag: 'wx' })
+    return true
+  } catch (error) {
+    if (isCreating && error.code === 'EEXIST') return false
+    host.debug('Line coverage could not lock %s: %s', file, error.message)
+  }
+}
+
+/**
+ * @param {string} directory
+ * @param {string} key
+ */
+function unlockCachedCode (directory, key) {
+  try {
+    rmSync(`${getCachePath(directory, key)}.lock`, { force: true })
+  } catch {}
+}
+
+/**
+ * Whether a live process took the lock less than CACHE_LOCK_TIMEOUT_MS ago.
+ *
+ * @param {string} lockFile
+ */
+function isLockHeld (lockFile) {
+  let pid
+  try {
+    const lock = statSync(lockFile, { throwIfNoEntry: false })
+    if (lock === undefined || now() - lock.mtimeMs > CACHE_LOCK_TIMEOUT_MS) return false
+    pid = Number(readFileSync(lockFile, 'utf8'))
+  } catch {
+    return false
+  }
+  // The holder writes its process id once it has created the file. Another thread of this process may hold it.
+  if (!(pid > 0) || pid === process.pid) return true
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error.code === 'EPERM'
+  }
+}
+
+/**
+ * Waits while another process or thread instruments the code of the cache entry `key`.
+ *
+ * @param {string} directory
+ * @param {string} key
+ * @returns {string | undefined} what readCachedCode returns once the entry is written, or undefined when the holder
+ *   of the lock released it without writing the entry, died, or took too long
+ */
+function waitForCachedCode (directory, key) {
+  const lockFile = `${getCachePath(directory, key)}.lock`
+  const start = hrtime()
+  try {
+    for (let poll = 0; ; poll++) {
+      // Checking the holder costs more than reading the entry.
+      if (poll % 8 === 0 && !isLockHeld(lockFile)) return readCachedCode(directory, key)
+      sleepCell ??= new Int32Array(new SharedArrayBuffer(4))
+      Atomics.wait(sleepCell, 0, 0, 1)
+      const code = readCachedCode(directory, key)
+      if (code !== undefined) return code
+      if (hrtime() - start > CACHE_LOCK_TIMEOUT_NS) return
+    }
+  } finally {
+    stats.cacheWaits++
+    stats.cacheWaitNs += hrtime() - start
+  }
 }
 
 /**
@@ -354,11 +487,7 @@ function writeCachedCode (directory, key, code) {
   const file = getCachePath(directory, key)
   const temporary = `${file}.${process.pid}-${threadId}`
   try {
-    const parent = dirname(file)
-    if (!cacheDirectories.has(parent)) {
-      mkdirSync(parent, { recursive: true })
-      cacheDirectories.add(parent)
-    }
+    makeCacheDirectory(file)
     // Readers in other processes see the whole file or none.
     writeFileSync(temporary, `${key}:${code.length}\n${code}`)
     renameSync(temporary, file)
@@ -405,17 +534,26 @@ function getCacheKey (salt, code, filename, isModule, sourceMap) {
  *   Lines are then reported in the original files, and code mapped to no line of a repository file
  *   is not probed.
  * @param {string} [options.cacheDirectory] a directory to keep instrumented code in, for other
- *   processes that instrument the same code
+ *   processes that instrument the same code. While one process instruments code, the others that load the
+ *   same code wait for it.
+ * @param {boolean} [options.writeCache] false to read code from the cache directory but write none there, for code
+ *   that no other process loads before the cache is emptied
  */
-function instrumentSource (code, filename, { isModule = false, reuse = false, sourceMap, cacheDirectory } = {}) {
+function instrumentSource (
+  code,
+  filename,
+  { isModule = false, reuse = false, sourceMap, cacheDirectory, writeCache = true } = {}
+) {
   if (reuse) {
     const cached = instrumentedByFilename.get(filename)
     if (cached !== undefined && cached.code === code) return cached.instrumented
-    const instrumented = instrumentSource(code, filename, { isModule, sourceMap, cacheDirectory })
+    const instrumented = instrumentSource(code, filename, { isModule, sourceMap, cacheDirectory, writeCache })
     instrumentedByFilename.set(filename, { code, instrumented })
     return instrumented
   }
   const start = hrtime()
+  let key
+  let isLocked = false
   try {
     const { createPositionMapper, getSourceMappingUrl, readSourceMapUrl } = require('./source-map')
     if (typeof sourceMap === 'function') sourceMap = sourceMap()
@@ -426,12 +564,21 @@ function instrumentSource (code, filename, { isModule = false, reuse = false, so
       if (url !== undefined && !url.startsWith('data:')) sourceMap = readSourceMapUrl(url, filename)
     }
     const salt = cacheDirectory === undefined ? null : getCacheSalt()
-    let key
     if (salt === null) {
       key = String(nextModuleKey++)
     } else {
       key = getCacheKey(salt, code, filename, isModule, sourceMap)
-      const cached = readCachedCode(cacheDirectory, key)
+      let cached = readCachedCode(cacheDirectory, key)
+      if (cached === undefined && writeCache) {
+        const locked = lockCachedCode(cacheDirectory, key)
+        if (locked === true) {
+          isLocked = true
+          // The holder of an earlier lock may have written the entry since it was read.
+          cached = readCachedCode(cacheDirectory, key)
+        } else if (locked === false) {
+          cached = waitForCachedCode(cacheDirectory, key)
+        }
+      }
       if (cached !== undefined) {
         stats.cacheHits++
         return cached === '' ? code : cached
@@ -464,7 +611,9 @@ function instrumentSource (code, filename, { isModule = false, reuse = false, so
       isSourceInitialiser,
     })
     // The salt is dropped when the parser it names fails to load.
-    if (salt !== null && cacheSalt !== null) writeCachedCode(cacheDirectory, key, result ? result.code : '')
+    if (writeCache && salt !== null && cacheSalt !== null) {
+      writeCachedCode(cacheDirectory, key, result ? result.code : '')
+    }
     if (!result) return code
     stats.files++
     stats.bytesIn += code.length
@@ -475,6 +624,8 @@ function instrumentSource (code, filename, { isModule = false, reuse = false, so
     host.debug('Line coverage could not instrument %s: %s', filename, error.message)
     return code
   } finally {
+    // After the entry is written, so that whoever takes the lock next finds the entry.
+    if (isLocked) unlockCachedCode(cacheDirectory, key)
     stats.instrumentNs += hrtime() - start
   }
 }
@@ -522,6 +673,7 @@ module.exports = {
   getParserInUse,
   getRepositoryFile,
   getRootPrefix,
+  hasCachedCode,
   instrumentSource,
   isInstrumented,
   setRoot,
