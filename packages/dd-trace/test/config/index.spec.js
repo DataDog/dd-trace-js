@@ -3246,6 +3246,18 @@ describe('Config', () => {
     assert.strictEqual(config.remoteConfig.pollInterval, -Infinity)
   })
 
+  it('should preserve negative zero in numeric programmatic options', () => {
+    const config = getConfig({
+      flushInterval: -0,
+      remoteConfig: { pollInterval: -0 },
+      service: -0,
+    })
+
+    assert.strictEqual(config.flushInterval, -0)
+    assert.strictEqual(config.remoteConfig.pollInterval, -0)
+    assert.strictEqual(config.service, '0')
+  })
+
   it('should reject non-finite dynamic instrumentation evaluation timeouts', () => {
     process.env.DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS = 'Infinity'
 

@@ -271,8 +271,17 @@ function resolvePortableOptions (entries, root) {
       encoded = { kind: 'string', value }
     } else if (typeof value === 'boolean') {
       encoded = { kind: 'boolean', value }
-    } else if (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)) {
-      encoded = { kind: 'number', value }
+    } else if (typeof value === 'number') {
+      if (Number.isFinite(value)) {
+        if (Object.is(value, -0) && (entry.type === 'INT' || entry.type === 'DECIMAL')) {
+          // JSON serializes negative zero as zero. The core's numeric parser can preserve the sign.
+          encoded = { kind: 'string', value: '-0' }
+        } else {
+          encoded = { kind: 'number', value }
+        }
+      } else if (!Number.isNaN(value)) {
+        encoded = { kind: 'number', value: value < 0 ? '-Infinity' : 'Infinity' }
+      }
     }
     if (encoded) {
       inputs ??= []
