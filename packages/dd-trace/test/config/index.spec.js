@@ -6120,7 +6120,9 @@ apm_configuration_default:
           'config_id: fleet-1\napm_configuration_default:\n  DD_ENV: fleet-env\n',
         )
         process.env.DD_SERVICE = 'process-service'
-        const startup = mode === 'installed resolver' ? undefined : { resolveStartup: sinon.stub() }
+        const startup = mode === 'installed resolver'
+          ? undefined
+          : { hasStartupResolver: () => true, resolveStartup: sinon.stub() }
         if (mode === 'native snapshot') {
           startup.resolveStartup.returns({
             status: 'complete',
@@ -6259,6 +6261,96 @@ apm_configuration_default:
       } finally {
         warnChannel.unsubscribe(subscriber)
       }
+    })
+
+    it('reuses each environment host result when batch resume fails', () => {
+      const missing = path.join(tempDir, 'missing.json')
+      const processTemplate = path.join(tempDir, 'process.html')
+      const fleetTemplate = path.join(tempDir, 'fleet.html')
+      const html = 'DD_APPSEC_HTTP_BLOCKED_TEMPLATE_HTML'
+      const json = 'DD_APPSEC_HTTP_BLOCKED_TEMPLATE_JSON'
+      fs.writeFileSync(processTemplate, 'process response')
+      fs.writeFileSync(fleetTemplate, 'fleet response')
+      fs.writeFileSync(localConfigPath, `apm_configuration_default:\n  ${json}: ${JSON.stringify(missing)}\n`)
+      fs.writeFileSync(fleetConfigPath, [
+        'config_id: fleet-template',
+        'apm_configuration_default:',
+        `  ${html}: ${JSON.stringify(fleetTemplate)}\n`,
+      ].join('\n'))
+      process.env[html] = processTemplate
+      process.env.DD_ENV = 'batch-fallback'
+
+      const request = sinon.stub()
+      request.onFirstCall().returns(Buffer.from(JSON.stringify({
+        status: 'pending',
+        requests: [
+          { slot: 0, key: json, origin: 'local_stable_config', value: { kind: 'string', value: missing } },
+          { slot: 0, key: html, origin: 'env_var', value: { kind: 'string', value: processTemplate } },
+          { slot: 0, key: html, origin: 'fleet_stable_config', value: { kind: 'string', value: fleetTemplate } },
+        ],
+      })))
+      request.onSecondCall().callsFake(() => {
+        fs.rmSync(processTemplate)
+        fs.rmSync(fleetTemplate)
+        return Buffer.from(JSON.stringify({ status: 'error', message: 'resume failed' }))
+      })
+      const loadStartup = proxyquire.noPreserveCache()
+      const startup = loadStartup('../../src/config/startup', {
+        'node:fs': { readFileSync: () => JSON.stringify({ major: DD_MAJOR, bindings: [] }) },
+        '@datadog/libdatadog-extras': { maybeLoad: () => ({ JsConfigResolver: class { request = request } }) },
+      })
+      const channelState = { hasSubscribers: false }
+      const logChannels = { warnChannel: channelState, errorChannel: channelState, errorRecordChannel: channelState }
+      const readFile = sinon.spy(require('node:fs'), 'readFileSync')
+      try {
+        const config = getConfig(undefined, { startup, logChannels })
+
+        assert.strictEqual(config.appsec[html], 'fleet response')
+        assert.strictEqual(config.getOrigin(`appsec.${html}`), 'fleet_stable_config')
+        assert.strictEqual(config.appsec[json], undefined)
+        assert.strictEqual(config.env, 'batch-fallback')
+        for (const file of [missing, processTemplate, fleetTemplate]) {
+          sinon.assert.calledOnce(readFile.withArgs(file))
+        }
+        sinon.assert.calledTwice(request)
+        const [initial, resume] = request.args.map(([buffer]) => JSON.parse(buffer.toString()))
+        assert.strictEqual(initial.operation, 'resolve_once')
+        assert.strictEqual(resume.operation, 'resume')
+        assert.deepStrictEqual(resume.outcomes, [
+          { status: 'reject' },
+          { status: 'accept', value: { kind: 'host', value: 0 } },
+          { status: 'accept', value: { kind: 'host', value: 1 } },
+        ])
+        assertConfigUpdateContains(updateConfig.lastCall.args[0], [
+          { name: html, value: processTemplate, origin: 'env_var' },
+          { name: html, value: fleetTemplate, origin: 'fleet_stable_config', config_id: 'fleet-template' },
+        ])
+      } finally {
+        readFile.restore()
+      }
+    })
+
+    it('uses the tracer path directly when the startup resolver is unavailable', () => {
+      process.env.DD_ENV = 'process-env'
+      const startup = {
+        getCoreArtifacts: () => ({
+          config: { codeRules: { DD_ENV: { definitions: [{ type: 'string', configurationNames: ['env'] }] } } },
+        }),
+        hasStartupResolver: () => false,
+        resolveStartup: sinon.spy(),
+      }
+      const channelState = { hasSubscribers: false }
+      const logChannels = { warnChannel: channelState, errorChannel: channelState, errorRecordChannel: channelState }
+
+      const config = getConfig({ env: 'code-env' }, { startup, logChannels })
+
+      assert.strictEqual(config.env, 'code-env')
+      assert.strictEqual(config.getOrigin('env'), 'code')
+      assertConfigUpdateContains(updateConfig.lastCall.args[0], [
+        { name: 'DD_ENV', value: 'process-env', origin: 'env_var' },
+        { name: 'DD_ENV', value: 'code-env', origin: 'code' },
+      ])
+      sinon.assert.notCalled(startup.resolveStartup)
     })
 
     it('should normalize stable site and OTLP protocol configuration', () => {
