@@ -74,6 +74,17 @@ describe('line coverage of compiled code that moves the source\'s top level into
     assert.deepStrictEqual(lines, { 'noop.ts': [1] })
   })
 
+  it('gives the line of a one-line arrow to the test that calls it when SWC maps its body to its start', () => {
+    // SWC maps the start of `() => {}` and the brace of its body to the same column, which tells nothing of
+    // where the body starts in the source.
+    const lines = runTest('swc 1.15.41', {
+      loadFirst: ['arrow.ts'],
+      test: load => load('arrow.ts').noop(),
+    })
+
+    assert.deepStrictEqual(lines, { 'arrow.ts': [1] })
+  })
+
   it('reads the source from its file when the source map does not include its text', () => {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'line-coverage-')))
     try {
