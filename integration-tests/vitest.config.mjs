@@ -49,6 +49,14 @@ if (process.env.VITEST_THROWING_REPORTER) {
   config.test.reporters.push('./ci-visibility/vitest-reporter-throws.mjs')
 }
 
+if (process.env.VITEST_EXTERNAL_DEPS) {
+  config.test.server = {
+    deps: {
+      external: [new RegExp(process.env.VITEST_EXTERNAL_DEPS)],
+    },
+  }
+}
+
 if (process.env.VITEST_PRESERVE_SYMLINKS) {
   config.resolve = {
     preserveSymlinks: true,

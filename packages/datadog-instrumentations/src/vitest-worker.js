@@ -70,6 +70,7 @@ const EFD_SUITE_ADMISSION_TIMEOUT_MS = 5000
 const logSubmissionFlushCh = channel('ci:log-submission:flush')
 // Line coverage: the plugin instruments modules and routes executed lines to tests and suite setups.
 const lineCoverageInstrumentCh = channel('ci:vitest:line-coverage:instrument')
+const lineCoverageExternalModuleCh = channel('ci:vitest:line-coverage:external-module')
 const lineCoverageSuiteSetupStartCh = channel('ci:vitest:line-coverage:suite-setup:start')
 const lineCoverageSuiteSetupFinishCh = channel('ci:vitest:line-coverage:suite-setup:finish')
 const lineCoverageTestFinishCh = channel('ci:vitest:line-coverage:test:finish')
@@ -1165,8 +1166,9 @@ addHook({
  * @param {string | undefined} filename
  * @param {object | undefined} vm the module evaluator's vm options, for vm pools
  * @param {string | undefined} sourceMap the map as JSON, when the runner hands it over apart from the code
+ * @param {boolean} [reportsExternalModules] whether the runner reports each module it leaves to Node's loader
  */
-function instrumentForLineCoverage (code, filename, vm, sourceMap) {
+function instrumentForLineCoverage (code, filename, vm, sourceMap, reportsExternalModules = false) {
   if (typeof filename !== 'string' || lineCoverageRoot === undefined) return code
   const ctx = {
     code,
@@ -1174,6 +1176,7 @@ function instrumentForLineCoverage (code, filename, vm, sourceMap) {
     sourceMap,
     realm: vm?.context,
     repositoryRoot: lineCoverageRoot,
+    reportsExternalModules,
   }
   lineCoverageInstrumentCh.publish(ctx)
   return ctx.code
@@ -1186,10 +1189,20 @@ addHook({
   file: 'dist/module-evaluator.js',
 }, (evaluatorModule) => {
   const prototype = evaluatorModule.VitestModuleEvaluator?.prototype
+  // Modules the runner does not evaluate itself, it imports through Node's loader.
+  const reportsExternalModules = typeof prototype?.runExternalModule === 'function'
+  if (reportsExternalModules) {
+    shimmer.wrap(prototype, 'runExternalModule', runExternalModule => function (id) {
+      if (lineCoverageRoot !== undefined && lineCoverageExternalModuleCh.hasSubscribers) {
+        lineCoverageExternalModuleCh.publish({ id })
+      }
+      return runExternalModule.apply(this, arguments)
+    })
+  }
   if (typeof prototype?.runInlinedModule === 'function') {
     shimmer.wrap(prototype, 'runInlinedModule', runInlinedModule => function (context, code, module) {
       if (lineCoverageInstrumentCh.hasSubscribers) {
-        code = instrumentForLineCoverage(code, module?.file, this.vm, module?.meta?.sourceMap)
+        code = instrumentForLineCoverage(code, module?.file, this.vm, module?.meta?.sourceMap, reportsExternalModules)
       }
       return runInlinedModule.call(this, context, code, module)
     })
