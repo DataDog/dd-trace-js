@@ -3,11 +3,22 @@
 const { EventEmitter } = require('events')
 const { setImmediate: yieldToEventLoop } = require('node:timers/promises')
 const dc = require('dc-polyfill')
+const { version } = require('../../../../package.json')
+const {
+  getAzureAppMetadata,
+  getAzureFunctionMetadata,
+  getAzureResourceAttributesFromMetadata,
+} = require('../azure_metadata')
 const crashtracker = require('../crashtracking')
+const { getEnvironmentVariable } = require('../config/helper')
+const getGitMetadata = require('../git_metadata')
 const log = require('../log')
+const { transformAttributes } = require('../opentelemetry/otlp/attributes')
+const { buildResourceAttributes } = require('../opentelemetry/resource-attributes')
+const { getIsAzureFunction } = require('../serverless')
 const { buildProfilingRuntime, getProfilingTags } = require('./config')
 const { snapshotKinds } = require('./constants')
-const { threadNamePrefix } = require('./profilers/shared')
+const { createOtelLinkExtractor, encodeProfileAsync, threadNamePrefix } = require('./profilers/shared')
 const { isWebServerSpan, endpointNameFromTags, getStartedSpans } = require('./webspan-utils')
 
 const profileSubmittedChannel = dc.channel('datadog:profiling:profile-submitted')
@@ -27,12 +38,75 @@ function findWebSpan (startedSpans, spanId) {
   return false
 }
 
-const MISSING_SOURCE_MAPS_TOKEN = 'dd:has-missing-map-files'
+/** @typedef {import('@datadog/pprof').CapturedProfile} CapturedProfile */
+/** @typedef {import('./config').ProfilingProfiler} ProfilingProfiler */
+/** @typedef {{ profiler: ProfilingProfiler, captured: CapturedProfile, info: unknown }} Capture */
+/**
+ * Profiles that are built together, and the builder of their encoded payload: a pprof or an OTLP one.
+ *
+ * @typedef {{
+ *   captures: Capture[],
+ *   builder: import('@datadog/pprof').PprofProfileBuilder | import('@datadog/pprof').OtelProfilesBuilder,
+ * }} Batch
+ */
 
-function profileHasMissingSourceMaps (profile) {
-  const strings = profile?.stringTable?.strings
-  if (!strings) return false
-  return profile.comment?.some(idx => strings[idx] === MISSING_SOURCE_MAPS_TOKEN) ?? false
+/**
+ * The OTLP resource of the profiles: the attributes the other OTLP signals send, the SDK's, and what pprof uploads
+ * have as tags, as semantic-convention attributes: the process's (process_id and runtime_version), the source code's
+ * Git metadata (git.commit.sha and git.repository_url), the AWS Lambda function's name (functionname) and the Azure
+ * App Service or Functions metadata (aas.*). The backend turns them back into those tags. Where the configured
+ * resource attributes have the source code's, the function's or the Azure ones, as the other signals send them, they're
+ * kept. Unset values are left out.
+ *
+ * @param {import('../config/config-base')} config
+ */
+function buildOtlpResourceAttributes (config) {
+  const resourceAttributes = buildResourceAttributes(config)
+  const azureMetadata = getIsAzureFunction() ? getAzureFunctionMetadata() : getAzureAppMetadata()
+  const attributes = {
+    ...getAzureResourceAttributesFromMetadata(azureMetadata),
+    ...resourceAttributes,
+    'telemetry.sdk.name': 'datadog',
+    'telemetry.sdk.language': 'nodejs',
+    'telemetry.sdk.version': version,
+    'process.pid': process.pid,
+    'process.runtime.name': 'nodejs',
+    // Without process.version's "v", as the semantic conventions and the OpenTelemetry SDK have it
+    'process.runtime.version': process.versions.node,
+    'faas.name': resourceAttributes['faas.name'] ?? getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME'),
+  }
+  const { commitSHA, repositoryUrl } = getGitMetadata(config)
+  const configuredSource = resourceAttributes['vcs.ref.head.revision'] !== undefined ||
+    resourceAttributes['vcs.repository.url.full'] !== undefined
+  if (repositoryUrl && commitSHA && !configuredSource) {
+    attributes['vcs.ref.head.revision'] = commitSHA
+    attributes['vcs.repository.url.full'] = repositoryUrl
+  }
+  for (const [key, value] of Object.entries(attributes)) {
+    if (value === undefined || value === null) {
+      delete attributes[key]
+    }
+  }
+  return transformAttributes(attributes)
+}
+
+// The eBPF host profiler's names of the sample types it shares with pprof profiles, so OTLP profiles of a measure have
+// one name whichever profiler made them. Wall time, which it doesn't have, is named the same way as CPU time.
+const OTLP_SAMPLE_TYPE_NAMES = new Map([
+  ['wall/nanoseconds', 'wall-time'],
+  ['cpu/nanoseconds', 'cpu-time'],
+  ['inuse_objects/count', 'heap-live-samples'],
+  ['inuse_space/bytes', 'heap-live-size'],
+  ['alloc_objects/count', 'alloc-samples'],
+  ['alloc_space/bytes', 'alloc-size'],
+])
+
+/**
+ * @param {{ type: string, unit: string }} sampleType
+ * @returns {{ type: string, unit: string }}
+ */
+function renameOtlpSampleType ({ type, unit }) {
+  return { type: OTLP_SAMPLE_TYPE_NAMES.get(`${type}/${unit}`) ?? type, unit }
 }
 
 function processInfo (infos, info, type) {
@@ -62,6 +136,7 @@ class Profiler extends EventEmitter {
   #exporters
   #flushInterval
   #lastStart
+  #otlp = false
   #profileSeq = 0
   #profilers
   #spanFinishListener
@@ -219,9 +294,10 @@ class Profiler extends EventEmitter {
     }
 
     try {
-      const { tags: snapshotTags, exporters, flushInterval, profilers, uploadCompression, systemInfoReport } =
+      const { tags: snapshotTags, exporters, flushInterval, profilers, uploadCompression, systemInfoReport, otlp } =
         buildProfilingRuntime(config)
       this.#config = config
+      this.#otlp = otlp
       this.#exporters = exporters
       this.#flushInterval = flushInterval
       this.#profilers = profilers
@@ -303,6 +379,7 @@ class Profiler extends EventEmitter {
       return false
     }
 
+    this.emit('enabledChanged')
     return true
   }
 
@@ -353,6 +430,8 @@ class Profiler extends EventEmitter {
     if (!this.enabled) return
 
     this.#enabled = false
+    // Also emitted when the profiler stops itself, e.g. after a failed collection.
+    this.emit('enabledChanged')
 
     if (this.#spanFinishListener !== undefined) {
       spanFinishedChannel.unsubscribe(this.#spanFinishListener)
@@ -416,18 +495,18 @@ class Profiler extends EventEmitter {
       const startDate = this.#lastStart
       const endDate = new Date()
       const snapshotTags = this.#currentSnapshotTags
-      const profiles = []
-
+      const captures = []
       crashtracker.withProfilerSerializing(() => {
-        // collect profiles synchronously so that profilers can be safely stopped asynchronously
+        // Capture profiles synchronously so that profilers can be safely stopped asynchronously. Only
+        // what has to happen now does; visiting the profiles, which normalizes them, is deferred.
         for (const profiler of this.#profilers) {
           const info = profiler.getInfo()
-          const profile = profiler.profile(restart, startDate, endDate)
+          const captured = profiler.capture(restart, startDate, endDate)
           if (!restart) {
             log.debug('Stopped %s profiler in %s thread', profiler.type, threadNamePrefix)
           }
-          if (!profile) continue
-          profiles.push({ profiler, profile, info })
+          if (!captured) continue
+          captures.push({ profiler, captured, info })
         }
       })
 
@@ -436,57 +515,147 @@ class Profiler extends EventEmitter {
         this._capture(this._timeoutInterval, endDate)
       }
 
-      let hasEncoded = false
+      if (captures.length === 0) return
 
-      const encodedProfiles = {}
-      const infos = this.#createInitialInfos()
-      const compressionFn = this.#getCompressionFn()
-
-      // encode and export asynchronously
-      const encodeProfile = async ({ profiler, profile, info }) => {
-        try {
-          const encoded = await profiler.encode(profile)
-          const compressed = encoded instanceof Buffer && compressionFn !== undefined
-            ? await compressionFn(encoded, this.#compressionOptions)
-            : encoded
-          encodedProfiles[profiler.type] = compressed
-          if (profileHasMissingSourceMaps(profile)) {
-            infos.hasMissingSourceMaps = true
-          }
-          processInfo(infos, info, profiler.type)
-          // eslint-disable-next-line eslint-rules/eslint-log-printf-style
-          log.debug(() => {
-            const profileJson = JSON.stringify(profile, (_, value) => {
-              return typeof value === 'bigint' ? value.toString() : value
-            })
-            return `Collected ${profiler.type} profile: ` + profileJson
-          })
-          hasEncoded = true
-        } catch (error) {
-          // If encoding one of the profile types fails, we should still try to
-          // encode and submit the other profile types.
-          log.error(error)
-        }
-      }
-
-      const encodings = []
-      for (const profile of profiles) {
-        // Separate synchronous encoder prefixes without waiting for compression/export to finish.
-        // eslint-disable-next-line no-await-in-loop -- Encoder starts must yield, not their entire async tasks.
-        await yieldToEventLoop()
-        encodings.push(encodeProfile(profile))
-      }
-      await Promise.all(encodings)
-
-      if (hasEncoded) {
-        await this.#submit(encodedProfiles, infos, startDate, endDate, snapshotTags, snapshotKind)
-        profileSubmittedChannel.publish()
-        log.debug('Submitted profiles')
-      }
+      await this.#submitCaptures(captures, startDate, endDate, snapshotTags, snapshotKind)
     } catch (error) {
       log.error(error)
       this.#stop()
     }
+  }
+
+  #createOtlpBuilder () {
+    const { OtelProfilesBuilder } = require('@datadog/pprof')
+    return new OtelProfilesBuilder({
+      resourceAttributes: buildOtlpResourceAttributes(this.#config),
+      scope: { name: 'dd-trace-js', version },
+      // Only frames for server-side unminification carry their columns, as in pprof uploads
+      columns: 'missing-source-maps',
+      extractLink: createOtelLinkExtractor(),
+      renameSampleType: renameOtlpSampleType,
+    })
+  }
+
+  /**
+   * Submits a cycle's captured profiles, built in batches, each with its own builder: as pprof, a
+   * batch for each profile, built as its profiler's pprofBuilderOptions tell; as OTLP, one batch, a
+   * request in which the profiles share the dictionary. Each visit of a profile into its batch's
+   * builder, which normalizes it, and each batch's building and encoding start after a yield to the
+   * event loop, as they start with synchronous work; encodings then proceed concurrently. A profile
+   * whose visit fails is left out, and so is a batch whose encoding fails, with their profilers' infos.
+   *
+   * @param {Capture[]} captures
+   * @param {Date} start
+   * @param {Date} end
+   * @param {Record<string, string|number|boolean|undefined>} snapshotTags
+   * @param {string} snapshotKind
+   */
+  async #submitCaptures (captures, start, end, snapshotTags, snapshotKind) {
+    // OTLP requests aren't compressed yet
+    const compressionFn = this.#otlp ? undefined : this.#getCompressionFn()
+    const encodings = []
+    const encodedBatches = []
+    for (const batch of this.#createBatches(captures)) {
+      // eslint-disable-next-line no-await-in-loop -- Visits must yield, between them and to the encoders.
+      const visit = await this.#visitBatch(batch)
+      if (visit === undefined) continue
+      // eslint-disable-next-line no-await-in-loop -- Encoder starts must yield, not their entire async tasks.
+      await yieldToEventLoop()
+      encodings.push(this.#encodeBatch(batch, compressionFn).then(
+        encoded => { encodedBatches.push({ batch, visit, encoded }) },
+        // If one of the batches fails, we should still try to encode and submit the others.
+        error => { log.error(error) }
+      ))
+    }
+    await Promise.all(encodings)
+    if (encodedBatches.length === 0) return
+
+    const infos = this.#createInitialInfos()
+    const profiles = {}
+    let otlp
+    for (const { batch, visit, encoded } of encodedBatches) {
+      if (visit.hasMissingMapFiles) {
+        infos.hasMissingSourceMaps = true
+      }
+      for (const { profiler, info } of visit.captures) {
+        processInfo(infos, info, profiler.type)
+      }
+      if (this.#otlp) {
+        otlp = encoded
+      } else {
+        profiles[batch.captures[0].profiler.type] = encoded
+      }
+    }
+    await this.#submit(profiles, infos, start, end, snapshotTags, snapshotKind, otlp)
+    profileSubmittedChannel.publish()
+    log.debug(this.#otlp ? 'Submitted OTLP profiles' : 'Submitted profiles')
+  }
+
+  /**
+   * @param {Capture[]} captures
+   * @returns {Batch[]}
+   */
+  #createBatches (captures) {
+    if (this.#otlp) {
+      return [{ captures, builder: this.#createOtlpBuilder() }]
+    }
+    const { PprofProfileBuilder } = require('@datadog/pprof')
+    return captures.map(capture => ({
+      captures: [capture],
+      builder: new PprofProfileBuilder(capture.profiler.pprofBuilderOptions),
+    }))
+  }
+
+  /**
+   * Visits a batch's profiles into its builder, each after a yield to the event loop. A profile whose
+   * visit fails is left out: the OTLP builder only adds a visit's profiles when it completes, and a pprof
+   * batch has no other profile.
+   *
+   * @param {Batch} batch
+   * @returns {Promise<{ captures: Capture[], hasMissingMapFiles: boolean } | undefined>} the captures
+   *   that were visited, or undefined if none was
+   */
+  async #visitBatch ({ captures, builder }) {
+    const visited = []
+    let hasMissingMapFiles = false
+    for (const capture of captures) {
+      // eslint-disable-next-line no-await-in-loop -- Each visit is synchronous work to separate.
+      await yieldToEventLoop()
+      try {
+        if (capture.captured.visit(builder.visitor()).hasMissingMapFiles) {
+          hasMissingMapFiles = true
+        }
+        visited.push(capture)
+      } catch (error) {
+        log.error(error)
+      }
+    }
+    return visited.length === 0 ? undefined : { captures: visited, hasMissingMapFiles }
+  }
+
+  /**
+   * Builds and encodes a batch, and compresses it with the compression function, if any.
+   *
+   * @param {Batch} batch
+   * @param {((buffer: Buffer, options: unknown) => Promise<Buffer>) | undefined} compressionFn
+   * @returns {Promise<Buffer>}
+   */
+  async #encodeBatch ({ captures, builder }, compressionFn) {
+    const built = builder.build()
+    const encoded = await encodeProfileAsync(built)
+    const compressed = compressionFn === undefined
+      ? encoded
+      : await compressionFn(encoded, this.#compressionOptions)
+    if (!this.#otlp) {
+      // eslint-disable-next-line eslint-rules/eslint-log-printf-style
+      log.debug(() => {
+        const profileJson = JSON.stringify(built, (_, value) => {
+          return typeof value === 'bigint' ? value.toString() : value
+        })
+        return `Collected ${captures[0].profiler.type} profile: ` + profileJson
+      })
+    }
+    return compressed
   }
 
   /**
@@ -496,8 +665,9 @@ class Profiler extends EventEmitter {
    * @param {Date} end
    * @param {Record<string, string|number|boolean|undefined>} snapshotTags
    * @param {string} snapshotKind
+   * @param {Buffer} [otlp] - The cycle's encoded OTLP request, in place of pprof profiles
    */
-  #submit (profiles, infos, start, end, snapshotTags, snapshotKind) {
+  async #submit (profiles, infos, start, end, snapshotTags, snapshotKind, otlp) {
     // Flatten endpoint counts
     const endpointCounts = {}
     for (const [endpoint, { count }] of this.#endpointCounts) {
@@ -511,13 +681,16 @@ class Profiler extends EventEmitter {
       ? [...this.#customLabelKeys]
       : undefined
     const exportSpec = { profiles, infos, start, end, tags: snapshotTags, endpointCounts, customAttributes }
+    if (otlp !== undefined) {
+      exportSpec.otlp = otlp
+    }
     const tasks = this.#exporters.map(exporter =>
       exporter.export(exportSpec).catch(error => {
         log.warn(error)
       })
     )
 
-    return Promise.all(tasks)
+    await Promise.all(tasks)
   }
 }
 

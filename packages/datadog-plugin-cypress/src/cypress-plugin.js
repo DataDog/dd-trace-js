@@ -1576,13 +1576,13 @@ class CypressPlugin {
       return
     }
     // Recovered screenshot-only tests must finish before the run closes any remaining trace spans.
-    const finalizeRun = () => this.#finalizeRun(suiteStats, error, hasPendingVideoSpans)
+    const finalizeRun = () => this.#finalizeRun(suiteStats, error, hasPendingVideoSpans, !videoUploadsPromise)
     const finalizationPromise = pendingFinalizations.length > 0
       ? Promise.all(pendingFinalizations).then(finalizeRun)
       : finalizeRun()
     if (videoUploadsPromise) {
       return Promise.all([videoUploadsPromise, finalizationPromise])
-        .then(() => this.#flushExporter(false))
+        .then(() => this.#flushExporter(true))
     }
     return finalizationPromise
   }
@@ -1593,9 +1593,10 @@ class CypressPlugin {
    * @param {object|undefined} suiteStats - Cypress run statistics
    * @param {Error|undefined} error - Run finalization error
    * @param {boolean} [hasPendingVideoSpans] - Whether video-owned spans will finish during finalization
+   * @param {boolean} [closeRun] - Whether to close the Cypress run and telemetry lifecycle on this flush
    * @returns {Promise<null>}
    */
-  #finalizeRun (suiteStats, error, hasPendingVideoSpans = false) {
+  #finalizeRun (suiteStats, error, hasPendingVideoSpans = false, closeRun = true) {
     if (this.testSessionSpan && this.testModuleSpan) {
       const testStatus = error ? 'fail' : getSessionStatus(suiteStats, this.testSuiteStatuses)
       const hasNoTests = suiteStats?.totalTests === 0 ||
@@ -1658,7 +1659,7 @@ class CypressPlugin {
       }
     }
 
-    return this.#flushExporter(true)
+    return this.#flushExporter(closeRun)
   }
 
   /**
