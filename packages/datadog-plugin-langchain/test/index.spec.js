@@ -1,7 +1,6 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { createRequire } = require('node:module')
 const { inspect } = require('node:util')
 
 const { after, before, beforeEach, describe, it } = require('mocha')
@@ -16,7 +15,6 @@ const isDdTrace = iastFilter.isDdTrace
 
 describe('Plugin', () => {
   let langchainOpenai
-  let langchainOpenaiPath
   let langchainAnthropic
   let langchainGoogleGenAI
 
@@ -151,7 +149,6 @@ describe('Plugin', () => {
       beforeEach(() => {
         langchainOpenai = require(`../../../versions/langchain@${version}`)
           .get('@langchain/openai')
-        langchainOpenaiPath = require(`../../../versions/langchain@${version}`).getPath('@langchain/openai')
         langchainAnthropic = require(`../../../versions/@langchain/anthropic@${version}`).get()
 
         langchainAnthropicVersion = require(`../../../versions/@langchain/anthropic@${version}`).version()
@@ -597,12 +594,6 @@ describe('Plugin', () => {
         it('instruments a chain with a JSON output parser and tags it correctly', async function () {
           if (!langchainOutputParsers.JsonOutputParser) this.skip()
 
-          // @langchain/core >=1.5 reads `contentBlocks` from the generated message. The model here comes from
-          // an older @langchain/openai with its own core copy, whose messages lack it, so the parser throws.
-          const requireFromModel = createRequire(langchainOpenaiPath)
-          const modelCore = requireFromModel('@langchain/core/messages')
-          if (!('contentBlocks' in modelCore.AIMessage.prototype) && semifies(realVersion, '>=1.5.0')) this.skip()
-
           const checkTraces = agent
             .assertSomeTraces(traces => {
               const spans = traces[0]
@@ -618,7 +609,14 @@ describe('Plugin', () => {
           const parser = new langchainOutputParsers.JsonOutputParser()
           const model = getLangChainOpenAiClient('chat', { model: 'gpt-3.5-turbo' })
 
-          const chain = model.pipe(parser)
+          // The chat model comes from a @langchain/openai pinned for the VCR cassettes, with its own older
+          // @langchain/core. Rebuild its message with the tested core, since the parser of @langchain/core >=1.5
+          // reads `contentBlocks`, which messages of the older core lack.
+          const toTestedCoreMessage = new langchainRunnables.RunnableLambda({
+            func: message => new langchainMessages.AIMessage({ content: message.content }),
+          })
+
+          const chain = model.pipe(toTestedCoreMessage).pipe(parser)
 
           const response = await chain.invoke('Generate a JSON object with name and age.')
           assert.ok(
