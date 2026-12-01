@@ -778,7 +778,7 @@ class FakeCiVisIntake extends FakeAgent {
             return
           }
           Promise.resolve()
-            .then(() => onMatch(message))
+            .then(() => isSettled() ? undefined : onMatch(message))
             .then(resolve, reject)
         }
       })

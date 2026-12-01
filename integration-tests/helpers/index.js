@@ -1550,11 +1550,18 @@ function createParallelIt (
     }
   }
 
+  function isTimeoutExpanded (previousTimeoutMs, nextTimeoutMs) {
+    if (previousTimeoutMs === nextTimeoutMs) return false
+    if (nextTimeoutMs === 0) return previousTimeoutMs > 0
+    return previousTimeoutMs > 0 && nextTimeoutMs > previousTimeoutMs
+  }
+
   function startNow (entry, state, resolve, reject) {
     const runToken = {}
     entry.runToken = runToken
     entry.done = false
     entry.rejected = false
+    entry.timedOut = false
     entry.armWaitTimeout = null
     state.active++
     state.activeEntries.add(entry)
@@ -1573,6 +1580,7 @@ function createParallelIt (
       }
       if (entry.runToken === runToken) {
         entry.abort = null
+        entry.updateTimeout = null
         entry.done = true
         if (isError) entry.rejected = true
       }
@@ -1580,7 +1588,9 @@ function createParallelIt (
       state.active--
       if (isError) {
         reject(value)
-        recordBailFailure(entry, state)
+        if (!controller.signal.aborted) {
+          recordBailFailure(entry, state)
+        }
         // Give Mocha a chance to enqueue a retry before another scenario
         // consumes the freed slot. A terminal failure resumes the queue on
         // the next turn without delaying successful scenarios.
@@ -1598,6 +1608,10 @@ function createParallelIt (
         return entry.abortPromise
       }
       if (settled) return Promise.resolve()
+      if (timeoutId) {
+        clearTimeout(timeoutId)
+        timeoutId = undefined
+      }
       recordBailFailure(entry, state)
       const timeoutError = reason || new Error(`Timeout of ${entry.timeoutMs}ms exceeded.`)
       if (!controller.signal.aborted) {
@@ -1619,14 +1633,31 @@ function createParallelIt (
       }
       return abortPromise
     }
+
+    const armRunTimeout = () => {
+      if (timeoutId) {
+        clearTimeout(timeoutId)
+        timeoutId = undefined
+      }
+      if (settled || controller.signal.aborted || entry.timeoutMs <= 0) return
+      const activeTimeoutMs = entry.timeoutMs
+      timeoutId = setTimeout(() => {
+        if (entry.runToken === runToken) {
+          entry.timedOut = true
+        }
+        abortRun(new Error(`Timeout of ${activeTimeoutMs}ms exceeded.`))
+      }, activeTimeoutMs)
+    }
+
     entry.abort = abortRun
     entry.abortPromise = null
-
-    if (entry.timeoutMs > 0) {
-      timeoutId = setTimeout(() => {
-        abortRun(new Error(`Timeout of ${entry.timeoutMs}ms exceeded.`))
-      }, entry.timeoutMs)
+    entry.updateTimeout = (nextTimeoutMs) => {
+      if (entry.runToken !== runToken || entry.timeoutMs === nextTimeoutMs) return
+      entry.timeoutMs = nextTimeoutMs
+      armRunTimeout()
     }
+
+    armRunTimeout()
 
     Promise.resolve()
       .then(() => entry.fn(controller.signal, (fn) => { cleanupFn = fn }))
@@ -1663,17 +1694,21 @@ function createParallelIt (
       entry.abort = null
       entry.abortPromise = null
       entry.armWaitTimeout = null
+      entry.updateTimeout = null
       entry.done = true
       entry.rejected = true
+      entry.timedOut = false
       entry.promise = Promise.reject(bailError)
       entry.promise.catch(() => {})
       return
     }
     entry.done = false
     entry.rejected = false
+    entry.timedOut = false
     entry.abort = null
     entry.abortPromise = null
     entry.armWaitTimeout = null
+    entry.updateTimeout = null
     entry.promise = new Promise((resolve, reject) => {
       if (state.active < concurrency) {
         startNow(entry, state, resolve, reject)
@@ -1695,6 +1730,7 @@ function createParallelIt (
           if (entry.abort === abortQueued) {
             entry.abort = null
             entry.armWaitTimeout = null
+            entry.updateTimeout = null
             entry.done = true
             entry.rejected = true
             recordBailFailure(entry, state)
@@ -1702,12 +1738,22 @@ function createParallelIt (
           }
           return Promise.resolve()
         }
-        entry.abort = abortQueued
-        entry.armWaitTimeout = () => {
-          if (waitTimeoutId || entry.abort !== abortQueued || entry.timeoutMs <= 0) return
+        const armWaitTimeout = () => {
+          clearWaitTimeout()
+          if (entry.abort !== abortQueued || entry.timeoutMs <= 0) return
+          const activeTimeoutMs = entry.timeoutMs
           waitTimeoutId = setTimeout(() => {
-            abortQueued(new Error(`Timeout of ${entry.timeoutMs}ms exceeded.`))
-          }, entry.timeoutMs)
+            abortQueued(new Error(`Timeout of ${activeTimeoutMs}ms exceeded.`))
+          }, activeTimeoutMs)
+        }
+        entry.abort = abortQueued
+        entry.armWaitTimeout = armWaitTimeout
+        entry.updateTimeout = (nextTimeoutMs) => {
+          if (entry.abort !== abortQueued || entry.timeoutMs === nextTimeoutMs) return
+          entry.timeoutMs = nextTimeoutMs
+          if (waitTimeoutId) {
+            armWaitTimeout()
+          }
         }
         if (priority) state.waiting.unshift(queued)
         else state.waiting.push(queued)
@@ -1739,6 +1785,7 @@ function createParallelIt (
       clearWaitTimeout()
       entry.abort = null
       entry.armWaitTimeout = null
+      entry.updateTimeout = null
       entry.done = true
       entry.rejected = true
       reject(reason)
@@ -1763,12 +1810,14 @@ function createParallelIt (
       done: false,
       observed: false,
       rejected: false,
+      timedOut: false,
       retryCount: 0,
       optsRetries: opts.retries,
       timeoutMs: 0,
       abort: null,
       abortPromise: null,
       armWaitTimeout: null,
+      updateTimeout: null,
       runToken: null,
     }
 
@@ -1791,6 +1840,11 @@ function createParallelIt (
 
       const rootSuite = getRootSuite(suite)
       const isRootAborted = abortedRootSuites.has(rootSuite)
+      const isRetry = entry.observed &&
+        (newRunnable || currentRetry > entry.retryCount || (entry.done && entry.rejected))
+      const timedOutBeforeObservation = !entry.observed &&
+        entry.timedOut &&
+        isTimeoutExpanded(entry.timeoutMs, currentTimeoutMs)
 
       if (!state.launched) {
         state.launched = true
@@ -1806,8 +1860,9 @@ function createParallelIt (
             : 0
           schedule(registeredEntry, state, false, isCurrent)
         }
-      } else if (entry.observed && (newRunnable || currentRetry > entry.retryCount || (entry.done && entry.rejected))) {
-        // Run each retry runnable, including Test Optimization clones with the same currentRetry().
+      } else if (isRetry || timedOutBeforeObservation) {
+        // Run each retry runnable (including Test Optimization clones with the same currentRetry())
+        // and restart prefetched scenarios that hit a stale timeout before beforeEach raised/disabled it.
         entry.retryCount = currentRetry
         entry.timeoutMs = currentTimeoutMs
         const pendingCleanup = ensureCleanup(entry)
@@ -1824,6 +1879,12 @@ function createParallelIt (
       } else if (!entry.promise) {
         entry.timeoutMs = currentTimeoutMs
         schedule(entry, state, false, true)
+      } else if (entry.timeoutMs !== currentTimeoutMs) {
+        if (entry.updateTimeout) {
+          entry.updateTimeout(currentTimeoutMs)
+        } else {
+          entry.timeoutMs = currentTimeoutMs
+        }
       }
       entry.observed = true
       let shouldFlush = isRootAborted

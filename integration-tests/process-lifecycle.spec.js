@@ -1752,4 +1752,274 @@ describe('createParallelIt', () => {
       mocha.dispose()
     }
   })
+
+  it('honors beforeEach timeout raises and disables for running prefetched scenarios', async () => {
+    for (const overrideTimeoutMs of [20_000, 0]) {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const baseTimeoutMs = 5_000
+      const mocha = new Mocha({ reporter: class {}, timeout: baseTimeoutMs })
+      const passed = []
+      let markSecondEntered
+      let releaseSecond
+      const secondEntered = new Promise(resolve => { markSecondEntered = resolve })
+      const secondDone = new Promise(resolve => { releaseSecond = resolve })
+
+      mocha.suite.beforeEach('override timeout on prefetched second', function () {
+        if (this.currentTest?.title === 'prefetched running scenario') {
+          this.currentTest.timeout(overrideTimeoutMs)
+        }
+      })
+
+      const parallelIt = createParallelIt((name, fn) => {
+        const test = new Mocha.Test(name, function () {
+          const result = fn.call(this)
+          if (this.test.title === 'prefetched running scenario') {
+            markSecondEntered()
+          }
+          return result
+        })
+        mocha.suite.addTest(test)
+        return test
+      }, { concurrency: 2 })
+
+      parallelIt('fast first scenario', async () => {})
+      parallelIt('prefetched running scenario', async () => {
+        await secondDone
+      })
+
+      try {
+        const runDone = new Promise(resolve => {
+          mocha.run(resolve).on('pass', test => passed.push(test.title))
+        })
+
+        await secondEntered
+        if (overrideTimeoutMs === 0) {
+          assert.strictEqual(clock.countTimers(), 0)
+        }
+
+        await clock.tickAsync(baseTimeoutMs * 2)
+        releaseSecond()
+
+        const failures = await runDone
+        assert.strictEqual(failures, 0)
+        assert.deepStrictEqual(passed, ['fast first scenario', 'prefetched running scenario'])
+        assert.strictEqual(clock.countTimers(), 0)
+      } finally {
+        releaseSecond()
+        clock.restore()
+        mocha.dispose()
+      }
+    }
+  })
+
+  it('honors beforeEach timeout reductions for running prefetched scenarios', async () => {
+    for (const baseTimeoutMs of [20_000, 0]) {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const reducedTimeoutMs = 2_000
+      const mocha = new Mocha({ reporter: class {}, timeout: baseTimeoutMs })
+      const failedMessages = []
+      let markSecondEntered
+      const secondEntered = new Promise(resolve => { markSecondEntered = resolve })
+
+      mocha.suite.beforeEach('reduce timeout on prefetched second', function () {
+        if (this.currentTest?.title === 'prefetched hanging scenario') {
+          this.currentTest.timeout(reducedTimeoutMs)
+        }
+      })
+
+      const parallelIt = createParallelIt((name, fn) => {
+        const test = new Mocha.Test(name, function () {
+          const result = fn.call(this)
+          if (this.test.title === 'prefetched hanging scenario') {
+            markSecondEntered()
+          }
+          return result
+        })
+        mocha.suite.addTest(test)
+        return test
+      }, { concurrency: 2 })
+
+      parallelIt('fast first scenario', async () => {})
+      parallelIt('prefetched hanging scenario', () => new Promise(() => {}))
+
+      try {
+        const runDone = new Promise(resolve => {
+          mocha.run(resolve).on('fail', (_test, err) => failedMessages.push(err.message))
+        })
+
+        await secondEntered
+        assert.strictEqual(clock.countTimers(), 1)
+
+        await clock.tickAsync(reducedTimeoutMs)
+        const failures = await runDone
+
+        assert.strictEqual(failures, 1)
+        assert.deepStrictEqual(failedMessages, [`Timeout of ${reducedTimeoutMs}ms exceeded.`])
+        assert.strictEqual(clock.countTimers(), 0)
+      } finally {
+        clock.restore()
+        mocha.dispose()
+      }
+    }
+  })
+
+  it('honors beforeEach timeout overrides for queued prefetched scenarios', async () => {
+    for (const overrideTimeoutMs of [20_000, 0]) {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const baseTimeoutMs = 5_000
+      const mocha = new Mocha({ reporter: class {}, bail: true, timeout: baseTimeoutMs })
+      const passed = []
+      let releaseFirst
+      let markSecondFailed
+      let markThirdStarted
+      let releaseThird
+      const firstDone = new Promise(resolve => { releaseFirst = resolve })
+      const secondFailed = new Promise(resolve => { markSecondFailed = resolve })
+      const thirdStarted = new Promise(resolve => { markThirdStarted = resolve })
+      const thirdDone = new Promise(resolve => { releaseThird = resolve })
+
+      mocha.suite.beforeEach('skip failed second and raise third timeout', function () {
+        if (this.currentTest?.title === 'skipped prefetched failure') {
+          this.skip()
+        } else if (this.currentTest?.title === 'queued third scenario') {
+          this.currentTest.timeout(overrideTimeoutMs)
+        }
+      })
+
+      const parallelIt = createParallelIt((name, fn) => {
+        const test = new Mocha.Test(name, fn)
+        mocha.suite.addTest(test)
+        return test
+      }, { concurrency: 2 })
+
+      parallelIt('first scenario', async () => {
+        await firstDone
+      })
+      parallelIt('skipped prefetched failure', async () => {
+        markSecondFailed()
+        throw new Error('skipped before observation')
+      })
+      parallelIt('queued third scenario', async () => {
+        markThirdStarted()
+        await thirdDone
+      })
+
+      try {
+        const runDone = new Promise(resolve => {
+          mocha.run(resolve).on('pass', test => passed.push(test.title))
+        })
+
+        await secondFailed
+        await new Promise(resolve => setImmediate(resolve))
+        releaseFirst()
+        await thirdStarted
+
+        if (overrideTimeoutMs === 0) {
+          assert.strictEqual(clock.countTimers(), 0)
+        }
+
+        await clock.tickAsync(baseTimeoutMs * 2)
+        releaseThird()
+
+        const failures = await runDone
+        assert.strictEqual(failures, 0)
+        assert.deepStrictEqual(passed, ['first scenario', 'queued third scenario'])
+        assert.strictEqual(clock.countTimers(), 0)
+      } finally {
+        releaseFirst()
+        releaseThird()
+        clock.restore()
+        mocha.dispose()
+      }
+    }
+  })
+
+  it('restarts a prefetched scenario that hit a stale timeout before beforeEach raised or disabled it', async () => {
+    for (const overrideTimeoutMs of [20_000, 0]) {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const baseTimeoutMs = 5_000
+      const mocha = new Mocha({ reporter: class {}, bail: true, timeout: baseTimeoutMs })
+      const passed = []
+      let secondAttempts = 0
+      let releaseFirst
+      let markSecondAttempt1Ready
+      let markSecondAttempt2Started
+      let releaseSecondAttempt2
+      let releaseCleanup
+      let markCleanupStarted
+      const firstDone = new Promise(resolve => { releaseFirst = resolve })
+      const secondAttempt1Ready = new Promise(resolve => { markSecondAttempt1Ready = resolve })
+      const secondAttempt2Started = new Promise(resolve => { markSecondAttempt2Started = resolve })
+      const secondAttempt2Done = new Promise(resolve => { releaseSecondAttempt2 = resolve })
+      const cleanupStarted = new Promise(resolve => { markCleanupStarted = resolve })
+      const cleanupDone = new Promise(resolve => { releaseCleanup = resolve })
+
+      mocha.suite.beforeEach('expand timeout on prefetched second', function () {
+        if (this.currentTest?.title === 'prefetched timed-out scenario') {
+          this.currentTest.timeout(overrideTimeoutMs)
+        }
+      })
+
+      const parallelIt = createParallelIt((name, fn) => {
+        const test = new Mocha.Test(name, fn)
+        mocha.suite.addTest(test)
+        return test
+      }, { concurrency: 2 })
+
+      const firstTest = parallelIt('first scenario', async () => {
+        await firstDone
+      })
+      firstTest.timeout(baseTimeoutMs * 3)
+
+      parallelIt('prefetched timed-out scenario', async (_signal, registerCleanup) => {
+        secondAttempts++
+        if (secondAttempts === 1) {
+          registerCleanup(async () => {
+            markCleanupStarted()
+            await cleanupDone
+          })
+          markSecondAttempt1Ready()
+          return new Promise(() => {})
+        }
+        markSecondAttempt2Started()
+        await secondAttempt2Done
+      })
+
+      try {
+        const runDone = new Promise(resolve => {
+          mocha.run(resolve).on('pass', test => passed.push(test.title))
+        })
+
+        // Trigger the stale prefetched timeout while first is still running and cleanup is pending.
+        await secondAttempt1Ready
+        await clock.tickAsync(baseTimeoutMs)
+        await cleanupStarted
+
+        // Finish first while second's stale-timeout cleanup is still in flight, then finish cleanup.
+        releaseFirst()
+        await new Promise(resolve => setImmediate(resolve))
+        releaseCleanup()
+
+        await secondAttempt2Started
+        if (overrideTimeoutMs === 0) {
+          assert.strictEqual(clock.countTimers(), 0)
+        }
+
+        await clock.tickAsync(baseTimeoutMs * 2)
+        releaseSecondAttempt2()
+
+        const failures = await runDone
+        assert.strictEqual(failures, 0)
+        assert.strictEqual(secondAttempts, 2)
+        assert.deepStrictEqual(passed, ['first scenario', 'prefetched timed-out scenario'])
+        assert.strictEqual(clock.countTimers(), 0)
+      } finally {
+        releaseFirst()
+        releaseCleanup()
+        releaseSecondAttempt2()
+        clock.restore()
+        mocha.dispose()
+      }
+    }
+  })
 })

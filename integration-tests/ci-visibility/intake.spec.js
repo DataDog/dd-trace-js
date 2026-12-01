@@ -81,4 +81,20 @@ describe('FakeCiVisIntake', () => {
       clock.restore()
     }
   })
+
+  it('should skip queued assertPayloadReceived callback when cancelled before it runs', async () => {
+    const intake = new FakeCiVisIntake()
+    let calls = 0
+    const waitPromise = intake.assertPayloadReceived(() => {
+      calls++
+    }, ({ url }) => url === '/expected', 60_000)
+
+    intake.emit('message', { payload: { ok: true }, url: '/expected' })
+    intake.cancelPendingWaits()
+
+    await assert.rejects(waitPromise, /FakeCiVisIntake stopped/)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.strictEqual(calls, 0)
+    assert.strictEqual(intake.listenerCount('message'), 0)
+  })
 })
