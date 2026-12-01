@@ -312,7 +312,7 @@ describe('generate supported integrations', () => {
       integrationName: 'couchbase',
       autoInstrumented: true,
       versions: [{
-        testedRuntimes: { node: ['24.16.0'] },
+        testedRuntimes: { node: ['26.2.0', '24.16.0'] },
         supportedRange: '>=4.2.0',
         tested: ['4.8.0'],
       }, {
