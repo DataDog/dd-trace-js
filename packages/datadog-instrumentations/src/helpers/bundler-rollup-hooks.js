@@ -144,8 +144,9 @@ function createRollupHooks (name, log) {
  * @param {string} id
  */
 function isInstrumentable (id) {
-  return id.charCodeAt(0) !== 0 && !id.includes('?') && id.includes(NODE_MODULES) &&
-    !id.startsWith(TRACER_DIRECTORY) && packagePathPattern.test(id)
+  if (id.charCodeAt(0) === 0 || id.includes('?')) return false
+  const normalized = id.replaceAll('\\', '/')
+  return normalized.includes(NODE_MODULES) && !isTracerModule(normalized) && packagePathPattern.test(normalized)
 }
 
 /**
@@ -274,7 +275,9 @@ class EsmInterception {
  */
 function mayResolveToTarget (source, importer) {
   if (source.charCodeAt(0) === 0 || source.includes('?')) return false
-  return source[0] === '.' || source[0] === '#' ? isInstrumentable(importer) : packagePathPattern.test(source)
+  return source[0] === '.' || source[0] === '#'
+    ? isInstrumentable(importer)
+    : packagePathPattern.test(source.replaceAll('\\', '/'))
 }
 
 /**

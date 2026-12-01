@@ -38,6 +38,10 @@ describe('datadogRolldown', () => {
 
     assert.strictEqual(namespace.datadogRolldown, datadogRolldown)
     assert.equal(plugin.name, 'datadog-rolldown')
+    assert.equal(plugin.options.order, 'post')
+    assert.equal(plugin.outputOptions.order, 'post')
+    assert.equal(plugin.resolveId.order, 'pre')
+    assert.equal(plugin.transform.order, 'pre')
     for (const hook of ['apply', 'applyToEnvironment', 'configResolved', 'enforce']) {
       assert.equal(plugin[hook], undefined, hook)
     }
@@ -48,8 +52,8 @@ describe('datadogRolldown', () => {
       const plugin = datadogRolldown()
       const input = { input: 'src/server.js' }
 
-      assert.equal(plugin.options(input).platform, 'node')
-      assert.equal(plugin.options({ ...input, platform: 'node' }).platform, 'node')
+      assert.equal(plugin.options.handler(input).platform, 'node')
+      assert.equal(plugin.options.handler({ ...input, platform: 'node' }).platform, 'node')
       assert.deepStrictEqual(input, { input: 'src/server.js' })
     })
 
@@ -57,7 +61,7 @@ describe('datadogRolldown', () => {
       const plugin = datadogRolldown()
 
       for (const platform of ['browser', 'neutral']) {
-        assert.throws(() => plugin.options({ platform }), {
+        assert.throws(() => plugin.options.handler({ platform }), {
           message: `dd-trace/rolldown requires platform: 'node', but the build targets '${platform}'. ` +
             'Refusing to bundle.',
         })
@@ -67,7 +71,7 @@ describe('datadogRolldown', () => {
 
   describe('optional tracer dependencies', () => {
     it('externalizes optional dependencies imported by the tracer, bundling installed ones', () => {
-      const { external } = datadogRolldown().options({})
+      const { external } = datadogRolldown().options.handler({})
 
       for (const name of NATIVE_OPTIONAL_DEPENDENCIES) {
         assert.equal(external(name, TRACER_MODULE, false), true, name)
@@ -94,7 +98,7 @@ describe('datadogRolldown', () => {
           },
         }
       }
-      const { external } = loadPlugin({ 'node:module': { createRequire } }).datadogRolldown().options({})
+      const { external } = loadPlugin({ 'node:module': { createRequire } }).datadogRolldown().options.handler({})
 
       assert.equal(external('@opentelemetry/api-logs', TRACER_MODULE, false), true)
       assert.equal(external('@opentelemetry/api', TRACER_MODULE, false), false)
@@ -113,13 +117,13 @@ describe('datadogRolldown', () => {
       const plugin = datadogRolldown()
 
       for (const [userExternal, userIds] of shapes) {
-        const { external } = plugin.options({ external: userExternal })
+        const { external } = plugin.options.handler({ external: userExternal })
 
         assert.equal(external('@datadog/native-metrics', TRACER_MODULE, false), true)
         assert.equal(external('@datadog/native-metrics', '/app/main.js', false), false)
         assert.equal(external('express', '/app/main.js', false), false)
         for (const id of userIds) assert.equal(external(id, '/app/main.js', false), true, id)
-        assert.strictEqual(plugin.options({ external }).external, external)
+        assert.strictEqual(plugin.options.handler({ external }).external, external)
       }
       sinon.assert.calledWithExactly(userFunction, 'electron', '/app/main.js', false)
       sinon.assert.neverCalledWith(userFunction, '@datadog/native-metrics', TRACER_MODULE)
@@ -131,16 +135,16 @@ describe('datadogRolldown', () => {
       const plugin = datadogRolldown()
       const output = { format: 'esm', minify: true }
 
-      assert.deepStrictEqual(plugin.outputOptions(output), { format: 'esm', keepNames: true, minify: true })
+      assert.deepStrictEqual(plugin.outputOptions.handler(output), { format: 'esm', keepNames: true, minify: true })
       assert.deepStrictEqual(output, { format: 'esm', minify: true })
-      assert.equal(plugin.outputOptions({ minify: { compress: true } }).keepNames, true)
+      assert.equal(plugin.outputOptions.handler({ minify: { compress: true } }).keepNames, true)
     })
 
     it('leaves unminified output and explicit keepNames untouched', () => {
       const plugin = datadogRolldown()
 
       for (const output of [{}, { minify: false }, { minify: 'dce-only' }, { minify: true, keepNames: false }]) {
-        assert.equal(plugin.outputOptions(output), undefined, JSON.stringify(output))
+        assert.equal(plugin.outputOptions.handler(output), undefined, JSON.stringify(output))
       }
     })
   })
@@ -180,6 +184,48 @@ describe('datadogRolldown', () => {
       assert.match(code, /export \{[^}]*\$\d+ as "Hono"[^}]*\}/)
       sinon.assert.notCalled(context.warn)
       await plugin.buildEnd.call({})
+    })
+
+    it('instruments Windows backslash module ids while skipping tracer and non-package paths', async () => {
+      const windowsExpress = 'C:\\app\\node_modules\\express\\lib\\express.js'
+      const windowsTracerExpress = 'C:\\app\\node_modules\\dd-trace\\node_modules\\express\\lib\\express.js'
+      const windowsAppExpress = 'C:\\app\\src\\express\\index.js'
+      const windowsHono = 'C:\\app\\node_modules\\hono\\dist\\hono.js'
+      const windowsHonoIndex = 'C:\\app\\node_modules\\hono\\dist\\index.js'
+      const source = 'module.exports = {}\n'
+      const instrumented = 'module.exports = { instrumented: true }\n'
+      const instrument = sinon.stub().returns({ code: instrumented, map: null })
+      const classify = sinon.stub().returns('esm-intercept')
+      const close = sinon.stub().resolves()
+      const createEsmWrapper = sinon.stub().resolves('export { $0 as "Hono" }')
+      const plugin = loadPlugin({
+        './bundler-transform': { classify, instrument },
+        './bundler-esm-exports': { createEsmResolver: () => ({ close }), createEsmWrapper },
+      }).datadogRolldown()
+      const warn = sinon.spy()
+
+      const transformed = plugin.transform.handler.call({ warn }, source, windowsExpress)
+      assert.deepStrictEqual(transformed, { code: instrumented, map: null })
+      sinon.assert.calledOnceWithExactly(instrument, sinon.match({ resourcePath: windowsExpress, source }))
+
+      assert.equal(plugin.transform.handler.call({ warn }, source, windowsTracerExpress), undefined)
+      assert.equal(plugin.transform.handler.call({ warn }, source, windowsAppExpress), undefined)
+      sinon.assert.calledOnce(instrument)
+
+      const resolve = sinon.stub().resolves({ id: windowsHono })
+      const relativeResult = await plugin.resolveId.handler.call(
+        { resolve, warn }, './hono.js', windowsHonoIndex, {}
+      )
+      const absoluteResult = await plugin.resolveId.handler.call(
+        { resolve, warn }, windowsHono, 'C:\\app\\src\\server.js', {}
+      )
+
+      assert.deepStrictEqual(relativeResult, { id: `\0dd-trace-rolldown:${windowsHono}`, moduleSideEffects: true })
+      assert.deepStrictEqual(absoluteResult, { id: `\0dd-trace-rolldown:${windowsHono}`, moduleSideEffects: true })
+      assert.equal(plugin.resolveId.filter.id.test(windowsHono), true)
+      sinon.assert.notCalled(warn)
+      await plugin.buildEnd.call({})
+      sinon.assert.calledOnce(close)
     })
 
     it('sets the git metadata banner once per entry chunk unless disabled', () => {
