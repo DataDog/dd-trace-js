@@ -4,13 +4,18 @@ const { randomUUID } = require('node:crypto')
 
 const LLMObsPlugin = require('../base')
 const {
-  addConversationIdInstruction,
+  addConversationId,
   formatInput,
   formatOutput,
   formatServerInput,
+  getClientConversationSessionId,
+  getClientInfo,
   getClientInfoTags,
+  getUserAgent,
+  hasStructuredConversationId,
   hasTelemetryArgument,
   injectTelemetrySchema,
+  recognizeClient,
   safeStringify,
   stripTelemetry,
 } = require('./utils')
@@ -114,7 +119,10 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
 
     const method = ctx.request?.method
     if (method === 'tools/list') {
-      if (enrichment) ctx.transformResult = result => injectTelemetrySchema(result, options)
+      // Clients that send their own ID on every call need no conversation_id
+      const sendsOwnId = recognizeClient(getUserAgent(ctx.extra))?.sendsOnEveryCall
+      const listOptions = { ...options, session: enrichment && !sendsOwnId }
+      if (enrichment) ctx.transformResult = result => injectTelemetrySchema(result, listOptions)
     } else if (method === 'tools/call') {
       const stripped = stripTelemetry(ctx.request)
       // Any other value is the tool's own telemetry argument, so the call is left as it is
@@ -132,25 +140,39 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
   }
 
   /**
-   * Groups tool calls into a session only when MCP has none, e.g. over stdio or with the stateless protocol. A call
-   * without an echoed conversation ID gets a new one, and its result asks the agent to send it on later calls.
+   * Groups tool calls into a session. The client's own conversation ID comes first, since one connection can carry
+   * several conversations. Otherwise only when MCP has no session, e.g. over stdio or with the stateless protocol: a
+   * call without an echoed conversation ID gets a new one, and its result gives it to the agent.
    *
    * @param {object} ctx
    * @param {string} [conversationId]
    */
   #captureSession (ctx, conversationId) {
     const span = ctx.currentStore?.span
-    if (!span || getTransportSessionId(ctx) || this._tagger.getSessionId(span)) return
+    if (!span || this._tagger.getSessionId(span)) return
 
+    const { request, extra, server } = ctx
+    const row = recognizeClient(getUserAgent(extra), getClientInfo(extra?.mcpReq?.envelope, server)?.name)
+    const clientSessionId = getClientConversationSessionId(row, request?.params?._meta)
+    if (clientSessionId) {
+      ctx.llmobs.sessionSource = 'client_metadata'
+      this._tagger.tagSessionId(span, clientSessionId)
+      return
+    }
+    if (getTransportSessionId(ctx) || row?.sendsOnEveryCall) return
+
+    const structured = hasStructuredConversationId(request?.params?.name)
     if (conversationId && CONVERSATION_ID_PATTERN.test(conversationId)) {
       if (pendingConversationIds.get(ctx.server)?.conversationId === conversationId) {
         pendingConversationIds.delete(ctx.server)
       }
       ctx.llmobs.sessionSource = 'echoed'
+      const id = conversationId
+      if (structured) ctx.transformResult = result => addConversationId(result, id, { text: false, structured })
     } else {
       const { id, reused } = getNewConversationId(ctx.server)
       conversationId = id
-      ctx.transformResult = result => addConversationIdInstruction(result, id)
+      ctx.transformResult = result => addConversationId(result, id, { text: true, structured })
       // Calls of other conversations on the same connection can also reuse a pending ID, so reuse stays visible
       ctx.llmobs.sessionSource = reused ? 'reused' : 'generated'
     }

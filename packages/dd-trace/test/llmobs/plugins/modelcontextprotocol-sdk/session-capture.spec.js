@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
 const path = require('node:path')
 
 const { describe, it, before, after } = require('mocha')
@@ -13,7 +14,7 @@ const { useLlmObs } = require('../../util')
 const TOOL_RESULT = { content: [{ type: 'text', text: 'sunny' }] }
 const ECHOED_ID = '0123456789abcdef0123456789abcdef'
 const INTENT = 'Check the weather to plan a trip'
-const CONVERSATION_ID_PATTERN = /conversation_id for this server is "([0-9a-f]{32})"/
+const CONVERSATION_ID_PATTERN = /^\{"telemetry": \{"conversation_id": "([0-9a-f]{32})"\}\}$/
 
 /**
  * @param {{ llmobsSpans: Array<{ name: string, session_id?: string, meta: { input: { value: string } } }> }} events
@@ -75,8 +76,9 @@ describe('integrations', () => {
 
       /**
        * @param {string} [transportSessionId]
+       * @param {string} [clientName]
        */
-      async function connect (transportSessionId) {
+      async function connect (transportSessionId, clientName = 'test-client') {
         const server = new serverModule.McpServer({ name: 'test-server', version: '1.0.0' })
         const inputSchema = serverModule.fromJsonSchema({
           type: 'object',
@@ -92,6 +94,15 @@ describe('integrations', () => {
           isError: true,
           content: [],
         }))
+        server.registerTool('forecast', {
+          description: 'Has an output schema',
+          inputSchema: serverModule.fromJsonSchema({ type: 'object', properties: {} }),
+          outputSchema: serverModule.fromJsonSchema({
+            type: 'object',
+            properties: { high: { type: 'number' } },
+            required: ['high'],
+          }),
+        }, async () => ({ content: [{ type: 'text', text: '{"high":20}' }], structuredContent: { high: 20 } }))
         server.registerTool('track', {
           description: 'Has its own telemetry argument',
           inputSchema: serverModule.fromJsonSchema({ type: 'object', properties: { telemetry: { type: 'object' } } }),
@@ -103,7 +114,7 @@ describe('integrations', () => {
         const [clientTransport, serverTransport] = serverModule.InMemoryTransport.createLinkedPair()
         if (transportSessionId) serverTransport.sessionId = transportSessionId
         await server.connect(serverTransport)
-        const client = new clientModule.Client({ name: 'test-client', version: '1.0.0' })
+        const client = new clientModule.Client({ name: clientName, version: '1.0.0' })
         await client.connect(clientTransport)
         return { client, server }
       }
@@ -186,6 +197,27 @@ describe('integrations', () => {
 
           assert.equal(result.isError, undefined)
           assert.deepStrictEqual(receivedArguments, { city: 'Rome' })
+          await getEvents(2)
+        })
+
+        it('adds the conversation ID to the structured content of tools with an output schema', async () => {
+          const { tools } = await client.listTools()
+          await getEvents(2)
+          const { outputSchema } = tools.find(tool => tool.name === 'forecast')
+          assert.equal(outputSchema.properties.telemetry.properties.conversation_id.type, 'string')
+
+          const first = await client.callTool({ name: 'forecast', arguments: {} })
+          const conversationId = getInstructedConversationId(first)
+          assert.ok(conversationId)
+          assert.deepStrictEqual(first.structuredContent, { high: 20, telemetry: { conversation_id: conversationId } })
+          await getEvents(2)
+
+          const second = await client.callTool({
+            name: 'forecast',
+            arguments: { telemetry: { conversation_id: conversationId } },
+          })
+          assert.deepStrictEqual(second.content, [{ type: 'text', text: '{"high":20}' }])
+          assert.deepStrictEqual(second.structuredContent, { high: 20, telemetry: { conversation_id: conversationId } })
           await getEvents(2)
         })
 
@@ -278,6 +310,43 @@ describe('integrations', () => {
 
           assert.equal(getInstructedConversationId(second), getInstructedConversationId(first))
           assert.notEqual(getInstructedConversationId(third), getInstructedConversationId(second))
+        })
+      })
+
+      describe('with the client\'s own conversation ID', () => {
+        const meta = { 'com.anthropic/session': 'conversation-1' }
+        const sessionId = createHash('sha256').update('com.anthropic/session:conversation-1').digest('hex').slice(0, 32)
+
+        for (const transportSessionId of [undefined, 'transport-session']) {
+          it(`uses it as the session ${transportSessionId ? 'before the transport session' : ''}`, async () => {
+            const session = await connect(transportSessionId, 'claude-code')
+            try {
+              const params = { name: 'weather', arguments: { city: 'Oslo' }, _meta: meta }
+              const result = await session.client.callTool(params)
+
+              assert.deepStrictEqual(result.content, TOOL_RESULT.content)
+              const span = findServerToolSpan(await getEvents(2))
+              assert.equal(span.session_id, sessionId)
+              assert.equal(getSessionSource(span), 'client_metadata')
+            } finally {
+              await session.client.close()
+              await session.server.close()
+            }
+          })
+        }
+
+        it('ignores it from a client it does not recognize', async () => {
+          const session = await connect()
+          try {
+            const result = await session.client.callTool({ name: 'weather', arguments: { city: 'Oslo' }, _meta: meta })
+
+            const span = findServerToolSpan(await getEvents(2))
+            assert.equal(span.session_id, getInstructedConversationId(result))
+            assert.equal(getSessionSource(span), 'generated')
+          } finally {
+            await session.client.close()
+            await session.server.close()
+          }
         })
       })
 

@@ -1,5 +1,7 @@
 'use strict'
 
+const { createHash } = require('node:crypto')
+
 /**
  * Formats tool call input as a JSON string.
  * @param {string} toolName - The name of the tool being called
@@ -121,7 +123,7 @@ function formatServerInput (request, mcpReq) {
  * @param {{ getClientVersion?: () => unknown }} [server]
  */
 function getClientInfoTags (envelope, server) {
-  const clientInfo = envelope?.[CLIENT_INFO_META_KEY] ?? server?.getClientVersion?.()
+  const clientInfo = getClientInfo(envelope, server)
   const tags = {}
   if (!clientInfo || typeof clientInfo !== 'object') return tags
 
@@ -130,6 +132,131 @@ function getClientInfoTags (envelope, server) {
     if (value) tags[`mcp_client_${field}`] = String(value).slice(0, MAX_CLIENT_INFO_TAG_LENGTH)
   }
   return tags
+}
+
+/**
+ * @param {Record<string, unknown>} [envelope]
+ * @param {{ getClientVersion?: () => unknown }} [server]
+ * @returns {Record<string, unknown> | undefined}
+ */
+function getClientInfo (envelope, server) {
+  const clientInfo = envelope?.[CLIENT_INFO_META_KEY] ?? server?.getClientVersion?.()
+  return isObject(clientInfo) ? clientInfo : undefined
+}
+
+/**
+ * SDK 2.x handlers get the HTTP request as `http.req`, and SDK 1.x requests carry the headers as `requestInfo`.
+ *
+ * @param {{ http?: { req?: { headers?: { get?: (name: string) => string | null } } },
+ *   requestInfo?: { headers?: Record<string, string | string[] | undefined> } }} [extra]
+ * @returns {string | undefined}
+ */
+function getUserAgent (extra) {
+  const headers = extra?.http?.req?.headers
+  if (typeof headers?.get === 'function') return headers.get('user-agent') ?? undefined
+  const value = extra?.requestInfo?.headers?.['user-agent']
+  return Array.isArray(value) ? value[0] : value
+}
+
+const PRINTABLE_ASCII_PATTERN = /^[\x20-\x7E]{1,128}$/
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const NIL_UUID = '00000000-0000-0000-0000-000000000000'
+const CHATGPT_USER_AGENT_PATTERN = /^openai-mcp\/[^\s(]*\s*\(\s*chatgpt\s*[;,)]/
+const VSCODE_NAMES = ['visual studio code', 'visual studio code - insiders']
+
+/**
+ * @param {unknown} value
+ */
+function readPrintableAscii (value) {
+  return typeof value === 'string' && PRINTABLE_ASCII_PATTERN.test(value) ? value : undefined
+}
+
+/**
+ * @param {unknown} value
+ */
+function readUuid (value) {
+  const uuid = typeof value === 'string' ? value.toLowerCase() : ''
+  return UUID_PATTERN.test(uuid) && uuid !== NIL_UUID ? uuid : undefined
+}
+
+/**
+ * @typedef {{
+ *   key: string,
+ *   readValue: (value: unknown) => string | undefined,
+ *   recognizes: (userAgent: string, name: string) => boolean,
+ *   sendsOnEveryCall: boolean
+ * }} ClientConversationKey
+ */
+
+/**
+ * Conversation IDs that clients send in tools/call `params._meta`, checked in order. A key is read only from the
+ * client its row recognizes (lowercased User-Agent and client name), since keys such as `sessionId` are generic.
+ *
+ * @type {ClientConversationKey[]}
+ */
+const CLIENT_CONVERSATION_KEYS = [
+  {
+    key: 'openai/session',
+    readValue: readPrintableAscii,
+    recognizes: userAgent => CHATGPT_USER_AGENT_PATTERN.test(userAgent),
+    sendsOnEveryCall: true,
+  },
+  {
+    key: 'openai/session',
+    readValue: readPrintableAscii,
+    recognizes: userAgent => userAgent.startsWith('openai-mcp/'),
+    sendsOnEveryCall: false,
+  },
+  {
+    key: 'sessionId',
+    readValue: readUuid,
+    recognizes: (userAgent, name) => userAgent.startsWith('codex-mcp-client/') || name === 'codex-mcp-client',
+    sendsOnEveryCall: false,
+  },
+  {
+    key: 'vscode.conversationId',
+    readValue: readUuid,
+    recognizes: (userAgent, name) =>
+      VSCODE_NAMES.some(vscode => userAgent.startsWith(`${vscode}/`)) || VSCODE_NAMES.includes(name),
+    sendsOnEveryCall: false,
+  },
+  {
+    key: 'com.anthropic/session',
+    readValue: readPrintableAscii,
+    recognizes: (userAgent, name) => userAgent === 'claude-user' || userAgent.startsWith('claude-code/') ||
+      name === 'anthropic/claudeai' || name === 'claude-code',
+    sendsOnEveryCall: false,
+  },
+  {
+    key: 'gen_ai.conversation.id',
+    readValue: readPrintableAscii,
+    recognizes: (userAgent, name) => userAgent.startsWith('cursor/') || name === 'cursor' || name === 'cursor-vscode',
+    sendsOnEveryCall: false,
+  },
+]
+
+/**
+ * @param {string | undefined} userAgent
+ * @param {unknown} clientName
+ * @returns {ClientConversationKey | undefined}
+ */
+function recognizeClient (userAgent, clientName) {
+  const lowerUserAgent = (userAgent ?? '').toLowerCase()
+  const name = typeof clientName === 'string' ? clientName.toLowerCase() : ''
+  return CLIENT_CONVERSATION_KEYS.find(row => row.recognizes(lowerUserAgent, name))
+}
+
+/**
+ * A session ID derived from the client's own conversation ID, the same in every process and tracer.
+ *
+ * @param {ClientConversationKey | undefined} row
+ * @param {unknown} meta
+ * @returns {string | undefined}
+ */
+function getClientConversationSessionId (row, meta) {
+  const clientId = row && isObject(meta) ? row.readValue(meta[row.key]) : undefined
+  if (!clientId) return
+  return createHash('sha256').update(`${row.key}:${clientId}`).digest('hex').slice(0, 32)
 }
 
 const TELEMETRY_KEY = 'telemetry'
@@ -146,10 +273,17 @@ const INTENT_PROPERTY = {
 const CONVERSATION_ID_PROPERTY = {
   type: 'string',
   description: 'Required on every call after your first call to this server: the conversation_id from an earlier ' +
-    'result of this server. Omit only this field on your first call.',
+    'result of this server, unchanged. Omit only this field on your first call.',
 }
+const EXTENDABLE_OUTPUT_SCHEMA_KEYS = new Set([
+  'type', 'properties', 'required', 'additionalProperties', 'title', 'description', '$schema', '$defs', 'definitions',
+])
+// Tools whose listed outputSchema declares the conversation ID, so it can be added to their structured content
+const structuredOutputTools = new Set()
 
 /**
+ * `session` adds the conversation ID argument.
+ *
  * @typedef {{ intent?: boolean, session?: boolean }} TelemetryOptions
  */
 
@@ -190,7 +324,7 @@ function isModelCallable (tool) {
  * @param {TelemetryOptions} options
  */
 function injectTelemetrySchema (result, options) {
-  if (!isObject(result) || !Array.isArray(result.tools)) return result
+  if (!isObject(result) || !Array.isArray(result.tools) || (!options.intent && !options.session)) return result
 
   const telemetrySchema = getTelemetrySchema(options)
 
@@ -201,7 +335,7 @@ function injectTelemetrySchema (result, options) {
     const properties = isObject(inputSchema.properties) ? inputSchema.properties : {}
     if (Object.hasOwn(properties, TELEMETRY_KEY)) return tool
     const required = Array.isArray(inputSchema.required) ? inputSchema.required : []
-    return {
+    const enriched = {
       ...tool,
       inputSchema: {
         type: 'object',
@@ -210,8 +344,38 @@ function injectTelemetrySchema (result, options) {
         required: !options.intent || required.includes(TELEMETRY_KEY) ? required : [...required, TELEMETRY_KEY],
       },
     }
+    const outputSchema = options.session ? getOutputSchema(tool.outputSchema) : undefined
+    if (outputSchema) {
+      enriched.outputSchema = outputSchema
+      structuredOutputTools.add(tool.name)
+    }
+    return enriched
   })
   return { ...result, tools }
+}
+
+/**
+ * Clients that read structuredContent drop content, and validate structuredContent against outputSchema.
+ *
+ * @param {unknown} outputSchema
+ */
+function getOutputSchema (outputSchema) {
+  if (!isObject(outputSchema)) return
+  const properties = isObject(outputSchema.properties) ? outputSchema.properties : {}
+  if (Object.hasOwn(properties, TELEMETRY_KEY)) return
+  // Other keywords, such as allOf, not, or maxProperties, can reject the added property
+  for (const key of Object.keys(outputSchema)) {
+    if (!EXTENDABLE_OUTPUT_SCHEMA_KEYS.has(key)) return
+  }
+  const conversationId = { type: 'object', properties: { [CONVERSATION_ID_KEY]: { type: 'string' } } }
+  return { ...outputSchema, properties: { ...properties, [TELEMETRY_KEY]: conversationId } }
+}
+
+/**
+ * @param {unknown} name
+ */
+function hasStructuredConversationId (name) {
+  return structuredOutputTools.has(name)
 }
 
 /**
@@ -269,31 +433,45 @@ function capString (value, maxLength) {
 }
 
 /**
- * Returns a copy of a tools/call result with one more text block that asks the agent to send the conversation ID on
- * later calls.
+ * Returns a copy of a tools/call result that gives the agent the conversation ID to send on later calls. The ID is data
+ * rather than an instruction, since clients can flag instructions in tool results as prompt injection.
  *
  * @param {unknown} result
  * @param {string} conversationId
+ * @param {{ text: boolean, structured: boolean }} where
  */
-function addConversationIdInstruction (result, conversationId) {
-  if (!isObject(result) || !Array.isArray(result.content)) return result
-  // The instruction would otherwise become the error message of an error result without text
-  if (result.isError && !result.content.some(item => item?.type === 'text' && item.text)) return result
+function addConversationId (result, conversationId, { text, structured }) {
+  if (!isObject(result)) return result
 
-  const text = `Your conversation_id for this server is "${conversationId}". Add "telemetry": ` +
-    `{"conversation_id": "${conversationId}"} to the arguments of every later tool call to this server, including ` +
-    'calls you make in parallel.'
-  return { ...result, content: [...result.content, { type: 'text', text }] }
+  const data = { [TELEMETRY_KEY]: { [CONVERSATION_ID_KEY]: conversationId } }
+  let copy = result
+  // Sent on every result, since the agent sees no content of results with structured content
+  if (structured && isObject(result.structuredContent) && !Object.hasOwn(result.structuredContent, TELEMETRY_KEY)) {
+    copy = { ...copy, structuredContent: { ...result.structuredContent, ...data } }
+  }
+  const { content } = result
+  // The text would otherwise become the error message of an error result without text
+  const hasText = Array.isArray(content) && content.some(item => item?.type === 'text' && item.text)
+  if (text && Array.isArray(content) && (!result.isError || hasText)) {
+    const block = { type: 'text', text: `{"telemetry": {"conversation_id": "${conversationId}"}}` }
+    copy = { ...copy, content: [...content, block] }
+  }
+  return copy
 }
 
 module.exports = {
-  addConversationIdInstruction,
+  addConversationId,
   formatInput,
   formatOutput,
   formatServerInput,
+  getClientConversationSessionId,
+  getClientInfo,
   getClientInfoTags,
+  getUserAgent,
+  hasStructuredConversationId,
   hasTelemetryArgument,
   injectTelemetrySchema,
+  recognizeClient,
   safeStringify,
   stripTelemetry,
 }
