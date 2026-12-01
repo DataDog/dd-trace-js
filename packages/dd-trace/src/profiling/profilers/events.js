@@ -327,6 +327,8 @@ class EventSerializer {
           periodType: TIMELINE_SAMPLE_TYPE,
           period: 1,
           timeNanos: BigInt(endDate.getTime()) * BigInt(MS_TO_NS),
+          // pprof has no start time, but OTLP profiles start at it, and their samples are after it
+          startTimeNanos: BigInt(startDate.getTime()) * BigInt(MS_TO_NS),
           durationNanos: (endDate.getTime() - startDate.getTime()) * MS_TO_NS,
         })
         const stackId = visitor.stack([visitor.frame(TIMELINE_FRAME)])

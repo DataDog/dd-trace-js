@@ -231,6 +231,13 @@ describe('profilers/events', () => {
     assert.deepStrictEqual(profile.sample[0].value.map(Number), [5_000_000])
     // A captured profile can be visited again
     assert.deepStrictEqual(toPprof(profiler, captured).sample.length, 1)
+    // The period's start, which pprof profiles don't have
+    /** @type {import('@datadog/pprof').ProfileMetadata | undefined} */
+    let metadata
+    captured.visit({ metadata: m => { metadata = m }, frame: () => 0, stack: () => 0, sample () {}, end () {} })
+    assert.ok(metadata)
+    assert.strictEqual(metadata.startTimeNanos, BigInt(startDate.getTime()) * 1_000_000n)
+    assert.strictEqual(metadata.timeNanos, BigInt(endDate.getTime()) * 1_000_000n)
   })
 
   for (const port of [8080, '8080']) {
