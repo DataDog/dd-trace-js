@@ -996,6 +996,15 @@ declare namespace tracer {
          */
         redactionEnabled?: boolean,
         /**
+         * Whether AI Guard checks client-managed MCP tool calls before they run, and sends the
+         * metadata of their MCP servers with the evaluations.
+         * When `false`, conversation and tool call evaluations continue without MCP metadata.
+         * @default true
+         * @env DD_AI_GUARD_MCP_ENABLED
+         * Programmatic configuration takes precedence over the environment variables listed above.
+         */
+        mcpEnabled?: boolean,
+        /**
          * Max size of the content property set in the meta-struct
          * @env DD_AI_GUARD_MAX_CONTENT_SIZE
          * Programmatic configuration takes precedence over the environment variables listed above.
@@ -1960,11 +1969,12 @@ declare namespace tracer {
         arguments: string;
       };
       /**
-       * Set when the tool call runs an MCP tool: references an entry of the `mcpServers` evaluate option.
+       * Set when the tool call runs an MCP tool: references an entry of the `mcpServers` evaluate option of the
+       * same request. Ordinary tool calls omit it.
        */
       mcp?: {
         /**
-         * The `id` of the MCP server entry of the tool.
+         * The `id` of the MCP server entry of the tool, in the `mcpServers` of the same request.
          */
         server_id: string;
       };
@@ -1977,7 +1987,9 @@ declare namespace tracer {
      */
     export interface McpServer {
       /**
-       * Server ID that the tool calls reference with `mcp.server_id`.
+       * Server ID that the tool calls of the same request reference with `mcp.server_id`. The ID only joins the
+       * tool calls of one request to their entry, for example `mcp_1`, `mcp_2`: it does not identify the server
+       * across requests. Policies identify the server from its `url`, `command` or `name`.
        */
       id: string;
       /**
@@ -1989,26 +2001,29 @@ declare namespace tracer {
        */
       transport: 'streamable_http' | 'sse' | 'stdio' | 'in_process' | 'unknown';
       /**
-       * Configured name of the server.
+       * Configured name or alias of the server.
        */
       name?: string;
       /**
-       * Origin of the server URL: scheme, host and port only. Remove userinfo, path, query and fragment before
-       * passing it: many MCP providers put the API key there.
+       * Server URL, serialized with the WHATWG URL Standard: scheme, host, port and path. Never pass the user
+       * information, query or fragment: many MCP providers put the API key there. For example,
+       * `https://u:p@mcp.example.com/mcp?token=t#f` is passed as `https://mcp.example.com/mcp`.
        */
       url?: string;
       /**
-       * Program name of a stdio server command. Pass the program name, not the full path, which can contain the
-       * user name.
+       * Program name of a stdio server command: the last path segment of the configured executable. For example,
+       * `/Users/alice/.nvm/versions/node/v22.1.0/bin/npx` is passed as `npx`. Never pass the full path, which can
+       * contain the user name.
        */
       command?: string;
       /**
-       * Package or module that a stdio server runs. Leave out other arguments, which can contain paths, tokens or
-       * secrets.
+       * Package or module that a stdio server runs, for example `@acme/docs` for `npx -y @acme/docs`. Leave out
+       * other arguments, credentials and environment values, which can contain paths, tokens or secrets.
        */
       args?: string[];
       /**
-       * Original MCP tool name of each function name that the model uses.
+       * The tools that the tool calls of the request call: the function name that the model uses, mapped to the
+       * original MCP tool name.
        */
       tools: { [functionName: string]: string };
     }

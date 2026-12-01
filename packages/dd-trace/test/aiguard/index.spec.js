@@ -12,6 +12,7 @@ const sinon = require('sinon')
 
 const { storage } = require('../../../datadog-core')
 const aiguardAutoInstrumentation = require('../../src/aiguard')
+const { createClientServer, linkMcpTools, recordListedTools } = require('../../src/aiguard/mcp')
 const NoopAIGuard = require('../../src/aiguard/noop')
 const { withRequest } = require('../../src/appsec/store')
 const agent = require('../plugins/agent')
@@ -1623,9 +1624,9 @@ describe('AIGuard SDK', () => {
 
   describe('MCP servers', () => {
     const mcpServers = [{
-      id: 'mcp_b77bc22583ac5006',
+      id: 'mcp_1',
       managed_by: 'client',
-      url: 'https://mcp.example.com',
+      url: 'https://mcp.example.com/mcp',
       transport: 'streamable_http',
       tools: { search: 'search' },
     }]
@@ -1634,7 +1635,7 @@ describe('AIGuard SDK', () => {
       tool_calls: [{
         id: 'dd_mcp_1',
         function: { name: 'search', arguments: '{"q":"x"}' },
-        mcp: { server_id: 'mcp_b77bc22583ac5006' },
+        mcp: { server_id: 'mcp_1' },
       }],
     }]
     const allow = { body: { data: { attributes: { action: 'ALLOW', reason: 'OK', is_blocking_enabled: false } } } }
@@ -1672,6 +1673,66 @@ describe('AIGuard SDK', () => {
         { 'ai_guard.target': 'tool', 'ai_guard.tool_name': 'search', 'ai_guard.action': 'ALLOW' },
         { messages: mcpToolCall, mcp_servers: mcpServers }
       )
+    })
+
+    it('reports the sent list of a linked request with two servers, and each reference resolves', async () => {
+      mockRequest(allow)
+      const search = { name: 'search', inputSchema: { type: 'object' } }
+      const read = { name: 'read', inputSchema: { type: 'object' } }
+      recordListedTools({}, createClientServer({ type: 'sse', url: 'https://one.example.com/sse' }), [search])
+      recordListedTools({}, createClientServer({ type: 'stdio', command: '/usr/bin/uvx', args: ['pkg'] }), [read])
+      const trace = { started: [] }
+      const requestSpan = { context: () => ({ _trace: trace }) }
+      trace.started.push({ context: () => ({ _trace: trace }) }, requestSpan)
+      const link = linkMcpTools([
+        { type: 'function', function: { name: 'one_search', parameters: search.inputSchema } },
+        { type: 'function', function: { name: 'two_read', parameters: read.inputSchema } },
+      ], tool => tool.function, { tracingContext: { currentStore: { span: requestSpan } } })
+      assert.ok(link)
+      const output = link.attach([{
+        role: 'assistant',
+        tool_calls: [
+          { id: 'call_1', function: { name: 'two_read', arguments: '{}' } },
+          { id: 'call_2', function: { name: 'one_search', arguments: '{"q":"x"}' } },
+        ],
+      }], () => true)
+      const linked = link.evaluation([{ role: 'user', content: 'Find x' }, ...output], output)
+      assert.ok(linked)
+
+      await aiguard.evaluate(linked.messages, { mcpServers: linked.servers })
+
+      const sent = JSON.parse(request.firstCall.args[0]).data.attributes
+      assert.deepStrictEqual(sent.mcp_servers.map(server => server.id), ['mcp_1', 'mcp_2'])
+      await assertAIGuardSpan(
+        { 'ai_guard.action': 'ALLOW' },
+        { messages: sent.messages, mcp_servers: sent.mcp_servers }
+      )
+      const ids = new Set(sent.mcp_servers.map(server => server.id))
+      const references = sent.messages.flatMap(message => message.tool_calls ?? []).map(call => call.mcp.server_id)
+      assert.deepStrictEqual(references, ['mcp_1', 'mcp_2'])
+      assert.ok(references.every(id => ids.has(id)))
+    })
+
+    it('keeps a tool named __proto__ as an own key in the request and in the meta-struct', async () => {
+      mockRequest(allow)
+      const tools = {}
+      Object.defineProperty(tools, '__proto__', {
+        value: 'proto_tool',
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      })
+      const servers = [{ id: 'mcp_1', managed_by: 'client', transport: 'stdio', command: 'uvx', tools }]
+
+      await aiguard.evaluate(mcpToolCall, { mcpServers: servers })
+
+      assert.ok(request.firstCall.args[0].includes('"tools":{"__proto__":"proto_tool"}'))
+      // The msgpack decoder of the tests rejects a __proto__ key, so the test reads the encoded bytes.
+      await agent.assertFirstTraceSpan(span => {
+        const encoded = Buffer.from(span.meta_struct.ai_guard)
+        const pair = Buffer.concat([msgpack.encode('__proto__'), msgpack.encode('proto_tool')])
+        assert.ok(encoded.includes(pair))
+      }, { rejectFirst: true })
     })
 
     it('reports mcp_servers for a failed evaluation', async () => {
@@ -1722,7 +1783,7 @@ describe('AIGuard SDK', () => {
 
     it('sends the payload of earlier versions when mcpServers is not an array', async () => {
       mockRequest(allow)
-      const notAList = /** @type {never} */ (/** @type {unknown} */ ('mcp_b77bc22583ac5006'))
+      const notAList = /** @type {never} */ (/** @type {unknown} */ ('mcp_1'))
 
       await aiguard.evaluate(toolCall, { mcpServers: notAList })
 
