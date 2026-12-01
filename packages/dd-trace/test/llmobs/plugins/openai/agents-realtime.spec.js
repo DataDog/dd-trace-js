@@ -609,8 +609,9 @@ describe('Agents SDK realtime automatic tracing', () => {
           for (const sdkRetrieves of [true, false]) {
             const title = 'captures caller retrieval after generation (SDK parses transcription=' + sdkRetrieves + ')'
             it(title, async function () {
-              // SDK 0.22+ parses the usage shape below as an input transcription and retrieves it itself.
-              if (!sdkRetrieves && semifies(realVersion, '>=0.22.0')) this.skip()
+              // SDK 0.22+ also parses the shape without input token details as an input transcription, so it
+              // retrieves the audio itself in both variants. Older SDKs only do so with input token details.
+              const sdkRetrievesInput = sdkRetrieves || semifies(realVersion, '>=0.22.0')
               const sdk = await loadSdk(mode, version)
               const fixture = loadFixture('sideband-tool')
               const socket = new ReplaySocket()
@@ -643,13 +644,13 @@ describe('Agents SDK realtime automatic tracing', () => {
                 socket.deliver(transcript)
                 await new Promise(resolve => setImmediate(resolve))
                 const requests = socket.sent.filter(event => event.type === 'conversation.item.retrieve')
-                const retrieved = sdkRetrieves || enabled
+                const retrieved = sdkRetrievesInput || enabled
                 assert.strictEqual(requests.length, retrieved ? 1 : 0)
                 const retrieval = fixture.events.find(row => row.event.type === 'conversation.item.retrieved' &&
                   row.event.item.id === itemId && row.event.item.content[0].transcript)
                 if (retrieved) {
                   assert.strictEqual(requests[0].item_id, itemId)
-                  if (sdkRetrieves) assert.strictEqual(requests[0].event_id, undefined)
+                  if (sdkRetrievesInput) assert.strictEqual(requests[0].event_id, undefined)
                   else assert.match(requests[0].event_id, /^ddtrace_realtime_audio_/)
                   socket.deliver(materialize(retrieval.event))
                 }
