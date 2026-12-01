@@ -129,6 +129,28 @@ describe('bundler register', () => {
     assert.equal(payload.module.patched, true)
   })
 
+  it('passes the package directory to hooks as require-in-the-middle does', () => {
+    const moduleExports = {}
+    const hook = sinon.stub()
+    const { publish } = loadBundlerRegister({
+      hooks: { 'test-base-dir': sinon.stub() },
+      instrumentations: { 'test-base-dir': [{ file: 'lib/index.js', hook }] },
+    })
+
+    publish({
+      module: moduleExports,
+      package: 'test-base-dir',
+      path: 'test-base-dir/lib/index.js',
+      version: '1.0.0',
+      baseDir: '/app/node_modules/test-base-dir',
+    })
+
+    sinon.assert.calledOnceWithExactly(hook, moduleExports, '1.0.0', false, {
+      moduleBaseDir: '/app/node_modules/test-base-dir',
+      moduleName: 'test-base-dir/lib/index.js',
+    })
+  })
+
   it('does not activate explicitly disabled bundled integrations', () => {
     const hook = sinon.stub()
     const integrationHook = sinon.stub()
