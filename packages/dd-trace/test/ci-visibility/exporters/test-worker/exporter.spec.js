@@ -623,5 +623,26 @@ describe('CI Visibility Test Worker Exporter', () => {
       vitestWorkerExporter.flush()
       sinon.assert.notCalled(send)
     })
+
+    it('encodes traces safely when meta or span fields contain non-string values', () => {
+      process.env.DD_VITEST_WORKER = '1'
+      const span = makeSpan()
+      span.meta = {
+        str: 'ok',
+        num: 42,
+        bool: false,
+        nil: null,
+        undef: undefined,
+        obj: { a: 1 },
+      }
+      const vitestWorkerExporter = new TestWorkerCiVisibilityExporter()
+      vitestWorkerExporter.export([span])
+      vitestWorkerExporter.flush()
+
+      sinon.assert.calledOnce(send)
+      assert.strictEqual(send.firstCall.args[0][0], VITEST_WORKER_TRACE_PAYLOAD_CODE)
+      assert.strictEqual(send.firstCall.args[0][1][0][0].meta.num, 42)
+      assert.strictEqual(send.firstCall.args[0][1][0][0].meta.bool, false)
+    })
   })
 })
