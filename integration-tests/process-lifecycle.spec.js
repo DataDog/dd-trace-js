@@ -1574,4 +1574,182 @@ describe('createParallelIt', () => {
       mocha.dispose()
     }
   })
+
+  it('lets the selected first scenario finish without launching siblings on graceful Runner.abort()', async () => {
+    const mocha = new Mocha({ reporter: class {}, timeout: 0 })
+    const started = []
+    const passed = []
+
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 2 })
+
+    parallelIt('selected before abort', async () => {
+      started.push('first')
+    })
+    parallelIt('speculative sibling', async () => {
+      started.push('second')
+    })
+
+    try {
+      const failures = await new Promise(resolve => {
+        const runner = mocha.run(resolve)
+        runner.on('test', () => runner.abort())
+        runner.on('pass', test => passed.push(test.title))
+      })
+
+      assert.strictEqual(failures, 0)
+      assert.deepStrictEqual(started, ['first'])
+      assert.deepStrictEqual(passed, ['selected before abort'])
+    } finally {
+      mocha.dispose()
+    }
+  })
+
+  it('lets a queued selected scenario finish when Runner.abort() runs in beforeEach', async () => {
+    const mocha = new Mocha({ reporter: class {}, bail: true, timeout: 0 })
+    const started = []
+    const passed = []
+    let runner
+    let releaseFirst
+    const firstDone = new Promise(resolve => { releaseFirst = resolve })
+    let markSecondFailed
+    const secondFailed = new Promise(resolve => { markSecondFailed = resolve })
+
+    mocha.suite.beforeEach('skip failed second and abort on queued third', function () {
+      if (this.currentTest?.title === 'skipped prefetched failure') {
+        this.skip()
+      } else if (this.currentTest?.title === 'queued selected scenario') {
+        runner.abort()
+      }
+    })
+
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 2 })
+
+    parallelIt('first scenario', async () => {
+      started.push('first')
+      await firstDone
+    })
+    parallelIt('skipped prefetched failure', async () => {
+      started.push('second')
+      markSecondFailed()
+      throw new Error('skipped before observation')
+    })
+    parallelIt('queued selected scenario', async () => {
+      started.push('third')
+    })
+    parallelIt('later speculative scenario', async () => {
+      started.push('fourth')
+    })
+
+    try {
+      const runDone = new Promise(resolve => {
+        runner = mocha.run(resolve)
+        runner.on('pass', test => passed.push(test.title))
+      })
+
+      await secondFailed
+      await new Promise(resolve => setImmediate(resolve))
+      await new Promise(resolve => setImmediate(resolve))
+
+      assert.deepStrictEqual(started, ['first', 'second'])
+
+      releaseFirst()
+      const failures = await runDone
+
+      assert.strictEqual(failures, 0)
+      assert.deepStrictEqual(started, ['first', 'second', 'third'])
+      assert.deepStrictEqual(passed, ['first scenario', 'queued selected scenario'])
+    } finally {
+      releaseFirst()
+      mocha.dispose()
+    }
+  })
+
+  it('lets an unscheduled selected scenario finish when Runner.abort() runs in beforeEach', async () => {
+    const mocha = new Mocha({ reporter: class {}, grep: /.*/g, timeout: 0 })
+    const started = []
+    const passed = []
+    let runner
+
+    mocha.suite.beforeEach('abort when second scenario is selected', function () {
+      if (this.currentTest?.title === 'scenario 2') {
+        runner.abort()
+      }
+    })
+
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 2 })
+
+    parallelIt('scenario 1', async () => {
+      started.push('first')
+    })
+    parallelIt('scenario 2', async () => {
+      started.push('second')
+    })
+    parallelIt('scenario 3', async () => {
+      started.push('third')
+    })
+
+    try {
+      const failures = await new Promise(resolve => {
+        runner = mocha.run(resolve)
+        runner.on('pass', test => passed.push(test.title))
+      })
+
+      assert.strictEqual(failures, 0)
+      assert.deepStrictEqual(started, ['first', 'second'])
+      assert.deepStrictEqual(passed, ['scenario 1', 'scenario 2'])
+    } finally {
+      mocha.dispose()
+    }
+  })
+
+  it('lets a selected retry finish when Runner.abort() runs in beforeEach', async () => {
+    const mocha = new Mocha({ reporter: class {}, timeout: 0 })
+    const passed = []
+    let attempts = 0
+    let runner
+
+    mocha.suite.beforeEach('abort when retry is selected', function () {
+      if (this.currentTest?.currentRetry() === 1) {
+        runner.abort()
+      }
+    })
+
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 1 })
+
+    parallelIt('retried selected scenario', async () => {
+      attempts++
+      if (attempts === 1) {
+        throw new Error('first attempt failed')
+      }
+    }, { retries: 1 })
+
+    try {
+      const failures = await new Promise(resolve => {
+        runner = mocha.run(resolve)
+        runner.on('pass', test => passed.push(test.title))
+      })
+
+      assert.strictEqual(failures, 0)
+      assert.strictEqual(attempts, 2)
+      assert.deepStrictEqual(passed, ['retried selected scenario'])
+    } finally {
+      mocha.dispose()
+    }
+  })
 })

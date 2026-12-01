@@ -1641,18 +1641,24 @@ function createParallelIt (
   }
 
   function flush (state) {
-    if (state.closed || abortedRootSuites.has(getRootSuite(state.suite))) return
+    if (state.closed) return
+    const isRootAborted = abortedRootSuites.has(getRootSuite(state.suite))
     while (state.waiting.length > 0 && state.active < concurrency) {
-      if (state.bailPausedEntries.size > 0 && !state.waiting[0].priority) break
-      const { entry, resolve, reject, clearWaitTimeout } = state.waiting.shift()
+      let nextIndex = 0
+      if (isRootAborted || state.bailPausedEntries.size > 0) {
+        nextIndex = state.waiting.findIndex(({ entry, priority }) => entry.observed || priority)
+        if (nextIndex === -1) break
+      }
+      const [{ entry, resolve, reject, clearWaitTimeout }] = state.waiting.splice(nextIndex, 1)
       clearWaitTimeout()
       startNow(entry, state, resolve, reject)
     }
   }
 
-  function schedule (entry, state, priority = false) {
+  function schedule (entry, state, priority = false, allowAborted = false) {
     state.bailPausedEntries.delete(entry)
-    if (state.closed || abortedRootSuites.has(getRootSuite(state.suite))) {
+    const isRootAborted = abortedRootSuites.has(getRootSuite(state.suite))
+    if (state.closed || (isRootAborted && !allowAborted)) {
       const bailError = new Error('Suite aborted before scenario started')
       entry.abort = null
       entry.abortPromise = null
@@ -1783,19 +1789,22 @@ function createParallelIt (
         ? currentTest.timeout()
         : 0
 
+      const rootSuite = getRootSuite(suite)
+      const isRootAborted = abortedRootSuites.has(rootSuite)
+
       if (!state.launched) {
         state.launched = true
-        const rootSuite = getRootSuite(suite)
         for (const suiteTest of suite.tests) {
           const registeredEntry = entriesByTest.get(suiteTest)
           if (!registeredEntry || registeredEntry.promise) continue
-          if (suiteTest !== currentTest && !isTestSelectedByMocha(suiteTest, rootSuite)) {
+          const isCurrent = suiteTest === currentTest
+          if (!isCurrent && (isRootAborted || !isTestSelectedByMocha(suiteTest, rootSuite))) {
             continue
           }
           registeredEntry.timeoutMs = typeof suiteTest.timeout === 'function'
             ? suiteTest.timeout()
             : 0
-          schedule(registeredEntry, state)
+          schedule(registeredEntry, state, false, isCurrent)
         }
       } else if (entry.observed && (newRunnable || currentRetry > entry.retryCount || (entry.done && entry.rejected))) {
         // Run each retry runnable, including Test Optimization clones with the same currentRetry().
@@ -1804,32 +1813,32 @@ function createParallelIt (
         const pendingCleanup = ensureCleanup(entry)
         if (pendingCleanup) {
           entry.promise = pendingCleanup.then(() => {
-            schedule(entry, state, true)
+            schedule(entry, state, true, true)
             entry.armWaitTimeout?.()
             return entry.promise
           })
           entry.promise.catch(() => {})
         } else {
-          schedule(entry, state, true)
+          schedule(entry, state, true, true)
         }
       } else if (!entry.promise) {
         entry.timeoutMs = currentTimeoutMs
-        schedule(entry, state)
+        schedule(entry, state, false, true)
       }
       entry.observed = true
+      let shouldFlush = isRootAborted
       if (state.bailPausedEntries.size > 0) {
         const currentIndex = suite.tests.indexOf(currentTest)
-        let resumed = false
         for (const pausedEntry of Array.from(state.bailPausedEntries)) {
           const pausedIndex = suite.tests.indexOf(pausedEntry.test)
           if (pausedIndex !== -1 && currentIndex !== -1 && pausedIndex < currentIndex) {
             state.bailPausedEntries.delete(pausedEntry)
-            resumed = true
+            shouldFlush = true
           }
         }
-        if (resumed) {
-          flush(state)
-        }
+      }
+      if (shouldFlush) {
+        flush(state)
       }
       entry.armWaitTimeout?.()
       // If done && !rejected: already passed, return resolved promise
