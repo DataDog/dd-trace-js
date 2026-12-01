@@ -1266,16 +1266,18 @@ describe('createParallelIt', () => {
       const maxTimeoutWait = intake.gatherPayloadsMaxTimeout(null, () => { callbackCalls++ }, 60_000)
       const gatherWait = intake.gatherPayloads(null, 60_000)
       const payloadWait = intake.payloadReceived(null, 60_000)
+      const assertPayloadWait = intake.assertPayloadReceived(() => { callbackCalls++ }, null, 60_000)
       const untilExitWait = intake.gatherPayloadsUntilChildExit(
         fakeChild,
         null,
         () => { callbackCalls++ },
         { hardTimeout: 60_000 }
       )
-      // Also leave an unawaited wait to verify cancellation does not emit unhandledRejection.
-      intake.gatherPayloadsMaxTimeout(null, () => { callbackCalls++ }, 60_000)
+      // Also leave an unawaited assertPayloadReceived wait to verify cancellation
+      // does not emit unhandledRejection on derived assertion promises.
+      intake.assertPayloadReceived(() => { callbackCalls++ }, null, 60_000)
 
-      assert.strictEqual(clock.countTimers(), 5)
+      assert.strictEqual(clock.countTimers(), 6)
       await intake.stop()
       assert.strictEqual(clock.countTimers(), 0)
 
@@ -1283,14 +1285,19 @@ describe('createParallelIt', () => {
         assert.rejects(maxTimeoutWait, /FakeCiVisIntake stopped/),
         assert.rejects(gatherWait, /FakeCiVisIntake stopped/),
         assert.rejects(payloadWait, /FakeCiVisIntake stopped/),
+        assert.rejects(assertPayloadWait, /FakeCiVisIntake stopped/),
         assert.rejects(untilExitWait, /FakeCiVisIntake stopped/),
       ])
+
+      // Also verify an unawaited assertPayloadReceived after stop() does not emit unhandledRejection.
+      intake.assertPayloadReceived(() => { callbackCalls++ }, null, 60_000)
 
       await clock.tickAsync(60_000)
       fakeChild.emit('exit', 0)
       await new Promise(resolve => setImmediate(resolve))
       assert.strictEqual(callbackCalls, 0)
       assert.strictEqual(clock.countTimers(), 0)
+      assert.strictEqual(intake.listenerCount('message'), 0)
       assert.deepStrictEqual(unhandledRejections, [])
     } finally {
       process.off('unhandledRejection', onUnhandledRejection)

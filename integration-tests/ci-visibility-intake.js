@@ -91,7 +91,7 @@ class FakeCiVisIntake extends FakeAgent {
    *   resolve: (value?: T) => void,
    *   reject: (error: unknown) => void,
    *   onCleanup: (fn: () => void) => void,
-   *   listenMessages: (handler: (message: object) => void) => void,
+   *   listenMessages: (handler: (message: object) => void) => () => void,
    *   setTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>,
    *   isSettled: () => boolean,
    * }) => void} setup
@@ -135,7 +135,9 @@ class FakeCiVisIntake extends FakeAgent {
           },
           listenMessages: (handler) => {
             this.on('message', handler)
-            cleanups.push(() => this.off('message', handler))
+            const stopListening = () => this.off('message', handler)
+            cleanups.push(stopListening)
+            return stopListening
           },
           setTimer: (fn, ms) => {
             const timerId = setTimeout(fn, ms)
@@ -750,21 +752,45 @@ class FakeCiVisIntake extends FakeAgent {
     })
   }
 
-  payloadReceived (payloadMatch, timeout) {
+  /**
+   * @template T
+   * @param {((message: object) => boolean) | undefined} payloadMatch
+   * @param {number | undefined} timeout
+   * @param {(message: object) => T | Promise<T>} [onMatch]
+   * @returns {Promise<T>}
+   */
+  #waitForPayload (payloadMatch, timeout, onMatch) {
     return this.#createCancellableWait(({ resolve, reject, listenMessages, setTimer, isSettled }) => {
-      setTimer(() => {
-        reject(new Error('Timeout'))
+      let matched = false
+      const timeoutId = setTimer(() => {
+        if (!matched) {
+          reject(new Error('Timeout'))
+        }
       }, timeout || 15000)
-      listenMessages((message) => {
-        if (!isSettled() && (!payloadMatch || payloadMatch(message))) {
-          resolve(message)
+      const stopListening = listenMessages((message) => {
+        if (matched || isSettled()) return
+        if (!payloadMatch || payloadMatch(message)) {
+          matched = true
+          clearTimeout(timeoutId)
+          stopListening()
+          if (typeof onMatch !== 'function') {
+            resolve(/** @type {T} */ (message))
+            return
+          }
+          Promise.resolve()
+            .then(() => onMatch(message))
+            .then(resolve, reject)
         }
       })
     })
   }
 
+  payloadReceived (payloadMatch, timeout) {
+    return this.#waitForPayload(payloadMatch, timeout)
+  }
+
   assertPayloadReceived (fn, messageMatch, timeout) {
-    return this.payloadReceived(messageMatch, timeout).then(fn)
+    return this.#waitForPayload(messageMatch, timeout, fn)
   }
 }
 
