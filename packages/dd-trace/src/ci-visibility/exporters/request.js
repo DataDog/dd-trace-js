@@ -347,7 +347,11 @@ function bufferReadable (data, signal, callback) {
   if (signal?.aborted) {
     onAbort()
   } else if (data.destroyed) {
-    onClose()
+    settled = true
+    cleanup(true)
+    release()
+    data.once('close', () => data.removeListener('error', onError))
+    callback(data.errored || createStreamClosedError())
   }
 }
 

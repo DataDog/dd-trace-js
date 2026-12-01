@@ -236,6 +236,7 @@ describe('ci-visibility/requests/upload-coverage-report', () => {
 
   it('passes the Test Optimization agent and retries transient 503 failures with intact multipart body', async () => {
     const clock = sinon.useFakeTimers({ now: 10_000 })
+    const setTimeoutSpy = sinon.spy(global, 'setTimeout')
     try {
       const url = new URL('http://localhost:8126')
       const attempts = []
@@ -277,6 +278,7 @@ describe('ci-visibility/requests/upload-coverage-report', () => {
 
       const retryError = Object.assign(new Error('unavailable'), { status: 503 })
       attempts[0].callback(retryError, null, 503, {})
+      assert.strictEqual(setTimeoutSpy.lastCall.returnValue.hasRef(), true)
       await clock.tickAsync(100)
 
       assert.strictEqual(attempts.length, 2)
@@ -295,6 +297,7 @@ describe('ci-visibility/requests/upload-coverage-report', () => {
       attempts[1].callback(null, 'ok', 200, {})
       sinon.assert.calledOnceWithExactly(done, null)
     } finally {
+      setTimeoutSpy.restore()
       clock.restore()
     }
   })

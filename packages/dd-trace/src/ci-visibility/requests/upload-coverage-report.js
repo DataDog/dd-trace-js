@@ -100,6 +100,7 @@ function uploadCoverageReport (
     timeout: UPLOAD_TIMEOUT_MS,
     url,
     agent: getAgent(url),
+    keepProcessAlive: true,
   }
 
   if (isEvpProxy) {

@@ -585,7 +585,7 @@ describe('Test Optimization exporter request', () => {
     sinon.assert.calledOnceWithExactly(nextDone, null, 'ok', 200, {})
   })
 
-  it('settles immediately for an already-destroyed readable stream', () => {
+  it('settles immediately for an already-destroyed readable stream without unhandled error', async () => {
     const plainClosed = new Readable({ read () {} })
     plainClosed.destroy()
     const plainDone = sinon.spy()
@@ -594,15 +594,21 @@ describe('Test Optimization exporter request', () => {
     sinon.assert.calledOnce(plainDone)
     assert.strictEqual(plainDone.firstCall.args[0].code, 'ERR_STREAM_PREMATURE_CLOSE')
 
+    // Calling request() right after stream.destroy(error) must retain the error listener
+    // until 'close' so Node's deferred 'error' event does not escape as an unhandled error.
     const customError = new Error('stream failed earlier')
     const erroredClosed = new Readable({ read () {} })
-    erroredClosed.on('error', () => {})
     erroredClosed.destroy(customError)
     const erroredDone = sinon.spy()
     request(erroredClosed, {}, erroredDone)
 
     sinon.assert.calledOnceWithExactly(erroredDone, customError)
     assert.strictEqual(pendingRequests.length, 0)
+
+    // Let Node flush the queued 'error' and 'close' ticks and verify listeners are cleaned up.
+    await clock.tickAsync(0)
+    assert.strictEqual(plainClosed.listenerCount('error'), 0)
+    assert.strictEqual(erroredClosed.listenerCount('error'), 0)
   })
 
   it('waits for exporter backpressure to clear inside the deadline', () => {
