@@ -378,7 +378,7 @@ describe('packages/datadog-instrumentations/src/confluentinc-kafka-javascript.js
         assert.strictEqual(lookups, 2)
       })
 
-      it('keeps any other lookup failure without retrying', async () => {
+      it('retries any other lookup failure on later sends, up to three lookups', async () => {
         const clusterIds = recordClusterIds(producerStart)
         let lookups = 0
         const producer = stageKafka(async () => {
@@ -387,11 +387,28 @@ describe('packages/datadog-instrumentations/src/confluentinc-kafka-javascript.js
         }).producer()
 
         await producer.connect()
+        for (const value of ['a', 'b', 'c', 'd']) {
+          await producer.send({ topic: 'topic', messages: [{ value }] })
+        }
+
+        assert.deepStrictEqual(clusterIds, [undefined, undefined, undefined, undefined])
+        assert.strictEqual(lookups, 3)
+      })
+
+      it('reports the cluster id once a retried lookup succeeds', async () => {
+        const clusterIds = recordClusterIds(producerStart)
+        let lookups = 0
+        const producer = stageKafka(async () => {
+          if (++lookups === 1) throw Object.assign(new Error('Cluster id is not available'), { code: ERR__TIMED_OUT })
+          return 'cluster-1'
+        }).producer()
+
+        await producer.connect()
         await producer.send({ topic: 'topic', messages: [{ value: 'a' }] })
         await producer.send({ topic: 'topic', messages: [{ value: 'b' }] })
 
-        assert.deepStrictEqual(clusterIds, [undefined, undefined])
-        assert.strictEqual(lookups, 1)
+        assert.deepStrictEqual(clusterIds, [undefined, 'cluster-1'])
+        assert.strictEqual(lookups, 2)
       })
 
       it('resolves connect() with the value of the library', async () => {
@@ -570,6 +587,19 @@ describe('packages/datadog-instrumentations/src/confluentinc-kafka-javascript.js
             return this.isConnectedValue
           }
 
+          /**
+           * Emits `ready` and then calls back, as the library does once connecting fetched metadata.
+           *
+           * @param {object} metadataOptions
+           * @param {Function} [callback]
+           */
+          connect (metadataOptions, callback) {
+            this.isConnectedValue = true
+            this.emit('ready', { name: 'producer' }, {})
+            callback?.(null, {})
+            return this
+          }
+
           produce () {}
         }
         if (clusterId) Producer.prototype.clusterId = clusterId
@@ -614,6 +644,85 @@ describe('packages/datadog-instrumentations/src/confluentinc-kafka-javascript.js
         produceMessage(producer)
 
         assert.deepStrictEqual(clusterIds, [undefined, 'cluster-1'])
+      })
+
+      it('holds ready and the connect callback until the lookup settled', () => {
+        const clusterIds = recordClusterIds(producerStart)
+        /** @type {Function} */
+        let answerLookup = () => {}
+        const producer = stageNativeProducer((timeout, callback) => { answerLookup = callback })
+        const calls = []
+
+        producer.on('ready', (info) => {
+          calls.push(['ready', info])
+          produceMessage(producer)
+        })
+        producer.connect({}, (error) => {
+          calls.push(['connect', error])
+          produceMessage(producer)
+        })
+        assert.deepStrictEqual(calls, [])
+
+        answerLookup(null, 'cluster-1')
+
+        assert.deepStrictEqual(calls, [['ready', { name: 'producer' }], ['connect', null]])
+        assert.deepStrictEqual(clusterIds, ['cluster-1', 'cluster-1'])
+      })
+
+      it('releases ready when the lookup does not answer in time', async () => {
+        const clusterIds = recordClusterIds(producerStart)
+        const producer = stageNativeProducer(() => {})
+
+        producer.on('ready', () => produceMessage(producer))
+        producer.isConnectedValue = true
+        producer.emit('ready')
+        assert.deepStrictEqual(clusterIds, [])
+
+        await new Promise((resolve) => setTimeout(resolve, 150))
+        assert.deepStrictEqual(clusterIds, [undefined])
+      })
+
+      it('emits ready right away without subscribers', () => {
+        const producer = stageNativeProducer(() => {})
+        let ready = false
+        producer.on('ready', () => { ready = true })
+
+        producer.isConnectedValue = true
+        producer.emit('ready')
+
+        assert.strictEqual(ready, true)
+      })
+
+      it('retries a failed lookup on later produces, up to three lookups', () => {
+        const clusterIds = recordClusterIds(producerStart)
+        let lookups = 0
+        const producer = stageNativeProducer((timeout, callback) => {
+          lookups++
+          callback(new Error('Cluster id is not available'))
+        })
+
+        producer.isConnectedValue = true
+        producer.emit('ready')
+        for (let i = 0; i < 4; i++) produceMessage(producer)
+
+        assert.deepStrictEqual(clusterIds, [undefined, undefined, undefined, undefined])
+        assert.strictEqual(lookups, 3)
+      })
+
+      it('reports the cluster id once a retried native lookup succeeds', () => {
+        const clusterIds = recordClusterIds(producerStart)
+        let lookups = 0
+        const producer = stageNativeProducer((timeout, callback) => {
+          if (++lookups === 1) return callback(new Error('Cluster id is not available'))
+          callback(null, 'cluster-1')
+        })
+
+        producer.isConnectedValue = true
+        producer.emit('ready')
+        produceMessage(producer)
+
+        assert.deepStrictEqual(clusterIds, ['cluster-1'])
+        assert.strictEqual(lookups, 2)
       })
 
       it('reports no cluster id for releases without clusterId()', () => {
