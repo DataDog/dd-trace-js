@@ -405,6 +405,7 @@ class CiVisibilityExporter extends BufferingExporter {
         liveFetchStarted = true
         this._fetchLibraryConfigurationFromBackend(configuration, repositoryUrl, activeCacheKey, done)
       }
+      let corruptCacheRetries = 0
       const applySettings = (err, libraryConfig) => {
         /**
          * **Important**: this._libraryConfig remains empty in testing frameworks
@@ -435,6 +436,10 @@ class CiVisibilityExporter extends BufferingExporter {
               return fetchSettings(null, applySettings)
             }
           }
+          if (corruptCacheRetries >= 1) {
+            return fetchSettings(null, applySettings)
+          }
+          corruptCacheRetries++
           liveFetchStarted = false
           return withCache(fsCacheKey, fetchSettings, applySettings, SETTINGS_CACHE_TTL_MS)
         }

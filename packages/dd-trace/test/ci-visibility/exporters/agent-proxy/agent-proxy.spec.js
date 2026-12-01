@@ -730,5 +730,46 @@ describe('AgentProxyCiVisibilityExporter', () => {
       assert.strictEqual(agentProxyCiVisibilityExporter.evpProxyPrefix, '/evp_proxy/v4')
       assert.strictEqual(scope.isDone(), true)
     })
+
+    for (const [label, body] of [
+      ['an empty object', JSON.stringify({})],
+      ['null', JSON.stringify(null)],
+      ['non-array endpoints', JSON.stringify({ endpoints: null })],
+    ]) {
+      it(`falls back to AgentWriter without throwing when /info returns ${label}`, async () => {
+        const scope = nock(url)
+          .get('/info')
+          .reply(200, body)
+
+        const exporter = new AgentProxyCiVisibilityExporter({
+          url,
+          tags,
+          testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
+        })
+
+        const canUseCiVisProtocol = await exporter._canUseCiVisProtocolPromise
+
+        assert.strictEqual(canUseCiVisProtocol, false)
+        assert.ok(exporter._writer instanceof AgentWriter)
+        assert.strictEqual(exporter._logsWriter, undefined)
+        assert.strictEqual(scope.isDone(), true)
+      })
+    }
+
+    it('ignores non-string entries in /info endpoints', async () => {
+      const scope = nock(url)
+        .get('/info')
+        .reply(200, JSON.stringify({
+          endpoints: [null, 42, {}, '/evp_proxy/v2'],
+        }))
+
+      const exporter = new AgentProxyCiVisibilityExporter({ url, tags })
+
+      const canUseCiVisProtocol = await exporter._canUseCiVisProtocolPromise
+
+      assert.strictEqual(canUseCiVisProtocol, true)
+      assert.strictEqual(exporter.evpProxyPrefix, '/evp_proxy/v2')
+      assert.strictEqual(scope.isDone(), true)
+    })
   })
 })
