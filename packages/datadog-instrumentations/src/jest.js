@@ -301,9 +301,19 @@ function getJestRepositoryRoot (readConfigsResult) {
 function sendQuarantineInfoToMainProcess (testNames) {
   const payload = [JEST_WORKER_QUARANTINE_PAYLOAD_CODE, JSON.stringify(testNames)]
 
-  if (process.send) {
-    process.send(payload)
-    return true
+  if (typeof process.send === 'function') {
+    if (process.connected === false) return false
+    try {
+      process.send(payload, (error) => {
+        if (error) {
+          log.debug('Failed to send Jest quarantine info to main process: %s', error.message)
+        }
+      })
+      return true
+    } catch (error) {
+      log.debug('Failed to send Jest quarantine info to main process: %s', error?.message)
+      return false
+    }
   }
 
   try {
@@ -4682,6 +4692,9 @@ function sendWrapper (send) {
     if (!isKnownTestsEnabled && !isTestManagementTestsEnabled && !isImpactedTestsEnabled) {
       return send.apply(this, arguments)
     }
+    if (!Array.isArray(request)) {
+      return send.apply(this, arguments)
+    }
     const [type] = request
 
     // https://github.com/jestjs/jest/blob/1d682f21c7a35da4d3ab3a1436a357b980ebd0fa/packages/jest-worker/src/workers/ChildProcessWorker.ts#L424
@@ -4690,7 +4703,7 @@ function sendWrapper (send) {
       // In here we modify the `config.testEnvironmentOptions` to include the known tests for the suite.
       // This way the suite only knows about the tests that are part of it.
       const args = request.at(-1)
-      if (args.length > 1 || !args[0]?.config) {
+      if (!Array.isArray(args) || args.length > 1 || !args[0]?.config) {
         return send.apply(this, arguments)
       }
       const [{ globalConfig, config, path: testSuiteAbsolutePath }] = args
