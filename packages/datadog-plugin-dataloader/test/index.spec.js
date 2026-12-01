@@ -24,12 +24,7 @@ describe('Plugin', () => {
       describe(`with dataloader (${version})`, () => {
         before(async () => {
           await agent.load('dataloader')
-          const nodePath = process.env.NODE_PATH
-          delete process.env.NODE_PATH
-          require('module').Module._initPaths()
-          const versionedModule = require(`../../../versions/dataloader@${version}/node_modules/dataloader`)
-          process.env.NODE_PATH = nodePath
-          require('module').Module._initPaths()
+          const versionedModule = require(`../../../versions/dataloader@${version}`).get()
           await testSetup.setup(versionedModule)
           loadResource = testSetup.loader.name || 'dataloader.load'
           loadErrorResource = testSetup.rejectingLoader.name || 'dataloader.load'
