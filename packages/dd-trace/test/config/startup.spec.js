@@ -67,6 +67,7 @@ describe('resolve startup configuration', () => {
         request = request
       },
     }))
+    /** @type {{ DD_TRACE_LOG_LEVEL: string, DD_TRACE_DEBUG?: string, OTEL_LOG_LEVEL?: string }} */
     const env = { DD_TRACE_LOG_LEVEL: 'info', DD_TRACE_DEBUG: 'true' }
     const restoreEnv = sinon.stub(process, 'env').value(env)
     try {
@@ -85,15 +86,24 @@ describe('resolve startup configuration', () => {
       assert.strictEqual(log.configure({}, 'bootstrap'), true)
       env.DD_TRACE_DEBUG = 'false'
       assert.strictEqual(log.configure({ logLevel: 'warn' }, 'bootstrap'), false)
+      delete env.DD_TRACE_DEBUG
+      env.OTEL_LOG_LEVEL = 'debug'
+      assert.strictEqual(log.configure({ logLevel: 'warn' }, 'bootstrap'), true)
+      env.OTEL_LOG_LEVEL = 'DEBUG'
+      assert.strictEqual(log.configure({ logLevel: 'warn' }, 'bootstrap'), false)
       sinon.assert.calledWithExactly(configure.firstCall, true, 'info', undefined)
       sinon.assert.calledWithExactly(configure.secondCall, true, 'info', undefined)
       sinon.assert.calledWithExactly(configure.thirdCall, false, 'warn', undefined)
       const calls = request.args.map(([input]) => JSON.parse(input.toString()))
-      assert.deepStrictEqual(calls.map(call => call.operation), ['initialize', 'resolve', 'resolve'])
+      assert.deepStrictEqual(calls.map(call => call.operation), [
+        'initialize', 'resolve', 'resolve', 'resolve', 'resolve',
+      ])
       assert.deepStrictEqual(calls.map(call => call.inputs.layers[0].entries[0]), [
         { name: 'DD_TRACE_LOG_LEVEL', value: 'info' },
         { name: 'DD_TRACE_DEBUG', value: 'true' },
         { name: 'DD_TRACE_DEBUG', value: 'false' },
+        { name: 'DD_TRACE_LOG_LEVEL', value: 'debug' },
+        { name: 'DD_TRACE_LOG_LEVEL', value: 'DEBUG' },
       ])
     } finally {
       restoreEnv.restore()

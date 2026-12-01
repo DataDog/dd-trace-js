@@ -351,7 +351,20 @@ function getValueFromEnvSources (name, skipDefault, phase) {
   return skipDefault ? undefined : getRegisteredDefault(name, phase)
 }
 
+/**
+ * Read the OpenTelemetry log level for the logger's debug fallback.
+ *
+ * @param {'bootstrap'} [phase]
+ */
+function getOtelLogLevelFromProcessEnv (phase) {
+  const value = process.env.OTEL_LOG_LEVEL
+  if (value !== undefined) {
+    return parseConfigurationValue('DD_TRACE_LOG_LEVEL', value, 'env_var', false, phase)
+  }
+}
+
 module.exports = {
+  getOtelLogLevelFromProcessEnv,
   getValueFromEnvSources,
   isSupportedConfiguration,
 
