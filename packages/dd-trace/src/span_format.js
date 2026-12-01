@@ -60,17 +60,22 @@ const { IGNORE_OTEL_ERROR } = constants
  * @param {import('./opentracing/span')} span
  * @param {boolean} [isFirstSpanInChunk]
  * @param {string | false} [tagForFirstSpanInChunk]
+ * @param {WeakMap<ReturnType<typeof id>, unknown>} [serviceBySpanId]
  */
-function format (span, isFirstSpanInChunk = false, tagForFirstSpanInChunk = false) {
+function format (span, isFirstSpanInChunk = false, tagForFirstSpanInChunk = false, serviceBySpanId) {
+  const context = span.context()
+  const parentId = context._parentId
+  const isTraceRoot = span === context._trace.started[0] && (!parentId || parentId.toString(10) === '0')
   const formatted = formatSpan(span)
 
   extractSpanLinks(formatted, span)
   extractSpanEvents(formatted, span)
-  extractRootTags(formatted, span)
+  if (isTraceRoot) extractRootTags(formatted, context)
   if (isFirstSpanInChunk) {
     extractChunkTags(formatted, span, tagForFirstSpanInChunk)
   }
   extractTags(formatted, span)
+  if (isTopLevel(context, isTraceRoot, serviceBySpanId)) formatted.metrics[TOP_LEVEL_KEY] = 1
 
   return formatted
 }
@@ -304,12 +309,7 @@ function extractTags (formattedSpan, span) {
   }
 }
 
-function extractRootTags (formattedSpan, span) {
-  const context = span.context()
-  const parentId = context._parentId
-
-  if (span !== context._trace.started[0] || (parentId && parentId.toString(10) !== '0')) return
-
+function extractRootTags (formattedSpan, context) {
   const trace = context._trace
   const metrics = formattedSpan.metrics
   const ruleDecision = trace[SAMPLING_RULE_DECISION]
@@ -324,7 +324,21 @@ function extractRootTags (formattedSpan, span) {
   if (typeof agentDecision === 'number') {
     metrics[SAMPLING_AGENT_DECISION] = agentDecision
   }
-  metrics[TOP_LEVEL_KEY] = 1
+}
+
+/**
+ * @param {import('./opentracing/span_context')} context
+ * @param {boolean} isTraceRoot
+ * @param {WeakMap<ReturnType<typeof id>, unknown>} [serviceBySpanId]
+ */
+function isTopLevel (context, isTraceRoot, serviceBySpanId) {
+  if (isTraceRoot) return true
+  if (!serviceBySpanId) return false
+  const parentId = context._parentId
+  if (!parentId || !serviceBySpanId.has(parentId)) return true
+  const service = context.getTag('service.name')
+  const parentService = serviceBySpanId.get(parentId)
+  return service !== undefined && parentService !== undefined && service !== parentService
 }
 
 function extractChunkTags (formattedSpan, span, tagForFirstSpanInChunk) {

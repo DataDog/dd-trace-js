@@ -413,13 +413,15 @@ describe('spanFormat', () => {
       })
     })
 
-    it('should not extract Datadog specific root tags from non-root spans', () => {
+    it('keeps sampling decisions off remote service-entry spans', () => {
+      spanContext._parentId = spanId2
       spanContext._trace[SAMPLING_AGENT_DECISION] = 0.8
       spanContext._trace[SAMPLING_LIMIT_DECISION] = 0.2
       spanContext._trace[SAMPLING_RULE_DECISION] = 0.5
 
-      trace = spanFormat(span)
+      trace = spanFormat(span, false, false, new WeakMap())
 
+      assert.strictEqual(trace.metrics[TOP_LEVEL_KEY], 1)
       const sampledKeys = [SAMPLING_AGENT_DECISION, SAMPLING_LIMIT_DECISION, SAMPLING_RULE_DECISION]
       assert.ok(
         !sampledKeys.some(k => Object.hasOwn(trace.metrics, k)),

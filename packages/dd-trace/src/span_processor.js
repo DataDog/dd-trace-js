@@ -11,7 +11,7 @@ const GitMetadataTagger = require('./git_metadata_tagger')
 const processTags = require('./process-tags')
 const { applyHttpOtelSemantics } = require('./plugins/util/http-otel-semantics')
 const TraceState = require('./opentracing/propagation/tracestate')
-const { APM_TRACING_ENABLED_KEY, SDK_OTLP_EXPORT_KEY, TOP_LEVEL_KEY } = require('./constants')
+const { APM_TRACING_ENABLED_KEY, SDK_OTLP_EXPORT_KEY } = require('./constants')
 
 const traceSampledCh = channel('dd-trace:trace:sampled')
 
@@ -32,7 +32,6 @@ function serializeOtlpTraceState (context) {
 
 class SpanProcessor {
   #exportOtlpTraces
-  #trackServiceBoundaries = false
 
   /**
    * @readonly
@@ -52,7 +51,6 @@ class SpanProcessor {
       const { SpanStatsProcessor } = require('./span_stats')
       this._stats = new SpanStatsProcessor(config, otlpStatsExporter)
       if (otlpStatsExporter) {
-        this.#trackServiceBoundaries = true
         this.#spanMetricsStartupConfig = {
           protocol: otlpStatsExporter.protocol,
           resourceAttributes: otlpStatsExporter.getStartupResourceAttributes(),
@@ -132,7 +130,7 @@ class SpanProcessor {
       const exportOtlpTraces = this.#exportOtlpTraces && !(spanContext._sampling.priority < AUTO_KEEP)
       let traceState
       let serviceBySpanId
-      if (this.#trackServiceBoundaries) {
+      if (this._stats) {
         serviceBySpanId = servicesByTrace.get(trace)
         if (!serviceBySpanId) {
           serviceBySpanId = new WeakMap()
@@ -150,17 +148,7 @@ class SpanProcessor {
         if (span._duration === undefined) {
           active.push(span)
         } else if (!discard) {
-          const formattedSpan = spanFormat(span, isFirstSpanInChunk, this._processTags)
-          if (serviceBySpanId) {
-            const context = span.context()
-            const parentId = context._parentId
-            const service = context.getTag('service.name')
-            const parentService = serviceBySpanId.get(parentId)
-            if (parentId && (!serviceBySpanId.has(parentId) ||
-              (service !== undefined && parentService !== undefined && service !== parentService))) {
-              formattedSpan.metrics[TOP_LEVEL_KEY] = 1
-            }
-          }
+          const formattedSpan = spanFormat(span, isFirstSpanInChunk, this._processTags, serviceBySpanId)
           if (exportOtlpTraces) {
             traceState ??= serializeOtlpTraceState(spanContext)
             formattedSpan.trace_state = traceState
