@@ -93,6 +93,15 @@ jobs:
       - uses: ./.github/actions/node/active-lts
       - uses: ./.github/actions/install
       - run: npm run test:integration:bun
+      - name: Test experimental instrumentation on Bun 1.4.6 canary
+        run: |
+          # Keep the older Bun for dependency installs and fallback tests. Replace this pin once 1.4.6 is stable.
+          image=oven/bun@sha256:8d7b35c9002d6ac21a250cd14636e35e9a29627d790459988dce805da91c76b7
+          container=$(docker create "$image")
+          trap 'docker rm "$container"' EXIT
+          docker cp "$container:/usr/local/bin/bun" "$RUNNER_TEMP/bun-canary"
+          "$RUNNER_TEMP/bun-canary" --revision
+          DD_TEST_BUN="$RUNNER_TEMP/bun-canary" npm run test:integration:bun -- --grep 'Experimental Bun ESM/CJS instrumentation'
       - name: Run existing unit tests with Bun
         run: |
           ./node_modules/.bin/bun run --bun test:core
