@@ -9,7 +9,7 @@ const sinon = require('sinon')
 const {
   VITEST_WORKER_EFD_SUITE_ADMISSION_REQUEST_CODE,
   VITEST_WORKER_EFD_SUITE_ADMISSION_RESPONSE_CODE,
-} = require('../../dd-trace/src/plugins/util/test')
+} = require('../../../dd-trace/src/plugins/util/test')
 
 describe('vitest worker EFD suite admission IPC', () => {
   let originalSend
@@ -56,10 +56,10 @@ describe('vitest worker EFD suite admission IPC', () => {
 
   function createRunner () {
     const hooks = []
-    const realInstrument = require('../src/helpers/instrument')
-    const realVitestUtil = require('../src/vitest-util')
+    const realInstrument = require('../../src/helpers/instrument')
+    const realVitestUtil = require('../../src/vitest-util')
 
-    proxyquire('../src/vitest-worker', {
+    proxyquire('../../src/vitest-worker', {
       './helpers/instrument': {
         ...realInstrument,
         addHook (target, hook) { hooks.push({ target, hook }) },
