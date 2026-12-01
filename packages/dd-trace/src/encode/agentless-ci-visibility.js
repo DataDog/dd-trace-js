@@ -9,9 +9,9 @@ const {
   TELEMETRY_ENDPOINT_PAYLOAD_EVENTS_COUNT,
 } = require('../ci-visibility/telemetry')
 const { MsgpackChunk, MAX_SIZE, OverflowError } = require('../msgpack')
-const { AgentEncoder } = require('./0.4')
+const { AgentEncoder, STRING_CACHE_BYPASS_LIMIT } = require('./0.4')
 const {
-  truncateSpanTestOpt,
+  truncateSpan,
   normalizeSpan,
   MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION,
 } = require('./tags-processors')
@@ -59,7 +59,8 @@ const KEY_SERVICE = buildKey('service')
 const KEY_RESOURCE = buildKey('resource')
 const KEY_START = buildKey('start')
 const KEY_DURATION = buildKey('duration')
-const KEY_META = buildKey('meta')
+// Precomputed `[KEY_META, 0xDF]` so `#encodeFilteredMeta` emits the key and map32 header in one reserve.
+const KEY_META_PREFIX = Buffer.concat([buildKey('meta'), Buffer.from([0xDF])])
 const KEY_METRICS = buildKey('metrics')
 
 function isAllowedMetadataTarget (target) {
@@ -90,6 +91,9 @@ function truncateTestLevelMetadataTags (tags) {
 }
 
 class AgentlessCiVisibilityEncoder extends AgentEncoder {
+  #cachedTestLevelsSource
+  #cachedTestLevelsLookup
+
   constructor (writer, { tags }) {
     super(writer, INTAKE_SOFT_LIMIT)
     // Holds a reference to the live `tags` object (instead of copying `env`/`runtime-id` out of it)
@@ -130,24 +134,33 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
   }
 
   /**
-   * Encodes an event's `meta` map while skipping keys hoisted to the event root
-   * or deduplicated into `metadata.test_levels`, avoiding `delete` mutations that
-   * force span `meta` objects into V8 dictionary mode.
+   * Encodes an event's `meta` key and map in a single pass while truncating overlong
+   * string values and skipping keys hoisted to the event root or deduplicated into
+   * `metadata.test_levels`. Avoids `delete` mutations that force span `meta` objects
+   * into V8 dictionary mode and inlines `_stringMap` lookups for one reserve per entry.
    *
    * @param {MsgpackChunk} bytes
    * @param {Record<string, unknown>} meta
    * @param {boolean} skipHoistedIds
    * @param {boolean} skipItrCorrelationId
-   * @param {Record<string, string|number>|undefined} testLevelsMetadataTags
+   * @param {Map<string, string|number>|undefined} testLevelsMetadataTags
    */
   #encodeFilteredMeta (bytes, meta, skipHoistedIds, skipItrCorrelationId, testLevelsMetadataTags) {
-    const offset = bytes.length
-    bytes.reserve(5)
-    bytes.buffer[offset] = 0xDF
+    const headerOffset = bytes.length
+    const keyPrefixLen = KEY_META_PREFIX.length
+    bytes.reserve(keyPrefixLen + 4)
+    bytes.buffer.set(KEY_META_PREFIX, headerOffset)
+    const countOffset = headerOffset + keyPrefixLen
 
+    const stringMap = this._stringMap
+    const keys = Object.keys(meta)
     let count = 0
-    for (const key of Object.keys(meta)) {
-      const entryValue = meta[key]
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]
+      let entryValue = meta[key]
+      const isString = typeof entryValue === 'string'
+      if (!isString && typeof entryValue !== 'number') continue
+
       if (entryValue) {
         if (skipHoistedIds && (
           key === 'test_session_id' ||
@@ -156,33 +169,51 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
         )) continue
         if (skipItrCorrelationId && key === ITR_CORRELATION_ID) continue
       }
-      if (
-        testLevelsMetadataTags !== undefined &&
-        Object.hasOwn(testLevelsMetadataTags, key) &&
-        testLevelsMetadataTags[key] === entryValue
-      ) continue
 
-      if (typeof entryValue === 'string') {
-        this._encodeString(bytes, key)
-        this._encodeString(bytes, entryValue)
-        count++
-      } else if (typeof entryValue === 'number') {
-        this._encodeString(bytes, key)
-        bytes.writeFloat(entryValue)
-        count++
+      if (isString && entryValue.length > MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION) {
+        entryValue = `${entryValue.slice(0, MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION)}...`
       }
+
+      if (testLevelsMetadataTags !== undefined && testLevelsMetadataTags.get(key) === entryValue) {
+        continue
+      }
+
+      const keyEntry = stringMap[key] ?? this._cacheString(key)
+      const keyEntryLen = keyEntry.length
+      const writeOffset = bytes.length
+
+      if (isString) {
+        if (entryValue.length > STRING_CACHE_BYPASS_LIMIT) {
+          bytes.reserve(keyEntryLen)
+          bytes.buffer.set(keyEntry, writeOffset)
+          bytes.write(entryValue)
+        } else {
+          const valueEntry = stringMap[entryValue] ?? this._cacheString(entryValue)
+          bytes.reserve(keyEntryLen + valueEntry.length)
+          const target = bytes.buffer
+          target.set(keyEntry, writeOffset)
+          target.set(valueEntry, writeOffset + keyEntryLen)
+        }
+      } else {
+        bytes.reserve(keyEntryLen + 9)
+        const target = bytes.buffer
+        target.set(keyEntry, writeOffset)
+        target[writeOffset + keyEntryLen] = 0xCB
+        bytes.view.setFloat64(writeOffset + keyEntryLen + 1, entryValue)
+      }
+      count++
     }
 
     const target = bytes.buffer
-    target[offset + 1] = count >>> 24
-    target[offset + 2] = count >>> 16
-    target[offset + 3] = count >>> 8
-    target[offset + 4] = count
+    target[countOffset] = count >>> 24
+    target[countOffset + 1] = count >>> 16
+    target[countOffset + 2] = count >>> 8
+    target[countOffset + 3] = count
   }
 
   _encodeTestSuite (bytes, content, testLevelsMetadataTags) {
     let keysLength = TEST_SUITE_KEYS_LENGTH
-    const itrCorrelationId = content.meta[ITR_CORRELATION_ID]
+    const itrCorrelationId = truncateTestLevelMetadataValue(content.meta[ITR_CORRELATION_ID])
     if (itrCorrelationId) {
       keysLength++
     }
@@ -217,7 +248,6 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     bytes.writeNumber(content.start)
     bytes.set(KEY_DURATION)
     bytes.writeNumber(content.duration)
-    bytes.set(KEY_META)
     this.#encodeFilteredMeta(bytes, content.meta, false, Boolean(itrCorrelationId), testLevelsMetadataTags)
     bytes.set(KEY_METRICS)
     this._encodeMap(bytes, content.metrics)
@@ -246,7 +276,6 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     bytes.writeNumber(content.start)
     bytes.set(KEY_DURATION)
     bytes.writeNumber(content.duration)
-    bytes.set(KEY_META)
     this.#encodeFilteredMeta(bytes, content.meta, false, false, testLevelsMetadataTags)
     bytes.set(KEY_METRICS)
     this._encodeMap(bytes, content.metrics)
@@ -272,7 +301,6 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     bytes.writeNumber(content.start)
     bytes.set(KEY_DURATION)
     bytes.writeNumber(content.duration)
-    bytes.set(KEY_META)
     this.#encodeFilteredMeta(bytes, content.meta, false, false, testLevelsMetadataTags)
     bytes.set(KEY_METRICS)
     this._encodeMap(bytes, content.metrics)
@@ -283,7 +311,7 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     const testSessionId = meta.test_session_id
     const testModuleId = meta.test_module_id
     const testSuiteId = meta.test_suite_id
-    const itrCorrelationId = meta[ITR_CORRELATION_ID]
+    const itrCorrelationId = truncateTestLevelMetadataValue(meta[ITR_CORRELATION_ID])
 
     let totalKeysLength = TEST_AND_SPAN_KEYS_LENGTH
     if (testSessionId) totalKeysLength += 1
@@ -336,7 +364,6 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
       this._encodeString(bytes, itrCorrelationId)
     }
 
-    bytes.set(KEY_META)
     this.#encodeFilteredMeta(bytes, meta, true, Boolean(itrCorrelationId), testLevelsMetadataTags)
     bytes.set(KEY_METRICS)
     this._encodeMap(bytes, content.metrics)
@@ -367,7 +394,14 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
   _encode (bytes, trace) {
     const startTime = monotonicNow()
     const stringBufferAtStart = this._stringBytes.buffer
-    const testLevelsMetadataTags = this.metadataTags[TEST_LEVELS_METADATA]
+    const testLevelsSource = this.metadataTags[TEST_LEVELS_METADATA]
+    if (testLevelsSource !== this.#cachedTestLevelsSource) {
+      this.#cachedTestLevelsSource = testLevelsSource
+      this.#cachedTestLevelsLookup = testLevelsSource
+        ? new Map(Object.entries(testLevelsSource))
+        : undefined
+    }
+    const testLevelsMetadataTags = this.#cachedTestLevelsLookup
 
     this._eventCount += trace.length
 
@@ -375,7 +409,7 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
       const span = trace[i]
       const type = ALLOWED_CONTENT_TYPES.has(span.type) ? span.type : 'span'
       const version = span.type === 'test' && span.meta && span.meta.test_session_id ? 2 : ENCODING_VERSION
-      const content = normalizeSpan(truncateSpanTestOpt(span))
+      const content = normalizeSpan(truncateSpan(span))
       this._encodeEvent(bytes, type, version, content, testLevelsMetadataTags)
     }
 

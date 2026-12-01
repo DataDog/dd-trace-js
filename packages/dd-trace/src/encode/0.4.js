@@ -904,4 +904,4 @@ function memoizedLogDebug (key, message, value) {
   }
 }
 
-module.exports = { AgentEncoder, stringifySpanEvents }
+module.exports = { AgentEncoder, STRING_CACHE_BYPASS_LIMIT, stringifySpanEvents }

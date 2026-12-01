@@ -714,6 +714,31 @@ describe('agentless-ci-visibility-encode', () => {
         'test.name': 'empty-ids',
       })
     })
+
+    it('truncates overlong meta strings, encodes numeric meta, and skips non-encodable values without mutation', () => {
+      const accepted = 'a'.repeat(MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION)
+      const overlong = 'b'.repeat(MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION + 1)
+      const expectedOverlong = `${'b'.repeat(MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION)}...`
+      const testMeta = {
+        accepted,
+        overlong,
+        numeric: 42.5,
+        ignoredUndefined: undefined,
+        ignoredNull: null,
+        ignoredBool: true,
+        ignoredObj: { nested: 1 },
+      }
+
+      encoder.encode([{ ...trace[0], type: 'test', meta: testMeta }])
+
+      assert.strictEqual(testMeta.overlong, overlong)
+      const decoded = msgpack.decode(encoder.makePayload(), { useBigInt64: true })
+      assert.deepStrictEqual(decoded.events[0].content.meta, {
+        accepted,
+        overlong: expectedOverlong,
+        numeric: 42.5,
+      })
+    })
   })
 
   it('does not pin previous _stringBytes buffers in the cache after a resize', () => {
