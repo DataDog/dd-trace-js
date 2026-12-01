@@ -1398,6 +1398,13 @@ function getGitMetadata (ciMetadata) {
     const shallow = isShallowRepository(true, gitRoot)
     const fetchedAtDepthOne = shallow &&
       fetchHeadCommitSha(headCommitSha, true, gitRoot, { remoteName: resolveRemoteName() })
+    const headIdentityFlags = [
+      'show',
+      '-s',
+      '--no-show-signature',
+      '--format=%H%x00%aI%x00%an%x00%ae%x00%cI%x00%cn%x00%ce',
+      headCommitSha,
+    ]
     const headFlags = [
       'show',
       '-s',
@@ -1407,10 +1414,20 @@ function getGitMetadata (ciMetadata) {
     ]
     // Only explicit, bounded fetches may contact the remote during head metadata recovery.
     const headOptions = { uncached: true, localOnly: true, cwd: gitRoot }
-    let headInfo = sanitizedExec(headFlags, null, null, null, false, headOptions)
+    const readHeadInfo = () => {
+      try {
+        return sanitizedExec(headFlags, null, null, null, false, { ...headOptions, throwOnError: true })
+      } catch (err) {
+        if (err?.code === 'ENOBUFS') {
+          return sanitizedExec(headIdentityFlags, null, null, null, true, headOptions)
+        }
+        return ''
+      }
+    }
+    let headInfo = readHeadInfo()
     if (!headInfo && (fetchedAtDepthOne || !shallow)) {
       fetchHeadCommitSha(headCommitSha, false, gitRoot, { remoteName: resolveRemoteName() })
-      headInfo = sanitizedExec(headFlags, null, null, null, false, headOptions)
+      headInfo = readHeadInfo()
     }
 
     // Prepare a known diff base while the remote is available, unless impacted tests detection is disabled.
@@ -1436,7 +1453,7 @@ function getGitMetadata (ciMetadata) {
       headCommitterDate,
       headCommitterName,
       headCommitterEmail,
-      headCommitMessage,
+      ...headCommitMessageParts
     ] = headInfo.split('\0')
 
     if (gitHeadCommitSha) {
@@ -1446,7 +1463,7 @@ function getGitMetadata (ciMetadata) {
       tags[GIT_COMMIT_HEAD_COMMITTER_DATE] = headCommitterDate
       tags[GIT_COMMIT_HEAD_COMMITTER_EMAIL] = headCommitterEmail
       tags[GIT_COMMIT_HEAD_COMMITTER_NAME] = headCommitterName
-      tags[GIT_COMMIT_HEAD_MESSAGE] = headCommitMessage
+      tags[GIT_COMMIT_HEAD_MESSAGE] = headCommitMessageParts.join('\0')
     }
   }
 
