@@ -95,6 +95,7 @@ updates:
     ignore:
       # Internal dependencies that we update manually
       - dependency-name: "@datadog/libdatadog"
+      - dependency-name: "@datadog/libdatadog-extras"
       - dependency-name: "@datadog/native-appsec"
       - dependency-name: "@datadog/native-iast-taint-tracking"
       - dependency-name: "@datadog/native-metrics"
