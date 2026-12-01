@@ -144,6 +144,18 @@ describe('OpenFeature configuration source', () => {
     assert.strictEqual(resolved.apiKey, undefined)
   })
 
+  it('preserves raw custom query bytes while replacing the dependent flag capability', () => {
+    config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL =
+      'https://example.com/custom/ufc?token=a%20b&sig=~foo&&tenant&' +
+      'cap%5Fdependent-flags-variant-key=unsupported'
+
+    const resolved = createSourceConfig()
+    assert.strictEqual(
+      resolved.endpoint.toString(),
+      'https://example.com/custom/ufc?token=a%20b&sig=~foo&&tenant&cap_dependent-flags-variant-key=v1'
+    )
+  })
+
   it('logs only the origin, dropping credentials, path, and query, when starting the agentless source', () => {
     config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL =
       'https://user:tok@example.com/signed-token-in-path/ufc?sig=super-secret-value'
