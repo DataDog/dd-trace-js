@@ -23,6 +23,8 @@ const id = require('../id')
 const { OS_VERSION, OS_PLATFORM, OS_ARCHITECTURE, RUNTIME_NAME, RUNTIME_VERSION } = require('./util/env')
 const {
   CI_PROVIDER_NAME,
+  CI_JOB_ID,
+  CI_JOB_URL,
   GIT_REPOSITORY_URL,
   GIT_CHECKOUT_ROOT,
   GIT_CHECKOUT_IS_CUSTOM,
@@ -40,7 +42,6 @@ const {
   GIT_TAG,
   GIT_PULL_REQUEST_BASE_BRANCH_SHA,
   GIT_COMMIT_HEAD_SHA,
-  GIT_PULL_REQUEST_BASE_BRANCH,
   GIT_COMMIT_HEAD_MESSAGE,
 } = require('./util/tags')
 const REPOSITORY_METADATA_KEYS = [
@@ -93,9 +94,7 @@ const {
   DI_DEBUG_ERROR_FILE_SUFFIX,
   DI_DEBUG_ERROR_LINE_SUFFIX,
   getLibraryCapabilitiesTags: getDefaultLibraryCapabilitiesTags,
-  getPullRequestDiff,
-  getModifiedFilesFromDiff,
-  getPullRequestBaseBranch,
+  getModifiedFilesForCheckout,
   getSessionRequestErrorTags,
   DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS,
   DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS,
@@ -475,41 +474,27 @@ module.exports = class CiPlugin extends Plugin {
       return ctx.currentStore
     })
 
-    this.addSub(`ci:${this.constructor.id}:modified-files`, ({ onDone }) => {
-      const isCustomCheckout = this.testEnvironmentMetadata[GIT_CHECKOUT_IS_CUSTOM] === 'true'
-      const diffMetadata = isCustomCheckout ? getUserProviderGitMetadata() : this.testEnvironmentMetadata
-      const {
-        [GIT_PULL_REQUEST_BASE_BRANCH]: pullRequestBaseBranch,
-        [GIT_PULL_REQUEST_BASE_BRANCH_SHA]: pullRequestBaseBranchSha,
-        [GIT_COMMIT_HEAD_SHA]: commitHeadSha,
-      } = diffMetadata
-      const commitSha = this.testEnvironmentMetadata[GIT_COMMIT_SHA]
-      const targetCommit = commitHeadSha ||
-        (isCustomCheckout && validateGitCommitSha(commitSha) ? commitSha : undefined)
-
-      const baseBranchSha = pullRequestBaseBranchSha ||
-        getPullRequestBaseBranch(pullRequestBaseBranch, this.repositoryRoot)
-
-      if (baseBranchSha) {
-        const diff = getPullRequestDiff(baseBranchSha, targetCommit, this.repositoryRoot)
-        const modifiedFiles = getModifiedFilesFromDiff(diff)
-
-        if (modifiedFiles) {
-          return onDone({ err: null, modifiedFiles })
-        }
-      }
-
-      // TODO: Add telemetry for this type of error
-      return onDone({ err: new Error('No modified tests could have been retrieved') })
+    this.addSub(`ci:${this.constructor.id}:modified-files`, ({ onDone, candidateFiles }) => {
+      getModifiedFilesForCheckout({
+        testEnvironmentMetadata: this.testEnvironmentMetadata,
+        gitRoot: this.repositoryRoot,
+        testFramework: this.constructor.id,
+        candidateFiles,
+        waitForGitHistoryRecovery: this.tracer?._exporter?.waitForGitHistoryRecovery
+          ? () => this.tracer._exporter.waitForGitHistoryRecovery()
+          : undefined,
+        getUserProvidedGitMetadata: getUserProviderGitMetadata,
+      }).then(
+        modifiedFiles => onDone({ err: null, modifiedFiles }),
+        err => onDone({ err })
+      )
     })
 
     this.addSub(`ci:${this.constructor.id}:worker-report:trace`, payload => {
-      const { traces, [TEST_SUITE_EXECUTION_ID]: testSuiteExecutionId } = typeof payload === 'string'
-        ? { traces: payload }
-        : payload
-      const formattedTraces = JSON.parse(traces)
+      const { traces, [TEST_SUITE_EXECUTION_ID]: testSuiteExecutionId } = payload
+      if (!Array.isArray(traces)) return
 
-      for (const trace of formattedTraces) {
+      for (const trace of traces) {
         if (testSuiteExecutionId) {
           this._workerTraceExecutionIds.set(trace, testSuiteExecutionId)
         }
@@ -518,14 +503,17 @@ module.exports = class CiPlugin extends Plugin {
       }
     })
 
-    this.addSub(`ci:${this.constructor.id}:worker-report:logs`, (logsPayloads) => {
-      for (const { logMessage } of JSON.parse(logsPayloads)) {
+    this.addSub(`ci:${this.constructor.id}:worker-report:logs`, logMessages => {
+      if (!Array.isArray(logMessages)) return
+
+      for (const logMessage of logMessages) {
         this.tracer._exporter.exportDiLogs(this.testEnvironmentMetadata, logMessage)
       }
     })
 
-    this.addSub(`ci:${this.constructor.id}:worker-report:telemetry`, data => {
-      const telemetryEvents = JSON.parse(data)
+    this.addSub(`ci:${this.constructor.id}:worker-report:telemetry`, telemetryEvents => {
+      if (!Array.isArray(telemetryEvents)) return
+
       for (const event of telemetryEvents) {
         if (event.type === 'ciVisEvent') {
           this.telemetry.ciVisEvent(event.name, event.testLevel, {
@@ -710,7 +698,13 @@ module.exports = class CiPlugin extends Plugin {
         for (const key of Object.keys(this.testEnvironmentMetadata)) {
           // CAREFUL: this bypasses the metadata/metrics distinction
           // Be careful not to pass numbers in `meta`
-          if (key.startsWith('git.') || key === CI_WORKSPACE_PATH || key === CI_GIT_MERGE_COMMIT_SHA) {
+          if (
+            key.startsWith('git.') ||
+            key === CI_WORKSPACE_PATH ||
+            key === CI_GIT_MERGE_COMMIT_SHA ||
+            key === CI_JOB_ID ||
+            key === CI_JOB_URL
+          ) {
             span.meta[key] = this.testEnvironmentMetadata[key]
           }
         }

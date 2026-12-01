@@ -598,27 +598,64 @@ describe('getJobIDFromDiagFile Windows branch', () => {
   // proxyquire injects the stubs before the module loads, so they become the local variables.
   const readdirSyncStub = sinon.stub()
   const existsSyncStub = sinon.stub()
-  const readFileSyncStub = sinon.stub()
+  const openSyncStub = sinon.stub()
+  const readSyncStub = sinon.stub()
+  const closeSyncStub = sinon.stub()
 
   const { getJobIDFromDiagFile: getJobIDFromDiagFileWin } = proxyquire('../../../src/plugins/util/ci', {
-    fs: { readdirSync: readdirSyncStub, existsSync: existsSyncStub, readFileSync: readFileSyncStub },
+    fs: {
+      readdirSync: readdirSyncStub,
+      existsSync: existsSyncStub,
+      openSync: openSyncStub,
+      readSync: readSyncStub,
+      closeSync: closeSyncStub,
+    },
   })
 
   let platformDescriptor
+  const mockFiles = new Map()
+  let nextFd = 100
+  const openStreams = new Map()
+
+  function stubLogFile (filePath, content) {
+    mockFiles.set(filePath, Buffer.from(content, 'utf8'))
+  }
 
   beforeEach(() => {
     platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')
     Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
     existsSyncStub.returns(false)
     readdirSyncStub.throws(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
+    openSyncStub.callsFake((filePath) => {
+      const data = mockFiles.get(filePath)
+      if (!data) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      const fd = nextFd++
+      openStreams.set(fd, { data, offset: 0 })
+      return fd
+    })
+    readSyncStub.callsFake((fd, buffer, offset, length) => {
+      const state = openStreams.get(fd)
+      if (!state || state.offset >= state.data.length) return 0
+      const bytesToCopy = Math.min(length, state.data.length - state.offset)
+      state.data.copy(buffer, offset, state.offset, state.offset + bytesToCopy)
+      state.offset += bytesToCopy
+      return bytesToCopy
+    })
+    closeSyncStub.callsFake((fd) => {
+      openStreams.delete(fd)
+    })
   })
 
   afterEach(() => {
     Object.defineProperty(process, 'platform', platformDescriptor)
     delete process.env.RUNNER_TEMP
+    mockFiles.clear()
+    openStreams.clear()
     readdirSyncStub.reset()
     existsSyncStub.reset()
-    readFileSyncStub.reset()
+    openSyncStub.reset()
+    readSyncStub.reset()
+    closeSyncStub.reset()
   })
 
   const LOG_CONTENT = '"job": {\n"v": 9876543210\n}'
@@ -632,9 +669,7 @@ describe('getJobIDFromDiagFile Windows branch', () => {
     readdirSyncStub.withArgs('C:/actions-runner/cached/2.334.0/_diag', sinon.match.object).returns([
       { isFile: () => true, name: 'Worker_20240115-102345-12345.log' },
     ])
-    readFileSyncStub
-      .withArgs('C:/actions-runner/cached/2.334.0/_diag/Worker_20240115-102345-12345.log', 'utf8')
-      .returns(LOG_CONTENT)
+    stubLogFile('C:/actions-runner/cached/2.334.0/_diag/Worker_20240115-102345-12345.log', LOG_CONTENT)
 
     assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
   })
@@ -646,7 +681,7 @@ describe('getJobIDFromDiagFile Windows branch', () => {
     readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
       { isFile: () => true, name: 'Worker_legacy.log' },
     ])
-    readFileSyncStub.withArgs('C:/actions-runner/_diag/Worker_legacy.log', 'utf8').returns(LOG_CONTENT)
+    stubLogFile('C:/actions-runner/_diag/Worker_legacy.log', LOG_CONTENT)
 
     assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
   })
@@ -657,9 +692,229 @@ describe('getJobIDFromDiagFile Windows branch', () => {
     readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
       { isFile: () => true, name: 'Worker_empty.log' },
     ])
-    readFileSyncStub.withArgs('C:/actions-runner/_diag/Worker_empty.log', 'utf8').returns('')
+    stubLogFile('C:/actions-runner/_diag/Worker_empty.log', '')
 
     assert.strictEqual(getJobIDFromDiagFileWin(), null)
+  })
+
+  it('streams large Worker logs and stops reading after finding the job ID', () => {
+    process.env.RUNNER_TEMP = 'C:/runner_large/work/_temp'
+    existsSyncStub.withArgs('C:/runner_large/work/_temp').returns(true)
+    readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+      { isFile: () => true, name: 'Worker_large.log' },
+    ])
+    stubLogFile('C:/actions-runner/_diag/Worker_large.log', LOG_CONTENT + 'x'.repeat(256 * 1024))
+
+    assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
+    sinon.assert.calledOnce(readSyncStub)
+    sinon.assert.calledOnce(closeSyncStub)
+  })
+
+  it('matches job ID spanning the 64 KB chunk boundary', () => {
+    process.env.RUNNER_TEMP = 'C:/runner_boundary/work/_temp'
+    existsSyncStub.withArgs('C:/runner_boundary/work/_temp').returns(true)
+    readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+      { isFile: () => true, name: 'Worker_boundary.log' },
+    ])
+    const prefix = 'a'.repeat(64 * 1024 - 10)
+    stubLogFile('C:/actions-runner/_diag/Worker_boundary.log', `${prefix}${LOG_CONTENT}`)
+
+    assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
+    sinon.assert.calledTwice(readSyncStub)
+    sinon.assert.calledOnce(closeSyncStub)
+  })
+
+  it('waits for remaining digits when a job ID value straddles the 64 KB chunk boundary', () => {
+    process.env.RUNNER_TEMP = 'C:/runner_digits_boundary/work/_temp'
+    existsSyncStub.withArgs('C:/runner_digits_boundary/work/_temp').returns(true)
+    readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+      { isFile: () => true, name: 'Worker_digits_boundary.log' },
+    ])
+    const markerBeforeDigits = '"job": {\n"v": 98765'
+    const prefix = 'a'.repeat(64 * 1024 - markerBeforeDigits.length)
+    stubLogFile(
+      'C:/actions-runner/_diag/Worker_digits_boundary.log',
+      `${prefix}${markerBeforeDigits}43210\n}`
+    )
+
+    assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
+    sinon.assert.calledTwice(readSyncStub)
+    sinon.assert.calledOnce(closeSyncStub)
+  })
+
+  it('matches digits straddling the 64 KB chunk boundary even when "job": { precedes the overlap window', () => {
+    process.env.RUNNER_TEMP = 'C:/runner_wide_boundary/work/_temp'
+    existsSyncStub.withArgs('C:/runner_wide_boundary/work/_temp').returns(true)
+    readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+      { isFile: () => true, name: 'Worker_wide_boundary.log' },
+    ])
+    const jobSectionBeforeDigits = `"job": {${' '.repeat(5 * 1024)}"v": 98765`
+    const prefix = 'a'.repeat(64 * 1024 - jobSectionBeforeDigits.length)
+    stubLogFile(
+      'C:/actions-runner/_diag/Worker_wide_boundary.log',
+      `${prefix}${jobSectionBeforeDigits}43210.0}`
+    )
+
+    assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
+    sinon.assert.calledTwice(readSyncStub)
+    sinon.assert.calledOnce(closeSyncStub)
+  })
+
+  it('returns the matched job ID when digits end right at EOF on a 64 KB boundary', () => {
+    process.env.RUNNER_TEMP = 'C:/runner_eof_boundary/work/_temp'
+    existsSyncStub.withArgs('C:/runner_eof_boundary/work/_temp').returns(true)
+    readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+      { isFile: () => true, name: 'Worker_eof_boundary.log' },
+    ])
+    const jobSection = '"job": {\n"v": 98765'
+    const prefix = 'a'.repeat(64 * 1024 - jobSection.length)
+    stubLogFile('C:/actions-runner/_diag/Worker_eof_boundary.log', `${prefix}${jobSection}`)
+
+    assert.strictEqual(getJobIDFromDiagFileWin(), '98765')
+    sinon.assert.calledTwice(readSyncStub)
+    sinon.assert.calledOnce(closeSyncStub)
+  })
+
+  it('preserves a job section larger than 4 KB when the first digit begins in the next chunk', () => {
+    process.env.RUNNER_TEMP = 'C:/runner_large_section/work/_temp'
+    existsSyncStub.withArgs('C:/runner_large_section/work/_temp').returns(true)
+    readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+      { isFile: () => true, name: 'Worker_large_section.log' },
+    ])
+    const jobSectionBeforeDigits = `"job": {\n"details": "${'x'.repeat(5 * 1024)}",\n"v": `
+    const prefix = 'a'.repeat(64 * 1024 - jobSectionBeforeDigits.length)
+    stubLogFile(
+      'C:/actions-runner/_diag/Worker_large_section.log',
+      `${prefix}${jobSectionBeforeDigits}9876543210\n}`
+    )
+
+    assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
+    sinon.assert.calledTwice(readSyncStub)
+    sinon.assert.calledOnce(closeSyncStub)
+  })
+
+  it('preserves job section state across multiple 64 KB chunks and ignores earlier "v" fields', () => {
+    process.env.RUNNER_TEMP = 'C:/runner_multi_chunk/work/_temp'
+    existsSyncStub.withArgs('C:/runner_multi_chunk/work/_temp').returns(true)
+    readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+      { isFile: () => true, name: 'Worker_multi_chunk.log' },
+    ])
+    stubLogFile(
+      'C:/actions-runner/_diag/Worker_multi_chunk.log',
+      `"v": 111111\n"job": {\n"payload": "${'x'.repeat(70 * 1024)}",\n"v": 9876543210\n}`
+    )
+
+    assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
+    sinon.assert.calledTwice(readSyncStub)
+    sinon.assert.calledOnce(closeSyncStub)
+  })
+
+  for (const [label, chunk1Tail, chunk2Head] of [
+    ['split "job": opener token', '"jo', 'b": {"v": 9876543210}'],
+    ['split "job": whitespace before brace', '"job":   ', '   {"v": 9876543210}'],
+    ['split "v" key token', '"job": {"v', '": 9876543210}'],
+    ['split "v" whitespace before colon', '"job": {"v"   ', '   : 9876543210}'],
+  ]) {
+    it(`handles chunk boundary for ${label}`, () => {
+      process.env.RUNNER_TEMP = 'C:/runner_split_token/work/_temp'
+      existsSyncStub.withArgs('C:/runner_split_token/work/_temp').returns(true)
+      readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+        { isFile: () => true, name: 'Worker_split_token.log' },
+      ])
+      const prefix = 'a'.repeat(64 * 1024 - chunk1Tail.length)
+      stubLogFile('C:/actions-runner/_diag/Worker_split_token.log', `${prefix}${chunk1Tail}${chunk2Head}`)
+
+      assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
+      sinon.assert.calledTwice(readSyncStub)
+      sinon.assert.calledOnce(closeSyncStub)
+    })
+  }
+
+  it('skips unreadable Worker log files without throwing and continues to the next log', () => {
+    process.env.RUNNER_TEMP = 'C:/runner_eacces/work/_temp'
+    existsSyncStub.withArgs('C:/runner_eacces/work/_temp').returns(true)
+    readdirSyncStub.withArgs('C:/actions-runner/_diag', sinon.match.object).returns([
+      { isFile: () => true, name: 'Worker_locked.log' },
+      { isFile: () => true, name: 'Worker_readable.log' },
+    ])
+    openSyncStub.withArgs('C:/actions-runner/_diag/Worker_locked.log', 'r').throws(
+      Object.assign(new Error('EACCES'), { code: 'EACCES' })
+    )
+    stubLogFile('C:/actions-runner/_diag/Worker_readable.log', LOG_CONTENT)
+
+    assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
+  })
+
+  it('stops expanding fallback diagnostic directories once Worker logs are found', () => {
+    const runnerTemp = 'C:/custom/work/_temp'
+    const runnerRoot = path.resolve(runnerTemp, '..', '..').replaceAll(path.sep, '/')
+    const expectedDiagDir = path.posix.join(runnerRoot, 'actions-runner', '_diag')
+    process.env.RUNNER_TEMP = runnerTemp
+    existsSyncStub.withArgs(runnerTemp).returns(true)
+    readdirSyncStub.withArgs(expectedDiagDir, sinon.match.object).returns([
+      { isFile: () => true, name: 'Worker_found.log' },
+    ])
+    stubLogFile(`${expectedDiagDir}/Worker_found.log`, LOG_CONTENT)
+
+    assert.strictEqual(getJobIDFromDiagFileWin(), '9876543210')
+    sinon.assert.neverCalledWith(readdirSyncStub, 'C:/actions-runner')
+  })
+})
+
+describe('getCIMetadata skipFilesystemReads option', () => {
+  it('skips Worker log and GITHUB_EVENT_PATH reads in GitHub Actions while still honoring JOB_CHECK_RUN_ID', () => {
+    const openSyncStub = sinon.stub()
+    const readFileSyncStub = sinon.stub()
+    const existsSyncStub = sinon.stub()
+    const baseEnv = {
+      GITHUB_ACTIONS: 'true',
+      GITHUB_SERVER_URL: 'https://github.com',
+      GITHUB_REPOSITORY: 'DataDog/dd-trace-js',
+      GITHUB_RUN_ID: '1234',
+      GITHUB_RUN_NUMBER: '5',
+      GITHUB_WORKFLOW: 'CI',
+      GITHUB_SHA: 'a'.repeat(40),
+      GITHUB_JOB: 'unit-tests',
+      GITHUB_WORKSPACE: '/workspace',
+      GITHUB_BASE_REF: 'main',
+      GITHUB_EVENT_PATH: '/workspace/event.json',
+      RUNNER_TEMP: '/runner/_work/_temp',
+    }
+    let env = { ...baseEnv }
+    const { getCIMetadata: getCIMetadataStubbed } = proxyquire('../../../src/plugins/util/ci', {
+      fs: {
+        existsSync: existsSyncStub,
+        openSync: openSyncStub,
+        readFileSync: readFileSyncStub,
+      },
+      '../../config/helper': {
+        getEnvironmentVariables: () => env,
+        getEnvironmentVariable: name => env[name],
+      },
+    })
+
+    const withoutEnvJobId = getCIMetadataStubbed({ skipFilesystemReads: true })
+    sinon.assert.notCalled(existsSyncStub)
+    sinon.assert.notCalled(openSyncStub)
+    sinon.assert.notCalled(readFileSyncStub)
+    assert.strictEqual(withoutEnvJobId['ci.job.id'], 'unit-tests')
+    assert.strictEqual(
+      withoutEnvJobId['ci.job.url'],
+      `https://github.com/DataDog/dd-trace-js/commit/${'a'.repeat(40)}/checks`
+    )
+    assert.strictEqual(withoutEnvJobId['git.pull_request.base_branch'], 'main')
+    assert.strictEqual(withoutEnvJobId['git.commit.head.sha'], undefined)
+
+    env = { ...baseEnv, JOB_CHECK_RUN_ID: '555666' }
+    const withEnvJobId = getCIMetadataStubbed({ skipFilesystemReads: true })
+    sinon.assert.notCalled(existsSyncStub)
+    sinon.assert.notCalled(openSyncStub)
+    sinon.assert.notCalled(readFileSyncStub)
+    assert.strictEqual(withEnvJobId['ci.job.id'], '555666')
+    assert.strictEqual(
+      withEnvJobId['ci.job.url'],
+      'https://github.com/DataDog/dd-trace-js/actions/runs/1234/job/555666'
+    )
   })
 })
 
