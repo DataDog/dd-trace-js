@@ -1355,4 +1355,75 @@ describe('createParallelIt', () => {
       mocha.dispose()
     }
   })
+
+  it('drains registered run.onCleanup teardowns before releasing a timed-out scenario slot', async () => {
+    const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const timeoutMs = 5_000
+    const mocha = new Mocha({ reporter: class {}, timeout: timeoutMs })
+    const events = []
+    let markScenarioReady
+    const scenarioReady = new Promise(resolve => { markScenarioReady = resolve })
+    let markCleanupStarted
+    const cleanupStarted = new Promise(resolve => { markCleanupStarted = resolve })
+    let releaseCleanup
+    const allowCleanupFinish = new Promise(resolve => { releaseCleanup = resolve })
+    let savedRun
+
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 1, withReceiver: true })
+
+    parallelIt('hung scenario with fixture cleanup', async (_receiver, run) => {
+      savedRun = run
+      run.onCleanup(async () => {
+        events.push('fixture-cleanup-start')
+        markCleanupStarted()
+        await allowCleanupFinish
+        events.push('fixture-cleanup-end')
+      })
+      markScenarioReady()
+      await new Promise(() => {})
+    })
+
+    parallelIt('queued scenario after fixture cleanup', async () => {
+      events.push('queued-scenario-start')
+    })
+
+    mocha.suite.afterAll('suite teardown', () => {
+      events.push('suite-after-all')
+    })
+
+    try {
+      const runDone = new Promise(resolve => mocha.run(resolve))
+      await scenarioReady
+      await clock.tickAsync(timeoutMs)
+      await cleanupStarted
+      await new Promise(resolve => setImmediate(resolve))
+
+      assert.deepStrictEqual(events, ['fixture-cleanup-start'])
+
+      releaseCleanup()
+      const failures = await runDone
+
+      assert.strictEqual(failures, 1)
+      assert.deepStrictEqual(events, [
+        'fixture-cleanup-start',
+        'fixture-cleanup-end',
+        'queued-scenario-start',
+        'suite-after-all',
+      ])
+
+      // Late cleanup registered after teardown already completed still runs immediately.
+      let lateCleanupRan = false
+      savedRun.onCleanup(() => { lateCleanupRan = true })
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(lateCleanupRan, true)
+    } finally {
+      releaseCleanup()
+      clock.restore()
+      mocha.dispose()
+    }
+  })
 })

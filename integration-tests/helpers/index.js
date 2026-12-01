@@ -1891,7 +1891,7 @@ function createParallelIt (
  * @param {(
  *   receiver: FakeCiVisIntake,
  *   run: ((cmd: string, opts?: object) => import('child_process').ChildProcess) &
- *     { stop: () => Promise<void> }
+ *     { stop: () => Promise<void>, onCleanup: (fn: () => unknown) => void }
  * ) => Promise<void>} fn
  * @returns {() => Promise<void>}
  */
@@ -1903,8 +1903,10 @@ function withReceiver (fn) {
     let receiverStarted = false
     let startPromise
     const activeProcs = new Set()
+    const extraCleanups = []
     let lastProc
     let cleanupPromise
+    let cleanupFinished = false
 
     const run = (cmd, opts) => {
       if (signal?.aborted) {
@@ -1922,6 +1924,22 @@ function withReceiver (fn) {
     }
     run.stop = stopLastProcess
 
+    /**
+     * Registers scenario teardown to drain during cleanup, including on
+     * timeout/abort before `createParallelIt` releases the scenario slot.
+     *
+     * @param {() => unknown} cleanupFn
+     */
+    function addCleanup (cleanupFn) {
+      if (typeof cleanupFn !== 'function') return
+      if (cleanupFinished) {
+        Promise.resolve().then(cleanupFn).catch(() => {})
+        return
+      }
+      extraCleanups.push(cleanupFn)
+    }
+    run.onCleanup = addCleanup
+
     function cleanup () {
       if (!cleanupPromise) {
         const cancelReason = signal?.reason instanceof Error
@@ -1929,6 +1947,10 @@ function withReceiver (fn) {
           : new Error('Test scenario cleaned up')
         receiver.cancelPendingWaits(cancelReason)
         cleanupPromise = (async () => {
+          let firstError
+          const recordError = (error) => {
+            if (firstError === undefined) firstError = error
+          }
           const procs = Array.from(activeProcs)
           activeProcs.clear()
           if (lastProc && !procs.includes(lastProc)) {
@@ -1937,15 +1959,29 @@ function withReceiver (fn) {
           try {
             const results = await Promise.allSettled(procs.map(proc => stopProc(proc)))
             const failedStop = results.find(result => result.status === 'rejected')
-            if (failedStop) throw failedStop.reason
+            if (failedStop) recordError(failedStop.reason)
           } finally {
-            await startPromise?.catch(() => {})
-            if (receiverStarted) {
-              await receiver.stop()
-            } else {
-              receiver.cancelPendingWaits(cancelReason)
+            try {
+              await startPromise?.catch(() => {})
+              if (receiverStarted) {
+                await receiver.stop()
+              } else {
+                receiver.cancelPendingWaits(cancelReason)
+              }
+            } catch (error) {
+              recordError(error)
             }
+            while (extraCleanups.length > 0) {
+              const fnToRun = extraCleanups.pop()
+              try {
+                await fnToRun()
+              } catch (error) {
+                recordError(error)
+              }
+            }
+            cleanupFinished = true
           }
+          if (firstError !== undefined) throw firstError
         })()
       }
       return cleanupPromise
