@@ -6,6 +6,7 @@ const log = require('../log')
 const { warnRemoteConfigFlagSelection, withFlagSelection } = require('./flag-selection')
 
 const DEFAULT_AGENTLESS_PATH = '/api/v2/feature-flagging/config/rules-based/server'
+const DEPENDENT_FLAGS_CAPABILITY = 'cap_dependent-flags-variant-key'
 const MAX_POLL_INTERVAL_SECONDS = 60 * 60
 const AGENTLESS_START_MESSAGE = 'Feature Flags: starting agentless configuration source at %s ' +
   '(%s endpoint, poll interval %ds, request timeout %ds, DD-API-KEY header %s)'
@@ -59,6 +60,7 @@ function create (config, applyConfiguration) {
 
   const AgentlessConfigurationSource = require('./agentless_configuration_source')
   const resolvedEndpoint = endpoint(config, baseUrl)
+  resolvedEndpoint.searchParams.set(DEPENDENT_FLAGS_CAPABILITY, 'v1')
   const selectedEndpoint = withFlagSelection(resolvedEndpoint, flagSelection)
   const effectivePollIntervalSeconds = Math.min(pollIntervalSeconds, MAX_POLL_INTERVAL_SECONDS)
   log.debug(
