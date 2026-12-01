@@ -196,7 +196,7 @@ describe('generate supported integrations', () => {
       const versions = [{
         supportedRange: '>=9.0.0',
         tested: [latestVersions['@wdio/local-runner']],
-        testedRuntimes: { node: ['22.23.4'] },
+        testedRuntimes: { node: ['26.2.0', '22.23.4'] },
       }]
       if (nodeRange === '>=18') {
         versions.push({
