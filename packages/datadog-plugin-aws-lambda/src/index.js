@@ -214,7 +214,7 @@ class AwsLambdaPlugin extends TracingPlugin {
       }
       // Preserve the source's inferred-span guard and its early return before Durable tagging.
       if (context.inferredSpan && status?.length === 3 && status.startsWith('5')) {
-        context.lambdaSpan.setTag('error', 1)
+        this.addError(context.error, context.lambdaSpan)
         return
       }
       if (context.durableFunctionContext) context.lambdaSpan.addTags(context.durableFunctionContext)

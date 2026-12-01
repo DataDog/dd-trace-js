@@ -121,6 +121,9 @@ describe('Lambda invocation metadata', () => {
         const expected = statusCode ? String(statusCode) : '200'
         assert.strictEqual(span.meta['http.status_code'], expected)
         assert.strictEqual(span.error, createInferredSpan && expected.length === 3 && expected.startsWith('5') ? 1 : 0)
+        assert.strictEqual(span.meta['error.message'], undefined)
+        assert.strictEqual(span.meta['error.type'], undefined)
+        assert.strictEqual(span.meta['error.stack'], undefined)
         const inferred = traces.flat().find(span => span.name === 'aws.apigateway')
         if (createInferredSpan) {
           assert.strictEqual(inferred.meta['http.status_code'], expected)
@@ -129,6 +132,62 @@ describe('Lambda invocation metadata', () => {
       })
     }
   }
+
+  for (const completion of ['throw', 'reject', 'callback error', 'streaming error']) {
+    for (const createInferredSpan of [false, true]) {
+      it(`retains HTTP exception details on ${completion} with inferred=${createInferredSpan}`, async () => {
+        const failure = new TypeError('customer HTTP failure')
+        const handler = (_event, _context, callback) => {
+          if (completion === 'throw' || completion === 'streaming error') throw failure
+          if (completion === 'reject') return Promise.reject(failure)
+          callback(failure)
+        }
+        const streaming = completion === 'streaming error'
+        if (streaming) handler[HANDLER_STREAMING] = STREAM_RESPONSE
+        const wrapped = facade.wrap(handler, { createInferredSpan, injectLogContext: false })
+        const input = fixture('api-gateway-v1')
+        const pending = streaming
+          ? wrapped(input, {}, { ...defaultContext })
+          : wrapped(input, { ...defaultContext })
+        await assert.rejects(pending, error => error === failure)
+        const span = assertExactlyOneLambdaSpan(traces)
+        assert.strictEqual(span.error, 1)
+        assert.strictEqual(span.meta['http.status_code'], streaming ? '200' : '502')
+        assert.strictEqual(span.meta['error.message'], failure.message)
+        assert.strictEqual(span.meta['error.type'], failure.name)
+        assert.strictEqual(span.meta['error.stack'], failure.stack)
+        const inferred = traces.flat().filter(span => span.name === 'aws.apigateway')
+        assert.strictEqual(inferred.length, createInferredSpan ? 1 : 0)
+        if (createInferredSpan) {
+          assert.strictEqual(inferred[0].error, 1)
+          assert.strictEqual(inferred[0].meta['http.status_code'], streaming ? '200' : '502')
+          assert.strictEqual(inferred[0].meta['error.message'], failure.message)
+          assert.strictEqual(inferred[0].meta['error.type'], failure.name)
+          assert.strictEqual(inferred[0].meta['error.stack'], failure.stack)
+        }
+        assert.strictEqual(clock.countTimers(), 0)
+      })
+    }
+  }
+
+  it('retains explicitly recorded exception details on a returned HTTP 5xx', async () => {
+    const failure = new TypeError('recorded HTTP failure')
+    const result = { statusCode: 503 }
+    const wrapped = facade.wrap(() => {
+      tracer.scope().active().setTag('error', failure)
+      return result
+    }, { injectLogContext: false })
+    assert.strictEqual(await wrapped(fixture('api-gateway-v1'), { ...defaultContext }), result)
+    const span = assertExactlyOneLambdaSpan(traces)
+    assert.strictEqual(span.error, 1)
+    assert.strictEqual(span.meta['http.status_code'], '503')
+    assert.strictEqual(span.meta['error.message'], failure.message)
+    assert.strictEqual(span.meta['error.type'], failure.name)
+    assert.strictEqual(span.meta['error.stack'], failure.stack)
+    const inferred = traces.flat().find(span => span.name === 'aws.apigateway')
+    assert.strictEqual(inferred.error, 0)
+    assert.strictEqual(clock.countTimers(), 0)
+  })
 
   for (const streaming of [false, true]) {
     it(`uses the source missing-response status for streaming=${streaming}`, async () => {
