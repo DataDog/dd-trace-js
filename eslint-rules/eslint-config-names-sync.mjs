@@ -32,6 +32,10 @@ const UNSUPPORTED_CONFIGURATION_ROOTS = new Set([
   'lookup',
   'plugins',
 ])
+// Programmatic-only options nested under a namespace that also holds environment-backed options.
+const UNSUPPORTED_CONFIGURATION_PATHS = [
+  'featureFlags.flagSelection',
+]
 
 /**
  * @typedef {{
@@ -90,7 +94,6 @@ function createInspectionResult (overrides) {
 
 /**
  * @param {string} name
- * @returns {boolean}
  */
 function isIgnoredConfigurationName (name) {
   return IGNORED_CONFIGURATION_NAMES.has(name) ||
@@ -169,7 +172,6 @@ function getSupportedConfigurationInfo (filePath) {
 
 /**
  * @param {import('typescript').EntityName} entityName
- * @returns {string}
  */
 function getEntityNameText (entityName) {
   if (ts.isIdentifier(entityName)) {
@@ -323,7 +325,6 @@ function getInterfaceProperty (declaration, propertyName) {
 /**
  * @param {string} fullPath
  * @param {Set<string>} envTagNames
- * @returns {boolean}
  */
 function hasSupportedDirectEnvTag (fullPath, envTagNames) {
   const { primaryEnvTargets, knownAliasEnvNames } = currentInspectionState
@@ -371,7 +372,8 @@ function inspectMembers (members, namespaceKey, pathPrefix) {
  * @returns {TypeInspectionResult}
  */
 function inspectProperty (property, namespaceKey, fullPath) {
-  if (UNSUPPORTED_CONFIGURATION_ROOTS.has(fullPath.split('.', 1)[0])) {
+  if (UNSUPPORTED_CONFIGURATION_ROOTS.has(fullPath.split('.', 1)[0]) ||
+      UNSUPPORTED_CONFIGURATION_PATHS.some(path => fullPath === path || fullPath.startsWith(`${path}.`))) {
     return createInspectionResult()
   }
 
@@ -526,7 +528,6 @@ function getIndexDtsConfigurationNames (filePath, supportedConfigurationInfo) {
  * @param {Set<string>} sourceNames
  * @param {Set<string>} targetNames
  * @param {string} messageId
- * @returns {void}
  */
 function reportMissingConfigurations (context, node, sourceNames, targetNames, messageId) {
   const missing = []

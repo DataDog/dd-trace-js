@@ -3,6 +3,7 @@
 const getConfig = require('../config')
 const { MsgpackChunk, MAX_SIZE: MAX_CHUNK_SIZE } = require('../msgpack')
 const log = require('../log')
+const { encodeMetaStructObject, isEncodableMetaStructValue } = require('./meta-struct')
 const { normalizeSpan, eventTimeNano } = require('./tags-processors')
 
 const SOFT_LIMIT = 8 * 1024 * 1024 // 8MB
@@ -136,7 +137,6 @@ function formatSpanWithLegacyEvents (span) {
  * replacer hooks).
  *
  * @param {Array<{ name: unknown, startTime: number, attributes?: object }>} spanEvents
- * @returns {string}
  */
 function stringifySpanEvents (spanEvents) {
   let result = '['
@@ -200,7 +200,6 @@ function stringifyAttributeValue (value) {
  * conversion (which is what `JSON.stringify` calls internally).
  *
  * @param {number} value
- * @returns {string}
  */
 function jsonNumber (value) {
   if (Number.isFinite(value)) return String(value)
@@ -215,7 +214,6 @@ function jsonNumber (value) {
  * lone surrogates, etc.).
  *
  * @param {string} value
- * @returns {string}
  */
 function escapeJsonString (value) {
   for (let index = 0; index < value.length; index++) {
@@ -238,6 +236,7 @@ class AgentEncoder {
   #config
   #debugEncoding
   #formatSpan
+  #encodeString
 
   constructor (writer, limit = SOFT_LIMIT) {
     this.#limit = limit
@@ -247,6 +246,7 @@ class AgentEncoder {
     this._reset()
     this.#config = getConfig()
     this.#debugEncoding = this.#config.DD_TRACE_ENCODING_DEBUG
+    this.#encodeString = this._encodeString.bind(this)
     // Pick the per-span formatter once so the hot loop pays no per-span
     // config check. The native path keeps the raw `span_events` slot for
     // `#encodeSpanEvents`; the legacy path serializes it into meta.events.
@@ -339,11 +339,11 @@ class AgentEncoder {
       // Replaces up to ten separate `bytes.reserve` calls per span with one.
       let typeEntry
       if (span.type) {
-        typeEntry = stringMap[span.type] ?? this._cacheString(span.type)
+        typeEntry = stringMap[span.type] ?? this._cacheString(span.type, true)
       }
-      const nameEntry = stringMap[span.name] ?? this._cacheString(span.name)
-      const resourceEntry = stringMap[span.resource] ?? this._cacheString(span.resource)
-      const serviceEntry = stringMap[span.service] ?? this._cacheString(span.service)
+      const nameEntry = stringMap[span.name] ?? this._cacheString(span.name, true)
+      const resourceEntry = stringMap[span.resource] ?? this._cacheString(span.resource, true)
+      const serviceEntry = stringMap[span.service] ?? this._cacheString(span.service, true)
       const nameLen = nameEntry.length
       const resourceLen = resourceEntry.length
       const serviceLen = serviceEntry.length
@@ -589,7 +589,7 @@ class AgentEncoder {
       const entryValue = value[key]
       if (typeof entryValue !== 'string' && typeof entryValue !== 'number') continue
 
-      const keyEntry = stringMap[key] ?? this._cacheString(key)
+      const keyEntry = stringMap[key] ?? this._cacheString(key, true)
       const keyEntryLen = keyEntry.length
       const writeOffset = bytes.length
 
@@ -649,7 +649,6 @@ class AgentEncoder {
    * @param {number} offset
    * @param {Buffer} keyPrefix Precomputed `[key, 0xCF]`.
    * @param {{ toBuffer: () => Uint8Array | number[] }} identifier
-   * @returns {number}
    */
   #writeIdAt (target, offset, keyPrefix, identifier) {
     target.set(keyPrefix, offset)
@@ -667,24 +666,6 @@ class AgentEncoder {
     return offset + 8
   }
 
-  /**
-   * @param {MsgpackChunk} bytes
-   * @param {string | number | boolean} value
-   */
-  #encodeValue (bytes, value) {
-    switch (typeof value) {
-      case 'string':
-        this._encodeString(bytes, value)
-        break
-      case 'number':
-        bytes.writeFloat(value)
-        break
-      case 'boolean':
-        bytes.writeBoolean(value)
-        break
-    }
-  }
-
   #encodeMetaStruct (bytes, value) {
     if (Array.isArray(value)) {
       bytes.writeMapPrefix(0)
@@ -698,8 +679,7 @@ class AgentEncoder {
     let count = 0
     for (const key of Object.keys(value)) {
       const entryValue = value[key]
-      if (typeof entryValue === 'string' || typeof entryValue === 'number' ||
-        (entryValue !== null && typeof entryValue === 'object')) {
+      if (isEncodableMetaStructValue(entryValue)) {
         this._encodeString(bytes, key)
         this.#encodeObjectAsByteArray(bytes, entryValue)
         count++
@@ -719,7 +699,7 @@ class AgentEncoder {
 
     bytes.reserve(prefixLength)
 
-    this.#encodeObject(bytes, value)
+    encodeMetaStructObject(bytes, value, this.#encodeString)
 
     // The byte length isn't known until the inner object has been encoded.
     const length = bytes.length - offset - prefixLength
@@ -728,62 +708,6 @@ class AgentEncoder {
     bytes.buffer[offset + 2] = length >> 16
     bytes.buffer[offset + 3] = length >> 8
     bytes.buffer[offset + 4] = length
-  }
-
-  #encodeObject (bytes, value, circularReferencesDetector = new Set()) {
-    circularReferencesDetector.add(value)
-    if (Array.isArray(value)) {
-      this.#encodeObjectAsArray(bytes, value, circularReferencesDetector)
-    } else if (value !== null && typeof value === 'object') {
-      this.#encodeObjectAsMap(bytes, value, circularReferencesDetector)
-    } else if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-      this.#encodeValue(bytes, value)
-    }
-  }
-
-  #encodeObjectAsMap (bytes, value, circularReferencesDetector) {
-    const offset = bytes.length
-    bytes.reserve(5)
-    bytes.buffer[offset] = 0xDF
-
-    let count = 0
-    for (const key of Object.keys(value)) {
-      const entryValue = value[key]
-      if (typeof entryValue === 'string' || typeof entryValue === 'number' || typeof entryValue === 'boolean' ||
-        (entryValue !== null && typeof entryValue === 'object' &&
-          !circularReferencesDetector.has(entryValue))) {
-        this._encodeString(bytes, key)
-        this.#encodeObject(bytes, entryValue, circularReferencesDetector)
-        count++
-      }
-    }
-
-    const target = bytes.buffer
-    target[offset + 1] = count >>> 24
-    target[offset + 2] = count >>> 16
-    target[offset + 3] = count >>> 8
-    target[offset + 4] = count
-  }
-
-  #encodeObjectAsArray (bytes, value, circularReferencesDetector) {
-    const offset = bytes.length
-    bytes.reserve(5)
-    bytes.buffer[offset] = 0xDD
-
-    let count = 0
-    for (const item of value) {
-      if (typeof item === 'string' || typeof item === 'number' ||
-        (item !== null && typeof item === 'object' && !circularReferencesDetector.has(item))) {
-        this.#encodeObject(bytes, item, circularReferencesDetector)
-        count++
-      }
-    }
-
-    const target = bytes.buffer
-    target[offset + 1] = count >>> 24
-    target[offset + 2] = count >>> 16
-    target[offset + 3] = count >>> 8
-    target[offset + 4] = count
   }
 
   /**
@@ -871,7 +795,6 @@ class AgentEncoder {
    * @param {MsgpackChunk} bytes
    * @param {string} key
    * @param {unknown} value
-   * @returns {boolean}
    */
   #emitAttribute (bytes, key, value) {
     if (typeof value === 'string') {
@@ -911,7 +834,6 @@ class AgentEncoder {
    * @param {MsgpackChunk} bytes
    * @param {string} key
    * @param {Array<unknown>} array
-   * @returns {boolean}
    */
   #emitArrayAttribute (bytes, key, array) {
     const sectionStart = bytes.length
@@ -946,7 +868,6 @@ class AgentEncoder {
    * @param {MsgpackChunk} bytes
    * @param {string} key
    * @param {unknown} value
-   * @returns {boolean}
    */
   #emitArrayItem (bytes, key, value) {
     if (typeof value === 'string') {

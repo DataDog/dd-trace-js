@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { randomBytes } = require('node:crypto')
 const { hostname } = require('node:os')
 const { inspect } = require('node:util')
 
@@ -9,8 +10,12 @@ const sinon = require('sinon')
 const proxyquire = require('proxyquire')
 
 require('../setup/core')
+const { setHttpServerCheckpoint } = require('../../src/datastreams/http')
+const { DsmPathwayCodec } = require('../../src/datastreams/pathway')
+const { PATHWAY_FIELD_BYTES } = require('../../src/datastreams/size')
 const { LogCollapsingLowestDenseDDSketch } = require('../../../../vendor/dist/@datadog/sketches-js')
 const propagationHash = require('../../src/propagation-hash')
+const telemetryMetrics = require('../../src/telemetry/metrics')
 
 const HIGH_ACCURACY_DISTRIBUTION = 0.0075
 
@@ -96,9 +101,9 @@ describe('StatsBucket', () => {
       const checkpoints = buckets.checkpoints
       assert.ok(bucket instanceof StatsPoint)
       assert.strictEqual(checkpoints.size, 1)
-      const [key, value] = Array.from(checkpoints.entries())[0]
-      assert.strictEqual(key.toString(), mockCheckpoint.hash.toString())
+      const [value] = checkpoints.values()
       assert.ok(value instanceof StatsPoint)
+      assert.strictEqual(value.hash, mockCheckpoint.hash.readBigUInt64LE())
     })
 
     it('should not add a new entry if matching key is found', () => {
@@ -111,6 +116,23 @@ describe('StatsBucket', () => {
       buckets.forCheckpoint(mockCheckpoint)
       buckets.forCheckpoint(anotherMockCheckpoint)
       assert.strictEqual(buckets.checkpoints.size, 2)
+    })
+
+    it('stops adding entries at 2000 checkpoints but keeps aggregating existing ones', () => {
+      const checkpointFor = index => {
+        const hash = Buffer.alloc(8)
+        hash.writeUInt32LE(index)
+        return { ...mockCheckpoint, hash }
+      }
+      const first = checkpointFor(0)
+      const firstPoint = buckets.forCheckpoint(first)
+      for (let index = 1; index < 2000; index++) {
+        assert.ok(buckets.forCheckpoint(checkpointFor(index)) instanceof StatsPoint)
+      }
+
+      assert.strictEqual(buckets.forCheckpoint(checkpointFor(2000)), undefined)
+      assert.strictEqual(buckets.forCheckpoint(first), firstPoint)
+      assert.strictEqual(buckets.checkpoints.size, 2000)
     })
   })
 
@@ -362,6 +384,343 @@ describe('DataStreamsProcessor', () => {
     const payload = call.args[0]
 
     assert.strictEqual(payload.ProcessTags, undefined, 'ProcessTags should not be present')
+  })
+
+  // A small fake epoch keeps Date.now() * 1e6 within safe-integer range so the
+  // nanosecond deltas are exact.
+  const MS = 1e6
+
+  const captureCheckpoints = () => {
+    const recorded = []
+    sinon.stub(processor, 'recordCheckpoint').callsFake((checkpoint) => recorded.push(checkpoint))
+    return recorded
+  }
+
+  it('resets the edge start per hop so edge latency is per-hop, not cumulative', () => {
+    // produce(a) -> consume(a) -> produce(b) -> consume(b), 1s processing at the
+    // middle hop. The downstream topic-b edge must be the 3ms queue wait, not
+    // the cumulative 1008ms.
+    const recorded = captureCheckpoints()
+    const clock = sinon.useFakeTimers({ now: 1000, toFake: ['Date'] })
+    try {
+      const produceA = processor.setCheckpoint(['direction:out', 'topic:a', 'type:kafka'], null, null)
+      clock.tick(5)
+      const consumeA = processor.setCheckpoint(['direction:in', 'group:g2', 'topic:a', 'type:kafka'], null, produceA)
+      clock.tick(1000)
+      const produceB = processor.setCheckpoint(['direction:out', 'topic:b', 'type:kafka'], null, consumeA)
+      clock.tick(3)
+      processor.setCheckpoint(['direction:in', 'group:g3', 'topic:b', 'type:kafka'], null, produceB)
+    } finally {
+      clock.restore()
+    }
+
+    const [, consumeACp, produceBCp, consumeBCp] = recorded
+    assert.strictEqual(consumeACp.edgeLatencyNs, 5 * MS)
+    assert.strictEqual(produceBCp.edgeLatencyNs, 1000 * MS)
+    assert.strictEqual(consumeBCp.edgeLatencyNs, 3 * MS)
+    assert.strictEqual(consumeBCp.pathwayLatencyNs, 1008 * MS)
+  })
+
+  it('measures same-direction (fan-out) hops from the closest opposite-direction checkpoint', () => {
+    // consume -> produce(a), produce(b): both fan-out produces measure their
+    // edge from the shared consume, not from each other.
+    const recorded = captureCheckpoints()
+    const clock = sinon.useFakeTimers({ now: 1000, toFake: ['Date'] })
+    try {
+      const origin = processor.setCheckpoint(['direction:out', 'topic:in', 'type:kafka'], null, null)
+      clock.tick(5)
+      const consume = processor.setCheckpoint(['direction:in', 'group:g', 'topic:in', 'type:kafka'], null, origin)
+      clock.tick(2)
+      const fanoutA = processor.setCheckpoint(['direction:out', 'topic:a', 'type:kafka'], null, consume)
+      clock.tick(3)
+      processor.setCheckpoint(['direction:out', 'topic:b', 'type:kafka'], null, fanoutA)
+    } finally {
+      clock.restore()
+    }
+
+    const [, , fanoutACp, fanoutBCp] = recorded
+    assert.strictEqual(fanoutACp.edgeLatencyNs, 2 * MS)
+    assert.strictEqual(fanoutBCp.edgeLatencyNs, 5 * MS)
+  })
+
+  it('restarts the pathway for a produce loop with no consume (same direction, entry parent)', () => {
+    const recorded = captureCheckpoints()
+    const clock = sinon.useFakeTimers({ now: 1000, toFake: ['Date'] })
+    try {
+      const p1 = processor.setCheckpoint(['direction:out', 'topic:a', 'type:kafka'], null, null)
+      clock.tick(4)
+      processor.setCheckpoint(['direction:out', 'topic:b', 'type:kafka'], null, p1)
+    } finally {
+      clock.restore()
+    }
+
+    const [, loop] = recorded
+    assert.strictEqual(loop.edgeLatencyNs, 0)
+    assert.strictEqual(loop.pathwayLatencyNs, 0)
+  })
+
+  it('does not record negative latencies when the producer clock is ahead of the consumer clock', () => {
+    // The producer host's clock runs 50ms ahead of the consumer host's, and the
+    // message really spends 5ms in the queue, so the consumer sees a start
+    // timestamp 45ms in its future.
+    const consumerNowMs = DEFAULT_TIMESTAMP
+    const producerNowMs = consumerNowMs - 5 + 50
+
+    const clock = sinon.useFakeTimers({ now: producerNowMs, toFake: ['Date'] })
+    let consumeCtx
+    try {
+      const produceCtx = processor.setCheckpoint(['direction:out', 'topic:skew', 'type:kafka'], null, null)
+      const headers = DsmPathwayCodec.encode(produceCtx, {})
+
+      clock.setSystemTime(consumerNowMs)
+      consumeCtx = processor.setCheckpoint(
+        ['direction:in', 'group:g', 'topic:skew', 'type:kafka'], null, DsmPathwayCodec.decode(headers)
+      )
+    } finally {
+      clock.restore()
+    }
+
+    const consumeHash = consumeCtx.hash.readBigUInt64LE()
+    const timeBucket = processor.bucketFromTimestamp(consumerNowMs * 1e6)
+    const consumePoint = [...timeBucket.checkpoints.values()].find(point => point.hash === consumeHash)
+    assert.ok(consumePoint, 'consume checkpoint was not recorded')
+
+    for (const name of ['edgeLatency', 'pathwayLatency']) {
+      const sketch = consumePoint[name]
+      assert.strictEqual(sketch.count, 1, `${name} count`)
+      assert.ok(sketch.min >= 0, `${name} min is ${sketch.min}s`)
+      assert.strictEqual(sketch.negativeStore.count, 0, `${name} has values in the negative store`)
+      assert.ok(sketch.getValueAtQuantile(0.5) >= 0, `${name} p50 is ${sketch.getValueAtQuantile(0.5)}s`)
+    }
+  })
+
+  it('reports each consumer group of a topic as its own stats point under one pathway hash', () => {
+    const group1 = processor.setCheckpoint(['direction:in', 'group:g1', 'topic:t', 'type:kafka'], null, null)
+    const group2 = processor.setCheckpoint(['direction:in', 'group:g2', 'topic:t', 'type:kafka'], null, null)
+
+    assert.strictEqual(group1.hash.toString('hex'), group2.hash.toString('hex'))
+    const points = [...processor.buckets.values()].flatMap(bucket => [...bucket.checkpoints.values()])
+    assert.deepStrictEqual(points.map(point => point.edgeTags), [
+      ['direction:in', 'group:g1', 'topic:t', 'type:kafka'],
+      ['direction:in', 'group:g2', 'topic:t', 'type:kafka'],
+    ])
+  })
+
+  describe('stats points', () => {
+    let clock
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ now: DEFAULT_TIMESTAMP, toFake: ['Date'] })
+    })
+
+    afterEach(() => {
+      clock.restore()
+    })
+
+    function bucketPoints () {
+      return [...processor.bucketFromTimestamp(DEFAULT_TIMESTAMP * 1e6).checkpoints.values()]
+    }
+
+    it('keeps one point per pathway and consumer group when more pathways repeat than the hash cache holds', () => {
+      const parents = Array.from({ length: 300 }, (_, index) => {
+        const hash = Buffer.alloc(8)
+        hash.writeUInt32LE(index + 1)
+        return { hash, pathwayStartNs: DEFAULT_TIMESTAMP * 1e6, edgeStartNs: DEFAULT_TIMESTAMP * 1e6 }
+      })
+
+      for (let round = 0; round < 4; round++) {
+        for (const parent of parents) {
+          processor.setCheckpoint(['direction:in', 'group:g1', 'topic:t', 'type:kafka'], null, parent)
+          processor.setCheckpoint(['direction:in', 'group:g2', 'topic:t', 'type:kafka'], null, parent)
+        }
+      }
+
+      const points = bucketPoints()
+      assert.strictEqual(points.length, 600)
+      assert.strictEqual(new Set(points.map(point => point.hash)).size, 300)
+      for (const point of points) {
+        assert.strictEqual(point.edgeLatency.count, 4)
+      }
+    })
+
+    for (const [name, tags] of [
+      ['has_routing_key', ['has_routing_key:true', 'has_routing_key:false']],
+      ['partition', ['partition:1', 'partition:2']],
+    ]) {
+      it(`aggregates checkpoints that differ only in ${name} into one point`, () => {
+        for (const tag of tags) {
+          processor.setCheckpoint(['direction:out', 'exchange:e', tag, 'type:rabbitmq'], null, null)
+        }
+
+        const points = bucketPoints()
+        assert.strictEqual(points.length, 1)
+        assert.strictEqual(points[0].edgeLatency.count, 2)
+      })
+    }
+
+    for (const [name, tags] of [
+      ['consumer_group', ['consumer_group:a', 'consumer_group:b']],
+      ['ds.name', ['ds.name:a', 'ds.name:b']],
+      ['ds.namespace', ['ds.namespace:a', 'ds.namespace:b']],
+      ['group', ['group:a', 'group:b']],
+      ['manual_checkpoint', ['manual_checkpoint:false', 'manual_checkpoint:true']],
+    ]) {
+      it(`keeps checkpoints that differ only in ${name} as separate points under one hash`, () => {
+        for (const tag of tags) {
+          processor.setCheckpoint(['direction:in', tag, 'topic:t', 'type:kafka'], null, null)
+        }
+
+        const points = bucketPoints()
+        assert.strictEqual(points.length, 2)
+        assert.strictEqual(points[0].hash, points[1].hash)
+        assert.deepStrictEqual(points.map(point => point.edgeLatency.count), [1, 1])
+      })
+    }
+  })
+
+  describe('process tags', () => {
+    const serializedProcessTags = 'entrypoint.basedir:src,entrypoint.name:server,entrypoint.type:script,' +
+      'entrypoint.workdir:orders,package.json.name:orders-api,svc.user:true'
+
+    /**
+     * @param {boolean} enabled
+     */
+    function tracerWithProcessTags (enabled) {
+      const processTags = { serialized: serializedProcessTags }
+      const ownPropagationHash = proxyquire('../../src/propagation-hash', { '../process-tags': processTags })
+      ownPropagationHash.configure({ DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED: enabled })
+      ownPropagationHash.updateContainerTagsHash('c0ffee1234567890')
+      const { DataStreamsProcessor: Processor } = proxyquire('../../src/datastreams/processor', {
+        './writer': { DataStreamsWriter },
+        '../process-tags': processTags,
+        '../propagation-hash': ownPropagationHash,
+      })
+      const withProcessTags = new Processor({ ...config, service: 'service-b', env: 'test' })
+      clearTimeout(withProcessTags.timer)
+      return { tracer: { _dataStreamsProcessor: withProcessTags }, ownPropagationHash }
+    }
+
+    it('folds process tags and the container tags hash into the pathway hash when enabled', () => {
+      const { tracer } = tracerWithProcessTags(true)
+      const ctx = setHttpServerCheckpoint(tracer, null, {})
+
+      // Expected hash comes from dd-trace-java's FNV64Hash, BaseHash and DataStreamsTags with these process tags.
+      assert.strictEqual(ctx.hash.readBigUInt64LE(), 14083664075716441722n)
+    })
+
+    it('leaves process tags and the container tags hash out when disabled', () => {
+      const { tracer } = tracerWithProcessTags(false)
+      const ctx = setHttpServerCheckpoint(tracer, null, {})
+
+      // Expected hash comes from dd-trace-java's FNV64Hash with process tags off.
+      assert.strictEqual(ctx.hash.readBigUInt64LE(), 11375375775841093325n)
+    })
+
+    it('uses the inbound parent after recording a root HTTP checkpoint', () => {
+      const { tracer } = tracerWithProcessTags(false)
+      const headers = { 'dd-pathway-ctx-base64': 'H4OEGOxLc6SA5MeIumj058eIumg=' }
+
+      const root = setHttpServerCheckpoint(tracer, null, {})
+      const child = setHttpServerCheckpoint(tracer, null, headers)
+      const nextRoot = setHttpServerCheckpoint(tracer, null, {})
+
+      assert.strictEqual(root.hash.readBigUInt64LE(), 11375375775841093325n)
+      assert.strictEqual(child.hash.readBigUInt64LE(), 11291553564431990061n)
+      assert.deepStrictEqual(nextRoot.hash, root.hash)
+    })
+
+    it('uses the current container tags hash for repeated HTTP checkpoints', () => {
+      const { tracer, ownPropagationHash } = tracerWithProcessTags(true)
+      const original = setHttpServerCheckpoint(tracer, null, {}).hash
+      assert.deepStrictEqual(setHttpServerCheckpoint(tracer, null, {}).hash, original)
+
+      ownPropagationHash.updateContainerTagsHash('1234567890abcdef')
+      const changed = setHttpServerCheckpoint(tracer, null, {}).hash
+      assert.notDeepStrictEqual(changed, original)
+      assert.deepStrictEqual(setHttpServerCheckpoint(tracer, null, {}).hash, changed)
+
+      ownPropagationHash.updateContainerTagsHash('c0ffee1234567890')
+      assert.deepStrictEqual(setHttpServerCheckpoint(tracer, null, {}).hash, original)
+    })
+  })
+})
+
+describe('DataStreamsProcessor with forged parent contexts', () => {
+  let processor
+  let clock
+  let dropped
+
+  beforeEach(() => {
+    processor = new DataStreamsProcessor({ dsmEnabled: true, env: 'test', service: 'service1' })
+    clearTimeout(processor.timer)
+    clock = sinon.useFakeTimers({ now: DEFAULT_TIMESTAMP, toFake: ['Date'] })
+    dropped = sinon.spy(
+      telemetryMetrics.manager.namespace('tracers').count('data_streams.checkpoints_dropped', ['reason:bucket_full']),
+      'inc'
+    )
+  })
+
+  afterEach(() => {
+    dropped.restore()
+    clock.restore()
+  })
+
+  it('bounds the checkpoints a bucket holds and counts the dropped ones', () => {
+    for (let index = 0; index < 5000; index++) {
+      const header = Buffer.concat([randomBytes(8), Buffer.alloc(12)]).toString('base64')
+      const parent = DsmPathwayCodec.decode({ 'dd-pathway-ctx-base64': header })
+      processor.setCheckpoint(['direction:in', 'type:http'], null, parent, 0, 0)
+    }
+
+    const bucket = processor.bucketFromTimestamp(DEFAULT_TIMESTAMP * 1e6)
+    assert.strictEqual(bucket.checkpoints.size, 2000)
+    assert.strictEqual(dropped.callCount, 3000)
+  })
+})
+
+describe('DataStreamsProcessor#setCheckpoint payload size', () => {
+  const config = {
+    dsmEnabled: true,
+    hostname: '127.0.0.1',
+    port: 8126,
+    url: new URL('http://127.0.0.1:8126'),
+    env: 'test',
+    version: 'v1',
+    service: 'service1',
+    tags: {},
+  }
+
+  let processor
+  let recorded
+
+  beforeEach(() => {
+    processor = new DataStreamsProcessor(config)
+    clearTimeout(processor.timer)
+    recorded = sinon.stub(processor, 'recordCheckpoint')
+  })
+
+  it('adds the pathway field a producer will inject', () => {
+    processor.setCheckpoint(['direction:out', 'topic:t', 'type:kafka'], null, undefined, 100)
+
+    assert.strictEqual(recorded.firstCall.args[0].payloadSize, 100 + PATHWAY_FIELD_BYTES)
+  })
+
+  it('reports the payload verbatim when the caller sizes the pathway itself', () => {
+    processor.setCheckpoint(['direction:out', 'topic:t', 'type:eventbridge'], null, undefined, 100, 0)
+
+    assert.strictEqual(recorded.firstCall.args[0].payloadSize, 100)
+  })
+
+  it('adds a caller-supplied pathway size', () => {
+    processor.setCheckpoint(['direction:out', 'topic:t', 'type:eventbridge'], null, undefined, 100, 7)
+
+    assert.strictEqual(recorded.firstCall.args[0].payloadSize, 107)
+  })
+
+  it('never adds the pathway field to a consumer checkpoint', () => {
+    processor.setCheckpoint(['direction:in', 'topic:t', 'type:kafka'], null, undefined, 100)
+
+    assert.strictEqual(recorded.firstCall.args[0].payloadSize, 100)
   })
 })
 

@@ -25,6 +25,7 @@ const {
   getCoveredFilesFromCoverage,
   getExecutableFilesFromCoverage,
   getLineCoverageBitmap,
+  getTestCoverageLinesData,
   getTestCoverageLinesPercentage,
   applySkippedCoverageToCoverage,
   mergeCoverage,
@@ -46,15 +47,24 @@ const {
   logTestOptimizationSummary,
   getTestOptimizationRequestResults,
   getLibraryCapabilitiesTags,
+  finishAllTraceSpans,
   getTestParentSpan,
   setRumTestCorrelation,
   setRumTestTags,
+  setExpectedEmptyTestSessionTags,
+  TEST_SESSION_EMPTY_REASON,
+  TEST_SKIP_REASON,
+  TEST_STATUS,
   TEST_BROWSER_VERSION,
   TEST_IS_RUM_ACTIVE,
   DD_CAPABILITIES_TEST_IMPACT_ANALYSIS,
+  getTestLineStart,
+  getFileAndLineNumberFromError,
+  getNonDependencyStackFramesFromError,
 } = require('../../../src/plugins/util/test')
 
 const {
+  CI_GIT_MERGE_COMMIT_SHA,
   CI_JOB_NAME,
   CI_PIPELINE_DISPLAY_NAME,
   CI_PIPELINE_URL,
@@ -66,6 +76,64 @@ const {
   TELEMETRY_GIT_COMMIT_SHA_DISCREPANCY,
   TELEMETRY_GIT_SHA_MATCH,
 } = require('../../../src/ci-visibility/telemetry')
+
+describe('finishAllTraceSpans', () => {
+  it('does not finish completed spans twice', () => {
+    const tracer = { _config: getConfig() }
+    const processor = { process () {} }
+    const prioritySampler = { sample () {} }
+    const rootSpan = new Span(tracer, processor, prioritySampler, { operationName: 'root' })
+    const completedSpan = new Span(tracer, processor, prioritySampler, {
+      operationName: 'completed',
+      parent: rootSpan.context(),
+    })
+    const activeSpan = new Span(tracer, processor, prioritySampler, {
+      operationName: 'active',
+      parent: rootSpan.context(),
+    })
+    sinon.spy(completedSpan, 'finish')
+    sinon.spy(activeSpan, 'finish')
+    completedSpan.finish()
+    completedSpan.finish.resetHistory()
+
+    finishAllTraceSpans(rootSpan)
+
+    sinon.assert.notCalled(completedSpan.finish)
+    sinon.assert.calledOnceWithExactly(activeSpan.finish)
+  })
+})
+
+describe('setExpectedEmptyTestSessionTags', () => {
+  for (const [reason, explanation] of [
+    ['zero_tests', 'No tests were detected'],
+    ['all_tests_skipped', 'All tests were skipped'],
+    ['zero_test_shard', 'No tests were assigned to this shard'],
+    ['test_discovery', 'Test discovery only (--list)'],
+  ]) {
+    it(`explains ${reason} on both the session and module`, () => {
+      const testSessionSpan = { setTag: sinon.spy() }
+      const testModuleSpan = { setTag: sinon.spy() }
+
+      setExpectedEmptyTestSessionTags(testSessionSpan, testModuleSpan, reason)
+
+      for (const span of [testSessionSpan, testModuleSpan]) {
+        sinon.assert.calledWithExactly(span.setTag, TEST_STATUS, 'skip')
+        sinon.assert.calledWithExactly(span.setTag, TEST_SKIP_REASON, explanation)
+        sinon.assert.calledWithExactly(span.setTag, TEST_SESSION_EMPTY_REASON, reason)
+      }
+    })
+  }
+
+  it('marks the session when an empty run does not create a module', () => {
+    const testSessionSpan = { setTag: sinon.spy() }
+
+    setExpectedEmptyTestSessionTags(testSessionSpan, undefined, 'zero_tests')
+
+    sinon.assert.calledWithExactly(testSessionSpan.setTag, TEST_STATUS, 'skip')
+    sinon.assert.calledWithExactly(testSessionSpan.setTag, TEST_SKIP_REASON, 'No tests were detected')
+    sinon.assert.calledWithExactly(testSessionSpan.setTag, TEST_SESSION_EMPTY_REASON, 'zero_tests')
+  })
+})
 
 describe('library capabilities', () => {
   it('advertises TIA for Vitest unless the execution mode does not support it', () => {
@@ -187,11 +255,12 @@ describe('RUM test correlation', () => {
 })
 
 describe('getTestOptimizationRequestResults', () => {
-  it('starts known tests, test management, and skippable requests together when enabled', async () => {
+  it('starts known tests, test management, skippable, and modified files requests together when enabled', async () => {
     const startedRequests = []
     let resolveKnownTests
     let resolveTestManagementTests
     let resolveSkippableSuites
+    let resolveModifiedFiles
 
     const getKnownTests = sinon.stub().callsFake(() => new Promise(resolve => {
       startedRequests.push('known-tests')
@@ -205,21 +274,34 @@ describe('getTestOptimizationRequestResults', () => {
       startedRequests.push('skippable-suites')
       resolveSkippableSuites = resolve
     }))
+    const getModifiedFiles = sinon.stub().callsFake(() => new Promise(resolve => {
+      startedRequests.push('modified-files')
+      resolveModifiedFiles = resolve
+    }))
 
     const requestResultsPromise = getTestOptimizationRequestResults({
       isKnownTestsEnabled: true,
       isTestManagementTestsEnabled: true,
       isSuitesSkippingEnabled: true,
+      isImpactedTestsEnabled: true,
       getKnownTests,
       getTestManagementTests,
       getSkippableSuites,
+      getModifiedFiles,
     })
 
-    assert.deepStrictEqual(startedRequests, ['known-tests', 'test-management-tests', 'skippable-suites'])
+    assert.deepStrictEqual(startedRequests, [
+      'known-tests',
+      'test-management-tests',
+      'skippable-suites',
+      'modified-files',
+    ])
     sinon.assert.calledOnce(getKnownTests)
     sinon.assert.calledOnce(getTestManagementTests)
     sinon.assert.calledOnce(getSkippableSuites)
+    sinon.assert.calledOnce(getModifiedFiles)
 
+    resolveModifiedFiles({ err: null, modifiedFiles: { 'test/a.spec.js': [1] } })
     resolveSkippableSuites({ skippableSuites: [] })
     resolveTestManagementTests({ testManagementTests: { jest: {} } })
     resolveKnownTests({ knownTests: { jest: {} } })
@@ -228,6 +310,7 @@ describe('getTestOptimizationRequestResults', () => {
       knownTestsResponse: { knownTests: { jest: {} } },
       testManagementTestsResponse: { testManagementTests: { jest: {} } },
       skippableSuitesResponse: { skippableSuites: [] },
+      modifiedFilesResponse: { err: null, modifiedFiles: { 'test/a.spec.js': [1] } },
     })
   })
 
@@ -376,11 +459,13 @@ describe('getTestSessionName', () => {
   let originalEnv
 
   function getTestSessionNameWithMajor (ddMajor) {
-    const lage = proxyquire.noPreserveCache()('../../../src/ci-visibility/lage', {
+    const loadLage = proxyquire.noPreserveCache()
+    const lage = loadLage('../../../src/ci-visibility/lage', {
       '../../../../version': { DD_MAJOR: ddMajor },
     })
 
-    return proxyquire.noPreserveCache()('../../../src/plugins/util/test', {
+    const loadTest = proxyquire.noPreserveCache()
+    return loadTest('../../../src/plugins/util/test', {
       '../../ci-visibility/lage': lage,
     }).getTestSessionName
   }
@@ -572,7 +657,7 @@ describe('attempt to fix summary', () => {
 
   it('collects attempt to fix executions from worker traces', () => {
     const executions = new Map()
-    const payload = JSON.stringify([
+    const traces = [
       [
         {
           meta: {
@@ -586,9 +671,9 @@ describe('attempt to fix summary', () => {
           },
         },
       ],
-    ])
+    ]
 
-    collectAttemptToFixExecutionsFromTraces(payload, executions)
+    collectAttemptToFixExecutionsFromTraces(traces, executions)
 
     const summary = formatAttemptToFixSummary(executions)
     assert.match(summary, /worker-suite\.js › worker test/)
@@ -598,10 +683,10 @@ describe('attempt to fix summary', () => {
     assert.match(summary, /Test was marked as quarantined but was not quarantined because it is attempt to fix\./)
   })
 
-  it('collects test optimization summaries from worker traces with one parse', () => {
+  it('collects attempt to fix executions and dynamic names from the same worker traces', () => {
     const executions = new Map()
     const newTestsWithDynamicNames = new Set()
-    const payload = JSON.stringify([
+    const traces = [
       [
         {
           meta: {
@@ -620,9 +705,9 @@ describe('attempt to fix summary', () => {
           },
         },
       ],
-    ])
+    ]
 
-    collectTestOptimizationSummariesFromTraces(payload, {
+    collectTestOptimizationSummariesFromTraces(traces, {
       attemptToFixExecutions: executions,
       newTestsWithDynamicNames,
     })
@@ -754,7 +839,8 @@ describe('attempt to fix summary', () => {
 describe('test management summary', () => {
   it('does not read report configuration for unmanaged tests', () => {
     const getValueFromEnvSources = sinon.stub()
-    const { recordTestManagementExecution: recordExecution } = proxyquire.noPreserveCache()(
+    const loadTest = proxyquire.noPreserveCache()
+    const { recordTestManagementExecution: recordExecution } = loadTest(
       '../../../src/plugins/util/test',
       {
         '../../config/helper': {
@@ -844,7 +930,7 @@ describe('test management summary', () => {
 
   it('collects disabled and quarantined actions from worker traces', () => {
     const executions = new Map()
-    const payload = JSON.stringify([
+    const traces = [
       [
         {
           meta: {
@@ -863,9 +949,9 @@ describe('test management summary', () => {
           },
         },
       ],
-    ])
+    ]
 
-    collectTestOptimizationSummariesFromTraces(payload, { testManagementExecutions: executions })
+    collectTestOptimizationSummariesFromTraces(traces, { testManagementExecutions: executions })
 
     assert.match(formatTestManagementSummary(executions), /Disabled: 1 test skipped\./)
     assert.match(
@@ -1490,6 +1576,24 @@ describe('coverage utils', () => {
       assert.strictEqual(getTestCoverageLinesPercentage(partialCoverage, skippedCoverage), 75)
     })
 
+    it('calculates coverage and executable-line files together', () => {
+      const partialCoverage = getPartialCoverage()
+      const skippedCoverage = {
+        'file.js': getLineCoverageBitmap({
+          2: 1,
+          3: 1,
+        }, true).toString('base64'),
+      }
+
+      assert.deepStrictEqual(getTestCoverageLinesData(partialCoverage, skippedCoverage, undefined, true), {
+        percentage: 75,
+        executableFiles: [{
+          filename: 'file.js',
+          bitmap: Buffer.from('Hg==', 'base64'),
+        }],
+      })
+    })
+
     it('uses rootDir to match skipped coverage to absolute coverage paths', () => {
       const rootDir = path.join(path.sep, 'repo')
       const coverage = getPartialCoverage(path.join(rootDir, 'file.js'))
@@ -1501,6 +1605,25 @@ describe('coverage utils', () => {
       }
 
       assert.strictEqual(getTestCoverageLinesPercentage(coverage, skippedCoverage, rootDir), 75)
+    })
+
+    it('merges coverage paths that normalize to the same file', () => {
+      const rootDir = path.join(path.sep, 'repo')
+      const filename = path.join(rootDir, 'file.js')
+      const alias = `${path.join(rootDir, 'sub')}${path.sep}..${path.sep}file.js`
+      const aliasedCoverage = getPartialCoverage(alias)
+      aliasedCoverage[alias].s[0] = 0
+
+      assert.deepStrictEqual(getTestCoverageLinesData({
+        ...getPartialCoverage(filename),
+        ...aliasedCoverage,
+      }, undefined, rootDir, true), {
+        percentage: 25,
+        executableFiles: [{
+          filename: 'file.js',
+          bitmap: Buffer.from('Hg==', 'base64'),
+        }],
+      })
     })
 
     it('ignores skipped coverage for files outside the executable coverage map', () => {
@@ -1623,8 +1746,17 @@ describe('metadata validation', () => {
     const invalidMetadata5 = { [GIT_REPOSITORY_URL]: '', [CI_PIPELINE_URL]: '', [GIT_COMMIT_SHA]: '' }
     const invalidMetadatas = [invalidMetadata1, invalidMetadata2, invalidMetadata3, invalidMetadata4, invalidMetadata5]
     invalidMetadatas.forEach((invalidMetadata) => {
-      assert.strictEqual(JSON.stringify(removeInvalidMetadata(invalidMetadata)), JSON.stringify({}))
+      // A malformed commit SHA is reported as provided; an empty one is removed.
+      const { [GIT_COMMIT_SHA]: sha } = invalidMetadata
+      assert.deepStrictEqual(removeInvalidMetadata(invalidMetadata), sha ? { [GIT_COMMIT_SHA]: sha } : {})
     })
+  })
+
+  it('removes a malformed merge commit SHA', () => {
+    assert.deepStrictEqual(removeInvalidMetadata({
+      [GIT_COMMIT_SHA]: 'invalid',
+      [CI_GIT_MERGE_COMMIT_SHA]: 'invalid',
+    }), { [GIT_COMMIT_SHA]: 'invalid' })
   })
 
   it('should keep valid metadata', () => {
@@ -1792,6 +1924,7 @@ index 1234567..89abcde 100644
     assert.strictEqual(getModifiedFilesFromDiff(''), null)
     assert.strictEqual(getModifiedFilesFromDiff(null), null)
     assert.strictEqual(getModifiedFilesFromDiff(undefined), null)
+    assert.strictEqual(getModifiedFilesFromDiff('not a diff\n@@ -1 +1 @@\n'), null)
   })
 
   it('should handle multiple line changes in a single hunk', () => {
@@ -1812,6 +1945,18 @@ index 1234567..89abcde 100644
     }
 
     assert.deepStrictEqual(getModifiedFilesFromDiff(diff), expected)
+  })
+
+  it('should retain the anchor of a deletion-only hunk', () => {
+    const diff = `diff --git a/test/file.js b/test/file.js
+index 1234567..89abcde 100644
+--- a/test/file.js
++++ b/test/file.js
+@@ -2,2 +1,0 @@
+-deleted line 1
+-deleted line 2`
+
+    assert.deepStrictEqual(getModifiedFilesFromDiff(diff), { 'test/file.js': [1] })
   })
 })
 
@@ -1880,15 +2025,36 @@ describe('isModifiedTest', () => {
 
 describe('getPullRequestBaseBranch', () => {
   context('there is a pull request base branch', () => {
-    it('returns base commit SHA to compare against ', () => {
-      const getMergeBaseStub = sinon.stub()
-      getMergeBaseStub.returns('1234af')
+    it('uses the local branch directly without fetching when it already exists locally', () => {
+      const getMergeBaseStub = sinon.stub().returns('1234af')
       const checkAndFetchBranchStub = sinon.stub()
       const getLocalBranchesStub = sinon.stub()
       const { getPullRequestBaseBranch } = proxyquire('../../../src/plugins/util/test', {
         './git': {
           getGitRemoteName: () => 'origin',
           getSourceBranch: () => 'feature-branch',
+          hasLocalGitObject: () => true,
+          getMergeBase: getMergeBaseStub,
+          checkAndFetchBranch: checkAndFetchBranchStub,
+          getLocalBranches: getLocalBranchesStub,
+        },
+      })
+      const baseBranch = getPullRequestBaseBranch('trunk')
+      assert.strictEqual(baseBranch, '1234af')
+      sinon.assert.notCalled(checkAndFetchBranchStub)
+      sinon.assert.calledWith(getMergeBaseStub, 'trunk', 'feature-branch')
+      sinon.assert.notCalled(getLocalBranchesStub)
+    })
+
+    it('fetches and uses the remote branch when absent locally', () => {
+      const getMergeBaseStub = sinon.stub().returns('1234af')
+      const checkAndFetchBranchStub = sinon.stub()
+      const getLocalBranchesStub = sinon.stub()
+      const { getPullRequestBaseBranch } = proxyquire('../../../src/plugins/util/test', {
+        './git': {
+          getGitRemoteName: () => 'origin',
+          getSourceBranch: () => 'feature-branch',
+          hasLocalGitObject: () => false,
           getMergeBase: getMergeBaseStub,
           checkAndFetchBranch: checkAndFetchBranchStub,
           getLocalBranches: getLocalBranchesStub,
@@ -1897,31 +2063,31 @@ describe('getPullRequestBaseBranch', () => {
       const baseBranch = getPullRequestBaseBranch('trunk')
       assert.strictEqual(baseBranch, '1234af')
       sinon.assert.calledWith(checkAndFetchBranchStub, 'trunk', 'origin')
-      sinon.assert.calledWith(getMergeBaseStub, 'trunk', 'feature-branch')
+      sinon.assert.calledWith(getMergeBaseStub, 'origin/trunk', 'feature-branch')
       sinon.assert.notCalled(getLocalBranchesStub)
     })
   })
 
   context('there is no pull request base branch', () => {
-    it('returns the best base branch SHA from local branches', () => {
-      const checkAndFetchBranchStub = sinon.stub()
-      const getLocalBranchesStub = sinon.stub().returns(['trunk', 'master', 'feature-branch'])
+    it('batches missing base branch fetches and selects the best base branch using sourceBranch ahead count', () => {
+      const checkAndFetchBranchesStub = sinon.stub()
+      const getLocalBranchesStub = sinon.stub().returns(['origin/trunk', 'origin/master', 'origin/feature-branch'])
 
       const getMergeBaseStub = sinon.stub()
-      getMergeBaseStub.withArgs('trunk', 'feature-branch').returns('1234af')
-      getMergeBaseStub.withArgs('master', 'feature-branch').returns('fa4321')
+      getMergeBaseStub.withArgs('origin/trunk', 'feature-branch').returns('1234af')
+      getMergeBaseStub.withArgs('origin/master', 'feature-branch').returns('fa4321')
 
       const getCountsStub = sinon.stub()
-      getCountsStub.withArgs('trunk', 'feature-branch').returns({ ahead: 0, behind: 0 })
-      // master should be chosen because even though it has the same "ahead" value, it is a default branch
-      getCountsStub.withArgs('master', 'feature-branch').returns({ ahead: 0, behind: 1 })
+      // Default branch with 1 commit ahead beats non-default trunk with 1 commit ahead
+      getCountsStub.withArgs('feature-branch', 'origin/trunk').returns({ ahead: 1, behind: 0 })
+      getCountsStub.withArgs('feature-branch', 'origin/master').returns({ ahead: 1, behind: 5 })
 
       const { getPullRequestBaseBranch, POSSIBLE_BASE_BRANCHES } = proxyquire('../../../src/plugins/util/test', {
         './git': {
           getGitRemoteName: () => 'origin',
           getSourceBranch: () => 'feature-branch',
           getMergeBase: getMergeBaseStub,
-          checkAndFetchBranch: checkAndFetchBranchStub,
+          checkAndFetchBranches: checkAndFetchBranchesStub,
           getLocalBranches: getLocalBranchesStub,
           getCounts: getCountsStub,
         },
@@ -1929,15 +2095,734 @@ describe('getPullRequestBaseBranch', () => {
       const baseBranch = getPullRequestBaseBranch()
       assert.strictEqual(baseBranch, 'fa4321')
 
-      POSSIBLE_BASE_BRANCHES.forEach((baseBranch) => {
-        sinon.assert.calledWith(checkAndFetchBranchStub, baseBranch, 'origin')
-      })
-      sinon.assert.calledWith(getLocalBranchesStub, 'origin')
-      sinon.assert.calledWith(getMergeBaseStub, 'master', 'feature-branch')
-      sinon.assert.calledWith(getMergeBaseStub, 'trunk', 'feature-branch')
-      sinon.assert.calledWith(getCountsStub, 'master', 'feature-branch')
-      sinon.assert.calledWith(getCountsStub, 'trunk', 'feature-branch')
+      sinon.assert.calledOnce(checkAndFetchBranchesStub)
+      assert.deepStrictEqual(checkAndFetchBranchesStub.firstCall.args[0], POSSIBLE_BASE_BRANCHES)
+      assert.strictEqual(checkAndFetchBranchesStub.firstCall.args[1], 'origin')
+      sinon.assert.calledWith(getMergeBaseStub, 'origin/master', 'feature-branch')
+      sinon.assert.calledWith(getMergeBaseStub, 'origin/trunk', 'feature-branch')
+      sinon.assert.calledWith(getCountsStub, 'feature-branch', 'origin/master')
+      sinon.assert.calledWith(getCountsStub, 'feature-branch', 'origin/trunk')
     })
+
+    it('short-circuits on a default branch with zero commits ahead and caps release candidates', async () => {
+      const releaseBranches = Array.from({ length: 15 }, (_, i) => `origin/release/1.${i}`)
+      const getMergeBaseAsyncStub = sinon.stub().resolves('base-sha')
+      const getCountsAsyncStub = sinon.stub()
+      getCountsAsyncStub.withArgs('feature-branch', 'origin/main').resolves({ ahead: 0, behind: 2 })
+      getCountsAsyncStub.resolves({ ahead: 3, behind: 0 })
+
+      const { getPullRequestBaseBranchAsync } = proxyquire('../../../src/plugins/util/test', {
+        './git': {
+          getGitRemoteNameAsync: sinon.stub().resolves('origin'),
+          getSourceBranchAsync: sinon.stub().resolves('feature-branch'),
+          getLocalBranchesAsync: sinon.stub().resolves(['origin/main', 'origin/dev', ...releaseBranches]),
+          checkAndFetchBranchesAsync: sinon.stub().resolves(),
+          getMergeBaseAsync: getMergeBaseAsyncStub,
+          getCountsAsync: getCountsAsyncStub,
+          getRevParseAsync: sinon.stub().resolves(''),
+        },
+      })
+
+      assert.strictEqual(await getPullRequestBaseBranchAsync(undefined, '/repo'), 'base-sha')
+      // Short-circuited after checking origin/main without evaluating dev or any release/* branches.
+      sinon.assert.calledOnceWithExactly(getMergeBaseAsyncStub, 'origin/main', 'feature-branch', '/repo')
+    })
+
+    it('caps release and hotfix candidates to the ten most recent branches', async () => {
+      const releaseBranches = Array.from({ length: 15 }, (_, i) => `origin/release/2.${i}`)
+      const getMergeBaseAsyncStub = sinon.stub().resolves('sha')
+      const getCountsAsyncStub = sinon.stub().resolves({ ahead: 4, behind: 1 })
+      getCountsAsyncStub.withArgs('feature-branch', 'origin/release/2.3').resolves({ ahead: 1, behind: 0 })
+      getMergeBaseAsyncStub.withArgs('origin/release/2.3', 'feature-branch').resolves('best-release-sha')
+
+      const { getPullRequestBaseBranchAsync } = proxyquire('../../../src/plugins/util/test', {
+        './git': {
+          getGitRemoteNameAsync: sinon.stub().resolves('origin'),
+          getSourceBranchAsync: sinon.stub().resolves('feature-branch'),
+          getLocalBranchesAsync: sinon.stub().resolves(['origin/main', ...releaseBranches]),
+          checkAndFetchBranchesAsync: sinon.stub().resolves(),
+          getMergeBaseAsync: getMergeBaseAsyncStub,
+          getCountsAsync: getCountsAsyncStub,
+          getRevParseAsync: sinon.stub().resolves(''),
+        },
+      })
+
+      assert.strictEqual(await getPullRequestBaseBranchAsync(undefined, '/repo'), 'best-release-sha')
+      // 1 mainline (origin/main) + 10 capped release/* branches = 11 total evaluations
+      sinon.assert.callCount(getMergeBaseAsyncStub, 11)
+      sinon.assert.neverCalledWith(getMergeBaseAsyncStub, 'origin/release/2.10', 'feature-branch', '/repo')
+    })
+
+    it('excludes a detached release ref pointing to HEAD with or without branch metadata', async () => {
+      const headSha = 'c'.repeat(40)
+      const mainSha = 'd'.repeat(40)
+      const getMergeBaseAsyncStub = sinon.stub()
+      getMergeBaseAsyncStub.withArgs('origin/main', 'HEAD', '/repo').resolves(mainSha)
+      getMergeBaseAsyncStub.withArgs('origin/release/1.0', 'HEAD', '/repo').resolves(headSha)
+      const getRevParseAsyncStub = sinon.stub()
+      getRevParseAsyncStub.withArgs('HEAD', '/repo').resolves(headSha)
+      getRevParseAsyncStub.withArgs('origin/release/1.0', '/repo').resolves(headSha)
+      getRevParseAsyncStub.withArgs('origin/main', '/repo').resolves(mainSha)
+
+      const { getPullRequestBaseBranchAsync } = proxyquire('../../../src/plugins/util/test', {
+        './git': {
+          getGitRemoteNameAsync: sinon.stub().resolves('origin'),
+          getSourceBranchAsync: sinon.stub().resolves('HEAD'),
+          getLocalBranchesAsync: sinon.stub().resolves(['origin/main', 'origin/release/1.0']),
+          checkAndFetchBranchesAsync: sinon.stub().resolves(),
+          getMergeBaseAsync: getMergeBaseAsyncStub,
+          getCountsAsync: sinon.stub().resolves({ ahead: 1, behind: 0 }),
+          getRevParseAsync: getRevParseAsyncStub,
+        },
+      })
+
+      assert.strictEqual(
+        await getPullRequestBaseBranchAsync(undefined, '/repo', { currentBranch: 'release/1.0' }),
+        mainSha
+      )
+      assert.strictEqual(await getPullRequestBaseBranchAsync(undefined, '/repo'), mainSha)
+      sinon.assert.neverCalledWith(getMergeBaseAsyncStub, 'origin/release/1.0', 'HEAD', '/repo')
+    })
+
+    it('returns null when no candidate branch has a merge base', () => {
+      const { getPullRequestBaseBranch } = proxyquire('../../../src/plugins/util/test', {
+        './git': {
+          getGitRemoteName: () => 'origin',
+          getSourceBranch: () => 'feature-branch',
+          getMergeBase: sinon.stub().returns(undefined),
+          checkAndFetchBranches: sinon.stub(),
+          getLocalBranches: sinon.stub().returns(['origin/trunk', 'origin/master', 'origin/feature-branch']),
+          getCounts: sinon.stub().returns({ ahead: 0, behind: 0 }),
+        },
+      })
+
+      assert.strictEqual(getPullRequestBaseBranch(), null)
+    })
+  })
+})
+
+describe('getModifiedFilesForCheckout', () => {
+  it('uses name-only diffs for file-level frameworks without running a line-level diff', async () => {
+    const getGitDiffAsyncStub = sinon.stub().resolves('test/a.spec.js\ntest/b.spec.js\n')
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        getGitDiffAsync: getGitDiffAsyncStub,
+      },
+      '../../ci-visibility/requests/fs-cache': {
+        isCacheEnabled: () => false,
+      },
+    })
+
+    const modifiedFiles = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': 'a'.repeat(40),
+        'git.pull_request.base_branch_sha': 'b'.repeat(40),
+      },
+      gitRoot: '/repo',
+      testFramework: 'vitest',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+
+    assert.deepStrictEqual(modifiedFiles, {
+      'test/a.spec.js': [1],
+      'test/b.spec.js': [1],
+    })
+    sinon.assert.calledOnceWithMatch(getGitDiffAsyncStub, 'b'.repeat(40), undefined, '/repo', {
+      nameOnly: true,
+      throwOnError: true,
+    })
+  })
+
+  it('uses two-stage diffs for line-level frameworks and scopes stage 2 to candidateFiles', async () => {
+    const getGitDiffAsyncStub = sinon.stub()
+    getGitDiffAsyncStub.onCall(0).resolves('src/unrelated.js\nfeatures/login.feature\nsteps/login.js\n')
+    getGitDiffAsyncStub.onCall(1).resolves(
+      'diff --git a/features/login.feature b/features/login.feature\n@@ -1 +5,2 @@\n'
+    )
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        getGitDiffAsync: getGitDiffAsyncStub,
+      },
+      '../../ci-visibility/requests/fs-cache': {
+        isCacheEnabled: () => false,
+      },
+    })
+
+    const modifiedFiles = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': 'a'.repeat(40),
+        'git.pull_request.base_branch_sha': 'b'.repeat(40),
+      },
+      gitRoot: '/repo',
+      testFramework: 'cucumber',
+      candidateFiles: ['features/login.feature', 'features/other.feature'],
+      getUserProvidedGitMetadata: () => ({}),
+    })
+
+    assert.deepStrictEqual(modifiedFiles, { 'features/login.feature': [5, 6] })
+    sinon.assert.calledTwice(getGitDiffAsyncStub)
+    sinon.assert.calledWithMatch(getGitDiffAsyncStub.secondCall, 'b'.repeat(40), undefined, '/repo', {
+      paths: ['features/login.feature'],
+      skipFetchCheck: true,
+      throwOnError: true,
+    })
+  })
+
+  it('skips stage 2 for line-level frameworks when stage 1 reports no matching files', async () => {
+    const getGitDiffAsyncStub = sinon.stub().resolves('README.md\n')
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        getGitDiffAsync: getGitDiffAsyncStub,
+      },
+      '../../ci-visibility/requests/fs-cache': {
+        isCacheEnabled: () => false,
+      },
+    })
+
+    const modifiedFiles = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': 'a'.repeat(40),
+        'git.pull_request.base_branch_sha': 'b'.repeat(40),
+      },
+      gitRoot: '/repo',
+      testFramework: 'cucumber',
+      candidateFiles: ['features/login.feature'],
+      getUserProvidedGitMetadata: () => ({}),
+    })
+
+    assert.deepStrictEqual(modifiedFiles, {})
+    sinon.assert.calledOnce(getGitDiffAsyncStub)
+  })
+
+  it('uses the PR merge-commit fast path without calling ls-remote or branch discovery', async () => {
+    const mergeSha = '1'.repeat(40)
+    const baseTipSha = '2'.repeat(40)
+    const prHeadSha = '3'.repeat(40)
+    const getCommitParentsAsyncStub = sinon.stub().resolves([baseTipSha, prHeadSha])
+    const getGitDiffAsyncStub = sinon.stub().resolves('test/pr.spec.js\n')
+    const getGitRemoteNameAsyncStub = sinon.stub()
+
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        getCommitParentsAsync: getCommitParentsAsyncStub,
+        getGitDiffAsync: getGitDiffAsyncStub,
+        getGitRemoteNameAsync: getGitRemoteNameAsyncStub,
+      },
+      '../../ci-visibility/requests/fs-cache': {
+        isCacheEnabled: () => false,
+      },
+    })
+
+    const modifiedFiles = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': mergeSha,
+        'ci.git.merge_commit_sha': mergeSha,
+        'git.commit.head.sha': prHeadSha,
+        'git.pull_request.base_branch_head_sha': baseTipSha,
+        'git.pull_request.base_branch': 'main',
+      },
+      gitRoot: '/repo',
+      testFramework: 'playwright',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+
+    assert.deepStrictEqual(modifiedFiles, { 'test/pr.spec.js': [1] })
+    sinon.assert.calledOnceWithExactly(getCommitParentsAsyncStub, mergeSha, '/repo')
+    sinon.assert.notCalled(getGitRemoteNameAsyncStub)
+    sinon.assert.calledOnceWithMatch(getGitDiffAsyncStub, baseTipSha, mergeSha, '/repo', {
+      nameOnly: true,
+      throwOnError: true,
+    })
+  })
+
+  it('skips branch discovery on the default branch tip while preserving working-tree diffs', async () => {
+    const tipSha = '4'.repeat(40)
+    const getGitDiffAsyncStub = sinon.stub().resolves('test/edited.spec.js\n')
+    const checkAndFetchBranchesAsyncStub = sinon.stub()
+
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        getGitRemoteNameAsync: sinon.stub().resolves('origin'),
+        getSourceBranchAsync: sinon.stub().resolves('main'),
+        getDefaultRemoteBranchAsync: sinon.stub().resolves('main'),
+        getRevParseAsync: sinon.stub().resolves(tipSha),
+        getGitDiffAsync: getGitDiffAsyncStub,
+        checkAndFetchBranchesAsync: checkAndFetchBranchesAsyncStub,
+      },
+      '../../ci-visibility/requests/fs-cache': {
+        isCacheEnabled: () => false,
+      },
+    })
+
+    const modifiedFiles = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': tipSha,
+        'git.branch': 'main',
+      },
+      gitRoot: '/repo',
+      testFramework: 'vitest',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+
+    assert.deepStrictEqual(modifiedFiles, { 'test/edited.spec.js': [1] })
+    sinon.assert.notCalled(checkAndFetchBranchesAsyncStub)
+    sinon.assert.calledOnceWithMatch(getGitDiffAsyncStub, tipSha, undefined, '/repo', {
+      nameOnly: true,
+      skipFetchCheck: true,
+      throwOnError: true,
+    })
+
+    getGitDiffAsyncStub.resetHistory()
+    const explicitTargetResult = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': tipSha,
+        'git.commit.head.sha': tipSha,
+        'git.branch': 'main',
+      },
+      gitRoot: '/repo',
+      testFramework: 'vitest',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+    assert.deepStrictEqual(explicitTargetResult, {})
+    sinon.assert.notCalled(getGitDiffAsyncStub)
+  })
+
+  it('caches clean or commit-targeted diffs when fs-cache is enabled and invalidates on dirty tree or new HEAD',
+    async () => {
+      const cacheStore = new Map()
+      const getGitDiffAsyncStub = sinon.stub()
+      getGitDiffAsyncStub.onCall(0).rejects(new Error('diff failed'))
+      getGitDiffAsyncStub.onCall(1).resolves('test/cached.spec.js\n')
+      getGitDiffAsyncStub.onCall(2).resolves('test/dirty.spec.js\n')
+      getGitDiffAsyncStub.onCall(3).resolves('test/committed.spec.js\n')
+      const hasWorkingTreeChangesAsyncStub = sinon.stub().resolves(false)
+      const getRevParseAsyncStub = sinon.stub().resolves('5'.repeat(40))
+
+      const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+        './git': {
+          getGitDiffAsync: getGitDiffAsyncStub,
+          hasWorkingTreeChangesAsync: hasWorkingTreeChangesAsyncStub,
+          getRevParseAsync: getRevParseAsyncStub,
+        },
+        '../../ci-visibility/requests/fs-cache': {
+          isCacheEnabled: () => true,
+          buildCacheKey: (prefix, parts) => `${prefix}:${JSON.stringify(parts)}`,
+          writeToCache: (key, data) => cacheStore.set(key, data),
+          withCache: (key, fetchFn, done) => {
+            if (cacheStore.has(key)) {
+              return done(null, cacheStore.get(key))
+            }
+            fetchFn(key, done)
+          },
+        },
+      })
+
+      const options = {
+        testEnvironmentMetadata: {
+          'git.commit.sha': '5'.repeat(40),
+          'git.pull_request.base_branch_sha': '6'.repeat(40),
+        },
+        gitRoot: '/repo',
+        testFramework: 'vitest',
+        getUserProvidedGitMetadata: () => ({}),
+      }
+
+      await assert.rejects(
+        getModifiedFilesForCheckout(options),
+        /No modified tests could have been retrieved/
+      )
+      assert.strictEqual(cacheStore.size, 0)
+
+      const firstSuccess = await getModifiedFilesForCheckout(options)
+      const secondSuccess = await getModifiedFilesForCheckout(options)
+      assert.deepStrictEqual(firstSuccess, { 'test/cached.spec.js': [1] })
+      assert.deepStrictEqual(secondSuccess, { 'test/cached.spec.js': [1] })
+      sinon.assert.calledTwice(getGitDiffAsyncStub)
+
+      // When tracked working-tree edits exist and no explicit target commit is set, bypass the cache.
+      hasWorkingTreeChangesAsyncStub.resolves(true)
+      const dirtySuccess = await getModifiedFilesForCheckout(options)
+      assert.deepStrictEqual(dirtySuccess, { 'test/dirty.spec.js': [1] })
+      sinon.assert.calledThrice(getGitDiffAsyncStub)
+
+      // When HEAD advances in a reused process while metadata retains the original commit SHA, key must miss.
+      hasWorkingTreeChangesAsyncStub.resolves(false)
+      getRevParseAsyncStub.resolves('8'.repeat(40))
+      const newHeadSuccess = await getModifiedFilesForCheckout(options)
+      assert.deepStrictEqual(newHeadSuccess, { 'test/committed.spec.js': [1] })
+      sinon.assert.callCount(getGitDiffAsyncStub, 4)
+    })
+
+  it('bypasses fs-cache when base SHA is unpinned so moved base refs are never served stale', async () => {
+    const cacheStore = new Map()
+    const headSha = '5'.repeat(40)
+    const oldBaseSha = '6'.repeat(40)
+    const getMergeBaseAsyncStub = sinon.stub()
+    getMergeBaseAsyncStub.onCall(0).resolves(oldBaseSha)
+    getMergeBaseAsyncStub.onCall(1).resolves(headSha)
+    const getGitDiffAsyncStub = sinon.stub()
+    getGitDiffAsyncStub.onCall(0).resolves('test/impacted.spec.js\n')
+    getGitDiffAsyncStub.onCall(1).resolves('')
+
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        getGitRemoteNameAsync: sinon.stub().resolves('origin'),
+        getSourceBranchAsync: sinon.stub().resolves('feature'),
+        hasLocalGitObjectAsync: sinon.stub().resolves(true),
+        getMergeBaseAsync: getMergeBaseAsyncStub,
+        hasWorkingTreeChangesAsync: sinon.stub().resolves(false),
+        getRevParseAsync: sinon.stub().resolves(headSha),
+        getGitDiffAsync: getGitDiffAsyncStub,
+      },
+      '../../ci-visibility/requests/fs-cache': {
+        isCacheEnabled: () => true,
+        buildCacheKey: (prefix, parts) => `${prefix}:${JSON.stringify(parts)}`,
+        writeToCache: (key, data) => cacheStore.set(key, data),
+        withCache: (key, fetchFn, done) => {
+          if (cacheStore.has(key)) {
+            return done(null, cacheStore.get(key))
+          }
+          fetchFn(key, done)
+        },
+      },
+    })
+
+    const unpinnedOptions = {
+      testEnvironmentMetadata: {
+        'git.commit.sha': headSha,
+        'git.pull_request.base_branch': 'main',
+      },
+      gitRoot: '/repo',
+      testFramework: 'vitest',
+      getUserProvidedGitMetadata: () => ({}),
+    }
+
+    assert.deepStrictEqual(await getModifiedFilesForCheckout(unpinnedOptions), { 'test/impacted.spec.js': [1] })
+    assert.strictEqual(cacheStore.size, 0)
+    // After the base ref advances to HEAD, the second call must recompute {} instead of reusing stale results.
+    assert.deepStrictEqual(await getModifiedFilesForCheckout(unpinnedOptions), {})
+    sinon.assert.calledTwice(getMergeBaseAsyncStub)
+    sinon.assert.calledTwice(getGitDiffAsyncStub)
+  })
+
+  it('skips waiting for history recovery on shallow checkouts when local ancestry is complete', async () => {
+    const waitForGitHistoryRecoveryStub = sinon.stub().returns(new Promise(() => {}))
+    const checkAndFetchBranchesAsyncStub = sinon.stub().resolves()
+    const getMergeBaseAsyncStub = sinon.stub().resolves('7'.repeat(40))
+    const hasShallowBoundaryInRangeAsyncStub = sinon.stub().resolves(false)
+    const getGitDiffAsyncStub = sinon.stub().resolves('test/local-shallow.spec.js\n')
+
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        isShallowRepositoryAsync: sinon.stub().resolves(true),
+        getGitRemoteNameAsync: sinon.stub().resolves('origin'),
+        getSourceBranchAsync: sinon.stub().resolves('feature'),
+        checkAndFetchBranchesAsync: checkAndFetchBranchesAsyncStub,
+        getMergeBaseAsync: getMergeBaseAsyncStub,
+        hasShallowBoundaryInRangeAsync: hasShallowBoundaryInRangeAsyncStub,
+        hasLocalGitObjectAsync: sinon.stub().resolves(true),
+        getGitDiffAsync: getGitDiffAsyncStub,
+      },
+      '../../ci-visibility/requests/fs-cache': {
+        isCacheEnabled: () => false,
+      },
+    })
+
+    const modifiedFiles = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': '8'.repeat(40),
+        'git.branch': 'feature',
+        'git.pull_request.base_branch': 'main',
+      },
+      gitRoot: '/repo',
+      testFramework: 'vitest',
+      waitForGitHistoryRecovery: waitForGitHistoryRecoveryStub,
+      getUserProvidedGitMetadata: () => ({}),
+    })
+
+    assert.deepStrictEqual(modifiedFiles, { 'test/local-shallow.spec.js': [1] })
+    sinon.assert.calledOnce(getMergeBaseAsyncStub)
+    sinon.assert.calledOnceWithExactly(hasShallowBoundaryInRangeAsyncStub, 'main', 'feature', '/repo')
+    sinon.assert.notCalled(checkAndFetchBranchesAsyncStub)
+    sinon.assert.notCalled(waitForGitHistoryRecoveryStub)
+  })
+
+  it('keeps pre-recovery shallow discovery local-only and retries even if unshallow finishes during pass 1',
+    async () => {
+      const events = []
+      let resolveHistoryRecovery
+      const historyRecoveryPromise = new Promise(resolve => {
+        resolveHistoryRecovery = () => {
+          events.push('history-recovery-done')
+          resolve()
+        }
+      })
+
+      const isShallowRepositoryAsyncStub = sinon.stub()
+      isShallowRepositoryAsyncStub.onCall(0).resolves(true)
+      // Simulate concurrent unshallowing completing before the post-pass check.
+      isShallowRepositoryAsyncStub.onCall(1).resolves(false)
+
+      const checkAndFetchBranchesAsyncStub = sinon.stub().callsFake(async () => {
+        events.push('fetch-branches')
+      })
+      const getGitDiffAsyncStub = sinon.stub().callsFake(async () => {
+        events.push('diff')
+        return 'test/shallow.spec.js\n'
+      })
+      const getMergeBaseAsyncStub = sinon.stub()
+      getMergeBaseAsyncStub.onCall(0).callsFake(async () => {
+        events.push('merge-base-pass1')
+        return '6'.repeat(40)
+      })
+      getMergeBaseAsyncStub.onCall(1).callsFake(async () => {
+        events.push('merge-base-pass2')
+        return '7'.repeat(40)
+      })
+
+      const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+        './git': {
+          isShallowRepositoryAsync: isShallowRepositoryAsyncStub,
+          getGitRemoteNameAsync: sinon.stub().resolves('origin'),
+          getSourceBranchAsync: sinon.stub().resolves('feature'),
+          getDefaultRemoteBranchAsync: sinon.stub().resolves('main'),
+          getLocalBranchesAsync: sinon.stub().resolves(['origin/main']),
+          checkAndFetchBranchesAsync: checkAndFetchBranchesAsyncStub,
+          getMergeBaseAsync: getMergeBaseAsyncStub,
+          getCountsAsync: sinon.stub().resolves({ ahead: 1, behind: 0 }),
+          getRevParseAsync: sinon.stub().resolves('8'.repeat(40)),
+          hasShallowBoundaryInRangeAsync: sinon.stub().resolves(false),
+          hasLocalGitObjectAsync: sinon.stub().resolves(true),
+          getGitDiffAsync: getGitDiffAsyncStub,
+        },
+        '../../ci-visibility/requests/fs-cache': {
+          isCacheEnabled: () => false,
+        },
+      })
+
+      const pending = getModifiedFilesForCheckout({
+        testEnvironmentMetadata: {
+          'git.commit.sha': '8'.repeat(40),
+          'git.branch': 'feature',
+        },
+        gitRoot: '/repo',
+        testFramework: 'vitest',
+        waitForGitHistoryRecovery: () => historyRecoveryPromise,
+        getUserProvidedGitMetadata: () => ({}),
+      })
+
+      await new Promise(resolve => setImmediate(resolve))
+      // Pass 1 must not call checkAndFetchBranchesAsync while upload recovery is still pending.
+      sinon.assert.notCalled(checkAndFetchBranchesAsyncStub)
+
+      resolveHistoryRecovery()
+      const modifiedFiles = await pending
+      assert.deepStrictEqual(modifiedFiles, { 'test/shallow.spec.js': [1] })
+      sinon.assert.calledOnce(checkAndFetchBranchesAsyncStub)
+      assert.deepStrictEqual(events, [
+        'merge-base-pass1',
+        'history-recovery-done',
+        'fetch-branches',
+        'merge-base-pass2',
+        'diff',
+      ])
+    })
+
+  it('rejects a shallow merge base when a shallow boundary lies in range and recomputes after recovery', async () => {
+    const events = []
+    let historyRecovered = false
+    let resolveHistoryRecovery
+    const historyRecoveryPromise = new Promise(resolve => {
+      resolveHistoryRecovery = () => {
+        historyRecovered = true
+        events.push('history-recovery-done')
+        resolve()
+      }
+    })
+
+    const hasShallowBoundaryInRangeAsyncStub = sinon.stub().callsFake(async () => {
+      events.push('boundary-check')
+      return !historyRecovered
+    })
+    const getMergeBaseAsyncStub = sinon.stub().callsFake(async () => {
+      events.push(historyRecovered ? 'true-merge-base' : 'stale-merge-base')
+      return historyRecovered ? '2'.repeat(40) : '1'.repeat(40)
+    })
+    const getGitDiffAsyncStub = sinon.stub().callsFake(async baseSha => {
+      events.push(`diff:${baseSha}`)
+      return 'test/real.spec.js\n'
+    })
+
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        isShallowRepositoryAsync: sinon.stub().resolves(true),
+        getGitRemoteNameAsync: sinon.stub().resolves('origin'),
+        getSourceBranchAsync: sinon.stub().resolves('feature'),
+        hasLocalGitObjectAsync: sinon.stub().resolves(true),
+        getMergeBaseAsync: getMergeBaseAsyncStub,
+        hasShallowBoundaryInRangeAsync: hasShallowBoundaryInRangeAsyncStub,
+        getGitDiffAsync: getGitDiffAsyncStub,
+      },
+      '../../ci-visibility/requests/fs-cache': {
+        isCacheEnabled: () => false,
+      },
+    })
+
+    const pending = getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': '8'.repeat(40),
+        'git.branch': 'feature',
+        'git.pull_request.base_branch': 'main',
+      },
+      gitRoot: '/repo',
+      testFramework: 'vitest',
+      waitForGitHistoryRecovery: () => historyRecoveryPromise,
+      getUserProvidedGitMetadata: () => ({}),
+    })
+
+    await new Promise(resolve => setImmediate(resolve))
+    // Boundary check must run BEFORE getMergeBaseAsync so concurrent recovery cannot hide a stale base.
+    assert.deepStrictEqual(events, ['boundary-check'])
+
+    resolveHistoryRecovery()
+    const modifiedFiles = await pending
+    assert.deepStrictEqual(modifiedFiles, { 'test/real.spec.js': [1] })
+    assert.deepStrictEqual(events, [
+      'boundary-check',
+      'history-recovery-done',
+      'true-merge-base',
+      `diff:${'2'.repeat(40)}`,
+    ])
+  })
+
+  it('defers multi-candidate selection when another local candidate has a shallow boundary', async () => {
+    const events = []
+    let historyRecovered = false
+    let resolveHistoryRecovery
+    const historyRecoveryPromise = new Promise(resolve => {
+      resolveHistoryRecovery = () => {
+        historyRecovered = true
+        resolve()
+      }
+    })
+    const getMergeBaseAsyncStub = sinon.stub().callsFake(async candidate => {
+      events.push(`merge-base:${candidate}:${historyRecovered ? 'after' : 'before'}`)
+      if (candidate === 'origin/main') {
+        return '1'.repeat(40)
+      }
+      if (candidate === 'origin/release/1.0') {
+        return historyRecovered ? '2'.repeat(40) : '3'.repeat(40)
+      }
+      return '4'.repeat(40)
+    })
+    const getCountsAsyncStub = sinon.stub().callsFake(async (_source, candidate) => {
+      if (candidate === 'origin/main') {
+        return { ahead: 5, behind: 0 }
+      }
+      if (candidate === 'origin/release/1.0') {
+        return { ahead: historyRecovered ? 1 : 9, behind: 0 }
+      }
+      return { ahead: 10, behind: 0 }
+    })
+    const hasShallowBoundaryInRangeAsyncStub = sinon.stub().callsFake(async candidate => {
+      events.push(`boundary:${candidate}`)
+      return candidate === 'origin/release/1.0'
+    })
+    const getGitDiffAsyncStub = sinon.stub().callsFake(async baseSha => {
+      return baseSha === '2'.repeat(40) ? 'test/release.spec.js\n' : 'test/main.spec.js\n'
+    })
+
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        isShallowRepositoryAsync: sinon.stub().resolves(true),
+        getGitRemoteNameAsync: sinon.stub().resolves('origin'),
+        getSourceBranchAsync: sinon.stub().resolves('feature'),
+        getDefaultRemoteBranchAsync: sinon.stub().resolves('main'),
+        getLocalBranchesAsync: sinon.stub().resolves([
+          'origin/main', 'origin/release/1.0', 'origin/master', 'origin/preprod',
+          'origin/prod', 'origin/dev', 'origin/development', 'origin/trunk',
+        ]),
+        checkAndFetchBranchesAsync: sinon.stub().resolves(),
+        getMergeBaseAsync: getMergeBaseAsyncStub,
+        getCountsAsync: getCountsAsyncStub,
+        hasShallowBoundaryInRangeAsync: hasShallowBoundaryInRangeAsyncStub,
+        getRevParseAsync: sinon.stub().resolves('9'.repeat(40)),
+        hasLocalGitObjectAsync: sinon.stub().resolves(true),
+        getGitDiffAsync: getGitDiffAsyncStub,
+      },
+      '../../ci-visibility/requests/fs-cache': {
+        isCacheEnabled: () => false,
+      },
+    })
+
+    const pending = getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': '8'.repeat(40),
+        'git.branch': 'feature',
+      },
+      gitRoot: '/repo',
+      testFramework: 'vitest',
+      waitForGitHistoryRecovery: () => historyRecoveryPromise,
+      getUserProvidedGitMetadata: () => ({}),
+    })
+
+    await new Promise(resolve => setImmediate(resolve))
+    sinon.assert.notCalled(getGitDiffAsyncStub)
+    // Boundary validation must happen before merge-base evaluation for every candidate.
+    assert.ok(events.includes('boundary:origin/release/1.0'))
+    assert.ok(!events.includes('merge-base:origin/release/1.0:before'))
+    assert.ok(events.indexOf('boundary:origin/main') < events.indexOf('merge-base:origin/main:before'))
+
+    resolveHistoryRecovery()
+    const modifiedFiles = await pending
+    assert.deepStrictEqual(modifiedFiles, { 'test/release.spec.js': [1] })
+    sinon.assert.calledWithExactly(hasShallowBoundaryInRangeAsyncStub, 'origin/release/1.0', 'feature', '/repo')
+    sinon.assert.calledOnceWithExactly(getGitDiffAsyncStub, '2'.repeat(40), undefined, '/repo', {
+      nameOnly: true,
+      remoteName: 'origin',
+      skipFetchCheck: false,
+      throwOnError: true,
+    })
+  })
+
+  it('does not wait for pending git history recovery on non-shallow checkouts', async () => {
+    const waitForGitHistoryRecoveryStub = sinon.stub().returns(new Promise(() => {}))
+    const getMergeBaseAsyncStub = sinon.stub().resolves('')
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        isShallowRepositoryAsync: sinon.stub().resolves(false),
+        getGitRemoteNameAsync: sinon.stub().resolves('origin'),
+        getSourceBranchAsync: sinon.stub().resolves('feature'),
+        getDefaultRemoteBranchAsync: sinon.stub().resolves('main'),
+        getLocalBranchesAsync: sinon.stub().resolves(['origin/main']),
+        checkAndFetchBranchesAsync: sinon.stub().resolves(),
+        getMergeBaseAsync: getMergeBaseAsyncStub,
+        getCountsAsync: sinon.stub().resolves({ ahead: 1, behind: 0 }),
+        getRevParseAsync: sinon.stub().resolves('8'.repeat(40)),
+        hasLocalGitObjectAsync: sinon.stub().resolves(true),
+        getGitDiffAsync: sinon.stub().resolves('test/non-shallow.spec.js\n'),
+      },
+      '../../ci-visibility/requests/fs-cache': {
+        isCacheEnabled: () => false,
+      },
+    })
+
+    await assert.rejects(
+      getModifiedFilesForCheckout({
+        testEnvironmentMetadata: {
+          'git.commit.sha': '8'.repeat(40),
+          'git.branch': 'feature',
+        },
+        gitRoot: '/repo',
+        testFramework: 'vitest',
+        waitForGitHistoryRecovery: waitForGitHistoryRecoveryStub,
+        getUserProvidedGitMetadata: () => ({}),
+      }),
+      /No modified tests could have been retrieved/
+    )
+
+    sinon.assert.calledOnce(getMergeBaseAsyncStub)
+    sinon.assert.notCalled(waitForGitHistoryRecoveryStub)
   })
 })
 
@@ -1972,7 +2857,7 @@ describe('checkShaDiscrepancies', () => {
     const expectedCalls = [
       { type: 'repository_discrepancy', expectedProvider: 'user_supplied', discrepantProvider: 'git_client' },
       { type: 'repository_discrepancy', expectedProvider: 'user_supplied', discrepantProvider: 'ci_provider' },
-      { type: 'repository_discrepancy', expectedProvider: 'ci_provider', discrepantProvider: 'git_client' },
+      { type: 'repository_discrepancy', expectedProvider: 'git_client', discrepantProvider: 'ci_provider' },
     ]
 
     expectedCalls.forEach(({ type, expectedProvider, discrepantProvider }) => {
@@ -2014,7 +2899,7 @@ describe('checkShaDiscrepancies', () => {
     const expectedCalls = [
       { type: 'commit_discrepancy', expectedProvider: 'user_supplied', discrepantProvider: 'git_client' },
       { type: 'commit_discrepancy', expectedProvider: 'user_supplied', discrepantProvider: 'ci_provider' },
-      { type: 'commit_discrepancy', expectedProvider: 'ci_provider', discrepantProvider: 'git_client' },
+      { type: 'commit_discrepancy', expectedProvider: 'git_client', discrepantProvider: 'ci_provider' },
     ]
 
     expectedCalls.forEach(({ type, expectedProvider, discrepantProvider }) => {
@@ -2054,5 +2939,233 @@ describe('checkShaDiscrepancies', () => {
     checkShaDiscrepancies(ciMetadata, userProvidedGitMetadata)
 
     sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_SHA_MATCH, { matched: true })
+  })
+
+  it('accepts pre-extracted git metadata without invoking getGitInformationDiscrepancy', () => {
+    incrementCountMetricStub.resetHistory()
+    const getGitInformationDiscrepancyStub = sinon.stub()
+    const { checkShaDiscrepancies } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        getGitInformationDiscrepancy: getGitInformationDiscrepancyStub,
+      },
+      '../../ci-visibility/telemetry': {
+        incrementCountMetric: incrementCountMetricStub,
+      },
+    })
+
+    checkShaDiscrepancies(
+      {
+        [GIT_COMMIT_SHA]: 'abcd',
+        [GIT_REPOSITORY_URL]: 'https://github.com/datadog/dd-trace-js.git',
+      },
+      {},
+      {
+        gitCommitSHA: 'efgh',
+        gitRepositoryUrl: 'https://github.com/datadog/dd-trace-js.git',
+      }
+    )
+
+    sinon.assert.notCalled(getGitInformationDiscrepancyStub)
+    sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_COMMIT_SHA_DISCREPANCY, {
+      type: 'commit_discrepancy',
+      expected_provider: 'git_client',
+      discrepant_provider: 'ci_provider',
+    })
+    sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_SHA_MATCH, { matched: false })
+  })
+
+  it('reuses getGitMetadata in getTestEnvironmentMetadata without calling getGitInformationDiscrepancy', () => {
+    incrementCountMetricStub.resetHistory()
+    const getGitInformationDiscrepancyStub = sinon.stub()
+    const getGitMetadataStub = sinon.stub().returns({
+      [GIT_COMMIT_SHA]: '1111111111111111111111111111111111111111',
+      [GIT_REPOSITORY_URL]: 'https://github.com/datadog/dd-trace-js.git',
+    })
+    const { getTestEnvironmentMetadata } = proxyquire('../../../src/plugins/util/test', {
+      './ci': {
+        getCIMetadata: sinon.stub().returns({
+          [GIT_COMMIT_SHA]: '2222222222222222222222222222222222222222',
+          [GIT_REPOSITORY_URL]: 'https://github.com/datadog/dd-trace-js.git',
+        }),
+      },
+      './user-provided-git': {
+        getUserProviderGitMetadata: sinon.stub().returns({}),
+      },
+      './git': {
+        getGitMetadata: getGitMetadataStub,
+        getGitInformationDiscrepancy: getGitInformationDiscrepancyStub,
+      },
+      '../../ci-visibility/telemetry': {
+        incrementCountMetric: incrementCountMetricStub,
+      },
+    })
+
+    getTestEnvironmentMetadata('jest', {}, false)
+
+    sinon.assert.calledOnce(getGitMetadataStub)
+    sinon.assert.notCalled(getGitInformationDiscrepancyStub)
+    sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_COMMIT_SHA_DISCREPANCY, {
+      type: 'commit_discrepancy',
+      expected_provider: 'git_client',
+      discrepant_provider: 'ci_provider',
+    })
+    sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_SHA_MATCH, { matched: false })
+  })
+})
+
+describe('getTestLineStart', () => {
+  it('returns the line of the first frame matching the suite path', () => {
+    const error = {
+      stack: [
+        'Error: boom',
+        '    at assert (/repo/node_modules/chai/lib.js:100:7)',
+        '    at Context.<anonymous> (/repo/test/foo.spec.js:42:13)',
+      ].join('\n'),
+    }
+    assert.strictEqual(getTestLineStart(error, '/repo/test/foo.spec.js'), 42)
+  })
+
+  it('ignores parentheses in the function name', () => {
+    const error = { stack: 'Error\n    at foo(bar) (/repo/test/foo.spec.js:42:13)' }
+    assert.strictEqual(getTestLineStart(error, '/repo/test/foo.spec.js'), 42)
+  })
+
+  it('parses frames without a parenthesized function name', () => {
+    const error = { stack: 'Error\n    at /repo/test/bar.spec.js:7:2' }
+    assert.strictEqual(getTestLineStart(error, '/repo/test/bar.spec.js'), 7)
+  })
+
+  it('parses a frame without a column number', () => {
+    const error = { stack: 'Error\n    at /repo/test/bar.spec.js:7' }
+    assert.strictEqual(getTestLineStart(error, '/repo/test/bar.spec.js'), 7)
+  })
+
+  it('uses the source location from an eval frame', () => {
+    const error = {
+      stack: 'Error\n    at eval (eval at run (/repo/test/foo.spec.js:42:13), <anonymous>:1:3)',
+    }
+    assert.strictEqual(getTestLineStart(error, '/repo/test/foo.spec.js'), 42)
+  })
+
+  it('uses the source location from a nested eval frame', () => {
+    const error = {
+      stack: 'Error\n    at eval (eval at outer (eval at run (/repo/test/foo.spec.js:42:13)), <anonymous>:1:3)',
+    }
+    assert.strictEqual(getTestLineStart(error, '/repo/test/foo.spec.js'), 42)
+  })
+
+  it('returns null without a stack or matching frame', () => {
+    assert.strictEqual(getTestLineStart({}, '/repo/test/foo.spec.js'), null)
+    assert.strictEqual(getTestLineStart({ stack: 'Error\n    at fn (/repo/x.js:1:1)' }, '/repo/miss.js'), null)
+    assert.strictEqual(
+      getTestLineStart({ stack: 'Error\n    at /repo/test/foo.spec.js' }, '/repo/test/foo.spec.js'),
+      null
+    )
+  })
+
+  it('stays linear on an attacker-shaped newline-free frame', () => {
+    const suite = '/repo/test/evil.spec.js'
+    const error = { stack: `at ${'('.repeat(200_000)}${suite}:5:1` }
+    assert.strictEqual(getTestLineStart(error, suite), 5)
+  })
+})
+
+describe('getFileAndLineNumberFromError', () => {
+  it('returns the file, line, and index of the first non-dependency frame under the repo root', () => {
+    const error = {
+      stack: [
+        'Error: boom',
+        '    at dep (/repo/node_modules/x/index.js:9:9)',
+        '    at handler (/repo/src/server.js:128:20)',
+      ].join('\n'),
+    }
+    assert.deepStrictEqual(getFileAndLineNumberFromError(error, '/repo'), ['/repo/src/server.js', 128, 1])
+  })
+
+  it('parses frames without a parenthesized function name', () => {
+    const error = { stack: 'Error\n    at /repo/src/run.js:3:7' }
+    assert.deepStrictEqual(getFileAndLineNumberFromError(error, '/repo'), ['/repo/src/run.js', 3, 0])
+  })
+
+  it('preserves parentheses in wrapped and unwrapped file paths', () => {
+    const wrappedError = { stack: 'Error\n    at handler (/repo/src/a(b).js:12:3)' }
+    const unwrappedError = { stack: 'Error\n    at /repo/src/a(b).js:12:3' }
+
+    assert.deepStrictEqual(getFileAndLineNumberFromError(wrappedError, '/repo'), ['/repo/src/a(b).js', 12, 0])
+    assert.deepStrictEqual(getFileAndLineNumberFromError(unwrappedError, '/repo'), ['/repo/src/a(b).js', 12, 0])
+  })
+
+  it('preserves a repeated repository root in wrapped and unwrapped file paths', () => {
+    const wrappedError = { stack: 'Error\n    at handler (/app/packages/app/index.js:12:3)' }
+    const unwrappedError = { stack: 'Error\n    at /app/packages/app/index.js:12:3' }
+
+    assert.deepStrictEqual(
+      getFileAndLineNumberFromError(wrappedError, '/app'),
+      ['/app/packages/app/index.js', 12, 0]
+    )
+    assert.deepStrictEqual(
+      getFileAndLineNumberFromError(unwrappedError, '/app'),
+      ['/app/packages/app/index.js', 12, 0]
+    )
+  })
+
+  it('does not parse a repository root from the function name', () => {
+    const error = { stack: 'Error\n    at /app (/app/src/index.js:12:3)' }
+    const fileUrlError = { stack: 'Error\n    at /app (file:///app/packages/app/index.js:12:3)' }
+
+    assert.deepStrictEqual(getFileAndLineNumberFromError(error, '/app'), ['/app/src/index.js', 12, 0])
+    assert.deepStrictEqual(
+      getFileAndLineNumberFromError(fileUrlError, '/app'),
+      ['/app/packages/app/index.js', 12, 0]
+    )
+  })
+
+  it('ignores parentheses in the function name', () => {
+    const error = { stack: 'Error\n    at foo(bar) (/repo/src/run.js:12:3)' }
+    assert.deepStrictEqual(getFileAndLineNumberFromError(error, '/repo'), ['/repo/src/run.js', 12, 0])
+  })
+
+  it('uses the source location from an eval frame', () => {
+    const error = { stack: 'Error\n    at eval (eval at run (/repo/src/run.js:42:13), <anonymous>:1:3)' }
+    assert.deepStrictEqual(getFileAndLineNumberFromError(error, '/repo'), ['/repo/src/run.js', 42, 0])
+  })
+
+  it('uses the source location from a nested eval frame', () => {
+    const error = {
+      stack: 'Error\n    at eval (eval at outer (eval at run (/repo/src/run.js:42:13)), <anonymous>:1:3)',
+    }
+    assert.deepStrictEqual(getFileAndLineNumberFromError(error, '/repo'), ['/repo/src/run.js', 42, 0])
+  })
+
+  it('returns an empty array when only dependency frames match', () => {
+    const error = { stack: 'Error\n    at dep (/repo/node_modules/x.js:1:1)' }
+    assert.deepStrictEqual(getFileAndLineNumberFromError(error, '/repo'), [])
+  })
+
+  it('stays linear on an attacker-shaped newline-free frame', () => {
+    const error = { stack: `at (${'a'.repeat(200_000)} /repo/src/x.js:5:1)` }
+    assert.strictEqual(getFileAndLineNumberFromError(error, '/repo')[1], 5)
+  })
+})
+
+describe('getNonDependencyStackFramesFromError', () => {
+  it('returns non-dependency frames under the repo root', () => {
+    const error = {
+      stack: [
+        'Error: boom',
+        '    at dep (/repo/node_modules/x/index.js:9:9)',
+        '    at handler (/repo/src/server.js:128:20)',
+        '    at test (/repo/test/server.spec.js:7:5)',
+      ].join('\n'),
+    }
+
+    assert.deepStrictEqual(getNonDependencyStackFramesFromError(error, '/repo'), [
+      { file: '/repo/src/server.js', line: 128 },
+      { file: '/repo/test/server.spec.js', line: 7 },
+    ])
+  })
+
+  it('returns an empty list when the error has no stack', () => {
+    assert.deepStrictEqual(getNonDependencyStackFramesFromError({}, '/repo'), [])
   })
 })

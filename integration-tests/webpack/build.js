@@ -28,6 +28,7 @@ const compiler = webpack({
     'better-sqlite3',
     'sqlite3',
     'mysql',
+    'mariadb/callback',
     'oracledb',
     'pg-query-stream',
     'tedious',
@@ -38,6 +39,7 @@ const compiler = webpack({
     '@datadog/native-metrics',
     '@datadog/pprof',
     '@datadog/libdatadog',
+    '@datadog/libdatadog-extras',
   ],
   plugins: [
     new DatadogWebpackPlugin(),

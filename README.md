@@ -93,23 +93,24 @@ Regardless of where you open the issue, someone at Datadog will try to help.
 
 If you would like to trace your bundled application then please read this page on [bundling and dd-trace](https://docs.datadoghq.com/tracing/trace_collection/automatic_instrumentation/dd_libraries/nodejs/#bundling). It includes information on how to use our ESBuild plugin and includes caveats for other bundlers.
 
-When using the experimental OpenFeature provider, file-traced deployments can force the optional provider and
-its dependencies into the output with a side-effect import before accessing `tracer.openfeature`:
+Next.js 15.5 or newer applications that use Turbopack can wrap their existing configuration:
 
-CommonJS:
+```javascript
+const { withDatadogTurbopack } = require('dd-trace/next')
 
-```js
-require('dd-trace/openfeature')
+const nextConfig = { reactStrictMode: true }
+
+module.exports = withDatadogTurbopack(nextConfig)
 ```
 
-ES modules:
+Preload `dd-trace/init` before the application loads. The wrapper instruments CommonJS dependencies and supported
+source-rewrite targets in Node.js bundles.
 
-```js
-import 'dd-trace/openfeature.js'
-```
+The wrapper does not instrument client or edge bundles. It also excludes generic ESM export replacement, linked
+workspaces, Prisma clients outside `node_modules`, and Yarn Plug'n'Play packages.
 
-This is a fallback for build tools that do not recognize the provider's optional-require wrapper.
-
+For Node.js applications built with Vite 6 or newer, use `datadogVite` from `dd-trace/vite.js`.
+See the [Vite setup and limitations](https://datadoghq.dev/dd-trace-js/#vite).
 
 ## Security Vulnerabilities
 

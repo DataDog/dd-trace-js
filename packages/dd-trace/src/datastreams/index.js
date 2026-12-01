@@ -5,6 +5,7 @@ const {
   getHeadersSize,
   getMessageSize,
   getSizeOrZero,
+  PATHWAY_FIELD_BYTES,
 } = require('./size')
 
 // This is only needed because DSM code is spread across existing tracing
@@ -115,16 +116,41 @@ const SchemaBuilder = lazyClass(() => require('./schemas/schema_builder').Schema
   'getSchema',
 ])
 
+let http
+
+/** @type {typeof import('./http').setHttpClientCheckpoint} */
+function setHttpClientCheckpoint (tracer, span, parentContext, headers) {
+  http ??= require('./http')
+  return http.setHttpClientCheckpoint(tracer, span, parentContext, headers)
+}
+
+/** @type {typeof import('./http').isAwsSdkRequest} */
+function isAwsSdkRequest (parentSpan, invocationId) {
+  http ??= require('./http')
+  return http.isAwsSdkRequest(parentSpan, invocationId)
+}
+
+/** @type {typeof import('./http').setHttpServerCheckpoint} */
+function setHttpServerCheckpoint (tracer, span, headers) {
+  http ??= require('./http')
+  return http.setHttpServerCheckpoint(tracer, span, headers)
+}
+
 module.exports = {
   DsmPathwayCodec,
   DataStreamsCheckpointer,
   DataStreamsManager,
   DataStreamsProcessor,
   SchemaBuilder,
+  PATHWAY_FIELD_BYTES,
 
   // These are small functions so they are exposed directly and not lazy loaded.
   getAmqpMessageSize,
   getHeadersSize,
   getMessageSize,
   getSizeOrZero,
+
+  isAwsSdkRequest,
+  setHttpClientCheckpoint,
+  setHttpServerCheckpoint,
 }

@@ -14,7 +14,6 @@ const { getRootSpan } = require('./utils')
  * @param {import('../../tracer')} tracer
  * @param {import('../../../../../index').User} user
  * @param {Record<string, string>} [metadata]
- * @returns {void}
  */
 function trackUserLoginSuccessEvent (tracer, user, metadata) {
   // TODO: better user check here and in _setUser() ?
@@ -48,7 +47,6 @@ function trackUserLoginSuccessEvent (tracer, user, metadata) {
  * @param {string} userId
  * @param {boolean} exists
  * @param {Record<string, string>} [metadata]
- * @returns {void}
  */
 function trackUserLoginFailureEvent (tracer, userId, exists, metadata) {
   if (!userId || typeof userId !== 'string') {
@@ -213,19 +211,19 @@ function trackEvent (eventName, fields, sdkMethodName, rootSpan) {
 }
 
 function runWaf (eventName, user) {
-  const persistent = {
+  const requestData = {
     [`server.business_logic.${eventName}`]: null,
   }
 
   if (user?.id) {
-    persistent[addresses.USER_ID] = String(user.id)
+    requestData[addresses.USER_ID] = String(user.id)
   }
 
   if (user?.login) {
-    persistent[addresses.USER_LOGIN] = String(user.login)
+    requestData[addresses.USER_LOGIN] = String(user.login)
   }
 
-  waf.run({ persistent })
+  waf.run(requestData)
 }
 
 module.exports = {

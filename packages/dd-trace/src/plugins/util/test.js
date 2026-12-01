@@ -5,6 +5,7 @@ const fs = require('fs')
 const { URL } = require('url')
 const { stripVTControlCharacters } = require('node:util')
 const { getLageTestSessionName } = require('../../ci-visibility/lage')
+const resolveRunfilePath = require('../../ci-visibility/resolve-runfile-path')
 const log = require('../../log')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../config/helper')
 const { getSegment } = require('../../util')
@@ -20,6 +21,12 @@ const {
   TELEMETRY_GIT_COMMIT_SHA_DISCREPANCY,
   TELEMETRY_GIT_SHA_MATCH,
 } = require('../../ci-visibility/telemetry')
+const {
+  buildCacheKey,
+  isCacheEnabled,
+  withCache,
+  writeToCache,
+} = require('../../ci-visibility/requests/fs-cache')
 const { SPAN_TYPE, RESOURCE_NAME, SAMPLING_PRIORITY } = require('../../../../../ext/tags')
 const { SAMPLING_RULE_DECISION } = require('../../constants')
 const { AUTO_KEEP } = require('../../../../../ext/priority')
@@ -29,6 +36,8 @@ const {
   GIT_BRANCH,
   GIT_COMMIT_SHA,
   GIT_REPOSITORY_URL,
+  GIT_CHECKOUT_ROOT,
+  GIT_CHECKOUT_IS_CUSTOM,
   GIT_TAG,
   GIT_COMMIT_AUTHOR_DATE,
   GIT_COMMIT_AUTHOR_EMAIL,
@@ -45,6 +54,7 @@ const {
   GIT_COMMIT_HEAD_COMMITTER_NAME,
   GIT_COMMIT_HEAD_MESSAGE,
   CI_WORKSPACE_PATH,
+  CI_GIT_MERGE_COMMIT_SHA,
   CI_PIPELINE_ID,
   CI_PIPELINE_NAME,
   CI_PIPELINE_DISPLAY_NAME,
@@ -68,12 +78,29 @@ const {
   getGitMetadata,
   getGitInformationDiscrepancy,
   getGitDiff,
+  getGitDiffAsync,
   getGitRemoteName,
+  getGitRemoteNameAsync,
+  getDefaultRemoteBranchAsync,
+  getCommitParentsAsync,
+  getRevParse,
+  getRevParseAsync,
+  hasWorkingTreeChangesAsync,
+  hasShallowBoundaryInRangeAsync,
+  isShallowRepositoryAsync,
   getSourceBranch,
+  getSourceBranchAsync,
   checkAndFetchBranch,
+  checkAndFetchBranches,
+  checkAndFetchBranchesAsync,
   getLocalBranches,
+  getLocalBranchesAsync,
   getMergeBase,
+  getMergeBaseAsync,
   getCounts,
+  getCountsAsync,
+  hasLocalGitObject,
+  hasLocalGitObjectAsync,
 } = require('./git')
 
 /**
@@ -102,12 +129,16 @@ const TEST_STATUS = 'test.status'
 const TEST_FINAL_STATUS = 'test.final_status'
 const TEST_PARAMETERS = 'test.parameters'
 const TEST_SKIP_REASON = 'test.skip_reason'
+const TEST_SESSION_EMPTY_REASON = 'test.session.empty_reason'
 const TEST_IS_RUM_ACTIVE = 'test.is_rum_active'
 const TEST_CODE_OWNERS = 'test.codeowners'
 const TEST_SOURCE_FILE = 'test.source.file'
 const TEST_SOURCE_START = 'test.source.start'
 const TEST_FAILURE_SCREENSHOT_UPLOADED = 'test.failure_screenshot.uploaded'
 const TEST_FAILURE_SCREENSHOT_UPLOAD_ERROR = 'test.failure_screenshot.upload_error'
+const TEST_FAILURE_VIDEO_UPLOADED = 'test.failure_video.uploaded'
+const TEST_FAILURE_VIDEO_UPLOAD_ERROR = 'test.failure_video.upload_error'
+const TEST_FAILURE_VIDEO_SCOPE = 'test.failure_video.scope'
 const LIBRARY_VERSION = 'library_version'
 const TEST_COMMAND = 'test.command'
 const TEST_MODULE = 'test.module'
@@ -127,7 +158,7 @@ const TEST_IS_MODIFIED = 'test.is_modified'
 const TEST_HAS_DYNAMIC_NAME = '_dd.has_dynamic_name'
 const CI_APP_ORIGIN = 'ciapp-test'
 // eslint-disable-next-line no-control-regex
-const TEST_OPTIMIZATION_NAME_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g
+const TEST_OPTIMIZATION_NAME_CONTROL_RE = /[\u0000-\u0008\v\f\u000E-\u001F\u007F-\u009F]/g
 const TEST_OPTIMIZATION_NAME_WHITESPACE_RE = /\s+/g
 
 // Matches patterns that are almost certainly runtime-generated values in test names:
@@ -238,7 +269,17 @@ const MINIMUM_FRAMEWORK_VERSION_FOR_FAILED_TEST_REPLAY = {
   playwright: '>=1.38.0',
 }
 
-const NOT_SUPPORTED_GRANULARITY_IMPACTED_TESTS_FRAMEWORKS = new Set(['mocha', 'playwright', 'vitest'])
+const NOT_SUPPORTED_GRANULARITY_IMPACTED_TESTS_FRAMEWORKS = new Set([
+  'mocha',
+  'playwright',
+  'vitest',
+  'cypress',
+  'webdriverio',
+])
+const LINE_LEVEL_IMPACTED_TESTS_FRAMEWORKS = new Set(['jest', 'cucumber'])
+const POSSIBLE_DEFAULT_BRANCHES = new Set(['main', 'master'])
+const MAX_RELEASE_CANDIDATE_BRANCHES = 10
+const GIT_DIFF_PATHS_CHUNK_SIZE = 100
 
 const TEST_LEVEL_EVENT_TYPES = [
   'test',
@@ -246,8 +287,11 @@ const TEST_LEVEL_EVENT_TYPES = [
   'test_module_end',
   'test_session_end',
 ]
+const TEST_PARALLELIZATION_ENABLED = 'test.parallelization.enabled'
+const TEST_PARALLELIZATION_PLAN_TAG_PREFIX = 'test.parallelization.plan.'
 const TEST_LEVELS_METADATA = 'test_levels'
 const TEST_LEVELS_METADATA_TAGS = [
+  TEST_PARALLELIZATION_ENABLED,
   CI_JOB_ID,
   CI_JOB_NAME,
   CI_JOB_URL,
@@ -261,6 +305,9 @@ const TEST_LEVELS_METADATA_TAGS = [
   CI_PROVIDER_NAME,
   CI_STAGE_NAME,
   CI_WORKSPACE_PATH,
+  CI_GIT_MERGE_COMMIT_SHA,
+  GIT_CHECKOUT_ROOT,
+  GIT_CHECKOUT_IS_CUSTOM,
   GIT_BRANCH,
   GIT_COMMIT_AUTHOR_DATE,
   GIT_COMMIT_AUTHOR_EMAIL,
@@ -302,6 +349,8 @@ const DI_DEBUG_ERROR_LINE_SUFFIX = 'line'
 
 // Test Management tags
 const TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX = 'test.test_management.is_attempt_to_fix'
+const TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION = 'test.test_management.prevent_failure_suppression'
+const TEST_MANAGEMENT_NO_AUTO_RETRY = 'test.test_management.no_auto_retry'
 const TEST_MANAGEMENT_IS_DISABLED = 'test.test_management.is_test_disabled'
 const TEST_MANAGEMENT_IS_QUARANTINED = 'test.test_management.is_quarantined'
 const TEST_MANAGEMENT_ENABLED = 'test.test_management.enabled'
@@ -363,23 +412,28 @@ function getSessionItrSkippingEnabledTags (sessionSpan) {
  *   isKnownTestsEnabled: boolean,
  *   isTestManagementTestsEnabled: boolean,
  *   isSuitesSkippingEnabled?: boolean,
+ *   isImpactedTestsEnabled?: boolean,
  *   getKnownTests: () => Promise<object>,
  *   getTestManagementTests: () => Promise<object>,
- *   getSkippableSuites?: () => Promise<object>
+ *   getSkippableSuites?: () => Promise<object>,
+ *   getModifiedFiles?: () => Promise<object>
  * }} options - Test optimization request factories.
  * @returns {Promise<{
  *   knownTestsResponse?: object,
  *   testManagementTestsResponse?: object,
- *   skippableSuitesResponse?: object
+ *   skippableSuitesResponse?: object,
+ *   modifiedFilesResponse?: object
  * }>}
  */
 function getTestOptimizationRequestResults ({
   isKnownTestsEnabled,
   isTestManagementTestsEnabled,
   isSuitesSkippingEnabled,
+  isImpactedTestsEnabled,
   getKnownTests,
   getTestManagementTests,
   getSkippableSuites,
+  getModifiedFiles,
 }) {
   const requestPromises = []
   const responseNames = []
@@ -399,6 +453,10 @@ function getTestOptimizationRequestResults ({
 
   if (isSuitesSkippingEnabled && getSkippableSuites) {
     addTestOptimizationRequest(requestPromises, responseNames, 'skippableSuitesResponse', getSkippableSuites)
+  }
+
+  if (isImpactedTestsEnabled && getModifiedFiles) {
+    addTestOptimizationRequest(requestPromises, responseNames, 'modifiedFilesResponse', getModifiedFiles)
   }
 
   if (!requestPromises.length) {
@@ -442,7 +500,6 @@ function addTestOptimizationRequest (requestPromises, responseNames, responseNam
  *
  * @param {string} testSuite
  * @param {string|undefined} testSuiteExecutionId
- * @returns {string}
  */
 function getTestSuiteExecutionKey (testSuite, testSuiteExecutionId) {
   return testSuiteExecutionId ? `${testSuite}\0${testSuiteExecutionId}` : testSuite
@@ -468,12 +525,17 @@ module.exports = {
   TEST_FINAL_STATUS,
   TEST_PARAMETERS,
   TEST_SKIP_REASON,
+  TEST_SESSION_EMPTY_REASON,
   TEST_IS_RUM_ACTIVE,
   setRumTestCorrelation,
   setRumTestTags,
+  setExpectedEmptyTestSessionTags,
   TEST_SOURCE_FILE,
   TEST_FAILURE_SCREENSHOT_UPLOADED,
   TEST_FAILURE_SCREENSHOT_UPLOAD_ERROR,
+  TEST_FAILURE_VIDEO_UPLOADED,
+  TEST_FAILURE_VIDEO_UPLOAD_ERROR,
+  TEST_FAILURE_VIDEO_SCOPE,
   CI_APP_ORIGIN,
   LIBRARY_VERSION,
   JEST_WORKER_TRACE_PAYLOAD_CODE,
@@ -541,6 +603,7 @@ module.exports = {
   getRelativeCoverageFiles,
   getLineCoverageBitmap,
   applySkippedCoverageToCoverage,
+  getTestCoverageLinesData,
   getTestCoverageLinesPercentage,
   resetCoverage,
   mergeCoverage,
@@ -569,6 +632,7 @@ module.exports = {
   TEST_RETRY_REASON_TYPES,
   getNumFromKnownTests,
   getFileAndLineNumberFromError,
+  getNonDependencyStackFramesFromError,
   DI_ERROR_DEBUG_INFO_CAPTURED,
   DI_DEBUG_ERROR_PREFIX,
   DI_DEBUG_ERROR_SNAPSHOT_ID_SUFFIX,
@@ -578,6 +642,8 @@ module.exports = {
   DD_TEST_IS_USER_PROVIDED_SERVICE,
   TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX,
   TEST_MANAGEMENT_IS_DISABLED,
+  TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION,
+  TEST_MANAGEMENT_NO_AUTO_RETRY,
   TEST_MANAGEMENT_IS_QUARANTINED,
   TEST_MANAGEMENT_ENABLED,
   TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED,
@@ -592,7 +658,10 @@ module.exports = {
   checkShaDiscrepancies,
   getPullRequestDiff,
   getPullRequestBaseBranch,
+  getPullRequestBaseBranchAsync,
   getModifiedFilesFromDiff,
+  getModifiedFilesForCheckout,
+  isLineLevelImpactedTestsFramework,
   isModifiedTest,
   POSSIBLE_BASE_BRANCHES,
   GIT_COMMIT_SHA,
@@ -639,9 +708,12 @@ function removeInvalidMetadata (metadata) {
       log.error('Repository URL is not a valid repository URL: %s.', metadata[GIT_REPOSITORY_URL])
       return filteredTags
     }
-    if (tag === GIT_COMMIT_SHA && !validateGitCommitSha(metadata[GIT_COMMIT_SHA])) {
-      log.error('Git commit SHA must be a full-length git SHA: %s.', metadata[GIT_COMMIT_SHA])
-      return filteredTags
+    if ((tag === GIT_COMMIT_SHA || tag === CI_GIT_MERGE_COMMIT_SHA) && !validateGitCommitSha(metadata[tag])) {
+      log.error('Git commit SHA must be a full-length git SHA: %s.', metadata[tag])
+      // A malformed commit SHA is reported as provided; consumers validate it before using it for Git or requests.
+      if (tag === CI_GIT_MERGE_COMMIT_SHA || !metadata[tag]) {
+        return filteredTags
+      }
     }
     if (tag === CI_PIPELINE_URL && !validateUrl(metadata[CI_PIPELINE_URL])) {
       return filteredTags
@@ -651,7 +723,16 @@ function removeInvalidMetadata (metadata) {
   }, {})
 }
 
-function checkShaDiscrepancies (ciMetadata, userProvidedGitMetadata) {
+/**
+ * @param {Record<string, string | undefined>} ciMetadata
+ * @param {Record<string, string | undefined>} userProvidedGitMetadata
+ * @param {{ gitRepositoryUrl?: string, gitCommitSHA?: string }} [gitInfo]
+ */
+function checkShaDiscrepancies (
+  ciMetadata,
+  userProvidedGitMetadata,
+  gitInfo = getGitInformationDiscrepancy()
+) {
   const {
     [GIT_COMMIT_SHA]: ciCommitSHA,
     [GIT_REPOSITORY_URL]: ciRepositoryUrl,
@@ -660,7 +741,7 @@ function checkShaDiscrepancies (ciMetadata, userProvidedGitMetadata) {
     [GIT_COMMIT_SHA]: userProvidedCommitSHA,
     [GIT_REPOSITORY_URL]: userProvidedRepositoryUrl,
   } = userProvidedGitMetadata
-  const { gitRepositoryUrl, gitCommitSHA } = getGitInformationDiscrepancy()
+  const { gitRepositoryUrl, gitCommitSHA } = gitInfo
 
   const checkDiscrepancyAndSendMetrics = (
     valueExpected,
@@ -719,15 +800,15 @@ function checkShaDiscrepancies (ciMetadata, userProvidedGitMetadata) {
       v1: ciRepositoryUrl,
       v2: gitRepositoryUrl,
       type: 'repository_discrepancy',
-      expected: 'ci_provider',
-      discrepant: 'git_client',
+      expected: 'git_client',
+      discrepant: 'ci_provider',
     },
     {
       v1: ciCommitSHA,
       v2: gitCommitSHA,
       type: 'commit_discrepancy',
-      expected: 'ci_provider',
-      discrepant: 'git_client',
+      expected: 'git_client',
+      discrepant: 'ci_provider',
     },
   ]
 
@@ -755,7 +836,7 @@ function checkShaDiscrepancies (ciMetadata, userProvidedGitMetadata) {
  * @returns {TestEnvironmentMetadata}
  */
 function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadataExtraction = false) {
-  const ciMetadata = getCIMetadata()
+  const ciMetadata = getCIMetadata({ skipFilesystemReads: shouldSkipGitMetadataExtraction })
   const userProvidedGitMetadata = getUserProviderGitMetadata()
 
   let gitMetadata = {}
@@ -763,30 +844,39 @@ function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadat
   // We don't execute git in test framework workers since the information is in the parent process
   // and git metadata does not affect the execution of the tests
   if (!shouldSkipGitMetadataExtraction) {
-    checkShaDiscrepancies(ciMetadata, userProvidedGitMetadata)
-
-    const {
-      [GIT_COMMIT_SHA]: commitSHA,
-      [GIT_BRANCH]: branch,
-      [GIT_REPOSITORY_URL]: repositoryUrl,
-      [GIT_TAG]: tag,
-      [GIT_COMMIT_AUTHOR_NAME]: authorName,
-      [GIT_COMMIT_AUTHOR_EMAIL]: authorEmail,
-      [GIT_COMMIT_MESSAGE]: commitMessage,
-      [CI_WORKSPACE_PATH]: ciWorkspacePath,
-      [GIT_COMMIT_HEAD_SHA]: headCommitSha,
-    } = ciMetadata
     gitMetadata = getGitMetadata({
-      commitSHA,
-      branch,
-      repositoryUrl,
-      tag,
-      authorName,
-      authorEmail,
-      commitMessage,
-      ciWorkspacePath,
-      headCommitSha,
+      ciWorkspacePath: ciMetadata[CI_WORKSPACE_PATH],
+      headCommitSha: ciMetadata[GIT_COMMIT_HEAD_SHA],
+      pullRequestBaseBranchSha: userProvidedGitMetadata[GIT_PULL_REQUEST_BASE_BRANCH_SHA] ||
+        ciMetadata[GIT_PULL_REQUEST_BASE_BRANCH_SHA],
     })
+
+    checkShaDiscrepancies(ciMetadata, userProvidedGitMetadata, {
+      gitRepositoryUrl: gitMetadata[GIT_REPOSITORY_URL],
+      gitCommitSHA: gitMetadata[GIT_COMMIT_SHA],
+    })
+  }
+
+  let providerMetadata = ciMetadata
+  if (gitMetadata[GIT_COMMIT_SHA]) {
+    providerMetadata = {}
+    // Preserve workflow and PR relationships separately from the selected checkout metadata.
+    for (const key of Object.keys(ciMetadata)) {
+      const isPullRequestMetadata = key.startsWith('git.commit.head.') || key.startsWith('git.pull_request.')
+      if (!key.startsWith('git.') || isPullRequestMetadata) {
+        providerMetadata[key] = ciMetadata[key]
+      }
+    }
+    const isMatchingDetachedCheckout = ciMetadata[CI_WORKSPACE_PATH] && gitMetadata[GIT_CHECKOUT_ROOT] &&
+      gitMetadata[GIT_CHECKOUT_IS_CUSTOM] !== 'true' && !gitMetadata[GIT_BRANCH] &&
+      (gitMetadata[GIT_COMMIT_SHA] === ciMetadata[GIT_COMMIT_SHA] ||
+        gitMetadata[GIT_COMMIT_SHA] === ciMetadata[CI_GIT_MERGE_COMMIT_SHA])
+    if (isMatchingDetachedCheckout) {
+      // A detached CI checkout can use a mirror remote; CI supplies its branch, tag and canonical repository identity.
+      for (const key of [GIT_BRANCH, GIT_TAG, GIT_REPOSITORY_URL]) {
+        if (ciMetadata[key]) providerMetadata[key] = ciMetadata[key]
+      }
+    }
   }
 
   /** @type {TestEnvironmentMetadata} */
@@ -796,14 +886,63 @@ function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadat
     [TEST_FRAMEWORK]: testFramework,
     [DD_TEST_IS_USER_PROVIDED_SERVICE]: (config && config.isServiceUserProvided) ? 'true' : 'false',
     ...gitMetadata,
-    ...ciMetadata,
+    ...providerMetadata,
     ...userProvidedGitMetadata,
     ...runtimeAndOSMetadata,
+  }
+  const explicitSha = userProvidedGitMetadata[GIT_COMMIT_SHA]
+  if (explicitSha && explicitSha !== (gitMetadata[GIT_COMMIT_SHA] || ciMetadata[GIT_COMMIT_SHA])) {
+    // The checkout's author, message and tag must not describe a different user-selected commit.
+    for (const key of Object.keys(metadata)) {
+      if ((key === GIT_TAG || (key.startsWith('git.commit.') && key !== GIT_COMMIT_SHA &&
+          !key.startsWith('git.commit.head.'))) &&
+          // eslint-disable-next-line prefer-object-has-own -- Cypress 6's plugin process runs on Node 12.
+          !Object.prototype.hasOwnProperty.call(userProvidedGitMetadata, key)) {
+        delete metadata[key]
+      }
+    }
+  }
+  if (/^(true|1)$/i.test(getEnvironmentVariable('_DD_TEST_PARALLELIZATION_ENABLED'))) {
+    metadata[TEST_PARALLELIZATION_ENABLED] = 'true'
+    Object.assign(metadata, getTestParallelizationPlanMetadata())
   }
   if (config && config.service) {
     metadata['service.name'] = config.service
   }
   return removeInvalidMetadata(metadata)
+}
+
+/** @returns {Record<string, string>} */
+function getTestParallelizationPlanMetadata () {
+  try {
+    let metadataFile = getEnvironmentVariable('_DD_TEST_PARALLELIZATION_METADATA_FILE')
+    if (!metadataFile) {
+      // The manifest locator belongs to DDTest's artifact protocol, rather than tracer configuration.
+      // eslint-disable-next-line eslint-rules/eslint-process-env
+      const env = process.env
+      const manifestFile = env.TEST_OPTIMIZATION_MANIFEST_FILE || env.DD_TEST_OPTIMIZATION_MANIFEST_FILE
+      const planDirectory = manifestFile
+        ? path.dirname(resolveRunfilePath(manifestFile, env))
+        : path.join(process.cwd(), '.testoptimization')
+      metadataFile = path.join(planDirectory, 'plan-metadata.json')
+    }
+    const { tags } = JSON.parse(fs.readFileSync(metadataFile, 'utf8'))
+    if (!tags || typeof tags !== 'object' || Array.isArray(tags) ||
+        Object.values(tags).some(value => typeof value !== 'string')) {
+      return {}
+    }
+    const metadata = {}
+    for (const [tag, value] of Object.entries(tags)) {
+      if (tag.startsWith(TEST_PARALLELIZATION_PLAN_TAG_PREFIX) &&
+          tag.length > TEST_PARALLELIZATION_PLAN_TAG_PREFIX.length && value) {
+        metadata[tag] = value
+      }
+    }
+    return metadata
+  } catch (err) {
+    log.debug('Failed to read DDTest plan metadata: %s', err.message)
+    return {}
+  }
 }
 
 function getTestParametersString (parametersByTestName, testName) {
@@ -836,6 +975,11 @@ function getTestLevelsMetadataTags (testEnvironmentMetadata) {
       testLevelsMetadataTags[key] = value
     }
   }
+  for (const [key, value] of Object.entries(testEnvironmentMetadata)) {
+    if (key.startsWith(TEST_PARALLELIZATION_PLAN_TAG_PREFIX) && value !== undefined) {
+      testLevelsMetadataTags[key] = value
+    }
+  }
   return testLevelsMetadataTags
 }
 
@@ -851,7 +995,7 @@ function getTestTypeFromFramework (testFramework) {
  */
 function finishAllTraceSpans (span) {
   for (const traceSpan of span.context()._trace.started) {
-    if (traceSpan !== span) {
+    if (traceSpan !== span && traceSpan._duration === undefined) {
       traceSpan.finish()
     }
   }
@@ -861,7 +1005,6 @@ function finishAllTraceSpans (span) {
  * @param {import('../../opentracing/span')} testSpan
  * @param {boolean|undefined} isRumActive
  * @param {string} [browserVersion]
- * @returns {void}
  */
 function setRumTestTags (testSpan, isRumActive, browserVersion) {
   if (isRumActive) {
@@ -869,6 +1012,29 @@ function setRumTestTags (testSpan, isRumActive, browserVersion) {
   }
   if (browserVersion) {
     testSpan.setTag(TEST_BROWSER_VERSION, browserVersion)
+  }
+}
+
+/**
+ * Marks a successful test session that did not execute any tests.
+ *
+ * @param {import('../../opentracing/span')} testSessionSpan
+ * @param {import('../../opentracing/span')|undefined} testModuleSpan
+ * @param {'zero_tests'|'all_tests_skipped'|'zero_test_shard'|'test_discovery'} emptyReason
+ */
+function setExpectedEmptyTestSessionTags (testSessionSpan, testModuleSpan, emptyReason) {
+  const skipReason = emptyReason === 'test_discovery'
+    ? 'Test discovery only (--list)'
+    : emptyReason === 'zero_test_shard'
+      ? 'No tests were assigned to this shard'
+      : emptyReason === 'all_tests_skipped' ? 'All tests were skipped' : 'No tests were detected'
+
+  for (const span of [testSessionSpan, testModuleSpan]) {
+    if (!span) continue
+
+    span.setTag(TEST_STATUS, 'skip')
+    span.setTag(TEST_SKIP_REASON, skipReason)
+    span.setTag(TEST_SESSION_EMPTY_REASON, emptyReason)
   }
 }
 
@@ -935,7 +1101,6 @@ function getTestCommonTags (name, suite, version, testFramework) {
  *
  * @param {string | undefined} testSuiteAbsolutePath
  * @param {string} sourceRoot
- * @returns {string}
  */
 function getTestSuitePath (testSuiteAbsolutePath, sourceRoot) {
   if (!testSuiteAbsolutePath) {
@@ -1062,7 +1227,6 @@ const codeOwnersPerEntries = new WeakMap()
 
 /**
  * @param {string} character
- * @returns {string}
  */
 function escapeRegexCharacter (character) {
   return character.replaceAll(/[|\\{}()[\]^$+*?.]/g, String.raw`\$&`)
@@ -1070,7 +1234,6 @@ function escapeRegexCharacter (character) {
 
 /**
  * @param {string} pattern
- * @returns {boolean}
  */
 function hasUnescapedWildcard (pattern) {
   for (let i = 0; i < pattern.length; i++) {
@@ -1086,7 +1249,6 @@ function hasUnescapedWildcard (pattern) {
 
 /**
  * @param {string} pattern
- * @returns {string}
  */
 function codeOwnersPatternToRegexSource (pattern) {
   let source = ''
@@ -1128,7 +1290,10 @@ function getCodeOwnersPatternRegex (pattern) {
   }
 
   const directoryOnly = pattern.endsWith('/')
-  const normalizedPattern = pattern.replace(/^\/+/, '').replace(/\/+$/, '')
+  let normalizedPattern = pattern.replace(/^\/+/, '')
+  let normalizedPatternEnd = normalizedPattern.length
+  while (normalizedPatternEnd > 0 && normalizedPattern[normalizedPatternEnd - 1] === '/') normalizedPatternEnd--
+  normalizedPattern = normalizedPattern.slice(0, normalizedPatternEnd)
   const anchored = pattern.startsWith('/') || normalizedPattern.includes('/')
 
   if (!normalizedPattern) {
@@ -1162,7 +1327,6 @@ function setCodeOwnersPatternRegex (entry) {
  *
  * @param {RegExp|null} regex
  * @param {string} filename
- * @returns {boolean}
  */
 function isCodeOwnersPatternMatch (regex, filename) {
   if (!regex || !filename) {
@@ -1359,6 +1523,34 @@ function getLineCoverageBitmap (lineCoverage, onlyCoveredLines = false) {
   return bitmap
 }
 
+function getLineCoverageBitmaps (lineCoverage) {
+  let maxLine = 0
+  const entries = Object.entries(lineCoverage)
+
+  for (const [line] of entries) {
+    const lineNumber = Number(line)
+    if (Number.isSafeInteger(lineNumber) && lineNumber > maxLine) {
+      maxLine = lineNumber
+    }
+  }
+  if (maxLine === 0) return {}
+
+  const length = Math.ceil((maxLine + 1) / 8)
+  const coveredBitmap = Buffer.alloc(length)
+  const executableBitmap = Buffer.alloc(length)
+  for (const [line, hits] of entries) {
+    const lineNumber = Number(line)
+    if (!Number.isSafeInteger(lineNumber) || lineNumber <= 0) continue
+
+    const byteIndex = lineNumber >> 3
+    const bit = 1 << (lineNumber % 8)
+    executableBitmap[byteIndex] |= bit
+    if (hits) coveredBitmap[byteIndex] |= bit
+  }
+
+  return { coveredBitmap, executableBitmap }
+}
+
 function mergeCoverageBitmaps (targetBitmap, bitmap) {
   if (!targetBitmap) {
     return Buffer.from(bitmap)
@@ -1419,16 +1611,6 @@ function getCoverageFileBitmap (bitmap) {
   }
 }
 
-function addCoverageFilesToMap (files, targetMap, rootDir) {
-  for (const file of files) {
-    const bitmap = getCoverageFileBitmap(file.bitmap)
-    if (!bitmap) continue
-
-    const filename = rootDir ? getTestSuitePath(file.filename, rootDir) : file.filename
-    targetMap.set(filename, mergeCoverageBitmaps(targetMap.get(filename), bitmap))
-  }
-}
-
 function addSkippedCoverageToMap (skippedCoverage, targetMap) {
   if (!skippedCoverage) return
 
@@ -1439,27 +1621,57 @@ function addSkippedCoverageToMap (skippedCoverage, targetMap) {
   }
 }
 
-function hasSkippedCoverage (skippedCoverage) {
-  return skippedCoverage && typeof skippedCoverage === 'object' && Object.keys(skippedCoverage).length > 0
-}
+/**
+ * Calculates line coverage and optionally returns executable-line coverage files in the same traversal.
+ * @param {object} coverage
+ * @param {object} [skippedCoverage]
+ * @param {string} [rootDir]
+ * @param {boolean} [includeExecutableFiles]
+ * @returns {{ percentage: number, executableFiles?: Array<{ filename: string, bitmap: Buffer }> }}
+ */
+function getTestCoverageLinesData (coverage, skippedCoverage, rootDir, includeExecutableFiles = false) {
+  const coverageMap = getCoverageMap(coverage)
+  const skippedCoverageByFilename = getSkippedCoverageByFilename(skippedCoverage)
+  const coverageByFilename = new Map()
+  const executableFiles = includeExecutableFiles ? [] : undefined
 
-function getTestCoverageLinesPercentage (coverage, skippedCoverage, rootDir) {
-  const executableLinesByFile = new Map()
-  const coveredLinesByFile = new Map()
+  for (const filename of coverageMap.files()) {
+    const fileCoverage = coverageMap.fileCoverageFor(filename)
+    const { coveredBitmap, executableBitmap } = getLineCoverageBitmaps(fileCoverage.getLineCoverage())
+    if (!executableBitmap) continue
 
-  addCoverageFilesToMap(getExecutableFilesFromCoverage(coverage), executableLinesByFile, rootDir)
-  addCoverageFilesToMap(getCoveredFilesFromCoverage(coverage), coveredLinesByFile, rootDir)
-  addSkippedCoverageToMap(skippedCoverage, coveredLinesByFile)
+    const relativeFilename = rootDir ? getTestSuitePath(filename, rootDir) : filename
+    const existingCoverage = coverageByFilename.get(relativeFilename)
+    if (existingCoverage) {
+      existingCoverage.coveredBitmap = mergeCoverageBitmaps(existingCoverage.coveredBitmap, coveredBitmap)
+      existingCoverage.executableBitmap = mergeCoverageBitmaps(existingCoverage.executableBitmap, executableBitmap)
+    } else {
+      coverageByFilename.set(relativeFilename, { coveredBitmap, executableBitmap })
+    }
+  }
 
   let totalExecutableLines = 0
   let totalCoveredLines = 0
-
-  for (const [filename, executableLines] of executableLinesByFile) {
-    totalExecutableLines += countBitmapBits(executableLines)
-    totalCoveredLines += countCoveredExecutableBits(coveredLinesByFile.get(filename), executableLines)
+  for (const [filename, { coveredBitmap, executableBitmap }] of coverageByFilename) {
+    const skippedBitmap = skippedCoverageByFilename.get(filename)
+    const combinedCoveredBitmap = skippedBitmap
+      ? mergeCoverageBitmaps(coveredBitmap, skippedBitmap)
+      : coveredBitmap
+    totalExecutableLines += countBitmapBits(executableBitmap)
+    totalCoveredLines += countCoveredExecutableBits(combinedCoveredBitmap, executableBitmap)
+    if (executableFiles) {
+      executableFiles.push({ filename, bitmap: executableBitmap })
+    }
   }
 
-  return totalExecutableLines === 0 ? 0 : Math.floor((totalCoveredLines / totalExecutableLines) * 10_000) / 100
+  const percentage = totalExecutableLines === 0
+    ? 0
+    : Math.floor((totalCoveredLines / totalExecutableLines) * 10_000) / 100
+  return { percentage, executableFiles }
+}
+
+function getTestCoverageLinesPercentage (coverage, skippedCoverage, rootDir) {
+  return getTestCoverageLinesData(coverage, skippedCoverage, rootDir).percentage
 }
 
 function isLineCoveredByBitmap (bitmap, line) {
@@ -1479,8 +1691,7 @@ function applySkippedCoverageToFileCoverage (fileCoverage, skippedBitmap) {
   let updated = false
   for (const [statementId, statementLocation] of Object.entries(fileCoverage.data.statementMap)) {
     const startLine = statementLocation?.start?.line
-    if (!isLineCoveredByBitmap(skippedBitmap, startLine)) continue
-    if (fileCoverage.data.s[statementId] > 0) continue
+    if (!isLineCoveredByBitmap(skippedBitmap, startLine) || fileCoverage.data.s[statementId] > 0) continue
 
     fileCoverage.data.s[statementId] = 1
     updated = true
@@ -1493,13 +1704,12 @@ function applySkippedCoverageToFileCoverage (fileCoverage, skippedBitmap) {
  * @param {object} coverage
  * @param {object} skippedCoverage
  * @param {string} [rootDir]
- * @returns {boolean}
  */
 function applySkippedCoverageToCoverage (coverage, skippedCoverage, rootDir) {
-  if (!hasSkippedCoverage(skippedCoverage)) return false
+  const skippedCoverageByFilename = getSkippedCoverageByFilename(skippedCoverage)
+  if (skippedCoverageByFilename.size === 0) return false
 
   const coverageMap = getCoverageMap(coverage)
-  const skippedCoverageByFilename = getSkippedCoverageByFilename(skippedCoverage)
   let matched = false
 
   for (const filename of coverageMap.files()) {
@@ -1556,19 +1766,76 @@ function fromCoverageMapToCoverage (coverageMap) {
   }, {})
 }
 
+/**
+ * @param {number} code
+ */
+function isAsciiDigit (code) {
+  return code >= 0x30 && code <= 0x39
+}
+
+/**
+ * Parse a V8 stack frame into its file path and 1-based line number.
+ *
+ * Stack text includes caller-controlled function names and can be overwritten. Scan numeric suffixes
+ * right-to-left and discard V8's trailing anonymous location for eval frames.
+ * @param {string} frame
+ * @param {string} expectedPath A known path contained in the frame.
+ * @returns {{ file: string, line: number } | null}
+ */
+function parseStackFrameLocation (frame, expectedPath) {
+  let pathStart = frame.lastIndexOf(expectedPath)
+  while (frame.charCodeAt(pathStart - 1) !== 0x28 /* ( */ &&
+        !frame.startsWith('at ', pathStart - 3) &&
+        !frame.startsWith('file://', pathStart - 7)) {
+    const previousPathStart = frame.lastIndexOf(expectedPath, pathStart - 1)
+    if (previousPathStart === -1) break
+    pathStart = previousPathStart
+  }
+  const scope = frame.slice(pathStart)
+  let end = scope.length
+  if (scope.charCodeAt(end - 1) === 0x29 /* ) */) end--
+
+  while (true) {
+    let lastNumberStart = end
+    while (lastNumberStart > 0 && isAsciiDigit(scope.charCodeAt(lastNumberStart - 1))) {
+      lastNumberStart--
+    }
+    if (lastNumberStart === end || scope.charCodeAt(lastNumberStart - 1) !== 0x3A /* : */) {
+      return null
+    }
+    const colonBeforeLast = lastNumberStart - 1
+    let lineStart = colonBeforeLast
+    while (lineStart > 0 && isAsciiDigit(scope.charCodeAt(lineStart - 1))) {
+      lineStart--
+    }
+    if (lineStart < colonBeforeLast && scope.charCodeAt(lineStart - 1) === 0x3A /* : */) {
+      const fileEnd = lineStart - 1
+      const anonymousStart = fileEnd - 11
+      if (scope.charCodeAt(fileEnd - 1) === 0x3E /* > */ && anonymousStart >= 3 &&
+          scope.startsWith('<anonymous>', anonymousStart) &&
+          scope.charCodeAt(anonymousStart - 1) === 0x20 /* space */ &&
+          scope.charCodeAt(anonymousStart - 2) === 0x2C /* , */ &&
+          scope.charCodeAt(anonymousStart - 3) === 0x29 /* ) */) {
+        end = anonymousStart - 3
+        while (scope.charCodeAt(end - 1) === 0x29 /* ) */) end--
+        continue
+      }
+      return { file: scope.slice(0, fileEnd), line: Number(scope.slice(lineStart, colonBeforeLast)) }
+    }
+    return { file: scope.slice(0, colonBeforeLast), line: Number(scope.slice(lastNumberStart, end)) }
+  }
+}
+
 // Get the start line of a test by inspecting a given error's stack trace
 function getTestLineStart (err, testSuitePath) {
   if (!err.stack) {
     return null
   }
-  // From https://github.com/felixge/node-stack-trace/blob/ba06dcdb50d465cd440d84a563836e293b360427/index.js#L40
   const testFileLine = err.stack.split('\n').find(line => line.includes(testSuitePath))
-  try {
-    const testFileLineMatch = testFileLine.match(/at (?:(.+?)\s+\()?(?:(.+?):(\d+)(?::(\d+))?|([^)]+))\)?/)
-    return Number.parseInt(testFileLineMatch[3], 10) || null
-  } catch {
+  if (!testFileLine) {
     return null
   }
+  return parseStackFrameLocation(testFileLine, testSuitePath)?.line || null
 }
 
 // Get the end line of a test by inspecting a given function's source code
@@ -1591,7 +1858,7 @@ function parseAnnotations (annotations) {
     }
     const { type, description } = annotation
     if (type.startsWith('DD_TAGS')) {
-      const regex = /\[(.*?)\]/
+      const regex = /^DD_TAGS\[([^\]]*)\]/
       const match = regex.exec(type)
       let tagValue = ''
       if (match) {
@@ -1695,17 +1962,34 @@ function getFileAndLineNumberFromError (error, repositoryRoot) {
   }
 
   const topFrame = frames[topRelevantFrameIndex]
-  // Regular expression to match the file path, line number, and column number
-  const regex = /\s*at\s+(?:.*\()?(.+):(\d+):(\d+)\)?/
-  const match = topFrame.match(regex)
-
-  if (match) {
-    const filePath = match[1]
-    const lineNumber = Number(match[2])
-
-    return [filePath, lineNumber, topRelevantFrameIndex]
+  const location = parseStackFrameLocation(topFrame, repositoryRoot)
+  if (location) {
+    return [location.file, location.line, topRelevantFrameIndex]
   }
   return []
+}
+
+function getNonDependencyStackFramesFromError (error, repositoryRoot) {
+  if (!error?.stack) {
+    return []
+  }
+
+  const stackLines = error.stack.split('\n')
+  const frames = stackLines.filter(line => line.includes('at ') && line.includes(repositoryRoot))
+  const locations = []
+
+  for (const frame of frames) {
+    if (DEPENDENCY_FOLDERS.some(pattern => frame.includes(pattern))) {
+      continue
+    }
+
+    const location = parseStackFrameLocation(frame, repositoryRoot)
+    if (location) {
+      locations.push(location)
+    }
+  }
+
+  return locations
 }
 
 function getFormattedError (error, repositoryRoot) {
@@ -1790,88 +2074,699 @@ function getLibraryCapabilitiesTags (testFramework, frameworkVersion, options = 
   }
 }
 
-function getPullRequestBaseBranch (pullRequestBaseBranch) {
-  const remoteName = getGitRemoteName()
+/**
+ * @param {string | undefined} testFramework
+ */
+function isLineLevelImpactedTestsFramework (testFramework) {
+  return LINE_LEVEL_IMPACTED_TESTS_FRAMEWORKS.has(testFramework)
+}
 
-  const sourceBranch = getSourceBranch()
-  // TODO: We will get the default branch name from the backend in the future.
-  const POSSIBLE_DEFAULT_BRANCHES = ['main', 'master']
+/**
+ * @param {string} branch
+ * @param {string} remoteName
+ */
+function stripRemotePrefix (branch, remoteName) {
+  const prefix = `${remoteName}/`
+  return branch.startsWith(prefix) ? branch.slice(prefix.length) : branch
+}
+
+/**
+ * @param {string | undefined} branch
+ * @param {string} remoteName
+ */
+function normalizeShortBranchName (branch, remoteName) {
+  if (!branch) return ''
+  let normalized = branch.trim()
+  if (normalized.startsWith('refs/heads/')) {
+    normalized = normalized.slice('refs/heads/'.length)
+  } else if (normalized.startsWith(`refs/remotes/${remoteName}/`)) {
+    normalized = normalized.slice(`refs/remotes/${remoteName}/`.length)
+  } else if (normalized.startsWith(`${remoteName}/`)) {
+    normalized = normalized.slice(remoteName.length + 1)
+  }
+  return normalized === 'HEAD' ? '' : normalized
+}
+
+/**
+ * @param {string} branch
+ * @param {string} remoteName
+ * @param {string | undefined} defaultRemoteBranch
+ */
+function isDefaultCandidateBranch (branch, remoteName, defaultRemoteBranch) {
+  const shortName = stripRemotePrefix(branch, remoteName)
+  if (defaultRemoteBranch && shortName === defaultRemoteBranch) {
+    return true
+  }
+  return POSSIBLE_DEFAULT_BRANCHES.has(shortName)
+}
+
+/**
+ * @param {string[]} localBranches
+ * @param {string} remoteName
+ * @param {string | undefined} defaultRemoteBranch
+ * @param {Set<string> | string | undefined} excludedShortBranches
+ * @returns {string[]}
+ */
+function selectCandidateBranches (localBranches, remoteName, defaultRemoteBranch, excludedShortBranches) {
+  const defaultCandidates = []
+  const mainlineCandidates = []
+  const releaseCandidates = []
+  const seen = new Set()
+
+  for (const branch of localBranches) {
+    if (seen.has(branch)) continue
+    seen.add(branch)
+    const shortBranchName = stripRemotePrefix(branch, remoteName)
+    const isExcluded = excludedShortBranches instanceof Set
+      ? excludedShortBranches.has(shortBranchName)
+      : Boolean(excludedShortBranches && shortBranchName === excludedShortBranches)
+    if (isExcluded) {
+      continue
+    }
+    const isDefault = isDefaultCandidateBranch(branch, remoteName, defaultRemoteBranch)
+    if (!isDefault && !BASE_LIKE_BRANCH_FILTER.test(shortBranchName)) {
+      continue
+    }
+    if (isDefault) {
+      defaultCandidates.push(branch)
+    } else if (POSSIBLE_BASE_BRANCHES.includes(shortBranchName)) {
+      mainlineCandidates.push(branch)
+    } else if (releaseCandidates.length < MAX_RELEASE_CANDIDATE_BRANCHES) {
+      releaseCandidates.push(branch)
+    }
+  }
+
+  return [...defaultCandidates, ...mainlineCandidates, ...releaseCandidates]
+}
+
+function selectBestBaseSha (evaluations, remoteName, defaultRemoteBranch) {
+  let bestBranch = null
+  let bestScore = Infinity
+  let bestBaseSha = null
+  for (const { branch, baseSha, ahead } of evaluations) {
+    if (!baseSha || ahead === null || Number.isNaN(ahead)) continue
+    if (
+      ahead < bestScore ||
+      (ahead === bestScore && isDefaultCandidateBranch(branch, remoteName, defaultRemoteBranch) &&
+        (!bestBranch || !isDefaultCandidateBranch(bestBranch, remoteName, defaultRemoteBranch)))
+    ) {
+      bestScore = ahead
+      bestBranch = branch
+      bestBaseSha = baseSha
+    }
+  }
+  return bestBaseSha
+}
+
+function getPullRequestBaseBranch (pullRequestBaseBranch, gitRoot, options) {
+  const remoteName = getGitRemoteName(gitRoot)
+  const sourceBranch = getSourceBranch(gitRoot)
 
   const candidateBranches = []
   if (pullRequestBaseBranch) {
-    checkAndFetchBranch(pullRequestBaseBranch, remoteName)
-    candidateBranches.push(pullRequestBaseBranch)
+    if (hasLocalGitObject(pullRequestBaseBranch, gitRoot)) {
+      candidateBranches.push(pullRequestBaseBranch)
+    } else {
+      checkAndFetchBranch(pullRequestBaseBranch, remoteName, gitRoot)
+      candidateBranches.push(hasLocalGitObject(pullRequestBaseBranch, gitRoot)
+        ? pullRequestBaseBranch
+        : `${remoteName}/${pullRequestBaseBranch}`)
+    }
   } else {
-    for (const branch of POSSIBLE_BASE_BRANCHES) {
-      checkAndFetchBranch(branch, remoteName)
+    let localBranches = getLocalBranches(remoteName, gitRoot)
+    const existingRemoteBranches = new Set(localBranches.map(branch => stripRemotePrefix(branch, remoteName)))
+    const hasMissingBaseBranch = POSSIBLE_BASE_BRANCHES.some(branch => !existingRemoteBranches.has(branch))
+    if (hasMissingBaseBranch) {
+      if (checkAndFetchBranches) {
+        checkAndFetchBranches(POSSIBLE_BASE_BRANCHES, remoteName, gitRoot, { existingRemoteBranches })
+      } else {
+        for (const branch of POSSIBLE_BASE_BRANCHES) {
+          if (!existingRemoteBranches.has(branch)) {
+            checkAndFetchBranch(branch, remoteName, gitRoot)
+          }
+        }
+      }
+      localBranches = getLocalBranches(remoteName, gitRoot)
     }
 
-    const localBranches = getLocalBranches(remoteName)
-    for (const branch of localBranches) {
-      const shortBranchName = branch.replace(new RegExp(`^${remoteName}/`), '')
-      if (branch !== sourceBranch && BASE_LIKE_BRANCH_FILTER.test(shortBranchName)) {
-        candidateBranches.push(branch)
+    const effectiveSourceBranch = normalizeShortBranchName(sourceBranch, remoteName) ||
+      normalizeShortBranchName(options?.currentBranch, remoteName)
+    const allCandidates = selectCandidateBranches(localBranches, remoteName)
+    const excludedShortBranches = new Set()
+    if (effectiveSourceBranch) {
+      const matchingRemoteRef = allCandidates.find(
+        branch => stripRemotePrefix(branch, remoteName) === effectiveSourceBranch &&
+          !isDefaultCandidateBranch(branch, remoteName)
+      )
+      if (matchingRemoteRef) {
+        if (typeof getRevParse === 'function') {
+          const headSha = getRevParse('HEAD', gitRoot)
+          const remoteSha = getRevParse(matchingRemoteRef, gitRoot)
+          if (headSha && remoteSha && headSha === remoteSha) {
+            excludedShortBranches.add(effectiveSourceBranch)
+          }
+        } else {
+          excludedShortBranches.add(effectiveSourceBranch)
+        }
+      }
+    } else if (typeof getRevParse === 'function') {
+      const nonDefaultCandidates = allCandidates.filter(branch => !isDefaultCandidateBranch(branch, remoteName))
+      const headSha = nonDefaultCandidates.length ? getRevParse('HEAD', gitRoot) : ''
+      if (headSha) {
+        for (const candidate of nonDefaultCandidates) {
+          const candidateSha = getRevParse(candidate, gitRoot)
+          if (candidateSha && candidateSha === headSha) {
+            excludedShortBranches.add(stripRemotePrefix(candidate, remoteName))
+          }
+        }
+      }
+    }
+
+    const filteredCandidates = excludedShortBranches.size
+      ? selectCandidateBranches(localBranches, remoteName, undefined, excludedShortBranches)
+      : allCandidates
+    candidateBranches.push(...(filteredCandidates.length ? filteredCandidates : allCandidates))
+  }
+
+  if (candidateBranches.length === 1) {
+    return getMergeBase(candidateBranches[0], sourceBranch, gitRoot) || null
+  }
+
+  const evaluations = []
+  for (const candidate of candidateBranches) {
+    const baseSha = getMergeBase(candidate, sourceBranch, gitRoot)
+    if (!baseSha) {
+      continue
+    }
+    const counts = getCounts(sourceBranch, candidate, gitRoot)
+    if (!counts) {
+      continue
+    }
+    if (counts.ahead === 0 && isDefaultCandidateBranch(candidate, remoteName)) {
+      return baseSha
+    }
+    evaluations.push({ branch: candidate, baseSha, ahead: counts.ahead })
+  }
+
+  return selectBestBaseSha(evaluations, remoteName)
+}
+
+/**
+ * @param {string | undefined} pullRequestBaseBranch
+ * @param {string | undefined} gitRoot
+ * @param {{
+ *   remoteName?: string,
+ *   sourceBranch?: string,
+ *   currentBranch?: string,
+ *   defaultRemoteBranch?: string,
+ *   localOnly?: boolean,
+ *   verifyShallowAncestry?: boolean,
+ * }} [options]
+ * @returns {Promise<string | null>}
+ */
+async function getPullRequestBaseBranchAsync (pullRequestBaseBranch, gitRoot, options) {
+  const [remoteName, sourceBranch] = await Promise.all([
+    options?.remoteName ? Promise.resolve(options.remoteName) : getGitRemoteNameAsync(gitRoot),
+    options?.sourceBranch ? Promise.resolve(options.sourceBranch) : getSourceBranchAsync(gitRoot),
+  ])
+  const defaultRemoteBranch = options?.defaultRemoteBranch
+  const localOnly = Boolean(options?.localOnly)
+  const verifyShallowAncestry = Boolean(options?.verifyShallowAncestry)
+
+  // Check shallow boundaries before computing ancestry: unshallowing only adds parents
+  // (never removes them), so checking first avoids a TOCTOU race where concurrent recovery
+  // clears a boundary after getMergeBaseAsync already computed an older shallow merge base.
+  const resolveCandidateBase = async candidate => {
+    if (verifyShallowAncestry && await hasShallowBoundaryInRangeAsync(candidate, sourceBranch, gitRoot)) {
+      return null
+    }
+    return (await getMergeBaseAsync(candidate, sourceBranch, gitRoot)) || null
+  }
+
+  if (pullRequestBaseBranch) {
+    let candidate
+    if (await hasLocalGitObjectAsync(pullRequestBaseBranch, gitRoot)) {
+      candidate = pullRequestBaseBranch
+    } else if (localOnly) {
+      const remoteRef = `${remoteName}/${pullRequestBaseBranch}`
+      if (await hasLocalGitObjectAsync(remoteRef, gitRoot)) {
+        candidate = remoteRef
+      } else {
+        return null
+      }
+    } else {
+      await checkAndFetchBranchesAsync([pullRequestBaseBranch], remoteName, gitRoot)
+      candidate = (await hasLocalGitObjectAsync(pullRequestBaseBranch, gitRoot))
+        ? pullRequestBaseBranch
+        : `${remoteName}/${pullRequestBaseBranch}`
+    }
+    return await resolveCandidateBase(candidate)
+  }
+
+  let localBranches = await getLocalBranchesAsync(remoteName, gitRoot)
+  const existingRemoteBranches = new Set(localBranches.map(branch => stripRemotePrefix(branch, remoteName)))
+  const branchesToProbe = defaultRemoteBranch
+    ? [defaultRemoteBranch, ...POSSIBLE_BASE_BRANCHES]
+    : POSSIBLE_BASE_BRANCHES
+  const hasMissingBaseBranch = branchesToProbe.some(branch => !existingRemoteBranches.has(branch))
+  if (hasMissingBaseBranch && !localOnly) {
+    await checkAndFetchBranchesAsync(branchesToProbe, remoteName, gitRoot, { existingRemoteBranches })
+    localBranches = await getLocalBranchesAsync(remoteName, gitRoot)
+  }
+
+  // Exclude the remote tracking ref for the current non-default branch when it points to HEAD
+  // (e.g. CI push on release/1.0, attached or detached), while keeping default branches and
+  // preserving diffing against origin/<branch> when there are unpushed local commits.
+  const effectiveSourceBranch = normalizeShortBranchName(sourceBranch, remoteName) ||
+    normalizeShortBranchName(options?.currentBranch, remoteName)
+  const allCandidates = selectCandidateBranches(localBranches, remoteName, defaultRemoteBranch)
+  const excludedShortBranches = new Set()
+  if (effectiveSourceBranch) {
+    const matchingRemoteRef = allCandidates.find(
+      branch => stripRemotePrefix(branch, remoteName) === effectiveSourceBranch &&
+        !isDefaultCandidateBranch(branch, remoteName, defaultRemoteBranch)
+    )
+    if (matchingRemoteRef) {
+      const [headSha, remoteSha] = await Promise.all([
+        getRevParseAsync('HEAD', gitRoot),
+        getRevParseAsync(matchingRemoteRef, gitRoot),
+      ])
+      if (headSha && remoteSha && headSha === remoteSha) {
+        excludedShortBranches.add(effectiveSourceBranch)
+      }
+    }
+  } else {
+    const nonDefaultCandidates = allCandidates.filter(
+      branch => !isDefaultCandidateBranch(branch, remoteName, defaultRemoteBranch)
+    )
+    if (nonDefaultCandidates.length) {
+      const headSha = await getRevParseAsync('HEAD', gitRoot)
+      if (headSha) {
+        const candidateShas = await Promise.all(
+          nonDefaultCandidates.map(candidate => getRevParseAsync(candidate, gitRoot))
+        )
+        for (let i = 0; i < nonDefaultCandidates.length; i++) {
+          if (candidateShas[i] && candidateShas[i] === headSha) {
+            excludedShortBranches.add(stripRemotePrefix(nonDefaultCandidates[i], remoteName))
+          }
+        }
       }
     }
   }
 
-  if (candidateBranches.length === 1) {
-    return getMergeBase(candidateBranches[0], sourceBranch)
-  }
-
-  const metrics = {}
-  for (const candidate of candidateBranches) {
-    // Find common ancestor
-    const baseSha = getMergeBase(candidate, sourceBranch)
-    if (!baseSha) {
-      continue
-    }
-    // Count commits ahead/behind
-    const counts = getCounts(candidate, sourceBranch)
-    if (!counts) {
-      continue
-    }
-    const behind = counts.behind
-    const ahead = counts.ahead
-    metrics[candidate] = {
-      behind,
-      ahead,
-      baseSha,
-    }
-  }
-
-  function isDefaultBranch (branch) {
-    return POSSIBLE_DEFAULT_BRANCHES.some(defaultBranch =>
-      branch === defaultBranch || branch === `${remoteName}/${defaultBranch}`
-    )
-  }
-
-  if (Object.keys(metrics).length === 0) {
+  const filteredCandidates = excludedShortBranches.size
+    ? selectCandidateBranches(localBranches, remoteName, defaultRemoteBranch, excludedShortBranches)
+    : allCandidates
+  const candidateBranches = filteredCandidates.length ? filteredCandidates : allCandidates
+  if (!candidateBranches.length) {
     return null
   }
-  // Find branch with smallest "ahead" value, preferring default branch on tie
-  let bestBranch = null
-  let bestScore = Infinity
-  for (const branch of Object.keys(metrics)) {
-    const score = metrics[branch].ahead
-    if (score < bestScore || score === bestScore && isDefaultBranch(branch)) {
-      bestScore = score
-      bestBranch = branch
+  if (candidateBranches.length === 1 && !(localOnly && hasMissingBaseBranch)) {
+    return await resolveCandidateBase(candidateBranches[0])
+  }
+
+  const evaluateCandidate = async candidate => {
+    if (verifyShallowAncestry && await hasShallowBoundaryInRangeAsync(candidate, sourceBranch, gitRoot)) {
+      return { branch: candidate, baseSha: '', ahead: null, hasShallowBoundary: true }
+    }
+    const baseSha = await getMergeBaseAsync(candidate, sourceBranch, gitRoot)
+    if (!baseSha) {
+      return { branch: candidate, baseSha: '', ahead: null, hasShallowBoundary: false }
+    }
+    const counts = await getCountsAsync(sourceBranch, candidate, gitRoot)
+    return { branch: candidate, baseSha, ahead: counts ? counts.ahead : null, hasShallowBoundary: false }
+  }
+
+  const defaultCandidates = []
+  const otherCandidates = []
+  for (const candidate of candidateBranches) {
+    if (isDefaultCandidateBranch(candidate, remoteName, defaultRemoteBranch)) {
+      defaultCandidates.push(candidate)
+    } else {
+      otherCandidates.push(candidate)
     }
   }
-  return bestBranch ? metrics[bestBranch].baseSha : null
+
+  const defaultEvaluations = await Promise.all(defaultCandidates.map(evaluateCandidate))
+  const zeroAheadDefault = defaultEvaluations.find(
+    evaluation => evaluation.baseSha && evaluation.ahead === 0
+  )
+  if (zeroAheadDefault) {
+    return zeroAheadDefault.baseSha
+  }
+
+  // When running local-only with unfetched remote base branches, defer non-zero-ahead selection
+  // until shallow recovery settles and remote base branches can be probed safely.
+  if (localOnly && hasMissingBaseBranch) {
+    return null
+  }
+
+  const otherEvaluations = await Promise.all(otherCandidates.map(evaluateCandidate))
+  const allEvaluations = [...defaultEvaluations, ...otherEvaluations]
+  if (verifyShallowAncestry && allEvaluations.some(
+    evaluation => evaluation.hasShallowBoundary || !evaluation.baseSha || evaluation.ahead === null
+  )) {
+    return null
+  }
+
+  return selectBestBaseSha(allEvaluations, remoteName, defaultRemoteBranch)
 }
 
-function getPullRequestDiff (baseCommit, targetCommit) {
+function getPullRequestDiff (baseCommit, targetCommit, gitRoot) {
   if (!baseCommit) {
     return
   }
-  return getGitDiff(baseCommit, targetCommit)
+  return getGitDiff(baseCommit, targetCommit, gitRoot)
+}
+
+/**
+ * @param {string} namesOutput
+ * @returns {string[]}
+ */
+function parseNameOnlyDiff (namesOutput) {
+  if (!namesOutput) return []
+  return namesOutput.split(/\r?\n/).filter(Boolean)
+}
+
+/**
+ * @param {string[]} changedFiles
+ * @returns {Record<string, number[]>}
+ */
+function buildFileLevelModifiedFiles (changedFiles) {
+  /** @type {Record<string, number[]>} */
+  const modifiedFiles = {}
+  for (const file of changedFiles) {
+    modifiedFiles[file] = [1]
+  }
+  return modifiedFiles
+}
+
+/**
+ * Resolves modified files for impacted tests detection using async Git commands,
+ * shortcut paths for merge commits and default-branch tips, granularity-aware diffs,
+ * and optional cross-process filesystem caching.
+ *
+ * @param {{
+ *   testEnvironmentMetadata: TestEnvironmentMetadata,
+ *   gitRoot: string | undefined,
+ *   testFramework?: string,
+ *   candidateFiles?: string[],
+ *   waitForGitHistoryRecovery?: () => Promise<void>,
+ *   getUserProvidedGitMetadata?: () => Record<string, string | undefined>,
+ * }} options
+ * @returns {Promise<Record<string, number[]>>}
+ */
+async function getModifiedFilesForCheckout ({
+  testEnvironmentMetadata,
+  gitRoot,
+  testFramework,
+  candidateFiles,
+  waitForGitHistoryRecovery,
+  getUserProvidedGitMetadata = getUserProviderGitMetadata,
+}) {
+  const isCustomCheckout = testEnvironmentMetadata[GIT_CHECKOUT_IS_CUSTOM] === 'true'
+  const userProvidedGitMetadata = getUserProvidedGitMetadata()
+  const diffMetadata = isCustomCheckout ? userProvidedGitMetadata : testEnvironmentMetadata
+  const {
+    [GIT_PULL_REQUEST_BASE_BRANCH]: pullRequestBaseBranch,
+    [GIT_PULL_REQUEST_BASE_BRANCH_SHA]: pullRequestBaseBranchSha,
+    [GIT_PULL_REQUEST_BASE_BRANCH_HEAD_SHA]: pullRequestBaseBranchHeadSha,
+    [GIT_COMMIT_HEAD_SHA]: commitHeadSha,
+  } = diffMetadata
+  const commitSha = testEnvironmentMetadata[GIT_COMMIT_SHA]
+  const branch = testEnvironmentMetadata[GIT_BRANCH]
+  const ciGitMergeCommitSha = isCustomCheckout ? undefined : testEnvironmentMetadata[CI_GIT_MERGE_COMMIT_SHA]
+  const targetCommit = commitHeadSha ||
+    (isCustomCheckout && validateGitCommitSha(commitSha) ? commitSha : undefined)
+  const isLineLevel = isLineLevelImpactedTestsFramework(testFramework)
+  const normalizedCandidateFiles = isLineLevel && Array.isArray(candidateFiles) && candidateFiles.length
+    ? [...new Set(candidateFiles)].sort()
+    : undefined
+  const hasExplicitBaseBranchOverride = Boolean(!isCustomCheckout &&
+    userProvidedGitMetadata?.[GIT_PULL_REQUEST_BASE_BRANCH])
+
+  const computeModifiedFiles = async () => {
+    let baseBranchSha = pullRequestBaseBranchSha
+    let diffTargetCommit = targetCommit
+    let remoteName
+    let sourceBranch
+    let defaultRemoteBranch
+    let skipStage1FetchCheck = false
+    let waitedForHistoryRecovery = false
+
+    const ensureShallowHistoryReady = async (knownShallow = false) => {
+      if (waitedForHistoryRecovery || typeof waitForGitHistoryRecovery !== 'function') return false
+      waitedForHistoryRecovery = true
+      const shallow = knownShallow ||
+        (typeof isShallowRepositoryAsync === 'function' && await isShallowRepositoryAsync(true, gitRoot))
+      if (shallow) {
+        try {
+          await waitForGitHistoryRecovery()
+        } catch {
+          // Proceed with local discovery even if git history recovery failed.
+        }
+        return true
+      }
+      return false
+    }
+
+    // Fast path 1: CI PR merge commit (e.g. GitHub Actions refs/pull/N/merge) where HEAD's first parent
+    // is the base branch tip and second parent is the PR head. Diffing firstParent..HEAD matches the PR changes
+    // without ls-remote or fetching the base branch ref.
+    if (
+      !baseBranchSha &&
+      !isCustomCheckout &&
+      !hasExplicitBaseBranchOverride &&
+      ciGitMergeCommitSha &&
+      commitSha &&
+      commitSha === ciGitMergeCommitSha
+    ) {
+      const parents = await getCommitParentsAsync(commitSha, gitRoot)
+      if (parents.length === 2) {
+        const [firstParent, secondParent] = parents
+        const headMatches = !commitHeadSha || secondParent === commitHeadSha
+        const baseMatches = !pullRequestBaseBranchHeadSha || firstParent === pullRequestBaseBranchHeadSha
+        if ((commitHeadSha || pullRequestBaseBranchHeadSha) && headMatches && baseMatches) {
+          baseBranchSha = firstParent
+          diffTargetCommit = commitSha
+        }
+      }
+    }
+
+    // Fast path 2: Non-PR run at the exact tip of the remote's default branch can skip candidate branch
+    // probing and fetches. When an explicit target commit matches the remote tip, the commit-to-commit diff
+    // is guaranteed empty; otherwise reuse remoteDefaultSha as baseBranchSha so Stage 1 still checks tracked
+    // working-tree edits locally without hitting the network.
+    if (!baseBranchSha && !pullRequestBaseBranch) {
+      remoteName = await getGitRemoteNameAsync(gitRoot)
+      ;[sourceBranch, defaultRemoteBranch] = await Promise.all([
+        getSourceBranchAsync(gitRoot),
+        getDefaultRemoteBranchAsync(remoteName, gitRoot),
+      ])
+      const isOnDefaultBranch = Boolean(
+        defaultRemoteBranch &&
+        (sourceBranch === defaultRemoteBranch ||
+          (sourceBranch === 'HEAD' && !isCustomCheckout &&
+            normalizeShortBranchName(branch, remoteName) === defaultRemoteBranch))
+      )
+      if (isOnDefaultBranch) {
+        const [headSha, remoteDefaultSha] = await Promise.all([
+          getRevParseAsync(diffTargetCommit || 'HEAD', gitRoot),
+          getRevParseAsync(`refs/remotes/${remoteName}/${defaultRemoteBranch}`, gitRoot),
+        ])
+        if (headSha && remoteDefaultSha && headSha === remoteDefaultSha) {
+          if (diffTargetCommit) {
+            return {}
+          }
+          baseBranchSha = remoteDefaultSha
+          skipStage1FetchCheck = true
+        }
+      }
+    }
+
+    if (!baseBranchSha) {
+      if (!remoteName) {
+        remoteName = await getGitRemoteNameAsync(gitRoot)
+      }
+      const canWaitForHistoryRecovery = !waitedForHistoryRecovery && typeof waitForGitHistoryRecovery === 'function'
+      const wasShallow = canWaitForHistoryRecovery &&
+        typeof isShallowRepositoryAsync === 'function' &&
+        await isShallowRepositoryAsync(true, gitRoot)
+      if (wasShallow) {
+        // Probe local history first without fetching (to avoid .git/shallow.lock contention)
+        // and only accept results whose commit range has no shallow boundary commits.
+        baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
+          remoteName,
+          sourceBranch,
+          currentBranch: isCustomCheckout ? undefined : branch,
+          defaultRemoteBranch,
+          localOnly: true,
+          verifyShallowAncestry: true,
+        })
+        if (!baseBranchSha) {
+          await ensureShallowHistoryReady(true)
+          baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
+            remoteName,
+            sourceBranch,
+            currentBranch: isCustomCheckout ? undefined : branch,
+            defaultRemoteBranch,
+          })
+        }
+      } else {
+        baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
+          remoteName,
+          sourceBranch,
+          currentBranch: isCustomCheckout ? undefined : branch,
+          defaultRemoteBranch,
+        })
+      }
+    }
+
+    if (!baseBranchSha) {
+      throw new Error('No modified tests could have been retrieved')
+    }
+
+    if (!skipStage1FetchCheck && !waitedForHistoryRecovery && typeof waitForGitHistoryRecovery === 'function') {
+      const neededCommits = [baseBranchSha, diffTargetCommit].filter(Boolean)
+      let hasAllLocal = false
+      if (typeof hasLocalGitObjectAsync === 'function') {
+        const localChecks = await Promise.all(neededCommits.map(commit => hasLocalGitObjectAsync(commit, gitRoot)))
+        hasAllLocal = localChecks.every(Boolean)
+      }
+      if (hasAllLocal) {
+        skipStage1FetchCheck = true
+      } else {
+        await ensureShallowHistoryReady()
+      }
+    }
+
+    // Stage 1: tree-only --name-only --no-renames diff triggers zero blob reads/fetches in partial clones.
+    let namesOutput
+    try {
+      namesOutput = await getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
+        nameOnly: true,
+        remoteName,
+        skipFetchCheck: skipStage1FetchCheck,
+        throwOnError: true,
+      })
+    } catch {
+      throw new Error('No modified tests could have been retrieved')
+    }
+
+    const changedFiles = parseNameOnlyDiff(namesOutput)
+    if (!changedFiles.length) {
+      return {}
+    }
+
+    if (!isLineLevel) {
+      return buildFileLevelModifiedFiles(changedFiles)
+    }
+
+    // Stage 2 (line-level frameworks only): run -U0 --no-renames, narrowed to candidate files when known.
+    if (normalizedCandidateFiles) {
+      const candidateSet = new Set(normalizedCandidateFiles)
+      const matchedFiles = changedFiles.filter(file => candidateSet.has(file))
+      if (!matchedFiles.length) {
+        return {}
+      }
+      const pathChunks = []
+      for (let i = 0; i < matchedFiles.length; i += GIT_DIFF_PATHS_CHUNK_SIZE) {
+        pathChunks.push(matchedFiles.slice(i, i + GIT_DIFF_PATHS_CHUNK_SIZE))
+      }
+      let chunkDiffs
+      try {
+        chunkDiffs = await Promise.all(pathChunks.map(paths =>
+          getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
+            paths,
+            remoteName,
+            skipFetchCheck: true,
+            throwOnError: true,
+          })
+        ))
+      } catch {
+        throw new Error('No modified tests could have been retrieved')
+      }
+      /** @type {Record<string, number[]>} */
+      const merged = {}
+      for (const chunkDiff of chunkDiffs) {
+        const chunkModified = getModifiedFilesFromDiff(chunkDiff)
+        if (chunkModified) {
+          Object.assign(merged, chunkModified)
+        }
+      }
+      return merged
+    }
+
+    let diff
+    try {
+      diff = await getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
+        remoteName,
+        skipFetchCheck: true,
+        throwOnError: true,
+      })
+    } catch {
+      throw new Error('No modified tests could have been retrieved')
+    }
+
+    return getModifiedFilesFromDiff(diff) || {}
+  }
+
+  const hasPinnedBaseSha = validateGitCommitSha(pullRequestBaseBranchSha)
+  const hasValidTargetCommit = !targetCommit || validateGitCommitSha(targetCommit)
+  let currentHeadSha = ''
+  let canUseFsCache = Boolean(isCacheEnabled() && commitSha && hasPinnedBaseSha && hasValidTargetCommit)
+  if (canUseFsCache && !targetCommit) {
+    const [hasWorkingTreeChanges, headSha] = await Promise.all([
+      hasWorkingTreeChangesAsync(gitRoot),
+      getRevParseAsync('HEAD', gitRoot),
+    ])
+    if (hasWorkingTreeChanges || !headSha) {
+      canUseFsCache = false
+    } else {
+      currentHeadSha = headSha
+    }
+  }
+  if (!canUseFsCache) {
+    return await computeModifiedFiles()
+  }
+
+  const cacheKey = buildCacheKey('modified-files', [
+    gitRoot ? path.resolve(gitRoot) : process.cwd(),
+    commitSha,
+    branch || '',
+    targetCommit || '',
+    currentHeadSha,
+    pullRequestBaseBranch || '',
+    pullRequestBaseBranchSha || '',
+    pullRequestBaseBranchHeadSha || '',
+    ciGitMergeCommitSha || '',
+    hasExplicitBaseBranchOverride,
+    isLineLevel ? 'line' : 'file',
+    normalizedCandidateFiles || null,
+  ])
+
+  return await new Promise((resolve, reject) => {
+    withCache(cacheKey, (activeCacheKey, done) => {
+      computeModifiedFiles().then(
+        modifiedFiles => {
+          if (activeCacheKey) {
+            writeToCache(activeCacheKey, modifiedFiles)
+          }
+          done(null, modifiedFiles)
+        },
+        err => done(err)
+      )
+    }, (err, modifiedFiles) => {
+      if (err) return reject(err)
+      resolve(modifiedFiles)
+    })
+  })
 }
 
 function getModifiedFilesFromDiff (diff) {
   if (!diff) return null
   const result = {}
+  let hasModifiedFiles = false
 
   const filesRegex = /^diff --git a\/(?<file>.+) b\/(?<file2>.+)$/g
   const linesRegex = /^@@ -\d+(,\d+)? \+(?<start>\d+)(,(?<count>\d+))? @@/g
@@ -1886,6 +2781,7 @@ function getModifiedFilesFromDiff (diff) {
     if (fileMatch && fileMatch.groups.file) {
       currentFile = fileMatch.groups.file
       result[currentFile] = []
+      hasModifiedFiles = true
       continue
     }
 
@@ -1894,6 +2790,10 @@ function getModifiedFilesFromDiff (diff) {
     if (lineMatch && currentFile) {
       const start = Number(lineMatch.groups.start)
       const count = lineMatch.groups.count ? Number(lineMatch.groups.count) : 1
+      if (count === 0) {
+        // Keep the surviving line before a deletion so line-based consumers can match its scope.
+        result[currentFile].push(start)
+      }
       for (let j = 0; j < count; j++) {
         result[currentFile].push(start + j)
       }
@@ -1904,7 +2804,7 @@ function getModifiedFilesFromDiff (diff) {
     linesRegex.lastIndex = 0
   }
 
-  if (Object.keys(result).length === 0) {
+  if (!hasModifiedFiles) {
     return null
   }
   return result
@@ -1928,7 +2828,6 @@ function getModifiedFilesFromDiff (diff) {
  *
  * @param {string | undefined} testSuite
  * @param {string} testName
- * @returns {string}
  */
 function getTestOptimizationIdentity (testSuite, testName) {
   return JSON.stringify([testSuite, testName])
@@ -1939,7 +2838,6 @@ function getTestOptimizationIdentity (testSuite, testName) {
  *
  * @param {string | undefined} testSuite
  * @param {string} testName
- * @returns {string}
  */
 function formatTestOptimizationName (testSuite, testName) {
   return testSuite ? `${testSuite} › ${testName}` : testName
@@ -1949,7 +2847,6 @@ function formatTestOptimizationName (testSuite, testName) {
  * Replaces characters that could make one test occupy multiple CI log lines.
  *
  * @param {string} value
- * @returns {string}
  */
 function sanitizeTestOptimizationName (value) {
   return stripVTControlCharacters(value)
@@ -1963,7 +2860,6 @@ function sanitizeTestOptimizationName (value) {
  *
  * @param {string} value
  * @param {number} maxLength
- * @returns {string}
  */
 function truncateTestOptimizationNameStart (value, maxLength) {
   if (value.length <= maxLength) return value
@@ -1979,7 +2875,6 @@ function truncateTestOptimizationNameStart (value, maxLength) {
  *
  * @param {string} value
  * @param {number} maxLength
- * @returns {string}
  */
 function truncateTestOptimizationNameMiddle (value, maxLength) {
   if (value.length <= maxLength) return value
@@ -1998,7 +2893,6 @@ function truncateTestOptimizationNameMiddle (value, maxLength) {
  *
  * @param {string | undefined} testSuite
  * @param {string} testName
- * @returns {string}
  */
 function formatTestOptimizationDisplayName (testSuite, testName) {
   const sanitizedSuite = testSuite ? sanitizeTestOptimizationName(testSuite) : ''
@@ -2022,19 +2916,23 @@ function formatTestOptimizationDisplayName (testSuite, testName) {
  * Renders a bounded bullet list for Test Optimization summaries.
  *
  * @param {Array<{ text: string, suffix?: string }>} items
- * @returns {string}
  */
 function formatTestOptimizationList (items) {
   const shown = items.slice(0, MAX_TEST_OPTIMIZATION_SUMMARY_ITEMS)
   const more = items.length - shown.length
   const moreSuffix = more > 0 ? `\n  ... and ${more} more` : ''
 
-  return shown
-    .map(({ text, suffix }) => `  • ${truncateTestOptimizationNameMiddle(
+  let formattedItems = ''
+  let isFirstItem = true
+  for (const { text, suffix } of shown) {
+    if (!isFirstItem) formattedItems += '\n'
+    formattedItems += `  • ${truncateTestOptimizationNameMiddle(
       sanitizeTestOptimizationName(text),
       MAX_TEST_OPTIMIZATION_NAME_LENGTH
-    )}${suffix ? ` (${suffix})` : ''}`)
-    .join('\n') + moreSuffix
+    )}${suffix ? ` (${suffix})` : ''}`
+    isFirstItem = false
+  }
+  return formattedItems + moreSuffix
 }
 
 /**
@@ -2123,8 +3021,7 @@ function recordTestManagementExecution (execution, executions = testManagementEx
  * }} execution
  */
 function recordAttemptToFixExecution (attemptToFixExecutions, execution) {
-  if (!execution?.testName) return
-  if (getValueFromEnvSources('DD_TEST_MANAGEMENT_REPORT_ENABLED') === false) return
+  if (!execution?.testName || getValueFromEnvSources('DD_TEST_MANAGEMENT_REPORT_ENABLED') === false) return
 
   const { testSuite, testName, status, isDisabled, isQuarantined } = execution
   const identity = getTestOptimizationIdentity(testSuite, testName)
@@ -2164,23 +3061,25 @@ function collectDynamicNameFromTraceSpan (span, newTestsWithDynamicNames) {
 
 function collectAttemptToFixExecutionFromTraceSpan (span, attemptToFixExecutions) {
   const meta = span.meta
-  if (meta?.[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX] !== 'true') return
+  if (meta?.[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX] !== 'true' ||
+    meta[TEST_MANAGEMENT_NO_AUTO_RETRY] === 'true') return
 
   recordAttemptToFixExecution(attemptToFixExecutions, {
     testSuite: meta[TEST_SUITE],
     testName: meta[TEST_NAME],
     status: meta[TEST_STATUS],
-    isDisabled: meta[TEST_MANAGEMENT_IS_DISABLED] === 'true',
-    isQuarantined: meta[TEST_MANAGEMENT_IS_QUARANTINED] === 'true',
+    isDisabled: meta[TEST_MANAGEMENT_IS_DISABLED] === 'true' &&
+      meta[TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION] !== 'true',
+    isQuarantined: meta[TEST_MANAGEMENT_IS_QUARANTINED] === 'true' &&
+      meta[TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION] !== 'true',
   })
 }
 
 /**
- * Records a Test Management execution from a serialized worker trace span.
+ * Records a Test Management execution from a worker trace span.
  *
  * @param {{ meta?: Record<string, string> }} span
  * @param {TestManagementExecutions} executions
- * @returns {void}
  */
 function collectTestManagementExecutionFromTraceSpan (span, executions) {
   const meta = span.meta
@@ -2190,34 +3089,49 @@ function collectTestManagementExecutionFromTraceSpan (span, executions) {
     testSuite: meta[TEST_SUITE],
     testName: meta[TEST_NAME],
     status: meta[TEST_STATUS],
-    isAttemptToFix: meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX] === 'true',
-    isDisabled: meta[TEST_MANAGEMENT_IS_DISABLED] === 'true',
-    isQuarantined: meta[TEST_MANAGEMENT_IS_QUARANTINED] === 'true',
+    isAttemptToFix: meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX] === 'true' &&
+      meta[TEST_MANAGEMENT_NO_AUTO_RETRY] !== 'true',
+    isDisabled: meta[TEST_MANAGEMENT_IS_DISABLED] === 'true' &&
+      meta[TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION] !== 'true',
+    isQuarantined: meta[TEST_MANAGEMENT_IS_QUARANTINED] === 'true' &&
+      meta[TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION] !== 'true',
   }, executions)
 }
 
+/** @typedef {{ type?: string, meta?: Record<string, string> }[][]} WorkerTraces */
+
 /**
- * Scans serialized worker trace payloads and populates Test Optimization summary data.
- * Silently ignores parse errors.
+ * Scans worker traces and populates Test Optimization summary data.
  *
- * @param {string} data - JSON-serialized traces from a worker
+ * @param {WorkerTraces} traces
  * @param {{
  *   newTestsWithDynamicNames?: Set<string>,
+ *   testAnnotations?: Map<string, { mustFail: boolean, noAutoRetry: boolean }>,
  *   attemptToFixExecutions?: AttemptToFixExecutions,
  *   testManagementExecutions?: TestManagementExecutions
  * }} summaries
  */
-function collectTestOptimizationSummariesFromTraces (data, summaries) {
+function collectTestOptimizationSummariesFromTraces (traces, summaries) {
+  if (!Array.isArray(traces)) return
+
   const {
     newTestsWithDynamicNames,
     attemptToFixExecutions,
     testManagementExecutions: executions = testManagementExecutions,
+    testAnnotations,
   } = summaries
 
   try {
-    const traces = JSON.parse(data)
     for (const trace of traces) {
       for (const span of trace) {
+        if (testAnnotations && span.type === 'test' &&
+          (span.meta?.[TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION] === 'true' ||
+            span.meta?.[TEST_MANAGEMENT_NO_AUTO_RETRY] === 'true')) {
+          testAnnotations.set(`${span.meta[TEST_SUITE]} › ${span.meta[TEST_NAME]}`, {
+            mustFail: span.meta[TEST_MANAGEMENT_PREVENT_FAILURE_SUPPRESSION] === 'true',
+            noAutoRetry: span.meta[TEST_MANAGEMENT_NO_AUTO_RETRY] === 'true',
+          })
+        }
         if (newTestsWithDynamicNames) {
           collectDynamicNameFromTraceSpan(span, newTestsWithDynamicNames)
         }
@@ -2228,29 +3142,28 @@ function collectTestOptimizationSummariesFromTraces (data, summaries) {
       }
     }
   } catch {
-    // ignore parse errors
+    // A malformed worker payload must not interrupt the test run.
   }
 }
 
 /**
- * Scans serialized worker trace payloads for tests tagged with TEST_HAS_DYNAMIC_NAME
- * and populates the provided Set. Silently ignores parse errors.
+ * Scans worker traces for tests tagged with TEST_HAS_DYNAMIC_NAME and populates the provided Set.
  *
- * @param {string} data - JSON-serialized traces from a worker
+ * @param {WorkerTraces} traces
  * @param {Set<string>} newTestsWithDynamicNames - Set to populate with "suite › name" strings
  */
-function collectDynamicNamesFromTraces (data, newTestsWithDynamicNames) {
-  collectTestOptimizationSummariesFromTraces(data, { newTestsWithDynamicNames })
+function collectDynamicNamesFromTraces (traces, newTestsWithDynamicNames) {
+  collectTestOptimizationSummariesFromTraces(traces, { newTestsWithDynamicNames })
 }
 
 /**
- * Scans serialized worker trace payloads for attempt-to-fix test spans.
+ * Scans worker traces for attempt-to-fix test spans.
  *
- * @param {string} data - JSON-serialized traces from a worker
+ * @param {WorkerTraces} traces
  * @param {AttemptToFixExecutions} attemptToFixExecutions
  */
-function collectAttemptToFixExecutionsFromTraces (data, attemptToFixExecutions) {
-  collectTestOptimizationSummariesFromTraces(data, { attemptToFixExecutions })
+function collectAttemptToFixExecutionsFromTraces (traces, attemptToFixExecutions) {
+  collectTestOptimizationSummariesFromTraces(traces, { attemptToFixExecutions })
 }
 
 function getAttemptToFixManagementNotes (result) {
@@ -2286,7 +3199,6 @@ function addAttemptToFixResultLine (lines, result) {
  *
  * @param {AttemptToFixExecutions} attemptToFixExecutions
  * @param {boolean} [includeTestNames]
- * @returns {string}
  */
 function formatAttemptToFixSummary (attemptToFixExecutions, includeTestNames = true) {
   if (attemptToFixExecutions.size === 0) return ''
@@ -2339,7 +3251,6 @@ function formatAttemptToFixSummary (attemptToFixExecutions, includeTestNames = t
  *
  * @param {TestManagementExecutions} executions
  * @param {boolean} [includeTestNames]
- * @returns {string}
  */
 function formatTestManagementSummary (executions, includeTestNames = true) {
   if (executions.size === 0) return ''
@@ -2390,7 +3301,6 @@ function formatTestManagementSummary (executions, includeTestNames = true) {
  * Formats the dynamic-name warning section of the Test Optimization summary.
  *
  * @param {Set<string>} newTestsWithDynamicNames
- * @returns {string}
  */
 function formatDynamicNamesSummary (newTestsWithDynamicNames) {
   if (newTestsWithDynamicNames.size === 0) return ''

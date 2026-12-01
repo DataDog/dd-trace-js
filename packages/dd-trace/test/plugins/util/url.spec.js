@@ -6,6 +6,8 @@ const { describe, it, beforeEach } = require('mocha')
 
 require('../../setup/core')
 
+const { defaults } = require('../../../src/config/defaults')
+
 describe('plugins/util/url', () => {
   let url
 
@@ -136,6 +138,44 @@ describe('plugins/util/url', () => {
 
       assert.strictEqual(result, urlPath + 'secret/?data=<redacted>')
     })
+
+    it('should replace the whole match of a user-provided regex with capturing groups', () => {
+      config.queryStringObfuscation = url.getQsObfuscator({ queryStringObfuscation: '(password=)[^&]+' })
+
+      const result = url.obfuscateQs(config, urlPath + '?password=hunter2&b=2')
+
+      assert.strictEqual(result, urlPath + '?<redacted>&b=2')
+    })
+
+    describe('with the default regex', () => {
+      const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'
+
+      beforeEach(() => {
+        config.queryStringObfuscation = url.getQsObfuscator({
+          queryStringObfuscation: defaults.DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP,
+        })
+      })
+
+      const cases = [
+        [`jwt=${jwt}&b=2`, 'jwt=<redacted>&b=2'],
+        [`a=1&${jwt}&b=2`, 'a=1&<redacted>&b=2'],
+        [`x=%22${jwt}%22`, 'x=%22<redacted>%22'],
+        [`x=%3D${jwt}`, 'x=%3D<redacted>'],
+        [`${jwt}&b=2`, '<redacted>&b=2'],
+        ['jwt=eyJhbGciOiJIUzI1NiJ9==.eyJzdWIiOiIxMjM0NTY3ODkwIn0=.sig', 'jwt=<redacted>'],
+        ['password=hunter2&b=2', '<redacted>&b=2'],
+        ['old_password=a&app_key=b&api-key=c', '<redacted>&<redacted>&<redacted>'],
+        [`x=abc${jwt}`, `x=abc${jwt}`],
+        ['keyLength=10&monkeyIsland=1&keyid=3', 'keyLength=10&monkeyIsland=1&keyid=3'],
+        ['h=heyJude.eyJoe', 'h=heyJude.eyJoe'],
+      ]
+
+      for (const [qs, expected] of cases) {
+        it(`should obfuscate ${qs.replace(jwt, '<JWT>')}`, () => {
+          assert.strictEqual(url.obfuscateQs(config, `${urlPath}?${qs}`), `${urlPath}?${expected}`)
+        })
+      }
+    })
   })
 
   describe('buildClientHttpUrl', () => {
@@ -143,13 +183,13 @@ describe('plugins/util/url', () => {
     const strippedUrl = 'http://perdu.com/path'
 
     it('returns the stripped url when there is no query', () => {
-      const config = { queryStringObfuscation: 'secret' }
+      const config = { queryStringObfuscation: /secret/gi }
 
       assert.strictEqual(url.buildClientHttpUrl(config, base, '/path', strippedUrl), strippedUrl)
     })
 
     it('includes the query with sensitive values obfuscated', () => {
-      const config = { queryStringObfuscation: 'secret' }
+      const config = { queryStringObfuscation: /secret/gi }
 
       assert.strictEqual(
         url.buildClientHttpUrl(config, base, '/path?data=secret', strippedUrl),
@@ -370,6 +410,22 @@ describe('plugins/util/url', () => {
   })
 
   describe('filterSensitiveInfoFromRepository', () => {
+    for (const [input, expected] of [
+      ['deploy@host:org/repo.git', 'host:org/repo.git'],
+      ['host:org/repo.git', 'host:org/repo.git'],
+      ['git@host:org/repo.git', 'git@host:org/repo.git'],
+      ['deploy@host:/srv/repo.git', 'host:/srv/repo.git'],
+      ['deploy@host:~owner/repo.git', 'host:~owner/repo.git'],
+      ['deploy@[2001:db8::1]:org/repo.git', '[2001:db8::1]:org/repo.git'],
+      ['[2001:db8::1]:org/repo.git', '[2001:db8::1]:org/repo.git'],
+      ['deploy@host:org/repo@branch.git', 'host:org/repo@branch.git'],
+    ]) {
+      it(`sanitizes the SCP-style repository URL ${input}`, () => {
+        assert.strictEqual(url.filterSensitiveInfoFromRepository(input), expected)
+        assert.strictEqual(url.filterSensitiveInfoFromRepository(expected), expected)
+      })
+    }
+
     it('returns the same url if no sensitive info is present', () => {
       const urls = [
         'http://example.com/repository.git',

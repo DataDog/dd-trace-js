@@ -1,6 +1,46 @@
 'use strict'
 
+const fs = require('node:fs')
+const path = require('node:path')
+
 const jest = require('jest')
+
+function hasTopLevelAlternation (pattern) {
+  let depth = 0
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]
+    if (ch === '\\') {
+      i++
+      continue
+    }
+    if (ch === '(') depth++
+    else if (ch === ')' && depth > 0) depth--
+    else if (ch === '|' && depth === 0) return true
+  }
+  return false
+}
+
+function resolveJestRoots (testsToRun) {
+  if (process.env.ENABLE_CODE_COVERAGE || process.env.SETUP_FILES_AFTER_ENV || process.argv.length > 2) {
+    return undefined
+  }
+  if (!testsToRun) {
+    return [path.join(__dirname, 'test')]
+  }
+  const normalized = testsToRun.replace(/^ci-visibility\//, '')
+  if (hasTopLevelAlternation(normalized)) {
+    return undefined
+  }
+  const match = normalized.match(/^([a-zA-Z0-9._-]+)\//)
+  if (!match) {
+    return undefined
+  }
+  const candidate = path.join(__dirname, match[1])
+  if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+    return [candidate]
+  }
+  return undefined
+}
 
 function getJestRunArgs (options) {
   const args = [
@@ -40,6 +80,9 @@ function getJestRunArgs (options) {
   if (options.randomize) {
     args.push('--randomize', `--seed=${options.seed}`, '--showSeed')
   }
+  if (options.testSequencer) {
+    args.push('--testSequencer', options.testSequencer)
+  }
 
   return args
 }
@@ -49,6 +92,7 @@ const options = {
   testPathIgnorePatterns: ['/node_modules/'],
   modulePathIgnorePatterns: ['<rootDir>/\\.bun/'],
   cache: false,
+  watchman: false,
   testRegex: process.env.TESTS_TO_RUN ? new RegExp(process.env.TESTS_TO_RUN) : /test\/ci-visibility-test/,
   coverage: !!process.env.ENABLE_CODE_COVERAGE,
   runInBand: true,
@@ -56,6 +100,11 @@ const options = {
   setupFilesAfterEnv: process.env.SETUP_FILES_AFTER_ENV ? process.env.SETUP_FILES_AFTER_ENV.split(',') : [],
   testRunner: 'jest-circus/runner',
   testEnvironment: 'node',
+}
+
+const roots = resolveJestRoots(process.env.TESTS_TO_RUN)
+if (roots) {
+  options.roots = roots
 }
 
 if (process.env.RUN_IN_PARALLEL) {
@@ -67,6 +116,10 @@ if (process.env.USE_WORKER_THREADS) {
   delete options.runInBand
   options.maxWorkers = 2
   options.workerThreads = true
+}
+
+if (process.env.CUSTOM_REPORTER) {
+  options.reporters = [process.env.CUSTOM_REPORTER]
 }
 
 if (process.env.OLD_RUNNER) {
@@ -101,6 +154,10 @@ if (process.env.DO_NOT_INJECT_GLOBALS) {
   options.injectGlobals = false
 }
 
+if (process.env.JEST_MODULE_FILE_EXTENSIONS) {
+  options.moduleFileExtensions = process.env.JEST_MODULE_FILE_EXTENSIONS.split(',')
+}
+
 if (process.env.WAIT_FOR_UNHANDLED_REJECTIONS) {
   options.waitForUnhandledRejections = true
 }
@@ -122,16 +179,18 @@ if (process.env.JEST_TEST_NAME_PATTERN) {
   options.testNamePattern = process.env.JEST_TEST_NAME_PATTERN
 }
 
+if (process.env.TEST_SEQUENCER) {
+  options.testSequencer = process.env.TEST_SEQUENCER
+}
+
 if (process.env.USE_JEST_RUN) {
   jest.run(getJestRunArgs(options)).catch((error) => {
     // eslint-disable-next-line no-console
     console.error(error)
   })
 } else {
-  jest.runCLI(
-    options,
-    options.projects
-  ).then((results) => {
+  const runJest = () => jest.runCLI(options, options.projects)
+  const handleResults = (results) => {
     if (process.send) {
       process.send('finished')
     }
@@ -139,5 +198,17 @@ if (process.env.USE_JEST_RUN) {
       const exitCode = results.results.success ? 0 : 1
       process.exit(exitCode)
     }
-  })
+  }
+
+  let runPromise = runJest()
+  if (process.env.RUN_JEST_TWICE) {
+    runPromise = runPromise.then(() => {
+      process.env.JEST_RUN_INDEX = '2'
+      if (process.env.DYNAMIC_ATR_SECOND_BUCKETS) {
+        process.env.DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS = process.env.DYNAMIC_ATR_SECOND_BUCKETS
+      }
+      return runJest()
+    })
+  }
+  runPromise.then(handleResults)
 }

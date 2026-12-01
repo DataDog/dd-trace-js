@@ -1,11 +1,11 @@
 'use strict'
 
 const getConfig = require('../../config')
-const request = require('../requests/request')
 const log = require('../../log')
 const {
   incrementCountMetric,
   distributionMetric,
+  monotonicNow,
   TELEMETRY_ITR_SKIPPABLE_TESTS,
   TELEMETRY_ITR_SKIPPABLE_TESTS_MS,
   TELEMETRY_ITR_SKIPPABLE_TESTS_ERRORS,
@@ -13,6 +13,8 @@ const {
   TELEMETRY_ITR_SKIPPABLE_TESTS_RESPONSE_TESTS,
   TELEMETRY_ITR_SKIPPABLE_TESTS_RESPONSE_BYTES,
 } = require('../../ci-visibility/telemetry')
+const request = require('../requests/request')
+const { createApiRequestRoute } = require('../requests/route')
 const { buildCacheKey, writeToCache, withCache } = require('../requests/fs-cache')
 const { validateSkippableTestsResponse } = require('../test-optimization-http-cache-schema')
 
@@ -27,17 +29,17 @@ function parseSkippableSuitesResponse (
     isCoverageReportUploadEnabled = false,
     isLineCoverageSupported = true,
     validateRequiredFields = false,
-    validationMode = false,
   } = {}
 ) {
   const parsedResponse = parseJsonResponse(rawJson)
   if (validateRequiredFields) {
-    validateSkippableTestsResponse(parsedResponse, { validationMode })
+    validateSkippableTestsResponse(parsedResponse)
   }
-  const coverage = {}
+  let coverage
   const coverageByFilename = parsedResponse.meta?.coverage
   if (coverageByFilename) {
     for (const [filename, bitmap] of Object.entries(coverageByFilename)) {
+      coverage ??= {}
       coverage[filename.replaceAll('\\', '/')] = bitmap
     }
   }
@@ -83,7 +85,6 @@ function parseSkippableSuitesResponse (
  * }} result - Parsed skippable response.
  * @param {'suite'|'test'} testLevel - Test optimization skipping level.
  * @param {boolean} shouldConsiderLineCoverage - Whether line coverage can affect suite skipping.
- * @returns {void}
  */
 function logSkippableSuitesResponse (result, testLevel, shouldConsiderLineCoverage) {
   if (!shouldConsiderLineCoverage || result.numReceivedSkippableItems === undefined) {
@@ -108,6 +109,44 @@ function logSkippableSuitesResponse (result, testLevel, shouldConsiderLineCovera
       testLevel
     )
   }
+}
+
+/**
+ * Validates that a filesystem-cached skippable suites payload has the expected shape.
+ *
+ * @param {unknown} data
+ * @param {'suite'|'test'} testLevel
+ */
+function isValidCachedSkippableSuites (data, testLevel) {
+  if (
+    data === null ||
+    typeof data !== 'object' ||
+    Array.isArray(data) ||
+    !Array.isArray(data.skippableSuites)
+  ) {
+    return false
+  }
+  for (const item of data.skippableSuites) {
+    if (testLevel === 'suite') {
+      if (typeof item !== 'string') return false
+    } else if (
+      item === null ||
+      typeof item !== 'object' ||
+      Array.isArray(item) ||
+      typeof item.suite !== 'string' ||
+      typeof item.name !== 'string'
+    ) {
+      return false
+    }
+  }
+  if (data.correlationId !== undefined && typeof data.correlationId !== 'string') return false
+  if (
+    data.coverage !== undefined &&
+    (data.coverage === null || typeof data.coverage !== 'object' || Array.isArray(data.coverage))
+  ) {
+    return false
+  }
+  return true
 }
 
 function getSkippableSuites ({
@@ -164,7 +203,7 @@ function getSkippableSuites ({
       shouldConsiderLineCoverage
     )
     done(null, data.skippableSuites, data.correlationId, data.coverage)
-  })
+  }, undefined, data => isValidCachedSkippableSuites(data, testLevel))
 }
 
 /**
@@ -211,30 +250,24 @@ function fetchFromApi ({
   isLineCoverageSupported,
   cacheKey,
 }, done) {
+  const path = '/api/v2/ci/tests/skippable'
+  const route = createApiRequestRoute(getConfig(), { url, path, isEvpProxy, evpProxyPrefix })
+  if (!route) {
+    return done(new Error('Skippable suites were not fetched because Datadog API key is not defined.'))
+  }
+
   const options = {
-    path: '/api/v2/ci/tests/skippable',
+    ...route,
     method: 'POST',
     headers: {
+      ...route.headers,
       'Content-Type': 'application/json',
     },
     timeout: 20_000,
-    url,
   }
 
   if (isGzipCompatible) {
     options.headers['accept-encoding'] = 'gzip'
-  }
-
-  if (isEvpProxy) {
-    options.path = `${evpProxyPrefix}/api/v2/ci/tests/skippable`
-    options.headers['X-Datadog-EVP-Subdomain'] = 'api'
-  } else {
-    const { DD_API_KEY } = getConfig()
-    if (!DD_API_KEY) {
-      return done(new Error('Skippable suites were not fetched because Datadog API key is not defined.'))
-    }
-
-    options.headers['dd-api-key'] = DD_API_KEY
   }
 
   const data = JSON.stringify({
@@ -259,10 +292,10 @@ function fetchFromApi ({
   })
   incrementCountMetric(TELEMETRY_ITR_SKIPPABLE_TESTS)
 
-  const startTime = Date.now()
+  const startTime = monotonicNow()
 
   request(data, options, (err, res, statusCode) => {
-    distributionMetric(TELEMETRY_ITR_SKIPPABLE_TESTS_MS, {}, Date.now() - startTime)
+    distributionMetric(TELEMETRY_ITR_SKIPPABLE_TESTS_MS, {}, monotonicNow() - startTime)
     if (err) {
       incrementCountMetric(TELEMETRY_ITR_SKIPPABLE_TESTS_ERRORS, { statusCode })
       done(err)

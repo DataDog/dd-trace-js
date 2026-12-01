@@ -7,14 +7,15 @@ const { EARLY_FLAKE_DETECTION_RETRY_BUCKETS, createEfdRetryPolicy } = require('.
 const {
   incrementCountMetric,
   distributionMetric,
+  monotonicNow,
   TELEMETRY_GIT_REQUESTS_SETTINGS,
   TELEMETRY_GIT_REQUESTS_SETTINGS_MS,
   TELEMETRY_GIT_REQUESTS_SETTINGS_ERRORS,
   TELEMETRY_GIT_REQUESTS_SETTINGS_RESPONSE,
 } = require('../telemetry')
-const { writeSettingsToCache } = require('../test-optimization-cache')
 const { MAX_RETRIES, validateSettingsResponse } = require('../test-optimization-http-cache-schema')
 const request = require('./request')
+const { createApiRequestRoute } = require('./route')
 
 const DEFAULT_EARLY_FLAKE_DETECTION_SLOW_TEST_RETRIES = Object.freeze({
   '5s': 10,
@@ -87,7 +88,7 @@ function parseSlowTestRetries (value) {
  * @returns {EarlyFlakeDetectionSettings}
  */
 function parseEarlyFlakeDetectionSettings (value, isKnownTestsEnabled) {
-  if (!isRecord(value) || value.enabled !== true) {
+  if (!isRecord(value)) {
     return {
       enabled: false,
       retryPolicy: DEFAULT_EARLY_FLAKE_DETECTION_RETRY_POLICY,
@@ -116,7 +117,7 @@ function parseEarlyFlakeDetectionSettings (value, isKnownTestsEnabled) {
   }
 
   return {
-    enabled: isKnownTestsEnabled && isValid,
+    enabled: value.enabled === true && isKnownTestsEnabled && isValid,
     retryPolicy,
     faultyThreshold,
   }
@@ -155,7 +156,7 @@ function parseJsonResponse (rawJson) {
 function parseLibraryConfigurationResponse (rawJson, config = getConfig(), options = {}) {
   const parsedResponse = parseJsonResponse(rawJson)
   if (options.validateRequiredFields) {
-    validateSettingsResponse(parsedResponse, options)
+    validateSettingsResponse(parsedResponse)
   }
   const parsedAttributes = parsedResponse?.data?.attributes ?? parsedResponse
   if (!isRecord(parsedAttributes)) {
@@ -227,24 +228,20 @@ function getLibraryConfiguration ({
   tag,
 }, done) {
   const config = getConfig()
-  const options = {
-    path: '/api/v2/libraries/tests/services/setting',
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    url,
-    timeout: 20_000,
+  const path = '/api/v2/libraries/tests/services/setting'
+  const route = createApiRequestRoute(config, { url, path, isEvpProxy, evpProxyPrefix })
+  if (!route) {
+    return done(new Error('Request to settings endpoint was not done because Datadog API key is not defined.'))
   }
 
-  if (isEvpProxy) {
-    options.path = `${evpProxyPrefix}/api/v2/libraries/tests/services/setting`
-    options.headers['X-Datadog-EVP-Subdomain'] = 'api'
-  } else {
-    if (!config.DD_API_KEY) {
-      return done(new Error('Request to settings endpoint was not done because Datadog API key is not defined.'))
-    }
-    options.headers['dd-api-key'] = config.DD_API_KEY
+  const options = {
+    ...route,
+    method: 'POST',
+    headers: {
+      ...route.headers,
+      'Content-Type': 'application/json',
+    },
+    timeout: 20_000,
   }
 
   const data = JSON.stringify({
@@ -272,9 +269,9 @@ function getLibraryConfiguration ({
 
   incrementCountMetric(TELEMETRY_GIT_REQUESTS_SETTINGS)
 
-  const startTime = Date.now()
+  const startTime = monotonicNow()
   request(data, options, (err, res, statusCode) => {
-    distributionMetric(TELEMETRY_GIT_REQUESTS_SETTINGS_MS, {}, Date.now() - startTime)
+    distributionMetric(TELEMETRY_GIT_REQUESTS_SETTINGS_MS, {}, monotonicNow() - startTime)
     if (err) {
       incrementCountMetric(TELEMETRY_GIT_REQUESTS_SETTINGS_ERRORS, { statusCode })
       done(err)
@@ -283,8 +280,6 @@ function getLibraryConfiguration ({
         const settings = parseLibraryConfigurationResponse(res, config)
 
         incrementCountMetric(TELEMETRY_GIT_REQUESTS_SETTINGS_RESPONSE, settings)
-
-        writeSettingsToCache(settings)
 
         done(null, settings)
       } catch (err) {

@@ -23,7 +23,7 @@ const helloWorldSMD = {
 describe('Sfn', () => {
   let tracer
 
-  withAwsSdkVersions((version, moduleName) => {
+  withAwsSdkVersions('@aws-sdk/client-sfn', (version, moduleName) => {
     let stateMachineArn
     let client
 
@@ -35,7 +35,7 @@ describe('Sfn', () => {
 
     function getClient () {
       const params = { endpoint: 'http://127.0.0.1:4566', region: 'us-east-1' }
-      if (moduleName === '@aws-sdk/smithy-client') {
+      if (moduleName !== 'aws-sdk') {
         const lib = require(`../../../versions/@aws-sdk/client-sfn@${version}`).get()
         const client = new lib.SFNClient(params)
         return {
@@ -110,16 +110,20 @@ describe('Sfn', () => {
             stateMachineArn,
             input: JSON.stringify({ moduleName }),
           }
+          const resp = await client.startExecution(startExecInput)
+
           const expectSpanPromise = agent.assertSomeTraces(traces => {
             const span = traces.flat().find(s => s.resource === 'startExecution')
             assert.ok(span, 'expected startExecution span')
             assert.strictEqual(span.resource, 'startExecution')
             assert.strictEqual(span.meta.statemachinearn, stateMachineArn)
+            assert.strictEqual(span.meta['aws.step_functions.state_machine.arn'], stateMachineArn)
           }, { spanResourceMatch: /startExecution/ })
 
-          const resp = await client.startExecution(startExecInput)
-
-          const result = await client.describeExecution({ executionArn: resp.executionArn })
+          const [result] = await Promise.all([
+            client.describeExecution({ executionArn: resp.executionArn }),
+            expectSpanPromise,
+          ])
           const sfInput = JSON.parse(result.input)
           assert.ok(Object.hasOwn(sfInput, '_datadog'), `Available keys: ${inspect(Object.keys(sfInput))}`)
           assert.ok(
@@ -130,7 +134,6 @@ describe('Sfn', () => {
             Object.hasOwn(sfInput._datadog, 'x-datadog-parent-id'),
             `Available keys: ${inspect(Object.keys(sfInput._datadog))}`
           )
-          return expectSpanPromise.then(() => {})
         })
       }
     })

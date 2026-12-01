@@ -4,24 +4,31 @@ const fs = require('fs')
 const path = require('path')
 
 const getConfig = require('../../../config')
+const { EVP_SUBDOMAIN_HEADER_NAME } = require('../../../evp_proxy/constants')
+const { joinEVPProxyPath } = require('../../../evp_proxy/path')
 const FormData = require('../../../exporters/common/form-data')
 const request = require('../../../exporters/common/request')
 
 const log = require('../../../log')
+const { validateGitRepositoryUrl, validateGitCommitSha } = require('../../../plugins/util/user-provided-git')
+const { filterSensitiveInfoFromRepository } = require('../../../plugins/util/url')
 const { getSegment } = require('../../../util')
 const {
   getLatestCommits,
+  hasGitRepository,
   getRepositoryUrl,
   generatePackFilesForCommits,
   getCommitsRevList,
   isShallowRepository,
   unshallowRepository,
+  fetchHeadCommitSha,
   isGitAvailable,
 } = require('../../../plugins/util/git')
 
 const {
   incrementCountMetric,
   distributionMetric,
+  monotonicNow,
   TELEMETRY_GIT_REQUESTS_SEARCH_COMMITS,
   TELEMETRY_GIT_REQUESTS_SEARCH_COMMITS_MS,
   TELEMETRY_GIT_REQUESTS_SEARCH_COMMITS_ERRORS,
@@ -33,7 +40,7 @@ const {
 } = require('../../../ci-visibility/telemetry')
 
 /** @typedef {{ isEvpProxy: boolean, evpProxyPrefix: string }} EvpProxyConfiguration */
-/** @typedef {EvpProxyConfiguration & { url: URL, repositoryUrl: string }} GitUploadTarget */
+/** @typedef {EvpProxyConfiguration & { url: URL, repositoryUrl: string, gitRoot?: string }} GitUploadTarget */
 
 const isValidSha1 = (sha) => /^[0-9a-f]{40}$/.test(sha)
 const isValidSha256 = (sha) => /^[0-9a-f]{64}$/.test(sha)
@@ -68,9 +75,8 @@ function getCommonRequestOptions (url) {
  *
  * @param {GitUploadTarget & { latestCommits: string[] }} options
  * @param {(error: Error | null, commitsToUpload?: string[]) => void} callback
- * @returns {void}
  */
-function getCommitsToUpload ({ url, repositoryUrl, latestCommits, isEvpProxy, evpProxyPrefix }, callback) {
+function getCommitsToUpload ({ url, repositoryUrl, latestCommits, isEvpProxy, evpProxyPrefix, gitRoot }, callback) {
   const commonOptions = getCommonRequestOptions(url)
 
   const options = {
@@ -83,8 +89,8 @@ function getCommitsToUpload ({ url, repositoryUrl, latestCommits, isEvpProxy, ev
   }
 
   if (isEvpProxy) {
-    options.path = `${evpProxyPrefix}/api/v2/git/repository/search_commits`
-    options.headers['X-Datadog-EVP-Subdomain'] = 'api'
+    options.path = joinEVPProxyPath(evpProxyPrefix, '/api/v2/git/repository/search_commits')
+    options.headers[EVP_SUBDOMAIN_HEADER_NAME] = 'api'
     delete options.headers['dd-api-key']
   }
 
@@ -99,9 +105,9 @@ function getCommitsToUpload ({ url, repositoryUrl, latestCommits, isEvpProxy, ev
   })
 
   incrementCountMetric(TELEMETRY_GIT_REQUESTS_SEARCH_COMMITS)
-  const startTime = Date.now()
+  const startTime = monotonicNow()
   request(localCommitData, options, (err, response, statusCode) => {
-    distributionMetric(TELEMETRY_GIT_REQUESTS_SEARCH_COMMITS_MS, {}, Date.now() - startTime)
+    distributionMetric(TELEMETRY_GIT_REQUESTS_SEARCH_COMMITS_MS, {}, monotonicNow() - startTime)
     if (err) {
       incrementCountMetric(TELEMETRY_GIT_REQUESTS_SEARCH_COMMITS_ERRORS, { statusCode })
       const error = new Error(`Error fetching commits to exclude: ${err.message}`)
@@ -122,7 +128,11 @@ function getCommitsToUpload ({ url, repositoryUrl, latestCommits, isEvpProxy, ev
       return callback(null, [])
     }
 
-    const commitsToUpload = getCommitsRevList(alreadySeenCommits, commitsToInclude)
+    let commitsToUpload = getCommitsRevList(alreadySeenCommits, commitsToInclude, false, gitRoot)
+    // Partial clones may need promised trees; only hydrate them when recovery is enabled, with a bounded retry.
+    if (commitsToUpload === null && getConfig().testOptimization.DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED) {
+      commitsToUpload = getCommitsRevList(alreadySeenCommits, commitsToInclude, true, gitRoot)
+    }
 
     if (commitsToUpload === null) {
       return callback(new Error('git rev-list failed'))
@@ -137,7 +147,6 @@ function getCommitsToUpload ({ url, repositoryUrl, latestCommits, isEvpProxy, ev
  *
  * @param {GitUploadTarget & { packFileToUpload: string, headCommit: string }} options
  * @param {(error: Error | null, uploadSize?: number) => void} callback
- * @returns {void}
  */
 function uploadPackFile ({ url, isEvpProxy, evpProxyPrefix, packFileToUpload, repositoryUrl, headCommit }, callback) {
   const form = new FormData()
@@ -179,8 +188,8 @@ function uploadPackFile ({ url, isEvpProxy, evpProxyPrefix, packFileToUpload, re
   }
 
   if (isEvpProxy) {
-    options.path = `${evpProxyPrefix}/api/v2/git/repository/packfile`
-    options.headers['X-Datadog-EVP-Subdomain'] = 'api'
+    options.path = joinEVPProxyPath(evpProxyPrefix, '/api/v2/git/repository/packfile')
+    options.headers[EVP_SUBDOMAIN_HEADER_NAME] = 'api'
     delete options.headers['dd-api-key']
   }
 
@@ -188,9 +197,9 @@ function uploadPackFile ({ url, isEvpProxy, evpProxyPrefix, packFileToUpload, re
 
   const uploadSize = form.size()
 
-  const startTime = Date.now()
+  const startTime = monotonicNow()
   request(form, options, (err, _, statusCode) => {
-    distributionMetric(TELEMETRY_GIT_REQUESTS_OBJECT_PACKFILES_MS, {}, Date.now() - startTime)
+    distributionMetric(TELEMETRY_GIT_REQUESTS_OBJECT_PACKFILES_MS, {}, monotonicNow() - startTime)
     if (err) {
       incrementCountMetric(TELEMETRY_GIT_REQUESTS_OBJECT_PACKFILES_ERRORS, { statusCode })
       const error = new Error(`Could not upload packfiles: status code ${statusCode}: ${err.message}`)
@@ -200,6 +209,27 @@ function uploadPackFile ({ url, isEvpProxy, evpProxyPrefix, packFileToUpload, re
   })
 }
 
+/**
+ * Removes temporary packfiles and their companion index files after upload completes or fails.
+ *
+ * @param {string[]} packFiles
+ */
+function cleanupPackFiles (packFiles) {
+  for (const packFile of new Set(packFiles)) {
+    const filesToRemove = packFile.endsWith('.pack')
+      ? [packFile, `${packFile.slice(0, -5)}.idx`]
+      : [packFile]
+
+    for (const filePath of filesToRemove) {
+      try {
+        fs.rmSync(filePath, { force: true })
+      } catch (err) {
+        log.debug('Failed to clean up temporary packfile %s: %s', filePath, err.message)
+      }
+    }
+  }
+}
+
 function generateAndUploadPackFiles ({
   url,
   isEvpProxy,
@@ -207,10 +237,11 @@ function generateAndUploadPackFiles ({
   commitsToUpload,
   repositoryUrl,
   headCommit,
+  gitRoot,
 }, callback) {
   log.debug('There are %s commits to upload', commitsToUpload.length)
 
-  const packFilesToUpload = generatePackFilesForCommits(commitsToUpload)
+  const packFilesToUpload = generatePackFilesForCommits(commitsToUpload, gitRoot)
 
   log.debug('Uploading %s packfiles.', packFilesToUpload.length)
 
@@ -226,6 +257,7 @@ function generateAndUploadPackFiles ({
     totalUploadedBytes += byteLength
     if (err || packFileIndex === packFilesToUpload.length) {
       distributionMetric(TELEMETRY_GIT_REQUESTS_OBJECT_PACKFILES_BYTES, {}, totalUploadedBytes)
+      cleanupPackFiles(packFilesToUpload)
       return callback(err)
     }
     return uploadPackFile(
@@ -261,39 +293,81 @@ function generateAndUploadPackFiles ({
  * @param {EvpProxyConfiguration} evpProxyConfiguration
  * @param {string | undefined} configRepositoryUrl repository URL from the configuration, if set
  * @param {(error?: Error | null) => void} callback
- * @returns {void}
+ * @param {string=} configCommitSha
+ * @param {string=} gitRoot
+ * @param {() => void} [onHistoryReady] Called once any shallow-history recovery has finished (before packfile upload)
  */
-function sendGitMetadata (url, { isEvpProxy, evpProxyPrefix }, configRepositoryUrl, callback) {
+function sendGitMetadata (url, { isEvpProxy, evpProxyPrefix }, configRepositoryUrl, callback,
+  configCommitSha, gitRoot = process.cwd(), onHistoryReady) {
+  let historyReadyCalled = false
+  const notifyHistoryReady = () => {
+    if (historyReadyCalled) return
+    historyReadyCalled = true
+    onHistoryReady?.()
+  }
+  const done = (err) => {
+    notifyHistoryReady()
+    callback(err)
+  }
+
   if (!isGitAvailable()) {
-    return callback(new Error('Git is not available'))
+    return done(new Error('Git is not available'))
+  }
+  if (!hasGitRepository(gitRoot)) {
+    return done(Object.assign(new Error('Selected Git commit is unavailable'), {
+      code: 'ERR_GIT_COMMIT_UNAVAILABLE',
+    }))
   }
   let repositoryUrl = configRepositoryUrl
   if (!repositoryUrl) {
-    repositoryUrl = getRepositoryUrl()
+    repositoryUrl = getRepositoryUrl(gitRoot)
   }
 
+  repositoryUrl = filterSensitiveInfoFromRepository(repositoryUrl)
   log.debug('Uploading git history for repository', repositoryUrl)
 
-  if (!repositoryUrl) {
-    return callback(new Error('Repository URL is empty'))
+  if (!repositoryUrl || !validateGitRepositoryUrl(repositoryUrl)) {
+    return done(new Error('Repository URL is empty'))
   }
 
-  let latestCommits = getLatestCommits()
+  let latestCommits = getLatestCommits(configCommitSha, gitRoot)
+  let recoveredSelectedCommit = false
+  const unshallowEnabled = getConfig().testOptimization.DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED
+  if (!latestCommits.length && unshallowEnabled &&
+    validateGitCommitSha(configCommitSha)) {
+    if (isShallowRepository(true, gitRoot)) unshallowRepository(false, configCommitSha, gitRoot)
+    else fetchHeadCommitSha(configCommitSha, false, gitRoot)
+    latestCommits = getLatestCommits(configCommitSha, gitRoot)
+    recoveredSelectedCommit = true
+  }
+  if (!latestCommits.length) {
+    return done(Object.assign(new Error('Selected Git commit is unavailable'), {
+      code: 'ERR_GIT_COMMIT_UNAVAILABLE',
+    }))
+  }
+  if (recoveredSelectedCommit || !unshallowEnabled || !isShallowRepository(false, gitRoot)) {
+    notifyHistoryReady()
+  }
   log.debug('There were %s commits since last month.', latestCommits.length)
 
   const getOnFinishGetCommitsToUpload = (hasCheckedShallow) => (err, commitsToUpload) => {
     if (err) {
-      return callback(err)
+      return done(err)
     }
 
     if (!commitsToUpload.length) {
       log.debug('No commits to upload')
-      return callback(null)
+      return done(null)
     }
 
-    // If it has already unshallowed or the clone is not shallow, we move on
-    if (hasCheckedShallow || !isShallowRepository()) {
-      const [headCommit] = latestCommits
+    // If it has already unshallowed, unshallowing is disabled, or the clone is not shallow, we move on
+    if (
+      hasCheckedShallow ||
+      !getConfig().testOptimization.DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED ||
+      !isShallowRepository(false, gitRoot)
+    ) {
+      notifyHistoryReady()
+      const headCommit = configCommitSha || latestCommits[0]
       return generateAndUploadPackFiles({
         url,
         isEvpProxy,
@@ -301,22 +375,23 @@ function sendGitMetadata (url, { isEvpProxy, evpProxyPrefix }, configRepositoryU
         commitsToUpload,
         repositoryUrl,
         headCommit,
-      }, callback)
+        gitRoot,
+      }, done)
     }
     // Otherwise we unshallow and get commits to upload again
     log.debug('It is shallow clone, unshallowing...')
-    if (getConfig().testOptimization.DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED) {
-      unshallowRepository(false)
-    }
+    unshallowRepository(false, configCommitSha, gitRoot)
+    notifyHistoryReady()
 
     // The latest commits change after unshallowing
-    latestCommits = getLatestCommits()
+    latestCommits = getLatestCommits(configCommitSha, gitRoot)
     getCommitsToUpload({
       url,
       repositoryUrl,
       latestCommits,
       isEvpProxy,
       evpProxyPrefix,
+      gitRoot,
     }, getOnFinishGetCommitsToUpload(true))
   }
 
@@ -326,7 +401,8 @@ function sendGitMetadata (url, { isEvpProxy, evpProxyPrefix }, configRepositoryU
     latestCommits,
     isEvpProxy,
     evpProxyPrefix,
-  }, getOnFinishGetCommitsToUpload(false))
+    gitRoot,
+  }, getOnFinishGetCommitsToUpload(recoveredSelectedCommit))
 }
 
 module.exports = {

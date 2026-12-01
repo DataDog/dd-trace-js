@@ -9,6 +9,7 @@ const sinon = require('sinon')
 
 // Channels the addHook wrapper feeds. The unit tests subscribe to each in turn
 // to exercise the wrapper's slow paths without spinning up a real fastify server.
+const handleChannel = dc.channel('apm:fastify:request:handle')
 const errorChannel = dc.channel('apm:fastify:middleware:error')
 const cookieParserReadCh = dc.channel('datadog:fastify-cookie:read:finish')
 const callbackFinishCh = dc.channel('datadog:fastify:callback:execute')
@@ -60,6 +61,30 @@ describe('fastify instrumentation (unit)', () => {
 
     return { app: fakeApp, registered, internalByName }
   }
+
+  it('forwards the request and public route configuration', () => {
+    const config = { example: true }
+    const { internalByName } = buildWrappedAddHook()
+    const request = { raw: {}, params: { id: '42' }, routeOptions: { url: '/items/:id?', config } }
+    const reply = { raw: {} }
+    const done = sinon.spy()
+    const receive = sinon.spy()
+    handleChannel.subscribe(receive)
+    try {
+      internalByName('onRequest')[0](request, reply, done)
+      sinon.assert.calledOnce(done)
+      sinon.assert.calledOnce(receive)
+      assert.deepEqual(receive.firstCall.args[0], {
+        req: request.raw,
+        res: reply.raw,
+        request,
+        routeOptions: request.routeOptions,
+        routeConfig: config,
+      })
+    } finally {
+      handleChannel.unsubscribe(receive)
+    }
+  })
 
   describe('addHook fast path (no channel subscribers)', () => {
     it('forwards the user hook with the original done callback', () => {
@@ -656,6 +681,63 @@ describe('fastify instrumentation (unit)', () => {
       sinon.assert.calledOnce(preValidationDone)
       // No ctx means nothing to publish on, so the param channel stays untouched.
       sinon.assert.notCalled(queryListener)
+    })
+  })
+
+  describe('preHandler body publishing', () => {
+    const subscriptions = []
+
+    afterEach(() => {
+      while (subscriptions.length > 0) {
+        const { channel, listener } = subscriptions.pop()
+        channel.unsubscribe(listener)
+      }
+    })
+
+    function publishedBodies (body) {
+      const listener = sinon.stub()
+      bodyParserReadCh.subscribe(listener)
+      subscriptions.push({ channel: bodyParserReadCh, listener })
+
+      const { internalByName } = buildWrappedAddHook()
+      const [preHandlerFn] = internalByName('preHandler')
+      const done = sinon.stub()
+      preHandlerFn({ body }, { send: sinon.stub() }, done)
+      sinon.assert.calledOnce(done)
+
+      return listener.getCalls().map(call => call.args[0].body)
+    }
+
+    it('publishes non-empty bodies of every supported type', () => {
+      const object = { a: 1 }
+      const array = [1]
+      const buffer = Buffer.from('a')
+      const typedArray = new Uint8Array(1)
+
+      assert.deepStrictEqual(publishedBodies(object), [object])
+      assert.deepStrictEqual(publishedBodies(array), [array])
+      assert.deepStrictEqual(publishedBodies(buffer), [buffer])
+      assert.deepStrictEqual(publishedBodies(typedArray), [typedArray])
+      assert.deepStrictEqual(publishedBodies('a'), ['a'])
+    })
+
+    it('does not publish empty or primitive bodies', () => {
+      for (const body of [undefined, null, '', {}, [], Buffer.alloc(0), new Uint8Array(0), 0, 1, true]) {
+        assert.deepStrictEqual(publishedBodies(body), [], String(body))
+      }
+    })
+
+    it('publishes large string, array and binary bodies without enumerating their elements', () => {
+      const size = 64 * 1024 * 1024
+      const string = 'A'.repeat(size)
+      const buffer = Buffer.alloc(size)
+      const typedArray = new Uint8Array(size)
+      const array = new Array(size)
+
+      assert.strictEqual(publishedBodies(string)[0], string)
+      assert.strictEqual(publishedBodies(buffer)[0], buffer)
+      assert.strictEqual(publishedBodies(typedArray)[0], typedArray)
+      assert.strictEqual(publishedBodies(array)[0], array)
     })
   })
 

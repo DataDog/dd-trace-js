@@ -1,6 +1,8 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { once } = require('node:events')
+const http = require('node:http')
 const { promisify } = require('node:util')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
@@ -12,6 +14,7 @@ const agent = require('../../dd-trace/test/plugins/agent')
 const id = require('../../dd-trace/src/id')
 const { computePathwayHash } = require('../../dd-trace/src/datastreams/pathway')
 const { ENTRY_PARENT_HASH } = require('../../dd-trace/src/datastreams/processor')
+const processTags = require('../../dd-trace/src/process-tags')
 const propagationHash = require('../../dd-trace/src/propagation-hash')
 const helpers = require('./kinesis_helpers')
 const { callViaPromise, setup, withAwsSdkVersions } = require('./spec_helpers')
@@ -25,30 +28,40 @@ describe('Kinesis', function () {
   this.timeout(10000)
   setup()
 
-  withAwsSdkVersions((version, moduleName, resolvedVersion) => {
+  withAwsSdkVersions('@aws-sdk/client-kinesis', (version, moduleName, resolvedVersion) => {
     let AWS
     let kinesis
     let tracer
 
-    const kinesisClientName = moduleName === '@aws-sdk/smithy-client' ? '@aws-sdk/client-kinesis' : 'aws-sdk'
+    const kinesisClientName = moduleName !== 'aws-sdk' ? '@aws-sdk/client-kinesis' : 'aws-sdk'
     // AWS SDK v2 added `.promise()` in 2.3.0; older v2 releases have no promise API to exercise.
-    const promisesSupported = moduleName === '@aws-sdk/smithy-client' || semver.gte(resolvedVersion, '2.3.0')
+    const promisesSupported = moduleName !== 'aws-sdk' || semver.gte(resolvedVersion, '2.3.0')
 
-    function createResources (streamName, cb) {
-      AWS = require(`../../../versions/${kinesisClientName}@${version}`).get()
-
+    /**
+     * @param {string} endpoint
+     */
+    function createKinesisClient (endpoint) {
       const params = {
-        endpoint: 'http://127.0.0.1:4566',
+        endpoint,
         region: 'us-east-1',
       }
 
-      if (moduleName === '@aws-sdk/smithy-client') {
+      if (moduleName !== 'aws-sdk') {
         const { NodeHttpHandler } = require(`../../../versions/@aws-sdk/node-http-handler@${version}`).get()
 
         params.requestHandler = new NodeHttpHandler()
       }
 
-      kinesis = new AWS.Kinesis(params)
+      return new AWS.Kinesis(params)
+    }
+
+    /**
+     * @param {string} streamName
+     * @param {(error?: Error) => void} cb
+     */
+    function createResources (streamName, cb) {
+      AWS = require(`../../../versions/${kinesisClientName}@${version}`).get()
+      kinesis = createKinesisClient('http://127.0.0.1:4566')
 
       kinesis.createStream({
         StreamName: streamName,
@@ -76,13 +89,15 @@ describe('Kinesis', function () {
 
         streamNameDSM = `MyStreamDSM-${id()}`
 
-        const phash = propagationHash.getHash()
+        const processTagsForHash = propagationHash.isEnabled() ? processTags.serialized : undefined
+        const containerTagsHash = propagationHash.getContainerTagsHash()
         const producerHash = computePathwayHash(
           'test',
           'tester',
           ['direction:out', 'topic:' + streamNameDSM, 'type:kinesis'],
           ENTRY_PARENT_HASH,
-          phash
+          processTagsForHash,
+          containerTagsHash
         )
 
         expectedProducerHash = producerHash.readBigUInt64LE(0).toString()
@@ -91,7 +106,8 @@ describe('Kinesis', function () {
           'tester',
           ['direction:in', 'topic:' + streamNameDSM, 'type:kinesis'],
           producerHash,
-          phash
+          processTagsForHash,
+          containerTagsHash
         ).readBigUInt64LE(0).toString()
 
         createResources(streamNameDSM, done)
@@ -181,6 +197,60 @@ describe('Kinesis', function () {
         })
       }
 
+      if (helpers.sendsStreamArn(kinesisClientName, version)) {
+        describe('when the consumer addresses the stream by ARN', () => {
+          let streamArn
+          let record
+
+          beforeEach(async () => {
+            const { StreamDescription } = await callViaPromise(kinesis, 'describeStream', { StreamName: streamNameDSM })
+            streamArn = StreamDescription.StreamARN
+            record = await callViaPromise(kinesis, 'putRecord', {
+              PartitionKey: id().toString(),
+              Data: helpers.dataBuffer,
+              StreamName: streamNameDSM,
+            })
+          })
+
+          function expectConsumerPathwayHash () {
+            return agent.assertSomeTraces(traces => {
+              const span = traces.flat().find(span => span.name === 'aws.response')
+              assert.ok(span)
+              assert.strictEqual(span.meta['pathway.hash'], expectedConsumerHash)
+            }, { timeoutMs: 10000 })
+          }
+
+          it('sets the DSM topic of promise-based getRecords polls', async () => {
+            const tracePromise = expectConsumerPathwayHash()
+
+            const { ShardIterator } = await callViaPromise(kinesis, 'getShardIterator', {
+              ShardId: record.ShardId,
+              ShardIteratorType: 'AT_SEQUENCE_NUMBER',
+              StartingSequenceNumber: record.SequenceNumber,
+              StreamARN: streamArn,
+            })
+            await Promise.all([
+              tracePromise,
+              callViaPromise(kinesis, 'getRecords', { ShardIterator, Limit: 1 }),
+            ])
+          })
+
+          it('sets the DSM topic of callback-based getRecords polls', done => {
+            expectConsumerPathwayHash().then(done, done)
+
+            kinesis.getShardIterator({
+              ShardId: record.ShardId,
+              ShardIteratorType: 'AT_SEQUENCE_NUMBER',
+              StartingSequenceNumber: record.SequenceNumber,
+              StreamARN: streamArn,
+            }, (err, data) => {
+              if (err) return done(err)
+              kinesis.getRecords({ ShardIterator: data.ShardIterator, Limit: 1 }, () => {})
+            })
+          })
+        })
+      }
+
       it('injects DSM pathway hash during Kinesis putRecord to the span', done => {
         let putRecordSpanMeta = {}
         agent.assertSomeTraces(traces => {
@@ -199,25 +269,66 @@ describe('Kinesis', function () {
       })
 
       it('records no DSM checkpoint when context plus the partition key would exceed the default cap', async () => {
-        const partitionKey = 'p'.repeat(256)
-        const data = Buffer.from(JSON.stringify({
-          myData: 'a'.repeat(KINESIS_DEFAULT_MAX_RECORD_BYTES - 500),
-        }))
+        const requestTargets = []
         /**
-         * @param {unknown} traces
+         * @param {import('node:http').IncomingMessage} request
+         * @param {import('node:http').ServerResponse} response
          */
-        const assertNoPathwayHash = traces => {
-          const span = /** @type {EncodedTraces} */ (traces)[0][0]
-          assert.match(span.resource, /^putRecord/)
-          assert.strictEqual(span.meta['pathway.hash'], undefined)
+        function respondToPutRecord (request, response) {
+          requestTargets.push(request.headers['x-amz-target'])
+          request.resume()
+          request.once('end', () => {
+            response.writeHead(200, {
+              connection: 'close',
+              'content-type': 'application/x-amz-json-1.1',
+              'x-amzn-requestid': 'test-request',
+            })
+            response.end(JSON.stringify({
+              SequenceNumber: '1',
+              ShardId: 'shardId-000000000000',
+            }))
+          })
         }
-        const tracePromise = agent.assertSomeTraces(assertNoPathwayHash, { spanResourceMatch: /^putRecord/ })
-        const params = { Data: data, PartitionKey: partitionKey, StreamName: streamNameDSM }
-        const requestPromise = promisesSupported
-          ? callViaPromise(kinesis, 'putRecord', params)
-          : promisify(kinesis.putRecord.bind(kinesis))(params)
 
-        await Promise.all([tracePromise, requestPromise])
+        const server = http.createServer(respondToPutRecord)
+        server.listen(0, '127.0.0.1')
+        await once(server, 'listening')
+        const address = server.address()
+        assert.notStrictEqual(address, null, 'Kinesis test server must have a listening address')
+        assert.strictEqual(typeof address, 'object', 'Kinesis test server must listen on a TCP port')
+        const testKinesis = createKinesisClient(`http://127.0.0.1:${address.port}`)
+
+        try {
+          const partitionKey = 'p'.repeat(256)
+          const data = Buffer.from(JSON.stringify({
+            myData: 'a'.repeat(KINESIS_DEFAULT_MAX_RECORD_BYTES - 500),
+          }))
+          /**
+           * @param {unknown} traces
+           */
+          const assertNoPathwayHash = traces => {
+            const span = /** @type {EncodedTraces} */ (traces)[0][0]
+            assert.match(span.resource, /^putRecord/)
+            assert.strictEqual(span.meta['pathway.hash'], undefined)
+          }
+          const tracePromise = agent.assertSomeTraces(assertNoPathwayHash, { spanResourceMatch: /^putRecord/ })
+          const params = { Data: data, PartitionKey: partitionKey, StreamName: streamNameDSM }
+          let requestPromise
+          if (promisesSupported) {
+            requestPromise = callViaPromise(testKinesis, 'putRecord', params)
+          } else {
+            const putRecordAsync = promisify(testKinesis.putRecord.bind(testKinesis))
+            requestPromise = putRecordAsync(params)
+          }
+
+          await Promise.all([tracePromise, requestPromise])
+          assert.deepStrictEqual(requestTargets, ['Kinesis_20131202.PutRecord'])
+        } finally {
+          const closePromise = once(server, 'close')
+          server.close()
+          testKinesis.destroy?.()
+          await closePromise
+        }
       })
 
       it('emits DSM stats to the agent during Kinesis putRecord', done => {

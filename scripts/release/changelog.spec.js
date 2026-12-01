@@ -6,19 +6,11 @@ const { appendChangedPaths, createReleaseChangelog, isInternalOnly } = require('
 
 /**
  * @param {number} number
- * @returns {string}
  */
 const prLink = (number) => `[#${number}](https://github.com/DataDog/dd-trace-js/pull/${number})`
 
 /**
  * @param {string} login
- * @returns {string}
- */
-const contributorLink = (login) => `[@${login}](https://github.com/${login})`
-
-/**
- * @param {string} login
- * @returns {string}
  */
 const avatar = (login) => `[<img src="https://github.com/${login}.png?size=48" width="24" height="24" ` +
   `alt="@${login}" title="@${login}" />](https://github.com/${login})`
@@ -181,10 +173,10 @@ describe('release changelog', () => {
     assert.strictEqual(changelog.markdown, [
       '### Breaking Changes',
       `- **Dependencies:** Bump eslint from 9.0.0 to 10.0.0 ${prLink(9003)}`,
-      `- **OpenTelemetry:** Remove legacy propagation mode ${prLink(9002)} — by ${contributorLink('bob')}`,
+      `- **OpenTelemetry:** Remove legacy propagation mode ${prLink(9002)}`,
       '',
       '### Fixes',
-      `- **General:** Keep existing behavior stable ${prLink(9001)} — by ${contributorLink('alice')}`,
+      `- **General:** Keep existing behavior stable ${prLink(9001)}`,
       '',
       '### Contributors',
       '',
@@ -255,6 +247,18 @@ describe('release changelog', () => {
       '',
       '### Fixes',
       '- **General:** Keep request tagging stable',
+      '',
+    ].join('\n'))
+  })
+
+  it('normalizes repeated whitespace before pull request numbers', () => {
+    const changelog = createReleaseChangelog([
+      { sha: 'abc001', subject: 'fix: trim release-note whitespace   (#1234)' },
+    ])
+
+    assert.strictEqual(changelog.markdown, [
+      '### Fixes',
+      `- **General:** Trim release-note whitespace ${prLink(1234)}`,
       '',
     ].join('\n'))
   })
@@ -441,47 +445,47 @@ describe('release changelog', () => {
       {
         sha: 'abc001',
         subject: 'chore(deps): bump form-data from 4.0.5 to 4.0.6 (#8918)',
-        files: ['package.json', 'yarn.lock'],
+        files: ['package.json', 'bun.lock'],
       },
       {
         sha: 'abc002',
         subject: 'chore(deps): bump protobufjs from 8.4.2 to 8.6.0 in /vendor in the ' +
           'vendor-minor-and-patch-dependencies group across 1 directory (#8851)',
-        files: ['vendor/package.json', 'vendor/package-lock.json'],
+        files: ['vendor/package.json', 'vendor/bun.lock'],
       },
       {
         sha: 'abc003',
         subject: 'chore(deps): bump the runtime-minor-and-patch-dependencies group across 1 directory ' +
           'with 3 updates (#8920)',
-        files: ['package.json', 'yarn.lock'],
+        files: ['package.json', 'bun.lock'],
       },
       {
         sha: 'abc004',
         subject: 'chore(deps-dev): bump the dev-minor-and-patch-dependencies group across 1 directory ' +
           'with 4 updates (#8854)',
         contributors: [{ name: '@dependabot', login: 'dependabot' }],
-        files: ['package.json', 'yarn.lock'],
+        files: ['package.json', 'bun.lock'],
       },
       {
         sha: 'abc005',
         subject: 'chore(deps): bump @anthropic-ai/sdk from 0.101.0 to 0.102.0 in ' +
           '/packages/dd-trace/test/plugins/versions in the ai-and-llm group across 1 directory (#8852)',
-        files: ['packages/dd-trace/test/plugins/versions/package.json', 'yarn.lock'],
+        files: ['packages/dd-trace/test/plugins/versions/package.json'],
       },
       {
         sha: 'abc006',
         subject: 'chore(deps): bump the serverless group across 1 directory with 8 updates (#8929)',
-        files: ['integration-tests/serverless/package.json', 'yarn.lock'],
+        files: ['integration-tests/serverless/package.json', 'integration-tests/serverless/package-lock.json'],
       },
       {
         sha: 'abc007',
         subject: 'chore(deps): bump markdown-it from 14.1.1 to 14.2.0 in /docs (#8932)',
-        files: ['docs/package.json', 'yarn.lock'],
+        files: ['docs/package.json', 'docs/bun.lock'],
       },
       {
         sha: 'abc008',
         subject: 'chore(deps): refresh transitive dependencies (#8933)',
-        files: ['yarn.lock'],
+        files: ['bun.lock'],
       },
     ])
 
@@ -515,12 +519,15 @@ describe('release changelog', () => {
     ))
   })
 
-  it('credits authors and co-authors on each change and in the contributor footer', () => {
+  it('renders only linked contributors and prefers them over name-only duplicates', () => {
     const changelog = createReleaseChangelog([
       {
         sha: 'abc001',
         subject: 'feat(appsec): add thing (#1)',
-        contributors: [{ name: '@Zoe', login: 'Zoe' }],
+        contributors: [
+          { name: 'alice' },
+          { name: '@Zoe', login: 'Zoe' },
+        ],
       },
       {
         sha: 'abc002',
@@ -529,6 +536,7 @@ describe('release changelog', () => {
           { name: '@alice', login: 'alice' },
           { name: '@bob', login: 'bob' },
           { name: '@Zoe', login: 'Zoe' },
+          { name: 'bob' },
           { name: 'Jane Doe' },
         ],
       },
@@ -536,20 +544,19 @@ describe('release changelog', () => {
 
     assert.strictEqual(changelog.markdown, [
       '### Features',
-      `- **AppSec:** Add thing ${prLink(1)} — by ${contributorLink('Zoe')}`,
+      `- **AppSec:** Add thing ${prLink(1)}`,
       '',
       '### Fixes',
-      `- **Profiling:** Fix thing ${prLink(2)} — by ${contributorLink('alice')}, ${contributorLink('bob')}, ` +
-        `${contributorLink('Zoe')}, Jane Doe`,
+      `- **Profiling:** Fix thing ${prLink(2)}`,
       '',
       '### Contributors',
       '',
-      `${avatar('alice')} ${avatar('bob')} ${avatar('Zoe')} Jane Doe`,
+      `${avatar('alice')} ${avatar('bob')} ${avatar('Zoe')}`,
       '',
     ].join('\n'))
   })
 
-  it('escapes Markdown in contributors without GitHub accounts', () => {
+  it('omits the contributor footer without GitHub accounts', () => {
     const changelog = createReleaseChangelog([
       {
         sha: 'abc001',
@@ -558,14 +565,9 @@ describe('release changelog', () => {
       },
     ])
 
-    const contributor = String.raw`\[Jane\]\(https\:\/\/example\.com\)`
     assert.strictEqual(changelog.markdown, [
       '### Fixes',
-      `- **General:** Fix thing ${prLink(1)} — by ${contributor}`,
-      '',
-      '### Contributors',
-      '',
-      contributor,
+      `- **General:** Fix thing ${prLink(1)}`,
       '',
     ].join('\n'))
   })

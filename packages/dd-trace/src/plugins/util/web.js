@@ -13,8 +13,16 @@ const { storage } = require('../../../../datadog-core')
 const legacyStorage = storage('legacy')
 const urlFilter = require('./urlfilter')
 const { createInferredProxySpan, finishInferredProxySpan } = require('./inferred_proxy')
+const { getServerStatusValidator } = require('./status-validator')
 const { extractURL, obfuscateQs, getQsObfuscator, calculateHttpEndpoint } = require('./url')
-const { NETWORK_PEER_ADDRESS } = require('./http-otel-semantics')
+const {
+  HTTP_STATUS_ERROR,
+  INSTRUMENTATION_HTTP_RESOURCE,
+  isInstrumentationOwnedResource,
+  NETWORK_PEER_ADDRESS,
+  otelHttpResourceName,
+  setInstrumentationHttpResource,
+} = require('./http-otel-semantics')
 
 const WEB = types.WEB
 const SERVER = kinds.SERVER
@@ -34,12 +42,6 @@ const HTTP_CLIENT_IP = tags.HTTP_CLIENT_IP
 const MANUAL_DROP = tags.MANUAL_DROP
 
 const contexts = new WeakMap()
-const requests = new WeakMap()
-const statusCodeRangesPattern = /^[1-5]\d{2}(?:-[1-5]\d{2})?(?:,[1-5]\d{2}(?:-[1-5]\d{2})?)*$/
-const whitespacePattern = /\s/g
-const MAX_HTTP_STATUS_CODE = 599
-
-/** @typedef {(code: number) => boolean} StatusValidator */
 
 // TODO: change this to no longer rely on creating a dummy plugin to be able to access startSpan
 function createWebPlugin (tracer, config = {}) {
@@ -65,7 +67,7 @@ const web = {
   // Ensure the configuration has the correct structure and defaults.
   normalizeConfig (config) {
     const headers = getHeadersToRecord(config)
-    const validateStatus = getStatusValidator(config)
+    const validateStatus = getServerStatusValidator(config)
     const hooks = getHooks(config)
     const filter = urlFilter.getFilter(config)
     const middleware = getMiddlewareSetting(config)
@@ -133,7 +135,6 @@ const web = {
     context.tracer = tracer
     context.span = span
     context.res = res
-    requests.set(span, req)
 
     this.setConfig(req, config)
     addRequestTags(context, this.TYPE)
@@ -150,9 +151,27 @@ const web = {
   setRoute (req, path) {
     const context = contexts.get(req)
 
-    if (!context) return
+    if (!context?.span) return
 
+    if (!path || !context.config?.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
+      context.paths = [path]
+      return
+    }
+
+    const spanContext = context.span.context()
+    const currentRoute = spanContext.getTag(HTTP_ROUTE)
+    const publishedRoute = context.paths.length > 1 ? context.paths.join('') : context.paths[0]
     context.paths = [path]
+    // Publish before finish because downstream requests can trigger sampling inside the handler.
+    // Replace only values this context owns, so an upstream route still wins.
+    let route = currentRoute
+    if (currentRoute === undefined || currentRoute === publishedRoute) {
+      route = path
+      context.span.setTag(HTTP_ROUTE, path)
+    }
+    if (ownsResource(spanContext)) {
+      setInstrumentationHttpResource(context.span, otelHttpResourceName(req.method, route))
+    }
   },
 
   // Remove the current route segment.
@@ -210,6 +229,22 @@ const web = {
     return context ? context.span : null
   },
 
+  /** @param {import('../../opentracing/span') | undefined} span */
+  rootFromSpan (span) {
+    if (!span) return
+
+    const started = span.context()._trace.started
+    while (span) {
+      const context = span.context()
+      if (context.getTag(SPAN_KIND) === SERVER && typeof context.getTag(HTTP_URL) === 'string') return span
+
+      const parentId = context._parentId
+      if (!parentId) return
+      span = started.find(parent => parent.context()._spanId === parentId)
+    }
+    return span
+  },
+
   // Return the active span.
   active (req) {
     const context = contexts.get(req)
@@ -258,10 +293,16 @@ const web = {
 
     if (!spanHasExistingError && !isValidStatusCode) {
       span.setTag(ERROR, error || true)
+      if (context.config.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
+        span.setTag(HTTP_STATUS_ERROR, String(statusCode))
+      }
     }
 
     if (inferredProxySpan && !inferredSpanHasExistingError && !isValidStatusCode) {
       inferredProxySpan.setTag(ERROR, error || true)
+      if (context.config.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
+        inferredProxySpan.setTag(HTTP_STATUS_ERROR, String(statusCode))
+      }
     }
   },
 
@@ -292,8 +333,7 @@ const web = {
     if (context.finished && !req.stream) return
 
     // `addRequestTags` is idempotent: in the normal HTTP path it ran during
-    // `web.startSpan`. Serverless callers (e.g. Azure Functions) skip
-    // `web.startSpan` and rely on this call to do the request-side work.
+    // `web.startSpan`, and this call applies any framework config installed afterwards.
     addRequestTags(context, spanType)
     // Configured-header tagging runs at finish time. Framework plugins
     // (connect, express, ...) install their own config via `setFramework`
@@ -318,7 +358,6 @@ const web = {
     web.finishMiddleware(context)
 
     web.finishSpan(context, spanType)
-    requests.delete(context.span)
 
     finishInferredProxySpan(context)
   },
@@ -328,28 +367,21 @@ const web = {
     const writeHead = res.writeHead
 
     return function (statusCode, statusMessage, headers) {
-      // CORS preflight tagging only matters for OPTIONS requests. Skip the
-      // getHeaders() spread + isOriginAllowed work entirely for the common
-      // GET / POST / etc. case. Node's http module passes `req.method`
-      // through unchanged, so all standard methods are uppercase; the
-      // `toLowerCase` fallback covers any non-standard caller.
       if (req.method === 'OPTIONS' || req.method.toLowerCase() === 'options') {
-        headers = typeof statusMessage === 'string' ? headers : statusMessage
-        headers = { ...res.getHeaders(), ...headers }
-
-        if (isOriginAllowed(req, headers)) {
-          addAllowHeaders(req, res, headers)
+        const headerIndex = typeof statusMessage === 'string' || headers != null ? 2 : 1
+        const updatedHeaders = addAllowHeaders(req, res, arguments[headerIndex])
+        if (updatedHeaders) {
+          arguments[headerIndex] = updatedHeaders
+          const result = writeHead.apply(this, arguments)
+          if (context.config.headers.length > 0) context.responseHeaders = updatedHeaders
+          return result
         }
       }
-
       return writeHead.apply(this, arguments)
     }
   },
   getContext (req) {
     return contexts.get(req)
-  },
-  getRequest (span) {
-    return requests.get(span)
   },
   setRouteOrEndpointTag (req) {
     const context = contexts.get(req)
@@ -372,10 +404,33 @@ function normalizeHeadersCarrier (headers) {
   return carrier
 }
 
+/**
+ * @param {import('node:http').IncomingMessage} req
+ * @param {import('node:http').ServerResponse | import('node:http2').Http2ServerResponse} res
+ * @param {ResponseHeaders} headers
+ */
 function addAllowHeaders (req, res, headers) {
-  const allowHeaders = splitHeader(headers['access-control-allow-headers'])
+  if (!req.headers.origin || !req.headers['access-control-request-headers'] ||
+      res.headersSent || res.stream?.destroyed || res.stream?.closed) return
+
+  const originKey = findHeader(headers, 'access-control-allow-origin')
+  const allowOrigin = originKey === undefined
+    ? res.getHeader('access-control-allow-origin')
+    : getHeaderValue(headers, originKey)
+  if (allowOrigin !== '*' && allowOrigin !== req.headers.origin) return
+
+  const allowKey = findHeader(headers, 'access-control-allow-headers')
+  const existing = allowKey === undefined
+    ? res.getHeader('access-control-allow-headers')
+    : getHeaderValue(headers, allowKey)
+  if (allowKey !== undefined && existing == null) return
+
+  const allowHeaders = splitHeader(existing)
   const requestHeaders = splitHeader(req.headers['access-control-request-headers'])
   const contextHeaders = [
+    'baggage',
+    'traceparent',
+    'tracestate',
     'x-datadog-origin',
     'x-datadog-parent-id',
     'x-datadog-sampled', // Deprecated, but still accept it in case it's sent.
@@ -391,19 +446,69 @@ function addAllowHeaders (req, res, headers) {
   }
 
   if (allowHeaders.length > 0) {
-    res.setHeader('access-control-allow-headers', uniq(allowHeaders).join(','))
+    const value = uniq(allowHeaders).join(',')
+    if (headers) return setAllowHeaders(headers, allowKey, value)
+    res.setHeader('access-control-allow-headers', value)
   }
 }
 
-function isOriginAllowed (req, headers) {
-  const origin = req.headers.origin
-  const allowOrigin = headers['access-control-allow-origin']
+/** @typedef {import('node:http').OutgoingHttpHeader} HeaderValue */
+/** @typedef {import('node:http').OutgoingHttpHeaders | Array<HeaderValue | [string, HeaderValue]>} ResponseHeaders */
 
-  return origin && (allowOrigin === '*' || allowOrigin === origin)
+/**
+ * @param {ResponseHeaders} headers
+ * @param {string} name
+ */
+function findHeader (headers, name) {
+  if (!headers) return
+  if (Array.isArray(headers)) {
+    const tuples = Array.isArray(headers[0])
+    for (let i = headers.length - (tuples ? 1 : 2); i >= 0; i -= tuples ? 1 : 2) {
+      const key = tuples ? headers[i][0] : headers[i]
+      if (typeof key === 'string' && key.toLowerCase() === name) return tuples ? i : i + 1
+    }
+  } else {
+    const keys = Object.keys(headers)
+    for (let i = keys.length - 1; i >= 0; i--) {
+      if (keys[i].toLowerCase() === name) return keys[i]
+    }
+  }
+}
+
+/**
+ * @param {ResponseHeaders} headers
+ * @param {string | number} key
+ */
+function getHeaderValue (headers, key) {
+  return Array.isArray(headers) && Array.isArray(headers[0]) ? headers[key][1] : headers[key]
+}
+
+/**
+ * @param {ResponseHeaders} headers
+ * @param {string | number | undefined} key
+ * @param {string} value
+ */
+function setAllowHeaders (headers, key, value) {
+  if (Array.isArray(headers)) {
+    const result = []
+    const tuples = Array.isArray(headers[0])
+    // Native writeHead ignores custom array iterators.
+    for (let i = 0; i < headers.length; i++) result.push(headers[i])
+    if (key !== undefined) {
+      result[key] = tuples ? [headers[key][0], value] : value
+    } else if (tuples) {
+      result.push(['access-control-allow-headers', value])
+    } else {
+      result.push('access-control-allow-headers', value)
+    }
+    return result
+  }
+  return { ...headers, [key ?? 'access-control-allow-headers']: value }
 }
 
 function splitHeader (str) {
-  return typeof str === 'string' ? str.split(',').map((header) => header.trim()) : []
+  if (Array.isArray(str)) str = str.join(',')
+  return str === undefined ? [] : String(str).split(',').map((header) => header.trim())
 }
 
 function addRequestTags (context, spanType) {
@@ -434,6 +539,10 @@ function addRequestTags (context, spanType) {
   // other HTTP attributes, which are renamed centrally in span_format) it is set
   // here directly when OTel semantics are enabled.
   if (config.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
+    // Claim the resource before propagation can sample it.
+    if (ownsResource(spanContext)) {
+      setInstrumentationHttpResource(span, otelHttpResourceName(req.method))
+    }
     const peerAddress = req.socket?.remoteAddress
     if (peerAddress) span.setTag(NETWORK_PEER_ADDRESS, peerAddress)
   }
@@ -506,17 +615,39 @@ function applyRouteOrEndpointTag (context) {
   span.setTag(HTTP_ENDPOINT, endpoint)
 }
 
+/**
+ * @param {import('../../opentracing/span_context')} spanContext
+ */
+function ownsResource (spanContext) {
+  return isInstrumentationOwnedResource(
+    spanContext.getTag(RESOURCE_NAME),
+    spanContext.getTag(INSTRUMENTATION_HTTP_RESOURCE)
+  )
+}
+
 function addResourceTag (context) {
-  const { req, span } = context
+  const { req, span, config } = context
   const spanContext = span.context()
+  const currentResource = spanContext.getTag(RESOURCE_NAME)
 
-  if (spanContext.getTag(RESOURCE_NAME)) return
+  if (!config.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
+    if (currentResource) return
 
-  const resource = [req.method, spanContext.getTag(HTTP_ROUTE)]
-    .filter(Boolean)
-    .join(' ')
+    let resource = req.method
+    const route = spanContext.getTag(HTTP_ROUTE)
 
-  span.setTag(RESOURCE_NAME, resource)
+    if (route) resource += ` ${route}`
+    span.setTag(RESOURCE_NAME, resource)
+    return
+  }
+
+  const instrumentationResource = spanContext.getTag(INSTRUMENTATION_HTTP_RESOURCE)
+  if (currentResource && !isInstrumentationOwnedResource(currentResource, instrumentationResource)) return
+
+  const resource = otelHttpResourceName(req.method, spanContext.getTag(HTTP_ROUTE))
+  if (currentResource === resource && instrumentationResource === resource) return
+
+  setInstrumentationHttpResource(span, resource)
 }
 
 function addRequestHeaders (context) {
@@ -533,10 +664,14 @@ function addRequestHeaders (context) {
 }
 
 function addResponseHeaders (context) {
-  const { res, config, span, inferredProxySpan } = context
+  const { res, config, span, inferredProxySpan, responseHeaders } = context
 
   for (const [key, tag] of config.headers) {
-    const resHeader = res.getHeader(key)
+    let resHeader = res.getHeader(key)
+    if (resHeader === undefined && responseHeaders) {
+      const headerKey = findHeader(responseHeaders, key)
+      if (headerKey !== undefined) resHeader = getHeaderValue(responseHeaders, headerKey)
+    }
     if (resHeader) {
       const tagName = tag || `${HTTP_RESPONSE_HEADERS}.${key}`
       span.setTag(tagName, resHeader)
@@ -558,65 +693,6 @@ function getHeadersToRecord (config) {
     log.error('Expected `headers` to be an array of strings.')
   }
   return []
-}
-
-function isNot500ErrorCode (code) {
-  return code < 500
-}
-
-/**
- * @param {{ validateStatus?: unknown, DD_TRACE_HTTP_SERVER_ERROR_STATUSES?: unknown }} config
- * @returns {StatusValidator}
- */
-function getStatusValidator (config) {
-  if (typeof config.validateStatus === 'function') {
-    return /** @type {StatusValidator} */ (config.validateStatus)
-  } else if (config.hasOwnProperty('validateStatus')) {
-    log.error('Expected `validateStatus` to be a function.')
-  }
-
-  const { DD_TRACE_HTTP_SERVER_ERROR_STATUSES } = config
-  if (DD_TRACE_HTTP_SERVER_ERROR_STATUSES === undefined) return isNot500ErrorCode
-  if (typeof DD_TRACE_HTTP_SERVER_ERROR_STATUSES !== 'string') {
-    log.error('Expected `DD_TRACE_HTTP_SERVER_ERROR_STATUSES` to be a string.')
-    return isNot500ErrorCode
-  }
-  if (DD_TRACE_HTTP_SERVER_ERROR_STATUSES === '500-599') return isNot500ErrorCode
-
-  const normalized = DD_TRACE_HTTP_SERVER_ERROR_STATUSES.replaceAll(whitespacePattern, '')
-  if (normalized === '500-599') return isNot500ErrorCode
-  if (!statusCodeRangesPattern.test(normalized)) {
-    log.error(
-      '`DD_TRACE_HTTP_SERVER_ERROR_STATUSES` must contain comma-separated status codes or ranges from 100 to 599.'
-    )
-    return isNot500ErrorCode
-  }
-
-  const errorStatusCodes = new Uint8Array(MAX_HTTP_STATUS_CODE + 1)
-  const ranges = normalized.split(',')
-  for (const range of ranges) {
-    const separator = range.indexOf('-')
-    if (separator === -1) {
-      errorStatusCodes[Number(range)] = 1
-      continue
-    }
-
-    const first = Number(range.slice(0, separator))
-    const second = Number(range.slice(separator + 1))
-    const start = Math.min(first, second)
-    const end = Math.max(first, second)
-    errorStatusCodes.fill(1, start, end + 1)
-  }
-
-  /**
-   * @param {number} code
-   * @returns {boolean}
-   */
-  function isValidStatusCode (code) {
-    return errorStatusCodes[code] !== 1
-  }
-
-  return isValidStatusCode
 }
 
 const noop = () => {}

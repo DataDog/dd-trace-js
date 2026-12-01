@@ -36,6 +36,8 @@ describe('AgentlessConfigurationSource', () => {
   let applyConfiguration
   let clock
   let config
+  let count
+  let increment
   let log
   let random
   let request
@@ -51,8 +53,13 @@ describe('AgentlessConfigurationSource', () => {
       pollIntervalMs: 30_000,
       requestTimeoutMs: 2000,
       apiKey: 'test-api-key',
+      env: 'test-env',
     }
     log = {
+      debug: sinon.spy((messageOrFn) => {
+        // Simulates a debug-enabled logger, which invokes the lazy callback form.
+        if (typeof messageOrFn === 'function') messageOrFn()
+      }),
       error: sinon.spy(),
       warn: sinon.spy(),
     }
@@ -76,9 +83,6 @@ describe('AgentlessConfigurationSource', () => {
       }
       requests.push(requestRecord)
 
-      /**
-       * @returns {void}
-       */
       const abort = () => {
         requestRecord.aborted = true
         if (response?.pending && !response.ignoreAbort) {
@@ -101,10 +105,17 @@ describe('AgentlessConfigurationSource', () => {
       }
     }
     request = sinon.spy(sendRequest)
+    increment = sinon.spy()
+    count = sinon.spy(() => ({ inc: increment }))
 
+    const flagSelection = proxyquire('../../src/openfeature/flag-selection', {
+      '../log': log,
+      '../telemetry/metrics': { manager: { namespace: () => ({ count }) } },
+    })
     AgentlessConfigurationSource = proxyquire('../../src/openfeature/agentless_configuration_source', {
       '../exporters/common/request': request,
       '../log': log,
+      './flag-selection': flagSelection,
     })
   })
 
@@ -143,6 +154,13 @@ describe('AgentlessConfigurationSource', () => {
     await flush()
 
     sinon.assert.calledOnceWithExactly(applyConfiguration, VALID_UFC)
+    const debugCall = log.debug.getCalls().find((call) => typeof call.args[0] === 'function')
+    assert.strictEqual(
+      debugCall.args[0](),
+      'Feature Flags: agentless configuration applied successfully (0 flag(s) received; ' +
+      'per-flag validity is checked at evaluation, configuration environment=test, ' +
+      'createdAt=2026-01-01T00:00:00.000Z, etag=W/"ufc-v1", sdk env=test-env, requested dd_env=not sent)'
+    )
     assert.strictEqual(requests[0].data, '')
     assert.strictEqual(requests[0].options.url, config.endpoint)
     assert.strictEqual(requests[0].options.method, 'GET')
@@ -304,6 +322,17 @@ describe('AgentlessConfigurationSource', () => {
       log.error,
       'Feature Flagging agentless endpoint returned malformed UFC payload'
     )
+    sinon.assert.calledWithExactly(
+      log.debug,
+      'Feature Flags: agentless configuration payload rejected: %s',
+      'response body is not valid JSON'
+    )
+    sinon.assert.calledWithExactly(
+      log.debug,
+      'Feature Flags: agentless configuration payload rejected: %s',
+      'Expected a Universal Flag Configuration v1 object'
+    )
+    assert.doesNotMatch(JSON.stringify(log.debug.args), /secret/)
   })
 
   it('does not advance the ETag after an application failure and logs it once', async () => {
@@ -509,6 +538,31 @@ describe('AgentlessConfigurationSource', () => {
     sinon.assert.notCalled(applyConfiguration)
   })
 
+  it('sends the service in DD-Service on every poll', async () => {
+    config.service = 'checkout'
+    responses.push(
+      { statusCode: 200, headers: { etag: 'W/"ufc-v1"' }, body: responseBody() },
+      { statusCode: 304 }
+    )
+
+    source().start()
+    await flush()
+    await tick(30_000)
+
+    assert.strictEqual(requests.length, 2)
+    assert.strictEqual(requests[0].options.headers['DD-Service'], 'checkout')
+    assert.strictEqual(requests[1].options.headers['DD-Service'], 'checkout')
+  })
+
+  it('omits DD-Service when no service is configured', async () => {
+    responses.push({ statusCode: 200, body: responseBody() })
+
+    source().start()
+    await flush()
+
+    assert.strictEqual(Object.hasOwn(requests[0].options.headers, 'DD-Service'), false)
+  })
+
   it('uses fixed-delay polling after a request completes', async () => {
     responses.push(
       { pending: true },
@@ -598,5 +652,318 @@ describe('AgentlessConfigurationSource', () => {
 
     assert.strictEqual(requests.length, 2)
     sinon.assert.calledOnceWithExactly(applyConfiguration, VALID_UFC)
+  })
+
+  it('treats a 304 before any configuration was applied as a failed poll, not a recovery', async () => {
+    responses.push(
+      { statusCode: 503 },
+      { statusCode: 503 },
+      { statusCode: 503 },
+      { statusCode: 304 },
+      { statusCode: 200, body: responseBody() }
+    )
+
+    source().start()
+    await flush()
+    await tick(5000)
+    await tick(10_000)
+    await tick(30_000)
+
+    sinon.assert.calledWithExactly(log.debug,
+      'Feature Flags: agentless configuration poll failed (%s); no configuration has been applied yet, ' +
+      'so flag evaluations return their default values', 'HTTP 304 received before any configuration was applied')
+    sinon.assert.neverCalledWith(log.debug,
+      'Feature Flags: agentless configuration poll succeeded after %d failed poll(s)')
+    sinon.assert.notCalled(applyConfiguration)
+
+    await tick(30_000)
+
+    sinon.assert.calledWithExactly(log.debug,
+      'Feature Flags: agentless configuration poll succeeded after %d failed poll(s)', 2)
+    sinon.assert.calledOnceWithExactly(applyConfiguration, VALID_UFC)
+  })
+
+  it('logs retry delays, the configuration state after a failed poll, and the later recovery', async () => {
+    responses.push(
+      { statusCode: 503 },
+      { statusCode: 503 },
+      { statusCode: 503 },
+      { statusCode: 200, body: responseBody() },
+      { statusCode: 404 },
+      { statusCode: 304 }
+    )
+
+    source().start()
+    await flush()
+    await tick(5000)
+    await tick(10_000)
+
+    sinon.assert.calledWithExactly(log.debug,
+      'Feature Flags: agentless configuration poll attempt %d/%d is retryable; retrying in %dms', 1, 3, 5000)
+    sinon.assert.calledWithExactly(log.debug,
+      'Feature Flags: agentless configuration poll attempt %d/%d is retryable; retrying in %dms', 2, 3, 10_000)
+    sinon.assert.calledWithExactly(log.debug,
+      'Feature Flags: agentless configuration poll failed (%s); no configuration has been applied yet, ' +
+      'so flag evaluations return their default values', 'retries exhausted')
+
+    await tick(30_000)
+
+    sinon.assert.calledWithExactly(log.debug,
+      'Feature Flags: agentless configuration poll succeeded after %d failed poll(s)', 1)
+
+    await tick(30_000)
+
+    sinon.assert.calledWithExactly(log.debug,
+      'Feature Flags: agentless configuration poll failed (%s); keeping the configuration created at %s',
+      'HTTP status is not retryable', VALID_UFC.createdAt)
+
+    log.debug.resetHistory()
+    await tick(30_000)
+
+    sinon.assert.calledWithExactly(log.debug,
+      'Feature Flags: agentless configuration poll succeeded after %d failed poll(s)', 1)
+  })
+
+  it('labels the requested environment separately from the SDK and delivered environments', async () => {
+    config.endpoint = new URL('https://ufc.example.test/api/v2/feature-flagging/config/rules-based/server?dd_env=prod')
+    config.env = 'staging'
+    responses.push({
+      statusCode: 200,
+      body: responseBody({ ...VALID_UFC, environment: { name: 'Production' }, flags: { a: {}, b: {} } }),
+    })
+
+    source().start()
+    await flush()
+
+    const debugCall = log.debug.getCalls().find((call) => typeof call.args[0] === 'function')
+    assert.strictEqual(
+      debugCall.args[0](),
+      'Feature Flags: agentless configuration applied successfully (2 flag(s) received; ' +
+      'per-flag validity is checked at evaluation, configuration environment=Production, ' +
+      'createdAt=2026-01-01T00:00:00.000Z, etag=none, sdk env=staging, requested dd_env=prod)'
+    )
+  })
+
+  it('logs an authentication failure as not retried', async () => {
+    responses.push({ statusCode: 403 })
+
+    source().start()
+    await flush()
+
+    sinon.assert.calledWithExactly(log.debug,
+      'Feature Flags: agentless configuration poll failed (%s); no configuration has been applied yet, ' +
+      'so flag evaluations return their default values', 'authentication failed, not retried')
+  })
+
+  it('logs when polling stops, only once', async () => {
+    responses.push({ pending: true })
+    const configurationSource = source()
+
+    configurationSource.start()
+    configurationSource.stop()
+    configurationSource.stop()
+
+    const stopped = log.debug.getCalls()
+      .filter((call) => call.args[0] === 'Feature Flags: agentless configuration polling stopped')
+    assert.strictEqual(stopped.length, 1)
+  })
+
+  describe('flag selection ignored by the server', () => {
+    const IGNORED = 'featureFlags.flagSelection was ignored by the server (%s). Loaded the full flag configuration.'
+    const HEADER = 'dd-flag-selection-ignored'
+
+    beforeEach(() => {
+      config.flagSelectionSent = true
+    })
+
+    /**
+     * @param {string | undefined} reason
+     */
+    function ignoredResponse (reason) {
+      return { statusCode: 200, headers: { etag: '"selected"', [HEADER]: reason }, body: responseBody() }
+    }
+
+    function ignoredLogs () {
+      return log.error.args.filter(args => args[0] === IGNORED)
+    }
+
+    it('logs and counts the reason after the configuration is applied', async () => {
+      responses.push(ignoredResponse('tag_load_failed'))
+
+      source().start()
+      await flush()
+
+      sinon.assert.calledOnceWithExactly(applyConfiguration, VALID_UFC)
+      sinon.assert.calledOnceWithExactly(log.error, IGNORED, 'tag_load_failed')
+      sinon.assert.callOrder(applyConfiguration, log.error)
+      sinon.assert.calledOnceWithExactly(count, 'flag_selection.ignored', { reason: 'tag_load_failed' })
+      sinon.assert.calledOnceWithExactly(increment)
+    })
+
+    for (const reason of [
+      'malformed_selection',
+      'too_many_values',
+      'invalid_key_pattern',
+      'invalid_tag',
+      'tag_load_failed',
+    ]) {
+      it(`keeps the known reason ${reason}`, async () => {
+        responses.push(ignoredResponse(reason))
+
+        source().start()
+        await flush()
+
+        assert.deepStrictEqual(ignoredLogs(), [[IGNORED, reason]])
+        assert.deepStrictEqual(count.args, [['flag_selection.ignored', { reason }]])
+      })
+    }
+
+    for (const [name, value] of Object.entries({
+      'trailing whitespace': 'too_many_values ',
+      'leading whitespace': ' too_many_values',
+      'a different case': 'TOO_MANY_VALUES',
+      'a new reason': 'secret-header-value',
+      'a value over 32 bytes': `tag_load_failed${'z'.repeat(18)}`,
+      'a list of reasons': 'invalid_tag, tag_load_failed',
+    })) {
+      it(`reports ${name} as unknown without logging the header`, async () => {
+        responses.push(ignoredResponse(value))
+
+        source().start()
+        await flush()
+
+        assert.deepStrictEqual(ignoredLogs(), [[IGNORED, 'unknown']])
+        assert.deepStrictEqual(count.args, [['flag_selection.ignored', { reason: 'unknown' }]])
+        assert.doesNotMatch(JSON.stringify([log.error.args, log.warn.args, log.debug.args, count.args]), /secret|zzz/)
+      })
+    }
+
+    it('treats an empty header as absent', async () => {
+      responses.push(ignoredResponse(''), ignoredResponse(undefined))
+
+      source().start()
+      await flush()
+      await tick(30_000)
+
+      sinon.assert.calledTwice(applyConfiguration)
+      sinon.assert.notCalled(log.error)
+      sinon.assert.notCalled(count)
+    })
+
+    it('logs and counts once per process per reason', async () => {
+      responses.push(
+        ignoredResponse('too_many_values'),
+        ignoredResponse('too_many_values'),
+        ignoredResponse('invalid_tag'),
+        ignoredResponse('too_many_values')
+      )
+
+      source().start()
+      await flush()
+      await tick(30_000)
+      await tick(30_000)
+      source().start()
+      await flush()
+
+      sinon.assert.callCount(applyConfiguration, 4)
+      assert.deepStrictEqual(ignoredLogs(), [[IGNORED, 'too_many_values'], [IGNORED, 'invalid_tag']])
+      assert.deepStrictEqual(count.args, [
+        ['flag_selection.ignored', { reason: 'too_many_values' }],
+        ['flag_selection.ignored', { reason: 'invalid_tag' }],
+      ])
+      sinon.assert.calledTwice(increment)
+    })
+
+    it('sends the selected endpoint on every poll and revalidates with its ETag', async () => {
+      config.endpoint = new URL(
+        'http://127.0.0.1:8080/api/v2/feature-flagging/config/rules-based/server?selected_flag_tags=mobile'
+      )
+      responses.push(ignoredResponse('tag_load_failed'), { statusCode: 304 }, { statusCode: 304 })
+
+      source().start()
+      await flush()
+      await tick(30_000)
+      await tick(30_000)
+
+      assert.strictEqual(requests.length, 3)
+      for (const { options } of requests) assert.strictEqual(options.url, config.endpoint)
+      assert.deepStrictEqual(
+        requests.map(({ options }) => options.headers['If-None-Match']),
+        [undefined, '"selected"', '"selected"']
+      )
+      sinon.assert.calledOnce(applyConfiguration)
+      assert.deepStrictEqual(ignoredLogs(), [[IGNORED, 'tag_load_failed']])
+      const applied = log.debug.args.find(([message]) => typeof message === 'function')[0]()
+      assert.doesNotMatch(applied, /mobile|selected_flag/)
+    })
+
+    it('does not read the header when no selection was sent', async () => {
+      config.flagSelectionSent = false
+      responses.push(ignoredResponse('too_many_values'))
+
+      source().start()
+      await flush()
+
+      sinon.assert.calledOnce(applyConfiguration)
+      sinon.assert.notCalled(log.error)
+      sinon.assert.notCalled(count)
+    })
+
+    for (const statusCode of [304, 400, 401, 403, 404]) {
+      it(`does not read the header on HTTP ${statusCode}`, async () => {
+        responses.push(
+          ignoredResponse('invalid_tag'),
+          { statusCode, headers: { [HEADER]: 'too_many_values' } }
+        )
+
+        source().start()
+        await flush()
+        await tick(30_000)
+
+        assert.strictEqual(requests.length, 2)
+        assert.deepStrictEqual(ignoredLogs(), [[IGNORED, 'invalid_tag']])
+        assert.deepStrictEqual(count.args, [['flag_selection.ignored', { reason: 'invalid_tag' }]])
+      })
+    }
+
+    it('does not read the header after retries are exhausted', async () => {
+      responses.push(
+        { statusCode: 503, headers: { [HEADER]: 'too_many_values' } },
+        { statusCode: 503, headers: { [HEADER]: 'too_many_values' } },
+        { statusCode: 503, headers: { [HEADER]: 'too_many_values' } }
+      )
+
+      source().start()
+      await flush()
+      await tick(5000)
+      await tick(10_000)
+
+      assert.strictEqual(requests.length, 3)
+      assert.deepStrictEqual(ignoredLogs(), [])
+      sinon.assert.notCalled(count)
+    })
+
+    it('does not log the header when the configuration is malformed', async () => {
+      responses.push({ statusCode: 200, headers: { [HEADER]: 'too_many_values' }, body: '{' })
+
+      source().start()
+      await flush()
+
+      sinon.assert.notCalled(applyConfiguration)
+      assert.deepStrictEqual(ignoredLogs(), [])
+      sinon.assert.notCalled(count)
+    })
+
+    it('does not log the header when the configuration cannot be applied', async () => {
+      applyConfiguration.throws(new Error('listener failed'))
+      responses.push(ignoredResponse('too_many_values'))
+
+      source().start()
+      await flush()
+
+      sinon.assert.calledOnce(applyConfiguration)
+      assert.deepStrictEqual(ignoredLogs(), [])
+      sinon.assert.notCalled(count)
+    })
   })
 })

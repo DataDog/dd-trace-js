@@ -15,6 +15,9 @@ updates:
       - "/.github/workflows/*"
     schedule:
       interval: "weekly"
+      day: "saturday"
+      time: "23:00"
+      timezone: "America/New_York"
     cooldown:
       default-days: 5
       exclude:
@@ -41,10 +44,13 @@ updates:
     directories:
       - "/.github/editorconfig-checker"
       - "/.github/playwright"
-      - "/.github/selenium"
+      - "/.github/browser-tools"
       - "/benchmark/sirun"
     schedule:
       interval: "weekly"
+      day: "sunday"
+      time: "00:00"
+      timezone: "America/New_York"
     cooldown:
       default-days: 5
     labels:
@@ -66,14 +72,15 @@ updates:
   # Dependabot bumps deps in package.json; the electron variant is always regenerated
   # fresh on the next npm install / npm pack.
 
-  # Regular npm packages that fall into our supported ranges besides OTEL
-  - package-ecosystem: "npm"
+  # Packages installed by Bun
+  - package-ecosystem: "bun"
     directories:
       - "/"
-      - "/docs"
-      - "/.github/actions/datadog-ci"
     schedule:
       interval: "weekly"
+      day: "sunday"
+      time: "01:00"
+      timezone: "America/New_York"
     open-pull-requests-limit: 100
     cooldown:
       default-days: 5
@@ -101,6 +108,9 @@ updates:
       - dependency-name: "glob"
         # 11.0.0 onwards only supports Node.js 20 and above
         update-types: ["version-update:semver-major"]
+      - dependency-name: "nock"
+        # 15.x does not support Node.js 18.
+        versions: ["15.x"]
       - dependency-name: "@opentelemetry/core"
         # 2.0.0 onwards only supports Node.js 18.19.0 and above
         update-types: ["version-update:semver-major"]
@@ -111,6 +121,8 @@ updates:
         # Thus, we ignore them and update them manually.
       - dependency-name: "@opentelemetry/api"
       - dependency-name: "@opentelemetry/api-logs"
+      - dependency-name: "mocha"
+        update-types: ["version-update:semver-major"]
     groups:
       dev-minor-and-patch-dependencies:
         dependency-type: "development"
@@ -139,12 +151,47 @@ updates:
         patterns:
           - "*"
 
+  # Separate CI and docs dependencies from packages shipped to customers.
+  - package-ecosystem: "bun"
+    directories:
+      - "/docs"
+      - "/.github/all-green"
+      - "/.github/workflow-job-names"
+      - "/.github/actions/datadog-ci"
+    schedule:
+      interval: "weekly"
+      day: "sunday"
+      time: "01:00"
+      timezone: "America/New_York"
+    open-pull-requests-limit: 100
+    cooldown:
+      default-days: 5
+      exclude:
+        - "@datadog/*"
+    versioning-strategy: "increase"
+    labels:
+      - dependabot
+      - dependencies
+      - javascript
+      - semver-patch
+    groups:
+      ci-and-docs:
+        patterns:
+          - "*"
+      security-non-production:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
   # Vendored dependencies
-  - package-ecosystem: "npm"
+  - package-ecosystem: "bun"
     directories:
       - "/vendor"
     schedule:
       interval: "weekly"
+      day: "sunday"
+      time: "02:00"
+      timezone: "America/New_York"
     open-pull-requests-limit: 100
     cooldown:
       default-days: 5
@@ -156,6 +203,12 @@ updates:
     ignore:
       - dependency-name: "jest-docblock"
         # 30.0.0 onwards only supports Node.js 18.14.x and above
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "jsonpath-plus"
+        # Major updates require Node.js 22 and above
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "https-proxy-agent"
+        # 8.0.0 onwards only supports Node.js 22 and above
         update-types: ["version-update:semver-major"]
       - dependency-name: "lru-cache"
         # 11.0.0 onwards only supports Node.js 20 and above
@@ -196,10 +249,10 @@ updates:
     directories:
       - "/packages/dd-trace/test/plugins/versions"
     schedule:
-      interval: "daily"
-    # One slot per cohort group below plus headroom; with the cohort design a
-    # single blocked group otherwise stalls every other group.
-    open-pull-requests-limit: 10
+      interval: "cron"
+      cronjob: "0 23 * * 0-4"
+      timezone: "America/New_York"
+    open-pull-requests-limit: 4
     cooldown:
       default-days: 3
       exclude:
@@ -210,58 +263,76 @@ updates:
       - javascript
       - semver-patch
     ignore:
+      - dependency-name: "mocha"
+        update-types: ["version-update:semver-major"]
       - dependency-name: "office-addin-mock"
         # Pinned to 2.x due to compatibility issues with newer major versions
         update-types: ["version-update:semver-major"]
-    # Cohort-based groups so a single breaking bump only blocks its own PR. A dependency lands
-    # in the first cohort it matches; `test-versions` is the catch-all for the long tail
-    # (OpenTelemetry, OpenFeature, logging, templating, serialization, runtimes, misc).
+      - dependency-name: "nock"
+        # 15.x does not support Node.js 18.
+        versions: ["15.x"]
+    # TODO: Restore more focused groups after moving these scheduled version updates to
+    # Renovate, which can schedule groups independently.
+    # A dependency lands in the first group it matches. `test-versions` is the catch-all for
+    # testing, build tools, runtimes, package managers, and miscellaneous dependencies.
     groups:
-      ai-and-llm:
+      ai-cloud-and-observability:
         patterns:
           - "@ai-sdk/*"
-          - "@anthropic-ai/sdk"
+          - "@anthropic-ai/*"
+          - "@aws-sdk/*"
+          - "@aws/*"
+          - "@azure/*"
+          - "@datadog/openfeature-node-server"
           - "@google-cloud/vertexai"
           - "@google/genai"
           - "@langchain/*"
-          - "@modelcontextprotocol/sdk"
+          - "@modelcontextprotocol/*"
           - "@openai/*"
-          - "ai"
-          - "langchain"
-          - "openai"
-      cloud-and-messaging:
-        patterns:
-          - "@aws-sdk/*"
-          - "@azure/*"
-          - "@confluentinc/kafka-javascript"
-          - "@google-cloud/*"
-          - "@nats-io/*"
+          - "@openfeature/*"
+          - "@opentelemetry/*"
           - "@smithy/*"
-          - "amqp10"
-          - "amqplib"
-          - "avsc"
+          - "@typesafe-ai/sdk"
+          - "ai"
           - "aws-sdk"
           - "azure-functions-core-tools"
-          - "bullmq"
+          - "browser-bunyan"
+          - "bunyan"
+          - "dd-trace-api"
           - "durable-functions"
-          - "kafkajs"
-          - "rhea"
-      databases:
+          - "google-gax"
+          - "langchain"
+          - "openai"
+          - "pino"
+          - "pino-pretty"
+          - "winston"
+      data-and-messaging:
         patterns:
+          - "@confluentinc/kafka-javascript"
           - "@elastic/*"
+          - "@google-cloud/pubsub"
+          - "@nats-io/*"
           - "@node-redis/*"
           - "@opensearch-project/*"
           - "@prisma/*"
           - "@redis/*"
+          - "@supabase/*"
+          - "@vscode/sqlite3"
           - "aerospike"
+          - "amqp10"
+          - "amqplib"
+          - "avsc"
           - "bson"
+          - "bullmq"
           - "cassandra-driver"
           - "couchbase"
           - "elasticsearch"
           - "generic-pool"
           - "ioredis"
           - "iovalkey"
+          - "kafkajs"
           - "knex"
+          - "limitd-client"
           - "mariadb"
           - "memcached"
           - "mongodb"
@@ -270,18 +341,24 @@ updates:
           - "mquery"
           - "mysql"
           - "mysql2"
+          - "node-serialize"
           - "oracledb"
           - "pg"
           - "pg-cursor"
           - "pg-native"
           - "pg-query-stream"
+          - "postgres"
           - "prisma"
+          - "protobufjs"
           - "redis"
+          - "rhea"
           - "sequelize"
           - "sharedb"
           - "sqlite3"
           - "tedious"
-      web-frameworks:
+          - "zod"
+          - "zod-to-json-schema"
+      web-and-services:
         patterns:
           - "@apollo/*"
           - "@fastify/*"
@@ -305,6 +382,7 @@ updates:
           - "fastify"
           - "find-my-way"
           - "graphql"
+          - "graphql-jit"
           - "graphql-tag"
           - "graphql-tools"
           - "graphql-yoga"
@@ -319,51 +397,24 @@ updates:
           - "ldapjs-promise"
           - "light-my-request"
           - "loopback"
+          - "mercurius"
           - "microgateway-core"
           - "middie"
+          - "moleculer"
           - "multer"
+          - "next"
           - "passport"
           - "passport-http"
           - "passport-local"
           - "pug"
+          - "react"
+          - "react-dom"
           - "request"
           - "restify"
           - "router"
+          - "stripe"
           - "undici"
           - "ws"
-      testing-and-build:
-        patterns:
-          - "@babel/*"
-          - "@cucumber/*"
-          - "@electron/*"
-          - "@fast-check/jest"
-          - "@happy-dom/jest-environment"
-          - "@jest/*"
-          - "@playwright/test"
-          - "@vitest/*"
-          - "babel-jest"
-          - "cypress"
-          - "cypress-fail-fast"
-          - "electron"
-          - "esbuild"
-          - "jest"
-          - "jest-*"
-          - "mocha"
-          - "mocha-each"
-          - "next"
-          - "nock"
-          - "nyc"
-          - "office-addin-mock"
-          - "playwright"
-          - "playwright-core"
-          - "react"
-          - "react-dom"
-          - "selenium-webdriver"
-          - "sinon"
-          - "tinypool"
-          - "typescript"
-          - "vitest"
-          - "workerpool"
       test-versions:
         patterns:
           - "*"
@@ -373,13 +424,17 @@ updates:
           - "*"
 
   # Esbuild integration test dependencies
+  # Webpack fixtures use the same update policy.
   - package-ecosystem: "npm"
     directories:
       - "/integration-tests/esbuild"
       - "/integration-tests/appsec/iast-esbuild-esm"
       - "/integration-tests/appsec/iast-esbuild-cjs"
+      - "/integration-tests/webpack"
     schedule:
-      interval: "daily"
+      interval: "cron"
+      cronjob: "0 0 * * 1-5"
+      timezone: "America/New_York"
     open-pull-requests-limit: 1
     cooldown:
       default-days: 3
@@ -402,3 +457,41 @@ updates:
         applies-to: security-updates
         patterns:
           - "*"
+
+  # Feature Flagging test data shared across SDKs
+  - package-ecosystem: "gitsubmodule"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      feature-flagging-test-data:
+        patterns:
+          - "*"
+    labels:
+      - dependabot
+      - dependencies
+      - semver-patch
+
+  # Keep startup benchmark inputs fixed until their frozen lock is updated together.
+  - package-ecosystem: "npm"
+    directory: "/benchmark/sirun/startup/everything-fixture"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 3
+    ignore:
+      - dependency-name: "graphql"
+        update-types: ["version-update:semver-major"]
+    groups:
+      startup-benchmark:
+        patterns:
+          - "*"
+      security-non-production:
+        applies-to: security-updates
+        patterns:
+          - "*"
+    labels:
+      - dependabot
+      - dependencies
+      - javascript
+      - semver-patch

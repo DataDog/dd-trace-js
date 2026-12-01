@@ -6,7 +6,13 @@ const { describe, it, beforeEach } = require('mocha')
 const sinon = require('sinon')
 
 require('../../setup/core')
+const priority = require('../../../../../ext/priority')
 const tagsExt = require('../../../../../ext/tags')
+const {
+  HTTP_STATUS_ERROR,
+  INSTRUMENTATION_HTTP_RESOURCE,
+} = require('../../../src/plugins/util/http-otel-semantics')
+const PrioritySampler = require('../../../src/priority_sampler')
 
 const ERROR = tagsExt.ERROR
 const HTTP_CLIENT_IP = tagsExt.HTTP_CLIENT_IP
@@ -15,6 +21,7 @@ const HTTP_REQUEST_HEADERS = tagsExt.HTTP_REQUEST_HEADERS
 const HTTP_RESPONSE_HEADERS = tagsExt.HTTP_RESPONSE_HEADERS
 const HTTP_ROUTE = tagsExt.HTTP_ROUTE
 const RESOURCE_NAME = tagsExt.RESOURCE_NAME
+const USER_KEEP = priority.USER_KEEP
 
 describe('plugins/util/web', () => {
   let web
@@ -39,7 +46,6 @@ describe('plugins/util/web', () => {
       statusCode: 200,
       end,
       getHeader: sinon.stub(),
-      getHeaders: sinon.stub().returns({}),
       setHeader: sinon.spy(),
       writeHead: () => {},
     }
@@ -121,12 +127,13 @@ describe('plugins/util/web', () => {
     })
 
     for (const value of ['500-599', ' 500 - 599 ']) {
-      it(`should use the default matcher for the explicit default range ${JSON.stringify(value)}`, () => {
+      it(`should apply the explicit default-shaped range ${JSON.stringify(value)}`, () => {
         const config = web.normalizeConfig({ DD_TRACE_HTTP_SERVER_ERROR_STATUSES: value })
 
         assert.strictEqual(config.validateStatus(499), true)
         assert.strictEqual(config.validateStatus(500), false)
         assert.strictEqual(config.validateStatus(599), false)
+        assert.strictEqual(config.validateStatus(600), true)
       })
     }
 
@@ -298,16 +305,19 @@ describe('plugins/util/web', () => {
     })
   })
 
-  describe('OTel semantics network.peer.address', () => {
+  describe('OTel semantics request-start tags', () => {
     // The HTTP tag renames happen centrally in span_format; only network.peer.address
     // is set here (the socket isn't available at serialization).
     it('sets network.peer.address from the socket when OTel semantics are enabled', () => {
       const otelConfig = web.normalizeConfig({ DD_TRACE_OTEL_SEMANTICS_ENABLED: true })
+      req.method = 'PROPFIND'
       req.socket = { remoteAddress: '10.0.0.1' }
 
       const span = web.startSpan(tracer, otelConfig, req, res, 'test.request')
 
       assert.strictEqual(span.context().getTag('network.peer.address'), '10.0.0.1')
+      assert.strictEqual(span.context().getTag('resource.name'), 'HTTP')
+      assert.strictEqual(span.context().getTag(INSTRUMENTATION_HTTP_RESOURCE), 'HTTP')
     })
 
     it('does not set network.peer.address when OTel semantics are disabled', () => {
@@ -328,6 +338,27 @@ describe('plugins/util/web', () => {
   describe('active', () => {
     it('should return null when not yet instrumented', () => {
       assert.strictEqual(web.active(req), null)
+    })
+  })
+
+  describe('setRoute', () => {
+    it('should ignore a patched request without a span', () => {
+      const context = web.patch(req)
+
+      web.setRoute(req, '/users/:id')
+      assert.deepStrictEqual(context.paths, [])
+    })
+
+    it('should preserve an upstream-established route', () => {
+      const context = web.patch(req)
+      span = tracer.startSpan('test.request')
+      context.span = span
+      span.setTag(HTTP_ROUTE, '/upstream/:id')
+
+      web.setRoute(req, '/users/:id')
+
+      assert.strictEqual(span.context().getTag(HTTP_ROUTE), '/upstream/:id')
+      assert.deepStrictEqual(context.paths, ['/users/:id'])
     })
   })
 
@@ -389,6 +420,27 @@ describe('plugins/util/web', () => {
       web.addStatusError(req, 500)
 
       assert.ok(!(ERROR in tags))
+    })
+
+    it('should record when a custom validator causes a successful status error', () => {
+      config.DD_TRACE_OTEL_SEMANTICS_ENABLED = true
+      config.validateStatus = () => false
+
+      web.addStatusError(req, 200)
+
+      assert.strictEqual(tags[ERROR], true)
+      // The marker carries the rejected status, so a later rewrite cannot be blamed for it.
+      assert.strictEqual(tags[HTTP_STATUS_ERROR], '200')
+    })
+
+    it('should not assign status provenance to an existing manual error', () => {
+      config.DD_TRACE_OTEL_SEMANTICS_ENABLED = true
+      config.validateStatus = () => false
+      span.setTag(ERROR, true)
+
+      web.addStatusError(req, 200)
+
+      assert.strictEqual(tags[HTTP_STATUS_ERROR], undefined)
     })
   })
 
@@ -733,6 +785,138 @@ describe('plugins/util/web', () => {
       assert.ok(!Object.hasOwn(tags, HTTP_ROUTE))
       assert.strictEqual(tags[RESOURCE_NAME], 'GET')
     })
+
+    it('updates the OTel instrumentation resource when the route resolves', () => {
+      config = web.normalizeConfig({
+        DD_TRACE_OTEL_SEMANTICS_ENABLED: true,
+        resourceRenamingEnabled: true,
+      })
+      req.method = 'PROPFIND'
+      span = web.startSpan(tracer, config, req, res, 'test.request')
+      tags = span.context().getTags()
+      context = web.getContext(req)
+
+      web.setRoute(req, '/users/:id')
+
+      assert.strictEqual(tags[RESOURCE_NAME], 'HTTP /users/:id')
+      assert.strictEqual(tags[INSTRUMENTATION_HTTP_RESOURCE], 'HTTP /users/:id')
+
+      const prioritySampler = new PrioritySampler('test', {
+        sampleRate: 0,
+        rules: [{ sampleRate: 1, resource: 'HTTP /users/:id' }],
+      })
+      prioritySampler.sample(span.context())
+      assert.strictEqual(span.context()._sampling.priority, USER_KEEP)
+
+      const setTag = sinon.spy(span, 'setTag')
+      web.finishAll(context)
+
+      sinon.assert.neverCalledWith(setTag, RESOURCE_NAME)
+      sinon.assert.neverCalledWith(setTag, INSTRUMENTATION_HTTP_RESOURCE)
+      assert.strictEqual(tags[RESOURCE_NAME], 'HTTP /users/:id')
+      assert.strictEqual(tags[INSTRUMENTATION_HTTP_RESOURCE], 'HTTP /users/:id')
+    })
+
+    it('updates the OTel instrumentation resource when finish resolves an entered route', () => {
+      config = web.normalizeConfig({ DD_TRACE_OTEL_SEMANTICS_ENABLED: true })
+      span = web.startSpan(tracer, config, req, res, 'test.request')
+      tags = span.context().getTags()
+
+      web.enterRoute(req, '/users/:id')
+      web.finishAll(web.getContext(req))
+
+      assert.strictEqual(tags[HTTP_ROUTE], '/users/:id')
+      assert.strictEqual(tags[RESOURCE_NAME], 'GET /users/:id')
+      assert.strictEqual(tags[INSTRUMENTATION_HTTP_RESOURCE], 'GET /users/:id')
+    })
+
+    for (const method of ['GET', 'PROPFIND']) {
+      it(`samples the preserved upstream route for ${method} before finish`, () => {
+        config = web.normalizeConfig({ DD_TRACE_OTEL_SEMANTICS_ENABLED: true })
+        req.method = method
+        span = web.startSpan(tracer, config, req, res, 'test.request')
+        tags = span.context().getTags()
+        span.setTag(HTTP_ROUTE, '/upstream/:id')
+
+        web.setRoute(req, '/users/:id')
+
+        const resource = `${method === 'GET' ? 'GET' : 'HTTP'} /upstream/:id`
+        assert.strictEqual(tags[HTTP_ROUTE], '/upstream/:id')
+        assert.strictEqual(tags[RESOURCE_NAME], resource)
+        assert.strictEqual(tags[INSTRUMENTATION_HTTP_RESOURCE], resource)
+
+        const prioritySampler = new PrioritySampler('test', {
+          sampleRate: 0,
+          rules: [{ sampleRate: 1, resource }],
+        })
+        prioritySampler.sample(span.context())
+        assert.strictEqual(span.context()._sampling.priority, USER_KEEP)
+      })
+    }
+
+    it('updates an OTel route assembled from multiple framework segments', () => {
+      config = web.normalizeConfig({ DD_TRACE_OTEL_SEMANTICS_ENABLED: true })
+      req.method = 'PROPFIND'
+      span = web.startSpan(tracer, config, req, res, 'test.request')
+      tags = span.context().getTags()
+
+      web.enterRoute(req, '/api')
+      web.enterRoute(req, '/users/:id')
+      span.setTag(HTTP_ROUTE, '/api/users/:id')
+
+      web.setRoute(req, '/users/:id')
+
+      assert.strictEqual(tags[HTTP_ROUTE], '/users/:id')
+      assert.strictEqual(tags[RESOURCE_NAME], 'HTTP /users/:id')
+      assert.strictEqual(tags[INSTRUMENTATION_HTTP_RESOURCE], 'HTTP /users/:id')
+    })
+
+    it('preserves a user resource when the route resolves under OTel semantics', () => {
+      config = web.normalizeConfig({ DD_TRACE_OTEL_SEMANTICS_ENABLED: true })
+      span = web.startSpan(tracer, config, req, res, 'test.request')
+      tags = span.context().getTags()
+      context = web.getContext(req)
+      span.setTag(INSTRUMENTATION_HTTP_RESOURCE, 'GET')
+      span.setTag(RESOURCE_NAME, 'user-resource')
+
+      web.setRoute(req, '/users/:id')
+      web.finishAll(context)
+
+      assert.strictEqual(tags[RESOURCE_NAME], 'user-resource')
+      assert.strictEqual(tags[INSTRUMENTATION_HTTP_RESOURCE], 'GET')
+    })
+
+    it('preserves an application resource when request tags first run at finish', () => {
+      // Serverless callers (Azure Functions) build the web context themselves and never call
+      // `web.startSpan`, so `addRequestTags` first runs from `web.finishAll`, after the handler
+      // returned. A resource already on the span there belongs to the application.
+      config = web.normalizeConfig({ DD_TRACE_OTEL_SEMANTICS_ENABLED: true })
+      const serverlessContext = web.patch(req)
+      serverlessContext.config = config
+      serverlessContext.tracer = tracer
+      serverlessContext.paths = ['/users']
+      serverlessContext.res = res
+      span = tracer.startSpan('azure.functions.invoke')
+      serverlessContext.span = span
+      tags = span.context().getTags()
+
+      span.setTag(RESOURCE_NAME, 'user-resource')
+
+      web.finishAll(serverlessContext, 'serverless')
+
+      assert.strictEqual(tags[RESOURCE_NAME], 'user-resource')
+      assert.ok(!Object.hasOwn(tags, INSTRUMENTATION_HTTP_RESOURCE))
+    })
+
+    it('preserves an application resource when OTel semantics are disabled', () => {
+      span = web.startSpan(tracer, config, req, res, 'test.request')
+      tags = span.context().getTags()
+      span.setTag(RESOURCE_NAME, 'user-resource')
+
+      web.finishAll(web.getContext(req))
+
+      assert.strictEqual(tags[RESOURCE_NAME], 'user-resource')
+    })
   })
 
   describe('configured header tagging across the request lifecycle', () => {
@@ -825,7 +1009,7 @@ describe('plugins/util/web', () => {
       req.method = 'GET'
       req.headers.origin = 'https://example.com'
       req.headers['access-control-request-headers'] = 'x-datadog-trace-id'
-      res.getHeaders.returns({ [ALLOW_ORIGIN]: '*' })
+      res.getHeader.withArgs(ALLOW_ORIGIN).returns('*')
 
       const wrapped = web.wrapWriteHead(context)
       wrapped.call(res, 200)
@@ -837,7 +1021,7 @@ describe('plugins/util/web', () => {
       req.method = 'OPTIONS'
       req.headers.origin = 'https://evil.example.com'
       req.headers['access-control-request-headers'] = 'x-datadog-trace-id'
-      res.getHeaders.returns({ [ALLOW_ORIGIN]: 'https://good.example.com' })
+      res.getHeader.withArgs(ALLOW_ORIGIN).returns('https://good.example.com')
 
       const wrapped = web.wrapWriteHead(context)
       wrapped.call(res, 200)
@@ -850,7 +1034,7 @@ describe('plugins/util/web', () => {
       req.headers.origin = 'https://example.com'
       req.headers['access-control-request-headers'] =
         'x-datadog-trace-id, x-datadog-parent-id, x-other'
-      res.getHeaders.returns({ [ALLOW_ORIGIN]: '*' })
+      res.getHeader.withArgs(ALLOW_ORIGIN).returns('*')
 
       const wrapped = web.wrapWriteHead(context)
       wrapped.call(res, 200)
@@ -862,19 +1046,36 @@ describe('plugins/util/web', () => {
       )
     })
 
-    it('honours headers passed as the second writeHead argument', () => {
+    it('merges W3C tracing allow-headers on OPTIONS when allow-origin is *', () => {
       req.method = 'OPTIONS'
       req.headers.origin = 'https://example.com'
-      req.headers['access-control-request-headers'] = 'x-datadog-trace-id'
-      res.getHeaders.returns({})
+      req.headers['access-control-request-headers'] = 'baggage, traceparent, tracestate, x-other'
+      res.getHeader.withArgs(ALLOW_ORIGIN).returns('*')
 
       const wrapped = web.wrapWriteHead(context)
-      wrapped.call(res, 200, { [ALLOW_ORIGIN]: 'https://example.com' })
+      wrapped.call(res, 200)
 
       assert.ok(res.setHeader.calledOnce)
       assert.deepStrictEqual(
         res.setHeader.firstCall.args,
-        [ALLOW_HEADERS, 'x-datadog-trace-id']
+        [ALLOW_HEADERS, 'baggage,traceparent,tracestate']
+      )
+    })
+
+    it('honours headers passed as the second writeHead argument', () => {
+      req.method = 'OPTIONS'
+      req.headers.origin = 'https://example.com'
+      req.headers['access-control-request-headers'] = 'x-datadog-trace-id'
+      res.writeHead = sinon.spy()
+
+      const wrapped = web.wrapWriteHead(context)
+      wrapped.call(res, 200, { [ALLOW_ORIGIN]: 'https://example.com' })
+
+      assert.ok(res.setHeader.notCalled)
+      assert.ok(res.writeHead.calledOnce)
+      assert.deepStrictEqual(
+        res.writeHead.firstCall.args,
+        [200, { [ALLOW_ORIGIN]: 'https://example.com', [ALLOW_HEADERS]: 'x-datadog-trace-id' }]
       )
     })
 
@@ -882,15 +1083,16 @@ describe('plugins/util/web', () => {
       req.method = 'OPTIONS'
       req.headers.origin = 'https://example.com'
       req.headers['access-control-request-headers'] = 'x-datadog-trace-id'
-      res.getHeaders.returns({})
+      res.writeHead = sinon.spy()
 
       const wrapped = web.wrapWriteHead(context)
       wrapped.call(res, 200, 'OK', { [ALLOW_ORIGIN]: '*' })
 
-      assert.ok(res.setHeader.calledOnce)
+      assert.ok(res.setHeader.notCalled)
+      assert.ok(res.writeHead.calledOnce)
       assert.deepStrictEqual(
-        res.setHeader.firstCall.args,
-        [ALLOW_HEADERS, 'x-datadog-trace-id']
+        res.writeHead.firstCall.args,
+        [200, 'OK', { [ALLOW_ORIGIN]: '*', [ALLOW_HEADERS]: 'x-datadog-trace-id' }]
       )
     })
 
@@ -898,7 +1100,7 @@ describe('plugins/util/web', () => {
       req.method = 'options'
       req.headers.origin = 'https://example.com'
       req.headers['access-control-request-headers'] = 'x-datadog-trace-id'
-      res.getHeaders.returns({ [ALLOW_ORIGIN]: '*' })
+      res.getHeader.withArgs(ALLOW_ORIGIN).returns('*')
 
       const wrapped = web.wrapWriteHead(context)
       wrapped.call(res, 200)
@@ -914,10 +1116,8 @@ describe('plugins/util/web', () => {
       req.method = 'OPTIONS'
       req.headers.origin = 'https://example.com'
       req.headers['access-control-request-headers'] = 'x-datadog-trace-id, x-datadog-trace-id'
-      res.getHeaders.returns({
-        [ALLOW_ORIGIN]: '*',
-        [ALLOW_HEADERS]: 'content-type, x-datadog-trace-id',
-      })
+      res.getHeader.withArgs(ALLOW_ORIGIN).returns('*')
+      res.getHeader.withArgs(ALLOW_HEADERS).returns('content-type, x-datadog-trace-id')
 
       const wrapped = web.wrapWriteHead(context)
       wrapped.call(res, 200)
@@ -929,11 +1129,11 @@ describe('plugins/util/web', () => {
       )
     })
 
-    it('leaves allow-headers untouched when no datadog header was requested', () => {
+    it('leaves allow-headers untouched when no supported tracing header was requested', () => {
       req.method = 'OPTIONS'
       req.headers.origin = 'https://example.com'
       req.headers['access-control-request-headers'] = 'content-type, x-other'
-      res.getHeaders.returns({ [ALLOW_ORIGIN]: '*' })
+      res.getHeader.withArgs(ALLOW_ORIGIN).returns('*')
 
       const wrapped = web.wrapWriteHead(context)
       wrapped.call(res, 200)
@@ -944,7 +1144,7 @@ describe('plugins/util/web', () => {
     it('delegates to the original writeHead with the same arguments', () => {
       req.method = 'OPTIONS'
       req.headers.origin = 'https://example.com'
-      res.getHeaders.returns({ [ALLOW_ORIGIN]: '*' })
+      res.getHeader.withArgs(ALLOW_ORIGIN).returns('*')
       res.writeHead = sinon.spy()
 
       const wrapped = web.wrapWriteHead(context)
@@ -961,7 +1161,7 @@ describe('plugins/util/web', () => {
       req.method = 'OPTIONS'
       req.headers.origin = 'https://example.com'
       req.headers['access-control-request-headers'] = '  x-datadog-parent-id  ,x-datadog-trace-id  '
-      res.getHeaders.returns({ [ALLOW_ORIGIN]: '*' })
+      res.getHeader.withArgs(ALLOW_ORIGIN).returns('*')
 
       const wrapped = web.wrapWriteHead(context)
       wrapped.call(res, 200)

@@ -1,6 +1,7 @@
 'use strict'
 
 const fs = require('fs')
+const { isRegExp } = require('node:util').types
 
 const { DD_MAJOR, NODE_MAJOR } = require('../../../../version')
 const tagger = require('../tagger')
@@ -72,6 +73,9 @@ const transformers = {
   toUpperCase (value) {
     return toCase(value, 'toUpperCase')
   },
+  /**
+   * @param {unknown} value
+   */
   toCamelCase (value) {
     if (Array.isArray(value)) {
       return value.map(item => {
@@ -79,6 +83,10 @@ const transformers = {
       })
     }
     if (typeof value === 'object' && value !== null) {
+      // RegExp matchers are supported configuration leaves and need their own clone.
+      if (isRegExp(value)) {
+        return new RegExp(value)
+      }
       const result = {}
       for (const [key, innerValue] of Object.entries(value)) {
         const camelCaseKey = key.replaceAll(/_(\w)/g, (_, letter) => letter.toUpperCase())
@@ -90,10 +98,47 @@ const transformers = {
   },
   parseOtelTags (object) {
     const tags = {}
+    const environment = object['deployment.environment.name'] ?? object['deployment.environment']
     for (const [key, value] of Object.entries(object)) {
-      tags[RENAMED_OTEL_TAGS.get(key) ?? key] = value
+      const renamedKey = RENAMED_OTEL_TAGS.get(key)
+      tags[renamedKey ?? key] = renamedKey === 'env' ? environment : value
     }
     return tags
+  },
+  /**
+   * Resolves an OpenTelemetry exporter list (e.g. `console,otlp`) to the single exporter the
+   * tracer supports. `none` disables export and cannot be combined with any other entry: such a
+   * list is invalid and resolves to unset. Otherwise `otlp` anywhere selects OTLP. Other entries
+   * are ignored with a warning; a list without a supported entry resolves to unset.
+   *
+   * @param {string[]} value
+   * @param {string} optionName
+   * @param {string} source
+   * @param {boolean} [reportInvalid]
+   * @returns {'none' | 'otlp' | undefined}
+   */
+  parseOtelExporterList (value, optionName, source, reportInvalid = true) {
+    const entries = transformers.toLowerCase(value)
+
+    if (entries.includes('none')) {
+      if (entries.every(entry => entry === 'none')) {
+        return 'none'
+      }
+      if (reportInvalid) {
+        warnInvalidValue(entries.join(','), optionName, source, "'none' cannot be combined with other exporters")
+      }
+      return
+    }
+
+    const exporter = entries.includes('otlp') ? 'otlp' : undefined
+
+    const ignored = entries.filter(entry => entry !== 'otlp')
+    if (ignored.length > 0 && reportInvalid) {
+      const outcome = exporter === undefined ? 'picked default' : null
+      warnInvalidValue(ignored.join(','), optionName, source, 'Unsupported exporters ignored', undefined, outcome)
+    }
+
+    return exporter
   },
   normalizeProfilingEnabled (configValue) {
     if (configValue == null) {
@@ -110,6 +155,23 @@ const transformers = {
       return transformers.normalizeProfilingEnabled(lowercased)
     }
     return configValue
+  },
+  /**
+   * @param {string} value
+   * @param {string} optionName
+   * @param {string} source
+   * @returns {number | 'auto' | undefined}
+   */
+  normalizeProfilingHeapLimitExtensionSize (value, optionName, source) {
+    if (value.toLowerCase() === 'auto') {
+      return 'auto'
+    }
+
+    const parsed = parsers.INT(value)
+    if (parsed === undefined) {
+      warnInvalidValue(value, optionName, source, 'Heap limit extension size must be an integer or "auto"')
+    }
+    return parsed
   },
   /**
    * Parses DD_PROFILING_DEBUG_UPLOAD_COMPRESSION ('on' | 'off' | 'gzip[-1..9]' | 'zstd[-1..22]')
@@ -189,12 +251,23 @@ const transformers = {
       return new URL(value)
     } catch {}
   },
-  validatePropagationStyles (value, optionName) {
+  /**
+   * @param {string} value
+   * @param {string} optionName
+   * @param {string} source
+   * @returns {string | undefined}
+   */
+  validateHttpUrl (value, optionName, source) {
+    const url = transformers.toURL(value)
+    if (url?.protocol === 'http:' || url?.protocol === 'https:') return value
+    warnInvalidValue(value, optionName, source, 'Invalid HTTP URL')
+  },
+  validatePropagationStyles (value, optionName, _source, reportInvalid = true) {
     value = transformers.toLowerCase(value)
     for (let index = 0; index < value.length; index++) {
       const propagator = value[index]
       if (!VALID_PROPAGATION_STYLES.has(propagator)) {
-        warnInvalidValue(propagator, optionName, optionName, 'Invalid propagator')
+        if (reportInvalid) warnInvalidValue(propagator, optionName, optionName, 'Invalid propagator')
         return
       }
       if (DD_MAJOR >= 6 && propagator === 'b3 single header') {
@@ -202,6 +275,31 @@ const transformers = {
       }
     }
     return value
+  },
+  /**
+   * Validates like `validatePropagationStyles`, with the OpenTelemetry semantics: an empty list resolves to
+   * unset, and `none` disables propagation even when combined with other propagators, as the OpenTelemetry
+   * JavaScript SDK does. `DD_TRACE_PROPAGATION_STYLE` keeps its own handling of both.
+   *
+   * @param {string[]} value
+   * @param {string} optionName
+   * @param {string} source
+   * @param {boolean} [reportInvalid]
+   * @returns {string[] | undefined}
+   */
+  validateOtelPropagators (value, optionName, source, reportInvalid = true) {
+    if (value.length === 0) return
+    value = transformers.toLowerCase(value)
+    if (value.includes('none')) {
+      if (reportInvalid && value.some(propagator => propagator !== 'none')) {
+        warnInvalidValue(
+          value.join(','), optionName, source, "'none' cannot be combined with other propagators",
+          undefined, 'disabled propagation'
+        )
+      }
+      return ['none']
+    }
+    return transformers.validatePropagationStyles(value, optionName, source, reportInvalid)
   },
 }
 
@@ -251,28 +349,28 @@ const parsers = {
     }
     return parsed
   },
-  ARRAY (raw) {
+  ARRAY (raw, optionName) {
     // TODO: Make the parsing a helper that is reused everywhere.
     const result = []
     if (!raw) {
       return result
     }
+    // Dynamic ATR buckets are positional; retain empty slots for downstream validation.
+    const preserveEmptyEntries = optionName === 'DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS'
     let valueStart = 0
     for (let i = 0; i < raw.length; i++) {
       const char = raw[i]
       if (char === ',') {
         const value = raw.slice(valueStart, i).trim()
-        // Auto filter empty entries.
-        if (value.length > 0) {
+        if (value.length > 0 || preserveEmptyEntries) {
           result.push(value)
         }
         valueStart = i + 1
       }
     }
-    if (valueStart < raw.length) {
+    if (valueStart < raw.length || preserveEmptyEntries) {
       const value = raw.slice(valueStart).trim()
-      // Auto filter empty entries.
-      if (value.length > 0) {
+      if (value.length > 0 || preserveEmptyEntries) {
         result.push(value)
       }
     }
@@ -296,7 +394,15 @@ const parsers = {
       // DD_TAGS is a special case. It may be a map of key-value pairs separated by spaces.
       raw = raw.replaceAll(/\s+/g, ',')
     }
-    tagger.add(entries, raw, valueSeparator)
+    if (valueSeparator === '=' && raw.includes('%')) {
+      try {
+        tagger.add(entries, raw, valueSeparator, true)
+      } catch {
+        return
+      }
+    } else {
+      tagger.add(entries, raw, valueSeparator)
+    }
     return entries
   },
   JSON (raw) {
@@ -391,9 +497,18 @@ const programmaticTypeCoercions = {
       return value
     }
   },
+  /**
+   * Keeps any value as given, for an option that its consumer validates.
+   *
+   * @param {unknown} value
+   */
+  PASSTHROUGH (value) {
+    return value
+  },
 }
 
 module.exports = {
+  VALID_PROPAGATION_STYLES,
   parsers,
   programmaticTypeCoercions,
   transformers,

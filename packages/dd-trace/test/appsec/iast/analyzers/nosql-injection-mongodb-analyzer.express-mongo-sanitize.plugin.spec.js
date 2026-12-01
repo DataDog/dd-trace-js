@@ -5,13 +5,13 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
-const axios = require('axios')
 const { before, describe } = require('mocha')
 const satisfies = require('semifies')
 
 const agent = require('../../../plugins/agent')
 const { withVersions } = require('../../../setup/mocha')
 const { prepareTestServerForIastInExpress } = require('../utils')
+const httpRequest = require('../../../setup/helpers/http-client')
 
 describe('nosql injection detection in mongodb - whole feature', () => {
   // https://github.com/fiznool/express-mongo-sanitize/issues/200
@@ -69,8 +69,8 @@ describe('nosql injection detection in mongodb - whole feature', () => {
               res.end()
             },
             vulnerability: 'NOSQL_MONGODB_INJECTION',
-            makeRequest: (done, config) => {
-              axios.get(`http://localhost:${config.port}/?key=value`).catch(done)
+            makeRequest: config => {
+              return httpRequest.get(`http://localhost:${config.port}/?key=value`)
             },
             cb: function (vulnerabilities) {
               const vulnerability = vulnerabilities[0]
@@ -96,8 +96,8 @@ describe('nosql injection detection in mongodb - whole feature', () => {
               res.end()
             },
             vulnerability: 'NOSQL_MONGODB_INJECTION',
-            makeRequest: (done, config) => {
-              axios.get(`http://localhost:${config.port}/?key=value`).catch(done)
+            makeRequest: config => {
+              return httpRequest.get(`http://localhost:${config.port}/?key=value`)
             },
             cb: function (vulnerabilities) {
               const vulnerability = vulnerabilities[0]
@@ -123,8 +123,8 @@ describe('nosql injection detection in mongodb - whole feature', () => {
               res.end()
             },
             vulnerability: 'NOSQL_MONGODB_INJECTION',
-            makeRequest: (done, config) => {
-              axios.get(`http://localhost:${config.port}/?key=value`).catch(done)
+            makeRequest: config => {
+              return httpRequest.get(`http://localhost:${config.port}/?key=value`)
             },
           })
 
@@ -142,8 +142,8 @@ describe('nosql injection detection in mongodb - whole feature', () => {
               res.end()
             },
             vulnerability: 'NOSQL_MONGODB_INJECTION',
-            makeRequest: (done, config) => {
-              axios.get(`http://localhost:${config.port}/?key=value`).catch(done)
+            makeRequest: config => {
+              return httpRequest.get(`http://localhost:${config.port}/?key=value`)
             },
           })
 
@@ -168,8 +168,8 @@ describe('nosql injection detection in mongodb - whole feature', () => {
               res.end()
             },
             vulnerability: 'NOSQL_MONGODB_INJECTION',
-            makeRequest: (done, config) => {
-              axios.get(`http://localhost:${config.port}/?key=value`).catch(done)
+            makeRequest: config => {
+              return httpRequest.get(`http://localhost:${config.port}/?key=value`)
             },
           })
 
@@ -177,8 +177,8 @@ describe('nosql injection detection in mongodb - whole feature', () => {
             testDescription: 'should not have NOSQL_MONGODB_INJECTION vulnerability with path params',
             fn: function noop () {},
             vulnerability: 'NOSQL_MONGODB_INJECTION',
-            makeRequest: (done, config) => {
-              axios.get(`http://localhost:${config.port}/path/parameterValue`).catch(done)
+            makeRequest: config => {
+              return httpRequest.get(`http://localhost:${config.port}/path/parameterValue`)
             },
           })
 
@@ -188,13 +188,14 @@ describe('nosql injection detection in mongodb - whole feature', () => {
               const filter = {
                 key: req.query.key,
               }
-              await require(tmpFilePath)(collection, filter)
+              const runQuery = require(tmpFilePath)
+              await runQuery(collection, filter)
 
               res.end()
             },
             vulnerability: 'NOSQL_MONGODB_INJECTION',
-            makeRequest: (done, config) => {
-              axios.get(`http://localhost:${config.port}/?key=value`).catch(done)
+            makeRequest: config => {
+              return httpRequest.get(`http://localhost:${config.port}/?key=value`)
             },
             occurrences: {
               occurrences: 1,
@@ -224,8 +225,8 @@ describe('nosql injection detection in mongodb - whole feature', () => {
               res.end()
             },
             vulnerability: 'NOSQL_MONGODB_INJECTION',
-            makeRequest: (done, config) => {
-              axios.get(`http://localhost:${config.port}/?key=value`).catch(done)
+            makeRequest: config => {
+              return httpRequest.get(`http://localhost:${config.port}/?key=value`)
             },
             cb: function (vulnerabilities) {
               const vulnerability = vulnerabilities[0]
@@ -262,8 +263,8 @@ describe('nosql injection detection in mongodb - whole feature', () => {
               res.end()
             },
             vulnerability: 'NOSQL_MONGODB_INJECTION',
-            makeRequest: (done, config) => {
-              axios.get(`http://localhost:${config.port}/?key=value`).catch(done)
+            makeRequest: config => {
+              return httpRequest.get(`http://localhost:${config.port}/?key=value`)
             },
           })
         })

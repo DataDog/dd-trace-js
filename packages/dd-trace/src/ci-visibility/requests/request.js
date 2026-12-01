@@ -13,12 +13,14 @@ const {
   singleJitteredDelay,
 } = require('../../exporters/common/retry')
 const { parseUrl } = require('../../exporters/common/url')
+const { getHttpsProxyAgent } = require('../../exporters/common/proxy')
+const { getRateLimitResetDelay } = require('./rate-limit')
 
 const legacyStorage = storage('legacy')
 
 /**
  * Simplified HTTP request for test optimization (library config). Uses common HTTP agents.
- * Retries: 429 (with X-ratelimit-reset, max 30s wait),
+ * Retries: 429 (with Retry-After or X-RateLimit-Reset, max 30s wait),
  * >=500 and transient network errors (5–7.5s delay with jitter). Max one retry.
  * Destroys connections on errors to prevent reuse of bad connections. Preserves
  * original status code across retries for telemetry.
@@ -35,7 +37,7 @@ function request (data, options, callback) {
   const headers = options.headers ? { ...options.headers } : {}
   headers['Content-Length'] = Buffer.byteLength(data, 'utf8')
 
-  const opts = { ...options, method: 'POST', headers }
+  const opts = { ...options, method: options.method || 'POST', headers }
 
   if (opts.url) {
     const url = parseUrl(opts.url)
@@ -57,11 +59,31 @@ function request (data, options, callback) {
     opts.agent = isSecure ? httpsAgent : httpAgent
   }
 
+  const hasApiKey = headers['dd-api-key'] !== undefined || headers['DD-API-KEY'] !== undefined
+  if (hasApiKey && isSecure) {
+    try {
+      opts.agent = getHttpsProxyAgent(opts, opts.agent)
+    } catch (error) {
+      callback(error)
+      return
+    }
+  }
+
   let hasRetried = false
   let firstStatusCode = null
+  let settled = false
+
+  const finish = (err, res, statusCode) => {
+    if (settled) return
+    settled = true
+    callback(err, res, statusCode)
+  }
 
   const makeRequest = () => {
+    if (settled) return
     legacyStorage.run({ noop: true }, () => {
+      let attemptSettled = false
+
       const req = client.request(opts, (res) => {
         // Capture non-2xx status code as soon as we see it so telemetry preserves it if the retry
         // fails with a network error (no HTTP response) before 'end' fires
@@ -71,13 +93,23 @@ function request (data, options, callback) {
 
         const chunks = []
 
-        res.setTimeout(timeout)
+        res.setTimeout(timeout, handleTimeout)
 
         res.on('data', chunk => {
           chunks.push(chunk)
         })
 
+        res.once('aborted', () => {
+          const abortError = Object.assign(new Error('Response aborted'), { code: 'ECONNRESET' })
+          handleRequestError(abortError)
+        })
+
+        res.once('error', handleRequestError)
+
         res.once('end', () => {
+          if (attemptSettled || settled) return
+          attemptSettled = true
+
           const buffer = Buffer.concat(chunks)
 
           if (res.statusCode >= 200 && res.statusCode <= 299) {
@@ -86,23 +118,19 @@ function request (data, options, callback) {
               zlib.gunzip(buffer, (err, result) => {
                 if (err) {
                   log.error('Could not gunzip response: %s', err.message)
-                  callback(null, '', res.statusCode)
+                  finish(err, null, res.statusCode)
                 } else {
-                  callback(null, result.toString(), res.statusCode)
+                  finish(null, result.toString(), res.statusCode)
                 }
               })
             } else {
-              callback(null, buffer.toString(), res.statusCode)
+              finish(null, buffer.toString(), res.statusCode)
             }
             return
           }
 
           if (res.statusCode === 429 && !hasRetried) {
-            const resetHeader = res.headers['x-ratelimit-reset']
-            const resetTs = (resetHeader === null || resetHeader === undefined)
-              ? NaN
-              : Number.parseInt(resetHeader, 10)
-            const waitMs = Number.isFinite(resetTs) ? Math.max(0, resetTs * 1000 - Date.now()) : NaN
+            const waitMs = getRateLimitResetDelay(res.headers)
 
             if (Number.isFinite(waitMs) && waitMs <= RATE_LIMIT_MAX_WAIT_MS) {
               hasRetried = true
@@ -127,13 +155,16 @@ function request (data, options, callback) {
 
           const error = buildError(res, buffer, opts)
           // Use original status code if this is a failed retry
-          callback(error, null, firstStatusCode === null ? res.statusCode : firstStatusCode)
+          finish(error, null, firstStatusCode === null ? res.statusCode : firstStatusCode)
         })
       })
 
-      req.once('error', err => {
+      function handleRequestError (err) {
+        if (attemptSettled || settled) return
+        attemptSettled = true
+
         try {
-          if (req.socket) req.socket.destroy()
+          if (req?.socket) req.socket.destroy()
         } catch {
           // ignore
         }
@@ -146,20 +177,24 @@ function request (data, options, callback) {
         }
 
         // Pass original status code (if any) for accurate telemetry
-        callback(err, null, firstStatusCode)
-      })
+        finish(err, null, firstStatusCode)
+      }
 
-      req.setTimeout(timeout, () => {
+      function handleTimeout () {
+        if (attemptSettled || settled) return
+        const timeoutError = Object.assign(new Error(`Request timed out after ${timeout}ms`), {
+          code: 'ETIMEDOUT',
+        })
         try {
-          if (typeof req.abort === 'function') {
-            req.abort()
-          } else {
-            req.destroy()
-          }
+          req?.destroy(timeoutError)
         } catch {
           // ignore
         }
-      })
+        handleRequestError(timeoutError)
+      }
+
+      req.once('error', handleRequestError)
+      req.setTimeout(timeout, handleTimeout)
 
       req.write(data, 'utf8')
       req.end()

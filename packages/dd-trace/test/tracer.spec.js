@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { ServerResponse } = require('node:http')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
 const proxyquire = require('proxyquire').noPreserveCache()
@@ -47,6 +48,129 @@ describe('Tracer', () => {
     it('should pass the setUrl call to the exporter', () => {
       tracer.setUrl('http://example.com')
       sinon.assert.calledWith(tracer._exporter.setUrl, 'http://example.com')
+    })
+  })
+
+  describe('flushAll', () => {
+    let originalVercel
+    let flushServerlessTelemetry
+    let registerTelemetryFlusher
+
+    beforeEach(() => {
+      originalVercel = process.env.VERCEL
+      process.env.VERCEL = '1'
+      const serverless = proxyquire('../src/serverless', {})
+      const flush = proxyquire('../src/flush', { './serverless': serverless })
+      const VercelTracer = proxyquire('../src/tracer', {
+        './flush': flush,
+        './serverless': serverless,
+      })
+      tracer = new VercelTracer(config)
+      tracer._exporter.setUrl = sinon.stub()
+      tracer._exporter.export = sinon.stub()
+      tracer._prioritySampler.configure = sinon.stub()
+      flushServerlessTelemetry = flush.flushServerlessTelemetry
+      registerTelemetryFlusher = flush.registerTelemetryFlusher
+    })
+
+    afterEach(() => {
+      if (originalVercel === undefined) delete process.env.VERCEL
+      else process.env.VERCEL = originalVercel
+    })
+
+    it('flushes registered telemetry pipelines with the configured trace exporter', () => {
+      tracer._exporter.flush = sinon.stub().callsFake(done => done())
+      const telemetryFlusher = sinon.stub().callsFake(done => done())
+      const unregister = registerTelemetryFlusher(telemetryFlusher)
+      let completed = false
+
+      tracer.flushAll(() => { completed = true })
+
+      sinon.assert.calledOnce(tracer._exporter.flush)
+      sinon.assert.calledOnce(telemetryFlusher)
+      assert.strictEqual(completed, true)
+      unregister()
+    })
+
+    it('flushes post-trace telemetry after the trace exporter completes', () => {
+      let traceDone
+      tracer._exporter.flush = sinon.stub().callsFake(done => { traceDone = done })
+      const runtimeMetricsFlusher = sinon.stub().callsFake(done => done())
+      const unregister = registerTelemetryFlusher(runtimeMetricsFlusher, { afterTrace: true })
+      const done = sinon.spy()
+
+      tracer.flushAll(done)
+
+      sinon.assert.notCalled(runtimeMetricsFlusher)
+      traceDone()
+      sinon.assert.calledOnce(runtimeMetricsFlusher)
+      sinon.assert.calledOnce(done)
+      unregister()
+    })
+
+    it('flushes registered telemetry pipelines without a trace exporter', () => {
+      const telemetryFlusher = sinon.stub().callsFake(done => done())
+      const unregister = registerTelemetryFlusher(telemetryFlusher)
+      const done = sinon.spy()
+
+      flushServerlessTelemetry(done)
+
+      sinon.assert.calledOnce(telemetryFlusher)
+      sinon.assert.calledOnce(done)
+      unregister()
+    })
+
+    it('waits for callback flushers that return a synchronous status', () => {
+      let flushDone
+      const telemetryFlusher = sinon.stub().callsFake(done => {
+        flushDone = done
+        return false
+      })
+      const unregister = registerTelemetryFlusher(telemetryFlusher)
+      const done = sinon.spy()
+
+      try {
+        flushServerlessTelemetry(done)
+
+        sinon.assert.notCalled(done)
+        flushDone()
+        sinon.assert.calledOnce(done)
+      } finally {
+        unregister()
+      }
+    })
+
+    it('bounds configured telemetry flushing', () => {
+      const timeout = sinon.stub(global, 'setTimeout')
+      const clearTimeout = sinon.stub(global, 'clearTimeout')
+      const done = sinon.spy()
+      const unregister = registerTelemetryFlusher(() => {})
+
+      try {
+        flushServerlessTelemetry(done, { timeout: 2_000 })
+
+        sinon.assert.calledWith(timeout, sinon.match.func, 2_000)
+        timeout.firstCall.args[0]()
+        sinon.assert.calledOnce(done)
+        sinon.assert.called(clearTimeout)
+      } finally {
+        unregister()
+        timeout.restore()
+        clearTimeout.restore()
+      }
+    })
+
+    it('does not retain telemetry flushers outside a supported platform', () => {
+      delete process.env.VERCEL
+      const serverless = proxyquire('../src/serverless', {})
+      const flush = proxyquire('../src/flush', { './serverless': serverless })
+      const telemetryFlusher = sinon.stub()
+      const unregister = flush.registerTelemetryFlusher(telemetryFlusher)
+
+      flush.flushServerlessTelemetry(sinon.spy())
+
+      sinon.assert.notCalled(telemetryFlusher)
+      unregister()
     })
   })
 
@@ -168,6 +292,45 @@ describe('Tracer', () => {
     })
 
     describe('with a callback taking a callback', () => {
+      for (const rejected of [false, true]) {
+        it(`should preserve ${rejected ? 'rejected' : 'fulfilled'} thenables with explicit completion`, async () => {
+          const error = new Error('boom')
+          const promise = rejected ? Promise.reject(error) : Promise.resolve('value')
+          const thenable = { then: promise.then.bind(promise) }
+          const result = tracer.trace('name', {}, (_span, done) => {
+            thenable.then(() => done(), error => done(error))
+            return thenable
+          })
+
+          assert.strictEqual(result, thenable)
+          if (rejected) {
+            await assert.rejects(async () => result, error)
+          } else {
+            assert.strictEqual(await result, 'value')
+          }
+          sinon.assert.calledOnce(tracer._exporter.export)
+          assert.strictEqual(tracer._exporter.export.firstCall.args[0][0].error, Number(rejected))
+        })
+      }
+
+      it('should preserve the return value and wait for explicit completion after a promise settles', async () => {
+        const promise = Promise.resolve('value')
+        let complete
+
+        const result = tracer.trace('name', {}, (_span, done) => {
+          complete = done
+          return promise
+        })
+
+        assert.strictEqual(result, promise)
+        assert.strictEqual(await result, 'value')
+        sinon.assert.notCalled(tracer._exporter.export)
+
+        complete()
+
+        sinon.assert.calledOnce(tracer._exporter.export)
+      })
+
       it('should wait for the callback to be called before finishing the span', () => {
         let span
         let done
@@ -284,27 +447,125 @@ describe('Tracer', () => {
       Date.now.restore()
     })
 
-    it('should be disabled by default', () => {
+    it('should return an empty string when disabled', () => {
       tracer.trace('getRumData', {}, () => {
         assert.strictEqual(tracer.getRumData(), '')
       })
     })
 
-    it('should return correct string', () => {
-      tracer._enableGetRumData = true
-      tracer.trace('getRumData', {}, () => {
-        const data = tracer.getRumData()
-        const time = Date.now()
-        const re = /<meta name="dd-trace-id" content="(\w+)" \/><meta name="dd-trace-time" content="(\d+)" \/>/
-        const [, traceId, traceTime] = re.exec(data)
-        const span = tracer.scope().active().context()
-        assert.strictEqual(traceId, span.toTraceId())
-        assert.strictEqual(traceTime, time.toString())
+    describe('when enabled', () => {
+      let previousEnableGetRumData
+
+      beforeEach(() => {
+        previousEnableGetRumData = config.rum.DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED
+        config.rum.DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED = true
+        tracer = new Tracer(config)
+        tracer._exporter.export = sinon.stub()
+      })
+
+      afterEach(() => {
+        config.rum.DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED = previousEnableGetRumData
+      })
+
+      it('should return an empty string without an active span', () => {
+        assert.strictEqual(tracer.getRumData(), '')
+      })
+
+      it('should return the active trace data', () => {
+        tracer.trace('getRumData', {}, () => {
+          const traceId = tracer.scope().active().context().toTraceId()
+          const expected = `\
+<meta name="dd-trace-id" content="${traceId}" />\
+<meta name="dd-trace-time" content="${Date.now()}" />`
+
+          assert.strictEqual(tracer.getRumData(), expected)
+        })
+      })
+
+      it('should return an empty string after restoring the previous context', () => {
+        tracer.trace('getRumData', {}, () => {})
+
+        assert.strictEqual(tracer.scope().active(), null)
+        assert.strictEqual(tracer.getRumData(), '')
       })
     })
   })
 
   describe('wrap', () => {
+    it('should leave HTTP response completion to the caller', () => {
+      const response = new ServerResponse({ method: 'GET' })
+      let complete
+      const callback = sinon.spy()
+      const fn = tracer.wrap('name', {}, function (_error, _request, response, next) {
+        complete = next
+        response.end('value')
+      })
+
+      fn(undefined, {}, response, callback)
+
+      sinon.assert.notCalled(tracer._exporter.export)
+      assert.strictEqual(response.listenerCount('finish'), 0)
+      assert.strictEqual(response.listenerCount('close'), 0)
+
+      complete()
+
+      sinon.assert.calledOnce(tracer._exporter.export)
+      sinon.assert.calledOnce(callback)
+    })
+
+    it('should trace a synchronous terminal HTTP handler through an explicit adapter', () => {
+      const response = new ServerResponse({ method: 'GET' })
+
+      function handler (error, request, response, next) {
+        return tracer.trace('name', {}, () => response.end(error.message))
+      }
+
+      const result = handler(new Error('boom'), {}, response, () => {})
+
+      assert.strictEqual(result, response)
+      assert.strictEqual(response.writableEnded, true)
+      sinon.assert.calledOnce(tracer._exporter.export)
+    })
+
+    it('should preserve function-valued data through a trace adapter', async () => {
+      class Value {}
+      const receiver = { value: 'value' }
+
+      async function original (Constructor) {
+        assert.strictEqual(Constructor, Value)
+        assert.strictEqual(this, receiver)
+        return new Constructor()
+      }
+
+      function adapted (...args) {
+        return tracer.trace('name', {}, () => original.apply(this, args))
+      }
+
+      assert.ok(await adapted.call(receiver, Value) instanceof Value)
+      sinon.assert.calledOnce(tracer._exporter.export)
+    })
+
+    it('should wait for the final callback even after a returned promise settles', async () => {
+      const promise = Promise.resolve('value')
+      let complete
+      const callback = sinon.spy()
+      const fn = tracer.wrap('name', {}, done => {
+        complete = done
+        return promise
+      })
+
+      const result = fn(callback)
+
+      assert.strictEqual(result, promise)
+      assert.strictEqual(await result, 'value')
+      sinon.assert.notCalled(tracer._exporter.export)
+
+      complete()
+
+      sinon.assert.calledOnce(tracer._exporter.export)
+      sinon.assert.calledOnce(callback)
+    })
+
     it('should return a new function that automatically calls tracer.trace()', () => {
       const it = {}
       const callback = sinon.spy(function (foo) {
@@ -323,6 +584,77 @@ describe('Tracer', () => {
       sinon.assert.called(callback)
       sinon.assert.calledWith(tracer.trace, 'name', {})
       assert.strictEqual(result, 'test')
+    })
+
+    it('should preserve the original function shape', () => {
+      const property = Symbol('property')
+      const descriptor = {
+        configurable: false,
+        enumerable: false,
+        value: 'value',
+        writable: false,
+      }
+
+      function callback (error, request, response, next) {
+        return [error, request, response, next]
+      }
+
+      callback.custom = 'custom'
+      Object.defineProperty(callback, property, descriptor)
+
+      const fn = tracer.wrap('name', {}, callback)
+
+      assert.strictEqual(fn.length, callback.length)
+      assert.strictEqual(fn.name, callback.name)
+      assert.strictEqual(fn.prototype, callback.prototype)
+      assert.strictEqual(fn.custom, callback.custom)
+      assert.deepStrictEqual(Object.getOwnPropertyDescriptor(fn, property), descriptor)
+    })
+
+    it('should wrap a frozen function', () => {
+      const Callback = Object.freeze(function Callback (value) { return value })
+
+      const WrappedCallback = tracer.wrap('name', {}, Callback)
+
+      assert.strictEqual(WrappedCallback('value'), 'value')
+      assert.strictEqual(WrappedCallback.length, Callback.length)
+      assert.strictEqual(WrappedCallback.name, Callback.name)
+      assert.strictEqual(WrappedCallback.prototype, Callback.prototype)
+      assert.ok(new WrappedCallback() instanceof Callback)
+    })
+
+    it('should wrap a bound generator function', () => {
+      const it = {}
+      const callback = function * (value) {
+        assert.strictEqual(this, it)
+        yield value
+      }.bind(it)
+
+      const fn = tracer.wrap('name', {}, callback)
+
+      assert.deepStrictEqual([...fn('value')], ['value'])
+    })
+
+    it('should reject a frozen class constructor', () => {
+      const Callback = Object.freeze(class Callback {})
+
+      assert.throws(() => tracer.wrap('name', {}, Callback), {
+        name: 'TypeError',
+        message: 'Target is a native class constructor and cannot be wrapped.',
+      })
+    })
+
+    it('should preserve constructor behavior', () => {
+      function Value (value) {
+        this.value = value
+      }
+
+      const WrappedValue = tracer.wrap('name', {}, Value)
+      const value = new WrappedValue('value')
+
+      assert.ok(value instanceof Value)
+      assert.ok(value instanceof WrappedValue)
+      assert.strictEqual(value.value, 'value')
     })
 
     it('should wait for the callback to be called before finishing the span', done => {
@@ -356,6 +688,19 @@ describe('Tracer', () => {
         .catch(catchHandler)
         .then(() => sinon.assert.called(catchHandler))
         .then(() => done())
+    })
+
+    it('should preserve promise return values', async () => {
+      const fn = tracer.wrap('name', {}, () => Promise.resolve('test'))
+
+      assert.strictEqual(await fn(), 'test')
+    })
+
+    it('should preserve thrown errors', () => {
+      const error = new Error('boom')
+      const fn = tracer.wrap('name', {}, () => { throw error })
+
+      assert.throws(() => fn(), value => value === error)
     })
 
     it('should accept an options object', () => {
@@ -445,6 +790,23 @@ describe('Tracer', () => {
     it('should log the service discovery warning when log level allows warnings', () => {
       assert.ok(countWarningsAtLevel('warn') >= 1,
         'expected service discovery warning to be emitted at log level warn')
+    })
+  })
+
+  describe('MicroVM service discovery metadata', () => {
+    it('should defer storing metadata while a MicroVM image is being built', () => {
+      const storeConfig = sinon.stub()
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './serverless': {
+          IS_SERVERLESS: true,
+        },
+        './tracer_metadata': storeConfig,
+      })
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(getConfig({ service: 'service' }))
+
+      sinon.assert.notCalled(storeConfig)
     })
   })
 })

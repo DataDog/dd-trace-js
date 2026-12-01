@@ -35,6 +35,49 @@ jobs:
       - uses: ./.github/actions/coverage
         with:
           flags: platform-esbuild
+      - uses: ./.github/actions/upload-junit-artifacts
+        if: "!cancelled()"
+        with:
+          id: ${{ github.job }}
+
+  turbopack:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/node/oldest-maintenance-lts
+      - uses: ./.github/actions/install
+      - run: npm run test:turbopack:ci
+      - uses: ./.github/actions/node/latest
+      - run: npm run test:turbopack:ci
+      - run: npm run test:integration:turbopack
+      - uses: ./.github/actions/coverage
+        with:
+          flags: platform-turbopack
+      - uses: ./.github/actions/upload-junit-artifacts
+        if: "!cancelled()"
+        with:
+          id: ${{ github.job }}
+
+  vite:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/node/oldest-maintenance-lts
+      - uses: ./.github/actions/install
+      - run: npm run test:vite:ci
+      - uses: ./.github/actions/node/latest
+      - run: npm run test:vite:ci
+      - uses: ./.github/actions/coverage
+        with:
+          flags: platform-vite
+      - uses: ./.github/actions/upload-junit-artifacts
+        if: "!cancelled()"
+        with:
+          id: ${{ github.job }}
 
   webpack:
     runs-on: ubuntu-latest
@@ -50,6 +93,10 @@ jobs:
       - uses: ./.github/actions/coverage
         with:
           flags: platform-webpack
+      - uses: ./.github/actions/upload-junit-artifacts
+        if: "!cancelled()"
+        with:
+          id: ${{ github.job }}
 
   instrumentation-ai:
     runs-on: ubuntu-latest
@@ -61,12 +108,42 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/instrumentations/test
 
+  instrumentation-anthropic:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    env:
+      PLUGINS: anthropic
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/instrumentations/test
+
   instrumentation-aws-sdk:
     runs-on: ubuntu-latest
     permissions:
       id-token: write
     env:
       PLUGINS: aws-sdk
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/instrumentations/test
+
+  instrumentation-aws-lambda:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    env:
+      PLUGINS: aws-lambda|aws-lambda-handler
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/instrumentations/test
+
+  instrumentation-azure-functions:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    env:
+      PLUGINS: azure-functions
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/instrumentations/test
@@ -101,15 +178,38 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/instrumentations/test
 
+  # @confluentinc/kafka-javascript does not provide a Node 26 prebuild and its
+  # bundled librdkafka cannot build from source there. Keep this aligned with
+  # the Kafka-backed plugin matrix until upstream supports Node 26.
   instrumentation-confluentinc-kafka-javascript:
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [18, 20, 22]
+        range: [">=1.0.0"]
+        include:
+          - node-version: 24
+            range: ">=1.4.0"
     runs-on: ubuntu-latest
     permissions:
       id-token: write
     env:
       PLUGINS: confluentinc-kafka-javascript
+      PACKAGE_VERSION_RANGE: ${{ matrix.range }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/instrumentations/test
+      - uses: ./.github/actions/node
+        with:
+          version: ${{ matrix.node-version }}
+      - uses: ./.github/actions/install
+      - run: npm run test:instrumentations:ci
+      - uses: ./.github/actions/coverage
+        with:
+          flags: instrumentations-${{ github.job }}-${{ matrix.node-version }}
+      - uses: ./.github/actions/upload-junit-artifacts
+        if: "!cancelled()"
+        with:
+          id: ${{ github.job }}-${{ strategy.job-index }}
 
   instrumentation-connect:
     runs-on: ubuntu-latest
@@ -134,8 +234,7 @@ jobs:
   # The couchbase native binding ships libcouchbase: the 3.x line has no
   # prebuilt binary for Node 18+ and its bundled sources do not compile under
   # modern gcc (missing <cstdint> for std::uint8_t). Pin one Node version per
-  # range instead of using the composite action that runs both oldest+latest,
-  # mirroring the existing plugin job's matrix.
+  # range instead of using the composite action that runs both oldest+latest.
   instrumentation-couchbase:
     strategy:
       fail-fast: false
@@ -144,7 +243,7 @@ jobs:
           - node-version: eol
             range: "^3.0.7"
           - node-version: 18
-            range: ">=4.2.0"
+            range: ">=4.2.0 <4.8.0"
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -157,7 +256,6 @@ jobs:
         with:
           version: ${{ matrix.node-version }}
       - uses: ./.github/actions/install
-      - run: yarn config set ignore-engines true
       - run: npm run test:instrumentations:ci
       - uses: ./.github/actions/coverage
         with:
@@ -173,6 +271,16 @@ jobs:
       id-token: write
     env:
       PLUGINS: crypto
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/instrumentations/test
+
+  instrumentation-cypress-config:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    env:
+      PLUGINS: cypress-config
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/instrumentations/test
@@ -434,12 +542,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/instrumentations/test
 
-  instrumentation-openai-lifecycle:
+  instrumentation-openai:
     runs-on: ubuntu-latest
     permissions:
       id-token: write
     env:
-      PLUGINS: openai-lifecycle
+      PLUGINS: openai
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/instrumentations/test
@@ -644,6 +752,37 @@ jobs:
       - uses: ./.github/actions/coverage
         with:
           flags: instrumentations-integration-esbuild-${{ matrix.esbuild_version }}-${{ matrix.version }}
+      - uses: ./.github/actions/upload-junit-artifacts
+        if: "!cancelled()"
+        with:
+          id: ${{ github.job }}-${{ strategy.job-index }}
+
+  integration-vite:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Vite 8 requires Node.js ^20.19.0 || >=22.12.0.
+        include:
+          - version: maintenance
+          - version: active
+          - version: latest
+          # Exercise the plugin's Rollup path once in addition to the default Rolldown builds.
+          - version: active
+            vite_version: '6.0.0'
+    name: ${{ github.workflow }} / integration-vite (node-${{ matrix.version }}${{ matrix.vite_version && ', rollup' || '' }})
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/node
+        with:
+          version: ${{ matrix.version }}
+      - uses: ./.github/actions/install
+      # Vite bundles dd-trace into a single file with the application, like webpack, so coverage is not collected.
+      - run: npm run test:integration:vite
+        env:
+          VITE_PLUGIN_TEST_VERSION: ${{ matrix.vite_version }}
       - uses: ./.github/actions/upload-junit-artifacts
         if: "!cancelled()"
         with:

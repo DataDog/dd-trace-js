@@ -168,6 +168,18 @@ describe('get-skippable-suites', () => {
     })
   })
 
+  it('does not fetch skippable suites without an API key', (done) => {
+    getConfig().DD_API_KEY = undefined
+
+    getSkippableSuites(DEFAULT_PARAMS, (error) => {
+      assert.strictEqual(
+        error.message,
+        'Skippable suites were not fetched because Datadog API key is not defined.'
+      )
+      done()
+    })
+  })
+
   it('should return a request error for malformed skippable suites', (done) => {
     nock(BASE_URL)
       .post('/api/v2/ci/tests/skippable')
@@ -208,7 +220,7 @@ describe('get-skippable-suites', () => {
       assert.strictEqual(err, null)
       assert.deepStrictEqual(skippableSuites, ['suite1.spec.js', 'suite2.spec.js'])
       assert.strictEqual(correlationId, 'corr-123')
-      assert.deepStrictEqual(coverage, {})
+      assert.strictEqual(coverage, undefined)
       done()
     })
   })
@@ -376,6 +388,34 @@ describe('get-skippable-suites', () => {
       done()
     })
   })
+
+  for (const [label, invalidData] of [
+    ['null', null],
+    ['missing skippableSuites', {}],
+    ['non-string suite entries', { skippableSuites: [123] }],
+    ['non-object coverage', { skippableSuites: ['suite1.spec.js'], coverage: null }],
+  ]) {
+    it(`treats invalid cached skippable suites (${label}) as a miss and falls back to the API`, (done) => {
+      const key = cacheKeyForParams(DEFAULT_PARAMS)
+      fs.writeFileSync(getCachePath(key), JSON.stringify({ timestamp: Date.now(), data: invalidData }), 'utf8')
+
+      const scope = nock(BASE_URL)
+        .post('/api/v2/ci/tests/skippable')
+        .reply(200, JSON.stringify(SKIPPABLE_RESPONSE))
+
+      getSkippableSuites(DEFAULT_PARAMS, (err, skippableSuites, correlationId) => {
+        try {
+          assert.strictEqual(err, null)
+          assert.deepStrictEqual(skippableSuites, ['suite1.spec.js', 'suite2.spec.js'])
+          assert.strictEqual(correlationId, 'corr-123')
+          assert.strictEqual(scope.isDone(), true)
+          done()
+        } catch (assertErr) {
+          done(assertErr)
+        }
+      })
+    })
+  }
 })
 
 describe('parseSkippableSuitesResponse', () => {
@@ -425,10 +465,18 @@ describe('parseSkippableSuitesResponse', () => {
     assert.deepStrictEqual(result, {
       skippableSuites: [{ suite: 'suite1.spec.js', name: 'test 1' }],
       correlationId: 'corr-123',
-      coverage: {},
+      coverage: undefined,
       numReceivedSkippableItems: 1,
       numExcludedByMissingLineCoverage: 0,
     })
+  })
+
+  it('leaves coverage undefined when the response carries none', () => {
+    const withoutCoverage = parseSkippableSuitesResponse(JSON.stringify({ data: [], meta: {} }))
+    const withEmptyCoverage = parseSkippableSuitesResponse(JSON.stringify({ data: [], meta: { coverage: {} } }))
+
+    assert.strictEqual(withoutCoverage.coverage, undefined)
+    assert.strictEqual(withEmptyCoverage.coverage, undefined)
   })
 
   it('filters missing line coverage when coverage report upload is enabled', () => {

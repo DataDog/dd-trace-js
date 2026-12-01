@@ -36,7 +36,6 @@ function isFastSlash (layer, matchers) {
  * @param {{ handle: Function, name?: string, path?: string,
  *   regexp?: { fast_star?: boolean, fast_slash?: boolean } }} layer
  * @param {Array<{ path?: string, regex?: RegExp }> & { hasStarPath?: boolean, hasSlashPath?: boolean }} matchers
- * @returns {void}
  */
 function annotateLayer (layer, matchers) {
   const handle = layer.handle
@@ -56,20 +55,24 @@ function annotateLayer (layer, matchers) {
 }
 
 /**
- * Resolve the route for a dispatched layer. Single-pattern layers carry a
- * constant route; only multi-pattern stacks need the per-request `layer.path`
- * match the host already computed.
+ * Single-pattern layers carry a constant route. Multi-pattern layers use the
+ * host's request-local pattern when available, or match its legacy `layer.path`.
  *
  * @param {{ captureRoute?: string, needMultiMatch: boolean,
  *   matchers: Array<{ path?: string, regex?: RegExp }> }} meta
  * @param {{ path?: string }} layer
+ * @param {import('node:http').IncomingMessage} [req]
+ * @param {symbol} [matchedRoute]
  * @returns {string | undefined}
  */
-function resolveLayerRoute (meta, layer) {
+function resolveLayerRoute (meta, layer, req, matchedRoute) {
   if (!meta.needMultiMatch) return meta.captureRoute
 
+  const pattern = matchedRoute && req[matchedRoute]
+  if (typeof pattern === 'string') return pattern
+
   for (const matcher of meta.matchers) {
-    if (matcher.regex?.test(layer.path)) return matcher.path
+    if (matchedRoute ? matcher.regex === pattern : matcher.regex?.test(layer.path)) return matcher.path
   }
 }
 
@@ -81,15 +84,39 @@ function resolveLayerRoute (meta, layer) {
  *   matchers: Array<{ path?: string, regex?: RegExp }> }} meta
  * @param {{ path?: string }} layer
  * @param {Function} next
+ * @param {import('node:http').IncomingMessage} req
+ * @param {symbol | undefined} matchedRoute
  * @returns {string | undefined | typeof ROUTE_RESOLUTION_FAILED}
  */
-function resolveLayerRouteOrForwardError (meta, layer, next) {
+function resolveLayerRouteOrForwardError (meta, layer, next, req, matchedRoute) {
   try {
-    return resolveLayerRoute(meta, layer)
+    return resolveLayerRoute(meta, layer, req, matchedRoute)
   } catch (error) {
     next(error)
     return ROUTE_RESOLUTION_FAILED
   }
+}
+
+// Wrapped `next` -> the host continuation it calls.
+const hostNexts = new WeakMap()
+
+/**
+ * Routers store their continuation on `req.next` once per `handle()`, and host
+ * APIs call it directly (express `res.format`, `res.sendFile` and `res.render`
+ * errors). Point it at the wrapper the current handler receives when that
+ * wrapper wraps the same continuation: `req.next` is the host continuation
+ * itself, or an earlier layer's wrapper of it. Route handlers receive a
+ * route-local continuation from `Route.dispatch`, so `req.next` keeps the
+ * router-level one there. A nested router restores its parent's `req.next`
+ * when it finishes.
+ *
+ * @param {import('node:http').IncomingMessage | undefined} req
+ * @param {Function} hostNext
+ * @param {Function} wrappedNext
+ */
+function adoptRequestNext (req, hostNext, wrappedNext) {
+  hostNexts.set(wrappedNext, hostNext)
+  if (req && (req.next === hostNext || hostNexts.get(req.next) === hostNext)) req.next = wrappedNext
 }
 
 /**
@@ -100,13 +127,14 @@ function resolveLayerRouteOrForwardError (meta, layer, next) {
  * span is published only for the layer the host actually runs.
  *
  * @param {string} name Channel namespace (`apm:<name>:middleware:*`).
+ * @param {symbol} [matchedRoute] Native request-local route key, when provided by the host.
  * @returns {{
  *   wrapLayerRequest: (originalRequest: Function) => Function,
  *   wrapLayerError: (originalError: Function) => Function,
  *   wrapLegacyHandle: (layer: object, original: Function, guardRepeatedNext?: boolean) => Function
  * }}
  */
-function createLayerDispatchWrappers (name) {
+function createLayerDispatchWrappers (name, matchedRoute) {
   const enterChannel = channel(`apm:${name}:middleware:enter`)
   const exitChannel = channel(`apm:${name}:middleware:exit`)
   const finishChannel = channel(`apm:${name}:middleware:finish`)
@@ -167,11 +195,12 @@ function createLayerDispatchWrappers (name) {
 
       let route = meta.captureRoute
       if (meta.needMultiMatch) {
-        route = resolveLayerRouteOrForwardError(meta, this, next)
+        route = resolveLayerRouteOrForwardError(meta, this, next, req, matchedRoute)
         if (route === ROUTE_RESOLUTION_FAILED) return
       }
 
       const wrappedNext = typeof next === 'function' ? wrapNext(req, meta.name, next) : next
+      if (wrappedNext !== next) adoptRequestNext(req, next, wrappedNext)
       enterChannel.publish({ name: meta.name, req, route, layer: this })
 
       try {
@@ -195,11 +224,12 @@ function createLayerDispatchWrappers (name) {
 
       let route = meta.captureRoute
       if (meta.needMultiMatch) {
-        route = resolveLayerRouteOrForwardError(meta, this, next)
+        route = resolveLayerRouteOrForwardError(meta, this, next, req, matchedRoute)
         if (route === ROUTE_RESOLUTION_FAILED) return
       }
 
       const wrappedNext = typeof next === 'function' ? wrapNext(req, meta.name, next) : next
+      if (wrappedNext !== next) adoptRequestNext(req, next, wrappedNext)
       enterChannel.publish({ name: meta.name, req, route, layer: this })
 
       try {
@@ -224,6 +254,7 @@ function createLayerDispatchWrappers (name) {
 
       let calls = 0
       if (typeof next === 'function') {
+        const hostNext = next
         next = shimmer.wrapCallback(next, originalNext => function next (error) {
           calls++
           if (calls === 1) {
@@ -239,6 +270,7 @@ function createLayerDispatchWrappers (name) {
 
           originalNext.apply(this, arguments)
         })
+        adoptRequestNext(req, hostNext, next)
       }
 
       const route = needMultiMatch ? resolveLayerRoute(meta, layer) : captureRoute
@@ -274,6 +306,7 @@ function createLayerDispatchWrappers (name) {
 
       let calls = 0
       if (typeof next === 'function') {
+        const hostNext = next
         next = shimmer.wrapCallback(next, originalNext => function next (nextError) {
           calls++
           if (calls === 1) {
@@ -289,6 +322,7 @@ function createLayerDispatchWrappers (name) {
 
           originalNext.apply(this, arguments)
         })
+        adoptRequestNext(req, hostNext, next)
       }
 
       const route = needMultiMatch ? resolveLayerRoute(meta, layer) : captureRoute
@@ -337,6 +371,7 @@ function createLayerDispatchWrappers (name) {
       const nextIndex = isErrorHandler ? 3 : 2
       let calls = 0
       if (typeof args[nextIndex] === 'function') {
+        const hostNext = args[nextIndex]
         args[nextIndex] = shimmer.wrapCallback(args[nextIndex], originalNext => function next (error) {
           calls++
           if (calls === 1) {
@@ -352,6 +387,7 @@ function createLayerDispatchWrappers (name) {
 
           originalNext.apply(this, arguments)
         })
+        adoptRequestNext(req, hostNext, args[nextIndex])
       }
 
       const route = needMultiMatch ? resolveLayerRoute(meta, layer) : captureRoute
@@ -382,7 +418,6 @@ function createLayerDispatchWrappers (name) {
 
 /**
  * @param {{ handle_request?: unknown, handleRequest?: unknown }} layer
- * @returns {boolean}
  */
 function hasLayerDispatch (layer) {
   return typeof layer.handle_request === 'function' || typeof layer.handleRequest === 'function'
@@ -558,6 +593,7 @@ addHook({ name: 'router', file: 'lib/layer.js', versions: ['>=1 <2'] }, Layer =>
 })
 
 const queryParserReadCh = channel('datadog:query:read:finish')
+const routeCreateCh = channel('datadog:router:route:create')
 
 addHook({ name: 'router', versions: ['>=2'] }, Router => {
   const wrapRouterMethod = createWrapRouterMethod('router', getCompileToRegexp())
@@ -585,10 +621,25 @@ addHook({ name: 'router', versions: ['>=2'] }, Router => {
   })
 
   shimmer.wrap(WrappedRouter.prototype, 'use', wrapRouterMethod)
-  shimmer.wrap(WrappedRouter.prototype, 'route', wrapRouterMethod)
+  shimmer.wrap(WrappedRouter.prototype, 'route', original => wrapRouterMethod(publishRouteCreate(original)))
 
   return WrappedRouter
 })
+
+/**
+ * Publish the matching options of the Router that owns each new Route (a Router does not inherit
+ * the app's settings), once at registration.
+ * @param {(this: { caseSensitive?: boolean, strict?: boolean }, path: string) => object} original
+ */
+function publishRouteCreate (original) {
+  return function (...args) {
+    const route = original.apply(this, args)
+    if (routeCreateCh.hasSubscribers) {
+      routeCreateCh.publish({ route, sensitive: this.caseSensitive === true, strict: this.strict === true })
+    }
+    return route
+  }
+}
 
 const routerParamStartCh = channel('datadog:router:param:start')
 const visitedParams = new WeakSet()
@@ -596,6 +647,7 @@ const visitedParams = new WeakSet()
 function wrapHandleRequest (original) {
   return function wrappedHandleRequest (...args) {
     const req = args[0]
+    // eslint-disable-next-line no-restricted-syntax -- arbitrary param names; publishing {} sets a WAF address
     if (routerParamStartCh.hasSubscribers && !visitedParams.has(req.params) && Object.keys(req.params).length) {
       visitedParams.add(req.params)
 
@@ -615,10 +667,26 @@ function wrapHandleRequest (original) {
   }
 }
 
+/** @type {Map<string | undefined, symbol>} */
+const matchedRouteSymbols = new Map()
+
+addHook({ name: 'router', file: 'lib/symbols.js', versions: ['>=2'] },
+  /**
+   * @param {{ matchedRoute: symbol }} symbols
+   * @param {string} version
+   * @param {boolean} isIitm
+   * @param {{ moduleBaseDir?: string }} hookMeta
+   */
+  function captureMatchedRoute (symbols, version, isIitm, { moduleBaseDir }) {
+    matchedRouteSymbols.set(moduleBaseDir, symbols.matchedRoute)
+    return symbols
+  })
+
 addHook({
   name: 'router', file: 'lib/layer.js', versions: ['>=2'],
-}, Layer => {
-  const { wrapLayerRequest, wrapLayerError } = createLayerDispatchWrappers('router')
+}, (Layer, version, isIitm, { moduleBaseDir }) => {
+  const matchedRoute = matchedRouteSymbols.get(moduleBaseDir)
+  const { wrapLayerRequest, wrapLayerError } = createLayerDispatchWrappers('router', matchedRoute)
 
   // `handleRequest` carries two concerns: the middleware dispatch span and the
   // param-start publish (`wrapHandleRequest`). Wrap the dispatch first so it
@@ -635,6 +703,7 @@ function wrapParam (original) {
     args[1] = shimmer.wrapFunction(args[1], (originalFn) => {
       return function wrappedFn (...fnArgs) {
         const req = fnArgs[0]
+        // eslint-disable-next-line no-restricted-syntax -- arbitrary param names; publishing {} sets a WAF address
         if (routerParamStartCh.hasSubscribers && Object.keys(req.params).length && !visitedParams.has(req.params)) {
           visitedParams.add(req.params)
 

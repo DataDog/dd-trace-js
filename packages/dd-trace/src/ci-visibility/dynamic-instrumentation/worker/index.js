@@ -52,7 +52,6 @@ const limits = {
 
 /**
  * @param {object} value - Snapshot object or sub-object.
- * @returns {boolean}
  */
 function isCapturedValue (value) {
   return typeof value.type === 'string'
@@ -62,7 +61,6 @@ function isCapturedValue (value) {
  * Remove empty capture containers before sending snapshots through the Test Optimization logs path.
  *
  * @param {object} value - Snapshot object or sub-object.
- * @returns {void}
  */
 function removeEmptyCaptureProperties (value) {
   const stack = [value]
@@ -92,6 +90,7 @@ function removeEmptyCaptureProperties (value) {
       if (current.fields === null || (
         current.fields &&
         typeof current.fields === 'object' &&
+        // eslint-disable-next-line no-restricted-syntax -- snapshot field names are user variables; no key to probe
         Object.keys(current.fields).length === 0
       )) {
         delete current.fields
@@ -106,19 +105,34 @@ function removeEmptyCaptureProperties (value) {
   }
 }
 
-session.on('Debugger.paused', async ({ params: { hitBreakpoints: [hitBreakpoint], callFrames } }) => {
-  const probe = breakpointIdToProbe.get(hitBreakpoint)
+session.on('Debugger.paused', async (event) => {
+  const hitBreakpoints = event?.params?.hitBreakpoints
+  const callFrames = event?.params?.callFrames
+  const hitBreakpoint = Array.isArray(hitBreakpoints) ? hitBreakpoints[0] : undefined
+  const probe = hitBreakpoint === undefined ? undefined : breakpointIdToProbe.get(hitBreakpoint)
   if (!probe) {
     log.warn('No probe found for breakpoint', hitBreakpoint)
-    return session.post('Debugger.resume')
+    try {
+      await session.post('Debugger.resume')
+    } catch (err) {
+      log.error('Error resuming debugger after unmatched breakpoint', err)
+    }
+    return
   }
 
   inFlightBreakpointHits++
+  let resumed = false
   try {
+    if (!Array.isArray(callFrames) || callFrames.length === 0) {
+      log.warn('No call frames received for breakpoint', hitBreakpoint)
+      return
+    }
+
     const stack = await getStackFromCallFrames(callFrames)
 
     const { processLocalState } = await getLocalStateForCallFrame(callFrames[0], limits)
 
+    resumed = true
     await session.post('Debugger.resume')
 
     const snapshot = {
@@ -143,7 +157,16 @@ session.on('Debugger.paused', async ({ params: { hitBreakpoints: [hitBreakpoint]
     }
 
     breakpointHitChannel.postMessage({ snapshot })
+  } catch (err) {
+    log.error('Error handling breakpoint hit', err)
   } finally {
+    if (!resumed) {
+      try {
+        await session.post('Debugger.resume')
+      } catch (err) {
+        log.error('Error resuming debugger after breakpoint error', err)
+      }
+    }
     inFlightBreakpointHits--
     scheduleBreakpointHitDrain()
   }
@@ -156,15 +179,31 @@ breakpointHitChannel.on('message', ({ drainRequestId }) => {
   scheduleBreakpointHitDrain()
 })
 
-breakpointRemoveChannel.on('message', async (probeId) => {
-  await removeBreakpoint(probeId)
-  breakpointRemoveChannel.postMessage(probeId)
+breakpointRemoveChannel.on('message', (probeId) => {
+  acknowledge(breakpointRemoveChannel, probeId, removeBreakpoint(probeId))
 })
 
-breakpointSetChannel.on('message', async (probe) => {
-  await addBreakpoint(probe)
-  breakpointSetChannel.postMessage(probe.id)
+breakpointSetChannel.on('message', (probe) => {
+  acknowledge(breakpointSetChannel, probe.id, addBreakpoint(probe))
 })
+
+/**
+ * Acknowledges a probe operation once it settles, along with its error if it failed. Rejecting instead would end the
+ * worker, and only the main thread's logs reach telemetry.
+ *
+ * @param {import('node:worker_threads').MessagePort} channel - The channel that requested the operation
+ * @param {string} probeId - The ID of the probe the operation was for
+ * @param {Promise<void>} operation - The pending operation
+ */
+async function acknowledge (channel, probeId, operation) {
+  let error
+  try {
+    await operation
+  } catch (err) {
+    error = err
+  }
+  channel.postMessage({ probeId, error })
+}
 
 async function removeBreakpoint (probeId) {
   if (!sessionStarted) {
@@ -213,25 +252,22 @@ async function addBreakpoint (probe) {
     }
   }
 
-  try {
-    const { breakpointId } = await session.post('Debugger.setBreakpoint', {
-      location: {
-        scriptId,
-        lineNumber: lineNumber - 1,
-        columnNumber,
-      },
-    })
+  const { breakpointId } = await session.post('Debugger.setBreakpoint', {
+    location: {
+      scriptId,
+      lineNumber: lineNumber - 1,
+      columnNumber,
+    },
+  })
 
-    breakpointIdToProbe.set(breakpointId, probe)
-    probeIdToBreakpointId.set(probe.id, breakpointId)
-  } catch (e) {
-    log.error('Error setting breakpoint at %s:%s', url, line, e)
-  }
+  breakpointIdToProbe.set(breakpointId, probe)
+  probeIdToBreakpointId.set(probe.id, breakpointId)
 }
 
-function start () {
+async function start () {
+  await session.post('Debugger.enable')
+  // Only flag the session as started once enabled, so the next probe retries a failed start and reports its cause
   sessionStarted = true
-  return session.post('Debugger.enable') // return instead of await to reduce number of promises created
 }
 
 function drainBreakpointHitRequests () {

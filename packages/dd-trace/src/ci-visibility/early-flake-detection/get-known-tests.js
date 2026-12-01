@@ -1,21 +1,24 @@
 'use strict'
 
 const getConfig = require('../../config')
-const request = require('../requests/request')
 const id = require('../../id')
 const log = require('../../log')
-
 const {
   incrementCountMetric,
   distributionMetric,
+  monotonicNow,
   TELEMETRY_KNOWN_TESTS,
   TELEMETRY_KNOWN_TESTS_MS,
   TELEMETRY_KNOWN_TESTS_ERRORS,
   TELEMETRY_KNOWN_TESTS_RESPONSE_TESTS,
   TELEMETRY_KNOWN_TESTS_RESPONSE_BYTES,
+  TELEMETRY_KNOWN_TESTS_PAGES_FETCHED,
+  TELEMETRY_KNOWN_TESTS_TOTAL_FETCH_MS,
+  TELEMETRY_KNOWN_TESTS_TOTAL_REQUEST_MS,
 } = require('../../ci-visibility/telemetry')
-
 const { getNumFromKnownTests } = require('../../plugins/util/test')
+const request = require('../requests/request')
+const { createApiRequestRoute } = require('../requests/route')
 const { buildCacheKey, writeToCache, withCache } = require('../requests/fs-cache')
 const { validateKnownTestsResponse } = require('../test-optimization-http-cache-schema')
 
@@ -36,21 +39,48 @@ function mergeKnownTests (aggregate, page) {
   for (const [moduleName, suites] of Object.entries(page)) {
     if (!suites) continue
 
-    if (!aggregate[moduleName]) {
+    if (!Object.hasOwn(aggregate, moduleName) || !aggregate[moduleName]) {
       aggregate[moduleName] = suites
       continue
     }
 
+    const aggregateModule = aggregate[moduleName]
     for (const [suiteName, tests] of Object.entries(suites)) {
       if (!tests || tests.length === 0) continue
 
-      aggregate[moduleName][suiteName] = aggregate[moduleName][suiteName]
-        ? [...aggregate[moduleName][suiteName], ...tests]
-        : tests
+      if (Object.hasOwn(aggregateModule, suiteName) && Array.isArray(aggregateModule[suiteName])) {
+        const existingTests = aggregateModule[suiteName]
+        for (let i = 0; i < tests.length; i++) {
+          existingTests.push(tests[i])
+        }
+      } else {
+        aggregateModule[suiteName] = tests
+      }
     }
   }
 
   return aggregate
+}
+
+/**
+ * Validates that a filesystem-cached known tests payload has the expected shape.
+ *
+ * @param {unknown} data
+ */
+function isValidCachedKnownTests (data) {
+  if (data === null) return true
+  if (typeof data !== 'object' || Array.isArray(data)) return false
+  for (const suites of Object.values(data)) {
+    if (suites === null) continue
+    if (typeof suites !== 'object' || Array.isArray(suites)) return false
+    for (const tests of Object.values(suites)) {
+      if (!Array.isArray(tests)) return false
+      for (const testName of tests) {
+        if (typeof testName !== 'string') return false
+      }
+    }
+  }
+  return true
 }
 
 function parseJsonResponse (rawJson) {
@@ -60,7 +90,7 @@ function parseJsonResponse (rawJson) {
 function parseKnownTestsResponse (rawJson, options = {}) {
   const parsedResponse = parseJsonResponse(rawJson)
   if (options.validateRequiredFields) {
-    validateKnownTestsResponse(parsedResponse, options)
+    validateKnownTestsResponse(parsedResponse)
   }
   const { data: { attributes: { tests } } } = parsedResponse
   return tests
@@ -105,7 +135,7 @@ function getKnownTests ({
       custom,
       cacheKey: activeCacheKey,
     }, cb)
-  }, done)
+  }, done, undefined, isValidCachedKnownTests)
 }
 
 /**
@@ -147,30 +177,24 @@ function fetchFromApi ({
   custom,
   cacheKey,
 }, done) {
+  const path = '/api/v2/ci/libraries/tests'
+  const route = createApiRequestRoute(getConfig(), { url, path, isEvpProxy, evpProxyPrefix })
+  if (!route) {
+    return done(new Error('Known tests were not fetched because Datadog API key is not defined.'))
+  }
+
   const options = {
-    path: '/api/v2/ci/libraries/tests',
+    ...route,
     method: 'POST',
     headers: {
+      ...route.headers,
       'Content-Type': 'application/json',
     },
     timeout: 20_000,
-    url,
   }
 
   if (isGzipCompatible) {
     options.headers['accept-encoding'] = 'gzip'
-  }
-
-  if (isEvpProxy) {
-    options.path = `${evpProxyPrefix}/api/v2/ci/libraries/tests`
-    options.headers['X-Datadog-EVP-Subdomain'] = 'api'
-  } else {
-    const { DD_API_KEY } = getConfig()
-    if (!DD_API_KEY) {
-      return done(new Error('Known tests were not fetched because Datadog API key is not defined.'))
-    }
-
-    options.headers['dd-api-key'] = DD_API_KEY
   }
 
   const configurations = {
@@ -184,17 +208,18 @@ function fetchFromApi ({
 
   incrementCountMetric(TELEMETRY_KNOWN_TESTS)
 
-  const startTime = Date.now()
+  const startTime = monotonicNow()
   let aggregateTests = null
   let totalResponseBytes = 0
   let pageNumber = 0
+  let totalRequestMs = 0
 
   function fetchPage (pageState) {
     pageNumber++
 
     if (pageNumber > MAX_KNOWN_TESTS_PAGES) {
       log.error('Known tests pagination exceeded maximum of %d pages. Aborting.', MAX_KNOWN_TESTS_PAGES)
-      distributionMetric(TELEMETRY_KNOWN_TESTS_MS, {}, Date.now() - startTime)
+      distributionMetric(TELEMETRY_KNOWN_TESTS_MS, {}, monotonicNow() - startTime)
       return done(new Error(`Known tests pagination exceeded maximum of ${MAX_KNOWN_TESTS_PAGES} pages`))
     }
 
@@ -215,9 +240,11 @@ function fetchFromApi ({
       },
     })
 
+    const pageStartTime = monotonicNow()
     request(data, options, (err, res, statusCode) => {
+      totalRequestMs += monotonicNow() - pageStartTime
       if (err) {
-        distributionMetric(TELEMETRY_KNOWN_TESTS_MS, {}, Date.now() - startTime)
+        distributionMetric(TELEMETRY_KNOWN_TESTS_MS, {}, monotonicNow() - startTime)
         incrementCountMetric(TELEMETRY_KNOWN_TESTS_ERRORS, { statusCode })
         return done(err)
       }
@@ -237,16 +264,20 @@ function fetchFromApi ({
             log.error(
               'Known tests response has has_next=true but no cursor on page %d. Aborting pagination.', pageNumber
             )
-            distributionMetric(TELEMETRY_KNOWN_TESTS_MS, {}, Date.now() - startTime)
+            distributionMetric(TELEMETRY_KNOWN_TESTS_MS, {}, monotonicNow() - startTime)
             return done(new Error('Known tests pagination: has_next=true but no cursor'))
           }
           return fetchPage(responsePageInfo.cursor)
         }
 
         // Done — no more pages
-        distributionMetric(TELEMETRY_KNOWN_TESTS_MS, {}, Date.now() - startTime)
-
+        distributionMetric(TELEMETRY_KNOWN_TESTS_MS, {}, monotonicNow() - startTime)
         const numTests = getNumFromKnownTests(aggregateTests)
+
+        // Request time includes transport retries and backoff, but excludes parsing and merging pages.
+        distributionMetric(TELEMETRY_KNOWN_TESTS_PAGES_FETCHED, {}, pageNumber)
+        distributionMetric(TELEMETRY_KNOWN_TESTS_TOTAL_FETCH_MS, {}, monotonicNow() - startTime)
+        distributionMetric(TELEMETRY_KNOWN_TESTS_TOTAL_REQUEST_MS, {}, totalRequestMs)
 
         distributionMetric(TELEMETRY_KNOWN_TESTS_RESPONSE_TESTS, {}, numTests)
         distributionMetric(TELEMETRY_KNOWN_TESTS_RESPONSE_BYTES, {}, totalResponseBytes)
@@ -257,7 +288,7 @@ function fetchFromApi ({
 
         done(null, aggregateTests)
       } catch (err) {
-        distributionMetric(TELEMETRY_KNOWN_TESTS_MS, {}, Date.now() - startTime)
+        distributionMetric(TELEMETRY_KNOWN_TESTS_MS, {}, monotonicNow() - startTime)
         done(err)
       }
     })

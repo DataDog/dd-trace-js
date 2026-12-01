@@ -1,31 +1,53 @@
 'use strict'
 const getConfig = require('../../../config')
-const request = require('../../../exporters/common/request')
+const { EVP_SUBDOMAIN_HEADER_NAME } = require('../../../evp_proxy/constants')
+const { joinEVPProxyPath } = require('../../../evp_proxy/path')
 const { safeJSONStringify } = require('../../../exporters/common/util')
 const log = require('../../../log')
 
-const { AgentlessCiVisibilityEncoder } = require('../../../encode/agentless-ci-visibility')
-const BaseWriter = require('../../../exporters/common/writer')
 const {
   incrementCountMetric,
   distributionMetric,
+  monotonicNow,
   TELEMETRY_ENDPOINT_PAYLOAD_REQUESTS,
   TELEMETRY_ENDPOINT_PAYLOAD_BYTES,
   TELEMETRY_ENDPOINT_PAYLOAD_REQUESTS_MS,
   TELEMETRY_ENDPOINT_PAYLOAD_REQUESTS_ERRORS,
   TELEMETRY_ENDPOINT_PAYLOAD_DROPPED,
 } = require('../../../ci-visibility/telemetry')
+const { AgentlessCiVisibilityEncoder } = require('../../../encode/agentless-ci-visibility')
+const BaseWriter = require('../../../exporters/common/writer')
+const { getAgent } = require('../agents')
+const request = require('../request')
+const TestOptimizationRequestTracker = require('./request-tracker')
+
+const REQUEST_TAGS = { endpoint: 'test_cycle' }
+const COMPRESSED_REQUEST_TAGS = { endpoint: 'test_cycle', rq_compressed: 'true' }
 
 class Writer extends BaseWriter {
-  constructor ({ url, tags, evpProxyPrefix = '' }) {
-    super(...arguments)
-    const { 'runtime-id': runtimeId, env, service } = tags
+  #isGzipCompatible
+  #requestTracker
+
+  constructor ({ url, tags, evpProxyPrefix = '', isGzipCompatible = evpProxyPrefix === '' }) {
+    super({ ...arguments[0], retainOnBackpressure: true })
+    this.#isGzipCompatible = isGzipCompatible
+    this.#requestTracker = new TestOptimizationRequestTracker(this)
     this._url = url
-    this._encoder = new AgentlessCiVisibilityEncoder(this, { runtimeId, env, service })
+    this._encoder = new AgentlessCiVisibilityEncoder(this, { tags })
     this._evpProxyPrefix = evpProxyPrefix
   }
 
-  _sendPayload (data, _, done) {
+  /**
+   * Flushes buffered events, waiting for tracked requests during finalization.
+   *
+   * @param {(error?: Error) => void} [done]
+   * @param {{ deadline?: number }} [options]
+   */
+  flush (done, options) {
+    this.#requestTracker.flush(done, options)
+  }
+
+  _sendPayload (data, _, done, flushOptions) {
     const options = {
       path: '/api/v2/citestcycle',
       method: 'POST',
@@ -35,44 +57,53 @@ class Writer extends BaseWriter {
       },
       timeout: 15_000,
       url: this._url,
+      agent: getAgent(this._url),
+      deadline: flushOptions?.deadline,
+      gzip: this.#isGzipCompatible,
     }
 
     if (this._evpProxyPrefix) {
-      options.path = `${this._evpProxyPrefix}/api/v2/citestcycle`
+      options.path = joinEVPProxyPath(this._evpProxyPrefix, '/api/v2/citestcycle')
       delete options.headers['dd-api-key']
-      options.headers['X-Datadog-EVP-Subdomain'] = 'citestcycle-intake'
+      options.headers[EVP_SUBDOMAIN_HEADER_NAME] = 'citestcycle-intake'
     }
 
     // eslint-disable-next-line eslint-rules/eslint-log-printf-style
-    log.debug(() => `Request to the intake: ${safeJSONStringify(options)}`)
+    log.debug(() => `Request to the intake: ${safeJSONStringify({ ...options, agent: undefined })}`)
 
-    const startRequestTime = Date.now()
+    const startRequestTime = monotonicNow()
 
-    incrementCountMetric(TELEMETRY_ENDPOINT_PAYLOAD_REQUESTS, { endpoint: 'test_cycle' })
     distributionMetric(TELEMETRY_ENDPOINT_PAYLOAD_BYTES, { endpoint: 'test_cycle' }, Buffer.byteLength(data))
 
-    request(data, options, (err, res, statusCode) => {
+    // The request layer decides synchronously whether the payload is compressed.
+    let compressed = false
+    const send = (body, requestOptions, callback) => {
+      compressed = request(body, requestOptions, callback)
+    }
+
+    this.#requestTracker.send(send, data, options, (err, res, statusCode) => {
       distributionMetric(
         TELEMETRY_ENDPOINT_PAYLOAD_REQUESTS_MS,
         { endpoint: 'test_cycle' },
-        Date.now() - startRequestTime
+        monotonicNow() - startRequestTime
       )
       if (err) {
         incrementCountMetric(
           TELEMETRY_ENDPOINT_PAYLOAD_REQUESTS_ERRORS,
-          { endpoint: 'test_cycle', statusCode }
+          { endpoint: 'test_cycle', statusCode, errorType: statusCode ? undefined : err.code }
         )
         incrementCountMetric(
           TELEMETRY_ENDPOINT_PAYLOAD_DROPPED,
-          { endpoint: 'test_cycle' }
+          { endpoint: 'test_cycle', statusCode, errorType: statusCode ? undefined : err.code }
         )
         log.error('Error sending CI agentless payload', err)
-        done()
+        done(err)
         return
       }
       log.debug('Response from the intake:', res)
       done()
     })
+    incrementCountMetric(TELEMETRY_ENDPOINT_PAYLOAD_REQUESTS, compressed ? COMPRESSED_REQUEST_TAGS : REQUEST_TAGS)
   }
 
   addMetadataTags (tags) {

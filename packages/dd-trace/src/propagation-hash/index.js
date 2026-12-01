@@ -30,7 +30,6 @@ class PropagationHashManager {
 
   /**
    * Check if process tags propagation is enabled
-   * @returns {boolean}
    */
   isEnabled () {
     return this._config?.DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED === true
@@ -46,6 +45,13 @@ class PropagationHashManager {
       this._containerTagsHash = hash
       this._invalidateCache()
     }
+  }
+
+  /**
+   * @returns {string | null} The container tags hash the agent last reported, if any
+   */
+  getContainerTagsHash () {
+    return this._containerTagsHash
   }
 
   /**

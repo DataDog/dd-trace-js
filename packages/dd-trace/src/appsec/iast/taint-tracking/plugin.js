@@ -30,7 +30,7 @@ class TaintTrackingPlugin extends SourceIastPlugin {
   configure (config) {
     super.configure(config)
 
-    let rowsToTaint = this.iastConfig?.dbRowsToTaint
+    let rowsToTaint = this.iastConfig?.DD_IAST_DB_ROWS_TO_TAINT
     if (typeof rowsToTaint !== 'number') {
       rowsToTaint = 1
     }
@@ -139,12 +139,12 @@ class TaintTrackingPlugin extends SourceIastPlugin {
   addDatabaseSubscriptions () {
     this.addSub(
       { channelName: 'datadog:sequelize:query:finish', tag: SQL_ROW_VALUE },
-      ({ result }) => this._taintDatabaseResult(result, 'sequelize', getIastContext(storage('legacy').getStore()))
+      ({ result }) => this.#taintDatabaseResult(result, 'sequelize', getIastContext(storage('legacy').getStore()))
     )
 
     this.addSub(
       { channelName: 'apm:pg:query:finish', tag: SQL_ROW_VALUE },
-      ({ result, currentStore }) => this._taintDatabaseResult(result, 'pg', getIastContext(currentStore))
+      ({ result, currentStore }) => this.#taintDatabaseResult(result, 'pg', getIastContext(currentStore))
     )
   }
 
@@ -178,12 +178,12 @@ class TaintTrackingPlugin extends SourceIastPlugin {
   addGraphQLSubscriptions () {
     this.addSub(
       { channelName: 'apm:graphql:resolve:start', tag: HTTP_REQUEST_BODY },
-      (data) => {
+      ({ rootCtx, args }) => {
         const iastContext = getIastContext(storage('legacy').getStore())
-        const source = data.rootCtx?.source
+        const source = rootCtx?.source
         const ranges = source && getRanges(iastContext, source)
         if (ranges?.length) {
-          this._taintTrackingHandler(ranges[0].iinfo.type, data.args, null, iastContext)
+          this._taintTrackingHandler(ranges[0].iinfo.type, args, null, iastContext)
         }
       }
     )
@@ -263,27 +263,32 @@ class TaintTrackingPlugin extends SourceIastPlugin {
     this.taintUrl(req, iastContext)
   }
 
-  _taintDatabaseResult (result, dbOrigin, iastContext, name) {
-    if (!iastContext) return result
+  #taintDatabaseResult (result, dbOrigin, iastContext, name, visited) {
+    if (!iastContext || this._rowsToTaint === 0) return result
 
-    if (this._rowsToTaint === 0) return result
+    if (typeof result === 'string') {
+      return newTaintedString(iastContext, result, name, SQL_ROW_VALUE)
+    }
+
+    // Binary views, such as pg bytea columns, only hold numbers.
+    if (result === null || typeof result !== 'object' || ArrayBuffer.isView(result)) return result
+
+    visited ??= new WeakSet()
+    if (visited.has(result)) return result
+    visited.add(result)
 
     if (Array.isArray(result)) {
       for (let i = 0; i < result.length && i < this._rowsToTaint; i++) {
         const nextName = name ? `${name}.${i}` : String(i)
-        result[i] = this._taintDatabaseResult(result[i], dbOrigin, iastContext, nextName)
+        result[i] = this.#taintDatabaseResult(result[i], dbOrigin, iastContext, nextName, visited)
       }
-    } else if (result && typeof result === 'object') {
-      if (dbOrigin === 'sequelize' && result.dataValues) {
-        result.dataValues = this._taintDatabaseResult(result.dataValues, dbOrigin, iastContext, name)
-      } else {
-        for (const key in result) {
-          const nextName = name ? `${name}.${key}` : key
-          result[key] = this._taintDatabaseResult(result[key], dbOrigin, iastContext, nextName)
-        }
+    } else if (dbOrigin === 'sequelize' && result.dataValues) {
+      result.dataValues = this.#taintDatabaseResult(result.dataValues, dbOrigin, iastContext, name, visited)
+    } else {
+      for (const key of Object.keys(result)) {
+        const nextName = name ? `${name}.${key}` : key
+        result[key] = this.#taintDatabaseResult(result[key], dbOrigin, iastContext, nextName, visited)
       }
-    } else if (typeof result === 'string') {
-      result = newTaintedString(iastContext, result, name, SQL_ROW_VALUE)
     }
 
     return result

@@ -1,8 +1,8 @@
 'use strict'
 
-const { existsSync, readFileSync, writeFileSync } = require('node:fs')
-const { tmpdir } = require('node:os')
 const { randomUUID } = require('node:crypto')
+const { existsSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs')
+const { tmpdir } = require('node:os')
 const path = require('node:path')
 
 const { getValueFromEnvSources } = require('../config/helper')
@@ -22,7 +22,6 @@ function getSettingsCachePath () {
 /**
  * Sets up the test optimization settings cache file path.
  * Returns the existing path if already set, otherwise creates a new one.
- * @returns {string} The cache file path.
  */
 function setupSettingsCachePath () {
   const existing = getSettingsCachePath()
@@ -34,6 +33,14 @@ function setupSettingsCachePath () {
 
   // eslint-disable-next-line eslint-rules/eslint-process-env
   process.env.DD_EXPERIMENTAL_TEST_OPT_SETTINGS_CACHE = cacheFilePath
+
+  process.once('exit', () => {
+    try {
+      rmSync(cacheFilePath, { force: true })
+    } catch {
+      // ignore cleanup errors on process exit
+    }
+  })
 
   return cacheFilePath
 }
@@ -57,7 +64,7 @@ function readCacheFile () {
 }
 
 /**
- * Writes the shared test optimization cache file.
+ * Writes the shared test optimization cache file atomically.
  * @param {object} cache - Cached settings and metadata.
  */
 function writeCacheFile (cache) {
@@ -66,10 +73,17 @@ function writeCacheFile (cache) {
     return
   }
 
+  const tempPath = `${settingsCachePath}.${process.pid}.${randomUUID()}.tmp`
   try {
-    writeFileSync(settingsCachePath, JSON.stringify(cache), 'utf8')
+    writeFileSync(tempPath, JSON.stringify(cache), 'utf8')
+    renameSync(tempPath, settingsCachePath)
     log.debug('Settings written to %s', settingsCachePath)
   } catch (err) {
+    try {
+      rmSync(tempPath, { force: true })
+    } catch {
+      // ignore cleanup errors
+    }
     log.error('Failed to write settings to cache file', err)
   }
 }

@@ -1,30 +1,102 @@
 'use strict'
 
+const { channel } = require('dc-polyfill')
+
 const ServerPlugin = require('../../dd-trace/src/plugins/server')
 const { storage } = require('../../datadog-core')
 const analyticsSampler = require('../../dd-trace/src/analytics_sampler')
 const { COMPONENT, SVC_SRC_KEY } = require('../../dd-trace/src/constants')
+const {
+  HTTP_STATUS_ERROR,
+  INSTRUMENTATION_HTTP_RESOURCE,
+  isInstrumentationOwnedResource,
+  NETWORK_PEER_ADDRESS,
+  otelHttpResourceName,
+  setInstrumentationHttpResource,
+} = require('../../dd-trace/src/plugins/util/http-otel-semantics')
 const web = require('../../dd-trace/src/plugins/util/web')
 const { HTTP_ROUTE, RESOURCE_NAME } = require('../../../ext/tags')
+const { extractURL, obfuscateQs } = require('../../dd-trace/src/plugins/util/url')
 
 const errorPages = new Set(['/404', '/500', '/_error', '/_not-found', '/_not-found/page'])
 const reusedNextRequestStores = new WeakSet()
 const nextParentRoutes = new WeakMap()
+const requestMeta = Symbol.for('NextInternalRequestMeta')
+const finishChannel = channel('apm:next:request:finish')
+
+/**
+ * @typedef {Record<string, unknown> & {
+ *   span: import('../../dd-trace/src/opentracing/span'),
+ *   req: import('node:http').IncomingMessage,
+ *   backgroundRevalidationRequest?: import('node:http').IncomingMessage
+ * }} NextRequestStore
+ *
+ * @typedef {Request & { error?: unknown }} NextRequest
+ *
+ * @typedef {object} NextRequestContext
+ * @property {import('node:http').IncomingMessage} req
+ * @property {import('node:http').ServerResponse} res
+ * @property {NextRequest} [nextRequest]
+ * @property {boolean} [finishOnResponse]
+ * @property {NextRequestStore} [currentStore]
+ * @property {unknown} [error]
+ *
+ * @typedef {object} NextErrorContext
+ * @property {import('../../dd-trace/src/opentracing/span')} [span]
+ * @property {NextRequestStore} [currentStore]
+ * @property {import('node:http').IncomingMessage} [req]
+ * @property {unknown} error
+ */
 
 class NextPlugin extends ServerPlugin {
   static id = 'next'
 
   constructor (...args) {
     super(...args)
+    this.addBind('apm:next:request:background-revalidation', req => ({
+      ...storage('legacy').getStore(),
+      span: undefined,
+      backgroundRevalidationRequest: req,
+    }))
     this.addSub('apm:next:page:load', message => this.pageLoad(message))
+    for (const operation of ['imageRequest', 'imageRequestWithMiddleware']) {
+      const prefix = `tracing:orchestrion:next:${operation}`
+      this.addBind(`${prefix}:start`, ctx => {
+        const args = ctx.arguments
+        const pathname = (args[3] || args[2])?.pathname
+        if (!pathname?.startsWith('/_next/image')) return storage('legacy').getStore()
+        if (operation === 'imageRequestWithMiddleware' && args[0][requestMeta]?.middlewareInvoke) {
+          return storage('legacy').getStore()
+        }
+
+        ctx.req = args[0].originalRequest || args[0]
+        ctx.res = args[1].originalResponse || args[1]
+        ctx.currentStore = this.bindStart(ctx)
+        return ctx.currentStore
+      })
+      this.addSub(`${prefix}:start`, ctx => {
+        if (ctx.currentStore) this.pageLoad({ page: '/_next/image' })
+      })
+      this.addSub(`${prefix}:asyncEnd`, ctx => {
+        if (!ctx.currentStore) return
+        if (ctx.error && !ctx.res.destroyed && !reusedNextRequestStores.has(ctx.currentStore)) {
+          ctx.res.once('close', () => finishChannel.publish(ctx))
+        } else {
+          this.finish(ctx)
+        }
+      })
+    }
   }
 
-  bindStart ({ req, res }) {
+  /** @param {NextRequestContext} ctx */
+  bindStart (ctx) {
+    const { req } = ctx
     const store = storage('legacy').getStore()
     const parentSpan = store?.span
     if (parentSpan?._integrationName === this.constructor.id) {
       const reusedStore = { ...store, span: parentSpan, req }
       reusedNextRequestStores.add(reusedStore)
+      if (ctx.finishOnResponse) ctx.currentStore = reusedStore
       return reusedStore
     }
 
@@ -34,50 +106,58 @@ class NextPlugin extends ServerPlugin {
     let serviceSource = this.config.service ? 'opt.plugin' : schemaServiceSource
     if (!serviceName || serviceName === this.tracer._service) serviceSource = undefined
 
+    const tags = {
+      [COMPONENT]: this.constructor.id,
+      'service.name': serviceName,
+      'resource.name': req.method,
+      'span.type': 'web',
+      'span.kind': 'server',
+      'http.method': req.method,
+    }
+    if (serviceSource !== undefined) tags[SVC_SRC_KEY] = serviceSource
+    if (this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
+      const resource = otelHttpResourceName(req.method)
+      tags['resource.name'] = resource
+      tags[INSTRUMENTATION_HTTP_RESOURCE] = resource
+    }
+
     const span = this.tracer.startSpan(this.operationName(), {
       childOf,
-      tags: {
-        [COMPONENT]: this.constructor.id,
-        'service.name': serviceName,
-        'resource.name': req.method,
-        'span.type': 'web',
-        'span.kind': 'server',
-        'http.method': req.method,
-        ...(serviceSource === undefined ? undefined : { [SVC_SRC_KEY]: serviceSource }),
-      },
+      tags,
       integrationName: this.constructor.id,
     })
+
+    if (this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED) addOtelRequestTags(span, this.config, req)
 
     this.stampIntegrationService(span, serviceName)
 
     analyticsSampler.sample(span, this.config.measured, true)
 
-    const isHttpParent = parentSpan?._integrationName === 'http'
-    const httpParentSpan = isHttpParent ? parentSpan : undefined
-    const httpParentReq = isHttpParent ? web.getRequest(parentSpan) : undefined
-    return { ...store, span, req, httpParentSpan, httpParentReq }
+    const httpParentSpan = parentSpan?._integrationName === 'http' ? parentSpan : undefined
+    const currentStore = { ...store, span, req, httpParentSpan }
+    if (ctx.finishOnResponse) ctx.currentStore = currentStore
+    return currentStore
   }
 
-  error ({ span, error }) {
-    if (!span) {
-      const store = storage('legacy').getStore()
-      if (!store) return
+  /** @param {NextErrorContext} ctx */
+  error ({ currentStore, span, req, error }) {
+    const store = currentStore ?? storage('legacy').getStore()
+    if (req && store?.backgroundRevalidationRequest === req) return
 
-      span = store.span
-    }
-
-    this.addError(error, span)
+    span ||= store?.span
+    if (span) this.addError(error, span)
   }
 
-  finish ({ req, res, nextRequest = {} }) {
-    const store = storage('legacy').getStore()
+  /** @param {NextRequestContext} ctx */
+  finish (ctx) {
+    const { req, res, nextRequest } = ctx
+    const store = ctx.currentStore ?? storage('legacy').getStore()
 
-    if (!store) return
-    if (reusedNextRequestStores.has(store)) return
+    if (!store || reusedNextRequestStores.has(store)) return
 
     const span = store.span
-    const error = span.context().getTag('error')
-    const requestError = req.error || nextRequest.error
+    const error = ctx.error ?? span.context().getTag('error')
+    const requestError = req.error || nextRequest?.error
 
     if (requestError) {
       // prioritize user-set errors from API routes
@@ -90,6 +170,9 @@ class NextPlugin extends ServerPlugin {
     } else if (!this.config.validateStatus(res.statusCode)) {
       // where there's no error, we still need to validate status
       span.setTag('error', true)
+      if (this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
+        span.setTag(HTTP_STATUS_ERROR, String(res.statusCode))
+      }
       web.addError(req, true)
     }
 
@@ -107,16 +190,16 @@ class NextPlugin extends ServerPlugin {
 
     if (!store) return
 
-    const { span, req, httpParentReq, httpParentSpan } = store
+    const { span, req, httpParentSpan } = store
 
     // safeguard against missing req in complicated timeout scenarios
     if (!req) return
 
-    // Only use error page names if there's not already a name
+    // Nested requests, static loads, and error pages must preserve the matched route.
     const current = span.context().getTag('next.page')
     const isErrorPage = errorPages.has(page)
 
-    if (current && isErrorPage) {
+    if (current && (isErrorPage || isStatic || reusedNextRequestStores.has(store))) {
       return
     }
 
@@ -133,15 +216,25 @@ class NextPlugin extends ServerPlugin {
         : '/public/*'
     }
 
-    span.addTags({
-      [COMPONENT]: this.constructor.id,
-      'resource.name': `${req.method} ${page}`.trim(),
-      'next.page': page,
-    })
-    const routeRequest = httpParentReq || req
-    web.setRouteOrEndpointTag(routeRequest)
-    setHttpParentRoute(httpParentSpan, req.method, page, isStatic)
-    web.setRoute(routeRequest, page)
+    let resource = `${req.method} ${page}`.trim()
+    span.setTag(COMPONENT, this.constructor.id)
+    span.setTag('next.page', page)
+    if (this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
+      resource = otelHttpResourceName(req.method, page)
+      span.setTag(HTTP_ROUTE, page)
+      setInstrumentationHttpResourceIfOwned(span, resource)
+    } else {
+      span.setTag(RESOURCE_NAME, resource)
+    }
+    web.setRouteOrEndpointTag(req)
+    setHttpParentRoute(
+      httpParentSpan,
+      page,
+      isStatic,
+      this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED,
+      resource
+    )
+    web.setRoute(req, page)
   }
 
   configure (config) {
@@ -167,7 +260,14 @@ function normalizeAppPath (page) {
   return page
 }
 
-function setHttpParentRoute (span, method, page, isStatic) {
+/**
+ * @param {import('../../dd-trace/src/opentracing/span') | undefined} span
+ * @param {string | undefined} page
+ * @param {boolean} isStatic
+ * @param {boolean} otelSemanticsEnabled
+ * @param {string} resource
+ */
+function setHttpParentRoute (span, page, isStatic, otelSemanticsEnabled, resource) {
   if (!span) return
   const currentRoute = span.context().getTag(HTTP_ROUTE)
 
@@ -175,7 +275,38 @@ function setHttpParentRoute (span, method, page, isStatic) {
   if (currentRoute && (nextParentRoutes.get(span) !== currentRoute || isStatic)) return
 
   span.setTag(HTTP_ROUTE, page)
-  span.setTag(RESOURCE_NAME, `${method} ${page}`.trim())
+  if (otelSemanticsEnabled) {
+    setInstrumentationHttpResourceIfOwned(span, resource)
+  } else {
+    span.setTag(RESOURCE_NAME, resource)
+  }
   nextParentRoutes.set(span, page)
 }
+
+/**
+ * @param {import('../../dd-trace/src/opentracing/span')} span
+ * @param {string} resource
+ */
+function setInstrumentationHttpResourceIfOwned (span, resource) {
+  const context = span.context()
+  if (isInstrumentationOwnedResource(
+    context.getTag(RESOURCE_NAME),
+    context.getTag(INSTRUMENTATION_HTTP_RESOURCE)
+  )) {
+    setInstrumentationHttpResource(span, resource)
+  }
+}
+/**
+ * @param {import('../../dd-trace/src/opentracing/span')} span
+ * @param {Record<string, unknown>} config
+ * @param {import('node:http').IncomingMessage} req
+ */
+function addOtelRequestTags (span, config, req) {
+  const userAgent = req.headers['user-agent']
+  const peerAddress = req.socket?.remoteAddress
+  span.setTag('http.url', obfuscateQs(config, extractURL(req)))
+  if (userAgent !== undefined) span.setTag('http.useragent', userAgent)
+  if (peerAddress) span.setTag(NETWORK_PEER_ADDRESS, peerAddress)
+}
+
 module.exports = NextPlugin

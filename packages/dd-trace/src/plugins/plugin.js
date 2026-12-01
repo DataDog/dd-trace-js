@@ -100,7 +100,6 @@ module.exports = class Plugin {
    *
    * @param {object} span The span to bind as current.
    * @param {object=} store Optional existing store to extend; if omitted, uses current store.
-   * @returns {void}
    */
   enter (span, store) {
     store ||= legacyStorage.getStore()
@@ -110,9 +109,9 @@ module.exports = class Plugin {
   /**
    * Subscribe to a diagnostic channel with automatic error handling and enable/disable lifecycle.
    *
+   * @template T
    * @param {string} channelName Diagnostic channel name.
-   * @param {(message: unknown, name: string) => unknown} handler Handler invoked on messages.
-   * @returns {void}
+   * @param {(message: T, name: string) => unknown} handler Handler invoked on messages.
    */
   addSub (channelName, handler) {
     const wrappedHandler = (message, name) => {
@@ -130,9 +129,9 @@ module.exports = class Plugin {
   /**
    * Bind the tracer store to a diagnostic channel with a transform function.
    *
+   * @template T
    * @param {string} channelName Diagnostic channel name.
-   * @param {(data: unknown) => object} transform Transform to compute the bound store.
-   * @returns {void}
+   * @param {(data: T) => object} transform Transform to compute the bound store.
    */
   addBind (channelName, transform) {
     this._bindings.push(new StoreBinding(channelName, transform))
@@ -142,7 +141,6 @@ module.exports = class Plugin {
    * Attach an error to the current active span (if any).
    *
    * @param {unknown} error Error object or sentinel value.
-   * @returns {void}
    */
   addError (error) {
     const store = legacyStorage.getStore()

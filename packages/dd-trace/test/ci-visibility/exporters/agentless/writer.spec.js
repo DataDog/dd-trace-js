@@ -1,5 +1,7 @@
 'use strict'
 
+const assert = require('node:assert/strict')
+
 const { describe, it, beforeEach } = require('mocha')
 const sinon = require('sinon')
 const proxyquire = require('proxyquire')
@@ -8,12 +10,19 @@ require('../../../../../dd-trace/test/setup/core')
 
 let Writer
 let writer
+let loadWriter
 let span
 let request
 let encoder
+let encoderArgs
 let coverageEncoder
 let url
 let log
+let incrementCountMetric
+let distributionMetric
+let agent
+let getAgent
+let tags
 
 describe('CI Visibility Writer', () => {
   beforeEach(() => {
@@ -35,8 +44,13 @@ describe('CI Visibility Writer', () => {
     log = {
       error: sinon.spy(),
     }
+    incrementCountMetric = sinon.stub()
+    distributionMetric = sinon.stub()
+    agent = {}
+    getAgent = sinon.stub().returns(agent)
 
-    const AgentlessCiVisibilityEncoder = function () {
+    const AgentlessCiVisibilityEncoder = function (...args) {
+      encoderArgs = args
       return encoder
     }
 
@@ -50,13 +64,23 @@ describe('CI Visibility Writer', () => {
       return coverageEncoder
     }
 
-    Writer = proxyquire('../../../../src/ci-visibility/exporters/agentless/writer', {
-      '../../../exporters/common/request': request,
+    loadWriter = (telemetryOverrides = {}) => proxyquire('../../../../src/ci-visibility/exporters/agentless/writer', {
+      '../agents': { getAgent },
+      '../request': request,
       '../../../encode/agentless-ci-visibility': { AgentlessCiVisibilityEncoder },
       '../../../encode/coverage-ci-visibility': { CoverageCIVisibilityEncoder },
+      '../../../ci-visibility/telemetry': { incrementCountMetric, distributionMetric, ...telemetryOverrides },
       '../../../log': log,
     })
-    writer = new Writer({ url, tags: { 'runtime-id': 'runtime-id' }, coverageUrl: url })
+    Writer = loadWriter()
+    tags = { 'runtime-id': 'runtime-id' }
+    writer = new Writer({ url, tags, coverageUrl: url })
+  })
+
+  describe('constructor', () => {
+    it('should pass the live tags object (not a copied runtime-id) to the encoder', () => {
+      assert.strictEqual(encoderArgs[1].tags, tags)
+    })
   })
 
   describe('append', () => {
@@ -100,14 +124,91 @@ describe('CI Visibility Writer', () => {
           headers: {
             'Content-Type': 'application/msgpack',
           },
+          agent,
+          gzip: true,
         })
         done()
       })
     })
 
+    for (const [label, options, expectedGzip] of [
+      ['EVP proxy without gzip support', { evpProxyPrefix: '/evp_proxy/v2' }, false],
+      ['EVP proxy with gzip support', { evpProxyPrefix: '/evp_proxy/v4', isGzipCompatible: true }, true],
+    ]) {
+      it(`passes gzip=${expectedGzip} for ${label}`, done => {
+        const evpWriter = new Writer({ url, tags, ...options })
+        encoder.count.returns(1)
+
+        evpWriter.flush(() => {
+          sinon.assert.calledWithMatch(request, sinon.match.any, { gzip: expectedGzip })
+          done()
+        })
+      })
+    }
+
+    for (const compressed of [false, true]) {
+      it(`counts ${compressed ? 'a compressed' : 'an uncompressed'} request with its compression tag`, done => {
+        request.returns(compressed)
+        encoder.count.returns(1)
+
+        writer.flush(() => {
+          sinon.assert.calledOnceWithExactly(
+            incrementCountMetric.withArgs('endpoint_payload.requests'),
+            'endpoint_payload.requests',
+            compressed ? { endpoint: 'test_cycle', rq_compressed: 'true' } : { endpoint: 'test_cycle' }
+          )
+          done()
+        })
+      })
+    }
+
+    it('should not skew request duration telemetry when fake timers shift Date.now mid-request', () => {
+      const originalHrtimeBigint = process.hrtime.bigint
+      let nativeTimeNs = 10_000_000n
+      let clock
+
+      try {
+        process.hrtime.bigint = () => nativeTimeNs
+        const { monotonicNow } = proxyquire('../../../../src/ci-visibility/telemetry', {
+          '../telemetry/metrics': {
+            manager: { namespace: sinon.stub().returns({ count: sinon.stub(), distribution: sinon.stub() }) },
+          },
+        })
+        process.hrtime.bigint = originalHrtimeBigint
+
+        const IsolatedWriter = loadWriter({ monotonicNow })
+        const isolatedWriter = new IsolatedWriter({ url, tags, coverageUrl: url })
+
+        clock = sinon.useFakeTimers({
+          now: 0,
+          toFake: ['Date', 'performance', 'hrtime'],
+        })
+
+        request.callsFake((_data, _options, callback) => {
+          clock.tick(60_000)
+          clock.restore()
+          nativeTimeNs += 37_500_000n
+          callback(null, 'OK', 200)
+        })
+        encoder.count.returns(1)
+
+        isolatedWriter.flush()
+
+        const durationCall = distributionMetric.getCalls()
+          .find(call => call.args[0] === 'endpoint_payload.requests_ms')
+
+        assert.ok(durationCall)
+        assert.deepStrictEqual(durationCall.args[1], { endpoint: 'test_cycle' })
+        assert.strictEqual(durationCall.args[2], 37.5)
+      } finally {
+        clock?.restore()
+        process.hrtime.bigint = originalHrtimeBigint
+      }
+    })
+
     describe('when request fails', function () {
       it('should log request errors', done => {
-        const error = new Error('boom')
+        const error = Object.assign(new Error('boom'), { code: 'ECONNRESET' })
 
         request.yields(error)
 
@@ -115,6 +216,16 @@ describe('CI Visibility Writer', () => {
 
         writer.flush(() => {
           sinon.assert.calledWith(log.error, 'Error sending CI agentless payload', error)
+          sinon.assert.calledWithExactly(
+            incrementCountMetric,
+            'endpoint_payload.requests_errors',
+            { endpoint: 'test_cycle', statusCode: undefined, errorType: 'ECONNRESET' }
+          )
+          sinon.assert.calledWithExactly(
+            incrementCountMetric,
+            'endpoint_payload.dropped',
+            { endpoint: 'test_cycle', statusCode: undefined, errorType: 'ECONNRESET' }
+          )
           done()
         })
       })

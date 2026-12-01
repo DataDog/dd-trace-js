@@ -6,34 +6,82 @@ const path = require('node:path')
 const zlib = require('node:zlib')
 const fs = require('node:fs')
 
-const Axios = require('axios')
 const semver = require('semver')
 const sinon = require('sinon')
 
+const { assertObjectContains } = require('../../../../integration-tests/helpers')
 const agent = require('../plugins/agent')
 const appsec = require('../../src/appsec')
 const { withVersions } = require('../setup/mocha')
 
 const { getConfigFresh } = require('../helpers/config')
-const { blockedTemplateJson: json, setTestBlockingTemplates } = require('./utils')
+const HttpRequest = require('../setup/helpers/http-client')
+const { blockedTemplateJson: json, getWebSpan, setTestBlockingTemplates } = require('./utils')
 
-// The version matrices below necessarily pair plugin majors with fastify majors they reject. fastify core
-// reports that while booting (during `listen`) as FST_ERR_PLUGIN_VERSION_MISMATCH; older fastify-plugin
-// builds throw a plain Error carrying the same "expected '<range>' fastify version" text instead. Either
-// means "skip this unsupported combo", not a real failure.
-function isFastifyPluginVersionMismatch (error) {
-  return error.code === 'FST_ERR_PLUGIN_VERSION_MISMATCH' || /expected '.+?' fastify version/.test(error.message)
+/**
+ * @param {string} cookieVersion
+ * @param {string} fastifyVersion
+ */
+function isCookieVersionUnsupported (cookieVersion, fastifyVersion) {
+  return (
+    semver.intersects(cookieVersion, '6') &&
+      semver.intersects(fastifyVersion, '<3 || 3.9.2')
+  ) || (
+    semver.intersects(cookieVersion, '>=7 <10') &&
+      semver.intersects(fastifyVersion, '<4 || >=5')
+  ) || (
+    semver.intersects(cookieVersion, '>=10 <12') &&
+      semver.intersects(fastifyVersion, '<5 || >=6')
+  )
 }
+
+/**
+ * @param {string} multipartVersion
+ * @param {string} fastifyVersion
+ */
+function isMultipartVersionUnsupported (multipartVersion, fastifyVersion) {
+  return (
+    semver.intersects(multipartVersion, '6') &&
+      semver.intersects(fastifyVersion, '<3 || >=5')
+  ) || (
+    semver.intersects(multipartVersion, '>=7 <9') &&
+      semver.intersects(fastifyVersion, '<4 || >=5')
+  ) || (
+    semver.intersects(multipartVersion, '>=9 <11') &&
+      semver.intersects(fastifyVersion, '<5 || >=6')
+  )
+}
+
+describe('Fastify plugin version compatibility', () => {
+  it('identifies unsupported cookie pairs without closing future majors', () => {
+    assert.strictEqual(isCookieVersionUnsupported('6.0.0', '2.0.0'), true)
+    assert.strictEqual(isCookieVersionUnsupported('6.0.0', '3.9.2'), true)
+    assert.strictEqual(isCookieVersionUnsupported('6.0.0', '4.0.0'), false)
+    assert.strictEqual(isCookieVersionUnsupported('9.0.0', '5.0.0'), true)
+    assert.strictEqual(isCookieVersionUnsupported('9.0.0', '4.0.0'), false)
+    assert.strictEqual(isCookieVersionUnsupported('11.0.0', '6.0.0'), true)
+    assert.strictEqual(isCookieVersionUnsupported('11.0.0', '5.0.0'), false)
+    assert.strictEqual(isCookieVersionUnsupported('12.0.0', '6.0.0'), false)
+  })
+
+  it('identifies unsupported multipart pairs without closing future majors', () => {
+    assert.strictEqual(isMultipartVersionUnsupported('6.0.0', '2.0.0'), true)
+    assert.strictEqual(isMultipartVersionUnsupported('6.0.0', '4.0.0'), false)
+    assert.strictEqual(isMultipartVersionUnsupported('6.0.0', '5.0.0'), true)
+    assert.strictEqual(isMultipartVersionUnsupported('8.0.0', '3.0.0'), true)
+    assert.strictEqual(isMultipartVersionUnsupported('8.0.0', '4.0.0'), false)
+    assert.strictEqual(isMultipartVersionUnsupported('10.0.0', '6.0.0'), true)
+    assert.strictEqual(isMultipartVersionUnsupported('10.0.0', '5.0.0'), false)
+    assert.strictEqual(isMultipartVersionUnsupported('11.0.0', '6.0.0'), false)
+  })
+})
 
 withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersion) => {
   describe('Suspicious request blocking - query', () => {
-    let app, server, requestBody, axios
+    let app, server, requestBody, httpRequest
 
-    before(() => {
-      return agent.load(['fastify', 'http'], { client: false })
-    })
-
-    before((done) => {
+    before(async () => {
+      await agent.load(['fastify', 'http'], { client: false })
       const fastify = require(`../../../../versions/fastify@${fastifyVersion}`).get()
 
       app = fastify()
@@ -43,12 +91,10 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
         reply.send('DONE')
       })
 
-      app.listen({ host: '127.0.0.1', port: 0 }, () => {
-        const port = (/** @type {import('net').AddressInfo} */ (server.address())).port
-        axios = Axios.create({ baseURL: `http://127.0.0.1:${port}` })
-        done()
-      })
+      await app.listen({ host: '127.0.0.1', port: 0 })
       server = app.server
+      const port = (/** @type {import('net').AddressInfo} */ (server.address())).port
+      httpRequest = HttpRequest.create({ baseURL: `http://127.0.0.1:${port}` })
     })
 
     after(async () => {
@@ -72,7 +118,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
     })
 
     it('should not block the request without an attack', async () => {
-      const res = await axios.get('/?key=value')
+      const res = await httpRequest.get('/?key=value')
 
       assert.strictEqual(res.status, 200)
       assert.strictEqual(res.data, 'DONE')
@@ -81,7 +127,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
     it('should block the request when attack is detected', async () => {
       try {
-        await axios.get('/?key=testattack')
+        await httpRequest.get('/?key=testattack')
 
         return Promise.reject(new Error('Request should not return 200'))
       } catch (e) {
@@ -92,14 +138,99 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
     })
   })
 
-  describe('Suspicious request blocking - body', () => {
-    let app, server, requestBody, axios
+  describe('Response blocking', () => {
+    let app, server, httpRequest
 
-    before(() => {
-      return agent.load(['fastify', 'http'], { client: false })
+    before(async () => {
+      await agent.load(['fastify', 'http'], { client: false })
+      const fastify = require(`../../../../versions/fastify@${fastifyVersion}`).get()
+
+      app = fastify()
+
+      app.get('/not-found', (request, reply) => {
+        reply.code(404).send('Not found')
+      })
+
+      app.get('/header', (request, reply) => {
+        reply.header('x-response-rule', request.query.value)
+        reply.send('DONE')
+      })
+
+      await app.listen({ host: '127.0.0.1', port: 0 })
+      server = app.server
+      const port = (/** @type {import('net').AddressInfo} */ (server.address())).port
+      httpRequest = HttpRequest.create({ baseURL: `http://127.0.0.1:${port}`, validateStatus: null })
     })
 
-    before((done) => {
+    after(async () => {
+      await app.close()
+      await agent.close()
+    })
+
+    beforeEach(() => {
+      appsec.enable(getConfigFresh({
+        appsec: {
+          enabled: true,
+          rules: path.join(__dirname, 'response-status-and-header-rules.json'),
+        },
+      }))
+      setTestBlockingTemplates()
+    })
+
+    afterEach(() => {
+      appsec.disable()
+    })
+
+    /**
+     * @param {string} url
+     */
+    async function assertResponseBlocked (url) {
+      const [res] = await Promise.all([
+        httpRequest.get(url),
+        agent.assertSomeTraces(traces => {
+          assertObjectContains(getWebSpan(traces).meta, {
+            'appsec.blocked': 'true',
+            'http.status_code': '403',
+          })
+        }),
+      ])
+
+      assert.strictEqual(res.status, 403)
+      assert.deepStrictEqual(res.data, JSON.parse(json))
+    }
+
+    it('should block a response whose status matches a blocking rule', () => {
+      return assertResponseBlocked('/not-found')
+    })
+
+    it('should block the 404 response of an unknown route', () => {
+      return assertResponseBlocked('/unknown-route')
+    })
+
+    it('should block a response whose headers match a blocking rule', () => {
+      return assertResponseBlocked('/header?value=blockresponse')
+    })
+
+    it('should not block a response that matches no blocking rule', async () => {
+      const [res] = await Promise.all([
+        httpRequest.get('/header?value=safe'),
+        agent.assertSomeTraces(traces => {
+          const span = getWebSpan(traces)
+          assert.strictEqual(span.meta['appsec.blocked'], undefined)
+          assert.strictEqual(span.meta['http.status_code'], '200')
+        }),
+      ])
+
+      assert.strictEqual(res.status, 200)
+      assert.strictEqual(res.data, 'DONE')
+    })
+  })
+
+  describe('Suspicious request blocking - body', () => {
+    let app, server, requestBody, httpRequest
+
+    before(async () => {
+      await agent.load(['fastify', 'http'], { client: false })
       const fastify = require(`../../../../versions/fastify@${fastifyVersion}`).get()
 
       app = fastify()
@@ -109,12 +240,10 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
         reply.send('DONE')
       })
 
-      app.listen({ host: '127.0.0.1', port: 0 }, () => {
-        const port = (/** @type {import('net').AddressInfo} */ (server.address())).port
-        axios = Axios.create({ baseURL: `http://127.0.0.1:${port}` })
-        done()
-      })
+      await app.listen({ host: '127.0.0.1', port: 0 })
       server = app.server
+      const port = (/** @type {import('net').AddressInfo} */ (server.address())).port
+      httpRequest = HttpRequest.create({ baseURL: `http://127.0.0.1:${port}` })
     })
 
     after(async () => {
@@ -138,7 +267,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
     })
 
     it('should not block the request without an attack', async () => {
-      const res = await axios.post('/', { key: 'value' })
+      const res = await httpRequest.post('/', { key: 'value' })
 
       assert.strictEqual(res.status, 200)
       assert.strictEqual(res.data, 'DONE')
@@ -147,7 +276,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
     it('should block the request when attack is detected', async () => {
       try {
-        await axios.post('/', { key: 'testattack' })
+        await httpRequest.post('/', { key: 'testattack' })
 
         return Promise.reject(new Error('Request should not return 200'))
       } catch (e) {
@@ -174,7 +303,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
           largeObject,
         }
 
-        await axios.post('/', { complexPayload })
+        await httpRequest.post('/', { complexPayload })
 
         return Promise.reject(new Error('Request should not return 200'))
       } catch (e) {
@@ -194,13 +323,10 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
   })
 
   describe('Appsec blocking with schema validation', () => {
-    let app, server, axios
+    let app, server, httpRequest
 
-    before(() => {
-      return agent.load(['fastify', 'http'], { client: false })
-    })
-
-    before((done) => {
+    before(async () => {
+      await agent.load(['fastify', 'http'], { client: false })
       const fastify = require(`../../../../versions/fastify@${fastifyVersion}`).get()
 
       app = fastify()
@@ -219,12 +345,10 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
         reply.send('DONE')
       })
 
-      app.listen({ host: '127.0.0.1', port: 0 }, () => {
-        const port = (/** @type {import('net').AddressInfo} */ (server.address())).port
-        axios = Axios.create({ baseURL: `http://127.0.0.1:${port}` })
-        done()
-      })
+      await app.listen({ host: '127.0.0.1', port: 0 })
       server = app.server
+      const port = (/** @type {import('net').AddressInfo} */ (server.address())).port
+      httpRequest = HttpRequest.create({ baseURL: `http://127.0.0.1:${port}` })
     })
 
     after(async () => {
@@ -248,7 +372,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
     it('should return 403 for dangerous payloads', async () => {
       try {
-        await axios.post('/schema-validated', { key: 'testattack' })
+        await httpRequest.post('/schema-validated', { key: 'testattack' })
 
         return Promise.reject(new Error('Request should not return 200'))
       } catch (e) {
@@ -259,7 +383,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
     it('should return 403 for valid schema with attack content', async () => {
       try {
-        await axios.post('/schema-validated', { validField: 'testattack' })
+        await httpRequest.post('/schema-validated', { validField: 'testattack' })
 
         return Promise.reject(new Error('Request should not return 200'))
       } catch (e) {
@@ -270,13 +394,10 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
   })
 
   describe('Suspicious request blocking - path parameters', () => {
-    let app, server, preHandlerHookSpy, preValidationHookSpy, axios
+    let app, server, preHandlerHookSpy, preValidationHookSpy, httpRequest
 
-    before(() => {
-      return agent.load(['fastify', 'http'], { client: false })
-    })
-
-    before((done) => {
+    before(async () => {
+      await agent.load(['fastify', 'http'], { client: false })
       const fastify = require(`../../../../versions/fastify@${fastifyVersion}`).get()
 
       app = fastify()
@@ -309,12 +430,10 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
         reply.send('DONE')
       })
 
-      app.listen({ host: '127.0.0.1', port: 0 }, () => {
-        const port = (/** @type {import('net').AddressInfo} */ (server.address())).port
-        axios = Axios.create({ baseURL: `http://127.0.0.1:${port}` })
-        done()
-      })
+      await app.listen({ host: '127.0.0.1', port: 0 })
       server = app.server
+      const port = (/** @type {import('net').AddressInfo} */ (server.address())).port
+      httpRequest = HttpRequest.create({ baseURL: `http://127.0.0.1:${port}` })
     })
 
     after(async () => {
@@ -339,7 +458,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
     describe('route with multiple path parameters', () => {
       it('should not block the request when attack is not detected', async () => {
-        const res = await axios.get('/multiple-path-params/safe_param/safe_param')
+        const res = await httpRequest.get('/multiple-path-params/safe_param/safe_param')
 
         assert.strictEqual(res.status, 200)
         assert.strictEqual(res.data, 'DONE')
@@ -347,7 +466,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
       it('should block the request when attack is detected in both parameters', async () => {
         try {
-          await axios.get('/multiple-path-params/testattack/testattack')
+          await httpRequest.get('/multiple-path-params/testattack/testattack')
 
           return Promise.reject(new Error('Request should not return 200'))
         } catch (e) {
@@ -358,7 +477,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
       it('should block the request when attack is detected in the first parameter', async () => {
         try {
-          await axios.get('/multiple-path-params/testattack/safe_param')
+          await httpRequest.get('/multiple-path-params/testattack/safe_param')
 
           return Promise.reject(new Error('Request should not return 200'))
         } catch (e) {
@@ -369,7 +488,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
       it('should block the request when attack is detected in the second parameter', async () => {
         try {
-          await axios.get('/multiple-path-params/safe_param/testattack')
+          await httpRequest.get('/multiple-path-params/safe_param/testattack')
 
           return Promise.reject(new Error('Request should not return 200'))
         } catch (e) {
@@ -381,7 +500,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
     describe('nested routes', () => {
       it('should not block the request when attack is not detected', async () => {
-        const res = await axios.get('/nested/safe_param/safe_param')
+        const res = await httpRequest.get('/nested/safe_param/safe_param')
 
         assert.strictEqual(res.status, 200)
         assert.strictEqual(res.data, 'DONE')
@@ -389,7 +508,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
       it('should block the request when attack is detected in the nested parameter', async () => {
         try {
-          await axios.get('/nested/safe_param/testattack')
+          await httpRequest.get('/nested/safe_param/testattack')
 
           return Promise.reject(new Error('Request should not return 200'))
         } catch (e) {
@@ -400,7 +519,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
       it('should block the request when attack is detected in the parent parameter', async () => {
         try {
-          await axios.get('/nested/testattack/safe_param')
+          await httpRequest.get('/nested/testattack/safe_param')
 
           return Promise.reject(new Error('Request should not return 200'))
         } catch (e) {
@@ -411,7 +530,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
       it('should block the request when attack is detected in both parameters', async () => {
         try {
-          await axios.get('/nested/testattack/testattack')
+          await httpRequest.get('/nested/testattack/testattack')
 
           return Promise.reject(new Error('Request should not return 200'))
         } catch (e) {
@@ -423,7 +542,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
     describe('path parameter with hook', () => {
       it('should not block the request when attack is not detected', async () => {
-        const res = await axios.get('/callback-path-param/safe_param')
+        const res = await httpRequest.get('/callback-path-param/safe_param')
 
         assert.strictEqual(res.status, 200)
         assert.strictEqual(res.data, 'DONE')
@@ -433,7 +552,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
       it('should block the request when attack is detected', async () => {
         try {
-          await axios.get('/callback-path-param/testattack')
+          await httpRequest.get('/callback-path-param/testattack')
 
           return Promise.reject(new Error('Request should not return 200'))
         } catch (e) {
@@ -447,7 +566,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
   })
 
   describe('Suspicious request blocking - cookie', () => {
-    withVersions('fastify', '@fastify/cookie', cookieVersion => {
+    withVersions('fastify', '@fastify/cookie', (cookieVersion, _, cookieLoadedVersion) => {
       const hookConfigurations = [
         'onRequest',
         'preParsing',
@@ -457,23 +576,15 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
       hookConfigurations.forEach((hook) => {
         describe(`with ${hook} hook`, () => {
-          let server, requestCookie, axios
-
-          before(function () {
-            if (semver.intersects(fastifyLoadedVersion, '3.9.2')) {
-              // Fastify 3.9.2 is incompatible with @fastify/cookie >=6
-              this.skip()
-            }
-
-            // Skip preParsing hook for Fastify 2.x - has compatibility issues
-            if (hook === 'preParsing' && semver.intersects(fastifyLoadedVersion, '2')) {
-              this.skip()
-            }
-
-            return agent.load(['fastify', '@fastify/cookie', 'http'], { client: false })
-          })
+          let server, requestCookie, httpRequest
 
           before(async function () {
+            if (isCookieVersionUnsupported(cookieLoadedVersion, fastifyLoadedVersion)) {
+              // @fastify/cookie does not support this Fastify version.
+              this.skip()
+            }
+
+            await agent.load(['fastify', '@fastify/cookie', 'http'], { client: false })
             const fastify = require(`../../../../versions/fastify@${fastifyVersion}`).get()
             const fastifyCookie = require(`../../../../versions/@fastify/cookie@${cookieVersion}`).get()
 
@@ -492,18 +603,11 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
               reply.send('DONE')
             })
 
-            try {
-              await app.listen({ host: '127.0.0.1', port: 0 })
-            } catch (error) {
-              if (isFastifyPluginVersionMismatch(error)) {
-                return this.skip()
-              }
-              throw error
-            }
+            await app.listen({ host: '127.0.0.1', port: 0 })
 
             server = app.server
             const { port } = /** @type {import('net').AddressInfo} */ (server.address())
-            axios = Axios.create({ baseURL: `http://127.0.0.1:${port}` })
+            httpRequest = HttpRequest.create({ baseURL: `http://127.0.0.1:${port}` })
           })
 
           beforeEach(async () => {
@@ -529,7 +633,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
           })
 
           it('should not block the request without an attack', async () => {
-            const res = await axios.post('/', {})
+            const res = await httpRequest.post('/', {})
 
             sinon.assert.calledOnce(requestCookie)
             assert.strictEqual(res.data, 'DONE')
@@ -537,7 +641,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
           it('should block the request when attack is detected', async () => {
             try {
-              await axios.post('/', {}, {
+              await httpRequest.post('/', {}, {
                 headers: {
                   Cookie: 'key=testattack',
                 },
@@ -557,34 +661,15 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
   describe('Suspicious request blocking - multipart', () => {
     withVersions('fastify', '@fastify/multipart', (multipartVersion, _, multipartLoadedVersion) => {
-      let server, uploadSpy, axios
-
-      // The skips in this section are complex because of the incompatibilities between Fastify and @fastify/multipart
-      // We are not testing every major version of those libraries because of the complexity of the tests
-      before(function () {
-        // @fastify/multipart is not compatible with Fastify 2.x
-        if (semver.intersects(fastifyLoadedVersion, '2')) {
-          this.skip()
-        }
-
-        // This Fastify version is working only with @fastify/multipart 6
-        if (semver.intersects(fastifyLoadedVersion, '3.9.2') && semver.intersects(multipartLoadedVersion, '>=7')) {
-          this.skip()
-        }
-
-        // Fastify 5 drop le support pour multipart <7
-        if (semver.intersects(fastifyLoadedVersion, '>=5') && semver.intersects(multipartLoadedVersion, '<7.0.0')) {
-          this.skip()
-        }
-
-        if (semver.intersects(multipartLoadedVersion, '>=9.4.0') && semver.intersects(fastifyLoadedVersion, '<4')) {
-          this.skip()
-        }
-
-        return agent.load(['fastify', '@fastify/multipart', 'http'], { client: false })
-      })
+      let server, uploadSpy, httpRequest
 
       before(async function () {
+        if (isMultipartVersionUnsupported(multipartLoadedVersion, fastifyLoadedVersion)) {
+          // @fastify/multipart does not support this Fastify version.
+          this.skip()
+        }
+
+        await agent.load(['fastify', '@fastify/multipart', 'http'], { client: false })
         const fastify = require(`../../../../versions/fastify@${fastifyVersion}`).get()
         const fastifyMultipart = require(`../../../../versions/@fastify/multipart@${multipartVersion}`).get()
 
@@ -597,18 +682,11 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
           reply.send('DONE')
         })
 
-        try {
-          await app.listen({ host: '127.0.0.1', port: 0 })
-        } catch (error) {
-          if (isFastifyPluginVersionMismatch(error)) {
-            return this.skip()
-          }
-          throw error
-        }
+        await app.listen({ host: '127.0.0.1', port: 0 })
 
         server = app.server
         const { port } = /** @type {import('net').AddressInfo} */ (server.address())
-        axios = Axios.create({ baseURL: `http://127.0.0.1:${port}` })
+        httpRequest = HttpRequest.create({ baseURL: `http://127.0.0.1:${port}` })
       })
 
       beforeEach(() => {
@@ -634,7 +712,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
         const form = new FormData()
         form.append('key', 'value')
 
-        const res = await axios.post('/', form)
+        const res = await httpRequest.post('/', form)
 
         assert.strictEqual(res.status, 200)
         sinon.assert.calledOnce(uploadSpy)
@@ -646,7 +724,7 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
           const form = new FormData()
           form.append('key', 'testattack')
 
-          await axios.post('/', form)
+          await httpRequest.post('/', form)
 
           return Promise.reject(new Error('Request should not return 200'))
         } catch (e) {
@@ -660,13 +738,10 @@ withVersions('fastify', 'fastify', '>=2', (fastifyVersion, _, fastifyLoadedVersi
 
 describe('Api Security - Fastify', () => {
   withVersions('fastify', 'fastify', version => {
-    let config, app, server, axios
+    let config, app, server, httpRequest
 
-    before(() => {
-      return agent.load(['fastify', 'http'], { client: false }, { appsec: { enabled: true } })
-    })
-
-    before((done) => {
+    before(async () => {
+      await agent.load(['fastify', 'http'], { client: false }, { appsec: { enabled: true } })
       const fastify = require(`../../../../versions/fastify@${version}`).get()
 
       app = fastify()
@@ -697,12 +772,10 @@ describe('Api Security - Fastify', () => {
         reply.send(new Uint16Array(10))
       })
 
-      app.listen({ host: '127.0.0.1', port: 0 }, () => {
-        const port = (/** @type {import('net').AddressInfo} */ (server.address())).port
-        axios = Axios.create({ baseURL: `http://127.0.0.1:${port}` })
-        done()
-      })
+      await app.listen({ host: '127.0.0.1', port: 0 })
       server = app.server
+      const port = (/** @type {import('net').AddressInfo} */ (server.address())).port
+      httpRequest = HttpRequest.create({ baseURL: `http://127.0.0.1:${port}` })
     })
 
     after(async () => {
@@ -733,7 +806,7 @@ describe('Api Security - Fastify', () => {
 
     it('should get the response body schema with reply.send', async () => {
       const expectedResponseBodySchema = formatSchema([{ sendResKey: [8] }])
-      const res = await axios.post('/send', { key: 'value' })
+      const res = await httpRequest.post('/send', { key: 'value' })
 
       await agent.assertFirstTraceSpan({
         meta: {
@@ -747,7 +820,7 @@ describe('Api Security - Fastify', () => {
 
     it('should get the response body schema with return', async () => {
       const expectedResponseBodySchema = formatSchema([{ returnResKey: [8] }])
-      const res = await axios.post('/return', { key: 'value' })
+      const res = await httpRequest.post('/return', { key: 'value' })
 
       await agent.assertFirstTraceSpan({
         meta: {
@@ -760,7 +833,7 @@ describe('Api Security - Fastify', () => {
     })
 
     it('should not get the schema for string', async () => {
-      const res = await axios.get('/')
+      const res = await httpRequest.get('/')
 
       await agent.assertFirstTraceSpan(span => {
         assert.ok(!('_dd.appsec.s.res.body' in span.meta))
@@ -771,7 +844,7 @@ describe('Api Security - Fastify', () => {
     })
 
     it('should not get the schema for Buffer', async () => {
-      const res = await axios.get('/buffer')
+      const res = await httpRequest.get('/buffer')
 
       await agent.assertFirstTraceSpan(span => {
         if (span.meta) {
@@ -784,7 +857,7 @@ describe('Api Security - Fastify', () => {
     })
 
     it('should not get the schema for stream', async () => {
-      const res = await axios.get('/stream', { responseType: 'arraybuffer' })
+      const res = await httpRequest.get('/stream', { responseType: 'arraybuffer' })
 
       await agent.assertFirstTraceSpan(span => {
         if (span.meta) {
@@ -796,7 +869,7 @@ describe('Api Security - Fastify', () => {
     })
 
     it('should not get the schema for TypedArray', async () => {
-      const res = await axios.get('/typedarray', { responseType: 'arraybuffer' })
+      const res = await httpRequest.get('/typedarray', { responseType: 'arraybuffer' })
 
       await agent.assertFirstTraceSpan(span => {
         if (span.meta) {

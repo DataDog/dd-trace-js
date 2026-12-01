@@ -1,13 +1,13 @@
 'use strict'
 
+const assert = require('node:assert/strict')
 const path = require('path')
-
-const axios = require('axios')
 
 const agent = require('../plugins/agent')
 const appsec = require('../../src/appsec')
 const { getConfigFresh } = require('../helpers/config')
 const { withVersions } = require('../setup/mocha')
+const httpRequest = require('../setup/helpers/http-client')
 
 describe('sequelize', () => {
   withVersions('sequelize', 'sequelize', sequelizeVersion => {
@@ -38,56 +38,56 @@ describe('sequelize', () => {
       await User.drop()
     })
 
-    withVersions('mysql2', 'mysql2', () => {
-      withVersions('sequelize', ['express', 'mysql2'], (expressVersion) => {
-        let server, port
+    withVersions('sequelize', 'express', (expressVersion) => {
+      let server, port
 
-        // init tracer
-        before(async () => {
-          await agent.load(['express', 'http'], { client: false }, { flushInterval: 1 })
-          appsec.enable(getConfigFresh({
-            appsec: {
+      // init tracer
+      before(async () => {
+        await agent.load(['express', 'http'], { client: false }, { flushInterval: 1 })
+        appsec.enable(getConfigFresh({
+          appsec: {
+            enabled: true,
+            rules: path.join(__dirname, 'rules-example.json'),
+            apiSecurity: {
               enabled: true,
-              rules: path.join(__dirname, 'rules-example.json'),
-              apiSecurity: {
-                enabled: true,
-              },
             },
-          }))
+          },
+        }))
+      })
+
+      // close agent
+      after(() => {
+        appsec.disable()
+        return agent.close()
+      })
+
+      // init express
+      before((done) => {
+        const express = require(`../../../../versions/express@${expressVersion}`).get()
+
+        const app = express()
+        // Legacy Express GET freshness checks use Node's removed private _headers API.
+        app.post('/users', async (req, res) => {
+          const users = await User.findAll()
+          res.json(users)
         })
 
-        // close agent
-        after(() => {
-          appsec.disable()
-          return agent.close()
+        server = app.listen(0, () => {
+          port = (/** @type {import('net').AddressInfo} */ (server.address())).port
+          done()
         })
+      })
 
-        // init express
-        before((done) => {
-          const express = require(`../../../../versions/express@${expressVersion}`).get()
+      // stop express
+      after(() => {
+        return server.close()
+      })
 
-          const app = express()
-          app.get('/users', async (req, res) => {
-            const users = await User.findAll()
-            res.json(users)
-          })
-
-          server = app.listen(0, () => {
-            port = (/** @type {import('net').AddressInfo} */ (server.address())).port
-            done()
-          })
-        })
-
-        // stop express
-        after(() => {
-          return server.close()
-        })
-
-        it('Should complete the request on time', (done) => {
-          axios.get(`http://localhost:${port}/users`)
-            .then(() => done())
-            .catch(done)
-        })
+      it('Should complete the request on time', async () => {
+        const response = await httpRequest.post(`http://localhost:${port}/users`)
+        assert.strictEqual(response.status, 200)
+        assert.strictEqual(response.data.length, 1)
+        assert.strictEqual(response.data[0].username, 'janedoe')
       })
     })
   })

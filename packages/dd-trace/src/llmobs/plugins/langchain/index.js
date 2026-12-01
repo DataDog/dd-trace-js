@@ -3,8 +3,6 @@
 const log = require('../../../log')
 const LLMObsPlugin = require('../base')
 
-const pluginManager = require('../../../../../..')._pluginManager
-
 const ANTHROPIC_PROVIDER_NAME = 'anthropic'
 const BEDROCK_PROVIDER_NAME = 'amazon_bedrock'
 const OPENAI_PROVIDER_NAME = 'openai'
@@ -46,6 +44,13 @@ class BaseLangChainLLMObsPlugin extends LLMObsPlugin {
     }
   }
 
+  error (ctx) {
+    // NodeInterrupt or GraphInterrupt "errors" for control flow, do not mark as real errors
+    if (ctx.error?.is_bubble_up) return
+
+    super.error(ctx)
+  }
+
   getLLMObsSpanRegisterOptions (ctx) {
     const span = ctx.currentStore?.span
     const spanContext = span?.context()
@@ -67,6 +72,18 @@ class BaseLangChainLLMObsPlugin extends LLMObsPlugin {
       kind,
       name,
     }
+  }
+
+  /**
+   * @override
+   */
+  getGenAiApmEndTags (ctx) {
+    // the helper reports zeros when the result carries no usage, and zeroed token metrics would
+    // read as a real measurement
+    const tokens = this._handlers[ctx.type]?.getTokenUsage(ctx.result ?? {})
+    const metrics = tokens?.totalTokens ? tokens : undefined
+
+    return { metrics }
   }
 
   setLLMObsTags (ctx) {
@@ -151,6 +168,9 @@ class BaseLangChainLLMObsPlugin extends LLMObsPlugin {
   }
 
   isLLMIntegrationEnabled (integration) {
+    // read off the owning manager rather than a module-scope capture: the tracer, and with it the
+    // plugin manager, can be rebuilt after this module is first loaded
+    const pluginManager = this._tracer?._pluginManager
     return SUPPORTED_INTEGRATIONS.has(integration) && pluginManager?._pluginsByName[integration]?.llmobs?._enabled
   }
 }

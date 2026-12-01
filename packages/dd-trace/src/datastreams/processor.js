@@ -5,24 +5,20 @@ const pkg = require('../../../../package.json')
 
 const { LogCollapsingLowestDenseDDSketch } = require('../../../../vendor/dist/@datadog/sketches-js')
 const { PATHWAY_HASH, DSM_TRANSACTION_ID, DSM_TRANSACTION_CHECKPOINT } = require('../../../../ext/tags')
-const { dsmBase64NameLength } = require('../carrier')
 const log = require('../log')
 const processTags = require('../process-tags')
 const propagationHash = require('../propagation-hash')
-const { computePathwayHash } = require('./pathway')
+const telemetryMetrics = require('../telemetry/metrics')
+const { computePathwayHash, ENTRY_PARENT_HASH, statsPointKey } = require('./pathway')
 const { DataStreamsWriter } = require('./writer')
-const { getAmqpMessageSize, getHeadersSize, getMessageSize, getSizeOrZero } = require('./size')
+const { getAmqpMessageSize, getHeadersSize, getMessageSize, getSizeOrZero, PATHWAY_FIELD_BYTES } = require('./size')
 const { SchemaBuilder } = require('./schemas/schema_builder')
 const { SchemaSampler } = require('./schemas/schema_sampler')
 
-const ENTRY_PARENT_HASH = Buffer.from('0000000000000000', 'hex')
+// Parent hashes come from inbound headers, so without a bound a caller can grow a bucket without limit.
+const MAX_CHECKPOINTS_PER_BUCKET = 2000
 
-// A direction:out checkpoint estimates the size cost of the header the
-// producer plugin will inject. The pathway context is always 20 binary
-// bytes, encoded as 28 base64 chars; together with the header key and
-// JSON framing (matching the prior `JSON.stringify({key: value})` byte
-// count minus 1), this is a fixed value.
-const PATHWAY_HEADER_BYTES = dsmBase64NameLength + 28 + 6
+const tracerMetrics = telemetryMetrics.manager.namespace('tracers')
 
 class StatsPoint {
   constructor (hash, parentHash, edgeTags) {
@@ -36,8 +32,9 @@ class StatsPoint {
   }
 
   addLatencies (checkpoint) {
-    const edgeLatencySec = checkpoint.edgeLatencyNs / 1e9
-    const pathwayLatencySec = checkpoint.pathwayLatencyNs / 1e9
+    // Start times can come from another host's clock, so skew can make these negative.
+    const edgeLatencySec = Math.max(0, checkpoint.edgeLatencyNs / 1e9)
+    const pathwayLatencySec = Math.max(0, checkpoint.pathwayLatencyNs / 1e9)
     this.edgeLatency.accept(edgeLatencySec)
     this.pathwayLatency.accept(pathwayLatencySec)
     this.payloadSize.accept(checkpoint.payloadSize)
@@ -156,11 +153,20 @@ class StatsBucket {
     return Buffer.concat(this._transactionChunks)
   }
 
+  /**
+   * @param {object} checkpoint
+   * @param {Buffer} checkpoint.hash
+   * @param {Buffer} checkpoint.parentHash
+   * @param {string[]} checkpoint.edgeTags
+   * @returns {StatsPoint | undefined} `undefined` when the bucket already holds the maximum number of checkpoints.
+   */
   forCheckpoint ({ hash, parentHash, edgeTags }) {
-    let checkpoint = this._checkpoints.get(hash)
+    const key = statsPointKey(hash, edgeTags)
+    let checkpoint = this._checkpoints.get(key)
     if (!checkpoint) {
+      if (this._checkpoints.size >= MAX_CHECKPOINTS_PER_BUCKET) return
       checkpoint = new StatsPoint(hash, parentHash, edgeTags)
-      this._checkpoints.set(hash, checkpoint)
+      this._checkpoints.set(key, checkpoint)
     }
 
     return checkpoint
@@ -282,6 +288,10 @@ class DataStreamsProcessor {
   recordCheckpoint (checkpoint, span = null) {
     if (!this.enabled) return
     const statsPoint = this.bucketFromTimestamp(checkpoint.currentTimestamp).forCheckpoint(checkpoint)
+    if (statsPoint === undefined) {
+      tracerMetrics.count('data_streams.checkpoints_dropped', ['reason:bucket_full']).inc()
+      return
+    }
     statsPoint.addLatencies(checkpoint)
     if (span) {
       // StatsPoint already converted the 8-byte Buffer hash to a uint64 BigInt.
@@ -290,10 +300,19 @@ class DataStreamsProcessor {
     if (this.flushInterval === 0) this.onInterval()
   }
 
-  setCheckpoint (edgeTags, span, ctx, payloadSize = 0) {
+  /**
+   * @param {string[]} edgeTags Direction tag first.
+   * @param {import('../opentracing/span')|null} span
+   * @param {object|null|undefined} ctx Parent pathway context.
+   * @param {number} [payloadSize] Bytes the caller built, before any propagation context.
+   * @param {number} [pathwayContextSize] Bytes the pathway context adds to an outbound payload.
+   *   Most producers size their payload before this call hands them the context to inject, so they
+   *   cannot measure it and take the default estimate. Pass `0` to report the payload alone.
+   * @returns {object|undefined}
+   */
+  setCheckpoint (edgeTags, span, ctx, payloadSize = 0, pathwayContextSize = PATHWAY_FIELD_BYTES) {
     if (!this.enabled) return
     const nowNs = Date.now() * 1e6
-    // Callers must place the direction tag at index 0.
     const direction = edgeTags[0]
     let pathwayStartNs = nowNs
     let edgeStartNs = nowNs
@@ -330,22 +349,24 @@ class DataStreamsProcessor {
       )
     }
 
-    // Get propagation hash if enabled
-    const propagationHashValue = propagationHash.isEnabled() ? propagationHash.getHash() : null
-
-    const hash = computePathwayHash(this.service, this.env, edgeTags, parentHash, propagationHashValue)
+    const hash = propagationHash.isEnabled()
+      ? computePathwayHash(
+        this.service, this.env, edgeTags, parentHash, processTags.serialized, propagationHash.getContainerTagsHash()
+      )
+      : computePathwayHash(this.service, this.env, edgeTags, parentHash)
     const edgeLatencyNs = nowNs - edgeStartNs
     const pathwayLatencyNs = nowNs - pathwayStartNs
     const dataStreamsContext = {
       hash,
-      edgeStartNs,
+      // start the next hop's edge clock here so edge latency stays per-hop
+      edgeStartNs: nowNs,
       pathwayStartNs,
       previousDirection: direction,
       closestOppositeDirectionHash,
       closestOppositeDirectionEdgeStart,
     }
     if (direction === 'direction:out') {
-      payloadSize += PATHWAY_HEADER_BYTES
+      payloadSize += pathwayContextSize
     }
     const checkpoint = {
       currentTimestamp: nowNs,

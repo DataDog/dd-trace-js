@@ -9,6 +9,9 @@ export interface ConfigProperties extends GeneratedConfig {
     rules: PayloadTaggingRules
   }
   debug: boolean
+  featureFlags: GeneratedConfig['featureFlags'] & {
+    flagSelection: unknown
+  }
   instrumentationSource: 'manual' | 'ssi'
   isCiVisibility: boolean
   isServiceNameInferred: boolean
@@ -72,9 +75,9 @@ export type ConfigPathValue<TPath extends ConfigPath> = ConfigPathValueFor<Confi
 export type ConfigDefaults = Partial<{ [TPath in ConfigPath]: ConfigPathValue<TPath> }>
 export type ConfigurationOption = {
   property?: string
-  parser?: (value: unknown, optionName: string, source: string) => unknown
+  parser?: (value: unknown, optionName: string, source: string, reportInvalid?: boolean) => unknown
   type: string
   canonicalName?: string
-  transformer?: (value: unknown, optionName: string, source: string) => unknown
+  transformer?: (value: unknown, optionName: string, source: string, reportInvalid?: boolean) => unknown
   telemetryTransformer?: (value: unknown) => unknown
 }

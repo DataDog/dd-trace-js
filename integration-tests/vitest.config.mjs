@@ -26,6 +26,29 @@ const config = {
   },
 }
 
+if (['native-tags', 'plain-tags'].includes(process.env.EXCLUSIONS_MODE)) {
+  config.test.tags = Object.freeze([
+    Object.freeze({ name: 'flaky', retry: 2, meta: Object.freeze({ userTag: 'preserved' }) }),
+    Object.freeze({ name: 'plain' }),
+  ])
+}
+
+if (process.env.VITEST_OPTIONAL_OPTIMIZER_PLUGINS) {
+  const plugin = { name: 'user-optimizer-plugin' }
+  const plugins = process.env.VITEST_OPTIONAL_OPTIMIZER_PLUGINS === 'scalar'
+    ? plugin
+    : process.env.VITEST_OPTIONAL_OPTIMIZER_PLUGINS === 'promised'
+      ? Promise.resolve(plugin)
+      : [null, undefined, false, []]
+  config.optimizeDeps = {
+    rolldownOptions: { plugins },
+  }
+}
+
+if (process.env.VITEST_THROWING_REPORTER) {
+  config.test.reporters.push('./ci-visibility/vitest-reporter-throws.mjs')
+}
+
 if (process.env.VITEST_PRESERVE_SYMLINKS) {
   config.resolve = {
     preserveSymlinks: true,
@@ -39,6 +62,12 @@ if (!process.env.USE_VITEST_DEFAULT_POOL) {
 
 if (process.env.NO_ISOLATE) {
   config.test.isolate = false
+}
+
+if (process.env.VITEST_NATIVE_MODULE_RUNNER) {
+  config.test.experimental = {
+    viteModuleRunner: false,
+  }
 }
 
 if (process.env.POOL_NO_ISOLATE) {
@@ -81,32 +110,55 @@ if (process.env.VITEST_RUNNER) {
   config.test.runner = process.env.VITEST_RUNNER
 }
 
-if (process.env.VITEST_BROWSER_MODE) {
-  const provider = process.env.VITEST_BROWSER_PROVIDER_FACTORY
-    ? (await import('@vitest/browser-playwright')).playwright()
-    : 'playwright'
+const browserProvider = process.env.VITEST_BROWSER_PROVIDER || 'playwright'
+const browserName = browserProvider === 'webdriverio' ? 'chrome' : 'chromium'
 
+async function getBrowserProvider () {
+  if (!process.env.VITEST_BROWSER_PROVIDER_FACTORY) return browserProvider
+
+  if (browserProvider === 'webdriverio') {
+    const { webdriverio } = await import('@vitest/browser-webdriverio')
+    const capabilities = {
+      'wdio:enforceWebDriverClassic': true,
+      'goog:chromeOptions': {
+        args: ['disable-dev-shm-usage', 'no-sandbox'],
+      },
+    }
+    if (process.env.VITEST_BROWSER_BINARY) {
+      capabilities['goog:chromeOptions'].binary = process.env.VITEST_BROWSER_BINARY
+    }
+    if (process.env.VITEST_BROWSER_DRIVER_BINARY) {
+      capabilities['wdio:chromedriverOptions'] = {
+        binary: process.env.VITEST_BROWSER_DRIVER_BINARY,
+      }
+    }
+    return webdriverio({
+      capabilities,
+    })
+  }
+
+  return (await import('@vitest/browser-playwright')).playwright()
+}
+
+if (process.env.VITEST_BROWSER_MODE) {
   config.test.browser = {
     connectTimeout: process.env.VITEST_BROWSER_CONNECT_TIMEOUT
       ? Number(process.env.VITEST_BROWSER_CONNECT_TIMEOUT)
       : undefined,
     enabled: true,
     headless: true,
-    provider,
+    provider: await getBrowserProvider(),
     instances: [{
-      browser: 'chromium',
-      name: 'browser-chromium',
+      browser: browserName,
+      name: `browser-${browserName}`,
     }],
   }
 }
 
 if (process.env.VITEST_MIXED_BROWSER_MODE) {
-  const provider = process.env.VITEST_BROWSER_PROVIDER_FACTORY
-    ? (await import('@vitest/browser-playwright')).playwright()
-    : 'playwright'
-
   config.test.projects = [
     {
+      extends: false,
       test: {
         include: ['ci-visibility/vitest-browser-tests/mixed-node.mjs'],
         name: 'node-project',
@@ -114,17 +166,18 @@ if (process.env.VITEST_MIXED_BROWSER_MODE) {
       },
     },
     {
+      extends: false,
       test: {
         browser: {
           enabled: true,
           headless: true,
-          provider,
+          provider: await getBrowserProvider(),
           instances: [{
-            browser: 'chromium',
-            name: 'browser-chromium',
+            browser: browserName,
+            name: `browser-${browserName}`,
           }],
         },
-        include: ['ci-visibility/vitest-browser-tests/browser-reporting.mjs'],
+        include: [process.env.TEST_DIR || 'ci-visibility/vitest-browser-tests/browser-reporting.mjs'],
         name: 'browser-project',
       },
     },
@@ -155,7 +208,7 @@ if (process.env.PROJECT_POOL_CONFIG) {
       },
     }
   }
-  projectConfigs.push({ test: firstProjectConfig })
+  projectConfigs.push({ extends: false, test: firstProjectConfig })
 
   if (process.env.SECOND_PROJECT_CONFIG_FILE) {
     projectConfigs.push('vitest.second-project.config.mjs')
@@ -175,7 +228,7 @@ if (process.env.PROJECT_POOL_CONFIG) {
     if (process.env.SECOND_PROJECT_UNNAMED) {
       delete secondProjectConfig.name
     }
-    projectConfigs.push({ test: secondProjectConfig })
+    projectConfigs.push({ extends: false, test: secondProjectConfig })
   }
 
   config.test.projects = projectConfigs

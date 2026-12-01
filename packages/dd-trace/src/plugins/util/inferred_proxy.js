@@ -2,6 +2,7 @@
 
 const log = require('../../log')
 const tags = require('../../../../../ext/tags')
+const { INSTRUMENTATION_HTTP_RESOURCE, otelHttpResourceName } = require('./http-otel-semantics')
 
 const RESOURCE_NAME = tags.RESOURCE_NAME
 const SPAN_TYPE = tags.SPAN_TYPE
@@ -51,11 +52,7 @@ const supportedProxies = {
 }
 
 function createInferredProxySpan (headers, childOf, tracer, reqCtx, traceCtx, config, startSpanHelper) {
-  if (!headers) {
-    return null
-  }
-
-  if (!tracer._config?.inferredProxyServicesEnabled) {
+  if (!headers || !tracer._config?.inferredProxyServicesEnabled) {
     return null
   }
 
@@ -66,29 +63,38 @@ function createInferredProxySpan (headers, childOf, tracer, reqCtx, traceCtx, co
   }
 
   const proxySpanInfo = supportedProxies[proxyContext.proxySystemName]
+  const resourcePath = proxyContext.resourcePath || proxyContext.path
+  const otelSemantics = config.DD_TRACE_OTEL_SEMANTICS_ENABLED
+  let resourceName = `${proxyContext.method} ${resourcePath}`
 
   log.debug('Successfully extracted inferred span info %s for proxy:', proxyContext, proxyContext.proxySystemName)
+
+  const meta = {
+    service: proxyContext.domainName || tracer._config.service,
+    component: proxySpanInfo.component,
+    [SPAN_TYPE]: 'web',
+    [SPAN_KIND]: 'server',
+    [HTTP_METHOD]: proxyContext.method,
+    [HTTP_URL]: 'https://' + proxyContext.domainName + proxyContext.path,
+    stage: proxyContext.stage,
+    region: proxyContext.region,
+  }
+  if (proxyContext.resourcePath) meta[HTTP_ROUTE] = proxyContext.resourcePath
+  if (proxyContext.accountId) meta.account_id = proxyContext.accountId
+  if (proxyContext.apiId) meta.apiid = proxyContext.apiId
+  if (proxyContext.awsUser) meta.aws_user = proxyContext.awsUser
+  if (otelSemantics) {
+    resourceName = otelHttpResourceName(proxyContext.method, proxyContext.resourcePath)
+    meta[RESOURCE_NAME] = resourceName
+    meta[INSTRUMENTATION_HTTP_RESOURCE] = resourceName
+  }
 
   const span = startSpanHelper(tracer, proxySpanInfo.spanName, {
     childOf,
     type: 'web',
     startTime: proxyContext.requestTime,
     integrationName: proxySpanInfo.component,
-    meta: {
-      service: proxyContext.domainName || tracer._config.service,
-      component: proxySpanInfo.component,
-      [SPAN_TYPE]: 'web',
-      [SPAN_KIND]: 'server',
-      [HTTP_METHOD]: proxyContext.method,
-      [HTTP_URL]: 'https://' + proxyContext.domainName + proxyContext.path,
-      stage: proxyContext.stage,
-      region: proxyContext.region,
-      ...(proxyContext.resourcePath && { [HTTP_ROUTE]: proxyContext.resourcePath }),
-      ...(proxyContext.accountId && { account_id: proxyContext.accountId }),
-      ...(proxyContext.apiId && { apiid: proxyContext.apiId }),
-      ...(proxyContext.region && { region: proxyContext.region }),
-      ...(proxyContext.awsUser && { aws_user: proxyContext.awsUser }),
-    },
+    meta,
   }, traceCtx, config)
 
   reqCtx.inferredProxySpan = span
@@ -96,14 +102,13 @@ function createInferredProxySpan (headers, childOf, tracer, reqCtx, traceCtx, co
 
   log.debug('Successfully created inferred proxy span.')
 
-  setInferredProxySpanTags(span, proxyContext)
+  setInferredProxySpanTags(span, proxyContext, resourceName)
 
   return childOf
 }
 
-function setInferredProxySpanTags (span, proxyContext) {
-  const resourcePath = proxyContext.resourcePath || proxyContext.path
-  span.setTag(RESOURCE_NAME, `${proxyContext.method} ${resourcePath}`)
+function setInferredProxySpanTags (span, proxyContext, resourceName) {
+  span.setTag(RESOURCE_NAME, resourceName)
   span.setTag('_dd.inferred_span', 1)
 
   // Set dd_resource_key as API Gateway ARN if we have the required components
@@ -138,16 +143,14 @@ function extractInferredProxyContext (headers) {
     return null
   }
 
+  const requestPath = headers[PROXY_HEADER_PATH]
+
   return {
     requestTime: headers[PROXY_HEADER_START_TIME_MS]
       ? Number.parseInt(headers[PROXY_HEADER_START_TIME_MS], 10)
       : Date.now(),
     method: headers[PROXY_HEADER_HTTPMETHOD],
-    path: headers[PROXY_HEADER_PATH]
-      ? (headers[PROXY_HEADER_PATH].startsWith('/')
-          ? headers[PROXY_HEADER_PATH]
-          : '/' + headers[PROXY_HEADER_PATH])
-      : headers[PROXY_HEADER_PATH],
+    path: requestPath && !requestPath.startsWith('/') ? '/' + requestPath : requestPath,
     stage: headers[PROXY_HEADER_STAGE],
     domainName: headers[PROXY_HEADER_DOMAIN],
     proxySystemName: headers[PROXY_HEADER_SYSTEM],

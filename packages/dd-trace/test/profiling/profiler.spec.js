@@ -3,11 +3,14 @@
 const assert = require('node:assert/strict')
 const { inspect } = require('node:util')
 
+const dc = require('dc-polyfill')
 const { describe, it, beforeEach, afterEach } = require('mocha')
+const proxyquire = require('proxyquire').noCallThru()
 const sinon = require('sinon')
-const proxyquire = require('proxyquire')
 
 require('../setup/core')
+
+const spanFinishedChannel = dc.channel('dd-trace:span:finish')
 
 describe('profiler', function () {
   let Profiler
@@ -29,12 +32,19 @@ describe('profiler', function () {
   let mapperInstance
   let interval
   let flushInterval
+  let buildProfilingRuntimeError
+  let yieldToEventLoop
 
   // Stubs the profiling config assembly so the lifecycle tests run against the test's
   // profiler/exporter doubles instead of real native profilers, while still exercising
   // the compression and tag derivation.
   const configStub = {
     buildProfilingRuntime: (config) => {
+      if (buildProfilingRuntimeError) {
+        const error = buildProfilingRuntimeError
+        buildProfilingRuntimeError = undefined
+        throw error
+      }
       const compression = process.env.DD_PROFILING_DEBUG_UPLOAD_COMPRESSION ?? 'off'
       const [method, level0] = compression.split('-')
       const level = level0 ? Number.parseInt(level0, 10) : undefined
@@ -47,6 +57,7 @@ describe('profiler', function () {
         systemInfoReport: { oomMonitoring: { enabled: false } },
       }
     },
+    getProfilingTags: (config) => ({ ...config.tags }),
   }
 
   async function waitForExport () {
@@ -55,12 +66,17 @@ describe('profiler', function () {
       spaceProfilePromise,
       exporterPromise,
     ])
-    // The profiles resolving is not enough: _collect still has to reach its
-    // _submit call, which happens one microtask tick later.
-    await Promise.resolve()
+    // Drain the fake scheduler and microtasks through encoding, yielding, and submission.
+    await clock.tickAsync(0)
+  }
+
+  function waitForStopped () {
+    return new Promise(resolve => profiler.once('stopped', resolve))
   }
 
   function setUpProfiler () {
+    buildProfilingRuntimeError = undefined
+    yieldToEventLoop = sinon.stub().resolves()
     flushInterval = 65 * 1000
     interval = flushInterval
     clock = sinon.useFakeTimers({
@@ -121,7 +137,10 @@ describe('profiler', function () {
   }
 
   describe('not serverless', function () {
-    function initProfiler () {
+    /**
+     * @param {Record<string, object>} [stubs]
+     */
+    function initProfiler (stubs = {}) {
       Profiler = proxyquire('../../src/profiling/profiler', {
         '../log': consoleLogger,
         './config': configStub,
@@ -129,6 +148,8 @@ describe('profiler', function () {
           SourceMapper: SourceMapperStub,
           setLogger: sinon.stub(),
         },
+        'node:timers/promises': { setImmediate: yieldToEventLoop },
+        ...stubs,
       }).Profiler
 
       profiler = new Profiler()
@@ -167,11 +188,70 @@ describe('profiler', function () {
       sinon.assert.calledOnce(spaceProfiler.stop)
     })
 
+    it('should report the types of the running profilers only while running', async () => {
+      assert.deepStrictEqual(profiler.getRunningTypes(), [])
+
+      await profiler.start(makeStartOptions())
+      assert.deepStrictEqual(profiler.getRunningTypes(), ['wall', 'space'])
+
+      profiler.stop()
+      assert.deepStrictEqual(profiler.getRunningTypes(), [])
+    })
+
+    it('should report allocations when the space profiler collects them', async () => {
+      spaceProfiler.collectsAllocations = true
+      await profiler.start(makeStartOptions())
+
+      assert.deepStrictEqual(profiler.getRunningTypes(), ['wall', 'space', 'allocations'])
+    })
+
+    it('should report CPU time when the wall profiler collects it', async () => {
+      wallProfiler.collectsCpuTime = true
+      await profiler.start(makeStartOptions())
+
+      assert.deepStrictEqual(profiler.getRunningTypes(), ['wall', 'cpu', 'space'])
+    })
+
     it('should propagate custom label keys to the started profilers', async () => {
       wallProfiler.setCustomLabelKeys = sinon.stub()
       await profiler.start(makeStartOptions())
 
       profiler.setCustomLabelKeys(['endpoint', 'resource'])
+
+      sinon.assert.calledOnce(wallProfiler.setCustomLabelKeys)
+      assert.deepStrictEqual(
+        [...wallProfiler.setCustomLabelKeys.firstCall.args[0]],
+        ['endpoint', 'resource']
+      )
+    })
+
+    it('should apply custom label keys set before start to the started profilers', async () => {
+      wallProfiler.setCustomLabelKeys = sinon.stub()
+      profiler.setCustomLabelKeys(['endpoint', 'resource'])
+
+      await profiler.start(makeStartOptions())
+
+      sinon.assert.calledOnce(wallProfiler.setCustomLabelKeys)
+      assert.deepStrictEqual(
+        [...wallProfiler.setCustomLabelKeys.firstCall.args[0]],
+        ['endpoint', 'resource']
+      )
+    })
+
+    it('should reapply custom label keys to profilers created by a later start', async () => {
+      wallProfiler.setCustomLabelKeys = sinon.stub()
+      await profiler.start(makeStartOptions())
+      profiler.setCustomLabelKeys(['endpoint', 'resource'])
+      profiler.stop()
+
+      wallProfiler.setCustomLabelKeys.resetHistory()
+
+      // stop()'s shutdown collection is still in flight, and the profiler refuses to start again
+      // until it settles.
+      const stopped = waitForStopped()
+      await waitForExport()
+      await stopped
+      profiler.start(makeStartOptions())
 
       sinon.assert.calledOnce(wallProfiler.setCustomLabelKeys)
       assert.deepStrictEqual(
@@ -207,6 +287,41 @@ describe('profiler', function () {
       profiler.stop()
     })
 
+    it('should not retain endpoint counts across a restart when shutdown encoding fails', async () => {
+      await profiler.start(makeStartOptions({ DD_PROFILING_ENDPOINT_COLLECTION_ENABLED: true }))
+
+      const context = {
+        _parentId: undefined,
+        _trace: { started: [] },
+        getTags: () => ({
+          'span.type': 'web',
+          'resource.name': 'GET /before-restart',
+        }),
+      }
+      spanFinishedChannel.publish({ context: () => context })
+
+      wallProfiler.encode.rejects(new Error('wall encoding failed'))
+      spaceProfiler.encode.rejects(new Error('space encoding failed'))
+      const stopped = waitForStopped()
+      profiler.stop()
+      await stopped
+
+      profiler.start(makeStartOptions({ DD_PROFILING_ENDPOINT_COLLECTION_ENABLED: false }))
+      assert.strictEqual(profiler.enabled, true)
+
+      wallProfiler.encode.resolves(wallProfile)
+      spaceProfiler.encode.resolves(spaceProfile)
+      const exported = new Promise(resolve => {
+        exporter.export.callsFake(exportSpec => {
+          resolve(exportSpec)
+          return Promise.resolve()
+        })
+      })
+      clock.tick(interval)
+
+      assert.deepStrictEqual((await exported).endpointCounts, {})
+    })
+
     it('should log an error when collecting with no profile types configured', async () => {
       profilers = []
       await profiler.start(makeStartOptions({ logger }))
@@ -217,14 +332,50 @@ describe('profiler', function () {
       assert.match(consoleLogger.error.firstCall.args[0].message, /No profile types configured/)
     })
 
-    it('should stop when starting failed', async () => {
-      wallProfiler.start.throws()
+    it('should stop a partial start and not retry when starting failed', async () => {
+      spaceProfiler.start.throws()
 
-      await profiler.start(makeStartOptions({ logger }))
+      const firstResult = await profiler.start(makeStartOptions({ logger }))
+      const secondResult = await profiler.start(makeStartOptions({ logger }))
 
+      assert.strictEqual(firstResult, false)
+      assert.strictEqual(secondResult, false)
+      assert.strictEqual(profiler.enabled, false)
+      sinon.assert.calledOnce(wallProfiler.start)
+      sinon.assert.calledOnce(spaceProfiler.start)
       sinon.assert.calledOnce(wallProfiler.stop)
       sinon.assert.calledOnce(spaceProfiler.stop)
       sinon.assert.calledOnce(consoleLogger.error)
+    })
+
+    it('should report an early setup failure as stopped and not retry', () => {
+      const setupError = new Error('boom')
+      buildProfilingRuntimeError = setupError
+
+      const firstResult = profiler.start(makeStartOptions({ logger }))
+      const secondResult = profiler.start(makeStartOptions({ logger }))
+
+      assert.strictEqual(firstResult, false)
+      assert.strictEqual(secondResult, false)
+      assert.strictEqual(profiler.enabled, false)
+      sinon.assert.notCalled(wallProfiler.start)
+      sinon.assert.notCalled(spaceProfiler.start)
+      sinon.assert.calledOnceWithExactly(consoleLogger.error, setupError)
+    })
+
+    it('should contain cleanup errors after a partial start failure', () => {
+      const startError = new Error('start failed')
+      const stopError = new Error('stop failed')
+      spaceProfiler.start.throws(startError)
+      wallProfiler.stop.throws(stopError)
+
+      const result = profiler.start(makeStartOptions({ logger }))
+
+      assert.strictEqual(result, false)
+      assert.strictEqual(profiler.enabled, false)
+      sinon.assert.calledTwice(consoleLogger.error)
+      assert.strictEqual(consoleLogger.error.firstCall.args[0], startError)
+      assert.strictEqual(consoleLogger.error.secondCall.args[0], stopError)
     })
 
     it('should stop when capturing failed', async () => {
@@ -275,6 +426,145 @@ describe('profiler', function () {
       sinon.assert.calledOnce(exporter.export)
     })
 
+    it('captures and restarts every profiler before yielding outside the serialization guard', async () => {
+      let serializing = false
+      let resume
+      initProfiler({
+        '../crashtracking': {
+          withProfilerSerializing: fn => {
+            serializing = true
+            try { fn() } finally { serializing = false }
+          },
+        },
+      })
+      yieldToEventLoop.onFirstCall().callsFake(() => {
+        assert.strictEqual(serializing, false)
+        return new Promise(resolve => { resume = resolve })
+      })
+      await profiler.start(makeStartOptions())
+      const capture = sinon.spy(profiler, '_capture')
+
+      const collection = profiler._collect('periodic')
+
+      sinon.assert.calledOnceWithMatch(wallProfiler.profile, true)
+      sinon.assert.calledOnceWithMatch(spaceProfiler.profile, true)
+      sinon.assert.calledOnce(capture)
+      sinon.assert.notCalled(wallProfiler.encode)
+      sinon.assert.notCalled(spaceProfiler.encode)
+      resume()
+      await collection
+      sinon.assert.calledOnce(exporter.export)
+    })
+
+    it('staggers encoder starts without waiting for the previous encoding to finish', async () => {
+      let resumeNext
+      let resolveWall
+      yieldToEventLoop.onSecondCall().callsFake(() => new Promise(resolve => { resumeNext = resolve }))
+      wallProfiler.encode.returns(new Promise(resolve => { resolveWall = resolve }))
+      await profiler.start(makeStartOptions())
+
+      const collection = profiler._collect('periodic')
+      await Promise.resolve()
+      sinon.assert.calledOnce(wallProfiler.encode)
+      sinon.assert.notCalled(spaceProfiler.encode)
+
+      resumeNext()
+      await Promise.resolve()
+      sinon.assert.calledOnce(spaceProfiler.encode)
+      sinon.assert.notCalled(exporter.export)
+      resolveWall(wallProfile)
+      await collection
+      sinon.assert.calledOnce(exporter.export)
+    })
+
+    it('keeps compression concurrent while staggering encoder starts', async () => {
+      const callbacks = []
+      const gzip = sinon.stub().callsFake((data, options, callback) => { callbacks.push(callback) })
+      initProfiler({ zlib: { gzip } })
+      wallProfiler.encode.resolves(Buffer.from('wall'))
+      spaceProfiler.encode.resolves(Buffer.from('space'))
+      const env = process.env
+      process.env = { ...env, DD_PROFILING_DEBUG_UPLOAD_COMPRESSION: 'gzip' }
+      try {
+        await profiler.start(makeStartOptions())
+      } finally {
+        process.env = env
+      }
+
+      const collection = profiler._collect('periodic')
+      await clock.tickAsync(0)
+
+      sinon.assert.calledOnce(wallProfiler.encode)
+      sinon.assert.calledOnce(spaceProfiler.encode)
+      sinon.assert.calledTwice(gzip)
+      sinon.assert.notCalled(exporter.export)
+      for (const callback of callbacks) callback(null, Buffer.from('compressed'))
+      await collection
+      sinon.assert.calledOnce(exporter.export)
+    })
+
+    for (const failure of ['throws', 'rejects']) {
+      it(`continues encoding later profiles when an earlier encoder ${failure}`, async () => {
+        const error = new Error('wall encoding failed')
+        wallProfiler.encode[failure](error)
+        await profiler.start(makeStartOptions())
+
+        await profiler._collect('periodic')
+
+        sinon.assert.calledOnce(wallProfiler.encode)
+        sinon.assert.calledOnce(spaceProfiler.encode)
+        sinon.assert.calledOnce(exporter.export)
+        sinon.assert.calledOnceWithExactly(consoleLogger.error, error)
+        assert.deepStrictEqual(exporter.export.firstCall.args[0].profiles, { space: spaceProfile })
+        sinon.assert.notCalled(wallProfiler.stop)
+        sinon.assert.notCalled(spaceProfiler.stop)
+      })
+    }
+
+    it('captures shutdown synchronously and waits for export across the initial yield', async () => {
+      let resume
+      yieldToEventLoop.onFirstCall().callsFake(() => new Promise(resolve => { resume = resolve }))
+      await profiler.start(makeStartOptions())
+      const stopped = waitForStopped()
+
+      profiler.stop()
+
+      sinon.assert.calledOnceWithMatch(wallProfiler.profile, false)
+      sinon.assert.calledOnceWithMatch(spaceProfiler.profile, false)
+      sinon.assert.callOrder(wallProfiler.profile, spaceProfiler.profile, wallProfiler.stop, spaceProfiler.stop)
+      sinon.assert.notCalled(wallProfiler.encode)
+      sinon.assert.notCalled(spaceProfiler.encode)
+      assert.strictEqual(profiler.enabled, false)
+      assert.strictEqual(profiler.isStopping(), true)
+      assert.throws(() => profiler.start(makeStartOptions()), {
+        message: 'Cannot start the profiler while a shutdown collection is still in flight',
+      })
+      resume()
+      await stopped
+      sinon.assert.calledOnce(exporter.export)
+      assert.strictEqual(profiler.isStopping(), false)
+    })
+
+    it('can stop while a periodic collection is paused before encoding', async () => {
+      let resumePeriodic
+      yieldToEventLoop.onFirstCall().callsFake(() => new Promise(resolve => { resumePeriodic = resolve }))
+      await profiler.start(makeStartOptions())
+      const collection = profiler._collect('periodic')
+      const stopped = waitForStopped()
+
+      profiler.stop()
+      await stopped
+
+      sinon.assert.calledTwice(wallProfiler.profile)
+      sinon.assert.calledTwice(spaceProfiler.profile)
+      assert.strictEqual(profiler.enabled, false)
+      resumePeriodic()
+      await collection
+      sinon.assert.calledTwice(exporter.export)
+      sinon.assert.calledOnce(wallProfiler.stop)
+      sinon.assert.calledOnce(spaceProfiler.stop)
+    })
+
     it('should flush when the interval is reached', async () => {
       await profiler.start(makeStartOptions())
 
@@ -293,6 +583,91 @@ describe('profiler', function () {
       await waitForExport()
 
       sinon.assert.calledOnce(exporter.export)
+    })
+
+    it('should refuse a start while a shutdown collection is in flight', async () => {
+      await profiler.start(makeStartOptions())
+
+      let resolveEncode
+      wallProfilePromise = new Promise((resolve) => { resolveEncode = resolve })
+      wallProfiler.encode.returns(wallProfilePromise)
+
+      profiler.stop()
+      wallProfiler.start.resetHistory()
+      spaceProfiler.start.resetHistory()
+      assert.strictEqual(profiler.isStopping(), true)
+
+      assert.throws(() => profiler.start(makeStartOptions()), {
+        message: 'Cannot start the profiler while a shutdown collection is still in flight',
+      })
+      await Promise.resolve()
+
+      sinon.assert.notCalled(wallProfiler.start)
+      sinon.assert.notCalled(spaceProfiler.start)
+
+      const stopped = waitForStopped()
+      resolveEncode(wallProfile)
+      await waitForExport()
+      await stopped
+
+      // The refusal is not a permanent failure: the profiler is startable again as soon as the
+      // shutdown export has settled.
+      assert.strictEqual(profiler.isStopping(), false)
+      assert.strictEqual(profiler.start(makeStartOptions()), true)
+      sinon.assert.calledOnce(wallProfiler.start)
+      sinon.assert.calledOnce(spaceProfiler.start)
+    })
+
+    it('should announce a settled shutdown once even when the collection fails', async () => {
+      await profiler.start(makeStartOptions())
+
+      let rejectEncode
+      wallProfilePromise = new Promise((resolve, reject) => { rejectEncode = reject })
+      wallProfiler.encode.returns(wallProfilePromise)
+
+      const stoppedListener = sinon.spy()
+      profiler.on('stopped', stoppedListener)
+      profiler.stop()
+      assert.strictEqual(profiler.isStopping(), true)
+
+      rejectEncode(new Error('encoding failed'))
+      await wallProfilePromise.catch(() => {})
+      for (let i = 0; i < 20; i++) await Promise.resolve()
+
+      sinon.assert.calledOnce(stoppedListener)
+      assert.strictEqual(profiler.isStopping(), false)
+    })
+
+    it('logs and does not crash when a listener throws on a settled shutdown', async () => {
+      await profiler.start(makeStartOptions())
+
+      const listenerError = new Error('boom')
+      profiler.on('stopped', () => { throw listenerError })
+
+      profiler.stop()
+      await waitForExport()
+      for (let i = 0; i < 20; i++) await Promise.resolve()
+
+      sinon.assert.calledOnce(consoleLogger.error)
+      assert.strictEqual(consoleLogger.error.firstCall.args[0], listenerError)
+      assert.strictEqual(profiler.isStopping(), false)
+    })
+
+    it('logs shutdown cleanup failures without leaking a rejection', async () => {
+      await profiler.start(makeStartOptions())
+
+      const collectionError = new Error('collection failed')
+      const stopError = new Error('stop failed')
+      wallProfiler.profile.throws(collectionError)
+      wallProfiler.stop.throws(stopError)
+
+      profiler.stop()
+      for (let i = 0; i < 5; i++) await Promise.resolve()
+
+      sinon.assert.calledTwice(consoleLogger.error)
+      assert.strictEqual(consoleLogger.error.firstCall.args[0], collectionError)
+      assert.strictEqual(consoleLogger.error.secondCall.args[0], stopError)
+      assert.strictEqual(profiler.enabled, false)
     })
 
     async function shouldExportProfiles (compression, magicBytes) {
@@ -353,6 +728,114 @@ describe('profiler', function () {
       await shouldExportProfiles('zstd-4', Buffer.from([0x28, 0xb5, 0x2f, 0xfd]))
     })
 
+    it('should refresh the compression method after a restart', async () => {
+      wallProfile = Buffer.from('uncompressed profile - wall')
+      wallProfilePromise = Promise.resolve(wallProfile)
+      wallProfiler.encode.returns(wallProfilePromise)
+      spaceProfile = Buffer.from('uncompressed profile - space')
+      spaceProfilePromise = Promise.resolve(spaceProfile)
+      spaceProfiler.encode.returns(spaceProfilePromise)
+
+      const nextExport = () => new Promise(resolve => {
+        exporter.export.callsFake(exportSpec => {
+          resolve(exportSpec)
+          return Promise.resolve()
+        })
+      })
+
+      const env = process.env
+      try {
+        process.env = { DD_PROFILING_DEBUG_UPLOAD_COMPRESSION: 'off' }
+        profiler.start(makeStartOptions())
+        let exported = nextExport()
+        let stopped
+        clock.tick(interval)
+        assert.strictEqual((await exported).profiles.wall.indexOf(wallProfile), 0)
+
+        process.env = { DD_PROFILING_DEBUG_UPLOAD_COMPRESSION: 'gzip' }
+        exported = nextExport()
+        stopped = waitForStopped()
+        profiler.stop()
+        await exported
+        await stopped
+
+        profiler.start(makeStartOptions())
+        assert.strictEqual(profiler.enabled, true)
+        exported = nextExport()
+        clock.tick(interval)
+        assert.strictEqual((await exported).profiles.wall.indexOf(Buffer.from([0x1f, 0x8b])), 0)
+
+        process.env = { DD_PROFILING_DEBUG_UPLOAD_COMPRESSION: 'off' }
+        exported = nextExport()
+        stopped = waitForStopped()
+        profiler.stop()
+        await exported
+        await stopped
+
+        profiler.start(makeStartOptions())
+        assert.strictEqual(profiler.enabled, true)
+        exported = nextExport()
+        clock.tick(interval)
+        assert.strictEqual((await exported).profiles.wall.indexOf(wallProfile), 0)
+      } finally {
+        process.env = env
+      }
+    })
+
+    it('should refresh compression options after a restart', async () => {
+      const gzip = sinon.stub().callsFake((buffer, options, callback) => callback(undefined, buffer))
+      profiler.stop()
+      initProfiler({ zlib: { gzip } })
+
+      wallProfile = Buffer.from('profile - wall')
+      wallProfilePromise = Promise.resolve(wallProfile)
+      wallProfiler.encode.returns(wallProfilePromise)
+      spaceProfile = Buffer.from('profile - space')
+      spaceProfilePromise = Promise.resolve(spaceProfile)
+      spaceProfiler.encode.returns(spaceProfilePromise)
+
+      const env = process.env
+      try {
+        process.env = { DD_PROFILING_DEBUG_UPLOAD_COMPRESSION: 'gzip-3' }
+        profiler.start(makeStartOptions())
+        clock.tick(interval)
+        await waitForExport()
+        assert.deepStrictEqual(gzip.lastCall.args[1], { level: 3 })
+
+        const stopped = waitForStopped()
+        profiler.stop()
+        await waitForExport()
+        await stopped
+
+        gzip.resetHistory()
+        process.env = { DD_PROFILING_DEBUG_UPLOAD_COMPRESSION: 'gzip' }
+        profiler.start(makeStartOptions())
+        clock.tick(interval)
+        await waitForExport()
+
+        sinon.assert.calledTwice(gzip)
+        assert.strictEqual(gzip.firstCall.args[1], undefined)
+        assert.strictEqual(gzip.secondCall.args[1], undefined)
+      } finally {
+        process.env = env
+      }
+    })
+
+    it('should use the libdatadog zstd fallback', async () => {
+      profiler.stop()
+      const compressed = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+      const zstdCompress = sinon.stub().returns(compressed)
+      initProfiler({
+        '@datadog/libdatadog': { zstd_compress: zstdCompress },
+        zlib: { zstdCompress: undefined },
+      })
+
+      await shouldExportProfiles('zstd-4', compressed)
+
+      sinon.assert.callCount(zstdCompress, 2)
+      sinon.assert.alwaysCalledWithExactly(zstdCompress, sinon.match.instanceOf(Buffer), 4)
+    })
+
     it('should log exporter errors', async () => {
       exporter.export.rejects(new Error('boom'))
 
@@ -398,6 +881,7 @@ describe('profiler', function () {
       const RealLogProfiler = proxyquire('../../src/profiling/profiler', {
         './config': configStub,
         '@datadog/pprof': { SourceMapper: SourceMapperStub, setLogger: sinon.stub() },
+        'node:timers/promises': { setImmediate: yieldToEventLoop },
       }).Profiler
       const realProfiler = new RealLogProfiler()
       const { debugChannel } = require('../../src/log/channels')
@@ -545,6 +1029,45 @@ describe('profiler', function () {
 
       assert.strictEqual(infos.hasMissingSourceMaps, false)
     })
+
+    it('uses the tags captured at each snapshot start', async () => {
+      const exportSpecs = []
+      exporter.export = sinon.stub().callsFake((exportSpec) => {
+        exportSpecs.push(exportSpec)
+        return Promise.resolve()
+      })
+      const startOptions = makeStartOptions({ tags: { 'runtime-id': 'initial-id' } })
+      await profiler.start(startOptions)
+
+      startOptions.tags['runtime-id'] = 'refreshed-id'
+
+      await clock.tickAsync(interval)
+
+      assert.strictEqual(exportSpecs.length, 1)
+      assert.strictEqual(exportSpecs[0].tags['runtime-id'], 'initial-id')
+
+      await clock.tickAsync(interval)
+
+      assert.strictEqual(exportSpecs.length, 2)
+      assert.strictEqual(exportSpecs[1].tags['runtime-id'], 'refreshed-id')
+    })
+
+    it('uses the current snapshot tags for near-OOM exports', async () => {
+      exporterPromise = new Promise(resolve => {
+        exporter.export = (exportSpec) => {
+          resolve(exportSpec)
+          return Promise.resolve()
+        }
+      })
+      const startOptions = makeStartOptions({ tags: { 'runtime-id': 'initial-id' } })
+      await profiler.start(startOptions)
+
+      startOptions.tags['runtime-id'] = 'refreshed-id'
+      wallProfiler.start.firstCall.args[0].nearOOMCallback('wall', wallProfile, {})
+
+      const { tags } = await exporterPromise
+      assert.strictEqual(tags['runtime-id'], 'initial-id')
+    })
   })
 
   describe('serverless', function () {
@@ -558,6 +1081,7 @@ describe('profiler', function () {
           SourceMapper: SourceMapperStub,
           setLogger: sinon.stub(),
         },
+        'node:timers/promises': { setImmediate: yieldToEventLoop },
       }).ServerlessProfiler
 
       interval = 1 * 1000

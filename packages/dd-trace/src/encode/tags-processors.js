@@ -2,7 +2,7 @@
 
 // From agent truncators: https://github.com/DataDog/datadog-agent/blob/main/pkg/trace/agent/truncator.go
 
-// Values from: https://github.com/DataDog/datadog-agent/blob/main/pkg/trace/traceutil/truncate.go#L22-L27
+// Values from: https://github.com/DataDog/datadog-agent/blob/main/pkg/trace/traceutil/normalize/truncate.go
 // MAX_RESOURCE_NAME_LENGTH the maximum length a span resource can have
 const MAX_RESOURCE_NAME_LENGTH = 5000
 // MAX_META_KEY_LENGTH the maximum length of metadata key
@@ -15,7 +15,7 @@ const MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION = 5000
 const MAX_METRIC_KEY_LENGTH = MAX_META_KEY_LENGTH
 
 // From agent normalizer:
-// https://github.com/DataDog/datadog-agent/blob/main/pkg/trace/traceutil/normalize.go
+// https://github.com/DataDog/datadog-agent/blob/main/pkg/trace/traceutil/normalize/normalize.go
 // DEFAULT_SPAN_NAME is the default name we assign a span if it's missing and we have no reasonable fallback
 const DEFAULT_SPAN_NAME = 'unnamed_operation'
 // DEFAULT_SERVICE_NAME is the default name we assign a service if it's missing and we have no reasonable fallback
@@ -28,7 +28,7 @@ const MAX_SERVICE_LENGTH = 100
 const MAX_TYPE_LENGTH = 100
 
 function truncateSpan (span) {
-  if (span.resource && span.resource.length > MAX_RESOURCE_NAME_LENGTH) {
+  if (typeof span.resource === 'string' && span.resource.length > MAX_RESOURCE_NAME_LENGTH) {
     span.resource = `${span.resource.slice(0, MAX_RESOURCE_NAME_LENGTH)}...`
   }
   return span
@@ -38,8 +38,9 @@ function truncateSpanTestOpt (span) {
   truncateSpan(span)
   if (span.meta) {
     for (const key of Object.keys(span.meta)) {
-      if (span.meta[key].length > MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION) {
-        span.meta[key] = `${span.meta[key].slice(0, MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION)}...`
+      const value = span.meta[key]
+      if (typeof value === 'string' && value.length > MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION) {
+        span.meta[key] = `${value.slice(0, MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION)}...`
       }
     }
   }
@@ -53,7 +54,6 @@ function truncateSpanTestOpt (span) {
  * the formatter no longer reshapes events, it hands the raw array through.
  *
  * @param {{ startTime: number }} event
- * @returns {number}
  */
 function eventTimeNano (event) {
   return Math.round(event.startTime * 1e6)

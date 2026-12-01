@@ -2,6 +2,7 @@
 
 const fs = require('fs')
 const assert = require('node:assert/strict')
+const { once } = require('node:events')
 const path = require('path')
 
 const { satisfies } = require('semver')
@@ -30,7 +31,7 @@ describe('Plugin', () => {
     const protocol = pluginToBeLoaded.split(':')[1] || pluginToBeLoaded
 
     describe(pluginToBeLoaded, () => {
-      function server (app, listener) {
+      function server (app, listener, hostname = 'localhost') {
         let server
         if (pluginToBeLoaded === 'https') {
           process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
@@ -43,7 +44,7 @@ describe('Plugin', () => {
         } else {
           server = require('node:http').createServer(app)
         }
-        server.listen(0, 'localhost', () => {
+        server.listen(0, hostname, () => {
           listener((/** @type {import('net').AddressInfo} */ (server.address())).port)
         })
         return server
@@ -72,43 +73,139 @@ describe('Plugin', () => {
           delete process.env.DD_TRACE_OTEL_SEMANTICS_ENABLED
         })
 
-        it('emits OpenTelemetry client attributes and omits the Datadog ones', done => {
+        it('applies query obfuscation after configuration reloads and repeated requests', async () => {
+          appListener = server((req, res) => res.end(), () => {})
+          await once(appListener, 'listening')
+          const base = `${protocol}://localhost:${appListener.address().port}/user`
+
+          for (const [queryStringObfuscation, query] of [
+            [undefined, 'active=true&<redacted>'],
+            [false, 'active=true&password=secret'],
+            ['', 'active=true&password=secret'],
+            [true, undefined],
+            ['.*', undefined],
+            ['[', undefined],
+            ['password=[^&]*', 'active=true&<redacted>'],
+            ['active=[^&]*', '<redacted>&password=secret'],
+          ]) {
+            const config = { server: false }
+            if (queryStringObfuscation !== undefined) config.queryStringObfuscation = queryStringObfuscation
+            agent.reload('http', config)
+            for (let attempt = 0; attempt < 2; attempt++) {
+              const traceReceived = agent.assertFirstTraceSpan(span => {
+                assert.strictEqual(span.meta['url.full'], query === undefined ? base : `${base}?${query}`)
+              })
+              const request = http.get(`${base}?active=true&password=secret`, response => {
+                assert.strictEqual(response.statusCode, 200)
+                response.resume()
+              })
+              await Promise.all([traceReceived, once(request, 'close')])
+            }
+          }
+        })
+
+        it('emits OpenTelemetry client attributes and omits the Datadog ones', async () => {
           const app = express()
-          app.get('/user', (req, res) => {
+          app.all('/user', (req, res) => {
             res.status(200).send()
           })
 
-          appListener = server(app, port => {
-            agent.assertFirstTraceSpan(span => {
-              // OpenTelemetry attribute names are present...
-              assertObjectContains(span, {
-                type: 'http',
-                resource: 'GET',
-                meta: {
-                  'span.kind': 'client',
-                  'http.request.method': 'GET',
-                  'url.full': `${protocol}://localhost:${port}/user`,
-                  'server.address': 'localhost',
-                },
-                metrics: {
-                  'http.response.status_code': 200,
-                  'server.port': port,
-                },
-              })
-              // ...and the Datadog ones are absent.
-              assert.ok(!Object.hasOwn(span.meta, 'http.method'))
-              assert.ok(!Object.hasOwn(span.meta, 'http.url'))
-              assert.ok(!Object.hasOwn(span.meta, 'http.status_code'))
-              assert.ok(!Object.hasOwn(span.meta, 'out.host'))
-              assert.ok(!Object.hasOwn(span.meta, 'error.type'))
-            }).then(done).catch(done)
-
-            const req = http.request(`${protocol}://localhost:${port}/user`, res => {
-              res.on('data', () => {})
+          appListener = server(app, () => {})
+          await once(appListener, 'listening')
+          const { port } = appListener.address()
+          const traceReceived = agent.assertFirstTraceSpan(span => {
+            // OpenTelemetry attribute names are present...
+            assertObjectContains(span, {
+              resource: 'HTTP',
+              meta: {
+                'span.kind': 'client',
+                'http.request.method': '_OTHER',
+                'http.request.method_original': 'PROPFIND',
+                'url.full': `${protocol}://localhost:${port}/user`,
+                'server.address': 'localhost',
+              },
+              metrics: {
+                'http.response.status_code': 200,
+                'server.port': port,
+              },
             })
-            req.end()
+            // ...and the Datadog ones are absent.
+            assert.ok(!Object.hasOwn(span.meta, 'http.method'))
+            assert.ok(!Object.hasOwn(span.meta, 'http.url'))
+            assert.ok(!Object.hasOwn(span.meta, 'http.status_code'))
+            assert.ok(!Object.hasOwn(span.meta, 'out.host'))
+            assert.ok(!Object.hasOwn(span.meta, 'error.type'))
+            assert.ok(!Object.hasOwn(span.meta, 'operation.name'))
+            assert.ok(!Object.hasOwn(span.meta, 'span.type'))
           })
+          const request = http.request(`${protocol}://localhost:${port}/user`, { method: 'PROPFIND' }, response => response.resume())
+          request.end()
+          await Promise.all([traceReceived, once(request, 'close')])
         })
+
+        for (const scenario of [
+          { name: 'brackets an IPv6 literal in url.full', hostname: '::1' },
+          { name: 'brackets an IPv6 literal with an implicit default port', hostname: '::1', defaultPort: true },
+          {
+            name: 'brackets an IPv6 literal with an explicit default port',
+            hostname: '::1',
+            defaultPort: true,
+            explicitPort: true,
+          },
+          { name: 'redacts credentials in url.full', auth: 'username:password' },
+          { name: 'uses both OTel placeholders for a colonless auth option', auth: 'username', options: true },
+        ]) {
+          it(scenario.name, async () => {
+            const hostname = scenario.hostname ?? 'localhost'
+            const app = express()
+            app.get('/user', (req, res) => res.status(200).send())
+            appListener = server(app, () => {}, hostname)
+            await once(appListener, 'listening')
+
+            const port = appListener.address().port
+            const defaultPort = protocol === 'https' ? 443 : 80
+            const localAgent = scenario.defaultPort ? new http.Agent() : undefined
+            if (localAgent) localAgent.defaultPort = port
+
+            const urlHost = hostname === '::1' ? '[::1]' : hostname
+            const urlPort = scenario.defaultPort ? '' : `:${port}`
+            const redactedAuth = scenario.auth ? 'REDACTED:REDACTED@' : ''
+            const traceReceived = agent.assertFirstTraceSpan(span => {
+              assert.strictEqual(span.meta['url.full'], `${protocol}://${redactedAuth}${urlHost}${urlPort}/user`)
+              assert.strictEqual(span.meta['server.address'], hostname)
+              assert.strictEqual(span.metrics['server.port'], scenario.defaultPort ? defaultPort : port)
+            })
+
+            const auth = scenario.auth ? `${scenario.auth}@` : ''
+            const targetPort = scenario.explicitPort ? `:${defaultPort}` : urlPort
+            const target = scenario.options
+              ? { protocol: `${protocol}:`, hostname, port, path: '/user', auth: scenario.auth }
+              : `${protocol}://${auth}${urlHost}${targetPort}/user`
+            const request = http.request(target, { agent: localAgent }, res => res.resume())
+            const requestClosed = once(request, 'close')
+            request.end()
+            try {
+              await Promise.all([traceReceived, requestClosed])
+            } finally {
+              localAgent?.destroy()
+            }
+          })
+        }
+
+        for (const method of ['GET', 'PROPFIND']) {
+          it(`exports the ${method} client resource and URL`, async () => {
+            appListener = server((req, res) => res.end(), () => {})
+            await once(appListener, 'listening')
+            const { port } = appListener.address()
+            const traceReceived = agent.assertFirstTraceSpan(span => {
+              assert.strictEqual(span.resource, method === 'GET' ? 'GET' : 'HTTP')
+              assert.strictEqual(span.meta['url.full'], `${protocol}://localhost:${port}/user`)
+            })
+            const request = http.request(`${protocol}://localhost:${port}/user`, { method }, response => response.resume())
+            request.end()
+            await Promise.all([traceReceived, once(request, 'close')])
+          })
+        }
 
         it('sets error.type to the status code on a 4xx client response', done => {
           const app = express()
@@ -121,10 +218,33 @@ describe('Plugin', () => {
               assertObjectContains(span, {
                 meta: { 'error.type': '400' },
                 metrics: { 'http.response.status_code': 400 },
+                error: 1,
               })
             }).then(done).catch(done)
 
             const req = http.request(`${protocol}://localhost:${port}/bad`, res => {
+              res.on('data', () => {})
+            })
+            req.end()
+          })
+        })
+
+        it('marks a 5xx client response as an error, unlike the Datadog default', done => {
+          const app = express()
+          app.get('/broken', (req, res) => {
+            res.status(503).send()
+          })
+
+          appListener = server(app, port => {
+            agent.assertFirstTraceSpan(span => {
+              assertObjectContains(span, {
+                meta: { 'error.type': '503' },
+                metrics: { 'http.response.status_code': 503 },
+                error: 1,
+              })
+            }).then(done).catch(done)
+
+            const req = http.request(`${protocol}://localhost:${port}/broken`, res => {
               res.on('data', () => {})
             })
             req.end()
@@ -151,6 +271,65 @@ describe('Plugin', () => {
           })
         })
       })
+
+      for (const { description, statuses, validateStatus, errorStatuses } of [
+        { description: 'default', errorStatuses: [400, 499, 500, 599, 600] },
+        { description: 'explicit default-shaped', statuses: '400-499', errorStatuses: [400, 499] },
+        { description: 'custom', statuses: '200', errorStatuses: [200] },
+        {
+          description: 'custom validation',
+          statuses: '400-599',
+          validateStatus: () => true,
+          errorStatuses: /** @type {number[]} */ ([]),
+        },
+      ]) {
+        describe(`with OTel semantics and ${description} client statuses`, () => {
+          let responseStatus
+
+          beforeEach(async () => {
+            process.env.DD_TRACE_OTEL_SEMANTICS_ENABLED = 'true'
+            if (statuses === undefined) {
+              delete process.env.DD_TRACE_HTTP_CLIENT_ERROR_STATUSES
+            } else {
+              process.env.DD_TRACE_HTTP_CLIENT_ERROR_STATUSES = statuses
+            }
+            await agent.load('http', { server: false, client: validateStatus ? { validateStatus } : {} })
+            http = require(pluginToBeLoaded)
+            appListener = server((req, res) => {
+              res.writeHead(responseStatus)
+              res.end()
+            }, () => {})
+            await once(appListener, 'listening')
+          })
+
+          afterEach(() => {
+            delete process.env.DD_TRACE_HTTP_CLIENT_ERROR_STATUSES
+            delete process.env.DD_TRACE_OTEL_SEMANTICS_ENABLED
+          })
+
+          for (const status of [200, 399, 400, 499, 500, 599, 600]) {
+            it(`classifies status ${status} using the configured range origin`, async () => {
+              responseStatus = status
+              const port = appListener.address().port
+              const expectedError = errorStatuses.includes(status) ? 1 : 0
+              await Promise.all([
+                agent.assertFirstTraceSpan(span => {
+                  assert.strictEqual(span.error, expectedError)
+                  assert.strictEqual(span.meta['error.type'], expectedError ? String(status) : undefined)
+                  assert.strictEqual(span.metrics['http.response.status_code'], status)
+                }),
+                (async () => {
+                  const request = http.get(`${protocol}://localhost:${port}/user`)
+                  const [response] = await once(request, 'response')
+                  response.resume()
+                  await once(response, 'end')
+                  assert.strictEqual(response.statusCode, status)
+                })(),
+              ])
+            })
+          }
+        })
+      }
 
       describe('without configuration', () => {
         beforeEach(async () => {
@@ -387,8 +566,12 @@ describe('Plugin', () => {
         })
 
         // Merging no longer happens since Node 20
-        if (NODE_MAJOR < 20) {
-          it('should support a string URL and an options object, which merges and takes precedence', done => {
+        {
+          const mergedUrlOptionsTest = NODE_MAJOR < 20 ? it : it.skip
+          const mergedUrlOptionsTitle = 'should support a string URL and an options object, ' +
+            'which merges and takes precedence'
+
+          mergedUrlOptionsTest(mergedUrlOptionsTitle, done => {
             const app = express()
 
             app.get('/user', (req, res) => {
@@ -778,121 +961,205 @@ describe('Plugin', () => {
           })
         })
 
-        it('should record timeouts as errors', done => {
-          const app = express()
+        describe('socket idle timeouts', () => {
+          const idleTimeout = 50
+          let finishedResponses
 
-          app.get('/user', (req, res) => {})
-
-          agent
-            .assertSomeTraces(traces => {
-              assert.strictEqual(traces[0][0].error, 1)
-              assert.ok(!('http.status_code' in traces[0][0].meta))
+          beforeEach(() => {
+            finishedResponses = []
+            agent.reload('http', {
+              server: false,
+              client: {
+                hooks: {
+                  request (span, req, res) {
+                    finishedResponses.push(res?.readableEnded)
+                  },
+                },
+              },
             })
-            .then(done)
-            .catch(done)
-
-          appListener = server(app, port => {
-            const req = http.request(`${protocol}://localhost:${port}/user`, res => {
-              res.on('data', () => { })
-            })
-
-            req.on('error', () => {})
-
-            req.setTimeout(1)
-            req.end()
           })
-        })
 
-        if (satisfies(process.version, '>=20')) {
-          it('should not record default HTTP agent timeout as error with Node 20', done => {
-            const app = express()
+          afterEach(() => {
+            appListener?.closeAllConnections()
+          })
 
-            app.get('/user', async (req, res) => {
-              await new Promise(resolve => {
-                setTimeout(resolve, 6 * 1000) // over 5s default
+          async function listen (handler) {
+            appListener = server(handler, () => {})
+            await once(appListener, 'listening')
+            return `${protocol}://localhost:${appListener.address().port}/user`
+          }
+
+          for (const source of ['default agent', 'custom agent', 'request option', 'setTimeout']) {
+            const test = source === 'default agent' && !satisfies(process.version, '>=19') ? it.skip : it
+
+            test(`keeps the span open after a timeout from the ${source}`, async () => {
+              const partialBody = source === 'setTimeout'
+              const url = await listen((req, res) => {
+                if (partialBody) {
+                  res.write('first chunk')
+                }
               })
-              res.status(200).send()
-            })
-
-            agent
-              .assertSomeTraces(traces => {
-                assert.strictEqual(traces[0][0].error, 0)
-              }, { timeoutMs: 9000 }) // the app delays its response 6s, so the span finishes well after 1s
-              .then(done)
-              .catch(done)
-
-            appListener = server(app, port => {
-              const req = http.request(`${protocol}://localhost:${port}/user`, res => {
-                res.on('data', () => { })
+              const requestReceived = once(appListener, 'request')
+              const timeoutAgent = source === 'custom agent' ? new http.Agent({ timeout: idleTimeout }) : undefined
+              const options = { agent: timeoutAgent, timeout: source === 'request option' ? idleTimeout : undefined }
+              const makeRequest = source === 'default agent' ? http.get : http.request
+              const req = makeRequest(url, options, res => {
+                res.resume()
+                if (partialBody) {
+                  req.setTimeout(idleTimeout)
+                }
               })
+              const requestTimeout = once(req, 'timeout')
+              if (makeRequest === http.request) {
+                req.end()
+              }
 
-              req.on('error', () => {})
+              try {
+                const [[, res]] = await Promise.all([requestReceived, requestTimeout])
+                const finishesAtTimeout = finishedResponses.length
+                let recordedSpan
+                const traceReceived = agent.assertFirstTraceSpan(span => { recordedSpan = span })
+                const requestClosed = once(req, 'close')
+                res.end('last chunk')
+                await Promise.all([requestClosed, traceReceived])
 
+                assert.strictEqual(finishesAtTimeout, 0)
+                assert.deepStrictEqual(finishedResponses, [true])
+                assert.strictEqual(recordedSpan.error, 0)
+                assert.strictEqual(recordedSpan.meta['http.status_code'], '200')
+              } finally {
+                timeoutAgent?.destroy()
+              }
+            }).timeout(10000)
+          }
+
+          for (const method of ['destroy', 'abort']) {
+            it(`records the request error when a timeout handler calls ${method}() before headers`, async () => {
+              const url = await listen(() => {})
+              const req = http.request(url)
+              const timeout = once(req, 'timeout')
+              req.setTimeout(idleTimeout)
               req.end()
-            })
-          }).timeout(10000)
+              await timeout
 
-          it('should record error if custom Agent timeout is used with Node 20', done => {
-            const app = express()
+              const finishesAtTimeout = finishedResponses.length
+              const error = method === 'destroy' ? new Error('Request cancelled after socket timeout') : undefined
+              let recordedSpan
+              const traceReceived = agent.assertFirstTraceSpan(span => { recordedSpan = span })
+              const requestError = once(req, 'error')
+              const requestClosed = new Promise(resolve => req.once('close', resolve))
+              if (error) {
+                req.destroy(error)
+              } else {
+                req.abort()
+              }
+              const [[emittedError]] = await Promise.all([requestError, requestClosed, traceReceived])
 
-            app.get('/user', async (req, res) => {
-              await new Promise(resolve => {
-                setTimeout(resolve, 6 * 1000)
+              if (error) {
+                assert.strictEqual(emittedError, error)
+              } else {
+                assert.strictEqual(emittedError.code, 'ECONNRESET')
+              }
+              assert.strictEqual(finishesAtTimeout, 0)
+              assert.deepStrictEqual(finishedResponses, [undefined])
+              assertObjectContains(recordedSpan, {
+                error: 1,
+                meta: { [ERROR_MESSAGE]: emittedError.message, [ERROR_TYPE]: emittedError.name },
               })
-              res.status(200).send()
+              assert.ok(!('http.status_code' in recordedSpan.meta))
             })
+          }
 
-            agent
-              .assertSomeTraces(traces => {
-                assert.strictEqual(traces[0][0].error, 1)
-              }, { timeoutMs: 9000 }) // the app delays its response 6s, so the span finishes well after 1s
-              .then(done)
-              .catch(done)
+          it('finishes a queued request on abort without waiting for a socket', async () => {
+            const url = await listen(() => {})
+            const socketPool = new http.Agent({ maxSockets: 1 })
+            const requestReceived = once(appListener, 'request')
+            http.get(url, { agent: socketPool }, res => res.resume())
 
-            const options = {
-              agent: new http.Agent({ keepAlive: true, timeout: 5000 }), // custom agent with same default timeout
+            try {
+              const [, activeResponse] = await requestReceived
+              const req = http.get(url, { agent: socketPool })
+              let finishesAtAbort
+              req.once('abort', () => {
+                finishesAtAbort = finishedResponses.length
+                activeResponse.end()
+              })
+              const requestClosed = once(req, 'close')
+              req.abort()
+              await requestClosed
+
+              assert.strictEqual(finishesAtAbort, 1)
+            } finally {
+              socketPool.destroy()
             }
+          })
 
-            appListener = server(app, port => {
-              const req = http.request(`${protocol}://localhost:${port}/user`, options, res => {
-                res.on('data', () => { })
+          for (const method of ['destroy', 'abort']) {
+            it(`records the response error when a timeout handler calls ${method}() after headers`, async () => {
+              const url = await listen((req, res) => {
+                res.write('first chunk')
               })
-
-              req.on('error', () => {})
-
-              req.end()
-            })
-          }).timeout(10000)
-
-          it('should record error if req.setTimeout is used with Node 20', done => {
-            const app = express()
-
-            app.get('/user', async (req, res) => {
-              await new Promise(resolve => {
-                setTimeout(resolve, 6 * 1000)
+              const req = http.get(url, res => {
+                res.resume()
+                req.setTimeout(idleTimeout)
               })
-              res.status(200).send()
-            })
+              const [[res]] = await Promise.all([once(req, 'response'), once(req, 'timeout')])
+              assert.deepStrictEqual(finishedResponses, [])
 
-            agent
-              .assertSomeTraces(traces => {
-                assert.strictEqual(traces[0][0].error, 1)
-              }, { timeoutMs: 9000 }) // the app delays its response 6s, so the span finishes well after 1s
-              .then(done)
-              .catch(done)
+              let recordedSpan
+              const traceReceived = agent.assertFirstTraceSpan(span => { recordedSpan = span })
+              const responseError = once(res, 'error')
+              const requestClosed = once(req, 'close')
+              req[method]()
+              const [[error]] = await Promise.all([responseError, requestClosed, traceReceived])
 
-            appListener = server(app, port => {
-              const req = http.request(`${protocol}://localhost:${port}/user`, res => {
-                res.on('data', () => { })
+              assert.strictEqual(error.code, 'ECONNRESET')
+              assert.deepStrictEqual(finishedResponses, [false])
+              assertObjectContains(recordedSpan, {
+                error: 1,
+                meta: {
+                  [ERROR_MESSAGE]: error.message,
+                  [ERROR_TYPE]: error.name,
+                  'http.status_code': '200',
+                },
               })
-
-              req.on('error', () => {})
-              req.setTimeout(5000) // match default timeout
-
-              req.end()
             })
-          }).timeout(10000)
-        }
+          }
+
+          for (const complete of [false, true]) {
+            const outcome = complete ? 'a success' : 'an error'
+            it(`records ${outcome} when a ${complete ? 'complete' : 'partial'} response is destroyed`, async () => {
+              const url = await listen((req, res) => {
+                if (complete) {
+                  res.end()
+                } else {
+                  res.write('first chunk')
+                }
+              })
+              const req = http.get(url)
+              const [res] = await once(req, 'response')
+              if (!complete) {
+                const timeout = once(req, 'timeout')
+                req.setTimeout(idleTimeout)
+                await timeout
+              }
+              assert.strictEqual(res.complete, complete)
+              assert.deepStrictEqual(finishedResponses, [])
+
+              const traceReceived = agent.assertFirstTraceSpan(span => {
+                assertObjectContains(span, { error: complete ? 0 : 1, meta: { 'http.status_code': '200' } })
+                assert.ok(!(ERROR_MESSAGE in span.meta))
+                assert.ok(!(ERROR_TYPE in span.meta))
+              })
+              const requestClosed = once(req, 'close')
+              res.destroy()
+              await Promise.all([requestClosed, traceReceived])
+
+              assert.strictEqual(res.errored, null)
+              assert.deepStrictEqual(finishedResponses, [false])
+            })
+          }
+        })
 
         it('should only record a request once', done => {
           // Make sure both plugins are loaded, which could cause double-counting.
@@ -1023,8 +1290,10 @@ describe('Plugin', () => {
           })
         })
 
-        if (protocol === 'http') {
-          it('should skip requests marked as noop', done => {
+        {
+          const noopRequestTest = protocol === 'http' ? it : it.skip
+
+          noopRequestTest('should skip requests marked as noop', done => {
             const app = express()
 
             app.get('/user', (req, res) => {
@@ -1189,6 +1458,70 @@ describe('Plugin', () => {
           appListener = server(app, port => {
             const req = http.request(`${protocol}://localhost:${port}/user`, res => {
               res.on('data', () => { })
+            })
+
+            req.end()
+          })
+        })
+      })
+
+      describe('with configured HTTP client error statuses', () => {
+        beforeEach(() => {
+          process.env.DD_TRACE_HTTP_CLIENT_ERROR_STATUSES = '200-201,202'
+
+          return agent.load('http', { server: false })
+            .then(() => {
+              http = require(pluginToBeLoaded)
+              express = require('express')
+            })
+        })
+
+        afterEach(() => {
+          delete process.env.DD_TRACE_HTTP_CLIENT_ERROR_STATUSES
+        })
+
+        it('should mark a configured status code as an error', done => {
+          const app = express()
+
+          app.get('/user', (req, res) => {
+            res.status(200).send()
+          })
+
+          agent
+            .assertSomeTraces(traces => {
+              assert.strictEqual(traces[0][0].meta['http.status_code'], '200')
+              assert.strictEqual(traces[0][0].error, 1)
+            })
+            .then(done)
+            .catch(done)
+
+          appListener = server(app, port => {
+            const req = http.request(`${protocol}://localhost:${port}/user`, res => {
+              res.on('data', () => {})
+            })
+
+            req.end()
+          })
+        })
+
+        it('should not mark a status code outside of the configured statuses as an error', done => {
+          const app = express()
+
+          app.get('/user', (req, res) => {
+            res.status(500).send()
+          })
+
+          agent
+            .assertSomeTraces(traces => {
+              assert.strictEqual(traces[0][0].meta['http.status_code'], '500')
+              assert.strictEqual(traces[0][0].error, 0)
+            })
+            .then(done)
+            .catch(done)
+
+          appListener = server(app, port => {
+            const req = http.request(`${protocol}://localhost:${port}/user`, res => {
+              res.on('data', () => {})
             })
 
             req.end()

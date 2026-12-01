@@ -1,5 +1,7 @@
 'use strict'
 
+const assert = require('node:assert/strict')
+
 const { describe, it, beforeEach } = require('mocha')
 const sinon = require('sinon')
 const proxyquire = require('proxyquire')
@@ -9,10 +11,15 @@ const id = require('../../../../src/id')
 
 let CoverageWriter
 let coverageWriter
+let loadCoverageWriter
 let request
 let encoder
 let url
 let log
+let incrementCountMetric
+let distributionMetric
+let agent
+let getAgent
 
 describe('CI Visibility Coverage Writer', () => {
   beforeEach(() => {
@@ -36,16 +43,26 @@ describe('CI Visibility Coverage Writer', () => {
     log = {
       error: sinon.spy(),
     }
+    incrementCountMetric = sinon.stub()
+    distributionMetric = sinon.stub()
+    agent = {}
+    getAgent = sinon.stub().returns(agent)
 
     const CoverageCIVisibilityEncoder = function () {
       return encoder
     }
 
-    CoverageWriter = proxyquire('../../../../src/ci-visibility/exporters/agentless/coverage-writer.js', {
-      '../../../exporters/common/request': request,
-      '../../../encode/coverage-ci-visibility': { CoverageCIVisibilityEncoder },
-      '../../../log': log,
-    })
+    loadCoverageWriter = (telemetryOverrides = {}) => proxyquire(
+      '../../../../src/ci-visibility/exporters/agentless/coverage-writer.js',
+      {
+        '../agents': { getAgent },
+        '../request': request,
+        '../../../encode/coverage-ci-visibility': { CoverageCIVisibilityEncoder },
+        '../../../ci-visibility/telemetry': { incrementCountMetric, distributionMetric, ...telemetryOverrides },
+        '../../../log': log,
+      }
+    )
+    CoverageWriter = loadCoverageWriter()
     coverageWriter = new CoverageWriter({ url })
   })
 
@@ -91,13 +108,14 @@ describe('CI Visibility Coverage Writer', () => {
           url,
           path: '/api/v2/citestcov',
           method: 'POST',
+          agent,
         })
         done()
       })
     })
 
     it('should log request errors', done => {
-      const error = new Error('boom')
+      const error = Object.assign(new Error('boom'), { code: 'ETIMEDOUT' })
 
       request.yields(error)
 
@@ -112,8 +130,62 @@ describe('CI Visibility Coverage Writer', () => {
 
       coverageWriter.flush(() => {
         sinon.assert.calledWith(log.error, 'Error sending CI coverage payload', error)
+        sinon.assert.calledWithExactly(
+          incrementCountMetric,
+          'endpoint_payload.requests_errors',
+          { endpoint: 'code_coverage', statusCode: undefined, errorType: 'ETIMEDOUT' }
+        )
+        sinon.assert.calledWithExactly(
+          incrementCountMetric,
+          'endpoint_payload.dropped',
+          { endpoint: 'code_coverage', statusCode: undefined, errorType: 'ETIMEDOUT' }
+        )
         done()
       })
+    })
+
+    it('should not skew request duration telemetry when fake timers shift Date.now mid-request', () => {
+      const originalHrtimeBigint = process.hrtime.bigint
+      let nativeTimeNs = 10_000_000n
+      let clock
+
+      try {
+        process.hrtime.bigint = () => nativeTimeNs
+        const { monotonicNow } = proxyquire('../../../../src/ci-visibility/telemetry', {
+          '../telemetry/metrics': {
+            manager: { namespace: sinon.stub().returns({ count: sinon.stub(), distribution: sinon.stub() }) },
+          },
+        })
+        process.hrtime.bigint = originalHrtimeBigint
+
+        const IsolatedCoverageWriter = loadCoverageWriter({ monotonicNow })
+        const isolatedCoverageWriter = new IsolatedCoverageWriter({ url })
+
+        clock = sinon.useFakeTimers({
+          now: 0,
+          toFake: ['Date', 'performance', 'hrtime'],
+        })
+
+        request.callsFake((_data, _options, callback) => {
+          clock.tick(60_000)
+          clock.restore()
+          nativeTimeNs += 37_500_000n
+          callback(null, 'OK', 200)
+        })
+        encoder.count.returns(1)
+
+        isolatedCoverageWriter.flush()
+
+        const durationCall = distributionMetric.getCalls()
+          .find(call => call.args[0] === 'endpoint_payload.requests_ms')
+
+        assert.ok(durationCall)
+        assert.deepStrictEqual(durationCall.args[1], { endpoint: 'code_coverage' })
+        assert.strictEqual(durationCall.args[2], 37.5)
+      } finally {
+        clock?.restore()
+        process.hrtime.bigint = originalHrtimeBigint
+      }
     })
   })
 })

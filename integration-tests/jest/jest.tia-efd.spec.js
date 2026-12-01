@@ -49,6 +49,8 @@ const {
   DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS,
   DD_CI_LIBRARY_CONFIGURATION_ERROR_TEST_MANAGEMENT_TESTS,
   TEST_IMPACT_ANALYSIS_ALL_TESTS_SKIPPED_MESSAGE,
+  TEST_SESSION_EMPTY_REASON,
+  TEST_SKIP_REASON,
   getLineCoverageBitmap,
 } = require('../../packages/dd-trace/src/plugins/util/test')
 const { ERROR_MESSAGE } = require('../../packages/dd-trace/src/constants')
@@ -56,8 +58,9 @@ const {
   TELEMETRY_EVENT_CREATED,
   TELEMETRY_EVENT_FINISHED,
 } = require('../../packages/dd-trace/src/ci-visibility/telemetry')
-const { DD_MAJOR, NODE_MAJOR } = require('../../version')
+const { NODE_MAJOR } = require('../../version')
 const { getBabelDependencies } = require('./babel-dependencies')
+const { oldest: oldestJestVersion } = require('./versions')
 
 const testFile = 'ci-visibility/run-jest.js'
 const expectedCoverageFiles = [
@@ -68,7 +71,6 @@ const expectedCoverageFiles = [
 const runTestsCommand = 'node ./ci-visibility/run-jest.js'
 
 const requestedJestVersion = process.env.JEST_VERSION || 'latest'
-const oldestJestVersion = DD_MAJOR >= 6 ? '28.0.0' : '24.8.0'
 const JEST_VERSION = requestedJestVersion === 'oldest' ? oldestJestVersion : requestedJestVersion
 const jestMajor = JEST_VERSION === 'latest' ? Infinity : Number(JEST_VERSION.split('.')[0])
 const onlyLatestIt = JEST_VERSION === 'latest' ? it : it.skip
@@ -102,7 +104,6 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
 
   useSandbox([
     `jest@${JEST_VERSION}`,
-    `jest-jasmine2@${JEST_VERSION}`,
     `babel-jest@${JEST_VERSION}`,
     // jest-environment-jsdom is included in older versions of jest
     shouldInstallJestEnvironmentJsdom ? `jest-environment-jsdom@${JEST_VERSION}` : '',
@@ -111,7 +112,6 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
     ...getBabelDependencies(JEST_VERSION),
     '@happy-dom/jest-environment',
     'office-addin-mock',
-    'winston',
     'jest-image-snapshot',
   ].filter(Boolean), true)
 
@@ -439,8 +439,12 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
       const eventsPromise = receiver
         .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), (payloads) => {
           const events = payloads.flatMap(({ payload }) => payload.events)
-          const testSession = events.find(event => event.type === 'test_session_end').content
+          const testSessionEvent = events.find(event => event.type === 'test_session_end')
+          assert.ok(testSessionEvent, testOutput)
+          const testSession = testSessionEvent.content
           assert.strictEqual(testSession.meta[TEST_STATUS], 'skip')
+          assert.strictEqual(testSession.meta[TEST_SKIP_REASON], 'All tests were skipped')
+          assert.strictEqual(testSession.meta[TEST_SESSION_EMPTY_REASON], 'all_tests_skipped')
         })
       childProcess = exec(
         runTestsCommand,
@@ -1120,6 +1124,39 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         eventsPromise,
         once(childProcess, 'exit'),
       ])
+      assert.strictEqual(exitCode, 0)
+    })
+
+    it('resolves helper mocks relative to their module while preserving native retry ownership', async () => {
+      receiver.setSettings({
+        itr_enabled: true, code_coverage: true, tests_skipping: false, flaky_test_retries_enabled: true,
+      })
+      const coveragePromise = receiver.payloadReceived(({ url }) => url === '/api/v2/citestcov').then(request => {
+        const files = request.payload.flatMap(coverage => coverage.content.coverages)
+          .flatMap(coverage => coverage.files).map(file => file.filename)
+        assert.ok(files.includes('ci-visibility/jest-relative-mock/helpers/dependency.js'), files.join(', '))
+        assert.ok(!files.includes('ci-visibility/jest-relative-mock/dependency.js'), files.join(', '))
+      })
+      childProcess = exec(runTestsCommand, {
+        cwd,
+        env: {
+          ...getCiVisAgentlessConfig(receiver.port),
+          DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '1',
+          ENABLE_CODE_COVERAGE: '1',
+          SHOULD_CHECK_RESULTS: '1',
+          TESTS_TO_RUN: 'jest-relative-mock/relative-mock-test.js',
+        },
+      })
+      const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+        childProcess, ({ url }) => url.endsWith('/api/v2/citestcycle'), payloads => {
+          const tests = payloads.flatMap(({ payload }) => payload.events)
+            .filter(event => event.type === 'test').map(event => event.content)
+          assert.deepStrictEqual(tests.map(test => test.meta[TEST_STATUS]).sort(), ['fail', 'fail', 'pass'])
+          const retries = tests.filter(test => test.meta[TEST_IS_RETRY] === 'true')
+          assert.strictEqual(retries.length, 2)
+          assert.ok(retries.every(test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.ext))
+        })
+      const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), coveragePromise, eventsPromise])
       assert.strictEqual(exitCode, 0)
     })
 
@@ -3028,7 +3065,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
 
     it('retries flaky tests and sets exit code to 0 as long as one attempt passes', async () => {
       receiver.setInfoResponse({ endpoints: ['/evp_proxy/v4'] })
-      // Tests from ci-visibility/test/occasionally-failing-test will be considered new
+      // Tests from ci-visibility/test/two-occasionally-failing-tests will be considered new
       receiver.setKnownTests({ jest: {} })
 
       const NUM_RETRIES_EFD = 3
@@ -3054,20 +3091,19 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
 
           const tests = events.filter(event => event.type === 'test').map(event => event.content)
 
-          const retriedTests = tests.filter(test => test.meta[TEST_IS_RETRY] === 'true')
-          // all but one has been retried
-          assert.strictEqual(tests.length - 1, retriedTests.length)
-          assert.strictEqual(retriedTests.length, NUM_RETRIES_EFD)
-          // Out of NUM_RETRIES_EFD + 1 total runs, half will be passing and half will be failing,
-          // based on the global counter in the test file
-          const passingTests = tests.filter(test => test.meta[TEST_STATUS] === 'pass')
-          const failingTests = tests.filter(test => test.meta[TEST_STATUS] === 'fail')
-          assert.strictEqual(passingTests.length, (NUM_RETRIES_EFD + 1) / 2)
-          assert.strictEqual(failingTests.length, (NUM_RETRIES_EFD + 1) / 2)
-          // Test name does not change
-          retriedTests.forEach(test => {
-            assert.strictEqual(test.meta[TEST_NAME], 'fail occasionally fails')
-          })
+          const numRuns = NUM_RETRIES_EFD + 1
+          const testNames = ['fail first occasionally fails', 'fail second occasionally fails']
+          assert.deepStrictEqual([...new Set(tests.map(test => test.meta[TEST_NAME]))].sort(), testNames)
+          for (const testName of testNames) {
+            const testRuns = tests.filter(test => test.meta[TEST_NAME] === testName)
+            const statuses = testRuns.map(test => test.meta[TEST_STATUS])
+            assert.strictEqual(
+              testRuns.filter(test => test.meta[TEST_IS_RETRY] === 'true').length,
+              NUM_RETRIES_EFD
+            )
+            assert.strictEqual(statuses.filter(status => status === 'pass').length, Math.ceil(numRuns / 2))
+            assert.strictEqual(statuses.filter(status => status === 'fail').length, Math.floor(numRuns / 2))
+          }
         })
 
       let testOutput = ''
@@ -3077,7 +3113,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           cwd,
           env: {
             ...getCiVisEvpProxyConfig(receiver.port),
-            TESTS_TO_RUN: '**/ci-visibility/test-early-flake-detection/occasionally-failing-test*',
+            TESTS_TO_RUN: '**/ci-visibility/test-early-flake-detection/two-occasionally-failing-tests*',
             SHOULD_CHECK_RESULTS: '1',
           },
         }
@@ -3092,15 +3128,15 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
 
       const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), eventsPromise])
 
-      assert.match(testOutput, /2 failed, 2 passed/)
       // Exit code is 0 because at least one retry of the new flaky test passes
       assert.strictEqual(exitCode, 0)
 
       // Verify Datadog Test Optimization message is shown when exit code is flipped
       assert.match(testOutput, /Datadog Test Optimization/)
-      assert.match(testOutput, /\d+ test failure\(s\) were ignored\. Exit code set to 0\./)
+      assert.match(testOutput, /(?<!\d)\d+ test failure\(s\) were ignored\. Exit code set to 0\./)
       assert.match(testOutput, /Early Flake Detection/)
-      assert.match(testOutput, /occasionally-failing-test.*›.*fail occasionally fails/)
+      assert.match(testOutput, /two-occasionally-failing-tests[^\n\r\u2028\u2029›]*›.*fail first occasionally fails/)
+      assert.match(testOutput, /two-occasionally-failing-tests[^\n\r\u2028\u2029›]*›.*fail second occasionally fails/)
     })
 
     // resetting snapshot state logic only works in latest versions
@@ -3238,52 +3274,58 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
       assert.strictEqual(exitCode, 0)
     })
 
-    it('bails out of EFD if the percentage of new tests is too high', (done) => {
-      receiver.setInfoResponse({ endpoints: ['/evp_proxy/v4'] })
-      // Tests from ci-visibility/test/ci-visibility-test* will be considered new
-      receiver.setKnownTests({ jest: {} })
+    for (const logLevel of ['warn', 'error']) {
+      it(`bails out of EFD if the percentage of new tests is too high (${logLevel} logging)`, async () => {
+        receiver.setInfoResponse({ endpoints: ['/evp_proxy/v4'] })
+        // Tests from ci-visibility/test/ci-visibility-test* will be considered new
+        receiver.setKnownTests({ jest: {} })
 
-      const NUM_RETRIES_EFD = 3
-      receiver.setSettings({
-        early_flake_detection: {
-          enabled: true,
-          slow_test_retries: {
-            '5s': NUM_RETRIES_EFD,
+        const NUM_RETRIES_EFD = 3
+        receiver.setSettings({
+          early_flake_detection: {
+            enabled: true,
+            slow_test_retries: {
+              '5s': NUM_RETRIES_EFD,
+            },
+            faulty_session_threshold: 1,
           },
-          faulty_session_threshold: 1,
-        },
-        known_tests_enabled: true,
-      })
-
-      const eventsPromise = receiver
-        .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), (payloads) => {
-          const events = payloads.flatMap(({ payload }) => payload.events)
-
-          const testSession = events.find(event => event.type === 'test_session_end').content
-          assert.strictEqual(testSession.meta[TEST_EARLY_FLAKE_ABORT_REASON], 'faulty')
-
-          const tests = events.filter(event => event.type === 'test').map(event => event.content)
-          assert.strictEqual(tests.length, 2)
-
-          const newTests = tests.filter(
-            test => test.meta[TEST_IS_NEW] === 'true'
-          )
-          // no new tests
-          assert.strictEqual(newTests.length, 0)
+          known_tests_enabled: true,
         })
 
-      childProcess = exec(runTestsCommand, {
-        cwd,
-        env: {
-          ...getCiVisEvpProxyConfig(receiver.port),
-          TESTS_TO_RUN: 'test/ci-visibility-test',
-        },
-      })
+        const eventsPromise = receiver
+          .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), (payloads) => {
+            const events = payloads.flatMap(({ payload }) => payload.events)
 
-      childProcess.on('exit', () => {
-        eventsPromise.then(() => done()).catch(done)
+            const testSession = events.find(event => event.type === 'test_session_end').content
+            assert.strictEqual(testSession.meta[TEST_EARLY_FLAKE_ABORT_REASON], 'faulty')
+
+            const tests = events.filter(event => event.type === 'test').map(event => event.content)
+            assert.strictEqual(tests.length, 2)
+
+            const newTests = tests.filter(
+              test => test.meta[TEST_IS_NEW] === 'true'
+            )
+            // no new tests
+            assert.strictEqual(newTests.length, 0)
+          })
+
+        childProcess = exec(runTestsCommand, {
+          cwd,
+          env: {
+            ...getCiVisEvpProxyConfig(receiver.port),
+            DD_TRACE_DEBUG: '1',
+            DD_TRACE_LOG_LEVEL: logLevel,
+            TESTS_TO_RUN: 'test/ci-visibility-test',
+          },
+        })
+
+        childProcess.stderr.on('data', chunk => { testOutput += chunk.toString() })
+
+        await Promise.all([once(childProcess, 'close'), eventsPromise])
+        const warning = 'Early flake detection is disabled because the number of new suites is too high.'
+        assert.strictEqual(testOutput.includes(warning), logLevel === 'warn', testOutput)
       })
-    })
+    }
 
     it('works with jsdom', (done) => {
       // Tests from ci-visibility/test/ci-visibility-test-2.js will be considered new
@@ -3633,59 +3675,68 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         ])
       })
 
-      it('does not detect new tests if known tests are faulty', async () => {
-        receiver.setInfoResponse({ endpoints: ['/evp_proxy/v4'] })
-        receiver.setKnownTests({
-          // invalid known tests
-          'no-jest': {},
-        })
-
-        const NUM_RETRIES_EFD = 3
-        receiver.setSettings({
-          early_flake_detection: {
-            enabled: true,
-            slow_test_retries: {
-              '5s': NUM_RETRIES_EFD,
-            },
-            faulty_session_threshold: 100,
-          },
-          known_tests_enabled: true,
-        })
-
-        const eventsPromise = receiver
-          .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), (payloads) => {
-            const events = payloads.flatMap(({ payload }) => payload.events)
-
-            const testSession = events.find(event => event.type === 'test_session_end').content
-            assert.ok(!(TEST_EARLY_FLAKE_ENABLED in testSession.meta))
-            assert.strictEqual(testSession.meta[TEST_EARLY_FLAKE_ABORT_REASON], 'faulty')
-
-            const tests = events.filter(event => event.type === 'test').map(event => event.content)
-
-            assert.strictEqual(tests.length, 4)
-            const newTests = tests.filter(
-              test => test.meta[TEST_IS_NEW] === 'true'
-            )
-            assert.strictEqual(newTests.length, 0)
+      for (const logLevel of ['warn', 'error']) {
+        it(`does not detect new tests if known tests are faulty (${logLevel} logging)`, async () => {
+          receiver.setInfoResponse({ endpoints: ['/evp_proxy/v4'] })
+          receiver.setKnownTests({
+            // invalid known tests
+            'no-jest': {},
           })
 
-        childProcess = exec(
-          runTestsCommand,
-          {
-            cwd,
-            env: {
-              ...getCiVisEvpProxyConfig(receiver.port),
-              TESTS_TO_RUN: 'test/efd-parallel/ci-visibility-test',
-              RUN_IN_PARALLEL: 'true',
+          const NUM_RETRIES_EFD = 3
+          receiver.setSettings({
+            early_flake_detection: {
+              enabled: true,
+              slow_test_retries: {
+                '5s': NUM_RETRIES_EFD,
+              },
+              faulty_session_threshold: 100,
             },
-          }
-        )
+            known_tests_enabled: true,
+          })
 
-        await Promise.all([
-          once(childProcess, 'exit'),
-          eventsPromise,
-        ])
-      })
+          const eventsPromise = receiver
+            .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), (payloads) => {
+              const events = payloads.flatMap(({ payload }) => payload.events)
+
+              const testSession = events.find(event => event.type === 'test_session_end').content
+              assert.ok(!(TEST_EARLY_FLAKE_ENABLED in testSession.meta))
+              assert.strictEqual(testSession.meta[TEST_EARLY_FLAKE_ABORT_REASON], 'faulty')
+
+              const tests = events.filter(event => event.type === 'test').map(event => event.content)
+
+              assert.strictEqual(tests.length, 4)
+              const newTests = tests.filter(
+                test => test.meta[TEST_IS_NEW] === 'true'
+              )
+              assert.strictEqual(newTests.length, 0)
+            })
+
+          childProcess = exec(
+            runTestsCommand,
+            {
+              cwd,
+              env: {
+                ...getCiVisEvpProxyConfig(receiver.port),
+                DD_TRACE_DEBUG: '1',
+                DD_TRACE_LOG_LEVEL: logLevel,
+                TESTS_TO_RUN: 'test/efd-parallel/ci-visibility-test',
+                RUN_IN_PARALLEL: 'true',
+              },
+            }
+          )
+
+          childProcess.stderr.on('data', chunk => { testOutput += chunk.toString() })
+
+          await Promise.all([
+            once(childProcess, 'close'),
+            eventsPromise,
+          ])
+          const warning =
+            'Early flake detection is disabled because the known tests response does not contain Jest tests.'
+          assert.strictEqual(testOutput.includes(warning), logLevel === 'warn', testOutput)
+        })
+      }
 
       onlyLatestIt('works with snapshot tests', async () => {
         receiver.setInfoResponse({ endpoints: ['/evp_proxy/v4'] })
@@ -4355,6 +4406,255 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           },
         }
       )
+
+      await Promise.all([once(childProcess, 'exit'), eventsPromise])
+    })
+
+    it('uses the cached dynamic budget instead of a conflicting flat count', (done) => {
+      receiver.setSettings({
+        itr_enabled: false,
+        code_coverage: false,
+        tests_skipping: false,
+        flaky_test_retries_enabled: true,
+        flaky_test_retries_count: 0,
+        early_flake_detection: { enabled: false },
+      })
+
+      const eventsPromise = receiver.gatherPayloadsMaxTimeout(
+        ({ url }) => url.endsWith('/api/v2/citestcycle'),
+        (payloads) => {
+          const tests = payloads.flatMap(({ payload }) => payload.events)
+            .filter(event => event.type === 'test').map(event => event.content)
+          const neverPassingTest = tests.filter(test => test.resource ===
+            'ci-visibility/jest-flaky/flaky-fails.js.test-flaky-test-retries can retry failed tests')
+          assert.strictEqual(neverPassingTest.length, 2, 'one initial execution plus the first dynamic bucket')
+          assert.ok(neverPassingTest.every(test => test.meta[TEST_STATUS] === 'fail'))
+          assert.strictEqual(neverPassingTest[1].meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
+        }
+      )
+
+      childProcess = exec(runTestsCommand, {
+        cwd,
+        env: {
+          ...getCiVisEvpProxyConfig(receiver.port),
+          TESTS_TO_RUN: 'jest-flaky/flaky-',
+          DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
+          DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,2,3,4,5',
+          DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '5',
+        },
+      })
+
+      Promise.all([once(childProcess, 'exit'), eventsPromise]).then(() => done(), done)
+    })
+
+    for (const parallel of [false, true]) {
+      const label = `parallel=${parallel}`
+      onlyJest28AndLaterIt(`preserves dynamic ATR failures in per-test reporter results (${label})`, async () => {
+        receiver.setSettings({ flaky_test_retries_enabled: true, early_flake_detection: { enabled: false } })
+        let output = ''
+        childProcess = exec(runTestsCommand, {
+          cwd,
+          env: {
+            ...getCiVisEvpProxyConfig(receiver.port),
+            TESTS_TO_RUN: 'jest-flaky/flaky-',
+            CUSTOM_REPORTER: './ci-visibility/jest-dynamic-atr-reporter.js',
+            DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
+            DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '2,4,4,4,4',
+            SHOULD_CHECK_RESULTS: '1',
+            ...(parallel ? { RUN_IN_PARALLEL: '1' } : {}),
+          },
+        })
+        childProcess.stdout.on('data', chunk => { output += chunk })
+        const [exitCode] = await once(childProcess, 'exit')
+        const results = [...output.matchAll(/DYNAMIC_ATR_CASE:(.+)/g)].map(match => JSON.parse(match[1]))
+        const failing = results.filter(result => result.name === 'can retry failed tests')
+        assert.deepStrictEqual(failing.map(({ status, errors, invocations }) => ({ status, errors, invocations })), [
+          { status: 'failed', errors: 1, invocations: 1 },
+          { status: 'failed', errors: 1, invocations: 2 },
+          { status: 'failed', errors: 1, invocations: 3 },
+        ])
+        const recovered = results.filter(result => result.name === 'can retry flaky tests')
+        assert.deepStrictEqual(recovered.map(result => result.status), ['failed', 'failed', 'passed'])
+        assert.strictEqual(recovered.at(-1).errors, 0)
+        const passing = results.filter(result => result.name === 'will not retry passed tests')
+        assert.deepStrictEqual(passing.map(result => result.status), ['passed'])
+        assert.strictEqual(exitCode, 1)
+      })
+    }
+
+    for (const [callsSuper, preventExtensions] of [[true, false], [false, false], [true, true], [false, true]]) {
+      const label = `callsSuper=${callsSuper}, preventExtensions=${preventExtensions}`
+      onlyJest28AndLaterIt(`restores dynamic ATR failures before custom describe finish (${label})`, async () => {
+        receiver.setSettings({ flaky_test_retries_enabled: true, early_flake_detection: { enabled: false } })
+        let output = ''
+        let stderr = ''
+        childProcess = exec(runTestsCommand, {
+          cwd,
+          env: {
+            ...getCiVisEvpProxyConfig(receiver.port),
+            TESTS_TO_RUN: 'jest-flaky/flaky-fails',
+            CUSTOM_TEST_ENVIRONMENT: './ci-visibility/jest-environment-dynamic-atr-duration.js',
+            DYNAMIC_ATR_TEST_DURATIONS: '100',
+            DYNAMIC_ATR_REPORT_ERRORS: '1',
+            ...(preventExtensions ? { DYNAMIC_ATR_PREVENT_EXTENSIONS: '1' } : {}),
+            ...(callsSuper ? {} : { DYNAMIC_ATR_SKIP_SUPER: '1' }),
+            DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
+            DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,3,3,3,3',
+            SHOULD_CHECK_RESULTS: '1',
+          },
+        })
+        childProcess.stdout.on('data', chunk => { output += chunk })
+        childProcess.stderr.on('data', chunk => { stderr += chunk })
+        const [exitCode] = await once(childProcess, 'exit')
+        const results = [...output.matchAll(/DYNAMIC_ATR_RESULT:(.+)/g)].map(match => JSON.parse(match[1]))
+        assert.deepStrictEqual(results, [{ name: 'can retry failed tests', errors: 1, invocations: 2 }], stderr)
+        assert.strictEqual(exitCode, 1)
+      })
+    }
+
+    it('retries a >5m dynamic ATR test once when all EFD fallback buckets are zero', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        code_coverage: false,
+        tests_skipping: false,
+        flaky_test_retries_enabled: true,
+        early_flake_detection: {
+          enabled: false,
+          slow_test_retries: {
+            '5s': 0,
+            '10s': 0,
+            '30s': 0,
+            '5m': 0,
+          },
+        },
+      })
+
+      const eventsPromise = receiver.gatherPayloadsMaxTimeout(
+        ({ url }) => url.endsWith('/api/v2/citestcycle'),
+        (payloads) => {
+          const tests = payloads.flatMap(({ payload }) => payload.events)
+            .filter(event => event.type === 'test').map(event => event.content)
+            .filter(test => test.resource ===
+              'ci-visibility/jest-flaky/flaky-fails.js.test-flaky-test-retries can retry failed tests')
+          assert.strictEqual(tests.length, 2, 'one initial execution plus the dynamic ATR floor')
+          assert.strictEqual(tests[1].meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atr)
+          assert.strictEqual(tests[1].meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
+        }
+      )
+
+      childProcess = exec(runTestsCommand, {
+        cwd,
+        env: {
+          ...getCiVisEvpProxyConfig(receiver.port),
+          TESTS_TO_RUN: 'jest-flaky/flaky-fails',
+          CUSTOM_TEST_ENVIRONMENT: './ci-visibility/jest-environment-dynamic-atr-duration.js',
+          DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
+          DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '',
+        },
+      })
+
+      await Promise.all([once(childProcess, 'exit'), eventsPromise])
+    })
+
+    it('keeps independent dynamic ATR budgets for duplicate declarations and parameterized rows', async () => {
+      receiver.setSettings({ flaky_test_retries_enabled: true, early_flake_detection: { enabled: false } })
+      const eventsPromise = receiver.gatherPayloadsMaxTimeout(
+        ({ url }) => url.endsWith('/api/v2/citestcycle'),
+        payloads => {
+          const tests = payloads.flatMap(({ payload }) => payload.events)
+            .filter(event => event.type === 'test').map(event => event.content)
+          for (const message of ['first declaration', 'second declaration', 'first row', 'second row']) {
+            const attempts = tests.filter(test => test.meta[ERROR_MESSAGE]?.includes(message))
+            const expected = message.startsWith('first') ? 2 : 4
+            assert.strictEqual(attempts.length, expected, message)
+            assert.strictEqual(attempts.filter(test => test.meta[TEST_FINAL_STATUS] === 'fail').length, 1, message)
+            assert.strictEqual(attempts.filter(test => test.meta[TEST_HAS_FAILED_ALL_RETRIES] === 'true').length, 1)
+          }
+        }
+      )
+      childProcess = exec(runTestsCommand, {
+        cwd,
+        env: {
+          ...getCiVisEvpProxyConfig(receiver.port),
+          TESTS_TO_RUN: 'jest-flaky/dynamic-atr-duplicate-fails',
+          CUSTOM_TEST_ENVIRONMENT: './ci-visibility/jest-environment-dynamic-atr-duration.js',
+          DYNAMIC_ATR_TEST_DURATIONS: '100,6000,100,6000',
+          DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
+          DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,3,3,3,3',
+          SHOULD_CHECK_RESULTS: '1',
+        },
+      })
+      const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), eventsPromise])
+      assert.strictEqual(exitCode, 1)
+    })
+
+    for (const nativeRetries of [0, 1, 2, 3]) {
+      it(`caps the dynamic ATR budget at jest.retryTimes(${nativeRetries})`, async () => {
+        receiver.setSettings({ flaky_test_retries_enabled: true, early_flake_detection: { enabled: false } })
+        const eventsPromise = receiver.gatherPayloadsMaxTimeout(
+          ({ url }) => url.endsWith('/api/v2/citestcycle'),
+          payloads => {
+            const tests = payloads.flatMap(({ payload }) => payload.events)
+              .filter(event => event.type === 'test').map(event => event.content)
+            assert.strictEqual(tests.length, Math.min(nativeRetries, 2) + 1)
+            const retries = tests.filter(test => test.meta[TEST_IS_RETRY] === 'true')
+            assert.strictEqual(retries.length, Math.min(nativeRetries, 2))
+            assert.ok(retries.every(test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.atr))
+            const last = tests.at(-1)
+            assert.strictEqual(last.meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
+            assert.strictEqual(last.meta[TEST_FINAL_STATUS], 'fail')
+            assert.strictEqual(tests.filter(test => test.meta[TEST_FINAL_STATUS]).length, 1)
+          }
+        )
+        childProcess = exec(runTestsCommand, {
+          cwd,
+          env: {
+            ...getCiVisEvpProxyConfig(receiver.port),
+            TESTS_TO_RUN: 'jest-flaky/dynamic-atr-native-fails',
+            JEST_NATIVE_RETRIES: String(nativeRetries),
+            DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
+            DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '2,2,2,2,2',
+            SHOULD_CHECK_RESULTS: '1',
+          },
+        })
+        const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), eventsPromise])
+        assert.strictEqual(exitCode, 1)
+      })
+    }
+
+    it('clears dynamic ATR budgets between Jest runs with colliding test keys', async () => {
+      receiver.setSettings({
+        itr_enabled: false,
+        code_coverage: false,
+        tests_skipping: false,
+        flaky_test_retries_enabled: true,
+        early_flake_detection: { enabled: false },
+      })
+
+      const testSuite = 'ci-visibility/jest-flaky/dynamic-atr-collision-fails.js'
+      const testName = 'dynamic ATR collision retries with the duration budget for this run'
+      const eventsPromise = receiver.gatherPayloadsMaxTimeout(
+        ({ url }) => url.endsWith('/api/v2/citestcycle'),
+        (payloads) => {
+          const tests = payloads.flatMap(({ payload }) => payload.events)
+            .filter(event => event.type === 'test').map(event => event.content)
+            .filter(test => test.meta[TEST_SUITE] === testSuite && test.meta[TEST_NAME] === testName)
+          assert.strictEqual(tests.length, 6, 'the first run uses one retry and the second uses three')
+          assert.strictEqual(tests.filter(test => test.meta[TEST_IS_RETRY] === 'true').length, 4)
+        },
+        30_000
+      )
+
+      childProcess = exec(runTestsCommand, {
+        cwd,
+        env: {
+          ...getCiVisEvpProxyConfig(receiver.port),
+          TESTS_TO_RUN: 'jest-flaky/dynamic-atr-collision-fails',
+          RUN_JEST_TWICE: 'true',
+          DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
+          DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,3,3,3,3',
+        },
+      })
 
       await Promise.all([once(childProcess, 'exit'), eventsPromise])
     })

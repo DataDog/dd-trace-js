@@ -94,9 +94,23 @@ execArgvs.forEach(({ execArgv, skip, optional = true }) => {
         })
       })
 
+      if (!optional) {
+        it('sends integration traces with LLM Observability and no optional dependencies', async () => {
+          proc = await spawnProc(startupTestFile, {
+            cwd,
+            execArgv,
+            env: { AGENT_PORT: agent.port, DD_LLMOBS_ENABLED: 'true', DD_LLMOBS_AGENTLESS_ENABLED: 'false' },
+          })
+          await curlAndAssertMessage(agent, proc, ({ payload }) => {
+            assert.strictEqual(payload[0][0].name, 'web.request')
+          })
+        })
+      }
+
       // This feature requires libdatadog which is an optional dependency.
-      if (optional) {
-        it('saves tracer configuration on disk', async () => {
+      {
+        const libdatadogTest = optional ? it : it.skip
+        libdatadogTest('saves tracer configuration on disk', async () => {
           if (process.platform !== 'linux') {
             return
           }

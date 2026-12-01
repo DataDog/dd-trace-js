@@ -1,6 +1,6 @@
 'use strict'
 
-const assert = require('node:assert')
+const assert = require('node:assert/strict')
 const { once } = require('node:events')
 const { inspect } = require('node:util')
 
@@ -92,6 +92,50 @@ describe('Plugin', () => {
             regressionSocket.send('test message', {}, (err) => err ? reject(err) : resolve())
           })
           await messagePromise
+        })
+
+        it('should not crash when sending while the connection is still being established', async () => {
+          regressionServer = new WebSocket.Server({ port: 0 })
+          await once(regressionServer, 'listening')
+          const { port } = regressionServer.address()
+
+          regressionSocket = new WebSocket(`ws://localhost:${port}`)
+          assert.strictEqual(regressionSocket.readyState, WebSocket.CONNECTING)
+          assert.ok(!regressionSocket._sender?._socket, 'no socket should be attached yet')
+
+          // `ws` rejects the send itself; the tracer must not turn that into a crash.
+          assert.throws(() => regressionSocket.send('too early'), {
+            name: 'Error',
+            message: /^WebSocket is not open: readyState 0/,
+          })
+
+          await once(regressionSocket, 'open')
+
+          return agent.assertSomeTraces(traces => {
+            assert.ok(
+              findSpan(traces, s => s.type === 'websocket'),
+              'Should have a websocket span for the handshake'
+            )
+            assert.strictEqual(
+              findSpan(traces, s => s.name === 'websocket.send'),
+              undefined,
+              'Should not have a websocket.send span for a socket-less send'
+            )
+          })
+        })
+
+        it('should not crash when sending after the socket is gone', async () => {
+          // Nothing is listening on port 1, so no socket is ever attached to the sender.
+          regressionSocket = new WebSocket('ws://localhost:1/never')
+          await once(regressionSocket, 'error')
+
+          assert.ok(!regressionSocket._sender?._socket, 'no socket should be attached')
+
+          const sendError = await new Promise(resolve => {
+            regressionSocket.send('after close', resolve)
+          })
+
+          assert.match(sendError.message, /^WebSocket is not open: readyState /)
         })
 
         it('should emit original error in case close is called before connection is established', async () => {
@@ -438,6 +482,98 @@ describe('Plugin', () => {
           }))
         })
 
+        it('should trace sent text message length and type', () => {
+          const payload = 'sent payload'
+
+          /** @type {Promise<void>} */
+          const sendComplete = new Promise((resolve, reject) => {
+            wsServer.on('connection', ws => {
+              ws.on('error', reject)
+              ws.send(payload, err => err ? reject(err) : resolve())
+            })
+            connectClient()
+            client.on('error', reject)
+          })
+
+          return sendComplete.then(() => agent.assertSomeTraces(traces => {
+            const sendSpan = findSpan(traces, s => s.name === 'websocket.send')
+            assert.ok(sendSpan, 'Should have a websocket.send span')
+            assert.strictEqual(sendSpan.meta['websocket.message.type'], 'text')
+            assert.strictEqual(sendSpan.metrics['websocket.message.length'], Buffer.byteLength(payload))
+          }))
+        })
+
+        it('should trace sent binary message length and type', () => {
+          const payload = Buffer.from('binary sent payload')
+
+          /** @type {Promise<void>} */
+          const sendComplete = new Promise((resolve, reject) => {
+            wsServer.on('connection', ws => {
+              ws.on('error', reject)
+              ws.send(payload, err => err ? reject(err) : resolve())
+            })
+            connectClient()
+            client.on('error', reject)
+          })
+
+          return sendComplete.then(() => agent.assertSomeTraces(traces => {
+            const sendSpan = findSpan(traces, s => s.name === 'websocket.send')
+            assert.ok(sendSpan, 'Should have a websocket.send span')
+            assert.strictEqual(sendSpan.meta['websocket.message.type'], 'binary')
+            assert.strictEqual(sendSpan.metrics['websocket.message.length'], payload.length)
+          }))
+        })
+
+        it('should follow ws when an explicit binary option overrides the inferred one', () => {
+          const payload = Buffer.from('explicitly text')
+
+          // `ws` spreads the caller's options over its own default, so an explicit nullish
+          // `binary` wins and the frame goes out with the text opcode.
+          /** @type {Promise<boolean>} */
+          const frameReceived = new Promise((resolve, reject) => {
+            wsServer.on('connection', ws => {
+              ws.on('error', reject)
+              ws.send(payload, { binary: undefined })
+            })
+            connectClient()
+            client.on('message', (data, isBinary) => resolve(isBinary))
+            client.on('error', reject)
+          })
+
+          return frameReceived.then(isBinary => {
+            assert.strictEqual(isBinary, false, 'ws should have sent a text frame')
+
+            return agent.assertSomeTraces(traces => {
+              const sendSpan = findSpan(traces, s => s.name === 'websocket.send')
+              assert.ok(sendSpan, 'Should have a websocket.send span')
+              assert.strictEqual(sendSpan.meta['websocket.message.type'], 'text')
+              assert.strictEqual(sendSpan.metrics['websocket.message.length'], payload.length)
+            })
+          })
+        })
+
+        it('should trace the length of a sent array of octets', () => {
+          // `ws` runs plain arrays through `Buffer.from()`, which yields one byte per element.
+          const payload = [1, 2, 3]
+
+          /** @type {Promise<void>} */
+          const sendComplete = new Promise((resolve, reject) => {
+            wsServer.on('connection', ws => {
+              ws.on('error', reject)
+              ws.send(payload, err => err ? reject(err) : resolve())
+            })
+            connectClient()
+            client.on('error', reject)
+          })
+
+          return sendComplete.then(() => agent.assertSomeTraces(traces => {
+            const sendSpan = findSpan(traces, s => s.name === 'websocket.send')
+            assert.ok(sendSpan, 'Should have a websocket.send span')
+            assert.strictEqual(sendSpan.meta['websocket.message.type'], 'binary')
+            assert.strictEqual(sendSpan.metrics['websocket.message.length'], Buffer.from(payload).length)
+          }))
+        })
+
         it('should not trace received messages without listeners', () => {
           /** @type {Promise<void>} */
           const sendComplete = new Promise((resolve, reject) => {
@@ -486,6 +622,203 @@ describe('Plugin', () => {
           })
         })
       })
+
+      for (const otelSemantics of [false, true]) {
+        describe(`with OTel semantics ${otelSemantics ? 'enabled' : 'disabled'}`, () => {
+          /**
+           * @param {string} [path]
+           * @param {import('ws').ClientOptions} [options]
+           */
+          const connectClient = (path = `/${route}?active=true&password=secret`, options) => {
+            client = new WebSocket(`ws://127.0.0.1:${clientPort}${path}`, options)
+            return client
+          }
+
+          beforeEach(async () => {
+            process.env.DD_TRACE_OTEL_SEMANTICS_ENABLED = String(otelSemantics)
+            await agent.load(['ws'], [{
+              service: 'some',
+              traceWebsocketMessagesEnabled: true,
+              queryStringObfuscation: 'password=[^&]*',
+            }], { samplingRules: [{ resource: otelSemantics ? 'GET' : 'GET /test', sampleRate: 1 }] })
+            WebSocket = require(`../../../versions/ws@${version}`).get()
+
+            wsServer = new WebSocket.Server({ port: 0, host: '127.0.0.1' })
+            await once(wsServer, 'listening')
+            clientPort = wsServer.address().port
+          })
+
+          afterEach(() => {
+            if (client) {
+              client.removeAllListeners('error')
+              client.on('error', () => {})
+            }
+          })
+
+          afterEach(async () => {
+            await closeWsServer(wsServer)
+          })
+
+          afterEach(async () => {
+            delete process.env.DD_TRACE_OTEL_SEMANTICS_ENABLED
+            await agent.close()
+          })
+
+          it('uses the configured HTTP semantics for the connection span', () => {
+            wsServer.once('connection', socket => socket.close())
+            connectClient(undefined, { headers: { 'user-agent': 'test-user-agent' } })
+
+            return agent.assertSomeTraces(traces => {
+              const span = findSpan(traces, span => span.meta['http.upgraded'] === 'websocket')
+              assert.ok(span)
+              assert.strictEqual(span.meta['http.route'], undefined)
+              assertObjectContains(span, {
+                resource: otelSemantics ? 'GET' : 'GET /test',
+                meta: { 'span.kind': 'server' },
+                metrics: { _sampling_priority_v1: 2 },
+              })
+
+              if (otelSemantics) {
+                for (const key of ['http.method', 'http.url', 'http.status_code', 'http.useragent',
+                  '_dd.otel.instrumentation_http_resource', 'operation.name', 'span.type']) {
+                  assert.strictEqual(span.meta[key], undefined)
+                }
+                assertObjectContains(span, {
+                  meta: {
+                    'http.request.method': 'GET',
+                    'network.peer.address': '127.0.0.1',
+                    'server.address': '127.0.0.1',
+                    'url.path': '/test',
+                    'url.scheme': 'http',
+                    'url.query': 'active=true&<redacted>',
+                    'user_agent.original': 'test-user-agent',
+                  },
+                  metrics: { 'http.response.status_code': 101, 'server.port': clientPort },
+                })
+              } else {
+                for (const key of ['http.request.method', 'network.peer.address', 'server.address', 'url.path',
+                  'url.scheme', 'url.query', 'user_agent.original']) {
+                  assert.strictEqual(span.meta[key], undefined)
+                }
+                assert.strictEqual(span.metrics['http.response.status_code'], undefined)
+                assert.strictEqual(span.metrics['server.port'], undefined)
+                assertObjectContains(span, {
+                  name: 'web.request',
+                  type: 'websocket',
+                  meta: {
+                    'http.method': 'GET',
+                    'http.status_code': '101',
+                    'http.url': `ws://127.0.0.1:${clientPort}/test`,
+                  },
+                })
+              }
+            })
+          })
+
+          if (otelSemantics) {
+            for (const [name, obfuscation, path, query] of [
+              ['default', undefined, '/chat?active=true&password=secret', 'active=true&<redacted>'],
+              ['disabled', false, '/chat?active=true&password=secret', 'active=true&password=secret'],
+              ['empty pattern', '', '/chat?active=true&password=secret', 'active=true&password=secret'],
+              ['full', true, '/chat?active=true', undefined],
+              ['wildcard', '.*', '/chat?active=true', undefined],
+              ['custom key', 'active=[^&]*', '/chat?active=true&password=secret', '<redacted>&password=secret'],
+              ['invalid pattern', '[', '/chat?active=true', undefined],
+              ['no query', 'password=[^&]*', '/chat', undefined],
+              ['empty query', 'password=[^&]*', '/chat?', undefined],
+            ]) {
+              it(`applies ${name} query obfuscation to connection spans`, () => {
+                const config = { service: 'some', traceWebsocketMessagesEnabled: true }
+                if (obfuscation !== undefined) config.queryStringObfuscation = obfuscation
+                agent.reload('ws', config)
+                wsServer.once('connection', socket => socket.close())
+                connectClient(path)
+
+                return agent.assertSomeTraces(traces => {
+                  const span = findSpan(traces, span => span.meta['http.upgraded'] === 'websocket')
+                  assert.ok(span)
+                  assert.strictEqual(span.meta['url.query'], query)
+                  assert.strictEqual(span.meta['url.path'], '/chat')
+                  assert.strictEqual(span.meta['user_agent.original'], undefined)
+                  assert.strictEqual(span.resource, 'GET')
+                })
+              })
+            }
+
+            it('preserves the path when the server closes the connection', async () => {
+              wsServer.once('connection', socket => socket.close(1000, 'done'))
+              const trace = agent.assertSomeTraces(traces => {
+                const span = findSpan(traces, span => span.meta['span.kind'] === 'producer' &&
+                  span.metrics['websocket.close.code'] === 1000)
+                assert.ok(span)
+                assert.strictEqual(span.meta['_dd.dm.service'], undefined)
+                assert.strictEqual(span.meta['_dd.dm.resource'], undefined)
+                assert.strictEqual(span.resource, 'websocket /chat')
+              })
+              const socket = connectClient('/chat')
+              await Promise.all([trace, once(socket, 'close')])
+            })
+          }
+
+          for (const separateTraces of [false, true]) {
+            for (const [inheritSampling, service] of [[false, 'some'], [true, 'some'], [true, undefined]]) {
+              it(`preserves message paths with separate=${separateTraces}, inherit=${inheritSampling}, ` +
+                `service=${service ?? 'default'}`, async () => {
+                agent.reload('ws', {
+                  service,
+                  traceWebsocketMessagesEnabled: true,
+                  traceWebsocketMessagesSeparateTraces: separateTraces,
+                  traceWebsocketMessagesInheritSampling: inheritSampling,
+                  queryStringObfuscation: 'password=[^&]*',
+                })
+                const spans = new Map()
+                const trace = agent.assertSomeTraces(traces => {
+                  for (const batch of traces) {
+                    for (const span of batch) {
+                      if (span.meta['http.upgraded'] === 'websocket') {
+                        spans.set('connection', span)
+                      } else if (span.meta['websocket.message.type']) {
+                        spans.set(span.meta['span.kind'], span)
+                      } else if (span.metrics['websocket.close.code'] !== undefined) {
+                        spans.set(`close.${span.meta['span.kind']}`, span)
+                      }
+                    }
+                  }
+
+                  const connection = spans.get('connection')
+                  assert.ok(connection)
+                  const resource = otelSemantics ? 'GET' : 'GET /chat'
+                  assert.strictEqual(connection.resource, resource)
+                  for (const name of ['producer', 'consumer', 'close.consumer']) {
+                    const span = spans.get(name)
+                    assert.ok(span, `Expected ${name}`)
+                    assert.strictEqual(span.resource, 'websocket /chat')
+                    const inherited = name !== 'producer' && separateTraces && inheritSampling
+                    assert.strictEqual(span.meta['_dd.dm.resource'], inherited ? resource : undefined)
+                    assert.strictEqual(span.meta['_dd.dm.service'], inherited ? service ?? 'test' : undefined)
+                  }
+                })
+
+                wsServer.once('connection', socket => {
+                  socket.on('message', data => socket.send(data))
+                })
+                const socket = connectClient('/chat?active=true&password=secret')
+                const exchange = async () => {
+                  await once(socket, 'open')
+                  const message = once(socket, 'message')
+                  socket.send('hello')
+                  const [data] = await message
+                  assert.strictEqual(data.toString(), 'hello')
+                  const closed = once(socket, 'close')
+                  socket.close(1000, 'done')
+                  await closed
+                }
+                await Promise.all([trace, exchange()])
+              })
+            }
+          }
+        })
+      }
 
       describe('with service configuration', () => {
         const connectClient = (path = `/${route}?active=true`, options) => {
@@ -837,7 +1170,7 @@ describe('Plugin', () => {
             const { attributes } = pointerLink
             assert.ok(Object.hasOwn(attributes, 'ptr.hash'), `Available keys: ${inspect(Object.keys(attributes))}`)
             // Hash format: <prefix><32 hex trace id><16 hex span id><8 hex counter>
-            assert.match(attributes['ptr.hash'], /^[SC][0-9a-f]{32}[0-9a-f]{16}[0-9a-f]{8}$/)
+            assert.match(attributes['ptr.hash'], /^[SC][0-9a-f]{56}$/)
             assert.strictEqual(attributes['ptr.hash'].length, 57)
           })
 
@@ -883,7 +1216,7 @@ describe('Plugin', () => {
             const { attributes } = pointerLink
             assert.ok(Object.hasOwn(attributes, 'ptr.hash'), `Available keys: ${inspect(Object.keys(attributes))}`)
             // Hash format: <prefix><32 hex trace id><16 hex span id><8 hex counter>
-            assert.match(attributes['ptr.hash'], /^[SC][0-9a-f]{32}[0-9a-f]{16}[0-9a-f]{8}$/)
+            assert.match(attributes['ptr.hash'], /^[SC][0-9a-f]{56}$/)
             assert.strictEqual(attributes['ptr.hash'].length, 57)
           })
 

@@ -10,17 +10,23 @@ const { performance } = require('node:perf_hooks')
 const path = require('path')
 const satisfies = require('../../../vendor/dist/semifies')
 const { DD_MAJOR } = require('../../../version')
+const { storage } = require('../../datadog-core')
 const shimmer = require('../../datadog-shimmer')
-const { getEnvironmentVariable } = require('../../dd-trace/src/config/helper')
+const { getEnvironmentVariable, getValueFromEnvSources } = require('../../dd-trace/src/config/helper')
 const log = require('../../dd-trace/src/log')
+const { getTestAnnotations, copyTestAnnotations } = require('../../dd-trace/src/ci-visibility/test-annotations')
 const {
   EMPTY_EFD_RETRY_POLICY,
   getEfdRetryCountForDuration,
   hasEfdRetries,
 } = require('../../dd-trace/src/ci-visibility/efd-retry-policy')
 const {
+  getDynamicAtrRetryCount,
+} = require('../../dd-trace/src/ci-visibility/dynamic-atr-retries')
+const { FINAL_FLUSH_FALLBACK_DELAY, FINAL_FLUSH_TIMEOUT } =
+  require('../../dd-trace/src/ci-visibility/final-flush')
+const {
   getCoveredFilesFromCoverage,
-  getExecutableFilesFromCoverage,
   JEST_WORKER_TRACE_PAYLOAD_CODE,
   JEST_WORKER_COVERAGE_PAYLOAD_CODE,
   JEST_WORKER_TELEMETRY_PAYLOAD_CODE,
@@ -33,13 +39,13 @@ const {
   getTestEndLine,
   isModifiedTest,
   DYNAMIC_NAME_RE,
-  collectDynamicNamesFromTraces,
+  collectTestOptimizationSummariesFromTraces,
   recordTestManagementExecution,
   recordAttemptToFixExecution,
   logAttemptToFixTestExecution,
   logTestOptimizationSummary,
   TEST_IMPACT_ANALYSIS_ALL_TESTS_SKIPPED_MESSAGE,
-  getTestCoverageLinesPercentage,
+  getTestCoverageLinesData,
   applySkippedCoverageToCoverage,
   getTestOptimizationRequestResults,
 } = require('../../dd-trace/src/plugins/util/test')
@@ -54,15 +60,17 @@ const {
   addCoverageBackfillUntestedFiles,
   getCoverageBackfillFiles,
 } = require('./jest/coverage-backfill')
+const { getSessionError } = require('./jest/session-error')
 const {
   getChannelPromise,
   publishWithCompletion,
 } = require('./helpers/channel')
-const { addHook, channel } = require('./helpers/instrument')
+const { addHook, channel, getHooks, tracingChannel } = require('./helpers/instrument')
 
 const testSessionStartCh = channel('ci:jest:session:start')
 const testSessionFinishCh = channel('ci:jest:session:finish')
 const codeCoverageReportCh = channel('ci:jest:coverage-report')
+const bundlerLoadCh = channel('dd-trace:bundler:load')
 
 const testSessionConfigurationCh = channel('ci:jest:session:configuration')
 
@@ -82,7 +90,11 @@ const testSkippedCh = channel('ci:jest:test:skip')
 const testFinishCh = channel('ci:jest:test:finish')
 const testErrCh = channel('ci:jest:test:err')
 const testFnCh = channel('ci:jest:test:fn')
+const snapshotStorage = storage('ci:jest:snapshots')
+let activeSnapshotTrackers = 0
 const testSuiteHookFnCh = channel('ci:jest:test-suite:hook:fn')
+const consoleLogSubmissionCh = channel('ci:log-submission:console')
+const logSubmissionFlushCh = channel('ci:log-submission:flush')
 
 const skippableSuitesCh = channel('ci:jest:test-suite:skippable')
 const libraryConfigurationCh = channel('ci:jest:library-configuration')
@@ -96,10 +108,16 @@ const itrSkippedSuitesCh = channel('ci:jest:itr:skipped-suites')
 // https://github.com/jestjs/jest/blob/1d682f21c7a35da4d3ab3a1436a357b980ebd0fa/packages/jest-worker/src/types.ts#L37
 const CHILD_MESSAGE_CALL = 1
 
-// Maximum time we'll wait for the tracer to flush
-const FLUSH_TIMEOUT = 10_000
+// Maximum time we'll wait for the tracer to flush.
+// Let the exporter enforce its hard deadline and invoke its completion callback
+// before Jest's --forceExit fallback takes over.
+const FLUSH_TIMEOUT = FINAL_FLUSH_TIMEOUT + FINAL_FLUSH_FALLBACK_DELAY + 5000
 const JEST_SESSION_STATE = Symbol.for('dd-trace:jest:session')
 const JEST_BAIL_REPORTER_PATH = require.resolve('./jest/bail-reporter')
+const JEST_CIRCUS_TEST_RUNNER_PATH = /(?:^|[\\/])jest-circus(?:[\\/]|$)/
+const UNSUPPORTED_JEST_TEST_RUNNER_WARNING =
+  'dd-trace Test Optimization supports jest-circus; another test runner was detected; ' +
+  'suite and test events may be incomplete.'
 const DD_JEST_HANDLE_TEST_EVENT_WRAPPED = Symbol('dd-trace:jest:handle-test-event-wrapped')
 const DD_JEST_HANDLE_TEST_EVENT_DATADOG = Symbol('dd-trace:jest:handle-test-event-datadog')
 const DD_JEST_CONCURRENT_TEST_ORIGINAL = Symbol('dd-trace:jest:concurrent-test-original')
@@ -108,9 +126,10 @@ const jestSessionState = (globalThis[JEST_SESSION_STATE] ||= {})
 
 // https://github.com/jestjs/jest/blob/41f842a46bb2691f828c3a5f27fc1d6290495b82/packages/jest-circus/src/types.ts#L9C8-L9C54
 const RETRY_TIMES = Symbol.for('RETRY_TIMES')
+const RETRY_TIMES_SETTER = Symbol.for('RETRY_TIMES_SETTER')
 
 let skippableSuites = []
-let skippableSuitesCoverage = {}
+let skippableSuitesCoverage
 let skippedSuitesCoverage = {}
 let knownTests = {}
 let isCodeCoverageEnabled = false
@@ -131,7 +150,7 @@ let isTestManagementTestsEnabled = false
 let testManagementTests = {}
 let testManagementAttemptToFixRetries = 0
 let isImpactedTestsEnabled = false
-let modifiedFiles = {}
+let modifiedFiles
 let repositoryRoot
 let lastCoverageMap
 let lastCoverageMapRootDir
@@ -167,14 +186,27 @@ const efdExpectedExecutions = new Map()
 const efdSlowAbortedTests = new Set()
 // Tests whose first execution determines the duration-based EFD retry count.
 const efdCandidates = new Set()
+// Per-declaration dynamic ATR retry count, retained across attempts of the same Jest test object.
+const dynamicAtrRetryCountByTest = new Map()
+// Jest only accepts a suite-wide retry ceiling. Excluded and terminal dynamic failures are
+// temporarily cleared to keep that ceiling from scheduling another retry, then
+// restored before Jest reports the suite result.
+const terminalRetryErrorsByTest = new Map()
+// Custom environments may prevent extensions after their base constructor runs.
+const retryResultHandlerRegistrations = new WeakMap()
 // Tests that are genuinely new (not in known tests list).
 const newTests = new Set()
 const testSuiteJestObjects = new Map()
+const deferredTestSuiteFinishes = new Map()
 const testSuiteDatadogEnvironments = new Map()
 const wrappedJestGlobals = new WeakSet()
+const wrappedJestEsmLoaders = new WeakSet()
 const wrappedJestObjects = new WeakSet()
 const wrappedWorkerInitializers = new WeakSet()
 const publishedRuntimeReferenceErrors = new WeakMap()
+const jestEsmLoggingModulePathsByRuntime = new WeakMap()
+const jestLoggingPackagesByRuntime = new WeakMap()
+const instrumentedJestLoggingModules = new WeakMap()
 const wrappedCoverageReporters = new WeakSet()
 const coverageReporterRequires = new WeakMap()
 const handledJestEvents = new WeakSet()
@@ -227,12 +259,29 @@ const MINIMUM_JEST_TEST_SCHEDULER_VERSION = DD_MAJOR >= 6 ? '>=28.0.0' : '>=27.0
 const MINIMUM_JEST_COVERAGE_BACKFILL_VERSION = '>=28.0.0'
 const atrSuppressedErrors = new Map()
 let hasWarnedDeprecatedJestVersion = false
+let hasWarnedUnsupportedJestTestRunner = false
 let isJestCoverageBackfillSupported = false
 let hasFinishedTestSession = false
 let jestEachBind
 
 // Track quarantined tests whose errors were suppressed, keyed by "suite › testName"
 const quarantinedFailingTests = new Set()
+
+/**
+ * @param {string} suite
+ * @param {string} name
+ * @param {{ mustFail: boolean, noAutoRetry: boolean }|undefined} annotations
+ */
+function getEffectiveManagementProperties (suite, name, annotations) {
+  const properties = testManagementTests?.jest?.suites?.[suite]?.tests?.[name]?.properties
+  if (!properties || !annotations) return properties
+  return {
+    ...properties,
+    disabled: !annotations.mustFail && properties.disabled,
+    quarantined: !annotations.mustFail && properties.quarantined,
+    attempt_to_fix: !annotations.noAutoRetry && properties.attempt_to_fix,
+  }
+}
 
 function getJestRepositoryRoot (readConfigsResult) {
   const configuredRepositoryRoot = readConfigsResult.configs
@@ -248,7 +297,6 @@ function getJestRepositoryRoot (readConfigsResult) {
  * Returns true if the data was sent (worker mode), false if in main process (runInBand).
  *
  * @param {string[]} testNames
- * @returns {boolean}
  */
 function sendQuarantineInfoToMainProcess (testNames) {
   const payload = [JEST_WORKER_QUARANTINE_PAYLOAD_CODE, JSON.stringify(testNames)]
@@ -302,6 +350,20 @@ function warnDeprecatedJestVersion (frameworkVersion) {
   )
 }
 
+/** @param {object[]} configs resolved Jest project configurations */
+function warnIfUnsupportedJestTestRunner (configs) {
+  if (hasWarnedUnsupportedJestTestRunner || !testSessionConfigurationCh.hasSubscribers) return
+
+  const usesUnsupportedTestRunner = getEnvironmentVariable('JEST_JASMINE') === '1' ||
+    configs.some(config => !JEST_CIRCUS_TEST_RUNNER_PATH.test(config.testRunner))
+
+  if (usesUnsupportedTestRunner) {
+    hasWarnedUnsupportedJestTestRunner = true
+    // eslint-disable-next-line no-console
+    console.warn(UNSUPPORTED_JEST_TEST_RUNNER_WARNING)
+  }
+}
+
 function getTestEnvironmentOptions (config) {
   if (config.projectConfig && config.projectConfig.testEnvironmentOptions) { // newer versions
     return config.projectConfig.testEnvironmentOptions
@@ -334,21 +396,21 @@ function getTestStats (testStatuses) {
  *   totalCount: number,
  *   efdFailureCount: number
  * } | undefined} ignoredFailures
- * @returns {string}
  */
 function formatIgnoredFailuresSummary (ignoredFailures) {
   if (!ignoredFailures?.efdFailureCount) return ''
 
-  const items = ignoredFailures.efdNames.map(text => ({ text, suffix: 'Early Flake Detection' }))
-
-  if (items.length === 0) return ''
-
-  const shown = items.slice(0, MAX_IGNORED_TEST_NAMES)
-  const more = items.length - shown.length
+  const shown = ignoredFailures.efdNames.slice(0, MAX_IGNORED_TEST_NAMES)
+  const more = ignoredFailures.efdNames.length - shown.length
   const moreSuffix = more > 0 ? `\n  ... and ${more} more` : ''
-  const formattedItems = shown
-    .map(({ text, suffix }) => `  • ${text}${suffix ? ` (${suffix})` : ''}`)
-    .join('\n') + moreSuffix
+  let formattedItems = ''
+  let isFirstItem = true
+  for (const text of shown) {
+    if (!isFirstItem) formattedItems += '\n'
+    formattedItems += `  • ${text} (Early Flake Detection)`
+    isFirstItem = false
+  }
+  formattedItems += moreSuffix
 
   return `${ignoredFailures.efdFailureCount} test failure(s) were ignored. Exit code set to 0.\n\n${formattedItems}`
 }
@@ -395,9 +457,9 @@ function getAttemptToFixExecutionsFromJestResults (result) {
       ?.tests
     if (!testManagementTestsForSuite) continue
 
-    for (const { fullName, status } of testResults) {
+    for (const { fullName, status, _ddTestAnnotations } of testResults) {
       const testName = removeSeedSuffixFromTestName(fullName)
-      const testManagementTest = testManagementTestsForSuite[testName]?.properties
+      const testManagementTest = getEffectiveManagementProperties(testSuite, testName, _ddTestAnnotations)
       if (!testManagementTest?.attempt_to_fix) continue
       const testStatus = getTestStatusFromJestResult(status) ||
         (status === 'pending' || status === 'todo' ? 'skip' : undefined)
@@ -443,9 +505,9 @@ function recordTestManagementExecutionsFromJestResults (result, quarantineFailur
       ?.tests
     if (!testManagementTestsForSuite) continue
 
-    for (const { fullName, status } of testResults) {
+    for (const { fullName, status, _ddTestAnnotations } of testResults) {
       const testName = removeSeedSuffixFromTestName(fullName)
-      const testManagementTest = testManagementTestsForSuite[testName]?.properties
+      const testManagementTest = getEffectiveManagementProperties(testSuite, testName, _ddTestAnnotations)
       if (!testManagementTest) continue
 
       const name = `${testSuite} › ${testName}`
@@ -506,13 +568,37 @@ function getOriginalConcurrentTest (concurrentTest) {
  *
  * @param {(...args: unknown[]) => unknown} wrappedConcurrentTest
  * @param {(...args: unknown[]) => unknown} originalConcurrentTest
- * @returns {void}
  */
 function setOriginalConcurrentTest (wrappedConcurrentTest, originalConcurrentTest) {
   Object.defineProperty(wrappedConcurrentTest, DD_JEST_CONCURRENT_TEST_ORIGINAL, {
     configurable: true,
     value: originalConcurrentTest,
   })
+}
+
+/**
+ * Stops further retries only after Jest's test-result handlers have observed the failure.
+ *
+ * @param {{ name: string, test?: { errors: unknown[] } }} event
+ */
+function suppressTerminalRetryErrors (event) {
+  if (event.name === 'test_done' && terminalRetryErrorsByTest.has(event.test)) {
+    event.test.errors = []
+  }
+}
+
+/**
+ * Restores terminal failures before custom environments inspect the completed describe block.
+ *
+ * @param {{ name: string }} event
+ */
+function restoreTerminalRetryErrors (event) {
+  if (event.name !== 'run_describe_finish' || terminalRetryErrorsByTest.size === 0) return
+
+  for (const [test, errors] of terminalRetryErrorsByTest) {
+    test.errors = errors
+  }
+  terminalRetryErrorsByTest.clear()
 }
 
 /**
@@ -533,6 +619,7 @@ function getWrappedCustomHandleTestEvent (handleTestEvent, datadogHandleTestEven
   }
 
   const wrappedHandleTestEvent = function (event, state) {
+    restoreTerminalRetryErrors(event)
     const result = handleTestEvent.call(this, event, state)
     const runDatadogHandler = value => {
       if (isDatadogJestEventHandled(event)) return value
@@ -564,7 +651,6 @@ function getWrappedCustomHandleTestEvent (handleTestEvent, datadogHandleTestEven
  * @param {object} test
  * @param {boolean} hasFocusedTests
  * @param {RegExp|undefined} testNamePattern
- * @returns {boolean}
  */
 function isJestTestSkipped (test, hasFocusedTests, testNamePattern) {
   if (
@@ -597,12 +683,22 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
 
   return class DatadogEnvironment extends BaseEnvironment {
     #activeDetachedEfdRetries
+    #boundTestEach = new WeakSet()
+    #describeRetryAttempts
     #detachedEfdRetryConcurrency
     #detachedEfdRetryQueue
     #discardedEfdRetryTests
     #earlyFlakeDetectionRetryPolicy
     #efdRetryGatesByName
+    #expect
     #pendingPre30ConcurrentTests
+    #registeringConcurrentTestState
+    /** @type {Map<object, { finish: (finalStatus?: string) => void, finalStatus: string }>|undefined} */
+    #pendingDescribeRetryFinishes
+    /** @type {(() => void)|undefined} */
+    #restoreSnapshotState
+    /** @type {Set<string>|undefined} */
+    #snapshotTestNames
 
     constructor (config, context) {
       super(config, context)
@@ -633,11 +729,14 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       this.isEarlyFlakeDetectionEnabled = this.testEnvironmentOptions._ddIsEarlyFlakeDetectionEnabled
       this.isFlakyTestRetriesEnabled = this.testEnvironmentOptions._ddIsFlakyTestRetriesEnabled
       this.flakyTestRetriesCount = this.testEnvironmentOptions._ddFlakyTestRetriesCount
+      this.isDynamicAtrEnabled = this.testEnvironmentOptions._ddIsDynamicAtrEnabled
+      this.dynamicAtrBuckets = this.testEnvironmentOptions._ddDynamicAtrBuckets
       this.isDiEnabled = this.testEnvironmentOptions._ddIsDiEnabled
       this.isKnownTestsEnabled = this.testEnvironmentOptions._ddIsKnownTestsEnabled
       this.isTestManagementTestsEnabled = this.testEnvironmentOptions._ddIsTestManagementTestsEnabled
       this.isImpactedTestsEnabled = this.testEnvironmentOptions._ddIsImpactedTestsEnabled
       this.hasConcurrentTests = false
+      this.concurrentTestState = undefined
       this.concurrentTestContexts = new Map()
       this.concurrentTestStates = new WeakMap()
       this.concurrentTestSourceFns = new WeakMap()
@@ -666,10 +765,25 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         }
       }
 
+      this.hasAutomaticRetries = false
+      this.testResultAnnotations = []
+      this.hasExplicitRetries = !!this.global[RETRY_TIMES]
       if (this.isFlakyTestRetriesEnabled) {
         const currentNumRetries = this.global[RETRY_TIMES]
         if (!currentNumRetries) {
-          this.global[RETRY_TIMES] = this.flakyTestRetriesCount
+          this.hasAutomaticRetries = true
+          // When dynamic ATR is enabled, use the max bucket value as the initial count.
+          // The actual duration-based count is computed per test after the first attempt.
+          if (this.isDynamicAtrEnabled) {
+            this.global[RETRY_TIMES] = Math.max(
+              1,
+              this.dynamicAtrBuckets
+                ? Math.max(...this.dynamicAtrBuckets)
+                : this.#earlyFlakeDetectionRetryPolicy.schedulingRetryCount
+            )
+          } else {
+            this.global[RETRY_TIMES] = this.flakyTestRetriesCount
+          }
         }
       }
 
@@ -688,8 +802,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
 
       if (this.isImpactedTestsEnabled) {
         try {
-          const hasImpactedTests = Object.keys(modifiedFiles).length > 0
-          this.modifiedFiles = hasImpactedTests ? modifiedFiles : this.testEnvironmentOptions._ddModifiedFiles
+          this.modifiedFiles = modifiedFiles ?? this.testEnvironmentOptions._ddModifiedFiles
         } catch (e) {
           log.error('Error parsing impacted tests', e)
           this.isImpactedTestsEnabled = false
@@ -725,10 +838,11 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      * Rebuilds serial `test.each` so every generated row function keeps its parameters.
      *
      * @param {Function|undefined} test
-     * @returns {void}
+     * @param {boolean} needsEachError
      */
-    bindTestEach (test) {
-      if (typeof test?.each !== 'function') return
+    bindTestEach (test, needsEachError = false) {
+      if (typeof test?.each !== 'function' || this.#boundTestEach.has(test)) return
+      this.#boundTestEach.add(test)
 
       const bind = this.getJestEachBind()
       if (typeof bind !== 'function') {
@@ -751,6 +865,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         const testParameters = getFormattedJestTestParameters(eachArgs)
         return function (...testArgs) {
           let parameterIndex = 0
+          const sourceTestFn = testArgs[1]
           const eachTest = function (testName, testFn, ...callArgs) {
             const parameters = testParameters?.[parameterIndex++]
             if (parameters !== undefined && typeof testFn === 'function') {
@@ -760,12 +875,24 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
                 getTestParametersString(environment.nameToParams, testName)
               )
             }
+            copyTestAnnotations(sourceTestFn, testFn)
             return test.call(this, testName, testFn, ...callArgs)
           }
-          const eachBind = bind(eachTest).apply(this, eachArgs)
+          const boundTest = bind(eachTest, !needsEachError, needsEachError)
+          const eachBind = boundTest.apply(this, eachArgs)
           return eachBind.apply(this, testArgs)
         }
       }
+    }
+
+    /** @param {Function|undefined} test */
+    bindTestEachGlobals (test) {
+      this.bindTestEach(test)
+      this.bindTestEach(test?.only)
+      this.bindTestEach(test?.skip)
+      this.bindTestEach(test?.failing, true)
+      this.bindTestEach(test?.only?.failing, true)
+      this.bindTestEach(test?.skip?.failing, true)
     }
 
     /**
@@ -773,7 +900,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      * in older Jest versions execute inside their test span context.
      *
      * @param {object} state
-     * @returns {void}
      */
     wrapConcurrentTest (state) {
       this.concurrentTestState = state
@@ -785,7 +911,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      *
      * @param {Function|undefined} test
      * @param {object} state
-     * @returns {void}
      */
     wrapConcurrentTestGlobals (test, state) {
       if (!state) return
@@ -805,12 +930,10 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      * @param {object} target
      * @param {string} methodName
      * @param {object} state
-     * @returns {void}
      */
     wrapConcurrentTestFunction (target, methodName, state) {
       let concurrentTest = target?.[methodName]
-      if (typeof concurrentTest !== 'function') return
-      if (this.wrappedConcurrentTestFunctions.has(concurrentTest)) return
+      if (typeof concurrentTest !== 'function' || this.wrappedConcurrentTestFunctions.has(concurrentTest)) return
 
       const originalConcurrentTest = getOriginalConcurrentTest(concurrentTest)
       if (originalConcurrentTest !== concurrentTest) {
@@ -836,7 +959,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
             sourceTestFn: environment.concurrentTestSourceFns.get(testFn),
             timeout: args[0],
           })
-          return concurrentTest.call(this, testName, wrappedTestFn, ...args)
+          return environment.registerConcurrentTest(concurrentTest, this, testName, wrappedTestFn, ...args)
         }
       })
 
@@ -847,11 +970,29 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
     }
 
     /**
+     * Retains declaration identity when older Circus replaces the supplied callback.
+     *
+     * @param {Function} test
+     * @param {unknown} thisArg
+     * @param {string} testName
+     * @param {Function} testFn
+     * @param {...unknown} args
+     */
+    registerConcurrentTest (test, thisArg, testName, testFn, ...args) {
+      const previous = this.#registeringConcurrentTestState
+      this.#registeringConcurrentTestState = this.concurrentTestStates.get(testFn)
+      try {
+        return test.call(thisArg, testName, testFn, ...args)
+      } finally {
+        this.#registeringConcurrentTestState = previous
+      }
+    }
+
+    /**
      * Rebuilds a concurrent `.each` helper so each generated row calls the wrapped test function.
      *
      * @param {Function} concurrentTest
      * @param {boolean} needsEachError
-     * @returns {void}
      */
     bindConcurrentEach (concurrentTest, needsEachError) {
       if (typeof concurrentTest?.each !== 'function') return
@@ -871,11 +1012,13 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
               environment.appendNameToParams(testName, parameters)
             }
             if (typeof testFn === 'function' && typeof sourceTestFn === 'function') {
+              copyTestAnnotations(sourceTestFn, testFn)
               environment.concurrentTestSourceFns.set(testFn, sourceTestFn)
             }
             return concurrentTest.call(this, testName, testFn, ...callArgs)
           }
-          const eachBind = bind(concurrentEachTest, false, needsEachError).apply(this, eachArgs)
+          const boundTest = bind(concurrentEachTest, false, needsEachError)
+          const eachBind = boundTest.apply(this, eachArgs)
           return eachBind.apply(this, testArgs)
         }
       }
@@ -905,6 +1048,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       const wrappedTestFn = shimmer.wrapFunction(testFn, testFn => function (...args) {
         return environment.runConcurrentTestFn(concurrentTestState, testFn, this, args)
       })
+      copyTestAnnotations(options?.sourceTestFn || testFn, wrappedTestFn)
       this.concurrentTestStates.set(wrappedTestFn, concurrentTestState)
       return wrappedTestFn
     }
@@ -924,10 +1068,12 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
 
       let jestEach
       try {
-        jestEach = createRequire(path.join(this.rootDir, 'package.json'))('jest-each')
+        const requireFromPath = createRequire(path.join(this.rootDir, 'package.json'))
+        jestEach = requireFromPath('jest-each')
       } catch {
         try {
-          jestEach = createRequire(path.join(process.cwd(), 'package.json'))('jest-each')
+          const requireFromPath = createRequire(path.join(process.cwd(), 'package.json'))
+          jestEach = requireFromPath('jest-each')
         } catch {
           jestEach = undefined
         }
@@ -949,9 +1095,8 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
     createConcurrentTestContext (testName, testFn, asyncError, state, options) {
       const testFullName = this.getTestNameFromAddTestEvent({ testName }, state)
       const isNewTest = this.isKnownTestsEnabled && !this.knownTestsForThisSuite?.includes(testFullName)
-      const isAttemptToFix = this.isTestManagementTestsEnabled &&
-        this.testManagementTestsForThisSuite?.attemptToFix?.includes(testFullName)
       const sourceTestFn = options?.sourceTestFn || testFn
+      const policy = this.getTestPolicy(testFullName, sourceTestFn)
       const ctx = {
         name: testFullName,
         suite: this.testSuite,
@@ -963,11 +1108,9 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         isEfdRetry: options?.isEfdRetry === true,
         efdRetryGates: options?.efdRetryGates,
         efdRetryIndex: options?.efdRetryIndex,
-        isAttemptToFix,
+        ...policy,
         isAttemptToFixRetry: options?.isAttemptToFixRetry === true,
         isJestRetry: false,
-        isDisabled: this.testManagementTestsForThisSuite?.disabled?.includes(testFullName),
-        isQuarantined: this.testManagementTestsForThisSuite?.quarantined?.includes(testFullName),
         isModified: options?.isModified ?? this.isTestModified(asyncError, sourceTestFn),
         hasDynamicName: isNewTest && DYNAMIC_NAME_RE.test(testFullName),
         testSuiteAbsolutePath: this.testSuiteAbsolutePath,
@@ -988,13 +1131,12 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      *
      * @param {Error|undefined} asyncError
      * @param {Function|undefined} testFn
-     * @returns {boolean}
      */
     isTestModified (asyncError, testFn) {
       if (!this.isImpactedTestsEnabled || !asyncError || typeof testFn !== 'function') return false
 
       const testStartLine = getTestLineStart(asyncError, this.testSuite)
-      const testEndLine = getTestEndLine(testFn, testStartLine)
+      const testEndLine = getTestEndLine(getTestAnnotations(testFn).source || testFn, testStartLine)
       return isModifiedTest(
         this.testSourceFile,
         testStartLine,
@@ -1026,7 +1168,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      *
      * @param {string} testName
      * @param {object} ctx
-     * @returns {void}
      */
     removeConcurrentTestContext (testName, ctx) {
       const contexts = this.concurrentTestContexts.get(testName)
@@ -1046,7 +1187,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      *
      * @param {string} name
      * @param {unknown[]} params
-     * @returns {void}
      */
     setNameToParams (name, params) {
       this.nameToParams[name] = [...params]
@@ -1057,7 +1197,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      *
      * @param {string} name
      * @param {unknown[]|object} params
-     * @returns {void}
      */
     appendNameToParams (name, params) {
       if (this.nameToParams[name]) {
@@ -1070,7 +1209,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
     /**
      * @param {object} concurrentTestState
      * @param {number|undefined} startedAt
-     * @returns {void}
      */
     completePre30ConcurrentTest (concurrentTestState, startedAt) {
       if (!concurrentTestState.trackEfdCompletion) return
@@ -1111,12 +1249,10 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
     enqueueDetachedEfdRetry (retryGate, ctx, run) {
       /**
        * @param {() => void} resolve
-       * @returns {void}
        */
       const enqueue = (resolve) => {
         /**
          * @param {boolean} shouldRun
-         * @returns {void}
          */
         const onDecision = (shouldRun) => {
           if (!shouldRun) {
@@ -1135,7 +1271,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
           const retry = { ctx, resolve, start }
           /**
            * @param {unknown} error
-           * @returns {void}
            */
           const onRejected = (error) => {
             retry.ctx.detachedEfdRetryError = error
@@ -1194,9 +1329,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       })
     }
 
-    /**
-     * @returns {void}
-     */
     drainDetachedEfdRetries () {
       const queue = this.#detachedEfdRetryQueue
       if (!queue) return
@@ -1213,7 +1345,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
 
     /**
      * @param {DetachedEfdRetry} retry
-     * @returns {void}
      */
     finishDetachedEfdRetry (retry) {
       this.#activeDetachedEfdRetries--
@@ -1226,7 +1357,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      *
      * @param {() => unknown} run
      * @param {(error?: Error) => void} done
-     * @returns {void}
      */
     runCallbackEfdRetry (run, done) {
       let result
@@ -1312,7 +1442,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      * `handleTestEvent` without calling `super.handleTestEvent`.
      *
      * @param {(event: object, state: object) => Promise<void>|void} datadogHandleTestEvent
-     * @returns {void}
      */
     wrapCustomHandleTestEvent (datadogHandleTestEvent) {
       const descriptor = Object.getOwnPropertyDescriptor(this, 'handleTestEvent')
@@ -1380,6 +1509,119 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         }
       } catch (e) {
         log.warn('Error resetting mock state', e)
+      }
+    }
+
+    getSnapshotState () {
+      return this.#expect?.getState?.()?.snapshotState
+    }
+
+    /**
+     * Attributes snapshot increments to the executing test when serial and concurrent bodies can overlap.
+     * Both Jest and image snapshot matchers write this shared counter directly.
+     */
+    #trackQuarantinedSnapshots () {
+      if (!this.hasConcurrentTests || !this.testManagementTestsForThisSuite?.quarantined?.length) return
+
+      const snapshotState = this.getSnapshotState()
+      const descriptor = snapshotState && Object.getOwnPropertyDescriptor(snapshotState, 'unmatched')
+      if (!descriptor?.configurable || typeof descriptor.value !== 'number') return
+
+      let unmatched = descriptor.value
+      try {
+        Object.defineProperty(snapshotState, 'unmatched', {
+          configurable: true,
+          enumerable: descriptor.enumerable,
+          get () { return unmatched },
+          /** @param {number} value */
+          set (value) {
+            const ctx = /** @type {{ unmatchedSnapshots?: number }|undefined} */ (snapshotStorage.getStore())
+            if (ctx?.unmatchedSnapshots !== undefined && value > unmatched) {
+              ctx.unmatchedSnapshots += value - unmatched
+            }
+            unmatched = value
+          },
+        })
+      } catch (error) {
+        log.error('Could not track quarantined Jest snapshots: %s', error)
+        return
+      }
+
+      if (activeSnapshotTrackers++ === 0) testFnCh.bindStore(snapshotStorage)
+      this.#restoreSnapshotState = () => {
+        try {
+          Object.defineProperty(snapshotState, 'unmatched', { ...descriptor, value: unmatched })
+        } catch (error) {
+          log.error('Could not restore Jest snapshot state: %s', error)
+        } finally {
+          if (--activeSnapshotTrackers === 0) testFnCh.unbindStore(snapshotStorage)
+        }
+      }
+    }
+
+    /**
+     * Keeps the snapshot results of a quarantined test from failing the run.
+     *
+     * Jest fails the run on unmatched or obsolete snapshots even when no test failed.
+     *
+     * @param {object} test
+     */
+    ignoreQuarantinedSnapshotResults (test) {
+      const ctx = testContexts.get(test)
+      const unmatchedBeforeTest = ctx?.unmatchedSnapshotsBeforeTest
+      const unmatchedSnapshots = ctx?.unmatchedSnapshots
+      // Jest retries the attempts that still have errors and resets their snapshot results itself.
+      if ((unmatchedBeforeTest === undefined && unmatchedSnapshots === undefined) || test.errors?.length) return
+
+      const snapshotState = this.getSnapshotState()
+      if (!snapshotState) return
+
+      if (unmatchedSnapshots !== undefined) {
+        snapshotState.unmatched -= unmatchedSnapshots
+        ctx.unmatchedSnapshots = 0
+      } else if (snapshotState.unmatched > unmatchedBeforeTest) {
+        snapshotState.unmatched = unmatchedBeforeTest
+      }
+      // Jest's name-based marker can consume other tests' keys, so delete only keys owned by this test.
+      const keys = snapshotState._uncheckedKeys
+      const testNames = this.#snapshotTestNames
+      if (!keys?.delete || !testNames) return
+      const testName = getRawJestTestName(test)
+      const hintPrefix = `${testName}: `
+      for (const key of keys) {
+        const snapshotName = key.slice(0, key.lastIndexOf(' '))
+        if (snapshotName !== testName && !snapshotName.startsWith(hintPrefix)) continue
+        let belongsToAnotherTest = false
+        // Snapshot names do not identify their owner when another registered name matches the same key.
+        for (const name of testNames) {
+          if (name !== testName &&
+            (snapshotName === name || snapshotName.startsWith(`${name}: `))) {
+            belongsToAnotherTest = true
+            break
+          }
+        }
+        if (!belongsToAnotherTest) keys.delete(key)
+      }
+    }
+
+    /**
+     * @param {string} testName
+     * @param {Function|undefined} testFn
+     */
+    getTestPolicy (testName, testFn) {
+      const { mustFail, noAutoRetry } = getTestAnnotations(testFn)
+      const properties = this.isTestManagementTestsEnabled ? this.testManagementTestsForThisSuite : undefined
+      return {
+        mustFail,
+        noAutoRetry,
+        assignedManagementProperties: {
+          isAttemptToFix: !!properties?.attemptToFix?.includes(testName),
+          isDisabled: !!properties?.disabled?.includes(testName),
+          isQuarantined: !!properties?.quarantined?.includes(testName),
+        },
+        isAttemptToFix: !noAutoRetry && !!properties?.attemptToFix?.includes(testName),
+        isDisabled: !mustFail && !!properties?.disabled?.includes(testName),
+        isQuarantined: !mustFail && !!properties?.quarantined?.includes(testName),
       }
     }
 
@@ -1459,7 +1701,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      * Registers retry tests while Jest still accepts additions to the test tree.
      *
      * @param {JestRetryOptions} options
-     * @returns {number}
      */
     retryTest ({
       concurrentTestState: registeredConcurrentTestState,
@@ -1511,7 +1752,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
               timeout,
             }
           )
-          test.call(concurrentTestState.concurrentTestThisArg, testName, retryFn, timeout)
+          this.registerConcurrentTest(test, concurrentTestState.concurrentTestThisArg, testName, retryFn, timeout)
         } else if (this.global.test) {
           const test = mode === 'only' ? this.global.test.only : this.global.test
           // The child-count check below proves Jest added a node, so retries can share the test
@@ -1545,7 +1786,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      * `add_test` dispatch, where Jest would report it as a test file error.
      *
      * @param {JestRetryOptions} retryOptions
-     * @returns {boolean}
      */
     registerRetryTests (retryOptions) {
       // Jest turns later additions into "Cannot add a test after tests have started running".
@@ -1594,7 +1834,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      * @param {string} testName
      * @param {object} executedTest The Jest test node that selected the retry count.
      * @param {number} [retryCount] Retries to keep. Every retry is dropped when omitted.
-     * @returns {number} Retries left to run.
      */
     discardEfdRetries (testName, executedTest, retryCount = 0) {
       const siblings = getTestEntries(executedTest.parent)
@@ -1643,7 +1882,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      * @param {object} describeBlock
      * @param {boolean} hasFocusedTests
      * @param {RegExp|undefined} testNamePattern
-     * @returns {number}
      */
     markPre30ConcurrentTests (describeBlock, hasFocusedTests, testNamePattern) {
       if (describeBlock.mode === 'skip') return 0
@@ -1675,7 +1913,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
     /**
      * @param {object} describeBlock
      * @param {object} state
-     * @returns {void}
      */
     preparePre30ConcurrentTests (describeBlock, state) {
       const testNamePattern = state.testNamePattern
@@ -1693,7 +1930,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
 
     /**
      * @param {object[]} tests
-     * @returns {void}
      */
     orderConcurrentEfdRetries (tests) {
       if (!this.#efdRetryGatesByName) return
@@ -1715,7 +1951,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
     /**
      * @param {string} testName
      * @param {number} durationMs
-     * @returns {void}
      */
     determineEfdRetries (testName, durationMs) {
       if (efdDeterminedRetries.has(testName)) return
@@ -1734,9 +1969,6 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       }
     }
 
-    /**
-     * @returns {void}
-     */
     removeDiscardedEfdRetries () {
       if (!this.#discardedEfdRetryTests) return
 
@@ -1762,21 +1994,23 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      *
      * @param {object} event
      * @param {object} state
-     * @returns {void}
      */
     handleAddTestEvent (event, state) {
       if (event.concurrent) {
         this.hasConcurrentTests = true
+      }
+      const registeredTest = getTestEntries(state.currentDescribeBlock)?.at(-1)
+      if (registeredTest && this.testManagementTestsForThisSuite?.quarantined?.length) {
+        this.#snapshotTestNames ??= new Set()
+        this.#snapshotTestNames.add(getRawJestTestName(registeredTest))
       }
       if (event.failing) {
         return
       }
 
       const testFullName = this.getTestNameFromAddTestEvent(event, state)
-      const concurrentTestContexts = this.concurrentTestContexts.get(testFullName)
       const concurrentTestState = this.concurrentTestStates.get(event.fn) ||
-        concurrentTestContexts?.at(-1)?.concurrentTestState
-      const registeredTest = getTestEntries(state.currentDescribeBlock)?.at(-1)
+        this.#registeringConcurrentTestState
       if (concurrentTestState && registeredTest?.fn === event.fn) {
         testContexts.set(registeredTest, concurrentTestState.ctx)
       }
@@ -1784,10 +2018,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         return
       }
       const isSkipped = event.mode === 'todo' || event.mode === 'skip'
-      const isAttemptToFix = this.isTestManagementTestsEnabled &&
-        this.testManagementTestsForThisSuite?.attemptToFix?.includes(testFullName)
-      const isDisabled = this.isTestManagementTestsEnabled &&
-        this.testManagementTestsForThisSuite?.disabled?.includes(testFullName)
+      const { isAttemptToFix, isDisabled, noAutoRetry } = this.getTestPolicy(testFullName, event.fn)
       if (isAttemptToFix && !isSkipped) {
         retriedTestsToNumAttempts.set(testFullName, 0)
         testsToBeRetried.add(testFullName)
@@ -1821,6 +2052,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       }
 
       if (
+        noAutoRetry ||
         isAttemptToFix ||
         isDisabled ||
         isSkipped ||
@@ -1867,13 +2099,24 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         this.handleAddTestEvent(event, state)
       }
 
+      restoreTerminalRetryErrors(event)
+
       if (super.handleTestEvent) {
         await super.handleTestEvent(event, state)
       }
 
-      if (event.name === 'setup') {
+      if (event.name === 'run_start') {
+        this.#finishPendingDescribeRetries()
+        this.#describeRetryAttempts = undefined
+        this.#trackQuarantinedSnapshots()
+        const registerResultHandler = retryResultHandlerRegistrations.get(this)
+        retryResultHandlerRegistrations.delete(this)
+        registerResultHandler?.()
+      } else if (event.name === 'setup') {
+        this.#expect = event.runtimeGlobals?.expect ?? this.global.expect
         this.wrapConcurrentTest(state)
-        this.bindTestEach(this.global.test)
+        this.wrapConcurrentTestGlobals(event.runtimeGlobals?.test, state)
+        this.bindTestEachGlobals(event.runtimeGlobals?.test ?? this.global.test)
       }
       if (
         event.name === 'run_describe_start' &&
@@ -1883,20 +2126,38 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       ) {
         this.preparePre30ConcurrentTests(event.describeBlock, state)
       }
+      if (event.name === 'describe_retry' && this.#describeRetryAttempts) {
+        const block = event.describeBlock
+        this.#describeRetryAttempts.set(block, (this.#describeRetryAttempts.get(block) ?? 0) + 1)
+        // Replaying a parent gives each nested describe a fresh native retry budget.
+        const blocks = [block]
+        while (blocks.length) {
+          for (const child of blocks.pop().children) {
+            if (child.type !== 'describeBlock') continue
+            this.#describeRetryAttempts.delete(child)
+            blocks.push(child)
+          }
+        }
+      }
       if (event.name === 'concurrent_tests_start') {
         this.orderConcurrentEfdRetries(event.tests)
       } else if (event.name === 'test_start') {
+        const pendingFinish = this.#pendingDescribeRetryFinishes?.get(event.test)
+        if (pendingFinish) {
+          this.#pendingDescribeRetryFinishes?.delete(event.test)
+          // An actual replay makes the preceding execution nonterminal.
+          pendingFinish.finish()
+        }
         const testName = getJestTestName(event.test)
-        let isAttemptToFix = false
-        let isDisabled = false
-        let isQuarantined = false
-        if (this.isTestManagementTestsEnabled) {
-          isAttemptToFix = this.testManagementTestsForThisSuite?.attemptToFix?.includes(testName)
-          isDisabled = this.testManagementTestsForThisSuite?.disabled?.includes(testName)
-          isQuarantined = this.testManagementTestsForThisSuite?.quarantined?.includes(testName)
-          if (!isAttemptToFix && isDisabled) {
-            event.test.mode = 'skip'
-          }
+        const registeredConcurrentTestState = testContexts.get(event.test)?.concurrentTestState
+        const concurrentTestState = this.concurrentTestStates.get(event.test.fn) ||
+          registeredConcurrentTestState
+        // Older Circus replaces concurrent callbacks after registration to schedule their execution.
+        copyTestAnnotations(concurrentTestState?.testFn, event.test.fn)
+        const { isAttemptToFix, isDisabled, isQuarantined, mustFail, noAutoRetry, assignedManagementProperties } =
+          this.getTestPolicy(testName, event.test.fn)
+        if (!isAttemptToFix && isDisabled) {
+          event.test.mode = 'skip'
         }
         if (
           event.test.mode === 'todo' ||
@@ -1905,13 +2166,10 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
           return
         }
 
-        const registeredConcurrentTestState = testContexts.get(event.test)?.concurrentTestState
-        const concurrentTestState = this.concurrentTestStates.get(event.test.fn) ||
-          registeredConcurrentTestState
         let concurrentCtx = concurrentTestState?.ctx
         if (concurrentCtx) {
           this.removeConcurrentTestContext(testName, concurrentCtx)
-        } else {
+        } else if (event.test.concurrent) {
           concurrentCtx = this.getNextConcurrentTestContext(testName)
         }
         if (hasConcurrentTestsStartEvent && concurrentCtx?.efdRetryGates) {
@@ -1953,7 +2211,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
           isNewTest = newTests.has(testName)
         }
 
-        const willRunEfd = this.isEarlyFlakeDetectionEnabled &&
+        const willRunEfd = !noAutoRetry && this.isEarlyFlakeDetectionEnabled &&
           hasEfdRetries(this.#earlyFlakeDetectionRetryPolicy) &&
           (isNewTest || isModified)
         event.test[ATR_RETRY_SUPPRESSION_FLAG] = Boolean(isAttemptToFix || willRunEfd)
@@ -1978,6 +2236,25 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         ctx.isAttemptToFix = isAttemptToFix
         ctx.isAttemptToFixRetry ||= numOfAttemptsToFixRetries > 0
         ctx.isJestRetry = isJestRetry
+        ctx.assignedManagementProperties = assignedManagementProperties
+        ctx.mustFail = mustFail
+        ctx.noAutoRetry = noAutoRetry
+        if (noAutoRetry && state.describeRetryOptions) {
+          ctx.hasDescribeRetryPolicy = false
+          ctx.hasDescribeRetriesRemaining = false
+          for (let block = event.test.parent; block; block = block.parent) {
+            const options = state.describeRetryOptions.get(block)
+            if (!options) continue
+            this.#describeRetryAttempts ??= new WeakMap()
+            ctx.hasDescribeRetryPolicy = true
+            const retryCount = Number.parseInt(options.numRetries, 10) || 0
+            if (retryCount > (this.#describeRetryAttempts.get(block) ?? 0)) {
+              ctx.hasDescribeRetriesRemaining = true
+              break
+            }
+          }
+        }
+        ctx.hadErrorsBeforeExecution = event.test.errors.length > 0
         ctx.isDisabled = isDisabled
         ctx.isQuarantined = isQuarantined
         ctx.isModified = isModified
@@ -1986,6 +2263,13 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         if (concurrentTestState) {
           ctx.concurrentTestState = concurrentTestState
           concurrentTestState.ctx = ctx
+        }
+        if (isQuarantined && !isAttemptToFix && !event.test.concurrent && !ctx.concurrentTestState) {
+          if (this.#restoreSnapshotState) {
+            ctx.unmatchedSnapshots = 0
+          } else if (!this.hasConcurrentTests) {
+            ctx.unmatchedSnapshotsBeforeTest = this.getSnapshotState()?.unmatched
+          }
         }
         testContexts.set(event.test, ctx)
 
@@ -2123,7 +2407,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         let isAttemptToFix = false
         const testName = getJestTestName(event.test)
         if (this.isTestManagementTestsEnabled) {
-          isAttemptToFix = this.testManagementTestsForThisSuite?.attemptToFix?.includes(testName)
+          isAttemptToFix = retryCtx?.isAttemptToFix === true
           if (isAttemptToFix) {
             if (attemptToFixRetriedTestsStatuses.has(testName)) {
               attemptToFixRetriedTestsStatuses.get(testName).push(status)
@@ -2149,6 +2433,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
 
         // The first execution selects how many pre-registered EFD retries remain runnable.
         if (
+          !retryCtx?.noAutoRetry &&
           this.isEarlyFlakeDetectionEnabled &&
           efdCandidates.has(testName) &&
           event.test.invocations === 1 &&
@@ -2161,7 +2446,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         }
 
         const isEfdRetry = retryCtx?.isEfdRetry === true
-        if (efdCandidates.has(testName)) {
+        if (!retryCtx?.noAutoRetry && efdCandidates.has(testName)) {
           let testStatuses = efdTestStatuses.get(testName)
           if (testStatuses) {
             testStatuses.push(status)
@@ -2177,8 +2462,25 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         }
 
         // ATR: set failedAllTests when all auto test retries were exhausted and every attempt failed
-        if (this.isFlakyTestRetriesEnabled && !isAttemptToFix && !isEfdRetry) {
-          const maxRetries = Number(this.global[RETRY_TIMES]) || 0
+        if (this.isFlakyTestRetriesEnabled && !retryCtx?.noAutoRetry && !isAttemptToFix && !isEfdRetry) {
+          // Dynamic ATR: after the first attempt, compute the duration-based retry budget.
+          if (
+            this.isDynamicAtrEnabled &&
+            event.test?.invocations === 1 &&
+            !dynamicAtrRetryCountByTest.has(event.test)
+          ) {
+            const dynamicCount = getDynamicAtrRetryCount(
+              event.test.duration ?? 0,
+              this.#earlyFlakeDetectionRetryPolicy,
+              this.dynamicAtrBuckets
+            )
+            // Jest captures this ceiling when it starts running the describe block.
+            const nativeRetryCount = Math.max(0, Number.parseInt(this.global[RETRY_TIMES], 10) || 0)
+            dynamicAtrRetryCountByTest.set(event.test, Math.min(dynamicCount, nativeRetryCount))
+          }
+          const maxRetries = this.isDynamicAtrEnabled && dynamicAtrRetryCountByTest.has(event.test)
+            ? dynamicAtrRetryCountByTest.get(event.test)
+            : (Number(this.global[RETRY_TIMES]) || 0)
           if (event.test?.invocations === maxRetries + 1 && status === 'fail') {
             failedAllTests = true
           }
@@ -2187,10 +2489,19 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         const promises = {}
         const numRetries = this.global[RETRY_TIMES]
         const numTestExecutions = event.test?.invocations
-        const willBeRetriedByAutoTestRetry = numRetries > 0 && numTestExecutions - 1 < numRetries
+        // Dynamic ATR: use the per-test duration-based count instead of the global flat limit.
+        const suppressAutomaticRetries = retryCtx?.noAutoRetry && !this.hasExplicitRetries
+        const dynamicAtrCount = suppressAutomaticRetries
+          ? 0
+          : this.isDynamicAtrEnabled && !retryCtx?.noAutoRetry && dynamicAtrRetryCountByTest.has(event.test)
+            ? dynamicAtrRetryCountByTest.get(event.test)
+            : undefined
+        const effectiveMaxRetries = dynamicAtrCount === undefined ? numRetries : dynamicAtrCount
+        const willBeRetriedByAutoTestRetry = effectiveMaxRetries > 0 && numTestExecutions - 1 < effectiveMaxRetries
         const isFailedTestReplayAllowed = !this.hasConcurrentTests
         const willBeRetriedByFailedTestReplay = isFailedTestReplayAllowed && willBeRetriedByAutoTestRetry
-        const mightHitBreakpoint = this.isDiEnabled && isFailedTestReplayAllowed && numTestExecutions >= 2
+        const mightHitBreakpoint = !retryCtx?.noAutoRetry && this.isDiEnabled &&
+          isFailedTestReplayAllowed && numTestExecutions >= 2
 
         // For quarantined tests, track failures so the session can be marked as passing later,
         // and suppress errors so Jest does not mark the test suite as failing.
@@ -2202,6 +2513,13 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
             quarantinedFailingTests.add(`${quarantineCtx.suite} › ${quarantineCtx.name}`)
             event.test.errors = []
           }
+        }
+        this.ignoreQuarantinedSnapshotResults(event.test)
+
+        // Quarantine must consume terminal failures before we save errors for Jest's final result.
+        const isTerminalFailure = (dynamicAtrCount !== undefined && failedAllTests) || suppressAutomaticRetries
+        if (isTerminalFailure && event.test.errors?.length) {
+          terminalRetryErrorsByTest.set(event.test, event.test.errors)
         }
 
         const ctx = testContexts.get(event.test)
@@ -2229,7 +2547,9 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
           !!ctx.isModified,
           isEfdRetry,
           isAttemptToFix,
-          numTestExecutions)
+          numTestExecutions,
+          dynamicAtrCount,
+          ctx)
 
         if (status === 'fail') {
           const shouldSetProbe = this.isDiEnabled && willBeRetriedByFailedTestReplay && numTestExecutions === 1
@@ -2247,13 +2567,28 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         }
 
         let isAtrRetry = false
-        if (this.isFlakyTestRetriesEnabled && event.test?.invocations > 1 && !isAttemptToFix && !isEfdRetry) {
+        let hasAutomaticRetries = this.hasAutomaticRetries || dynamicAtrRetryCountByTest.has(event.test)
+        // Describe retries suppress per-test retries throughout the block, including nested describes.
+        for (let block = event.test.parent; block; block = block.parent) {
+          if (state.describeRetryOptions?.has(block)) {
+            hasAutomaticRetries = false
+            break
+          }
+        }
+        if (this.isFlakyTestRetriesEnabled && !ctx.noAutoRetry && hasAutomaticRetries &&
+          event.test?.invocations > 1 && !isAttemptToFix && !isEfdRetry) {
           isAtrRetry = true
         }
 
+        /** @type {{ finish?: (finalStatus?: string) => void }|undefined} */
+        const deferredFinish = ctx.noAutoRetry &&
+          ctx.hasDescribeRetriesRemaining && !finalStatus
+          ? {}
+          : undefined
         testFinishCh.publish({
           ...ctx.currentStore,
           status,
+          deferredFinish,
           testStartLine: getTestLineStart(event.test.asyncError, this.testSuite),
           attemptToFixPassed,
           failedAllTests,
@@ -2263,6 +2598,13 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
           earlyFlakeAbortReason: efdSlowAbortedTests.has(testName) ? 'slow' : undefined,
           promises,
         })
+        if (deferredFinish?.finish) {
+          this.#pendingDescribeRetryFinishes ??= new Map()
+          this.#pendingDescribeRetryFinishes.set(event.test, {
+            finish: deferredFinish.finish,
+            finalStatus: ctx.isQuarantined ? 'skip' : status,
+          })
+        }
 
         if (promises.hitBreakpointPromise) {
           await promises.hitBreakpointPromise
@@ -2274,7 +2616,29 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
           ctx.currentStore = undefined
         }
       } else if (event.name === 'run_finish') {
+        this.#finishPendingDescribeRetries()
+        this.#restoreSnapshotState?.()
+        this.#restoreSnapshotState = undefined
         this.removeDiscardedEfdRetries()
+        // Mirror Circus result ordering, including skipped tests and generated retry entries.
+        const entries = [state.rootDescribeBlock]
+        this.testResultAnnotations = []
+        const appendAnnotations = test => {
+          const { mustFail, noAutoRetry } = getTestAnnotations(test.fn)
+          this.testResultAnnotations.push({ mustFail, noAutoRetry })
+        }
+        while (entries.length) {
+          const entry = entries.pop()
+          if (hasTestsInChildren && entry.type === 'test') {
+            appendAnnotations(entry)
+          } else {
+            // Jest 24/25 report a describe block's own tests before its nested blocks.
+            if (!hasTestsInChildren) {
+              for (const test of entry.tests) appendAnnotations(test)
+            }
+            for (let index = entry.children.length - 1; index >= 0; index--) entries.push(entry.children[index])
+          }
+        }
         for (const [test, errors] of atrSuppressedErrors) {
           // Do not restore errors for non-ATF quarantined tests — they should stay suppressed
           // so Jest doesn't see the failure (prevents --bail from stopping the run).
@@ -2298,6 +2662,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         efdDeterminedRetries.clear()
         efdExpectedExecutions.clear()
         efdSlowAbortedTests.clear()
+        dynamicAtrRetryCountByTest.clear()
         efdCandidates.clear()
         newTests.clear()
         retriedTestsToNumAttempts.clear()
@@ -2321,8 +2686,10 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         } else {
           this.discardEfdRetries(testName, event.test)
         }
+        const policy = this.getTestPolicy(testName, event.test.fn)
         testSkippedCh.publish({
           test: {
+            ...policy,
             name: testName,
             suite: this.testSuite,
             testSourceFile: this.testSourceFile,
@@ -2330,7 +2697,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
             frameworkVersion: jestVersion,
             testStartLine: getTestLineStart(event.test.asyncError, this.testSuite),
           },
-          isDisabled: this.testManagementTestsForThisSuite?.disabled?.includes(testName),
+          isDisabled: policy.isDisabled,
         })
       }
     }
@@ -2353,14 +2720,15 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       return { isEfdEnabled, isEfdActive, isFinalEfdTestExecution, finalStatus }
     }
 
-    getAtrResult ({ status, isEfdRetry, isAttemptToFix, numberOfTestInvocations }) {
+    getAtrResult ({ status, isEfdRetry, isAttemptToFix, numberOfTestInvocations, dynamicAtrRetryCount }) {
+      const maxRetries = dynamicAtrRetryCount ?? Number(this.global[RETRY_TIMES])
       const isAtrEnabled =
         this.isFlakyTestRetriesEnabled &&
         !isEfdRetry &&
         !isAttemptToFix &&
-        Number.isFinite(this.global[RETRY_TIMES])
+        Number.isFinite(maxRetries)
       const isLastAtrRetry =
-        status === 'pass' || numberOfTestInvocations >= (Number(this.global[RETRY_TIMES]) + 1)
+        status === 'pass' || numberOfTestInvocations >= (maxRetries + 1)
       const isFinalAtrTestExecution = isAtrEnabled && isLastAtrRetry
 
       // For ATR: The last execution's status is what the framework reports
@@ -2392,8 +2760,19 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       isModifiedTest,
       isEfdRetry,
       isAttemptToFix,
-      numberOfTestInvocations
+      numberOfTestInvocations,
+      dynamicAtrRetryCount,
+      ctx
     ) {
+      if (ctx.noAutoRetry) {
+        // A sibling failure can replay every test, including passing and quarantined callbacks.
+        if (ctx.hasDescribeRetriesRemaining) return
+        const retryCount = this.hasExplicitRetries ? Number(this.global[RETRY_TIMES]) : 0
+        const hasPendingTestRetry = !ctx.hasDescribeRetryPolicy &&
+          !ctx.hadErrorsBeforeExecution && numberOfTestInvocations <= retryCount
+        if (status === 'fail' && hasPendingTestRetry) return
+        return ctx.isQuarantined ? 'skip' : status
+      }
       const numberOfExecutedRetries = retriedTestsToNumAttempts.get(testName) ?? 0
 
       const efdResult = this.getEfdResult({
@@ -2401,7 +2780,13 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         isNewTest,
         isModifiedTest,
       })
-      const atrResult = this.getAtrResult({ status, isEfdRetry, isAttemptToFix, numberOfTestInvocations })
+      const atrResult = this.getAtrResult({
+        status,
+        isEfdRetry,
+        isAttemptToFix,
+        numberOfTestInvocations,
+        dynamicAtrRetryCount,
+      })
       const attemptToFixResult = this.getAttemptToFixResult({
         testName,
         isAttemptToFix,
@@ -2425,15 +2810,24 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       // If the test is quarantined, regardless of its actual execution result,
       // the final status of its last execution should be reported as 'skip'.
       if (!attemptToFixResult.isAttemptToFixEnabled &&
-        this.isTestManagementTestsEnabled &&
-        this.testManagementTestsForThisSuite?.quarantined?.includes(testName)) {
+        ctx.isQuarantined) {
         return 'skip'
       }
 
       return efdResult.finalStatus || attemptToFixResult.finalStatus || atrResult.finalStatus
     }
 
+    #finishPendingDescribeRetries () {
+      const pendingFinishes = this.#pendingDescribeRetryFinishes
+      if (!pendingFinishes) return
+      this.#pendingDescribeRetryFinishes = undefined
+      for (const { finish, finalStatus } of pendingFinishes.values()) finish(finalStatus)
+    }
+
     teardown () {
+      this.#finishPendingDescribeRetries()
+      this.#restoreSnapshotState?.()
+      this.#restoreSnapshotState = undefined
       if (this._globalProxy?.propertyToValue) {
         for (const [key] of this._globalProxy.propertyToValue) {
           if (typeof key === 'string' && key.startsWith('_dd')) {
@@ -2441,19 +2835,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
           }
         }
       }
-      const clearActiveTestSuite = () => {
-        realSetTimeout(() => {
-          if (activeTestSuiteAbsolutePath === this.testSuiteAbsolutePath) {
-            activeTestSuiteAbsolutePath = undefined
-          }
-        }, 0)
-      }
-      const result = super.teardown()
-      if (result?.then) {
-        return result.finally(clearActiveTestSuite)
-      }
-      clearActiveTestSuite()
-      return result
+      return super.teardown()
     }
   }
 }
@@ -2463,10 +2845,7 @@ function getTestEnvironment (pkg, jestVersion) {
     const wrappedTestEnvironment = getWrappedEnvironment(pkg.default, jestVersion)
     return new Proxy(pkg, {
       get (target, prop) {
-        if (prop === 'default') {
-          return wrappedTestEnvironment
-        }
-        if (prop === 'TestEnvironment') {
+        if (prop === 'default' || prop === 'TestEnvironment') {
           return wrappedTestEnvironment
         }
         return target[prop]
@@ -2487,12 +2866,6 @@ function getRepositoryRootFromContexts (contexts, fallbackRootDir) {
 
 function getRepositoryRootFromTest (test, fallbackRootDir) {
   return getRepositoryRootFromConfig(test?.context?.config, fallbackRootDir)
-}
-
-function hasSkippableSuitesCoverage () {
-  return skippableSuitesCoverage &&
-    typeof skippableSuitesCoverage === 'object' &&
-    Object.keys(skippableSuitesCoverage).length > 0
 }
 
 function shouldCollectJestCoverageForTia () {
@@ -2605,7 +2978,7 @@ function resetLibraryConfiguration () {
   testManagementTests = {}
   testManagementAttemptToFixRetries = 0
   isImpactedTestsEnabled = false
-  modifiedFiles = {}
+  modifiedFiles = undefined
   repositoryRoot = undefined
 }
 
@@ -2627,13 +3000,14 @@ function applySuiteSkipping (originalTests, rootDir, frameworkVersion) {
 
   isSuitesSkipped ||= jestSuitesToRun.suitesToRun.length !== originalTests.length
   numSkippedSuites += jestSuitesToRun.skippedSuites.length
-  skippedSuitesCoverage = isSuitesSkipped && isTiaCoverageBackfillEnabled() && hasSkippableSuitesCoverage()
+  const hasSkippableSuitesCoverage = skippableSuitesCoverage !== undefined
+  skippedSuitesCoverage = isSuitesSkipped && isTiaCoverageBackfillEnabled() && hasSkippableSuitesCoverage
     ? skippableSuitesCoverage
     : {}
   coverageBackfillContexts = isSuitesSkipped && isTiaCoverageBackfillEnabled()
     ? getTestContexts(originalTests)
     : undefined
-  coverageBackfillFiles = isSuitesSkipped && isTiaCoverageBackfillEnabled() && hasSkippableSuitesCoverage()
+  coverageBackfillFiles = isSuitesSkipped && isTiaCoverageBackfillEnabled() && hasSkippableSuitesCoverage
     ? getCoverageBackfillFiles(skippableSuitesCoverage, repositoryRoot, getTestSuitePath)
     : undefined
 
@@ -2651,13 +3025,6 @@ function applySkippedCoverageToJestCoverageMap (coverageMap, rootDir) {
   )
 }
 
-function getSessionFinishError (results) {
-  const numFailedTestSuites = results?.numFailedTestSuites || 0
-  const numFailedTests = results?.numFailedTests || 0
-
-  return new Error(`Failed test suites: ${numFailedTestSuites}. Failed tests: ${numFailedTests}`)
-}
-
 function getTestSessionCoveragePayload (results, fallbackRootDir) {
   const payload = {}
   if (!shouldReportCodeCoverageLinesPct()) return payload
@@ -2671,16 +3038,15 @@ function getTestSessionCoveragePayload (results, fallbackRootDir) {
     if (isSuitesSkipped) {
       applySkippedCoverageToJestCoverageMap(coverageMap, coverageRootDir)
     }
-    payload.testCodeCoverageLinesTotal = getTestCoverageLinesPercentage(
+    const coverageLinesData = getTestCoverageLinesData(
       coverageMap,
       undefined,
-      coverageRootDir
+      coverageRootDir,
+      isTiaCoverageBackfillEnabled()
     )
-    if (isTiaCoverageBackfillEnabled()) {
-      payload.testSessionCoverageFiles = getExecutableFilesFromCoverage(coverageMap).map(({ filename, bitmap }) => ({
-        filename: getTestSuitePath(filename, coverageRootDir),
-        bitmap,
-      }))
+    payload.testCodeCoverageLinesTotal = coverageLinesData.percentage
+    if (coverageLinesData.executableFiles) {
+      payload.testSessionCoverageFiles = coverageLinesData.executableFiles
     }
   } catch {
     // ignore errors
@@ -2729,7 +3095,10 @@ async function waitForTestSessionFinish (payload) {
 
   publishWithCompletion(testSessionFinishCh, payload, onDone)
 
-  const waitingResult = await Promise.race([flushPromise, timeoutPromise])
+  const waitingResult = await Promise.race([
+    Promise.all([flushPromise, getChannelPromise(logSubmissionFlushCh)]),
+    timeoutPromise,
+  ])
 
   if (waitingResult === 'timeout') {
     log.error('Timeout waiting for the tracer to flush')
@@ -2757,7 +3126,7 @@ function getTestSessionFinishPayload (status, error, extra = {}) {
 async function finishBailTestSession (results, fallbackRootDir) {
   await waitForTestSessionFinish(getTestSessionFinishPayload(
     'fail',
-    getSessionFinishError(results),
+    getSessionError(results),
     getTestSessionCoveragePayload(results, fallbackRootDir)
   ))
 }
@@ -2909,7 +3278,9 @@ function searchSourceWrapper (searchSourcePackage, frameworkVersion) {
         getIsFaultyEarlyFlakeDetection(projectSuites, knownTests.jest, earlyFlakeDetectionFaultyThreshold)
 
       if (isFaulty) {
-        log.error('Early flake detection is disabled because the number of new suites is too high.')
+        log.warn(knownTests?.jest
+          ? 'Early flake detection is disabled because the number of new suites is too high.'
+          : 'Early flake detection is disabled because the known tests response does not contain Jest tests.')
         isEarlyFlakeDetectionEnabled = false
         isKnownTestsEnabled = false
         const testEnvironmentOptions = testPaths.tests[0]?.context?.config?.testEnvironmentOptions
@@ -2990,13 +3361,16 @@ function getCliWrapper (isNewJestVersion) {
         knownTestsResponse,
         testManagementTestsResponse,
         skippableSuitesResponse,
+        modifiedFilesResponse,
       } = await getTestOptimizationRequestResults({
         isKnownTestsEnabled,
         isTestManagementTestsEnabled,
         isSuitesSkippingEnabled,
+        isImpactedTestsEnabled,
         getKnownTests: () => getChannelPromise(knownTestsCh),
         getTestManagementTests: () => getChannelPromise(testManagementTestsCh),
         getSkippableSuites: () => getChannelPromise(skippableSuitesCh),
+        getModifiedFiles: () => getChannelPromise(modifiedFilesCh),
       })
 
       if (isKnownTestsEnabled) {
@@ -3022,10 +3396,10 @@ function getCliWrapper (isNewJestVersion) {
             skippableSuitesCoverage: receivedSkippableSuitesCoverage,
           } = skippableSuitesResponse || await getChannelPromise(skippableSuitesCh)
           if (err) {
-            skippableSuitesCoverage = {}
+            skippableSuitesCoverage = undefined
           } else {
             skippableSuites = receivedSkippableSuites
-            skippableSuitesCoverage = receivedSkippableSuitesCoverage || {}
+            skippableSuitesCoverage = receivedSkippableSuitesCoverage
           }
           skippedSuitesCoverage = {}
         } catch (err) {
@@ -3051,7 +3425,8 @@ function getCliWrapper (isNewJestVersion) {
 
       if (isImpactedTestsEnabled) {
         try {
-          const { err, modifiedFiles: receivedModifiedFiles } = await getChannelPromise(modifiedFilesCh)
+          const { err, modifiedFiles: receivedModifiedFiles } =
+            modifiedFilesResponse || await getChannelPromise(modifiedFilesCh)
           if (!err) {
             modifiedFiles = receivedModifiedFiles
           }
@@ -3066,12 +3441,22 @@ function getCliWrapper (isNewJestVersion) {
         frameworkVersion: jestVersion,
       })
 
-      const result = await runCLI.apply(this, arguments)
+      let result
+      try {
+        result = await runCLI.apply(this, arguments)
+      } catch (error) {
+        try {
+          await waitForTestSessionFinish(getTestSessionFinishPayload('fail', error))
+        } catch (finalizationError) {
+          log.error('Jest test session finalization error: %s', finalizationError)
+        }
+        throw error
+      }
 
       const {
         results: {
-          numFailedTestSuites,
           numFailedTests,
+          numPassedTests,
           numRuntimeErrorTestSuites = 0,
           numTotalTests,
           numTotalTestSuites,
@@ -3147,26 +3532,21 @@ function getCliWrapper (isNewJestVersion) {
         const failedTests = result
           .results
           .testResults.flatMap(({ testResults, testFilePath: testSuiteAbsolutePath }) => (
-            testResults.map(({ fullName: testName, status }) => (
+            testResults.map(({ fullName: testName, status, _ddTestAnnotations }) => (
               {
                 // Strip seed suffix so the name matches what was reported via TEST_NAME.
                 testName: removeSeedSuffixFromTestName(testName),
                 testSuiteAbsolutePath,
                 status,
+                _ddTestAnnotations,
               }
             ))
           ))
           .filter(({ status }) => status === 'failed')
 
-        for (const { testName, testSuiteAbsolutePath } of failedTests) {
+        for (const { testName, testSuiteAbsolutePath, _ddTestAnnotations } of failedTests) {
           const testSuite = getTestSuitePath(testSuiteAbsolutePath, result.globalConfig.rootDir)
-          const testManagementTest = testManagementTests
-            ?.jest
-            ?.suites
-            ?.[testSuite]
-            ?.tests
-            ?.[testName]
-            ?.properties
+          const testManagementTest = getEffectiveManagementProperties(testSuite, testName, _ddTestAnnotations)
           if (testManagementTest?.quarantined && !testManagementTest?.attempt_to_fix) {
             numFailedQuarantinedTests++
             quarantineIgnoredNames.push(`${testSuite} › ${testName}`)
@@ -3242,14 +3622,19 @@ function getCliWrapper (isNewJestVersion) {
 
       // Determine session status after EFD and quarantine checks have potentially modified success
       let status, error
+      const hasExecutedTests = numPassedTests > 0 || numFailedTests > 0 || numSuppressedQuarantinedTests > 0
+      const testSessionEmptyReason = result.results.success && !hasExecutedTests
+        ? (numTotalTests > 0 || isSuitesSkipped ? 'all_tests_skipped' : 'zero_tests')
+        : undefined
       if (result.results.success) {
-        status = numTotalTests === 0 && numTotalTestSuites === 0 ? 'skip' : 'pass'
+        status = testSessionEmptyReason ? 'skip' : 'pass'
       } else {
         status = 'fail'
-        error = new Error(`Failed test suites: ${numFailedTestSuites}. Failed tests: ${numFailedTests}`)
+        error = getSessionError(result.results)
       }
 
       await waitForTestSessionFinish(getTestSessionFinishPayload(status, error, {
+        testSessionEmptyReason,
         ...getTestSessionCoveragePayload(result.results, result.globalConfig?.rootDir),
       }))
 
@@ -3280,21 +3665,47 @@ function shouldWaitForTestSuiteFinish (environment) {
 }
 
 /**
- * @param {Record<string, unknown>} payload
- * @param {boolean} waitForFinish
+ * @param {string} testSuiteAbsolutePath
  */
-function publishTestSuiteFinish (payload, waitForFinish) {
+function finishTestSuiteAfterRun (testSuiteAbsolutePath) {
+  const clearActiveTestSuite = () => {
+    realSetTimeout(() => {
+      if (activeTestSuiteAbsolutePath === testSuiteAbsolutePath) {
+        activeTestSuiteAbsolutePath = undefined
+      }
+    }, 0)
+  }
+  const payload = deferredTestSuiteFinishes.get(testSuiteAbsolutePath)
+  deferredTestSuiteFinishes.delete(testSuiteAbsolutePath)
+  if (payload) {
+    return getChannelPromise(testSuiteFinishCh, { ...payload, waitForFinish: true })
+      .finally(clearActiveTestSuite)
+  }
+  return clearActiveTestSuite()
+}
+
+tracingChannel('orchestrion:jest-runner:runTestInternal').end.subscribe((message) => {
+  const ctx = /** @type {{ arguments: [string, ...unknown[]], result: Promise<unknown> }} */ (message)
+  const [testSuiteAbsolutePath] = ctx.arguments
+  // Jest's runner awaits the complete custom teardown before this promise settles.
+  ctx.result = ctx.result.finally(() => finishTestSuiteAfterRun(testSuiteAbsolutePath))
+})
+
+for (const hook of getHooks('jest-runner').values()) addHook(hook, moduleExports => moduleExports)
+
+/**
+ * @param {Record<string, unknown>} payload
+ * @param {InstanceType<ReturnType<typeof getWrappedEnvironment>>} environment
+ */
+function publishTestSuiteFinish (payload, environment) {
   if (!testSuiteFinishCh.hasSubscribers) return
 
-  if (!waitForFinish) {
-    testSuiteFinishCh.publish(payload)
+  if (shouldWaitForTestSuiteFinish(environment)) {
+    deferredTestSuiteFinishes.set(environment.testSuiteAbsolutePath, payload)
     return
   }
 
-  return getChannelPromise(testSuiteFinishCh, {
-    ...payload,
-    waitForFinish,
-  })
+  testSuiteFinishCh.publish(payload)
 }
 
 function cleanupTestSuiteState (testSuiteAbsolutePath) {
@@ -3306,7 +3717,6 @@ function cleanupTestSuiteState (testSuiteAbsolutePath) {
  * Rechecks custom handlers after Jest has finished constructing the environment.
  *
  * @param {object} environment
- * @returns {void}
  */
 function wrapEnvironmentCustomHandleTestEvent (environment) {
   const datadogHandleTestEvent = environment[DD_JEST_HANDLE_TEST_EVENT_DATADOG]
@@ -3410,7 +3820,7 @@ addHook({
   versions: [DD_MAJOR >= 6 ? '>=28.0.0' : '>=26.6.2'],
 }, coverageReporterWrapper)
 
-function jestAdapterWrapper (jestAdapter, jestVersion) {
+function jestAdapterWrapper (jestAdapter, jestVersion, isIitm, hookMeta) {
   const adapter = jestAdapter.default ?? jestAdapter
   const newAdapter = shimmer.wrapFunction(adapter, adapter => function (...args) {
     const environment = args[2]
@@ -3419,6 +3829,18 @@ function jestAdapterWrapper (jestAdapter, jestVersion) {
     }
 
     wrapEnvironmentCustomHandleTestEvent(environment)
+
+    if (environment.isFlakyTestRetriesEnabled) {
+      // Register at run_start, after Circus installs its per-test reporter and snapshot handlers.
+      retryResultHandlerRegistrations.set(environment, () => {
+        if (satisfies(jestVersion, '>=30.0.0')) {
+          environment.global[Symbol.for('EVENT_HANDLERS')].push(suppressTerminalRetryErrors)
+        } else {
+          const circusState = args[3].requireInternalModule(path.join(hookMeta.moduleBaseDir, 'build/state.js'))
+          circusState.addEventHandler(suppressTerminalRetryErrors)
+        }
+      })
+    }
 
     testSuiteStartCh.publish({
       testSuite: environment.testSuite,
@@ -3429,6 +3851,9 @@ function jestAdapterWrapper (jestAdapter, jestVersion) {
       testSuiteAbsolutePath: environment.testSuiteAbsolutePath,
     })
     return adapter.apply(this, args).then(suiteResults => {
+      for (const [index, result] of suiteResults.testResults.entries()) {
+        result._ddTestAnnotations = environment.testResultAnnotations?.[index]
+      }
       const { numFailingTests, skipped, failureMessage: errorMessage } = suiteResults
       let status = 'pass'
       if (skipped) {
@@ -3460,48 +3885,24 @@ function jestAdapterWrapper (jestAdapter, jestVersion) {
           testSuiteAbsolutePath: environment.testSuiteAbsolutePath,
         })
       }
-      const waitForFinish = shouldWaitForTestSuiteFinish(environment)
       const finishPayload = {
         status,
         errorMessage,
         testSuiteAbsolutePath: environment.testSuiteAbsolutePath,
       }
-      if (waitForFinish) {
-        const finishPromise = publishTestSuiteFinish(finishPayload, waitForFinish)
-        if (finishPromise) {
-          return finishPromise.then(() => {
-            // Cleanup per-suite state to avoid memory leaks
-            cleanupTestSuiteState(environment.testSuiteAbsolutePath)
-
-            return suiteResults
-          })
-        }
-      }
-      publishTestSuiteFinish(finishPayload, waitForFinish)
+      publishTestSuiteFinish(finishPayload, environment)
 
       // Cleanup per-suite state to avoid memory leaks
       cleanupTestSuiteState(environment.testSuiteAbsolutePath)
 
       return suiteResults
     }).catch(error => {
-      const waitForFinish = shouldWaitForTestSuiteFinish(environment)
       const finishPayload = {
         status: 'fail',
         error,
         testSuiteAbsolutePath: environment.testSuiteAbsolutePath,
       }
-      if (waitForFinish) {
-        const finishPromise = publishTestSuiteFinish(finishPayload, waitForFinish)
-        if (finishPromise) {
-          return finishPromise.then(() => {
-            // Cleanup per-suite state to avoid memory leaks
-            cleanupTestSuiteState(environment.testSuiteAbsolutePath)
-
-            throw error
-          })
-        }
-      }
-      publishTestSuiteFinish(finishPayload, waitForFinish)
+      publishTestSuiteFinish(finishPayload, environment)
 
       // Cleanup per-suite state to avoid memory leaks
       cleanupTestSuiteState(environment.testSuiteAbsolutePath)
@@ -3531,6 +3932,7 @@ addHook({
 }, jestAdapterWrapper)
 
 function configureTestEnvironment (readConfigsResult) {
+  warnIfUnsupportedJestTestRunner(readConfigsResult.configs)
   repositoryRoot = getJestRepositoryRoot(readConfigsResult)
   isUserCodeCoverageEnabled = !!readConfigsResult.globalConfig.collectCoverage
   const isCodeCoverageEnabledBecauseOfUs = shouldCollectJestCoverageForTia() && !isUserCodeCoverageEnabled
@@ -3612,6 +4014,8 @@ const DD_TEST_ENVIRONMENT_OPTION_KEYS = [
   '_ddTestCodeCoverageEnabled',
   '_ddIsFlakyTestRetriesEnabled',
   '_ddFlakyTestRetriesCount',
+  '_ddIsDynamicAtrEnabled',
+  '_ddDynamicAtrBuckets',
   '_ddItrSkippingEnabledTags',
   '_ddIsDiEnabled',
   '_ddIsKnownTestsEnabled',
@@ -3720,6 +4124,27 @@ if (DD_MAJOR < 6) {
   }, jestConfigSyncWrapper)
 }
 
+const JEST_LOGGING_LIBRARIES = new Set([
+  'bunyan',
+  'pino',
+  'winston',
+])
+const disabledJestInstrumentations = new Set(
+  getValueFromEnvSources('DD_TRACE_DISABLED_INSTRUMENTATIONS')?.split(',')
+)
+
+addHook({
+  name: '@jest/console',
+  versions: [MINIMUM_JEST_VERSION],
+}, jestConsole => {
+  const isConsoleDisabled = disabledJestInstrumentations.has('console') ||
+    disabledJestInstrumentations.has('node:console')
+  if (!isConsoleDisabled && consoleLogSubmissionCh.hasSubscribers) {
+    require('./console').wrapJestConsole(jestConsole)
+  }
+  return jestConsole
+})
+
 const LIBRARIES_BYPASSING_JEST_REQUIRE_ENGINE = new Set([
   'selenium-webdriver',
   'selenium-webdriver/chrome',
@@ -3728,15 +4153,13 @@ const LIBRARIES_BYPASSING_JEST_REQUIRE_ENGINE = new Set([
   'selenium-webdriver/firefox',
   'selenium-webdriver/ie',
   'selenium-webdriver/chromium',
-  'winston',
 ])
 
-function recordMockedFile (suiteFilePath, moduleName) {
+function recordMockedFile (suiteFilePath, moduleName, from = suiteFilePath) {
   if (!suiteFilePath || typeof moduleName !== 'string') return
 
   const existingMockedFiles = testSuiteMockedFiles.get(suiteFilePath) || []
-  const suiteDir = path.dirname(suiteFilePath)
-  const mockPath = path.resolve(suiteDir, moduleName)
+  const mockPath = path.resolve(path.dirname(from), moduleName)
   existingMockedFiles.push(mockPath)
   testSuiteMockedFiles.set(suiteFilePath, existingMockedFiles)
 }
@@ -3771,16 +4194,27 @@ function getMockedFiles (suiteFilePath) {
   return staticMockedFiles
 }
 
-function wrapJestObject (jestObject, suiteFilePath) {
+function wrapJestObject (jestObject, suiteFilePath, from = suiteFilePath) {
   if (!jestObject || !suiteFilePath || wrappedJestObjects.has(jestObject)) return
 
   testSuiteJestObjects.set(suiteFilePath, jestObject)
   wrappedJestObjects.add(jestObject)
 
+  // retryTimes is created per runtime, so wrap the returned public API object.
+  shimmer.wrap(jestObject, 'retryTimes', retryTimes => function () {
+    const environment = testSuiteDatadogEnvironments.get(suiteFilePath)
+    const setsDescribeRetries = arguments[1]?.entireDescribe &&
+      typeof environment?.global[RETRY_TIMES_SETTER] === 'function'
+    // Older Jest versions ignore entireDescribe and still replace the global budget.
+    if (environment && !setsDescribeRetries) {
+      environment.hasExplicitRetries = true
+      environment.hasAutomaticRetries = false
+    }
+    return retryTimes.apply(this, arguments)
+  })
+
   shimmer.wrap(jestObject, 'mock', mock => function (moduleName) {
-    // If the library is mocked with `jest.mock`, we don't want to bypass jest's own require engine
-    LIBRARIES_BYPASSING_JEST_REQUIRE_ENGINE.delete(moduleName)
-    recordMockedFile(suiteFilePath, moduleName)
+    recordMockedFile(suiteFilePath, moduleName, from)
     return mock.apply(this, arguments)
   })
 }
@@ -3794,13 +4228,14 @@ function wrapJestGlobalsForRuntime (runtime) {
   wrappedJestGlobals.add(jestGlobals)
   shimmer.wrap(jestGlobals, 'jestObjectFor', jestObjectFor => function (from) {
     const jestObject = jestObjectFor.apply(this, arguments)
-    wrapJestObject(jestObject, from)
+    wrapJestObject(jestObject, runtime._testPath || from, from)
     return jestObject
   })
 }
 
 function wrapConcurrentJestGlobalsForRuntime (runtime, jestGlobals) {
   const environment = testSuiteDatadogEnvironments.get(runtime?._testPath)
+  environment?.bindTestEachGlobals(jestGlobals?.test)
   environment?.wrapConcurrentTestGlobals(jestGlobals?.test, environment.concurrentTestState)
 }
 
@@ -3862,6 +4297,217 @@ function requireOutsideJestRequireEngine (runtime, moduleName) {
   return require(moduleName)
 }
 
+/**
+ * @param {object} runtime
+ * @param {string} from
+ * @param {string} moduleName
+ */
+function recordJestEsmLoggingModulePath (runtime, from, moduleName) {
+  if (
+    typeof from !== 'string' ||
+    !JEST_LOGGING_LIBRARIES.has(moduleName) ||
+    disabledJestInstrumentations.has(moduleName)
+  ) return
+
+  let pathsByParent = jestEsmLoggingModulePathsByRuntime.get(runtime)
+  if (!pathsByParent) {
+    pathsByParent = new Map()
+    jestEsmLoggingModulePathsByRuntime.set(runtime, pathsByParent)
+  }
+
+  let modulePaths = pathsByParent.get(from)
+  if (!modulePaths) {
+    modulePaths = new Map()
+    pathsByParent.set(from, modulePaths)
+  }
+  if (modulePaths.has(moduleName)) return
+
+  try {
+    modulePaths.set(moduleName, createRequire(from).resolve(moduleName))
+  } catch {
+    modulePaths.set(moduleName, undefined)
+  }
+}
+
+/**
+ * @param {object} runtime
+ * @param {string} from
+ * @param {string} modulePath
+ * @returns {string | undefined}
+ */
+function getJestEsmLoggingModuleName (runtime, from, modulePath) {
+  const modulePaths = jestEsmLoggingModulePathsByRuntime.get(runtime)?.get(from)
+  if (!modulePaths) return
+
+  for (const [moduleName, resolvedPath] of modulePaths) {
+    if (resolvedPath === modulePath) return moduleName
+  }
+}
+
+/**
+ * @param {object} runtime
+ */
+function wrapJestEsmLoader (runtime) {
+  const esmLoader = runtime?.esmLoader
+  if (!esmLoader || wrappedJestEsmLoaders.has(esmLoader)) return
+
+  wrappedJestEsmLoaders.add(esmLoader)
+  if (typeof esmLoader.resolveModule === 'function') {
+    shimmer.wrap(esmLoader, 'resolveModule', resolveModule => function (moduleName, from) {
+      recordJestEsmLoggingModulePath(runtime, from, moduleName)
+      return resolveModule.apply(this, arguments)
+    })
+  }
+  if (typeof esmLoader.resolveSpecifierForSyncGraph === 'function') {
+    shimmer.wrap(
+      esmLoader,
+      'resolveSpecifierForSyncGraph',
+      resolveSpecifier => function (from, moduleName) {
+        recordJestEsmLoggingModulePath(runtime, from, moduleName)
+        return resolveSpecifier.apply(this, arguments)
+      }
+    )
+  }
+}
+
+/**
+ * @param {object} runtime
+ * @param {string} from
+ * @param {string} moduleName
+ * @returns {string | undefined}
+ */
+function getJestBypassModulePath (runtime, from, moduleName) {
+  if (typeof from !== 'string' || typeof moduleName !== 'string') return
+
+  if (!LIBRARIES_BYPASSING_JEST_REQUIRE_ENGINE.has(moduleName)) {
+    // Keep the native fallback for logging packages that cannot be instrumented in Jest's realm, such as a
+    // package-name-preserving symlink whose target is a user wrapper rather than the package itself.
+    if (path.isAbsolute(moduleName) && getJestEsmLoggingModuleName(runtime, from, moduleName)) return moduleName
+    if (!JEST_LOGGING_LIBRARIES.has(moduleName) || disabledJestInstrumentations.has(moduleName)) return
+  }
+
+  try {
+    let jestModulePath
+    if (typeof runtime._resolveCjsModule === 'function') {
+      jestModulePath = runtime._resolveCjsModule(from, moduleName)
+    } else if (typeof runtime.cjsLoader?.resolution?.resolveCjs === 'function') {
+      jestModulePath = runtime.cjsLoader.resolution.resolveCjs(from, moduleName)
+    } else {
+      // Jest 24-27 uses this name for its synchronous CommonJS resolver.
+      jestModulePath = runtime._resolveModule(from, moduleName)
+    }
+    if (jestModulePath === createRequire(from).resolve(moduleName)) return jestModulePath
+  } catch {
+    // Let Jest produce its own resolution error or load a resolver-only module.
+  }
+}
+
+/**
+ * @param {object} runtime
+ * @param {string} from
+ * @param {string} moduleName
+ */
+function resolveJestModulePath (runtime, from, moduleName) {
+  if (path.isAbsolute(moduleName)) return moduleName
+
+  if (typeof runtime._resolveCjsModule === 'function') {
+    return runtime._resolveCjsModule(from, moduleName)
+  } else if (typeof runtime.cjsLoader?.resolution?.resolveCjs === 'function') {
+    return runtime.cjsLoader.resolution.resolveCjs(from, moduleName)
+  }
+  return runtime._resolveModule(from, moduleName)
+}
+
+/**
+ * @param {object} runtime
+ * @param {string} from
+ * @param {string} moduleName
+ * @returns {{ name: string, path: string, version: string } | undefined}
+ */
+function getJestLoggingPackage (runtime, from, moduleName) {
+  if (typeof from !== 'string' || typeof moduleName !== 'string') return
+
+  const directModuleName = JEST_LOGGING_LIBRARIES.has(moduleName) && !disabledJestInstrumentations.has(moduleName)
+    ? moduleName
+    : getJestEsmLoggingModuleName(runtime, from, moduleName)
+  const packages = jestLoggingPackagesByRuntime.get(runtime)
+  let containingPackage
+  if (!directModuleName) {
+    if (!packages) return
+
+    const normalizedFrom = from.replaceAll(path.sep, '/')
+    for (const [packageRoot, loggingPackage] of packages) {
+      if (normalizedFrom.startsWith(`${packageRoot}/`)) {
+        containingPackage = { packageRoot, ...loggingPackage }
+        break
+      }
+    }
+    if (!containingPackage) return
+  }
+
+  try {
+    const modulePath = resolveJestModulePath(runtime, from, moduleName)
+    const normalizedModulePath = modulePath.replaceAll(path.sep, '/')
+
+    if (directModuleName) {
+      if (modulePath !== createRequire(from).resolve(directModuleName)) return
+
+      const nodeModulesPath = `/node_modules/${directModuleName}/`
+      const packagePathIndex = normalizedModulePath.lastIndexOf(nodeModulesPath)
+      if (packagePathIndex === -1) return
+
+      const packageRoot = normalizedModulePath.slice(0, packagePathIndex + nodeModulesPath.length - 1)
+      const { version } = JSON.parse(readFileSync(`${packageRoot}/package.json`, 'utf8'))
+      if (typeof version !== 'string') return
+
+      let runtimePackages = packages
+      if (!runtimePackages) {
+        runtimePackages = new Map()
+        jestLoggingPackagesByRuntime.set(runtime, runtimePackages)
+      }
+      runtimePackages.set(packageRoot, { name: directModuleName, version })
+      return { name: directModuleName, path: directModuleName, version }
+    }
+
+    const { packageRoot, name, version } = containingPackage
+    if (!normalizedModulePath.startsWith(`${packageRoot}/`)) return
+
+    const modulePathWithinPackage = normalizedModulePath.slice(packageRoot.length + 1)
+    return { name, path: `${name}/${modulePathWithinPackage}`, version }
+  } catch {
+    // Let Jest load unresolved, resolver-only, or virtual modules without instrumentation.
+  }
+}
+
+/**
+ * @param {unknown} moduleExports
+ * @param {{ name: string, path: string, version: string } | undefined} loggingPackage
+ * @returns {unknown}
+ */
+function instrumentJestLoggingModule (moduleExports, loggingPackage) {
+  if (!loggingPackage || (typeof moduleExports !== 'object' && typeof moduleExports !== 'function')) {
+    return moduleExports
+  }
+  if (moduleExports === null) return moduleExports
+
+  const instrumentedModule = instrumentedJestLoggingModules.get(moduleExports)
+  if (instrumentedModule) return instrumentedModule
+
+  const payload = {
+    module: moduleExports,
+    package: loggingPackage.name,
+    path: loggingPackage.path,
+    version: loggingPackage.version,
+  }
+  // Apply the regular instrumentation after Jest has evaluated the module so its built-ins stay in Jest's realm.
+  bundlerLoadCh.publish(payload)
+  instrumentedJestLoggingModules.set(moduleExports, payload.module)
+  if (payload.module && (typeof payload.module === 'object' || typeof payload.module === 'function')) {
+    instrumentedJestLoggingModules.set(payload.module, payload.module)
+  }
+  return payload.module
+}
+
 function formatDefaultStackTrace (error, structuredStackTrace) {
   const errorString = Error.prototype.toString.call(error)
   if (structuredStackTrace.length === 0) return errorString
@@ -3875,20 +4521,50 @@ addHook({
 }, (runtimePackage) => {
   const Runtime = runtimePackage.default ?? runtimePackage
 
+  // Older Jest versions build the ESM @jest/globals module from this runtime getter.
+  if (typeof Runtime.prototype.getGlobalsFromEnvironment === 'function') {
+    shimmer.wrap(Runtime.prototype, 'getGlobalsFromEnvironment', getGlobals => function () {
+      const globals = getGlobals.apply(this, arguments)
+      wrapConcurrentJestGlobalsForRuntime(this, globals)
+      return globals
+    })
+  }
+
   if (typeof Runtime.prototype._createJestObjectFor === 'function') {
     shimmer.wrap(Runtime.prototype, '_createJestObjectFor', _createJestObjectFor => function (from) {
       const result = _createJestObjectFor.apply(this, arguments)
-      const suiteFilePath = this._testPath || from
+      const suiteFilePath = this._testPath || this._environment?.testSuiteAbsolutePath || from
 
-      wrapJestObject(result, suiteFilePath)
+      wrapJestObject(result, suiteFilePath, from)
       return result
+    })
+  }
+
+  // Jest 28 through 30.3 keeps ESM dependency resolution on Runtime itself.
+  if (typeof Runtime.prototype.resolveModule === 'function') {
+    shimmer.wrap(Runtime.prototype, 'resolveModule', resolveModule => function (moduleName, from) {
+      recordJestEsmLoggingModulePath(this, from, moduleName)
+      return resolveModule.apply(this, arguments)
+    })
+  }
+
+  if (typeof Runtime.prototype.unstable_importModule === 'function') {
+    shimmer.wrap(Runtime.prototype, 'unstable_importModule', importModule => function () {
+      wrapJestEsmLoader(this)
+      return importModule.apply(this, arguments)
     })
   }
 
   shimmer.wrap(Runtime.prototype, 'requireModule', requireModule => function (from, moduleName) {
     wrapJestGlobalsForRuntime(this)
     try {
-      const returnedValue = requireModule.apply(this, arguments)
+      const loggingPackage = getJestLoggingPackage(this, from, moduleName)
+      // Jest calls requireModule only after deciding that the module should not be mocked.
+      const bypassModulePath = loggingPackage ? undefined : getJestBypassModulePath(this, from, moduleName)
+      let returnedValue = bypassModulePath
+        ? requireOutsideJestRequireEngine(this, bypassModulePath)
+        : requireModule.apply(this, arguments)
+      returnedValue = instrumentJestLoggingModule(returnedValue, loggingPackage)
       if (moduleName === '@jest/globals') {
         wrapConcurrentJestGlobalsForRuntime(this, returnedValue)
       }
@@ -3917,11 +4593,6 @@ addHook({
       return formatDefaultStackTrace(error, filteredStackTrace)
     }
     try {
-      // TODO: do this for every library that we instrument
-      if (LIBRARIES_BYPASSING_JEST_REQUIRE_ENGINE.has(moduleName)) {
-        // To bypass jest's own require engine
-        return requireOutsideJestRequireEngine(this, moduleName)
-      }
       let returnedValue
       try {
         returnedValue = requireModuleOrMock.apply(this, arguments)
@@ -3980,8 +4651,8 @@ function onMessageWrapper (onMessage) {
 
     const [code, data] = response
     if (code === JEST_WORKER_TRACE_PAYLOAD_CODE) { // datadog trace payload
-      collectDynamicNamesFromTraces(data, newTestsWithDynamicNames)
-      workerReportTraceCh.publish(data)
+      collectTestOptimizationSummariesFromTraces(data, { newTestsWithDynamicNames })
+      workerReportTraceCh.publish({ traces: data })
       return
     }
     if (code === JEST_WORKER_COVERAGE_PAYLOAD_CODE) { // datadog coverage payload
@@ -4019,10 +4690,7 @@ function sendWrapper (send) {
       // In here we modify the `config.testEnvironmentOptions` to include the known tests for the suite.
       // This way the suite only knows about the tests that are part of it.
       const args = request.at(-1)
-      if (args.length > 1) {
-        return send.apply(this, arguments)
-      }
-      if (!args[0]?.config) {
+      if (args.length > 1 || !args[0]?.config) {
         return send.apply(this, arguments)
       }
       const [{ globalConfig, config, path: testSuiteAbsolutePath }] = args

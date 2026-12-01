@@ -2,8 +2,7 @@
 
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
-
-const axios = require('axios')
+const { Readable } = require('node:stream')
 
 const { after, afterEach, before, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
@@ -17,14 +16,19 @@ const {
   cookieParser,
   incomingHttpRequestStart,
   incomingHttpRequestEnd,
+  fastifyRequestHandle,
   passportVerify,
   passportUser,
   expressSession,
   queryParser,
   nextBodyParsed,
   nextQueryParsed,
+  nextResponseBody,
+  nextJsonResponse,
+  nextAppRouteResponse,
   expressProcessParams,
   routerParam,
+  routerRouteCreate,
   responseBody,
   responseWriteHead,
   responseSetHeader,
@@ -37,6 +41,7 @@ const telemetryMetrics = require('../../src/telemetry/metrics')
 const addresses = require('../../src/appsec/addresses')
 const { withRequest } = require('../../src/appsec/store')
 const { getConfigFresh } = require('../helpers/config')
+const httpRequest = require('../setup/helpers/http-client')
 const { blockedTemplateHtml, blockedTemplateJson, setTestBlockingTemplates } = require('./utils')
 
 const blockedTemplate = {
@@ -74,29 +79,26 @@ describe('AppSec Index', function () {
   beforeEach(() => {
     config = {
       inferredProxyServicesEnabled: false,
+      tracing: {
+        DD_APM_TRACING_ENABLED: true,
+      },
       appsec: {
-        enabled: true,
-        rules: './path/rules.json',
-        rateLimit: 42,
-        wafTimeout: 42,
-        obfuscatorKeyRegex: '.*',
-        obfuscatorValueRegex: '.*',
-        blockedTemplateHtml: blockedTemplate.html,
-        blockedTemplateJson: blockedTemplate.json,
-        eventTracking: {
-          mode: 'anon',
-        },
+        DD_APPSEC_ENABLED: true,
+        DD_APPSEC_RULES: './path/rules.json',
+        DD_APPSEC_TRACE_RATE_LIMIT: 42,
+        DD_APPSEC_WAF_TIMEOUT: 42,
+        DD_APPSEC_OBFUSCATION_PARAMETER_KEY_REGEXP: '.*',
+        DD_APPSEC_OBFUSCATION_PARAMETER_VALUE_REGEXP: '.*',
+        DD_APPSEC_HTTP_BLOCKED_TEMPLATE_HTML: blockedTemplate.html,
+        DD_APPSEC_HTTP_BLOCKED_TEMPLATE_JSON: blockedTemplate.json,
+        DD_APPSEC_AUTO_USER_INSTRUMENTATION_MODE: 'anon',
         DD_API_SECURITY_ENABLED: false,
         DD_API_SECURITY_SAMPLE_DELAY: 10,
-        rasp: {
-          enabled: true,
-          bodyCollection: true,
-        },
-        extendedHeadersCollection: {
-          enabled: true,
-          redaction: false,
-          maxHeaders: 42,
-        },
+        DD_APPSEC_COLLECT_ALL_HEADERS: true,
+        DD_APPSEC_HEADER_COLLECTION_REDACTION_ENABLED: false,
+        DD_APPSEC_MAX_COLLECTED_HEADERS: 42,
+        DD_APPSEC_RASP_COLLECT_REQUEST_BODY: true,
+        DD_APPSEC_RASP_ENABLED: true,
       },
     }
 
@@ -238,6 +240,7 @@ describe('AppSec Index', function () {
       assert.strictEqual(nextQueryParsed.hasSubscribers, false)
       assert.strictEqual(expressProcessParams.hasSubscribers, false)
       assert.strictEqual(routerParam.hasSubscribers, false)
+      assert.strictEqual(routerRouteCreate.hasSubscribers, false)
       assert.strictEqual(responseWriteHead.hasSubscribers, false)
       assert.strictEqual(responseSetHeader.hasSubscribers, false)
       assert.strictEqual(informationalResponse.hasSubscribers, false)
@@ -254,13 +257,26 @@ describe('AppSec Index', function () {
       assert.strictEqual(nextQueryParsed.hasSubscribers, true)
       assert.strictEqual(expressProcessParams.hasSubscribers, true)
       assert.strictEqual(routerParam.hasSubscribers, true)
+      assert.strictEqual(routerRouteCreate.hasSubscribers, true)
       assert.strictEqual(responseWriteHead.hasSubscribers, true)
       assert.strictEqual(responseSetHeader.hasSubscribers, true)
       assert.strictEqual(informationalResponse.hasSubscribers, true)
     })
 
+    it('subscribes route capture only while AppSec and API Security are enabled', () => {
+      for (const enabled of [false, true, false]) {
+        assert.equal(fastifyRequestHandle.hasSubscribers, false)
+        config.appsec.DD_API_SECURITY_ENABLED = enabled
+        AppSec.enable(config)
+        AppSec.enable(config)
+        assert.equal(fastifyRequestHandle.hasSubscribers, enabled)
+        AppSec.disable()
+        assert.equal(fastifyRequestHandle.hasSubscribers, false)
+      }
+    })
+
     it('should still subscribe to passportVerify if eventTracking is disabled', () => {
-      config.appsec.eventTracking.mode = 'disabled'
+      config.appsec.DD_APPSEC_AUTO_USER_INSTRUMENTATION_MODE = 'disabled'
 
       AppSec.disable()
       AppSec.enable(config)
@@ -285,7 +301,7 @@ describe('AppSec Index', function () {
     })
 
     it('should not call rasp enable when rasp is disabled', () => {
-      config.appsec.rasp.enabled = false
+      config.appsec.DD_APPSEC_RASP_ENABLED = false
       AppSec.enable(config)
 
       sinon.assert.notCalled(rasp.enable)
@@ -338,6 +354,7 @@ describe('AppSec Index', function () {
       assert.strictEqual(nextQueryParsed.hasSubscribers, false)
       assert.strictEqual(expressProcessParams.hasSubscribers, false)
       assert.strictEqual(routerParam.hasSubscribers, false)
+      assert.strictEqual(routerRouteCreate.hasSubscribers, false)
       assert.strictEqual(responseWriteHead.hasSubscribers, false)
       assert.strictEqual(responseSetHeader.hasSubscribers, false)
       assert.strictEqual(informationalResponse.hasSubscribers, false)
@@ -389,12 +406,10 @@ describe('AppSec Index', function () {
         'http.client_ip': '127.0.0.1',
       })
       sinon.assert.calledOnceWithExactly(waf.run, {
-        persistent: {
-          'server.request.uri.raw': '/path',
-          'server.request.headers.no_cookies': { 'user-agent': 'Arachni', host: 'localhost' },
-          'server.request.method': 'POST',
-          'http.client_ip': '127.0.0.1',
-        },
+        'server.request.uri.raw': '/path',
+        'server.request.headers.no_cookies': { 'user-agent': 'Arachni', host: 'localhost' },
+        'server.request.method': 'POST',
+        'http.client_ip': '127.0.0.1',
       }, req)
     })
 
@@ -510,6 +525,22 @@ describe('AppSec Index', function () {
 
       web.root.returns(rootSpan)
     })
+
+    for (const failingStep of ['sampleRequest', 'reportRequest']) {
+      it(`disposes the request context when API Security ${failingStep} fails`, () => {
+        const error = new Error('API Security failure')
+        const req = { headers: {}, method: 'GET', socket: {} }
+        const res = { statusCode: 200, getHeaders: () => ({}) }
+        web.patch(req)
+        sinon.stub(waf, 'disposeContext')
+        if (failingStep === 'sampleRequest') apiSecurity.sampleRequest.restore()
+        sinon.stub(apiSecurity, failingStep).throws(error)
+
+        assert.throws(() => AppSec.incomingHttpEndTranslator({ req, res }), error)
+
+        sinon.assert.calledOnceWithExactly(waf.disposeContext, req)
+      })
+    }
 
     it('should not propagate incoming http end data without express', () => {
       const req = {
@@ -704,11 +735,9 @@ describe('AppSec Index', function () {
       AppSec.incomingHttpEndTranslator({ req, res })
 
       sinon.assert.calledOnceWithExactly(waf.run, {
-        persistent: {
-          'server.request.body': { a: '1' },
-          'server.request.cookies': { d: '4', e: '5' },
-          'server.request.query': { b: '2' },
-        },
+        'server.request.body': { a: '1' },
+        'server.request.cookies': { d: '4', e: '5' },
+        'server.request.query': { b: '2' },
       }, req)
       sinon.assert.calledOnceWithExactly(Reporter.finishRequest, req, res, {}, req.body)
     })
@@ -854,10 +883,8 @@ describe('AppSec Index', function () {
       AppSec.incomingHttpEndTranslator({ req, res })
 
       sinon.assert.calledOnceWithExactly(waf.run, {
-        persistent: {
-          'server.request.body': { a: '1' },
-          'server.request.query': { b: '2' },
-        },
+        'server.request.body': { a: '1' },
+        'server.request.query': { b: '2' },
       }, req)
     })
 
@@ -906,10 +933,8 @@ describe('AppSec Index', function () {
       AppSec.incomingHttpEndTranslator({ req, res })
 
       sinon.assert.calledOnceWithExactly(waf.run, {
-        persistent: {
-          'server.request.body': { a: '1' },
-          'waf.context.processor': { 'extract-schema': true },
-        },
+        'server.request.body': { a: '1' },
+        'waf.context.processor': { 'extract-schema': true },
       }, req)
     })
 
@@ -954,11 +979,124 @@ describe('AppSec Index', function () {
 
         sinon.assert.calledOnceWithMatch(apiSecurity.sampleRequest, req, res)
         sinon.assert.calledOnceWithExactly(waf.run, {
-          persistent: {
-            [addresses.HTTP_INCOMING_RESPONSE_BODY]: body,
-          },
+          [addresses.HTTP_INCOMING_RESPONSE_BODY]: body,
         }, req)
       })
+
+      for (const [framework, responseChannel] of [['Pages', nextResponseBody], ['App Router', nextJsonResponse]]) {
+        describe(`Next.js ${framework}`, () => {
+          const req = { method: 'GET' }
+          const res = { statusCode: 201 }
+          const statusCode = framework === 'App Router' ? 202 : undefined
+
+          /** @param {unknown} body */
+          function publishBody (body) {
+            if (statusCode) {
+              const response = new Response(JSON.stringify(body), { status: statusCode })
+              responseChannel.publish({ body, stream: response.body })
+              sinon.assert.notCalled(waf.run)
+              nextAppRouteResponse.publish({ arguments: [{ method: 'GET' }], result: response })
+            } else {
+              responseChannel.publish({ arguments: [body] })
+            }
+          }
+
+          beforeEach(() => {
+            req.method = 'GET'
+            apiSecurity.sampleRequest = apiSecurity.sampleRequest.instantiateFake(
+              () => apiSecurity.SamplingDecision.SAMPLE
+            )
+            web.getContext.withArgs(req).returns({ res })
+          })
+
+          for (const body of [{ value: 'café' }, [{ nested: 1 }]]) {
+            it(`sends the ${Array.isArray(body) ? 'array' : 'object'} body to the request's WAF context`, () => {
+              storage('legacy').run(withRequest({}, req), () => {
+                publishBody(body)
+              })
+
+              sinon.assert.calledOnceWithExactly(apiSecurity.sampleRequest, req,
+                statusCode ? { statusCode: 202 } : res)
+              sinon.assert.calledOnceWithExactly(waf.run, {
+                [addresses.HTTP_INCOMING_RESPONSE_BODY]: body,
+              }, req)
+            })
+          }
+
+          if (framework === 'App Router') {
+            it('analyzes only the returned JSON response', () => {
+              const discarded = new Response('{}', { status: statusCode })
+              const returned = new Response('{}', { status: statusCode })
+              responseChannel.publish({ body: { discarded: true }, stream: discarded.body })
+              responseChannel.publish({ body: { value: 'café' }, stream: returned.body })
+
+              storage('legacy').run(withRequest({}, req), () => {
+                nextAppRouteResponse.publish({ arguments: [], result: returned })
+              })
+
+              sinon.assert.calledOnceWithExactly(waf.run, {
+                [addresses.HTTP_INCOMING_RESPONSE_BODY]: { value: 'café' },
+              }, req)
+            })
+
+            it('does not analyze a response that was not created by the JSON factory', () => {
+              storage('legacy').run(withRequest({}, req), () => {
+                nextAppRouteResponse.publish({ arguments: [], result: new Response('{"value":1}') })
+              })
+              sinon.assert.notCalled(waf.run)
+              sinon.assert.notCalled(apiSecurity.sampleRequest)
+            })
+
+            it('does not analyze the handler arguments when the route resolves without a response', () => {
+              storage('legacy').run(withRequest({}, req), () => {
+                nextAppRouteResponse.publish({ arguments: [{ value: 'request' }], result: undefined })
+              })
+              sinon.assert.notCalled(waf.run)
+              sinon.assert.notCalled(apiSecurity.sampleRequest)
+            })
+
+            for (const error of [new Error('handler failed'), undefined]) {
+              it(`does not analyze a route rejected with ${String(error)}`, () => {
+                storage('legacy').run(withRequest({}, req), () => {
+                  nextAppRouteResponse.publish({ arguments: [new Request('http://localhost/')], error })
+                })
+                sinon.assert.notCalled(waf.run)
+                sinon.assert.notCalled(apiSecurity.sampleRequest)
+              })
+            }
+          }
+
+          it('does not analyze a body suppressed for a HEAD request', () => {
+            req.method = 'HEAD'
+            storage('legacy').run(withRequest({}, req), () => publishBody({ value: 'café' }))
+            sinon.assert.notCalled(waf.run)
+          })
+
+          it('does not analyze a response without an active request', () => {
+            storage('legacy').run({}, () => publishBody({}))
+            sinon.assert.notCalled(waf.run)
+          })
+
+          it('does not analyze an unsampled response', () => {
+            apiSecurity.sampleRequest = apiSecurity.sampleRequest.instantiateFake(
+              () => apiSecurity.SamplingDecision.SKIP
+            )
+            storage('legacy').run(withRequest({}, req), () => {
+              publishBody({})
+            })
+            sinon.assert.notCalled(waf.run)
+          })
+
+          for (const body of [undefined, null, 'text', 1, true, Buffer.from('bytes'), Readable.from(['bytes'])]) {
+            it(`ignores non-JSON-object payload ${String(body)}`, () => {
+              storage('legacy').run(withRequest({}, req), () => {
+                publishBody(body)
+              })
+              sinon.assert.notCalled(waf.run)
+            })
+          }
+        })
+      }
     })
   })
 
@@ -1039,9 +1177,7 @@ describe('AppSec Index', function () {
         bodyParser.publish({ req, res, body, abortController })
 
         sinon.assert.calledOnceWithMatch(waf.run, {
-          persistent: {
-            'server.request.body': { key: 'value' },
-          },
+          'server.request.body': { key: 'value' },
         })
         sinon.assert.notCalled(abortController.abort)
         sinon.assert.notCalled(res.constructor.prototype.end)
@@ -1055,9 +1191,7 @@ describe('AppSec Index', function () {
         bodyParser.publish({ req, res, body, abortController })
 
         sinon.assert.calledOnceWithMatch(waf.run, {
-          persistent: {
-            'server.request.body': 'value',
-          },
+          'server.request.body': 'value',
         })
         sinon.assert.called(abortController.abort)
         sinon.assert.called(res.constructor.prototype.end)
@@ -1071,9 +1205,7 @@ describe('AppSec Index', function () {
         bodyParser.publish({ req, res, body, abortController })
 
         sinon.assert.calledOnceWithMatch(waf.run, {
-          persistent: {
-            'server.request.body': { key: 'value' },
-          },
+          'server.request.body': { key: 'value' },
         })
         sinon.assert.called(abortController.abort)
         sinon.assert.called(res.constructor.prototype.end)
@@ -1103,9 +1235,7 @@ describe('AppSec Index', function () {
         cookieParser.publish({ req, res, abortController, cookies })
 
         sinon.assert.calledOnceWithMatch(waf.run, {
-          persistent: {
-            'server.request.cookies': { key: 'value' },
-          },
+          'server.request.cookies': { key: 'value' },
         })
         sinon.assert.notCalled(abortController.abort)
         sinon.assert.notCalled(res.constructor.prototype.end)
@@ -1118,9 +1248,7 @@ describe('AppSec Index', function () {
         cookieParser.publish({ req, res, abortController, cookies })
 
         sinon.assert.calledOnceWithMatch(waf.run, {
-          persistent: {
-            'server.request.cookies': { key: 'value' },
-          },
+          'server.request.cookies': { key: 'value' },
         })
         sinon.assert.called(abortController.abort)
         sinon.assert.called(res.constructor.prototype.end)
@@ -1151,9 +1279,7 @@ describe('AppSec Index', function () {
         queryParser.publish({ req, res, query, abortController })
 
         sinon.assert.calledOnceWithMatch(waf.run, {
-          persistent: {
-            'server.request.query': { key: 'value' },
-          },
+          'server.request.query': { key: 'value' },
         })
         sinon.assert.notCalled(abortController.abort)
         sinon.assert.notCalled(res.constructor.prototype.end)
@@ -1167,9 +1293,7 @@ describe('AppSec Index', function () {
         queryParser.publish({ req, res, query, abortController })
 
         sinon.assert.calledOnceWithMatch(waf.run, {
-          persistent: {
-            'server.request.query': { key: 'value' },
-          },
+          'server.request.query': { key: 'value' },
         })
         sinon.assert.called(abortController.abort)
         sinon.assert.called(res.constructor.prototype.end)
@@ -1356,9 +1480,7 @@ describe('AppSec Index', function () {
         sinon.assert.calledOnceWithExactly(web.root, req)
         sinon.assert.notCalled(log.warn)
         sinon.assert.calledOnceWithExactly(waf.run, {
-          persistent: {
-            'usr.session_id': '1234',
-          },
+          'usr.session_id': '1234',
         }, req)
         sinon.assert.notCalled(abortController.abort)
         sinon.assert.notCalled(res.constructor.prototype.end)
@@ -1372,9 +1494,7 @@ describe('AppSec Index', function () {
         sinon.assert.calledOnceWithExactly(web.root, req)
         sinon.assert.notCalled(log.warn)
         sinon.assert.calledOnceWithExactly(waf.run, {
-          persistent: {
-            'usr.session_id': '1234',
-          },
+          'usr.session_id': '1234',
         }, req)
         sinon.assert.called(abortController.abort)
         sinon.assert.called(res.constructor.prototype.end)
@@ -1394,12 +1514,10 @@ describe('AppSec Index', function () {
         responseWriteHead.publish({ req, res, abortController, statusCode: 404, responseHeaders })
 
         sinon.assert.calledOnceWithExactly(waf.run, {
-          persistent: {
-            'server.response.status': '404',
-            'server.response.headers.no_cookies': {
-              'content-type': 'application/json',
-              'content-length': 42,
-            },
+          'server.response.status': '404',
+          'server.response.headers.no_cookies': {
+            'content-type': 'application/json',
+            'content-length': 42,
           },
         }, req)
         sinon.assert.calledOnce(abortController.abort)
@@ -1438,12 +1556,10 @@ describe('AppSec Index', function () {
         responseWriteHead.publish({ req, res, abortController, statusCode: 404, responseHeaders })
 
         sinon.assert.calledOnceWithExactly(waf.run, {
-          persistent: {
-            'server.response.status': '404',
-            'server.response.headers.no_cookies': {
-              'content-type': 'application/json',
-              'content-length': 42,
-            },
+          'server.response.status': '404',
+          'server.response.headers.no_cookies': {
+            'content-type': 'application/json',
+            'content-length': 42,
           },
         }, req)
         sinon.assert.notCalled(abortController.abort)
@@ -1485,12 +1601,10 @@ describe('AppSec Index', function () {
         responseWriteHead.publish({ req, res, abortController, statusCode: 404, responseHeaders })
 
         sinon.assert.calledOnceWithExactly(waf.run, {
-          persistent: {
-            'server.response.status': '404',
-            'server.response.headers.no_cookies': {
-              'content-type': 'application/json',
-              'content-length': 42,
-            },
+          'server.response.status': '404',
+          'server.response.headers.no_cookies': {
+            'content-type': 'application/json',
+            'content-length': 42,
           },
         }, req)
         sinon.assert.calledOnce(abortController.abort)
@@ -1738,9 +1852,41 @@ describe('IP blocking', function () {
     return agent.close()
   })
 
+  it('disposes request contexts when the client aborts before a response', async () => {
+    let context, subcontext, client, requestStarted, responseClosed
+    const started = new Promise(resolve => { requestStarted = resolve })
+    const closed = new Promise(resolve => { responseClosed = resolve })
+    const server = new http.Server((req, res) => {
+      context = waf.wafManager.getWAFContext(req)
+      const state = {}
+      waf.runSubContext({ 'server.request.body': 'ordinary' }, undefined, state)
+      subcontext = state.wafSubcontext
+      res.once('close', responseClosed)
+      requestStarted()
+    })
+
+    try {
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+      const response = new Promise((resolve, reject) => {
+        client = http.get(`http://127.0.0.1:${server.address().port}/`, resolve)
+        client.once('error', reject)
+      })
+      const aborted = assert.rejects(response, { code: 'ECONNRESET' })
+      await started
+      client.destroy()
+      await Promise.all([aborted, closed])
+
+      assert.strictEqual(context.ddwafContext.disposed, true)
+      assert.strictEqual(subcontext.ddwafContext.disposed, true)
+    } finally {
+      client?.destroy()
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+
   describe('do not block the request', () => {
     it('should not block the request by default', async () => {
-      await axios.get(`http://localhost:${port}/`).then((res) => {
+      await httpRequest.get(`http://localhost:${port}/`).then((res) => {
         assert.strictEqual(res.status, 200)
       })
     })
@@ -1759,7 +1905,7 @@ describe('IP blocking', function () {
   ipHeaderList.forEach(ipHeader => {
     describe(`not block - ip in header ${ipHeader}`, () => {
       it('should not block the request with valid X-Forwarded-For ip', async () => {
-        await axios.get(`http://localhost:${port}/`, {
+        await httpRequest.get(`http://localhost:${port}/`, {
           headers: {
             [ipHeader]: validIp,
           },
@@ -1771,7 +1917,7 @@ describe('IP blocking', function () {
 
     describe(`block - ip in header ${ipHeader}`, () => {
       it('should block the request with JSON content if no headers', async () => {
-        await axios.get(`http://localhost:${port}/`, {
+        await httpRequest.get(`http://localhost:${port}/`, {
           headers: {
             [ipHeader]: invalidIp,
           },
@@ -1782,7 +1928,7 @@ describe('IP blocking', function () {
       })
 
       it('should block the request with JSON content if accept */*', async () => {
-        await axios.get(`http://localhost:${port}/`, {
+        await httpRequest.get(`http://localhost:${port}/`, {
           headers: {
             [ipHeader]: invalidIp,
             Accept: '*/*',
@@ -1794,7 +1940,7 @@ describe('IP blocking', function () {
       })
 
       it('should block the request with html content if accept text/html', async () => {
-        await axios.get(`http://localhost:${port}/`, {
+        await httpRequest.get(`http://localhost:${port}/`, {
           headers: {
             [ipHeader]: invalidIp,
             Accept: 'text/html',
@@ -1840,7 +1986,7 @@ describe('IP blocking', function () {
       })
 
       it('Should block with custom status code and JSON content', () => {
-        return axios.get(`http://localhost:${port}/`, {
+        return httpRequest.get(`http://localhost:${port}/`, {
           headers: {
             'x-forwarded-for': invalidIp,
           },
@@ -1854,7 +2000,7 @@ describe('IP blocking', function () {
       })
 
       it('Should block with custom status code and HTML content', () => {
-        return axios.get(`http://localhost:${port}/`, {
+        return httpRequest.get(`http://localhost:${port}/`, {
           headers: {
             'x-forwarded-for': invalidIp,
             Accept: 'text/html',
@@ -1901,7 +2047,7 @@ describe('IP blocking', function () {
       })
 
       it('Should block with redirect', () => {
-        return axios.get(`http://localhost:${port}/`, {
+        return httpRequest.get(`http://localhost:${port}/`, {
           headers: {
             'x-forwarded-for': invalidIp,
           },

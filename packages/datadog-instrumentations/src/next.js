@@ -1,9 +1,17 @@
 'use strict'
 
+const { isNativeError } = require('node:util').types
+
 const shimmer = require('../../datadog-shimmer')
 const nomenclature = require('../../dd-trace/src/service-naming')
 const spanEndingHook = require('../../dd-trace/src/opentelemetry/span-ending-hook')
+const {
+  HTTP_STATUS_ERROR,
+  otelHttpResourceName,
+  setInstrumentationHttpResource,
+} = require('../../dd-trace/src/plugins/util/http-otel-semantics')
 const { RESOURCE_NAME } = require('../../../ext/tags')
+const satisfies = require('../../../vendor/dist/semifies')
 const { channel, addHook } = require('./helpers/instrument')
 
 const startChannel = channel('apm:next:request:start')
@@ -11,12 +19,48 @@ const finishChannel = channel('apm:next:request:finish')
 const errorChannel = channel('apm:next:request:error')
 const pageLoadChannel = channel('apm:next:page:load')
 const bodyParsedChannel = channel('apm:next:body-parsed')
+const responseJsonChannel = channel('apm:next:response:json')
 const queryParsedChannel = channel('apm:next:query-parsed')
+const backgroundRevalidationChannel = channel('apm:next:request:background-revalidation')
+
+/**
+ * @typedef {import('node:http').IncomingMessage & {
+ *   error?: unknown,
+ *   originalRequest?: import('node:http').IncomingMessage
+ * }} NextNodeRequest
+ *
+ * @typedef {import('node:http').ServerResponse & {
+ *   originalResponse?: import('node:http').ServerResponse
+ * }} NextNodeResponse
+ *
+ * @typedef {object} NextRequest
+ * @property {unknown} [error]
+ *
+ * @typedef {object} NextRequestContext
+ * @property {NextNodeRequest} req
+ * @property {NextNodeResponse} res
+ * @property {boolean} [finishOnResponse]
+ * @property {boolean} [handlerFinished]
+ * @property {boolean} [responseFinished]
+ * @property {unknown} [error]
+ * @property {NextRequest} [nextRequest]
+ * @property {(error: object) => void} ignoreError
+ *
+ * @typedef {object} ResponseGeneratorContext
+ * @property {boolean} [hasResolved]
+ *
+ * @typedef {object} HandleResponseOptions
+ * @property {NextNodeRequest} req
+ * @property {(context?: ResponseGeneratorContext) => Promise<unknown>} responseGenerator
+ *
+ * @typedef {object} ResponseCacheEntry
+ * @property {{ status?: number }} [value]
+ */
 
 const requests = new WeakSet()
+const responseConstructors = new WeakSet()
 const nodeNextRequestsToNextRequests = new WeakMap()
-const requestErrors = new WeakMap()
-
+const noFallbackErrorPrototypes = new WeakSet()
 // Next.js <= 14.2.6
 const MIDDLEWARE_HEADER = 'x-middleware-invoke'
 
@@ -25,6 +69,19 @@ const NEXT_REQUEST_META = Symbol.for('NextInternalRequestMeta')
 const META_IS_MIDDLEWARE = 'middlewareInvoke'
 const encounteredMiddleware = new WeakSet()
 
+const abortReasons = new WeakSet()
+const incomingRequests = new WeakSet()
+const blockableApiModules = new WeakMap()
+
+/**
+ * Keeps an error a subscriber raised to stop the request, such as a blocked request, out of the request errors.
+ *
+ * @param {object} error
+ */
+function ignoreError (error) {
+  abortReasons.add(error)
+}
+
 // `next.span_type` value Next.js sets on its own OTel root request span; the whole detection surface.
 const NEXT_BASE_SERVER_HANDLE_REQUEST = 'BaseServer.handleRequest'
 
@@ -32,18 +89,26 @@ const NEXT_BASE_SERVER_HANDLE_REQUEST = 'BaseServer.handleRequest'
 // own OTel spans and renames the root request span to `${method} ${route}` at finish, which the
 // bridge routes into the DD operation name and leaves the resource as the bare method — the reverse
 // of Datadog's contract. Correct it via the bridge's pre-finish hook. See span-ending-hook.js.
-spanEndingHook.hook = (ddSpan) => {
+spanEndingHook.hook = (ddSpan, otelSemanticsEnabled) => {
   const tags = ddSpan.context().getTags()
   if (tags['next.span_type'] !== NEXT_BASE_SERVER_HANDLE_REQUEST) return
 
   const method = tags['http.method']
   const route = tags['next.route'] ?? tags['http.route']
-  // Next already wrote the RSC-aware `${method} ${route}` into `next.span_name`; prefer it so we
-  // mirror Next's own naming, and only construct the resource when it is absent.
-  const resource = tags['next.span_name'] ?? (route ? `${method} ${route}` : method)
-
   ddSpan.setOperationName(nomenclature.opName('web', 'server', 'next'))
-  ddSpan.setTag(RESOURCE_NAME, resource)
+  if (otelSemanticsEnabled) {
+    setInstrumentationHttpResource(ddSpan, otelHttpResourceName(method, route))
+    const status = tags['http.status_code']
+    if (status >= 500) {
+      ddSpan.setTag(HTTP_STATUS_ERROR, String(status))
+      return true
+    }
+  } else {
+    // Next already wrote the RSC-aware `${method} ${route}` into `next.span_name`; prefer it so we
+    // mirror Next's own naming, and only construct the resource when it is absent.
+    const resource = tags['next.span_name'] ?? (route ? `${method} ${route}` : method)
+    ddSpan.setTag(RESOURCE_NAME, resource)
+  }
 }
 
 function wrapHandleRequest (handleRequest) {
@@ -149,7 +214,16 @@ function getRequestMeta (req, key) {
   return typeof key === 'string' ? meta[key] : meta
 }
 
-function instrument (req, res, handler, error) {
+/**
+ * @template T
+ * @param {NextNodeRequest} req
+ * @param {NextNodeResponse} res
+ * @param {(ctx: NextRequestContext) => Promise<T>} handler
+ * @param {unknown} [error]
+ * @param {boolean} [finishOnResponse]
+ * @returns {Promise<T | undefined>}
+ */
+function instrument (req, res, handler, error, finishOnResponse = false) {
   req = req.originalRequest || req
   res = res.originalResponse || res
 
@@ -157,7 +231,7 @@ function instrument (req, res, handler, error) {
   const isMiddleware = req.headers[MIDDLEWARE_HEADER] || getRequestMeta(req, META_IS_MIDDLEWARE)
   if ((isMiddleware && !encounteredMiddleware.has(req)) || requests.has(req)) {
     encounteredMiddleware.add(req)
-    if (error) {
+    if (error && !isIgnoredError(error)) {
       errorChannel.publish({ error })
     }
     return handler()
@@ -165,19 +239,35 @@ function instrument (req, res, handler, error) {
 
   requests.add(req)
 
-  const ctx = { req, res }
+  const ctx = finishOnResponse ? { req, res, finishOnResponse, ignoreError } : { req, res, ignoreError }
+  if (finishOnResponse) {
+    const onResponseFinish = () => {
+      res.removeListener('finish', onResponseFinish)
+      res.removeListener('close', onResponseFinish)
+      ctx.responseFinished = true
+      if (ctx.handlerFinished) publishFinish(ctx, ctx.error)
+    }
+    res.once('finish', onResponseFinish)
+    res.once('close', onResponseFinish)
+  }
   if (queryParsedChannel.hasSubscribers && req.url) {
     const queryIndex = req.url.indexOf('?')
     if (queryIndex !== -1) {
       const searchParams = new URLSearchParams(req.url.slice(queryIndex + 1))
-      const query = {}
-      for (const key of searchParams.keys()) {
-        if (!query[key]) {
-          query[key] = searchParams.getAll(key)
+      /** @type {Record<string, string[]>} */
+      const query = Object.create(null)
+      for (const [key, value] of searchParams) {
+        const values = query[key]
+        if (values === undefined) {
+          query[key] = [value]
+        } else {
+          values.push(value)
         }
       }
 
-      queryParsedChannel.publish({ query })
+      const abortController = new AbortController()
+      queryParsedChannel.publish({ req, res, query, abortController })
+      if (abortController.signal.aborted) return /** @type {Promise<undefined>} */ (Promise.resolve())
     }
   }
 
@@ -213,9 +303,8 @@ function wrapServeStatic (serveStatic) {
   }
 }
 
-function finish (ctx, result, err) {
-  publishError(ctx.req, ctx, err)
-  requestErrors.delete(ctx.req)
+function publishFinish (ctx, error) {
+  publishError(ctx.req, ctx, error)
 
   const maybeNextRequest = nodeNextRequestsToNextRequests.get(ctx.req)
   if (maybeNextRequest) {
@@ -225,24 +314,49 @@ function finish (ctx, result, err) {
   finishChannel.publish(ctx)
 }
 
-function publishError (req, ctx, error) {
-  if (!error) return
-
-  req = req.originalRequest || req
-  let errors = requestErrors.get(req)
-  if (errors?.has(error)) return
-
-  if (!errors) {
-    errors = new Set()
-    requestErrors.set(req, errors)
+function finish (ctx, result, error) {
+  if (ctx.finishOnResponse) {
+    ctx.handlerFinished = true
+    if (error && !isIgnoredError(error)) ctx.error = error
+    if (!ctx.responseFinished) return
   }
-  errors.add(error)
+
+  publishFinish(ctx, error)
+}
+
+/** @param {unknown} error */
+function isNoFallbackError (error) {
+  return isNativeError(error) && noFallbackErrorPrototypes.has(Object.getPrototypeOf(error))
+}
+
+/**
+ * An error that keeps an abort reason as its own `cause`, whether it is a native error or not, comes from the same
+ * stop. Reading the own data property runs no getter of the application.
+ *
+ * @param {unknown} error
+ */
+function isIgnoredError (error) {
+  if (typeof error !== 'object' || error === null) return false
+
+  return abortReasons.has(error) ||
+    abortReasons.has(Object.getOwnPropertyDescriptor(error, 'cause')?.value) ||
+    isNoFallbackError(error)
+}
+
+/**
+ * @param {NextNodeRequest} req
+ * @param {NextRequestContext | undefined} ctx
+ * @param {unknown} error
+ */
+function publishError (req, ctx, error) {
+  if (!error || isIgnoredError(error)) return
 
   if (ctx) {
     ctx.error = error
     errorChannel.publish(ctx)
   } else {
-    errorChannel.publish({ error })
+    req = req.originalRequest || req
+    errorChannel.publish({ req, error })
   }
 }
 
@@ -258,6 +372,7 @@ addHook({
     return function (nodeNextRequest) {
       const nextRequest = fromNodeNextRequest.apply(this, arguments)
       nodeNextRequestsToNextRequests.set(nodeNextRequest.originalRequest, nextRequest)
+      if (bodyParsedChannel.hasSubscribers) incomingRequests.add(nextRequest)
       return nextRequest
     }
   })
@@ -267,13 +382,29 @@ addHook({
 // From Next 15.4.1, route modules execute through precompiled runtime bundles that bypass the
 // classic server hooks above. Match bundler and experimental filename variants without enumerating
 // them so App Routes, Pages APIs, and App Pages reuse the existing Next request lifecycle.
+// The route module classes and inherited methods are selected inside those bundles, so there is no
+// stable source function for Orchestrion to rewrite.
 const patchedRouteModules = new WeakSet()
+const routeResponses = new WeakMap()
+const activeRouteRequests = new WeakMap()
 const COMPILED_RUNTIME_PATH = 'dist/compiled/next-server/'
+
+/** @param {{ NoFallbackError: typeof Error }} noFallbackError */
+function captureNoFallbackError (noFallbackError) {
+  noFallbackErrorPrototypes.add(noFallbackError.NoFallbackError.prototype)
+  return noFallbackError
+}
+
+// The sentinel identity only exists at runtime, so there is no source function for Orchestrion to rewrite.
+addHook({
+  name: 'next',
+  versions: ['>=15.4.1'],
+  file: 'dist/shared/lib/no-fallback-error.external.js',
+}, captureNoFallbackError)
+
 function wrapOnRequestError (onRequestError) {
   return function (req, error) {
-    if (error) {
-      errorChannel.publish({ error })
-    }
+    if (error) publishError(req, undefined, error)
     return onRequestError.apply(this, arguments)
   }
 }
@@ -296,37 +427,128 @@ function publishRoutePage (ctx, routeModule, fallbackPage, isAppPath) {
 
   const pageData = getRoutePage(routeModule, fallbackPage)
   if (pageData.page) {
-    pageLoadChannel.publish(isAppPath ? { ...pageData, isAppPath: true } : pageData)
+    if (isAppPath) pageData.isAppPath = true
+    pageLoadChannel.publish(pageData)
   }
 }
 
 function wrapAppRouteHandle (handle) {
   return function (req, context) {
-    if (!startChannel.hasSubscribers && !queryParsedChannel.hasSubscribers) {
-      return handle.apply(this, arguments)
+    if (finishChannel.hasSubscribers) {
+      const nodeRequest = activeRouteRequests.get(this)
+      if (nodeRequest) {
+        nodeNextRequestsToNextRequests.set(nodeRequest, req)
+      }
+    }
+    if (bodyParsedChannel.hasSubscribers) incomingRequests.add(req)
+
+    return handle.apply(this, arguments)
+  }
+}
+
+function wrapPrepare (prepare) {
+  return function (req, res) {
+    if (startChannel.hasSubscribers || queryParsedChannel.hasSubscribers) {
+      routeResponses.set(req, res)
     }
 
-    const res = { statusCode: 500 }
-    nodeNextRequestsToNextRequests.set(req, req)
+    return prepare.apply(this, arguments)
+  }
+}
+
+/**
+ * @param {(context?: ResponseGeneratorContext) => unknown} responseGenerator
+ * @param {object | undefined} routeModule
+ * @param {NextNodeRequest} req
+ * @returns {(context?: ResponseGeneratorContext) => unknown}
+ */
+function wrapResponseGenerator (responseGenerator, routeModule, req) {
+  return function (context) {
+    if (context?.hasResolved) {
+      const nodeRequest = req.originalRequest || req
+      return backgroundRevalidationChannel.runStores(nodeRequest, () => responseGenerator.apply(this, arguments))
+    }
+    if (!routeModule) {
+      return responseGenerator.apply(this, arguments)
+    }
+
+    // Next calls the route module before the generator's first await. Limit the association to that
+    // synchronous call so concurrent requests can share the route module instance safely.
+    activeRouteRequests.set(routeModule, req)
+    try {
+      return responseGenerator.apply(this, arguments)
+    } finally {
+      activeRouteRequests.delete(routeModule)
+    }
+  }
+}
+
+/**
+ * @param {(options: HandleResponseOptions) => Promise<ResponseCacheEntry | undefined>} handleResponse
+ * @param {boolean} associateNextRequest
+ * @returns {(options: HandleResponseOptions) => Promise<ResponseCacheEntry | undefined>}
+ */
+function wrapHandleResponse (handleResponse, associateNextRequest) {
+  return function (options) {
+    const req = options.req
+    if (!startChannel.hasSubscribers && !queryParsedChannel.hasSubscribers) {
+      return handleResponse.apply(this, arguments)
+    }
+
+    const res = routeResponses.get(req)
+    routeResponses.delete(req)
+
+    const routeModule = res && associateNextRequest ? this : undefined
+    options.responseGenerator = wrapResponseGenerator(options.responseGenerator, routeModule, req)
+
+    if (!res) return handleResponse.apply(this, arguments)
 
     return instrument(req, res, ctx => {
       publishRoutePage(ctx, this, undefined, true)
 
-      return handle.apply(this, arguments).then(response => {
-        if (ctx) ctx.res.statusCode = response?.status || 200
-        return response
+      return handleResponse.apply(this, arguments).then(result => {
+        const statusCode = result?.value?.status
+        if (ctx && typeof statusCode === 'number') {
+          ctx.res.statusCode = statusCode
+        }
+
+        return result
+      }, error => {
+        if (ctx && (typeof ctx.res.statusCode !== 'number' || ctx.res.statusCode < 400)) {
+          ctx.res.statusCode = 500
+        }
+
+        throw error
       })
-    })
+    }, undefined, finishChannel.hasSubscribers)
   }
 }
 
-function instrumentRouteModule (RouteModule, method, wrapper, handleErrors) {
+/**
+ * @param {(options: HandleResponseOptions) => Promise<ResponseCacheEntry | undefined>} handleResponse
+ * @returns {(options: HandleResponseOptions) => Promise<ResponseCacheEntry | undefined>}
+ */
+function wrapAppRouteHandleResponse (handleResponse) {
+  return wrapHandleResponse(handleResponse, true)
+}
+
+/**
+ * @param {(options: HandleResponseOptions) => Promise<ResponseCacheEntry | undefined>} handleResponse
+ * @returns {(options: HandleResponseOptions) => Promise<ResponseCacheEntry | undefined>}
+ */
+function wrapAppPageHandleResponse (handleResponse) {
+  return wrapHandleResponse(handleResponse, false)
+}
+
+function instrumentRouteModule (RouteModule, wrappers, handleErrors) {
   const proto = RouteModule?.prototype
   if (!proto || patchedRouteModules.has(RouteModule)) return
 
   patchedRouteModules.add(RouteModule)
-  if (typeof proto[method] === 'function') {
-    shimmer.wrap(proto, method, wrapper)
+  for (const [method, wrapper] of wrappers) {
+    if (typeof proto[method] === 'function') {
+      shimmer.wrap(proto, method, wrapper)
+    }
   }
   if (handleErrors && typeof proto.onRequestError === 'function') {
     shimmer.wrap(proto, 'onRequestError', wrapOnRequestError)
@@ -334,7 +556,11 @@ function instrumentRouteModule (RouteModule, method, wrapper, handleErrors) {
 }
 
 function instrumentAppRouteRuntime (runtime) {
-  instrumentRouteModule(runtime.AppRouteRouteModule, 'handle', wrapAppRouteHandle, true)
+  instrumentRouteModule(runtime.AppRouteRouteModule, [
+    ['prepare', wrapPrepare],
+    ['handleResponse', wrapAppRouteHandleResponse],
+    ['handle', wrapAppRouteHandle],
+  ], true)
   return runtime
 }
 
@@ -359,55 +585,113 @@ function wrapPagesApiRender (render) {
   }
 }
 
-function instrumentPagesApiRuntime (runtime) {
+// Pages API routes run through the compiled runtime from Next.js 13.5, which inlines the body parser and apiResolver.
+function instrumentPagesApiRuntime (runtime, version) {
   const PagesAPIRouteModule = runtime.PagesAPIRouteModule || runtime.default
-  instrumentRouteModule(PagesAPIRouteModule, 'render', wrapPagesApiRender, false)
+  const wrappers = [['render', wrapPagesApiRenderBody]]
+  // Keep wrapPagesApiRender on its previous >=15.4.1 range; the hook is widened only for the body wrapper.
+  if (satisfies(version, '>=15.4.1')) wrappers.push(['render', wrapPagesApiRender])
+  instrumentRouteModule(PagesAPIRouteModule, wrappers, false)
   return runtime
-}
-
-function wrapAppPageRender (render) {
-  return function (req, res, context = {}) {
-    if (!startChannel.hasSubscribers && !queryParsedChannel.hasSubscribers) {
-      return render.apply(this, arguments)
-    }
-
-    return instrument(req, res, ctx => {
-      publishRoutePage(ctx, this, context.page, true)
-
-      return render.apply(this, arguments).then(result => {
-        const statusCode = result?.metadata?.statusCode
-        if (ctx && typeof statusCode === 'number') {
-          ctx.res.statusCode = statusCode
-        }
-
-        return result
-      }, error => {
-        if (ctx && (typeof ctx.res.statusCode !== 'number' || ctx.res.statusCode < 400)) {
-          ctx.res.statusCode = 500
-        }
-
-        throw error
-      })
-    })
-  }
 }
 
 function instrumentAppPageRuntime (runtime) {
   const AppPageRouteModule = runtime.AppPageRouteModule || runtime.default
-  instrumentRouteModule(AppPageRouteModule, 'render', wrapAppPageRender, true)
+  instrumentRouteModule(AppPageRouteModule, [
+    ['prepare', wrapPrepare],
+    ['handleResponse', wrapAppPageHandleResponse],
+  ], true)
   return runtime
 }
 
-for (const [runtime, instrumentRuntime] of [
-  ['app-route', instrumentAppRouteRuntime],
-  ['pages-api', instrumentPagesApiRuntime],
-  ['app-page', instrumentAppPageRuntime],
-]) {
+for (const [runtime, instrumentRuntime, versions] of /** @type {const} */ ([
+  ['app-route', instrumentAppRouteRuntime, '>=15.4.1'],
+  ['pages-api', instrumentPagesApiRuntime, '>=13.5'],
+  ['app-page', instrumentAppPageRuntime, '>=15.4.1'],
+])) {
   addHook({
     name: 'next',
-    versions: ['>=15.4.1'],
+    versions: [versions],
     filePattern: String.raw`${COMPILED_RUNTIME_PATH}${runtime}[\w-]*\.runtime\.(?:dev|prod)\.js$`,
   }, instrumentRuntime)
+}
+
+/**
+ * @param {Function} handler
+ */
+function wrapApiHandler (handler) {
+  return function (req, res) {
+    const { body } = req
+    if (bodyParsedChannel.hasSubscribers && body !== undefined && body !== '') {
+      const abortController = new AbortController()
+      bodyParsedChannel.publish({ req, res, body, abortController })
+      if (abortController.signal.aborted) return
+    }
+
+    return handler.apply(this, arguments)
+  }
+}
+
+/**
+ * Pages API modules expose the handler through a webpack export getter that can't be wrapped in place, so the
+ * module is replaced by one that inherits from it with a wrapped handler.
+ *
+ * @param {{ default?: unknown } | Function} apiModule
+ * @returns {{ default?: unknown } | Function}
+ */
+function getBlockableApiModule (apiModule) {
+  let blockableModule = blockableApiModules.get(apiModule)
+  if (blockableModule) return blockableModule
+
+  const handler = apiModule?.default || apiModule
+  if (typeof handler !== 'function') return apiModule
+
+  blockableModule = Object.create(apiModule, { default: { value: wrapApiHandler(handler) } })
+  blockableApiModules.set(apiModule, blockableModule)
+  // wrapPagesApiRenderBody stores the replacement as `userland`, so later renders pass it back here: resolve it to
+  // itself instead of nesting another handler wrapper.
+  blockableApiModules.set(blockableModule, blockableModule)
+  return blockableModule
+}
+
+/**
+ * @param {Function} render
+ */
+function wrapPagesApiRenderBody (render) {
+  /** @this {{ userland: { default?: unknown } }} */
+  return function () {
+    if (bodyParsedChannel.hasSubscribers) {
+      const blockableModule = getBlockableApiModule(this.userland)
+      if (blockableModule !== this.userland) {
+        // Next.js 16 exposes `userland` through a prototype getter, so shadow it instead of assigning it.
+        Object.defineProperty(this, 'userland', { value: blockableModule, configurable: true, writable: true })
+      }
+    }
+
+    return render.apply(this, arguments)
+  }
+}
+
+/**
+ * @param {Function} apiResolver
+ */
+function wrapApiResolver (apiResolver) {
+  return function (...args) {
+    if (bodyParsedChannel.hasSubscribers) {
+      args[3] = getBlockableApiModule(args[3])
+    }
+
+    return Reflect.apply(apiResolver, this, args)
+  }
+}
+
+for (const file of ['dist/server/api-utils.js', 'dist/server/api-utils/node.js']) {
+  addHook({ name: 'next', versions: ['>=11.1 <13.5'], file }, apiUtils => {
+    const apiUtilsExports = /** @type {{ apiResolver?: Function }} */ (apiUtils)
+    if (typeof apiUtilsExports.apiResolver !== 'function') return apiUtils
+
+    return shimmer.wrap(apiUtilsExports, 'apiResolver', wrapApiResolver, { replaceGetter: true })
+  })
 }
 
 addHook({
@@ -475,6 +759,23 @@ addHook({
   return nextServer
 })
 
+/**
+ * @param {Request} request
+ * @param {unknown} body
+ */
+function publishBodyParsed (request, body) {
+  if (!bodyParsedChannel.hasSubscribers) return
+
+  const abortController = incomingRequests.has(request) ? new AbortController() : undefined
+  bodyParsedChannel.publish({ body, abortController })
+
+  if (abortController?.signal.aborted) {
+    const { reason } = abortController.signal
+    abortReasons.add(reason)
+    throw reason
+  }
+}
+
 addHook({
   name: 'next',
   versions: ['>=13'],
@@ -482,11 +783,25 @@ addHook({
 }, request => {
   const requestProto = Object.getPrototypeOf(request.NextRequest.prototype)
 
+  // Next bundles copies of NextResponse, but each delegates JSON serialization to the runtime's native/polyfill
+  // Response constructor. That constructor is selected at runtime and has no Next.js source function to rewrite.
+  const Response = globalThis.Response
+  if (typeof Response?.json === 'function' && !responseConstructors.has(Response)) {
+    responseConstructors.add(Response)
+    shimmer.wrap(Response, 'json', json => function (body) {
+      const response = json.apply(this, arguments)
+      if (responseJsonChannel.hasSubscribers) {
+        responseJsonChannel.publish({ body, stream: response.body })
+      }
+      return response
+    })
+  }
+
   shimmer.massWrap(requestProto, ['text', 'json'], function (originalMethod) {
     return async function wrappedJson () {
       const body = await originalMethod.apply(this, arguments)
 
-      bodyParsedChannel.publish({ body })
+      publishBodyParsed(this, body)
 
       return body
     }
@@ -500,9 +815,21 @@ addHook({
       if (typeof body.entries === 'function') {
         normalizedBody = Object.fromEntries(body.entries())
       }
-      bodyParsedChannel.publish({ body: normalizedBody })
+      publishBodyParsed(this, normalizedBody)
 
       return body
+    }
+  })
+
+  shimmer.wrap(requestProto, 'clone', function (originalClone) {
+    return function wrappedClone () {
+      const clone = originalClone.apply(this, arguments)
+
+      if (bodyParsedChannel.hasSubscribers && incomingRequests.has(this)) {
+        incomingRequests.add(clone)
+      }
+
+      return clone
     }
   })
 

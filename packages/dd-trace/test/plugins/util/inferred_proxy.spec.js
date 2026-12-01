@@ -4,14 +4,14 @@ const assert = require('node:assert/strict')
 const { Agent } = require('node:http')
 
 const { describe, it, afterEach } = require('mocha')
-const axios = require('axios')
 
 require('../../setup/core')
 const agent = require('../agent')
 const { assertObjectContains } = require('../../../../../integration-tests/helpers')
+const httpRequest = require('../../setup/helpers/http-client')
 
-// Create axios instance with no connection pooling
-const httpClient = axios.create({
+// Create httpRequest instance with no connection pooling
+const httpClient = httpRequest.create({
   httpAgent: new Agent({ keepAlive: false }),
   timeout: 5000,
 })
@@ -265,17 +265,23 @@ Object.entries(proxyConfigs).forEach(([proxyType, config]) => {
         await loadTest({})
 
         await httpClient.get(`http://127.0.0.1:${port}/`, {
-          headers: config.headers,
+          headers: { ...config.headers, 'x-dd-proxy-httpmethod': 'PROPFIND' },
         })
 
         await agent.assertSomeTraces(traces => {
           const proxySpan = traces[0][0]
 
-          assert.strictEqual(proxySpan.name, config.expectedSpanName)
+          assert.strictEqual(proxySpan.type, undefined)
+          assert.strictEqual(Object.hasOwn(proxySpan.meta, 'operation.name'), false)
+          assert.strictEqual(Object.hasOwn(proxySpan.meta, 'span.type'), false)
           assertObjectContains(proxySpan, {
+            name: 'HTTP',
+            resource: 'HTTP',
+            service: 'aws-server',
             meta: {
               'span.kind': 'server',
-              'http.request.method': 'GET',
+              'http.request.method': '_OTHER',
+              'http.request.method_original': 'PROPFIND',
               'url.path': '/test',
               'url.scheme': 'https',
               'server.address': config.expectedService,
@@ -287,6 +293,23 @@ Object.entries(proxyConfigs).forEach(([proxyType, config]) => {
           assert.ok(!Object.hasOwn(proxySpan.meta, 'http.url'))
           assert.ok(!Object.hasOwn(proxySpan.meta, 'http.method'))
           assert.ok(!Object.hasOwn(proxySpan.meta, 'http.status_code'))
+        })
+      })
+
+      it('sets error.type from a failing proxy response', async () => {
+        await loadTest({})
+
+        await httpClient.get(`http://127.0.0.1:${port}/error`, {
+          headers: config.headers,
+          validateStatus: () => true,
+        })
+
+        await agent.assertSomeTraces(traces => {
+          assertObjectContains(traces[0][0], {
+            error: 1,
+            meta: { 'error.type': '500' },
+            metrics: { 'http.response.status_code': 500 },
+          })
         })
       })
     })
@@ -338,6 +361,18 @@ Object.entries(proxyConfigs).forEach(([proxyType, config]) => {
               'http.status_code': '200',
             },
           })
+        })
+      })
+
+      it('should fall back to the tracer service when the proxy domain is missing', async () => {
+        const headers = { ...config.headers }
+        delete headers['x-dd-proxy-domain-name']
+        await loadTest({})
+
+        await httpClient.get(`http://127.0.0.1:${port}/`, { headers })
+
+        await agent.assertSomeTraces(traces => {
+          assert.strictEqual(traces[0][0].service, 'aws-server')
         })
       })
 

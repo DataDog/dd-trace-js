@@ -1,10 +1,11 @@
 'use strict'
 
 const { EventEmitter } = require('events')
+const { setImmediate: yieldToEventLoop } = require('node:timers/promises')
 const dc = require('dc-polyfill')
 const crashtracker = require('../crashtracking')
 const log = require('../log')
-const { buildProfilingRuntime } = require('./config')
+const { buildProfilingRuntime, getProfilingTags } = require('./config')
 const { snapshotKinds } = require('./constants')
 const { threadNamePrefix } = require('./profilers/shared')
 const { isWebServerSpan, endpointNameFromTags, getStartedSpans } = require('./webspan-utils')
@@ -35,7 +36,7 @@ function profileHasMissingSourceMaps (profile) {
 }
 
 function processInfo (infos, info, type) {
-  if (Object.keys(info).length > 0) {
+  if (info !== undefined) {
     infos[type] = info
   }
 }
@@ -54,6 +55,7 @@ class Profiler extends EventEmitter {
   #compressionFn
   #compressionFnInitialized = false
   #compressionOptions
+  #config
   #customLabelKeys = new Set()
   #enabled = false
   #endpointCounts = new Map()
@@ -63,8 +65,10 @@ class Profiler extends EventEmitter {
   #profileSeq = 0
   #profilers
   #spanFinishListener
+  #startFailed = false
+  #stopping
   #systemInfoReport
-  #tags
+  #currentSnapshotTags
   #timer
   #uploadCompression
 
@@ -84,6 +88,32 @@ class Profiler extends EventEmitter {
   }
 
   /**
+   * True while a stop()'s final collection is still encoding and exporting. The profiler no
+   * longer samples, but it also can not be started again until that settles and 'stopped' fires.
+   */
+  isStopping () {
+    return this.#stopping !== undefined
+  }
+
+  /**
+   * Types of the running profilers (e.g. 'wall', 'space', 'events'), plus 'cpu' when the wall
+   * profiler also collects CPU time and 'allocations' when the space profiler also collects
+   * allocations. Empty while the profiler isn't running.
+   *
+   * @returns {string[]}
+   */
+  getRunningTypes () {
+    if (!this.#enabled) return []
+    const types = []
+    for (const profiler of this.#profilers) {
+      types.push(profiler.type)
+      if (profiler.collectsCpuTime) types.push('cpu')
+      if (profiler.collectsAllocations) types.push('allocations')
+    }
+    return types
+  }
+
+  /**
    * Declares the set of custom label keys that will be used with
    * {@link runWithLabels}. This is used for profile upload metadata and
    * for pprof serialization optimization (low-cardinality deduplication).
@@ -95,6 +125,10 @@ class Profiler extends EventEmitter {
     for (const key of keys) {
       this.#customLabelKeys.add(key)
     }
+    this.#applyCustomLabelKeys()
+  }
+
+  #applyCustomLabelKeys () {
     if (this.#profilers) {
       for (const profiler of this.#profilers) {
         profiler.setCustomLabelKeys?.(this.#customLabelKeys)
@@ -152,7 +186,7 @@ class Profiler extends EventEmitter {
                 }
               }
             } else {
-              const zstdCompress = require('@datadog/libdatadog').load('datadog-js-zstd').zstd_compress
+              const { zstd_compress: zstdCompress } = require('@datadog/libdatadog')
               const level = clevel ?? 0 // 0 is zstd default compression level
               this.#compressionFn = (buffer) => Promise.resolve(Buffer.from(zstdCompress(buffer, level)))
             }
@@ -170,44 +204,72 @@ class Profiler extends EventEmitter {
    */
   start (config) {
     if (this.enabled) return true
-    this.#enabled = true
+    // Initialization failures such as an unavailable native pprof binding are not expected to
+    // recover within the lifetime of this process. Preserve that decision without pretending the
+    // profiler is running or retrying setup on every subsequent config publication.
+    if (this.#startFailed) return false
 
-    const { tags, exporters, flushInterval, profilers, uploadCompression, systemInfoReport } =
-      buildProfilingRuntime(config)
-    this.#tags = tags
-    this.#exporters = exporters
-    this.#flushInterval = flushInterval
-    this.#profilers = profilers
-    this.#uploadCompression = uploadCompression
-    this.#systemInfoReport = systemInfoReport
-
-    this._setInterval()
-    // Log errors if the source map finder fails, but don't prevent the rest
-    // of the profiler from running without source maps.
-    let mapper
-    const { setLogger, SourceMapper } = require('@datadog/pprof')
-    setLogger(pprofLogger)
-
-    if (config.DD_PROFILING_SOURCE_MAP) {
-      mapper = new SourceMapper(config.DD_PROFILING_DEBUG_SOURCE_MAPS)
-      mapper.loadDirectory(process.cwd())
-        .then(() => {
-          if (config.DD_PROFILING_DEBUG_SOURCE_MAPS) {
-            const count = mapper.infoMap.size
-            // eslint-disable-next-line eslint-rules/eslint-log-printf-style
-            log.debug(() => {
-              return count === 0
-                ? 'Found no source maps'
-                : `Found source maps for following files: [${[...mapper.infoMap.keys()].join(', ')}]`
-            })
-          }
-        })
-        .catch((error) => {
-          log.error(error)
-        })
+    // A prior stop()'s shutdown collection may still be encoding/exporting via #tags,
+    // #exporters and #endpointCounts, which this start() would overwrite out from under it.
+    // Refuse rather than queue: the caller owns the decision of what to do once the shutdown
+    // settles, and by then its configuration may no longer be the one requested here. This is
+    // thrown outside the setup try/catch below so it does not count as a permanent start failure.
+    if (this.#stopping) {
+      throw new Error('Cannot start the profiler while a shutdown collection is still in flight')
     }
 
     try {
+      const { tags: snapshotTags, exporters, flushInterval, profilers, uploadCompression, systemInfoReport } =
+        buildProfilingRuntime(config)
+      this.#config = config
+      this.#exporters = exporters
+      this.#flushInterval = flushInterval
+      this.#profilers = profilers
+      this.#currentSnapshotTags = snapshotTags
+      // A restart is installed only after the prior shutdown collection settles, so any endpoint
+      // counts left behind by a collection that produced no encodable profiles belong to the old run.
+      this.#endpointCounts.clear()
+      // Compression is initialized lazily and cached for a profiling run. A restarted profiler
+      // must derive it again from the newly built runtime instead of retaining the prior method
+      // or options.
+      this.#compressionFn = undefined
+      this.#compressionFnInitialized = false
+      this.#compressionOptions = undefined
+      this.#uploadCompression = uploadCompression
+      this.#systemInfoReport = systemInfoReport
+      if (this.#customLabelKeys.size > 0) {
+        this.#applyCustomLabelKeys()
+      }
+
+      this._setInterval()
+      // Log errors if the source map finder fails, but don't prevent the rest
+      // of the profiler from running without source maps.
+      let mapper
+      const { setLogger, SourceMapper } = require('@datadog/pprof')
+      setLogger(pprofLogger)
+
+      if (config.DD_PROFILING_SOURCE_MAP) {
+        mapper = new SourceMapper(config.DD_PROFILING_DEBUG_SOURCE_MAPS)
+        mapper.loadDirectory(process.cwd())
+          .then(() => {
+            if (config.DD_PROFILING_DEBUG_SOURCE_MAPS) {
+              const count = mapper.infoMap.size
+              // eslint-disable-next-line eslint-rules/eslint-log-printf-style
+              log.debug(() => {
+                return count === 0
+                  ? 'Found no source maps'
+                  : `Found source maps for following files: [${[...mapper.infoMap.keys()].join(', ')}]`
+              })
+            }
+          })
+          .catch((error) => {
+            log.error(error)
+          })
+      }
+
+      // Setup above does not start any sampler runtime resources. From this point onward, #stop()
+      // can safely clean up a partial start because #profilers and the rest of the runtime exist.
+      this.#enabled = true
       const start = new Date()
       const nearOOMCallback = this.#nearOOMExport.bind(this)
       for (const profiler of profilers) {
@@ -227,7 +289,17 @@ class Profiler extends EventEmitter {
       this._capture(this._timeoutInterval, start)
     } catch (error) {
       log.error(error)
-      this.#stop()
+      this.#startFailed = true
+      if (this.enabled) {
+        try {
+          this.#stop()
+        } catch (stopError) {
+          // A cleanup failure must not leave the public running state stuck at true or escape into
+          // the customer application.
+          this.#enabled = false
+          log.error(stopError)
+        }
+      }
       return false
     }
 
@@ -241,19 +313,39 @@ class Profiler extends EventEmitter {
     processInfo(infos, info, profileType)
     this.#submit({
       [profileType]: encodedProfile,
-    }, infos, start, end, snapshotKinds.ON_OUT_OF_MEMORY)
+    }, infos, start, end, this.#currentSnapshotTags, snapshotKinds.ON_OUT_OF_MEMORY)
   }
 
   _setInterval () {
     this._timeoutInterval = this.#flushInterval
   }
 
+  /**
+   * Stops the profiler after collecting and exporting one final profile. That export outlives
+   * this call: {@link isStopping} returns true and start() throws until it settles, at which
+   * point a 'stopped' event is emitted.
+   */
   stop () {
     if (!this.enabled) return
 
     // collect and export current profiles
     // once collect returns, profilers can be safely stopped
-    this._collect(snapshotKinds.ON_SHUTDOWN, false)
+    this.#stopping = this._collect(snapshotKinds.ON_SHUTDOWN, false)
+      .catch(error => {
+        // _collect() contains its own failures, but its cleanup can still throw. Nothing awaits
+        // this shutdown chain, so consume and log that failure instead of leaking a rejection.
+        log.error(error)
+      })
+      .finally(() => {
+        this.#stopping = undefined
+        // Nothing awaits this promise, so a listener throwing here would become an unhandled
+        // rejection instead of reaching whoever requested the stop.
+        try {
+          this.emit('stopped')
+        } catch (error) {
+          log.error(error)
+        }
+      })
     this.#stop()
   }
 
@@ -279,11 +371,11 @@ class Profiler extends EventEmitter {
   _capture (timeout, start) {
     if (!this.enabled) return
     this.#lastStart = start
-    if (!this.#timer || timeout !== this._timeoutInterval) {
+    if (this.#timer && timeout === this._timeoutInterval) {
+      this.#timer.refresh()
+    } else {
       this.#timer = setTimeout(() => this._collect(snapshotKinds.PERIODIC), timeout)
       this.#timer.unref?.()
-    } else {
-      this.#timer.refresh()
     }
   }
 
@@ -293,10 +385,8 @@ class Profiler extends EventEmitter {
     if (!isWebServerSpan(tags)) return
 
     const endpointName = endpointNameFromTags(tags)
-    if (!endpointName) return
-
     // Make sure this is the outermost web span, just in case so we don't overcount
-    if (findWebSpan(getStartedSpans(context), context._parentId)) return
+    if (!endpointName || findWebSpan(getStartedSpans(context), context._parentId)) return
 
     let counter = this.#endpointCounts.get(endpointName)
     if (counter === undefined) {
@@ -325,6 +415,7 @@ class Profiler extends EventEmitter {
 
       const startDate = this.#lastStart
       const endDate = new Date()
+      const snapshotTags = this.#currentSnapshotTags
       const profiles = []
 
       crashtracker.withProfilerSerializing(() => {
@@ -341,6 +432,7 @@ class Profiler extends EventEmitter {
       })
 
       if (restart) {
+        this.#currentSnapshotTags = getProfilingTags(this.#config)
         this._capture(this._timeoutInterval, endDate)
       }
 
@@ -351,7 +443,7 @@ class Profiler extends EventEmitter {
       const compressionFn = this.#getCompressionFn()
 
       // encode and export asynchronously
-      await Promise.all(profiles.map(async ({ profiler, profile, info }) => {
+      const encodeProfile = async ({ profiler, profile, info }) => {
         try {
           const encoded = await profiler.encode(profile)
           const compressed = encoded instanceof Buffer && compressionFn !== undefined
@@ -375,10 +467,19 @@ class Profiler extends EventEmitter {
           // encode and submit the other profile types.
           log.error(error)
         }
-      }))
+      }
+
+      const encodings = []
+      for (const profile of profiles) {
+        // Separate synchronous encoder prefixes without waiting for compression/export to finish.
+        // eslint-disable-next-line no-await-in-loop -- Encoder starts must yield, not their entire async tasks.
+        await yieldToEventLoop()
+        encodings.push(encodeProfile(profile))
+      }
+      await Promise.all(encodings)
 
       if (hasEncoded) {
-        await this.#submit(encodedProfiles, infos, startDate, endDate, snapshotKind)
+        await this.#submit(encodedProfiles, infos, startDate, endDate, snapshotTags, snapshotKind)
         profileSubmittedChannel.publish()
         log.debug('Submitted profiles')
       }
@@ -388,9 +489,15 @@ class Profiler extends EventEmitter {
     }
   }
 
-  #submit (profiles, infos, start, end, snapshotKind) {
-    const tags = this.#tags
-
+  /**
+   * @param {Record<string, Buffer|string>} profiles
+   * @param {Record<string, unknown>} infos
+   * @param {Date} start
+   * @param {Date} end
+   * @param {Record<string, string|number|boolean|undefined>} snapshotTags
+   * @param {string} snapshotKind
+   */
+  #submit (profiles, infos, start, end, snapshotTags, snapshotKind) {
     // Flatten endpoint counts
     const endpointCounts = {}
     for (const [endpoint, { count }] of this.#endpointCounts) {
@@ -398,12 +505,12 @@ class Profiler extends EventEmitter {
     }
     this.#endpointCounts.clear()
 
-    tags.snapshot = snapshotKind
-    tags.profile_seq = this.#profileSeq++
+    snapshotTags.snapshot = snapshotKind
+    snapshotTags.profile_seq = this.#profileSeq++
     const customAttributes = this.#customLabelKeys.size > 0
       ? [...this.#customLabelKeys]
       : undefined
-    const exportSpec = { profiles, infos, start, end, tags, endpointCounts, customAttributes }
+    const exportSpec = { profiles, infos, start, end, tags: snapshotTags, endpointCounts, customAttributes }
     const tasks = this.#exporters.map(exporter =>
       exporter.export(exportSpec).catch(error => {
         log.warn(error)

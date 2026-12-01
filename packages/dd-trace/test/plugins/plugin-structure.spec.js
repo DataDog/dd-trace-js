@@ -8,6 +8,13 @@ const { describe, it } = require('mocha')
 
 require('../setup/core')
 const hooks = require('../../../datadog-instrumentations/src/helpers/hooks')
+const {
+  isRewriteActivationEnabled,
+  isRewriteTargetName,
+} = require('../../../datadog-instrumentations/src/helpers/rewriter/targets')
+const { isSupportedConfiguration } = require('../../src/config/helper')
+const plugins = require('../../src/plugins')
+const { normalizePluginEnvName } = require('../../src/util')
 
 const abstractPlugins = [
   'web', // web is an abstract plugin, and will not have an instrumentation file
@@ -44,8 +51,33 @@ const missingPlugins = [
 
 // instrumentations that do not have a hook, but are still instrumented
 const missingInstrumentationHooks = [
+  'ai',
+  'async-mutex',
+  'aws-lambda', // AWS Lambda is activated by the serverless bootstrap rather than a module load
+  'azure-cosmos',
+  'bullmq',
   'fetch', // fetch is provided by Node.js, and is automatically instrumented if it exists
+  'langchain',
+  'langgraph',
+  'postgres',
+  'react-router',
+  'supabase',
+  'trpc',
+  'typesafe',
 ]
+
+const hooklessOrchestrionPlugins = new Set([
+  'async-mutex',
+  'azure-cosmos',
+  'bullmq',
+  'langchain',
+  'langgraph',
+  'postgres',
+  'react-router',
+  'supabase',
+  'trpc',
+  'typesafe',
+])
 
 function extractPluginIds (source, re, index) {
   const ids = new Set()
@@ -61,12 +93,7 @@ function extractPluginsInterfaceKeys (dtsSource) {
   assert.ok(m, 'Could not find `interface Plugins { ... }` in index.d.ts')
 
   const body = m[1]
-  return extractPluginIds(body, /^\s*"([^"]+)"\s*:\s*/gm, 1)
-}
-
-function extractRuntimePluginPackageNames (pluginsIndexSource) {
-  // Example: require('../../../datadog-plugin-express/src')
-  return extractPluginIds(pluginsIndexSource, /datadog-plugin-[a-z0-9_-]+/gi, 0)
+  return extractPluginIds(body, /^[ \t]*"([^"]+)"[ \t]*:[ \t]*/gm, 1)
 }
 
 function extractDocsApiPluginList (apiMdSource) {
@@ -94,13 +121,14 @@ describe('Plugin Structure Validation', () => {
 
   const instrumentationFiles = new Set(
     fs.readdirSync(instrumentationsDir)
-      .filter(file => file.endsWith('.js'))
+      .filter(file => file.endsWith('.js') || fs.existsSync(path.join(instrumentationsDir, file, 'index.js')))
       .map(file => file.replace('.js', ''))
   )
 
   const allPluginIds = new Set(pluginDirs.map(dir => dir.replace('datadog-plugin-', '')))
 
   let dtsPluginKeys
+  let v5DtsPluginKeys
   let apiMdSource
 
   pluginDirs.forEach(pluginDir => {
@@ -116,11 +144,11 @@ describe('Plugin Structure Validation', () => {
       })
 
       it('should have a corresponding instrumentation file', () => {
-        if (abstractPlugins.includes(pluginId)) {
+        if (abstractPlugins.includes(pluginId) || hooklessOrchestrionPlugins.has(pluginId)) {
           return
         }
 
-        assert.strictEqual(instrumentationFiles.has(pluginId), true, `Missing instrumentation file: ${pluginId}.js`)
+        assert.strictEqual(instrumentationFiles.has(pluginId), true, `Missing instrumentation entry point: ${pluginId}`)
       })
     })
   })
@@ -129,19 +157,23 @@ describe('Plugin Structure Validation', () => {
     const repoRoot = path.join(packagesDir, '..')
 
     const dtsPath = path.join(repoRoot, 'index.d.ts')
+    const v5DtsPath = path.join(repoRoot, 'index.d.v5.ts')
     const apiMdPath = path.join(repoRoot, 'docs', 'API.md')
 
     const dtsSource = fs.readFileSync(dtsPath, 'utf8')
+    const v5DtsSource = fs.readFileSync(v5DtsPath, 'utf8')
     apiMdSource = fs.readFileSync(apiMdPath, 'utf8')
 
     dtsPluginKeys = extractPluginsInterfaceKeys(dtsSource)
+    v5DtsPluginKeys = extractPluginsInterfaceKeys(v5DtsSource)
   })
 
   it('should have all plugins accounted for with an instrumentation file', () => {
     const missingInstrumentations = []
 
     allPluginIds.forEach(pluginId => {
-      if (!instrumentationFiles.has(pluginId) && !abstractPlugins.includes(pluginId)) {
+      if (!instrumentationFiles.has(pluginId) && !abstractPlugins.includes(pluginId) &&
+        !hooklessOrchestrionPlugins.has(pluginId)) {
         missingInstrumentations.push(pluginId)
       }
     })
@@ -175,28 +207,64 @@ describe('Plugin Structure Validation', () => {
     assert.deepStrictEqual(missingHooks, missingInstrumentationHooks)
   })
 
-  it('should include all canonical plugin ids used by the runtime plugin registry in index.d.ts', () => {
-    const pluginsIndexPath = path.join(packagesDir, 'dd-trace', 'src', 'plugins', 'index.js')
+  it('registers pure Orchestrion integrations only as rewrite targets', () => {
+    const names = [
+      '@azure/cosmos',
+      '@langchain/core',
+      '@langchain/langgraph',
+      '@openai/agents-realtime',
+      '@supabase/auth-js',
+      '@supabase/functions-js',
+      '@supabase/postgrest-js',
+      '@supabase/realtime-js',
+      '@supabase/storage-js',
+      '@trpc/server',
+      '@wdio/cli',
+      '@wdio/jasmine-framework',
+      '@wdio/local-runner',
+      '@wdio/utils',
+      'ai',
+      'bullmq',
+      'mercurius',
+      'postgres',
+      'react-router',
+      'webdriverio',
+    ]
 
-    const pluginsIndexSource = fs.readFileSync(pluginsIndexPath, 'utf8')
+    for (const name of names) {
+      assert.equal(hooks[name], undefined)
+      assert.equal(isRewriteTargetName(name), true)
+      assert.equal(isRewriteActivationEnabled(name), true)
+    }
+    for (const name of ['@wdio/config', '@wdio/runner', 'webdriver', 'jasmine-core']) {
+      assert.equal(hooks[name], undefined)
+      assert.equal(isRewriteTargetName(name), true)
+      assert.equal(isRewriteActivationEnabled(name), false)
+    }
+    assert.equal(isRewriteActivationEnabled('graphql'), false)
+    assert.equal(hooks.graphql.esmFirst, true)
+    assert.equal(typeof hooks.graphql.fn, 'function')
+  })
 
-    const runtimePluginPackages = extractRuntimePluginPackageNames(pluginsIndexSource)
+  it('should map @graphql-tools/executor instrumentation to the graphql plugin', () => {
+    assert.strictEqual(plugins['@graphql-tools/executor'], plugins.graphql)
+  })
 
-    // Runtime may load internal plugins that are not meant to be configured via the public API.
-    const internalPluginIds = new Set([
-      'dd-trace-api',
-    ])
-
-    for (const pkgName of runtimePluginPackages) {
-      const pluginPath = path.join(packagesDir, pkgName, 'src', 'index.js')
-      const Plugin = require(pluginPath)
+  it('keeps registered plugin ids aligned with public declarations and enable flags', () => {
+    for (const [name, Plugin] of Object.entries(plugins)) {
       const id = Plugin?.id
 
-      assert.ok(typeof id === 'string' && id.length > 0, `Invalid plugin id: ${pkgName}`)
+      assert.ok(typeof id === 'string' && id.length > 0, `Invalid plugin id: ${name}`)
 
-      if (!internalPluginIds.has(id)) {
-        assert.ok(dtsPluginKeys.has(id), `Missing plugin in index.d.ts: ${id}`)
-      }
+      if (id === 'dd-trace-api') continue
+
+      assert.ok(dtsPluginKeys.has(id), `Missing plugin in index.d.ts: ${id}`)
+      assert.ok(v5DtsPluginKeys.has(id), `Missing plugin in index.d.v5.ts: ${id}`)
+
+      if (id === 'elevenlabs') continue
+
+      const envName = normalizePluginEnvName(`DD_TRACE_${id.toUpperCase()}_ENABLED`)
+      assert.ok(isSupportedConfiguration(envName), `${envName} is missing from supported-configurations.json`)
     }
   })
 

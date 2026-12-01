@@ -2,11 +2,14 @@
 
 const assert = require('node:assert/strict')
 const path = require('node:path')
+const { channel } = require('dc-polyfill')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
+const sinon = require('sinon')
 
 const agent = require('../plugins/agent')
 const Hook = require('../../src/ritm')
+const { assertExactlyOneLambdaSpan } = require('./helpers')
 
 const oldEnv = process.env
 
@@ -21,13 +24,14 @@ function setupEnv () {
 }
 
 function loadAgent () {
-  require('../../src/lambda')
-  return agent.load([], [], { experimental: { exporter: 'agent' } })
+  // The shared agent harness disables plugins globally; opt the Lambda lifecycle
+  // back in so this suite exercises the same plugin that the Lambda bootstrap enables.
+  return agent.load('aws-lambda', {}, { experimental: { exporter: 'agent' } })
 }
 
 async function closeAgent () {
   // `Hook.reset` clears RITM's per-module cache and registered hooks
-  // so the next test re-evaluates `src/lambda`'s `registerLambdaHook`
+  // so the next test initializes `src/lambda`'s hooks
   // against the new env and re-patches the freshly-loaded fixture.
   // Safe in `test:lambda` because no test in this process loads other
   // integrations.
@@ -61,7 +65,8 @@ describe('lambda', () => {
       const app = require(_handlerPath)
       datadog = require('./fixtures/datadog-lambda')
 
-      const result = await datadog(app.handler)(_event, _context)
+      const wrappedHandler = datadog(app.handler)
+      const result = await wrappedHandler(_event, _context)
       assert.deepStrictEqual(JSON.parse(result.body), { message: 'hello!' })
 
       await agent.assertSomeTraces(traces => {
@@ -82,8 +87,10 @@ describe('lambda', () => {
       const _handlerPath = path.resolve(__dirname, './fixtures/handler.js')
       const app = require(_handlerPath)
       datadog = require('./fixtures/datadog-lambda')
+      // Automatic hooks only monitor timeouts, so the caller's callback receives the result.
       let result
-      datadog(app.callbackHandler)(_event, _context, (_error, response) => {
+      const wrappedHandler = datadog(app.callbackHandler)
+      wrappedHandler(_event, _context, (_error, response) => {
         result = response
       })
 
@@ -108,7 +115,8 @@ describe('lambda', () => {
       const app = require(_handlerPath)
       datadog = require('./fixtures/datadog-lambda')
 
-      await assert.rejects(datadog(app.errorHandler)(_event, _context), { name: 'CustomError' })
+      const wrappedHandler = datadog(app.errorHandler)
+      await assert.rejects(wrappedHandler(_event, _context), { name: 'CustomError' })
 
       await agent.assertSomeTraces(traces => {
         assert.strictEqual(traces[0].length, 1)
@@ -129,7 +137,8 @@ describe('lambda', () => {
       const app = require(_handlerPath)
       datadog = require('./fixtures/datadog-lambda')
 
-      const result = await datadog(app.swappedArgsHandler)(_event, {}, _context)
+      const wrappedHandler = datadog(app.swappedArgsHandler)
+      const result = await wrappedHandler(_event, {}, _context)
       assert.deepStrictEqual(JSON.parse(result.body), { message: 'hello!' })
 
       await agent.assertSomeTraces(traces => {
@@ -138,6 +147,51 @@ describe('lambda', () => {
           assert.strictEqual(trace.error, 0)
         }
       })
+    })
+
+    // AppSec invocation publishing lands with the AppSec port (migration PR 13); this pins only the
+    // generic invocation boundary that the lifecycle owns.
+    it('publishes exactly one generic invocation boundary for HTTP events', async () => {
+      process.env.DD_LAMBDA_HANDLER = 'handler.handler'
+      // The boundary channels come from the aws-lambda plugin, which only creates the span when
+      // dd-trace owns it.
+      const tracer = await loadAgent()
+      const traces = []
+      const exporter = sinon.stub(tracer._tracer._exporter, 'export').callsFake(trace => traces.push(trace))
+
+      const starts = []
+      const ends = []
+      const subscriptions = [
+        [channel('datadog:aws-lambda:invocation:start'), message => starts.push(message)],
+        [channel('datadog:aws-lambda:invocation:end'), message => ends.push(message)],
+      ]
+      for (const [invocationChannel, handler] of subscriptions) invocationChannel.subscribe(handler)
+
+      try {
+        const app = require(path.resolve(__dirname, './fixtures/handler.js'))
+        const event = {
+          body: JSON.stringify({ hello: 'world' }),
+          headers: { 'Content-Type': 'application/json' },
+          httpMethod: 'POST',
+          path: '/resource',
+          requestContext: { identity: { sourceIp: '127.0.0.1' } },
+        }
+        const context = { getRemainingTimeInMillis: () => 150 }
+
+        // The explicit facade owns this invocation after the automatic hook adds its monitor.
+        const handler = require('../../src/lambda/facade').wrap(app.handler)
+        await handler(event, context)
+        assertExactlyOneLambdaSpan(traces)
+
+        assert.strictEqual(starts.length, 1)
+        assert.strictEqual(ends.length, 1)
+        assert.strictEqual(starts[0], ends[0])
+        assert.strictEqual(starts[0].event, event)
+        assert.strictEqual(starts[0].context, context)
+      } finally {
+        exporter.restore()
+        for (const [invocationChannel, handler] of subscriptions) invocationChannel.unsubscribe(handler)
+      }
     })
 
     it('doesnt patch lambda when instrumentation is disabled', async () => {
@@ -175,7 +229,8 @@ describe('lambda', () => {
       const app = require(_handlerPath)
       datadog = require('./fixtures/datadog-lambda')
 
-      const result = await datadog(app.authorizerHandler)(_event)
+      const wrappedHandler = datadog(app.authorizerHandler)
+      const result = await wrappedHandler(_event)
       assert.strictEqual(result.principalId, 'user123')
       assert.strictEqual(result.policyDocument.Statement[0].Effect, 'Allow')
 
@@ -200,7 +255,8 @@ describe('lambda', () => {
       const app = require(_handlerPath)
       datadog = require('./fixtures/datadog-lambda')
 
-      const result = await datadog(app.authorizerHandlerSync)(_event)
+      const wrappedHandler = datadog(app.authorizerHandlerSync)
+      const result = await wrappedHandler(_event)
       assert.strictEqual(result.principalId, 'user123')
       assert.strictEqual(result.policyDocument.Statement[0].Effect, 'Allow')
 
@@ -225,8 +281,9 @@ describe('lambda', () => {
       const app = require(_handlerPath)
       datadog = require('./fixtures/datadog-lambda')
 
+      const wrappedHandler = datadog(app.authorizerErrorHandler)
       await assert.rejects(
-        datadog(app.authorizerErrorHandler)(_event),
+        wrappedHandler(_event),
         { name: 'AuthorizationError', message: 'Unauthorized' }
       )
 
@@ -257,7 +314,8 @@ describe('lambda', () => {
       const _handlerPath = path.resolve(__dirname, './fixtures/handler.js')
       const app = require(_handlerPath)
       datadog = require('./fixtures/datadog-lambda')
-      const result = datadog(app.finishSpansEarlyTimeoutHandler)(_event, _context)
+      const wrappedHandler = datadog(app.finishSpansEarlyTimeoutHandler)
+      const result = wrappedHandler(_event, _context)
 
       const checkTraces = agent.assertSomeTraces(traces => {
         for (const trace of traces[0]) {
@@ -293,7 +351,8 @@ describe('lambda', () => {
         const app = require(_handlerPath)
         datadog = require('./fixtures/datadog-lambda')
 
-        const result = datadog(app.timeoutHandler)(_event, _context)
+        const wrappedHandler = datadog(app.timeoutHandler)
+        const result = wrappedHandler(_event, _context)
 
         const checkTraces = agent.assertSomeTraces(traces => {
           const trace = traces[0][0]

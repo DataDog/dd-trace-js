@@ -2,6 +2,7 @@
 
 const { URL } = require('url')
 
+const { defaults } = require('../../config/defaults')
 const log = require('../../log')
 
 const HTTP2_HEADER_AUTHORITY = ':authority'
@@ -14,12 +15,13 @@ const INT_SEGMENT = /^[1-9][0-9]+$/ // Integer of size at least 2 (>=10)
 const INT_ID_SEGMENT = /^(?=.*[0-9])[0-9._-]{3,}$/ // Mixed string with digits and delimiters
 const HEX_SEGMENT = /^(?=.*[0-9])[A-Fa-f0-9]{6,}$/ // Hexadecimal digits of size at least 6 with at least one decimal digit
 const HEX_ID_SEGMENT = /^(?=.*[0-9])[A-Fa-f0-9._-]{6,}$/ // Mixed string with hex digits and delimiters
-const STRING_SEGMENT = /(?:^.{20,}|[%&'()*+,:=@])/ // Long string or a string containing special characters
+const SPECIAL_CHARACTER_SEGMENT = /[%&'()*+,:=@]/
+const SCP_STYLE_REPOSITORY_URL = /^(?:[^@/:\s\\]+@)?(?:\[[^@\]/\s\\]+\]|[^@/:\s\\]+):.+$/
+const REPOSITORY_URI_OR_DRIVE = /^(?:[a-z][a-z\d+.-]*:\/\/|[a-z]:[\\/])/i
 
 /**
  * Extract full URL from HTTP request
  * @param {import('http').IncomingMessage} req
- * @returns {string} Full URL
  */
 function extractURL (req) {
   const headers = req.headers
@@ -38,11 +40,15 @@ function getProtocol (req) {
 }
 
 /**
+ * @typedef {object} NormalizedUrlConfig
+ * @property {boolean | RegExp} queryStringObfuscation
+ */
+
+/**
  * Obfuscate query string
  *
- * @param {object} config
+ * @param {NormalizedUrlConfig} config
  * @param {string} url
- * @returns {string} obfuscated URL
  */
 function obfuscateQs (config, url) {
   const { queryStringObfuscation } = config
@@ -57,12 +63,15 @@ function obfuscateQs (config, url) {
 
   let qs = url.slice(i + 1)
 
-  qs = qs.replace(queryStringObfuscation, '<redacted>')
+  // Group 1 of the default regex is the delimiter in front of a JWT. A user-provided regex may capture the secret.
+  const replacement = queryStringObfuscation === defaultQsObfuscator ? '$1<redacted>' : '<redacted>'
+  qs = qs.replace(queryStringObfuscation, replacement)
 
   return `${path}?${qs}`
 }
 
 const qsObfuscatorCache = new Map()
+let defaultQsObfuscator
 
 /**
  * Compile the configured query-string obfuscator (a regex string, or a boolean)
@@ -87,6 +96,7 @@ function getQsObfuscator (config) {
     } else if (obfuscator !== '.*') { // '.*' optimizes to a full redact (true)
       try {
         compiled = new RegExp(obfuscator, 'gi')
+        if (obfuscator === defaults.DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP) defaultQsObfuscator = compiled
       } catch (err) {
         log.error('Error getting qs obfuscator', err)
       }
@@ -110,17 +120,14 @@ function getQsObfuscator (config) {
  * Callers gate this behind `DD_TRACE_OTEL_SEMANTICS_ENABLED`, so the default
  * (flag off) hot path stays a plain tag assignment.
  *
- * @param {{ queryStringObfuscation?: boolean | string }} config
+ * @param {NormalizedUrlConfig} config
  * @param {string} base `scheme://host[:port]`
  * @param {string} [pathname] raw request path, may include `?query`
  * @param {string} strippedUrl `base` + query-stripped path (used when there is no query)
- * @returns {string}
  */
 function buildClientHttpUrl (config, base, pathname, strippedUrl) {
   if (pathname?.includes('?')) {
-    // `config.queryStringObfuscation` is the raw config value here (client plugins
-    // don't normalize it the way the server does), so compile it first.
-    return obfuscateQs({ queryStringObfuscation: getQsObfuscator(config) }, `${base}${pathname}`)
+    return obfuscateQs(config, `${base}${pathname}`)
   }
   return strippedUrl
 }
@@ -133,11 +140,10 @@ function buildClientHttpUrl (config, base, pathname, strippedUrl) {
  * - Cross tracers compatibility
  *
  * @param {string} url
- * @returns {string} Url path
  */
 function extractPathFromUrl (url) {
   if (!url) return '/'
-  const match = url.match(PATH_REGEX)
+  const match = PATH_REGEX.exec(url)
 
   return match?.groups?.path || '/'
 }
@@ -146,7 +152,6 @@ function extractPathFromUrl (url) {
  * Calculate http.endpoint from URL path
  *
  * @param {string} url
- * @returns {string} The normalized endpoint
  */
 function calculateHttpEndpoint (url) {
   const path = extractPathFromUrl(url)
@@ -167,7 +172,7 @@ function calculateHttpEndpoint (url) {
 
     if (HEX_ID_SEGMENT.test(element)) return '{param:hex_id}'
 
-    if (STRING_SEGMENT.test(element)) return '{param:str}'
+    if (element.length >= 20 || SPECIAL_CHARACTER_SEGMENT.test(element)) return '{param:str}'
 
     // No match
     return element
@@ -178,12 +183,17 @@ function calculateHttpEndpoint (url) {
     : '/'
 }
 
+/** @param {string} repositoryUrl */
+function isScpStyleRepositoryUrl (repositoryUrl) {
+  return !REPOSITORY_URI_OR_DRIVE.test(repositoryUrl) && SCP_STYLE_REPOSITORY_URL.test(repositoryUrl)
+}
+
 function filterSensitiveInfoFromRepository (repositoryUrl) {
   if (!repositoryUrl) {
     return ''
   }
-  if (repositoryUrl.startsWith('git@')) {
-    return repositoryUrl
+  if (isScpStyleRepositoryUrl(repositoryUrl)) {
+    return repositoryUrl.startsWith('git@') ? repositoryUrl : repositoryUrl.replace(/^[^@/:]+@/, '')
   }
 
   // Remove the username from ssh URLs
@@ -208,5 +218,6 @@ module.exports = {
   buildClientHttpUrl,
   calculateHttpEndpoint,
   filterSensitiveInfoFromRepository,
+  isScpStyleRepositoryUrl,
   extractPathFromUrl, // used by http-otel-semantics decomposeServerUrl fallback (and tests)
 }

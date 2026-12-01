@@ -1,25 +1,22 @@
 'use strict'
 
-/**
- * Returns the value as a string, JSON-stringifying it when it is not already a string.
- * Returns the value unchanged when it is `null` or `undefined`.
- *
- * @param {unknown} value
- * @returns {string|undefined|null}
- */
-function stringifyIfNeeded (value) {
-  if (value == null) return value
-  return typeof value === 'string' ? value : JSON.stringify(value)
-}
+const { stringifyIfNeeded } = require('./utils')
 
 /**
- * Converts a LanguageModelV2FilePart with an image mediaType to an AI Guard style image_url content part.
+ * Converts a language model file part with an image mediaType to an AI Guard style image_url content part.
  *
- * @param {{type: 'file', data: URL|string|Uint8Array, mediaType: string}} part
+ * @param {object} part
+ * @param {URL|string|Uint8Array|{type: 'url', url: URL}|{type: 'data', data: string|Uint8Array}} part.data
+ * @param {string} part.mediaType
  * @returns {{type: 'image_url', image_url: {url: string}}|undefined}
  */
 function convertFilePartToImageUrl (part) {
-  const { data, mediaType } = part
+  const { mediaType } = part
+  let { data } = part
+
+  // LanguageModelV4 tags file data; earlier provider contracts pass it directly.
+  if (data?.type === 'url') data = data.url
+  else if (data?.type === 'data') data = data.data
 
   if (data instanceof URL) {
     return { type: 'image_url', image_url: { url: data.toString() } }
@@ -38,7 +35,7 @@ function convertFilePartToImageUrl (part) {
 }
 
 /**
- * Converts a LanguageModelV2Prompt to the AI Guard style message format.
+ * Converts a language model prompt to the AI Guard style message format.
  *
  * @param {Array<{role: string, content: string|Array<{type: string}>}>} prompt
  * @returns {Array<{role: string, content?: string|Array<{type: string}>, tool_calls?: Array, tool_call_id?: string}>}
@@ -60,7 +57,7 @@ function convertVercelPromptToMessages (prompt) {
         for (const part of msg.content) {
           if (part.type === 'text') {
             contentParts.push({ type: 'text', text: part.text })
-          } else if (part.type === 'file' && part.mediaType?.startsWith('image/')) {
+          } else if (part.type === 'file' && (part.mediaType === 'image' || part.mediaType?.startsWith('image/'))) {
             const converted = convertFilePartToImageUrl(part)
             if (converted) contentParts.push(converted)
           }
@@ -72,19 +69,26 @@ function convertVercelPromptToMessages (prompt) {
         if (hasImages) {
           messages.push({ role: 'user', content: contentParts })
         } else {
-          messages.push({ role: 'user', content: contentParts.map(p => p.text).join('\n') })
+          let content = ''
+          let isFirstPart = true
+          for (const part of contentParts) {
+            if (!isFirstPart) content += '\n'
+            content += part.text
+            isFirstPart = false
+          }
+          messages.push({ role: 'user', content })
         }
         break
       }
 
       case 'assistant': {
-        const textParts = []
+        let text
         const toolCalls = []
         if (!Array.isArray(msg.content)) break
 
         for (const part of msg.content) {
           if (part.type === 'text') {
-            textParts.push(part.text)
+            text = text === undefined ? part.text : `${text}\n${part.text}`
           } else if (part.type === 'tool-call') {
             toolCalls.push({
               id: part.toolCallId,
@@ -97,9 +101,11 @@ function convertVercelPromptToMessages (prompt) {
         }
 
         if (toolCalls.length > 0) {
-          messages.push({ role: 'assistant', tool_calls: toolCalls })
-        } else if (textParts.length > 0) {
-          messages.push({ role: 'assistant', content: textParts.join('\n') })
+          const message = { role: 'assistant', tool_calls: toolCalls }
+          if (text !== undefined) message.content = text
+          messages.push(message)
+        } else if (text !== undefined) {
+          messages.push({ role: 'assistant', content: text })
         }
         break
       }
@@ -170,13 +176,48 @@ function buildTextOutputMessages (inputMessages, text) {
  */
 function buildOutputMessages (inputMessages, content) {
   const toolCalls = content.filter(c => c.type === 'tool-call')
-  if (toolCalls.length) return buildToolCallOutputMessages(inputMessages, toolCalls)
-  const text = content.filter(c => c.type === 'text').map(c => c.text).join('\n')
+  let text = ''
+  let isFirstTextPart = true
+  for (const part of content) {
+    if (part.type !== 'text') continue
+    if (!isFirstTextPart) text += '\n'
+    text += part.text
+    isFirstTextPart = false
+  }
+  if (toolCalls.length) {
+    const messages = buildToolCallOutputMessages(inputMessages, toolCalls)
+    if (text) messages.at(-1).content = text
+    return messages
+  }
   if (text) return buildTextOutputMessages(inputMessages, text)
   return []
 }
 
+/**
+ * Converts Vercel stream chunks into the content shape a doGenerate result carries.
+ *
+ * @param {Array<object>} chunks
+ * @returns {Array<object>}
+ */
+function getStreamedContent (chunks) {
+  const toolCalls = []
+  let text = ''
+
+  for (const chunk of chunks) {
+    if (chunk?.type === 'tool-call') {
+      toolCalls.push(chunk)
+    } else if (chunk?.type === 'text-delta') {
+      // AI SDK 6 renamed `textDelta` to `delta`; both shapes are supported. Coalesced with `??`
+      // because a missing delta must contribute nothing, not "undefined".
+      text += chunk.delta ?? chunk.textDelta ?? ''
+    }
+  }
+
+  return text ? [{ type: 'text', text }, ...toolCalls] : toolCalls
+}
+
 module.exports = {
+  getStreamedContent,
   convertVercelPromptToMessages,
   convertFilePartToImageUrl,
   buildToolCallOutputMessages,

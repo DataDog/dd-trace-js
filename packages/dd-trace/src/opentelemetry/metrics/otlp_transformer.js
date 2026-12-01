@@ -1,6 +1,7 @@
 'use strict'
 
 const OtlpTransformerBase = require('../otlp/otlp_transformer_base')
+const { isInt64 } = require('../otlp/otlp_transformer_base')
 const { getProtobufTypes } = require('../otlp/protobuf_loader')
 const { METRIC_TYPES, TEMPORALITY } = require('./constants')
 
@@ -18,7 +19,7 @@ const AGGREGATION_TEMPORALITY_CUMULATIVE = protoAggregationTemporality.values.AG
  * OtlpTransformer transforms metrics to OTLP format.
  *
  * This implementation follows the OTLP Metrics v1.7.0 Data Model specification:
- * https://opentelemetry.io/docs/specs/otlp/#metrics-data-model
+ * https://github.com/open-telemetry/opentelemetry-proto/blob/v1.7.0/opentelemetry/proto/metrics/v1/metrics.proto
  *
  * @class OtlpTransformer
  * @augments OtlpTransformerBase
@@ -237,10 +238,9 @@ class OtlpTransformer extends OtlpTransformerBase {
    *
    * @param {NumberDataPoint} dataPoint - The number data point to assign a value to
    * @param {number} value - The value to assign
-   * @returns {void}
    */
   #assignNumberValue (dataPoint, value) {
-    if (Number.isInteger(value)) {
+    if (isInt64(value)) {
       dataPoint.asInt = value
     } else {
       dataPoint.asDouble = value

@@ -7,6 +7,20 @@ const log = require('../../log')
  * @typedef {import('@opentelemetry/api').AttributeValue} AttributeValue
  */
 
+// OTLP integer fields are signed 64-bit. Larger integers wrap in protobuf and are rejected in JSON,
+// so they are exported as doubles instead.
+const INT64_MIN = -(2 ** 63)
+const INT64_MAX_EXCLUSIVE = 2 ** 63
+
+/**
+ * Whether a number can be exported as an OTLP int64 (or sfixed64) value.
+ *
+ * @param {number} value
+ */
+function isInt64 (value) {
+  return Number.isInteger(value) && value >= INT64_MIN && value < INT64_MAX_EXCLUSIVE
+}
+
 /**
  * Base class for OTLP transformers.
  *
@@ -76,6 +90,16 @@ class OtlpTransformerBase {
   }
 
   /**
+   * Recomputes the cached OTLP resource attributes (e.g. after `config.tags` changes post-
+   * construction, such as a MicroVM clone resume regenerating its runtime-id). Leaves the
+   * reader/exporter/protocol otherwise untouched.
+   * @param {Attributes} resourceAttributes - Resource attributes
+   */
+  updateResourceAttributes (resourceAttributes) {
+    this.#resourceAttributes = this.transformAttributes(resourceAttributes)
+  }
+
+  /**
    * Transforms attributes to OTLP KeyValue format.
    * @param {Attributes} attributes - Attributes to transform
    * @returns {object[]} Array of OTLP KeyValue objects
@@ -115,7 +139,7 @@ class OtlpTransformerBase {
     if (typeof value === 'string') {
       return { stringValue: value }
     } else if (typeof value === 'number') {
-      if (Number.isInteger(value)) {
+      if (isInt64(value)) {
         return { intValue: value }
       }
       return { doubleValue: value }
@@ -161,7 +185,6 @@ class OtlpTransformerBase {
  * Supports string keys with primitive values or arrays of primitives.
  *
  * @param {Attributes} attributes - Attributes object to stringify
- * @returns {string} Stable string representation
  */
 function stableStringify (attributes) {
   if (attributes == null) {
@@ -170,11 +193,17 @@ function stableStringify (attributes) {
   // Attributes are sorted by key to ensure consistent serialization regardless of key order.
   // Keys are always strings and values are always strings, numbers, booleans,
   // or arrays of strings, numbers, or booleans.
-  return Object.keys(attributes)
-    .sort()
-    .map(key => `${key}:${JSON.stringify(attributes[key])}`)
-    .join(',')
+  const keys = Object.keys(attributes).sort()
+  let serialized = ''
+  let isFirstKey = true
+  for (const key of keys) {
+    if (!isFirstKey) serialized += ','
+    serialized += `${key}:${JSON.stringify(attributes[key])}`
+    isFirstKey = false
+  }
+  return serialized
 }
 
 module.exports = OtlpTransformerBase
+module.exports.isInt64 = isInt64
 module.exports.stableStringify = stableStringify

@@ -17,6 +17,10 @@ const traceTimeoutMs = 2_000
 
 const withTopologies = fn => {
   withVersions('mongodb-core', 'mongodb', '>=2', (version, moduleName, resolvedVersion) => {
+    const getBSON = () => semver.satisfies(resolvedVersion, '>=5')
+      ? require(`../../../versions/${moduleName}@${version}`).get()
+      : require('../../../versions/bson@4.0.0').get()
+
     describe('using the default topology', () => {
       fn(async () => {
         // Different warnings for different versions of mongodb-core
@@ -42,7 +46,7 @@ const withTopologies = fn => {
         await client.connect()
 
         return client
-      }, version)
+      }, version, getBSON)
     })
 
     // unified topology is now the only topology and thus the default since 4.x
@@ -56,7 +60,7 @@ const withTopologies = fn => {
           await client.connect()
 
           return client
-        })
+        }, version, getBSON)
       })
     }
   })
@@ -74,14 +78,14 @@ describe('Plugin', () => {
   let usesDelete
 
   describe('mongodb-core', () => {
-    withTopologies((createClient, version) => {
+    withTopologies((createClient, version, getBSON) => {
       beforeEach(() => {
         id = require('../../dd-trace/src/id')
         tracer = require('../../dd-trace')
         usesDelete = version ? semver.intersects(version, '>=4') : false
         collectionName = id().toString()
 
-        BSON = require('../../../versions/bson@4.0.0').get()
+        BSON = getBSON()
       })
 
       afterEach(() => {
@@ -225,6 +229,13 @@ describe('Plugin', () => {
                 `insert test.${collectionName}`,
                 `update test.${collectionName}`,
               ].sort())
+
+              const updateSpan = children.find(span => span.resource === `update test.${collectionName}`)
+              assert.strictEqual(updateSpan.meta['mongodb.query'], '{"a":1}')
+
+              const deleteResource = (usesDelete ? 'delete' : 'remove') + ` test.${collectionName}`
+              const deleteSpan = children.find(span => span.resource === deleteResource)
+              assert.strictEqual(deleteSpan.meta['mongodb.query'], '{"a":2}')
             }, {
               spanResourceMatch: /^bulkWrite test\./,
               timeoutMs: traceTimeoutMs,
@@ -391,134 +402,168 @@ describe('Plugin', () => {
             }, { spanResourceMatch: usesDelete ? /^delete test\./ : /^remove test\./ })
           })
 
-          it('should use the correct resource name for arbitrary commands', done => {
-            agent
-              .assertSomeTraces(traces => {
-                const span = traces[0][0]
-                const resource = 'planCacheListPlans test.$cmd'
-                const query = '{}'
+          it('should use the correct resource name for arbitrary commands', async () => {
+            const tracePromise = agent.assertSomeTraces(traces => {
+              const span = traces[0][0]
+              const resource = 'planCacheListPlans test.$cmd'
+              const query = '{}'
 
-                assert.strictEqual(span.resource, resource)
-                assert.strictEqual(span.meta['mongodb.query'], query)
-              })
-              .then(done)
-              .catch(done)
+              assert.strictEqual(span.resource, resource)
+              assert.strictEqual(span.meta['mongodb.query'], query)
+            }, { timeoutMs: traceTimeoutMs })
 
-            db.command({
-              planCacheListPlans: `test.${collectionName}`,
-              query: {},
-            }, () => {})
+            const operationPromise = new Promise((resolve, reject) => {
+              const promise = db.command({
+                planCacheListPlans: `test.${collectionName}`,
+                query: {},
+              }, error => error ? reject(error) : resolve())
+              promise?.then(resolve, reject)
+            })
+
+            await Promise.all([
+              tracePromise,
+              assert.rejects(operationPromise),
+            ])
           })
 
-          it('should sanitize buffers as values and not as objects', done => {
-            agent
-              .assertSomeTraces(traces => {
-                const span = traces[0][0]
-                const resource = `find test.${collectionName}`
-                const query = '{"_id":"?"}'
+          it('should preserve server errors for malformed raw write commands', async () => {
+            const cases = [
+              { command: { update: collectionName, updates: {} }, resource: 'update test.$cmd' },
+              { command: { delete: collectionName, deletes: {} }, resource: 'delete test.$cmd' },
+            ]
 
-                assert.strictEqual(span.resource, resource)
-                assert.strictEqual(span.meta['mongodb.query'], query)
+            for (const { command, resource } of cases) {
+              const tracePromise = agent.assertFirstTraceSpan({
+                resource,
+                meta: {
+                  'mongodb.query': '[]',
+                },
+              }, { spanResourceMatch: /^(?:update|delete) test\.\$cmd$/ })
+
+              const operationPromise = new Promise((resolve, reject) => {
+                const promise = db.command(command, error => error ? reject(error) : resolve())
+                promise?.then(resolve, reject)
               })
-              .then(done)
-              .catch(done)
 
-            collection.find({
-              _id: Buffer.from('1234'),
-            }).toArray()
+              await Promise.all([
+                assert.rejects(operationPromise, error => {
+                  assert.notStrictEqual(error.name, 'TypeError')
+                  return true
+                }),
+                tracePromise,
+              ])
+            }
           })
 
-          it('should sanitize BSON binary', done => {
-            agent
-              .assertSomeTraces(traces => {
-                const span = traces[0][0]
-                const resource = `find test.${collectionName}`
-                const query = '{"_bin":"?"}'
+          it('should sanitize buffers as values and not as objects', async () => {
+            const tracePromise = agent.assertSomeTraces(traces => {
+              const span = traces[0][0]
+              const resource = `find test.${collectionName}`
+              const query = '{"_id":"?"}'
 
-                assert.strictEqual(span.resource, resource)
-                assert.strictEqual(span.meta['mongodb.query'], query)
-              })
-              .then(done)
-              .catch(done)
+              assert.strictEqual(span.resource, resource)
+              assert.strictEqual(span.meta['mongodb.query'], query)
+            }, { timeoutMs: traceTimeoutMs })
 
-            collection.find({
-              _bin: new BSON.Binary(),
-            }).toArray()
+            await Promise.all([
+              tracePromise,
+              collection.find({
+                _id: Buffer.from('1234'),
+              }).toArray(),
+            ])
           })
 
-          it('should stringify BSON primitives', done => {
+          it('should sanitize BSON binary', async () => {
+            const tracePromise = agent.assertSomeTraces(traces => {
+              const span = traces[0][0]
+              const resource = `find test.${collectionName}`
+              const query = '{"_bin":"?"}'
+
+              assert.strictEqual(span.resource, resource)
+              assert.strictEqual(span.meta['mongodb.query'], query)
+            }, { timeoutMs: traceTimeoutMs })
+
+            await Promise.all([
+              tracePromise,
+              collection.find({
+                _bin: new BSON.Binary(),
+              }).toArray(),
+            ])
+          })
+
+          it('should stringify BSON primitives', async () => {
             const id = '123456781234567812345678'
 
-            agent
-              .assertSomeTraces(traces => {
-                const span = traces[0][0]
-                const resource = `find test.${collectionName}`
-                const query = `{"_id":"${id}"}`
+            const tracePromise = agent.assertSomeTraces(traces => {
+              const span = traces[0][0]
+              const resource = `find test.${collectionName}`
+              const query = `{"_id":"${id}"}`
 
-                assert.strictEqual(span.resource, resource)
-                assert.strictEqual(span.meta['mongodb.query'], query)
-              })
-              .then(done)
-              .catch(done)
+              assert.strictEqual(span.resource, resource)
+              assert.strictEqual(span.meta['mongodb.query'], query)
+            }, { timeoutMs: traceTimeoutMs })
 
-            collection.find({
-              _id: new BSON.ObjectID(id),
-            }).toArray()
+            await Promise.all([
+              tracePromise,
+              collection.find({
+                _id: new BSON.ObjectId(id),
+              }).toArray(),
+            ])
           })
 
-          it('should stringify BSON objects', done => {
-            agent
-              .assertSomeTraces(traces => {
-                const span = traces[0][0]
-                const resource = `find test.${collectionName}`
-                const query = '{"_time":{"$timestamp":"0"}}'
+          it('should stringify BSON objects', async () => {
+            const tracePromise = agent.assertSomeTraces(traces => {
+              const span = traces[0][0]
+              const resource = `find test.${collectionName}`
+              const query = '{"_time":{"$timestamp":"0"}}'
 
-                assert.strictEqual(span.resource, resource)
-                assert.strictEqual(span.meta['mongodb.query'], query)
-              })
-              .then(done)
-              .catch(done)
+              assert.strictEqual(span.resource, resource)
+              assert.strictEqual(span.meta['mongodb.query'], query)
+            }, { timeoutMs: traceTimeoutMs })
 
-            collection.find({
-              _time: new BSON.Timestamp(),
-            }).toArray()
+            await Promise.all([
+              tracePromise,
+              collection.find({
+                _time: new BSON.Timestamp(),
+              }).toArray(),
+            ])
           })
 
-          it('should stringify BSON internal types', done => {
-            agent
-              .assertSomeTraces(traces => {
-                const span = traces[0][0]
-                const resource = `find test.${collectionName}`
-                const query = '{"_id":"?"}'
+          it('should stringify BSON internal types', async () => {
+            const tracePromise = agent.assertSomeTraces(traces => {
+              const span = traces[0][0]
+              const resource = `find test.${collectionName}`
+              const query = '{"_id":"?"}'
 
-                assert.strictEqual(span.resource, resource)
-                assert.strictEqual(span.meta['mongodb.query'], query)
-              })
-              .then(done)
-              .catch(done)
+              assert.strictEqual(span.resource, resource)
+              assert.strictEqual(span.meta['mongodb.query'], query)
+            }, { timeoutMs: traceTimeoutMs })
 
-            collection.find({
-              _id: new BSON.MinKey(),
-            }).toArray()
+            await Promise.all([
+              tracePromise,
+              collection.find({
+                _id: new BSON.MinKey(),
+              }).toArray(),
+            ])
           })
 
-          it('should collapse beyond max depth', done => {
+          it('should collapse beyond max depth', async () => {
             let nested = { a: 1 }
             for (let i = 0; i < 12; i++) {
               nested = { a: nested }
             }
 
-            agent
-              .assertSomeTraces(traces => {
-                const span = traces[0][0]
-                assert.strictEqual(span.resource, `find test.${collectionName}`)
-                // 10 levels of `{"a":` then `"?"`, then 10 closing braces.
-                assert.strictEqual(span.meta['mongodb.query'], `${'{"a":'.repeat(10)}"?"${'}'.repeat(10)}`)
-              })
-              .then(done)
-              .catch(done)
+            const tracePromise = agent.assertSomeTraces(traces => {
+              const span = traces[0][0]
+              assert.strictEqual(span.resource, `find test.${collectionName}`)
+              // 10 levels of `{"a":` then `"?"`, then 10 closing braces.
+              assert.strictEqual(span.meta['mongodb.query'], `${'{"a":'.repeat(10)}"?"${'}'.repeat(10)}`)
+            }, { timeoutMs: traceTimeoutMs })
 
-            collection.find(nested).toArray().catch(() => {})
+            await Promise.all([
+              tracePromise,
+              collection.find(nested).toArray(),
+            ])
           })
 
           it('should collapse cyclic queries to ?', done => {
@@ -538,62 +583,62 @@ describe('Plugin', () => {
             collection.find(cyclic).toArray().catch(() => {})
           })
 
-          it('should skip functions when sanitizing', done => {
-            agent
-              .assertSomeTraces(traces => {
-                const span = traces[0][0]
-                const resource = `find test.${collectionName}`
-                const query = '{"_id":"1234"}'
+          it('should skip functions when sanitizing', async () => {
+            const tracePromise = agent.assertSomeTraces(traces => {
+              const span = traces[0][0]
+              const resource = `find test.${collectionName}`
+              const query = '{"_id":"1234"}'
 
-                assert.strictEqual(span.resource, resource)
-                assert.strictEqual(span.meta['mongodb.query'], query)
-              })
-              .then(done)
-              .catch(done)
+              assert.strictEqual(span.resource, resource)
+              assert.strictEqual(span.meta['mongodb.query'], query)
+            }, { timeoutMs: traceTimeoutMs })
 
-            collection.find({
-              _id: '1234',
-              foo: () => {},
-            }).toArray()
+            await Promise.all([
+              tracePromise,
+              collection.find({
+                _id: '1234',
+                foo: () => {},
+              }).toArray(),
+            ])
           })
 
-          it('should log the aggregate pipeline in mongodb.query', done => {
-            agent
-              .assertSomeTraces(traces => {
-                const span = traces[0][0]
-                const resource = 'aggregate test.$cmd'
-                const query = '[{"$match":{"_id":"1234"}},{"$project":{"_id":1}}]'
+          it('should log the aggregate pipeline in mongodb.query', async () => {
+            const tracePromise = agent.assertSomeTraces(traces => {
+              const span = traces[0][0]
+              const resource = 'aggregate test.$cmd'
+              const query = '[{"$match":{"_id":"1234"}},{"$project":{"_id":1}}]'
 
-                assert.strictEqual(span.resource, resource)
-                assert.strictEqual(span.meta['mongodb.query'], query)
-              })
-              .then(done)
-              .catch(done)
+              assert.strictEqual(span.resource, resource)
+              assert.strictEqual(span.meta['mongodb.query'], query)
+            }, { timeoutMs: traceTimeoutMs })
 
-            collection.aggregate([
-              { $match: { _id: '1234' } },
-              { $project: { _id: 1 } },
-            ]).toArray()
+            await Promise.all([
+              tracePromise,
+              collection.aggregate([
+                { $match: { _id: '1234' } },
+                { $project: { _id: 1 } },
+              ]).toArray(),
+            ])
           })
 
-          it('should use the toJSON method of objects if it exists', done => {
+          it('should use the toJSON method of objects if it exists', async () => {
             const id = '123456781234567812345678'
 
-            agent
-              .assertSomeTraces(traces => {
-                const span = traces[0][0]
-                const resource = `find test.${collectionName}`
-                const query = `{"_id":"${id}"}`
+            const tracePromise = agent.assertSomeTraces(traces => {
+              const span = traces[0][0]
+              const resource = `find test.${collectionName}`
+              const query = `{"_id":"${id}"}`
 
-                assert.strictEqual(span.resource, resource)
-                assert.strictEqual(span.meta['mongodb.query'], query)
-              })
-              .then(done)
-              .catch(done)
+              assert.strictEqual(span.resource, resource)
+              assert.strictEqual(span.meta['mongodb.query'], query)
+            }, { timeoutMs: traceTimeoutMs })
 
-            collection.find({
-              _id: { toJSON: () => id },
-            }).toArray()
+            await Promise.all([
+              tracePromise,
+              collection.find({
+                _id: { toJSON: () => id },
+              }).toArray(),
+            ])
           })
 
           it('should run the callback in the parent context', done => {
@@ -646,20 +691,20 @@ describe('Plugin', () => {
           collection.insertOne({ a: 1 }, {}, () => {})
         })
 
-        it('should include sanitized query in resource when configured', done => {
-          agent
-            .assertSomeTraces(traces => {
-              const span = traces[0][0]
-              const resource = `find test.${collectionName} {"_bin":"?"}`
+        it('should include sanitized query in resource when configured', async () => {
+          const tracePromise = agent.assertSomeTraces(traces => {
+            const span = traces[0][0]
+            const resource = `find test.${collectionName} {"_bin":"?"}`
 
-              assert.strictEqual(span.resource, resource)
-            })
-            .then(done)
-            .catch(done)
+            assert.strictEqual(span.resource, resource)
+          }, { timeoutMs: traceTimeoutMs })
 
-          collection.find({
-            _bin: new BSON.Binary(),
-          }).toArray()
+          await Promise.all([
+            tracePromise,
+            collection.find({
+              _bin: new BSON.Binary(),
+            }).toArray(),
+          ])
         })
 
         it('should sanitize query in resource when configured and doing a multi statement update', async () => {
@@ -794,29 +839,29 @@ describe('Plugin', () => {
           injectCommentSpy?.restore()
         })
 
-        it('DBM propagation should inject service mode as comment', done => {
-          agent
-            .assertSomeTraces(traces => {
-              const span = traces[0][0]
+        it('DBM propagation should inject service mode as comment', async () => {
+          const tracePromise = agent.assertSomeTraces(traces => {
+            const span = traces[0][0]
 
-              assert.strictEqual(injectCommentSpy.called, true)
-              const comment = injectCommentSpy.getCall(0).returnValue
-              assert.strictEqual(comment,
-                `dddb='${encodeURIComponent(span.meta['db.name'])}',` +
-                'dddbs=\'test-mongodb\',' +
-                'dde=\'tester\',' +
-                `ddh='${encodeURIComponent(span.meta['out.host'])}',` +
-                `ddps='${encodeURIComponent(span.meta.service)}',` +
-                `ddpv='${ddpv}',` +
-                `ddprs='${encodeURIComponent(span.meta['peer.service'])}'`
-              )
-            })
-            .then(done)
-            .catch(done)
+            assert.strictEqual(injectCommentSpy.called, true)
+            const comment = injectCommentSpy.getCall(0).returnValue
+            assert.strictEqual(comment,
+              `dddb='${encodeURIComponent(span.meta['db.name'])}',` +
+              'dddbs=\'test-mongodb\',' +
+              'dde=\'tester\',' +
+              `ddh='${encodeURIComponent(span.meta['out.host'])}',` +
+              `ddps='${encodeURIComponent(span.meta.service)}',` +
+              `ddpv='${ddpv}',` +
+              `ddprs='${encodeURIComponent(span.meta['peer.service'])}'`
+            )
+          }, { timeoutMs: traceTimeoutMs })
 
-          collection.find({
-            _id: Buffer.from('1234'),
-          }).toArray()
+          await Promise.all([
+            tracePromise,
+            collection.find({
+              _id: Buffer.from('1234'),
+            }).toArray(),
+          ])
         })
       })
 
@@ -841,31 +886,31 @@ describe('Plugin', () => {
           injectCommentSpy?.restore()
         })
 
-        it('DBM propagation should inject full mode with traceparent as comment', done => {
-          agent
-            .assertFirstTraceSpan(span => {
-              const traceId = span.meta['_dd.p.tid'] + span.trace_id.toString(16).padStart(16, '0')
-              const spanId = span.span_id.toString(16).padStart(16, '0')
+        it('DBM propagation should inject full mode with traceparent as comment', async () => {
+          const tracePromise = agent.assertFirstTraceSpan(span => {
+            const traceId = span.meta['_dd.p.tid'] + span.trace_id.toString(16).padStart(16, '0')
+            const spanId = span.span_id.toString(16).padStart(16, '0')
 
-              assert.strictEqual(injectCommentSpy.called, true)
-              const comment = injectCommentSpy.getCall(0).returnValue
-              assert.strictEqual(comment,
-                `dddb='${encodeURIComponent(span.meta['db.name'])}',` +
-                'dddbs=\'test-mongodb\',' +
-                'dde=\'tester\',' +
-                `ddh='${encodeURIComponent(span.meta['out.host'])}',` +
-                `ddps='${encodeURIComponent(span.meta.service)}',` +
-                `ddpv='${ddpv}',` +
-                `ddprs='${encodeURIComponent(span.meta['peer.service'])}',` +
-                `traceparent='00-${traceId}-${spanId}-01'`
-              )
-            })
-            .then(done)
-            .catch(done)
+            assert.strictEqual(injectCommentSpy.called, true)
+            const comment = injectCommentSpy.getCall(0).returnValue
+            assert.strictEqual(comment,
+              `dddb='${encodeURIComponent(span.meta['db.name'])}',` +
+              'dddbs=\'test-mongodb\',' +
+              'dde=\'tester\',' +
+              `ddh='${encodeURIComponent(span.meta['out.host'])}',` +
+              `ddps='${encodeURIComponent(span.meta.service)}',` +
+              `ddpv='${ddpv}',` +
+              `ddprs='${encodeURIComponent(span.meta['peer.service'])}',` +
+              `traceparent='00-${traceId}-${spanId}-01'`
+            )
+          }, { timeoutMs: traceTimeoutMs })
 
-          collection.find({
-            _id: Buffer.from('1234'),
-          }).toArray()
+          await Promise.all([
+            tracePromise,
+            collection.find({
+              _id: Buffer.from('1234'),
+            }).toArray(),
+          ])
         })
       })
 
@@ -892,221 +937,175 @@ describe('Plugin', () => {
 
         it(
           'DBM propagation should inject full mode with traceparent as comment and the rejected sampling decision',
-          done => {
-            agent
-              .assertSomeTraces(traces => {
-                const span = traces[0][0]
-                const traceId = span.meta['_dd.p.tid'] + span.trace_id.toString(16).padStart(16, '0')
-                const spanId = span.span_id.toString(16).padStart(16, '0')
+          async () => {
+            const tracePromise = agent.assertSomeTraces(traces => {
+              const span = traces[0][0]
+              const traceId = span.meta['_dd.p.tid'] + span.trace_id.toString(16).padStart(16, '0')
+              const spanId = span.span_id.toString(16).padStart(16, '0')
 
-                assert.strictEqual(injectCommentSpy.called, true)
-                const comment = injectCommentSpy.getCall(0).returnValue
-                assert.match(
-                  comment,
-                  new RegExp(String.raw`traceparent='00-${traceId}-${spanId}-00'`)
-                )
-              })
-              .then(done)
-              .catch(done)
+              assert.strictEqual(injectCommentSpy.called, true)
+              const comment = injectCommentSpy.getCall(0).returnValue
+              assert.match(
+                comment,
+                new RegExp(String.raw`traceparent='00-${traceId}-${spanId}-00'`)
+              )
+            }, { timeoutMs: traceTimeoutMs })
 
-            collection.find({
-              _id: Buffer.from('1234'),
-            }).toArray()
+            await Promise.all([
+              tracePromise,
+              collection.find({
+                _id: Buffer.from('1234'),
+              }).toArray(),
+            ])
           })
       })
 
       describe('with heartbeatEnabled configuration', () => {
-        describe('when heartbeat tracing is disabled via config', () => {
-          before(() => {
-            return agent.load('mongodb-core', {
-              heartbeatEnabled: false,
-            })
-          })
+        for (const source of ['config', 'env var']) {
+          for (const peerService of ['disabled', 'schema v1', 'defaults enabled']) {
+            describe(`when heartbeat tracing is disabled via ${source}, peer service ${peerService}`, () => {
+              let savedEnv
 
-          after(() => {
-            return agent.close()
-          })
-
-          beforeEach(async () => {
-            client = await createClient()
-            db = client.db('test')
-          })
-
-          it('should NOT create a span for heartbeat commands (hello, helloOk, ismaster, isMaster)', (done) => {
-            const parentSpan = tracer.startSpan('test.parent')
-
-            agent
-              .assertSomeTraces(traces => {
-                // Should only receive the trace for the parent span
-                assert.strictEqual(traces[0].length, 1)
-                const span = traces[0][0]
-                assert.strictEqual(span.name, 'test.parent')
+              before(async () => {
+                savedEnv = {
+                  DD_TRACE_MONGODB_HEARTBEAT_ENABLED: process.env.DD_TRACE_MONGODB_HEARTBEAT_ENABLED,
+                  DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: process.env.DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED,
+                }
+                process.env.DD_TRACE_MONGODB_HEARTBEAT_ENABLED = source === 'env var' ? 'false' : 'true'
+                if (peerService === 'schema v1') {
+                  delete process.env.DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED
+                } else {
+                  process.env.DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED = String(peerService === 'defaults enabled')
+                }
+                await agent.load('mongodb-core', source === 'config' ? { heartbeatEnabled: false } : {}, {
+                  spanAttributeSchema: peerService === 'schema v1' ? 'v1' : 'v0',
+                })
               })
-              .then(done)
-              .catch(done)
 
-            // Activate parent span scope and trigger heartbeat commands
-            tracer.scope().activate(parentSpan, () => {
-              // Test all heartbeat command variations
-              db.command({ hello: 1 }).catch(() => {})
-              db.command({ helloOk: true }).catch(() => {})
-              db.command({ ismaster: 1 }).catch(() => {})
-              db.command({ isMaster: 1 }).catch(() => {})
-              setTimeout(() => parentSpan.finish(), 50)
-            })
-          })
-        })
-
-        describe('when heartbeat tracing is enabled via config (default)', () => {
-          before(() => {
-            return agent.load('mongodb-core', {
-              heartbeatEnabled: true,
-            })
-          })
-
-          after(() => {
-            return agent.close()
-          })
-
-          beforeEach(async () => {
-            client = await createClient()
-            db = client.db('test')
-          })
-
-          it('should create a child span for heartbeat commands (hello, helloOk, ismaster, isMaster)', (done) => {
-            const parentSpan = tracer.startSpan('test.parent')
-
-            agent
-              .assertSomeTraces(traces => {
-                assert.ok(traces[0].length >= 2, `Expected ${traces[0].length} >= 2`)
-                const rootSpan = traces[0][0]
-
-                assert.strictEqual(rootSpan.name, 'test.parent')
-
-                // assert that some child spans were created, these are the heartbeat spans
-                // don't assert on exact number of spans because it's dynamic
-                for (const childSpan of traces[0].slice(1)) {
-                  assert.strictEqual(childSpan.name, expectedSchema.outbound.opName)
-                  assert.strictEqual(childSpan.parent_id.toString(), rootSpan.span_id.toString()) // Verify parent-child
+              after(async () => {
+                await agent.close()
+                for (const [key, value] of Object.entries(savedEnv)) {
+                  if (value === undefined) {
+                    delete process.env[key]
+                  } else {
+                    process.env[key] = value
+                  }
                 }
               })
-              .then(done)
-              .catch(done)
 
-            // Activate parent span scope and trigger heartbeat commands
-            tracer.scope().activate(parentSpan, () => {
-              // Test all heartbeat command variations
-              db.command({ hello: 1 }).catch(() => {})
-              db.command({ helloOk: true }).catch(() => {})
-              db.command({ ismaster: 1 }).catch(() => {})
-              db.command({ isMaster: 1 }).catch(() => {})
-              setTimeout(() => parentSpan.finish(), 200)
-            })
-          })
-        })
-
-        describe('when heartbeat tracing is disabled via env var', () => {
-          let savedHeartbeatEnv
-
-          before(async () => {
-            savedHeartbeatEnv = process.env.DD_TRACE_MONGODB_HEARTBEAT_ENABLED
-            process.env.DD_TRACE_MONGODB_HEARTBEAT_ENABLED = 'false'
-            await agent.load('mongodb-core', {})
-          })
-
-          after(async () => {
-            if (savedHeartbeatEnv === undefined) {
-              delete process.env.DD_TRACE_MONGODB_HEARTBEAT_ENABLED
-            } else {
-              process.env.DD_TRACE_MONGODB_HEARTBEAT_ENABLED = savedHeartbeatEnv
-            }
-            await agent.close()
-          })
-
-          beforeEach(async () => {
-            client = await createClient()
-            db = client.db('test')
-          })
-
-          it('should NOT create a span for heartbeat commands (hello, helloOk, ismaster, isMaster)', (done) => {
-            const parentSpan = tracer.startSpan('test.parent')
-
-            agent
-              .assertSomeTraces(traces => {
-                // Should only receive the trace for the parent span
-                assert.strictEqual(traces[0].length, 1)
-                const span = traces[0][0]
-                assert.strictEqual(span.name, 'test.parent')
+              beforeEach(async () => {
+                client = await createClient()
+                db = client.db('test')
               })
-              .then(done)
-              .catch(done)
 
-            // Activate parent span scope and trigger heartbeat commands
-            tracer.scope().activate(parentSpan, () => {
-              // Test all heartbeat command variations
-              db.command({ hello: 1 }).catch(() => {})
-              db.command({ helloOk: true }).catch(() => {})
-              db.command({ ismaster: 1 }).catch(() => {})
-              db.command({ isMaster: 1 }).catch(() => {})
-              setTimeout(() => parentSpan.finish(), 50)
+              for (const withParent of [false, true]) {
+                it(`skips heartbeat completion ${withParent ? 'with' : 'without'} a parent span`, async () => {
+                  const parent = withParent ? tracer.startSpan('test.parent') : undefined
+                  const finish = parent && sinon.spy(parent, 'finish')
+                  const commands = async () => {
+                    if (parent) {
+                      const result = await db.command({ ping: 1 })
+                      assert.strictEqual(result.ok, 1)
+                    }
+                    for (const command of [{ hello: 1 }, { ismaster: 1 }, { isMaster: 1 }]) {
+                      const result = await db.command(command)
+                      assert.strictEqual(result.ok, 1)
+                    }
+                    await assert.rejects(db.command({ helloOk: true }), { code: 59 })
+                  }
+
+                  if (parent) {
+                    await tracer.scope().activate(parent, commands)
+                    sinon.assert.notCalled(finish)
+                  } else {
+                    await commands()
+                  }
+
+                  const tracePromise = agent.assertSomeTraces(traces => {
+                    const spans = traces.flat()
+                    assert.strictEqual(spans.length, withParent ? 3 : 1)
+                    const queries = spans.filter(span => span.name === expectedSchema.outbound.opName)
+                    assert.strictEqual(queries.length, withParent ? 2 : 1)
+                    for (const query of queries) {
+                      assert.strictEqual(query.resource, 'ping test.$cmd')
+                    }
+                    if (parent) {
+                      const root = spans.find(span => span.name === 'test.parent')
+                      assert.ok(root)
+                      assert.strictEqual(root.error, 0)
+                      assert.strictEqual(root.meta['peer.service'], undefined)
+                      for (const query of queries) {
+                        assert.strictEqual(query.parent_id.toString(), root.span_id.toString())
+                      }
+                    }
+                  }, { timeoutMs: traceTimeoutMs })
+                  const query = async () => {
+                    const result = await db.command({ ping: 1 })
+                    parent?.finish()
+                    return result
+                  }
+                  const [result] = await Promise.all([
+                    parent ? tracer.scope().activate(parent, query) : query(),
+                    tracePromise,
+                  ])
+                  assert.strictEqual(result.ok, 1)
+                })
+              }
             })
-          })
-        })
+          }
+        }
 
-        describe('when heartbeat tracing is enabled via env var', () => {
-          let savedHeartbeatEnv
+        for (const source of ['config', 'env var']) {
+          describe(`when heartbeat tracing is enabled via ${source}`, () => {
+            let savedHeartbeatEnv
 
-          before(async () => {
-            savedHeartbeatEnv = process.env.DD_TRACE_MONGODB_HEARTBEAT_ENABLED
-            process.env.DD_TRACE_MONGODB_HEARTBEAT_ENABLED = 'true'
-            await agent.load('mongodb-core', {})
-          })
+            before(async () => {
+              savedHeartbeatEnv = process.env.DD_TRACE_MONGODB_HEARTBEAT_ENABLED
+              process.env.DD_TRACE_MONGODB_HEARTBEAT_ENABLED = String(source === 'env var')
+              await agent.load('mongodb-core', source === 'config' ? { heartbeatEnabled: true } : {})
+            })
 
-          after(async () => {
-            if (savedHeartbeatEnv === undefined) {
-              delete process.env.DD_TRACE_MONGODB_HEARTBEAT_ENABLED
-            } else {
-              process.env.DD_TRACE_MONGODB_HEARTBEAT_ENABLED = savedHeartbeatEnv
-            }
-            await agent.close()
-          })
+            after(async () => {
+              await agent.close()
+              if (savedHeartbeatEnv === undefined) {
+                delete process.env.DD_TRACE_MONGODB_HEARTBEAT_ENABLED
+              } else {
+                process.env.DD_TRACE_MONGODB_HEARTBEAT_ENABLED = savedHeartbeatEnv
+              }
+            })
 
-          beforeEach(async () => {
-            client = await createClient()
-            db = client.db('test')
-          })
+            beforeEach(async () => {
+              client = await createClient()
+              db = client.db('test')
+            })
 
-          it('should create a child span for heartbeat commands (hello, helloOk, ismaster, isMaster)', (done) => {
-            const parentSpan = tracer.startSpan('test.parent')
-
-            agent
-              .assertSomeTraces(traces => {
-                assert.ok(traces[0].length >= 2, `Expected ${traces[0].length} >= 2`)
-                const rootSpan = traces[0][0]
-
-                assert.strictEqual(rootSpan.name, 'test.parent')
-
-                // assert that some child spans were created, these are the heartbeat spans
-                // don't assert on exact number of spans because it's dynamic
-                for (const childSpan of traces[0].slice(1)) {
-                  assert.strictEqual(childSpan.name, expectedSchema.outbound.opName)
-                  assert.strictEqual(childSpan.parent_id.toString(), rootSpan.span_id.toString()) // Verify parent-child
+            it('creates child spans for heartbeat commands', async () => {
+              const parent = tracer.startSpan('test.parent')
+              const tracePromise = agent.assertSomeTraces(traces => {
+                const root = traces[0][0]
+                const children = traces[0].slice(1)
+                assert.strictEqual(root.name, 'test.parent')
+                assert.ok(children.length >= 4)
+                for (const child of children) {
+                  assert.strictEqual(child.name, expectedSchema.outbound.opName)
+                  assert.strictEqual(child.parent_id.toString(), root.span_id.toString())
                 }
-              })
-              .then(done)
-              .catch(done)
+              }, { timeoutMs: traceTimeoutMs })
 
-            // Activate parent span scope and trigger heartbeat commands
-            tracer.scope().activate(parentSpan, () => {
-              // Test all heartbeat command variations
-              db.command({ hello: 1 }).catch(() => {})
-              db.command({ helloOk: true }).catch(() => {})
-              db.command({ ismaster: 1 }).catch(() => {})
-              db.command({ isMaster: 1 }).catch(() => {})
-              setTimeout(() => parentSpan.finish(), 200)
+              await Promise.all([
+                tracePromise,
+                tracer.scope().activate(parent, async () => {
+                  for (const command of [{ hello: 1 }, { ismaster: 1 }, { isMaster: 1 }]) {
+                    const result = await db.command(command)
+                    assert.strictEqual(result.ok, 1)
+                  }
+                  await assert.rejects(db.command({ helloOk: true }), { code: 59 })
+                  parent.finish()
+                }),
+              ])
             })
           })
-        })
+        }
       })
     })
   })

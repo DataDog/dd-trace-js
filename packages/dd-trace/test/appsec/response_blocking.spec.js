@@ -1,10 +1,9 @@
 'use strict'
 
-const assert = require('node:assert')
+const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 
-const Axios = require('axios')
 const { describe, it, beforeEach, afterEach, before, after } = require('mocha')
 const sinon = require('sinon')
 
@@ -13,16 +12,18 @@ const appsec = require('../../src/appsec')
 const { getConfigFresh } = require('../helpers/config')
 const WafContext = require('../../src/appsec/waf/waf_context_wrapper')
 
+const HttpRequest = require('../setup/helpers/http-client')
 const { blockedTemplateJson, setTestBlockingTemplates } = require('./utils')
 const blockingResponse = JSON.parse(blockedTemplateJson)
 
 describe('HTTP Response Blocking', () => {
   let server
   let responseHandler
-  let axios
+  let httpRequest
+  let tracer
 
   before(async () => {
-    await agent.load('http')
+    tracer = await agent.load('http', undefined, { inferredProxyServicesEnabled: true })
 
     const http = require('http')
 
@@ -45,7 +46,7 @@ describe('HTTP Response Blocking', () => {
         .once('listening', (...args) => {
           const port = (/** @type {import('net').AddressInfo} */ (server.address())).port
 
-          axios = Axios.create(({
+          httpRequest = HttpRequest.create(({
             baseURL: `http://localhost:${port}`,
             validateStatus: null,
           }))
@@ -56,6 +57,7 @@ describe('HTTP Response Blocking', () => {
     })
 
     appsec.enable(getConfigFresh({
+      inferredProxyServicesEnabled: true,
       appsec: {
         enabled: true,
         rules: path.join(__dirname, 'response_blocking_rules.json'),
@@ -92,9 +94,95 @@ describe('HTTP Response Blocking', () => {
       res.end('end')
     }
 
-    const res = await axios.get('/')
+    const res = await httpRequest.get('/')
 
     assertBlocked(res)
+  })
+
+  it('should export the AppSec finding with the inferred proxy before an open child span finishes', async () => {
+    /** @type {{ child?: import('../../src/opentracing/span') }} */
+    const spans = {}
+    let serverSpanId
+    responseHandler = (req, res) => {
+      const parent = tracer.scope().active()
+      serverSpanId = parent.context().toSpanId()
+      spans.child = tracer.startSpan('open-child', { childOf: parent })
+      res.statusCode = 404
+      res.setHeader('k', '404')
+      res.end('end')
+    }
+
+    let findingTraceId
+    try {
+      const [res] = await Promise.all([
+        httpRequest.get('/', {
+          headers: {
+            'x-dd-proxy': 'aws-apigateway',
+            'x-dd-proxy-request-time-ms': '1729780025473',
+            'x-dd-proxy-path': '/',
+            'x-dd-proxy-httpmethod': 'GET',
+            'x-dd-proxy-domain-name': 'example.com',
+            'x-dd-proxy-stage': 'test',
+          },
+        }),
+        agent.assertSomeTraces(traces => {
+          const trace = traces.find(spans => spans.some(span => span.span_id.toString() === serverSpanId))
+          assert.ok(trace)
+          assert.equal(trace.length, 2)
+          const [proxySpan, serverSpan] = trace
+          assert.equal(proxySpan.name, 'aws.apigateway')
+          assert.equal(serverSpan.span_id.toString(), serverSpanId)
+          assert.equal(serverSpan.parent_id, proxySpan.span_id)
+          assert.ok(proxySpan.meta['_dd.appsec.json'])
+          assert.ok(serverSpan.meta['_dd.appsec.json'])
+          findingTraceId = serverSpan.trace_id.toString()
+        }),
+      ])
+
+      assertBlocked(res)
+      assert.ok(spans.child)
+
+      const childReceived = agent.assertSomeTraces(traces => {
+        const span = traces.flat().find(span => span.name === 'open-child')
+        assert.ok(span)
+        assert.equal(span.trace_id.toString(), findingTraceId)
+        assert.equal(span.parent_id.toString(), serverSpanId)
+      })
+      spans.child.finish()
+      await childReceived
+    } finally {
+      spans.child?.finish()
+    }
+  })
+
+  it('should keep a clean request buffered until its open child span finishes', async () => {
+    /** @type {{ child?: import('../../src/opentracing/span') }} */
+    const spans = {}
+    let serverSpanId
+    responseHandler = (req, res) => {
+      const parent = tracer.scope().active()
+      serverSpanId = parent.context().toSpanId()
+      spans.child = tracer.startSpan('open-child', { childOf: parent })
+      res.end('OK')
+    }
+
+    try {
+      const res = await httpRequest.get('/')
+      assert.equal(res.status, 200)
+      assert.ok(spans.child)
+
+      const traceReceived = agent.assertSomeTraces(traces => {
+        const trace = traces.find(spans => spans.some(span => span.name === 'open-child'))
+        assert.ok(trace)
+        const serverSpan = trace.find(span => span.span_id.toString() === serverSpanId)
+        assert.ok(serverSpan)
+        assert.equal(serverSpan.meta['_dd.appsec.json'], undefined)
+      })
+      spans.child.finish()
+      await traceReceived
+    } finally {
+      spans.child?.finish()
+    }
   })
 
   it('should block with setHeader() + setHeaders() + writeHead() headers', async () => {
@@ -105,7 +193,7 @@ describe('HTTP Response Blocking', () => {
       res.end('end')
     }
 
-    const res = await axios.get('/')
+    const res = await httpRequest.get('/')
 
     assertBlocked(res)
   })
@@ -117,7 +205,7 @@ describe('HTTP Response Blocking', () => {
       res.end('end')
     }
 
-    const res = await axios.get('/')
+    const res = await httpRequest.get('/')
 
     assertBlocked(res)
   })
@@ -128,7 +216,7 @@ describe('HTTP Response Blocking', () => {
       res.end('end')
     }
 
-    const res = await axios.get('/')
+    const res = await httpRequest.get('/')
 
     assert.equal(res.status, 200)
     assert.deepStrictEqual([
@@ -150,7 +238,7 @@ describe('HTTP Response Blocking', () => {
       res.end('end')
     }
 
-    const res = await axios.get('/')
+    const res = await httpRequest.get('/')
 
     assertBlocked(res)
   })
@@ -163,7 +251,7 @@ describe('HTTP Response Blocking', () => {
       res.end('end')
     }
 
-    const res = await axios.get('/')
+    const res = await httpRequest.get('/')
 
     assertBlocked(res)
   })
@@ -175,7 +263,7 @@ describe('HTTP Response Blocking', () => {
       streamFile(res)
     }
 
-    const res = await axios.get('/')
+    const res = await httpRequest.get('/')
 
     assertBlocked(res)
   })
@@ -187,7 +275,7 @@ describe('HTTP Response Blocking', () => {
       res.end('end')
     }
 
-    const res = await axios.get('/')
+    const res = await httpRequest.get('/')
 
     assertBlocked(res)
   })
@@ -204,7 +292,7 @@ describe('HTTP Response Blocking', () => {
       streamFile(res)
     }
 
-    const res = await axios.get('/')
+    const res = await httpRequest.get('/')
 
     assertBlocked(res)
   })
@@ -221,7 +309,7 @@ describe('HTTP Response Blocking', () => {
       streamFile(res)
     }
 
-    const res = await axios.get('/')
+    const res = await httpRequest.get('/')
 
     assert.equal(res.status, 201)
     assert.deepStrictEqual([
@@ -250,7 +338,7 @@ describe('HTTP Response Blocking', () => {
       }, 1000)
     }
 
-    const res = await axios.get('/')
+    const res = await httpRequest.get('/')
 
     assertBlocked(res)
   })

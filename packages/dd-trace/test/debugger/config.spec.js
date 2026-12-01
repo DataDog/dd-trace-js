@@ -1,9 +1,10 @@
 'use strict'
 
-const assert = require('node:assert')
+const assert = require('node:assert/strict')
 const { MessageChannel } = require('node:worker_threads')
 
 const proxyquire = require('proxyquire')
+const sinon = require('sinon')
 
 const getConfig = require('../../src/config')
 
@@ -20,10 +21,12 @@ const getDebuggerConfig = proxyquire('../../src/debugger/config', {
 describe('getDebuggerConfig', function () {
   it('should only contain the allowed properties', function () {
     const tracerConfig = getConfig({
-      url: new URL('http://example.com:1234'),
+      url: 'http://example.com:1234',
     })
     const config = getDebuggerConfig(tracerConfig)
     assert.deepStrictEqual(Object.keys(config), [
+      'agentless',
+      'apiKey',
       'commitSHA',
       'debug',
       'dynamicInstrumentation',
@@ -40,6 +43,7 @@ describe('getDebuggerConfig', function () {
       'inputPath',
     ])
     assertObjectContains(config, {
+      agentless: false,
       commitSHA: COMMIT_SHA,
       debug: tracerConfig.debug,
       dynamicInstrumentation: tracerConfig.dynamicInstrumentation,
@@ -62,5 +66,64 @@ describe('getDebuggerConfig', function () {
       assert.deepStrictEqual(message, config)
     })
     channel.port2.postMessage(config)
+  })
+})
+
+describe('Debugger worker config', () => {
+  it('converts the capture and evaluation timeouts to nanoseconds on initialization and update', () => {
+    /**
+     * @typedef {{
+     *   url: string,
+     *   dynamicInstrumentation: {
+     *     DD_DYNAMIC_INSTRUMENTATION_CAPTURE_TIMEOUT_MS: number,
+     *     DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS: number,
+     *   },
+     * }} ConfigUpdate
+     */
+    /** @type {((config: ConfigUpdate) => void) | undefined} */
+    let onMessage
+    const configPort = {
+      on: sinon.spy((event, listener) => {
+        if (event === 'message') onMessage = listener
+      }),
+    }
+    const processTags = {
+      initialize: sinon.spy(),
+      '@noCallThru': true,
+    }
+    const config = proxyquire('../../src/debugger/devtools_client/config', {
+      'node:worker_threads': {
+        workerData: {
+          config: {
+            url: 'http://localhost:8126',
+            dynamicInstrumentation: {
+              DD_DYNAMIC_INSTRUMENTATION_CAPTURE_TIMEOUT_MS: 15,
+              DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS: 50,
+            },
+          },
+          parentThreadId: 42,
+          configPort,
+        },
+      },
+      '../../process-tags': processTags,
+      './log': {
+        error: sinon.spy(),
+        '@noCallThru': true,
+      },
+    })
+
+    assert.strictEqual(config.dynamicInstrumentation.captureTimeoutNs, 15_000_000n)
+    assert.strictEqual(config.dynamicInstrumentation.evaluationTimeoutNs, 50_000_000n)
+    assert.ok(onMessage)
+    onMessage({
+      url: 'http://localhost:8126',
+      dynamicInstrumentation: {
+        DD_DYNAMIC_INSTRUMENTATION_CAPTURE_TIMEOUT_MS: 30,
+        DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS: 20,
+      },
+    })
+    assert.strictEqual(config.dynamicInstrumentation.captureTimeoutNs, 30_000_000n)
+    assert.strictEqual(config.dynamicInstrumentation.evaluationTimeoutNs, 20_000_000n)
+    sinon.assert.calledOnce(processTags.initialize)
   })
 })

@@ -9,10 +9,11 @@ const sinon = require('sinon')
 
 const { computePathwayHash } = require('../../dd-trace/src/datastreams/pathway')
 const { ENTRY_PARENT_HASH } = require('../../dd-trace/src/datastreams/processor')
+const processTags = require('../../dd-trace/src/process-tags')
 const propagationHash = require('../../dd-trace/src/propagation-hash')
 const agent = require('../../dd-trace/test/plugins/agent')
 const { assertObjectContains } = require('../../../integration-tests/helpers')
-const { callViaPromise, setup, withAwsSdkVersions } = require('./spec_helpers')
+const { callViaCallback, callViaPromise, setup, withAwsSdkVersions } = require('./spec_helpers')
 
 const getQueueParams = (queueName) => {
   return {
@@ -28,7 +29,7 @@ describe('Plugin', () => {
     this.timeout(10000)
     setup()
 
-    withAwsSdkVersions((version, moduleName, resolvedVersion) => {
+    withAwsSdkVersions('@aws-sdk/client-sqs', (version, moduleName, resolvedVersion) => {
       let AWS
       let sqs
       let queueNameDSM
@@ -39,9 +40,9 @@ describe('Plugin', () => {
       let QueueUrlDsmConsumerOnly
       let tracer
 
-      const sqsClientName = moduleName === '@aws-sdk/smithy-client' ? '@aws-sdk/client-sqs' : 'aws-sdk'
+      const sqsClientName = moduleName !== 'aws-sdk' ? '@aws-sdk/client-sqs' : 'aws-sdk'
       // AWS SDK v2 added `.promise()` in 2.3.0; older v2 releases have no promise API to exercise.
-      const promisesSupported = moduleName === '@aws-sdk/smithy-client' || semver.gte(resolvedVersion, '2.3.0')
+      const promisesSupported = moduleName !== 'aws-sdk' || semver.gte(resolvedVersion, '2.3.0')
 
       beforeEach(() => {
         const id = randomUUID()
@@ -79,13 +80,15 @@ describe('Plugin', () => {
         })
 
         beforeEach(() => {
-          const phash = propagationHash.getHash()
+          const processTagsForHash = propagationHash.isEnabled() ? processTags.serialized : undefined
+          const containerTagsHash = propagationHash.getContainerTagsHash()
           const producerHash = computePathwayHash(
             'test',
             'tester',
             ['direction:out', 'topic:' + queueNameDSM, 'type:sqs'],
             ENTRY_PARENT_HASH,
-            phash
+            processTagsForHash,
+            containerTagsHash
           )
 
           expectedProducerHash = producerHash.readBigUInt64LE(0).toString()
@@ -94,7 +97,8 @@ describe('Plugin', () => {
             'tester',
             ['direction:in', 'topic:' + queueNameDSM, 'type:sqs'],
             producerHash,
-            phash
+            processTagsForHash,
+            containerTagsHash
           ).readBigUInt64LE(0).toString()
         })
 
@@ -127,55 +131,43 @@ describe('Plugin', () => {
           agent.reload('aws-sdk', { kinesis: { dsmEnabled: true } }, { dsmEnabled: true })
         })
 
-        it('Should set pathway hash tag on a span when producing', (done) => {
-          sqs.sendMessage({
-            MessageBody: 'test DSM',
-            QueueUrl: QueueUrlDsm,
-          }, (err) => {
-            if (err) return done(err)
+        it('Should set pathway hash tag on a span when producing', async () => {
+          const tracePromise = agent.assertFirstTraceSpan({
+            meta: {
+              'pathway.hash': expectedProducerHash,
+            },
+          }, { spanResourceMatch: /^sendMessage / })
 
-            let produceSpanMeta = {}
-            agent.assertSomeTraces(traces => {
-              const span = traces[0][0]
-
-              if (span.resource.startsWith('sendMessage')) {
-                produceSpanMeta = span.meta
-              }
-
-              assertObjectContains(produceSpanMeta, {
-                'pathway.hash': expectedProducerHash,
-              })
-            }).then(done, done)
-          })
+          await Promise.all([
+            tracePromise,
+            callViaCallback(sqs, 'sendMessage', {
+              MessageBody: 'test DSM',
+              QueueUrl: QueueUrlDsm,
+            }),
+          ])
         })
 
-        it('Should set pathway hash tag on a span when consuming', (done) => {
-          sqs.sendMessage({
+        it('Should set pathway hash tag on a span when consuming', async () => {
+          await callViaCallback(sqs, 'sendMessage', {
             MessageBody: 'test DSM',
             QueueUrl: QueueUrlDsm,
-          }, (err) => {
-            if (err) return done(err)
+          })
 
-            sqs.receiveMessage({
-              QueueUrl: QueueUrlDsm,
-              MessageAttributeNames: ['.*'],
-            }, (err) => {
-              if (err) return done(err)
-
-              let consumeSpanMeta = {}
-              agent.assertSomeTraces(traces => {
-                const span = traces[0][0]
-
-                if (span.name === 'aws.response') {
-                  consumeSpanMeta = span.meta
-                }
-
-                assertObjectContains(consumeSpanMeta, {
-                  'pathway.hash': expectedConsumerHash,
-                })
-              }).then(done, done)
+          const tracePromise = agent.assertSomeTraces(traces => {
+            const span = traces.flat().find(span => span.name === 'aws.response')
+            assert.ok(span)
+            assertObjectContains(span.meta, {
+              'pathway.hash': expectedConsumerHash,
             })
           })
+
+          await Promise.all([
+            tracePromise,
+            callViaCallback(sqs, 'receiveMessage', {
+              QueueUrl: QueueUrlDsm,
+              MessageAttributeNames: ['.*'],
+            }),
+          ])
         })
 
         if (promisesSupported) {

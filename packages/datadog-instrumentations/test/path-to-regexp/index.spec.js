@@ -26,6 +26,7 @@ const v7Module = {
 const v8Module = {
   parse: pattern => ({ tokens: [{ type: 'text', value: pattern }] }),
   match: () => () => ({ params: { id: '1' } }),
+  TokenData: class TokenData {},
   pathToRegexp: () => ({ regexp: /^\/a\/([^/]+)$/, keys: [] }),
 }
 
@@ -40,12 +41,25 @@ describe('path-to-regexp instrumentation', () => {
     assert.equal(getMatch(), matchBefore)
   })
 
+  it('does not install the adapters when 8.x lacks TokenData', () => {
+    const parseBefore = getParse()
+    const matchBefore = getMatch()
+
+    applyHooksFor('8.4.2', { ...v8Module, TokenData: undefined })
+
+    assert.equal(getParse(), parseBefore)
+    assert.equal(getMatch(), matchBefore)
+  })
+
   it('installs the adapters for 8.x', () => {
     applyHooksFor('8.4.2', v8Module)
 
     assert.equal(typeof getParse(), 'function')
     assert.equal(typeof getMatch(), 'function')
-    assert.deepStrictEqual(getParse()('/x'), { tokens: [{ type: 'text', value: '/x' }] })
-    assert.deepStrictEqual(getMatch()('/a/:id')('/a/1'), { id: '1' })
+    const parse = getParse()
+    assert.deepStrictEqual(parse('/x'), { tokens: [{ type: 'text', value: '/x' }] })
+    const match = getMatch()
+    const matchPath = match('/a/:id')
+    assert.deepStrictEqual(matchPath('/a/1'), { params: { id: '1' } })
   })
 })

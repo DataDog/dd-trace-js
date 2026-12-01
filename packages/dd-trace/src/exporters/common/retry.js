@@ -1,5 +1,7 @@
 'use strict'
 
+const { parseUrl } = require('./url')
+
 const RATE_LIMIT_MAX_WAIT_MS = 30_000
 
 const SINGLE_RETRY_BASE_MS = 5000
@@ -29,10 +31,11 @@ const reachedEndpoints = new Set()
 
 /**
  * @typedef {object} EndpointOptions
- * @property {string} [socketPath]
- * @property {string} [hostname]
- * @property {string} [host]
- * @property {string|number} [port]
+ * @property {string|URL|object} [url]
+ * @property {string|null} [socketPath]
+ * @property {string|null} [hostname]
+ * @property {string|null} [host]
+ * @property {string|number|null} [port]
  */
 
 /**
@@ -47,9 +50,7 @@ function singleJitteredDelay () {
 }
 
 /**
- * Stable key identifying the destination so the startup-phase gate is scoped
- * per endpoint. UDS path beats host:port because both can coexist on the same
- * options object after `parseUrl` runs.
+ * Stable destination key for prepared transport options.
  *
  * @param {EndpointOptions} options
  */
@@ -59,11 +60,22 @@ function getEndpointKey (options) {
 }
 
 /**
+ * Stable destination key for request options, whether they carry a URL or prepared connection fields.
+ *
+ * @param {EndpointOptions} options
+ */
+function getRequestEndpointKey (options) {
+  if (!options.url) return getEndpointKey(options)
+  const url = parseUrl(options.url)
+  return url.protocol === 'unix:' ? url.pathname : getEndpointKey(url)
+}
+
+/**
  * @param {EndpointOptions} options
  */
 function inStartupPhase (options) {
   if ((Date.now() - startedAtMs) >= STARTUP_GRACE_MS) return false
-  return !reachedEndpoints.has(getEndpointKey(options))
+  return !reachedEndpoints.has(getRequestEndpointKey(options))
 }
 
 /**
@@ -97,6 +109,7 @@ function markEndpointReached (options) {
 module.exports = {
   RATE_LIMIT_MAX_WAIT_MS,
   getMaxAttempts,
+  getRequestEndpointKey,
   getRetryDelay,
   isRetriableNetworkError,
   markEndpointReached,

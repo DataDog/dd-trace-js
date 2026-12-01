@@ -2,6 +2,8 @@
 
 require('./mocha-hooks')
 
+const { runBeforeExitHandlers } = require('../../src/before-exit')
+
 if (process.env.CI) {
   const fs = require('fs')
   const os = require('os')
@@ -38,9 +40,7 @@ if (!globalThis[Symbol.for('dd-trace')]) {
     // Only run the beforeExit handlers if the object is still the same.
     // That way we run the original beforeExit handler if it was added after this one.
     if (globalThis[Symbol.for('dd-trace')] === object) {
-      for (const handler of globalThis[Symbol.for('dd-trace')].beforeExitHandlers) {
-        handler()
-      }
+      runBeforeExitHandlers(globalThis[Symbol.for('dd-trace')].beforeExitHandlers)
     }
   })
 }
@@ -79,7 +79,7 @@ const originalAdd = temporaryWarningExceptions.add.bind(temporaryWarningExceptio
 /**
  * Add a warning to the temporary warning exceptions. It will be removed after 1ms if it is not emitted.
  *
- * @param {string} warning
+ * @param {string} warning Warning message or code.
  */
 temporaryWarningExceptions.add = (warning) => {
   setTimeout(() => {
@@ -106,8 +106,7 @@ process.on('warning', (warning) => {
   if (warning.name === 'MaxListenersExceededWarning') {
     throw warning
   }
-  if (temporaryWarningExceptions.has(warning.message)) {
-    temporaryWarningExceptions.delete(warning.message)
+  if (temporaryWarningExceptions.delete(warning.code) || temporaryWarningExceptions.delete(warning.message)) {
     return
   }
   if (warning.name === 'DeprecationWarning' && (
@@ -127,7 +126,6 @@ process.on('warning', (warning) => {
  * disappear and this returns false again, so real leaks resume throwing.
  *
  * @param {Error & { emitter?: import('node:events').EventEmitter, type?: string }} warning
- * @returns {boolean}
  */
 function isNodeHttpSocketLeak (warning) {
   if (warning.type !== 'error' || typeof warning.emitter?.listeners !== 'function') {

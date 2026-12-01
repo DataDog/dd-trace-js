@@ -1,5 +1,7 @@
 'use strict'
 
+// v4–6 publish separate CommonJS (.js) and ESM (.mjs) builds. v7 is ESM-only and uses
+// dist/index.js for both import and require, so that file must still be rewritten for setup to run.
 module.exports = [
   // getTracer - for patching tracer
   {
@@ -88,6 +90,44 @@ module.exports = [
     },
     channelName: 'resolveLanguageModel',
   },
+  // Recent AI SDK v7 builds share model resolution through a hashed ESM chunk.
+  {
+    module: {
+      name: 'ai',
+      versionRange: '>=7.0.0 <8.0.0',
+      filePath: /^dist\/default-stop-condition-[\w-]+\.js$/,
+    },
+    functionQuery: {
+      functionName: 'resolveLanguageModel',
+      kind: 'Sync',
+    },
+    channelName: 'resolveLanguageModel',
+  },
+  // AI SDK v7 filters runtime context from tracing channel events unless each key is included.
+  {
+    module: {
+      name: 'ai',
+      versionRange: '>=7.0.0',
+      filePath: 'dist/index.js',
+    },
+    functionQuery: {
+      functionName: 'generateText',
+      kind: 'Async',
+    },
+    channelName: 'includeRuntimeContext',
+  },
+  {
+    module: {
+      name: 'ai',
+      versionRange: '>=7.0.0',
+      filePath: 'dist/index.js',
+    },
+    functionQuery: {
+      functionName: 'streamText',
+      kind: 'Sync',
+    },
+    channelName: 'includeRuntimeContext',
+  },
   {
     module: {
       name: 'ai',
@@ -99,30 +139,5 @@ module.exports = [
       kind: 'Sync',
     },
     channelName: 'resolveLanguageModel',
-  },
-  // tool
-  {
-    module: {
-      name: 'ai',
-      versionRange: '>=4.0.0 <7.0.0',
-      filePath: 'dist/index.js',
-    },
-    functionQuery: {
-      functionName: 'tool',
-      kind: 'Sync',
-    },
-    channelName: 'tool',
-  },
-  {
-    module: {
-      name: 'ai',
-      versionRange: '>=4.0.0 <7.0.0',
-      filePath: 'dist/index.mjs',
-    },
-    functionQuery: {
-      functionName: 'tool',
-      kind: 'Sync',
-    },
-    channelName: 'tool',
   },
 ]

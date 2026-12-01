@@ -1,20 +1,20 @@
 'use strict'
 
 const getConfig = require('../../config')
-const request = require('../requests/request')
 const id = require('../../id')
 const log = require('../../log')
-
 const {
   incrementCountMetric,
   distributionMetric,
+  monotonicNow,
   TELEMETRY_TEST_MANAGEMENT_TESTS,
   TELEMETRY_TEST_MANAGEMENT_TESTS_MS,
   TELEMETRY_TEST_MANAGEMENT_TESTS_ERRORS,
   TELEMETRY_TEST_MANAGEMENT_TESTS_RESPONSE_TESTS,
   TELEMETRY_TEST_MANAGEMENT_TESTS_RESPONSE_BYTES,
 } = require('../telemetry')
-
+const request = require('../requests/request')
+const { createApiRequestRoute } = require('../requests/route')
 const { buildCacheKey, writeToCache, withCache } = require('../requests/fs-cache')
 const { validateTestManagementTestsResponse } = require('../test-optimization-http-cache-schema')
 
@@ -47,10 +47,31 @@ function parseJsonResponse (rawJson) {
 function parseTestManagementTestsResponse (rawJson, options = {}) {
   const parsedResponse = parseJsonResponse(rawJson)
   if (options.validateRequiredFields) {
-    validateTestManagementTestsResponse(parsedResponse, options)
+    validateTestManagementTestsResponse(parsedResponse)
   }
   const { data: { attributes: { modules: testManagementTests } } } = parsedResponse
   return testManagementTests
+}
+
+/**
+ * Validates that a filesystem-cached test management payload has the expected shape.
+ *
+ * @param {unknown} data
+ */
+function isValidCachedTestManagementTests (data) {
+  if (data === null) return true
+  if (typeof data !== 'object' || Array.isArray(data)) return false
+  for (const testModule of Object.values(data)) {
+    if (testModule === null || typeof testModule !== 'object' || Array.isArray(testModule)) return false
+    if (testModule.suites === undefined || testModule.suites === null) continue
+    if (typeof testModule.suites !== 'object' || Array.isArray(testModule.suites)) return false
+    for (const testSuite of Object.values(testModule.suites)) {
+      if (testSuite === null || typeof testSuite !== 'object' || Array.isArray(testSuite)) return false
+      if (testSuite.tests === undefined || testSuite.tests === null) continue
+      if (typeof testSuite.tests !== 'object' || Array.isArray(testSuite.tests)) return false
+    }
+  }
+  return true
 }
 
 function getTestManagementTests ({
@@ -84,7 +105,7 @@ function getTestManagementTests ({
       branch,
       cacheKey: activeCacheKey,
     }, cb)
-  }, done)
+  }, done, undefined, isValidCachedTestManagementTests)
 }
 
 /**
@@ -117,30 +138,24 @@ function fetchFromApi ({
   branch,
   cacheKey,
 }, done) {
+  const path = '/api/v2/test/libraries/test-management/tests'
+  const route = createApiRequestRoute(getConfig(), { url, path, isEvpProxy, evpProxyPrefix })
+  if (!route) {
+    return done(new Error('Test management tests were not fetched because Datadog API key is not defined.'))
+  }
+
   const options = {
-    path: '/api/v2/test/libraries/test-management/tests',
+    ...route,
     method: 'POST',
     headers: {
+      ...route.headers,
       'Content-Type': 'application/json',
     },
     timeout: 20_000,
-    url,
   }
 
   if (isGzipCompatible) {
     options.headers['accept-encoding'] = 'gzip'
-  }
-
-  if (isEvpProxy) {
-    options.path = `${evpProxyPrefix}/api/v2/test/libraries/test-management/tests`
-    options.headers['X-Datadog-EVP-Subdomain'] = 'api'
-  } else {
-    const { DD_API_KEY } = getConfig()
-    if (!DD_API_KEY) {
-      return done(new Error('Test management tests were not fetched because Datadog API key is not defined.'))
-    }
-
-    options.headers['dd-api-key'] = DD_API_KEY
   }
 
   const data = JSON.stringify({
@@ -160,10 +175,10 @@ function fetchFromApi ({
 
   incrementCountMetric(TELEMETRY_TEST_MANAGEMENT_TESTS)
 
-  const startTime = Date.now()
+  const startTime = monotonicNow()
 
   request(data, options, (err, res, statusCode) => {
-    distributionMetric(TELEMETRY_TEST_MANAGEMENT_TESTS_MS, {}, Date.now() - startTime)
+    distributionMetric(TELEMETRY_TEST_MANAGEMENT_TESTS_MS, {}, monotonicNow() - startTime)
     if (err) {
       incrementCountMetric(TELEMETRY_TEST_MANAGEMENT_TESTS_ERRORS, { statusCode })
       done(err)

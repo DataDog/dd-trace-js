@@ -4,13 +4,18 @@ const URL = require('url').URL
 
 const { storage } = require('../../datadog-core')
 const ClientPlugin = require('../../dd-trace/src/plugins/client')
-const log = require('../../dd-trace/src/log')
 const tags = require('../../../ext/tags')
 const kinds = require('../../../ext/kinds')
 const formats = require('../../../ext/formats')
 const { COMPONENT, CLIENT_PORT_KEY } = require('../../dd-trace/src/constants')
 const urlFilter = require('../../dd-trace/src/plugins/util/urlfilter')
-const { buildClientHttpUrl } = require('../../dd-trace/src/plugins/util/url')
+const {
+  HTTP_STATUS_ERROR,
+  INSTRUMENTATION_HTTP_RESOURCE,
+  otelHttpResourceName,
+} = require('../../dd-trace/src/plugins/util/http-otel-semantics')
+const { getClientStatusValidator } = require('../../dd-trace/src/plugins/util/status-validator')
+const { buildClientHttpUrl, getQsObfuscator } = require('../../dd-trace/src/plugins/util/url')
 
 const HTTP_HEADERS = formats.HTTP_HEADERS
 const HTTP_STATUS_CODE = tags.HTTP_STATUS_CODE
@@ -30,30 +35,41 @@ class Http2ClientPlugin extends ClientPlugin {
 
   bindStart (message) {
     const { authority, options, headers = {} } = message
-    const sessionDetails = extractSessionDetails(authority, options)
+    const otelSemantics = this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED
+    const sessionDetails = extractSessionDetails(authority, options, otelSemantics)
     const path = headers[HTTP2_HEADER_PATH] || '/'
     const pathname = path.split(/[?#]/, 1)[0]
     const method = headers[HTTP2_HEADER_METHOD] || HTTP2_METHOD_GET
     const base = `${sessionDetails.protocol}//${sessionDetails.host}:${sessionDetails.port}`
     const uri = `${base}${pathname}`
     const allowed = this.config.filter(uri)
-    const otelSemantics = this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED
+    const otelBase = sessionDetails.hasAuth
+      ? `${sessionDetails.protocol}//REDACTED:REDACTED@${sessionDetails.host}:${sessionDetails.port}`
+      : base
+    const otelUri = sessionDetails.hasAuth ? `${otelBase}${pathname}` : uri
 
     const store = storage('legacy').getStore()
     const childOf = store && allowed ? store.span : null
+    const meta = {
+      [COMPONENT]: this.constructor.id,
+      [SPAN_KIND]: CLIENT,
+      'resource.name': method,
+      'span.type': 'http',
+      'http.method': method,
+      'http.url': otelSemantics ? buildClientHttpUrl(this.config, otelBase, path, otelUri) : uri,
+      'out.host': sessionDetails.host,
+    }
+    if (otelSemantics) {
+      const resource = otelHttpResourceName(method)
+      meta['resource.name'] = resource
+      meta[INSTRUMENTATION_HTTP_RESOURCE] = resource
+    }
+
     const span = this.startSpan(this.operationName(), {
       childOf,
       integrationName: this.constructor.id,
       service: this.serviceName({ pluginConfig: this.config, sessionDetails }),
-      meta: {
-        [COMPONENT]: this.constructor.id,
-        [SPAN_KIND]: CLIENT,
-        'resource.name': method,
-        'span.type': 'http',
-        'http.method': method,
-        'http.url': otelSemantics ? buildClientHttpUrl(this.config, base, path, uri) : uri,
-        'out.host': sessionDetails.host,
-      },
+      meta,
       metrics: {
         [CLIENT_PORT_KEY]: Number.parseInt(sessionDetails.port, 10),
       },
@@ -108,6 +124,9 @@ class Http2ClientPlugin extends ClientPlugin {
 
     if (!this.config.validateStatus(status)) {
       storage('legacy').run(store, () => this.addError())
+      if (this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
+        store.span.setTag(HTTP_STATUS_ERROR, String(status))
+      }
     }
 
     addHeaderTags(store.span, headers, HTTP_RESPONSE_HEADERS, this.config)
@@ -123,7 +142,12 @@ class Http2ClientPlugin extends ClientPlugin {
   }
 }
 
-function extractSessionDetails (authority, options) {
+/**
+ * @param {string | URL | import('node:http2').ClientSessionOptions} authority
+ * @param {import('node:http2').SecureClientSessionOptions} options
+ * @param {boolean} otelSemantics
+ */
+function extractSessionDetails (authority, options, otelSemantics) {
   if (typeof authority === 'string') {
     authority = new URL(authority)
   }
@@ -139,7 +163,8 @@ function extractSessionDetails (authority, options) {
     host = options.host || host
   }
 
-  return { protocol, port, host }
+  const hasAuth = otelSemantics && Boolean(authority.username || authority.password)
+  return { protocol, port, host, hasAuth }
 }
 
 function hasAmazonSignature (headers, path) {
@@ -165,26 +190,14 @@ function hasAmazonSignature (headers, path) {
   return false
 }
 
-function is400ErrorCode (code) {
-  return code < 400 || code >= 500
-}
-
-function getStatusValidator (config) {
-  if (typeof config.validateStatus === 'function') {
-    return config.validateStatus
-  } else if (config.hasOwnProperty('validateStatus')) {
-    log.error('Expected `validateStatus` to be a function.')
-  }
-  return is400ErrorCode
-}
-
 function normalizeConfig (config) {
-  const validateStatus = getStatusValidator(config)
+  const validateStatus = getClientStatusValidator(config)
   const filter = getFilter(config)
   const headers = getHeaders(config)
 
   return {
     ...config,
+    queryStringObfuscation: config.DD_TRACE_OTEL_SEMANTICS_ENABLED && getQsObfuscator(config),
     validateStatus,
     filter,
     headers,

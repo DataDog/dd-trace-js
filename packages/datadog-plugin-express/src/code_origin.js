@@ -9,8 +9,8 @@ const web = require('../../dd-trace/src/plugins/util/web')
 class ExpressCodeOriginForSpansPlugin extends Plugin {
   static id = 'express'
 
-  constructor (...args) {
-    super(...args)
+  constructor (tracer, tracerConfig) {
+    super(tracer, tracerConfig)
 
     const layerTags = new WeakMap()
 
@@ -26,8 +26,7 @@ class ExpressCodeOriginForSpansPlugin extends Plugin {
 
     // Route added handling: compute and cache tags
     const handleRouteAdded = ({ topOfStackFunc, layer }) => {
-      if (!layer) return
-      if (layerTags.has(layer)) return
+      if (!layer || layerTags.has(layer)) return
       layerTags.set(layer, entryTags(topOfStackFunc))
     }
 

@@ -1,16 +1,21 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { setImmediate } = require('node:timers/promises')
 
-const { describe, it, beforeEach, afterEach } = require('mocha')
+const { describe, it, before, after, beforeEach, afterEach } = require('mocha')
 const sinon = require('sinon')
 const { channel } = require('dc-polyfill')
 const proxyquire = require('proxyquire')
 
 require('./setup/core')
+const Plugin = require('../src/plugins/plugin')
 
 const loadChannel = channel('dd-trace:instrumentation:load')
+const partialChannel = channel('dd-trace:test:partial-plugin-activation')
 const nomenclature = require('../../dd-trace/src/service-naming')
+const log = require('../src/log')
+const CompositePlugin = require('../src/plugins/composite')
 
 describe('Plugin Manager', () => {
   let tracer
@@ -21,9 +26,18 @@ describe('Plugin Manager', () => {
   let Five
   let Six
   let Eight
+  let Fs
+  let Nine
   let Graphql
+  let AwsLambda
   let pm
   let registeredDefaults
+  let subscriptionCalls
+  let constructorError
+  let pluginModuleError
+  let partialError
+  let disableError
+  let serviceRunning
 
   function makeTracerConfig (overrides = {}) {
     return {
@@ -33,28 +47,39 @@ describe('Plugin Manager', () => {
       // The real tracer Config always carries the testOptimization namespace;
       // #getSharedConfig reads it, so the stand-in must provide it too.
       testOptimization: {},
+      tracing: {},
       ...overrides,
     }
   }
 
   beforeEach(() => {
+    constructorError = undefined
+    pluginModuleError = undefined
+    partialError = undefined
+    disableError = undefined
+    serviceRunning = false
     tracer = {
       _nomenclature: nomenclature,
     }
     instantiated = []
-    class FakePlugin {
-      constructor (aTracer) {
+    subscriptionCalls = 0
+    class FakePlugin extends Plugin {
+      constructor (aTracer, tracerConfig) {
+        super(aTracer, tracerConfig)
         assert.strictEqual(aTracer, tracer)
         instantiated.push(/** @type {{ id: string }} */ (/** @type {unknown} */ (this.constructor)).id)
       }
-
-      configure () {}
     }
 
     const plugins = {
       one: {},
       two: class Two extends FakePlugin {
         static id = 'two'
+
+        constructor (...args) {
+          super(...args)
+          this.addSub('test:plugin-manager:two', () => subscriptionCalls++)
+        }
       },
       three: {},
       four: class Four extends FakePlugin {
@@ -68,20 +93,78 @@ describe('Plugin Manager', () => {
       },
       seven: {},
       eight: class Eight extends FakePlugin {
-        static experimental = true
+        static optIn = true
         static id = 'eight'
+      },
+      fs: class Fs extends FakePlugin {
+        static id = 'fs'
+        static optIn = true
+      },
+      nine: class Nine extends FakePlugin {
+        static id = 'nine'
+      },
+      ten: class Ten extends FakePlugin {
+        static id = 'ten'
+
+        constructor () {
+          super(tracer)
+          throw constructorError
+        }
+      },
+      partial: class Partial extends Plugin {
+        static id = 'partial'
+
+        constructor () {
+          super(tracer)
+          this.addSub(partialChannel.name, () => {})
+        }
+
+        /** @param {boolean | { enabled: boolean }} config */
+        configure (config) {
+          super.configure(config)
+          if (config.enabled) throw partialError
+          if (disableError) throw disableError
+        }
+      },
+      composite: class PartialComposite extends CompositePlugin {
+        static id = 'composite'
+        static plugins = {
+          tracing: class Tracing extends Plugin {
+            constructor (...args) {
+              super(...args)
+              serviceRunning = true
+            }
+
+            /** @param {boolean | { enabled: boolean }} config */
+            configure (config) {
+              if (config.enabled === false) serviceRunning = false
+              super.configure(config)
+            }
+          },
+        }
+
+        /** @param {boolean | { enabled: boolean }} config */
+        configure (config) {
+          super.configure(config)
+          if (config.enabled) throw partialError
+        }
       },
       graphql: class Graphql extends FakePlugin {
         static id = 'graphql'
       },
+      'aws-lambda': class AwsLambda extends FakePlugin {
+        static id = 'aws-lambda'
+      },
     }
 
     Two = plugins.two
-    Two.prototype.configure = sinon.spy()
+    Two.prototype.configure = sinon.spy(Plugin.prototype.configure)
     Four = plugins.four
     Four.prototype.configure = sinon.spy()
     Graphql = plugins.graphql
     Graphql.prototype.configure = sinon.spy()
+    AwsLambda = plugins['aws-lambda']
+    AwsLambda.prototype.configure = sinon.spy()
 
     // disabled plugins
     Five = plugins.five
@@ -91,25 +174,47 @@ describe('Plugin Manager', () => {
 
     Eight = plugins.eight
     Eight.prototype.configure = sinon.spy()
+    Fs = plugins.fs
+    Fs.prototype.configure = sinon.spy()
 
-    process.env.DD_TRACE_DISABLED_PLUGINS = 'five,six,seven'
+    Nine = plugins.nine
+    Nine.prototype.configure = sinon.spy()
+
+    if (process.env.AWS_LAMBDA_FUNCTION_NAME === undefined) {
+      process.env.DD_TRACE_DISABLED_PLUGINS = 'five,six,seven'
+    }
 
     // Mirrors getValueFromEnvSources: an explicit env value wins, otherwise the registered
     // default is returned unless the caller passes skipDefault. registeredDefaults lets a test
-    // model a plugin whose default-enabled flag is `false` (e.g. an experimental plugin).
+    // model a plugin whose default-enabled flag is `false` (e.g. an opt-in plugin).
     registeredDefaults = {}
-    PluginManager = proxyquire.noPreserveCache()('../src/plugin_manager', {
-      './plugins': { ...plugins, '@noCallThru': true },
+    const pluginModules = { ...plugins, '@noCallThru': true }
+    Object.defineProperty(pluginModules, 'broken', {
+      get () {
+        if (pluginModuleError) throw pluginModuleError
+        return undefined
+      },
+    })
+    const loadPluginManager = proxyquire.noPreserveCache()
+    const initializeLambda = loadPluginManager('../src/lambda', {
+      '../../../datadog-instrumentations/src/helpers/hook': () => {},
+    })
+    PluginManager = loadPluginManager('../src/plugin_manager', {
+      './plugins': pluginModules,
+      './lambda': initializeLambda,
       '../../datadog-instrumentations': {},
       '../../dd-trace/src/config/helper': {
-        getEnvironmentVariable (name) {
-          return process.env[name]
-        },
         getValueFromEnvSources (name, skipDefault) {
+          if (name === 'DD_TRACE_NINE_ENABLED') {
+            throw new Error(`${name} is not registered`)
+          }
           if (process.env[name] !== undefined) {
             return process.env[name]
           }
           return skipDefault ? undefined : registeredDefaults[name]
+        },
+        isSupportedConfiguration (name) {
+          return name !== 'DD_TRACE_NINE_ENABLED'
         },
       },
     })
@@ -118,7 +223,9 @@ describe('Plugin Manager', () => {
 
   afterEach(() => {
     delete process.env.DD_TRACE_DISABLED_PLUGINS
+    delete process.env.DD_TRACE_DISABLED_INSTRUMENTATIONS
     delete process.env.DD_TRACE_EIGHT_ENABLED
+    delete process.env.DD_TRACE_FS_ENABLED
     pm.destroy()
   })
 
@@ -300,6 +407,223 @@ describe('Plugin Manager', () => {
   })
 
   describe('configure', () => {
+    describe('in an AWS Lambda environment', () => {
+      before(() => {
+        process.env.AWS_LAMBDA_FUNCTION_NAME = 'test-function'
+      })
+
+      after(() => {
+        delete process.env.AWS_LAMBDA_FUNCTION_NAME
+      })
+
+      it('registers the aws-lambda plugin through Lambda initialization', () => {
+        pm.configure(makeTracerConfig())
+
+        assert.deepStrictEqual(instantiated, ['aws-lambda'])
+        sinon.assert.calledWithMatch(AwsLambda.prototype.configure, { enabled: true })
+      })
+
+      it('configures the plugin once per configuration with the latest settings', () => {
+        pm.configure(makeTracerConfig({ serviceMapping: { 'aws-lambda': 'first' } }))
+        pm.configure(makeTracerConfig({ serviceMapping: { 'aws-lambda': 'second' } }))
+
+        assert.deepStrictEqual(instantiated, ['aws-lambda'])
+        sinon.assert.calledTwice(AwsLambda.prototype.configure)
+        sinon.assert.calledWithMatch(AwsLambda.prototype.configure.firstCall, { service: 'first' })
+        sinon.assert.calledWithMatch(AwsLambda.prototype.configure.secondCall, { service: 'second' })
+      })
+
+      it('forwards the centralized Lambda namespace and shared tracer settings', () => {
+        pm.configure(makeTracerConfig({
+          DD_API_KEY: 'api-key',
+          DD_APM_FLUSH_DEADLINE_MILLISECONDS: 25,
+          DD_TRACE_AWS_ADD_SPAN_POINTERS: true,
+          dsmEnabled: true,
+          lambda: {
+            DD_API_KEY_SECRET_ARN: 'secret-arn',
+            DD_CAPTURE_LAMBDA_PAYLOAD: true,
+            DD_CAPTURE_LAMBDA_PAYLOAD_MAX_DEPTH: 4,
+            DD_COLD_START_TRACE_SKIP_LIB: 'aws-sdk',
+            DD_COLD_START_TRACING: false,
+            DD_DECODE_AUTHORIZER_CONTEXT: false,
+            DD_ENCODE_AUTHORIZER_CONTEXT: false,
+            DD_ENHANCED_METRICS: false,
+            DD_FLUSH_TO_LOG: true,
+            DD_KMS_API_KEY: 'kms-ciphertext',
+            DD_LAMBDA_FIPS_MODE: true,
+            DD_MERGE_XRAY_TRACES: true,
+            DD_MIN_COLD_START_DURATION: 7,
+            DD_TRACE_AWS_SERVICE_REPRESENTATION_ENABLED: false,
+            DD_TRACE_MANAGED_SERVICES: false,
+          },
+          logInjection: false,
+          site: 'datadoghq.eu',
+        }))
+
+        sinon.assert.calledWithMatch(AwsLambda.prototype.configure, {
+          addSpanPointers: true,
+          apiKey: 'api-key',
+          apiKeyKms: 'kms-ciphertext',
+          apiKeySecretArn: 'secret-arn',
+          apmFlushDeadlineMs: 25,
+          captureLambdaPayload: true,
+          captureLambdaPayloadMaxDepth: 4,
+          coldStartTraceSkipLib: 'aws-sdk',
+          coldStartTracing: false,
+          createInferredSpan: false,
+          dataStreamsEnabled: true,
+          decodeAuthorizerContext: false,
+          encodeAuthorizerContext: false,
+          enhancedMetrics: false,
+          fipsMode: true,
+          logForwarding: true,
+          logInjection: false,
+          mergeXrayTraces: true,
+          minColdStartTraceDurationMs: 7,
+          serviceRepresentationEnabled: false,
+          site: 'datadoghq.eu',
+        })
+      })
+
+      describe('filesystem tracing', () => {
+        for (const registerFs of [false, true]) {
+          const timing = registerFs ? 'before' : 'after'
+
+          it(`keeps fs opt-in when registered ${timing} configuration`, () => {
+            if (registerFs) loadChannel.publish({ name: 'fs' })
+            pm.configure(makeTracerConfig())
+            loadChannel.publish({ name: 'fs' })
+
+            sinon.assert.alwaysCalledWithMatch(Fs.prototype.configure, { enabled: false })
+          })
+
+          it(`honors DD_TRACE_FS_ENABLED=true when registered ${timing} configuration`, () => {
+            process.env.DD_TRACE_FS_ENABLED = 'true'
+            if (registerFs) loadChannel.publish({ name: 'fs' })
+            pm.configure(makeTracerConfig())
+            loadChannel.publish({ name: 'fs' })
+
+            sinon.assert.alwaysCalledWithMatch(Fs.prototype.configure, { enabled: true })
+          })
+
+          it(`honors programmatic fs enablement when registered ${timing} configuration`, () => {
+            if (registerFs) loadChannel.publish({ name: 'fs' })
+            pm.configure(makeTracerConfig())
+            pm.configurePlugin('fs', { enabled: true })
+            loadChannel.publish({ name: 'fs' })
+
+            sinon.assert.calledWithMatch(Fs.prototype.configure, { enabled: true })
+          })
+        }
+
+        for (const enable of ['environment', 'programmatic']) {
+          describe(`with fs explicitly disabled and a ${enable} opt-in`, () => {
+            before(() => {
+              process.env.DD_TRACE_DISABLED_PLUGINS = 'fs'
+            })
+
+            after(() => {
+              delete process.env.DD_TRACE_DISABLED_PLUGINS
+            })
+
+            it('honors the explicit disabled-plugin list', () => {
+              if (enable === 'environment') process.env.DD_TRACE_FS_ENABLED = 'true'
+              pm.configure(makeTracerConfig())
+              if (enable === 'programmatic') pm.configurePlugin('fs', { enabled: true })
+              loadChannel.publish({ name: 'fs' })
+
+              assert.deepStrictEqual(instantiated, ['aws-lambda'])
+              sinon.assert.notCalled(Fs.prototype.configure)
+            })
+          })
+        }
+      })
+
+      // Both spellings name one integration. Accepting only one and silently ignoring the other
+      // leaves a customer who asked for it to be off with tracing still on.
+      for (const value of [
+        'http, lambda', 'lambda', 'aws-lambda', 'http,aws-lambda', ' lambda ', 'fs,\tlambda', ', aws-lambda,,',
+      ]) {
+        it(`disables the plugin for DD_TRACE_DISABLED_INSTRUMENTATIONS=${JSON.stringify(value)}`, () => {
+          process.env.DD_TRACE_DISABLED_INSTRUMENTATIONS = value
+          pm.configure(makeTracerConfig())
+
+          assert.deepStrictEqual(instantiated, [])
+          sinon.assert.notCalled(AwsLambda.prototype.configure)
+          delete process.env.DD_TRACE_DISABLED_INSTRUMENTATIONS
+        })
+      }
+
+      for (const value of ['', 'http,express', 'aws-sdk', 'lambda-something', 'not-lambda', 'aws-lambda-extra']) {
+        it(`leaves the plugin enabled for DD_TRACE_DISABLED_INSTRUMENTATIONS=${JSON.stringify(value)}`, () => {
+          process.env.DD_TRACE_DISABLED_INSTRUMENTATIONS = value
+          pm.configure(makeTracerConfig())
+
+          assert.deepStrictEqual(instantiated, ['aws-lambda'])
+          delete process.env.DD_TRACE_DISABLED_INSTRUMENTATIONS
+        })
+      }
+
+      // DD_TRACE_DISABLED_PLUGINS is captured when plugin_manager is required, so the value has
+      // to exist before the outer `beforeEach` loads it — setting it inside the test is too late.
+      // A nested `before` runs ahead of an outer `beforeEach`, which is the same ordering this
+      // suite already relies on for AWS_LAMBDA_FUNCTION_NAME above.
+      for (const value of ['aws-lambda', 'lambda', 'http, lambda', ' aws-lambda ']) {
+        describe(`with DD_TRACE_DISABLED_PLUGINS=${JSON.stringify(value)}`, () => {
+          before(() => {
+            process.env.DD_TRACE_DISABLED_PLUGINS = value
+          })
+
+          after(() => {
+            delete process.env.DD_TRACE_DISABLED_PLUGINS
+          })
+
+          it('disables the plugin under either spelling', () => {
+            pm.configure(makeTracerConfig())
+
+            assert.deepStrictEqual(instantiated, [])
+            sinon.assert.notCalled(AwsLambda.prototype.configure)
+          })
+        })
+      }
+
+      for (const value of ['', 'five,six']) {
+        for (const registerFs of [false, true]) {
+          describe(`with DD_TRACE_DISABLED_PLUGINS=${JSON.stringify(value)} and fs registered ${registerFs}`, () => {
+            before(() => {
+              process.env.DD_TRACE_DISABLED_PLUGINS = value
+            })
+
+            after(() => {
+              delete process.env.DD_TRACE_DISABLED_PLUGINS
+            })
+
+            it('keeps fs opt-in when the explicit list does not disable it', () => {
+              if (registerFs) loadChannel.publish({ name: 'fs' })
+              pm.configure(makeTracerConfig())
+              loadChannel.publish({ name: 'fs' })
+
+              sinon.assert.alwaysCalledWithMatch(Fs.prototype.configure, { enabled: false })
+            })
+          })
+        }
+      }
+    })
+
+    it('activates Lambda when its environment appears after the manager was imported and configured', () => {
+      pm.configure(makeTracerConfig())
+      assert.deepStrictEqual(instantiated, [])
+
+      process.env.AWS_LAMBDA_FUNCTION_NAME = 'late-lambda'
+      try {
+        pm.configure(makeTracerConfig({ serviceMapping: { 'aws-lambda': 'late-service' } }))
+        assert.deepStrictEqual(instantiated, ['aws-lambda'])
+        sinon.assert.calledOnceWithMatch(AwsLambda.prototype.configure, { enabled: true, service: 'late-service' })
+      } finally {
+        delete process.env.AWS_LAMBDA_FUNCTION_NAME
+      }
+    })
+
     describe('without the load event', () => {
       it('should not instantiate plugins', () => {
         pm.configure(makeTracerConfig())
@@ -309,7 +633,7 @@ describe('Plugin Manager', () => {
       })
     })
 
-    describe('with an experimental plugin', () => {
+    describe('with an opt-in plugin', () => {
       it('should disable the plugin by default', () => {
         pm.configure(makeTracerConfig())
         loadChannel.publish({ name: 'eight' })
@@ -346,6 +670,117 @@ describe('Plugin Manager', () => {
       assert.deepStrictEqual(instantiated, ['two', 'four'])
     })
 
+    it('instantiates a plugin only once for repeated source-file activations', () => {
+      pm.configure(makeTracerConfig())
+      loadChannel.publish({ name: 'two' })
+      loadChannel.publish({ name: 'two' })
+      channel('test:plugin-manager:two').publish()
+
+      assert.deepStrictEqual(instantiated, ['two'])
+      assert.equal(subscriptionCalls, 1)
+    })
+
+    it('ignores load events without a plugin class', () => {
+      pm.configure(makeTracerConfig())
+      loadChannel.publish({ name: 'one' })
+      loadChannel.publish({ name: 'missing' })
+      assert.deepStrictEqual(instantiated, [])
+    })
+
+    it('contains constructor errors during load activation', async () => {
+      constructorError = new Error('constructor failed')
+      const errorLog = sinon.stub(log, 'error')
+      try {
+        pm.configure(makeTracerConfig())
+        loadChannel.publish({ name: 'ten' })
+        await setImmediate()
+        sinon.assert.calledWithExactly(errorLog, 'Error activating plugin %s', 'ten', constructorError)
+      } finally {
+        errorLog.restore()
+      }
+    })
+
+    it('contains plugin module load errors during activation', async () => {
+      pluginModuleError = new Error('plugin module failed')
+      const errorLog = sinon.stub(log, 'error')
+      try {
+        pm.configure(makeTracerConfig())
+        loadChannel.publish({ name: 'broken' })
+        await setImmediate()
+        sinon.assert.calledWithExactly(errorLog, 'Error activating plugin %s', 'broken', pluginModuleError)
+      } finally {
+        errorLog.restore()
+      }
+    })
+
+    it('contains configuration errors during load activation', async () => {
+      const error = new Error('configuration failed')
+      const errorLog = sinon.stub(log, 'error')
+      Two.prototype.configure = sinon.stub()
+      Two.prototype.configure.onFirstCall().throws(error)
+      try {
+        pm.configure(makeTracerConfig())
+        loadChannel.publish({ name: 'two' })
+        await setImmediate()
+        sinon.assert.calledWithExactly(errorLog, 'Error activating plugin %s', 'two', error)
+      } finally {
+        errorLog.restore()
+      }
+    })
+
+    it('disables subscriptions after partial activation fails', async () => {
+      partialError = new Error('partial activation failed')
+      const errorLog = sinon.stub(log, 'error')
+      try {
+        pm.configure(makeTracerConfig())
+        loadChannel.publish({ name: 'partial' })
+        await setImmediate()
+        assert.strictEqual(partialChannel.hasSubscribers, false)
+        sinon.assert.calledWithExactly(errorLog, 'Error activating plugin %s', 'partial', partialError)
+      } finally {
+        errorLog.restore()
+      }
+    })
+
+    it('shuts down composite child services after partial activation fails', async () => {
+      partialError = new Error('composite activation failed')
+      const errorLog = sinon.stub(log, 'error')
+      try {
+        pm.configure(makeTracerConfig())
+        loadChannel.publish({ name: 'composite' })
+        await setImmediate()
+        assert.strictEqual(serviceRunning, false)
+        sinon.assert.calledWithExactly(errorLog, 'Error activating plugin %s', 'composite', partialError)
+      } finally {
+        errorLog.restore()
+      }
+    })
+
+    it('reports a failure while disabling a partially activated plugin', async () => {
+      partialError = new Error('partial activation failed')
+      disableError = new Error('disable failed')
+      const errorLog = sinon.stub(log, 'error')
+      try {
+        pm.configure(makeTracerConfig())
+        loadChannel.publish({ name: 'partial' })
+        await setImmediate()
+        assert.strictEqual(partialChannel.hasSubscribers, false)
+        sinon.assert.calledWithExactly(
+          errorLog, 'Error disabling plugin %s after failed activation', 'partial', disableError
+        )
+        sinon.assert.calledWithExactly(errorLog, 'Error activating plugin %s', 'partial', partialError)
+      } finally {
+        disableError = undefined
+        errorLog.restore()
+      }
+    })
+
+    it('enables plugins without a registered per-plugin flag by default', () => {
+      pm.configure(makeTracerConfig())
+      loadChannel.publish({ name: 'nine' })
+      sinon.assert.calledWithMatch(Nine.prototype.configure, { enabled: true })
+    })
+
     describe('service naming schema manager', () => {
       const config = makeTracerConfig({
         foo: { bar: 1 },
@@ -374,11 +809,13 @@ describe('Plugin Manager', () => {
     })
 
     it('observes configuration options', () => {
+      const tracing = { DD_TRACE_EXPERIMENTAL_EXPORTER: 'jest_worker' }
       pm.configure(makeTracerConfig({
         serviceMapping: { two: 'deux' },
         logInjection: true,
         DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP: '.*',
         clientIpEnabled: true,
+        tracing,
       }))
       loadChannel.publish({ name: 'two' })
       loadChannel.publish({ name: 'four' })
@@ -388,12 +825,14 @@ describe('Plugin Manager', () => {
         logInjection: true,
         queryStringObfuscation: '.*',
         clientIpEnabled: true,
+        tracing,
       })
       sinon.assert.calledWithMatch(Four.prototype.configure, {
         enabled: true,
         logInjection: true,
         queryStringObfuscation: '.*',
         clientIpEnabled: true,
+        tracing,
       })
     })
 

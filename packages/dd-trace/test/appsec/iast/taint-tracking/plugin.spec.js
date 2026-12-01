@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 
+const TaintedUtils = require('@datadog/native-iast-taint-tracking')
 const dc = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
@@ -10,6 +11,7 @@ const sinon = require('sinon')
 const iastContextFunctions = require('../../../../src/appsec/iast/iast-context')
 const taintTrackingOperations = require('../../../../src/appsec/iast/taint-tracking/operations')
 const {
+  HTTP_REQUEST_BODY,
   HTTP_REQUEST_COOKIE_VALUE,
   HTTP_REQUEST_HEADER_VALUE,
   HTTP_REQUEST_PATH_PARAM,
@@ -25,6 +27,8 @@ const cookieParseFinishCh = dc.channel('datadog:cookie:parse:finish')
 const processParamsStartCh = dc.channel('datadog:express:process_params:start')
 const routerParamStartCh = dc.channel('datadog:router:param:start')
 const sequelizeFinish = dc.channel('datadog:sequelize:query:finish')
+const pgQueryFinish = dc.channel('apm:pg:query:finish')
+const graphqlResolveStartChannel = dc.channel('apm:graphql:resolve:start')
 
 describe('IAST Taint tracking plugin', () => {
   let taintTrackingPlugin
@@ -305,11 +309,27 @@ describe('IAST Taint tracking plugin', () => {
       )
     })
 
+    it('Should taint GraphQL resolver arguments from the execution source', () => {
+      sinon.stub(TaintedUtils, 'getRanges').returns([{ iinfo: { type: HTTP_REQUEST_BODY } }])
+      const source = 'query { hello }'
+      const args = { name: 'world' }
+
+      graphqlResolveStartChannel.publish({ rootCtx: { source }, args })
+
+      sinon.assert.calledOnceWithExactly(TaintedUtils.getRanges, transactionId, source)
+      sinon.assert.calledOnceWithExactly(
+        taintTrackingOperations.taintObject,
+        iastContext,
+        args,
+        HTTP_REQUEST_BODY
+      )
+    })
+
     describe('taint database sources', () => {
       it('Should not taint if config is set to 0', () => {
         taintTrackingPlugin.disable()
         const config = getConfigFresh()
-        config.dbRowsToTaint = 0
+        config.DD_IAST_DB_ROWS_TO_TAINT = 0
         taintTrackingPlugin.enable(config)
 
         const result = [
@@ -410,13 +430,56 @@ describe('IAST Taint tracking plugin', () => {
             SQL_ROW_VALUE
           )
         })
+        it('Should taint the other columns of a row with a binary column', () => {
+          const data = Buffer.from('raw')
+          const result = [{ data, query: 'SELECT 1' }]
+          pgQueryFinish.publish({ result, currentStore: store })
+
+          sinon.assert.calledOnceWithExactly(
+            taintTrackingOperations.newTaintedString,
+            iastContext,
+            'SELECT 1',
+            '0.query',
+            SQL_ROW_VALUE
+          )
+          assert.deepStrictEqual(Object.keys(data), ['0', '1', '2'])
+        })
+
+        it('Should taint values with circular references', () => {
+          const value = { name: 'value' }
+          value.self = value
+          pgQueryFinish.publish({ result: [{ value }], currentStore: store })
+
+          sinon.assert.calledOnceWithExactly(
+            taintTrackingOperations.newTaintedString,
+            iastContext,
+            'value',
+            '0.value.name',
+            SQL_ROW_VALUE
+          )
+        })
+
+        it('Should not taint or copy inherited properties', () => {
+          const value = Object.create({ inherited: 'inherited value' })
+          value.own = 'own value'
+          pgQueryFinish.publish({ result: [{ value }], currentStore: store })
+
+          sinon.assert.calledOnceWithExactly(
+            taintTrackingOperations.newTaintedString,
+            iastContext,
+            'own value',
+            '0.value.own',
+            SQL_ROW_VALUE
+          )
+          assert.deepStrictEqual(Object.keys(value), ['own'])
+        })
       })
 
       describe('with config set to 2', () => {
         beforeEach(() => {
           taintTrackingPlugin.disable()
           const config = getConfigFresh()
-          config.dbRowsToTaint = 2
+          config.DD_IAST_DB_ROWS_TO_TAINT = 2
           taintTrackingPlugin.enable(config)
         })
 

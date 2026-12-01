@@ -7,7 +7,7 @@ const { after, before, describe, it } = require('mocha')
 
 const agent = require('../../dd-trace/test/plugins/agent')
 const helpers = require('./kinesis_helpers')
-const { setup, withAwsSdkVersions } = require('./spec_helpers')
+const { callViaPromise, setup, withAwsSdkVersions } = require('./spec_helpers')
 
 describe('Plugin', () => {
   describe('Serverless', function () {
@@ -16,7 +16,7 @@ describe('Plugin', () => {
     this.timeout(15000)
     setup()
 
-    withAwsSdkVersions((version, moduleName) => {
+    withAwsSdkVersions('@aws-sdk/client-s3', (version, moduleName) => {
       let AWS
 
       before(async () => {
@@ -34,7 +34,7 @@ describe('Plugin', () => {
       describe('DynamoDB-Serverless', () => {
         let dynamo
         const tableName = 'PeerServiceTestTable'
-        const dynamoClientName = moduleName === '@aws-sdk/smithy-client' ? '@aws-sdk/client-dynamodb' : 'aws-sdk'
+        const dynamoClientName = moduleName !== 'aws-sdk' ? '@aws-sdk/client-dynamodb' : 'aws-sdk'
 
         function getCreateTableParams () {
           return {
@@ -129,7 +129,7 @@ describe('Plugin', () => {
       describe('Kinesis-Serverless', () => {
         let kinesis
         const streamName = 'PeerStream'
-        const kinesisClientName = moduleName === '@aws-sdk/smithy-client' ? '@aws-sdk/client-kinesis' : 'aws-sdk'
+        const kinesisClientName = moduleName !== 'aws-sdk' ? '@aws-sdk/client-kinesis' : 'aws-sdk'
 
         function createStream (cb) {
           AWS = require(`../../../versions/${kinesisClientName}@${version}`).get()
@@ -139,7 +139,7 @@ describe('Plugin', () => {
             region: 'us-east-1',
           }
 
-          if (moduleName === '@aws-sdk/smithy-client') {
+          if (moduleName !== 'aws-sdk') {
             const { NodeHttpHandler } = require(`../../../versions/@aws-sdk/node-http-handler@${version}`).get()
 
             params.requestHandler = new NodeHttpHandler()
@@ -192,8 +192,8 @@ describe('Plugin', () => {
         const queueName = 'PeerQueue'
         const topicName = 'PeerTopic'
 
-        const snsClientName = moduleName === '@aws-sdk/smithy-client' ? '@aws-sdk/client-sns' : 'aws-sdk'
-        const sqsClientName = moduleName === '@aws-sdk/smithy-client' ? '@aws-sdk/client-sqs' : 'aws-sdk'
+        const snsClientName = moduleName !== 'aws-sdk' ? '@aws-sdk/client-sns' : 'aws-sdk'
+        const sqsClientName = moduleName !== 'aws-sdk' ? '@aws-sdk/client-sqs' : 'aws-sdk'
 
         function createTopicAndQueue (cb) {
           const { SNS } = require(`../../../versions/${snsClientName}@${version}`).get()
@@ -272,7 +272,7 @@ describe('Plugin', () => {
         const queueOptions = getQueueParams(queueName)
         const QueueUrl = 'http://127.0.0.1:4566/00000000000000000000/SQS_QUEUE_NAME'
 
-        const sqsClientName = moduleName === '@aws-sdk/smithy-client' ? '@aws-sdk/client-sqs' : 'aws-sdk'
+        const sqsClientName = moduleName !== 'aws-sdk' ? '@aws-sdk/client-sqs' : 'aws-sdk'
 
         before(done => {
           AWS = require(`../../../versions/${sqsClientName}@${version}`).get()
@@ -303,11 +303,45 @@ describe('Plugin', () => {
         })
       })
 
+      describe('EventBridge-Serverless', () => {
+        let eventbridge
+
+        const eventbridgeClientName = moduleName !== 'aws-sdk'
+          ? '@aws-sdk/client-eventbridge'
+          : 'aws-sdk'
+
+        before(function () {
+          const lib = require(`../../../versions/${eventbridgeClientName}@${version}`).get()
+          // 2.3.0 predates the EventBridge rename and only ships CloudWatch Events; the oldest
+          // fixtures ship neither, so there is no client to point at LocalStack.
+          const EventBridge = lib.EventBridge || lib.CloudWatchEvents
+          if (!EventBridge) this.skip()
+
+          eventbridge = new EventBridge({ endpoint: 'http://127.0.0.1:4566', region: 'us-east-1' })
+        })
+
+        it('propagates peer.service from aws span to underlying http span', async () => {
+          await Promise.all([
+            agent.assertSomeTraces(traces => {
+              const peerService = 'events.us-east-1.amazonaws.com'
+              const spans = traces[0]
+              const awsSpan = spans.find(span => span.name === 'aws.request')
+              const httpSpan = spans.find(span => span.name === 'http.request')
+              assert.strictEqual(awsSpan.meta['peer.service'], peerService)
+              assert.strictEqual(httpSpan.meta['peer.service'], peerService)
+            }, { timeoutMs: 15000 }),
+            callViaPromise(eventbridge, 'putEvents', {
+              Entries: [{ Detail: '{"id":1}', DetailType: 'invoice.created', Source: 'checkout' }],
+            }),
+          ])
+        })
+      })
+
       describe('S3-Serverless', () => {
         let s3
         const bucketName = 's3-bucket-name-test'
 
-        const s3ClientName = moduleName === '@aws-sdk/smithy-client' ? '@aws-sdk/client-s3' : 'aws-sdk'
+        const s3ClientName = moduleName !== 'aws-sdk' ? '@aws-sdk/client-s3' : 'aws-sdk'
 
         before(done => {
           AWS = require(`../../../versions/${s3ClientName}@${version}`).get()
@@ -359,6 +393,7 @@ function toPromise (client, fn) {
       return result.promise()
     }
 
-    return promisify(fn)(...args)
+    const fnAsync = promisify(fn)
+    return fnAsync(...args)
   }
 }
