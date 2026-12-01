@@ -12,13 +12,13 @@ const {
   varySandbox,
   stopProc,
 } = require('../../../../integration-tests/helpers')
-const { withVersions } = require('../../../dd-trace/test/setup/mocha')
+const { insertVersionDep, withVersions } = require('../../../dd-trace/test/setup/mocha')
 describe('esm', () => {
   let agent
   let proc
 
-  withVersions('confluentinc-kafka-javascript', '@confluentinc/kafka-javascript', version => {
-    useSandbox([`'@confluentinc/kafka-javascript@${version}'`], false, [
+  withVersions('confluentinc-kafka-javascript', '@confluentinc/kafka-javascript', (version, packageName) => {
+    useSandbox([], false, [
       './packages/datadog-plugin-confluentinc-kafka-javascript/test/integration-test/*',
       './packages/datadog-plugin-confluentinc-kafka-javascript/test/helpers.js'])
 
@@ -28,10 +28,14 @@ describe('esm', () => {
 
     const variants = varySandbox('server.mjs', {
       bindingName: 'kafkaLib',
-      packageName: '@confluentinc/kafka-javascript',
+      packageName,
       defaultExport: true,
       namedExports: ['KafkaJS'],
       namedExportBinding: 'namespace',
+    })
+
+    before(() => {
+      insertVersionDep(sandboxCwd(), packageName, version)
     })
 
     afterEach(async () => {

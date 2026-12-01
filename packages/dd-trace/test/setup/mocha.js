@@ -459,27 +459,17 @@ function getModulePath (moduleName, version) {
 }
 
 /**
- * Sets up a symlink to the tested version of a package in the given directory,
- * and tears it down once tests are done.
+ * Links the installed test version into a sandbox. The sandbox owns cleanup.
  *
- * @param {string} dir - The directory to operate in. Typically __dirname.
+ * @param {string} dir - The sandbox directory.
  * @param {string} pkgName - The name of the package being tested.
  * @param {string} version - The "version" string, as used with `withVersions`
  */
 function insertVersionDep (dir, pkgName, version) {
-  const nmDir = path.join(dir, 'node_modules')
-  const pkgDir = path.join(nmDir, pkgName)
-
-  before(() => {
-    const pkgPath = path.dirname(require(getModulePath(pkgName, version)).pkgJsonPath())
-    fs.mkdirSync(nmDir)
-    fs.symlinkSync(pkgPath, pkgDir)
-  })
-
-  after(() => {
-    fs.unlinkSync(pkgDir)
-    fs.rmdirSync(nmDir)
-  })
+  const pkgDir = path.join(dir, 'node_modules', pkgName)
+  const pkgPath = path.dirname(require(getModulePath(pkgName, version)).pkgJsonPath())
+  fs.mkdirSync(path.dirname(pkgDir), { recursive: true })
+  fs.symlinkSync(pkgPath, pkgDir, 'junction')
 }
 
 const ORIGINAL_PROCESS_EXIT = process.exit
