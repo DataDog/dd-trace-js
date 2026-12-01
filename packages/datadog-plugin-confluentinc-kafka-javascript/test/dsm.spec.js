@@ -129,6 +129,27 @@ describe('Plugin', () => {
             assert.strictEqual(setDataStreamsContextSpy.args[0][0].hash, expectedProducerHash)
           })
 
+          it('Should give the first native produce after ready the pathway hash of later ones', async () => {
+            const producer = new nativeApi.Producer({ 'bootstrap.servers': '127.0.0.1:9092', dr_cb: true })
+            const hashes = []
+            const produce = () => {
+              producer.produce(testTopic, null, Buffer.from('native'), 'native-key')
+              hashes.push(setDataStreamsContextSpy.lastCall.args[0].hash)
+            }
+
+            await /** @type {Promise<void>} */ (new Promise((resolve, reject) => {
+              producer.once('ready', () => {
+                produce()
+                resolve()
+              })
+              producer.connect({}, (error) => { if (error) reject(error) })
+            }))
+            produce()
+            await new Promise((resolve) => producer.disconnect(resolve))
+
+            assert.deepStrictEqual(hashes, [expectedProducerHash, expectedProducerHash])
+          })
+
           it('Should set a checkpoint on consume (eachMessage)', async () => {
             const runArgs = []
             let consumerReceiveMessagePromise

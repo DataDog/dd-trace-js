@@ -55,6 +55,13 @@ const ERR__STATE = -172
 const clusterIds = new WeakMap()
 /** @type {WeakMap<object, Promise<void>>} Running KafkaJS-compatible lookups, shared by concurrent connects. */
 const clusterIdLookups = new WeakMap()
+/** @type {WeakMap<object, number>} Cluster id lookups each client made that count towards the limit. */
+const clusterIdLookupCounts = new WeakMap()
+// A failed lookup is retried on a later produce, consume, send or run, so the pods of one service don't
+// split into pathways with and without the id; bounded because a cluster may have no id to report.
+const MAX_CLUSTER_ID_LOOKUPS = 3
+// Longest wait for the lookup before a node-rdkafka client's `ready` event and `connect()` callback go out anyway.
+const NATIVE_READY_HOLD_MS = 100
 
 addHook({ name: '@confluentinc/kafka-javascript', versions: ['>=1.0.0'] }, (module) => {
   // Hook native module classes first
@@ -74,7 +81,7 @@ function instrumentBaseModule (module) {
     return shimmer.wrap(module, className, function wrapProducer (Original) {
       return function wrappedProducer (...args) {
         const producer = new Original(...args)
-        lookUpNativeClusterIdWhenReady(producer, channels.producerStart)
+        holdNativeReadyForClusterId(producer, channels.producerStart)
 
         // Hook the produce method
         if (typeof producer?.produce === 'function') {
@@ -155,7 +162,7 @@ function instrumentBaseModule (module) {
       return function wrappedConsumer (...args) {
         const consumer = new Original(...args)
         const groupId = this.groupId || (args[0]?.['group.id'])
-        lookUpNativeClusterIdWhenReady(consumer, channels.consumerStart)
+        holdNativeReadyForClusterId(consumer, channels.consumerStart)
 
         // Wrap the consume method
         if (typeof consumer?.consume === 'function') {
@@ -532,9 +539,10 @@ function wrapConnect (connect, client) {
 }
 
 /**
- * Start reading the cluster id of a connected KafkaJS-compatible client, once. `clusterId()`
- * (>=1.11.0) with a zero timeout answers from the librdkafka metadata cache, which connecting has
- * filled, and never contacts a broker. Only a lookup made before connecting is retried.
+ * Start reading the cluster id of a connected KafkaJS-compatible client. `clusterId()` (>=1.11.0)
+ * with a zero timeout answers from the librdkafka metadata cache, which connecting has filled, and
+ * never contacts a broker. A failed lookup is retried on a later call, up to
+ * `MAX_CLUSTER_ID_LOOKUPS`; one made before connecting doesn't count.
  *
  * @param {{ clusterId?: (options: { timeout: number }) => Promise<string> }} client KafkaJS-compatible
  *   producer or consumer.
@@ -545,18 +553,47 @@ function lookUpKafkaJsClusterId (client) {
   const running = clusterIdLookups.get(client)
   if (running) return running
   if (clusterIds.has(client)) return
-  clusterIds.set(client, null)
-  if (typeof client.clusterId !== 'function') return
+  if (typeof client.clusterId !== 'function') {
+    clusterIds.set(client, null)
+    return
+  }
+  const count = startClusterIdLookup(client)
   // An async method: failures arrive as rejections.
   const lookup = client.clusterId({ timeout: 0 }).then((clusterId) => {
-    if (clusterId) clusterIds.set(client, clusterId)
+    settleClusterIdLookup(client, clusterId)
   }, (error) => {
-    if (error?.code === ERR__STATE) clusterIds.delete(client)
+    if (error?.code === ERR__STATE) clusterIdLookupCounts.set(client, count)
+    settleClusterIdLookup(client)
   }).finally(() => {
     clusterIdLookups.delete(client)
   })
   clusterIdLookups.set(client, lookup)
   return lookup
+}
+
+/**
+ * Count a lookup of the client and mark its cluster id as pending. Returns the number of counted
+ * lookups before this one.
+ *
+ * @param {object} client Producer or consumer.
+ */
+function startClusterIdLookup (client) {
+  const count = clusterIdLookupCounts.get(client) ?? 0
+  clusterIdLookupCounts.set(client, count + 1)
+  clusterIds.set(client, null)
+  return count
+}
+
+/**
+ * @param {object} client Producer or consumer.
+ * @param {string} [clusterId] The answer of the lookup; none when it failed.
+ */
+function settleClusterIdLookup (client, clusterId) {
+  if (clusterId) {
+    clusterIds.set(client, clusterId)
+  } else if ((clusterIdLookupCounts.get(client) ?? 0) < MAX_CLUSTER_ID_LOOKUPS) {
+    clusterIds.delete(client)
+  }
 }
 
 /**
@@ -591,43 +628,87 @@ function kafkaJSBrokers (config) {
 }
 
 /**
- * Start the cluster id lookup of a node-rdkafka client as soon as `connect()` fetched metadata, so produce and
- * consume calls following the `ready` event soon enough are the only ones without it.
+ * Hold the `ready` event and the `connect()` callback of a node-rdkafka client until its cluster id
+ * lookup, started on `ready`, settled, so what the app produces or consumes in either already
+ * reports the id, as `connect()` of the KafkaJS-compatible API does. The library emits `ready`
+ * and then calls the callback once connecting fetched metadata, and the lookup only reads the
+ * librdkafka metadata cache that just filled; `NATIVE_READY_HOLD_MS` bounds the wait anyway.
  *
- * @param {{ once?: Function }} client node-rdkafka producer or consumer.
+ * @param {{ emit?: Function, connect?: Function, clusterId?: Function }} client node-rdkafka producer or consumer.
  * @param {import('dc-polyfill').Channel} startCh Channel whose subscribers want the id.
  */
-function lookUpNativeClusterIdWhenReady (client, startCh) {
-  if (typeof client?.once !== 'function') return
-  client.once('ready', () => {
-    if (startCh.hasSubscribers) lookUpNativeClusterId(client)
+function holdNativeReadyForClusterId (client, startCh) {
+  if (typeof client?.emit !== 'function' || typeof client.clusterId !== 'function') return
+
+  /** @type {Array<() => void> | undefined} Held calls, in order, while a lookup started on `ready` runs. */
+  let held
+
+  shimmer.wrap(client, 'emit', function wrapEmit (emit) {
+    return function wrappedEmit (event, ...args) {
+      if (event !== 'ready') return emit.apply(this, arguments)
+      if (held) {
+        held.push(() => emit.call(this, event, ...args))
+      } else {
+        if (!startCh.hasSubscribers || clusterIds.has(client)) return emit.apply(this, arguments)
+        const calls = held = []
+        const release = () => {
+          if (held !== calls) return
+          held = undefined
+          clearTimeout(timer)
+          for (const call of calls) call()
+        }
+        const timer = setTimeout(release, NATIVE_READY_HOLD_MS)
+        timer.unref?.()
+        calls.push(() => emit.call(this, event, ...args))
+        if (!lookUpNativeClusterId(client, release)) release()
+      }
+      return this.listenerCount?.('ready') > 0
+    }
+  })
+
+  if (typeof client.connect !== 'function') return
+  shimmer.wrap(client, 'connect', function wrapNativeConnect (connect) {
+    return function wrappedNativeConnect (metadataOptions, callback) {
+      if (typeof callback !== 'function') return connect.apply(this, arguments)
+      return connect.call(this, metadataOptions, function heldCallback (...args) {
+        if (held) {
+          held.push(() => callback.apply(this, args))
+        } else {
+          return callback.apply(this, args)
+        }
+      })
+    }
   })
 }
 
 /**
- * Start reading the cluster id of a connected node-rdkafka client, once. See
- * `lookUpKafkaJsClusterId`; `connect()` reports the client connected before it fetched metadata,
- * so the lookup waits until connecting finished.
+ * Start reading the cluster id of a connected node-rdkafka client. See `lookUpKafkaJsClusterId`;
+ * `connect()` reports the client connected before it fetched metadata, so the lookup waits until
+ * connecting finished. Returns whether a lookup started.
  *
  * @param {object} client node-rdkafka producer or consumer.
+ * @param {() => void} [onSettled] Called once the lookup settled, possibly synchronously.
  */
-function lookUpNativeClusterId (client) {
+function lookUpNativeClusterId (client, onSettled) {
   if (
     clusterIds.has(client) ||
     typeof client.clusterId !== 'function' ||
     !client.isConnected?.() ||
     client._isConnecting
   ) {
-    return
+    return false
   }
-  clusterIds.set(client, null)
+  startClusterIdLookup(client)
   try {
     client.clusterId(0, (error, clusterId) => {
-      if (!error && clusterId) clusterIds.set(client, clusterId)
+      settleClusterIdLookup(client, error ? undefined : clusterId)
+      onSettled?.()
     })
   } catch {
-    // Keep the id unavailable for this client.
+    settleClusterIdLookup(client)
+    return false
   }
+  return true
 }
 
 function getLatestOffsets () {
