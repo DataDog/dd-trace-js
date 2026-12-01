@@ -1426,4 +1426,152 @@ describe('createParallelIt', () => {
       mocha.dispose()
     }
   })
+
+  it('pauses queued scenarios after a prefetched failure under bail', async () => {
+    const mocha = new Mocha({ reporter: class {}, bail: true, timeout: 0 })
+    const started = []
+    let releaseFirst
+    const firstDone = new Promise(resolve => { releaseFirst = resolve })
+    let markSecondFailed
+    const secondFailed = new Promise(resolve => { markSecondFailed = resolve })
+
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 2 })
+
+    parallelIt('first scenario', async () => {
+      started.push('first')
+      await firstDone
+    })
+    parallelIt('prefetched failing scenario', async () => {
+      started.push('second')
+      markSecondFailed()
+      throw new Error('prefetched failure')
+    })
+    parallelIt('queued third scenario', async () => {
+      started.push('third')
+    })
+
+    try {
+      const runDone = new Promise(resolve => mocha.run(resolve))
+      await secondFailed
+      await new Promise(resolve => setImmediate(resolve))
+      await new Promise(resolve => setImmediate(resolve))
+
+      assert.deepStrictEqual(started, ['first', 'second'])
+
+      releaseFirst()
+      const failures = await runDone
+
+      assert.strictEqual(failures, 1)
+      assert.deepStrictEqual(started, ['first', 'second'])
+    } finally {
+      releaseFirst()
+      mocha.dispose()
+    }
+  })
+
+  it('resumes queued scenarios under bail when a prefetched failure passes on retry', async () => {
+    const mocha = new Mocha({ reporter: class {}, bail: true, retries: 1, timeout: 0 })
+    const started = []
+    let secondAttempts = 0
+    let releaseFirst
+    const firstDone = new Promise(resolve => { releaseFirst = resolve })
+    let markSecondFailed
+    const secondFailed = new Promise(resolve => { markSecondFailed = resolve })
+
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 2 })
+
+    parallelIt('first scenario', async () => {
+      started.push('first')
+      await firstDone
+    })
+    parallelIt('flaky prefetched scenario', async () => {
+      secondAttempts++
+      started.push(`second:${secondAttempts}`)
+      if (secondAttempts === 1) {
+        markSecondFailed()
+        throw new Error('transient prefetched failure')
+      }
+    })
+    parallelIt('queued third scenario', async () => {
+      started.push('third')
+    })
+
+    try {
+      const runDone = new Promise(resolve => mocha.run(resolve))
+      await secondFailed
+      await new Promise(resolve => setImmediate(resolve))
+      await new Promise(resolve => setImmediate(resolve))
+
+      assert.deepStrictEqual(started, ['first', 'second:1'])
+
+      releaseFirst()
+      const failures = await runDone
+
+      assert.strictEqual(failures, 0)
+      assert.deepStrictEqual(started, ['first', 'second:1', 'second:2', 'third'])
+    } finally {
+      releaseFirst()
+      mocha.dispose()
+    }
+  })
+
+  it('resumes queued scenarios under bail when Mocha skips a failed prefetched scenario', async () => {
+    const mocha = new Mocha({ reporter: class {}, bail: true, timeout: 0 })
+    const started = []
+    let releaseFirst
+    const firstDone = new Promise(resolve => { releaseFirst = resolve })
+    let markSecondFailed
+    const secondFailed = new Promise(resolve => { markSecondFailed = resolve })
+
+    mocha.suite.beforeEach('skip second', function () {
+      if (this.currentTest?.title === 'skipped prefetched failure') {
+        this.skip()
+      }
+    })
+
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 2 })
+
+    parallelIt('first scenario', async () => {
+      started.push('first')
+      await firstDone
+    })
+    parallelIt('skipped prefetched failure', async () => {
+      started.push('second')
+      markSecondFailed()
+      throw new Error('skipped before observation')
+    })
+    parallelIt('queued third scenario', async () => {
+      started.push('third')
+    })
+
+    try {
+      const runDone = new Promise(resolve => mocha.run(resolve))
+      await secondFailed
+      await new Promise(resolve => setImmediate(resolve))
+      await new Promise(resolve => setImmediate(resolve))
+
+      assert.deepStrictEqual(started, ['first', 'second'])
+
+      releaseFirst()
+      const failures = await runDone
+
+      assert.strictEqual(failures, 0)
+      assert.deepStrictEqual(started, ['first', 'second', 'third'])
+    } finally {
+      releaseFirst()
+      mocha.dispose()
+    }
+  })
 })
