@@ -212,6 +212,7 @@ class AwsLambdaPlugin extends TracingPlugin {
         context.lambdaSpan.setTag('http.status_code', status)
         context.inferredSpan?.span.setTag('http.status_code', status)
       }
+      // TODO: Port AppSec here: API Security needs the tagged status, and 5xx responses must reach the WAF.
       // Preserve the source's inferred-span guard and its early return before Durable tagging.
       if (context.inferredSpan && status?.length === 3 && status.startsWith('5')) {
         this.addError(context.error, context.lambdaSpan)
