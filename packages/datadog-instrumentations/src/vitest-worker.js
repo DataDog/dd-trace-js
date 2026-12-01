@@ -104,8 +104,9 @@ let vitestGetFn = null
 let vitestSetFn = null
 let vitestGetHooks = null
 let preciseCoverageSession
-let activeEfdSuiteAdmissionTransport
+let didInitializeEfdSuiteAdmissionTransport = false
 let nextEfdSuiteAdmissionRequestId = 0
+let sendEfdSuiteAdmissionMessage
 let isPreciseCoverageUnavailable = false
 let vitestCoverageSnapshot
 const wrappedCoverageWorkerStates = new WeakSet()
@@ -417,21 +418,6 @@ function hasRunnableNewTest (file, providedContext) {
 }
 
 /**
- * Removes IPC listeners once no EFD suite admission requests are pending.
- */
-function detachEfdSuiteAdmissionListeners () {
-  if (pendingEfdSuiteAdmissionRequests.size !== 0 || !activeEfdSuiteAdmissionTransport) return
-
-  if (activeEfdSuiteAdmissionTransport === 'process') {
-    process.off('message', handleEfdSuiteAdmissionResponse)
-    process.off('disconnect', finishPendingEfdSuiteAdmissionRequests)
-  } else if (activeEfdSuiteAdmissionTransport === 'parentPort' && parentPort) {
-    parentPort.off('message', handleEfdSuiteAdmissionResponse)
-  }
-  activeEfdSuiteAdmissionTransport = undefined
-}
-
-/**
  * Resolves and removes one pending EFD suite admission request.
  *
  * @param {number} requestId
@@ -443,17 +429,7 @@ function finishEfdSuiteAdmissionRequest (requestId, allowed) {
 
   realClearTimeout(request.timeout)
   pendingEfdSuiteAdmissionRequests.delete(requestId)
-  detachEfdSuiteAdmissionListeners()
   request.resolve(allowed)
-}
-
-/**
- * Resolves all pending EFD suite admission requests as denied when the parent IPC disconnects.
- */
-function finishPendingEfdSuiteAdmissionRequests () {
-  for (const requestId of pendingEfdSuiteAdmissionRequests.keys()) {
-    finishEfdSuiteAdmissionRequest(requestId, false)
-  }
 }
 
 /**
@@ -479,6 +455,29 @@ function handleEfdSuiteAdmissionResponse (message) {
 }
 
 /**
+ * Returns the child-process or worker-thread sender used by the current Vitest worker.
+ *
+ * @returns {((message: unknown, onError: () => void) => void)|undefined}
+ */
+function getEfdSuiteAdmissionSender () {
+  if (didInitializeEfdSuiteAdmissionTransport) return sendEfdSuiteAdmissionMessage
+  didInitializeEfdSuiteAdmissionTransport = true
+
+  if (typeof process.send === 'function') {
+    process.on('message', handleEfdSuiteAdmissionResponse)
+    sendEfdSuiteAdmissionMessage = (message, onError) => {
+      process.send(message, (error) => {
+        if (error) onError()
+      })
+    }
+  } else if (!isMainThread && parentPort) {
+    parentPort.on('message', handleEfdSuiteAdmissionResponse)
+    sendEfdSuiteAdmissionMessage = message => parentPort.postMessage(message)
+  }
+  return sendEfdSuiteAdmissionMessage
+}
+
+/**
  * Requests permission from the Vitest main process to schedule EFD retries for one suite.
  *
  * @param {string} testSuite
@@ -486,10 +485,8 @@ function handleEfdSuiteAdmissionResponse (message) {
  * @returns {Promise<boolean>}
  */
 function requestEfdSuiteAdmission (testSuite, hasNewTest) {
-  const useProcessIpc = typeof process.send === 'function'
-  if (useProcessIpc && process.connected === false) return Promise.resolve(false)
-  const useParentPort = !useProcessIpc && !isMainThread && Boolean(parentPort)
-  if (!useProcessIpc && !useParentPort) return Promise.resolve(false)
+  const sendMessage = getEfdSuiteAdmissionSender()
+  if (!sendMessage) return Promise.resolve(false)
 
   const requestId = ++nextEfdSuiteAdmissionRequestId
   return new Promise(resolve => {
@@ -498,27 +495,13 @@ function requestEfdSuiteAdmission (testSuite, hasNewTest) {
       EFD_SUITE_ADMISSION_TIMEOUT_MS
     )
     timeout.unref?.()
-    if (pendingEfdSuiteAdmissionRequests.size === 0) {
-      if (useProcessIpc) {
-        activeEfdSuiteAdmissionTransport = 'process'
-        process.on('message', handleEfdSuiteAdmissionResponse)
-        process.once('disconnect', finishPendingEfdSuiteAdmissionRequests)
-      } else {
-        activeEfdSuiteAdmissionTransport = 'parentPort'
-        parentPort.on('message', handleEfdSuiteAdmissionResponse)
-      }
-    }
     pendingEfdSuiteAdmissionRequests.set(requestId, { resolve, timeout })
 
-    const payload = [VITEST_WORKER_EFD_SUITE_ADMISSION_REQUEST_CODE, { hasNewTest, requestId, testSuite }]
     try {
-      if (useProcessIpc) {
-        process.send(payload, (error) => {
-          if (error) finishEfdSuiteAdmissionRequest(requestId, false)
-        })
-      } else {
-        parentPort.postMessage(payload)
-      }
+      sendMessage(
+        [VITEST_WORKER_EFD_SUITE_ADMISSION_REQUEST_CODE, { hasNewTest, requestId, testSuite }],
+        () => finishEfdSuiteAdmissionRequest(requestId, false)
+      )
     } catch {
       finishEfdSuiteAdmissionRequest(requestId, false)
     }

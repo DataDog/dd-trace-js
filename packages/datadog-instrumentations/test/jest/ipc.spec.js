@@ -108,7 +108,7 @@ describe('Jest IPC guards', () => {
     await env.handleTestEvent({ name: 'run_finish' }, state)
   }
 
-  it('sends suppressed quarantine info when IPC is connected', async () => {
+  it('sends quarantine info, handles async send errors, and skips when disconnected', async () => {
     const sent = []
     process.send = (payload, callback) => {
       sent.push(payload)
@@ -116,42 +116,20 @@ describe('Jest IPC guards', () => {
     }
     setProcessConnected(true)
 
-    const hooks = loadJestHooks()
-    await runQuarantinedFailure(hooks)
-
+    await runQuarantinedFailure(loadJestHooks())
     assert.strictEqual(sent.length, 1)
     assert.strictEqual(sent[0][0], JEST_WORKER_QUARANTINE_PAYLOAD_CODE)
     assert.deepStrictEqual(JSON.parse(sent[0][1]), ['suite.test.js › quarantined test'])
-  })
-
-  it('skips process.send without throwing when process.connected is false', async () => {
-    const sent = []
-    process.send = (payload) => { sent.push(payload) }
-    setProcessConnected(false)
-
-    const hooks = loadJestHooks()
-    await assert.doesNotReject(() => runQuarantinedFailure(hooks))
-    assert.strictEqual(sent.length, 0)
-  })
-
-  it('handles synchronous throws and async errors from process.send without throwing', async () => {
-    setProcessConnected(true)
-
-    let syncAttempts = 0
-    process.send = () => {
-      syncAttempts++
-      const error = new Error('Channel closed')
-      error.code = 'ERR_IPC_CHANNEL_CLOSED'
-      throw error
-    }
-    await assert.doesNotReject(() => runQuarantinedFailure(loadJestHooks()))
-    assert.strictEqual(syncAttempts, 1)
 
     let asyncAttempts = 0
     process.send = (_payload, callback) => {
       asyncAttempts++
       callback(new Error('EPIPE'))
     }
+    await assert.doesNotReject(() => runQuarantinedFailure(loadJestHooks()))
+    assert.strictEqual(asyncAttempts, 1)
+
+    setProcessConnected(false)
     await assert.doesNotReject(() => runQuarantinedFailure(loadJestHooks()))
     assert.strictEqual(asyncAttempts, 1)
   })

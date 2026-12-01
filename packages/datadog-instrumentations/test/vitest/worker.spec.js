@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { EventEmitter } = require('node:events')
 const { serialize } = require('node:v8')
 
 const proxyquire = require('proxyquire').noPreserveCache()
@@ -13,16 +14,14 @@ const {
 
 describe('vitest worker EFD suite admission IPC', () => {
   let originalSend
-  let originalConnectedDescriptor
-  let originalVitestWorker
   let originalGlobalSetTimeout
+  let initialMessageListeners
   let clock
 
   beforeEach(() => {
     originalSend = process.send
-    originalConnectedDescriptor = Object.getOwnPropertyDescriptor(process, 'connected')
-    originalVitestWorker = globalThis.__vitest_worker__
     originalGlobalSetTimeout = globalThis.setTimeout
+    initialMessageListeners = new Set(process.listeners('message'))
   })
 
   afterEach(() => {
@@ -34,27 +33,14 @@ describe('vitest worker EFD suite admission IPC', () => {
     } else {
       process.send = originalSend
     }
-    if (originalConnectedDescriptor) {
-      Object.defineProperty(process, 'connected', originalConnectedDescriptor)
-    } else {
-      delete process.connected
-    }
-    if (originalVitestWorker === undefined) {
-      delete globalThis.__vitest_worker__
-    } else {
-      globalThis.__vitest_worker__ = originalVitestWorker
+    for (const listener of process.listeners('message')) {
+      if (!initialMessageListeners.has(listener)) {
+        process.off('message', listener)
+      }
     }
   })
 
-  function setProcessConnected (value) {
-    Object.defineProperty(process, 'connected', {
-      configurable: true,
-      writable: true,
-      value,
-    })
-  }
-
-  function createRunner () {
+  function createRunner (extraMocks = {}) {
     const hooks = []
     const realInstrument = require('../../src/helpers/instrument')
     const realVitestUtil = require('../../src/vitest-util')
@@ -79,6 +65,7 @@ describe('vitest worker EFD suite admission IPC', () => {
           },
         }),
       },
+      ...extraMocks,
     })
 
     class VitestTestRunner {
@@ -109,91 +96,12 @@ describe('vitest worker EFD suite admission IPC', () => {
     return task
   }
 
-  it('denies admission immediately without sending when process.connected is false', async () => {
-    const sent = []
-    process.send = (message) => { sent.push(message) }
-    setProcessConnected(false)
-
-    const messageListenersBefore = process.listenerCount('message')
-    const disconnectListenersBefore = process.listenerCount('disconnect')
-
-    const runner = createRunner()
-    const task = createTask()
-    await runner.onBeforeRunTask(task)
-
-    assert.strictEqual(task.repeats, undefined)
-    assert.strictEqual(sent.length, 0)
-    assert.strictEqual(process.listenerCount('message'), messageListenersBefore)
-    assert.strictEqual(process.listenerCount('disconnect'), disconnectListenersBefore)
-  })
-
-  it('settles pending admission immediately on disconnect and removes IPC listeners', async () => {
-    const sent = []
-    process.send = (message) => { sent.push(message) }
-    setProcessConnected(true)
-
-    const messageListenersBefore = process.listenerCount('message')
-    const disconnectListenersBefore = process.listenerCount('disconnect')
-
-    const runner = createRunner()
-    const task = createTask()
-    const pending = runner.onBeforeRunTask(task)
-
-    assert.strictEqual(sent.length, 1)
-    assert.strictEqual(sent[0][0], VITEST_WORKER_EFD_SUITE_ADMISSION_REQUEST_CODE)
-    assert.strictEqual(process.listenerCount('message'), messageListenersBefore + 1)
-    assert.strictEqual(process.listenerCount('disconnect'), disconnectListenersBefore + 1)
-
-    process.emit('disconnect')
-    await pending
-
-    assert.strictEqual(task.repeats, undefined)
-    assert.strictEqual(process.listenerCount('message'), messageListenersBefore)
-    assert.strictEqual(process.listenerCount('disconnect'), disconnectListenersBefore)
-  })
-
-  it('settles immediately and cleans up when process.send throws or fails asynchronously', async () => {
-    setProcessConnected(true)
-    const messageListenersBefore = process.listenerCount('message')
-    const disconnectListenersBefore = process.listenerCount('disconnect')
-
-    process.send = () => {
-      const error = new Error('Channel closed')
-      error.code = 'ERR_IPC_CHANNEL_CLOSED'
-      throw error
-    }
-
-    const runner = createRunner()
-    const syncFailTask = createTask('sync fail')
-    await runner.onBeforeRunTask(syncFailTask)
-
-    assert.strictEqual(syncFailTask.repeats, undefined)
-    assert.strictEqual(process.listenerCount('message'), messageListenersBefore)
-    assert.strictEqual(process.listenerCount('disconnect'), disconnectListenersBefore)
-
-    process.send = (_message, callback) => {
-      callback(new Error('EPIPE'))
-    }
-
-    const asyncFailTask = createTask('async fail')
-    await runner.onBeforeRunTask(asyncFailTask)
-
-    assert.strictEqual(asyncFailTask.repeats, undefined)
-    assert.strictEqual(process.listenerCount('message'), messageListenersBefore)
-    assert.strictEqual(process.listenerCount('disconnect'), disconnectListenersBefore)
-  })
-
   it('uses the captured timeout even when globalThis.setTimeout is replaced after load', async () => {
     clock = sinon.useFakeTimers()
     const sent = []
     process.send = (message) => { sent.push(message) }
-    setProcessConnected(true)
-
-    const messageListenersBefore = process.listenerCount('message')
-    const disconnectListenersBefore = process.listenerCount('disconnect')
 
     const runner = createRunner()
-    // Simulate a test or setup file installing fake timers after dd-trace loaded vitest-worker.
     globalThis.setTimeout = () => {
       throw new Error('Must not use globalThis.setTimeout')
     }
@@ -202,20 +110,25 @@ describe('vitest worker EFD suite admission IPC', () => {
     const pending = runner.onBeforeRunTask(task)
 
     assert.strictEqual(sent.length, 1)
+    assert.strictEqual(sent[0][0], VITEST_WORKER_EFD_SUITE_ADMISSION_REQUEST_CODE)
     clock.tick(5000)
     await pending
 
     assert.strictEqual(task.repeats, undefined)
-    assert.strictEqual(process.listenerCount('message'), messageListenersBefore)
-    assert.strictEqual(process.listenerCount('disconnect'), disconnectListenersBefore)
   })
 
-  it('grants EFD retries on valid response and cleans up listeners', async () => {
-    setProcessConnected(true)
-    const messageListenersBefore = process.listenerCount('message')
-    const disconnectListenersBefore = process.listenerCount('disconnect')
+  it('settles immediately on async process.send error and grants retries on valid response', async () => {
+    process.send = (_message, callback) => {
+      callback(new Error('EPIPE'))
+    }
 
-    process.send = (message) => {
+    const runner = createRunner()
+    const failedTask = createTask('async fail')
+    await runner.onBeforeRunTask(failedTask)
+    assert.strictEqual(failedTask.repeats, undefined)
+
+    process.send = (message, callback) => {
+      callback?.()
       const [, { requestId }] = message
       process.emit('message', serialize([
         VITEST_WORKER_EFD_SUITE_ADMISSION_RESPONSE_CODE,
@@ -223,12 +136,32 @@ describe('vitest worker EFD suite admission IPC', () => {
       ]))
     }
 
-    const runner = createRunner()
-    const task = createTask()
+    const grantedTask = createTask('granted')
+    await runner.onBeforeRunTask(grantedTask)
+    assert.strictEqual(grantedTask.repeats, 2)
+  })
+
+  it('posts only the message payload over worker_threads parentPort', async () => {
+    delete process.send
+    const parentPort = new EventEmitter()
+    const postCalls = []
+    parentPort.postMessage = (...args) => {
+      postCalls.push(args)
+      const [, { requestId }] = args[0]
+      parentPort.emit('message', [
+        VITEST_WORKER_EFD_SUITE_ADMISSION_RESPONSE_CODE,
+        { allowed: true, requestId },
+      ])
+    }
+
+    const runner = createRunner({
+      'node:worker_threads': { isMainThread: false, parentPort },
+    })
+    const task = createTask('thread test')
     await runner.onBeforeRunTask(task)
 
+    assert.strictEqual(postCalls.length, 1)
+    assert.strictEqual(postCalls[0].length, 1)
     assert.strictEqual(task.repeats, 2)
-    assert.strictEqual(process.listenerCount('message'), messageListenersBefore)
-    assert.strictEqual(process.listenerCount('disconnect'), disconnectListenersBefore)
   })
 })

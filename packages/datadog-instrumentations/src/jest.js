@@ -301,19 +301,14 @@ function getJestRepositoryRoot (readConfigsResult) {
 function sendQuarantineInfoToMainProcess (testNames) {
   const payload = [JEST_WORKER_QUARANTINE_PAYLOAD_CODE, JSON.stringify(testNames)]
 
-  if (typeof process.send === 'function') {
+  if (process.send) {
     if (process.connected === false) return false
-    try {
-      process.send(payload, (error) => {
-        if (error) {
-          log.debug('Failed to send Jest quarantine info to main process: %s', error.message)
-        }
-      })
-      return true
-    } catch (error) {
-      log.debug('Failed to send Jest quarantine info to main process: %s', error?.message)
-      return false
-    }
+    process.send(payload, (error) => {
+      if (error) {
+        log.debug('Failed to send Jest quarantine info to main process: %s', error.message)
+      }
+    })
+    return true
   }
 
   try {
