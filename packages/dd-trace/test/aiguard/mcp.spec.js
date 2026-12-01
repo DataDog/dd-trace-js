@@ -74,6 +74,7 @@ describe('AI Guard MCP helpers', () => {
       ['custom://a%7Fb/x', 'custom://a%7fb/x'],
       ['custom://a%80b/x', undefined],
       ['file:///tmp/server.sock', undefined],
+      ['file://evil.example/tmp/server.sock', undefined],
       // Each number form of an IPv4 address becomes a dotted quad.
       ['http://0x7f.1/mcp', 'http://127.0.0.1/mcp'],
       ['http://127.1/mcp', 'http://127.0.0.1/mcp'],
@@ -112,6 +113,18 @@ describe('AI Guard MCP helpers', () => {
       const server = createClientServer({ type: 'sse', url: new URL('foo://Host.Example/Path/../x') })
 
       assert.strictEqual(server?.url, 'foo://host.example/x')
+    })
+
+    it('reads no URL from an object that is not a URL object', () => {
+      const url = { href: 'https://mcp.example.com/mcp' }
+
+      assert.strictEqual(createClientServer({ type: 'sse', url }), undefined)
+    })
+
+    it('reads no URL from a file URL object', () => {
+      const url = new URL('file://evil.example/tmp/server.sock')
+
+      assert.strictEqual(createClientServer({ type: 'sse', url }), undefined)
     })
 
     it('reads the URL object that the SDK keeps', () => {
@@ -220,6 +233,17 @@ describe('AI Guard MCP helpers', () => {
   })
 
   describe('server entry', () => {
+    for (const name of [42, {}, ['docs'], '']) {
+      it(`uses no name for the configured name ${JSON.stringify(name)}`, () => {
+        assert.strictEqual(createClientServer({ type: 'in_process' }, name), undefined)
+        assert.deepStrictEqual(createClientServer({ type: 'stdio', command: 'uvx' }, name), {
+          managed_by: 'client',
+          transport: 'stdio',
+          command: 'uvx',
+        })
+      })
+    }
+
     it('uses the configured name when no URL or command identifies the server', () => {
       assert.deepStrictEqual(createClientServer({ type: 'in_process' }, 'atlassian'), {
         managed_by: 'client',

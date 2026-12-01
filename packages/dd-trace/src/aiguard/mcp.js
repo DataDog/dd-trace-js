@@ -27,9 +27,9 @@ const ENCODED_NON_ASCII = /%[89a-f][0-9a-f]/i
 // parser does not stop the authority at a backslash. The WHATWG parser does.
 const RAW_AUTHORITY = /^[a-z][a-z0-9+.-]*:([/\\]*)([^/?#]*)/i
 // The ASCII tab and newline characters, which the WHATWG parser removes from a URL.
-const TAB_AND_NEWLINES = ['\t', '\n', '\r']
+const TAB_OR_NEWLINE = /[\t\n\r]/g
 // The characters that start the query and the fragment, and so end the path of a URL.
-const PATH_ENDS = ['?', '#']
+const PATH_END = /[?#]/
 const TRANSPORTS = new Set(['streamable_http', 'sse', 'stdio', 'in_process'])
 
 // Package runners run the package of their first argument that is not a flag.
@@ -52,39 +52,39 @@ const PYTHON_MODULE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/
  * host in lowercase, and the path as written in a string or as the parser writes it in a URL object.
  *
  * The MCP SDK can keep the URL as a string or as a URL object. A URL object was already parsed, so
- * its original authority is gone and the rule for a backslash in the authority applies only to a
- * string.
+ * it is read as it is: its original authority is gone and the rule for a backslash in the authority
+ * applies only to a string.
  *
- * There is no URL when the URL is not valid, is relative, has no host, has a backslash in the
- * authority, or has an internationalized domain name.
+ * There is no URL when the URL is not a string or a URL object, is not valid, is relative, has no
+ * host, has a backslash in the authority, has an internationalized domain name, or is a file URL.
  *
  * @param {unknown} url
  */
 function canonicalizeServerUrl (url) {
-  let href
+  let parsed
   // The path as written, for a string with a scheme that is not special.
   let writtenPath
-  if (typeof url === 'string') {
+  if (url instanceof URL) {
+    parsed = url
+  } else if (typeof url === 'string') {
     // The same preprocessing as the WHATWG parser, so that the checks read the same characters.
-    href = preprocessUrl(url)
+    const href = preprocessUrl(url)
     const authority = RAW_AUTHORITY.exec(href)
     // A client that follows RFC 3986 can read another host from this authority than WHATWG does.
     if (authority && (authority[1].includes('\\') || authority[2].includes('\\'))) return
     if (authority) writtenPath = getWrittenPath(href, authority[0].length)
+    try {
+      parsed = new URL(href)
+    } catch {
+      return
+    }
   } else {
-    href = toUrlString(url)
-  }
-  if (href === undefined || href === '') return
-
-  let parsed
-  try {
-    parsed = new URL(href)
-  } catch {
     return
   }
 
   const { protocol, hostname, port, pathname } = parsed
-  if (!hostname) return
+  // A file URL names a local or shared file, not an MCP server.
+  if (!hostname || protocol === 'file:') return
 
   // The parser lowercases the scheme, and the host of special schemes only.
   const host = hostname.toLowerCase()
@@ -109,15 +109,13 @@ function canonicalizeServerUrl (url) {
  * @param {string} url
  */
 function preprocessUrl (url) {
+  // Loops and not a trailing regex: a regex for the trailing characters takes quadratic time on a long
+  // run of spaces that is not at the end.
   let start = 0
   let end = url.length
   while (start < end && url.charCodeAt(start) <= 0x20) start++
   while (end > start && url.charCodeAt(end - 1) <= 0x20) end--
-  let text = start === 0 && end === url.length ? url : url.slice(start, end)
-  for (const character of TAB_AND_NEWLINES) {
-    if (text.includes(character)) text = text.replaceAll(character, '')
-  }
-  return text
+  return url.slice(start, end).replaceAll(TAB_OR_NEWLINE, '')
 }
 
 /**
@@ -127,12 +125,7 @@ function preprocessUrl (url) {
  * @param {number} start
  */
 function getWrittenPath (href, start) {
-  let end = href.length
-  for (const separator of PATH_ENDS) {
-    const index = href.indexOf(separator, start)
-    if (index !== -1 && index < end) end = index
-  }
-  return href.slice(start, end)
+  return href.slice(start).split(PATH_END, 1)[0]
 }
 
 /**
@@ -179,28 +172,18 @@ function pickSafeStdioArgs (program, args) {
 }
 
 /**
- * Returns the URL of a remote transport as a string. The SDK keeps it as a URL object.
- *
- * @param {unknown} url
- */
-function toUrlString (url) {
-  if (typeof url === 'string') return url
-  const href = /** @type {{ href?: unknown }|undefined} */ (url)?.href
-  return typeof href === 'string' ? href : undefined
-}
-
-/**
  * Builds the data of a client-managed server from raw transport values. It keeps only the safe URL,
  * the program name and the safe stdio arguments. The data has no ID and no tools: each request
  * gives its servers their IDs and adds the tools that it calls.
  *
  * @param {TransportInfo|undefined} info
- * @param {string} [name] The configured server name.
+ * @param {unknown} [configuredName] The configured server name. Only a non-empty string is a name.
  * @returns {ClientServer|undefined} undefined when no URL, command or name identifies the server.
  *   Then no policy can identify the server, and its tool calls get the evaluation of ordinary tool
  *   calls.
  */
-function createClientServer (info, name) {
+function createClientServer (info, configuredName) {
+  const name = typeof configuredName === 'string' && configuredName !== '' ? configuredName : undefined
   const type = info?.type
   let url
   let command

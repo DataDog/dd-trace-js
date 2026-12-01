@@ -388,10 +388,16 @@ class EvaluationReporter {
 
     /** @type {EvaluationMetaStruct} */
     const metaStruct = {}
-    // The JSON form of the list that the request sends, so a failed evaluation reports it too. Like the
-    // request, it keeps a tool named __proto__.
-    // eslint-disable-next-line unicorn/prefer-structured-clone
-    if (options.mcpServers?.length) metaStruct.mcp_servers = JSON.parse(JSON.stringify(options.mcpServers))
+    // A copy of the list that the request sends, so a failed evaluation reports it too. Like the request,
+    // it keeps a tool named __proto__. A list that cannot be copied stays out of the span, and the
+    // evaluation continues.
+    if (options.mcpServers?.length) {
+      try {
+        metaStruct.mcp_servers = structuredClone(options.mcpServers)
+      } catch (error) {
+        log.warn('AI Guard could not copy the MCP servers for the span', error)
+      }
+    }
     span.meta_struct = {
       [TAGS.META_STRUCT_KEY]: metaStruct,
     }

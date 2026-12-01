@@ -1701,6 +1701,29 @@ describe('AIGuard SDK', () => {
       }, { rejectFirst: true })
     })
 
+    it('reports the evaluation without mcp_servers when the list cannot be copied', async () => {
+      mockRequest(allow)
+      // A function cannot be copied for the span, and JSON leaves it out of the request.
+      const servers = [{ ...mcpServers[0], describe () {} }]
+
+      await aiguard.evaluate(mcpToolCall, { mcpServers: servers })
+
+      assert.deepStrictEqual(JSON.parse(request.firstCall.args[0]).data.attributes.mcp_servers, mcpServers)
+      await assertAIGuardSpan({ 'ai_guard.action': 'ALLOW' }, { messages: mcpToolCall })
+    })
+
+    it('reports a failed evaluation when the list cannot be sent', async () => {
+      // A throwing toJSON makes the request fail before it is sent.
+      const servers = [{ ...mcpServers[0], toJSON () { throw new Error('not serializable') } }]
+
+      await rejects(() => aiguard.evaluate(mcpToolCall, { mcpServers: servers }), { name: 'AIGuardClientError' })
+
+      await assertAIGuardSpan(
+        { 'ai_guard.target': 'tool', 'error.type': 'AIGuardClientError' },
+        { messages: mcpToolCall }
+      )
+    })
+
     it('reports mcp_servers for a failed evaluation', async () => {
       mockRequest({ status: 503, body: { errors: [{ title: 'Unavailable' }] } })
 
