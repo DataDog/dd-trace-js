@@ -896,4 +896,257 @@ describe('createParallelIt', () => {
       mocha.dispose()
     }
   })
+
+  it('leaves stateful global and sticky grep matching to Mocha', async () => {
+    const titles = ['contains', 'contains again', 'other', 'contains last']
+    for (const { pattern, invert } of [
+      { pattern: /contains/g, invert: false },
+      { pattern: /contains/g, invert: true },
+      { pattern: /contains/y, invert: false },
+    ]) {
+      const baselineMocha = new Mocha({
+        reporter: class {},
+        grep: new RegExp(pattern.source, pattern.flags),
+        invert,
+      })
+      const baselinePassed = []
+      for (const title of titles) {
+        baselineMocha.suite.addTest(new Mocha.Test(title, async () => {}))
+      }
+
+      const parallelMocha = new Mocha({
+        reporter: class {},
+        grep: new RegExp(pattern.source, pattern.flags),
+        invert,
+      })
+      const started = []
+      const parallelPassed = []
+      const parallelIt = createParallelIt((name, fn) => {
+        const test = new Mocha.Test(name, fn)
+        parallelMocha.suite.addTest(test)
+        return test
+      }, { concurrency: 3 })
+      for (const title of titles) {
+        parallelIt(title, async () => { started.push(title) })
+      }
+
+      try {
+        const baselineFailures = await new Promise(resolve => {
+          baselineMocha.run(resolve).on('pass', test => baselinePassed.push(test.title))
+        })
+        const parallelFailures = await new Promise(resolve => {
+          parallelMocha.run(resolve).on('pass', test => parallelPassed.push(test.title))
+        })
+
+        assert.strictEqual(baselineFailures, 0)
+        assert.strictEqual(parallelFailures, 0)
+        assert.deepStrictEqual(parallelPassed, baselinePassed)
+        assert.deepStrictEqual(started, baselinePassed)
+      } finally {
+        baselineMocha.dispose()
+        parallelMocha.dispose()
+      }
+    }
+  })
+
+  it('drains active and queued scenarios before earlier after hooks when Runner.abort() runs', async () => {
+    for (const abortPoint of ['during-test', 'on-pass', 'after-each']) {
+      const mocha = new Mocha({ reporter: class {} })
+      const childSuite = Mocha.Suite.create(mocha.suite, `abort-${abortPoint}`)
+      const events = []
+      let siblingReady
+      let siblingCleaned = false
+      let thirdCleaned = false
+      const siblingStarted = new Promise(resolve => { siblingReady = resolve })
+      let runner
+
+      // Register afterAll before parallelIt to match useSandbox() hook order.
+      childSuite.afterAll(() => {
+        events.push(`sandbox-after:siblingCleaned=${siblingCleaned}:thirdCleaned=${thirdCleaned}`)
+      })
+
+      const parallelIt = createParallelIt((name, fn) => {
+        const test = new Mocha.Test(name, fn)
+        childSuite.addTest(test)
+        return test
+      }, { concurrency: 2 })
+
+      if (abortPoint === 'after-each') {
+        // Parent afterEach runs after child suite's parallel afterEach, so this
+        // verifies the prepended drain afterAll hook still precedes sandbox teardown.
+        mocha.suite.afterEach(() => {
+          runner.abort()
+        })
+      }
+
+      parallelIt('passes first', async () => {
+        events.push('start:passes first')
+        await siblingStarted
+        if (abortPoint === 'during-test') {
+          runner.abort()
+        }
+      })
+      parallelIt('prefetched sibling', (_signal, registerCleanup) => {
+        events.push('start:prefetched sibling')
+        registerCleanup(async () => {
+          await new Promise(resolve => setImmediate(resolve))
+          siblingCleaned = true
+          events.push('cleanup:prefetched sibling')
+        })
+        siblingReady()
+        return new Promise(() => {})
+      })
+      parallelIt('third scenario', (_signal, registerCleanup) => {
+        events.push('start:third scenario')
+        registerCleanup(async () => {
+          await new Promise(resolve => setImmediate(resolve))
+          thirdCleaned = true
+          events.push('cleanup:third scenario')
+        })
+        return new Promise(() => {})
+      })
+      parallelIt('queued scenario', async () => {
+        events.push('start:queued scenario')
+      })
+
+      try {
+        const failures = await new Promise(resolve => {
+          runner = mocha.run(resolve)
+          if (abortPoint === 'on-pass') {
+            runner.on('pass', () => runner.abort())
+          }
+        })
+
+        assert.strictEqual(failures, 0)
+        assert.strictEqual(siblingCleaned, true)
+        assert.strictEqual(events.includes('start:queued scenario'), false)
+        const expectedThirdCleaned = abortPoint !== 'during-test'
+        if (abortPoint === 'during-test') {
+          assert.strictEqual(events.includes('start:third scenario'), false)
+        } else {
+          assert.strictEqual(thirdCleaned, true)
+        }
+        const sandboxEvent = `sandbox-after:siblingCleaned=true:thirdCleaned=${expectedThirdCleaned}`
+        assert.ok(
+          events.indexOf('cleanup:prefetched sibling') < events.indexOf(sandboxEvent),
+          `expected sibling cleanup before sandbox teardown, got: ${events.join(', ')}`
+        )
+        if (expectedThirdCleaned) {
+          assert.ok(
+            events.indexOf('cleanup:third scenario') < events.indexOf(sandboxEvent),
+            `expected third scenario cleanup before sandbox teardown, got: ${events.join(', ')}`
+          )
+        }
+      } finally {
+        mocha.dispose()
+      }
+    }
+  })
+
+  it('surfaces cleanup failures in an afterAll hook even when a retry passes', async () => {
+    const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const timeoutMs = 5_000
+    const mocha = new Mocha({ reporter: class {}, timeout: timeoutMs })
+    let attempts = 0
+    let sandboxAfterRan = false
+    let markFirstStarted
+    const firstStarted = new Promise(resolve => { markFirstStarted = resolve })
+    const passedTitles = []
+    const retryErrors = []
+    const failedEvents = []
+
+    mocha.suite.afterAll(() => {
+      sandboxAfterRan = true
+    })
+
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 1 })
+
+    parallelIt('times out with failing cleanup', (_signal, registerCleanup) => {
+      attempts++
+      if (attempts === 1) {
+        registerCleanup(() => Promise.reject(new Error('descendant kept stdout open')))
+        markFirstStarted()
+        return new Promise(() => {})
+      }
+      return Promise.resolve()
+    }, { retries: 1 })
+
+    try {
+      const runDone = new Promise(resolve => {
+        mocha.run(resolve)
+          .on('pass', test => passedTitles.push(test.title))
+          .on('retry', (_test, err) => retryErrors.push(err.message))
+          .on('fail', (runnable, err) => failedEvents.push({ title: runnable.title, message: err.message }))
+      })
+
+      await firstStarted
+      await clock.tickAsync(timeoutMs)
+
+      const failures = await runDone
+      assert.strictEqual(failures, 1)
+      assert.strictEqual(attempts, 2)
+      assert.deepStrictEqual(passedTitles, ['times out with failing cleanup'])
+      assert.deepStrictEqual(retryErrors, [`Timeout of ${timeoutMs}ms exceeded.`])
+      assert.strictEqual(failedEvents.length, 1)
+      assert.match(failedEvents[0].title, /after all/)
+      assert.strictEqual(failedEvents[0].message, 'descendant kept stdout open')
+      assert.strictEqual(sandboxAfterRan, true)
+      assert.strictEqual(clock.countTimers(), 0)
+    } finally {
+      clock.restore()
+      mocha.dispose()
+    }
+  })
+
+  it('reports cleanup failures from drained background siblings after earlier after hooks run', async () => {
+    const mocha = new Mocha({ reporter: class {} })
+    const events = []
+    const failedEvents = []
+    let siblingReady
+    const siblingStarted = new Promise(resolve => { siblingReady = resolve })
+    let runner
+
+    // Register afterAll before parallelIt to match useSandbox() hook order.
+    mocha.suite.afterAll(() => {
+      events.push('sandbox-after')
+    })
+
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 2 })
+
+    parallelIt('passes first', async () => {
+      await siblingStarted
+    })
+    parallelIt('aborted sibling with failing cleanup', (_signal, registerCleanup) => {
+      registerCleanup(async () => {
+        events.push('sibling-cleanup')
+        throw new Error('sibling descendant kept pipes open')
+      })
+      siblingReady()
+      return new Promise(() => {})
+    })
+
+    try {
+      const failures = await new Promise(resolve => {
+        runner = mocha.run(resolve)
+        runner.on('pass', () => runner.abort())
+        runner.on('fail', (runnable, err) => failedEvents.push({ title: runnable.title, message: err.message }))
+      })
+
+      assert.strictEqual(failures, 1)
+      assert.deepStrictEqual(events, ['sibling-cleanup', 'sandbox-after'])
+      assert.strictEqual(failedEvents.length, 1)
+      assert.match(failedEvents[0].title, /after all/)
+      assert.strictEqual(failedEvents[0].message, 'sibling descendant kept pipes open')
+    } finally {
+      mocha.dispose()
+    }
+  })
 })

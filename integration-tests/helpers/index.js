@@ -1385,11 +1385,12 @@ function deepFreeze (value) {
 }
 
 const mochaFilterByRootSuite = new WeakMap()
-let isMochaFilterTracked = false
+const abortedRootSuites = new WeakSet()
+let isMochaRunnerTracked = false
 
-function trackMochaFilter () {
-  if (isMochaFilterTracked) return
-  isMochaFilterTracked = true
+function trackMochaRunner () {
+  if (isMochaRunnerTracked) return
+  isMochaRunnerTracked = true
 
   let Mocha
   try {
@@ -1399,17 +1400,41 @@ function trackMochaFilter () {
   }
 
   const Runner = Mocha?.Runner
-  if (typeof Runner?.prototype?.grep !== 'function') return
-
-  const originalGrep = Runner.prototype.grep
-  Runner.prototype.grep = function (re, invert) {
-    if (this.suite) {
-      mochaFilterByRootSuite.set(this.suite, {
-        grep: re,
-        invert: Boolean(invert),
-      })
+  if (typeof Runner?.prototype?.grep === 'function') {
+    const originalGrep = Runner.prototype.grep
+    Runner.prototype.grep = function (re, invert) {
+      if (this.suite) {
+        mochaFilterByRootSuite.set(this.suite, {
+          grep: re,
+          invert: Boolean(invert),
+        })
+      }
+      return originalGrep.apply(this, arguments)
     }
-    return originalGrep.apply(this, arguments)
+  }
+
+  if (typeof Runner?.prototype?.abort === 'function') {
+    const originalAbort = Runner.prototype.abort
+    Runner.prototype.abort = function () {
+      const rootSuite = getRootSuite(this.suite)
+      if (rootSuite) {
+        abortedRootSuites.add(rootSuite)
+      }
+      return originalAbort.apply(this, arguments)
+    }
+  }
+
+  if (typeof Runner?.prototype?.run === 'function') {
+    const originalRun = Runner.prototype.run
+    Runner.prototype.run = function () {
+      if (!this._abort) {
+        const rootSuite = getRootSuite(this.suite)
+        if (rootSuite) {
+          abortedRootSuites.delete(rootSuite)
+        }
+      }
+      return originalRun.apply(this, arguments)
+    }
   }
 }
 
@@ -1442,7 +1467,8 @@ function isTestSelectedByMocha (test, rootSuite) {
   const filter = mochaFilterByRootSuite.get(rootSuite)
   if (!filter?.grep || typeof test.fullTitle !== 'function') return true
   if (filter.grep.global || filter.grep.sticky) {
-    filter.grep.lastIndex = 0
+    // Let Mocha evaluate stateful patterns in its own test order without mutating lastIndex.
+    return false
   }
   const matched = filter.grep.test(test.fullTitle())
   return filter.invert ? !matched : matched
@@ -1480,7 +1506,7 @@ function createParallelIt (
   mochaIt,
   { concurrency = 2, withReceiver: useReceiver = false, shard } = {}
 ) {
-  trackMochaFilter()
+  trackMochaRunner()
 
   // Keyed by Mocha Suite object; populated lazily on first run within each suite.
   const suiteStates = new Map()
@@ -1497,6 +1523,7 @@ function createParallelIt (
         active: 0,
         activeEntries: new Set(),
         waiting: [],
+        cleanupErrors: new Set(),
         hooksRegistered: false,
       })
     }
@@ -1568,7 +1595,9 @@ function createParallelIt (
         controller.abort(timeoutError)
       }
       const abortPromise = (cleanupFn
-        ? Promise.resolve().then(() => cleanupFn()).catch(() => {})
+        ? Promise.resolve().then(() => cleanupFn()).catch((err) => {
+          state.cleanupErrors.add(err || new Error('Parallel scenario cleanup failed'))
+        })
         : Promise.resolve()
       ).then(() => finish(true, timeoutError))
         .finally(() => {
@@ -1603,7 +1632,7 @@ function createParallelIt (
   }
 
   function flush (state) {
-    if (state.closed) return
+    if (state.closed || abortedRootSuites.has(getRootSuite(state.suite))) return
     while (state.waiting.length > 0 && state.active < concurrency) {
       const { entry, resolve, reject, clearWaitTimeout } = state.waiting.shift()
       clearWaitTimeout()
@@ -1612,7 +1641,7 @@ function createParallelIt (
   }
 
   function schedule (entry, state, priority = false) {
-    if (state.closed) {
+    if (state.closed || abortedRootSuites.has(getRootSuite(state.suite))) {
       const bailError = new Error('Suite aborted before scenario started')
       entry.abort = null
       entry.abortPromise = null
@@ -1804,24 +1833,42 @@ function createParallelIt (
       if (typeof suite?.afterEach === 'function') {
         suite.afterEach('cleanup parallel scenario', async function () {
           const testEntry = entriesByTest.get(this.currentTest)
+          const isAborted = abortedRootSuites.has(getRootSuite(suite))
           const shouldBail = this.currentTest?.state === 'failed' && isSuiteBailing(suite)
-          if (shouldBail) state.closed = true
+          const shouldStopSuite = shouldBail || isAborted
+          if (shouldStopSuite) state.closed = true
           const pendingCleanup = testEntry ? ensureCleanup(testEntry) : null
-          if (!pendingCleanup && !shouldBail) return
+          if (!pendingCleanup && !shouldStopSuite) return
           extendCleanupTimeout(this)
           if (pendingCleanup) {
             await pendingCleanup
           }
-          if (shouldBail) {
-            await abortSuite(state, new Error('Mocha bailed'))
+          if (shouldStopSuite) {
+            await abortSuite(state, new Error(isAborted ? 'Mocha aborted' : 'Mocha bailed'))
           }
         })
       }
       if (typeof suite?.afterAll === 'function') {
-        suite.afterAll('cleanup remaining parallel scenarios', async function () {
+        const drainHook = suite.afterAll('drain remaining parallel scenarios', async function () {
           if (state.waiting.length === 0 && state.activeEntries.size === 0) return
           extendCleanupTimeout(this)
           await abortSuite(state, new Error('Suite ended before scenario completed'))
+        })
+        // Run before any suite-level after() hooks registered earlier (such as useSandbox)
+        // so active subprocesses stop before shared fixtures are removed.
+        if (Array.isArray(suite._afterAll)) {
+          const idx = suite._afterAll.lastIndexOf(drainHook)
+          if (idx > 0) {
+            suite._afterAll.splice(idx, 1)
+            suite._afterAll.unshift(drainHook)
+          }
+        }
+        suite.afterAll('report parallel scenario cleanup errors', function () {
+          if (state.cleanupErrors.size === 0) return
+          const errors = Array.from(state.cleanupErrors)
+          state.cleanupErrors.clear()
+          if (errors.length === 1) throw errors[0]
+          throw new AggregateError(errors, `${errors.length} parallel scenario cleanups failed`)
         })
       }
     }
