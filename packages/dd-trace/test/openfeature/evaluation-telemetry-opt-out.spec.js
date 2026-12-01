@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict')
 
-const { ComparisonStrategy, MultiProvider, OpenFeature, ProviderEvents } = require('@openfeature/server-sdk')
+const { ComparisonStrategy, ErrorCode, MultiProvider, OpenFeature, ProviderEvents } = require('@openfeature/server-sdk')
 const { channel } = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
@@ -461,6 +461,49 @@ describe('evaluation telemetry opt-out', () => {
     ))
     assert.deepStrictEqual(results, [true, true, true, true])
     assert.deepStrictEqual(signals(), { evaluations: 2, metrics: 2, spanTags: 2, exposures: 4, customerHooks: 4 })
+  })
+
+  it('isolates dependent evaluation batches across overlapping opt-out and hook failure', async () => {
+    const { client } = await register(true, true)
+    let arrivals = 0
+    let release
+    const barrier = new Promise(resolve => { release = resolve })
+    client.addHooks({
+      after ({ context }) {
+        if (++arrivals === 2) release()
+        return barrier.then(() => {
+          if (context.targetingKey === 'failing') throw new Error('application hook failed')
+        })
+      },
+    })
+
+    const [optedOut, failing] = await Promise.all([
+      client.getBooleanDetails('dependent', false, { targetingKey: 'opted-out', [parameter]: true }),
+      client.getBooleanDetails('dependent', false, { targetingKey: 'failing', [parameter]: false }),
+    ])
+
+    assert.strictEqual(optedOut.value, true)
+    assert.strictEqual(failing.value, false)
+    assert.strictEqual(failing.reason, 'ERROR')
+    assert.strictEqual(failing.errorCode, ErrorCode.GENERAL)
+    signals()
+
+    const rows = requests.flatMap(request => request.body.flagEvaluations)
+    assert.deepStrictEqual(rows.map(row => ({
+      flagKey: row.flag.key,
+      targetingKey: row.targeting_key,
+      count: row.evaluation_count,
+      error: row.error,
+    })), [
+      { flagKey: 'prerequisite', targetingKey: 'failing', count: 1, error: undefined },
+      {
+        flagKey: 'dependent',
+        targetingKey: 'sha256_' + hashTargetingKey('failing'),
+        count: 1,
+        error: { message: 'GENERAL' },
+      },
+    ])
+    assert.strictEqual(exposures.length, 2)
   })
 
   it('keeps independent activation settings inside a concurrent MultiProvider', async () => {
