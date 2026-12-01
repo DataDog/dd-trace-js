@@ -77,10 +77,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/node/active-lts
       - uses: ./.github/actions/install
-      - run: mkdir npm bun
-      - run: FILENAME=$(npm pack --silent) && tar -zxf "$FILENAME" -C npm
-      - run: ./node_modules/.bin/bun pm pack --gzip-level 0 --filename bun.tgz && tar -zxf bun.tgz -C bun
-      - run: diff -r npm bun
+      - run: mkdir "$RUNNER_TEMP/npm-pack" "$RUNNER_TEMP/bun-pack"
+      - run: FILENAME=$(npm pack --silent) && tar -zxf "$FILENAME" -C "$RUNNER_TEMP/npm-pack"
+      - run: |
+          ./node_modules/.bin/bun pm pack --gzip-level 0 --filename bun.tgz
+          tar -zxf bun.tgz -C "$RUNNER_TEMP/bun-pack"
+      - run: diff -r "$RUNNER_TEMP/npm-pack" "$RUNNER_TEMP/bun-pack"
 
   bun-runtime:
     runs-on: ubuntu-latest

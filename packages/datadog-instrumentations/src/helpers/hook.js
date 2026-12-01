@@ -10,6 +10,8 @@ const requirePackageJson = require('../../../dd-trace/src/require-package-json')
 const { isNodeBuiltinModuleName } = require('./shared-utils')
 
 const VERSION_CACHE_IDLE_TIMEOUT_MS = 1000
+// The experimental Bun ESM/CJS instrumentation loads the CommonJS files of instrumented packages itself.
+const isRequireHookEnabled = process.versions.bun === undefined || !require('./bun').install()
 
 /**
  * @param {string} moduleBaseDir
@@ -160,7 +162,7 @@ function Hook (modules, hookOptions, onrequire) {
     return newExports
   }
 
-  this._ritmHook = ritm(modules, {}, safeHook)
+  if (isRequireHookEnabled) this._ritmHook = ritm(modules, {}, safeHook)
   this._iitmHook = iitm(modules, hookOptions, (moduleExports, moduleName, moduleBaseDir) => {
     return safeHook(moduleExports, moduleName, moduleBaseDir, null, true)
   })

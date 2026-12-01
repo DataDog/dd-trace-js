@@ -16,10 +16,12 @@ const startSetHeaderCh = channel('datadog:http:server:response:set-header:start'
 const startInformationalResponseCh = channel('datadog:http:server:informational-response:start')
 
 const requestFinishedSet = new WeakSet()
+/** @type {WeakSet<Function>} */
+const wrappedServerEmits = new WeakSet()
 
 addHook({ name: 'http' }, http => {
   shimmer.wrap(http.ServerResponse.prototype, 'emit', wrapResponseEmit)
-  shimmer.wrap(http.Server.prototype, 'emit', wrapEmit)
+  wrapServerEmit(http.Server.prototype)
   shimmer.wrap(http.ServerResponse.prototype, 'writeHead', wrapWriteHead)
   shimmer.wrap(http.ServerResponse.prototype, 'write', wrapWrite)
   shimmer.wrap(http.ServerResponse.prototype, 'end', wrapEnd)
@@ -43,9 +45,20 @@ addHook({ name: 'http' }, http => {
 
 addHook({ name: 'https' }, http => {
   // http.ServerResponse not present on https
-  shimmer.wrap(http.Server.prototype, 'emit', wrapEmit)
+  wrapServerEmit(http.Server.prototype)
   return http
 })
+
+/**
+ * @param {Record<string | symbol, unknown> & { emit: typeof import('node:http').Server.prototype.emit }} prototype
+ */
+function wrapServerEmit (prototype) {
+  // Bun's HTTPS server inherits HTTP's emit. Wrapping an inherited wrapper emits the start event twice.
+  if (!wrappedServerEmits.has(prototype.emit)) {
+    shimmer.wrap(prototype, 'emit', wrapEmit)
+    wrappedServerEmits.add(prototype.emit)
+  }
+}
 
 function wrapResponseEmit (originalEmit) {
   // Named `emit` mirrors the response method so the one-time prototype wrap
