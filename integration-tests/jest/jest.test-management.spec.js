@@ -330,7 +330,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
     })
   })
 
-  it('sets _dd.test.is_user_provided_service to true if DD_SERVICE is used', (done) => {
+  it('sets _dd.test.is_user_provided_service to true if DD_SERVICE is used', async () => {
     const eventsPromise = receiver
       .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), (payloads) => {
         const events = payloads.flatMap(({ payload }) => payload.events)
@@ -352,11 +352,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
       }
     )
 
-    childProcess.on('exit', () => {
-      eventsPromise.then(() => {
-        done()
-      }).catch(done)
-    })
+    await Promise.all([once(childProcess, 'exit'), eventsPromise])
   })
 
   context('test automation exclusions', () => {
@@ -1193,56 +1189,54 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           stdout += chunk.toString()
         })
 
-        childProcess.on('exit', exitCode => {
-          testAssertionsPromise.then(() => {
-            assert.match(stdout, /I am running when attempt to fix/)
-            if (isAttemptToFix) {
+        Promise.all([once(childProcess, 'exit'), testAssertionsPromise]).then(([[exitCode]]) => {
+          assert.match(stdout, /I am running when attempt to fix/)
+          if (isAttemptToFix) {
+            assert.match(
+              stdout,
+              /Datadog Test Optimization: attempting to fix .*attempt to fix tests can attempt to fix a test/
+            )
+            assert.strictEqual(
+              (stdout.match(
+                /Datadog Test Optimization: attempting to fix .*attempt to fix tests can attempt to fix a test/g
+              ) || []).length,
+              1
+            )
+            assert.match(stdout, /Datadog Test Optimization/)
+            if (shouldAlwaysPass) {
+              assert.match(stdout, /Attempt to fix passed: all 4 execution\(s\) passed for 1 test\(s\)\./)
+            } else {
+              const numFailedExecutions = shouldFailSometimes ? 2 : 4
               assert.match(
                 stdout,
-                /Datadog Test Optimization: attempting to fix .*attempt to fix tests can attempt to fix a test/
-              )
-              assert.strictEqual(
-                (stdout.match(
-                  /Datadog Test Optimization: attempting to fix .*attempt to fix tests can attempt to fix a test/g
-                ) || []).length,
-                1
-              )
-              assert.match(stdout, /Datadog Test Optimization/)
-              if (shouldAlwaysPass) {
-                assert.match(stdout, /Attempt to fix passed: all 4 execution\(s\) passed for 1 test\(s\)\./)
-              } else {
-                const numFailedExecutions = shouldFailSometimes ? 2 : 4
-                assert.match(
-                  stdout,
-                  new RegExp(
-                    `Attempt to fix failed: ${numFailedExecutions} of 4 execution\\(s\\) failed ` +
-                    'across 1 of 1 test\\(s\\)\\.'
-                  )
+                new RegExp(
+                  `Attempt to fix failed: ${numFailedExecutions} of 4 execution\\(s\\) failed ` +
+                  'across 1 of 1 test\\(s\\)\\.'
                 )
-                assert.doesNotMatch(stdout, /executions? [\d, -]+:/)
-              }
-              if (isQuarantined || isDisabled) {
-                assert.doesNotMatch(stdout, /Errors are suppressed because this test is/)
-                assert.doesNotMatch(stdout, /test failure\(s\) were ignored/)
-              }
-              if (isQuarantined) {
-                assert.match(
-                  stdout,
-                  /Test was marked as quarantined but was not quarantined because it is attempt to fix\./
-                )
-              }
-              if (isDisabled) {
-                assert.match(stdout, /Test was marked as disabled but was run because it is attempt to fix\./)
-              }
+              )
+              assert.doesNotMatch(stdout, /executions? [\d, -]+:/)
             }
-            if (shouldAlwaysPass) {
-              assert.strictEqual(exitCode, 0)
-            } else {
-              assert.strictEqual(exitCode, 1)
+            if (isQuarantined || isDisabled) {
+              assert.doesNotMatch(stdout, /Errors are suppressed because this test is/)
+              assert.doesNotMatch(stdout, /test failure\(s\) were ignored/)
             }
-            done()
-          }).catch(done)
-        })
+            if (isQuarantined) {
+              assert.match(
+                stdout,
+                /Test was marked as quarantined but was not quarantined because it is attempt to fix\./
+              )
+            }
+            if (isDisabled) {
+              assert.match(stdout, /Test was marked as disabled but was run because it is attempt to fix\./)
+            }
+          }
+          if (shouldAlwaysPass) {
+            assert.strictEqual(exitCode, 0)
+          } else {
+            assert.strictEqual(exitCode, 1)
+          }
+          done()
+        }).catch(done)
       }
 
       it('reports skipped and todo attempt to fix tests', async () => {
@@ -2260,24 +2254,22 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           stdout += chunk.toString()
         })
 
-        childProcess.on('exit', exitCode => {
-          testAssertionsPromise.then(() => {
-            if (isDisabling) {
-              assert.doesNotMatch(stdout, /I am running/)
-              if (isReportEnabled) {
-                assert.match(stdout, /Disabled: 1 test skipped\./)
-              } else {
-                assert.doesNotMatch(stdout, /Datadog Test Optimization/)
-              }
-              // even though a test fails, the exit code is 0 because the test is disabled
-              assert.strictEqual(exitCode, 0)
+        Promise.all([once(childProcess, 'exit'), testAssertionsPromise]).then(([[exitCode]]) => {
+          if (isDisabling) {
+            assert.doesNotMatch(stdout, /I am running/)
+            if (isReportEnabled) {
+              assert.match(stdout, /Disabled: 1 test skipped\./)
             } else {
-              assert.match(stdout, /I am running/)
-              assert.strictEqual(exitCode, 1)
+              assert.doesNotMatch(stdout, /Datadog Test Optimization/)
             }
-            done()
-          }).catch(done)
-        })
+            // even though a test fails, the exit code is 0 because the test is disabled
+            assert.strictEqual(exitCode, 0)
+          } else {
+            assert.match(stdout, /I am running/)
+            assert.strictEqual(exitCode, 1)
+          }
+          done()
+        }).catch(done)
       }
 
       it('can disable tests', (done) => {
@@ -3601,7 +3593,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
   })
 
   context('libraries capabilities', () => {
-    it('adds capabilities to tests', (done) => {
+    it('adds capabilities to tests', async () => {
       const eventsPromise = receiver
         .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), payloads => {
           const metadataDicts = payloads.flatMap(({ payload }) => payload.metadata)
@@ -3632,16 +3624,12 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         }
       )
 
-      childProcess.on('exit', () => {
-        eventsPromise.then(() => {
-          done()
-        }).catch(done)
-      })
+      await Promise.all([once(childProcess, 'exit'), eventsPromise])
     })
   })
 
   context('custom tagging', () => {
-    it('does detect custom tags in the tests', (done) => {
+    it('does detect custom tags in the tests', async () => {
       const eventsPromise = receiver
         .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), payloads => {
           const events = payloads.flatMap(({ payload }) => payload.events)
@@ -3669,14 +3657,10 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         }
       )
 
-      childProcess.on('exit', () => {
-        eventsPromise.then(() => {
-          done()
-        }).catch(done)
-      })
+      await Promise.all([once(childProcess, 'exit'), eventsPromise])
     })
 
-    it('does detect custom tags on test suites from beforeAll and afterAll hooks', (done) => {
+    it('does detect custom tags on test suites from beforeAll and afterAll hooks', async () => {
       const eventsPromise = receiver
         .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), payloads => {
           const events = payloads.flatMap(({ payload }) => payload.events)
@@ -3717,11 +3701,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         }
       )
 
-      childProcess.on('exit', () => {
-        eventsPromise.then(() => {
-          done()
-        }).catch(done)
-      })
+      await Promise.all([once(childProcess, 'exit'), eventsPromise])
     })
   })
 
@@ -3944,9 +3924,9 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         }
       )
 
-      childProcess.on('exit', () => {
-        testAssertionsPromise.then(done).catch(done)
-      })
+      Promise.all([once(childProcess, 'exit'), testAssertionsPromise]).then(() => {
+        done()
+      }).catch(done)
     }
 
     context('test is not new', () => {
@@ -4917,9 +4897,12 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
       })
 
       let coverageReportUploaded = false
-      receiver.assertPayloadReceived(() => {
-        coverageReportUploaded = true
-      }, ({ url }) => url === '/api/v2/cicovreprt')
+      const onMessage = ({ url }) => {
+        if (url === '/api/v2/cicovreprt') {
+          coverageReportUploaded = true
+        }
+      }
+      receiver.on('message', onMessage)
 
       const childProcess = execTest(
         runTestsCommand,
@@ -4936,7 +4919,11 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         }
       )
 
-      await once(childProcess, 'exit')
+      try {
+        await once(childProcess, 'exit')
+      } finally {
+        receiver.off('message', onMessage)
+      }
 
       assert.strictEqual(coverageReportUploaded, false, 'coverage report should not be uploaded')
     })

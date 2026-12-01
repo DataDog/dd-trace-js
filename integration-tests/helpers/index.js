@@ -1764,6 +1764,7 @@ function createParallelIt (
         this.retries(opts.retries)
       }
       const currentTest = this.test
+      const newRunnable = entry.test !== currentTest
       entry.test = currentTest
       entriesByTest.set(currentTest, entry)
       const suite = currentTest.parent
@@ -1780,7 +1781,7 @@ function createParallelIt (
         const rootSuite = getRootSuite(suite)
         for (const suiteTest of suite.tests) {
           const registeredEntry = entriesByTest.get(suiteTest)
-          if (!registeredEntry) continue
+          if (!registeredEntry || registeredEntry.promise) continue
           if (suiteTest !== currentTest && !isTestSelectedByMocha(suiteTest, rootSuite)) {
             continue
           }
@@ -1789,8 +1790,8 @@ function createParallelIt (
             : 0
           schedule(registeredEntry, state)
         }
-      } else if (entry.observed && (currentRetry > entry.retryCount || (entry.done && entry.rejected))) {
-        // Mocha is retrying a failed or timed-out test — restart only this scenario
+      } else if (entry.observed && (newRunnable || currentRetry > entry.retryCount || (entry.done && entry.rejected))) {
+        // Run each retry runnable, including Test Optimization clones with the same currentRetry().
         entry.retryCount = currentRetry
         entry.timeoutMs = currentTimeoutMs
         const pendingCleanup = ensureCleanup(entry)

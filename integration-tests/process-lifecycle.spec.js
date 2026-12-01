@@ -1304,4 +1304,55 @@ describe('createParallelIt', () => {
       clock.restore()
     }
   })
+
+  it('reruns a passed scenario for each Test Optimization retry clone with the same currentRetry', async () => {
+    const mocha = new Mocha({ reporter: class {}, timeout: 0 })
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 2 })
+
+    let targetRuns = 0
+    let siblingRuns = 0
+    const results = []
+
+    const targetTest = parallelIt('attempt to fix target', async () => {
+      targetRuns++
+      if (targetRuns === 2) {
+        throw new Error('intermittent clone failure')
+      }
+    })
+    parallelIt('sibling scenario', async () => {
+      siblingRuns++
+    })
+
+    // Simulate Mocha Test Optimization (Attempt to Fix / EFD), which adds clones
+    // with currentRetry() === 0 directly to suite.tests before the suite runs.
+    for (let i = 0; i < 2; i++) {
+      const clone = targetTest.clone()
+      clone.retries(0)
+      mocha.suite.addTest(clone)
+    }
+
+    try {
+      const failures = await new Promise(resolve => {
+        const runner = mocha.run(resolve)
+        runner.on('pass', test => results.push({ title: test.title, state: 'pass' }))
+        runner.on('fail', (test, err) => results.push({ title: test.title, state: 'fail', message: err.message }))
+      })
+
+      assert.strictEqual(targetRuns, 3)
+      assert.strictEqual(siblingRuns, 1)
+      assert.strictEqual(failures, 1)
+      assert.deepStrictEqual(results, [
+        { title: 'attempt to fix target', state: 'pass' },
+        { title: 'sibling scenario', state: 'pass' },
+        { title: 'attempt to fix target', state: 'fail', message: 'intermittent clone failure' },
+        { title: 'attempt to fix target', state: 'pass' },
+      ])
+    } finally {
+      mocha.dispose()
+    }
+  })
 })
