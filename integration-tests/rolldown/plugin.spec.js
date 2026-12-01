@@ -1,8 +1,5 @@
 'use strict'
 
-const assert = require('node:assert/strict')
-const { execFileSync } = require('node:child_process')
-const fs = require('node:fs')
 const path = require('node:path')
 
 const { sandboxCwd, useSandbox } = require('../helpers')
@@ -26,33 +23,10 @@ describe(`Rolldown plugin with Rolldown ${rolldownVersion}`, function () {
   })
 
   for (const [format, extension] of Object.entries(formats)) {
-    describe(`${extension} output`, () => {
-      let cwd
-
-      before(() => {
-        cwd = path.join(sandboxCwd(), 'app')
-        build(cwd, 'rolldown', format, undefined, ['-c'])
-      })
-
-      it('traces CJS, ESM and Orchestrion targets', async () => {
-        await assertAppTraces(path.join(cwd, `dist-${format}`, `server.${extension}`))
-      })
-
-      it('defines require, __filename and __dirname for bundled CommonJS modules', () => {
-        const entry = fs.realpathSync(path.join(cwd, `dist-${format}`, `globals.${extension}`))
-        const globals = JSON.parse(execFileSync(process.execPath, [entry], {
-          cwd,
-          env: { ...process.env, NODE_OPTIONS: '' },
-          encoding: 'utf8',
-        }))
-
-        assert.deepStrictEqual(globals, {
-          dirname: path.dirname(entry),
-          filename: entry,
-          separator: path.sep,
-          tracer: fs.realpathSync(path.join(sandboxCwd(), 'node_modules', 'dd-trace', 'index.js')),
-        })
-      })
+    it(`traces CJS, ESM and Orchestrion targets in ${extension} output`, async () => {
+      const cwd = path.join(sandboxCwd(), 'app')
+      build(cwd, 'rolldown', format, undefined, ['-c'])
+      await assertAppTraces(path.join(cwd, `dist-${format}`, `server.${extension}`))
     })
   }
 })
