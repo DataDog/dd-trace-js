@@ -25,6 +25,7 @@ class TestVisDynamicInstrumentation {
   #pendingProbeRemovalByLocation = new Map()
   /** @type {Map<string, ProbeState>} */
   #probeStateById = new Map()
+  #workerUnavailable = false
 
   /**
    * @param {import('../../config/config-base')} config - Tracer configuration
@@ -38,6 +39,24 @@ class TestVisDynamicInstrumentation {
     this.breakpointSetChannel = new MessageChannel()
     this.breakpointHitChannel = new MessageChannel()
     this.breakpointRemoveChannel = new MessageChannel()
+  }
+
+  #markWorkerUnavailable () {
+    this.#workerUnavailable = true
+    this.worker = null
+    this._onReady()
+    for (const resolve of drainRequestIdToResolveBreakpointHit.values()) {
+      resolve()
+    }
+    drainRequestIdToResolveBreakpointHit.clear()
+    for (const probeState of this.#probeStateById.values()) {
+      probeState.resolveSet?.()
+      probeState.resolveSet = undefined
+      probeState.resolveRemove?.()
+      probeState.resolveRemove = undefined
+    }
+    this.#probeStateById.clear()
+    this.#pendingProbeRemovalByLocation.clear()
   }
 
   /**
@@ -55,10 +74,13 @@ class TestVisDynamicInstrumentation {
       return Promise.resolve()
     }
 
-    const postRemoval = () => new Promise(resolve => {
-      probeState.resolveRemove = resolve
-      this.breakpointRemoveChannel.port2.postMessage(probeId)
-    })
+    const postRemoval = () => {
+      if (!this.worker) return Promise.resolve()
+      return new Promise(resolve => {
+        probeState.resolveRemove = resolve
+        this.breakpointRemoveChannel.port2.postMessage(probeId)
+      })
+    }
     const removeAcknowledgedPromise = probeState.setPromise.then(postRemoval)
     const removePromise = removeAcknowledgedPromise.then(() => this.waitForInFlightBreakpointHits())
     probeState.removePromise = removePromise
@@ -84,6 +106,9 @@ class TestVisDynamicInstrumentation {
     if (!this.worker) { // not init yet
       this.start()
     }
+    if (!this.worker) {
+      return [undefined, Promise.resolve()]
+    }
     const probeId = randomUUID()
     const locationKey = `${file}:${line}`
     const pendingRemoval = this.#pendingProbeRemovalByLocation.get(locationKey)
@@ -105,6 +130,11 @@ class TestVisDynamicInstrumentation {
 
     const setProbe = () => {
       if (this.#probeStateById.get(probeId) === probeState) {
+        if (!this.worker) {
+          probeState.resolveSet?.()
+          probeState.resolveSet = undefined
+          return
+        }
         probeState.setPosted = true
         this.breakpointSetChannel.port2.postMessage(
           { id: probeId, file, line }
@@ -143,50 +173,57 @@ class TestVisDynamicInstrumentation {
   }
 
   start () {
-    if (this.worker) return
+    if (this.worker || this.#workerUnavailable) return
 
     log.debug('Starting Test Visibility - Dynamic Instrumentation client...')
 
     const probeChannel = new MessageChannel() // mock channel
     const configChannel = new MessageChannel() // mock channel
 
-    this.worker = new Worker(
-      join(__dirname, 'worker', 'index.js'),
-      {
-        execArgv: [],
-        // Not passing `NODE_OPTIONS` results in issues with yarn, which relies on NODE_OPTIONS
-        // for PnP support, hence why we deviate from the DI pattern here.
-        // To avoid infinite initialization loops, we're disabling DI and tracing in the worker.
-        env: {
-          // NOTE: We intentionally use `getEnvironmentVariables()` here (raw env)
-          // instead of stable-config resolution helpers. The DI worker is a forked
-          // process that should see exactly the parent process's environment, and
-          // we explicitly override a few DD_ vars below to disable tracing/DI there.
-          ...getEnvironmentVariables(),
-          DD_CIVISIBILITY_ENABLED: 'false',
-          DD_TRACE_ENABLED: 'false',
-          DD_TEST_FAILED_TEST_REPLAY_ENABLED: 'false',
-          DD_CIVISIBILITY_MANUAL_API_ENABLED: 'false',
-          DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false',
-        },
-        workerData: {
-          config: getDebuggerConfig(this._config),
-          parentThreadId,
-          probePort: probeChannel.port1,
-          configPort: configChannel.port1,
-          breakpointSetChannel: this.breakpointSetChannel.port1,
-          breakpointHitChannel: this.breakpointHitChannel.port1,
-          breakpointRemoveChannel: this.breakpointRemoveChannel.port1,
-        },
-        transferList: [
-          probeChannel.port1,
-          configChannel.port1,
-          this.breakpointSetChannel.port1,
-          this.breakpointHitChannel.port1,
-          this.breakpointRemoveChannel.port1,
-        ],
-      }
-    )
+    try {
+      this.worker = new Worker(
+        join(__dirname, 'worker', 'index.js'),
+        {
+          execArgv: [],
+          // Not passing `NODE_OPTIONS` results in issues with yarn, which relies on NODE_OPTIONS
+          // for PnP support, hence why we deviate from the DI pattern here.
+          // To avoid infinite initialization loops, we're disabling DI and tracing in the worker.
+          env: {
+            // NOTE: We intentionally use `getEnvironmentVariables()` here (raw env)
+            // instead of stable-config resolution helpers. The DI worker is a forked
+            // process that should see exactly the parent process's environment, and
+            // we explicitly override a few DD_ vars below to disable tracing/DI there.
+            ...getEnvironmentVariables(),
+            DD_CIVISIBILITY_ENABLED: 'false',
+            DD_TRACE_ENABLED: 'false',
+            DD_TEST_FAILED_TEST_REPLAY_ENABLED: 'false',
+            DD_CIVISIBILITY_MANUAL_API_ENABLED: 'false',
+            DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false',
+          },
+          workerData: {
+            config: getDebuggerConfig(this._config),
+            parentThreadId,
+            probePort: probeChannel.port1,
+            configPort: configChannel.port1,
+            breakpointSetChannel: this.breakpointSetChannel.port1,
+            breakpointHitChannel: this.breakpointHitChannel.port1,
+            breakpointRemoveChannel: this.breakpointRemoveChannel.port1,
+          },
+          transferList: [
+            probeChannel.port1,
+            configChannel.port1,
+            this.breakpointSetChannel.port1,
+            this.breakpointHitChannel.port1,
+            this.breakpointRemoveChannel.port1,
+          ],
+        }
+      )
+    } catch (err) {
+      log.error('Failed to start Test Visibility - Dynamic Instrumentation worker', err)
+      this.#markWorkerUnavailable()
+      return
+    }
+
     this.worker.on('online', () => {
       log.debug('Test Visibility - Dynamic Instrumentation client is ready')
       this._onReady()
@@ -198,6 +235,15 @@ class TestVisDynamicInstrumentation {
 
     this.worker.on('messageerror', (err) => {
       log.error('Test Visibility - Dynamic Instrumentation worker messageerror', err)
+    })
+
+    this.worker.on('exit', (code) => {
+      if (code === 0) {
+        log.debug('Test Visibility - Dynamic Instrumentation worker exited')
+      } else {
+        log.error('Test Visibility - Dynamic Instrumentation worker exited with code %s', code)
+      }
+      this.#markWorkerUnavailable()
     })
 
     // Allow the parent to exit even if the worker is still running
