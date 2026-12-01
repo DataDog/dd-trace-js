@@ -1,0 +1,206 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+
+const { describe, it, afterEach } = require('mocha')
+const proxyquire = require('proxyquire').noPreserveCache()
+const sinon = require('sinon')
+
+const { channel } = require('../../../datadog-instrumentations/src/helpers/instrument')
+const { TEST_STATUS } = require('../../src/plugins/util/test')
+
+require('../setup/core')
+
+describe('Test Optimization framework plugin safety guards', () => {
+  afterEach(() => {
+    sinon.restore()
+  })
+
+  describe('JestPlugin', () => {
+    let originalJestWorkerId
+
+    afterEach(() => {
+      if (originalJestWorkerId === undefined) delete process.env.JEST_WORKER_ID
+      else process.env.JEST_WORKER_ID = originalJestWorkerId
+    })
+
+    it('ignores non-array IPC messages in Jest workers and missing testSuiteSpan on code coverage', () => {
+      originalJestWorkerId = process.env.JEST_WORKER_ID
+      process.env.JEST_WORKER_ID = '1'
+      const initialListeners = process.listenerCount('message')
+
+      const JestPlugin = proxyquire('../../../datadog-plugin-jest/src', {})
+      const exportCoverage = sinon.spy()
+      const flush = sinon.spy()
+      const plugin = new JestPlugin({
+        _exporter: { exportCoverage, flush },
+        _config: { testOptimization: {} },
+      })
+      plugin.configure({ enabled: true, tracing: {} }, false)
+
+      try {
+        process.emit('message', null)
+        process.emit('message', undefined)
+        process.emit('message', 'not-an-array')
+        process.emit('message', { type: 'custom' })
+        sinon.assert.notCalled(flush)
+
+        channel('ci:jest:test-suite:code-coverage').publish({
+          coverageFiles: ['file.js'],
+          testSuite: 'suite.spec.js',
+          mockedFiles: [],
+        })
+        sinon.assert.notCalled(exportCoverage)
+      } finally {
+        // Trigger worker end message so the message listener cleans itself up.
+        process.emit('message', [2])
+        plugin.configure({ enabled: false, tracing: {} }, false)
+        assert.strictEqual(process.listenerCount('message'), initialListeners)
+      }
+    })
+  })
+
+  describe('MochaPlugin', () => {
+    it('handles null-prototype errors in ci:mocha:test:error and missing testSuiteSpan on code coverage', () => {
+      const MochaPlugin = proxyquire('../../../datadog-plugin-mocha/src', {})
+      const exportCoverage = sinon.spy()
+      const plugin = new MochaPlugin({
+        _exporter: { exportCoverage },
+        _config: { testOptimization: {} },
+      })
+      plugin.configure({ enabled: true, tracing: {} }, false)
+      plugin.libraryConfig = { isCodeCoverageEnabled: true }
+      plugin.sourceRoot = '/repo'
+      plugin.repositoryRoot = '/repo'
+
+      try {
+        const span = { setTag: sinon.spy() }
+        const nullProtoError = Object.assign(Object.create(null), { message: 'boom' })
+        const ctx = {
+          err: nullProtoError,
+          currentStore: { span },
+        }
+
+        channel('ci:mocha:test:error').runStores(ctx, () => {})
+        sinon.assert.calledWithExactly(span.setTag, TEST_STATUS, 'fail')
+        sinon.assert.calledWithExactly(span.setTag, 'error', nullProtoError)
+
+        channel('ci:mocha:test-suite:code-coverage').publish({
+          coverageFiles: ['/repo/a.js'],
+          suiteFile: '/repo/missing.spec.js',
+        })
+        sinon.assert.notCalled(exportCoverage)
+      } finally {
+        plugin.configure({ enabled: false, tracing: {} }, false)
+      }
+    })
+  })
+
+  describe('CucumberPlugin', () => {
+    it('handles missing testSuiteSpan and missing currentStore without throwing', () => {
+      const CucumberPlugin = proxyquire('../../../datadog-plugin-cucumber/src', {})
+      const exportCoverage = sinon.spy()
+      const plugin = new CucumberPlugin({
+        _exporter: { exportCoverage },
+        _config: { testOptimization: {} },
+      })
+      plugin.configure({ enabled: true, tracing: {} }, false)
+      plugin.libraryConfig = { isCodeCoverageEnabled: true }
+      plugin.repositoryRoot = '/repo'
+
+      try {
+        channel('ci:cucumber:test-suite:finish').publish({
+          status: 'pass',
+          testSuitePath: 'missing.feature',
+        })
+        channel('ci:cucumber:test-suite:code-coverage').publish({
+          coverageFiles: ['/repo/a.js'],
+          suiteFile: '/repo/missing.feature',
+          testSuitePath: 'missing.feature',
+        })
+        channel('ci:cucumber:error').runStores({ err: new Error('hook boom') }, () => {})
+        sinon.assert.notCalled(exportCoverage)
+      } finally {
+        plugin.configure({ enabled: false, tracing: {} }, false)
+      }
+    })
+  })
+
+  describe('NycPlugin', () => {
+    it('invokes onDone if coverage report handling throws synchronously', () => {
+      const NycPlugin = proxyquire('../../../datadog-plugin-nyc/src', {})
+      const plugin = new NycPlugin({
+        _exporter: {},
+        _config: { testOptimization: {} },
+      })
+      plugin.configure({ enabled: true, tracing: {} }, false)
+      sinon.stub(plugin, 'readLibraryConfiguration').returns({ isCoverageReportUploadEnabled: true })
+      sinon.stub(plugin, 'uploadCoverageReports').throws(new Error('upload exploded'))
+
+      const onDone = sinon.spy()
+      try {
+        channel('ci:nyc:report').publish({ rootDir: '/repo', onDone })
+        sinon.assert.calledOnce(onDone)
+      } finally {
+        plugin.configure({ enabled: false, tracing: {} }, false)
+      }
+    })
+  })
+
+  describe('CypressPlugin', () => {
+    it('closes the run and flushes appClosing telemetry only after pending video uploads complete', async () => {
+      const appClosing = sinon.spy()
+      const CypressPlugin = proxyquire('../../../datadog-plugin-cypress/src/cypress-plugin', {
+        '../../dd-trace/src/telemetry': { appClosing },
+      })
+
+      let completeVideoUpload
+      const flushCalls = []
+      const exporter = {
+        canUploadTestVideos: () => true,
+        uploadTestSuiteVideo: sinon.stub().callsFake((opts, cb) => {
+          completeVideoUpload = () => cb(null)
+        }),
+        flush: sinon.stub().callsFake((cb) => {
+          cb()
+          flushCalls.push({ isInit: CypressPlugin._isInit, appClosingCalled: appClosing.called })
+        }),
+      }
+
+      const testSuiteSpan = { setTag: sinon.spy(), finish: sinon.spy() }
+      const testSpan = { setTag: sinon.spy(), finish: sinon.spy() }
+      CypressPlugin._isInit = true
+      CypressPlugin.tracer = { _tracer: { _exporter: exporter } }
+      CypressPlugin.testSessionSpan = null
+      CypressPlugin.testModuleSpan = null
+      CypressPlugin.uploadedVideoPaths = new Set()
+      CypressPlugin.pendingVideoUploads = [{
+        filePath: '/videos/spec.mp4',
+        testSessionId: '1',
+        testSuiteId: '2',
+        testSpanFinishes: [{ testSpan, finishTime: 100 }],
+        testSuiteSpan,
+        testSuiteFinishTime: 100,
+      }]
+
+      const afterRunPromise = CypressPlugin.afterRun()
+      // First flush (from #finalizeRun) runs while video upload is still in flight:
+      // the run must remain open and appClosing telemetry must NOT have fired yet.
+      await Promise.resolve()
+      assert.strictEqual(CypressPlugin._isInit, true)
+      sinon.assert.notCalled(appClosing)
+
+      completeVideoUpload()
+      await afterRunPromise
+
+      sinon.assert.calledOnce(testSpan.finish)
+      sinon.assert.calledOnce(testSuiteSpan.finish)
+      assert.strictEqual(CypressPlugin._isInit, false)
+      sinon.assert.calledOnce(appClosing)
+      assert.deepStrictEqual(flushCalls, [
+        { isInit: true, appClosingCalled: false },
+        { isInit: false, appClosingCalled: true },
+      ])
+    })
+  })
+})

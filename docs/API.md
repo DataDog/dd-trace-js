@@ -608,7 +608,7 @@ This method allows you to trace a specific operation at the moment it is execute
 
 <h4 id="sync">Synchronous</h4>
 
-To trace synchronously, simply call `tracer.trace()` without passing a function to the callback.
+For synchronous operations, use a callback with at most one declared parameter. The span finishes when the callback returns.
 
 ```javascript
 function handle (err) {
@@ -622,7 +622,7 @@ If an error is thrown in the callback, it will be automatically added to the spa
 
 <h4 id="callback">Callback</h4>
 
-The most basic approach to trace asynchronous operations is to pass a function to the callback provided to the method.
+Declare a second parameter to receive the completion callback. Call it when the operation ends, including error paths.
 
 ```javascript
 function handle (err) {
@@ -634,6 +634,8 @@ function handle (err) {
 ```
 
 Errors passed to the callback will automatically be added to the span.
+
+This mode takes precedence over a returned promise or thenable. The return value passes through unchanged, and the span waits for the completion callback. A default or rest parameter does not contribute to JavaScript's `Function.length`, which selects this mode.
 
 <h4 id="promise">Promise</h4>
 
@@ -650,6 +652,22 @@ function handle () {
 ```
 
 Any error from rejected promises will automatically be added to the span.
+
+In this mode, `tracer.trace()` returns the result of calling the returned value's `.then()` method. A custom thenable can therefore lose methods or change type, as with `neverthrow.ResultAsync`.
+
+To preserve a custom thenable, use explicit completion and return the original value:
+
+```javascript
+function handleWithTrace (...args) {
+  return tracer.trace('web.request', (span, done) => {
+    const result = handle.apply(this, args)
+    result.then(() => done(), error => done(error))
+    return result
+  })
+}
+```
+
+This adapter handles rejections to record the span error. Callers still receive the original thenable, but an ignored rejection can now count as handled.
 
 <h4 id="async-await">Async/await</h4>
 
@@ -696,7 +714,7 @@ function handle () {
 const handleWithTrace = tracer.wrap('web.request', handle)
 ```
 
-Similar to `tracer.trace()`, it handles synchronous calls, callbacks, promises and async/await. The only difference being that if the last argument of the wrapped function is a callback, the span will only be finished when that callback is called.
+Similar to `tracer.trace()`, it handles synchronous calls, callbacks, promises and async/await. If the final argument at a call site is a function, `tracer.wrap()` replaces it with a completion callback. The span finishes when that callback runs, even if the wrapped function also returns a promise. The first callback argument supplies the span error.
 
 For example:
 
@@ -708,6 +726,26 @@ function handle (a, b, c, callback) {
 
 const handleWithTrace = tracer.wrap('web.request', handle)
 ```
+
+When a final function argument is data, such as a class constructor, use `tracer.trace()` inside an adapter. This preserves the receiver and arguments of a synchronous or promise-returning function:
+
+```javascript
+function handleWithTrace (...args) {
+  return tracer.trace('web.request', () => handle.apply(this, args))
+}
+```
+
+Middleware that ends a response without calling `next()` needs an explicit span completion point. For a synchronous terminal error handler, trace the work inside the handler:
+
+```javascript
+function errorHandler (error, request, response, next) {
+  return tracer.trace('error.middleware', () => {
+    response.status(500).send(error.message)
+  })
+}
+```
+
+This span ends when the traced callback returns. It does not wait for the response to finish sending. For asynchronous or streaming work, use the completion callback from `tracer.trace()` and call it from the application's completion path. `tracer.wrap()` does not infer completion from HTTP response events.
 
 <h3 id="scope-manager">tracer.scope()</h3>
 
@@ -936,6 +974,33 @@ The Datadog SDK supports many of the configurations supported by the OpenTelemet
 
 For complete OTLP exporter configuration options, see the [OpenTelemetry OTLP Exporter documentation](https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/).
 
+<h3 id="opentelemetry-profiles">OpenTelemetry Profiles</h3>
+
+dd-trace-js includes experimental support for exporting profiles as OpenTelemetry profiles, following the [OTLP profiles signal](https://opentelemetry.io/docs/specs/otel/profiles/), which is still in development. Enable profiling with `DD_PROFILING_ENABLED=true` and set `OTEL_PROFILES_EXPORTER=otlp` to send each profile collection as one OTLP request instead of uploading it to the Datadog Agent:
+
+```bash
+DD_PROFILING_ENABLED=true OTEL_PROFILES_EXPORTER=otlp node app.js
+```
+
+The profiles use OpenTelemetry semantic-convention attributes where there are some. Timeline events aren't collected yet with OTLP export, and requests are sent uncompressed.
+
+In agentless mode, profiles are sent to the Datadog OTLP intake for `DD_SITE`, with the API key from `DD_API_KEY`.
+
+#### Supported Configuration
+
+The Datadog SDK supports many of the configurations supported by the OpenTelemetry SDK. The following environment variables are supported:
+
+- `OTEL_PROFILES_EXPORTER` - Profile exporter. Options: `otlp`, `none`. `none` disables profiling unless `DD_PROFILING_ENABLED` is set (default: unset, profiles are uploaded to the Datadog Agent)
+- `OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT` - OTLP endpoint URL for profiles. Falls back to `OTEL_EXPORTER_OTLP_ENDPOINT` with `/v1development/profiles` appended (default: `http://localhost:4318/v1development/profiles`)
+- `OTEL_EXPORTER_OTLP_PROFILES_HEADERS` - Optional headers for profiles, as comma-separated `key=value` pairs. Falls back to `OTEL_EXPORTER_OTLP_HEADERS` (default: none)
+- `OTEL_EXPORTER_OTLP_PROFILES_PROTOCOL` - OTLP protocol for profiles. Options: `http/protobuf`. Falls back to `OTEL_EXPORTER_OTLP_PROTOCOL` (default: `http/protobuf`)
+- `OTEL_EXPORTER_OTLP_PROFILES_TIMEOUT` - Request timeout in milliseconds for profiles. Falls back to `OTEL_EXPORTER_OTLP_TIMEOUT` (default: `10000`)
+- `OTEL_SDK_DISABLED` - Disables profiling when profiles are exported with `OTEL_PROFILES_EXPORTER=otlp` (default: `false`)
+
+Profile collection is configured with the usual `DD_PROFILING_*` settings. `DD_PROFILING_EXPORTERS` still selects the destinations: with `OTEL_PROFILES_EXPORTER=otlp`, `agent` sends to the OTLP endpoint, and `file` writes the OTLP request to a file. Profiling is disabled if no destination is listed.
+
+For complete OTLP exporter configuration options, see the [OpenTelemetry OTLP Exporter documentation](https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/).
+
 <h2 id="advanced-configuration">Advanced Configuration</h2>
 
 <h3 id="tracer-settings">Tracer settings</h3>
@@ -996,6 +1061,12 @@ overriding the five duration-based Auto Test Retries budgets (for the 5s, 10s, 3
 respectively). When unset, empty, or invalid, the Early Flake Detection retry settings from the backend are
 used with a minimum of one ATR retry. Local EFD retry-count overrides do not affect dynamic ATR.
 Only takes effect when `DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED` is enabled.
+
+Set `DD_TEST_OPTIMIZATION_RUNTIME_TAGS` to a JSON object to override the detected operating system and runtime tags,
+for example `{"os.version":"6.12.0"}`. Supported keys are `os.platform`, `os.architecture`, `os.version`,
+`runtime.name`, and `runtime.version`. Values are trimmed, and other keys and non-string or blank values are ignored.
+The overridden values are reported on test events and in the configurations sent to Datadog, so Test Impact Analysis
+keeps using earlier coverage when a detected value such as the kernel version changes. An invalid value is ignored.
 
 Set `DD_TEST_MANAGEMENT_REPORT_ENABLED=false` to hide the end-of-session Test Management report from CI logs.
 The report is enabled by default. Disabling the report does not disable Test Management or change whether tests

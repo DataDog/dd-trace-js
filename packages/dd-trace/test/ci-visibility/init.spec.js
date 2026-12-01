@@ -1,10 +1,57 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { spawnSync } = require('node:child_process')
+const path = require('node:path')
 
 const { describe, it } = require('mocha')
 const proxyquire = require('proxyquire').noPreserveCache()
 const sinon = require('sinon')
+
+function assertNoopTracerInterface (exported) {
+  assert.strictEqual(exported.then, undefined)
+  assert.strictEqual(exported.init(), exported)
+  assert.strictEqual(exported.use('fs', false), exported)
+  assert.strictEqual(exported.trace('op', () => 'ok'), 'ok')
+  const wrapped = exported.wrap('op', () => 'wrapped')
+  assert.strictEqual(wrapped(), 'wrapped')
+  const span = exported.startSpan('op')
+  span.setTag('key', 'value')
+  span.finish()
+  assert.strictEqual(exported.scope().active(), null)
+  exported.dogstatsd.increment('test.counter')
+  exported.dogstatsd.decrement('test.counter')
+  exported.dogstatsd.gauge('test.gauge', 1)
+  exported.dogstatsd.distribution('test.distribution', 1)
+  exported.dogstatsd.histogram('test.histogram', 1)
+  exported.dogstatsd.flush()
+  assert.strictEqual(exported.tracer, exported)
+  assert.strictEqual(exported.default, exported)
+  assert.strictEqual('trace' in exported, true)
+  assert.ok(Object.keys(exported).includes('dogstatsd'))
+  exported._customProp = 'x'
+  assert.strictEqual(exported._customProp, 'x')
+  delete exported._customProp
+  assert.strictEqual(exported._customProp, undefined)
+  Object.defineProperty(exported, '_definedProp', { value: 'y', configurable: true })
+  assert.strictEqual(exported._definedProp, 'y')
+  delete exported._definedProp
+  Object.defineProperty(exported, '_nonConfigurableMarker', { value: 1 })
+  assert.deepStrictEqual(Object.getOwnPropertyDescriptor(exported, '_nonConfigurableMarker'), {
+    value: 1,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  })
+  assert.ok(Object.keys(exported).includes('dogstatsd'))
+  assert.ok(Reflect.ownKeys(exported).includes('_nonConfigurableMarker'))
+  const proto = Object.getPrototypeOf(exported)
+  assert.strictEqual(typeof proto.trace, 'function')
+  assert.strictEqual(Object.isExtensible(exported), true)
+  Object.setPrototypeOf(exported, proto)
+  Object.preventExtensions(exported)
+  assert.strictEqual(Object.isExtensible(exported), false)
+}
 
 describe('Test Optimization initialization', () => {
   it('selects the agentless exporter when global agentless mode is enabled', () => {
@@ -44,7 +91,7 @@ describe('Test Optimization initialization', () => {
       const consoleError = sinon.stub(console, 'error')
 
       try {
-        proxyquire('../../../../ci/init', {
+        const exported = proxyquire('../../../../ci/init', {
           '../packages/dd-trace': tracer,
           '../packages/dd-trace/src/config/helper': {
             getEnvironmentVariable: name => values[name],
@@ -56,6 +103,8 @@ describe('Test Optimization initialization', () => {
         sinon.assert.notCalled(tracer.init)
         sinon.assert.calledOnce(consoleError)
         assert.match(consoleError.firstCall.args[0], new RegExp(configurationName))
+        assert.notStrictEqual(exported, tracer)
+        assertNoopTracerInterface(exported)
       } finally {
         consoleError.restore()
       }
@@ -91,7 +140,7 @@ describe('Test Optimization initialization', () => {
       use: sinon.stub(),
     }
 
-    proxyquire('../../../../ci/init', {
+    const exported = proxyquire('../../../../ci/init', {
       '../packages/dd-trace': tracer,
       '../packages/dd-trace/src/config/helper': {
         getEnvironmentVariable: () => undefined,
@@ -101,5 +150,161 @@ describe('Test Optimization initialization', () => {
     })
 
     sinon.assert.notCalled(tracer.init)
+    assert.notStrictEqual(exported, tracer)
+    assertNoopTracerInterface(exported)
+  })
+
+  it('disables fs and child_process plugins before calling tracer.init', () => {
+    const tracer = {
+      init: sinon.stub(),
+      use: sinon.stub(),
+    }
+
+    proxyquire('../../../../ci/init', {
+      '../packages/dd-trace': tracer,
+      '../packages/dd-trace/src/config/helper': {
+        getEnvironmentVariable: () => undefined,
+        getValueFromEnvSources: (name, skipDefault) => skipDefault,
+      },
+      '../packages/dd-trace/src/log': { debug: sinon.stub() },
+    })
+
+    sinon.assert.calledWithExactly(tracer.use.firstCall, 'fs', false)
+    sinon.assert.calledWithExactly(tracer.use.secondCall, 'child_process', false)
+    sinon.assert.callOrder(tracer.use, tracer.init)
+  })
+
+  for (const argv1 of [
+    '/usr/local/bin/npm',
+    './node_modules/.bin/yarn',
+    '/opt/node/pnpm/bin/pnpm.mjs',
+    String.raw`C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js`,
+    String.raw`C:\repo\node_modules\.bin\yarn`,
+    String.raw`C:\repo\node_modules\pnpm\bin\pnpm.cjs`,
+  ]) {
+    it(`skips loading dd-trace and logger in package manager process: ${argv1}`, () => {
+      const originalArgv1 = process.argv[1]
+      const tracer = { init: sinon.stub(), use: sinon.stub() }
+      const logDebug = sinon.stub()
+      process.argv[1] = argv1
+
+      try {
+        const exported = proxyquire('../../../../ci/init', {
+          '../packages/dd-trace': tracer,
+          '../packages/dd-trace/src/config/helper': {
+            getEnvironmentVariable: () => undefined,
+            getValueFromEnvSources: (name, skipDefault) => skipDefault,
+          },
+          '../packages/dd-trace/src/log': { debug: logDebug },
+        })
+
+        sinon.assert.notCalled(tracer.init)
+        sinon.assert.notCalled(logDebug)
+        assert.notStrictEqual(exported, tracer)
+      } finally {
+        process.argv[1] = originalArgv1
+      }
+    })
+  }
+
+  it('logs debug message when skipping package manager with DD_TRACE_DEBUG enabled', () => {
+    const originalArgv1 = process.argv[1]
+    const tracer = { init: sinon.stub(), use: sinon.stub() }
+    const logDebug = sinon.stub()
+    process.argv[1] = String.raw`C:\Program Files\nodejs\node_modules\npm\bin\npm-cli.js`
+
+    try {
+      const exported = proxyquire('../../../../ci/init', {
+        '../packages/dd-trace': tracer,
+        '../packages/dd-trace/src/config/helper': {
+          getEnvironmentVariable: () => undefined,
+          getValueFromEnvSources: (name, skipDefault) => name === 'DD_TRACE_DEBUG' ? true : skipDefault,
+        },
+        '../packages/dd-trace/src/log': { debug: logDebug },
+      })
+
+      sinon.assert.notCalled(tracer.init)
+      sinon.assert.calledOnceWithExactly(logDebug, 'dd-trace is not initialized in a package manager.')
+      assert.notStrictEqual(exported, tracer)
+    } finally {
+      process.argv[1] = originalArgv1
+    }
+  })
+
+  it('does not skip initialization in a test worker even when argv matches a package manager path', () => {
+    const originalArgv1 = process.argv[1]
+    const tracer = { init: sinon.stub(), use: sinon.stub() }
+    process.argv[1] = '/usr/local/bin/npm'
+
+    try {
+      const exported = proxyquire('../../../../ci/init', {
+        '../packages/dd-trace': tracer,
+        '../packages/dd-trace/src/config/helper': {
+          getEnvironmentVariable: name => name === 'JEST_WORKER_ID' ? '1' : undefined,
+          getValueFromEnvSources: (name, skipDefault) => skipDefault,
+        },
+        '../packages/dd-trace/src/log': { debug: sinon.stub() },
+      })
+
+      assert.strictEqual(exported, tracer)
+      sinon.assert.calledOnce(tracer.init)
+    } finally {
+      process.argv[1] = originalArgv1
+    }
+  })
+
+  it('loads the noop tracer lazily on disabled paths without loading the full tracer', () => {
+    const entrypoint = path.resolve(__dirname, '../../../../ci/init')
+    const fullProxyPath = require.resolve('../../src/proxy')
+    const noopProxyPath = require.resolve('../../src/noop/proxy')
+    const script = `
+      const assert = require('node:assert/strict')
+      const tracer = require(${JSON.stringify(entrypoint)})
+      assert.strictEqual(require.cache[${JSON.stringify(fullProxyPath)}], undefined)
+      assert.strictEqual(require.cache[${JSON.stringify(noopProxyPath)}], undefined)
+      Promise.resolve(tracer).then((resolved) => {
+        assert.strictEqual(resolved, tracer)
+        assert.strictEqual(require.cache[${JSON.stringify(noopProxyPath)}], undefined)
+        assert.strictEqual(tracer.trace('disabled.op', () => 42), 42)
+        const span = tracer.startSpan('disabled.span')
+        span.finish()
+        tracer.dogstatsd.increment('disabled.metric')
+        assert.strictEqual(tracer.use('fs', false), tracer)
+        assert.strictEqual(tracer.init(), tracer)
+        assert.strictEqual('trace' in tracer, true)
+        assert.ok(Object.keys(tracer).includes('dogstatsd'))
+        tracer._customProp = 'x'
+        assert.strictEqual(tracer._customProp, 'x')
+        delete tracer._customProp
+        assert.strictEqual(tracer._customProp, undefined)
+        Object.defineProperty(tracer, 'marker', { value: 1 })
+        assert.deepStrictEqual(Object.getOwnPropertyDescriptor(tracer, 'marker'), {
+          value: 1,
+          writable: false,
+          enumerable: false,
+          configurable: false,
+        })
+        assert.ok(Object.keys(tracer).includes('dogstatsd'))
+        assert.strictEqual(Object.getPrototypeOf(tracer), require(${JSON.stringify(noopProxyPath)}).prototype)
+        assert.strictEqual(require.cache[${JSON.stringify(fullProxyPath)}], undefined)
+        assert.notStrictEqual(require.cache[${JSON.stringify(noopProxyPath)}], undefined)
+      })
+    `
+
+    for (const extraEnv of [
+      { DD_CIVISIBILITY_ENABLED: 'false' },
+      { DD_AGENTLESS_ENABLED: 'true', DD_API_KEY: '', DATADOG_API_KEY: '' },
+    ]) {
+      const result = spawnSync(process.execPath, ['-e', script], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          NODE_OPTIONS: '',
+          ...extraEnv,
+        },
+      })
+
+      assert.strictEqual(result.status, 0, result.stderr)
+    }
   })
 })
