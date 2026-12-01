@@ -7,6 +7,7 @@ const { pathToFileURL } = require('node:url')
 
 const dc = require('dc-polyfill')
 const { afterEach, describe, it } = require('mocha')
+const semifies = require('semifies')
 const sinon = require('sinon')
 
 const { useEnv } = require('../../../../../../integration-tests/helpers')
@@ -82,7 +83,7 @@ class ReplaySocket extends EventTarget {
 describe('Agents SDK realtime automatic tracing', () => {
   const { getEvents } = useLlmObs({ plugin: 'openai' })
 
-  withVersions('openai', '@openai/agents-realtime', '>=0.20.0', version => {
+  withVersions('openai', '@openai/agents-realtime', '>=0.20.0', (version, _, realVersion) => {
     let transport
 
     afterEach(() => {
@@ -607,7 +608,9 @@ describe('Agents SDK realtime automatic tracing', () => {
 
           for (const sdkRetrieves of [true, false]) {
             const title = 'captures caller retrieval after generation (SDK parses transcription=' + sdkRetrieves + ')'
-            it(title, async () => {
+            it(title, async function () {
+              // SDK 0.22+ parses the usage shape below as an input transcription and retrieves it itself.
+              if (!sdkRetrieves && semifies(realVersion, '>=0.22.0')) this.skip()
               const sdk = await loadSdk(mode, version)
               const fixture = loadFixture('sideband-tool')
               const socket = new ReplaySocket()
@@ -622,7 +625,7 @@ describe('Agents SDK realtime automatic tracing', () => {
                 socket.deliver(materialize(fixture.events.find(row => row.event.type === 'session.updated').event))
                 const transcript = materialize(fixture.events.find(row =>
                   row.event.type === 'conversation.item.input_audio_transcription.completed').event)
-                // This protocol-valid shape is parsed as generic by SDK0.20/0.21.
+                // This protocol-valid shape is parsed as generic by SDK 0.20/0.21.
                 if (!sdkRetrieves) delete transcript.usage.input_token_details
                 const itemId = transcript.item_id
                 clock.tick(2000)
