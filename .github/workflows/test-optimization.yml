@@ -253,12 +253,16 @@ jobs:
         # Keep the regular, failure video, and Test Optimization suites in separate lanes; together they exceed the
         # CI time budget. Both Test Optimization versions also run each adapter in its own lane.
         # The shared "latest" resolves to Node 26.2.0; WebdriverIO 10.2 requires >=26.12.1 on Node 26.
-        # Use its supported Node 22 runtime here to avoid changing Node versions for unrelated jobs.
+        # Use its supported Node 22 runtime for most lanes to avoid changing Node versions for unrelated jobs,
+        # and add one lane on the first Node 26 release it supports.
         include:
           - node-version: oldest
             webdriverio-version: oldest
             spec: webdriverio
           - node-version: '22.23.4'
+            webdriverio-version: latest
+            spec: webdriverio
+          - node-version: '26.12.1'
             webdriverio-version: latest
             spec: webdriverio
           - node-version: oldest
