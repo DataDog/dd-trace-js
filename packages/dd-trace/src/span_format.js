@@ -5,6 +5,7 @@ const constants = require('./constants')
 const {
   MAX_META_KEY_LENGTH,
   MAX_META_VALUE_LENGTH,
+  formatServiceName,
   MAX_METRIC_KEY_LENGTH,
 } = require('./encode/tags-processors')
 const id = require('./id')
@@ -200,9 +201,7 @@ function extractTags (formattedSpan, span) {
     switch (tag) {
       case 'service.name':
         if (typeof value === 'string') {
-          formattedSpan.service = value.length > MAX_META_VALUE_LENGTH
-            ? `${value.slice(0, MAX_META_VALUE_LENGTH)}...`
-            : value
+          formattedSpan.service = formatServiceName(value)
         }
         break
       case 'span.type':
