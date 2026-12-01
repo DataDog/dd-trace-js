@@ -388,8 +388,10 @@ class EvaluationReporter {
 
     /** @type {EvaluationMetaStruct} */
     const metaStruct = {}
-    // A copy of the list that the request sends, so a failed evaluation reports it too.
-    if (options.mcpServers?.length) metaStruct.mcp_servers = clone(options.mcpServers)
+    // The JSON form of the list that the request sends, so a failed evaluation reports it too. Like the
+    // request, it keeps a tool named __proto__.
+    // eslint-disable-next-line unicorn/prefer-structured-clone
+    if (options.mcpServers?.length) metaStruct.mcp_servers = JSON.parse(JSON.stringify(options.mcpServers))
     span.meta_struct = {
       [TAGS.META_STRUCT_KEY]: metaStruct,
     }

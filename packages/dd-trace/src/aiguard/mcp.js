@@ -271,7 +271,17 @@ class RequestServers {
       entry = { id: `mcp_${this.#entries.size + 1}`, ...server, tools: {} }
       this.#entries.set(key, entry)
     }
-    entry.tools[functionName] = originalName
+    if (functionName === '__proto__') {
+      // An assignment would call the prototype setter: define the tool as an own key, as JSON.parse does.
+      Object.defineProperty(entry.tools, functionName, {
+        value: originalName,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      })
+    } else {
+      entry.tools[functionName] = originalName
+    }
     return entry.id
   }
 

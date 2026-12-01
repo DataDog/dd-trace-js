@@ -297,6 +297,17 @@ describe('AI Guard MCP helpers', () => {
       })
     }
 
+    it('keeps a tool named __proto__ in the tools of the entry', () => {
+      const servers = new RequestServers()
+
+      servers.reference(remote, 'search', 'search')
+      servers.reference(remote, '__proto__', '__proto__')
+
+      const [entry] = /** @type {import('../../src/aiguard/mcp').McpServer[]} */ (servers.list())
+      assert.ok(Object.hasOwn(entry.tools, '__proto__'))
+      assert.strictEqual(JSON.stringify(entry.tools), '{"search":"search","__proto__":"__proto__"}')
+    })
+
     it('has no list without a reference', () => {
       assert.strictEqual(new RequestServers().list(), undefined)
     })
