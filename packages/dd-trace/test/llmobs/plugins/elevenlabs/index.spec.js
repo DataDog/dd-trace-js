@@ -1322,7 +1322,10 @@ describe('integrations', () => {
         assert.equal(callback.callCount, 3)
         assert.equal(audio.start.callCount, 1)
         assert.equal(outputSpy.callCount, 1)
-        assert.deepEqual(socket.sent[0], {
+        // newer SDK versions add `source_info` to the initiation message
+        const { source_info: sourceInfo, ...initiation } = socket.sent[0]
+        assert.ok(sourceInfo === undefined || sourceInfo.source === 'node_js_sdk')
+        assert.deepEqual(initiation, {
           type: 'conversation_initiation_client_data',
           custom_llm_extra_body: {},
           conversation_config_override: {},
