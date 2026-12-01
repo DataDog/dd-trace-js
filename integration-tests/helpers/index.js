@@ -1457,10 +1457,13 @@ function isSuiteBailing (suite) {
 }
 
 /**
- * @param {import('mocha').Test} test
+ * @param {import('mocha').Test & { _ddIsDisabled?: boolean, _ddIsAttemptToFix?: boolean }} test
  * @param {import('mocha').Suite | undefined} rootSuite
  */
 function isTestSelectedByMocha (test, rootSuite) {
+  if (test._ddIsDisabled && !test._ddIsAttemptToFix) {
+    return false
+  }
   if (typeof test.isPending === 'function' ? test.isPending() : test.pending) {
     return false
   }
@@ -1920,6 +1923,10 @@ function withReceiver (fn) {
 
     function cleanup () {
       if (!cleanupPromise) {
+        const cancelReason = signal?.reason instanceof Error
+          ? signal.reason
+          : new Error('Test scenario cleaned up')
+        receiver.cancelPendingWaits(cancelReason)
         cleanupPromise = (async () => {
           const procs = Array.from(activeProcs)
           activeProcs.clear()
@@ -1934,6 +1941,8 @@ function withReceiver (fn) {
             await startPromise?.catch(() => {})
             if (receiverStarted) {
               await receiver.stop()
+            } else {
+              receiver.cancelPendingWaits(cancelReason)
             }
           }
         })()

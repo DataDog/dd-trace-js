@@ -1,7 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { once } = require('node:events')
+const { EventEmitter, once } = require('node:events')
 const http = require('node:http')
 const path = require('node:path')
 
@@ -9,6 +9,7 @@ const Mocha = require('mocha')
 const { afterEach, describe, it } = Mocha
 const sinon = require('sinon')
 
+const { FakeCiVisIntake } = require('./ci-visibility-intake')
 const {
   createParallelIt,
   execInProcessGroup,
@@ -1147,6 +1148,153 @@ describe('createParallelIt', () => {
       assert.strictEqual(failedEvents[0].message, 'sibling descendant kept pipes open')
     } finally {
       mocha.dispose()
+    }
+  })
+
+  it('skips Test Management disabled scenarios during prefetch while keeping attempt-to-fix eligible', async () => {
+    const mocha = new Mocha({ reporter: class {} })
+    const started = []
+    const passed = []
+    const skipped = []
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 3 })
+
+    parallelIt('normal scenario', async () => {
+      started.push('normal scenario')
+    })
+    const disabledTest = parallelIt('disabled scenario', async () => {
+      started.push('disabled scenario')
+    })
+    disabledTest._ddIsDisabled = true
+
+    const attemptToFixTest = parallelIt('attempt to fix disabled scenario', async () => {
+      started.push('attempt to fix disabled scenario')
+    })
+    attemptToFixTest._ddIsDisabled = true
+    attemptToFixTest._ddIsAttemptToFix = true
+
+    // Mirror Mocha Test Optimization, which marks disabled non-attempt-to-fix tests
+    // pending only when the runner reaches them.
+    mocha.suite.beforeEach(function () {
+      if (this.currentTest?._ddIsDisabled && !this.currentTest?._ddIsAttemptToFix) {
+        this.skip()
+      }
+    })
+
+    try {
+      const failures = await new Promise(resolve => {
+        mocha.run(resolve)
+          .on('pass', test => passed.push(test.title))
+          .on('pending', test => skipped.push(test.title))
+      })
+
+      assert.strictEqual(failures, 0)
+      assert.deepStrictEqual(started.sort(), ['attempt to fix disabled scenario', 'normal scenario'])
+      assert.deepStrictEqual(passed, ['normal scenario', 'attempt to fix disabled scenario'])
+      assert.deepStrictEqual(skipped, ['disabled scenario'])
+    } finally {
+      mocha.dispose()
+    }
+  })
+
+  it('cancels pending intake assertions when Mocha bails on a prefetched scenario', async () => {
+    const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const mocha = new Mocha({ reporter: class {}, bail: true, timeout: 0 })
+    let siblingReady
+    const siblingWaiting = new Promise(resolve => { siblingReady = resolve })
+    let onPayloadCalls = 0
+    let siblingReceiver
+    const unhandledRejections = []
+    const onUnhandledRejection = (reason) => unhandledRejections.push(reason)
+    process.on('unhandledRejection', onUnhandledRejection)
+
+    const parallelIt = createParallelIt((name, fn) => {
+      const test = new Mocha.Test(name, fn)
+      mocha.suite.addTest(test)
+      return test
+    }, { concurrency: 2, withReceiver: true })
+
+    parallelIt('fails immediately', async () => {
+      await siblingWaiting
+      throw new Error('bail trigger')
+    })
+    parallelIt('prefetched sibling waiting on intake', async (receiver) => {
+      siblingReceiver = receiver
+      const waitPromise = receiver.gatherPayloadsMaxTimeout(
+        ({ url }) => url.endsWith('/api/v2/citestcycle'),
+        () => { onPayloadCalls++ },
+        60_000
+      )
+      siblingReady()
+      await waitPromise
+    })
+
+    try {
+      const failures = await new Promise(resolve => mocha.run(resolve))
+
+      assert.strictEqual(failures, 1)
+      assert.strictEqual(clock.countTimers(), 0)
+      await clock.tickAsync(60_000)
+      assert.strictEqual(onPayloadCalls, 0)
+      await assert.rejects(
+        siblingReceiver.gatherPayloadsMaxTimeout(null, () => { onPayloadCalls++ }, 60_000),
+        /FakeCiVisIntake stopped/
+      )
+      assert.strictEqual(onPayloadCalls, 0)
+      assert.strictEqual(clock.countTimers(), 0)
+      assert.deepStrictEqual(unhandledRejections, [])
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection)
+      clock.restore()
+      mocha.dispose()
+    }
+  })
+
+  it('cancels all pending FakeCiVisIntake waits without invoking callbacks on stop', async () => {
+    const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const intake = new FakeCiVisIntake()
+    const fakeChild = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null })
+    let callbackCalls = 0
+    const unhandledRejections = []
+    const onUnhandledRejection = (reason) => unhandledRejections.push(reason)
+    process.on('unhandledRejection', onUnhandledRejection)
+
+    try {
+      const maxTimeoutWait = intake.gatherPayloadsMaxTimeout(null, () => { callbackCalls++ }, 60_000)
+      const gatherWait = intake.gatherPayloads(null, 60_000)
+      const payloadWait = intake.payloadReceived(null, 60_000)
+      const untilExitWait = intake.gatherPayloadsUntilChildExit(
+        fakeChild,
+        null,
+        () => { callbackCalls++ },
+        { hardTimeout: 60_000 }
+      )
+      // Also leave an unawaited wait to verify cancellation does not emit unhandledRejection.
+      intake.gatherPayloadsMaxTimeout(null, () => { callbackCalls++ }, 60_000)
+
+      assert.strictEqual(clock.countTimers(), 5)
+      await intake.stop()
+      assert.strictEqual(clock.countTimers(), 0)
+
+      await Promise.all([
+        assert.rejects(maxTimeoutWait, /FakeCiVisIntake stopped/),
+        assert.rejects(gatherWait, /FakeCiVisIntake stopped/),
+        assert.rejects(payloadWait, /FakeCiVisIntake stopped/),
+        assert.rejects(untilExitWait, /FakeCiVisIntake stopped/),
+      ])
+
+      await clock.tickAsync(60_000)
+      fakeChild.emit('exit', 0)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(callbackCalls, 0)
+      assert.strictEqual(clock.countTimers(), 0)
+      assert.deepStrictEqual(unhandledRejections, [])
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection)
+      clock.restore()
     }
   })
 })
