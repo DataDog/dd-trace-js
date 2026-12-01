@@ -16,7 +16,6 @@ function enable (rc, getOpenfeatureProxy, subscribe) {
   log.debug('Feature Flags: starting remote_config configuration source (Agent Remote Configuration)')
 
   rc.updateCapabilities(RemoteConfigCapabilities.FFE_FLAG_CONFIGURATION_RULES, true)
-  rc.updateCapabilities(RemoteConfigCapabilities.FFE_FLAG_DEPENDENT_FLAG_VARIANT_KEY_V1, true)
 
   /**
    * @param {string} action

@@ -48,13 +48,14 @@ describe('OpenFeature Remote Config', () => {
   })
 
   describe('enable', () => {
-    it('should enable the rules and dependent flag capabilities', () => {
+    it('should enable FFE_FLAG_CONFIGURATION_RULES capability', () => {
       enable(rc, getOpenfeatureProxy, true)
 
-      assert.deepStrictEqual(rc.updateCapabilities.args, [
-        [RemoteConfigCapabilities.FFE_FLAG_CONFIGURATION_RULES, true],
-        [RemoteConfigCapabilities.FFE_FLAG_DEPENDENT_FLAG_VARIANT_KEY_V1, true],
-      ])
+      sinon.assert.calledOnceWithExactly(
+        rc.updateCapabilities,
+        RemoteConfigCapabilities.FFE_FLAG_CONFIGURATION_RULES,
+        true
+      )
     })
 
     it('should register FFE_FLAGS product handler', () => {
