@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { createRequire } = require('node:module')
 const { inspect } = require('node:util')
 
 const { after, before, beforeEach, describe, it } = require('mocha')
@@ -15,6 +16,7 @@ const isDdTrace = iastFilter.isDdTrace
 
 describe('Plugin', () => {
   let langchainOpenai
+  let langchainOpenaiPath
   let langchainAnthropic
   let langchainGoogleGenAI
 
@@ -149,6 +151,7 @@ describe('Plugin', () => {
       beforeEach(() => {
         langchainOpenai = require(`../../../versions/langchain@${version}`)
           .get('@langchain/openai')
+        langchainOpenaiPath = require(`../../../versions/langchain@${version}`).getPath('@langchain/openai')
         langchainAnthropic = require(`../../../versions/@langchain/anthropic@${version}`).get()
 
         langchainAnthropicVersion = require(`../../../versions/@langchain/anthropic@${version}`).version()
@@ -593,6 +596,12 @@ describe('Plugin', () => {
 
         it('instruments a chain with a JSON output parser and tags it correctly', async function () {
           if (!langchainOutputParsers.JsonOutputParser) this.skip()
+
+          // @langchain/core >=1.5 reads `contentBlocks` from the generated message. The model here comes from
+          // an older @langchain/openai with its own core copy, whose messages lack it, so the parser throws.
+          const requireFromModel = createRequire(langchainOpenaiPath)
+          const modelCore = requireFromModel('@langchain/core/messages')
+          if (!('contentBlocks' in modelCore.AIMessage.prototype) && semifies(realVersion, '>=1.5.0')) this.skip()
 
           const checkTraces = agent
             .assertSomeTraces(traces => {
