@@ -565,6 +565,52 @@ describe('Test Optimization exporter request', () => {
     pendingRequests[1].callback(null, 'ok', 200, {})
   })
 
+  it('settles and releases buffered bytes when a readable closes without end or error', () => {
+    const readable = new Readable({ read () {} })
+    const done = sinon.spy()
+
+    request(readable, {}, done)
+    readable.emit('data', Buffer.alloc(64 * 1024 * 1024))
+    readable.emit('close')
+
+    sinon.assert.calledOnce(done)
+    assert.strictEqual(done.firstCall.args[0].code, 'ERR_STREAM_PREMATURE_CLOSE')
+    assert.strictEqual(pendingRequests.length, 0)
+
+    // Full queue capacity must be available again after the closed stream released its bytes.
+    const nextDone = sinon.spy()
+    request(Buffer.alloc(64 * 1024 * 1024), {}, nextDone)
+    assert.strictEqual(pendingRequests.length, 1)
+    pendingRequests[0].callback(null, 'ok', 200, {})
+    sinon.assert.calledOnceWithExactly(nextDone, null, 'ok', 200, {})
+  })
+
+  it('settles immediately for an already-destroyed readable stream without unhandled error', async () => {
+    const plainClosed = new Readable({ read () {} })
+    plainClosed.destroy()
+    const plainDone = sinon.spy()
+    request(plainClosed, {}, plainDone)
+
+    sinon.assert.calledOnce(plainDone)
+    assert.strictEqual(plainDone.firstCall.args[0].code, 'ERR_STREAM_PREMATURE_CLOSE')
+
+    // Calling request() right after stream.destroy(error) must retain the error listener
+    // until 'close' so Node's deferred 'error' event does not escape as an unhandled error.
+    const customError = new Error('stream failed earlier')
+    const erroredClosed = new Readable({ read () {} })
+    erroredClosed.destroy(customError)
+    const erroredDone = sinon.spy()
+    request(erroredClosed, {}, erroredDone)
+
+    sinon.assert.calledOnceWithExactly(erroredDone, customError)
+    assert.strictEqual(pendingRequests.length, 0)
+
+    // Let Node flush the queued 'error' and 'close' ticks and verify listeners are cleaned up.
+    await clock.tickAsync(0)
+    assert.strictEqual(plainClosed.listenerCount('error'), 0)
+    assert.strictEqual(erroredClosed.listenerCount('error'), 0)
+  })
+
   it('waits for exporter backpressure to clear inside the deadline', () => {
     commonRequest.writable = false
     const done = sinon.spy()
@@ -621,6 +667,33 @@ describe('Test Optimization exporter request', () => {
     assert.strictEqual(pendingRequests.length, 1)
     sinon.assert.calledOnce(done)
     assert.strictEqual(done.firstCall.args[0].code, 'ERR_DD_TEST_OPTIMIZATION_BACKPRESSURE_TIMEOUT')
+  })
+
+  it('uses remaining deadline time when scheduling backpressure retries after transport delay', () => {
+    const error = Object.assign(new Error('request buffer full'), { code: 'ERR_DD_REQUEST_BUFFER_FULL' })
+
+    // Case 1: deadline already expired while transport ran -> fail immediately with no retry timer.
+    const expiredDone = sinon.spy()
+    request('payload', { deadline: Date.now() + 100 }, expiredDone)
+    clock.tick(100)
+    pendingRequests[0].callback(error)
+
+    sinon.assert.calledOnce(expiredDone)
+    assert.strictEqual(expiredDone.firstCall.args[0].code, 'ERR_DD_TEST_OPTIMIZATION_BACKPRESSURE_TIMEOUT')
+    assert.strictEqual(countPendingTimers(), 0)
+
+    // Case 2: 20ms left (< 50ms BACKPRESSURE_RETRY_MS) -> retry fires at the deadline, not 50ms later.
+    const clampedDone = sinon.spy()
+    request('payload', { deadline: Date.now() + 100 }, clampedDone)
+    clock.tick(80)
+    pendingRequests[1].callback(error)
+
+    clock.tick(19)
+    sinon.assert.notCalled(clampedDone)
+    clock.tick(1)
+    sinon.assert.calledOnce(clampedDone)
+    assert.strictEqual(clampedDone.firstCall.args[0].code, 'ERR_DD_TEST_OPTIMIZATION_BACKPRESSURE_TIMEOUT')
+    assert.strictEqual(countPendingTimers(), 0)
   })
 
   it('shares one polling timer across concurrent backpressured requests', () => {
