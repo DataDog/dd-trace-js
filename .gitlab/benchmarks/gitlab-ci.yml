@@ -25,7 +25,7 @@ variables:
   SLS_PR_BENCHMARK_CI_BRANCH: main
 
   # Benchmark's env variables. Modify to tweak benchmark parameters.
-  UNCONFIDENCE_THRESHOLD: "2.0"
+  SIGNIFICANT_IMPACT_THRESHOLD: "5.0"
   MD_REPORT_ONLY_CHANGES: "1"
 
 .benchmarks:
