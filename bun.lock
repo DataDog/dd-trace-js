@@ -74,7 +74,7 @@
       },
       "optionalDependencies": {
         "@datadog/libdatadog": "^0.21.0",
-        "@datadog/libdatadog-extras": "^0.22.0",
+        "@datadog/libdatadog-extras": "^0.21.0",
         "@datadog/native-appsec": "12.0.0",
         "@datadog/native-iast-taint-tracking": "4.2.2",
         "@datadog/native-metrics": "4.0.0",
@@ -149,7 +149,7 @@
 
     "@datadog/libdatadog": ["@datadog/libdatadog@0.21.0", "", { "dependencies": { "@datadog/libdatadog-wasm": "0.21.0" } }, "sha512-6JQVv7LGBYG6uiY2wtno5paqP/G1UFXK1tA4LZEt2Bc9AzbCMtO2yrs1VfYDzMyVaFSj0+6QLdR8Hu5DQUODmw=="],
 
-    "@datadog/libdatadog-extras": ["@datadog/libdatadog-extras@0.22.0", "", {}, "sha512-N5K6YFRI6IuAGDNPXzw8niTPeVL2tbeaxOgxIPEQxwVWRhw0Ur+PvzEgeqXl3gIqM42wsZ39X3l4Oo746yD6mw=="],
+    "@datadog/libdatadog-extras": ["@datadog/libdatadog-extras@0.21.0", "", {}, "sha512-VgAlNdNtilutWsEoDy6cAtn1iRLVQuj84lppjGlrwfvMwoCJ40B4pIttrZr0R7n01a6H83zv2SNt7SiH3smJRg=="],
 
     "@datadog/libdatadog-wasm": ["@datadog/libdatadog-wasm@0.21.0", "", {}, "sha512-2wg5naOV+X7wyCNBJ/mRxE56fK22iz4ZwehzA/dSzuBO4/daNaVM6UgudRjkgXA9Pp0zEYcxmv4e1tNApQAEng=="],
 

@@ -142,8 +142,34 @@ function getAzureTagsFromMetadata (metadata) {
   })
 }
 
+/**
+ * The Azure metadata as OTLP resource attributes: the semantic-convention ones the OpenTelemetry Azure resource
+ * detectors set, and the instance name as azure.app_service.instance.name, which
+ * https://github.com/open-telemetry/semantic-conventions/pull/4223 proposes. The Datadog backend turns them back into
+ * the tags of getAzureTagsFromMetadata(). The resource group and site name are part of the resource ID.
+ *
+ * @param {ReturnType<typeof buildMetadata> | undefined} metadata
+ */
+function getAzureResourceAttributesFromMetadata (metadata) {
+  if (metadata === undefined) {
+    return {}
+  }
+  const isFunction = metadata.siteType === 'function'
+  return trimObject({
+    'cloud.provider': 'azure',
+    'cloud.platform': isFunction ? 'azure.functions' : 'azure.app_service',
+    'cloud.resource_id': metadata.resourceID,
+    'cloud.account.id': metadata.subscriptionID,
+    // The semantic conventions' name of the OS is "windows", where os.platform() has "win32"
+    'os.type': metadata.operatingSystem === 'win32' ? 'windows' : metadata.operatingSystem,
+    [isFunction ? 'faas.instance.id' : 'service.instance.id']: metadata.instanceID,
+    'azure.app_service.instance.name': metadata.instanceName,
+  })
+}
+
 module.exports = {
   getAzureAppMetadata,
   getAzureFunctionMetadata,
+  getAzureResourceAttributesFromMetadata,
   getAzureTagsFromMetadata,
 }
