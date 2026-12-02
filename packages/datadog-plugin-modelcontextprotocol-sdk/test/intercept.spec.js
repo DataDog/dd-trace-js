@@ -44,6 +44,13 @@ const SUITES = [
   {
     packageName: '@modelcontextprotocol/sdk',
     subModule: '@modelcontextprotocol/sdk/client',
+    // Only MCP v1 has the client check of task-based tools and a WebSocket transport.
+    v1: true,
+    connectionClosed: { name: 'McpError', code: -32_000, message: /Connection closed/ },
+    /**
+     * @param {Error} reason The abort reason of the signal.
+     */
+    abortError: reason => candidate => candidate === reason,
     load (meta) {
       const sdkDir = sdkRoot(meta.versionMod.getPath('@modelcontextprotocol/sdk/client'))
       const load = file => require(path.join(sdkDir, 'dist/cjs', file))
@@ -55,6 +62,30 @@ const SUITES = [
         StdioClientTransport: load('client/stdio.js').StdioClientTransport,
         StreamableHTTPClientTransport: load('client/streamableHttp.js').StreamableHTTPClientTransport,
         WebSocketClientTransport: load('client/websocket.js').WebSocketClientTransport,
+      }
+    },
+  },
+  {
+    packageName: '@modelcontextprotocol/client',
+    subModule: '@modelcontextprotocol/client',
+    v1: false,
+    connectionClosed: { name: 'SdkError', code: 'CONNECTION_CLOSED', message: /Connection closed/ },
+    // MCP v2 rejects with an SdkError that names the abort reason.
+    /**
+     * @param {Error} reason The abort reason of the signal.
+     */
+    abortError: reason => ({ name: 'SdkError', code: 'REQUEST_TIMEOUT', message: String(reason) }),
+    // The MCP v2 client talks to the latest MCP v1 servers with the same protocol. The instrumentation
+    // under test is only on the client side.
+    load (meta) {
+      const v1 = require('../../../versions/@modelcontextprotocol/sdk')
+      return {
+        ...loadV1Servers(sdkRoot(v1.getPath('@modelcontextprotocol/sdk/client'))),
+        Client: meta.mod.Client,
+        InMemoryTransport: meta.mod.InMemoryTransport,
+        SSEClientTransport: meta.mod.SSEClientTransport,
+        StdioClientTransport: meta.versionMod.get('@modelcontextprotocol/client/stdio').StdioClientTransport,
+        StreamableHTTPClientTransport: meta.mod.StreamableHTTPClientTransport,
       }
     },
   },
@@ -219,7 +250,7 @@ for (const suite of SUITES) {
           .then(() => release())
 
         await Promise.all([
-          assert.rejects(call, { name: 'McpError', code: -32_000, message: /Connection closed/ }),
+          assert.rejects(call, suite.connectionClosed),
           reconnect,
         ])
 
@@ -240,7 +271,7 @@ for (const suite of SUITES) {
         const close = client.close().then(() => release())
 
         await Promise.all([
-          assert.rejects(call, { name: 'McpError', code: -32_000, message: /Connection closed/ }),
+          assert.rejects(call, suite.connectionClosed),
           close,
         ])
         assert.deepStrictEqual(calls, [])
@@ -275,40 +306,43 @@ for (const suite of SUITES) {
         const reason = new Error('aborted by the application')
         const signal = AbortSignal.abort(reason)
 
-        const call = client.callTool({ name: 'echo', arguments: { text: 'aborted' } }, undefined, { signal })
+        const params = { name: 'echo', arguments: { text: 'aborted' } }
+        const call = suite.v1 ? client.callTool(params, undefined, { signal }) : client.callTool(params, { signal })
 
-        await assert.rejects(call, candidate => candidate === reason)
+        await assert.rejects(call, suite.abortError(reason))
         assert.strictEqual(published.length, 0)
       })
 
-      it('publishes no call of a tool that requires task-based execution', async () => {
-        const published = []
-        subscribe(callToolInterceptCh, ctx => published.push(ctx))
-        const taskServer = new sdk.McpServer({ name: 'task-server', version: '1.0.0' }, {
-          capabilities: { tasks: { requests: { tools: { call: {} } } } },
-        })
-        const unused = () => { throw new Error('not used') }
-        taskServer.experimental.tasks.registerToolTask('task_tool', {
-          description: 'Requires a task',
-          inputSchema: { text: sdk.z.string() },
-        }, { createTask: unused, getTask: unused, getTaskResult: unused })
-        const [clientTransport, serverTransport] = sdk.InMemoryTransport.createLinkedPair()
-        await taskServer.connect(serverTransport)
-        const taskClient = new sdk.Client({ name: 'test-client', version: '1.0.0' })
-        await taskClient.connect(clientTransport)
-        await taskClient.listTools()
-
-        try {
-          await assert.rejects(taskClient.callTool({ name: 'task_tool', arguments: { text: 'x' } }), {
-            name: 'McpError',
-            message: /requires task-based execution/,
+      if (suite.v1) {
+        it('publishes no call of a tool that requires task-based execution', async () => {
+          const published = []
+          subscribe(callToolInterceptCh, ctx => published.push(ctx))
+          const taskServer = new sdk.McpServer({ name: 'task-server', version: '1.0.0' }, {
+            capabilities: { tasks: { requests: { tools: { call: {} } } } },
           })
-          assert.strictEqual(published.length, 0)
-        } finally {
-          await taskClient.close()
-          await taskServer.close()
-        }
-      })
+          const unused = () => { throw new Error('not used') }
+          taskServer.experimental.tasks.registerToolTask('task_tool', {
+            description: 'Requires a task',
+            inputSchema: { text: sdk.z.string() },
+          }, { createTask: unused, getTask: unused, getTaskResult: unused })
+          const [clientTransport, serverTransport] = sdk.InMemoryTransport.createLinkedPair()
+          await taskServer.connect(serverTransport)
+          const taskClient = new sdk.Client({ name: 'test-client', version: '1.0.0' })
+          await taskClient.connect(clientTransport)
+          await taskClient.listTools()
+
+          try {
+            await assert.rejects(taskClient.callTool({ name: 'task_tool', arguments: { text: 'x' } }), {
+              name: 'McpError',
+              message: /requires task-based execution/,
+            })
+            assert.strictEqual(published.length, 0)
+          } finally {
+            await taskClient.close()
+            await taskServer.close()
+          }
+        })
+      }
 
       it('publishes the listed tools before the caller gets them', async () => {
         const published = []
@@ -607,16 +641,18 @@ for (const suite of SUITES) {
         assert.deepStrictEqual(Object.keys(info), ['type', 'url'])
       })
 
-      it('reads the URL of a WebSocket transport', async () => {
-        const InMemoryWebSocketTransport = extendWithInMemoryConnection(sdk.WebSocketClientTransport)
-        const url = new URL('wss://mcp.example.com/mcp?token=raw')
+      if (suite.v1) {
+        it('reads the URL of a WebSocket transport', async () => {
+          const InMemoryWebSocketTransport = extendWithInMemoryConnection(sdk.WebSocketClientTransport)
+          const url = new URL('wss://mcp.example.com/mcp?token=raw')
 
-        const info = await publishedTransportInfo(new InMemoryWebSocketTransport(url))
+          const info = await publishedTransportInfo(new InMemoryWebSocketTransport(url))
 
-        assert.strictEqual(info.type, 'websocket')
-        assert.strictEqual(info.url?.href, url.href)
-        assert.deepStrictEqual(Object.keys(info), ['type', 'url'])
-      })
+          assert.strictEqual(info.type, 'websocket')
+          assert.strictEqual(info.url?.href, url.href)
+          assert.deepStrictEqual(Object.keys(info), ['type', 'url'])
+        })
+      }
 
       it('reports a custom transport as unknown', async () => {
         const CustomTransport = extendWithInMemoryConnection(class {})

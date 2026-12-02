@@ -16,8 +16,9 @@ const serverToolRegisteredCh = channel('apm:mcp:server:tool:registered')
 // transport values and the call arguments. A subscriber may set ctx.beforeCall to a function that
 // returns a promise: the call starts when it fulfils, with ctx.arguments, which the subscriber may
 // replace with the params it checked, and a rejection cancels the call. When the connection closes
-// while the promise is pending, the call fails with the ConnectionClosed error of the SDK, as an
-// in-flight call does.
+// while the promise is pending, the call fails with the ConnectionClosed error of the client package,
+// as an in-flight call does. MCP v1 (@modelcontextprotocol/sdk) and MCP v2
+// (@modelcontextprotocol/client) use the same contract.
 const callToolInterceptCh = channel('dd-trace:mcp:callTool:intercept')
 // Published when Client.listTools resolves, before the caller gets the tools.
 const listToolsResultCh = channel('dd-trace:mcp:listTools:result')
@@ -309,6 +310,13 @@ function getTransportInfo (transport) {
 }
 
 /**
+ * @typedef {object} ClientApi What the callTool wrapper uses of one build of an MCP client package.
+ * @property {number} optionsIndex The index of the request options in the arguments of Client.callTool.
+ * @property {() => Error} createConnectionClosedError Returns the error that the build gives an
+ *   in-flight call when its connection closes.
+ */
+
+/**
  * @typedef {object} CallToolInterceptContext
  * @property {object} client
  * @property {unknown} transport
@@ -356,16 +364,16 @@ function createConnectionClosedError (build) {
 // rejection.
 /**
  * @param {Function} callTool
- * @param {string} build
+ * @param {ClientApi} api
  */
-function wrapCallTool (callTool, build) {
+function wrapCallTool (callTool, api) {
   return function callToolWithIntercept () {
     if (!callToolInterceptCh.hasSubscribers) return callTool.apply(this, arguments)
 
     const transport = this?.transport
     // The SDK rejects these calls with its own error before it sends anything. A check would evaluate
     // a call that never runs, and a block would replace the error of the SDK.
-    if (!transport || arguments[2]?.signal?.aborted || isTaskRequired(this, arguments[0])) {
+    if (!transport || arguments[api.optionsIndex]?.signal?.aborted || isTaskRequired(this, arguments[0])) {
       return callTool.apply(this, arguments)
     }
 
@@ -379,7 +387,7 @@ function wrapCallTool (callTool, build) {
 
     return pending.then(() => {
       // The check was for the server of this transport only.
-      if (this.transport !== transport) throw createConnectionClosedError(build)
+      if (this.transport !== transport) throw api.createConnectionClosedError()
       return callTool.apply(this, args)
     })
   }
@@ -418,12 +426,12 @@ function wrapListTools (listTools) {
 
 /**
  * @param {Function|undefined} Client
- * @param {string} build
+ * @param {ClientApi} api
  */
-function wrapClient (Client, build) {
+function wrapClient (Client, api) {
   const prototype = Client?.prototype
   if (typeof prototype?.callTool === 'function') {
-    shimmer.wrap(prototype, 'callTool', callTool => wrapCallTool(callTool, build))
+    shimmer.wrap(prototype, 'callTool', callTool => wrapCallTool(callTool, api))
   }
   if (typeof prototype?.listTools === 'function') shimmer.wrap(prototype, 'listTools', wrapListTools)
   return Client
@@ -438,6 +446,10 @@ function captureTransport (Transport, type) {
 }
 
 for (const build of ['cjs', 'esm']) {
+  // The client loads types.js first, so the McpError class of the build is known when a call fails.
+  /** @type {ClientApi} */
+  const clientApi = { optionsIndex: 2, createConnectionClosedError: () => createConnectionClosedError(build) }
+
   addHook({ name: '@modelcontextprotocol/sdk', versions: SDK_VERSIONS, file: `dist/${build}/types.js` }, exports => {
     const { McpError } = /** @type {{ McpError?: unknown }} */ (exports)
     if (typeof McpError === 'function') mcpErrorClasses.set(build, McpError)
@@ -449,7 +461,7 @@ for (const build of ['cjs', 'esm']) {
     versions: SDK_VERSIONS,
     file: `dist/${build}/client/index.js`,
   }, exports => {
-    wrapClient(/** @type {{ Client?: Function }} */ (exports).Client, build)
+    wrapClient(/** @type {{ Client?: Function }} */ (exports).Client, clientApi)
     return exports
   })
 
@@ -497,4 +509,4 @@ addHook({
   return exports
 })
 
-module.exports = { addTraceContextToRequest, callRequestHandler }
+module.exports = { addTraceContextToRequest, callRequestHandler, captureTransport, wrapClient }
