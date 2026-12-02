@@ -11,7 +11,8 @@ const path = require('node:path')
  */
 const url = /** @type {PlatformAwareUrl} */ (require('node:url'))
 
-// Older Node.js versions ignore the `windows` option and convert file URLs for the current platform
+// Node.js added the `windows` option in v22.1.0 and v20.13.0. Older versions ignore it and convert file URLs for the
+// current platform.
 const canEmulateWindowsPaths = url.fileURLToPath('file:///C:/', { windows: true }) === 'C:\\'
 
 // proxyquire stubs that make the loaded module convert file paths and file URLs as it would on Windows
