@@ -263,6 +263,15 @@ function getAbortError (signal) {
 }
 
 /**
+ * @returns {Error}
+ */
+function createStreamClosedError () {
+  const error = new Error('Test Optimization request stream closed before completing')
+  error.code = 'ERR_STREAM_PREMATURE_CLOSE'
+  return error
+}
+
+/**
  * Buffers a stream once so a Test Optimization exporter request can safely retry it.
  *
  * @param {Readable} data
@@ -281,6 +290,7 @@ function bufferReadable (data, signal, callback) {
   const cleanup = (keepErrorListener = false) => {
     data.removeListener('data', onData)
     data.removeListener('end', onEnd)
+    data.removeListener('close', onClose)
     if (!keepErrorListener) data.removeListener('error', onError)
     signal?.removeEventListener('abort', onAbort)
   }
@@ -312,6 +322,13 @@ function bufferReadable (data, signal, callback) {
     release()
     callback(error)
   }
+  const onClose = () => {
+    if (settled) return
+    settled = true
+    cleanup()
+    release()
+    callback(data.errored || createStreamClosedError())
+  }
   const onAbort = () => {
     if (settled) return
     settled = true
@@ -325,8 +342,17 @@ function bufferReadable (data, signal, callback) {
   data.on('data', onData)
   data.once('end', onEnd)
   data.once('error', onError)
+  data.once('close', onClose)
   signal?.addEventListener('abort', onAbort, { once: true })
-  if (signal?.aborted) onAbort()
+  if (signal?.aborted) {
+    onAbort()
+  } else if (data.destroyed) {
+    settled = true
+    cleanup(true)
+    release()
+    data.once('close', () => data.removeListener('error', onError))
+    callback(data.errored || createStreamClosedError())
+  }
 }
 
 /**
@@ -556,10 +582,15 @@ function requestBuffered (data, options, callback, reservedPayloadSize) {
       }
 
       if (error.code === REQUEST_BUFFER_FULL_CODE) {
+        const retryRemaining = deadline === undefined ? Infinity : deadline - Date.now()
+        if (retryRemaining <= 0) {
+          complete(createBackpressureTimeoutError())
+          return
+        }
         waitingForBackpressure = true
         scheduleBackpressureRetry(
           backpressureWaiter,
-          Math.min(BACKPRESSURE_RETRY_MS, remaining),
+          Math.min(BACKPRESSURE_RETRY_MS, retryRemaining),
           attemptIndex
         )
         return
