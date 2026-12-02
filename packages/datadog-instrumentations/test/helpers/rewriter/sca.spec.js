@@ -50,12 +50,13 @@ describe('rewriter Runtime SCA targets', () => {
 
   /**
    * @param {object[]} table
+   * @param {Record<string, object>} [stubs]
    */
-  function createRewriter (table) {
+  function createRewriter (table, stubs = {}) {
     const scaTargets = proxyquire('../../../src/helpers/rewriter/sca-targets', {
       './sca-instrumentations.json': table,
     })
-    return proxyquire('../../../src/helpers/rewriter', { './sca-targets': scaTargets })
+    return proxyquire('../../../src/helpers/rewriter', { './sca-targets': scaTargets, ...stubs })
   }
 
   /**
@@ -196,6 +197,33 @@ describe('rewriter Runtime SCA targets', () => {
       version: '1.2.3',
       filePath: 'index.js',
       channelNames: ['missing'],
+    }])
+  })
+
+  it('keeps the original code when the transformer no longer declares its diagnostics channel import', () => {
+    const { publishEntry } = require('../../../src/helpers/rewriter/transforms/entry')
+    const failures = record('dd-trace:sca:rewrite:failed')
+    const rewriter = createRewriter([
+      entry('declared', { functionName: 'declared' }),
+      entry('arrow', { expressionName: 'arrow' }),
+    ], {
+      // Stands in for a code-transformer version that renames or drops the import this transform builds on.
+      './transforms/entry': {
+        publishEntry: (state, ...args) =>
+          publishEntry({ ...state, transforms: { ...state.transforms, tracingChannelImport () {} } }, ...args),
+      },
+    })
+
+    const rewritten = rewriter.rewrite(source, filename, 'commonjs')
+    const { arrow } = load(rewritten)
+
+    assert.strictEqual(rewritten.slice(0, source.length), source)
+    assert.strictEqual(arrow(2), 4)
+    assert.deepStrictEqual(failures, [{
+      moduleName: 'test-sca',
+      version: '1.2.3',
+      filePath: 'index.js',
+      channelNames: ['declared', 'arrow'],
     }])
   })
 

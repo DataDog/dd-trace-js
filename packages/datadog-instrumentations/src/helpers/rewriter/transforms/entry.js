@@ -1,5 +1,7 @@
 'use strict'
 
+const assert = require('node:assert')
+
 const { parse } = require('../compiler')
 
 const functionTypes = new Set(['ArrowFunctionExpression', 'FunctionDeclaration', 'FunctionExpression'])
@@ -56,6 +58,8 @@ function declareChannel (state, program, channelVariable) {
   const index = program.body.findIndex(child =>
     child.declarations?.[0]?.id?.properties?.[0]?.value?.name === 'tr_ch_apm_tracingChannel'
   )
+
+  assert.notStrictEqual(index, -1, 'publishEntry: diagnostics channel import not found')
   const channelName = JSON.stringify(`orchestrion:${state.module.name}:${state.channelName}`)
 
   program.body.splice(index + 1, 0, parse(`const ${channelVariable} = tr_ch_apm_dc.channel(${channelName})`).body[0])
