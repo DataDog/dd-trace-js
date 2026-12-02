@@ -4,13 +4,15 @@
 
 require('dd-trace/init')
 
+const { setImmediate } = require('node:timers/promises')
+
 const DataLoader = require('dataloader')
 
 const loader = new DataLoader(keys => Promise.resolve(keys), { name: 'cjs-users' })
 
 async function run () {
   await loader.load('key')
-  await new Promise(resolve => setImmediate(resolve))
+  await setImmediate()
 }
 
 run().catch(error => {
