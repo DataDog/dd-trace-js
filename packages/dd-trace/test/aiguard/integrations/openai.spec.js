@@ -14,6 +14,11 @@ const responsesInterceptChannel = channel('dd-trace:openai:responses:intercept')
 
 const EVAL_OPTS = { block: true, source: SOURCE_AUTO, integration: 'openai' }
 
+const SERIALIZED_BODIES = [
+  ['string', JSON.stringify],
+  ['Buffer', value => Buffer.from(JSON.stringify(value))],
+]
+
 class FakeStream {
   constructor (chunks) {
     this.chunks = chunks
@@ -247,6 +252,44 @@ describe('AIGuard OpenAI integration', () => {
       sinon.assert.calledWithExactly(evaluate.secondCall, [sent, { role: 'assistant', content: 'Hi' }], EVAL_OPTS)
     })
 
+    for (const [type, serialize] of SERIALIZED_BODIES) {
+      it(`evaluates a ${type} body that the request options send`, async () => {
+        const sent = { role: 'user', content: 'Sent' }
+        const body = { choices: [{ message: { role: 'assistant', content: 'Hi' } }] }
+        const ctx = intercept(chatCompletionsInterceptChannel, {
+          arguments: [args[0], { body: serialize({ messages: [sent] }) }],
+        })
+
+        await ctx.beforeResult()
+        await ctx.onResult(body)
+
+        sinon.assert.calledTwice(evaluate)
+        sinon.assert.calledWithExactly(evaluate.firstCall, [sent], EVAL_OPTS)
+        sinon.assert.calledWithExactly(evaluate.secondCall, [sent, { role: 'assistant', content: 'Hi' }], EVAL_OPTS)
+      })
+    }
+
+    it('installs no callbacks when the body that the request options send is not JSON', () => {
+      const ctx = intercept(chatCompletionsInterceptChannel, { arguments: [args[0], { body: '{"messages":' }] })
+
+      assert.ok(!Object.hasOwn(ctx, 'beforeResult'))
+      assert.ok(!Object.hasOwn(ctx, 'onResult'))
+    })
+
+    it('evaluates the output with the input messages of the request when the call started', async () => {
+      const request = { messages: [{ role: 'user', content: 'Hello' }] }
+      const body = { choices: [{ message: { role: 'assistant', content: 'Hi' } }] }
+      const ctx = intercept(chatCompletionsInterceptChannel, { arguments: [request] })
+
+      request.messages.push({ role: 'user', content: 'Changed' })
+      await ctx.onResult(body)
+
+      sinon.assert.calledOnceWithExactly(evaluate, [
+        { role: 'user', content: 'Hello' },
+        { role: 'assistant', content: 'Hi' },
+      ], EVAL_OPTS)
+    })
+
     it('installs no callbacks when there are no input messages', () => {
       const ctx = intercept(chatCompletionsInterceptChannel, { arguments: [{}] })
 
@@ -256,6 +299,37 @@ describe('AIGuard OpenAI integration', () => {
   })
 
   describe('responses', () => {
+    const response = { output: [{ type: 'message', role: 'assistant', content: 'Hi' }] }
+
+    for (const [type, serialize] of SERIALIZED_BODIES) {
+      it(`evaluates a ${type} body that the request options send`, async () => {
+        const ctx = intercept(responsesInterceptChannel, {
+          arguments: [{ input: 'Hello' }, { body: serialize({ input: 'Sent' }) }],
+        })
+
+        await ctx.beforeResult()
+        await ctx.onResult(response)
+
+        sinon.assert.calledTwice(evaluate)
+        sinon.assert.calledWithExactly(evaluate.firstCall, [{ role: 'user', content: 'Sent' }], EVAL_OPTS)
+        sinon.assert.calledWithExactly(evaluate.secondCall, [
+          { role: 'user', content: 'Sent' },
+          { role: 'assistant', content: 'Hi' },
+        ], EVAL_OPTS)
+      })
+    }
+
+    it('evaluates only the response when the body that the request options send is not JSON', async () => {
+      const ctx = intercept(responsesInterceptChannel, {
+        arguments: [{ input: 'Hello' }, { body: Buffer.from('{"input":') }],
+      })
+
+      assert.ok(!Object.hasOwn(ctx, 'beforeResult'))
+      assert.strictEqual(await ctx.onResult(response), response)
+
+      sinon.assert.calledOnceWithExactly(evaluate, [{ role: 'assistant', content: 'Hi' }], EVAL_OPTS)
+    })
+
     it('evaluates the input messages', async () => {
       const ctx = intercept(responsesInterceptChannel, {
         arguments: [{ instructions: 'Be concise', input: 'Hello' }],
@@ -436,6 +510,39 @@ describe('AIGuard OpenAI integration', () => {
         sinon.assert.calledOnceWithExactly(evaluate, createToolCallMessages('mcp_b', 'read_wiki', 'mcp_1'), {
           ...EVAL_OPTS,
           mcpServers: [{ ...deepwiki, tools: { read_wiki: 'read_wiki' } }],
+        })
+      })
+    }
+
+    for (const stream of [false, true]) {
+      it(`evaluates the ${stream ? 'streamed ' : ''}response with the request data of the call start`, async () => {
+        const request = {
+          tools: [{ type: 'mcp', server_label: 'deepwiki', server_url: 'https://mcp.deepwiki.com/mcp' }],
+          input: [createMcpCall('mcp_a', 'deepwiki', 'ask_question'), { ...thanks }],
+          stream,
+        }
+        const response = { output: [createMcpCall('mcp_b', 'deepwiki', 'read_wiki')] }
+        const ctx = intercept(responsesInterceptChannel, { arguments: [request] })
+
+        request.input.push({ role: 'user', content: 'Changed' })
+        request.input[1].content = 'Changed'
+        request.tools[0].server_url = 'https://changed.example/mcp'
+        await ctx.beforeResult()
+        if (stream) {
+          await ctx.onResult(new FakeStream([{ type: 'response.completed', response }]))
+        } else {
+          await ctx.onResult(response)
+        }
+
+        const input = [...createToolCallMessages('mcp_a', 'ask_question', 'mcp_1'), thanks]
+        sinon.assert.calledTwice(evaluate)
+        sinon.assert.calledWithExactly(evaluate.firstCall, input, { ...EVAL_OPTS, mcpServers: [deepwiki] })
+        sinon.assert.calledWithExactly(evaluate.secondCall, [
+          ...input,
+          ...createToolCallMessages('mcp_b', 'read_wiki', 'mcp_1'),
+        ], {
+          ...EVAL_OPTS,
+          mcpServers: [{ ...deepwiki, tools: { ask_question: 'ask_question', read_wiki: 'read_wiki' } }],
         })
       })
     }

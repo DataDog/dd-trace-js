@@ -2,7 +2,9 @@
 
 const { channel } = require('dc-polyfill')
 
+const log = require('../../log')
 const {
+  captureResponsesRequest,
   getChatCompletionsInputMessages,
   getChatCompletionsOutputMessages,
   getResponsesInputEvaluation,
@@ -17,6 +19,8 @@ const { interceptStream } = require('./stream')
 
 const chatCompletionsInterceptChannel = channel('dd-trace:openai:chat.completions:intercept')
 const responsesInterceptChannel = channel('dd-trace:openai:responses:intercept')
+
+const utf8Decoder = new TextDecoder()
 
 let isEnabled = false
 let aiguard
@@ -61,13 +65,21 @@ function disable () {
 
 /**
  * Returns the request body that the OpenAI SDK sends: a body in the request options replaces the
- * first argument.
+ * first argument, and the SDK sends a string or binary body as it is.
  *
  * @param {Array<object>} args The arguments of the SDK method.
- * @returns {object}
+ * @returns {object|undefined} undefined when the body is not JSON.
  */
 function getEffectiveRequest ([params, options]) {
-  return options?.body ?? params
+  const body = options?.body ?? params
+  const isBinary = ArrayBuffer.isView(body) || body instanceof ArrayBuffer
+  if (typeof body !== 'string' && !isBinary) return body
+
+  try {
+    return JSON.parse(isBinary ? utf8Decoder.decode(body) : body)
+  } catch (error) {
+    log.debug('AIGuard: unable to parse the OpenAI request body: %s', error.message)
+  }
 }
 
 function onChatCompletions (ctx) {
@@ -125,10 +137,10 @@ function getEvaluateOptions (mcpServers) {
 }
 
 function onResponses (ctx) {
-  const request = getEffectiveRequest(ctx.arguments)
+  const request = captureResponsesRequest(getEffectiveRequest(ctx.arguments), mcpEnabled)
 
   // A saved prompt can have no input message, and its response is still evaluated.
-  const input = getResponsesInputEvaluation(request, mcpEnabled)
+  const input = getResponsesInputEvaluation(request)
   if (input) {
     let inputEvaluation
     ctx.beforeResult = () => {
@@ -150,7 +162,7 @@ function onResponses (ctx) {
       outputEvaluation ??= interceptStream(body, chunks => {
         if (!isEnabled) return
         const output = decode(
-          () => getStreamedResponsesOutputEvaluation(request, chunks, mcpEnabled),
+          () => getStreamedResponsesOutputEvaluation(request, chunks),
           null,
           'AIGuard: unable to decode the streamed OpenAI response: %s'
         )
@@ -161,7 +173,7 @@ function onResponses (ctx) {
     }
 
     const output = decode(
-      () => getResponsesOutputEvaluation(request, body, mcpEnabled),
+      () => getResponsesOutputEvaluation(request, body),
       null,
       'AIGuard: unable to decode OpenAI response body: %s'
     )

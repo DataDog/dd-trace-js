@@ -8,6 +8,10 @@ const { FILE_FALLBACK, IMAGE_FALLBACK, stringifyOrEmpty } = require('./utils')
  * @typedef {import('../../../../../index').aiguard.McpServer} McpServer
  * @typedef {{ messages: Array<object>, mcpServers?: McpServer[] }} Evaluation The messages of one
  *   evaluation, with the MCP servers that their tool calls reference.
+ * @typedef {object} ResponsesRequest What the evaluations of a `responses.create` call read from its request.
+ * @property {Array<object>} messages The input messages.
+ * @property {HostedServers} [servers] The servers of the input MCP tool calls, when MCP is enabled.
+ * @property {boolean} hasTools Whether the request has tools.
  */
 
 const OPENAI_RESPONSE_TOOL_CALL_TYPES = new Set([
@@ -38,16 +42,17 @@ const OPENAI_RESPONSE_TOOL_OUTPUT_TYPES = new Set([
  * Each mcp_call item references its server by label.
  */
 class HostedServers {
-  #tools
-  /** @type {Map<string, ClientServer>|undefined} */
+  /** @type {Map<string, ClientServer>} */
   #serversByLabel
   #requestServers = new RequestServers()
+  /** @type {Array<[string, string]>} The label and the tool name of each MCP tool call, in order. */
+  #calls = []
 
   /**
-   * @param {unknown} tools The tools of the request.
+   * @param {Map<string, ClientServer>} serversByLabel
    */
-  constructor (tools) {
-    this.#tools = tools
+  constructor (serversByLabel) {
+    this.#serversByLabel = serversByLabel
   }
 
   /**
@@ -58,18 +63,26 @@ class HostedServers {
    * @returns {string|undefined} undefined when the label is not a name.
    */
   reference (label, name) {
-    // Most calls have no MCP tool call, so the tools are only read for the first one.
-    this.#serversByLabel ??= collectHostedServers(this.#tools)
+    this.#calls.push([label, name])
 
-    let server = this.#serversByLabel.get(label)
-    if (!server) {
-      // A continuation that does not resend the tools identifies the server by its label alone.
-      server = createProviderServer(label)
-      if (!server) return
-      this.#serversByLabel.set(server.name, server)
-    }
+    // A continuation that does not resend the tools identifies the server by its label alone.
+    const server = this.#serversByLabel.get(label) ?? createProviderServer(label)
+    if (!server) return
     // OpenAI exposes hosted MCP tools to the model under their original name.
     return this.#requestServers.reference(server, name, name)
+  }
+
+  /**
+   * Returns servers that have referenced the same tool calls, so that the next calls of another
+   * evaluation get the IDs that follow.
+   *
+   * @param {Map<string, ClientServer>} [serversByLabel] The servers to use instead of these.
+   * @returns {HostedServers}
+   */
+  fork (serversByLabel = this.#serversByLabel) {
+    const servers = new HostedServers(serversByLabel)
+    for (const [label, name] of this.#calls) servers.reference(label, name)
+    return servers
   }
 
   /**
@@ -335,16 +348,28 @@ function getStreamedChatCompletionsOutputMessages (chunks) {
 }
 
 /**
+ * Reads what the evaluations of a `responses.create` call need from its request when the call
+ * starts, so that a change of the request object during the call does not change them.
+ *
+ * @param {object|undefined} request The request body that the SDK sends, undefined when unknown.
+ * @param {boolean} mcpEnabled Whether to identify the MCP servers of MCP tool calls.
+ * @returns {ResponsesRequest}
+ */
+function captureResponsesRequest (request, mcpEnabled) {
+  const hasTools = Array.isArray(request?.tools)
+  const servers = mcpEnabled ? new HostedServers(collectHostedServers(request?.tools)) : undefined
+  const messages = getResponsesInputMessages(request, servers) ?? []
+  return { messages, servers, hasTools }
+}
+
+/**
  * Builds the evaluation of the input of a `responses.create` call.
  *
- * @param {object} request The request body that the SDK sends.
- * @param {boolean} mcpEnabled Whether to identify the MCP servers of MCP tool calls.
+ * @param {ResponsesRequest} request
  * @returns {Evaluation|undefined} undefined when the request has no input message.
  */
-function getResponsesInputEvaluation (request, mcpEnabled) {
-  const servers = mcpEnabled ? new HostedServers(request.tools) : undefined
-  const messages = getResponsesInputMessages(request, servers)
-  if (messages) return createEvaluation(messages, servers)
+function getResponsesInputEvaluation ({ messages, servers }) {
+  if (messages.length) return createEvaluation(messages, servers)
 }
 
 /**
@@ -352,31 +377,26 @@ function getResponsesInputEvaluation (request, mcpEnabled) {
  * without tools, as with a saved prompt, takes its hosted MCP servers from the tools that the
  * response echoes.
  *
- * @param {object} request The request body that the SDK sends.
+ * @param {ResponsesRequest} request
  * @param {object|undefined} response The parsed response body.
- * @param {boolean} mcpEnabled Whether to identify the MCP servers of MCP tool calls.
  * @returns {Evaluation|undefined} undefined when the response has no output message.
  */
-function getResponsesOutputEvaluation (request, response, mcpEnabled) {
-  const tools = Array.isArray(request.tools) ? request.tools : response?.tools
-  const servers = mcpEnabled ? new HostedServers(tools) : undefined
-
-  // The input first, so that the servers are numbered in the order of the conversation.
-  const input = getResponsesInputMessages(request, servers) ?? []
-  const output = getResponsesOutputMessages(response, servers)
-  if (output.length) return createEvaluation([...input, ...output], servers)
+function getResponsesOutputEvaluation ({ messages, servers, hasTools }, response) {
+  // The input calls first, so that the servers are numbered in the order of the conversation.
+  const outputServers = servers?.fork(hasTools ? undefined : collectHostedServers(response?.tools))
+  const output = getResponsesOutputMessages(response, outputServers)
+  if (output.length) return createEvaluation([...messages, ...output], outputServers)
 }
 
 /**
  * Builds the evaluation of the final response snapshot of a Responses API stream.
  *
- * @param {object} request The request body that the SDK sends.
+ * @param {ResponsesRequest} request
  * @param {Array<object>} chunks
- * @param {boolean} mcpEnabled Whether to identify the MCP servers of MCP tool calls.
  * @returns {Evaluation|undefined} undefined when the response has no output message.
  */
-function getStreamedResponsesOutputEvaluation (request, chunks, mcpEnabled) {
-  return getResponsesOutputEvaluation(request, chunks.at(-1)?.response, mcpEnabled)
+function getStreamedResponsesOutputEvaluation (request, chunks) {
+  return getResponsesOutputEvaluation(request, chunks.at(-1)?.response)
 }
 
 /**
@@ -557,6 +577,7 @@ module.exports = {
   getChatCompletionsOutputMessages,
   convertOpenAIResponseItemsToMessages,
   convertOpenAIResponsePromptToMessages,
+  captureResponsesRequest,
   getResponsesInputEvaluation,
   getResponsesInputMessages,
   getResponsesOutputEvaluation,

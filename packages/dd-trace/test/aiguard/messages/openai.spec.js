@@ -5,6 +5,7 @@ const { describe, it } = require('mocha')
 
 const {
   normalizeOpenAIChatMessages,
+  captureResponsesRequest,
   convertOpenAIResponseItemsToMessages,
   convertOpenAIResponsePromptToMessages,
   getResponsesInputMessages,
@@ -511,7 +512,7 @@ describe('aiguard/messages/openai', () => {
         },
       }]
 
-      assert.deepStrictEqual(getStreamedResponsesOutputEvaluation({}, chunks, false), {
+      assert.deepStrictEqual(getStreamedResponsesOutputEvaluation(captureResponsesRequest({}, false), chunks), {
         messages: [{ role: 'assistant', content: 'Hello' }],
       })
     })
