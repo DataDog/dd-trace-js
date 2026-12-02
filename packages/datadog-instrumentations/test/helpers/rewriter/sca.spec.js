@@ -5,7 +5,7 @@ const { spawnSync } = require('node:child_process')
 const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
 const Module = require('node:module')
 const { tmpdir } = require('node:os')
-const { join, resolve } = require('node:path')
+const { dirname, join, resolve } = require('node:path')
 const { pathToFileURL } = require('node:url')
 
 const { channel } = require('dc-polyfill')
@@ -61,12 +61,13 @@ describe('rewriter Runtime SCA targets', () => {
 
   /**
    * @param {string} code
+   * @param {string} [file]
    */
-  function load (code) {
-    const mod = new Module(filename, module)
-    mod.filename = filename
-    mod.paths = Module._nodeModulePaths(packageDirectory)
-    mod._compile(code, filename)
+  function load (code, file = filename) {
+    const mod = new Module(file, module)
+    mod.filename = file
+    mod.paths = Module._nodeModulePaths(dirname(file))
+    mod._compile(code, file)
     return mod.exports
   }
 
@@ -183,7 +184,7 @@ describe('rewriter Runtime SCA targets', () => {
     assert.strictEqual(entries.length, 1)
   })
 
-  it('keeps the original code and publishes every vulnerable function when the rewrite fails', () => {
+  it('keeps the original code and publishes every vulnerable function when none of them is found', () => {
     const failures = record('dd-trace:sca:rewrite:failed')
     const rewriter = createRewriter([entry('missing', { functionName: 'missing' })])
 
@@ -225,6 +226,58 @@ describe('rewriter Runtime SCA targets', () => {
       filePath: 'index.js',
       channelNames: ['declared', 'arrow'],
     }])
+  })
+
+  it('publishes every vulnerable function when the rewrite fails after instrumenting some of them', () => {
+    const { publishEntry } = require('../../../src/helpers/rewriter/transforms/entry')
+    const failures = record('dd-trace:sca:rewrite:failed')
+    const entries = record('orchestrion:test-sca:declared')
+    const rewriter = createRewriter([
+      entry('declared', { functionName: 'declared' }),
+      entry('arrow', { expressionName: 'arrow' }),
+    ], {
+      // `declared` is instrumented before the transform of `arrow` throws.
+      './transforms/entry': {
+        publishEntry (state, ...args) {
+          if (state.channelName === 'arrow') throw new Error('transform failed')
+          return publishEntry(state, ...args)
+        },
+      },
+    })
+
+    const rewritten = rewriter.rewrite(source, filename, 'commonjs')
+    const { declared } = load(rewritten)
+    declared('a')
+
+    assert.strictEqual(rewritten.slice(0, source.length), source)
+    assert.strictEqual(entries.length, 0)
+    assert.deepStrictEqual(failures, [{
+      moduleName: 'test-sca',
+      version: '1.2.3',
+      filePath: 'index.js',
+      channelNames: ['declared', 'arrow'],
+    }])
+  })
+
+  it('rewrites targets of scoped packages, also from Windows paths', () => {
+    const scopedFilename = resolve(__dirname, 'node_modules', '@test-sca', 'scoped', 'lib', 'index.js')
+    const scopedSource = readFileSync(scopedFilename, 'utf8')
+    const rewriter = createRewriter([{
+      module: { name: '@test-sca/scoped', versionRange: '>=1.0.0', filePath: 'lib/index.js' },
+      functionQuery: { functionName: 'scoped' },
+      channelName: 'scoped',
+    }])
+    const entries = record('orchestrion:@test-sca/scoped:scoped')
+
+    const { scoped } = load(rewriter.rewrite(scopedSource, scopedFilename, 'commonjs'), scopedFilename)
+    const windowsFilename = scopedFilename.replaceAll('/', '\\')
+    const { scoped: scopedFromWindowsPath } =
+      load(rewriter.rewrite(scopedSource, windowsFilename, 'commonjs'), scopedFilename)
+
+    scoped(1)
+    assert.strictEqual(entries.length, 1)
+    scopedFromWindowsPath(1)
+    assert.strictEqual(entries.length, 2)
   })
 
   it('publishes the failures of targets that end in a line comment without a newline', async () => {
