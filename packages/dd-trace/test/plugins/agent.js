@@ -112,6 +112,7 @@ const TRACKED_NON_PREFIX_ENV_NAMES = new Set([
   'NYC_CONFIG',
   // instrumentation reads at module load / hot path
   'DATABASE_URL',
+  'NODE_ENV',
   'NODE_OPTIONS',
   'UV_THREADPOOL_SIZE',
 ])

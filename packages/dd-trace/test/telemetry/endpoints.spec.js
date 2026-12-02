@@ -352,9 +352,21 @@ describe('endpoints telemetry', () => {
         }
         publishNextRoute({ page: '/_not-found/page', isAppPath: true, kind: 'APP_PAGE', pathname: '/_not-found' })
         publishNextRoute({ page: '/_global-error/page', isAppPath: true, kind: 'APP_PAGE', pathname: '/_global-error' })
+        publishNextRoute({
+          page: '/%5Fhealth/route',
+          isAppPath: true,
+          kind: 'APP_ROUTE',
+          pathname: '/_health',
+          userland: { GET () {} },
+        })
+        publishNextRoute({ page: '/%5Fstatus/page', isAppPath: true, kind: 'APP_PAGE', pathname: '/_status' })
         publishNextRoute({ page: '/4040', isAppPath: false })
 
-        assert.deepStrictEqual(flushResources(), [['GET /4040', 'HEAD /4040']])
+        assert.deepStrictEqual(flushResources(), [[
+          'GET /_health', 'HEAD /_health',
+          'GET /_status', 'HEAD /_status',
+          'GET /4040', 'HEAD /4040',
+        ]])
       })
 
       it('should ignore invalid routes', () => {

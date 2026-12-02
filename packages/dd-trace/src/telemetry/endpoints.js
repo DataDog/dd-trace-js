@@ -114,7 +114,15 @@ function onExpressRoute ({ method, path }) {
 }
 
 const NEXT_HANDLER_METHODS = ['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'DELETE', 'PATCH']
-const NEXT_INTERNAL_PAGE = /^\/(?:_|404$|500$)/
+const NEXT_INTERNAL_PAGES = new Set([
+  '/_app',
+  '/_document',
+  '/_error',
+  '/_not-found',
+  '/_global-error',
+  '/404',
+  '/500',
+])
 const NEXT_PAGES_API = /^\/api(?:\/|$)/
 
 /**
@@ -150,7 +158,7 @@ function onNextRoute (route) {
   const isAppPath = route.isAppPath === true
   const isRouteHandler = isAppPath && route.kind === 'APP_ROUTE'
   const path = isAppPath ? route.pathname : route.page
-  if (typeof path !== 'string' || NEXT_INTERNAL_PAGE.test(path) || nextRoutes.get(path) === true) return
+  if (typeof path !== 'string' || NEXT_INTERNAL_PAGES.has(path) || nextRoutes.get(path) === true) return
 
   let methods
   try {

@@ -3,6 +3,7 @@
 const { isNativeError } = require('node:util').types
 
 const shimmer = require('../../datadog-shimmer')
+const { getEnvironmentVariable } = require('../../dd-trace/src/config/helper')
 const nomenclature = require('../../dd-trace/src/service-naming')
 const spanEndingHook = require('../../dd-trace/src/opentelemetry/span-ending-hook')
 const {
@@ -559,10 +560,18 @@ function instrumentRouteModule (RouteModule, wrappers, handleErrors) {
 // loadComponents runs on every request, so each page is published once rather than chaining every load.
 const publishedPages = new Set()
 
+/**
+ * @param {string | undefined} page
+ * @param {boolean | undefined} isAppPath
+ */
+function loadedPageKey (page, isAppPath) {
+  return `${isAppPath === true ? 'app' : 'pages'}:${page}`
+}
+
 /** @param {{ page?: string, isAppPath?: boolean, routeModule?: { definition?: object } } | undefined} components */
 function publishLoadedRoute (components) {
   const routeModule = components?.routeModule
-  publishedPages.add(components?.page)
+  publishedPages.add(loadedPageKey(components?.page, components?.isAppPath))
   routeAddedChannel.publish({
     page: components?.page,
     isAppPath: components?.isAppPath,
@@ -736,7 +745,14 @@ addHook({
 addHook({ name: 'next', versions: ['>=15'], file: 'dist/server/load-components.js' }, loadComponents =>
   shimmer.wrap(loadComponents, 'loadComponents', load => function (options) {
     const components = load.apply(this, arguments)
-    if (!routeAddedChannel.hasSubscribers || options?.isDev || publishedPages.has(options?.page)) return components
+    // Next.js 15.0 omits `options.isDev` and checks NODE_ENV itself in `dist/server/require.js`.
+    if (
+      !routeAddedChannel.hasSubscribers ||
+      (options?.isDev ?? getEnvironmentVariable('NODE_ENV') === 'development') ||
+      publishedPages.has(loadedPageKey(options?.page, options?.isAppPath))
+    ) {
+      return components
+    }
     return components.then(publishLoadedRoute)
   }, { replaceGetter: true }))
 

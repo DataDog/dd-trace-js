@@ -56,7 +56,7 @@ describe('Next.js endpoint collection hooks', () => {
      * @param {object | undefined} components
      * @param {object} [options]
      */
-    async function load (components, options = { page: components?.page }) {
+    async function load (components, options = { page: components?.page, isAppPath: components?.isAppPath }) {
       const loadComponents = sinon.stub().resolves(components)
       const instrumented = instrumentLoadComponents(loadComponents)
       const loaded = await instrumented.loadComponents(options)
@@ -106,14 +106,77 @@ describe('Next.js endpoint collection hooks', () => {
 
       const later = Promise.resolve(components)
       const instrumented = instrumentLoadComponents(() => later)
-      assert.strictEqual(instrumented.loadComponents({ page: '/once' }), later)
+      assert.strictEqual(instrumented.loadComponents({ page: '/once', isAppPath: false }), later)
       sinon.assert.calledOnce(onRoute)
     })
 
+    it('deduplicates pages and app routes independently when they share a manifest key', async () => {
+      const pagesComponents = {
+        page: '/foo/page',
+        isAppPath: false,
+        routeModule: { definition: { kind: 'PAGES', page: '/foo/page', pathname: '/foo/page' } },
+      }
+      const appComponents = {
+        page: '/foo/page',
+        isAppPath: true,
+        routeModule: { definition: { kind: 'APP_PAGE', page: '/foo/page', pathname: '/foo' } },
+      }
+
+      await load(pagesComponents)
+      await load(appComponents)
+
+      assert.deepStrictEqual(onRoute.getCalls().map(call => call.args[0]), [
+        { page: '/foo/page', isAppPath: false, kind: 'PAGES', pathname: '/foo/page', userland: undefined },
+        { page: '/foo/page', isAppPath: true, kind: 'APP_PAGE', pathname: '/foo', userland: undefined },
+      ])
+
+      const laterPages = Promise.resolve(pagesComponents)
+      const laterApp = Promise.resolve(appComponents)
+      const instrumentedPages = instrumentLoadComponents(() => laterPages)
+      const instrumentedApp = instrumentLoadComponents(() => laterApp)
+      assert.strictEqual(instrumentedPages.loadComponents({ page: '/foo/page', isAppPath: false }), laterPages)
+      assert.strictEqual(instrumentedApp.loadComponents({ page: '/foo/page', isAppPath: true }), laterApp)
+      sinon.assert.calledTwice(onRoute)
+    })
+
     it('does not publish from a development server', async () => {
-      await load({ page: '/dev', isAppPath: false }, { page: '/dev', isDev: true })
+      await load({ page: '/dev', isAppPath: false }, { page: '/dev', isAppPath: false, isDev: true })
 
       sinon.assert.notCalled(onRoute)
+    })
+
+    it('falls back to NODE_ENV when options.isDev is omitted (Next.js 15.0)', async () => {
+      const originalNodeEnv = process.env.NODE_ENV
+      try {
+        // Dev mode (including static-paths-worker without next-dev-server) does not publish.
+        process.env.NODE_ENV = 'development'
+        await load(
+          { page: '/dev-worker/[id]', isAppPath: false },
+          { distDir: '/app/.next', page: '/dev-worker/[id]', isAppPath: false }
+        )
+        sinon.assert.notCalled(onRoute)
+
+        // Explicit options.isDev=false takes precedence when provided (Next.js 15.4+/16.x).
+        await load(
+          { page: '/prod-explicit', isAppPath: false },
+          { distDir: '/app/.next', page: '/prod-explicit', isAppPath: false, isDev: false }
+        )
+        sinon.assert.calledOnce(onRoute)
+
+        // Later Next.js 15.0 production loads in the same process still publish.
+        process.env.NODE_ENV = 'production'
+        await load(
+          { page: '/prod-after-dev', isAppPath: false },
+          { distDir: '/app/.next', page: '/prod-after-dev', isAppPath: false }
+        )
+        sinon.assert.calledTwice(onRoute)
+      } finally {
+        if (originalNodeEnv === undefined) {
+          delete process.env.NODE_ENV
+        } else {
+          process.env.NODE_ENV = originalNodeEnv
+        }
+      }
     })
 
     it('does not chain the load without subscribers', () => {
