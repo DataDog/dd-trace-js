@@ -4,7 +4,7 @@ const { readFileSync, writeFileSync } = require('node:fs')
 const { resolve } = require('node:path')
 
 const prepareManifest = require('../../packages/dd-trace/src/config/prepare-core-manifest')
-const { request } = require('../../packages/dd-trace/src/config/startup')
+const { openResolver, request } = require('../../packages/dd-trace/src/config/startup')
 const { DD_MAJOR } = require('../../version')
 
 const directory = resolve(__dirname, '../../packages/dd-trace/src/config')
@@ -26,20 +26,14 @@ writeFileSync(resolve(directory, 'core-config-transforms.json'), JSON.stringify(
  * @param {object[]} bindings
  */
 function compileDefaults (path, bindings) {
-  let extras
-  try {
-    extras = require('@datadog/libdatadog-extras')
-  } catch (error) {
-    if (error.code !== 'MODULE_NOT_FOUND') {
-      throw error
-    }
+  const resolver = openResolver({
+    debug (message, detail) {
+      throw new Error(message.replace('%s', detail))
+    },
+  })
+  if (resolver === undefined) {
     return
   }
-  const native = extras.maybeLoad('config_core')
-  if (native === undefined) {
-    return
-  }
-  const resolver = new native.JsConfigResolver()
   let snapshot = request(resolver, {
     operation: 'initialize',
     manifest: { kind: 'path', value: path },

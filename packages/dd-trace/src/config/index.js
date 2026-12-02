@@ -37,7 +37,9 @@ const {
   getEnvironmentVariable,
   getEnvironmentVariables,
   getStableConfigSources,
+  getStartupEnvironment,
   getValueFromEnvSources,
+  hasDeprecatedSettings,
 } = require('./helper')
 const {
   defaults,
@@ -51,7 +53,14 @@ const {
 } = require('./defaults')
 const { normalizeService } = require('./normalize-service')
 const { programmaticTypeCoercions, transformers } = require('./parsers')
-const { createStartupSession, decodeValue, getCoreArtifacts, hasStartupResolver, resolveStartup } = require('./startup')
+const {
+  createStartupSession,
+  decodeValue,
+  getCoreArtifacts,
+  hasStartupResolver,
+  resolveInitialConfig,
+  resolveStartup,
+} = require('./startup')
 
 const rfdc = createRfdc({
   proto: false,
@@ -121,6 +130,7 @@ const configUpdateChannel = channel('datadog:config:update')
 // An entry that is undefined means it is the default value.
 /** @type {Map<ConfigPath, TelemetrySource>} */
 const trackedConfigOrigins = new Map()
+const emptyOptions = Object.freeze({})
 
 // ChangeTracker tracks the changes to the config up to programmatic options (code).
 /** @type {ChangeTracker} */
@@ -171,14 +181,15 @@ function get (object, path) {
  * @param {unknown} [rawValue]
  * @param {TelemetrySource} [source]
  * @param {string} [configId]
+ * @param {import('./startup').ConfigurationRecord} [record]
  */
-function setAndTrack (config, name, value, rawValue = value, source = 'calculated', configId) {
+function setAndTrack (config, name, value, rawValue = value, source = 'calculated', configId, record) {
   // envs can not be undefined
   if (value == null) {
     // TODO: This works as before while ignoring undefined programmatic options is not ideal.
     if (source !== 'default') {
       if (rawValue !== value) {
-        generateTelemetry(rawValue, source, name, configId)
+        generateTelemetry(rawValue, source, name, configId, record)
       }
       return
     }
@@ -199,7 +210,7 @@ function setAndTrack (config, name, value, rawValue = value, source = 'calculate
   }
   set(config, name, value)
 
-  generateTelemetry(rawValue, source, name, configId)
+  generateTelemetry(rawValue, source, name, configId, record)
   if (source === 'default') {
     trackedConfigOrigins.delete(name)
   } else {
@@ -238,6 +249,104 @@ function transformEnvironment (name, value, origin) {
   return configurationsTable[name].transformer(value, name, origin)
 }
 
+/**
+ * @param {{ diagnostics: import('./startup').Diagnostic[], sources: import('./startup').SourceEvent[] }} snapshot
+ * @param {unknown[]} hostValues
+ * @param {Map<string, unknown>} [originalOptions]
+ */
+function reportStartupDiagnostics (snapshot, hostValues, originalOptions) {
+  for (const { name, input_name: inputName, origin, problem } of snapshot.diagnostics) {
+    if (problem.kind === 'transform_rejected') {
+      continue
+    }
+    if (problem.kind === 'unknown_option') {
+      log.warn('Unknown option %s with value %o', name, originalOptions?.get(name))
+      continue
+    }
+
+    const event = snapshot.sources.find(entry => entry.name === name && entry.origin === origin)
+    const type = origin === 'code' ? optionsTable[inputName ?? name].type : configurationsTable[name].type
+    const raw = origin === 'code' ? originalOptions?.get(inputName ?? name) : event?.input
+    warnStartupDiagnostic(problem, inputName ?? name, origin, type, raw, decodeValue(event?.parsed, hostValues))
+  }
+}
+
+/**
+ * @param {import('./config-types').ConfigurationOption} entry
+ * @param {import('./prepare-core-manifest').CodeRule | undefined} rule
+ * @param {unknown} value
+ * @returns {import('./startup').WireValue | undefined}
+ */
+function encodePortableOption (entry, rule, value) {
+  if (rule === undefined) {
+    return
+  }
+  if (typeof value === 'string') {
+    // Preserve JavaScript strings that cannot cross the UTF-8 boundary.
+    const unsupported = rule.asciiOnly ? /[\u0080-\uFFFF]/ : /[\uD800-\uDFFF]/u
+    if (unsupported.test(value)) {
+      return
+    }
+    return { kind: 'string', value }
+  }
+  if (typeof value === 'boolean') {
+    return { kind: 'boolean', value }
+  }
+  if (typeof value !== 'number' || Number.isNaN(value)) {
+    return
+  }
+  if (!Number.isFinite(value)) {
+    return { kind: 'number', value: value < 0 ? '-Infinity' : 'Infinity' }
+  }
+  if (Object.is(value, -0) && (entry.type === 'INT' || entry.type === 'DECIMAL')) {
+    return { kind: 'string', value: '-0' }
+  }
+  return { kind: 'number', value }
+}
+
+/**
+ * @param {Iterable<string>} properties
+ * @param {unknown} value
+ */
+function hasNestedOptions (properties, value) {
+  if (typeof value === 'object' && value !== null) {
+    for (const property of properties) {
+      if (Object.hasOwn(value, property)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/** @typedef {{ entry: import('./config-types').ConfigurationOption, name: string, value: unknown }} StartupOption */
+/** @typedef {{ entry?: import('./config-types').ConfigurationOption, name: string, value: unknown }} OptionInput */
+
+/**
+ * @param {TracerOptions} options
+ * @param {string} [root]
+ * @returns {Generator<OptionInput, void, unknown>}
+ * @yields {OptionInput} The next observed programmatic value.
+ */
+function * walkStartupOptions (options, root = '') {
+  for (const [name, value] of Object.entries(options)) {
+    const fullName = root ? `${root}.${name}` : name
+    let entry = optionsTable[fullName]
+    if (entry?.nestedProperties) {
+      if (hasNestedOptions(entry.nestedProperties, value)) {
+        yield * walkStartupOptions(value, fullName)
+        continue
+      }
+      if (!entry.option && fullName === 'tracePropagationStyle') {
+        yield * walkStartupOptions({ inject: value, extract: value }, fullName)
+        continue
+      }
+      entry = entry.option
+    }
+    if (!entry || value !== undefined) yield { entry, name: fullName, value }
+  }
+}
+
 /** @typedef {import('./startup').SourceEvent & {problem?: import('./startup').DiagnosticProblem}} ResolvedOption */
 
 /**
@@ -262,12 +371,8 @@ function resolvePortableOptions (entries, root) {
       continue
     }
     const rule = codeRules[entry.canonicalName]
-    // Node and Rust can have different Unicode case tables.
-    if (rule === undefined || (rule.asciiOnly && typeof value === 'string' && /[\u0080-\uFFFF]/.test(value))) {
-      continue
-    }
-    if (typeof value !== 'string' && typeof value !== 'boolean' &&
-      (typeof value !== 'number' || Number.isNaN(value))) {
+    const encoded = encodePortableOption(entry, rule, value)
+    if (encoded === undefined) {
       continue
     }
     if (selected === undefined) {
@@ -277,20 +382,6 @@ function resolvePortableOptions (entries, root) {
       selected = { entries: [], rules: Object.create(null) }
     }
 
-    /** @type {import('./startup').WireValue} */
-    let encoded
-    if (typeof value === 'string') {
-      encoded = { kind: 'string', value }
-    } else if (typeof value === 'boolean') {
-      encoded = { kind: 'boolean', value }
-    } else if (!Number.isFinite(value)) {
-      encoded = { kind: 'number', value: value < 0 ? '-Infinity' : 'Infinity' }
-    } else if (Object.is(value, -0) && (entry.type === 'INT' || entry.type === 'DECIMAL')) {
-      // JSON serializes negative zero as zero. The core's numeric parser can preserve the sign.
-      encoded = { kind: 'string', value: '-0' }
-    } else {
-      encoded = { kind: 'number', value }
-    }
     selected.entries.push({ name: fullName, value: encoded })
     selected.rules[entry.canonicalName] = rule.definitions
   }
@@ -392,7 +483,7 @@ class Config extends ConfigBase {
   /**
    * @param {TracerOptions} [options]
    */
-  constructor (options = {}) {
+  constructor (options = emptyOptions) {
     super()
 
     const configEnvSources = getStableConfigSources()
@@ -421,17 +512,19 @@ class Config extends ConfigBase {
     }
 
     this.#applyDefaults()
-    this.#applyStartupEnvs(configEnvSources.localConfigId, configEnvSources.fleetConfigId)
+    if (!this.#applyInitialConfig(options, configEnvSources)) {
+      this.#applyStartupEnvs(configEnvSources.localConfigId, configEnvSources.fleetConfigId)
 
-    // Experimental options are applied first, so they can be overridden by non-experimental options.
-    // TODO: When using programmatic options, check if there is a higher
-    // priority name in the same options object. Use the highest priority name.
-    const { experimental, ...rest } = options
-    if (experimental) {
-      // @ts-expect-error - Difficult to type this correctly.
-      this.#applyOptions(experimental, 'experimental')
+      // Experimental options are applied first, so they can be overridden by non-experimental options.
+      // TODO: When using programmatic options, check if there is a higher
+      // priority name in the same options object. Use the highest priority name.
+      const { experimental, ...rest } = options
+      if (experimental) {
+        // @ts-expect-error - Difficult to type this correctly.
+        this.#applyOptions(experimental, 'experimental')
+      }
+      this.#applyOptions(rest)
     }
-    this.#applyOptions(rest)
     this.#applyCalculated()
 
     warnWrongOtelSettings()
@@ -443,6 +536,135 @@ class Config extends ConfigBase {
     for (const [name, value] of Object.entries(defaults)) {
       set(this, name, value)
     }
+  }
+
+  /**
+   * @param {TracerOptions} options
+   * @param {ReturnType<typeof getStableConfigSources>} sources
+   */
+  #applyInitialConfig (options, sources) {
+    if (!hasStartupResolver(DD_MAJOR, log) ||
+        hasDeprecatedSettings(this.stableConfig.localEntries) ||
+        hasDeprecatedSettings(this.stableConfig.fleetEntries)) {
+      return false
+    }
+    const rules = getCoreArtifacts(DD_MAJOR).config?.codeRules
+    if (rules === undefined) {
+      return false
+    }
+    const observed = options !== emptyOptions ||
+      warnChannel.hasSubscribers || errorChannel.hasSubscribers || errorRecordChannel.hasSubscribers
+    /** @type {StartupOption[]} */
+    const hostValues = []
+    /** @type {Map<string, unknown>} */
+    const originalOptions = new Map()
+    const optionInputs = (function * () {
+      const { experimental, ...rest } = options
+      if (experimental) {
+        // @ts-expect-error - Difficult to type this correctly.
+        yield * walkStartupOptions(experimental, 'experimental')
+      }
+      yield * walkStartupOptions(rest)
+    })()
+    let appliedSources = 0
+    let readingOptions = false
+    /** @type {import('./startup').Setting[] | undefined} */
+    let sensitiveSettings
+    /** @type {OptionInput | undefined} */
+    let pendingOption
+    /** @type {{ value: unknown } | undefined} */
+    let completedTransform
+    /** @param {OptionInput} option */
+    const encodeOption = ({ name, entry, value }) => {
+      originalOptions.set(name, value)
+      if (!entry) {
+        return { name, value: /** @type {const} */ ({ kind: 'string', value: '' }) }
+      }
+      const rule = entry.canonicalName ? rules[entry.canonicalName] : undefined
+      const encoded = encodePortableOption(entry, rule, value) ?? /** @type {const} */ ({
+        kind: 'host', value: hostValues.push({ entry, name, value }) - 1,
+      })
+      return { name, value: encoded }
+    }
+
+    /** @type {import('./startup').StableEntry[]} */
+    const stableEntries = []
+    for (const [values, source, configId] of /** @type {const} */ ([
+      [this.stableConfig.localEntries, 'local_stable_config', sources.localConfigId],
+      [this.stableConfig.fleetEntries, 'fleet_stable_config', sources.fleetConfigId],
+    ])) {
+      for (const [name, value] of Object.entries(values)) {
+        stableEntries.push({ name, value, source, config_id: configId ?? null })
+      }
+    }
+    /** @type {import('./startup').StartupObserver | undefined} */
+    const observe = observed
+      ? (observation, values) => {
+          reportStartupDiagnostics(observation, values, originalOptions)
+          sensitiveSettings = observation.sensitive_settings
+          const { sources, telemetry: records } = observation
+          for (let index = 0; index < sources.length; index++) {
+            this.#applyStartupSource(sources[index], values, originalOptions, records?.[index])
+          }
+          appliedSources += sources.length
+          if (observation.phase === 'environment') {
+            return { environment: getStartupEnvironment() }
+          }
+          if (observation.phase === 'diagnostics') {
+            return
+          }
+          readingOptions = true
+          completedTransform = undefined
+          const option = optionInputs.next()
+          pendingOption = option.done ? undefined : option.value
+          return pendingOption ? { options: [encodeOption(pendingOption)], more: true } : { options: [] }
+        }
+      : undefined
+    const snapshot = resolveInitialConfig({
+      environment: observed ? undefined : getStartupEnvironment(),
+      stableConfig: { entries: stableEntries, warnings: sources.stableConfigWarnings ?? [] },
+      hostValues,
+      observe,
+    }, DD_MAJOR, (name, value, origin) => {
+      if (origin === 'code') {
+        const option = /** @type {StartupOption} */ (value)
+        const transformed = transformProgrammaticOption(option.entry, option.name, option.value, origin)
+        completedTransform = { value: transformed }
+        return transformed
+      }
+      return transformEnvironment(name, value, origin)
+    }, log)
+
+    if (!snapshot) {
+      if (!readingOptions) {
+        return false
+      }
+      this.#applyStartupSettings(sensitiveSettings ?? [], hostValues)
+      if (pendingOption) {
+        this.#applyRemainingStartupOption(pendingOption, completedTransform)
+      }
+      for (const option of optionInputs) {
+        this.#applyRemainingStartupOption(option)
+      }
+      return true
+    }
+    this.#applyStartupSnapshot(snapshot, originalOptions, appliedSources)
+    return true
+  }
+
+  /**
+   * @param {OptionInput} option
+   * @param {{ value: unknown }} [completedTransform]
+   */
+  #applyRemainingStartupOption ({ entry, name, value }, completedTransform) {
+    if (!entry) {
+      log.warn('Unknown option %s with value %o', name, value)
+      return
+    }
+    const transformed = completedTransform
+      ? completedTransform.value
+      : transformProgrammaticOption(entry, name, value, 'code')
+    setAndTrack(this, entry.property ?? name, transformed, value, 'code')
   }
 
   /**
@@ -547,34 +769,58 @@ class Config extends ConfigBase {
 
   /**
    * @param {import('./startup').StartupSnapshot} snapshot
+   * @param {Map<string, unknown>} [originalOptions]
+   * @param {number} [appliedSources]
    */
-  #applyStartupSnapshot (snapshot) {
-    const { settings, diagnostics, sources: events, hostValues } = snapshot
-    for (const { name, origin, problem } of diagnostics) {
-      if (problem.kind === 'transform_rejected') {
-        continue
-      }
-
-      const event = events.find(entry => entry.name === name && entry.origin === origin)
-      warnStartupDiagnostic(problem, name, origin, configurationsTable[name].type, event?.input,
-        decodeValue(event?.parsed, hostValues))
-    }
+  #applyStartupSnapshot (snapshot, originalOptions, appliedSources = 0) {
+    const { settings, sources: events, hostValues, telemetry: records } = snapshot
+    reportStartupDiagnostics(snapshot, hostValues, originalOptions)
 
     const tracked = new Set()
-    for (const { name, origin, value: encoded, parsed, input, config_id: configId } of events) {
-      const value = decodeValue(encoded, hostValues)
-      const rawValue = value !== null && typeof value === 'object'
-        ? input
-        : decodeValue(parsed, hostValues) ?? value
-      setAndTrack(this, configurationsTable[name].property ?? name, value, rawValue, origin, configId)
-      tracked.add(name)
+    for (let index = 0; index < events.length; index++) {
+      const event = events[index]
+      if (index >= appliedSources) {
+        this.#applyStartupSource(event, hostValues, originalOptions, records?.[index])
+      }
+      tracked.add(event.name)
     }
+    this.#applyStartupSettings(settings, hostValues, tracked)
+  }
+
+  /**
+   * @param {import('./startup').Setting[]} settings
+   * @param {unknown[]} hostValues
+   * @param {Set<string>} [tracked]
+   */
+  #applyStartupSettings (settings, hostValues, tracked) {
     for (const { name, property, resolved } of settings) {
-      if (resolved && !tracked.has(name)) {
+      if (resolved && !tracked?.has(name)) {
         const path = /** @type {ConfigPath} */ (property)
         setAndTrack(this, path, decodeValue(resolved.value, hostValues), undefined, resolved.origin, resolved.config_id)
       }
     }
+  }
+
+  /**
+   * @param {import('./startup').SourceEvent} event
+   * @param {unknown[]} hostValues
+   * @param {Map<string, unknown>} [originalOptions]
+   * @param {import('./startup').ConfigurationRecord} [record]
+   */
+  #applyStartupSource (event, hostValues, originalOptions, record) {
+    const { name, input_name: inputName, origin, value: encoded, parsed, input, config_id: configId } = event
+    const value = decodeValue(encoded, hostValues)
+    let rawValue = value
+    if (origin === 'code') {
+      rawValue = originalOptions?.get(inputName ?? name)
+    } else if (origin !== 'default') {
+      rawValue = value !== null && typeof value === 'object' ? input : decodeValue(parsed, hostValues) ?? value
+    }
+    const property = configurationsTable[name]?.property ?? name
+    if (origin === 'code' && Object.is(rawValue, -0)) {
+      record = undefined
+    }
+    setAndTrack(this, property, value, rawValue, origin, configId, record)
   }
 
   /**
@@ -620,20 +866,8 @@ class Config extends ConfigBase {
       }
 
       if (entry.nestedProperties) {
-        let matched = false
-        if (typeof value === 'object' && value !== null) {
-          for (const nestedProperty of entry.nestedProperties) {
-            // WARNING: if the property name might be part of the value we look at, this could conflict!
-            // Defining an option that receives an object as value may not contain a property that is also
-            // potentially a nested property!
-            if (Object.hasOwn(value, nestedProperty)) {
-              this.#applyOptions(value, fullName)
-              matched = true
-              break
-            }
-          }
-        }
-        if (matched) {
+        if (hasNestedOptions(entry.nestedProperties, value)) {
+          this.#applyOptions(value, fullName)
           continue
         }
         if (entry.option) {

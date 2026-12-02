@@ -14,6 +14,7 @@ const {
 const applyMajorOverrides = require('./major-overrides')
 const { decodeValue, getCoreArtifacts } = require('./startup')
 const {
+  programmaticConfigurations,
   supportedConfigurations,
 } = /** @type {import('./helper').SupportedConfigurationsJson} */ (require('./supported-configurations.json'))
 
@@ -67,8 +68,8 @@ setWarnInvalidValue(warnInvalidValue)
 const defaults = {
   instrumentationSource: 'manual',
   isServiceUserProvided: false,
-  plugins: true,
-  isCiVisibility: false,
+  plugins: programmaticConfigurations?.plugins?.[0].default !== 'false',
+  isCiVisibility: programmaticConfigurations?.isCiVisibility?.[0].default === 'true',
   logger: undefined,
 }
 
@@ -86,10 +87,11 @@ for (const [name, value = null] of Object.entries(defaults)) {
  * @param {string} origin
  * @param {string} optionName
  * @param {string} [configId]
+ * @param {import('./startup').ConfigurationRecord} [record]
  */
-function generateTelemetry (value = null, origin, optionName, configId) {
+function generateTelemetry (value = null, origin, optionName, configId, record) {
   const tableEntry = configurationsTable[optionName]
-  const { type, canonicalName = optionName } = tableEntry ?? { type: typeof value }
+  const { type, canonicalName = record?.name ?? optionName } = tableEntry ?? { type: typeof value }
   const error = parseErrors.get(`${canonicalName}${origin}`)
   // Sensitive configurations are excluded from configuration telemetry: their
   // entry is never added to `configWithOrigin`, the single source for every
@@ -101,7 +103,9 @@ function generateTelemetry (value = null, origin, optionName, configId) {
   // TODO: How to handle aliases/actual names in the future? Optional fields? Normalize the name at intake?
   // TODO: Validate that space separated tags are parsed by the backend. Optimizations would be possible with that.
   // TODO: How to handle telemetry reporting for aliases?
-  if (value !== null) {
+  if (record?.value !== undefined) {
+    value = decodeValue(record.value)
+  } else if (value !== null) {
     if (error && typeof value === 'object') {
       value = util.inspect(value, { customInspect: false, getters: false })
     } else if (telemetryTransformers[type]) {

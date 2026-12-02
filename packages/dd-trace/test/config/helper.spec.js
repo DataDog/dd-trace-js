@@ -8,10 +8,10 @@ const proxyquire = require('proxyquire')
 require('../setup/core')
 
 describe('config-helper stable config sources', () => {
-  let StableConfigStub
+  let readStableSources
 
   beforeEach(() => {
-    StableConfigStub = sinon.stub()
+    readStableSources = sinon.stub()
   })
 
   afterEach(() => {
@@ -19,29 +19,29 @@ describe('config-helper stable config sources', () => {
   })
 
   it('loads stable config when not in serverless environment', () => {
-    StableConfigStub.callsFake(function () {
-      this.localEntries = {
+    readStableSources.returns({
+      localEntries: {
         DD_SERVICE: 'local-service',
         DD_ENV: 'local-env',
         DD_VERSION: 'local-version',
-      }
-      this.fleetEntries = {
+      },
+      fleetEntries: {
         DD_SERVICE: 'fleet-service',
         DD_ENV: 'fleet-env',
-      }
-      this.warnings = []
+      },
+      warnings: [],
     })
 
     const { getStableConfigSources } = proxyquire('../../src/config/helper', {
       '../serverless': {
         IS_SERVERLESS: false,
       },
-      './stable': StableConfigStub,
+      './startup': { readStableSources },
     })
 
     const sources = getStableConfigSources()
 
-    assert.strictEqual(StableConfigStub.calledOnce, true)
+    assert.strictEqual(readStableSources.calledOnce, true)
     assert.deepStrictEqual(sources.localStableConfig, {
       DD_SERVICE: 'local-service',
       DD_ENV: 'local-env',
@@ -59,18 +59,20 @@ describe('config-helper stable config sources', () => {
       '../serverless': {
         IS_SERVERLESS: true,
       },
-      './stable': StableConfigStub,
+      './startup': { readStableSources },
     })
 
     const sources = getStableConfigSources()
 
-    assert.strictEqual(StableConfigStub.called, false)
+    assert.strictEqual(readStableSources.called, false)
     assert.strictEqual(sources.localStableConfig, undefined)
     assert.strictEqual(sources.fleetStableConfig, undefined)
   })
 
   it('handles empty or missing stable config entries', () => {
-    const { getStableConfigSources } = require('../../src/config/helper')
+    const { getStableConfigSources } = proxyquire('../../src/config/helper', {
+      './startup': { readStableSources: () => undefined },
+    })
 
     const sources = getStableConfigSources()
 
@@ -242,23 +244,23 @@ describe('config-helper env resolution', () => {
   describe('with stable config and env vars', () => {
     beforeEach(() => {
       // Re-load module with stable config enabled (non-serverless)
-      const StableConfigStub = sinon.stub()
-      StableConfigStub.callsFake(function () {
-        this.localEntries = {
+      const readStableSources = sinon.stub()
+      readStableSources.returns({
+        localEntries: {
           DD_SERVICE: 'local-service',
           DD_ENV: 'local-env',
-        }
-        this.fleetEntries = {
+        },
+        fleetEntries: {
           DD_SERVICE: 'fleet-service',
-        }
-        this.warnings = []
+        },
+        warnings: [],
       })
 
       const mod = proxyquire('../../src/config/helper', {
         '../serverless': {
           IS_SERVERLESS: false,
         },
-        './stable': StableConfigStub,
+        './startup': { readStableSources },
       })
 
       getValueFromEnvSources = mod.getValueFromEnvSources
@@ -269,25 +271,25 @@ describe('config-helper env resolution', () => {
       process.env.DD_TRACE_SAMPLE_RATE = '0.5'
       process.env.DD_TRACE_ENABLED = 'true'
 
-      const StableConfigStub = sinon.stub()
-      StableConfigStub.callsFake(function () {
-        this.localEntries = {
+      const readStableSources = sinon.stub()
+      readStableSources.returns({
+        localEntries: {
           DD_TRACE_SAMPLE_RATE: '0.1',
           DD_TRACE_ENABLED: 'false',
           DD_SERVICE: 'local',
-        }
-        this.fleetEntries = {
+        },
+        fleetEntries: {
           DD_TRACE_SAMPLE_RATE: '0.9',
           DD_SERVICE: 'fleet',
-        }
-        this.warnings = []
+        },
+        warnings: [],
       })
 
       const mod = proxyquire('../../src/config/helper', {
         '../serverless': {
           IS_SERVERLESS: false,
         },
-        './stable': StableConfigStub,
+        './startup': { readStableSources },
       })
 
       getValueFromEnvSources = mod.getValueFromEnvSources
@@ -300,20 +302,20 @@ describe('config-helper env resolution', () => {
     it('ignores a rejected higher-priority value and uses the next valid source', () => {
       process.env.DD_TRACE_ENABLED = 'true'
 
-      const StableConfigStub = sinon.stub()
-      StableConfigStub.callsFake(function () {
-        this.localEntries = {}
-        this.fleetEntries = {
+      const readStableSources = sinon.stub()
+      readStableSources.returns({
+        localEntries: {},
+        fleetEntries: {
           DD_TRACE_ENABLED: 'maybe',
-        }
-        this.warnings = []
+        },
+        warnings: [],
       })
 
       const mod = proxyquire('../../src/config/helper', {
         '../serverless': {
           IS_SERVERLESS: false,
         },
-        './stable': StableConfigStub,
+        './startup': { readStableSources },
       })
 
       getValueFromEnvSources = mod.getValueFromEnvSources
@@ -328,20 +330,20 @@ describe('config-helper env resolution', () => {
       const log = require('../../src/log')
       sinon.spy(log, 'warn')
 
-      const StableConfigStub = sinon.stub()
-      StableConfigStub.callsFake(function () {
-        this.localEntries = {}
-        this.fleetEntries = {
+      const readStableSources = sinon.stub()
+      readStableSources.returns({
+        localEntries: {},
+        fleetEntries: {
           DD_TRACE_LOG_LEVEL: 'invalid',
-        }
-        this.warnings = []
+        },
+        warnings: [],
       })
 
       const mod = proxyquire('../../src/config/helper', {
         '../serverless': {
           IS_SERVERLESS: false,
         },
-        './stable': StableConfigStub,
+        './startup': { readStableSources },
       })
 
       assert.strictEqual(mod.getValidatedConfiguredEnvName('DD_TRACE_LOG_LEVEL'), 'OTEL_LOG_LEVEL')
@@ -349,22 +351,22 @@ describe('config-helper env resolution', () => {
     })
 
     it('does not override defined values with undefined', () => {
-      const StableConfigStub = sinon.stub()
-      StableConfigStub.callsFake(function () {
-        this.localEntries = {
+      const readStableSources = sinon.stub()
+      readStableSources.returns({
+        localEntries: {
           DD_SERVICE: 'local-service',
-        }
-        this.fleetEntries = {
+        },
+        fleetEntries: {
           DD_SERVICE: undefined,
-        }
-        this.warnings = []
+        },
+        warnings: [],
       })
 
       const mod = proxyquire('../../src/config/helper', {
         '../serverless': {
           IS_SERVERLESS: false,
         },
-        './stable': StableConfigStub,
+        './startup': { readStableSources },
       })
 
       getValueFromEnvSources = mod.getValueFromEnvSources

@@ -63,7 +63,7 @@ describe('prepare the libdatadog configuration manifest', () => {
     assert.strictEqual(codeRules.DD_ENV, undefined)
   })
 
-  it('prepares the packaged manifest when optional dependencies are omitted', () => {
+  it('prepares the packaged manifest without a local native binding', () => {
     const fixture = mkdtempSync(join(tmpdir(), 'dd-trace-prepare-config-'))
     const root = resolve(__dirname, '../../../..')
     const script = 'scripts/release/prepare-core-config.js'
@@ -91,17 +91,10 @@ describe('prepare the libdatadog configuration manifest', () => {
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
       assert.strictEqual(manifest.version, '2')
 
-      const extras = join(fixture, 'node_modules', '@datadog', 'libdatadog-extras')
-      mkdirSync(extras, { recursive: true })
-      const entry = join(extras, 'index.js')
-      writeFileSync(entry, 'exports.maybeLoad = () => undefined')
-      const withoutNative = runPrepack()
-      assert.strictEqual(withoutNative.status, 0, withoutNative.stderr)
-
-      writeFileSync(entry, 'throw new Error("invalid installed package")')
+      writeFileSync(join(fixture, configDirectory, 'config-core.node'), 'invalid native binding')
       const brokenAddon = runPrepack()
       assert.strictEqual(brokenAddon.status, 1)
-      assert.match(brokenAddon.stderr, /invalid installed package/)
+      assert.match(brokenAddon.stderr, /Cannot use the native configuration resolver/)
     } finally {
       rmSync(fixture, { recursive: true, force: true })
     }
