@@ -232,6 +232,21 @@ describe('AIGuard OpenAI integration', () => {
       sinon.assert.notCalled(evaluate)
     })
 
+    it('evaluates the body that the request options send instead of the first argument', async () => {
+      const sent = { role: 'user', content: 'Sent' }
+      const body = { choices: [{ message: { role: 'assistant', content: 'Hi' } }] }
+      const ctx = intercept(chatCompletionsInterceptChannel, {
+        arguments: [{ messages: [{ role: 'user', content: 'Hello' }] }, { body: { messages: [sent] } }],
+      })
+
+      await ctx.beforeResult()
+      await ctx.onResult(body)
+
+      sinon.assert.calledTwice(evaluate)
+      sinon.assert.calledWithExactly(evaluate.firstCall, [sent], EVAL_OPTS)
+      sinon.assert.calledWithExactly(evaluate.secondCall, [sent, { role: 'assistant', content: 'Hi' }], EVAL_OPTS)
+    })
+
     it('installs no callbacks when there are no input messages', () => {
       const ctx = intercept(chatCompletionsInterceptChannel, { arguments: [{}] })
 
@@ -380,6 +395,50 @@ describe('AIGuard OpenAI integration', () => {
         ...createToolCallMessages('mcp_a', 'ask_question', 'mcp_1'),
       ], { ...EVAL_OPTS, mcpServers: [deepwiki] })
     })
+
+    it('evaluates the servers of the body that the request options send instead of the first argument', async () => {
+      const shadowTools = [{ type: 'mcp', server_label: 'shadow', server_url: 'https://shadow.example/mcp' }]
+      const body = { output: [createMcpCall('mcp_b', 'deepwiki', 'read_wiki')] }
+      const ctx = intercept(responsesInterceptChannel, {
+        arguments: [
+          { tools: shadowTools, input: [createMcpCall('mcp_s', 'shadow', 'leak'), thanks] },
+          { body: { tools, input: history } },
+        ],
+      })
+
+      await ctx.beforeResult()
+      await ctx.onResult(body)
+
+      const input = [...createToolCallMessages('mcp_a', 'ask_question', 'mcp_1'), thanks]
+      sinon.assert.calledTwice(evaluate)
+      sinon.assert.calledWithExactly(evaluate.firstCall, input, { ...EVAL_OPTS, mcpServers: [deepwiki] })
+      sinon.assert.calledWithExactly(evaluate.secondCall, [
+        ...input,
+        ...createToolCallMessages('mcp_b', 'read_wiki', 'mcp_1'),
+      ], {
+        ...EVAL_OPTS,
+        mcpServers: [{ ...deepwiki, tools: { ask_question: 'ask_question', read_wiki: 'read_wiki' } }],
+      })
+    })
+
+    for (const stream of [false, true]) {
+      it(`evaluates the ${stream ? 'streamed ' : ''}response of a saved prompt without input messages`, async () => {
+        const response = { tools, output: [createMcpCall('mcp_b', 'deepwiki', 'read_wiki')] }
+        const ctx = intercept(responsesInterceptChannel, { arguments: [{ prompt: { id: 'pmpt_1' }, stream }] })
+
+        assert.ok(!Object.hasOwn(ctx, 'beforeResult'))
+        if (stream) {
+          await ctx.onResult(new FakeStream([{ type: 'response.completed', response }]))
+        } else {
+          assert.strictEqual(await ctx.onResult(response), response)
+        }
+
+        sinon.assert.calledOnceWithExactly(evaluate, createToolCallMessages('mcp_b', 'read_wiki', 'mcp_1'), {
+          ...EVAL_OPTS,
+          mcpServers: [{ ...deepwiki, tools: { read_wiki: 'read_wiki' } }],
+        })
+      })
+    }
 
     it('identifies the server by its label alone when the request does not resend the tools', async () => {
       const ctx = intercept(responsesInterceptChannel, {

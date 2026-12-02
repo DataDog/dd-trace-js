@@ -6,6 +6,8 @@ const { FILE_FALLBACK, IMAGE_FALLBACK, stringifyOrEmpty } = require('./utils')
 /**
  * @typedef {import('../mcp').ClientServer} ClientServer
  * @typedef {import('../../../../../index').aiguard.McpServer} McpServer
+ * @typedef {{ messages: Array<object>, mcpServers?: McpServer[] }} Evaluation The messages of one
+ *   evaluation, with the MCP servers that their tool calls reference.
  */
 
 const OPENAI_RESPONSE_TOOL_CALL_TYPES = new Set([
@@ -333,14 +335,58 @@ function getStreamedChatCompletionsOutputMessages (chunks) {
 }
 
 /**
- * Gets output messages from the final response snapshot in a Responses API stream.
+ * Builds the evaluation of the input of a `responses.create` call.
  *
- * @param {Array<object>} chunks
- * @param {HostedServers} [servers] The servers that MCP tool calls reference, when MCP is enabled.
- * @returns {Array<object>}
+ * @param {object} request The request body that the SDK sends.
+ * @param {boolean} mcpEnabled Whether to identify the MCP servers of MCP tool calls.
+ * @returns {Evaluation|undefined} undefined when the request has no input message.
  */
-function getStreamedResponsesOutputMessages (chunks, servers) {
-  return getResponsesOutputMessages(chunks.at(-1)?.response, servers)
+function getResponsesInputEvaluation (request, mcpEnabled) {
+  const servers = mcpEnabled ? new HostedServers(request.tools) : undefined
+  const messages = getResponsesInputMessages(request, servers)
+  if (messages) return createEvaluation(messages, servers)
+}
+
+/**
+ * Builds the evaluation of a `responses.create` response: the input, then the output. A request
+ * without tools, as with a saved prompt, takes its hosted MCP servers from the tools that the
+ * response echoes.
+ *
+ * @param {object} request The request body that the SDK sends.
+ * @param {object|undefined} response The parsed response body.
+ * @param {boolean} mcpEnabled Whether to identify the MCP servers of MCP tool calls.
+ * @returns {Evaluation|undefined} undefined when the response has no output message.
+ */
+function getResponsesOutputEvaluation (request, response, mcpEnabled) {
+  const tools = Array.isArray(request.tools) ? request.tools : response?.tools
+  const servers = mcpEnabled ? new HostedServers(tools) : undefined
+
+  // The input first, so that the servers are numbered in the order of the conversation.
+  const input = getResponsesInputMessages(request, servers) ?? []
+  const output = getResponsesOutputMessages(response, servers)
+  if (output.length) return createEvaluation([...input, ...output], servers)
+}
+
+/**
+ * Builds the evaluation of the final response snapshot of a Responses API stream.
+ *
+ * @param {object} request The request body that the SDK sends.
+ * @param {Array<object>} chunks
+ * @param {boolean} mcpEnabled Whether to identify the MCP servers of MCP tool calls.
+ * @returns {Evaluation|undefined} undefined when the response has no output message.
+ */
+function getStreamedResponsesOutputEvaluation (request, chunks, mcpEnabled) {
+  return getResponsesOutputEvaluation(request, chunks.at(-1)?.response, mcpEnabled)
+}
+
+/**
+ * @param {Array<object>} messages
+ * @param {HostedServers|undefined} servers
+ * @returns {Evaluation}
+ */
+function createEvaluation (messages, servers) {
+  const mcpServers = servers?.list()
+  return mcpServers ? { messages, mcpServers } : { messages }
 }
 
 /**
@@ -506,16 +552,16 @@ function openAIResponseFileContentPart (part) {
 }
 
 module.exports = {
-  HostedServers,
-  isHostedMcpTool,
   normalizeOpenAIChatMessages,
   getChatCompletionsInputMessages,
   getChatCompletionsOutputMessages,
   convertOpenAIResponseItemsToMessages,
   convertOpenAIResponsePromptToMessages,
+  getResponsesInputEvaluation,
   getResponsesInputMessages,
+  getResponsesOutputEvaluation,
   getResponsesOutputMessages,
   getStreamedChatCompletionsOutputMessages,
-  getStreamedResponsesOutputMessages,
+  getStreamedResponsesOutputEvaluation,
   openAIResponseContentToMessageContent,
 }

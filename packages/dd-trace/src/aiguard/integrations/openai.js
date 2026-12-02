@@ -3,14 +3,12 @@
 const { channel } = require('dc-polyfill')
 
 const {
-  HostedServers,
   getChatCompletionsInputMessages,
   getChatCompletionsOutputMessages,
-  getResponsesInputMessages,
-  getResponsesOutputMessages,
+  getResponsesInputEvaluation,
+  getResponsesOutputEvaluation,
   getStreamedChatCompletionsOutputMessages,
-  getStreamedResponsesOutputMessages,
-  isHostedMcpTool,
+  getStreamedResponsesOutputEvaluation,
 } = require('../messages/openai')
 const { decode } = require('../messages/utils')
 const { SOURCE_AUTO } = require('../tags')
@@ -61,8 +59,19 @@ function disable () {
   isEnabled = false
 }
 
+/**
+ * Returns the request body that the OpenAI SDK sends: a body in the request options replaces the
+ * first argument.
+ *
+ * @param {Array<object>} args The arguments of the SDK method.
+ * @returns {object}
+ */
+function getEffectiveRequest ([params, options]) {
+  return options?.body ?? params
+}
+
 function onChatCompletions (ctx) {
-  const inputMessages = getChatCompletionsInputMessages(ctx.arguments?.[0])
+  const inputMessages = getChatCompletionsInputMessages(getEffectiveRequest(ctx.arguments))
   if (!inputMessages?.length) return
 
   let inputEvaluation
@@ -115,44 +124,21 @@ function getEvaluateOptions (mcpServers) {
   return mcpServers ? { ...opts, mcpServers } : opts
 }
 
-/**
- * Returns the servers and the input messages of the evaluation of a response. A request without
- * tools, as with a saved prompt, takes its hosted MCP servers from the tools that the response echoes.
- *
- * @param {object} request
- * @param {Array<object>} inputMessages
- * @param {HostedServers|undefined} servers The servers of the input evaluation.
- * @param {{ tools?: Array<object> }|undefined} response
- * @returns {{ outputServers: HostedServers|undefined, history: Array<object> }}
- */
-function getResponseContext (request, inputMessages, servers, response) {
-  const tools = response?.tools
-  if (!servers || Array.isArray(request.tools) || !Array.isArray(tools) || !tools.some(isHostedMcpTool)) {
-    return { outputServers: servers, history: inputMessages }
-  }
-
-  const outputServers = new HostedServers(tools)
-  // The input servers had no tools to read, so the input is converted again with the servers that the
-  // response echoes.
-  return { outputServers, history: getResponsesInputMessages(request, outputServers) }
-}
-
 function onResponses (ctx) {
-  const request = ctx.arguments?.[0]
-  const servers = mcpEnabled ? new HostedServers(request?.tools) : undefined
-  const inputMessages = getResponsesInputMessages(request, servers)
-  if (!inputMessages?.length) return
+  const request = getEffectiveRequest(ctx.arguments)
 
-  // A copy, because the output conversion can add tools to the same entries.
-  const inputOpts = getEvaluateOptions(structuredClone(servers?.list()))
-
-  let inputEvaluation
-  ctx.beforeResult = () => {
-    if (!isEnabled) return
-    inputEvaluation ??= evaluate(ctx, aiguard, [inputMessages], inputOpts)
-    return inputEvaluation
+  // A saved prompt can have no input message, and its response is still evaluated.
+  const input = getResponsesInputEvaluation(request, mcpEnabled)
+  if (input) {
+    let inputEvaluation
+    ctx.beforeResult = () => {
+      if (!isEnabled) return
+      inputEvaluation ??= evaluate(ctx, aiguard, [input.messages], getEvaluateOptions(input.mcpServers))
+      return inputEvaluation
+    }
   }
 
+  // The SDK reads the stream flag from the first argument, whatever body the options send.
   const isStream = ctx.arguments[0].stream
   if (isStream && !analyzeStreamResponses) return
 
@@ -163,28 +149,25 @@ function onResponses (ctx) {
     if (isStream) {
       outputEvaluation ??= interceptStream(body, chunks => {
         if (!isEnabled) return
-        const { outputServers, history } = getResponseContext(request, inputMessages, servers, chunks.at(-1)?.response)
-        const outputMessages = decode(
-          () => getStreamedResponsesOutputMessages(chunks, outputServers),
+        const output = decode(
+          () => getStreamedResponsesOutputEvaluation(request, chunks, mcpEnabled),
           null,
           'AIGuard: unable to decode the streamed OpenAI response: %s'
         )
-        if (!outputMessages?.length) return
-        return evaluate(ctx, aiguard, [[...history, ...outputMessages]], getEvaluateOptions(outputServers?.list()))
+        if (!output) return
+        return evaluate(ctx, aiguard, [output.messages], getEvaluateOptions(output.mcpServers))
       })
       return outputEvaluation
     }
 
-    const { outputServers, history } = getResponseContext(request, inputMessages, servers, body)
-    const outputMessages = decode(
-      () => getResponsesOutputMessages(body, outputServers),
+    const output = decode(
+      () => getResponsesOutputEvaluation(request, body, mcpEnabled),
       null,
       'AIGuard: unable to decode OpenAI response body: %s'
     )
-    if (!outputMessages?.length) return body
+    if (!output) return body
 
-    const conversation = [...history, ...outputMessages]
-    outputEvaluation ??= evaluate(ctx, aiguard, [conversation], getEvaluateOptions(outputServers?.list()))
+    outputEvaluation ??= evaluate(ctx, aiguard, [output.messages], getEvaluateOptions(output.mcpServers))
     return outputEvaluation.then(() => body)
   }
 }
