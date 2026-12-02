@@ -11,7 +11,7 @@ const { isNodeBuiltinModuleName } = require('./shared-utils')
 
 const VERSION_CACHE_IDLE_TIMEOUT_MS = 1000
 // The experimental Bun ESM/CJS instrumentation loads the CommonJS files of instrumented packages itself.
-const isRequireHookEnabled = process.versions.bun === undefined || !require('./bun').install()
+const isRequireHookEnabled = process.versions.bun === undefined || !require('./bun/state').lock()
 
 /**
  * @param {string} moduleBaseDir
