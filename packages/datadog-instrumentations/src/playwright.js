@@ -408,30 +408,43 @@ function shouldRequestEfdRetryCount (test) {
 }
 
 function waitForEfdRetryCount (test) {
-  if (!process.send || !shouldRequestEfdRetryCount(test)) {
+  if (!process.send || process.connected === false || !shouldRequestEfdRetryCount(test)) {
     return Promise.resolve()
   }
 
   const testEfdKey = getTestEfdKey(test)
   return new Promise(resolve => {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      process.removeListener('message', messageHandler)
+      process.removeListener('disconnect', finish)
+      resolve()
+    }
     const messageHandler = (message) => {
-      if (message?.type === EFD_RETRY_COUNT_RESPONSE && message.testId === test.id) {
+      if (!message || typeof message !== 'object') return
+      if (message.type === EFD_RETRY_COUNT_RESPONSE && message.testId === test.id) {
         if (message.isEfdRetry) {
           test._ddIsEfdRetry = true
           test._ddEfdRetryIndex = message.retryIndex
           test._ddEfdRetryCount = message.retryCount
           efdRetryCountByTestKey.set(testEfdKey, message.retryCount)
         }
-        process.removeListener('message', messageHandler)
-        resolve()
+        finish()
       }
     }
 
     process.on('message', messageHandler)
-    process.send({
-      type: EFD_RETRY_COUNT_REQUEST,
-      testId: test.id,
-    })
+    process.once('disconnect', finish)
+    try {
+      process.send({
+        type: EFD_RETRY_COUNT_REQUEST,
+        testId: test.id,
+      })
+    } catch {
+      finish()
+    }
   })
 }
 
@@ -1434,12 +1447,14 @@ function dispatcherHook (dispatcherExport) {
 
     // for older versions of playwright, `shouldCreateTestSpan` should always be true,
     // since the `_runTest` function wrapper is not available for older versions
-    worker.process.on('message', ({ method, params }) => {
-      if (method === 'testBegin') {
+    worker.process.on('message', (message) => {
+      if (!message || typeof message !== 'object') return
+      const { method, params } = message
+      if (method === 'testBegin' && params) {
         const { test } = dispatcher._testById.get(params.testId)
         const browser = getBrowserNameFromProjects(projects, test)
         testBeginHandler(test, browser, true)
-      } else if (method === 'testEnd') {
+      } else if (method === 'testEnd' && params) {
         const { test } = dispatcher._testById.get(params.testId)
 
         const { results } = test
@@ -2693,64 +2708,82 @@ function instrumentWorkerMainMethods (workerMain) {
     // this during Playwright's testEnd event, which can happen before _runTest
     // resolves in 1.60 when retry clones run across multiple workers.
     let hasDdProperties = false
+    let ddPropertiesSettled = false
     const ddPropertiesDeferred = {}
     const ddPropertiesPromise = new Promise(resolve => {
       ddPropertiesDeferred.resolve = resolve
     })
-    const ddPropertiesMessageHandler = ({ type, testId, properties }) => {
+    const finishDdProperties = () => {
+      if (ddPropertiesSettled) return
+      ddPropertiesSettled = true
+      process.removeListener('message', ddPropertiesMessageHandler)
+      process.removeListener('disconnect', finishDdProperties)
+      ddPropertiesDeferred.resolve()
+    }
+    const ddPropertiesMessageHandler = (message) => {
+      if (!message || typeof message !== 'object') return
+      const { type, testId, properties } = message
       if (type === DD_PROPERTIES_RESPONSE && testId === test.id) {
         hasDdProperties = true
         if (properties) {
           Object.assign(test, properties)
         }
-        process.removeListener('message', ddPropertiesMessageHandler)
-        ddPropertiesDeferred.resolve()
+        finishDdProperties()
       }
     }
     process.on('message', ddPropertiesMessageHandler)
+    process.once('disconnect', finishDdProperties)
 
     // TODO - In the future we may need to implement a mechanism to send test properties
     // to the worker process before _runTest is called
-    testStartCh.runStores(testCtx, () => {
-      let existAfterEachHook = false
+    try {
+      testStartCh.runStores(testCtx, () => {
+        let existAfterEachHook = false
 
-      // We try to find an existing afterEach hook with _ddHook to avoid adding a new one
-      for (const hook of test.parent._hooks) {
-        if (hook.type === 'afterEach' && hook._ddHook) {
-          existAfterEachHook = true
-          break
+        // We try to find an existing afterEach hook with _ddHook to avoid adding a new one
+        for (const hook of test.parent._hooks) {
+          if (hook.type === 'afterEach' && hook._ddHook) {
+            existAfterEachHook = true
+            break
+          }
         }
-      }
 
-      // In cases where there is no afterEach hook with _ddHook, we need to add one
-      // Playwright 1.64 builds the hook step stack from hook.location, so an undefined
-      // location ends up as [undefined] and breaks trace writing
-      if (!existAfterEachHook) {
-        test.parent._hooks.push({
-          type: 'afterEach',
-          fn: cleanupRumPages,
-          title: 'afterEach hook',
-          location: test.location,
-          _ddHook: true,
-        })
-      }
+        // In cases where there is no afterEach hook with _ddHook, we need to add one
+        // Playwright 1.64 builds the hook step stack from hook.location, so an undefined
+        // location ends up as [undefined] and breaks trace writing
+        if (!existAfterEachHook) {
+          test.parent._hooks.push({
+            type: 'afterEach',
+            fn: cleanupRumPages,
+            title: 'afterEach hook',
+            location: test.location,
+            _ddHook: true,
+          })
+        }
 
-      res = _runTest.apply(this, arguments)
+        res = _runTest.apply(this, arguments)
 
-      testInfo = this._currentTest
-    })
-    await res
+        testInfo = this._currentTest
+      })
+      await res
+    } catch (err) {
+      finishDdProperties()
+      throw err
+    }
 
     const { status, error, annotations, retry, testId } = testInfo
 
-    if (!hasDdProperties && process.send) {
-      process.send({
-        type: DD_PROPERTIES_REQUEST,
-        testId: test.id,
-      })
+    if (!hasDdProperties && process.send && process.connected !== false) {
+      try {
+        process.send({
+          type: DD_PROPERTIES_REQUEST,
+          testId: test.id,
+        })
+      } catch {
+        finishDdProperties()
+      }
     } else if (!hasDdProperties) {
-      process.removeListener('message', ddPropertiesMessageHandler)
-      ddPropertiesDeferred.resolve()
+      finishDdProperties()
     }
 
     // testInfo.errors could be better than "error",
@@ -2764,9 +2797,10 @@ function instrumentWorkerMainMethods (workerMain) {
     // Wait for the properties to be received, but do not block the worker forever if IPC fails.
     const ddPropertiesTimeoutPromise = new Promise(resolve => {
       const ddPropertiesTimeout = realSetTimeout(() => {
-        process.removeListener('message', ddPropertiesMessageHandler)
+        finishDdProperties()
         resolve()
       }, DD_PROPERTIES_TIMEOUT)
+      ddPropertiesTimeout.unref?.()
       ddPropertiesPromise.then(() => {
         realClearTimeout(ddPropertiesTimeout)
       })

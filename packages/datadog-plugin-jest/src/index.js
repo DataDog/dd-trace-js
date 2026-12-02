@@ -88,7 +88,9 @@ class JestPlugin extends CiPlugin {
 
     if (isJestWorker) {
       // Used to handle the end of a jest worker to be able to flush
-      const handler = ([message]) => {
+      const handler = (data) => {
+        if (!Array.isArray(data)) return
+        const [message] = data
         if (message === CHILD_MESSAGE_END) {
           // testSuiteSpan is not defined for older versions of jest, where jest-jasmine2 is still used
           if (this.testSuiteSpan) {
@@ -387,6 +389,9 @@ class JestPlugin extends CiPlugin {
      * fetching the ITR config.
      */
     this.addSub('ci:jest:test-suite:code-coverage', ({ coverageFiles, testSuite, mockedFiles }) => {
+      if (!this.testSuiteSpan) {
+        return
+      }
       if (!coverageFiles.length) {
         this.telemetry.count(TELEMETRY_CODE_COVERAGE_EMPTY)
       }

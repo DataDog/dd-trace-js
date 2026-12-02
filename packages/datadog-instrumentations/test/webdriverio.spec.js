@@ -3763,6 +3763,28 @@ describe('webdriverio instrumentation', () => {
     }
   })
 
+  it('catches synchronous process.send errors in sendWebdriverioWorkerMessage', () => {
+    const { sendWebdriverioWorkerMessage } = proxyquire('../src/mocha/webdriverio-protocol', {})
+    const originalConnected = process.connected
+    const originalSend = process.send
+    const ipcError = Object.assign(new Error('Channel closed'), { code: 'ERR_IPC_CHANNEL_CLOSED' })
+    const onError = sinon.spy()
+    const onDone = sinon.spy()
+
+    process.connected = true
+    process.send = sinon.stub().throws(ipcError)
+    try {
+      sendWebdriverioWorkerMessage({ origin: 'datadog', name: 'test' }, onError, onDone)
+      sinon.assert.calledOnceWithExactly(onError, ipcError)
+      sinon.assert.calledOnce(onDone)
+    } finally {
+      if (originalConnected === undefined) Reflect.deleteProperty(process, 'connected')
+      else process.connected = originalConnected
+      if (originalSend === undefined) delete process.send
+      else process.send = originalSend
+    }
+  })
+
   it('bounds final video uploads per worker without aborting a running sibling', () => {
     const clock = sinon.useFakeTimers()
     const testFinishCh = channel('ci:mocha:test:finish')
