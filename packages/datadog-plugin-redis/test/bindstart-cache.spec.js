@@ -183,3 +183,49 @@ describe('RedisPlugin bindStart retention', () => {
     assert.strictEqual(result.stdout, '43200')
   })
 })
+
+describe('RedisPlugin command filters', () => {
+  function configure (config) {
+    const plugin = new RedisPlugin(makeTracerStub(makeNomenclatureStub(), sinon.stub()), {
+      codeOriginForSpans: { enabled: false, experimental: { exit_spans: { enabled: false } } },
+    })
+    plugin.configure({ enabled: false, ...config })
+    return plugin.config.filter
+  }
+
+  it('matches string entries case-insensitively', () => {
+    const filter = configure({ blocklist: ['Set'] })
+
+    assert.strictEqual(filter('SET'), false)
+    assert.strictEqual(filter('GET'), true)
+  })
+
+  it('accepts a single string allowlist', () => {
+    const filter = configure({ allowlist: 'get' })
+
+    assert.strictEqual(filter('GET'), true)
+    assert.strictEqual(filter('SET'), false)
+  })
+
+  it('keeps regular expressions in an allowlist array', () => {
+    const filter = configure({ allowlist: [/^get$/i] })
+
+    assert.strictEqual(filter('GET'), true)
+    assert.strictEqual(filter('SET'), false)
+  })
+
+  it('keeps functions in a blocklist array', () => {
+    const filter = configure({ blocklist: [command => command === 'SET'] })
+
+    assert.strictEqual(filter('SET'), false)
+    assert.strictEqual(filter('GET'), true)
+  })
+
+  it('does not modify the list passed by the user', () => {
+    const blocklist = ['set']
+
+    configure({ blocklist })
+
+    assert.deepStrictEqual(blocklist, ['set'])
+  })
+})
