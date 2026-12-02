@@ -31,6 +31,9 @@ const privateCIDRs = [
   'fd00::/8',
 ]
 
+// IPv4-mapped IPv6 address, optionally bracketed and followed by a port, e.g. "[::ffff:203.0.113.5]:8080"
+const IPV4_MAPPED_REGEX = /^\[?::ffff:(\d{1,3}(?:\.\d{1,3}){3})(?:\](?::\d+)?)?$/i
+
 const privateIPMatcher = new net.BlockList()
 
 for (const cidr of privateCIDRs) {
@@ -117,6 +120,10 @@ function findFirstIp (str, isForwardedHeader) {
 }
 
 function cleanIp (input) {
+  // Node reports IPv4 peers of dual-stack sockets as "::ffff:a.b.c.d", and proxies forward that form as is
+  const mapped = IPV4_MAPPED_REGEX.exec(input)
+  if (mapped) return mapped[1]
+
   const colonIndex = input.indexOf(':')
   if (colonIndex !== -1 && input.includes('.')) {
     // treat it as ipv4 with port
