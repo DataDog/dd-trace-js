@@ -130,15 +130,21 @@ describe('rewriter Runtime SCA targets', () => {
     })
   })
 
-  it('publishes once per call when a target is rewritten again', () => {
-    const rewriter = createRewriter([entry('named', { expressionName: 'named' })])
+  it('publishes once per call and channel when a target is rewritten again', () => {
+    // Several advisories can point at the same function.
+    const rewriter = createRewriter([
+      entry('named', { expressionName: 'named' }),
+      entry('named-again', { expressionName: 'named' }),
+    ])
     const rewritten = rewriter.rewrite(source, filename, 'commonjs')
     const { named } = load(rewriter.rewrite(rewritten, filename, 'commonjs'))
     const entries = record('orchestrion:test-sca:named')
+    const entriesAgain = record('orchestrion:test-sca:named-again')
 
     named(1)
 
     assert.strictEqual(entries.length, 1)
+    assert.strictEqual(entriesAgain.length, 1)
   })
 
   it('leaves targets untouched when Runtime SCA is disabled', () => {

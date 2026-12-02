@@ -3,6 +3,7 @@
 const { parse } = require('../compiler')
 
 const functionTypes = new Set(['ArrowFunctionExpression', 'FunctionDeclaration', 'FunctionExpression'])
+const CHANNEL_VARIABLE_PREFIX = 'tr_ch_apm_entry$'
 
 module.exports = { publishEntry }
 
@@ -20,7 +21,7 @@ function publishEntry (state, node, _parent, ancestry) {
   // Class selectors also match the class itself; only its methods are instrumented.
   if (!functionTypes.has(node.type)) return false
 
-  const channelVariable = `tr_ch_apm_entry$${state.channelName.replaceAll(/\W/g, '_')}`
+  const channelVariable = `${CHANNEL_VARIABLE_PREFIX}${state.channelName.replaceAll(/\W/g, '_')}`
   declareChannel(state, ancestry.at(-1), channelVariable)
 
   if (node.body.type !== 'BlockStatement') {
@@ -33,9 +34,10 @@ function publishEntry (state, node, _parent, ancestry) {
   let index = 0
   while (typeof statements[index]?.directive === 'string') index++
 
-  if (!publishesTo(statements[index], channelVariable)) {
-    statements.splice(index, 0, parse(`if (${channelVariable}.hasSubscribers) ${channelVariable}.publish()`).body[0])
+  for (let entry = index; isEntryPublish(statements[entry]); entry++) {
+    if (statements[entry].test.object.name === channelVariable) return true
   }
+  statements.splice(index, 0, parse(`if (${channelVariable}.hasSubscribers) ${channelVariable}.publish()`).body[0])
 
   return true
 }
@@ -61,9 +63,8 @@ function declareChannel (state, program, channelVariable) {
 
 /**
  * @param {import('estree').Node|undefined} statement
- * @param {string} channelVariable
  */
-function publishesTo (statement, channelVariable) {
+function isEntryPublish (statement) {
   return statement?.type === 'IfStatement' && statement.test.type === 'MemberExpression' &&
-    statement.test.object.name === channelVariable
+    statement.test.object.name?.startsWith(CHANNEL_VARIABLE_PREFIX) === true
 }
