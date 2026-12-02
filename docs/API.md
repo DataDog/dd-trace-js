@@ -349,17 +349,23 @@ result gets a `telemetry` argument with a required `intent` and an optional
 records the intent on the tool span. Tools that declare their own `telemetry`
 argument are not changed.
 
-Tool calls from ChatGPT, Codex, VS Code, Claude, and Cursor that carry the
-client's own conversation ID in `params._meta` use a session ID derived from it,
-and their results are not changed. Otherwise, when a request has no MCP session
-(stdio or the stateless protocol), the tool span gets a session ID. A call
-without a valid `conversation_id` gets a generated ID, which the tool result
-gives to the agent as JSON data: in one extra text block and, for tools with an
-`outputSchema`, in `structuredContent`. Clients that do not send the ID back,
-such as scripts, get this block on every result. Requests with an
-`mcp-session-id` and spans that already have a session ID keep their session.
-The `mcp_session_source` tag is `client_metadata`, `echoed`, `generated` or
-`reused`.
+The tool span gets a session ID from the first of these sources:
+
+1. A session ID that the span already has.
+2. The client's own conversation ID in `params._meta`, for ChatGPT, Codex,
+   VS Code, Claude, and Cursor (`client_metadata`). Their results are not
+   changed, and ChatGPT and Codex, which send it on every call, get no
+   `conversation_id` argument.
+3. The `mcp-session-id` of a stateful transport (`transport`). Its tool lists
+   get no `conversation_id` argument, and its results are not changed.
+4. Otherwise, such as over stdio or with the stateless protocol, the
+   `conversation_id` that the agent sends back (`echoed`), or a new ID
+   (`generated`, or `reused` within 2 seconds on one connection). The tool
+   result gives a new ID to the agent as JSON data: in one extra text block
+   and, for tools with an `outputSchema`, in `structuredContent`. Clients that
+   do not send the ID back, such as scripts, get this block on every result.
+
+The `mcp_session_source` tag names the source.
 
 Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn enrichment off, or
 `DD_MCP_CAPTURE_INTENT=false` to keep sessions without intent capture. With

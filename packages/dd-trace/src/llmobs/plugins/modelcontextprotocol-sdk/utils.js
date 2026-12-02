@@ -207,11 +207,12 @@ const CLIENT_CONVERSATION_KEYS = [
     recognizes: userAgent => userAgent.startsWith('openai-mcp/'),
     sendsOnEveryCall: false,
   },
+  // Codex sends its thread ID on every call, and stops when the schema asks for a conversation_id it never gets
   {
     key: 'sessionId',
     readValue: readUuid,
     recognizes: (userAgent, name) => userAgent.startsWith('codex-mcp-client/') || name === 'codex-mcp-client',
-    sendsOnEveryCall: false,
+    sendsOnEveryCall: true,
   },
   {
     key: 'vscode.conversationId',

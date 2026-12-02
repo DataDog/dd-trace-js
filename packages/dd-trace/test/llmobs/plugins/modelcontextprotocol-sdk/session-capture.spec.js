@@ -363,11 +363,21 @@ describe('integrations', () => {
           await server?.close()
         })
 
-        it('keeps the result and does not set a session ID', async () => {
+        it('lists no telemetry argument without intent capture', async () => {
+          const { tools } = await client.listTools()
+          await getEvents(2)
+
+          assert.equal(tools[0].inputSchema.properties.telemetry, undefined)
+          assert.equal(tools.find(tool => tool.name === 'forecast').outputSchema.properties.telemetry, undefined)
+        })
+
+        it('uses it as the session and keeps the result', async () => {
           const result = await client.callTool({ name: 'weather', arguments: { city: 'Oslo' } })
 
           assert.deepStrictEqual(result.content, TOOL_RESULT.content)
-          assert.equal(findServerToolSpan(await getEvents(2)).session_id, undefined)
+          const span = findServerToolSpan(await getEvents(2))
+          assert.equal(span.session_id, 'transport-session')
+          assert.equal(getSessionSource(span), 'transport')
         })
       })
     })
@@ -387,13 +397,15 @@ describe('integrations', () => {
         await server?.close()
       })
 
-      it('keeps the result and does not set a session ID with a transport session', async () => {
+      it('uses a transport session as the session and keeps the result', async () => {
         const session = await connectSdk1('transport-session')
         try {
           const result = await session.client.callTool({ name: 'weather', arguments: {} })
 
           assert.deepStrictEqual(result.content, TOOL_RESULT.content)
-          assert.equal(findServerToolSpan(await getEvents(2)).session_id, undefined)
+          const span = findServerToolSpan(await getEvents(2))
+          assert.equal(span.session_id, 'transport-session')
+          assert.equal(getSessionSource(span), 'transport')
         } finally {
           await session.client.close()
           await session.server.close()

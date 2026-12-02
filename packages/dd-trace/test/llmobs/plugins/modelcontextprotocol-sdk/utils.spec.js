@@ -15,8 +15,8 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
     const cases = [
       ['openai-mcp/1.0.0 (ChatGPT)', undefined, 'openai/session', true],
       ['openai-mcp/1.0.0', undefined, 'openai/session', false],
-      ['codex-mcp-client/0.50.0', undefined, 'sessionId', false],
-      [undefined, 'codex-mcp-client', 'sessionId', false],
+      ['codex-mcp-client/0.50.0', undefined, 'sessionId', true],
+      [undefined, 'codex-mcp-client', 'sessionId', true],
       ['Visual Studio Code/1.106.0', undefined, 'vscode.conversationId', false],
       [undefined, 'Visual Studio Code - Insiders', 'vscode.conversationId', false],
       ['claude-user', undefined, 'com.anthropic/session', false],

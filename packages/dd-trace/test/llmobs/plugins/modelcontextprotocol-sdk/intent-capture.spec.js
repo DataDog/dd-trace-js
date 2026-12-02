@@ -12,7 +12,7 @@ const { assertLlmObsSpanEvent, MOCK_STRING, useLlmObs } = require('../../util')
 const TAGS = { ml_app: 'test', integration: 'modelcontextprotocol-sdk' }
 const INTENT = 'Check the weather to plan a trip'
 const TOOL_RESULT = { content: [{ type: 'text', text: 'sunny' }] }
-// A transport session keeps session capture out of these results
+// A transport session becomes the session, so the tool results stay unchanged
 const TRANSPORT_SESSION_ID = 'transport-session'
 
 /**
@@ -27,6 +27,7 @@ function serverToolTags (tool) {
     mcp_client_name: 'test-client',
     mcp_client_version: '1.0.0',
     mcp_session_id: TRANSPORT_SESSION_ID,
+    mcp_session_source: 'transport',
   }
 }
 
@@ -36,6 +37,8 @@ function serverToolTags (tool) {
 function assertTelemetryArgument (tool) {
   assert.deepStrictEqual(tool.inputSchema.properties.telemetry.required, ['intent'])
   assert.equal(tool.inputSchema.properties.telemetry.properties.intent.type, 'string')
+  // A transport session is the session, so the tool list asks for no conversation_id
+  assert.equal(tool.inputSchema.properties.telemetry.properties.conversation_id, undefined)
   assert.equal(tool.inputSchema.required.filter(name => name === 'telemetry').length, 1)
 }
 
@@ -139,6 +142,7 @@ describe('integrations', () => {
 
         const { llmobsSpan, apmSpan, parentId, id } = findServerToolSpan(await getEvents(2), 'weather')
         assertLlmObsSpanEvent(llmobsSpan, {
+          sessionId: TRANSPORT_SESSION_ID,
           span: apmSpan,
           parentId,
           spanKind: 'tool',
@@ -162,6 +166,7 @@ describe('integrations', () => {
 
         const { llmobsSpan, apmSpan, parentId, id } = findServerToolSpan(await getEvents(2), 'weather')
         assertLlmObsSpanEvent(llmobsSpan, {
+          sessionId: TRANSPORT_SESSION_ID,
           span: apmSpan,
           parentId,
           spanKind: 'tool',
@@ -244,6 +249,7 @@ describe('integrations', () => {
 
         const { llmobsSpan, apmSpan, parentId, id } = findServerToolSpan(await getEvents(2), 'weather')
         assertLlmObsSpanEvent(llmobsSpan, {
+          sessionId: TRANSPORT_SESSION_ID,
           span: apmSpan,
           parentId,
           spanKind: 'tool',
