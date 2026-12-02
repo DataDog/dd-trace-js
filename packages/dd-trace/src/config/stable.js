@@ -9,7 +9,6 @@ class StableConfig {
     this.warnings = [] // Logger hasn't been initialized yet, so we can't use log.warn
     this.localEntries = {}
     this.fleetEntries = {}
-    this.wasm_loaded = false
 
     const { localConfigPath, fleetConfigPath } = this.#getStableConfigPaths()
 
@@ -25,7 +24,6 @@ class StableConfig {
     let libdatadogExtras
     try {
       libdatadogExtras = require('@datadog/libdatadog-extras')
-      this.wasm_loaded = true
     } catch {
       this.warnings.push('Can\'t load libdatadog library')
       return

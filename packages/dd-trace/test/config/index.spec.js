@@ -23,7 +23,6 @@ const { getEnvironmentVariable, getEnvironmentVariables } = require('../../src/c
 const { assertObjectContains } = require('../../../../integration-tests/helpers')
 const applyConfigOverrides = require('../../../../scripts/release/apply-config-overrides')
 const { DD_MAJOR } = require('../../../../version')
-const StableConfig = require('../../src/config/stable')
 const telemetryMetrics = require('../../src/telemetry/metrics')
 const { getDynamicAtrBuckets } = require('../../src/ci-visibility/dynamic-atr-retries')
 
@@ -112,7 +111,7 @@ describe('Config', () => {
       'node:fs': fs,
       './helper': configHelper,
       ...(logChannels && { '../log/channels': logChannels }),
-      ...(startup && { './startup': startup }),
+      ...(startup && { './startup': { resolveInitialConfig: () => undefined, ...startup } }),
       '../pkg': pkg,
       '../../../../version': { DD_MAJOR: ddMajor },
     })
@@ -3269,18 +3268,16 @@ describe('Config', () => {
             sources: [],
             diagnostics: [],
           })))
-      const maybeLoad = sinon.stub().returns({ JsConfigResolver: class { request = request } })
       const loadStartup = proxyquire.noPreserveCache()
       const startup = loadStartup('../../src/config/startup', {
         'node:fs': { readFileSync: () => JSON.stringify({ major: DD_MAJOR, bindings: [] }) },
-        '@datadog/libdatadog-extras': { maybeLoad },
+        './config-core.node': { JsConfigResolver: class { request = request }, '@noCallThru': true },
       })
 
       const config = getConfig({ baggageTagKeys }, { startup })
 
       assert.strictEqual(config.baggageTagKeys, baggageTagKeys)
       sinon.assert.calledOnce(iterate)
-      sinon.assert.calledOnceWithExactly(maybeLoad, 'config_core')
       sinon.assert.calledTwice(request)
       const [initial, resume] = request.args.map(([buffer]) => JSON.parse(buffer.toString()))
       assert.strictEqual(initial.operation, 'resolve_once')
@@ -6094,7 +6091,7 @@ describe('Config', () => {
       if (!startup.hasStartupResolver(DD_MAJOR, log)) {
         test.skip()
       }
-      return { ...startup, resolveStartup: sinon.spy(startup.resolveStartup) }
+      return { ...startup, resolveInitialConfig: () => undefined, resolveStartup: sinon.spy(startup.resolveStartup) }
     }
 
     beforeEach(() => {
@@ -6121,6 +6118,34 @@ apm_configuration_default:
 `)
       const config = getConfig()
       assert.strictEqual(config.runtimeMetrics.enabled, true)
+    })
+
+    it('reports a local Stable Config warning before reading the next host transform', function () {
+      if (!require('../../src/config/startup').hasStartupResolver(DD_MAJOR, log)) {
+        // The ordering probe requires the direct configuration binding.
+        this.skip()
+        return
+      }
+      const template = path.join(tempDir, 'blocked.html')
+      fs.writeFileSync(template, 'before warning')
+      fs.writeFileSync(localConfigPath, `
+apm_configuration_default:
+  DD_APPSEC_ENABLED: invalid
+  DD_APPSEC_HTTP_BLOCKED_TEMPLATE_HTML: ${JSON.stringify(template)}
+`)
+      const warnings = channel('datadog:log:warn')
+      const onWarning = message => {
+        if (message.includes('DD_APPSEC_ENABLED')) {
+          fs.writeFileSync(template, 'after warning')
+        }
+      }
+      warnings.subscribe(onWarning)
+      try {
+        const config = getConfig()
+        assert.strictEqual(config.appsec.DD_APPSEC_HTTP_BLOCKED_TEMPLATE_HTML, 'after warning')
+      } finally {
+        warnings.unsubscribe(onWarning)
+      }
     })
 
     it('decodes native startup maps with the same keys as the JavaScript parser', function () {
@@ -6371,7 +6396,7 @@ apm_configuration_default:
       const loadStartup = proxyquire.noPreserveCache()
       const startup = loadStartup('../../src/config/startup', {
         'node:fs': { readFileSync: () => JSON.stringify({ major: DD_MAJOR, bindings: [] }) },
-        '@datadog/libdatadog-extras': { maybeLoad: () => ({ JsConfigResolver: class { request = request } }) },
+        './config-core.node': { JsConfigResolver: class { request = request }, '@noCallThru': true },
       })
       const logChannels = logChannelsWithoutSubscribers()
       const readFile = sinon.spy(require('node:fs'), 'readFileSync')
@@ -6510,10 +6535,8 @@ apm_configuration_default:
   DD_RUNTIME_METRICS_ENABLED: 'true'
   DD_FOOBAR_ENABLED: baz
 `)
-      const stableConfig = new StableConfig()
-      assert.strictEqual(stableConfig.warnings.length, 0)
-
       const config = getConfig()
+      assert.strictEqual(config.stableConfig.warnings.length, 0)
       assert.strictEqual(config.runtimeMetrics.enabled, true)
     })
 
@@ -6524,25 +6547,14 @@ apm_configuration_default:
     apm_configuration_default:
 DD_RUNTIME_METRICS_ENABLED true
 `)
-      const stableConfig = new StableConfig()
-      assert.strictEqual(stableConfig.warnings.length, 1)
+      assert.strictEqual(getConfig().stableConfig.warnings.length, 1)
     })
 
-    it('should only load the WASM module if the stable config files exist', () => {
-      const stableConfig1 = new StableConfig()
-      assert.strictEqual(stableConfig1.wasm_loaded, false)
-
-      fs.writeFileSync(
-        localConfigPath,
-        `
-apm_configuration_default:
-  DD_RUNTIME_METRICS_ENABLED: 'true'
-`)
-      const stableConfig2 = new StableConfig()
-      assert.strictEqual(stableConfig2.wasm_loaded, true)
+    it('should have empty Stable Config sources when the files are absent', () => {
+      assert.deepStrictEqual(getConfig().stableConfig, { localEntries: {}, fleetEntries: {}, warnings: [] })
     })
 
-    it('should not load the WASM module in a serverless environment', () => {
+    it('should skip Stable Config in a serverless environment', () => {
       fs.writeFileSync(
         localConfigPath,
         `

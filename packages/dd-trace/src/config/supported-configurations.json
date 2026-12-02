@@ -1,5 +1,16 @@
 {
   "version": "2",
+  "programmaticConfigurations": {
+    "lookup": [{"implementation": "A", "type": "host", "default": null, "configurationNames": ["lookup"]}],
+    "logger": [{"implementation": "A", "type": "host", "default": null, "configurationNames": ["logger"]}],
+    "isCiVisibility": [
+      {"implementation": "A", "type": "boolean", "default": "false", "configurationNames": ["isCiVisibility"]}
+    ],
+    "plugins": [{"implementation": "A", "type": "boolean", "default": "true", "configurationNames": ["plugins"]}],
+    "featureFlags.flagSelection": [
+      {"implementation": "A", "type": "host", "default": null, "configurationNames": ["featureFlags.flagSelection"]}
+    ]
+  },
   "supportedConfigurations": {
     "DD_ACTION_EXECUTION_ID": [
       {

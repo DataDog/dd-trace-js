@@ -13,6 +13,7 @@ const bootstrapTypes = { DD_TRACE_DEBUG: 'boolean', DD_TRACE_LOG_LEVEL: 'string'
  * }} ParseOptions
  * @typedef {Omit<SupportedConfigurationEntry, 'allowed'> & {
  *   aliasOnly?: boolean,
+ *   codeTransform?: string,
  *   allowed?: { pattern: string, validateDefault: boolean },
  *   parse?: ParseOptions,
  * }} PreparedDefinition
@@ -108,12 +109,27 @@ function prepareManifest (source) {
           asciiOnly: transform === 'toLowerCase' || transform === 'toUpperCase',
         }
       }
+      if (entry.configurationNames && !rule.aliasOnly) {
+        rule.codeTransform = 'node.programmatic'
+      }
       return rule
     })
   }
 
+  hostTransforms.set('node.programmatic:host', {
+    name: 'node.programmatic', input: 'host', output: 'host', slot: hostTransforms.size,
+  })
+  const programmaticConfigurations = {}
+  if (source.programmaticConfigurations) {
+    for (const [name, definitions] of Object.entries(source.programmaticConfigurations)) {
+      programmaticConfigurations[name] = definitions.map(definition => ({
+        ...definition, codeTransform: 'node.programmatic',
+      }))
+    }
+  }
+
   return {
-    manifest: { ...source, supportedConfigurations: prepared },
+    manifest: { ...source, supportedConfigurations: prepared, programmaticConfigurations },
     hostTransforms: [...hostTransforms.values()],
     codeRules,
     bootstrap: {

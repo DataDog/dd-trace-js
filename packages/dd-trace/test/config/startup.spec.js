@@ -14,12 +14,14 @@ const layers = [{ origin: 'env_var', entries: [{ name: 'DD_ENV', value: 'product
 
 /**
  * @param {() => string} readFileSync
- * @param {() => object | undefined} maybeLoad
+ * @param {() => object} [loadBinding]
  */
-function startup (readFileSync, maybeLoad = () => undefined) {
+function startup (readFileSync, loadBinding) {
   return proxyquire('../../src/config/startup', {
     'node:fs': { readFileSync },
-    '@datadog/libdatadog-extras': { maybeLoad },
+    './config-core.node': loadBinding
+      ? { get JsConfigResolver () { return loadBinding().JsConfigResolver } }
+      : null,
   })
 }
 
@@ -147,13 +149,36 @@ describe('resolve startup configuration', () => {
   })
 
   it('uses the tracer fallback when the platform has no native addon', () => {
-    const maybeLoad = sinon.spy(() => undefined)
-    const { hasStartupResolver, resolveStartup } = startup(() => artifact, maybeLoad)
+    const { hasStartupResolver, readStableSources, resolveStartup } = startup(() => artifact)
     const log = { debug: sinon.spy() }
     assert.strictEqual(resolveStartup(layers, 7, undefined, log), undefined)
     assert.strictEqual(hasStartupResolver(7, log), false)
     assert.strictEqual(resolveStartup(layers, 7, undefined, log), undefined)
-    sinon.assert.calledOnceWithExactly(maybeLoad, 'config_core')
+    assert.strictEqual(readStableSources({}), undefined)
+    sinon.assert.notCalled(log.debug)
+  })
+
+  it('rejects a native binding without a resolver factory', () => {
+    const { hasStartupResolver } = startup(() => artifact, () => ({}))
+    const debug = sinon.spy()
+    assert.strictEqual(hasStartupResolver(7, { debug }), false)
+    sinon.assert.calledOnceWithExactly(
+      debug, 'Cannot use the native configuration resolver: %s', 'The native configuration binding has no resolver')
+  })
+
+  it('keeps a diagnostic when the resolver returns the wrong reply to a Stable Config request', () => {
+    const { readStableSources } = startup(() => artifact, () => ({
+      JsConfigResolver: class {
+        request () {
+          return Buffer.from(JSON.stringify({ status: 'complete' }))
+        }
+      },
+    }))
+    assert.deepStrictEqual(readStableSources({}), {
+      localEntries: {},
+      fleetEntries: {},
+      warnings: ['Error reading Stable Config: The core returned an unexpected Stable Config reply'],
+    })
   })
 
   it('sends successive inputs to one retained schema', () => {
@@ -214,22 +239,19 @@ describe('resolve startup configuration', () => {
     const request = sinon.stub().returns(Buffer.from(JSON.stringify({
       status: 'complete', settings: [], sources: [], diagnostics: [],
     })))
-    const maybeLoad = sinon.spy(() => ({
-      JsConfigResolver: class {
-        request = request
+    class JsConfigResolver {
+      request = request
 
-        constructor () {
-          construct()
-        }
-      },
-    }))
-    const { createStartupSession } = startup(() => artifact, maybeLoad)
+      constructor () {
+        construct()
+      }
+    }
+    const { createStartupSession } = startup(() => artifact, () => ({ JsConfigResolver }))
     const debug = sinon.spy()
     assert.strictEqual(createStartupSession(7, { debug }), undefined)
     assert.strictEqual(typeof createStartupSession(7, { debug }), 'function')
     sinon.assert.calledOnceWithExactly(debug, 'Cannot use the native configuration resolver: %s', 'constructor failed')
     sinon.assert.calledTwice(construct)
-    sinon.assert.calledOnceWithExactly(maybeLoad, 'config_core')
     sinon.assert.calledOnce(request)
   })
 

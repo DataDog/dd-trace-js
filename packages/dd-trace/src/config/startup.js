@@ -25,10 +25,24 @@ const manifestPath = join(__dirname, 'supported-configurations.prepared.json')
  * }} Diagnostic
  * @typedef {{ name: string, property: string, resolved: { origin: CoreOrigin, value: WireValue, config_id?: string }
  *   | null }} Setting
- * @typedef {{ status: 'complete', settings: Setting[], diagnostics: Diagnostic[], sources: SourceEvent[] }} Snapshot
+ * @typedef {{ name: string, origin: CoreOrigin, config_id?: string, seq_id: number, value?: WireValue }}
+ *   ConfigurationRecord
+ * @typedef {{ status: 'complete', settings: Setting[], diagnostics: Diagnostic[], sources: SourceEvent[],
+ *   stable_config?: { entries: StableEntry[], warnings: string[] }, telemetry?: ConfigurationRecord[] }} Snapshot
  * @typedef {{ status: 'pending', requests: { slot: number, key: string, origin: CoreOrigin, value: WireValue }[] }}
  *   Pending
+ * @typedef {{ status: 'observe_startup', phase: 'environment' | 'options' | 'diagnostics',
+ *   diagnostics: Diagnostic[], sources: SourceEvent[], sensitive_settings?: Setting[],
+ *   telemetry?: ConfigurationRecord[] }} StartupObservation
+ * @typedef {(observation: StartupObservation, hostValues: unknown[]) =>
+ *   { environment: Record<string, string | undefined> } | { options: StartEntry[], more?: boolean } |
+ *   undefined} StartupObserver
  * @typedef {{ status: 'error', message: string }} Failure
+ * @typedef {{ name: string, value: string, source: 'local_stable_config' | 'fleet_stable_config',
+ *   config_id: string | null }} StableEntry
+ * @typedef {{ status: 'stable_config', entries: StableEntry[], warnings: string[] }} StableReply
+ * @typedef {{ localEntries: Record<string, string>, fleetEntries: Record<string, string>,
+ *   localConfigId?: string, fleetConfigId?: string, warnings: string[] }} StableSources
  * @typedef {Snapshot & { hostValues: unknown[] }} StartupSnapshot
  * @typedef {(name: string, value: unknown, origin: CoreOrigin) => unknown} HostTransformer
  * @typedef {Pick<typeof import('../log'), 'debug'>} StartupLogger
@@ -113,10 +127,10 @@ function decodeValue (encoded, hostValues) {
 /**
  * @param {NativeResolver} resolver
  * @param {object} body
- * @returns {Snapshot | Pending}
+ * @returns {Snapshot | Pending | StableReply | StartupObservation}
  */
 function request (resolver, body) {
-  /** @type {Snapshot | Pending | Failure} */
+  /** @type {Snapshot | Pending | Failure | StableReply | StartupObservation} */
   const reply = JSON.parse(resolver.request(Buffer.from(JSON.stringify({ version: 1, ...body }))).toString())
   if (reply.status === 'error') {
     throw new Error(reply.message)
@@ -143,13 +157,21 @@ function getResolverFactory (log) {
   if (ConfigResolver !== undefined) {
     return ConfigResolver
   }
-  // Discovery probes the installed prebuild directories, including when the capability is absent.
   ConfigResolver = null
+  // File reads in the native resolver do not pass through Node's permission checks.
+  if ('permission' in process) {
+    return ConfigResolver
+  }
   try {
-    const extras = require('@datadog/libdatadog-extras')
-    ConfigResolver = extras.maybeLoad('config_core')?.JsConfigResolver ?? null
+    const binding = require(join(__dirname, 'config-core.node'))
+    if (typeof binding.JsConfigResolver !== 'function') {
+      throw new TypeError('The native configuration binding has no resolver')
+    }
+    ConfigResolver = binding.JsConfigResolver
   } catch (error) {
-    log.debug('Cannot use the native configuration resolver: %s', error.message)
+    if (error.code !== 'MODULE_NOT_FOUND') {
+      log.debug('Cannot use the native configuration resolver: %s', error.message)
+    }
   }
   return ConfigResolver
 }
@@ -158,7 +180,7 @@ function getResolverFactory (log) {
  * @param {StartupLogger} log
  * @returns {NativeResolver | undefined}
  */
-function openResolver (log) {
+function openResolver (log = bootstrapLog) {
   const Resolver = getResolverFactory(log)
   if (Resolver !== null) {
     try {
@@ -166,6 +188,72 @@ function openResolver (log) {
     } catch (error) {
       log.debug('Cannot use the native configuration resolver: %s', error.message)
     }
+  }
+}
+
+/**
+ * @param {Record<string, string | undefined>} environment
+ */
+function readStableSources (environment) {
+  const resolver = openResolver()
+  if (!resolver) {
+    return
+  }
+
+  /** @type {StableSources} */
+  const sources = { localEntries: {}, fleetEntries: {}, warnings: [] }
+  try {
+    const reply = request(resolver, {
+      operation: 'read_stable_config',
+      platform: process.platform,
+      argv: process.argv,
+      environment,
+    })
+    if (reply.status !== 'stable_config') {
+      throw new Error('The core returned an unexpected Stable Config reply')
+    }
+    sources.warnings = reply.warnings
+    for (const { name, value, source, config_id: configId } of reply.entries) {
+      if (source === 'local_stable_config') {
+        sources.localEntries[name] = value
+        sources.localConfigId ??= configId ?? undefined
+      } else {
+        sources.fleetEntries[name] = value
+        sources.fleetConfigId ??= configId ?? undefined
+      }
+    }
+  } catch (error) {
+    sources.warnings.push(`Error reading Stable Config: ${error.message}`)
+  }
+  return sources
+}
+
+/**
+ * @param {{ environment?: Record<string, string | undefined>, options?: StartEntry[],
+ *   stableConfig?: { entries: StableEntry[], warnings: string[] } | { local?: string, fleet?: string },
+ *   hostValues: unknown[], observe?: StartupObserver }} input
+ * @param {number} major
+ * @param {HostTransformer} transform
+ * @param {StartupLogger} log
+ */
+function resolveInitialConfig (input, major, transform, log) {
+  const config = startupConfig(major, log)
+  const resolver = config && openResolver(log)
+  if (resolver) {
+    return resolveRequest(resolver, {
+      operation: 'resolve_startup',
+      resolved_only: true,
+      manifest: { kind: 'path', value: manifestPath },
+      policy: { numbers: 'ecma_script', coerce_code: true },
+      process: { platform: process.platform, language: 'nodejs', argv: process.argv },
+      environment: input.environment,
+      options: input.options,
+      stable_config: input.stableConfig,
+      host_transforms: config.bindings,
+      report_sources: true,
+      observe: input.observe !== undefined,
+      skip_defaults: config.defaults !== undefined,
+    }, transform, log, input.hostValues, input.observe)
   }
 }
 
@@ -183,36 +271,49 @@ function hasStartupResolver (major, log) {
  * @param {HostTransformer | undefined} transform
  * @param {StartupLogger} log
  * @param {unknown[]} [hostValues]
+ * @param {StartupObserver} [observe]
  * @returns {StartupSnapshot | undefined}
  */
-function resolveRequest (resolver, input, transform, log, hostValues) {
-  let reply
-  try {
-    reply = request(resolver, input)
-  } catch (error) {
-    log.debug('Cannot use the native configuration resolver: %s', error.message)
+function resolveRequest (resolver, input, transform, log, hostValues, observe) {
+  hostValues ??= []
+  let next = input
+  let reportedDiagnostics = 0
+  while (true) {
+    let reply
+    try {
+      reply = request(resolver, next)
+    } catch (error) {
+      const message = next === input
+        ? 'Cannot use the native configuration resolver: %s'
+        : 'Cannot finish native configuration resolution: %s'
+      log.debug(message, error.message)
+      return
+    }
+
+    if (reply.status === 'complete') {
+      return {
+        ...reply,
+        diagnostics: reportedDiagnostics ? reply.diagnostics.slice(reportedDiagnostics) : reply.diagnostics,
+        hostValues,
+      }
+    }
+    if (reply.status === 'observe_startup' && observe) {
+      reportedDiagnostics += reply.diagnostics.length
+      next = { operation: 'continue_startup', phase: reply.phase, ...observe(reply, hostValues) }
+      continue
+    }
+    if (reply.status === 'pending' && transform) {
+      const outcomes = reply.requests.map(({ key, origin, value }) => {
+        const transformed = transform(key, decodeValue(value, hostValues), origin)
+        return transformed === undefined
+          ? { status: 'reject' }
+          : { status: 'accept', value: { kind: 'host', value: hostValues.push(transformed) - 1 } }
+      })
+      next = { operation: 'resume', outcomes }
+      continue
+    }
     return
   }
-
-  hostValues ??= []
-  if (reply.status === 'pending') {
-    if (transform === undefined) {
-      return
-    }
-    const outcomes = reply.requests.map(({ key, origin, value }) => {
-      const transformed = transform(key, decodeValue(value, hostValues), origin)
-      return transformed === undefined
-        ? { status: 'reject' }
-        : { status: 'accept', value: { kind: 'host', value: hostValues.push(transformed) - 1 } }
-    })
-    try {
-      reply = /** @type {Snapshot} */ (request(resolver, { operation: 'resume', outcomes }))
-    } catch (error) {
-      log.debug('Cannot finish native configuration resolution: %s', error.message)
-      return
-    }
-  }
-  return { ...reply, hostValues }
 }
 
 /**
@@ -276,7 +377,7 @@ function resolveStartup (layers, major, transform, log, codeRules, hostValues) {
       policy: { numbers: 'ecma_script', coerce_code: codeRules !== undefined },
       host_transforms: codeRules === undefined
         ? config.bindings
-        : hostValues && [{ name: 'node.programmatic', input: 'host', output: 'host', slot: 0 }],
+        : [{ name: 'node.programmatic', input: 'host', output: 'host', slot: 0 }],
       inputs: { layers, skip_defaults: true, report_sources: true },
     }, transform, log, hostValues)
   }
@@ -318,7 +419,10 @@ module.exports = {
   decodeValue,
   getCoreArtifacts,
   hasStartupResolver,
+  openResolver,
+  readStableSources,
   request,
   resolveBootstrapValue,
+  resolveInitialConfig,
   resolveStartup,
 }

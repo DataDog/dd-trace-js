@@ -21,6 +21,7 @@
 /**
  * @typedef {object} SupportedConfigurationsJson
  * @property {Record<`DD_${string}` | `OTEL_${string}`, SupportedConfigurationEntry[]>} supportedConfigurations
+ * @property {Record<string, SupportedConfigurationEntry[]>} [programmaticConfigurations]
  */
 
 const { deprecate } = require('util')
@@ -109,8 +110,9 @@ function loadStableConfig () {
     return
   }
 
-  const StableConfig = require('./stable')
-  const instance = new StableConfig()
+  const { readStableSources } = require('./startup')
+  // Stable Config selectors can use application environment keys.
+  const instance = readStableSources(process.env) ?? new (require('./stable'))()
   localStableConfig = instance.localEntries
   fleetStableConfig = instance.fleetEntries
   localConfigId = instance.localConfigId || undefined
@@ -364,6 +366,23 @@ module.exports = {
   getOtelLogLevelFromProcessEnv,
   getValueFromEnvSources,
   isSupportedConfiguration,
+
+  /**
+   * @param {Record<string, string>} source
+   */
+  hasDeprecatedSettings (source) {
+    return Object.keys(source).some(name => Object.hasOwn(deprecationMethods, name))
+  },
+
+  getStartupEnvironment () {
+    const environment = { ...process.env }
+    for (const name of Object.keys(environment)) {
+      if (Object.hasOwn(deprecationMethods, name)) {
+        deprecationMethods[name]()
+      }
+    }
+    return environment
+  },
 
   /**
    * Expose raw stable config maps and warnings for consumers that need
