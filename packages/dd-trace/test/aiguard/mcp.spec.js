@@ -1,13 +1,66 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { execFile } = require('node:child_process')
+const path = require('node:path')
+const { promisify } = require('node:util')
 
 const { describe, it } = require('mocha')
 
-const { RequestServers, createClientServer } = require('../../src/aiguard/mcp')
+const { storage } = require('../../../datadog-core')
+const {
+  RequestServers,
+  activeTrace,
+  consumeMark,
+  createClientServer,
+  linkMcpTools,
+  recordListedTools,
+} = require('../../src/aiguard/mcp')
 
 /** @typedef {import('../../src/aiguard/mcp').ClientServer} ClientServer */
 /** @typedef {import('../../src/aiguard/mcp').TransportInfo} TransportInfo */
+
+const exec = promisify(execFile)
+const legacyStorage = storage('legacy')
+
+/**
+ * Creates a span double whose context belongs to the given local trace.
+ *
+ * @param {{ started: object[] }} trace
+ */
+function fakeSpan (trace) {
+  const span = { context: () => ({ _trace: trace }) }
+  trace.started.push(span)
+  return span
+}
+
+/**
+ * Creates a local trace whose root is an outer operation, and a model request span inside it.
+ */
+function outerTrace () {
+  const trace = { started: /** @type {object[]} */ ([]) }
+  const root = fakeSpan(trace)
+  const requestSpan = fakeSpan(trace)
+  return { trace, root, requestSpan, interceptCtx: { tracingContext: { currentStore: { span: requestSpan } } } }
+}
+
+/**
+ * @param {{ type?: string, function?: object }} tool
+ */
+function chatFunction (tool) {
+  return tool.type === 'function' ? tool.function : undefined
+}
+
+/**
+ * Links the request tools and fails the test when no tool links.
+ *
+ * @param {Parameters<typeof linkMcpTools>} args
+ */
+function mustLink (...args) {
+  const link = linkMcpTools(...args)
+  assert.ok(link)
+  return link
+}
 
 describe('AI Guard MCP helpers', () => {
   describe('URL of a remote server', () => {
@@ -334,6 +387,200 @@ describe('AI Guard MCP helpers', () => {
 
     it('has no list without a reference', () => {
       assert.strictEqual(new RequestServers().list(), undefined)
+    })
+  })
+
+  describe('model request links', () => {
+    const server = /** @type {ClientServer} */ (
+      createClientServer({ type: 'streamable_http', url: 'https://mcp.example.com/mcp' })
+    )
+
+    /**
+     * @param {object} client
+     * @param {string} name
+     * @param {object} [transport] The transport of the connection that lists the tool.
+     */
+    function listTool (client, name, transport = transportOf(client)) {
+      const tool = { name, inputSchema: { type: 'object', properties: { q: { type: 'string' } } } }
+      recordListedTools(transport, server, [tool])
+      return tool
+    }
+
+    /** @type {WeakMap<object, object>} */
+    const transports = new WeakMap()
+
+    /**
+     * Returns the first transport of a client, as one connection of the client.
+     *
+     * @param {object} client
+     */
+    function transportOf (client) {
+      let transport = transports.get(client)
+      if (!transport) {
+        transport = {}
+        transports.set(client, transport)
+      }
+      return transport
+    }
+
+    /**
+     * @param {string} name
+     * @param {string} args
+     */
+    function toolCall (name, args) {
+      return { function: { name, arguments: args } }
+    }
+
+    it('links a function tool by the identity of its parameters only', () => {
+      const client = {}
+      const listed = listTool(client, 'search')
+      const { interceptCtx } = outerTrace()
+
+      const byName = linkMcpTools([
+        { type: 'function', function: { name: 'search', parameters: { ...listed.inputSchema } } },
+      ], chatFunction, interceptCtx)
+      const bySchema = mustLink([
+        { type: 'function', function: { name: 'srv__search', parameters: listed.inputSchema } },
+      ], chatFunction, interceptCtx)
+
+      assert.strictEqual(byName, undefined)
+      assert.strictEqual(bySchema.get('srv__search')?.server, server)
+      assert.strictEqual(bySchema.get('srv__search')?.originalName, 'search')
+      assert.strictEqual(bySchema.get('search'), undefined)
+    })
+
+    it('does not link when the model request span is the root of its trace', () => {
+      const listed = listTool({}, 'search')
+      const trace = { started: [] }
+      const requestSpan = fakeSpan(trace)
+
+      const link = linkMcpTools([
+        { type: 'function', function: { name: 'search', parameters: listed.inputSchema } },
+      ], chatFunction, { tracingContext: { currentStore: { span: requestSpan } } })
+
+      assert.strictEqual(link, undefined)
+    })
+
+    it('uses the active trace when the model request has no span', () => {
+      const listed = listTool({}, 'search')
+      const trace = { started: [] }
+      const active = fakeSpan(trace)
+
+      const link = legacyStorage.run({ span: active }, () => linkMcpTools([
+        { type: 'function', function: { name: 'search', parameters: listed.inputSchema } },
+      ], chatFunction, {}))
+      const noTrace = linkMcpTools([
+        { type: 'function', function: { name: 'search', parameters: listed.inputSchema } },
+      ], chatFunction, {})
+
+      assert.ok(link)
+      assert.strictEqual(noTrace, undefined)
+    })
+
+    it('marks tool calls for the connection, original name and canonical arguments', () => {
+      const client = {}
+      const transport = transportOf(client)
+      const listed = listTool(client, 'search')
+      const { trace, root, interceptCtx } = outerTrace()
+      const link = mustLink([
+        { type: 'function', function: { name: 'srv__search', parameters: listed.inputSchema } },
+      ], chatFunction, interceptCtx)
+
+      link.mark([toolCall('srv__search', '{ "q": "x" }'), toolCall('srv__search', 'not json')])
+
+      assert.strictEqual(legacyStorage.run({ span: root }, activeTrace), trace)
+      assert.strictEqual(consumeMark(trace, {}, 'search', { q: 'x' }), false)
+      assert.strictEqual(consumeMark(trace, transport, 'srv__search', { q: 'x' }), false)
+      assert.strictEqual(consumeMark(trace, transport, 'search', { q: 'y' }), false)
+      assert.strictEqual(consumeMark({ started: [] }, transport, 'search', { q: 'x' }), false)
+      assert.strictEqual(consumeMark(trace, transport, 'search', { q: 'x' }), true)
+      // A mark is consumed once.
+      assert.strictEqual(consumeMark(trace, transport, 'search', { q: 'x' }), false)
+      assert.strictEqual(consumeMark(trace, transport, 'search', 'not json'), false)
+    })
+
+    it('consumes a mark only on the connection that listed the tool', () => {
+      const client = {}
+      const first = {}
+      const second = {}
+      const listed = listTool(client, 'search', first)
+      // The client closes the first connection and connects to another server.
+      listTool(client, 'search', second)
+      const { trace, interceptCtx } = outerTrace()
+      const link = mustLink([
+        { type: 'function', function: { name: 'search', parameters: listed.inputSchema } },
+      ], chatFunction, interceptCtx)
+
+      link.mark([toolCall('search', '{"q":"x"}')])
+
+      assert.strictEqual(consumeMark(trace, second, 'search', { q: 'x' }), false)
+      assert.strictEqual(consumeMark(trace, first, 'search', { q: 'x' }), true)
+    })
+
+    it('matches a mark when validation changes the key order of the arguments', () => {
+      const client = {}
+      const listed = listTool(client, 'search')
+      const { trace, interceptCtx } = outerTrace()
+      const link = mustLink([
+        { type: 'function', function: { name: 'search', parameters: listed.inputSchema } },
+      ], chatFunction, interceptCtx)
+
+      link.mark([toolCall('search', '{"b":"1","a":{"y":[2,1],"x":null},"__proto__":{"e":1}}')])
+
+      // Another value, or another order of array items, does not match. The parsed arguments keep
+      // __proto__ as an own key, as the arguments of a callTool do.
+      const otherValue = '{"a":{"x":null,"y":[2,1]},"b":"2","__proto__":{"e":1}}'
+      const otherArray = '{"a":{"x":null,"y":[1,2]},"b":"1","__proto__":{"e":1}}'
+      const sameValues = '{"__proto__":{"e":1},"a":{"x":null,"y":[2,1]},"b":"1"}'
+      const transport = transportOf(client)
+      assert.strictEqual(consumeMark(trace, transport, 'search', JSON.parse(otherValue)), false)
+      assert.strictEqual(consumeMark(trace, transport, 'search', JSON.parse(otherArray)), false)
+      assert.strictEqual(consumeMark(trace, transport, 'search', JSON.parse(sameValues)), true)
+    })
+
+    it('keeps a bounded number of marks for each trace', () => {
+      const client = {}
+      const listed = listTool(client, 'search')
+      const { trace, interceptCtx } = outerTrace()
+      const link = mustLink([
+        { type: 'function', function: { name: 'search', parameters: listed.inputSchema } },
+      ], chatFunction, interceptCtx)
+      const toolCalls = []
+      for (let i = 0; i < 65; i++) {
+        toolCalls.push(toolCall('search', JSON.stringify({ q: i })))
+      }
+
+      link.mark(toolCalls)
+
+      const transport = transportOf(client)
+      assert.strictEqual(consumeMark(trace, transport, 'search', { q: 0 }), false)
+      assert.strictEqual(consumeMark(trace, transport, 'search', { q: 1 }), true)
+      assert.strictEqual(consumeMark(trace, transport, 'search', { q: 64 }), true)
+    })
+
+    it('ignores listed tools without a server, a name or a schema', () => {
+      const schema = { type: 'object' }
+      recordListedTools({}, undefined, [{ name: 'search', inputSchema: schema }])
+      recordListedTools({}, server, [{ name: 'search' }, { inputSchema: schema }, null])
+
+      const { interceptCtx } = outerTrace()
+      const link = linkMcpTools([
+        { type: 'function', function: { name: 'search', parameters: schema } },
+        null,
+        'not a tool',
+      ], chatFunction, interceptCtx)
+
+      assert.strictEqual(link, undefined)
+    })
+
+    it('keeps no client or transport alive through the listed schemas and the marks', async function () {
+      this.timeout(10000)
+      const fixture = path.join(__dirname, 'fixtures/mcp-client-retention.js')
+
+      const { stdout, stderr } = await exec(process.execPath, ['--expose-gc', fixture], { timeout: 7000 })
+
+      assert.strictEqual(stdout, '')
+      assert.strictEqual(stderr, '')
     })
   })
 })

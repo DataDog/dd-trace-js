@@ -19,6 +19,8 @@ const serverToolRegisteredCh = channel('apm:mcp:server:tool:registered')
 // while the promise is pending, the call fails with the ConnectionClosed error of the SDK, as an
 // in-flight call does.
 const callToolInterceptCh = channel('dd-trace:mcp:callTool:intercept')
+// Published when Client.listTools resolves, before the caller gets the tools.
+const listToolsResultCh = channel('dd-trace:mcp:listTools:result')
 
 const DISTRIBUTED_TRACE_META_KEY = '_dd_trace_context'
 const TRACED_METHOD_PREFIX = /^(?:tools|resources|prompts)\//
@@ -337,10 +339,6 @@ function isTaskRequired (client, params) {
   return typeof client.isToolTaskRequired === 'function' && client.isToolTaskRequired(name) === true
 }
 
-// Shimmer, not Orchestrion: the call must wait for the hook, and stop when the hook rejects, before
-// the Orchestrion start of Client_callTool. Then a stopped call has no span, and start subscribers
-// get the checked params. The awaitContextCallback transform waits after start and ignores a
-// rejection.
 /**
  * Returns the error that the SDK gives an in-flight call when its connection closes.
  *
@@ -352,6 +350,10 @@ function createConnectionClosedError (build) {
   return McpError ? new McpError(CONNECTION_CLOSED, 'Connection closed') : new Error('Connection closed')
 }
 
+// Shimmer, not Orchestrion: the call must wait for the hook, and stop when the hook rejects, before
+// the Orchestrion start of Client_callTool. Then a stopped call has no span, and start subscribers
+// get the checked params. The awaitContextCallback transform waits after start and ignores a
+// rejection.
 /**
  * @param {Function} callTool
  * @param {string} build
@@ -383,6 +385,37 @@ function wrapCallTool (callTool, build) {
   }
 }
 
+// Shimmer, not Orchestrion: the transport values must come from this file. To read them on the
+// Orchestrion channel of Client_listTools, this file must subscribe to that channel itself. That
+// subscriber keeps the channel active in every process, also when no subscriber listens to
+// listToolsResultCh. With no subscriber, this wrapper only checks hasSubscribers.
+/**
+ * @param {Function} listTools
+ */
+function wrapListTools (listTools) {
+  return function listToolsWithResult () {
+    const transport = this.transport
+    // Without a transport, the SDK rejects the call, and no later call can use the tools.
+    if (!listToolsResultCh.hasSubscribers || !transport) return listTools.apply(this, arguments)
+
+    const result = listTools.apply(this, arguments)
+    if (typeof result?.then !== 'function') return result
+
+    // The caller gets the tools after the subscribers, so a model request built from them can link to this client.
+    return result.then(listed => {
+      if (listToolsResultCh.hasSubscribers) {
+        listToolsResultCh.publish({
+          client: this,
+          transport,
+          transportInfo: getTransportInfo(transport),
+          tools: listed.tools,
+        })
+      }
+      return listed
+    })
+  }
+}
+
 /**
  * @param {Function|undefined} Client
  * @param {string} build
@@ -392,6 +425,7 @@ function wrapClient (Client, build) {
   if (typeof prototype?.callTool === 'function') {
     shimmer.wrap(prototype, 'callTool', callTool => wrapCallTool(callTool, build))
   }
+  if (typeof prototype?.listTools === 'function') shimmer.wrap(prototype, 'listTools', wrapListTools)
   return Client
 }
 

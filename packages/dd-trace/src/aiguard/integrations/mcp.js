@@ -5,12 +5,13 @@ const { randomUUID } = require('node:crypto')
 const { channel } = require('dc-polyfill')
 
 const log = require('../../log')
-const { RequestServers, createClientServer } = require('../mcp')
+const { RequestServers, activeTrace, consumeMark, createClientServer, recordListedTools } = require('../mcp')
 const { stringifyOrEmpty } = require('../messages/utils')
 const { SOURCE_AUTO } = require('../tags')
 const { evaluate } = require('./evaluate')
 
 const callToolInterceptChannel = channel('dd-trace:mcp:callTool:intercept')
+const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
 
 /** @typedef {import('../mcp').ClientServer} ClientServer */
 /** @typedef {import('../mcp').TransportInfo} TransportInfo */
@@ -44,6 +45,7 @@ function enable (aiguardInstance, block) {
   opts = { block, source: SOURCE_AUTO, integration: 'mcp' }
 
   callToolInterceptChannel.subscribe(onCallTool)
+  listToolsResultChannel.subscribe(onListToolsResult)
 
   isEnabled = true
 }
@@ -52,6 +54,7 @@ function disable () {
   if (!isEnabled) return
 
   callToolInterceptChannel.unsubscribe(onCallTool)
+  listToolsResultChannel.unsubscribe(onListToolsResult)
 
   aiguard = undefined
   opts = undefined
@@ -72,6 +75,17 @@ function resolveServer (transport, info) {
   const server = createClientServer(info)
   serversByTransport.set(transport, server)
   return server
+}
+
+/**
+ * @param {{ client: object, transport: object, transportInfo: TransportInfo|undefined, tools: unknown }} ctx
+ */
+function onListToolsResult (ctx) {
+  try {
+    recordListedTools(ctx.transport, resolveServer(ctx.transport, ctx.transportInfo), ctx.tools)
+  } catch (error) {
+    log.debug('AIGuard: unable to record the listed MCP tools: %s', error?.message)
+  }
 }
 
 /**
@@ -98,7 +112,9 @@ function checkToolCall (ctx) {
 
 /**
  * Evaluates the tool call as one assistant message, with the helper that the other integrations
- * use: a block rejects, and any other failure is logged and lets the call run.
+ * use: a block rejects, and any other failure is logged and lets the call run. A call that a model
+ * response evaluation already checked on the same connection and in the same trace gets no second
+ * evaluation.
  *
  * @param {CallToolContext} ctx
  * @returns {Promise<void>|undefined}
@@ -121,6 +137,8 @@ function evaluateToolCall (ctx) {
     // A function or a symbol in the arguments cannot be cloned.
     log.debug('AIGuard: unable to copy the MCP tool call arguments: %s', error?.message)
   }
+
+  if (consumeMark(activeTrace(), ctx.transport, name, evaluated)) return
 
   // No model call ID exists for a direct call, so the call gets a local ID.
   /** @type {{ id: string, function: { name: string, arguments: string }, mcp?: { server_id: string } }} */
