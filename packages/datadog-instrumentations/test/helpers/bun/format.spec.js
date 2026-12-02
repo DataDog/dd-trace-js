@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 
 const { describe, it } = require('mocha')
 
-const { getFormat, isCommonJsScript } = require('../../../src/helpers/bun/format')
+const { getFormat } = require('../../../src/helpers/bun/format')
 
 describe('Bun module format detection', () => {
   describe('getFormat', () => {
@@ -49,28 +49,42 @@ describe('Bun module format detection', () => {
     })
   })
 
-  describe('isCommonJsScript', () => {
+  describe('getFormat of a targeted file', () => {
     it('accepts scripts that refer to CommonJS bindings without an export assignment', () => {
-      assert.equal(isCommonJsScript('Object.defineProperty(exports, "a", { value: 1 })'), true)
+      assert.equal(getFormat('Object.defineProperty(exports, "a", { value: 1 })', true), 'commonjs')
       assert.equal(
-        isCommonJsScript(
+        getFormat(
           '(function (root, factory) { if (typeof module === "object") module.exports = factory() })' +
-          '(this, function () {})'
+          '(this, function () {})',
+          true
         ),
-        true
+        'commonjs'
       )
     })
 
+    it('accepts scripts that declare a CommonJS binding and refer to the other', () => {
+      assert.equal(getFormat('var exports = module.exports = {}', true), 'commonjs')
+      assert.equal(getFormat('var exports = module.exports = {}'), undefined)
+    })
+
+    it('keeps the format of export assignments and static ESM declarations', () => {
+      assert.equal(getFormat('module.exports = 1', true), 'commonjs')
+      assert.equal(getFormat('export const a = 1', true), 'module')
+      assert.equal(getFormat('// module.exports = 1\nexport default 1', true), 'module')
+    })
+
     it('rejects sources with ESM syntax', () => {
-      assert.equal(isCommonJsScript('import x from "y"; module.exports = x'), false)
+      assert.equal(getFormat('import x from "y"; module.exports = x', true), undefined)
+      assert.equal(getFormat('export const \\u0061 = 1; Object.defineProperty(exports, "a", {})', true), undefined)
     })
 
     it('rejects scripts that mention CommonJS bindings only in comments and strings', () => {
-      assert.equal(isCommonJsScript('// module\nconsole.log("exports")'), false)
+      assert.equal(getFormat('// module\nconsole.log("exports")', true), undefined)
     })
 
     it('rejects scripts without CommonJS bindings', () => {
-      assert.equal(isCommonJsScript('console.log(1)'), false)
+      assert.equal(getFormat('console.log(1)', true), undefined)
+      assert.equal(getFormat('console.log(modules, exported, $module)', true), undefined)
     })
   })
 })
