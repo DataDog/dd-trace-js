@@ -5,6 +5,7 @@ const assert = require('node:assert/strict')
 const { describe, it } = require('mocha')
 
 const {
+  addConversationId,
   getClientConversationSessionId,
   injectTelemetrySchema,
   recognizeClient,
@@ -79,10 +80,38 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
       assert.equal(injectTelemetrySchema(result, { intent: false, session: false }), result)
     })
 
-    it('keeps output schemas with keywords that can reject the added property', () => {
-      const tool = { name: 'strict', inputSchema: {}, outputSchema: { type: 'object', maxProperties: 1 } }
-      const { tools } = injectTelemetrySchema({ tools: [tool] }, { intent: true, session: true })
-      assert.deepStrictEqual(tools[0].outputSchema, tool.outputSchema)
+    for (const keyword of [{ maxProperties: 1 }, { allOf: [{ type: 'object' }] }, { const: {} }, { not: {} }]) {
+      it(`keeps output schemas with ${Object.keys(keyword)[0]}, which can reject the added property`, () => {
+        const tool = { name: 'strict', inputSchema: {}, outputSchema: { type: 'object', ...keyword } }
+        const { tools } = injectTelemetrySchema({ tools: [tool] }, { intent: true, session: true })
+        assert.deepStrictEqual(tools[0].outputSchema, tool.outputSchema)
+      })
+    }
+
+    it('does not change a cached tools list', () => {
+      const inputSchema = { type: 'object', properties: {} }
+      const tool = { name: 'weather', inputSchema, outputSchema: { type: 'object' } }
+      const cached = { tools: [tool] }
+      const { tools } = injectTelemetrySchema(cached, { intent: true, session: true })
+
+      assert.ok(tools[0].inputSchema.properties.telemetry)
+      assert.equal(cached.tools[0], tool)
+      assert.deepStrictEqual(tool, {
+        name: 'weather',
+        inputSchema: { type: 'object', properties: {} },
+        outputSchema: { type: 'object' },
+      })
+    })
+  })
+
+  describe('addConversationId', () => {
+    it('does not change a cached result', () => {
+      const cached = { content: [{ type: 'text', text: 'ok' }], structuredContent: { ok: true } }
+      const result = addConversationId(cached, 'a'.repeat(32), { text: true, structured: true })
+
+      assert.equal(result.content.length, 2)
+      assert.deepStrictEqual(result.structuredContent.telemetry, { conversation_id: 'a'.repeat(32) })
+      assert.deepStrictEqual(cached, { content: [{ type: 'text', text: 'ok' }], structuredContent: { ok: true } })
     })
   })
 })

@@ -335,6 +335,20 @@ describe('integrations', () => {
           })
         }
 
+        it('lists no conversation_id for Codex, which sends its own ID on every call', async () => {
+          const session = await connect(undefined, 'codex-mcp-client')
+          try {
+            const { tools } = await session.client.listTools()
+            await getEvents(2)
+
+            assert.equal(tools[0].inputSchema.properties.telemetry, undefined)
+            assert.equal(tools.find(tool => tool.name === 'forecast').outputSchema.properties.telemetry, undefined)
+          } finally {
+            await session.client.close()
+            await session.server.close()
+          }
+        })
+
         it('ignores it from a client it does not recognize', async () => {
           const session = await connect()
           try {
