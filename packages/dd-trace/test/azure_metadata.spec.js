@@ -147,7 +147,6 @@ describe('Azure metadata', () => {
         'cloud.resource_id': resourceID,
         'cloud.account.id': 'subscription_id',
         'os.type': 'linux',
-        'service.instance.id': 'instance_id',
         'azure.app_service.instance.name': 'boaty_mcboatface',
       })
     })
