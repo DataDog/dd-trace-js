@@ -727,7 +727,7 @@ for (const statsFormat of ['native', 'otlp']) {
       assert.strictEqual(statsFor(points, 'late-different').topLevelHits, 1)
     })
 
-    it('uses final child services without tagging active contexts during partial flushes', () => {
+    it('uses updated parent and child services without tagging active contexts during partial flushes', () => {
       config.flushMinSpans = 1
       const root = tracer.startSpan('root')
       const becomesSame = tracer.startSpan('becomes-same', { childOf: root, tags: { service: 'postgres' } })
@@ -735,7 +735,8 @@ for (const statsFormat of ['native', 'otlp']) {
       tracer.startSpan('trigger', { childOf: root, tags: { [MEASURED]: 1 } }).finish()
       assert.strictEqual(becomesSame.context().getTag(TOP_LEVEL_KEY), undefined)
       assert.strictEqual(becomesDifferent.context().getTag(TOP_LEVEL_KEY), undefined)
-      becomesSame.setTag('service.name', 'web')
+      root.setTag('service.name', 'api')
+      becomesSame.setTag('service.name', 'api')
       becomesDifferent.setTag('service.name', 'postgres')
       becomesSame.finish()
       becomesDifferent.finish()
