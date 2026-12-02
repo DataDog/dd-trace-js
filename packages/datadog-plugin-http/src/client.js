@@ -177,7 +177,7 @@ function addResponseHeaders (res, span, config) {
     : res.headers
 
   for (const [key, tag] of config.headers) {
-    const value = headers[key]
+    const value = Array.isArray(headers[key]) ? headers[key].toString() : headers[key]
 
     if (value) {
       span.setTag(tag || `${HTTP_RESPONSE_HEADERS}.${key}`, value)
