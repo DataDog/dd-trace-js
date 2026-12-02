@@ -6,6 +6,8 @@ function applyFilter (filter, uri) {
   if (typeof filter === 'function') {
     return filter(uri)
   } else if (filter instanceof RegExp) {
+    // Global and sticky regexes keep `lastIndex` between calls, which would make the result depend on earlier URLs.
+    filter.lastIndex = 0
     return filter.test(uri)
   } else if (Array.isArray(filter)) {
     return filter.some(filter => applyFilter(filter, uri))
