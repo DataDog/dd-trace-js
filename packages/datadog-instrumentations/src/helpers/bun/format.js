@@ -3,6 +3,10 @@
 /** @typedef {typeof import('../../../../../vendor/node_modules/meriyah')} Meriyah */
 
 const MENTIONS_COMMONJS = /\b(?:module|exports)\b/
+// JavaScript keywords cannot contain unicode escapes, so a static import or export spells one of these.
+const MENTIONS_ESM = /\b(?:import|export)\b/
+// Declaring the bindings makes the script parse reject a local `module` or `exports`. These never run.
+const COMMONJS_DECLARATIONS = '\n;const module = 0, exports = 0'
 
 /** @type {Meriyah|undefined} */
 let meriyah
@@ -17,46 +21,62 @@ let meriyah
  * the plugin's source loader. In particular, don't change the shape of a
  * script with no exports by injecting an import or a require into it.
  *
+ * A file that an instrumentation targets gets a looser CommonJS check: Bun
+ * loads a script without ESM syntax as CommonJS when it refers to `module` or
+ * `exports`, as UMD bundles, TypeScript barrels, and bundlers such as rolldown
+ * that only export through `Object.defineProperty(exports, ...)` do without a
+ * top-level export assignment. Only a script that mentions them solely as
+ * local bindings is misjudged, and an instrumentation target is not such a
+ * script.
+ *
  * @param {string} source
+ * @param {boolean} [targeted] Whether an instrumentation targets the file.
  * @returns {'commonjs'|'module'|undefined}
  */
-function getFormat (source) {
+function getFormat (source, targeted = false) {
   const { parseModule, parseScript } = getMeriyah()
+  const mentionsCommonJs = MENTIONS_COMMONJS.test(source)
 
-  // `module` and `exports` must refer to Bun's bindings, not local declarations.
-  // Check for collisions in the parser only; these declarations never run.
-  if (MENTIONS_COMMONJS.test(source)) {
+  if (mentionsCommonJs) {
+    // `module` and `exports` must refer to Bun's bindings, not local declarations.
+    const scan = targeted ? createCommonJsIdentifierScan(source, false) : undefined
+    let body
     try {
-      const { body } = parseScript(`${source}\n;const module = 0, exports = 0`, { globalReturn: true, lexical: true })
-      if (body.some(isCommonJsExport)) return 'commonjs'
+      ({ body } = parseScript(source + COMMONJS_DECLARATIONS, {
+        globalReturn: true,
+        lexical: true,
+        onToken: scan?.onToken,
+      }))
     } catch {
-      // A script parse can fail on valid ESM.
+      // A script parse fails on ESM, and on a script that declares `module` or `exports`.
+    }
+    if (body) {
+      // A script has no static ESM syntax, so a module parse finds nothing more.
+      return body.some(isCommonJsExport) || scan?.found ? 'commonjs' : undefined
     }
   }
 
-  // Exclude potentially mixed modules. Bun can consider CommonJS bindings
-  // even in a file with static ESM syntax. Ignore comments and strings.
-  // An escaped identifier could spell either binding, so it counts too.
-  const scan = createCommonJsIdentifierScan(source, true)
-  const { body } = parseModule(source, { onToken: scan.onToken })
-  if (scan.found) return
-  if (body.some(statement => statement.type === 'ImportDeclaration' || statement.type.startsWith('Export'))) {
-    return 'module'
+  let isModule = false
+  if (MENTIONS_ESM.test(source)) {
+    // Exclude potentially mixed modules. Bun can consider CommonJS bindings
+    // even in a file with static ESM syntax. Ignore comments and strings.
+    // An escaped identifier could spell either binding, so it counts too.
+    const hasEscape = source.includes('\\')
+    const scan = mentionsCommonJs || hasEscape ? createCommonJsIdentifierScan(source, hasEscape) : undefined
+    const { body } = parseModule(source, { onToken: scan?.onToken })
+    isModule = body.some(statement => statement.type === 'ImportDeclaration' || statement.type.startsWith('Export'))
+    if (isModule && !scan?.found) return 'module'
   }
+
+  if (targeted && mentionsCommonJs && !isModule && isCommonJsScript(source)) return 'commonjs'
 }
 
 /**
- * A looser test for files that an instrumentation targets. Bun loads a script
- * without ESM syntax as CommonJS when it refers to `module` or `exports`, as
- * UMD bundles and TypeScript barrels do without a top-level export
- * assignment. Only a script that mentions them solely as local bindings is
- * misjudged, and an instrumentation target is not such a script.
+ * Whether a script that the declaring parse in {@link getFormat} rejected refers to `module` or `exports`.
  *
  * @param {string} source
  */
 function isCommonJsScript (source) {
-  if (!MENTIONS_COMMONJS.test(source)) return false
-
   const scan = createCommonJsIdentifierScan(source, false)
   try {
     getMeriyah().parseScript(source, { globalReturn: true, onToken: scan.onToken })
@@ -68,12 +88,14 @@ function isCommonJsScript (source) {
 }
 
 /**
- * Record whether the source has a `module` or `exports` identifier token, ignoring comments and strings.
+ * Record whether the source has a `module` or `exports` identifier token, ignoring comments, strings, and any
+ * tokens past the end of the source.
  *
  * @param {string} source
  * @param {boolean} includeEscaped Whether an identifier with a unicode escape counts.
  */
 function createCommonJsIdentifierScan (source, includeEscaped) {
+  const { length } = source
   const scan = {
     found: false,
     /**
@@ -82,7 +104,10 @@ function createCommonJsIdentifierScan (source, includeEscaped) {
      * @param {number} end
      */
     onToken (type, start, end) {
-      if (scan.found || type !== 'Identifier') return
+      if (scan.found || type !== 'Identifier' || start >= length) return
+      const size = end - start
+      // Skip the slice for most identifiers: unescaped `module` and `exports` have 6 and 7 characters.
+      if (!includeEscaped && size !== 6 && size !== 7) return
       const identifier = source.slice(start, end)
       scan.found = identifier === 'module' || identifier === 'exports' || (includeEscaped && identifier.includes('\\'))
     },
@@ -123,4 +148,4 @@ function assignsCommonJsExport (expression) {
   return false
 }
 
-module.exports = { getFormat, isCommonJsScript }
+module.exports = { getFormat }

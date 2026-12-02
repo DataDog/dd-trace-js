@@ -18,9 +18,9 @@ const { getDisabledInstrumentations, matchesInstrumentation } = require('../inst
 const instrumentations = require('../instrumentations')
 const { isRelativeRequire } = require('../shared-utils')
 const { rewrite } = require('../rewriter')
-const { getRewriteTarget } = require('../rewriter/targets')
+const { getRewriteTarget, getRewriteTargetNames } = require('../rewriter/targets')
 const commonjs = require('./commonjs')
-const { getFormat, isCommonJsScript } = require('./format')
+const { getFormat } = require('./format')
 const esm = require('./esm')
 const { getBun } = require('./runtime')
 
@@ -42,6 +42,14 @@ const hookedPackages = new Set()
 for (const name of Object.keys(hooks)) {
   if (!isRelativeRequire(name) && !disabledInstrumentations.has(name)) hookedPackages.add(name)
 }
+// Packages with rewrite targets, to skip the target lookup for every other file.
+/** @type {Set<string>} */
+const rewriteTargets = new Set()
+for (const name of getRewriteTargetNames()) {
+  if (!disabledInstrumentations.has(name)) rewriteTargets.add(name)
+}
+/** @type {Set<string>} */
+const loadedHooks = new Set()
 /** @type {Map<string, { entryPoints: Array<string|undefined>, version: string|undefined }>} */
 const packages = new Map()
 /** @type {Set<string>} */
@@ -82,34 +90,38 @@ function load ({ path }) {
 
   try {
     const details = parse(filename)
-    if (original === undefined && details) reportPackage(filename, details.basedir)
+    if (!details) return
+    if (original === undefined) reportPackage(filename, details.basedir)
 
+    const { name } = details
     const normalized = filename.replaceAll('\\', '/')
-    const target = getRewriteTarget(normalized)
+    const target = rewriteTargets.has(name) ? getRewriteTarget(normalized) : undefined
     // The original of a facade only needs rewriting; the facade connects its hooks.
-    const hooked = original === undefined && details ? getHookedPackage(filename, details) : undefined
-    if (!target && !hooked) return
+    const hooked = original === undefined && hookedPackages.has(name) ? getHookedPackage(filename, details) : undefined
+    const instrumented = hooked !== undefined && isInstrumented(hooked)
+    if (!target && !instrumented) return
 
     const source = readFileSync(filename, 'utf8')
-    let format = getFormat(source)
-    const dispatch = hooked !== undefined && format !== 'module' && isInstrumented(hooked)
-    // Bundlers such as rolldown only export through `Object.defineProperty(exports, ...)`, which getFormat()
-    // does not count. Any file an instrumentation targets, rewritten or wrapped, can use the looser check.
-    if (!format && (target || dispatch) && isCommonJsScript(source)) format = 'commonjs'
+    // Only the facade of an ESM module imports its original.
+    const format = original === undefined ? getFormat(source, true) : 'module'
     if (!format) return
 
-    let contents = target ? rewrite(source, filename, format, target) : source
-    if (hooked) {
-      const { name, path, entry, version, baseDir } = hooked
+    if (instrumented) {
+      const { path, entry, version, baseDir } = hooked
       if (format === 'commonjs') {
-        if (dispatch) {
-          contents = commonjs.wrap(/** @type {string} */ (contents), { package: name, path, version, baseDir })
-        }
-      } else if (!iitmExclusionRegExp.test(normalized)) {
+        const contents = target ? rewrite(source, filename, format, target) : source
+        return { contents: commonjs.wrap(/** @type {string} */ (contents), { package: name, path, version, baseDir }) }
+      }
+      // import-in-the-middle only applies a hook to an internal file of a package with `esmFirst`.
+      if ((entry || hooks[name].esmFirst === true) && !iitmExclusionRegExp.test(normalized)) {
+        // The original loads separately and is rewritten then.
         const facade = createFacade(filename, source, name, entry)
         if (facade) return { contents: facade }
       }
     }
+    if (!target) return
+
+    const contents = rewrite(source, filename, format, target)
     // Let Bun choose the loader for the file, including any import attributes.
     if (contents !== source) return { contents }
   } catch (error) {
@@ -149,11 +161,9 @@ function reportPackage (filename, basedir) {
 /**
  * @param {string} filename
  * @param {{ name: string, basedir: string, path: string }} details
- * @returns {HookedPackage|undefined}
+ * @returns {HookedPackage}
  */
 function getHookedPackage (filename, { name, basedir, path }) {
-  if (!hookedPackages.has(name)) return
-
   let cached = packages.get(basedir)
   if (!cached) {
     // Bun's onLoad has no specifier. A bare import or require of the package name loads an entry point.
@@ -193,15 +203,19 @@ function resolveEntryPoint (resolve) {
 }
 
 /**
- * Whether an instrumentation hooks this file. Only these are wrapped, as
- * require-in-the-middle only applies hooks that match the file.
+ * Whether an instrumentation hooks this file. Only these are read, wrapped, or
+ * given a facade, as both require-in-the-middle and import-in-the-middle hooks
+ * only apply to files that match.
  *
  * @param {HookedPackage} hooked
  */
 function isInstrumented ({ name, path, version }) {
-  const hook = hooks[name]
-  // Loading the integration adds its hooks to `instrumentations`.
-  ;(typeof hook === 'function' ? hook : hook.fn)()
+  if (!loadedHooks.has(name)) {
+    const hook = hooks[name]
+    // Loading the integration adds its hooks to `instrumentations`.
+    ;(typeof hook === 'function' ? hook : hook.fn)()
+    loadedHooks.add(name)
+  }
   return instrumentations[name]?.some(entry => matchesInstrumentation(name, version, path, entry)) === true
 }
 
