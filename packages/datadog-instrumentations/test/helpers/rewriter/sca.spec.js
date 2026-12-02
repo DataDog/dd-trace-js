@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict')
 const { spawnSync } = require('node:child_process')
-const { mkdtempSync, readFileSync } = require('node:fs')
+const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
 const Module = require('node:module')
 const { tmpdir } = require('node:os')
 const { join, resolve } = require('node:path')
@@ -191,6 +191,36 @@ describe('rewriter Runtime SCA targets', () => {
       filePath: 'index.js',
       channelNames: ['missing'],
     }])
+  })
+
+  it('publishes the failures of targets that end in a line comment without a newline', async () => {
+    const failures = record('dd-trace:sca:rewrite:failed')
+    const esmFilename = join(packageDirectory, 'index.mjs')
+    const trailer = '\n//# sourceMappingURL=index.js.map'
+    const rewriter = createRewriter([
+      entry('missing', { functionName: 'missing' }),
+      {
+        module: { name: 'test-sca', versionRange: '>=1.0.0', filePath: 'index.mjs' },
+        functionQuery: { functionName: 'missing' },
+        channelName: 'missing-esm',
+      },
+    ])
+
+    load(rewriter.rewrite(source.trimEnd() + trailer, filename, 'commonjs'))
+    const directory = mkdtempSync(join(tmpdir(), 'dd-rewriter-sca-'))
+    try {
+      const rewritten = join(directory, 'index.mjs')
+      const esmSource = readFileSync(esmFilename, 'utf8').trimEnd() + trailer
+      writeFileSync(rewritten, rewriter.rewrite(esmSource, esmFilename, 'module'))
+      await import(pathToFileURL(rewritten).href)
+    } finally {
+      rmSync(directory, { force: true, recursive: true })
+    }
+
+    assert.deepStrictEqual(failures, [
+      { moduleName: 'test-sca', version: '1.2.3', filePath: 'index.js', channelNames: ['missing'] },
+      { moduleName: 'test-sca', version: '1.2.3', filePath: 'index.mjs', channelNames: ['missing-esm'] },
+    ])
   })
 
   it('rewrites ES modules in the loader hooks, reading the configuration only for targets', () => {

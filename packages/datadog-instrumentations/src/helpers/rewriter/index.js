@@ -398,10 +398,10 @@ function appendPublish (source, channelName, payload, moduleType) {
     let suffix = 0
     while (source.includes(binding)) binding = `ddTraceOrchestrionDc${++suffix}`
 
-    return `${source};import ${binding} from ${dcModule};${binding}.channel(${channel}).publish(${message});`
+    return `${source}\n;import ${binding} from ${dcModule};${binding}.channel(${channel}).publish(${message});`
   }
 
-  return `${source};require(${dcModule}).channel(${channel}).publish(${message});`
+  return `${source}\n;require(${dcModule}).channel(${channel}).publish(${message});`
 }
 
 /**
