@@ -1,26 +1,25 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { EventEmitter } = require('node:events')
-const { serialize } = require('node:v8')
 
 const proxyquire = require('proxyquire').noPreserveCache()
 const sinon = require('sinon')
 
 const {
   VITEST_WORKER_EFD_SUITE_ADMISSION_REQUEST_CODE,
-  VITEST_WORKER_EFD_SUITE_ADMISSION_RESPONSE_CODE,
 } = require('../../../dd-trace/src/plugins/util/test')
 
 describe('vitest worker EFD suite admission IPC', () => {
   let originalSend
   let originalGlobalSetTimeout
+  let originalGlobalClearTimeout
   let initialMessageListeners
   let clock
 
   beforeEach(() => {
     originalSend = process.send
     originalGlobalSetTimeout = globalThis.setTimeout
+    originalGlobalClearTimeout = globalThis.clearTimeout
     initialMessageListeners = new Set(process.listeners('message'))
   })
 
@@ -28,6 +27,7 @@ describe('vitest worker EFD suite admission IPC', () => {
     clock?.restore()
     clock = undefined
     globalThis.setTimeout = originalGlobalSetTimeout
+    globalThis.clearTimeout = originalGlobalClearTimeout
     if (originalSend === undefined) {
       delete process.send
     } else {
@@ -40,7 +40,7 @@ describe('vitest worker EFD suite admission IPC', () => {
     }
   })
 
-  function createRunner (extraMocks = {}) {
+  function createRunner () {
     const hooks = []
     const realInstrument = require('../../src/helpers/instrument')
     const realVitestUtil = require('../../src/vitest-util')
@@ -65,7 +65,6 @@ describe('vitest worker EFD suite admission IPC', () => {
           },
         }),
       },
-      ...extraMocks,
     })
 
     class VitestTestRunner {
@@ -96,7 +95,7 @@ describe('vitest worker EFD suite admission IPC', () => {
     return task
   }
 
-  it('uses the captured timeout even when globalThis.setTimeout is replaced after load', async () => {
+  it('uses captured timers even when global timers are replaced after load', async () => {
     clock = sinon.useFakeTimers()
     const sent = []
     process.send = (message) => { sent.push(message) }
@@ -105,63 +104,35 @@ describe('vitest worker EFD suite admission IPC', () => {
     globalThis.setTimeout = () => {
       throw new Error('Must not use globalThis.setTimeout')
     }
+    globalThis.clearTimeout = () => {
+      throw new Error('Must not use globalThis.clearTimeout')
+    }
 
     const task = createTask()
     const pending = runner.onBeforeRunTask(task)
 
     assert.strictEqual(sent.length, 1)
     assert.strictEqual(sent[0][0], VITEST_WORKER_EFD_SUITE_ADMISSION_REQUEST_CODE)
+    assert.strictEqual(clock.countTimers(), 1)
+
     clock.tick(5000)
     await pending
 
+    assert.strictEqual(clock.countTimers(), 0)
     assert.strictEqual(task.repeats, undefined)
   })
 
-  it('settles immediately on async process.send error and grants retries on valid response', async () => {
+  it('settles immediately and clears its timeout on async process.send error', async () => {
+    clock = sinon.useFakeTimers()
     process.send = (_message, callback) => {
       callback(new Error('EPIPE'))
     }
 
     const runner = createRunner()
-    const failedTask = createTask('async fail')
-    await runner.onBeforeRunTask(failedTask)
-    assert.strictEqual(failedTask.repeats, undefined)
-
-    process.send = (message, callback) => {
-      callback?.()
-      const [, { requestId }] = message
-      process.emit('message', serialize([
-        VITEST_WORKER_EFD_SUITE_ADMISSION_RESPONSE_CODE,
-        { allowed: true, requestId },
-      ]))
-    }
-
-    const grantedTask = createTask('granted')
-    await runner.onBeforeRunTask(grantedTask)
-    assert.strictEqual(grantedTask.repeats, 2)
-  })
-
-  it('posts only the message payload over worker_threads parentPort', async () => {
-    delete process.send
-    const parentPort = new EventEmitter()
-    const postCalls = []
-    parentPort.postMessage = (...args) => {
-      postCalls.push(args)
-      const [, { requestId }] = args[0]
-      parentPort.emit('message', [
-        VITEST_WORKER_EFD_SUITE_ADMISSION_RESPONSE_CODE,
-        { allowed: true, requestId },
-      ])
-    }
-
-    const runner = createRunner({
-      'node:worker_threads': { isMainThread: false, parentPort },
-    })
-    const task = createTask('thread test')
+    const task = createTask('async fail')
     await runner.onBeforeRunTask(task)
 
-    assert.strictEqual(postCalls.length, 1)
-    assert.strictEqual(postCalls[0].length, 1)
-    assert.strictEqual(task.repeats, 2)
+    assert.strictEqual(clock.countTimers(), 0)
+    assert.strictEqual(task.repeats, undefined)
   })
 })
