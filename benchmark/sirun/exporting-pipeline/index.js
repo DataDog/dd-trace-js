@@ -58,7 +58,7 @@ function createSpan (parent) {
     _spanId: spanId,
     _name: 'this is a name',
     _traceId: parent ? parent.context()._traceId : spanId,
-    _parentId: parent ? parent.context()._spanId : id(0),
+    _parentId: parent ? parent.context()._spanId : id('0'),
     _hostname: hostname,
     _sampling: {},
     _tags: {
@@ -101,6 +101,10 @@ assert.equal(exported, 30, 'span processor did not format and export the chunk')
 // key would otherwise leave it off and the variant would silently measure the
 // no-stats path, showing up as a spurious A/B improvement.
 assert.equal(Boolean(sp._stats), WITH_STATS, 'stats computation did not match the WITH_STATS variant')
+assert.equal(lastFormatted[0].metrics['_dd.top_level'], 1, 'the root span was not marked top-level')
+if (WITH_STATS) {
+  assert.equal(sp._stats.buckets.size, 1, 'the stats variant did not aggregate the root span')
+}
 if (WITH_LINKS) {
   assert.ok(lastFormatted[0].meta['_dd.span_links'], 'span links were not formatted')
   assert.ok(lastFormatted[0].span_events?.length, 'span events were not formatted')
