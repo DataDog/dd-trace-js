@@ -321,6 +321,16 @@ For Amazon Bedrock LLM Observability integrations, see the
 <h5 id="find-my-way"></h5>
 <h5 id="fs"></h5>
 <h5 id="google-cloud-pubsub"></h5>
+
+Google Cloud Pub/Sub tracing propagates trace context from publishers to pull and push subscribers by default.
+Set `DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED=false` to turn propagation off. It is read from the environment
+when the tracer starts and applies to publishing, pull subscriptions and push subscriptions alike. When it is off, the
+tracer injects no trace context into published messages, and subscribers ignore any incoming trace context, including
+context the application placed in the message attributes. Publish spans stay children of the active span, and each
+`pubsub.receive` or `pubsub.push.receive` span starts a new trace without span links. Messages still carry the topic,
+project, batch and publish-time attributes used for span tags and delivery duration. Data Streams Monitoring is not
+affected.
+
 <h5 id="google-cloud-vertexai"></h5>
 <h5 id="google-genai"></h5>
 <h5 id="graphql"></h5>
@@ -971,6 +981,33 @@ The Datadog SDK supports many of the configurations supported by the OpenTelemet
 - `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` - Aggregation temporality preference. Options: `CUMULATIVE`, `DELTA`, `LOWMEMORY` (default: `DELTA`). See [OpenTelemetry spec](https://opentelemetry.io/docs/specs/otel/metrics/sdk_exporters/otlp/#additional-environment-variable-configuration) for details
 - `OTEL_BSP_MAX_QUEUE_SIZE` - Maximum metrics to queue before dropping (default: `2048`)
 - `OTEL_METRIC_EXPORT_TIMEOUT` - [NOT YET SUPPORTED] Time to export metrics including retries
+
+For complete OTLP exporter configuration options, see the [OpenTelemetry OTLP Exporter documentation](https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/).
+
+<h3 id="opentelemetry-profiles">OpenTelemetry Profiles</h3>
+
+dd-trace-js includes experimental support for exporting profiles as OpenTelemetry profiles, following the [OTLP profiles signal](https://opentelemetry.io/docs/specs/otel/profiles/), which is still in development. Enable profiling with `DD_PROFILING_ENABLED=true` and set `OTEL_PROFILES_EXPORTER=otlp` to send each profile collection as one OTLP request instead of uploading it to the Datadog Agent:
+
+```bash
+DD_PROFILING_ENABLED=true OTEL_PROFILES_EXPORTER=otlp node app.js
+```
+
+The profiles use OpenTelemetry semantic-convention attributes where there are some. Timeline events aren't collected yet with OTLP export, and requests are sent uncompressed.
+
+In agentless mode, profiles are sent to the Datadog OTLP intake for `DD_SITE`, with the API key from `DD_API_KEY`.
+
+#### Supported Configuration
+
+The Datadog SDK supports many of the configurations supported by the OpenTelemetry SDK. The following environment variables are supported:
+
+- `OTEL_PROFILES_EXPORTER` - Profile exporter. Options: `otlp`, `none`. `none` disables profiling unless `DD_PROFILING_ENABLED` is set (default: unset, profiles are uploaded to the Datadog Agent)
+- `OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT` - OTLP endpoint URL for profiles. Falls back to `OTEL_EXPORTER_OTLP_ENDPOINT` with `/v1development/profiles` appended (default: `http://localhost:4318/v1development/profiles`)
+- `OTEL_EXPORTER_OTLP_PROFILES_HEADERS` - Optional headers for profiles, as comma-separated `key=value` pairs. Falls back to `OTEL_EXPORTER_OTLP_HEADERS` (default: none)
+- `OTEL_EXPORTER_OTLP_PROFILES_PROTOCOL` - OTLP protocol for profiles. Options: `http/protobuf`. Falls back to `OTEL_EXPORTER_OTLP_PROTOCOL` (default: `http/protobuf`)
+- `OTEL_EXPORTER_OTLP_PROFILES_TIMEOUT` - Request timeout in milliseconds for profiles. Falls back to `OTEL_EXPORTER_OTLP_TIMEOUT` (default: `10000`)
+- `OTEL_SDK_DISABLED` - Disables profiling when profiles are exported with `OTEL_PROFILES_EXPORTER=otlp` (default: `false`)
+
+Profile collection is configured with the usual `DD_PROFILING_*` settings. `DD_PROFILING_EXPORTERS` still selects the destinations: with `OTEL_PROFILES_EXPORTER=otlp`, `agent` sends to the OTLP endpoint, and `file` writes the OTLP request to a file. Profiling is disabled if no destination is listed.
 
 For complete OTLP exporter configuration options, see the [OpenTelemetry OTLP Exporter documentation](https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/).
 

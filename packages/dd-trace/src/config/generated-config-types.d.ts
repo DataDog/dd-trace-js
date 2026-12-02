@@ -267,6 +267,7 @@ export interface GeneratedConfig {
   DD_TRACE_GENERIC_POOL_ENABLED: boolean;
   DD_TRACE_GIT_METADATA_ENABLED: boolean;
   DD_TRACE_GOOGLE_CLOUD_PUBSUB_ENABLED: boolean;
+  DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED: boolean;
   DD_TRACE_GOOGLE_CLOUD_VERTEXAI_ENABLED: boolean;
   DD_TRACE_GOOGLE_GAX_ENABLED: boolean;
   DD_TRACE_GOOGLE_GENAI_ENABLED: boolean;
@@ -524,6 +525,10 @@ export interface GeneratedConfig {
   OTEL_EXPORTER_OTLP_METRICS_PROTOCOL: "grpc" | "http/json" | "http/protobuf";
   OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: "DELTA" | "CUMULATIVE" | "LOWMEMORY";
   OTEL_EXPORTER_OTLP_METRICS_TIMEOUT: number;
+  OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT: string | undefined;
+  OTEL_EXPORTER_OTLP_PROFILES_HEADERS: Record<string, string> | undefined;
+  OTEL_EXPORTER_OTLP_PROFILES_PROTOCOL: "http/protobuf";
+  OTEL_EXPORTER_OTLP_PROFILES_TIMEOUT: number;
   OTEL_EXPORTER_OTLP_PROTOCOL: "grpc" | "http/json" | "http/protobuf";
   OTEL_EXPORTER_OTLP_TIMEOUT: number;
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: string;
@@ -534,6 +539,7 @@ export interface GeneratedConfig {
   OTEL_METRIC_EXPORT_INTERVAL: number;
   OTEL_METRIC_EXPORT_TIMEOUT: number;
   OTEL_METRICS_EXPORTER: "none" | "otlp" | undefined;
+  OTEL_PROFILES_EXPORTER: "none" | "otlp" | undefined;
   OTEL_PROPAGATORS: string[] | undefined;
   OTEL_RESOURCE_ATTRIBUTES: Record<string, string>;
   OTEL_SDK_DISABLED: boolean | undefined;
@@ -1029,6 +1035,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_GIT_METADATA_ENABLED: boolean;
   DD_TRACE_GLOBAL_TAGS: Record<string, string> | undefined;
   DD_TRACE_GOOGLE_CLOUD_PUBSUB_ENABLED: boolean;
+  DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED: boolean;
   DD_TRACE_GOOGLE_CLOUD_VERTEXAI_ENABLED: boolean;
   DD_TRACE_GOOGLE_GAX_ENABLED: boolean;
   DD_TRACE_GOOGLE_GENAI_ENABLED: boolean;
@@ -1222,6 +1229,10 @@ export interface GeneratedEnvVarConfig {
   OTEL_EXPORTER_OTLP_METRICS_PROTOCOL: "grpc" | "http/json" | "http/protobuf";
   OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: "DELTA" | "CUMULATIVE" | "LOWMEMORY";
   OTEL_EXPORTER_OTLP_METRICS_TIMEOUT: number;
+  OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT: string | undefined;
+  OTEL_EXPORTER_OTLP_PROFILES_HEADERS: Record<string, string> | undefined;
+  OTEL_EXPORTER_OTLP_PROFILES_PROTOCOL: "http/protobuf";
+  OTEL_EXPORTER_OTLP_PROFILES_TIMEOUT: number;
   OTEL_EXPORTER_OTLP_PROTOCOL: "grpc" | "http/json" | "http/protobuf";
   OTEL_EXPORTER_OTLP_TIMEOUT: number;
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: string | undefined;
@@ -1233,6 +1244,7 @@ export interface GeneratedEnvVarConfig {
   OTEL_METRIC_EXPORT_INTERVAL: number;
   OTEL_METRIC_EXPORT_TIMEOUT: number;
   OTEL_METRICS_EXPORTER: "none" | "otlp" | undefined;
+  OTEL_PROFILES_EXPORTER: "none" | "otlp" | undefined;
   OTEL_PROPAGATORS: string[] | undefined;
   OTEL_RESOURCE_ATTRIBUTES: Record<string, string>;
   OTEL_SDK_DISABLED: boolean | undefined;
