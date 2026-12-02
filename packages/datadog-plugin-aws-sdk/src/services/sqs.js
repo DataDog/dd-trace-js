@@ -46,6 +46,7 @@ class Sqs extends BaseAwsSdkPlugin {
   static id = 'sqs'
   static peerServicePrecursors = ['queuename']
   static isPayloadReporter = true
+  static dsmConsumeOperation = 'receiveMessage'
 
   constructor (...args) {
     super(...args)
@@ -118,7 +119,9 @@ class Sqs extends BaseAwsSdkPlugin {
     }
 
     // Extract DSM context after, as we might not have a parent-child but may have a DSM context.
-    this.responseExtractDSMContext(request.operation, request.params, response, span ?? null, carriers)
+    const dataStreamsContext =
+      this.responseExtractDSMContext(request.operation, request.params, response, span ?? null, carriers)
+    this.exposeDataStreamsContext(request, store, dataStreamsContext)
 
     return store
   }
@@ -273,6 +276,7 @@ class Sqs extends BaseAwsSdkPlugin {
     // QueueUrl is the same for the whole receive batch.
     const queue = params.QueueUrl.slice(params.QueueUrl.lastIndexOf('/') + 1)
 
+    let dataStreamsContext
     for (let i = 0; i < messages.length; i++) {
       const message = messages[i]
       const carrier = carriers === undefined ? this.parseMessageCarrier(message) : carriers[i]
@@ -281,9 +285,10 @@ class Sqs extends BaseAwsSdkPlugin {
         Body: message.Body,
         MessageAttributes: message.MessageAttributes,
       })
-      this.tracer
+      dataStreamsContext = this.tracer
         .setCheckpoint(['direction:in', `topic:${queue}`, 'type:sqs'], span, payloadSize)
     }
+    return dataStreamsContext
   }
 
   requestInject (span, request) {
