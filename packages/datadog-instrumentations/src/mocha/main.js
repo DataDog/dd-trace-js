@@ -298,6 +298,7 @@ function resetSuiteSkippingRunState () {
   skippedSuitesCoverage = {}
   untestedCoverage = undefined
   config.repositoryRoot = undefined
+  config.codeOwnersEntries = undefined
   writeCoverageBackfillToCache({})
 }
 
@@ -1075,17 +1076,19 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
 
   const onReceivedConfiguration = (response) => {
     const {
+      codeOwnersEntries,
       err,
       isTestDynamicInstrumentationEnabled,
       libraryConfig,
       repositoryRoot,
     } = response || {}
+    config.repositoryRoot = repositoryRoot
+    config.codeOwnersEntries = codeOwnersEntries
     if (!response || err || !skippableSuitesCh.hasSubscribers || !knownTestsCh.hasSubscribers) {
       return mochaGlobalRunCh.runStores(ctx, () => {
         onFinishRequest()
       })
     }
-    config.repositoryRoot = repositoryRoot
     config.isEarlyFlakeDetectionEnabled = libraryConfig.isEarlyFlakeDetectionEnabled
     config.earlyFlakeDetectionRetryPolicy =
       libraryConfig.earlyFlakeDetectionRetryPolicy ?? EMPTY_EFD_RETRY_POLICY
@@ -1856,10 +1859,13 @@ addHook({
   }
 
   shimmer.wrap(BufferedWorkerPool.prototype, 'run', run => async function (testSuiteAbsolutePath, workerArgs) {
+    const hasWorkerRepositoryMetadata = config.repositoryRoot !== undefined || config.codeOwnersEntries !== undefined
+    const shouldProcessWorkerTestResults = config.isKnownTestsEnabled ||
+      config.isTestManagementTestsEnabled ||
+      config.isImpactedTestsEnabled
     if (!testFinishCh.hasSubscribers ||
-        (!config.isKnownTestsEnabled &&
-        !config.isTestManagementTestsEnabled &&
-        !config.isImpactedTestsEnabled &&
+        (!hasWorkerRepositoryMetadata &&
+        !shouldProcessWorkerTestResults &&
         !config.isFlakyTestRetriesEnabled &&
         !isFailedTestReplayEnabled())) {
       return run.apply(this, arguments)
@@ -1868,6 +1874,13 @@ addHook({
     const testPath = getTestSuitePath(testSuiteAbsolutePath, process.cwd())
 
     const newWorkerArgs = { ...workerArgs }
+
+    if (config.repositoryRoot !== undefined) {
+      newWorkerArgs._ddRepositoryRoot = config.repositoryRoot
+    }
+    if (config.codeOwnersEntries !== undefined) {
+      newWorkerArgs._ddCodeOwnersEntries = config.codeOwnersEntries
+    }
 
     if (config.isKnownTestsEnabled) {
       if (config.knownTests?.mocha) {
@@ -1925,6 +1938,10 @@ addHook({
         newWorkerArgs,
       ]
     )
+
+    if (!shouldProcessWorkerTestResults) {
+      return testFileResult
+    }
 
     const tests = testFileResult
       .events

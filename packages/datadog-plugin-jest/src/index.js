@@ -214,6 +214,7 @@ class JestPlugin extends CiPlugin {
         config._ddIsEarlyFlakeDetectionEnabled = !!this.libraryConfig?.isEarlyFlakeDetectionEnabled
         config._ddEarlyFlakeDetectionRetryPolicy = this.libraryConfig?.earlyFlakeDetectionRetryPolicy
         config._ddRepositoryRoot = this.repositoryRoot
+        config._ddCodeOwnersEntries = this.codeOwnersEntries
         config._ddIsFlakyTestRetriesEnabled = this.libraryConfig?.isFlakyTestRetriesEnabled ?? false
         config._ddIsTestManagementTestsEnabled = this.libraryConfig?.isTestManagementEnabled ?? false
         config._ddTestManagementAttemptToFixRetries = this.libraryConfig?.testManagementAttemptToFixRetries ?? 0
@@ -245,7 +246,11 @@ class JestPlugin extends CiPlugin {
         _ddUnskippable,
         _ddTestCodeCoverageEnabled,
         _ddItrSkippingEnabledTags: itrSkippingEnabledTags,
+        _ddRepositoryRoot: repositoryRoot,
+        _ddCodeOwnersEntries: codeOwnersEntries,
       } = testEnvironmentOptions
+
+      this._setRepositoryRoot(repositoryRoot, codeOwnersEntries)
 
       const carrier = /** @type {Record<string, unknown>} */ ({})
       writeDatadogTraceId(carrier, testSessionId)

@@ -150,6 +150,7 @@ const TEST_FRAMEWORKS_TO_SKIP_GIT_METADATA_EXTRACTION = new Set([
   'jest',
   'mocha',
   'cucumber',
+  'playwright',
 ])
 
 function withTimeout (promise, timeoutMs) {
@@ -293,6 +294,7 @@ module.exports = class CiPlugin extends Plugin {
         }
         this.tracer._exporter.addMetadataTags(metadataTags)
         onDone({
+          codeOwnersEntries: this.codeOwnersEntries,
           err,
           isTestDynamicInstrumentationEnabled: this.config.isTestDynamicInstrumentationEnabled,
           libraryConfig: effectiveLibraryConfig,
@@ -676,6 +678,31 @@ module.exports = class CiPlugin extends Plugin {
   }
 
   /**
+   * Replaces worker repository and CI checkout metadata with the coordinator's values.
+   *
+   * @param {Record<string, unknown>} meta - Encoded worker span meta map.
+   */
+  _applyCoordinatorRepositoryMetadata (meta) {
+    // Replace worker repository metadata, including fields omitted by the coordinator.
+    for (const key of REPOSITORY_METADATA_KEYS) {
+      delete meta[key]
+    }
+    for (const key of Object.keys(this.testEnvironmentMetadata)) {
+      // CAREFUL: this bypasses the metadata/metrics distinction
+      // Be careful not to pass numbers in `meta`
+      if (
+        key.startsWith('git.') ||
+        key === CI_WORKSPACE_PATH ||
+        key === CI_GIT_MERGE_COMMIT_SHA ||
+        key === CI_JOB_ID ||
+        key === CI_JOB_URL
+      ) {
+        meta[key] = this.testEnvironmentMetadata[key]
+      }
+    }
+  }
+
+  /**
    * Normalizes worker trace identifiers and adds process-level metadata before exporting or buffering.
    *
    * @param {object[]} trace - Worker trace spans decoded from the worker payload.
@@ -691,23 +718,7 @@ module.exports = class CiPlugin extends Plugin {
         if (span.name === `${this.constructor.id}.test` || span.name === `${this.constructor.id}.test_suite`) {
           Object.assign(span.meta, getSessionItrSkippingEnabledTags(this.testSessionSpan))
         }
-        // Replace worker repository metadata, including fields omitted by the coordinator.
-        for (const key of REPOSITORY_METADATA_KEYS) {
-          delete span.meta[key]
-        }
-        for (const key of Object.keys(this.testEnvironmentMetadata)) {
-          // CAREFUL: this bypasses the metadata/metrics distinction
-          // Be careful not to pass numbers in `meta`
-          if (
-            key.startsWith('git.') ||
-            key === CI_WORKSPACE_PATH ||
-            key === CI_GIT_MERGE_COMMIT_SHA ||
-            key === CI_JOB_ID ||
-            key === CI_JOB_URL
-          ) {
-            span.meta[key] = this.testEnvironmentMetadata[key]
-          }
-        }
+        this._applyCoordinatorRepositoryMetadata(span.meta)
       }
 
       // Jest and Vitest worker test spans are serialized in the worker and may not include
@@ -852,8 +863,8 @@ module.exports = class CiPlugin extends Plugin {
     const workerTestFramework = WORKER_EXPORTER_TO_TEST_FRAMEWORK[exporter]
     this.shouldSkipGitMetadataExtraction = workerTestFramework &&
       TEST_FRAMEWORKS_TO_SKIP_GIT_METADATA_EXTRACTION.has(workerTestFramework)
-    const shouldDeferCodeOwnersEntries = workerTestFramework === 'vitest'
-    const shouldDeferRepositoryRoot = workerTestFramework === 'vitest'
+    const shouldDeferCodeOwnersEntries = Boolean(workerTestFramework)
+    const shouldDeferRepositoryRoot = Boolean(workerTestFramework)
 
     this.testEnvironmentMetadata = getTestEnvironmentMetadata(
       this.constructor.id,
@@ -923,7 +934,15 @@ module.exports = class CiPlugin extends Plugin {
     return codeOwners
   }
 
-  startTestSpan (testName, testSuite, testSuiteSpan, extraTags = {}, testExecutionId, startTime) {
+  startTestSpan (
+    testName,
+    testSuite,
+    testSuiteSpan,
+    extraTags = {},
+    testExecutionId,
+    startTime,
+    { skipCreatedTelemetry = false } = {}
+  ) {
     const childOf = getTestParentSpan(this.tracer, testExecutionId)
 
     let testTags = {
@@ -970,7 +989,9 @@ module.exports = class CiPlugin extends Plugin {
 
     Object.assign(testTags, getSessionItrSkippingEnabledTags(this.testSessionSpan))
 
-    this.telemetry.ciVisEvent(TELEMETRY_EVENT_CREATED, 'test', { hasCodeOwners: !!codeOwners })
+    if (!skipCreatedTelemetry) {
+      this.telemetry.ciVisEvent(TELEMETRY_EVENT_CREATED, 'test', { hasCodeOwners: !!codeOwners })
+    }
 
     const testSpan = this.tracer
       .startSpan(`${this.constructor.id}.test`, {
