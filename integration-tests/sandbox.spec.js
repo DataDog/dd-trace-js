@@ -102,4 +102,43 @@ describe('failed source', () => {
       assert.strictEqual(fs.existsSync(path.join(root, folders[0].name, 'second-only.txt')), false)
     })
   })
+
+  describe('failed command', () => {
+    it('reports the exit code, command, working directory, and output', () => {
+      const temporary = path.join(directory, 'failed-command')
+      fs.mkdirSync(temporary)
+      const command = 'echo sandbox-stdout && echo sandbox-stderr 1>&2 && exit 3'
+      const spec = path.join(directory, 'failed-command.spec.cjs')
+      fs.writeFileSync(spec, `
+'use strict'
+const { useSandbox } = require(${JSON.stringify(path.join(__dirname, 'helpers'))})
+describe('failed command', () => {
+  useSandbox([], false, [], ${JSON.stringify(command)})
+  it('does not run', () => {})
+})
+`)
+      const result = spawnSync(process.execPath, [
+        require.resolve('mocha/bin/mocha.js'), '--no-config', '--no-package', '--reporter', 'json', spec,
+      ], {
+        cwd: path.join(__dirname, '..'),
+        encoding: 'utf8',
+        env: { ...process.env, TMPDIR: temporary, TMP: temporary, TEMP: temporary },
+      })
+      assert.strictEqual(result.status, 1)
+
+      const [root] = fs.readdirSync(temporary)
+      const [folder] = fs.readdirSync(path.join(temporary, root), { withFileTypes: true })
+        .filter(entry => entry.isDirectory())
+      const { failures } = JSON.parse(result.stdout)
+      assert.strictEqual(failures.length, 1)
+      assert.strictEqual(failures[0].err.message, [
+        `Command exited with code 3: ${command}`,
+        `cwd: ${path.join(temporary, root, folder.name)}`,
+        '--- stdout ---',
+        'sandbox-stdout',
+        '--- stderr ---',
+        'sandbox-stderr',
+      ].join('\n'))
+    })
+  })
 })

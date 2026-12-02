@@ -38,6 +38,7 @@ const ANY_STRING = Symbol('test.ANY_STRING')
 const ANY_NUMBER = Symbol('test.ANY_NUMBER')
 const ANY_VALUE = Symbol('test.ANY_VALUE')
 const defaultStopProcTimeoutMs = 2_000
+const execOutputTailLength = 4096
 const processGroupClosePromises = new WeakMap()
 
 /**
@@ -563,6 +564,46 @@ function error (...args) {
 }
 
 /**
+ * Node's exec errors (e.g. `spawnSync /bin/sh ETIMEDOUT`) omit the command, working directory, and output.
+ *
+ * @param {string} command
+ * @param {Error & {
+ *   code?: string | number | null,
+ *   killed?: boolean,
+ *   signal?: string | null,
+ *   status?: number | null,
+ *   stdout?: string | Buffer,
+ *   stderr?: string | Buffer,
+ * }} execError
+ * @param {{ cwd?: string | URL, timeout?: number }} [options]
+ */
+function createExecError (command, execError, { cwd, timeout } = {}) {
+  const { code, killed, message, signal, status } = execError
+  const exitCode = status ?? code
+  let outcome
+  if (code === 'ETIMEDOUT' || (killed && timeout)) {
+    outcome = `timed out after ${timeout}ms and was killed with ${signal}`
+  } else if (signal) {
+    outcome = `was killed with ${signal}`
+  } else if (typeof exitCode === 'number') {
+    outcome = `exited with code ${exitCode}`
+  } else {
+    outcome = `failed to run (${message})`
+  }
+
+  const lines = [`Command ${outcome}: ${command}`, `cwd: ${cwd ?? process.cwd()}`]
+  for (const stream of ['stdout', 'stderr']) {
+    const output = String(execError[stream] ?? '').trimEnd()
+    if (output) {
+      const tail = output.length > execOutputTailLength ? `...${output.slice(-execOutputTailLength)}` : output
+      lines.push(`--- ${stream} ---`, tail)
+    }
+  }
+
+  return new Error(lines.join('\n'), { cause: execError })
+}
+
+/**
  * @param {string} command
  * @param {import('child_process').ExecSyncOptions} [options]
  */
@@ -573,7 +614,7 @@ function execHelper (command, options) {
     log('Exec SUCCESS: ', command)
   } catch (execError) {
     error('Exec ERROR: ', command, execError)
-    throw execError
+    throw createExecError(command, execError, options)
   }
 }
 
@@ -588,7 +629,7 @@ async function execHelperAsync (command, options) {
     log('Exec SUCCESS: ', command)
   } catch (execError) {
     error('Exec ERROR: ', command, execError)
-    throw execError
+    throw createExecError(command, execError, options)
   }
 }
 
