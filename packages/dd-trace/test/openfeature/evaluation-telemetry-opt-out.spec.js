@@ -605,4 +605,29 @@ describe('evaluation telemetry opt-out', () => {
     assert.strictEqual(FlagEvalEVPHook.prototype.before, undefined)
     assert.strictEqual(FlagEvalEVPHook.prototype.error, undefined)
   })
+
+  it('associates and discards an opted-out dependency batch without invoking terminal telemetry', () => {
+    const Wrapper = require('../../src/openfeature/evaluation-telemetry-opt-out-hook')
+    const delegate = {
+      after: sinon.spy(),
+      finally: sinon.spy(),
+      discardDependencyEvaluations: sinon.spy(),
+    }
+    const hook = new Wrapper(delegate)
+    const hookContext = { context: { [parameter]: true } }
+    const evaluationDetails = { flagMetadata: {} }
+
+    hook.before(hookContext)
+    hook.after(hookContext, evaluationDetails)
+    hook.finally(hookContext, evaluationDetails)
+
+    sinon.assert.calledOnceWithExactly(delegate.after, hookContext, evaluationDetails, undefined)
+    sinon.assert.calledOnceWithExactly(
+      delegate.discardDependencyEvaluations,
+      hookContext,
+      evaluationDetails,
+      undefined
+    )
+    sinon.assert.notCalled(delegate.finally)
+  })
 })

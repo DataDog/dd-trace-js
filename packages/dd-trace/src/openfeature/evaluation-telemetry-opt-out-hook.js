@@ -7,7 +7,9 @@ class EvaluationTelemetryOptOutHook {
   #delegate
   #decisions = new WeakMap()
 
-  /** @param {import('@openfeature/server-sdk').Hook} delegate */
+  /**
+   * @param {import('@openfeature/server-sdk').Hook & { discardDependencyEvaluations?: Function }} delegate
+   */
   constructor (delegate) {
     this.#delegate = delegate
   }
@@ -32,7 +34,10 @@ class EvaluationTelemetryOptOutHook {
    * @param {import('@openfeature/core').HookHints} [hints]
    */
   after (hookContext, evaluationDetails, hints) {
-    if (this.#decisions.get(hookContext) !== true) {
+    const optedOut = this.#decisions.get(hookContext) === true
+    // The dependency hook's after stage only creates an invocation alias. Keep it
+    // so its terminal discard cannot fall back to a context shared by concurrent calls.
+    if (!optedOut || typeof this.#delegate.discardDependencyEvaluations === 'function') {
       return this.#delegate.after?.(hookContext, evaluationDetails, hints)
     }
   }
@@ -45,7 +50,10 @@ class EvaluationTelemetryOptOutHook {
   finally (hookContext, evaluationDetails, hints) {
     const optedOut = this.#decisions.get(hookContext) === true || isOptedOut(hookContext.context)
     this.#decisions.delete(hookContext)
-    if (!optedOut) return this.#delegate.finally?.(hookContext, evaluationDetails, hints)
+    if (optedOut) {
+      return this.#delegate.discardDependencyEvaluations?.(hookContext, evaluationDetails, hints)
+    }
+    return this.#delegate.finally?.(hookContext, evaluationDetails, hints)
   }
 }
 

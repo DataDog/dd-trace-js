@@ -168,6 +168,49 @@ describe('FlagEvalEVPHook', () => {
     assert.deepStrictEqual(writer.enqueue.args.map(([event]) => event.flagKey), ['prerequisite', 'root'])
   })
 
+  it('discards opted-out prerequisite evaluations without emitting them', () => {
+    const context = { targetingKey: 'customer' }
+    const hookContext = { flagKey: 'root', context }
+    const result = details()
+    dependencyTelemetrySidecar.takeDependencyEvaluations.returns([
+      { flagKey: 'prerequisite', details: details() },
+    ])
+
+    hook.after(hookContext, result)
+    hook.discardDependencyEvaluations(hookContext, result)
+
+    sinon.assert.calledOnceWithExactly(
+      dependencyTelemetrySidecar.associateDependencyEvaluations,
+      hookContext,
+      result.flagMetadata
+    )
+    sinon.assert.calledOnceWithExactly(
+      dependencyTelemetrySidecar.takeDependencyEvaluations,
+      result.flagMetadata,
+      hookContext
+    )
+    sinon.assert.notCalled(writer.enqueue)
+  })
+
+  it('discards opted-out prerequisites by context when their metadata alias was replaced', () => {
+    const context = { targetingKey: 'customer' }
+    const hookContext = { flagKey: 'root', context }
+    dependencyTelemetrySidecar.takeDependencyEvaluations.onFirstCall().returns([])
+    dependencyTelemetrySidecar.takeDependencyEvaluations.onSecondCall().returns([
+      { flagKey: 'prerequisite', details: details() },
+    ])
+
+    hook.discardDependencyEvaluations(hookContext, details())
+
+    sinon.assert.calledWithExactly(
+      dependencyTelemetrySidecar.takeDependencyEvaluations,
+      undefined,
+      undefined,
+      context
+    )
+    sinon.assert.notCalled(writer.enqueue)
+  })
+
   it('contains sidecar failures without changing the root evaluation', () => {
     enable()
     const hookContext = { flagKey: 'root', context: { targetingKey: 'customer' } }

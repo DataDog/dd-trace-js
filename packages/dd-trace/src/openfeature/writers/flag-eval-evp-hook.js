@@ -62,6 +62,21 @@ class FlagEvalEVPHook {
   }
 
   /**
+   * Release prerequisite evaluation telemetry for an opted-out invocation without
+   * touching its separately staged, transactional prerequisite exposures.
+   *
+   * @param {import('@openfeature/core').HookContext} hookContext
+   * @param {import('@openfeature/core').EvaluationDetails<import('@openfeature/core').FlagValue>} evaluationDetails
+   */
+  discardDependencyEvaluations (hookContext, evaluationDetails) {
+    try {
+      this.#takeDependencies(hookContext, evaluationDetails, true)
+    } catch {
+      recordHookError()
+    }
+  }
+
+  /**
    * Drain after every application after hook has run and the terminal opt-out decision permits publication.
    *
    * @param {import('@openfeature/core').HookContext} hookContext
@@ -70,22 +85,9 @@ class FlagEvalEVPHook {
    */
   #captureDependencies (hookContext, evaluationDetails, allowContextFallback = false) {
     try {
-      const sidecar = this.#dependencyTelemetrySidecar
-      if (!sidecar) return
-      let dependencies = sidecar.takeDependencyEvaluations(
-        evaluationDetails?.flagMetadata,
-        hookContext
-      )
-      if (dependencies.length === 0 && allowContextFallback && !this.#closed &&
-        this.#writer.getUnavailableReason() === undefined && this.#writer.hasCapacity()) {
-        let context
-        try {
-          context = hookContext.context
-        } catch {
-          // An unreadable context cannot recover a batch whose normal aliases were replaced.
-        }
-        dependencies = sidecar.takeDependencyEvaluations(undefined, undefined, context)
-      }
+      const canRecoverByContext = allowContextFallback && !this.#closed &&
+        this.#writer.getUnavailableReason() === undefined && this.#writer.hasCapacity()
+      const dependencies = this.#takeDependencies(hookContext, evaluationDetails, canRecoverByContext)
       for (const dependency of dependencies) {
         this.#capture(dependency.flagKey, hookContext, {
           ...dependency.details,
@@ -96,6 +98,30 @@ class FlagEvalEVPHook {
     } catch {
       recordHookError()
     }
+  }
+
+  /**
+   * @param {import('@openfeature/core').HookContext} hookContext
+   * @param {import('@openfeature/core').EvaluationDetails<import('@openfeature/core').FlagValue>} evaluationDetails
+   * @param {boolean} allowContextFallback
+   */
+  #takeDependencies (hookContext, evaluationDetails, allowContextFallback) {
+    const sidecar = this.#dependencyTelemetrySidecar
+    if (!sidecar) return []
+    let dependencies = sidecar.takeDependencyEvaluations(
+      evaluationDetails?.flagMetadata,
+      hookContext
+    )
+    if (dependencies.length === 0 && allowContextFallback) {
+      let context
+      try {
+        context = hookContext.context
+      } catch {
+        // An unreadable context cannot recover a batch whose normal aliases were replaced.
+      }
+      dependencies = sidecar.takeDependencyEvaluations(undefined, undefined, context)
+    }
+    return dependencies
   }
 
   /**
