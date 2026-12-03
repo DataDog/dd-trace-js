@@ -2,9 +2,8 @@
 
 const { HTTP_CLIENT_IP } = require('../../../../ext/tags')
 
-const { exceedsUtf8ByteLimit } = require('../../../datadog-core/src/utf8')
 const log = require('../log')
-const { isEmpty } = require('../util')
+const { exceedsUtf8ByteLimit, isEmpty } = require('../util')
 const addresses = require('./addresses')
 const apiSecurity = require('./api_security')
 const Reporter = require('./reporter')

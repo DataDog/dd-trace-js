@@ -1,7 +1,7 @@
 'use strict'
-const { exceedsUtf8ByteLimit } = require('../../../datadog-core/src/utf8')
 const { DsmPathwayCodec, getSizeOrZero, PATHWAY_FIELD_BYTES } = require('../../../dd-trace/src/datastreams')
 const log = require('../../../dd-trace/src/log')
+const { exceedsUtf8ByteLimit } = require('../../../dd-trace/src/util')
 const BaseAwsSdkPlugin = require('../base')
 
 function recordDataAsString (data) {
