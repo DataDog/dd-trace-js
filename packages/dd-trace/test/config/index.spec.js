@@ -87,12 +87,9 @@ describe('Config', () => {
     const parsers = loadParsers('../../src/config/parsers', {})
     const loadSupportedConfigurations = proxyquire.noPreserveCache()
     const supportedConfigurations = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
-    if (ddMajor === 5) {
-      applyConfigOverrides(supportedConfigurations.supportedConfigurations, ddMajor)
-    }
+    applyConfigOverrides(supportedConfigurations.supportedConfigurations, ddMajor)
     const loadDefaults = proxyquire.noPreserveCache()
     const configDefaults = loadDefaults('../../src/config/defaults', {
-      '../../../../version': { DD_MAJOR: ddMajor },
       './supported-configurations.json': supportedConfigurations,
       '../log': log,
       './parsers': parsers,
