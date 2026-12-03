@@ -15,6 +15,7 @@
     "./packages/datadog-plugin-*/**/code_origin.spec.js",
     "./packages/dd-trace/src/debugger/**/*.js",
     "./packages/dd-trace/src/debugger/**/*.mjs",
+    "./packages/dd-trace/src/remote_config/wasm-client.js",
     "./packages/dd-trace/test/debugger/**/*.js",
     "./packages/dd-trace/test/debugger/**/*.mjs",
     "./packages/dd-trace/test/plugins/util/stacktrace.spec.js"
