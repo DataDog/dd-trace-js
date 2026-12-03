@@ -12,6 +12,7 @@ let compiled
  *   memory: { buffer: ArrayBuffer },
  *   config_v1_alloc: (length: number) => number,
  *   config_v1_resolve: (input: number, length: number, descriptor: number) => number,
+ *   config_v2_run: (input: number, length: number, descriptor: number) => number,
  *   config_v1_free: (pointer: number) => number,
  * }} ResolverExports
  * @typedef {(pointer: number, length: number, maximum: number) => number} HostImport
@@ -20,6 +21,8 @@ let compiled
  * @typedef {new (source: Buffer) => object} ModuleConstructor
  * @typedef {new (compiledModule: object, imports: ResolverImports) => ResolverInstance} InstanceConstructor
  * @typedef {{ Module: ModuleConstructor, Instance: InstanceConstructor }} WasmRuntime
+ * @typedef {(effect: Buffer) => Buffer | undefined} HostCallback
+ * @typedef {{ host?: HostCallback, file?: Buffer, failure?: { error: unknown } }} HostFrame
  */
 
 const { WebAssembly } = /** @type {typeof globalThis & { WebAssembly: WasmRuntime }} */ (globalThis)
@@ -27,8 +30,8 @@ const { WebAssembly } = /** @type {typeof globalThis & { WebAssembly: WasmRuntim
 class WasmConfigResolver {
   /** @type {ResolverExports} */
   #exports
-  /** @type {Buffer | undefined} */
-  #file
+  /** @type {HostFrame | undefined} */
+  #frame
 
   constructor () {
     compiled ??= new WebAssembly.Module(Buffer.from(require('./config-core-wasm.json').module, 'base64'))
@@ -36,6 +39,7 @@ class WasmConfigResolver {
       datadog: {
         read_file: (pointer, length, maximum) => this.#readFile(pointer, length, maximum),
         copy_file: (pointer, length) => this.#copyFile(pointer, length),
+        resolve_host: (pointer, length) => this.#resolveHost(pointer, length),
         random_fill: (pointer, length) => {
           require('node:crypto').randomFillSync(this.#view(pointer, length))
           return 0
@@ -45,30 +49,65 @@ class WasmConfigResolver {
     this.#exports = instance.exports
   }
 
-  /** @param {Buffer} request */
-  request (request) {
+  /**
+   * @param {Buffer} request
+   * @param {HostCallback} [host]
+   */
+  request (request, host) {
     const wasm = this.#exports
-    const input = wasm.config_v1_alloc(request.length) >>> 0
-    const descriptor = wasm.config_v1_alloc(descriptorSize) >>> 0
-    let output = 0
+    let input, descriptor, output
+    const previous = this.#frame
+    /** @type {HostFrame} */
+    const frame = { host }
+    this.#frame = frame
     try {
-      if (!input || !descriptor) {
-        throw new Error('Cannot allocate a config resolver buffer')
-      }
+      input = this.#allocate(request.length)
+      descriptor = this.#allocate(descriptorSize)
       this.#view(input, request.length).set(request)
-      const status = wasm.config_v1_resolve(input, request.length, descriptor)
+      const resolve = host === undefined ? wasm.config_v1_resolve : wasm.config_v2_run
+      const status = resolve(input, request.length, descriptor)
       if (status !== 0) {
         throw new Error(`WebAssembly config resolver returned status ${status}`)
       }
       const reply = new DataView(wasm.memory.buffer, descriptor, descriptorSize)
       output = reply.getUint32(0, true)
+      if (frame.failure) throw frame.failure.error
       return Buffer.from(this.#view(output, reply.getUint32(4, true)))
     } finally {
-      this.#file = undefined
+      this.#frame = previous
       if (output) wasm.config_v1_free(output)
       if (descriptor) wasm.config_v1_free(descriptor)
       if (input) wasm.config_v1_free(input)
     }
+  }
+
+  /**
+   * @param {number} pointer
+   * @param {number} length
+   */
+  #resolveHost (pointer, length) {
+    const frame = /** @type {HostFrame & { host: HostCallback }} */ (this.#frame)
+    try {
+      const reply = frame.host(Buffer.from(this.#view(pointer, length)))
+      if (reply === undefined) return 0
+      if (!Buffer.isBuffer(reply) || !(reply.buffer instanceof ArrayBuffer)) {
+        throw new TypeError('Expected an unshared configuration callback Buffer')
+      }
+      if (reply.length === 0) return 0
+      const response = this.#allocate(reply.length)
+      this.#view(response, reply.length).set(reply)
+      return response
+    } catch (error) {
+      frame.failure = { error }
+      return 0
+    }
+  }
+
+  /** @param {number} length */
+  #allocate (length) {
+    const pointer = this.#exports.config_v1_alloc(length) >>> 0
+    if (!pointer) throw new Error('Cannot allocate a config resolver buffer')
+    return pointer
   }
 
   /**
@@ -85,6 +124,7 @@ class WasmConfigResolver {
    * @param {number} maximum
    */
   #readFile (pointer, length, maximum) {
+    const frame = /** @type {HostFrame} */ (this.#frame)
     const bytes = this.#view(pointer, length)
     const path = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString()
     try {
@@ -98,7 +138,7 @@ class WasmConfigResolver {
         if (file.length > maximum) {
           return -4
         }
-        this.#file = file
+        frame.file = file
         return file.length
       } finally {
         closeSync(descriptor)
@@ -114,8 +154,9 @@ class WasmConfigResolver {
    * @param {number} length
    */
   #copyFile (pointer, length) {
-    const file = this.#file
-    this.#file = undefined
+    const frame = /** @type {HostFrame} */ (this.#frame)
+    const file = frame.file
+    frame.file = undefined
     if (file?.length !== length) {
       return -1
     }

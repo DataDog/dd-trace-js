@@ -206,22 +206,23 @@ describe('resolve startup configuration', () => {
     })
   })
 
-  it('reports a manifest error', () => {
-    const { resolveStartup } = startup(() => ({
-      JsConfigResolver: class {
-        request () {
-          return Buffer.from(JSON.stringify({ status: 'error', message: 'manifest unavailable' }))
-        }
-      },
-    }))
-    const debug = sinon.spy()
-    assert.strictEqual(resolveStartup(layers, undefined, { debug }), undefined)
-    sinon.assert.calledOnceWithExactly(
-      debug,
-      'Cannot initialize the configuration resolver: %s',
-      'manifest unavailable',
-    )
-  })
+  for (const [reply, message] of [
+    [{ status: 'error', message: 'manifest unavailable' }, 'manifest unavailable'],
+    [{ status: 'complete' }, 'The core returned an unexpected schema reply'],
+  ]) {
+    it(`rejects a ${reply.status} manifest reply`, () => {
+      const { resolveStartup } = startup(() => ({
+        JsConfigResolver: class {
+          request () {
+            return Buffer.from(JSON.stringify(reply))
+          }
+        },
+      }))
+      const debug = sinon.spy()
+      assert.strictEqual(resolveStartup(layers, undefined, { debug }), undefined)
+      sinon.assert.calledOnceWithExactly(debug, 'Cannot initialize the configuration resolver: %s', message)
+    })
+  }
 
   it('delivers configuration warnings through the supplied logger', () => {
     const { resolveStartup } = require('../../src/config/startup')
@@ -274,23 +275,26 @@ describe('resolve startup configuration', () => {
       JsConfigResolver: class {
         /**
          * @param {Buffer} input
+         * @param {import('../../src/config/startup').HostCallback} host
          */
-        request (input) {
+        request (input, host) {
           const { operation } = JSON.parse(input.toString())
           if (operation === 'load_tracer_manifest') return schema
-          if (operation === 'resume') {
-            return Buffer.from(JSON.stringify({ status: 'error', message: 'incompatible host transform result' }))
-          }
           const value = { kind: 'json', value: '{"key":"value"}' }
-          return Buffer.from(JSON.stringify({
+          host(Buffer.from(JSON.stringify({
             status: 'pending',
             requests: [{ slot: 0, key: 'DD_ENV', origin: 'env_var', value }],
-          }))
+          })))
+          return Buffer.from(JSON.stringify({ status: 'error', message: 'incompatible host transform result' }))
         }
       },
     }))
     assert.strictEqual(resolveStartup(layers, transform, { debug }), undefined)
     sinon.assert.calledOnceWithExactly(transform, 'DD_ENV', { key: 'value' }, 'env_var', false, undefined)
-    sinon.assert.calledOnceWithMatch(debug, 'Cannot finish configuration resolution: %s')
+    sinon.assert.calledOnceWithExactly(
+      debug,
+      'Cannot use the configuration resolver: %s',
+      'incompatible host transform result',
+    )
   })
 })
