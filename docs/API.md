@@ -353,17 +353,17 @@ The tool span gets a session ID from the first of these sources:
 
 1. A session ID that the span already has.
 2. The client's own conversation ID in `params._meta`, for ChatGPT, Codex,
-   VS Code, Claude, and Cursor (`client_metadata`). Their results are not
-   changed, and ChatGPT and Codex, which send it on every call, get no
-   `conversation_id` argument.
+    VS Code, Claude, and Cursor (`client_metadata`). Their results are not
+    changed, and ChatGPT and Codex, which send it on every call, get no
+    `conversation_id` argument.
 3. The `mcp-session-id` of a stateful transport (`transport`). Its tool lists
-   get no `conversation_id` argument, and its results are not changed.
+    get no `conversation_id` argument, and its results are not changed.
 4. Otherwise, such as over stdio or with the stateless protocol, the
-   `conversation_id` that the agent sends back (`echoed`), or a new ID
-   (`generated`, or `reused` within 2 seconds on one connection). The tool
-   result gives a new ID to the agent as JSON data: in one extra text block
-   and, for tools with an `outputSchema`, in `structuredContent`. Clients that
-   do not send the ID back, such as scripts, get this block on every result.
+    `conversation_id` that the agent sends back (`echoed`), or a new ID
+    (`generated`, or `reused` within 2 seconds on one connection). The tool
+    result gives a new ID to the agent as JSON data: in one extra text block
+    and, for tools with an `outputSchema`, in `structuredContent`. Clients that
+    do not send the ID back, such as scripts, get this block on every result.
 
 The `mcp_session_source` tag names the source.
 
