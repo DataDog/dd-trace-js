@@ -25,7 +25,6 @@ const {
   uploadTestSuiteVideo: uploadTestSuiteVideoRequest,
   uploadTestVideo: uploadTestVideoRequest,
 } = require('../requests/upload-test-screenshot')
-const { parsers } = require('../../config/parsers')
 const log = require('../../log')
 const telemetry = require('../../telemetry')
 const { getSegment } = require('../../util')
@@ -226,7 +225,7 @@ class CiVisibilityExporter extends BufferingExporter {
     this._dynamicAtrBuckets = this._dynamicAtrEnabled ? getDynamicAtrBuckets(dynamicAtrBuckets) ?? undefined : undefined
     this._hasRecordedDynamicAtrTelemetry = false
     this._testOptimizationHttpCache = new TestOptimizationHttpCache()
-    const coverageReportFlags = parsers.ARRAY(config?.testOptimization?.DD_CODE_COVERAGE_FLAGS)
+    const coverageReportFlags = config?.testOptimization?.DD_CODE_COVERAGE_FLAGS
     if (coverageReportFlags?.length > MAX_COVERAGE_REPORT_FLAGS) {
       log.warn(
         'Maximum of %d coverage report flags allowed, but %d flags were provided. Omitting coverage report flags.',
@@ -234,7 +233,7 @@ class CiVisibilityExporter extends BufferingExporter {
         coverageReportFlags.length
       )
     } else if (coverageReportFlags?.length) {
-      this._coverageReportFlags = [...coverageReportFlags]
+      this._coverageReportFlags = coverageReportFlags
     }
     // The library can use new features like ITR and test suite level visibility
     // AKA CI Vis Protocol
