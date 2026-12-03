@@ -672,6 +672,7 @@ function addResponseHeaders (context) {
       const headerKey = findHeader(responseHeaders, key)
       if (headerKey !== undefined) resHeader = getHeaderValue(responseHeaders, headerKey)
     }
+    if (Array.isArray(resHeader)) resHeader = resHeader.join(',')
     if (resHeader) {
       const tagName = tag || `${HTTP_RESPONSE_HEADERS}.${key}`
       span.setTag(tagName, resHeader)

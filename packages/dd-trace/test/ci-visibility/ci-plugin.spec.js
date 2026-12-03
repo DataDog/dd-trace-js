@@ -86,20 +86,28 @@ describe('CiPlugin', () => {
     sinon.restore()
   })
 
-  it('defers repository root and CODEOWNERS discovery in Vitest workers', () => {
-    const cwd = sinon.stub(process, 'cwd').returns('/worker-cwd')
-    const plugin = createPlugin('vitest_worker')
+  for (const [exporter, framework] of [
+    ['vitest_worker', 'vitest'],
+    ['jest_worker', 'jest'],
+    ['mocha_worker', 'mocha'],
+    ['cucumber_worker', 'cucumber'],
+    ['playwright_worker', 'playwright'],
+  ]) {
+    it(`defers git, repository root, and CODEOWNERS discovery in ${framework} workers`, () => {
+      const cwd = sinon.stub(process, 'cwd').returns('/worker-cwd')
+      const plugin = createPlugin(exporter)
 
-    assert.strictEqual(plugin.repositoryRoot, '/worker-cwd')
-    assert.strictEqual(plugin.codeOwnersEntries, null)
-    assert.strictEqual(plugin.shouldSkipGitMetadataExtraction, true)
-    sinon.assert.calledWith(getTestEnvironmentMetadata, 'vitest', sinon.match.object, true)
-    sinon.assert.notCalled(getRepositoryRoot)
-    sinon.assert.notCalled(getCodeOwnersFileEntries)
-    sinon.assert.called(cwd)
-  })
+      assert.strictEqual(plugin.repositoryRoot, '/worker-cwd')
+      assert.strictEqual(plugin.codeOwnersEntries, null)
+      assert.strictEqual(plugin.shouldSkipGitMetadataExtraction, true)
+      sinon.assert.calledWith(getTestEnvironmentMetadata, 'vitest', sinon.match.object, true)
+      sinon.assert.notCalled(getRepositoryRoot)
+      sinon.assert.notCalled(getCodeOwnersFileEntries)
+      sinon.assert.called(cwd)
+    })
+  }
 
-  it('reuses repository root and CODEOWNERS entries received from the Vitest coordinator', () => {
+  it('reuses repository root and CODEOWNERS entries received from the coordinator', () => {
     const codeOwnersEntries = [{ pattern: '*.js', owners: ['@datadog-dd-trace-js'] }]
     const plugin = createPlugin('vitest_worker')
 
@@ -111,18 +119,35 @@ describe('CiPlugin', () => {
     sinon.assert.notCalled(getCodeOwnersFileEntries)
   })
 
-  it('keeps repository root discovery for non-Vitest workers', () => {
+  it('discovers repository root and CODEOWNERS in coordinators and returns them in library config', () => {
     const codeOwnersEntries = [{ pattern: '*.js', owners: ['@datadog-dd-trace-js'] }]
+    const getLibraryConfiguration = sinon.stub().callsArgWith(1, null, {})
+    const onDone = sinon.stub()
     getRepositoryRoot.returns('/repo-root')
     getCodeOwnersFileEntries.returns(codeOwnersEntries)
 
-    const plugin = createPlugin('jest_worker')
+    const plugin = createPlugin('agent_proxy', true)
+    plugin.tracer._exporter.addMetadataTags = sinon.spy()
+    plugin.tracer._exporter.getLibraryConfiguration = getLibraryConfiguration
 
-    assert.strictEqual(plugin.repositoryRoot, '/repo-root')
-    assert.strictEqual(plugin.codeOwnersEntries, codeOwnersEntries)
-    assert.strictEqual(plugin.shouldSkipGitMetadataExtraction, true)
-    sinon.assert.calledOnce(getRepositoryRoot)
-    sinon.assert.calledOnceWithExactly(getCodeOwnersFileEntries, '/repo-root')
+    try {
+      assert.strictEqual(plugin.repositoryRoot, '/repo-root')
+      assert.strictEqual(plugin.codeOwnersEntries, codeOwnersEntries)
+      assert.strictEqual(plugin.shouldSkipGitMetadataExtraction, undefined)
+      sinon.assert.calledOnce(getRepositoryRoot)
+      sinon.assert.calledOnceWithExactly(getCodeOwnersFileEntries, '/repo-root')
+
+      dc.channel('ci:vitest:library-configuration').publish({
+        frameworkVersion: '1.0.0',
+        onDone,
+      })
+
+      sinon.assert.calledOnce(onDone)
+      assert.strictEqual(onDone.firstCall.args[0].repositoryRoot, '/repo-root')
+      assert.strictEqual(onDone.firstCall.args[0].codeOwnersEntries, codeOwnersEntries)
+    } finally {
+      plugin.configure(false)
+    }
   })
 
   it('uses the selected checkout root for CODEOWNERS instead of the CI workspace', () => {
@@ -132,7 +157,7 @@ describe('CiPlugin', () => {
       'git.checkout.is_custom': 'true',
       [CI_WORKSPACE_PATH]: '/workspace',
     })
-    const plugin = createPlugin('jest_worker')
+    const plugin = createPlugin('agent_proxy')
 
     assert.strictEqual(plugin.repositoryRoot, '/workspace/tools')
     sinon.assert.calledOnceWithExactly(getCodeOwnersFileEntries, '/workspace/tools')
@@ -142,7 +167,7 @@ describe('CiPlugin', () => {
 
   it('does not use a CI workspace as a repository root when local discovery fails', () => {
     getTestEnvironmentMetadata.returns({ ...getTestEnvironmentMetadataPayload(), [CI_WORKSPACE_PATH]: '/workspace' })
-    const plugin = createPlugin('jest_worker')
+    const plugin = createPlugin('agent_proxy')
 
     assert.strictEqual(plugin.repositoryRoot, process.cwd())
     sinon.assert.calledOnceWithExactly(getCodeOwnersFileEntries, process.cwd())
