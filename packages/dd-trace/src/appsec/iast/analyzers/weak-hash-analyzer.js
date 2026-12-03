@@ -10,6 +10,7 @@ const INSECURE_HASH_ALGORITHMS = new Set([
   'md4', 'md4WithRSAEncryption', 'RSA-MD4',
   'RSA-MD5', 'md5', 'md5-sha1', 'ssl3-md5', 'md5WithRSAEncryption',
   'RSA-SHA1', 'RSA-SHA1-2', 'sha1', 'md5-sha1', 'sha1WithRSAEncryption', 'ssl3-sha1',
+  'sha-1', '1.3.14.3.2.26', '1.2.840.113549.2.5', '1.2.840.113549.2.4',
 ].map(algorithm => algorithm.toLowerCase()))
 
 const EXCLUDED_LOCATIONS = getNodeModulesPaths(
