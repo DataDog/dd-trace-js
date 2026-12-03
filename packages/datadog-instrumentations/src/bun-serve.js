@@ -90,7 +90,7 @@ function wrapOptions (options, errors, upgraded, handlers) {
         }
         finish.publish(ctx)
         if (response instanceof Response && res.headersChanged) {
-          // Redirects and fetch() responses can have immutable headers.
+          // Avoid mutating app-owned responses that may be reused across requests.
           response = new Response(response.body, {
             status: response.status,
             statusText: response.statusText,
@@ -189,7 +189,7 @@ function wrapOptions (options, errors, upgraded, handlers) {
 
 // The HTTP plugin consumes this small ServerResponse contract, not a Node socket.
 class ResponseAdapter {
-  headers
+  headers = new Headers()
   headersChanged = false
   statusCode = 200
 
@@ -200,7 +200,7 @@ class ResponseAdapter {
 
   /** @param {string} name */
   getHeader (name) {
-    return this.headers?.get(name) ?? undefined
+    return this.headers.get(name) ?? undefined
   }
 
   /**
