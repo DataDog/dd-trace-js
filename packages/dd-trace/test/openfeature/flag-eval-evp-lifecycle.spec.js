@@ -49,13 +49,13 @@ describe('FlaggingProvider EVP lifecycle', () => {
     Writer['@noCallThru'] = true
     selectRoute = sinon.stub()
     snapshotContext = sinon.stub().callsFake(snapshotEvaluationContext)
-    const Hook = proxyquire('../../src/openfeature/writers/flag-eval-evp-hook', {
+    const Hook = proxyquire('../../src/openfeature/writers/datadog-telemetry-hook', {
       './flag-evaluations': Writer,
       './flag-evaluation-context': { snapshotEvaluationContext: snapshotContext },
       './util': { setExposureDeliveryStrategy: selectRoute },
     })
     Provider = proxyquire('../../src/openfeature/flagging_provider', {
-      './writers/flag-eval-evp-hook': Hook,
+      './writers/datadog-telemetry-hook': Hook,
       './configuration_source': { create: sinon.stub() },
     })
     config = {

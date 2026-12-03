@@ -15,7 +15,7 @@ const DebugLoggingHook = require('./debug-logging-hook')
 const EvalMetricsHook = require('./eval-metrics-hook')
 const EvaluationTelemetryOptOutHook = require('./evaluation-telemetry-opt-out-hook')
 const SpanEnrichmentHook = require('./span-enrichment-hook')
-const FlagEvalEVPHook = require('./writers/flag-eval-evp-hook')
+const DatadogTelemetryHook = require('./writers/datadog-telemetry-hook')
 
 const RAW_EVALUATION_DATA_WARNING = 'Feature Flags: debug logging is enabled, so feature flag logs include raw ' +
   'evaluation data (targeting keys, evaluation context attributes, flag values, and default values) that may ' +
@@ -33,8 +33,8 @@ class FlaggingProvider extends DatadogNodeServerProvider {
   /** @type {SpanEnrichmentHook | undefined} */
   #spanEnrichmentHook
 
-  /** @type {FlagEvalEVPHook | undefined} */
-  #flagEvalEVPHook
+  /** @type {DatadogTelemetryHook | undefined} */
+  #datadogTelemetryHook
 
   /** @type {{ start: Function, stop: Function } | undefined} */
   #configurationSource
@@ -53,8 +53,11 @@ class FlaggingProvider extends DatadogNodeServerProvider {
    * @param {import('../config/config-base')} config - Tracer configuration object
    */
   constructor (tracer, config) {
-    const evaluationCountsEnabled = config.featureFlags?.DD_FLAGGING_EVALUATION_COUNTS_ENABLED !== false
-    const dependencyTelemetrySidecar = new DependencyTelemetrySidecar(evaluationCountsEnabled)
+    const evaluationCountsEnabled = config.featureFlags.DD_FLAGGING_EVALUATION_COUNTS_ENABLED !== false
+    const evalMetricsHook = config.DD_METRICS_OTEL_ENABLED === true ? new EvalMetricsHook(config) : undefined
+    const dependencyTelemetrySidecar = new DependencyTelemetrySidecar(
+      evaluationCountsEnabled || evalMetricsHook !== undefined
+    )
     super({
       exposureChannel: channel(EXPOSURE_CHANNEL),
       dependencyTelemetrySidecar,
@@ -66,10 +69,12 @@ class FlaggingProvider extends DatadogNodeServerProvider {
     /** @param {import('@openfeature/server-sdk').Hook} hook */
     const telemetryHook = hook => enableOptOut ? new EvaluationTelemetryOptOutHook(hook) : hook
 
-    if (config.DD_METRICS_OTEL_ENABLED === true) {
-      this.hooks.push(telemetryHook(new EvalMetricsHook(config)))
-    } else {
+    if (evalMetricsHook === undefined) {
       log.debug('Feature Flags: evaluation metrics disabled; set %s=true to enable', 'DD_METRICS_OTEL_ENABLED')
+    } else {
+      // OTel evaluation counts are operational metrics, not evaluation telemetry.
+      // They intentionally bypass the per-subject evaluation-telemetry opt-out.
+      this.hooks.push(evalMetricsHook)
     }
 
     if (config.debug && debugChannel.hasSubscribers) {
@@ -91,9 +96,9 @@ class FlaggingProvider extends DatadogNodeServerProvider {
       this.constructor.name, config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE, config.env ?? 'unset',
       this.#initializationTimeoutMs)
 
-    if (evaluationCountsEnabled) {
-      this.#flagEvalEVPHook = new FlagEvalEVPHook(config, dependencyTelemetrySidecar)
-      this.hooks.push(telemetryHook(this.#flagEvalEVPHook))
+    if (evaluationCountsEnabled || evalMetricsHook !== undefined) {
+      this.#datadogTelemetryHook = new DatadogTelemetryHook(config, dependencyTelemetrySidecar, evalMetricsHook)
+      this.hooks.push(telemetryHook(this.#datadogTelemetryHook))
     }
 
     try {
@@ -206,8 +211,8 @@ class FlaggingProvider extends DatadogNodeServerProvider {
     this.#releaseInitializationHold()
     this.#spanEnrichmentHook?.destroy()
     this.#spanEnrichmentHook = undefined
-    this.#flagEvalEVPHook?.destroy()
-    this.#flagEvalEVPHook = undefined
+    this.#datadogTelemetryHook?.destroy()
+    this.#datadogTelemetryHook = undefined
     log.debug('Feature Flags: provider closed')
   }
 }

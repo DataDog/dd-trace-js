@@ -38,7 +38,7 @@ function metricValue (name, reason) {
     (!reason || metric.tags.includes('reason:' + reason)))?.points[0][1] ?? 0
 }
 
-describe('FlagEvalEVPHook', () => {
+describe('DatadogTelemetryHook', () => {
   let clock
   let hook
   let Hook
@@ -48,6 +48,7 @@ describe('FlagEvalEVPHook', () => {
   let stopDeliveryStrategy
   let snapshotContext
   let dependencyTelemetrySidecar
+  let evalMetricsHook
 
   beforeEach(() => {
     clock = sinon.useFakeTimers({ now })
@@ -66,12 +67,13 @@ describe('FlagEvalEVPHook', () => {
       associateDependencyEvaluations: sinon.stub(),
       takeDependencyEvaluations: sinon.stub().returns([]),
     }
-    Hook = proxyquire('../../../src/openfeature/writers/flag-eval-evp-hook', {
+    evalMetricsHook = { record: sinon.stub() }
+    Hook = proxyquire('../../../src/openfeature/writers/datadog-telemetry-hook', {
       './flag-evaluations': Writer,
       './flag-evaluation-context': { snapshotEvaluationContext: snapshotContext },
       './util': { setExposureDeliveryStrategy: selectRoute },
     })
-    hook = new Hook(config, dependencyTelemetrySidecar)
+    hook = new Hook(config, dependencyTelemetrySidecar, evalMetricsHook)
   })
 
   afterEach(async () => {
@@ -145,6 +147,9 @@ describe('FlagEvalEVPHook', () => {
     assert.strictEqual(writer.enqueue.firstCall.args[0].flagKey, 'prerequisite')
     assert.strictEqual(writer.enqueue.firstCall.args[0].targetingKey, 'customer')
     assert.strictEqual(writer.enqueue.secondCall.args[0].flagKey, 'root')
+    sinon.assert.calledOnceWithExactly(evalMetricsHook.record, 'prerequisite', sinon.match({
+      flagKey: 'prerequisite',
+    }))
   })
 
   it('recovers staged prerequisites by context when after was skipped and metadata was replaced', () => {
@@ -168,7 +173,19 @@ describe('FlagEvalEVPHook', () => {
     assert.deepStrictEqual(writer.enqueue.args.map(([event]) => event.flagKey), ['prerequisite', 'root'])
   })
 
-  it('discards opted-out prerequisite evaluations without emitting them', () => {
+  it('keeps EVP prerequisite telemetry when immediate OTel recording fails', () => {
+    enable()
+    evalMetricsHook.record.throws(new Error('metrics unavailable'))
+    dependencyTelemetrySidecar.takeDependencyEvaluations.returns([
+      { flagKey: 'prerequisite', details: details() },
+    ])
+
+    hook.finally({ flagKey: 'root', context: { targetingKey: 'customer' } }, details())
+
+    assert.deepStrictEqual(writer.enqueue.args.map(([event]) => event.flagKey), ['prerequisite', 'root'])
+  })
+
+  it('counts opted-out prerequisite evaluations without emitting EVP rows', () => {
     const context = { targetingKey: 'customer' }
     const hookContext = { flagKey: 'root', context }
     const result = details()
@@ -189,6 +206,9 @@ describe('FlagEvalEVPHook', () => {
       result.flagMetadata,
       hookContext
     )
+    sinon.assert.calledOnceWithExactly(evalMetricsHook.record, 'prerequisite', sinon.match({
+      flagKey: 'prerequisite',
+    }))
     sinon.assert.notCalled(writer.enqueue)
   })
 
@@ -277,11 +297,13 @@ describe('FlagEvalEVPHook', () => {
   }
 
   it('counts unavailable, full and closed separately before touching context', () => {
-    selectRoute.firstCall.args[1](false)
+    hook.destroy()
+    hook = new Hook(config, dependencyTelemetrySidecar)
+    selectRoute.lastCall.args[1](false)
     const getContext = sinon.spy(() => { throw new Error('context accessed') })
     const input = { flagKey: 'flag', get context () { return getContext() } }
     hook.finally(input, details())
-    enable()
+    selectRoute.lastCall.args[1](true, route)
     writer.hasCapacity.returns(false)
     hook.finally(input, details())
     hook.destroy()
@@ -331,7 +353,7 @@ describe('FlagEvalEVPHook', () => {
       '../../evp_proxy/discovery': { discoverEVPProxy: discover },
       '../../evp_proxy/direct': { createDirectEVPRoute: () => undefined },
     })
-    const RecoveringHook = proxyquire('../../../src/openfeature/writers/flag-eval-evp-hook', {
+    const RecoveringHook = proxyquire('../../../src/openfeature/writers/datadog-telemetry-hook', {
       './flag-evaluations': Writer,
       './util': util,
     })

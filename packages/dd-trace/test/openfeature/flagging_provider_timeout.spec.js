@@ -61,7 +61,7 @@ describe('FlaggingProvider Initialization Timeout', () => {
       './configuration_source': {
         create: sinon.stub(),
       },
-      './writers/flag-eval-evp-hook': sinon.stub().returns({ destroy: sinon.spy() }),
+      './writers/datadog-telemetry-hook': sinon.stub().returns({ destroy: sinon.spy() }),
       '../../../../vendor/dist/@datadog/openfeature-node-server': { DatadogNodeServerProvider },
     })
   })
@@ -647,7 +647,7 @@ describe('FlaggingProvider Initialization Timeout', () => {
         './configuration_source': {
           create: sinon.stub().throws(sourceError),
         },
-        './writers/flag-eval-evp-hook': sinon.stub().returns({ destroy: sinon.spy() }),
+        './writers/datadog-telemetry-hook': sinon.stub().returns({ destroy: sinon.spy() }),
         '../../../../vendor/dist/@datadog/openfeature-node-server': { DatadogNodeServerProvider },
       })
     })

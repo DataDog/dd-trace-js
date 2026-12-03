@@ -7,7 +7,7 @@ const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 globalThis[Symbol.for('dd-trace')] = { beforeExitHandlers: new Set() }
-const Hook = proxyquire('../../../../src/openfeature/writers/flag-eval-evp-hook', {
+const Hook = proxyquire('../../../../src/openfeature/writers/datadog-telemetry-hook', {
   './util': {
     setExposureDeliveryStrategy: (config, onRoute) => {
       onRoute(true, { url: config.url, basePath: '/evp_proxy/v2' })
@@ -18,7 +18,7 @@ const Hook = proxyquire('../../../../src/openfeature/writers/flag-eval-evp-hook'
 // evaluator, SDK hooks, producer, worker, serializer and HTTP transport are real.
 const Provider = proxyquire('../../../../src/openfeature/flagging_provider', {
   './configuration_source': { create () {} },
-  './writers/flag-eval-evp-hook': Hook,
+  './writers/datadog-telemetry-hook': Hook,
 })
 
 const now = 1_790_150_400_000

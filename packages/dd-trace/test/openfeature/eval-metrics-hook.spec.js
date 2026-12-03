@@ -54,7 +54,15 @@ describe('EvalMetricsHook', () => {
     return { variant: 'on', reason: 'TARGETING_MATCH', ...overrides }
   }
 
-  describe('finally()', () => {
+  describe('recording', () => {
+    it('records an explicitly keyed prerequisite', () => {
+      const metrics = new EvalMetricsHook(makeConfig(true))
+      metrics.record('prerequisite', evalDetails())
+
+      sinon.assert.calledOnce(mockCounter.add)
+      assert.strictEqual(mockCounter.add.firstCall.args[1]['feature_flag.key'], 'prerequisite')
+    })
+
     it('should be a no-op when disabled', () => {
       const metrics = new EvalMetricsHook(makeConfig(false))
       metrics.finally(hookContext(), evalDetails())
