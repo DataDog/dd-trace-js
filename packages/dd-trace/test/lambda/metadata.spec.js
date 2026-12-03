@@ -383,6 +383,71 @@ describe('Lambda invocation metadata', () => {
     })
   }
 
+  for (const format of ['text', 'JSON']) {
+    it(`preserves a shimmer wrapper across warm invocations with ${format} logs`, async () => {
+      const sink = sinon.stub(console, 'log')
+      const value = format === 'JSON' ? { message: 'during' } : 'during'
+      const contexts = []
+      const handler = () => {
+        contexts.push(tracer.scope().active().context())
+        console.log(value)
+        return 'ok'
+      }
+      const enabled = facade.wrap(handler, { injectLogContext: true })
+      let first
+      try {
+        await enabled({}, { ...defaultContext })
+        assertExactlyOneLambdaSpan(traces)
+        first = console.log
+        let foreignCalls = 0
+        const other = function () {
+          foreignCalls++
+          return first.apply(this, arguments)
+        }
+        Object.defineProperty(other, '__wrapped', { value: true })
+        console.log = other
+        traces.length = 0
+        await enabled({}, { ...defaultContext, awsRequestId: 'warm-request' })
+        assertExactlyOneLambdaSpan(traces)
+        assert.strictEqual(console.log, other)
+        assert.strictEqual(foreignCalls, 1)
+        assert.strictEqual(sink.callCount, 2)
+        assert.notStrictEqual(contexts[0].toSpanId(), contexts[1].toSpanId())
+        for (const [index, context] of contexts.entries()) {
+          assert.deepStrictEqual(sink.getCall(index).args, [format === 'JSON'
+            ? { message: 'during', dd: { trace_id: context.toTraceId(), span_id: context.toSpanId() } }
+            : `[dd.trace_id=${context.toTraceId()} dd.span_id=${context.toSpanId()}] during`])
+        }
+        traces.length = 0
+        const disabled = facade.wrap(() => handler(), { injectLogContext: false })
+        await disabled({}, { ...defaultContext, awsRequestId: 'disabled-request' })
+        assertExactlyOneLambdaSpan(traces)
+        assert.strictEqual(console.log, other)
+        assert.deepStrictEqual(sink.lastCall.args, [value])
+        tracer.use('aws-lambda', false)
+        assert.strictEqual(console.log, other)
+        console.log('plugin disabled')
+        assert.deepStrictEqual(sink.lastCall.args, ['plugin disabled'])
+        tracer.use('aws-lambda', {})
+        traces.length = 0
+        await enabled({}, { ...defaultContext, awsRequestId: 'enabled-again' })
+        assertExactlyOneLambdaSpan(traces)
+        assert.strictEqual(console.log, other)
+        const context = contexts[3]
+        assert.deepStrictEqual(sink.lastCall.args, [format === 'JSON'
+          ? { message: 'during', dd: { trace_id: context.toTraceId(), span_id: context.toSpanId() } }
+          : `[dd.trace_id=${context.toTraceId()} dd.span_id=${context.toSpanId()}] during`])
+        console.log('outside')
+        assert.deepStrictEqual(sink.lastCall.args, ['outside'])
+        assert.strictEqual(foreignCalls, 5)
+        assert.strictEqual(clock.countTimers(), 0)
+      } finally {
+        // Let plugin teardown remove its own wrapper after preserving the foreign one above.
+        console.log = first || sink
+      }
+    })
+  }
+
   for (const method of ['bind', 'activate', 'bind child']) {
     for (const injectLogContext of [false, true]) {
       it(`preserves console correlation through scope ${method} with injection=${injectLogContext}`, async () => {

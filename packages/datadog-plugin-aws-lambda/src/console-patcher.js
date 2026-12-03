@@ -15,7 +15,8 @@ const wrapped = Symbol.for('dd-trace.lambda.console')
 function patchConsole (target, getContext) {
   for (const method of methods) {
     const original = target[method]
-    if (original[wrapped]) continue
+    // Preserve the shim's generic shimmer guard, including defined-but-falsy markers.
+    if (original.__wrapped !== undefined || original[wrapped]) continue
     // Console methods are created/bound at runtime. Preserve the shim's argument transformation.
     const replacement = shimmer.wrapFunction(original, original => {
       let isLogging = false
