@@ -240,9 +240,9 @@ class CiVisibilityExporter extends BufferingExporter {
     this._canUseCiVisProtocol = false
 
     this._isTestFailureScreenshotsEnabled =
-      Boolean(config.testOptimization.DD_TEST_FAILURE_SCREENSHOTS_ENABLED)
+     config.testOptimization.DD_TEST_FAILURE_SCREENSHOTS_ENABLED
     this._isTestFailureVideosEnabled =
-      Boolean(config.testOptimization.DD_TEST_FAILURE_VIDEOS_ENABLED)
+      config.testOptimization.DD_TEST_FAILURE_VIDEOS_ENABLED
 
     const canUseCiVisProtocolTimeoutId = setTimeout(() => {
       this._resolveCanUseCiVisProtocol(false)
