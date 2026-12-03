@@ -240,7 +240,7 @@ class CiVisibilityExporter extends BufferingExporter {
     this._canUseCiVisProtocol = false
 
     this._isTestFailureScreenshotsEnabled =
-     config.testOptimization.DD_TEST_FAILURE_SCREENSHOTS_ENABLED
+      config.testOptimization.DD_TEST_FAILURE_SCREENSHOTS_ENABLED
     this._isTestFailureVideosEnabled =
       config.testOptimization.DD_TEST_FAILURE_VIDEOS_ENABLED
 
