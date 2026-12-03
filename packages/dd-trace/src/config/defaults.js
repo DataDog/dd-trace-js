@@ -21,6 +21,18 @@ function getTransformer (name) {
   return transformers[binding]
 }
 
+/**
+ * @param {string} name
+ * @param {unknown} value
+ * @param {import('./startup').CoreOrigin} origin
+ * @param {boolean} [_opaque]
+ * @param {string} [inputName]
+ */
+function transformValue (name, value, origin, _opaque, inputName = name) {
+  const transform = getTransformer(name)
+  return transform ? transform(value, inputName, origin) : value
+}
+
 let log
 let seqId = 0
 const configWithOrigin = new Map()
@@ -167,13 +179,12 @@ function reportConfiguration ({ warnings, telemetry }, logger, hostValues, origi
       if (original !== undefined) {
         generateTelemetry(original, origin, name, configId)
       } else if (value !== undefined) {
-        if (inputName !== undefined) delete record.input_name
         storeTelemetry(record, value !== null && typeof value === 'object' ? decodeValue(value) : value)
       } else if (host) {
         const resolved = decodeValue(host.value, hostValues)
         const raw = resolved !== null && typeof resolved === 'object'
           ? host.input
-          : decodeValue(host.parsed, hostValues) ?? resolved
+          : decodeValue(host.parsed, hostValues)
         if (resolved != null || raw !== resolved) generateTelemetry(raw, origin, name, configId)
       }
     }
@@ -181,10 +192,7 @@ function reportConfiguration ({ warnings, telemetry }, logger, hostValues, origi
 }
 
 if (catalog) {
-  const snapshot = resolveStartup(undefined, (name, value, origin) => {
-    const transform = getTransformer(name)
-    return transform ? transform(value, name, origin) : value
-  })
+  const snapshot = resolveStartup(undefined, transformValue)
   if (snapshot) {
     for (const { property, resolved } of snapshot.settings) {
       defaults[property] = decodeValue(resolved?.value, snapshot.hostValues)
@@ -200,6 +208,7 @@ if (catalog) {
 module.exports = {
   getConfiguration,
   getTransformer,
+  transformValue,
 
   defaults,
 

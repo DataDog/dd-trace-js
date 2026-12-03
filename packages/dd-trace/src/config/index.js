@@ -42,6 +42,7 @@ const {
   fallbackConfigurations,
   getConfiguration,
   getTransformer,
+  transformValue,
   optionsTable,
   configWithOrigin,
   parseErrors,
@@ -404,7 +405,7 @@ class Config extends ConfigBase {
         return transformProgrammaticOption(option, origin)
       }
       if (typeof value === 'string') {
-        const original = originalOptions.get(inputName ?? name)
+        const original = originalOptions.get(/** @type {string} */ (inputName))
         if (typeof original === 'string' && /[\uD800-\uDFFF]/u.test(original)) {
           value = original
         }
@@ -424,13 +425,12 @@ class Config extends ConfigBase {
   #applyStartupSnapshot (snapshot, originalOptions) {
     const { settings, hostValues } = snapshot
     for (const { name, property, resolved } of settings) {
-      if (!resolved) continue
-      const { origin, value: encoded, input_name: inputName, config_id: configId } = resolved
-      const original = origin === 'code' ? originalOptions?.get(inputName ?? name) : undefined
+      const { origin, value: encoded, input_name: inputName, config_id: configId } =
+        /** @type {NonNullable<typeof resolved> & { input_name: string }} */ (resolved)
+      const original = originalOptions?.get(inputName)
       let value = decodeValue(encoded, hostValues)
       if (encoded.kind === 'string' && typeof original === 'string' && /[\uD800-\uDFFF]/u.test(original)) {
-        const transform = getTransformer(name)
-        value = transform ? transform(original, inputName ?? name, origin) : original
+        value = transformValue(name, original, origin, false, inputName)
       }
       applySetting(this, /** @type {ConfigPath} */ (property), value, origin, configId)
     }
