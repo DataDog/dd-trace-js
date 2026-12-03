@@ -1,6 +1,5 @@
 'use strict'
 
-const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { deprecate, format } = require('node:util')
 
@@ -39,7 +38,8 @@ const directory = typeof __dirname === 'undefined' ? undefined : __dirname
  * @typedef {{ status: 'raw_lookup', name?: string, value?: string }} RawLookup
  * @typedef {{ status: 'environment', entries: Record<string, number> }} EnvironmentReply
  * @typedef {{ code: string, message: string }} DeprecationWarning
- * @typedef {{ property: string, kind: string, transform?: string, aliases?: string[], sensitive: boolean,
+ * @typedef {{ property: string, kind: string, transform?: string, default?: WireValue | null,
+ *   aliases?: string[], sensitive: boolean,
  *   programmatic_only: boolean }} CatalogSetting
  * @typedef {{ setting?: string, children?: string[] }} CatalogOption
  * @typedef {{
@@ -60,24 +60,15 @@ const directory = typeof __dirname === 'undefined' ? undefined : __dirname
  * @typedef {{
  *   request: (request: Buffer) => Buffer,
  * }} NativeResolver
- * @typedef {{
- *   manifest?: string,
- *   bindings: object[],
- *   catalog: Catalog,
- *   defaults?: Record<string, WireValue | null>,
- *   hostDefaults?: Record<string, WireValue>,
- * }} CoreManifestMetadata
- * @typedef {{ config?: CoreManifestMetadata, failure?: Error }} CoreArtifacts
- * @typedef {{ resolver: NativeResolver, depth: number, schemaReady: boolean,
+ * @typedef {{ resolver: NativeResolver, catalog: Catalog, depth: number,
  *   stableConfig?: StableConfigInfo }} ResolverState
  */
 
-/** @type {CoreArtifacts | undefined} */
-let artifacts
 /** @type {(new () => NativeResolver) | null | undefined} */
 let ConfigResolver
 /** @type {ResolverState | undefined} */
 let layersResolver
+let loadingResolver = false
 let loadingStableConfig = false
 const deprecations = new Map()
 
@@ -93,53 +84,6 @@ const bootstrapLog = {
       debugChannel.publish(format(message, detail))
     }
   },
-}
-
-function loadCoreArtifacts () {
-  if (directory !== undefined) {
-    try {
-      /** @type {CoreManifestMetadata} */
-      const config = JSON.parse(readFileSync(join(directory, 'core-config-transforms.json'), 'utf8'))
-      if (config.catalog) {
-        return { config }
-      }
-    } catch (error) {
-      if (error.code !== 'ENOENT') {
-        return { failure: error }
-      }
-    }
-  }
-  const prepareManifest = require('./prepare-core-manifest')
-  const source = require('./supported-configurations.json')
-  const { manifest, hostTransforms: bindings } = prepareManifest(source)
-  const resolver = openResolver()
-  if (!resolver) return {}
-
-  const json = JSON.stringify(manifest)
-  try {
-    const reply = request(resolver, {
-      operation: 'compile',
-      manifest: { kind: 'json', value: json },
-      host_transforms: bindings,
-    })
-    if (reply.status !== 'schema') {
-      throw new Error('The core returned an unexpected schema reply')
-    }
-    layersResolver = { resolver, depth: -1, schemaReady: true }
-    return { config: { manifest: json, bindings, catalog: reply.catalog } }
-  } catch (failure) {
-    return { failure }
-  }
-}
-
-/**
- * @returns {CoreArtifacts}
- */
-function getCoreArtifacts () {
-  if (!artifacts?.config) {
-    artifacts = loadCoreArtifacts()
-  }
-  return artifacts
 }
 
 /**
@@ -171,8 +115,8 @@ function decodeValue (encoded, hostValues) {
 /**
  * @param {NativeResolver} resolver
  * @param {object} body
- * @returns {(Snapshot | Pending | StableReply | StartupObservation | CompiledSchema | RawLookup | EnvironmentReply)
- *   & { deprecations?: DeprecationWarning[] }}
+ * @returns {(Snapshot | Pending | StableReply | StartupObservation | CompiledSchema | RawLookup | EnvironmentReply
+ *   | { status: 'manifest_missing' }) & { deprecations?: DeprecationWarning[] }}
  */
 function request (resolver, body) {
   const state = layersResolver
@@ -222,24 +166,43 @@ function getResolverFactory (log) {
   return ConfigResolver
 }
 
-function hasConfigTransport () {
-  return layersResolver?.schemaReady === true ||
-    resolveInitialConfig({ lookup: 'DD_TRACE_ENABLED', reportInvalid: false }) !== undefined
-}
-
 /**
  * @param {StartupLogger} log
- * @returns {NativeResolver | undefined}
+ * @returns {ResolverState | undefined}
  */
-function openResolver (log = bootstrapLog) {
-  const Resolver = getResolverFactory(log)
-  if (Resolver !== null) {
-    try {
-      return new Resolver()
-    } catch (error) {
-      log.debug('Cannot initialize the configuration resolver: %s', error.message)
+function getResolver (log = bootstrapLog) {
+  if (layersResolver || loadingResolver) return layersResolver
+  loadingResolver = true
+  try {
+    const Resolver = getResolverFactory(log)
+    if (!Resolver) return
+    const resolver = new Resolver()
+    let reply = directory === undefined
+      ? undefined
+      : request(resolver, {
+        operation: 'load_tracer_manifest',
+        manifest: { kind: 'path', value: join(directory, 'supported-configurations.json') },
+      })
+    if (reply === undefined || reply.status === 'manifest_missing') {
+      reply = request(resolver, {
+        operation: 'load_tracer_manifest',
+        manifest: { kind: 'json', value: JSON.stringify(require('./supported-configurations.json')) },
+      })
     }
+    if (reply.status !== 'schema') {
+      throw new Error('The core returned an unexpected schema reply')
+    }
+    layersResolver = { resolver, catalog: reply.catalog, depth: -1 }
+    return layersResolver
+  } catch (error) {
+    log.debug('Cannot initialize the configuration resolver: %s', error.message)
+  } finally {
+    loadingResolver = false
   }
+}
+
+function getCatalog () {
+  return getResolver()?.catalog
 }
 
 /**
@@ -340,35 +303,13 @@ function projectEnvironment (environment, internalOnly) {
  * @param {StartupHost} [host]
  */
 function runResolver (body, log = bootstrapLog, transform, host) {
-  const { config, failure } = getCoreArtifacts()
-  if (failure) log.debug('Cannot load the prepared configuration manifest: %s', failure.message)
-  if (!config) return
-
-  let state = layersResolver
-  if (!state) {
-    const resolver = openResolver(log)
-    if (!resolver) return
-    state = layersResolver = { resolver, depth: -1, schemaReady: false }
-  }
-  const { operation } = body
-  const readStable = operation === 'read_stable_config'
-  if (!readStable && !state.schemaReady) {
-    body = {
-      ...body,
-      operation: operation === 'resolve' ? 'initialize' : operation,
-      manifest: config.manifest === undefined
-        ? { kind: 'path', value: join(directory, 'supported-configurations.prepared.json') }
-        : { kind: 'json', value: config.manifest },
-      host_transforms: config.bindings,
-      retain_schema: operation === 'resolve_startup' || undefined,
-    }
-  }
+  const state = getResolver(log)
+  if (!state) return
+  const readStable = body.operation === 'read_stable_config'
   state.depth++
   try {
     if (readStable) return request(state.resolver, body)
-    const reply = resolveRequest(state.resolver, body, transform, log, host)
-    if (reply) state.schemaReady = true
-    return reply
+    return resolveRequest(state.resolver, body, transform, log, host)
   } catch (error) {
     if (!readStable) resetResolver(state.resolver, log)
     throw error
@@ -476,8 +417,7 @@ function resolveStartup (layers, transform, log = bootstrapLog, report) {
 
 module.exports = {
   decodeValue,
-  getCoreArtifacts,
-  hasConfigTransport,
+  getCatalog,
   projectEnvironment,
   readStableConfig,
   request,

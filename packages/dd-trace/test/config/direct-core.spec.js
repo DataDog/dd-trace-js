@@ -116,7 +116,7 @@ function exerciseConfig () {
   assert.strictEqual(calls.filter(({ operation, lookup }) => operation === 'resolve_startup' && !lookup).length, 1)
   assert.deepStrictEqual(calls.flatMap(({ manifest }) => manifest ? [manifest] : []), [{
     kind: 'path',
-    value: join(directory, 'supported-configurations.prepared.json'),
+    value: join(directory, 'supported-configurations.json'),
   }])
   assert.ok(calls.some(({ status }) => status === 'pending'))
   assert.ok(calls.some(({ operation }) => operation === 'resume'))
@@ -224,10 +224,36 @@ describe('direct libdatadog configuration', () => {
     assert.strictEqual(result.stdout.trim(), 'NoopProxy')
   })
 
+  it('keeps the tracer inactive when loading the first configuration fails', () => {
+    const check = `
+      const assert = require('node:assert/strict')
+      const { join } = require('node:path')
+      const directory = process.argv[1]
+      const filename = require.resolve(join(directory, 'wasm-resolver.js'))
+      const Resolver = require(filename)
+      let attempts = 0
+      require.cache[filename].exports = class extends Resolver {
+        constructor () {
+          if (++attempts === 1) throw new Error('resolver initialization failed')
+          super()
+        }
+      }
+      if (process.argv[2] === 'defaults') require(join(directory, 'defaults.js'))
+      assert.strictEqual(require(join(directory, '../../../..')).constructor.name, 'NoopProxy')
+      assert.strictEqual(attempts, 1)
+    `
+    for (const first of ['tracer', 'defaults']) {
+      const result = spawnSync(process.execPath, ['--no-addons', '-e', check, directory, first], {
+        encoding: 'utf8', env: { DD_TRACE_ENABLED: 'false' },
+      })
+      assert.ifError(result.error)
+      assert.strictEqual(result.status, 0, result.stderr)
+    }
+  })
+
   it('handles a missing resolver during tracer selection', () => {
     const result = spawnSync(process.execPath, ['-e', `
       const assert = require('node:assert/strict')
-      const fs = require('node:fs')
       const Module = require('node:module')
       const { join } = require('node:path')
       const directory = process.argv[1]
@@ -237,13 +263,6 @@ describe('direct libdatadog configuration', () => {
           throw Object.assign(new Error('resolver missing'), { code: 'MODULE_NOT_FOUND' })
         }
         return Reflect.apply(load, this, [name, ...args])
-      }
-      const read = fs.readFileSync
-      fs.readFileSync = function (path, ...args) {
-        if (path === join(directory, 'core-config-transforms.json')) {
-          throw Object.assign(new Error('metadata missing'), { code: 'ENOENT' })
-        }
-        return Reflect.apply(read, this, [path, ...args])
       }
       const { getValueFromEnvSources } = require(directory + '/helper')
       assert.strictEqual(getValueFromEnvSources('DD_TRACE_ENABLED', true), undefined)

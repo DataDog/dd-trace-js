@@ -332,9 +332,9 @@ The package embeds the portable libdatadog reactor for Node.js and single-file b
 Base64 `module` field in `packages/dd-trace/src/config/config-core-wasm.json` and record the libdatadog commit
 in `revision`. Run `node scripts/release/prepare-core-config.js` to check the new reactor against the manifest.
 
-The checked-in manifest describes the current release. Before packing, `prepare-core-config.js` applies any
-release overrides and builds the resolver metadata from the same effective manifest. The package includes the
-effective JSON so bundled and file-backed startup use the same settings.
+The checked-in manifest describes the current release. Before packing, `prepare-core-config.js` applies the
+release overrides and validates the effective manifest with libdatadog. The resolver loads that JSON directly.
+Bundles include the same file and pass its contents to the resolver.
 
 **Naming Convention:** Size/time-based config options should have unit suffixes (e.g., `timeoutMs`, `maxBytes`, `intervalSeconds`).
 

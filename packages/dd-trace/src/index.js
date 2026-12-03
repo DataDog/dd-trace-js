@@ -1,8 +1,7 @@
 'use strict'
 
 if (typeof jest === 'undefined') {
-  const { getEnvironmentVariable, getValueFromEnvSources } = require('./config/helper')
-  const { hasConfigTransport } = require('./config/startup')
+  const { catalog, getEnvironmentVariable, getValueFromEnvSources } = require('./config/helper')
   const { isTrue } = require('./util')
 
   // skipDefault: distinguish an unset DD_TRACE_ENABLED (fall back to the OTel settings) from an
@@ -17,7 +16,7 @@ if (typeof jest === 'undefined') {
       (!agentlessTracingEnabled && getValueFromEnvSources('OTEL_TRACES_EXPORTER') === 'none')
     : ddTraceEnabled === false
 
-  module.exports = ddTraceDisabled || !hasConfigTransport()
+  module.exports = ddTraceDisabled || !catalog
     ? require('./noop/proxy')
     : require('./proxy')
 } else {
