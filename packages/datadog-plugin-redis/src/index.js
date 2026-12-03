@@ -119,20 +119,23 @@ function truncateArg (arg) {
 }
 
 function normalizeConfig (config) {
-  if (config.allowlist) uppercaseAllEntries(config.allowlist)
-  if (config.whitelist) uppercaseAllEntries(config.whitelist)
-  if (config.blocklist) uppercaseAllEntries(config.blocklist)
-  if (config.blacklist) uppercaseAllEntries(config.blacklist)
-
-  const filter = urlFilter.getFilter(config)
+  const filter = urlFilter.getFilter(config, normalizeCommandFilter)
 
   return { ...config, filter }
 }
 
-function uppercaseAllEntries (entries) {
-  for (let i = 0; i < entries.length; i++) {
-    entries[i] = String(entries[i]).toUpperCase()
-  }
+/**
+ * @typedef {string | RegExp | ((command: string) => boolean) | CommandFilter[]} CommandFilter
+ */
+
+/**
+ * @param {CommandFilter} filter
+ * @returns {CommandFilter}
+ */
+function normalizeCommandFilter (filter) {
+  if (typeof filter === 'string') return filter.toUpperCase()
+  if (Array.isArray(filter)) return filter.map(normalizeCommandFilter)
+  return filter
 }
 
 module.exports = RedisPlugin

@@ -58,6 +58,30 @@ describe('plugins/util/web', () => {
   })
 
   describe('normalizeConfig', () => {
+    for (const [name, value] of [
+      ['allowlist', /health/g],
+      ['blocklist', ['/private', /health/y]],
+      ['whitelist', /health/y],
+      ['blacklist', [/health/gy]],
+    ]) {
+      it(`should reject all paths when ${name} contains a regex with the g or y flag`, () => {
+        const { filter } = web.normalizeConfig({ [name]: value })
+
+        assert.strictEqual(filter('/health'), false)
+        assert.strictEqual(filter('/public'), false)
+      })
+    }
+
+    it('should use a custom filter in preference to an invalid list', () => {
+      const { filter } = web.normalizeConfig({
+        filter: path => path === '/public',
+        blocklist: /./g,
+      })
+
+      assert.strictEqual(filter('/public'), true)
+      assert.strictEqual(filter('/private'), false)
+    })
+
     it('should set the correct defaults', () => {
       const config = web.normalizeConfig({})
 

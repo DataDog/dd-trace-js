@@ -1817,6 +1817,27 @@ describe('Plugin', () => {
             req.end()
           })
         })
+
+        it('should suppress propagation when the blocklist has a global regex', async () => {
+          require('../../dd-trace').use('http', {
+            server: false,
+            client: { propagationBlocklist: [/\/private/g] },
+          })
+
+          let headers
+          const port = await new Promise(resolve => {
+            appListener = server((req, res) => {
+              headers = req.headers
+              res.end()
+            }, resolve)
+          })
+
+          const [res] = await once(http.get({ port, path: '/public' }), 'response')
+          res.resume()
+
+          assert.strictEqual(headers['x-datadog-trace-id'], undefined)
+          assert.strictEqual(headers.traceparent, undefined)
+        })
       })
 
       describe('with blocklist configuration', () => {
