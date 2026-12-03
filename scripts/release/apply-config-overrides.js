@@ -12,6 +12,7 @@ const v7 = require('./config-overrides-v7.json')
  * @property {Record<string, string[]>} [configurationNames]
  * @property {Record<string, string[]>} [aliases]
  * @property {Record<string, ConfigurationEntry['default']>} [defaults]
+ * @property {Record<string, string>} [transforms]
  * @property {Record<string, ConfigurationEntry[]>} [entries]
  */
 
@@ -48,6 +49,11 @@ function applyConfigOverrides (supportedConfigurations, major) {
       supportedConfigurations[name][0].default = value
     }
   }
+  if (overrides.transforms !== undefined) {
+    for (const [name, transform] of Object.entries(overrides.transforms)) {
+      supportedConfigurations[name][0].transform = transform
+    }
+  }
   Object.assign(supportedConfigurations, overrides.entries)
 }
 
@@ -55,13 +61,17 @@ function applyConfigOverrides (supportedConfigurations, major) {
 if (require.main === module && (process.argv[2] !== '--prepare' || process.env.npm_package_resolved)) {
   const { DD_MAJOR } = require('../../version')
   const outputPath = process.argv[2] === '--output' ? path.resolve(process.argv[3]) : undefined
+  const hasOverrides = getConfigOverrides(DD_MAJOR) !== undefined
 
-  if (outputPath !== undefined || getConfigOverrides(DD_MAJOR) !== undefined) {
+  if (outputPath !== undefined || hasOverrides) {
     const filename = path.join(__dirname, '../../packages/dd-trace/src/config/supported-configurations.json')
     const source = readFileSync(filename, 'utf8')
-    const schema = JSON.parse(source)
-    applyConfigOverrides(schema.supportedConfigurations, DD_MAJOR)
-    const output = JSON.stringify(schema, null, 2) + '\n'
+    let output = source
+    if (hasOverrides) {
+      const schema = JSON.parse(source)
+      applyConfigOverrides(schema.supportedConfigurations, DD_MAJOR)
+      output = JSON.stringify(schema, null, 2) + '\n'
+    }
 
     if (outputPath !== undefined || output !== source) {
       // The package file list excludes release scripts and their temporary files.

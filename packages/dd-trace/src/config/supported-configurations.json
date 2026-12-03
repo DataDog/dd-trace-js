@@ -1056,7 +1056,7 @@
       {
         "implementation": "B",
         "type": "boolean",
-        "default": "false"
+        "default": "true"
       }
     ],
     "DD_ENV": [

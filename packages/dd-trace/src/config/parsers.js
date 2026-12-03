@@ -3,13 +3,13 @@
 const fs = require('fs')
 const { isRegExp } = require('node:util').types
 
-const { DD_MAJOR, NODE_MAJOR } = require('../../../../version')
+const { NODE_MAJOR } = require('../../../../version')
 let warnInvalidValue
 function setWarnInvalidValue (fn) {
   warnInvalidValue = fn
 }
 
-// `'b3 single header'` is the legacy spelling of `'b3'`; on v6 it is normalised below.
+// `'b3 single header'` is the legacy spelling of `'b3'`.
 const VALID_PROPAGATION_STYLES = new Set([
   'datadog', 'tracecontext', 'b3', 'b3 single header', 'b3multi', 'baggage', 'none',
 ])
@@ -263,7 +263,7 @@ const transformers = {
     if (url?.protocol === 'http:' || url?.protocol === 'https:') return value
     warnInvalidValue(value, optionName, source, 'Invalid HTTP URL')
   },
-  validatePropagationStyles (value, optionName, _source, reportInvalid = true) {
+  validatePropagationStyles (value, optionName, _source, reportInvalid = true, normalizeB3 = true) {
     value = transformers.toLowerCase(value)
     for (let index = 0; index < value.length; index++) {
       const propagator = value[index]
@@ -271,11 +271,14 @@ const transformers = {
         if (reportInvalid) warnInvalidValue(propagator, optionName, optionName, 'Invalid propagator')
         return
       }
-      if (DD_MAJOR >= 6 && propagator === 'b3 single header') {
+      if (normalizeB3 && propagator === 'b3 single header') {
         value[index] = 'b3'
       }
     }
     return value
+  },
+  validateLegacyPropagationStyles (value, optionName, source, reportInvalid) {
+    return transformers.validatePropagationStyles(value, optionName, source, reportInvalid, false)
   },
   /**
    * Validates like `validatePropagationStyles`, with the OpenTelemetry semantics: an empty list resolves to
@@ -286,9 +289,10 @@ const transformers = {
    * @param {string} optionName
    * @param {string} source
    * @param {boolean} [reportInvalid]
+   * @param {boolean} [normalizeB3]
    * @returns {string[] | undefined}
    */
-  validateOtelPropagators (value, optionName, source, reportInvalid = true) {
+  validateOtelPropagators (value, optionName, source, reportInvalid = true, normalizeB3 = true) {
     if (value.length === 0) return
     value = transformers.toLowerCase(value)
     if (value.includes('none')) {
@@ -300,7 +304,10 @@ const transformers = {
       }
       return ['none']
     }
-    return transformers.validatePropagationStyles(value, optionName, source, reportInvalid)
+    return transformers.validatePropagationStyles(value, optionName, source, reportInvalid, normalizeB3)
+  },
+  validateLegacyOtelPropagators (value, optionName, source, reportInvalid) {
+    return transformers.validateOtelPropagators(value, optionName, source, reportInvalid, false)
   },
 }
 

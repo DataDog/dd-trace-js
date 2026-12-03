@@ -7,10 +7,9 @@ const { resolve } = require('node:path')
 const proxyquire = require('proxyquire').noCallThru().noPreserveCache()
 const sinon = require('sinon')
 
-const { DD_MAJOR } = require('../../../../version')
 const { loadAsBundled } = require('../helpers/load-as-bundled')
 
-const artifact = JSON.stringify({ major: 7, bindings: [], catalog: {} })
+const artifact = JSON.stringify({ bindings: [], catalog: {} })
 const layers = [{ origin: 'env_var', entries: [{ name: 'DD_ENV', value: 'production' }] }]
 
 /**
@@ -31,7 +30,7 @@ function startup (readFileSync, loadBinding, isServerless = false) {
 describe('resolve startup configuration', () => {
   it('resolves the inline manifest when bundled as ESM', () => {
     const { resolveInitialConfig } = loadAsBundled(resolve(__dirname, '../../src/config/startup.js'))
-    const snapshot = resolveInitialConfig({ environment: { DD_ENV: 'bundled' } }, DD_MAJOR)
+    const snapshot = resolveInitialConfig({ environment: { DD_ENV: 'bundled' } })
 
     assert.deepStrictEqual(snapshot.settings[0].resolved.value, { kind: 'string', value: 'bundled' })
   })
@@ -73,7 +72,6 @@ describe('resolve startup configuration', () => {
       }))
     })
     const prepared = JSON.stringify({
-      major: DD_MAJOR,
       bindings: [],
       catalog: {
         settings: {
@@ -134,7 +132,6 @@ describe('resolve startup configuration', () => {
 
   it('decodes prepared map defaults with ordinary JavaScript keys', () => {
     const prepared = JSON.stringify({
-      major: DD_MAJOR,
       bindings: [],
       defaults: {
         OTEL_EXPORTER_OTLP_HEADERS: {
@@ -155,13 +152,13 @@ describe('resolve startup configuration', () => {
 
     assert.strictEqual(Object.hasOwn(headers, '__proto__'), false)
     assert.deepStrictEqual(headers, { 'x-tenant': 'example' })
-    assert.notStrictEqual(headers, resolver.getCoreArtifacts(DD_MAJOR).config.defaults.OTEL_EXPORTER_OTLP_HEADERS.value)
+    assert.notStrictEqual(headers, resolver.getCoreArtifacts().config.defaults.OTEL_EXPORTER_OTLP_HEADERS.value)
   })
 
   it('reports an unreadable prepared asset', () => {
     const { resolveStartup } = startup(() => '{')
     const debug = sinon.spy()
-    assert.strictEqual(resolveStartup(layers, 7, undefined, { debug }), undefined)
+    assert.strictEqual(resolveStartup(layers, undefined, { debug }), undefined)
     sinon.assert.calledOnceWithMatch(debug, 'Cannot load the prepared configuration manifest: %s')
   })
 
@@ -170,7 +167,7 @@ describe('resolve startup configuration', () => {
     const prepared = JSON.stringify({ ...JSON.parse(artifact), manifest })
     const { resolveStartup } = startup(() => prepared, () => ({}))
     const debug = sinon.spy()
-    const snapshot = resolveStartup(layers, 7, undefined, { debug })
+    const snapshot = resolveStartup(layers, undefined, { debug })
     assert.deepStrictEqual(snapshot.settings[0].resolved.value, { kind: 'string', value: 'production' })
     sinon.assert.calledOnceWithExactly(
       debug, 'Cannot use the native configuration resolver: %s', 'The native configuration binding has no resolver')
@@ -184,7 +181,7 @@ describe('resolve startup configuration', () => {
         }
       },
     }))
-    assert.deepStrictEqual(readStableConfig(DD_MAJOR, () => ({})), {
+    assert.deepStrictEqual(readStableConfig(() => ({})), {
       names: new Set(),
       warnings: ['Error reading Stable Config: The core returned an unexpected Stable Config reply'],
     })
@@ -201,8 +198,8 @@ describe('resolve startup configuration', () => {
     }))
     const log = { debug: sinon.spy() }
     const fleet = [{ ...layers[0], origin: 'fleet_stable_config' }]
-    resolveStartup(layers, 7, undefined, log)
-    resolveStartup(fleet, 7, undefined, log)
+    resolveStartup(layers, undefined, log)
+    resolveStartup(fleet, undefined, log)
 
     const [initialize, resolve] = request.args.map(([input]) => JSON.parse(input))
     assert.strictEqual(initialize.operation, 'initialize')
@@ -227,7 +224,7 @@ describe('resolve startup configuration', () => {
       },
     }))
     const debug = sinon.spy()
-    assert.strictEqual(resolveStartup(layers, 7, undefined, { debug }), undefined)
+    assert.strictEqual(resolveStartup(layers, undefined, { debug }), undefined)
     sinon.assert.calledOnceWithExactly(
       debug,
       'Cannot use the configuration resolver: %s',
@@ -239,7 +236,7 @@ describe('resolve startup configuration', () => {
     const { resolveStartup } = require('../../src/config/startup')
     const log = { debug: sinon.spy(), warn: sinon.spy() }
     const layers = [{ origin: 'remote_config', entries: [{ name: 'DD_TRACE_SAMPLE_RATE', value: 'unparseable' }] }]
-    const result = resolveStartup(layers, DD_MAJOR, undefined, log)
+    const result = resolveStartup(layers, undefined, log)
 
     assert.strictEqual(result.status, 'complete')
     sinon.assert.calledOnceWithExactly(log.warn,
@@ -251,7 +248,7 @@ describe('resolve startup configuration', () => {
       throw new Error('cannot load addon')
     })
     const debug = sinon.spy()
-    const result = resolveStartup(layers, DD_MAJOR, undefined, { debug })
+    const result = resolveStartup(layers, undefined, { debug })
     assert.deepStrictEqual(result.settings[0].resolved?.value, { kind: 'string', value: 'production' })
     sinon.assert.calledOnceWithExactly(debug, 'Cannot use the native configuration resolver: %s', 'cannot load addon')
   })
@@ -271,8 +268,8 @@ describe('resolve startup configuration', () => {
     }
     const { resolveStartup } = startup(() => artifact, () => ({ JsConfigResolver }))
     const debug = sinon.spy()
-    assert.strictEqual(resolveStartup(layers, 7, undefined, { debug }), undefined)
-    assert.strictEqual(resolveStartup(layers, 7, undefined, { debug }).status, 'complete')
+    assert.strictEqual(resolveStartup(layers, undefined, { debug }), undefined)
+    assert.strictEqual(resolveStartup(layers, undefined, { debug }).status, 'complete')
     sinon.assert.calledOnceWithExactly(debug, 'Cannot initialize the configuration resolver: %s', 'constructor failed')
     sinon.assert.calledTwice(construct)
     sinon.assert.calledOnce(request)
@@ -299,7 +296,7 @@ describe('resolve startup configuration', () => {
         }
       },
     }))
-    assert.strictEqual(resolveStartup(layers, 7, transform, { debug }), undefined)
+    assert.strictEqual(resolveStartup(layers, transform, { debug }), undefined)
     sinon.assert.calledOnceWithExactly(transform, 'DD_ENV', { key: 'value' }, 'env_var', false, undefined)
     sinon.assert.calledOnceWithMatch(debug, 'Cannot finish configuration resolution: %s')
   })

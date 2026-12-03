@@ -6,8 +6,6 @@ const { existsSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join, resolve } = require('node:path')
 
-const { DD_MAJOR } = require('../../../../version')
-
 const directory = resolve(__dirname, '../../src/config')
 const addon = join(directory, 'config-core.node')
 
@@ -195,6 +193,19 @@ function exerciseProgrammaticOptions () {
 }
 
 describe('direct libdatadog configuration', () => {
+  it('skips configuration loading in a Jest worker', () => {
+    const result = spawnSync(process.execPath, ['-e', `
+      const assert = require('node:assert/strict')
+      const { join } = require('node:path')
+      const directory = process.argv[1]
+      globalThis.jest = {}
+      assert.strictEqual(require(join(directory, '../../../..')).constructor.name, 'NoopProxy')
+      assert.strictEqual(join(directory, 'helper.js') in require.cache, false)
+    `, directory], { encoding: 'utf8', env: {} })
+    assert.ifError(result.error)
+    assert.strictEqual(result.status, 0, result.stderr)
+  })
+
   it('keeps the tracer inactive when Node disables both transports', () => {
     const result = spawnSync(process.execPath, [
       '--jitless',
@@ -281,13 +292,12 @@ describe('direct libdatadog configuration', () => {
         const snapshot = resolveInitialConfig({
           environment: { DD_ENV: 'permission-mode' },
           reportInvalid: false,
-        }, Number(process.argv[3]))
+        })
         assert.strictEqual(usedWasm, true)
         assert.deepStrictEqual(snapshot.settings[0].resolved.value, { kind: 'string', value: 'permission-mode' })
       `,
       join(directory, 'startup.js'),
       join(directory, 'wasm-resolver.js'),
-      String(DD_MAJOR),
     ], { encoding: 'utf8' })
     assert.ifError(result.error)
     assert.strictEqual(result.status, 0, result.stderr)

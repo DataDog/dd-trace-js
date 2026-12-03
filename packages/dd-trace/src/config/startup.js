@@ -61,7 +61,6 @@ const directory = typeof __dirname === 'undefined' ? undefined : __dirname
  *   request: (request: Buffer) => Buffer,
  * }} NativeResolver
  * @typedef {{
- *   major: number,
  *   manifest?: string,
  *   bindings: object[],
  *   catalog: Catalog,
@@ -69,7 +68,7 @@ const directory = typeof __dirname === 'undefined' ? undefined : __dirname
  *   hostDefaults?: Record<string, WireValue>,
  * }} CoreManifestMetadata
  * @typedef {{ config?: CoreManifestMetadata, failure?: Error }} CoreArtifacts
- * @typedef {{ major: number, resolver: NativeResolver, depth: number, schemaReady: boolean,
+ * @typedef {{ resolver: NativeResolver, depth: number, schemaReady: boolean,
  *   stableConfig?: StableConfigInfo }} ResolverState
  */
 
@@ -96,13 +95,12 @@ const bootstrapLog = {
   },
 }
 
-/** @param {number} major */
-function loadCoreArtifacts (major) {
+function loadCoreArtifacts () {
   if (directory !== undefined) {
     try {
       /** @type {CoreManifestMetadata} */
       const config = JSON.parse(readFileSync(join(directory, 'core-config-transforms.json'), 'utf8'))
-      if (config.major === major && config.catalog) {
+      if (config.catalog) {
         return { config }
       }
     } catch (error) {
@@ -112,8 +110,8 @@ function loadCoreArtifacts (major) {
     }
   }
   const prepareManifest = require('./prepare-core-manifest')
-  const source = structuredClone(require('./supported-configurations.json'))
-  const { manifest, hostTransforms: bindings } = prepareManifest(source, major)
+  const source = require('./supported-configurations.json')
+  const { manifest, hostTransforms: bindings } = prepareManifest(source)
   const resolver = openResolver()
   if (!resolver) return {}
 
@@ -127,20 +125,19 @@ function loadCoreArtifacts (major) {
     if (reply.status !== 'schema') {
       throw new Error('The core returned an unexpected schema reply')
     }
-    layersResolver = { major, resolver, depth: -1, schemaReady: true }
-    return { config: { major, manifest: json, bindings, catalog: reply.catalog } }
+    layersResolver = { resolver, depth: -1, schemaReady: true }
+    return { config: { manifest: json, bindings, catalog: reply.catalog } }
   } catch (failure) {
     return { failure }
   }
 }
 
 /**
- * @param {number} major
  * @returns {CoreArtifacts}
  */
-function getCoreArtifacts (major) {
-  if (!artifacts || artifacts.config?.major !== major) {
-    artifacts = loadCoreArtifacts(major)
+function getCoreArtifacts () {
+  if (!artifacts?.config) {
+    artifacts = loadCoreArtifacts()
   }
   return artifacts
 }
@@ -205,18 +202,6 @@ function request (resolver, body) {
 }
 
 /**
- * @param {number} major
- * @param {StartupLogger} log
- */
-function startupConfig (major, log) {
-  const { config, failure } = getCoreArtifacts(major)
-  if (failure) {
-    log.debug('Cannot load the prepared configuration manifest: %s', failure.message)
-  }
-  return config
-}
-
-/**
  * @param {StartupLogger} log
  */
 function getResolverFactory (log) {
@@ -244,10 +229,9 @@ function getResolverFactory (log) {
   return ConfigResolver
 }
 
-/** @param {number} major */
-function hasConfigTransport (major) {
-  if (layersResolver?.major === major && layersResolver.schemaReady) return true
-  return resolveInitialConfig({ lookup: 'DD_TRACE_ENABLED', reportInvalid: false }, major) !== undefined
+function hasConfigTransport () {
+  return layersResolver?.schemaReady === true ||
+    resolveInitialConfig({ lookup: 'DD_TRACE_ENABLED', reportInvalid: false }) !== undefined
 }
 
 /**
@@ -266,18 +250,17 @@ function openResolver (log = bootstrapLog) {
 }
 
 /**
- * @param {number} major
  * @param {() => typeof process.env} readEnvironment
  */
-function readStableConfig (major, readEnvironment) {
-  if (layersResolver?.major === major && layersResolver.stableConfig) return layersResolver.stableConfig
+function readStableConfig (readEnvironment) {
+  if (layersResolver?.stableConfig) return layersResolver.stableConfig
   if (loadingStableConfig) return
 
   // The serverless module can read configuration during initialization.
   loadingStableConfig = true
   try {
     const { IS_SERVERLESS } = require('../serverless')
-    return useResolver(major, bootstrapLog, (resolver, _, state) => {
+    return useResolver(bootstrapLog, (resolver, _, state) => {
       let reply
       try {
         if (!IS_SERVERLESS) {
@@ -310,12 +293,11 @@ function readStableConfig (major, readEnvironment) {
  * @param {StartupHost & { environment?: Record<string, string | undefined>, options?: StartEntry[],
  *   includeStable?: boolean,
  *   lookup?: string, reportInvalid?: boolean }} input
- * @param {number} major
  * @param {HostTransformer} [transform]
  * @param {StartupLogger} log
  */
-function resolveInitialConfig (input, major, transform, log = bootstrapLog) {
-  return useResolver(major, log, (resolver, manifest) => {
+function resolveInitialConfig (input, transform, log = bootstrapLog) {
+  return useResolver(log, (resolver, manifest) => {
     return resolveRequest(resolver, {
       ...manifest,
       operation: 'resolve_startup',
@@ -341,10 +323,9 @@ function resolveInitialConfig (input, major, transform, log = bootstrapLog) {
  * @param {string} name
  * @param {typeof process.env | undefined} environment
  * @param {boolean} includeStable
- * @param {number} major
  */
-function resolveRawEnvironment (name, environment, includeStable, major) {
-  const reply = queryResolver(major, {
+function resolveRawEnvironment (name, environment, includeStable) {
+  const reply = queryResolver({
     operation: 'resolve_startup',
     lookup: name,
     raw_lookup: true,
@@ -357,11 +338,10 @@ function resolveRawEnvironment (name, environment, includeStable, major) {
 /**
  * @param {typeof process.env} environment
  * @param {boolean} internalOnly
- * @param {number} major
  */
-function projectEnvironment (environment, internalOnly, major) {
+function projectEnvironment (environment, internalOnly) {
   const entries = Object.entries(environment)
-  const reply = queryResolver(major, {
+  const reply = queryResolver({
     operation: 'project_environment',
     names: Object.fromEntries(entries.map(([name, value]) => [name, value !== undefined])),
     internal_only: internalOnly,
@@ -373,11 +353,10 @@ function projectEnvironment (environment, internalOnly, major) {
 }
 
 /**
- * @param {number} major
  * @param {object} body
  */
-function queryResolver (major, body) {
-  return useResolver(major, bootstrapLog, (resolver, manifest) => {
+function queryResolver (body) {
+  return useResolver(bootstrapLog, (resolver, manifest) => {
     try {
       return request(resolver, { ...manifest, retain_schema: manifest !== undefined || undefined, ...body })
     } catch (error) {
@@ -465,16 +444,15 @@ function resetResolver (resolver, log) {
 
 /**
  * @param {StartLayer[]} layers
- * @param {number} major
  * @param {HostTransformer | undefined} transform
  * @param {StartupLogger} log
  * @param {StartupHost['report']} [report]
  */
-function resolveStartup (layers, major, transform, log = bootstrapLog, report) {
+function resolveStartup (layers, transform, log = bootstrapLog, report) {
   if (layers.every(({ entries }) => entries.length === 0)) {
     return
   }
-  return useResolver(major, log, (resolver, manifest) => resolveRequest(resolver, {
+  return useResolver(log, (resolver, manifest) => resolveRequest(resolver, {
     ...manifest,
     operation: manifest ? 'initialize' : 'resolve',
     resolved_only: true,
@@ -485,22 +463,22 @@ function resolveStartup (layers, major, transform, log = bootstrapLog, report) {
 }
 
 /**
- * @param {number} major
  * @param {StartupLogger} log
  * @template T
  * @param {(resolver: NativeResolver, manifest: { manifest: object, host_transforms: object[] } |
  *   undefined, state: ResolverState) => T} resolve
  * @param {boolean} [compile]
  */
-function useResolver (major, log, resolve, compile = true) {
-  const config = startupConfig(major, log)
+function useResolver (log, resolve, compile = true) {
+  const { config, failure } = getCoreArtifacts()
+  if (failure) log.debug('Cannot load the prepared configuration manifest: %s', failure.message)
   if (!config) return
 
   let state = layersResolver
-  if (state?.major !== major) {
+  if (state === undefined) {
     const resolver = openResolver(log)
     if (!resolver) return
-    state = layersResolver = { major, resolver, depth: -1, schemaReady: false }
+    state = layersResolver = { resolver, depth: -1, schemaReady: false }
   }
   const manifest = compile && !state.schemaReady
     ? {
@@ -522,11 +500,10 @@ function useResolver (major, log, resolve, compile = true) {
 }
 
 /**
- * @param {number} major
  * @param {HostTransformer} transform
  */
-function resolveDefaults (major, transform) {
-  return useResolver(major, bootstrapLog, (resolver, manifest) => resolveRequest(resolver, {
+function resolveDefaults (transform) {
+  return useResolver(bootstrapLog, (resolver, manifest) => resolveRequest(resolver, {
     ...manifest,
     operation: manifest ? 'initialize' : 'resolve',
     inputs: {},

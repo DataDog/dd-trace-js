@@ -6,7 +6,6 @@ const { resolve } = require('node:path')
 const prepareManifest = require('../../packages/dd-trace/src/config/prepare-core-manifest')
 const { request } = require('../../packages/dd-trace/src/config/startup')
 const WasmConfigResolver = require('../../packages/dd-trace/src/config/wasm-resolver')
-const { DD_MAJOR } = require('../../version')
 
 const directory = resolve(__dirname, '../../packages/dd-trace/src/config')
 const resolver = new WasmConfigResolver()
@@ -14,18 +13,18 @@ const source = JSON.parse(readFileSync(resolve(directory, 'supported-configurati
 const { manifest, hostTransforms } = prepareManifest(source)
 
 const manifestPath = resolve(directory, 'supported-configurations.prepared.json')
-writeFileSync(manifestPath, JSON.stringify(manifest))
+const prepared = JSON.stringify(manifest)
 const compiled = request(resolver, {
   operation: 'compile',
-  manifest: { kind: 'path', value: manifestPath },
+  manifest: { kind: 'json', value: prepared },
   host_transforms: hostTransforms,
 })
 if (compiled.status !== 'schema') {
   throw new Error('The core did not return a compiled schema')
 }
 const { defaults, hostDefaults } = compileDefaults()
+writeFileSync(manifestPath, prepared)
 writeFileSync(resolve(directory, 'core-config-transforms.json'), JSON.stringify({
-  major: DD_MAJOR,
   bindings: hostTransforms,
   catalog: compiled.catalog,
   defaults,

@@ -80,14 +80,22 @@ describe('Config', () => {
 
     const loadServerless = proxyquire.noPreserveCache()
     const serverless = loadServerless('../../src/serverless', {})
+    const stubs = { '../serverless': serverless }
+    if (ddMajor !== DD_MAJOR) {
+      const source = structuredClone(require('../../src/config/supported-configurations.json'))
+      applyConfigOverrides(source.supportedConfigurations, ddMajor)
+      stubs['./supported-configurations.json'] = source
+      stubs['node:fs'] = {
+        readFileSync () {
+          throw Object.assign(new Error('Use the release fixture manifest'), { code: 'ENOENT' })
+        },
+      }
+    }
     const loadStartup = proxyquire.noPreserveCache()
-    const startup = loadStartup('../../src/config/startup', {
-      '../serverless': serverless,
-    })
+    const startup = loadStartup('../../src/config/startup', stubs)
     const loadHelper = proxyquire.noPreserveCache()
     const configHelper = loadHelper('../../src/config/helper', {
       './startup': startup,
-      '../../../../version': { DD_MAJOR: ddMajor },
     })
     log = proxyquire('../../src/log', { '../config/helper': configHelper })
     sinon.spy(log, 'info')
@@ -96,16 +104,11 @@ describe('Config', () => {
     logWriter = { warn: sinon.stub() }
     const loadParsers = proxyquire.noPreserveCache()
     const parsers = loadParsers('../../src/config/parsers', {})
-    const loadSupportedConfigurations = proxyquire.noPreserveCache()
-    const supportedConfigurations = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
-    applyConfigOverrides(supportedConfigurations.supportedConfigurations, ddMajor)
     const loadDefaults = proxyquire.noPreserveCache()
     const configDefaults = loadDefaults('../../src/config/defaults', {
-      './supported-configurations.json': supportedConfigurations,
       '../log': log,
       './parsers': parsers,
       './startup': startup,
-      '../../../../version': { DD_MAJOR: ddMajor },
     })
     const loadConfig = proxyquire.noPreserveCache()
     const createConfig = loadConfig('../../src/config', {
@@ -119,7 +122,6 @@ describe('Config', () => {
       './startup': startup,
       ...(logChannels && { '../log/channels': logChannels }),
       '../pkg': pkg,
-      '../../../../version': { DD_MAJOR: ddMajor },
     })
     return createConfig(options)
   }
@@ -3880,19 +3882,19 @@ describe('Config', () => {
     })
   })
 
-  it('should accept legacy "b3 single header" propagation style', () => {
-    process.env.DD_TRACE_PROPAGATION_STYLE = 'B3 single header'
+  for (const name of ['DD_TRACE_PROPAGATION_STYLE', 'OTEL_PROPAGATORS']) {
+    it(`uses the release propagation spelling for ${name}`, () => {
+      process.env[name] = 'B3 single header'
 
-    const config = getConfig()
+      const v5 = getConfig(undefined, { ddMajor: 5 })
+      assert.deepStrictEqual(v5.tracePropagationStyle.extract, ['b3 single header'])
+      assert.deepStrictEqual(v5.tracePropagationStyle.inject, ['b3 single header'])
 
-    if (DD_MAJOR < 6) {
-      assert.deepStrictEqual(config.tracePropagationStyle.extract, ['b3 single header'])
-      assert.deepStrictEqual(config.tracePropagationStyle.inject, ['b3 single header'])
-    } else {
-      assert.deepStrictEqual(config.tracePropagationStyle.extract, ['b3'])
-      assert.deepStrictEqual(config.tracePropagationStyle.inject, ['b3'])
-    }
-  })
+      const v6 = getConfig(undefined, { ddMajor: 6 })
+      assert.deepStrictEqual(v6.tracePropagationStyle.extract, ['b3'])
+      assert.deepStrictEqual(v6.tracePropagationStyle.inject, ['b3'])
+    })
+  }
 
   it('should prioritize specific propagation style over shared propagation style env vars', () => {
     process.env.DD_TRACE_PROPAGATION_STYLE_EXTRACT = 'datadog,tracecontext'
@@ -8532,7 +8534,6 @@ rules:
         'node:fs': fs,
         './helper': configHelper,
         '../pkg': pkg,
-        '../../../../version': { DD_MAJOR },
         '../../../../vendor/dist/crypto-randomuuid': uuid,
       })
     }

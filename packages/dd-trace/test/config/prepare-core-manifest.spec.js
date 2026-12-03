@@ -33,6 +33,19 @@ describe('prepare the libdatadog configuration manifest', () => {
       ?.includes('experimental.iast.securityControlsConfiguration'))
   })
 
+  it('can apply the legacy release overlay repeatedly', () => {
+    const source = JSON.parse(readFileSync(sourcePath, 'utf8'))
+    applyConfigOverrides(source.supportedConfigurations, 5)
+    const effective = structuredClone(source)
+    applyConfigOverrides(source.supportedConfigurations, 5)
+    assert.deepStrictEqual(source, effective)
+    const [securityControls] = source.supportedConfigurations.DD_IAST_SECURITY_CONTROLS_CONFIGURATION
+    assert.deepStrictEqual(securityControls.configurationNames, [
+      'iast.securityControlsConfiguration',
+      'experimental.iast.securityControlsConfiguration',
+    ])
+  })
+
   it('preserves regexp validation for the IAST sampling default', () => {
     const { manifest } = prepare(6)
     const [rule] = manifest.supportedConfigurations.DD_IAST_REQUEST_SAMPLING
@@ -69,11 +82,15 @@ describe('prepare the libdatadog configuration manifest', () => {
     const fixture = mkdtempSync(join(tmpdir(), 'dd-trace-prepare-config-'))
     const root = resolve(__dirname, '../../../..')
     const script = 'scripts/release/prepare-core-config.js'
+    const applyOverrides = 'scripts/release/apply-config-overrides.js'
     const configDirectory = 'packages/dd-trace/src/config'
     const files = [
       'package.json',
-      'version.js',
       script,
+      applyOverrides,
+      'scripts/release/config-overrides-v5.json',
+      'scripts/release/config-overrides-v7.json',
+      'version.js',
       ...['prepare-core-manifest.js', 'startup.js', 'supported-configurations.json',
         'wasm-resolver.js']
         .map(name => join(configDirectory, name)),
@@ -86,10 +103,12 @@ describe('prepare the libdatadog configuration manifest', () => {
       }
 
       const asset = join(configDirectory, 'config-core-wasm.json')
-      const runPrepack = () => spawnSync(process.execPath, [script], {
-        cwd: fixture,
-        encoding: 'utf8',
-      })
+      const runPrepack = () => {
+        const options = { cwd: fixture, encoding: 'utf8' }
+        const overrides = spawnSync(process.execPath, [applyOverrides], options)
+        assert.strictEqual(overrides.status, 0, overrides.stderr)
+        return spawnSync(process.execPath, [script], options)
+      }
       const missing = runPrepack()
       assert.strictEqual(missing.status, 1)
       assert.match(missing.stderr, /Cannot find module '\.\/config-core-wasm\.json'/)
@@ -98,9 +117,36 @@ describe('prepare the libdatadog configuration manifest', () => {
       assert.strictEqual(withoutAddon.status, 0, withoutAddon.stderr)
       const metadata = JSON.parse(readFileSync(join(fixture, configDirectory, 'core-config-transforms.json'), 'utf8'))
       assert.deepStrictEqual(metadata.defaults.DD_TRACE_ENABLED, { kind: 'boolean', value: true })
+      assert.strictEqual(Object.hasOwn(metadata, 'major'), false)
       const manifestPath = join(fixture, configDirectory, 'supported-configurations.prepared.json')
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
       assert.strictEqual(manifest.version, '2')
+
+      const packagePath = join(fixture, 'package.json')
+      const release = JSON.parse(readFileSync(packagePath, 'utf8'))
+      release.version = '5.126.0'
+      writeFileSync(packagePath, JSON.stringify(release))
+      const packagedManifestPath = join(fixture, configDirectory, 'supported-configurations.json')
+      copyFileSync(sourcePath, packagedManifestPath)
+      const legacy = runPrepack()
+      assert.strictEqual(legacy.status, 0, legacy.stderr)
+      const legacySource = JSON.parse(readFileSync(packagedManifestPath, 'utf8'))
+      assert.strictEqual(legacySource.supportedConfigurations.DD_TRACE_STARTUP_LOGS[0].default, 'false')
+      assert.ok(legacySource.supportedConfigurations.DD_PROFILING_EXPERIMENTAL_CPU_ENABLED)
+
+      const project = () => spawnSync(process.execPath, ['-e', `
+        const assert = require('node:assert/strict')
+        const { projectEnvironment } = require('./${configDirectory}/startup')
+        assert.deepStrictEqual(projectEnvironment({ DD_PROFILING_EXPERIMENTAL_CPU_ENABLED: 'true' }, true), {
+          DD_PROFILING_CPU_ENABLED: 'true',
+        })
+      `], { cwd: fixture, encoding: 'utf8' })
+      const fileBacked = project()
+      assert.strictEqual(fileBacked.status, 0, fileBacked.stderr)
+
+      rmSync(join(fixture, configDirectory, 'core-config-transforms.json'))
+      const inline = project()
+      assert.strictEqual(inline.status, 0, inline.stderr)
 
       writeFileSync(join(fixture, asset), JSON.stringify({ module: Buffer.from('invalid').toString('base64') }))
       const brokenWasm = runPrepack()

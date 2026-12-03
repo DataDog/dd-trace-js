@@ -54,9 +54,14 @@ function withFixture (major, test, hooks) {
     for (const file of [
       'index.d.ts',
       'index.d.v5.ts',
+      'packages/dd-trace/src/config/config-core-wasm.json',
+      'packages/dd-trace/src/config/prepare-core-manifest.js',
+      'packages/dd-trace/src/config/startup.js',
+      'packages/dd-trace/src/config/wasm-resolver.js',
       'scripts/release/apply-config-overrides.js',
       'scripts/release/config-overrides-v5.json',
       'scripts/release/config-overrides-v7.json',
+      'scripts/release/prepare-core-config.js',
       'scripts/release/swap-v5-types.js',
       'version.js',
     ]) {

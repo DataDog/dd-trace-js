@@ -18,7 +18,7 @@
  */
 
 /**
- * @param {SupportedConfigurationsJson} source A freshly loaded manifest.
+ * @param {SupportedConfigurationsJson} source
  */
 function prepareManifest (source) {
   const { supportedConfigurations } = source

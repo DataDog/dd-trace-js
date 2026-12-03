@@ -53,7 +53,12 @@
     "DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED": ["DD_TRACE_EXPERIMENTAL_RUNTIME_ID_ENABLED"]
   },
   "defaults": {
+    "DD_ENABLE_NX_SERVICE_NAME": "false",
     "DD_TRACE_STARTUP_LOGS": "false"
+  },
+  "transforms": {
+    "DD_TRACE_PROPAGATION_STYLE": "validateLegacyPropagationStyles",
+    "OTEL_PROPAGATORS": "validateLegacyOtelPropagators"
   },
   "entries": {
     "DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED": [
