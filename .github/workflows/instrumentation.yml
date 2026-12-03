@@ -199,6 +199,8 @@ jobs:
       # Serial node-gyp make: the package's source-build fallback (used when the prebuilt binary download fails)
       # races on librdkafka/config.h under parallel make. bun sets JOBS to the CPU count unless already set.
       JOBS: 1
+      # TEMPORARY, DO NOT MERGE: skip the prebuilt download to prove the source build works with JOBS=1
+      npm_config_build_from_source: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/node
