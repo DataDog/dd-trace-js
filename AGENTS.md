@@ -187,4 +187,3 @@ Use `dc-polyfill` for production diagnostic-channel imports. Do not import `node
 
 For vendored rspack dependencies, run Bun from `vendor/`; generated bundles are written under
 `packages/node_modules/`.
-<!-- temporary: trigger llm validation -->
