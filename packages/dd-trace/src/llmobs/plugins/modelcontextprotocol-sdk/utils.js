@@ -145,14 +145,16 @@ function getClientInfo (envelope, server) {
 }
 
 /**
- * SDK 2.x handlers get the HTTP request as `http.req`, and SDK 1.x requests carry the headers as `requestInfo`.
+ * SDK 2.x handlers get the HTTP request as `http.req`, and SDK 1.x requests carry the headers as `requestInfo`. An SDK
+ * 1.x server on the SDK 2.x HTTP transport (as with fastmcp) gets the request as `request`.
  *
  * @param {{ http?: { req?: { headers?: { get?: (name: string) => string | null } } },
+ *   request?: { headers?: { get?: (name: string) => string | null } },
  *   requestInfo?: { headers?: Record<string, string | string[] | undefined> } }} [extra]
  * @returns {string | undefined}
  */
 function getUserAgent (extra) {
-  const headers = extra?.http?.req?.headers
+  const headers = extra?.http?.req?.headers ?? extra?.request?.headers
   if (typeof headers?.get === 'function') return headers.get('user-agent') ?? undefined
   const value = extra?.requestInfo?.headers?.['user-agent']
   return Array.isArray(value) ? value[0] : value

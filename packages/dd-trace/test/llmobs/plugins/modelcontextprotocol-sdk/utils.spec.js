@@ -48,6 +48,11 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
       assert.equal(getUserAgent({ http: { req } }), 'claude-code/2.1.0')
     })
 
+    it('reads the request of the SDK 2.x HTTP transport on an SDK 1.x server', () => {
+      const request = new Request('http://localhost/mcp', { headers: { 'User-Agent': 'codex-mcp-client/0.172.0' } })
+      assert.equal(getUserAgent({ request }), 'codex-mcp-client/0.172.0')
+    })
+
     it('reads the SDK 1.x request headers', () => {
       assert.equal(getUserAgent({ requestInfo: { headers: { 'user-agent': 'Cursor/2.0.0' } } }), 'Cursor/2.0.0')
       assert.equal(getUserAgent({ requestInfo: { headers: { 'user-agent': ['codex-mcp-client/0.1', 'x'] } } }),
