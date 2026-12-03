@@ -1,5 +1,4 @@
 'use strict'
-
 const fs = require('node:fs')
 const os = require('node:os')
 const { URL, format } = require('node:url')
@@ -10,7 +9,7 @@ const exporters = require('../../../../ext/exporters')
 const createRfdc = require('../../../../vendor/dist/rfdc')
 const uuid = require('../../../../vendor/dist/crypto-randomuuid') // we need to keep the old uuid dep because of cypress
 const set = require('../../../datadog-core/src/utils/src/set')
-const { DD_MAJOR, NODE_MAJOR } = require('../../../../version')
+const { NODE_MAJOR } = require('../../../../version')
 const log = require('../log')
 const { warn } = require('../log/writer')
 const pkg = require('../pkg')
@@ -34,22 +33,30 @@ const ConfigBase = require('./config-base')
 const {
   getConfiguredEnvName,
   getEnvironmentVariable,
-  getEnvironmentVariables,
-  getStableConfigSources,
+  getStableConfig,
+  getStartupEnvironment,
   getValueFromEnvSources,
 } = require('./helper')
 const {
   defaults,
   fallbackConfigurations,
-  configurationsTable,
+  getConfiguration,
+  getTransformer,
+  transformValue,
   optionsTable,
   configWithOrigin,
   parseErrors,
+  reportConfiguration,
   generateTelemetry,
   warnInvalidValue,
 } = require('./defaults')
 const { normalizeService } = require('./normalize-service')
-const { programmaticTypeCoercions, transformers } = require('./parsers')
+const { hostOptionTypes, transformers } = require('./parsers')
+const {
+  decodeValue,
+  resolveInitialConfig,
+  resolveStartup,
+} = require('./startup')
 
 const rfdc = createRfdc({
   proto: false,
@@ -96,7 +103,8 @@ const tracerMetrics = telemetryMetrics.manager.namespace('tracers')
  * @typedef {import('./config-types').ConfigurationOption} ConfigurationOption
  * @typedef {{
  *   value: import('./config-types').ConfigPathValue<ConfigPath>,
- *   source: TelemetrySource
+ *   source: TelemetrySource,
+ *   configId?: string,
  * }} TrackedConfigEntry
  * @typedef {{
  *   baseValuesByPath: Partial<Record<ConfigPath, TrackedConfigEntry>>,
@@ -115,6 +123,7 @@ const configUpdateChannel = channel('datadog:config:update')
 // An entry that is undefined means it is the default value.
 /** @type {Map<ConfigPath, TelemetrySource>} */
 const trackedConfigOrigins = new Map()
+const emptyOptions = Object.freeze({})
 
 // ChangeTracker tracks the changes to the config up to programmatic options (code).
 /** @type {ChangeTracker} */
@@ -132,8 +141,12 @@ function undo (config, source) {
   for (const name of changeTracker[source]) {
     if (trackedConfigOrigins.get(name) !== source) continue
 
-    const entry = changeTracker.baseValuesByPath[name] ?? { source: 'default', value: defaults[name] }
-    setAndTrack(config, name, entry.value, undefined, entry.source)
+    const entry = changeTracker.baseValuesByPath[name] ?? {
+      source: 'default',
+      value: defaults[name],
+      configId: undefined,
+    }
+    setAndTrack(config, name, entry.value, entry.source, entry.configId)
   }
 }
 
@@ -158,42 +171,151 @@ function get (object, path) {
  * @template {ConfigPath} TPath
  * @param {TPath} name
  * @param {import('./config-types').ConfigPathValue<TPath>} value
- * @param {unknown} [rawValue]
  * @param {TelemetrySource} [source]
+ * @param {string} [configId]
  */
-function setAndTrack (config, name, value, rawValue = value, source = 'calculated') {
+function setAndTrack (config, name, value, source = 'calculated', configId) {
+  if (applySetting(config, name, value, source, configId)) {
+    generateTelemetry(value, source, name, configId)
+  }
+}
+
+/**
+ * @param {Config} config
+ * @template {ConfigPath} TPath
+ * @param {TPath} name
+ * @param {import('./config-types').ConfigPathValue<TPath>} value
+ * @param {TelemetrySource} source
+ * @param {string} [configId]
+ */
+function applySetting (config, name, value, source, configId) {
   // envs can not be undefined
   if (value == null) {
     // TODO: This works as before while ignoring undefined programmatic options is not ideal.
     if (source !== 'default') {
-      if (rawValue !== value) {
-        generateTelemetry(rawValue, source, name)
-      }
-      return
+      return false
     }
   } else if (source === 'calculated' || source === 'remote_config') {
     if (source === 'calculated' && value === get(config, name)) {
-      return
+      return false
     }
     changeTracker[source].add(name)
   } else {
-    // Programmatic-only options (e.g. logger, lookup, plugins) have no row in
-    // `configurationsTable` and hold opaque user-supplied references that may
-    // carry cycles or non-plain prototypes — for example a winston Logger
-    // extends a Transform stream. Use a reference for these instead of cloning.
-    const copy = typeof value === 'object' && value !== null && name in configurationsTable
+    // Host-only options can hold cyclic references, such as a winston Logger.
+    const setting = getConfiguration(name)
+    const copy = typeof value === 'object' && value !== null && setting && !setting.programmatic_only
       ? rfdc(value)
       : value
-    changeTracker.baseValuesByPath[name] = { value: copy, source }
+    changeTracker.baseValuesByPath[name] = { value: copy, source, configId }
   }
   set(config, name, value)
 
-  generateTelemetry(rawValue, source, name)
   if (source === 'default') {
     trackedConfigOrigins.delete(name)
   } else {
     trackedConfigOrigins.set(name, source)
   }
+  return true
+}
+
+/**
+ * @param {string} name
+ * @param {unknown} value
+ * @param {import('./startup').CoreOrigin} origin
+ * @param {boolean} [_opaque]
+ * @param {string} [inputName]
+ */
+function transformEnvironment (name, value, origin, _opaque, inputName) {
+  const transform = getTransformer(name)
+  return transform?.(value, inputName ?? name, origin)
+}
+
+/**
+ * @param {string} kind
+ * @param {unknown} value
+ * @returns {import('./startup').StartEntry['value'] | undefined}
+ */
+function encodePortableOption (kind, value) {
+  const numeric = kind === 'decimal' || kind === 'int'
+  if (!numeric && kind !== 'boolean' && kind !== 'string') {
+    return
+  }
+  if (numeric && typeof value === 'number') {
+    // JSON.stringify loses signed zero and writes non-finite numbers as null.
+    if (Object.is(value, -0)) return '-0'
+    if (!Number.isFinite(value)) return String(value)
+  }
+  return typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number' ? value : null
+}
+
+/**
+ * @param {Iterable<string>} properties
+ * @param {unknown} value
+ */
+function hasNestedOptions (properties, value) {
+  if (typeof value === 'object' && value !== null) {
+    for (const property of properties) {
+      if (Object.hasOwn(value, property)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/** @typedef {{ setting: string, kind: string, name: string, value: unknown }} StartupOption */
+
+/**
+ * @param {object} options
+ * @param {import('./startup').StartEntry[]} entries
+ * @param {{ hostValues: StartupOption[], originalOptions: Map<string, unknown> }} host
+ * @param {string} [root]
+ */
+function collectOptions (options, entries, host, root = '') {
+  for (const [name, value] of Object.entries(options)) {
+    const fullName = root ? `${root}.${name}` : name
+    const route = optionsTable[fullName]
+    const setting = route?.setting
+    if (route?.children) {
+      if (hasNestedOptions(route.children, value)) {
+        collectOptions(value, entries, host, fullName)
+        continue
+      }
+      if (!setting && fullName === 'tracePropagationStyle') {
+        collectOptions({ inject: value, extract: value }, entries, host, fullName)
+        continue
+      }
+    }
+    if (!setting) {
+      log.warn('Unknown option %s with value %o', fullName, value)
+    } else if (value !== undefined) {
+      const kind = getConfiguration(setting).kind
+      host.originalOptions.set(fullName, value)
+      const encoded = encodePortableOption(kind, value)
+      entries.push({
+        name: fullName,
+        value: encoded === undefined
+          ? { kind: 'host', value: host.hostValues.push({ setting, kind, name: fullName, value }) - 1 }
+          : encoded,
+      })
+    }
+  }
+}
+
+/**
+ * @param {StartupOption} option
+ * @param {import('./startup').CoreOrigin} origin
+ */
+function transformProgrammaticOption ({ setting, kind, name, value }, origin) {
+  const type = kind === 'host'
+    ? ({ lookup: 'FUNCTION', logger: 'MAP', 'featureFlags.flagSelection': 'PASSTHROUGH' })[setting]
+    : kind.toUpperCase()
+  const coerced = hostOptionTypes[type]?.(value)
+  if (coerced === undefined && value !== undefined) {
+    warnInvalidValue(value, name, origin, `Invalid ${type} input`)
+  }
+  const transform = setting === 'logger' ? transformers.logger : getTransformer(setting)
+  return coerced !== undefined && transform ? transform(coerced, name, origin) : coerced
 }
 
 module.exports = getConfig
@@ -222,15 +344,11 @@ class Config extends ConfigBase {
   /**
    * @param {TracerOptions} [options]
    */
-  constructor (options = {}) {
+  constructor (options = emptyOptions) {
     super()
 
-    const configEnvSources = getStableConfigSources()
-    this.stableConfig = {
-      fleetEntries: configEnvSources.fleetStableConfig ?? {},
-      localEntries: configEnvSources.localStableConfig ?? {},
-      warnings: configEnvSources.stableConfigWarnings,
-    }
+    const environment = getStartupEnvironment()
+    const stable = getStableConfig(() => environment)
 
     // Configure the logger first so it can be used to warn about other configs
     // TODO: Implement auto buffering of inside of log module before first
@@ -243,28 +361,18 @@ class Config extends ConfigBase {
     this.debug = log.configure(options)
 
     // Process stable config warnings, if any
-    const stableConfigWarnings = this.stableConfig?.warnings
-    if (stableConfigWarnings) {
-      for (const warning of stableConfigWarnings) {
-        log.warn(warning)
-      }
+    if (stable) {
+      for (const warning of stable.warnings) log.warn(warning)
     }
 
     this.#applyDefaults()
-    // TODO: Update origin documentation to list all valid sources. Add local_stable_config and fleet_stable_config.
-    this.#applyEnvs(getEnvironmentVariables(this.stableConfig.localEntries, true), 'local_stable_config')
-    this.#applyEnvs(getEnvironmentVariables(undefined, true), 'env_var')
-    this.#applyEnvs(getEnvironmentVariables(this.stableConfig.fleetEntries, true), 'fleet_stable_config')
-
-    // Experimental options are applied first, so they can be overridden by non-experimental options.
-    // TODO: When using programmatic options, check if there is a higher
-    // priority name in the same options object. Use the highest priority name.
-    const { experimental, ...rest } = options
-    if (experimental) {
-      // @ts-expect-error - Difficult to type this correctly.
-      this.#applyOptions(experimental, 'experimental')
-    }
-    this.#applyOptions(rest)
+    const snapshot = resolveInitialConfig({
+      environment,
+      includeStable: stable !== undefined,
+      report: reportConfiguration,
+    }, transformEnvironment, log)
+    if (snapshot) this.#applyStartupSnapshot(snapshot)
+    if (options !== emptyOptions) this.#applyProgrammaticOptions(options)
     this.#applyCalculated()
 
     warnWrongOtelSettings()
@@ -279,77 +387,57 @@ class Config extends ConfigBase {
   }
 
   /**
-   * @param {import('./helper').TracerEnv} envs
-   * @param {'env_var' | 'local_stable_config' | 'fleet_stable_config' | 'remote_config'} source
+   * @param {TracerOptions} options
    */
-  #applyEnvs (envs, source) {
-    for (const [name, value] of Object.entries(envs)) {
-      const entry = configurationsTable[name]
-      const parsed = entry.parser(value, name, source)
-      const transformed = parsed !== undefined && entry.transformer ? entry.transformer(parsed, name, source) : parsed
-      const rawValue = transformed !== null && typeof transformed === 'object' ? value : parsed
-      setAndTrack(this, entry.property ?? name, transformed, rawValue, source)
+  #applyProgrammaticOptions ({ experimental, ...options }) {
+    /** @type {import('./startup').StartEntry[]} */
+    const entries = []
+    /** @type {StartupOption[]} */
+    const hostValues = []
+    /** @type {Map<string, unknown>} */
+    const originalOptions = new Map()
+    const host = { hostValues, originalOptions }
+    if (experimental) collectOptions(experimental, entries, host, 'experimental')
+    collectOptions(options, entries, host)
+    const snapshot = resolveStartup([{ origin: 'code', entries }], (name, value, origin, opaque, inputName) => {
+      if (opaque) {
+        const option = /** @type {StartupOption} */ (value)
+        return transformProgrammaticOption(option, origin)
+      }
+      if (typeof value === 'string') {
+        const original = originalOptions.get(/** @type {string} */ (inputName))
+        if (typeof original === 'string' && /[\uD800-\uDFFF]/u.test(original)) {
+          value = original
+        }
+      }
+      return transformEnvironment(name, value, origin, opaque, inputName)
+    }, log, { ...host, report: reportConfiguration })
+
+    if (snapshot) {
+      this.#applyStartupSnapshot(snapshot, originalOptions)
     }
   }
 
   /**
-   * @param {TracerOptions} options
-   * @param {string} [root]
+   * @param {import('./startup').StartupSnapshot} snapshot
+   * @param {Map<string, unknown>} [originalOptions]
    */
-  #applyOptions (options, root = '') {
-    for (const [name, value] of Object.entries(options)) {
-      const fullName = root ? `${root}.${name}` : name
-      let entry = optionsTable[fullName]
-      if (!entry) {
-        log.warn('Unknown option %s with value %o', fullName, value)
-        continue
+  #applyStartupSnapshot (snapshot, originalOptions) {
+    const { settings, hostValues } = snapshot
+    for (const { name, property, resolved } of settings) {
+      const { origin, value: encoded, input_name: inputName, config_id: configId } =
+        /** @type {NonNullable<typeof resolved> & { input_name: string }} */ (resolved)
+      const original = originalOptions?.get(inputName)
+      let value = decodeValue(encoded, hostValues)
+      if (encoded.kind === 'string' && typeof original === 'string' && /[\uD800-\uDFFF]/u.test(original)) {
+        value = transformValue(name, original, origin, false, inputName)
       }
-
-      if (entry.nestedProperties) {
-        let matched = false
-        if (typeof value === 'object' && value !== null) {
-          for (const nestedProperty of entry.nestedProperties) {
-            // WARNING: if the property name might be part of the value we look at, this could conflict!
-            // Defining an option that receives an object as value may not contain a property that is also
-            // potentially a nested property!
-            if (Object.hasOwn(value, nestedProperty)) {
-              this.#applyOptions(value, fullName)
-              matched = true
-              break
-            }
-          }
-        }
-        if (matched) {
-          continue
-        }
-        if (entry.option) {
-          entry = entry.option
-        } else {
-          if (fullName === 'tracePropagationStyle') {
-            // TracePropagationStyle is special. It is a single option that is used to set both inject and extract.
-            // TODO: Consider what to do with this later
-            // @ts-expect-error - Difficult to type this correctly.
-            this.#applyOptions({ inject: value, extract: value }, 'tracePropagationStyle')
-          } else {
-            log.warn('Unknown option %s with value %o', fullName, value)
-          }
-          continue
-        }
-      }
-      const coerced = programmaticTypeCoercions[entry.type](value)
-      if (coerced === undefined && value !== undefined) {
-        warnInvalidValue(value, fullName, 'code', `Invalid ${entry.type} input`)
-      }
-      const transformed = coerced !== undefined && entry.transformer
-        ? entry.transformer(coerced, fullName, 'code')
-        : coerced
-      setAndTrack(this, entry.property ?? name, transformed, value, 'code')
+      applySetting(this, /** @type {ConfigPath} */ (property), value, origin, configId)
     }
   }
 
   /**
    * Set the configuration with SDK_CONFIGURATION remote config settings.
-   * Resolves env-var names via `configurationsTable`, since this payload is keyed by env var name.
    *
    * @param {Partial<Record<import('./helper').SupportedEnvKey, string>>|null} options - Env-var-keyed
    *   configs received via the SDK_CONFIGURATION remote config product, or null to reset all remote configuration
@@ -362,8 +450,18 @@ class Config extends ConfigBase {
     // Special case: if options is null, nothing to apply
     // This happens when all remote configs are removed
     if (options !== null) {
-      // Resolve aliases and drop configs this tracer version doesn't recognize
-      this.#applyEnvs(getEnvironmentVariables(options, true), 'remote_config')
+      const entries = []
+      for (const [name, value] of Object.entries(options)) {
+        if (typeof value === 'string') {
+          entries.push({ name, value })
+        }
+      }
+      const snapshot = resolveStartup(
+        [{ origin: 'remote_config', entries }], transformEnvironment, log, { report: reportConfiguration }
+      )
+      if (snapshot) {
+        this.#applyStartupSnapshot(snapshot)
+      }
     }
 
     this.#applyCalculated()
@@ -603,10 +701,10 @@ class Config extends ConfigBase {
       } else {
         const NX_TASK_TARGET_PROJECT = getEnvironmentVariable('NX_TASK_TARGET_PROJECT')
         if (NX_TASK_TARGET_PROJECT) {
-          if (DD_MAJOR >= 6 || this.DD_ENABLE_NX_SERVICE_NAME) {
+          if (defaults.DD_ENABLE_NX_SERVICE_NAME || this.DD_ENABLE_NX_SERVICE_NAME) {
             setAndTrack(this, 'service', normalizeService(NX_TASK_TARGET_PROJECT) || 'node')
             isServiceNameInferred = true
-          } else if (DD_MAJOR < 6) {
+          } else {
             log.warn(
               // eslint-disable-next-line eslint-rules/eslint-log-printf-style
               'NX_TASK_TARGET_PROJECT is set but no service name was configured. In v6, NX_TASK_TARGET_PROJECT will ' +

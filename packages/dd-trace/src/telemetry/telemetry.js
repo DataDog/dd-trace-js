@@ -374,7 +374,7 @@ function updateIntegrations () {
 let latestConfiguration = []
 
 /**
- * @param {{ name: string, value: ConfigValue, origin: string, seq_id: number }[]} configuration
+ * @param {{ name: string, value: ConfigValue, origin: string, seq_id: number, config_id?: string }[]} configuration
  * @param {import('../config/config-base')} config
  */
 function updateConfig (configuration, config) {

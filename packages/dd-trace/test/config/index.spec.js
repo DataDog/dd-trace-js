@@ -21,8 +21,8 @@ const exporters = require('../../../../ext/exporters')
 const { defaults } = require('../../src/config/defaults')
 const { getEnvironmentVariable, getEnvironmentVariables } = require('../../src/config/helper')
 const { assertObjectContains } = require('../../../../integration-tests/helpers')
+const applyMajorOverrides = require('../../../../scripts/release/major-overrides')
 const { DD_MAJOR } = require('../../../../version')
-const StableConfig = require('../../src/config/stable')
 const telemetryMetrics = require('../../src/telemetry/metrics')
 const { getDynamicAtrBuckets } = require('../../src/ci-visibility/dynamic-atr-retries')
 
@@ -73,33 +73,47 @@ describe('Config', () => {
 
   // Reload the config module with each call to getConfig to ensure we get a new instance of the config.
   const getConfig = (options, overrides = {}) => {
-    const {
-      ddMajor = DD_MAJOR,
-    } = overrides
+    const { ddMajor = DD_MAJOR } = overrides
 
-    log = proxyquire('../../src/log', {})
+    const loadServerless = proxyquire.noPreserveCache()
+    const serverless = loadServerless('../../src/serverless', {})
+    const stubs = { '../serverless': serverless }
+    if (ddMajor !== DD_MAJOR) {
+      const source = structuredClone(require('../../src/config/supported-configurations.json'))
+      applyMajorOverrides(source, ddMajor)
+      const WasmConfigResolver = require('../../src/config/wasm-resolver')
+      stubs['./config-core.node'] = null
+      stubs['./wasm-resolver'] = class extends WasmConfigResolver {
+        request (bytes, host) {
+          const input = JSON.parse(bytes)
+          if (input.operation === 'load_tracer_manifest') {
+            input.manifest = { kind: 'json', value: JSON.stringify(source) }
+            bytes = Buffer.from(JSON.stringify(input))
+          }
+          return super.request(bytes, host)
+        }
+      }
+    }
+    const loadStartup = proxyquire.noPreserveCache()
+    const startup = loadStartup('../../src/config/startup', stubs)
+    const loadHelper = proxyquire.noPreserveCache()
+    const configHelper = loadHelper('../../src/config/helper', {
+      './startup': startup,
+    })
+    log = proxyquire('../../src/log', { '../config/helper': configHelper })
     sinon.spy(log, 'info')
     sinon.spy(log, 'warn')
     sinon.spy(log, 'error')
     logWriter = { warn: sinon.stub() }
     const loadParsers = proxyquire.noPreserveCache()
     const parsers = loadParsers('../../src/config/parsers', {})
-    const loadSupportedConfigurations = proxyquire.noPreserveCache()
-    const supportedConfigurations = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
     const loadDefaults = proxyquire.noPreserveCache()
     const configDefaults = loadDefaults('../../src/config/defaults', {
-      './supported-configurations.json': supportedConfigurations,
       '../log': log,
+      './helper': configHelper,
       './parsers': parsers,
-      '../../../../version': { DD_MAJOR: ddMajor },
+      './startup': startup,
     })
-    const loadHelper = proxyquire.noPreserveCache()
-    const configHelper = loadHelper('../../src/config/helper', {
-      './supported-configurations.json': supportedConfigurations,
-      '../../../../version': { DD_MAJOR: ddMajor },
-    })
-    const loadServerless = proxyquire.noPreserveCache()
-    const serverless = loadServerless('../../src/serverless', {})
     const loadConfig = proxyquire.noPreserveCache()
     const createConfig = loadConfig('../../src/config', {
       './defaults': configDefaults,
@@ -109,8 +123,8 @@ describe('Config', () => {
       '../serverless': serverless,
       'node:fs': fs,
       './helper': configHelper,
+      './startup': startup,
       '../pkg': pkg,
-      '../../../../version': { DD_MAJOR: ddMajor },
     })
     return createConfig(options)
   }
@@ -262,50 +276,6 @@ describe('Config', () => {
         () => helper.getEnvironmentVariable('DD_PROFILING_EXPERIMENTAL_CPU_ENABLED'),
         /Missing DD_PROFILING_EXPERIMENTAL_CPU_ENABLED env\/configuration in "supported-configurations.json" file./
       )
-    })
-
-    itV6Filter('applyMajorOverrides is idempotent on the same supportedConfigurations object', () => {
-      const loadSupportedConfigurations = proxyquire.noPreserveCache()
-      const fresh = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
-      const loadMajorOverrides = proxyquire.noPreserveCache()
-      const applyMajorOverrides = loadMajorOverrides('../../src/config/major-overrides', {})
-      const supported = fresh.supportedConfigurations
-      assert.ok('DD_PROFILING_EXPERIMENTAL_CPU_ENABLED' in supported)
-      supported.DD_PROFILING_CPU_ENABLED[0].aliases.push('DD_PROFILING_TEST_ALIAS')
-      applyMajorOverrides(supported, 6)
-      assert.strictEqual('DD_PROFILING_EXPERIMENTAL_CPU_ENABLED' in supported, false)
-      assert.strictEqual('DD_TRACE_EXPERIMENTAL_B3_ENABLED' in supported, false)
-      assert.strictEqual('DD_TRACE_EXPERIMENTAL_RUNTIME_ID_ENABLED' in supported, false)
-      const cpuEntry = supported.DD_PROFILING_CPU_ENABLED[0]
-      assert.ok(
-        !cpuEntry.aliases?.some((alias) => alias.startsWith('DD_PROFILING_EXPERIMENTAL_')),
-        `Got: ${inspect(cpuEntry.aliases)}`
-      )
-      assert.deepStrictEqual(cpuEntry.aliases, ['DD_PROFILING_TEST_ALIAS'])
-      const runtimeIdEntry = supported.DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED[0]
-      assert.strictEqual(runtimeIdEntry.aliases, undefined)
-
-      const beforeKeyCount = Object.keys(supported).length
-      applyMajorOverrides(supported, 6)
-      assert.strictEqual(Object.keys(supported).length, beforeKeyCount)
-    })
-
-    it('applyMajorOverrides is idempotent for v5 security controls', () => {
-      const loadSupportedConfigurations = proxyquire.noPreserveCache()
-      const fresh = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
-      const loadMajorOverrides = proxyquire.noPreserveCache()
-      const applyMajorOverrides = loadMajorOverrides('../../src/config/major-overrides', {})
-      const supported = fresh.supportedConfigurations
-      const iastEntry = supported.DD_IAST_SECURITY_CONTROLS_CONFIGURATION[0]
-
-      applyMajorOverrides(supported, 5)
-      applyMajorOverrides(supported, 5)
-
-      assert.deepStrictEqual(iastEntry.configurationNames, [
-        'iast.securityControlsConfiguration',
-        'experimental.iast.securityControlsConfiguration',
-      ])
-      assert.strictEqual(iastEntry.internalPropertyName, undefined)
     })
 
     it('does not retain any internalPropertyName entries in supported-configurations.json', () => {
@@ -469,6 +439,32 @@ describe('Config', () => {
     const lookup = (_h, _o, cb) => cb(null, '127.0.0.1', 4)
     const config = getConfig({ lookup })
     assert.strictEqual(config.lookup, lookup)
+  })
+
+  it('resolves the programmatic options captured before reporting parse warnings', () => {
+    const warning = 'Sample rate out of range between 0 and 1: 1.5 for sampleRate (source: code), picked default'
+    const runtimeMetrics = { enabled: false }
+    const warnChannel = channel('datadog:log:warn')
+    const onWarning = message => {
+      if (message === warning) {
+        runtimeMetrics.enabled = true
+      }
+    }
+    warnChannel.subscribe(onWarning)
+    try {
+      const config = getConfig({ sampleRate: 1.5, runtimeMetrics })
+
+      assert.strictEqual(config.sampleRate, 1)
+      assert.strictEqual(config.runtimeMetrics.enabled, false)
+      assert.strictEqual(runtimeMetrics.enabled, true)
+      assert.strictEqual(config.getOrigin('sampleRate'), 'code')
+      assertObjectContains(getLatestConfigUpdate('DD_TRACE_SAMPLE_RATE'), {
+        value: 1.5,
+        origin: 'code',
+      })
+    } finally {
+      warnChannel.unsubscribe(onWarning)
+    }
   })
 
   it('should preserve RegExp sampling rules in the programmatic configuration snapshot', () => {
@@ -3203,6 +3199,9 @@ describe('Config', () => {
   })
 
   it('should transform safe programmatic option types', () => {
+    const baggageTagKeys = ['valid', 1, true]
+    const iterate = sinon.spy(Array.prototype[Symbol.iterator])
+    Object.defineProperty(baggageTagKeys, Symbol.iterator, { value: iterate })
     const config = getConfig({
       startupLogs: 'False',
       flushInterval: '1234.9',
@@ -3211,7 +3210,7 @@ describe('Config', () => {
       },
       profiling: true,
       service: 1234,
-      baggageTagKeys: ['valid', 1, true],
+      baggageTagKeys,
     })
 
     assert.strictEqual(config.startupLogs, false)
@@ -3219,11 +3218,15 @@ describe('Config', () => {
     assert.strictEqual(config.remoteConfig.pollInterval, 2.5)
     assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'true')
     assert.strictEqual(config.service, '1234')
+    assert.strictEqual(config.baggageTagKeys, baggageTagKeys)
     assert.deepStrictEqual(config.baggageTagKeys, ['valid', 1, true])
+    sinon.assert.calledOnce(iterate)
   })
 
   it('should accept infinite numeric programmatic option values', () => {
+    process.env.DD_SERVICE = 'environment-service'
     const config = getConfig({
+      service: Infinity,
       flushInterval: Infinity,
       remoteConfig: {
         pollInterval: '-Infinity',
@@ -3232,6 +3235,47 @@ describe('Config', () => {
 
     assert.strictEqual(config.flushInterval, Infinity)
     assert.strictEqual(config.remoteConfig.pollInterval, -Infinity)
+    assert.strictEqual(config.service, 'environment-service')
+    assert.strictEqual(getLatestConfigUpdate('DD_TRACE_FLUSH_INTERVAL').value, Infinity)
+  })
+
+  it('keeps a programmatic array by reference through its host transform', () => {
+    const baggageTagKeys = ['propagated']
+    const iterate = sinon.spy(Array.prototype[Symbol.iterator])
+    Object.defineProperty(baggageTagKeys, Symbol.iterator, { value: iterate })
+    const config = getConfig({ baggageTagKeys })
+
+    assert.strictEqual(config.baggageTagKeys, baggageTagKeys)
+    sinon.assert.calledOnce(iterate)
+  })
+
+  it('resolves programmatic options before serializing their telemetry', () => {
+    const headerTags = ['x-before']
+    const config = getConfig({
+      tags: {
+        get team () {
+          headerTags[0] = 'x-after'
+          return 'apm'
+        },
+      },
+      headerTags,
+    })
+
+    assert.deepStrictEqual(config.headerTags, ['x-before'])
+    assert.deepStrictEqual(headerTags, ['x-after'])
+  })
+
+  it('should preserve negative zero in numeric programmatic options', () => {
+    const config = getConfig({
+      flushInterval: -0,
+      remoteConfig: { pollInterval: -0 },
+      service: -0,
+    })
+
+    assert.strictEqual(config.flushInterval, -0)
+    assert.strictEqual(config.remoteConfig.pollInterval, -0)
+    assert.strictEqual(config.service, '0')
+    assert.strictEqual(getLatestConfigUpdate('DD_TRACE_FLUSH_INTERVAL').value, -0)
   })
 
   it('should reject non-finite dynamic instrumentation evaluation timeouts', () => {
@@ -3340,6 +3384,23 @@ describe('Config', () => {
     assert.strictEqual(config.flushInterval, defaults.flushInterval)
     assert.strictEqual(config.remoteConfig.pollInterval, defaults['remoteConfig.pollInterval'])
     assert.strictEqual(config.service, 'node')
+  })
+
+  it('validates Unicode programmatic strings before preserving the JavaScript value', () => {
+    const pathRule = "$['\uD800']"
+    const config = getConfig({
+      spanAttributeSchema: 'Vİ',
+      logLevel: '\uD800',
+      service: '\uD800',
+      cloudPayloadTagging: { request: pathRule, response: pathRule },
+    })
+
+    assert.strictEqual(config.spanAttributeSchema, defaults.spanAttributeSchema)
+    assert.strictEqual(config.logLevel, defaults.logLevel)
+    assert.strictEqual(config.service, '\uD800')
+    assert.strictEqual(config.getOrigin('service'), 'code')
+    assert.deepStrictEqual(config.cloudPayloadTagging.request, [pathRule])
+    assert.deepStrictEqual(config.cloudPayloadTagging.response, [pathRule])
   })
 
   it('should initialize from environment variables with url taking precedence', () => {
@@ -3816,19 +3877,19 @@ describe('Config', () => {
     })
   })
 
-  it('should accept legacy "b3 single header" propagation style', () => {
-    process.env.DD_TRACE_PROPAGATION_STYLE = 'B3 single header'
+  for (const name of ['DD_TRACE_PROPAGATION_STYLE', 'OTEL_PROPAGATORS']) {
+    it(`uses the release propagation spelling for ${name}`, () => {
+      process.env[name] = 'B3 single header'
 
-    const config = getConfig()
+      const v5 = getConfig(undefined, { ddMajor: 5 })
+      assert.deepStrictEqual(v5.tracePropagationStyle.extract, ['b3 single header'])
+      assert.deepStrictEqual(v5.tracePropagationStyle.inject, ['b3 single header'])
 
-    if (DD_MAJOR < 6) {
-      assert.deepStrictEqual(config.tracePropagationStyle.extract, ['b3 single header'])
-      assert.deepStrictEqual(config.tracePropagationStyle.inject, ['b3 single header'])
-    } else {
-      assert.deepStrictEqual(config.tracePropagationStyle.extract, ['b3'])
-      assert.deepStrictEqual(config.tracePropagationStyle.inject, ['b3'])
-    }
-  })
+      const v6 = getConfig(undefined, { ddMajor: 6 })
+      assert.deepStrictEqual(v6.tracePropagationStyle.extract, ['b3'])
+      assert.deepStrictEqual(v6.tracePropagationStyle.inject, ['b3'])
+    })
+  }
 
   it('should prioritize specific propagation style over shared propagation style env vars', () => {
     process.env.DD_TRACE_PROPAGATION_STYLE_EXTRACT = 'datadog,tracecontext'
@@ -5402,12 +5463,12 @@ describe('Config', () => {
         const config = getConfig(options)
         assert.strictEqual(config.testOptimization.DD_CODE_COVERAGE_FLAGS, undefined)
       })
-      it('should read code coverage flags from the environment as a string', () => {
+      it('should parse code coverage flags from the environment', () => {
         process.env.DD_CODE_COVERAGE_FLAGS = ' type:unit-tests, ,jvm-21,type:unit-tests, '
         const config = getConfig(options)
-        assert.strictEqual(
+        assert.deepStrictEqual(
           config.testOptimization.DD_CODE_COVERAGE_FLAGS,
-          ' type:unit-tests, ,jvm-21,type:unit-tests, '
+          ['type:unit-tests', 'jvm-21', 'type:unit-tests'],
         )
       })
       it('should activate ITR by default', () => {
@@ -6032,6 +6093,137 @@ apm_configuration_default:
       assert.strictEqual(config.runtimeMetrics.enabled, true)
     })
 
+    it('resolves Stable Config values before reporting parse warnings', () => {
+      const template = path.join(tempDir, 'blocked.html')
+      fs.writeFileSync(template, 'before warning')
+      fs.writeFileSync(localConfigPath, `
+apm_configuration_default:
+  DD_APPSEC_ENABLED: invalid
+  DD_APPSEC_HTTP_BLOCKED_TEMPLATE_HTML: ${JSON.stringify(template)}
+`)
+      const warnings = channel('datadog:log:warn')
+      const onWarning = message => {
+        if (message.includes('DD_APPSEC_ENABLED')) {
+          fs.writeFileSync(template, 'after warning')
+        }
+      }
+      warnings.subscribe(onWarning)
+      try {
+        const config = getConfig()
+        assert.strictEqual(config.appsec.DD_APPSEC_HTTP_BLOCKED_TEMPLATE_HTML, 'before warning')
+        assert.strictEqual(readFileSync(template, 'utf8'), 'after warning')
+      } finally {
+        warnings.unsubscribe(onWarning)
+      }
+    })
+
+    it('decodes startup maps and ignores the __proto__ key', () => {
+      process.env.DD_TAGS = '__proto__:excluded,team:checkout,constructor:kept'
+      process.env.OTEL_EXPORTER_OTLP_HEADERS = '%5F%5Fproto%5F%5F=excluded,constructor=kept,x-tenant=abc'
+
+      const config = getConfig()
+
+      assert.strictEqual(Object.hasOwn(config.OTEL_EXPORTER_OTLP_HEADERS, '__proto__'), false)
+      assert.strictEqual(Object.getPrototypeOf(config.OTEL_EXPORTER_OTLP_HEADERS), Object.prototype)
+      assert.deepStrictEqual(config.OTEL_EXPORTER_OTLP_HEADERS, { constructor: 'kept', 'x-tenant': 'abc' })
+      assert.strictEqual(Object.hasOwn(config.tags, '__proto__'), false)
+      assert.deepStrictEqual(config.parsedDdTags, { team: 'checkout', constructor: 'kept' })
+    })
+
+    it('reports Stable Config file IDs and preserves startup aliases', () => {
+      fs.writeFileSync(
+        localConfigPath,
+        'config_id: local-1\napm_configuration_default:\n  DD_SERVICE_NAME: local-service\n',
+      )
+      fs.writeFileSync(
+        fleetConfigPath,
+        'config_id: fleet-1\napm_configuration_default:\n  DD_ENV: fleet-env\n',
+      )
+      process.env.OTEL_SERVICE_NAME = 'process-service'
+      process.env.DD_SERVICE_NAME = 'later-alias'
+      process.env.DD_ENV = 'process-env'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.service, 'process-service')
+      assert.strictEqual(config.env, 'fleet-env')
+      const entries = updateConfig.lastCall.args[0]
+      const processEntry = entries.find(entry => entry.name === 'DD_SERVICE' && entry.origin === 'env_var')
+      assert.strictEqual(Object.hasOwn(processEntry, 'config_id'), false)
+      assert.strictEqual(processEntry.value, 'process-service')
+      assertConfigUpdateContains(entries, [
+        { name: 'DD_SERVICE', value: 'local-service', origin: 'local_stable_config', config_id: 'local-1' },
+        { name: 'DD_ENV', value: 'fleet-env', origin: 'fleet_stable_config', config_id: 'fleet-1' },
+      ])
+    })
+
+    for (const aliasFirst of [true, false]) {
+      it(`ignores a shadowed alias placed ${aliasFirst ? 'before' : 'after'} its canonical key`, () => {
+        const alias = {
+          toJSON () {
+            assert.fail('The shadowed environment value was serialized')
+          },
+        }
+        process.env = {
+          ...process.env,
+          ...(aliasFirst
+            ? { DD_SERVICE_NAME: alias, DD_SERVICE: 'canonical' }
+            : { DD_SERVICE: 'canonical', DD_SERVICE_NAME: alias }),
+        }
+
+        const config = getConfig()
+
+        assert.strictEqual(config.service, 'canonical')
+      })
+    }
+
+    for (const source of ['local', 'fleet']) {
+      it(`keeps the ${source} Stable Config file ID when removing a remote override`, () => {
+        fs.writeFileSync(
+          source === 'local' ? localConfigPath : fleetConfigPath,
+          'config_id: policy-1\napm_configuration_default:\n  DD_TRACE_SAMPLE_RATE: "0.3"\n',
+        )
+        const config = getConfig()
+        const origin = `${source}_stable_config`
+        assert.strictEqual(config.sampleRate, 0.3)
+
+        config.setRemoteConfig({ DD_TRACE_SAMPLE_RATE: '0.6' })
+        assert.strictEqual(config.sampleRate, 0.6)
+
+        config.setRemoteConfig(null)
+        assert.strictEqual(config.sampleRate, 0.3)
+        assertConfigUpdateContains(updateConfig.lastCall.args[0], [
+          { name: 'DD_TRACE_SAMPLE_RATE', value: 0.3, origin, config_id: 'policy-1' },
+        ])
+      })
+    }
+
+    it('captures the environment once and reads programmatic options after source warnings', () => {
+      fs.writeFileSync(localConfigPath, 'apm_configuration_default:\n  DD_RUNTIME_METRICS_ENABLED: maybe\n')
+      process.env.DD_SERVICE = 'before'
+      const options = { startupLogs: false }
+      const name = 'DD_RUNTIME_METRICS_ENABLED'
+      const warnChannel = channel('datadog:log:warn')
+      const onWarning = sinon.spy(message => {
+        if (message.includes(name)) {
+          process.env.DD_SERVICE = 'after-warning'
+          options.startupLogs = true
+        }
+      })
+      warnChannel.subscribe(onWarning)
+      try {
+        const config = getConfig(options)
+
+        assert.strictEqual(config.service, 'before')
+        assert.strictEqual(config.getOrigin('service'), 'env_var')
+        assert.strictEqual(config.startupLogs, true)
+        assert.strictEqual(config.getOrigin('startupLogs'), 'code')
+        sinon.assert.calledWithMatch(onWarning, sinon.match(name))
+      } finally {
+        warnChannel.unsubscribe(onWarning)
+      }
+    })
+
     it('should normalize stable site and OTLP protocol configuration', () => {
       fs.writeFileSync(
         localConfigPath,
@@ -6109,6 +6301,18 @@ rules:
       assert.strictEqual(config5.service, 'service_code')
     })
 
+    it('replaces a local Stable Config value before parsing the corresponding fleet value', () => {
+      fs.writeFileSync(localConfigPath, 'apm_configuration_default:\n  DD_TRACE_SAMPLE_RATE: 0.2\n')
+      fs.writeFileSync(fleetConfigPath, 'apm_configuration_default:\n  DD_TRACE_SAMPLE_RATE: invalid\n')
+
+      assert.strictEqual(getConfig().getOrigin('sampleRate'), 'default')
+
+      process.env.DD_TRACE_SAMPLE_RATE = '0.6'
+      const config = getConfig()
+      assert.strictEqual(config.sampleRate, 0.6)
+      assert.strictEqual(config.getOrigin('sampleRate'), 'env_var')
+    })
+
     it('should ignore unknown keys', () => {
       fs.writeFileSync(
         localConfigPath,
@@ -6117,10 +6321,8 @@ apm_configuration_default:
   DD_RUNTIME_METRICS_ENABLED: 'true'
   DD_FOOBAR_ENABLED: baz
 `)
-      const stableConfig = new StableConfig()
-      assert.strictEqual(stableConfig.warnings.length, 0)
-
       const config = getConfig()
+      sinon.assert.neverCalledWithMatch(log.warn, sinon.match(/Error parsing configuration from file/))
       assert.strictEqual(config.runtimeMetrics.enabled, true)
     })
 
@@ -6131,25 +6333,16 @@ apm_configuration_default:
     apm_configuration_default:
 DD_RUNTIME_METRICS_ENABLED true
 `)
-      const stableConfig = new StableConfig()
-      assert.strictEqual(stableConfig.warnings.length, 1)
+      getConfig()
+      sinon.assert.calledWithMatch(log.warn, sinon.match(/Error parsing configuration from file/))
     })
 
-    it('should only load the WASM module if the stable config files exist', () => {
-      const stableConfig1 = new StableConfig()
-      assert.strictEqual(stableConfig1.wasm_loaded, false)
-
-      fs.writeFileSync(
-        localConfigPath,
-        `
-apm_configuration_default:
-  DD_RUNTIME_METRICS_ENABLED: 'true'
-`)
-      const stableConfig2 = new StableConfig()
-      assert.strictEqual(stableConfig2.wasm_loaded, true)
+    it('uses the registered default when Stable Config files are absent', () => {
+      assert.strictEqual(getConfig().getOrigin('runtimeMetrics.enabled'), 'default')
+      sinon.assert.neverCalledWithMatch(log.warn, sinon.match(/configuration from file/))
     })
 
-    it('should not load the WASM module in a serverless environment', () => {
+    it('should skip Stable Config in a serverless environment', () => {
       fs.writeFileSync(
         localConfigPath,
         `
@@ -6158,12 +6351,9 @@ apm_configuration_default:
 `)
 
       process.env.AWS_LAMBDA_FUNCTION_NAME = 'my-great-lambda-function'
-      const stableConfig = getConfig()
-      assert.deepStrictEqual(stableConfig.stableConfig, {
-        fleetEntries: {},
-        localEntries: {},
-        warnings: undefined,
-      })
+      const config = getConfig()
+      assert.strictEqual(config.getOrigin('runtimeMetrics.enabled'), 'default')
+      assert.strictEqual(config.runtimeMetrics.enabled, false)
     })
 
     it('should support all extended configs across product areas', () => {
@@ -6300,6 +6490,10 @@ rules:
           maxDepth: 15,
         },
       })
+
+      process.env.DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING = 'all'
+      config = getConfig()
+      assert.deepStrictEqual(config.cloudPayloadTagging.request, [])
     })
   })
 
@@ -8261,7 +8455,6 @@ rules:
         './supported-configurations.json': supportedConfigurations,
         '../log': log,
         './parsers': parsers,
-        '../../../../version': { DD_MAJOR },
       })
       const loadHelper = proxyquire.noPreserveCache()
       const configHelper = loadHelper('../../src/config/helper', {
@@ -8278,7 +8471,6 @@ rules:
         'node:fs': fs,
         './helper': configHelper,
         '../pkg': pkg,
-        '../../../../version': { DD_MAJOR },
         '../../../../vendor/dist/crypto-randomuuid': uuid,
       })
     }

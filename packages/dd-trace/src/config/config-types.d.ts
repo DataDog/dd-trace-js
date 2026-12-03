@@ -26,11 +26,6 @@ export interface ConfigProperties extends GeneratedConfig {
     sampleRate: number | undefined
     spanSamplingRules: import('../../../../index').SpanSamplingRule[] | undefined
   }
-  stableConfig: {
-    fleetEntries: Record<string, string>
-    localEntries: Record<string, string>
-    warnings: string[] | undefined
-  }
   tracePropagationStyle: GeneratedConfig['tracePropagationStyle']
 }
 
@@ -75,7 +70,6 @@ export type ConfigPathValue<TPath extends ConfigPath> = ConfigPathValueFor<Confi
 export type ConfigDefaults = Partial<{ [TPath in ConfigPath]: ConfigPathValue<TPath> }>
 export type ConfigurationOption = {
   property?: string
-  parser?: (value: unknown, optionName: string, source: string, reportInvalid?: boolean) => unknown
   type: string
   canonicalName?: string
   transformer?: (value: unknown, optionName: string, source: string, reportInvalid?: boolean) => unknown

@@ -322,13 +322,19 @@ Never use the type `any` - be specific.
 
 To add a new configuration option:
 
-1. **Add the default value** in `packages/dd-trace/src/config/defaults.js`
-2. **Map the environment variable** in `packages/dd-trace/src/config/index.js` (add to destructuring in `#applyEnvironment()` method)
-3. **Add TypeScript definitions** in `index.d.ts`
-4. **Add to telemetry name mapping** (if applicable) in `packages/dd-trace/src/telemetry/telemetry.js`
-5. **Update supported configurations** in `packages/dd-trace/src/config/supported-configurations.json`
-6. **Document the option** in `docs/API.md` (for non-internal/experimental options)
-7. **Add tests** in `packages/dd-trace/test/config/index.spec.js`
+1. **Register the option and its default** in `packages/dd-trace/src/config/supported-configurations.json`.
+2. **Update TypeScript definitions** in `index.d.ts` and run `npm run generate:config:types`.
+3. **Document the option** in `docs/API.md` when it is public.
+4. **Add tests** in `packages/dd-trace/test/config/index.spec.js`.
+
+The package embeds the portable libdatadog reactor for Node.js and single-file bundles. To update it, build
+`libdd-config-core-wasi` with `cargo build --locked --release --target wasm32-unknown-unknown`. Replace the
+Base64 `module` field in `packages/dd-trace/src/config/config-core-wasm.json` and record the libdatadog commit
+in `revision`. Run `node scripts/release/prepare-core-config.js` to check the new reactor against the manifest.
+
+The checked-in manifest describes the current release. Before packing, `prepare-core-config.js` applies the
+release overrides and validates the effective manifest with libdatadog. The resolver loads that JSON directly.
+Bundles include the same file and pass its contents to the resolver.
 
 **Naming Convention:** Size/time-based config options should have unit suffixes (e.g., `timeoutMs`, `maxBytes`, `intervalSeconds`).
 

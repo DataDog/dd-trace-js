@@ -135,9 +135,8 @@ Other settings update only their owning surfaces:
 
 1. Register the option in `packages/dd-trace/src/config/supported-configurations.json`, including its default,
     type, and `configurationNames` when exposed through `tracer.init()`.
-2. Defaults, environment/programmatic parsing, and canonical configuration telemetry are derived from the registry
-    at runtime by `config/defaults.js` and `config/index.js`. Edit these or `telemetry/telemetry.js` only for behavior
-    the registry cannot express; ordinary options do not need a separate telemetry name mapping.
+2. libdatadog parses defaults and settings from the registry and reports the sources. Use `config/parsers.js`
+    for Node.js-specific transforms and `config/index.js` for settings calculated from other options.
 3. Run `npm run generate:config:types` and commit the generated configuration types. Update both supported public
     TypeScript surfaces when applicable.
 4. Document non-internal, non-experimental options in `docs/API.md` when it owns the public surface.

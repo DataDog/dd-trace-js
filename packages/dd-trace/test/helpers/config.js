@@ -1,20 +1,25 @@
 'use strict'
 
 const { execFileSync } = require('node:child_process')
+const { mkdtempSync, rmSync, writeFileSync } = require('node:fs')
+const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 
 const proxyquire = require('proxyquire')
 
 function getConfigFresh (options, stubs = {}) {
   const childCountBefore = module.children.length
+  const loadStartup = proxyquire.noPreserveCache()
+  const startup = loadStartup('../../src/config/startup', {})
   const loadHelper = proxyquire.noPreserveCache()
-  const helper = loadHelper('../../src/config/helper.js', {})
+  const helper = loadHelper('../../src/config/helper.js', { './startup': startup })
   const loadDefaults = proxyquire.noPreserveCache()
-  const defaults = loadDefaults('../../src/config/defaults.js', {})
+  const defaults = loadDefaults('../../src/config/defaults.js', { './helper': helper, './startup': startup })
   const loadConfig = proxyquire.noPreserveCache()
   const createConfig = loadConfig('../../src/config', {
     './defaults': defaults,
     './helper': helper,
+    './startup': startup,
     ...stubs,
   })
   const config = createConfig(options)
@@ -24,6 +29,33 @@ function getConfigFresh (options, stubs = {}) {
   // them lets the fresh graph collect once the returned config is dropped.
   module.children.length = childCountBefore
   return config
+}
+
+/**
+ * @param {{ localEntries?: Record<string, string>, fleetEntries?: Record<string, string>, isServerless?: boolean }}
+ *   [sources]
+ * @returns {typeof import('../../src/config/startup')}
+ */
+function loadStableStartup ({ localEntries = {}, fleetEntries = {}, isServerless = false } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'dd-trace-stable-'))
+  const local = join(directory, 'local.yaml')
+  const fleet = join(directory, 'fleet.yaml')
+  const paths = { DD_TEST_LOCAL_CONFIG_PATH: local, DD_TEST_FLEET_CONFIG_PATH: fleet }
+  const previous = process.env
+  try {
+    writeFileSync(local, JSON.stringify({ apm_configuration_default: localEntries }))
+    writeFileSync(fleet, JSON.stringify({ apm_configuration_default: fleetEntries }))
+    process.env = { ...previous, ...paths }
+    const loadStartup = proxyquire.noPreserveCache()
+    const startup = loadStartup('../../src/config/startup', {
+      '../serverless': { IS_SERVERLESS: isServerless },
+    })
+    startup.readStableConfig(() => process.env)
+    return startup
+  } finally {
+    process.env = previous
+    rmSync(directory, { recursive: true })
+  }
 }
 
 const fixture = join(__dirname, '../fixtures/otel-startup.js')
@@ -46,4 +78,5 @@ module.exports = {
   fixture,
   runStartup,
   getConfigFresh,
+  loadStableStartup,
 }

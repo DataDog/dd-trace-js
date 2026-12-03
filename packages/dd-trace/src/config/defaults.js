@@ -1,22 +1,37 @@
 'use strict'
 
-const assert = require('node:assert')
 const util = require('util')
 
-const { DD_MAJOR } = require('../../../../version')
+const { catalog } = require('./helper')
 const {
-  parsers,
-  programmaticTypeCoercions,
   transformers,
   telemetryTransformers,
   setWarnInvalidValue,
 } = require('./parsers')
-const applyMajorOverrides = require('./major-overrides')
-const {
-  supportedConfigurations,
-} = /** @type {import('./helper').SupportedConfigurationsJson} */ (require('./supported-configurations.json'))
+const { decodeValue, resolveStartup } = require('./startup')
 
-applyMajorOverrides(supportedConfigurations, DD_MAJOR)
+/** @param {string} name */
+function getConfiguration (name) {
+  return catalog?.settings[catalog.properties[name] ?? name]
+}
+
+/** @param {string} name */
+function getTransformer (name) {
+  const binding = catalog?.settings[name]?.transform
+  return transformers[binding]
+}
+
+/**
+ * @param {string} name
+ * @param {unknown} value
+ * @param {import('./startup').CoreOrigin} origin
+ * @param {boolean} [_opaque]
+ * @param {string} [inputName]
+ */
+function transformValue (name, value, origin, _opaque, inputName = name) {
+  const transform = getTransformer(name)
+  return transform ? transform(value, inputName, origin) : value
+}
 
 let log
 let seqId = 0
@@ -33,10 +48,11 @@ const parseErrors = new Map()
  * @param {string} baseMessage - The base message to use for the warning.
  * @param {Error} [error] - An error that was thrown while parsing the value.
  * @param {string} [outcome] - The outcome after the invalid value is rejected.
+ * @param {import('./startup').StartupLogger} [logger]
  */
-function warnInvalidValue (value, optionName, source, baseMessage, error, outcome = 'picked default') {
-  const canonicalName = optionsTable[optionName]?.canonicalName ?? optionName
-  const displayValue = sensitiveConfigurations.has(canonicalName) ? '<redacted>' : value
+function warnInvalidValue (value, optionName, source, baseMessage, error, outcome = 'picked default', logger) {
+  const canonicalName = catalog?.options[optionName]?.setting ?? catalog?.properties[optionName] ?? optionName
+  const displayValue = catalog?.settings[canonicalName]?.sensitive ? '<redacted>' : value
   const telemetryKey = canonicalName + source
   const telemetryEntry = configWithOrigin.get(telemetryKey)
   // Lazy load log module to avoid circular dependency
@@ -54,9 +70,12 @@ function warnInvalidValue (value, optionName, source, baseMessage, error, outcom
     } else {
       parseErrors.set(telemetryKey, telemetryError)
     }
-    log ??= require('../log')
-    const logLevel = error ? 'error' : 'warn'
-    log[logLevel](message)
+    if (logger?.warn && !error) {
+      logger.warn(message)
+    } else {
+      log ??= require('../log')
+      log[error ? 'error' : 'warn'](message)
+    }
   }
 }
 setWarnInvalidValue(warnInvalidValue)
@@ -65,8 +84,6 @@ setWarnInvalidValue(warnInvalidValue)
 const defaults = {
   instrumentationSource: 'manual',
   isServiceUserProvided: false,
-  plugins: true,
-  isCiVisibility: false,
   logger: undefined,
 }
 
@@ -83,15 +100,16 @@ for (const [name, value = null] of Object.entries(defaults)) {
  * @param {unknown} value
  * @param {string} origin
  * @param {string} optionName
+ * @param {string} [configId]
  */
-function generateTelemetry (value = null, origin, optionName) {
-  const tableEntry = configurationsTable[optionName]
-  const { type, canonicalName = optionName } = tableEntry ?? { type: typeof value }
-  const error = parseErrors.get(`${canonicalName}${origin}`)
+function generateTelemetry (value = null, origin, optionName, configId) {
+  const canonicalName = catalog?.properties[optionName] ?? optionName
+  const setting = catalog?.settings[canonicalName]
+  const type = setting?.kind.toUpperCase() ?? typeof value
   // Sensitive configurations are excluded from configuration telemetry: their
   // entry is never added to `configWithOrigin`, the single source for every
   // telemetry path (app-started and app-client-configuration-change).
-  if (sensitiveConfigurations.has(canonicalName)) {
+  if (setting?.sensitive) {
     return
   }
   // TODO: Should we not send defaults to telemetry to reduce size?
@@ -99,7 +117,7 @@ function generateTelemetry (value = null, origin, optionName) {
   // TODO: Validate that space separated tags are parsed by the backend. Optimizations would be possible with that.
   // TODO: How to handle telemetry reporting for aliases?
   if (value !== null) {
-    if (error && typeof value === 'object') {
+    if (typeof value === 'object' && parseErrors.has(canonicalName + origin)) {
       value = util.inspect(value, { customInspect: false, getters: false })
     } else if (telemetryTransformers[type]) {
       value = telemetryTransformers[type](value)
@@ -107,268 +125,101 @@ function generateTelemetry (value = null, origin, optionName) {
       // Custom optionsTable entries (no `configurationsTable` row, e.g. `logger`)
       // hold opaque user-supplied references that may carry cycles, so avoid
       // traversing them via JSON.stringify.
-      value = tableEntry === undefined
+      value = !setting || setting.programmatic_only
         ? util.inspect(value, { depth: -1 })
         : value instanceof URL ? String(value) : JSON.stringify(value)
     } else if (typeof value === 'function') {
       value = value.name || 'function'
     }
   }
-  const telemetryEntry = {
-    name: canonicalName,
-    value,
-    origin,
-    seq_id: seqId++,
+  const telemetryEntry = { name: canonicalName, origin }
+  if (configId !== undefined) {
+    telemetryEntry.config_id = configId
   }
-  if (error) {
-    parseErrors.delete(`${canonicalName}${origin}`)
-    telemetryEntry.error = error
-  }
-  configWithOrigin.set(`${canonicalName}${origin}`, telemetryEntry)
-}
-
-// Iterate over the object and always handle the leaf properties as lookup.
-// Example entries:
-//
-// cloudPayloadTagging: {
-//   nestedProperties: [
-//     'rules',
-//     'requestsEnabled',
-//     'responses',
-//   ],
-//   option: {
-//     property: 'rules',
-//     parser: parsers.JSON,
-//     canonicalName: 'DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING',
-//     transformer: transformers.toCamelCase,
-//   },
-// },
-// 'cloudPayloadTagging.responses': {
-//   nestedProperties: [
-//     'enabled',
-//   ],
-// },
-// 'cloudPayloadTagging.rules': {},
-// 'cloudPayloadTagging.requestsEnabled': {},
-// 'cloudPayloadTagging.responses.enabled': {}
-const optionsTable = {
-  // Additional properties that are not supported by the supported-configurations.json file.
-  lookup: {
-    property: 'lookup',
-    type: 'FUNCTION',
-  },
-  logger: {
-    transformer (object) {
-      // Create lazily to avoid the overhead when not used.
-      // Match at least one log level.
-      const knownLogLevels = new Set(supportedConfigurations.DD_TRACE_LOG_LEVEL[0].allowed?.split('|'))
-      if (typeof object !== 'object' || object === null) {
-        return object
-      }
-      let matched = false
-      for (const logLevel of knownLogLevels) {
-        if (object[logLevel] !== undefined) {
-          if (typeof object[logLevel] !== 'function') {
-            warnInvalidValue(object[logLevel], 'logger', 'default', `Invalid log level ${logLevel}`)
-            return
-          }
-          matched = true
-        }
-      }
-      if (matched) {
-        return object
-      }
-    },
-    property: 'logger',
-    type: 'MAP',
-  },
-  isCiVisibility: {
-    property: 'isCiVisibility',
-    type: 'BOOLEAN',
-  },
-  plugins: {
-    property: 'plugins',
-    type: 'BOOLEAN',
-  },
-}
-
-const parser = (value, optionName, source, reportInvalid = true) => {
-  const { type, canonicalName = optionName } = configurationsTable[optionName]
-  const parsed = parsers[type](value, canonicalName)
-  if (parsed === undefined && reportInvalid) {
-    warnInvalidValue(value, optionName, source, `Invalid ${type} input`)
-  }
-  return parsed
+  storeTelemetry(telemetryEntry, value)
 }
 
 /**
- * @template {import('./config-types').ConfigPath} TPath
- * @type {Partial<Record<TPath, import('./config-types').ConfigurationOption>>} ConfigurationsTable
+ * @param {{name: string, origin: string, config_id?: string, seq_id?: number, value?: unknown,
+ *   error?: { code: null, message: string } }} record
+ * @param {unknown} value
  */
-const configurationsTable = {}
-
-// One way aliases. Must be applied in apply calculated entries.
-const fallbackConfigurations = new Map()
-
-const regExps = {}
-
-// Canonical names of configurations whose value is excluded from configuration
-// telemetry. Driven by the `sensitive: true` attribute in
-// `supported-configurations.json` so new entries opt in without code changes.
-const sensitiveConfigurations = new Set()
-
-for (const [canonicalName, entries] of Object.entries(supportedConfigurations)) {
-  if (entries.length !== 1) {
-    // TODO: Determine if we really want to support multiple entries for a canonical name.
-    // This would be needed to show official support for multiple diverging implementations
-    // at a time with by checking for another configuration that is not the canonical name.
-    throw new Error(
-      `Multiple entries found for canonical name: ${canonicalName}. ` +
-      'This is currently not supported and must be implemented, if needed.'
-    )
+function storeTelemetry (record, value) {
+  record.value = value
+  record.seq_id = seqId++
+  const key = record.name + record.origin
+  const error = parseErrors.get(key)
+  if (error) {
+    parseErrors.delete(key)
+    record.error = error
   }
-  for (const entry of entries) {
-    // A deprecated entry that only aliases a canonical option must not surface as
-    // its own Config property/default: the canonical entry already owns the value
-    // and the alias is resolved by helper.js. helper.js drops these from the shared
-    // supported-configurations object (after registering the deprecation), but that
-    // mutation is order-dependent on which module loads first. Skip here too so
-    // `defaults` is identical regardless of load order (it differed in v5, where
-    // major-overrides keeps these entries instead of deleting them outright).
-    if (entry.deprecated && entry.aliases) continue
-    if (entry.sensitive) {
-      sensitiveConfigurations.add(canonicalName)
-    }
-    const fullPropertyName = entry.namespace
-      ? `${entry.namespace}.${canonicalName}`
-      : (entry.internalPropertyName ?? entry.configurationNames?.[0] ?? canonicalName)
-    const type = entry.type.toUpperCase()
-    assert.ok(programmaticTypeCoercions[type])
+  configWithOrigin.set(key, record)
+}
 
-    let transformer = transformers[entry.transform]
-    if (entry.allowed) {
-      regExps[entry.allowed] ??= new RegExp(`^(${entry.allowed})$`, 'i')
-      const allowed = regExps[entry.allowed]
-      const originalTransform = transformer
-      transformer = (value, optionName, source, reportInvalid = true) => {
-        if (!allowed.test(value)) {
-          if (reportInvalid) warnInvalidValue(value, optionName, source, 'Invalid value')
-          return
-        }
-        if (originalTransform) {
-          value = originalTransform(value, optionName, source, reportInvalid)
-        }
-        return value
-      }
+/**
+ * @param {import('./startup').ConfigurationReport} report
+ * @param {import('./startup').StartupLogger} logger
+ * @param {unknown[]} hostValues
+ * @param {Map<string, unknown> | undefined} originalOptions
+ * @param {string} [lookup]
+ */
+function reportConfiguration ({ warnings, telemetry }, logger, hostValues, originalOptions, lookup) {
+  if (warnings) {
+    for (const { name, origin, message, value, original_option: originalOption } of warnings) {
+      const input = originalOption
+        ? originalOptions?.get(name)
+        : typeof value === 'string' ? value : decodeValue(value, hostValues)
+      warnInvalidValue(input, lookup ?? name, origin, message, undefined, undefined, logger)
     }
-
-    const option = { parser, type }
-
-    if (fullPropertyName !== canonicalName) {
-      option.property = fullPropertyName
-      option.canonicalName = canonicalName
-      configurationsTable[fullPropertyName] = option
-    }
-    if (transformer) {
-      option.transformer = transformer
-    }
-    if (entry.configurationNames) {
-      addOption(option, entry.configurationNames)
-    }
-    configurationsTable[canonicalName] = option
-
-    if (entry.default === null) {
-      defaults[fullPropertyName] = undefined
-    } else {
-      let parsedDefault = parser(entry.default, fullPropertyName, 'default')
-      if (entry.transform) {
-        parsedDefault = transformer(parsedDefault, fullPropertyName, 'default')
-      }
-      defaults[fullPropertyName] = parsedDefault
-    }
-    generateTelemetry(defaults[fullPropertyName], 'default', fullPropertyName)
-
-    if (entry.aliases) {
-      for (const alias of entry.aliases) {
-        if (!supportedConfigurations[alias]) {
-          // An actual alias has no matching entry
-          continue
-        }
-        if (!supportedConfigurations[alias].aliases?.includes(canonicalName)) {
-          // Alias will be replaced with the full property name of the alias, if it exists.
-          fallbackConfigurations.set(fullPropertyName, alias)
-        }
+  }
+  if (telemetry) {
+    for (const record of telemetry) {
+      const { name, origin, value, host, input_name: inputName, config_id: configId } = record
+      const original = origin === 'code' ? originalOptions?.get(inputName ?? name) : undefined
+      if (original !== undefined) {
+        generateTelemetry(original, origin, name, configId)
+      } else if (value !== undefined) {
+        storeTelemetry(record, value !== null && typeof value === 'object' ? decodeValue(value) : value)
+      } else if (host) {
+        const resolved = decodeValue(host.value, hostValues)
+        const raw = resolved !== null && typeof resolved === 'object'
+          ? host.input
+          : decodeValue(host.parsed, hostValues)
+        if (resolved != null || raw !== resolved) generateTelemetry(raw, origin, name, configId)
       }
     }
   }
 }
 
-// Programmatic only. The Feature Flagging provider validates the raw value, and it is redacted because
-// a wrong-shaped selection would otherwise be printed or sent as is in configuration telemetry.
-addOption({ property: 'featureFlags.flagSelection', type: 'PASSTHROUGH' }, ['featureFlags.flagSelection'])
-sensitiveConfigurations.add('featureFlags.flagSelection')
-
-// Replace the alias with the canonical property name.
-for (const [fullPropertyName, alias] of fallbackConfigurations) {
-  if (configurationsTable[alias]?.property) {
-    fallbackConfigurations.set(fullPropertyName, configurationsTable[alias].property)
+if (catalog) {
+  const snapshot = resolveStartup(undefined, transformValue)
+  if (snapshot) {
+    for (const { property, resolved } of snapshot.settings) {
+      defaults[property] = decodeValue(resolved?.value, snapshot.hostValues)
+    }
   }
-}
-
-function addOption (option, configurationNames) {
-  for (const name of configurationNames) {
-    let index = -1
-    let lastNestedProperties
-    while (true) {
-      const nextIndex = name.indexOf('.', index + 1)
-      const intermediateName = nextIndex === -1 ? name : name.slice(0, nextIndex)
-      if (lastNestedProperties) {
-        lastNestedProperties.add(intermediateName.slice(index + 1))
-      }
-
-      if (nextIndex === -1) {
-        if (optionsTable[name]) {
-          if (optionsTable[name].nestedProperties && !optionsTable[name].option) {
-            optionsTable[name].option = option
-            break
-          }
-          throw new Error(`Duplicate configuration name: ${name}`)
-        }
-        optionsTable[name] = option
-        break
-      }
-
-      lastNestedProperties = new Set()
-      index = nextIndex
-
-      if (!optionsTable[intermediateName]) {
-        optionsTable[intermediateName] = {
-          nestedProperties: lastNestedProperties,
-        }
-      } else if (optionsTable[intermediateName].nestedProperties) {
-        lastNestedProperties = optionsTable[intermediateName].nestedProperties
-      } else {
-        optionsTable[intermediateName] = {
-          nestedProperties: lastNestedProperties,
-          option: optionsTable[intermediateName],
-        }
-      }
+  for (const { property, programmatic_only: programmaticOnly } of Object.values(catalog.settings)) {
+    if (!programmaticOnly || Object.hasOwn(defaults, property)) {
+      generateTelemetry(defaults[property], 'default', property)
     }
   }
 }
 
 module.exports = {
-  configurationsTable,
+  getConfiguration,
+  getTransformer,
+  transformValue,
 
   defaults,
 
-  fallbackConfigurations,
+  fallbackConfigurations: Object.entries(catalog?.fallbacks ?? {}),
 
-  optionsTable,
+  optionsTable: catalog?.options ?? {},
 
   configWithOrigin,
 
   parseErrors,
+  reportConfiguration,
 
   generateTelemetry,
 

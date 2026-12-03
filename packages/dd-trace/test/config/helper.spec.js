@@ -6,78 +6,7 @@ const { it, describe, beforeEach, afterEach } = require('mocha')
 const proxyquire = require('proxyquire')
 
 require('../setup/core')
-
-describe('config-helper stable config sources', () => {
-  let StableConfigStub
-
-  beforeEach(() => {
-    StableConfigStub = sinon.stub()
-  })
-
-  afterEach(() => {
-    sinon.restore()
-  })
-
-  it('loads stable config when not in serverless environment', () => {
-    StableConfigStub.callsFake(function () {
-      this.localEntries = {
-        DD_SERVICE: 'local-service',
-        DD_ENV: 'local-env',
-        DD_VERSION: 'local-version',
-      }
-      this.fleetEntries = {
-        DD_SERVICE: 'fleet-service',
-        DD_ENV: 'fleet-env',
-      }
-      this.warnings = []
-    })
-
-    const { getStableConfigSources } = proxyquire('../../src/config/helper', {
-      '../serverless': {
-        IS_SERVERLESS: false,
-      },
-      './stable': StableConfigStub,
-    })
-
-    const sources = getStableConfigSources()
-
-    assert.strictEqual(StableConfigStub.calledOnce, true)
-    assert.deepStrictEqual(sources.localStableConfig, {
-      DD_SERVICE: 'local-service',
-      DD_ENV: 'local-env',
-      DD_VERSION: 'local-version',
-    })
-    assert.deepStrictEqual(sources.fleetStableConfig, {
-      DD_SERVICE: 'fleet-service',
-      DD_ENV: 'fleet-env',
-    })
-    assert.deepStrictEqual(sources.stableConfigWarnings, [])
-  })
-
-  it('does not load stable config in serverless environment', () => {
-    const { getStableConfigSources } = proxyquire('../../src/config/helper', {
-      '../serverless': {
-        IS_SERVERLESS: true,
-      },
-      './stable': StableConfigStub,
-    })
-
-    const sources = getStableConfigSources()
-
-    assert.strictEqual(StableConfigStub.called, false)
-    assert.strictEqual(sources.localStableConfig, undefined)
-    assert.strictEqual(sources.fleetStableConfig, undefined)
-  })
-
-  it('handles empty or missing stable config entries', () => {
-    const { getStableConfigSources } = require('../../src/config/helper')
-
-    const sources = getStableConfigSources()
-
-    assert.deepStrictEqual(sources.localStableConfig, {})
-    assert.deepStrictEqual(sources.fleetStableConfig, {})
-  })
-})
+const { loadStableStartup } = require('../helpers/config')
 
 describe('config-helper env resolution', () => {
   let getValueFromEnvSources
@@ -239,137 +168,49 @@ describe('config-helper env resolution', () => {
     assert.strictEqual(getValueFromEnvSources('DD_TRACE_LOG_LEVEL'), 'debug')
   })
 
-  describe('with stable config and env vars', () => {
-    beforeEach(() => {
-      // Re-load module with stable config enabled (non-serverless)
-      const StableConfigStub = sinon.stub()
-      StableConfigStub.callsFake(function () {
-        this.localEntries = {
-          DD_SERVICE: 'local-service',
-          DD_ENV: 'local-env',
-        }
-        this.fleetEntries = {
-          DD_SERVICE: 'fleet-service',
-        }
-        this.warnings = []
-      })
-
-      const mod = proxyquire('../../src/config/helper', {
-        '../serverless': {
-          IS_SERVERLESS: false,
-        },
-        './stable': StableConfigStub,
-      })
-
-      getValueFromEnvSources = mod.getValueFromEnvSources
-      getEnvironmentVariable = mod.getEnvironmentVariable
-    })
+  describe('with Stable Config and env vars', () => {
+    function loadStableHelper (sources) {
+      return proxyquire('../../src/config/helper', { './startup': loadStableStartup(sources) })
+    }
 
     it('uses fleet over env over local', () => {
       process.env.DD_TRACE_SAMPLE_RATE = '0.5'
       process.env.DD_TRACE_ENABLED = 'true'
-
-      const StableConfigStub = sinon.stub()
-      StableConfigStub.callsFake(function () {
-        this.localEntries = {
+      const helper = loadStableHelper({
+        localEntries: {
           DD_TRACE_SAMPLE_RATE: '0.1',
           DD_TRACE_ENABLED: 'false',
           DD_SERVICE: 'local',
-        }
-        this.fleetEntries = {
+          DD_ENV: 'local-env',
+        },
+        fleetEntries: {
           DD_TRACE_SAMPLE_RATE: '0.9',
           DD_SERVICE: 'fleet',
-        }
-        this.warnings = []
-      })
-
-      const mod = proxyquire('../../src/config/helper', {
-        '../serverless': {
-          IS_SERVERLESS: false,
         },
-        './stable': StableConfigStub,
       })
 
-      getValueFromEnvSources = mod.getValueFromEnvSources
-
-      assert.strictEqual(getValueFromEnvSources('DD_TRACE_SAMPLE_RATE'), 0.9)
-      assert.strictEqual(getValueFromEnvSources('DD_SERVICE'), 'fleet')
-      assert.strictEqual(getValueFromEnvSources('DD_TRACE_ENABLED'), true)
+      assert.strictEqual(helper.getValueFromEnvSources('DD_TRACE_SAMPLE_RATE'), 0.9)
+      assert.strictEqual(helper.getValueFromEnvSources('DD_SERVICE'), 'fleet')
+      assert.strictEqual(helper.getValueFromEnvSources('DD_TRACE_ENABLED'), true)
+      assert.strictEqual(helper.getValueFromEnvSources('DD_ENV'), 'local-env')
     })
 
     it('ignores a rejected higher-priority value and uses the next valid source', () => {
       process.env.DD_TRACE_ENABLED = 'true'
+      const helper = loadStableHelper({ fleetEntries: { DD_TRACE_ENABLED: 'maybe' } })
 
-      const StableConfigStub = sinon.stub()
-      StableConfigStub.callsFake(function () {
-        this.localEntries = {}
-        this.fleetEntries = {
-          DD_TRACE_ENABLED: 'maybe',
-        }
-        this.warnings = []
-      })
-
-      const mod = proxyquire('../../src/config/helper', {
-        '../serverless': {
-          IS_SERVERLESS: false,
-        },
-        './stable': StableConfigStub,
-      })
-
-      getValueFromEnvSources = mod.getValueFromEnvSources
-
-      // The malformed fleet value (highest priority) is ignored so the valid env
-      // value wins, rather than masking it and falling back to the default.
-      assert.strictEqual(getValueFromEnvSources('DD_TRACE_ENABLED'), true)
+      assert.strictEqual(helper.getValueFromEnvSources('DD_TRACE_ENABLED'), true)
     })
 
-    it('returns the env name from the highest-priority valid source', () => {
+    it('distinguishes raw and validated source names', () => {
       process.env.OTEL_LOG_LEVEL = 'debug'
       const log = require('../../src/log')
       sinon.spy(log, 'warn')
+      const helper = loadStableHelper({ fleetEntries: { DD_TRACE_LOG_LEVEL: 'invalid' } })
 
-      const StableConfigStub = sinon.stub()
-      StableConfigStub.callsFake(function () {
-        this.localEntries = {}
-        this.fleetEntries = {
-          DD_TRACE_LOG_LEVEL: 'invalid',
-        }
-        this.warnings = []
-      })
-
-      const mod = proxyquire('../../src/config/helper', {
-        '../serverless': {
-          IS_SERVERLESS: false,
-        },
-        './stable': StableConfigStub,
-      })
-
-      assert.strictEqual(mod.getValidatedConfiguredEnvName('DD_TRACE_LOG_LEVEL'), 'OTEL_LOG_LEVEL')
+      assert.strictEqual(helper.getConfiguredEnvName('DD_TRACE_LOG_LEVEL'), 'DD_TRACE_LOG_LEVEL')
+      assert.strictEqual(helper.getValidatedConfiguredEnvName('DD_TRACE_LOG_LEVEL'), 'OTEL_LOG_LEVEL')
       sinon.assert.notCalled(log.warn)
-    })
-
-    it('does not override defined values with undefined', () => {
-      const StableConfigStub = sinon.stub()
-      StableConfigStub.callsFake(function () {
-        this.localEntries = {
-          DD_SERVICE: 'local-service',
-        }
-        this.fleetEntries = {
-          DD_SERVICE: undefined,
-        }
-        this.warnings = []
-      })
-
-      const mod = proxyquire('../../src/config/helper', {
-        '../serverless': {
-          IS_SERVERLESS: false,
-        },
-        './stable': StableConfigStub,
-      })
-
-      getValueFromEnvSources = mod.getValueFromEnvSources
-
-      assert.strictEqual(getValueFromEnvSources('DD_SERVICE'), 'local-service')
     })
   })
 })
