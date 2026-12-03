@@ -26,11 +26,6 @@ export interface ConfigProperties extends GeneratedConfig {
     sampleRate: number | undefined
     spanSamplingRules: import('../../../../index').SpanSamplingRule[] | undefined
   }
-  stableConfig: {
-    fleetEntries: Record<string, string>
-    localEntries: Record<string, string>
-    warnings: string[] | undefined
-  }
   tracePropagationStyle: GeneratedConfig['tracePropagationStyle']
 }
 
