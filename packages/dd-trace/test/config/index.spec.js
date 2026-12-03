@@ -78,7 +78,7 @@ describe('Config', () => {
     const loadServerless = proxyquire.noPreserveCache()
     const serverless = loadServerless('../../src/serverless', {})
     const stubs = { '../serverless': serverless }
-    if (ddMajor !== DD_MAJOR) {
+    if (overrides.ddMajor !== undefined) {
       const source = structuredClone(require('../../src/config/supported-configurations.json'))
       applyConfigOverrides(source.supportedConfigurations, ddMajor)
       const WasmConfigResolver = require('../../src/config/wasm-resolver')

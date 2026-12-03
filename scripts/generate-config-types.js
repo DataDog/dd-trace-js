@@ -51,6 +51,7 @@ const TRANSFORM_TYPE_OVERRIDES = {
   setGRPCRange: 'number[]',
   splitJSONPathRules: 'string[]',
   toURL: 'URL',
+  validateLegacyOtelPropagators: 'string[] | undefined',
   validateOtelPropagators: 'string[] | undefined',
 }
 

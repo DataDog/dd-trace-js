@@ -123,7 +123,7 @@ function resolveEnvironment (name, environment, includeStable, reportInvalid) {
   const resolved = snapshot?.settings[0]?.resolved
   if (resolved) {
     return {
-      name: resolved.input_name ?? canonical,
+      name: resolved.input_name,
       value: /** @type {string | number | boolean | object | undefined} */ (
         decodeValue(resolved.value, snapshot.hostValues)
       ),
