@@ -633,7 +633,8 @@ function wrapResolve (resolve, isJit = false) {
     // Executor v2 creates a new getAbortSignal function for each resolver.
     let rootCtx = isJit
       ? legacyStorage.getStore()?.graphqlRootCtx
-      : contexts.get(info?.getAbortSignal ?? info?.variableValues) ?? contexts.get(info?.variableValues)
+      : contexts.get(info?.getAbortSignal ?? info?.variableValues) ?? contexts.get(info?.variableValues) ??
+        nativeRootCtx()
     let config = rootCtx?.config
     if (!config) {
       rootCtx = rootCtx?.deref?.()
@@ -1567,6 +1568,14 @@ function rememberExecutionContext (context) {
     return
   }
   registerExecutionContext(rootCtx, store, executionKey, legacyExecutionKey)
+}
+
+/**
+ * GraphQL 17's execute channel exposes no key shared with the resolvers, so they find the execution by its store.
+ */
+function nativeRootCtx () {
+  const rootCtx = legacyStorage.getStore()?.graphqlRootCtx
+  return rootCtx?.native ? rootCtx : undefined
 }
 
 /**
