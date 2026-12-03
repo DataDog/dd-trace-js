@@ -11,7 +11,6 @@ const uuid = require('../../../../vendor/dist/crypto-randomuuid') // we need to 
 const set = require('../../../datadog-core/src/utils/src/set')
 const { NODE_MAJOR } = require('../../../../version')
 const log = require('../log')
-const { errorChannel, errorRecordChannel, warnChannel } = require('../log/channels')
 const { warn } = require('../log/writer')
 const pkg = require('../pkg')
 const { isTrue } = require('../util')
@@ -97,9 +96,6 @@ const tracerMetrics = telemetryMetrics.manager.namespace('tracers')
  * | 'local_stable_config'
  * | 'fleet_stable_config'} TelemetrySource
  * @typedef {'remote_config' | 'calculated'} RevertibleTelemetrySource
- * @typedef {Exclude<import('./startup').StartOrigin, 'code'>} StartupEnvOrigin
- * @typedef {[typeof process.env | undefined, StartupEnvOrigin, string | undefined]} StartupEnvSource
- * @typedef {{ parsed: unknown, transformed: unknown }} StartupHostResult
  * @typedef {import('../../../../index').TracerOptions} TracerOptions
  * @typedef {import('./config-types').ConfigKey} ConfigKey
  * @typedef {import('./config-types').ConfigPath} ConfigPath
@@ -243,17 +239,12 @@ function encodePortableOption (kind, value) {
   if (!numeric && kind !== 'boolean' && kind !== 'string') {
     return
   }
-  if (typeof value === 'string' || typeof value === 'boolean') {
-    return value
+  if (numeric && typeof value === 'number') {
+    // JSON.stringify loses signed zero and writes non-finite numbers as null.
+    if (Object.is(value, -0)) return '-0'
+    if (!Number.isFinite(value)) return String(value)
   }
-  if (typeof value !== 'number' || Number.isNaN(value)) {
-    return null
-  }
-  if (!Number.isFinite(value)) {
-    return numeric ? String(value) : null
-  }
-  // JSON.stringify writes -0 as 0. The core accepts its numeric spelling.
-  return numeric && Object.is(value, -0) ? '-0' : value
+  return typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number' ? value : null
 }
 
 /**
@@ -275,30 +266,22 @@ function hasNestedOptions (properties, value) {
 
 /**
  * @param {object} options
+ * @param {import('./startup').StartEntry[]} entries
  * @param {{ hostValues: StartupOption[], originalOptions: Map<string, unknown> }} host
  * @param {string} [root]
- * @returns {Generator<import('./startup').StartEntry[], void, unknown>}
- * @yields {import('./startup').StartEntry[]} Options already read from the same object.
  */
-function * walkStartupOptions (options, host, root = '') {
-  /** @type {import('./startup').StartEntry[]} */
-  let batch = []
+function collectOptions (options, entries, host, root = '') {
   for (const [name, value] of Object.entries(options)) {
     const fullName = root ? `${root}.${name}` : name
     const route = optionsTable[fullName]
     const setting = route?.setting
-    // Resolve earlier options before nested accessors or unknown-option warnings can run.
-    if (batch.length && (route?.children || !setting)) {
-      yield batch
-      batch = []
-    }
     if (route?.children) {
       if (hasNestedOptions(route.children, value)) {
-        yield * walkStartupOptions(value, host, fullName)
+        collectOptions(value, entries, host, fullName)
         continue
       }
-      if (!route.setting && fullName === 'tracePropagationStyle') {
-        yield * walkStartupOptions({ inject: value, extract: value }, host, fullName)
+      if (!setting && fullName === 'tracePropagationStyle') {
+        collectOptions({ inject: value, extract: value }, entries, host, fullName)
         continue
       }
     }
@@ -308,20 +291,14 @@ function * walkStartupOptions (options, host, root = '') {
       const kind = getConfiguration(setting).kind
       host.originalOptions.set(fullName, value)
       const encoded = encodePortableOption(kind, value)
-      batch.push({
+      entries.push({
         name: fullName,
         value: encoded === undefined
           ? { kind: 'host', value: host.hostValues.push({ setting, kind, name: fullName, value }) - 1 }
           : encoded,
       })
-      // Reporting host or invalid inputs can read user objects before the next transform.
-      if (encoded == null) {
-        yield batch
-        batch = []
-      }
     }
   }
-  if (batch.length) yield batch
 }
 
 /**
@@ -369,7 +346,8 @@ class Config extends ConfigBase {
   constructor (options = emptyOptions) {
     super()
 
-    const stable = getStableConfig()
+    const environment = getStartupEnvironment()
+    const stable = getStableConfig(() => environment)
 
     // Configure the logger first so it can be used to warn about other configs
     // TODO: Implement auto buffering of inside of log module before first
@@ -387,7 +365,13 @@ class Config extends ConfigBase {
     }
 
     this.#applyDefaults()
-    this.#applyInitialConfig(options, stable !== undefined)
+    const snapshot = resolveInitialConfig({
+      environment,
+      includeStable: stable !== undefined,
+      report: reportConfiguration,
+    }, transformEnvironment, log)
+    if (snapshot) this.#applyStartupSnapshot(snapshot)
+    if (options !== emptyOptions) this.#applyProgrammaticOptions(options)
     this.#applyCalculated()
 
     warnWrongOtelSettings()
@@ -403,57 +387,30 @@ class Config extends ConfigBase {
 
   /**
    * @param {TracerOptions} options
-   * @param {boolean} includeStable
    */
-  #applyInitialConfig (options, includeStable) {
-    const observed = options !== emptyOptions ||
-      warnChannel.hasSubscribers || errorChannel.hasSubscribers || errorRecordChannel.hasSubscribers
+  #applyProgrammaticOptions ({ experimental, ...options }) {
+    /** @type {import('./startup').StartEntry[]} */
+    const entries = []
     /** @type {StartupOption[]} */
     const hostValues = []
     /** @type {Map<string, unknown>} */
     const originalOptions = new Map()
     const host = { hostValues, originalOptions }
-    const optionInputs = (function * () {
-      const { experimental, ...rest } = options
-      if (experimental) {
-        // @ts-expect-error - Difficult to type this correctly.
-        yield * walkStartupOptions(experimental, host, 'experimental')
-      }
-      yield * walkStartupOptions(rest, host)
-    })()
-
-    /** @type {import('./startup').StartupObserver | undefined} */
-    const observe = observed
-      ? ({ phase }) => {
-          if (phase === 'environment') {
-            return { environment: getStartupEnvironment() }
-          }
-          if (phase === 'diagnostics') {
-            return
-          }
-          const batch = optionInputs.next()
-          return batch.done ? { options: [] } : { options: batch.value, more: true }
-        }
-      : undefined
-    const snapshot = resolveInitialConfig({
-      environment: observed ? undefined : getStartupEnvironment(),
-      includeStable,
-      ...host,
-      report: reportConfiguration,
-      observe,
-    }, (name, value, origin, opaque, inputName) => {
-      if (origin === 'code' && opaque) {
+    if (experimental) collectOptions(experimental, entries, host, 'experimental')
+    collectOptions(options, entries, host)
+    const snapshot = resolveStartup([{ origin: 'code', entries }], (name, value, origin, opaque, inputName) => {
+      if (opaque) {
         const option = /** @type {StartupOption} */ (value)
         return transformProgrammaticOption(option, origin)
       }
-      if (origin === 'code' && typeof value === 'string') {
+      if (typeof value === 'string') {
         const original = originalOptions.get(inputName ?? name)
         if (typeof original === 'string' && /[\uD800-\uDFFF]/u.test(original)) {
           value = original
         }
       }
       return transformEnvironment(name, value, origin, opaque, inputName)
-    }, log)
+    }, log, { ...host, report: reportConfiguration })
 
     if (snapshot) {
       this.#applyStartupSnapshot(snapshot, originalOptions)
@@ -500,7 +457,7 @@ class Config extends ConfigBase {
         }
       }
       const snapshot = resolveStartup(
-        [{ origin: 'remote_config', entries }], transformEnvironment, log, reportConfiguration
+        [{ origin: 'remote_config', entries }], transformEnvironment, log, { report: reportConfiguration }
       )
       if (snapshot) {
         this.#applyStartupSnapshot(snapshot)

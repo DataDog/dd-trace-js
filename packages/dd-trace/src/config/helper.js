@@ -53,8 +53,8 @@ function getStartupEnvironment () {
   return environment
 }
 
-function getStableConfig () {
-  return readStableConfig(getStartupEnvironment)
+function getStableConfig (readEnvironment = getStartupEnvironment) {
+  return readStableConfig(readEnvironment)
 }
 
 /**
@@ -167,10 +167,9 @@ function lookupConfiguration (name, reportInvalid) {
  * @returns {string | number | boolean | object | undefined}
  */
 function getRegisteredDefault (name) {
-  const canonical = aliasToCanonical[name] ?? name
-  const setting = settings[canonical]
-  return setting?.default === undefined
-    ? require('./defaults').defaults[setting?.property ?? canonical]
+  const setting = settings[aliasToCanonical[name] ?? name]
+  return setting.default === undefined
+    ? require('./defaults').defaults[setting.property]
     : decodeValue(setting.default)
 }
 

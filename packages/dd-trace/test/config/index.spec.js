@@ -73,10 +73,7 @@ describe('Config', () => {
 
   // Reload the config module with each call to getConfig to ensure we get a new instance of the config.
   const getConfig = (options, overrides = {}) => {
-    const {
-      ddMajor = DD_MAJOR,
-      logChannels,
-    } = overrides
+    const { ddMajor = DD_MAJOR } = overrides
 
     const loadServerless = proxyquire.noPreserveCache()
     const serverless = loadServerless('../../src/serverless', {})
@@ -87,13 +84,13 @@ describe('Config', () => {
       const WasmConfigResolver = require('../../src/config/wasm-resolver')
       stubs['./config-core.node'] = null
       stubs['./wasm-resolver'] = class extends WasmConfigResolver {
-        request (bytes) {
+        request (bytes, host) {
           const input = JSON.parse(bytes)
           if (input.operation === 'load_tracer_manifest') {
             input.manifest = { kind: 'json', value: JSON.stringify(source) }
             bytes = Buffer.from(JSON.stringify(input))
           }
-          return super.request(bytes)
+          return super.request(bytes, host)
         }
       }
     }
@@ -127,7 +124,6 @@ describe('Config', () => {
       'node:fs': fs,
       './helper': configHelper,
       './startup': startup,
-      ...(logChannels && { '../log/channels': logChannels }),
       '../pkg': pkg,
     })
     return createConfig(options)
@@ -466,7 +462,7 @@ describe('Config', () => {
     assert.strictEqual(config.lookup, lookup)
   })
 
-  it('should report a programmatic warning before reading the next nested option', () => {
+  it('resolves the programmatic options captured before reporting parse warnings', () => {
     const warning = 'Sample rate out of range between 0 and 1: 1.5 for sampleRate (source: code), picked default'
     const runtimeMetrics = { enabled: false }
     const warnChannel = channel('datadog:log:warn')
@@ -480,7 +476,8 @@ describe('Config', () => {
       const config = getConfig({ sampleRate: 1.5, runtimeMetrics })
 
       assert.strictEqual(config.sampleRate, 1)
-      assert.strictEqual(config.runtimeMetrics.enabled, true)
+      assert.strictEqual(config.runtimeMetrics.enabled, false)
+      assert.strictEqual(runtimeMetrics.enabled, true)
       assert.strictEqual(config.getOrigin('sampleRate'), 'code')
       assertObjectContains(getLatestConfigUpdate('DD_TRACE_SAMPLE_RATE'), {
         value: 1.5,
@@ -3279,7 +3276,7 @@ describe('Config', () => {
     sinon.assert.calledOnce(iterate)
   })
 
-  it('reports a host option before transforming the next option', () => {
+  it('resolves programmatic options before serializing their telemetry', () => {
     const headerTags = ['x-before']
     const config = getConfig({
       tags: {
@@ -3291,7 +3288,8 @@ describe('Config', () => {
       headerTags,
     })
 
-    assert.deepStrictEqual(config.headerTags, ['x-after'])
+    assert.deepStrictEqual(config.headerTags, ['x-before'])
+    assert.deepStrictEqual(headerTags, ['x-after'])
   })
 
   it('should preserve negative zero in numeric programmatic options', () => {
@@ -6102,11 +6100,6 @@ describe('Config', () => {
     let localConfigPath
     let fleetConfigPath
 
-    function logChannelsWithoutSubscribers () {
-      const channelState = { hasSubscribers: false }
-      return { warnChannel: channelState, errorChannel: channelState, errorRecordChannel: channelState }
-    }
-
     beforeEach(() => {
       env = process.env
       tempDir = fs.mkdtempSync(path.join(baseTempDir, 'config-test-'))
@@ -6133,7 +6126,7 @@ apm_configuration_default:
       assert.strictEqual(config.runtimeMetrics.enabled, true)
     })
 
-    it('reports a local Stable Config warning before reading the next host transform', () => {
+    it('resolves Stable Config values before reporting parse warnings', () => {
       const template = path.join(tempDir, 'blocked.html')
       fs.writeFileSync(template, 'before warning')
       fs.writeFileSync(localConfigPath, `
@@ -6150,7 +6143,8 @@ apm_configuration_default:
       warnings.subscribe(onWarning)
       try {
         const config = getConfig()
-        assert.strictEqual(config.appsec.DD_APPSEC_HTTP_BLOCKED_TEMPLATE_HTML, 'after warning')
+        assert.strictEqual(config.appsec.DD_APPSEC_HTTP_BLOCKED_TEMPLATE_HTML, 'before warning')
+        assert.strictEqual(readFileSync(template, 'utf8'), 'after warning')
       } finally {
         warnings.unsubscribe(onWarning)
       }
@@ -6160,7 +6154,7 @@ apm_configuration_default:
       process.env.DD_TAGS = '__proto__:excluded,team:checkout,constructor:kept'
       process.env.OTEL_EXPORTER_OTLP_HEADERS = '%5F%5Fproto%5F%5F=excluded,constructor=kept,x-tenant=abc'
 
-      const config = getConfig(undefined, { logChannels: logChannelsWithoutSubscribers() })
+      const config = getConfig()
 
       assert.strictEqual(Object.hasOwn(config.OTEL_EXPORTER_OTLP_HEADERS, '__proto__'), false)
       assert.strictEqual(Object.getPrototypeOf(config.OTEL_EXPORTER_OTLP_HEADERS), Object.prototype)
@@ -6182,7 +6176,7 @@ apm_configuration_default:
       process.env.DD_SERVICE_NAME = 'later-alias'
       process.env.DD_ENV = 'process-env'
 
-      const config = getConfig(undefined, { logChannels: logChannelsWithoutSubscribers() })
+      const config = getConfig()
 
       assert.strictEqual(config.service, 'process-service')
       assert.strictEqual(config.env, 'fleet-env')
@@ -6210,7 +6204,7 @@ apm_configuration_default:
             : { DD_SERVICE: 'canonical', DD_SERVICE_NAME: alias }),
         }
 
-        const config = getConfig(undefined, { logChannels: logChannelsWithoutSubscribers() })
+        const config = getConfig()
 
         assert.strictEqual(config.service, 'canonical')
       })
@@ -6237,38 +6231,31 @@ apm_configuration_default:
       })
     }
 
-    for (const deprecated of [false, true]) {
-      const label = deprecated ? ' without warning about a removed key' : ''
-      it(`reads process environment after reporting a local Stable Config warning${label}`, () => {
-        fs.writeFileSync(localConfigPath, 'apm_configuration_default:\n  DD_RUNTIME_METRICS_ENABLED: maybe\n')
-        process.env.DD_SERVICE = 'before'
-        const deprecatedKey = 'DD_APPSEC_COLLECT_ALL_HEADERS'
-        if (deprecated) {
-          process.env[deprecatedKey] = 'false'
-        }
-        const name = 'DD_RUNTIME_METRICS_ENABLED'
-        const warnChannel = channel('datadog:log:warn')
-        const onWarning = sinon.spy(message => {
-          if (message.includes(name)) {
-            process.env.DD_SERVICE = 'after-warning'
-            delete process.env[deprecatedKey]
-          }
-        })
-        const emitWarning = sinon.spy(process, 'emitWarning')
-        warnChannel.subscribe(onWarning)
-        try {
-          const config = getConfig()
-
-          sinon.assert.neverCalledWithMatch(emitWarning, sinon.match(deprecatedKey))
-          assert.strictEqual(config.service, 'after-warning')
-          assert.strictEqual(config.getOrigin('service'), 'env_var')
-          sinon.assert.calledWithMatch(onWarning, sinon.match(name))
-        } finally {
-          warnChannel.unsubscribe(onWarning)
-          emitWarning.restore()
+    it('captures the environment once and reads programmatic options after source warnings', () => {
+      fs.writeFileSync(localConfigPath, 'apm_configuration_default:\n  DD_RUNTIME_METRICS_ENABLED: maybe\n')
+      process.env.DD_SERVICE = 'before'
+      const options = { startupLogs: false }
+      const name = 'DD_RUNTIME_METRICS_ENABLED'
+      const warnChannel = channel('datadog:log:warn')
+      const onWarning = sinon.spy(message => {
+        if (message.includes(name)) {
+          process.env.DD_SERVICE = 'after-warning'
+          options.startupLogs = true
         }
       })
-    }
+      warnChannel.subscribe(onWarning)
+      try {
+        const config = getConfig(options)
+
+        assert.strictEqual(config.service, 'before')
+        assert.strictEqual(config.getOrigin('service'), 'env_var')
+        assert.strictEqual(config.startupLogs, true)
+        assert.strictEqual(config.getOrigin('startupLogs'), 'code')
+        sinon.assert.calledWithMatch(onWarning, sinon.match(name))
+      } finally {
+        warnChannel.unsubscribe(onWarning)
+      }
+    })
 
     it('should normalize stable site and OTLP protocol configuration', () => {
       fs.writeFileSync(

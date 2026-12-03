@@ -10,7 +10,7 @@ const directory = typeof __dirname === 'undefined' ? undefined : __dirname
  * @typedef {StartOrigin | 'default'} CoreOrigin
  * @typedef {{ name: string, value: string | boolean | number | null | WireValue, config_id?: string }} StartEntry
  * @typedef {{ origin: StartOrigin, entries: StartEntry[] }} StartLayer
- * @typedef {{ kind: 'boolean', value: boolean } | { kind: 'number', value: number | 'Infinity' | '-Infinity' | '-0' }
+ * @typedef {{ kind: 'boolean', value: boolean } | { kind: 'number', value: number | 'Infinity' | '-Infinity' }
  * | { kind: 'string' | 'json', value: string } | { kind: 'host', value: number }
  * | { kind: 'array', value: WireValue[] } | { kind: 'map', value: Record<string, string> }} WireValue
  * @typedef {{ name: string, input_name?: string, origin: CoreOrigin, config_id?: string, input: string | WireValue,
@@ -27,11 +27,8 @@ const directory = typeof __dirname === 'undefined' ? undefined : __dirname
  * @typedef {ConfigurationReport & { status: 'complete', settings: Setting[] }} Snapshot
  * @typedef {{ status: 'pending',
  *   requests: { slot: number, key: string, input_name?: string, origin: CoreOrigin, value: WireValue }[] }} Pending
- * @typedef {ConfigurationReport & { status: 'observe_startup',
- *   phase: 'environment' | 'options' | 'diagnostics' }} StartupObservation
- * @typedef {(observation: StartupObservation) =>
- *   { environment: Record<string, string | undefined> } | { options: StartEntry[], more?: boolean } |
- *   undefined} StartupObserver
+ * @typedef {(Snapshot | Pending | StableReply | CompiledSchema | RawLookup | EnvironmentReply
+ *   | { status: 'manifest_missing' }) & { deprecations?: DeprecationWarning[] }} Reply
  * @typedef {{ status: 'error', message: string }} Failure
  * @typedef {{ status: 'stable_config_ready', names: string[], warnings: string[] }} StableReply
  * @typedef {{ names: Set<string>, warnings: string[] }} StableConfigInfo
@@ -55,17 +52,16 @@ const directory = typeof __dirname === 'undefined' ? undefined : __dirname
  * @typedef {(name: string, value: unknown, origin: CoreOrigin, opaque: boolean, inputName?: string) => unknown}
  *   HostTransformer
  * @typedef {{ debug: (message: string, detail: string) => void, warn?: (message: string) => void }} StartupLogger
- * @typedef {{ hostValues?: unknown[], observe?: StartupObserver, originalOptions?: Map<string, unknown>,
+ * @typedef {{ hostValues?: unknown[], originalOptions?: Map<string, unknown>,
  *   report?: typeof import('./defaults').reportConfiguration }} StartupHost
+ * @typedef {import('./wasm-resolver').HostCallback} HostCallback
  * @typedef {{
- *   request: (request: Buffer) => Buffer,
+ *   request: (request: Buffer, host?: HostCallback) => Buffer,
  * }} NativeResolver
- * @typedef {{ resolver: NativeResolver, catalog: Catalog, depth: number,
+ * @typedef {{ resolver: NativeResolver, catalog: Catalog,
  *   stableConfig?: StableConfigInfo }} ResolverState
  */
 
-/** @type {(new () => NativeResolver) | null | undefined} */
-let ConfigResolver
 /** @type {ResolverState | undefined} */
 let layersResolver
 let loadingResolver = false
@@ -115,55 +111,39 @@ function decodeValue (encoded, hostValues) {
 /**
  * @param {NativeResolver} resolver
  * @param {object} body
- * @returns {(Snapshot | Pending | StableReply | StartupObservation | CompiledSchema | RawLookup | EnvironmentReply
- *   | { status: 'manifest_missing' }) & { deprecations?: DeprecationWarning[] }}
+ * @param {HostCallback} [host]
+ * @returns {Reply | undefined}
  */
-function request (resolver, body) {
-  const state = layersResolver
-  const depth = state?.resolver === resolver ? state.depth : 0
-  const payload = depth > 0 ? { version: 1, depth, ...body } : { version: 1, ...body }
-  let response
-  // A WebAssembly filesystem import can reenter configuration while Rust is borrowing the resolver.
-  layersResolver = undefined
-  try {
-    response = resolver.request(Buffer.from(JSON.stringify(payload)))
-  } finally {
-    layersResolver = state
-  }
-  /** @type {ReturnType<typeof request> | Failure} */
+function request (resolver, body, host) {
+  const input = Buffer.from(JSON.stringify({ version: 1, ...body }))
+  const response = host === undefined ? resolver.request(input) : resolver.request(input, host)
+  /** @type {Reply | Failure | null} */
   const reply = JSON.parse(response.toString())
-  if (reply.status === 'error') {
+  if (reply?.status === 'error') {
     throw new Error(reply.message)
   }
-  return reply
+  return reply ?? undefined
 }
 
 /**
  * @param {StartupLogger} log
  */
 function getResolverFactory (log) {
-  if (ConfigResolver !== undefined) {
-    return ConfigResolver
-  }
-  ConfigResolver = null
   // File reads in the native resolver do not pass through Node's permission checks.
   if (directory !== undefined && !('permission' in process)) {
     try {
-      const binding = require(join(directory, 'config-core.node'))
-      if (typeof binding.JsConfigResolver !== 'function') {
+      const { JsConfigResolver } = require(join(directory, 'config-core.node'))
+      if (typeof JsConfigResolver !== 'function') {
         throw new TypeError('The native configuration binding has no resolver')
       }
-      ConfigResolver = binding.JsConfigResolver
+      return JsConfigResolver
     } catch (error) {
       if (error.code !== 'MODULE_NOT_FOUND') {
         log.debug('Cannot use the native configuration resolver: %s', error.message)
       }
     }
   }
-  if (ConfigResolver === null && globalThis.WebAssembly !== undefined) {
-    ConfigResolver = require('./wasm-resolver')
-  }
-  return ConfigResolver
+  if (globalThis.WebAssembly !== undefined) return require('./wasm-resolver')
 }
 
 /**
@@ -189,10 +169,10 @@ function getResolver (log = bootstrapLog) {
         manifest: { kind: 'json', value: JSON.stringify(require('./supported-configurations.json')) },
       })
     }
-    if (reply.status !== 'schema') {
+    if (reply?.status !== 'schema') {
       throw new Error('The core returned an unexpected schema reply')
     }
-    layersResolver = { resolver, catalog: reply.catalog, depth: -1 }
+    layersResolver = { resolver, catalog: reply.catalog }
     return layersResolver
   } catch (error) {
     log.debug('Cannot initialize the configuration resolver: %s', error.message)
@@ -219,15 +199,16 @@ function readStableConfig (readEnvironment) {
     if (IS_SERVERLESS) return
     let stable
     try {
-      const reply = runResolver({
+      const state = getResolver()
+      if (!state) return
+      const reply = request(state.resolver, {
         operation: 'read_stable_config',
         platform: process.platform,
         argv: process.argv,
         environment: readEnvironment(),
         retain: true,
-      })
-      if (!reply) return
-      if (reply.status !== 'stable_config_ready') {
+      }, () => {})
+      if (reply?.status !== 'stable_config_ready') {
         throw new Error('The core returned an unexpected Stable Config reply')
       }
       stable = { names: new Set(reply.names), warnings: reply.warnings }
@@ -242,8 +223,8 @@ function readStableConfig (readEnvironment) {
 }
 
 /**
- * @param {StartupHost & { environment?: Record<string, string | undefined>, includeStable?: boolean,
- *   lookup?: string, reportInvalid?: boolean }} input
+ * @param {{ environment?: Record<string, string | undefined>, includeStable?: boolean,
+ *   lookup?: string, reportInvalid?: boolean, report?: StartupHost['report'] }} input
  * @param {HostTransformer} [transform]
  * @param {StartupLogger} log
  */
@@ -257,9 +238,8 @@ function resolveInitialConfig (input, transform, log = bootstrapLog) {
     lookup: input.lookup,
     report_to_host: input.reportInvalid !== false,
     report_sources: input.reportInvalid !== false,
-    observe: input.observe !== undefined,
     skip_defaults: true,
-  }, log, transform, input)
+  }, log, transform, { report: input.report })
   if (reply?.status === 'complete') return reply
 }
 
@@ -291,7 +271,6 @@ function projectEnvironment (environment, internalOnly) {
     internal_only: internalOnly,
   })
   if (reply?.status === 'environment') {
-    reportDeprecations(reply.deprecations)
     return Object.fromEntries(Object.entries(reply.entries).map(([name, index]) => [name, entries[index][1]]))
   }
 }
@@ -305,17 +284,37 @@ function projectEnvironment (environment, internalOnly) {
 function runResolver (body, log = bootstrapLog, transform, host) {
   const state = getResolver(log)
   if (!state) return
-  const readStable = body.operation === 'read_stable_config'
-  state.depth++
+  const hostValues = host?.hostValues ?? []
+  let transforming = false
+  let result
   try {
-    if (readStable) return request(state.resolver, body)
-    return resolveRequest(state.resolver, body, transform, log, host)
+    result = request(state.resolver, body, effect => {
+      /** @type {Pending & { deprecations?: DeprecationWarning[] }} */
+      const reply = JSON.parse(effect.toString())
+      transforming = true
+      reportDeprecations(reply.deprecations)
+      if (!transform) return
+      const outcomes = reply.requests.map(({ key, input_name: inputName, origin, value }) => {
+        const transformed = transform(key, decodeValue(value, hostValues), origin, value.kind === 'host', inputName)
+        return transformed === undefined
+          ? { status: 'reject' }
+          : { status: 'accept', value: { kind: 'host', value: hostValues.push(transformed) - 1 } }
+      })
+      transforming = false
+      return Buffer.from(JSON.stringify(outcomes))
+    })
   } catch (error) {
-    if (!readStable) resetResolver(state.resolver, log)
-    throw error
-  } finally {
-    state.depth--
+    if (transforming) throw error
+    log.debug('Cannot use the configuration resolver: %s', error.message)
+    return
   }
+  reportDeprecations(result?.deprecations)
+  if (result?.status !== 'complete') return result
+  if (body.report_to_host && (result.warnings?.length || result.telemetry?.length)) {
+    const report = host?.report ?? require('./defaults').reportConfiguration
+    report(result, log, hostValues, host?.originalOptions, body.lookup)
+  }
+  return { ...result, hostValues }
 }
 
 /** @param {DeprecationWarning[] | undefined} warnings */
@@ -332,77 +331,12 @@ function reportDeprecations (warnings) {
 }
 
 /**
- * @param {NativeResolver} resolver
- * @param {object & { report_to_host?: boolean, lookup?: string }} input
- * @param {HostTransformer | undefined} transform
- * @param {StartupLogger} log
- * @param {StartupHost} [host]
- * @returns {StartupSnapshot | RawLookup | EnvironmentReply | undefined}
- */
-function resolveRequest (resolver, input, transform, log, host) {
-  const hostValues = host?.hostValues ?? []
-  let next = input
-  while (true) {
-    let reply
-    try {
-      reply = request(resolver, next)
-    } catch (error) {
-      if (next !== input) resetResolver(resolver, log)
-      const message = next === input
-        ? 'Cannot use the configuration resolver: %s'
-        : 'Cannot finish configuration resolution: %s'
-      log.debug(message, error.message)
-      return
-    }
-
-    if (reply.status === 'raw_lookup' || reply.status === 'environment') return reply
-    reportDeprecations(reply.deprecations)
-    if (input.report_to_host && (reply.status === 'complete' || reply.status === 'observe_startup') &&
-      (reply.warnings?.length || reply.telemetry?.length)) {
-      const report = host?.report ?? require('./defaults').reportConfiguration
-      report(reply, log, hostValues, host?.originalOptions, input.lookup)
-    }
-    if (reply.status === 'complete') {
-      return { ...reply, hostValues }
-    }
-    if (reply.status === 'observe_startup' && host?.observe) {
-      next = { operation: 'continue_startup', phase: reply.phase, ...host.observe(reply) }
-      continue
-    }
-    if (reply.status === 'pending' && transform) {
-      const outcomes = reply.requests.map(({ key, input_name: inputName, origin, value }) => {
-        const transformed = transform(key, decodeValue(value, hostValues), origin, value.kind === 'host', inputName)
-        return transformed === undefined
-          ? { status: 'reject' }
-          : { status: 'accept', value: { kind: 'host', value: hostValues.push(transformed) - 1 } }
-      })
-      next = { operation: 'resume', outcomes }
-      continue
-    }
-    return
-  }
-}
-
-/**
- * @param {NativeResolver} resolver
- * @param {StartupLogger} log
- */
-function resetResolver (resolver, log) {
-  try {
-    request(resolver, { operation: 'cancel' })
-  } catch (error) {
-    layersResolver = undefined
-    log.debug('Cannot reset the configuration resolver: %s', error.message)
-  }
-}
-
-/**
  * @param {StartLayer[] | undefined} layers Omit layers to resolve defaults.
  * @param {HostTransformer | undefined} transform
  * @param {StartupLogger} log
- * @param {StartupHost['report']} [report]
+ * @param {StartupHost} [host]
  */
-function resolveStartup (layers, transform, log = bootstrapLog, report) {
+function resolveStartup (layers, transform, log = bootstrapLog, host) {
   if (layers?.every(({ entries }) => entries.length === 0)) return
   const hasLayers = layers !== undefined
   const reply = runResolver({
@@ -411,7 +345,7 @@ function resolveStartup (layers, transform, log = bootstrapLog, report) {
     settings_by_property: hasLayers,
     report_to_host: hasLayers,
     inputs: { layers, skip_defaults: hasLayers, report_sources: hasLayers },
-  }, log, transform, { report })
+  }, log, transform, host)
   if (reply?.status === 'complete') return reply
 }
 

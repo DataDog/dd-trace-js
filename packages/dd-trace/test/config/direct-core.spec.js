@@ -11,11 +11,16 @@ const addon = join(directory, 'config-core.node')
 
 function exerciseConfig () {
   const assert = require('node:assert/strict')
-  const { writeFileSync } = require('node:fs')
+  const fs = require('node:fs')
+  const { writeFileSync } = fs
   const { join } = require('node:path')
   const Module = require('node:module')
 
   const directory = process.argv[1]
+  const wasm = process.argv[2] === 'wasm'
+  let afterStableRead
+  let nestedFileError
+  let sawNestedFileRead = false
   const load = Module._load
   Module._load = function (name, parent, isMain) {
     if (parent?.filename.startsWith(directory) && name === '@datadog/libdatadog-extras') {
@@ -23,16 +28,31 @@ function exerciseConfig () {
     }
     return load(name, parent, isMain)
   }
-  const wasm = process.argv[2] === 'wasm'
+  const close = fs.closeSync
+  if (wasm) {
+    fs.closeSync = function (descriptor) {
+      close(descriptor)
+      const callback = afterStableRead
+      afterStableRead = undefined
+      try {
+        callback?.()
+      } catch (error) {
+        nestedFileError = error
+      }
+    }
+  }
   const Resolver = wasm
     ? require(join(directory, 'wasm-resolver'))
     : require(join(directory, 'config-core.node')).JsConfigResolver
+  fs.closeSync = close
   const request = Resolver.prototype.request
   const handle = new Resolver()
   if (!wasm) {
     assert.throws(() => handle.request('not a buffer'))
     assert.throws(() => handle.request(Buffer.from(new SharedArrayBuffer(16))), /unshared request Buffer/)
     assert.throws(() => Reflect.apply(request, {}, [Buffer.from('{}')]))
+  } else {
+    assert.throws(() => handle.request(Buffer.alloc(0)), /Cannot allocate a config resolver buffer/)
   }
   assert.strictEqual(JSON.parse(handle.request(Buffer.from('{'))).status, 'error')
 
@@ -69,13 +89,35 @@ function exerciseConfig () {
   assert.deepStrictEqual(values.OTEL_TEST_HEADERS, { key: 'some value' })
 
   const calls = []
-  Resolver.prototype.request = function (body) {
-    const output = request.call(this, body)
-    const { operation, manifest, lookup, stable_config: stableInput } = JSON.parse(body)
+  const effects = []
+  Resolver.prototype.request = function (body, host) {
+    const { operation, manifest, lookup, observe, depth, inputs, stable_config: stableInput } = JSON.parse(body)
+    if (wasm && operation === 'read_stable_config') {
+      afterStableRead = () => {
+        const query = Buffer.from(JSON.stringify({
+          version: 1,
+          operation: 'resolve_startup',
+          lookup: 'DD_ENV',
+          resolved_only: true,
+          environment: { DD_ENV: 'during-file-read' },
+        }))
+        const nested = JSON.parse(request.call(this, query, () => {}))
+        assert.strictEqual(nested.settings[0].resolved.value.value, 'during-file-read')
+        sawNestedFileRead = true
+      }
+    }
+    const output = host === undefined
+      ? request.call(this, body)
+      : request.call(this, body, effect => {
+        effects.push(JSON.parse(effect))
+        return host(effect)
+      })
     const { status, names, entries, stable_config: stableOutput, telemetry } = JSON.parse(output)
     assert.strictEqual(stableInput, undefined)
     assert.strictEqual(stableOutput, undefined)
-    calls.push({ operation, status, manifest, lookup, names, entries, telemetry, resolver: this })
+    assert.strictEqual(depth, undefined)
+    assert.strictEqual(observe, undefined)
+    calls.push({ operation, status, manifest, lookup, names, entries, telemetry, resolver: this, inputs })
     return output
   }
 
@@ -107,26 +149,55 @@ function exerciseConfig () {
   assert.strictEqual(getConfig(), config)
 
   const stable = calls.filter(({ operation }) => operation === 'read_stable_config')
+  assert.ifError(nestedFileError)
+  assert.strictEqual(sawNestedFileRead, wasm)
   assert.strictEqual(stable.length, 1)
   assert.strictEqual(stable[0].status, 'stable_config_ready')
   assert.ok(stable[0].names.includes('DD_VERSION'))
   assert.ok(stable[0].names.includes('DD_TRACE_SAMPLE_RATE'))
   assert.strictEqual(stable[0].entries, undefined)
   assert.strictEqual(new Set(calls.map(call => call.resolver)).size, 1)
-  assert.strictEqual(calls.filter(({ operation, lookup }) => operation === 'resolve_startup' && !lookup).length, 1)
+  const sourcePasses = calls.filter(({ operation, lookup }) => operation === 'resolve_startup' && !lookup)
+  const codePasses = calls.filter(({ inputs }) => inputs?.layers?.some(({ origin }) => origin === 'code'))
+  assert.strictEqual(sourcePasses.length, 1)
+  assert.strictEqual(codePasses.length, 1)
+  assert.ok(calls.indexOf(sourcePasses[0]) < calls.indexOf(codePasses[0]))
   assert.deepStrictEqual(calls.flatMap(({ manifest }) => manifest ? [manifest] : []), [{
     kind: 'path',
     value: join(directory, 'supported-configurations.json'),
   }])
-  assert.ok(calls.some(({ status }) => status === 'pending'))
-  assert.ok(calls.some(({ operation }) => operation === 'resume'))
-  assert.ok(calls.some(({ operation, status }) => operation === 'continue_startup' && status === 'complete'))
-  const serviceRecords = calls.flatMap(({ telemetry }) => telemetry ?? []).filter(record =>
+  assert.ok(effects.some(({ status }) => status === 'pending'))
+  assert.ok(effects.every(({ status }) => status === 'pending'))
+  assert.ok(calls.every(({ operation }) => !['resume', 'continue_startup', 'cancel'].includes(operation)))
+  const records = [...effects, ...calls].flatMap(({ telemetry }) => telemetry ?? [])
+  const serviceRecords = records.filter(record =>
     record.name === 'DD_SERVICE' && record.origin === 'code' && record.value === 'code-service')
   assert.strictEqual(serviceRecords.length, 1)
-  const records = calls.flatMap(({ telemetry }) => telemetry ?? [])
   assert.ok(records.some(record => record.name === 'DD_VERSION' && record.config_id === 'local-policy'))
   assert.ok(records.some(record => record.name === 'DD_TRACE_SAMPLE_RATE' && record.config_id === 'fleet-policy'))
+
+  Resolver.prototype.request = request
+  const { decodeValue, resolveInitialConfig } = require(join(directory, 'startup'))
+  const input = { environment: { DD_SPAN_SAMPLING_RULES_FILE: 'fixture.json' }, reportInvalid: false }
+  assert.strictEqual(resolveInitialConfig(input), undefined)
+  const resolver = sourcePasses[0].resolver
+  const payload = Buffer.from(JSON.stringify({ version: 1, operation: 'resolve_startup', ...input }))
+  assert.strictEqual(JSON.parse(resolver.request(payload, () => Buffer.alloc(0))), null)
+  assert.throws(() => resolver.request(payload, () => null), /Expected an unshared configuration callback Buffer/)
+  assert.throws(
+    () => resolver.request(payload, () => Buffer.from(new SharedArrayBuffer(1))),
+    /Expected an unshared configuration callback Buffer/,
+  )
+  const failure = new Error('Host transform failed')
+  const fail = () => { throw failure }
+  const result = resolveInitialConfig(input, () => {
+    assert.throws(() => resolveInitialConfig(input, fail), error => error === failure)
+    return [{ sample_rate: 0.5 }]
+  })
+  assert.deepStrictEqual(decodeValue(result.settings[0].resolved.value, result.hostValues), [{ sample_rate: 0.5 }])
+  assert.throws(() => resolveInitialConfig(input, fail), error => error === failure)
+  const after = resolveInitialConfig({ environment: { DD_ENV: 'after-failure' }, reportInvalid: false })
+  assert.strictEqual(after.settings[0].resolved.value.value, 'after-failure')
 }
 
 function exerciseProgrammaticOptions () {
@@ -139,24 +210,24 @@ function exerciseProgrammaticOptions () {
     : require(join(directory, 'config-core.node')).JsConfigResolver
   const request = Resolver.prototype.request
   const invalidName = process.argv[3] === 'invalid' ? '\uD800' : undefined
-  let completed = false
-  let rejected = false
+  let resolvedOptions = false
   let portableBatches = 0
   const transported = {}
-  Resolver.prototype.request = function (body) {
-    const output = request.call(this, body)
-    const { operation, options } = JSON.parse(body)
-    if (operation === 'continue_startup') {
-      for (const { name, value } of options ?? []) transported[name] = value
-      if (options?.some(({ name }) => ['service', 'sampleRate', 'logInjection'].includes(name))) {
-        portableBatches++
+  Resolver.prototype.request = function (body, host) {
+    const { inputs } = JSON.parse(body)
+    const code = inputs?.layers?.find(({ origin }) => origin === 'code')
+    if (code) {
+      for (const { name, value } of code.entries) {
+        assert.notStrictEqual(name, invalidName)
+        transported[name] = value
       }
-      const { status, sources, telemetry } = JSON.parse(output)
-      assert.ok(!sources?.some(source => source.name === 'DD_API_KEY'))
-      assert.ok(!telemetry?.some(record => record.name === 'DD_API_KEY'))
-      completed ||= status === 'complete'
-      rejected ||= status === 'error' && options?.[0]?.name === invalidName
+      portableBatches++
     }
+    const output = host === undefined ? request.call(this, body) : request.call(this, body, host)
+    const { status, sources, telemetry } = JSON.parse(output)
+    assert.ok(!sources?.some(source => source.name === 'DD_API_KEY'))
+    assert.ok(!telemetry?.some(record => record.name === 'DD_API_KEY'))
+    resolvedOptions ||= code !== undefined && status === 'complete'
     return output
   }
 
@@ -183,7 +254,8 @@ function exerciseProgrammaticOptions () {
     logInjection: true,
   })
   assert.strictEqual(reads, 1)
-  assert.deepStrictEqual(config.tracePropagationStyle.inject, ['tracecontext'])
+  assert.deepStrictEqual(config.tracePropagationStyle.inject, ['b3'])
+  assert.deepStrictEqual(inject, ['tracecontext'])
   assert.strictEqual(config.service, service)
   assert.strictEqual(config.sampleRate, 0.75)
   assert.strictEqual(config.logInjection, true)
@@ -193,8 +265,7 @@ function exerciseProgrammaticOptions () {
   assert.strictEqual(portableBatches, 1)
   assert.strictEqual(config.DD_API_KEY, 'startup-placeholder')
   assert.strictEqual(config.getOrigin('DD_API_KEY'), 'env_var')
-  assert.strictEqual(completed, true)
-  assert.strictEqual(rejected, false)
+  assert.strictEqual(resolvedOptions, true)
 }
 
 describe('direct libdatadog configuration', () => {
@@ -215,13 +286,20 @@ describe('direct libdatadog configuration', () => {
     const result = spawnSync(process.execPath, [
       '--jitless',
       '--no-addons',
-      '-p',
-      'require(process.argv[1]).constructor.name',
-      resolve(directory, '../../../..'),
-    ], { encoding: 'utf8', env: { DD_TRACE_ENABLED: 'false' } })
+      '-e', `
+        const assert = require('node:assert/strict')
+        const { join } = require('node:path')
+        const directory = process.argv[1]
+        const { readStableConfig } = require(join(directory, 'startup'))
+        assert.strictEqual(readStableConfig(() => assert.fail('read environment with no resolver')), undefined)
+        assert.strictEqual(require(join(directory, '../../../..')).constructor.name, 'NoopProxy')
+      `, directory,
+    ], {
+      encoding: 'utf8',
+      env: { DD_TRACE_ENABLED: 'false', NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE },
+    })
     assert.ifError(result.error)
     assert.strictEqual(result.status, 0, result.stderr)
-    assert.strictEqual(result.stdout.trim(), 'NoopProxy')
   })
 
   it('keeps the tracer inactive when loading the first configuration fails', () => {
