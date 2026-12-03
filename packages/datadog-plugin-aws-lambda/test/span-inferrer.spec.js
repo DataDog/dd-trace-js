@@ -7,7 +7,7 @@ const assert = require('node:assert/strict')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const sinon = require('sinon')
 
-const { parsers } = require('../../dd-trace/src/config/parsers')
+const { getValueFromEnvSources } = require('../../dd-trace/src/config/helper')
 const SpanInferrer = require('../src/span-inferrer')
 const snssqsEvent = require('./fixtures/snssqs.json')
 const snsEvent = require('./fixtures/sns.json')
@@ -38,11 +38,10 @@ const functionUrlEvent = require('./fixtures/lambda-function-urls.json')
 let inferrerConfig
 function createInferrer (tracer) {
   inferrerConfig = {
-    serviceMapping: parsers.MAP(process.env.DD_SERVICE_MAPPING, 'DD_SERVICE_MAPPING'),
+    serviceMapping: getValueFromEnvSources('DD_SERVICE_MAPPING'),
     service: process.env.DD_SERVICE,
-    serviceRepresentationEnabled: parsers.BOOLEAN(process.env.DD_TRACE_AWS_SERVICE_REPRESENTATION_ENABLED ?? 'true'),
-    removeIntegrationServiceNamesEnabled:
-      parsers.BOOLEAN(process.env.DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED ?? 'false'),
+    serviceRepresentationEnabled: getValueFromEnvSources('DD_TRACE_AWS_SERVICE_REPRESENTATION_ENABLED'),
+    removeIntegrationServiceNamesEnabled: getValueFromEnvSources('DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED'),
   }
   return new SpanInferrer(tracer, inferrerConfig)
 }

@@ -8,7 +8,8 @@
     ],
     "plugins": [{"implementation": "A", "type": "boolean", "default": "true", "configurationNames": ["plugins"]}],
     "featureFlags.flagSelection": [
-      {"implementation": "A", "type": "host", "default": null, "configurationNames": ["featureFlags.flagSelection"]}
+      {"implementation": "A", "type": "host", "default": null, "sensitive": true,
+        "configurationNames": ["featureFlags.flagSelection"]}
     ]
   },
   "supportedConfigurations": {
@@ -1474,7 +1475,8 @@
           "iast.requestSampling"
         ],
         "default": "30",
-        "allowed": "100|[1-9]?\\d"
+        "allowed": "100|[1-9]?\\d",
+        "transform": "iastRequestSampling"
       }
     ],
     "DD_IAST_SECURITY_CONTROLS_CONFIGURATION": [

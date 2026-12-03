@@ -76,10 +76,20 @@ describe('Config', () => {
     const {
       ddMajor = DD_MAJOR,
       logChannels,
-      startup,
     } = overrides
 
-    log = proxyquire('../../src/log', {})
+    const loadServerless = proxyquire.noPreserveCache()
+    const serverless = loadServerless('../../src/serverless', {})
+    const loadStartup = proxyquire.noPreserveCache()
+    const startup = loadStartup('../../src/config/startup', {
+      '../serverless': serverless,
+    })
+    const loadHelper = proxyquire.noPreserveCache()
+    const configHelper = loadHelper('../../src/config/helper', {
+      './startup': startup,
+      '../../../../version': { DD_MAJOR: ddMajor },
+    })
+    log = proxyquire('../../src/log', { '../config/helper': configHelper })
     sinon.spy(log, 'info')
     sinon.spy(log, 'warn')
     sinon.spy(log, 'error')
@@ -94,13 +104,9 @@ describe('Config', () => {
       './supported-configurations.json': supportedConfigurations,
       '../log': log,
       './parsers': parsers,
+      './startup': startup,
+      '../../../../version': { DD_MAJOR: ddMajor },
     })
-    const loadHelper = proxyquire.noPreserveCache()
-    const configHelper = loadHelper('../../src/config/helper', {
-      './supported-configurations.json': supportedConfigurations,
-    })
-    const loadServerless = proxyquire.noPreserveCache()
-    const serverless = loadServerless('../../src/serverless', {})
     const loadConfig = proxyquire.noPreserveCache()
     const createConfig = loadConfig('../../src/config', {
       './defaults': configDefaults,
@@ -110,8 +116,8 @@ describe('Config', () => {
       '../serverless': serverless,
       'node:fs': fs,
       './helper': configHelper,
+      './startup': startup,
       ...(logChannels && { '../log/channels': logChannels }),
-      ...(startup && { './startup': { resolveInitialConfig: () => undefined, ...startup } }),
       '../pkg': pkg,
       '../../../../version': { DD_MAJOR: ddMajor },
     })
@@ -3250,45 +3256,15 @@ describe('Config', () => {
     assert.strictEqual(config.remoteConfig.pollInterval, -Infinity)
   })
 
-  for (const failResume of [false, true]) {
-    it(`should apply a native programmatic host option once when resume ${failResume ? 'fails' : 'succeeds'}`, () => {
-      const baggageTagKeys = ['propagated']
-      const iterate = sinon.spy(Array.prototype[Symbol.iterator])
-      Object.defineProperty(baggageTagKeys, Symbol.iterator, { value: iterate })
-      const request = sinon.stub()
-      request.onFirstCall().returns(Buffer.from(JSON.stringify({
-        status: 'pending',
-        requests: [{ slot: 0, key: 'DD_TRACE_BAGGAGE_TAG_KEYS', origin: 'code', value: { kind: 'host', value: 0 } }],
-      })))
-      request.onSecondCall().returns(Buffer.from(JSON.stringify(failResume
-        ? { status: 'error', message: 'resume failed' }
-        : {
-            status: 'complete',
-            settings: [{ resolved: { value: { kind: 'host', value: 1 } } }],
-            sources: [],
-            diagnostics: [],
-          })))
-      const loadStartup = proxyquire.noPreserveCache()
-      const startup = loadStartup('../../src/config/startup', {
-        'node:fs': { readFileSync: () => JSON.stringify({ major: DD_MAJOR, bindings: [] }) },
-        './config-core.node': { JsConfigResolver: class { request = request }, '@noCallThru': true },
-      })
+  it('keeps a programmatic array by reference through its host transform', () => {
+    const baggageTagKeys = ['propagated']
+    const iterate = sinon.spy(Array.prototype[Symbol.iterator])
+    Object.defineProperty(baggageTagKeys, Symbol.iterator, { value: iterate })
+    const config = getConfig({ baggageTagKeys })
 
-      const config = getConfig({ baggageTagKeys }, { startup })
-
-      assert.strictEqual(config.baggageTagKeys, baggageTagKeys)
-      sinon.assert.calledOnce(iterate)
-      sinon.assert.calledTwice(request)
-      const [initial, resume] = request.args.map(([buffer]) => JSON.parse(buffer.toString()))
-      assert.strictEqual(initial.operation, 'resolve_once')
-      assert.deepStrictEqual(initial.inputs.layers, [{
-        origin: 'code',
-        entries: [{ name: 'baggageTagKeys', value: { kind: 'host', value: 0 } }],
-      }])
-      assert.strictEqual(resume.operation, 'resume')
-      assert.deepStrictEqual(resume.outcomes, [{ status: 'accept', value: { kind: 'host', value: 1 } }])
-    })
-  }
+    assert.strictEqual(config.baggageTagKeys, baggageTagKeys)
+    sinon.assert.calledOnce(iterate)
+  })
 
   it('should preserve negative zero in numeric programmatic options', () => {
     const config = getConfig({
@@ -3408,6 +3384,23 @@ describe('Config', () => {
     assert.strictEqual(config.flushInterval, defaults.flushInterval)
     assert.strictEqual(config.remoteConfig.pollInterval, defaults['remoteConfig.pollInterval'])
     assert.strictEqual(config.service, 'node')
+  })
+
+  it('validates Unicode programmatic strings before preserving the JavaScript value', () => {
+    const pathRule = "$['\uD800']"
+    const config = getConfig({
+      spanAttributeSchema: 'Vİ',
+      logLevel: '\uD800',
+      service: '\uD800',
+      cloudPayloadTagging: { request: pathRule, response: pathRule },
+    })
+
+    assert.strictEqual(config.spanAttributeSchema, defaults.spanAttributeSchema)
+    assert.strictEqual(config.logLevel, defaults.logLevel)
+    assert.strictEqual(config.service, '\uD800')
+    assert.strictEqual(config.getOrigin('service'), 'code')
+    assert.deepStrictEqual(config.cloudPayloadTagging.request, [pathRule])
+    assert.deepStrictEqual(config.cloudPayloadTagging.response, [pathRule])
   })
 
   it('should initialize from environment variables with url taking precedence', () => {
@@ -6085,15 +6078,6 @@ describe('Config', () => {
       return { warnChannel: channelState, errorChannel: channelState, errorRecordChannel: channelState }
     }
 
-    /** @param {import('mocha').Context} test */
-    function getNativeStartup (test) {
-      const startup = require('../../src/config/startup')
-      if (!startup.hasStartupResolver(DD_MAJOR, log)) {
-        test.skip()
-      }
-      return { ...startup, resolveInitialConfig: () => undefined, resolveStartup: sinon.spy(startup.resolveStartup) }
-    }
-
     beforeEach(() => {
       env = process.env
       tempDir = fs.mkdtempSync(path.join(baseTempDir, 'config-test-'))
@@ -6120,12 +6104,7 @@ apm_configuration_default:
       assert.strictEqual(config.runtimeMetrics.enabled, true)
     })
 
-    it('reports a local Stable Config warning before reading the next host transform', function () {
-      if (!require('../../src/config/startup').hasStartupResolver(DD_MAJOR, log)) {
-        // The ordering probe requires the direct configuration binding.
-        this.skip()
-        return
-      }
+    it('reports a local Stable Config warning before reading the next host transform', () => {
       const template = path.join(tempDir, 'blocked.html')
       fs.writeFileSync(template, 'before warning')
       fs.writeFileSync(localConfigPath, `
@@ -6148,15 +6127,12 @@ apm_configuration_default:
       }
     })
 
-    it('decodes native startup maps with the same keys as the JavaScript parser', function () {
-      const startup = getNativeStartup(this)
+    it('decodes startup maps and ignores the __proto__ key', () => {
       process.env.DD_TAGS = '__proto__:excluded,team:checkout,constructor:kept'
       process.env.OTEL_EXPORTER_OTLP_HEADERS = '%5F%5Fproto%5F%5F=excluded,constructor=kept,x-tenant=abc'
 
-      const config = getConfig(undefined, { startup, logChannels: logChannelsWithoutSubscribers() })
+      const config = getConfig(undefined, { logChannels: logChannelsWithoutSubscribers() })
 
-      sinon.assert.calledOnce(startup.resolveStartup)
-      assert.strictEqual(startup.resolveStartup.firstCall.returnValue?.status, 'complete')
       assert.strictEqual(Object.hasOwn(config.OTEL_EXPORTER_OTLP_HEADERS, '__proto__'), false)
       assert.strictEqual(Object.getPrototypeOf(config.OTEL_EXPORTER_OTLP_HEADERS), Object.prototype)
       assert.deepStrictEqual(config.OTEL_EXPORTER_OTLP_HEADERS, { constructor: 'kept', 'x-tenant': 'abc' })
@@ -6164,107 +6140,51 @@ apm_configuration_default:
       assert.deepStrictEqual(config.parsedDdTags, { team: 'checkout', constructor: 'kept' })
     })
 
-    for (const mode of ['paired resolver', 'fallback', 'native snapshot']) {
-      it(`reports Stable Config file IDs and preserves startup aliases with ${mode}`, function () {
-        const startup = mode === 'paired resolver'
-          ? getNativeStartup(this)
-          : { hasStartupResolver: () => true, resolveStartup: sinon.stub() }
-        fs.writeFileSync(
-          localConfigPath,
-          'config_id: local-1\napm_configuration_default:\n  DD_SERVICE_NAME: local-service\n',
-        )
-        fs.writeFileSync(
-          fleetConfigPath,
-          'config_id: fleet-1\napm_configuration_default:\n  DD_ENV: fleet-env\n',
-        )
-        process.env.OTEL_SERVICE_NAME = 'process-service'
-        process.env.DD_SERVICE_NAME = 'later-alias'
-        process.env.DD_ENV = 'process-env'
-        if (mode === 'native snapshot') {
-          startup.resolveStartup.returns({
-            status: 'complete',
-            settings: [],
-            diagnostics: [],
-            sources: [
-              {
-                name: 'DD_SERVICE',
-                origin: 'local_stable_config',
-                config_id: 'local-1',
-                value: { kind: 'string', value: 'local-service' },
-              },
-              { name: 'DD_SERVICE', origin: 'env_var', value: { kind: 'string', value: 'process-service' } },
-              {
-                name: 'DD_ENV',
-                origin: 'fleet_stable_config',
-                config_id: 'fleet-1',
-                value: { kind: 'string', value: 'fleet-env' },
-              },
-            ],
-          })
-        }
+    it('reports Stable Config file IDs and preserves startup aliases', () => {
+      fs.writeFileSync(
+        localConfigPath,
+        'config_id: local-1\napm_configuration_default:\n  DD_SERVICE_NAME: local-service\n',
+      )
+      fs.writeFileSync(
+        fleetConfigPath,
+        'config_id: fleet-1\napm_configuration_default:\n  DD_ENV: fleet-env\n',
+      )
+      process.env.OTEL_SERVICE_NAME = 'process-service'
+      process.env.DD_SERVICE_NAME = 'later-alias'
+      process.env.DD_ENV = 'process-env'
 
-        const logChannels = logChannelsWithoutSubscribers()
-        const config = getConfig(undefined, { startup, logChannels })
+      const config = getConfig(undefined, { logChannels: logChannelsWithoutSubscribers() })
 
-        sinon.assert.calledOnce(startup.resolveStartup)
-        const [local, environment, fleet] = startup.resolveStartup.firstCall.args[0]
-        assert.deepStrictEqual(local.entries, [
-          { name: 'DD_SERVICE_NAME', value: 'local-service', config_id: 'local-1' },
-        ])
-        assert.deepStrictEqual(environment.entries.filter(({ name }) => name.endsWith('SERVICE_NAME')), [
-          { name: 'OTEL_SERVICE_NAME', value: 'process-service', config_id: undefined },
-          { name: 'DD_SERVICE_NAME', value: 'later-alias', config_id: undefined },
-        ])
-        assert.deepStrictEqual(fleet.entries, [{ name: 'DD_ENV', value: 'fleet-env', config_id: 'fleet-1' }])
-        if (mode === 'paired resolver') {
-          const result = startup.resolveStartup.firstCall.returnValue
-          assert.strictEqual(result?.status, 'complete')
-          assert.deepStrictEqual(result.sources
-            .filter(({ name }) => name === 'DD_SERVICE')
-            .map(({ input_name: inputName }) => inputName), ['DD_SERVICE_NAME', 'OTEL_SERVICE_NAME'])
-        }
-        assert.strictEqual(config.service, 'process-service')
-        assert.strictEqual(config.env, 'fleet-env')
-        const entries = updateConfig.lastCall.args[0]
-        const processEntry = entries.find(entry => entry.name === 'DD_SERVICE' && entry.origin === 'env_var')
-        assert.strictEqual(Object.hasOwn(processEntry, 'config_id'), false)
-        assert.strictEqual(processEntry.value, 'process-service')
-        assertConfigUpdateContains(entries, [
-          { name: 'DD_SERVICE', value: 'local-service', origin: 'local_stable_config', config_id: 'local-1' },
-          { name: 'DD_ENV', value: 'fleet-env', origin: 'fleet_stable_config', config_id: 'fleet-1' },
-        ])
-      })
-    }
+      assert.strictEqual(config.service, 'process-service')
+      assert.strictEqual(config.env, 'fleet-env')
+      const entries = updateConfig.lastCall.args[0]
+      const processEntry = entries.find(entry => entry.name === 'DD_SERVICE' && entry.origin === 'env_var')
+      assert.strictEqual(Object.hasOwn(processEntry, 'config_id'), false)
+      assert.strictEqual(processEntry.value, 'process-service')
+      assertConfigUpdateContains(entries, [
+        { name: 'DD_SERVICE', value: 'local-service', origin: 'local_stable_config', config_id: 'local-1' },
+        { name: 'DD_ENV', value: 'fleet-env', origin: 'fleet_stable_config', config_id: 'fleet-1' },
+      ])
+    })
 
     for (const aliasFirst of [true, false]) {
-      it(`does not serialize a shadowed alias placed ${aliasFirst ? 'before' : 'after'} its canonical key`,
-        () => {
-          const alias = {
-            toJSON () {
-              assert.fail('The shadowed environment value was serialized')
-            },
-          }
-          process.env = {
-            ...process.env,
-            ...(aliasFirst
-              ? { DD_SERVICE_NAME: alias, DD_SERVICE: 'canonical' }
-              : { DD_SERVICE: 'canonical', DD_SERVICE_NAME: alias }),
-          }
-          const startup = {
-            hasStartupResolver: () => true,
-            resolveStartup: sinon.spy(layers => { JSON.stringify(layers) }),
-          }
-          const logChannels = logChannelsWithoutSubscribers()
+      it(`ignores a shadowed alias placed ${aliasFirst ? 'before' : 'after'} its canonical key`, () => {
+        const alias = {
+          toJSON () {
+            assert.fail('The shadowed environment value was serialized')
+          },
+        }
+        process.env = {
+          ...process.env,
+          ...(aliasFirst
+            ? { DD_SERVICE_NAME: alias, DD_SERVICE: 'canonical' }
+            : { DD_SERVICE: 'canonical', DD_SERVICE_NAME: alias }),
+        }
 
-          const config = getConfig(undefined, { startup, logChannels })
+        const config = getConfig(undefined, { logChannels: logChannelsWithoutSubscribers() })
 
-          sinon.assert.calledOnce(startup.resolveStartup)
-          const [[environment]] = startup.resolveStartup.firstCall.args
-          assert.deepStrictEqual(environment.entries.filter(({ name }) => name.startsWith('DD_SERVICE')), [
-            { name: 'DD_SERVICE', value: 'canonical', config_id: undefined },
-          ])
-          assert.strictEqual(config.service, 'canonical')
-        })
+        assert.strictEqual(config.service, 'canonical')
+      })
     }
 
     for (const source of ['local', 'fleet']) {
@@ -6298,17 +6218,6 @@ apm_configuration_default:
           process.env[deprecatedKey] = 'false'
         }
         const name = 'DD_RUNTIME_METRICS_ENABLED'
-        const resolve = sinon.stub().callsFake(({ origin, entries: [entry] }) => {
-          const snapshot = { status: 'complete', settings: [], diagnostics: [], sources: [], hostValues: [] }
-          if (entry.name === name) {
-            snapshot.diagnostics.push({ name, origin, problem: { kind: 'invalid_value' } })
-            snapshot.sources.push({ name, origin, input: entry.value, value: null })
-          } else if (entry.name === 'DD_SERVICE') {
-            snapshot.sources.push({ name: entry.name, origin, value: { kind: 'string', value: entry.value } })
-          }
-          return snapshot
-        })
-        const createStartupSession = sinon.stub().returns(resolve)
         const warnChannel = channel('datadog:log:warn')
         const onWarning = sinon.spy(message => {
           if (message.includes(name)) {
@@ -6319,136 +6228,18 @@ apm_configuration_default:
         const emitWarning = sinon.spy(process, 'emitWarning')
         warnChannel.subscribe(onWarning)
         try {
-          const config = getConfig(undefined, { startup: { createStartupSession } })
+          const config = getConfig()
 
           sinon.assert.neverCalledWithMatch(emitWarning, sinon.match(deprecatedKey))
           assert.strictEqual(config.service, 'after-warning')
           assert.strictEqual(config.getOrigin('service'), 'env_var')
           sinon.assert.calledWithMatch(onWarning, sinon.match(name))
-          sinon.assert.calledOnce(createStartupSession)
-          sinon.assert.calledWithMatch(resolve, {
-            origin: 'env_var',
-            entries: [{ name: 'DD_SERVICE', value: 'after-warning', config_id: undefined }],
-          })
         } finally {
           warnChannel.unsubscribe(onWarning)
           emitWarning.restore()
         }
       })
     }
-
-    it('keeps the result of a startup host transform when its native resume fails', () => {
-      const template = path.join(tempDir, 'custom.html')
-      fs.writeFileSync(template, 'custom response')
-      const name = 'DD_APPSEC_HTTP_BLOCKED_TEMPLATE_HTML'
-      fs.writeFileSync(localConfigPath, `apm_configuration_default:\n  ${name}: ${JSON.stringify(template)}\n`)
-      const resolve = sinon.stub().callsFake(({ origin, entries: [entry] }, transform) => {
-        assert.strictEqual(entry.name, name)
-        transform(name, entry.value, origin)
-        fs.rmSync(template)
-      })
-      const createStartupSession = sinon.stub().returns(resolve)
-      const subscriber = sinon.spy()
-      const warnChannel = channel('datadog:log:warn')
-      warnChannel.subscribe(subscriber)
-      try {
-        const config = getConfig(undefined, { startup: { createStartupSession } })
-
-        assert.strictEqual(config.appsec.DD_APPSEC_HTTP_BLOCKED_TEMPLATE_HTML, 'custom response')
-        assert.strictEqual(config.getOrigin(`appsec.${name}`), 'local_stable_config')
-        sinon.assert.calledOnce(resolve)
-      } finally {
-        warnChannel.unsubscribe(subscriber)
-      }
-    })
-
-    it('reuses each environment host result when batch resume fails', () => {
-      const missing = path.join(tempDir, 'missing.json')
-      const processTemplate = path.join(tempDir, 'process.html')
-      const fleetTemplate = path.join(tempDir, 'fleet.html')
-      const html = 'DD_APPSEC_HTTP_BLOCKED_TEMPLATE_HTML'
-      const json = 'DD_APPSEC_HTTP_BLOCKED_TEMPLATE_JSON'
-      fs.writeFileSync(processTemplate, 'process response')
-      fs.writeFileSync(fleetTemplate, 'fleet response')
-      fs.writeFileSync(localConfigPath, `apm_configuration_default:\n  ${json}: ${JSON.stringify(missing)}\n`)
-      fs.writeFileSync(fleetConfigPath, [
-        'config_id: fleet-template',
-        'apm_configuration_default:',
-        `  ${html}: ${JSON.stringify(fleetTemplate)}\n`,
-      ].join('\n'))
-      process.env[html] = processTemplate
-      process.env.DD_ENV = 'batch-fallback'
-
-      const request = sinon.stub()
-      request.onFirstCall().returns(Buffer.from(JSON.stringify({
-        status: 'pending',
-        requests: [
-          { slot: 0, key: json, origin: 'local_stable_config', value: { kind: 'string', value: missing } },
-          { slot: 0, key: html, origin: 'env_var', value: { kind: 'string', value: processTemplate } },
-          { slot: 0, key: html, origin: 'fleet_stable_config', value: { kind: 'string', value: fleetTemplate } },
-        ],
-      })))
-      request.onSecondCall().callsFake(() => {
-        fs.rmSync(processTemplate)
-        fs.rmSync(fleetTemplate)
-        return Buffer.from(JSON.stringify({ status: 'error', message: 'resume failed' }))
-      })
-      const loadStartup = proxyquire.noPreserveCache()
-      const startup = loadStartup('../../src/config/startup', {
-        'node:fs': { readFileSync: () => JSON.stringify({ major: DD_MAJOR, bindings: [] }) },
-        './config-core.node': { JsConfigResolver: class { request = request }, '@noCallThru': true },
-      })
-      const logChannels = logChannelsWithoutSubscribers()
-      const readFile = sinon.spy(require('node:fs'), 'readFileSync')
-      try {
-        const config = getConfig(undefined, { startup, logChannels })
-
-        assert.strictEqual(config.appsec[html], 'fleet response')
-        assert.strictEqual(config.getOrigin(`appsec.${html}`), 'fleet_stable_config')
-        assert.strictEqual(config.appsec[json], undefined)
-        assert.strictEqual(config.env, 'batch-fallback')
-        for (const file of [missing, processTemplate, fleetTemplate]) {
-          sinon.assert.calledOnce(readFile.withArgs(file))
-        }
-        sinon.assert.calledTwice(request)
-        const [initial, resume] = request.args.map(([buffer]) => JSON.parse(buffer.toString()))
-        assert.strictEqual(initial.operation, 'resolve_once')
-        assert.strictEqual(resume.operation, 'resume')
-        assert.deepStrictEqual(resume.outcomes, [
-          { status: 'reject' },
-          { status: 'accept', value: { kind: 'host', value: 0 } },
-          { status: 'accept', value: { kind: 'host', value: 1 } },
-        ])
-        assertConfigUpdateContains(updateConfig.lastCall.args[0], [
-          { name: html, value: processTemplate, origin: 'env_var' },
-          { name: html, value: fleetTemplate, origin: 'fleet_stable_config', config_id: 'fleet-template' },
-        ])
-      } finally {
-        readFile.restore()
-      }
-    })
-
-    it('uses the tracer path directly when the startup resolver is unavailable', () => {
-      process.env.DD_ENV = 'process-env'
-      const startup = {
-        getCoreArtifacts: () => ({
-          config: { codeRules: { DD_ENV: { definitions: [{ type: 'string', configurationNames: ['env'] }] } } },
-        }),
-        hasStartupResolver: () => false,
-        resolveStartup: sinon.spy(),
-      }
-      const logChannels = logChannelsWithoutSubscribers()
-
-      const config = getConfig({ env: 'code-env' }, { startup, logChannels })
-
-      assert.strictEqual(config.env, 'code-env')
-      assert.strictEqual(config.getOrigin('env'), 'code')
-      assertConfigUpdateContains(updateConfig.lastCall.args[0], [
-        { name: 'DD_ENV', value: 'process-env', origin: 'env_var' },
-        { name: 'DD_ENV', value: 'code-env', origin: 'code' },
-      ])
-      sinon.assert.notCalled(startup.resolveStartup)
-    })
 
     it('should normalize stable site and OTLP protocol configuration', () => {
       fs.writeFileSync(
@@ -6527,6 +6318,18 @@ rules:
       assert.strictEqual(config5.service, 'service_code')
     })
 
+    it('replaces a local Stable Config value before parsing the corresponding fleet value', () => {
+      fs.writeFileSync(localConfigPath, 'apm_configuration_default:\n  DD_TRACE_SAMPLE_RATE: 0.2\n')
+      fs.writeFileSync(fleetConfigPath, 'apm_configuration_default:\n  DD_TRACE_SAMPLE_RATE: invalid\n')
+
+      assert.strictEqual(getConfig().getOrigin('sampleRate'), 'default')
+
+      process.env.DD_TRACE_SAMPLE_RATE = '0.6'
+      const config = getConfig()
+      assert.strictEqual(config.sampleRate, 0.6)
+      assert.strictEqual(config.getOrigin('sampleRate'), 'env_var')
+    })
+
     it('should ignore unknown keys', () => {
       fs.writeFileSync(
         localConfigPath,
@@ -6536,7 +6339,7 @@ apm_configuration_default:
   DD_FOOBAR_ENABLED: baz
 `)
       const config = getConfig()
-      assert.strictEqual(config.stableConfig.warnings.length, 0)
+      sinon.assert.neverCalledWithMatch(log.warn, sinon.match(/Error parsing configuration from file/))
       assert.strictEqual(config.runtimeMetrics.enabled, true)
     })
 
@@ -6547,11 +6350,13 @@ apm_configuration_default:
     apm_configuration_default:
 DD_RUNTIME_METRICS_ENABLED true
 `)
-      assert.strictEqual(getConfig().stableConfig.warnings.length, 1)
+      getConfig()
+      sinon.assert.calledWithMatch(log.warn, sinon.match(/Error parsing configuration from file/))
     })
 
-    it('should have empty Stable Config sources when the files are absent', () => {
-      assert.deepStrictEqual(getConfig().stableConfig, { localEntries: {}, fleetEntries: {}, warnings: [] })
+    it('uses the registered default when Stable Config files are absent', () => {
+      assert.strictEqual(getConfig().getOrigin('runtimeMetrics.enabled'), 'default')
+      sinon.assert.neverCalledWithMatch(log.warn, sinon.match(/configuration from file/))
     })
 
     it('should skip Stable Config in a serverless environment', () => {
@@ -6563,12 +6368,9 @@ apm_configuration_default:
 `)
 
       process.env.AWS_LAMBDA_FUNCTION_NAME = 'my-great-lambda-function'
-      const stableConfig = getConfig()
-      assert.deepStrictEqual(stableConfig.stableConfig, {
-        fleetEntries: {},
-        localEntries: {},
-        warnings: undefined,
-      })
+      const config = getConfig()
+      assert.strictEqual(config.getOrigin('runtimeMetrics.enabled'), 'default')
+      assert.strictEqual(config.runtimeMetrics.enabled, false)
     })
 
     it('should support all extended configs across product areas', () => {
@@ -6705,6 +6507,10 @@ rules:
           maxDepth: 15,
         },
       })
+
+      process.env.DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING = 'all'
+      config = getConfig()
+      assert.deepStrictEqual(config.cloudPayloadTagging.request, [])
     })
   })
 

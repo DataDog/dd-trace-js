@@ -2151,6 +2151,18 @@ describe('CI Visibility Exporter', () => {
       sinon.assert.notCalled(warn)
     })
 
+    it('forwards normalized coverage report flags from config', () => {
+      const exporter = createExporter(['type:unit-tests', 'jvm-21', 'type:unit-tests'])
+
+      upload(exporter)
+
+      assert.deepStrictEqual(
+        uploadCoverageReportRequest.firstCall.args[0].flags,
+        ['type:unit-tests', 'jvm-21', 'type:unit-tests']
+      )
+      sinon.assert.notCalled(warn)
+    })
+
     it('warns once, omits 33 coverage report flags, and continues every upload', () => {
       const flags = Array.from({ length: 33 }, (_, index) => `flag-${index}`)
       const exporter = createExporter(flags)

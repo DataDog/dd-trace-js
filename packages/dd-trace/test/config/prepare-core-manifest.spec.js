@@ -8,6 +8,8 @@ const { dirname, join, resolve } = require('node:path')
 
 const applyConfigOverrides = require('../../../../scripts/release/apply-config-overrides')
 const prepareManifest = require('../../src/config/prepare-core-manifest')
+const { request } = require('../../src/config/startup')
+const WasmConfigResolver = require('../../src/config/wasm-resolver')
 
 const sourcePath = require.resolve('../../src/config/supported-configurations.json')
 
@@ -36,34 +38,31 @@ describe('prepare the libdatadog configuration manifest', () => {
     const [rule] = manifest.supportedConfigurations.DD_IAST_REQUEST_SAMPLING
     assert.strictEqual(rule.default, '30')
     assert.strictEqual(rule.transform, undefined)
-    assert.deepStrictEqual(rule.allowed, { pattern: '(?i-u:100|[1-9]?\\d)', validateDefault: true })
+    assert.deepStrictEqual(rule.allowed, { pattern: '100|[1-9]?\\d', validateDefault: true, syntax: 'ecma_script' })
   })
 
   it('binds each host transformer with its input type', () => {
-    const { manifest, hostTransforms, codeRules } = prepare(6)
+    const { manifest, hostTransforms } = prepare(6)
     const [rule] = manifest.supportedConfigurations.DD_SPAN_SAMPLING_RULES_FILE
     const binding = hostTransforms.find(({ name }) => name === rule.transform)
     assert.strictEqual(binding.input, rule.type)
     assert.strictEqual(binding.output, 'host')
-    assert.strictEqual(binding.name, 'node.readFilePath')
+    assert.strictEqual(binding.name, 'readFilePath')
     assert.strictEqual(new Set(hostTransforms.map(({ slot }) => slot)).size, hostTransforms.length)
-    assert.strictEqual(codeRules.DD_PROFILING_ENABLED, undefined)
-    assert.strictEqual(codeRules.DD_TRACE_CLIENT_IP_HEADER.asciiOnly, true)
-    const [sampleRate] = codeRules.DD_TRACE_SAMPLE_RATE.definitions
-    assert.strictEqual(sampleRate, manifest.supportedConfigurations.DD_TRACE_SAMPLE_RATE[0])
+    assert.strictEqual(manifest.supportedConfigurations.DD_TRACE_SAMPLE_RATE[0].transform, 'sampleRate')
   })
 
-  it('binds JavaScript regexp syntax as a host transform', () => {
+  it('rejects JavaScript regexp syntax that the core cannot evaluate', () => {
     const source = JSON.parse(readFileSync(sourcePath, 'utf8'))
     const allowed = '(?=prod)[a-z]+'
     source.supportedConfigurations.DD_ENV[0].allowed = allowed
-    const { manifest, hostTransforms, codeRules } = prepareManifest(source)
-    const [rule] = manifest.supportedConfigurations.DD_ENV
-    const binding = hostTransforms.find(({ name }) => name === rule.transform)
-    assert.strictEqual(rule.allowed, undefined)
-    assert.strictEqual(binding.input, 'string')
-    assert.strictEqual(binding.name, 'node.allowed.DD_ENV')
-    assert.strictEqual(codeRules.DD_ENV, undefined)
+    const { manifest, hostTransforms } = prepareManifest(source)
+    const resolver = new WasmConfigResolver()
+    assert.throws(() => request(resolver, {
+      operation: 'compile',
+      manifest: { kind: 'json', value: JSON.stringify(manifest) },
+      host_transforms: hostTransforms,
+    }), /could not compile allowed regexp for DD_ENV/)
   })
 
   it('prepares the packaged manifest without a local native binding', () => {
@@ -75,7 +74,8 @@ describe('prepare the libdatadog configuration manifest', () => {
       'package.json',
       'version.js',
       script,
-      ...['prepare-core-manifest.js', 'startup.js', 'supported-configurations.json']
+      ...['prepare-core-manifest.js', 'startup.js', 'supported-configurations.json',
+        'wasm-resolver.js']
         .map(name => join(configDirectory, name)),
     ]
     try {
@@ -85,19 +85,27 @@ describe('prepare the libdatadog configuration manifest', () => {
         copyFileSync(join(root, file), target)
       }
 
-      const runPrepack = () => spawnSync(process.execPath, [script], { cwd: fixture, encoding: 'utf8' })
+      const asset = join(configDirectory, 'config-core-wasm.json')
+      const runPrepack = () => spawnSync(process.execPath, [script], {
+        cwd: fixture,
+        encoding: 'utf8',
+      })
+      const missing = runPrepack()
+      assert.strictEqual(missing.status, 1)
+      assert.match(missing.stderr, /Cannot find module '\.\/config-core-wasm\.json'/)
+      copyFileSync(join(root, asset), join(fixture, asset))
       const withoutAddon = runPrepack()
       assert.strictEqual(withoutAddon.status, 0, withoutAddon.stderr)
       const metadata = JSON.parse(readFileSync(join(fixture, configDirectory, 'core-config-transforms.json'), 'utf8'))
-      assert.strictEqual(Object.hasOwn(metadata, 'defaults'), false)
+      assert.deepStrictEqual(metadata.defaults.DD_TRACE_ENABLED, { kind: 'boolean', value: true })
       const manifestPath = join(fixture, configDirectory, 'supported-configurations.prepared.json')
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
       assert.strictEqual(manifest.version, '2')
 
-      writeFileSync(join(fixture, configDirectory, 'config-core.node'), 'invalid native binding')
-      const brokenAddon = runPrepack()
-      assert.strictEqual(brokenAddon.status, 1)
-      assert.match(brokenAddon.stderr, /Cannot use the native configuration resolver/)
+      writeFileSync(join(fixture, asset), JSON.stringify({ module: Buffer.from('invalid').toString('base64') }))
+      const brokenWasm = runPrepack()
+      assert.strictEqual(brokenWasm.status, 1)
+      assert.match(brokenWasm.stderr, /WebAssembly\.Module/)
     } finally {
       rmSync(fixture, { recursive: true, force: true })
     }

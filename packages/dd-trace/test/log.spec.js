@@ -9,6 +9,7 @@ const proxyquire = require('proxyquire')
 
 require('./setup/core')
 const { storage } = require('../../datadog-core')
+const { loadStableStartup } = require('./helpers/config')
 
 /* eslint-disable no-console */
 
@@ -18,8 +19,8 @@ describe('log', () => {
 
     /**
      * @param {{
-     *   fleetEntries?: Record<string, string|undefined>,
-     *   localEntries?: Record<string, string|undefined>,
+     *   fleetEntries?: Record<string, string>,
+     *   localEntries?: Record<string, string>,
      *   isServerless?: boolean
      * }} [options]
      */
@@ -29,18 +30,9 @@ describe('log', () => {
         configure: sinon.spy(),
       }
       const loadConfigHelper = proxyquire.noPreserveCache()
-      const configHelper = isServerless
-        ? loadConfigHelper('../src/config/helper', {
-          '../serverless': { IS_SERVERLESS: true },
-        })
-        : loadConfigHelper('../src/config/helper', {
-          '../serverless': { IS_SERVERLESS: false },
-          './stable': function StableConfigStub () {
-            this.localEntries = localEntries
-            this.fleetEntries = fleetEntries
-            this.warnings = []
-          },
-        })
+      const configHelper = loadConfigHelper('../src/config/helper', {
+        './startup': loadStableStartup({ localEntries, fleetEntries, isServerless }),
+      })
 
       const loadLog = proxyquire.noPreserveCache()
       const log = loadLog('../src/log', {

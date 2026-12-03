@@ -75,7 +75,6 @@ export type ConfigPathValue<TPath extends ConfigPath> = ConfigPathValueFor<Confi
 export type ConfigDefaults = Partial<{ [TPath in ConfigPath]: ConfigPathValue<TPath> }>
 export type ConfigurationOption = {
   property?: string
-  parser?: (value: unknown, optionName: string, source: string, reportInvalid?: boolean) => unknown
   type: string
   canonicalName?: string
   transformer?: (value: unknown, optionName: string, source: string, reportInvalid?: boolean) => unknown
