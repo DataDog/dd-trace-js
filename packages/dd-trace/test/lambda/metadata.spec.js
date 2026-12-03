@@ -481,6 +481,83 @@ describe('Lambda invocation metadata', () => {
     assertExactlyOneLambdaSpan(traces)
   })
 
+  for (const payload of ['request', 'response']) {
+    for (const statusCode of [200, 503]) {
+      for (const createInferredSpan of [false, true]) {
+        it(`keeps HTTP ${statusCode} tags if ${payload} capture fails, inferred=${createInferredSpan}`, async () => {
+          const input = fixture('api-gateway-v1')
+          const result = { statusCode }
+          const wrapped = facade.wrap(() => {
+            Object.defineProperty(payload === 'request' ? input : result, 'payload', {
+              enumerable: true,
+              get () { throw new Error('payload capture failure') },
+            })
+            return result
+          }, { captureLambdaPayload: true, createInferredSpan, injectLogContext: false })
+          assert.strictEqual(await wrapped(input, { ...defaultContext }), result)
+          const span = assertExactlyOneLambdaSpan(traces)
+          assert.strictEqual(span.meta['http.status_code'], String(statusCode))
+          assert.strictEqual(span.error, createInferredSpan && statusCode === 503 ? 1 : 0)
+          assert.strictEqual(span.meta['error.message'], undefined)
+          if (payload === 'response') assert.strictEqual(span.meta['function.request.httpMethod'], 'GET')
+          const inferred = traces.flat().find(span => span.name === 'aws.apigateway')
+          if (createInferredSpan) {
+            assert.strictEqual(inferred.meta['http.status_code'], String(statusCode))
+            assert.strictEqual(inferred.error, 0)
+          } else assert.strictEqual(inferred, undefined)
+          assert.strictEqual(clock.countTimers(), 0)
+        })
+      }
+    }
+
+    it(`keeps Durable context and status after ${payload} capture fails`, async () => {
+      const input = { DurableExecutionArn: durableArn, InitialExecutionState: { Operations: [{}] } }
+      const result = { Status: 'SUCCEEDED' }
+      const wrapped = facade.wrap(() => {
+        Object.defineProperty(payload === 'request' ? input : result, 'payload', {
+          enumerable: true,
+          get () { throw new Error('payload capture failure') },
+        })
+        return result
+      }, { captureLambdaPayload: true, injectLogContext: false })
+      assert.strictEqual(await wrapped(input, { ...defaultContext }), result)
+      const span = assertExactlyOneLambdaSpan(traces)
+      assert.strictEqual(span.meta['aws.durable.execution_name'], 'my-execution')
+      assert.strictEqual(span.meta['aws.durable.execution_id'], 'execution-id')
+      assert.strictEqual(span.meta['aws.durable.first_invocation'], 'true')
+      assert.strictEqual(span.meta['aws.durable.execution_status'], 'SUCCEEDED')
+      assert.strictEqual(span.error, 0)
+      assert.strictEqual(clock.countTimers(), 0)
+    })
+  }
+
+  for (const createInferredSpan of [false, true]) {
+    it(`keeps the customer error after request capture fails with inferred=${createInferredSpan}`, async () => {
+      const input = fixture('api-gateway-v1')
+      const failure = new TypeError('customer HTTP failure')
+      const wrapped = facade.wrap(() => {
+        Object.defineProperty(input, 'payload', {
+          enumerable: true,
+          get () { throw new Error('payload capture failure') },
+        })
+        throw failure
+      }, { captureLambdaPayload: true, createInferredSpan, injectLogContext: false })
+      await assert.rejects(wrapped(input, { ...defaultContext }), error => error === failure)
+      const span = assertExactlyOneLambdaSpan(traces)
+      assert.strictEqual(span.meta['http.status_code'], '502')
+      assert.strictEqual(span.error, 1)
+      assert.strictEqual(span.meta['error.message'], failure.message)
+      assert.strictEqual(span.meta['error.type'], failure.name)
+      assert.strictEqual(span.meta['error.stack'], failure.stack)
+      const inferred = traces.flat().find(span => span.name === 'aws.apigateway')
+      if (createInferredSpan) {
+        assert.strictEqual(inferred.meta['http.status_code'], '502')
+        assert.strictEqual(inferred.meta['error.message'], failure.message)
+      } else assert.strictEqual(inferred, undefined)
+      assert.strictEqual(clock.countTimers(), 0)
+    })
+  }
+
   it('contains a payload formatting failure and still returns the customer result', async () => {
     const input = { value: 1n }
     const result = { statusCode: 200 }

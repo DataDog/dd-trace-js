@@ -206,6 +206,10 @@ class AwsLambdaPlugin extends TracingPlugin {
         tagObject(context.lambdaSpan, 'function.request', context.event, 0, depth)
         tagObject(context.lambdaSpan, 'function.response', context.result, 0, depth)
       }
+    } catch (error) {
+      log.debug('Unable to capture Lambda payload: %s', error)
+    }
+    try {
       const status = extractHTTPStatusCodeTag(context.triggerTags, context.result, context.isResponseStream)
       if (context.triggerTags) {
         context.triggerTags['http.status_code'] = status
