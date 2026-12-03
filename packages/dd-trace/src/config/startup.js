@@ -4,7 +4,7 @@ const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { deprecate, format } = require('node:util')
 
-const manifestPath = join(__dirname, 'supported-configurations.prepared.json')
+const directory = typeof __dirname === 'undefined' ? undefined : __dirname
 
 /**
  * @typedef {'env_var' | 'local_stable_config' | 'fleet_stable_config' | 'code' | 'remote_config'} StartOrigin
@@ -98,15 +98,17 @@ const bootstrapLog = {
 
 /** @param {number} major */
 function loadCoreArtifacts (major) {
-  try {
-    /** @type {CoreManifestMetadata} */
-    const config = JSON.parse(readFileSync(join(__dirname, 'core-config-transforms.json'), 'utf8'))
-    if (config.major === major && config.catalog) {
-      return { config }
-    }
-  } catch (error) {
-    if (error.code !== 'ENOENT') {
-      return { failure: error }
+  if (directory !== undefined) {
+    try {
+      /** @type {CoreManifestMetadata} */
+      const config = JSON.parse(readFileSync(join(directory, 'core-config-transforms.json'), 'utf8'))
+      if (config.major === major && config.catalog) {
+        return { config }
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        return { failure: error }
+      }
     }
   }
   const prepareManifest = require('./prepare-core-manifest')
@@ -146,7 +148,7 @@ function getCoreArtifacts (major) {
 /** @param {CoreManifestMetadata} config */
 function manifestSource (config) {
   return config.manifest === undefined
-    ? { kind: 'path', value: manifestPath }
+    ? { kind: 'path', value: join(directory, 'supported-configurations.prepared.json') }
     : { kind: 'json', value: config.manifest }
 }
 
@@ -223,9 +225,9 @@ function getResolverFactory (log) {
   }
   ConfigResolver = null
   // File reads in the native resolver do not pass through Node's permission checks.
-  if (!('permission' in process)) {
+  if (directory !== undefined && !('permission' in process)) {
     try {
-      const binding = require(join(__dirname, 'config-core.node'))
+      const binding = require(join(directory, 'config-core.node'))
       if (typeof binding.JsConfigResolver !== 'function') {
         throw new TypeError('The native configuration binding has no resolver')
       }
@@ -242,8 +244,10 @@ function getResolverFactory (log) {
   return ConfigResolver
 }
 
-function hasConfigTransport () {
-  return getResolverFactory(bootstrapLog) !== null
+/** @param {number} major */
+function hasConfigTransport (major) {
+  if (layersResolver?.major === major && layersResolver.schemaReady) return true
+  return resolveInitialConfig({ lookup: 'DD_TRACE_ENABLED', reportInvalid: false }, major) !== undefined
 }
 
 /**
@@ -307,7 +311,7 @@ function readStableConfig (major, readEnvironment) {
  *   includeStable?: boolean,
  *   lookup?: string, reportInvalid?: boolean }} input
  * @param {number} major
- * @param {HostTransformer} transform
+ * @param {HostTransformer} [transform]
  * @param {StartupLogger} log
  */
 function resolveInitialConfig (input, major, transform, log = bootstrapLog) {
@@ -533,7 +537,6 @@ module.exports = {
   decodeValue,
   getCoreArtifacts,
   hasConfigTransport,
-  openResolver,
   projectEnvironment,
   readStableConfig,
   request,

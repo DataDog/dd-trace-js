@@ -6,6 +6,8 @@ const { existsSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join, resolve } = require('node:path')
 
+const { DD_MAJOR } = require('../../../../version')
+
 const directory = resolve(__dirname, '../../src/config')
 const addon = join(directory, 'config-core.node')
 
@@ -229,6 +231,7 @@ describe('direct libdatadog configuration', () => {
       }
       const { getValueFromEnvSources } = require(directory + '/helper')
       assert.strictEqual(getValueFromEnvSources('DD_TRACE_ENABLED', true), undefined)
+      assert.strictEqual(require(join(directory, '../../../..')).constructor.name, 'NoopProxy')
     `, directory], { encoding: 'utf8', env: { DD_TRACE_ENABLED: 'false' } })
     assert.ifError(result.error)
     assert.strictEqual(result.status, 0, result.stderr)
@@ -267,12 +270,24 @@ describe('direct libdatadog configuration', () => {
       '-e',
       `
         const assert = require('node:assert/strict')
-        const { openResolver } = require(process.argv[1])
+        const { resolveInitialConfig } = require(process.argv[1])
         const Resolver = require(process.argv[2])
-        assert.strictEqual(openResolver() instanceof Resolver, true)
+        const request = Resolver.prototype.request
+        let usedWasm = false
+        Resolver.prototype.request = function (input) {
+          usedWasm = true
+          return request.call(this, input)
+        }
+        const snapshot = resolveInitialConfig({
+          environment: { DD_ENV: 'permission-mode' },
+          reportInvalid: false,
+        }, Number(process.argv[3]))
+        assert.strictEqual(usedWasm, true)
+        assert.deepStrictEqual(snapshot.settings[0].resolved.value, { kind: 'string', value: 'permission-mode' })
       `,
       join(directory, 'startup.js'),
       join(directory, 'wasm-resolver.js'),
+      String(DD_MAJOR),
     ], { encoding: 'utf8' })
     assert.ifError(result.error)
     assert.strictEqual(result.status, 0, result.stderr)

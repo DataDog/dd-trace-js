@@ -2,11 +2,13 @@
 
 const assert = require('node:assert/strict')
 const { readFileSync } = require('node:fs')
+const { resolve } = require('node:path')
 
 const proxyquire = require('proxyquire').noCallThru().noPreserveCache()
 const sinon = require('sinon')
 
 const { DD_MAJOR } = require('../../../../version')
+const { loadAsBundled } = require('../helpers/load-as-bundled')
 
 const artifact = JSON.stringify({ major: 7, bindings: [], catalog: {} })
 const layers = [{ origin: 'env_var', entries: [{ name: 'DD_ENV', value: 'production' }] }]
@@ -27,6 +29,13 @@ function startup (readFileSync, loadBinding, isServerless = false) {
 }
 
 describe('resolve startup configuration', () => {
+  it('resolves the inline manifest when bundled as ESM', () => {
+    const { resolveInitialConfig } = loadAsBundled(resolve(__dirname, '../../src/config/startup.js'))
+    const snapshot = resolveInitialConfig({ environment: { DD_ENV: 'bundled' } }, DD_MAJOR)
+
+    assert.deepStrictEqual(snapshot.settings[0].resolved.value, { kind: 'string', value: 'bundled' })
+  })
+
   for (const [name, value] of [
     ['DD_TRACE_ENABLED', 'false'],
     ['OTEL_SDK_DISABLED', 'true'],
@@ -157,9 +166,12 @@ describe('resolve startup configuration', () => {
   })
 
   it('rejects a native binding without a resolver factory', () => {
-    const { openResolver } = startup(() => artifact, () => ({}))
+    const manifest = JSON.stringify({ version: '2', supportedConfigurations: { DD_ENV: [{ type: 'string' }] } })
+    const prepared = JSON.stringify({ ...JSON.parse(artifact), manifest })
+    const { resolveStartup } = startup(() => prepared, () => ({}))
     const debug = sinon.spy()
-    assert.strictEqual(typeof openResolver({ debug }).request, 'function')
+    const snapshot = resolveStartup(layers, 7, undefined, { debug })
+    assert.deepStrictEqual(snapshot.settings[0].resolved.value, { kind: 'string', value: 'production' })
     sinon.assert.calledOnceWithExactly(
       debug, 'Cannot use the native configuration resolver: %s', 'The native configuration binding has no resolver')
   })

@@ -1,5 +1,6 @@
 'use strict'
 
+const { DD_MAJOR } = require('../../../version')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('./config/helper')
 const { hasConfigTransport } = require('./config/startup')
 const { isTrue } = require('./util')
@@ -19,6 +20,6 @@ const ddTraceDisabled = ddTraceEnabled === undefined
     (!agentlessTracingEnabled && getValueFromEnvSources('OTEL_TRACES_EXPORTER') === 'none')
   : ddTraceEnabled === false
 
-module.exports = ddTraceDisabled || inJestWorker || !hasConfigTransport()
+module.exports = ddTraceDisabled || inJestWorker || !hasConfigTransport(DD_MAJOR)
   ? require('./noop/proxy')
   : require('./proxy')
