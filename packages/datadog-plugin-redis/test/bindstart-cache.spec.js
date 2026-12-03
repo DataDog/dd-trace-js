@@ -185,40 +185,55 @@ describe('RedisPlugin bindStart retention', () => {
 })
 
 describe('RedisPlugin command filters', () => {
+  /**
+   * @param {object} config
+   * @returns {(command: string) => boolean} whether a command sent by the client starts a span
+   */
   function configure (config) {
-    const plugin = new RedisPlugin(makeTracerStub(makeNomenclatureStub(), sinon.stub()), {
+    const startSpan = sinon.stub().returns({
+      _spanContext: { _tags: {} },
+      setTag () {},
+      finish () {},
+      addLink () {},
+    })
+    const plugin = new RedisPlugin(makeTracerStub(makeNomenclatureStub(), startSpan), {
       codeOriginForSpans: { enabled: false, experimental: { exit_spans: { enabled: false } } },
     })
     plugin.configure({ enabled: false, ...config })
-    return plugin.config.filter
+
+    return command => {
+      startSpan.resetHistory()
+      plugin.bindStart({ ...makeCtx('test'), command })
+      return startSpan.calledOnce
+    }
   }
 
   it('matches string entries case-insensitively', () => {
-    const filter = configure({ blocklist: ['Set'] })
+    const traces = configure({ blocklist: ['Set'] })
 
-    assert.strictEqual(filter('SET'), false)
-    assert.strictEqual(filter('GET'), true)
+    assert.strictEqual(traces('set'), false)
+    assert.strictEqual(traces('get'), true)
   })
 
   it('accepts a single string allowlist', () => {
-    const filter = configure({ allowlist: 'get' })
+    const traces = configure({ allowlist: 'get' })
 
-    assert.strictEqual(filter('GET'), true)
-    assert.strictEqual(filter('SET'), false)
+    assert.strictEqual(traces('get'), true)
+    assert.strictEqual(traces('set'), false)
   })
 
-  it('keeps regular expressions in an allowlist array', () => {
-    const filter = configure({ allowlist: [/^get$/i] })
+  it('passes the upper-case command to regular expressions in an allowlist array', () => {
+    const traces = configure({ allowlist: [/^GET$/] })
 
-    assert.strictEqual(filter('GET'), true)
-    assert.strictEqual(filter('SET'), false)
+    assert.strictEqual(traces('get'), true)
+    assert.strictEqual(traces('set'), false)
   })
 
-  it('keeps functions in a blocklist array', () => {
-    const filter = configure({ blocklist: [command => command === 'SET'] })
+  it('passes the upper-case command to functions in a blocklist array', () => {
+    const traces = configure({ blocklist: [command => command === 'SET'] })
 
-    assert.strictEqual(filter('SET'), false)
-    assert.strictEqual(filter('GET'), true)
+    assert.strictEqual(traces('set'), false)
+    assert.strictEqual(traces('get'), true)
   })
 
   it('does not modify the list passed by the user', () => {
