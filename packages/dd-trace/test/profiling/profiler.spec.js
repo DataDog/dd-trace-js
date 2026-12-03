@@ -265,7 +265,7 @@ describe('profiler', function () {
     it('should announce stopping itself when capturing failed', () => {
       const states = []
       profiler.on('enabledChanged', () => states.push(profiler.enabled))
-      wallProfiler.profile.throws(new Error('boom'))
+      wallProfiler.capture.throws(new Error('boom'))
 
       profiler.start(makeStartOptions({ logger }))
       clock.tick(interval)
