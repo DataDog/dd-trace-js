@@ -40,7 +40,7 @@ class DatadogTracer extends Tracer {
       flushLoadOrderWarnings(logDiagnostic)
     }
 
-    if (!IS_SERVERLESS) {
+    if (!IS_SERVERLESS && !config.isCiVisibility) {
       const storeConfig = require('./tracer_metadata')
       const metadata = storeConfig(config)
       if (metadata === undefined) {
