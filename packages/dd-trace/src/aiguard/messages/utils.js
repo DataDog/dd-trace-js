@@ -7,7 +7,7 @@ const IMAGE_FALLBACK = '[image]'
 
 /**
  * @param {unknown} value
- * @returns {string|undefined|null}
+ * @returns {string|null|void}
  */
 function stringifyIfNeeded (value) {
   if (value == null || typeof value === 'string') return value
@@ -16,8 +16,6 @@ function stringifyIfNeeded (value) {
     return JSON.stringify(value)
   } catch (error) {
     log.debug('AIGuard: dropping an unserializable message field: %s', error?.message)
-    // eslint-disable-next-line unicorn/no-useless-undefined
-    return undefined
   }
 }
 

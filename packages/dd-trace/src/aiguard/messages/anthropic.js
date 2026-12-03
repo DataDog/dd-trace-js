@@ -24,7 +24,7 @@ function convertAnthropicImageBlock (block) {
  * URL; base64 / unknown sources return undefined (no readable body).
  *
  * @param {object|undefined} source
- * @returns {string|Array<object>|undefined}
+ * @returns {string|Array<object>|void}
  */
 function extractDocumentSource (source) {
   if (!source) return
@@ -36,8 +36,6 @@ function extractDocumentSource (source) {
     if (typeof source.content === 'string') return source.content
     if (Array.isArray(source.content)) return convertAnthropicBlocksToContent(source.content)
   }
-  // eslint-disable-next-line unicorn/no-useless-undefined
-  return undefined
 }
 
 /**
@@ -46,7 +44,7 @@ function extractDocumentSource (source) {
  * body are newline-joined. Returns undefined when there is nothing to include.
  *
  * @param {Array<string>} metadata
- * @param {string|Array<object>|undefined} body
+ * @param {string|Array<object>|void} body
  * @returns {string|Array<object>|undefined}
  */
 function combineMetadataWithBody (metadata, body) {

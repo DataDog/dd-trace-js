@@ -51,7 +51,7 @@ function convertFilePartToImageUrl (part) {
  * Converts a language model prompt to the AI Guard style message format.
  *
  * @param {Array<{role: string, content: string|Array<VercelPart>}>} prompt
- * @returns {Array<{role: string, content?: string|null|Array<{type: string}>, tool_calls?: Array,
+ * @returns {Array<{role: string, content?: string|null|void|Array<{type: string}>, tool_calls?: Array,
  *   tool_call_id?: string}>}
  */
 function convertVercelPromptToMessages (prompt) {
