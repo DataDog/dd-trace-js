@@ -280,6 +280,14 @@ describe('ip extractor', () => {
     }, '1.2.3.4', done)
   })
 
+  for (const invalidIp of ['[::ffff:192.0.2.1', '::ffff:192.0.2.1]:4485']) {
+    it(`should skip the ipv4-mapped address ${invalidIp} with an unmatched bracket`, (done) => {
+      testIp({
+        'x-forwarded-for': `${invalidIp}, 198.51.100.10`,
+      }, '198.51.100.10', done)
+    })
+  }
+
   it('should prefer a public ip over a private ipv4-mapped ipv6 address', (done) => {
     testIp({
       'x-forwarded-for': '::ffff:10.0.0.1, 1.2.3.4',
@@ -296,6 +304,12 @@ describe('ip extractor', () => {
     testIp({
       Forwarded: 'for="[::ffff:1.2.3.4]:4485"',
     }, '1.2.3.4', done)
+  })
+
+  it('should detect a bracketed ipv4-mapped ipv6 address without a port', (done) => {
+    testIp({
+      Forwarded: 'proto=https;for="[::FFFF:192.168.100.100]"',
+    }, '192.168.100.100', done)
   })
 
   describe('Forwarded header', () => {
