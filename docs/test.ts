@@ -32,6 +32,13 @@ import {
   configurationToString,
   ConfigurationFetchError,
   fetchRulesConfiguration,
+  DatadogCoreProvider,
+  configurationFromString,
+  configurationFromRulesBinary,
+  precomputeConfiguration,
+  createDatadogExposureLoggingHook,
+  createDatadogEvaluationLoggingHook,
+  composeDatadogTrackingHooks,
 } from '../openfeature/rules-based';
 import type {
   ConfigurationFetchErrorCode,
@@ -40,6 +47,8 @@ import type {
   RulesConfigurationFetchOptions,
 } from '../openfeature/rules-based';
 import * as openFeatureRules from '../openfeature/rules-based';
+import * as openFeatureHelpers from '../openfeature';
+import { OpenFeature } from '@openfeature/server-sdk';
 
 async function testOpenFeatureConfigurationHelpers() {
   const options: RulesConfigurationFetchOptions = {
@@ -54,10 +63,31 @@ async function testOpenFeatureConfigurationHelpers() {
   const code: ConfigurationFetchErrorCode = error.code;
   const status: number | undefined = error.status;
 
-  // @ts-expect-error Portable configuration parsing is not part of the Node SSR API.
   openFeatureRules.configurationFromString(wire);
-  // @ts-expect-error Binary decoding remains internal to the fetch helper.
   openFeatureRules.configurationFromRulesBinary(new Uint8Array());
+  const context = { targetingKey: 'subject', country: 'US' };
+  const tracking = composeDatadogTrackingHooks(
+    createDatadogExposureLoggingHook(), createDatadogEvaluationLoggingHook()
+  );
+  tracking.initialize();
+  const provider = new DatadogCoreProvider({ configuration: configurationFromString(wire), ...tracking.providerOptions });
+  provider.hooks.push(...tracking.hooks);
+  OpenFeature.setProvider('offline', provider);
+  const value: boolean = await OpenFeature.getClient('offline').getBooleanValue('flag', false, context);
+  provider.setConfiguration(configurationFromRulesBinary(new Uint8Array()));
+  const snapshot = precomputeConfiguration(configuration, context);
+  const restored = openFeatureHelpers.configurationFromString(openFeatureHelpers.configurationToString(snapshot));
+  openFeatureHelpers.getPrecomputedContext(restored);
+  tracking.shutdown();
+  const fetched = await openFeatureHelpers.fetchPrecomputedConfiguration({
+    distributionChannel: 'client', clientToken: 'token', env: 'test', context,
+  });
+  provider.setConfiguration(fetched);
+
+  // @ts-expect-error Provider construction requires explicit local configuration.
+  new DatadogCoreProvider({});
+  // @ts-expect-error The default entrypoint does not load the rules evaluator.
+  new openFeatureHelpers.DatadogCoreProvider({ configuration });
 
   // @ts-expect-error Client distribution requires a client token, not an API key.
   await fetchRulesConfiguration({ distributionChannel: 'client', apiKey: 'api-key', env: 'production' });

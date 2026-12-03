@@ -1,4 +1,11 @@
 'use strict'
 
-// Static fallback for file tracers that do not recognize the vendored provider's lazy require.
-require('./vendor/dist/@datadog/openfeature-node-server')
+// Keep this require static so file tracers can discover the vendored SDK.
+const sdk = require('./vendor/dist/@datadog/openfeature-node-server')
+
+exports.configurationFromString = sdk.configurationFromString
+exports.configurationToString = sdk.configurationToString
+exports.getPrecomputedContext = sdk.getPrecomputedContext
+exports.ConfigurationFetchError = sdk.ConfigurationFetchError
+exports.fetchPrecomputedConfiguration = sdk.fetchPrecomputedConfiguration
+exports.ExperimentationOptOutMode = sdk.ExperimentationOptOutMode

@@ -111,6 +111,18 @@ describe('FlagEvalEVPHook', () => {
     assert.strictEqual(metricValue('flagevaluation.rows.dropped', 'unavailable'), 0)
   })
 
+  it('never queues assignment tokens even when full evaluation context is consented', () => {
+    enable()
+    const token = { secret: 'credential-canary' }
+    token.self = token
+    hook.finally({
+      flagKey: 'flag', context: { targetingKey: 'customer', dd_assignment_token: token, plan: 'pro' },
+    }, details())
+    sinon.assert.calledOnce(writer.enqueue)
+    assert.deepStrictEqual({ ...writer.enqueue.firstCall.args[0].attrs }, { plan: 'pro' })
+    assert.ok(!JSON.stringify(writer.enqueue.firstCall.args).includes('credential-canary'))
+  })
+
   it('reuses route selection and captures detached context with evaluation-time metadata', () => {
     enable()
     const context = { targetingKey: 'customer', nested: { plan: 'pro' } }

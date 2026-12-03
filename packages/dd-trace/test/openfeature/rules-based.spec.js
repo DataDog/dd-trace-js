@@ -7,12 +7,16 @@ const { pathToFileURL } = require('node:url')
 
 const { describe, it } = require('mocha')
 
+const { OpenFeature, ProviderStatus } = require('@openfeature/server-sdk')
+const precomputedHelpers = require('../../../../openfeature')
 const {
   configurationToString,
   ConfigurationFetchError,
   fetchRulesConfiguration,
+  configurationFromString,
+  DatadogCoreProvider,
+  precomputeConfiguration,
 } = require('../../../../openfeature/rules-based')
-const { configurationFromString } = require('../../../../vendor/dist/@datadog/openfeature-node-server/rules-based')
 // Shared portable-wire fixture from openfeature-js-client's browser interoperability tests.
 const fixture = require('./fixtures/rules-wire.json')
 
@@ -60,6 +64,37 @@ describe('standalone OpenFeature configuration helpers', () => {
     assert.deepStrictEqual(configurationFromString(configurationToString(configuration)), configuration)
   })
 
+  it('registers offline, evaluates per request, and retains the snapshot on invalid replacement', async () => {
+    const configuration = configurationFromString(JSON.stringify(fixture))
+    const provider = new DatadogCoreProvider({ configuration })
+    OpenFeature.setProvider('building-blocks', provider)
+    try {
+      const client = OpenFeature.getClient('building-blocks')
+      assert.strictEqual(client.providerStatus, ProviderStatus.READY)
+      assert.deepStrictEqual(provider.hooks, [])
+      const context = { targetingKey: 'subject', country: 'US' }
+      const before = await client.getBooleanDetails('test-flag', false, context)
+      assert.strictEqual(before.errorCode, undefined)
+      assert.throws(() => provider.setConfiguration({}), TypeError)
+      assert.strictEqual(client.providerStatus, ProviderStatus.READY)
+      const after = await client.getBooleanDetails('test-flag', false, context)
+      assert.strictEqual(after.value, before.value)
+      assert.strictEqual(after.variant, before.variant)
+      const precomputed = precomputeConfiguration(configuration, context)
+      const wire = precomputedHelpers.configurationToString(precomputed)
+      const restored = precomputedHelpers.configurationFromString(wire)
+      assert.deepStrictEqual(precomputedHelpers.getPrecomputedContext(restored), context)
+      provider.setConfiguration(restored)
+      const local = await client.getBooleanDetails('test-flag', false, context)
+      assert.strictEqual(local.value, before.value)
+      assert.strictEqual(local.errorCode, undefined)
+      const other = await client.getBooleanDetails('test-flag', false, { ...context, targetingKey: 'other' })
+      assert.strictEqual(other.errorCode, 'INVALID_CONTEXT')
+    } finally {
+      await OpenFeature.clearProviders()
+    }
+  })
+
   for (const { name, response, code, status } of [
     { name: 'HTTP failure', response: () => new Response(null, { status: 403 }), code: 'http', status: 403 },
     {
@@ -104,12 +139,15 @@ describe('standalone OpenFeature configuration helpers', () => {
         const result = spawnSync(process.execPath, [`--input-type=${format}`, '-e', `
         ${load}
         const assert = require('node:assert/strict')
-        const expectedType = ${JSON.stringify(isRulesBased ? 'function' : 'undefined')}
         for (const name of ${JSON.stringify([
-          'configurationToString', 'ConfigurationFetchError', 'fetchRulesConfiguration',
-        ])}) assert.strictEqual(typeof helpers[name], expectedType, name)
-        assert.strictEqual(helpers.configurationFromString, undefined)
-        assert.strictEqual(helpers.configurationFromRulesBinary, undefined)
+          'configurationFromString', 'configurationToString', 'ConfigurationFetchError',
+          'getPrecomputedContext', 'fetchPrecomputedConfiguration',
+        ])}) assert.strictEqual(typeof helpers[name], 'function', name)
+        for (const name of ${JSON.stringify([
+          'fetchRulesConfiguration', 'configurationFromRulesBinary', 'DatadogCoreProvider',
+          'ConfigurationPrecomputeError', 'precomputeConfiguration',
+          'createDatadogExposureLoggingHook', 'createDatadogEvaluationLoggingHook', 'composeDatadogTrackingHooks',
+        ])}) assert.strictEqual(typeof helpers[name], ${JSON.stringify(isRulesBased ? 'function' : 'undefined')}, name)
         const rulesBundle = require.resolve(${JSON.stringify(
           path.join(repoRoot, 'vendor/dist/@datadog/openfeature-node-server/rules-based')
         )})
