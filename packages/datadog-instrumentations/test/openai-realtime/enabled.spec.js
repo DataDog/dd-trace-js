@@ -4,26 +4,19 @@ const assert = require('node:assert/strict')
 
 const { afterEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
-const sinon = require('sinon')
 
+const { loadStableStartup } = require('../../../dd-trace/test/helpers/config')
 const { realtimeEnabled } = require('../../src/openai-realtime')
 
 /**
- * Resolve the kill switch against stubbed stable-config sources, the way an org that sets it
+ * Resolve the kill switch against Stable Config files, the way an org that sets it
  * through Fleet Automation or `/etc/datadog-agent/application_monitoring.yaml` would.
  *
  * @param {{ fleet?: Record<string, string>, local?: Record<string, string> }} sources
  */
 function realtimeEnabledWith ({ fleet = {}, local = {} }) {
-  const StableConfigStub = sinon.stub().callsFake(function () {
-    this.localEntries = local
-    this.fleetEntries = fleet
-    this.warnings = []
-  })
-
   const helper = proxyquire('../../../dd-trace/src/config/helper', {
-    '../serverless': { IS_SERVERLESS: false },
-    './stable': StableConfigStub,
+    './startup': loadStableStartup({ localEntries: local, fleetEntries: fleet }),
   })
 
   return proxyquire('../../src/openai-realtime', {

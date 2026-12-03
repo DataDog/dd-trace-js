@@ -24,219 +24,140 @@
  * @property {Record<string, SupportedConfigurationEntry[]>} [programmaticConfigurations]
  */
 
-const { deprecate } = require('util')
 const { DD_MAJOR } = require('../../../../version')
-const applyMajorOverrides = require('./major-overrides')
-const { getCoreArtifacts, resolveBootstrapValue } = require('./startup')
 const {
-  supportedConfigurations,
-} = /** @type {SupportedConfigurationsJson} */ (require('./supported-configurations.json'))
-
-applyMajorOverrides(supportedConfigurations, DD_MAJOR)
+  decodeValue,
+  getCoreArtifacts,
+  projectEnvironment,
+  readStableConfig,
+  resolveInitialConfig,
+  resolveRawEnvironment,
+} = require('./startup')
+const catalog = getCoreArtifacts(DD_MAJOR).config?.catalog
+const settings = catalog?.settings ?? {}
+const aliasToCanonical = catalog?.env_aliases ?? {}
 
 /**
  * Types for environment variable handling.
  *
- * @typedef {keyof typeof supportedConfigurations} SupportedEnvKey
+ * @typedef {keyof typeof import('./supported-configurations.json').supportedConfigurations} SupportedEnvKey
  * @typedef {Partial<typeof process.env> & Partial<Record<SupportedEnvKey, string|undefined>>} TracerEnv
- * @typedef {{ entries?: Array<[string, string | undefined]> }} StartupEnvInputs
  */
 
-// Backwards-compatible views for old helper logic:
-// - `aliases`: Record<canonicalEnvVar, string[]>
-// - `deprecations`: Record<deprecatedEnvVar, string> (message suffix)
-const aliases = {}
-const deprecations = {}
+const scalarValues = new Map()
 
-for (const [canonical, configuration] of Object.entries(supportedConfigurations)) {
-  for (const implementation of configuration) {
-    if (implementation.deprecated) {
-      deprecations[canonical] = implementation.deprecated
-      // Deprecated entries with an alias may not be listed in the supported configurations map
-      if (implementation.aliases) {
-        delete supportedConfigurations[canonical]
-        continue
-      }
-    }
-    if (Array.isArray(implementation.aliases)) {
-      for (const alias of implementation.aliases) {
-        aliases[canonical] ??= new Set()
-        aliases[canonical].add(alias)
-      }
-    }
+function getStartupEnvironment () {
+  const environment = Object.create(null)
+  for (const [name, value] of Object.entries(process.env)) {
+    if (typeof value === 'string') environment[name] = value
   }
+  return environment
 }
 
-const aliasToCanonical = {}
-for (const canonical of Object.keys(aliases)) {
-  for (const alias of aliases[canonical]) {
-    if (supportedConfigurations[alias]) {
-      // Allow 'fallback' aliases to be used for other configurations.
-      // This is used to handle the case where an alias could be used for multiple configurations.
-      // For example, OTEL_EXPORTER_OTLP_ENDPOINT is used for OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
-      // and OTEL_EXPORTER_OTLP_METRICS_ENDPOINT.
-      continue
-    }
-    if (aliasToCanonical[alias]) {
-      throw new Error(`The alias ${alias} is already used for ${aliasToCanonical[alias]}.`)
-    }
-    aliasToCanonical[alias] = canonical
-  }
+function getStableConfig () {
+  return readStableConfig(DD_MAJOR, getStartupEnvironment)
 }
 
-const deprecationMethods = {}
-for (const deprecation of Object.keys(deprecations)) {
-  deprecationMethods[deprecation] = deprecate(
-    () => {},
-    `The environment variable ${deprecation} is deprecated.` +
-    (aliasToCanonical[deprecation]
-      ? ` Please use ${aliasToCanonical[deprecation]} instead.`
-      : ` ${deprecations[deprecation]}`),
-    `DATADOG_${deprecation}`
-  )
+/**
+ * @param {Set<string> | undefined} names
+ * @param {string} name
+ * @param {string[] | undefined} aliases
+ */
+function hasStableValue (names, name, aliases) {
+  return !!names?.size && (names.has(name) || aliases?.some(alias => names.has(alias)) === true)
 }
 
-let localStableConfig
-let fleetStableConfig
-let localConfigId
-let fleetConfigId
-let stableConfigWarnings
-let stableConfigLoaded = false
+/**
+ * Copy only the live values that the resolver can consider for this lookup.
+ *
+ * @param {string} name
+ * @param {string | undefined} value
+ * @param {string[] | undefined} aliases
+ */
+function lookupEnvironment (name, value, aliases) {
+  if (value !== undefined) return { [name]: value }
+  if (!aliases) return
 
-function loadStableConfig () {
-  stableConfigLoaded = true
-
-  // Lazy require to avoid circular dependency at module load time.
-  const { IS_SERVERLESS } = require('../serverless')
-  if (IS_SERVERLESS) {
-    // Stable config is not supported in serverless environments.
-    return
-  }
-
-  const { readStableSources } = require('./startup')
-  // Stable Config selectors can use application environment keys.
-  const instance = readStableSources(process.env) ?? new (require('./stable'))()
-  localStableConfig = instance.localEntries
-  fleetStableConfig = instance.fleetEntries
-  localConfigId = instance.localConfigId || undefined
-  fleetConfigId = instance.fleetConfigId || undefined
-  stableConfigWarnings = instance.warnings
-}
-
-function getValueFromSource (name, source) {
-  if (source[name] !== undefined) {
-    return source[name]
-  }
-
-  if (aliases[name]) {
-    for (const alias of aliases[name]) {
-      if (source[alias] !== undefined) {
-        return source[alias]
-      }
+  let environment
+  for (const alias of aliases) {
+    const value = process.env[alias]
+    if (value !== undefined) {
+      environment ??= {}
+      environment[alias] = value
     }
   }
-}
-
-function getEnvNameFromSource (name, source) {
-  if (source[name] !== undefined) {
-    return name
-  }
-
-  if (aliases[name]) {
-    for (const alias of aliases[name]) {
-      if (source[alias] !== undefined) {
-        return alias
-      }
-    }
-  }
+  return environment
 }
 
 /**
  * @param {string} name
  */
 function isSupportedConfiguration (name) {
-  return supportedConfigurations[name] !== undefined || aliasToCanonical[name] !== undefined
+  return Object.hasOwn(settings, name) || Object.hasOwn(aliasToCanonical, name)
 }
 
 function validateAccess (name) {
-  if ((name.startsWith('DD_') || name.startsWith('OTEL_')) &&
+  if (catalog && (name.startsWith('DD_') || name.startsWith('OTEL_')) &&
     !isSupportedConfiguration(name)) {
     throw new Error(`Missing ${name} env/configuration in "supported-configurations.json" file.`)
   }
 }
 
-let configurationsTable
-let configDefaults
-
-// Lazy require to keep the `config -> helper` import direction acyclic: helper
-// must not pull `config/defaults` at module load. `config/defaults` defers its
-// own instrumented `dns` require until after it exports, so by the time any
-// caller resolves a value the table is fully populated.
-function loadConfigurationsTable () {
-  if (configurationsTable === undefined) {
-    const defaultsModule = require('./defaults')
-    configurationsTable = defaultsModule.configurationsTable
-    configDefaults = defaultsModule.defaults
+/**
+ * @param {string} name Canonical or alias environment variable name.
+ * @param {Record<string, string | undefined> | undefined} environment
+ * @param {boolean} includeStable
+ * @param {boolean} reportInvalid
+ */
+function resolveEnvironment (name, environment, includeStable, reportInvalid) {
+  const canonical = aliasToCanonical[name] ?? name
+  const definition = settings[canonical]
+  if (!definition) return
+  const input = { lookup: name, environment, includeStable, reportInvalid }
+  const snapshot = resolveInitialConfig(input, DD_MAJOR, (key, parsed, origin) => {
+    const { transformers } = require('./parsers')
+    const transform = /** @type {import('./config-types').ConfigurationOption['transformer']} */ (
+      transformers[definition.transform]
+    )
+    return transform?.(parsed, key, origin, reportInvalid)
+  })
+  const resolved = snapshot?.settings[0]?.resolved
+  if (resolved) {
+    return {
+      name: resolved.input_name ?? canonical,
+      value: /** @type {string | number | boolean | object | undefined} */ (
+        decodeValue(resolved.value, snapshot.hostValues)
+      ),
+      cacheable: !snapshot.warnings?.length && !snapshot.diagnostics?.length &&
+        (resolved.value.kind === 'boolean' || resolved.value.kind === 'number' || resolved.value.kind === 'string'),
+    }
   }
 }
 
 /**
  * @param {string} name
- * @param {string} value
- * @param {string} source
+ * @param {boolean} reportInvalid
  */
-function parseTracerSelectionValue (name, value, source) {
-  const definition = supportedConfigurations[name][0]
-  if (definition.allowed === undefined) {
-    const { parsers, transformers } = require('./parsers')
-    if (definition.type === 'boolean' && definition.transform === undefined) {
-      return parsers.BOOLEAN(value)
-    }
-    if (definition.type === 'array' && definition.transform === 'parseOtelExporterList') {
-      const parsed = transformers.parseOtelExporterList(parsers.ARRAY(value, name), name, source, false)
-      // Only the none result guarantees that exporter validation has no warning to report.
-      if (parsed === 'none') {
-        return parsed
-      }
-    }
-  }
-}
-
-/**
- * Parses and transforms a raw environment value with the same parser and
- * transformer Config applies when it reads environment sources, so callers
- * receive the typed value instead of the raw string.
- *
- * @param {string} name Canonical or alias environment variable name.
- * @param {string} value Raw value read from an environment source.
- * @param {'env_var'|'fleet_stable_config'|'local_stable_config'} source Source the value was read from.
- * @param {boolean} [reportInvalid] Whether invalid values should produce configuration diagnostics.
- * @param {'bootstrap' | 'tracer-selection'} [phase]
- * @returns {string | number | boolean | object | undefined}
- */
-function parseConfigurationValue (name, value, source, reportInvalid = true, phase) {
+function lookupConfiguration (name, reportInvalid) {
+  const stable = getStableConfig()
+  const raw = process.env[name]
+  const fallbackNames = settings[name]?.aliases
   const canonical = aliasToCanonical[name] ?? name
-  if (phase === 'tracer-selection') {
-    const parsed = parseTracerSelectionValue(canonical, value, source)
-    if (parsed !== undefined) {
-      return parsed
-    }
+  const cacheable = fallbackNames === undefined && settings[canonical]?.transform === undefined
+  const cached = cacheable && scalarValues.get(name)
+  if (cached && cached.raw === raw && cached.stable === stable) {
+    return cached.resolved
   }
-  loadConfigurationsTable()
-  const entry = configurationsTable[canonical]
-  if (phase === 'bootstrap') {
-    const bootstrap = getCoreArtifacts(DD_MAJOR).config?.bootstrap
-    if (bootstrap?.names.includes(canonical)) {
-      const parsed = resolveBootstrapValue(bootstrap, canonical, value, source)
-      if (parsed !== undefined) {
-        return parsed
-      }
-    }
+
+  const includeStable = hasStableValue(stable?.names, name, fallbackNames)
+  const environment = lookupEnvironment(name, raw, fallbackNames)
+  if (!environment && !includeStable) return
+
+  const resolved = resolveEnvironment(name, environment, includeStable, reportInvalid)
+  if (cacheable && resolved?.cacheable) {
+    scalarValues.set(name, { raw, stable, resolved })
   }
-  const parsed = entry.parser(value, canonical, source, reportInvalid)
-  return parsed !== undefined && entry.transformer
-    ? entry.transformer(parsed, canonical, source, reportInvalid)
-    : parsed
+  return resolved
 }
 
 /**
@@ -244,26 +165,15 @@ function parseConfigurationValue (name, value, source, reportInvalid = true, pha
  * resolves when no environment source sets it.
  *
  * @param {string} name Canonical or alias environment variable name.
- * @param {'bootstrap' | 'tracer-selection'} [phase]
  * @returns {string | number | boolean | object | undefined}
  */
-function getRegisteredDefault (name, phase) {
+function getRegisteredDefault (name) {
   const canonical = aliasToCanonical[name] ?? name
-  if (phase === 'tracer-selection') {
-    const { default: raw } = supportedConfigurations[canonical][0]
-    if (raw === null) {
-      return
-    }
-    if (typeof raw === 'string') {
-      const parsed = parseTracerSelectionValue(canonical, raw, 'default')
-      if (parsed !== undefined) {
-        return parsed
-      }
-    }
+  const encoded = getCoreArtifacts(DD_MAJOR).config?.defaults?.[canonical]
+  if (encoded !== undefined) {
+    return decodeValue(encoded)
   }
-  loadConfigurationsTable()
-  const entry = configurationsTable[canonical]
-  return configDefaults[entry.property ?? canonical]
+  return require('./defaults').defaults[settings[canonical]?.property ?? canonical]
 }
 
 /** @typedef {import('./generated-config-types').GeneratedEnvVarConfig} GeneratedEnvVarConfig */
@@ -293,119 +203,52 @@ function getRegisteredDefault (name, phase) {
  * @overload
  * @param {TName} name Environment variable name
  * @param {boolean} skipDefault Return `undefined` instead of the registered default when unset.
- * @param {'bootstrap' | 'tracer-selection'} [phase]
  * @returns {GeneratedEnvVarConfig[TName] | undefined}
  */
 /**
  * @overload
  * @param {string} name Environment variable name
  * @param {boolean} [skipDefault] Return `undefined` instead of the registered default when unset.
- * @param {'bootstrap' | 'tracer-selection'} [phase]
  * @returns {string | number | boolean | object | undefined}
  */
 /**
  * @param {string} name
  * @param {boolean} [skipDefault]
- * @param {'bootstrap' | 'tracer-selection'} [phase]
  * @throws {Error} if the configuration is not supported
  */
-function getValueFromEnvSources (name, skipDefault, phase) {
-  validateAccess(name)
-
-  if (!stableConfigLoaded) {
-    loadStableConfig()
+function getValueFromEnvSources (name, skipDefault) {
+  if (!catalog) return
+  if (!isSupportedConfiguration(name)) {
+    throw new Error(`Missing ${name} env/configuration in "supported-configurations.json" file.`)
   }
 
-  // Sources are read in priority order (fleet > env > local). A value the parser
-  // or transformer rejects resolves to `undefined` and is ignored, falling
-  // through to the next source and finally the registered default — mirroring
-  // how Config applies env sources (`setAndTrack` skips such values). This keeps
-  // a malformed higher-priority value (e.g. a fleet-stable `DD_TRACE_DEBUG=maybe`)
-  // from masking a valid `DD_TRACE_DEBUG=true`.
-  if (fleetStableConfig !== undefined) {
-    const fromFleet = getValueFromSource(name, fleetStableConfig)
-    if (fromFleet !== undefined) {
-      const parsed = parseConfigurationValue(name, fromFleet, 'fleet_stable_config', true, phase)
-      if (parsed !== undefined) {
-        return parsed
-      }
-    }
+  const resolved = lookupConfiguration(name, true)
+  if (resolved) {
+    return resolved.value
   }
 
-  const fromEnv = getValueFromSource(name, process.env)
-  if (fromEnv !== undefined) {
-    const parsed = parseConfigurationValue(name, fromEnv, 'env_var', true, phase)
-    if (parsed !== undefined) {
-      return parsed
-    }
-  }
-
-  if (localStableConfig !== undefined) {
-    const fromLocal = getValueFromSource(name, localStableConfig)
-    if (fromLocal !== undefined) {
-      const parsed = parseConfigurationValue(name, fromLocal, 'local_stable_config', true, phase)
-      if (parsed !== undefined) {
-        return parsed
-      }
-    }
-  }
-
-  return skipDefault ? undefined : getRegisteredDefault(name, phase)
+  return skipDefault ? undefined : getRegisteredDefault(name)
 }
 
 /**
  * Read the OpenTelemetry log level for the logger's debug fallback.
- *
- * @param {'bootstrap'} [phase]
  */
-function getOtelLogLevelFromProcessEnv (phase) {
-  const value = process.env.OTEL_LOG_LEVEL
+function getOtelLogLevelFromProcessEnv () {
+  // eslint-disable-next-line eslint-rules/eslint-env-aliases
+  const name = 'OTEL_LOG_LEVEL'
+  const value = process.env[name]
   if (value !== undefined) {
-    return parseConfigurationValue('DD_TRACE_LOG_LEVEL', value, 'env_var', false, phase)
+    return resolveEnvironment(name, { [name]: value }, false, false)?.value
   }
 }
 
 module.exports = {
   getOtelLogLevelFromProcessEnv,
+  getStableConfig,
+  getStartupEnvironment,
   getValueFromEnvSources,
   isSupportedConfiguration,
 
-  /**
-   * @param {Record<string, string>} source
-   */
-  hasDeprecatedSettings (source) {
-    return Object.keys(source).some(name => Object.hasOwn(deprecationMethods, name))
-  },
-
-  getStartupEnvironment () {
-    const environment = { ...process.env }
-    for (const name of Object.keys(environment)) {
-      if (Object.hasOwn(deprecationMethods, name)) {
-        deprecationMethods[name]()
-      }
-    }
-    return environment
-  },
-
-  /**
-   * Expose raw stable config maps and warnings for consumers that need
-   * per-source access (e.g. telemetry in Config).
-   *
-   * @returns {{ localStableConfig: object, fleetStableConfig: object, localConfigId?: string, fleetConfigId?: string,
-   *   stableConfigWarnings: string[] }}
-   */
-  getStableConfigSources () {
-    if (!stableConfigLoaded) {
-      loadStableConfig()
-    }
-    return {
-      localStableConfig,
-      fleetStableConfig,
-      localConfigId,
-      fleetConfigId,
-      stableConfigWarnings,
-    }
-  },
   /**
    * Returns the environment variables that are supported by the tracer
    * (including all non-Datadog/OTEL specific environment variables).
@@ -414,57 +257,18 @@ module.exports = {
    *
    * @param {typeof process.env} [source] The environment to read from
    * @param {boolean} [internalOnly] Only return configurations marked as internal
-   * @param {StartupEnvInputs} [startupInputs] Retain original names for startup layers that contain aliases
    * @returns {TracerEnv} The environment variables
    */
-  getEnvironmentVariables (source = process.env, internalOnly = false, startupInputs) {
-    const configs = {}
-    for (const entry of Object.entries(source)) {
-      const [key, value] = entry
-      const canonical = aliasToCanonical[key]
-      if (key.startsWith('DD_') || key.startsWith('OTEL_') || canonical) {
-        if (supportedConfigurations[key]) {
-          configs[key] = value
-          startupInputs?.entries?.push(entry)
-        } else if (canonical) {
-          const hasValue = configs[canonical] !== undefined
-          let selected = false
-          if (!hasValue) {
-            for (const alias of aliases[canonical]) {
-              if (source[alias] !== undefined) {
-                selected = true
-                break
-              }
-            }
-          }
-          if (startupInputs && (selected || (hasValue && typeof value === 'string'))) {
-            startupInputs.entries ??= Object.entries(configs)
-            startupInputs.entries.push(entry)
-          }
-          if (selected) {
-            configs[canonical] = value
-          }
-        // TODO(BridgeAR) Implement logging. It would have to use a timeout to
-        // lazily log the message after all loading being done otherwise.
-        //   debug(
-        //     `Missing configuration ${env} in supported-configurations file. The environment variable is ignored.`
-        //   )
-        // This could be moved inside the main config logic.
-        }
-        const deprecation = deprecationMethods[key]
-        if (deprecation) {
-          deprecation()
-        }
-      } else if (!internalOnly) {
-        configs[key] = value
-      }
-    }
-    return configs
+  getEnvironmentVariables (source = process.env, internalOnly = false) {
+    return projectEnvironment(source, internalOnly, DD_MAJOR) ?? (internalOnly ? {} : { ...source })
   },
 
   getEnvironmentVariable (name) {
     validateAccess(name)
-    return getValueFromSource(name, process.env)
+    const raw = process.env[name]
+    if (raw !== undefined) return raw
+    const environment = lookupEnvironment(name, raw, settings[name]?.aliases)
+    if (environment) return resolveRawEnvironment(name, environment, false, DD_MAJOR)?.value
   },
 
   /**
@@ -477,17 +281,13 @@ module.exports = {
   getConfiguredEnvName (name) {
     validateAccess(name)
 
-    if (!stableConfigLoaded) {
-      loadStableConfig()
-    }
-
-    for (const source of [fleetStableConfig, process.env, localStableConfig]) {
-      if (source !== undefined) {
-        const fromSource = getEnvNameFromSource(name, source)
-        if (fromSource !== undefined) {
-          return fromSource
-        }
-      }
+    const aliases = settings[name]?.aliases
+    const includeStable = hasStableValue(getStableConfig()?.names, name, aliases)
+    const raw = process.env[name]
+    if (raw !== undefined && !includeStable) return name
+    const environment = lookupEnvironment(name, raw, aliases)
+    if (environment || includeStable) {
+      return resolveRawEnvironment(name, environment, includeStable, DD_MAJOR)?.name
     }
   },
 
@@ -499,23 +299,6 @@ module.exports = {
   getValidatedConfiguredEnvName (name) {
     validateAccess(name)
 
-    if (!stableConfigLoaded) {
-      loadStableConfig()
-    }
-
-    const sources = [
-      [fleetStableConfig, 'fleet_stable_config'],
-      [process.env, 'env_var'],
-      [localStableConfig, 'local_stable_config'],
-    ]
-    for (const [source, sourceName] of sources) {
-      if (source !== undefined) {
-        const fromSource = getEnvNameFromSource(name, source)
-        if (fromSource !== undefined &&
-          parseConfigurationValue(fromSource, source[fromSource], sourceName, false) !== undefined) {
-          return fromSource
-        }
-      }
-    }
+    return lookupConfiguration(name, false)?.name
   },
 }

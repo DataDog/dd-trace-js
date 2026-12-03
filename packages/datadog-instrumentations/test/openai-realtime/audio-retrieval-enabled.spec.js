@@ -4,22 +4,16 @@ const assert = require('node:assert/strict')
 
 const { afterEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
-const sinon = require('sinon')
 
 const { getValueFromEnvSources } = require('../../../dd-trace/src/config/helper')
+const { loadStableStartup } = require('../../../dd-trace/test/helpers/config')
 
 const NAME = 'DD_OPENAI_REALTIME_SIDEBAND_AUDIO_RETRIEVAL_ENABLED'
 
 /** @param {{ fleet?: Record<string, string>, local?: Record<string, string> }} sources */
 function fromSources ({ fleet = {}, local = {} }) {
-  const StableConfig = sinon.stub().callsFake(function () {
-    this.localEntries = local
-    this.fleetEntries = fleet
-    this.warnings = []
-  })
   const helper = proxyquire('../../../dd-trace/src/config/helper', {
-    '../serverless': { IS_SERVERLESS: false },
-    './stable': StableConfig,
+    './startup': loadStableStartup({ localEntries: local, fleetEntries: fleet }),
   })
   return helper.getValueFromEnvSources(NAME)
 }

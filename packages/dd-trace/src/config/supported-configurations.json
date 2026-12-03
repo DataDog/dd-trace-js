@@ -8,7 +8,8 @@
     ],
     "plugins": [{"implementation": "A", "type": "boolean", "default": "true", "configurationNames": ["plugins"]}],
     "featureFlags.flagSelection": [
-      {"implementation": "A", "type": "host", "default": null, "configurationNames": ["featureFlags.flagSelection"]}
+      {"implementation": "A", "type": "host", "default": null, "sensitive": true,
+        "configurationNames": ["featureFlags.flagSelection"]}
     ]
   },
   "supportedConfigurations": {
@@ -866,7 +867,7 @@
     "DD_CODE_COVERAGE_FLAGS": [
       {
         "implementation": "A",
-        "type": "string",
+        "type": "array",
         "default": null,
         "namespace": "testOptimization"
       }

@@ -2134,7 +2134,7 @@ describe('CI Visibility Exporter', () => {
 
     it('reuses exactly 32 coverage report flags for every upload', () => {
       const flags = Array.from({ length: 32 }, (_, index) => `flag-${index}`)
-      const exporter = createExporter(flags.join(','))
+      const exporter = createExporter(flags)
       const callback = sinon.spy()
 
       upload(exporter, callback)
@@ -2151,8 +2151,8 @@ describe('CI Visibility Exporter', () => {
       sinon.assert.notCalled(warn)
     })
 
-    it('normalizes coverage report flags when the exporter is created', () => {
-      const exporter = createExporter(' type:unit-tests, ,jvm-21,type:unit-tests, ')
+    it('forwards normalized coverage report flags from config', () => {
+      const exporter = createExporter(['type:unit-tests', 'jvm-21', 'type:unit-tests'])
 
       upload(exporter)
 
@@ -2165,7 +2165,7 @@ describe('CI Visibility Exporter', () => {
 
     it('warns once, omits 33 coverage report flags, and continues every upload', () => {
       const flags = Array.from({ length: 33 }, (_, index) => `flag-${index}`)
-      const exporter = createExporter(flags.join(','))
+      const exporter = createExporter(flags)
       const callback = sinon.spy()
 
       upload(exporter, callback)
@@ -2184,8 +2184,8 @@ describe('CI Visibility Exporter', () => {
       sinon.assert.alwaysCalledWithExactly(callback, null)
     })
 
-    it('omits an empty coverage report flags string without warning', () => {
-      const exporter = createExporter('')
+    it('omits an empty coverage report flags list without warning', () => {
+      const exporter = createExporter([])
 
       upload(exporter)
 

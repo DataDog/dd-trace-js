@@ -81,15 +81,14 @@ const log = {
 
   /**
    * @param {Pick<import('../../../../index').TracerOptions, 'logger' | 'logLevel'>} options
-   * @param {'bootstrap'} [phase]
    */
-  configure (options, phase) {
+  configure (options) {
     const logger = options.logger
     const logLevel = options.logLevel ??
-        getValueFromEnvSources('DD_TRACE_LOG_LEVEL', true, phase) ??
+        getValueFromEnvSources('DD_TRACE_LOG_LEVEL', true) ??
         defaults?.logLevel
-    const enabled = getValueFromEnvSources('DD_TRACE_DEBUG', true, phase) ??
-      (getOtelLogLevelFromProcessEnv(phase) === 'debug' || defaults?.DD_TRACE_DEBUG)
+    const enabled = getValueFromEnvSources('DD_TRACE_DEBUG', true) ??
+      (getOtelLogLevelFromProcessEnv() === 'debug' || defaults?.DD_TRACE_DEBUG)
     logWriter.configure(enabled, logLevel, logger)
 
     return enabled

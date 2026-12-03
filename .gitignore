@@ -158,3 +158,4 @@ __queuestorage__/AzuriteConfig
 /packages/dd-trace/src/config/supported-configurations.prepared.json
 /packages/dd-trace/src/config/core-config-transforms.json
 /packages/dd-trace/src/config/config-core.node
+/packages/dd-trace/src/config/config-core.wasm

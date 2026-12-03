@@ -183,6 +183,8 @@
     "packages/*/index.electron.js",
     "packages/*/lib/**/*",
     "packages/*/src/**/*",
+    "!packages/dd-trace/src/config/config-core.node",
+    "!packages/dd-trace/src/config/config-core.wasm",
     "packages/datadog-instrumentations/orchestrion.yml",
     "README.md",
     "register.js",

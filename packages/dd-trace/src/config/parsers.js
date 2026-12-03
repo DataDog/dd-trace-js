@@ -4,8 +4,6 @@ const fs = require('fs')
 const { isRegExp } = require('node:util').types
 
 const { DD_MAJOR, NODE_MAJOR } = require('../../../../version')
-const tagger = require('../tagger')
-
 let warnInvalidValue
 function setWarnInvalidValue (fn) {
   warnInvalidValue = fn
@@ -35,6 +33,21 @@ function toCase (value, methodName) {
 }
 
 const transformers = {
+  /** @param {Record<string, unknown>} logger */
+  logger (logger) {
+    let matched = false
+    for (const level of ['debug', 'info', 'warn', 'error']) {
+      const method = logger[level]
+      if (method !== undefined) {
+        if (typeof method !== 'function') {
+          warnInvalidValue(method, 'logger', 'default', `Invalid log level ${level}`)
+          return
+        }
+        matched = true
+      }
+    }
+    if (matched) return logger
+  },
   setGRPCRange (value) {
     if (value == null) {
       return
@@ -167,9 +180,10 @@ const transformers = {
       return 'auto'
     }
 
-    const parsed = parsers.INT(value)
-    if (parsed === undefined) {
+    const parsed = Math.trunc(Number(value))
+    if (Number.isNaN(parsed)) {
       warnInvalidValue(value, optionName, source, 'Heap limit extension size must be an integer or "auto"')
+      return
     }
     return parsed
   },
@@ -190,19 +204,6 @@ const transformers = {
       method = NODE_MAJOR >= 24 ? 'zstd' : 'gzip'
     }
     return { method, level: level ? Number.parseInt(level, 10) : undefined }
-  },
-  sampleRate (value, optionName, source) {
-    const number = Number(value)
-    if (Number.isNaN(number) || value === null) {
-      warnInvalidValue(value, optionName, source, 'Sample rate invalid')
-      return
-    }
-    const clamped = Math.min(Math.max(number, 0), 1)
-    if (clamped !== number) {
-      warnInvalidValue(value, optionName, source, 'Sample rate out of range between 0 and 1')
-      return clamped
-    }
-    return number
   },
   readFilePath (raw, optionName, source) {
     const { stackTraceLimit } = Error
@@ -322,142 +323,11 @@ const telemetryTransformers = {
   },
 }
 
-const parsers = {
-  BOOLEAN (raw) {
-    if (raw === 'true' || raw === '1') {
-      return true
-    }
-    if (raw === 'false' || raw === '0') {
-      return false
-    }
-    const lowercased = raw.toLowerCase()
-    if (lowercased !== raw) {
-      return parsers.BOOLEAN(lowercased)
-    }
-  },
-  INT (raw) {
-    const parsed = Math.trunc(raw)
-    if (Number.isNaN(parsed)) {
-      return
-    }
-    return parsed
-  },
-  DECIMAL (raw) {
-    const parsed = Number(raw)
-    if (Number.isNaN(parsed)) {
-      return
-    }
-    return parsed
-  },
-  ARRAY (raw, optionName) {
-    // TODO: Make the parsing a helper that is reused everywhere.
-    const result = []
-    if (!raw) {
-      return result
-    }
-    // Dynamic ATR buckets are positional; retain empty slots for downstream validation.
-    const preserveEmptyEntries = optionName === 'DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS'
-    let valueStart = 0
-    for (let i = 0; i < raw.length; i++) {
-      const char = raw[i]
-      if (char === ',') {
-        const value = raw.slice(valueStart, i).trim()
-        if (value.length > 0 || preserveEmptyEntries) {
-          result.push(value)
-        }
-        valueStart = i + 1
-      }
-    }
-    if (valueStart < raw.length || preserveEmptyEntries) {
-      const value = raw.slice(valueStart).trim()
-      if (value.length > 0 || preserveEmptyEntries) {
-        result.push(value)
-      }
-    }
-    return result
-  },
-  MAP (raw, optionName) {
-    /** @type {Record<string, string>} */
-    const entries = {}
-    if (!raw) {
-      return entries
-    }
-    let valueSeparator = ':'
-    if (optionName.startsWith('OTEL_')) {
-      // OTEL spec uses `key=value,key=value`
-      // (https://opentelemetry.io/docs/specs/otel/protocol/exporter/#specifying-headers-via-environment-variables),
-      // while DD uses `key:value,key:value`. Parse OTEL-prefixed options with `=` so downstream code
-      // receives a proper map and telemetry reports the parsed entries. The char-by-char loop
-      // avoids the allocations that `split(',')` + `indexOf('=')` do per pair.
-      valueSeparator = '='
-    } else if (optionName === 'DD_TAGS' && !raw.includes(',')) {
-      // DD_TAGS is a special case. It may be a map of key-value pairs separated by spaces.
-      raw = raw.replaceAll(/\s+/g, ',')
-    }
-    if (valueSeparator === '=' && raw.includes('%')) {
-      try {
-        tagger.add(entries, raw, valueSeparator, true)
-      } catch {
-        return
-      }
-    } else {
-      tagger.add(entries, raw, valueSeparator)
-    }
-    return entries
-  },
-  JSON (raw) {
-    const { stackTraceLimit } = Error
-    Error.stackTraceLimit = 0
-    try {
-      return JSON.parse(raw)
-    } catch {
-      // ignore
-    } finally {
-      Error.stackTraceLimit = stackTraceLimit
-    }
-  },
-  STRING (raw) {
-    return raw
-  },
-}
-
-const programmaticTypeCoercions = {
-  /**
-   * @param {unknown} value
-   */
-  BOOLEAN (value) {
-    if (typeof value === 'boolean') {
-      return value
-    }
-    if (typeof value === 'string') {
-      return parsers.BOOLEAN(value)
-    }
-  },
-  /**
-   * @param {unknown} value
-   */
-  INT (value) {
-    if (typeof value === 'number' || typeof value === 'string' && value.trim() !== '') {
-      return parsers.INT(value)
-    }
-  },
-  /**
-   * @param {unknown} value
-   */
-  DECIMAL (value) {
-    if (typeof value === 'number' || typeof value === 'string' && value.trim() !== '') {
-      return parsers.DECIMAL(value)
-    }
-  },
-  /**
-   * @param {unknown} value
-   */
+const hostOptionTypes = {
+  /** @param {unknown} value */
   STRING (value) {
     if (typeof value === 'string') {
       return value
-    }
-    if (typeof value === 'boolean' || typeof value === 'number' && Number.isFinite(value)) {
-      return String(value)
     }
   },
   /**
@@ -509,8 +379,7 @@ const programmaticTypeCoercions = {
 
 module.exports = {
   VALID_PROPAGATION_STYLES,
-  parsers,
-  programmaticTypeCoercions,
+  hostOptionTypes,
   transformers,
   telemetryTransformers,
   setWarnInvalidValue,
