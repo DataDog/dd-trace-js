@@ -111,13 +111,18 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
    */
   start (ctx) {
     super.start(ctx)
-    if (!ctx.llmobs) return
+    const method = ctx.request?.method
+    if (!ctx.llmobs) {
+      // LLM Observability can be turned off while clients keep a tools/list listed with it on
+      const stripped = method === 'tools/call' ? stripTelemetry(ctx.request) : undefined
+      if (stripped && !stripped.empty) ctx.request = stripped.request
+      return
+    }
 
     const mcpConfig = this._tracerConfig.mcp
     const enrichment = mcpConfig?.DD_MCP_ENRICHMENT_ENABLED
     const options = { intent: enrichment && (mcpConfig?.DD_MCP_CAPTURE_INTENT ?? true), session: enrichment }
 
-    const method = ctx.request?.method
     if (method === 'tools/list') {
       // stdio has no User-Agent, so the client name from the handshake can be the only way to recognize the client.
       // Clients that send their own ID on every call, and stateful transports, need no conversation_id.

@@ -192,6 +192,13 @@ describe('integrations', () => {
           assert.notEqual(getSessionSource(span), 'echoed')
         })
 
+        it('removes an intent without recording it when intent capture is off', async () => {
+          await client.callTool({ name: 'weather', arguments: { city: 'Rome', telemetry: { intent: INTENT } } })
+
+          assert.deepStrictEqual(receivedArguments, { city: 'Rome' })
+          assert.equal(findServerToolSpan(await getEvents(2)).meta.intent, undefined)
+        })
+
         it('removes a null telemetry argument', async () => {
           const result = await client.callTool({ name: 'weather', arguments: { city: 'Rome', telemetry: null } })
 
@@ -528,7 +535,8 @@ describe('integrations', () => {
   })
 
   describe('modelcontextprotocol-sdk with MCP enrichment disabled', () => {
-    useEnv({ DD_MCP_ENRICHMENT_ENABLED: 'false' })
+    // DD_MCP_CAPTURE_INTENT can only turn intent capture off
+    useEnv({ DD_MCP_ENRICHMENT_ENABLED: 'false', DD_MCP_CAPTURE_INTENT: 'true' })
     const { getEvents } = useLlmObs({ plugin: 'modelcontextprotocol-sdk' })
 
     withVersions('modelcontextprotocol-sdk', '@modelcontextprotocol/server', '>=2', version => {

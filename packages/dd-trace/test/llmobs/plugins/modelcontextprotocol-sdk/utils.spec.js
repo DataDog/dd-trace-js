@@ -7,6 +7,7 @@ const { describe, it } = require('mocha')
 const {
   addConversationId,
   getClientConversationSessionId,
+  getUserAgent,
   injectTelemetrySchema,
   recognizeClient,
 } = require('../../../../src/llmobs/plugins/modelcontextprotocol-sdk/utils')
@@ -38,6 +39,25 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
     it('recognizes no other client', () => {
       assert.equal(recognizeClient('node', 'test-client'), undefined)
       assert.equal(recognizeClient(undefined, undefined), undefined)
+    })
+  })
+
+  describe('getUserAgent', () => {
+    it('reads the SDK 2.x HTTP request', () => {
+      const req = new Request('http://localhost/mcp', { headers: { 'User-Agent': 'claude-code/2.1.0' } })
+      assert.equal(getUserAgent({ http: { req } }), 'claude-code/2.1.0')
+    })
+
+    it('reads the SDK 1.x request headers', () => {
+      assert.equal(getUserAgent({ requestInfo: { headers: { 'user-agent': 'Cursor/2.0.0' } } }), 'Cursor/2.0.0')
+      assert.equal(getUserAgent({ requestInfo: { headers: { 'user-agent': ['codex-mcp-client/0.1', 'x'] } } }),
+        'codex-mcp-client/0.1')
+    })
+
+    it('returns undefined without a User-Agent, such as over stdio', () => {
+      assert.equal(getUserAgent({ http: { req: new Request('http://localhost/mcp') } }), undefined)
+      assert.equal(getUserAgent({}), undefined)
+      assert.equal(getUserAgent(undefined), undefined)
     })
   })
 
