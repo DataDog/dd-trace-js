@@ -308,7 +308,7 @@ function getFunctionArguments (fn, args = []) {
  */
 function agentNameWireSafe (name) {
   // Conservative slice of the 512B shared tagset budget, mirroring dd-trace-py.
-  if (Buffer.byteLength(name, 'utf8') > 256) return false
+  if (name.length > 256) return false
   for (let index = 0; index < name.length; index++) {
     const code = name.charCodeAt(index)
     if (code < 0x20 || code > 0x7E || code === 0x2C /* comma */) return false

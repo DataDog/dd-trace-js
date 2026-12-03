@@ -1,4 +1,5 @@
 'use strict'
+const { exceedsUtf8ByteLimit } = require('../../../datadog-core/src/utf8')
 const { DsmPathwayCodec, getSizeOrZero, PATHWAY_FIELD_BYTES } = require('../../../dd-trace/src/datastreams')
 const log = require('../../../dd-trace/src/log')
 const BaseAwsSdkPlugin = require('../base')
@@ -300,10 +301,8 @@ class Kinesis extends BaseAwsSdkPlugin {
     let serialized = JSON.stringify(parsedData)
     const reservedBytes = dsmEnabled ? PATHWAY_FIELD_BYTES : 0
     const partitionKeyBytes = Buffer.byteLength(params.PartitionKey ?? '', 'utf8')
-    if (
-      Buffer.byteLength(serialized, 'utf8') + partitionKeyBytes + reservedBytes >
-      KINESIS_DEFAULT_MAX_RECORD_BYTES
-    ) {
+    const maxDataBytes = KINESIS_DEFAULT_MAX_RECORD_BYTES - partitionKeyBytes - reservedBytes
+    if (exceedsUtf8ByteLimit(serialized, maxDataBytes)) {
       log.info('Payload size too large to pass context')
       return
     }
