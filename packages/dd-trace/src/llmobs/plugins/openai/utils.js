@@ -246,6 +246,27 @@ const WEB_SEARCH_ACTION_KEYS = ['type', 'query', 'queries', 'url', 'pattern']
 const HOSTED_TOOL_LOGS_MAX_CHARS = 4096
 
 /**
+ * Copy the listed keys whose value passes `keep`, so empty or missing fields stay off the span (dd-trace-py parity).
+ *
+ * @param {Record<string, unknown> | undefined} object
+ * @param {string[]} keys
+ * @param {(value: unknown) => boolean} keep
+ * @returns {Record<string, unknown>}
+ */
+function pickKeys (object, keys, keep) {
+  /** @type {Record<string, unknown>} */
+  const picked = {}
+  for (const key of keys) {
+    const value = object?.[key]
+    if (keep(value)) picked[key] = value
+  }
+  return picked
+}
+
+/** @param {unknown} value */
+const isPresent = value => value !== undefined && value !== null
+
+/**
  * Convert an OpenAI Responses item for a provider-hosted tool (web search, file search, code interpreter)
  * into one message carrying both the tool call and its result, since the provider runs the tool inside
  * the model call and no client-side tool span will ever exist for it.
@@ -259,24 +280,24 @@ function getHostedToolMessage (item) {
   let args
   const result = { status: item.status }
   if (name === 'web_search') {
-    const action = item.action ?? {}
-    args = {}
-    for (const key of WEB_SEARCH_ACTION_KEYS) {
-      if (action[key] !== undefined) args[key] = action[key]
+    const action = /** @type {{ sources?: Array<Record<string, unknown>> } & Record<string, unknown>} */ (
+      item.action ?? {}
+    )
+    args = pickKeys(action, WEB_SEARCH_ACTION_KEYS, isPresent)
+    if (Array.isArray(action.sources) && action.sources.length > 0) {
+      result.sources = action.sources.map(source => pickKeys(source, ['url', 'title'], Boolean))
     }
-    const sources = action.sources
-    if (Array.isArray(sources)) result.sources = sources.map(source => ({ url: source.url, title: source.title }))
   } else if (name === 'file_search') {
-    args = { queries: item.queries }
+    args = { queries: item.queries ?? [] }
     // File contents (`text`) are left out; ids, names and scores identify what was retrieved.
-    if (Array.isArray(item.results)) {
-      result.results = item.results.map(r => ({ file_id: r.file_id, filename: r.filename, score: r.score }))
+    if (Array.isArray(item.results) && item.results.length > 0) {
+      result.results = item.results.map(r => pickKeys(r, ['file_id', 'filename', 'score'], isPresent))
     }
   } else {
-    args = { code: item.code, container_id: item.container_id }
-    if (Array.isArray(item.outputs)) {
+    args = pickKeys(item, ['code', 'container_id'], Boolean)
+    if (Array.isArray(item.outputs) && item.outputs.length > 0) {
       result.outputs = item.outputs.map(output => (
-        output.type === 'logs' ? String(output.logs ?? '').slice(0, HOSTED_TOOL_LOGS_MAX_CHARS) : IMAGE_FALLBACK
+        output?.type === 'logs' ? String(output.logs ?? '').slice(0, HOSTED_TOOL_LOGS_MAX_CHARS) : IMAGE_FALLBACK
       ))
     }
   }

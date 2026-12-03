@@ -252,4 +252,51 @@ describe('getHostedToolMessage', () => {
       outputs: ['a'.repeat(4096), 'b'.repeat(4096)],
     })
   })
+
+  it('leaves out empty lists and missing or null fields', () => {
+    assertToolMessage({
+      id: 'ws_4',
+      type: 'web_search_call',
+      status: 'completed',
+      action: { type: 'open_page', url: null, sources: [] },
+    }, 'web_search', { type: 'open_page' }, { status: 'completed' })
+    assertToolMessage({
+      id: 'ws_5',
+      type: 'web_search_call',
+      status: 'completed',
+      action: { type: 'search', query: 'q', sources: [{ type: 'url', url: 'https://a.test', title: null }] },
+    }, 'web_search', { type: 'search', query: 'q' }, { status: 'completed', sources: [{ url: 'https://a.test' }] })
+    assertToolMessage({ id: 'fs_2', type: 'file_search_call', status: 'completed', results: [] },
+      'file_search', { queries: [] }, { status: 'completed' })
+    assertToolMessage({
+      id: 'fs_3',
+      type: 'file_search_call',
+      status: 'completed',
+      queries: ['q'],
+      results: [{ file_id: 'file_1', filename: null, score: 0 }],
+    }, 'file_search', { queries: ['q'] }, { status: 'completed', results: [{ file_id: 'file_1', score: 0 }] })
+    assertToolMessage({
+      id: 'ci_3',
+      type: 'code_interpreter_call',
+      status: 'failed',
+      code: null,
+      container_id: 'cntr_1',
+      outputs: null,
+    }, 'code_interpreter', { container_id: 'cntr_1' }, { status: 'failed' })
+  })
+
+  it('does not throw on a null code interpreter output', () => {
+    assertToolMessage({
+      id: 'ci_4',
+      type: 'code_interpreter_call',
+      status: 'completed',
+      code: 'print(1)',
+      container_id: 'cntr_1',
+      outputs: [null, { type: 'logs', logs: '1' }],
+    }, 'code_interpreter', { code: 'print(1)', container_id: 'cntr_1' }, {
+      status: 'completed',
+      // A null entry gets the non-logs marker, as dd-trace-py records it.
+      outputs: ['[image]', '1'],
+    })
+  })
 })
