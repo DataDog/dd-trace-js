@@ -101,20 +101,20 @@ function expandPattern (pattern) {
  */
 function findWorkerLogFiles (patterns) {
   const seen = new Set()
+  /** @type {Array<{ name: string, filePath: string }>} */
+  const candidates = []
 
   for (const pattern of patterns) {
     for (const dir of expandPattern(pattern)) {
-      if (seen.has(dir)) continue
-      seen.add(dir)
+      const resolvedDir = path.resolve(dir)
+      if (seen.has(resolvedDir)) continue
+      seen.add(resolvedDir)
 
       try {
-        const files = readdirSync(dir, { withFileTypes: true })
-          .filter(entry => entry.isFile() && entry.name.startsWith('Worker_') && entry.name.endsWith('.log'))
-          .map(entry => entry.name)
-          .sort((a, b) => b.localeCompare(a))
-
-        if (files.length > 0) {
-          return files.map(name => path.join(dir, name))
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (entry.isFile() && entry.name.startsWith('Worker_') && entry.name.endsWith('.log')) {
+            candidates.push({ name: entry.name, filePath: path.join(dir, entry.name) })
+          }
         }
       } catch {
         // Directory does not exist or is unreadable; continue to the next candidate.
@@ -122,7 +122,20 @@ function findWorkerLogFiles (patterns) {
     }
   }
 
-  return []
+  candidates.sort((a, b) => b.name.localeCompare(a.name))
+  return candidates.map(candidate => candidate.filePath)
+}
+
+/**
+ * @param {string} content
+ * @returns {{ jobId: string | undefined, jobDisplayName: string | undefined }}
+ */
+function parseMetadataFromLog (content) {
+  const rawDisplayName = JOB_DISPLAY_NAME_REGEX.exec(content)?.[1]
+  return {
+    jobId: JOB_ID_REGEX.exec(content)?.[1],
+    jobDisplayName: rawDisplayName ? parseJsonString(rawDisplayName) : undefined,
+  }
 }
 
 /**
@@ -131,8 +144,10 @@ function findWorkerLogFiles (patterns) {
  * @returns {{ jobId: string | undefined, jobDisplayName: string | undefined }}
  */
 function readMetadataFromWorkerLogs (logFiles, orchestrationId) {
-  /** @type {string[]} */
-  const contents = []
+  /** @type {{ jobId: string | undefined, jobDisplayName: string | undefined } | undefined} */
+  let fallbackWithJobId
+  /** @type {{ jobId: string | undefined, jobDisplayName: string | undefined } | undefined} */
+  let fallbackDisplayOnly
   const orchestrationNeedle = orchestrationId ? JSON.stringify(orchestrationId) : undefined
 
   for (const filePath of logFiles) {
@@ -144,28 +159,21 @@ function readMetadataFromWorkerLogs (logFiles, orchestrationId) {
     }
 
     if (orchestrationNeedle && content.includes('"system.orchestrationId"') && content.includes(orchestrationNeedle)) {
-      const rawDisplayName = content.match(JOB_DISPLAY_NAME_REGEX)?.[1]
-      return {
-        jobId: content.match(JOB_ID_REGEX)?.[1],
-        jobDisplayName: rawDisplayName ? parseJsonString(rawDisplayName) : undefined,
+      return parseMetadataFromLog(content)
+    }
+
+    if (!fallbackWithJobId) {
+      const parsed = parseMetadataFromLog(content)
+      if (parsed.jobId) {
+        fallbackWithJobId = parsed
+        if (!orchestrationNeedle) break
+      } else if (parsed.jobDisplayName && !fallbackDisplayOnly) {
+        fallbackDisplayOnly = parsed
       }
     }
-
-    contents.push(content)
   }
 
-  let jobId
-  let jobDisplayName
-  for (const content of contents) {
-    jobId ??= content.match(JOB_ID_REGEX)?.[1]
-    if (!jobDisplayName) {
-      const rawDisplayName = content.match(JOB_DISPLAY_NAME_REGEX)?.[1]
-      if (rawDisplayName) jobDisplayName = parseJsonString(rawDisplayName)
-    }
-    if (jobId && jobDisplayName) break
-  }
-
-  return { jobId, jobDisplayName }
+  return fallbackWithJobId ?? fallbackDisplayOnly ?? { jobId: undefined, jobDisplayName: undefined }
 }
 
 /**

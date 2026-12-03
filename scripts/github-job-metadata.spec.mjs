@@ -138,6 +138,71 @@ describe('github-job-metadata', () => {
     })
   })
 
+  it('searches across sibling cached _diag directories when matching ACTIONS_ORCHESTRATION_ID', () => {
+    const runnerTemp = join(root, '_work', '_temp')
+    mkdirSync(runnerTemp, { recursive: true })
+    writeFile('actions-runner/cached/2.333.0/_diag/Worker_20261203-100000-utc.log', workerLog({
+      jobId: '111',
+      displayName: 'stale-job',
+      orchestrationId: 'plan-1.stale.__default',
+    }))
+    writeFile('actions-runner/cached/2.334.0/_diag/Worker_20261203-090000-utc.log', workerLog({
+      jobId: '222',
+      displayName: 'current-job',
+      orchestrationId: 'plan-1.current.__default',
+    }))
+
+    assert.deepEqual(getGithubJobMetadata({
+      GITHUB_ACTIONS: 'true',
+      RUNNER_TEMP: runnerTemp,
+      ACTIONS_ORCHESTRATION_ID: 'plan-1.current.__default',
+    }, { fallbackDiagDirs: [] }), {
+      jobId: '222',
+      jobDisplayName: 'current-job',
+    })
+  })
+
+  it('selects the newest worker log across multiple _diag directories when ACTIONS_ORCHESTRATION_ID is absent', () => {
+    const runnerTemp = join(root, '_work', '_temp')
+    mkdirSync(runnerTemp, { recursive: true })
+    writeFile('actions-runner/_diag/Worker_20261201-090000-utc.log', workerLog({
+      jobId: '111',
+      displayName: 'stale-job',
+    }))
+    writeFile('actions-runner/cached/2.334.0/_diag/Worker_20261203-100000-utc.log', workerLog({
+      jobId: '222',
+      displayName: 'newest-job',
+    }))
+
+    assert.deepEqual(getGithubJobMetadata({
+      GITHUB_ACTIONS: 'true',
+      RUNNER_TEMP: runnerTemp,
+    }, { fallbackDiagDirs: [] }), {
+      jobId: '222',
+      jobDisplayName: 'newest-job',
+    })
+  })
+
+  it('does not mix job id and display name from different worker logs', () => {
+    const runnerTemp = join(root, '_work', '_temp')
+    mkdirSync(runnerTemp, { recursive: true })
+    writeFile('_diag/Worker_20261203-090000-utc.log', workerLog({
+      jobId: '111',
+      displayName: 'older-job',
+    }))
+    writeFile('_diag/Worker_20261203-100000-utc.log', workerLog({
+      jobId: '222',
+    }))
+
+    assert.deepEqual(getGithubJobMetadata({
+      GITHUB_ACTIONS: 'true',
+      RUNNER_TEMP: runnerTemp,
+    }, { fallbackDiagDirs: [] }), {
+      jobId: '222',
+      jobDisplayName: undefined,
+    })
+  })
+
   it('fills only the missing field from worker logs when one env var is already set', () => {
     const runnerTemp = join(root, '_work', '_temp')
     mkdirSync(runnerTemp, { recursive: true })
