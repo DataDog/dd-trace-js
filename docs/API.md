@@ -445,9 +445,8 @@ Playback with missing per-response start events remains a live validation gap.
 <h5 id="ws"></h5>
 <h3 id="integrations-list">Available Plugins</h3>
 
-URL and Redis command filters accept regular expressions without the global (`g`) or sticky (`y`) flag.
-This applies to `allowlist`, `blocklist`, and HTTP `propagationBlocklist`. If a configured filter contains either
-flag, the tracer logs a configuration error. The affected filter rejects all inputs for tracing or header injection.
+The tracer ignores the global (`g`) and sticky (`y`) flags in URL and Redis command filters.
+This applies to `allowlist`, `blocklist`, and HTTP `propagationBlocklist`.
 Use `^` to match from the start of a URL or command.
 Redis command strings are case-insensitive. Regular expressions and functions match uppercase command names.
 

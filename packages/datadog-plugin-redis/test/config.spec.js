@@ -9,11 +9,14 @@ const Config = require('../../dd-trace/src/config')
 const RedisPlugin = require('../src')
 
 describe('Redis command filters', () => {
-  it('should reject a global regex before normalizing a blocklist array', () => {
+  it('should block only commands that match a string or sticky regex in a blocklist array', () => {
     const plugin = new RedisPlugin(tracer, new Config())
-    plugin.configure({ blocklist: ['get', /SET/g] })
+    plugin.configure({ blocklist: ['get', /set/iy] })
 
-    assert.strictEqual(plugin.config.filter('PING'), false)
+    assert.strictEqual(plugin.config.filter('GET'), false)
+    assert.strictEqual(plugin.config.filter('SET'), false)
+    assert.strictEqual(plugin.config.filter('SET'), false)
+    assert.strictEqual(plugin.config.filter('PING'), true)
   })
 
   it('should match command strings, stateless regexes, and functions in the same blocklist', () => {

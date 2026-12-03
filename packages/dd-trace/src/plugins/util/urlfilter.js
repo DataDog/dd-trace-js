@@ -17,12 +17,25 @@ function applyFilter (filter, uri) {
 /**
  * @param {unknown} filter
  */
-function hasStatefulRegExp (filter) {
-  if (filter instanceof RegExp) {
-    return filter.global || filter.sticky
+function normalizeRegExpFilter (filter) {
+  if (filter instanceof RegExp && (filter.global || filter.sticky)) {
+    return new RegExp(filter.source, filter.flags.replaceAll(/[gy]/g, ''))
   }
 
-  return Array.isArray(filter) && filter.some(hasStatefulRegExp)
+  if (Array.isArray(filter)) {
+    let normalized
+    for (let index = 0; index < filter.length; index++) {
+      const entry = filter[index]
+      const normalizedEntry = normalizeRegExpFilter(entry)
+      if (!Object.is(normalizedEntry, entry)) {
+        normalized ??= Array.prototype.slice.call(filter)
+        normalized[index] = normalizedEntry
+      }
+    }
+    return normalized ?? filter
+  }
+
+  return filter
 }
 
 const urlFilter = {
@@ -33,13 +46,8 @@ const urlFilter = {
       log.error('Expected `filter` to be a function. Overriding filter property to default.')
     }
 
-    let allowlist = config.allowlist || config.whitelist || /.*/
-    let blocklist = config.blocklist || config.blacklist || []
-
-    if (hasStatefulRegExp(allowlist) || hasStatefulRegExp(blocklist)) {
-      log.error('Filter regular expressions cannot use the g or y flag. This filter will reject all inputs.')
-      return () => false
-    }
+    let allowlist = normalizeRegExpFilter(config.allowlist || config.whitelist || /.*/)
+    let blocklist = normalizeRegExpFilter(config.blocklist || config.blacklist || [])
 
     if (normalizeList) {
       allowlist = normalizeList(allowlist)

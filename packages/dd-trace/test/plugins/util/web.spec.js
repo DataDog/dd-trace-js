@@ -58,21 +58,36 @@ describe('plugins/util/web', () => {
   })
 
   describe('normalizeConfig', () => {
-    for (const [name, value] of [
-      ['allowlist', /health/g],
-      ['blocklist', ['/private', /health/y]],
-      ['whitelist', /health/y],
-      ['blacklist', [/health/gy]],
+    for (const [name, value, allowsMatch] of [
+      ['allowlist', /health/g, true],
+      ['blocklist', [/health/y], false],
+      ['whitelist', /health/y, true],
+      ['blacklist', [[/health/gy]], false],
     ]) {
-      it(`should reject all paths when ${name} contains a regex with the g or y flag`, () => {
+      it(`should match paths consistently when ${name} contains a regex with the g or y flag`, () => {
         const { filter } = web.normalizeConfig({ [name]: value })
 
-        assert.strictEqual(filter('/health'), false)
-        assert.strictEqual(filter('/public'), false)
+        assert.strictEqual(filter('/health'), allowsMatch)
+        assert.strictEqual(filter('/health'), allowsMatch)
+        assert.strictEqual(filter('/public'), !allowsMatch)
       })
     }
 
-    it('should use a custom filter in preference to an invalid list', () => {
+    it('should preserve other flags and leave the original regex and list intact', () => {
+      const regex = /HEALTH/iy
+      regex.lastIndex = 1
+      const blocklist = ['/private', regex, /status/y]
+      const { filter } = web.normalizeConfig({ blocklist })
+
+      assert.strictEqual(filter('/health'), false)
+      assert.strictEqual(filter('/private'), false)
+      assert.strictEqual(filter('/status'), false)
+      assert.strictEqual(filter('/public'), true)
+      assert.strictEqual(blocklist[1], regex)
+      assert.strictEqual(regex.lastIndex, 1)
+    })
+
+    it('should use a custom filter in preference to the lists', () => {
       const { filter } = web.normalizeConfig({
         filter: path => path === '/public',
         blocklist: /./g,

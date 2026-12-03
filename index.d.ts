@@ -2241,7 +2241,7 @@ declare namespace tracer {
        * outbound URL (`https://example.org/api/foo`) but when used as a
        * server the entry represents an inbound path (`/api/foo`).
        *
-       * Regular expressions must omit the `g` and `y` flags.
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default /^.*$/
        */
@@ -2255,7 +2255,7 @@ declare namespace tracer {
        * outbound URL (`https://example.org/api/foo`) but when used as a
        * server the entry represents an inbound path (`/api/foo`).
        *
-       * Regular expressions must omit the `g` and `y` flags.
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default []
        */
@@ -2370,7 +2370,7 @@ declare namespace tracer {
 
       /**
        * List of URLs to which propagation headers should not be injected.
-       * Regular expressions must omit the `g` and `y` flags.
+       * The tracer ignores the `g` and `y` flags.
        */
       propagationBlocklist?: string | RegExp | ((url: string) => boolean) | (string | RegExp | ((url: string) => boolean))[];
     }
@@ -3051,7 +3051,7 @@ declare namespace tracer {
       /**
        * List of commands that should be instrumented. Strings are case-insensitive.
        * Regular expressions and functions match uppercase command names.
-       * Regular expressions must omit the `g` and `y` flags.
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default /^.*$/
        */
@@ -3061,7 +3061,7 @@ declare namespace tracer {
        * List of commands that should not be instrumented. Takes precedence over
        * allowlist if a command matches an entry in both. Strings are case-insensitive.
        * Regular expressions and functions match uppercase command names.
-       * Regular expressions must omit the `g` and `y` flags.
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default []
        */
@@ -3094,7 +3094,7 @@ declare namespace tracer {
       /**
        * List of commands that should be instrumented. Strings are case-insensitive.
        * Regular expressions and functions match uppercase command names.
-       * Regular expressions must omit the `g` and `y` flags.
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default /^.*$/
        */
@@ -3104,7 +3104,7 @@ declare namespace tracer {
        * List of commands that should not be instrumented. Takes precedence over
        * allowlist if a command matches an entry in both. Strings are case-insensitive.
        * Regular expressions and functions match uppercase command names.
-       * Regular expressions must omit the `g` and `y` flags.
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default []
        */
@@ -3435,7 +3435,7 @@ declare namespace tracer {
       /**
        * List of commands that should be instrumented. Strings are case-insensitive.
        * Regular expressions and functions match uppercase command names.
-       * Regular expressions must omit the `g` and `y` flags.
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default /^.*$/
        */
@@ -3445,7 +3445,7 @@ declare namespace tracer {
        * List of commands that should not be instrumented. Takes precedence over
        * allowlist if a command matches an entry in both. Strings are case-insensitive.
        * Regular expressions and functions match uppercase command names.
-       * Regular expressions must omit the `g` and `y` flags.
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default []
        */
