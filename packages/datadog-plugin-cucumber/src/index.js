@@ -61,6 +61,10 @@ class CucumberPlugin extends CiPlugin {
 
     this.sourceRoot = process.cwd()
 
+    this.addSub('ci:cucumber:worker:configuration', ({ repositoryRoot, codeOwnersEntries }) => {
+      this._setRepositoryRoot(repositoryRoot, codeOwnersEntries)
+    })
+
     this.addSub('ci:cucumber:session:finish', ({
       status,
       isSuitesSkipped,
