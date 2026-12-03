@@ -26,13 +26,13 @@
 
 const {
   decodeValue,
-  getCoreArtifacts,
+  getCatalog,
   projectEnvironment,
   readStableConfig,
   resolveInitialConfig,
   resolveRawEnvironment,
 } = require('./startup')
-const catalog = getCoreArtifacts().config?.catalog
+const catalog = getCatalog()
 const settings = catalog?.settings ?? {}
 const aliasToCanonical = catalog?.env_aliases ?? {}
 
@@ -168,11 +168,10 @@ function lookupConfiguration (name, reportInvalid) {
  */
 function getRegisteredDefault (name) {
   const canonical = aliasToCanonical[name] ?? name
-  const encoded = getCoreArtifacts().config?.defaults?.[canonical]
-  if (encoded !== undefined) {
-    return decodeValue(encoded)
-  }
-  return require('./defaults').defaults[settings[canonical]?.property ?? canonical]
+  const setting = settings[canonical]
+  return setting?.default === undefined
+    ? require('./defaults').defaults[setting?.property ?? canonical]
+    : decodeValue(setting.default)
 }
 
 /** @typedef {import('./generated-config-types').GeneratedEnvVarConfig} GeneratedEnvVarConfig */
@@ -242,6 +241,7 @@ function getOtelLogLevelFromProcessEnv () {
 }
 
 module.exports = {
+  catalog,
   getOtelLogLevelFromProcessEnv,
   getStableConfig,
   getStartupEnvironment,

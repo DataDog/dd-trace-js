@@ -1,7 +1,6 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { readFileSync } = require('node:fs')
 const { resolve } = require('node:path')
 
 const proxyquire = require('proxyquire').noCallThru().noPreserveCache()
@@ -9,17 +8,15 @@ const sinon = require('sinon')
 
 const { loadAsBundled } = require('../helpers/load-as-bundled')
 
-const artifact = JSON.stringify({ bindings: [], catalog: {} })
+const schema = Buffer.from(JSON.stringify({ status: 'schema', catalog: {} }))
 const layers = [{ origin: 'env_var', entries: [{ name: 'DD_ENV', value: 'production' }] }]
 
 /**
- * @param {typeof readFileSync | (() => string)} readFileSync
  * @param {() => object} [loadBinding]
  * @param {boolean} [isServerless]
  */
-function startup (readFileSync, loadBinding, isServerless = false) {
+function startup (loadBinding, isServerless = false) {
   return proxyquire('../../src/config/startup', {
-    'node:fs': { readFileSync },
     '../serverless': { IS_SERVERLESS: isServerless },
     './config-core.node': loadBinding
       ? { get JsConfigResolver () { return loadBinding().JsConfigResolver } }
@@ -61,8 +58,19 @@ describe('resolve startup configuration', () => {
   }
 
   it('resolves explicit logger bootstrap values in read order', () => {
+    const compiled = Buffer.from(JSON.stringify({
+      status: 'schema',
+      catalog: {
+        settings: {
+          DD_TRACE_LOG_LEVEL: { kind: 'string', aliases: ['OTEL_LOG_LEVEL'] },
+          DD_TRACE_DEBUG: { kind: 'boolean' },
+        },
+        env_aliases: { OTEL_LOG_LEVEL: 'DD_TRACE_LOG_LEVEL' },
+      },
+    }))
     const request = sinon.spy(/** @param {Buffer} input */ input => {
-      const { lookup: name, environment } = JSON.parse(input.toString())
+      const { operation, lookup: name, environment } = JSON.parse(input.toString())
+      if (operation === 'load_tracer_manifest') return compiled
       const value = environment[name]
       const encoded = name === 'DD_TRACE_DEBUG'
         ? { kind: 'boolean', value: value === 'true' }
@@ -71,17 +79,7 @@ describe('resolve startup configuration', () => {
         status: 'complete', settings: [{ name, resolved: { value: encoded } }], diagnostics: [], sources: [],
       }))
     })
-    const prepared = JSON.stringify({
-      bindings: [],
-      catalog: {
-        settings: {
-          DD_TRACE_LOG_LEVEL: { kind: 'string', aliases: ['OTEL_LOG_LEVEL'] },
-          DD_TRACE_DEBUG: { kind: 'boolean' },
-        },
-        env_aliases: { OTEL_LOG_LEVEL: 'DD_TRACE_LOG_LEVEL' },
-      },
-    })
-    const resolver = startup(() => prepared, () => ({
+    const resolver = startup(() => ({
       JsConfigResolver: class {
         request = request
       },
@@ -101,7 +99,7 @@ describe('resolve startup configuration', () => {
         './writer': { configure },
       })
 
-      sinon.assert.calledTwice(request)
+      sinon.assert.callCount(request, 3)
       assert.strictEqual(log.configure({}), true)
       env.DD_TRACE_DEBUG = 'false'
       assert.strictEqual(log.configure({ logLevel: 'warn' }), false)
@@ -113,10 +111,11 @@ describe('resolve startup configuration', () => {
       sinon.assert.calledWithExactly(configure.firstCall, true, 'info', undefined)
       sinon.assert.calledWithExactly(configure.secondCall, true, 'info', undefined)
       sinon.assert.calledWithExactly(configure.thirdCall, false, 'warn', undefined)
-      const calls = request.args.map(([input]) => JSON.parse(input.toString()))
+      const [load, ...calls] = request.args.map(([input]) => JSON.parse(input.toString()))
+      assert.strictEqual(load.operation, 'load_tracer_manifest')
+      assert.strictEqual(load.manifest.kind, 'path')
       assert.ok(calls.every(call => call.operation === 'resolve_startup'))
-      assert.strictEqual(calls[0].manifest.kind, 'path')
-      assert.ok(calls.slice(1).every(call => call.manifest === undefined))
+      assert.ok(calls.every(call => call.manifest === undefined))
       assert.deepStrictEqual(calls.map(call => ({ name: call.lookup, value: call.environment[call.lookup] })), [
         { name: 'DD_TRACE_LOG_LEVEL', value: 'info' },
         { name: 'DD_TRACE_DEBUG', value: 'true' },
@@ -130,42 +129,32 @@ describe('resolve startup configuration', () => {
     }
   })
 
-  it('decodes prepared map defaults with ordinary JavaScript keys', () => {
-    const prepared = JSON.stringify({
-      bindings: [],
-      defaults: {
-        OTEL_EXPORTER_OTLP_HEADERS: {
-          kind: 'map',
-          value: { ['__proto__']: 'excluded', 'x-tenant': 'example' },
-        },
-      },
+  it('decodes map defaults with ordinary JavaScript keys', () => {
+    const compiled = Buffer.from(JSON.stringify({
+      status: 'schema',
       catalog: {
         settings: {
           OTEL_EXPORTER_OTLP_HEADERS: { property: 'OTEL_EXPORTER_OTLP_HEADERS', kind: 'map', sensitive: true },
         },
         properties: {},
       },
-    })
-    const resolver = startup(() => prepared)
-    const { defaults } = proxyquire('../../src/config/defaults', { './startup': resolver })
+    }))
+    const resolved = { value: { kind: 'map', value: { ['__proto__']: 'excluded', 'x-tenant': 'example' } } }
+    const request = sinon.stub().returns(Buffer.from(JSON.stringify({
+      status: 'complete', settings: [{ property: 'OTEL_EXPORTER_OTLP_HEADERS', resolved }],
+    })))
+    request.onFirstCall().returns(compiled)
+    const resolver = startup(() => ({ JsConfigResolver: class { request = request } }))
+    const helper = proxyquire('../../src/config/helper', { './startup': resolver })
+    const { defaults } = proxyquire('../../src/config/defaults', { './helper': helper, './startup': resolver })
     const headers = defaults.OTEL_EXPORTER_OTLP_HEADERS
 
     assert.strictEqual(Object.hasOwn(headers, '__proto__'), false)
     assert.deepStrictEqual(headers, { 'x-tenant': 'example' })
-    assert.notStrictEqual(headers, resolver.getCoreArtifacts().config.defaults.OTEL_EXPORTER_OTLP_HEADERS.value)
-  })
-
-  it('reports an unreadable prepared asset', () => {
-    const { resolveStartup } = startup(() => '{')
-    const debug = sinon.spy()
-    assert.strictEqual(resolveStartup(layers, undefined, { debug }), undefined)
-    sinon.assert.calledOnceWithMatch(debug, 'Cannot load the prepared configuration manifest: %s')
   })
 
   it('rejects a native binding without a resolver factory', () => {
-    const manifest = JSON.stringify({ version: '2', supportedConfigurations: { DD_ENV: [{ type: 'string' }] } })
-    const prepared = JSON.stringify({ ...JSON.parse(artifact), manifest })
-    const { resolveStartup } = startup(() => prepared, () => ({}))
+    const { resolveStartup } = startup(() => ({}))
     const debug = sinon.spy()
     const snapshot = resolveStartup(layers, undefined, { debug })
     assert.deepStrictEqual(snapshot.settings[0].resolved.value, { kind: 'string', value: 'production' })
@@ -174,11 +163,11 @@ describe('resolve startup configuration', () => {
   })
 
   it('keeps a diagnostic when the resolver returns the wrong reply to a Stable Config request', () => {
-    const { readStableConfig } = startup(() => artifact, () => ({
+    const request = sinon.stub().returns(Buffer.from(JSON.stringify({ status: 'complete' })))
+    request.onFirstCall().returns(schema)
+    const { readStableConfig } = startup(() => ({
       JsConfigResolver: class {
-        request () {
-          return Buffer.from(JSON.stringify({ status: 'complete' }))
-        }
+        request = request
       },
     }))
     assert.deepStrictEqual(readStableConfig(() => ({})), {
@@ -191,7 +180,8 @@ describe('resolve startup configuration', () => {
     const request = sinon.stub().returns(Buffer.from(JSON.stringify({
       status: 'complete', settings: [], sources: [], diagnostics: [],
     })))
-    const { resolveStartup } = startup(() => artifact, () => ({
+    request.onFirstCall().returns(schema)
+    const { resolveStartup } = startup(() => ({
       JsConfigResolver: class {
         request = request
       },
@@ -201,10 +191,11 @@ describe('resolve startup configuration', () => {
     resolveStartup(layers, undefined, log)
     resolveStartup(fleet, undefined, log)
 
-    const [initialize, resolve] = request.args.map(([input]) => JSON.parse(input))
-    assert.strictEqual(initialize.operation, 'initialize')
-    assert.deepStrictEqual(initialize.inputs, { layers, skip_defaults: true, report_sources: true })
-    assert.strictEqual(initialize.manifest.kind, 'path')
+    const [load, first, resolve] = request.args.map(([input]) => JSON.parse(input))
+    assert.strictEqual(load.operation, 'load_tracer_manifest')
+    assert.strictEqual(load.manifest.kind, 'path')
+    assert.strictEqual(first.operation, 'resolve')
+    assert.deepStrictEqual(first.inputs, { layers, skip_defaults: true, report_sources: true })
     assert.deepStrictEqual(resolve, {
       version: 1,
       operation: 'resolve',
@@ -216,7 +207,7 @@ describe('resolve startup configuration', () => {
   })
 
   it('reports a manifest error', () => {
-    const { resolveStartup } = startup(() => artifact, () => ({
+    const { resolveStartup } = startup(() => ({
       JsConfigResolver: class {
         request () {
           return Buffer.from(JSON.stringify({ status: 'error', message: 'manifest unavailable' }))
@@ -227,7 +218,7 @@ describe('resolve startup configuration', () => {
     assert.strictEqual(resolveStartup(layers, undefined, { debug }), undefined)
     sinon.assert.calledOnceWithExactly(
       debug,
-      'Cannot use the configuration resolver: %s',
+      'Cannot initialize the configuration resolver: %s',
       'manifest unavailable',
     )
   })
@@ -244,7 +235,7 @@ describe('resolve startup configuration', () => {
   })
 
   it('reports an addon load error and resolves with WebAssembly', () => {
-    const { resolveStartup } = startup(readFileSync, () => {
+    const { resolveStartup } = startup(() => {
       throw new Error('cannot load addon')
     })
     const debug = sinon.spy()
@@ -266,25 +257,27 @@ describe('resolve startup configuration', () => {
         construct()
       }
     }
-    const { resolveStartup } = startup(() => artifact, () => ({ JsConfigResolver }))
+    request.onFirstCall().returns(schema)
+    const { resolveStartup } = startup(() => ({ JsConfigResolver }))
     const debug = sinon.spy()
     assert.strictEqual(resolveStartup(layers, undefined, { debug }), undefined)
     assert.strictEqual(resolveStartup(layers, undefined, { debug }).status, 'complete')
     sinon.assert.calledOnceWithExactly(debug, 'Cannot initialize the configuration resolver: %s', 'constructor failed')
     sinon.assert.calledTwice(construct)
-    sinon.assert.calledOnce(request)
+    sinon.assert.calledTwice(request)
   })
 
   it('decodes a JSON transform input and reports a continuation error', () => {
     const transform = sinon.stub().returns({ parsed: true })
     const debug = sinon.spy()
-    const { resolveStartup } = startup(() => artifact, () => ({
+    const { resolveStartup } = startup(() => ({
       JsConfigResolver: class {
         /**
          * @param {Buffer} input
          */
         request (input) {
           const { operation } = JSON.parse(input.toString())
+          if (operation === 'load_tracer_manifest') return schema
           if (operation === 'resume') {
             return Buffer.from(JSON.stringify({ status: 'error', message: 'incompatible host transform result' }))
           }

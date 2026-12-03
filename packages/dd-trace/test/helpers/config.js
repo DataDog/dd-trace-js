@@ -14,7 +14,7 @@ function getConfigFresh (options, stubs = {}) {
   const loadHelper = proxyquire.noPreserveCache()
   const helper = loadHelper('../../src/config/helper.js', { './startup': startup })
   const loadDefaults = proxyquire.noPreserveCache()
-  const defaults = loadDefaults('../../src/config/defaults.js', { './startup': startup })
+  const defaults = loadDefaults('../../src/config/defaults.js', { './helper': helper, './startup': startup })
   const loadConfig = proxyquire.noPreserveCache()
   const createConfig = loadConfig('../../src/config', {
     './defaults': defaults,

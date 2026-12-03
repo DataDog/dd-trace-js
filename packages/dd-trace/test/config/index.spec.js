@@ -84,11 +84,17 @@ describe('Config', () => {
     if (ddMajor !== DD_MAJOR) {
       const source = structuredClone(require('../../src/config/supported-configurations.json'))
       applyConfigOverrides(source.supportedConfigurations, ddMajor)
-      stubs['./supported-configurations.json'] = source
-      stubs['node:fs'] = {
-        readFileSync () {
-          throw Object.assign(new Error('Use the release fixture manifest'), { code: 'ENOENT' })
-        },
+      const WasmConfigResolver = require('../../src/config/wasm-resolver')
+      stubs['./config-core.node'] = null
+      stubs['./wasm-resolver'] = class extends WasmConfigResolver {
+        request (bytes) {
+          const input = JSON.parse(bytes)
+          if (input.operation === 'load_tracer_manifest') {
+            input.manifest = { kind: 'json', value: JSON.stringify(source) }
+            bytes = Buffer.from(JSON.stringify(input))
+          }
+          return super.request(bytes)
+        }
       }
     }
     const loadStartup = proxyquire.noPreserveCache()
@@ -107,6 +113,7 @@ describe('Config', () => {
     const loadDefaults = proxyquire.noPreserveCache()
     const configDefaults = loadDefaults('../../src/config/defaults', {
       '../log': log,
+      './helper': configHelper,
       './parsers': parsers,
       './startup': startup,
     })

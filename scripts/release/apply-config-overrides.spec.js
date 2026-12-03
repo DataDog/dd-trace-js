@@ -55,7 +55,6 @@ function withFixture (major, test, hooks) {
       'index.d.ts',
       'index.d.v5.ts',
       'packages/dd-trace/src/config/config-core-wasm.json',
-      'packages/dd-trace/src/config/prepare-core-manifest.js',
       'packages/dd-trace/src/config/startup.js',
       'packages/dd-trace/src/config/wasm-resolver.js',
       'scripts/release/apply-config-overrides.js',

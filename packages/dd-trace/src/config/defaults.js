@@ -2,14 +2,13 @@
 
 const util = require('util')
 
+const { catalog } = require('./helper')
 const {
   transformers,
   telemetryTransformers,
   setWarnInvalidValue,
 } = require('./parsers')
-const { decodeValue, getCoreArtifacts, resolveStartup } = require('./startup')
-const core = getCoreArtifacts().config
-const catalog = core?.catalog
+const { decodeValue, resolveStartup } = require('./startup')
 
 /** @param {string} name */
 function getConfiguration (name) {
@@ -181,8 +180,7 @@ function reportConfiguration ({ warnings, telemetry }, logger, hostValues, origi
   }
 }
 
-const preparedDefaults = core?.defaults
-if (preparedDefaults === undefined) {
+if (catalog) {
   const snapshot = resolveStartup(undefined, (name, value, origin) => {
     const transform = getTransformer(name)
     return transform ? transform(value, name, origin) : value
@@ -192,19 +190,7 @@ if (preparedDefaults === undefined) {
       defaults[property] = decodeValue(resolved?.value, snapshot.hostValues)
     }
   }
-}
-
-if (catalog) {
-  for (const [name, { property, programmatic_only: programmaticOnly }] of Object.entries(catalog.settings)) {
-    if (preparedDefaults !== undefined) {
-      const hostDefault = core.hostDefaults?.[name]
-      if (hostDefault === undefined) {
-        defaults[property] = decodeValue(preparedDefaults[name])
-      } else {
-        const transform = getTransformer(name)
-        defaults[property] = transform(decodeValue(hostDefault), property, 'default')
-      }
-    }
+  for (const { property, programmatic_only: programmaticOnly } of Object.values(catalog.settings)) {
     if (!programmaticOnly || Object.hasOwn(defaults, property)) {
       generateTelemetry(defaults[property], 'default', property)
     }
