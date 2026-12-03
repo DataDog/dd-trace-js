@@ -3247,7 +3247,9 @@ describe('Config', () => {
   })
 
   it('should accept infinite numeric programmatic option values', () => {
+    process.env.DD_SERVICE = 'environment-service'
     const config = getConfig({
+      service: Infinity,
       flushInterval: Infinity,
       remoteConfig: {
         pollInterval: '-Infinity',
@@ -3256,6 +3258,8 @@ describe('Config', () => {
 
     assert.strictEqual(config.flushInterval, Infinity)
     assert.strictEqual(config.remoteConfig.pollInterval, -Infinity)
+    assert.strictEqual(config.service, 'environment-service')
+    assert.strictEqual(getLatestConfigUpdate('DD_TRACE_FLUSH_INTERVAL').value, Infinity)
   })
 
   it('keeps a programmatic array by reference through its host transform', () => {
@@ -3268,6 +3272,21 @@ describe('Config', () => {
     sinon.assert.calledOnce(iterate)
   })
 
+  it('reports a host option before transforming the next option', () => {
+    const headerTags = ['x-before']
+    const config = getConfig({
+      tags: {
+        get team () {
+          headerTags[0] = 'x-after'
+          return 'apm'
+        },
+      },
+      headerTags,
+    })
+
+    assert.deepStrictEqual(config.headerTags, ['x-after'])
+  })
+
   it('should preserve negative zero in numeric programmatic options', () => {
     const config = getConfig({
       flushInterval: -0,
@@ -3278,6 +3297,7 @@ describe('Config', () => {
     assert.strictEqual(config.flushInterval, -0)
     assert.strictEqual(config.remoteConfig.pollInterval, -0)
     assert.strictEqual(config.service, '0')
+    assert.strictEqual(getLatestConfigUpdate('DD_TRACE_FLUSH_INTERVAL').value, -0)
   })
 
   it('should reject non-finite dynamic instrumentation evaluation timeouts', () => {

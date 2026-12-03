@@ -239,7 +239,8 @@ function transformEnvironment (name, value, origin, _opaque, inputName) {
  * @returns {import('./startup').StartEntry['value'] | undefined}
  */
 function encodePortableOption (kind, value) {
-  if (kind !== 'boolean' && kind !== 'decimal' && kind !== 'int' && kind !== 'string') {
+  const numeric = kind === 'decimal' || kind === 'int'
+  if (!numeric && kind !== 'boolean' && kind !== 'string') {
     return
   }
   if (typeof value === 'string' || typeof value === 'boolean') {
@@ -249,12 +250,10 @@ function encodePortableOption (kind, value) {
     return null
   }
   if (!Number.isFinite(value)) {
-    return { kind: 'number', value: value < 0 ? '-Infinity' : 'Infinity' }
+    return numeric ? String(value) : null
   }
-  if (Object.is(value, -0) && (kind === 'int' || kind === 'decimal')) {
-    return { kind: 'string', value: '-0' }
-  }
-  return value
+  // JSON.stringify writes -0 as 0. The core accepts its numeric spelling.
+  return numeric && Object.is(value, -0) ? '-0' : value
 }
 
 /**
@@ -276,31 +275,53 @@ function hasNestedOptions (properties, value) {
 
 /**
  * @param {object} options
+ * @param {{ hostValues: StartupOption[], originalOptions: Map<string, unknown> }} host
  * @param {string} [root]
- * @returns {Generator<StartupOption, void, unknown>}
- * @yields {StartupOption} The next observed programmatic value.
+ * @returns {Generator<import('./startup').StartEntry[], void, unknown>}
+ * @yields {import('./startup').StartEntry[]} Options already read from the same object.
  */
-function * walkStartupOptions (options, root = '') {
+function * walkStartupOptions (options, host, root = '') {
+  /** @type {import('./startup').StartEntry[]} */
+  let batch = []
   for (const [name, value] of Object.entries(options)) {
     const fullName = root ? `${root}.${name}` : name
     const route = optionsTable[fullName]
+    const setting = route?.setting
+    // Resolve earlier options before nested accessors or unknown-option warnings can run.
+    if (batch.length && (route?.children || !setting)) {
+      yield batch
+      batch = []
+    }
     if (route?.children) {
       if (hasNestedOptions(route.children, value)) {
-        yield * walkStartupOptions(value, fullName)
+        yield * walkStartupOptions(value, host, fullName)
         continue
       }
       if (!route.setting && fullName === 'tracePropagationStyle') {
-        yield * walkStartupOptions({ inject: value, extract: value }, fullName)
+        yield * walkStartupOptions({ inject: value, extract: value }, host, fullName)
         continue
       }
     }
-    const setting = route?.setting
     if (!setting) {
       log.warn('Unknown option %s with value %o', fullName, value)
     } else if (value !== undefined) {
-      yield { setting, kind: getConfiguration(setting).kind, name: fullName, value }
+      const kind = getConfiguration(setting).kind
+      host.originalOptions.set(fullName, value)
+      const encoded = encodePortableOption(kind, value)
+      batch.push({
+        name: fullName,
+        value: encoded === undefined
+          ? { kind: 'host', value: host.hostValues.push({ setting, kind, name: fullName, value }) - 1 }
+          : encoded,
+      })
+      // Reporting host or invalid inputs can read user objects before the next transform.
+      if (encoded == null) {
+        yield batch
+        batch = []
+      }
     }
   }
+  if (batch.length) yield batch
 }
 
 /**
@@ -391,24 +412,15 @@ class Config extends ConfigBase {
     const hostValues = []
     /** @type {Map<string, unknown>} */
     const originalOptions = new Map()
+    const host = { hostValues, originalOptions }
     const optionInputs = (function * () {
       const { experimental, ...rest } = options
       if (experimental) {
         // @ts-expect-error - Difficult to type this correctly.
-        yield * walkStartupOptions(experimental, 'experimental')
+        yield * walkStartupOptions(experimental, host, 'experimental')
       }
-      yield * walkStartupOptions(rest)
+      yield * walkStartupOptions(rest, host)
     })()
-    /** @param {StartupOption} option */
-    const encodeOption = option => {
-      const { name, kind, value } = option
-      originalOptions.set(name, value)
-      const encoded = encodePortableOption(kind, value)
-      return {
-        name,
-        value: encoded === undefined ? { kind: 'host', value: hostValues.push(option) - 1 } : encoded,
-      }
-    }
 
     /** @type {import('./startup').StartupObserver | undefined} */
     const observe = observed
@@ -419,15 +431,14 @@ class Config extends ConfigBase {
           if (phase === 'diagnostics') {
             return
           }
-          const option = optionInputs.next()
-          return option.done ? { options: [] } : { options: [encodeOption(option.value)], more: true }
+          const batch = optionInputs.next()
+          return batch.done ? { options: [] } : { options: batch.value, more: true }
         }
       : undefined
     const snapshot = resolveInitialConfig({
       environment: observed ? undefined : getStartupEnvironment(),
       includeStable,
-      hostValues,
-      originalOptions,
+      ...host,
       report: reportConfiguration,
       observe,
     }, (name, value, origin, opaque, inputName) => {

@@ -141,12 +141,16 @@ function exerciseProgrammaticOptions () {
   const invalidName = process.argv[3] === 'invalid' ? '\uD800' : undefined
   let completed = false
   let rejected = false
+  let portableBatches = 0
   const transported = {}
   Resolver.prototype.request = function (body) {
     const output = request.call(this, body)
     const { operation, options } = JSON.parse(body)
     if (operation === 'continue_startup') {
       for (const { name, value } of options ?? []) transported[name] = value
+      if (options?.some(({ name }) => ['service', 'sampleRate', 'logInjection'].includes(name))) {
+        portableBatches++
+      }
       const { status, sources, telemetry } = JSON.parse(output)
       assert.ok(!sources?.some(source => source.name === 'DD_API_KEY'))
       assert.ok(!telemetry?.some(record => record.name === 'DD_API_KEY'))
@@ -186,6 +190,7 @@ function exerciseProgrammaticOptions () {
   assert.strictEqual(transported.service, service)
   assert.strictEqual(transported.sampleRate, 0.75)
   assert.strictEqual(transported.logInjection, true)
+  assert.strictEqual(portableBatches, 1)
   assert.strictEqual(config.DD_API_KEY, 'startup-placeholder')
   assert.strictEqual(config.getOrigin('DD_API_KEY'), 'env_var')
   assert.strictEqual(completed, true)

@@ -7,7 +7,7 @@ const {
   telemetryTransformers,
   setWarnInvalidValue,
 } = require('./parsers')
-const { decodeValue, getCoreArtifacts, resolveDefaults } = require('./startup')
+const { decodeValue, getCoreArtifacts, resolveStartup } = require('./startup')
 const core = getCoreArtifacts().config
 const catalog = core?.catalog
 
@@ -165,8 +165,9 @@ function reportConfiguration ({ warnings, telemetry }, logger, hostValues, origi
     for (const record of telemetry) {
       const { name, origin, value, host, input_name: inputName, config_id: configId } = record
       const original = origin === 'code' ? originalOptions?.get(inputName ?? name) : undefined
-      if (value !== undefined && !Object.is(original, -0) &&
-        !(typeof original === 'string' && /[\uD800-\uDFFF]/u.test(original))) {
+      if (original !== undefined) {
+        generateTelemetry(original, origin, name, configId)
+      } else if (value !== undefined) {
         if (inputName !== undefined) delete record.input_name
         storeTelemetry(record, value !== null && typeof value === 'object' ? decodeValue(value) : value)
       } else if (host) {
@@ -175,8 +176,6 @@ function reportConfiguration ({ warnings, telemetry }, logger, hostValues, origi
           ? host.input
           : decodeValue(host.parsed, hostValues) ?? resolved
         if (resolved != null || raw !== resolved) generateTelemetry(raw, origin, name, configId)
-      } else if (original !== undefined) {
-        generateTelemetry(original, origin, name, configId)
       }
     }
   }
@@ -184,7 +183,7 @@ function reportConfiguration ({ warnings, telemetry }, logger, hostValues, origi
 
 const preparedDefaults = core?.defaults
 if (preparedDefaults === undefined) {
-  const snapshot = resolveDefaults((name, value, origin) => {
+  const snapshot = resolveStartup(undefined, (name, value, origin) => {
     const transform = getTransformer(name)
     return transform ? transform(value, name, origin) : value
   })
