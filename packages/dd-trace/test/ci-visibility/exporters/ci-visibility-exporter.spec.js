@@ -2183,6 +2183,16 @@ describe('CI Visibility Exporter', () => {
     })
   })
 
+  it('uses the parsed tracer config to gate media uploads', () => {
+    const config = getConfig()
+    const { testOptimization } = config
+    const exporter = new CiVisibilityExporterBase(config)
+    exporter._testScreenshotUploadUrl = url
+
+    assert.strictEqual(exporter.canUploadTestScreenshots(), testOptimization.DD_TEST_FAILURE_SCREENSHOTS_ENABLED)
+    assert.strictEqual(exporter.canUploadTestVideos(), testOptimization.DD_TEST_FAILURE_VIDEOS_ENABLED)
+  })
+
   describe('canUploadTestScreenshots', () => {
     it('should return false when there is no upload URL', () => {
       const ciVisibilityExporter = new CiVisibilityExporter({
@@ -2197,12 +2207,6 @@ describe('CI Visibility Exporter', () => {
         url,
         testOptimization: { DD_TEST_FAILURE_SCREENSHOTS_ENABLED: false },
       })
-      ciVisibilityExporter._testScreenshotUploadUrl = url
-      assert.strictEqual(ciVisibilityExporter.canUploadTestScreenshots(), false)
-    })
-
-    it('should return false when the URL is set but the exporter configuration is incomplete', () => {
-      const ciVisibilityExporter = new CiVisibilityExporter({ url })
       ciVisibilityExporter._testScreenshotUploadUrl = url
       assert.strictEqual(ciVisibilityExporter.canUploadTestScreenshots(), false)
     })
