@@ -10,7 +10,7 @@ const docker = require('../../exporters/common/docker')
 const FormData = require('../../exporters/common/form-data')
 const { parseUrl } = require('../../exporters/common/url')
 const log = require('../../log')
-const { isFrozen } = require('../../microvm-lifecycle')
+const { isFrozen, registerCancel, unregisterCancel } = require('../../microvm-lifecycle')
 const { storage } = require('../../../../datadog-core')
 const version = require('../../../../../package.json').version
 const telemetryMetrics = require('../../telemetry/metrics')
@@ -40,7 +40,7 @@ function countStatusCode (statusCode) {
 function sendRequest (options, form, callback) {
   const request = options.protocol === 'https:' ? httpsRequest : httpRequest
 
-  storage('legacy').run({ noop: true }, () => {
+  return storage('legacy').run({ noop: true }, () => {
     requestCounter.inc()
     const start = perf.now()
 
@@ -89,6 +89,8 @@ function sendRequest (options, form, callback) {
       sizeDistribution.track(form.size())
       form.pipe(req)
     }
+
+    return req
   })
 }
 
@@ -168,9 +170,29 @@ class AgentExporter extends EventSerializer {
         unref: true,
       })
 
+      /** @type {import('http').ClientRequest | undefined} */
+      let request
+
+      // The freeze drops the upload: a retry timer or a request in flight at the snapshot would
+      // otherwise send this profile from the clone, under the snapshot's identity.
+      const cancel = () => {
+        operation.stop()
+        resolve()
+        request?.destroy()
+      }
+      registerCancel(cancel)
+      const succeed = () => {
+        unregisterCancel(cancel)
+        resolve()
+      }
+      const fail = err => {
+        unregisterCancel(cancel)
+        reject(err)
+      }
+
       operation.attempt((attempt) => {
         // A retry can fire after the MicroVM froze for its snapshot.
-        if (isFrozen()) return resolve()
+        if (isFrozen()) return succeed()
 
         const form = new FormData()
 
@@ -205,13 +227,13 @@ class AgentExporter extends EventSerializer {
           return `Submitting profiler agent report attempt #${attempt} to: ${JSON.stringify(options)}`
         })
 
-        sendRequest(options, form, (err, response) => {
+        request = sendRequest(options, form, (err, response) => {
           if (err) {
             const { status } = err
             if ((typeof status !== 'number' || status >= 500 || status === 429) && operation.retry(err)) {
               log.warn('Error from the agent: %s', err.message)
             } else {
-              reject(err)
+              fail(err)
             }
             return
           }
@@ -228,7 +250,7 @@ class AgentExporter extends EventSerializer {
             }
           })
 
-          resolve()
+          succeed()
         })
       })
     })

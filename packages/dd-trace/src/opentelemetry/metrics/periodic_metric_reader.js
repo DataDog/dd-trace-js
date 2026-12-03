@@ -226,10 +226,18 @@ class PeriodicMetricReader {
   }
 
   /**
-   * Drops the measurements queued before a MicroVM snapshot, so no clone exports them.
+   * Drops what Counters and Histograms recorded before a MicroVM snapshot, queued or already
+   * exported, so no clone reports it. An UpDownCounter is a level, not an event, so its queued
+   * changes still move the cumulative state the clone continues from. The aggregated result is
+   * discarded.
    */
   resetPendingState () {
+    const levelChanges = this.#measurements.filter(({ type }) => type === METRIC_TYPES.UPDOWNCOUNTER)
     this.#measurements = []
+    this.#aggregator.resetEventState(this.#cumulativeState, this.#lastExportedState)
+    if (levelChanges.length > 0) {
+      this.#aggregator.aggregate(levelChanges, this.#cumulativeState, this.#lastExportedState)
+    }
   }
 
   /**
@@ -416,10 +424,30 @@ class MetricAggregator {
   #startTime = nowUnixNano()
   #temporalityPreference
   #maxBatchedQueueSize
+  // State keys of the synchronous Counter and Histogram streams, which count events.
+  #eventStateKeys = new Set()
 
   constructor (temporalityPreference, maxBatchedQueueSize) {
     this.#temporalityPreference = temporalityPreference
     this.#maxBatchedQueueSize = maxBatchedQueueSize
+  }
+
+  /**
+   * Forgets what the Counter and Histogram streams recorded so far, and starts their cumulative
+   * series anew. The events happened in the process the MicroVM snapshot was taken from, not in the
+   * clone. UpDownCounter levels and observable baselines describe the process state the clone
+   * inherits, so they are kept.
+   *
+   * @param {Map<string, CumulativeStateValue>} cumulativeState - The cumulative state of the metrics
+   * @param {Map<string, LastExportedStateValue>} lastExportedState - The last exported state of the metrics
+   */
+  resetEventState (cumulativeState, lastExportedState) {
+    for (const stateKey of this.#eventStateKeys) {
+      cumulativeState.delete(stateKey)
+      lastExportedState.delete(stateKey)
+    }
+    this.#eventStateKeys.clear()
+    this.#startTime = nowUnixNano()
   }
 
   /**
@@ -501,6 +529,10 @@ class MetricAggregator {
           dataPointMap: new Map(),
         }
         metricsMap.set(metricKey, metric)
+      }
+
+      if (type === METRIC_TYPES.COUNTER || type === METRIC_TYPES.HISTOGRAM) {
+        this.#eventStateKeys.add(stateKey)
       }
 
       if (type === METRIC_TYPES.COUNTER || type === METRIC_TYPES.UPDOWNCOUNTER) {

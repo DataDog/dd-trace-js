@@ -3,7 +3,7 @@
 const zlib = require('zlib')
 const pkg = require('../../../../package.json')
 const log = require('../log')
-const { isFrozenError } = require('../microvm-lifecycle')
+const { identityGeneration, isFrozenError } = require('../microvm-lifecycle')
 const request = require('../exporters/common/request')
 const { encode: encodeMsgpack, MAX_SIZE: MAX_CHUNK_SIZE } = require('../msgpack')
 
@@ -51,11 +51,14 @@ class DataStreamsWriter {
       return
     }
 
+    const generation = identityGeneration()
     zlib.gzip(encodedPayload, { level: 1 }, (err, compressedData) => {
       if (err) {
         log.error('Error zipping datastream', err)
         return
       }
+      // A compression that spans the MicroVM snapshot must not send the payload from before it.
+      if (generation !== identityGeneration()) return
       makeRequest(compressedData, this._url, (err, res) => {
         log.debug('Response from the agent:', res)
         if (err && !isFrozenError(err)) {

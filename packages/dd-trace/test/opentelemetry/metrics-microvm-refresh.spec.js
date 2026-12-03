@@ -88,4 +88,44 @@ describe('OpenTelemetry metrics on a MicroVM identity refresh', () => {
     assert.deepEqual(valuesOf('requests'), [7])
     assert.deepEqual(exportsOf('duration'), [])
   })
+
+  it('starts the clone Histogram from empty, not from what the snapshot exported', () => {
+    const { config, meter } = startMetrics()
+    const duration = meter.createHistogram('duration')
+    duration.record(1000)
+    clock.tick(100)
+
+    identityRefreshChannel.publish(config)
+    duration.record(50)
+    clock.tick(100)
+
+    const { max, count } = exportsOf('duration')[1].histogram.dataPoints[0]
+    assert.deepEqual({ max, count: Number(count) }, { max: 50, count: 1 })
+  })
+
+  it('restarts a cumulative Counter in the clone', () => {
+    process.env.OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE = 'cumulative'
+    const { config, meter } = startMetrics()
+    const requests = meter.createCounter('requests')
+    requests.add(7)
+    clock.tick(100)
+
+    identityRefreshChannel.publish(config)
+    requests.add(1)
+    clock.tick(100)
+
+    assert.deepEqual(valuesOf('requests'), [7, 1])
+  })
+
+  it('keeps the level of an UpDownCounter changed before the refresh', () => {
+    const { config, meter } = startMetrics()
+    const inFlight = meter.createUpDownCounter('in_flight')
+    inFlight.add(5)
+
+    identityRefreshChannel.publish(config)
+    inFlight.add(-1)
+    clock.tick(100)
+
+    assert.deepEqual(valuesOf('in_flight'), [4])
+  })
 })

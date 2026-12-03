@@ -69,6 +69,22 @@ describe('External Logger while the MicroVM is frozen', () => {
     assert.deepStrictEqual(externalLogger.queue, [])
   })
 
+  it('runs one interval for a logger created while frozen', () => {
+    lifecycle.freeze()
+    const { ExternalLogger } = load('../../src/external-logger/src', {
+      https,
+      '../../log': { debug: sinon.stub(), error: sinon.stub(), info: sinon.stub() },
+      '../../microvm-lifecycle': lifecycle,
+    })
+    const created = new ExternalLogger({ ddsource: 'logging_from_space', apiKey: 'API_KEY_PLACEHOLDER', interval })
+
+    lifecycle.thaw()
+
+    // The first logger and the one created while frozen each run a single interval.
+    assert.strictEqual(clock.countTimers(), 2)
+    created.shutdown()
+  })
+
   it('drops the logs queued while frozen at the thaw and resumes the interval', () => {
     lifecycle.freeze()
     log('while frozen')

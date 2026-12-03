@@ -5,6 +5,7 @@ const { setImmediate: yieldToEventLoop } = require('node:timers/promises')
 const dc = require('dc-polyfill')
 const crashtracker = require('../crashtracking')
 const log = require('../log')
+const { identityGeneration } = require('../microvm-lifecycle')
 const { buildProfilingRuntime, getProfilingTags } = require('./config')
 const { snapshotKinds } = require('./constants')
 const { threadNamePrefix } = require('./profilers/shared')
@@ -446,6 +447,7 @@ class Profiler extends EventEmitter {
       const startDate = this.#lastStart
       const endDate = new Date()
       const snapshotTags = this.#currentSnapshotTags
+      const generation = identityGeneration()
       const profiles = []
 
       crashtracker.withProfilerSerializing(() => {
@@ -508,7 +510,9 @@ class Profiler extends EventEmitter {
       }
       await Promise.all(encodings)
 
-      if (hasEncoded) {
+      // A collection that spans the MicroVM snapshot holds the profile of the snapshotted process.
+      // The clone must not submit it, nor spend the endpoint counts it recorded itself.
+      if (hasEncoded && generation === identityGeneration()) {
         await this.#submit(encodedProfiles, infos, startDate, endDate, snapshotTags, snapshotKind)
         profileSubmittedChannel.publish()
         log.debug('Submitted profiles')

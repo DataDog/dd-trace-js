@@ -48,6 +48,7 @@ describe('profiler while the MicroVM is frozen', () => {
     lifecycle = load('../../src/microvm-lifecycle', {})
 
     const { Profiler } = load('../../src/profiling/profiler', {
+      '../microvm-lifecycle': lifecycle,
       '../log': { debug: sinon.spy(), info: sinon.spy(), warn: sinon.spy(), error: sinon.spy() },
       './config': {
         buildProfilingRuntime: config => ({
@@ -122,6 +123,24 @@ describe('profiler while the MicroVM is frozen', () => {
 
     sinon.assert.calledOnce(profilers[0].profile)
     sinon.assert.notCalled(profilers[1].profile)
+  })
+
+  it('submits no profile from a collection that spans the snapshot', async () => {
+    await start()
+    let finishEncoding
+    profilers[0].encode = () => new Promise(resolve => {
+      finishEncoding = () => resolve(Buffer.from('before-freeze'))
+    })
+    profilers[0].record('before-freeze')
+
+    const collection = profiler._collect('periodic')
+    await clock.tickAsync(0)
+    lifecycle.freeze()
+    lifecycle.thaw()
+    finishEncoding()
+    await collection
+
+    sinon.assert.notCalled(exporter.export)
   })
 
   it('tags the first profile after the thaw with the refreshed runtime id', async () => {

@@ -103,6 +103,25 @@ describe('DataStreamWriter unix', () => {
     sinon.assert.calledOnceWithExactly(errorLog, 'Error sending datastream', sendError)
   })
 
+  it('sends nothing for a payload whose compression spans the MicroVM snapshot', () => {
+    const slowRequest = sinon.stub()
+    let finishCompression
+    const lifecycle = proxyquire('../../src/microvm-lifecycle', {})
+    const { DataStreamsWriter: SlowWriter } = proxyquire(
+      '../../src/datastreams/writer', {
+        '../exporters/common/request': slowRequest,
+        '../microvm-lifecycle': lifecycle,
+        zlib: { gzip: (payload, _opts, fn) => { finishCompression = () => fn(undefined, payload) } },
+      })
+
+    new SlowWriter(unixConfig).flush({})
+    lifecycle.freeze()
+    lifecycle.thaw()
+    finishCompression()
+
+    sinon.assert.notCalled(slowRequest)
+  })
+
   it('rethrows non-overflow encoding errors', () => {
     const { DataStreamsWriter: ThrowingWriter } = proxyquire(
       '../../src/datastreams/writer', {

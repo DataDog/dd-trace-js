@@ -97,6 +97,23 @@ describe('DogStatsDClient while the MicroVM is frozen', () => {
     sinon.assert.notCalled(udp4.send)
   })
 
+  it('sends nothing over UDP when a host lookup started before the freeze completes after the thaw', async () => {
+    let resolveLookup
+    const client = createClient({
+      host: 'agent.local',
+      lookup: (_host, callback) => { resolveLookup = () => callback(null, '127.0.0.1', 4) },
+    })
+    client.gauge('pending.metric', 1)
+    const flushed = flush(client)
+
+    lifecycle.freeze()
+    lifecycle.thaw()
+    resolveLookup()
+    await flushed
+
+    sinon.assert.notCalled(udp4.send)
+  })
+
   it('sends nothing over HTTP while frozen and drops the queue', async () => {
     const client = createClient({ metricsProxyUrl: 'http://127.0.0.1:8126' })
     client.gauge('frozen.metric', 1)

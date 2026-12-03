@@ -1,10 +1,14 @@
 'use strict'
 
+const { channel } = require('dc-polyfill')
+
 const logger = require('../../log')
 const { isFrozenError } = require('../../microvm-lifecycle')
 const { EVP_PROXY_AGENT_BASE_PATH } = require('../constants/writers')
 const telemetry = require('../telemetry')
 const { fetchAgentInfo } = require('../../agent/info')
+
+const thawChannel = channel('datadog:microvm:thaw')
 
 /**
  * @param {import('../../config/config-base')} config
@@ -18,7 +22,14 @@ function setAgentStrategy (config, setWritersAgentlessValue) {
     return
   }
 
-  fetchAgentInfo(config.url, (err, agentInfo) => {
+  const discover = () => fetchAgentInfo(config.url, (err, agentInfo) => {
+    // A discovery refused by the snapshot freeze says nothing about the agent, and a route chosen
+    // from it would be copied into every clone. Ask again after the thaw.
+    if (isFrozenError(err)) {
+      thawChannel.subscribe(onThaw)
+      return
+    }
+
     if (err) {
       setWritersAgentlessValue(true, false)
       return
@@ -30,6 +41,13 @@ function setAgentStrategy (config, setWritersAgentlessValue) {
       endpoints.some(endpoint => typeof endpoint === 'string' && endpoint.startsWith(EVP_PROXY_AGENT_BASE_PATH))
     setWritersAgentlessValue(!hasEndpoint)
   }, { keepProcessAlive: true })
+
+  function onThaw () {
+    thawChannel.unsubscribe(onThaw)
+    discover()
+  }
+
+  discover()
 }
 
 function parseResponseAndLog (err, code, eventsLength, url, eventType) {

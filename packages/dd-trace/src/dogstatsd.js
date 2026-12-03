@@ -10,7 +10,7 @@ const tracerVersion = require('../../../package.json').version
 const { storage } = require('../../datadog-core')
 const request = require('./exporters/common/request')
 const log = require('./log')
-const { isFrozen, isFrozenError } = require('./microvm-lifecycle')
+const { identityGeneration, isFrozen, isFrozenError } = require('./microvm-lifecycle')
 const Histogram = require('./histogram')
 const { entityId } = require('./exporters/common/docker')
 const { registerTelemetryFlusher } = require('./flush')
@@ -387,7 +387,10 @@ class DogStatsDClient {
     // binds on first send; the noop store keeps that self-traffic off the trace.
     legacyStorage.run({ noop: true }, () => {
       if (this.#family === 0) {
+        const generation = identityGeneration()
         this.#lookup(this.#host, (error, address, family) => {
+          // A lookup that spans the MicroVM snapshot must not send the metrics queued before it.
+          if (generation !== identityGeneration()) return done?.()
           if (error) {
             if (recordTelemetry && this.telemetry) {
               let bytes = 0

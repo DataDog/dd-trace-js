@@ -47,6 +47,8 @@ class ExternalLogger {
   }
 
   #startTimer () {
+    // A logger created while the MicroVM is frozen already runs a timer, which the thaw replaces.
+    clearInterval(this.timer)
     this.timer = setInterval(() => {
       this.flush()
     }, this.interval)
