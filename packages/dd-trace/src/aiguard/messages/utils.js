@@ -7,7 +7,7 @@ const IMAGE_FALLBACK = '[image]'
 
 /**
  * @param {unknown} value
- * @returns {string|undefined|null}
+ * @returns {string|null|void}
  */
 function stringifyIfNeeded (value) {
   if (value == null || typeof value === 'string') return value

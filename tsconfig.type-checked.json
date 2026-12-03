@@ -13,6 +13,7 @@
     "./packages/datadog-code-origin/**/*.js",
     "./packages/datadog-plugin-*/**/code_origin.js",
     "./packages/datadog-plugin-*/**/code_origin.spec.js",
+    "./packages/dd-trace/src/aiguard/**/*.js",
     "./packages/dd-trace/src/debugger/**/*.js",
     "./packages/dd-trace/src/debugger/**/*.mjs",
     "./packages/dd-trace/test/debugger/**/*.js",
