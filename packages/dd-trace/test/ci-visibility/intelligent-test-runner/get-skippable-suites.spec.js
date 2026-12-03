@@ -388,6 +388,34 @@ describe('get-skippable-suites', () => {
       done()
     })
   })
+
+  for (const [label, invalidData] of [
+    ['null', null],
+    ['missing skippableSuites', {}],
+    ['non-string suite entries', { skippableSuites: [123] }],
+    ['non-object coverage', { skippableSuites: ['suite1.spec.js'], coverage: null }],
+  ]) {
+    it(`treats invalid cached skippable suites (${label}) as a miss and falls back to the API`, (done) => {
+      const key = cacheKeyForParams(DEFAULT_PARAMS)
+      fs.writeFileSync(getCachePath(key), JSON.stringify({ timestamp: Date.now(), data: invalidData }), 'utf8')
+
+      const scope = nock(BASE_URL)
+        .post('/api/v2/ci/tests/skippable')
+        .reply(200, JSON.stringify(SKIPPABLE_RESPONSE))
+
+      getSkippableSuites(DEFAULT_PARAMS, (err, skippableSuites, correlationId) => {
+        try {
+          assert.strictEqual(err, null)
+          assert.deepStrictEqual(skippableSuites, ['suite1.spec.js', 'suite2.spec.js'])
+          assert.strictEqual(correlationId, 'corr-123')
+          assert.strictEqual(scope.isDone(), true)
+          done()
+        } catch (assertErr) {
+          done(assertErr)
+        }
+      })
+    })
+  }
 })
 
 describe('parseSkippableSuitesResponse', () => {

@@ -59,7 +59,7 @@ function disable () {
  * @param {{ arguments: Array<unknown> }} ctx
  */
 function onMessagesPrepare (ctx) {
-  const options = ctx.arguments[0]
+  const options = /** @type {{ messages?: unknown, system?: unknown }|undefined} */ (ctx.arguments[0])
   if (!options || typeof options !== 'object') return
 
   const evaluated = { messages: options.messages }

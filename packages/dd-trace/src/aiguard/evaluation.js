@@ -33,7 +33,15 @@ const ALLOW = 'ALLOW'
 /** @typedef {import('../../../../index').aiguard.ContentPart} ContentPart */
 /** @typedef {import('../../../../index').aiguard.Message} Message */
 /** @typedef {import('../../../../index').aiguard.RedactionReplacement} RedactionReplacement */
+/** @typedef {import('../../../../index').aiguard.ToolCall} ToolCall */
 /** @typedef {import('../opentracing/span')} Span */
+
+/**
+ * @typedef {object} MessageToolFields The tool fields that any message can have.
+ * @property {string} role
+ * @property {ToolCall[]} [tool_calls]
+ * @property {string} [tool_call_id]
+ */
 
 /**
  * @typedef {object} ExtraEntry
@@ -70,6 +78,7 @@ const ALLOW = 'ALLOW'
 /**
  * @typedef {object} EvaluationMetaStruct
  * @property {Message[]} [messages]
+ * @property {import('../../../../index').aiguard.McpServer[]} [mcp_servers]
  * @property {Array<unknown>} [attack_categories]
  * @property {Array<unknown>} [sds]
  * @property {Record<string, unknown>} [tag_probs]
@@ -312,7 +321,7 @@ function isReservedExtraTag (key) {
   return key.startsWith('_dd') || RESERVED_EXTRA_TAGS.has(key)
 }
 
-const RESERVED_EXTRA_META_STRUCT_KEYS = new Set(['messages', 'attack_categories', 'sds', 'tag_probs'])
+const RESERVED_EXTRA_META_STRUCT_KEYS = new Set(['messages', 'mcp_servers', 'attack_categories', 'sds', 'tag_probs'])
 
 /**
  * Copies backend-provided extra_tags to the span and extra_metastruct to the AI Guard meta-struct,
@@ -368,7 +377,8 @@ class EvaluationReporter {
    *
    * @param {Span} span
    * @param {Message[]} messages
-   * @param {{ source: string, integration: string, tags?: CustomTags }} options
+   * @param {{ source: string, integration: string, tags?: CustomTags,
+   *   mcpServers?: import('../../../../index').aiguard.McpServer[] }} options
    * @returns {EvaluationReport}
    */
   start (span, messages, options) {
@@ -384,8 +394,19 @@ class EvaluationReporter {
       }
     }
 
+    /** @type {EvaluationMetaStruct} */
     const metaStruct = {}
-    span.meta_struct = {
+    // A copy of the list that the request sends, so a failed evaluation reports it too. Like the request,
+    // it keeps a tool named __proto__. A list that cannot be copied stays out of the span, and the
+    // evaluation continues.
+    if (options.mcpServers?.length) {
+      try {
+        metaStruct.mcp_servers = structuredClone(options.mcpServers)
+      } catch (error) {
+        log.warn('AI Guard could not copy the MCP servers for the span', error)
+      }
+    }
+    /** @type {Span & { meta_struct?: Record<string, unknown> }} */ (span).meta_struct = {
       [TAGS.META_STRUCT_KEY]: metaStruct,
     }
 
@@ -532,7 +553,7 @@ class EvaluationReporter {
   /**
    * Returns whether a message represents a tool call or tool output.
    *
-   * @param {Message} message
+   * @param {MessageToolFields} message
    */
   #isToolCall (message) {
     return Boolean(message.tool_calls || message.tool_call_id)
@@ -541,8 +562,8 @@ class EvaluationReporter {
   /**
    * Resolves the tool name associated with a tool call or output message.
    *
-   * @param {Message} message
-   * @param {Message[]} history
+   * @param {MessageToolFields} message
+   * @param {MessageToolFields[]} history
    * @returns {string|null}
    */
   #getToolName (message, history) {

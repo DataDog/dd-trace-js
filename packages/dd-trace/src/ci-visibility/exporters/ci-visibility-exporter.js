@@ -211,6 +211,8 @@ class CiVisibilityExporter extends BufferingExporter {
   #mediaFlushWaiters = new Set()
   #deferredTestSuiteSpans = new Map()
   #gitUploadTimeoutId
+  #gitHistoryReadyPromise
+  #resolveGitHistoryReady
 
   constructor (config) {
     super(config)
@@ -248,10 +250,15 @@ class CiVisibilityExporter extends BufferingExporter {
     }, CAN_USE_CI_VIS_PROTOCOL_TIMEOUT)
     canUseCiVisProtocolTimeoutId.unref?.()
 
+    this.#gitHistoryReadyPromise = new Promise(resolve => {
+      this.#resolveGitHistoryReady = () => resolve()
+    })
+
     this._gitUploadPromise = new Promise(resolve => {
       this._resolveGit = (err) => {
         clearTimeout(this.#gitUploadTimeoutId)
         this.#gitUploadTimeoutId = null
+        this.#resolveGitHistoryReady()
         resolve(err)
       }
     })
@@ -398,6 +405,7 @@ class CiVisibilityExporter extends BufferingExporter {
         liveFetchStarted = true
         this._fetchLibraryConfigurationFromBackend(configuration, repositoryUrl, activeCacheKey, done)
       }
+      let corruptCacheRetries = 0
       const applySettings = (err, libraryConfig) => {
         /**
          * **Important**: this._libraryConfig remains empty in testing frameworks
@@ -428,6 +436,10 @@ class CiVisibilityExporter extends BufferingExporter {
               return fetchSettings(null, applySettings)
             }
           }
+          if (corruptCacheRetries >= 1) {
+            return fetchSettings(null, applySettings)
+          }
+          corruptCacheRetries++
           liveFetchStarted = false
           return withCache(fsCacheKey, fetchSettings, applySettings, SETTINGS_CACHE_TTL_MS)
         }
@@ -580,6 +592,20 @@ class CiVisibilityExporter extends BufferingExporter {
     }
   }
 
+  /**
+   * Resolves once any shallow-history recovery during an in-flight git metadata upload has settled,
+   * without waiting for subsequent packfile generation or upload.
+   * Resolves immediately when no upload was started.
+   *
+   * @returns {Promise<void>}
+   */
+  waitForGitHistoryRecovery () {
+    if (this.#gitUploadTimeoutId === undefined) {
+      return Promise.resolve()
+    }
+    return this.#gitHistoryReadyPromise
+  }
+
   sendGitMetadata (repositoryUrl, sha, gitRoot = process.cwd()) {
     if (!this._config.testOptimization.DD_CIVISIBILITY_GIT_UPLOAD_ENABLED) {
       this._resolveGit()
@@ -594,6 +620,7 @@ class CiVisibilityExporter extends BufferingExporter {
     }
     this._canUseCiVisProtocolPromise.then((canUseCiVisProtocol) => {
       if (!canUseCiVisProtocol) {
+        this.#resolveGitHistoryReady()
         return
       }
       sendGitMetadataRequest(
@@ -609,7 +636,8 @@ class CiVisibilityExporter extends BufferingExporter {
           this._resolveGit(err)
         },
         sha,
-        gitRoot
+        gitRoot,
+        () => this.#resolveGitHistoryReady()
       )
     })
   }
