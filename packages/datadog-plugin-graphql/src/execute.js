@@ -130,7 +130,7 @@ function createRootContext (plugin, executeSpan, source, abortController, jitPla
     hasResolverSub,
     jitTraceAll: traceAll,
     jitTraceFirst: !traceAll && traceResolvers && plugin.config.collapse,
-    variableValues,
+    variableValues: jitPlan ? variableValues : undefined,
   }
 
   if (jitPlan) {
