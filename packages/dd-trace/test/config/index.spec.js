@@ -5402,12 +5402,12 @@ describe('Config', () => {
         const config = getConfig(options)
         assert.strictEqual(config.testOptimization.DD_CODE_COVERAGE_FLAGS, undefined)
       })
-      it('should read code coverage flags from the environment as a string', () => {
+      it('should parse code coverage flags from the environment as an array', () => {
         process.env.DD_CODE_COVERAGE_FLAGS = ' type:unit-tests, ,jvm-21,type:unit-tests, '
         const config = getConfig(options)
-        assert.strictEqual(
+        assert.deepStrictEqual(
           config.testOptimization.DD_CODE_COVERAGE_FLAGS,
-          ' type:unit-tests, ,jvm-21,type:unit-tests, '
+          ['type:unit-tests', 'jvm-21', 'type:unit-tests']
         )
       })
       it('should activate ITR by default', () => {
