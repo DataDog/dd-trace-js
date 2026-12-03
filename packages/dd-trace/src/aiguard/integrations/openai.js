@@ -139,15 +139,14 @@ function getEvaluateOptions (mcpServers) {
 function onResponses (ctx) {
   const request = captureResponsesRequest(getEffectiveRequest(ctx.arguments), mcpEnabled)
 
-  // A saved prompt can have no input message, and its response is still evaluated.
   const input = getResponsesInputEvaluation(request)
-  if (input) {
-    let inputEvaluation
-    ctx.beforeResult = () => {
-      if (!isEnabled) return
-      inputEvaluation ??= evaluate(ctx, aiguard, [input.messages], getEvaluateOptions(input.mcpServers))
-      return inputEvaluation
-    }
+  if (!input) return
+
+  let inputEvaluation
+  ctx.beforeResult = () => {
+    if (!isEnabled) return
+    inputEvaluation ??= evaluate(ctx, aiguard, [input.messages], getEvaluateOptions(input.mcpServers))
+    return inputEvaluation
   }
 
   // The SDK reads the stream flag from the first argument, whatever body the options send.

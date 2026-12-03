@@ -319,15 +319,13 @@ describe('AIGuard OpenAI integration', () => {
       })
     }
 
-    it('evaluates only the response when the body that the request options send is not JSON', async () => {
+    it('installs no callbacks when the body that the request options send is not JSON', () => {
       const ctx = intercept(responsesInterceptChannel, {
         arguments: [{ input: 'Hello' }, { body: Buffer.from('{"input":') }],
       })
 
       assert.ok(!Object.hasOwn(ctx, 'beforeResult'))
-      assert.strictEqual(await ctx.onResult(response), response)
-
-      sinon.assert.calledOnceWithExactly(evaluate, [{ role: 'assistant', content: 'Hi' }], EVAL_OPTS)
+      assert.ok(!Object.hasOwn(ctx, 'onResult'))
     })
 
     it('evaluates the input messages', async () => {
@@ -496,25 +494,6 @@ describe('AIGuard OpenAI integration', () => {
     })
 
     for (const stream of [false, true]) {
-      it(`evaluates the ${stream ? 'streamed ' : ''}response of a saved prompt without input messages`, async () => {
-        const response = { tools, output: [createMcpCall('mcp_b', 'deepwiki', 'read_wiki')] }
-        const ctx = intercept(responsesInterceptChannel, { arguments: [{ prompt: { id: 'pmpt_1' }, stream }] })
-
-        assert.ok(!Object.hasOwn(ctx, 'beforeResult'))
-        if (stream) {
-          await ctx.onResult(new FakeStream([{ type: 'response.completed', response }]))
-        } else {
-          assert.strictEqual(await ctx.onResult(response), response)
-        }
-
-        sinon.assert.calledOnceWithExactly(evaluate, createToolCallMessages('mcp_b', 'read_wiki', 'mcp_1'), {
-          ...EVAL_OPTS,
-          mcpServers: [{ ...deepwiki, tools: { read_wiki: 'read_wiki' } }],
-        })
-      })
-    }
-
-    for (const stream of [false, true]) {
       it(`evaluates the ${stream ? 'streamed ' : ''}response with the request data of the call start`, async () => {
         const request = {
           tools: [{ type: 'mcp', server_label: 'deepwiki', server_url: 'https://mcp.deepwiki.com/mcp' }],
@@ -560,32 +539,6 @@ describe('AIGuard OpenAI integration', () => {
         thanks,
       ], { ...EVAL_OPTS, mcpServers: [labelOnly] })
     })
-
-    for (const stream of [false, true]) {
-      it(`takes the servers from the ${stream ? 'streamed ' : ''}response when the request has no tools`, async () => {
-        const response = { tools, output: [createMcpCall('mcp_b', 'deepwiki', 'read_wiki')] }
-        const ctx = intercept(responsesInterceptChannel, { arguments: [{ input: history, stream }] })
-
-        await ctx.beforeResult()
-        if (stream) {
-          await ctx.onResult(new FakeStream([{ type: 'response.completed', response }]))
-        } else {
-          await ctx.onResult(response)
-        }
-
-        const { url, ...labelOnly } = deepwiki
-        const input = [...createToolCallMessages('mcp_a', 'ask_question', 'mcp_1'), thanks]
-        sinon.assert.calledTwice(evaluate)
-        sinon.assert.calledWithExactly(evaluate.firstCall, input, { ...EVAL_OPTS, mcpServers: [labelOnly] })
-        sinon.assert.calledWithExactly(evaluate.secondCall, [
-          ...input,
-          ...createToolCallMessages('mcp_b', 'read_wiki', 'mcp_1'),
-        ], {
-          ...EVAL_OPTS,
-          mcpServers: [{ ...deepwiki, tools: { ask_question: 'ask_question', read_wiki: 'read_wiki' } }],
-        })
-      })
-    }
 
     it('numbers the servers by first reference and leaves ordinary tool calls unchanged', async () => {
       const input = [

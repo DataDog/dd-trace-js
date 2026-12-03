@@ -13,7 +13,7 @@ let isEnabled = false
  * @param {boolean} block
  * @param {boolean} analyzeStreamResponses
  * @param {string[]} [disabledIntegrations]
- * @param {boolean} mcpEnabled Whether to identify the MCP servers of MCP tool calls.
+ * @param {boolean} [mcpEnabled] Whether to identify the MCP servers of MCP tool calls.
  */
 function enable (aiguard, block, analyzeStreamResponses, disabledIntegrations = [], mcpEnabled) {
   if (isEnabled) return

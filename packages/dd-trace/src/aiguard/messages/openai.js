@@ -11,7 +11,6 @@ const { FILE_FALLBACK, IMAGE_FALLBACK, stringifyOrEmpty } = require('./utils')
  * @typedef {object} ResponsesRequest What the evaluations of a `responses.create` call read from its request.
  * @property {Array<object>} messages The input messages.
  * @property {HostedServers} [servers] The servers of the input MCP tool calls, when MCP is enabled.
- * @property {boolean} hasTools Whether the request has tools.
  */
 
 const OPENAI_RESPONSE_TOOL_CALL_TYPES = new Set([
@@ -76,11 +75,10 @@ class HostedServers {
    * Returns servers that have referenced the same tool calls, so that the next calls of another
    * evaluation get the IDs that follow.
    *
-   * @param {Map<string, ClientServer>} [serversByLabel] The servers to use instead of these.
    * @returns {HostedServers}
    */
-  fork (serversByLabel = this.#serversByLabel) {
-    const servers = new HostedServers(serversByLabel)
+  fork () {
+    const servers = new HostedServers(this.#serversByLabel)
     for (const [label, name] of this.#calls) servers.reference(label, name)
     return servers
   }
@@ -356,10 +354,9 @@ function getStreamedChatCompletionsOutputMessages (chunks) {
  * @returns {ResponsesRequest}
  */
 function captureResponsesRequest (request, mcpEnabled) {
-  const hasTools = Array.isArray(request?.tools)
   const servers = mcpEnabled ? new HostedServers(collectHostedServers(request?.tools)) : undefined
   const messages = getResponsesInputMessages(request, servers) ?? []
-  return { messages, servers, hasTools }
+  return { messages, servers }
 }
 
 /**
@@ -373,17 +370,15 @@ function getResponsesInputEvaluation ({ messages, servers }) {
 }
 
 /**
- * Builds the evaluation of a `responses.create` response: the input, then the output. A request
- * without tools, as with a saved prompt, takes its hosted MCP servers from the tools that the
- * response echoes.
+ * Builds the evaluation of a `responses.create` response: the input, then the output.
  *
  * @param {ResponsesRequest} request
  * @param {object|undefined} response The parsed response body.
  * @returns {Evaluation|undefined} undefined when the response has no output message.
  */
-function getResponsesOutputEvaluation ({ messages, servers, hasTools }, response) {
+function getResponsesOutputEvaluation ({ messages, servers }, response) {
   // The input calls first, so that the servers are numbered in the order of the conversation.
-  const outputServers = servers?.fork(hasTools ? undefined : collectHostedServers(response?.tools))
+  const outputServers = servers?.fork()
   const output = getResponsesOutputMessages(response, outputServers)
   if (output.length) return createEvaluation([...messages, ...output], outputServers)
 }
