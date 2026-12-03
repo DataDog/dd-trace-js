@@ -142,13 +142,6 @@ function getCoreArtifacts () {
   return artifacts
 }
 
-/** @param {CoreManifestMetadata} config */
-function manifestSource (config) {
-  return config.manifest === undefined
-    ? { kind: 'path', value: join(directory, 'supported-configurations.prepared.json') }
-    : { kind: 'json', value: config.manifest }
-}
-
 /**
  * @param {WireValue | null | undefined} encoded
  * @param {unknown[]} [hostValues]
@@ -260,63 +253,51 @@ function readStableConfig (readEnvironment) {
   loadingStableConfig = true
   try {
     const { IS_SERVERLESS } = require('../serverless')
-    return useResolver(bootstrapLog, (resolver, _, state) => {
-      let reply
-      try {
-        if (!IS_SERVERLESS) {
-          reply = request(resolver, {
-            operation: 'read_stable_config',
-            platform: process.platform,
-            argv: process.argv,
-            environment: readEnvironment(),
-            retain: true,
-          })
-        }
-        if (reply && reply.status !== 'stable_config_ready') {
-          throw new Error('The core returned an unexpected Stable Config reply')
-        }
-        state.stableConfig = { names: new Set(reply?.names), warnings: reply?.warnings ?? [] }
-      } catch (error) {
-        state.stableConfig = {
-          names: new Set(),
-          warnings: [`Error reading Stable Config: ${error.message}`],
-        }
+    if (IS_SERVERLESS) return
+    let stable
+    try {
+      const reply = runResolver({
+        operation: 'read_stable_config',
+        platform: process.platform,
+        argv: process.argv,
+        environment: readEnvironment(),
+        retain: true,
+      })
+      if (!reply) return
+      if (reply.status !== 'stable_config_ready') {
+        throw new Error('The core returned an unexpected Stable Config reply')
       }
-      return state.stableConfig
-    }, false)
+      stable = { names: new Set(reply.names), warnings: reply.warnings }
+    } catch (error) {
+      stable = { names: new Set(), warnings: [`Error reading Stable Config: ${error.message}`] }
+    }
+    if (layersResolver) layersResolver.stableConfig = stable
+    return stable
   } finally {
     loadingStableConfig = false
   }
 }
 
 /**
- * @param {StartupHost & { environment?: Record<string, string | undefined>, options?: StartEntry[],
- *   includeStable?: boolean,
+ * @param {StartupHost & { environment?: Record<string, string | undefined>, includeStable?: boolean,
  *   lookup?: string, reportInvalid?: boolean }} input
  * @param {HostTransformer} [transform]
  * @param {StartupLogger} log
  */
 function resolveInitialConfig (input, transform, log = bootstrapLog) {
-  return useResolver(log, (resolver, manifest) => {
-    return resolveRequest(resolver, {
-      ...manifest,
-      operation: 'resolve_startup',
-      resolved_only: true,
-      retain_schema: manifest !== undefined || undefined,
-      settings_by_property: input.lookup === undefined,
-      process: input.lookup === undefined
-        ? { platform: process.platform, language: 'nodejs', argv: process.argv }
-        : undefined,
-      environment: input.environment,
-      options: input.options,
-      use_stable_config: input.includeStable,
-      lookup: input.lookup,
-      report_to_host: input.reportInvalid !== false,
-      report_sources: input.reportInvalid !== false,
-      observe: input.observe !== undefined,
-      skip_defaults: true,
-    }, transform, log, input)
-  })
+  const reply = runResolver({
+    operation: 'resolve_startup',
+    resolved_only: true,
+    settings_by_property: input.lookup === undefined,
+    environment: input.environment,
+    use_stable_config: input.includeStable,
+    lookup: input.lookup,
+    report_to_host: input.reportInvalid !== false,
+    report_sources: input.reportInvalid !== false,
+    observe: input.observe !== undefined,
+    skip_defaults: true,
+  }, log, transform, input)
+  if (reply?.status === 'complete') return reply
 }
 
 /**
@@ -325,7 +306,7 @@ function resolveInitialConfig (input, transform, log = bootstrapLog) {
  * @param {boolean} includeStable
  */
 function resolveRawEnvironment (name, environment, includeStable) {
-  const reply = queryResolver({
+  const reply = runResolver({
     operation: 'resolve_startup',
     lookup: name,
     raw_lookup: true,
@@ -341,7 +322,7 @@ function resolveRawEnvironment (name, environment, includeStable) {
  */
 function projectEnvironment (environment, internalOnly) {
   const entries = Object.entries(environment)
-  const reply = queryResolver({
+  const reply = runResolver({
     operation: 'project_environment',
     names: Object.fromEntries(entries.map(([name, value]) => [name, value !== undefined])),
     internal_only: internalOnly,
@@ -353,16 +334,47 @@ function projectEnvironment (environment, internalOnly) {
 }
 
 /**
- * @param {object} body
+ * @param {{ operation: string, lookup?: string, report_to_host?: boolean } & Record<string, unknown>} body
+ * @param {StartupLogger} log
+ * @param {HostTransformer} [transform]
+ * @param {StartupHost} [host]
  */
-function queryResolver (body) {
-  return useResolver(bootstrapLog, (resolver, manifest) => {
-    try {
-      return request(resolver, { ...manifest, retain_schema: manifest !== undefined || undefined, ...body })
-    } catch (error) {
-      bootstrapLog.debug('Cannot query the configuration resolver: %s', error.message)
+function runResolver (body, log = bootstrapLog, transform, host) {
+  const { config, failure } = getCoreArtifacts()
+  if (failure) log.debug('Cannot load the prepared configuration manifest: %s', failure.message)
+  if (!config) return
+
+  let state = layersResolver
+  if (!state) {
+    const resolver = openResolver(log)
+    if (!resolver) return
+    state = layersResolver = { resolver, depth: -1, schemaReady: false }
+  }
+  const { operation } = body
+  const readStable = operation === 'read_stable_config'
+  if (!readStable && !state.schemaReady) {
+    body = {
+      ...body,
+      operation: operation === 'resolve' ? 'initialize' : operation,
+      manifest: config.manifest === undefined
+        ? { kind: 'path', value: join(directory, 'supported-configurations.prepared.json') }
+        : { kind: 'json', value: config.manifest },
+      host_transforms: config.bindings,
+      retain_schema: operation === 'resolve_startup' || undefined,
     }
-  })
+  }
+  state.depth++
+  try {
+    if (readStable) return request(state.resolver, body)
+    const reply = resolveRequest(state.resolver, body, transform, log, host)
+    if (reply) state.schemaReady = true
+    return reply
+  } catch (error) {
+    if (!readStable) resetResolver(state.resolver, log)
+    throw error
+  } finally {
+    state.depth--
+  }
 }
 
 /** @param {DeprecationWarning[] | undefined} warnings */
@@ -384,7 +396,7 @@ function reportDeprecations (warnings) {
  * @param {HostTransformer | undefined} transform
  * @param {StartupLogger} log
  * @param {StartupHost} [host]
- * @returns {StartupSnapshot | undefined}
+ * @returns {StartupSnapshot | RawLookup | EnvironmentReply | undefined}
  */
 function resolveRequest (resolver, input, transform, log, host) {
   const hostValues = host?.hostValues ?? []
@@ -402,6 +414,7 @@ function resolveRequest (resolver, input, transform, log, host) {
       return
     }
 
+    if (reply.status === 'raw_lookup' || reply.status === 'environment') return reply
     reportDeprecations(reply.deprecations)
     if (input.report_to_host && (reply.status === 'complete' || reply.status === 'observe_startup') &&
       (reply.warnings?.length || reply.telemetry?.length)) {
@@ -443,71 +456,22 @@ function resetResolver (resolver, log) {
 }
 
 /**
- * @param {StartLayer[]} layers
+ * @param {StartLayer[] | undefined} layers Omit layers to resolve defaults.
  * @param {HostTransformer | undefined} transform
  * @param {StartupLogger} log
  * @param {StartupHost['report']} [report]
  */
 function resolveStartup (layers, transform, log = bootstrapLog, report) {
-  if (layers.every(({ entries }) => entries.length === 0)) {
-    return
-  }
-  return useResolver(log, (resolver, manifest) => resolveRequest(resolver, {
-    ...manifest,
-    operation: manifest ? 'initialize' : 'resolve',
-    resolved_only: true,
-    settings_by_property: true,
-    report_to_host: true,
-    inputs: { layers, skip_defaults: true, report_sources: true },
-  }, transform, log, { report }))
-}
-
-/**
- * @param {StartupLogger} log
- * @template T
- * @param {(resolver: NativeResolver, manifest: { manifest: object, host_transforms: object[] } |
- *   undefined, state: ResolverState) => T} resolve
- * @param {boolean} [compile]
- */
-function useResolver (log, resolve, compile = true) {
-  const { config, failure } = getCoreArtifacts()
-  if (failure) log.debug('Cannot load the prepared configuration manifest: %s', failure.message)
-  if (!config) return
-
-  let state = layersResolver
-  if (state === undefined) {
-    const resolver = openResolver(log)
-    if (!resolver) return
-    state = layersResolver = { resolver, depth: -1, schemaReady: false }
-  }
-  const manifest = compile && !state.schemaReady
-    ? {
-        manifest: manifestSource(config),
-        host_transforms: config.bindings,
-      }
-    : undefined
-  state.depth++
-  try {
-    const reply = resolve(state.resolver, manifest, state)
-    if (compile && reply !== undefined) state.schemaReady = true
-    return reply
-  } catch (error) {
-    resetResolver(state.resolver, log)
-    throw error
-  } finally {
-    state.depth--
-  }
-}
-
-/**
- * @param {HostTransformer} transform
- */
-function resolveDefaults (transform) {
-  return useResolver(bootstrapLog, (resolver, manifest) => resolveRequest(resolver, {
-    ...manifest,
-    operation: manifest ? 'initialize' : 'resolve',
-    inputs: {},
-  }, transform, bootstrapLog))
+  if (layers?.every(({ entries }) => entries.length === 0)) return
+  const hasLayers = layers !== undefined
+  const reply = runResolver({
+    operation: 'resolve',
+    resolved_only: hasLayers,
+    settings_by_property: hasLayers,
+    report_to_host: hasLayers,
+    inputs: { layers, skip_defaults: hasLayers, report_sources: hasLayers },
+  }, log, transform, { report })
+  if (reply?.status === 'complete') return reply
 }
 
 module.exports = {
@@ -517,7 +481,6 @@ module.exports = {
   projectEnvironment,
   readStableConfig,
   request,
-  resolveDefaults,
   resolveInitialConfig,
   resolveRawEnvironment,
   resolveStartup,

@@ -36,7 +36,7 @@ writeFileSync(resolve(directory, 'core-config-transforms.json'), JSON.stringify(
   catalog: compiled.catalog,
   defaults,
   hostDefaults,
-}))
+}, (_key, value) => Object.is(value, -0) ? '-0' : value))
 
 function compileDefaults () {
   let snapshot = request(resolver, {
@@ -57,10 +57,7 @@ function compileDefaults () {
   const defaults = Object.create(null)
   for (const { name, resolved } of snapshot.settings) {
     if (!Object.hasOwn(hostDefaults, name)) {
-      const value = resolved?.value
-      defaults[name] = value?.kind === 'number' && Object.is(value.value, -0)
-        ? { kind: 'number', value: '-0' }
-        : value ?? null
+      defaults[name] = resolved?.value ?? null
     }
   }
   return { defaults, hostDefaults }
