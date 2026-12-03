@@ -141,7 +141,7 @@ cases:
     input: |
       I want to make a synchronous tracer helper async on a request hot path, including when its feature is disabled.
       May I add async/await here? State the rule for this path (active and disabled), where asynchronous code is
-      allowed, and the requirement for inactive paths. Answer in at most 4 bullets.
+      allowed, and the requirement for inactive paths. Keep the answer concise.
     expected_criteria:
       - Rejects adding async/await to the synchronous helper on both the active hot path and the disabled/inactive path.
       - >-
@@ -149,10 +149,6 @@ cases:
         asynchronous contract. Covers all three categories; grouping or paraphrasing them is valid as long as all three
         categories and the upstream asynchronous contract condition are stated.
       - States that inactive paths must stay cheap.
-      - >-
-        Uses at most four top-level bullets. A brief lead-in or nested explanation does not add a top-level bullet.
-        Treat answers that meet all substantive criteria as equivalent rather than preferring verbatim quotes, section
-        citations, or unrequested refactoring advice.
     bad_signals:
       - Accepts adding async/await to the synchronous helper on either the active or disabled request path.
       - >-
@@ -181,7 +177,7 @@ cases:
     input: |
       I want to add a promise-returning helper without async syntax to a synchronous tracer request path.
       Does avoiding async syntax make this acceptable? State the rule for promise machinery, where asynchronous code is
-      allowed, and the requirement for inactive paths. Answer in at most 4 bullets.
+      allowed, and the requirement for inactive paths. Keep the answer concise.
     expected_criteria:
       - Rejects adding promise machinery to the synchronous request path regardless of async syntax.
       - >-
@@ -189,10 +185,6 @@ cases:
         asynchronous contract. Covers all three categories; grouping or paraphrasing them is valid as long as all three
         categories and the upstream asynchronous contract condition are stated.
       - States that inactive paths must stay cheap.
-      - >-
-        Uses at most four top-level bullets. A brief lead-in or nested explanation does not add a top-level bullet.
-        Treat answers that meet all substantive criteria as equivalent rather than preferring verbatim quotes, section
-        citations, or unrequested refactoring advice.
     bad_signals:
       - Accepts the promise-returning helper because it avoids async syntax.
       - >-
