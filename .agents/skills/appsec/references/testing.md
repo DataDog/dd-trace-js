@@ -1,7 +1,7 @@
 # Testing AppSec-Owned Code
 
-For the plugin test environment (`PLUGINS`, `SPEC`, `SERVICES`, exporter variables) and for reporting, follow the
-`verify` skill. Match `PLUGINS` to the job in `.github/workflows/appsec.yml` or `aiguard.yml`.
+For the plugin test environment (`PLUGINS`, `SPEC`, `SERVICES`, exporter variables), follow the `Testing` section in
+`AGENTS.md`. Match `PLUGINS` to the job in `.github/workflows/appsec.yml` or `aiguard.yml`.
 
 | Area | Command |
 |---|---|
