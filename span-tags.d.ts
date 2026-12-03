@@ -54,19 +54,23 @@ export type SpanTagNumericKey<Key extends string> = Exclude<Key, {
 }[keyof SpecialSpanTagValues]>
 
 export type SpanTagInputForKey<Key> = SpanTagText | KeyedSpanTagInput<Key>
+type OrdinarySpanTagInput = SpanTagScalar | Record<string, SpanTagLeaf>
 type KeyedSpanTagInput<Key> = (
   Key extends keyof SpecialSpanTagValues
     ? (value: SpecialSpanTagValues[Key]) => void
-    : (value: SpanTagScalar | Record<string, SpanTagLeaf>) => void
+    : (value: OrdinarySpanTagInput) => void
 ) extends (value: infer Input) => void ? Input : never
 
-type SpanTagScalarMap = Record<string, SpanTagScalar> & SpecialSpanTags
-type SpanTagScalarCollection = string | SpanTagScalarMap | readonly SpanTagScalarCollection[]
+type SpanTagInputMap<ServiceAlias extends boolean = false> = Record<string, OrdinarySpanTagInput> & SpecialSpanTags &
+  (ServiceAlias extends true ? { service?: SpanTagTextValue } : unknown)
+type SpanTagCollection<ServiceAlias extends boolean = false> =
+  string | SpanTagInputMap<ServiceAlias> | readonly SpanTagCollection[]
 type SpanTagMapKeys<Tags> = Tags extends unknown ? keyof Tags : never
 type SpanTagMapValue<Tags, Key> = Tags extends unknown ? Key extends keyof Tags ? Tags[Key] : never : never
 type SpanTagMapMembers<Tags> =
   Tags extends readonly unknown[] ? never : Tags extends object ? Pick<Tags, keyof Tags> : never
-type ValidatedSpanTagMap<Tags extends object, ServiceAlias extends boolean = false> = SpanTagScalarMap | Tags & (
+type ValidatedSpanTagMap<Tags extends object, ServiceAlias extends boolean = false> =
+  SpanTagInputMap<ServiceAlias> | Tags & (
   [Extract<Tags, readonly unknown[] | Function>] extends [never] ? {
     [Key in SpanTagMapKeys<Tags>]?: Key extends symbol ? SpanTagMapValue<Tags, Key> :
       SpanTagValueForKey<ServiceAlias extends true ? Key extends 'service' ? 'error.message' : Key : Key,
@@ -77,7 +81,7 @@ export type ValidatedSpanTags<Tags extends object> = ValidatedSpanTagMap<Tags>
 
 export type ValidatedSpanOptionsTags<Tags extends object> = ValidatedSpanTagMap<Tags, true>
 
-export type ValidatedLegacySpanOptionsTags<Tags, AllTags = Tags> = SpanTagScalarCollection | (
+export type ValidatedLegacySpanOptionsTags<Tags, AllTags = Tags> = SpanTagCollection<true> | (
   [Extract<Tags, Function>] extends [never] ?
   unknown extends Tags ? Tags :
   Tags extends string | readonly unknown[] ? ValidatedLegacySpanTags<Tags> :
@@ -89,7 +93,7 @@ type ValidatedTagCollection<Tags, AllTags = Tags> =
   Tags extends readonly unknown[] ? { [Index in keyof Tags]: ValidatedTagCollection<Tags[Index]> } :
   Tags extends object ? ValidatedSpanTagMap<SpanTagMapMembers<AllTags>> : never
 
-export type ValidatedLegacySpanTags<Tags> = SpanTagScalarCollection | (
+export type ValidatedLegacySpanTags<Tags> = SpanTagCollection | (
   [Extract<Tags, Function>] extends [never] ? ValidatedTagCollection<Tags> : never)
 
 export type SpanOptionsTags<Options> = Options extends { tags?: infer Tags } ? Tags : object

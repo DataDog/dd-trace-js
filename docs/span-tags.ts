@@ -1163,7 +1163,7 @@ function forwardMetricMaps<Key extends 'cpu' | 'memory'> (tags: Record<Key, numb
   tracerV5.wrap('metrics', () => ({ tags }), () => 1)
 }
 
-function forwardPrefixedMetrics<Key extends `metrics.${string}`> (tags: Record<Key, number>) {
+function forwardPrefixedTags<Key extends `metrics.${string}`> (tags: Record<Key, number | { unit: string }>) {
   span.addTags(tags)
   v5Span.addTags(tags)
   tracer.init({ tags })
@@ -1176,6 +1176,7 @@ function forwardPrefixedMetrics<Key extends `metrics.${string}`> (tags: Record<K
   tracerV5.wrap('metrics', { tags }, () => 1)
   tracer.wrap('metrics', () => ({ tags }), () => 1)
   tracerV5.wrap('metrics', () => ({ tags }), () => 1)
+  tracerV5.startSpan('metrics', { tags: [tags] })
 }
 
 function forwardScalarMaps<Tags extends Record<string, string | number | boolean | Buffer | URL | null | undefined>> (
@@ -1196,8 +1197,15 @@ function forwardScalarMaps<Tags extends Record<string, string | number | boolean
 }
 
 void forwardMetricMaps
-void forwardPrefixedMetrics
+void forwardPrefixedTags
 void forwardScalarMaps
+
+function forwardFlatTagOptions<Options extends { tags: { branch: { id: number } } }> (options: Options) {
+  tracer.wrap('test', () => options, () => 1)
+  tracerV5.wrap('test', () => options, () => 1)
+}
+
+void forwardFlatTagOptions
 
 function forwardOptionalTagOptions<Options extends { tags?: Record<string, string> }> (options: Options) {
   tracer.startSpan('optional', options)
