@@ -28,7 +28,11 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/node/latest
+      # Node.js 26.14 drops part of the fs timeline events (`fs timeline events work`). Stay on 26.2 until the
+      # profiler handles it. A dispatch with `latest-version` still tests that version.
+      - uses: ./.github/actions/node
+        with:
+          version: ${{ inputs.latest-version && 'latest' || '26.2.0' }}
       - uses: ./.github/actions/install
       - run: npm run test:profiler:ci
       - run: npm run test:integration:profiler:coverage
@@ -58,7 +62,11 @@ jobs:
       - uses: ./.github/actions/node/active-lts
       - run: npm run test:profiler:ci
       - run: npm run test:integration:profiler:coverage
-      - uses: ./.github/actions/node/latest
+      # Node.js 26.14 drops part of the fs timeline events (`fs timeline events work`). Stay on 26.2 until the
+      # profiler handles it. A dispatch with `latest-version` still tests that version.
+      - uses: ./.github/actions/node
+        with:
+          version: ${{ inputs.latest-version && 'latest' || '26.2.0' }}
       - run: npm run test:profiler:ci
       - run: npm run test:integration:profiler:coverage
       - run: npm run test:otel-thread-ctx

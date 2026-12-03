@@ -158,16 +158,12 @@ withVersions('passport', 'passport', version => {
 
       const res = await httpRequest.get(`http://localhost:${port}/`, { headers: { cookie } })
 
-      const abortController = new AbortController()
-      abortController.abort()
-
       assert.strictEqual(res.status, 403)
       assert.strictEqual(res.data, 'Blocked')
       sinon.assert.calledOnce(subscriberStub)
-      sinon.assert.calledWith(subscriberStub, {
-        user: { id: 'uuid_42', username: 'test', password: '1234', email: 'testuser@ddog.com' },
-        abortController,
-      })
+      const { user, abortController } = subscriberStub.firstCall.args[0]
+      assert.deepStrictEqual(user, { id: 'uuid_42', username: 'test', password: '1234', email: 'testuser@ddog.com' })
+      assert.strictEqual(abortController.signal.aborted, true)
     })
   })
 })
