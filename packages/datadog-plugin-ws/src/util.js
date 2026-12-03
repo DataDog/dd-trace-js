@@ -4,6 +4,8 @@ const { readDatadogTraceId, readTraceparent } = require('../../dd-trace/src/carr
 const DatadogSpanContext = require('../../dd-trace/src/opentracing/span_context')
 
 const TRACE_ID_UPPER_TAG = '_dd.p.tid'
+const QUERY_TRACE_PARAM = 'dd-trace'
+const QUERY_TRACE_PARAM_PREFIX = `${QUERY_TRACE_PARAM}=`
 
 // WeakMap to store message counters per socket without mutating the socket object
 const socketCounters = new WeakMap()
@@ -39,6 +41,34 @@ function createWebSocketSpanContext (spanContext) {
  */
 function hasTraceHeaders (headers) {
   return !!(headers && (readDatadogTraceId(headers) || readTraceparent(headers)))
+}
+
+/**
+ * Reads W3C trace context from the `dd-trace` query parameter of a handshake request target.
+ * Browsers cannot set headers on WebSocket handshakes, so clients send
+ * `traceparent:<value>\ntracestate:<value>` percent-encoded in the query string instead.
+ * @param {string} url - The request target, such as `/path?dd-trace=...`
+ * @returns {{ traceparent?: string, tracestate?: string } | undefined}
+ */
+function getQueryTraceCarrier (url) {
+  const queryStart = url.indexOf('?')
+  // Skip parsing for the common case of a query string without trace context.
+  if (queryStart === -1 || !url.includes(QUERY_TRACE_PARAM_PREFIX, queryStart)) return
+
+  const value = new URLSearchParams(url.slice(queryStart + 1)).get(QUERY_TRACE_PARAM)
+  if (!value) return
+
+  let carrier
+  for (const line of value.split('\n')) {
+    const separator = line.indexOf(':')
+    if (separator === -1) continue
+    const key = line.slice(0, separator)
+    if (key === 'traceparent' || key === 'tracestate') {
+      carrier ??= {}
+      carrier[key] = line.slice(separator + 1)
+    }
+  }
+  return carrier
 }
 
 /**
@@ -128,6 +158,7 @@ function hasDistributedTracingContext (spanContext, socket) {
 
 module.exports = {
   createWebSocketSpanContext,
+  getQueryTraceCarrier,
   hasTraceHeaders,
   initWebSocketMessageCounters,
   incrementWebSocketCounter,
