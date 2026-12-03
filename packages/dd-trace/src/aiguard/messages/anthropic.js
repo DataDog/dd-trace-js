@@ -5,7 +5,7 @@ const { FILE_FALLBACK, IMAGE_FALLBACK, stringifyOrEmpty } = require('./utils')
  * Converts an Anthropic image block to an `image_url` content part.
  *
  * @param {object} block
- * @returns {{type: 'image_url', image_url: {url: string}}|undefined}
+ * @returns {{type: 'image_url', image_url: {url: string}}|void}
  */
 function convertAnthropicImageBlock (block) {
   const source = block.source
@@ -36,6 +36,8 @@ function extractDocumentSource (source) {
     if (typeof source.content === 'string') return source.content
     if (Array.isArray(source.content)) return convertAnthropicBlocksToContent(source.content)
   }
+  // eslint-disable-next-line unicorn/no-useless-undefined
+  return undefined
 }
 
 /**
@@ -97,7 +99,7 @@ function appendContent (items, content) {
  * AI Guard. Unknown block types fall through to a best-effort `text`-field extraction;
  * purely structural blocks without a `text` field are dropped silently.
  *
- * @param {Array<object>} blocks
+ * @param {Array<object>|undefined} blocks
  * @returns {Array<object>}
  */
 function walkContentBlocks (blocks) {
@@ -229,7 +231,7 @@ function hasImageParts (parts) {
  * Converts Anthropic top-level `system` to a normalized system message.
  *
  * @param {string|Array<object>|undefined} system
- * @returns {{role: 'system', content: string|Array<object>}|undefined}
+ * @returns {{role: 'system', content: string|Array<object>}|void}
  */
 function convertAnthropicSystem (system) {
   if (typeof system === 'string') {
@@ -265,7 +267,7 @@ function convertAnthropicToolResultContent (content) {
 }
 
 /**
- * @param {unknown} content
+ * @param {string|Record<string, unknown>|null|undefined} content
  */
 function convertServerToolResultContent (content) {
   if (typeof content === 'string') return content || '[tool result]'
@@ -369,7 +371,7 @@ function convertContentSegment (role, blocks) {
  * and chronology instead of the instruction being folded into (and mis-scored as) user/assistant
  * text. See {@link convertContentSegment} for how each surrounding segment is converted.
  *
- * @param {{role: string, content: string|Array<object>}} message
+ * @param {{role: string, content?: string|Array<object>}} message
  * @returns {Array<object>}
  */
 function convertAnthropicMessage (message) {
@@ -408,7 +410,7 @@ function getMessagesInputMessages (callArgs) {
   if (!Array.isArray(raw)) return
 
   const result = []
-  const system = convertAnthropicSystem(callArgs.system)
+  const system = convertAnthropicSystem(/** @type {NonNullable<typeof callArgs>} */ (callArgs).system)
   if (system) result.push(system)
 
   for (const message of raw) {
@@ -442,6 +444,7 @@ function getMessagesOutputMessages (body) {
  * @returns {Array<object>}
  */
 function getStreamedMessagesOutputMessages (events) {
+  /** @type {{ role: string, content?: Array<object> }|undefined} */
   let message
   let contentBlocks
   // Keyed by block, not by index: distinct indices can resolve to one block, and a second

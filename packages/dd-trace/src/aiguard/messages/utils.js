@@ -16,6 +16,8 @@ function stringifyIfNeeded (value) {
     return JSON.stringify(value)
   } catch (error) {
     log.debug('AIGuard: dropping an unserializable message field: %s', error?.message)
+    // eslint-disable-next-line unicorn/no-useless-undefined
+    return undefined
   }
 }
 
