@@ -31,7 +31,7 @@ class DatadogTracer extends Tracer {
 
   constructor (config, prioritySampler) {
     super(config, prioritySampler)
-    this.#dataStreamsEnabled = Boolean(config.dsmEnabled)
+    this.#dataStreamsEnabled = config.dsmEnabled
     this._dataStreamsProcessor = new DataStreamsProcessor(config)
     this._dataStreamsManager = new DataStreamsManager(this._dataStreamsProcessor)
     this.dataStreamsCheckpointer = new DataStreamsCheckpointer(this)
