@@ -1,7 +1,5 @@
 'use strict'
 
-const applyMajorOverrides = require('./major-overrides')
-
 /**
  * @typedef {import('./helper').SupportedConfigurationsJson} SupportedConfigurationsJson
  * @typedef {import('./helper').SupportedConfigurationEntry} SupportedConfigurationEntry
@@ -20,12 +18,10 @@ const applyMajorOverrides = require('./major-overrides')
  */
 
 /**
- * @param {SupportedConfigurationsJson} source A freshly loaded manifest.
- * @param {number} major
+ * @param {SupportedConfigurationsJson} source
  */
-function prepareManifest (source, major) {
+function prepareManifest (source) {
   const { supportedConfigurations } = source
-  applyMajorOverrides(supportedConfigurations, major)
 
   /** @type {Map<string, HostTransform>} */
   const hostTransforms = new Map()

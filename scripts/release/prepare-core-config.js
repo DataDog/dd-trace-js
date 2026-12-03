@@ -6,26 +6,32 @@ const { resolve } = require('node:path')
 const prepareManifest = require('../../packages/dd-trace/src/config/prepare-core-manifest')
 const { request } = require('../../packages/dd-trace/src/config/startup')
 const WasmConfigResolver = require('../../packages/dd-trace/src/config/wasm-resolver')
-const { DD_MAJOR } = require('../../version')
+const { version } = require('../../package.json')
+
+const applyMajorOverrides = require('./major-overrides')
 
 const directory = resolve(__dirname, '../../packages/dd-trace/src/config')
 const resolver = new WasmConfigResolver()
-const source = JSON.parse(readFileSync(resolve(directory, 'supported-configurations.json'), 'utf8'))
-const { manifest, hostTransforms } = prepareManifest(source, DD_MAJOR)
+const major = Number(version.split('.', 1)[0])
+const sourcePath = resolve(directory, 'supported-configurations.json')
+const source = JSON.parse(readFileSync(sourcePath, 'utf8'))
+applyMajorOverrides(source, major)
+const { manifest, hostTransforms } = prepareManifest(source)
 
 const manifestPath = resolve(directory, 'supported-configurations.prepared.json')
-writeFileSync(manifestPath, JSON.stringify(manifest))
+const prepared = JSON.stringify(manifest)
 const compiled = request(resolver, {
   operation: 'compile',
-  manifest: { kind: 'path', value: manifestPath },
+  manifest: { kind: 'json', value: prepared },
   host_transforms: hostTransforms,
 })
 if (compiled.status !== 'schema') {
   throw new Error('The core did not return a compiled schema')
 }
 const { defaults, hostDefaults } = compileDefaults()
+if (major < 7) writeFileSync(sourcePath, JSON.stringify(source, null, 2) + '\n')
+writeFileSync(manifestPath, prepared)
 writeFileSync(resolve(directory, 'core-config-transforms.json'), JSON.stringify({
-  major: DD_MAJOR,
   bindings: hostTransforms,
   catalog: compiled.catalog,
   defaults,

@@ -2,14 +2,13 @@
 
 const util = require('util')
 
-const { DD_MAJOR } = require('../../../../version')
 const {
   transformers,
   telemetryTransformers,
   setWarnInvalidValue,
 } = require('./parsers')
 const { decodeValue, getCoreArtifacts, resolveDefaults } = require('./startup')
-const core = getCoreArtifacts(DD_MAJOR).config
+const core = getCoreArtifacts().config
 const catalog = core?.catalog
 
 /** @param {string} name */
@@ -185,7 +184,7 @@ function reportConfiguration ({ warnings, telemetry }, logger, hostValues, origi
 
 const preparedDefaults = core?.defaults
 if (preparedDefaults === undefined) {
-  const snapshot = resolveDefaults(DD_MAJOR, (name, value, origin) => {
+  const snapshot = resolveDefaults((name, value, origin) => {
     const transform = getTransformer(name)
     return transform ? transform(value, name, origin) : value
   })

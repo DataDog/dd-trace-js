@@ -24,7 +24,6 @@
  * @property {Record<string, SupportedConfigurationEntry[]>} [programmaticConfigurations]
  */
 
-const { DD_MAJOR } = require('../../../../version')
 const {
   decodeValue,
   getCoreArtifacts,
@@ -33,7 +32,7 @@ const {
   resolveInitialConfig,
   resolveRawEnvironment,
 } = require('./startup')
-const catalog = getCoreArtifacts(DD_MAJOR).config?.catalog
+const catalog = getCoreArtifacts().config?.catalog
 const settings = catalog?.settings ?? {}
 const aliasToCanonical = catalog?.env_aliases ?? {}
 
@@ -55,7 +54,7 @@ function getStartupEnvironment () {
 }
 
 function getStableConfig () {
-  return readStableConfig(DD_MAJOR, getStartupEnvironment)
+  return readStableConfig(getStartupEnvironment)
 }
 
 /**
@@ -114,7 +113,7 @@ function resolveEnvironment (name, environment, includeStable, reportInvalid) {
   const definition = settings[canonical]
   if (!definition) return
   const input = { lookup: name, environment, includeStable, reportInvalid }
-  const snapshot = resolveInitialConfig(input, DD_MAJOR, (key, parsed, origin) => {
+  const snapshot = resolveInitialConfig(input, (key, parsed, origin) => {
     const { transformers } = require('./parsers')
     const transform = /** @type {import('./config-types').ConfigurationOption['transformer']} */ (
       transformers[definition.transform]
@@ -169,7 +168,7 @@ function lookupConfiguration (name, reportInvalid) {
  */
 function getRegisteredDefault (name) {
   const canonical = aliasToCanonical[name] ?? name
-  const encoded = getCoreArtifacts(DD_MAJOR).config?.defaults?.[canonical]
+  const encoded = getCoreArtifacts().config?.defaults?.[canonical]
   if (encoded !== undefined) {
     return decodeValue(encoded)
   }
@@ -260,7 +259,7 @@ module.exports = {
    * @returns {TracerEnv} The environment variables
    */
   getEnvironmentVariables (source = process.env, internalOnly = false) {
-    return projectEnvironment(source, internalOnly, DD_MAJOR) ?? (internalOnly ? {} : { ...source })
+    return projectEnvironment(source, internalOnly) ?? (internalOnly ? {} : { ...source })
   },
 
   getEnvironmentVariable (name) {
@@ -268,7 +267,7 @@ module.exports = {
     const raw = process.env[name]
     if (raw !== undefined) return raw
     const environment = lookupEnvironment(name, raw, settings[name]?.aliases)
-    if (environment) return resolveRawEnvironment(name, environment, false, DD_MAJOR)?.value
+    if (environment) return resolveRawEnvironment(name, environment, false)?.value
   },
 
   /**
@@ -287,7 +286,7 @@ module.exports = {
     if (raw !== undefined && !includeStable) return name
     const environment = lookupEnvironment(name, raw, aliases)
     if (environment || includeStable) {
-      return resolveRawEnvironment(name, environment, includeStable, DD_MAJOR)?.name
+      return resolveRawEnvironment(name, environment, includeStable)?.name
     }
   },
 

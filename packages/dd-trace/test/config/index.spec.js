@@ -21,6 +21,7 @@ const exporters = require('../../../../ext/exporters')
 const { defaults } = require('../../src/config/defaults')
 const { getEnvironmentVariable, getEnvironmentVariables } = require('../../src/config/helper')
 const { assertObjectContains } = require('../../../../integration-tests/helpers')
+const applyMajorOverrides = require('../../../../scripts/release/major-overrides')
 const { DD_MAJOR } = require('../../../../version')
 const telemetryMetrics = require('../../src/telemetry/metrics')
 const { getDynamicAtrBuckets } = require('../../src/ci-visibility/dynamic-atr-retries')
@@ -79,14 +80,22 @@ describe('Config', () => {
 
     const loadServerless = proxyquire.noPreserveCache()
     const serverless = loadServerless('../../src/serverless', {})
+    const stubs = { '../serverless': serverless }
+    if (ddMajor !== DD_MAJOR) {
+      const source = structuredClone(require('../../src/config/supported-configurations.json'))
+      applyMajorOverrides(source, ddMajor)
+      stubs['./supported-configurations.json'] = source
+      stubs['node:fs'] = {
+        readFileSync () {
+          throw Object.assign(new Error('Use the release fixture manifest'), { code: 'ENOENT' })
+        },
+      }
+    }
     const loadStartup = proxyquire.noPreserveCache()
-    const startup = loadStartup('../../src/config/startup', {
-      '../serverless': serverless,
-    })
+    const startup = loadStartup('../../src/config/startup', stubs)
     const loadHelper = proxyquire.noPreserveCache()
     const configHelper = loadHelper('../../src/config/helper', {
       './startup': startup,
-      '../../../../version': { DD_MAJOR: ddMajor },
     })
     log = proxyquire('../../src/log', { '../config/helper': configHelper })
     sinon.spy(log, 'info')
@@ -95,15 +104,11 @@ describe('Config', () => {
     logWriter = { warn: sinon.stub() }
     const loadParsers = proxyquire.noPreserveCache()
     const parsers = loadParsers('../../src/config/parsers', {})
-    const loadSupportedConfigurations = proxyquire.noPreserveCache()
-    const supportedConfigurations = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
     const loadDefaults = proxyquire.noPreserveCache()
     const configDefaults = loadDefaults('../../src/config/defaults', {
-      './supported-configurations.json': supportedConfigurations,
       '../log': log,
       './parsers': parsers,
       './startup': startup,
-      '../../../../version': { DD_MAJOR: ddMajor },
     })
     const loadConfig = proxyquire.noPreserveCache()
     const createConfig = loadConfig('../../src/config', {
@@ -117,7 +122,6 @@ describe('Config', () => {
       './startup': startup,
       ...(logChannels && { '../log/channels': logChannels }),
       '../pkg': pkg,
-      '../../../../version': { DD_MAJOR: ddMajor },
     })
     return createConfig(options)
   }
@@ -269,50 +273,6 @@ describe('Config', () => {
         () => helper.getEnvironmentVariable('DD_PROFILING_EXPERIMENTAL_CPU_ENABLED'),
         /Missing DD_PROFILING_EXPERIMENTAL_CPU_ENABLED env\/configuration in "supported-configurations.json" file./
       )
-    })
-
-    itV6Filter('applyMajorOverrides is idempotent on the same supportedConfigurations object', () => {
-      const loadSupportedConfigurations = proxyquire.noPreserveCache()
-      const fresh = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
-      const loadMajorOverrides = proxyquire.noPreserveCache()
-      const applyMajorOverrides = loadMajorOverrides('../../src/config/major-overrides', {})
-      const supported = fresh.supportedConfigurations
-      assert.ok('DD_PROFILING_EXPERIMENTAL_CPU_ENABLED' in supported)
-      supported.DD_PROFILING_CPU_ENABLED[0].aliases.push('DD_PROFILING_TEST_ALIAS')
-      applyMajorOverrides(supported, 6)
-      assert.strictEqual('DD_PROFILING_EXPERIMENTAL_CPU_ENABLED' in supported, false)
-      assert.strictEqual('DD_TRACE_EXPERIMENTAL_B3_ENABLED' in supported, false)
-      assert.strictEqual('DD_TRACE_EXPERIMENTAL_RUNTIME_ID_ENABLED' in supported, false)
-      const cpuEntry = supported.DD_PROFILING_CPU_ENABLED[0]
-      assert.ok(
-        !cpuEntry.aliases?.some((alias) => alias.startsWith('DD_PROFILING_EXPERIMENTAL_')),
-        `Got: ${inspect(cpuEntry.aliases)}`
-      )
-      assert.deepStrictEqual(cpuEntry.aliases, ['DD_PROFILING_TEST_ALIAS'])
-      const runtimeIdEntry = supported.DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED[0]
-      assert.strictEqual(runtimeIdEntry.aliases, undefined)
-
-      const beforeKeyCount = Object.keys(supported).length
-      applyMajorOverrides(supported, 6)
-      assert.strictEqual(Object.keys(supported).length, beforeKeyCount)
-    })
-
-    it('applyMajorOverrides is idempotent for v5 security controls', () => {
-      const loadSupportedConfigurations = proxyquire.noPreserveCache()
-      const fresh = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
-      const loadMajorOverrides = proxyquire.noPreserveCache()
-      const applyMajorOverrides = loadMajorOverrides('../../src/config/major-overrides', {})
-      const supported = fresh.supportedConfigurations
-      const iastEntry = supported.DD_IAST_SECURITY_CONTROLS_CONFIGURATION[0]
-
-      applyMajorOverrides(supported, 5)
-      applyMajorOverrides(supported, 5)
-
-      assert.deepStrictEqual(iastEntry.configurationNames, [
-        'iast.securityControlsConfiguration',
-        'experimental.iast.securityControlsConfiguration',
-      ])
-      assert.strictEqual(iastEntry.internalPropertyName, undefined)
     })
 
     it('does not retain any internalPropertyName entries in supported-configurations.json', () => {
@@ -3892,19 +3852,19 @@ describe('Config', () => {
     })
   })
 
-  it('should accept legacy "b3 single header" propagation style', () => {
-    process.env.DD_TRACE_PROPAGATION_STYLE = 'B3 single header'
+  for (const name of ['DD_TRACE_PROPAGATION_STYLE', 'OTEL_PROPAGATORS']) {
+    it(`uses the release propagation spelling for ${name}`, () => {
+      process.env[name] = 'B3 single header'
 
-    const config = getConfig()
+      const v5 = getConfig(undefined, { ddMajor: 5 })
+      assert.deepStrictEqual(v5.tracePropagationStyle.extract, ['b3 single header'])
+      assert.deepStrictEqual(v5.tracePropagationStyle.inject, ['b3 single header'])
 
-    if (DD_MAJOR < 6) {
-      assert.deepStrictEqual(config.tracePropagationStyle.extract, ['b3 single header'])
-      assert.deepStrictEqual(config.tracePropagationStyle.inject, ['b3 single header'])
-    } else {
-      assert.deepStrictEqual(config.tracePropagationStyle.extract, ['b3'])
-      assert.deepStrictEqual(config.tracePropagationStyle.inject, ['b3'])
-    }
-  })
+      const v6 = getConfig(undefined, { ddMajor: 6 })
+      assert.deepStrictEqual(v6.tracePropagationStyle.extract, ['b3'])
+      assert.deepStrictEqual(v6.tracePropagationStyle.inject, ['b3'])
+    })
+  }
 
   it('should prioritize specific propagation style over shared propagation style env vars', () => {
     process.env.DD_TRACE_PROPAGATION_STYLE_EXTRACT = 'datadog,tracecontext'
@@ -8481,7 +8441,6 @@ rules:
         './supported-configurations.json': supportedConfigurations,
         '../log': log,
         './parsers': parsers,
-        '../../../../version': { DD_MAJOR },
       })
       const loadHelper = proxyquire.noPreserveCache()
       const configHelper = loadHelper('../../src/config/helper', {
@@ -8498,7 +8457,6 @@ rules:
         'node:fs': fs,
         './helper': configHelper,
         '../pkg': pkg,
-        '../../../../version': { DD_MAJOR },
         '../../../../vendor/dist/crypto-randomuuid': uuid,
       })
     }

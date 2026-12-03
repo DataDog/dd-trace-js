@@ -9,7 +9,7 @@ const exporters = require('../../../../ext/exporters')
 const createRfdc = require('../../../../vendor/dist/rfdc')
 const uuid = require('../../../../vendor/dist/crypto-randomuuid') // we need to keep the old uuid dep because of cypress
 const set = require('../../../datadog-core/src/utils/src/set')
-const { DD_MAJOR, NODE_MAJOR } = require('../../../../version')
+const { NODE_MAJOR } = require('../../../../version')
 const log = require('../log')
 const { errorChannel, errorRecordChannel, warnChannel } = require('../log/channels')
 const { warn } = require('../log/writer')
@@ -430,7 +430,7 @@ class Config extends ConfigBase {
       originalOptions,
       report: reportConfiguration,
       observe,
-    }, DD_MAJOR, (name, value, origin, opaque, inputName) => {
+    }, (name, value, origin, opaque, inputName) => {
       if (origin === 'code' && opaque) {
         const option = /** @type {StartupOption} */ (value)
         return transformProgrammaticOption(option, origin)
@@ -489,7 +489,7 @@ class Config extends ConfigBase {
         }
       }
       const snapshot = resolveStartup(
-        [{ origin: 'remote_config', entries }], DD_MAJOR, transformEnvironment, log, reportConfiguration
+        [{ origin: 'remote_config', entries }], transformEnvironment, log, reportConfiguration
       )
       if (snapshot) {
         this.#applyStartupSnapshot(snapshot)
@@ -733,10 +733,10 @@ class Config extends ConfigBase {
       } else {
         const NX_TASK_TARGET_PROJECT = getEnvironmentVariable('NX_TASK_TARGET_PROJECT')
         if (NX_TASK_TARGET_PROJECT) {
-          if (DD_MAJOR >= 6 || this.DD_ENABLE_NX_SERVICE_NAME) {
+          if (defaults.DD_ENABLE_NX_SERVICE_NAME || this.DD_ENABLE_NX_SERVICE_NAME) {
             setAndTrack(this, 'service', normalizeService(NX_TASK_TARGET_PROJECT) || 'node')
             isServiceNameInferred = true
-          } else if (DD_MAJOR < 6) {
+          } else {
             log.warn(
               // eslint-disable-next-line eslint-rules/eslint-log-printf-style
               'NX_TASK_TARGET_PROJECT is set but no service name was configured. In v6, NX_TASK_TARGET_PROJECT will ' +

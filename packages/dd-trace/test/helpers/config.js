@@ -7,8 +7,6 @@ const { join } = require('node:path')
 
 const proxyquire = require('proxyquire')
 
-const { DD_MAJOR } = require('../../../../version')
-
 function getConfigFresh (options, stubs = {}) {
   const childCountBefore = module.children.length
   const loadStartup = proxyquire.noPreserveCache()
@@ -52,7 +50,7 @@ function loadStableStartup ({ localEntries = {}, fleetEntries = {}, isServerless
     const startup = loadStartup('../../src/config/startup', {
       '../serverless': { IS_SERVERLESS: isServerless },
     })
-    startup.readStableConfig(DD_MAJOR, () => process.env)
+    startup.readStableConfig(() => process.env)
     return startup
   } finally {
     process.env = previous

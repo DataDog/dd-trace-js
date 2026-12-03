@@ -6,6 +6,7 @@ const { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSyn
 const { tmpdir } = require('node:os')
 const { dirname, join, resolve } = require('node:path')
 
+const applyMajorOverrides = require('../../../../scripts/release/major-overrides')
 const prepareManifest = require('../../src/config/prepare-core-manifest')
 const { request } = require('../../src/config/startup')
 const WasmConfigResolver = require('../../src/config/wasm-resolver')
@@ -13,7 +14,9 @@ const WasmConfigResolver = require('../../src/config/wasm-resolver')
 const sourcePath = require.resolve('../../src/config/supported-configurations.json')
 
 function prepare (major) {
-  return prepareManifest(JSON.parse(readFileSync(sourcePath, 'utf8')), major)
+  const source = JSON.parse(readFileSync(sourcePath, 'utf8'))
+  applyMajorOverrides(source, major)
+  return prepareManifest(source)
 }
 
 describe('prepare the libdatadog configuration manifest', () => {
@@ -28,6 +31,19 @@ describe('prepare the libdatadog configuration manifest', () => {
       .includes('experimental.iast.securityControlsConfiguration'))
     assert.ok(!v6.DD_IAST_SECURITY_CONTROLS_CONFIGURATION[0].configurationNames
       ?.includes('experimental.iast.securityControlsConfiguration'))
+  })
+
+  it('can apply the legacy release overlay repeatedly', () => {
+    const source = JSON.parse(readFileSync(sourcePath, 'utf8'))
+    applyMajorOverrides(source, 5)
+    const effective = structuredClone(source)
+    applyMajorOverrides(source, 5)
+    assert.deepStrictEqual(source, effective)
+    const [securityControls] = source.supportedConfigurations.DD_IAST_SECURITY_CONTROLS_CONFIGURATION
+    assert.deepStrictEqual(securityControls.configurationNames, [
+      'iast.securityControlsConfiguration',
+      'experimental.iast.securityControlsConfiguration',
+    ])
   })
 
   it('preserves regexp validation for the IAST sampling default', () => {
@@ -53,7 +69,7 @@ describe('prepare the libdatadog configuration manifest', () => {
     const source = JSON.parse(readFileSync(sourcePath, 'utf8'))
     const allowed = '(?=prod)[a-z]+'
     source.supportedConfigurations.DD_ENV[0].allowed = allowed
-    const { manifest, hostTransforms } = prepareManifest(source, 7)
+    const { manifest, hostTransforms } = prepareManifest(source)
     const resolver = new WasmConfigResolver()
     assert.throws(() => request(resolver, {
       operation: 'compile',
@@ -69,9 +85,10 @@ describe('prepare the libdatadog configuration manifest', () => {
     const configDirectory = 'packages/dd-trace/src/config'
     const files = [
       'package.json',
-      'version.js',
       script,
-      ...['major-overrides.js', 'prepare-core-manifest.js', 'startup.js', 'supported-configurations.json',
+      'scripts/release/major-overrides.js',
+      'scripts/release/config-v5-overrides.json',
+      ...['prepare-core-manifest.js', 'startup.js', 'supported-configurations.json',
         'wasm-resolver.js']
         .map(name => join(configDirectory, name)),
     ]
@@ -95,9 +112,35 @@ describe('prepare the libdatadog configuration manifest', () => {
       assert.strictEqual(withoutAddon.status, 0, withoutAddon.stderr)
       const metadata = JSON.parse(readFileSync(join(fixture, configDirectory, 'core-config-transforms.json'), 'utf8'))
       assert.deepStrictEqual(metadata.defaults.DD_TRACE_ENABLED, { kind: 'boolean', value: true })
+      assert.strictEqual(Object.hasOwn(metadata, 'major'), false)
       const manifestPath = join(fixture, configDirectory, 'supported-configurations.prepared.json')
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
       assert.strictEqual(manifest.version, '2')
+
+      const packagePath = join(fixture, 'package.json')
+      const release = JSON.parse(readFileSync(packagePath, 'utf8'))
+      release.version = '5.126.0'
+      writeFileSync(packagePath, JSON.stringify(release))
+      const legacy = runPrepack()
+      assert.strictEqual(legacy.status, 0, legacy.stderr)
+      const packagedManifestPath = join(fixture, configDirectory, 'supported-configurations.json')
+      const legacySource = JSON.parse(readFileSync(packagedManifestPath, 'utf8'))
+      assert.strictEqual(legacySource.supportedConfigurations.DD_TRACE_STARTUP_LOGS[0].default, 'false')
+      assert.ok(legacySource.supportedConfigurations.DD_PROFILING_EXPERIMENTAL_CPU_ENABLED)
+
+      const project = () => spawnSync(process.execPath, ['-e', `
+        const assert = require('node:assert/strict')
+        const { projectEnvironment } = require('./${configDirectory}/startup')
+        assert.deepStrictEqual(projectEnvironment({ DD_PROFILING_EXPERIMENTAL_CPU_ENABLED: 'true' }, true), {
+          DD_PROFILING_CPU_ENABLED: 'true',
+        })
+      `], { cwd: fixture, encoding: 'utf8' })
+      const fileBacked = project()
+      assert.strictEqual(fileBacked.status, 0, fileBacked.stderr)
+
+      rmSync(join(fixture, configDirectory, 'core-config-transforms.json'))
+      const inline = project()
+      assert.strictEqual(inline.status, 0, inline.stderr)
 
       writeFileSync(join(fixture, asset), JSON.stringify({ module: Buffer.from('invalid').toString('base64') }))
       const brokenWasm = runPrepack()
