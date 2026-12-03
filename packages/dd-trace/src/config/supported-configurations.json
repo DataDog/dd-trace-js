@@ -854,7 +854,7 @@
     ],
     "DD_CODE_COVERAGE_FLAGS": [
       {
-        "implementation": "A",
+        "implementation": "B",
         "type": "array",
         "default": null,
         "namespace": "testOptimization"
