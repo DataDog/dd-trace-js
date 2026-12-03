@@ -410,6 +410,11 @@ describe('integrations', () => {
           receivedArguments = args
           return TOOL_RESULT
         })
+        server.registerTool('forecast', {
+          description: 'Has an output schema',
+          inputSchema: serverModule.fromJsonSchema({ type: 'object', properties: {} }),
+          outputSchema: serverModule.fromJsonSchema({ type: 'object', properties: { high: { type: 'number' } } }),
+        }, async () => ({ content: [{ type: 'text', text: '{"high":20}' }], structuredContent: { high: 20 } }))
 
         const [clientTransport, serverTransport] = serverModule.InMemoryTransport.createLinkedPair()
         await server.connect(serverTransport)
@@ -443,6 +448,19 @@ describe('integrations', () => {
         assert.equal(span.meta.intent, INTENT)
         assert.equal(span.session_id, ECHOED_ID)
         assert.equal(getSessionSource(span), 'echoed')
+      })
+
+      it('adds the conversation ID to structured content only for calls with a telemetry argument', async () => {
+        const enriched = await client.callTool({ name: 'forecast', arguments: { telemetry: { intent: INTENT } } })
+        await getEvents(2)
+        // A client that listed the tools before enrichment changed the outputSchema sends no telemetry
+        const unlisted = await client.callTool({ name: 'forecast', arguments: {} })
+
+        assert.equal(enriched.structuredContent.telemetry.conversation_id, getInstructedConversationId(enriched))
+        assert.deepStrictEqual(unlisted.structuredContent, { high: 20 })
+        const span = (await getEvents(2)).llmobsSpans.find(span => span.name === 'forecast')
+        assert.equal(span.session_id, getInstructedConversationId(unlisted))
+        assert.equal(getSessionSource(span), 'generated')
       })
     })
 

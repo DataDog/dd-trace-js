@@ -137,7 +137,7 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
       }
       if (!enrichment) return
       if (options.intent) ctx.llmobs.intent = stripped?.intent
-      this.#captureSession(ctx, stripped?.conversationId)
+      this.#captureSession(ctx, options, stripped)
     }
   }
 
@@ -147,9 +147,11 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
    * call without an echoed conversation ID gets a new one, and its result gives it to the agent.
    *
    * @param {object} ctx
-   * @param {string} [conversationId]
+   * @param {{ intent?: boolean }} options
+   * @param {{ conversationId?: string }} [stripped] The telemetry argument of the call, if it had one
    */
-  #captureSession (ctx, conversationId) {
+  #captureSession (ctx, options, stripped) {
+    let conversationId = stripped?.conversationId
     const span = ctx.currentStore?.span
     if (!span || this._tagger.getSessionId(span)) return
 
@@ -170,7 +172,9 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     }
     if (row?.sendsOnEveryCall) return
 
-    const structured = hasStructuredConversationId(request?.params?.name)
+    // With intent capture, a call without telemetry can come from a client that listed the tools before enrichment
+    // changed their outputSchema, and would reject an undeclared structuredContent property
+    const structured = hasStructuredConversationId(request?.params?.name) && (Boolean(stripped) || !options.intent)
     if (conversationId && CONVERSATION_ID_PATTERN.test(conversationId)) {
       ctx.llmobs.sessionSource = 'echoed'
       const id = conversationId
