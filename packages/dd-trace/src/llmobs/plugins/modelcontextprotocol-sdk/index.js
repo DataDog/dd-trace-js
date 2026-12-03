@@ -20,12 +20,8 @@ const {
   stripTelemetry,
 } = require('./utils')
 
-// Parallel first calls of a conversation arrive together, before the agent has seen any ID
-const PENDING_CONVERSATION_ID_MS = 2000
 // The shape of IDs this integration generates, so values an agent made up are not used as sessions
 const CONVERSATION_ID_PATTERN = /^[0-9a-f]{32}$/
-/** @type {WeakMap<object, { conversationId: string, time: number }>} */
-const pendingConversationIds = new WeakMap()
 
 class McpToolCallLLMObsPlugin extends LLMObsPlugin {
   static id = 'llmobs_mcp_tool_call'
@@ -176,18 +172,14 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
 
     const structured = hasStructuredConversationId(request?.params?.name)
     if (conversationId && CONVERSATION_ID_PATTERN.test(conversationId)) {
-      if (pendingConversationIds.get(ctx.server)?.conversationId === conversationId) {
-        pendingConversationIds.delete(ctx.server)
-      }
       ctx.llmobs.sessionSource = 'echoed'
       const id = conversationId
       if (structured) ctx.transformResult = result => addConversationId(result, id, { text: false, structured })
     } else {
-      const { id, reused } = getNewConversationId(ctx.server)
+      const id = randomUUID().replaceAll('-', '')
       conversationId = id
       ctx.transformResult = result => addConversationId(result, id, { text: true, structured })
-      // Calls of other conversations on the same connection can also reuse a pending ID, so reuse stays visible
-      ctx.llmobs.sessionSource = reused ? 'reused' : 'generated'
+      ctx.llmobs.sessionSource = 'generated'
     }
     this._tagger.tagSessionId(span, conversationId)
   }
@@ -215,22 +207,6 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     const output = ctx.error ? undefined : safeStringify(ctx.result)
     this._tagger.tagTextIO(span, formatServerInput(request, extra?.mcpReq), output)
   }
-}
-
-/**
- * Reuses the ID generated for a call on the same connection that the agent has not sent back yet.
- *
- * @param {object} [server]
- * @returns {{ id: string, reused: boolean }}
- */
-function getNewConversationId (server) {
-  const now = performance.now()
-  const pending = server && pendingConversationIds.get(server)
-  if (pending && now - pending.time < PENDING_CONVERSATION_ID_MS) return { id: pending.conversationId, reused: true }
-
-  const id = randomUUID().replaceAll('-', '')
-  if (server) pendingConversationIds.set(server, { conversationId: id, time: now })
-  return { id, reused: false }
 }
 
 /**

@@ -5,7 +5,6 @@ const { createHash } = require('node:crypto')
 const path = require('node:path')
 
 const { describe, it, before, after } = require('mocha')
-const sinon = require('sinon')
 
 const { useEnv } = require('../../../../../../integration-tests/helpers')
 const { withVersions } = require('../../../setup/mocha')
@@ -256,67 +255,6 @@ describe('integrations', () => {
           assert.deepStrictEqual(result.content, [])
           const span = (await getEvents(2)).llmobsSpans.find(span => span.name === 'broken')
           assert.match(span.session_id, /^[0-9a-f]{32}$/)
-        })
-      })
-
-      describe('first calls on one connection', () => {
-        let client
-        let server
-
-        before(async () => {
-          ({ client, server } = await connect())
-        })
-
-        after(async () => {
-          await client?.close()
-          await server?.close()
-        })
-
-        it('reuses one new ID for parallel first calls', async () => {
-          const results = await Promise.all([
-            client.callTool({ name: 'weather', arguments: { city: 'Paris' } }),
-            client.callTool({ name: 'weather', arguments: { city: 'Rome' } }),
-          ])
-
-          const [first, second] = results.map(getInstructedConversationId)
-          assert.ok(first)
-          assert.equal(second, first)
-
-          const { llmobsSpans } = await getEvents(4)
-          const serverSpans = llmobsSpans.filter(span => span.name === 'weather')
-          assert.deepStrictEqual(serverSpans.map(span => span.session_id), [first, first])
-          assert.deepStrictEqual(serverSpans.map(getSessionSource).sort(), ['generated', 'reused'])
-        })
-      })
-
-      describe('a pending ID on one connection', () => {
-        let client
-        let server
-        let clock
-
-        before(async () => {
-          clock = sinon.useFakeTimers({ now: Date.now(), toFake: ['performance'] })
-          ;({ client, server } = await connect())
-        })
-
-        after(async () => {
-          clock.restore()
-          await client?.close()
-          await server?.close()
-        })
-
-        it('expires 2 seconds after it was generated, even when it was reused', async () => {
-          const first = await client.callTool({ name: 'weather', arguments: { city: 'Oslo' } })
-          await getEvents(2)
-          clock.tick(1999)
-          const second = await client.callTool({ name: 'weather', arguments: { city: 'Oslo' } })
-          assert.equal(getSessionSource(findServerToolSpan(await getEvents(2))), 'reused')
-          clock.tick(1)
-          const third = await client.callTool({ name: 'weather', arguments: { city: 'Oslo' } })
-          await getEvents(2)
-
-          assert.equal(getInstructedConversationId(second), getInstructedConversationId(first))
-          assert.notEqual(getInstructedConversationId(third), getInstructedConversationId(second))
         })
       })
 
