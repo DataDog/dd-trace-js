@@ -1,0 +1,32 @@
+# AI Guard
+
+Code: `src/aiguard/`. Integrations in `integrations/` use the `beforeResult` / `onResult` intercept contract. Blocking
+needs both `DD_AI_GUARD_BLOCK` and the server's `is_blocking_enabled`. The WAF rules in `SKILL.md` don't apply here;
+the production rules do.
+
+## Rules
+
+- Keep the fast path: `if (!ch.start.hasSubscribers && !evaluateCh.hasSubscribers)`. Wrap only when AI Guard is on.
+- Skip clones when redaction is off.
+- Before adding a framework integration, check whether the framework already calls a supported SDK (for example
+  the Vercel AI SDK).
+- Options use `DD_AI_GUARD_`, never `DD_AIGUARD_`.
+- Duplication between integrations is accepted. Don't add a shared helper layer.
+
+## Pitfalls
+
+- `parse`, `asResponse`, and `withResponse` can each be consumed. Cache the evaluation so it runs and finishes the
+  span exactly once, even when only one of them is used. Never leave a rejection the app can't observe.
+- Normalize every message part the provider supports: nested images, documents, tool calls, refusals, search
+  results. An unknown part must not become `[object Object]`. Vercel AI v7 legacy images carry `mediaType: 'image'`,
+  which a `startsWith('image/')` check drops.
+- Keep the text next to tool calls in responses, streams, and history.
+- Streams are evaluated only with `DD_AI_GUARD_ANALYZE_STREAM_RESPONSES_ENABLED`. Fail open if cloning fails, don't
+  retain the whole stream, and snapshot the arguments before a deferred evaluation.
+- MCP server identity hashes the normalized program name with the RFC keys (same as dd-trace-py). It never includes
+  paths, usernames, or versions.
+
+## Tests
+
+Cover `await`, `parse`, `asResponse`, `withResponse` with `response.text()`, and streaming, on each supported SDK
+major. Integration tests use the mocks in `integration-tests/aiguard/`.
