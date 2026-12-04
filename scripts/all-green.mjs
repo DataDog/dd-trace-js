@@ -129,7 +129,7 @@ let hasProcessingFailure = false
 
 /**
  * Download a single finished workflow run's junit and coverage artifacts, upload its junit reports
- * to Datadog per originating job, and upload its merged coverage to Codecov.
+ * to Datadog with per-job metadata, and upload its merged coverage to Codecov.
  *
  * @param {{ id: number, name: string }} run
  * @returns {Promise<void>}

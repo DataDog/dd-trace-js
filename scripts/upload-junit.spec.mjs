@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { afterEach, beforeEach, describe, it } from 'mocha'
 
-import { groupRunJunitReports, junitUploadEnv, junitUploadXpathTags, summarizeJunitUploads } from './upload-junit.mjs'
+import {
+  buildJunitReportOverride,
+  collectRunJunitReports,
+  junitUploadEnv,
+  stageRunJunitReports,
+} from './upload-junit.mjs'
 
 /**
  * @param {Record<string, string | undefined>} [props]
@@ -22,33 +28,35 @@ function report (props = {}) {
 }
 
 describe('upload-junit', () => {
-  describe('groupRunJunitReports', () => {
-    let dir
+  let dir
+  let runDir
 
-    /**
-     * @param {string} relativePath
-     * @param {string} content
-     */
-    function writeReport (relativePath, content) {
-      const path = join(dir, relativePath)
-      mkdirSync(join(path, '..'), { recursive: true })
-      writeFileSync(path, content)
-      return path
-    }
+  /**
+   * @param {string} relativePath
+   * @param {string} content
+   */
+  function writeReport (relativePath, content) {
+    const path = join(runDir, relativePath)
+    mkdirSync(join(path, '..'), { recursive: true })
+    writeFileSync(path, content)
+    return path
+  }
 
-    beforeEach(() => {
-      dir = mkdtempSync(join(tmpdir(), 'upload-junit-'))
-    })
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'upload-junit-'))
+    runDir = join(dir, '111')
+  })
 
-    afterEach(() => {
-      rmSync(dir, { force: true, recursive: true })
-    })
+  afterEach(() => {
+    rmSync(dir, { force: true, recursive: true })
+  })
 
+  describe('collectRunJunitReports', () => {
     it('returns an empty array when the run directory does not exist', () => {
-      assert.deepEqual(groupRunJunitReports(join(dir, 'missing'), '111'), [])
+      assert.deepEqual(collectRunJunitReports(join(dir, 'missing'), '111'), [])
     })
 
-    it('groups reports by run attempt and job id and decodes XML-escaped metadata', () => {
+    it('collects stamped reports and decodes XML-escaped metadata', () => {
       const a1 = writeReport('junit-a/node-20.0.0-junit.xml', report({
         GITHUB_RUN_ATTEMPT: '1',
         JOB_CHECK_RUN_ID: '1001',
@@ -57,23 +65,7 @@ describe('upload-junit', () => {
         'ci.pipeline.name': 'LLMObs &amp; AI',
         'ci.pipeline.number': '33946',
       }))
-      const a2 = writeReport('junit-a/node-22.0.0-junit.xml', report({
-        GITHUB_RUN_ATTEMPT: '1',
-        JOB_CHECK_RUN_ID: '1001',
-        DD_GITHUB_JOB_NAME: 'openai (&quot;latest&quot; &amp; esm)',
-        'ci.job.name': 'openai',
-        'ci.pipeline.name': 'LLMObs &amp; AI',
-        'ci.pipeline.number': '33946',
-      }))
       const b = writeReport('junit-b/node-22.0.0-junit.xml', report({
-        GITHUB_RUN_ATTEMPT: '1',
-        JOB_CHECK_RUN_ID: '1002',
-        DD_GITHUB_JOB_NAME: 'typesafe',
-        'ci.job.name': 'typesafe',
-        'ci.pipeline.name': 'LLMObs &amp; AI',
-        'ci.pipeline.number': '33946',
-      }))
-      const rerun = writeReport('junit-b-retry-2/node-22.0.0-junit.xml', report({
         GITHUB_RUN_ATTEMPT: '2',
         JOB_CHECK_RUN_ID: '2002',
         DD_GITHUB_JOB_NAME: 'typesafe',
@@ -82,10 +74,12 @@ describe('upload-junit', () => {
         'ci.pipeline.number': '33946',
       }))
 
-      const groups = groupRunJunitReports(dir, '111')
+      const reports = collectRunJunitReports(runDir, '111')
 
-      assert.deepEqual(new Set(groups.map(group => ({ ...group, files: new Set(group.files) }))), new Set([
+      assert.deepEqual(new Set(reports), new Set([
         {
+          path: a1,
+          reportName: 'node-20.0.0-junit',
           runId: '111',
           runAttempt: '1',
           jobId: '1001',
@@ -93,19 +87,10 @@ describe('upload-junit', () => {
           jobName: 'openai',
           workflowName: 'LLMObs & AI',
           runNumber: '33946',
-          files: new Set([a1, a2]),
         },
         {
-          runId: '111',
-          runAttempt: '1',
-          jobId: '1002',
-          jobDisplayName: 'typesafe',
-          jobName: 'typesafe',
-          workflowName: 'LLMObs & AI',
-          runNumber: '33946',
-          files: new Set([b]),
-        },
-        {
+          path: b,
+          reportName: 'node-22.0.0-junit',
           runId: '111',
           runAttempt: '2',
           jobId: '2002',
@@ -113,12 +98,11 @@ describe('upload-junit', () => {
           jobName: 'typesafe',
           workflowName: 'LLMObs & AI',
           runNumber: '33946',
-          files: new Set([rerun]),
         },
       ]))
     })
 
-    it('groups reports without a stamped job id by run attempt and keeps unstamped reports separate', () => {
+    it('keeps reports without a job id or run attempt with undefined missing fields', () => {
       const attemptOnly = writeReport('junit-a/node-22.0.0-junit.xml', report({
         GITHUB_RUN_ATTEMPT: '1',
         'ci.job.name': 'container-job',
@@ -127,11 +111,23 @@ describe('upload-junit', () => {
         JOB_CHECK_RUN_ID: '9999',
       }))
 
-      const groups = groupRunJunitReports(dir, '111')
+      const reports = collectRunJunitReports(runDir, '111')
 
-      assert.deepEqual(new Set(groups), new Set([
-        { runId: '111', runAttempt: '1', jobId: undefined, files: [attemptOnly] },
-        { runId: '111', runAttempt: undefined, jobId: undefined, files: [unstamped] },
+      assert.deepEqual(new Set(reports), new Set([
+        {
+          path: attemptOnly,
+          reportName: 'node-22.0.0-junit',
+          runId: '111',
+          runAttempt: '1',
+          jobId: undefined,
+        },
+        {
+          path: unstamped,
+          reportName: 'node-20.0.0-junit',
+          runId: '111',
+          runAttempt: undefined,
+          jobId: undefined,
+        },
       ]))
     })
 
@@ -142,15 +138,27 @@ describe('upload-junit', () => {
       writeReport('junit-a/coverage.xml', report({ GITHUB_RUN_ATTEMPT: '1' }))
       writeReport('junit-a/notes.txt', 'not a report')
 
-      assert.deepEqual(groupRunJunitReports(dir, '111'), [
-        { runId: '111', runAttempt: '1', jobId: undefined, files: [junit] },
+      assert.deepEqual(collectRunJunitReports(runDir, '111'), [
+        {
+          path: junit,
+          reportName: 'node-22.0.0-junit',
+          runId: '111',
+          runAttempt: '1',
+          jobId: undefined,
+        },
       ])
     })
   })
 
-  describe('junitUploadEnv', () => {
-    it('sets originating run and job metadata when run attempt and job id are stamped', () => {
-      assert.deepEqual(junitUploadEnv({
+  describe('buildJunitReportOverride', () => {
+    const githubEnv = {
+      GITHUB_SERVER_URL: 'https://github.com/',
+      GITHUB_REPOSITORY: 'DataDog/dd-trace-js',
+    }
+
+    it('builds full originating job metadata and base xpath tags when run attempt and job id are stamped', () => {
+      assert.deepEqual(buildJunitReportOverride({
+        reportName: 'node-22.0.0-junit',
         runId: '111',
         runAttempt: '2',
         jobId: '144212752868',
@@ -158,98 +166,167 @@ describe('upload-junit', () => {
         jobName: 'openai',
         workflowName: 'LLMObs',
         runNumber: '33946',
-      }), {
-        GITHUB_WORKFLOW: 'LLMObs',
-        GITHUB_JOB: 'openai',
-        GITHUB_RUN_ID: '111',
-        GITHUB_RUN_NUMBER: '33946',
-        JOB_CHECK_RUN_ID: '144212752868',
-        DD_GITHUB_JOB_NAME: 'openai (latest)',
-        GITHUB_RUN_ATTEMPT: '2',
+      }, githubEnv), {
+        reportName: 'node-22.0.0-junit',
+        metadata: {
+          'ci.pipeline.id': '111',
+          'ci.pipeline.url': 'https://github.com/DataDog/dd-trace-js/actions/runs/111/attempts/2',
+          'ci.pipeline.name': 'LLMObs',
+          'ci.pipeline.number': '33946',
+          'ci.job.name': 'openai',
+          'ci.job.id': '144212752868',
+          'ci.job.url': 'https://github.com/DataDog/dd-trace-js/actions/runs/111/job/144212752868',
+          '_dd.ci.env_vars': JSON.stringify({
+            GITHUB_SERVER_URL: 'https://github.com',
+            GITHUB_REPOSITORY: 'DataDog/dd-trace-js',
+            GITHUB_RUN_ID: '111',
+            GITHUB_RUN_ATTEMPT: '2',
+            DD_GITHUB_JOB_NAME: 'openai (latest)',
+          }),
+        },
+        xpathTags: {
+          'test.node_version': "/testcase/..//property[@name='node_version']/@value",
+        },
       })
     })
 
-    it('keeps optional job fields blank when only run attempt and job id are stamped', () => {
-      assert.deepEqual(junitUploadEnv({
+    it('omits optional job/pipeline tags when only run attempt and job id are stamped', () => {
+      const override = buildJunitReportOverride({
+        reportName: 'node-22.0.0-junit',
         runId: '111',
         runAttempt: '2',
         jobId: '144212752868',
-      }), {
-        GITHUB_WORKFLOW: '',
-        GITHUB_JOB: '',
-        GITHUB_RUN_ID: '111',
-        GITHUB_RUN_NUMBER: '',
-        JOB_CHECK_RUN_ID: '144212752868',
-        DD_GITHUB_JOB_NAME: '',
-        GITHUB_RUN_ATTEMPT: '2',
+      }, githubEnv)
+
+      assert.deepEqual(override.metadata, {
+        'ci.pipeline.id': '111',
+        'ci.pipeline.url': 'https://github.com/DataDog/dd-trace-js/actions/runs/111/attempts/2',
+        'ci.job.id': '144212752868',
+        'ci.job.url': 'https://github.com/DataDog/dd-trace-js/actions/runs/111/job/144212752868',
+        '_dd.ci.env_vars': JSON.stringify({
+          GITHUB_SERVER_URL: 'https://github.com',
+          GITHUB_REPOSITORY: 'DataDog/dd-trace-js',
+          GITHUB_RUN_ID: '111',
+          GITHUB_RUN_ATTEMPT: '2',
+          DD_GITHUB_JOB_NAME: '',
+        }),
+      })
+      assert.deepEqual(override.xpathTags, {
+        'test.node_version': "/testcase/..//property[@name='node_version']/@value",
       })
     })
 
-    it('sets only the run id and attempt when job id is missing', () => {
-      assert.deepEqual(junitUploadEnv({ runId: '111', runAttempt: '2', jobId: undefined }), {
-        GITHUB_WORKFLOW: '',
-        GITHUB_JOB: '',
-        GITHUB_RUN_ID: '111',
-        GITHUB_RUN_NUMBER: '',
-        JOB_CHECK_RUN_ID: '',
-        DD_GITHUB_JOB_NAME: '',
-        GITHUB_RUN_ATTEMPT: '2',
+    it('sets pipeline metadata and fallback xpath tags when job id is missing', () => {
+      const override = buildJunitReportOverride({
+        reportName: 'node-22.0.0-junit',
+        runId: '111',
+        runAttempt: '2',
+        jobId: undefined,
+      }, githubEnv)
+
+      assert.deepEqual(override.metadata, {
+        'ci.pipeline.id': '111',
+        'ci.pipeline.url': 'https://github.com/DataDog/dd-trace-js/actions/runs/111/attempts/2',
+        '_dd.ci.env_vars': JSON.stringify({
+          GITHUB_SERVER_URL: 'https://github.com',
+          GITHUB_REPOSITORY: 'DataDog/dd-trace-js',
+          GITHUB_RUN_ID: '111',
+          GITHUB_RUN_ATTEMPT: '2',
+          DD_GITHUB_JOB_NAME: '',
+        }),
       })
+      assert.equal(Object.keys(override.xpathTags).length, 6)
     })
 
-    it('leaves the run id blank for a group without a stamped attempt', () => {
-      assert.deepEqual(junitUploadEnv({ runId: '111', runAttempt: undefined, jobId: '144212752868' }), {
-        GITHUB_WORKFLOW: '',
-        GITHUB_JOB: '',
-        GITHUB_RUN_ID: '',
-        GITHUB_RUN_NUMBER: '',
-        JOB_CHECK_RUN_ID: '',
-        DD_GITHUB_JOB_NAME: '',
-      })
+    it('removes incomplete ci.pipeline.url and uses fallback xpath tags when run attempt is missing', () => {
+      const override = buildJunitReportOverride({
+        reportName: 'node-22.0.0-junit',
+        runId: '111',
+        runAttempt: undefined,
+        jobId: '144212752868',
+      }, githubEnv)
+
+      assert.equal(override.metadata, undefined)
+      assert.deepEqual(override.removeMetadataKeys, ['ci.pipeline.url'])
+      assert.equal(Object.keys(override.xpathTags).length, 6)
     })
   })
 
-  describe('junitUploadXpathTags', () => {
-    it('passes only test.node_version when originating job env metadata is stamped', () => {
-      assert.deepEqual(junitUploadXpathTags({ runAttempt: '1', jobId: '144212752868' }), [
-        "test.node_version=/testcase/..//property[@name='node_version']/@value",
-      ])
-    })
+  describe('stageRunJunitReports and junitUploadEnv', () => {
+    it('stages identically named reports under unique names and rewrites them via the preload hook', () => {
+      writeReport('junit-a/node-22.0.0-junit.xml', report({
+        GITHUB_RUN_ATTEMPT: '1',
+        JOB_CHECK_RUN_ID: '1001',
+        DD_GITHUB_JOB_NAME: 'openai (latest)',
+        'ci.job.name': 'openai',
+        'ci.pipeline.name': 'LLMObs',
+        'ci.pipeline.number': '33946',
+      }))
+      writeReport('junit-b/node-22.0.0-junit.xml', report({
+        GITHUB_RUN_ATTEMPT: '1',
+        JOB_CHECK_RUN_ID: '1002',
+        DD_GITHUB_JOB_NAME: 'anthropic (latest)',
+        'ci.job.name': 'anthropic',
+        'ci.pipeline.name': 'LLMObs',
+        'ci.pipeline.number': '33946',
+      }))
 
-    it('includes fallback ci.* xpath tags when job id or run attempt is missing', () => {
-      assert.equal(junitUploadXpathTags({ runAttempt: '1', jobId: undefined }).length, 6)
-      assert.equal(junitUploadXpathTags({ runAttempt: undefined, jobId: '144212752868' }).length, 6)
-    })
-  })
+      const reports = collectRunJunitReports(runDir, '111')
+      const { stagingDir, metadataMapPath } = stageRunJunitReports(runDir, '111', reports, {
+        GITHUB_SERVER_URL: 'https://github.com',
+        GITHUB_REPOSITORY: 'DataDog/dd-trace-js',
+      })
 
-  describe('summarizeJunitUploads', () => {
-    it('returns an empty array when there are no results', () => {
-      assert.deepEqual(summarizeJunitUploads([], '0.0'), [])
-    })
+      const stagedXmlFiles = readdirSync(stagingDir).filter(file => file.endsWith('.xml')).sort()
+      assert.deepEqual(stagedXmlFiles, ['report-0.xml', 'report-1.xml'])
+      const metadataMap = JSON.parse(readFileSync(metadataMapPath, 'utf8'))
+      assert.deepEqual(Object.keys(metadataMap).sort(), ['report-0', 'report-1'])
 
-    it('summarizes successful uploads into a single timing entry', () => {
-      assert.deepEqual(summarizeJunitUploads([
-        { step: 'datadog-ci junit', seconds: '1.1', code: 0, output: 'ok' },
-        { step: 'datadog-ci junit', seconds: '1.4', code: 0, output: 'ok' },
-      ], '2.5'), [{
-        step: 'datadog-ci junit (2 group(s))',
-        seconds: '2.5',
-        code: 0,
-        output: '',
-      }])
-    })
+      const uploadEnv = junitUploadEnv(metadataMapPath, { NODE_OPTIONS: '--max-old-space-size=4096' })
+      assert.equal(uploadEnv.GITHUB_RUN_ID, '')
+      assert.equal(uploadEnv.GITHUB_RUN_ATTEMPT, '')
+      assert.equal(uploadEnv.JOB_CHECK_RUN_ID, '')
+      assert.equal(uploadEnv.DD_GITHUB_JOB_NAME, '')
+      assert.equal(uploadEnv.DD_JUNIT_METADATA_MAP, metadataMapPath)
+      assert.match(
+        uploadEnv.NODE_OPTIONS,
+        /^--max-old-space-size=4096 --require=".*datadog-ci-junit-metadata-hook\.js"$/
+      )
 
-    it('preserves the first non-zero exit code and concatenates failed outputs', () => {
-      assert.deepEqual(summarizeJunitUploads([
-        { step: 'datadog-ci junit', seconds: '1.0', code: 0, output: 'ok' },
-        { step: 'datadog-ci junit', seconds: '1.2', code: 2, output: 'err one' },
-        { step: 'datadog-ci junit', seconds: '1.3', code: 1, output: 'err two' },
-      ], '3.5'), [{
-        step: 'datadog-ci junit (3 group(s))',
-        seconds: '3.5',
-        code: 2,
-        output: 'err one\nerr two',
-      }])
+      const child = spawnSync(process.execPath, ['-e', `
+        const fs = require('node:fs')
+        const path = require('node:path')
+        const dir = process.argv[1]
+        const baseSpanTags = {
+          'ci.provider.name': 'github',
+          'ci.pipeline.url': 'https://github.com/DataDog/dd-trace-js/actions/runs/',
+          'ci.job.url': 'https://github.com/DataDog/dd-trace-js/commit/deadbeef/checks',
+          service: 'dd-trace-js-tests',
+        }
+        const events = fs.readdirSync(dir)
+          .filter(file => file.endsWith('.xml'))
+          .sort()
+          .map(file => JSON.parse(JSON.stringify({
+            metadata: baseSpanTags,
+            '_dd.cireport_version': '3',
+            '_dd.report_name': path.parse(file).name,
+            '_dd.junitxml_xpath_tags': { 'test.node_version': 'base' },
+          })))
+        process.stdout.write(JSON.stringify(events))
+      `, stagingDir], {
+        encoding: 'utf8',
+        env: { ...process.env, ...junitUploadEnv(metadataMapPath, {}) },
+      })
+
+      assert.equal(child.status, 0, child.stderr)
+      const events = JSON.parse(child.stdout)
+      assert.equal(events.length, 2)
+      assert.deepEqual(new Set(events.map(event => event['_dd.report_name'])), new Set(['node-22.0.0-junit']))
+      assert.deepEqual(new Set(events.map(event => event.metadata['ci.job.id'])), new Set(['1001', '1002']))
+      assert.deepEqual(new Set(events.map(event => event.metadata['ci.job.url'])), new Set([
+        'https://github.com/DataDog/dd-trace-js/actions/runs/111/job/1001',
+        'https://github.com/DataDog/dd-trace-js/actions/runs/111/job/1002',
+      ]))
     })
   })
 })
