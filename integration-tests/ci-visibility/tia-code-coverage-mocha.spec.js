@@ -106,6 +106,7 @@ function describeMochaVersion (mochaVersion, dependencies) {
       command = MOCHA_COMMAND,
       runCwd = cwd,
       testsToRun = TESTS_TO_RUN,
+      env = {},
     } = {}) {
       const receiver = await new FakeCiVisIntake().start()
       receiver.setSettings(settings)
@@ -177,6 +178,7 @@ function describeMochaVersion (mochaVersion, dependencies) {
           env: {
             ...getCiVisAgentlessConfig(receiver.port),
             TESTS_TO_RUN: testsToRun,
+            ...env,
           },
         }
       )
@@ -332,6 +334,33 @@ function describeMochaVersion (mochaVersion, dependencies) {
         settings: {
           itr_enabled: true,
           code_coverage: false,
+          coverage_report_upload_enabled: false,
+          tests_skipping: true,
+        },
+        expectCoveragePayloads: false,
+      })
+
+      assert.strictEqual(result.isTiaSkipped, 'true')
+      assert.strictEqual(result.skippedSuites.length, 1)
+      assert.strictEqual(result.skippedSuites[0].meta[TEST_STATUS], 'skip')
+      assert.strictEqual(result.codeCoverageLinesPct, undefined)
+      assert.ok(result.stdoutCodeCoverageLinesPct > 0)
+    })
+
+    // DD_CIVISIBILITY_CODE_COVERAGE_ENABLED=false locally turns off the backend code_coverage flag, as dd-trace-java
+    // does: TIA still skips, but no suite coverage payload is sent.
+    it('does not upload citestcov payloads when DD_CIVISIBILITY_CODE_COVERAGE_ENABLED is false', async () => {
+      const result = await runMocha({
+        env: { DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: 'false' },
+        suitesToSkip: [{
+          type: 'suite',
+          attributes: {
+            suite: SKIPPED_SUITE,
+          },
+        }],
+        settings: {
+          itr_enabled: true,
+          code_coverage: true,
           coverage_report_upload_enabled: false,
           tests_skipping: true,
         },

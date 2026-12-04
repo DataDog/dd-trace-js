@@ -529,6 +529,36 @@ function describeJestVersion (jestVersion, dependencies) {
       assert.ok(result.stdoutCodeCoverageLinesPct > 0)
     })
 
+    // DD_CIVISIBILITY_CODE_COVERAGE_ENABLED=false locally turns off the backend code_coverage flag, as dd-trace-java
+    // does: TIA still skips, but no suite coverage payload is sent.
+    it('does not upload citestcov payloads when DD_CIVISIBILITY_CODE_COVERAGE_ENABLED is false', async () => {
+      const result = await runFramework({
+        framework: {
+          ...FRAMEWORKS[0],
+          getEnv: () => ({ ...getJestEnv(), DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: 'false' }),
+        },
+        suitesToSkip: [{
+          type: 'suite',
+          attributes: {
+            suite: SKIPPED_SUITE,
+          },
+        }],
+        settings: {
+          itr_enabled: true,
+          code_coverage: true,
+          coverage_report_upload_enabled: false,
+          tests_skipping: true,
+        },
+        expectCoveragePayloads: false,
+      })
+
+      assert.strictEqual(result.isTiaSkipped, 'true')
+      assert.strictEqual(result.skippedSuites.length, 1)
+      assert.strictEqual(result.skippedSuites[0].meta[TEST_STATUS], 'skip')
+      assert.strictEqual(result.codeCoverageLinesPct, undefined)
+      assert.ok(result.stdoutCodeCoverageLinesPct > 0)
+    })
+
     // coverage_report_upload_enabled is the backfill gate. Even when TIA suite coverage upload is disabled through
     // code_coverage=false, Datadog Code Coverage still gets the session executable-lines payload and backfilled total.
     it('backfills and reports session coverage when coverage report upload is enabled', async () => {
