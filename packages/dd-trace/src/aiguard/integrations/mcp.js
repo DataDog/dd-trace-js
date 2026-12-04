@@ -15,14 +15,9 @@ const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
 
 /** @typedef {import('../mcp').ClientServer} ClientServer */
 /** @typedef {import('../mcp').TransportInfo} TransportInfo */
-
 /**
- * @typedef {object} CallToolContext
- * @property {object} client
- * @property {unknown} transport
- * @property {TransportInfo|undefined} transportInfo
- * @property {IArguments} arguments The call arguments. The SDK gets them when the call starts.
- * @property {() => Promise<unknown>|undefined} [beforeCall]
+ * @typedef {import('../../../../datadog-instrumentations/src/modelcontextprotocol-sdk')
+ *   .CallToolInterceptContext} CallToolContext
  */
 
 /** @type {WeakMap<object, ClientServer|undefined>} */
@@ -129,24 +124,24 @@ function evaluateToolCall (ctx) {
   // The SDK cannot call a tool without a string name, so the call needs no evaluation.
   if (typeof name !== 'string') return
 
-  let evaluated = args
-  try {
-    const copy = structuredClone(args)
-    // The SDK sends the copy, so a change to the arguments after the check cannot reach the server.
-    ctx.arguments[0] = { ...params, name, arguments: copy }
-    evaluated = copy
-  } catch (error) {
-    // A function or a symbol in the arguments cannot be cloned.
-    log.debug('AIGuard: unable to copy the MCP tool call arguments: %s', error?.message)
+  const text = stringifyOrEmpty(args)
+  // Every transport gets the JSON form that AI Guard evaluates, as the JSON transports write it, so
+  // a change to the arguments after the check cannot reach the server. When JSON cannot write the
+  // arguments, they go unchanged, and the JSON transports fail the call with their own error.
+  const sent = text && args !== null && typeof args === 'object' ? JSON.parse(text) : args
+  // The marks hold the JSON form of the model arguments, so the match uses it before Dates come back.
+  const isChecked = consumeMark(activeTrace(), ctx.transport, name, sent)
+  if (sent !== args && sent !== null && typeof sent === 'object' && ctx.transportInfo.type === 'in_process') {
+    restoreDates(sent, args)
   }
-
-  if (consumeMark(activeTrace(), ctx.transport, name, evaluated)) return
+  ctx.arguments[0] = { ...params, arguments: sent }
+  if (isChecked) return
 
   // No model call ID exists for a direct call, so the call gets a local ID.
   /** @type {{ id: string, function: { name: string, arguments: string }, mcp?: { server_id: string } }} */
   const toolCall = {
     id: `dd_mcp_${randomUUID().replaceAll('-', '')}`,
-    function: { name, arguments: stringifyOrEmpty(evaluated) },
+    function: { name, arguments: text },
   }
   const messages = [{ role: 'assistant', tool_calls: [toolCall] }]
   const server = resolveServer(ctx.transport, ctx.transportInfo)
@@ -157,6 +152,32 @@ function evaluateToolCall (ctx) {
   const servers = new RequestServers()
   toolCall.mcp = { server_id: servers.reference(server, name, name) }
   return evaluate(ctx, aiguard, [messages], { ...opts, mcpServers: servers.list() })
+}
+
+/**
+ * Gives an in-process server back each Date of the arguments, which gets the objects themselves and
+ * can expect a Date. The ISO text that AI Guard evaluates fully describes a Date, so only a string
+ * equal to the ISO text of an exact Date at the same place becomes a Date again.
+ *
+ * @param {object} sent The JSON form of the arguments, which this changes.
+ * @param {object} args The arguments of the application.
+ */
+function restoreDates (sent, args) {
+  for (const key of Object.keys(sent)) {
+    const value = sent[key]
+    const source = args[key]
+    if (typeof value === 'string') {
+      if (Object.getPrototypeOf(source ?? {}) === Date.prototype && value === source.toJSON()) {
+        sent[key] = new Date(value)
+      }
+    } else if (
+      value !== null && typeof value === 'object' &&
+      source !== null && typeof source === 'object' && typeof source.toJSON !== 'function'
+    ) {
+      // A value with toJSON has another JSON form, so its fields do not match the sent ones.
+      restoreDates(value, source)
+    }
+  }
 }
 
 module.exports = { enable, disable }
