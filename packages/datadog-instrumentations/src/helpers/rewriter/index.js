@@ -211,6 +211,7 @@ function createMatcher (dcModule) {
     postgresQueryLifecycle,
     postgresQueryPreparation,
   } = require('./transforms/postgres')
+  const { publishKoaCallback, publishKoaRouterDispatch } = require('./transforms/koa')
 
   const matcher = create(instrumentations, dcModule)
 
@@ -226,6 +227,8 @@ function createMatcher (dcModule) {
   matcher.addTransform('traceGraphqlExecuteSync', traceGraphqlExecuteSync)
   matcher.addTransform('traceGraphqlSubscriptionEvent', traceGraphqlSubscriptionEvent)
   matcher.addTransform('configureMercuriusRequest', configureMercuriusRequest)
+  matcher.addTransform('publishKoaCallback', publishKoaCallback)
+  matcher.addTransform('publishKoaRouterDispatch', publishKoaRouterDispatch)
   matcher.addTransform('publishDurableOrchestrationFailure', publishDurableOrchestrationFailure)
   matcher.addTransform('postgresNativeCopy', postgresNativeCopy)
   matcher.addTransform('postgresNativePreparation', postgresNativePreparation)
