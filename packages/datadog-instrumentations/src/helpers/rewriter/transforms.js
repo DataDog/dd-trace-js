@@ -162,7 +162,7 @@ function configureGraphqlRootExecution (_state, node, _parent, ancestry) {
   resolver.right = fallback.expression
   assert(insertBeforeStatement(program, statement, [symbol]))
   context.properties.push(...bindings.expression.properties)
-  configureGraphqlTraceFastPath(
+  configureTraceFastPath(
     node, program, statement, '__apm$original_executeRootSelectionSet', 'configureGraphqlRootExecution'
   )
   const active = queryOne(node, 'CallExpression[callee.property.name="runStores"] > ArrowFunctionExpression')
