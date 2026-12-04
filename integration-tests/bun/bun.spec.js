@@ -112,8 +112,7 @@ describe('Bun runtime smoke tests', function () {
       fn: ({ payload }) => {
         assert.strictEqual(payload.application.language_name, 'nodejs')
         assert.strictEqual(payload.application.runtime_name, 'bun')
-        assert.match(payload.application.language_version, /^\d+\.\d+\.\d+/)
-        assert.strictEqual(payload.application.runtime_version, undefined)
+        assert.match(payload.application.runtime_version, /^\d+\.\d+\.\d+/)
       },
     })
 
