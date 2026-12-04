@@ -25,7 +25,6 @@ const {
   uploadTestSuiteVideo: uploadTestSuiteVideoRequest,
   uploadTestVideo: uploadTestVideoRequest,
 } = require('../requests/upload-test-screenshot')
-const { parsers } = require('../../config/parsers')
 const log = require('../../log')
 const telemetry = require('../../telemetry')
 const { getSegment } = require('../../util')
@@ -220,13 +219,13 @@ class CiVisibilityExporter extends BufferingExporter {
     this._coverageTimer = undefined
     this._logsTimer = undefined
     this._coverageBuffer = []
-    const dynamicAtrEnabled = config?.testOptimization?.DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED
-    const dynamicAtrBuckets = config?.testOptimization?.DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS
+    const dynamicAtrEnabled = config.testOptimization.DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED
+    const dynamicAtrBuckets = config.testOptimization.DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS
     this._dynamicAtrEnabled = isDynamicAtrEnabled(dynamicAtrEnabled)
     this._dynamicAtrBuckets = this._dynamicAtrEnabled ? getDynamicAtrBuckets(dynamicAtrBuckets) ?? undefined : undefined
     this._hasRecordedDynamicAtrTelemetry = false
     this._testOptimizationHttpCache = new TestOptimizationHttpCache()
-    const coverageReportFlags = parsers.ARRAY(config?.testOptimization?.DD_CODE_COVERAGE_FLAGS)
+    const coverageReportFlags = config.testOptimization.DD_CODE_COVERAGE_FLAGS
     if (coverageReportFlags?.length > MAX_COVERAGE_REPORT_FLAGS) {
       log.warn(
         'Maximum of %d coverage report flags allowed, but %d flags were provided. Omitting coverage report flags.',
@@ -234,16 +233,16 @@ class CiVisibilityExporter extends BufferingExporter {
         coverageReportFlags.length
       )
     } else if (coverageReportFlags?.length) {
-      this._coverageReportFlags = [...coverageReportFlags]
+      this._coverageReportFlags = coverageReportFlags
     }
     // The library can use new features like ITR and test suite level visibility
     // AKA CI Vis Protocol
     this._canUseCiVisProtocol = false
 
     this._isTestFailureScreenshotsEnabled =
-      Boolean(config?.testOptimization?.DD_TEST_FAILURE_SCREENSHOTS_ENABLED)
+      config.testOptimization.DD_TEST_FAILURE_SCREENSHOTS_ENABLED
     this._isTestFailureVideosEnabled =
-      Boolean(config?.testOptimization?.DD_TEST_FAILURE_VIDEOS_ENABLED)
+      config.testOptimization.DD_TEST_FAILURE_VIDEOS_ENABLED
 
     const canUseCiVisProtocolTimeoutId = setTimeout(() => {
       this._resolveCanUseCiVisProtocol(false)

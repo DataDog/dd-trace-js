@@ -321,7 +321,7 @@ class AgentEncoder {
     const formatSpan = this.#formatSpan
     const stringMap = this._stringMap
     // Snapshot the string buffer so we can detect a mid-encode resize and
-    // release the old backing store afterwards (see `#refreshStringCache`).
+    // release the old backing store afterwards (see `_refreshStringCache`).
     const stringBufferAtStart = this._stringBytes.buffer
 
     for (let span of trace) {
@@ -447,7 +447,7 @@ class AgentEncoder {
     }
 
     if (this._stringBytes.buffer !== stringBufferAtStart) {
-      this.#refreshStringCache()
+      this._refreshStringCache()
     }
   }
 
@@ -461,7 +461,7 @@ class AgentEncoder {
    * `ArrayBuffer`, so the old subarray's `byteOffset` is the entry's start
    * position in the new buffer.
    */
-  #refreshStringCache () {
+  _refreshStringCache () {
     const newBuffer = this._stringBytes.buffer
     const stringMap = this._stringMap
     for (const key of Object.keys(stringMap)) {
@@ -904,4 +904,4 @@ function memoizedLogDebug (key, message, value) {
   }
 }
 
-module.exports = { AgentEncoder, stringifySpanEvents }
+module.exports = { AgentEncoder, STRING_CACHE_BYPASS_LIMIT, stringifySpanEvents }

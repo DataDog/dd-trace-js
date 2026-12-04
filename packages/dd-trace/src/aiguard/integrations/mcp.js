@@ -151,11 +151,13 @@ function onCallTool (ctx) {
  * @returns {Promise<void>|undefined} undefined when the call needs no evaluation.
  */
 function checkToolCall (ctx) {
+  let evaluation
   try {
-    return evaluateToolCall(ctx)
+    evaluation = evaluateToolCall(ctx)
   } catch (error) {
     log.error('AIGuard: unable to evaluate the MCP tool call', error)
   }
+  return evaluation
 }
 
 /**

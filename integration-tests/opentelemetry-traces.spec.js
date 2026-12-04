@@ -1,25 +1,9 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { join } = require('node:path')
 
-const { fork } = require('child_process')
-const { join } = require('path')
-const { assertObjectContains, FakeAgent, sandboxCwd, useSandbox } = require('./helpers')
-
-/**
- * @param {FakeAgent} agent
- * @param {number} timeout
- * @returns {Promise<{ headers: Record<string, string>, payload: object }>}
- */
-function waitForOtlpTraces (agent, timeout) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Timeout waiting for OTLP traces')), timeout)
-    agent.once('otlp-traces', (msg) => {
-      clearTimeout(timer)
-      resolve(msg)
-    })
-  })
-}
+const { assertObjectContains, FakeAgent, sandboxCwd, spawnProcAndExpectExit, useSandbox } = require('./helpers')
 
 describe('OTLP Trace Export', () => {
   let agent
@@ -43,37 +27,30 @@ describe('OTLP Trace Export', () => {
     { protocol: 'http/json', contentType: 'application/json' },
   ]) {
     it(`should export traces in OTLP format with protocol ${protocol ?? 'unset'}`, async () => {
-      const tracesPromise = waitForOtlpTraces(agent, timeout)
       const beforeNs = Date.now() * 1e6
+      const received = []
+      const onExport = received.push.bind(received)
+      agent.once('otlp-traces', onExport)
+      try {
+        await spawnProcAndExpectExit(join(cwd, 'opentelemetry/otlp-traces.js'), {
+          cwd,
+          env: {
+            DD_TRACE_AGENT_PORT: agent.port,
+            OTEL_TRACES_EXPORTER: 'otlp',
+            ...(protocol && { OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: protocol }),
+            OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `http://127.0.0.1:${agent.port}/v1/traces`,
+            DD_SERVICE: 'otlp-test-service',
+            DD_ENV: 'test',
+            DD_VERSION: '1.0.0',
+            DD_TAGS: 'team:core,region:us1',
+          },
+        }, undefined, undefined, timeout)
+      } finally {
+        agent.off('otlp-traces', onExport)
+      }
 
-      const proc = fork(join(cwd, 'opentelemetry/otlp-traces.js'), {
-        cwd,
-        env: {
-          DD_TRACE_AGENT_PORT: agent.port,
-          OTEL_TRACES_EXPORTER: 'otlp',
-          ...(protocol && { OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: protocol }),
-          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `http://127.0.0.1:${agent.port}/v1/traces`,
-          DD_SERVICE: 'otlp-test-service',
-          DD_ENV: 'test',
-          DD_VERSION: '1.0.0',
-          DD_TAGS: 'team:core,region:us1',
-        },
-      })
-
-      const exitPromise = new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Process timed out')), timeout)
-        proc.on('error', reject)
-        proc.on('exit', (code) => {
-          clearTimeout(timer)
-          if (code !== 0) {
-            reject(new Error(`Process exited with status code ${code}`))
-          } else {
-            resolve()
-          }
-        })
-      })
-
-      const [{ headers, payload }] = await Promise.all([tracesPromise, exitPromise])
+      assert.strictEqual(received.length, 1, 'Expected an OTLP traces request')
+      const [{ headers, payload }] = received
 
       assert.strictEqual(headers['content-type'], contentType)
 

@@ -9,9 +9,9 @@ const {
   TELEMETRY_ENDPOINT_PAYLOAD_EVENTS_COUNT,
 } = require('../ci-visibility/telemetry')
 const { MsgpackChunk, MAX_SIZE, OverflowError } = require('../msgpack')
-const { AgentEncoder } = require('./0.4')
+const { AgentEncoder, STRING_CACHE_BYPASS_LIMIT } = require('./0.4')
 const {
-  truncateSpanTestOpt,
+  truncateSpan,
   normalizeSpan,
   MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION,
 } = require('./tags-processors')
@@ -24,23 +24,44 @@ const TEST_SUITE_KEYS_LENGTH = 12
 const TEST_MODULE_KEYS_LENGTH = 11
 const TEST_SESSION_KEYS_LENGTH = 10
 const TEST_AND_SPAN_KEYS_LENGTH = 11
+const EVENT_KEYS_LENGTH = 3
 
 const INTAKE_SOFT_LIMIT = 2 * 1024 * 1024 // 2MB
 
 // Prefix is ~1 KB in practice; `MsgpackChunk` resizes on overflow.
 const PREFIX_CHUNK_INITIAL_SIZE = 2048
 
-function formatSpan (span) {
-  let encodingVersion = ENCODING_VERSION
-  if (span.type === 'test' && span.meta && span.meta.test_session_id) {
-    encodingVersion = 2
-  }
-  return {
-    type: ALLOWED_CONTENT_TYPES.has(span.type) ? span.type : 'span',
-    version: encodingVersion,
-    content: normalizeSpan(truncateSpanTestOpt(span)),
-  }
+/**
+ * @param {string} key fixstr key, must be < 32 UTF-8 bytes.
+ * @returns {Buffer}
+ */
+function buildKey (key) {
+  const length = Buffer.byteLength(key)
+  const buffer = Buffer.allocUnsafe(length + 1)
+  buffer[0] = length | 0xA0
+  buffer.utf8Write(key, 1, length)
+  return buffer
 }
+
+const KEY_TYPE = buildKey('type')
+const KEY_VERSION = buildKey('version')
+const KEY_CONTENT = buildKey('content')
+const KEY_TRACE_ID = buildKey('trace_id')
+const KEY_SPAN_ID = buildKey('span_id')
+const KEY_PARENT_ID = buildKey('parent_id')
+const KEY_TEST_SESSION_ID = buildKey('test_session_id')
+const KEY_TEST_MODULE_ID = buildKey('test_module_id')
+const KEY_TEST_SUITE_ID = buildKey('test_suite_id')
+const KEY_ITR_CORRELATION_ID = buildKey(ITR_CORRELATION_ID)
+const KEY_ERROR = buildKey('error')
+const KEY_NAME = buildKey('name')
+const KEY_SERVICE = buildKey('service')
+const KEY_RESOURCE = buildKey('resource')
+const KEY_START = buildKey('start')
+const KEY_DURATION = buildKey('duration')
+// Precomputed `[KEY_META, 0xDF]` so `#encodeFilteredMeta` emits the key and map32 header in one reserve.
+const KEY_META_PREFIX = Buffer.concat([buildKey('meta'), Buffer.from([0xDF])])
+const KEY_METRICS = buildKey('metrics')
 
 function isAllowedMetadataTarget (target) {
   return ALLOWED_METADATA_TARGETS.has(target)
@@ -70,6 +91,9 @@ function truncateTestLevelMetadataTags (tags) {
 }
 
 class AgentlessCiVisibilityEncoder extends AgentEncoder {
+  #cachedTestLevelsSource
+  #cachedTestLevelsLookup
+
   constructor (writer, { tags }) {
     super(writer, INTAKE_SOFT_LIMIT)
     // Holds a reference to the live `tags` object (instead of copying `env`/`runtime-id` out of it)
@@ -82,7 +106,6 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
 
     this.metadataTags = {}
     this.wildcardMetadataTags = {}
-    this.testLevelsMetadataKeys = []
 
     this.reset()
   }
@@ -107,243 +130,293 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
         ...this.metadataTags[target],
         ...targetTags,
       }
-
-      if (target === TEST_LEVELS_METADATA) {
-        this.testLevelsMetadataKeys = Object.keys(this.metadataTags[target])
-      }
     }
   }
 
-  _removeDuplicateTestLevelsMetadata (event) {
-    if (!ALLOWED_CONTENT_TYPES.has(event.type)) return
+  /**
+   * Encodes an event's `meta` key and map in a single pass while truncating overlong
+   * string values and skipping keys hoisted to the event root or deduplicated into
+   * `metadata.test_levels`. Avoids `delete` mutations that force span `meta` objects
+   * into V8 dictionary mode and inlines `_stringMap` lookups for one reserve per entry.
+   *
+   * @param {MsgpackChunk} bytes
+   * @param {Record<string, unknown>} meta
+   * @param {boolean} skipHoistedIds
+   * @param {boolean} skipItrCorrelationId
+   * @param {Map<string, string|number>|undefined} testLevelsMetadataTags
+   */
+  #encodeFilteredMeta (bytes, meta, skipHoistedIds, skipItrCorrelationId, testLevelsMetadataTags) {
+    const headerOffset = bytes.length
+    const keyPrefixLen = KEY_META_PREFIX.length
+    bytes.reserve(keyPrefixLen + 4)
+    bytes.buffer.set(KEY_META_PREFIX, headerOffset)
+    const countOffset = headerOffset + keyPrefixLen
 
-    const meta = event.content.meta
-    if (!meta) return
+    const stringMap = this._stringMap
+    const keys = Object.keys(meta)
+    let count = 0
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]
+      let entryValue = meta[key]
+      const isString = typeof entryValue === 'string'
+      if (!isString && typeof entryValue !== 'number') continue
 
-    const testLevelsMetadataTags = this.metadataTags[TEST_LEVELS_METADATA]
-    const testLevelsMetadataKeys = this.testLevelsMetadataKeys
-
-    for (let i = 0; i < testLevelsMetadataKeys.length; i++) {
-      const key = testLevelsMetadataKeys[i]
-      if (meta[key] === testLevelsMetadataTags[key]) {
-        delete meta[key]
+      if (entryValue) {
+        if (skipHoistedIds && (
+          key === 'test_session_id' ||
+          key === 'test_module_id' ||
+          key === 'test_suite_id'
+        )) continue
+        if (skipItrCorrelationId && key === ITR_CORRELATION_ID) continue
       }
+
+      if (isString && entryValue.length > MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION) {
+        entryValue = `${entryValue.slice(0, MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION)}...`
+      }
+
+      if (testLevelsMetadataTags !== undefined && testLevelsMetadataTags.get(key) === entryValue) {
+        continue
+      }
+
+      const keyEntry = stringMap[key] ?? this._cacheString(key)
+      const keyEntryLen = keyEntry.length
+      const writeOffset = bytes.length
+
+      if (isString) {
+        if (entryValue.length > STRING_CACHE_BYPASS_LIMIT) {
+          bytes.reserve(keyEntryLen)
+          bytes.buffer.set(keyEntry, writeOffset)
+          bytes.write(entryValue)
+        } else {
+          const valueEntry = stringMap[entryValue] ?? this._cacheString(entryValue)
+          bytes.reserve(keyEntryLen + valueEntry.length)
+          const target = bytes.buffer
+          target.set(keyEntry, writeOffset)
+          target.set(valueEntry, writeOffset + keyEntryLen)
+        }
+      } else {
+        bytes.reserve(keyEntryLen + 9)
+        const target = bytes.buffer
+        target.set(keyEntry, writeOffset)
+        target[writeOffset + keyEntryLen] = 0xCB
+        bytes.view.setFloat64(writeOffset + keyEntryLen + 1, entryValue)
+      }
+      count++
     }
+
+    const target = bytes.buffer
+    target[countOffset] = count >>> 24
+    target[countOffset + 1] = count >>> 16
+    target[countOffset + 2] = count >>> 8
+    target[countOffset + 3] = count
   }
 
-  _encodeTestSuite (bytes, content) {
+  _encodeTestSuite (bytes, content, testLevelsMetadataTags) {
     let keysLength = TEST_SUITE_KEYS_LENGTH
-    const itrCorrelationId = content.meta[ITR_CORRELATION_ID]
+    const itrCorrelationId = truncateTestLevelMetadataValue(content.meta[ITR_CORRELATION_ID])
     if (itrCorrelationId) {
       keysLength++
     }
 
     bytes.writeMapPrefix(keysLength)
-    this._encodeString(bytes, 'type')
+    bytes.set(KEY_TYPE)
     this._encodeString(bytes, content.type)
 
-    this._encodeString(bytes, 'test_session_id')
+    bytes.set(KEY_TEST_SESSION_ID)
     this._encodeId(bytes, content.trace_id)
 
-    this._encodeString(bytes, 'test_module_id')
+    bytes.set(KEY_TEST_MODULE_ID)
     this._encodeId(bytes, content.parent_id)
 
-    this._encodeString(bytes, 'test_suite_id')
+    bytes.set(KEY_TEST_SUITE_ID)
     this._encodeId(bytes, content.span_id)
 
     if (itrCorrelationId) {
-      this._encodeString(bytes, ITR_CORRELATION_ID)
+      bytes.set(KEY_ITR_CORRELATION_ID)
       this._encodeString(bytes, itrCorrelationId)
-      delete content.meta[ITR_CORRELATION_ID]
     }
 
-    this._encodeString(bytes, 'error')
+    bytes.set(KEY_ERROR)
     bytes.writeNumber(content.error)
-    this._encodeString(bytes, 'name')
+    bytes.set(KEY_NAME)
     this._encodeString(bytes, content.name)
-    this._encodeString(bytes, 'service')
+    bytes.set(KEY_SERVICE)
     this._encodeString(bytes, content.service)
-    this._encodeString(bytes, 'resource')
+    bytes.set(KEY_RESOURCE)
     this._encodeString(bytes, content.resource)
-    this._encodeString(bytes, 'start')
+    bytes.set(KEY_START)
     bytes.writeNumber(content.start)
-    this._encodeString(bytes, 'duration')
+    bytes.set(KEY_DURATION)
     bytes.writeNumber(content.duration)
-    this._encodeString(bytes, 'meta')
-    this._encodeMap(bytes, content.meta)
-    this._encodeString(bytes, 'metrics')
+    this.#encodeFilteredMeta(bytes, content.meta, false, Boolean(itrCorrelationId), testLevelsMetadataTags)
+    bytes.set(KEY_METRICS)
     this._encodeMap(bytes, content.metrics)
   }
 
-  _encodeTestModule (bytes, content) {
+  _encodeTestModule (bytes, content, testLevelsMetadataTags) {
     bytes.writeMapPrefix(TEST_MODULE_KEYS_LENGTH)
-    this._encodeString(bytes, 'type')
+    bytes.set(KEY_TYPE)
     this._encodeString(bytes, content.type)
 
-    this._encodeString(bytes, 'test_session_id')
+    bytes.set(KEY_TEST_SESSION_ID)
     this._encodeId(bytes, content.trace_id)
 
-    this._encodeString(bytes, 'test_module_id')
+    bytes.set(KEY_TEST_MODULE_ID)
     this._encodeId(bytes, content.span_id)
 
-    this._encodeString(bytes, 'error')
+    bytes.set(KEY_ERROR)
     bytes.writeNumber(content.error)
-    this._encodeString(bytes, 'name')
+    bytes.set(KEY_NAME)
     this._encodeString(bytes, content.name)
-    this._encodeString(bytes, 'service')
+    bytes.set(KEY_SERVICE)
     this._encodeString(bytes, content.service)
-    this._encodeString(bytes, 'resource')
+    bytes.set(KEY_RESOURCE)
     this._encodeString(bytes, content.resource)
-    this._encodeString(bytes, 'start')
+    bytes.set(KEY_START)
     bytes.writeNumber(content.start)
-    this._encodeString(bytes, 'duration')
+    bytes.set(KEY_DURATION)
     bytes.writeNumber(content.duration)
-    this._encodeString(bytes, 'meta')
-    this._encodeMap(bytes, content.meta)
-    this._encodeString(bytes, 'metrics')
+    this.#encodeFilteredMeta(bytes, content.meta, false, false, testLevelsMetadataTags)
+    bytes.set(KEY_METRICS)
     this._encodeMap(bytes, content.metrics)
   }
 
-  _encodeTestSession (bytes, content) {
+  _encodeTestSession (bytes, content, testLevelsMetadataTags) {
     bytes.writeMapPrefix(TEST_SESSION_KEYS_LENGTH)
-    this._encodeString(bytes, 'type')
+    bytes.set(KEY_TYPE)
     this._encodeString(bytes, content.type)
 
-    this._encodeString(bytes, 'test_session_id')
+    bytes.set(KEY_TEST_SESSION_ID)
     this._encodeId(bytes, content.trace_id)
 
-    this._encodeString(bytes, 'error')
+    bytes.set(KEY_ERROR)
     bytes.writeNumber(content.error)
-    this._encodeString(bytes, 'name')
+    bytes.set(KEY_NAME)
     this._encodeString(bytes, content.name)
-    this._encodeString(bytes, 'service')
+    bytes.set(KEY_SERVICE)
     this._encodeString(bytes, content.service)
-    this._encodeString(bytes, 'resource')
+    bytes.set(KEY_RESOURCE)
     this._encodeString(bytes, content.resource)
-    this._encodeString(bytes, 'start')
+    bytes.set(KEY_START)
     bytes.writeNumber(content.start)
-    this._encodeString(bytes, 'duration')
+    bytes.set(KEY_DURATION)
     bytes.writeNumber(content.duration)
-    this._encodeString(bytes, 'meta')
-    this._encodeMap(bytes, content.meta)
-    this._encodeString(bytes, 'metrics')
+    this.#encodeFilteredMeta(bytes, content.meta, false, false, testLevelsMetadataTags)
+    bytes.set(KEY_METRICS)
     this._encodeMap(bytes, content.metrics)
   }
 
-  _encodeEventContent (bytes, content) {
+  _encodeEventContent (bytes, content, testLevelsMetadataTags) {
+    const meta = content.meta
+    const testSessionId = meta.test_session_id
+    const testModuleId = meta.test_module_id
+    const testSuiteId = meta.test_suite_id
+    const itrCorrelationId = truncateTestLevelMetadataValue(meta[ITR_CORRELATION_ID])
+
     let totalKeysLength = TEST_AND_SPAN_KEYS_LENGTH
-    if (content.meta.test_session_id) {
-      totalKeysLength += 1
-    }
-    if (content.meta.test_module_id) {
-      totalKeysLength += 1
-    }
-    if (content.meta.test_suite_id) {
-      totalKeysLength += 1
-    }
-    const itrCorrelationId = content.meta[ITR_CORRELATION_ID]
-    if (itrCorrelationId) {
-      totalKeysLength += 1
-    }
-    if (content.type) {
-      totalKeysLength += 1
-    }
+    if (testSessionId) totalKeysLength += 1
+    if (testModuleId) totalKeysLength += 1
+    if (testSuiteId) totalKeysLength += 1
+    if (itrCorrelationId) totalKeysLength += 1
+    if (content.type) totalKeysLength += 1
+
     bytes.writeMapPrefix(totalKeysLength)
     if (content.type) {
-      this._encodeString(bytes, 'type')
+      bytes.set(KEY_TYPE)
       this._encodeString(bytes, content.type)
     }
-    this._encodeString(bytes, 'trace_id')
+    bytes.set(KEY_TRACE_ID)
     this._encodeId(bytes, content.trace_id)
-    this._encodeString(bytes, 'span_id')
+    bytes.set(KEY_SPAN_ID)
     this._encodeId(bytes, content.span_id)
-    this._encodeString(bytes, 'parent_id')
+    bytes.set(KEY_PARENT_ID)
     this._encodeId(bytes, content.parent_id)
-    this._encodeString(bytes, 'name')
+    bytes.set(KEY_NAME)
     this._encodeString(bytes, content.name)
-    this._encodeString(bytes, 'resource')
+    bytes.set(KEY_RESOURCE)
     this._encodeString(bytes, content.resource)
-    this._encodeString(bytes, 'service')
+    bytes.set(KEY_SERVICE)
     this._encodeString(bytes, content.service)
-    this._encodeString(bytes, 'error')
+    bytes.set(KEY_ERROR)
     bytes.writeNumber(content.error)
-    this._encodeString(bytes, 'start')
+    bytes.set(KEY_START)
     bytes.writeNumber(content.start)
-    this._encodeString(bytes, 'duration')
+    bytes.set(KEY_DURATION)
     bytes.writeNumber(content.duration)
-    /**
-     * We include `test_session_id` and `test_suite_id`
-     * in the root of the event by passing them via the `meta` dict.
-     * This is to avoid changing the span format in packages/dd-trace/src/format.js,
-     * which can have undesired side effects in other products.
-     * But `test_session_id` and `test_suite_id` are *not* supposed to be in `meta`,
-     * so we delete them before enconding the dictionary.
-     * TODO: find a better way to do this.
-     */
-    if (content.meta.test_session_id) {
-      this._encodeString(bytes, 'test_session_id')
-      this._encodeId(bytes, id(content.meta.test_session_id, 10))
-      delete content.meta.test_session_id
+
+    if (testSessionId) {
+      bytes.set(KEY_TEST_SESSION_ID)
+      this._encodeId(bytes, id(testSessionId, 10))
     }
 
-    if (content.meta.test_module_id) {
-      this._encodeString(bytes, 'test_module_id')
-      this._encodeId(bytes, id(content.meta.test_module_id, 10))
-      delete content.meta.test_module_id
+    if (testModuleId) {
+      bytes.set(KEY_TEST_MODULE_ID)
+      this._encodeId(bytes, id(testModuleId, 10))
     }
 
-    if (content.meta.test_suite_id) {
-      this._encodeString(bytes, 'test_suite_id')
-      this._encodeId(bytes, id(content.meta.test_suite_id, 10))
-      delete content.meta.test_suite_id
+    if (testSuiteId) {
+      bytes.set(KEY_TEST_SUITE_ID)
+      this._encodeId(bytes, id(testSuiteId, 10))
     }
 
     if (itrCorrelationId) {
-      this._encodeString(bytes, ITR_CORRELATION_ID)
+      bytes.set(KEY_ITR_CORRELATION_ID)
       this._encodeString(bytes, itrCorrelationId)
-      delete content.meta[ITR_CORRELATION_ID]
     }
 
-    this._encodeString(bytes, 'meta')
-    this._encodeMap(bytes, content.meta)
-    this._encodeString(bytes, 'metrics')
+    this.#encodeFilteredMeta(bytes, meta, true, Boolean(itrCorrelationId), testLevelsMetadataTags)
+    bytes.set(KEY_METRICS)
     this._encodeMap(bytes, content.metrics)
   }
 
-  _encodeEvent (bytes, event) {
-    bytes.writeMapPrefix(Object.keys(event).length)
-    this._encodeString(bytes, 'type')
-    this._encodeString(bytes, event.type)
+  _encodeEvent (bytes, type, version, content, testLevelsMetadataTags) {
+    bytes.writeMapPrefix(EVENT_KEYS_LENGTH)
+    bytes.set(KEY_TYPE)
+    this._encodeString(bytes, type)
 
-    this._encodeString(bytes, 'version')
-    bytes.writeNumber(event.version)
+    bytes.set(KEY_VERSION)
+    bytes.writeNumber(version)
 
-    this._encodeString(bytes, 'content')
-    if (event.type === 'span' || event.type === 'test') {
-      this._encodeEventContent(bytes, event.content)
-    } else if (event.type === 'test_suite_end') {
-      this._encodeTestSuite(bytes, event.content)
-    } else if (event.type === 'test_module_end') {
-      this._encodeTestModule(bytes, event.content)
-    } else if (event.type === 'test_session_end') {
-      this._encodeTestSession(bytes, event.content)
+    bytes.set(KEY_CONTENT)
+    if (type === 'span') {
+      this._encodeEventContent(bytes, content)
+    } else if (type === 'test') {
+      this._encodeEventContent(bytes, content, testLevelsMetadataTags)
+    } else if (type === 'test_suite_end') {
+      this._encodeTestSuite(bytes, content, testLevelsMetadataTags)
+    } else if (type === 'test_module_end') {
+      this._encodeTestModule(bytes, content, testLevelsMetadataTags)
+    } else if (type === 'test_session_end') {
+      this._encodeTestSession(bytes, content, testLevelsMetadataTags)
     }
   }
 
   _encode (bytes, trace) {
     const startTime = monotonicNow()
-
-    const events = trace.map(formatSpan)
-
-    this._eventCount += events.length
-
-    const hasTestLevelsMetadata = this.testLevelsMetadataKeys.length !== 0
-    for (const event of events) {
-      if (hasTestLevelsMetadata) {
-        this._removeDuplicateTestLevelsMetadata(event)
-      }
-      this._encodeEvent(bytes, event)
+    const stringBufferAtStart = this._stringBytes.buffer
+    const testLevelsSource = this.metadataTags[TEST_LEVELS_METADATA]
+    if (testLevelsSource !== this.#cachedTestLevelsSource) {
+      this.#cachedTestLevelsSource = testLevelsSource
+      this.#cachedTestLevelsLookup = testLevelsSource
+        ? new Map(Object.entries(testLevelsSource))
+        : undefined
     }
+    const testLevelsMetadataTags = this.#cachedTestLevelsLookup
+
+    this._eventCount += trace.length
+
+    for (let i = 0; i < trace.length; i++) {
+      const span = trace[i]
+      const type = ALLOWED_CONTENT_TYPES.has(span.type) ? span.type : 'span'
+      const version = span.type === 'test' && span.meta && span.meta.test_session_id ? 2 : ENCODING_VERSION
+      const content = normalizeSpan(truncateSpan(span))
+      this._encodeEvent(bytes, type, version, content, testLevelsMetadataTags)
+    }
+
+    if (this._stringBytes.buffer !== stringBufferAtStart) {
+      this._refreshStringCache()
+    }
+
     distributionMetric(
       TELEMETRY_ENDPOINT_PAYLOAD_SERIALIZATION_MS,
       { endpoint: 'test_cycle' },

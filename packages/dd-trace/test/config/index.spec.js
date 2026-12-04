@@ -421,6 +421,28 @@ describe('Config', () => {
     })
   })
 
+  describe('DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED', () => {
+    it('defaults to true', () => {
+      const config = getConfig()
+
+      assert.strictEqual(config.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED, true)
+      assertConfigUpdateContains(updateConfig.firstCall.args[0], [
+        { name: 'DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED', value: true, origin: 'default' },
+      ])
+    })
+
+    it('can be disabled from the environment', () => {
+      process.env.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED = 'false'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED, false)
+      assertConfigUpdateContains(updateConfig.firstCall.args[0], [
+        { name: 'DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED', value: false, origin: 'env_var' },
+      ])
+    })
+  })
+
   it('should accept a circular logger instance without overflowing the stack (issue #8122)', () => {
     // Shape mirrors winston: log methods, transports with a parent back-reference,
     // and stream-state self-references (Transform's _readableState.pipes).
@@ -5392,12 +5414,12 @@ describe('Config', () => {
         const config = getConfig(options)
         assert.strictEqual(config.testOptimization.DD_CODE_COVERAGE_FLAGS, undefined)
       })
-      it('should read code coverage flags from the environment as a string', () => {
+      it('should parse code coverage flags from the environment as an array', () => {
         process.env.DD_CODE_COVERAGE_FLAGS = ' type:unit-tests, ,jvm-21,type:unit-tests, '
         const config = getConfig(options)
-        assert.strictEqual(
+        assert.deepStrictEqual(
           config.testOptimization.DD_CODE_COVERAGE_FLAGS,
-          ' type:unit-tests, ,jvm-21,type:unit-tests, '
+          ['type:unit-tests', 'jvm-21', 'type:unit-tests']
         )
       })
       it('should activate ITR by default', () => {
@@ -6781,6 +6803,50 @@ rules:
       assertConfigUpdateContains(updateConfig.firstCall.args[0], [
         { name: 'DD_APPSEC_COLLECT_ALL_HEADERS', value: false, origin: 'default' },
       ])
+    })
+
+    describe('DD_DATA_STREAMS_ENABLED', () => {
+      const envValues = [undefined, 'true', 'false']
+      const rcValues = [undefined, 'true', 'false']
+
+      for (const envValue of envValues) {
+        for (const rcValue of rcValues) {
+          const expected = rcValue === undefined ? envValue === 'true' : rcValue === 'true'
+
+          it(`should resolve dsmEnabled to ${expected} with env ${envValue} and remote config ${rcValue}`, () => {
+            if (envValue !== undefined) process.env.DD_DATA_STREAMS_ENABLED = envValue
+            const config = getConfig()
+
+            config.setRemoteConfig(rcValue === undefined ? {} : { DD_DATA_STREAMS_ENABLED: rcValue })
+
+            assert.strictEqual(config.dsmEnabled, expected)
+            assert.strictEqual(
+              config.getOrigin('dsmEnabled'),
+              rcValue === undefined ? (envValue === undefined ? 'default' : 'env_var') : 'remote_config'
+            )
+          })
+
+          it(`should fall back to env ${envValue} when remote config ${rcValue} is removed`, () => {
+            if (envValue !== undefined) process.env.DD_DATA_STREAMS_ENABLED = envValue
+            const config = getConfig()
+
+            if (rcValue !== undefined) config.setRemoteConfig({ DD_DATA_STREAMS_ENABLED: rcValue })
+            config.setRemoteConfig(null)
+
+            assert.strictEqual(config.dsmEnabled, envValue === 'true')
+          })
+        }
+      }
+
+      it('should keep dsmEnabled false in agentless mode even when remote config enables it', () => {
+        process.env.DD_AGENTLESS_ENABLED = 'true'
+        process.env.DD_API_KEY = 'api-key'
+        const config = getConfig()
+
+        config.setRemoteConfig({ DD_DATA_STREAMS_ENABLED: 'true' })
+
+        assert.strictEqual(config.dsmEnabled, false)
+      })
     })
 
     it('should resolve env-var-keyed configs via configurationsTable', () => {
