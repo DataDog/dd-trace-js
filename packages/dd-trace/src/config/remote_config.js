@@ -2,6 +2,7 @@
 
 const RemoteConfigCapabilities = require('../remote_config/capabilities')
 const log = require('../log')
+const applyRemoteConfig = require('./remote-config-layers')
 
 module.exports = {
   enable,
@@ -159,6 +160,7 @@ function enable (rc, config, onConfigUpdated) {
   rc.updateCapabilities(RemoteConfigCapabilities.APM_TRACING_ENABLE_DYNAMIC_INSTRUMENTATION, true)
   rc.updateCapabilities(RemoteConfigCapabilities.APM_TRACING_ENABLE_LIVE_DEBUGGING, true)
   rc.updateCapabilities(RemoteConfigCapabilities.APM_TRACING_ENABLE_CODE_ORIGIN, true)
+  rc.updateCapabilities(RemoteConfigCapabilities.APM_TRACING_DATA_STREAMS_ENABLED, true)
 
   // This tracer supports receiving the full SDK_CONFIGURATION settings map, env-var-keyed.
   rc.updateCapabilities(RemoteConfigCapabilities.SDK_CONFIGURATION, true)
@@ -181,7 +183,7 @@ function enable (rc, config, onConfigUpdated) {
       transaction.ack(item.path)
     }
 
-    config.setRemoteConfig(sdkConfigManager.getMergedConfig())
+    applyRemoteConfig(config, 'APM_TRACING', sdkConfigManager.getMergedConfig())
 
     onConfigUpdated()
   })

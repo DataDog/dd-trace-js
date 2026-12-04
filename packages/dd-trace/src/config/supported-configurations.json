@@ -131,6 +131,14 @@
         "default": "false"
       }
     ],
+    "DD_MCP_CAPTURE_INTENT": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "false",
+        "namespace": "mcp"
+      }
+    ],
     "DD_MIN_COLD_START_DURATION": [
       {
         "implementation": "B",
@@ -183,6 +191,15 @@
         "aliases": [
           "DD_TRACE_AGENT_HOSTNAME"
         ]
+      }
+    ],
+    "DD_AI_GUARD_DISABLED_INTEGRATIONS": [
+      {
+        "implementation": "A",
+        "type": "array",
+        "namespace": "aiguard",
+        "default": null,
+        "description": "Comma-separated integration names for which AI Guard automatic evaluation is disabled."
       }
     ],
     "DD_AI_GUARD_ANALYZE_STREAM_RESPONSES_ENABLED": [
@@ -247,6 +264,18 @@
           "experimental.aiguard.maxMessagesLength"
         ],
         "default": "16"
+      }
+    ],
+    "DD_AI_GUARD_MCP_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "namespace": "aiguard",
+        "configurationNames": [
+          "experimental.aiguard.mcpEnabled"
+        ],
+        "default": "true",
+        "description": "Identify the MCP server of the MCP tool calls that AI Guard evaluates."
       }
     ],
     "DD_AI_GUARD_REDACTION_ENABLED": [
@@ -837,8 +866,8 @@
     ],
     "DD_CODE_COVERAGE_FLAGS": [
       {
-        "implementation": "A",
-        "type": "string",
+        "implementation": "B",
+        "type": "array",
         "default": null,
         "namespace": "testOptimization"
       }
@@ -892,6 +921,13 @@
         "configurationNames": [
           "dsmEnabled"
         ]
+      }
+    ],
+    "DD_DATA_STREAMS_HTTP_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "true"
       }
     ],
     "DD_DBM_INJECT_SQL_BASEHASH": [
@@ -1442,14 +1478,14 @@
     ],
     "DD_IAST_REDACTION_VALUE_PATTERN": [
       {
-        "implementation": "A",
+        "implementation": "J",
         "type": "string",
         "namespace": "iast",
         "configurationNames": [
           "iast.redactionValuePattern",
           "experimental.iast.redactionValuePattern"
         ],
-        "default": "(?:bearer\\s+[a-z0-9\\._\\-]+|glpat-[\\w\\-]{20}|gh[opsu]_[0-9a-zA-Z]{36}|ey[I-L][\\w=\\-]+\\.ey[I-L][\\w=\\-]+(?:\\.[\\w.+/=\\-]+)?|(?:[\\-]{5}BEGIN[a-z\\s]+PRIVATE\\sKEY[\\-]{5}[^\\-]+[\\-]{5}END[a-z\\s]+PRIVATE\\sKEY[\\-]{5}|ssh-rsa\\s*[a-z0-9/\\.+]{100,})|[\\w\\.-]+@[a-zA-Z\\d\\.-]+\\.[a-zA-Z]{2,})"
+        "default": "(?:bearer\\s+[a-z0-9\\._\\-]+|glpat-[\\w\\-]{20}|gh[opsu]_[0-9a-zA-Z]{36}|ey[I-L](?:(?!ey[I-L][\\w=\\-])[\\w=\\-])+\\.ey[I-L][\\w=\\-]+(?:\\.[\\w.+/=\\-]+)?|(?:[\\-]{5}BEGIN[a-z\\s]+PRIVATE\\sKEY[\\-]{5}[^\\-]+[\\-]{5}END[a-z\\s]+PRIVATE\\sKEY[\\-]{5}|ssh-rsa\\s*[a-z0-9/\\.+]{100,})|(?<![\\w\\.-])[\\w\\.-]+@[a-zA-Z\\d\\.-]+\\.[a-zA-Z]{2,})"
       }
     ],
     "DD_IAST_REQUEST_SAMPLING": [
@@ -2314,6 +2350,13 @@
         "type": "string",
         "default": null,
         "description": "Internal: Absolute path to planning metadata supplied by ddtest run."
+      }
+    ],
+    "DD_TEST_OPTIMIZATION_RUNTIME_TAGS": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
       }
     ],
     "DD_TEST_SESSION_NAME": [
@@ -3210,6 +3253,13 @@
         "default": "true"
       }
     ],
+    "DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "true"
+      }
+    ],
     "DD_TRACE_GOOGLE_CLOUD_VERTEXAI_ENABLED": [
       {
         "implementation": "A",
@@ -4086,10 +4136,7 @@
         "implementation": "D",
         "type": "array",
         "default": "datadog,tracecontext,baggage",
-        "transform": "validatePropagationStyles",
-        "aliases": [
-          "OTEL_PROPAGATORS"
-        ]
+        "transform": "validatePropagationStyles"
       }
     ],
     "DD_TRACE_PROPAGATION_STYLE_EXTRACT": [
@@ -4593,10 +4640,10 @@
     ],
     "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": [
       {
-        "implementation": "B",
+        "implementation": "C",
         "type": "string",
-        "default": "http/json",
-        "allowed": "http/json",
+        "default": "http/protobuf",
+        "allowed": "grpc|http/json|http/protobuf",
         "transform": "toLowerCase",
         "aliases": [
           "OTEL_EXPORTER_OTLP_PROTOCOL"
@@ -4706,6 +4753,48 @@
         ]
       }
     ],
+    "OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "transform": "validateHttpUrl",
+        "default": null
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_PROFILES_HEADERS": [
+      {
+        "implementation": "B",
+        "type": "map",
+        "default": null,
+        "aliases": [
+          "OTEL_EXPORTER_OTLP_HEADERS"
+        ],
+        "sensitive": true
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_PROFILES_PROTOCOL": [
+      {
+        "implementation": "B",
+        "type": "string",
+        "default": "http/protobuf",
+        "allowed": "http/protobuf",
+        "transform": "toLowerCase",
+        "aliases": [
+          "OTEL_EXPORTER_OTLP_PROTOCOL"
+        ]
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_PROFILES_TIMEOUT": [
+      {
+        "implementation": "B",
+        "type": "int",
+        "default": "10000",
+        "allowed": "[1-9]\\d*",
+        "aliases": [
+          "OTEL_EXPORTER_OTLP_TIMEOUT"
+        ]
+      }
+    ],
     "OTEL_EXPORTER_OTLP_PROTOCOL": [
       {
         "implementation": "A",
@@ -4741,6 +4830,15 @@
         "transform": "toLowerCase"
       }
     ],
+    "OTEL_PROFILES_EXPORTER": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null,
+        "allowed": "none|otlp",
+        "transform": "toLowerCase"
+      }
+    ],
     "OTEL_METRIC_EXPORT_INTERVAL": [
       {
         "implementation": "A",
@@ -4757,6 +4855,14 @@
         "default": "7500"
       }
     ],
+    "OTEL_PROPAGATORS": [
+      {
+        "implementation": "A",
+        "type": "array",
+        "default": "",
+        "transform": "validateOtelPropagators"
+      }
+    ],
     "OTEL_RESOURCE_ATTRIBUTES": [
       {
         "implementation": "A",
@@ -4767,18 +4873,17 @@
     ],
     "OTEL_SDK_DISABLED": [
       {
-        "implementation": "C",
+        "implementation": "B",
         "type": "boolean",
-        "default": "true"
+        "default": null
       }
     ],
     "OTEL_TRACES_EXPORTER": [
       {
-        "implementation": "H",
-        "type": "string",
+        "implementation": "J",
+        "type": "array",
         "default": null,
-        "allowed": "none|otlp",
-        "transform": "toLowerCase"
+        "transform": "parseOtelExporterList"
       }
     ],
     "OTEL_TRACES_SAMPLER": [
