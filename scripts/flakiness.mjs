@@ -7,10 +7,9 @@ import { findMatchingOwners, parseCodeowners } from 'codeowners-audit/lib/codeow
 import { Octokit } from 'octokit'
 import pLimit from 'p-limit'
 
-import { listJunitArtifacts, readJunitArtifact } from './junit-artifacts.mjs'
-import { getFailedJobIds } from './workflow-jobs.mjs'
+import { getFailedJobs } from './workflow-jobs.mjs'
 
-/** @typedef {Map<number, ReturnType<Octokit['rest']['actions']['getJobForWorkflowRun']>>} JobRequests */
+/** @typedef {import('./test-recovery-evidence.mjs').RecoveredTest} RecoveredTest */
 
 const {
   BRANCH,
@@ -44,7 +43,7 @@ const workflows = [
 
 /** @type {Map<string, Map<string, string[]>>} */
 const flaky = new Map()
-/** @type {Map<string, Map<string, { result: import('./junit-artifacts.mjs').TestResult, urls: Set<string> }>>} */
+/** @type {Map<string, Map<string, { result: RecoveredTest, urls: Set<string> }>>} */
 const testsByOwner = new Map()
 const codeowners = parseCodeowners(readFileSync(new URL('../.github/CODEOWNERS', import.meta.url), 'utf8'))
 const untilMatch = UNTIL?.match(/^\d{4}-\d{2}-\d{2}$/)?.[0]
@@ -104,12 +103,12 @@ async function checkWorkflowRuns (id, page = 1) {
 }
 
 async function checkWorkflowJobs (run) {
-  const jobIds = await limit(() => getFailedJobIds(octokit, run))
-  /** @type {JobRequests} */
-  const jobRequests = new Map()
+  const { jobIds, evidence } = await limit(() => getFailedJobs(octokit, run))
   // GraphQL cannot filter by attempt. Successful runs can still contain allowed failures.
   const jobs = await Promise.all(jobIds.map(async jobId => {
-    const { data: job } = await getWorkflowJob(jobId, jobRequests)
+    const { data: job } = await limit(() => octokit.rest.actions.getJobForWorkflowRun({
+      owner: 'DataDog', repo: 'dd-trace-js', job_id: jobId,
+    }))
     if (!Number.isSafeInteger(job?.run_attempt)) {
       throw new TypeError(`Missing attempt for workflow job ${jobId}.`)
     }
@@ -133,89 +132,41 @@ async function checkWorkflowJobs (run) {
     }
     failuresByName.get(name).push(job.html_url)
   }
-  if (earlierJobs.size === 0) {
-    return
-  }
-
-  let reportsByName
-  try {
-    reportsByName = await limit(() => listJunitArtifacts(octokit, run.id, run.run_attempt))
-  } catch (error) {
-    console.warn('Could not list JUnit artifacts for workflow run %d (%s).', run.id, error.status ?? error.name)
-    return
-  }
-
-  /** @type {Map<number, ReturnType<typeof readJunitArtifact>>} */
-  const reads = new Map()
-  const comparisons = []
-  for (const reports of reportsByName.values()) {
-    for (const failed of reports.values()) {
-      const job = earlierJobs.get(failed.jobId)
-      if (!job || failed.attempt !== job.run_attempt) {
-        continue
-      }
-      for (const retry of reports.values()) {
-        if (retry.attempt > failed.attempt) {
-          comparisons.push(recordRecoveredTests(failed, retry, job, jobRequests, reads))
-        }
+  const failedJobs = new Set(jobIds)
+  for (const report of evidence) {
+    if (report.runId !== run.id || report.attempt > run.run_attempt) {
+      continue
+    }
+    for (const result of report.recoveries) {
+      const job = earlierJobs.get(result.jobId)
+      if (job && result.attempt === job.run_attempt && result.attempt < report.attempt &&
+          !failedJobs.has(result.retryJobId)) {
+        recordRecoveredTest(result, job.html_url)
       }
     }
   }
-  await Promise.all(comparisons)
 }
 
 /**
- * @param {number} id
- * @param {JobRequests} requests
+ * @param {RecoveredTest} result
+ * @param {string} url
  */
-function getWorkflowJob (id, requests) {
-  let request = requests.get(id)
-  if (request === undefined) {
-    request = limit(() => octokit.rest.actions.getJobForWorkflowRun({
-      owner: 'DataDog', repo: 'dd-trace-js', job_id: id,
-    }))
-    requests.set(id, request)
-  }
-  return request
-}
-
-/**
- * @param {import('./junit-artifacts.mjs').JunitArtifact} failed
- * @param {import('./junit-artifacts.mjs').JunitArtifact} retry
- * @param {{ name: string, html_url: string, run_id: number }} job
- * @param {JobRequests} jobRequests
- * @param {Map<number, ReturnType<typeof readJunitArtifact>>} reads
- */
-async function recordRecoveredTests (failed, retry, job, jobRequests, reads) {
-  try {
-    const { data: rerun } = await getWorkflowJob(retry.jobId, jobRequests)
-    if (rerun.run_id !== job.run_id || rerun.name !== job.name || rerun.run_attempt !== retry.attempt ||
-        rerun.conclusion !== 'success') {
-      return
-    }
-  } catch (error) {
-    console.warn('Could not verify retry job %d (%s).', retry.jobId, error.status ?? error.name)
+function recordRecoveredTest (result, url) {
+  const owners = findMatchingOwners(result.file, codeowners)?.filter(owner => /^@datadog\/[\w-]+$/i.test(owner))
+  if (!owners?.length) {
     return
   }
 
-  for (const artifact of [failed, retry]) {
-    if (!reads.has(artifact.id)) reads.set(artifact.id, limit(() => readJunitArtifact(octokit, artifact)))
+  const team = owners.join(', ')
+  const testKey = JSON.stringify([result.file, result.suite, result.name])
+  if (!testsByOwner.has(team)) {
+    testsByOwner.set(team, new Map())
   }
-  const [failedCases, retryCases] = await Promise.all([reads.get(failed.id), reads.get(retry.id)])
-  if (!failedCases || !retryCases) return
-
-  for (const [key, result] of failedCases) {
-    if (result?.status !== 'fail' || retryCases.get(key)?.status !== 'pass') continue
-    const owners = findMatchingOwners(result.file, codeowners)?.filter(owner => /^@datadog\/[\w-]+$/i.test(owner))
-    if (!owners?.length) continue
-
-    const team = owners.join(', ')
-    const testKey = JSON.stringify([result.file, result.suite, result.name])
-    if (!testsByOwner.has(team)) testsByOwner.set(team, new Map())
-    const tests = testsByOwner.get(team)
-    if (!tests.has(testKey)) tests.set(testKey, { result, urls: new Set() })
-    tests.get(testKey).urls.add(job.html_url)
+  const tests = testsByOwner.get(team)
+  if (!tests.has(testKey)) {
+    tests.set(testKey, { result, urls: new Set() })
   }
+  tests.get(testKey).urls.add(url)
 }
 
 /**

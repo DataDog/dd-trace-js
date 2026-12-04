@@ -38,6 +38,14 @@ jobs:
         with:
           id: ${{ github.job }}
 
+  test-recoveries:
+    name: ${{ github.workflow }} / Test recoveries
+    needs: [tracing-macos, tracing-ubuntu, tracing-windows]
+    if: "!cancelled() && github.run_attempt != '1'"
+    permissions:
+      contents: read
+    uses: ./.github/workflows/record-test-recoveries.yml
+
   tracing-ubuntu:
     runs-on: ubuntu-latest
     permissions:
