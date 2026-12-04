@@ -16,12 +16,15 @@ const processTags = require('../../dd-trace/src/process-tags')
 const propagationHash = require('../../dd-trace/src/propagation-hash')
 const { waitForTopicReady } = require('./helpers')
 
-const getDsmPathwayHash = (testTopic, isProducer, parentHash) => {
+const getDsmPathwayHash = (testTopic, isProducer, parentHash, clusterId) => {
   let edgeTags
   if (isProducer) {
     edgeTags = ['direction:out', 'topic:' + testTopic, 'type:kafka']
   } else {
     edgeTags = ['direction:in', 'group:test-group-confluent', 'topic:' + testTopic, 'type:kafka']
+  }
+  if (clusterId) {
+    edgeTags.push(`kafka_cluster_id:${clusterId}`)
   }
 
   edgeTags.sort()
@@ -56,6 +59,7 @@ describe('Plugin', () => {
         let consumer
         let expectedProducerHash
         let expectedConsumerHash
+        let clusterId
 
         beforeEach(async () => {
           messages = [{ key: 'key1', value: 'test2' }]
@@ -80,6 +84,8 @@ describe('Plugin', () => {
           testTopic = `test-topic-${randomUUID()}`
           admin = kafka.admin()
           await admin.connect()
+          // `clusterId()` exists from 1.11.0 on; earlier releases expose no cluster id to report.
+          clusterId = typeof admin.clusterId === 'function' ? await admin.clusterId() : undefined
           await admin.createTopics({
             topics: [{
               topic: testTopic,
@@ -98,8 +104,8 @@ describe('Plugin', () => {
         })
 
         beforeEach(() => {
-          expectedProducerHash = getDsmPathwayHash(testTopic, true, ENTRY_PARENT_HASH)
-          expectedConsumerHash = getDsmPathwayHash(testTopic, false, expectedProducerHash)
+          expectedProducerHash = getDsmPathwayHash(testTopic, true, ENTRY_PARENT_HASH, clusterId)
+          expectedConsumerHash = getDsmPathwayHash(testTopic, false, expectedProducerHash, clusterId)
         })
 
         afterEach(async () => {
@@ -121,6 +127,27 @@ describe('Plugin', () => {
             const messages = [{ key: 'consumerDSM1', value: 'test2' }]
             await sendMessages(kafka, testTopic, messages)
             assert.strictEqual(setDataStreamsContextSpy.args[0][0].hash, expectedProducerHash)
+          })
+
+          it('Should give the first native produce after ready the pathway hash of later ones', async () => {
+            const producer = new nativeApi.Producer({ 'bootstrap.servers': '127.0.0.1:9092', dr_cb: true })
+            const hashes = []
+            const produce = () => {
+              producer.produce(testTopic, null, Buffer.from('native'), 'native-key')
+              hashes.push(setDataStreamsContextSpy.lastCall.args[0].hash)
+            }
+
+            await /** @type {Promise<void>} */ (new Promise((resolve, reject) => {
+              producer.once('ready', () => {
+                produce()
+                resolve()
+              })
+              producer.connect({}, (error) => { if (error) reject(error) })
+            }))
+            produce()
+            await new Promise((resolve) => producer.disconnect(resolve))
+
+            assert.deepStrictEqual(hashes, [expectedProducerHash, expectedProducerHash])
           })
 
           it('Should set a checkpoint on consume (eachMessage)', async () => {
@@ -258,6 +285,7 @@ describe('Plugin', () => {
             assert.strictEqual(runArg?.topic, commitMeta.topic)
             assert.strictEqual(runArg?.type, 'kafka_commit')
             assert.strictEqual(runArg?.consumer_group, groupId)
+            assert.strictEqual(runArg?.kafka_cluster_id, clusterId)
           })
 
           it('Should add backlog on producer response', async () => {
