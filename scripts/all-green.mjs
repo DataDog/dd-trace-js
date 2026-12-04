@@ -14,7 +14,7 @@ import {
 } from './all-green-runs.mjs'
 import { downloadArtifacts } from './download-artifacts.mjs'
 import { logUploads, hasUploadFailed } from './run-upload.mjs'
-import { uploadAllJunit } from './upload-junit.mjs'
+import { uploadRunJunit } from './upload-junit.mjs'
 import {
   hasCodecovCommit, sendCodecovNotifications, shouldNotifyCodecov, uploadAllCoverageToDatadog, uploadCoverage,
 } from './upload-coverage.mjs'
@@ -128,8 +128,8 @@ const processingPromises = []
 let hasProcessingFailure = false
 
 /**
- * Download a single finished workflow run's junit and coverage artifacts, merge them, and upload
- * the coverage merge to Codecov.
+ * Download a single finished workflow run's junit and coverage artifacts, upload its junit reports
+ * to Datadog with per-job metadata, and upload its merged coverage to Codecov.
  *
  * @param {{ id: number, name: string }} run
  * @returns {Promise<void>}
@@ -141,15 +141,18 @@ async function processRun (run) {
     process.exitCode = 1
   }
 
-  const coverageResults = await uploadCoverage(run, {
-    sha: HEAD_SHA,
-    branch: HEAD_BRANCH,
-    prNumber: PR_NUMBER,
-    eventName: GITHUB_EVENT_NAME,
-    baseRef: BASE_REF,
-  })
+  const [coverageResults, junitResults] = await Promise.all([
+    uploadCoverage(run, {
+      sha: HEAD_SHA,
+      branch: HEAD_BRANCH,
+      prNumber: PR_NUMBER,
+      eventName: GITHUB_EVENT_NAME,
+      baseRef: BASE_REF,
+    }),
+    uploadRunJunit(run.id),
+  ])
   const downloadSummary = failed > 0 ? `${downloaded} artifact(s), ${failed} failed` : `${downloaded} artifact(s)`
-  logUploads(`${run.name} (${downloadSummary})`, coverageResults)
+  logUploads(`${run.name} (${downloadSummary})`, [...coverageResults, ...junitResults])
 }
 
 /**
@@ -304,8 +307,8 @@ async function checkAllGreen () {
   console.log(`Waiting for ${processingPromises.length} workflow run report upload(s) to finish.`)
   await Promise.all(processingPromises)
 
-  const [junitResults, coverageResults] = await Promise.all([uploadAllJunit(), uploadAllCoverageToDatadog()])
-  logUploads('junit + coverage (every run)', [...junitResults, ...coverageResults])
+  const coverageResults = await uploadAllCoverageToDatadog()
+  logUploads('coverage (every run)', coverageResults)
 
   const outcome = getAllGreenOutcome(runs, staleFailureRunIds)
   if (!done) {
