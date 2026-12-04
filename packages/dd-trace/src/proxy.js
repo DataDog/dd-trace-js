@@ -1,9 +1,12 @@
 'use strict'
 
+const { isMainThread } = require('node:worker_threads')
 const { channel } = require('dc-polyfill')
 const uuid = require('../../../vendor/dist/crypto-randomuuid')
+const shimmer = require('../../datadog-shimmer')
 const NoopProxy = require('./noop/proxy')
 const DatadogTracer = require('./tracer')
+const { DataStreamsCheckpointer } = require('./datastreams')
 const getConfig = require('./config')
 const { reseed } = require('./id')
 const runtimeMetrics = require('./runtime_metrics')
@@ -33,6 +36,19 @@ const {
 const OPENFEATURE_STATE_NOOP = 0
 const OPENFEATURE_STATE_LAZY = 1
 const OPENFEATURE_STATE_ACTIVE = 2
+
+// In an AWS Lambda MicroVM the platform snapshots the process after POST /ready and resumes every
+// clone with POST /run, so the tracer starts on /run: a running tracer would be copied into every clone.
+const START_STATE_DEFERRED = 0
+const START_STATE_STARTED = 1
+
+const MICROVM_RUN_PATH = '/aws/lambda-microvms/runtime/v1/run'
+// Worker threads never see the /run request, which reaches the main thread's server.
+const MICROVM_RUN_RELAY = 'dd-trace:aws-lambda-microvm:run'
+
+// Set by NoopProxy and replaced when the tracer starts. While the start is deferred they forward,
+// so a reference the application takes at boot reaches the started object after /run.
+const FORWARDED_PROPERTIES = ['aiguard', 'appsec', 'dataStreamsCheckpointer', 'dogstatsd', 'llmobs', 'openfeature']
 
 const configUpdateChannel = channel('datadog:config:update')
 
@@ -110,6 +126,17 @@ class Tracer extends NoopProxy {
   /** @type {boolean} */
   #iastUnavailable = false
 
+  #startState = START_STATE_STARTED
+
+  /** @type {import('../../../index').TracerOptions | undefined} */
+  #deferredOptions
+
+  /** @type {Set<string>} */
+  #forwardedBeforeStart = new Set()
+
+  /** @type {import('../../../index').Scope | undefined} */
+  #deferredScope
+
   constructor () {
     super()
 
@@ -143,6 +170,10 @@ class Tracer extends NoopProxy {
       openfeature: new LazyModule(() => require('./openfeature')),
       rewriter: new LazyModule(() => require('./appsec/iast/taint-tracking/rewriter')),
     }
+
+    if (IS_AWS_LAMBDA_MICROVM) {
+      this.#deferStartUntilRun()
+    }
   }
 
   /**
@@ -153,12 +184,21 @@ class Tracer extends NoopProxy {
 
     this._initialized = true
 
+    if (this.#startState === START_STATE_DEFERRED) {
+      this.#deferredOptions = options
+      this.#prepareMicroVmSnapshot()
+      return this
+    }
+
+    return this.#start(options)
+  }
+
+  /**
+   * @param {import('../../../index').TracerOptions} [options]
+   */
+  #start (options) {
     try {
       const config = getConfig(options) // TODO: support dynamic code config
-
-      if (IS_AWS_LAMBDA_MICROVM) {
-        this.#registerMicroVmRunHook(config)
-      }
 
       // Add config dependent process tags
       processTags.initialize(config)
@@ -327,49 +367,109 @@ class Tracer extends NoopProxy {
   }
 
   /**
-   * Listens for the MicroVM /run lifecycle event and triggers a one-time
-   * identity reset on first fire.
-   *
-   * @param {import('./config/config-base')} config
+   * Keeps the instrumentation that `require('dd-trace')` installed and defers everything `init()`
+   * starts (configuration, runtime ID, exporters, timers, products) until the MicroVM /run hook,
+   * which Node publishes from its HTTP parser for every `node:http` server before dispatching it.
    */
-  #registerMicroVmRunHook (config) {
+  #deferStartUntilRun () {
+    this.#startState = START_STATE_DEFERRED
+    // Disabled until the tracer starts: it reads `dsmEnabled` from an empty configuration.
+    this.dataStreamsCheckpointer = new DataStreamsCheckpointer({ _config: {} })
+    for (const property of FORWARDED_PROPERTIES) {
+      this[property] = this.#forward(property, this[property])
+    }
+
+    if (isMainThread) {
+      const requestStart = channel('http.server.request.start')
+      const onRequest = ({ request }) => {
+        if (request.method !== 'POST' || request.url !== MICROVM_RUN_PATH) return
+        requestStart.unsubscribe(onRequest)
+        this.#run()
+      }
+      requestStart.subscribe(onRequest)
+    } else {
+      const relay = new BroadcastChannel(MICROVM_RUN_RELAY)
+      relay.unref?.()
+      relay.addEventListener('message', event => {
+        if (!(event instanceof MessageEvent) || event.data !== true) return
+        relay.close()
+        this.#run()
+      })
+      // Asks a main thread that already started, for a worker created after /run.
+      relay.postMessage(false)
+    }
+  }
+
+  /**
+   * The one transition from DEFERRED to STARTED.
+   */
+  #run () {
+    if (this.#startState === START_STATE_STARTED) return
+    this.#startState = START_STATE_STARTED
+
+    // A throw here would escape a diagnostics_channel subscriber as an uncaught exception.
+    try {
+      // The ID batch and Node's UUID pool can hold entropy drawn before the snapshot.
+      drainUuidPool()
+      reseed()
+      if (this._initialized) {
+        this.#start(this.#deferredOptions)
+        // An OpenFeature SDK given `tracer.openfeature` at boot holds the forwarder, so create the
+        // provider now and let it fetch its configuration before the first evaluation.
+        if (this.#forwardedBeforeStart.has('openfeature')) Reflect.get(this, 'openfeature')
+      }
+      if (isMainThread) {
+        const relay = new BroadcastChannel(MICROVM_RUN_RELAY)
+        relay.unref?.()
+        relay.addEventListener('message', event => {
+          if (event instanceof MessageEvent && event.data === false) relay.postMessage(true)
+        })
+        relay.postMessage(true)
+      }
+    } catch (error) {
+      log.error('Error starting the tracer on MicroVM /run', error)
+    }
+  }
+
+  #prepareMicroVmSnapshot () {
     // Node reseeds its CSPRNG from the kernel on clone resume only when it links the base image's
-    // snapsafe libcrypto; a bundled OpenSSL keeps the snapshot's DRBG state, so the refresh below
-    // cannot produce distinct IDs. Logged at registration, during the image build, where the
-    // Dockerfile can still be fixed — not once per clone.
+    // snapsafe libcrypto; a bundled OpenSSL keeps the snapshot's DRBG state, so the start on /run
+    // cannot produce distinct IDs. Logged during the image build, where the Dockerfile can still
+    // be fixed — not once per clone.
     if (NODE_BUNDLES_OPENSSL) {
       log.error(BUNDLED_OPENSSL_WARNING)
     }
 
-    // Load code before the image snapshot; identity and metadata storage stay in /run.
-    const storeTracerMetadata = require('./tracer_metadata')
-    if (config.DD_TRACE_ENABLED) {
-      try {
-        require('@datadog/libdatadog-extras').maybeLoad('process-discovery')
-      } catch {
-        // Native metadata is optional; /run retains its existing availability handling.
-      }
+    // Load code before the image snapshot; the start on /run stores the metadata.
+    require('./tracer_metadata')
+    try {
+      require('@datadog/libdatadog-extras').maybeLoad('process-discovery')
+    } catch {
+      // Native metadata is optional; the tracer stores none without it.
     }
+    log.debug('AWS Lambda MicroVM: the tracer starts on POST %s', MICROVM_RUN_PATH)
+  }
 
-    const ch = channel('http.server.request.start')
-
-    const onHttpRequest = ({ request }) => {
-      if (request.method === 'POST' && request.url === '/aws/lambda-microvms/runtime/v1/run') {
-        ch.unsubscribe(onHttpRequest)
-        drainUuidPool()
-        reseed()
-        channel('datadog:identity:update').publish(config)
-        if (this._tracingInitialized) {
-          const metadata = storeTracerMetadata(config)
-          if (metadata === undefined) {
-            log.warn('Could not store tracer configuration for service discovery')
-          }
+  /**
+   * @template {object} T
+   * @param {string} property
+   * @param {T} noop - The object `property` holds until the tracer starts and replaces it.
+   * @param {() => T} [resolve]
+   * @returns {T}
+   */
+  #forward (property, noop, resolve = () => this[property]) {
+    const forwarder = new Proxy(/** @type {object} */ (noop), {
+      get: (target, key) => {
+        let current = /** @type {object} */ (resolve())
+        if (current === forwarder) {
+          current = target
+          this.#forwardedBeforeStart.add(property)
         }
-        channel('datadog:identity:refresh').publish(config)
-      }
-    }
-
-    ch.subscribe(onHttpRequest)
+        const value = Reflect.get(current, key)
+        return typeof value === 'function' ? value.bind(current) : value
+      },
+    })
+    return /** @type {T} */ (forwarder)
   }
 
   /**
@@ -540,6 +640,37 @@ class Tracer extends NoopProxy {
   use () {
     this._pluginManager.configurePlugin(...arguments)
     return this
+  }
+
+  /**
+   * @override
+   */
+  wrap (name, options, fn) {
+    if (this.#startState === START_STATE_STARTED) return super.wrap(name, options, fn)
+
+    if (!fn) {
+      fn = options
+      options = {}
+    }
+    if (typeof fn !== 'function') return fn
+
+    // The noop tracer returns `fn` itself, so a function wrapped at boot would stay untraced.
+    const tracer = this
+    let wrapped
+    return shimmer.wrapFunction(fn, original => function (...args) {
+      if (tracer.#startState === START_STATE_DEFERRED) return original.apply(this, args)
+      wrapped ??= tracer._tracer.wrap(name, options || {}, original)
+      return wrapped.apply(this, args)
+    })
+  }
+
+  /**
+   * @override
+   */
+  scope () {
+    if (this.#startState === START_STATE_STARTED) return super.scope()
+    this.#deferredScope ??= this.#forward('scope', super.scope(), () => this._tracer.scope())
+    return this.#deferredScope
   }
 
   /**
