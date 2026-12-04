@@ -162,6 +162,7 @@ export interface GeneratedConfig {
   DD_RUNTIME_METRICS_FLUSH_INTERVAL: number;
   DD_SPAN_SAMPLING_RULES_FILE: string | undefined;
   DD_TELEMETRY_FORWARDER_PATH: string | undefined;
+  DD_TEST_OPTIMIZATION_RUNTIME_TAGS: string | undefined;
   DD_TEST_SESSION_NAME: string | undefined;
   DD_TRACE_AEROSPIKE_ENABLED: boolean;
   DD_TRACE_AI_ENABLED: boolean;
@@ -266,6 +267,7 @@ export interface GeneratedConfig {
   DD_TRACE_GENERIC_POOL_ENABLED: boolean;
   DD_TRACE_GIT_METADATA_ENABLED: boolean;
   DD_TRACE_GOOGLE_CLOUD_PUBSUB_ENABLED: boolean;
+  DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED: boolean;
   DD_TRACE_GOOGLE_CLOUD_VERTEXAI_ENABLED: boolean;
   DD_TRACE_GOOGLE_GAX_ENABLED: boolean;
   DD_TRACE_GOOGLE_GENAI_ENABLED: boolean;
@@ -499,6 +501,9 @@ export interface GeneratedConfig {
   };
   logInjection: boolean;
   logLevel: "debug" | "info" | "warn" | "error";
+  mcp: {
+    DD_MCP_CAPTURE_INTENT: boolean;
+  };
   middlewareTracingEnabled: boolean;
   openai: {
     DD_OPENAI_LOGS_ENABLED: boolean;
@@ -520,6 +525,10 @@ export interface GeneratedConfig {
   OTEL_EXPORTER_OTLP_METRICS_PROTOCOL: "grpc" | "http/json" | "http/protobuf";
   OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: "DELTA" | "CUMULATIVE" | "LOWMEMORY";
   OTEL_EXPORTER_OTLP_METRICS_TIMEOUT: number;
+  OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT: string | undefined;
+  OTEL_EXPORTER_OTLP_PROFILES_HEADERS: Record<string, string> | undefined;
+  OTEL_EXPORTER_OTLP_PROFILES_PROTOCOL: "http/protobuf";
+  OTEL_EXPORTER_OTLP_PROFILES_TIMEOUT: number;
   OTEL_EXPORTER_OTLP_PROTOCOL: "grpc" | "http/json" | "http/protobuf";
   OTEL_EXPORTER_OTLP_TIMEOUT: number;
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: string;
@@ -530,6 +539,7 @@ export interface GeneratedConfig {
   OTEL_METRIC_EXPORT_INTERVAL: number;
   OTEL_METRIC_EXPORT_TIMEOUT: number;
   OTEL_METRICS_EXPORTER: "none" | "otlp" | undefined;
+  OTEL_PROFILES_EXPORTER: "none" | "otlp" | undefined;
   OTEL_PROPAGATORS: string[] | undefined;
   OTEL_RESOURCE_ATTRIBUTES: Record<string, string>;
   OTEL_SDK_DISABLED: boolean | undefined;
@@ -604,7 +614,7 @@ export interface GeneratedConfig {
     DD_CIVISIBILITY_TEST_COMMAND: string | undefined;
     DD_CIVISIBILITY_TEST_MODULE_ID: string | undefined;
     DD_CIVISIBILITY_TEST_SESSION_ID: string | undefined;
-    DD_CODE_COVERAGE_FLAGS: string | undefined;
+    DD_CODE_COVERAGE_FLAGS: string[] | undefined;
     DD_TEST_EARLY_FLAKE_DETECTION_RETRY_COUNT: number | undefined;
     DD_TEST_FAILED_TEST_REPLAY_ENABLED: boolean;
     DD_TEST_FAILURE_SCREENSHOTS_ENABLED: boolean;
@@ -715,7 +725,7 @@ export interface GeneratedEnvVarConfig {
   DD_CIVISIBILITY_TEST_COMMAND: string | undefined;
   DD_CIVISIBILITY_TEST_MODULE_ID: string | undefined;
   DD_CIVISIBILITY_TEST_SESSION_ID: string | undefined;
-  DD_CODE_COVERAGE_FLAGS: string | undefined;
+  DD_CODE_COVERAGE_FLAGS: string[] | undefined;
   DD_CODE_ORIGIN_FOR_SPANS_ENABLED: boolean;
   DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: boolean;
   DD_COLD_START_TRACE_SKIP_LIB: string;
@@ -828,6 +838,7 @@ export interface GeneratedEnvVarConfig {
   DD_LOG_LEVEL: "debug" | "info" | "warn" | "error";
   DD_LOGS_INJECTION: boolean;
   DD_LOGS_OTEL_ENABLED: boolean;
+  DD_MCP_CAPTURE_INTENT: boolean;
   DD_MERGE_XRAY_TRACES: boolean;
   DD_METRICS_OTEL_ENABLED: boolean;
   DD_MIN_COLD_START_DURATION: number;
@@ -898,6 +909,7 @@ export interface GeneratedEnvVarConfig {
   DD_TEST_MANAGEMENT_ATTEMPT_TO_FIX_RETRIES: number;
   DD_TEST_MANAGEMENT_ENABLED: boolean;
   DD_TEST_MANAGEMENT_REPORT_ENABLED: boolean | undefined;
+  DD_TEST_OPTIMIZATION_RUNTIME_TAGS: string | undefined;
   DD_TEST_SESSION_NAME: string | undefined;
   DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: boolean;
   DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: boolean;
@@ -1023,6 +1035,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_GIT_METADATA_ENABLED: boolean;
   DD_TRACE_GLOBAL_TAGS: Record<string, string> | undefined;
   DD_TRACE_GOOGLE_CLOUD_PUBSUB_ENABLED: boolean;
+  DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED: boolean;
   DD_TRACE_GOOGLE_CLOUD_VERTEXAI_ENABLED: boolean;
   DD_TRACE_GOOGLE_GAX_ENABLED: boolean;
   DD_TRACE_GOOGLE_GENAI_ENABLED: boolean;
@@ -1216,6 +1229,10 @@ export interface GeneratedEnvVarConfig {
   OTEL_EXPORTER_OTLP_METRICS_PROTOCOL: "grpc" | "http/json" | "http/protobuf";
   OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: "DELTA" | "CUMULATIVE" | "LOWMEMORY";
   OTEL_EXPORTER_OTLP_METRICS_TIMEOUT: number;
+  OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT: string | undefined;
+  OTEL_EXPORTER_OTLP_PROFILES_HEADERS: Record<string, string> | undefined;
+  OTEL_EXPORTER_OTLP_PROFILES_PROTOCOL: "http/protobuf";
+  OTEL_EXPORTER_OTLP_PROFILES_TIMEOUT: number;
   OTEL_EXPORTER_OTLP_PROTOCOL: "grpc" | "http/json" | "http/protobuf";
   OTEL_EXPORTER_OTLP_TIMEOUT: number;
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: string | undefined;
@@ -1227,6 +1244,7 @@ export interface GeneratedEnvVarConfig {
   OTEL_METRIC_EXPORT_INTERVAL: number;
   OTEL_METRIC_EXPORT_TIMEOUT: number;
   OTEL_METRICS_EXPORTER: "none" | "otlp" | undefined;
+  OTEL_PROFILES_EXPORTER: "none" | "otlp" | undefined;
   OTEL_PROPAGATORS: string[] | undefined;
   OTEL_RESOURCE_ATTRIBUTES: Record<string, string>;
   OTEL_SDK_DISABLED: boolean | undefined;

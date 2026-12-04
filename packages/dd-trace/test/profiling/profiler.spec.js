@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const path = require('node:path')
 const { inspect } = require('node:util')
 
 const dc = require('dc-polyfill')
@@ -9,6 +10,7 @@ const proxyquire = require('proxyquire').noCallThru()
 const sinon = require('sinon')
 
 require('../setup/core')
+const realShared = require('../../src/profiling/profilers/shared')
 
 const spanFinishedChannel = dc.channel('dd-trace:span:finish')
 
@@ -33,7 +35,51 @@ describe('profiler', function () {
   let interval
   let flushInterval
   let buildProfilingRuntimeError
+  let otlp
   let yieldToEventLoop
+  // Encoding of the wall and space profiles' pprof
+  let encodeWall
+  let encodeSpace
+
+  /**
+   * A captured profile, whose visit tells a FakePprofProfileBuilder which profile it built.
+   *
+   * @param {string} type
+   * @param {boolean} [hasMissingMapFiles]
+   */
+  function makeCaptured (type, hasMissingMapFiles = false) {
+    return {
+      visit: sinon.spy(visitor => {
+        visitor.profileType = type
+        return { hasMissingMapFiles }
+      }),
+    }
+  }
+
+  class FakePprofProfileBuilder {
+    #visitor = {}
+
+    constructor (options) {
+      this.options = options
+    }
+
+    visitor () {
+      return this.#visitor
+    }
+
+    build () {
+      return { profileType: this.#visitor.profileType }
+    }
+  }
+
+  // Fake builds are encoded by their stubs, real ones (e.g. OTLP requests) for real
+  const encodeProfileAsync = profile => {
+    switch (profile.profileType) {
+      case 'wall': return encodeWall(profile)
+      case 'space': return encodeSpace(profile)
+      default: return realShared.encodeProfileAsync(profile)
+    }
+  }
 
   // Stubs the profiling config assembly so the lifecycle tests run against the test's
   // profiler/exporter doubles instead of real native profilers, while still exercising
@@ -55,6 +101,7 @@ describe('profiler', function () {
         profilers,
         uploadCompression: { method, level: Number.isNaN(level) ? undefined : level },
         systemInfoReport: { oomMonitoring: { enabled: false } },
+        otlp,
       }
     },
     getProfilingTags: (config) => ({ ...config.tags }),
@@ -76,6 +123,7 @@ describe('profiler', function () {
 
   function setUpProfiler () {
     buildProfilingRuntimeError = undefined
+    otlp = false
     yieldToEventLoop = sinon.stub().resolves()
     flushInterval = 65 * 1000
     interval = flushInterval
@@ -95,24 +143,26 @@ describe('profiler', function () {
 
     wallProfile = {}
     wallProfilePromise = Promise.resolve(wallProfile)
+    encodeWall = sinon.stub().returns(wallProfilePromise)
     wallProfiler = {
       type: 'wall',
       start: sinon.stub(),
       stop: sinon.stub(),
-      profile: sinon.stub().returns('profile'),
+      capture: sinon.stub().returns(makeCaptured('wall')),
+      pprofBuilderOptions: { columnNumbers: 'emit' },
       getInfo: sinon.stub().returns({}),
-      encode: sinon.stub().returns(wallProfilePromise),
     }
 
     spaceProfile = {}
     spaceProfilePromise = Promise.resolve(spaceProfile)
+    encodeSpace = sinon.stub().returns(spaceProfilePromise)
     spaceProfiler = {
       type: 'space',
       start: sinon.stub(),
       stop: sinon.stub(),
-      profile: sinon.stub().returns('profile'),
+      capture: sinon.stub().returns(makeCaptured('space')),
+      pprofBuilderOptions: { columnNumbers: 'pack' },
       getInfo: sinon.stub().returns({}),
-      encode: sinon.stub().returns(spaceProfilePromise),
     }
 
     logger = consoleLogger
@@ -147,8 +197,10 @@ describe('profiler', function () {
         '@datadog/pprof': {
           SourceMapper: SourceMapperStub,
           setLogger: sinon.stub(),
+          PprofProfileBuilder: FakePprofProfileBuilder,
         },
         'node:timers/promises': { setImmediate: yieldToEventLoop },
+        './profilers/shared': { ...realShared, encodeProfileAsync },
         ...stubs,
       }).Profiler
 
@@ -196,6 +248,39 @@ describe('profiler', function () {
 
       profiler.stop()
       assert.deepStrictEqual(profiler.getRunningTypes(), [])
+    })
+
+    it('should announce each change of its running state', () => {
+      const states = []
+      profiler.on('enabledChanged', () => states.push(profiler.enabled))
+
+      profiler.start(makeStartOptions())
+      profiler.start(makeStartOptions())
+      profiler.stop()
+      profiler.stop()
+
+      assert.deepStrictEqual(states, [true, false])
+    })
+
+    it('should announce stopping itself when capturing failed', () => {
+      const states = []
+      profiler.on('enabledChanged', () => states.push(profiler.enabled))
+      wallProfiler.capture.throws(new Error('boom'))
+
+      profiler.start(makeStartOptions({ logger }))
+      clock.tick(interval)
+
+      assert.deepStrictEqual(states, [true, false])
+    })
+
+    it('should announce only the cleanup stop of a failed partial start', () => {
+      const states = []
+      profiler.on('enabledChanged', () => states.push(profiler.enabled))
+      spaceProfiler.start.throws()
+
+      profiler.start(makeStartOptions({ logger }))
+
+      assert.deepStrictEqual(states, [false])
     })
 
     it('should report allocations when the space profiler collects them', async () => {
@@ -300,8 +385,8 @@ describe('profiler', function () {
       }
       spanFinishedChannel.publish({ context: () => context })
 
-      wallProfiler.encode.rejects(new Error('wall encoding failed'))
-      spaceProfiler.encode.rejects(new Error('space encoding failed'))
+      encodeWall.rejects(new Error('wall encoding failed'))
+      encodeSpace.rejects(new Error('space encoding failed'))
       const stopped = waitForStopped()
       profiler.stop()
       await stopped
@@ -309,8 +394,8 @@ describe('profiler', function () {
       profiler.start(makeStartOptions({ DD_PROFILING_ENDPOINT_COLLECTION_ENABLED: false }))
       assert.strictEqual(profiler.enabled, true)
 
-      wallProfiler.encode.resolves(wallProfile)
-      spaceProfiler.encode.resolves(spaceProfile)
+      encodeWall.resolves(wallProfile)
+      encodeSpace.resolves(spaceProfile)
       const exported = new Promise(resolve => {
         exporter.export.callsFake(exportSpec => {
           resolve(exportSpec)
@@ -379,7 +464,7 @@ describe('profiler', function () {
     })
 
     it('should stop when capturing failed', async () => {
-      wallProfiler.profile.throws(new Error('boom'))
+      wallProfiler.capture.throws(new Error('boom'))
 
       await profiler.start(makeStartOptions({ logger }))
 
@@ -388,14 +473,14 @@ describe('profiler', function () {
       sinon.assert.calledOnce(wallProfiler.stop)
       sinon.assert.calledOnce(spaceProfiler.stop)
       sinon.assert.calledOnce(consoleLogger.error)
-      sinon.assert.notCalled(wallProfiler.encode)
-      sinon.assert.notCalled(spaceProfiler.encode)
+      sinon.assert.notCalled(encodeWall)
+      sinon.assert.notCalled(encodeSpace)
       sinon.assert.notCalled(exporter.export)
     })
 
     it('should not stop when encoding failed', async () => {
       const rejected = Promise.reject(new Error('boom'))
-      wallProfiler.encode.returns(rejected)
+      encodeWall.returns(rejected)
 
       await profiler.start(makeStartOptions({ logger }))
 
@@ -446,11 +531,11 @@ describe('profiler', function () {
 
       const collection = profiler._collect('periodic')
 
-      sinon.assert.calledOnceWithMatch(wallProfiler.profile, true)
-      sinon.assert.calledOnceWithMatch(spaceProfiler.profile, true)
+      sinon.assert.calledOnceWithMatch(wallProfiler.capture, true)
+      sinon.assert.calledOnceWithMatch(spaceProfiler.capture, true)
       sinon.assert.calledOnce(capture)
-      sinon.assert.notCalled(wallProfiler.encode)
-      sinon.assert.notCalled(spaceProfiler.encode)
+      sinon.assert.notCalled(encodeWall)
+      sinon.assert.notCalled(encodeSpace)
       resume()
       await collection
       sinon.assert.calledOnce(exporter.export)
@@ -459,30 +544,71 @@ describe('profiler', function () {
     it('staggers encoder starts without waiting for the previous encoding to finish', async () => {
       let resumeNext
       let resolveWall
-      yieldToEventLoop.onSecondCall().callsFake(() => new Promise(resolve => { resumeNext = resolve }))
-      wallProfiler.encode.returns(new Promise(resolve => { resolveWall = resolve }))
+      // Each profile is visited, and its encoder started, after a yield: the third yield comes before
+      // the space profile's visit, once the wall profile's encoder started
+      yieldToEventLoop.onThirdCall().callsFake(() => new Promise(resolve => { resumeNext = resolve }))
+      encodeWall.returns(new Promise(resolve => { resolveWall = resolve }))
       await profiler.start(makeStartOptions())
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 10; i++) await Promise.resolve()
+      }
 
       const collection = profiler._collect('periodic')
-      await Promise.resolve()
-      sinon.assert.calledOnce(wallProfiler.encode)
-      sinon.assert.notCalled(spaceProfiler.encode)
+      await flushMicrotasks()
+      sinon.assert.calledOnce(encodeWall)
+      sinon.assert.notCalled(encodeSpace)
 
       resumeNext()
-      await Promise.resolve()
-      sinon.assert.calledOnce(spaceProfiler.encode)
+      await flushMicrotasks()
+      sinon.assert.calledOnce(encodeSpace)
       sinon.assert.notCalled(exporter.export)
       resolveWall(wallProfile)
       await collection
       sinon.assert.calledOnce(exporter.export)
     })
 
+    it('should submit the other pprof profiles when visiting one fails', async () => {
+      wallProfiler.capture.returns({ visit: sinon.stub().throws(new Error('wall visit failed')) })
+      await profiler.start(makeStartOptions())
+
+      await profiler._collect('periodic')
+
+      sinon.assert.notCalled(encodeWall)
+      sinon.assert.calledOnce(exporter.export)
+      assert.deepStrictEqual(Object.keys(exporter.export.firstCall.args[0].profiles), ['space'])
+    })
+
+    it('should submit the other OTLP profiles when visiting one fails', async () => {
+      initProfiler({
+        '@datadog/pprof': {
+          SourceMapper: SourceMapperStub,
+          setLogger: sinon.stub(),
+          PprofProfileBuilder: FakePprofProfileBuilder,
+          OtelProfilesBuilder: FakePprofProfileBuilder,
+        },
+      })
+      otlp = true
+      wallProfiler.capture.returns({ visit: sinon.stub().throws(new Error('wall visit failed')) })
+      wallProfiler.getInfo.returns({ wall: true })
+      spaceProfiler.getInfo.returns({ space: true })
+      await profiler.start(makeStartOptions({ tags: { service: 'otlp-service' } }))
+
+      await profiler._collect('periodic')
+
+      // The OTLP builder only adds a visit's profiles when it completes, so the request has the others
+      sinon.assert.calledOnce(spaceProfiler.capture.firstCall.returnValue.visit)
+      sinon.assert.calledOnce(exporter.export)
+      const { infos } = exporter.export.firstCall.args[0]
+      assert.deepStrictEqual(infos.space, { space: true })
+      assert.strictEqual(infos.wall, undefined)
+    })
+
     it('keeps compression concurrent while staggering encoder starts', async () => {
       const callbacks = []
       const gzip = sinon.stub().callsFake((data, options, callback) => { callbacks.push(callback) })
       initProfiler({ zlib: { gzip } })
-      wallProfiler.encode.resolves(Buffer.from('wall'))
-      spaceProfiler.encode.resolves(Buffer.from('space'))
+      encodeWall.resolves(Buffer.from('wall'))
+      encodeSpace.resolves(Buffer.from('space'))
       const env = process.env
       process.env = { ...env, DD_PROFILING_DEBUG_UPLOAD_COMPRESSION: 'gzip' }
       try {
@@ -494,8 +620,8 @@ describe('profiler', function () {
       const collection = profiler._collect('periodic')
       await clock.tickAsync(0)
 
-      sinon.assert.calledOnce(wallProfiler.encode)
-      sinon.assert.calledOnce(spaceProfiler.encode)
+      sinon.assert.calledOnce(encodeWall)
+      sinon.assert.calledOnce(encodeSpace)
       sinon.assert.calledTwice(gzip)
       sinon.assert.notCalled(exporter.export)
       for (const callback of callbacks) callback(null, Buffer.from('compressed'))
@@ -506,13 +632,13 @@ describe('profiler', function () {
     for (const failure of ['throws', 'rejects']) {
       it(`continues encoding later profiles when an earlier encoder ${failure}`, async () => {
         const error = new Error('wall encoding failed')
-        wallProfiler.encode[failure](error)
+        encodeWall[failure](error)
         await profiler.start(makeStartOptions())
 
         await profiler._collect('periodic')
 
-        sinon.assert.calledOnce(wallProfiler.encode)
-        sinon.assert.calledOnce(spaceProfiler.encode)
+        sinon.assert.calledOnce(encodeWall)
+        sinon.assert.calledOnce(encodeSpace)
         sinon.assert.calledOnce(exporter.export)
         sinon.assert.calledOnceWithExactly(consoleLogger.error, error)
         assert.deepStrictEqual(exporter.export.firstCall.args[0].profiles, { space: spaceProfile })
@@ -529,11 +655,11 @@ describe('profiler', function () {
 
       profiler.stop()
 
-      sinon.assert.calledOnceWithMatch(wallProfiler.profile, false)
-      sinon.assert.calledOnceWithMatch(spaceProfiler.profile, false)
-      sinon.assert.callOrder(wallProfiler.profile, spaceProfiler.profile, wallProfiler.stop, spaceProfiler.stop)
-      sinon.assert.notCalled(wallProfiler.encode)
-      sinon.assert.notCalled(spaceProfiler.encode)
+      sinon.assert.calledOnceWithMatch(wallProfiler.capture, false)
+      sinon.assert.calledOnceWithMatch(spaceProfiler.capture, false)
+      sinon.assert.callOrder(wallProfiler.capture, spaceProfiler.capture, wallProfiler.stop, spaceProfiler.stop)
+      sinon.assert.notCalled(encodeWall)
+      sinon.assert.notCalled(encodeSpace)
       assert.strictEqual(profiler.enabled, false)
       assert.strictEqual(profiler.isStopping(), true)
       assert.throws(() => profiler.start(makeStartOptions()), {
@@ -555,8 +681,8 @@ describe('profiler', function () {
       profiler.stop()
       await stopped
 
-      sinon.assert.calledTwice(wallProfiler.profile)
-      sinon.assert.calledTwice(spaceProfiler.profile)
+      sinon.assert.calledTwice(wallProfiler.capture)
+      sinon.assert.calledTwice(spaceProfiler.capture)
       assert.strictEqual(profiler.enabled, false)
       resumePeriodic()
       await collection
@@ -575,6 +701,151 @@ describe('profiler', function () {
       sinon.assert.calledOnce(exporter.export)
     })
 
+    it('should keep the configured source code, function and Azure resource attributes in OTLP profiles', async () => {
+      const pprof = require('@datadog/pprof')
+      initProfiler({
+        '@datadog/pprof': {
+          SourceMapper: SourceMapperStub,
+          setLogger: sinon.stub(),
+          PprofProfileBuilder: FakePprofProfileBuilder,
+          OtelProfilesBuilder: pprof.OtelProfilesBuilder,
+        },
+        '../git_metadata': () => ({ commitSHA: 'abc123', repositoryUrl: 'https://github.com/org/repo' }),
+      })
+      otlp = true
+      const wall = { type: 'wall', unit: 'nanoseconds' }
+      wallProfiler.capture.returns({
+        visit (visitor) {
+          visitor.metadata({ sampleTypes: [wall], periodType: wall, period: 10_000_000, timeNanos: 0n })
+          visitor.end({ hasMissingMapFiles: false })
+          return { hasMissingMapFiles: false }
+        },
+      })
+      profilers = [wallProfiler]
+      // As OTEL_RESOURCE_ATTRIBUTES or DD_TAGS configure them, for every OTLP signal
+      const tags = {
+        service: 'otlp-service',
+        'faas.name': 'configured-function',
+        'vcs.ref.head.revision': 'def456',
+        'cloud.account.id': 'configured-subscription',
+      }
+
+      process.env.AWS_LAMBDA_FUNCTION_NAME = 'lambda-function'
+      // An Azure App Service app
+      process.env.WEBSITE_SITE_NAME = 'website_name'
+      process.env.WEBSITE_OWNER_NAME = 'subscription_id+resource_group-regionwebspace'
+      try {
+        await profiler.start(makeStartOptions({ service: 'otlp-service', tags }))
+        clock.tick(interval)
+        for (let i = 0; i < 100 && exporter.export.notCalled; i++) {
+          await new Promise(resolve => setImmediate(resolve))
+        }
+      } finally {
+        delete process.env.AWS_LAMBDA_FUNCTION_NAME
+        delete process.env.WEBSITE_SITE_NAME
+        delete process.env.WEBSITE_OWNER_NAME
+      }
+
+      sinon.assert.calledOnce(exporter.export)
+      const { ExportProfilesServiceRequest } = require(
+        require.resolve('pprof-format/otel', { paths: [path.dirname(require.resolve('@datadog/pprof'))] })
+      )
+      const request = ExportProfilesServiceRequest.decode(exporter.export.firstCall.args[0].otlp)
+      const resource = Object.fromEntries(request.resourceProfiles[0].resource.attributes.map(a => [a.key, a.value]))
+      assert.strictEqual(resource['faas.name'].stringValue, 'configured-function')
+      assert.strictEqual(resource['vcs.ref.head.revision'].stringValue, 'def456')
+      // The resolved Git metadata isn't mixed into the configured source code
+      assert.strictEqual(resource['vcs.repository.url.full'], undefined)
+      // The Azure metadata, except where configured
+      assert.strictEqual(resource['cloud.platform'].stringValue, 'azure.app_service')
+      assert.strictEqual(
+        resource['cloud.resource_id'].stringValue,
+        '/subscriptions/subscription_id/resourcegroups/resource_group/providers/microsoft.web/sites/website_name'
+      )
+      assert.strictEqual(resource['cloud.account.id'].stringValue, 'configured-subscription')
+    })
+
+    it('should export a cycle as one OTLP request with OTLP export enabled', async () => {
+      const pprof = require('@datadog/pprof')
+      initProfiler({
+        '@datadog/pprof': {
+          SourceMapper: SourceMapperStub,
+          setLogger: sinon.stub(),
+          PprofProfileBuilder: FakePprofProfileBuilder,
+          OtelProfilesBuilder: pprof.OtelProfilesBuilder,
+        },
+        '../git_metadata': () => ({ commitSHA: 'abc123', repositoryUrl: 'https://github.com/org/repo' }),
+      })
+      otlp = true
+      const wall = { type: 'wall', unit: 'nanoseconds' }
+      const cpu = { type: 'cpu', unit: 'nanoseconds' }
+      const captured = {
+        visit: sinon.spy(visitor => {
+          visitor.metadata({ sampleTypes: [wall, cpu], periodType: wall, period: 10_000_000, timeNanos: 0n })
+          const stackId = visitor.stack([visitor.frame({ name: 'work', file: 'app.js', missingMapFile: false })])
+          visitor.sample({
+            stackId,
+            values: [10_000_000, 2_000_000],
+            labels: [['thread name', 'Main Event Loop']],
+            timestamp: 1n,
+          })
+          visitor.end({ hasMissingMapFiles: false })
+          return { hasMissingMapFiles: false }
+        }),
+      }
+      wallProfiler.capture.returns(captured)
+      profilers = [wallProfiler]
+
+      process.env.AWS_LAMBDA_FUNCTION_NAME = 'otlp-function'
+      try {
+        await profiler.start(makeStartOptions({ service: 'otlp-service', tags: { service: 'otlp-service' } }))
+        clock.tick(interval)
+        // Encoding the request yields to the event loop
+        for (let i = 0; i < 100 && exporter.export.notCalled; i++) {
+          await new Promise(resolve => setImmediate(resolve))
+        }
+      } finally {
+        delete process.env.AWS_LAMBDA_FUNCTION_NAME
+      }
+
+      sinon.assert.calledOnce(exporter.export)
+      sinon.assert.calledWith(wallProfiler.capture, true)
+      sinon.assert.calledOnce(captured.visit)
+      // The visit, and building and encoding the request, each start after a yield to the event loop
+      sinon.assert.calledTwice(yieldToEventLoop)
+      sinon.assert.callOrder(wallProfiler.capture, yieldToEventLoop, captured.visit, yieldToEventLoop, exporter.export)
+      const [exportSpec] = exporter.export.firstCall.args
+      assert.deepStrictEqual(exportSpec.profiles, {})
+      const { ExportProfilesServiceRequest } = require(
+        require.resolve('pprof-format/otel', { paths: [path.dirname(require.resolve('@datadog/pprof'))] })
+      )
+      const request = ExportProfilesServiceRequest.decode(exportSpec.otlp)
+      const [resourceProfiles] = request.resourceProfiles
+      const resource = Object.fromEntries(resourceProfiles.resource.attributes.map(a => [a.key, a.value]))
+      // Vanilla OTLP: semantic-convention attributes only; the SDK's name and language tell the backend the family
+      assert.strictEqual(resource['telemetry.sdk.name'].stringValue, 'datadog')
+      assert.strictEqual(resource['telemetry.sdk.language'].stringValue, 'nodejs')
+      assert.strictEqual(Number(resource['process.pid'].intValue), process.pid)
+      assert.strictEqual(resource['process.runtime.name'].stringValue, 'nodejs')
+      assert.strictEqual(resource['process.runtime.version'].stringValue, process.versions.node)
+      // The source code's Git metadata and the Lambda function's name, which pprof uploads have as tags
+      assert.strictEqual(resource['vcs.ref.head.revision'].stringValue, 'abc123')
+      assert.strictEqual(resource['vcs.repository.url.full'].stringValue, 'https://github.com/org/repo')
+      assert.strictEqual(resource['faas.name'].stringValue, 'otlp-function')
+      assert.ok(!Object.keys(resource).some(key => key.startsWith('git.')), Object.keys(resource).join())
+      assert.ok(!Object.keys(resource).some(key => key.startsWith('datadog.')), Object.keys(resource).join())
+      assert.strictEqual(resource['service.name'].stringValue, 'otlp-service')
+      const { profiles } = resourceProfiles.scopeProfiles[0]
+      // Sample types have the eBPF profiler's names, and wall time, which it doesn't have, one in the same style
+      const { strings } = request.dictionary.stringTable
+      assert.deepStrictEqual(profiles.map(p => strings[p.sampleType.typeStrindex]), ['wall-time', 'cpu-time'])
+      assert.deepStrictEqual(profiles.map(p => strings[p.periodType.typeStrindex]), ['wall-time', 'wall-time'])
+      const [profile] = profiles
+      assert.strictEqual(profile.originalPayloadFormat, '')
+      assert.strictEqual(profile.originalPayload.length, 0)
+      assert.deepStrictEqual(profile.attributeIndices, [])
+    })
+
     it('should flush when the profiler is stopped', async () => {
       await profiler.start(makeStartOptions())
 
@@ -590,7 +861,7 @@ describe('profiler', function () {
 
       let resolveEncode
       wallProfilePromise = new Promise((resolve) => { resolveEncode = resolve })
-      wallProfiler.encode.returns(wallProfilePromise)
+      encodeWall.returns(wallProfilePromise)
 
       profiler.stop()
       wallProfiler.start.resetHistory()
@@ -623,7 +894,7 @@ describe('profiler', function () {
 
       let rejectEncode
       wallProfilePromise = new Promise((resolve, reject) => { rejectEncode = reject })
-      wallProfiler.encode.returns(wallProfilePromise)
+      encodeWall.returns(wallProfilePromise)
 
       const stoppedListener = sinon.spy()
       profiler.on('stopped', stoppedListener)
@@ -658,7 +929,7 @@ describe('profiler', function () {
 
       const collectionError = new Error('collection failed')
       const stopError = new Error('stop failed')
-      wallProfiler.profile.throws(collectionError)
+      wallProfiler.capture.throws(collectionError)
       wallProfiler.stop.throws(stopError)
 
       profiler.stop()
@@ -673,10 +944,10 @@ describe('profiler', function () {
     async function shouldExportProfiles (compression, magicBytes) {
       wallProfile = Buffer.from('uncompressed profile - wall')
       wallProfilePromise = Promise.resolve(wallProfile)
-      wallProfiler.encode.returns(wallProfilePromise)
+      encodeWall.returns(wallProfilePromise)
       spaceProfile = Buffer.from('uncompressed profile - space')
       spaceProfilePromise = Promise.resolve(spaceProfile)
-      spaceProfiler.encode.returns(spaceProfilePromise)
+      encodeSpace.returns(spaceProfilePromise)
 
       exporterPromise = new Promise(resolve => {
         exporter.export = (exportSpec) => {
@@ -731,10 +1002,10 @@ describe('profiler', function () {
     it('should refresh the compression method after a restart', async () => {
       wallProfile = Buffer.from('uncompressed profile - wall')
       wallProfilePromise = Promise.resolve(wallProfile)
-      wallProfiler.encode.returns(wallProfilePromise)
+      encodeWall.returns(wallProfilePromise)
       spaceProfile = Buffer.from('uncompressed profile - space')
       spaceProfilePromise = Promise.resolve(spaceProfile)
-      spaceProfiler.encode.returns(spaceProfilePromise)
+      encodeSpace.returns(spaceProfilePromise)
 
       const nextExport = () => new Promise(resolve => {
         exporter.export.callsFake(exportSpec => {
@@ -789,10 +1060,10 @@ describe('profiler', function () {
 
       wallProfile = Buffer.from('profile - wall')
       wallProfilePromise = Promise.resolve(wallProfile)
-      wallProfiler.encode.returns(wallProfilePromise)
+      encodeWall.returns(wallProfilePromise)
       spaceProfile = Buffer.from('profile - space')
       spaceProfilePromise = Promise.resolve(spaceProfile)
-      spaceProfiler.encode.returns(spaceProfilePromise)
+      encodeSpace.returns(spaceProfilePromise)
 
       const env = process.env
       try {
@@ -880,8 +1151,13 @@ describe('profiler', function () {
       // to the real debugChannel.
       const RealLogProfiler = proxyquire('../../src/profiling/profiler', {
         './config': configStub,
-        '@datadog/pprof': { SourceMapper: SourceMapperStub, setLogger: sinon.stub() },
+        '@datadog/pprof': {
+          SourceMapper: SourceMapperStub,
+          setLogger: sinon.stub(),
+          PprofProfileBuilder: FakePprofProfileBuilder,
+        },
         'node:timers/promises': { setImmediate: yieldToEventLoop },
+        './profilers/shared': { ...realShared, encodeProfileAsync },
       }).Profiler
       const realProfiler = new RealLogProfiler()
       const { debugChannel } = require('../../src/log/channels')
@@ -990,12 +1266,8 @@ describe('profiler', function () {
       assert.strictEqual(infos.serverless, false)
     })
 
-    it('should set hasMissingSourceMaps to true when any profile has the comment token', async () => {
-      const token = 'dd:has-missing-map-files'
-      wallProfiler.profile.returns({
-        comment: [1],
-        stringTable: { strings: ['', token] },
-      })
+    it('should set hasMissingSourceMaps to true when any profile has frames with missing source maps', async () => {
+      wallProfiler.capture.returns(makeCaptured('wall', true))
 
       exporterPromise = new Promise(resolve => {
         exporter.export = (exportSpec) => {
@@ -1013,7 +1285,7 @@ describe('profiler', function () {
       assert.strictEqual(infos.hasMissingSourceMaps, true)
     })
 
-    it('should set hasMissingSourceMaps to false when no profile has the comment token', async () => {
+    it('should set hasMissingSourceMaps to false when no profile has frames with missing source maps', async () => {
       exporterPromise = new Promise(resolve => {
         exporter.export = (exportSpec) => {
           resolve(exportSpec)
@@ -1080,8 +1352,10 @@ describe('profiler', function () {
         '@datadog/pprof': {
           SourceMapper: SourceMapperStub,
           setLogger: sinon.stub(),
+          PprofProfileBuilder: FakePprofProfileBuilder,
         },
         'node:timers/promises': { setImmediate: yieldToEventLoop },
+        './profilers/shared': { ...realShared, encodeProfileAsync },
       }).ServerlessProfiler
 
       interval = 1 * 1000
@@ -1148,12 +1422,8 @@ describe('profiler', function () {
       assert.strictEqual(infos.serverless, true)
     })
 
-    it('should set hasMissingSourceMaps to true when any profile has the comment token', async () => {
-      const token = 'dd:has-missing-map-files'
-      wallProfiler.profile.returns({
-        comment: [1],
-        stringTable: { strings: ['', token] },
-      })
+    it('should set hasMissingSourceMaps to true when any profile has frames with missing source maps', async () => {
+      wallProfiler.capture.returns(makeCaptured('wall', true))
 
       exporterPromise = new Promise(resolve => {
         exporter.export = (exportSpec) => {

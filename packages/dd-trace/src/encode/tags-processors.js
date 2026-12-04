@@ -28,7 +28,7 @@ const MAX_SERVICE_LENGTH = 100
 const MAX_TYPE_LENGTH = 100
 
 function truncateSpan (span) {
-  if (span.resource && span.resource.length > MAX_RESOURCE_NAME_LENGTH) {
+  if (typeof span.resource === 'string' && span.resource.length > MAX_RESOURCE_NAME_LENGTH) {
     span.resource = `${span.resource.slice(0, MAX_RESOURCE_NAME_LENGTH)}...`
   }
   return span
@@ -38,8 +38,9 @@ function truncateSpanTestOpt (span) {
   truncateSpan(span)
   if (span.meta) {
     for (const key of Object.keys(span.meta)) {
-      if (span.meta[key].length > MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION) {
-        span.meta[key] = `${span.meta[key].slice(0, MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION)}...`
+      const value = span.meta[key]
+      if (typeof value === 'string' && value.length > MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION) {
+        span.meta[key] = `${value.slice(0, MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION)}...`
       }
     }
   }

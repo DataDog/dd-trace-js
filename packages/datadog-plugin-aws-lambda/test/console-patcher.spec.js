@@ -166,6 +166,51 @@ describe('patchConsole', () => {
     sinon.assert.calledOnceWithExactly(log, '[dd.trace_id=123456 dd.span_id=78910] message')
   })
 
+  for (const method of ['log', 'info', 'debug', 'error', 'warn', 'trace']) {
+    for (const marker of [undefined, false, true]) {
+      it(`honors a pre-existing ${method} shimmer marker of ${marker}`, () => {
+        const original = cnsole[method]
+        const other = function () { return original.apply(this, arguments) }
+        Object.defineProperty(other, '__wrapped', { value: marker })
+        cnsole[method] = other
+        patchConsole(cnsole, () => contextService.currentTraceContext)
+        if (marker === undefined) assert.notStrictEqual(cnsole[method], other)
+        else assert.strictEqual(cnsole[method], other)
+        cnsole[method]('message')
+        sinon.assert.calledOnceWithExactly(original, marker === undefined
+          ? '[dd.trace_id=123456 dd.span_id=78910] message'
+          : 'message')
+        unpatchConsole(cnsole)
+        assert.strictEqual(cnsole[method], other)
+      })
+    }
+
+    it(`does not repeat injection through a later ${method} shimmer wrapper`, () => {
+      const sink = cnsole[method]
+      patchConsole(cnsole, () => contextService.currentTraceContext)
+      const first = cnsole[method]
+      const other = function () { return first.apply(this, arguments) }
+      Object.defineProperty(other, '__wrapped', { value: true })
+      cnsole[method] = other
+      contextService.currentTraceContext = { toTraceId: () => '222', toSpanId: () => '333' }
+      patchConsole(cnsole, () => contextService.currentTraceContext)
+      patchConsole(cnsole, () => contextService.currentTraceContext)
+      assert.strictEqual(cnsole[method], other)
+      cnsole[method]('message')
+      sinon.assert.calledOnceWithExactly(sink, '[dd.trace_id=222 dd.span_id=333] message')
+      unpatchConsole(cnsole)
+      assert.strictEqual(cnsole[method], other)
+      contextService.currentTraceContext = null
+      cnsole[method]('outside')
+      sinon.assert.calledWithExactly(sink, 'outside')
+      contextService.currentTraceContext = { toTraceId: () => '444', toSpanId: () => '555' }
+      patchConsole(cnsole, () => contextService.currentTraceContext)
+      assert.strictEqual(cnsole[method], other)
+      cnsole[method]('enabled again')
+      sinon.assert.calledWithExactly(sink, '[dd.trace_id=444 dd.span_id=555] enabled again')
+    })
+  }
+
   it('contains context-reader failure and recovers on the next log call', () => {
     let first = true
     patchConsole(cnsole, () => {

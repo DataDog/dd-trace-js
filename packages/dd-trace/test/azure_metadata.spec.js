@@ -9,6 +9,7 @@ const proxyquire = require('proxyquire')
 require('./setup/core')
 const {
   getAzureAppMetadata,
+  getAzureResourceAttributesFromMetadata,
   getAzureTagsFromMetadata,
   getAzureFunctionMetadata,
 } = proxyquire('../src/azure_metadata', {
@@ -128,6 +129,54 @@ describe('Azure metadata', () => {
       'aas.subscription.id': 'subscription_id',
     }
     assert.deepStrictEqual(getAzureTagsFromMetadata(getAzureAppMetadata()), expected)
+  })
+
+  describe('resource attributes', () => {
+    const resourceID =
+      '/subscriptions/subscription_id/resourcegroups/resource_group/providers/microsoft.web/sites/website_name'
+
+    it('are generated for apps', () => {
+      process.env.COMPUTERNAME = 'boaty_mcboatface'
+      process.env.WEBSITE_SITE_NAME = 'website_name'
+      process.env.WEBSITE_OWNER_NAME = 'subscription_id+resource_group-regionwebspace'
+      process.env.WEBSITE_INSTANCE_ID = 'instance_id'
+      process.env.WEBSITE_OS = 'linux'
+      assert.deepStrictEqual(getAzureResourceAttributesFromMetadata(getAzureAppMetadata()), {
+        'cloud.provider': 'azure',
+        'cloud.platform': 'azure.app_service',
+        'cloud.resource_id': resourceID,
+        'cloud.account.id': 'subscription_id',
+        'os.type': 'linux',
+        'azure.app_service.instance.name': 'boaty_mcboatface',
+      })
+    })
+
+    it('are generated for functions', () => {
+      process.env.COMPUTERNAME = 'boaty_mcboatface'
+      process.env.WEBSITE_SITE_NAME = 'website_name'
+      process.env.WEBSITE_OWNER_NAME = 'subscription_id+resource_group-regionwebspace'
+      process.env.WEBSITE_INSTANCE_ID = 'instance_id'
+      process.env.WEBSITE_OS = 'windows'
+      process.env.FUNCTIONS_EXTENSION_VERSION = '~4'
+      process.env.FUNCTIONS_WORKER_RUNTIME = 'node'
+      assert.deepStrictEqual(getAzureResourceAttributesFromMetadata(getAzureFunctionMetadata()), {
+        'cloud.provider': 'azure',
+        'cloud.platform': 'azure.functions',
+        'cloud.resource_id': resourceID,
+        'cloud.account.id': 'subscription_id',
+        'os.type': 'windows',
+        'faas.instance.id': 'instance_id',
+        'azure.app_service.instance.name': 'boaty_mcboatface',
+      })
+    })
+
+    it('have the semantic conventions\' name of Windows', () => {
+      assert.strictEqual(getAzureResourceAttributesFromMetadata({ operatingSystem: 'win32' })['os.type'], 'windows')
+    })
+
+    it('are not generated without metadata', () => {
+      assert.deepStrictEqual(getAzureResourceAttributesFromMetadata(undefined), {})
+    })
   })
 
   it('uses DD_AZURE_RESOURCE_GROUP for Flex Consumption Azure Functions', () => {

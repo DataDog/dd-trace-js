@@ -66,6 +66,23 @@ describe('Lambda metrics buffering source contracts', () => {
     })
   }
 
+  for (const [name, left, right] of [
+    ['commas within tags', { tags: ['tag:a,tag:b'] }, { tags: ['tag:a', 'tag:b'] }],
+    ['an empty tag', { tags: [] }, { tags: [''] }],
+    ['a literal undefined host', {}, { host: 'undefined' }],
+    ['delimiters within fields', { host: 'one-distribution-two', name: 'three' },
+      { host: 'one', name: 'two-distribution-three' }],
+  ]) {
+    it(`keeps distinct batch fields with ${name}`, () => {
+      const first = Object.assign(metric(1), left)
+      const second = Object.assign(metric(2), right)
+      const batcher = new Batcher()
+      batcher.add(first)
+      batcher.add(second)
+      assert.deepStrictEqual(batcher.toAPIMetrics(), [...first.toAPIMetrics(), ...second.toAPIMetrics()])
+    })
+  }
+
   for (const ms of [1559928315999, 0, -1]) {
     it(`floors API timestamps at ${ms}ms`, () => {
       const distribution = new Distribution('test', [{ timestamp: new Date(ms), value: 0 }])
