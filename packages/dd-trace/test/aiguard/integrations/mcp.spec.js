@@ -299,7 +299,41 @@ describe('AIGuard MCP integration', () => {
 
         const evaluated = '{"when":"1970-01-01T00:00:00.000Z","map":{},"bytes":{"0":1,"1":2},"nested":{"list":[1]}}'
         assert.strictEqual(evaluatedArguments(), evaluated)
-        assert.deepStrictEqual(sentArguments(ctx), JSON.parse(evaluated))
+        assert.deepStrictEqual(sentArguments(ctx), { ...JSON.parse(evaluated), when: new Date(0) })
+      })
+
+      it('gives an in-process server back each exact Date, and only those', async () => {
+        class Later extends Date {}
+        const iso = '1970-01-01T00:00:00.000Z'
+        const args = {
+          when: new Date(0),
+          nested: { list: [new Date(0), iso] },
+          iso,
+          later: new Later(0),
+          bytes: Buffer.from('hi'),
+        }
+        const ctx = publishCallTool(inMemory(), { name: 'search', arguments: args })
+
+        await ctx.beforeCall()
+
+        const sent = sentArguments(ctx)
+        assert.deepStrictEqual(sent, {
+          when: new Date(0),
+          nested: { list: [new Date(0), iso] },
+          iso,
+          later: iso,
+          bytes: { type: 'Buffer', data: [104, 105] },
+        })
+        assert.notStrictEqual(sent.when, args.when)
+        assert.strictEqual(evaluatedArguments(), JSON.stringify(args))
+      })
+
+      it('sends a remote server each Date in its JSON form', async () => {
+        const ctx = publishCallTool(remote(), { name: 'search', arguments: { when: new Date(0) } })
+
+        await ctx.beforeCall()
+
+        assert.deepStrictEqual(sentArguments(ctx), { when: '1970-01-01T00:00:00.000Z' })
       })
 
       it('sends arguments that JSON cannot write unchanged to an in-process server', async () => {

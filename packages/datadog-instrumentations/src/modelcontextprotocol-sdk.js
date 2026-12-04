@@ -367,8 +367,11 @@ function wrapCallTool (callTool, sdkKey) {
     if (!pending) return callTool.apply(this, args)
 
     const run = () => {
-      // The SDK rejects an aborted call with its own error before it sends anything.
-      if (!signal?.aborted && this.transport !== transport) {
+      // The SDK rejects an aborted call with its own error before it sends anything. It gets the
+      // signal that aborted, also when the application replaced the signal of the options.
+      if (signal?.aborted) return callTool.call(this, args[0], args[1], { ...args[2], signal })
+
+      if (this.transport !== transport) {
         const createConnectionClosedError = connectionClosedErrors.get(sdkKey)
         throw createConnectionClosedError()
       }
