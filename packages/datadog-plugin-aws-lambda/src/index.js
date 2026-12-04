@@ -197,6 +197,10 @@ class AwsLambdaPlugin extends TracingPlugin {
           log.debug('Unable to inject Lambda authorizer context: %s', error)
         }
       }
+    } catch (error) {
+      // The shim catches onCompleteInvocation failures outside the listener and retries next invocation.
+      // Keep that boundary here so an escaping listener error cannot disable the native plugin.
+      if (error instanceof Error) log.debug('Failed to complete Lambda listener: %s', error)
     } finally {
       if (context.lambdaLogContext) context.lambdaLogContext.active = false
     }

@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const crypto = require('node:crypto')
 const dgram = require('node:dgram')
 const { EventEmitter } = require('node:events')
 
@@ -438,6 +439,56 @@ describe('Lambda X-Ray metadata lifecycle', () => {
       assert.strictEqual(createSocket.callCount, 2)
       assertExactlyOneLambdaSpan(traces)
     })
+  }
+
+  for (const phase of ['extraction', 'completion']) {
+    for (const throws of [false, true]) {
+      for (const createInferredSpan of [false, true]) {
+        it(`preserves ${phase} failure order and warm recovery, error=${throws}, inferred=${createInferredSpan}`,
+          async () => {
+            const failure = Error('metadata generation failed')
+            const randomBytes = sinon.stub(crypto, 'randomBytes').callThrough()
+            randomBytes.onCall(phase === 'extraction' ? 0 : 1).throws(failure)
+            const customerError = Error('customer failure')
+            const result = { statusCode: 200 }
+            let calls = 0
+            const wrapped = facade.wrap(() => {
+              calls++
+              if (throws) throw customerError
+              return result
+            }, { injectLogContext: false, createInferredSpan })
+            const first = wrapped(httpEvent(), { ...context })
+            if (throws) await assert.rejects(first, error => error === customerError)
+            else assert.strictEqual(await first, result)
+            assert.strictEqual(calls, 1)
+            assert.strictEqual(clock.countTimers(), 0)
+            if (phase === 'extraction') {
+              assert.strictEqual(messages.length, 1)
+              assert.ok(messages[0].lambda_function_tags)
+              assert.deepStrictEqual(order, createInferredSpan
+                ? ['aws.lambda:finish', 'lambda_function_tags', 'aws.apigateway:finish']
+                : ['aws.lambda:finish', 'lambda_function_tags'])
+            } else {
+              assert.strictEqual(messages.length, 1)
+              assert.ok(messages[0].trace)
+              // Source completion aborts before inferred.finish when X-Ray generation throws.
+              assert.deepStrictEqual(order, ['trace', 'aws.lambda:finish'])
+            }
+            messages.length = 0; order.length = 0
+            const second = wrapped(httpEvent(), { ...context })
+            if (throws) await assert.rejects(second, error => error === customerError)
+            else assert.strictEqual(await second, result)
+            assert.strictEqual(calls, 2)
+            assert.strictEqual(messages.length, 2)
+            assert.ok(messages[0].trace)
+            assert.ok(messages[1].lambda_function_tags)
+            assert.deepStrictEqual(order, createInferredSpan
+              ? ['trace', 'aws.lambda:finish', 'lambda_function_tags', 'aws.apigateway:finish']
+              : ['trace', 'aws.lambda:finish', 'lambda_function_tags'])
+            assert.strictEqual(clock.countTimers(), 0)
+          })
+      }
+    }
   }
 
   it('retains wrapper metadata through native plugin disable and re-enable', async () => {

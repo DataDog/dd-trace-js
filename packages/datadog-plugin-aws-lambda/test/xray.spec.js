@@ -131,50 +131,73 @@ describe('Lambda X-Ray metadata protocol', () => {
     assert.strictEqual(socket.close.callCount, 2)
   })
 
-  it('contains serialization and random-source failures before opening a socket', () => {
+  it('propagates serialization and random-source failures before opening a socket', () => {
     const cycle = {}; cycle.self = cycle
-    addMetadata(cycle)
+    assert.throws(() => addMetadata(cycle), TypeError)
     assert.strictEqual(createSocket.callCount, 0)
-    randomBytes.throws(Error('random source failure'))
-    addMetadata(metadata)
+    const failure = Error('random source failure')
+    randomBytes.throws(failure)
+    assert.throws(() => addMetadata(metadata), error => error === failure)
     assert.strictEqual(createSocket.callCount, 0)
   })
 
   for (const error of [Error('socket failure'), 'non-Error failure']) {
-    it(`contains a socket creation failure: ${error}`, () => {
-      createSocket.throws(() => { throw error })
+    it(`retains the source socket creation catch for ${error}`, () => {
+      createSocket.callsFake(() => { throw error })
       addMetadata(metadata)
       assert.strictEqual(socket.send.callCount, 0)
+      assert.strictEqual(socket.close.callCount, 0)
     })
   }
 
-  it('closes exactly once on a synchronous send failure', () => {
-    socket.send.throws(Error('invalid destination'))
-    addMetadata(metadata)
-    assert.strictEqual(socket.close.callCount, 1)
-    assert.strictEqual(socket.listenerCount('error'), 0)
-  })
+  for (const error of [Error('invalid destination'), 'non-Error failure']) {
+    it(`closes after a synchronous send failure only for Error values: ${error}`, () => {
+      socket.send.callsFake(() => { throw error })
+      addMetadata(metadata)
+      assert.strictEqual(socket.close.callCount, error instanceof Error ? 1 : 0)
+      assert.strictEqual(socket.listenerCount('error'), 0)
+    })
+  }
 
-  it('closes exactly once on a failed send callback', () => {
+  it('closes on a failed send callback', () => {
     socket.send.callsFake((message, start, length, port, address, callback) => callback(Error('send failed')))
     addMetadata(metadata)
     assert.strictEqual(socket.close.callCount, 1)
     assert.strictEqual(socket.listenerCount('error'), 0)
   })
 
-  it('handles an asynchronous socket error and a later send callback without double-closing', () => {
+  it('retains the source unhandled socket error event and send callback', () => {
     socket.send.callsFake(() => {})
     addMetadata(metadata)
+    const failure = Error('bind failed')
+    assert.strictEqual(socket.listenerCount('error'), 0)
+    assert.throws(() => socket.emit('error', failure), error => error === failure)
     assert.strictEqual(socket.close.callCount, 0)
-    socket.emit('error', Error('bind failed'))
     socket.send.firstCall.args[5](Error('send failed'))
     assert.strictEqual(socket.close.callCount, 1)
-    assert.strictEqual(socket.listenerCount('error'), 0)
   })
 
-  it('contains a close failure without retrying the close', () => {
-    socket.close.throws(Error('already closed'))
+  it('propagates a close failure from an asynchronous send callback', () => {
+    socket.send.callsFake(() => {})
+    const failure = Error('already closed')
+    socket.close.throws(failure)
     addMetadata(metadata)
+    assert.throws(() => socket.send.firstCall.args[5](null, 1), error => error === failure)
+    assert.strictEqual(socket.close.callCount, 1)
+  })
+
+  it('preserves the source repeated close when a synchronous callback throws', () => {
+    const failure = Error('already closed')
+    socket.close.throws(failure)
+    assert.throws(() => addMetadata(metadata), error => error === failure)
+    assert.strictEqual(socket.close.callCount, 2)
+  })
+
+  it('propagates cleanup failure after a synchronous send throws', () => {
+    socket.send.throws(Error('send failed'))
+    const failure = Error('already closed')
+    socket.close.throws(failure)
+    assert.throws(() => addMetadata(metadata), error => error === failure)
     assert.strictEqual(socket.close.callCount, 1)
   })
 })
