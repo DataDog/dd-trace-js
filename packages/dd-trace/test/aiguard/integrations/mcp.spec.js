@@ -385,6 +385,36 @@ describe('AIGuard MCP integration', () => {
         assert.strictEqual(evaluatedArguments(), JSON.stringify(args))
       })
 
+      it('never calls a toJSON of the application again to give back a Date', async () => {
+        const once = new Date(0)
+        let calls = 0
+        once.toJSON = () => {
+          calls++
+          if (calls > 1) throw new Error('called again')
+          return '1970-01-01T00:00:00.000Z'
+        }
+        const short = new Date(0)
+        short.toJSON = () => '1970-01-01'
+        const ctx = publishCallTool(inMemory(), { name: 'search', arguments: { once, short } })
+
+        await ctx.beforeCall()
+
+        assert.strictEqual(calls, 1)
+        sinon.assert.calledOnce(evaluate)
+        assert.deepStrictEqual(sentArguments(ctx), { once: new Date(0), short: '1970-01-01' })
+        assert.strictEqual(evaluatedArguments(), '{"once":"1970-01-01T00:00:00.000Z","short":"1970-01-01"}')
+      })
+
+      it('keeps an invalid Date and a fake Date in their JSON form', async () => {
+        const fake = Object.create(Date.prototype)
+        fake.toJSON = () => '1970-01-01T00:00:00.000Z'
+        const ctx = publishCallTool(inMemory(), { name: 'search', arguments: { invalid: new Date(Number.NaN), fake } })
+
+        await ctx.beforeCall()
+
+        assert.deepStrictEqual(sentArguments(ctx), { invalid: null, fake: '1970-01-01T00:00:00.000Z' })
+      })
+
       it('sends a remote server each Date in its JSON form', async () => {
         const ctx = publishCallTool(remote(), { name: 'search', arguments: { when: new Date(0) } })
 
