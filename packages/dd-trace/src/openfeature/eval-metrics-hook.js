@@ -35,12 +35,28 @@ const COUNTER_UNIT = '{evaluation}'
 class EvalMetricsHook {
   #enabled = false
   #counter = null
+  #enableOptOut = false
+  #decisions = new WeakMap()
 
   /**
    * @param {import('../config')} config - Tracer configuration object
+   * @param {boolean} [enableOptOut] - Remove trace correlation when the evaluation opts out
    */
-  constructor (config) {
+  constructor (config, enableOptOut = false) {
     this.#enabled = config.DD_METRICS_OTEL_ENABLED === true
+    this.#enableOptOut = enableOptOut
+  }
+
+  /** @param {import('@openfeature/core').HookContext} hookContext */
+  before (hookContext) {
+    if (this.#enableOptOut) this.#decisions.set(hookContext, isOptedOut(hookContext.context))
+  }
+
+  /** @param {import('@openfeature/core').HookContext} hookContext */
+  error (hookContext) {
+    if (this.#enableOptOut && !this.#decisions.has(hookContext)) {
+      this.#decisions.set(hookContext, isOptedOut(hookContext.context))
+    }
   }
 
   /**
@@ -76,6 +92,10 @@ class EvalMetricsHook {
   finally (hookContext, evaluationDetails) {
     if (!this.#enabled) return
 
+    const optedOut = this.#enableOptOut &&
+      (this.#decisions.get(hookContext) === true || isOptedOut(hookContext.context))
+    this.#decisions.delete(hookContext)
+
     const counter = this.#getCounter()
     if (!counter) return
 
@@ -95,7 +115,21 @@ class EvalMetricsHook {
       attributes['feature_flag.result.allocation_key'] = allocationKey
     }
 
-    counter.add(1, attributes)
+    if (optedOut) {
+      const { ROOT_CONTEXT } = require('@opentelemetry/api')
+      counter.add(1, attributes, ROOT_CONTEXT)
+    } else {
+      counter.add(1, attributes)
+    }
+  }
+}
+
+/** @param {import('@openfeature/core').EvaluationContext} context */
+function isOptedOut (context) {
+  try {
+    return context?.dd_evaluation_telemetry_opt_out === true
+  } catch {
+    return false
   }
 }
 
