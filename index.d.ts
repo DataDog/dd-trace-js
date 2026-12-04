@@ -2711,7 +2711,14 @@ declare namespace tracer {
      * This plugin automatically instruments the
      * [@elevenlabs/elevenlabs-js](https://www.npmjs.com/package/@elevenlabs/elevenlabs-js) module.
      */
-    interface elevenlabs extends Instrumentation, LLMObsIntegration {}
+    interface elevenlabs extends Instrumentation, LLMObsIntegration {
+      /**
+       * Enable diagnostic LLM-only estimates when actual token usage is supplied.
+       * Estimates are excluded from reported conversation totals and cost metrics.
+       * @default false
+       */
+      estimatedCostEnabled?: boolean;
+    }
 
     /**
      * This plugin automatically instruments the

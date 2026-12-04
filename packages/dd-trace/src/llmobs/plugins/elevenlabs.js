@@ -21,6 +21,7 @@ class ElevenLabsLLMObsPlugin extends LLMObsPlugin {
     this.addSub('dd-trace:elevenlabs:audio', () => {})
     this.addSub('dd-trace:elevenlabs:capture-context', message => {
       const scope = /** @type {Scope} */ (message)
+      scope.estimatedCostEnabled ??= this.config.estimatedCostEnabled === true
       // An absent store intentionally restores an explicit root context.
       const store = /** @type {Store} */ (storage.getStore())
       const previous = scope.runInContext ?? (fn => fn())
@@ -64,6 +65,10 @@ class ElevenLabsLLMObsPlugin extends LLMObsPlugin {
       else this._tagger.tagTextIO(span, undefined, ctx.transcript)
       return
     }
+    this._tagger.tagSpanTags(span, {
+      elevenlabs_agents_billing: 'conversation',
+      elevenlabs_agents_estimates: String(ctx.session.scope.estimatedCostEnabled === true),
+    })
     if (turn.model) this._tagger.tagModelName(span, turn.model)
     const input = { role: 'user', content: turn.userText || '' }
     const output = { role: 'assistant', content: turn.text || '' }
