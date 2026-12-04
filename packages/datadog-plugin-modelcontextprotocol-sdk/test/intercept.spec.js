@@ -321,6 +321,28 @@ for (const suite of SUITES) {
         assert.deepStrictEqual(calls, [])
       })
 
+      it('rejects a held call whose signal aborts after the application replaced it in the options', async () => {
+        /** @type {(error: Error) => void} */
+        let block = () => {}
+        subscribe(callToolInterceptCh, ctx => {
+          if (ctx.arguments[0].arguments.text !== 'replaced') return
+          ctx.beforeCall = () => new Promise((resolve, reject) => { block = reject })
+        })
+        const controller = new AbortController()
+        const reason = new Error('aborted by the application')
+        const options = { signal: controller.signal }
+
+        const call = client.callTool({ name: 'echo', arguments: { text: 'replaced' } }, undefined, options)
+        options.signal = new AbortController().signal
+        controller.abort(reason)
+
+        await assert.rejects(call, candidate => candidate === reason)
+        block(new Error('blocked'))
+        // The server handles the requests in order. An aborted call that was sent would run before this one.
+        await client.callTool({ name: 'echo', arguments: { text: 'next' } })
+        assert.deepStrictEqual(calls, ['next'])
+      })
+
       it('runs a held call with a signal that does not abort', async () => {
         subscribe(callToolInterceptCh, ctx => {
           ctx.beforeCall = () => Promise.resolve()
@@ -464,15 +486,15 @@ for (const suite of SUITES) {
         })
       })
 
-      it('sends the in-process server the JSON form that it evaluated', async () => {
+      it('sends the in-process server the Date that it evaluated, and a later change cannot reach it', async () => {
         /** @type {(value: unknown) => void} */
         let complete = () => {}
         evaluate.returns(new Promise(resolve => { complete = resolve }))
         const received = []
         const server = new sdk.McpServer({ name: 'test-server', version: '1.0.0' })
         servers.push(server)
-        server.registerTool('schedule', { inputSchema: { when: sdk.z.string() } }, ({ when }) => {
-          received.push(when)
+        server.registerTool('schedule', { inputSchema: { when: sdk.z.date() } }, ({ when }) => {
+          received.push(when.toISOString())
           return { content: [{ type: 'text', text: 'scheduled' }] }
         })
         const [clientTransport, serverTransport] = sdk.InMemoryTransport.createLinkedPair()
