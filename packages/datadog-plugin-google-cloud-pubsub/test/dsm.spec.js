@@ -8,6 +8,7 @@ const sinon = require('sinon')
 
 const { computePathwayHash } = require('../../dd-trace/src/datastreams/pathway')
 const { ENTRY_PARENT_HASH, DataStreamsProcessor } = require('../../dd-trace/src/datastreams/processor')
+const processTags = require('../../dd-trace/src/process-tags')
 const propagationHash = require('../../dd-trace/src/propagation-hash')
 const id = require('../../dd-trace/src/id')
 const agent = require('../../dd-trace/test/plugins/agent')
@@ -64,20 +65,23 @@ describe('Plugin', () => {
 
           const dsmFullTopic = `projects/${project}/topics/${dsmTopicName}`
 
-          const phash = propagationHash.getHash()
+          const processTagsForHash = propagationHash.isEnabled() ? processTags.serialized : undefined
+          const containerTagsHash = propagationHash.getContainerTagsHash()
           expectedProducerHash = computePathwayHash(
             'test',
             'tester',
             ['direction:out', 'topic:' + dsmFullTopic, 'type:google-pubsub'],
             ENTRY_PARENT_HASH,
-            phash
+            processTagsForHash,
+            containerTagsHash
           )
           expectedConsumerHash = computePathwayHash(
             'test',
             'tester',
             ['direction:in', 'topic:' + dsmFullTopic, 'type:google-pubsub'],
             expectedProducerHash,
-            phash
+            processTagsForHash,
+            containerTagsHash
           )
         })
 
@@ -241,6 +245,63 @@ describe('Plugin', () => {
               `Expected consume payloadSize ${consumeCheckpoint.payloadSize} >= message data size ${data.length}`
             )
           })
+        })
+      })
+
+      describe('with DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED=false', () => {
+        let topic
+        let subscription
+        let producerEdgeTags
+        let consumerEdgeTags
+
+        before(async () => {
+          process.env.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED = 'false'
+          tracer = await agent.load('google-cloud-pubsub', { dsmEnabled: true })
+
+          const { PubSub } = require(`../../../versions/@google-cloud/pubsub@${version}`).get()
+          project = getProjectId()
+          pubsub = new PubSub({ projectId: project })
+          ;[topic] = await pubsub.createTopic(dsmTopicName)
+          ;[subscription] = await topic.createSubscription('DSM')
+
+          const processTagsForHash = propagationHash.isEnabled() ? processTags.serialized : undefined
+          const containerTagsHash = propagationHash.getContainerTagsHash()
+          const fullTopic = `projects/${project}/topics/${dsmTopicName}`
+          producerEdgeTags = ['direction:out', 'topic:' + fullTopic, 'type:google-pubsub']
+          consumerEdgeTags = ['direction:in', 'topic:' + fullTopic, 'type:google-pubsub']
+          expectedProducerHash = computePathwayHash(
+            'test',
+            'tester',
+            producerEdgeTags,
+            ENTRY_PARENT_HASH,
+            processTagsForHash,
+            containerTagsHash
+          )
+          expectedConsumerHash = computePathwayHash(
+            'test',
+            'tester',
+            consumerEdgeTags,
+            expectedProducerHash,
+            processTagsForHash,
+            containerTagsHash
+          )
+        })
+
+        after(async () => {
+          delete process.env.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED
+          await subscription?.close()
+        })
+
+        it('still sets the produce and consume checkpoints of one pathway', async () => {
+          const statsPromise = agent.expectPipelineStats(() => {
+            const producerHash = expectedProducerHash.readBigUInt64LE(0).toString()
+            const consumerHash = expectedConsumerHash.readBigUInt64LE(0).toString()
+            assert.strictEqual(agent.dsmStatsExist(agent, producerHash, producerEdgeTags), true)
+            assert.strictEqual(agent.dsmStatsExist(agent, consumerHash, consumerEdgeTags), true)
+          }, { timeoutMs: TIMEOUT })
+
+          subscription.on('message', msg => msg.ack())
+          await Promise.all([publish(topic, { data: Buffer.from('DSM without trace propagation') }), statsPromise])
         })
       })
     })

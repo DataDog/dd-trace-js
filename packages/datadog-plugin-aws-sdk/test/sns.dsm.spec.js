@@ -8,6 +8,7 @@ const semver = require('semver')
 
 const { computePathwayHash } = require('../../dd-trace/src/datastreams/pathway')
 const { ENTRY_PARENT_HASH } = require('../../dd-trace/src/datastreams/processor')
+const processTags = require('../../dd-trace/src/process-tags')
 const propagationHash = require('../../dd-trace/src/propagation-hash')
 const agent = require('../../dd-trace/test/plugins/agent')
 const { assertObjectContains } = require('../../../integration-tests/helpers')
@@ -17,7 +18,7 @@ describe('Sns', function () {
   setup()
   this.timeout(20000)
 
-  withAwsSdkVersions((version, moduleName) => {
+  withAwsSdkVersions('@aws-sdk/client-sns', (version, moduleName) => {
     let sns
     let sqs
     let subParams
@@ -26,8 +27,8 @@ describe('Sns', function () {
     let QueueUrl
     let tracer
 
-    const snsClientName = moduleName === '@aws-sdk/smithy-client' ? '@aws-sdk/client-sns' : 'aws-sdk'
-    const sqsClientName = moduleName === '@aws-sdk/smithy-client' ? '@aws-sdk/client-sqs' : 'aws-sdk'
+    const snsClientName = moduleName !== 'aws-sdk' ? '@aws-sdk/client-sns' : 'aws-sdk'
+    const sqsClientName = moduleName !== 'aws-sdk' ? '@aws-sdk/client-sqs' : 'aws-sdk'
 
     function createResources (queueName, topicName, cb) {
       const { SNS } = require(`../../../versions/${snsClientName}@${version}`).get()
@@ -89,12 +90,14 @@ describe('Sns', function () {
         createResources('TestQueueDSM', 'TestTopicDSM', (err) => {
           if (err) return done(err)
 
-          const phash = propagationHash.getHash()
+          const processTagsForHash = propagationHash.isEnabled() ? processTags.serialized : undefined
+          const containerTagsHash = propagationHash.getContainerTagsHash()
           const producerHash = computePathwayHash(
             'test', 'tester',
             ['direction:out', `topic:${TopicArn}`, 'type:sns'],
             ENTRY_PARENT_HASH,
-            phash
+            processTagsForHash,
+            containerTagsHash
           )
           expectedProducerHash = producerHash.readBigUInt64LE(0).toString()
 
@@ -103,7 +106,8 @@ describe('Sns', function () {
             'test', 'tester',
             ['direction:in', `topic:${queueName}`, 'type:sqs'],
             producerHash,
-            phash
+            processTagsForHash,
+            containerTagsHash
           ).readBigUInt64LE(0).toString()
 
           done()
@@ -212,7 +216,7 @@ describe('Sns', function () {
         // publishBatch does not work with smithy-client 3.0.0, unable to find compatible version it
         // was released for, but works on 3.374.0
         if (
-          (moduleName === '@aws-sdk/smithy-client' && semver.intersects(version, '>=3.374.0')) ||
+          (moduleName !== 'aws-sdk' && semver.intersects(version, '>=3.374.0')) ||
           (moduleName === 'aws-sdk' && semver.intersects(version, '>=2.1031.0'))
         ) {
           // we need to stub Date.now() to ensure a new stats bucket is created for each call

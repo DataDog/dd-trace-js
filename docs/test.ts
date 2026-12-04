@@ -85,6 +85,27 @@ const evaluationTelemetryOptOutOption: TracerOptions = {
     enableEvaluationTelemetryOptOutParameter: 'true'
   }
 };
+const flagSelectionOption: TracerOptions = {
+  featureFlags: {
+    flagSelection: {
+      tags: ['checkout'],
+      keyPatterns: ['checkout.*']
+    }
+  }
+};
+const tagsOnlyFlagSelectionOption: TracerOptions = {
+  featureFlags: {
+    flagSelection: { tags: ['checkout'] }
+  }
+};
+const invalidFlagSelectionOption: TracerOptions = {
+  featureFlags: {
+    flagSelection: {
+      // @ts-expect-error Tags must be a list of strings.
+      tags: 'checkout'
+    }
+  }
+};
 tracer.init({
   apmTracingEnabled: false,
   logInjection: true,
@@ -94,7 +115,11 @@ tracer.init({
   url: 'http://localhost',
   runtimeMetrics: true,
   featureFlags: {
-    enableEvaluationTelemetryOptOutParameter: true
+    enableEvaluationTelemetryOptOutParameter: true,
+    flagSelection: {
+      tags: ['checkout'],
+      keyPatterns: ['checkout.*']
+    }
   },
   experimental: {
     exporter: 'log'
@@ -355,6 +380,8 @@ tracer.use('claude-agent-sdk', { llmobs: false });
 tracer.use('async-mutex');
 tracer.use('async-mutex', { service: 'mutex' });
 tracer.use('avsc');
+tracer.use('aws-lambda');
+tracer.use('aws-lambda', { serviceRepresentationEnabled: false });
 tracer.use('aws-sdk');
 tracer.use('aws-sdk', { llmobs: false });
 tracer.use('aws-sdk', awsSdkOptions);
@@ -495,6 +522,7 @@ tracer.use('sharedb');
 tracer.use('sharedb', sharedbOptions);
 tracer.use('supabase');
 tracer.use('tedious');
+tracer.use('trpc');
 tracer.use('typesafe');
 tracer.use('typesafe', { llmobs: false });
 tracer.use('undici');
@@ -985,6 +1013,7 @@ tracer.init({
       maxMessagesLength: 22,
       maxContentSize: 1024,
       redactionEnabled: true,
+      mcpEnabled: true,
       timeout: 1000
     }
   }
@@ -1023,6 +1052,29 @@ aiguard.evaluate([
 aiguard.evaluate([
   { role: 'user', content: 'What is 2 + 2' },
 ], { block: false, tags: { 'app.flow': 'checkout', 'app.attempt': 2, 'app.retry': false } })
+
+const mcpServers: ddTrace.aiguard.McpServer[] = [{
+  id: 'mcp_0f2f11f8cafdbcc5',
+  managed_by: 'client',
+  transport: 'stdio',
+  name: 'local-docs',
+  command: 'uvx',
+  args: ['mcp-example'],
+  tools: { local_search: 'search' },
+}]
+
+aiguard.evaluate([
+  {
+    role: 'assistant',
+    tool_calls: [
+      {
+        id: 'call_2',
+        function: { name: 'local_search', arguments: '{"query":"APPSEC"}' },
+        mcp: { server_id: 'mcp_0f2f11f8cafdbcc5' },
+      },
+    ],
+  }
+], { mcpServers })
 
 aiguard.evaluate([
   { role: 'tool', tool_call_id: 'call_1', content: '5' },

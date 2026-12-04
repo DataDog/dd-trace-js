@@ -1,9 +1,6 @@
 'use strict'
 
-const { DD_MAJOR } = require('../../../../version')
-
 module.exports = {
-  elevenlabs: [{ name: '@elevenlabs/elevenlabs-js', versions: ['>=2.75.0 <3'] }],
   '@aws/durable-execution-sdk-js': [
     {
       name: '@aws/durable-execution-sdk-js-testing',
@@ -230,8 +227,12 @@ module.exports = {
   ],
   fastify: [
     {
+      name: 'express',
+      versions: ['5'],
+    },
+    {
       name: 'fastify',
-      versions: ['2.15.0', '3.0.0', '3.9.2'],
+      versions: ['2.15.0', '3.9.2', '4.0.0'],
     },
     {
       name: 'middie',
@@ -268,10 +269,33 @@ module.exports = {
       versions: ['5.0.7'],
     },
   ],
-  genai: [
+  // Match Google GAX's gRPC range so credential instanceof checks see one class. Keep while tests load gRPC directly.
+  '@google-cloud/pubsub': [
     {
-      name: '@google/genai',
-      versions: ['>=1.19.0'],
+      name: '@grpc/grpc-js',
+      from: 'google-gax',
+      dep: true,
+      forced: true,
+    },
+  ],
+  // Tests load the HTTP handler from each client workspace. Keep its range aligned with the client
+  // so older SDKs do not load a newer handler with an incompatible @smithy/core.
+  '@aws-sdk/client-bedrock-runtime': [
+    {
+      // Keep while the HTTP handler is loaded directly by the tests.
+      name: '@smithy/node-http-handler',
+      dep: true,
+      forced: true,
+    },
+  ],
+  // The GoogleAuth prototype stub must resolve to the same module instance as the SDK.
+  '@google-cloud/vertexai': [
+    {
+      // Keep while tests stub GoogleAuth through the workspace rather than through the SDK's public auth options.
+      name: 'google-auth-library',
+      version: '^9.0.0',
+      dep: true,
+      forced: true,
     },
   ],
   graphql: [
@@ -309,10 +333,7 @@ module.exports = {
     },
     {
       name: 'graphql-jit',
-      versions: [
-        '>=0.8.0 <0.8.5',
-        '>=0.8.5 <0.8.7',
-      ],
+      versions: ['>=0.8.0 <0.8.5'],
     },
   ],
   'graphql-jit': [
@@ -349,18 +370,14 @@ module.exports = {
       versions: ['>=4'],
     },
     {
-      name: '@apollo/server',
-      versions: ['>=4'],
-    },
-    {
       name: 'graphql',
       versions: ['^16.6.0'],
     },
   ],
   '@apollo/server': [
     {
-      // The shared apollo-server-* install also brings in graphql 15.x (for apollo-server v3), which yarn may
-      // hoist over the ^16.11 that @apollo/server v5 needs. Without the pin, v5 resolves 15.x, whose TypeInfo
+      // The shared apollo-server-* install also brings in graphql 15.x (for apollo-server v3), which may be
+      // hoisted over the ^16.11 that @apollo/server v5 needs. Without the pin, v5 resolves 15.x, whose TypeInfo
       // lacks the `.enter`/`.leave` methods the graphql instrumentation calls, so every traced operation throws.
       name: 'graphql',
       dep: true,
@@ -384,6 +401,12 @@ module.exports = {
       versions: ['1.15.0'],
     },
   ],
+  http: [
+    {
+      name: 'axios',
+      versions: ['>=1.0.0'],
+    },
+  ],
   knex: [
     {
       name: 'mysql',
@@ -400,9 +423,7 @@ module.exports = {
     },
     {
       // knex 1.x is the only major whose sqlite3 dialect requires the @vscode/sqlite3 fork instead of `sqlite3`
-      // (reverted in 2.x). The instrumentation spec loads knex from `versions/knex@<ver>` and opens a sqlite3
-      // client, so the fork must be installed there. Pin an exact prerelease build so prebuilt binaries exist for
-      // the whole Node CI matrix.
+      // (reverted in 2.x). Pin the fork so the instrumentation spec can open a sqlite3 client.
       name: '@vscode/sqlite3',
       versions: ['5.1.12-vscode'],
     },
@@ -454,33 +475,29 @@ module.exports = {
       versions: ['>=0.1'],
       dep: true,
     },
+    {
+      // The recorded cassettes match the OpenAI/JS 4.x request shape. Remove when they cover newer request formats.
+      name: '@langchain/openai',
+      version: '0.0.34',
+      dep: true,
+      forced: true,
+    },
   ],
-  langgraph: [
-    {
-      name: '@langchain/langgraph',
-      versions: ['>=1.1.2'],
-    },
-    {
-      name: '@langchain/core',
-      versions: ['>=1.1.16'],
-      dep: true,
-    },
-    {
-      name: 'zod',
-      versions: ['>=3.25.32'],
-      dep: true,
-    },
-    {
-      name: 'zod-to-json-schema',
-      versions: ['>=3.0.0'],
-      dep: true,
-    },
+  '@langchain/anthropic': [
+    { name: '@langchain/core', dep: true },
+  ],
+  '@langchain/cohere': [
+    { name: '@langchain/core', dep: true },
+  ],
+  '@langchain/google-genai': [
+    { name: '@langchain/core', dep: true },
+  ],
+  '@langchain/langgraph': [
+    { name: '@langchain/core', dep: true },
+    { name: 'zod', dep: true },
+    { name: 'zod-to-json-schema', dep: true },
   ],
   ldapjs: [
-    {
-      name: 'ldapjs',
-      versions: ['>= 2'],
-    },
     {
       // TODO: ldapjs-promise 4 bundles its own LDAP client instead of wrapping ldapjs, so it is not instrumented yet.
       name: 'ldapjs-promise',
@@ -502,7 +519,7 @@ module.exports = {
   mariadb: [
     {
       name: 'mariadb',
-      versions: ['2.5.6', '3.0.0', '3.4.0', '3.4.5', '3.5.1', '3.5.2'],
+      versions: ['2.5.6', '3.1.0', '3.4.0', '3.4.5', '3.5.1', '3.5.2'],
     },
     {
       name: 'mariadb',
@@ -528,18 +545,20 @@ module.exports = {
   ],
   mocha: [
     {
-      name: 'mocha',
-      versions: DD_MAJOR >= 6 ? ['>=8.0.0'] : ['>=5.2.0', '>=8.0.0'],
-    },
-    {
       name: 'mocha-each',
       versions: ['>=2.0.1'],
     },
   ],
-  modelcontextprotocol_sdk: [
+  'modelcontextprotocol-sdk': [
     {
-      name: '@modelcontextprotocol/sdk',
-      versions: ['>=1.27.1'],
+      name: '@modelcontextprotocol/server',
+      versions: ['>=2'],
+      node: '>=20',
+    },
+    {
+      name: '@modelcontextprotocol/client',
+      versions: ['>=2'],
+      node: '>=20',
     },
   ],
   moleculer: [
@@ -661,6 +680,8 @@ module.exports = {
     {
       name: 'pg-native',
       versions: ['3.0.0'],
+      // libpq builds the native addon; keep while pg-native delegates its build to this transitive package.
+      trustedDependencies: ['libpq'],
     },
     {
       name: 'express',
@@ -679,7 +700,7 @@ module.exports = {
     {
       name: 'pino-pretty',
       dep: true,
-      versions: ['8.0.0'],
+      versions: ['13.2.0'],
     },
   ],
   postgres: [
@@ -735,10 +756,6 @@ module.exports = {
       name: 'collections',
       versions: ['5'],
     },
-    {
-      name: 'q',
-      versions: ['2'],
-    },
   ],
   'react-router': [
     {
@@ -753,7 +770,7 @@ module.exports = {
   redis: [
     {
       name: 'redis',
-      versions: ['^4'],
+      versions: ['>=4'],
     },
   ],
   rhea: [
@@ -812,6 +829,16 @@ module.exports = {
       versions: ['>=2.112.2'],
       // This package is the Supabase test target even though it differs from the integration key above.
       honourEnvRange: true,
+    },
+  ],
+  trpc: [
+    {
+      name: '@trpc/server',
+      versions: ['>=10.45.2 <11', '>=11 <11.4', '>=11.4'],
+    },
+    {
+      name: 'express',
+      versions: ['^5'],
     },
   ],
 }

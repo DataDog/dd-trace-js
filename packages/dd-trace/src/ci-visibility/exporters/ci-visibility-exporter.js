@@ -25,7 +25,6 @@ const {
   uploadTestSuiteVideo: uploadTestSuiteVideoRequest,
   uploadTestVideo: uploadTestVideoRequest,
 } = require('../requests/upload-test-screenshot')
-const { parsers } = require('../../config/parsers')
 const log = require('../../log')
 const telemetry = require('../../telemetry')
 const { getSegment } = require('../../util')
@@ -62,7 +61,7 @@ const SETTINGS_BOOLEAN_FIELDS = Object.freeze([
  * the git repository or the runtime may not expose them.
  *
  * @typedef {{
- *   repositoryUrl?: string, sha?: string, branch?: string, tag?: string, testLevel?: string,
+ *   repositoryUrl?: string, sha?: string, gitRoot?: string, branch?: string, tag?: string, testLevel?: string,
  *   osVersion?: string, osPlatform?: string, osArchitecture?: string,
  *   runtimeName?: string, runtimeVersion?: string, commitMessage?: string,
  *   pullRequestBaseSha?: string, commitHeadSha?: string, commitHeadMessage?: string,
@@ -211,6 +210,8 @@ class CiVisibilityExporter extends BufferingExporter {
   #mediaFlushWaiters = new Set()
   #deferredTestSuiteSpans = new Map()
   #gitUploadTimeoutId
+  #gitHistoryReadyPromise
+  #resolveGitHistoryReady
 
   constructor (config) {
     super(config)
@@ -218,13 +219,13 @@ class CiVisibilityExporter extends BufferingExporter {
     this._coverageTimer = undefined
     this._logsTimer = undefined
     this._coverageBuffer = []
-    const dynamicAtrEnabled = config?.testOptimization?.DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED
-    const dynamicAtrBuckets = config?.testOptimization?.DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS
+    const dynamicAtrEnabled = config.testOptimization.DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED
+    const dynamicAtrBuckets = config.testOptimization.DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS
     this._dynamicAtrEnabled = isDynamicAtrEnabled(dynamicAtrEnabled)
     this._dynamicAtrBuckets = this._dynamicAtrEnabled ? getDynamicAtrBuckets(dynamicAtrBuckets) ?? undefined : undefined
     this._hasRecordedDynamicAtrTelemetry = false
     this._testOptimizationHttpCache = new TestOptimizationHttpCache()
-    const coverageReportFlags = parsers.ARRAY(config?.testOptimization?.DD_CODE_COVERAGE_FLAGS)
+    const coverageReportFlags = config.testOptimization.DD_CODE_COVERAGE_FLAGS
     if (coverageReportFlags?.length > MAX_COVERAGE_REPORT_FLAGS) {
       log.warn(
         'Maximum of %d coverage report flags allowed, but %d flags were provided. Omitting coverage report flags.',
@@ -232,26 +233,31 @@ class CiVisibilityExporter extends BufferingExporter {
         coverageReportFlags.length
       )
     } else if (coverageReportFlags?.length) {
-      this._coverageReportFlags = [...coverageReportFlags]
+      this._coverageReportFlags = coverageReportFlags
     }
     // The library can use new features like ITR and test suite level visibility
     // AKA CI Vis Protocol
     this._canUseCiVisProtocol = false
 
     this._isTestFailureScreenshotsEnabled =
-      Boolean(config?.testOptimization?.DD_TEST_FAILURE_SCREENSHOTS_ENABLED)
+      config.testOptimization.DD_TEST_FAILURE_SCREENSHOTS_ENABLED
     this._isTestFailureVideosEnabled =
-      Boolean(config?.testOptimization?.DD_TEST_FAILURE_VIDEOS_ENABLED)
+      config.testOptimization.DD_TEST_FAILURE_VIDEOS_ENABLED
 
     const canUseCiVisProtocolTimeoutId = setTimeout(() => {
       this._resolveCanUseCiVisProtocol(false)
     }, CAN_USE_CI_VIS_PROTOCOL_TIMEOUT)
     canUseCiVisProtocolTimeoutId.unref?.()
 
+    this.#gitHistoryReadyPromise = new Promise(resolve => {
+      this.#resolveGitHistoryReady = () => resolve()
+    })
+
     this._gitUploadPromise = new Promise(resolve => {
       this._resolveGit = (err) => {
         clearTimeout(this.#gitUploadTimeoutId)
         this.#gitUploadTimeoutId = null
+        this.#resolveGitHistoryReady()
         resolve(err)
       }
     })
@@ -327,7 +333,9 @@ class CiVisibilityExporter extends BufferingExporter {
       return callback(null, skippableSuites, correlationId, coverage)
     }
     this._gitUploadPromise.then(gitUploadError => {
-      if (gitUploadError) {
+      const isKnownCommitUnavailable = gitUploadError?.code === 'ERR_GIT_COMMIT_UNAVAILABLE' &&
+        this._libraryConfig?.requireGit === false
+      if (gitUploadError && !isKnownCommitUnavailable) {
         return callback(gitUploadError, [])
       }
       getSkippableSuitesRequest(requestConfiguration, callback)
@@ -396,6 +404,7 @@ class CiVisibilityExporter extends BufferingExporter {
         liveFetchStarted = true
         this._fetchLibraryConfigurationFromBackend(configuration, repositoryUrl, activeCacheKey, done)
       }
+      let corruptCacheRetries = 0
       const applySettings = (err, libraryConfig) => {
         /**
          * **Important**: this._libraryConfig remains empty in testing frameworks
@@ -426,6 +435,10 @@ class CiVisibilityExporter extends BufferingExporter {
               return fetchSettings(null, applySettings)
             }
           }
+          if (corruptCacheRetries >= 1) {
+            return fetchSettings(null, applySettings)
+          }
+          corruptCacheRetries++
           liveFetchStarted = false
           return withCache(fsCacheKey, fetchSettings, applySettings, SETTINGS_CACHE_TTL_MS)
         }
@@ -456,7 +469,7 @@ class CiVisibilityExporter extends BufferingExporter {
         isCoverageReportUploadEnabled: configuration.isCoverageReportUploadEnabled,
       })
     if (!canUseCachedSkippableSuites && (this._libraryConfig.requireGit || isFilesystemCache)) {
-      this.sendGitMetadata(repositoryUrl)
+      this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
     } else {
       this._resolveGit()
     }
@@ -474,7 +487,7 @@ class CiVisibilityExporter extends BufferingExporter {
    * @param {Function} done - Completion callback.
    */
   _fetchLibraryConfigurationFromBackend (configuration, repositoryUrl, cacheKey, done) {
-    this.sendGitMetadata(repositoryUrl)
+    this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
     getLibraryConfigurationRequest(configuration, (err, libraryConfig) => {
       // Mirror the original live path: keep the phase-1 config on `_libraryConfig` even
       // before the git upload resolves, so `shouldRequestSkippableSuites()` and the
@@ -578,7 +591,21 @@ class CiVisibilityExporter extends BufferingExporter {
     }
   }
 
-  sendGitMetadata (repositoryUrl) {
+  /**
+   * Resolves once any shallow-history recovery during an in-flight git metadata upload has settled,
+   * without waiting for subsequent packfile generation or upload.
+   * Resolves immediately when no upload was started.
+   *
+   * @returns {Promise<void>}
+   */
+  waitForGitHistoryRecovery () {
+    if (this.#gitUploadTimeoutId === undefined) {
+      return Promise.resolve()
+    }
+    return this.#gitHistoryReadyPromise
+  }
+
+  sendGitMetadata (repositoryUrl, sha, gitRoot = process.cwd()) {
     if (!this._config.testOptimization.DD_CIVISIBILITY_GIT_UPLOAD_ENABLED) {
       this._resolveGit()
       return
@@ -592,6 +619,7 @@ class CiVisibilityExporter extends BufferingExporter {
     }
     this._canUseCiVisProtocolPromise.then((canUseCiVisProtocol) => {
       if (!canUseCiVisProtocol) {
+        this.#resolveGitHistoryReady()
         return
       }
       sendGitMetadataRequest(
@@ -605,7 +633,10 @@ class CiVisibilityExporter extends BufferingExporter {
             log.debug('Successfully uploaded git metadata')
           }
           this._resolveGit(err)
-        }
+        },
+        sha,
+        gitRoot,
+        () => this.#resolveGitHistoryReady()
       )
     })
   }

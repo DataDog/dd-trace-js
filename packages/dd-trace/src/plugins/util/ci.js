@@ -1,6 +1,7 @@
 'use strict'
 
-const { readFileSync, readdirSync, existsSync } = require('fs')
+const { closeSync, existsSync, openSync, readFileSync, readdirSync, readSync } = require('fs')
+const { StringDecoder } = require('node:string_decoder')
 const path = require('path')
 const getConfig = require('../../config')
 const { getEnvironmentVariable, getEnvironmentVariables } = require('../../config/helper')
@@ -23,6 +24,7 @@ const {
   CI_PIPELINE_URL,
   CI_PROVIDER_NAME,
   CI_WORKSPACE_PATH,
+  CI_GIT_MERGE_COMMIT_SHA,
   CI_JOB_URL,
   CI_JOB_NAME,
   CI_STAGE_NAME,
@@ -36,6 +38,16 @@ const {
   GIT_PULL_REQUEST_BASE_BRANCH_HEAD_SHA,
 } = require('./tags')
 const { filterSensitiveInfoFromRepository } = require('./url')
+
+// `user-provided-git` requires this module, so its SHA validator cannot be reused here.
+const COMMIT_SHA_REGEX = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+const COMMIT_SHA_TAGS = [
+  GIT_COMMIT_SHA,
+  GIT_COMMIT_HEAD_SHA,
+  GIT_PULL_REQUEST_BASE_BRANCH_SHA,
+  GIT_PULL_REQUEST_BASE_BRANCH_HEAD_SHA,
+  CI_GIT_MERGE_COMMIT_SHA,
+]
 
 // Receives a string with the form 'John Doe <john.doe@gmail.com>'
 // and returns { name: 'John Doe', email: 'john.doe@gmail.com' }
@@ -78,7 +90,17 @@ function normalizeRef (ref) {
   if (!ref) {
     return ref
   }
-  return ref.replaceAll(/origin\/|refs\/heads\/|tags\//g, '')
+  return ref.replaceAll(/origin\/|refs\/heads\/|refs\/tags\/|tags\//g, '')
+}
+
+/**
+ * Lowercases a commit SHA. Values that are not a SHA in any case stay unchanged so validation still rejects them.
+ *
+ * @param {string | undefined} sha
+ */
+function normalizeCommitSha (sha) {
+  const lowerCaseSha = sha?.toLowerCase()
+  return COMMIT_SHA_REGEX.test(lowerCaseSha || '') ? lowerCaseSha : sha
 }
 
 function resolveTilde (filePath) {
@@ -185,23 +207,23 @@ function expandGlobPattern (pattern) {
 }
 
 /**
- * Expands a mixed list of literal directories and glob patterns into concrete
- * directories. Literals pass through unchanged (existence is checked later).
+ * Lazily expands a mixed list of literal directories and glob patterns into concrete
+ * directories in order, skipping duplicates. Literals pass through unchanged (existence is checked later).
  *
  * @param {string[]} candidates
- * @returns {string[]}
+ * @yields {string} Expanded diagnostic directory path.
+ * @returns {Generator<string>}
  */
-function expandDiagnosticDirCandidates (candidates) {
-  const expanded = []
+function * expandDiagnosticDirCandidates (candidates) {
+  const seen = new Set()
   for (const candidate of candidates) {
-    if (hasMagicChars(candidate)) {
-      expanded.push(...expandGlobPattern(candidate))
-    } else {
-      expanded.push(candidate)
+    const dirs = hasMagicChars(candidate) ? expandGlobPattern(candidate) : [candidate]
+    for (const dir of dirs) {
+      if (seen.has(dir)) continue
+      seen.add(dir)
+      yield dir
     }
   }
-
-  return uniq(expanded)
 }
 
 const githubWellKnownDiagnosticDirsUnix = [
@@ -224,7 +246,77 @@ const githubWellKnownDiagnosticDirPatternsUnix = [
 ]
 const githubWellKnownDiagnosticDirPatternsWin = ['C:/actions-runner/*/_diag', 'C:/actions-runner/*/*/_diag']
 
-const githubJobIDRegex = /"job":\s*\{[\s\S]*?"v"\s*:\s*(\d+)(?:\.0)?/
+const githubJobStartRegex = /"job":\s*\{/
+const githubJobStartPrefixRegex = /"job":\s*$/
+const githubJobValueRegex = /"v"\s*:\s*(\d+)(?:\.0)?/
+const githubJobValueColonPrefixRegex = /"v"\s*:\s*$/
+const githubJobValueKeyPrefixRegex = /"v"\s*$/
+const WORKER_LOG_CHUNK_SIZE = 64 * 1024
+
+/**
+ * Streams a GitHub Actions worker diagnostic log in bounded chunks until the job ID is found.
+ *
+ * @param {string} filePath
+ */
+function readJobIDFromWorkerLog (filePath) {
+  let fd
+  try {
+    fd = openSync(filePath, 'r')
+    const buffer = Buffer.allocUnsafe(WORKER_LOG_CHUNK_SIZE)
+    const decoder = new StringDecoder('utf8')
+    let foundJob = false
+    let tail = ''
+
+    while (true) {
+      const bytesRead = readSync(fd, buffer, 0, WORKER_LOG_CHUNK_SIZE, null)
+      const chunk = bytesRead > 0 ? decoder.write(buffer.subarray(0, bytesRead)) : decoder.end()
+      if (chunk || (bytesRead === 0 && tail)) {
+        let searchText = tail + chunk
+
+        if (!foundJob) {
+          const jobMatch = searchText.match(githubJobStartRegex)
+          if (!jobMatch) {
+            tail = githubJobStartPrefixRegex.test(searchText) ? '"job":' : searchText.slice(-5)
+            if (bytesRead === 0) break
+            continue
+          }
+          foundJob = true
+          searchText = searchText.slice((jobMatch.index ?? 0) + jobMatch[0].length)
+        }
+
+        const valueMatch = searchText.match(githubJobValueRegex)
+        if (valueMatch?.[1]) {
+          const matchEnd = (valueMatch.index ?? 0) + valueMatch[0].length
+          if (bytesRead === 0 || matchEnd < searchText.length || valueMatch[0].endsWith('.0')) {
+            return valueMatch[1]
+          }
+          // Digits ended right on the chunk boundary; carry the digits seen so far so the next
+          // chunk can append any remaining digits before returning.
+          tail = `"v":${valueMatch[1]}`
+        } else if (githubJobValueColonPrefixRegex.test(searchText)) {
+          tail = '"v":'
+        } else if (githubJobValueKeyPrefixRegex.test(searchText)) {
+          tail = '"v"'
+        } else {
+          tail = searchText.slice(-2)
+        }
+      }
+      if (bytesRead === 0) break
+    }
+  } catch {
+    return null
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+
+  return null
+}
 
 function getJobIDFromDiagFile () {
   const runnerTemp = getEnvironmentVariable('RUNNER_TEMP')
@@ -272,12 +364,8 @@ function getJobIDFromDiagFile () {
   // Get the job ID via regex
   for (const logFile of workerLogFiles) {
     const filePath = path.posix.join(chosenDiagPath, logFile)
-    const content = readFileSync(filePath, 'utf8')
-
-    const match = content.match(githubJobIDRegex)
-
-    // match[1] is the captured group with the display name
-    if (match && match[1]) { return match[1] }
+    const jobId = readJobIDFromWorkerLog(filePath)
+    if (jobId) return jobId
   }
 
   return null
@@ -285,9 +373,13 @@ function getJobIDFromDiagFile () {
 
 module.exports = {
   normalizeRef,
+  normalizeCommitSha,
   expandGlobPattern,
   getJobIDFromDiagFile,
-  getCIMetadata () {
+  /**
+   * @param {{ skipFilesystemReads?: boolean }} [options]
+   */
+  getCIMetadata ({ skipFilesystemReads = false } = {}) {
     const env = getEnvironmentVariables()
 
     let tags = {}
@@ -373,6 +465,8 @@ module.exports = {
         CI_MERGE_REQUEST_IID,
         CI_MERGE_REQUEST_TARGET_BRANCH_SHA,
         CI_MERGE_REQUEST_DIFF_BASE_SHA,
+        CI_MERGE_REQUEST_SOURCE_BRANCH_SHA,
+        CI_MERGE_REQUEST_EVENT_TYPE,
       } = env
 
       const { name, email } = parseEmailAndName(CI_COMMIT_AUTHOR)
@@ -407,6 +501,11 @@ module.exports = {
         [CI_JOB_ID]: GITLAB_CI_JOB_ID,
         [GIT_PULL_REQUEST_BASE_BRANCH_SHA]: CI_MERGE_REQUEST_DIFF_BASE_SHA,
         [GIT_PULL_REQUEST_BASE_BRANCH_HEAD_SHA]: CI_MERGE_REQUEST_TARGET_BRANCH_SHA,
+        [GIT_COMMIT_HEAD_SHA]: CI_MERGE_REQUEST_SOURCE_BRANCH_SHA,
+      }
+      if (CI_MERGE_REQUEST_IID &&
+        (CI_MERGE_REQUEST_EVENT_TYPE === 'merged_result' || CI_MERGE_REQUEST_EVENT_TYPE === 'merge_train')) {
+        tags[CI_GIT_MERGE_COMMIT_SHA] = CI_COMMIT_SHA
       }
     }
 
@@ -473,7 +572,7 @@ module.exports = {
       }
 
       // Build the job url extracting the job ID. If extraction fails, job url is constructed as a generalized url
-      const GITHUB_JOB_ID = JOB_CHECK_RUN_ID ?? getJobIDFromDiagFile()
+      const GITHUB_JOB_ID = JOB_CHECK_RUN_ID ?? (skipFilesystemReads ? null : getJobIDFromDiagFile())
       const jobUrl =
         GITHUB_JOB_ID === null
           ? `${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}/checks`
@@ -504,14 +603,19 @@ module.exports = {
         }),
         [CI_JOB_ID]: GITHUB_JOB_ID ?? GITHUB_JOB,
       }
+      if (/^refs\/pull\/\d+\/merge$/.test(GITHUB_REF || '')) {
+        tags[CI_GIT_MERGE_COMMIT_SHA] = GITHUB_SHA
+      }
       if (GITHUB_BASE_REF) { // `pull_request` or `pull_request_target` event
         tags[GIT_PULL_REQUEST_BASE_BRANCH] = GITHUB_BASE_REF
-        try {
-          const eventContent = getGitHubEventPayload()
-          tags[GIT_PULL_REQUEST_BASE_BRANCH_HEAD_SHA] = eventContent.pull_request.base.sha
-          tags[GIT_COMMIT_HEAD_SHA] = eventContent.pull_request.head.sha
-        } catch {
-          // ignore malformed event content
+        if (!skipFilesystemReads) {
+          try {
+            const eventContent = getGitHubEventPayload()
+            tags[GIT_PULL_REQUEST_BASE_BRANCH_HEAD_SHA] = eventContent.pull_request.base.sha
+            tags[GIT_COMMIT_HEAD_SHA] = eventContent.pull_request.head.sha
+          } catch {
+            // ignore malformed event content
+          }
         }
       }
     }
@@ -564,6 +668,13 @@ module.exports = {
           [GIT_TAG]: APPVEYOR_REPO_TAG_NAME,
           [GIT_BRANCH]: APPVEYOR_PULL_REQUEST_HEAD_REPO_BRANCH || APPVEYOR_REPO_BRANCH,
         }
+
+        // A PR build of a commit other than the PR head commit is testing the merge result.
+        const headSha = APPVEYOR_PULL_REQUEST_HEAD_COMMIT?.toLowerCase()
+        if (/^\d+$/.test(APPVEYOR_PULL_REQUEST_NUMBER || '') && COMMIT_SHA_REGEX.test(headSha || '') &&
+          APPVEYOR_REPO_COMMIT && headSha !== APPVEYOR_REPO_COMMIT.toLowerCase()) {
+          tags[CI_GIT_MERGE_COMMIT_SHA] = APPVEYOR_REPO_COMMIT
+        }
       }
     }
 
@@ -583,6 +694,7 @@ module.exports = {
         SYSTEM_PULLREQUEST_SOURCEREPOSITORYURI,
         BUILD_REPOSITORY_URI,
         BUILD_SOURCEVERSION,
+        BUILD_REASON,
         BUILD_REQUESTEDFORID,
         BUILD_REQUESTEDFOREMAIL,
         BUILD_SOURCEVERSIONMESSAGE,
@@ -601,6 +713,7 @@ module.exports = {
         [CI_PIPELINE_NAME]: BUILD_DEFINITIONNAME,
         [CI_PIPELINE_NUMBER]: BUILD_BUILDID,
         [GIT_COMMIT_SHA]: SYSTEM_PULLREQUEST_SOURCECOMMITID || BUILD_SOURCEVERSION,
+        [GIT_COMMIT_HEAD_SHA]: SYSTEM_PULLREQUEST_SOURCECOMMITID,
         [CI_WORKSPACE_PATH]: BUILD_SOURCESDIRECTORY,
         [GIT_REPOSITORY_URL]: SYSTEM_PULLREQUEST_SOURCEREPOSITORYURI || BUILD_REPOSITORY_URI,
         [refKey]: ref,
@@ -613,6 +726,9 @@ module.exports = {
         [PR_NUMBER]: SYSTEM_PULLREQUEST_PULLREQUESTNUMBER,
         [GIT_PULL_REQUEST_BASE_BRANCH]: SYSTEM_PULLREQUEST_TARGETBRANCH,
         [CI_JOB_ID]: SYSTEM_JOBID,
+      }
+      if (BUILD_REASON === 'PullRequest' && /^refs\/pull\/\d+\/merge$/.test(BUILD_SOURCEBRANCH || '')) {
+        tags[CI_GIT_MERGE_COMMIT_SHA] = BUILD_SOURCEVERSION
       }
 
       if (SYSTEM_TEAMFOUNDATIONSERVERURI && SYSTEM_TEAMPROJECTID && BUILD_BUILDID) {
@@ -772,6 +888,7 @@ module.exports = {
         TRAVIS_COMMIT_MESSAGE,
         TRAVIS_PULL_REQUEST,
         TRAVIS_PULL_REQUEST_SHA,
+        TRAVIS_EVENT_TYPE,
       } = env
 
       tags = {
@@ -790,6 +907,9 @@ module.exports = {
         [GIT_COMMIT_HEAD_SHA]: TRAVIS_PULL_REQUEST_SHA,
         [GIT_PULL_REQUEST_BASE_BRANCH]: TRAVIS_BRANCH,
         [PR_NUMBER]: TRAVIS_PULL_REQUEST,
+      }
+      if (TRAVIS_EVENT_TYPE === 'pull_request' && /^\d+$/.test(TRAVIS_PULL_REQUEST || '')) {
+        tags[CI_GIT_MERGE_COMMIT_SHA] = TRAVIS_COMMIT
       }
     }
 
@@ -933,6 +1053,9 @@ module.exports = {
     normalizeTag(tags, GIT_TAG, normalizeRef)
     normalizeTag(tags, GIT_PULL_REQUEST_BASE_BRANCH, normalizeRef)
     normalizeTag(tags, PR_NUMBER, normalizeNumber)
+    for (const tag of COMMIT_SHA_TAGS) {
+      normalizeTag(tags, tag, normalizeCommitSha)
+    }
 
     return removeEmptyValues(tags)
   },

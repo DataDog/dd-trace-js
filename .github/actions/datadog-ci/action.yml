@@ -4,10 +4,12 @@ description: Install @datadog/datadog-ci from npm and add it to PATH.
 runs:
   using: composite
   steps:
-    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: '20'
 
+    # The repository's Node setup installs Bun through npm, so this also works in
+    # container jobs without `unzip`.
     - uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
       with:
         max_attempts: 3
@@ -15,7 +17,7 @@ runs:
         retry_wait_seconds: 30
         command: |
           cd ${{ github.workspace }}/.github/actions/datadog-ci
-          yarn install --frozen-lockfile
+          bun --config="${{ github.workspace }}/bunfig.toml" install --frozen-lockfile --ignore-scripts
 
     - shell: bash
       run: echo "${{ github.workspace }}/.github/actions/datadog-ci/node_modules/.bin" >> $GITHUB_PATH

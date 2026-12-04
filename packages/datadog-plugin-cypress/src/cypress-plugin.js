@@ -74,8 +74,7 @@ const {
   TEST_HAS_FAILED_ALL_RETRIES,
   getLibraryCapabilitiesTags,
   TEST_RETRY_REASON_TYPES,
-  getPullRequestDiff,
-  getModifiedFilesFromDiff,
+  getModifiedFilesForCheckout,
   getSessionRequestErrorTags,
   DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS,
   DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS,
@@ -91,7 +90,6 @@ const {
   recordTestManagementExecution,
   logAttemptToFixTestExecution,
   logTestOptimizationSummary,
-  getPullRequestBaseBranch,
   TEST_FINAL_STATUS,
   getTestOptimizationRequestResults,
   setExpectedEmptyTestSessionTags,
@@ -99,6 +97,11 @@ const {
 const { ORIGIN_KEY, COMPONENT } = require('../../dd-trace/src/constants')
 const { RESOURCE_NAME } = require('../../../ext/tags')
 const getConfig = require('../../dd-trace/src/config')
+const { getRepositoryRoot } = require('../../dd-trace/src/plugins/util/git')
+const {
+  getUserProviderGitMetadata,
+  validateGitCommitSha,
+} = require('../../dd-trace/src/plugins/util/user-provided-git')
 const { getValueFromEnvSources } = require('../../dd-trace/src/config/helper')
 const {
   SCREENSHOT_UPLOAD_RESULT_ERROR,
@@ -134,12 +137,12 @@ const {
   GIT_COMMIT_SHA,
   GIT_BRANCH,
   CI_PROVIDER_NAME,
-  CI_WORKSPACE_PATH,
+  GIT_CHECKOUT_ROOT,
+  GIT_CHECKOUT_IS_CUSTOM,
   GIT_COMMIT_MESSAGE,
   GIT_TAG,
   GIT_PULL_REQUEST_BASE_BRANCH_SHA,
   GIT_COMMIT_HEAD_SHA,
-  GIT_PULL_REQUEST_BASE_BRANCH,
   GIT_COMMIT_HEAD_MESSAGE,
 } = require('../../dd-trace/src/plugins/util/tags')
 const {
@@ -361,26 +364,6 @@ function getTestManagementTests (tracer, testConfiguration) {
   })
 }
 
-function getModifiedFiles (testEnvironmentMetadata) {
-  const {
-    [GIT_PULL_REQUEST_BASE_BRANCH]: pullRequestBaseBranch,
-    [GIT_PULL_REQUEST_BASE_BRANCH_SHA]: pullRequestBaseBranchSha,
-    [GIT_COMMIT_HEAD_SHA]: commitHeadSha,
-  } = testEnvironmentMetadata
-
-  const baseBranchSha = pullRequestBaseBranchSha || getPullRequestBaseBranch(pullRequestBaseBranch)
-
-  if (baseBranchSha) {
-    const diff = getPullRequestDiff(baseBranchSha, commitHeadSha)
-    const modifiedFiles = getModifiedFilesFromDiff(diff)
-    if (modifiedFiles) {
-      return modifiedFiles
-    }
-  }
-
-  throw new Error('Modified tests could not be retrieved')
-}
-
 function getSuiteStatus (suiteStats) {
   if (!suiteStats) {
     return 'skip'
@@ -516,6 +499,12 @@ function reconcileNativeRetries (native, baseline, configured, actual) {
 
 class CypressPlugin {
   #pendingTestSuiteSpans = new Map()
+  // Cypress 16.3.0+ runs every after:spec handler, including user handlers that forward to the
+  // legacy helper after the plugin's own handler, so each spec execution is finalized once.
+  #specFinalizations = new WeakMap()
+  // Cypress 16.3.0+ also runs user after:screenshot handlers after the plugin's, so a renamed screenshot
+  // reaches after:spec under a new path. Its capture time still identifies the uploaded screenshot.
+  #uploadedScreenshotCaptures = new Set()
 
   _isInit = false
   testEnvironmentMetadata = getTestEnvironmentMetadata(TEST_FRAMEWORK_NAME)
@@ -579,7 +568,8 @@ class CypressPlugin {
       [RUNTIME_VERSION]: runtimeVersion,
       [GIT_BRANCH]: branch,
       [CI_PROVIDER_NAME]: ciProviderName,
-      [CI_WORKSPACE_PATH]: repositoryRoot,
+      [GIT_CHECKOUT_ROOT]: gitRoot,
+      [GIT_CHECKOUT_IS_CUSTOM]: isCustomCheckout,
       [GIT_COMMIT_MESSAGE]: commitMessage,
       [GIT_TAG]: tag,
       [GIT_PULL_REQUEST_BASE_BRANCH_SHA]: pullRequestBaseSha,
@@ -587,13 +577,15 @@ class CypressPlugin {
       [GIT_COMMIT_HEAD_MESSAGE]: commitHeadMessage,
     } = this.testEnvironmentMetadata
 
-    this.repositoryRoot = repositoryRoot || process.cwd()
+    this.repositoryRoot = gitRoot || getRepositoryRoot() || process.cwd()
     this.ciProviderName = ciProviderName
-    this.codeOwnersEntries = getCodeOwnersFileEntries(repositoryRoot)
+    this.codeOwnersEntries = getCodeOwnersFileEntries(this.repositoryRoot)
 
     this.testConfiguration = {
       repositoryUrl,
-      sha,
+      // The `git.commit.sha` tag reports malformed values as provided, but they must not select backend data.
+      sha: validateGitCommitSha(sha) ? sha : undefined,
+      gitRoot: this.repositoryRoot,
       osVersion,
       osPlatform,
       osArchitecture,
@@ -604,8 +596,11 @@ class CypressPlugin {
       commitMessage,
       tag,
       pullRequestBaseSha,
-      commitHeadSha,
-      commitHeadMessage,
+      // Only an explicit PR head can override the selected commit in a custom checkout.
+      commitHeadSha: isCustomCheckout === 'true'
+        ? getUserProviderGitMetadata()[GIT_COMMIT_HEAD_SHA]
+        : commitHeadSha,
+      commitHeadMessage: isCustomCheckout === 'true' ? undefined : commitHeadMessage,
     }
   }
 
@@ -659,6 +654,7 @@ class CypressPlugin {
     this.attemptToFixExecutions = new Map()
     this.loggedAttemptToFixTests = new Set()
     this.uploadedScreenshotPaths = new Set()
+    this.#uploadedScreenshotCaptures = new Set()
     this.uploadedVideoPaths = new Set()
     this.pendingVideoUploads = []
     this.screenshotUploadPromisesByTraceId = new Map()
@@ -1356,20 +1352,36 @@ class CypressPlugin {
     this.frameworkVersion = getCypressVersion(details)
     this.rootDir = getRootDir(details)
 
+    const getCypressModifiedFiles = () => getModifiedFilesForCheckout({
+      testEnvironmentMetadata: this.testEnvironmentMetadata,
+      gitRoot: this.repositoryRoot,
+      testFramework: TEST_FRAMEWORK_NAME,
+      waitForGitHistoryRecovery: this.tracer?._tracer?._exporter?.waitForGitHistoryRecovery
+        ? () => this.tracer._tracer._exporter.waitForGitHistoryRecovery()
+        : undefined,
+      getUserProvidedGitMetadata: getUserProviderGitMetadata,
+    }).then(
+      modifiedFiles => ({ err: null, modifiedFiles }),
+      err => ({ err })
+    )
+
     const {
       knownTestsResponse,
       testManagementTestsResponse,
       skippableSuitesResponse: skippableTestsRequestResponse,
+      modifiedFilesResponse,
     } = await getTestOptimizationRequestResults({
       isKnownTestsEnabled: this.isKnownTestsEnabled,
       isTestManagementTestsEnabled: this.isTestManagementTestsEnabled,
       isSuitesSkippingEnabled: this.isSuitesSkippingEnabled,
+      isImpactedTestsEnabled: this.isImpactedTestsEnabled,
       getKnownTests: () => getKnownTests(this.tracer, this.testConfiguration),
       getTestManagementTests: () => getTestManagementTests(this.tracer, this.testConfiguration),
       getSkippableSuites: () => getSkippableTests(this.tracer, {
         ...this.testConfiguration,
         isCoverageReportUploadEnabled: this.isCoverageReportUploadEnabled,
       }),
+      getModifiedFiles: getCypressModifiedFiles,
     })
 
     if (this.isKnownTestsEnabled) {
@@ -1438,11 +1450,12 @@ class CypressPlugin {
     }
 
     if (this.isImpactedTestsEnabled) {
-      try {
-        this.modifiedFiles = getModifiedFiles(this.testEnvironmentMetadata)
-      } catch (error) {
-        log.error(error)
+      const currentModifiedFilesResponse = modifiedFilesResponse || await getCypressModifiedFiles()
+      if (currentModifiedFilesResponse.err) {
+        log.error(currentModifiedFilesResponse.err)
         this.isImpactedTestsEnabled = false
+      } else {
+        this.modifiedFiles = currentModifiedFilesResponse.modifiedFiles
       }
     }
 
@@ -1563,13 +1576,13 @@ class CypressPlugin {
       return
     }
     // Recovered screenshot-only tests must finish before the run closes any remaining trace spans.
-    const finalizeRun = () => this.#finalizeRun(suiteStats, error, hasPendingVideoSpans)
+    const finalizeRun = () => this.#finalizeRun(suiteStats, error, hasPendingVideoSpans, !videoUploadsPromise)
     const finalizationPromise = pendingFinalizations.length > 0
       ? Promise.all(pendingFinalizations).then(finalizeRun)
       : finalizeRun()
     if (videoUploadsPromise) {
       return Promise.all([videoUploadsPromise, finalizationPromise])
-        .then(() => this.#flushExporter(false))
+        .then(() => this.#flushExporter(true))
     }
     return finalizationPromise
   }
@@ -1580,9 +1593,10 @@ class CypressPlugin {
    * @param {object|undefined} suiteStats - Cypress run statistics
    * @param {Error|undefined} error - Run finalization error
    * @param {boolean} [hasPendingVideoSpans] - Whether video-owned spans will finish during finalization
+   * @param {boolean} [closeRun] - Whether to close the Cypress run and telemetry lifecycle on this flush
    * @returns {Promise<null>}
    */
-  #finalizeRun (suiteStats, error, hasPendingVideoSpans = false) {
+  #finalizeRun (suiteStats, error, hasPendingVideoSpans = false, closeRun = true) {
     if (this.testSessionSpan && this.testModuleSpan) {
       const testStatus = error ? 'fail' : getSessionStatus(suiteStats, this.testSuiteStatuses)
       const hasNoTests = suiteStats?.totalTests === 0 ||
@@ -1645,7 +1659,7 @@ class CypressPlugin {
       }
     }
 
-    return this.#flushExporter(true)
+    return this.#flushExporter(closeRun)
   }
 
   /**
@@ -1708,6 +1722,17 @@ class CypressPlugin {
   }
 
   afterSpec (spec, results, error, finishTime) {
+    // Cypress passes the same results object to every chained handler for one spec execution,
+    // while each execution, including an interactive rerun, receives a new one.
+    if (results && this.#specFinalizations.has(results)) {
+      return this.#specFinalizations.get(results)
+    }
+    const finalization = this.#afterSpec(spec, results, error, finishTime)
+    if (results) this.#specFinalizations.set(results, finalization)
+    return finalization
+  }
+
+  #afterSpec (spec, results, error, finishTime) {
     const { tests, stats, screenshots, video, error: resultError } = results || {}
     const cypressTests = tests || []
     if (cypressTests.length > 0 || stats?.tests > 0) this.hasTestsReported = true
@@ -2102,10 +2127,13 @@ class CypressPlugin {
 
     for (const screenshot of screenshots) {
       const filePath = getScreenshotFilePath(screenshot)
-      if (!filePath || this.uploadedScreenshotPaths.has(filePath)) {
+      const takenAt = screenshot !== null && typeof screenshot === 'object' ? screenshot.takenAt : undefined
+      const captureKey = takenAt ? `${traceId}:${takenAt}` : undefined
+      if (!filePath || this.uploadedScreenshotPaths.has(filePath) || this.#uploadedScreenshotCaptures.has(captureKey)) {
         continue
       }
       this.uploadedScreenshotPaths.add(filePath)
+      if (captureKey) this.#uploadedScreenshotCaptures.add(captureKey)
       // Stable per-artifact key (trace + filename) so an upload retry overwrites the
       // same stored object instead of duplicating; the Cypress filename encodes the
       // test name and attempt, so it is unique within the trace.

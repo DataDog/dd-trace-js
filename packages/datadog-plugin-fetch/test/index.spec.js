@@ -458,8 +458,8 @@ describe('Plugin', function () {
         })
       }
 
-      it('should preserve validation of primitive init', () => {
-        assert.throws(() => fetch('http://localhost/', 1), { name: 'TypeError' })
+      it('should preserve validation of primitive init', async () => {
+        await assert.rejects(fetch('http://localhost/', 1), { name: 'TypeError' })
       })
 
       it('should reject with AbortError when the signal is already aborted', async () => {
@@ -613,7 +613,7 @@ describe('Plugin', function () {
 
       beforeEach(() => {
         config = {
-          headers: ['x-baz', 'x-foo'],
+          headers: ['x-baz', 'x-foo', 'set-cookie'],
         }
 
         return agent.load('fetch', config)
@@ -628,6 +628,7 @@ describe('Plugin', function () {
 
         app.get('/user', (req, res) => {
           res.setHeader('x-foo', 'bar')
+          res.setHeader('set-cookie', ['a=1', 'b=2'])
           res.status(200).send()
         })
 
@@ -638,6 +639,7 @@ describe('Plugin', function () {
 
               assert.strictEqual(meta[`${HTTP_REQUEST_HEADERS}.x-baz`], 'qux')
               assert.strictEqual(meta[`${HTTP_RESPONSE_HEADERS}.x-foo`], 'bar')
+              assert.strictEqual(meta[`${HTTP_RESPONSE_HEADERS}.set-cookie`], 'a=1,b=2')
             })
             .then(done)
             .catch(done)

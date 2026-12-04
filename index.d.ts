@@ -140,10 +140,11 @@ interface Tracer extends opentracing.Tracer {
    * The span will automatically be finished when one of these conditions is
    * met:
    *
-   * * The function returns a promise, in which case the span will finish when
-   * the promise is resolved or rejected.
-   * * The function takes a callback as its second parameter, in which case the
-   * span will finish when that callback is called.
+   * * The function declares a second parameter, in which case the span finishes
+   * when the supplied completion callback is called. This takes precedence over
+   * a returned promise, and the return value passes through unchanged.
+   * * Otherwise, the function returns a promise, in which case the span finishes
+   * when the promise is resolved or rejected.
    * * The function doesn't accept a callback and doesn't return a promise, in
    * which case the span will finish at the end of the function execution.
    */
@@ -158,10 +159,11 @@ interface Tracer extends opentracing.Tracer {
    * The span will automatically be finished when one of these conditions is
    * met:
    *
-   * * The function returns a promise, in which case the span will finish when
-   * the promise is resolved or rejected.
-   * * The function takes a callback as its last parameter, in which case the
-   * span will finish when that callback is called.
+   * * The final argument at a call site is a function, in which case it is
+   * replaced with a completion callback. The span finishes when that callback
+   * is called, even if the wrapped function also returns a promise.
+   * * Otherwise, the function returns a promise, in which case the span finishes
+   * when the promise is resolved or rejected.
    * * The function doesn't accept a callback and doesn't return a promise, in
    * which case the span will finish at the end of the function execution.
    */
@@ -296,6 +298,7 @@ interface Plugins {
   "async-mutex": tracer.plugins.async_mutex;
   "avsc": tracer.plugins.avsc;
   "aws-durable-execution-sdk-js": tracer.plugins.aws_durable_execution_sdk_js;
+  "aws-lambda": tracer.plugins.aws_lambda;
   "aws-sdk": tracer.plugins.aws_sdk;
   "azure-cosmos": tracer.plugins.azure_cosmos;
   "azure-event-hubs": tracer.plugins.azure_event_hubs;
@@ -371,6 +374,7 @@ interface Plugins {
   "sharedb": tracer.plugins.sharedb;
   "supabase": tracer.plugins.supabase;
   "tedious": tracer.plugins.tedious;
+  "trpc": tracer.plugins.trpc;
   "typesafe": tracer.plugins.typesafe;
   "undici": tracer.plugins.undici;
   "vitest": tracer.plugins.vitest;
@@ -839,6 +843,25 @@ declare namespace tracer {
        * @env DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED
        */
       enableEvaluationTelemetryOptOutParameter?: boolean
+
+      /**
+       * Loads only the flags that have any of these tags or whose key matches any of these key patterns,
+       * instead of every flag. Each list accepts at most 31 values of at most 200 UTF-8 bytes each.
+       * A selection that cannot be sent is dropped with an error log, and every flag is loaded.
+       * Programmatic only, with no environment variable, so `dd-trace/init` cannot set it.
+       * Captured when `tracer.openfeature` is first accessed. Agentless delivery only.
+       */
+      flagSelection?: {
+        /**
+         * Flag tags, such as `checkout`, matched exactly and case-sensitively.
+         */
+        tags?: string[]
+        /**
+         * Flag key patterns, such as `checkout.*`, matched case-sensitively against the whole key.
+         * `*` matches any run of characters, including none; every other character, including `?`, is literal.
+         */
+        keyPatterns?: string[]
+      }
     }
 
     /**
@@ -904,6 +927,14 @@ declare namespace tracer {
          */
         redactionEnabled?: boolean,
         /**
+         * Whether AI Guard identifies the MCP server of the MCP tool calls it evaluates.
+         * When `false`, MCP tool calls are evaluated as ordinary tool calls.
+         * @default true
+         * @env DD_AI_GUARD_MCP_ENABLED
+         * Programmatic configuration takes precedence over the environment variables listed above.
+         */
+        mcpEnabled?: boolean,
+        /**
          * Max size of the content property set in the meta-struct
          * @env DD_AI_GUARD_MAX_CONTENT_SIZE
          * Programmatic configuration takes precedence over the environment variables listed above.
@@ -928,7 +959,8 @@ declare namespace tracer {
         /**
          * Timeout in milliseconds for OpenFeature provider initialization.
          * If configuration is not received within this time, initialization fails. It fails at once when the agentless
-         * configuration source cannot start, such as the default endpoint without DD_API_KEY.
+         * configuration source cannot start, such as the default endpoint without DD_API_KEY. A pending initialization
+         * keeps the process alive until it succeeds or fails.
          * Can be configured via DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS environment variable.
          *
          * @default 30000
@@ -1825,6 +1857,68 @@ declare namespace tracer {
          */
         arguments: string;
       };
+      /**
+       * Set when the tool call runs an MCP tool: references an entry of the `mcpServers` evaluate option of the
+       * same request. Ordinary tool calls omit it.
+       */
+      mcp?: {
+        /**
+         * The `id` of the MCP server entry of the tool, in the `mcpServers` of the same request.
+         */
+        server_id: string;
+      };
+    }
+
+    /**
+     * An MCP server referenced by the `mcp.server_id` of tool calls, sent in the `mcpServers` evaluate option.
+     * The SDK sends these values to AI Guard and stores them on the AI Guard span as given, without redaction:
+     * remove any credential before passing them.
+     */
+    export interface McpServer {
+      /**
+       * Server ID that the tool calls of the same request reference with `mcp.server_id`. Any ID that is unique in
+       * the request works, for example `mcp_1` or a hash: the ID only joins the tool calls of one request to their
+       * entry and does not identify the server across requests. Policies identify the server from its `url`,
+       * `command` or `name`.
+       */
+      id: string;
+      /**
+       * Who runs the MCP client: `client` when the application runs it, `provider` when the model provider runs it.
+       */
+      managed_by: 'client' | 'provider';
+      /**
+       * Transport of the server.
+       */
+      transport: 'streamable_http' | 'sse' | 'stdio' | 'in_process' | 'unknown';
+      /**
+       * Configured name or alias of the server.
+       */
+      name?: string;
+      /**
+       * Server URL, serialized with the WHATWG URL Standard: scheme, host, port and path. Never pass the user
+       * information, query or fragment: many MCP providers put the API key there. For example,
+       * `https://u:p@mcp.example.com/mcp?token=t#f` is passed as `https://mcp.example.com/mcp`. Some providers also
+       * put the key in the path, as in `https://mcp.example.com/s/<key>/mcp`: then leave out `url` and identify the
+       * server by its `name`.
+       */
+      url?: string;
+      /**
+       * Program name of a stdio server command: the last path segment of the configured executable, in lowercase and
+       * without a `.exe` or `.cmd` suffix. For example, `/Users/alice/.nvm/versions/node/v22.1.0/bin/npx` and
+       * `C:\Program Files\nodejs\npx.cmd` are passed as `npx`. Never pass the full path, which can contain the
+       * user name.
+       */
+      command?: string;
+      /**
+       * Package or module that a stdio server runs, for example `@acme/docs` for `npx -y @acme/docs`. Leave out
+       * other arguments, credentials and environment values, which can contain paths, tokens or secrets.
+       */
+      args?: string[];
+      /**
+       * The tools that the tool calls of the request call: the function name that the model uses, mapped to the
+       * original MCP tool name.
+       */
+      tools: { [functionName: string]: string };
     }
 
     /**
@@ -2030,6 +2124,9 @@ declare namespace tracer {
        *             `ai_guard` or starting with `ai_guard.` are reserved and ignored. Entries with an
        *             empty key, a key longer than 200 characters, a string value longer than 25000
        *             characters, or a value that is not a string, finite number or boolean are dropped.
+       *   - `mcpServers`: The MCP servers that the `mcp.server_id` of the tool calls reference. Sent with the
+       *                   messages and reported on the AI Guard span; omitted when empty. The entries are sent
+       *                   and stored as given and are not redacted: remove any credential from them first.
        * @returns Promise resolving to an Evaluation with the security decision and reasoning.
        *          The promise rejects with AIGuardAbortError when `opts.block` is true and the evaluation result would block the request.
        *          The promise rejects with AIGuardClientError when communication with the AI Guard service fails.
@@ -2039,6 +2136,7 @@ declare namespace tracer {
         opts?: {
           block?: boolean,
           tags?: { [key: string]: string | number | boolean },
+          mcpServers?: McpServer[],
         }
       ): Promise<Evaluation>;
     }
@@ -2451,6 +2549,46 @@ declare namespace tracer {
      * [aws-durable-execution-sdk-js](https://github.com/aws/aws-durable-execution-sdk-js) module.
      */
     interface aws_durable_execution_sdk_js extends Integration {}
+
+    /** Configuration for AWS Lambda invocation instrumentation in Lambda runtimes. */
+    interface aws_lambda extends Instrumentation {
+      /** @default true @env DD_TRACE_AWS_SERVICE_REPRESENTATION_ENABLED */
+      serviceRepresentationEnabled?: boolean;
+      /** @default true @env DD_ENHANCED_METRICS */
+      enhancedMetrics?: boolean;
+      /** @default false @env DD_CAPTURE_LAMBDA_PAYLOAD */
+      captureLambdaPayload?: boolean;
+      /** @default 10 @env DD_CAPTURE_LAMBDA_PAYLOAD_MAX_DEPTH */
+      captureLambdaPayloadMaxDepth?: number;
+      /** @default true @env DD_TRACE_MANAGED_SERVICES */
+      createInferredSpan?: boolean;
+      /** @default false @env DD_MERGE_XRAY_TRACES */
+      mergeXrayTraces?: boolean;
+      /** @default true @env DD_ENCODE_AUTHORIZER_CONTEXT */
+      encodeAuthorizerContext?: boolean;
+      /** @default true @env DD_DECODE_AUTHORIZER_CONTEXT */
+      decodeAuthorizerContext?: boolean;
+      /** @default true @env DD_COLD_START_TRACING */
+      coldStartTracing?: boolean;
+      /** @default 3 @env DD_MIN_COLD_START_DURATION */
+      minColdStartTraceDurationMs?: number;
+      /** @default './opentracing/tracer' @env DD_COLD_START_TRACE_SKIP_LIB */
+      coldStartTraceSkipLib?: string;
+      /** @default false @env DD_FLUSH_TO_LOG */
+      logForwarding?: boolean;
+      /** Defaults to true in AWS GovCloud regions. @env DD_LAMBDA_FIPS_MODE */
+      fipsMode?: boolean;
+      /** @env DD_KMS_API_KEY */
+      apiKeyKms?: string;
+      /** @env DD_API_KEY_SECRET_ARN */
+      apiKeySecretArn?: string;
+      /** @default true @env DD_TRACE_AWS_ADD_SPAN_POINTERS */
+      addSpanPointers?: boolean;
+      /** @default false @env DD_DATA_STREAMS_ENABLED */
+      dataStreamsEnabled?: boolean;
+      /** Force a second wrapper even when the handler carries the shared wrapped marker. */
+      forceWrap?: boolean;
+    }
 
     /**
      * This plugin automatically instruments the
@@ -3399,6 +3537,12 @@ declare namespace tracer {
      * [tedious](https://github.com/tediousjs/tedious/) module.
      */
     interface tedious extends Instrumentation {}
+
+    /**
+     * Traces tRPC server queries and mutations. Express requests with one resolved procedure
+     * use its route as the HTTP resource; batches retain the Express mount route.
+     */
+    interface trpc extends Instrumentation {}
 
     /**
      * This plugin automatically instruments the

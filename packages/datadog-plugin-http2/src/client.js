@@ -9,8 +9,13 @@ const kinds = require('../../../ext/kinds')
 const formats = require('../../../ext/formats')
 const { COMPONENT, CLIENT_PORT_KEY } = require('../../dd-trace/src/constants')
 const urlFilter = require('../../dd-trace/src/plugins/util/urlfilter')
+const {
+  HTTP_STATUS_ERROR,
+  INSTRUMENTATION_HTTP_RESOURCE,
+  otelHttpResourceName,
+} = require('../../dd-trace/src/plugins/util/http-otel-semantics')
 const { getClientStatusValidator } = require('../../dd-trace/src/plugins/util/status-validator')
-const { buildClientHttpUrl } = require('../../dd-trace/src/plugins/util/url')
+const { buildClientHttpUrl, getQsObfuscator } = require('../../dd-trace/src/plugins/util/url')
 
 const HTTP_HEADERS = formats.HTTP_HEADERS
 const HTTP_STATUS_CODE = tags.HTTP_STATUS_CODE
@@ -45,19 +50,26 @@ class Http2ClientPlugin extends ClientPlugin {
 
     const store = storage('legacy').getStore()
     const childOf = store && allowed ? store.span : null
+    const meta = {
+      [COMPONENT]: this.constructor.id,
+      [SPAN_KIND]: CLIENT,
+      'resource.name': method,
+      'span.type': 'http',
+      'http.method': method,
+      'http.url': otelSemantics ? buildClientHttpUrl(this.config, otelBase, path, otelUri) : uri,
+      'out.host': sessionDetails.host,
+    }
+    if (otelSemantics) {
+      const resource = otelHttpResourceName(method)
+      meta['resource.name'] = resource
+      meta[INSTRUMENTATION_HTTP_RESOURCE] = resource
+    }
+
     const span = this.startSpan(this.operationName(), {
       childOf,
       integrationName: this.constructor.id,
       service: this.serviceName({ pluginConfig: this.config, sessionDetails }),
-      meta: {
-        [COMPONENT]: this.constructor.id,
-        [SPAN_KIND]: CLIENT,
-        'resource.name': method,
-        'span.type': 'http',
-        'http.method': method,
-        'http.url': otelSemantics ? buildClientHttpUrl(this.config, otelBase, path, otelUri) : uri,
-        'out.host': sessionDetails.host,
-      },
+      meta,
       metrics: {
         [CLIENT_PORT_KEY]: Number.parseInt(sessionDetails.port, 10),
       },
@@ -112,6 +124,9 @@ class Http2ClientPlugin extends ClientPlugin {
 
     if (!this.config.validateStatus(status)) {
       storage('legacy').run(store, () => this.addError())
+      if (this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
+        store.span.setTag(HTTP_STATUS_ERROR, String(status))
+      }
     }
 
     addHeaderTags(store.span, headers, HTTP_RESPONSE_HEADERS, this.config)
@@ -182,6 +197,7 @@ function normalizeConfig (config) {
 
   return {
     ...config,
+    queryStringObfuscation: config.DD_TRACE_OTEL_SEMANTICS_ENABLED && getQsObfuscator(config),
     validateStatus,
     filter,
     headers,
@@ -198,7 +214,7 @@ function addHeaderTags (span, headers, prefix, config) {
   if (!headers) return
 
   for (const key of config.headers) {
-    const value = headers[key]
+    const value = Array.isArray(headers[key]) ? headers[key].join(',') : headers[key]
 
     if (value) {
       span.setTag(`${prefix}.${key}`, value)

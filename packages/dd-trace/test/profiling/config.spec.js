@@ -7,12 +7,14 @@ const { inspect } = require('node:util')
 const { describe, it, beforeEach, afterEach } = require('mocha')
 const proxyquire = require('proxyquire')
 const satisfies = require('semifies')
+const sinon = require('sinon')
 
 const { assertObjectContains } = require('../../../../integration-tests/helpers')
 require('../setup/core')
 const { getConfigFresh } = require('../helpers/config')
 const { AgentExporter } = require('../../src/profiling/exporters/agent')
 const { FileExporter } = require('../../src/profiling/exporters/file')
+const { OtlpProfilesExporter } = require('../../src/profiling/exporters/otlp')
 const { getActivation } = require('../../src/profiling/exporters/event_serializer')
 const WallProfiler = require('../../src/profiling/profilers/wall')
 const SpaceProfiler = require('../../src/profiling/profilers/space')
@@ -121,6 +123,43 @@ describe('config', () => {
       samplingContextsAvailable
     )
     assert.deepStrictEqual(config.exporters.map(exporter => exporter.constructor), [AgentExporter])
+  })
+
+  describe('on Bun', () => {
+    let versionsStub
+
+    beforeEach(() => {
+      versionsStub = sinon.stub(process, 'versions').value({ ...process.versions, bun: '1.4.4' })
+    })
+
+    afterEach(() => {
+      versionsStub.restore()
+    })
+
+    for (const env of [
+      {},
+      { DD_PROFILING_HEAP_ENABLED: 'true' },
+      { DD_PROFILING_PROFILERS: 'wall,space,space' },
+      { DD_PROFILING_PROFILERS: 'wall', DD_PROFILING_HEAP_ENABLED: 'true' },
+    ]) {
+      it(`should omit heap profiling and retain wall and timeline profiling with ${JSON.stringify(env)}`, () => {
+        process.env = { ...env, DD_PROFILING_TIMELINE_ENABLED: 'true' }
+        const { config } = getProfilerConfig()
+
+        assert.deepStrictEqual(config.profilers.map(profiler => profiler.constructor), samplingContextsAvailable
+          ? [WallProfiler, EventsProfiler]
+          : [WallProfiler])
+        assert.deepStrictEqual(config.profilerTypes, samplingContextsAvailable ? ['wall', 'events'] : ['wall'])
+      })
+    }
+
+    it('should keep heap profiling disabled', () => {
+      process.env.DD_PROFILING_HEAP_ENABLED = 'false'
+
+      const { config } = getProfilerConfig()
+
+      assert.ok(config.profilers.every(profiler => !(profiler instanceof SpaceProfiler)))
+    })
   })
 
   it('should support configuration options', () => {
@@ -598,6 +637,39 @@ describe('config', () => {
 
       assert.deepStrictEqual(config.exporters.map(exporter => exporter.constructor), expected)
     }
+  })
+
+  it('should send profiles as OTLP in place of the agent with OTEL_PROFILES_EXPORTER=otlp', () => {
+    /** @type {Array<[string, (typeof FileExporter | typeof OtlpProfilesExporter)[]]>} */
+    const checks = [
+      ['agent', [OtlpProfilesExporter]],
+      ['agent,file', [OtlpProfilesExporter, FileExporter]],
+      ['file', [FileExporter]],
+    ]
+
+    for (const [exporters, expected] of checks) {
+      process.env = {
+        DD_PROFILING_EXPORTERS: exporters,
+        OTEL_PROFILES_EXPORTER: 'otlp',
+      }
+
+      const { config } = getProfilerConfig()
+
+      assert.deepStrictEqual(config.exporters.map(exporter => exporter.constructor), expected)
+      assert.strictEqual(config.otlpExportEnabled, true)
+    }
+  })
+
+  it('should not collect timeline events when profiles are sent as OTLP', () => {
+    process.env = {
+      DD_PROFILING_PROFILERS: 'wall',
+      DD_PROFILING_TIMELINE_ENABLED: '1',
+      OTEL_PROFILES_EXPORTER: 'otlp',
+    }
+
+    const { config } = getProfilerConfig()
+
+    assert.deepStrictEqual(config.profilers.map(profiler => profiler.constructor), [WallProfiler])
   })
 
   it('should allow configuring profilers through DD_PROFILING_PROFILERS', () => {

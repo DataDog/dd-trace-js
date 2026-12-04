@@ -1,0 +1,31 @@
+name: Get Datadog API key (exchange)
+description: Internal implementation; exchange OIDC token for API key. Use `./.github/actions/dd-wif` instead.
+
+inputs:
+  org_uuid:
+    description: "Datadog organization UUID"
+    required: true
+
+outputs:
+  api_key:
+    description: "Datadog API key"
+    value: ${{ steps.dd-wif.outputs.api_key }}
+
+runs:
+  using: composite
+  steps:
+    - name: Get Datadog API key
+      id: dd-wif
+      uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
+      with:
+        org_uuid: ${{ inputs.org_uuid }}
+        site: datadoghq.com
+    - name: Verify API key was returned
+      shell: bash
+      env:
+        API_KEY: ${{ steps.dd-wif.outputs.api_key }}
+      run: |
+        if [ -z "$API_KEY" ]; then
+          echo "dd-wif succeeded but returned no API key"
+          exit 1
+        fi

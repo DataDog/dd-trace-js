@@ -1,14 +1,18 @@
 'use strict'
 
 const OtlpTransformerBase = require('../otlp/otlp_transformer_base')
+const { isInt64 } = require('../otlp/otlp_transformer_base')
 const { getProtobufTypes } = require('../otlp/protobuf_loader')
 const { AUTO_KEEP } = require('../../../../../ext/priority')
 const { VERSION } = require('../../../../../version')
 const { SAMPLING_PRIORITY_KEY } = require('../../constants')
-const id = require('../../id')
+const { encodeMetaStructValue, isEncodableMetaStructValue } = require('../../encode/meta-struct')
 const { eventTimeNano } = require('../../encode/tags-processors')
+const id = require('../../id')
+const log = require('../../log')
+const { MAX_SIZE: MAX_CHUNK_SIZE } = require('../../msgpack')
 
-const { protoSpanKind } = getProtobufTypes()
+const { protoSpanKind, protoTraceService } = getProtobufTypes()
 const SPAN_KIND_UNSPECIFIED = protoSpanKind.values.SPAN_KIND_UNSPECIFIED
 const SPAN_KIND_INTERNAL = protoSpanKind.values.SPAN_KIND_INTERNAL
 const SPAN_KIND_SERVER = protoSpanKind.values.SPAN_KIND_SERVER
@@ -50,7 +54,7 @@ const TRACE_ID_128 = '_dd.p.tid'
  * @property {number} error - Error flag (0 or 1)
  * @property {{[key: string]: string}} meta - String key-value tags
  * @property {{[key: string]: number}} metrics - Numeric key-value tags
- * @property {{[key: string]: object}} [meta_struct] - Structured tags (JSON-serialized, bytes in protobuf)
+ * @property {Record<string, unknown>} [meta_struct] - Structured tags (one MessagePack value per key)
  * @property {number} start - Start time in nanoseconds since epoch
  * @property {number} duration - Duration in nanoseconds
  * @property {DDSpanEvent[]} [span_events] - Span events
@@ -81,18 +85,19 @@ const EXCLUDED_META_KEYS = new Set([
 const DD_ERROR_META_KEYS = new Set(['error.message'])
 
 /**
- * OtlpTraceTransformer transforms DD-formatted spans to OTLP trace JSON format.
+ * OtlpTraceTransformer transforms DD-formatted spans to OTLP trace format.
  *
  * This implementation follows the OTLP trace data model:
  * https://github.com/open-telemetry/opentelemetry-proto/blob/v1.7.0/opentelemetry/proto/trace/v1/trace.proto
  *
  * It receives DD-formatted spans (from span_format.js) and produces
- * an ExportTraceServiceRequest serialized as JSON (http/json protocol only).
+ * an ExportTraceServiceRequest serialized as JSON (http/json) or protobuf (http/protobuf).
  *
  * @class OtlpTraceTransformer
  * @augments OtlpTransformerBase
  */
 class OtlpTraceTransformer extends OtlpTransformerBase {
+  #isJson
   #otelTraceSemanticsEnabled
 
   // Span meta entries with the same key and value as a resource attribute are already carried by
@@ -104,10 +109,12 @@ class OtlpTraceTransformer extends OtlpTransformerBase {
    * Creates a new OtlpTraceTransformer instance.
    *
    * @param {import('@opentelemetry/api').Attributes} resourceAttributes - Resource attributes
+   * @param {string} protocol - OTLP protocol (http/protobuf or http/json)
    * @param {boolean} [otelTraceSemanticsEnabled] - When true, do not emit Datadog-only attributes as span attributes
    */
-  constructor (resourceAttributes, otelTraceSemanticsEnabled) {
-    super(resourceAttributes, 'http/json', 'traces')
+  constructor (resourceAttributes, protocol, otelTraceSemanticsEnabled) {
+    super(resourceAttributes, protocol, 'traces')
+    this.#isJson = this.protocol === 'http/json'
     this.#otelTraceSemanticsEnabled = otelTraceSemanticsEnabled
     this.#resourceAttributes = resourceAttributes
   }
@@ -122,10 +129,10 @@ class OtlpTraceTransformer extends OtlpTransformerBase {
   }
 
   /**
-   * Transforms DD-formatted spans to OTLP JSON format.
+   * Transforms DD-formatted spans to OTLP format based on the configured protocol.
    *
    * @param {DDFormattedSpan[]} spans - Array of DD-formatted spans to transform
-   * @returns {Buffer} JSON-encoded trace data
+   * @returns {Buffer} JSON- or protobuf-encoded trace data
    */
   transformSpans (spans) {
     const traceData = {
@@ -134,7 +141,9 @@ class OtlpTraceTransformer extends OtlpTransformerBase {
         scopeSpans: this.#transformScopeSpans(spans),
       }],
     }
-    return this.serializeToJson(traceData)
+    return this.#isJson
+      ? this.serializeToJson(traceData)
+      : this.serializeToProtobuf(protoTraceService, traceData)
   }
 
   /**
@@ -182,9 +191,9 @@ class OtlpTraceTransformer extends OtlpTransformerBase {
     const samplingPriority = span.metrics?.[SAMPLING_PRIORITY_KEY]
 
     return {
-      traceId: span.trace_id.toTraceIdHex(traceIdHigh).padStart(32, '0'),
-      spanId: this.#spanIdToHex(span.span_id),
-      parentSpanId: parentId && !parentId.equals(ZERO_ID) ? this.#spanIdToHex(parentId) : undefined,
+      traceId: this.#encodeId(span.trace_id.toTraceIdHex(traceIdHigh).padStart(32, '0')),
+      spanId: this.#encodeSpanId(span.span_id),
+      parentSpanId: parentId && !parentId.equals(ZERO_ID) ? this.#encodeSpanId(parentId) : undefined,
       traceState: span.trace_state,
       name: span.resource,
       kind: this.#mapSpanKind(span.meta?.['span.kind']),
@@ -245,7 +254,7 @@ class OtlpTraceTransformer extends OtlpTransformerBase {
     // Add metrics as numeric attributes
     if (span.metrics) {
       for (const [key, value] of Object.entries(span.metrics)) {
-        if (Number.isInteger(value)) {
+        if (isInt64(value)) {
           attributes.push({ key, value: { intValue: value } })
         } else {
           attributes.push({ key, value: { doubleValue: value } })
@@ -253,14 +262,23 @@ class OtlpTraceTransformer extends OtlpTransformerBase {
       }
     }
 
-    // TODO: meta_struct values are logically raw bytes. The OTLP http/json spec encodes the bytesValue
-    // field as base64, but when http/protobuf or gRPC support is added the payload should be sent as
-    // raw bytes directly (no JSON.stringify + base64). The backend decoding side will need to be
-    // updated in parallel to accept the unencoded bytes.
-    if (span.meta_struct) {
+    if (span.meta_struct && !Array.isArray(span.meta_struct)) {
       for (const [key, value] of Object.entries(span.meta_struct)) {
-        const bytes = Buffer.from(JSON.stringify(value))
-        attributes.push({ key, value: { bytesValue: bytes.toString('base64') } })
+        if (!isEncodableMetaStructValue(value)) continue
+        let bytes
+        try {
+          // Protobuf holds one buffer per attribute until the batch is serialized; start small.
+          bytes = encodeMetaStructValue(value, 1024)
+        } catch (error) {
+          if (error.code !== 'ERR_MSGPACK_CHUNK_OVERFLOW') throw error
+          log.error(
+            'OtlpTraceTransformer dropped meta_struct entry %s that exceeded the %d byte chunk cap',
+            key,
+            MAX_CHUNK_SIZE
+          )
+          continue
+        }
+        attributes.push({ key, value: { bytesValue: this.#isJson ? bytes.toString('base64') : bytes } })
       }
     }
 
@@ -352,8 +370,8 @@ class OtlpTraceTransformer extends OtlpTransformerBase {
    */
   #transformLink (link) {
     return {
-      traceId: this.#hexToBytes(link.trace_id, 16),
-      spanId: this.#hexToBytes(link.span_id, 8),
+      traceId: this.#encodeHexId(link.trace_id, 16),
+      spanId: this.#encodeHexId(link.span_id, 8),
       traceState: link.tracestate || '',
       attributes: this.transformAttributes(link.attributes ?? {}),
       droppedAttributesCount: 0,
@@ -362,22 +380,32 @@ class OtlpTraceTransformer extends OtlpTransformerBase {
   }
 
   /** @param {Identifier} identifier */
-  #spanIdToHex (identifier) {
-    return identifier.toString(16).slice(-16)
+  #encodeSpanId (identifier) {
+    return this.#encodeId(identifier.toString(16).slice(-16))
   }
 
   /**
-   * Normalizes a hex string to the specified byte length.
+   * Normalizes a hex string to the specified byte length, then encodes it for the wire.
    * Pads with leading zeros if the hex string is shorter than expected.
-   * Per the OTLP http/json spec, trace-ids and span-ids must be hex-encoded strings.
    *
    * @param {string | undefined} hexString - Hex string to normalize
    * @param {number} targetLength - Target byte length
    */
-  #hexToBytes (hexString, targetLength) {
-    if (!hexString) return '0'.repeat(targetLength * 2)
+  #encodeHexId (hexString, targetLength) {
+    if (!hexString) return this.#encodeId('0'.repeat(targetLength * 2))
     const cleanHex = hexString.startsWith('0x') ? hexString.slice(2) : hexString
-    return cleanHex.padStart(targetLength * 2, '0')
+    return this.#encodeId(cleanHex.padStart(targetLength * 2, '0'))
+  }
+
+  /**
+   * Encodes a trace or span ID. OTLP http/json requires hex-encoded strings instead of the
+   * base64 the proto JSON mapping would use for bytes; http/protobuf carries the raw bytes.
+   *
+   * @param {string} hex - Hex-encoded ID
+   * @returns {string | Buffer}
+   */
+  #encodeId (hex) {
+    return this.#isJson ? hex : Buffer.from(hex, 'hex')
   }
 }
 

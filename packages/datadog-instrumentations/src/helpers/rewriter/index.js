@@ -194,11 +194,19 @@ function createMatcher (dcModule) {
     configureGraphqlJitDeferredField,
     configureGraphqlJitExecute,
     configureGraphqlJitRuntime,
+    configureGraphqlRootExecution,
     configureMercuriusRequest,
     publishDurableOrchestrationFailure,
+    publishGraphqlExecutionContext,
+    publishTrpcRequestInfo,
+    traceGraphqlExecuteSync,
+    traceGraphqlSubscriptionEvent,
     waitForAsyncEnd,
   } = require('./transforms')
   const {
+    postgresNativeCopy,
+    postgresNativePreparation,
+    postgresNativeTransactionEnd,
     postgresQueryAcquire,
     postgresQueryHandlers,
     postgresQueryLifecycle,
@@ -215,9 +223,17 @@ function createMatcher (dcModule) {
   matcher.addTransform('configureGraphqlJitDeferredField', configureGraphqlJitDeferredField)
   matcher.addTransform('configureGraphqlJitExecute', configureGraphqlJitExecute)
   matcher.addTransform('configureGraphqlJitRuntime', configureGraphqlJitRuntime)
+  matcher.addTransform('configureGraphqlRootExecution', configureGraphqlRootExecution)
+  matcher.addTransform('publishGraphqlExecutionContext', publishGraphqlExecutionContext)
+  matcher.addTransform('traceGraphqlExecuteSync', traceGraphqlExecuteSync)
+  matcher.addTransform('traceGraphqlSubscriptionEvent', traceGraphqlSubscriptionEvent)
   matcher.addTransform('configureMercuriusRequest', configureMercuriusRequest)
   matcher.addTransform('publishDurableOrchestrationFailure', publishDurableOrchestrationFailure)
+  matcher.addTransform('postgresNativeCopy', postgresNativeCopy)
+  matcher.addTransform('postgresNativePreparation', postgresNativePreparation)
+  matcher.addTransform('postgresNativeTransactionEnd', postgresNativeTransactionEnd)
   matcher.addTransform('postgresQueryAcquire', postgresQueryAcquire)
+  matcher.addTransform('publishTrpcRequestInfo', publishTrpcRequestInfo)
   matcher.addTransform('postgresQueryHandlers', postgresQueryHandlers)
   matcher.addTransform('postgresQueryLifecycle', postgresQueryLifecycle)
   matcher.addTransform('postgresQueryPreparation', postgresQueryPreparation)

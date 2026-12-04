@@ -12,7 +12,9 @@ const {
   isRewriteActivationEnabled,
   isRewriteTargetName,
 } = require('../../../datadog-instrumentations/src/helpers/rewriter/targets')
+const { isSupportedConfiguration } = require('../../src/config/helper')
 const plugins = require('../../src/plugins')
+const { normalizePluginEnvName } = require('../../src/util')
 
 const abstractPlugins = [
   'web', // web is an abstract plugin, and will not have an instrumentation file
@@ -49,7 +51,9 @@ const missingPlugins = [
 
 // instrumentations that do not have a hook, but are still instrumented
 const missingInstrumentationHooks = [
+  'ai',
   'async-mutex',
+  'aws-lambda', // AWS Lambda is activated by the serverless bootstrap rather than a module load
   'azure-cosmos',
   'bullmq',
   'fetch', // fetch is provided by Node.js, and is automatically instrumented if it exists
@@ -58,6 +62,7 @@ const missingInstrumentationHooks = [
   'postgres',
   'react-router',
   'supabase',
+  'trpc',
   'typesafe',
 ]
 
@@ -70,6 +75,7 @@ const hooklessOrchestrionPlugins = new Set([
   'postgres',
   'react-router',
   'supabase',
+  'trpc',
   'typesafe',
 ])
 
@@ -88,11 +94,6 @@ function extractPluginsInterfaceKeys (dtsSource) {
 
   const body = m[1]
   return extractPluginIds(body, /^[ \t]*"([^"]+)"[ \t]*:[ \t]*/gm, 1)
-}
-
-function extractRuntimePluginPackageNames (pluginsIndexSource) {
-  // Example: require('../../../datadog-plugin-express/src')
-  return extractPluginIds(pluginsIndexSource, /datadog-plugin-[a-z0-9_-]+/gi, 0)
 }
 
 function extractDocsApiPluginList (apiMdSource) {
@@ -127,6 +128,7 @@ describe('Plugin Structure Validation', () => {
   const allPluginIds = new Set(pluginDirs.map(dir => dir.replace('datadog-plugin-', '')))
 
   let dtsPluginKeys
+  let v5DtsPluginKeys
   let apiMdSource
 
   pluginDirs.forEach(pluginDir => {
@@ -155,12 +157,15 @@ describe('Plugin Structure Validation', () => {
     const repoRoot = path.join(packagesDir, '..')
 
     const dtsPath = path.join(repoRoot, 'index.d.ts')
+    const v5DtsPath = path.join(repoRoot, 'index.d.v5.ts')
     const apiMdPath = path.join(repoRoot, 'docs', 'API.md')
 
     const dtsSource = fs.readFileSync(dtsPath, 'utf8')
+    const v5DtsSource = fs.readFileSync(v5DtsPath, 'utf8')
     apiMdSource = fs.readFileSync(apiMdPath, 'utf8')
 
     dtsPluginKeys = extractPluginsInterfaceKeys(dtsSource)
+    v5DtsPluginKeys = extractPluginsInterfaceKeys(v5DtsSource)
   })
 
   it('should have all plugins accounted for with an instrumentation file', () => {
@@ -213,10 +218,12 @@ describe('Plugin Structure Validation', () => {
       '@supabase/postgrest-js',
       '@supabase/realtime-js',
       '@supabase/storage-js',
+      '@trpc/server',
       '@wdio/cli',
       '@wdio/jasmine-framework',
       '@wdio/local-runner',
       '@wdio/utils',
+      'ai',
       'bullmq',
       'mercurius',
       'postgres',
@@ -243,28 +250,21 @@ describe('Plugin Structure Validation', () => {
     assert.strictEqual(plugins['@graphql-tools/executor'], plugins.graphql)
   })
 
-  it('should include all canonical plugin ids used by the runtime plugin registry in index.d.ts', () => {
-    const pluginsIndexPath = path.join(packagesDir, 'dd-trace', 'src', 'plugins', 'index.js')
-
-    const pluginsIndexSource = fs.readFileSync(pluginsIndexPath, 'utf8')
-
-    const runtimePluginPackages = extractRuntimePluginPackageNames(pluginsIndexSource)
-
-    // Runtime may load internal plugins that are not meant to be configured via the public API.
-    const internalPluginIds = new Set([
-      'dd-trace-api',
-    ])
-
-    for (const pkgName of runtimePluginPackages) {
-      const pluginPath = path.join(packagesDir, pkgName, 'src', 'index.js')
-      const Plugin = require(pluginPath)
+  it('keeps registered plugin ids aligned with public declarations and enable flags', () => {
+    for (const [name, Plugin] of Object.entries(plugins)) {
       const id = Plugin?.id
 
-      assert.ok(typeof id === 'string' && id.length > 0, `Invalid plugin id: ${pkgName}`)
+      assert.ok(typeof id === 'string' && id.length > 0, `Invalid plugin id: ${name}`)
 
-      if (!internalPluginIds.has(id)) {
-        assert.ok(dtsPluginKeys.has(id), `Missing plugin in index.d.ts: ${id}`)
-      }
+      if (id === 'dd-trace-api') continue
+
+      assert.ok(dtsPluginKeys.has(id), `Missing plugin in index.d.ts: ${id}`)
+      assert.ok(v5DtsPluginKeys.has(id), `Missing plugin in index.d.v5.ts: ${id}`)
+
+      if (id === 'elevenlabs') continue
+
+      const envName = normalizePluginEnvName(`DD_TRACE_${id.toUpperCase()}_ENABLED`)
+      assert.ok(isSupportedConfiguration(envName), `${envName} is missing from supported-configurations.json`)
     }
   })
 

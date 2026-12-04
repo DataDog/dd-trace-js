@@ -11,6 +11,7 @@ const { FakeAgent, spawnPluginIntegrationTestProcAndExpectExit } = require('../.
 const { getLlmObsSpansFromApmSpans } = require('../../dd-trace/test/llmobs/util')
 const agent = require('../../dd-trace/test/plugins/agent')
 const { withVersions } = require('../../dd-trace/test/setup/mocha')
+const stubHttpClient = require('./fixtures/stub-http-client.cjs')
 
 /**
  * @param {object} llm
@@ -27,11 +28,20 @@ function assertOutput (llm, durationMs, value) {
 withVersions('elevenlabs', '@elevenlabs/elevenlabs-js', '>=2.75.0 <3', version => {
   describe('elevenlabs APM', () => {
     let sdkModule
+    let restoreHttpClient
     before(async () => {
       await agent.load('elevenlabs')
       sdkModule = require(`../../../versions/@elevenlabs/elevenlabs-js@${version}`)
+      restoreHttpClient = stubHttpClient(sdkModule.getPath(
+        '@elevenlabs/elevenlabs-js/api/resources/conversationalAi/conversation'))
     })
-    after(() => agent.close())
+    after(async () => {
+      try {
+        await agent.close()
+      } finally {
+        restoreHttpClient?.()
+      }
+    })
 
     it('uses the default factory without retaining audio when LLMObs is disabled', async () => {
       const { Conversation, DefaultAudioInterface } = sdkModule.get(
@@ -40,7 +50,7 @@ withVersions('elevenlabs', '@elevenlabs/elevenlabs-js', '>=2.75.0 <3', version =
       const server = new WebSocket.Server({ port: 0 })
       await once(server, 'listening')
       const audio = new DefaultAudioInterface()
-      const conversation = new Conversation({ agentId: 'test', requiresAuth: false, audioInterface: audio })
+      const conversation = new Conversation({ agentId: 'test', requiresAuth: false, client: {}, audioInterface: audio })
       conversation._getWssUrl = () => `ws://127.0.0.1:${server.address().port}`
       const connection = once(server, 'connection')
       const traces = agent.assertSomeTraces(traces => {

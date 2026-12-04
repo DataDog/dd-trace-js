@@ -7,6 +7,7 @@ const { NETWORK_CLIENT_IP } = require('../../../../ext/tags')
 const web = require('../plugins/util/web')
 const { ipHeaderList } = require('../plugins/util/ip_extractor')
 const { keepTrace } = require('../priority_sampler')
+const SpanProcessor = require('../span_processor')
 const { ASM } = require('../standalone/product')
 const { isEmpty, truncateString, typedArrayLength } = require('../util')
 const { getActiveRequest } = require('./store')
@@ -25,6 +26,14 @@ const { DIAGNOSTIC_KEYS } = require('./waf/diagnostics')
 
 const REQUEST_HEADER_TAG_PREFIX = 'http.request.headers.'
 const RESPONSE_HEADER_TAG_PREFIX = 'http.response.headers.'
+
+// Preserve the first redirect target across independently evaluated outgoing requests.
+const REDIRECT_TARGET_ATTRIBUTES = new Set([
+  'appsec.api.redirection.move_target',
+  'appsec.api.redirection.redirect_target',
+  'api.security.redirection.move_target',
+  'api.security.redirection.redirect_target',
+])
 
 const COLLECTED_REQUEST_BODY_MAX_STRING_LENGTH = 4096
 const COLLECTED_REQUEST_BODY_MAX_DEPTH = 20
@@ -381,7 +390,8 @@ function reportAttack ({ events: attackData, actions }, req, rootSpan) {
     req = getActiveRequest()
   }
 
-  if (!rootSpan) {
+  const isHttpRequest = !rootSpan
+  if (isHttpRequest) {
     rootSpan = web.root(req)
   }
 
@@ -411,6 +421,10 @@ function reportAttack ({ events: attackData, actions }, req, rootSpan) {
   }
 
   rootSpan.addTags(newTags)
+
+  if (isHttpRequest) {
+    SpanProcessor.requestPartialFlushOnFinish(rootSpan)
+  }
 
   // Add _dd.appsec.json tag to inferred proxy span
   if (config.inferredProxyServicesEnabled) {
@@ -560,6 +574,7 @@ function reportAttributes (attributes, req, rootSpan) {
 
   const tags = {}
   for (let [tag, value] of Object.entries(attributes)) {
+    if (REDIRECT_TARGET_ATTRIBUTES.has(tag) && rootSpan.context().hasTag(tag)) continue
     if (isSchemaAttribute(tag)) {
       const gzippedValue = zlib.gzipSync(JSON.stringify(value))
       value = gzippedValue.toString('base64')
