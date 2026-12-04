@@ -34,7 +34,7 @@ let mcpEnabled
  * @param {object} aiguardInstance
  * @param {boolean} block
  * @param {boolean} analyzeStreams
- * @param {boolean} mcp Whether to identify the MCP servers of MCP tool calls.
+ * @param {boolean} [mcp] Whether to identify the MCP servers of MCP tool calls.
  */
 function enable (aiguardInstance, block, analyzeStreams, mcp) {
   if (isEnabled) return
@@ -76,7 +76,8 @@ function getEffectiveRequest ([params, options]) {
   if (typeof body !== 'string' && !isBinary) return body
 
   try {
-    return JSON.parse(isBinary ? utf8Decoder.decode(body) : body)
+    // TextDecoder reads any byte view; its type lists the typed arrays one by one.
+    return JSON.parse(isBinary ? utf8Decoder.decode(/** @type {Uint8Array} */ (body)) : body)
   } catch (error) {
     log.debug('AIGuard: unable to parse the OpenAI request body: %s', error.message)
   }

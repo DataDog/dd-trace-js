@@ -366,7 +366,7 @@ function captureResponsesRequest (request, mcpEnabled) {
  * @returns {Evaluation|undefined} undefined when the request has no input message.
  */
 function getResponsesInputEvaluation ({ messages, servers }) {
-  if (messages.length) return createEvaluation(messages, servers)
+  return messages.length ? createEvaluation(messages, servers) : undefined
 }
 
 /**
@@ -380,7 +380,7 @@ function getResponsesOutputEvaluation ({ messages, servers }, response) {
   // The input calls first, so that the servers are numbered in the order of the conversation.
   const outputServers = servers?.fork()
   const output = getResponsesOutputMessages(response, outputServers)
-  if (output.length) return createEvaluation([...messages, ...output], outputServers)
+  return output.length ? createEvaluation([...messages, ...output], outputServers) : undefined
 }
 
 /**
