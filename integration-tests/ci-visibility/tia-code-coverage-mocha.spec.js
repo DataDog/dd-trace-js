@@ -347,8 +347,8 @@ function describeMochaVersion (mochaVersion, dependencies) {
       assert.ok(result.stdoutCodeCoverageLinesPct > 0)
     })
 
-    // DD_CIVISIBILITY_CODE_COVERAGE_ENABLED=false locally turns off the backend code_coverage flag, as dd-trace-java
-    // does: TIA still skips, but no suite coverage payload is sent.
+    // DD_CIVISIBILITY_CODE_COVERAGE_ENABLED=false turns TIA code coverage off even when the backend enables it:
+    // TIA still skips, but no suite coverage payload is sent.
     it('does not upload citestcov payloads when DD_CIVISIBILITY_CODE_COVERAGE_ENABLED is false', async () => {
       const result = await runMocha({
         env: { DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: 'false' },
