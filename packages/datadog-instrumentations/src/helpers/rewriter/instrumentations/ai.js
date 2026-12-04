@@ -1,5 +1,7 @@
 'use strict'
 
+// v4–6 publish separate CommonJS (.js) and ESM (.mjs) builds. v7 is ESM-only and uses
+// dist/index.js for both import and require, so that file must still be rewritten for setup to run.
 module.exports = [
   // getTracer - for patching tracer
   {
@@ -81,6 +83,19 @@ module.exports = [
       name: 'ai',
       versionRange: '>=6.0.0',
       filePath: 'dist/index.js',
+    },
+    functionQuery: {
+      functionName: 'resolveLanguageModel',
+      kind: 'Sync',
+    },
+    channelName: 'resolveLanguageModel',
+  },
+  // Recent AI SDK v7 builds share model resolution through a hashed ESM chunk.
+  {
+    module: {
+      name: 'ai',
+      versionRange: '>=7.0.0 <8.0.0',
+      filePath: /^dist\/default-stop-condition-[\w-]+\.js$/,
     },
     functionQuery: {
       functionName: 'resolveLanguageModel',

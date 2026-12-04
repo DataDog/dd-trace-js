@@ -2,7 +2,7 @@
 
 const fs = require('node:fs')
 const path = require('node:path')
-const { createHash } = require('node:crypto')
+const { createHash, randomUUID } = require('node:crypto')
 const { tmpdir } = require('node:os')
 
 const getConfig = require('../../config')
@@ -12,6 +12,7 @@ const CACHE_TTL_MS = 30 * 60 * 1000 // 30 minutes
 const CACHE_LOCK_POLL_MS = 500
 const CACHE_LOCK_TIMEOUT_MS = 120_000 // 2 minutes
 const CACHE_LOCK_HEARTBEAT_MS = 30_000 // 30 seconds
+const CACHE_WAIT_TIMEOUT_MS = CACHE_LOCK_TIMEOUT_MS
 
 /**
  * Returns whether the filesystem cache is enabled via config.
@@ -62,9 +63,10 @@ function isValidTimestamp (timestamp, now) {
  *
  * @param {string} cacheKey
  * @param {number} [cacheTtlMs] - Maximum cache age in milliseconds.
+ * @param {(data: unknown) => boolean} [validate] - Optional cached payload validator.
  * @returns {{ data: unknown } | undefined}
  */
-function readFromCache (cacheKey, cacheTtlMs = CACHE_TTL_MS) {
+function readFromCache (cacheKey, cacheTtlMs = CACHE_TTL_MS, validate) {
   const cachePath = getCachePath(cacheKey)
   try {
     const raw = fs.readFileSync(cachePath, 'utf8')
@@ -84,6 +86,10 @@ function readFromCache (cacheKey, cacheTtlMs = CACHE_TTL_MS) {
       log.debug('%s cache expired (age: %d ms)', cacheKey, age)
       return
     }
+    if (validate && !validate(data)) {
+      log.debug('%s cache file has invalid data, ignoring', cacheKey)
+      return
+    }
     log.debug('%s cache hit', cacheKey)
     return { data }
   } catch {
@@ -100,7 +106,7 @@ function readFromCache (cacheKey, cacheTtlMs = CACHE_TTL_MS) {
 function writeToCache (cacheKey, data) {
   if (!cacheKey) return
   const cachePath = getCachePath(cacheKey)
-  const tmpPath = cachePath + '.tmp.' + process.pid
+  const tmpPath = `${cachePath}.tmp.${process.pid}.${randomUUID()}`
   try {
     fs.writeFileSync(tmpPath, JSON.stringify({ timestamp: Date.now(), data }), 'utf8')
     fs.renameSync(tmpPath, cachePath)
@@ -119,14 +125,23 @@ function writeToCache (cacheKey, data) {
  */
 function tryAcquireLock (cacheKey) {
   const lockPath = getLockPath(cacheKey)
+  let fd
+  let lockWritten = false
   try {
-    const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY)
+    fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY)
     fs.writeSync(fd, String(Date.now()))
-    fs.closeSync(fd)
+    lockWritten = true
     return true
   } catch (err) {
     if (err.code === 'EEXIST') return false
     log.debug('%s lock cannot be created, bypassing cache: %s', cacheKey, err.message)
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch { /* ignore */ }
+      if (!lockWritten) {
+        try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
+      }
+    }
   }
 }
 
@@ -151,7 +166,7 @@ function releaseLock (cacheKey) {
  */
 function touchLock (cacheKey) {
   const lockPath = getLockPath(cacheKey)
-  const tmpPath = lockPath + '.tmp.' + process.pid
+  const tmpPath = `${lockPath}.tmp.${process.pid}.${randomUUID()}`
   try {
     fs.writeFileSync(tmpPath, String(Date.now()))
     fs.renameSync(tmpPath, lockPath)
@@ -199,12 +214,18 @@ function isLockStale (cacheKey) {
  * @param {Function} fetchFn - function(cacheKey, done) that fetches from the API
  * @param {Function} done - callback(err, ...results)
  * @param {number} cacheTtlMs - Maximum cache age in milliseconds.
+ * @param {(data: unknown) => boolean} [validate] - Optional cached payload validator.
  */
-function waitForCache (cacheKey, fetchFn, done, cacheTtlMs) {
+function waitForCache (cacheKey, fetchFn, done, cacheTtlMs, validate) {
+  const waitDeadline = Date.now() + CACHE_WAIT_TIMEOUT_MS
   const poll = () => {
-    const cached = readFromCache(cacheKey, cacheTtlMs)
+    const cached = readFromCache(cacheKey, cacheTtlMs, validate)
     if (cached) {
       return done(null, cached.data)
+    }
+    if (Date.now() >= waitDeadline) {
+      log.debug('%s cache wait timed out after %d ms, bypassing cache', cacheKey, CACHE_WAIT_TIMEOUT_MS)
+      return fetchFn(null, done)
     }
     if (isLockStale(cacheKey)) {
       log.debug('%s lock is stale, attempting takeover', cacheKey)
@@ -219,7 +240,7 @@ function waitForCache (cacheKey, fetchFn, done, cacheTtlMs) {
         return setTimeout(poll, CACHE_LOCK_POLL_MS)
       }
 
-      const cachedAfterTakeover = readFromCache(cacheKey, cacheTtlMs)
+      const cachedAfterTakeover = readFromCache(cacheKey, cacheTtlMs, validate)
       if (cachedAfterTakeover) {
         releaseLock(cacheKey)
         return done(null, cachedAfterTakeover.data)
@@ -247,14 +268,15 @@ function waitForCache (cacheKey, fetchFn, done, cacheTtlMs) {
  *   Must call writeToCache(cacheKey, data) on success before calling done(null, data).
  * @param {Function} done - callback(err, ...results)
  * @param {number} [cacheTtlMs] - Maximum cache age in milliseconds.
+ * @param {(data: unknown) => boolean} [validate] - Optional cached payload validator.
  */
-function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS) {
+function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate) {
   if (!isCacheEnabled()) {
     return fetchFn(null, done)
   }
 
   // Fast path: cache hit
-  const cached = readFromCache(cacheKey, cacheTtlMs)
+  const cached = readFromCache(cacheKey, cacheTtlMs, validate)
   if (cached) {
     return done(null, cached.data)
   }
@@ -268,7 +290,7 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS) {
 
   if (!isLockOwner) {
     log.debug('%s lock held by another process, waiting for cache', cacheKey)
-    return waitForCache(cacheKey, fetchFn, done, cacheTtlMs)
+    return waitForCache(cacheKey, fetchFn, done, cacheTtlMs, validate)
   }
 
   // This process owns the lock — start heartbeat and fetch

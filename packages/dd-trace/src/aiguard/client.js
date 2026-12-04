@@ -87,18 +87,16 @@ class AIGuardClient {
    * Evaluates messages and converts the service response to the internal evaluation contract.
    *
    * @param {import('../../../../index').aiguard.Message[]} messages
-   * @param {{ service: string, env: string }} meta
+   * @param {{ service: string, env?: string }} meta
+   * @param {import('../../../../index').aiguard.McpServer[]} [mcpServers] Servers that the MCP tool calls reference.
    * @returns {Promise<NonNullable<ReturnType<typeof parseEvaluationResponse>>>}
    */
-  evaluate (messages, meta) {
-    const payload = {
-      data: {
-        attributes: {
-          messages,
-          meta,
-        },
-      },
-    }
+  evaluate (messages, meta, mcpServers) {
+    // A request without MCP tool calls keeps the exact payload of earlier versions.
+    const attributes = mcpServers?.length
+      ? { messages, meta, mcp_servers: mcpServers }
+      : { messages, meta }
+    const payload = { data: { attributes } }
     return executeRequest(
       payload,
       { url: this.#evaluateUrl, headers: this.#headers, timeout: this.#timeout }
@@ -123,7 +121,7 @@ class AIGuardClient {
   #parseResponse (response) {
     if (response.status !== 200) {
       throw new AIGuardClientError(`AI Guard service call failed, status ${response.status}`, {
-        errors: response.body?.errors,
+        errors: /** @type {{ errors?: Array<unknown> }|undefined} */ (response.body)?.errors,
         telemetryType: TAGS.ERROR_TYPE_STATUS,
       })
     }
