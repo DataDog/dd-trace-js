@@ -61,12 +61,9 @@ function listBunLockDependencies (lockPath) {
     if (visited.has(packagePath)) continue
 
     const entry = lock.packages[packagePath]
-    if (!Array.isArray(entry) || typeof entry[0] !== 'string') {
-      throw new TypeError(`Invalid ${lockPath} entry for ${packagePath}`)
-    }
+    const dependency = readBunLockEntry(lockPath, packagePath, entry)
     visited.add(packagePath)
 
-    const dependency = splitBunPackageSpec(entry[0])
     let parent = context
     while (parent && !packagePath.startsWith(`${parent.packagePath}/`)) {
       parent = parent.parent
@@ -88,6 +85,29 @@ function listBunLockDependencies (lockPath) {
   }
 
   return [...dependencies.values()].sort(compareDependencies)
+}
+
+/**
+ * @param {string} lockPath
+ * @param {string} name
+ */
+function getBunLockPackageVersion (lockPath, name) {
+  const { packages } = parseBunLock(lockPath)
+  if (Object.hasOwn(packages, name)) {
+    return readBunLockEntry(lockPath, name, packages[name]).version
+  }
+}
+
+/**
+ * @param {string} lockPath
+ * @param {string} packagePath
+ * @param {unknown[]} entry
+ */
+function readBunLockEntry (lockPath, packagePath, entry) {
+  if (!Array.isArray(entry) || typeof entry[0] !== 'string') {
+    throw new TypeError(`Invalid ${lockPath} entry for ${packagePath}`)
+  }
+  return splitBunPackageSpec(entry[0])
 }
 
 /**
@@ -202,6 +222,7 @@ function readVendoredDependencyNames (csvPath) {
 }
 
 module.exports = {
+  getBunLockPackageVersion,
   listBunLockDependencies,
   readVendoredDependencyNames,
 }
