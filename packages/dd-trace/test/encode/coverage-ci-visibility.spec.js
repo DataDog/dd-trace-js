@@ -25,6 +25,7 @@ const { MAX_SIZE, OverflowError } = require('../../src/msgpack')
  */
 
 describe('coverage-ci-visibility', () => {
+  let CoverageCIVisibilityEncoder
   let encoder
   let logger
   let formattedCoverage, formattedCoverage2, formattedCoverageTest
@@ -33,9 +34,9 @@ describe('coverage-ci-visibility', () => {
     logger = {
       debug: sinon.stub(),
     }
-    const { CoverageCIVisibilityEncoder } = proxyquire('../../src/encode/coverage-ci-visibility', {
+    ;({ CoverageCIVisibilityEncoder } = proxyquire('../../src/encode/coverage-ci-visibility', {
       '../log': logger,
-    })
+    }))
     encoder = new CoverageCIVisibilityEncoder()
 
     formattedCoverage = {
@@ -191,5 +192,46 @@ describe('coverage-ci-visibility', () => {
     assert.ok(!('test_suite_id' in decodedCoverages.coverages[0]))
     assert.strictEqual(decodedCoverages.coverages[0].files[0].filename, 'file4.js')
     assert.strictEqual(Buffer.from(decodedCoverages.coverages[0].files[0].bitmap).toString('base64'), 'gA==')
+  })
+
+  it('flushes when the coverage buffer exceeds the soft limit', () => {
+    const measureEncoder = new CoverageCIVisibilityEncoder()
+    measureEncoder.encode(formattedCoverage)
+    const encodedLength = Math.max(measureEncoder._coverageBytes.length, measureEncoder._stringBytes.length)
+
+    const atLimitWriter = { flush: sinon.spy() }
+    const atLimitEncoder = new CoverageCIVisibilityEncoder(atLimitWriter, encodedLength)
+    atLimitEncoder.encode(formattedCoverage)
+    sinon.assert.notCalled(atLimitWriter.flush)
+
+    // A second encode pushes the accumulated payload past the soft limit.
+    atLimitEncoder.encode(formattedCoverage2)
+    sinon.assert.calledOnce(atLimitWriter.flush)
+
+    const overLimitWriter = { flush: sinon.spy() }
+    const overLimitEncoder = new CoverageCIVisibilityEncoder(overLimitWriter, encodedLength - 1)
+    overLimitEncoder.encode(formattedCoverage)
+    sinon.assert.calledOnce(overLimitWriter.flush)
+  })
+
+  it('does not pin previous _stringBytes buffers in the cache after a resize', () => {
+    const initialBuffer = encoder._stringBytes.buffer
+    const longSuffix = 'x'.repeat(80)
+    const files = []
+    for (let i = 0; i < 15000; i++) {
+      files.push(`file_${i}_${longSuffix}.js`)
+    }
+
+    encoder.encode({
+      sessionId: id('1'),
+      suiteId: id('2'),
+      files,
+    })
+
+    const finalBuffer = encoder._stringBytes.buffer
+    assert.notStrictEqual(initialBuffer, finalBuffer, '_stringBytes must have resized for this test to be meaningful')
+    for (const key of Object.keys(encoder._stringMap)) {
+      assert.strictEqual(encoder._stringMap[key].buffer, finalBuffer.buffer)
+    }
   })
 })

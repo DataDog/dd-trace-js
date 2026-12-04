@@ -75,7 +75,7 @@ function onModelIntercept (ctx) {
       )
       if (outputMessages === null || !outputMessages.length) return result
 
-      return evaluate(ctx, aiguard, [outputMessages], opts).then(() => result)
+      return /** @type {Promise<void>} */ (evaluate(ctx, aiguard, [outputMessages], opts)).then(() => result)
     }
 }
 
@@ -113,7 +113,7 @@ function interceptStreamedResult (ctx, result, inputMessages) {
     )
     if (outputMessages === null || !outputMessages.length) return replayed
 
-    return evaluate(ctx, aiguard, [outputMessages], opts).then(() => replayed)
+    return /** @type {Promise<void>} */ (evaluate(ctx, aiguard, [outputMessages], opts)).then(() => replayed)
   })
 }
 

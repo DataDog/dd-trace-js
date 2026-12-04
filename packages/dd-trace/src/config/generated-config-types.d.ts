@@ -268,6 +268,7 @@ export interface GeneratedConfig {
   DD_TRACE_GENERIC_POOL_ENABLED: boolean;
   DD_TRACE_GIT_METADATA_ENABLED: boolean;
   DD_TRACE_GOOGLE_CLOUD_PUBSUB_ENABLED: boolean;
+  DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED: boolean;
   DD_TRACE_GOOGLE_CLOUD_VERTEXAI_ENABLED: boolean;
   DD_TRACE_GOOGLE_GAX_ENABLED: boolean;
   DD_TRACE_GOOGLE_GENAI_ENABLED: boolean;
@@ -614,7 +615,7 @@ export interface GeneratedConfig {
     DD_CIVISIBILITY_TEST_COMMAND: string | undefined;
     DD_CIVISIBILITY_TEST_MODULE_ID: string | undefined;
     DD_CIVISIBILITY_TEST_SESSION_ID: string | undefined;
-    DD_CODE_COVERAGE_FLAGS: string | undefined;
+    DD_CODE_COVERAGE_FLAGS: string[] | undefined;
     DD_TEST_EARLY_FLAKE_DETECTION_RETRY_COUNT: number | undefined;
     DD_TEST_FAILED_TEST_REPLAY_ENABLED: boolean;
     DD_TEST_FAILURE_SCREENSHOTS_ENABLED: boolean;
@@ -726,7 +727,7 @@ export interface GeneratedEnvVarConfig {
   DD_CIVISIBILITY_TEST_COMMAND: string | undefined;
   DD_CIVISIBILITY_TEST_MODULE_ID: string | undefined;
   DD_CIVISIBILITY_TEST_SESSION_ID: string | undefined;
-  DD_CODE_COVERAGE_FLAGS: string | undefined;
+  DD_CODE_COVERAGE_FLAGS: string[] | undefined;
   DD_CODE_ORIGIN_FOR_SPANS_ENABLED: boolean;
   DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: boolean;
   DD_COLD_START_TRACE_SKIP_LIB: string;
@@ -1036,6 +1037,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_GIT_METADATA_ENABLED: boolean;
   DD_TRACE_GLOBAL_TAGS: Record<string, string> | undefined;
   DD_TRACE_GOOGLE_CLOUD_PUBSUB_ENABLED: boolean;
+  DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED: boolean;
   DD_TRACE_GOOGLE_CLOUD_VERTEXAI_ENABLED: boolean;
   DD_TRACE_GOOGLE_GAX_ENABLED: boolean;
   DD_TRACE_GOOGLE_GENAI_ENABLED: boolean;
