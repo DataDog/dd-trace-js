@@ -84,10 +84,8 @@ function add (key, metadata) {
         log.debug('Xray daemon received metadata payload: %j', { error, bytes })
       })
     } catch (error) {
-      if (error instanceof Error) {
-        close()
-        log.debug('Error occurred submitting to Xray daemon: %s', error)
-      }
+      close()
+      log.debug('Error occurred submitting to Xray daemon: %s', error)
     }
   })
 }
