@@ -514,6 +514,23 @@ function processStep (
 }
 
 /**
+ * The SDK can run more turns in the same stream after a result, for example when background tasks finish.
+ * Returns where the next step starts: `startIndex`, or the first chunk after a result when the next assistant
+ * message belongs to a later turn. Returns `chunks.length` when no assistant message follows.
+ *
+ * @param {Chunk[]} chunks
+ * @param {number} startIndex
+ */
+function findNextStepStart (chunks, startIndex) {
+  let stepStart = startIndex
+  for (let idx = startIndex; idx < chunks.length; idx++) {
+    if (chunks[idx].type === 'assistant') return stepStart
+    if (chunks[idx].type === 'result') stepStart = idx + 1
+  }
+  return chunks.length
+}
+
+/**
  * @param {Chunk[]} chunks
  * @param {{
  *   sessionCtx?: SessionContext,
@@ -541,10 +558,12 @@ function processChunks (chunks, agentCtx) {
     if (sessionCtx.lastAssistantMessage && !agentCtx.output) agentCtx.output = sessionCtx.lastAssistantMessage
   }
 
+  chunkIndex = findNextStepStart(chunks, chunkIndex)
   while (chunkIndex < chunks.length) {
-    if (chunks[chunkIndex].type === 'result') break
-
-    const prevChunk = chunkIndex > 0 ? chunks[chunkIndex - 1] : chunks[chunkIndex]
+    // the first step of a turn starts with the turn, not at the previous turn's result
+    const prevChunk = chunkIndex > 0 && chunks[chunkIndex - 1].type !== 'result'
+      ? chunks[chunkIndex - 1]
+      : chunks[chunkIndex]
     const stepCtx = { stepIndex, startTime: chunkEmitTimes.get(prevChunk), sessionId: agentCtx.session_id }
 
     const run = agentCtx.runInContext ?? (fn => fn())
@@ -565,6 +584,7 @@ function processChunks (chunks, agentCtx) {
     }, stepCtx))
 
     stepIndex++
+    chunkIndex = findNextStepStart(chunks, chunkIndex)
   }
 }
 
