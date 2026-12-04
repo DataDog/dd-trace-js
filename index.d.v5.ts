@@ -2840,8 +2840,12 @@ declare namespace tracer {
      * [@elevenlabs/elevenlabs-js](https://www.npmjs.com/package/@elevenlabs/elevenlabs-js) module.
      */
     interface elevenlabs extends Instrumentation, LLMObsIntegration {
-      /** Automatically retrieve post-call USD billing using the existing client. @default true */
-      conversationCostEnabled?: boolean;
+      /**
+       * Enable diagnostic LLM-only estimates when actual token usage is supplied.
+       * Estimates are excluded from reported conversation totals and cost metrics.
+       * @default false
+       */
+      estimatedCostEnabled?: boolean;
     }
 
     /**
