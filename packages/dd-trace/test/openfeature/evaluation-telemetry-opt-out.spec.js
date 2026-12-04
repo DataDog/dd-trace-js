@@ -148,13 +148,13 @@ describe('evaluation telemetry opt-out', () => {
     }
   }
 
-  it('suppresses all evaluation signals and preserves the assignment and exposure', async () => {
+  it('suppresses identifiable evaluation signals but preserves the metric, assignment, and exposure', async () => {
     const { client } = await register(true)
     const details = await client.getBooleanDetails('flag', false, { targetingKey: 'opted-out', [parameter]: true })
     assert.deepStrictEqual({ value: details.value, variant: details.variant, reason: details.reason }, {
       value: true, variant: 'on', reason: 'STATIC',
     })
-    assert.deepStrictEqual(signals(), { evaluations: 0, metrics: 0, spanTags: 0, exposures: 1, customerHooks: 1 })
+    assert.deepStrictEqual(signals(), { evaluations: 0, metrics: 1, spanTags: 0, exposures: 1, customerHooks: 1 })
     assert.deepStrictEqual(exposures[0].subject.attributes, { [parameter]: true })
   })
 
@@ -182,7 +182,7 @@ describe('evaluation telemetry opt-out', () => {
       assert.deepStrictEqual(exposures[0].subject.attributes, { [parameter]: true })
       const counts = signals()
       assert.strictEqual(counts.evaluations, enabled ? 1 : 2)
-      assert.strictEqual(counts.metrics, enabled ? 1 : 2)
+      assert.strictEqual(counts.metrics, 2)
       assert.strictEqual(counts.exposures, 1)
     })
   }
@@ -209,7 +209,7 @@ describe('evaluation telemetry opt-out', () => {
       })
       const count = suppressed ? 0 : 1
       assert.deepStrictEqual(signals(), {
-        evaluations: count, metrics: count, spanTags: count * 2, exposures: 1, customerHooks: 1,
+        evaluations: count, metrics: 1, spanTags: count * 2, exposures: 1, customerHooks: 1,
       })
     })
   }
@@ -223,7 +223,7 @@ describe('evaluation telemetry opt-out', () => {
     assert.deepStrictEqual(signals(), { evaluations: 1, metrics: 1, spanTags: 2, exposures: 1, customerHooks: 1 })
   })
 
-  it('preserves all supported flag types while suppressing evaluation telemetry', async () => {
+  it('preserves all supported flag types while suppressing identifiable evaluation telemetry', async () => {
     const { client, provider } = await register(true)
     const context = { targetingKey: 'subject', [parameter]: true }
     for (const { type, value, evaluate } of [
@@ -242,7 +242,7 @@ describe('evaluation telemetry opt-out', () => {
         value, variant: 'on', reason: 'STATIC',
       })
     }
-    assert.deepStrictEqual(signals(), { evaluations: 0, metrics: 0, spanTags: 0, exposures: 4, customerHooks: 4 })
+    assert.deepStrictEqual(signals(), { evaluations: 0, metrics: 4, spanTags: 0, exposures: 4, customerHooks: 4 })
   })
 
   for (const value of [undefined, false, null, 'true', 'false', 1, 0, {}, []]) {
@@ -286,7 +286,7 @@ describe('evaluation telemetry opt-out', () => {
         assert.strictEqual(result.value, true)
         assert.strictEqual(result.flagMetadata.__dd_observe_full_evaluation_data, consent)
       }
-      assert.deepStrictEqual(signals(), { evaluations: 2, metrics: 2, spanTags: 2, exposures: 3, customerHooks: 3 })
+      assert.deepStrictEqual(signals(), { evaluations: 2, metrics: 3, spanTags: 2, exposures: 3, customerHooks: 3 })
       const rows = requests.flatMap(request => request.body.flagEvaluations)
       assert.deepStrictEqual(rows.map(row => row.targeting_key).sort(), ['before', 'after'].map(key =>
         consent ? key : 'sha256_' + hashTargetingKey(key)
@@ -316,14 +316,14 @@ describe('evaluation telemetry opt-out', () => {
     }
     // The dependency includes context attributes in its exposure cache key, so these are two assignments.
     assert.deepStrictEqual(exposures.slice(optedOutExposures.length), optedOutExposures)
-    assert.deepStrictEqual(signals(), { evaluations: 6, metrics: 6, spanTags: 4, exposures: 4, customerHooks: 8 })
+    assert.deepStrictEqual(signals(), { evaluations: 6, metrics: 8, spanTags: 4, exposures: 4, customerHooks: 8 })
   })
 
   it('captures activation at provider construction', async () => {
     const { client, config } = await register(true)
     config.featureFlags[option] = false
     await client.getBooleanValue('flag', false, { targetingKey: 'opted-out', [parameter]: true })
-    assert.deepStrictEqual(signals(), { evaluations: 0, metrics: 0, spanTags: 0, exposures: 1, customerHooks: 1 })
+    assert.deepStrictEqual(signals(), { evaluations: 0, metrics: 1, spanTags: 0, exposures: 1, customerHooks: 1 })
   })
 
   it('honors per-evaluation overrides and customer before hooks in the merged context', async () => {
@@ -332,7 +332,7 @@ describe('evaluation telemetry opt-out', () => {
     await client.getBooleanValue('flag', false, { targetingKey: 'allowed', [parameter]: false })
     client.addHooks({ before: () => ({ [parameter]: true }) })
     await client.getBooleanValue('flag', false, { targetingKey: 'suppressed', [parameter]: false })
-    assert.deepStrictEqual(signals(), { evaluations: 1, metrics: 1, spanTags: 2, exposures: 2, customerHooks: 2 })
+    assert.deepStrictEqual(signals(), { evaluations: 1, metrics: 2, spanTags: 2, exposures: 2, customerHooks: 2 })
   })
 
   for (const initial of [false, true]) {
@@ -351,7 +351,7 @@ describe('evaluation telemetry opt-out', () => {
         after () { optedOut = !initial },
       })
       assert.strictEqual(await client.getBooleanValue('flag', false, { targetingKey: 'subject' }), true)
-      assert.deepStrictEqual(signals(), { evaluations: 0, metrics: 0, spanTags: 0, exposures: 1, customerHooks: 1 })
+      assert.deepStrictEqual(signals(), { evaluations: 0, metrics: 1, spanTags: 0, exposures: 1, customerHooks: 1 })
     })
   }
 
@@ -363,7 +363,7 @@ describe('evaluation telemetry opt-out', () => {
     assert.strictEqual(result.value, false)
     assert.strictEqual(result.errorCode, 'GENERAL')
     sinon.assert.calledOnce(onError)
-    assert.deepStrictEqual(signals(), { evaluations: 0, metrics: 0, spanTags: 0, exposures: 0, customerHooks: 1 })
+    assert.deepStrictEqual(signals(), { evaluations: 0, metrics: 1, spanTags: 0, exposures: 0, customerHooks: 1 })
   })
 
   for (const [failure, errorCode] of Object.entries({
@@ -374,7 +374,7 @@ describe('evaluation telemetry opt-out', () => {
     fatal: 'PROVIDER_FATAL',
     'after-hook': 'GENERAL',
   })) {
-    it(`preserves defaults and errors without new telemetry on ${failure}`, async () => {
+    it(`preserves defaults and errors without new identifiable telemetry on ${failure}`, async () => {
       const { client, provider } = await register(true, false, 'telemetry-opt-out', failure !== 'not-ready')
       if (failure === 'no-config') provider.setConfiguration(undefined)
       if (failure === 'fatal') provider.events.emit(ProviderEvents.Error, { errorCode: 'PROVIDER_FATAL' })
@@ -388,7 +388,7 @@ describe('evaluation telemetry opt-out', () => {
       assert.strictEqual(result.errorCode, errorCode)
       if (failure === 'not-ready') provider.setConfiguration(configuration())
       assert.deepStrictEqual(signals(), {
-        evaluations: 0, metrics: 0, spanTags: 0, exposures: 0, customerHooks: 1,
+        evaluations: 0, metrics: 1, spanTags: 0, exposures: 0, customerHooks: 1,
       })
     })
   }
@@ -407,7 +407,7 @@ describe('evaluation telemetry opt-out', () => {
     assert.strictEqual(await client.getBooleanValue('flag', false, {
       targetingKey: 'outer', [parameter]: true,
     }), true)
-    assert.deepStrictEqual(signals(), { evaluations: 1, metrics: 1, spanTags: 2, exposures: 2, customerHooks: 2 })
+    assert.deepStrictEqual(signals(), { evaluations: 1, metrics: 2, spanTags: 2, exposures: 2, customerHooks: 2 })
   })
 
   it('isolates concurrent subjects while after hooks overlap', async () => {
@@ -420,7 +420,7 @@ describe('evaluation telemetry opt-out', () => {
       client.getBooleanValue('flag', false, { targetingKey: 'subject-' + i, [parameter]: optedOut })
     ))
     assert.deepStrictEqual(results, [true, true, true, true])
-    assert.deepStrictEqual(signals(), { evaluations: 2, metrics: 2, spanTags: 2, exposures: 4, customerHooks: 4 })
+    assert.deepStrictEqual(signals(), { evaluations: 2, metrics: 4, spanTags: 2, exposures: 4, customerHooks: 4 })
   })
 
   it('keeps independent activation settings inside a concurrent MultiProvider', async () => {
@@ -437,7 +437,7 @@ describe('evaluation telemetry opt-out', () => {
       client.getBooleanDetails('flag', false, { targetingKey, [parameter]: true })
     ))
     assert.ok(results.every(result => result.value === true), JSON.stringify(results))
-    assert.deepStrictEqual(signals(), { evaluations: 2, metrics: 2, spanTags: 2, exposures: 4, customerHooks: 2 })
+    assert.deepStrictEqual(signals(), { evaluations: 2, metrics: 4, spanTags: 2, exposures: 4, customerHooks: 2 })
   })
 
   it('keeps the outer decision when a nested evaluation decides differently', async () => {
@@ -461,7 +461,7 @@ describe('evaluation telemetry opt-out', () => {
       },
     })
     assert.strictEqual(await client.getBooleanValue('flag', false, { targetingKey: 'outer' }), true)
-    assert.deepStrictEqual(signals(), { evaluations: 1, metrics: 1, spanTags: 2, exposures: 2, customerHooks: 2 })
+    assert.deepStrictEqual(signals(), { evaluations: 1, metrics: 2, spanTags: 2, exposures: 2, customerHooks: 2 })
   })
 
   it('keeps debug logging for an opted-out subject', async () => {
@@ -509,7 +509,6 @@ describe('evaluation telemetry opt-out', () => {
 
   it('wraps only hooks that implement finally alone', () => {
     for (const Hook of [
-      require('../../src/openfeature/eval-metrics-hook'),
       require('../../src/openfeature/span-enrichment-hook'),
       require('../../src/openfeature/writers/flag-eval-evp-hook'),
     ]) {
