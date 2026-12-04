@@ -24,7 +24,6 @@ const { quantizePeerIpAddresses } = require('./quantize-peer-ip-addresses')
 const GRPC_STATUS_CODE_MAP = Object.fromEntries(GRPC_STATUS_NAMES.map((name, i) => [name, String(i)]))
 /** @type {string[]} */
 const NO_PEER_TAGS = []
-const BASE_SERVICE_PEER_TAG_KEYS = [BASE_SERVICE]
 // What the Agent's span concentrator collapses over-limit peer tags to on the tracer side.
 const BLOCKED_PEER_TAGS = ['tracer_blocked_value']
 const BLOCKED_PEER_TAGS_KEY = BLOCKED_PEER_TAGS.join('\0')
@@ -34,6 +33,16 @@ const PEER_TAGS_CARDINALITY_LIMIT = 512
 const QUANTIZED_PEER_TAG_VALUES_LIMIT = 1000
 /** @type {Map<string, string>} */
 const quantizedPeerTagValues = new Map()
+/** @type {Uint8Array | undefined} */
+let emptySketchProto
+const FROM_FIELDS = Symbol('fromFields')
+
+function getEmptySketchProto () {
+  if (emptySketchProto === undefined) {
+    emptySketchProto = new LogCollapsingLowestDenseDDSketch().toProto()
+  }
+  return emptySketchProto
+}
 /**
  * The `/info` reads get their own connection, so they never hold the one the trace and stats exporters share.
  * Created on the first read, so processes without stats computation allocate none.
@@ -101,27 +110,40 @@ class SpanAggStats {
     this.aggKey = aggKey
     this.hits = 0
     this.topLevelHits = 0
-    this.topLevelOkDistribution = new LogCollapsingLowestDenseDDSketch()
-    this.topLevelErrorDistribution = new LogCollapsingLowestDenseDDSketch()
-    this.nonTopLevelOkDistribution = new LogCollapsingLowestDenseDDSketch()
-    this.nonTopLevelErrorDistribution = new LogCollapsingLowestDenseDDSketch()
+    /** @type {LogCollapsingLowestDenseDDSketch | undefined} */
+    this.topLevelOkDistribution = undefined
+    /** @type {LogCollapsingLowestDenseDDSketch | undefined} */
+    this.topLevelErrorDistribution = undefined
+    /** @type {LogCollapsingLowestDenseDDSketch | undefined} */
+    this.nonTopLevelOkDistribution = undefined
+    /** @type {LogCollapsingLowestDenseDDSketch | undefined} */
+    this.nonTopLevelErrorDistribution = undefined
   }
 
   record (span) {
     const durationNs = span.duration
     this.hits++
-    const isTopLevel = Boolean(span.metrics[TOP_LEVEL_KEY])
-    if (isTopLevel) this.topLevelHits++
-    if (span.error) {
-      if (isTopLevel) this.topLevelErrorDistribution.accept(durationNs)
-      else this.nonTopLevelErrorDistribution.accept(durationNs)
+    if (span.metrics[TOP_LEVEL_KEY]) {
+      this.topLevelHits++
+      if (span.error) {
+        this.topLevelErrorDistribution ??= new LogCollapsingLowestDenseDDSketch()
+        this.topLevelErrorDistribution.accept(durationNs)
+      } else {
+        this.topLevelOkDistribution ??= new LogCollapsingLowestDenseDDSketch()
+        this.topLevelOkDistribution.accept(durationNs)
+      }
+    } else if (span.error) {
+      this.nonTopLevelErrorDistribution ??= new LogCollapsingLowestDenseDDSketch()
+      this.nonTopLevelErrorDistribution.accept(durationNs)
     } else {
-      if (isTopLevel) this.topLevelOkDistribution.accept(durationNs)
-      else this.nonTopLevelOkDistribution.accept(durationNs)
+      this.nonTopLevelOkDistribution ??= new LogCollapsingLowestDenseDDSketch()
+      this.nonTopLevelOkDistribution.accept(durationNs)
     }
   }
 
   toJSON () {
+    if (this.hits === 0) return []
+
     const {
       name, service, resource, type, statusCode, synthetics, method, endpoint, srvSrc,
       spanKind, rpcStatusCode, peerTags,
@@ -142,26 +164,30 @@ class SpanAggStats {
     }
     const rows = []
     if (this.topLevelHits > 0) {
+      const ok = this.topLevelOkDistribution
+      const err = this.topLevelErrorDistribution
       rows.push({
         ...base,
         Hits: this.topLevelHits,
         TopLevelHits: this.topLevelHits,
-        Errors: this.topLevelErrorDistribution.count,
-        Duration: this.topLevelOkDistribution.sum + this.topLevelErrorDistribution.sum,
-        OkSummary: this.topLevelOkDistribution.toProto(),
-        ErrorSummary: this.topLevelErrorDistribution.toProto(),
+        Errors: err ? err.count : 0,
+        Duration: (ok ? ok.sum : 0) + (err ? err.sum : 0),
+        OkSummary: ok ? ok.toProto() : getEmptySketchProto(),
+        ErrorSummary: err ? err.toProto() : getEmptySketchProto(),
       })
     }
     const nonTopLevelHits = this.hits - this.topLevelHits
     if (nonTopLevelHits > 0) {
+      const ok = this.nonTopLevelOkDistribution
+      const err = this.nonTopLevelErrorDistribution
       rows.push({
         ...base,
         Hits: nonTopLevelHits,
         TopLevelHits: 0,
-        Errors: this.nonTopLevelErrorDistribution.count,
-        Duration: this.nonTopLevelOkDistribution.sum + this.nonTopLevelErrorDistribution.sum,
-        OkSummary: this.nonTopLevelOkDistribution.toProto(), // TODO: custom proto encoding
-        ErrorSummary: this.nonTopLevelErrorDistribution.toProto(), // TODO: custom proto encoding
+        Errors: err ? err.count : 0,
+        Duration: (ok ? ok.sum : 0) + (err ? err.sum : 0),
+        OkSummary: ok ? ok.toProto() : getEmptySketchProto(),
+        ErrorSummary: err ? err.toProto() : getEmptySketchProto(),
       })
     }
     return rows
@@ -182,95 +208,168 @@ function toStatusCode (value) {
 }
 
 /**
- * @param {import('./span_format').FormattedSpan} span
+ * @param {Record<string, unknown>} meta
+ * @param {Record<string, unknown> | undefined} metrics
  */
-function httpStatusCode (span) {
-  const datadogStatus = span.meta[HTTP_STATUS_CODE]
+function httpStatusCode (meta, metrics) {
+  const datadogStatus = meta[HTTP_STATUS_CODE]
   if (datadogStatus) return datadogStatus
 
-  const otelMetaStatus = toStatusCode(span.meta['http.response.status_code'])
+  const otelMetaStatus = toStatusCode(meta['http.response.status_code'])
   if (otelMetaStatus !== undefined) return otelMetaStatus
 
-  return toStatusCode(span.metrics?.['http.response.status_code']) ?? 0
+  return toStatusCode(metrics?.['http.response.status_code']) ?? 0
 }
 
 /**
- * The `key:value` peer tags a span is aggregated on, sorted, mirroring the Agent's own stats computation: the
- * configured keys for client, producer and consumer spans, and only the base service for internal spans of a
+ * Normalize gRPC status code to a numeric string to match the Agent's parseGRPCStatusString convention.
+ * Also checks OTel semantic aliases (rpc.grpc.status_code, rpc.response.status_code) as the OTel bridge
+ * stores attributes under their original key without remapping.
+ *
+ * @param {Record<string, unknown>} meta
+ * @param {Record<string, unknown> | undefined} metrics
+ */
+function grpcStatusCode (meta, metrics) {
+  const grpcCode = meta[GRPC_STATUS_CODE] ?? metrics?.[GRPC_STATUS_CODE] ??
+    meta['rpc.grpc.status_code'] ?? metrics?.['rpc.grpc.status_code'] ??
+    meta['rpc.response.status_code'] ?? metrics?.['rpc.response.status_code']
+  if (grpcCode === undefined) return ''
+  if (typeof grpcCode === 'number') return String(grpcCode)
+  if (!grpcCode) return ''
+
+  const upper = String(grpcCode).toUpperCase()
+  const numeric = GRPC_STATUS_CODE_MAP[upper]
+  if (numeric !== undefined) return numeric
+
+  const n = Number(grpcCode)
+  return Number.isInteger(n) && n >= 0 ? String(n) : ''
+}
+
+/**
+ * Collect the sorted `key:value` peer tags a span is aggregated on, mirroring the Agent's own stats computation:
+ * the configured keys for client, producer and consumer spans, and only the base service for internal spans of a
  * service override.
  *
- * @param {import('./span_format').FormattedSpan} span
+ * Returns `''` when no peer tags apply, a single `'key:value'` string when one applies, or a sorted `string[]`
+ * when two or more apply, avoiding array allocations on the common 0- and 1-tag paths.
+ *
+ * @param {Record<string, unknown>} meta
+ * @param {string} rawSpanKind
  * @param {string[]} peerTagKeys Keys the Agent advertises in `peer_tags`.
- * @returns {string[]}
+ * @returns {string | string[]}
  */
-function getPeerTags (span, peerTagKeys) {
-  if (peerTagKeys.length === 0) return NO_PEER_TAGS
+function collectPeerTags (meta, rawSpanKind, peerTagKeys) {
+  if (peerTagKeys.length === 0) return ''
 
-  const { meta } = span
-  const spanKind = meta[SPAN_KIND]?.toLowerCase() ?? ''
-  let keys
-  if ((spanKind === '' || spanKind === 'internal') && meta[BASE_SERVICE]) {
-    keys = BASE_SERVICE_PEER_TAG_KEYS
-  } else if (spanKind === 'client' || spanKind === 'producer' || spanKind === 'consumer') {
-    keys = peerTagKeys
-  } else {
-    return NO_PEER_TAGS
+  let spanKind = rawSpanKind
+  if (
+    spanKind !== '' &&
+    spanKind !== 'server' &&
+    spanKind !== 'client' &&
+    spanKind !== 'internal' &&
+    spanKind !== 'producer' &&
+    spanKind !== 'consumer'
+  ) {
+    spanKind = spanKind.toLowerCase()
   }
 
+  if (spanKind === '' || spanKind === 'internal') {
+    const baseService = meta[BASE_SERVICE]
+    if (typeof baseService === 'string' && baseService !== '') {
+      return `${BASE_SERVICE}:${quantizePeerTagValue(baseService)}`
+    }
+    return ''
+  }
+
+  if (spanKind !== 'client' && spanKind !== 'producer' && spanKind !== 'consumer') {
+    return ''
+  }
+
+  let firstTag = ''
+  /** @type {string[] | undefined} */
   let peerTags
-  for (const key of keys) {
+  for (let i = 0; i < peerTagKeys.length; i++) {
+    const key = peerTagKeys[i]
     const value = meta[key]
     // A key such as `constructor` resolves to an inherited property of `meta`, not to a tag.
     if (typeof value === 'string' && value !== '') {
-      peerTags ??= []
-      peerTags.push(`${key}:${quantizePeerTagValue(value)}`)
+      const tag = `${key}:${quantizePeerTagValue(value)}`
+      if (firstTag === '') {
+        firstTag = tag
+      } else if (peerTags === undefined) {
+        peerTags = firstTag > tag ? [tag, firstTag] : [firstTag, tag]
+      } else {
+        peerTags.push(tag)
+      }
     }
   }
-  return peerTags?.sort() ?? NO_PEER_TAGS
+
+  if (peerTags === undefined) return firstTag
+  if (peerTags.length > 2) peerTags.sort()
+  return peerTags
 }
+
+let createSpanAggKey
 
 class SpanAggKey {
   /** The peer tags joined on a character tags cannot contain, as they may hold comma-separated host lists. */
   #peerTagsKey
+
+  static {
+    createSpanAggKey = (
+      name, service, resource, type, statusCode, synthetics,
+      endpoint, method, srvSrc, spanKind, rpcStatusCode,
+      peerTags, peerTagsKey, isTraceRoot
+    ) => {
+      const aggKey = new SpanAggKey(FROM_FIELDS)
+      aggKey.name = name
+      aggKey.service = service
+      aggKey.resource = resource
+      aggKey.type = type
+      aggKey.statusCode = statusCode
+      aggKey.synthetics = synthetics
+      aggKey.endpoint = endpoint
+      aggKey.method = method
+      aggKey.srvSrc = srvSrc
+      aggKey.spanKind = spanKind
+      aggKey.rpcStatusCode = rpcStatusCode
+      aggKey.peerTags = peerTags
+      aggKey.#peerTagsKey = peerTagsKey
+      if (isTraceRoot !== undefined) aggKey.isTraceRoot = isTraceRoot
+      return aggKey
+    }
+  }
 
   /**
    * @param {import('./span_format').FormattedSpan} span
    * @param {string[]} [peerTagKeys]
    */
   constructor (span, peerTagKeys = NO_PEER_TAGS) {
+    if (span === FROM_FIELDS) return
+
+    const { meta, metrics } = span
     this.name = span.name || DEFAULT_SPAN_NAME
     this.service = span.service || DEFAULT_SERVICE_NAME
     this.resource = span.resource || ''
     this.type = span.type || ''
-    this.statusCode = httpStatusCode(span)
-    this.synthetics = span.meta[ORIGIN_KEY] === 'synthetics'
-    this.endpoint = span.meta[HTTP_ROUTE] || span.meta[HTTP_ENDPOINT] || ''
-    this.method = span.meta[HTTP_METHOD] || span.meta['http.request.method'] || ''
-    this.srvSrc = span.meta[SVC_SRC_KEY] || ''
-    this.spanKind = span.meta[SPAN_KIND] || ''
-    // dd gRPC plugin sets a numeric code via setTag; OTel/manual sets a string name via meta.
-    // Normalize to numeric string to match the Agent's parseGRPCStatusString convention.
-    // Also check OTel semantic aliases (rpc.grpc.status_code, rpc.response.status_code) as
-    // the OTel bridge stores attributes under their original key without remapping.
-    const grpcCode = span.meta[GRPC_STATUS_CODE] ?? span.metrics?.[GRPC_STATUS_CODE] ??
-      span.meta['rpc.grpc.status_code'] ?? span.metrics?.['rpc.grpc.status_code'] ??
-      span.meta['rpc.response.status_code'] ?? span.metrics?.['rpc.response.status_code']
-    if (typeof grpcCode === 'number') {
-      this.rpcStatusCode = String(grpcCode)
-    } else if (grpcCode) {
-      const upper = String(grpcCode).toUpperCase()
-      const numeric = GRPC_STATUS_CODE_MAP[upper]
-      if (numeric === undefined) {
-        const n = Number(grpcCode)
-        this.rpcStatusCode = Number.isInteger(n) && n >= 0 ? String(n) : ''
-      } else {
-        this.rpcStatusCode = numeric
-      }
+    this.statusCode = httpStatusCode(meta, metrics)
+    this.synthetics = meta[ORIGIN_KEY] === 'synthetics'
+    this.endpoint = meta[HTTP_ROUTE] || meta[HTTP_ENDPOINT] || ''
+    this.method = meta[HTTP_METHOD] || meta['http.request.method'] || ''
+    this.srvSrc = meta[SVC_SRC_KEY] || ''
+    this.spanKind = meta[SPAN_KIND] || ''
+    this.rpcStatusCode = grpcStatusCode(meta, metrics)
+    const rawPeerTags = collectPeerTags(meta, this.spanKind, peerTagKeys)
+    if (rawPeerTags === '') {
+      this.peerTags = NO_PEER_TAGS
+      this.#peerTagsKey = ''
+    } else if (typeof rawPeerTags === 'string') {
+      this.peerTags = [rawPeerTags]
+      this.#peerTagsKey = rawPeerTags
     } else {
-      this.rpcStatusCode = ''
+      this.peerTags = rawPeerTags
+      this.#peerTagsKey = rawPeerTags.length === 2 ? `${rawPeerTags[0]}\0${rawPeerTags[1]}` : rawPeerTags.join('\0')
     }
-    this.peerTags = getPeerTags(span, peerTagKeys)
-    this.#peerTagsKey = this.peerTags.join('\0')
   }
 
   get peerTagsKey () {
@@ -310,49 +409,95 @@ class SpanBuckets extends Map {
    * @param {import('./span_format').FormattedSpan} span
    * @param {string[]} [peerTagKeys]
    */
-  forSpan (span, peerTagKeys) {
-    const aggKey = new SpanAggKey(span, peerTagKeys)
-    this.#limitPeerTagsCardinality(aggKey)
-    const baseKey = aggKey.toString()
-    const parentId = span.parent_id
-    if (this.#includeTraceRoot && parentId !== undefined && parentId !== null) {
-      aggKey.isTraceRoot = parentId.equals(ZERO_ID)
-    }
-    const key = this.#includeTraceRoot ? `${baseKey},${aggKey.isTraceRoot}` : baseKey
+  forSpan (span, peerTagKeys = NO_PEER_TAGS) {
+    const { meta, metrics } = span
+    const name = span.name || DEFAULT_SPAN_NAME
+    const service = span.service || DEFAULT_SERVICE_NAME
+    const resource = span.resource || ''
+    const type = span.type || ''
+    const statusCode = httpStatusCode(meta, metrics)
+    const synthetics = meta[ORIGIN_KEY] === 'synthetics'
+    const endpoint = meta[HTTP_ROUTE] || meta[HTTP_ENDPOINT] || ''
+    const method = meta[HTTP_METHOD] || meta['http.request.method'] || ''
+    const srvSrc = meta[SVC_SRC_KEY] || ''
+    const spanKind = meta[SPAN_KIND] || ''
+    const rpcStatusCode = grpcStatusCode(meta, metrics)
 
-    if (!this.has(key)) {
-      this.set(key, new SpanAggStats(aggKey))
+    const rawPeerTags = collectPeerTags(meta, spanKind, peerTagKeys)
+    const peerTagsKey = typeof rawPeerTags === 'string'
+      ? rawPeerTags
+      : (rawPeerTags.length === 2 ? `${rawPeerTags[0]}\0${rawPeerTags[1]}` : rawPeerTags.join('\0'))
+
+    let isTraceRoot
+    if (this.#includeTraceRoot) {
+      const parentId = span.parent_id
+      if (parentId !== undefined && parentId !== null) {
+        isTraceRoot = parentId.equals(ZERO_ID)
+      }
     }
 
-    return this.get(key)
+    const baseKey = `${name},${service},${resource},${type},${statusCode},${synthetics},` +
+      `${method},${endpoint},${srvSrc},${spanKind},${rpcStatusCode}`
+    let key = baseKey
+    if (peerTagsKey !== '') {
+      key += `,${peerTagsKey}`
+    }
+    if (this.#includeTraceRoot) {
+      key += `,${isTraceRoot}`
+    }
+
+    let stats = this.get(key)
+    if (stats === undefined) {
+      let resolvedPeerTagsKey = peerTagsKey
+      let peerTags
+      if (peerTagsKey !== '' && this.#isPeerTagsBlocked(peerTagsKey)) {
+        resolvedPeerTagsKey = BLOCKED_PEER_TAGS_KEY
+        key = this.#includeTraceRoot
+          ? `${baseKey},${BLOCKED_PEER_TAGS_KEY},${isTraceRoot}`
+          : `${baseKey},${BLOCKED_PEER_TAGS_KEY}`
+        stats = this.get(key)
+        if (stats !== undefined) return stats
+        peerTags = BLOCKED_PEER_TAGS
+      } else if (rawPeerTags === '') {
+        peerTags = NO_PEER_TAGS
+      } else if (typeof rawPeerTags === 'string') {
+        peerTags = [rawPeerTags]
+      } else {
+        peerTags = rawPeerTags
+      }
+      const aggKey = createSpanAggKey(
+        name, service, resource, type, statusCode, synthetics,
+        endpoint, method, srvSrc, spanKind, rpcStatusCode,
+        peerTags, resolvedPeerTagsKey, isTraceRoot
+      )
+      stats = new SpanAggStats(aggKey)
+      this.set(key, stats)
+    }
+
+    return stats
   }
 
   /**
    * Collapse the peer tags of a span onto `tracer_blocked_value` once the bucket holds the maximum number of distinct
    * combinations, like the Agent's span concentrator that dd-trace-go uses. The collapsed entry takes no slot.
    *
-   * @param {SpanAggKey} aggKey
+   * @param {string} combination
    */
-  #limitPeerTagsCardinality (aggKey) {
-    const combination = aggKey.peerTagsKey
-    if (
-      this.#peerTagsCardinalityLimit <= 0 ||
-      combination === '' ||
-      this.#peerTagCombinations.has(combination)
-    ) {
-      return
+  #isPeerTagsBlocked (combination) {
+    if (this.#peerTagsCardinalityLimit <= 0 || this.#peerTagCombinations.has(combination)) {
+      return false
     }
 
     if (this.#peerTagCombinations.size < this.#peerTagsCardinalityLimit) {
       this.#peerTagCombinations.add(combination)
-      return
+      return false
     }
 
     if (!this.#peerTagsLimitReached) {
       this.#peerTagsLimitReached = true
       log.debug('Stats peer tags cardinality limit (%d) reached for this bucket', this.#peerTagsCardinalityLimit)
     }
-    aggKey.blockPeerTags()
+    return true
   }
 }
 
@@ -370,11 +515,13 @@ class TimeBuckets extends Map {
   }
 
   forTime (time) {
-    if (!this.has(time)) {
-      this.set(time, this.#createSpanBuckets())
+    let bucket = this.get(time)
+    if (bucket === undefined) {
+      bucket = this.#createSpanBuckets()
+      this.set(time, bucket)
     }
 
-    return this.get(time)
+    return bucket
   }
 }
 
