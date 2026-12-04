@@ -60,7 +60,7 @@ const {
   getTestSessionName,
   getCodeOwnersFileEntries,
   getTestParentSpan,
-  getTestCommonTags,
+  assignTestCommonTags,
   getCodeOwnersForFilename,
   TEST_CODE_OWNERS,
   CI_APP_ORIGIN,
@@ -994,7 +994,7 @@ module.exports = class CiPlugin extends Plugin {
     testName,
     testSuite,
     testSuiteSpan,
-    extraTags = {},
+    extraTags,
     testExecutionId,
     startTime,
     { skipCreatedTelemetry = false } = {}
@@ -1004,18 +1004,19 @@ module.exports = class CiPlugin extends Plugin {
     const pluginId = this.constructor.id
     const testFramework = this.testFramework || pluginId
 
-    const testTags = {
-      ...getTestCommonTags(testName, testSuite, this.frameworkVersion, testFramework),
-      [COMPONENT]: pluginId,
-      ...extraTags,
+    const tags = { ...this.testEnvironmentMetadata }
+    assignTestCommonTags(tags, testName, testSuite, this.frameworkVersion, testFramework)
+    tags[COMPONENT] = pluginId
+    if (extraTags) {
+      Object.assign(tags, extraTags)
     }
     if (this.testFrameworkAdapter) {
-      testTags[TEST_FRAMEWORK_ADAPTER] = this.testFrameworkAdapter
+      tags[TEST_FRAMEWORK_ADAPTER] = this.testFrameworkAdapter
     }
 
-    const codeOwners = this.getCodeOwners(testTags)
+    const codeOwners = this.getCodeOwners(tags)
     if (codeOwners) {
-      testTags[TEST_CODE_OWNERS] = codeOwners
+      tags[TEST_CODE_OWNERS] = codeOwners
     }
 
     const sessionTags = this.testSessionSpan?.context()?.getTags?.()
@@ -1026,18 +1027,18 @@ module.exports = class CiPlugin extends Plugin {
       childOf._trace.startTime = suiteContext._trace.startTime
       childOf._trace.ticks = suiteContext._trace.ticks
 
-      testTags[TEST_SUITE_ID] = suiteContext.toSpanId()
-      testTags[TEST_SESSION_ID] = suiteContext.toTraceId()
-      testTags[TEST_COMMAND] = suiteContext.getTag(TEST_COMMAND)
-      testTags[TEST_MODULE] = testFramework
-      assignSessionRequestErrorTags(testTags, sessionTags)
+      tags[TEST_SUITE_ID] = suiteContext.toSpanId()
+      tags[TEST_SESSION_ID] = suiteContext.toTraceId()
+      tags[TEST_COMMAND] = suiteContext.getTag(TEST_COMMAND)
+      tags[TEST_MODULE] = testFramework
+      assignSessionRequestErrorTags(tags, sessionTags)
       if (suiteContext._parentId) {
-        testTags[TEST_MODULE_ID] = suiteContext._parentId.toString(10)
+        tags[TEST_MODULE_ID] = suiteContext._parentId.toString(10)
       }
     }
 
     if (sessionTags && typeof sessionTags === 'object' && sessionTags[TEST_ITR_SKIPPING_ENABLED] !== undefined) {
-      testTags[TEST_ITR_SKIPPING_ENABLED] = sessionTags[TEST_ITR_SKIPPING_ENABLED]
+      tags[TEST_ITR_SKIPPING_ENABLED] = sessionTags[TEST_ITR_SKIPPING_ENABLED]
     }
 
     if (!skipCreatedTelemetry) {
@@ -1048,10 +1049,7 @@ module.exports = class CiPlugin extends Plugin {
       .startSpan(this.#testSpanName, {
         childOf,
         startTime,
-        tags: {
-          ...this.testEnvironmentMetadata,
-          ...testTags,
-        },
+        tags,
         integrationName: pluginId,
       })
 
