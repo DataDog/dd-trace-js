@@ -199,12 +199,12 @@ describe('AIGuard MCP client tool calls', () => {
         return get(`/mcp/value?sdk=${sdk}&transport=${transport}&value=${value}${query}`)
       }
 
-      it(`gives an in-process server the Date of the application (${sdk})`, async () => {
+      it(`gives an in-process server the JSON form of a Date, as AI Guard evaluated it (${sdk})`, async () => {
         const response = await callValue('in_memory', 'date')
 
         assert.strictEqual(response.status, 200)
-        assert.strictEqual(response.body.result, 'Date')
-        assert.deepStrictEqual((await state()).inProcess, ['in_memory:record:Date'])
+        assert.strictEqual(response.body.result, '"1970-01-01T00:00:00.000Z"')
+        assert.deepStrictEqual((await state()).inProcess, ['in_memory:record:"1970-01-01T00:00:00.000Z"'])
         assert.deepStrictEqual(attributes().map(toolArguments), ['{"value":"1970-01-01T00:00:00.000Z"}'])
       })
 
@@ -230,24 +230,25 @@ describe('AIGuard MCP client tool calls', () => {
       })
 
       it(`sends the checked snapshot when the application changes a value in the check (${sdk})`, async () => {
-        for (const [kind, checked, evaluated] of [
-          ['date', inspect(new Date(0)), '{"value":"1970-01-01T00:00:00.000Z"}'],
-          // A clone of a Buffer is a Uint8Array with another JSON form, so the server gets the evaluated JSON form.
-          ['buffer', inspect({ type: 'Buffer', data: [97, 98, 99] }), '{"value":{"type":"Buffer","data":[97,98,99]}}'],
-          ['uint8array', inspect(new Uint8Array([1, 2, 3])), '{"value":{"0":1,"1":2,"2":3}}'],
-          ['arraybuffer', inspect(new Uint8Array([4, 5]).buffer), '{"value":{}}'],
-          ['map', inspect(new Map([['a', 1], ['b', 2]])), '{"value":{}}'],
-          ['set', inspect(new Set([1])), '{"value":{}}'],
-          ['nested', inspect({ inner: { list: [1] } }), '{"value":{"inner":{"list":[1]}}}'],
-          ['regexp', inspect(/a+/g), '{"value":{}}'],
-          ['error', 'TypeError: boom', '{"value":{}}'],
-          ['bigint', inspect({ count: 7n }), ''],
-          // A class instance is a plain object, and a subclass is its built-in object.
-          ['instance', inspect({ x: 1 }), '{"value":{"x":1}}'],
-          ['datesub', inspect(new Date(0)), '{"value":"1970-01-01T00:00:00.000Z"}'],
-          ['mapsub', inspect(new Map([['a', 1]])), '{"value":{}}'],
+        // The server gets the JSON form that AI Guard evaluated. JSON cannot write a BigInt, so the arguments go
+        // unchanged, and the change reaches an in-process server. A JSON transport fails the call.
+        for (const [kind, evaluated] of [
+          ['date', '{"value":"1970-01-01T00:00:00.000Z"}'],
+          ['buffer', '{"value":{"type":"Buffer","data":[97,98,99]}}'],
+          ['uint8array', '{"value":{"0":1,"1":2,"2":3}}'],
+          ['arraybuffer', '{"value":{}}'],
+          ['map', '{"value":{}}'],
+          ['set', '{"value":{}}'],
+          ['nested', '{"value":{"inner":{"list":[1]}}}'],
+          ['regexp', '{"value":{}}'],
+          ['error', '{"value":{}}'],
+          ['bigint', ''],
+          ['instance', '{"value":{"x":1}}'],
+          ['datesub', '{"value":"1970-01-01T00:00:00.000Z"}'],
+          ['mapsub', '{"value":{}}'],
         ]) {
           const response = await get(`/mcp/change?sdk=${sdk}&kind=${kind}`)
+          const checked = evaluated ? inspect(JSON.parse(evaluated).value) : inspect({ count: 8n })
 
           assert.strictEqual(response.status, 200, kind)
           // The server shows the type and the content that it got.
