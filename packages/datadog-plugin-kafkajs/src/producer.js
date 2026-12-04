@@ -84,7 +84,7 @@ class KafkajsProducerPlugin extends ProducerPlugin {
           edgeTags.push(`kafka_cluster_id:${clusterId}`)
         }
 
-        const dataStreamsContext = this.tracer.setCheckpoint(edgeTags, span, payloadSize)
+        const dataStreamsContext = this.tracer.setCheckpoint(edgeTags, span, payloadSize, undefined, message)
         if (!disableHeaderInjection) {
           DsmPathwayCodec.encode(dataStreamsContext, message.headers)
         }

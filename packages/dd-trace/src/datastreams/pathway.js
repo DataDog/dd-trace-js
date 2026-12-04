@@ -15,6 +15,7 @@ const {
 const log = require('../log')
 const { encodeVarintInto, decodeVarint } = require('./encoding')
 const { writeFnv64LE } = require('./fnv')
+const { decodeExtension, encodeExtension } = require('./txn')
 
 const cache = new LRUCache({ max: 500 })
 const seeds = new LRUCache({ max: 100 })
@@ -244,6 +245,7 @@ function statsPointKey (hash, edgeTags) {
  * @param {Buffer} dataStreamsContext.hash
  * @param {number} dataStreamsContext.pathwayStartNs
  * @param {number} dataStreamsContext.edgeStartNs
+ * @param {import('./txn').TxnState} [dataStreamsContext.txn]
  */
 function encodePathwayContextBase64 (dataStreamsContext) {
   let offset = dataStreamsContext.hash.copy(pathwayScratch, 0)
@@ -251,7 +253,10 @@ function encodePathwayContextBase64 (dataStreamsContext) {
   offset = encodeVarintInto(pathwayScratch, offset, Math.round(dataStreamsContext.edgeStartNs / 1e6))
   // No-op when offset >= PATHWAY_CONTEXT_BYTES; otherwise pads stale bytes from a previous call.
   pathwayScratch.fill(0, offset, PATHWAY_CONTEXT_BYTES)
-  return pathwayScratch.toString('base64')
+  // Transaction state goes after the fixed bytes; decoders that predate it read the hash and two varints only.
+  const extension = encodeExtension(dataStreamsContext.txn)
+  if (extension === undefined) return pathwayScratch.toString('base64')
+  return Buffer.concat([pathwayScratch, extension]).toString('base64')
 }
 
 /**
@@ -270,7 +275,16 @@ function decodePathwayContext (pathwayContext) {
   if (edgeStartMs === undefined) {
     return null
   }
-  return { hash: pathwayContext.subarray(0, 8), pathwayStartNs: pathwayStartMs * 1e6, edgeStartNs: edgeStartMs * 1e6 }
+  const context = {
+    hash: pathwayContext.subarray(0, 8),
+    pathwayStartNs: pathwayStartMs * 1e6,
+    edgeStartNs: edgeStartMs * 1e6,
+  }
+  if (pathwayContext.length > PATHWAY_CONTEXT_BYTES) {
+    const txn = decodeExtension(pathwayContext, PATHWAY_CONTEXT_BYTES)
+    if (txn !== undefined) context.txn = txn
+  }
+  return context
 }
 
 /**
@@ -296,6 +310,7 @@ const DsmPathwayCodec = {
    * @param {Buffer} dataStreamsContext.hash
    * @param {number} dataStreamsContext.pathwayStartNs
    * @param {number} dataStreamsContext.edgeStartNs
+   * @param {import('./txn').TxnState} [dataStreamsContext.txn]
    * @param {object} [carrier]
    * @returns {object | undefined}
    */

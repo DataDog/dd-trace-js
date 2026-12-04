@@ -386,6 +386,87 @@ describe('DataStreamsProcessor', () => {
     assert.strictEqual(payload.ProcessTags, undefined, 'ProcessTags should not be present')
   })
 
+  describe('transaction discovery', () => {
+    const txnConfig = {
+      ...config,
+      DD_DATA_STREAMS_TXN_ENABLED: true,
+      DD_DATA_STREAMS_TXN_SAMPLE_RATE: 0,
+      DD_DATA_STREAMS_TXN_ROTATE_SECONDS: 5,
+      DD_DATA_STREAMS_TXN_MAX_PER_SECOND: 50,
+      DD_DATA_STREAMS_TXN_ATTRIBUTES: ['http.header.x-merchant-id'],
+    }
+
+    beforeEach(() => {
+      processor = new DataStreamsProcessor(txnConfig)
+      clearTimeout(processor.timer)
+      writer.flush.resetHistory()
+    })
+
+    it('carries the sampled state through the propagated context and flushes the records', () => {
+      const headers = { 'x-merchant-id': 'acme' }
+      const origin = processor.setCheckpoint(['direction:in', 'type:http'], null, null, 0, 0, headers)
+      const carrier = DsmPathwayCodec.encode(processor.setCheckpoint(
+        ['direction:out', 'topic:orders', 'type:kafka'], null, origin, 10, undefined, { key: 'ord-1' }
+      ))
+      const consumed = processor.setCheckpoint(
+        ['direction:in', 'group:payments', 'topic:orders', 'type:kafka'], null, DsmPathwayCodec.decode(carrier)
+      )
+
+      assert.deepStrictEqual(consumed.txn.trailId, origin.txn.trailId)
+      assert.strictEqual(consumed.txn.hops.length, 3)
+
+      processor.onInterval()
+      const payload = writer.flush.lastCall.args[0]
+      assert.strictEqual(payload.Stats.length, 1)
+      assert.deepStrictEqual(payload.TxnRecords.map(record => record.HopsMs.length), [1, 2, 3])
+      assert.deepStrictEqual(payload.TxnRecords[0].Attributes, { 'http.header.x-merchant-id': 'acme' })
+      assert.strictEqual(payload.TxnRecords[2].ParentHash, payload.TxnRecords[1].Hash)
+      assert.strictEqual(payload.TxnDropped, 0)
+      assert.strictEqual(payload.TxnStats.sampled, 1)
+    })
+
+    it('gives sibling produces the consumed state rather than each other\'s', () => {
+      const consumed = processor.setCheckpoint(
+        ['direction:in', 'group:g', 'topic:a', 'type:kafka'], null, null, 0, 0, {}
+      )
+      const first = processor.setCheckpoint(['direction:out', 'topic:b', 'type:kafka'], null, consumed)
+      const second = processor.setCheckpoint(['direction:out', 'topic:c', 'type:kafka'], null, first)
+
+      assert.deepStrictEqual(second.txn.trailId, consumed.txn.trailId)
+      assert.strictEqual(first.txn.hops.length, 2)
+      assert.strictEqual(second.txn.hops.length, 2)
+    })
+
+    it('starts a new trail when a produce loop restarts the pathway', () => {
+      const first = processor.setCheckpoint(['direction:out', 'topic:b', 'type:kafka'], null, null)
+      const second = processor.setCheckpoint(['direction:out', 'topic:b', 'type:kafka'], null, first)
+
+      assert.notDeepStrictEqual(second.txn?.trailId, first.txn.trailId)
+    })
+
+    it('flushes transaction records even when no stats bucket is ready', () => {
+      processor.setCheckpoint(['direction:in', 'type:http'], null, null, 0, 0, {})
+      processor.buckets.clear()
+
+      processor.onInterval()
+
+      const payload = writer.flush.lastCall.args[0]
+      assert.deepStrictEqual(payload.Stats, [])
+      assert.strictEqual(payload.TxnRecords.length, 1)
+    })
+
+    it('leaves the payload and context unchanged when disabled', () => {
+      processor = new DataStreamsProcessor(config)
+      clearTimeout(processor.timer)
+
+      const ctx = processor.setCheckpoint(['direction:in', 'type:http'], null, null, 0, 0, {})
+      processor.onInterval()
+
+      assert.strictEqual(ctx.txn, undefined)
+      assert.strictEqual('TxnRecords' in writer.flush.lastCall.args[0], false)
+    })
+  })
+
   // A small fake epoch keeps Date.now() * 1e6 within safe-integer range so the
   // nanosecond deltas are exact.
   const MS = 1e6
