@@ -265,9 +265,8 @@ describe('Plugin', () => {
 
             req.on('close', () => {
               // Node.js 26.9.0 and later keep the request's context for 'close'; older versions run it without one.
-              // Compare with `ok` so a mismatch fails fast instead of diffing whole span objects.
               const expected = semver.gte(process.versions.node, '26.9.0') ? span : null
-              assert.ok(tracer.scope().active() === expected, 'close event ran in an unexpected scope')
+              assert.strictEqual(tracer.scope().active(), expected)
               done()
             })
           }
