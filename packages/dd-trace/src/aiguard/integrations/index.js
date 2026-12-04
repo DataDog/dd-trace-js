@@ -13,12 +13,13 @@ let isEnabled = false
  * @param {boolean} block
  * @param {boolean} analyzeStreamResponses
  * @param {string[]} [disabledIntegrations]
+ * @param {boolean} [mcpEnabled] Whether to identify the MCP servers of MCP tool calls.
  */
-function enable (aiguard, block, analyzeStreamResponses, disabledIntegrations = []) {
+function enable (aiguard, block, analyzeStreamResponses, disabledIntegrations = [], mcpEnabled) {
   if (isEnabled) return
 
   if (!disabledIntegrations.includes('anthropic')) anthropic.enable(aiguard, block, analyzeStreamResponses)
-  if (!disabledIntegrations.includes('openai')) openai.enable(aiguard, block, analyzeStreamResponses)
+  if (!disabledIntegrations.includes('openai')) openai.enable(aiguard, block, analyzeStreamResponses, mcpEnabled)
   if (!disabledIntegrations.includes('ai')) vercelAi.enable(aiguard, block, analyzeStreamResponses)
 
   isEnabled = true
