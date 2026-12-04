@@ -464,15 +464,15 @@ for (const suite of SUITES) {
         })
       })
 
-      it('sends the in-process server the arguments that it evaluated', async () => {
+      it('sends the in-process server the JSON form that it evaluated', async () => {
         /** @type {(value: unknown) => void} */
         let complete = () => {}
         evaluate.returns(new Promise(resolve => { complete = resolve }))
         const received = []
         const server = new sdk.McpServer({ name: 'test-server', version: '1.0.0' })
         servers.push(server)
-        server.registerTool('schedule', { inputSchema: { when: sdk.z.date() } }, ({ when }) => {
-          received.push(when.toISOString())
+        server.registerTool('schedule', { inputSchema: { when: sdk.z.string() } }, ({ when }) => {
+          received.push(when)
           return { content: [{ type: 'text', text: 'scheduled' }] }
         })
         const [clientTransport, serverTransport] = sdk.InMemoryTransport.createLinkedPair()
