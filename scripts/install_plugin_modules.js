@@ -191,9 +191,16 @@ function collectPackages (moduleNames) {
 
     const { globSync } = require('glob')
     const spec = process.env.SPEC || '*'
-    const pattern = `packages/datadog-plugin-${name}/test/integration-test/**/${spec}*.spec.js`
-    const specs = globSync(pattern, { cwd: join(__dirname, '..'), nodir: true, windowsPathsNoEscape: true })
-    if (specs.length > 0) {
+    const testDirectory = `packages/datadog-plugin-${name}/test`
+    const integrationTestDirectory = `${testDirectory}/integration-test/`
+    const pattern = `${testDirectory}/**/${spec}*.spec.js`
+    const specs = globSync(pattern, {
+      cwd: join(__dirname, '..'),
+      nodir: true,
+      posix: true,
+      windowsPathsNoEscape: true,
+    })
+    if (specs.some(file => file.startsWith(integrationTestDirectory))) {
       // These dependencies are shared by the selected SDK versions.
       for (const { name, version } of integrationDependencies) {
         addFolder(name, null, version)

@@ -190,10 +190,12 @@ describe('plugin fixture discovery', () => {
 
   for (const [plugin, spec, range] of [
     ['azure-functions', 'eventhubs', '4'],
+    ['azure-functions', 'integration-test/http-test/client', '4'],
     ['azure-durable-functions', '', '3'],
+    ['azure-durable-functions', 'integration-test/client', '3'],
     ['azure-functions|azure-durable-functions', 'client', ''],
   ]) {
-    it(`installs one trusted Core Tools workspace for ${plugin} integration tests`, () => {
+    it(`installs one trusted Core Tools workspace for ${plugin} specs matching ${spec || '*'}`, () => {
       const env = { PLUGINS: plugin, SPEC: spec, RANGE: range, DD_TEST_PLUGIN_INTEGRATION: '' }
       withInstallerFixture(env, fixtureRoot => {
         const versions = join(fixtureRoot, 'versions')
