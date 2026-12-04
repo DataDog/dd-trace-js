@@ -73,9 +73,17 @@ describe('esm', () => {
       const marker = stdout.match(/MCP_INTERCEPT_RESULT:(.+)/)
       assert.ok(marker, `Expected the MCP_INTERCEPT_RESULT output marker, got: ${stdout}`)
       assert.deepStrictEqual(JSON.parse(marker[1]), {
-        intercepted: ['allowed', 'blocked'],
+        intercepted: [
+          { text: 'allowed', transport: 'in_process' },
+          { text: 'blocked', transport: 'in_process' },
+          { text: 'closed', transport: 'in_process' },
+        ],
         calls: ['allowed'],
-        outcomes: { allowed: 'allowed', blocked: 'blocked by the subscriber' },
+        outcomes: {
+          allowed: 'allowed',
+          blocked: 'blocked by the subscriber',
+          closed: { name: 'McpError', code: -32_000, message: 'MCP error -32000: Connection closed' },
+        },
       })
     }).timeout(20000)
   })

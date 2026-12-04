@@ -313,6 +313,89 @@ for (const suite of SUITES) {
         assert.strictEqual(published.length, 0)
       })
 
+      /**
+       * Calls the tool with request options, which MCP v1 and MCP v2 take at different positions.
+       *
+       * @param {object} params
+       * @param {object} options
+       */
+      const callWithOptions = (params, options) => {
+        return suite.v1 ? client.callTool(params, undefined, options) : client.callTool(params, options)
+      }
+
+      it('rejects a held call with the abort error of the SDK as soon as its signal aborts', async () => {
+        /** @type {(value?: unknown) => void} */
+        let release = () => {}
+        subscribe(callToolInterceptCh, ctx => {
+          if (ctx.arguments[0].arguments.text !== 'aborted') return
+          ctx.beforeCall = () => new Promise(resolve => { release = resolve })
+        })
+        const controller = new AbortController()
+        const reason = new Error('aborted by the application')
+
+        const call = callWithOptions({ name: 'echo', arguments: { text: 'aborted' } }, { signal: controller.signal })
+        controller.abort(reason)
+
+        await assert.rejects(call, suite.abortError(reason))
+        release()
+        // The server handles the requests in order. An aborted call that was sent would run before this one.
+        await client.callTool({ name: 'echo', arguments: { text: 'next' } })
+        assert.deepStrictEqual(calls, ['next'])
+      })
+
+      it('rejects a held call with the abort error of the SDK when the hook rejects after the abort', async () => {
+        /** @type {(error: Error) => void} */
+        let block = () => {}
+        subscribe(callToolInterceptCh, ctx => {
+          ctx.beforeCall = () => new Promise((resolve, reject) => { block = reject })
+        })
+        const controller = new AbortController()
+        const reason = new Error('aborted by the application')
+
+        const call = callWithOptions({ name: 'echo', arguments: { text: 'aborted' } }, { signal: controller.signal })
+        controller.abort(reason)
+        block(new Error('blocked'))
+
+        await assert.rejects(call, suite.abortError(reason))
+        assert.deepStrictEqual(calls, [])
+      })
+
+      it('rejects a held call whose signal aborts after the application replaced it in the options', async () => {
+        /** @type {(error: Error) => void} */
+        let block = () => {}
+        subscribe(callToolInterceptCh, ctx => {
+          if (ctx.arguments[0].arguments.text !== 'replaced') return
+          ctx.beforeCall = () => new Promise((resolve, reject) => { block = reject })
+        })
+        const controller = new AbortController()
+        const reason = new Error('aborted by the application')
+        const options = { signal: controller.signal }
+
+        const call = callWithOptions({ name: 'echo', arguments: { text: 'replaced' } }, options)
+        options.signal = new AbortController().signal
+        controller.abort(reason)
+
+        await assert.rejects(call, suite.abortError(reason))
+        block(new Error('blocked'))
+        // The server handles the requests in order. An aborted call that was sent would run before this one.
+        await client.callTool({ name: 'echo', arguments: { text: 'next' } })
+        assert.deepStrictEqual(calls, ['next'])
+      })
+
+      it('runs a held call with a signal that does not abort', async () => {
+        subscribe(callToolInterceptCh, ctx => {
+          ctx.beforeCall = () => Promise.resolve()
+        })
+        const controller = new AbortController()
+
+        const result = await callWithOptions({ name: 'echo', arguments: { text: 'signal' } }, {
+          signal: controller.signal,
+        })
+
+        assert.strictEqual(result.content[0].text, 'signal')
+        assert.deepStrictEqual(calls, ['signal'])
+      })
+
       if (suite.v1) {
         it('publishes no call of a tool that requires task-based execution', async () => {
           const published = []
@@ -458,7 +541,7 @@ for (const suite of SUITES) {
         })
       })
 
-      it('sends the in-process server the arguments that it evaluated', async () => {
+      it('sends the in-process server the Date that it evaluated, and a later change cannot reach it', async () => {
         /** @type {(value: unknown) => void} */
         let complete = () => {}
         evaluate.returns(new Promise(resolve => { complete = resolve }))
