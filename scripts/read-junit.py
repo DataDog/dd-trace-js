@@ -100,8 +100,10 @@ def collect_recoveries(archives, attempt):
             for case, status in failed_results.items():
                 if status == "fail" and passed.get(case) == "pass":
                     _, file, suite, name = case
-                    recoveries.append(dict(jobId=job_id, retryJobId=retry_job_id, attempt=failed_attempt,
-                                           file=file, suite=suite, name=name))
+                    recoveries.append(dict(
+                        jobId=job_id, retryJobId=retry_job_id, attempt=failed_attempt,
+                        file=file, suite=suite, name=name,
+                    ))
     return recoveries
 
 
