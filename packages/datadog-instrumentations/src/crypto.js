@@ -33,7 +33,11 @@ const asyncParamsByMethod = {
 }
 
 addHook({ name: 'crypto' }, crypto => {
-  shimmer.massWrap(crypto, hashMethods, wrapCryptoMethod(cryptoHashCh))
+  const wrapHashMethod = wrapCryptoMethod(cryptoHashCh)
+  shimmer.massWrap(crypto, hashMethods, wrapHashMethod)
+  if (typeof crypto.hash === 'function') {
+    shimmer.wrap(crypto, 'hash', wrapHashMethod)
+  }
   shimmer.massWrap(crypto, cipherMethods, wrapCryptoMethod(cryptoCipherCh))
 
   const instrument = createCallbackInstrumentor('apm:crypto:operation')
