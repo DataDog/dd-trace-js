@@ -74,7 +74,7 @@ class KafkajsConsumerPlugin extends ConsumerPlugin {
     if (clusterId) {
       edgeTags.push(`kafka_cluster_id:${clusterId}`)
     }
-    this.tracer.setCheckpoint(edgeTags, span, payloadSize)
+    this.tracer.setCheckpoint(edgeTags, span, payloadSize, undefined, message)
   }
 
   bindStart (ctx) {

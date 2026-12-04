@@ -512,6 +512,40 @@ describe('Plugin', () => {
         })
       })
 
+      describe('with transaction discovery', () => {
+        beforeEach(async () => {
+          process.env.DD_DATA_STREAMS_ENABLED = 'true'
+          process.env.DD_DATA_STREAMS_TXN_ENABLED = 'true'
+          process.env.DD_DATA_STREAMS_TXN_ATTRIBUTES = 'http.header.x-merchant-id'
+          tracer = await agent.load('http', {}, { service: 'service-a', env: 'test' })
+          http = require('node:http')
+        })
+
+        afterEach(() => {
+          delete process.env.DD_DATA_STREAMS_TXN_ENABLED
+          delete process.env.DD_DATA_STREAMS_TXN_ATTRIBUTES
+        })
+
+        it('carries a sampled trail through every hop and records the configured header', async () => {
+          const port = await startChain()
+          const flush = sinon.spy(tracer._tracer._dataStreamsProcessor.writer, 'flush')
+
+          await get(port, { 'x-merchant-id': 'acme' })
+          flush.restore()
+
+          const forwarded = decodedHeader(downstreamHeaders).txn
+          assert.ok(forwarded, 'transaction state missing from the forwarded header')
+          assert.deepStrictEqual(forwarded.trailId, handlerContext.txn.trailId)
+          // client out, server in, then the server's own client out
+          assert.strictEqual(forwarded.hops.length, 3)
+          const TxnRecords = flush.args.flatMap(args => args[0].TxnRecords ?? [])
+          // The tests flush on write, so every checkpoint's record is already out: two per hop.
+          assert.strictEqual(TxnRecords.length, 4)
+          assert.ok(TxnRecords.every(record => record.TrailId === forwarded.trailId.toString('hex')))
+          assert.deepStrictEqual(TxnRecords[0].Attributes, { 'http.header.x-merchant-id': 'acme' })
+        })
+      })
+
       describe('when disabled', () => {
         let setCheckpoint
 

@@ -235,6 +235,11 @@ class Tracer extends NoopProxy {
           appsecRemoteConfig.enable(rc, config, this._modules.appsec)
         }
 
+        // DSM itself can be enabled later through Remote Config, so the rules subscription only needs the feature.
+        if (config.DD_DATA_STREAMS_TXN_ENABLED) {
+          require('./datastreams/txn-remote-config').enable(rc)
+        }
+
         if (config.dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_ENABLED) {
           getDynamicInstrumentation().start(config, rc)
         }
