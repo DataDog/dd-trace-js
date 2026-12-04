@@ -6,11 +6,13 @@ import { z } from 'zod'
 
 const intercepted = []
 const calls = []
+let release = () => {}
 
 dc.channel('dd-trace:mcp:callTool:intercept').subscribe(ctx => {
   const { text } = ctx.arguments[0].arguments
-  intercepted.push(text)
+  intercepted.push({ text, transport: ctx.transportInfo.type })
   if (text === 'blocked') ctx.beforeCall = () => Promise.reject(new Error('blocked by the subscriber'))
+  if (text === 'closed') ctx.beforeCall = () => new Promise(resolve => { release = resolve })
 })
 
 const server = new McpServer({ name: 'test-server', version: '1.0.0' })
@@ -34,7 +36,16 @@ try {
   outcomes.blocked = error.message
 }
 
+const closed = client.callTool({ name: 'echo', arguments: { text: 'closed' } })
 await client.close()
+release()
+try {
+  await closed
+  outcomes.closed = 'sent'
+} catch (error) {
+  outcomes.closed = { name: error.name, code: error.code, message: error.message }
+}
+
 await server.close()
 
 process.stdout.write(`MCP_INTERCEPT_RESULT:${JSON.stringify({ intercepted, calls, outcomes })}\n`)

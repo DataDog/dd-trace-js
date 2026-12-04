@@ -15,17 +15,18 @@ const serverToolRegisteredCh = channel('apm:mcp:server:tool:registered')
 // Published before Client.callTool sends tools/call, with the client, its transport, the raw
 // transport values and the call arguments. A subscriber may set ctx.beforeCall to a function that
 // returns a promise: the call starts when it fulfils, with ctx.arguments, which the subscriber may
-// replace with the params it checked, and a rejection cancels the call. When the connection closes
-// while the promise is pending, the call fails with the ConnectionClosed error of the SDK, as an
-// in-flight call does.
+// replace with the params it checked, and a rejection cancels the call. While the promise is pending:
+// - an abort of the call signal rejects the call with the abort reason, as the SDK does;
+// - a closed or replaced connection fails the call with the ConnectionClosed error of the SDK, as an
+//   in-flight call does, because the check was for the server of the transport it published;
+// - the request timeout of the SDK has not started, so the check adds to the duration of the call.
 const callToolInterceptCh = channel('dd-trace:mcp:callTool:intercept')
 
 const DISTRIBUTED_TRACE_META_KEY = '_dd_trace_context'
 const TRACED_METHOD_PREFIX = /^(?:tools|resources|prompts)\//
 const SDK_VERSIONS = ['>=1.27.1']
 
-// The client transports by the type that subscribers get. The CommonJS and ESM builds load
-// different classes, so each build adds its own entry.
+// The client transport classes, with the transport type that subscribers get.
 const TRANSPORT_EXPORTS = [
   ['client/stdio.js', 'StdioClientTransport', 'stdio'],
   ['client/sse.js', 'SSEClientTransport', 'sse'],
@@ -33,12 +34,12 @@ const TRANSPORT_EXPORTS = [
   ['client/websocket.js', 'WebSocketClientTransport', 'websocket'],
   ['inMemory.js', 'InMemoryTransport', 'in_process'],
 ]
+
+// The CommonJS and ESM builds load different classes, so each build adds its own entries.
 const transportClasses = new Map()
-// The McpError class of each build, to fail a held call whose connection closed.
-const mcpErrorClasses = new Map()
-// The ErrorCode.ConnectionClosed value of the SDK.
-const CONNECTION_CLOSED = -32_000
-const transportInfos = new WeakMap()
+// Creates the ConnectionClosed error of each SDK copy and build, to fail a held call whose
+// connection closed. An application can load several copies of the SDK, each with its own McpError.
+const connectionClosedErrors = new Map()
 
 // Maps Protocol instance → Map<requestId, ctx>. Shares the ctx object between
 // _onrequest (span start, in the correct HTTP async context), the SDK request
@@ -292,25 +293,10 @@ function describeTransport (transport) {
 }
 
 /**
- * @param {unknown} transport
- * @returns {{ type: string, command?: unknown, args?: unknown, url?: unknown }|undefined}
- */
-function getTransportInfo (transport) {
-  if (transport === null || typeof transport !== 'object') return
-
-  let info = transportInfos.get(transport)
-  if (info === undefined) {
-    info = describeTransport(transport)
-    transportInfos.set(transport, info)
-  }
-  return info
-}
-
-/**
  * @typedef {object} CallToolInterceptContext
  * @property {object} client
  * @property {unknown} transport
- * @property {ReturnType<typeof getTransportInfo>} transportInfo
+ * @property {ReturnType<typeof describeTransport>} transportInfo
  * @property {IArguments} arguments
  * @property {() => Promise<unknown>|undefined} [beforeCall]
  */
@@ -337,60 +323,69 @@ function isTaskRequired (client, params) {
   return typeof client.isToolTaskRequired === 'function' && client.isToolTaskRequired(name) === true
 }
 
+/**
+ * Waits for the hook of a subscriber, and rejects with the abort reason as soon as the call signal
+ * aborts, as the SDK rejects an aborted request.
+ *
+ * @param {Promise<unknown>} pending
+ * @param {AbortSignal} signal
+ * @returns {Promise<unknown>}
+ */
+function raceAbort (pending, signal) {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+  })
+}
+
 // Shimmer, not Orchestrion: the call must wait for the hook, and stop when the hook rejects, before
 // the Orchestrion start of Client_callTool. Then a stopped call has no span, and start subscribers
 // get the checked params. The awaitContextCallback transform waits after start and ignores a
 // rejection.
 /**
- * Returns the error that the SDK gives an in-flight call when its connection closes.
- *
- * @param {string} build
- * @returns {Error}
- */
-function createConnectionClosedError (build) {
-  const McpError = mcpErrorClasses.get(build)
-  return McpError ? new McpError(CONNECTION_CLOSED, 'Connection closed') : new Error('Connection closed')
-}
-
-/**
  * @param {Function} callTool
- * @param {string} build
+ * @param {string} sdkKey The package directory and the build of the SDK copy.
  */
-function wrapCallTool (callTool, build) {
+function wrapCallTool (callTool, sdkKey) {
   return function callToolWithIntercept () {
     if (!callToolInterceptCh.hasSubscribers) return callTool.apply(this, arguments)
 
     const transport = this?.transport
+    const signal = arguments[2]?.signal
     // The SDK rejects these calls with its own error before it sends anything. A check would evaluate
     // a call that never runs, and a block would replace the error of the SDK.
-    if (!transport || arguments[2]?.signal?.aborted || isTaskRequired(this, arguments[0])) {
+    if (!transport || signal?.aborted || isTaskRequired(this, arguments[0])) {
       return callTool.apply(this, arguments)
     }
 
     /** @type {CallToolInterceptContext} */
-    const ctx = { client: this, transport, transportInfo: getTransportInfo(transport), arguments }
+    const ctx = { client: this, transport, transportInfo: describeTransport(transport), arguments }
     callToolInterceptCh.publish(ctx)
 
     const pending = startBeforeCall(ctx)
     const args = ctx.arguments
     if (!pending) return callTool.apply(this, args)
 
-    return pending.then(() => {
-      // The check was for the server of this transport only.
-      if (this.transport !== transport) throw createConnectionClosedError(build)
+    const run = () => {
+      if (this.transport !== transport) {
+        const createConnectionClosedError = connectionClosedErrors.get(sdkKey)
+        throw createConnectionClosedError()
+      }
       return callTool.apply(this, args)
-    })
+    }
+    return signal ? raceAbort(pending, signal).then(run) : pending.then(run)
   }
 }
 
 /**
  * @param {Function|undefined} Client
- * @param {string} build
+ * @param {string} sdkKey The package directory and the build of the SDK copy.
  */
-function wrapClient (Client, build) {
+function wrapClient (Client, sdkKey) {
   const prototype = Client?.prototype
   if (typeof prototype?.callTool === 'function') {
-    shimmer.wrap(prototype, 'callTool', callTool => wrapCallTool(callTool, build))
+    shimmer.wrap(prototype, 'callTool', callTool => wrapCallTool(callTool, sdkKey))
   }
   return Client
 }
@@ -404,9 +399,16 @@ function captureTransport (Transport, type) {
 }
 
 for (const build of ['cjs', 'esm']) {
-  addHook({ name: '@modelcontextprotocol/sdk', versions: SDK_VERSIONS, file: `dist/${build}/types.js` }, exports => {
-    const { McpError } = /** @type {{ McpError?: unknown }} */ (exports)
-    if (typeof McpError === 'function') mcpErrorClasses.set(build, McpError)
+  addHook({
+    name: '@modelcontextprotocol/sdk',
+    versions: SDK_VERSIONS,
+    file: `dist/${build}/types.js`,
+  }, (exports, version, isIitm, { moduleBaseDir }) => {
+    const { McpError, ErrorCode } = exports
+    connectionClosedErrors.set(
+      `${moduleBaseDir}:${build}`,
+      () => new McpError(ErrorCode.ConnectionClosed, 'Connection closed')
+    )
     return exports
   })
 
@@ -414,8 +416,8 @@ for (const build of ['cjs', 'esm']) {
     name: '@modelcontextprotocol/sdk',
     versions: SDK_VERSIONS,
     file: `dist/${build}/client/index.js`,
-  }, exports => {
-    wrapClient(/** @type {{ Client?: Function }} */ (exports).Client, build)
+  }, (exports, version, isIitm, { moduleBaseDir }) => {
+    wrapClient(/** @type {{ Client?: Function }} */ (exports).Client, `${moduleBaseDir}:${build}`)
     return exports
   })
 
@@ -429,7 +431,7 @@ for (const build of ['cjs', 'esm']) {
 
 addHook({
   name: '@modelcontextprotocol/sdk',
-  versions: ['>=1.27.1'],
+  versions: SDK_VERSIONS,
   file: 'dist/cjs/shared/protocol.js',
 }, exports => {
   wrapProtocol(exports.Protocol)
@@ -438,7 +440,7 @@ addHook({
 
 addHook({
   name: '@modelcontextprotocol/sdk',
-  versions: ['>=1.27.1'],
+  versions: SDK_VERSIONS,
   file: 'dist/esm/shared/protocol.js',
 }, exports => {
   wrapProtocol(exports.Protocol)
@@ -447,7 +449,7 @@ addHook({
 
 addHook({
   name: '@modelcontextprotocol/sdk',
-  versions: ['>=1.27.1'],
+  versions: SDK_VERSIONS,
   file: 'dist/cjs/server/mcp.js',
 }, exports => {
   wrapMcpServer(exports.McpServer)
@@ -456,7 +458,7 @@ addHook({
 
 addHook({
   name: '@modelcontextprotocol/sdk',
-  versions: ['>=1.27.1'],
+  versions: SDK_VERSIONS,
   file: 'dist/esm/server/mcp.js',
 }, exports => {
   wrapMcpServer(exports.McpServer)

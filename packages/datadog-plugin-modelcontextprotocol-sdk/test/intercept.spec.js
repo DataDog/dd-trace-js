@@ -280,6 +280,61 @@ for (const suite of SUITES) {
         assert.strictEqual(published.length, 0)
       })
 
+      it('rejects a held call with the abort reason as soon as its signal aborts', async () => {
+        /** @type {(value?: unknown) => void} */
+        let release = () => {}
+        subscribe(callToolInterceptCh, ctx => {
+          if (ctx.arguments[0].arguments.text !== 'aborted') return
+          ctx.beforeCall = () => new Promise(resolve => { release = resolve })
+        })
+        const controller = new AbortController()
+        const reason = new Error('aborted by the application')
+
+        const call = client.callTool({ name: 'echo', arguments: { text: 'aborted' } }, undefined, {
+          signal: controller.signal,
+        })
+        controller.abort(reason)
+
+        await assert.rejects(call, candidate => candidate === reason)
+        release()
+        // The server handles the requests in order. An aborted call that was sent would run before this one.
+        await client.callTool({ name: 'echo', arguments: { text: 'next' } })
+        assert.deepStrictEqual(calls, ['next'])
+      })
+
+      it('rejects a held call with the abort reason when the hook rejects after the abort', async () => {
+        /** @type {(error: Error) => void} */
+        let block = () => {}
+        subscribe(callToolInterceptCh, ctx => {
+          ctx.beforeCall = () => new Promise((resolve, reject) => { block = reject })
+        })
+        const controller = new AbortController()
+        const reason = new Error('aborted by the application')
+
+        const call = client.callTool({ name: 'echo', arguments: { text: 'aborted' } }, undefined, {
+          signal: controller.signal,
+        })
+        controller.abort(reason)
+        block(new Error('blocked'))
+
+        await assert.rejects(call, candidate => candidate === reason)
+        assert.deepStrictEqual(calls, [])
+      })
+
+      it('runs a held call with a signal that does not abort', async () => {
+        subscribe(callToolInterceptCh, ctx => {
+          ctx.beforeCall = () => Promise.resolve()
+        })
+        const controller = new AbortController()
+
+        const result = await client.callTool({ name: 'echo', arguments: { text: 'signal' } }, undefined, {
+          signal: controller.signal,
+        })
+
+        assert.strictEqual(result.content[0].text, 'signal')
+        assert.deepStrictEqual(calls, ['signal'])
+      })
+
       it('publishes no call of a tool that requires task-based execution', async () => {
         const published = []
         subscribe(callToolInterceptCh, ctx => published.push(ctx))
