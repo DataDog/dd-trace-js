@@ -33,6 +33,17 @@ function materializeResolverInfo (message) {
 }
 
 /**
+ * GraphQL 17 coerces variables through `coerceInputValue`; earlier versions use `parseValue`.
+ *
+ * @param {object} scalar
+ * @param {(value: unknown) => unknown} coerce
+ */
+function setScalarCoercion (scalar, coerce) {
+  scalar.parseValue = coerce
+  scalar.coerceInputValue = coerce
+}
+
+/**
  * @param {WeakRef<object>} reference
  * @returns {Promise<boolean>}
  */
@@ -409,7 +420,7 @@ describe('Plugin', () => {
 
           const schema = graphql.buildSchema('scalar Input type Query { outer(input: Input): String }')
           const document = graphql.parse('query ($input: Input) { outer(input: $input) }')
-          schema.getType('Input').parseValue = () => ({ value: 'coerced' })
+          setScalarCoercion(schema.getType('Input'), () => ({ value: 'coerced' }))
           let resource
           let inputRef
           let rawVariablesRef
@@ -2672,11 +2683,11 @@ describe('Plugin', () => {
             resource = tracer.scope().active()?.context().getTag('resource.name')
             return args.input
           }
-          schema.getType('Input').parseValue = value => {
+          setScalarCoercion(schema.getType('Input'), value => {
             const result = graphql.executeSync({ schema, document: innerDocument, contextValue })
             assert.strictEqual(result.data.inner, 'inner')
             return value
-          }
+          })
 
           const peer = graphql.execute({ schema, document: graphql.parse('{ hold }'), contextValue })
           try {
