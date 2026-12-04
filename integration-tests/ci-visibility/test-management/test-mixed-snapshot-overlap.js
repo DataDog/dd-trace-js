@@ -23,10 +23,14 @@ describe('overlapping snapshots', () => {
     await serialStarted
     try {
       const b64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC'
-      expect(Buffer.from(b64, 'base64')).toMatchImageSnapshot({
+      const snapshotOptions = {
         customSnapshotsDir: path.join(__dirname, '__image_snapshots__'),
         customSnapshotIdentifier: 'test-snapshot-image-js-snapshot-can-match-1-snap',
-      })
+      }
+      if (process.env.IMAGE_SNAPSHOT_DIFF_DIR) {
+        snapshotOptions.customDiffDir = process.env.IMAGE_SNAPSHOT_DIFF_DIR
+      }
+      expect(Buffer.from(b64, 'base64')).toMatchImageSnapshot(snapshotOptions)
     } finally {
       finishConcurrent()
     }
