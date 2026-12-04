@@ -827,4 +827,35 @@ describe('Tracer', () => {
       sinon.assert.notCalled(storeConfig)
     })
   })
+
+  describe('Test Optimization service discovery metadata', () => {
+    it('should skip storing service discovery metadata when Test Optimization is enabled', () => {
+      const storeConfig = sinon.stub()
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({
+        isCiVisibility: true,
+        experimental: { exporter: 'playwright_worker' },
+      }))
+
+      sinon.assert.notCalled(storeConfig)
+    })
+
+    it('should store service discovery metadata for regular APM tracer instances', () => {
+      const storeConfig = sinon.stub().returns({})
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({ service: 'service' }))
+
+      sinon.assert.calledOnce(storeConfig)
+    })
+  })
 })

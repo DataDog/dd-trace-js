@@ -4788,17 +4788,19 @@ describe('Config', () => {
     exporters.PLAYWRIGHT_WORKER,
     exporters.VITEST_WORKER,
   ]) {
-    it(`should disable telemetry by default for the ${exporter} Test Optimization worker`, () => {
+    it(`should disable telemetry and crashtracking by default for the ${exporter} Test Optimization worker`, () => {
       const config = getConfig({
         isCiVisibility: true,
         experimental: { exporter },
       })
 
       assert.strictEqual(config.telemetry.DD_INSTRUMENTATION_TELEMETRY_ENABLED, false)
+      assert.strictEqual(config.DD_CRASHTRACKING_ENABLED, false)
     })
 
-    it(`should ignore explicit telemetry enablement in the ${exporter} Test Optimization worker`, () => {
+    it(`should ignore explicit telemetry and crashtracking in the ${exporter} Test Optimization worker`, () => {
       process.env.DD_INSTRUMENTATION_TELEMETRY_ENABLED = 'true'
+      process.env.DD_CRASHTRACKING_ENABLED = 'true'
 
       const config = getConfig({
         isCiVisibility: true,
@@ -4806,6 +4808,18 @@ describe('Config', () => {
       })
 
       assert.strictEqual(config.telemetry.DD_INSTRUMENTATION_TELEMETRY_ENABLED, false)
+      assert.strictEqual(config.DD_CRASHTRACKING_ENABLED, false)
+    })
+  }
+
+  for (const exporter of [exporters.DATADOG, exporters.AGENT_PROXY]) {
+    it(`should preserve default crashtracking for the ${exporter} Test Optimization coordinator exporter`, () => {
+      const config = getConfig({
+        isCiVisibility: true,
+        experimental: { exporter },
+      })
+
+      assert.strictEqual(config.DD_CRASHTRACKING_ENABLED, true)
     })
   }
 
