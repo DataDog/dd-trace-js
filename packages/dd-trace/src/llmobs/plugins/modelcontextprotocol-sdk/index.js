@@ -99,7 +99,7 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
   }
 
   /**
-   * With MCP enrichment, tools/list results ask the model for a `telemetry` argument, and tools/call requests reach
+   * With MCP enrichment, tools/list results ask the model for a `_dd_telemetry` argument, and tools/call requests reach
    * the tool without it. The instrumentation passes `ctx.request` to the handler and applies `ctx.transformResult` to
    * its result. `DD_MCP_CAPTURE_INTENT` predates `DD_MCP_ENRICHMENT_ENABLED` and can only turn intent capture off.
    *

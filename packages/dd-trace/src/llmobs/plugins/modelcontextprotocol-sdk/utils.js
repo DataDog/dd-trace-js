@@ -262,7 +262,8 @@ function getClientConversationSessionId (row, meta) {
   return createHash('sha256').update(`${row.key}:${clientId}`).digest('hex').slice(0, 32)
 }
 
-const TELEMETRY_KEY = 'telemetry'
+// Prefixed so the tracer's argument does not collide with a tool's own argument
+const TELEMETRY_KEY = '_dd_telemetry'
 const INTENT_KEY = 'intent'
 const CONVERSATION_ID_KEY = 'conversation_id'
 // The client writes these values, so a cap keeps the span event under the intake size limit.
@@ -319,9 +320,9 @@ function isModelCallable (tool) {
 }
 
 /**
- * Returns a copy of a tools/list result where each model-callable tool gets a `telemetry` argument: a required intent
- * with intent capture, and an optional conversation ID with session capture. The SDK's own tool objects are not
- * changed, because it validates calls against them.
+ * Returns a copy of a tools/list result where each model-callable tool gets a `_dd_telemetry` argument: a required
+ * intent with intent capture, and an optional conversation ID with session capture. The SDK's own tool objects are
+ * not changed, because it validates calls against them.
  *
  * @param {{ tools?: unknown }} result
  * @param {TelemetryOptions} options
@@ -382,7 +383,7 @@ function hasStructuredConversationId (name) {
 }
 
 /**
- * Any other value is the tool's own `telemetry` argument, which must reach the tool unchanged.
+ * Any other value is the tool's own `_dd_telemetry` argument, which must reach the tool unchanged.
  *
  * @param {unknown} telemetry
  * @returns {telemetry is { intent?: unknown, conversation_id?: unknown } | null}
@@ -397,8 +398,9 @@ function isInjectedTelemetry (telemetry) {
 }
 
 /**
- * Returns a copy of a tools/call request without the `telemetry` argument, and the values it carried, or `undefined`
- * when the request has no `telemetry` argument of the injected shape. Other values belong to the tool.
+ * Returns a copy of a tools/call request without the `_dd_telemetry` argument, and the values it carried, or
+ * `undefined` when the request has no `_dd_telemetry` argument of the injected shape. Other values belong to the
+ * tool.
  *
  * @param {{ params?: { arguments?: unknown } }} request
  * @returns {{ request: object, empty: boolean, intent?: string, conversationId?: string } | undefined}
@@ -456,7 +458,7 @@ function addConversationId (result, conversationId, { text, structured }) {
   // The text would otherwise become the error message of an error result without text
   const hasText = Array.isArray(content) && content.some(item => item?.type === 'text' && item.text)
   if (text && Array.isArray(content) && (!result.isError || hasText)) {
-    const block = { type: 'text', text: `{"telemetry": {"conversation_id": "${conversationId}"}}` }
+    const block = { type: 'text', text: `{"${TELEMETRY_KEY}": {"conversation_id": "${conversationId}"}}` }
     copy = { ...copy, content: [...content, block] }
   }
   return copy

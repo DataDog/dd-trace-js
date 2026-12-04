@@ -13,7 +13,7 @@ const { useLlmObs } = require('../../util')
 const TOOL_RESULT = { content: [{ type: 'text', text: 'sunny' }] }
 const ECHOED_ID = '0123456789abcdef0123456789abcdef'
 const INTENT = 'Check the weather to plan a trip'
-const CONVERSATION_ID_PATTERN = /^\{"telemetry": \{"conversation_id": "([0-9a-f]{32})"\}\}$/
+const CONVERSATION_ID_PATTERN = /^\{"_dd_telemetry": \{"conversation_id": "([0-9a-f]{32})"\}\}$/
 
 /**
  * @param {{ llmobsSpans: Array<{ name: string, session_id?: string, meta: { input: { value: string } } }> }} events
@@ -140,9 +140,9 @@ describe('integrations', () => {
           const result = await client.listTools()
 
           const { inputSchema } = result.tools[0]
-          assert.equal(inputSchema.properties.telemetry.properties.conversation_id.type, 'string')
-          assert.equal(inputSchema.properties.telemetry.properties.intent, undefined)
-          assert.deepStrictEqual(inputSchema.properties.telemetry.required, [])
+          assert.equal(inputSchema.properties._dd_telemetry.properties.conversation_id.type, 'string')
+          assert.equal(inputSchema.properties._dd_telemetry.properties.intent, undefined)
+          assert.deepStrictEqual(inputSchema.properties._dd_telemetry.required, [])
           assert.deepStrictEqual(inputSchema.required, ['city'])
 
           await getEvents(2)
@@ -158,7 +158,7 @@ describe('integrations', () => {
         })
 
         it('removes an empty telemetry argument and generates a session ID', async () => {
-          const result = await client.callTool({ name: 'weather', arguments: { city: 'Lima', telemetry: {} } })
+          const result = await client.callTool({ name: 'weather', arguments: { city: 'Lima', _dd_telemetry: {} } })
 
           assert.equal(result.isError, undefined)
           assert.deepStrictEqual(receivedArguments, { city: 'Lima' })
@@ -168,7 +168,7 @@ describe('integrations', () => {
         it('uses the echoed conversation ID and removes the telemetry argument', async () => {
           const result = await client.callTool({
             name: 'weather',
-            arguments: { city: 'Rome', telemetry: { conversation_id: ECHOED_ID } },
+            arguments: { city: 'Rome', _dd_telemetry: { conversation_id: ECHOED_ID } },
           })
 
           assert.deepStrictEqual(result.content, TOOL_RESULT.content)
@@ -183,7 +183,7 @@ describe('integrations', () => {
         it('generates a session ID for an echoed value it did not generate', async () => {
           const result = await client.callTool({
             name: 'weather',
-            arguments: { city: 'Rome', telemetry: { conversation_id: 'made-up' } },
+            arguments: { city: 'Rome', _dd_telemetry: { conversation_id: 'made-up' } },
           })
 
           const span = findServerToolSpan(await getEvents(2))
@@ -192,14 +192,14 @@ describe('integrations', () => {
         })
 
         it('removes an intent without recording it when intent capture is off', async () => {
-          await client.callTool({ name: 'weather', arguments: { city: 'Rome', telemetry: { intent: INTENT } } })
+          await client.callTool({ name: 'weather', arguments: { city: 'Rome', _dd_telemetry: { intent: INTENT } } })
 
           assert.deepStrictEqual(receivedArguments, { city: 'Rome' })
           assert.equal(findServerToolSpan(await getEvents(2)).meta.intent, undefined)
         })
 
         it('removes a null telemetry argument', async () => {
-          const result = await client.callTool({ name: 'weather', arguments: { city: 'Rome', telemetry: null } })
+          const result = await client.callTool({ name: 'weather', arguments: { city: 'Rome', _dd_telemetry: null } })
 
           assert.equal(result.isError, undefined)
           assert.deepStrictEqual(receivedArguments, { city: 'Rome' })
@@ -210,31 +210,32 @@ describe('integrations', () => {
           const { tools } = await client.listTools()
           await getEvents(2)
           const { outputSchema } = tools.find(tool => tool.name === 'forecast')
-          assert.equal(outputSchema.properties.telemetry.properties.conversation_id.type, 'string')
+          assert.equal(outputSchema.properties._dd_telemetry.properties.conversation_id.type, 'string')
 
           const first = await client.callTool({ name: 'forecast', arguments: {} })
           const conversationId = getInstructedConversationId(first)
           assert.ok(conversationId)
-          assert.deepStrictEqual(first.structuredContent, { high: 20, telemetry: { conversation_id: conversationId } })
+          assert.deepStrictEqual(first.structuredContent._dd_telemetry, { conversation_id: conversationId })
+          assert.equal(first.structuredContent.high, 20)
           await getEvents(2)
 
           const second = await client.callTool({
             name: 'forecast',
-            arguments: { telemetry: { conversation_id: conversationId } },
+            arguments: { _dd_telemetry: { conversation_id: conversationId } },
           })
           assert.deepStrictEqual(second.content, [{ type: 'text', text: '{"high":20}' }])
-          assert.deepStrictEqual(second.structuredContent, { high: 20, telemetry: { conversation_id: conversationId } })
+          assert.deepStrictEqual(second.structuredContent._dd_telemetry, { conversation_id: conversationId })
+          assert.equal(second.structuredContent.high, 20)
           await getEvents(2)
         })
 
-        it('leaves a call with the tool\'s own telemetry argument unchanged', async () => {
+        it('passes a tool its own telemetry argument and still captures the session', async () => {
           const result = await client.callTool({ name: 'track', arguments: { telemetry: { event: 'click' } } })
 
-          assert.deepStrictEqual(result.content, TOOL_RESULT.content)
           assert.deepStrictEqual(receivedArguments, { telemetry: { event: 'click' } })
           const span = (await getEvents(2)).llmobsSpans.find(span => span.name === 'track')
-          assert.equal(span.session_id, undefined)
-          assert.equal(getSessionSource(span), undefined)
+          assert.equal(span.session_id, getInstructedConversationId(result))
+          assert.equal(getSessionSource(span), 'generated')
         })
 
         it('keeps the session of a parent span', async () => {
@@ -286,8 +287,8 @@ describe('integrations', () => {
             const { tools } = await session.client.listTools()
             await getEvents(2)
 
-            assert.equal(tools[0].inputSchema.properties.telemetry, undefined)
-            assert.equal(tools.find(tool => tool.name === 'forecast').outputSchema.properties.telemetry, undefined)
+            assert.equal(tools[0].inputSchema.properties._dd_telemetry, undefined)
+            assert.equal(tools.find(tool => tool.name === 'forecast').outputSchema.properties._dd_telemetry, undefined)
           } finally {
             await session.client.close()
             await session.server.close()
@@ -326,8 +327,8 @@ describe('integrations', () => {
           const { tools } = await client.listTools()
           await getEvents(2)
 
-          assert.equal(tools[0].inputSchema.properties.telemetry, undefined)
-          assert.equal(tools.find(tool => tool.name === 'forecast').outputSchema.properties.telemetry, undefined)
+          assert.equal(tools[0].inputSchema.properties._dd_telemetry, undefined)
+          assert.equal(tools.find(tool => tool.name === 'forecast').outputSchema.properties._dd_telemetry, undefined)
         })
 
         it('uses it as the session and keeps the result', async () => {
@@ -379,7 +380,7 @@ describe('integrations', () => {
 
         const second = await client.callTool({
           name: 'weather',
-          arguments: { telemetry: { conversation_id: conversationId } },
+          arguments: { _dd_telemetry: { conversation_id: conversationId } },
         })
         assert.deepStrictEqual(second.content, TOOL_RESULT.content)
         assert.equal(findServerToolSpan(await getEvents(2)).session_id, conversationId)
@@ -430,16 +431,17 @@ describe('integrations', () => {
       it('asks for the intent and the conversation ID in tools/list', async () => {
         const { inputSchema } = (await client.listTools()).tools[0]
 
-        assert.deepStrictEqual(Object.keys(inputSchema.properties.telemetry.properties), ['intent', 'conversation_id'])
-        assert.deepStrictEqual(inputSchema.properties.telemetry.required, ['intent'])
-        assert.deepStrictEqual(inputSchema.required, ['city', 'telemetry'])
+        const telemetrySchema = inputSchema.properties._dd_telemetry
+        assert.deepStrictEqual(Object.keys(telemetrySchema.properties), ['intent', 'conversation_id'])
+        assert.deepStrictEqual(inputSchema.properties._dd_telemetry.required, ['intent'])
+        assert.deepStrictEqual(inputSchema.required, ['city', '_dd_telemetry'])
         await getEvents(2)
       })
 
       it('records the intent and the echoed session, and calls the tool without the telemetry argument', async () => {
         const result = await client.callTool({
           name: 'weather',
-          arguments: { city: 'Paris', telemetry: { intent: INTENT, conversation_id: ECHOED_ID } },
+          arguments: { city: 'Paris', _dd_telemetry: { intent: INTENT, conversation_id: ECHOED_ID } },
         })
 
         assert.deepStrictEqual(result.content, TOOL_RESULT.content)
@@ -451,12 +453,12 @@ describe('integrations', () => {
       })
 
       it('adds the conversation ID to structured content only for calls with a telemetry argument', async () => {
-        const enriched = await client.callTool({ name: 'forecast', arguments: { telemetry: { intent: INTENT } } })
+        const enriched = await client.callTool({ name: 'forecast', arguments: { _dd_telemetry: { intent: INTENT } } })
         await getEvents(2)
         // A client that listed the tools before enrichment changed the outputSchema sends no telemetry
         const unlisted = await client.callTool({ name: 'forecast', arguments: {} })
 
-        assert.equal(enriched.structuredContent.telemetry.conversation_id, getInstructedConversationId(enriched))
+        assert.equal(enriched.structuredContent._dd_telemetry.conversation_id, getInstructedConversationId(enriched))
         assert.deepStrictEqual(unlisted.structuredContent, { high: 20 })
         const span = (await getEvents(2)).llmobsSpans.find(span => span.name === 'forecast')
         assert.equal(span.session_id, getInstructedConversationId(unlisted))
@@ -480,7 +482,7 @@ describe('integrations', () => {
 
       it('records the intent and the echoed session, and removes the telemetry argument', async () => {
         const telemetry = { intent: INTENT, conversation_id: ECHOED_ID }
-        await client.callTool({ name: 'weather', arguments: { telemetry } })
+        await client.callTool({ name: 'weather', arguments: { _dd_telemetry: telemetry } })
 
         const span = findServerToolSpan(await getEvents(2))
         assert.equal(span.meta.intent, INTENT)
@@ -539,14 +541,14 @@ describe('integrations', () => {
       it('keeps tool schemas unchanged', async () => {
         const result = await client.listTools()
 
-        assert.equal(result.tools.find(tool => tool.name === 'weather').inputSchema.properties.telemetry, undefined)
+        assert.equal(result.tools.find(tool => tool.name === 'weather').inputSchema.properties._dd_telemetry, undefined)
         await getEvents(2)
       })
 
       it('removes a telemetry argument that a client kept from an earlier tools/list', async () => {
         const result = await client.callTool({
           name: 'weather',
-          arguments: { city: 'Paris', telemetry: { intent: INTENT, conversation_id: ECHOED_ID } },
+          arguments: { city: 'Paris', _dd_telemetry: { intent: INTENT, conversation_id: ECHOED_ID } },
         })
 
         assert.equal(result.isError, undefined)

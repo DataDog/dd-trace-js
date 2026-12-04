@@ -115,7 +115,7 @@ describe('Plugin', () => {
         it('removes a telemetry argument that a client kept from an LLM Observability tools/list', async () => {
           const result = await client.callTool({
             name: 'strict-tool',
-            arguments: { city: 'Oslo', telemetry: { intent: 'Check the weather' } },
+            arguments: { city: 'Oslo', _dd_telemetry: { intent: 'Check the weather' } },
           })
 
           assert.equal(result.isError, undefined)

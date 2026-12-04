@@ -344,9 +344,9 @@ For Amazon Bedrock LLM Observability integrations, see the
 
 With LLM Observability enabled, MCP server enrichment is on by default
 (`DD_MCP_ENRICHMENT_ENABLED=true`). Each model-callable tool in a `tools/list`
-result gets a `telemetry` argument with a required `intent` and an optional
+result gets a `_dd_telemetry` argument with a required `intent` and an optional
 `conversation_id`. The tracer removes the argument before the tool runs and
-records the intent on the tool span. Tools that declare their own `telemetry`
+records the intent on the tool span. Tools that declare their own `_dd_telemetry`
 argument are not changed.
 
 The tool span gets a session ID from the first of these sources:
@@ -369,7 +369,7 @@ The `mcp_session_source` tag names the source.
 
 Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn enrichment off, or
 `DD_MCP_CAPTURE_INTENT=false` to keep sessions without intent capture. With
-enrichment off, the tracer still removes a non-empty `telemetry` argument of the
+enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument of the
 injected shape that a client kept from an earlier `tools/list`.
 
 <h5 id="moleculer"></h5>

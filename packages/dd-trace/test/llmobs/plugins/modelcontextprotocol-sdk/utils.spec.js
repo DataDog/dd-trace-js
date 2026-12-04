@@ -98,7 +98,7 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
 
     it('adds no conversation_id for clients that send their own ID on every call', () => {
       const { tools } = injectTelemetrySchema(result, { intent: true, session: false })
-      assert.deepStrictEqual(Object.keys(tools[0].inputSchema.properties.telemetry.properties), ['intent'])
+      assert.deepStrictEqual(Object.keys(tools[0].inputSchema.properties._dd_telemetry.properties), ['intent'])
     })
 
     it('keeps the result without intent capture and conversation_id', () => {
@@ -119,7 +119,7 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
       const cached = { tools: [tool] }
       const { tools } = injectTelemetrySchema(cached, { intent: true, session: true })
 
-      assert.ok(tools[0].inputSchema.properties.telemetry)
+      assert.ok(tools[0].inputSchema.properties._dd_telemetry)
       assert.equal(cached.tools[0], tool)
       assert.deepStrictEqual(tool, {
         name: 'weather',
@@ -135,7 +135,7 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
       const result = addConversationId(cached, 'a'.repeat(32), { text: true, structured: true })
 
       assert.equal(result.content.length, 2)
-      assert.deepStrictEqual(result.structuredContent.telemetry, { conversation_id: 'a'.repeat(32) })
+      assert.deepStrictEqual(result.structuredContent._dd_telemetry, { conversation_id: 'a'.repeat(32) })
       assert.deepStrictEqual(cached, { content: [{ type: 'text', text: 'ok' }], structuredContent: { ok: true } })
     })
   })
