@@ -4,6 +4,7 @@ const assert = require('node:assert/strict')
 const { once } = require('node:events')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
+const semver = require('semver')
 const sinon = require('sinon')
 
 const { assertObjectContains } = require('../../../integration-tests/helpers')
@@ -260,8 +261,12 @@ describe('Plugin', () => {
 
         it('should run the request\'s close event in the correct context', done => {
           app = (req, res) => {
+            const span = tracer.scope().active()
+
             req.on('close', () => {
-              assert.strictEqual(tracer.scope().active(), null)
+              // Node.js 26.9.0 and later keep the request's context for 'close'; older versions run it without one.
+              const expected = semver.gte(process.versions.node, '26.9.0') ? span : null
+              assert.strictEqual(tracer.scope().active(), expected)
               done()
             })
           }

@@ -95,9 +95,11 @@ echo "  cpuset: $(cat /proc/self/status 2>/dev/null | grep Cpus_allowed_list || 
 
 # MAJOR_VERSION is provided by each benchmark stage. The exact patch is pinned once
 # in the plugin versions manifest (node-<major>); read it so a Node bump there is the
-# single change that moves the benchmark runtime.
+# single change that moves the benchmark runtime. The baseline also reads the candidate's
+# pin, so both sides of a Node bump run the same runtime.
+PIN_ROOT=/app/candidate; [[ -d ${PIN_ROOT} ]] || PIN_ROOT="${CWD}/../.."
 NODE_VERSION=$(sed -n "s/.*\"node-${MAJOR_VERSION}\": *\"npm:node@\([0-9.]*\)\".*/\1/p" \
-  "${CWD}/../../packages/dd-trace/test/plugins/versions/package.json")
+  "${PIN_ROOT}/packages/dd-trace/test/plugins/versions/package.json")
 if [[ -z "${NODE_VERSION}" ]]; then
   echo "No node-${MAJOR_VERSION} pin in packages/dd-trace/test/plugins/versions/package.json" >&2
   exit 1
