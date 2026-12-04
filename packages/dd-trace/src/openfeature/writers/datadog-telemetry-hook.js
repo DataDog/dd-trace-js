@@ -40,21 +40,6 @@ class DatadogTelemetryHook {
   }
 
   /**
-   * Retain an invocation-local alias before a later application hook can replace
-   * the successful result and its metadata with an error result.
-   *
-   * @param {import('@openfeature/core').HookContext} hookContext
-   * @param {import('@openfeature/core').EvaluationDetails<import('@openfeature/core').FlagValue>} evaluationDetails
-   */
-  after (hookContext, evaluationDetails) {
-    try {
-      this.#dependencyTelemetrySidecar?.associateDependencyEvaluations(hookContext, evaluationDetails?.flagMetadata)
-    } catch {
-      recordHookError()
-    }
-  }
-
-  /**
    * Provider hooks run in finally even when the SDK short-circuits before resolution.
    * Consent belongs to the captured result, never the provider's current configuration.
    *
@@ -86,10 +71,9 @@ class DatadogTelemetryHook {
    */
   #captureDependencies (hookContext, evaluationDetails, publishEVP = true) {
     try {
-      const writerAvailable = !this.#closed && this.#writer?.getUnavailableReason() === undefined &&
-        this.#writer?.hasCapacity() === true
-      const canRecoverByContext = this.#evalMetricsHook !== undefined || writerAvailable
-      const dependencies = this.#takeDependencies(hookContext, evaluationDetails, canRecoverByContext)
+      const dependencies = this.#dependencyTelemetrySidecar?.takeDependencyEvaluations(
+        evaluationDetails?.flagMetadata
+      ) ?? []
       for (const dependency of dependencies) {
         const details = {
           ...dependency.details,
@@ -106,30 +90,6 @@ class DatadogTelemetryHook {
     } catch {
       recordHookError()
     }
-  }
-
-  /**
-   * @param {import('@openfeature/core').HookContext} hookContext
-   * @param {import('@openfeature/core').EvaluationDetails<import('@openfeature/core').FlagValue>} evaluationDetails
-   * @param {boolean} allowContextFallback
-   */
-  #takeDependencies (hookContext, evaluationDetails, allowContextFallback) {
-    const sidecar = this.#dependencyTelemetrySidecar
-    if (!sidecar) return []
-    let dependencies = sidecar.takeDependencyEvaluations(
-      evaluationDetails?.flagMetadata,
-      hookContext
-    )
-    if (dependencies.length === 0 && allowContextFallback) {
-      let context
-      try {
-        context = hookContext.context
-      } catch {
-        // An unreadable context cannot recover a batch whose normal aliases were replaced.
-      }
-      dependencies = sidecar.takeDependencyEvaluations(undefined, undefined, context)
-    }
-    return dependencies
   }
 
   /**

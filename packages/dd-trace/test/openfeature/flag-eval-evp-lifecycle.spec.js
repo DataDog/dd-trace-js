@@ -303,7 +303,7 @@ describe('FlaggingProvider EVP lifecycle', () => {
     for (const row of rows.slice(1)) assert.strictEqual(row.runtime_default_used, true)
   })
 
-  it('retains dependency evaluations but rolls back exposures after an application hook fails', async () => {
+  it('reports the terminal root error and rolls back exposures after an application hook fails', async () => {
     provider = new Provider({}, config)
     provider.setConfiguration(dependentConfiguration(false))
     await OpenFeature.setProviderAndWait('evp-lifecycle', provider)
@@ -319,7 +319,8 @@ describe('FlaggingProvider EVP lifecycle', () => {
 
     sinon.assert.calledOnce(request)
     const rows = JSON.parse(request.firstCall.args[0]).flagEvaluations
-    assert.deepStrictEqual(rows.map(row => row.flag.key), ['prerequisite', 'root'])
+    assert.deepStrictEqual(rows.map(row => row.flag.key), ['root'])
+    assert.deepStrictEqual(rows[0].error, { message: 'GENERAL' })
     assert.deepStrictEqual(exposures, [])
   })
 

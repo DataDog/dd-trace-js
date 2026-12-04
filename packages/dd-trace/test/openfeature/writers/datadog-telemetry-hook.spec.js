@@ -64,7 +64,6 @@ describe('DatadogTelemetryHook', () => {
     selectRoute = sinon.stub().returns(stopDeliveryStrategy)
     snapshotContext = sinon.spy(snapshotEvaluationContext)
     dependencyTelemetrySidecar = {
-      associateDependencyEvaluations: sinon.stub(),
       takeDependencyEvaluations: sinon.stub().returns([]),
     }
     evalMetricsHook = { record: sinon.stub() }
@@ -127,22 +126,15 @@ describe('DatadogTelemetryHook', () => {
     const context = { targetingKey: 'customer' }
     const hookContext = { flagKey: 'root', context }
     const result = details()
-    hook.after(hookContext, result)
 
     sinon.assert.notCalled(writer.enqueue)
-    sinon.assert.calledOnceWithExactly(
-      dependencyTelemetrySidecar.associateDependencyEvaluations,
-      hookContext,
-      result.flagMetadata
-    )
 
     hook.finally(hookContext, result)
 
     sinon.assert.calledTwice(writer.enqueue)
     sinon.assert.calledWithExactly(
       dependencyTelemetrySidecar.takeDependencyEvaluations,
-      result.flagMetadata,
-      hookContext
+      result.flagMetadata
     )
     assert.strictEqual(writer.enqueue.firstCall.args[0].flagKey, 'prerequisite')
     assert.strictEqual(writer.enqueue.firstCall.args[0].targetingKey, 'customer')
@@ -152,25 +144,26 @@ describe('DatadogTelemetryHook', () => {
     }))
   })
 
-  it('recovers staged prerequisites by context when after was skipped and metadata was replaced', () => {
+  it('reports only the terminal result when an application hook replaces evaluation details', () => {
     enable()
-    const context = { targetingKey: 'customer' }
-    const hookContext = { flagKey: 'root', context }
-    const replacement = details()
-    dependencyTelemetrySidecar.takeDependencyEvaluations.onFirstCall().returns([])
-    dependencyTelemetrySidecar.takeDependencyEvaluations.onSecondCall().returns([
-      { flagKey: 'prerequisite', details: details() },
-    ])
+    const hookContext = { flagKey: 'root', context: { targetingKey: 'customer' } }
+    const replacement = details(true, {})
+    replacement.value = false
+    replacement.variant = undefined
+    replacement.reason = 'ERROR'
+    replacement.errorCode = 'GENERAL'
+    replacement.errorMessage = 'application hook failed'
+    replacement.flagMetadata = {}
 
     hook.finally(hookContext, replacement)
 
-    sinon.assert.calledWithExactly(
+    sinon.assert.calledOnceWithExactly(
       dependencyTelemetrySidecar.takeDependencyEvaluations,
-      undefined,
-      undefined,
-      context
+      replacement.flagMetadata
     )
-    assert.deepStrictEqual(writer.enqueue.args.map(([event]) => event.flagKey), ['prerequisite', 'root'])
+    sinon.assert.notCalled(evalMetricsHook.record)
+    assert.deepStrictEqual(writer.enqueue.args.map(([event]) => event.flagKey), ['root'])
+    assert.strictEqual(writer.enqueue.firstCall.args[0].errorCode, 'GENERAL')
   })
 
   it('keeps EVP prerequisite telemetry when immediate OTel recording fails', () => {
@@ -193,18 +186,11 @@ describe('DatadogTelemetryHook', () => {
       { flagKey: 'prerequisite', details: details() },
     ])
 
-    hook.after(hookContext, result)
     hook.discardDependencyEvaluations(hookContext, result)
 
     sinon.assert.calledOnceWithExactly(
-      dependencyTelemetrySidecar.associateDependencyEvaluations,
-      hookContext,
-      result.flagMetadata
-    )
-    sinon.assert.calledOnceWithExactly(
       dependencyTelemetrySidecar.takeDependencyEvaluations,
-      result.flagMetadata,
-      hookContext
+      result.flagMetadata
     )
     sinon.assert.calledOnceWithExactly(evalMetricsHook.record, 'prerequisite', sinon.match({
       flagKey: 'prerequisite',
@@ -212,22 +198,18 @@ describe('DatadogTelemetryHook', () => {
     sinon.assert.notCalled(writer.enqueue)
   })
 
-  it('discards opted-out prerequisites by context when their metadata alias was replaced', () => {
-    const context = { targetingKey: 'customer' }
-    const hookContext = { flagKey: 'root', context }
-    dependencyTelemetrySidecar.takeDependencyEvaluations.onFirstCall().returns([])
-    dependencyTelemetrySidecar.takeDependencyEvaluations.onSecondCall().returns([
-      { flagKey: 'prerequisite', details: details() },
-    ])
+  it('does not recover opted-out prerequisites from replaced evaluation details', () => {
+    const hookContext = { flagKey: 'root', context: { targetingKey: 'customer' } }
+    const replacement = details()
+    replacement.flagMetadata = {}
 
-    hook.discardDependencyEvaluations(hookContext, details())
+    hook.discardDependencyEvaluations(hookContext, replacement)
 
-    sinon.assert.calledWithExactly(
+    sinon.assert.calledOnceWithExactly(
       dependencyTelemetrySidecar.takeDependencyEvaluations,
-      undefined,
-      undefined,
-      context
+      replacement.flagMetadata
     )
+    sinon.assert.notCalled(evalMetricsHook.record)
     sinon.assert.notCalled(writer.enqueue)
   })
 
@@ -235,10 +217,8 @@ describe('DatadogTelemetryHook', () => {
     enable()
     const hookContext = { flagKey: 'root', context: { targetingKey: 'customer' } }
     const result = details()
-    dependencyTelemetrySidecar.associateDependencyEvaluations.throws(new Error('association failed'))
     dependencyTelemetrySidecar.takeDependencyEvaluations.throws(new Error('drain failed'))
 
-    hook.after(hookContext, result)
     hook.finally(hookContext, result)
 
     sinon.assert.calledOnce(writer.enqueue)

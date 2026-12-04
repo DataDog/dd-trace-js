@@ -33,20 +33,6 @@ class EvaluationTelemetryOptOutHook {
    * @param {import('@openfeature/core').EvaluationDetails<import('@openfeature/core').FlagValue>} evaluationDetails
    * @param {import('@openfeature/core').HookHints} [hints]
    */
-  after (hookContext, evaluationDetails, hints) {
-    const optedOut = this.#decisions.get(hookContext) === true
-    // The dependency hook's after stage only creates an invocation alias. Keep it
-    // so its terminal discard cannot fall back to a context shared by concurrent calls.
-    if (!optedOut || typeof this.#delegate.discardDependencyEvaluations === 'function') {
-      return this.#delegate.after?.(hookContext, evaluationDetails, hints)
-    }
-  }
-
-  /**
-   * @param {import('@openfeature/core').HookContext} hookContext
-   * @param {import('@openfeature/core').EvaluationDetails<import('@openfeature/core').FlagValue>} evaluationDetails
-   * @param {import('@openfeature/core').HookHints} [hints]
-   */
   finally (hookContext, evaluationDetails, hints) {
     const optedOut = this.#decisions.get(hookContext) === true || isOptedOut(hookContext.context)
     this.#decisions.delete(hookContext)

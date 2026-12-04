@@ -519,8 +519,8 @@ describe('evaluation telemetry opt-out', () => {
     assert.strictEqual(failing.reason, 'ERROR')
     assert.strictEqual(failing.errorCode, ErrorCode.GENERAL)
     const counts = signals()
-    assert.strictEqual(counts.evaluations, 2)
-    assert.strictEqual(counts.metrics, 4)
+    assert.strictEqual(counts.evaluations, 1)
+    assert.strictEqual(counts.metrics, 3)
 
     const rows = requests.flatMap(request => request.body.flagEvaluations)
     assert.deepStrictEqual(rows.map(row => ({
@@ -529,7 +529,6 @@ describe('evaluation telemetry opt-out', () => {
       count: row.evaluation_count,
       error: row.error,
     })), [
-      { flagKey: 'prerequisite', targetingKey: 'failing', count: 1, error: undefined },
       {
         flagKey: 'dependent',
         targetingKey: 'sha256_' + hashTargetingKey('failing'),
@@ -635,15 +634,14 @@ describe('evaluation telemetry opt-out', () => {
     }
 
     const DatadogTelemetryHook = require('../../src/openfeature/writers/datadog-telemetry-hook')
-    assert.strictEqual(typeof DatadogTelemetryHook.prototype.after, 'function')
-    assert.strictEqual(DatadogTelemetryHook.prototype.before, undefined)
-    assert.strictEqual(DatadogTelemetryHook.prototype.error, undefined)
+    for (const stage of ['before', 'after', 'error']) {
+      assert.strictEqual(DatadogTelemetryHook.prototype[stage], undefined)
+    }
   })
 
-  it('associates and discards an opted-out dependency batch without invoking terminal telemetry', () => {
+  it('discards an opted-out dependency batch without invoking terminal telemetry', () => {
     const Wrapper = require('../../src/openfeature/evaluation-telemetry-opt-out-hook')
     const delegate = {
-      after: sinon.spy(),
       finally: sinon.spy(),
       discardDependencyEvaluations: sinon.spy(),
     }
@@ -652,10 +650,8 @@ describe('evaluation telemetry opt-out', () => {
     const evaluationDetails = { flagMetadata: {} }
 
     hook.before(hookContext)
-    hook.after(hookContext, evaluationDetails)
     hook.finally(hookContext, evaluationDetails)
 
-    sinon.assert.calledOnceWithExactly(delegate.after, hookContext, evaluationDetails, undefined)
     sinon.assert.calledOnceWithExactly(
       delegate.discardDependencyEvaluations,
       hookContext,
