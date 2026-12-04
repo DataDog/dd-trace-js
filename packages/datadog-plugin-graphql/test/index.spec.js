@@ -2558,6 +2558,37 @@ describe('Plugin', () => {
 
           return Promise.all([assertion, graphql.graphql({ schema, source, variableValues })])
         })
+
+        it('should tag default-resolver fields reached through fragments and aliases', () => {
+          const fragmentSchema = graphql.buildSchema(`
+            type Item { label(prefix: String): String }
+            type Query { item: Item }
+          `)
+          const rootValue = { item: { label: ({ prefix }) => `${prefix}-label` } }
+          const source = `
+            query ($who: String) {
+              ...Spread
+              ... on Query { item { renamed: label(prefix: $who) } }
+            }
+            fragment Spread on Query { item { label(prefix: $who) } }
+          `
+
+          const assertion = agent.assertSomeTraces(traces => {
+            const sources = traces[0]
+              .filter(span => span.name === 'graphql.resolve' && span.resource === 'label:String')
+              .map(span => span.meta['graphql.source'])
+              .sort()
+
+            assert.deepStrictEqual(sources, ['label(prefix: $who)', 'renamed: label(prefix: $who)'])
+          })
+
+          return Promise.all([assertion, graphql.graphql({
+            schema: fragmentSchema,
+            source,
+            rootValue,
+            variableValues: { who: 'world' },
+          })])
+        })
       })
 
       describe('with multiple argument-bearing fields in one operation', () => {
