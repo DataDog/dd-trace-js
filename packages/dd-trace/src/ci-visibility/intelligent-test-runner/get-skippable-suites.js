@@ -5,6 +5,7 @@ const log = require('../../log')
 const {
   incrementCountMetric,
   distributionMetric,
+  monotonicNow,
   TELEMETRY_ITR_SKIPPABLE_TESTS,
   TELEMETRY_ITR_SKIPPABLE_TESTS_MS,
   TELEMETRY_ITR_SKIPPABLE_TESTS_ERRORS,
@@ -110,6 +111,44 @@ function logSkippableSuitesResponse (result, testLevel, shouldConsiderLineCovera
   }
 }
 
+/**
+ * Validates that a filesystem-cached skippable suites payload has the expected shape.
+ *
+ * @param {unknown} data
+ * @param {'suite'|'test'} testLevel
+ */
+function isValidCachedSkippableSuites (data, testLevel) {
+  if (
+    data === null ||
+    typeof data !== 'object' ||
+    Array.isArray(data) ||
+    !Array.isArray(data.skippableSuites)
+  ) {
+    return false
+  }
+  for (const item of data.skippableSuites) {
+    if (testLevel === 'suite') {
+      if (typeof item !== 'string') return false
+    } else if (
+      item === null ||
+      typeof item !== 'object' ||
+      Array.isArray(item) ||
+      typeof item.suite !== 'string' ||
+      typeof item.name !== 'string'
+    ) {
+      return false
+    }
+  }
+  if (data.correlationId !== undefined && typeof data.correlationId !== 'string') return false
+  if (
+    data.coverage !== undefined &&
+    (data.coverage === null || typeof data.coverage !== 'object' || Array.isArray(data.coverage))
+  ) {
+    return false
+  }
+  return true
+}
+
 function getSkippableSuites ({
   url,
   isEvpProxy,
@@ -164,7 +203,7 @@ function getSkippableSuites ({
       shouldConsiderLineCoverage
     )
     done(null, data.skippableSuites, data.correlationId, data.coverage)
-  })
+  }, undefined, data => isValidCachedSkippableSuites(data, testLevel))
 }
 
 /**
@@ -253,10 +292,10 @@ function fetchFromApi ({
   })
   incrementCountMetric(TELEMETRY_ITR_SKIPPABLE_TESTS)
 
-  const startTime = Date.now()
+  const startTime = monotonicNow()
 
   request(data, options, (err, res, statusCode) => {
-    distributionMetric(TELEMETRY_ITR_SKIPPABLE_TESTS_MS, {}, Date.now() - startTime)
+    distributionMetric(TELEMETRY_ITR_SKIPPABLE_TESTS_MS, {}, monotonicNow() - startTime)
     if (err) {
       incrementCountMetric(TELEMETRY_ITR_SKIPPABLE_TESTS_ERRORS, { statusCode })
       done(err)

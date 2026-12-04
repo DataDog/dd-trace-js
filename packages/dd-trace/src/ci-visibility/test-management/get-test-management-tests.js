@@ -6,6 +6,7 @@ const log = require('../../log')
 const {
   incrementCountMetric,
   distributionMetric,
+  monotonicNow,
   TELEMETRY_TEST_MANAGEMENT_TESTS,
   TELEMETRY_TEST_MANAGEMENT_TESTS_MS,
   TELEMETRY_TEST_MANAGEMENT_TESTS_ERRORS,
@@ -52,6 +53,27 @@ function parseTestManagementTestsResponse (rawJson, options = {}) {
   return testManagementTests
 }
 
+/**
+ * Validates that a filesystem-cached test management payload has the expected shape.
+ *
+ * @param {unknown} data
+ */
+function isValidCachedTestManagementTests (data) {
+  if (data === null) return true
+  if (typeof data !== 'object' || Array.isArray(data)) return false
+  for (const testModule of Object.values(data)) {
+    if (testModule === null || typeof testModule !== 'object' || Array.isArray(testModule)) return false
+    if (testModule.suites === undefined || testModule.suites === null) continue
+    if (typeof testModule.suites !== 'object' || Array.isArray(testModule.suites)) return false
+    for (const testSuite of Object.values(testModule.suites)) {
+      if (testSuite === null || typeof testSuite !== 'object' || Array.isArray(testSuite)) return false
+      if (testSuite.tests === undefined || testSuite.tests === null) continue
+      if (typeof testSuite.tests !== 'object' || Array.isArray(testSuite.tests)) return false
+    }
+  }
+  return true
+}
+
 function getTestManagementTests ({
   url,
   isEvpProxy,
@@ -83,7 +105,7 @@ function getTestManagementTests ({
       branch,
       cacheKey: activeCacheKey,
     }, cb)
-  }, done)
+  }, done, undefined, isValidCachedTestManagementTests)
 }
 
 /**
@@ -153,10 +175,10 @@ function fetchFromApi ({
 
   incrementCountMetric(TELEMETRY_TEST_MANAGEMENT_TESTS)
 
-  const startTime = Date.now()
+  const startTime = monotonicNow()
 
   request(data, options, (err, res, statusCode) => {
-    distributionMetric(TELEMETRY_TEST_MANAGEMENT_TESTS_MS, {}, Date.now() - startTime)
+    distributionMetric(TELEMETRY_TEST_MANAGEMENT_TESTS_MS, {}, monotonicNow() - startTime)
     if (err) {
       incrementCountMetric(TELEMETRY_TEST_MANAGEMENT_TESTS_ERRORS, { statusCode })
       done(err)

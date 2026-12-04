@@ -61,6 +61,10 @@ class CucumberPlugin extends CiPlugin {
 
     this.sourceRoot = process.cwd()
 
+    this.addSub('ci:cucumber:worker:configuration', ({ repositoryRoot, codeOwnersEntries }) => {
+      this._setRepositoryRoot(repositoryRoot, codeOwnersEntries)
+    })
+
     this.addSub('ci:cucumber:session:finish', ({
       status,
       isSuitesSkipped,
@@ -209,6 +213,9 @@ class CucumberPlugin extends CiPlugin {
 
     this.addSub('ci:cucumber:test-suite:finish', ({ status, testSuitePath }) => {
       const testSuiteSpan = this._testSuiteSpansByTestSuite.get(testSuitePath)
+      if (!testSuiteSpan) {
+        return
+      }
       testSuiteSpan.setTag(TEST_STATUS, status)
       testSuiteSpan.finish()
       this.telemetry.ciVisEvent(TELEMETRY_EVENT_FINISHED, 'suite')
@@ -218,10 +225,13 @@ class CucumberPlugin extends CiPlugin {
       if (!this.libraryConfig?.isCodeCoverageEnabled) {
         return
       }
+      const testSuiteSpan = this._testSuiteSpansByTestSuite.get(testSuitePath)
+      if (!testSuiteSpan) {
+        return
+      }
       if (!coverageFiles.length) {
         this.telemetry.count(TELEMETRY_CODE_COVERAGE_EMPTY)
       }
-      const testSuiteSpan = this._testSuiteSpansByTestSuite.get(testSuitePath)
 
       const relativeCoverageFiles = [
         ...getRelativeCoverageFiles(coverageFiles, this.repositoryRoot),
@@ -438,8 +448,8 @@ class CucumberPlugin extends CiPlugin {
 
     this.addBind('ci:cucumber:error', (ctx) => {
       const { err } = ctx
-      if (err) {
-        const span = ctx.currentStore.span
+      const span = ctx.currentStore?.span
+      if (err && span) {
         span.setTag('error', err)
 
         ctx.parentStore = ctx.currentStore
