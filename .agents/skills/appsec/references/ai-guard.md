@@ -23,8 +23,10 @@ the production rules do.
 - Keep the text next to tool calls in responses, streams, and history.
 - Streams are evaluated only with `DD_AI_GUARD_ANALYZE_STREAM_RESPONSES_ENABLED`. Fail open if cloning fails, don't
   retain the whole stream, and snapshot the arguments before a deferred evaluation.
-- MCP server identity hashes the normalized program name with the RFC keys (same as dd-trace-py). It never includes
-  paths, usernames, or versions.
+- MCP server identity keeps canonicalized remote URLs (scheme, host, non-default port, URL path; no userinfo, query,
+  fragment, or `file:`) and, for stdio, the lowercase program name (without executable filesystem path or `.exe`/`.cmd`)
+  plus only safe package-runner package IDs (versions allowed, e.g. `@scope/pkg@1.2.3`) or `python -m <module>` —
+  never other args, filesystem paths, tokens, or secrets.
 
 ## Tests
 

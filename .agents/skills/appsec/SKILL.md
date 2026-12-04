@@ -27,18 +27,22 @@ Read the reference for the product you are changing:
 - **Decisions stay in the product.** Instrumentation publishes data and exposes an `abortController`. Logic lives in
   `appsec/` or `aiguard/`.
 - **Supported versions only.** Name a rare case as a known limitation in the PR instead of adding code for it.
-- **The cross-SDK RFC names tags.** When the RFC is unclear, match dd-trace-py.
+- **The cross-SDK RFC names tags.** When the RFC is unclear, match `DataDog/system-tests` first (if present), then
+  `dd-trace-py`.
 - `req` in the WAF path can be a plain object (Lambda), so guard HTTP-specific access. Read the request through
   `store.js#getActiveRequest()`.
-- `ASM_FEATURES` one-click works only while `DD_APPSEC_ENABLED` is unset. RASP, API Security, and IAST are
-  startup-only.
+- `ASM_FEATURES` one-click works only while `DD_APPSEC_ENABLED` is unset. RASP and API Security can still activate on
+  one-click when their env vars are enabled; only IAST is strictly startup-only.
+- **Obfuscate sensitive evidence.** Test that sensitive values are absent from reported WAF/RASP event evidence while
+  detection and blocking still work.
 
 ## WAF and RASP Pitfalls
 
 - A subcontext stored on an instrumentation context must be released with `waf.disposeSubContext` on every
   terminal path, the request-error channel included.
-- Return before creating a subcontext when no address in the data is in `knownAddresses`. The set can be empty
-  after remote config removes rules.
+- For stateless subcontexts (no `state`), return before creating a subcontext when no address in the data is in
+  `knownAddresses` (the set can be empty after remote config removes rules); stateful checks may still need response
+  inputs.
 - Each libddwaf v2 subcontext deduplicates on its own. Splitting one evaluation in two can report an attribute twice,
   and `reporter.js` keeps the last value.
 - A reused subcontext keeps partial rule matches. Reset outgoing headers and response inputs, and correlate
@@ -56,5 +60,5 @@ Read the reference for the product you are changing:
 Compare `master` and the branch on the same input. Check against the RFC or the upstream source, the WAF context
 lifecycle, who gets blocked, and the disabled path. Note whether a paired `DataDog/system-tests` PR is needed.
 
-PR titles: `feat|fix|test(appsec)`, `fix(standalone)`, `feat|fix(iast)`, `feat|fix(aiguard)`. Labels: one
-`semver-*` plus `appsec`, `asm-iast`, or `ai-guard`.
+PR titles: `feat|fix|perf|test(appsec)`, `fix|perf(standalone)`, `feat|fix|perf(iast)`, `feat|fix|perf(aiguard)`.
+Labels: one `semver-*` plus `appsec`, `asm-waf`, `asm-iast`, or `ai-guard`.
