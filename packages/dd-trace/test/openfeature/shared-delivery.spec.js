@@ -53,12 +53,12 @@ describe('Feature Flags shared event delivery', () => {
     const strategy = proxyquire('../../src/openfeature/writers/util', {
       '../../evp_proxy/discovery': { discoverEVPProxy: discover },
     })
-    const Hook = proxyquire('../../src/openfeature/writers/flag-eval-evp-hook', {
+    const Hook = proxyquire('../../src/openfeature/writers/datadog-telemetry-hook', {
       './flag-evaluations': Writer,
       './util': strategy,
     })
     Provider = proxyquire('../../src/openfeature/flagging_provider', {
-      './writers/flag-eval-evp-hook': Hook,
+      './writers/datadog-telemetry-hook': Hook,
       './configuration_source': { create: sinon.stub() },
     })
     exposures = proxyquire('../../src/openfeature', {

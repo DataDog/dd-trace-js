@@ -3,11 +3,12 @@
 const assert = require('node:assert/strict')
 const { inspect } = require('node:util')
 
-const { DatadogNodeServerProvider } = require('@datadog/openfeature-node-server')
 const { OpenFeature, ProviderEvents, ProviderStatus } = require('@openfeature/server-sdk')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
+
+const { DatadogNodeServerProvider } = require('../../../../vendor/dist/@datadog/openfeature-node-server')
 
 require('../setup/mocha')
 
@@ -60,7 +61,7 @@ describe('FlaggingProvider Initialization Timeout', () => {
       './configuration_source': {
         create: sinon.stub(),
       },
-      './writers/flag-eval-evp-hook': sinon.stub().returns({ destroy: sinon.spy() }),
+      './writers/datadog-telemetry-hook': sinon.stub().returns({ destroy: sinon.spy() }),
       '../../../../vendor/dist/@datadog/openfeature-node-server': { DatadogNodeServerProvider },
     })
   })
@@ -646,7 +647,7 @@ describe('FlaggingProvider Initialization Timeout', () => {
         './configuration_source': {
           create: sinon.stub().throws(sourceError),
         },
-        './writers/flag-eval-evp-hook': sinon.stub().returns({ destroy: sinon.spy() }),
+        './writers/datadog-telemetry-hook': sinon.stub().returns({ destroy: sinon.spy() }),
         '../../../../vendor/dist/@datadog/openfeature-node-server': { DatadogNodeServerProvider },
       })
     })

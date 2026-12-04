@@ -74,13 +74,24 @@ class EvalMetricsHook {
    *   - Full evaluation details
    */
   finally (hookContext, evaluationDetails) {
+    this.record(hookContext?.flagKey, evaluationDetails)
+  }
+
+  /**
+   * Records one root or prerequisite evaluation immediately.
+   *
+   * @param {string | undefined} flagKey
+   * @param {{ variant?: string, reason?: string, errorCode?: string, flagMetadata?: object }} evaluationDetails
+   *   - Full evaluation details
+   */
+  record (flagKey, evaluationDetails) {
     if (!this.#enabled) return
 
     const counter = this.#getCounter()
     if (!counter) return
 
     const attributes = {
-      'feature_flag.key': hookContext?.flagKey ?? '',
+      'feature_flag.key': flagKey ?? '',
       'feature_flag.result.variant': evaluationDetails?.variant ?? '',
       'feature_flag.result.reason': evaluationDetails?.reason?.toLowerCase() ?? 'unknown',
     }

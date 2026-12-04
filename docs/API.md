@@ -185,8 +185,9 @@ const enabled = await OpenFeature.getClient().getBooleanValue('checkout', false,
 ```
 
 The option defaults to `false`. The provider captures it at construction.
-Only boolean `true` in the merged `dd_evaluation_telemetry_opt_out` context attribute suppresses new evaluation EVP events,
-OpenTelemetry evaluation metrics, and automatic flag span tags. Strings, numbers, null, missing attributes, and false keep existing behavior.
+Only boolean `true` in the merged `dd_evaluation_telemetry_opt_out` context attribute suppresses new evaluation EVP events
+and automatic flag span tags. OpenTelemetry evaluation metrics are still recorded. Strings, numbers, null, missing attributes,
+and false keep existing behavior.
 You can also enable per-subject opt-out with `DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED=true`.
 Explicit configuration takes precedence over this environment variable, including `false`.
 This enables the context parameter; it does not disable evaluation telemetry globally.
