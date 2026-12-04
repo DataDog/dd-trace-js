@@ -199,12 +199,12 @@ describe('AIGuard MCP client tool calls', () => {
         return get(`/mcp/value?sdk=${sdk}&transport=${transport}&value=${value}${query}`)
       }
 
-      it(`gives an in-process server the JSON form of a Date, as AI Guard evaluated it (${sdk})`, async () => {
+      it(`gives an in-process server the Date of the application (${sdk})`, async () => {
         const response = await callValue('in_memory', 'date')
 
         assert.strictEqual(response.status, 200)
-        assert.strictEqual(response.body.result, '"1970-01-01T00:00:00.000Z"')
-        assert.deepStrictEqual((await state()).inProcess, ['in_memory:record:"1970-01-01T00:00:00.000Z"'])
+        assert.strictEqual(response.body.result, 'Date')
+        assert.deepStrictEqual((await state()).inProcess, ['in_memory:record:Date'])
         assert.deepStrictEqual(attributes().map(toolArguments), ['{"value":"1970-01-01T00:00:00.000Z"}'])
       })
 
@@ -230,8 +230,9 @@ describe('AIGuard MCP client tool calls', () => {
       })
 
       it(`sends the checked snapshot when the application changes a value in the check (${sdk})`, async () => {
-        // The server gets the JSON form that AI Guard evaluated. JSON cannot write a BigInt, so the arguments go
-        // unchanged, and the change reaches an in-process server. A JSON transport fails the call.
+        // The server gets the JSON form that AI Guard evaluated, with each exact Date back as a Date. JSON cannot
+        // write a BigInt, so the arguments go unchanged, and the change reaches an in-process server. A JSON
+        // transport fails the call.
         for (const [kind, evaluated] of [
           ['date', '{"value":"1970-01-01T00:00:00.000Z"}'],
           ['buffer', '{"value":{"type":"Buffer","data":[97,98,99]}}'],
@@ -248,7 +249,9 @@ describe('AIGuard MCP client tool calls', () => {
           ['mapsub', '{"value":{}}'],
         ]) {
           const response = await get(`/mcp/change?sdk=${sdk}&kind=${kind}`)
-          const checked = evaluated ? inspect(JSON.parse(evaluated).value) : inspect({ count: 8n })
+          const checked = kind === 'date'
+            ? inspect(new Date(0))
+            : (evaluated ? inspect(JSON.parse(evaluated).value) : inspect({ count: 8n }))
 
           assert.strictEqual(response.status, 200, kind)
           // The server shows the type and the content that it got.
