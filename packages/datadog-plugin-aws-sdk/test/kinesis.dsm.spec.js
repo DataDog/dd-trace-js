@@ -76,6 +76,7 @@ describe('Kinesis', function () {
     describe('DSM Context Propagation', () => {
       let expectedProducerHash
       let expectedConsumerHash
+      let expectedForwardHash
       let nowStub
       let streamNameDSM
 
@@ -101,11 +102,20 @@ describe('Kinesis', function () {
         )
 
         expectedProducerHash = producerHash.readBigUInt64LE(0).toString()
-        expectedConsumerHash = computePathwayHash(
+        const consumerHash = computePathwayHash(
           'test',
           'tester',
           ['direction:in', 'topic:' + streamNameDSM, 'type:kinesis'],
           producerHash,
+          processTagsForHash,
+          containerTagsHash
+        )
+        expectedConsumerHash = consumerHash.readBigUInt64LE(0).toString()
+        expectedForwardHash = computePathwayHash(
+          'test',
+          'tester',
+          ['direction:out', 'topic:' + streamNameDSM, 'type:kinesis'],
+          consumerHash,
           processTagsForHash,
           containerTagsHash
         ).readBigUInt64LE(0).toString()
@@ -153,7 +163,54 @@ describe('Kinesis', function () {
         })
       })
 
+      function assertForwardedPut () {
+        return agent.assertSomeTraces(traces => {
+          const span = traces.flat().find(span =>
+            span.resource.startsWith('putRecord ') && span.meta['pathway.hash'] === expectedForwardHash
+          )
+          assert.ok(span)
+        }, { timeoutMs: 10000 })
+      }
+
+      it('parents a putRecord in a getRecords callback on the received record', done => {
+        assertForwardedPut().then(done, done)
+
+        helpers.putTestRecord(kinesis, streamNameDSM, helpers.dataBuffer, (err, data) => {
+          if (err) return done(err)
+
+          helpers.getTestData(kinesis, streamNameDSM, data, err => {
+            if (err) return done(err)
+
+            helpers.putTestRecord(kinesis, streamNameDSM, helpers.dataBuffer, () => {})
+          })
+        })
+      })
+
       if (promisesSupported) {
+        it('parents a putRecord after an awaited getRecords on the received record', async () => {
+          const actions = (async () => {
+            const put = await callViaPromise(kinesis, 'putRecord', {
+              PartitionKey: id().toString(),
+              Data: helpers.dataBuffer,
+              StreamName: streamNameDSM,
+            })
+            const { ShardIterator } = await callViaPromise(kinesis, 'getShardIterator', {
+              ShardId: put.ShardId,
+              ShardIteratorType: 'AT_SEQUENCE_NUMBER',
+              StartingSequenceNumber: put.SequenceNumber,
+              StreamName: streamNameDSM,
+            })
+            await callViaPromise(kinesis, 'getRecords', { ShardIterator, Limit: 1 })
+            await callViaPromise(kinesis, 'putRecord', {
+              PartitionKey: id().toString(),
+              Data: helpers.dataBuffer,
+              StreamName: streamNameDSM,
+            })
+          })()
+
+          await Promise.all([assertForwardedPut(), actions])
+        })
+
         // Two Limit:1 polls: the first consumer span gets its topic from the stored iterator,
         // the second from the re-keyed NextShardIterator. A broken re-key drops below two.
         it('injects DSM pathway hash on consumer spans across promise-based getRecords polls', async () => {

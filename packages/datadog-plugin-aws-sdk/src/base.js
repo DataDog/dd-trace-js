@@ -11,6 +11,7 @@ const RESPONSE_SKIP_KEYS = new Set(['request', 'requestId', 'error', '$metadata'
 class BaseAwsSdkPlugin extends ClientPlugin {
   static id = 'aws'
   static isPayloadReporter = false
+  static dsmConsumeOperation
 
   /**
    * Append `"<key>": <JSON.stringify(value)>` to a JSON-encoded object
@@ -83,7 +84,13 @@ class BaseAwsSdkPlugin extends ClientPlugin {
         awsService,
       } = ctx
 
-      const parentStore = ctx.parentStore = storage('legacy').getStore()
+      let parentStore = storage('legacy').getStore()
+      if (this.config.dsmEnabled && operation === this.constructor.dsmConsumeOperation) {
+        // The caller resumes after `await` in this store, so it must be one the checkpoint can write to.
+        parentStore = { ...parentStore }
+        storage('legacy').enterWith(parentStore)
+      }
+      ctx.parentStore = parentStore
       const childOf = parentStore?.span
 
       this._parentMap.set(request, parentStore)
@@ -193,6 +200,18 @@ class BaseAwsSdkPlugin extends ClientPlugin {
     this.addBind(`apm:aws:response:start:${this.serviceIdentifier}`, ctx => {
       return this._parentMap.get(ctx.request)
     })
+  }
+
+  /**
+   * @param {object} request
+   * @param {object | undefined} store The store the response callback runs in.
+   * @param {object | undefined} dataStreamsContext
+   */
+  exposeDataStreamsContext (request, store, dataStreamsContext) {
+    if (dataStreamsContext === undefined) return
+    const parentStore = this._parentMap.get(request)
+    if (parentStore) parentStore.dataStreamsContext = dataStreamsContext
+    if (store && store !== parentStore) store.dataStreamsContext = dataStreamsContext
   }
 
   requestInject (span, request) {

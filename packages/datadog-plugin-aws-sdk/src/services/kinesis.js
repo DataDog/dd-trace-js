@@ -33,6 +33,7 @@ class Kinesis extends BaseAwsSdkPlugin {
   static id = 'kinesis'
   static peerServicePrecursors = ['streamname']
   static isPayloadReporter = true
+  static dsmConsumeOperation = 'getRecords'
 
   #shardIteratorStreams = new Map()
 
@@ -100,7 +101,9 @@ class Kinesis extends BaseAwsSdkPlugin {
         // streamName rides the async store on the callback path; the promise path has no
         // such link, so fall back to the iterator the producer returned.
         const streamName = store?.streamName ?? this.#shardIteratorStreams.get(request.params.ShardIterator)
-        this.responseExtractDSMContext(request.operation, request.params, response, span || null, { streamName })
+        const dataStreamsContext =
+          this.responseExtractDSMContext(request.operation, request.params, response, span || null, { streamName })
+        this.exposeDataStreamsContext(request, store, dataStreamsContext)
       }
     }
 
@@ -214,6 +217,7 @@ class Kinesis extends BaseAwsSdkPlugin {
       ? ['direction:in', `topic:${streamName}`, 'type:kinesis']
       : ['direction:in', 'type:kinesis']
 
+    let dataStreamsContext
     for (const record of response.Records) {
       let parsedAttributes
       try {
@@ -224,8 +228,9 @@ class Kinesis extends BaseAwsSdkPlugin {
 
       const payloadSize = getSizeOrZero(record.Data)
       this.tracer.decodeDataStreamsContext(parsedAttributes?._datadog)
-      this.tracer.setCheckpoint(tags, span, payloadSize)
+      dataStreamsContext = this.tracer.setCheckpoint(tags, span, payloadSize)
     }
+    return dataStreamsContext
   }
 
   // AWS-SDK base64-encodes kinesis payloads but also accepts an already

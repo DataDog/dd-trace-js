@@ -57,6 +57,7 @@ describe('Plugin', () => {
       describe('data stream monitoring', () => {
         let expectedProducerHash
         let expectedConsumerHash
+        let expectedForwardHash
         let nowStub
 
         before(() => {
@@ -92,11 +93,20 @@ describe('Plugin', () => {
           )
 
           expectedProducerHash = producerHash.readBigUInt64LE(0).toString()
-          expectedConsumerHash = computePathwayHash(
+          const consumerHash = computePathwayHash(
             'test',
             'tester',
             ['direction:in', 'topic:' + queueNameDSM, 'type:sqs'],
             producerHash,
+            processTagsForHash,
+            containerTagsHash
+          )
+          expectedConsumerHash = consumerHash.readBigUInt64LE(0).toString()
+          expectedForwardHash = computePathwayHash(
+            'test',
+            'tester',
+            ['direction:out', 'topic:' + queueNameDSMConsumerOnly, 'type:sqs'],
+            consumerHash,
             processTagsForHash,
             containerTagsHash
           ).readBigUInt64LE(0).toString()
@@ -194,6 +204,48 @@ describe('Plugin', () => {
                 })(),
               ])
             })
+        }
+
+        function assertForwardedSend () {
+          return agent.assertSomeTraces(traces => {
+            const span = traces.flat().find(span =>
+              span.resource.startsWith('sendMessage ') && span.meta.queuename === queueNameDSMConsumerOnly
+            )
+            assert.ok(span)
+            assert.strictEqual(span.meta['pathway.hash'], expectedForwardHash)
+          })
+        }
+
+        it('Should parent a send in a receive callback on the received message', async () => {
+          await callViaCallback(sqs, 'sendMessage', { MessageBody: 'test DSM', QueueUrl: QueueUrlDsm })
+
+          await Promise.all([
+            assertForwardedSend(),
+            new Promise((resolve, reject) => {
+              sqs.receiveMessage({ QueueUrl: QueueUrlDsm, MessageAttributeNames: ['.*'] }, error => {
+                if (error) return reject(error)
+                callViaCallback(sqs, 'sendMessage', { MessageBody: 'forwarded', QueueUrl: QueueUrlDsmConsumerOnly })
+                  .then(resolve, reject)
+              })
+            }),
+          ])
+        })
+
+        if (promisesSupported) {
+          it('Should parent a send after an awaited receive on the received message', async () => {
+            await callViaPromise(sqs, 'sendMessage', { MessageBody: 'test DSM', QueueUrl: QueueUrlDsm })
+
+            await Promise.all([
+              assertForwardedSend(),
+              (async () => {
+                await callViaPromise(sqs, 'receiveMessage', { QueueUrl: QueueUrlDsm, MessageAttributeNames: ['.*'] })
+                await callViaPromise(sqs, 'sendMessage', {
+                  MessageBody: 'forwarded',
+                  QueueUrl: QueueUrlDsmConsumerOnly,
+                })
+              })(),
+            ])
+          })
         }
 
         it('Should emit DSM stats to the agent when sending a message', done => {
