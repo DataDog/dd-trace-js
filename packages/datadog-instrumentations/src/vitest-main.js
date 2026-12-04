@@ -803,13 +803,16 @@ async function runMainProcessSetup (
     knownTestsResponse,
     skippableSuitesResponse,
     testManagementTestsResponse,
+    modifiedFilesResponse,
   } = await getTestOptimizationRequestResults({
     isKnownTestsEnabled,
     isSuitesSkippingEnabled,
     isTestManagementTestsEnabled,
+    isImpactedTestsEnabled,
     getKnownTests: () => getChannelPromise(knownTestsCh),
     getSkippableSuites: () => getChannelPromise(skippableSuitesCh),
     getTestManagementTests: () => getChannelPromise(testManagementTestsCh),
+    getModifiedFiles: () => getChannelPromise(modifiedFilesCh),
   })
   mergeRequestErrorTags(knownTestsResponse)
   mergeRequestErrorTags(skippableSuitesResponse)
@@ -907,11 +910,11 @@ async function runMainProcessSetup (
   }
 
   if (isImpactedTestsEnabled) {
-    const modifiedFilesResponse = await getChannelPromise(modifiedFilesCh)
-    if (!modifiedFilesResponse || modifiedFilesResponse.err) {
+    const currentModifiedFilesResponse = modifiedFilesResponse || await getChannelPromise(modifiedFilesCh)
+    if (!currentModifiedFilesResponse || currentModifiedFilesResponse.err) {
       log.error('Could not get modified tests.')
     } else {
-      modifiedFiles = modifiedFilesResponse.modifiedFiles
+      modifiedFiles = currentModifiedFilesResponse.modifiedFiles
       impactedTestSuites = getImpactedTestSuites(modifiedFiles)
       shouldSendTestProperties = true
       if (!shouldInstallNoWorkerInit) {
@@ -1907,7 +1910,7 @@ function threadHandler (thread) {
   }
   workerProcesses.add(workerProcess)
   workerProcess.on('message', (message) => {
-    if (message.__tinypool_worker_message__ && message.data) {
+    if (message?.__tinypool_worker_message__ && message.data) {
       handleWorkerReport(message.interprocessCode, message.data)
     }
   })
@@ -2010,7 +2013,7 @@ function getWrappedOn (on) {
     // we modify to intercept our messages to not interfere
     // with vitest's own messages
     arguments[1] = shimmer.wrapFunction(callback, callback => function (message) {
-      if (message.type !== 'Buffer' && Array.isArray(message)) {
+      if (Array.isArray(message) && message.type !== 'Buffer') {
         const [interprocessCode, data] = message
         if (
           handleEfdAdmissionMessage(worker, interprocessCode, data) ||
@@ -2062,7 +2065,7 @@ function handleWorkerReport (interprocessCode, data) {
       newTestsWithDynamicNames,
       attemptToFixExecutions,
     })
-    workerReportTraceCh.publish(data)
+    workerReportTraceCh.publish({ traces: data })
     return true
   }
 

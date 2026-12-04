@@ -71,24 +71,29 @@ class NycPlugin extends CiPlugin {
   handleCoverageReport (rootDir, onDone) {
     const done = onDone || (() => {})
 
-    const libraryConfig = this.readLibraryConfiguration()
-    if (!libraryConfig) {
-      log.debug('Library configuration not found in settings cache')
-      done()
-      return
-    }
+    try {
+      const libraryConfig = this.readLibraryConfiguration()
+      if (!libraryConfig) {
+        log.debug('Library configuration not found in settings cache')
+        done()
+        return
+      }
 
-    if (!libraryConfig.isCoverageReportUploadEnabled) {
-      log.debug('Coverage report upload is not enabled')
-      done()
-      return
-    }
+      if (!libraryConfig.isCoverageReportUploadEnabled) {
+        log.debug('Coverage report upload is not enabled')
+        done()
+        return
+      }
 
-    this.uploadCoverageReports({
-      rootDir,
-      testEnvironmentMetadata: this.testEnvironmentMetadata,
-      onDone: done,
-    })
+      this.uploadCoverageReports({
+        rootDir,
+        testEnvironmentMetadata: this.testEnvironmentMetadata,
+        onDone: done,
+      })
+    } catch (err) {
+      log.debug('Failed to handle coverage report: %s', err.message)
+      done()
+    }
   }
 }
 

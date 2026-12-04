@@ -39,7 +39,9 @@ class AwsLambdaPlugin extends TracingPlugin {
       traceExtractor: context.config?.traceExtractor ?? this.config.traceExtractor,
       decodeAuthorizerContext: context.config?.decodeAuthorizerContext ?? this.config.decodeAuthorizerContext,
     }
-    const extractor = new TraceContextExtractor(this.tracer, config)
+    const wrapperContext = context.wrapperContext
+    const xrayMetadata = wrapperContext && (wrapperContext.xrayMetadata ??= {})
+    const extractor = new TraceContextExtractor(this.tracer, config, xrayMetadata)
     const apply = extracted => {
       context.stepFunctionContext = extracted.stepFunctionContext
       const merge = context.config?.mergeXrayTraces ??
@@ -102,11 +104,9 @@ class AwsLambdaPlugin extends TracingPlugin {
     }
     let meta = {}
     try {
+      meta = getInvocationTags(context.context, context.stepFunctionContext, context.config?.datadogLambdaVersion)
       context.triggerTags = extractTriggerTags(context.event, context.context, parseEventSource(context.event))
-      meta = {
-        ...getInvocationTags(context.context, context.stepFunctionContext, context.config?.datadogLambdaVersion),
-        ...context.triggerTags,
-      }
+      Object.assign(meta, context.triggerTags)
       context.durableFunctionContext = extractDurableFunctionContext(context.event)
     } catch (error) {
       log.debug('Unable to prepare Lambda invocation metadata: %s', error)
@@ -114,20 +114,23 @@ class AwsLambdaPlugin extends TracingPlugin {
     if (context.parent && (context.parentSource === 'event' || context.parentSource === 'xray')) {
       meta['_dd.parent_source'] = context.parentSource
     }
-    const span = this.startSpan('aws.lambda', {
+    const injectLogs = context.config?.injectLogContext ?? context.config?.logInjection ??
+      this.config.injectLogContext ?? this.config.logInjection
+    context.lambdaLogContext = injectLogs ? { active: true } : undefined
+    // Reactivating a span restores its creation store, so include the shared marker before creating it.
+    const span = legacyStorage.run({
+      ...legacyStorage.getStore(),
+      lambdaLogContext: context.lambdaLogContext,
+    }, () => this.startSpan('aws.lambda', {
       childOf: context.inferredSpan?.span || context.parent || null,
       meta,
       kind: 'server',
       resource: functionName,
       service: resolveServiceName(functionName, this.config, context.config),
       type: 'serverless',
-    }, context)
+    }, context))
 
     context.lambdaSpan = span
-    const injectLogs = context.config?.injectLogContext ?? context.config?.logInjection ??
-      this.config.injectLogContext ?? this.config.logInjection
-    context.lambdaLogContext = injectLogs ? { active: true } : undefined
-    context.currentStore.lambdaLogContext = context.lambdaLogContext
     if (injectLogs) {
       try {
         patchConsole(console, getConsoleTraceContext)
@@ -207,15 +210,20 @@ class AwsLambdaPlugin extends TracingPlugin {
         tagObject(context.lambdaSpan, 'function.request', context.event, 0, depth)
         tagObject(context.lambdaSpan, 'function.response', context.result, 0, depth)
       }
+    } catch (error) {
+      log.debug('Unable to capture Lambda payload: %s', error)
+    }
+    try {
       const status = extractHTTPStatusCodeTag(context.triggerTags, context.result, context.isResponseStream)
       if (context.triggerTags) {
         context.triggerTags['http.status_code'] = status
         context.lambdaSpan.setTag('http.status_code', status)
         context.inferredSpan?.span.setTag('http.status_code', status)
       }
+      // TODO: Port AppSec here: API Security needs the tagged status, and 5xx responses must reach the WAF.
       // Preserve the source's inferred-span guard and its early return before Durable tagging.
       if (context.inferredSpan && status?.length === 3 && status.startsWith('5')) {
-        context.lambdaSpan.setTag('error', 1)
+        this.addError(context.error, context.lambdaSpan)
         return
       }
       if (context.durableFunctionContext) context.lambdaSpan.addTags(context.durableFunctionContext)
