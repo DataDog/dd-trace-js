@@ -216,6 +216,24 @@ function createClientServer (info, configuredName) {
 }
 
 /**
+ * Builds the data of a server that the model provider runs, from the label and the URL of its
+ * request tool. The data has no ID and no tools, as for createClientServer.
+ *
+ * @param {unknown} label The server label. Only a non-empty string is a name.
+ * @param {unknown} [url]
+ * @returns {ClientServer|undefined} undefined when the label is not a name.
+ */
+function createProviderServer (label, url) {
+  if (typeof label !== 'string' || label === '') return
+
+  /** @type {ClientServer} */
+  const server = { managed_by: 'provider', transport: 'unknown', name: label }
+  const canonicalUrl = canonicalizeServerUrl(url)
+  if (canonicalUrl) server.url = canonicalUrl
+  return server
+}
+
+/**
  * Returns the key of a server inside one request. Two servers with the same data are the same
  * server for a policy, so they get one entry and one ID.
  *
@@ -279,4 +297,5 @@ class RequestServers {
 module.exports = {
   RequestServers,
   createClientServer,
+  createProviderServer,
 }
