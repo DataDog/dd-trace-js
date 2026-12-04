@@ -37,3 +37,11 @@ jobs:
         if: "!cancelled()"
         with:
           id: ${{ github.job }}-${{ strategy.job-index }}
+
+  test-recoveries:
+    name: ${{ github.workflow }} / Test recoveries
+    needs: [ubuntu]
+    if: "!cancelled() && github.run_attempt != '1'"
+    permissions:
+      contents: read
+    uses: ./.github/workflows/record-test-recoveries.yml

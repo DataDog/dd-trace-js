@@ -17,20 +17,27 @@ runs:
       id: check
       shell: bash
       env:
-        RETENTION_DAYS: >-
-          ${{ (inputs.failed == 'true' || job.status == 'failure' || github.run_attempt != '1') && 14 || 1 }}
+        JOB_MATRIX: ${{ toJSON(matrix) }}
+        OUTCOME: ${{ (inputs.failed == 'true' || job.status == 'failure') && 'failed' || 'passed' }}
       run: |
         count=$(find . -maxdepth 1 -name "*.xml" | wc -l | tr -d ' ')
         echo "has_xml=$([ "$count" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-        echo "retention_days=$RETENTION_DAYS" >> "$GITHUB_OUTPUT"
+        if [ "$count" -gt 0 ]; then
+          printf '%s\n%s\n' "$GITHUB_JOB" "$JOB_MATRIX" > junit-job.txt
+          echo "outcome=$OUTCOME" >> "$GITHUB_OUTPUT"
+        fi
     - if: github.actor != 'dependabot[bot]' && steps.check.outputs.has_xml == 'true'
       id: upload
       continue-on-error: true
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: junit-${{ inputs.id }}-attempt-${{ github.run_attempt }}-check-run-${{ job.check_run_id }}
-        path: "*.xml"
-        retention-days: ${{ steps.check.outputs.retention_days }}
+        name: >-
+          ${{ format('junit-{0}-attempt-{1}-check-run-{2}-{3}', inputs.id,
+          github.run_attempt, job.check_run_id, steps.check.outputs.outcome) }}
+        path: |
+          *.xml
+          junit-job.txt
+        retention-days: 1
     - if: github.actor != 'dependabot[bot]' && steps.check.outputs.has_xml == 'true' && steps.upload.outcome == 'failure'
       shell: bash
       run: sleep 10
@@ -39,6 +46,10 @@ runs:
     - if: github.actor != 'dependabot[bot]' && steps.check.outputs.has_xml == 'true' && steps.upload.outcome == 'failure'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: junit-${{ inputs.id }}-attempt-${{ github.run_attempt }}-check-run-${{ job.check_run_id }}-retry
-        path: "*.xml"
-        retention-days: ${{ steps.check.outputs.retention_days }}
+        name: >-
+          ${{ format('junit-{0}-attempt-{1}-check-run-{2}-{3}-retry', inputs.id,
+          github.run_attempt, job.check_run_id, steps.check.outputs.outcome) }}
+        path: |
+          *.xml
+          junit-job.txt
+        retention-days: 1

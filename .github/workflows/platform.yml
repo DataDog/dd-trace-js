@@ -125,6 +125,22 @@ jobs:
         with:
           id: ${{ github.job }}
 
+  test-recoveries:
+    name: ${{ github.workflow }} / Test recoveries
+    needs:
+      - bun-runtime
+      - core
+      - dd-trace-api
+      - integration
+      - crashtracking
+      - unit-guardrails
+      - integration-guardrails
+      - shimmer
+    if: "!cancelled() && github.run_attempt != '1'"
+    permissions:
+      contents: read
+    uses: ./.github/workflows/record-test-recoveries.yml
+
   dd-trace-api:
     runs-on: ubuntu-latest
     permissions:
