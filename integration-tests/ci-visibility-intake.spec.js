@@ -444,6 +444,41 @@ describe('FakeCiVisIntake.gatherPayloadsUntilChildExit connection drain', () => 
     await Promise.all([clock.tickAsync(1), promise])
     assert.strictEqual(onPayload.callCount, 1)
   })
+
+  it('cancels a pending drain on stop without running the assertion', async () => {
+    await connect()
+    const child = fakeChildProcess()
+    const onPayload = sinon.spy()
+    const unhandledRejections = []
+    const onUnhandledRejection = (reason) => unhandledRejections.push(reason)
+    process.on('unhandledRejection', onUnhandledRejection)
+
+    try {
+      const promise = intake.gatherPayloadsUntilChildExit(
+        child,
+        ({ url }) => url === '/api/v2/citestcycle',
+        onPayload,
+        { gracePeriod: 10_000, hardTimeout: 20_000 }
+      )
+
+      intake.emit('message', { url: '/api/v2/citestcycle', payload: {} })
+      child.simulateExit(0)
+      await clock.tickAsync(1)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(clock.countTimers(), 1, 'only the drain deadline is left')
+
+      await intake.stop()
+      assert.strictEqual(clock.countTimers(), 0)
+      await assert.rejects(promise, /FakeCiVisIntake stopped/)
+
+      await clock.tickAsync(10_000)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(onPayload.callCount, 0)
+      assert.deepStrictEqual(unhandledRejections, [])
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection)
+    }
+  })
 })
 
 describe('FakeCiVisIntake.stop', () => {
