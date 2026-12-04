@@ -34,7 +34,7 @@ let mcpEnabled
  * @param {object} aiguardInstance
  * @param {boolean} block
  * @param {boolean} analyzeStreams
- * @param {boolean} mcp Whether to identify the MCP servers of MCP tool calls.
+ * @param {boolean} [mcp] Whether to identify the MCP servers of MCP tool calls.
  */
 function enable (aiguardInstance, block, analyzeStreams, mcp) {
   if (isEnabled) return
@@ -76,7 +76,8 @@ function getEffectiveRequest ([params, options]) {
   if (typeof body !== 'string' && !isBinary) return body
 
   try {
-    return JSON.parse(isBinary ? utf8Decoder.decode(body) : body)
+    // TextDecoder reads any byte view; its type lists the typed arrays one by one.
+    return JSON.parse(isBinary ? utf8Decoder.decode(/** @type {Uint8Array} */ (body)) : body)
   } catch (error) {
     log.debug('AIGuard: unable to parse the OpenAI request body: %s', error.message)
   }
@@ -139,15 +140,14 @@ function getEvaluateOptions (mcpServers) {
 function onResponses (ctx) {
   const request = captureResponsesRequest(getEffectiveRequest(ctx.arguments), mcpEnabled)
 
-  // A saved prompt can have no input message, and its response is still evaluated.
   const input = getResponsesInputEvaluation(request)
-  if (input) {
-    let inputEvaluation
-    ctx.beforeResult = () => {
-      if (!isEnabled) return
-      inputEvaluation ??= evaluate(ctx, aiguard, [input.messages], getEvaluateOptions(input.mcpServers))
-      return inputEvaluation
-    }
+  if (!input) return
+
+  let inputEvaluation
+  ctx.beforeResult = () => {
+    if (!isEnabled) return
+    inputEvaluation ??= evaluate(ctx, aiguard, [input.messages], getEvaluateOptions(input.mcpServers))
+    return inputEvaluation
   }
 
   // The SDK reads the stream flag from the first argument, whatever body the options send.

@@ -11,7 +11,6 @@ const { FILE_FALLBACK, IMAGE_FALLBACK, stringifyOrEmpty } = require('./utils')
  * @typedef {object} ResponsesRequest What the evaluations of a `responses.create` call read from its request.
  * @property {Array<object>} messages The input messages.
  * @property {HostedServers} [servers] The servers of the input MCP tool calls, when MCP is enabled.
- * @property {boolean} hasTools Whether the request has tools.
  */
 
 const OPENAI_RESPONSE_TOOL_CALL_TYPES = new Set([
@@ -76,11 +75,10 @@ class HostedServers {
    * Returns servers that have referenced the same tool calls, so that the next calls of another
    * evaluation get the IDs that follow.
    *
-   * @param {Map<string, ClientServer>} [serversByLabel] The servers to use instead of these.
    * @returns {HostedServers}
    */
-  fork (serversByLabel = this.#serversByLabel) {
-    const servers = new HostedServers(serversByLabel)
+  fork () {
+    const servers = new HostedServers(this.#serversByLabel)
     for (const [label, name] of this.#calls) servers.reference(label, name)
     return servers
   }
@@ -356,10 +354,9 @@ function getStreamedChatCompletionsOutputMessages (chunks) {
  * @returns {ResponsesRequest}
  */
 function captureResponsesRequest (request, mcpEnabled) {
-  const hasTools = Array.isArray(request?.tools)
   const servers = mcpEnabled ? new HostedServers(collectHostedServers(request?.tools)) : undefined
   const messages = getResponsesInputMessages(request, servers) ?? []
-  return { messages, servers, hasTools }
+  return { messages, servers }
 }
 
 /**
@@ -369,23 +366,21 @@ function captureResponsesRequest (request, mcpEnabled) {
  * @returns {Evaluation|undefined} undefined when the request has no input message.
  */
 function getResponsesInputEvaluation ({ messages, servers }) {
-  if (messages.length) return createEvaluation(messages, servers)
+  return messages.length ? createEvaluation(messages, servers) : undefined
 }
 
 /**
- * Builds the evaluation of a `responses.create` response: the input, then the output. A request
- * without tools, as with a saved prompt, takes its hosted MCP servers from the tools that the
- * response echoes.
+ * Builds the evaluation of a `responses.create` response: the input, then the output.
  *
  * @param {ResponsesRequest} request
  * @param {object|undefined} response The parsed response body.
  * @returns {Evaluation|undefined} undefined when the response has no output message.
  */
-function getResponsesOutputEvaluation ({ messages, servers, hasTools }, response) {
+function getResponsesOutputEvaluation ({ messages, servers }, response) {
   // The input calls first, so that the servers are numbered in the order of the conversation.
-  const outputServers = servers?.fork(hasTools ? undefined : collectHostedServers(response?.tools))
+  const outputServers = servers?.fork()
   const output = getResponsesOutputMessages(response, outputServers)
-  if (output.length) return createEvaluation([...messages, ...output], outputServers)
+  return output.length ? createEvaluation([...messages, ...output], outputServers) : undefined
 }
 
 /**
@@ -413,7 +408,7 @@ function createEvaluation (messages, servers) {
  * Converts one OpenAI reusable prompt variable value to message content.
  *
  * @param {string|object} value
- * @returns {string|Array<{type: string, text?: string, image_url?: {url: string}}>|undefined}
+ * @returns {string|Array<{type: string, text?: string, image_url?: {url: string}}>|void}
  */
 function openAIResponsePromptVariableToMessageContent (value) {
   let part
@@ -499,7 +494,9 @@ function openAIResponseToolOutputToMessage (item) {
  * @returns {string|Array<{type: string, text?: string, image_url?: {url: string}}>}
  */
 function openAIResponseOutputValueToMessageContent (output) {
-  const content = openAIResponseContentToMessageContent(output)
+  const content = openAIResponseContentToMessageContent(
+    /** @type {Parameters<typeof openAIResponseContentToMessageContent>[0]} */ (output)
+  )
   return content ?? stringifyOrEmpty(output)
 }
 
@@ -515,6 +512,7 @@ function openAIResponseContentToMessageContent (content) {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return
 
+  /** @type {Array<{type: string, text?: string, image_url?: {url: string}}>} */
   const parts = []
   let hasImages = false
 
@@ -554,7 +552,7 @@ function openAIResponseContentToMessageContent (content) {
  * Converts an OpenAI image content part to AI Guard image_url content.
  *
  * @param {{image_url?: string|{url?: string}, file_id?: string, url?: string}} part
- * @returns {{type: 'image_url', image_url: {url: string}}|undefined}
+ * @returns {{type: 'image_url', image_url: {url: string}}|void}
  */
 function openAIResponseImageContentPart (part) {
   const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url ?? part.url

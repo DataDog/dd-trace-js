@@ -958,6 +958,21 @@ describe('plugins/util/web', () => {
 
       assert.strictEqual(tags[USER_AGENT_TAG], 'test')
     })
+
+    it('tags response headers that hold several values', () => {
+      const httpConfig = web.normalizeConfig({ headers: ['set-cookie', 'x-multi:custom.multi'] })
+      res.getHeader.withArgs('set-cookie').returns(['a=1', 'b=2'])
+      res.getHeader.withArgs('x-multi').returns(['p', 'q'])
+
+      web.startSpan(tracer, httpConfig, req, res, 'test.request')
+      span = web.root(req)
+      tags = span.context().getTags()
+
+      web.finishAll(web.getContext(req))
+
+      assert.strictEqual(tags[`${HTTP_RESPONSE_HEADERS}.set-cookie`], 'a=1,b=2')
+      assert.strictEqual(tags['custom.multi'], 'p,q')
+    })
   })
 
   describe('normalizeConfig clientIpEnabled', () => {

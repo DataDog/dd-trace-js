@@ -14,7 +14,7 @@ let isEnabled = false
  * @param {boolean} block
  * @param {boolean} analyzeStreamResponses
  * @param {string[]} [disabledIntegrations] The integration names that have no automatic evaluation.
- * @param {boolean} mcpEnabled Whether to identify the MCP servers of MCP tool calls and check MCP SDK tool calls.
+ * @param {boolean} [mcpEnabled] Whether to identify the MCP servers of MCP tool calls and check MCP SDK tool calls.
  */
 function enable (aiguard, block, analyzeStreamResponses, disabledIntegrations = [], mcpEnabled) {
   if (isEnabled) return

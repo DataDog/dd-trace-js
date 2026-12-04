@@ -421,6 +421,28 @@ describe('Config', () => {
     })
   })
 
+  describe('DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED', () => {
+    it('defaults to true', () => {
+      const config = getConfig()
+
+      assert.strictEqual(config.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED, true)
+      assertConfigUpdateContains(updateConfig.firstCall.args[0], [
+        { name: 'DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED', value: true, origin: 'default' },
+      ])
+    })
+
+    it('can be disabled from the environment', () => {
+      process.env.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED = 'false'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED, false)
+      assertConfigUpdateContains(updateConfig.firstCall.args[0], [
+        { name: 'DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED', value: false, origin: 'env_var' },
+      ])
+    })
+  })
+
   it('should accept a circular logger instance without overflowing the stack (issue #8122)', () => {
     // Shape mirrors winston: log methods, transports with a parent back-reference,
     // and stream-state self-references (Transform's _readableState.pipes).
@@ -5392,12 +5414,12 @@ describe('Config', () => {
         const config = getConfig(options)
         assert.strictEqual(config.testOptimization.DD_CODE_COVERAGE_FLAGS, undefined)
       })
-      it('should read code coverage flags from the environment as a string', () => {
+      it('should parse code coverage flags from the environment as an array', () => {
         process.env.DD_CODE_COVERAGE_FLAGS = ' type:unit-tests, ,jvm-21,type:unit-tests, '
         const config = getConfig(options)
-        assert.strictEqual(
+        assert.deepStrictEqual(
           config.testOptimization.DD_CODE_COVERAGE_FLAGS,
-          ' type:unit-tests, ,jvm-21,type:unit-tests, '
+          ['type:unit-tests', 'jvm-21', 'type:unit-tests']
         )
       })
       it('should activate ITR by default', () => {
