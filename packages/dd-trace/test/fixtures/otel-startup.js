@@ -76,9 +76,15 @@ if (process.env.OTEL_STARTUP_EMIT) {
   const { logs } = require('@opentelemetry/api-logs')
   const { metrics } = require('@opentelemetry/api')
   logs.getLogger('startup-test').emit({ body: 'startup-test' })
-  metrics.getMeter('startup-test').createCounter('startup_test_counter').add(1)
+  const meterProvider = metrics.getMeterProvider()
+  meterProvider.getMeter('startup-test').createCounter('startup_test_counter').add(1)
   tracer.trace('startup-test', () => {})
-  process.on('message', () => process.exit(0))
+  meterProvider.shutdown(error => {
+    if (error) {
+      console.error(error)
+      process.exitCode = 1
+    }
+  })
 } else {
   process.exit(0)
 }

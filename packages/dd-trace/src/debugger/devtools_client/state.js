@@ -198,16 +198,17 @@ session.on('Debugger.scriptParsed', ({ params }) => {
         url: params.url,
         sourceMapURL: params.sourceMapURL,
       })
+      // Not a file path: building the source URLs below relies on its percent-encoding
       const dir = dirname(new URL(params.url).pathname)
       let sources
       try {
-        sources = loadSourceMapSync(dir, params.sourceMapURL).sources
+        sources = loadSourceMapSync(params.url, params.sourceMapURL).sources
       } catch (err) {
         if (typeof params.sourceMapURL === 'string' && params.sourceMapURL.startsWith('data:')) {
           log.error('[debugger:devtools_client] could not load inline source map for "%s"', params.url, err)
         } else {
-          log.error('[debugger:devtools_client] could not load source map "%s" from "%s" for "%s"',
-            params.sourceMapURL, dir, params.url, err)
+          log.error('[debugger:devtools_client] could not load source map "%s" for "%s"',
+            params.sourceMapURL, params.url, err)
         }
         return
       }

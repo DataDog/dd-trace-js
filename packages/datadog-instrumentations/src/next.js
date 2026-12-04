@@ -3,6 +3,7 @@
 const { isNativeError } = require('node:util').types
 
 const shimmer = require('../../datadog-shimmer')
+const { getEnvironmentVariable } = require('../../dd-trace/src/config/helper')
 const nomenclature = require('../../dd-trace/src/service-naming')
 const spanEndingHook = require('../../dd-trace/src/opentelemetry/span-ending-hook')
 const {
@@ -22,6 +23,7 @@ const bodyParsedChannel = channel('apm:next:body-parsed')
 const responseJsonChannel = channel('apm:next:response:json')
 const queryParsedChannel = channel('apm:next:query-parsed')
 const backgroundRevalidationChannel = channel('apm:next:request:background-revalidation')
+const routeAddedChannel = channel('apm:next:route:added')
 
 /**
  * @typedef {import('node:http').IncomingMessage & {
@@ -555,11 +557,50 @@ function instrumentRouteModule (RouteModule, wrappers, handleErrors) {
   }
 }
 
+// loadComponents runs on every request, so each page is published once rather than chaining every load.
+const publishedPages = new Set()
+
+/**
+ * @param {string | undefined} page
+ * @param {boolean | undefined} isAppPath
+ */
+function loadedPageKey (page, isAppPath) {
+  return `${isAppPath === true ? 'app' : 'pages'}:${page}`
+}
+
+/** @param {{ page?: string, isAppPath?: boolean, routeModule?: { definition?: object } } | undefined} components */
+function publishLoadedRoute (components) {
+  const routeModule = components?.routeModule
+  publishedPages.add(loadedPageKey(components?.page, components?.isAppPath))
+  routeAddedChannel.publish({
+    page: components?.page,
+    isAppPath: components?.isAppPath,
+    kind: routeModule?.definition?.kind,
+    pathname: routeModule?.definition?.pathname,
+    // Next.js 16 loads route handlers lazily behind a getter, which must not run here.
+    userland: routeModule && Object.getOwnPropertyDescriptor(routeModule, 'userland')?.value,
+  })
+  return components
+}
+
+/** @param {(userland: object) => unknown} onUserlandLoaded */
+function wrapOnUserlandLoaded (onUserlandLoaded) {
+  return function (userland) {
+    const result = onUserlandLoaded.apply(this, arguments)
+    if (routeAddedChannel.hasSubscribers && !this.isDev) {
+      const { kind, pathname } = this.definition ?? {}
+      routeAddedChannel.publish({ isAppPath: true, kind, pathname, userland })
+    }
+    return result
+  }
+}
+
 function instrumentAppRouteRuntime (runtime) {
   instrumentRouteModule(runtime.AppRouteRouteModule, [
     ['prepare', wrapPrepare],
     ['handleResponse', wrapAppRouteHandleResponse],
     ['handle', wrapAppRouteHandle],
+    ['_onUserlandLoaded', wrapOnUserlandLoaded],
   ], true)
   return runtime
 }
@@ -699,6 +740,21 @@ addHook({
   versions: ['>=11.1'],
   file: 'dist/server/serve-static.js',
 }, serveStatic => shimmer.wrap(serveStatic, 'serveStatic', wrapServeStatic, { replaceGetter: true }))
+
+// Production servers load every page and route module at startup (`preloadEntriesOnStart`, on by default from 15).
+addHook({ name: 'next', versions: ['>=15'], file: 'dist/server/load-components.js' }, loadComponents =>
+  shimmer.wrap(loadComponents, 'loadComponents', load => function (options) {
+    const components = load.apply(this, arguments)
+    // Next.js 15.0 omits `options.isDev` and checks NODE_ENV itself in `dist/server/require.js`.
+    if (
+      !routeAddedChannel.hasSubscribers ||
+      (options?.isDev ?? getEnvironmentVariable('NODE_ENV') === 'development') ||
+      publishedPages.has(loadedPageKey(options?.page, options?.isAppPath))
+    ) {
+      return components
+    }
+    return components.then(publishLoadedRoute)
+  }, { replaceGetter: true }))
 
 addHook({
   name: 'next',

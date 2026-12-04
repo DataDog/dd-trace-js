@@ -866,8 +866,8 @@
     ],
     "DD_CODE_COVERAGE_FLAGS": [
       {
-        "implementation": "A",
-        "type": "string",
+        "implementation": "B",
+        "type": "array",
         "default": null,
         "namespace": "testOptimization"
       }
@@ -3247,6 +3247,13 @@
       }
     ],
     "DD_TRACE_GOOGLE_CLOUD_PUBSUB_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "true"
+      }
+    ],
+    "DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED": [
       {
         "implementation": "A",
         "type": "boolean",

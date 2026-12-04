@@ -408,7 +408,7 @@ function createEvaluation (messages, servers) {
  * Converts one OpenAI reusable prompt variable value to message content.
  *
  * @param {string|object} value
- * @returns {string|Array<{type: string, text?: string, image_url?: {url: string}}>|undefined}
+ * @returns {string|Array<{type: string, text?: string, image_url?: {url: string}}>|void}
  */
 function openAIResponsePromptVariableToMessageContent (value) {
   let part
@@ -494,7 +494,9 @@ function openAIResponseToolOutputToMessage (item) {
  * @returns {string|Array<{type: string, text?: string, image_url?: {url: string}}>}
  */
 function openAIResponseOutputValueToMessageContent (output) {
-  const content = openAIResponseContentToMessageContent(output)
+  const content = openAIResponseContentToMessageContent(
+    /** @type {Parameters<typeof openAIResponseContentToMessageContent>[0]} */ (output)
+  )
   return content ?? stringifyOrEmpty(output)
 }
 
@@ -510,6 +512,7 @@ function openAIResponseContentToMessageContent (content) {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return
 
+  /** @type {Array<{type: string, text?: string, image_url?: {url: string}}>} */
   const parts = []
   let hasImages = false
 
@@ -549,7 +552,7 @@ function openAIResponseContentToMessageContent (content) {
  * Converts an OpenAI image content part to AI Guard image_url content.
  *
  * @param {{image_url?: string|{url?: string}, file_id?: string, url?: string}} part
- * @returns {{type: 'image_url', image_url: {url: string}}|undefined}
+ * @returns {{type: 'image_url', image_url: {url: string}}|void}
  */
 function openAIResponseImageContentPart (part) {
   const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url ?? part.url
