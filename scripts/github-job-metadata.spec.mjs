@@ -162,6 +162,25 @@ describe('github-job-metadata', () => {
     })
   })
 
+  it('rejects nonmatching worker logs when ACTIONS_ORCHESTRATION_ID is set', () => {
+    const runnerTemp = join(root, '_work', '_temp')
+    mkdirSync(runnerTemp, { recursive: true })
+    writeFile('actions-runner/cached/2.333.0/_diag/Worker_20261203-100000-utc.log', workerLog({
+      jobId: '111',
+      displayName: 'other-job',
+      orchestrationId: 'plan-1.other.__default',
+    }))
+
+    assert.deepEqual(getGithubJobMetadata({
+      GITHUB_ACTIONS: 'true',
+      RUNNER_TEMP: runnerTemp,
+      ACTIONS_ORCHESTRATION_ID: 'plan-1.missing.__default',
+    }, { fallbackDiagDirs: [] }), {
+      jobId: undefined,
+      jobDisplayName: undefined,
+    })
+  })
+
   it('selects the newest worker log across multiple _diag directories when ACTIONS_ORCHESTRATION_ID is absent', () => {
     const runnerTemp = join(root, '_work', '_temp')
     mkdirSync(runnerTemp, { recursive: true })

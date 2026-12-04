@@ -144,12 +144,25 @@ function parseMetadataFromLog (content) {
  * @returns {{ jobId: string | undefined, jobDisplayName: string | undefined }}
  */
 function readMetadataFromWorkerLogs (logFiles, orchestrationId) {
-  /** @type {{ jobId: string | undefined, jobDisplayName: string | undefined } | undefined} */
-  let fallbackWithJobId
+  if (orchestrationId) {
+    const orchestrationNeedle = JSON.stringify(orchestrationId)
+    for (const filePath of logFiles) {
+      let content
+      try {
+        content = readFileSync(filePath, 'utf8')
+      } catch {
+        continue
+      }
+
+      if (content.includes('"system.orchestrationId"') && content.includes(orchestrationNeedle)) {
+        return parseMetadataFromLog(content)
+      }
+    }
+    return { jobId: undefined, jobDisplayName: undefined }
+  }
+
   /** @type {{ jobId: string | undefined, jobDisplayName: string | undefined } | undefined} */
   let fallbackDisplayOnly
-  const orchestrationNeedle = orchestrationId ? JSON.stringify(orchestrationId) : undefined
-
   for (const filePath of logFiles) {
     let content
     try {
@@ -158,22 +171,12 @@ function readMetadataFromWorkerLogs (logFiles, orchestrationId) {
       continue
     }
 
-    if (orchestrationNeedle && content.includes('"system.orchestrationId"') && content.includes(orchestrationNeedle)) {
-      return parseMetadataFromLog(content)
-    }
-
-    if (!fallbackWithJobId) {
-      const parsed = parseMetadataFromLog(content)
-      if (parsed.jobId) {
-        fallbackWithJobId = parsed
-        if (!orchestrationNeedle) break
-      } else if (parsed.jobDisplayName && !fallbackDisplayOnly) {
-        fallbackDisplayOnly = parsed
-      }
-    }
+    const parsed = parseMetadataFromLog(content)
+    if (parsed.jobId) return parsed
+    if (parsed.jobDisplayName && !fallbackDisplayOnly) fallbackDisplayOnly = parsed
   }
 
-  return fallbackWithJobId ?? fallbackDisplayOnly ?? { jobId: undefined, jobDisplayName: undefined }
+  return fallbackDisplayOnly ?? { jobId: undefined, jobDisplayName: undefined }
 }
 
 /**
