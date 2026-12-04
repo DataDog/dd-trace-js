@@ -926,6 +926,14 @@ declare namespace tracer {
          */
         redactionEnabled?: boolean,
         /**
+         * Whether AI Guard identifies the MCP server of the MCP tool calls it evaluates.
+         * When `false`, MCP tool calls are evaluated as ordinary tool calls.
+         * @default true
+         * @env DD_AI_GUARD_MCP_ENABLED
+         * Programmatic configuration takes precedence over the environment variables listed above.
+         */
+        mcpEnabled?: boolean,
+        /**
          * Max size of the content property set in the meta-struct
          * @env DD_AI_GUARD_MAX_CONTENT_SIZE
          * Programmatic configuration takes precedence over the environment variables listed above.
