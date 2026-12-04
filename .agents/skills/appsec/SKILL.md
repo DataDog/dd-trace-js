@@ -22,7 +22,8 @@ Read the reference for the product you are changing:
 - **No per-request waste.** Parse once and cache by the raw input. Avoid clones and `Object.keys` scans, and give
   every limit constant a stated origin.
 - **Fail open.** A WAF, RASP, IAST, or AI Guard failure never reaches the application, and the application's own
-  error is preserved. `AIGuardAbortError` is the only exception.
+  error is preserved. Intentional blocking errors (`AIGuardAbortError`, `DatadogRaspAbortError`) are the only
+  exceptions.
 - **Own properties only** when walking user payloads.
 - **Decisions stay in the product.** Instrumentation publishes data and exposes an `abortController`. Logic lives in
   `appsec/` or `aiguard/`.
@@ -47,11 +48,12 @@ Read the reference for the product you are changing:
   hops through async context, not by URL or arrival order.
 - SSRF redirects are evaluated when headers arrive. Resolve a relative `Location` against the URL the request
   evaluation used.
-- Libraries wrap the RASP abort error. Walk `cause` to find it.
+- Libraries wrap `DatadogRaspAbortError` in `cause` or ORM-specific own properties (e.g. Sequelize `parent`, TypeORM
+  `driverError`); walk both to find it.
 - Block only the inbound request and its clones, never a request object the app built (`NextRequest`). Check
   `res.headersSent` first.
 - A rejected remote-config payload must be dropped. A kept one has caused an OOM.
-- Standalone ASM stamps `_dd.apm.enabled` on every exported chunk. Telemetry never sends empty tag values.
+- Standalone ASM stamps `_dd.apm.enabled = 0` on every exported span. Telemetry never sends empty tag values.
 
 ## Review
 

@@ -6,7 +6,8 @@ the production rules do.
 
 ## Rules
 
-- Keep the fast path: `if (!ch.start.hasSubscribers && !evaluateCh.hasSubscribers)`. Wrap only when AI Guard is on.
+- Keep the fast path: check `hasSubscribers` on both tracing and intercept channels (e.g. `interceptChannel`,
+  `messagesInterceptChannel`, `modelInterceptChannel`) and wrap only when AI Guard is subscribed.
 - Skip clones when redaction is off.
 - Before adding a framework integration, check whether the framework already calls a supported SDK (for example
   the Vercel AI SDK).

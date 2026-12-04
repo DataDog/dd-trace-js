@@ -1,7 +1,7 @@
 # IAST
 
-Code: `src/appsec/iast/`. The rewriter (`taint-tracking/rewriter*.js`) rewrites user code to call
-`csi-methods.js`, and taint state lives in `@datadog/native-iast-taint-tracking`.
+Code: `src/appsec/iast/`. The rewriters (`taint-tracking/rewriter.js`, `taint-tracking/rewriter-esm.mjs`) rewrite
+user code to call `taint-tracking/csi-methods.js`, and taint state lives in `@datadog/native-iast-taint-tracking`.
 
 ## Rules
 
