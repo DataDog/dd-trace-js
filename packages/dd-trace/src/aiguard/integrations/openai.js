@@ -36,7 +36,7 @@ let mcpEnabled
  * @param {object} aiguardInstance
  * @param {boolean} block
  * @param {boolean} analyzeStreams
- * @param {boolean} mcp Whether to identify the MCP servers of MCP tool calls, and to link function
+ * @param {boolean} [mcp] Whether to identify the MCP servers of MCP tool calls, and to link function
  *   tools to the MCP tools that a client listed.
  */
 function enable (aiguardInstance, block, analyzeStreams, mcp) {
@@ -79,7 +79,8 @@ function getEffectiveRequest ([params, options]) {
   if (typeof body !== 'string' && !isBinary) return body
 
   try {
-    return JSON.parse(isBinary ? utf8Decoder.decode(body) : body)
+    // TextDecoder reads any byte view; its type lists the typed arrays one by one.
+    return JSON.parse(isBinary ? utf8Decoder.decode(/** @type {Uint8Array} */ (body)) : body)
   } catch (error) {
     log.debug('AIGuard: unable to parse the OpenAI request body: %s', error.message)
   }
@@ -108,7 +109,7 @@ function getResponsesFunction (tool) {
  * @returns {import('../mcp').McpToolLink|undefined}
  */
 function getMcpLink (ctx, request, getFunction) {
-  if (mcpEnabled) return linkMcpTools(request?.tools, getFunction, ctx)
+  return mcpEnabled ? linkMcpTools(request?.tools, getFunction, ctx) : undefined
 }
 
 /**
@@ -175,15 +176,14 @@ function onResponses (ctx) {
   const link = getMcpLink(ctx, effectiveRequest, getResponsesFunction)
   const request = captureResponsesRequest(effectiveRequest, mcpEnabled, link)
 
-  // A saved prompt can have no input message, and its response is still evaluated.
   const input = getResponsesInputEvaluation(request)
-  if (input) {
-    let inputEvaluation
-    ctx.beforeResult = () => {
-      if (!isEnabled) return
-      inputEvaluation ??= evaluateEach(ctx, [input])
-      return inputEvaluation
-    }
+  if (!input) return
+
+  let inputEvaluation
+  ctx.beforeResult = () => {
+    if (!isEnabled) return
+    inputEvaluation ??= evaluateEach(ctx, [input])
+    return inputEvaluation
   }
 
   // The SDK reads the stream flag from the first argument, whatever body the options send.
