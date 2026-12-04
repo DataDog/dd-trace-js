@@ -1,8 +1,10 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
 const os = require('node:os')
+const path = require('node:path')
 
 const { describe, it, beforeEach, afterEach, before, after } = require('mocha')
 const sinon = require('sinon')
@@ -27,9 +29,12 @@ describe('git_metadata', () => {
   ]
 
   const temporaryPackFile = `${os.tmpdir()}/1111-87ce64f636853fbebc05edfcefe9cccc28a7968b.pack`
+  const temporaryIdxFile = `${os.tmpdir()}/1111-87ce64f636853fbebc05edfcefe9cccc28a7968b.idx`
   const secondTemporaryPackFile = `${os.tmpdir()}/1111-cc424c261da5e261b76d982d5d361a023556e2aa.pack`
+  const secondTemporaryIdxFile = `${os.tmpdir()}/1111-cc424c261da5e261b76d982d5d361a023556e2aa.idx`
 
   let getLatestCommitsStub
+  let hasGitRepositoryStub
   let getRepositoryUrlStub
   let getCommitsRevListStub
   let generatePackFilesForCommitsStub
@@ -39,21 +44,23 @@ describe('git_metadata', () => {
   let fakeConfig
 
   before(() => {
-    fs.writeFileSync(temporaryPackFile, '')
-    fs.writeFileSync(secondTemporaryPackFile, '')
     // The retry test uses nock; disableNetConnect ensures escaped requests fail
     // immediately rather than hanging for the 15 s request timeout.
     nock.disableNetConnect()
   })
 
   after(() => {
-    fs.unlinkSync(temporaryPackFile)
-    fs.unlinkSync(secondTemporaryPackFile)
     nock.enableNetConnect()
   })
 
   beforeEach(() => {
+    fs.writeFileSync(temporaryPackFile, '')
+    fs.writeFileSync(temporaryIdxFile, '')
+    fs.writeFileSync(secondTemporaryPackFile, '')
+    fs.writeFileSync(secondTemporaryIdxFile, '')
+
     getLatestCommitsStub = sinon.stub().returns(latestCommits)
+    hasGitRepositoryStub = sinon.stub().returns(true)
     getCommitsRevListStub = sinon.stub().returns(latestCommits)
     getRepositoryUrlStub = sinon.stub().returns('git@github.com:DataDog/dd-trace-js.git')
     isShallowRepositoryStub = sinon.stub().returns(false)
@@ -72,6 +79,7 @@ describe('git_metadata', () => {
 
     const gitStubs = {
       getLatestCommits: getLatestCommitsStub,
+      hasGitRepository: hasGitRepositoryStub,
       getRepositoryUrl: getRepositoryUrlStub,
       generatePackFilesForCommits: generatePackFilesForCommitsStub,
       getCommitsRevList: getCommitsRevListStub,
@@ -103,6 +111,10 @@ describe('git_metadata', () => {
   })
 
   afterEach(() => {
+    fs.rmSync(temporaryPackFile, { force: true })
+    fs.rmSync(temporaryIdxFile, { force: true })
+    fs.rmSync(secondTemporaryPackFile, { force: true })
+    fs.rmSync(secondTemporaryIdxFile, { force: true })
     nock.cleanAll()
   })
 
@@ -147,33 +159,157 @@ describe('git_metadata', () => {
         if (recovery === 'available' && sha === selected) getLatestCommitsStub.returns(expected)
       })
       requestStub.onCall(0).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
-      requestStub.onCall(1).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
-      requestStub.onCall(2).callsArgWith(2, null, '', 204)
+      if (recovery === 'disabled') {
+        requestStub.onCall(1).callsArgWith(2, null, '', 204)
+      } else {
+        requestStub.onCall(1).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
+        requestStub.onCall(2).callsArgWith(2, null, '', 204)
+      }
 
       gitMetadata.sendGitMetadata(new URL('https://api.test.com'), { isEvpProxy: false }, '', (err) => {
         assert.strictEqual(err, null)
-        assert.deepStrictEqual(JSON.parse(requestStub.getCall(1).args[0]).data.map(({ id }) => id), expected)
+        const searchCallIndex = recovery === 'disabled' ? 0 : 1
+        assert.deepStrictEqual(
+          JSON.parse(requestStub.getCall(searchCallIndex).args[0]).data.map(({ id }) => id),
+          expected
+        )
         sinon.assert.calledOnceWithExactly(generatePackFilesForCommitsStub, expected, process.cwd())
-        if (recovery === 'disabled') sinon.assert.notCalled(unshallowRepositoryStub)
-        else sinon.assert.calledOnceWithExactly(unshallowRepositoryStub, false, selected, process.cwd())
+        if (recovery === 'disabled') {
+          sinon.assert.notCalled(unshallowRepositoryStub)
+          sinon.assert.notCalled(isShallowRepositoryStub)
+          sinon.assert.calledOnce(getLatestCommitsStub)
+          sinon.assert.calledTwice(requestStub)
+        } else {
+          sinon.assert.calledOnceWithExactly(unshallowRepositoryStub, false, selected, process.cwd())
+          sinon.assert.calledThrice(requestStub)
+        }
         done()
       }, selected)
     })
   }
 
-  it('should not unshallow if the parameter to enable unshallow is false', (done) => {
+  it('should not unshallow or re-query commits if unshallow is disabled', (done) => {
     fakeConfig.testOptimization.DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED = false
     requestStub.onCall(0).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
-    requestStub.onCall(1).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
-    requestStub.onCall(2).callsArgWith(2, null, '', 204)
+    requestStub.onCall(1).callsArgWith(2, null, '', 204)
 
     isShallowRepositoryStub.returns(true)
     gitMetadata.sendGitMetadata(new URL('https://api.test.com'), { isEvpProxy: false }, '', (err) => {
       sinon.assert.notCalled(unshallowRepositoryStub)
+      sinon.assert.notCalled(isShallowRepositoryStub)
+      sinon.assert.calledOnce(getLatestCommitsStub)
       assert.strictEqual(err, null)
-      sinon.assert.calledThrice(requestStub)
+      sinon.assert.calledTwice(requestStub)
+      assert.match(requestStub.getCall(0).args[1].path, /\/api\/v2\/git\/repository\/search_commits/)
+      assert.match(requestStub.getCall(1).args[1].path, /\/api\/v2\/git\/repository\/packfile/)
       done()
     })
+  })
+
+  it('cleans up generated pack and idx files after successful upload', (done) => {
+    requestStub.onCall(0).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
+    requestStub.onCall(1).callsArgWith(2, null, '', 204)
+    requestStub.onCall(2).callsArgWith(2, null, '', 204)
+    generatePackFilesForCommitsStub.returns([temporaryPackFile, secondTemporaryPackFile])
+
+    gitMetadata.sendGitMetadata(new URL('https://api.test.com'), { isEvpProxy: false }, '', (err) => {
+      assert.strictEqual(err, null)
+      assert.strictEqual(fs.existsSync(temporaryPackFile), false)
+      assert.strictEqual(fs.existsSync(temporaryIdxFile), false)
+      assert.strictEqual(fs.existsSync(secondTemporaryPackFile), false)
+      assert.strictEqual(fs.existsSync(secondTemporaryIdxFile), false)
+      done()
+    })
+  })
+
+  it('cleans up all generated pack and idx files even when an upload fails', (done) => {
+    requestStub.onCall(0).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
+    requestStub.onCall(1).callsArgWith(2, Object.assign(new Error('502 Bad Gateway'), { status: 502 }), null, 502)
+    generatePackFilesForCommitsStub.returns([temporaryPackFile, secondTemporaryPackFile])
+
+    gitMetadata.sendGitMetadata(new URL('https://api.test.com'), { isEvpProxy: false }, '', (err) => {
+      assert.match(err.message, /Could not upload packfiles: status code 502/)
+      assert.strictEqual(fs.existsSync(temporaryPackFile), false)
+      assert.strictEqual(fs.existsSync(temporaryIdxFile), false)
+      assert.strictEqual(fs.existsSync(secondTemporaryPackFile), false)
+      assert.strictEqual(fs.existsSync(secondTemporaryIdxFile), false)
+      done()
+    })
+  })
+
+  it('keeps concurrent packfile uploads isolated so one failure cannot delete another run\'s packs', async () => {
+    const isolatedTmpDir = fs.mkdtempSync(`${os.tmpdir()}/dd-git-pack-concurrent-`)
+    const packCallbacks = []
+    const concurrentRequestStub = sinon.stub().callsFake((_payload, options, callback) => {
+      if (options.path.endsWith('/search_commits')) {
+        callback(null, JSON.stringify({ data: [] }), 200)
+        return
+      }
+      packCallbacks.push(callback)
+    })
+
+    const randomStub = sinon.stub(Math, 'random').returns(0.5)
+    const tmpdirStub = sinon.stub(os, 'tmpdir').returns(isolatedTmpDir)
+
+    try {
+      const gitUtil = proxyquire('../../../../src/plugins/util/git', {
+        'node:child_process': {
+          execFileSync: (_cmd, args) => {
+            const targetPath = args[args.length - 1]
+            for (const sha of latestCommits) {
+              fs.writeFileSync(`${targetPath}-${sha}.pack`, `pack-${sha}`)
+              fs.writeFileSync(`${targetPath}-${sha}.idx`, `idx-${sha}`)
+            }
+            return Buffer.from(`${latestCommits.join('\n')}\n`)
+          },
+        },
+      })
+
+      const concurrentGitMetadata = proxyquire('../../../../src/ci-visibility/exporters/git/git_metadata', {
+        '../../../config': () => fakeConfig,
+        '../../../exporters/common/request': concurrentRequestStub,
+        '../../../plugins/util/git': {
+          getLatestCommits: getLatestCommitsStub,
+          getRepositoryUrl: getRepositoryUrlStub,
+          getCommitsRevList: getCommitsRevListStub,
+          generatePackFilesForCommits: gitUtil.generatePackFilesForCommits,
+          isShallowRepository: isShallowRepositoryStub,
+          unshallowRepository: unshallowRepositoryStub,
+          fetchHeadCommitSha: fetchHeadCommitShaStub,
+          isGitAvailable: () => true,
+        },
+      })
+
+      const runA = new Promise(resolve => {
+        concurrentGitMetadata.sendGitMetadata(
+          new URL('https://api.test.com'), { isEvpProxy: false }, '', resolve
+        )
+      })
+      const runB = new Promise(resolve => {
+        concurrentGitMetadata.sendGitMetadata(
+          new URL('https://api.test.com'), { isEvpProxy: false }, '', resolve
+        )
+      })
+
+      assert.strictEqual(packCallbacks.length, 2)
+      // Fail run A's first pack upload, triggering cleanup of run A's packfiles while run B is in flight.
+      packCallbacks[0](Object.assign(new Error('502 Bad Gateway'), { status: 502 }), null, 502)
+      const errA = await runA
+      assert.match(errA.message, /Could not upload packfiles: status code 502/)
+
+      // Complete run B's first and second pack uploads; run B's files must still exist until B finishes.
+      packCallbacks[1](null, '', 204)
+      assert.strictEqual(packCallbacks.length, 3)
+      packCallbacks[2](null, '', 204)
+
+      const errB = await runB
+      assert.strictEqual(errB, null)
+      assert.deepStrictEqual(fs.readdirSync(isolatedTmpDir), [])
+    } finally {
+      randomStub.restore()
+      tmpdirStub.restore()
+      fs.rmSync(isolatedTmpDir, { recursive: true, force: true })
+    }
   })
 
   it('should request to /api/v2/git/repository/search_commits and /api/v2/git/repository/packfile', (done) => {
@@ -512,6 +648,101 @@ describe('git_metadata', () => {
     })
   })
 
+  it('returns ERR_GIT_COMMIT_UNAVAILABLE immediately when gitRoot is not a git repository', (done) => {
+    hasGitRepositoryStub.returns(false)
+    const onHistoryReady = sinon.spy()
+
+    gitMetadata.sendGitMetadata(
+      new URL('https://api.test.com'),
+      { isEvpProxy: false },
+      'https://github.com/DataDog/dd-trace-js.git',
+      (err) => {
+        assert.strictEqual(err?.code, 'ERR_GIT_COMMIT_UNAVAILABLE')
+        sinon.assert.calledOnce(onHistoryReady)
+        sinon.assert.calledOnceWithExactly(hasGitRepositoryStub, '/non-git-dir')
+        sinon.assert.notCalled(getRepositoryUrlStub)
+        sinon.assert.notCalled(getLatestCommitsStub)
+        sinon.assert.notCalled(isShallowRepositoryStub)
+        sinon.assert.notCalled(unshallowRepositoryStub)
+        sinon.assert.notCalled(fetchHeadCommitShaStub)
+        sinon.assert.notCalled(requestStub)
+        done()
+      },
+      'a'.repeat(40),
+      '/non-git-dir',
+      onHistoryReady
+    )
+  })
+
+  for (const mode of ['bare', 'inside-git-dir']) {
+    it(`uploads history from a readable repository without a worktree (${mode})`, async () => {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), `dd-trace-upload-${mode}-`))
+      const logError = sinon.spy()
+      const uploadRequestStub = sinon.stub()
+      uploadRequestStub.onCall(0).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
+      uploadRequestStub.onCall(1).callsArgWith(2, null, '', 204)
+
+      try {
+        const repoPath = path.join(directory, mode === 'bare' ? 'repo.git' : 'checkout')
+        const initFlags = mode === 'bare' ? ['init', '--bare', repoPath] : ['init', repoPath]
+        const nowSeconds = Math.floor(Date.now() / 1000)
+        execFileSync('git', initFlags, { stdio: 'pipe' })
+        execFileSync('git', ['remote', 'add', 'origin', 'https://example.com/org/repo.git'], {
+          cwd: repoPath,
+          stdio: 'pipe',
+        })
+        execFileSync('git', ['fast-import', '--quiet'], {
+          cwd: repoPath,
+          stdio: 'pipe',
+          input: `commit refs/heads/main
+mark :1
+author Repo Author <author@example.com> ${nowSeconds} +0000
+committer Repo Committer <committer@example.com> ${nowSeconds} +0000
+data 11
+bare commit
+M 100644 inline README.md
+data 5
+hello
+`,
+        })
+        execFileSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/main'], { cwd: repoPath, stdio: 'pipe' })
+        const commitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoPath, stdio: 'pipe' }).toString().trim()
+        const targetDir = mode === 'bare' ? repoPath : path.join(repoPath, '.git')
+
+        const realGit = proxyquire('../../../../src/plugins/util/git', {
+          '../../log': { error: logError, debug: sinon.spy(), warn: sinon.spy() },
+          os: { tmpdir: () => directory },
+        })
+        const realGitMetadata = proxyquire('../../../../src/ci-visibility/exporters/git/git_metadata', {
+          '../../../plugins/util/git': realGit,
+          '../../../config': () => fakeConfig,
+          '../../../exporters/common/request': uploadRequestStub,
+          '../../../log': { error: logError, debug: sinon.spy(), warn: sinon.spy() },
+        })
+
+        const err = await new Promise((resolve) => {
+          realGitMetadata.sendGitMetadata(
+            new URL('https://api.test.com'),
+            { isEvpProxy: false },
+            undefined,
+            resolve,
+            commitSha,
+            targetDir
+          )
+        })
+
+        assert.strictEqual(err, null)
+        sinon.assert.calledTwice(uploadRequestStub)
+        const searchBody = JSON.parse(uploadRequestStub.getCall(0).args[0])
+        assert.strictEqual(searchBody.meta.repository_url, 'https://example.com/org/repo.git')
+        assert.deepStrictEqual(searchBody.data, [{ id: commitSha, type: 'commit' }])
+        sinon.assert.notCalled(logError)
+      } finally {
+        fs.rmSync(directory, { recursive: true, force: true })
+      }
+    })
+  }
+
   it('should retry if backend temporarily fails', (done) => {
     // This test exercises request.js retry logic end-to-end, so it uses the
     // real request module (gitMetadataWithFastRequest) backed by nock.
@@ -604,5 +835,39 @@ describe('git_metadata', () => {
         assert.strictEqual(repositoryUrl, 'https://datadog.com')
         done()
       })
+  })
+
+  it('notifies onHistoryReady right after unshallowing before subsequent upload requests finish', () => {
+    isShallowRepositoryStub.returns(true)
+    const events = []
+    unshallowRepositoryStub.callsFake(() => {
+      events.push('unshallow')
+    })
+    let finishSecondSearch
+    requestStub.onCall(0).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
+    requestStub.onCall(1).callsFake((_body, _opts, cb) => {
+      events.push('second-search-started')
+      finishSecondSearch = () => cb(null, JSON.stringify({ data: ['commit1', 'commit2'] }), 200)
+    })
+
+    let uploadFinished = false
+    gitMetadata.sendGitMetadata(
+      new URL('https://api.test.com'),
+      { isEvpProxy: false },
+      '',
+      () => {
+        uploadFinished = true
+      },
+      undefined,
+      undefined,
+      () => {
+        events.push('history-ready')
+      }
+    )
+
+    assert.strictEqual(uploadFinished, false)
+    assert.deepStrictEqual(events, ['unshallow', 'history-ready', 'second-search-started'])
+    finishSecondSearch()
+    assert.strictEqual(uploadFinished, true)
   })
 })
