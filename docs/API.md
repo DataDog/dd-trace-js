@@ -73,6 +73,64 @@ Catch `ConfigurationFetchError` to handle loading failures using its `code` and 
 Use `require('dd-trace/openfeature/rules-based')` for CommonJS or named imports from
 `dd-trace/openfeature/rules-based.js` for native Node.js ESM.
 
+<h2 id="feature-flag-core-provider">Feature Flag Core Provider</h2>
+
+`DatadogCoreProvider` evaluates a supplied rules-based or precomputed configuration without fetching or polling.
+It is ready immediately after synchronous OpenFeature registration. Configuration replacement is explicit;
+an invalid replacement throws and leaves the active configuration unchanged.
+
+```javascript
+const { OpenFeature } = require('@openfeature/server-sdk')
+const { DatadogCoreProvider, configurationFromString } = require('dd-trace/openfeature/rules-based')
+
+const provider = new DatadogCoreProvider({ configuration: configurationFromString(wire) })
+OpenFeature.setProvider('local', provider)
+const enabled = await OpenFeature.getClient('local').getBooleanValue('checkout', false, context)
+
+// After fetching an update separately:
+provider.setConfiguration(nextConfiguration)
+```
+
+The rules-based entrypoint also exports `configurationFromRulesBinary` and `precomputeConfiguration`.
+The default `dd-trace/openfeature` entrypoint exports the protobuf-free `configurationFromString`,
+`configurationToString`, `getPrecomputedContext`, and `fetchPrecomputedConfiguration` helpers.
+Fetch helpers use their explicit options, not tracer credentials or environment variables.
+
+### Optional tracking
+
+The core provider installs no tracking. Initialize the tracer first, then explicitly create and initialize the
+tracking controllers you need. Controllers reuse the tracer's exposure deduplication, evaluation aggregation,
+privacy settings, and delivery routes. They do not fetch flag configuration.
+
+```javascript
+const tracer = require('dd-trace').init({ experimental: { flaggingProvider: { enabled: false } } })
+const { OpenFeature } = require('@openfeature/server-sdk')
+const {
+  DatadogCoreProvider,
+  createDatadogExposureLoggingHook,
+  createDatadogEvaluationLoggingHook,
+  composeDatadogTrackingHooks,
+} = require('dd-trace/openfeature/rules-based')
+
+const tracking = composeDatadogTrackingHooks(
+  createDatadogExposureLoggingHook(),
+  createDatadogEvaluationLoggingHook()
+)
+tracking.initialize()
+const provider = new DatadogCoreProvider({ configuration, ...tracking.providerOptions })
+provider.hooks.push(...tracking.hooks)
+OpenFeature.setProvider('tracked', provider)
+
+// When the application no longer needs this provider's tracking:
+tracking.shutdown()
+```
+
+Register these hooks once on their provider, not globally or on unrelated clients. Spread `providerOptions`
+without replacing its exposure cache or dependency state. The controller owns its writers and cache;
+closing the provider does not close tracking. `shutdown()` stops accepting events and requests a bounded drain;
+it is not an upload receipt. Tracking factories are exported from `/rules-based` to keep the default
+entrypoint's file-traced dependency tree free of the rules decoder.
+
 <h2 id="feature-flag-exposure-logging">Feature Flag Exposure Logging</h2>
 
 Built-in Datadog exposure logging is enabled by default (`DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED=true`).

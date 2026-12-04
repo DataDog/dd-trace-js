@@ -30,10 +30,11 @@ if (NODE_MAJOR < 20) {
 const { nodeFileTrace } = require('@vercel/nft')
 
 describe('OpenFeature file tracing', () => {
-  it('traces standalone rules helpers without the provider or tracer', async function () {
+  it('traces rules building blocks and optional tracking without the tracer proxy', async function () {
     this.timeout(30000)
     const { fileList } = await nodeFileTrace([path.join(repoRoot, 'openfeature/rules-based.js')], { base: repoRoot })
-    assert.ok(!fileList.has('vendor/dist/@datadog/openfeature-node-server/index.js'))
+    assert.ok(fileList.has('vendor/dist/@datadog/openfeature-node-server/index.js'))
+    assert.ok(fileList.has('packages/dd-trace/src/openfeature/tracking-hooks.js'))
     assert.ok(fileList.has(rulesBundle))
     assert.ok(!fileList.has('packages/dd-trace/src/proxy.js'))
   })

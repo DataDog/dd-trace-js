@@ -17,6 +17,35 @@ function attrs (context) {
 }
 
 describe('flag evaluation context snapshot', () => {
+  it('excludes assignment credentials before traversing context and at the queue validation boundaries', () => {
+    const token = { private: 'credential-canary' }
+    token.self = token
+    for (const value of ['credential-canary', token]) {
+      const result = snapshotEvaluationContext({ dd_assignment_token: value, plan: 'pro' })
+      assert.deepStrictEqual({ ...result.attrs }, { plan: 'pro' })
+      assert.strictEqual(result.reasons.size, 0)
+    }
+    const input = { plan: 'pro', 'dd_assignment_token.secret': 'credential-canary' }
+    Object.defineProperty(input, 'dd_assignment_token', {
+      enumerable: true,
+      get () { throw new Error('Credentials must not be read') },
+    })
+    assert.deepStrictEqual(attrs(input), { plan: 'pro' })
+    assert.deepStrictEqual({ ...validateContextSnapshot(input) }, { plan: 'pro' })
+    assert.deepStrictEqual(validatedContextEntries(input), [['plan', 'pro']])
+  })
+
+  for (const position of ['first', 'last']) {
+    it(`does not charge reserved fields against the root field budget (${position})`, () => {
+      const fields = Object.fromEntries(Array.from({ length: 256 }, (_, index) => ['field' + index, index]))
+      const reserved = { targetingKey: 'subject', dd_assignment_token: 'credential-canary' }
+      const context = position === 'first' ? { ...reserved, ...fields } : { ...fields, ...reserved }
+      const result = snapshotEvaluationContext(context)
+      assert.deepStrictEqual({ ...result.attrs }, fields)
+      assert.strictEqual(result.reasons.size, 0)
+    })
+  }
+
   it('builds sorted scalar identity entries without invoking caller behavior', () => {
     const snapshot = Object.assign(Object.create(null), {
       z: null,
