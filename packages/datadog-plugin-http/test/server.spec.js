@@ -4,6 +4,7 @@ const assert = require('node:assert/strict')
 const { once } = require('node:events')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
+const semver = require('semver')
 const sinon = require('sinon')
 
 const { assertObjectContains } = require('../../../integration-tests/helpers')
@@ -263,10 +264,10 @@ describe('Plugin', () => {
             const span = tracer.scope().active()
 
             req.on('close', () => {
-              // Newer Node.js versions keep the request's context for 'close'; older ones run it without a span.
+              // Node.js 26.9.0 and later keep the request's context for 'close'; older versions run it without one.
               // Compare with `ok` so a mismatch fails fast instead of diffing whole span objects.
-              const active = tracer.scope().active()
-              assert.ok(active === null || active === span, 'close event ran in an unexpected scope')
+              const expected = semver.gte(process.versions.node, '26.9.0') ? span : null
+              assert.ok(tracer.scope().active() === expected, 'close event ran in an unexpected scope')
               done()
             })
           }
