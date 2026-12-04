@@ -45,7 +45,6 @@ const sessionPropagation = require('./session-propagation')
  *   language_name: 'nodejs',
  *   language_version: string,
  *   runtime_name: 'nodejs' | 'bun',
- *   runtime_version: string,
  *   process_tags: typeof processTags.tagsObject
  * }} TelemetryApplication
  */
@@ -218,30 +217,26 @@ function flush () {
 }
 
 /**
- * @returns {{ runtime_name: 'nodejs' | 'bun', runtime_version: string }}
- */
-function getRuntimeInfo () {
-  if (process.versions.bun) {
-    return { runtime_name: 'bun', runtime_version: process.versions.bun }
-  }
-  return { runtime_name: 'nodejs', runtime_version: process.versions.node }
-}
-
-/**
  * @param {import('../config/config-base')} config
  * @returns {TelemetryApplication}
  */
 function createAppObject (config) {
-  return {
+  /** @type {TelemetryApplication} */
+  const appObject = {
     service_name: config.service,
     env: config.env,
     service_version: config.version,
     tracer_version: tracerVersion,
     language_name: 'nodejs',
+    runtime_name: 'nodejs',
     language_version: process.versions.node,
-    ...getRuntimeInfo(),
     process_tags: processTags.tagsObject,
   }
+  if (process.versions.bun) {
+    appObject.runtime_name = 'bun'
+    appObject.language_version = process.versions.bun
+  }
+  return appObject
 }
 
 /**

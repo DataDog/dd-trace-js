@@ -1445,7 +1445,7 @@ describe('Telemetry runtime detection', () => {
     assert.strictEqual(application.language_name, 'nodejs')
     assert.strictEqual(application.language_version, process.versions.node)
     assert.strictEqual(application.runtime_name, 'nodejs')
-    assert.strictEqual(application.runtime_version, process.versions.node)
+    assert.strictEqual(application.runtime_version, undefined)
   })
 
   it('reports bun runtime when process.versions.bun is set', () => {
@@ -1454,9 +1454,9 @@ describe('Telemetry runtime detection', () => {
     const application = captureApplication()
 
     assert.strictEqual(application.language_name, 'nodejs')
-    assert.strictEqual(application.language_version, process.versions.node)
+    assert.strictEqual(application.language_version, '1.4.4')
     assert.strictEqual(application.runtime_name, 'bun')
-    assert.strictEqual(application.runtime_version, '1.4.4')
+    assert.strictEqual(application.runtime_version, undefined)
   })
 })
 
@@ -1510,7 +1510,6 @@ async function testSeq (seqId, reqType, validatePayload) {
       language_name: 'nodejs',
       language_version: process.versions.node,
       runtime_name: 'nodejs',
-      runtime_version: process.versions.node,
     },
     host,
   })
