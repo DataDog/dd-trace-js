@@ -5,6 +5,10 @@ inputs:
   id:
     description: Unique identifier for these artifacts — include all matrix variables for matrix jobs
     required: true
+  failed:
+    description: Whether an enclosing composite action has failed
+    # The runner evaluates defaults in the caller's context before starting this composite.
+    default: ${{ github.action_status == 'failure' && 'true' || 'false' }}
 
 runs:
   using: composite
@@ -12,25 +16,40 @@ runs:
     - if: github.actor != 'dependabot[bot]'
       id: check
       shell: bash
+      env:
+        JOB_MATRIX: ${{ toJSON(matrix) }}
+        OUTCOME: ${{ (inputs.failed == 'true' || job.status == 'failure') && 'failed' || 'passed' }}
       run: |
         count=$(find . -maxdepth 1 -name "*.xml" | wc -l | tr -d ' ')
         echo "has_xml=$([ "$count" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+        if [ "$count" -gt 0 ]; then
+          printf '%s\n%s\n' "$GITHUB_JOB" "$JOB_MATRIX" > junit-job.txt
+          echo "outcome=$OUTCOME" >> "$GITHUB_OUTPUT"
+        fi
     - if: github.actor != 'dependabot[bot]' && steps.check.outputs.has_xml == 'true'
       id: upload
       continue-on-error: true
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: junit-${{ inputs.id }}
-        path: "*.xml"
+        name: >-
+          ${{ format('junit-{0}-attempt-{1}-check-run-{2}-{3}', inputs.id,
+          github.run_attempt, job.check_run_id, steps.check.outputs.outcome) }}
+        path: |
+          *.xml
+          junit-job.txt
         retention-days: 1
     - if: github.actor != 'dependabot[bot]' && steps.check.outputs.has_xml == 'true' && steps.upload.outcome == 'failure'
       shell: bash
       run: sleep 10
     # A failed finalize can reserve the artifact name without making it available to `overwrite`.
-    # Use a name per run attempt; download-artifacts selects the newest artifact.
+    # Use a distinct upload name for the same check run.
     - if: github.actor != 'dependabot[bot]' && steps.check.outputs.has_xml == 'true' && steps.upload.outcome == 'failure'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: junit-${{ inputs.id }}-retry-${{ github.run_attempt }}
-        path: "*.xml"
+        name: >-
+          ${{ format('junit-{0}-attempt-{1}-check-run-{2}-{3}-retry', inputs.id,
+          github.run_attempt, job.check_run_id, steps.check.outputs.outcome) }}
+        path: |
+          *.xml
+          junit-job.txt
         retention-days: 1

@@ -1,0 +1,36 @@
+name: Record test recoveries
+
+on:
+  workflow_call:
+
+jobs:
+  record:
+    name: Record
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        continue-on-error: true
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            scripts/junit-artifacts.mjs
+            scripts/read-junit.py
+            scripts/record-test-recoveries.mjs
+            scripts/test-recovery-evidence.mjs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: junit
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/test-recoveries
+          pattern: >-
+            junit-*-attempt-{*-check-run-*-failed,${{ github.run_attempt }}-check-run-*-passed}{,-retry}
+          skip-decompress: true
+      - if: steps.junit.outcome == 'success'
+        continue-on-error: true
+        run: node scripts/record-test-recoveries.mjs "$RUNNER_TEMP/test-recoveries" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"

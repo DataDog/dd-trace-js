@@ -111,6 +111,29 @@ jobs:
         with:
           id: ${{ github.job }}
 
+  test-recoveries:
+    name: ${{ github.workflow }} / Test recoveries
+    needs:
+      - sdk
+      - openai
+      - langchain
+      - bedrock
+      - vertex-ai
+      - ai
+      - anthropic
+      - elevenlabs
+      - elevenlabs-apm
+      - claude-agent-sdk
+      - google-genai
+      - langgraph
+      - modelcontextprotocol-sdk
+      - openai-agents
+      - typesafe
+    if: "!cancelled() && github.run_attempt != '1'"
+    permissions:
+      contents: read
+    uses: ./.github/workflows/record-test-recoveries.yml
+
   bedrock:
     runs-on: ubuntu-latest
     permissions:
