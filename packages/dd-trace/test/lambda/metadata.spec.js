@@ -59,19 +59,25 @@ describe('Lambda invocation metadata', () => {
     return assertExactlyOneLambdaSpan(traces)
   }
 
-  it('applies source function, qualifier, request and version tags', async () => {
-    const span = await invoke()
-    assert.strictEqual(span.meta['span.kind'], 'server')
-    assert.strictEqual(span.meta.function_arn, 'arn:aws:lambda:us-east-1:123456789012:function:mixedcase-function')
-    assert.strictEqual(span.meta.function_version, 'prod')
-    assert.strictEqual(span.meta.functionname, 'mixedcase-function')
-    assert.strictEqual(span.meta.resource_names, 'MixedCase-Function')
-    assert.strictEqual(span.meta.request_id, 'request-id')
-    assert.strictEqual(span.meta.dd_trace, VERSION)
-    assert.strictEqual(span.meta.datadog_lambda, shimVersion)
-    assert.strictEqual(span.meta.cold_start, undefined)
-    assert.strictEqual(span.meta.proactive_initialization, undefined)
-  })
+  for (const [name, input] of [
+    ['an object payload', {}],
+    ['a null payload', null],
+    ['a null request context', { requestContext: null }],
+  ]) {
+    it(`applies function, qualifier, request and version tags for ${name}`, async () => {
+      const span = await invoke(input)
+      assert.strictEqual(span.meta['span.kind'], 'server')
+      assert.strictEqual(span.meta.function_arn, 'arn:aws:lambda:us-east-1:123456789012:function:mixedcase-function')
+      assert.strictEqual(span.meta.function_version, 'prod')
+      assert.strictEqual(span.meta.functionname, 'mixedcase-function')
+      assert.strictEqual(span.meta.resource_names, 'MixedCase-Function')
+      assert.strictEqual(span.meta.request_id, 'request-id')
+      assert.strictEqual(span.meta.dd_trace, VERSION)
+      assert.strictEqual(span.meta.datadog_lambda, shimVersion)
+      assert.strictEqual(span.meta.cold_start, undefined)
+      assert.strictEqual(span.meta.proactive_initialization, undefined)
+    })
+  }
 
   for (const [suffix, expected] of [['', '$LATEST'], [':7', '7'], [':$LATEST', '$latest'], [':ALIAS', 'alias']]) {
     it(`preserves the source qualifier behavior for ${suffix || 'unqualified'}`, async () => {
@@ -115,6 +121,9 @@ describe('Lambda invocation metadata', () => {
         const expected = statusCode ? String(statusCode) : '200'
         assert.strictEqual(span.meta['http.status_code'], expected)
         assert.strictEqual(span.error, createInferredSpan && expected.length === 3 && expected.startsWith('5') ? 1 : 0)
+        assert.strictEqual(span.meta['error.message'], undefined)
+        assert.strictEqual(span.meta['error.type'], undefined)
+        assert.strictEqual(span.meta['error.stack'], undefined)
         const inferred = traces.flat().find(span => span.name === 'aws.apigateway')
         if (createInferredSpan) {
           assert.strictEqual(inferred.meta['http.status_code'], expected)
@@ -123,6 +132,62 @@ describe('Lambda invocation metadata', () => {
       })
     }
   }
+
+  for (const completion of ['throw', 'reject', 'callback error', 'streaming error']) {
+    for (const createInferredSpan of [false, true]) {
+      it(`retains HTTP exception details on ${completion} with inferred=${createInferredSpan}`, async () => {
+        const failure = new TypeError('customer HTTP failure')
+        const handler = (_event, _context, callback) => {
+          if (completion === 'throw' || completion === 'streaming error') throw failure
+          if (completion === 'reject') return Promise.reject(failure)
+          callback(failure)
+        }
+        const streaming = completion === 'streaming error'
+        if (streaming) handler[HANDLER_STREAMING] = STREAM_RESPONSE
+        const wrapped = facade.wrap(handler, { createInferredSpan, injectLogContext: false })
+        const input = fixture('api-gateway-v1')
+        const pending = streaming
+          ? wrapped(input, {}, { ...defaultContext })
+          : wrapped(input, { ...defaultContext })
+        await assert.rejects(pending, error => error === failure)
+        const span = assertExactlyOneLambdaSpan(traces)
+        assert.strictEqual(span.error, 1)
+        assert.strictEqual(span.meta['http.status_code'], streaming ? '200' : '502')
+        assert.strictEqual(span.meta['error.message'], failure.message)
+        assert.strictEqual(span.meta['error.type'], failure.name)
+        assert.strictEqual(span.meta['error.stack'], failure.stack)
+        const inferred = traces.flat().filter(span => span.name === 'aws.apigateway')
+        assert.strictEqual(inferred.length, createInferredSpan ? 1 : 0)
+        if (createInferredSpan) {
+          assert.strictEqual(inferred[0].error, 1)
+          assert.strictEqual(inferred[0].meta['http.status_code'], streaming ? '200' : '502')
+          assert.strictEqual(inferred[0].meta['error.message'], failure.message)
+          assert.strictEqual(inferred[0].meta['error.type'], failure.name)
+          assert.strictEqual(inferred[0].meta['error.stack'], failure.stack)
+        }
+        assert.strictEqual(clock.countTimers(), 0)
+      })
+    }
+  }
+
+  it('retains explicitly recorded exception details on a returned HTTP 5xx', async () => {
+    const failure = new TypeError('recorded HTTP failure')
+    const result = { statusCode: 503 }
+    const wrapped = facade.wrap(() => {
+      tracer.scope().active().setTag('error', failure)
+      return result
+    }, { injectLogContext: false })
+    assert.strictEqual(await wrapped(fixture('api-gateway-v1'), { ...defaultContext }), result)
+    const span = assertExactlyOneLambdaSpan(traces)
+    assert.strictEqual(span.error, 1)
+    assert.strictEqual(span.meta['http.status_code'], '503')
+    assert.strictEqual(span.meta['error.message'], failure.message)
+    assert.strictEqual(span.meta['error.type'], failure.name)
+    assert.strictEqual(span.meta['error.stack'], failure.stack)
+    const inferred = traces.flat().find(span => span.name === 'aws.apigateway')
+    assert.strictEqual(inferred.error, 0)
+    assert.strictEqual(clock.countTimers(), 0)
+  })
 
   for (const streaming of [false, true]) {
     it(`uses the source missing-response status for streaming=${streaming}`, async () => {
@@ -318,6 +383,144 @@ describe('Lambda invocation metadata', () => {
     })
   }
 
+  for (const format of ['text', 'JSON']) {
+    it(`preserves a shimmer wrapper across warm invocations with ${format} logs`, async () => {
+      const sink = sinon.stub(console, 'log')
+      const value = format === 'JSON' ? { message: 'during' } : 'during'
+      const contexts = []
+      const handler = () => {
+        contexts.push(tracer.scope().active().context())
+        console.log(value)
+        return 'ok'
+      }
+      const enabled = facade.wrap(handler, { injectLogContext: true })
+      let first
+      try {
+        await enabled({}, { ...defaultContext })
+        assertExactlyOneLambdaSpan(traces)
+        first = console.log
+        let foreignCalls = 0
+        const other = function () {
+          foreignCalls++
+          return first.apply(this, arguments)
+        }
+        Object.defineProperty(other, '__wrapped', { value: true })
+        console.log = other
+        traces.length = 0
+        await enabled({}, { ...defaultContext, awsRequestId: 'warm-request' })
+        assertExactlyOneLambdaSpan(traces)
+        assert.strictEqual(console.log, other)
+        assert.strictEqual(foreignCalls, 1)
+        assert.strictEqual(sink.callCount, 2)
+        assert.notStrictEqual(contexts[0].toSpanId(), contexts[1].toSpanId())
+        for (const [index, context] of contexts.entries()) {
+          assert.deepStrictEqual(sink.getCall(index).args, [format === 'JSON'
+            ? { message: 'during', dd: { trace_id: context.toTraceId(), span_id: context.toSpanId() } }
+            : `[dd.trace_id=${context.toTraceId()} dd.span_id=${context.toSpanId()}] during`])
+        }
+        traces.length = 0
+        const disabled = facade.wrap(() => handler(), { injectLogContext: false })
+        await disabled({}, { ...defaultContext, awsRequestId: 'disabled-request' })
+        assertExactlyOneLambdaSpan(traces)
+        assert.strictEqual(console.log, other)
+        assert.deepStrictEqual(sink.lastCall.args, [value])
+        tracer.use('aws-lambda', false)
+        assert.strictEqual(console.log, other)
+        console.log('plugin disabled')
+        assert.deepStrictEqual(sink.lastCall.args, ['plugin disabled'])
+        tracer.use('aws-lambda', {})
+        traces.length = 0
+        await enabled({}, { ...defaultContext, awsRequestId: 'enabled-again' })
+        assertExactlyOneLambdaSpan(traces)
+        assert.strictEqual(console.log, other)
+        const context = contexts[3]
+        assert.deepStrictEqual(sink.lastCall.args, [format === 'JSON'
+          ? { message: 'during', dd: { trace_id: context.toTraceId(), span_id: context.toSpanId() } }
+          : `[dd.trace_id=${context.toTraceId()} dd.span_id=${context.toSpanId()}] during`])
+        console.log('outside')
+        assert.deepStrictEqual(sink.lastCall.args, ['outside'])
+        assert.strictEqual(foreignCalls, 5)
+        assert.strictEqual(clock.countTimers(), 0)
+      } finally {
+        // Let plugin teardown remove its own wrapper after preserving the foreign one above.
+        console.log = first || sink
+      }
+    })
+  }
+
+  for (const method of ['bind', 'activate', 'bind child']) {
+    for (const injectLogContext of [false, true]) {
+      it(`preserves console correlation through scope ${method} with injection=${injectLogContext}`, async () => {
+        const sink = sinon.stub(console, 'log')
+        // Install the process-wide patch so the disabled cases also exercise its context check.
+        await invoke({}, { injectLogContext: true })
+        traces.length = 0
+        let resume, selectedSpan, started
+        const ready = new Promise(resolve => { started = resolve })
+        const wrapped = facade.wrap(() => new Promise(resolve => {
+          selectedSpan = method === 'bind child' ? tracer.startSpan('child') : tracer.scope().active()
+          const callback = () => {
+            assert.strictEqual(tracer.scope().active(), selectedSpan)
+            console.log('resumed')
+            if (method === 'bind child') selectedSpan.finish()
+            resolve('ok')
+          }
+          resume = method === 'activate'
+            ? () => tracer.scope().activate(selectedSpan, callback)
+            : method === 'bind child'
+              ? tracer.scope().activate(selectedSpan, () => tracer.scope().bind(callback))
+              : tracer.scope().bind(callback)
+          started()
+        }), { injectLogContext })
+        const pending = wrapped({}, { ...defaultContext })
+        const delivery = ready.then(() => {
+          assert.strictEqual(tracer.scope().active(), null)
+          resume()
+          const context = selectedSpan.context()
+          assert.deepStrictEqual(sink.lastCall.args, [injectLogContext
+            ? `[dd.trace_id=${context.toTraceId()} dd.span_id=${context.toSpanId()}] resumed`
+            : 'resumed'])
+          assert.strictEqual(tracer.scope().active(), null)
+        })
+        const [result] = await Promise.all([pending, delivery])
+        assert.strictEqual(result, 'ok')
+        assertExactlyOneLambdaSpan(traces)
+        assert.strictEqual(clock.countTimers(), 0)
+        resume()
+        assert.deepStrictEqual(sink.lastCall.args, ['resumed'])
+        assert.strictEqual(tracer.scope().active(), null)
+      })
+    }
+  }
+
+  it('keeps a completed bound callback out of the next invocation after a handler failure', async () => {
+    const sink = sinon.stub(console, 'log')
+    const failure = Error('customer failure')
+    let late
+    const failed = facade.wrap(() => {
+      late = tracer.scope().bind(() => { console.log('late') })
+      throw failure
+    }, { injectLogContext: true })
+    await assert.rejects(failed({}, { ...defaultContext }), error => error === failure)
+    assertExactlyOneLambdaSpan(traces)
+    traces.length = 0
+    const next = facade.wrap(() => {
+      const span = tracer.scope().active()
+      late()
+      assert.deepStrictEqual(sink.lastCall.args, ['late'])
+      assert.strictEqual(tracer.scope().active(), span)
+      console.log('next')
+      const context = span.context()
+      assert.deepStrictEqual(sink.lastCall.args, [
+        `[dd.trace_id=${context.toTraceId()} dd.span_id=${context.toSpanId()}] next`,
+      ])
+      return 'ok'
+    }, { injectLogContext: true })
+    assert.strictEqual(await next({}, { ...defaultContext, awsRequestId: 'next-request' }), 'ok')
+    assertExactlyOneLambdaSpan(traces)
+    assert.strictEqual(clock.countTimers(), 0)
+  })
+
   it('keeps disabled and completed invocations out of an already-installed console patch', async () => {
     const sink = sinon.stub(console, 'log')
     const enabled = facade.wrap(() => { console.log('enabled'); return 'ok' }, { injectLogContext: true })
@@ -342,6 +545,83 @@ describe('Lambda invocation metadata', () => {
     assert.deepStrictEqual(sink.lastCall.args, ['after'])
     assertExactlyOneLambdaSpan(traces)
   })
+
+  for (const payload of ['request', 'response']) {
+    for (const statusCode of [200, 503]) {
+      for (const createInferredSpan of [false, true]) {
+        it(`keeps HTTP ${statusCode} tags if ${payload} capture fails, inferred=${createInferredSpan}`, async () => {
+          const input = fixture('api-gateway-v1')
+          const result = { statusCode }
+          const wrapped = facade.wrap(() => {
+            Object.defineProperty(payload === 'request' ? input : result, 'payload', {
+              enumerable: true,
+              get () { throw new Error('payload capture failure') },
+            })
+            return result
+          }, { captureLambdaPayload: true, createInferredSpan, injectLogContext: false })
+          assert.strictEqual(await wrapped(input, { ...defaultContext }), result)
+          const span = assertExactlyOneLambdaSpan(traces)
+          assert.strictEqual(span.meta['http.status_code'], String(statusCode))
+          assert.strictEqual(span.error, createInferredSpan && statusCode === 503 ? 1 : 0)
+          assert.strictEqual(span.meta['error.message'], undefined)
+          if (payload === 'response') assert.strictEqual(span.meta['function.request.httpMethod'], 'GET')
+          const inferred = traces.flat().find(span => span.name === 'aws.apigateway')
+          if (createInferredSpan) {
+            assert.strictEqual(inferred.meta['http.status_code'], String(statusCode))
+            assert.strictEqual(inferred.error, 0)
+          } else assert.strictEqual(inferred, undefined)
+          assert.strictEqual(clock.countTimers(), 0)
+        })
+      }
+    }
+
+    it(`keeps Durable context and status after ${payload} capture fails`, async () => {
+      const input = { DurableExecutionArn: durableArn, InitialExecutionState: { Operations: [{}] } }
+      const result = { Status: 'SUCCEEDED' }
+      const wrapped = facade.wrap(() => {
+        Object.defineProperty(payload === 'request' ? input : result, 'payload', {
+          enumerable: true,
+          get () { throw new Error('payload capture failure') },
+        })
+        return result
+      }, { captureLambdaPayload: true, injectLogContext: false })
+      assert.strictEqual(await wrapped(input, { ...defaultContext }), result)
+      const span = assertExactlyOneLambdaSpan(traces)
+      assert.strictEqual(span.meta['aws.durable.execution_name'], 'my-execution')
+      assert.strictEqual(span.meta['aws.durable.execution_id'], 'execution-id')
+      assert.strictEqual(span.meta['aws.durable.first_invocation'], 'true')
+      assert.strictEqual(span.meta['aws.durable.execution_status'], 'SUCCEEDED')
+      assert.strictEqual(span.error, 0)
+      assert.strictEqual(clock.countTimers(), 0)
+    })
+  }
+
+  for (const createInferredSpan of [false, true]) {
+    it(`keeps the customer error after request capture fails with inferred=${createInferredSpan}`, async () => {
+      const input = fixture('api-gateway-v1')
+      const failure = new TypeError('customer HTTP failure')
+      const wrapped = facade.wrap(() => {
+        Object.defineProperty(input, 'payload', {
+          enumerable: true,
+          get () { throw new Error('payload capture failure') },
+        })
+        throw failure
+      }, { captureLambdaPayload: true, createInferredSpan, injectLogContext: false })
+      await assert.rejects(wrapped(input, { ...defaultContext }), error => error === failure)
+      const span = assertExactlyOneLambdaSpan(traces)
+      assert.strictEqual(span.meta['http.status_code'], '502')
+      assert.strictEqual(span.error, 1)
+      assert.strictEqual(span.meta['error.message'], failure.message)
+      assert.strictEqual(span.meta['error.type'], failure.name)
+      assert.strictEqual(span.meta['error.stack'], failure.stack)
+      const inferred = traces.flat().find(span => span.name === 'aws.apigateway')
+      if (createInferredSpan) {
+        assert.strictEqual(inferred.meta['http.status_code'], '502')
+        assert.strictEqual(inferred.meta['error.message'], failure.message)
+      } else assert.strictEqual(inferred, undefined)
+      assert.strictEqual(clock.countTimers(), 0)
+    })
+  }
 
   it('contains a payload formatting failure and still returns the customer result', async () => {
     const input = { value: 1n }

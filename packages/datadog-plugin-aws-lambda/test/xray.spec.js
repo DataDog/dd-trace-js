@@ -1,24 +1,29 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { execFile } = require('node:child_process')
 const crypto = require('node:crypto')
 const dgram = require('node:dgram')
 const { EventEmitter, once } = require('node:events')
+const path = require('node:path')
+const { promisify } = require('node:util')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const sinon = require('sinon')
 
+const log = require('../../dd-trace/src/log')
 const { addMetadata, addStepFunctionContext, addLambdaTriggerTags } = require('../src/xray')
 
 const traceId = '1-5e272390-8c398be037738dc042009320'
 const parentId = '94ae789b969f1cc5'
 const header = `Root=${traceId};Parent=${parentId};Sampled=1`
 const metadata = { test: 'metadata' }
+const execFileAsync = promisify(execFile)
 
 // Source xray-service.spec.ts transport cases, exercised through the private sender's actual entry points.
 describe('Lambda X-Ray metadata protocol', () => {
   const oldEnv = process.env
-  let socket, createSocket, randomBytes
+  let socket, createSocket, randomBytes, debug
 
   beforeEach(() => {
     process.env = { ...oldEnv, _X_AMZN_TRACE_ID: header, AWS_XRAY_DAEMON_ADDRESS: 'localhost:127.0.0.1:2000' }
@@ -28,6 +33,7 @@ describe('Lambda X-Ray metadata protocol', () => {
     socket.send = sinon.stub().callsFake((message, start, length, port, address, callback) => callback(undefined, 1))
     socket.close = sinon.stub()
     createSocket = sinon.stub(dgram, 'createSocket').returns(socket)
+    debug = sinon.stub(log, 'debug')
   })
 
   afterEach(() => {
@@ -131,56 +137,103 @@ describe('Lambda X-Ray metadata protocol', () => {
     assert.strictEqual(socket.close.callCount, 2)
   })
 
-  it('contains serialization and random-source failures before opening a socket', () => {
+  it('propagates serialization and random-source failures before opening a socket', () => {
     const cycle = {}; cycle.self = cycle
-    addMetadata(cycle)
+    assert.throws(() => addMetadata(cycle), TypeError)
     assert.strictEqual(createSocket.callCount, 0)
-    randomBytes.throws(Error('random source failure'))
-    addMetadata(metadata)
+    const failure = Error('random source failure')
+    randomBytes.throws(failure)
+    assert.throws(() => addMetadata(metadata), error => error === failure)
     assert.strictEqual(createSocket.callCount, 0)
   })
 
   for (const error of [Error('socket failure'), 'non-Error failure']) {
-    it(`contains a socket creation failure: ${error}`, () => {
-      createSocket.throws(() => { throw error })
+    it(`retains the source socket creation catch for ${error}`, () => {
+      createSocket.callsFake(() => { throw error })
       addMetadata(metadata)
       assert.strictEqual(socket.send.callCount, 0)
+      assert.strictEqual(socket.close.callCount, 0)
     })
   }
 
-  it('closes exactly once on a synchronous send failure', () => {
-    socket.send.throws(Error('invalid destination'))
-    addMetadata(metadata)
-    assert.strictEqual(socket.close.callCount, 1)
-    assert.strictEqual(socket.listenerCount('error'), 0)
-  })
+  for (const error of [Error('invalid destination'), 'non-Error failure']) {
+    it(`closes after a synchronous send failure only for Error values: ${error}`, () => {
+      socket.send.callsFake(() => { throw error })
+      addMetadata(metadata)
+      assert.strictEqual(socket.close.callCount, error instanceof Error ? 1 : 0)
+      assert.strictEqual(socket.listenerCount('error'), error instanceof Error ? 0 : 1)
+    })
+  }
 
-  it('closes exactly once on a failed send callback', () => {
+  it('closes on a failed send callback', () => {
     socket.send.callsFake((message, start, length, port, address, callback) => callback(Error('send failed')))
     addMetadata(metadata)
     assert.strictEqual(socket.close.callCount, 1)
     assert.strictEqual(socket.listenerCount('error'), 0)
   })
 
-  it('handles an asynchronous socket error and a later send callback without double-closing', () => {
+  for (const [name, add] of [
+    ['trace', addMetadata], ['Step Functions', addStepFunctionContext], ['trigger', addLambdaTriggerTags],
+  ]) {
+    for (const closeFails of [false, true]) {
+      it(`contains asynchronous ${name} socket errors and late callbacks, close failure=${closeFails}`, () => {
+        socket.send.callsFake(() => {})
+        const closeFailure = Error('close failed')
+        if (closeFails) socket.close.throws(closeFailure)
+        add(metadata)
+        const failure = Error('bind failed')
+        assert.strictEqual(socket.listenerCount('error'), 1)
+        assert.strictEqual(socket.close.callCount, 0)
+        socket.emit('error', failure)
+        assert.strictEqual(socket.close.callCount, 1)
+        assert.strictEqual(socket.listenerCount('error'), 0)
+        assert.ok(debug.calledWith('Unable to send Lambda X-Ray metadata: %s', failure))
+        if (closeFails) assert.ok(debug.calledWith('Unable to close Lambda X-Ray socket: %s', closeFailure))
+        socket.send.firstCall.args[5](Error('send failed'))
+        assert.strictEqual(socket.close.callCount, 1)
+      })
+    }
+  }
+
+  it('contains a close failure from an asynchronous send callback', () => {
     socket.send.callsFake(() => {})
+    const failure = Error('already closed')
+    socket.close.throws(failure)
     addMetadata(metadata)
-    assert.strictEqual(socket.close.callCount, 0)
-    socket.emit('error', Error('bind failed'))
-    socket.send.firstCall.args[5](Error('send failed'))
+    socket.send.firstCall.args[5](null, 1)
     assert.strictEqual(socket.close.callCount, 1)
     assert.strictEqual(socket.listenerCount('error'), 0)
+    assert.ok(debug.calledWith('Unable to close Lambda X-Ray socket: %s', failure))
   })
 
-  it('contains a close failure without retrying the close', () => {
-    socket.close.throws(Error('already closed'))
+  it('contains close failure from a synchronous callback without retrying cleanup', () => {
+    const failure = Error('already closed')
+    socket.close.throws(failure)
     addMetadata(metadata)
     assert.strictEqual(socket.close.callCount, 1)
+    assert.strictEqual(socket.listenerCount('error'), 0)
+    assert.ok(debug.calledWith('Unable to close Lambda X-Ray socket: %s', failure))
+  })
+
+  it('contains cleanup failure after a synchronous send throws', () => {
+    socket.send.throws(Error('send failed'))
+    const failure = Error('already closed')
+    socket.close.throws(failure)
+    addMetadata(metadata)
+    assert.strictEqual(socket.close.callCount, 1)
+    assert.strictEqual(socket.listenerCount('error'), 0)
+    assert.ok(debug.calledWith('Unable to close Lambda X-Ray socket: %s', failure))
   })
 })
 
 // Exercise the actual UDP boundary in addition to the deterministic socket cases above.
 describe('Lambda X-Ray UDP transport', () => {
+  it('survives a real bind failure and sends metadata on the next socket', async () => {
+    const fixture = path.join(__dirname, 'fixtures', 'xray-bind-failure.js')
+    const { stdout } = await execFileAsync(process.execPath, [fixture])
+    assert.deepStrictEqual(JSON.parse(stdout), { bindError: 'EADDRINUSE', closeAttempts: 1, recovered: true })
+  })
+
   it('delivers the source frame to a local daemon', async () => {
     const oldEnv = process.env
     const daemon = dgram.createSocket('udp4')

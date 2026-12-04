@@ -7,6 +7,8 @@ const { before, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 require('../../setup/mocha')
 
+const { canEmulateWindowsPaths, windowsPathStubs } = require('./utils')
+
 describe('findScriptFromPartialPath', function () {
   let state
 
@@ -189,6 +191,77 @@ describe('findScriptFromPartialPath', function () {
         scriptId: 'should-match-source-mapped',
         sourceMapURL: 'index.js.map',
         source: 'folder/file.ts',
+      })
+    })
+
+    describe('script file URLs', function () {
+      /**
+       * Create a state instance that has loaded a single script whose source map is only readable from
+       * `sourceMapPath`, the way a real file system would only find it at its actual path.
+       *
+       * @param {string} url - The URL of the generated script
+       * @param {string} sourceMapPath - The file path of the source map
+       * @param {object} [stubs] - Additional proxyquire stubs for the state and source maps modules
+       * @returns {object} - The state module
+       */
+      function createState (url, sourceMapPath, stubs = {}) {
+        return proxyquire('../../../src/debugger/devtools_client/state', {
+          ...stubs,
+          './source-maps': proxyquire('../../../src/debugger/devtools_client/source-maps', {
+            ...stubs,
+            fs: {
+              readFileSync (/** @type {string} */ path) {
+                if (path !== sourceMapPath) throw new Error(`ENOENT: no such file or directory, open '${path}'`)
+                return JSON.stringify({ sources: ['../src/index.ts'] })
+              },
+            },
+          }),
+          './session': {
+            '@noCallThru': true,
+            on (event, listener) {
+              if (event === 'Debugger.scriptParsed') {
+                listener({ params: { scriptId: 'script-id', url, sourceMapURL: 'index.js.map' } })
+              }
+            },
+            emit () {},
+          },
+          './log': {
+            error: () => {},
+          },
+        })
+      }
+
+      it('should load the source map of a script in a directory with percent-encoded characters', function () {
+        // The file URL encodes the space in the directory name as `%20`
+        const url = 'file:///app%20dir/dist/index.js'
+        const state = createState(url, '/app dir/dist/index.js.map')
+
+        assert.deepStrictEqual(state.findScriptFromPartialPath('src/index.ts'), {
+          url,
+          scriptId: 'script-id',
+          sourceMapURL: 'index.js.map',
+          source: '../src/index.ts',
+        })
+      })
+
+      describe('on Windows', function () {
+        before(function () {
+          if (!canEmulateWindowsPaths) this.skip()
+        })
+
+        it('should load the source map of a script', function () {
+          const url = 'file:///C:/app%20dir/dist/index.js'
+          const state = createState(url, 'C:\\app dir\\dist\\index.js.map', windowsPathStubs)
+          const expected = {
+            url,
+            scriptId: 'script-id',
+            sourceMapURL: 'index.js.map',
+            source: '../src/index.ts',
+          }
+
+          assert.deepStrictEqual(state.findScriptFromPartialPath('src/index.ts'), expected)
+          assert.deepStrictEqual(state.findScriptFromPartialPath('src\\index.ts'), expected)
+        })
       })
     })
   })

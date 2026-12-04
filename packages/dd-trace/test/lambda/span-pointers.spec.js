@@ -1,6 +1,8 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const dgram = require('node:dgram')
+const { EventEmitter } = require('node:events')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const sinon = require('sinon')
@@ -165,6 +167,62 @@ describe('Lambda span pointer lifecycle', () => {
         else assert.strictEqual(await pending, result)
         const lambda = assertPointers(expectedPointers(name, input), 'aws.' + name)
         assert.strictEqual(lambda.error, completion === 'throw' || completion === 'reject' ? 1 : 0)
+      })
+    }
+  }
+
+  for (const createInferredSpan of [false, true]) {
+    for (const throws of [false, true]) {
+      it(`keeps warm pointers after an X-Ray error with inferred=${createInferredSpan}, throws=${throws}`, async () => {
+        await init()
+        process.env._X_AMZN_TRACE_ID = 'Root=1-5e272390-8c398be037738dc042009320;Parent=94ae789b969f1cc5;Sampled=1'
+        process.env.AWS_XRAY_DAEMON_ADDRESS = '127.0.0.1:2000'
+        const sockets = []
+        sinon.stub(dgram, 'createSocket').callsFake(() => {
+          const socket = new EventEmitter()
+          const first = sockets.length === 0
+          socket.send = sinon.spy((buffer, start, length, port, address, callback) => {
+            socket.callback = callback
+            if (!first) callback(null, buffer.length)
+          })
+          socket.close = sinon.spy()
+          sockets.push(socket)
+          return socket
+        })
+        const result = { done: true }
+        const failure = Error('customer failure')
+        let calls = 0
+        const wrapped = facade.wrap(async () => {
+          if (calls++ === 0) {
+            sockets[0].emit('error', Error('X-Ray bind failure'))
+            sockets[0].callback(Error('late send failure'))
+          }
+          if (throws) throw failure
+          return result
+        }, {
+          createInferredSpan,
+          injectLogContext: false,
+          traceExtractor: () => ({ traceId: '1234', parentId: '5678', sampleMode: 2, source: 'event' }),
+        })
+        for (const name of ['s3', 'dynamodb']) {
+          traces.length = 0
+          const input = fixture(name)
+          const pending = wrapped(input, { ...context })
+          if (throws) await assert.rejects(pending, error => error === failure)
+          else assert.strictEqual(await pending, result)
+          const targetName = createInferredSpan ? 'aws.' + name : 'aws.lambda'
+          const lambda = assertPointers(expectedPointers(name, input), targetName)
+          assert.strictEqual(lambda.error, throws ? 1 : 0)
+          const root = traces.flat().find(span => span.name === targetName)
+          assert.strictEqual(root.parent_id.toString(10), '5678')
+        }
+        assert.strictEqual(calls, 2)
+        assert.strictEqual(sockets.length, 4)
+        for (const socket of sockets) {
+          assert.strictEqual(socket.send.callCount, 1)
+          assert.strictEqual(socket.close.callCount, 1)
+          assert.strictEqual(socket.listenerCount('error'), 0)
+        }
       })
     }
   }

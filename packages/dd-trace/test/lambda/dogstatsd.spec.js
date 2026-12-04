@@ -1,6 +1,9 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const crypto = require('node:crypto')
+const dgram = require('node:dgram')
+const { EventEmitter } = require('node:events')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const sinon = require('sinon')
@@ -10,7 +13,7 @@ const { HANDLER_STREAMING, STREAM_RESPONSE } =
   require('../../../datadog-instrumentations/src/helpers/lambda-handler')
 
 describe('Lambda public DogStatsD completion', () => {
-  let oldEnv, tracer, facade, context, flush, exporter
+  let oldEnv, tracer, facade, context, flush
   let invocation = 0
 
   beforeEach(async () => {
@@ -24,14 +27,13 @@ describe('Lambda public DogStatsD completion', () => {
     delete process.env.DD_TRACE_DISABLED_PLUGINS
     tracer = await agent.load('aws-lambda', {}, { experimental: { exporter: 'agent' } })
     // This spec tests metric completion; keep trace exports from racing mock-agent teardown.
-    exporter = sinon.stub(tracer._tracer._exporter, 'export')
+    sinon.stub(tracer._tracer._exporter, 'export')
     facade = require('../../src/lambda/facade')
     context = { functionName: 'dogstatsd-completion', getRemainingTimeInMillis: () => 5000 }
   })
 
   afterEach(async () => {
-    exporter.restore()
-    flush?.restore()
+    sinon.restore()
     flush = undefined
     process.env = oldEnv
     await agent.close()
@@ -58,6 +60,55 @@ describe('Lambda public DogStatsD completion', () => {
             assert.deepStrictEqual(flush.lastCall.args, [], 'best-effort flush has no delivery callback')
           }
         })
+    }
+  }
+
+  for (const fault of ['generation', 'socket']) {
+    for (const throws of [false, true]) {
+      it(`flushes after an X-Ray ${fault} failure and a warm call, handler throws=${throws}`, async () => {
+        flush = sinon.stub(tracer.dogstatsd, 'flush')
+        process.env._X_AMZN_TRACE_ID = 'Root=1-5e272390-8c398be037738dc042009320;Parent=94ae789b969f1cc5;Sampled=1'
+        process.env.AWS_XRAY_DAEMON_ADDRESS = '127.0.0.1:2000'
+        let generated = 0
+        sinon.stub(crypto, 'randomBytes').callsFake(() => {
+          if (++generated === 2 && fault === 'generation') throw Error('X-Ray generation failure')
+          return Buffer.from('0123456789abcdef', 'hex')
+        })
+        const sockets = []
+        sinon.stub(dgram, 'createSocket').callsFake(() => {
+          const socket = new EventEmitter()
+          sockets.push(socket)
+          const fail = sockets.length === 2 && fault === 'socket'
+          socket.send = (buffer, start, length, port, address, callback) => {
+            if (fail) queueMicrotask(() => socket.emit('error', Error('X-Ray socket failure')))
+            else callback(null, buffer.length)
+          }
+          socket.close = sinon.spy()
+          return socket
+        })
+        const failure = Error('customer failure')
+        let calls = 0
+        const handler = facade.wrap(() => {
+          assert.strictEqual(flush.callCount, calls++)
+          if (throws) throw failure
+          return 'done'
+        }, {
+          injectLogContext: false,
+          traceExtractor: () => ({ traceId: '1234', parentId: '5678', sampleMode: 2, source: 'event' }),
+        })
+        for (let invocation = 1; invocation <= 2; invocation++) {
+          if (throws) await assert.rejects(handler({}, context), error => error === failure)
+          else assert.strictEqual(await handler({}, context), 'done')
+          assert.strictEqual(flush.callCount, invocation)
+          assert.deepStrictEqual(flush.lastCall.args, [])
+        }
+        assert.strictEqual(generated, 4)
+        assert.strictEqual(sockets.length, fault === 'generation' ? 3 : 4)
+        for (const socket of sockets) {
+          assert.strictEqual(socket.close.callCount, 1)
+          assert.strictEqual(socket.listenerCount('error'), 0)
+        }
+      })
     }
   }
 

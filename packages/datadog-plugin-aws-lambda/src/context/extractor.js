@@ -29,15 +29,18 @@ class TraceContextExtractor {
   #tracer
   #config
   #stepFunction
+  #xrayMetadata
 
   /**
    * One extractor per invocation keeps source first-use Step Functions caching invocation-local.
    * @param {import('../../../dd-trace/src/opentracing/tracer')} tracer Core tracer.
    * @param {import('./types').ExtractorConfig} config Lambda configuration.
+   * @param {{ stepFunctionContext?: import('./step-functions').StepFunctionContext }} [xrayMetadata] Wrapper state.
    */
-  constructor (tracer, config) {
+  constructor (tracer, config, xrayMetadata = {}) {
     this.#tracer = tracer
     this.#config = config
+    this.#xrayMetadata = xrayMetadata
   }
 
   /**
@@ -82,10 +85,9 @@ class TraceContextExtractor {
    */
   #extractFallback (event, context) {
     let spanContext = this.#extractEvent(event)
-    let stepFunctionContext
     if (spanContext === null) {
       spanContext = this.#extractStepFunction(event)
-      stepFunctionContext = this.#stepFunction?.context
+      this.#xrayMetadata.stepFunctionContext = this.#stepFunction?.context
     }
     if (spanContext === null && context && typeof context === 'object') {
       const custom = context.clientContext?.custom
@@ -94,20 +96,20 @@ class TraceContextExtractor {
       }
     }
     if (spanContext !== null) {
-      this.#addTraceContextToXray(spanContext, stepFunctionContext)
+      this.#addTraceContextToXray(spanContext)
       return { spanContext, source: 'event', stepFunctionContext: this.#stepFunction?.context }
     }
     return { spanContext: extractXrayContext(), source: 'xray', stepFunctionContext: this.#stepFunction?.context }
   }
 
   /**
-   * Only the outer Step Functions fallback selects root_span_metadata. A message extractor can
-   * populate the same first-use context without selecting that branch in the source extractor.
+   * The source extractor retains its last outer-fallback context across invocations until that
+   * branch runs again. Message extraction updates invocation state, not this metadata selection.
    * @param {import('../../../dd-trace/src/opentracing/span_context')} spanContext Extracted parent.
-   * @param {import('./step-functions').StepFunctionContext} [stepFunctionContext] Outer fallback's context.
    */
-  #addTraceContextToXray (spanContext, stepFunctionContext) {
+  #addTraceContextToXray (spanContext) {
     try {
+      const stepFunctionContext = this.#xrayMetadata.stepFunctionContext
       if (stepFunctionContext === undefined) {
         const priority = spanContext._sampling?.priority ?? AUTO_KEEP
         addMetadata({

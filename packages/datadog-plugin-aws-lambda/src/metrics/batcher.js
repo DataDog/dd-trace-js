@@ -5,12 +5,7 @@ class Batcher {
 
   /** @param {import('./model').Distribution} metric */
   add (metric) {
-    const key = JSON.stringify({
-      host: metric.host,
-      metricType: metric.metricType,
-      name: metric.name,
-      tags: [...metric.tags].sort(),
-    })
+    const key = JSON.stringify([metric.host, metric.metricType, metric.name, [...metric.tags].sort()])
     const previous = this.#metrics.get(key)
     this.#metrics.set(key, previous === undefined ? metric : previous.union(metric))
   }

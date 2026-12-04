@@ -27,6 +27,3 @@ context.with(trace.setSpan(context.active(), trace.wrapSpanContext(spanContext))
     body: 'correlated error message',
   })
 })
-
-// Give the HTTP exporter a moment to flush before exiting.
-setTimeout(() => process.exit(0), 1000)
