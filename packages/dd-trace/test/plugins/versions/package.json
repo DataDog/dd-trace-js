@@ -114,7 +114,7 @@
     "@wdio/utils": "10.2.0",
     "@yarnpkg/cli-dist": "4.19.0",
     "aerospike": "7.0.1",
-    "ai": "7.0.173",
+    "ai": "7.0.184",
     "amqp10": "3.6.0",
     "amqplib": "2.4.3",
     "apollo-server-core": "3.13.0",
