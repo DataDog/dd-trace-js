@@ -61,6 +61,9 @@ function processDynamoDbEvent (event) {
         log.debug('Unable to calculate Lambda DynamoDB span pointer hash because of missing parameters.')
         continue
       }
+      // Pointer correlation for binary partition or sort keys is currently unsupported:
+      // Streams provides base64-encoded B strings, but the shared SDK helper expects binary bytes.
+      // Keep the existing datadog-lambda-js behavior; binary-key decoding is a separate fix.
       const primaryKeys = aws.extractPrimaryKeys(Object.keys(keys), keys)
       if (!primaryKeys) continue
       pointers.push({
