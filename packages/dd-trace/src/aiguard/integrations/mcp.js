@@ -109,9 +109,11 @@ function evaluateToolCall (ctx) {
   if (typeof name !== 'string') return
 
   const text = stringifyOrEmpty(args)
-  // The SDK sends a copy of what AI Guard evaluates, so a change to the arguments after the check
-  // cannot reach the server.
-  ctx.arguments[0] = { ...params, arguments: copyArguments(args, text, ctx.transportInfo.type) }
+  // Every transport gets the JSON form that AI Guard evaluates, as the JSON transports write it, so
+  // a change to the arguments after the check cannot reach the server. When JSON cannot write the
+  // arguments, they go unchanged, and the JSON transports fail the call with their own error.
+  const sent = text && args !== null && typeof args === 'object' ? JSON.parse(text) : args
+  ctx.arguments[0] = { ...params, arguments: sent }
 
   // No model call ID exists for a direct call, so the call gets a local ID.
   /** @type {{ id: string, function: { name: string, arguments: string }, mcp?: { server_id: string } }} */
@@ -128,34 +130,6 @@ function evaluateToolCall (ctx) {
   const servers = new RequestServers()
   toolCall.mcp = { server_id: servers.reference(server, name, name) }
   return evaluate(ctx, aiguard, [messages], { ...opts, mcpServers: servers.list() })
-}
-
-/**
- * Returns the copy of the tool call arguments that the SDK sends to the server.
- *
- * @param {unknown} args The arguments of the application.
- * @param {string} text The JSON form of the arguments that AI Guard evaluates, empty when JSON cannot
- *   write them.
- * @param {string} transportType
- * @returns {unknown}
- */
-function copyArguments (args, text, transportType) {
-  if (args === null || typeof args !== 'object') return args
-
-  if (transportType === 'in_process') {
-    // An in-process server gets the objects themselves, so the copy keeps built-in types such as
-    // Date, Map and typed arrays, unless the copy changes the JSON form that AI Guard evaluates.
-    try {
-      const copy = structuredClone(args)
-      if (!text || JSON.stringify(copy) === text) return copy
-    } catch {
-      // A function or a symbol cannot be cloned, so the server gets the JSON form.
-    }
-  }
-
-  // The other transports send the JSON form, so the server gets the values that AI Guard evaluates.
-  // When JSON cannot write the arguments, the SDK fails the call with its own error.
-  return text ? JSON.parse(text) : args
 }
 
 module.exports = { enable, disable }

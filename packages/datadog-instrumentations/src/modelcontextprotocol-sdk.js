@@ -16,7 +16,8 @@ const serverToolRegisteredCh = channel('apm:mcp:server:tool:registered')
 // transport values and the call arguments. A subscriber may set ctx.beforeCall to a function that
 // returns a promise: the call starts when it fulfils, with ctx.arguments, which the subscriber may
 // replace with the params it checked, and a rejection cancels the call. While the promise is pending:
-// - an abort of the call signal rejects the call with the abort reason, as the SDK does;
+// - an abort of the call signal hands the call to the SDK, which rejects it with its own error
+//   before it sends anything;
 // - a closed or replaced connection fails the call with the ConnectionClosed error of the SDK, as an
 //   in-flight call does, because the check was for the server of the transport it published;
 // - the request timeout of the SDK has not started, so the check adds to the duration of the call.
@@ -324,18 +325,16 @@ function isTaskRequired (client, params) {
 }
 
 /**
- * Waits for the hook of a subscriber, and rejects with the abort reason as soon as the call signal
- * aborts, as the SDK rejects an aborted request.
+ * Waits for the hook of a subscriber, or until the call signal aborts.
  *
  * @param {Promise<unknown>} pending
  * @param {AbortSignal} signal
  * @returns {Promise<unknown>}
  */
-function raceAbort (pending, signal) {
+function waitUnlessAborted (pending, signal) {
   return new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason)
-    signal.addEventListener('abort', onAbort, { once: true })
-    pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+    signal.addEventListener('abort', resolve, { once: true })
+    pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', resolve))
   })
 }
 
@@ -368,13 +367,14 @@ function wrapCallTool (callTool, sdkKey) {
     if (!pending) return callTool.apply(this, args)
 
     const run = () => {
-      if (this.transport !== transport) {
+      // The SDK rejects an aborted call with its own error before it sends anything.
+      if (!signal?.aborted && this.transport !== transport) {
         const createConnectionClosedError = connectionClosedErrors.get(sdkKey)
         throw createConnectionClosedError()
       }
       return callTool.apply(this, args)
     }
-    return signal ? raceAbort(pending, signal).then(run) : pending.then(run)
+    return signal ? waitUnlessAborted(pending, signal).then(run) : pending.then(run)
   }
 }
 

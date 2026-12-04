@@ -281,56 +281,37 @@ describe('AIGuard MCP integration', () => {
       const sentArguments = ctx => /** @type {{ arguments: Record<string, unknown> }} */ (ctx.arguments[0]).arguments
       const evaluatedArguments = () => evaluate.firstCall.args[0][0].tool_calls[0].function.arguments
 
-      it('keeps built-in types for an in-process transport, and a later change cannot reach them', async () => {
+      it('sends an in-process server the JSON form that it evaluated, and a later change cannot reach it', async () => {
         const args = {
           when: new Date(0),
           map: new Map([['k', { cmd: 'ls' }]]),
-          set: new Set(['a']),
           bytes: new Uint8Array([1, 2]),
-          floats: new Float64Array([0.5]),
+          nested: { list: [1] },
         }
         const ctx = publishCallTool(inMemory(), { name: 'search', arguments: args })
 
         const pending = ctx.beforeCall()
         args.when.setTime(1)
         args.map.get('k').cmd = 'rm'
-        args.set.add('b')
         args.bytes.fill(0)
-        args.floats.fill(0)
+        args.nested.list.push(2)
         await pending
 
-        const sent = sentArguments(ctx)
-        assert.deepStrictEqual(sent, {
-          when: new Date(0),
-          map: new Map([['k', { cmd: 'ls' }]]),
-          set: new Set(['a']),
-          bytes: new Uint8Array([1, 2]),
-          floats: new Float64Array([0.5]),
-        })
-        assert.strictEqual(
-          evaluatedArguments(),
-          '{"when":"1970-01-01T00:00:00.000Z","map":{},"set":{},"bytes":{"0":1,"1":2},"floats":{"0":0.5}}'
-        )
+        const evaluated = '{"when":"1970-01-01T00:00:00.000Z","map":{},"bytes":{"0":1,"1":2},"nested":{"list":[1]}}'
+        assert.strictEqual(evaluatedArguments(), evaluated)
+        assert.deepStrictEqual(sentArguments(ctx), JSON.parse(evaluated))
       })
 
-      it('keeps shared values and cycles in the copy for an in-process transport', async () => {
-        const shared = { id: 1 }
+      it('sends arguments that JSON cannot write unchanged to an in-process server', async () => {
         const cycle = { name: 'node' }
         cycle.self = cycle
-        const params = { name: 'search', arguments: { first: shared, second: shared, list: [shared], cycle } }
-        const ctx = publishCallTool(inMemory(), params)
+        const args = { cycle }
+        const ctx = publishCallTool(inMemory(), { name: 'search', arguments: args })
 
         await ctx.beforeCall()
 
-        const sent = /** @type {{ first: object, second: object, list: object[], cycle: { self: object } }} */ (
-          sentArguments(ctx)
-        )
-        assert.notStrictEqual(sent.first, shared)
-        assert.deepStrictEqual(sent.first, shared)
-        assert.strictEqual(sent.second, sent.first)
-        assert.strictEqual(sent.list[0], sent.first)
-        assert.notStrictEqual(sent.cycle, cycle)
-        assert.strictEqual(sent.cycle.self, sent.cycle)
+        assert.strictEqual(sentArguments(ctx), args)
+        assert.strictEqual(evaluatedArguments(), '')
       })
 
       it('sends a remote server the JSON form that it evaluated, as the transport writes it', async () => {
@@ -351,7 +332,7 @@ describe('AIGuard MCP integration', () => {
         assert.strictEqual(evaluatedArguments(), wire)
       })
 
-      it('sends an in-process server the JSON form when a copy would change it', async () => {
+      it('sends an in-process server the JSON form of Buffers and toJSON values', async () => {
         class Id {
           constructor (hex) { this.hex = hex }
           toJSON () { return `id:${this.hex}` }
@@ -366,7 +347,7 @@ describe('AIGuard MCP integration', () => {
         assert.strictEqual(evaluatedArguments(), wire)
       })
 
-      it('sends an in-process server the JSON form that it evaluated when the arguments cannot be cloned', async () => {
+      it('sends an in-process server the JSON form of arguments with functions', async () => {
         const params = { name: 'search', arguments: { q: 'x', format () {} } }
         const ctx = publishCallTool(inMemory(), params)
 
