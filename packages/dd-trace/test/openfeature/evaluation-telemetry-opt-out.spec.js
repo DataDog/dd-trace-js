@@ -509,7 +509,6 @@ describe('evaluation telemetry opt-out', () => {
 
   it('wraps only hooks that implement finally alone', () => {
     for (const Hook of [
-      require('../../src/openfeature/eval-metrics-hook'),
       require('../../src/openfeature/span-enrichment-hook'),
       require('../../src/openfeature/writers/flag-eval-evp-hook'),
     ]) {

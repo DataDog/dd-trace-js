@@ -112,6 +112,31 @@ describe('EvalMetricsHook', () => {
       assert.strictEqual(mockCounter.add.firstCall.args[2], mockOtelApi.ROOT_CONTEXT)
     })
 
+    it('should preserve an error-stage opt-out decision when the context changes', () => {
+      const metrics = new EvalMetricsHook(makeConfig(true), true)
+      const context = hookContext('my-flag')
+      context.context = { dd_evaluation_telemetry_opt_out: true }
+      metrics.error(context)
+      context.context.dd_evaluation_telemetry_opt_out = false
+
+      metrics.finally(context, evalDetails())
+
+      sinon.assert.calledOnce(mockCounter.add)
+      assert.strictEqual(mockCounter.add.firstCall.args[2], mockOtelApi.ROOT_CONTEXT)
+    })
+
+    it('should preserve the active context for a non-opted-out error', () => {
+      const metrics = new EvalMetricsHook(makeConfig(true), true)
+      const context = hookContext('my-flag')
+      context.context = { dd_evaluation_telemetry_opt_out: false }
+      metrics.error(context)
+
+      metrics.finally(context, evalDetails())
+
+      sinon.assert.calledOnce(mockCounter.add)
+      assert.strictEqual(mockCounter.add.firstCall.args.length, 2)
+    })
+
     it('should lowercase the reason', () => {
       const metrics = new EvalMetricsHook(makeConfig(true))
       metrics.finally(hookContext(), evalDetails({ reason: 'DEFAULT' }))
