@@ -27,6 +27,7 @@ test.describe.parallel('quarantine interruption', () => {
     test.describe.configure({ retries: 0 })
     // eslint-disable-next-line no-empty-pattern
     test('quarantined failure', async ({}, testInfo) => {
+      // Waits for the other group's retry, which outlasts the config's short expect timeout.
       await expect.poll(async () => {
         try {
           await access(path.join(testInfo.project.outputDir, 'retry-started'))
@@ -34,7 +35,7 @@ test.describe.parallel('quarantine interruption', () => {
         } catch {
           return false
         }
-      }).toBe(true)
+      }, { timeout: testInfo.timeout }).toBe(true)
       expect(true).toBe(false)
     })
 
