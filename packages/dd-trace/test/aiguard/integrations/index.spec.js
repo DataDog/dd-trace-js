@@ -270,11 +270,13 @@ describe('AIGuard integration wiring', () => {
 
   describe('MCP channel subscription', () => {
     const callToolInterceptChannel = channel('dd-trace:mcp:callTool:intercept')
+    const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
 
     it('subscribes to no MCP channel when the MCP kill switch is off', () => {
       aiguard.enable({}, { aiguard: { ...config.aiguard, DD_AI_GUARD_MCP_ENABLED: false } })
 
       assert.strictEqual(callToolInterceptChannel.hasSubscribers, false)
+      assert.strictEqual(listToolsResultChannel.hasSubscribers, false)
       assert.strictEqual(publishChatIntercept().intercepted, true)
     })
 
@@ -282,6 +284,7 @@ describe('AIGuard integration wiring', () => {
       aiguard.enable({}, { aiguard: { ...config.aiguard, DD_AI_GUARD_DISABLED_INTEGRATIONS: ['mcp'] } })
 
       assert.strictEqual(callToolInterceptChannel.hasSubscribers, false)
+      assert.strictEqual(listToolsResultChannel.hasSubscribers, false)
       assert.strictEqual(publishChatIntercept().intercepted, true)
     })
 
@@ -289,10 +292,12 @@ describe('AIGuard integration wiring', () => {
       aiguard.enable({}, { aiguard: { ...config.aiguard, DD_AI_GUARD_MCP_ENABLED: true } })
 
       assert.strictEqual(callToolInterceptChannel.hasSubscribers, true)
+      assert.strictEqual(listToolsResultChannel.hasSubscribers, true)
 
       aiguard.disable()
 
       assert.strictEqual(callToolInterceptChannel.hasSubscribers, false)
+      assert.strictEqual(listToolsResultChannel.hasSubscribers, false)
     })
   })
 })

@@ -7,18 +7,58 @@ const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
+const { storage } = require('../../../../datadog-core')
 const { AIGuardAbortError, AIGuardClientError } = require('../../../src/aiguard/errors')
 const { SOURCE_AUTO } = require('../../../src/aiguard/tags')
 
 const callToolInterceptChannel = channel('dd-trace:mcp:callTool:intercept')
+const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
+const chatCompletionsInterceptChannel = channel('dd-trace:openai:chat.completions:intercept')
+const responsesInterceptChannel = channel('dd-trace:openai:responses:intercept')
+
+const legacyStorage = storage('legacy')
 
 const MCP_OPTS = { block: true, source: SOURCE_AUTO, integration: 'mcp' }
+const OPENAI_OPTS = { block: true, source: SOURCE_AUTO, integration: 'openai' }
 const REMOTE_URL = 'https://user:secret@mcp.example.com/api/mcp?token=abc#frag'
 // The sent URL: the path stays, and the user information, the query and the fragment go.
 const REMOTE_SERVER_URL = 'https://mcp.example.com/api/mcp'
 // The servers of each evaluation request get request-local IDs. A request with one server has mcp_1.
 const REMOTE_SERVER_ID = 'mcp_1'
 const LOCAL_ID = /^dd_mcp_[0-9a-f]{32}$/
+
+class FakeStream {
+  constructor (chunks) {
+    this.chunks = chunks
+  }
+
+  tee () {
+    return [new FakeStream(this.chunks), new FakeStream(this.chunks)]
+  }
+
+  [Symbol.asyncIterator] () {
+    let index = 0
+    return {
+      next: () => Promise.resolve(index < this.chunks.length
+        ? { done: false, value: this.chunks[index++] }
+        : { done: true, value: undefined }),
+    }
+  }
+}
+
+/**
+ * Creates the local trace of an outer operation, with a span for the model request inside it.
+ */
+function createTrace () {
+  const trace = { started: /** @type {object[]} */ ([]) }
+  const span = () => {
+    const created = { context: () => ({ _trace: trace }) }
+    trace.started.push(created)
+    return created
+  }
+  const root = span()
+  return { trace, root, span }
+}
 
 /**
  * Creates a client with its transport, as the instrumentation publishes them.
@@ -27,6 +67,18 @@ const LOCAL_ID = /^dd_mcp_[0-9a-f]{32}$/
  */
 function createClient (transportInfo) {
   return { client: { name: 'client' }, transport: { name: 'transport' }, transportInfo }
+}
+
+/**
+ * Publishes the listTools result of a client and returns the listed tools.
+ *
+ * @param {ReturnType<typeof createClient>} mcpClient
+ * @param {string[]} names
+ */
+function listTools (mcpClient, names) {
+  const tools = names.map(name => ({ name, inputSchema: { type: 'object', properties: { q: { type: 'string' } } } }))
+  listToolsResultChannel.publish({ ...mcpClient, tools })
+  return tools
 }
 
 /**
@@ -49,35 +101,40 @@ function publishCallTool (mcpClient, params) {
 }
 
 /**
- * Publishes a callTool intercept and runs its hook.
+ * Publishes a callTool intercept and runs its hook in the context of the active span.
  *
  * @param {ReturnType<typeof createClient>} mcpClient
  * @param {object} params
+ * @param {object} [activeSpan]
  */
-function callTool (mcpClient, params) {
+function callTool (mcpClient, params, activeSpan) {
   /** @type {{ beforeCall?: () => Promise<unknown>|undefined, [key: string]: unknown }} */
   const ctx = { ...mcpClient, arguments: [params] }
   callToolInterceptChannel.publish(ctx)
   const { beforeCall } = ctx
   assert.ok(beforeCall, 'the integration installs a beforeCall hook')
-  return beforeCall()
+  // Without a span, the hook runs in the current store, as in the SDK.
+  return activeSpan ? legacyStorage.run({ span: activeSpan }, () => beforeCall()) : beforeCall()
 }
 
 describe('AIGuard MCP integration', () => {
   let evaluate
   let log
   let mcp
+  let openai
 
   beforeEach(() => {
     evaluate = sinon.stub().resolves({ action: 'ALLOW' })
     log = { debug: sinon.stub(), error: sinon.stub() }
     const evaluateModule = proxyquire('../../../src/aiguard/integrations/evaluate', { '../../log': log })
     mcp = proxyquire('../../../src/aiguard/integrations/mcp', { '../../log': log, './evaluate': evaluateModule })
+    openai = proxyquire('../../../src/aiguard/integrations/openai', { './evaluate': evaluateModule })
     mcp.enable({ evaluate }, true)
   })
 
   afterEach(() => {
     mcp.disable()
+    openai.disable()
     sinon.restore()
   })
 
@@ -448,6 +505,742 @@ describe('AIGuard MCP integration', () => {
       mcp.disable()
 
       assert.strictEqual(callToolInterceptChannel.hasSubscribers, false)
+      assert.strictEqual(listToolsResultChannel.hasSubscribers, false)
+    })
+  })
+
+  describe('model request correlation', () => {
+    const mcpServer = {
+      id: REMOTE_SERVER_ID,
+      managed_by: 'client',
+      url: REMOTE_SERVER_URL,
+      transport: 'streamable_http',
+    }
+
+    let remote
+
+    beforeEach(() => {
+      openai.enable({ evaluate }, true, true, true)
+      remote = createClient({ type: 'streamable_http', url: new URL(REMOTE_URL) })
+    })
+
+    /**
+     * Publishes an OpenAI chat completions intercept inside the given trace.
+     *
+     * @param {object} params
+     * @param {object} requestSpan
+     */
+    function interceptChat (params, requestSpan) {
+      const ctx = { arguments: [params], tracingContext: { currentStore: { span: requestSpan } } }
+      chatCompletionsInterceptChannel.publish(ctx)
+      return ctx
+    }
+
+    /**
+     * @param {object} params
+     * @param {object} requestSpan
+     */
+    function interceptResponses (params, requestSpan) {
+      const ctx = { arguments: [params], tracingContext: { currentStore: { span: requestSpan } } }
+      responsesInterceptChannel.publish(ctx)
+      return ctx
+    }
+
+    /**
+     * @param {string} name
+     * @param {object} schema
+     */
+    function chatTool (name, schema) {
+      return { type: 'function', function: { name, parameters: schema } }
+    }
+
+    /**
+     * @param {string} name
+     * @param {string} args
+     * @param {string} [id]
+     */
+    function chatBody (name, args, id = 'call_model') {
+      return {
+        choices: [{
+          message: { role: 'assistant', tool_calls: [{ id, type: 'function', function: { name, arguments: args } }] },
+        }],
+      }
+    }
+
+    function mcpEvaluations () {
+      return evaluate.getCalls().filter(call => call.args[1].mcpServers)
+    }
+
+    it('attaches the server to the model tool call and skips the later callTool check', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      const params = { messages: [{ role: 'user', content: 'Find x' }], tools: [chatTool('search', tool.inputSchema)] }
+      const body = chatBody('search', '{ "q": "x" }')
+      const ctx = interceptChat(params, span())
+
+      assert.strictEqual(await ctx.onResult(body), body)
+
+      sinon.assert.calledOnce(evaluate)
+      assert.deepStrictEqual(evaluate.firstCall.args[0], [
+        { role: 'user', content: 'Find x' },
+        {
+          role: 'assistant',
+          tool_calls: [{
+            id: 'call_model',
+            type: 'function',
+            function: { name: 'search', arguments: '{ "q": "x" }' },
+            mcp: { server_id: REMOTE_SERVER_ID },
+          }],
+        },
+      ])
+      assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{ ...mcpServer, tools: { search: 'search' } }])
+
+      assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root), undefined)
+      sinon.assert.calledOnce(evaluate)
+
+      // The mark is gone: a second call with the same arguments gets its own check.
+      await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root)
+      sinon.assert.calledTwice(evaluate)
+    })
+
+    it('starts a marked call at once with a copy of the params', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, span())
+      await ctx.onResult(chatBody('search', '{"q":"x"}'))
+      const params = { name: 'search', arguments: { q: 'x' } }
+      const callCtx = { ...remote, arguments: [params] }
+      callToolInterceptChannel.publish(callCtx)
+
+      const pending = legacyStorage.run({ span: root }, () => callCtx.beforeCall?.())
+
+      assert.strictEqual(pending, undefined)
+      sinon.assert.calledOnce(evaluate)
+      assert.notStrictEqual(callCtx.arguments[0], params)
+      assert.deepStrictEqual(callCtx.arguments[0], { name: 'search', arguments: { q: 'x' } })
+    })
+
+    it('skips the later check when validation changes the key order of the arguments', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, span())
+      await ctx.onResult(chatBody('search', '{"q":"x","limit":{"max":2,"min":1}}'))
+
+      assert.strictEqual(
+        await callTool(remote, { name: 'search', arguments: { limit: { min: 1, max: 2 }, q: 'x' } }, root),
+        undefined
+      )
+      sinon.assert.calledOnce(evaluate)
+    })
+
+    it('numbers a hosted MCP call that has the name of a linked function tool as its own server', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      const ctx = interceptResponses({
+        input: [
+          { role: 'user', content: 'Find x' },
+          { type: 'mcp_call', id: 'mcp_old', name: 'search', server_label: 'hosted', arguments: '{"q":"old"}' },
+        ],
+        tools: [
+          { type: 'function', name: 'search', parameters: tool.inputSchema },
+          { type: 'mcp', server_label: 'hosted', server_url: 'https://hosted.example.com/mcp' },
+        ],
+      }, span())
+      const response = {
+        output: [
+          { type: 'mcp_call', id: 'mcp_1', name: 'search', server_label: 'hosted', arguments: '{"q":"hosted"}' },
+          { type: 'function_call', call_id: 'call_f', name: 'search', arguments: '{"q":"local"}' },
+        ],
+      }
+      const hosted = {
+        managed_by: 'provider',
+        transport: 'unknown',
+        name: 'hosted',
+        url: 'https://hosted.example.com/mcp',
+        tools: { search: 'search' },
+      }
+
+      await ctx.beforeResult()
+      await ctx.onResult(response)
+
+      const toolCalls = evaluate.secondCall.args[0].flatMap(message => message.tool_calls ?? [])
+      assert.deepStrictEqual(toolCalls.map(toolCall => [toolCall.id, toolCall.mcp]), [
+        ['mcp_old', { server_id: 'mcp_1' }],
+        ['mcp_1', { server_id: 'mcp_1' }],
+        ['call_f', { server_id: 'mcp_2' }],
+      ])
+      assert.deepStrictEqual(evaluate.secondCall.args[1].mcpServers, [
+        { id: 'mcp_1', ...hosted },
+        { ...mcpServer, id: 'mcp_2', tools: { search: 'search' } },
+      ])
+      assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{ id: 'mcp_1', ...hosted }])
+
+      // Only the function call has a mark. The call with the arguments of the hosted call gets its own check.
+      assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'local' } }, root), undefined)
+      await callTool(remote, { name: 'search', arguments: { q: 'hosted' } }, root)
+      sinon.assert.calledThrice(evaluate)
+    })
+
+    it('links a chat completions tool call that has a function but no type', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { span } = createTrace()
+      const ctx = interceptChat({
+        messages: [
+          { role: 'user', content: 'Find x' },
+          { role: 'assistant', tool_calls: [{ id: 'call_untyped', function: { name: 'search', arguments: '{}' } }] },
+        ],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, span())
+
+      await ctx.beforeResult()
+
+      assert.deepStrictEqual(evaluate.firstCall.args[0][1].tool_calls[0].mcp, { server_id: REMOTE_SERVER_ID })
+    })
+
+    it('links only the chat completions tool calls of function tools', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { span } = createTrace()
+      const ctx = interceptChat({
+        messages: [
+          { role: 'user', content: 'Find x' },
+          { role: 'assistant', tool_calls: [{ id: 'call_custom', type: 'custom', function: { name: 'search' } }] },
+        ],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, span())
+
+      await ctx.beforeResult()
+
+      assert.ok(!Object.hasOwn(evaluate.firstCall.args[0][1].tool_calls[0], 'mcp'))
+      assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1], 'mcpServers'), false)
+    })
+
+    it('evaluates a later call that has other arguments, another client or another trace', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      const other = createClient(remote.transportInfo)
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, span())
+      await ctx.onResult(chatBody('search', '{"q":"x"}'))
+
+      await callTool(remote, { name: 'search', arguments: { q: 'y' } }, root)
+      assert.strictEqual(mcpEvaluations().length, 2)
+      await callTool(other, { name: 'search', arguments: { q: 'x' } }, root)
+      assert.strictEqual(mcpEvaluations().length, 3)
+      await callTool(remote, { name: 'search', arguments: { q: 'x' } }, createTrace().root)
+      assert.strictEqual(mcpEvaluations().length, 4)
+      await callTool(remote, { name: 'search', arguments: { q: 'x' } })
+      assert.strictEqual(mcpEvaluations().length, 5)
+
+      // The mark is still there for the matching call.
+      assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root), undefined)
+      assert.strictEqual(mcpEvaluations().length, 5)
+    })
+
+    it('evaluates a later call on another connection of the same client, with the server of that connection',
+      async () => {
+        const [tool] = listTools(remote, ['search'])
+        const { root, span } = createTrace()
+        const ctx = interceptChat({
+          messages: [{ role: 'user', content: 'Find x' }],
+          tools: [chatTool('search', tool.inputSchema)],
+        }, span())
+        await ctx.onResult(chatBody('search', '{"q":"x"}'))
+        // The client closes its connection, and connects to another server in the same trace.
+        const reconnected = {
+          client: remote.client,
+          transport: { name: 'other transport' },
+          transportInfo: { type: 'stdio', command: 'uvx', args: ['mcp-example'] },
+        }
+        listTools(reconnected, ['search'])
+
+        await callTool(reconnected, { name: 'search', arguments: { q: 'x' } }, root)
+
+        const evaluations = mcpEvaluations()
+        assert.strictEqual(evaluations.length, 2)
+        assert.deepStrictEqual(evaluations[0].args[1].mcpServers, [{ ...mcpServer, tools: { search: 'search' } }])
+        const [messages, opts] = evaluations[1].args
+        assert.deepStrictEqual(messages[0].tool_calls[0].function, { name: 'search', arguments: '{"q":"x"}' })
+        assert.deepStrictEqual(opts.mcpServers, [{
+          id: 'mcp_1',
+          managed_by: 'client',
+          transport: 'stdio',
+          command: 'uvx',
+          args: ['mcp-example'],
+          tools: { search: 'search' },
+        }])
+        assert.strictEqual(messages[0].tool_calls[0].mcp.server_id, 'mcp_1')
+
+        // The mark of the first connection stays, so a call on that connection still skips its check.
+        assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root), undefined)
+        assert.strictEqual(mcpEvaluations().length, 2)
+      })
+
+    it('makes no marks for a blocked response', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      evaluate.onFirstCall().rejects(new AIGuardAbortError('blocked', [], {}, []))
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, span())
+
+      await assert.rejects(ctx.onResult(chatBody('search', '{"q":"x"}')), { name: 'AIGuardAbortError' })
+      await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root)
+
+      assert.strictEqual(mcpEvaluations().length, 2)
+    })
+
+    it('makes no marks for a failed response evaluation', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      evaluate.onFirstCall().rejects(new Error('unavailable'))
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, span())
+      const body = chatBody('search', '{"q":"x"}')
+
+      assert.strictEqual(await ctx.onResult(body), body)
+      await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root)
+
+      assert.strictEqual(mcpEvaluations().length, 2)
+    })
+
+    /**
+     * @param {...string} args The JSON arguments of the tool call of each choice.
+     */
+    function chatChoices (...args) {
+      return {
+        choices: args.map((text, index) => ({
+          message: {
+            role: 'assistant',
+            tool_calls: [{ id: `call_${index}`, type: 'function', function: { name: 'search', arguments: text } }],
+          },
+        })),
+      }
+    }
+
+    it('makes no marks for an allowed choice when another choice is blocked', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      evaluate.onSecondCall().rejects(new AIGuardAbortError('blocked', [], {}, []))
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, span())
+
+      await assert.rejects(ctx.onResult(chatChoices('{"q":"a"}', '{"q":"b"}')), { name: 'AIGuardAbortError' })
+      sinon.assert.calledTwice(evaluate)
+      await callTool(remote, { name: 'search', arguments: { q: 'a' } }, root)
+
+      sinon.assert.calledThrice(evaluate)
+    })
+
+    it('marks only the choices whose evaluation completes', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      evaluate.onFirstCall().rejects(new Error('unavailable'))
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, span())
+      const body = chatChoices('{"q":"a"}', '{"q":"b"}')
+
+      assert.strictEqual(await ctx.onResult(body), body)
+      sinon.assert.calledTwice(evaluate)
+      assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'b' } }, root), undefined)
+      sinon.assert.calledTwice(evaluate)
+      await callTool(remote, { name: 'search', arguments: { q: 'a' } }, root)
+      sinon.assert.calledThrice(evaluate)
+    })
+
+    it('marks the tool calls of a monitored response', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      evaluate.onFirstCall().resolves({ action: 'DENY', reason: 'monitored' })
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, span())
+
+      await ctx.onResult(chatBody('search', '{"q":"x"}'))
+
+      assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root), undefined)
+      sinon.assert.calledOnce(evaluate)
+    })
+
+    it('maps a converted model name to the original tool of each client', async () => {
+      const github = createClient({ type: 'streamable_http', url: new URL('https://github.example.com/mcp') })
+      const jira = createClient({ type: 'stdio', command: 'uvx', args: ['mcp-example'] })
+      const [githubSearch] = listTools(github, ['search'])
+      const [jiraSearch] = listTools(jira, ['search'])
+      const { root, span } = createTrace()
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('github__search', githubSearch.inputSchema), chatTool('jira-search', jiraSearch.inputSchema)],
+      }, span())
+      const body = {
+        choices: [{
+          message: {
+            role: 'assistant',
+            tool_calls: [
+              { id: 'call_1', type: 'function', function: { name: 'github__search', arguments: '{"q":"x"}' } },
+              { id: 'call_2', type: 'function', function: { name: 'jira-search', arguments: '{"q":"x"}' } },
+            ],
+          },
+        }],
+      }
+
+      await ctx.onResult(body)
+
+      const [messages, opts] = evaluate.firstCall.args
+      // Two different servers of one request get two entries, in the order of their tool calls.
+      assert.deepStrictEqual(messages[1].tool_calls.map(toolCall => toolCall.mcp.server_id), ['mcp_1', 'mcp_2'])
+      assert.deepStrictEqual(opts.mcpServers.map(server => [server.id, server.url ?? server.command, server.tools]), [
+        ['mcp_1', 'https://github.example.com/mcp', { github__search: 'search' }],
+        ['mcp_2', 'uvx', { 'jira-search': 'search' }],
+      ])
+
+      // Each client consumes its own mark.
+      assert.strictEqual(await callTool(jira, { name: 'search', arguments: { q: 'x' } }, root), undefined)
+      assert.strictEqual(await callTool(github, { name: 'search', arguments: { q: 'x' } }, root), undefined)
+      sinon.assert.calledOnce(evaluate)
+    })
+
+    it('does not link when the model request span is the root of its trace', async () => {
+      const [tool] = listTools(remote, ['search'])
+      // The OpenAI request span is the root: no outer operation keeps the marks for a later callTool.
+      const { root } = createTrace()
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, root)
+
+      await ctx.onResult(chatBody('search', '{"q":"x"}'))
+      await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root)
+
+      sinon.assert.calledTwice(evaluate)
+      assert.ok(!Object.hasOwn(evaluate.firstCall.args[0][1].tool_calls[0], 'mcp'))
+      assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1], 'mcpServers'), false)
+      // The later callTool gets its own check.
+      assert.deepStrictEqual(evaluate.secondCall.args[1].mcpServers, [{ ...mcpServer, tools: { search: 'search' } }])
+    })
+
+    it('links when the model request span has a parent span', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, span())
+
+      await ctx.onResult(chatBody('search', '{"q":"x"}'))
+      await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root)
+
+      sinon.assert.calledOnce(evaluate)
+      assert.deepStrictEqual(evaluate.firstCall.args[0][1].tool_calls[0].mcp, { server_id: REMOTE_SERVER_ID })
+    })
+
+    it('gives one entry to two tool calls of one server, in the history and in the response', async () => {
+      const [search, read] = listTools(remote, ['search', 'read'])
+      const { span } = createTrace()
+      const ctx = interceptChat({
+        messages: [
+          { role: 'user', content: 'Find x' },
+          {
+            role: 'assistant',
+            tool_calls: [{ id: 'call_h', type: 'function', function: { name: 'read', arguments: '{}' } }],
+          },
+          { role: 'tool', tool_call_id: 'call_h', content: 'x' },
+        ],
+        tools: [chatTool('search', search.inputSchema), chatTool('read', read.inputSchema)],
+      }, span())
+
+      await ctx.beforeResult()
+      await ctx.onResult(chatBody('search', '{"q":"x"}'))
+
+      const [input, output] = evaluate.getCalls().map(call => call.args)
+      assert.deepStrictEqual(input[1].mcpServers, [{ ...mcpServer, tools: { read: 'read' } }])
+      assert.deepStrictEqual(output[1].mcpServers, [{ ...mcpServer, tools: { read: 'read', search: 'search' } }])
+      const references = output[0].flatMap(message => message.tool_calls ?? []).map(toolCall => toolCall.mcp)
+      assert.deepStrictEqual(references, [{ server_id: 'mcp_1' }, { server_id: 'mcp_1' }])
+    })
+
+    // The chat completions tool runner of openai (src/lib/AbstractChatCompletionRunner.ts) gives each
+    // model request new tool objects, with the parameters object of the application.
+    for (const stream of [false, true]) {
+      it(`links the tools that the chat completions tool runner sends (stream: ${stream})`, async () => {
+        mcp.disable()
+        openai.disable()
+        openai.enable({ evaluate }, true, stream, true)
+        mcp.enable({ evaluate }, true)
+        const [tool] = listTools(remote, ['search'])
+        const { root, span } = createTrace()
+        const runnerTool = {
+          type: 'function',
+          function: { name: 'search', parameters: tool.inputSchema, description: undefined, strict: undefined },
+        }
+        const ctx = interceptChat({
+          messages: [{ role: 'user', content: 'Find x' }],
+          tools: [runnerTool],
+          tool_choice: 'auto',
+          stream,
+        }, span())
+
+        if (stream) {
+          const chunk = {
+            choices: [{
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [{
+                  index: 0,
+                  id: 'call_model',
+                  type: 'function',
+                  function: { name: 'search', arguments: '{"q":"x"}' },
+                }],
+              },
+              finish_reason: 'tool_calls',
+            }],
+          }
+          const body = await ctx.onResult(new FakeStream([chunk]))
+          for await (const received of body) assert.ok(received)
+        } else {
+          await ctx.onResult(chatBody('search', '{"q":"x"}'))
+        }
+        // The runner runs the tool after the response evaluation, in the same trace.
+        assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root), undefined)
+
+        sinon.assert.calledOnce(evaluate)
+        assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{ ...mcpServer, tools: { search: 'search' } }])
+      })
+    }
+
+    it('falls back to the callTool check for cloned schemas', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      const params = {
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', structuredClone(tool.inputSchema))],
+      }
+      const ctx = interceptChat(params, span())
+
+      await ctx.beforeResult()
+      await ctx.onResult(chatBody('search', '{"q":"x"}'))
+      await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root)
+
+      sinon.assert.calledThrice(evaluate)
+      assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1], 'mcpServers'), false)
+      assert.strictEqual(Object.hasOwn(evaluate.secondCall.args[1], 'mcpServers'), false)
+      assert.ok(!Object.hasOwn(evaluate.secondCall.args[0][1].tool_calls[0], 'mcp'))
+      assert.strictEqual(mcpEvaluations().length, 1)
+    })
+
+    it('leaves the evaluations generic when the model request is the root of its trace', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const trace = { started: /** @type {object[]} */ ([]) }
+      const requestSpan = { context: () => ({ _trace: trace }) }
+      trace.started.push(requestSpan)
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, requestSpan)
+
+      await ctx.onResult(chatBody('search', '{"q":"x"}'))
+      await callTool(remote, { name: 'search', arguments: { q: 'x' } })
+
+      sinon.assert.calledTwice(evaluate)
+      assert.ok(!Object.hasOwn(evaluate.firstCall.args[0][1].tool_calls[0], 'mcp'))
+      assert.strictEqual(mcpEvaluations().length, 1)
+    })
+
+    it('attaches the servers of the MCP tool calls in the input history', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { span } = createTrace()
+      const history = {
+        role: 'assistant',
+        tool_calls: [{ id: 'call_old', type: 'function', function: { name: 'search', arguments: '{"q":"x"}' } }],
+      }
+      const params = {
+        messages: [
+          { role: 'user', content: 'Find x' },
+          history,
+          { role: 'tool', tool_call_id: 'call_old', content: 'x' },
+        ],
+        tools: [chatTool('search', tool.inputSchema)],
+      }
+      const snapshot = structuredClone(params)
+      const ctx = interceptChat(params, span())
+
+      await ctx.beforeResult()
+
+      const [messages, opts] = evaluate.firstCall.args
+      assert.deepStrictEqual(messages[1].tool_calls[0].mcp, { server_id: REMOTE_SERVER_ID })
+      assert.deepStrictEqual(opts, {
+        ...OPENAI_OPTS,
+        childOf: ctx.tracingContext.currentStore.span,
+        mcpServers: [{ ...mcpServer, tools: { search: 'search' } }],
+      })
+      assert.deepStrictEqual(params, snapshot)
+      assert.strictEqual(params.messages[1], history)
+    })
+
+    it('keeps the request and the response of the application unchanged', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { span } = createTrace()
+      const params = { messages: [{ role: 'user', content: 'Find x' }], tools: [chatTool('search', tool.inputSchema)] }
+      const body = chatBody('search', '{"q":"x"}')
+      const paramsSnapshot = structuredClone(params)
+      const bodySnapshot = structuredClone(body)
+      const ctx = interceptChat(params, span())
+
+      await ctx.beforeResult()
+      await ctx.onResult(body)
+
+      assert.deepStrictEqual(params, paramsSnapshot)
+      assert.deepStrictEqual(body, bodySnapshot)
+      assert.strictEqual(params.tools[0].function.parameters, tool.inputSchema)
+    })
+
+    it('marks the tool calls of a streamed chat completion that it analyzes', async () => {
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+        stream: true,
+      }, span())
+      const chunks = [
+        {
+          choices: [{
+            index: 0,
+            delta: {
+              tool_calls: [{ index: 0, id: 'call_s', type: 'function', function: { name: 'search', arguments: '' } }],
+            },
+          }],
+        },
+        { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"q":"x"}' } }] } }] },
+      ]
+
+      await ctx.onResult(new FakeStream(chunks))
+
+      assert.deepStrictEqual(evaluate.firstCall.args[0][1].tool_calls[0].mcp, { server_id: REMOTE_SERVER_ID })
+      assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root), undefined)
+      sinon.assert.calledOnce(evaluate)
+    })
+
+    it('leaves the check to callTool when streamed responses are not analyzed', async () => {
+      openai.disable()
+      openai.enable({ evaluate }, true, false, true)
+      const [tool] = listTools(remote, ['search'])
+      const { root, span } = createTrace()
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+        stream: true,
+      }, span())
+
+      assert.strictEqual(ctx.onResult, undefined)
+      await ctx.beforeResult()
+      await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root)
+
+      sinon.assert.calledTwice(evaluate)
+      assert.strictEqual(mcpEvaluations().length, 1)
+    })
+
+    for (const stream of [false, true]) {
+      it(`marks the function calls of a ${stream ? 'streamed ' : ''}Responses API output`, async () => {
+        const [tool] = listTools(remote, ['search'])
+        const { root, span } = createTrace()
+        const params = {
+          input: 'Find x',
+          tools: [{ type: 'function', name: 'srv_search', parameters: tool.inputSchema }],
+          stream,
+        }
+        const response = {
+          output: [{ type: 'function_call', call_id: 'call_r', name: 'srv_search', arguments: '{"q":"x"}' }],
+        }
+        const ctx = interceptResponses(params, span())
+
+        await ctx.onResult(stream ? new FakeStream([{ type: 'response.completed', response }]) : response)
+
+        const [messages, opts] = evaluate.firstCall.args
+        assert.deepStrictEqual(messages[1], {
+          role: 'assistant',
+          tool_calls: [{
+            id: 'call_r',
+            function: { name: 'srv_search', arguments: '{"q":"x"}' },
+            mcp: { server_id: REMOTE_SERVER_ID },
+          }],
+        })
+        assert.deepStrictEqual(opts.mcpServers, [{ ...mcpServer, tools: { srv_search: 'search' } }])
+        assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root), undefined)
+        sinon.assert.calledOnce(evaluate)
+      })
+    }
+
+    it('runs the callback of each evaluation, by the index of its conversation', async () => {
+      const evaluateModule = proxyquire('../../../src/aiguard/integrations/evaluate', { '../../log': log })
+      const conversation = [{ role: 'assistant', content: 'second' }]
+      const servers = [{ ...mcpServer, tools: { search: 'search' } }]
+      const skipped = sinon.spy()
+      const onEvaluated = sinon.spy()
+
+      const result = evaluateModule.evaluate(undefined, { evaluate }, [[], conversation], OPENAI_OPTS, [
+        { onEvaluated: skipped },
+        { mcpServers: servers, onEvaluated },
+      ])
+
+      assert.strictEqual(await result, undefined)
+      sinon.assert.calledOnceWithExactly(evaluate, conversation, { ...OPENAI_OPTS, mcpServers: servers })
+      sinon.assert.notCalled(skipped)
+      sinon.assert.calledOnce(onEvaluated)
+    })
+
+    for (const api of ['chat completions', 'Responses API']) {
+      it(`links the ${api} tools that the request has when the call starts`, async () => {
+        const [tool] = listTools(remote, ['search'])
+        const { root, span } = createTrace()
+        const isChat = api === 'chat completions'
+        const params = isChat
+          ? { messages: [{ role: 'user', content: 'Find x' }], tools: [chatTool('search', tool.inputSchema)] }
+          : { input: 'Find x', tools: [{ type: 'function', name: 'search', parameters: tool.inputSchema }] }
+        const ctx = isChat ? interceptChat(params, span()) : interceptResponses(params, span())
+        // The application changes the request object while the call is pending.
+        params.tools = []
+
+        await ctx.onResult(isChat
+          ? chatBody('search', '{"q":"x"}')
+          : { output: [{ type: 'function_call', call_id: 'call_r', name: 'search', arguments: '{"q":"x"}' }] })
+
+        assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{ ...mcpServer, tools: { search: 'search' } }])
+        assert.strictEqual(await callTool(remote, { name: 'search', arguments: { q: 'x' } }, root), undefined)
+        sinon.assert.calledOnce(evaluate)
+      })
+    }
+
+    it('links no tool when the MCP kill switch is off', async () => {
+      openai.disable()
+      openai.enable({ evaluate }, true, true, false)
+      const [tool] = listTools(remote, ['search'])
+      const { span } = createTrace()
+      const ctx = interceptChat({
+        messages: [{ role: 'user', content: 'Find x' }],
+        tools: [chatTool('search', tool.inputSchema)],
+      }, span())
+
+      await ctx.onResult(chatBody('search', '{"q":"x"}'))
+
+      assert.ok(!Object.hasOwn(evaluate.firstCall.args[0][1].tool_calls[0], 'mcp'))
+      assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1], 'mcpServers'), false)
     })
   })
 })

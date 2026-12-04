@@ -22,6 +22,8 @@ const serverToolRegisteredCh = channel('apm:mcp:server:tool:registered')
 //   in-flight call does, because the check was for the server of the transport it published;
 // - the request timeout of the SDK has not started, so the check adds to the duration of the call.
 const callToolInterceptCh = channel('dd-trace:mcp:callTool:intercept')
+// Published when Client.listTools resolves, before the caller gets the tools.
+const listToolsResultCh = channel('dd-trace:mcp:listTools:result')
 
 const DISTRIBUTED_TRACE_META_KEY = '_dd_trace_context'
 const TRACED_METHOD_PREFIX = /^(?:tools|resources|prompts)\//
@@ -381,6 +383,37 @@ function wrapCallTool (callTool, sdkKey) {
   }
 }
 
+// Shimmer, not Orchestrion: the transport values must come from this file. To read them on the
+// Orchestrion channel of Client_listTools, this file must subscribe to that channel itself. That
+// subscriber keeps the channel active in every process, also when no subscriber listens to
+// listToolsResultCh. With no subscriber, this wrapper only checks hasSubscribers.
+/**
+ * @param {Function} listTools
+ */
+function wrapListTools (listTools) {
+  return function listToolsWithResult () {
+    const transport = this.transport
+    // Without a transport, the SDK rejects the call, and no later call can use the tools.
+    if (!listToolsResultCh.hasSubscribers || !transport) return listTools.apply(this, arguments)
+
+    const result = listTools.apply(this, arguments)
+    if (typeof result?.then !== 'function') return result
+
+    // The caller gets the tools after the subscribers, so a model request built from them can link to this client.
+    return result.then(listed => {
+      if (listToolsResultCh.hasSubscribers) {
+        listToolsResultCh.publish({
+          client: this,
+          transport,
+          transportInfo: describeTransport(transport),
+          tools: listed.tools,
+        })
+      }
+      return listed
+    })
+  }
+}
+
 /**
  * @param {Function|undefined} Client
  * @param {string} sdkKey The package directory and the build of the SDK copy.
@@ -390,6 +423,7 @@ function wrapClient (Client, sdkKey) {
   if (typeof prototype?.callTool === 'function') {
     shimmer.wrap(prototype, 'callTool', callTool => wrapCallTool(callTool, sdkKey))
   }
+  if (typeof prototype?.listTools === 'function') shimmer.wrap(prototype, 'listTools', wrapListTools)
   return Client
 }
 

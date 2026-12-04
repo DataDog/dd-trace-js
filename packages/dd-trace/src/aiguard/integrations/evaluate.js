@@ -3,6 +3,14 @@
 const log = require('../../log')
 
 /**
+ * @typedef {object} ConversationMcp The MCP data of one conversation.
+ * @property {import('../../../../../index').aiguard.McpServer[]} [mcpServers] The MCP servers that the
+ *   tool calls of the conversation reference.
+ * @property {() => void} [onEvaluated] Runs when the evaluation of the conversation completes and no
+ *   evaluation blocks, also for a verdict that does not block in monitor mode.
+ */
+
+/**
  * Runs one evaluation per conversation and rejects if any of them says block.
  *
  * Evaluations run concurrently and all of them are awaited, so a slow one cannot hide a block
@@ -13,22 +21,36 @@ const log = require('../../log')
  * @param {object} aiguard
  * @param {Array<Array<object>>} conversations One complete message list per evaluation.
  * @param {object} opts
+ * @param {Array<ConversationMcp|undefined>} [mcp] The MCP data of each conversation, by index.
  * @returns {Promise<void>|undefined} `undefined` when there is nothing to evaluate.
  */
-function evaluate (interceptCtx, aiguard, conversations, opts) {
+function evaluate (interceptCtx, aiguard, conversations, opts, mcp) {
   if (!conversations?.length) return
 
   const parentSpan = interceptCtx?.tracingContext?.currentStore?.span
   const evaluateOpts = parentSpan ? { ...opts, childOf: parentSpan } : opts
   const evaluations = []
+  let evaluatedCallbacks
 
-  for (const messages of conversations) {
-    if (messages?.length) evaluations.push(evaluateOne(aiguard, messages, evaluateOpts))
+  for (let i = 0; i < conversations.length; i++) {
+    const messages = conversations[i]
+    if (!messages?.length) continue
+
+    const conversationMcp = mcp?.[i]
+    if (conversationMcp?.onEvaluated) {
+      evaluatedCallbacks ??= []
+      evaluatedCallbacks[evaluations.length] = conversationMcp.onEvaluated
+    }
+    const mcpServers = conversationMcp?.mcpServers
+    evaluations.push(evaluateOne(aiguard, messages, mcpServers ? { ...evaluateOpts, mcpServers } : evaluateOpts))
   }
 
   if (evaluations.length === 0) return
 
-  return Promise.allSettled(evaluations).then(throwFirstBlock)
+  return Promise.allSettled(evaluations).then(results => {
+    throwFirstBlock(results)
+    if (evaluatedCallbacks) runEvaluatedCallbacks(results, evaluatedCallbacks)
+  })
 }
 
 /**
@@ -65,6 +87,18 @@ function throwFirstBlock (results) {
   }
 
   if (block) throw block
+}
+
+/**
+ * Runs the callback of each evaluation that completed. It runs only when no evaluation blocked.
+ *
+ * @param {Array<{ status: string }>} results
+ * @param {Array<(() => void)|undefined>} callbacks
+ */
+function runEvaluatedCallbacks (results, callbacks) {
+  for (let i = 0; i < results.length; i++) {
+    if (results[i].status === 'fulfilled') callbacks[i]?.()
+  }
 }
 
 module.exports = { evaluate }
