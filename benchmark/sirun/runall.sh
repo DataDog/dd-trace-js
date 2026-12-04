@@ -95,16 +95,13 @@ echo "  cpuset: $(cat /proc/self/status 2>/dev/null | grep Cpus_allowed_list || 
 
 # MAJOR_VERSION is provided by each benchmark stage. The exact patch is pinned once
 # in the plugin versions manifest (node-<major>); read it so a Node bump there is the
-# single change that moves the benchmark runtime. The baseline reads the candidate's
-# manifest when it is available, so both sides of a Node bump run the same runtime and
-# the analyzer compares one pair per scenario.
-NODE_MANIFEST="${CWD}/../../packages/dd-trace/test/plugins/versions/package.json"
-if [[ "${BASELINE_OR_CANDIDATE:-}" == "baseline" && -f /app/candidate/packages/dd-trace/test/plugins/versions/package.json ]]; then
-  NODE_MANIFEST=/app/candidate/packages/dd-trace/test/plugins/versions/package.json
-fi
-NODE_VERSION=$(sed -n "s/.*\"node-${MAJOR_VERSION}\": *\"npm:node@\([0-9.]*\)\".*/\1/p" "${NODE_MANIFEST}")
+# single change that moves the benchmark runtime. The baseline also reads the candidate's
+# pin, so both sides of a Node bump run the same runtime.
+PIN_ROOT=/app/candidate; [[ -d ${PIN_ROOT} ]] || PIN_ROOT="${CWD}/../.."
+NODE_VERSION=$(sed -n "s/.*\"node-${MAJOR_VERSION}\": *\"npm:node@\([0-9.]*\)\".*/\1/p" \
+  "${PIN_ROOT}/packages/dd-trace/test/plugins/versions/package.json")
 if [[ -z "${NODE_VERSION}" ]]; then
-  echo "No node-${MAJOR_VERSION} pin in ${NODE_MANIFEST}" >&2
+  echo "No node-${MAJOR_VERSION} pin in packages/dd-trace/test/plugins/versions/package.json" >&2
   exit 1
 fi
 nvm install "${NODE_VERSION}"
