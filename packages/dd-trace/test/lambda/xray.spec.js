@@ -491,6 +491,49 @@ describe('Lambda X-Ray metadata lifecycle', () => {
     }
   }
 
+  for (const duringHandler of [false, true]) {
+    for (const throws of [false, true]) {
+      it(`contains async UDP errors during handler=${duringHandler} with customer error=${throws}`, async () => {
+        createSocket.callsFake(() => {
+          const socket = new EventEmitter()
+          socket.send = sinon.spy()
+          socket.close = sinon.spy()
+          sockets.push(socket)
+          return socket
+        })
+        const result = { statusCode: 200 }
+        const customerError = Error('customer failure')
+        const transportError = Error('bind failed')
+        let calls = 0
+        const wrapped = facade.wrap(async () => {
+          calls++
+          await Promise.resolve()
+          if (duringHandler) sockets[sockets.length - 1].emit('error', transportError)
+          if (throws) throw customerError
+          return result
+        }, { injectLogContext: false, createInferredSpan: false })
+        for (let invocation = 1; invocation <= 2; invocation++) {
+          traces.length = 0
+          const firstSocket = sockets.length
+          const pending = wrapped(httpEvent(), { ...context })
+          if (throws) await assert.rejects(pending, error => error === customerError)
+          else assert.strictEqual(await pending, result)
+          assert.strictEqual(calls, invocation)
+          const span = assertExactlyOneLambdaSpan(traces)
+          assert.strictEqual(span.parent_id.toString(10), '5678')
+          assert.strictEqual(span.error, throws ? 1 : 0)
+          assert.strictEqual(clock.countTimers(), 0)
+          for (const socket of sockets.slice(firstSocket)) {
+            if (socket.close.callCount === 0) socket.emit('error', transportError)
+            // Completion does not await UDP, and a later send callback must not close again.
+            socket.send.firstCall.args[5](transportError)
+            assert.strictEqual(socket.close.callCount, 1)
+          }
+        }
+      })
+    }
+  }
+
   it('retains wrapper metadata through native plugin disable and re-enable', async () => {
     const wrapped = facade.wrap(async () => ({}), { injectLogContext: false })
     await wrapped(stepEvent, { ...context })

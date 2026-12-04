@@ -54,17 +54,32 @@ function add (key, metadata) {
   const address = parts[0]
   const message = Buffer.from(`{"format": "json", "version": 1}\n${segment}`)
   let socket
-  // Match XrayService.sendSubsegment's catch boundary and Error-only cleanup. Generation and
-  // asynchronous socket/close errors deliberately retain their source behavior.
+  let closed = false
+  const close = () => {
+    if (!socket || closed) return
+    closed = true
+    socket.removeListener('error', onError)
+    try {
+      socket.close()
+    } catch (error) {
+      log.debug('Unable to close Lambda X-Ray socket: %s', error)
+    }
+  }
+  const onError = error => {
+    close()
+    log.debug('Unable to send Lambda X-Ray metadata: %s', error)
+  }
   try {
     socket = dgram.createSocket('udp4')
+    // Bind errors are emitted asynchronously and cannot reach the send try/catch.
+    socket.once('error', onError)
     socket.send(message, 0, message.length, port, address, (error, bytes) => {
-      socket?.close()
+      close()
       log.debug('Xray daemon received metadata payload: %j', { error, bytes })
     })
   } catch (error) {
     if (error instanceof Error) {
-      socket?.close()
+      close()
       log.debug('Error occurred submitting to Xray daemon: %s', error)
     }
   }
