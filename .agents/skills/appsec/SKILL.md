@@ -27,8 +27,6 @@ Read the reference for the product you are changing:
 - **Decisions stay in the product.** Instrumentation publishes data and exposes an `abortController`. Logic lives in
   `appsec/` or `aiguard/`.
 - **Supported versions only.** Name a rare case as a known limitation in the PR instead of adding code for it.
-- **The cross-SDK RFC names tags.** When the RFC is unclear, match `DataDog/system-tests` first (if present), then
-  `dd-trace-py`.
 - `req` in the WAF path can be a plain object (Lambda), so guard HTTP-specific access. Read the request through
   `store.js#getActiveRequest()`.
 - `ASM_FEATURES` one-click works only while `DD_APPSEC_ENABLED` is unset. RASP and API Security can still activate on
