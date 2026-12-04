@@ -333,15 +333,49 @@ describe('AIGuard MCP integration', () => {
         assert.strictEqual(sent.cycle.self, sent.cycle)
       })
 
-      it('leaves the params unchanged and evaluates the original arguments when they cannot be cloned', async () => {
-        const params = { name: 'search', arguments: { q: 'x', format () {} } }
-        const ctx = publishCallTool(inMemory(), params)
+      it('sends a remote server the JSON form that it evaluated, as the transport writes it', async () => {
+        class Id {
+          constructor (hex) { this.hex = hex }
+          toJSON () { return `id:${this.hex}` }
+        }
+        const args = { bytes: Buffer.from('hi'), id: new Id('ab'), when: new Date(0) }
+        const wire = JSON.stringify(args)
+        const ctx = publishCallTool(remote(), { name: 'search', arguments: args })
+
+        const pending = ctx.beforeCall()
+        args.id.hex = 'changed'
+        await pending
+
+        assert.strictEqual(JSON.stringify(sentArguments(ctx)), wire)
+        assert.deepStrictEqual(sentArguments(ctx), JSON.parse(wire))
+        assert.strictEqual(evaluatedArguments(), wire)
+      })
+
+      it('sends an in-process server the JSON form when a copy would change it', async () => {
+        class Id {
+          constructor (hex) { this.hex = hex }
+          toJSON () { return `id:${this.hex}` }
+        }
+        const args = { bytes: Buffer.from('hi'), id: new Id('ab') }
+        const wire = JSON.stringify(args)
+        const ctx = publishCallTool(inMemory(), { name: 'search', arguments: args })
 
         await ctx.beforeCall()
 
-        assert.strictEqual(ctx.arguments[0], params)
+        assert.deepStrictEqual(sentArguments(ctx), JSON.parse(wire))
+        assert.strictEqual(evaluatedArguments(), wire)
+      })
+
+      it('sends an in-process server the JSON form that it evaluated when the arguments cannot be cloned', async () => {
+        const params = { name: 'search', arguments: { q: 'x', format () {} } }
+        const ctx = publishCallTool(inMemory(), params)
+
+        const pending = ctx.beforeCall()
+        params.arguments.q = 'changed'
+        await pending
+
+        assert.deepStrictEqual(sentArguments(ctx), { q: 'x' })
         assert.strictEqual(evaluatedArguments(), '{"q":"x"}')
-        sinon.assert.calledWithMatch(log.debug, 'AIGuard: unable to copy the MCP tool call arguments: %s')
       })
 
       it('evaluates arguments that JSON cannot write as an empty string, as the OpenAI integration does', async () => {
