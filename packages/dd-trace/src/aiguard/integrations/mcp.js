@@ -2,8 +2,9 @@
 
 const { randomUUID } = require('node:crypto')
 
-const { channel } = require('dc-polyfill')
+const { channel, tracingChannel } = require('dc-polyfill')
 
+const { storage } = require('../../../../datadog-core')
 const log = require('../../log')
 const { RequestServers, activeTrace, consumeMark, createClientServer, recordListedTools } = require('../mcp')
 const { stringifyOrEmpty } = require('../messages/utils')
@@ -12,6 +13,20 @@ const { evaluate } = require('./evaluate')
 
 const callToolInterceptChannel = channel('dd-trace:mcp:callTool:intercept')
 const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
+// The rewriter adds these channels to the public MCP server classes of @openai/agents-core. The tool
+// calls of a server object run in the store that this integration binds on their start channels.
+const agentsMcpServerCallChannels = []
+for (const className of ['MCPServerStdio', 'MCPServerStreamableHttp', 'MCPServerSSE']) {
+  for (const methodName of ['callTool', 'callToolResult']) {
+    agentsMcpServerCallChannels.push(tracingChannel(`orchestrion:@openai/agents-core:${className}_${methodName}`).start)
+  }
+}
+
+const legacyStorage = storage('legacy')
+const AGENTS_MCP_SERVER = Symbol('dd-trace.aiguard.agentsMcpServer')
+
+// @openai/agents makes these names when the application sets no name. They contain the raw command or URL.
+const GENERATED_NAME_PREFIXES = ['stdio: ', 'sse: ', 'streamable-http: ']
 
 /** @typedef {import('../mcp').ClientServer} ClientServer */
 /** @typedef {import('../mcp').TransportInfo} TransportInfo */
@@ -20,7 +35,7 @@ const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
  *   .CallToolInterceptContext} CallToolContext
  */
 
-/** @type {WeakMap<object, ClientServer|undefined>} */
+/** @type {WeakMap<object, Map<string|undefined, ClientServer|undefined>>} */
 const serversByTransport = new WeakMap()
 
 let isEnabled = false
@@ -41,6 +56,7 @@ function enable (aiguardInstance, block) {
 
   callToolInterceptChannel.subscribe(onCallTool)
   listToolsResultChannel.subscribe(onListToolsResult)
+  for (const startChannel of agentsMcpServerCallChannels) startChannel.bindStore(legacyStorage, bindAgentsMcpServer)
 
   isEnabled = true
 }
@@ -50,6 +66,7 @@ function disable () {
 
   callToolInterceptChannel.unsubscribe(onCallTool)
   listToolsResultChannel.unsubscribe(onListToolsResult)
+  for (const startChannel of agentsMcpServerCallChannels) startChannel.unbindStore(legacyStorage)
 
   aiguard = undefined
   opts = undefined
@@ -57,18 +74,49 @@ function disable () {
 }
 
 /**
- * Returns the server of a client transport. The entry stays the same for the life of the
- * transport.
+ * Keeps the current store and adds the MCP server object of `@openai/agents` that makes the call.
+ *
+ * @param {{ self: object }} ctx The context of the rewritten method.
+ */
+function bindAgentsMcpServer (ctx) {
+  return { ...legacyStorage.getStore(), [AGENTS_MCP_SERVER]: ctx.self }
+}
+
+/**
+ * Returns the server name that the application configured for the `@openai/agents` MCP server that
+ * makes the current call. It reads only the public name of the server object.
+ *
+ * @returns {string|undefined} undefined without a configured name.
+ */
+function getConfiguredServerName () {
+  const store = /** @type {Record<symbol, { name?: unknown }|undefined>|undefined} */ (legacyStorage.getStore())
+  const name = store?.[AGENTS_MCP_SERVER]?.name
+  if (typeof name !== 'string' || name === '') return
+  for (const prefix of GENERATED_NAME_PREFIXES) {
+    if (name.startsWith(prefix)) return
+  }
+  return name
+}
+
+/**
+ * Returns the server of a client transport. The entries stay the same for the life of the
+ * transport, with one entry for each configured name.
  *
  * @param {object} transport
  * @param {TransportInfo|undefined} info
+ * @param {string} [name] The configured server name.
  * @returns {ClientServer|undefined}
  */
-function resolveServer (transport, info) {
-  if (serversByTransport.has(transport)) return serversByTransport.get(transport)
+function resolveServer (transport, info, name) {
+  let servers = serversByTransport.get(transport)
+  if (!servers) {
+    servers = new Map()
+    serversByTransport.set(transport, servers)
+  }
+  if (servers.has(name)) return servers.get(name)
 
-  const server = createClientServer(info)
-  serversByTransport.set(transport, server)
+  const server = createClientServer(info, name)
+  servers.set(name, server)
   return server
 }
 
@@ -144,7 +192,7 @@ function evaluateToolCall (ctx) {
     function: { name, arguments: text },
   }
   const messages = [{ role: 'assistant', tool_calls: [toolCall] }]
-  const server = resolveServer(ctx.transport, ctx.transportInfo)
+  const server = resolveServer(ctx.transport, ctx.transportInfo, getConfiguredServerName())
   // No policy can identify a server without a URL, a command or a name, so its call gets the
   // evaluation of an ordinary tool call.
   if (!server) return evaluate(ctx, aiguard, [messages], opts)
