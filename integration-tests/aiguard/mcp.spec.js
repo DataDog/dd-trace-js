@@ -232,8 +232,8 @@ describe('AIGuard MCP client tool calls', () => {
       it(`sends the checked snapshot when the application changes a value in the check (${sdk})`, async () => {
         for (const [kind, checked, evaluated] of [
           ['date', inspect(new Date(0)), '{"value":"1970-01-01T00:00:00.000Z"}'],
-          // The structured clone of a Buffer is a Uint8Array with the same bytes.
-          ['buffer', inspect(new Uint8Array([97, 98, 99])), '{"value":{"0":97,"1":98,"2":99}}'],
+          // A clone of a Buffer is a Uint8Array with another JSON form, so the server gets the evaluated JSON form.
+          ['buffer', inspect({ type: 'Buffer', data: [97, 98, 99] }), '{"value":{"type":"Buffer","data":[97,98,99]}}'],
           ['uint8array', inspect(new Uint8Array([1, 2, 3])), '{"value":{"0":1,"1":2,"2":3}}'],
           ['arraybuffer', inspect(new Uint8Array([4, 5]).buffer), '{"value":{}}'],
           ['map', inspect(new Map([['a', 1], ['b', 2]])), '{"value":{}}'],
@@ -256,11 +256,11 @@ describe('AIGuard MCP client tool calls', () => {
         }
       })
 
-      it(`sends the params of the application when the arguments cannot be cloned (${sdk})`, async () => {
+      it(`sends the evaluated JSON form when the arguments cannot be cloned (${sdk})`, async () => {
         const response = await get(`/mcp/change?sdk=${sdk}&kind=function`)
 
         assert.strictEqual(response.status, 200)
-        assert.strictEqual(response.body.result, inspect({ a: 2, run () {} }))
+        assert.strictEqual(response.body.result, inspect({ a: 1 }))
         assert.strictEqual(toolArguments(attributes().at(-1)), '{"value":{"a":1}}')
       })
 
