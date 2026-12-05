@@ -476,6 +476,11 @@ Playback with missing per-response start events remains a live validation gap.
 <h5 id="ws"></h5>
 <h3 id="integrations-list">Available Plugins</h3>
 
+The tracer ignores the global (`g`) and sticky (`y`) flags in URL and Redis command filters.
+This applies to `allowlist`, `blocklist`, and HTTP `propagationBlocklist`.
+Use `^` to match from the start of a URL or command.
+Redis command strings are case-insensitive. Regular expressions and functions match uppercase command names.
+
 * [aerospike](./interfaces/plugins.aerospike.html)
 * [ai](./interfaces/plugins.ai.html)
 * [amqp10](./interfaces/plugins.amqp10.html)
