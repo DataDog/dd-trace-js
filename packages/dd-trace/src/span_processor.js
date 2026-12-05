@@ -52,8 +52,8 @@ class SpanProcessor {
         !config.appsec?.DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED) {
       const { SpanStatsProcessor, spanMetricsLifecycle } = require('./span_stats')
       this._stats = new SpanStatsProcessor(config, otlpStatsExporter)
+      this.spanMetricsLifecycle = spanMetricsLifecycle
       if (otlpStatsExporter) {
-        this.spanMetricsLifecycle = spanMetricsLifecycle
         this.#spanMetricsStartupConfig = {
           protocol: otlpStatsExporter.protocol,
           resourceAttributes: otlpStatsExporter.getStartupResourceAttributes(),
