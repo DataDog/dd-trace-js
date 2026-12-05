@@ -65,7 +65,8 @@ class GlobMatcher {
    */
   match (span) {
     const subject = this.locator(span)
-    if (!subject) return false
+    // 0 and false are real tag values, only a missing or empty subject never matches.
+    if (subject === undefined || subject === null || subject === '') return false
     return globMatch(this.pattern, subject)
   }
 }

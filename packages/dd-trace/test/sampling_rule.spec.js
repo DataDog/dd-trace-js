@@ -452,6 +452,38 @@ describe('sampling rule', () => {
       assert.strictEqual(rule.match(spans[10]), false)
     })
 
+    it('should match numeric and boolean tag values by their string form', () => {
+      spanContexts[9]._tags.retries = 0
+      spanContexts[9]._tags.cached = false
+      spanContexts[9]._tags.warm = true
+      spanContexts[9]._tags.status = 200
+      spanContexts[9]._tags.ratio = 1.5
+
+      for (const tags of [{ retries: '0' }, { cached: 'false' }, { warm: 'true' }, { status: '2*' }]) {
+        rule = new SamplingRule({ tags })
+
+        assert.strictEqual(rule.match(spans[9]), true, JSON.stringify(tags))
+        assert.strictEqual(rule.match(spans[8]), false, JSON.stringify(tags))
+      }
+
+      for (const tags of [{ retries: '1' }, { cached: 'true' }, { warm: 'false' }, { ratio: '1.5' }]) {
+        rule = new SamplingRule({ tags })
+
+        assert.strictEqual(rule.match(spans[9]), false, JSON.stringify(tags))
+      }
+    })
+
+    it('should never match empty or null tag values', () => {
+      spanContexts[9]._tags.empty = ''
+      spanContexts[9]._tags.nothing = null
+
+      for (const tags of [{ empty: '?*' }, { nothing: 'null' }]) {
+        rule = new SamplingRule({ tags })
+
+        assert.strictEqual(rule.match(spans[9]), false, JSON.stringify(tags))
+      }
+    })
+
     it('should match resource name', () => {
       rule = new SamplingRule({
         resource: 'named',
