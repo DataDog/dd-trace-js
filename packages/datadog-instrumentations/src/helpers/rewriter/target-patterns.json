@@ -41,6 +41,18 @@
     "sourceMatch": "function derive("
   },
   {
+    "name": "router",
+    "source": "^lib\\/layer\\.js$",
+    "flags": "",
+    "sourceMatch": "this.path = match.path"
+  },
+  {
+    "name": "router",
+    "source": "^index\\.js$",
+    "flags": "",
+    "sourceMatch": "const layerPath = layer.path"
+  },
+  {
     "name": "@trpc/server",
     "source": "^dist\\/initTRPC-[A-Za-z0-9_-]+\\.cjs$",
     "flags": ""
