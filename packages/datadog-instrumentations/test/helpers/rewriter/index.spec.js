@@ -1864,6 +1864,36 @@ describe('check-require-cache', () => {
     assert.strictEqual(disabled, source)
   })
 
+  it('reports pure targets that end in a line comment without a newline', () => {
+    const filename = resolve(__dirname, 'node_modules', 'test', 'unsupported.js')
+    const source = 'function work () { return true }\nmodule.exports = work\n//# sourceMappingURL=unsupported.js.map'
+    const rewritten = rewriter.rewrite(source, filename, 'commonjs', {
+      moduleName: '@azure/cosmos',
+      filePath: 'unsupported.js',
+      activate: true,
+    })
+    const loads = []
+    const loadChannel = channel('dd-trace:instrumentation:load:orchestrion')
+    const subscriber = message => loads.push(message)
+    loadChannel.subscribe(subscriber)
+
+    try {
+      const mod = new Module(filename, module.parent)
+      mod.filename = filename
+      mod.paths = Module._nodeModulePaths(dirname(filename))
+      mod._compile(rewritten, filename)
+
+      assert.strictEqual(mod.exports(), true)
+      assert.deepStrictEqual(loads, [{
+        moduleName: '@azure/cosmos',
+        result: 'unsupported',
+        version: '0.1',
+      }])
+    } finally {
+      loadChannel.unsubscribe(subscriber)
+    }
+  })
+
   it('does not report pure targets whose version cannot be resolved', () => {
     const directory = mkdtempSync(join(tmpdir(), 'dd-rewriter-missing-version-'))
     const filename = join(directory, 'activation.js')
