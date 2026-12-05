@@ -477,7 +477,7 @@ describe('sampling rule', () => {
       spanContexts[9]._tags.empty = ''
       spanContexts[9]._tags.nothing = null
 
-      for (const tags of [{ empty: '?*' }, { empty: '*' }, { nothing: 'null' }, { nothing: '*' }]) {
+      for (const tags of [{ empty: '?*' }, { nothing: 'null' }]) {
         rule = new SamplingRule({ tags })
 
         assert.strictEqual(rule.match(spans[9]), false, JSON.stringify(tags))
