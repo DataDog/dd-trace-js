@@ -473,6 +473,17 @@ describe('sampling rule', () => {
       }
     })
 
+    it('should never match empty or null tag values', () => {
+      spanContexts[9]._tags.empty = ''
+      spanContexts[9]._tags.nothing = null
+
+      for (const tags of [{ empty: '?*' }, { empty: '*' }, { nothing: 'null' }, { nothing: '*' }]) {
+        rule = new SamplingRule({ tags })
+
+        assert.strictEqual(rule.match(spans[9]), false, JSON.stringify(tags))
+      }
+    })
+
     it('should match resource name', () => {
       rule = new SamplingRule({
         resource: 'named',
