@@ -9,9 +9,11 @@ The module exported by this library is an instance of the [Tracer](./interfaces/
 <h2 id="ai-guard-integrations">AI Guard integrations</h2>
 
 Set `DD_AI_GUARD_DISABLED_INTEGRATIONS` before tracer initialization to disable AI Guard automatic evaluation for
-specific integrations. It accepts a comma-separated list of names: `anthropic`, `openai`, and `ai` (Vercel AI SDK).
+specific integrations. It accepts a comma-separated list of names: `anthropic`, `openai`, `ai` (Vercel AI SDK), and
+`mcp` (tool calls that MCP SDK clients make with `Client.callTool`).
 Names are case-sensitive; surrounding whitespace and empty entries are ignored. Unknown names have no effect.
-When unset or empty, all supported integrations are evaluated when AI Guard is enabled.
+When unset or empty, all supported integrations are evaluated when AI Guard is enabled, except `mcp` when
+`DD_AI_GUARD_MCP_ENABLED` is `false`.
 
 ```bash
 DD_AI_GUARD_ENABLED=true DD_AI_GUARD_DISABLED_INTEGRATIONS=anthropic,openai node app.js
