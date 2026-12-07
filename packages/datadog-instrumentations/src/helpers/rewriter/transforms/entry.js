@@ -23,7 +23,10 @@ function publishEntry (state, node, _parent, ancestry) {
   // Class selectors also match the class itself; only its methods are instrumented.
   if (!functionTypes.has(node.type)) return false
 
-  const channelVariable = `${CHANNEL_VARIABLE_PREFIX}${state.channelName.replaceAll(/\W/g, '_')}`
+  // Each character an identifier cannot hold becomes `$` and its four-digit code, `$` included, so distinct channel
+  // names never share a variable (`a-b` and `a_b` would with a plain substitution).
+  const encodedName = state.channelName.replaceAll(/\W/g, char => `$${char.charCodeAt(0).toString(16).padStart(4, '0')}`)
+  const channelVariable = `${CHANNEL_VARIABLE_PREFIX}${encodedName}`
   declareChannel(state, ancestry.at(-1), channelVariable)
 
   if (node.body.type !== 'BlockStatement') {

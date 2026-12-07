@@ -149,6 +149,22 @@ describe('rewriter Runtime SCA targets', () => {
     assert.strictEqual(entriesAgain.length, 1)
   })
 
+  it('publishes on its own channel when channel names differ only in punctuation', () => {
+    const rewriter = createRewriter([
+      entry('same-name', { functionName: 'declared' }),
+      entry('same_name', { expressionName: 'arrow' }),
+    ])
+    const { declared, arrow } = load(rewriter.rewrite(source, filename, 'commonjs'))
+    const hyphenated = record('orchestrion:test-sca:same-name')
+    const underscored = record('orchestrion:test-sca:same_name')
+
+    declared('a')
+    arrow(2)
+
+    assert.strictEqual(hyphenated.length, 1)
+    assert.strictEqual(underscored.length, 1)
+  })
+
   it('leaves targets untouched when Runtime SCA is disabled', () => {
     process.env.DD_APPSEC_SCA_ENABLED = 'false'
     const rewriter = createRewriter([entry('declared', { functionName: 'declared' })])
