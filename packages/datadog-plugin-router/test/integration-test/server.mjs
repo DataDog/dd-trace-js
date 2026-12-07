@@ -8,7 +8,7 @@ app.use((req, res, next) => {
   return next('route')
 })
 
-app.get('/foo', (req, res) => {
+app.get(['/other', '/foo'], (req, res) => {
   res.end()
 })
 
