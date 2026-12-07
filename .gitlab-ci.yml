@@ -14,15 +14,26 @@ stages:
 # Config Registry CI jobs
 validate_supported_configurations_v2_local_file:
   extends: .validate_supported_configurations_v2_local_file
+  before_script:
+    - !reference [.validate_supported_configurations_v2_local_file, before_script]
+    - node scripts/release/apply-config-overrides.js --output "$LOCAL_JSON_PATH"
+    - |
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        git ls-files --error-unmatch -- "$LOCAL_JSON_PATH" >/dev/null &&
+          git diff --exit-code -- "$LOCAL_JSON_PATH" || exit 1
+      fi
   variables:
-    LOCAL_JSON_PATH: "packages/dd-trace/src/config/supported-configurations.json"
+    LOCAL_JSON_PATH: ".gitlab/release-supported-configurations.json"
     BACKFILLED: "true"
 
 update_central_configurations_version_range_v2:
   extends: .update_central_configurations_version_range_v2
+  needs:
+    - job: validate_supported_configurations_v2_local_file
+      artifacts: false
   variables:
     LOCAL_REPO_NAME: "dd-trace-js"
-    LOCAL_JSON_PATH: "packages/dd-trace/src/config/supported-configurations.json"
+    LOCAL_JSON_PATH: ".gitlab/release-supported-configurations.json"
     LANGUAGE_NAME: "nodejs"
     MULTIPLE_RELEASE_LINES: "true"
 
