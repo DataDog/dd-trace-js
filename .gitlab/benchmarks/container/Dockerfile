@@ -16,7 +16,7 @@ SHELL ["/bin/bash", "--login", "-c"]
 
 WORKDIR /app
 
-# Base OS packages, CPython, awscli, poetry, and the bp-install bootstrap.
+# Base OS packages, CPython, awscli, poetry, and the benchmarking-platform-tools checkout.
 COPY ./install-base-deps.sh ./install-base-deps.sh
 RUN --mount=type=ssh ./install-base-deps.sh
 
@@ -69,7 +69,10 @@ RUN . $NVM_DIR/nvm.sh \
 
 WORKDIR /app
 
-# Benchmarking Platform tooling (bp-runner, analyzer, github-tools).
+# Benchmarking Platform tooling (bp-runner, analyzer, github-tools) from the BP_TOOLS_REF checkout.
 ENV PATH="/etc/poetry/bin:$PATH"
-RUN --mount=type=ssh bp-install bp-runner benchmark-analyzer github-tools
+RUN --mount=type=ssh for package in bp-runner benchmark-analyzer github-tools; do \
+    bash "/tmp/benchmarking-platform-tools/images/templates/linux/install-${package}.sh" || exit 1; \
+  done \
+  && rm -rf /tmp/benchmarking-platform-tools
 RUN python3 -m pip check
