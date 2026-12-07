@@ -1133,8 +1133,12 @@ function getStartTestsWrapper (frameworkVersion) {
     }
     testSuiteStartCh.runStores(testSuiteCtx, () => {})
     const startTestsResponse = await startTests.apply(this, arguments)
+    // Test event subscribers receive the file task through `task.file` and can change it before the
+    // suite finishes. Keep the file's own fields as they were when the run completed.
+    const testFile = { ...startTestsResponse[0] }
+    const testSuiteResult = testFile.result
 
-    const testTasks = getTypeTasks(startTestsResponse[0].tasks)
+    const testTasks = getTypeTasks(testFile.tasks)
     const testEventPromises = []
 
     // Only one test task per test, even if there are retries
@@ -1272,12 +1276,10 @@ function getStartTestsWrapper (frameworkVersion) {
 
     await Promise.all(testEventPromises)
 
-    const testSuiteResult = startTestsResponse[0].result
-
     if (testSuiteResult.errors?.length) { // Errors from root level hooks
       testSuiteError = testSuiteResult.errors[0]
     } else if (testSuiteResult.state === 'fail') { // Errors from `describe` level hooks
-      const suiteTasks = getTypeTasks(startTestsResponse[0].tasks, 'suite')
+      const suiteTasks = getTypeTasks(testFile.tasks, 'suite')
       const failedSuites = suiteTasks.filter(task => task.result?.state === 'fail')
       if (failedSuites.length && failedSuites[0].result?.errors?.length) {
         testSuiteError = failedSuites[0].result.errors[0]
