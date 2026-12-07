@@ -1482,6 +1482,60 @@ describe('getCodeOwnersForFilename', () => {
 
     assert.strictEqual(codeOwnersForWindowsPath, JSON.stringify(['@datadog-ci-app-libraries']))
   })
+
+  it('preserves first-match precedence across indexed literal, suffix, and wildcard rules', () => {
+    const entries = [
+      { pattern: '/a/b/c/d.js', owners: ['@exact-highest'] },
+      { pattern: '/a/*/c/d.js', owners: ['@wildcard-mid'] },
+      { pattern: '/a/b/', owners: ['@dir-mid'] },
+      { pattern: '*.js', owners: ['@ext-low'] },
+      { pattern: '/a/b/c/', owners: ['@dir-lower'] },
+      { pattern: '/a/b/', owners: ['@dir-duplicate-lower'] },
+      { pattern: '/a/', owners: ['@top-dir'] },
+      { pattern: '/*', owners: ['@root-wild'] },
+      { pattern: 'apps/', owners: ['@unanchored-dir'] },
+      { pattern: '!ignored/', owners: ['@negated'] },
+      { pattern: '', owners: ['@empty'] },
+    ]
+
+    assert.strictEqual(getCodeOwnersForFilename('a/b/c/d.js', entries), JSON.stringify(['@exact-highest']))
+    assert.strictEqual(getCodeOwnersForFilename('/a/b/c/d.js', entries), JSON.stringify(['@exact-highest']))
+    assert.strictEqual(getCodeOwnersForFilename('a/x/c/d.js', entries), JSON.stringify(['@wildcard-mid']))
+    assert.strictEqual(getCodeOwnersForFilename('a/b/c/e.ts', entries), JSON.stringify(['@dir-mid']))
+    assert.strictEqual(getCodeOwnersForFilename('a/b/c/e.js', entries), JSON.stringify(['@dir-mid']))
+    assert.strictEqual(getCodeOwnersForFilename('a/other.js', entries), JSON.stringify(['@ext-low']))
+    assert.strictEqual(getCodeOwnersForFilename('a/other.ts', entries), JSON.stringify(['@top-dir']))
+    assert.strictEqual(getCodeOwnersForFilename('root.ts', entries), JSON.stringify(['@root-wild']))
+    assert.strictEqual(getCodeOwnersForFilename('root.js', entries), JSON.stringify(['@ext-low']))
+    assert.strictEqual(getCodeOwnersForFilename('packages/apps/api.ts', entries), JSON.stringify(['@unanchored-dir']))
+    assert.strictEqual(
+      getCodeOwnersForFilename('applications/apps/api.ts', entries),
+      JSON.stringify(['@unanchored-dir'])
+    )
+    assert.strictEqual(getCodeOwnersForFilename('applications/api.ts', entries), null)
+    assert.strictEqual(getCodeOwnersForFilename('ignored/file.ts', entries), null)
+    assert.strictEqual(getCodeOwnersForFilename('', entries), null)
+    assert.strictEqual(getCodeOwnersForFilename(null, entries), null)
+    assert.deepStrictEqual(Object.keys(entries[0]), ['pattern', 'owners'])
+  })
+
+  it('stops matching cleanly when an indexed entry list contains an invalid entry', () => {
+    const entries = [
+      { pattern: '/first/', owners: ['@first'] },
+      { pattern: '/second/', owners: ['@second'] },
+      { pattern: '/third/', owners: ['@third'] },
+      null,
+      { pattern: '/after-broken/', owners: ['@after'] },
+      { pattern: '/p5/', owners: ['@p5'] },
+      { pattern: '/p6/', owners: ['@p6'] },
+      { pattern: '/p7/', owners: ['@p7'] },
+      { pattern: '/p8/', owners: ['@p8'] },
+    ]
+
+    assert.strictEqual(getCodeOwnersForFilename('first/a.js', entries), JSON.stringify(['@first']))
+    assert.strictEqual(getCodeOwnersForFilename('after-broken/a.js', entries), null)
+    assert.strictEqual(getCodeOwnersForFilename('other/a.js', entries), null)
+  })
 })
 
 describe('coverage utils', () => {

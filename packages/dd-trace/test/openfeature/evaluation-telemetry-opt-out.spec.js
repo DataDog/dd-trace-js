@@ -183,7 +183,7 @@ describe('evaluation telemetry opt-out', () => {
     }
   }
 
-  it('suppresses evaluation telemetry but preserves OTel counting, assignment, and exposure', async () => {
+  it('suppresses identifiable evaluation signals but preserves the metric, assignment, and exposure', async () => {
     const { client } = await register(true)
     const details = await client.getBooleanDetails('flag', false, { targetingKey: 'opted-out', [parameter]: true })
     assert.deepStrictEqual({ value: details.value, variant: details.variant, reason: details.reason }, {
@@ -295,7 +295,7 @@ describe('evaluation telemetry opt-out', () => {
     assert.deepStrictEqual(signals(), { evaluations: 1, metrics: 1, spanTags: 2, exposures: 1, customerHooks: 1 })
   })
 
-  it('preserves all supported flag types while suppressing evaluation telemetry', async () => {
+  it('preserves all supported flag types while suppressing identifiable evaluation telemetry', async () => {
     const { client, provider } = await register(true)
     const context = { targetingKey: 'subject', [parameter]: true }
     for (const { type, value, evaluate } of [
@@ -446,7 +446,7 @@ describe('evaluation telemetry opt-out', () => {
     fatal: 'PROVIDER_FATAL',
     'after-hook': 'GENERAL',
   })) {
-    it(`preserves defaults and errors without new telemetry on ${failure}`, async () => {
+    it(`preserves defaults and errors without new identifiable telemetry on ${failure}`, async () => {
       const { client, provider } = await register(true, false, 'telemetry-opt-out', failure !== 'not-ready')
       if (failure === 'no-config') provider.setConfiguration(undefined)
       if (failure === 'fatal') provider.events.emit(ProviderEvents.Error, { errorCode: 'PROVIDER_FATAL' })
@@ -625,7 +625,6 @@ describe('evaluation telemetry opt-out', () => {
 
   it('wraps only the stages implemented by owned telemetry hooks', () => {
     for (const Hook of [
-      require('../../src/openfeature/eval-metrics-hook'),
       require('../../src/openfeature/span-enrichment-hook'),
     ]) {
       for (const stage of ['before', 'after', 'error']) {

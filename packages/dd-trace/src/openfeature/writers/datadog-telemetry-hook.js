@@ -59,7 +59,7 @@ class DatadogTelemetryHook {
    * @param {import('@openfeature/core').EvaluationDetails<import('@openfeature/core').FlagValue>} evaluationDetails
    */
   discardDependencyEvaluations (hookContext, evaluationDetails) {
-    this.#captureDependencies(hookContext, evaluationDetails, false)
+    this.#captureDependencies(hookContext, evaluationDetails, false, true)
   }
 
   /**
@@ -68,8 +68,9 @@ class DatadogTelemetryHook {
    * @param {import('@openfeature/core').HookContext} hookContext
    * @param {import('@openfeature/core').EvaluationDetails<import('@openfeature/core').FlagValue>} evaluationDetails
    * @param {boolean} [publishEVP]
+   * @param {boolean} [optedOut]
    */
-  #captureDependencies (hookContext, evaluationDetails, publishEVP = true) {
+  #captureDependencies (hookContext, evaluationDetails, publishEVP = true, optedOut = false) {
     try {
       const dependencies = this.#dependencyTelemetrySidecar?.takeDependencyEvaluations(
         evaluationDetails?.flagMetadata
@@ -81,7 +82,7 @@ class DatadogTelemetryHook {
           flagMetadata: dependency.details.flagMetadata ?? {},
         }
         try {
-          this.#evalMetricsHook?.record(dependency.flagKey, details)
+          this.#evalMetricsHook?.record(dependency.flagKey, details, optedOut)
         } catch {
           recordHookError()
         }

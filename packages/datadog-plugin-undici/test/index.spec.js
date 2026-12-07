@@ -1088,7 +1088,7 @@ describe('Plugin', () => {
 
         beforeEach(() => {
           config = {
-            headers: ['x-baz', 'x-foo'],
+            headers: ['x-baz', 'x-foo', 'x-multi'],
           }
 
           return agent.load('undici', config)
@@ -1103,6 +1103,7 @@ describe('Plugin', () => {
 
           app.get('/user', (req, res) => {
             res.setHeader('x-foo', 'bar')
+            res.setHeader('x-multi', ['a', 'b'])
             res.status(200).send()
           })
 
@@ -1112,6 +1113,8 @@ describe('Plugin', () => {
                 const meta = traces[0][0].meta
                 assert.strictEqual(meta[`${HTTP_REQUEST_HEADERS}.x-baz`], 'qux')
                 assert.strictEqual(meta[`${HTTP_RESPONSE_HEADERS}.x-foo`], 'bar')
+                // Versions that read the response through `Headers` merge repeated values with ", ".
+                assert.match(meta[`${HTTP_RESPONSE_HEADERS}.x-multi`], /^a, ?b$/)
               })
               .then(done)
               .catch(done)

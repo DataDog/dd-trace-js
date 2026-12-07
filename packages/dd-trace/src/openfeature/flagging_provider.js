@@ -54,7 +54,11 @@ class FlaggingProvider extends DatadogNodeServerProvider {
    */
   constructor (tracer, config) {
     const evaluationCountsEnabled = config.featureFlags.DD_FLAGGING_EVALUATION_COUNTS_ENABLED !== false
-    const evalMetricsHook = config.DD_METRICS_OTEL_ENABLED === true ? new EvalMetricsHook(config) : undefined
+    const enableOptOut =
+      config.featureFlags.DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED === true
+    const evalMetricsHook = config.DD_METRICS_OTEL_ENABLED === true
+      ? new EvalMetricsHook(config, enableOptOut)
+      : undefined
     const dependencyTelemetrySidecar = new DependencyTelemetrySidecar(
       evaluationCountsEnabled || evalMetricsHook !== undefined
     )
@@ -64,8 +68,6 @@ class FlaggingProvider extends DatadogNodeServerProvider {
       initializationTimeoutMs: config.featureFlags.DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS,
     })
 
-    const enableOptOut =
-      config.featureFlags.DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED === true
     /** @param {import('@openfeature/server-sdk').Hook} hook */
     const telemetryHook = hook => enableOptOut ? new EvaluationTelemetryOptOutHook(hook) : hook
 

@@ -186,8 +186,9 @@ const enabled = await OpenFeature.getClient().getBooleanValue('checkout', false,
 
 The option defaults to `false`. The provider captures it at construction.
 Only boolean `true` in the merged `dd_evaluation_telemetry_opt_out` context attribute suppresses new evaluation EVP events
-and automatic flag span tags. OpenTelemetry evaluation metrics are still recorded. Strings, numbers, null, missing attributes,
-and false keep existing behavior.
+and automatic flag span tags. The aggregate `feature_flag.evaluations` OpenTelemetry metric remains active because it does
+not contain subject identifiers or evaluation context. Opted-out measurements do not carry trace-correlated exemplars.
+Strings, numbers, null, missing attributes, and false keep existing behavior.
 You can also enable per-subject opt-out with `DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED=true`.
 Explicit configuration takes precedence over this environment variable, including `false`.
 This enables the context parameter; it does not disable evaluation telemetry globally.
@@ -712,6 +713,17 @@ tracer.trace('checkout', span => {
 ```
 
 If the exception leaves the traced callback, `tracer.trace()` records it as a span error automatically.
+
+Set the `error` tag to `false` to keep the automatic exception metadata without marking that span as failed:
+
+```javascript
+return tracer.trace('checkout', span => {
+  span.setTag('error', false)
+  return authorizePayment()
+})
+```
+
+This changes only that span. The exception still leaves the traced callback.
 
 <h3 id="tracer-wrap">tracer.wrap(name[, options], fn)</h3>
 

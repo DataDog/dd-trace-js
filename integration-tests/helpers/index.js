@@ -593,6 +593,23 @@ async function execHelperAsync (command, options) {
 }
 
 /**
+ * @param {string} phase
+ * @param {string} args
+ * @param {import('node:child_process').ExecSyncOptions} options
+ */
+function addSandboxPackages (phase, args, options) {
+  const startedAt = performance.now()
+  try {
+    execHelper(`${BUN} add ${args}`, options)
+  } catch (error) {
+    const elapsedMs = Math.round(performance.now() - startedAt)
+    // eslint-disable-next-line no-console
+    console.error('Bun failed to install %s after %d ms (timeout %d ms)', phase, elapsedMs, options.timeout)
+    throw error
+  }
+}
+
+/**
  * @param {string} tarballPath
  * @param {typeof process.env} env
  * @returns {Promise<void>}
@@ -730,7 +747,11 @@ async function createSandbox (
     : path.join(sandboxRoot, 'dd-trace.tgz')
 
   await fs.mkdir(folder, { recursive: true })
-  const addOptions = { cwd: folder, env: restOfEnv, timeout: 60_000 }
+  // Give Bun time to retry a stalled request within the 60-second tarball install deadline.
+  const addEnv = restOfEnv.CI === 'true'
+    ? { BUN_CONFIG_HTTP_IDLE_TIMEOUT: '15', ...restOfEnv }
+    : restOfEnv
+  const addOptions = { cwd: folder, env: addEnv, timeout: 60_000 }
   const addFlags = [`--config=${JSON.stringify(BUN_CONFIG)}`, '--linker=hoisted', '--trust']
 
   // Tarball packing and integration-tests copy touch independent paths (sandbox root vs. the
@@ -755,7 +776,10 @@ async function createSandbox (
   if (cappedDependencies.length > 0) {
     // knex 1.x pulls in the @vscode/sqlite3 fork, which compiles from source when no prebuilt matches the runner
     // and routinely runs past the 60s default.
-    execHelper(`${BUN} add ${cappedDependencies.join(' ')} ${addFlags.join(' ')}`, { ...addOptions, timeout: 300_000 })
+    addSandboxPackages('fixture dependencies', `${cappedDependencies.join(' ')} ${addFlags.join(' ')}`, {
+      ...addOptions,
+      timeout: 300_000,
+    })
   }
 
   if (useCheckoutTracer) {
@@ -770,7 +794,7 @@ async function createSandbox (
       fs.writeFile(path.join(tracerPackage, 'index.js'), `module.exports = require(${JSON.stringify(checkout)})\n`),
     ])
   } else {
-    execHelper(`${BUN} add file:${out} ${[...addFlags, '--ignore-scripts'].join(' ')}`, addOptions)
+    addSandboxPackages('dd-trace tarball', `file:${out} ${[...addFlags, '--ignore-scripts'].join(' ')}`, addOptions)
   }
 
   if (process.platform === 'win32') {

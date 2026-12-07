@@ -204,7 +204,16 @@ describe('FlaggingProvider', () => {
     it('creates exactly one EvalMetricsHook when OTel metrics are enabled', () => {
       new FlaggingProvider(mockTracer, mockConfig) // eslint-disable-line no-new
 
-      sinon.assert.calledOnceWithExactly(mockEvalMetricsHookClass, mockConfig)
+      sinon.assert.calledOnceWithExactly(mockEvalMetricsHookClass, mockConfig, false)
+      assert.strictEqual(mockDatadogTelemetryHookClass.firstCall.args[2], mockEvalMetricsHook)
+    })
+
+    it('enables per-subject opt-out handling in EvalMetricsHook when configured', () => {
+      mockConfig.featureFlags.DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED = true
+
+      new FlaggingProvider(mockTracer, mockConfig) // eslint-disable-line no-new
+
+      sinon.assert.calledOnceWithExactly(mockEvalMetricsHookClass, mockConfig, true)
       assert.strictEqual(mockDatadogTelemetryHookClass.firstCall.args[2], mockEvalMetricsHook)
     })
 

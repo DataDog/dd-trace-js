@@ -1605,7 +1605,7 @@ describe('Plugin', () => {
           config = {
             server: false,
             client: {
-              headers: ['host', 'x-foo', 'x-bar:http.bar', 'x-baz:http.baz', 'X-Request-Id'],
+              headers: ['host', 'x-foo', 'x-bar:http.bar', 'x-baz:http.baz', 'X-Request-Id', 'set-cookie'],
             },
           }
 
@@ -1697,6 +1697,30 @@ describe('Plugin', () => {
             })
 
             req.setHeader('x-foo', ['bar1', 'bar2'])
+            req.end()
+          })
+        })
+
+        it('should support adding response headers that arrive as an array', done => {
+          const app = (req, res) => {
+            res.setHeader('set-cookie', ['a=1', 'b=2'])
+            res.end()
+          }
+
+          agent
+            .assertSomeTraces(traces => {
+              const meta = traces[0][0].meta
+
+              assert.strictEqual(meta[`${HTTP_RESPONSE_HEADERS}.set-cookie`], 'a=1,b=2')
+            })
+            .then(done)
+            .catch(done)
+
+          appListener = server(app, port => {
+            const req = http.request(`${protocol}://localhost:${port}/user`, res => {
+              res.on('data', () => { })
+            })
+
             req.end()
           })
         })
