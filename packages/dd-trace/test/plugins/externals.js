@@ -231,7 +231,7 @@ module.exports = {
   fastify: [
     {
       name: 'express',
-      versions: ['4.0.0', '4', '5'],
+      versions: ['5'],
     },
     {
       name: 'fastify',

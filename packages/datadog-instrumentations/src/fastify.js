@@ -2,11 +2,12 @@
 
 const shimmer = require('../../datadog-shimmer')
 const { isEmpty } = require('../../dd-trace/src/util')
-const { addHook, channel, createErrorPublisher } = require('./helpers/instrument')
+const { addHook, channel, createErrorPublisher, tracingChannel } = require('./helpers/instrument')
 
 const errorChannel = channel('apm:fastify:middleware:error')
 const publishErrorChannel = createErrorPublisher(errorChannel)
 const handleChannel = channel('apm:fastify:request:handle')
+const routingChannel = tracingChannel('apm:fastify:routing')
 const routeAddedChannel = channel('apm:fastify:route:added')
 const bodyParserReadCh = channel('datadog:fastify:body-parser:finish')
 const queryParamsReadCh = channel('datadog:fastify:query-params:finish')
@@ -39,6 +40,7 @@ function wrapFastify (fastify, hasParsingEvents) {
     app.addHook('onRoute', onRoute)
     app.addHook('onRequest', onRequest)
     app.addHook('preHandler', preHandler)
+    if (typeof app.routing === 'function') shimmer.wrap(app, 'routing', wrapRouting)
 
     if (hasParsingEvents) {
       app.addHook('preParsing', preParsing)
@@ -51,6 +53,13 @@ function wrapFastify (fastify, hasParsingEvents) {
     app.addHook = wrapAddHook(app.addHook)
 
     return app
+  }
+}
+
+function wrapRouting (routing) {
+  return function (req, res) {
+    if (!routingChannel.hasSubscribers) return routing.call(this, req, res)
+    return routingChannel.traceSync(routing, { req }, this, req, res)
   }
 }
 
