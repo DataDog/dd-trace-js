@@ -143,6 +143,50 @@ describe('Push Subscription Plugin', () => {
       })
     }
 
+    describe('with DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED=false', () => {
+      before(async () => {
+        process.env.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED = 'false'
+        await agent.close()
+        await agent.load(['http'], { client: false })
+      })
+
+      after(async () => {
+        delete process.env.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED
+        await agent.close()
+        await agent.load(['http'], { client: false })
+      })
+
+      it('starts a new trace without links and parents the request span to it', async () => {
+        appListener = createServer()
+        appListener.listen(0, 'localhost')
+        await once(appListener, 'listening')
+        const expected = agent.assertSomeTraces(traces => {
+          const span = findPubSubSpan(traces)
+          assert.strictEqual(span.parent_id.toString(), '0')
+          assert.notStrictEqual(span.trace_id.toString(), '42')
+          assert.strictEqual(span.meta['_dd.span_links'], undefined)
+          assert.ok(!('pubsub.batch.request_trace_id' in span.meta))
+          assert.strictEqual(span.meta['pubsub.batch.description'], 'Message 1 of 3')
+          assert.strictEqual(span.meta['pubsub.subscription_type'], 'push')
+
+          const requestSpan = traces.flat().find(s => s.name === 'web.request')
+          assert.ok(requestSpan)
+          assert.strictEqual(requestSpan.parent_id.toString(), span.span_id.toString())
+          assert.strictEqual(requestSpan.trace_id.toString(), span.trace_id.toString())
+        })
+        await Promise.all([sendPushRequest(appListener.address().port, {
+          'x-datadog-trace-id': '42',
+          'x-datadog-parent-id': '43',
+          'x-datadog-sampling-priority': '2',
+          traceparent: '00-0000000000000000000000000000002a-000000000000002b-01',
+          '_dd.batch.size': '3',
+          '_dd.batch.index': '0',
+          '_dd.pubsub_request.trace_id': '000000000000002a',
+          '_dd.pubsub_request.span_id': '000000000000002c',
+        }), expected])
+      })
+    })
+
     for (const [upper, batchUpper] of [
       [undefined, undefined],
       ['6af1eb9300000000', '6af1eb9300000000'],
@@ -253,6 +297,56 @@ describe('Push Subscription Plugin', () => {
           'pubsub.topic': 'projects/test-project/topics/test-topic',
         }).catch(done)
       })
+    })
+
+    /**
+     * @param {Record<string, string>} headers
+     * @param {(meta: Record<string, string>) => void} assertMeta
+     * @param {(error?: Error) => void} done
+     */
+    function assertPushSpanMeta (headers, assertMeta, done) {
+      appListener = createServer().listen(0, 'localhost', () => {
+        const port = appListener.address().port
+
+        agent
+          .assertSomeTraces(traces => assertMeta(findPubSubSpan(traces).meta))
+          .then(() => done(), done)
+
+        sendPushRequest(port, headers).catch(done)
+      })
+    }
+
+    it('should name the subscription and the propagated topic of another project', (done) => {
+      assertPushSpanMeta({
+        'x-goog-pubsub-subscription-name': 'projects/analytics/subscriptions/warehouse-orders',
+        'pubsub.topic': 'projects/commerce/topics/orders',
+      }, meta => {
+        assertObjectContains(meta, {
+          'pubsub.subscription': 'projects/analytics/subscriptions/warehouse-orders',
+          'pubsub.topic': 'projects/commerce/topics/orders',
+          'gcp.pubsub.subscription.name': 'projects/analytics/subscriptions/warehouse-orders',
+          'gcp.pubsub.topic.name': 'projects/commerce/topics/orders',
+        })
+      }, done)
+    })
+
+    it('should not name a topic for the placeholder used without the pubsub.topic header', (done) => {
+      assertPushSpanMeta({}, meta => {
+        assert.strictEqual(meta['pubsub.topic'], 'push-subscription-topic')
+        assert.strictEqual(meta['gcp.pubsub.subscription.name'], 'projects/test-project/subscriptions/test-sub')
+        assert.ok(!('gcp.pubsub.topic.name' in meta))
+      }, done)
+    })
+
+    it('should not name a topic or subscription that is not a full resource name', (done) => {
+      assertPushSpanMeta({
+        'x-goog-pubsub-subscription-name': 'test-sub',
+        'pubsub.topic': 'test-topic',
+      }, meta => {
+        assert.strictEqual(meta['pubsub.topic'], 'test-topic')
+        assert.ok(!('gcp.pubsub.topic.name' in meta))
+        assert.ok(!('gcp.pubsub.subscription.name' in meta))
+      }, done)
     })
 
     it('should propagate distributed trace context from producer to push receive', (done) => {

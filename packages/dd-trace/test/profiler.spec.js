@@ -10,15 +10,28 @@ const sinon = require('sinon')
 
 const configUpdateChannel = dc.channel('datadog:config:update')
 
+// Running-state reports are scheduled as microtasks; this resolves after they have run.
+function flushReports () {
+  return new Promise(resolve => setImmediate(resolve))
+}
+
 describe('profiler', () => {
   let profiler
   let profilingModule
   let ssiHeuristics
   let FakeSSIHeuristics
   let log
+  let telemetry
 
   function publishConfig (enabled) {
     configUpdateChannel.publish({ profiling: { DD_PROFILING_ENABLED: enabled } })
+  }
+
+  // Like the real profiling layer, the fakes announce every change of their running state.
+  function setEnabled (enabled) {
+    if (profilingModule.profiler.enabled === enabled) return
+    profilingModule.profiler.enabled = enabled
+    profilingModule.profiler.emit('enabledChanged')
   }
 
   before(() => {
@@ -31,6 +44,7 @@ describe('profiler', () => {
         enabled: false,
         stopping: false,
         isStopping () { return this.stopping },
+        getRunningTypes: sinon.stub().returns([]),
         start: sinon.stub(),
         stop: sinon.stub(),
         setCustomLabelKeys: sinon.spy(),
@@ -58,24 +72,27 @@ describe('profiler', () => {
       warn: sinon.spy(),
     }
 
+    telemetry = { updateProfilerEnabled: sinon.spy() }
+
     profiler = proxyquire('../src/profiler', {
       './profiling': profilingModule,
       './profiling/ssi-heuristics': { SSIHeuristics: FakeSSIHeuristics },
       './log': log,
+      './telemetry': telemetry,
     })
   })
 
-  beforeEach(() => {
+  beforeEach(async () => {
     // profiler.js reads `enabled` straight off the profiling layer rather than caching it, so the
     // fakes mirror the real Profiler class's start()/stop() by flipping it themselves.
     profilingModule.profiler.start.reset()
     profilingModule.profiler.start.callsFake(() => {
-      profilingModule.profiler.enabled = true
+      setEnabled(true)
       return true
     })
     profilingModule.profiler.stop.reset()
     profilingModule.profiler.stop.callsFake(() => {
-      profilingModule.profiler.enabled = false
+      setEnabled(false)
     })
     FakeSSIHeuristics.resetHistory()
     log.debug.resetHistory()
@@ -88,6 +105,8 @@ describe('profiler', () => {
     publishConfig('false')
     ssiHeuristics = undefined
     profilingModule.profiler.stop.resetHistory()
+    await flushReports()
+    telemetry.updateProfilerEnabled.resetHistory()
   })
 
   describe('config update', () => {
@@ -97,6 +116,8 @@ describe('profiler', () => {
       sinon.assert.notCalled(profilingModule.profiler.start)
       sinon.assert.notCalled(profilingModule.profiler.stop)
       assert.strictEqual(profiler.isStarted(), false)
+      assert.deepStrictEqual(profiler.getRunningProfileTypes(), [])
+      sinon.assert.notCalled(profilingModule.profiler.getRunningTypes)
     })
 
     it('starts the profiler when enabled', () => {
@@ -279,13 +300,13 @@ describe('profiler', () => {
         if (profilingModule.profiler.stopping) {
           throw new Error('Cannot start the profiler while a shutdown collection is still in flight')
         }
-        profilingModule.profiler.enabled = true
+        setEnabled(true)
         return true
       })
       profilingModule.profiler.stop.callsFake(() => {
         if (!profilingModule.profiler.enabled) return
-        profilingModule.profiler.enabled = false
         profilingModule.profiler.stopping = true
+        setEnabled(false)
       })
     })
 
@@ -371,6 +392,218 @@ describe('profiler', () => {
       sinon.assert.calledOnce(profilingModule.profiler.start)
       sinon.assert.notCalled(FakeSSIHeuristics)
       assert.strictEqual(profiler.isStarted(), false)
+    })
+
+    describe('restart for changed settings', () => {
+      /**
+       * @param {string} enabled
+       * @param {Record<string, unknown>} [settings]
+       */
+      function publishSettings (enabled, settings = {}) {
+        const config = { profiling: { DD_PROFILING_ENABLED: enabled }, ...settings }
+        configUpdateChannel.publish(config)
+        return config
+      }
+
+      it('restarts a running profiler with the changed settings once the shutdown has settled', () => {
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: undefined })
+        const changed = publishSettings('true', { DD_PROFILING_HEAP_ENABLED: false })
+
+        sinon.assert.calledOnce(profilingModule.profiler.stop)
+        sinon.assert.calledOnce(profilingModule.profiler.start)
+
+        settleShutdown()
+
+        sinon.assert.calledTwice(profilingModule.profiler.start)
+        assert.strictEqual(profilingModule.profiler.start.secondCall.args[0], changed)
+        assert.strictEqual(profiler.isStarted(), true)
+      })
+
+      it('restarts for each remotely configurable setting', () => {
+        const settings = {
+          DD_PROFILING_CPU_ENABLED: true,
+          DD_PROFILING_WALLTIME_ENABLED: true,
+          DD_PROFILING_HEAP_ENABLED: true,
+          DD_PROFILING_ALLOCATION_ENABLED: true,
+          DD_PROFILING_UPLOAD_PERIOD: 65,
+        }
+        publishSettings('true', settings)
+
+        const changes = {
+          DD_PROFILING_CPU_ENABLED: false,
+          DD_PROFILING_WALLTIME_ENABLED: false,
+          DD_PROFILING_HEAP_ENABLED: false,
+          DD_PROFILING_ALLOCATION_ENABLED: false,
+          DD_PROFILING_UPLOAD_PERIOD: 15,
+        }
+        for (const [name, value] of Object.entries(changes)) {
+          settings[name] = value
+          profilingModule.profiler.stop.resetHistory()
+
+          publishSettings('true', settings)
+          sinon.assert.calledOnce(profilingModule.profiler.stop)
+          settleShutdown()
+        }
+
+        sinon.assert.callCount(profilingModule.profiler.start, 6)
+      })
+
+      it('does not restart a running profiler for unrelated changes', () => {
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: true, sampleRate: 0.5 })
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: true, sampleRate: 1 })
+
+        sinon.assert.notCalled(profilingModule.profiler.stop)
+        sinon.assert.calledOnce(profilingModule.profiler.start)
+      })
+
+      it('restarts a profiler started by the heuristics without handing it back to them', () => {
+        publishSettings('auto', { DD_PROFILING_HEAP_ENABLED: undefined })
+        ssiHeuristics.triggeredCallback()
+        sinon.assert.calledOnce(profilingModule.profiler.start)
+
+        const changed = publishSettings('auto', { DD_PROFILING_HEAP_ENABLED: true })
+        settleShutdown()
+
+        sinon.assert.calledTwice(profilingModule.profiler.start)
+        assert.strictEqual(profilingModule.profiler.start.secondCall.args[0], changed)
+        sinon.assert.calledOnce(FakeSSIHeuristics)
+      })
+
+      it('lets a disable published during the restart win', () => {
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: undefined })
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: true })
+        publishSettings('false', { DD_PROFILING_HEAP_ENABLED: true })
+
+        settleShutdown()
+
+        sinon.assert.calledOnce(profilingModule.profiler.start)
+        assert.strictEqual(profiler.isStarted(), false)
+      })
+
+      it('lets an explicit stop retract a pending restart, even under auto', () => {
+        publishSettings('auto', { DD_PROFILING_HEAP_ENABLED: undefined })
+        ssiHeuristics.triggeredCallback()
+        const changed = publishSettings('auto', { DD_PROFILING_HEAP_ENABLED: true })
+
+        profiler.stop()
+        // After an explicit stop, a new auto update must go through the heuristics.
+        configUpdateChannel.publish(changed)
+        settleShutdown()
+
+        sinon.assert.calledOnce(profilingModule.profiler.start)
+        sinon.assert.calledTwice(FakeSSIHeuristics)
+        assert.strictEqual(profiler.isStarted(), false)
+      })
+
+      it('keeps reporting a profiler that restarts for changed settings as running', async () => {
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: undefined })
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: false })
+        await flushReports()
+        settleShutdown()
+        await flushReports()
+
+        sinon.assert.alwaysCalledWithExactly(telemetry.updateProfilerEnabled, true)
+      })
+
+      it('reports a stopped profiler when an explicit stop retracts a pending restart', async () => {
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: undefined })
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: false })
+        await flushReports()
+        telemetry.updateProfilerEnabled.resetHistory()
+
+        profiler.stop()
+        await flushReports()
+
+        sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, false)
+      })
+
+      it('reports a stopped profiler when a disable published during the restart wins', async () => {
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: undefined })
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: true })
+        publishSettings('false', { DD_PROFILING_HEAP_ENABLED: true })
+        await flushReports()
+        telemetry.updateProfilerEnabled.resetHistory()
+
+        settleShutdown()
+        await flushReports()
+
+        sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, false)
+      })
+    })
+  })
+
+  describe('restart without a shutdown export', () => {
+    it('restarts right away when stopping leaves nothing to settle', () => {
+      configUpdateChannel.publish({ profiling: { DD_PROFILING_ENABLED: 'true' }, DD_PROFILING_HEAP_ENABLED: true })
+      const changed = { profiling: { DD_PROFILING_ENABLED: 'true' }, DD_PROFILING_HEAP_ENABLED: false }
+      configUpdateChannel.publish(changed)
+
+      sinon.assert.calledOnce(profilingModule.profiler.stop)
+      sinon.assert.calledTwice(profilingModule.profiler.start)
+      assert.strictEqual(profilingModule.profiler.start.secondCall.args[0], changed)
+      assert.strictEqual(profiler.isStarted(), true)
+    })
+  })
+
+  describe('running state telemetry', () => {
+    it('reports a started profiler', async () => {
+      publishConfig('true')
+      await flushReports()
+
+      sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, true)
+    })
+
+    it('reports a stopped profiler', async () => {
+      publishConfig('true')
+      await flushReports()
+      telemetry.updateProfilerEnabled.resetHistory()
+
+      publishConfig('false')
+      await flushReports()
+
+      sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, false)
+    })
+
+    it('reports a profiler started by the SSI heuristics only once they start it', async () => {
+      publishConfig('auto')
+      await flushReports()
+      sinon.assert.notCalled(telemetry.updateProfilerEnabled)
+
+      ssiHeuristics.triggeredCallback()
+      await flushReports()
+
+      sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, true)
+    })
+
+    it('reports a profiler that stopped itself', async () => {
+      publishConfig('true')
+      await flushReports()
+      telemetry.updateProfilerEnabled.resetHistory()
+
+      setEnabled(false)
+      await flushReports()
+
+      sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, false)
+    })
+
+    it('reports a restart without a shutdown export once, as running', async () => {
+      configUpdateChannel.publish({ profiling: { DD_PROFILING_ENABLED: 'true' }, DD_PROFILING_HEAP_ENABLED: true })
+      await flushReports()
+      telemetry.updateProfilerEnabled.resetHistory()
+
+      configUpdateChannel.publish({ profiling: { DD_PROFILING_ENABLED: 'true' }, DD_PROFILING_HEAP_ENABLED: false })
+      await flushReports()
+
+      sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, true)
+    })
+  })
+
+  describe('running profile types', () => {
+    it('reports the types the profiling layer runs', () => {
+      publishConfig('true')
+      profilingModule.profiler.getRunningTypes.returns(['wall', 'cpu', 'space'])
+
+      assert.deepStrictEqual(profiler.getRunningProfileTypes(), ['wall', 'cpu', 'space'])
     })
   })
 

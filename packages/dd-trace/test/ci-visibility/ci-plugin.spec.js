@@ -31,6 +31,7 @@ const {
   GIT_TAG,
 } = require('../../src/plugins/util/tags')
 const {
+  CI_APP_ORIGIN,
   DD_CAPABILITIES_AUTO_TEST_RETRIES,
   DD_CAPABILITIES_EARLY_FLAKE_DETECTION,
   DD_CAPABILITIES_FAILED_TEST_REPLAY,
@@ -39,6 +40,26 @@ const {
   DD_CAPABILITIES_TEST_MANAGEMENT_ATTEMPT_TO_FIX,
   DD_CAPABILITIES_TEST_MANAGEMENT_DISABLE,
   DD_CAPABILITIES_TEST_MANAGEMENT_QUARANTINE,
+  DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS,
+  DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS,
+  DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS,
+  DI_DEBUG_ERROR_PREFIX,
+  DI_DEBUG_ERROR_SNAPSHOT_ID_SUFFIX,
+  DI_ERROR_DEBUG_INFO_CAPTURED,
+  TEST_CODE_OWNERS,
+  TEST_COMMAND,
+  TEST_FRAMEWORK,
+  TEST_FRAMEWORK_ADAPTER,
+  TEST_FRAMEWORK_VERSION,
+  TEST_IS_TEST_FRAMEWORK_WORKER,
+  TEST_ITR_SKIPPING_ENABLED,
+  TEST_MODULE,
+  TEST_MODULE_ID,
+  TEST_SESSION_ID,
+  TEST_SOURCE_FILE,
+  TEST_SUITE,
+  TEST_SUITE_ID,
+  TEST_TYPE,
 } = require('../../src/plugins/util/test')
 
 describe('CiPlugin', () => {
@@ -83,20 +104,28 @@ describe('CiPlugin', () => {
     sinon.restore()
   })
 
-  it('defers repository root and CODEOWNERS discovery in Vitest workers', () => {
-    const cwd = sinon.stub(process, 'cwd').returns('/worker-cwd')
-    const plugin = createPlugin('vitest_worker')
+  for (const [exporter, framework] of [
+    ['vitest_worker', 'vitest'],
+    ['jest_worker', 'jest'],
+    ['mocha_worker', 'mocha'],
+    ['cucumber_worker', 'cucumber'],
+    ['playwright_worker', 'playwright'],
+  ]) {
+    it(`defers git, repository root, and CODEOWNERS discovery in ${framework} workers`, () => {
+      const cwd = sinon.stub(process, 'cwd').returns('/worker-cwd')
+      const plugin = createPlugin(exporter)
 
-    assert.strictEqual(plugin.repositoryRoot, '/worker-cwd')
-    assert.strictEqual(plugin.codeOwnersEntries, null)
-    assert.strictEqual(plugin.shouldSkipGitMetadataExtraction, true)
-    sinon.assert.calledWith(getTestEnvironmentMetadata, 'vitest', sinon.match.object, true)
-    sinon.assert.notCalled(getRepositoryRoot)
-    sinon.assert.notCalled(getCodeOwnersFileEntries)
-    sinon.assert.called(cwd)
-  })
+      assert.strictEqual(plugin.repositoryRoot, '/worker-cwd')
+      assert.strictEqual(plugin.codeOwnersEntries, null)
+      assert.strictEqual(plugin.shouldSkipGitMetadataExtraction, true)
+      sinon.assert.calledWith(getTestEnvironmentMetadata, 'vitest', sinon.match.object, true)
+      sinon.assert.notCalled(getRepositoryRoot)
+      sinon.assert.notCalled(getCodeOwnersFileEntries)
+      sinon.assert.called(cwd)
+    })
+  }
 
-  it('reuses repository root and CODEOWNERS entries received from the Vitest coordinator', () => {
+  it('reuses repository root and CODEOWNERS entries received from the coordinator', () => {
     const codeOwnersEntries = [{ pattern: '*.js', owners: ['@datadog-dd-trace-js'] }]
     const plugin = createPlugin('vitest_worker')
 
@@ -108,18 +137,35 @@ describe('CiPlugin', () => {
     sinon.assert.notCalled(getCodeOwnersFileEntries)
   })
 
-  it('keeps repository root discovery for non-Vitest workers', () => {
+  it('discovers repository root and CODEOWNERS in coordinators and returns them in library config', () => {
     const codeOwnersEntries = [{ pattern: '*.js', owners: ['@datadog-dd-trace-js'] }]
+    const getLibraryConfiguration = sinon.stub().callsArgWith(1, null, {})
+    const onDone = sinon.stub()
     getRepositoryRoot.returns('/repo-root')
     getCodeOwnersFileEntries.returns(codeOwnersEntries)
 
-    const plugin = createPlugin('jest_worker')
+    const plugin = createPlugin('agent_proxy', true)
+    plugin.tracer._exporter.addMetadataTags = sinon.spy()
+    plugin.tracer._exporter.getLibraryConfiguration = getLibraryConfiguration
 
-    assert.strictEqual(plugin.repositoryRoot, '/repo-root')
-    assert.strictEqual(plugin.codeOwnersEntries, codeOwnersEntries)
-    assert.strictEqual(plugin.shouldSkipGitMetadataExtraction, true)
-    sinon.assert.calledOnce(getRepositoryRoot)
-    sinon.assert.calledOnceWithExactly(getCodeOwnersFileEntries, '/repo-root')
+    try {
+      assert.strictEqual(plugin.repositoryRoot, '/repo-root')
+      assert.strictEqual(plugin.codeOwnersEntries, codeOwnersEntries)
+      assert.strictEqual(plugin.shouldSkipGitMetadataExtraction, undefined)
+      sinon.assert.calledOnce(getRepositoryRoot)
+      sinon.assert.calledOnceWithExactly(getCodeOwnersFileEntries, '/repo-root')
+
+      dc.channel('ci:vitest:library-configuration').publish({
+        frameworkVersion: '1.0.0',
+        onDone,
+      })
+
+      sinon.assert.calledOnce(onDone)
+      assert.strictEqual(onDone.firstCall.args[0].repositoryRoot, '/repo-root')
+      assert.strictEqual(onDone.firstCall.args[0].codeOwnersEntries, codeOwnersEntries)
+    } finally {
+      plugin.configure(false)
+    }
   })
 
   it('uses the selected checkout root for CODEOWNERS instead of the CI workspace', () => {
@@ -129,7 +175,7 @@ describe('CiPlugin', () => {
       'git.checkout.is_custom': 'true',
       [CI_WORKSPACE_PATH]: '/workspace',
     })
-    const plugin = createPlugin('jest_worker')
+    const plugin = createPlugin('agent_proxy')
 
     assert.strictEqual(plugin.repositoryRoot, '/workspace/tools')
     sinon.assert.calledOnceWithExactly(getCodeOwnersFileEntries, '/workspace/tools')
@@ -139,7 +185,7 @@ describe('CiPlugin', () => {
 
   it('does not use a CI workspace as a repository root when local discovery fails', () => {
     getTestEnvironmentMetadata.returns({ ...getTestEnvironmentMetadataPayload(), [CI_WORKSPACE_PATH]: '/workspace' })
-    const plugin = createPlugin('jest_worker')
+    const plugin = createPlugin('agent_proxy')
 
     assert.strictEqual(plugin.repositoryRoot, process.cwd())
     sinon.assert.calledOnceWithExactly(getCodeOwnersFileEntries, process.cwd())
@@ -160,6 +206,16 @@ describe('CiPlugin', () => {
       assert.strictEqual(plugin.testConfiguration.commitHeadMessage, custom ? undefined : 'outer PR message')
       assert.strictEqual(plugin.testEnvironmentMetadata[GIT_COMMIT_HEAD_SHA], 'outer-pr-head')
       assert.strictEqual(plugin.testEnvironmentMetadata[GIT_COMMIT_HEAD_MESSAGE], 'outer PR message')
+    })
+  }
+
+  for (const [sha, requestSha] of [['a'.repeat(40), 'a'.repeat(40)], ['invalid', undefined]]) {
+    it(`uses only a valid commit SHA in backend requests (${sha})`, () => {
+      getTestEnvironmentMetadata.returns({ ...getTestEnvironmentMetadataPayload(), [GIT_COMMIT_SHA]: sha })
+      const plugin = createPlugin('jest_worker')
+
+      assert.strictEqual(plugin.testConfiguration.sha, requestSha)
+      assert.strictEqual(plugin.testEnvironmentMetadata[GIT_COMMIT_SHA], sha)
     })
   }
 
@@ -386,10 +442,68 @@ describe('CiPlugin', () => {
     assert.strictEqual(exportTelemetry.secondCall.args[0].testFramework, 'webdriverio')
   })
 
+  it('caches the telemetry facade and invalidates on framework, exporter, or CI provider changes', () => {
+    const firstExport = sinon.stub()
+    const secondExport = sinon.stub()
+    const plugin = createPlugin('mocha')
+    plugin.tracer._exporter.exportTelemetry = firstExport
+
+    const cached = plugin.telemetry
+    assert.strictEqual(plugin.telemetry, cached)
+
+    plugin.testFramework = 'webdriverio'
+    const afterFrameworkChange = plugin.telemetry
+    assert.notStrictEqual(afterFrameworkChange, cached)
+    assert.strictEqual(plugin.telemetry, afterFrameworkChange)
+    afterFrameworkChange.ciVisEvent('event_created', 'test')
+    assert.strictEqual(firstExport.lastCall.args[0].testFramework, 'webdriverio')
+    assert.strictEqual(firstExport.lastCall.args[0].isUnsupportedCIProvider, false)
+
+    plugin.ciProviderName = undefined
+    const afterCiChange = plugin.telemetry
+    assert.notStrictEqual(afterCiChange, afterFrameworkChange)
+    afterCiChange.ciVisEvent('event_finished', 'test')
+    assert.strictEqual(firstExport.lastCall.args[0].isUnsupportedCIProvider, true)
+
+    plugin.tracer._exporter = { exportTelemetry: secondExport }
+    const afterExporterSwap = plugin.telemetry
+    assert.notStrictEqual(afterExporterSwap, afterCiChange)
+    afterExporterSwap.count('itr_unskippable', { testLevel: 'suite' }, 2)
+    sinon.assert.calledOnceWithExactly(secondExport, {
+      type: 'count',
+      name: 'itr_unskippable',
+      tags: { testLevel: 'suite' },
+      value: 2,
+    })
+
+    delete plugin.tracer._exporter.exportTelemetry
+    const mainFacade = plugin.telemetry
+    assert.notStrictEqual(mainFacade, afterExporterSwap)
+    assert.strictEqual(plugin.telemetry, mainFacade)
+    mainFacade.ciVisEvent('event_created', 'test', { hasCodeOwners: true })
+    sinon.assert.calledWithExactly(incrementCountMetric, 'event_created', {
+      testLevel: 'test',
+      testFramework: 'webdriverio',
+      isUnsupportedCIProvider: true,
+      hasCodeOwners: true,
+    })
+
+    plugin.tracer._exporter.exportTelemetry = secondExport
+    const restoredWorkerFacade = plugin.telemetry
+    assert.notStrictEqual(restoredWorkerFacade, mainFacade)
+    restoredWorkerFacade.distribution('code_coverage.files', {}, 3)
+    sinon.assert.calledWithExactly(secondExport, {
+      type: 'distribution',
+      name: 'code_coverage.files',
+      tags: {},
+      measure: 3,
+    })
+  })
+
   it('consumes worker telemetry for every test framework', () => {
     const plugin = createPlugin('vitest_worker', true)
 
-    dc.channel('ci:vitest:worker-report:telemetry').publish(JSON.stringify([
+    dc.channel('ci:vitest:worker-report:telemetry').publish([
       {
         type: 'ciVisEvent',
         name: 'code_coverage_started',
@@ -410,7 +524,7 @@ describe('CiPlugin', () => {
         tags: {},
         measure: 3,
       },
-    ]))
+    ])
     plugin.configure(false)
 
     sinon.assert.calledWith(incrementCountMetric, 'code_coverage_started', {
@@ -421,6 +535,18 @@ describe('CiPlugin', () => {
     })
     sinon.assert.calledWith(incrementCountMetric, 'itr_unskippable', { testLevel: 'suite' }, 2)
     sinon.assert.calledWith(distributionMetric, 'code_coverage.files', {}, 3)
+  })
+
+  it('forwards worker log objects using coordinator metadata', () => {
+    const plugin = createPlugin('agent_proxy', true)
+    const exportDiLogs = sinon.spy()
+    plugin.tracer._exporter.exportDiLogs = exportDiLogs
+    const logMessage = { message: '', debugger: { snapshot: { id: 'snapshot-1' } } }
+
+    dc.channel('ci:vitest:worker-report:logs').publish([logMessage])
+    plugin.configure(false)
+
+    sinon.assert.calledOnceWithExactly(exportDiLogs, plugin.testEnvironmentMetadata, logMessage)
   })
 
   it('replaces stale worker Git fields while preserving PR relationships and other tags', () => {
@@ -450,12 +576,14 @@ describe('CiPlugin', () => {
     assert.strictEqual(span.meta['git.custom'], 'retained')
   })
 
-  it('propagates checkout and provider merge context to every worker test level', () => {
+  it('propagates checkout, provider merge, and CI job context to every worker test level', () => {
     const expected = {
       'git.checkout.root': '/workspace/tools',
       'git.checkout.is_custom': 'true',
       'ci.workspace_path': '/workspace',
       'ci.git.merge_commit_sha': 'a'.repeat(40),
+      'ci.job.id': '9876543210',
+      'ci.job.url': 'https://github.com/org/repo/actions/runs/42/job/9876543210',
     }
     getTestEnvironmentMetadata.returns({ ...getTestEnvironmentMetadataPayload(), ...expected })
     const plugin = createPlugin('jest_worker')
@@ -479,15 +607,196 @@ describe('CiPlugin', () => {
     }
   })
 
-  it('exports worker traces normally', () => {
-    const plugin = createPlugin('vitest_worker')
+  it('exports worker trace arrays received on the reporting channel', () => {
+    const plugin = createPlugin('vitest_worker', true)
     const exportTrace = sinon.spy()
-    const trace = [{ type: 'test_suite_end', meta: {} }]
+    const span = { type: 'test_suite_end', span_id: '1', trace_id: '2', parent_id: '3', meta: {} }
+    const trace = [span]
     plugin.tracer._exporter = { export: exportTrace }
 
-    plugin._exportWorkerTraceOrBuffer(trace)
+    dc.channel('ci:vitest:worker-report:trace').publish({ traces: [trace] })
+    plugin.configure(false)
 
     sinon.assert.calledOnceWithExactly(exportTrace, trace)
+    assert.strictEqual(span.span_id.toBigInt(), 1n)
+    assert.strictEqual(span.trace_id.toBigInt(), 2n)
+    assert.strictEqual(span.parent_id.toBigInt(), 3n)
+  })
+
+  it('propagates session ITR and request error tags in _prepareWorkerTrace for framework spans only', () => {
+    const plugin = createPlugin('vitest_worker')
+    plugin.testSessionSpan = {
+      context: () => ({
+        getTags: () => ({
+          [TEST_ITR_SKIPPING_ENABLED]: 'true',
+          [DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS]: 'true',
+          [DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS]: 'true',
+          [DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS]: 'false',
+        }),
+      }),
+    }
+
+    const testSpan = { name: 'vitest.test', span_id: '1', trace_id: '2', parent_id: '0', meta: {} }
+    const suiteSpan = { name: 'vitest.test_suite', span_id: '3', trace_id: '2', parent_id: '0', meta: {} }
+    const moduleSpan = { name: 'vitest.test_module', span_id: '4', trace_id: '2', parent_id: '0', meta: {} }
+    const httpSpan = { name: 'http.request', span_id: '5', trace_id: '2', parent_id: '1', meta: { 'http.url': '/ok' } }
+
+    plugin._prepareWorkerTrace([testSpan, suiteSpan, moduleSpan, httpSpan])
+
+    for (const span of [testSpan, suiteSpan]) {
+      assert.strictEqual(span.meta[TEST_IS_TEST_FRAMEWORK_WORKER], 'true')
+      assert.strictEqual(span.meta[TEST_ITR_SKIPPING_ENABLED], 'true')
+      assert.strictEqual(span.meta[DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS], 'true')
+      assert.strictEqual(span.meta[DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS], 'true')
+      assert.strictEqual(span.meta[DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS], undefined)
+      assert.strictEqual(span.meta[GIT_COMMIT_SHA], plugin.testEnvironmentMetadata[GIT_COMMIT_SHA])
+    }
+
+    assert.strictEqual(moduleSpan.meta[TEST_IS_TEST_FRAMEWORK_WORKER], 'true')
+    assert.strictEqual(moduleSpan.meta[TEST_ITR_SKIPPING_ENABLED], undefined)
+    assert.strictEqual(moduleSpan.meta[DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS], undefined)
+    assert.strictEqual(moduleSpan.meta[GIT_COMMIT_SHA], plugin.testEnvironmentMetadata[GIT_COMMIT_SHA])
+
+    assert.deepStrictEqual(httpSpan.meta, { 'http.url': '/ok' })
+    assert.strictEqual(httpSpan.span_id.toBigInt(), 5n)
+  })
+
+  it('adds suite and request error tags to worker traces in place in _addSuiteTagsToWorkerTrace', () => {
+    const plugin = createPlugin('mocha_worker')
+    plugin.testFramework = 'webdriverio'
+    plugin.frameworkVersion = '9.0.0'
+    plugin.testFrameworkAdapter = 'mocha'
+    plugin.testSessionSpan = {
+      context: () => ({
+        getTag: key => (key === TEST_TYPE ? 'browser' : undefined),
+        getTags: () => ({
+          [DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS]: 'true',
+        }),
+      }),
+    }
+    const suiteSpan = {
+      context: () => ({
+        toSpanId: () => 'suite-1',
+        toTraceId: () => 'session-1',
+        _parentId: { toString: () => 'module-1' },
+      }),
+    }
+    plugin._testSuiteSpansByTestSuite.set('tests/login.spec.js', suiteSpan)
+
+    const meta = { [TEST_SUITE]: 'tests/login.spec.js', 'test.name': 'logs in' }
+    const trace = [{ name: 'mocha.test', meta }]
+    plugin._workerTraceExecutionIds.set(trace, undefined)
+
+    const missing = plugin._addSuiteTagsToWorkerTrace(trace)
+
+    assert.strictEqual(missing, undefined)
+    assert.strictEqual(trace[0].meta, meta)
+    assert.strictEqual(meta[TEST_FRAMEWORK], 'webdriverio')
+    assert.strictEqual(meta[TEST_MODULE], 'webdriverio')
+    assert.strictEqual(meta[TEST_TYPE], 'browser')
+    assert.strictEqual(meta[TEST_FRAMEWORK_VERSION], '9.0.0')
+    assert.strictEqual(meta[TEST_FRAMEWORK_ADAPTER], 'mocha')
+    assert.strictEqual(meta[TEST_SUITE_ID], 'suite-1')
+    assert.strictEqual(meta[TEST_SESSION_ID], 'session-1')
+    assert.strictEqual(meta[TEST_MODULE_ID], 'module-1')
+    assert.strictEqual(meta[DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS], 'true')
+    assert.strictEqual(plugin._workerTraceExecutionIds.has(trace), false)
+  })
+
+  it('assembles test span tags, timing, origin, and telemetry in startTestSpan', () => {
+    const childContext = { _trace: { startTime: 0, ticks: 0 } }
+    const createdSpanContext = { _trace: { origin: undefined } }
+    const createdSpan = { context: () => createdSpanContext }
+    const exportTelemetry = sinon.stub()
+    const startSpan = sinon.stub().returns(createdSpan)
+    const extract = sinon.stub().returns(childContext)
+
+    class TestPlugin extends CiPlugin {
+      static id = 'vitest'
+    }
+
+    const plugin = new TestPlugin({ _exporter: { exportTelemetry }, extract, startSpan })
+    plugin.configure({ enabled: false, tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: 'vitest_worker' } })
+    plugin.frameworkVersion = '3.1.0'
+    plugin.testFrameworkAdapter = 'custom-adapter'
+    plugin.codeOwnersEntries = [{ pattern: 'tests/**', owners: ['@team-qa'] }]
+    plugin.testSessionSpan = {
+      context: () => ({
+        getTags: () => ({
+          [TEST_ITR_SKIPPING_ENABLED]: 'true',
+          [DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS]: 'true',
+        }),
+      }),
+    }
+
+    const suiteSpan = {
+      context: () => ({
+        _trace: { startTime: 1234, ticks: 5678 },
+        _parentId: { toString: () => 'module-9' },
+        toSpanId: () => 'suite-7',
+        toTraceId: () => 'session-5',
+        getTag: key => (key === TEST_COMMAND ? 'vitest run' : undefined),
+      }),
+    }
+
+    const result = plugin.startTestSpan(
+      'runs fast',
+      'tests/perf.spec.js',
+      suiteSpan,
+      { [TEST_SOURCE_FILE]: 'tests/perf.spec.js', [GIT_BRANCH]: 'override-branch' },
+      'exec-42',
+      9999
+    )
+
+    assert.strictEqual(result, createdSpan)
+    assert.strictEqual(createdSpanContext._trace.origin, CI_APP_ORIGIN)
+    assert.strictEqual(childContext._trace.startTime, 1234)
+    assert.strictEqual(childContext._trace.ticks, 5678)
+
+    sinon.assert.calledOnce(startSpan)
+    const [spanName, options] = startSpan.firstCall.args
+    assert.strictEqual(spanName, 'vitest.test')
+    assert.strictEqual(options.childOf, childContext)
+    assert.strictEqual(options.startTime, 9999)
+    assert.strictEqual(options.integrationName, 'vitest')
+    assert.strictEqual(options.tags[GIT_COMMIT_SHA], plugin.testEnvironmentMetadata[GIT_COMMIT_SHA])
+    assert.strictEqual(options.tags[GIT_BRANCH], 'override-branch')
+    assert.strictEqual(options.tags[TEST_FRAMEWORK], 'vitest')
+    assert.strictEqual(options.tags[TEST_FRAMEWORK_VERSION], '3.1.0')
+    assert.strictEqual(options.tags[TEST_FRAMEWORK_ADAPTER], 'custom-adapter')
+    assert.strictEqual(options.tags[TEST_CODE_OWNERS], '["@team-qa"]')
+    assert.strictEqual(options.tags[TEST_SUITE_ID], 'suite-7')
+    assert.strictEqual(options.tags[TEST_SESSION_ID], 'session-5')
+    assert.strictEqual(options.tags[TEST_MODULE_ID], 'module-9')
+    assert.strictEqual(options.tags[TEST_MODULE], 'vitest')
+    assert.strictEqual(options.tags[TEST_COMMAND], 'vitest run')
+    assert.strictEqual(options.tags[TEST_ITR_SKIPPING_ENABLED], 'true')
+    assert.strictEqual(options.tags[DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS], 'true')
+
+    sinon.assert.calledOnceWithExactly(exportTelemetry, {
+      type: 'ciVisEvent',
+      name: 'event_created',
+      testLevel: 'test',
+      testFramework: 'vitest',
+      isUnsupportedCIProvider: false,
+      tags: { hasCodeOwners: true },
+    })
+
+    plugin.testSessionSpan = undefined
+    plugin.codeOwnersEntries = []
+    plugin.startTestSpan('standalone test', 'tests/standalone.spec.js')
+    const [, standaloneOptions] = startSpan.secondCall.args
+    assert.strictEqual(standaloneOptions.tags[TEST_SUITE_ID], undefined)
+    assert.strictEqual(standaloneOptions.tags[TEST_ITR_SKIPPING_ENABLED], undefined)
+    assert.strictEqual(standaloneOptions.tags[TEST_CODE_OWNERS], undefined)
+    sinon.assert.calledWithExactly(exportTelemetry.secondCall, {
+      type: 'ciVisEvent',
+      name: 'event_created',
+      testLevel: 'test',
+      testFramework: 'vitest',
+      isUnsupportedCIProvider: false,
+      tags: { hasCodeOwners: false },
+    })
   })
 
   it('uploads regular coverage reports from canonical paths', () => {
@@ -879,6 +1188,7 @@ describe('CiPlugin', () => {
     plugin.activeTestSpan = {
       context: () => ({
         _isFinished: false,
+        getTag: sinon.stub().returns(undefined),
         toTraceId: () => 'trace-id',
         toSpanId: () => 'span-id',
       }),
@@ -904,6 +1214,104 @@ describe('CiPlugin', () => {
     assert.match(logMessage.logger.thread_name, /^(MainThread|WorkerThread:\d+)$/)
   })
 
+  it('exports mismatched DI breakpoint hits when stack filtering is disabled', () => {
+    const plugin = createPlugin('mocha')
+    const { exportDiLogs, testSpan } = configureDiBreakpointHitTest(plugin)
+
+    plugin.onDiBreakpointHit({
+      snapshot: createDiSnapshot({
+        file: '/repo/other.spec.js',
+        line: 23,
+        callerFile: '/repo/helper.js',
+        callerLine: 45,
+      }),
+    })
+
+    sinon.assert.calledOnce(exportDiLogs)
+    sinon.assert.calledWith(testSpan.setTag, DI_ERROR_DEBUG_INFO_CAPTURED, 'true')
+  })
+
+  it('keeps the DI breakpoint wait and target pending until a matching snapshot arrives', async () => {
+    const plugin = createPlugin('vitest_worker')
+    const { exportDiLogs, testSpan } = configureDiBreakpointHitTest(plugin)
+    plugin.filterDiBreakpointHitByStack = true
+    plugin.di = {}
+    plugin.queueDiBreakpointHitSpan(testSpan)
+    const resolved = sinon.spy()
+    const wait = plugin.prepareDiBreakpointHitWait().then(resolved)
+
+    plugin.onDiBreakpointHit({
+      snapshot: createDiSnapshot({
+        file: '/repo/failing.spec.js',
+        line: 23,
+        callerFile: '/repo/other.js',
+        callerLine: 45,
+      }),
+    })
+
+    sinon.assert.notCalled(exportDiLogs)
+    sinon.assert.notCalled(testSpan.setTag)
+    sinon.assert.notCalled(resolved)
+    assert.strictEqual(plugin.diBreakpointHitResolvers.length, 1)
+    assert.deepStrictEqual(plugin.diBreakpointHitSpans, [testSpan])
+
+    plugin.onDiBreakpointHit({
+      snapshot: createDiSnapshot({
+        file: '/repo/failing.spec.js',
+        line: 23,
+        callerFile: '/repo/helper.js',
+        callerLine: 45,
+      }),
+    })
+
+    await wait
+    sinon.assert.calledOnce(resolved)
+    sinon.assert.calledOnce(exportDiLogs)
+    sinon.assert.calledWith(testSpan.setTag, DI_ERROR_DEBUG_INFO_CAPTURED, 'true')
+  })
+
+  it('attaches DI breakpoint hits to the next live retry span', () => {
+    const plugin = createPlugin('vitest_worker')
+    const { exportDiLogs, testSpan } = configureDiBreakpointHitTest(plugin)
+    const finishedSpan = createDiTestSpan(true)
+    plugin.queueDiBreakpointHitSpan(finishedSpan)
+    plugin.queueDiBreakpointHitSpan(testSpan)
+    plugin.activeTestSpan = undefined
+
+    plugin.onDiBreakpointHit({
+      snapshot: createDiSnapshot({
+        file: '/repo/failing.spec.js',
+        line: 23,
+        callerFile: '/repo/helper.js',
+        callerLine: 45,
+      }),
+    })
+
+    sinon.assert.notCalled(finishedSpan.setTag)
+    sinon.assert.calledOnce(exportDiLogs)
+    sinon.assert.calledWith(testSpan.setTag, DI_ERROR_DEBUG_INFO_CAPTURED, 'true')
+  })
+
+  it('links the latest matching DI snapshot when the same call site hits the probe twice', () => {
+    const plugin = createPlugin('vitest_worker')
+    const { exportDiLogs, testSpan } = configureDiBreakpointHitTest(plugin)
+    plugin.filterDiBreakpointHitByStack = true
+    plugin.queueDiBreakpointHitSpan(testSpan)
+    const snapshot = createDiSnapshot({
+      file: '/repo/failing.spec.js',
+      line: 23,
+      callerFile: '/repo/helper.js',
+      callerLine: 45,
+    })
+    const snapshotTag = `${DI_DEBUG_ERROR_PREFIX}.0.${DI_DEBUG_ERROR_SNAPSHOT_ID_SUFFIX}`
+
+    plugin.onDiBreakpointHit({ snapshot: { ...snapshot, id: 'successful-call' } })
+    plugin.onDiBreakpointHit({ snapshot: { ...snapshot, id: 'failing-call' } })
+
+    sinon.assert.calledTwice(exportDiLogs)
+    assert.deepStrictEqual(testSpan.setTag.withArgs(snapshotTag).lastCall.args, [snapshotTag, 'failing-call'])
+  })
+
   function createPlugin (exporter, enabled = false) {
     class TestPlugin extends CiPlugin {
       static id = 'vitest'
@@ -915,6 +1323,56 @@ describe('CiPlugin', () => {
       tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: exporter },
     })
     return plugin
+  }
+
+  function configureDiBreakpointHitTest (plugin) {
+    const exportDiLogs = sinon.spy()
+    const testSpan = createDiTestSpan()
+
+    plugin.tracer._exporter.exportDiLogs = exportDiLogs
+    plugin.activeTestSpan = testSpan
+    plugin.testErrorStackIndex = 0
+    plugin.testErrorStackFrames = [
+      { file: '/repo/failing.spec.js', line: 23 },
+      { file: '/repo/helper.js', line: 45 },
+    ]
+    plugin._setRepositoryRoot('/repo', [])
+
+    return { exportDiLogs, testSpan }
+  }
+
+  function createDiTestSpan (finished = false) {
+    const tags = new Map()
+    return {
+      context: () => ({
+        _isFinished: finished,
+        getTag: key => tags.get(key),
+        toTraceId: () => 'trace-id',
+        toSpanId: () => 'span-id',
+      }),
+      setTag: sinon.spy((key, value) => tags.set(key, value)),
+    }
+  }
+
+  function createDiSnapshot ({
+    file,
+    line,
+    callerFile,
+    callerLine,
+  }) {
+    return {
+      id: 'snapshot-id',
+      probe: {
+        location: {
+          file,
+          lines: [String(line)],
+        },
+      },
+      stack: [
+        { function: 'test function', fileName: file, lineNumber: line },
+        { function: 'caller', fileName: callerFile, lineNumber: callerLine },
+      ],
+    }
   }
 })
 

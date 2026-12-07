@@ -1,10 +1,11 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { fork } = require('node:child_process')
+const { execFile } = require('node:child_process')
 const { once } = require('node:events')
 const http = require('node:http')
 const os = require('node:os')
+const { promisify } = require('node:util')
 
 const { describe, it } = require('mocha')
 
@@ -13,6 +14,8 @@ const { fixture, getConfigFresh, runStartup: run } = require('../helpers/config'
 const { DD_MAJOR } = require('../../../../version')
 const startupConfig = require('../../src/opentelemetry/startup-config')
 const { getProtobufTypes } = require('../../src/opentelemetry/otlp/protobuf_loader')
+
+const execFileAsync = promisify(execFile)
 
 const allSignals = {
   OTEL_TRACES_EXPORTER: 'otlp',
@@ -55,7 +58,8 @@ describe('effective OTel startup configuration', () => {
     },
     {
       name: 'OTel opt-out over DD opt-in',
-      env: { DD_TRACE_OTEL_ENABLED: 'true', OTEL_SDK_DISABLED: 'true' },
+      // OTEL_SDK_DISABLED=true selects the no-op tracer unless DD_TRACE_ENABLED is set.
+      env: { DD_TRACE_ENABLED: 'true', DD_TRACE_OTEL_ENABLED: 'true', OTEL_SDK_DISABLED: 'true' },
       configured: true,
     },
     {
@@ -98,7 +102,7 @@ describe('effective OTel startup configuration', () => {
     assert.equal(c.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, 'https://collector.example/base/v1/traces')
     assert.equal(c.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, 'https://collector.example/base/v1/metrics')
     assert.equal(c.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, 'https://logs.example/custom')
-    assert.equal(c.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, 'http/json')
+    assert.equal(c.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, 'http/protobuf')
     assert.equal(c.OTEL_EXPORTER_OTLP_METRICS_PROTOCOL, 'http/protobuf')
     assert.equal(c.OTEL_EXPORTER_OTLP_LOGS_PROTOCOL, 'http/json')
     assert.equal(c.OTEL_EXPORTER_OTLP_LOGS_TIMEOUT, 1234)
@@ -331,7 +335,8 @@ describe('effective OTel startup configuration', () => {
     if (DD_MAJOR < 6) this.skip()
     const matching = run({ OTEL_PROPAGATORS: 'tracecontext,baggage' }).configuration
     assert.equal(matching.OTEL_PROPAGATORS, 'tracecontext,baggage')
-    assert.equal(run({ OTEL_PROPAGATORS: 'none,baggage' }).configuration.OTEL_PROPAGATORS, 'baggage')
+    assert.equal(run({ DD_TRACE_PROPAGATION_STYLE: 'none,baggage' }).configuration.OTEL_PROPAGATORS, 'baggage')
+    assert.equal(run({ OTEL_PROPAGATORS: 'none,baggage' }).configuration.OTEL_PROPAGATORS, 'none')
     assert.equal(run({}, { tracePropagationStyle: ['b3 single header', 'b3multi'] })
       .configuration.OTEL_PROPAGATORS, 'b3,b3multi')
     assert.equal(run({}, { tracePropagationStyle: [] }).configuration.OTEL_PROPAGATORS, 'none')
@@ -531,53 +536,40 @@ describe('effective OTel startup configuration', () => {
   ]) {
     it(`matches real OTLP transports and resource attributes: ${scenario.name}`, async () => {
       const received = new Map()
-      let complete
-      const requests = new Promise(resolve => { complete = resolve })
       const server = http.createServer((req, res) => {
         const chunks = []
         req.on('data', chunk => chunks.push(chunk))
-        req.on('end', () => {
+        req.once('end', () => {
           const path = new URL(req.url ?? '/', 'http://collector').pathname
           received.set(path, { headers: req.headers, body: Buffer.concat(chunks) })
           res.writeHead(200).end('{}')
-          if (received.size === 3) complete()
         })
       })
       server.listen(0, '127.0.0.1')
       await once(server, 'listening')
-      const address = server.address()
-      assert.ok(address && typeof address !== 'string')
-      const origin = `http://127.0.0.1:${address.port}`
-      const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(DD_|_DD_|OTEL_)/.test(name)))
-      const child = fork(fixture, [JSON.stringify(scenario.options ?? {})], {
-        silent: true,
-        env: {
-          ...inherited,
-          ...allSignals,
-          OTEL_STARTUP_EMIT: 'true',
-          OTEL_EXPORTER_OTLP_ENDPOINT: origin,
-          OTEL_EXPORTER_OTLP_HEADERS: 'authorization=wire-secret',
-          OTEL_EXPORTER_OTLP_PROTOCOL: 'grpc',
-          OTEL_BSP_MAX_EXPORT_BATCH_SIZE: '1',
-          OTEL_METRIC_EXPORT_INTERVAL: '25',
-          DD_SERVICE: 'wire-service',
-          DD_TAGS: 'custom:wire',
-          ...scenario.env,
-        },
-      })
-      assert.ok(child.stdout && child.stderr)
-      let stdout = ''
-      let stderr = ''
-      child.stdout.on('data', chunk => { stdout += chunk })
-      child.stderr.on('data', chunk => { stderr += chunk })
-      const exited = once(child, 'exit')
-      let timeout
       try {
-        await Promise.race([requests, new Promise((resolve, reject) => {
-          timeout = setTimeout(() => reject(new Error(`Missing OTLP requests: ${stderr}`)), 10000)
-        })])
-        child.send('stop')
-        await exited
+        const address = server.address()
+        assert.ok(address && typeof address !== 'string')
+        const origin = `http://127.0.0.1:${address.port}`
+        const inherited = Object.fromEntries(
+          Object.entries(process.env).filter(([name]) => !/^(DD_|_DD_|OTEL_)/.test(name))
+        )
+        const { stdout } = await execFileAsync(process.execPath, [fixture, JSON.stringify(scenario.options ?? {})], {
+          timeout: 10000,
+          env: {
+            ...inherited,
+            ...allSignals,
+            OTEL_STARTUP_EMIT: 'true',
+            OTEL_EXPORTER_OTLP_ENDPOINT: origin,
+            OTEL_EXPORTER_OTLP_HEADERS: 'authorization=wire-secret',
+            OTEL_EXPORTER_OTLP_PROTOCOL: 'grpc',
+            OTEL_BSP_MAX_EXPORT_BATCH_SIZE: '1',
+            DD_SERVICE: 'wire-service',
+            DD_TAGS: 'custom:wire',
+            ...scenario.env,
+          },
+        })
+        assert.deepStrictEqual([...received.keys()].sort(), ['/v1/logs', '/v1/metrics', '/v1/traces'])
         const { configuration: c, flare } = JSON.parse(stdout.split('STARTUP_RESULT ')[1])
         assert.equal(c.OTEL_SERVICE_NAME, scenario.service)
         assert.equal(c.OTEL_RESOURCE_ATTRIBUTES['deployment.environment.name'], scenario.envName)
@@ -586,9 +578,9 @@ describe('effective OTel startup configuration', () => {
           assert.equal(c.OTEL_RESOURCE_ATTRIBUTES['host.name'], scenario.hostname)
           assert.equal(flare.OTEL_RESOURCE_ATTRIBUTES['host.name'], scenario.hostname)
         }
-        const { protoLogsService, protoMetricsService } = getProtobufTypes()
+        const { protoLogsService, protoMetricsService, protoTraceService } = getProtobufTypes()
         for (const [signal, decoder, resourceKey] of [
-          ['TRACES', undefined, 'resourceSpans'], ['LOGS', protoLogsService, 'resourceLogs'],
+          ['TRACES', protoTraceService, 'resourceSpans'], ['LOGS', protoLogsService, 'resourceLogs'],
           ['METRICS', protoMetricsService, 'resourceMetrics'],
         ]) {
           const request = received.get(`/v1/${signal.toLowerCase()}`)
@@ -596,8 +588,8 @@ describe('effective OTel startup configuration', () => {
           assert.equal(c[`OTEL_EXPORTER_OTLP_${signal}_ENDPOINT`], `${origin}/v1/${signal.toLowerCase()}`)
           assert.equal(request.headers.authorization, 'wire-secret')
           assert.deepEqual(c[`OTEL_EXPORTER_OTLP_${signal}_HEADERS`], { authorization: '<redacted>' })
-          assert.equal(request.headers['content-type'], decoder ? 'application/x-protobuf' : 'application/json')
-          const payload = decoder ? decoder.decode(request.body) : JSON.parse(request.body)
+          assert.equal(request.headers['content-type'], 'application/x-protobuf')
+          const payload = decoder.decode(request.body)
           const attributes = payload[resourceKey][0].resource.attributes
           if ('hostname' in scenario) {
             const expected = signal === 'TRACES'
@@ -617,9 +609,10 @@ describe('effective OTel startup configuration', () => {
             attribute.value.stringValue === c.OTEL_RESOURCE_ATTRIBUTES.custom))
         }
       } finally {
-        clearTimeout(timeout)
-        child.kill()
-        await new Promise(resolve => server.close(resolve))
+        const closed = once(server, 'close')
+        server.close()
+        server.closeAllConnections()
+        await closed
       }
     }).timeout(15000)
   }

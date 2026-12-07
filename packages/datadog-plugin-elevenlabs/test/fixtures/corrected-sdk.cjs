@@ -7,6 +7,10 @@ const { dirname, join } = require('node:path')
 
 const sinon = require('sinon')
 
+const stubHttpClient = require('./stub-http-client.cjs')
+
+stubHttpClient(process.env.SDK_CONVERSATION_PATH)
+
 // Simulate the proposed upstream one-character correction only in this child process. Nothing
 // modifies the installed SDK, and the production tracer never changes the provider's filter.
 const target = join(dirname(process.env.SDK_CONVERSATION_PATH), 'Conversation.js')
@@ -39,6 +43,7 @@ let input
 const conversation = new Conversation({
   agentId: 'synthetic',
   requiresAuth: false,
+  client: {},
   audioInterface: {
     start (callback) { input = callback },
     stop () {},

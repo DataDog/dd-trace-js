@@ -1,10 +1,23 @@
 'use strict'
 const { DsmPathwayCodec, getSizeOrZero, PATHWAY_FIELD_BYTES } = require('../../../dd-trace/src/datastreams')
 const log = require('../../../dd-trace/src/log')
+const { exceedsUtf8ByteLimit } = require('../../../dd-trace/src/util')
 const BaseAwsSdkPlugin = require('../base')
 
 function recordDataAsString (data) {
   return Buffer.isBuffer(data) ? data.toString('utf8') : Buffer.from(data).toString('utf8')
+}
+
+/**
+ * Resolve the stream a request addresses. Requests may identify it by `StreamARN` alone
+ * (`arn:aws:kinesis:<region>:<account>:stream/<name>`); the name is then its last path segment,
+ * as dd-trace-go derives it.
+ *
+ * @param {{ StreamName?: string, StreamARN?: string }} params
+ * @returns {string | undefined}
+ */
+function getStreamName ({ StreamName, StreamARN }) {
+  return StreamName || StreamARN?.slice(StreamARN.lastIndexOf('/') + 1)
 }
 
 // Caps the promise-path iterator→stream cache so abandoned shard iterators
@@ -100,7 +113,7 @@ class Kinesis extends BaseAwsSdkPlugin {
    */
   #trackShardStream (request, response) {
     if (request.operation === 'getShardIterator') {
-      this.#rememberShardStream(response?.ShardIterator, request.params?.StreamName)
+      if (request.params) this.#rememberShardStream(response?.ShardIterator, getStreamName(request.params))
     } else if (request.operation === 'getRecords') {
       this.#advanceShardStream(request.params?.ShardIterator, response?.NextShardIterator)
     }
@@ -134,22 +147,32 @@ class Kinesis extends BaseAwsSdkPlugin {
   }
 
   generateTags (params, operation, response) {
-    if (!params || !params.StreamName) return
+    if (!params) return
 
-    return {
-      'resource.name': `${operation} ${params.StreamName}`,
-      'aws.kinesis.stream_name': params.StreamName,
+    const streamName = getStreamName(params)
+    if (!streamName) return
+
+    const tags = {
+      'resource.name': `${operation} ${streamName}`,
+      'aws.kinesis.stream_name': streamName,
       'messaging.system': 'aws_kinesis',
-      streamname: params.StreamName,
+      streamname: streamName,
     }
+
+    if (params.StreamARN) {
+      tags['aws.stream.arn'] = params.StreamARN
+    }
+
+    return tags
   }
 
   storeStreamName (params, operation, store) {
     if (!operation) return store
     if (operation !== 'getShardIterator' && operation !== 'listShards') return store
-    if (!params || !params.StreamName) return store
+    if (!params) return store
 
-    const streamName = params.StreamName
+    const streamName = getStreamName(params)
+    if (!streamName) return store
     return { ...store, streamName }
   }
 
@@ -227,11 +250,11 @@ class Kinesis extends BaseAwsSdkPlugin {
     let stream
     switch (operation) {
       case 'putRecord':
-        stream = params.StreamArn ?? params.StreamName ?? ''
+        stream = getStreamName(params) ?? ''
         this.injectToMessage(span, params, stream, true)
         break
       case 'putRecords':
-        stream = params.StreamArn ?? params.StreamName ?? ''
+        stream = getStreamName(params) ?? ''
         for (let i = 0; i < params.Records.length; i++) {
           this.injectToMessage(
             span,
@@ -278,10 +301,8 @@ class Kinesis extends BaseAwsSdkPlugin {
     let serialized = JSON.stringify(parsedData)
     const reservedBytes = dsmEnabled ? PATHWAY_FIELD_BYTES : 0
     const partitionKeyBytes = Buffer.byteLength(params.PartitionKey ?? '', 'utf8')
-    if (
-      Buffer.byteLength(serialized, 'utf8') + partitionKeyBytes + reservedBytes >
-      KINESIS_DEFAULT_MAX_RECORD_BYTES
-    ) {
+    const maxDataBytes = KINESIS_DEFAULT_MAX_RECORD_BYTES - partitionKeyBytes - reservedBytes
+    if (exceedsUtf8ByteLimit(serialized, maxDataBytes)) {
       log.info('Payload size too large to pass context')
       return
     }

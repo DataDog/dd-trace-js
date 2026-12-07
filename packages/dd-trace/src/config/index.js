@@ -32,6 +32,7 @@ const { createSiteUrl } = require('../exporters/common/url')
 const { getUnsupportedRuntime } = require('../debugger/unsupported-runtime')
 const ConfigBase = require('./config-base')
 const {
+  getConfiguredEnvName,
   getEnvironmentVariable,
   getEnvironmentVariables,
   getStableConfigSources,
@@ -437,6 +438,15 @@ class Config extends ConfigBase {
         this.OTEL_METRICS_EXPORTER === 'none') {
       setAndTrack(this, 'DD_METRICS_OTEL_ENABLED', false)
     }
+    // OTEL_SDK_DISABLED disables every OpenTelemetry signal, so unlike the other OTel settings it
+    // overrides an explicit Datadog opt-in. Tracing is handled at the entry point (src/index.js),
+    // where an explicit DD_TRACE_ENABLED takes precedence. That override keeps tracing only: OTLP
+    // span metrics are part of the metrics signal.
+    if (this.OTEL_SDK_DISABLED) {
+      this.#deactivateForOtelSdkDisabled('DD_METRICS_OTEL_ENABLED')
+      this.#deactivateForOtelSdkDisabled('DD_LOGS_OTEL_ENABLED')
+      this.#deactivateForOtelSdkDisabled('OTEL_TRACES_SPAN_METRICS_ENABLED')
+    }
 
     const agentlessTracingEnabled = this.DD_AGENTLESS_ENABLED ||
       isTrue(getEnvironmentVariable('_DD_APM_TRACING_AGENTLESS_ENABLED'))
@@ -675,11 +685,38 @@ class Config extends ConfigBase {
       }
       setAndTrack(this, 'runtimeMetrics.enabled', false)
       setAndTrack(this, 'dsmEnabled', false)
-      const profilingExporters = this.DD_PROFILING_EXPORTERS.filter(exporter => exporter !== 'agent')
-      setAndTrack(this, 'DD_PROFILING_EXPORTERS', profilingExporters)
-      if (profilingExporters.length === 0) {
-        setAndTrack(this, 'profiling.DD_PROFILING_ENABLED', 'false')
+      // Without an agent, there's no agent destination for pprof profiles. With OTLP, the agent destination stands
+      // for the OTLP profiles endpoint, which agentless mode has.
+      if (this.OTEL_PROFILES_EXPORTER !== 'otlp') {
+        const profilingExporters = this.DD_PROFILING_EXPORTERS.filter(exporter => exporter !== 'agent')
+        setAndTrack(this, 'DD_PROFILING_EXPORTERS', profilingExporters)
       }
+    }
+
+    if (this.OTEL_PROFILES_EXPORTER === 'none' && !trackedConfigOrigins.has('profiling.DD_PROFILING_ENABLED')) {
+      setAndTrack(this, 'profiling.DD_PROFILING_ENABLED', 'false')
+    }
+    // OTLP profiles are an OpenTelemetry signal too: like the others, OTEL_SDK_DISABLED disables them, even over an
+    // explicit Datadog opt-in. With OTLP export, that disables profiling.
+    if (this.OTEL_SDK_DISABLED && this.OTEL_PROFILES_EXPORTER === 'otlp') {
+      this.#deactivate(
+        'profiling.DD_PROFILING_ENABLED',
+        'Profiling is disabled, because OTEL_SDK_DISABLED=true disables the OpenTelemetry SDK, which exports ' +
+          'profiles with OTEL_PROFILES_EXPORTER=otlp.',
+        'false'
+      )
+    }
+
+    // Without a destination, the profiler would collect profiles only to discard them, whichever their format
+    if (this.DD_PROFILING_EXPORTERS.length === 0) {
+      this.#deactivate(
+        'profiling.DD_PROFILING_ENABLED',
+        this.DD_AGENTLESS_ENABLED && this.OTEL_PROFILES_EXPORTER !== 'otlp'
+          ? 'Profiling is disabled, because agentless mode has no agent to send profiles to, and ' +
+            'DD_PROFILING_EXPORTERS lists no other destination.'
+          : 'Profiling is disabled, because DD_PROFILING_EXPORTERS lists no destination for profiles.',
+        'false'
+      )
     }
 
     if (this.DD_AGENTLESS_LOG_SUBMISSION_ENABLED && this.DD_LOGS_OTEL_ENABLED) {
@@ -698,10 +735,34 @@ class Config extends ConfigBase {
       }
     }
 
+    if (this.DD_LOGS_OTEL_ENABLED || this.DD_METRICS_OTEL_ENABLED) {
+      try {
+        require('@opentelemetry/api')
+      } catch {
+        this.#deactivate('DD_LOGS_OTEL_ENABLED', 'DD_LOGS_OTEL_ENABLED requires the @opentelemetry/api package.')
+        this.#deactivate('DD_METRICS_OTEL_ENABLED', 'DD_METRICS_OTEL_ENABLED requires the @opentelemetry/api package.')
+      }
+    }
+    if (this.DD_LOGS_OTEL_ENABLED) {
+      try {
+        require('@opentelemetry/api-logs')
+      } catch {
+        this.#deactivate('DD_LOGS_OTEL_ENABLED', 'DD_LOGS_OTEL_ENABLED requires the @opentelemetry/api-logs package.')
+      }
+    }
+
     // Disable log injection when OTEL logs are enabled
     // OTEL logs and DD log injection are mutually exclusive
     if (this.DD_LOGS_OTEL_ENABLED) {
       setAndTrack(this, 'logInjection', false)
+    }
+
+    // OTEL_PROPAGATORS is not an alias, as its values differ: an empty value is unset and `none` disables
+    // propagation on its own. A set DD_TRACE_PROPAGATION_STYLE takes precedence, even when its value is invalid
+    // and its own default applies. Runs before the fallbacks so the inject and extract styles inherit it.
+    if (trackedConfigOrigins.has('OTEL_PROPAGATORS') &&
+      getConfiguredEnvName('DD_TRACE_PROPAGATION_STYLE') === undefined) {
+      setAndTrack(this, 'DD_TRACE_PROPAGATION_STYLE', this.OTEL_PROPAGATORS)
     }
 
     // Apply all fallbacks to the calculated config.
@@ -810,6 +871,11 @@ class Config extends ConfigBase {
       setAndTrack(this, 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT', `${defaultOtlpBase}/v1/traces`)
       assignOtlpHeaderApiKey('OTEL_EXPORTER_OTLP_TRACES_HEADERS')
     }
+    if (this.OTEL_PROFILES_EXPORTER === 'otlp' && !this.OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT) {
+      // The OTLP specification's path for the profiles signal while it is in development
+      setAndTrack(this, 'OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT', `${defaultOtlpBase}/v1development/profiles`)
+      assignOtlpHeaderApiKey('OTEL_EXPORTER_OTLP_PROFILES_HEADERS')
+    }
 
     setAndTrack(this, 'OTEL_TRACES_SPAN_METRICS_ENABLED', this.OTEL_TRACES_SPAN_METRICS_ENABLED ?? false)
 
@@ -834,11 +900,29 @@ class Config extends ConfigBase {
 
     const unsupportedRuntime = getUnsupportedRuntime()
     if (unsupportedRuntime !== undefined) {
-      this.#deactivateOnUnsupportedRuntime(
+      if (unsupportedRuntime === 'Bun') {
+        this.#deactivate(
+          'runtimeMetrics.native',
+          'Native runtime metrics are disabled, because they do not work on Bun.'
+        )
+        this.#deactivate(
+          'DD_PROFILING_HEAP_ENABLED',
+          'Heap profiling is disabled, because it does not work on Bun.'
+        )
+        // An unset heap flag inherits the legacy profiler list, which includes space by default.
+        if (this.DD_PROFILING_HEAP_ENABLED === undefined && this.DD_PROFILING_PROFILERS.includes('space')) {
+          setAndTrack(this, 'DD_PROFILING_HEAP_ENABLED', false)
+        }
+        this.#deactivate(
+          'iast.DD_IAST_ENABLED',
+          'IAST is disabled, because it does not work on Bun.'
+        )
+      }
+      this.#deactivate(
         'dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_ENABLED',
         `Live Debugger/Dynamic Instrumentation is disabled, because it is not supported on ${unsupportedRuntime}.`
       )
-      this.#deactivateOnUnsupportedRuntime(
+      this.#deactivate(
         'testOptimization.DD_TEST_FAILED_TEST_REPLAY_ENABLED',
         'Failed Test Replay is disabled, ' +
           `because Live Debugger/Dynamic Instrumentation is not supported on ${unsupportedRuntime}.`
@@ -852,21 +936,30 @@ class Config extends ConfigBase {
   }
 
   /**
-   * Only explains the deactivation of an option that was explicitly set, since Failed Test Replay is enabled by
-   * default.
+   * @param {'DD_METRICS_OTEL_ENABLED' | 'DD_LOGS_OTEL_ENABLED' | 'OTEL_TRACES_SPAN_METRICS_ENABLED'} name
+   */
+  #deactivateForOtelSdkDisabled (name) {
+    this.#deactivate(name, `${name} is disabled, because OTEL_SDK_DISABLED=true disables the OpenTelemetry SDK.`)
+  }
+
+  /**
+   * Deactivates an option. Only explains why once, and only when the option was explicitly set: defaults such as
+   * Failed Test Replay need no explanation, and recalculating the config must not repeat it.
    *
    * @param {ConfigPath} name
    * @param {string} reason
+   * @param {false | 'false'} [value] - The option's value when it's off: false, or 'false' for string options
    */
-  #deactivateOnUnsupportedRuntime (name, reason) {
-    if (!get(this, name)) return
+  #deactivate (name, reason, value = false) {
+    const current = get(this, name)
+    if (!current || current === value) return
 
     if (this.startupLogs && trackedConfigOrigins.has(name) && !this.#explainedDeactivations.has(name)) {
       this.#explainedDeactivations.add(name)
       // `log.warn` only prints with debug logging enabled, so write the diagnostic like the startup logs do
       warn(`DATADOG TRACER DIAGNOSTIC - ${reason}`)
     }
-    setAndTrack(this, name, false)
+    setAndTrack(this, name, value)
   }
 }
 
@@ -924,35 +1017,38 @@ function getFromOtelSamplerMap (otelTracesSampler, otelTracesSamplerArg) {
 function warnWrongOtelSettings () {
   // This mostly works for non-aliased environment variables only.
   // TODO: Adjust this to work across all sources.
-  for (const [otelEnvVar, ddEnvVar, key = otelEnvVar] of [
+  // eslint-disable-next-line eslint-rules/eslint-process-env
+  const envs = process.env
+  // Each OpenTelemetry variable lists its Datadog equivalents, then the config path tracking its value when it
+  // differs from the variable name. The first equivalent tags `otel.env.invalid`.
+  for (const [otelEnvVar, ddEnvVars, key = otelEnvVar] of /** @type {Array<[string, string[], string?]>} */ ([
     // eslint-disable-next-line eslint-rules/eslint-env-aliases
-    ['OTEL_LOG_LEVEL', 'DD_TRACE_LOG_LEVEL', 'logLevel'],
+    ['OTEL_LOG_LEVEL', ['DD_TRACE_LOG_LEVEL'], 'logLevel'],
+    ['OTEL_PROPAGATORS', ['DD_TRACE_PROPAGATION_STYLE']],
     // eslint-disable-next-line eslint-rules/eslint-env-aliases
-    ['OTEL_PROPAGATORS', 'DD_TRACE_PROPAGATION_STYLE', 'DD_TRACE_PROPAGATION_STYLE'],
-    // eslint-disable-next-line eslint-rules/eslint-env-aliases
-    ['OTEL_SERVICE_NAME', 'DD_SERVICE', 'service'],
-    ['OTEL_TRACES_SAMPLER', 'DD_TRACE_SAMPLE_RATE'],
-    ['OTEL_TRACES_SAMPLER_ARG', 'DD_TRACE_SAMPLE_RATE'],
-    ['OTEL_TRACES_EXPORTER', 'DD_TRACE_ENABLED'],
-    ['OTEL_METRICS_EXPORTER', 'DD_RUNTIME_METRICS_ENABLED'],
-    ['OTEL_RESOURCE_ATTRIBUTES', 'DD_TAGS'],
-    ['OTEL_SDK_DISABLED', 'DD_TRACE_OTEL_ENABLED'],
-    ['OTEL_LOGS_EXPORTER'],
-  ]) {
-    // eslint-disable-next-line eslint-rules/eslint-process-env
-    const envs = process.env
+    ['OTEL_SERVICE_NAME', ['DD_SERVICE'], 'service'],
+    ['OTEL_TRACES_SAMPLER', ['DD_TRACE_SAMPLE_RATE']],
+    ['OTEL_TRACES_SAMPLER_ARG', ['DD_TRACE_SAMPLE_RATE']],
+    ['OTEL_TRACES_EXPORTER', ['DD_TRACE_ENABLED']],
+    ['OTEL_METRICS_EXPORTER', ['DD_RUNTIME_METRICS_ENABLED']],
+    ['OTEL_RESOURCE_ATTRIBUTES', ['DD_TAGS']],
+    // OTEL_SDK_DISABLED maps to DD_TRACE_ENABLED and also gates the DD_TRACE_OTEL_ENABLED provider hook.
+    // DD_TRACE_OTEL_ENABLED comes first to keep the established `otel.env.invalid` tag.
+    ['OTEL_SDK_DISABLED', ['DD_TRACE_OTEL_ENABLED', 'DD_TRACE_ENABLED']],
+    ['OTEL_LOGS_EXPORTER', []],
+  ])) {
+    if (!envs[otelEnvVar]) continue
+
     const otelSource = trackedConfigOrigins.get(/** @type {ConfigPath} */ (key))
-    const otelEnvValue = envs[otelEnvVar]
-    if (otelEnvValue) {
+    for (const ddEnvVar of ddEnvVars) {
       if (envs[ddEnvVar]) {
         log.warn('Conflicting %s and %s environment variables are set for %s', ddEnvVar, otelEnvVar, otelSource)
         increaseCounter('otel.env.hiding', ddEnvVar, otelEnvVar)
       }
-
-      const invalidOtelValue = !otelSource
-      if (invalidOtelValue) {
-        increaseCounter('otel.env.invalid', ddEnvVar, otelEnvVar)
-      }
+    }
+    // An invalid value is one mistake, however many Datadog equivalents the variable has.
+    if (!otelSource) {
+      increaseCounter('otel.env.invalid', ddEnvVars[0], otelEnvVar)
     }
   }
 }

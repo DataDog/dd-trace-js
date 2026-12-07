@@ -6,6 +6,7 @@ const { join } = require('path')
 const { Worker, MessageChannel, threadId: parentThreadId } = require('worker_threads')
 const dc = require('dc-polyfill')
 const log = require('../log')
+const SafeError = require('../log/safe-error')
 const { fetchAgentInfo } = require('../agent/info')
 const telemetryMetrics = require('../telemetry/metrics')
 const { logGenericError } = require('../startup-log')
@@ -134,7 +135,9 @@ function start (config, rcInstance) {
   })
   probeChannel.port2.on('messageerror', (err) => log.error('[debugger] received "messageerror" on probe port', err))
 
-  logChannel.port2.on('message', ({ level, args }) => {
+  logChannel.port2.on('message', ({ level, args, safeCause }) => {
+    // The worker only flags causes that were constructed as a SafeError there.
+    if (safeCause) Object.setPrototypeOf(args.at(-1), SafeError.prototype)
     log[level](...args)
   })
   logChannel.port2.on('messageerror', (err) => log.error('[debugger] received "messageerror" on log port', err))
@@ -231,7 +234,7 @@ function logWorkerError (error, reason = error.reason) {
  * Sends the new configuration to the worker thread via the config channel.
  * Does nothing if the worker is not started.
  *
- * @param {import('../config/config-base')} config - The updated tracer configuration object
+ * @param {Config} config - The updated tracer configuration object
  */
 function configure (config) {
   if (configChannel === null) return
@@ -339,7 +342,7 @@ function detectDebuggerEndpoint (config, cb) {
 
   log.debug('[debugger] Detecting available debugger endpoints...')
 
-  fetchAgentInfo(config.url, (err, agentInfo) => {
+  fetchAgentInfo(/** @type {URL} */ (config.url), (err, agentInfo) => {
     if (err) {
       log.warn('[debugger] Failed to query agent %s endpoint, falling back to %s',
         DEBUGGER_INPUT_V2,

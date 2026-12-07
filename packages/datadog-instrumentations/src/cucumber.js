@@ -1,5 +1,6 @@
 'use strict'
 
+const path = require('node:path')
 const { performance } = require('node:perf_hooks')
 
 const { createCoverageMap } = require('../../../vendor/dist/istanbul-lib-coverage')
@@ -55,6 +56,7 @@ const testSuiteFinishCh = channel('ci:cucumber:test-suite:finish')
 const testSuiteCodeCoverageCh = channel('ci:cucumber:test-suite:code-coverage')
 
 const libraryConfigurationCh = channel('ci:cucumber:library-configuration')
+const workerConfigurationCh = channel('ci:cucumber:worker:configuration')
 const knownTestsCh = channel('ci:cucumber:known-tests')
 const skippableSuitesCh = channel('ci:cucumber:test-suite:skippable')
 const sessionStartCh = channel('ci:cucumber:session:start')
@@ -145,6 +147,10 @@ let skippedSuites = []
 let isSuitesSkipped = false
 let areAllSuitesSkipped = false
 let repositoryRoot
+let codeOwnersEntries
+let hasPublishedWorkerRepositoryMetadata = false
+let publishedWorkerRepositoryRoot
+let publishedWorkerCodeOwnersEntries
 
 function shouldRunEarlyFlakeDetection () {
   return isEarlyFlakeDetectionEnabled && hasEfdRetries(earlyFlakeDetectionRetryPolicy)
@@ -189,6 +195,7 @@ function resetSuiteSkippingRunState () {
   isSuitesSkipped = false
   areAllSuitesSkipped = false
   repositoryRoot = undefined
+  codeOwnersEntries = undefined
   writeCoverageBackfillToCache({})
 }
 
@@ -268,11 +275,50 @@ function configureParallelWorkerWorldParameters (options) {
     options.worldParameters._ddTestManagementTests = testManagementTests
     options.worldParameters._ddTestManagementAttemptToFixRetries = testManagementAttemptToFixRetries
   }
+
+  if (repositoryRoot !== undefined) {
+    options.worldParameters._ddRepositoryRoot = repositoryRoot
+  }
+  if (codeOwnersEntries !== undefined) {
+    options.worldParameters._ddCodeOwnersEntries = codeOwnersEntries
+  }
+}
+
+/**
+ * Forwards coordinator-discovered repository root and CODEOWNERS entries to the worker plugin.
+ *
+ * @param {object} [worldParameters]
+ * @param {string} [worldParameters._ddRepositoryRoot]
+ * @param {Array<{ pattern: string, owners: string[] }>|null} [worldParameters._ddCodeOwnersEntries]
+ */
+function publishParallelWorkerRepositoryMetadata (worldParameters) {
+  if (!worldParameters) return
+
+  const workerRepositoryRoot = worldParameters._ddRepositoryRoot
+  const workerCodeOwnersEntries = worldParameters._ddCodeOwnersEntries
+  if (workerRepositoryRoot === undefined && workerCodeOwnersEntries === undefined) return
+  if (
+    hasPublishedWorkerRepositoryMetadata &&
+    workerRepositoryRoot === publishedWorkerRepositoryRoot &&
+    workerCodeOwnersEntries === publishedWorkerCodeOwnersEntries
+  ) {
+    return
+  }
+
+  hasPublishedWorkerRepositoryMetadata = true
+  publishedWorkerRepositoryRoot = workerRepositoryRoot
+  publishedWorkerCodeOwnersEntries = workerCodeOwnersEntries
+  workerConfigurationCh.publish({
+    codeOwnersEntries: workerCodeOwnersEntries,
+    repositoryRoot: workerRepositoryRoot,
+  })
 }
 
 function readParallelWorkerWorldParameters (options) {
   const worldParameters = options?.worldParameters
   if (!worldParameters) return
+
+  publishParallelWorkerRepositoryMetadata(worldParameters)
 
   isKnownTestsEnabled = !!worldParameters._ddIsKnownTestsEnabled
   if (isKnownTestsEnabled) {
@@ -326,7 +372,7 @@ function handleDdWorkerMessage (message) {
     const [messageCode, payload] = message
     if (messageCode === CUCUMBER_WORKER_TRACE_PAYLOAD_CODE) {
       collectTestOptimizationSummariesFromTraces(payload, { attemptToFixExecutions })
-      workerReportTraceCh.publish(payload)
+      workerReportTraceCh.publish({ traces: payload })
       return true
     }
     if (messageCode === CUCUMBER_WORKER_TELEMETRY_PAYLOAD_CODE) {
@@ -699,6 +745,43 @@ function getPickleByFile (runtimeOrCoodinator) {
   }, {})
 }
 
+/**
+ * Collects repo-relative feature and step definition files when loaded in-process
+ * so line-level diffs can skip unrelated changed files.
+ *
+ * @param {object} runtime
+ * @param {boolean} isParallel
+ * @param {boolean} isCoordinator
+ * @param {string | undefined} rootDir
+ * @returns {string[] | undefined}
+ */
+function getImpactedTestCandidateFiles (runtime, isParallel, isCoordinator, rootDir) {
+  const stepDefinitions = runtime?.supportCodeLibrary?.stepDefinitions
+  if (isParallel || !rootDir || !Array.isArray(stepDefinitions)) {
+    return
+  }
+
+  const candidateFiles = new Set()
+  const pickles = isCoordinator ? getPickleByFileNew(runtime) : getPickleByFile(runtime)
+  for (const uri of Object.keys(pickles)) {
+    if (!uri) continue
+    candidateFiles.add(getTestSuitePath(path.resolve(process.cwd(), uri), rootDir).replaceAll('\\', '/'))
+  }
+
+  for (const stepDefinition of stepDefinitions) {
+    if (!stepDefinition?.uri) {
+      // Fall back to a full diff if any step definition has no usable file URI.
+      return
+    }
+    candidateFiles.add(stepDefinition.uri.replaceAll('\\', '/'))
+    candidateFiles.add(
+      getTestSuitePath(path.resolve(process.cwd(), stepDefinition.uri), rootDir).replaceAll('\\', '/')
+    )
+  }
+
+  return candidateFiles.size ? [...candidateFiles] : undefined
+}
+
 function getFinalStatus ({
   status,
   hasFailedAllRetries,
@@ -841,6 +924,7 @@ function wrapRun (pl, isLatestVersion, version) {
     if (getEnvironmentVariable('CUCUMBER_WORKER_ID') && satisfies(version, '>=7.0.0 <11.0.0')) {
       frameworkRetryCount = this.worldParameters._ddFrameworkRetryCount || 0
       if (satisfies(version, '>=8.0.0')) readParallelWorkerAtrParameters(this.worldParameters)
+      publishParallelWorkerRepositoryMetadata(this.worldParameters)
     }
 
     const testFileAbsolutePath = this.pickle.uri
@@ -1182,6 +1266,7 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
     const configurationResponse = await getChannelPromise(libraryConfigurationCh, { frameworkVersion }) || {}
 
     repositoryRoot = configurationResponse.repositoryRoot
+    codeOwnersEntries = configurationResponse.codeOwnersEntries
     isItrEnabled = configurationResponse.libraryConfig?.isItrEnabled
     isEarlyFlakeDetectionEnabled = configurationResponse.libraryConfig?.isEarlyFlakeDetectionEnabled
     earlyFlakeDetectionRetryPolicy = configurationResponse.libraryConfig?.earlyFlakeDetectionRetryPolicy ??
@@ -1206,17 +1291,28 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
     testManagementAttemptToFixRetries = configurationResponse.libraryConfig?.testManagementAttemptToFixRetries
     isImpactedTestsEnabled = configurationResponse.libraryConfig?.isImpactedTestsEnabled
 
+    const candidateFiles = isImpactedTestsEnabled
+      ? getImpactedTestCandidateFiles(this, isParallel, isCoordinator, repositoryRoot)
+      : undefined
+    const getModifiedFiles = () => getChannelPromise(
+      modifiedFilesCh,
+      candidateFiles ? { candidateFiles } : undefined
+    )
+
     const {
       knownTestsResponse,
       testManagementTestsResponse,
       skippableSuitesResponse,
+      modifiedFilesResponse,
     } = await getTestOptimizationRequestResults({
       isKnownTestsEnabled,
       isTestManagementTestsEnabled,
       isSuitesSkippingEnabled,
+      isImpactedTestsEnabled,
       getKnownTests: () => getChannelPromise(knownTestsCh),
       getTestManagementTests: () => getChannelPromise(testManagementTestsCh),
       getSkippableSuites: () => getChannelPromise(skippableSuitesCh),
+      getModifiedFiles,
     })
 
     if (isKnownTestsEnabled) {
@@ -1290,7 +1386,7 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
     }
 
     if (isImpactedTestsEnabled) {
-      const impactedTestsResponse = await getChannelPromise(modifiedFilesCh)
+      const impactedTestsResponse = modifiedFilesResponse || await getModifiedFiles()
       if (impactedTestsResponse && !impactedTestsResponse.err) {
         modifiedFiles = impactedTestsResponse.modifiedFiles
       }

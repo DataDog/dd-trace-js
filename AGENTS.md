@@ -128,6 +128,8 @@ Update every supported public TypeScript surface for new public APIs unless the 
 
 ## Cross-Cutting Configuration Changes
 
+Preserve Datadog Boolean parsing, including `1`/`0`, for OpenTelemetry settings.
+
 For new top-level tracer options or environment variables, update these surfaces.
 Other settings update only their owning surfaces:
 
@@ -169,6 +171,7 @@ never weaken or delete assertions to make them pass.
 
 Load the relevant repository skill when the task matches:
 
+- AppSec-owned products — WAF, RASP, blocking, API Security, IAST, AI Guard: [`appsec`](.agents/skills/appsec/SKILL.md)
 - [Third-party instrumentation or plugins](.agents/skills/apm-integrations/SKILL.md)
 - Shared abstractions, duplicated behavior across types, module boundaries, class hierarchies, or public APIs:
   [`architecture-review`](.agents/skills/architecture-review/SKILL.md)
