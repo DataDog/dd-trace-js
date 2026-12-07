@@ -57,7 +57,7 @@ class FlaggingProvider extends DatadogNodeServerProvider {
     const enableOptOut =
       config.featureFlags.DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED === true
     const evalMetricsHook = config.DD_METRICS_OTEL_ENABLED === true
-      ? new EvalMetricsHook(config, enableOptOut)
+      ? new EvalMetricsHook(config)
       : undefined
     const dependencyTelemetrySidecar = new DependencyTelemetrySidecar(
       evaluationCountsEnabled || evalMetricsHook !== undefined

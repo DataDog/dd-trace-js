@@ -141,7 +141,7 @@ describe('DatadogTelemetryHook', () => {
     assert.strictEqual(writer.enqueue.secondCall.args[0].flagKey, 'root')
     sinon.assert.calledOnceWithExactly(evalMetricsHook.record, 'prerequisite', sinon.match({
       flagKey: 'prerequisite',
-    }), false)
+    }))
   })
 
   it('reports only the terminal result when an application hook replaces evaluation details', () => {
@@ -194,7 +194,7 @@ describe('DatadogTelemetryHook', () => {
     )
     sinon.assert.calledOnceWithExactly(evalMetricsHook.record, 'prerequisite', sinon.match({
       flagKey: 'prerequisite',
-    }), true)
+    }))
     sinon.assert.notCalled(writer.enqueue)
   })
 
