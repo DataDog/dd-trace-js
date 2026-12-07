@@ -158,10 +158,11 @@ const web = {
     trackSamplingContext(context.span.context(), context)
   },
 
-  setRoute (req, path) {
+  setRoute (req, path, reader) {
     const context = contexts.get(req)
 
     if (!context?.span) return
+    if (reader) web.setSamplingRouteReader(context, reader)
 
     if (!path || !context.config?.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
       context.paths = [path]
