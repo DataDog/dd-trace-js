@@ -7,7 +7,9 @@ import { pathToFileURL } from 'node:url'
 const require = Module.createRequire(import.meta.url)
 const tracerRequire = Module.createRequire(require.resolve('dd-trace'))
 const { channel } = tracerRequire('dc-polyfill')
-const requireFirst = process.env.LOAD_MODE === 'require'
+const loadMode = process.env.LOAD_MODE
+const requireFirst = loadMode === 'require'
+const staticImport = loadMode === 'static-import'
 
 // Each case is a body-parser copy whose lib/read.js the body-parser instrumentation wraps. The wrapper replaces
 // the `next` argument, so `read()` returning another function shows that the hook ran on these exports.
@@ -62,12 +64,23 @@ await load('umd')
 
 const throws = getPath('throws')
 const beforeThrows = dispatches
-await assert.rejects(requireFirst ? async () => require(throws) : import(pathToFileURL(throws).href), {
-  code: 'ORIGINAL',
-  message: 'original',
-})
+await assert.rejects(
+  requireFirst
+    ? async () => require(throws)
+    : staticImport
+      ? import(writeImporter(throws, 'throws'))
+      : import(pathToFileURL(throws).href),
+  {
+    code: 'ORIGINAL',
+    message: 'original',
+  }
+)
 // A module that throws is not handed to any hook.
 assert.strictEqual(dispatches, beforeThrows)
+
+if (staticImport) {
+  await checkStaticNamedExport()
+}
 
 // eslint-disable-next-line no-console
 console.log('ok')
@@ -76,11 +89,25 @@ console.log('ok')
  * @param {keyof typeof cases} name
  */
 function getPath (name) {
-  const root = resolve(`commonjs-${process.env.LOAD_MODE}`, name, 'node_modules', 'body-parser')
+  const root = resolve(`commonjs-${loadMode}`, name, 'node_modules', 'body-parser')
   mkdirSync(`${root}/lib`, { recursive: true })
   writeFileSync(`${root}/package.json`, JSON.stringify({ name: 'body-parser', version: '2.0.0' }))
   writeFileSync(`${root}/lib/read.js`, cases[name].join('\n'))
   return `${root}/lib/read.js`
+}
+
+/**
+ * @param {string} targetPath
+ * @param {string} name
+ * @param {string[]} [named]
+ */
+function writeImporter (targetPath, name, named = []) {
+  const importer = resolve(`commonjs-${loadMode}`, `${name}-importer.mjs`)
+  const specifier = JSON.stringify(pathToFileURL(targetPath).href)
+  const namedClause = named.length ? `, { ${named.join(', ')} }` : ''
+  const namedExports = named.length ? `export { ${named.join(', ')} }\n` : ''
+  writeFileSync(importer, `import def${namedClause} from ${specifier}\nexport default def\n${namedExports}`)
+  return pathToFileURL(importer).href
 }
 
 /**
@@ -94,6 +121,11 @@ async function load (name) {
   if (requireFirst) {
     exports = require(path)
     namespace = await import(pathToFileURL(path).href)
+  } else if (staticImport) {
+    const named = name === 'alias' ? ['aliased'] : []
+    namespace = await import(writeImporter(path, name, named))
+    exports = require(path)
+    if (name === 'alias') assert.strictEqual(namespace.aliased, true)
   } else {
     namespace = await import(pathToFileURL(path).href)
     exports = require(path)
@@ -104,4 +136,36 @@ async function load (name) {
   // Bun loads the file once, so the hook runs once whichever loads it first.
   assert.strictEqual(dispatches, before + 1, name)
   return exports
+}
+
+/**
+ * Verify that a static named import receives a function wrapped in place on `exports` by a hook.
+ */
+async function checkStaticNamedExport () {
+  const root = resolve(`commonjs-${loadMode}`, 'named-export', 'node_modules', 'pino-pretty')
+  mkdirSync(`${root}/lib`, { recursive: true })
+  writeFileSync(`${root}/package.json`, JSON.stringify({ name: 'pino-pretty', version: '10.0.0' }))
+  const target = `${root}/lib/utils.js`
+  writeFileSync(target, 'exports.prettifyObject = function prettifyObject (input) { return input.input }\n')
+
+  const pinoLog = channel('apm:pino:log')
+  let sawLog = false
+  const subscriber = {
+    publish (message) {
+      sawLog = true
+      message.message = `wrapped:${message.message}`
+    },
+  }
+  pinoLog.subscribe(subscriber.publish)
+  try {
+    const before = dispatches
+    const { prettifyObject } = await import(writeImporter(target, 'named-export', ['prettifyObject']))
+    const required = require(target)
+    assert.strictEqual(prettifyObject, required.prettifyObject)
+    assert.strictEqual(prettifyObject({ input: 'hello' }), 'wrapped:hello')
+    assert.strictEqual(sawLog, true)
+    assert.strictEqual(dispatches, before)
+  } finally {
+    pinoLog.unsubscribe(subscriber.publish)
+  }
 }

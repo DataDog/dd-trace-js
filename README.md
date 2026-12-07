@@ -110,10 +110,9 @@ With `dd-trace/bun/register`, initialize the tracer before those dependencies lo
 them statically, prefer `bun --preload dd-trace/bun`. Put it before other preloads that import Node.js builtins:
 Bun does not update named ESM exports on builtin modules that have already been imported.
 
-Bun's load hook does not report the file format. The tracer looks for top-level CommonJS export assignments or
+Bun's load hook does not report the file format. The tracer looks for CommonJS `module`/`exports` references or
 static ESM declarations in `.js`, `.cjs`, and `.mjs` files rather than inferring the format from `require()`,
-`import()`, or package metadata. Untyped `.js` can use either format. A CommonJS file that an instrumentation
-targets also counts when it refers to `module` or `exports` without ESM syntax, as UMD bundles do.
+`import()`, or package metadata. Untyped `.js` can use either format.
 Mixed-mode or ambiguous sources (including files without recognizable format markers) fall through to Bun
 unchanged.
 The hook cannot distinguish a target imported as text from the same file loaded as code;
