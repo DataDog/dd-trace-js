@@ -14,6 +14,7 @@ const { patchConsole, unpatchConsole } = require('./console-patcher')
 const { extractDurableFunctionContext, extractDurableExecutionStatus } = require('./context/durable-function')
 const { getInvocationTags } = require('./invocation-metadata')
 const { tagObject } = require('./payload')
+const { processAppsecRequest, processAppsecResponse } = require('./appsec')
 const { getSpanPointerAttributes } = require('./span-pointers')
 const { addLambdaTriggerTags } = require('./xray')
 const { parseEventSource, extractTriggerTags, extractHTTPStatusCodeTag } = require('./trigger')
@@ -24,6 +25,8 @@ const invocationStartChannel = dc.channel('datadog:aws-lambda:invocation:start')
 const invocationEndChannel = dc.channel('datadog:aws-lambda:invocation:end')
 
 class AwsLambdaPlugin extends TracingPlugin {
+  #appsecEnabled = false
+
   /** @param {...object} args Plugin constructor arguments. */
   constructor (...args) {
     super(...args)
@@ -145,6 +148,16 @@ class AwsLambdaPlugin extends TracingPlugin {
         log.debug('Unable to patch Lambda console: %s', error)
       }
     }
+    const appsecEnabled = context.config?.appsecEnabled
+    if (appsecEnabled === undefined ? this.#appsecEnabled : appsecEnabled) {
+      context.appsecEnabled = true
+      // Run in the handler's Promise path so source extraction errors reject the invocation,
+      // rather than disabling the entire plugin through the diagnostic subscriber's catch.
+      context.onRequestStart = () => {
+        processAppsecRequest(context.event, context.lambdaSpan)
+        context.appsecRequestCompleted = true
+      }
+    }
     invocationStartChannel.publish(context)
 
     return context.currentStore
@@ -215,6 +228,8 @@ class AwsLambdaPlugin extends TracingPlugin {
 
   /** @param {object} context Invocation channel context. */
   #endInvocation (context) {
+    // The source never enters onEndingInvocation if onRequestStart throws before the handler.
+    if (context.appsecEnabled && !context.appsecRequestCompleted) return
     try {
       if (context.config?.captureLambdaPayload ?? this.config.captureLambdaPayload) {
         const depth = context.config?.captureLambdaPayloadMaxDepth ?? this.config.captureLambdaPayloadMaxDepth
@@ -231,7 +246,15 @@ class AwsLambdaPlugin extends TracingPlugin {
         context.lambdaSpan.setTag('http.status_code', status)
         context.inferredSpan?.span.setTag('http.status_code', status)
       }
-      // TODO: Port AppSec here: API Security needs the tagged status, and 5xx responses must reach the WAF.
+      if (context.appsecEnabled) {
+        processAppsecResponse({
+          span: context.lambdaSpan,
+          event: context.event,
+          result: context.result,
+          statusCode: status,
+          responseStream: context.isResponseStream,
+        })
+      }
       // Preserve the source's inferred-span guard and its early return before Durable tagging.
       if (context.inferredSpan && status?.length === 3 && status.startsWith('5')) {
         this.addError(context.error, context.lambdaSpan)
@@ -257,6 +280,9 @@ class AwsLambdaPlugin extends TracingPlugin {
 
   /** @param {object} config Plugin configuration. */
   configure (config) {
+    const appsecEnabled = config.appsecEnabled
+    const env = getEnvironmentVariable('DD_APPSEC_ENABLED')?.toLowerCase()
+    this.#appsecEnabled = appsecEnabled === undefined ? env === 'true' || env === '1' : appsecEnabled
     if (config === false || config.enabled === false) unpatchConsole(console)
     return super.configure(config)
   }

@@ -1,0 +1,291 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+
+const dc = require('dc-polyfill')
+const { afterEach, beforeEach, describe, it } = require('mocha')
+const sinon = require('sinon')
+
+const { HANDLER_STREAMING, STREAM_RESPONSE } = require('../../../datadog-instrumentations/src/helpers/lambda-handler')
+const shimmer = require('../../../datadog-shimmer')
+const agent = require('../plugins/agent')
+const { assertExactlyOneLambdaSpan } = require('./helpers')
+
+const start = dc.channel('datadog:lambda:start-invocation')
+const end = dc.channel('datadog:lambda:end-invocation')
+const context = {
+  functionName: 'appsec-test',
+  invokedFunctionArn: 'arn:aws:lambda:us-east-1:123456789012:function:appsec-test',
+  awsRequestId: 'request',
+  getRemainingTimeInMillis: () => 30000,
+}
+const originalEnv = process.env
+
+function httpEvent () {
+  return {
+    version: '2.0',
+    rawPath: '/orders/1',
+    rawQueryString: 'id=1',
+    headers: { host: 'example.com' },
+    routeKey: 'POST /orders/{id}',
+    queryStringParameters: { id: '1' },
+    requestContext: { domainName: 'example.com', http: { method: 'POST', sourceIp: '1.2.3.4' } },
+  }
+}
+
+describe('Lambda AppSec lifecycle', () => {
+  let tracer, facade, traces, requests, responses, order
+  const observe = (target, name) => data => {
+    target.push({
+      data,
+      active: tracer.scope().active(),
+      status: data.span.context().getTag('http.status_code'),
+      finished: data.span._duration !== undefined,
+    })
+    order.push(name)
+  }
+  let onStart, onEnd
+
+  beforeEach(async () => {
+    process.env = { ...originalEnv, AWS_LAMBDA_FUNCTION_NAME: context.functionName, DD_APPSEC_ENABLED: 'false' }
+    delete process.env._X_AMZN_TRACE_ID
+    tracer = await agent.load('aws-lambda', {}, { appsec: false, experimental: { exporter: 'agent' } })
+    delete require.cache[require.resolve('../../src/lambda/facade')]
+    facade = require('../../src/lambda/facade')
+    traces = []; requests = []; responses = []; order = []
+    sinon.stub(tracer._tracer._exporter, 'export').callsFake(trace => traces.push(trace))
+    onStart = observe(requests, 'appsec:start')
+    onEnd = observe(responses, 'appsec:end')
+    start.subscribe(onStart)
+    end.subscribe(onEnd)
+  })
+
+  afterEach(async () => {
+    start.unsubscribe(onStart)
+    end.unsubscribe(onEnd)
+    sinon.restore()
+    await agent.close({ ritmReset: false })
+    process.env = originalEnv
+  })
+
+  for (const outcome of ['sync', 'promise', 'callback', 'throw', 'reject']) {
+    it(`publishes once with the active invocation span for ${outcome}`, async () => {
+      const result = { statusCode: 201, headers: { 'Content-Type': 'application/json' }, body: '{"ok":true}' }
+      const error = new Error('customer failure')
+      const handler = outcome === 'callback'
+        ? (event, ctx, callback) => { order.push('handler'); callback(null, result) }
+        : () => {
+            order.push('handler')
+            if (outcome === 'throw') throw error
+            if (outcome === 'reject') return Promise.reject(error)
+            return outcome === 'promise' ? Promise.resolve(result) : result
+          }
+      const wrapped = facade.wrap(handler, { appsecEnabled: true, injectLogContext: false })
+      if (outcome === 'throw' || outcome === 'reject') {
+        await assert.rejects(wrapped(httpEvent(), { ...context }), value => value === error)
+      } else {
+        assert.strictEqual(await wrapped(httpEvent(), { ...context }), result)
+      }
+      assertExactlyOneLambdaSpan(traces)
+      assert.deepStrictEqual(order, ['appsec:start', 'handler', 'appsec:end'])
+      assert.strictEqual(requests.length, 1)
+      assert.strictEqual(responses.length, 1)
+      assert.strictEqual(requests[0].active, requests[0].data.span)
+      assert.strictEqual(responses[0].active, requests[0].data.span)
+      assert.strictEqual(responses[0].data.span, requests[0].data.span)
+      assert.strictEqual(requests[0].finished, false)
+      assert.strictEqual(responses[0].finished, false)
+      assert.strictEqual(responses[0].status, responses[0].data.statusCode)
+    })
+  }
+
+  it('runs AppSec after an awaited extractor with current upstream and customer child IDs', async () => {
+    const parents = [{ traceId: '1234', parentId: '5678' }, { traceId: '4321', parentId: '8765' }]
+    let call = 0
+    const wrapped = facade.wrap(() => tracer.trace('customer', () => ({ statusCode: 200 })), {
+      appsecEnabled: true,
+      createInferredSpan: true,
+      injectLogContext: false,
+      traceExtractor: async () => ({ ...parents[call++], sampleMode: 2, source: 'event' }),
+    })
+    for (const parent of parents) {
+      traces.length = 0
+      await wrapped(httpEvent(), { ...context })
+      const invocation = assertExactlyOneLambdaSpan(traces)
+      const spans = traces.flat()
+      const inferred = spans.find(span => span.name === 'aws.httpapi')
+      const child = spans.find(span => span.name === 'customer')
+      assert.strictEqual(invocation.trace_id.toString(10), parent.traceId)
+      assert.strictEqual(invocation.parent_id.toString(10), inferred.span_id.toString(10))
+      assert.strictEqual(inferred.parent_id.toString(10), parent.parentId)
+      assert.strictEqual(child.parent_id.toString(10), invocation.span_id.toString(10))
+    }
+    assert.strictEqual(requests.length, 2)
+    assert.strictEqual(responses.length, 2)
+    assert.notStrictEqual(requests[0].data.span, requests[1].data.span)
+  })
+
+  it('publishes response data after tags and before the inferred 5xx early return', async () => {
+    const result = { statusCode: 503, headers: { 'X-Response': 'error' }, body: 'failure' }
+    const wrapped = facade.wrap(() => result, { appsecEnabled: true, injectLogContext: false })
+    assert.strictEqual(await wrapped(httpEvent(), { ...context }), result)
+    const invocation = assertExactlyOneLambdaSpan(traces)
+    assert.strictEqual(invocation.error, 1)
+    assert.strictEqual(responses[0].status, '503')
+    assert.strictEqual(responses[0].data.statusCode, '503')
+    assert.strictEqual(responses[0].data.responseBody, 'failure')
+    assert.deepStrictEqual(responses[0].data.responseHeaders, { 'x-response': 'error' })
+    assert.strictEqual(responses[0].finished, false)
+  })
+
+  for (const [env, override, expected] of [
+    ['false', true, true], ['true', false, false], ['true', null, false], ['true', 0, false],
+    ['true', undefined, true], ['1', undefined, true], ['TrUe', undefined, true],
+    ['false', undefined, false], ['0', undefined, false], ['', undefined, false],
+    ['false', 'false', true],
+  ]) {
+    it(`preserves source AppSec flag fallback: env=${env}, override=${override}`, async () => {
+      process.env.DD_APPSEC_ENABLED = env
+      tracer.use('aws-lambda', {})
+      const wrapped = facade.wrap(() => ({ statusCode: 200 }), {
+        appsecEnabled: override, injectLogContext: false,
+      })
+      await wrapped(httpEvent(), { ...context })
+      assert.strictEqual(requests.length, expected ? 1 : 0)
+      assert.strictEqual(responses.length, expected ? 1 : 0)
+      assertExactlyOneLambdaSpan(traces)
+    })
+  }
+
+  it('keeps AppSec disabled without extracting or tagging unsupported events', async () => {
+    const wrapped = facade.wrap(() => 42, { appsecEnabled: false, injectLogContext: false })
+    assert.strictEqual(await wrapped({}, { ...context }), 42)
+    assert.strictEqual(requests.length, 0)
+    assert.strictEqual(responses.length, 0)
+    assert.strictEqual(assertExactlyOneLambdaSpan(traces).metrics['_dd.appsec.unsupported_event_type'], undefined)
+  })
+
+  it('tags unsupported requests and publishes the source ending packet', async () => {
+    const wrapped = facade.wrap(() => 42, { appsecEnabled: true, injectLogContext: false })
+    assert.strictEqual(await wrapped({ Records: [] }, { ...context }), 42)
+    assert.strictEqual(requests.length, 0)
+    assert.strictEqual(responses.length, 1)
+    assert.strictEqual(assertExactlyOneLambdaSpan(traces).metrics['_dd.appsec.unsupported_event_type'], 1)
+  })
+
+  it('skips source extraction when the request channel has no subscribers', async () => {
+    start.unsubscribe(onStart)
+    const handler = sinon.stub().returns(42)
+    const wrapped = facade.wrap(handler, { appsecEnabled: true, injectLogContext: false })
+    assert.strictEqual(await wrapped(undefined, { ...context }), 42)
+    sinon.assert.calledOnce(handler)
+    assert.strictEqual(requests.length, 0)
+    assert.strictEqual(responses.length, 1)
+  })
+
+  it('rejects a source extraction failure without running ending hooks or disabling the next invocation', async () => {
+    const error = new Error('bad header value')
+    const event = httpEvent()
+    event.headers = { bad: { toString () { throw error } } }
+    const handler = sinon.stub().returns({ statusCode: 200 })
+    const wrapped = facade.wrap(handler, { appsecEnabled: true, injectLogContext: false, captureLambdaPayload: true })
+    await assert.rejects(wrapped(event, { ...context }), value => value === error)
+    sinon.assert.notCalled(handler)
+    const failure = assertExactlyOneLambdaSpan(traces)
+    assert.strictEqual(failure.error, 1)
+    assert.strictEqual(failure.meta['http.status_code'], undefined)
+    assert.strictEqual(failure.meta['function.request.version'], undefined)
+    assert.strictEqual(responses.length, 0)
+    traces.length = 0
+    await wrapped(httpEvent(), { ...context })
+    sinon.assert.calledOnce(handler)
+    assert.strictEqual(requests.length, 1)
+    assert.strictEqual(responses.length, 1)
+    assertExactlyOneLambdaSpan(traces)
+  })
+
+  it('degrades a source-supported throwing response body getter to status alone', async () => {
+    const result = { statusCode: 200, get body () { throw new Error('unreadable body') } }
+    const wrapped = facade.wrap(() => result, { appsecEnabled: true, injectLogContext: false })
+    assert.strictEqual(await wrapped(httpEvent(), { ...context }), result)
+    assert.strictEqual(responses[0].data.statusCode, '200')
+    assert.strictEqual(responses[0].data.responseHeaders, undefined)
+    assert.strictEqual(responses[0].data.responseBody, undefined)
+    assert.strictEqual(responses[0].data.isBase64Encoded, false)
+  })
+
+  it('reads the current event identity after a handler mutates it', async () => {
+    const result = { value: 1 }
+    const wrapped = facade.wrap(event => {
+      delete event.version
+      delete event.requestContext
+      return result
+    }, { appsecEnabled: true, injectLogContext: false })
+    assert.strictEqual(await wrapped(httpEvent(), { ...context }), result)
+    assert.strictEqual(requests.length, 1)
+    assert.strictEqual(responses[0].data.responseBody, undefined)
+  })
+
+  it('excludes streaming return-value data', async () => {
+    const result = { statusCode: 200, body: 'not the streamed body' }
+    const handler = (event, stream, ctx) => { assert.ok(stream); assert.ok(ctx); return result }
+    Object.defineProperty(handler, HANDLER_STREAMING, { value: STREAM_RESPONSE })
+    const wrapped = facade.wrap(handler, { appsecEnabled: true, injectLogContext: false })
+    assert.strictEqual(await wrapped(httpEvent(), {}, { ...context }), result)
+    assert.strictEqual(responses.length, 1)
+    assert.strictEqual(responses[0].data.responseBody, undefined)
+    assert.strictEqual(responses[0].data.responseHeaders, undefined)
+  })
+
+  it('keeps channel cardinality through repeated wrapping and disable/re-enable', async () => {
+    const handler = () => ({ statusCode: 200 })
+    process.env.DD_APPSEC_ENABLED = 'true'
+    tracer.use('aws-lambda', {})
+    const wrapped = facade.wrap(handler, { injectLogContext: false })
+    assert.strictEqual(facade.wrap(wrapped), wrapped)
+    await wrapped(httpEvent(), { ...context })
+    tracer.use('aws-lambda', { enabled: false })
+    await wrapped(httpEvent(), { ...context })
+    tracer.use('aws-lambda', {})
+    await wrapped(httpEvent(), { ...context })
+    assert.strictEqual(requests.length, 2)
+    assert.strictEqual(responses.length, 2)
+    assert.strictEqual(traces.flat().filter(span => span.name === 'aws.lambda').length, 2)
+  })
+
+  for (const first of ['external', 'native']) {
+    it(`preserves one AppSec pair with an actual shimmer wrapper installed ${first} first`, async () => {
+      const called = sinon.spy()
+      const config = { appsecEnabled: true, injectLogContext: false }
+      const base = () => { called(); return { statusCode: 200 } }
+      const target = { handler: first === 'native' ? facade.wrap(base, config) : base }
+      const native = target.handler
+      shimmer.wrap(target, 'handler', original => function (...args) { return Reflect.apply(original, this, args) })
+      const wrapped = first === 'external' ? facade.wrap(target.handler, config) : target.handler
+      if (first === 'external') assert.strictEqual(facade.wrap(target.handler, config), wrapped)
+      else assert.strictEqual(facade.wrap(base, config), native)
+      await wrapped(httpEvent(), { ...context })
+      await wrapped(httpEvent(), { ...context })
+      assert.strictEqual(called.callCount, 2)
+      assert.strictEqual(requests.length, 2)
+      assert.strictEqual(responses.length, 2)
+      assert.strictEqual(traces.flat().filter(span => span.name === 'aws.lambda').length, 2)
+    })
+  }
+
+  it('ignores a late losing completion without another AppSec end', async () => {
+    let complete
+    const result = { statusCode: 201 }
+    const wrapped = facade.wrap((event, ctx, callback) => {
+      callback(null, result)
+      return new Promise(resolve => { complete = resolve })
+    }, { appsecEnabled: true, injectLogContext: false })
+    assert.strictEqual(await wrapped(httpEvent(), { ...context }), result)
+    complete({ statusCode: 500 })
+    await Promise.resolve()
+    assert.strictEqual(requests.length, 1)
+    assert.strictEqual(responses.length, 1)
+    assert.strictEqual(responses[0].data.statusCode, '201')
+    assertExactlyOneLambdaSpan(traces)
+  })
+})
