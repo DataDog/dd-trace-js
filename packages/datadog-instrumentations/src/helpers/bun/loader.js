@@ -103,7 +103,7 @@ function load ({ path }) {
 
     const source = readFileSync(filename, 'utf8')
     // Only the facade of an ESM module imports its original.
-    const format = original === undefined ? getFormat(source, true) : 'module'
+    const format = original === undefined ? getFormat(source) : 'module'
     if (!format) return
 
     if (instrumented) {
