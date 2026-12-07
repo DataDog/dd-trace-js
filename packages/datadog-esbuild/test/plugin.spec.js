@@ -513,6 +513,27 @@ describe('datadog-esbuild plugin', () => {
       assert.equal(resolve(['express/lib/*'], 'express/lib/utils'), undefined)
     })
 
+    it('leaves resolved paths matching an external path to esbuild', () => {
+      assert.equal(resolve([expectedPath], 'express/lib/utils'), undefined)
+      const relative = `./${path.relative(repoRoot, expectedPath)}`
+      assert.equal(resolve([relative], 'express/lib/utils', repoRoot, { absWorkingDir: repoRoot }), undefined)
+    })
+
+    it('leaves resolved paths matching an external path wildcard to esbuild', () => {
+      const wildcard = `./${path.relative(repoRoot, path.dirname(expectedPath))}/*`
+      assert.equal(resolve([wildcard], 'express/lib/utils', repoRoot, { absWorkingDir: repoRoot }), undefined)
+      assert.equal(resolve([path.join(path.dirname(expectedPath), '*.js')], 'express/lib/utils'), undefined)
+    })
+
+    it('pins resolved paths that an external path does not match exactly', () => {
+      const extensionless = expectedPath.slice(0, -'.js'.length)
+      const directory = path.dirname(expectedPath)
+      assert.deepEqual(resolve([extensionless, directory], 'express/lib/utils'), { path: expectedPath })
+      assert.deepEqual(resolve([path.join(path.dirname(expectedPath), '*.mjs')], 'express/lib/utils'), {
+        path: expectedPath,
+      })
+    })
+
     it('leaves them to esbuild when all packages are external', () => {
       assert.equal(resolve([], 'express/lib/utils', repoRoot, { packages: 'external' }), undefined)
     })

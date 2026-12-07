@@ -104,6 +104,7 @@ module.exports.setup = function (build) {
   const isSourceMapEnabled = !!build.initialOptions.sourcemap ||
     ['internal', 'both'].includes(build.initialOptions.sourcemap)
   const externalModules = new Set(build.initialOptions.external || [])
+  const externalPaths = getExternalPaths(externalModules, build.initialOptions.absWorkingDir)
   const allPackagesExternal = build.initialOptions.packages === 'external'
   const aliases = Object.keys(build.initialOptions.alias || {})
   build.initialOptions.banner ??= {}
@@ -215,6 +216,7 @@ ${build.initialOptions.banner.js}`
       !path.isAbsolute(args.path) &&
       !allPackagesExternal &&
       !isExternalSpecifier(args.path, externalModules) &&
+      !isExternalPath(fullPathToModule, externalPaths) &&
       !aliases.some(alias => args.path === alias || args.path.startsWith(`${alias}/`))
     ) {
       // A plugin result bypasses esbuild's own resolution, so keep the metadata that lets it drop unused imports.
@@ -466,6 +468,42 @@ function isExternalSpecifier (specifier, externals) {
       const pattern = external.replaceAll(/[$()+.?[\\\]^{|}]/g, String.raw`\$&`).replaceAll('*', '.*')
       if (new RegExp(`^${pattern}$`).test(specifier)) return true
     } else if (specifier === external || specifier.startsWith(`${external}/`)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * esbuild matches `external` entries that are paths, rather than package names, against the resolved absolute path,
+ * with relative entries taken from the working directory. A path entry may hold one `*` wildcard.
+ *
+ * @param {Iterable<string>} externals
+ * @param {string} [workingDir]
+ * @returns {Array<{ prefix: string, suffix?: string }>}
+ */
+function getExternalPaths (externals, workingDir = process.cwd()) {
+  const externalPaths = []
+  for (const external of externals) {
+    if (!path.isAbsolute(external) && !/^\.\.?(?:[/\\]|$)/.test(external)) continue
+    const absolute = path.resolve(workingDir, external)
+    const index = absolute.indexOf('*')
+    externalPaths.push(index === -1
+      ? { prefix: absolute }
+      : { prefix: absolute.slice(0, index), suffix: absolute.slice(index + 1) })
+  }
+  return externalPaths
+}
+
+/**
+ * @param {string} fullPath
+ * @param {Array<{ prefix: string, suffix?: string }>} externalPaths
+ */
+function isExternalPath (fullPath, externalPaths) {
+  for (const { prefix, suffix } of externalPaths) {
+    if (suffix === undefined
+      ? fullPath === prefix
+      : fullPath.length >= prefix.length + suffix.length && fullPath.startsWith(prefix) && fullPath.endsWith(suffix)) {
       return true
     }
   }
