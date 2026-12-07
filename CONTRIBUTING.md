@@ -327,7 +327,8 @@ To add a new configuration option:
 3. **Add TypeScript definitions** in `index.d.ts`
 4. **Add to telemetry name mapping** (if applicable) in `packages/dd-trace/src/telemetry/telemetry.js`
 5. **Update supported configurations** in `packages/dd-trace/src/config/supported-configurations.json`
-6. **Document the option** in `docs/API.md` (for non-internal/experimental options)
+6. **Document programmatic options** as described in the
+    [configuration checklist](AGENTS.md#cross-cutting-configuration-changes)
 7. **Add tests** in `packages/dd-trace/test/config/index.spec.js`
 
 **Naming Convention:** Size/time-based config options should have unit suffixes (e.g., `timeoutMs`, `maxBytes`, `intervalSeconds`).

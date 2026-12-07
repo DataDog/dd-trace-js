@@ -85,7 +85,8 @@ function * iterateFlagEvaluationPayloads (full, degraded, context, timestamp, on
   let encodedRows = []
   let evaluations = 0
   let payloadCount = 0
-  let size = Buffer.byteLength(prefix) + Buffer.byteLength(suffix)
+  const framingBytes = Buffer.byteLength(prefix) + Buffer.byteLength(suffix)
+  let size = framingBytes
 
   const close = () => {
     const payload = { encoded: prefix + encodedRows.join(',') + suffix, rows: encodedRows.length, evaluations }
@@ -93,7 +94,7 @@ function * iterateFlagEvaluationPayloads (full, degraded, context, timestamp, on
     payloadCount++
     evaluations = 0
     encodedRows = []
-    size = Buffer.byteLength(prefix) + Buffer.byteLength(suffix)
+    size = framingBytes
     return payload
   }
 
@@ -144,21 +145,24 @@ function * iterateFlagEvaluationPayloads (full, degraded, context, timestamp, on
       return true
     }
 
+    let encodedBytes
     try {
-      if (Buffer.byteLength(encoded) > EVP_EVENT_SIZE_LIMIT) degrade()
+      encodedBytes = Buffer.byteLength(encoded)
+      if (encodedBytes > EVP_EVENT_SIZE_LIMIT && degrade()) encodedBytes = undefined
     } catch {
       drop('serialization_error', serializedRow.evaluation_count)
       continue
     }
-    if (Buffer.byteLength(encoded) > EVP_EVENT_SIZE_LIMIT) {
+    encodedBytes ??= Buffer.byteLength(encoded)
+    if (encodedBytes > EVP_EVENT_SIZE_LIMIT) {
       drop('payload_limit', serializedRow.evaluation_count)
       continue
     }
 
-    let addition = Buffer.byteLength(encoded) + Number(encodedRows.length > 0)
+    let addition = encodedBytes + Number(encodedRows.length > 0)
     if (size + addition > EVP_PAYLOAD_SIZE_LIMIT && encodedRows.length > 0) {
       yield close()
-      addition = Buffer.byteLength(encoded)
+      addition = encodedBytes
     }
     if (size + addition > EVP_PAYLOAD_SIZE_LIMIT) {
       try {

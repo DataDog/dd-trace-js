@@ -100,7 +100,7 @@ describe('OpenTelemetry Traces', () => {
       metrics: {},
     }
     const bucket = new SpanBuckets()
-    bucket.forSpan(span).record(span)
+    bucket.forSpan(span).record(span, false)
     return [{ timeNs: 12340000000000, bucket }]
   }
 

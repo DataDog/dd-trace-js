@@ -94,7 +94,39 @@ const { SpanStatsExporter } = require('./exporters/span-stats')
 const {
   DEFAULT_SPAN_NAME,
   DEFAULT_SERVICE_NAME,
+  formatServiceName,
 } = require('./encode/tags-processors')
+
+const serviceBySpanId = Symbol('span metrics service')
+const serviceEntry = Symbol('span metrics service entry')
+
+/** @param {import('./opentracing/span_context')} context */
+function readService (context) {
+  const service = context.getTag('service.name')
+  return typeof service === 'string' && service !== '' ? formatServiceName(service) : DEFAULT_SERVICE_NAME
+}
+
+const spanMetricsLifecycle = {
+  /** @param {import('./opentracing/span_context')} context */
+  start (context) {
+    context._spanId[serviceBySpanId] = context
+  },
+
+  /** @param {import('./opentracing/span_context')} context */
+  finish (context) {
+    const { _spanId: spanId, _parentId: parentId } = context
+    const service = readService(context)
+    if (parentId) {
+      // The child holds the same ID object as its parent, even after a partial flush.
+      const parent = parentId[serviceBySpanId]
+      const parentService = typeof parent === 'string' ? parent : parent && readService(parent)
+      if (service !== parentService) {
+        spanId[serviceEntry] = true
+      }
+    }
+    spanId[serviceBySpanId] = service
+  },
+}
 
 class SpanAggStats {
   constructor (aggKey) {
@@ -107,10 +139,13 @@ class SpanAggStats {
     this.nonTopLevelErrorDistribution = new LogCollapsingLowestDenseDDSketch()
   }
 
-  record (span) {
+  /**
+   * @param {import('./span_format').FormattedSpan} span
+   * @param {boolean} isTopLevel
+   */
+  record (span, isTopLevel) {
     const durationNs = span.duration
     this.hits++
-    const isTopLevel = Boolean(span.metrics[TOP_LEVEL_KEY])
     if (isTopLevel) this.topLevelHits++
     if (span.error) {
       if (isTopLevel) this.topLevelErrorDistribution.accept(durationNs)
@@ -415,6 +450,9 @@ class SpanStatsProcessor {
     this.hostname = reportHostname ? os.hostname() : ''
     this.enabled = enabled
     this.otlpExporter = otlpExporter || null
+    if (otlpExporter) {
+      this.onSpanFinished = this.#onOtlpSpanFinished
+    }
     this.env = env
     this.#config = config
     this.sequence = 0
@@ -509,16 +547,33 @@ class SpanStatsProcessor {
     } else done?.()
   }
 
+  /** @param {import('./span_format').FormattedSpan} span */
   onSpanFinished (span) {
-    if (!this.enabled && !this.otlpExporter) return
-    if (!span.metrics[TOP_LEVEL_KEY] && !span.metrics[MEASURED]) return
+    if (this.enabled) {
+      this.#recordSpan(span, Boolean(span.metrics[TOP_LEVEL_KEY]))
+    }
+  }
+
+  /** @param {import('./span_format').FormattedSpan} span */
+  #onOtlpSpanFinished (span) {
+    this.#recordSpan(span, Boolean(span.metrics[TOP_LEVEL_KEY] || span.span_id[serviceEntry]))
+  }
+
+  /**
+   * @param {import('./span_format').FormattedSpan} span
+   * @param {boolean} isTopLevel
+   */
+  #recordSpan (span, isTopLevel) {
+    if (!isTopLevel && !span.metrics[MEASURED]) {
+      return
+    }
 
     const spanEndNs = span.start + span.duration
     const bucketTime = spanEndNs - (spanEndNs % this.bucketSizeNs)
 
     this.buckets.forTime(bucketTime)
       .forSpan(span, this.#peerTagKeys)
-      .record(span)
+      .record(span, isTopLevel)
   }
 
   #drainBuckets () {
@@ -546,4 +601,5 @@ module.exports = {
   SpanBuckets,
   TimeBuckets,
   SpanStatsProcessor,
+  spanMetricsLifecycle,
 }
