@@ -632,6 +632,18 @@ describe('dependencies', () => {
       ])
     })
 
+    it('should send a dependency once when it is detected and updated in the same tick', async () => {
+      global.setImmediate = originalSetImmediate
+      start()
+      loadModule('custom-module')
+      dependencies.setDependencyMetadata('custom-module', '1.0.0', [registered])
+      await new Promise(resolve => setImmediate(resolve))
+
+      assert.deepStrictEqual(sentDependencies(), [
+        [{ name: 'custom-module', version: '1.0.0', metadata: [registered] }],
+      ])
+    })
+
     it('should send at most 100 metadata entries per dependency', () => {
       const metadata = Array.from({ length: 101 }, (_, index) => ({ type: 'reachability', value: String(index) }))
       start()
