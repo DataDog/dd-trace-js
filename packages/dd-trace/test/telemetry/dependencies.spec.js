@@ -661,6 +661,19 @@ describe('dependencies', () => {
       assert.deepStrictEqual(sentDependencies(), [[{ name: 'custom-module', version: '1.0.0' }]])
     })
 
+    it('should not keep metadata from before stop', () => {
+      dependencies.enableMetadata()
+      start()
+      dependencies.setDependencyMetadata('custom-module', '1.0.0', [registered])
+      dependencies.stop()
+      sendData.resetHistory()
+
+      start()
+      loadModule('custom-module')
+
+      assert.deepStrictEqual(sentDependencies(), [[{ name: 'custom-module', version: '1.0.0' }]])
+    })
+
     describe('flush', () => {
       beforeEach(() => {
         global.setImmediate = () => ({ unref () {} })
