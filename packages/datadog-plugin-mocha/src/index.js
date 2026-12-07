@@ -358,16 +358,23 @@ class MochaPlugin extends CiPlugin {
       ))
 
     this.addSub('ci:mocha:worker:configuration', ({
+      codeOwnersEntries,
       libraryConfig,
       repositoryRoot,
       specs,
       testFramework,
       testFrameworkAdapter,
     }) => {
-      this.libraryConfig = libraryConfig
-      this.testFramework = testFramework
-      this.testFrameworkAdapter = testFrameworkAdapter
-      this._setRepositoryRoot(repositoryRoot)
+      if (libraryConfig !== undefined) {
+        this.libraryConfig = libraryConfig
+      }
+      if (testFramework !== undefined) {
+        this.testFramework = testFramework
+      }
+      if (testFrameworkAdapter !== undefined) {
+        this.testFrameworkAdapter = testFrameworkAdapter
+      }
+      this._setRepositoryRoot(repositoryRoot, codeOwnersEntries)
       if (
         testFramework === WEBDRIVERIO_FRAMEWORK &&
         this._tracerConfig.testOptimization.DD_TEST_FAILURE_SCREENSHOTS_ENABLED &&
@@ -618,6 +625,9 @@ class MochaPlugin extends CiPlugin {
       }
       const testSuite = getTestSuitePath(suiteFile, this.sourceRoot)
       const testSuiteSpan = this._testSuiteSpansByTestSuite.get(testSuite)
+      if (!testSuiteSpan) {
+        return
+      }
 
       if (!coverageFiles.length) {
         this.telemetry.count(TELEMETRY_CODE_COVERAGE_EMPTY)
@@ -896,7 +906,7 @@ class MochaPlugin extends CiPlugin {
       const span = ctx.currentStore?.span
 
       if (err && span) {
-        if (err.constructor.name === 'Pending' && !this.forbidPending) {
+        if (err.constructor?.name === 'Pending' && !this.forbidPending) {
           span.setTag(TEST_STATUS, 'skip')
         } else {
           span.setTag(TEST_STATUS, 'fail')

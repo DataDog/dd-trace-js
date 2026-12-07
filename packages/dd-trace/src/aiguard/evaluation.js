@@ -33,7 +33,15 @@ const ALLOW = 'ALLOW'
 /** @typedef {import('../../../../index').aiguard.ContentPart} ContentPart */
 /** @typedef {import('../../../../index').aiguard.Message} Message */
 /** @typedef {import('../../../../index').aiguard.RedactionReplacement} RedactionReplacement */
+/** @typedef {import('../../../../index').aiguard.ToolCall} ToolCall */
 /** @typedef {import('../opentracing/span')} Span */
+
+/**
+ * @typedef {object} MessageToolFields The tool fields that any message can have.
+ * @property {string} role
+ * @property {ToolCall[]} [tool_calls]
+ * @property {string} [tool_call_id]
+ */
 
 /**
  * @typedef {object} ExtraEntry
@@ -388,9 +396,17 @@ class EvaluationReporter {
 
     /** @type {EvaluationMetaStruct} */
     const metaStruct = {}
-    // A copy of the list that the request sends, so a failed evaluation reports it too.
-    if (options.mcpServers?.length) metaStruct.mcp_servers = clone(options.mcpServers)
-    span.meta_struct = {
+    // A copy of the list that the request sends, so a failed evaluation reports it too. Like the request,
+    // it keeps a tool named __proto__. A list that cannot be copied stays out of the span, and the
+    // evaluation continues.
+    if (options.mcpServers?.length) {
+      try {
+        metaStruct.mcp_servers = structuredClone(options.mcpServers)
+      } catch (error) {
+        log.warn('AI Guard could not copy the MCP servers for the span', error)
+      }
+    }
+    /** @type {Span & { meta_struct?: Record<string, unknown> }} */ (span).meta_struct = {
       [TAGS.META_STRUCT_KEY]: metaStruct,
     }
 
@@ -537,7 +553,7 @@ class EvaluationReporter {
   /**
    * Returns whether a message represents a tool call or tool output.
    *
-   * @param {Message} message
+   * @param {MessageToolFields} message
    */
   #isToolCall (message) {
     return Boolean(message.tool_calls || message.tool_call_id)
@@ -546,8 +562,8 @@ class EvaluationReporter {
   /**
    * Resolves the tool name associated with a tool call or output message.
    *
-   * @param {Message} message
-   * @param {Message[]} history
+   * @param {MessageToolFields} message
+   * @param {MessageToolFields[]} history
    * @returns {string|null}
    */
   #getToolName (message, history) {

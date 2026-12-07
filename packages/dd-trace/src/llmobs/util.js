@@ -236,8 +236,6 @@ function findArgumentsBounds (str) {
   let end = -1
   let closerCount = 0
 
-  // TODO(BridgeAR): This "breaks" up codePoints.
-  // Investigate if this is a problem.
   for (let i = 0; i < str.length; i++) {
     const char = str[i]
 
@@ -306,11 +304,11 @@ function getFunctionArguments (fn, args = []) {
 // the backend resolves the real name by span id. `=` is legal in tagset values (illegal only in
 // keys), so a name containing `=` is safe and must not be dropped.
 /**
- * @param {string} name
+ * @param {unknown} name
  */
 function agentNameWireSafe (name) {
   // Conservative slice of the 512B shared tagset budget, mirroring dd-trace-py.
-  if (Buffer.byteLength(name, 'utf8') > 256) return false
+  if (typeof name !== 'string' || name.length > 256) return false
   for (let index = 0; index < name.length; index++) {
     const code = name.charCodeAt(index)
     if (code < 0x20 || code > 0x7E || code === 0x2C /* comma */) return false

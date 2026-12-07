@@ -376,15 +376,27 @@ describe('Config', () => {
     })
   })
 
-  describe('DD_MCP_CAPTURE_INTENT', () => {
-    it('defaults to false', () => {
-      assert.strictEqual(getConfig().mcp.DD_MCP_CAPTURE_INTENT, false)
+  describe('DD_MCP_ENRICHMENT_ENABLED', () => {
+    it('defaults to true', () => {
+      assert.strictEqual(getConfig().mcp.DD_MCP_ENRICHMENT_ENABLED, true)
     })
 
-    it('can be enabled with the environment variable', () => {
-      process.env.DD_MCP_CAPTURE_INTENT = 'true'
+    it('can be disabled with the environment variable', () => {
+      process.env.DD_MCP_ENRICHMENT_ENABLED = 'false'
 
-      assert.strictEqual(getConfig().mcp.DD_MCP_CAPTURE_INTENT, true)
+      assert.strictEqual(getConfig().mcp.DD_MCP_ENRICHMENT_ENABLED, false)
+    })
+  })
+
+  describe('DD_MCP_CAPTURE_INTENT', () => {
+    it('has no default, so MCP enrichment decides', () => {
+      assert.strictEqual(getConfig().mcp.DD_MCP_CAPTURE_INTENT, undefined)
+    })
+
+    it('can be set with the environment variable', () => {
+      process.env.DD_MCP_CAPTURE_INTENT = 'false'
+
+      assert.strictEqual(getConfig().mcp.DD_MCP_CAPTURE_INTENT, false)
     })
   })
 
@@ -417,6 +429,28 @@ describe('Config', () => {
       assert.strictEqual(config.DD_DATA_STREAMS_HTTP_ENABLED, false)
       assertConfigUpdateContains(updateConfig.firstCall.args[0], [
         { name: 'DD_DATA_STREAMS_HTTP_ENABLED', value: false, origin: 'env_var' },
+      ])
+    })
+  })
+
+  describe('DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED', () => {
+    it('defaults to true', () => {
+      const config = getConfig()
+
+      assert.strictEqual(config.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED, true)
+      assertConfigUpdateContains(updateConfig.firstCall.args[0], [
+        { name: 'DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED', value: true, origin: 'default' },
+      ])
+    })
+
+    it('can be disabled from the environment', () => {
+      process.env.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED = 'false'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED, false)
+      assertConfigUpdateContains(updateConfig.firstCall.args[0], [
+        { name: 'DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED', value: false, origin: 'env_var' },
       ])
     })
   })
@@ -901,6 +935,36 @@ describe('Config', () => {
         sinon.assert.calledWithExactly(logWriter.warn, sdkDisabledDiagnostic('DD_LOGS_OTEL_ENABLED'))
       })
     }
+
+    it('should disable explicitly enabled profiling with OTLP export', () => {
+      process.env.DD_TRACE_STARTUP_LOGS = 'true'
+      process.env.OTEL_SDK_DISABLED = 'true'
+      process.env.DD_TRACE_ENABLED = 'true'
+      process.env.DD_PROFILING_ENABLED = 'true'
+      process.env.OTEL_PROFILES_EXPORTER = 'otlp'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'false')
+      assert.strictEqual(config.getOrigin('profiling.DD_PROFILING_ENABLED'), 'calculated')
+      sinon.assert.calledOnceWithExactly(
+        logWriter.warn,
+        'DATADOG TRACER DIAGNOSTIC - Profiling is disabled, because OTEL_SDK_DISABLED=true disables the ' +
+          'OpenTelemetry SDK, which exports profiles with OTEL_PROFILES_EXPORTER=otlp.'
+      )
+    })
+
+    it('should keep profiling without OTLP export', () => {
+      process.env.DD_TRACE_STARTUP_LOGS = 'true'
+      process.env.OTEL_SDK_DISABLED = 'true'
+      process.env.DD_TRACE_ENABLED = 'true'
+      process.env.DD_PROFILING_ENABLED = 'true'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'true')
+      sinon.assert.notCalled(logWriter.warn)
+    })
 
     it('should not explain anything when OTel metrics and logs are not enabled', () => {
       process.env.DD_TRACE_STARTUP_LOGS = 'true'
@@ -1736,6 +1800,7 @@ describe('Config', () => {
     delete process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
     delete process.env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
     delete process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
+    delete process.env.OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT
     delete process.env.DD_AGENT_HOST
     const config = getConfig()
     // Host follows the DD agent (default 127.0.0.1); the signal subpath is baked into the default
@@ -1743,6 +1808,29 @@ describe('Config', () => {
     assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, 'http://127.0.0.1:4318/v1/traces')
     assert.strictEqual(config.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, 'http://127.0.0.1:4318/v1/metrics')
     assert.strictEqual(config.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, 'http://127.0.0.1:4318/v1/logs')
+    // Only profiles exported over OTLP get an endpoint
+    assert.strictEqual(config.OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT, undefined)
+  })
+
+  it('should default the OTLP profiles endpoint with OTEL_PROFILES_EXPORTER=otlp', () => {
+    delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT
+    delete process.env.OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT
+    delete process.env.DD_AGENT_HOST
+    process.env.OTEL_PROFILES_EXPORTER = 'otlp'
+    const config = getConfig()
+    // Profiles are an OTLP signal in development, with its own path
+    assert.strictEqual(
+      config.OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT,
+      'http://127.0.0.1:4318/v1development/profiles'
+    )
+  })
+
+  it('should disable profiling with OTEL_PROFILES_EXPORTER=none unless DD_PROFILING_ENABLED is set', () => {
+    process.env.OTEL_PROFILES_EXPORTER = 'none'
+    assert.strictEqual(getConfig().profiling.DD_PROFILING_ENABLED, 'false')
+
+    process.env.DD_PROFILING_ENABLED = 'true'
+    assert.strictEqual(getConfig().profiling.DD_PROFILING_ENABLED, 'true')
   })
 
   it('should treat an empty generic OTLP endpoint as unset', () => {
@@ -2307,6 +2395,7 @@ describe('Config', () => {
         DD_AI_GUARD_ENABLED: false,
         DD_AI_GUARD_ENDPOINT: undefined,
         DD_AI_GUARD_MAX_MESSAGES_LENGTH: 16,
+        DD_AI_GUARD_MCP_ENABLED: true,
         DD_AI_GUARD_REDACTION_ENABLED: true,
         DD_AI_GUARD_TIMEOUT: 10_000,
         DD_AI_GUARD_MAX_CONTENT_SIZE: 512 * 1024,
@@ -2451,6 +2540,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_ENDPOINT', value: null, origin: 'default' },
       { name: 'DD_AI_GUARD_MAX_CONTENT_SIZE', value: 512 * 1024, origin: 'default' },
       { name: 'DD_AI_GUARD_MAX_MESSAGES_LENGTH', value: 16, origin: 'default' },
+      { name: 'DD_AI_GUARD_MCP_ENABLED', value: true, origin: 'default' },
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: true, origin: 'default' },
       { name: 'DD_AI_GUARD_TIMEOUT', value: 10_000, origin: 'default' },
       { name: 'DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED', value: false, origin: 'default' },
@@ -2623,6 +2713,7 @@ describe('Config', () => {
     process.env.DD_AI_GUARD_ENDPOINT = 'https://dd.datad0g.com/api/unstable/ai-guard'
     process.env.DD_AI_GUARD_MAX_CONTENT_SIZE = String(1024 * 1024)
     process.env.DD_AI_GUARD_MAX_MESSAGES_LENGTH = '32'
+    process.env.DD_AI_GUARD_MCP_ENABLED = 'false'
     process.env.DD_AI_GUARD_REDACTION_ENABLED = 'false'
     process.env.DD_AI_GUARD_TIMEOUT = '2000'
     process.env.DD_API_SECURITY_ENABLED = 'true'
@@ -2808,6 +2899,7 @@ describe('Config', () => {
         DD_AI_GUARD_ENDPOINT: 'https://dd.datad0g.com/api/unstable/ai-guard',
         DD_AI_GUARD_MAX_CONTENT_SIZE: 1024 * 1024,
         DD_AI_GUARD_MAX_MESSAGES_LENGTH: 32,
+        DD_AI_GUARD_MCP_ENABLED: false,
         DD_AI_GUARD_REDACTION_ENABLED: false,
         DD_AI_GUARD_TIMEOUT: 2000,
       },
@@ -2944,6 +3036,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_ENDPOINT', value: null, origin: 'default' },
       { name: 'DD_AI_GUARD_MAX_CONTENT_SIZE', value: 512 * 1024, origin: 'default' },
       { name: 'DD_AI_GUARD_MAX_MESSAGES_LENGTH', value: 16, origin: 'default' },
+      { name: 'DD_AI_GUARD_MCP_ENABLED', value: true, origin: 'default' },
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: true, origin: 'default' },
       { name: 'DD_AI_GUARD_TIMEOUT', value: 10_000, origin: 'default' },
       { name: 'DD_AI_GUARD_ANALYZE_STREAM_RESPONSES_ENABLED', value: true, origin: 'env_var' },
@@ -2953,6 +3046,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_TIMEOUT', value: 2000, origin: 'env_var' },
       { name: 'DD_AI_GUARD_MAX_CONTENT_SIZE', value: 1024 * 1024, origin: 'env_var' },
       { name: 'DD_AI_GUARD_MAX_MESSAGES_LENGTH', value: 32, origin: 'env_var' },
+      { name: 'DD_AI_GUARD_MCP_ENABLED', value: false, origin: 'env_var' },
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: false, origin: 'env_var' },
       { name: 'DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED', value: true, origin: 'env_var' },
       { name: 'DD_TRACE_EXPERIMENTAL_EXPORTER', value: 'log', origin: 'env_var' },
@@ -3390,6 +3484,7 @@ describe('Config', () => {
           endpoint: 'https://dd.datad0g.com/api/unstable/ai-guard',
           maxContentSize: 1024 * 1024,
           maxMessagesLength: 32,
+          mcpEnabled: false,
           redactionEnabled: true,
           timeout: 2000,
         },
@@ -3497,6 +3592,7 @@ describe('Config', () => {
         DD_AI_GUARD_ENDPOINT: 'https://dd.datad0g.com/api/unstable/ai-guard',
         DD_AI_GUARD_MAX_CONTENT_SIZE: 1024 * 1024,
         DD_AI_GUARD_MAX_MESSAGES_LENGTH: 32,
+        DD_AI_GUARD_MCP_ENABLED: false,
         DD_AI_GUARD_REDACTION_ENABLED: true,
         DD_AI_GUARD_TIMEOUT: 2000,
       },
@@ -3652,6 +3748,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_ENDPOINT', value: 'https://dd.datad0g.com/api/unstable/ai-guard', origin: 'code' },
       { name: 'DD_AI_GUARD_MAX_CONTENT_SIZE', value: 1024 * 1024, origin: 'code' },
       { name: 'DD_AI_GUARD_MAX_MESSAGES_LENGTH', value: 32, origin: 'code' },
+      { name: 'DD_AI_GUARD_MCP_ENABLED', value: false, origin: 'code' },
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: true, origin: 'code' },
       { name: 'DD_AI_GUARD_TIMEOUT', value: 2_000, origin: 'code' },
       { name: 'DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED', value: true, origin: 'code' },
@@ -3981,6 +4078,7 @@ describe('Config', () => {
     process.env.DD_AI_GUARD_ENDPOINT = 'https://dd.datadog.com/api/unstable/ai-guard'
     process.env.DD_AI_GUARD_MAX_CONTENT_SIZE = String(512 * 1024)
     process.env.DD_AI_GUARD_MAX_MESSAGES_LENGTH = '16'
+    process.env.DD_AI_GUARD_MCP_ENABLED = 'true'
     process.env.DD_AI_GUARD_REDACTION_ENABLED = 'false'
     process.env.DD_AI_GUARD_TIMEOUT = '1000'
     process.env.DD_API_KEY = '123'
@@ -4120,6 +4218,7 @@ describe('Config', () => {
           endpoint: 'https://dd.datad0g.com/api/unstable/ai-guard',
           maxContentSize: 1024 * 1024,
           maxMessagesLength: 32,
+          mcpEnabled: false,
           redactionEnabled: true,
           timeout: 2000,
         },
@@ -4227,6 +4326,7 @@ describe('Config', () => {
         DD_AI_GUARD_ENDPOINT: 'https://dd.datad0g.com/api/unstable/ai-guard',
         DD_AI_GUARD_MAX_CONTENT_SIZE: 1024 * 1024,
         DD_AI_GUARD_MAX_MESSAGES_LENGTH: 32,
+        DD_AI_GUARD_MCP_ENABLED: false,
         DD_AI_GUARD_REDACTION_ENABLED: true,
         DD_AI_GUARD_TIMEOUT: 2000,
       },
@@ -5326,12 +5426,12 @@ describe('Config', () => {
         const config = getConfig(options)
         assert.strictEqual(config.testOptimization.DD_CODE_COVERAGE_FLAGS, undefined)
       })
-      it('should read code coverage flags from the environment as a string', () => {
+      it('should parse code coverage flags from the environment as an array', () => {
         process.env.DD_CODE_COVERAGE_FLAGS = ' type:unit-tests, ,jvm-21,type:unit-tests, '
         const config = getConfig(options)
-        assert.strictEqual(
+        assert.deepStrictEqual(
           config.testOptimization.DD_CODE_COVERAGE_FLAGS,
-          ' type:unit-tests, ,jvm-21,type:unit-tests, '
+          ['type:unit-tests', 'jvm-21', 'type:unit-tests']
         )
       })
       it('should activate ITR by default', () => {
@@ -6717,6 +6817,50 @@ rules:
       ])
     })
 
+    describe('DD_DATA_STREAMS_ENABLED', () => {
+      const envValues = [undefined, 'true', 'false']
+      const rcValues = [undefined, 'true', 'false']
+
+      for (const envValue of envValues) {
+        for (const rcValue of rcValues) {
+          const expected = rcValue === undefined ? envValue === 'true' : rcValue === 'true'
+
+          it(`should resolve dsmEnabled to ${expected} with env ${envValue} and remote config ${rcValue}`, () => {
+            if (envValue !== undefined) process.env.DD_DATA_STREAMS_ENABLED = envValue
+            const config = getConfig()
+
+            config.setRemoteConfig(rcValue === undefined ? {} : { DD_DATA_STREAMS_ENABLED: rcValue })
+
+            assert.strictEqual(config.dsmEnabled, expected)
+            assert.strictEqual(
+              config.getOrigin('dsmEnabled'),
+              rcValue === undefined ? (envValue === undefined ? 'default' : 'env_var') : 'remote_config'
+            )
+          })
+
+          it(`should fall back to env ${envValue} when remote config ${rcValue} is removed`, () => {
+            if (envValue !== undefined) process.env.DD_DATA_STREAMS_ENABLED = envValue
+            const config = getConfig()
+
+            if (rcValue !== undefined) config.setRemoteConfig({ DD_DATA_STREAMS_ENABLED: rcValue })
+            config.setRemoteConfig(null)
+
+            assert.strictEqual(config.dsmEnabled, envValue === 'true')
+          })
+        }
+      }
+
+      it('should keep dsmEnabled false in agentless mode even when remote config enables it', () => {
+        process.env.DD_AGENTLESS_ENABLED = 'true'
+        process.env.DD_API_KEY = 'api-key'
+        const config = getConfig()
+
+        config.setRemoteConfig({ DD_DATA_STREAMS_ENABLED: 'true' })
+
+        assert.strictEqual(config.dsmEnabled, false)
+      })
+    })
+
     it('should resolve env-var-keyed configs via configurationsTable', () => {
       const config = getConfig()
       assert.strictEqual(config.sampleRate, undefined)
@@ -7105,6 +7249,45 @@ rules:
       assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'false')
     })
 
+    it('should keep profiling enabled in agentless mode when profiles are sent as OTLP', () => {
+      process.env.DD_AGENTLESS_ENABLED = 'true'
+      process.env.DD_API_KEY = 'agentless-api-key'
+      process.env.DD_PROFILING_ENABLED = 'true'
+      process.env.DD_PROFILING_EXPORTERS = 'agent'
+      process.env.OTEL_PROFILES_EXPORTER = 'otlp'
+      const config = getConfig()
+
+      // The agent destination becomes the agentless OTLP profiles endpoint
+      assert.deepStrictEqual(config.DD_PROFILING_EXPORTERS, ['agent'])
+      assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'true')
+    })
+
+    it('should explain why it disables explicitly enabled profiling without another destination', () => {
+      process.env.DD_TRACE_STARTUP_LOGS = 'true'
+      process.env.DD_AGENTLESS_ENABLED = 'true'
+      process.env.DD_API_KEY = 'agentless-api-key'
+      process.env.DD_PROFILING_ENABLED = 'true'
+      const config = getConfig()
+
+      assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'false')
+      sinon.assert.calledOnceWithExactly(
+        logWriter.warn,
+        'DATADOG TRACER DIAGNOSTIC - Profiling is disabled, because agentless mode has no agent to send profiles ' +
+          'to, and DD_PROFILING_EXPORTERS lists no other destination.'
+      )
+    })
+
+    it('should keep profiling enabled in agentless mode with the file destination', () => {
+      process.env.DD_AGENTLESS_ENABLED = 'true'
+      process.env.DD_API_KEY = 'agentless-api-key'
+      process.env.DD_PROFILING_ENABLED = 'true'
+      process.env.DD_PROFILING_EXPORTERS = 'agent,file'
+      const config = getConfig()
+
+      assert.deepStrictEqual(config.DD_PROFILING_EXPORTERS, ['file'])
+      assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'true')
+    })
+
     it('should preserve an explicit trace sample rate', () => {
       process.env.DD_AGENTLESS_ENABLED = 'true'
       process.env.DD_TRACE_SAMPLE_RATE = '0.5'
@@ -7307,10 +7490,16 @@ rules:
       process.env._DD_APM_TRACING_AGENTLESS_ENABLED = 'true'
       process.env.DD_API_KEY = 'agentless-api-key'
       process.env.DD_SITE = 'datadoghq.eu'
+      process.env.OTEL_PROFILES_EXPORTER = 'otlp'
       const config = getConfig()
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, 'https://otlp.datadoghq.eu/v1/logs')
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, 'https://otlp.datadoghq.eu/v1/metrics')
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, 'https://otlp.datadoghq.eu/v1/traces')
+      assert.strictEqual(
+        config.OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT,
+        'https://otlp.datadoghq.eu/v1development/profiles'
+      )
+      assert.strictEqual(config.OTEL_EXPORTER_OTLP_PROFILES_HEADERS['dd-api-key'], 'agentless-api-key')
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_LOGS_HEADERS['dd-api-key'], 'agentless-api-key')
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_METRICS_HEADERS['dd-api-key'], 'agentless-api-key')
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_HEADERS['dd-api-key'], 'agentless-api-key')
@@ -7328,6 +7517,60 @@ rules:
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_METRICS_HEADERS, undefined)
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_HEADERS, undefined)
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_HEADERS, undefined)
+    })
+  })
+
+  context('profiling destinations', () => {
+    for (const agentless of [false, true]) {
+      for (const otlp of [false, true]) {
+        const mode = `${agentless ? 'agentless' : 'agent'} mode with ${otlp ? 'OTLP' : 'pprof'} profiles`
+
+        it(`should disable profiling without any destination in ${mode}`, () => {
+          process.env.DD_TRACE_STARTUP_LOGS = 'true'
+          process.env.DD_PROFILING_ENABLED = 'true'
+          process.env.DD_PROFILING_EXPORTERS = ''
+          if (agentless) {
+            process.env.DD_AGENTLESS_ENABLED = 'true'
+            process.env.DD_API_KEY = 'agentless-api-key'
+          }
+          if (otlp) process.env.OTEL_PROFILES_EXPORTER = 'otlp'
+
+          const config = getConfig()
+
+          assert.deepStrictEqual(config.DD_PROFILING_EXPORTERS, [])
+          assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'false')
+          assert.strictEqual(config.getOrigin('profiling.DD_PROFILING_ENABLED'), 'calculated')
+          sinon.assert.calledOnceWithExactly(
+            logWriter.warn,
+            agentless && !otlp
+              ? 'DATADOG TRACER DIAGNOSTIC - Profiling is disabled, because agentless mode has no agent to send ' +
+                'profiles to, and DD_PROFILING_EXPORTERS lists no other destination.'
+              : 'DATADOG TRACER DIAGNOSTIC - Profiling is disabled, because DD_PROFILING_EXPORTERS lists no ' +
+                'destination for profiles.'
+          )
+        })
+      }
+    }
+
+    it('should keep profiling enabled with the default destination', () => {
+      process.env.DD_TRACE_STARTUP_LOGS = 'true'
+      process.env.DD_PROFILING_ENABLED = 'true'
+
+      const config = getConfig()
+
+      assert.deepStrictEqual(config.DD_PROFILING_EXPORTERS, ['agent'])
+      assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'true')
+      sinon.assert.notCalled(logWriter.warn)
+    })
+
+    it('should not explain anything when profiling is not enabled explicitly', () => {
+      process.env.DD_TRACE_STARTUP_LOGS = 'true'
+      process.env.DD_PROFILING_EXPORTERS = ''
+
+      const config = getConfig()
+
+      assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'false')
+      sinon.assert.notCalled(logWriter.warn)
     })
   })
 

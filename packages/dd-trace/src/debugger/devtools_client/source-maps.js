@@ -1,8 +1,9 @@
 'use strict'
 
-const { join, dirname } = require('path')
+const { dirname, resolve } = require('path')
 const { readFileSync } = require('fs')
 const { readFile } = require('fs/promises')
+const { fileURLToPath } = require('node:url')
 const { SourceMapConsumer } = require('../../../../../vendor/dist/source-map')
 
 const cache = new Map()
@@ -10,37 +11,59 @@ let cacheTimer = null
 let cacheTime = null
 
 const self = module.exports = {
-  async loadSourceMap (dir, url) {
-    if (url.startsWith('data:')) return loadInlineSourceMap(url)
-    const path = join(dir, url)
+  async loadSourceMap (url, sourceMapURL) {
+    if (sourceMapURL.startsWith('data:')) return loadInlineSourceMap(sourceMapURL)
+    const path = getSourceMapPath(url, sourceMapURL)
     if (cache.has(path)) return cache.get(path)
     return cacheIt(path, JSON.parse(await readFile(path, 'utf8')))
   },
 
-  loadSourceMapSync (dir, url) {
-    if (url.startsWith('data:')) return loadInlineSourceMap(url)
-    const path = join(dir, url)
+  loadSourceMapSync (url, sourceMapURL) {
+    if (sourceMapURL.startsWith('data:')) return loadInlineSourceMap(sourceMapURL)
+    const path = getSourceMapPath(url, sourceMapURL)
     if (cache.has(path)) return cache.get(path)
     return cacheIt(path, JSON.parse(readFileSync(path, 'utf8')))
   },
 
   async getGeneratedPosition (url, source, line, sourceMapURL) {
-    const dir = dirname(new URL(url).pathname)
     return SourceMapConsumer.with(
-      await self.loadSourceMap(dir, sourceMapURL),
+      await self.loadSourceMap(url, sourceMapURL),
       null,
       (consumer) => consumer.generatedPositionFor({ source, line, column: 0 })
     )
   },
 
   async getOriginalPosition (url, line, column, sourceMapURL) {
-    const dir = dirname(new URL(url).pathname)
     return SourceMapConsumer.with(
-      await self.loadSourceMap(dir, sourceMapURL),
+      await self.loadSourceMap(url, sourceMapURL),
       null,
       (consumer) => consumer.originalPositionFor({ line, column })
     )
   },
+}
+
+/**
+ * @param {string} url - The file URL of the script
+ * @param {string} sourceMapURL - The URL of the script's source map, relative to the script, or an absolute path
+ */
+function getSourceMapPath (url, sourceMapURL) {
+  // The pathname of a file URL isn't a file path: it keeps percent-encoding, and on Windows it starts with `/C:/`
+  return resolve(dirname(fileURLToPath(url)), decodeSourceMapURL(sourceMapURL))
+}
+
+/**
+ * Compilers percent-encode some characters in the source map URL, such as spaces, but leave others, such as `#`, as
+ * is. Parsing it as a URL would cut the file name short at such a character, so decode it as a path instead.
+ *
+ * @param {string} sourceMapURL - The URL of the script's source map
+ */
+function decodeSourceMapURL (sourceMapURL) {
+  try {
+    return decodeURIComponent(sourceMapURL)
+  } catch {
+    // A `%` that doesn't start an escape sequence is part of the file name
+    return sourceMapURL
+  }
 }
 
 function cacheIt (key, value) {

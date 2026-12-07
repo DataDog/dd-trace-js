@@ -21,6 +21,12 @@ const {
   TELEMETRY_GIT_COMMIT_SHA_DISCREPANCY,
   TELEMETRY_GIT_SHA_MATCH,
 } = require('../../ci-visibility/telemetry')
+const {
+  buildCacheKey,
+  isCacheEnabled,
+  withCache,
+  writeToCache,
+} = require('../../ci-visibility/requests/fs-cache')
 const { SPAN_TYPE, RESOURCE_NAME, SAMPLING_PRIORITY } = require('../../../../../ext/tags')
 const { SAMPLING_RULE_DECISION } = require('../../constants')
 const { AUTO_KEEP } = require('../../../../../ext/priority')
@@ -72,13 +78,29 @@ const {
   getGitMetadata,
   getGitInformationDiscrepancy,
   getGitDiff,
+  getGitDiffAsync,
   getGitRemoteName,
+  getGitRemoteNameAsync,
+  getDefaultRemoteBranchAsync,
+  getCommitParentsAsync,
+  getRevParse,
+  getRevParseAsync,
+  hasWorkingTreeChangesAsync,
+  hasShallowBoundaryInRangeAsync,
+  isShallowRepositoryAsync,
   getSourceBranch,
+  getSourceBranchAsync,
   checkAndFetchBranch,
+  checkAndFetchBranches,
+  checkAndFetchBranchesAsync,
   getLocalBranches,
+  getLocalBranchesAsync,
   getMergeBase,
+  getMergeBaseAsync,
   getCounts,
+  getCountsAsync,
   hasLocalGitObject,
+  hasLocalGitObjectAsync,
 } = require('./git')
 
 /**
@@ -247,7 +269,17 @@ const MINIMUM_FRAMEWORK_VERSION_FOR_FAILED_TEST_REPLAY = {
   playwright: '>=1.38.0',
 }
 
-const NOT_SUPPORTED_GRANULARITY_IMPACTED_TESTS_FRAMEWORKS = new Set(['mocha', 'playwright', 'vitest'])
+const NOT_SUPPORTED_GRANULARITY_IMPACTED_TESTS_FRAMEWORKS = new Set([
+  'mocha',
+  'playwright',
+  'vitest',
+  'cypress',
+  'webdriverio',
+])
+const LINE_LEVEL_IMPACTED_TESTS_FRAMEWORKS = new Set(['jest', 'cucumber'])
+const POSSIBLE_DEFAULT_BRANCHES = new Set(['main', 'master'])
+const MAX_RELEASE_CANDIDATE_BRANCHES = 10
+const GIT_DIFF_PATHS_CHUNK_SIZE = 100
 
 const TEST_LEVEL_EVENT_TYPES = [
   'test',
@@ -334,26 +366,34 @@ const POSSIBLE_BASE_BRANCHES = ['main', 'master', 'preprod', 'prod', 'dev', 'dev
 const BASE_LIKE_BRANCH_FILTER = /^(main|master|preprod|prod|dev|development|trunk|release\/.*|hotfix\/.*)$/
 
 /**
+ * Copies request error tags from a test session's tag map directly onto a target object.
+ * @param {Record<string, unknown>} target
+ * @param {Record<string, unknown> | undefined} sessionTags
+ */
+function assignSessionRequestErrorTags (target, sessionTags) {
+  if (!sessionTags || typeof sessionTags !== 'object') return
+  if (sessionTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS] === 'true') {
+    target[DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS] = 'true'
+  }
+  if (sessionTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS] === 'true') {
+    target[DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS] = 'true'
+  }
+  if (sessionTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS] === 'true') {
+    target[DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS] = 'true'
+  }
+  if (sessionTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_TEST_MANAGEMENT_TESTS] === 'true') {
+    target[DD_CI_LIBRARY_CONFIGURATION_ERROR_TEST_MANAGEMENT_TESTS] = 'true'
+  }
+}
+
+/**
  * Returns request error tags from a test session span for propagation to child events.
- * @param {{ context: () => { getTag?: (key: string) => string } } | undefined} sessionSpan
+ * @param {{ context: () => { getTags?: () => Record<string, string> } } | undefined} sessionSpan
  * @returns {Record<string, string>}
  */
 function getSessionRequestErrorTags (sessionSpan) {
-  const tags = sessionSpan?.context()?.getTags?.()
   const sessionRequestErrorTags = {}
-  if (!tags || typeof tags !== 'object') return {}
-  if (tags[DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS] === 'true') {
-    sessionRequestErrorTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS] = 'true'
-  }
-  if (tags[DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS] === 'true') {
-    sessionRequestErrorTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS] = 'true'
-  }
-  if (tags[DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS] === 'true') {
-    sessionRequestErrorTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS] = 'true'
-  }
-  if (tags[DD_CI_LIBRARY_CONFIGURATION_ERROR_TEST_MANAGEMENT_TESTS] === 'true') {
-    sessionRequestErrorTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_TEST_MANAGEMENT_TESTS] = 'true'
-  }
+  assignSessionRequestErrorTags(sessionRequestErrorTags, sessionSpan?.context()?.getTags?.())
   return sessionRequestErrorTags
 }
 
@@ -380,23 +420,28 @@ function getSessionItrSkippingEnabledTags (sessionSpan) {
  *   isKnownTestsEnabled: boolean,
  *   isTestManagementTestsEnabled: boolean,
  *   isSuitesSkippingEnabled?: boolean,
+ *   isImpactedTestsEnabled?: boolean,
  *   getKnownTests: () => Promise<object>,
  *   getTestManagementTests: () => Promise<object>,
- *   getSkippableSuites?: () => Promise<object>
+ *   getSkippableSuites?: () => Promise<object>,
+ *   getModifiedFiles?: () => Promise<object>
  * }} options - Test optimization request factories.
  * @returns {Promise<{
  *   knownTestsResponse?: object,
  *   testManagementTestsResponse?: object,
- *   skippableSuitesResponse?: object
+ *   skippableSuitesResponse?: object,
+ *   modifiedFilesResponse?: object
  * }>}
  */
 function getTestOptimizationRequestResults ({
   isKnownTestsEnabled,
   isTestManagementTestsEnabled,
   isSuitesSkippingEnabled,
+  isImpactedTestsEnabled,
   getKnownTests,
   getTestManagementTests,
   getSkippableSuites,
+  getModifiedFiles,
 }) {
   const requestPromises = []
   const responseNames = []
@@ -416,6 +461,10 @@ function getTestOptimizationRequestResults ({
 
   if (isSuitesSkippingEnabled && getSkippableSuites) {
     addTestOptimizationRequest(requestPromises, responseNames, 'skippableSuitesResponse', getSkippableSuites)
+  }
+
+  if (isImpactedTestsEnabled && getModifiedFiles) {
+    addTestOptimizationRequest(requestPromises, responseNames, 'modifiedFilesResponse', getModifiedFiles)
   }
 
   if (!requestPromises.length) {
@@ -607,6 +656,7 @@ module.exports = {
   TEST_MANAGEMENT_ENABLED,
   TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED,
   getLibraryCapabilitiesTags,
+  assignSessionRequestErrorTags,
   getSessionRequestErrorTags,
   DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS,
   DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS,
@@ -617,7 +667,10 @@ module.exports = {
   checkShaDiscrepancies,
   getPullRequestDiff,
   getPullRequestBaseBranch,
+  getPullRequestBaseBranchAsync,
   getModifiedFilesFromDiff,
+  getModifiedFilesForCheckout,
+  isLineLevelImpactedTestsFramework,
   isModifiedTest,
   POSSIBLE_BASE_BRANCHES,
   GIT_COMMIT_SHA,
@@ -679,7 +732,16 @@ function removeInvalidMetadata (metadata) {
   }, {})
 }
 
-function checkShaDiscrepancies (ciMetadata, userProvidedGitMetadata) {
+/**
+ * @param {Record<string, string | undefined>} ciMetadata
+ * @param {Record<string, string | undefined>} userProvidedGitMetadata
+ * @param {{ gitRepositoryUrl?: string, gitCommitSHA?: string }} [gitInfo]
+ */
+function checkShaDiscrepancies (
+  ciMetadata,
+  userProvidedGitMetadata,
+  gitInfo = getGitInformationDiscrepancy()
+) {
   const {
     [GIT_COMMIT_SHA]: ciCommitSHA,
     [GIT_REPOSITORY_URL]: ciRepositoryUrl,
@@ -688,7 +750,7 @@ function checkShaDiscrepancies (ciMetadata, userProvidedGitMetadata) {
     [GIT_COMMIT_SHA]: userProvidedCommitSHA,
     [GIT_REPOSITORY_URL]: userProvidedRepositoryUrl,
   } = userProvidedGitMetadata
-  const { gitRepositoryUrl, gitCommitSHA } = getGitInformationDiscrepancy()
+  const { gitRepositoryUrl, gitCommitSHA } = gitInfo
 
   const checkDiscrepancyAndSendMetrics = (
     valueExpected,
@@ -783,7 +845,7 @@ function checkShaDiscrepancies (ciMetadata, userProvidedGitMetadata) {
  * @returns {TestEnvironmentMetadata}
  */
 function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadataExtraction = false) {
-  const ciMetadata = getCIMetadata()
+  const ciMetadata = getCIMetadata({ skipFilesystemReads: shouldSkipGitMetadataExtraction })
   const userProvidedGitMetadata = getUserProviderGitMetadata()
 
   let gitMetadata = {}
@@ -791,13 +853,16 @@ function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadat
   // We don't execute git in test framework workers since the information is in the parent process
   // and git metadata does not affect the execution of the tests
   if (!shouldSkipGitMetadataExtraction) {
-    checkShaDiscrepancies(ciMetadata, userProvidedGitMetadata)
-
     gitMetadata = getGitMetadata({
       ciWorkspacePath: ciMetadata[CI_WORKSPACE_PATH],
       headCommitSha: ciMetadata[GIT_COMMIT_HEAD_SHA],
       pullRequestBaseBranchSha: userProvidedGitMetadata[GIT_PULL_REQUEST_BASE_BRANCH_SHA] ||
         ciMetadata[GIT_PULL_REQUEST_BASE_BRANCH_SHA],
+    })
+
+    checkShaDiscrepancies(ciMetadata, userProvidedGitMetadata, {
+      gitRepositoryUrl: gitMetadata[GIT_REPOSITORY_URL],
+      gitCommitSHA: gitMetadata[GIT_COMMIT_SHA],
     })
   }
 
@@ -1131,6 +1196,18 @@ function readCodeOwners (rootDir) {
   return ''
 }
 
+const kCodeOwnersMatcher = Symbol('codeOwnersMatcher')
+const CODEOWNERS_TRIE_THRESHOLD = 8
+
+const MATCHER_NONE = 0
+const MATCHER_ANCHORED_LITERAL = 1
+const MATCHER_UNANCHORED_LITERAL = 2
+const MATCHER_SUFFIX = 3
+const MATCHER_ROOT_WILDCARD = 4
+const MATCHER_REGEX = 5
+
+const WILDCARD_OR_ESCAPE_REGEX = /[*?\\]/
+
 function getCodeOwnersFileEntries (rootDir) {
   let codeOwnersContent
   let usedRootDir = rootDir
@@ -1161,7 +1238,9 @@ function getCodeOwnersFileEntries (rootDir) {
     const trimmed = getSegment(line, '#', 0).trim()
     if (trimmed === '') continue
     const [pattern, ...owners] = trimmed.split(/\s+/)
-    entries.push(setCodeOwnersPatternRegex({ pattern, owners }))
+    const entry = { pattern, owners }
+    setCodeOwnersMatcher(entry)
+    entries.push(entry)
   }
   // Reverse because rules defined last take precedence
   return entries.reverse()
@@ -1225,12 +1304,62 @@ function codeOwnersPatternToRegexSource (pattern) {
 }
 
 /**
- * @param {string} pattern
- * @returns {RegExp|null}
+ * @typedef {{
+ *   kind: number,
+ *   literal: string,
+ *   prefix: string,
+ *   segments: string[] | undefined,
+ *   regex: RegExp | null,
+ *   serializedOwners: string | undefined,
+ *   hasSerializedOwners: boolean,
+ * }} CodeOwnersMatcher
  */
-function getCodeOwnersPatternRegex (pattern) {
+
+/**
+ * @typedef {{
+ *   pattern: string,
+ *   owners: string[],
+ *   regex?: RegExp | null,
+ * }} CodeOwnersEntry
+ */
+
+/**
+ * @typedef {{
+ *   index: number,
+ *   matcher: CodeOwnersMatcher,
+ * }} CodeOwnersWildcard
+ */
+
+/**
+ * @typedef {{
+ *   literalIndex: number,
+ *   children: Map<string, CodeOwnersTrieNode> | undefined,
+ *   wildcards: CodeOwnersWildcard[] | undefined,
+ * }} CodeOwnersTrieNode
+ */
+
+/**
+ * Compile a CODEOWNERS pattern into a matcher descriptor.
+ * See GitHub's CODEOWNERS pattern rules:
+ * https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+ *
+ * @param {string} pattern
+ * @returns {CodeOwnersMatcher}
+ */
+function compileCodeOwnersPattern (pattern) {
+  /** @type {CodeOwnersMatcher} */
+  const matcher = {
+    kind: MATCHER_NONE,
+    literal: '',
+    prefix: '',
+    segments: undefined,
+    regex: null,
+    serializedOwners: undefined,
+    hasSerializedOwners: false,
+  }
+
   if (!pattern || pattern[0] === '!') {
-    return null
+    return matcher
   }
 
   const directoryOnly = pattern.endsWith('/')
@@ -1241,7 +1370,37 @@ function getCodeOwnersPatternRegex (pattern) {
   const anchored = pattern.startsWith('/') || normalizedPattern.includes('/')
 
   if (!normalizedPattern) {
-    return null
+    return matcher
+  }
+
+  const wildcardMatch = WILDCARD_OR_ESCAPE_REGEX.exec(normalizedPattern)
+
+  if (wildcardMatch === null) {
+    if (anchored) {
+      matcher.kind = MATCHER_ANCHORED_LITERAL
+      matcher.literal = normalizedPattern
+      matcher.segments = normalizedPattern.split('/')
+    } else {
+      matcher.kind = MATCHER_UNANCHORED_LITERAL
+      matcher.literal = normalizedPattern
+    }
+    return matcher
+  }
+
+  if (!directoryOnly) {
+    if (anchored && normalizedPattern === '*') {
+      matcher.kind = MATCHER_ROOT_WILDCARD
+      return matcher
+    }
+
+    if (!anchored && normalizedPattern[0] === '*') {
+      const suffix = normalizedPattern.slice(1)
+      if (!WILDCARD_OR_ESCAPE_REGEX.test(suffix)) {
+        matcher.kind = MATCHER_SUFFIX
+        matcher.literal = suffix
+        return matcher
+      }
+    }
   }
 
   const lastSlashIndex = normalizedPattern.lastIndexOf('/')
@@ -1252,63 +1411,315 @@ function getCodeOwnersPatternRegex (pattern) {
     ? `^${patternSource}${descendantSuffix}$`
     : `(?:^|/)${patternSource}${descendantSuffix}$`
 
-  return new RegExp(regexSource)
-}
+  matcher.kind = MATCHER_REGEX
+  matcher.regex = new RegExp(regexSource)
 
-function setCodeOwnersPatternRegex (entry) {
-  Object.defineProperty(entry, 'regex', {
-    configurable: true,
-    value: getCodeOwnersPatternRegex(entry.pattern),
-    writable: true,
-  })
-  return entry
+  if (anchored && wildcardMatch.index > 0) {
+    const literalPrefix = normalizedPattern.slice(0, wildcardMatch.index)
+    matcher.prefix = literalPrefix
+    const prefixSlashIndex = literalPrefix.lastIndexOf('/')
+    if (prefixSlashIndex > 0) {
+      matcher.segments = literalPrefix.slice(0, prefixSlashIndex).split('/')
+    }
+  }
+
+  return matcher
 }
 
 /**
- * Match a repository-relative filename against a CODEOWNERS pattern.
- * See GitHub's CODEOWNERS pattern rules:
- * https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
- *
- * @param {RegExp|null} regex
- * @param {string} filename
+ * @param {CodeOwnersEntry} entry
+ * @returns {CodeOwnersMatcher}
  */
-function isCodeOwnersPatternMatch (regex, filename) {
-  if (!regex || !filename) {
-    return false
+function setCodeOwnersMatcher (entry) {
+  let matcher
+  if (entry.regex === undefined) {
+    matcher = compileCodeOwnersPattern(entry.pattern)
+  } else {
+    matcher = {
+      kind: entry.regex ? MATCHER_REGEX : MATCHER_NONE,
+      literal: '',
+      prefix: '',
+      segments: undefined,
+      regex: entry.regex || null,
+      serializedOwners: undefined,
+      hasSerializedOwners: false,
+    }
   }
 
-  const normalizedFilename = filename.replaceAll('\\', '/').replace(/^\/+/, '')
-  return regex.test(normalizedFilename)
+  Object.defineProperty(entry, kCodeOwnersMatcher, {
+    configurable: true,
+    value: matcher,
+    writable: true,
+  })
+  return matcher
+}
+
+/**
+ * @param {string} filename
+ */
+function normalizeCodeOwnersFilename (filename) {
+  let normalized = filename.includes('\\') ? filename.replaceAll('\\', '/') : filename
+  if (normalized.charCodeAt(0) === 47) {
+    let start = 1
+    while (start < normalized.length && normalized.charCodeAt(start) === 47) {
+      start++
+    }
+    normalized = normalized.slice(start)
+  }
+  return normalized
+}
+
+/**
+ * @param {CodeOwnersMatcher} matcher
+ * @param {string} normalizedFilename
+ */
+function isCodeOwnersMatcherMatch (matcher, normalizedFilename) {
+  switch (matcher.kind) {
+    case MATCHER_NONE:
+      return false
+    case MATCHER_ANCHORED_LITERAL: {
+      const { literal } = matcher
+      return normalizedFilename === literal ||
+        (normalizedFilename.startsWith(literal) && normalizedFilename.charCodeAt(literal.length) === 47)
+    }
+    case MATCHER_UNANCHORED_LITERAL: {
+      const { literal } = matcher
+      const literalLength = literal.length
+      const filenameLength = normalizedFilename.length
+      let index = normalizedFilename.indexOf(literal)
+      while (index !== -1) {
+        const validStart = index === 0 || normalizedFilename.charCodeAt(index - 1) === 47
+        const end = index + literalLength
+        const validEnd = end === filenameLength || normalizedFilename.charCodeAt(end) === 47
+        if (validStart && validEnd) {
+          return true
+        }
+        index = normalizedFilename.indexOf(literal, index + 1)
+      }
+      return false
+    }
+    case MATCHER_SUFFIX:
+      return normalizedFilename.endsWith(matcher.literal)
+    case MATCHER_ROOT_WILDCARD:
+      return !normalizedFilename.includes('/')
+    case MATCHER_REGEX: {
+      const { prefix, regex } = matcher
+      if (prefix.length > 0 && !normalizedFilename.startsWith(prefix)) {
+        return false
+      }
+      return regex.test(normalizedFilename)
+    }
+    default:
+      return false
+  }
+}
+
+/**
+ * @param {CodeOwnersEntry} entry
+ * @param {CodeOwnersMatcher} matcher
+ */
+function getSerializedOwners (entry, matcher) {
+  if (!matcher.hasSerializedOwners) {
+    matcher.serializedOwners = JSON.stringify(entry.owners)
+    matcher.hasSerializedOwners = true
+  }
+  return matcher.serializedOwners
+}
+
+/**
+ * @returns {CodeOwnersTrieNode}
+ */
+function createCodeOwnersTrieNode () {
+  return {
+    literalIndex: Infinity,
+    children: undefined,
+    wildcards: undefined,
+  }
+}
+
+/**
+ * Build a path-segment trie over reversed CODEOWNERS entries so anchored rules
+ * resolve in O(path depth) while preserving exact first-match precedence.
+ *
+ * @param {CodeOwnersEntry[]} entries
+ * @returns {CodeOwnersTrieNode}
+ */
+function buildCodeOwnersIndex (entries) {
+  const root = createCodeOwnersTrieNode()
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]
+    let matcher
+    try {
+      matcher = entry[kCodeOwnersMatcher]
+      if (matcher === undefined) {
+        matcher = setCodeOwnersMatcher(entry)
+      }
+    } catch {
+      // Match original loop semantics: an invalid entry terminates the scan with null.
+      break
+    }
+
+    if (matcher.kind === MATCHER_NONE) {
+      continue
+    }
+
+    let node = root
+    const { segments } = matcher
+    if (segments !== undefined) {
+      for (let s = 0; s < segments.length; s++) {
+        const segment = segments[s]
+        if (node.children === undefined) {
+          node.children = new Map()
+        }
+        let child = node.children.get(segment)
+        if (child === undefined) {
+          child = createCodeOwnersTrieNode()
+          node.children.set(segment, child)
+        }
+        node = child
+      }
+    }
+
+    if (matcher.kind === MATCHER_ANCHORED_LITERAL) {
+      if (i < node.literalIndex) {
+        node.literalIndex = i
+      }
+    } else {
+      if (node.wildcards === undefined) {
+        node.wildcards = []
+      }
+      node.wildcards.push({ index: i, matcher })
+    }
+  }
+
+  return root
+}
+
+/**
+ * @param {CodeOwnersWildcard[]} wildcards
+ * @param {string} normalizedFilename
+ * @param {number} bestIndex
+ */
+function matchNodeWildcards (wildcards, normalizedFilename, bestIndex) {
+  for (let i = 0; i < wildcards.length; i++) {
+    const wildcard = wildcards[i]
+    if (wildcard.index >= bestIndex) {
+      break
+    }
+    if (isCodeOwnersMatcherMatch(wildcard.matcher, normalizedFilename)) {
+      return wildcard.index
+    }
+  }
+  return bestIndex
+}
+
+/**
+ * @param {CodeOwnersTrieNode} root
+ * @param {string} normalizedFilename
+ * @param {number} entriesLength
+ */
+function findMatchingCodeOwnersIndex (root, normalizedFilename, entriesLength) {
+  let node = root
+  let bestIndex = entriesLength
+
+  if (node.wildcards !== undefined) {
+    bestIndex = matchNodeWildcards(node.wildcards, normalizedFilename, bestIndex)
+    if (bestIndex === 0) {
+      return 0
+    }
+  }
+
+  if (node.children !== undefined && normalizedFilename.length > 0) {
+    let start = 0
+    const len = normalizedFilename.length
+    while (start <= len) {
+      const slashIndex = normalizedFilename.indexOf('/', start)
+      const segment = slashIndex === -1
+        ? (start === 0 ? normalizedFilename : normalizedFilename.slice(start))
+        : normalizedFilename.slice(start, slashIndex)
+
+      node = node.children.get(segment)
+      if (node === undefined) {
+        break
+      }
+
+      if (node.literalIndex < bestIndex) {
+        bestIndex = node.literalIndex
+      }
+
+      if (node.wildcards !== undefined) {
+        bestIndex = matchNodeWildcards(node.wildcards, normalizedFilename, bestIndex)
+      }
+
+      if (bestIndex === 0 || node.children === undefined || slashIndex === -1) {
+        break
+      }
+
+      start = slashIndex + 1
+    }
+  }
+
+  return bestIndex < entriesLength ? bestIndex : -1
 }
 
 function getCodeOwnersForFilename (filename, entries) {
   if (!entries) {
     return null
   }
-  let codeOwnersPerFileName = codeOwnersPerEntries.get(entries)
+  let state = codeOwnersPerEntries.get(entries)
 
-  if (!codeOwnersPerFileName) {
-    codeOwnersPerFileName = new Map()
-    codeOwnersPerEntries.set(entries, codeOwnersPerFileName)
-  } else if (codeOwnersPerFileName.has(filename)) {
-    return codeOwnersPerFileName.get(filename)
+  if (!state) {
+    state = { cache: new Map(), trieRoot: undefined }
+    codeOwnersPerEntries.set(entries, state)
+  } else if (state.cache.has(filename)) {
+    return state.cache.get(filename)
   }
 
-  for (const entry of entries) {
+  if (!filename || typeof filename !== 'string') {
+    state.cache.set(filename, null)
+    return null
+  }
+
+  const normalizedFilename = normalizeCodeOwnersFilename(filename)
+
+  if (entries.length >= CODEOWNERS_TRIE_THRESHOLD) {
+    if (state.trieRoot === undefined) {
+      state.trieRoot = buildCodeOwnersIndex(entries)
+    }
+
     try {
-      const regex = entry.regex === undefined ? setCodeOwnersPatternRegex(entry).regex : entry.regex
-      const isResponsible = isCodeOwnersPatternMatch(regex, filename)
-      if (isResponsible) {
-        const codeOwners = JSON.stringify(entry.owners)
-        codeOwnersPerFileName.set(filename, codeOwners)
+      const matchIndex = findMatchingCodeOwnersIndex(state.trieRoot, normalizedFilename, entries.length)
+      if (matchIndex !== -1) {
+        const entry = entries[matchIndex]
+        const codeOwners = getSerializedOwners(entry, entry[kCodeOwnersMatcher])
+        state.cache.set(filename, codeOwners)
         return codeOwners
       }
     } catch {
-      codeOwnersPerFileName.set(filename, null)
+      state.cache.set(filename, null)
+      return null
+    }
+
+    state.cache.set(filename, null)
+    return null
+  }
+
+  for (let i = 0; i < entries.length; i++) {
+    try {
+      const entry = entries[i]
+      const matcher = entry[kCodeOwnersMatcher] ?? setCodeOwnersMatcher(entry)
+      if (isCodeOwnersMatcherMatch(matcher, normalizedFilename)) {
+        const codeOwners = getSerializedOwners(entry, matcher)
+        state.cache.set(filename, codeOwners)
+        return codeOwners
+      }
+    } catch {
+      state.cache.set(filename, null)
       return null
     }
   }
-  codeOwnersPerFileName.set(filename, null)
+  state.cache.set(filename, null)
   return null
 }
 
@@ -2018,80 +2429,362 @@ function getLibraryCapabilitiesTags (testFramework, frameworkVersion, options = 
   }
 }
 
-function getPullRequestBaseBranch (pullRequestBaseBranch, gitRoot) {
-  const remoteName = getGitRemoteName(gitRoot)
+/**
+ * @param {string | undefined} testFramework
+ */
+function isLineLevelImpactedTestsFramework (testFramework) {
+  return LINE_LEVEL_IMPACTED_TESTS_FRAMEWORKS.has(testFramework)
+}
 
+/**
+ * @param {string} branch
+ * @param {string} remoteName
+ */
+function stripRemotePrefix (branch, remoteName) {
+  const prefix = `${remoteName}/`
+  return branch.startsWith(prefix) ? branch.slice(prefix.length) : branch
+}
+
+/**
+ * @param {string | undefined} branch
+ * @param {string} remoteName
+ */
+function normalizeShortBranchName (branch, remoteName) {
+  if (!branch) return ''
+  let normalized = branch.trim()
+  if (normalized.startsWith('refs/heads/')) {
+    normalized = normalized.slice('refs/heads/'.length)
+  } else if (normalized.startsWith(`refs/remotes/${remoteName}/`)) {
+    normalized = normalized.slice(`refs/remotes/${remoteName}/`.length)
+  } else if (normalized.startsWith(`${remoteName}/`)) {
+    normalized = normalized.slice(remoteName.length + 1)
+  }
+  return normalized === 'HEAD' ? '' : normalized
+}
+
+/**
+ * @param {string} branch
+ * @param {string} remoteName
+ * @param {string | undefined} defaultRemoteBranch
+ */
+function isDefaultCandidateBranch (branch, remoteName, defaultRemoteBranch) {
+  const shortName = stripRemotePrefix(branch, remoteName)
+  if (defaultRemoteBranch && shortName === defaultRemoteBranch) {
+    return true
+  }
+  return POSSIBLE_DEFAULT_BRANCHES.has(shortName)
+}
+
+/**
+ * @param {string[]} localBranches
+ * @param {string} remoteName
+ * @param {string | undefined} defaultRemoteBranch
+ * @param {Set<string> | string | undefined} excludedShortBranches
+ * @returns {string[]}
+ */
+function selectCandidateBranches (localBranches, remoteName, defaultRemoteBranch, excludedShortBranches) {
+  const defaultCandidates = []
+  const mainlineCandidates = []
+  const releaseCandidates = []
+  const seen = new Set()
+
+  for (const branch of localBranches) {
+    if (seen.has(branch)) continue
+    seen.add(branch)
+    const shortBranchName = stripRemotePrefix(branch, remoteName)
+    const isExcluded = excludedShortBranches instanceof Set
+      ? excludedShortBranches.has(shortBranchName)
+      : Boolean(excludedShortBranches && shortBranchName === excludedShortBranches)
+    if (isExcluded) {
+      continue
+    }
+    const isDefault = isDefaultCandidateBranch(branch, remoteName, defaultRemoteBranch)
+    if (!isDefault && !BASE_LIKE_BRANCH_FILTER.test(shortBranchName)) {
+      continue
+    }
+    if (isDefault) {
+      defaultCandidates.push(branch)
+    } else if (POSSIBLE_BASE_BRANCHES.includes(shortBranchName)) {
+      mainlineCandidates.push(branch)
+    } else if (releaseCandidates.length < MAX_RELEASE_CANDIDATE_BRANCHES) {
+      releaseCandidates.push(branch)
+    }
+  }
+
+  return [...defaultCandidates, ...mainlineCandidates, ...releaseCandidates]
+}
+
+function selectBestBaseSha (evaluations, remoteName, defaultRemoteBranch) {
+  let bestBranch = null
+  let bestScore = Infinity
+  let bestBaseSha = null
+  for (const { branch, baseSha, ahead } of evaluations) {
+    if (!baseSha || ahead === null || Number.isNaN(ahead)) continue
+    if (
+      ahead < bestScore ||
+      (ahead === bestScore && isDefaultCandidateBranch(branch, remoteName, defaultRemoteBranch) &&
+        (!bestBranch || !isDefaultCandidateBranch(bestBranch, remoteName, defaultRemoteBranch)))
+    ) {
+      bestScore = ahead
+      bestBranch = branch
+      bestBaseSha = baseSha
+    }
+  }
+  return bestBaseSha
+}
+
+function getPullRequestBaseBranch (pullRequestBaseBranch, gitRoot, options) {
+  const remoteName = getGitRemoteName(gitRoot)
   const sourceBranch = getSourceBranch(gitRoot)
-  // TODO: We will get the default branch name from the backend in the future.
-  const POSSIBLE_DEFAULT_BRANCHES = ['main', 'master']
 
   const candidateBranches = []
   if (pullRequestBaseBranch) {
-    checkAndFetchBranch(pullRequestBaseBranch, remoteName, gitRoot)
-    candidateBranches.push(hasLocalGitObject(pullRequestBaseBranch, gitRoot)
-      ? pullRequestBaseBranch
-      : `${remoteName}/${pullRequestBaseBranch}`)
+    if (hasLocalGitObject(pullRequestBaseBranch, gitRoot)) {
+      candidateBranches.push(pullRequestBaseBranch)
+    } else {
+      checkAndFetchBranch(pullRequestBaseBranch, remoteName, gitRoot)
+      candidateBranches.push(hasLocalGitObject(pullRequestBaseBranch, gitRoot)
+        ? pullRequestBaseBranch
+        : `${remoteName}/${pullRequestBaseBranch}`)
+    }
   } else {
-    for (const branch of POSSIBLE_BASE_BRANCHES) {
-      checkAndFetchBranch(branch, remoteName, gitRoot)
+    let localBranches = getLocalBranches(remoteName, gitRoot)
+    const existingRemoteBranches = new Set(localBranches.map(branch => stripRemotePrefix(branch, remoteName)))
+    const hasMissingBaseBranch = POSSIBLE_BASE_BRANCHES.some(branch => !existingRemoteBranches.has(branch))
+    if (hasMissingBaseBranch) {
+      if (checkAndFetchBranches) {
+        checkAndFetchBranches(POSSIBLE_BASE_BRANCHES, remoteName, gitRoot, { existingRemoteBranches })
+      } else {
+        for (const branch of POSSIBLE_BASE_BRANCHES) {
+          if (!existingRemoteBranches.has(branch)) {
+            checkAndFetchBranch(branch, remoteName, gitRoot)
+          }
+        }
+      }
+      localBranches = getLocalBranches(remoteName, gitRoot)
     }
 
-    const localBranches = getLocalBranches(remoteName, gitRoot)
-    for (const branch of localBranches) {
-      const shortBranchName = branch.replace(new RegExp(`^${remoteName}/`), '')
-      if (branch !== sourceBranch && BASE_LIKE_BRANCH_FILTER.test(shortBranchName)) {
-        candidateBranches.push(branch)
+    const effectiveSourceBranch = normalizeShortBranchName(sourceBranch, remoteName) ||
+      normalizeShortBranchName(options?.currentBranch, remoteName)
+    const allCandidates = selectCandidateBranches(localBranches, remoteName)
+    const excludedShortBranches = new Set()
+    if (effectiveSourceBranch) {
+      const matchingRemoteRef = allCandidates.find(
+        branch => stripRemotePrefix(branch, remoteName) === effectiveSourceBranch &&
+          !isDefaultCandidateBranch(branch, remoteName)
+      )
+      if (matchingRemoteRef) {
+        if (typeof getRevParse === 'function') {
+          const headSha = getRevParse('HEAD', gitRoot)
+          const remoteSha = getRevParse(matchingRemoteRef, gitRoot)
+          if (headSha && remoteSha && headSha === remoteSha) {
+            excludedShortBranches.add(effectiveSourceBranch)
+          }
+        } else {
+          excludedShortBranches.add(effectiveSourceBranch)
+        }
+      }
+    } else if (typeof getRevParse === 'function') {
+      const nonDefaultCandidates = allCandidates.filter(branch => !isDefaultCandidateBranch(branch, remoteName))
+      const headSha = nonDefaultCandidates.length ? getRevParse('HEAD', gitRoot) : ''
+      if (headSha) {
+        for (const candidate of nonDefaultCandidates) {
+          const candidateSha = getRevParse(candidate, gitRoot)
+          if (candidateSha && candidateSha === headSha) {
+            excludedShortBranches.add(stripRemotePrefix(candidate, remoteName))
+          }
+        }
       }
     }
+
+    const filteredCandidates = excludedShortBranches.size
+      ? selectCandidateBranches(localBranches, remoteName, undefined, excludedShortBranches)
+      : allCandidates
+    candidateBranches.push(...(filteredCandidates.length ? filteredCandidates : allCandidates))
   }
 
   if (candidateBranches.length === 1) {
-    return getMergeBase(candidateBranches[0], sourceBranch, gitRoot)
+    return getMergeBase(candidateBranches[0], sourceBranch, gitRoot) || null
   }
 
-  const metrics = {}
-  let hasMetrics = false
+  const evaluations = []
   for (const candidate of candidateBranches) {
-    // Find common ancestor
     const baseSha = getMergeBase(candidate, sourceBranch, gitRoot)
     if (!baseSha) {
       continue
     }
-    // Count commits ahead/behind
-    const counts = getCounts(candidate, sourceBranch, gitRoot)
+    const counts = getCounts(sourceBranch, candidate, gitRoot)
     if (!counts) {
       continue
     }
-    const behind = counts.behind
-    const ahead = counts.ahead
-    metrics[candidate] = {
-      behind,
-      ahead,
-      baseSha,
+    if (counts.ahead === 0 && isDefaultCandidateBranch(candidate, remoteName)) {
+      return baseSha
     }
-    hasMetrics = true
+    evaluations.push({ branch: candidate, baseSha, ahead: counts.ahead })
   }
 
-  function isDefaultBranch (branch) {
-    return POSSIBLE_DEFAULT_BRANCHES.some(defaultBranch =>
-      branch === defaultBranch || branch === `${remoteName}/${defaultBranch}`
+  return selectBestBaseSha(evaluations, remoteName)
+}
+
+/**
+ * @param {string | undefined} pullRequestBaseBranch
+ * @param {string | undefined} gitRoot
+ * @param {{
+ *   remoteName?: string,
+ *   sourceBranch?: string,
+ *   currentBranch?: string,
+ *   defaultRemoteBranch?: string,
+ *   localOnly?: boolean,
+ *   verifyShallowAncestry?: boolean,
+ * }} [options]
+ * @returns {Promise<string | null>}
+ */
+async function getPullRequestBaseBranchAsync (pullRequestBaseBranch, gitRoot, options) {
+  const [remoteName, sourceBranch] = await Promise.all([
+    options?.remoteName ? Promise.resolve(options.remoteName) : getGitRemoteNameAsync(gitRoot),
+    options?.sourceBranch ? Promise.resolve(options.sourceBranch) : getSourceBranchAsync(gitRoot),
+  ])
+  const defaultRemoteBranch = options?.defaultRemoteBranch
+  const localOnly = Boolean(options?.localOnly)
+  const verifyShallowAncestry = Boolean(options?.verifyShallowAncestry)
+
+  // Check shallow boundaries before computing ancestry: unshallowing only adds parents
+  // (never removes them), so checking first avoids a TOCTOU race where concurrent recovery
+  // clears a boundary after getMergeBaseAsync already computed an older shallow merge base.
+  const resolveCandidateBase = async candidate => {
+    if (verifyShallowAncestry && await hasShallowBoundaryInRangeAsync(candidate, sourceBranch, gitRoot)) {
+      return null
+    }
+    return (await getMergeBaseAsync(candidate, sourceBranch, gitRoot)) || null
+  }
+
+  if (pullRequestBaseBranch) {
+    let candidate
+    if (await hasLocalGitObjectAsync(pullRequestBaseBranch, gitRoot)) {
+      candidate = pullRequestBaseBranch
+    } else if (localOnly) {
+      const remoteRef = `${remoteName}/${pullRequestBaseBranch}`
+      if (await hasLocalGitObjectAsync(remoteRef, gitRoot)) {
+        candidate = remoteRef
+      } else {
+        return null
+      }
+    } else {
+      await checkAndFetchBranchesAsync([pullRequestBaseBranch], remoteName, gitRoot)
+      candidate = (await hasLocalGitObjectAsync(pullRequestBaseBranch, gitRoot))
+        ? pullRequestBaseBranch
+        : `${remoteName}/${pullRequestBaseBranch}`
+    }
+    return await resolveCandidateBase(candidate)
+  }
+
+  let localBranches = await getLocalBranchesAsync(remoteName, gitRoot)
+  const existingRemoteBranches = new Set(localBranches.map(branch => stripRemotePrefix(branch, remoteName)))
+  const branchesToProbe = defaultRemoteBranch
+    ? [defaultRemoteBranch, ...POSSIBLE_BASE_BRANCHES]
+    : POSSIBLE_BASE_BRANCHES
+  const hasMissingBaseBranch = branchesToProbe.some(branch => !existingRemoteBranches.has(branch))
+  if (hasMissingBaseBranch && !localOnly) {
+    await checkAndFetchBranchesAsync(branchesToProbe, remoteName, gitRoot, { existingRemoteBranches })
+    localBranches = await getLocalBranchesAsync(remoteName, gitRoot)
+  }
+
+  // Exclude the remote tracking ref for the current non-default branch when it points to HEAD
+  // (e.g. CI push on release/1.0, attached or detached), while keeping default branches and
+  // preserving diffing against origin/<branch> when there are unpushed local commits.
+  const effectiveSourceBranch = normalizeShortBranchName(sourceBranch, remoteName) ||
+    normalizeShortBranchName(options?.currentBranch, remoteName)
+  const allCandidates = selectCandidateBranches(localBranches, remoteName, defaultRemoteBranch)
+  const excludedShortBranches = new Set()
+  if (effectiveSourceBranch) {
+    const matchingRemoteRef = allCandidates.find(
+      branch => stripRemotePrefix(branch, remoteName) === effectiveSourceBranch &&
+        !isDefaultCandidateBranch(branch, remoteName, defaultRemoteBranch)
     )
+    if (matchingRemoteRef) {
+      const [headSha, remoteSha] = await Promise.all([
+        getRevParseAsync('HEAD', gitRoot),
+        getRevParseAsync(matchingRemoteRef, gitRoot),
+      ])
+      if (headSha && remoteSha && headSha === remoteSha) {
+        excludedShortBranches.add(effectiveSourceBranch)
+      }
+    }
+  } else {
+    const nonDefaultCandidates = allCandidates.filter(
+      branch => !isDefaultCandidateBranch(branch, remoteName, defaultRemoteBranch)
+    )
+    if (nonDefaultCandidates.length) {
+      const headSha = await getRevParseAsync('HEAD', gitRoot)
+      if (headSha) {
+        const candidateShas = await Promise.all(
+          nonDefaultCandidates.map(candidate => getRevParseAsync(candidate, gitRoot))
+        )
+        for (let i = 0; i < nonDefaultCandidates.length; i++) {
+          if (candidateShas[i] && candidateShas[i] === headSha) {
+            excludedShortBranches.add(stripRemotePrefix(nonDefaultCandidates[i], remoteName))
+          }
+        }
+      }
+    }
   }
 
-  if (!hasMetrics) {
+  const filteredCandidates = excludedShortBranches.size
+    ? selectCandidateBranches(localBranches, remoteName, defaultRemoteBranch, excludedShortBranches)
+    : allCandidates
+  const candidateBranches = filteredCandidates.length ? filteredCandidates : allCandidates
+  if (!candidateBranches.length) {
     return null
   }
-  // Find branch with smallest "ahead" value, preferring default branch on tie
-  let bestBranch = null
-  let bestScore = Infinity
-  for (const branch of Object.keys(metrics)) {
-    const score = metrics[branch].ahead
-    if (score < bestScore || score === bestScore && isDefaultBranch(branch)) {
-      bestScore = score
-      bestBranch = branch
+  if (candidateBranches.length === 1 && !(localOnly && hasMissingBaseBranch)) {
+    return await resolveCandidateBase(candidateBranches[0])
+  }
+
+  const evaluateCandidate = async candidate => {
+    if (verifyShallowAncestry && await hasShallowBoundaryInRangeAsync(candidate, sourceBranch, gitRoot)) {
+      return { branch: candidate, baseSha: '', ahead: null, hasShallowBoundary: true }
+    }
+    const baseSha = await getMergeBaseAsync(candidate, sourceBranch, gitRoot)
+    if (!baseSha) {
+      return { branch: candidate, baseSha: '', ahead: null, hasShallowBoundary: false }
+    }
+    const counts = await getCountsAsync(sourceBranch, candidate, gitRoot)
+    return { branch: candidate, baseSha, ahead: counts ? counts.ahead : null, hasShallowBoundary: false }
+  }
+
+  const defaultCandidates = []
+  const otherCandidates = []
+  for (const candidate of candidateBranches) {
+    if (isDefaultCandidateBranch(candidate, remoteName, defaultRemoteBranch)) {
+      defaultCandidates.push(candidate)
+    } else {
+      otherCandidates.push(candidate)
     }
   }
-  return bestBranch ? metrics[bestBranch].baseSha : null
+
+  const defaultEvaluations = await Promise.all(defaultCandidates.map(evaluateCandidate))
+  const zeroAheadDefault = defaultEvaluations.find(
+    evaluation => evaluation.baseSha && evaluation.ahead === 0
+  )
+  if (zeroAheadDefault) {
+    return zeroAheadDefault.baseSha
+  }
+
+  // When running local-only with unfetched remote base branches, defer non-zero-ahead selection
+  // until shallow recovery settles and remote base branches can be probed safely.
+  if (localOnly && hasMissingBaseBranch) {
+    return null
+  }
+
+  const otherEvaluations = await Promise.all(otherCandidates.map(evaluateCandidate))
+  const allEvaluations = [...defaultEvaluations, ...otherEvaluations]
+  if (verifyShallowAncestry && allEvaluations.some(
+    evaluation => evaluation.hasShallowBoundary || !evaluation.baseSha || evaluation.ahead === null
+  )) {
+    return null
+  }
+
+  return selectBestBaseSha(allEvaluations, remoteName, defaultRemoteBranch)
 }
 
 function getPullRequestDiff (baseCommit, targetCommit, gitRoot) {
@@ -2099,6 +2792,330 @@ function getPullRequestDiff (baseCommit, targetCommit, gitRoot) {
     return
   }
   return getGitDiff(baseCommit, targetCommit, gitRoot)
+}
+
+/**
+ * @param {string} namesOutput
+ * @returns {string[]}
+ */
+function parseNameOnlyDiff (namesOutput) {
+  if (!namesOutput) return []
+  return namesOutput.split(/\r?\n/).filter(Boolean)
+}
+
+/**
+ * @param {string[]} changedFiles
+ * @returns {Record<string, number[]>}
+ */
+function buildFileLevelModifiedFiles (changedFiles) {
+  /** @type {Record<string, number[]>} */
+  const modifiedFiles = {}
+  for (const file of changedFiles) {
+    modifiedFiles[file] = [1]
+  }
+  return modifiedFiles
+}
+
+/**
+ * Resolves modified files for impacted tests detection using async Git commands,
+ * shortcut paths for merge commits and default-branch tips, granularity-aware diffs,
+ * and optional cross-process filesystem caching.
+ *
+ * @param {{
+ *   testEnvironmentMetadata: TestEnvironmentMetadata,
+ *   gitRoot: string | undefined,
+ *   testFramework?: string,
+ *   candidateFiles?: string[],
+ *   waitForGitHistoryRecovery?: () => Promise<void>,
+ *   getUserProvidedGitMetadata?: () => Record<string, string | undefined>,
+ * }} options
+ * @returns {Promise<Record<string, number[]>>}
+ */
+async function getModifiedFilesForCheckout ({
+  testEnvironmentMetadata,
+  gitRoot,
+  testFramework,
+  candidateFiles,
+  waitForGitHistoryRecovery,
+  getUserProvidedGitMetadata = getUserProviderGitMetadata,
+}) {
+  const isCustomCheckout = testEnvironmentMetadata[GIT_CHECKOUT_IS_CUSTOM] === 'true'
+  const userProvidedGitMetadata = getUserProvidedGitMetadata()
+  const diffMetadata = isCustomCheckout ? userProvidedGitMetadata : testEnvironmentMetadata
+  const {
+    [GIT_PULL_REQUEST_BASE_BRANCH]: pullRequestBaseBranch,
+    [GIT_PULL_REQUEST_BASE_BRANCH_SHA]: pullRequestBaseBranchSha,
+    [GIT_PULL_REQUEST_BASE_BRANCH_HEAD_SHA]: pullRequestBaseBranchHeadSha,
+    [GIT_COMMIT_HEAD_SHA]: commitHeadSha,
+  } = diffMetadata
+  const commitSha = testEnvironmentMetadata[GIT_COMMIT_SHA]
+  const branch = testEnvironmentMetadata[GIT_BRANCH]
+  const ciGitMergeCommitSha = isCustomCheckout ? undefined : testEnvironmentMetadata[CI_GIT_MERGE_COMMIT_SHA]
+  const targetCommit = commitHeadSha ||
+    (isCustomCheckout && validateGitCommitSha(commitSha) ? commitSha : undefined)
+  const isLineLevel = isLineLevelImpactedTestsFramework(testFramework)
+  const normalizedCandidateFiles = isLineLevel && Array.isArray(candidateFiles) && candidateFiles.length
+    ? [...new Set(candidateFiles)].sort()
+    : undefined
+  const hasExplicitBaseBranchOverride = Boolean(!isCustomCheckout &&
+    userProvidedGitMetadata?.[GIT_PULL_REQUEST_BASE_BRANCH])
+
+  const computeModifiedFiles = async () => {
+    let baseBranchSha = pullRequestBaseBranchSha
+    let diffTargetCommit = targetCommit
+    let remoteName
+    let sourceBranch
+    let defaultRemoteBranch
+    let skipStage1FetchCheck = false
+    let waitedForHistoryRecovery = false
+
+    const ensureShallowHistoryReady = async (knownShallow = false) => {
+      if (waitedForHistoryRecovery || typeof waitForGitHistoryRecovery !== 'function') return false
+      waitedForHistoryRecovery = true
+      const shallow = knownShallow ||
+        (typeof isShallowRepositoryAsync === 'function' && await isShallowRepositoryAsync(true, gitRoot))
+      if (shallow) {
+        try {
+          await waitForGitHistoryRecovery()
+        } catch {
+          // Proceed with local discovery even if git history recovery failed.
+        }
+        return true
+      }
+      return false
+    }
+
+    // Fast path 1: CI PR merge commit (e.g. GitHub Actions refs/pull/N/merge) where HEAD's first parent
+    // is the base branch tip and second parent is the PR head. Diffing firstParent..HEAD matches the PR changes
+    // without ls-remote or fetching the base branch ref.
+    if (
+      !baseBranchSha &&
+      !isCustomCheckout &&
+      !hasExplicitBaseBranchOverride &&
+      ciGitMergeCommitSha &&
+      commitSha &&
+      commitSha === ciGitMergeCommitSha
+    ) {
+      const parents = await getCommitParentsAsync(commitSha, gitRoot)
+      if (parents.length === 2) {
+        const [firstParent, secondParent] = parents
+        const headMatches = !commitHeadSha || secondParent === commitHeadSha
+        const baseMatches = !pullRequestBaseBranchHeadSha || firstParent === pullRequestBaseBranchHeadSha
+        if ((commitHeadSha || pullRequestBaseBranchHeadSha) && headMatches && baseMatches) {
+          baseBranchSha = firstParent
+          diffTargetCommit = commitSha
+        }
+      }
+    }
+
+    // Fast path 2: Non-PR run at the exact tip of the remote's default branch can skip candidate branch
+    // probing and fetches. When an explicit target commit matches the remote tip, the commit-to-commit diff
+    // is guaranteed empty; otherwise reuse remoteDefaultSha as baseBranchSha so Stage 1 still checks tracked
+    // working-tree edits locally without hitting the network.
+    if (!baseBranchSha && !pullRequestBaseBranch) {
+      remoteName = await getGitRemoteNameAsync(gitRoot)
+      ;[sourceBranch, defaultRemoteBranch] = await Promise.all([
+        getSourceBranchAsync(gitRoot),
+        getDefaultRemoteBranchAsync(remoteName, gitRoot),
+      ])
+      const isOnDefaultBranch = Boolean(
+        defaultRemoteBranch &&
+        (sourceBranch === defaultRemoteBranch ||
+          (sourceBranch === 'HEAD' && !isCustomCheckout &&
+            normalizeShortBranchName(branch, remoteName) === defaultRemoteBranch))
+      )
+      if (isOnDefaultBranch) {
+        const [headSha, remoteDefaultSha] = await Promise.all([
+          getRevParseAsync(diffTargetCommit || 'HEAD', gitRoot),
+          getRevParseAsync(`refs/remotes/${remoteName}/${defaultRemoteBranch}`, gitRoot),
+        ])
+        if (headSha && remoteDefaultSha && headSha === remoteDefaultSha) {
+          if (diffTargetCommit) {
+            return {}
+          }
+          baseBranchSha = remoteDefaultSha
+          skipStage1FetchCheck = true
+        }
+      }
+    }
+
+    if (!baseBranchSha) {
+      if (!remoteName) {
+        remoteName = await getGitRemoteNameAsync(gitRoot)
+      }
+      const canWaitForHistoryRecovery = !waitedForHistoryRecovery && typeof waitForGitHistoryRecovery === 'function'
+      const wasShallow = canWaitForHistoryRecovery &&
+        typeof isShallowRepositoryAsync === 'function' &&
+        await isShallowRepositoryAsync(true, gitRoot)
+      if (wasShallow) {
+        // Probe local history first without fetching (to avoid .git/shallow.lock contention)
+        // and only accept results whose commit range has no shallow boundary commits.
+        baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
+          remoteName,
+          sourceBranch,
+          currentBranch: isCustomCheckout ? undefined : branch,
+          defaultRemoteBranch,
+          localOnly: true,
+          verifyShallowAncestry: true,
+        })
+        if (!baseBranchSha) {
+          await ensureShallowHistoryReady(true)
+          baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
+            remoteName,
+            sourceBranch,
+            currentBranch: isCustomCheckout ? undefined : branch,
+            defaultRemoteBranch,
+          })
+        }
+      } else {
+        baseBranchSha = await getPullRequestBaseBranchAsync(pullRequestBaseBranch, gitRoot, {
+          remoteName,
+          sourceBranch,
+          currentBranch: isCustomCheckout ? undefined : branch,
+          defaultRemoteBranch,
+        })
+      }
+    }
+
+    if (!baseBranchSha) {
+      throw new Error('No modified tests could have been retrieved')
+    }
+
+    if (!skipStage1FetchCheck && !waitedForHistoryRecovery && typeof waitForGitHistoryRecovery === 'function') {
+      const neededCommits = [baseBranchSha, diffTargetCommit].filter(Boolean)
+      let hasAllLocal = false
+      if (typeof hasLocalGitObjectAsync === 'function') {
+        const localChecks = await Promise.all(neededCommits.map(commit => hasLocalGitObjectAsync(commit, gitRoot)))
+        hasAllLocal = localChecks.every(Boolean)
+      }
+      if (hasAllLocal) {
+        skipStage1FetchCheck = true
+      } else {
+        await ensureShallowHistoryReady()
+      }
+    }
+
+    // Stage 1: tree-only --name-only --no-renames diff triggers zero blob reads/fetches in partial clones.
+    let namesOutput
+    try {
+      namesOutput = await getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
+        nameOnly: true,
+        remoteName,
+        skipFetchCheck: skipStage1FetchCheck,
+        throwOnError: true,
+      })
+    } catch {
+      throw new Error('No modified tests could have been retrieved')
+    }
+
+    const changedFiles = parseNameOnlyDiff(namesOutput)
+    if (!changedFiles.length) {
+      return {}
+    }
+
+    if (!isLineLevel) {
+      return buildFileLevelModifiedFiles(changedFiles)
+    }
+
+    // Stage 2 (line-level frameworks only): run -U0 --no-renames, narrowed to candidate files when known.
+    if (normalizedCandidateFiles) {
+      const candidateSet = new Set(normalizedCandidateFiles)
+      const matchedFiles = changedFiles.filter(file => candidateSet.has(file))
+      if (!matchedFiles.length) {
+        return {}
+      }
+      const pathChunks = []
+      for (let i = 0; i < matchedFiles.length; i += GIT_DIFF_PATHS_CHUNK_SIZE) {
+        pathChunks.push(matchedFiles.slice(i, i + GIT_DIFF_PATHS_CHUNK_SIZE))
+      }
+      let chunkDiffs
+      try {
+        chunkDiffs = await Promise.all(pathChunks.map(paths =>
+          getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
+            paths,
+            remoteName,
+            skipFetchCheck: true,
+            throwOnError: true,
+          })
+        ))
+      } catch {
+        throw new Error('No modified tests could have been retrieved')
+      }
+      /** @type {Record<string, number[]>} */
+      const merged = {}
+      for (const chunkDiff of chunkDiffs) {
+        const chunkModified = getModifiedFilesFromDiff(chunkDiff)
+        if (chunkModified) {
+          Object.assign(merged, chunkModified)
+        }
+      }
+      return merged
+    }
+
+    let diff
+    try {
+      diff = await getGitDiffAsync(baseBranchSha, diffTargetCommit, gitRoot, {
+        remoteName,
+        skipFetchCheck: true,
+        throwOnError: true,
+      })
+    } catch {
+      throw new Error('No modified tests could have been retrieved')
+    }
+
+    return getModifiedFilesFromDiff(diff) || {}
+  }
+
+  const hasPinnedBaseSha = validateGitCommitSha(pullRequestBaseBranchSha)
+  const hasValidTargetCommit = !targetCommit || validateGitCommitSha(targetCommit)
+  let currentHeadSha = ''
+  let canUseFsCache = Boolean(isCacheEnabled() && commitSha && hasPinnedBaseSha && hasValidTargetCommit)
+  if (canUseFsCache && !targetCommit) {
+    const [hasWorkingTreeChanges, headSha] = await Promise.all([
+      hasWorkingTreeChangesAsync(gitRoot),
+      getRevParseAsync('HEAD', gitRoot),
+    ])
+    if (hasWorkingTreeChanges || !headSha) {
+      canUseFsCache = false
+    } else {
+      currentHeadSha = headSha
+    }
+  }
+  if (!canUseFsCache) {
+    return await computeModifiedFiles()
+  }
+
+  const cacheKey = buildCacheKey('modified-files', [
+    gitRoot ? path.resolve(gitRoot) : process.cwd(),
+    commitSha,
+    branch || '',
+    targetCommit || '',
+    currentHeadSha,
+    pullRequestBaseBranch || '',
+    pullRequestBaseBranchSha || '',
+    pullRequestBaseBranchHeadSha || '',
+    ciGitMergeCommitSha || '',
+    hasExplicitBaseBranchOverride,
+    isLineLevel ? 'line' : 'file',
+    normalizedCandidateFiles || null,
+  ])
+
+  return await new Promise((resolve, reject) => {
+    withCache(cacheKey, (activeCacheKey, done) => {
+      computeModifiedFiles().then(
+        modifiedFiles => {
+          if (activeCacheKey) {
+            writeToCache(activeCacheKey, modifiedFiles)
+          }
+          done(null, modifiedFiles)
+        },
+        err => done(err)
+      )
+    }, (err, modifiedFiles) => {
+      if (err) return reject(err)
+      resolve(modifiedFiles)
+    })
+  })
 }
 
 function getModifiedFilesFromDiff (diff) {
