@@ -65,6 +65,7 @@ const registry = [
     activate: /** @type {ActivationConfig} */ ({ setup: () => require('../../react-router') }),
     instrumentations: require('./instrumentations/react-router'),
   },
+  { instrumentations: require('./instrumentations/router') },
   { instrumentations: require('./instrumentations/vitest') },
   {
     activate: {
