@@ -660,5 +660,30 @@ describe('dependencies', () => {
 
       assert.deepStrictEqual(sentDependencies(), [[{ name: 'custom-module', version: '1.0.0' }]])
     })
+
+    describe('flush', () => {
+      beforeEach(() => {
+        global.setImmediate = () => ({ unref () {} })
+      })
+
+      it('should send every pending dependency right away, in batches of 2000', () => {
+        start()
+        for (let index = 0; index < 2001; index++) loadModule(`custom-module${index}`)
+
+        dependencies.flush()
+
+        assert.deepStrictEqual(sentDependencies().map(sent => sent.length), [2000, 1])
+      })
+
+      it('should send nothing without pending dependencies or after stop', () => {
+        start()
+        dependencies.flush()
+        loadModule('custom-module')
+        dependencies.stop()
+        dependencies.flush()
+
+        sinon.assert.notCalled(sendData)
+      })
+    })
   })
 })
