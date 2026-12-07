@@ -476,9 +476,11 @@ module.exports = {
       dep: true,
     },
     {
+      // No `version`: each langchain release keeps the @langchain/openai range it declares (~0.0.10 for 0.1, 1.x
+      // for 1.x), so every @langchain/core version is paired with a compatible @langchain/openai.
       name: '@langchain/openai',
-      versions: ['>=0.1'],
       dep: true,
+      forced: true,
     },
   ],
   '@langchain/anthropic': [
