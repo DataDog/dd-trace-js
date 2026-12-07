@@ -1,7 +1,7 @@
 'use strict'
 
 const log = require('./log')
-const { supportsServerlessTelemetryRetention } = require('./serverless')
+const { IS_STANDARD_AWS_LAMBDA, supportsServerlessTelemetryRetention } = require('./serverless')
 
 /**
  * @typedef {(done: () => void) => void} TelemetryFlusher
@@ -20,13 +20,14 @@ const postTraceTelemetryFlushers = new Set()
 
 /**
  * Registers a configured telemetry pipeline so serverless lifecycle retention
- * waits for its final export alongside trace delivery.
+ * waits for its final export alongside trace delivery. On standard Lambda, the
+ * Datadog Lambda library calls `flushAll` at the end of each invocation.
  * @param {TelemetryFlusher} flusher
  * @param {{ afterTrace?: boolean }} [options]
  * @returns {() => void} Removes this pipeline when its provider is replaced.
  */
 function registerTelemetryFlusher (flusher, options) {
-  if (!supportsServerlessTelemetryRetention()) return () => {}
+  if (!supportsServerlessTelemetryRetention() && !IS_STANDARD_AWS_LAMBDA) return () => {}
 
   const flushers = options?.afterTrace ? postTraceTelemetryFlushers : telemetryFlushers
   flushers.add(flusher)

@@ -122,6 +122,47 @@ describe('flushServerlessTelemetry', () => {
 
     assert.strictEqual(done, 1)
   })
+
+  describe('on AWS Lambda', () => {
+    const env = ['VERCEL', 'AWS_LAMBDA_FUNCTION_NAME', 'AWS_LAMBDA_INITIALIZATION_TYPE']
+    const original = Object.fromEntries(env.map(key => [key, process.env[key]]))
+
+    beforeEach(() => {
+      delete process.env.VERCEL
+      process.env.AWS_LAMBDA_FUNCTION_NAME = 'my-function'
+    })
+
+    afterEach(() => {
+      for (const key of env) {
+        if (original[key] === undefined) delete process.env[key]
+        else process.env[key] = original[key]
+      }
+    })
+
+    it('flushes registered pipelines on standard Lambda', () => {
+      process.env.AWS_LAMBDA_INITIALIZATION_TYPE = 'on-demand'
+      const { flush } = getServerlessModulesFresh()
+      let flushed = 0
+      let done = 0
+
+      flush.registerTelemetryFlusher(callback => { flushed++; callback() })
+      flush.flushServerlessTelemetry(() => { done++ })
+
+      assert.strictEqual(flushed, 1)
+      assert.strictEqual(done, 1)
+    })
+
+    it('does not register pipelines on Lambda Managed Instances', () => {
+      process.env.AWS_LAMBDA_INITIALIZATION_TYPE = 'lambda-managed-instances'
+      const { flush } = getServerlessModulesFresh()
+      let flushed = 0
+
+      flush.registerTelemetryFlusher(callback => { flushed++; callback() })
+      flush.flushServerlessTelemetry(() => {})
+
+      assert.strictEqual(flushed, 0)
+    })
+  })
 })
 
 describe('enableGCPPubSubPushSubscription', () => {
