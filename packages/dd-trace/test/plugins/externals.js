@@ -476,11 +476,9 @@ module.exports = {
       dep: true,
     },
     {
-      // The recorded cassettes match the OpenAI/JS 4.x request shape. Remove when they cover newer request formats.
       name: '@langchain/openai',
-      version: '0.0.34',
+      versions: ['>=0.1'],
       dep: true,
-      forced: true,
     },
   ],
   '@langchain/anthropic': [
