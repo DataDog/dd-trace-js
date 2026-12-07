@@ -16,11 +16,14 @@ const self = module.exports = {
     if (sourceMapURL.startsWith('data:')) {
       return loadInlineSourceMap(sourceMapURL)
     }
+    // The pathname of a file URL isn't a file path: it keeps percent-encoding, and on Windows it starts with `/C:/`
     const dir = dirname(fileURLToPath(url))
     const path = resolve(dir, sourceMapURL)
     if (cache.has(path)) {
       return cache.get(path)
     }
+    // Key the fallback by reference, not literal path: `a%2Fb/../x.map` and `x.map` resolve to the same literal
+    // path but decode to different files.
     const fallbackKey = `${dir}\0${sourceMapURL}`
     if (cache.has(fallbackKey)) {
       return cache.get(fallbackKey)
