@@ -26,6 +26,9 @@
 /packages/dd-trace/test/fixtures/esm/ @DataDog/lang-platform-js
 
 # AppSec
+/.agents/skills/appsec/ @DataDog/asm-js
+/.claude/skills/appsec @DataDog/asm-js
+/.cursor/skills/appsec @DataDog/asm-js
 /benchmark/sirun/appsec/ @DataDog/asm-js
 /benchmark/sirun/appsec-waf/ @DataDog/asm-js
 /benchmark/sirun/appsec-iast/ @DataDog/asm-js
