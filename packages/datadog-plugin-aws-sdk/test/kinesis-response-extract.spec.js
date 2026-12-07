@@ -53,8 +53,14 @@ describe('Kinesis plugin responseExtract', () => {
       'getRecords',
       { Records: [{ Data: Buffer.from('not-json-binary-payload') }] }
     )
+    const malformed = plugin.responseExtract(
+      {},
+      'getRecords',
+      { Records: [{ Data: Buffer.from('{not valid json') }] }
+    )
 
     assert.strictEqual(result, undefined)
+    assert.strictEqual(malformed, undefined)
     assert.strictEqual(errorStub.called, false)
   })
 
