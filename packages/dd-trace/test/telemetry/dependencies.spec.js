@@ -594,6 +594,16 @@ describe('dependencies', () => {
       assert.deepStrictEqual(sentDependencies(), [[{ name: 'custom-module', version: '1.0.0', metadata: [] }]])
     })
 
+    it('should report empty metadata for dependencies detected in the same tick it is enabled', async () => {
+      global.setImmediate = originalSetImmediate
+      start()
+      loadModule('custom-module')
+      dependencies.enableMetadata()
+      await new Promise(resolve => setImmediate(resolve))
+
+      assert.deepStrictEqual(sentDependencies(), [[{ name: 'custom-module', version: '1.0.0', metadata: [] }]])
+    })
+
     it('should send only the updated dependency, with its complete current metadata', () => {
       dependencies.enableMetadata()
       start()
