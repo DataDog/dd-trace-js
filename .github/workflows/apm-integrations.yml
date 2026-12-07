@@ -1116,6 +1116,9 @@ jobs:
       PLUGINS: oracledb
       SERVICES: oracledb
       DD_INJECT_FORCE: "true"
+      # oracledb 26.1.0 requires Node.js 18.12 or later, and this job runs on the eol Node.js release. Remove the
+      # cap when the job moves to Node.js 18.12 or later.
+      PACKAGE_VERSION_RANGE: ">=5 <26.1.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/testagent/start
