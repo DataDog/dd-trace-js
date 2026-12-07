@@ -5,8 +5,9 @@ const log = require('./log')
 let hasWarned = false
 
 /**
-@param {unknown} value
-@param {string} key */
+ * @param {unknown} value
+ * @param {string} key
+ */
 function stringifyTagValue (value, key) {
   const text = String(value)
   if (!hasWarned && text === '[object Object]' && typeof value !== 'string') {
