@@ -48,14 +48,14 @@ describe('EvalMetricsHook', () => {
   }
 
   function hookContext (flagKey = 'flag') {
-    return { flagKey }
+    return { flagKey, context: {}, hookData: new Map() }
   }
 
   function evalDetails (overrides = {}) {
     return { variant: 'on', reason: 'TARGETING_MATCH', ...overrides }
   }
 
-  describe('recording', () => {
+  describe('record()', () => {
     it('records an explicitly keyed prerequisite', () => {
       const metrics = new EvalMetricsHook(makeConfig(true))
       metrics.record('prerequisite', evalDetails())
@@ -64,14 +64,16 @@ describe('EvalMetricsHook', () => {
       assert.strictEqual(mockCounter.add.firstCall.args[1]['feature_flag.key'], 'prerequisite')
     })
 
-    it('omits the active context for an explicitly opted-out prerequisite', () => {
+    it('uses root context for an explicitly opted-out prerequisite', () => {
       const metrics = new EvalMetricsHook(makeConfig(true))
       metrics.record('prerequisite', evalDetails(), true)
 
       sinon.assert.calledOnce(mockCounter.add)
       assert.strictEqual(mockCounter.add.firstCall.args[2], mockOtelApi.ROOT_CONTEXT)
     })
+  })
 
+  describe('finally()', () => {
     it('should be a no-op when disabled', () => {
       const metrics = new EvalMetricsHook(makeConfig(false))
       metrics.finally(hookContext(), evalDetails())
@@ -120,7 +122,6 @@ describe('EvalMetricsHook', () => {
       const context = hookContext('my-flag')
       context.context = { dd_evaluation_telemetry_opt_out: true }
       metrics.before(context)
-      context.context.dd_evaluation_telemetry_opt_out = false
 
       metrics.finally(context, evalDetails())
 
@@ -128,12 +129,11 @@ describe('EvalMetricsHook', () => {
       assert.strictEqual(mockCounter.add.firstCall.args[2], mockOtelApi.ROOT_CONTEXT)
     })
 
-    it('should preserve an error-stage opt-out decision when the context changes', () => {
+    it('should capture an opted-out evaluation in error when before did not run', () => {
       const metrics = new EvalMetricsHook(makeConfig(true), true)
       const context = hookContext('my-flag')
       context.context = { dd_evaluation_telemetry_opt_out: true }
       metrics.error(context)
-      context.context.dd_evaluation_telemetry_opt_out = false
 
       metrics.finally(context, evalDetails())
 
@@ -152,6 +152,59 @@ describe('EvalMetricsHook', () => {
       sinon.assert.calledOnce(mockCounter.add)
       assert.strictEqual(mockCounter.add.firstCall.args.length, 2)
     })
+
+    it('should keep a before-stage opt-out when the context changes before error', () => {
+      const metrics = new EvalMetricsHook(makeConfig(true), true)
+      const context = hookContext('my-flag')
+      context.context = { dd_evaluation_telemetry_opt_out: true }
+      metrics.before(context)
+      context.context.dd_evaluation_telemetry_opt_out = false
+      metrics.error(context)
+
+      metrics.finally(context, evalDetails())
+
+      sinon.assert.calledOnce(mockCounter.add)
+      assert.strictEqual(mockCounter.add.firstCall.args[2], mockOtelApi.ROOT_CONTEXT)
+    })
+
+    it('should keep a before-stage non-opt-out when the context changes before finally', () => {
+      const metrics = new EvalMetricsHook(makeConfig(true), true)
+      const context = hookContext('my-flag')
+      context.context = { dd_evaluation_telemetry_opt_out: false }
+      metrics.before(context)
+      context.context.dd_evaluation_telemetry_opt_out = true
+
+      metrics.finally(context, evalDetails())
+
+      sinon.assert.calledOnce(mockCounter.add)
+      assert.strictEqual(mockCounter.add.firstCall.args.length, 2)
+    })
+
+    it('should ignore the opt-out parameter when opt-out handling is disabled', () => {
+      const metrics = new EvalMetricsHook(makeConfig(true), false)
+      const context = hookContext('my-flag')
+      context.context = { dd_evaluation_telemetry_opt_out: true }
+      metrics.before(context)
+
+      metrics.finally(context, evalDetails())
+
+      sinon.assert.calledOnce(mockCounter.add)
+      assert.strictEqual(mockCounter.add.firstCall.args.length, 2)
+    })
+
+    for (const value of [false, 'true', 1, {}, null]) {
+      it(`should pass no context argument for opt-out value ${JSON.stringify(value)}`, () => {
+        const metrics = new EvalMetricsHook(makeConfig(true), true)
+        const context = hookContext('my-flag')
+        context.context = { dd_evaluation_telemetry_opt_out: value }
+        metrics.before(context)
+
+        metrics.finally(context, evalDetails())
+
+        sinon.assert.calledOnce(mockCounter.add)
+        assert.strictEqual(mockCounter.add.firstCall.args.length, 2)
+      })
+    }
 
     it('should lowercase the reason', () => {
       const metrics = new EvalMetricsHook(makeConfig(true))

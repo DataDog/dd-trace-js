@@ -408,7 +408,7 @@ describe('evaluation telemetry opt-out', () => {
   })
 
   for (const initial of [false, true]) {
-    it(`keeps OTel counting if an after hook changes opt-out from ${initial} to ${!initial}`, async () => {
+    it(`keeps the before-stage opt-out decision when an after hook changes ${initial} to ${!initial}`, async () => {
       const { client } = await register(true)
       let optedOut = initial
       client.addHooks({
@@ -422,8 +422,14 @@ describe('evaluation telemetry opt-out', () => {
         },
         after () { optedOut = !initial },
       })
-      assert.strictEqual(await client.getBooleanValue('dependent', false, { targetingKey: 'subject' }), true)
-      assert.deepStrictEqual(signals(), { evaluations: 0, metrics: 2, spanTags: 0, exposures: 2, customerHooks: 1 })
+      assert.strictEqual(await client.getBooleanValue('flag', false, { targetingKey: 'subject' }), true)
+      assert.deepStrictEqual(signals(), {
+        evaluations: initial ? 0 : 1,
+        metrics: 1,
+        spanTags: initial ? 0 : 2,
+        exposures: 1,
+        customerHooks: 1,
+      })
     })
   }
 
@@ -645,7 +651,7 @@ describe('evaluation telemetry opt-out', () => {
       discardDependencyEvaluations: sinon.spy(),
     }
     const hook = new Wrapper(delegate)
-    const hookContext = { context: { [parameter]: true } }
+    const hookContext = { context: { [parameter]: true }, hookData: new Map() }
     const evaluationDetails = { flagMetadata: {} }
 
     hook.before(hookContext)

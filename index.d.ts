@@ -834,7 +834,7 @@ declare namespace tracer {
     featureFlags?: {
       /**
        * Allow boolean true in dd_evaluation_telemetry_opt_out to suppress evaluation events and span tags.
-       * The aggregate feature_flag.evaluations OpenTelemetry metric remains active without trace-correlated exemplars.
+       * With OpenTelemetry metrics enabled, feature_flag.evaluations still counts opted-out evaluations (root context).
        * The attribute remains available to targeting rules and exposure reporting.
        * Enabling this option does not change exposure events or flag evaluation results.
        * Captured when the provider is constructed.
