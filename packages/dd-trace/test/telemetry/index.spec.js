@@ -1386,6 +1386,80 @@ describe('AVM OSS', () => {
   })
 })
 
+describe('Telemetry runtime detection', () => {
+  let clock
+  let versionsStub
+
+  beforeEach(() => {
+    clock = sinon.useFakeTimers({
+      toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    })
+  })
+
+  afterEach(() => {
+    versionsStub?.restore()
+    versionsStub = undefined
+    clock.restore()
+  })
+
+  function captureApplication () {
+    let capturedApplication
+    const telemetry = proxyquire('../../src/telemetry/telemetry', {
+      '../exporters/common/docker': {
+        id () {
+          return 'test docker id'
+        },
+      },
+      './send-data': {
+        sendData (config, application, host, reqType) {
+          if (reqType === 'app-started') {
+            capturedApplication = application
+          }
+        },
+      },
+    })
+
+    telemetry.start({
+      telemetry: {
+        DD_INSTRUMENTATION_TELEMETRY_ENABLED: true,
+        DD_TELEMETRY_HEARTBEAT_INTERVAL: DEFAULT_HEARTBEAT_INTERVAL,
+        DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
+      },
+      hostname: 'localhost',
+      port: 0,
+      service: 'test service',
+      version: '1.2.3-beta4',
+      appsec: { DD_APPSEC_ENABLED: false, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
+      profiling: { DD_PROFILING_ENABLED: 'false' },
+      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
+      env: 'preprod',
+      tags: { 'runtime-id': '1a2b3c' },
+    }, { _pluginsByName: {} })
+
+    return capturedApplication
+  }
+
+  it('reports nodejs runtime by default', () => {
+    const application = captureApplication()
+
+    assert.strictEqual(application.language_name, 'nodejs')
+    assert.strictEqual(application.language_version, process.versions.node)
+    assert.strictEqual(application.runtime_name, 'nodejs')
+    assert.strictEqual(application.runtime_version, process.versions.node)
+  })
+
+  it('reports bun runtime when process.versions.bun is set', () => {
+    versionsStub = sinon.stub(process, 'versions').value({ ...process.versions, bun: '1.4.4' })
+
+    const application = captureApplication()
+
+    assert.strictEqual(application.language_name, 'nodejs')
+    assert.strictEqual(application.language_version, process.versions.node)
+    assert.strictEqual(application.runtime_name, 'bun')
+    assert.strictEqual(application.runtime_version, '1.4.4')
+  })
+})
+
 async function testSeq (seqId, reqType, validatePayload) {
   while (traceAgent.reqs.length < seqId) {
     await once(traceAgent, 'handled-req')
@@ -1435,6 +1509,8 @@ async function testSeq (seqId, reqType, validatePayload) {
       tracer_version: tracerVersion,
       language_name: 'nodejs',
       language_version: process.versions.node,
+      runtime_name: 'nodejs',
+      runtime_version: process.versions.node,
     },
     host,
   })
