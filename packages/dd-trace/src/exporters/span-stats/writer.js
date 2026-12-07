@@ -12,13 +12,11 @@ class Writer extends BaseWriter {
   #config
 
   /**
-   * @param {Pick<import('../../config/config-base'), 'url'> & {
-   *   deliveryTracker?: import('../../serverless/telemetry-delivery-tracker')
-   * }} options
-   * @param {Pick<import('../../config/config-base'), 'url'>} [config]
+   * @param {Pick<import('../../config/config-base'), 'url'>} config
+   * @param {import('../../serverless/telemetry-delivery-tracker')} [deliveryTracker]
    */
-  constructor (options, config = options) {
-    super(/** @type {ConstructorParameters<typeof BaseWriter>[0]} */ (options))
+  constructor (config, deliveryTracker) {
+    super(/** @type {ConstructorParameters<typeof BaseWriter>[0]} */ ({ url: config.url, deliveryTracker }))
     this.#config = config
     this._encoder = new SpanStatsEncoder(this)
   }

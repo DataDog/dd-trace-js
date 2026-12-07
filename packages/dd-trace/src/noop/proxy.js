@@ -42,10 +42,6 @@ class NoopProxy {
     return this
   }
 
-  setUrl () {
-    return this
-  }
-
   profilerStarted () {
     return Promise.resolve(false)
   }
@@ -74,6 +70,10 @@ class NoopProxy {
     options ||= {}
 
     return this._tracer.wrap(name, options, fn)
+  }
+
+  setUrl () {
+    return this
   }
 
   startSpan () {

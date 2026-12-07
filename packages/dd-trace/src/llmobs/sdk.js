@@ -54,8 +54,6 @@ class LLMObs extends NoopLLMObs {
 
   #getOpenFeatureProvider
 
-  #llmobsModule
-
   /**
    * @param {import('../tracer')} tracer - Tracer instance
    * @param {import('./index')} llmobsModule - LLMObs module instance
@@ -68,7 +66,7 @@ class LLMObs extends NoopLLMObs {
 
     this._config = config
 
-    this.#llmobsModule = llmobsModule
+    this._llmobsModule = llmobsModule
     this._tagger = new LLMObsTagger(config)
     this.#getOpenFeatureProvider = getOpenFeatureProvider
   }
@@ -121,7 +119,7 @@ class LLMObs extends NoopLLMObs {
       llmobs: { enabled: true, mlApp: options.mlApp, agentlessEnabled: options.agentlessEnabled },
     })
     if (this._config.DD_TRACE_ENABLED !== false) {
-      this.#llmobsModule.enable(this._config)
+      this._llmobsModule.enable(this._config)
     }
   }
 
@@ -139,7 +137,7 @@ class LLMObs extends NoopLLMObs {
     logger.debug('Disabling LLMObs')
 
     this._config.setProgrammaticConfig({ llmobs: { enabled: false } })
-    this.#llmobsModule.disable()
+    this._llmobsModule.disable()
   }
 
   trace (options = {}, fn) {

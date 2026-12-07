@@ -61,7 +61,7 @@ describe('span-stats writer', () => {
   describe('flush', () => {
     it('uses the current Agent configuration on later sends', () => {
       const config = { url }
-      writer = new Writer({ url }, config)
+      writer = new Writer(config)
       encoder.count.returns(1)
       writer.flush()
       config.url = new URL('unix:///tmp/updated-agent.socket')
@@ -89,7 +89,7 @@ describe('span-stats writer', () => {
 
     it('routes encoder-triggered flushes through the configured delivery tracker', () => {
       const deliveryTracker = { track: sinon.stub().callsFake((flush, done) => flush(done)) }
-      writer = new Writer({ url, deliveryTracker })
+      writer = new Writer({ url }, deliveryTracker)
       encoder.count.returns(1)
       encoder.encode.callsFake(() => writer.flush())
 

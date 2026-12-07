@@ -304,14 +304,20 @@ class Config extends ConfigBase {
   }
 
   /**
-   * @param {TracerOptions} options
+   * @param {TracerOptions | NonNullable<TracerOptions['llmobs']>} options
    * @param {string} [root]
+   * @param {boolean} [clearUndefined] Record explicit runtime clears for rollback.
    */
-  #applyOptions (options, root = '') {
+  #applyOptions (options, root = '', clearUndefined = false) {
     for (const [name, value] of Object.entries(options)) {
       const fullName = root ? `${root}.${name}` : name
       let entry = optionsTable[fullName]
-      if (entry?.nestedProperties) {
+      if (!entry) {
+        log.warn('Unknown option %s with value %o', fullName, value)
+        continue
+      }
+
+      if (entry.nestedProperties) {
         let matched = false
         if (typeof value === 'object' && value !== null) {
           for (const nestedProperty of entry.nestedProperties) {
@@ -319,7 +325,7 @@ class Config extends ConfigBase {
             // Defining an option that receives an object as value may not contain a property that is also
             // potentially a nested property!
             if (Object.hasOwn(value, nestedProperty)) {
-              this.#applyOptions(value, fullName)
+              this.#applyOptions(value, fullName, clearUndefined)
               matched = true
               break
             }
@@ -335,42 +341,28 @@ class Config extends ConfigBase {
             // TracePropagationStyle is special. It is a single option that is used to set both inject and extract.
             // TODO: Consider what to do with this later
             // @ts-expect-error - Difficult to type this correctly.
-            this.#applyOptions({ inject: value, extract: value }, 'tracePropagationStyle')
+            this.#applyOptions({ inject: value, extract: value }, 'tracePropagationStyle', clearUndefined)
           } else {
             log.warn('Unknown option %s with value %o', fullName, value)
           }
           continue
         }
       }
-      if (entry === undefined || value !== undefined) {
-        this.#applyOption(fullName, value, entry)
+      const property = entry.property
+      if (value === undefined) {
+        if (clearUndefined) setAndTrack(this, property, value, value, 'code')
+        continue
       }
-    }
-  }
 
-  /**
-   * @param {string} name
-   * @param {unknown} value
-   * @param {ConfigurationOption | undefined} entry
-   */
-  #applyOption (name, value, entry) {
-    if (entry === undefined) {
-      log.warn('Unknown option %s with value %o', name, value)
-      return
+      const coerced = programmaticTypeCoercions[entry.type](value)
+      if (coerced === undefined) {
+        warnInvalidValue(value, fullName, 'code', `Invalid ${entry.type} input`)
+      }
+      const transformed = coerced !== undefined && entry.transformer
+        ? entry.transformer(coerced, fullName, 'code')
+        : coerced
+      applyParsedValue(this, property, transformed, value, 'code')
     }
-    if (value === undefined) {
-      setAndTrack(this, entry.property, value, value, 'code')
-      return
-    }
-
-    const coerced = programmaticTypeCoercions[entry.type](value)
-    if (coerced === undefined) {
-      warnInvalidValue(value, name, 'code', `Invalid ${entry.type} input`)
-    }
-    const transformed = coerced !== undefined && entry.transformer
-      ? entry.transformer(coerced, name, 'code')
-      : coerced
-    applyParsedValue(this, entry.property, transformed, value, 'code')
   }
 
   /**
@@ -405,10 +397,7 @@ class Config extends ConfigBase {
     }
     if (options.llmobs !== undefined) {
       const { enabled, ...values } = options.llmobs
-      for (const [name, value] of Object.entries(values)) {
-        const fullName = `llmobs.${name}`
-        this.#applyOption(fullName, value, optionsTable[fullName])
-      }
+      this.#applyOptions(values, 'llmobs', true)
       if (enabled !== undefined) setAndTrack(this, 'llmobs.DD_LLMOBS_ENABLED', enabled, enabled, 'code')
     }
     this.#applyCalculated()

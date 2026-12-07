@@ -9,7 +9,7 @@ class SpanStatsExporter {
 
   constructor (config) {
     this.#serverlessDeliveryTracker = createServerlessDeliveryTracker()
-    this._writer = new Writer({ url: config.url, deliveryTracker: this.#serverlessDeliveryTracker }, config)
+    this._writer = new Writer(config, this.#serverlessDeliveryTracker)
   }
 
   export (payload, done) {
