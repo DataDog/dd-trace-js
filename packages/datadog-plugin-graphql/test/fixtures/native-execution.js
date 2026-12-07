@@ -182,6 +182,11 @@ describe('GraphQL.js native execution entry points', () => {
     assert.ok(instrumented.errors[0].originalError instanceof TypeError)
     assert.strictEqual(native.errors[0].message, 'resolveFn is not a function')
     // GraphQL wraps the resolver when graphql:resolve has a subscriber, so its own error names the wrapped function.
-    assert.strictEqual(instrumented.errors[0].message, 'originalResolveFn is not a function')
+    // Without process.getBuiltinModule (Node 18) GraphQL has no native channels and never wraps.
+    const wrapped = typeof process.getBuiltinModule === 'function'
+    assert.strictEqual(
+      instrumented.errors[0].message,
+      wrapped ? 'originalResolveFn is not a function' : 'resolveFn is not a function'
+    )
   })
 })
