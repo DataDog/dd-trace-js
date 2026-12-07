@@ -108,19 +108,23 @@ describe('spanFormat', () => {
       spanFormat = proxyquire('../src/span_format', { './tag-value': stringifyTagValue })
     })
 
-    it('warns once across repeated spans and different text tag keys', () => {
+    it('warns once per text tag key across repeated spans', () => {
       spanContext._tags[ERROR_MESSAGE] = { code: 'failed' }
       spanContext._tags[ERROR_STACK] = [{}]
       spanContext._tags['http.status_code'] = {}
 
       trace = spanFormat(span)
       spanFormat(span)
-      spanContext2._tags = { [ERROR_TYPE]: {} }
+      spanContext2._tags = { [ERROR_MESSAGE]: {}, [ERROR_TYPE]: {} }
       span.context.returns(spanContext2)
       spanFormat(span)
 
-      sinon.assert.calledOnce(warn)
-      assert.strictEqual(warn.firstCall.args[1], ERROR_MESSAGE)
+      assert.deepStrictEqual(warn.args.map(([, key]) => key).sort(), [
+        ERROR_MESSAGE,
+        ERROR_STACK,
+        ERROR_TYPE,
+        'http.status_code',
+      ])
       assert.strictEqual(trace.meta[ERROR_MESSAGE], '[object Object]')
       assert.strictEqual(trace.meta[ERROR_STACK], '[object Object]')
       assert.strictEqual(trace.meta['http.status_code'], '[object Object]')
@@ -193,7 +197,7 @@ describe('spanFormat', () => {
       assert.strictEqual(spanFormat(span).meta[ERROR_MESSAGE], 'failed')
     })
 
-    it('sets the warning flag before a logger can re-enter formatting', () => {
+    it('records the warning before a logger can re-enter formatting', () => {
       spanContext._tags[ERROR_MESSAGE] = {}
       warn = sinon.spy(() => spanFormat(span))
       const stringifyTagValue = proxyquire('../src/tag-value', { './log': { warn } })

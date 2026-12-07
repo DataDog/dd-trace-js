@@ -2,7 +2,8 @@
 
 const log = require('./log')
 
-let hasWarned = false
+/** @type {Set<string> | undefined} */
+let warnedKeys
 
 /**
  * @param {unknown} value
@@ -10,9 +11,12 @@ let hasWarned = false
  */
 function stringifyTagValue (value, key) {
   const text = String(value)
-  if (!hasWarned && text === '[object Object]' && typeof value !== 'string') {
-    hasWarned = true
-    log.warn('Tag "%s" was converted to "[object Object]". Pass a string or use a meaningful string conversion.', key)
+  if (text === '[object Object]' && typeof value !== 'string') {
+    warnedKeys ??= new Set()
+    if (!warnedKeys.has(key)) {
+      warnedKeys.add(key)
+      log.warn('Tag "%s" was converted to "[object Object]". Pass a string or use a meaningful string conversion.', key)
+    }
   }
   return text
 }
