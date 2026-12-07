@@ -1,6 +1,5 @@
 'use strict'
 
-const { normalizeRouteSegment } = require('../../dd-trace/src/http-resource')
 const web = require('../../dd-trace/src/plugins/util/web')
 const WebPlugin = require('../../datadog-plugin-web/src')
 const analyticsSampler = require('../../dd-trace/src/analytics_sampler')
@@ -15,7 +14,8 @@ class RouterPlugin extends WebPlugin {
   constructor (...args) {
     super(...args)
 
-    this.addSub(`apm:${this.constructor.id}:middleware:enter`, ({ req, name, route }) => {
+    this.addSub(`apm:${this.constructor.id}:middleware:enter`, message => {
+      const { req, name, route, routeSelected, preserveSamplingRoute } = message
       // One ALS hop covers both the parent-span fallback (when no
       // per-request context exists yet) and the `storeStack` push below.
       // The previous shape paid an ALS read inside `#getStoreSpan` and a
@@ -42,7 +42,8 @@ class RouterPlugin extends WebPlugin {
       this.enter(span, store)
 
       web.patch(req)
-      web.setRoute(req, context.route)
+      const selected = preserveSamplingRoute ? web.getContext(req)?.samplingRouteSelected : routeSelected
+      web.setRoute(req, context.route, selected)
     })
 
     this.addSub(`apm:${this.constructor.id}:middleware:next`, ({ req }) => {
@@ -124,7 +125,9 @@ class RouterPlugin extends WebPlugin {
   }
 
   #updateContext (req, context, route, span) {
-    route = normalizeRouteSegment(route)
+    if (!route || route === '/' || route === '*') {
+      route = ''
+    }
 
     if (context) {
       context.stack.push(route)

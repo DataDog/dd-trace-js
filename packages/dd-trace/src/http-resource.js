@@ -1,74 +1,49 @@
 'use strict'
 
-const { HTTP_ROUTE, RESOURCE_NAME } = require('../../../ext/tags')
-const {
-  INSTRUMENTATION_HTTP_RESOURCE,
-  isInstrumentationOwnedResource,
-  otelHttpResourceName,
-} = require('./plugins/util/http-otel-semantics')
+const { HTTP_ROUTE } = require('../../../ext/tags')
 
 /** @typedef {import('./opentracing/span_context')} DatadogSpanContext */
-/** @typedef {{ readSamplingRoute: (displayedRoute: string | undefined) => string | false | undefined }} RouteReader */
 /**
  * @typedef {{
  *   req: { method: string },
- *   config: { DD_TRACE_OTEL_SEMANTICS_ENABLED?: boolean },
- *   paths: string[],
- *   generatedRoute?: string,
- *   samplingRouteReader?: RouteReader,
+ *   paths: Array<string | false | undefined>,
+ *   samplingRouteSelected?: boolean
  * }} HttpResourceSource
  */
 
-/** @type {WeakMap<DatadogSpanContext, WeakRef<HttpResourceSource>> | undefined} */
-let sources
+/** @type {WeakMap<DatadogSpanContext, WeakRef<HttpResourceSource>>} */
+const samplingSources = new WeakMap()
+
+/**
+ * @param {string} method
+ * @param {string | false | null} [route]
+ */
+function httpResourceName (method, route) {
+  return route ? `${method} ${route}` : method
+}
+
+/** @param {Array<string | false | undefined>} paths */
+function joinRoute (paths) {
+  return paths.length > 1 ? paths.join('') : paths[0]
+}
+
+/** @param {DatadogSpanContext} context */
+function getSamplingResource (context) {
+  const source = samplingSources.get(context)?.deref()
+  if (!source?.samplingRouteSelected) return
+
+  const route = context.hasTag(HTTP_ROUTE) ? context.getTag(HTTP_ROUTE) : joinRoute(source.paths)
+  return httpResourceName(source.req.method, route)
+}
 
 /**
  * @param {DatadogSpanContext} context
  * @param {HttpResourceSource} source
  */
 function trackSamplingContext (context, source) {
-  sources ??= new WeakMap()
-  sources.set(context, new WeakRef(source))
-}
-
-/**
- * @param {string} method
- * @param {string} [route]
- */
-function httpResourceName (method, route) {
-  return route ? method + ' ' + route : method
-}
-
-/** @param {string[]} paths */
-function joinRoute (paths) {
-  return paths.length > 1 ? paths.join('') : paths[0]
-}
-
-/** @param {string | false | undefined} route */
-function normalizeRouteSegment (route) {
-  return !route || route === '/' || route === '*' ? '' : route
-}
-
-/** @param {DatadogSpanContext} context */
-function getSamplingResource (context) {
-  const resource = context.getTag(RESOURCE_NAME)
-  const source = sources?.get(context)?.deref()
-  if (!source?.samplingRouteReader) return resource
-
-  const { config, generatedRoute, paths, req, samplingRouteReader } = source
-  const otel = config.DD_TRACE_OTEL_SEMANTICS_ENABLED
-  if (resource && (!otel || !isInstrumentationOwnedResource(resource, context.getTag(INSTRUMENTATION_HTTP_RESOURCE)))) {
-    return resource
+  if (!samplingSources.has(context)) {
+    samplingSources.set(context, new WeakRef(source))
   }
-
-  const taggedRoute = context.getTag(HTTP_ROUTE)
-  const route = typeof taggedRoute === 'string' && taggedRoute !== generatedRoute
-    ? taggedRoute
-    : samplingRouteReader.readSamplingRoute(joinRoute(paths))
-
-  if (route === false) return
-  if (route === undefined) return resource
-  return otel ? otelHttpResourceName(req.method, route) : httpResourceName(req.method, route)
 }
 
-module.exports = { getSamplingResource, httpResourceName, joinRoute, normalizeRouteSegment, trackSamplingContext }
+module.exports = { getSamplingResource, httpResourceName, joinRoute, trackSamplingContext }

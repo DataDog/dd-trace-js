@@ -1,10 +1,11 @@
 'use strict'
 
-const { isProxy } = require('node:util').types
+const { createRequire } = require('node:module')
+const { join } = require('node:path')
+const { isProxy } = require('node:util/types')
 
 const shimmer = require('../../datadog-shimmer')
 const { addHook, channel, createErrorPublisher } = require('./helpers/instrument')
-const { routerMiddleware, middlewareRoute } = require('./helpers/koa-router-metadata')
 
 const enterChannel = channel('apm:koa:middleware:enter')
 const exitChannel = channel('apm:koa:middleware:exit')
@@ -15,23 +16,56 @@ const handleChannel = channel('apm:koa:request:handle')
 const routeChannel = channel('apm:koa:request:route')
 const publishError = createErrorPublisher(errorChannel)
 
-/** @type {WeakMap<Function, unknown>} */
+const originals = new WeakMap()
+const unknownComposer = Symbol('unknown Koa composer')
+const customCompositions = new WeakSet()
+const finalAppStages = new WeakSet()
+const layerBlocks = new WeakMap()
 const allowedMethodsOptions = new WeakMap()
 const defaultAllowedMethodsOptions = {}
 const allowedMethodsErrors = ['notImplemented', 'methodNotAllowed']
-/** @type {WeakMap<Function, Function[]>} */
-const callbackStacks = new WeakMap()
 
-channel('tracing:orchestrion:koa:callback:end').subscribe(({ handleRequest, stack }) => {
-  callbackStacks.set(handleRequest, stack)
-})
+function wrapCallback (callback, defaultCompose) {
+  return function callbackWithTrace (...args) {
+    const customCompose = 'compose' in this &&
+      Object.getOwnPropertyDescriptor(this, 'compose')?.value !== defaultCompose
+    const handleRequest = callback.apply(this, args)
 
-for (const name of ['koa-router', '@koa/router']) {
-  channel(`tracing:orchestrion:${name}:allowedMethods:end`).subscribe(({ arguments: args, result }) => {
-    if (typeof result === 'function') {
-      allowedMethodsOptions.set(result, args[0] || defaultAllowedMethodsOptions)
+    if (typeof handleRequest !== 'function') return handleRequest
+
+    return function handleRequestWithTrace (req, res) {
+      if (customCompose) customCompositions.add(req)
+      handleChannel.publish({ req, res })
+
+      return handleRequest.apply(this, arguments)
     }
-  })
+  }
+}
+
+function wrapUse (use) {
+  return function useWithTrace (...args) {
+    const result = use.apply(this, args)
+
+    if (Array.isArray(this.middleware)) {
+      const stack = this.middleware
+      const fn = stack.pop()
+      const handler = wrapMiddleware(fn, undefined, stack)
+      stack.push(handler)
+      const options = allowedMethodsOptions.get(fn)
+      if (options !== undefined) allowedMethodsOptions.set(handler, options)
+    }
+
+    return result
+  }
+}
+
+/** @param {Function} allowedMethods */
+function wrapAllowedMethods (allowedMethods) {
+  return function (options) {
+    const handler = allowedMethods.apply(this, arguments)
+    allowedMethodsOptions.set(handler, options || defaultAllowedMethodsOptions)
+    return handler
+  }
 }
 
 /**
@@ -51,7 +85,7 @@ function usesDefaultMethodErrors (options) {
   const prototype = Object.getPrototypeOf(options)
   if (prototype !== null && prototype !== Object.prototype) return false
 
-  // Inspect the live options without invoking application getters or error factories.
+  // The options can change after registration. Inspect them without running application getters.
   const throwOption = getMethodOption(options, prototype, 'throw')
   if (!throwOption) return true
   if (!Object.hasOwn(throwOption, 'value')) return false
@@ -65,62 +99,13 @@ function usesDefaultMethodErrors (options) {
 }
 
 /**
- * @param {Function} callback
- * @param {boolean} hasFixedCompose
+ * @param {Function[]} stack
+ * @param {Function} handler
  */
-function wrapCallback (callback, hasFixedCompose) {
-  return function callbackWithTrace (...args) {
-    let stack = hasFixedCompose ? this.middleware : undefined
-    const handleRequest = callback.apply(this, args)
-    if (!hasFixedCompose) {
-      stack = callbackStacks.get(handleRequest)
-      callbackStacks.delete(handleRequest)
-    }
-
-    /** @type {((middleware: Function) => boolean) | undefined} */
-    let isFinalRouteStage
-    if (stack !== undefined) {
-      isFinalRouteStage = middleware => {
-        for (let index = stack.length - 1; index >= 0; index--) {
-          const stage = stack[index]
-          if (stage === middleware) {
-            return true
-          }
-          if (!usesDefaultMethodErrors(allowedMethodsOptions.get(stage))) {
-            break
-          }
-        }
-        return false
-      }
-    }
-
-    return function handleRequestWithTrace (req, res) {
-      if (handleChannel.hasSubscribers) {
-        handleChannel.publish({ req, res, isFinalRouteStage })
-      }
-
-      return handleRequest.apply(this, arguments)
-    }
-  }
-}
-
-function wrapUse (use) {
-  return function useWithTrace (...args) {
-    const result = use.apply(this, args)
-
-    const stack = this.middleware
-    if (Array.isArray(stack)) {
-      const native = stack.pop()
-      const handler = wrapMiddleware(native)
-      stack.push(handler)
-      const options = allowedMethodsOptions.get(native)
-      if (options !== undefined) {
-        allowedMethodsOptions.set(handler, options)
-      }
-    }
-
-    return result
-  }
+function isFinalAppStage (stack, handler) {
+  let i = stack.length - 1
+  while (stack[i] !== handler && usesDefaultMethodErrors(allowedMethodsOptions.get(stack[i]))) i--
+  return stack[i] === handler
 }
 
 function wrapRegister (register) {
@@ -135,10 +120,9 @@ function wrapRegister (register) {
   }
 }
 
-/** @param {Function} update */
-function wrapRouterStackUpdate (update) {
-  return function updateWithTrace (...args) {
-    const router = update.apply(this, args)
+function wrapRouterUse (use) {
+  return function useWithTrace (...args) {
+    const router = use.apply(this, args)
 
     for (const layer of router.stack) {
       wrapStack(layer)
@@ -152,17 +136,19 @@ function wrapStack (layer) {
   layer.stack = layer.stack.map(middleware => {
     if (typeof middleware !== 'function') return middleware
 
-    middleware = routerMiddleware.get(middleware)?.original ?? middleware
+    const original = originals.get(middleware)
+
+    middleware = original || middleware
 
     const handler = shimmer.wrapFunction(middleware, middleware => wrapMiddleware(middleware, layer))
 
-    routerMiddleware.set(handler, { original: middleware, layer })
+    originals.set(handler, middleware)
 
     return handler
   })
 }
 
-function wrapMiddleware (fn, layer) {
+function wrapMiddleware (fn, layer, appStack) {
   if (typeof fn !== 'function') return fn
 
   const name = fn.name
@@ -172,10 +158,35 @@ function wrapMiddleware (fn, layer) {
 
     const req = ctx.req
 
-    enterChannel.publish({ req, name, route: middlewareRoute(layer), context: ctx, middleware: handler })
+    const path = layer && layer.path
+    const route = typeof path === 'string' && !path.endsWith('(.*)') && !path.endsWith('([^/]*)') &&
+      !path.includes('(?:') && path
+
+    let routeSelected = false
+    let preserveSamplingRoute = false
+    let blockedNext
+    if (appStack) {
+      if (!customCompositions.has(req) && isFinalAppStage(appStack, handler)) {
+        finalAppStages.add(ctx)
+        preserveSamplingRoute = usesDefaultMethodErrors(allowedMethodsOptions.get(handler))
+      } else {
+        finalAppStages.delete(ctx)
+      }
+    } else if (finalAppStages.has(ctx) && !layerBlocks.has(ctx)) {
+      const lastHandler = layer.stack.at(-1) === handler &&
+        Array.isArray(ctx.matched) && ctx.matched.at(-1) === layer
+      if (lastHandler) {
+        routeSelected = typeof route === 'string' && layer.methods?.length > 0
+      } else {
+        // A nested router must wait for an enclosing layer's remaining handlers.
+        blockedNext = next
+      }
+    }
+    enterChannel.publish({ req, name, route, routeSelected, preserveSamplingRoute })
 
     if (typeof next === 'function') {
-      arguments[1] = wrapNext(req, next)
+      if (blockedNext) layerBlocks.set(ctx, blockedNext)
+      arguments[1] = wrapNext(req, next, blockedNext ? ctx : undefined)
     }
 
     try {
@@ -184,29 +195,29 @@ function wrapMiddleware (fn, layer) {
       if (result && typeof result.then === 'function') {
         return result.then(
           result => {
-            fulfill(ctx)
+            fulfill(ctx, undefined, blockedNext)
             return result
           },
           err => {
-            fulfill(ctx, err)
+            fulfill(ctx, err, blockedNext)
             throw err
           }
         )
       }
-      fulfill(ctx)
+      fulfill(ctx, undefined, blockedNext)
       return result
     } catch (e) {
-      fulfill(ctx, e)
+      fulfill(ctx, e, blockedNext)
       throw e
     } finally {
       exitChannel.publish({ req })
     }
   })
-
   return handler
 }
 
-function fulfill (ctx, error) {
+function fulfill (ctx, error, blockedNext) {
+  if (blockedNext) clearLayerBlock(ctx, blockedNext)
   const req = ctx.req
   const route = ctx.routePath
 
@@ -222,17 +233,30 @@ function fulfill (ctx, error) {
   finishChannel.publish({ req })
 }
 
-function wrapNext (req, next) {
+/**
+ * @param {object} ctx
+ * @param {Function} next
+ */
+function clearLayerBlock (ctx, next) {
+  if (layerBlocks.get(ctx) === next) layerBlocks.delete(ctx)
+}
+
+function wrapNext (req, next, ctx) {
   return shimmer.wrapFunction(next, next => function (...args) {
+    if (ctx) clearLayerBlock(ctx, next)
     nextChannel.publish({ req })
 
     return next.apply(this, args)
   })
 }
 
-addHook({ name: 'koa', versions: ['>=2'] }, (Koa, version) => {
-  const hasFixedCompose = version.startsWith('2.')
-  shimmer.wrap(Koa.prototype, 'callback', callback => wrapCallback(callback, hasFixedCompose))
+addHook({ name: 'koa', versions: ['>=2'] }, (Koa, version, isIitm, { moduleBaseDir } = {}) => {
+  let defaultCompose = unknownComposer
+  if (moduleBaseDir) {
+    const requireFromKoa = createRequire(join(moduleBaseDir, 'package.json'))
+    defaultCompose = requireFromKoa('koa-compose')
+  }
+  shimmer.wrap(Koa.prototype, 'callback', callback => wrapCallback(callback, defaultCompose))
   shimmer.wrap(Koa.prototype, 'use', wrapUse)
 
   return Koa
@@ -240,16 +264,16 @@ addHook({ name: 'koa', versions: ['>=2'] }, (Koa, version) => {
 
 addHook({ name: '@koa/router', versions: ['>=8'] }, Router => {
   shimmer.wrap(Router.prototype, 'register', wrapRegister)
-  shimmer.wrap(Router.prototype, 'use', wrapRouterStackUpdate)
-  shimmer.wrap(Router.prototype, 'param', wrapRouterStackUpdate)
+  shimmer.wrap(Router.prototype, 'use', wrapRouterUse)
+  shimmer.wrap(Router.prototype, 'allowedMethods', wrapAllowedMethods)
 
   return Router
 })
 
 addHook({ name: 'koa-router', versions: ['>=7'] }, Router => {
   shimmer.wrap(Router.prototype, 'register', wrapRegister)
-  shimmer.wrap(Router.prototype, 'use', wrapRouterStackUpdate)
-  shimmer.wrap(Router.prototype, 'param', wrapRouterStackUpdate)
+  shimmer.wrap(Router.prototype, 'use', wrapRouterUse)
+  shimmer.wrap(Router.prototype, 'allowedMethods', wrapAllowedMethods)
 
   return Router
 })

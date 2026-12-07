@@ -149,22 +149,20 @@ const web = {
     }
   },
 
-  /**
-   * @param {import('../../http-resource').HttpResourceSource & { span: import('../../opentracing/span') }} context
-   * @param {import('../../http-resource').RouteReader} reader
-   */
-  setSamplingRouteReader (context, reader) {
-    context.samplingRouteReader = reader
-    trackSamplingContext(context.span.context(), context)
-  },
-
-  setRoute (req, path) {
+  setRoute (req, path, selected = false) {
     const context = contexts.get(req)
 
     if (!context?.span) return
 
-    if (!path || !context.config?.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
+    const otel = context.config?.DD_TRACE_OTEL_SEMANTICS_ENABLED
+    if (!path || !otel) {
       context.paths = [path]
+      if (selected && !otel && typeof path === 'string') {
+        context.samplingRouteSelected = true
+        trackSamplingContext(context.span.context(), context)
+      } else if (context.samplingRouteSelected) {
+        context.samplingRouteSelected = false
+      }
       return
     }
 
@@ -177,7 +175,6 @@ const web = {
     let route = currentRoute
     if (currentRoute === undefined || currentRoute === publishedRoute) {
       route = path
-      if (context.samplingRouteReader) context.generatedRoute = path
       context.span.setTag(HTTP_ROUTE, path)
     }
     if (ownsResource(spanContext)) {
@@ -356,7 +353,6 @@ const web = {
 
     context.config.hooks.request(context.span, req, res)
     addResourceTag(context)
-    if (context.samplingRouteReader) context.samplingRouteReader = undefined
 
     context.span.finish()
     context.finished = true
@@ -609,7 +605,7 @@ function applyRouteOrEndpointTag (context) {
 
   // Skip the `Array.prototype.join` builtin in the empty / single-segment
   // cases; `paths[0]` covers both (`undefined` is falsy for the empty case).
-  const route = joinRoute(paths)
+  const route = paths.length > 1 ? paths.join('') : paths[0]
 
   if (route) {
     // A framework route supersedes any http.endpoint fallback a pre-finish

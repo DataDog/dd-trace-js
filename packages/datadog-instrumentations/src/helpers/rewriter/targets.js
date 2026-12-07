@@ -18,7 +18,6 @@ const NODE_MODULES = '/node_modules/'
  * @property {string} moduleName
  * @property {string} filePath
  * @property {boolean} [activate]
- * @property {boolean} [esmHook]
  * @property {string} [sourceMatch]
  */
 
@@ -42,14 +41,13 @@ function getRewriteTarget (filename) {
     }
   }
   if (typeof moduleName !== 'string') return
-  const registry = require('./instrumentation-registry')
+  const activate = isRewriteActivationEnabled(moduleName)
 
   const rewriteTarget = {
     moduleName,
     filePath: modulePath.slice(moduleName.length + 1),
   }
-  if (registry.isRewriteActivationEnabled(moduleName)) rewriteTarget.activate = true
-  if (registry.needsEsmHook(moduleName)) rewriteTarget.esmHook = true
+  if (activate) rewriteTarget.activate = true
   if (sourceMatch) rewriteTarget.sourceMatch = sourceMatch
   return rewriteTarget
 }

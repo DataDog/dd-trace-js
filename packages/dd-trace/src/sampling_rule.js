@@ -167,7 +167,9 @@ function serviceLocator (span) {
  */
 function resourceLocator (span) {
   const context = span.context()
-  return context.getTag('resource') || getSamplingResource(context)
+  return context.getTag('resource') ||
+    context.getTag('resource.name') ||
+    getSamplingResource(context)
 }
 
 /**
