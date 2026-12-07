@@ -772,9 +772,10 @@ describe('integrations', () => {
             const secondSubWorkflow = apmSpans[3]
             const secondLLM = apmSpans[4]
 
-            // The recorded completions differ per client version, so the expected text is read from the llm spans.
+            // The recorded completions differ per client version. The final text comes from the chain's return value;
+            // the intermediate text is only reachable through the first llm span.
             const firstOutput = llmobsSpans[2].meta.output.messages[0].content
-            const expectedOutput = llmobsSpans[4].meta.output.messages[0].content
+            const expectedOutput = result
 
             assertLlmObsSpanEvent(llmobsSpans[0], {
               span: topLevelWorkflow,
@@ -931,7 +932,7 @@ describe('integrations', () => {
             const model = getLangChainOpenAiClient('chat', { model: 'gpt-4.1' })
             const chain = prompt.pipe(model)
 
-            await chain.invoke({
+            const result = await chain.invoke({
               ability: 'world capitals',
               history: [
                 new langchainMessages.HumanMessage('Can you be my science teacher instead?'),
@@ -944,8 +945,8 @@ describe('integrations', () => {
 
             const workflowSpan = apmSpans[0]
             const llmSpan = apmSpans[1]
-            // The recorded completion differs per client version, so the expected text is read from the llm span.
-            const output = llmobsSpans[1].meta.output.messages[0].content
+            // The recorded completion differs per client version, so the expected text is the chain's return value.
+            const output = result.content
 
             assertLlmObsSpanEvent(llmobsSpans[0], {
               span: workflowSpan,
