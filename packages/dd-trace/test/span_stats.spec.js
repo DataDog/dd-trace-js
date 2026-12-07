@@ -523,6 +523,124 @@ describe('SpanAggStats', () => {
       ErrorSummary: errorDistribution.toProto(),
     }])
   })
+
+  it('should not allocate sketches or emit rows before any span is recorded', () => {
+    const aggStats = new SpanAggStats(new SpanAggKey(basicSpan))
+
+    assert.strictEqual(aggStats.topLevelOkDistribution, undefined)
+    assert.strictEqual(aggStats.topLevelErrorDistribution, undefined)
+    assert.strictEqual(aggStats.nonTopLevelOkDistribution, undefined)
+    assert.strictEqual(aggStats.nonTopLevelErrorDistribution, undefined)
+    assert.deepStrictEqual(aggStats.toJSON(), [])
+  })
+
+  it('should lazily allocate only the active sketch for each span category and match empty proto bytes', () => {
+    const emptyProto = new LogCollapsingLowestDenseDDSketch().toProto()
+    const topLevelErrorSpan = {
+      ...topLevelSpan,
+      error: 1,
+      duration: 5678,
+    }
+    const cases = [
+      { span: topLevelSpan, active: 'topLevelOkDistribution', topLevel: true, error: false },
+      { span: topLevelErrorSpan, active: 'topLevelErrorDistribution', topLevel: true, error: true },
+      { span: basicSpan, active: 'nonTopLevelOkDistribution', topLevel: false, error: false },
+      { span: errorSpan, active: 'nonTopLevelErrorDistribution', topLevel: false, error: true },
+    ]
+    const allFields = [
+      'topLevelOkDistribution',
+      'topLevelErrorDistribution',
+      'nonTopLevelOkDistribution',
+      'nonTopLevelErrorDistribution',
+    ]
+
+    for (const { span, active, topLevel, error } of cases) {
+      const aggStats = new SpanAggStats(new SpanAggKey(span))
+      aggStats.record(span)
+
+      for (const field of allFields) {
+        if (field === active) {
+          assert.ok(aggStats[field] instanceof LogCollapsingLowestDenseDDSketch)
+        } else {
+          assert.strictEqual(aggStats[field], undefined)
+        }
+      }
+
+      const expectedPopulated = new LogCollapsingLowestDenseDDSketch()
+      expectedPopulated.accept(span.duration)
+      const [row] = aggStats.toJSON()
+
+      assert.strictEqual(row.Hits, 1)
+      assert.strictEqual(row.TopLevelHits, topLevel ? 1 : 0)
+      assert.strictEqual(row.Errors, error ? 1 : 0)
+      assert.strictEqual(row.Duration, span.duration)
+      assert.strictEqual(
+        Buffer.compare(row.OkSummary, error ? emptyProto : expectedPopulated.toProto()),
+        0
+      )
+      assert.strictEqual(
+        Buffer.compare(row.ErrorSummary, error ? expectedPopulated.toProto() : emptyProto),
+        0
+      )
+    }
+  })
+
+  it('should serialize mixed top-level and non-top-level ok and error spans with byte-for-byte parity', () => {
+    const aggKey = new SpanAggKey(basicSpan)
+    const aggStats = new SpanAggStats(aggKey)
+
+    const tlOk = { ...basicSpan, duration: 1000, error: 0, metrics: { [TOP_LEVEL_KEY]: 1 } }
+    const tlErr = { ...basicSpan, duration: 2500, error: 1, metrics: { [TOP_LEVEL_KEY]: 1 } }
+    const nonTlOk = { ...basicSpan, duration: 4000, error: 0, metrics: { [MEASURED]: 1 } }
+    const nonTlErr = { ...basicSpan, duration: 7500, error: 1, metrics: { [MEASURED]: 1 } }
+
+    aggStats.record(tlOk)
+    aggStats.record(tlErr)
+    aggStats.record(nonTlOk)
+    aggStats.record(nonTlErr)
+
+    const expectedTlOk = new LogCollapsingLowestDenseDDSketch()
+    expectedTlOk.accept(tlOk.duration)
+    const expectedTlErr = new LogCollapsingLowestDenseDDSketch()
+    expectedTlErr.accept(tlErr.duration)
+    const expectedNonTlOk = new LogCollapsingLowestDenseDDSketch()
+    expectedNonTlOk.accept(nonTlOk.duration)
+    const expectedNonTlErr = new LogCollapsingLowestDenseDDSketch()
+    expectedNonTlErr.accept(nonTlErr.duration)
+
+    const rows = aggStats.toJSON()
+    assert.strictEqual(rows.length, 2)
+
+    assert.strictEqual(rows[0].Hits, 2)
+    assert.strictEqual(rows[0].TopLevelHits, 2)
+    assert.strictEqual(rows[0].Errors, 1)
+    assert.strictEqual(rows[0].Duration, tlOk.duration + tlErr.duration)
+    assert.deepStrictEqual(rows[0].OkSummary, expectedTlOk.toProto())
+    assert.deepStrictEqual(rows[0].ErrorSummary, expectedTlErr.toProto())
+
+    assert.strictEqual(rows[1].Hits, 2)
+    assert.strictEqual(rows[1].TopLevelHits, 0)
+    assert.strictEqual(rows[1].Errors, 1)
+    assert.strictEqual(rows[1].Duration, nonTlOk.duration + nonTlErr.duration)
+    assert.deepStrictEqual(rows[1].OkSummary, expectedNonTlOk.toProto())
+    assert.deepStrictEqual(rows[1].ErrorSummary, expectedNonTlErr.toProto())
+  })
+
+  it('should reuse cached empty proto bytes when absent across top-level and non-top-level rows', () => {
+    const aggStats = new SpanAggStats(new SpanAggKey(basicSpan))
+    const tlOk = { ...basicSpan, duration: 1500, error: 0, metrics: { [TOP_LEVEL_KEY]: 1 } }
+    const nonTlErr = { ...basicSpan, duration: 3500, error: 1, metrics: { [MEASURED]: 1 } }
+
+    aggStats.record(tlOk)
+    aggStats.record(nonTlErr)
+
+    const emptyProto = new LogCollapsingLowestDenseDDSketch().toProto()
+    const [topLevelRow, nonTopLevelRow] = aggStats.toJSON()
+
+    assert.strictEqual(topLevelRow.ErrorSummary, nonTopLevelRow.OkSummary)
+    assert.deepStrictEqual(topLevelRow.ErrorSummary, emptyProto)
+    assert.deepStrictEqual(nonTopLevelRow.OkSummary, emptyProto)
+  })
 })
 
 describe('SpanBuckets', () => {
@@ -600,6 +718,43 @@ describe('SpanBuckets', () => {
       assert.strictEqual(otlpBuckets.values().next().value.aggKey.isTraceRoot, undefined)
     }
   })
+
+  it('should produce identical bucket keys and SpanAggKey fields for 0, 1, 2, and 3 peer tags', () => {
+    const peerTagKeys = ['peer.service', 'out.host', 'db.instance']
+    const spans = [
+      { ...basicSpan, meta: { ...basicSpan.meta, [SPAN_KIND]: 'client' } },
+      { ...basicSpan, meta: { ...basicSpan.meta, [SPAN_KIND]: 'client', 'peer.service': 'billing' } },
+      {
+        ...basicSpan,
+        meta: { ...basicSpan.meta, [SPAN_KIND]: 'client', 'peer.service': 'billing', 'out.host': 'db.local' },
+      },
+      {
+        ...basicSpan,
+        meta: {
+          ...basicSpan.meta,
+          [SPAN_KIND]: 'client',
+          'peer.service': 'billing',
+          'out.host': 'db.local',
+          'db.instance': 'orders',
+        },
+      },
+    ]
+
+    const localBuckets = new SpanBuckets(false, 512)
+    for (const span of spans) {
+      const first = localBuckets.forSpan(span, peerTagKeys)
+      const second = localBuckets.forSpan(span, peerTagKeys)
+      assert.strictEqual(first, second)
+      assert.ok(first.aggKey instanceof SpanAggKey)
+
+      const expectedKey = new SpanAggKey(span, peerTagKeys)
+      assert.deepStrictEqual(first.aggKey.peerTags, expectedKey.peerTags)
+      assert.strictEqual(first.aggKey.peerTagsKey, expectedKey.peerTagsKey)
+      assert.strictEqual(first.aggKey.toString(), expectedKey.toString())
+      assert.strictEqual(localBuckets.get(expectedKey.toString()), first)
+    }
+    assert.strictEqual(localBuckets.size, spans.length)
+  })
 })
 
 describe('SpanBuckets peer tags cardinality limit', () => {
@@ -666,6 +821,27 @@ describe('SpanBuckets peer tags cardinality limit', () => {
 
     assert.deepStrictEqual(peerTagsOf(buckets.forTime(0)), [['peer.service:a'], ['tracer_blocked_value']])
     assert.deepStrictEqual(peerTagsOf(buckets.forTime(1)), [['peer.service:b']])
+  })
+
+  it('should collapse blocked peer tags separately per trace-root flag when includeTraceRoot is enabled', () => {
+    const buckets = new SpanBuckets(true, 1)
+    const rootId = { equals: () => true }
+    const childId = { equals: () => false }
+
+    buckets.forSpan({ ...clientSpan('a'), parent_id: rootId }, peerTagKeys)
+    const blockedRoot1 = buckets.forSpan({ ...clientSpan('b'), parent_id: rootId }, peerTagKeys)
+    const blockedRoot2 = buckets.forSpan({ ...clientSpan('c'), parent_id: rootId }, peerTagKeys)
+    const blockedChild = buckets.forSpan({ ...clientSpan('d'), parent_id: childId }, peerTagKeys)
+
+    assert.strictEqual(blockedRoot1, blockedRoot2)
+    assert.notStrictEqual(blockedRoot1, blockedChild)
+    assert.strictEqual(blockedRoot1.aggKey.isTraceRoot, true)
+    assert.strictEqual(blockedChild.aggKey.isTraceRoot, false)
+    assert.deepStrictEqual(peerTagsOf(buckets), [
+      ['peer.service:a'],
+      ['tracer_blocked_value'],
+      ['tracer_blocked_value'],
+    ])
   })
 })
 
