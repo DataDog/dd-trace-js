@@ -2,7 +2,7 @@
 
 // Lightweight coordination between the tracer's CJS/builtin startup and the opt-in
 // `dd-trace/bun` entry points. Kept free of loader dependencies so bundlers tracing
-// `dd-trace` do not pull in the Bun plugin, `meriyah`, or `import-in-the-middle/wrapper.mjs`.
+// `dd-trace` do not pull in the Bun plugin or `import-in-the-middle/wrapper.mjs`.
 
 let active = false
 let locked = false

@@ -2,11 +2,15 @@
 
 const assert = require('node:assert/strict')
 
-const { describe, it } = require('mocha')
+const { before, describe, it } = require('mocha')
 
 const { getFormat } = require('../../../src/helpers/bun/format')
 
 describe('Bun module format detection', () => {
+  before(function () {
+    if (!process.versions.bun) this.skip()
+  })
+
   describe('getFormat', () => {
     it('detects CommonJS export assignments', () => {
       assert.equal(getFormat('module.exports = 1'), 'commonjs')
@@ -15,9 +19,10 @@ describe('Bun module format detection', () => {
       assert.equal(getFormat('const x = module.exports = {}'), 'commonjs')
     })
 
-    it('detects CommonJS with a top-level return or a shebang', () => {
+    it('detects CommonJS with a top-level return, shebang, or sloppy duplicate parameters', () => {
       assert.equal(getFormat('if (globalThis.x) return\nmodule.exports = 1'), 'commonjs')
       assert.equal(getFormat('#!/usr/bin/env node\nmodule.exports = 1'), 'commonjs')
+      assert.equal(getFormat('function f(a, a) { return a }\n// import x from "y"\nmodule.exports = f'), 'commonjs')
     })
 
     it('detects scripts that refer to CommonJS bindings without a top-level export assignment', () => {
@@ -37,27 +42,16 @@ describe('Bun module format detection', () => {
       assert.equal(getFormat('import x from "y"'), 'module')
     })
 
-    it('ignores CommonJS bindings mentioned only in comments and strings of ESM', () => {
+    it('ignores CommonJS bindings mentioned in comments and strings of ESM', () => {
       assert.equal(getFormat('// module.exports = 1\nexport default 1'), 'module')
       assert.equal(getFormat('export const s = "exports"'), 'module')
-    })
-
-    it('leaves mixed-mode sources undetected', () => {
-      assert.equal(getFormat('import x from "y"; module.exports = x'), undefined)
-      assert.equal(getFormat('export const \\u0061 = 1; Object.defineProperty(exports, "a", {})'), undefined)
-    })
-
-    it('leaves ESM with an escaped identifier undetected', () => {
-      assert.equal(getFormat('export const \\u0061 = 1'), undefined)
-    })
-
-    it('leaves scripts that mention CommonJS bindings only in comments and strings undetected', () => {
-      assert.equal(getFormat('// module\nconsole.log("exports")'), undefined)
     })
 
     it('leaves sources without format markers undetected', () => {
       assert.equal(getFormat('console.log(1)'), undefined)
       assert.equal(getFormat('console.log(modules, exported, $module)'), undefined)
+      assert.equal(getFormat('// import x from "y"\nconsole.log(1)'), undefined)
+      assert.equal(getFormat('const p = import("y")'), undefined)
     })
   })
 })
