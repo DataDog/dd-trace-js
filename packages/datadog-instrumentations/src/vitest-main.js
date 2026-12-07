@@ -1910,7 +1910,7 @@ function threadHandler (thread) {
   }
   workerProcesses.add(workerProcess)
   workerProcess.on('message', (message) => {
-    if (message.__tinypool_worker_message__ && message.data) {
+    if (message?.__tinypool_worker_message__ && message.data) {
       handleWorkerReport(message.interprocessCode, message.data)
     }
   })
@@ -2013,7 +2013,7 @@ function getWrappedOn (on) {
     // we modify to intercept our messages to not interfere
     // with vitest's own messages
     arguments[1] = shimmer.wrapFunction(callback, callback => function (message) {
-      if (message.type !== 'Buffer' && Array.isArray(message)) {
+      if (Array.isArray(message) && message.type !== 'Buffer') {
         const [interprocessCode, data] = message
         if (
           handleEfdAdmissionMessage(worker, interprocessCode, data) ||

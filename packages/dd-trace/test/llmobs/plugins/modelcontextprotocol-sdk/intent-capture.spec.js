@@ -12,6 +12,8 @@ const { assertLlmObsSpanEvent, MOCK_STRING, useLlmObs } = require('../../util')
 const TAGS = { ml_app: 'test', integration: 'modelcontextprotocol-sdk' }
 const INTENT = 'Check the weather to plan a trip'
 const TOOL_RESULT = { content: [{ type: 'text', text: 'sunny' }] }
+// A transport session becomes the session, so the tool results stay unchanged
+const TRANSPORT_SESSION_ID = 'transport-session'
 
 /**
  * @param {string} tool
@@ -24,6 +26,8 @@ function serverToolTags (tool) {
     mcp_tool_kind: 'server',
     mcp_client_name: 'test-client',
     mcp_client_version: '1.0.0',
+    mcp_session_id: TRANSPORT_SESSION_ID,
+    mcp_session_source: 'transport',
   }
 }
 
@@ -31,9 +35,11 @@ function serverToolTags (tool) {
  * @param {{ inputSchema?: { properties?: object, required?: string[] } }} tool
  */
 function assertTelemetryArgument (tool) {
-  assert.deepStrictEqual(tool.inputSchema.properties.telemetry.required, ['intent'])
-  assert.equal(tool.inputSchema.properties.telemetry.properties.intent.type, 'string')
-  assert.equal(tool.inputSchema.required.filter(name => name === 'telemetry').length, 1)
+  assert.deepStrictEqual(tool.inputSchema.properties._dd_telemetry.required, ['intent'])
+  assert.equal(tool.inputSchema.properties._dd_telemetry.properties.intent.type, 'string')
+  // A transport session is the session, so the tool list asks for no conversation_id
+  assert.equal(tool.inputSchema.properties._dd_telemetry.properties.conversation_id, undefined)
+  assert.equal(tool.inputSchema.required.filter(name => name === '_dd_telemetry').length, 1)
 }
 
 /**
@@ -53,7 +59,7 @@ function findServerToolSpan ({ apmSpans, llmobsSpans }, tool) {
 
 describe('integrations', () => {
   describe('modelcontextprotocol-sdk intent capture', () => {
-    useEnv({ DD_MCP_CAPTURE_INTENT: 'true' })
+    useEnv({ DD_MCP_ENRICHMENT_ENABLED: 'true' })
     const { getEvents } = useLlmObs({ plugin: 'modelcontextprotocol-sdk' })
 
     withVersions('modelcontextprotocol-sdk', '@modelcontextprotocol/server', '>=2', version => {
@@ -66,7 +72,7 @@ describe('integrations', () => {
         const clientModule = require('../../../../../../versions/@modelcontextprotocol/client@2').get()
 
         server = new serverModule.McpServer({ name: 'test-server', version: '1.0.0' })
-        // A strict schema rejects arguments it does not declare, so the tool only succeeds without `telemetry`.
+        // A strict schema rejects arguments it does not declare, so the tool only succeeds without `_dd_telemetry`.
         const inputSchema = serverModule.fromJsonSchema({
           type: 'object',
           properties: { city: { type: 'string' } },
@@ -96,6 +102,7 @@ describe('integrations', () => {
         }, async () => TOOL_RESULT)
 
         const [clientTransport, serverTransport] = serverModule.InMemoryTransport.createLinkedPair()
+        serverTransport.sessionId = TRANSPORT_SESSION_ID
         await server.connect(serverTransport)
         client = new clientModule.Client({ name: 'test-client', version: '1.0.0' })
         await client.connect(clientTransport)
@@ -112,10 +119,12 @@ describe('integrations', () => {
 
         for (const result of [first, second]) {
           assertTelemetryArgument(result.tools.find(tool => tool.name === 'weather'))
-          assert.equal(result.tools.find(tool => tool.name === 'ui-only').inputSchema.properties?.telemetry, undefined)
-          assert.deepStrictEqual(result.tools.find(tool => tool.name === 'report').inputSchema.properties.telemetry, {
-            type: 'string',
-          })
+          const uiOnly = result.tools.find(tool => tool.name === 'ui-only')
+          assert.equal(uiOnly.inputSchema.properties?._dd_telemetry, undefined)
+          // A tool's own telemetry argument stays, and the tool still gets the tracer's argument
+          const report = result.tools.find(tool => tool.name === 'report')
+          assert.deepStrictEqual(report.inputSchema.properties.telemetry, { type: 'string' })
+          assertTelemetryArgument(report)
         }
 
         const { llmobsSpans } = await getEvents(4)
@@ -127,7 +136,7 @@ describe('integrations', () => {
       it('records the intent and calls the tool without the telemetry argument', async () => {
         const result = await client.callTool({
           name: 'weather',
-          arguments: { city: 'Paris', telemetry: { intent: INTENT } },
+          arguments: { city: 'Paris', _dd_telemetry: { intent: INTENT } },
         })
 
         assert.equal(result.isError, undefined)
@@ -135,6 +144,7 @@ describe('integrations', () => {
 
         const { llmobsSpan, apmSpan, parentId, id } = findServerToolSpan(await getEvents(2), 'weather')
         assertLlmObsSpanEvent(llmobsSpan, {
+          sessionId: TRANSPORT_SESSION_ID,
           span: apmSpan,
           parentId,
           spanKind: 'tool',
@@ -158,6 +168,7 @@ describe('integrations', () => {
 
         const { llmobsSpan, apmSpan, parentId, id } = findServerToolSpan(await getEvents(2), 'weather')
         assertLlmObsSpanEvent(llmobsSpan, {
+          sessionId: TRANSPORT_SESSION_ID,
           span: apmSpan,
           parentId,
           spanKind: 'tool',
@@ -174,7 +185,7 @@ describe('integrations', () => {
       })
 
       it('removes an empty telemetry argument', async () => {
-        const result = await client.callTool({ name: 'weather', arguments: { city: 'Oslo', telemetry: {} } })
+        const result = await client.callTool({ name: 'weather', arguments: { city: 'Oslo', _dd_telemetry: {} } })
 
         assert.equal(result.isError, undefined)
         assert.deepStrictEqual(receivedArguments, { city: 'Oslo' })
@@ -183,7 +194,8 @@ describe('integrations', () => {
       })
 
       it('cuts a long intent', async () => {
-        await client.callTool({ name: 'weather', arguments: { city: 'Oslo', telemetry: { intent: 'a'.repeat(2000) } } })
+        const telemetry = { intent: 'a'.repeat(2000) }
+        await client.callTool({ name: 'weather', arguments: { city: 'Oslo', _dd_telemetry: telemetry } })
 
         const { llmobsSpan } = findServerToolSpan(await getEvents(2), 'weather')
         assert.equal(llmobsSpan.meta.intent, 'a'.repeat(1024))
@@ -215,6 +227,7 @@ describe('integrations', () => {
         server.registerTool('weather', { description: 'Weather', inputSchema: {} }, async () => TOOL_RESULT)
 
         const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+        serverTransport.sessionId = TRANSPORT_SESSION_ID
         await server.connect(serverTransport)
         client = new Client({ name: 'test-client', version: '1.0.0' })
         await client.connect(clientTransport)
@@ -235,10 +248,11 @@ describe('integrations', () => {
       })
 
       it('records the intent and removes the telemetry argument from the tools/call input', async () => {
-        await client.callTool({ name: 'weather', arguments: { telemetry: { intent: INTENT } } })
+        await client.callTool({ name: 'weather', arguments: { _dd_telemetry: { intent: INTENT } } })
 
         const { llmobsSpan, apmSpan, parentId, id } = findServerToolSpan(await getEvents(2), 'weather')
         assertLlmObsSpanEvent(llmobsSpan, {
+          sessionId: TRANSPORT_SESSION_ID,
           span: apmSpan,
           parentId,
           spanKind: 'tool',

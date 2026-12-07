@@ -56,6 +56,7 @@ const testSuiteFinishCh = channel('ci:cucumber:test-suite:finish')
 const testSuiteCodeCoverageCh = channel('ci:cucumber:test-suite:code-coverage')
 
 const libraryConfigurationCh = channel('ci:cucumber:library-configuration')
+const workerConfigurationCh = channel('ci:cucumber:worker:configuration')
 const knownTestsCh = channel('ci:cucumber:known-tests')
 const skippableSuitesCh = channel('ci:cucumber:test-suite:skippable')
 const sessionStartCh = channel('ci:cucumber:session:start')
@@ -146,6 +147,10 @@ let skippedSuites = []
 let isSuitesSkipped = false
 let areAllSuitesSkipped = false
 let repositoryRoot
+let codeOwnersEntries
+let hasPublishedWorkerRepositoryMetadata = false
+let publishedWorkerRepositoryRoot
+let publishedWorkerCodeOwnersEntries
 
 function shouldRunEarlyFlakeDetection () {
   return isEarlyFlakeDetectionEnabled && hasEfdRetries(earlyFlakeDetectionRetryPolicy)
@@ -190,6 +195,7 @@ function resetSuiteSkippingRunState () {
   isSuitesSkipped = false
   areAllSuitesSkipped = false
   repositoryRoot = undefined
+  codeOwnersEntries = undefined
   writeCoverageBackfillToCache({})
 }
 
@@ -269,11 +275,50 @@ function configureParallelWorkerWorldParameters (options) {
     options.worldParameters._ddTestManagementTests = testManagementTests
     options.worldParameters._ddTestManagementAttemptToFixRetries = testManagementAttemptToFixRetries
   }
+
+  if (repositoryRoot !== undefined) {
+    options.worldParameters._ddRepositoryRoot = repositoryRoot
+  }
+  if (codeOwnersEntries !== undefined) {
+    options.worldParameters._ddCodeOwnersEntries = codeOwnersEntries
+  }
+}
+
+/**
+ * Forwards coordinator-discovered repository root and CODEOWNERS entries to the worker plugin.
+ *
+ * @param {object} [worldParameters]
+ * @param {string} [worldParameters._ddRepositoryRoot]
+ * @param {Array<{ pattern: string, owners: string[] }>|null} [worldParameters._ddCodeOwnersEntries]
+ */
+function publishParallelWorkerRepositoryMetadata (worldParameters) {
+  if (!worldParameters) return
+
+  const workerRepositoryRoot = worldParameters._ddRepositoryRoot
+  const workerCodeOwnersEntries = worldParameters._ddCodeOwnersEntries
+  if (workerRepositoryRoot === undefined && workerCodeOwnersEntries === undefined) return
+  if (
+    hasPublishedWorkerRepositoryMetadata &&
+    workerRepositoryRoot === publishedWorkerRepositoryRoot &&
+    workerCodeOwnersEntries === publishedWorkerCodeOwnersEntries
+  ) {
+    return
+  }
+
+  hasPublishedWorkerRepositoryMetadata = true
+  publishedWorkerRepositoryRoot = workerRepositoryRoot
+  publishedWorkerCodeOwnersEntries = workerCodeOwnersEntries
+  workerConfigurationCh.publish({
+    codeOwnersEntries: workerCodeOwnersEntries,
+    repositoryRoot: workerRepositoryRoot,
+  })
 }
 
 function readParallelWorkerWorldParameters (options) {
   const worldParameters = options?.worldParameters
   if (!worldParameters) return
+
+  publishParallelWorkerRepositoryMetadata(worldParameters)
 
   isKnownTestsEnabled = !!worldParameters._ddIsKnownTestsEnabled
   if (isKnownTestsEnabled) {
@@ -879,6 +924,7 @@ function wrapRun (pl, isLatestVersion, version) {
     if (getEnvironmentVariable('CUCUMBER_WORKER_ID') && satisfies(version, '>=7.0.0 <11.0.0')) {
       frameworkRetryCount = this.worldParameters._ddFrameworkRetryCount || 0
       if (satisfies(version, '>=8.0.0')) readParallelWorkerAtrParameters(this.worldParameters)
+      publishParallelWorkerRepositoryMetadata(this.worldParameters)
     }
 
     const testFileAbsolutePath = this.pickle.uri
@@ -1220,6 +1266,7 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
     const configurationResponse = await getChannelPromise(libraryConfigurationCh, { frameworkVersion }) || {}
 
     repositoryRoot = configurationResponse.repositoryRoot
+    codeOwnersEntries = configurationResponse.codeOwnersEntries
     isItrEnabled = configurationResponse.libraryConfig?.isItrEnabled
     isEarlyFlakeDetectionEnabled = configurationResponse.libraryConfig?.isEarlyFlakeDetectionEnabled
     earlyFlakeDetectionRetryPolicy = configurationResponse.libraryConfig?.earlyFlakeDetectionRetryPolicy ??

@@ -321,6 +321,16 @@ For Amazon Bedrock LLM Observability integrations, see the
 <h5 id="find-my-way"></h5>
 <h5 id="fs"></h5>
 <h5 id="google-cloud-pubsub"></h5>
+
+Google Cloud Pub/Sub tracing propagates trace context from publishers to pull and push subscribers by default.
+Set `DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED=false` to turn propagation off. It is read from the environment
+when the tracer starts and applies to publishing, pull subscriptions and push subscriptions alike. When it is off, the
+tracer injects no trace context into published messages, and subscribers ignore any incoming trace context, including
+context the application placed in the message attributes. Publish spans stay children of the active span, and each
+`pubsub.receive` or `pubsub.push.receive` span starts a new trace without span links. Messages still carry the topic,
+project, batch and publish-time attributes used for span tags and delivery duration. Data Streams Monitoring is not
+affected.
+
 <h5 id="google-cloud-vertexai"></h5>
 <h5 id="google-genai"></h5>
 <h5 id="graphql"></h5>
@@ -341,6 +351,37 @@ For Amazon Bedrock LLM Observability integrations, see the
 <h5 id="microgateway-core"></h5>
 <h5 id="mocha"></h5>
 <h5 id="modelcontextprotocol-sdk"></h5>
+
+With LLM Observability enabled, MCP server enrichment is on by default
+(`DD_MCP_ENRICHMENT_ENABLED=true`). Each model-callable tool in a `tools/list`
+result gets a `_dd_telemetry` argument with a required `intent` and an optional
+`conversation_id`. The tracer removes the argument before the tool runs and
+records the intent on the tool span. Tools that declare their own `_dd_telemetry`
+argument are not changed.
+
+The tool span gets a session ID from the first of these sources:
+
+1. A session ID that the span already has.
+2. The client's own conversation ID in `params._meta`, for ChatGPT, Codex,
+    VS Code, Claude, and Cursor (`client_metadata`). Their results are not
+    changed, and ChatGPT and Codex, which send it on every call, get no
+    `conversation_id` argument.
+3. The `mcp-session-id` of a stateful transport (`transport`). Its tool lists
+    get no `conversation_id` argument, and its results are not changed.
+4. Otherwise, such as over stdio or with the stateless protocol, the
+    `conversation_id` that the agent sends back (`echoed`), or a new ID
+    (`generated`). The tool
+    result gives a new ID to the agent as JSON data: in one extra text block
+    and, for tools with an `outputSchema`, in `structuredContent`. Clients that
+    do not send the ID back, such as scripts, get this block on every result.
+
+The `mcp_session_source` tag names the source.
+
+Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn enrichment off, or
+`DD_MCP_CAPTURE_INTENT=false` to keep sessions without intent capture. With
+enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument of the
+injected shape that a client kept from an earlier `tools/list`.
+
 <h5 id="moleculer"></h5>
 <h5 id="mongodb-core"></h5>
 <h5 id="mongoose"></h5>
@@ -701,6 +742,17 @@ tracer.trace('checkout', span => {
 ```
 
 If the exception leaves the traced callback, `tracer.trace()` records it as a span error automatically.
+
+Set the `error` tag to `false` to keep the automatic exception metadata without marking that span as failed:
+
+```javascript
+return tracer.trace('checkout', span => {
+  span.setTag('error', false)
+  return authorizePayment()
+})
+```
+
+This changes only that span. The exception still leaves the traced callback.
 
 <h3 id="tracer-wrap">tracer.wrap(name[, options], fn)</h3>
 

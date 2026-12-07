@@ -14,6 +14,7 @@ export interface GeneratedConfig {
     DD_AI_GUARD_ENDPOINT: string | undefined;
     DD_AI_GUARD_MAX_CONTENT_SIZE: number;
     DD_AI_GUARD_MAX_MESSAGES_LENGTH: number;
+    DD_AI_GUARD_MCP_ENABLED: boolean;
     DD_AI_GUARD_REDACTION_ENABLED: boolean;
     DD_AI_GUARD_TIMEOUT: number;
   };
@@ -267,6 +268,7 @@ export interface GeneratedConfig {
   DD_TRACE_GENERIC_POOL_ENABLED: boolean;
   DD_TRACE_GIT_METADATA_ENABLED: boolean;
   DD_TRACE_GOOGLE_CLOUD_PUBSUB_ENABLED: boolean;
+  DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED: boolean;
   DD_TRACE_GOOGLE_CLOUD_VERTEXAI_ENABLED: boolean;
   DD_TRACE_GOOGLE_GAX_ENABLED: boolean;
   DD_TRACE_GOOGLE_GENAI_ENABLED: boolean;
@@ -501,7 +503,8 @@ export interface GeneratedConfig {
   logInjection: boolean;
   logLevel: "debug" | "info" | "warn" | "error";
   mcp: {
-    DD_MCP_CAPTURE_INTENT: boolean;
+    DD_MCP_CAPTURE_INTENT: boolean | undefined;
+    DD_MCP_ENRICHMENT_ENABLED: boolean;
   };
   middlewareTracingEnabled: boolean;
   openai: {
@@ -613,7 +616,7 @@ export interface GeneratedConfig {
     DD_CIVISIBILITY_TEST_COMMAND: string | undefined;
     DD_CIVISIBILITY_TEST_MODULE_ID: string | undefined;
     DD_CIVISIBILITY_TEST_SESSION_ID: string | undefined;
-    DD_CODE_COVERAGE_FLAGS: string | undefined;
+    DD_CODE_COVERAGE_FLAGS: string[] | undefined;
     DD_TEST_EARLY_FLAKE_DETECTION_RETRY_COUNT: number | undefined;
     DD_TEST_FAILED_TEST_REPLAY_ENABLED: boolean;
     DD_TEST_FAILURE_SCREENSHOTS_ENABLED: boolean;
@@ -662,6 +665,7 @@ export interface GeneratedEnvVarConfig {
   DD_AI_GUARD_ENDPOINT: string | undefined;
   DD_AI_GUARD_MAX_CONTENT_SIZE: number;
   DD_AI_GUARD_MAX_MESSAGES_LENGTH: number;
+  DD_AI_GUARD_MCP_ENABLED: boolean;
   DD_AI_GUARD_REDACTION_ENABLED: boolean;
   DD_AI_GUARD_TIMEOUT: number;
   DD_API_KEY: string | undefined;
@@ -724,7 +728,7 @@ export interface GeneratedEnvVarConfig {
   DD_CIVISIBILITY_TEST_COMMAND: string | undefined;
   DD_CIVISIBILITY_TEST_MODULE_ID: string | undefined;
   DD_CIVISIBILITY_TEST_SESSION_ID: string | undefined;
-  DD_CODE_COVERAGE_FLAGS: string | undefined;
+  DD_CODE_COVERAGE_FLAGS: string[] | undefined;
   DD_CODE_ORIGIN_FOR_SPANS_ENABLED: boolean;
   DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: boolean;
   DD_COLD_START_TRACE_SKIP_LIB: string;
@@ -837,7 +841,8 @@ export interface GeneratedEnvVarConfig {
   DD_LOG_LEVEL: "debug" | "info" | "warn" | "error";
   DD_LOGS_INJECTION: boolean;
   DD_LOGS_OTEL_ENABLED: boolean;
-  DD_MCP_CAPTURE_INTENT: boolean;
+  DD_MCP_CAPTURE_INTENT: boolean | undefined;
+  DD_MCP_ENRICHMENT_ENABLED: boolean;
   DD_MERGE_XRAY_TRACES: boolean;
   DD_METRICS_OTEL_ENABLED: boolean;
   DD_MIN_COLD_START_DURATION: number;
@@ -1034,6 +1039,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_GIT_METADATA_ENABLED: boolean;
   DD_TRACE_GLOBAL_TAGS: Record<string, string> | undefined;
   DD_TRACE_GOOGLE_CLOUD_PUBSUB_ENABLED: boolean;
+  DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED: boolean;
   DD_TRACE_GOOGLE_CLOUD_VERTEXAI_ENABLED: boolean;
   DD_TRACE_GOOGLE_GAX_ENABLED: boolean;
   DD_TRACE_GOOGLE_GENAI_ENABLED: boolean;
