@@ -70,6 +70,14 @@ describe('Experimental Bun ESM/CJS instrumentation', function () {
         await run(BUN_RUNTIME, ['--preload', 'dd-trace/bun', 'shimmer/commonjs.mjs'], { LOAD_MODE: mode })
       })
     }
+
+    it('should instrument CommonJS modules first loaded via static import once', async function () {
+      if (!hasOnLoadPlugin(BUN_RUNTIME)) {
+        // Older Bun releases cannot load CommonJS source from onLoad.
+        this.skip()
+      }
+      await run(BUN_RUNTIME, ['--preload', 'dd-trace/bun', 'shimmer/commonjs.mjs'], { LOAD_MODE: 'static-import' })
+    })
   })
 
   describe('builtins', () => {
@@ -222,6 +230,17 @@ describe('Experimental Bun ESM/CJS instrumentation', function () {
         const record = JSON.parse(stdout.split('\n').find(line => line.startsWith('{')))
         assert.strictEqual(record.msg, 'hello')
         assert.strictEqual(record.dd?.span_id, span.span_id.toString())
+      })
+
+      it('should instrument pino statically imported as default and named CommonJS exports', async () => {
+        const stdout = await runFixture('pino-static.mjs', { DD_LOGS_INJECTION: 'true' })
+        const span = getSingleSpan('bun.shimmer.log')
+        const records = stdout.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))
+        assert.strictEqual(records.length, 2)
+        assert.strictEqual(records[0].msg, 'hello-default')
+        assert.strictEqual(records[0].dd?.span_id, span.span_id.toString())
+        assert.strictEqual(records[1].msg, 'hello-named')
+        assert.strictEqual(records[1].dd?.span_id, span.span_id.toString())
       })
 
       /**
