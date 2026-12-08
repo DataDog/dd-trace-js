@@ -1817,6 +1817,36 @@ describe('Plugin', () => {
             req.end()
           })
         })
+
+        it('should suppress propagation only on URLs that match a global sticky regex', async () => {
+          require('../../dd-trace').use('http', {
+            server: false,
+            client: { propagationBlocklist: [/\/private/gy] },
+          })
+
+          const headers = []
+          const port = await new Promise(resolve => {
+            appListener = server((req, res) => {
+              headers.push(req.headers)
+              res.end()
+            }, resolve)
+          })
+
+          for (const path of ['/private', '/private', '/public']) {
+            const [res] = await once(http.get({ port, path }), 'response')
+            const end = once(res, 'end')
+            res.resume()
+            await end
+          }
+
+          const [first, second, allowed] = headers
+          for (const blocked of [first, second]) {
+            assert.strictEqual(blocked['x-datadog-trace-id'], undefined)
+            assert.strictEqual(blocked.traceparent, undefined)
+          }
+          assert.ok(allowed['x-datadog-trace-id'])
+          assert.ok(allowed.traceparent)
+        })
       })
 
       describe('with blocklist configuration', () => {
