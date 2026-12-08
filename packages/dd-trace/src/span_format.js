@@ -430,10 +430,7 @@ function addMixedTag (meta, metrics, key, value, nested) {
       // Special case for Node.js Buffer and URL
       // TODO(BridgeAR)[31.03.2025]: Figure out if all typed arrays should be treated as buffers.
       if (isNodeBuffer(value) || isUrl(value)) {
-        if (key.length > MAX_METRIC_KEY_LENGTH) {
-          key = `${key.slice(0, MAX_METRIC_KEY_LENGTH)}...`
-        }
-        metrics[key] = value.toString()
+        addMixedTag(meta, metrics, key, value.toString(), nested)
       } else if (!Array.isArray(value) && !nested) {
         for (const [prop, val] of Object.entries(value)) {
           addMixedTag(meta, metrics, `${key}.${prop}`, val, true)
