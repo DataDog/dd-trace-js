@@ -147,21 +147,25 @@ describe('Lambda X-Ray metadata protocol', () => {
     assert.strictEqual(createSocket.callCount, 0)
   })
 
-  for (const error of [Error('socket failure'), 'non-Error failure']) {
-    it(`retains the source socket creation catch for ${error}`, () => {
-      createSocket.callsFake(() => { throw error })
+  for (const error of [Error('socket failure'), 'non-Error failure', { message: 'socket failure' }, null, undefined]) {
+    it(`contains and logs socket creation failure: ${error}`, () => {
+      // A direct replacement preserves `throw undefined`, which Sinon stubs swallow.
+      createSocket.restore()
+      sinon.replace(dgram, 'createSocket', () => { throw error })
       addMetadata(metadata)
       assert.strictEqual(socket.send.callCount, 0)
       assert.strictEqual(socket.close.callCount, 0)
+      assert.ok(debug.calledWith('Error occurred submitting to Xray daemon: %s', error))
     })
   }
 
-  for (const error of [Error('invalid destination'), 'non-Error failure']) {
-    it(`closes after a synchronous send failure only for Error values: ${error}`, () => {
-      socket.send.callsFake(() => { throw error })
+  for (const error of [Error('send failure'), 'non-Error failure', { message: 'send failure' }, null, undefined]) {
+    it(`closes and logs after a synchronous send failure: ${error}`, () => {
+      socket.send = () => { throw error }
       addMetadata(metadata)
-      assert.strictEqual(socket.close.callCount, error instanceof Error ? 1 : 0)
-      assert.strictEqual(socket.listenerCount('error'), error instanceof Error ? 0 : 1)
+      assert.strictEqual(socket.close.callCount, 1)
+      assert.strictEqual(socket.listenerCount('error'), 0)
+      assert.ok(debug.calledWith('Error occurred submitting to Xray daemon: %s', error))
     })
   }
 
@@ -215,15 +219,18 @@ describe('Lambda X-Ray metadata protocol', () => {
     assert.ok(debug.calledWith('Unable to close Lambda X-Ray socket: %s', failure))
   })
 
-  it('contains cleanup failure after a synchronous send throws', () => {
-    socket.send.throws(Error('send failed'))
-    const failure = Error('already closed')
-    socket.close.throws(failure)
-    addMetadata(metadata)
-    assert.strictEqual(socket.close.callCount, 1)
-    assert.strictEqual(socket.listenerCount('error'), 0)
-    assert.ok(debug.calledWith('Unable to close Lambda X-Ray socket: %s', failure))
-  })
+  for (const error of [Error('send failed'), 'non-Error failure']) {
+    it(`contains cleanup failure after a synchronous send throws: ${error}`, () => {
+      socket.send = () => { throw error }
+      const failure = Error('already closed')
+      socket.close.throws(failure)
+      addMetadata(metadata)
+      assert.strictEqual(socket.close.callCount, 1)
+      assert.strictEqual(socket.listenerCount('error'), 0)
+      assert.ok(debug.calledWith('Unable to close Lambda X-Ray socket: %s', failure))
+      assert.ok(debug.calledWith('Error occurred submitting to Xray daemon: %s', error))
+    })
+  }
 })
 
 // Exercise the actual UDP boundary in addition to the deterministic socket cases above.

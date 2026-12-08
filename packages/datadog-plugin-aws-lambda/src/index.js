@@ -40,9 +40,7 @@ class AwsLambdaPlugin extends TracingPlugin {
       traceExtractor: context.config?.traceExtractor ?? this.config.traceExtractor,
       decodeAuthorizerContext: context.config?.decodeAuthorizerContext ?? this.config.decodeAuthorizerContext,
     }
-    const wrapperContext = context.wrapperContext
-    const xrayMetadata = wrapperContext && (wrapperContext.xrayMetadata ??= {})
-    const extractor = new TraceContextExtractor(this.tracer, config, xrayMetadata)
+    const extractor = new TraceContextExtractor(this.tracer, config)
     const apply = extracted => {
       context.stepFunctionContext = extracted.stepFunctionContext
       const merge = context.config?.mergeXrayTraces ??
@@ -182,7 +180,11 @@ class AwsLambdaPlugin extends TracingPlugin {
       // it fired is left untouched here.
       // The shim's tracer.wrap finishes the invocation before onCompleteInvocation finishes its parent.
       context.lambdaSpan?.finish()
-      if (context.triggerTags) addLambdaTriggerTags(context.triggerTags)
+      try {
+        if (context.triggerTags) addLambdaTriggerTags(context.triggerTags)
+      } catch (error) {
+        log.debug('Unable to add Lambda trigger tags to X-Ray metadata: %s', error)
+      }
       const inferred = context.inferredSpan
       let finishTime
       try {

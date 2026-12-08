@@ -35,12 +35,10 @@ function wrapHandler (handler, config, monitor) {
   const isResponseStream = getDataProperty(handler, HANDLER_STREAMING) === STREAM_RESPONSE
   const completion = promisifiedHandler(handler)
   const invoke = monitor ? monitor(completion, true) : completion
-  const wrapperContext = {}
 
   function wrappedHandler (...args) {
     const invocationContext = {
       config,
-      wrapperContext,
       context: args[isResponseStream ? 2 : 1],
       event: args[0],
       isResponseStream,

@@ -431,7 +431,7 @@ describe('SpanAggStats', () => {
   it('should record a basic span', () => {
     const aggKey = new SpanAggKey(basicSpan)
     const aggStats = new SpanAggStats(aggKey)
-    aggStats.record(basicSpan)
+    aggStats.record(basicSpan, false)
 
     const okDistribution = new LogCollapsingLowestDenseDDSketch(0.00775)
     const errorDistribution = new LogCollapsingLowestDenseDDSketch(0.00775)
@@ -463,7 +463,7 @@ describe('SpanAggStats', () => {
   it('should record a top-level span', () => {
     const aggKey = new SpanAggKey(topLevelSpan)
     const aggStats = new SpanAggStats(aggKey)
-    aggStats.record(topLevelSpan)
+    aggStats.record(topLevelSpan, true)
 
     const okDistribution = new LogCollapsingLowestDenseDDSketch(0.00775)
     const errorDistribution = new LogCollapsingLowestDenseDDSketch(0.00775)
@@ -495,7 +495,7 @@ describe('SpanAggStats', () => {
   it('should record an error span', () => {
     const aggKey = new SpanAggKey(errorSpan)
     const aggStats = new SpanAggStats(aggKey)
-    aggStats.record(errorSpan)
+    aggStats.record(errorSpan, false)
 
     const okDistribution = new LogCollapsingLowestDenseDDSketch(0.00775)
     const errorDistribution = new LogCollapsingLowestDenseDDSketch(0.00775)
@@ -553,8 +553,8 @@ describe('SpanBuckets', () => {
       metrics: { ...basicSpan.metrics, [TOP_LEVEL_KEY]: 1 },
     }
 
-    localBuckets.forSpan(basicSpan).record(basicSpan)
-    localBuckets.forSpan(topLevelBasicSpan).record(topLevelBasicSpan)
+    localBuckets.forSpan(basicSpan).record(basicSpan, false)
+    localBuckets.forSpan(topLevelBasicSpan).record(topLevelBasicSpan, true)
 
     assert.strictEqual(localBuckets.size, 1)
     const stats = localBuckets.values().next().value
@@ -625,7 +625,8 @@ describe('SpanBuckets peer tags cardinality limit', () => {
     const buckets = new SpanBuckets(false, 2)
 
     for (const peerService of ['a', 'b', 'c', 'a', 'd', 'b']) {
-      buckets.forSpan(clientSpan(peerService), peerTagKeys).record(clientSpan(peerService))
+      const span = clientSpan(peerService)
+      buckets.forSpan(span, peerTagKeys).record(span, false)
     }
 
     assert.deepStrictEqual(peerTagsOf(buckets), [

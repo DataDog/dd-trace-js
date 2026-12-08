@@ -21,6 +21,7 @@ const exporters = require('../../../../ext/exporters')
 const { defaults } = require('../../src/config/defaults')
 const { getEnvironmentVariable, getEnvironmentVariables } = require('../../src/config/helper')
 const { assertObjectContains } = require('../../../../integration-tests/helpers')
+const applyConfigOverrides = require('../../../../scripts/release/apply-config-overrides')
 const { DD_MAJOR } = require('../../../../version')
 const StableConfig = require('../../src/config/stable')
 const telemetryMetrics = require('../../src/telemetry/metrics')
@@ -86,17 +87,16 @@ describe('Config', () => {
     const parsers = loadParsers('../../src/config/parsers', {})
     const loadSupportedConfigurations = proxyquire.noPreserveCache()
     const supportedConfigurations = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
+    applyConfigOverrides(supportedConfigurations.supportedConfigurations, ddMajor)
     const loadDefaults = proxyquire.noPreserveCache()
     const configDefaults = loadDefaults('../../src/config/defaults', {
       './supported-configurations.json': supportedConfigurations,
       '../log': log,
       './parsers': parsers,
-      '../../../../version': { DD_MAJOR: ddMajor },
     })
     const loadHelper = proxyquire.noPreserveCache()
     const configHelper = loadHelper('../../src/config/helper', {
       './supported-configurations.json': supportedConfigurations,
-      '../../../../version': { DD_MAJOR: ddMajor },
     })
     const loadServerless = proxyquire.noPreserveCache()
     const serverless = loadServerless('../../src/serverless', {})
@@ -143,6 +143,17 @@ describe('Config', () => {
   })
 
   describe('config-helper', () => {
+    for (const ddMajor of [5, 6, 7]) {
+      it(`uses the v${ddMajor} Electron default`, () => {
+        const config = getConfig({}, { ddMajor })
+
+        assert.strictEqual(config.DD_TRACE_ELECTRON_ENABLED, ddMajor < 7)
+        assertConfigUpdateContains(updateConfig.lastCall.args[0], [
+          { name: 'DD_TRACE_ELECTRON_ENABLED', value: ddMajor < 7, origin: 'default' },
+        ])
+      })
+    }
+
     it('enables tRPC tracing by default', () => {
       assert.strictEqual(getConfig().DD_TRACE_TRPC_ENABLED, true)
     })
@@ -221,8 +232,6 @@ describe('Config', () => {
         )
       })
 
-    // Load `helper.js` in isolation so a missing alias filter in helper.js cannot be masked by
-    // the same overrides applied from `defaults.js` against a shared module cache.
     const loadFreshHelper = () => {
       const loadSupportedConfigurations = proxyquire.noPreserveCache()
       const fresh = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
@@ -262,50 +271,6 @@ describe('Config', () => {
         () => helper.getEnvironmentVariable('DD_PROFILING_EXPERIMENTAL_CPU_ENABLED'),
         /Missing DD_PROFILING_EXPERIMENTAL_CPU_ENABLED env\/configuration in "supported-configurations.json" file./
       )
-    })
-
-    itV6Filter('applyMajorOverrides is idempotent on the same supportedConfigurations object', () => {
-      const loadSupportedConfigurations = proxyquire.noPreserveCache()
-      const fresh = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
-      const loadMajorOverrides = proxyquire.noPreserveCache()
-      const applyMajorOverrides = loadMajorOverrides('../../src/config/major-overrides', {})
-      const supported = fresh.supportedConfigurations
-      assert.ok('DD_PROFILING_EXPERIMENTAL_CPU_ENABLED' in supported)
-      supported.DD_PROFILING_CPU_ENABLED[0].aliases.push('DD_PROFILING_TEST_ALIAS')
-      applyMajorOverrides(supported, 6)
-      assert.strictEqual('DD_PROFILING_EXPERIMENTAL_CPU_ENABLED' in supported, false)
-      assert.strictEqual('DD_TRACE_EXPERIMENTAL_B3_ENABLED' in supported, false)
-      assert.strictEqual('DD_TRACE_EXPERIMENTAL_RUNTIME_ID_ENABLED' in supported, false)
-      const cpuEntry = supported.DD_PROFILING_CPU_ENABLED[0]
-      assert.ok(
-        !cpuEntry.aliases?.some((alias) => alias.startsWith('DD_PROFILING_EXPERIMENTAL_')),
-        `Got: ${inspect(cpuEntry.aliases)}`
-      )
-      assert.deepStrictEqual(cpuEntry.aliases, ['DD_PROFILING_TEST_ALIAS'])
-      const runtimeIdEntry = supported.DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED[0]
-      assert.strictEqual(runtimeIdEntry.aliases, undefined)
-
-      const beforeKeyCount = Object.keys(supported).length
-      applyMajorOverrides(supported, 6)
-      assert.strictEqual(Object.keys(supported).length, beforeKeyCount)
-    })
-
-    it('applyMajorOverrides is idempotent for v5 security controls', () => {
-      const loadSupportedConfigurations = proxyquire.noPreserveCache()
-      const fresh = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
-      const loadMajorOverrides = proxyquire.noPreserveCache()
-      const applyMajorOverrides = loadMajorOverrides('../../src/config/major-overrides', {})
-      const supported = fresh.supportedConfigurations
-      const iastEntry = supported.DD_IAST_SECURITY_CONTROLS_CONFIGURATION[0]
-
-      applyMajorOverrides(supported, 5)
-      applyMajorOverrides(supported, 5)
-
-      assert.deepStrictEqual(iastEntry.configurationNames, [
-        'iast.securityControlsConfiguration',
-        'experimental.iast.securityControlsConfiguration',
-      ])
-      assert.strictEqual(iastEntry.internalPropertyName, undefined)
     })
 
     it('does not retain any internalPropertyName entries in supported-configurations.json', () => {
@@ -376,15 +341,27 @@ describe('Config', () => {
     })
   })
 
-  describe('DD_MCP_CAPTURE_INTENT', () => {
-    it('defaults to false', () => {
-      assert.strictEqual(getConfig().mcp.DD_MCP_CAPTURE_INTENT, false)
+  describe('DD_MCP_ENRICHMENT_ENABLED', () => {
+    it('defaults to true', () => {
+      assert.strictEqual(getConfig().mcp.DD_MCP_ENRICHMENT_ENABLED, true)
     })
 
-    it('can be enabled with the environment variable', () => {
-      process.env.DD_MCP_CAPTURE_INTENT = 'true'
+    it('can be disabled with the environment variable', () => {
+      process.env.DD_MCP_ENRICHMENT_ENABLED = 'false'
 
-      assert.strictEqual(getConfig().mcp.DD_MCP_CAPTURE_INTENT, true)
+      assert.strictEqual(getConfig().mcp.DD_MCP_ENRICHMENT_ENABLED, false)
+    })
+  })
+
+  describe('DD_MCP_CAPTURE_INTENT', () => {
+    it('has no default, so MCP enrichment decides', () => {
+      assert.strictEqual(getConfig().mcp.DD_MCP_CAPTURE_INTENT, undefined)
+    })
+
+    it('can be set with the environment variable', () => {
+      process.env.DD_MCP_CAPTURE_INTENT = 'false'
+
+      assert.strictEqual(getConfig().mcp.DD_MCP_CAPTURE_INTENT, false)
     })
   })
 
@@ -2383,6 +2360,7 @@ describe('Config', () => {
         DD_AI_GUARD_ENABLED: false,
         DD_AI_GUARD_ENDPOINT: undefined,
         DD_AI_GUARD_MAX_MESSAGES_LENGTH: 16,
+        DD_AI_GUARD_MCP_ENABLED: true,
         DD_AI_GUARD_REDACTION_ENABLED: true,
         DD_AI_GUARD_TIMEOUT: 10_000,
         DD_AI_GUARD_MAX_CONTENT_SIZE: 512 * 1024,
@@ -2527,6 +2505,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_ENDPOINT', value: null, origin: 'default' },
       { name: 'DD_AI_GUARD_MAX_CONTENT_SIZE', value: 512 * 1024, origin: 'default' },
       { name: 'DD_AI_GUARD_MAX_MESSAGES_LENGTH', value: 16, origin: 'default' },
+      { name: 'DD_AI_GUARD_MCP_ENABLED', value: true, origin: 'default' },
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: true, origin: 'default' },
       { name: 'DD_AI_GUARD_TIMEOUT', value: 10_000, origin: 'default' },
       { name: 'DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED', value: false, origin: 'default' },
@@ -2699,6 +2678,7 @@ describe('Config', () => {
     process.env.DD_AI_GUARD_ENDPOINT = 'https://dd.datad0g.com/api/unstable/ai-guard'
     process.env.DD_AI_GUARD_MAX_CONTENT_SIZE = String(1024 * 1024)
     process.env.DD_AI_GUARD_MAX_MESSAGES_LENGTH = '32'
+    process.env.DD_AI_GUARD_MCP_ENABLED = 'false'
     process.env.DD_AI_GUARD_REDACTION_ENABLED = 'false'
     process.env.DD_AI_GUARD_TIMEOUT = '2000'
     process.env.DD_API_SECURITY_ENABLED = 'true'
@@ -2884,6 +2864,7 @@ describe('Config', () => {
         DD_AI_GUARD_ENDPOINT: 'https://dd.datad0g.com/api/unstable/ai-guard',
         DD_AI_GUARD_MAX_CONTENT_SIZE: 1024 * 1024,
         DD_AI_GUARD_MAX_MESSAGES_LENGTH: 32,
+        DD_AI_GUARD_MCP_ENABLED: false,
         DD_AI_GUARD_REDACTION_ENABLED: false,
         DD_AI_GUARD_TIMEOUT: 2000,
       },
@@ -3020,6 +3001,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_ENDPOINT', value: null, origin: 'default' },
       { name: 'DD_AI_GUARD_MAX_CONTENT_SIZE', value: 512 * 1024, origin: 'default' },
       { name: 'DD_AI_GUARD_MAX_MESSAGES_LENGTH', value: 16, origin: 'default' },
+      { name: 'DD_AI_GUARD_MCP_ENABLED', value: true, origin: 'default' },
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: true, origin: 'default' },
       { name: 'DD_AI_GUARD_TIMEOUT', value: 10_000, origin: 'default' },
       { name: 'DD_AI_GUARD_ANALYZE_STREAM_RESPONSES_ENABLED', value: true, origin: 'env_var' },
@@ -3029,6 +3011,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_TIMEOUT', value: 2000, origin: 'env_var' },
       { name: 'DD_AI_GUARD_MAX_CONTENT_SIZE', value: 1024 * 1024, origin: 'env_var' },
       { name: 'DD_AI_GUARD_MAX_MESSAGES_LENGTH', value: 32, origin: 'env_var' },
+      { name: 'DD_AI_GUARD_MCP_ENABLED', value: false, origin: 'env_var' },
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: false, origin: 'env_var' },
       { name: 'DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED', value: true, origin: 'env_var' },
       { name: 'DD_TRACE_EXPERIMENTAL_EXPORTER', value: 'log', origin: 'env_var' },
@@ -3466,6 +3449,7 @@ describe('Config', () => {
           endpoint: 'https://dd.datad0g.com/api/unstable/ai-guard',
           maxContentSize: 1024 * 1024,
           maxMessagesLength: 32,
+          mcpEnabled: false,
           redactionEnabled: true,
           timeout: 2000,
         },
@@ -3573,6 +3557,7 @@ describe('Config', () => {
         DD_AI_GUARD_ENDPOINT: 'https://dd.datad0g.com/api/unstable/ai-guard',
         DD_AI_GUARD_MAX_CONTENT_SIZE: 1024 * 1024,
         DD_AI_GUARD_MAX_MESSAGES_LENGTH: 32,
+        DD_AI_GUARD_MCP_ENABLED: false,
         DD_AI_GUARD_REDACTION_ENABLED: true,
         DD_AI_GUARD_TIMEOUT: 2000,
       },
@@ -3728,6 +3713,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_ENDPOINT', value: 'https://dd.datad0g.com/api/unstable/ai-guard', origin: 'code' },
       { name: 'DD_AI_GUARD_MAX_CONTENT_SIZE', value: 1024 * 1024, origin: 'code' },
       { name: 'DD_AI_GUARD_MAX_MESSAGES_LENGTH', value: 32, origin: 'code' },
+      { name: 'DD_AI_GUARD_MCP_ENABLED', value: false, origin: 'code' },
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: true, origin: 'code' },
       { name: 'DD_AI_GUARD_TIMEOUT', value: 2_000, origin: 'code' },
       { name: 'DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED', value: true, origin: 'code' },
@@ -4057,6 +4043,7 @@ describe('Config', () => {
     process.env.DD_AI_GUARD_ENDPOINT = 'https://dd.datadog.com/api/unstable/ai-guard'
     process.env.DD_AI_GUARD_MAX_CONTENT_SIZE = String(512 * 1024)
     process.env.DD_AI_GUARD_MAX_MESSAGES_LENGTH = '16'
+    process.env.DD_AI_GUARD_MCP_ENABLED = 'true'
     process.env.DD_AI_GUARD_REDACTION_ENABLED = 'false'
     process.env.DD_AI_GUARD_TIMEOUT = '1000'
     process.env.DD_API_KEY = '123'
@@ -4196,6 +4183,7 @@ describe('Config', () => {
           endpoint: 'https://dd.datad0g.com/api/unstable/ai-guard',
           maxContentSize: 1024 * 1024,
           maxMessagesLength: 32,
+          mcpEnabled: false,
           redactionEnabled: true,
           timeout: 2000,
         },
@@ -4303,6 +4291,7 @@ describe('Config', () => {
         DD_AI_GUARD_ENDPOINT: 'https://dd.datad0g.com/api/unstable/ai-guard',
         DD_AI_GUARD_MAX_CONTENT_SIZE: 1024 * 1024,
         DD_AI_GUARD_MAX_MESSAGES_LENGTH: 32,
+        DD_AI_GUARD_MCP_ENABLED: false,
         DD_AI_GUARD_REDACTION_ENABLED: true,
         DD_AI_GUARD_TIMEOUT: 2000,
       },
@@ -5653,6 +5642,35 @@ describe('Config', () => {
     })
   })
 
+  context('MCP distributed tracing', () => {
+    it('enables propagation by default and reports its origin', () => {
+      const config = getConfig()
+
+      assert.strictEqual(config.mcp.DD_MCP_DISTRIBUTED_TRACING, true)
+      assertConfigUpdateContains(updateConfig.firstCall.args[0], [{
+        name: 'DD_MCP_DISTRIBUTED_TRACING', value: true, origin: 'default',
+      }])
+    })
+
+    for (const { value, expected } of [
+      { value: 'true', expected: true },
+      { value: '1', expected: true },
+      { value: 'false', expected: false },
+      { value: '0', expected: false },
+    ]) {
+      it(`parses DD_MCP_DISTRIBUTED_TRACING=${value} and reports the environment origin`, () => {
+        process.env.DD_MCP_DISTRIBUTED_TRACING = value
+
+        const config = getConfig()
+
+        assert.strictEqual(config.mcp.DD_MCP_DISTRIBUTED_TRACING, expected)
+        assertConfigUpdateContains(updateConfig.firstCall.args[0], [{
+          name: 'DD_MCP_DISTRIBUTED_TRACING', value: expected, origin: 'env_var',
+        }])
+      })
+    }
+  })
+
   context('llmobs config', () => {
     it('should use canonical LLMObs names internally', () => {
       const config = getConfig({
@@ -6791,6 +6809,50 @@ rules:
       assertConfigUpdateContains(updateConfig.firstCall.args[0], [
         { name: 'DD_APPSEC_COLLECT_ALL_HEADERS', value: false, origin: 'default' },
       ])
+    })
+
+    describe('DD_DATA_STREAMS_ENABLED', () => {
+      const envValues = [undefined, 'true', 'false']
+      const rcValues = [undefined, 'true', 'false']
+
+      for (const envValue of envValues) {
+        for (const rcValue of rcValues) {
+          const expected = rcValue === undefined ? envValue === 'true' : rcValue === 'true'
+
+          it(`should resolve dsmEnabled to ${expected} with env ${envValue} and remote config ${rcValue}`, () => {
+            if (envValue !== undefined) process.env.DD_DATA_STREAMS_ENABLED = envValue
+            const config = getConfig()
+
+            config.setRemoteConfig(rcValue === undefined ? {} : { DD_DATA_STREAMS_ENABLED: rcValue })
+
+            assert.strictEqual(config.dsmEnabled, expected)
+            assert.strictEqual(
+              config.getOrigin('dsmEnabled'),
+              rcValue === undefined ? (envValue === undefined ? 'default' : 'env_var') : 'remote_config'
+            )
+          })
+
+          it(`should fall back to env ${envValue} when remote config ${rcValue} is removed`, () => {
+            if (envValue !== undefined) process.env.DD_DATA_STREAMS_ENABLED = envValue
+            const config = getConfig()
+
+            if (rcValue !== undefined) config.setRemoteConfig({ DD_DATA_STREAMS_ENABLED: rcValue })
+            config.setRemoteConfig(null)
+
+            assert.strictEqual(config.dsmEnabled, envValue === 'true')
+          })
+        }
+      }
+
+      it('should keep dsmEnabled false in agentless mode even when remote config enables it', () => {
+        process.env.DD_AGENTLESS_ENABLED = 'true'
+        process.env.DD_API_KEY = 'api-key'
+        const config = getConfig()
+
+        config.setRemoteConfig({ DD_DATA_STREAMS_ENABLED: 'true' })
+
+        assert.strictEqual(config.dsmEnabled, false)
+      })
     })
 
     it('should resolve env-var-keyed configs via configurationsTable', () => {
@@ -8261,7 +8323,6 @@ rules:
         './supported-configurations.json': supportedConfigurations,
         '../log': log,
         './parsers': parsers,
-        '../../../../version': { DD_MAJOR },
       })
       const loadHelper = proxyquire.noPreserveCache()
       const configHelper = loadHelper('../../src/config/helper', {
