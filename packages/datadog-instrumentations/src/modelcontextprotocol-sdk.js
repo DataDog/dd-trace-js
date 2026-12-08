@@ -15,8 +15,8 @@ const serverToolRegisteredCh = channel('apm:mcp:server:tool:registered')
 const DISTRIBUTED_TRACE_META_KEY = '_dd_trace_context'
 const TRACED_METHOD_PREFIX = /^(?:tools|resources|prompts)\//
 const CLOSED_TOOL_SCHEMA_KEYS = new Set([
-  '$id', '$schema', 'additionalProperties', 'default', 'deprecated', 'description', 'examples',
-  'properties', 'readOnly', 'required', 'title', 'type', 'writeOnly',
+  '$defs', '$id', '$schema', 'additionalProperties', 'default', 'definitions', 'deprecated',
+  'description', 'examples', 'properties', 'readOnly', 'required', 'title', 'type', 'writeOnly',
 ])
 
 // Maps Protocol instance → Map<requestId, ctx>. Shares the ctx object between

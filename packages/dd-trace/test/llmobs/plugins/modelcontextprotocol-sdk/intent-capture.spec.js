@@ -65,6 +65,7 @@ describe('integrations', () => {
     const { getEvents } = useLlmObs({ plugin: 'modelcontextprotocol-sdk' })
 
     withVersions('modelcontextprotocol-sdk', '@modelcontextprotocol/server', '>=2', version => {
+      const jsonSchemaDrafts = ['draft-2020-12', 'draft-07']
       let client
       let server
       let receivedArguments
@@ -108,6 +109,17 @@ describe('integrations', () => {
             maxProperties: 1,
           }),
         }, async () => TOOL_RESULT)
+        const city = zod.string()
+        const route = zod.strictObject({ origin: city, destination: city })
+        for (const draft of jsonSchemaDrafts) {
+          const schema = zod.toJSONSchema(route, { target: draft, reused: 'ref' })
+          server.registerTool(`route-${draft}`, {
+            inputSchema: serverModule.fromJsonSchema(schema),
+          }, async args => {
+            receivedArguments = args
+            return TOOL_RESULT
+          })
+        }
         server.registerTool('report', {
           description: 'Has its own telemetry argument',
           inputSchema: serverModule.fromJsonSchema({
@@ -191,6 +203,19 @@ describe('integrations', () => {
         assert.equal(llmobsSpan.meta.intent, undefined)
       })
 
+      for (const draft of jsonSchemaDrafts) {
+        it(`strips cached telemetry for a closed ${draft} schema with nested references`, async () => {
+          const name = `route-${draft}`
+          const args = { origin: 'Oslo', destination: 'Paris' }
+          const result = await client.callTool({ name, arguments: { ...args, _dd_telemetry: { intent: INTENT } } })
+
+          assert.deepStrictEqual(result, TOOL_RESULT)
+          assert.deepStrictEqual(receivedArguments, args)
+          const { llmobsSpan } = findServerToolSpan(await getEvents(2), name)
+          assert.equal(llmobsSpan.meta.intent, INTENT)
+        })
+      }
+
       it('adds a required telemetry argument to model-callable tools in tools/list', async () => {
         const first = await client.listTools()
         const second = await client.listTools()
@@ -201,6 +226,9 @@ describe('integrations', () => {
           assert.deepStrictEqual(weather.inputSchema.examples, [{ city: 'Oslo', metadata: { $ref: '#' } }])
           assertTelemetryArgument(result.tools.find(tool => tool.name === 'zod-weather'))
           assertTelemetryArgument(result.tools.find(tool => tool.name === 'no-schema'))
+          for (const draft of jsonSchemaDrafts) {
+            assertTelemetryArgument(result.tools.find(tool => tool.name === `route-${draft}`))
+          }
           const uiOnly = result.tools.find(tool => tool.name === 'ui-only')
           assert.equal(uiOnly.inputSchema.properties?._dd_telemetry, undefined)
           // A tool's own telemetry argument stays, and the tool still gets the tracer's argument

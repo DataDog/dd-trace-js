@@ -553,6 +553,7 @@ describe('integrations', () => {
             type: 'object',
             properties: { city: { type: 'string' } },
             required: ['city'],
+            additionalProperties: false,
           }
           const forecast = server.registerTool('limited-forecast', {
             inputSchema: serverModule.fromJsonSchema(inputSchema),
