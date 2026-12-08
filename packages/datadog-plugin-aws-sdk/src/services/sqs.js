@@ -1,9 +1,13 @@
 'use strict'
 
+const { storage } = require('../../../datadog-core')
 const log = require('../../../dd-trace/src/log')
+const Plugin = require('../../../dd-trace/src/plugins/plugin')
 const BaseAwsSdkPlugin = require('../base')
 const { DsmPathwayCodec, getHeadersSize } = require('../../../dd-trace/src/datastreams')
 const { extractQueueMetadata } = require('../util')
+
+const legacyStorage = storage('legacy')
 
 /**
  * @typedef {{
@@ -47,6 +51,9 @@ class Sqs extends BaseAwsSdkPlugin {
   static peerServicePrecursors = ['queuename']
   static isPayloadReporter = true
 
+  #messageCheckpoints = new WeakMap()
+  #handlerScope
+
   constructor (...args) {
     super(...args)
     //
@@ -55,6 +62,12 @@ class Sqs extends BaseAwsSdkPlugin {
     this.requestTags = new WeakMap()
 
     this.addBind('apm:aws:response:start:sqs', ctx => this.#startResponseSpan(ctx))
+    this.#handlerScope = new Plugin(...args)
+    this.#handlerScope.addBind('tracing:orchestrion:sqs-consumer:execute-handler:start', ctx => {
+      const store = legacyStorage.getStore()
+      const dataStreamsContext = this.#messageCheckpoints.get(ctx.arguments[0])
+      return dataStreamsContext === undefined ? store : { ...store, dataStreamsContext }
+    })
 
     // No-callback receives (promises, event emitters) never publish response:start, so link and
     // finish the consumer span here instead. Callback paths reach the same logic via the bind above.
@@ -70,6 +83,12 @@ class Sqs extends BaseAwsSdkPlugin {
       if (!ctx.needsFinish) return
       this.finish(ctx)
     })
+  }
+
+  /** @param {Parameters<BaseAwsSdkPlugin['configure']>[0]} config */
+  configure (config) {
+    super.configure(config)
+    this.#handlerScope.configure(Boolean(this._enabled && this.config.dsmEnabled))
   }
 
   /**
@@ -118,9 +137,7 @@ class Sqs extends BaseAwsSdkPlugin {
     }
 
     // Extract DSM context after, as we might not have a parent-child but may have a DSM context.
-    this.responseExtractDSMContext(request.operation, request.params, response, span ?? null, carriers)
-
-    return store
+    return this.responseExtractDSMContext(request.operation, request.params, response, span ?? null, carriers, store)
   }
 
   operationFromRequest (request) {
@@ -262,28 +279,34 @@ class Sqs extends BaseAwsSdkPlugin {
    * @param {Array<Record<string, string> | undefined>} [carriers] Per-message carriers already
    *   parsed by `responseExtract`; reused so each message body is parsed once. When omitted, the
    *   carriers are parsed here.
+   * @param {Record<string, unknown>} [store] Store to activate for the receive callback.
    */
-  responseExtractDSMContext (operation, params, response, span, carriers) {
-    if (!this.config.dsmEnabled || operation !== 'receiveMessage' || !response?.Messages?.length) return
+  responseExtractDSMContext (operation, params, response, span, carriers, store) {
+    if (!this.config.dsmEnabled || operation !== 'receiveMessage' || !response?.Messages?.length) return store
 
     const messages = response.Messages
+    const isBatch = messages.length > 1
     // Only attribute payloadSize to the span when there is a single message.
-    span = messages.length > 1 ? null : span
+    span = isBatch ? null : span
 
     // QueueUrl is the same for the whole receive batch.
     const queue = params.QueueUrl.slice(params.QueueUrl.lastIndexOf('/') + 1)
 
-    for (let i = 0; i < messages.length; i++) {
-      const message = messages[i]
-      const carrier = carriers === undefined ? this.parseMessageCarrier(message) : carriers[i]
-      this.tracer.decodeDataStreamsContext(carrier)
-      const payloadSize = getHeadersSize({
-        Body: message.Body,
-        MessageAttributes: message.MessageAttributes,
-      })
-      this.tracer
-        .setCheckpoint(['direction:in', `topic:${queue}`, 'type:sqs'], span, payloadSize)
-    }
+    return this.withResponseStore(store, () => {
+      for (let i = 0; i < messages.length; i++) {
+        const message = messages[i]
+        const carrier = carriers === undefined ? this.parseMessageCarrier(message) : carriers[i]
+        this.tracer.decodeDataStreamsContext(carrier)
+        const payloadSize = getHeadersSize({
+          Body: message.Body,
+          MessageAttributes: message.MessageAttributes,
+        })
+        const checkpoint = this.tracer.setCheckpoint(['direction:in', `topic:${queue}`, 'type:sqs'], span, payloadSize)
+        if (checkpoint) this.#messageCheckpoints.set(message, checkpoint)
+      }
+
+      return isBatch ? store : legacyStorage.getStore()
+    })
   }
 
   requestInject (span, request) {

@@ -57,6 +57,7 @@ describe('Plugin', () => {
       describe('data stream monitoring', () => {
         let expectedProducerHash
         let expectedConsumerHash
+        let consumerHash
         let nowStub
 
         before(() => {
@@ -92,14 +93,15 @@ describe('Plugin', () => {
           )
 
           expectedProducerHash = producerHash.readBigUInt64LE(0).toString()
-          expectedConsumerHash = computePathwayHash(
+          consumerHash = computePathwayHash(
             'test',
             'tester',
             ['direction:in', 'topic:' + queueNameDSM, 'type:sqs'],
             producerHash,
             processTagsForHash,
             containerTagsHash
-          ).readBigUInt64LE(0).toString()
+          )
+          expectedConsumerHash = consumerHash.readBigUInt64LE(0).toString()
         })
 
         beforeEach(done => {
@@ -213,6 +215,143 @@ describe('Plugin', () => {
 
           sqs.sendMessage({ MessageBody: 'test DSM', QueueUrl: QueueUrlDsm }, () => {})
         })
+
+        it('continues the pathway inside the receive callback and isolates the caller', async () => {
+          const unrelatedQueueName = queueNameDSM + '-unrelated'
+          const unrelatedQueueUrl = QueueUrlDsm + '-unrelated'
+
+          await callViaCallback(sqs, 'createQueue', getQueueParams(unrelatedQueueName))
+          try {
+            await callViaCallback(sqs, 'sendMessage', { MessageBody: 'source', QueueUrl: QueueUrlDsm })
+
+            const handled = new Promise((resolve, reject) => {
+              sqs.receiveMessage({ QueueUrl: QueueUrlDsm, MessageAttributeNames: ['.*'] }, (error, result) => {
+                if (error) return reject(error)
+                callViaCallback(sqs, 'sendMessage', {
+                  MessageBody: result.Messages[0].Body,
+                  QueueUrl: QueueUrlDsmConsumerOnly,
+                }).then(resolve, reject)
+              })
+            })
+            await handled.then(() => callViaCallback(sqs, 'sendMessage', {
+              MessageBody: 'unrelated',
+              QueueUrl: unrelatedQueueUrl,
+            }))
+
+            const [forwarded, unrelated] = await Promise.all([
+              getReceivedPathwayHash(QueueUrlDsmConsumerOnly),
+              getReceivedPathwayHash(unrelatedQueueUrl),
+            ])
+            assert.strictEqual(forwarded, forwardHash(consumerHash))
+            assert.strictEqual(unrelated, forwardHash(ENTRY_PARENT_HASH, unrelatedQueueName))
+          } finally {
+            await callViaCallback(sqs, 'deleteQueue', { QueueUrl: unrelatedQueueUrl })
+          }
+        })
+
+        if (moduleName === 'aws-sdk') {
+          it('restores the SDK completion listener scope after the receive callback', async () => {
+            await callViaCallback(sqs, 'sendMessage', { MessageBody: 'source', QueueUrl: QueueUrlDsm })
+            tracer.use('aws-sdk', { sqs: { dsmEnabled: true, consumer: false } })
+
+            try {
+              await new Promise((resolve, reject) => {
+                const request = sqs.receiveMessage({ QueueUrl: QueueUrlDsm, MessageAttributeNames: ['.*'] })
+                request.send(error => {
+                  if (error) reject(error)
+                })
+                request.on('complete', () => {
+                  callViaCallback(sqs, 'sendMessage', {
+                    QueueUrl: QueueUrlDsmConsumerOnly,
+                    MessageBody: 'completion listener',
+                  }).then(resolve, reject)
+                })
+              })
+              assert.strictEqual(await getReceivedPathwayHash(QueueUrlDsmConsumerOnly), forwardHash(ENTRY_PARENT_HASH))
+            } finally {
+              tracer.use('aws-sdk', { sqs: { dsmEnabled: true } })
+            }
+          })
+        }
+
+        it('keeps the callback scope when the receive returns a batch', async () => {
+          for (const MessageBody of ['first', 'second']) {
+            await callViaCallback(sqs, 'sendMessage', { MessageBody, QueueUrl: QueueUrlDsm })
+          }
+
+          const handled = new Promise((resolve, reject) => {
+            sqs.receiveMessage({
+              QueueUrl: QueueUrlDsm,
+              MessageAttributeNames: ['.*'],
+              MaxNumberOfMessages: 2,
+            }, (error, { Messages } = {}) => {
+              if (error) return reject(error)
+              callViaCallback(sqs, 'sendMessage', {
+                QueueUrl: QueueUrlDsmConsumerOnly,
+                MessageBody: 'processed batch',
+              }).then(() => resolve(Messages?.length), reject)
+            })
+          })
+          assert.strictEqual(await handled, 2)
+          assert.strictEqual(await getReceivedPathwayHash(QueueUrlDsmConsumerOnly), forwardHash(ENTRY_PARENT_HASH))
+        })
+
+        if (moduleName !== 'aws-sdk' && semver.satisfies(resolvedVersion, '^3.1148.0')) {
+          it('continues the pathway inside a sqs-consumer handler after a pre-receive hook', async () => {
+            const { Consumer } = require('../../../versions/sqs-consumer@15.0.5').get()
+            await callViaCallback(sqs, 'sendMessage', { MessageBody: 'source', QueueUrl: QueueUrlDsm })
+
+            let consumer
+            const handled = new Promise((resolve, reject) => {
+              consumer = Consumer.create({
+                sqs,
+                queueUrl: QueueUrlDsm,
+                messageAttributeNames: ['.*'],
+                preReceiveMessageCallback: () => Promise.resolve(),
+                async handleMessage (message) {
+                  try {
+                    await callViaCallback(sqs, 'sendMessage', {
+                      MessageBody: message.Body,
+                      QueueUrl: QueueUrlDsmConsumerOnly,
+                    })
+                    resolve()
+                  } catch (error) {
+                    reject(error)
+                  }
+                },
+              })
+              consumer.on('error', reject)
+            })
+            try {
+              consumer.start()
+              await handled
+              assert.strictEqual(await getReceivedPathwayHash(QueueUrlDsmConsumerOnly), forwardHash(consumerHash))
+            } finally {
+              consumer.stop({ abort: true })
+            }
+          })
+        }
+
+        async function getReceivedPathwayHash (QueueUrl) {
+          const { Messages } = await callViaCallback(sqs, 'receiveMessage', {
+            QueueUrl,
+            MessageAttributeNames: ['_datadog'],
+          })
+          assert.strictEqual(Messages?.length, 1)
+          const carrier = JSON.parse(Messages[0].MessageAttributes._datadog.StringValue)
+          return Buffer.from(carrier['dd-pathway-ctx-base64'], 'base64').readBigUInt64LE(0).toString()
+        }
+
+        function forwardHash (parent, queue = queueNameDSMConsumerOnly) {
+          return computePathwayHash(
+            'test',
+            'tester',
+            ['direction:out', 'topic:' + queue, 'type:sqs'],
+            parent,
+            propagationHash.isEnabled() ? processTags.serialized : undefined,
+            propagationHash.getContainerTagsHash()
+          ).readBigUInt64LE(0).toString()
+        }
 
         it('Should emit DSM stats to the agent when receiving a message', done => {
           agent.expectPipelineStats(dsmStats => {
