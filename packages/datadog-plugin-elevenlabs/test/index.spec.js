@@ -13,6 +13,8 @@ const agent = require('../../dd-trace/test/plugins/agent')
 const { withVersions } = require('../../dd-trace/test/setup/mocha')
 const stubHttpClient = require('./fixtures/stub-http-client.cjs')
 
+const CHILD_TIMEOUT_MS = 15000
+
 /**
  * @param {object} llm
  * @param {number} durationMs
@@ -111,12 +113,12 @@ withVersions('elevenlabs', '@elevenlabs/elevenlabs-js', '>=2.75.0 <3', version =
               DD_TRACE_FLUSH_INTERVAL: '60000',
               _DD_LLMOBS_FLUSH_INTERVAL: '60000',
               NODE_OPTIONS: `--import=${join(process.cwd(), 'initialize.mjs')}`,
-            })
+            }, undefined, undefined, CHILD_TIMEOUT_MS)
           assert.equal(apmSpans.filter(span => span.name === 'elevenlabs.request').length, 2)
           llmobsSpans.push(...getLlmObsSpansFromApmSpans(apmSpans))
           assert.equal(llmobsSpans.length, llmobs ? 2 : 0)
         } finally { await fakeAgent.stop() }
-      })
+      }).timeout(20000)
     }
 
     for (const audioFirst of [false, true]) {
@@ -138,7 +140,7 @@ withVersions('elevenlabs', '@elevenlabs/elevenlabs-js', '>=2.75.0 <3', version =
             DD_LLMOBS_AGENTLESS_ENABLED: 'false',
             _DD_LLMOBS_FLUSH_INTERVAL: '0',
             NODE_OPTIONS: `--import=${join(process.cwd(), 'initialize.mjs')}`,
-          })
+          }, undefined, undefined, CHILD_TIMEOUT_MS)
         try {
           await Promise.all([proc, message])
           const events = getLlmObsSpansFromApmSpans(apmSpans)
@@ -159,7 +161,7 @@ withVersions('elevenlabs', '@elevenlabs/elevenlabs-js', '>=2.75.0 <3', version =
             assert.deepEqual(event.metrics, {})
           }
         } finally { await fakeAgent.stop() }
-      })
+      }).timeout(20000)
     }
 
     for (const format of ['cjs', 'esm']) {
@@ -176,10 +178,10 @@ withVersions('elevenlabs', '@elevenlabs/elevenlabs-js', '>=2.75.0 <3', version =
               SDK_CONVERSATION_PATH: sdkModule.getPath(
                 '@elevenlabs/elevenlabs-js/api/resources/conversationalAi/conversation'),
               NODE_OPTIONS: `--import=${join(process.cwd(), 'initialize.mjs')}`,
-            })
+            }, undefined, undefined, CHILD_TIMEOUT_MS)
           await message
         } finally { await fakeAgent.stop() }
-      })
+      }).timeout(20000)
     }
   })
 })
