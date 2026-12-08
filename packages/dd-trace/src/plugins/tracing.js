@@ -1,6 +1,7 @@
 'use strict'
 
 const { storage } = require('../../../datadog-core')
+const { createLegacyScope } = require('../../../datadog-core/src/legacy-scope')
 const analyticsSampler = require('../analytics_sampler')
 const { COMPONENT, SVC_SRC_KEY } = require('../constants')
 const { INTEGRATION_SERVICE } = require('../service-naming/source-resolver')
@@ -268,7 +269,7 @@ class TracingPlugin extends Plugin {
 
     // TODO: Remove this after migration to TracingChannel is done.
     if (enterOrCtx === true) {
-      legacyStorage.enterWith({ ...store, span })
+      legacyStorage.enterWith(store === undefined ? createLegacyScope(undefined, span) : { ...store, span })
     } else if (enterOrCtx) {
       enterOrCtx.parentStore = store
       enterOrCtx.currentStore = { ...store, span }

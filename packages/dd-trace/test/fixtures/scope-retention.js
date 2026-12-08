@@ -1,0 +1,195 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const { inspect } = require('node:util')
+
+const { context, ROOT_CONTEXT, trace } = require('@opentelemetry/api')
+
+const { isACFActive, storage } = require('../../../datadog-core/src/storage')
+const { getDataStreamsContext, setDataStreamsContext } = require('../../src/datastreams/context')
+const TracerProvider = require('../../src/opentelemetry/tracer_provider')
+const { acquireChannels, enterCh, releaseChannels } = require('../../src/storage-channels')
+
+const tracer = require('../../../..').init({ plugins: false, startupLogs: false, url: 'http://127.0.0.1:1' })
+const scope = tracer.scope()
+const provider = new TracerProvider()
+provider.register()
+const otel = provider.getTracer('scope-retention')
+const scenario = process.argv[2]
+let pathway = { hash: 1n }
+
+if (scenario === 'capture') {
+  const missing = createSpans('missing scope')
+  const empty = tracer.trace('outer', () => createSpans('empty scope'))
+  const restored = createSpans('restored after outer scope')
+
+  setDataStreamsContext(pathway)
+  assert.deepStrictEqual(checkMetadata(missing), [pathway, pathway])
+  assert.deepStrictEqual(checkMetadata(empty), [null, null])
+  assert.deepStrictEqual(checkMetadata(restored), [isACFActive ? pathway : null, pathway])
+} else if (scenario === 'live') {
+  checkLiveStore()
+} else if (scenario === 'transitions') {
+  checkTransitions()
+} else if (scenario === 'mixed') {
+  checkMixedScope()
+} else {
+  const hasMetadata = scenario === 'metadata' || scenario === 'rebind'
+  if (hasMetadata) setDataStreamsContext(pathway)
+
+  const sampled = new Map()
+  let ticks = 0
+  let traceId
+
+  function run () {
+    const active = scope.active()
+    assert.ok(active)
+    const spanContext = active.context()
+    if (++ticks === 1) traceId = spanContext.toTraceId()
+    if (scenario === 'root' && ticks > 1) {
+      assert.notStrictEqual(spanContext.toTraceId(), traceId)
+    } else {
+      assert.strictEqual(spanContext.toTraceId(), traceId)
+    }
+    if (hasMetadata) assert.strictEqual(getDataStreamsContext(), pathway)
+    if (scenario === 'rebind') {
+      pathway = { hash: BigInt(ticks) }
+      setDataStreamsContext(pathway)
+    }
+    // The Agent's pending flush timer can hold the first tick on its own.
+    if (ticks === 3 || ticks === 15 || ticks === 30) sampled.set(ticks, new WeakRef(active))
+    if (ticks < 50) {
+      setTimeout(poll, 0)
+    } else {
+      setImmediate(() => {
+        assert.strictEqual(scope.active(), active)
+        const collectGarbage = /** @type {() => void} */ (global.gc)
+        collectGarbage()
+        const retained = [...sampled].filter(([, span]) => span.deref()).map(([tick]) => tick)
+        assert.deepStrictEqual(retained, [])
+      })
+    }
+  }
+
+  function poll () {
+    if (scenario === 'otel') {
+      otel.startActiveSpan('tick', span => {
+        run()
+        span.end()
+      })
+    } else {
+      tracer.trace('tick', scenario === 'root' ? { childOf: null } : {}, run)
+    }
+  }
+
+  poll()
+}
+
+/**
+ * @param {string} name
+ * @returns {[import('../../../../index').Span, import('@opentelemetry/api').Span]}
+ */
+function createSpans (name) {
+  const nativeSpan = tracer.startSpan(name)
+  const otelSpan = otel.startSpan(name, {}, ROOT_CONTEXT)
+  nativeSpan.finish()
+  otelSpan.end()
+  return [nativeSpan, otelSpan]
+}
+
+/** @param {[import('../../../../index').Span, import('@opentelemetry/api').Span]} spans */
+function checkMetadata ([nativeSpan, otelSpan]) {
+  return [
+    scope.activate(nativeSpan, getDataStreamsContext),
+    context.with(trace.setSpan(ROOT_CONTEXT, otelSpan), getDataStreamsContext),
+  ]
+}
+
+function checkLiveStore () {
+  const legacy = storage('legacy')
+  const key = Symbol('request context for inspection')
+  const initial = { hash: 2n }
+  const updated = { hash: 3n }
+
+  const parent = tracer.startSpan('raw parent')
+  for (const store of [{}, { span: parent }]) {
+    legacy.run(store, () => {
+      tracer.trace('raw child', span => assert.strictEqual(scope.active(), span))
+    })
+  }
+  parent.finish()
+
+  legacy.run({ noop: true, [key]: initial }, () => {
+    tracer.trace('origin', span => {
+      const store = legacy.getStore()
+      assert.strictEqual(legacy.getHandle().noop, true)
+      assert.deepStrictEqual({ ...store }, { span, noop: true, [key]: initial })
+      assert.ok('span' in store)
+      assert.ok(key in store)
+
+      const captured = legacy.run(store, () => tracer.startSpan('captured'))
+      captured.finish()
+      assert.doesNotMatch(inspect(captured), /request context for inspection/)
+
+      store[key] = updated
+      scope.activate(captured, () => {
+        const resumed = legacy.getStore()
+        assert.strictEqual(resumed.span, captured)
+        assert.strictEqual(resumed[key], updated)
+        delete resumed[key]
+        resumed.span = span
+        assert.strictEqual(scope.active(), span)
+        delete resumed.span
+        assert.strictEqual(Reflect.ownKeys(resumed).includes('span'), false)
+        assert.strictEqual(scope.active(), null)
+      })
+
+      assert.strictEqual(store[key], updated)
+      delete store[key]
+      assert.strictEqual(scope.activate(captured, () => legacy.getStore()[key]), undefined)
+    })
+  })
+}
+
+function checkTransitions () {
+  const legacy = storage('legacy')
+  setDataStreamsContext(pathway)
+  const parent = tracer.startSpan('parent')
+  const child = tracer.startSpan('child')
+  const transitions = []
+  const error = new Error('scope callback')
+  const onEnter = () => transitions.push(scope.active())
+
+  acquireChannels(false)
+  enterCh.subscribe(onEnter)
+  try {
+    scope.activate(parent, () => {
+      if (isACFActive) {
+        legacy.run(legacy.getHandle(), () => {})
+        legacy.run(legacy.getStore(), () => {})
+      }
+      scope.activate(child, () => {})
+      assert.throws(() => scope.activate(child, () => { throw error }), error)
+    })
+    assert.deepStrictEqual(transitions, [parent, child, parent, child, parent, null])
+  } finally {
+    enterCh.unsubscribe(onEnter)
+    releaseChannels(false)
+    child.finish()
+    parent.finish()
+  }
+}
+
+function checkMixedScope () {
+  const legacy = storage('legacy')
+  setDataStreamsContext(pathway)
+  tracer.trace('outer', outer => {
+    const prior = legacy.getHandle()
+    otel.startActiveSpan('inner', inner => {
+      assert.strictEqual(getDataStreamsContext(), pathway)
+      inner.end()
+    })
+    assert.strictEqual(scope.active(), outer)
+    assert.strictEqual(Object.is(legacy.getHandle(), prior), true)
+  })
+}
