@@ -40,7 +40,7 @@ const chunkEmitTimes = new WeakMap()
  */
 
 /**
- * @typedef {(startIndex: number, toolUseId: string) => ToolLifecycle} GetLifecycle
+ * @typedef {(startIndex: number, toolUseId: string, isAgent: boolean) => ToolLifecycle} GetLifecycle
  */
 
 /**
@@ -272,23 +272,22 @@ function isInThread (chunk, parentToolUseId) {
 
 function buildStreamIndex (chunks) {
   const lifecycleByToolId = new Map()
-  const toolUseIdByTaskId = new Map()
+  const lifecycleByTaskId = new Map()
 
   for (let idx = 0; idx < chunks.length; idx++) {
     const chunk = chunks[idx]
     if (chunk.type === 'system' && chunk.subtype === 'task_started' && chunk.tool_use_id) {
       const lifecycle = lifecycleByToolId.get(chunk.tool_use_id) || {}
       lifecycle.taskStartedChunk = chunk
-      if (chunk.is_backgrounded) lifecycle.isBackgrounded = true
-      toolUseIdByTaskId.set(chunk.task_id, chunk.tool_use_id)
+      lifecycle.isBackgrounded = chunk.is_backgrounded
+      lifecycleByTaskId.set(chunk.task_id, lifecycle)
       lifecycleByToolId.set(chunk.tool_use_id, lifecycle)
     } else if (chunk.type === 'system' && chunk.subtype === 'task_updated' && chunk.patch?.is_backgrounded) {
-      const lifecycle = lifecycleByToolId.get(toolUseIdByTaskId.get(chunk.task_id))
+      const lifecycle = lifecycleByTaskId.get(chunk.task_id)
       if (lifecycle) lifecycle.isBackgrounded = true
-    } else if (chunk.type === 'system' && chunk.subtype === 'task_notification' && chunk.tool_use_id) {
-      const lifecycle = lifecycleByToolId.get(chunk.tool_use_id) || {}
-      lifecycle.taskNotificationIndex ??= idx
-      lifecycleByToolId.set(chunk.tool_use_id, lifecycle)
+    } else if (chunk.type === 'system' && chunk.subtype === 'task_notification') {
+      const lifecycle = lifecycleByTaskId.get(chunk.task_id)
+      if (lifecycle) lifecycle.taskNotificationIndex ??= idx
     } else if (chunk.type === 'user') {
       const content = chunk.message?.content
       if (!Array.isArray(content)) continue
@@ -305,58 +304,45 @@ function buildStreamIndex (chunks) {
   return lifecycleByToolId
 }
 
-function scanLocalLifecycle (chunks, startIndex, toolUseId, lifecycle) {
-  lifecycle.taskStartedChunk = undefined
-  lifecycle.toolResultIndex = undefined
-  lifecycle.taskNotificationIndex = undefined
-  lifecycle.isBackgrounded = undefined
-
+function getLocalToolResultIndex (chunks, startIndex, toolUseId) {
   const scanEnd = Math.min(chunks.length, startIndex + LOCAL_LIFECYCLE_LOOKAHEAD)
 
   for (let idx = startIndex; idx < scanEnd; idx++) {
     const chunk = chunks[idx]
-    if (chunk.type === 'system' && chunk.subtype === 'task_started' && chunk.tool_use_id === toolUseId) {
-      lifecycle.taskStartedChunk = chunk
-      if (chunk.is_backgrounded) lifecycle.isBackgrounded = true
-    } else if (chunk.type === 'system' && chunk.subtype === 'task_updated' && chunk.patch?.is_backgrounded &&
-      chunk.task_id === lifecycle.taskStartedChunk?.task_id) {
-      lifecycle.isBackgrounded = true
-    } else if (chunk.type === 'system' && chunk.subtype === 'task_notification' && chunk.tool_use_id === toolUseId) {
-      lifecycle.taskNotificationIndex ??= idx
-    } else if (chunk.type === 'user') {
-      const content = chunk.message?.content
-      if (!Array.isArray(content)) continue
-      for (const block of content) {
-        if (block.type === 'tool_result' && block.tool_use_id === toolUseId) {
-          lifecycle.toolResultIndex = idx
-          return lifecycle
-        }
-      }
+    if (chunk.type === 'system' && chunk.subtype === 'task_started' && chunk.tool_use_id === toolUseId) return
+    if (chunk.type !== 'user') continue
+    const content = chunk.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (block.type === 'tool_result' && block.tool_use_id === toolUseId) return idx
     }
   }
-
-  return lifecycle
 }
 
 function createStreamLookup (chunks) {
   let streamIndex
   const localLifecycle = {}
 
-  return function getLifecycle (startIndex, toolUseId) {
-    if (streamIndex) return streamIndex.get(toolUseId) || {}
-
-    scanLocalLifecycle(chunks, startIndex, toolUseId, localLifecycle)
-    // a background task's subagent messages and task_notification arrive after its tool_result
-    if (localLifecycle.toolResultIndex !== undefined && !localLifecycle.isBackgrounded) return localLifecycle
-
-    streamIndex ||= buildStreamIndex(chunks)
-    const indexedLifecycle = streamIndex.get(toolUseId)
-    return {
-      taskStartedChunk: localLifecycle.taskStartedChunk || indexedLifecycle?.taskStartedChunk,
-      toolResultIndex: indexedLifecycle?.toolResultIndex,
-      taskNotificationIndex: indexedLifecycle?.taskNotificationIndex,
-      isBackgrounded: indexedLifecycle?.isBackgrounded,
+  return function getLifecycle (startIndex, toolUseId, isAgent) {
+    if (!streamIndex && !isAgent) {
+      const toolResultIndex = getLocalToolResultIndex(chunks, startIndex, toolUseId)
+      if (toolResultIndex !== undefined) {
+        localLifecycle.toolResultIndex = toolResultIndex
+        return localLifecycle
+      }
     }
+
+    streamIndex ??= buildStreamIndex(chunks)
+    const lifecycle = streamIndex.get(toolUseId)
+    if (!lifecycle) return {}
+
+    const { taskStartedChunk, toolResultIndex, taskNotificationIndex } = lifecycle
+    // Older SDKs omit the start flag. A completion after the tool result identifies a deferred Agent task.
+    if (isAgent && taskStartedChunk && lifecycle.isBackgrounded === undefined &&
+      taskNotificationIndex !== undefined && toolResultIndex !== undefined && taskNotificationIndex > toolResultIndex) {
+      lifecycle.isBackgrounded = true
+    }
+    return lifecycle
   }
 }
 
@@ -515,12 +501,12 @@ function processStep (
     let nextIdx = messageEndIdx
     for (const { toolUse: { id, name, input }, startTime: toolUseStartTime, toolUseIdx } of toolUses) {
       const hookTool = sessionCtx?.tools.get(id)
-      const lifecycle = getLifecycle(toolUseIdx + 1, id)
+      const lifecycle = getLifecycle(toolUseIdx + 1, id, name === 'Agent')
       // Agent tools emit a system:task_started chunk with a more precise start time
-      const taskStartedChunk = lifecycle.taskStartedChunk
+      const { taskStartedChunk, isBackgrounded, taskNotificationIndex } = lifecycle
       // a background subagent finishes at its task_notification, after the tool_result and PostToolUse hook
-      const taskEndChunk = lifecycle.isBackgrounded
-        ? chunks[lifecycle.taskNotificationIndex ?? chunks.length - 1]
+      const taskNotification = isBackgrounded && taskNotificationIndex !== undefined
+        ? chunks[taskNotificationIndex]
         : undefined
       const toolCtx = {
         id,
@@ -536,16 +522,18 @@ function processStep (
         if (hookTool?.isInterrupt) toolCtx.isInterrupt = hookTool.isInterrupt
         if (hookTool?.error) {
           toolCtx.error = hookTool.error
-          toolCh.error.publish(toolCtx)
+        } else if (taskNotification?.status === 'failed') {
+          toolCtx.error = new Error(String(taskNotification.summary))
         }
+        if (toolCtx.error) toolCh.error.publish(toolCtx)
         const resultOutput = getToolResultContent(resultChunk, id)
         if (resultOutput) {
           toolCtx.output = resultOutput
         } else if (hookTool?.output) {
           toolCtx.output = hookTool.output
         }
-        toolCtx.finishTime = taskEndChunk
-          ? chunkEmitTimes.get(taskEndChunk)
+        toolCtx.finishTime = isBackgrounded
+          ? chunkEmitTimes.get(taskNotification ?? chunks.at(-1))
           : hookTool?.hookFinishTime || chunkEmitTimes.get(chunks[Math.min(endIdx - 1, chunks.length - 1)])
         return endIdx
       }, toolCtx)
@@ -563,6 +551,7 @@ function processStep (
 
 /**
  * Background subagent chunks can follow the main agent's last message, so they alone do not start a step.
+ * A result closes a turn. The query can continue with another main-agent message.
  *
  * @param {Chunk[]} chunks
  * @param {number} startIndex
@@ -570,7 +559,6 @@ function processStep (
 function hasMainAgentMessage (chunks, startIndex) {
   for (let idx = startIndex; idx < chunks.length; idx++) {
     const chunk = chunks[idx]
-    if (chunk.type === 'result') return false
     if (chunk.type === 'assistant' && isInThread(chunk, null)) return true
   }
   return false
