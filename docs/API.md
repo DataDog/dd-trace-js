@@ -376,17 +376,15 @@ The tool span gets a session ID from the first of these sources:
     `conversation_id` argument.
 3. The `mcp-session-id` of a stateful transport (`transport`). Its tool lists
     get no `conversation_id` argument, and its results are not changed.
-4. Otherwise, such as over stdio or with the stateless protocol, the
-    `conversation_id` that the agent sends back (`echoed`), or a new ID
-    (`generated`). The tool
-    result gives a new ID to the agent as JSON data in one extra text block.
-    For an object output schema, it can also include the ID in `structuredContent`
-    if a tool list for that server or stateless endpoint advertises the field.
-    Once a server or endpoint serves an output schema without the field, the
-    tracer uses text for new IDs for that tool. The tracer tracks up to 1,024
-    stateless HTTP URLs and up to 1,024 tools per server or endpoint. New IDs
-    for additional URLs and tools use text. Clients that do not send the ID
-    back, such as scripts, get a new ID on every result.
+4. Otherwise, the tracer uses a valid `conversation_id` that the agent sends back
+    (`echoed`). The tracer can generate a new ID (`generated`) if the tool can
+    advertise the argument and the call has no valid ID. The result gives the
+    new ID to the agent in an extra text block. For an object output schema, it
+    can also include the ID in `structuredContent` if a tool list for that server
+    or stateless endpoint advertises the field. Once a server or endpoint serves
+    an output schema without the field, the tracer uses text for new IDs for that
+    tool. The tracer tracks up to 1,024 stateless HTTP URLs and up to 1,024 tools
+    per server or endpoint. New IDs for additional URLs and tools use text.
 
 The `mcp_session_source` tag names the source.
 

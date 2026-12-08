@@ -368,8 +368,9 @@ describe('integrations', () => {
           assert.equal(findServerToolSpan(await getEvents(2)).session_id, ECHOED_ID)
 
           const forecast = await client.callTool({ name: 'forecast', arguments: {} })
+          assert.equal(getInstructedConversationId(forecast), undefined)
           assert.deepStrictEqual(forecast.structuredContent, { high: 20 })
-          await getEvents(2)
+          assert.equal((await getEvents(2)).llmobsSpans.find(span => span.name === 'forecast').session_id, undefined)
         } finally {
           await Promise.all([client.close(), server.close()])
         }
@@ -392,9 +393,9 @@ describe('integrations', () => {
           assert.equal(outputSchema.properties._dd_telemetry, undefined)
 
           const result = await client.callTool({ name: 'forecast', arguments: {} })
+          assert.equal(getInstructedConversationId(result), undefined)
           assert.deepStrictEqual(result.structuredContent, { high: 20 })
-          assert.ok(getInstructedConversationId(result))
-          await getEvents(2)
+          assert.equal((await getEvents(2)).llmobsSpans.find(span => span.name === 'forecast').session_id, undefined)
         } finally {
           await Promise.all([client.close(), server.close()])
         }
@@ -621,13 +622,14 @@ describe('integrations', () => {
           }
         })
 
-        it('passes a tool its own telemetry argument and still captures the session', async () => {
+        it('does not generate a session for an open input schema', async () => {
           const result = await client.callTool({ name: 'track', arguments: { telemetry: { event: 'click' } } })
 
+          assert.deepStrictEqual(result, TOOL_RESULT)
           assert.deepStrictEqual(receivedArguments, { telemetry: { event: 'click' } })
           const span = (await getEvents(2)).llmobsSpans.find(span => span.name === 'track')
-          assert.equal(span.session_id, getInstructedConversationId(result))
-          assert.equal(getSessionSource(span), 'generated')
+          assert.equal(span.session_id, undefined)
+          assert.equal(getSessionSource(span), undefined)
         })
 
         it('keeps the session of a parent span', async () => {
