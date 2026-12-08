@@ -46,8 +46,9 @@ describe('Bun.serve', function () {
   /**
    * @param {string} [testCase]
    * @param {string} [filename]
+   * @param {Record<string, string>} [env]
    */
-  async function start (testCase = '', filename = 'server.js') {
+  async function start (testCase = '', filename = 'server.js', env) {
     child = await spawnProc(join(sandboxCwd(), 'bun/serve', filename), {
       execPath: BUN,
       env: {
@@ -55,6 +56,7 @@ describe('Bun.serve', function () {
         DD_TRACE_AGENT_URL: `http://127.0.0.1:${agent.port}`,
         DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false',
         TEST_CASE: testCase,
+        ...env,
       },
     })
     return child.url
@@ -67,6 +69,57 @@ describe('Bun.serve', function () {
       assert.strictEqual(servers.length, 1)
       check(servers[0])
     }, 10_000)
+  }
+
+  const appsecEnv = () => ({
+    DD_APPSEC_ENABLED: 'true',
+    DD_APPSEC_RULES: join(sandboxCwd(), 'bun/serve/appsec-rules.json'),
+    DD_APPSEC_RASP_ENABLED: 'false',
+    DD_API_SECURITY_ENABLED: 'false',
+  })
+
+  for (const { action, path, status, handler } of [
+    { action: 'block', path: '/', status: 403, handler: 'fetch' },
+    { action: 'empty', path: '/', status: 204, handler: 'fetch' },
+    { action: 'redirect', path: '/native/123', status: 303, handler: 'route' },
+  ]) {
+    it(`enforces an AppSec ${action} before dispatching ${path}`, async () => {
+      const url = await start(undefined, 'appsec.js', appsecEnv())
+      const received = serverSpan(span => {
+        assert.strictEqual(span.meta['appsec.blocked'], 'true')
+        assert.strictEqual(span.meta['http.status_code'], String(status))
+      })
+      const [response] = await Promise.all([
+        request(url + path, { headers: { 'x-test-policy': action } }), received,
+      ])
+      assert.strictEqual(response.status, status)
+      if (action === 'block') {
+        assert.strictEqual(response.headers['content-type'], 'application/json')
+        assert.ok(JSON.parse(response.body).errors.length)
+      } else if (action === 'redirect') {
+        assert.strictEqual(response.headers.location, '/policy-response')
+        assert.strictEqual(response.body, '')
+      } else {
+        assert.strictEqual(response.headers['content-length'], undefined)
+        assert.strictEqual(response.body, '')
+      }
+      const allowed = await request(url + path)
+      assert.strictEqual(allowed.status, 200)
+      assert.strictEqual(allowed.body, `${handler}:1`)
+    })
+  }
+
+  for (const path of ['/programmatic', '/error-handler', '/async-error-handler']) {
+    it(`returns a manual AppSec response when ${path} stops with an error`, async () => {
+      const url = await start(undefined, 'appsec.js', appsecEnv())
+      let trace
+      const received = serverSpan(span => { trace = span })
+      const [response] = await Promise.all([request(url + path), received])
+      assert.strictEqual(response.status, 403)
+      assert.strictEqual(trace.meta['appsec.blocked'], 'true')
+      assert.strictEqual(trace.error, 0)
+      assert.strictEqual(trace.meta['http.status_code'], '403')
+    })
   }
 
   for (const path of ['/', '/async']) {

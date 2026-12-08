@@ -15,6 +15,7 @@ const finish = channel('apm:http:server:request:finish')
 const errorChannel = channel('apm:bun:server:request:error')
 const routeChannel = channel('apm:bun:server:request:route')
 const load = channel('dd-trace:instrumentation:load')
+const incomingHttpRequestStart = channel('dd-trace:incomingHttpRequestStart')
 
 // Bun.serve is a native runtime function, so source rewriting cannot intercept it.
 shimmer.wrap(globalThis.Bun, 'serve', serve => function (options, ...args) {
@@ -27,7 +28,11 @@ shimmer.wrap(globalThis.Bun, 'serve', serve => function (options, ...args) {
   const server = serve.call(this, wrapOptions(options, errors, upgraded, handlers), ...args)
   shimmer.wrap(server, 'upgrade', upgrade => function (request) {
     const result = upgrade.apply(this, arguments)
-    if (result) upgraded.add(request)
+    if (result) {
+      upgraded.add(request)
+      const res = requests.get(request)?.res
+      if (res) res.headersSent = true
+    }
     return result
   })
   shimmer.wrap(server, 'reload', reload => function (options) {
@@ -71,6 +76,10 @@ function wrapOptions (options, errors, upgraded, handlers) {
     }
     const res = new ResponseAdapter()
     const ctx = { req, res }
+    if (incomingHttpRequestStart.hasSubscribers) {
+      ctx.abortController = new AbortController()
+      req.res = res
+    }
     requests.set(request, req)
     let finished = false
     let signal
@@ -80,7 +89,10 @@ function wrapOptions (options, errors, upgraded, handlers) {
         finished = true
         errors.delete(request)
         signal?.removeEventListener('abort', onAbort)
-        if (response instanceof Response) {
+        const blockingResponse = res.blockingResponse
+        if (blockingResponse) {
+          response = blockingResponse
+        } else if (response instanceof Response) {
           res.headers = response.headers
           res.writeHead(response.status)
         } else if (upgraded.has(request)) {
@@ -88,8 +100,9 @@ function wrapOptions (options, errors, upgraded, handlers) {
         } else if (!req.aborted) {
           res.statusCode = 500
         }
+        if (ctx.abortController) res.headersSent = true
         finish.publish(ctx)
-        if (response instanceof Response && res.headersChanged) {
+        if (!blockingResponse && response instanceof Response && res.headersChanged) {
           // Avoid mutating app-owned responses that may be reused across requests.
           response = new Response(response.body, {
             status: response.status,
@@ -102,6 +115,7 @@ function wrapOptions (options, errors, upgraded, handlers) {
     }
     const onAbort = () => {
       req.aborted = true
+      if (ctx.abortController) res.destroyed = true
       complete()
     }
 
@@ -116,10 +130,17 @@ function wrapOptions (options, errors, upgraded, handlers) {
 
     const fail = error => {
       errorChannel.publish({ req, error })
+      if (res.blockingResponse) return complete(res.blockingResponse)
       if (direct) {
         // Bun rethrows direct dispatch failures to the caller without invoking its error callback.
         complete()
       } else if (!finished) {
+        /** @param {unknown} error */
+        const failErrorHandler = error => {
+          const response = complete()
+          if (response) return response
+          throw error
+        }
         errors.set(request, {
           error,
           // Bun invokes its error callback outside the fetch handler's async context.
@@ -127,11 +148,10 @@ function wrapOptions (options, errors, upgraded, handlers) {
             try {
               const result = handlers.error?.apply(this, arguments)
               return result && typeof result.then === 'function'
-                ? wait(result, error => { complete(); throw error })
+                ? wait(result, failErrorHandler)
                 : complete(result)
             } catch (error) {
-              complete()
-              throw error
+              return failErrorHandler(error)
             }
           }),
         })
@@ -142,6 +162,7 @@ function wrapOptions (options, errors, upgraded, handlers) {
     start.publish(ctx)
     if (route) routeChannel.publish({ req, route })
     try {
+      if (res.blockingResponse) return complete(res.blockingResponse)
       const result = fetch.call(this, request, server)
       return result && typeof result.then === 'function'
         ? wait(result)
@@ -193,9 +214,37 @@ class ResponseAdapter {
   headersChanged = false
   statusCode = 200
 
-  /** @param {number} statusCode */
-  writeHead (statusCode) {
+  /**
+   * @param {number} statusCode
+   * @param {Record<string, string>} [headers]
+   */
+  writeHead (statusCode, headers) {
     this.statusCode = statusCode
+    if (headers) this.headers = new Headers(headers)
+  }
+
+  /** @param {string} [body] */
+  end (body) {
+    const { headers, statusCode } = this
+    if (statusCode === 204 || statusCode === 205 || statusCode === 304) {
+      body = undefined
+      headers.delete('content-length')
+    }
+    this.blockingResponse = new Response(body, { headers, status: statusCode })
+    this.headersSent = true
+  }
+
+  getHeaderNames () {
+    return [...this.headers.keys()]
+  }
+
+  getHeaders () {
+    return Object.fromEntries(this.headers)
+  }
+
+  /** @param {string} name */
+  removeHeader (name) {
+    this.headers.delete(name)
   }
 
   /** @param {string} name */

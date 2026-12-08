@@ -1,0 +1,76 @@
+{
+  "version": "2.2",
+  "rules": [
+    {
+      "id": "bun-block",
+      "name": "Bun blocking test",
+      "tags": {
+        "type": "test",
+        "category": "test"
+      },
+      "conditions": [
+        {
+          "operator": "exact_match",
+          "parameters": {
+            "inputs": [{ "address": "server.request.headers.no_cookies", "key_path": ["x-test-policy"] }],
+            "list": ["block"]
+          }
+        }
+      ],
+      "on_match": ["block"]
+    },
+    {
+      "id": "bun-empty-block",
+      "name": "Bun empty blocking response test",
+      "tags": {
+        "type": "test",
+        "category": "test"
+      },
+      "conditions": [
+        {
+          "operator": "exact_match",
+          "parameters": {
+            "inputs": [{ "address": "server.request.headers.no_cookies", "key_path": ["x-test-policy"] }],
+            "list": ["empty"]
+          }
+        }
+      ],
+      "on_match": ["empty"]
+    },
+    {
+      "id": "bun-redirect",
+      "name": "Bun redirect test",
+      "tags": {
+        "type": "test",
+        "category": "test"
+      },
+      "conditions": [
+        {
+          "operator": "exact_match",
+          "parameters": {
+            "inputs": [{ "address": "server.request.headers.no_cookies", "key_path": ["x-test-policy"] }],
+            "list": ["redirect"]
+          }
+        }
+      ],
+      "on_match": ["redirect"]
+    }
+  ],
+  "actions": [
+    {
+      "id": "block",
+      "type": "block_request",
+      "parameters": { "status_code": 403, "type": "json" }
+    },
+    {
+      "id": "empty",
+      "type": "block_request",
+      "parameters": { "status_code": 204, "type": "json" }
+    },
+    {
+      "id": "redirect",
+      "type": "redirect_request",
+      "parameters": { "status_code": 303, "location": "/policy-response" }
+    }
+  ]
+}
