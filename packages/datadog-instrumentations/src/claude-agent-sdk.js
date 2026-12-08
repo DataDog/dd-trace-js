@@ -43,6 +43,8 @@ const chunkEmitTimes = new WeakMap()
  *   tools: Map<string, ToolState>,
  *   subagents: Map<string, Record<string, unknown>>,
  *   prompt?: string,
+ *   promptCount?: number,
+ *   replayUserMessages?: boolean,
  *   systemPrompt?: string | string[] | { type: string, prompt?: string | string[], append?: string },
  *   model?: string,
  *   resume?: string,
@@ -69,6 +71,7 @@ const chunkEmitTimes = new WeakMap()
  *   chunks?: Chunk[],
  *   llmStartIdx?: number,
  *   llmEndIdx?: number,
+ *   llmInputIncomplete?: boolean,
  *   toolOutputs?: unknown[],
  * }} StepContext
  */
@@ -126,6 +129,7 @@ function buildTracerHooks (sessionCtx) {
   function onUserPromptSubmit (input) {
     sessionCtx.sessionId ||= input.session_id
     sessionCtx.prompt ||= input.prompt
+    sessionCtx.promptCount = (sessionCtx.promptCount ?? 0) + 1
     return {}
   }
 
@@ -235,6 +239,7 @@ function onQueryStart (ctx) {
   const prompt = queryArg.prompt
   const sessionCtx = {
     prompt: typeof prompt === 'string' ? prompt : undefined,
+    replayUserMessages: options.extraArgs?.['replay-user-messages'] === null,
     systemPrompt: options.systemPrompt,
     model: options.model,
     resume: options.resume,
@@ -454,6 +459,7 @@ function processStep (
     chunks,
     llmStartIdx,
     llmEndIdx: messageEndIdx,
+    llmInputIncomplete: stepCtx?.llmInputIncomplete,
     parentToolUseId,
     initialPrompt,
     sessionId: chunks[0]?.session_id,
@@ -522,7 +528,10 @@ function processChunks (chunks, agentCtx) {
   let chunkIndex = 0
   let stepIndex = 0
   let stepStartIndex = 0
+  let sawResult = false
   const sessionCtx = agentCtx.sessionCtx
+  // Prompt hooks can run ahead of iteration and may carry no ID that matches a stream message.
+  const hasUnattributedPrompts = !sessionCtx?.replayUserMessages && (sessionCtx?.promptCount ?? 0) > 1
   const getLifecycle = createStreamLookup(chunks)
 
   const initChunk = chunks.find(chunk => chunk.type === 'system' && chunk.subtype === 'init') || chunks[0]
@@ -538,6 +547,7 @@ function processChunks (chunks, agentCtx) {
   while (chunkIndex < chunks.length) {
     const chunk = chunks[chunkIndex]
     if (chunk.type === 'result') {
+      sawResult = true
       stepStartIndex = undefined
     } else if (stepStartIndex === undefined && chunk.type === 'system' &&
       (chunk.subtype === 'init' || chunk.subtype === 'task_notification')) {
@@ -552,6 +562,7 @@ function processChunks (chunks, agentCtx) {
       stepIndex,
       startTime: chunkEmitTimes.get(chunks[stepStartIndex ?? chunkIndex]),
       sessionId: agentCtx.session_id,
+      llmInputIncomplete: sawResult && hasUnattributedPrompts,
     }
 
     const run = agentCtx.runInContext ?? (fn => fn())
