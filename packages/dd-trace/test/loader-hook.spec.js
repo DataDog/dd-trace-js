@@ -184,6 +184,7 @@ describe('loader hook', () => {
       ['rewrites direct targets once when Node also calls _compile', 'direct'],
       ['instruments a shared module when import() runs first', 'import-first'],
       ['works with programmatic init', 'programmatic'],
+      ['instruments required ESM in application workers', 'worker'],
       ['does not rewrite source already transformed on the async loader worker', 'async'],
       ['hands off to the explicit loader before the app loads', 'explicit'],
       ['leaves ownership with an already registered explicit loader', 'explicit-first'],
@@ -374,13 +375,14 @@ describe('loader hook', () => {
     const main = join(temporaryDirectory, 'main.cjs')
     const init = join(repositoryRoot, 'init.js')
     const transformer = join(repositoryRoot, 'vendor', 'dist', '@apm-js-collab', 'code-transformer')
+    const programmaticInit = mode === 'programmatic' || mode === 'electron' || mode === 'worker'
     writeFileSync(main, `
       const { register } = require('node:module')
       const { pathToFileURL } = require('node:url')
       const dc = require(${JSON.stringify(require.resolve('dc-polyfill'))})
       const mode = ${JSON.stringify(mode)}
       if (mode === 'electron') Object.defineProperty(process.versions, 'electron', { value: '40.10.6' })
-      if (mode === 'programmatic' || mode === 'electron') require(${JSON.stringify(repositoryRoot)}).init()
+      if (${programmaticInit}) require(${JSON.stringify(repositoryRoot)}).init()
       if (mode === 'async') register(${JSON.stringify(loaderHookUrl)}, pathToFileURL(__filename))
 
       const loadedBeforeTarget = require.cache[require.resolve(${JSON.stringify(transformer)})] !== undefined
@@ -423,12 +425,19 @@ describe('loader hook', () => {
       args.push('--require', observe)
     }
     if (mode === 'explicit-first') args.push('--require', join(repositoryRoot, 'register.js'))
-    if (mode !== 'programmatic' && mode !== 'electron') args.push('--require', init)
+    if (!programmaticInit) args.push('--require', init)
     let entry = main
     if (mode === 'explicit') {
       args.push('--import', pathToFileURL(join(repositoryRoot, 'initialize.mjs')).href)
       entry = join(temporaryDirectory, 'entry.mjs')
       writeFileSync(entry, 'import "./main.cjs"\n')
+    }
+    if (mode === 'worker') {
+      entry = join(temporaryDirectory, 'worker-entry.cjs')
+      writeFileSync(entry, `
+        const { Worker } = require('node:worker_threads')
+        new Worker(${JSON.stringify(main)})
+      `)
     }
     const result = spawnSync(process.execPath, [...args, entry], {
       encoding: 'utf8',

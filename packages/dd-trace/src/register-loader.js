@@ -1,12 +1,16 @@
 'use strict'
 
 /* eslint n/no-unsupported-features/node-builtins: ['error', {
-  ignores: ['module.registerHooks', 'process.features.require_module']
+  ignores: ['module.registerHooks', 'process.features.require_module', 'worker_threads.isInternalThread']
 }] */
 
 const Module = require('node:module')
+const workerThreads = require('node:worker_threads')
 
 const { NODE_MAJOR, NODE_MINOR, NODE_PATCH } = require('../../../version')
+
+// Node also runs --require preloads in its async loader worker, where sync hooks aren't supported.
+const isInternalThread = 'isInternalThread' in workerThreads && workerThreads.isInternalThread
 
 // CommonJS and ESM preloads can both be used in the same process.
 let registered = false
@@ -15,7 +19,8 @@ let rewriteFallback
 
 function registerRewriteFallback () {
   // Electron's loader can reject null sources even when its embedded Node passes the version check.
-  if (registered || rewriteFallback || process.versions.electron || !isSyncLoaderHookVersionSupported() ||
+  if (registered || rewriteFallback || isInternalThread || process.versions.electron ||
+      !isSyncLoaderHookVersionSupported() ||
       !('require_module' in process.features) || !process.features.require_module ||
       !('registerHooks' in Module) || typeof Module.registerHooks !== 'function') return
 
