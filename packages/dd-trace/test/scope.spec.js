@@ -1,6 +1,8 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { execFile } = require('node:child_process')
+const { promisify } = require('node:util')
 
 const { describe, it, beforeEach } = require('mocha')
 const sinon = require('sinon')
@@ -8,6 +10,8 @@ const sinon = require('sinon')
 const { Span } = require('opentracing')
 require('./setup/core')
 const Scope = require('../src/scope')
+
+const execFileAsync = promisify(execFile)
 
 describe('Scope', () => {
   let scope
@@ -170,4 +174,33 @@ describe('Scope', () => {
       })
     })
   })
+})
+
+describe('scope retention', () => {
+  const scenarios = {
+    native: 'releases finished spans in a timer chain',
+    root: 'releases finished spans in a timer chain with explicit roots',
+    metadata: 'releases finished spans when their scopes carry metadata',
+    rebind: 'releases finished spans when Data Streams replaces scope metadata',
+    otel: 'releases finished OpenTelemetry spans in a timer chain',
+    capture: 'preserves missing and empty creation scopes',
+    live: 'preserves live metadata across scope reactivation',
+    transitions: 'publishes scope entry and restoration for callbacks and errors',
+    mixed: 'restores a native scope with Data Streams metadata after an OpenTelemetry callback',
+  }
+
+  for (const [scenario, description] of Object.entries(scenarios)) {
+    it(description, async () => {
+      const backendFlags = process.execArgv.filter(flag => flag.includes('async-context-frame'))
+      await execFileAsync(process.execPath, [
+        ...backendFlags, '--expose-gc', require.resolve('./fixtures/scope-retention'), scenario,
+      ], {
+        env: {
+          ...process.env,
+          DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false',
+          DD_REMOTE_CONFIGURATION_ENABLED: 'false',
+        },
+      })
+    })
+  }
 })
