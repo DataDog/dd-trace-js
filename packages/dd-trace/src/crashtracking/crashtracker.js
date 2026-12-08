@@ -13,7 +13,7 @@ const pkg = require('../../../../package.json')
 const processTags = require('../process-tags')
 const getAgentlessTelemetryUrl = require('../telemetry/agentless-url')
 
-const identityRefreshChannel = channel('datadog:identity:refresh')
+const configUpdateChannel = channel('datadog:config:update')
 const INHERITED_RECEIVER_ENVIRONMENT_VARIABLES = [
   'HTTP_PROXY',
   'HTTPS_PROXY',
@@ -87,7 +87,7 @@ class Crashtracker {
       )
       this.#started = true
       this.#trackUnhandledExceptions()
-      identityRefreshChannel.subscribe((config) => this.configure(config))
+      configUpdateChannel.subscribe((config) => this.configure(config))
     } catch (e) {
       log.error('Error initializing crashtracker', e)
     }

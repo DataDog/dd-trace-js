@@ -16,7 +16,7 @@ describe('span-stats exporter', () => {
   let exporter
   let Writer
   let writer
-  let writerOptions
+  let deliveryTracker
   let log
   let createServerlessDeliveryTracker
 
@@ -26,12 +26,10 @@ describe('span-stats exporter', () => {
       append: sinon.spy(),
       flush: sinon.spy(),
     }
-    Writer = sinon.stub().callsFake(options => {
-      writerOptions = options
-      return writer
-    })
+    Writer = sinon.stub().returns(writer)
     log = { error: sinon.spy() }
-    createServerlessDeliveryTracker = sinon.stub().returns(new TelemetryDeliveryTracker())
+    deliveryTracker = new TelemetryDeliveryTracker()
+    createServerlessDeliveryTracker = sinon.stub().returns(deliveryTracker)
 
     Exporter = proxyquire('../../../src/exporters/span-stats', {
       './writer': { Writer },
@@ -57,7 +55,7 @@ describe('span-stats exporter', () => {
     let inFlightDone
     writer.flush = sinon.stub()
     writer.flush.onFirstCall().callsFake(done => {
-      writerOptions.deliveryTracker.track(callback => { inFlightDone = callback }, done)
+      deliveryTracker.track(callback => { inFlightDone = callback }, done)
     })
     writer.flush.onSecondCall().callsFake(done => done?.())
     const done = sinon.spy()
@@ -73,7 +71,7 @@ describe('span-stats exporter', () => {
   it('waits for an encoder-triggered export during flush', () => {
     exporter = new Exporter({ url })
     let automaticDone
-    writerOptions.deliveryTracker.track(done => { automaticDone = done })
+    deliveryTracker.track(done => { automaticDone = done })
     writer.flush = sinon.stub().callsFake(done => done?.())
     const done = sinon.spy()
 
@@ -88,7 +86,7 @@ describe('span-stats exporter', () => {
     exporter = new Exporter({ url })
     let automaticDone
     writer.append = sinon.stub().callsFake(() => {
-      writerOptions.deliveryTracker.track(done => { automaticDone = done })
+      deliveryTracker.track(done => { automaticDone = done })
     })
     writer.flush = sinon.stub().callsFake(done => done?.())
     const done = sinon.spy()
@@ -117,7 +115,7 @@ describe('span-stats exporter', () => {
     writer.flush = sinon.stub()
     let inFlightDone
     writer.flush.onFirstCall().callsFake(done => {
-      writerOptions.deliveryTracker.track(callback => { inFlightDone = callback }, done)
+      deliveryTracker.track(callback => { inFlightDone = callback }, done)
     })
     writer.flush.onSecondCall().throws(new Error('encode failed'))
     exporter = new Exporter({ url })
@@ -135,7 +133,7 @@ describe('span-stats exporter', () => {
   it('waits for an in-flight export when boundary append fails', () => {
     let inFlightDone
     exporter = new Exporter({ url })
-    writerOptions.deliveryTracker.track(callback => { inFlightDone = callback })
+    deliveryTracker.track(callback => { inFlightDone = callback })
     writer.append = sinon.stub().throws(new Error('encode failed'))
     const done = sinon.spy()
 
@@ -147,14 +145,12 @@ describe('span-stats exporter', () => {
     sinon.assert.calledOnceWithExactly(log.error, 'Failed to flush span stats: %s', 'encode failed')
   })
 
-  it('should set url from config', () => {
-    const url = new URL('http://0.0.0.0:1234')
+  it('passes the live config and delivery tracker to the writer', () => {
+    const config = { url }
 
-    exporter = new Exporter({ url })
+    exporter = new Exporter(config)
 
-    assert.strictEqual(exporter._url.toString(), url.toString())
-    sinon.assert.calledWithMatch(Writer, {
-      url: exporter._url,
-    })
+    assert.strictEqual(Writer.firstCall.args[0], config)
+    sinon.assert.calledOnceWithExactly(Writer, config, deliveryTracker)
   })
 })

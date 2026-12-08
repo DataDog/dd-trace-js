@@ -73,7 +73,6 @@ class NoopProxy {
   }
 
   setUrl () {
-    this._tracer.setUrl.apply(this._tracer, arguments)
     return this
   }
 
