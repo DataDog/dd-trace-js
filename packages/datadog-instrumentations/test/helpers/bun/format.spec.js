@@ -2,13 +2,48 @@
 
 const assert = require('node:assert/strict')
 
-const { before, describe, it } = require('mocha')
+const { after, before, describe, it } = require('mocha')
 
+const { parseModule } = require('../../../../../vendor/dist/meriyah')
+const formatPath = require.resolve('../../../src/helpers/bun/format')
 const { getFormat } = require('../../../src/helpers/bun/format')
 
 describe('Bun module format detection', () => {
-  before(function () {
-    if (!process.versions.bun) this.skip()
+  const hadBun = Object.hasOwn(globalThis, 'Bun')
+  const originalBun = globalThis.Bun
+
+  before(() => {
+    if (process.versions.bun) return
+    // Code coverage runs on Node.js where Bun.Transpiler is unavailable; emulate its scan() contract.
+    globalThis.Bun = {
+      Transpiler: class FakeTranspiler {
+        scan (source) {
+          const { body } = parseModule(source, { lexical: true })
+          const exports = []
+          const imports = []
+          for (const statement of body) {
+            if (statement.type === 'ImportDeclaration') {
+              imports.push({ kind: 'import-statement', path: String(statement.source.value) })
+            } else if (statement.type === 'ExportAllDeclaration') {
+              imports.push({ kind: 'import-statement', path: String(statement.source.value) })
+            } else if (statement.type.startsWith('Export')) {
+              exports.push('export')
+            }
+          }
+          return { exports, imports }
+        }
+      },
+    }
+  })
+
+  after(() => {
+    if (process.versions.bun) return
+    if (hadBun) {
+      globalThis.Bun = originalBun
+    } else {
+      delete globalThis.Bun
+    }
+    delete require.cache[formatPath]
   })
 
   describe('getFormat', () => {
