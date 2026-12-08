@@ -254,7 +254,7 @@
     "tedious": "20.4.3",
     "tinypool": "2.2.0",
     "typescript": "7.0.2",
-    "undici": "8.14.0",
+    "undici": "8.14.1",
     "vite": "8.4.1",
     "vitest": "5.1.2",
     "webdriverio": "10.2.0",
