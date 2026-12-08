@@ -41,16 +41,16 @@ include:
   # Manual, allowed-to-fail Speedlab macrobenchmarks measuring this pipeline's commit.
   - project: "DataDog/apm-reliability/speedlab"
     file: ".gitlab/ci-sdk-node-express-realworld.yml"
-    ref: "fayssal/sdk-ci-dd-trace-js"
+    ref: "a66a5d18ef5669bbd6ec100dfac7a0d2a583734b"
     inputs:
       stage: benchmarks
-      speedlab_ref: "fayssal/sdk-ci-dd-trace-js"
+      speedlab_ref: "a66a5d18ef5669bbd6ec100dfac7a0d2a583734b"
   - project: "DataDog/apm-reliability/speedlab"
     file: ".gitlab/ci-sdk-node-hapi-redis.yml"
-    ref: "fayssal/sdk-ci-dd-trace-js"
+    ref: "a66a5d18ef5669bbd6ec100dfac7a0d2a583734b"
     inputs:
       stage: benchmarks
-      speedlab_ref: "fayssal/sdk-ci-dd-trace-js"
+      speedlab_ref: "a66a5d18ef5669bbd6ec100dfac7a0d2a583734b"
 
 workflow:
   auto_cancel:
