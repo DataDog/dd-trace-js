@@ -11,11 +11,13 @@ const fs = require('node:fs')
 const { describe, before, after, it } = require('mocha')
 const semver = require('semver')
 
+const { BUN, BUN_CONFIG, withBun } = require('../helpers/bun')
+
 // sub process must be executed inside TEST_DIR
 const TEST_DIR = pathModule.join(__dirname, '.')
 const execSync = (command, options) => {
   console.log(command)
-  chproc.execSync(command, { ...(options ?? {}), cwd: TEST_DIR })
+  chproc.execSync(command, { env: withBun(), ...(options ?? {}), cwd: TEST_DIR })
 }
 const rmSync = (filePath, options) => fs.rmSync(pathModule.join(TEST_DIR, filePath), options)
 const originalDir = process.cwd()
@@ -33,13 +35,13 @@ webpackVersions.forEach((version) => {
 
     before(() => {
       process.chdir(TEST_DIR)
-      execSync('npm install', { timeout })
-      execSync(`npm install webpack@${version}`, { timeout })
+      execSync(`"${BUN}" install --config="${BUN_CONFIG}" --linker=hoisted --no-save`, { timeout })
+      execSync(`"${BUN}" add webpack@${version} --config="${BUN_CONFIG}" --linker=hoisted --no-save`, { timeout })
     })
 
     after(() => {
       process.chdir(originalDir)
-      execSync('npm remove webpack', { timeout })
+      execSync(`"${BUN}" remove webpack --config="${BUN_CONFIG}" --linker=hoisted --no-save`, { timeout })
     })
 
     it('works', () => {

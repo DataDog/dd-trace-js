@@ -169,6 +169,11 @@ in our installs. The Datadog-owned packages listed in `minimumReleaseAgeExcludes
 the wait because our publishing pipeline is their trust boundary. An exact `name@version` entry
 bypasses the wait only for that reviewed release.
 
+All floating installs must use this policy, including temporary fixtures and tool downloads.
+Load the root `bunfig.toml` explicitly when installing in another directory. `bun x` does not accept
+`--config`; pass `--minimum-release-age` read from the root config instead. Exact version pins and
+frozen lockfiles may bypass the age check.
+
 `trustedDependencies` in `package.json` is a separate, intentionally smaller boundary. It permits
 lifecycle scripts only for Bun and the native packages that need to build during install; it does not
 inherit the broader list of internal packages whose release age is trusted.
