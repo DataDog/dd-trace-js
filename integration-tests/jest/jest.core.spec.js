@@ -57,6 +57,7 @@ const {
   TEST_COMMAND,
 } = require('../../packages/dd-trace/src/plugins/util/test')
 const { DD_HOST_CPU_COUNT } = require('../../packages/dd-trace/src/plugins/util/env')
+const { FINAL_FLUSH_TIMEOUT } = require('../../packages/dd-trace/src/ci-visibility/final-flush')
 const { ERROR_MESSAGE, ERROR_TYPE, ORIGIN_KEY, COMPONENT } = require('../../packages/dd-trace/src/constants')
 const { version: ddTraceVersion } = require('../../package.json')
 const { getBabelDependencies } = require('./babel-dependencies')
@@ -2756,11 +2757,9 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
   })
 
   it('bounds the final flush if the server is not available and logs an error', async function () {
-    // Shortens the default one-minute deadline so the case does not wait for it.
-    const finalFlushTimeoutMs = 2000
-    this.timeout(finalFlushTimeoutMs + 20_000)
+    this.timeout(FINAL_FLUSH_TIMEOUT + 20_000)
     // Very slow intake
-    receiver.setWaitingTime(finalFlushTimeoutMs + 30_000)
+    receiver.setWaitingTime(FINAL_FLUSH_TIMEOUT + 30_000)
     // Needs to run with the CLI if we want --forceExit to work
     childProcess = exec(
       'node ./node_modules/jest/bin/jest --config config-jest.js --forceExit',
@@ -2770,7 +2769,6 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           ...getCiVisAgentlessConfig(receiver.port),
           DD_TRACE_DEBUG: '1',
           DD_TRACE_LOG_LEVEL: 'warn',
-          _DD_CIVISIBILITY_FINAL_FLUSH_TIMEOUT_MS: String(finalFlushTimeoutMs),
         },
       }
     )
