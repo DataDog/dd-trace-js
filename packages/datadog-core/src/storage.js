@@ -2,10 +2,10 @@
 
 const { AsyncLocalStorage } = require('async_hooks')
 
+const { Capture, getCapture, getStoreView, unwrapLegacyScope } = require('./legacy-scope')
+
 /**
- * `AsyncLocalStorage` with a `getHandle()` escape hatch: a span stashes the
- * active handle at creation (see opentracing/span.js) so a later context can
- * recover its store without holding the store itself.
+ * `AsyncLocalStorage` with a handle for reading a store from an earlier scope.
  *
  * Under AsyncContextFrame — Node's default ALS backend on every release that
  * ships it — the active value lives in the context frame and is never written
@@ -20,9 +20,8 @@ const { AsyncLocalStorage } = require('async_hooks')
  */
 class DatadogStorage extends AsyncLocalStorage {
   /**
-   * Passthrough to the real `getStore()`. A span stashes this handle and feeds
-   * it back to `getStore(handle)` later. Identical in both modes: under ACF the
-   * handle is the store; without ACF it is the WeakMap key.
+   * Reads the underlying ALS value. Under ACF the handle is the store.
+   * Without ACF the handle is the WeakMap key.
    *
    * @returns {Store<unknown>}
    */
@@ -53,9 +52,10 @@ const isACFActive = (() => {
   return active
 })()
 
+const superEnterWith = AsyncLocalStorage.prototype.enterWith
+
 if (!isACFActive) {
   const superGetStore = AsyncLocalStorage.prototype.getStore
-  const superEnterWith = AsyncLocalStorage.prototype.enterWith
   // @ts-expect-error Node calls this undocumented AsyncLocalStorage hook.
   const superPropagate = AsyncLocalStorage.prototype._propagate
 
@@ -124,6 +124,68 @@ if (!isACFActive) {
   }
 }
 
+class LegacyStorage extends DatadogStorage {
+  capture () {
+    const handle = this.getHandle()
+    if (handle === undefined) {
+      return
+    }
+
+    const store = isACFActive ? handle : super.getStore(handle)
+    return getCapture(store) ?? handle
+  }
+
+  /** @param {Store<unknown> | InstanceType<typeof Capture> | undefined} handle */
+  getCapturedScope (handle) {
+    if (isACFActive) {
+      return handle ?? this.getHandle()
+    }
+    return handle instanceof Capture ? handle : super.getStore(handle)
+  }
+
+  /** @param {Store<unknown>} handle */
+  restoreHandle (handle) {
+    superEnterWith.call(this, handle)
+  }
+
+  /** @param {Store<unknown>} [handle] */
+  getActivation (handle) {
+    return super.getStore(handle)
+  }
+
+  /** @param {Store<unknown>} [handle] */
+  getStore (handle) {
+    return getStoreView(super.getStore(handle))
+  }
+}
+
+if (isACFActive) {
+  // Native run() saves getStore(), which can materialize the flat view.
+  // Preserve the raw activation and let enterWith() publish both transitions.
+  /**
+   * @template R
+   * @template {unknown[]} TArgs
+   * @param {Store<unknown>} store
+   * @param {(...args: TArgs) => R} fn
+   * @param {TArgs} args
+   * @returns {R}
+   */
+  LegacyStorage.prototype.run = function run (store, fn, ...args) {
+    const prior = this.getHandle()
+    const activation = unwrapLegacyScope(store)
+    if (Object.is(store, prior) || Object.is(activation, prior)) {
+      return Reflect.apply(fn, null, args)
+    }
+
+    this.enterWith(activation)
+    try {
+      return Reflect.apply(fn, null, args)
+    } finally {
+      this.enterWith(prior)
+    }
+  }
+}
+
 /**
  * For convenience, we use the `storage` function as a registry of namespaces
  * corresponding to DatadogStorage instances. This lets us have separate
@@ -133,13 +195,19 @@ if (!isACFActive) {
 const storages = Object.create(null)
 
 /**
- *
- * @param {string} namespace The namespace to use
+ * @overload
+ * @param {'legacy'} namespace
+ * @returns {LegacyStorage}
+ */
+/**
+ * @overload
+ * @param {string} namespace
  * @returns {DatadogStorage}
  */
+/** @param {string} namespace */
 function storage (namespace) {
   if (!storages[namespace]) {
-    storages[namespace] = new DatadogStorage()
+    storages[namespace] = namespace === 'legacy' ? new LegacyStorage() : new DatadogStorage()
   }
   return storages[namespace]
 }

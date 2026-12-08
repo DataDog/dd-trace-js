@@ -1,13 +1,14 @@
 'use strict'
 
-const { storage } = require('../../datadog-core')
+const { isACFActive, storage } = require('../../datadog-core/src/storage')
+const { createLegacyScope } = require('../../datadog-core/src/legacy-scope')
 
 const legacyStorage = storage('legacy')
 
 // TODO: refactor bind to use shimmer once the new internal tracer lands
 class Scope {
   active () {
-    const store = legacyStorage.getStore()
+    const store = legacyStorage.getActivation()
 
     return store?.span ?? null
   }
@@ -15,10 +16,10 @@ class Scope {
   activate (span, callback) {
     if (typeof callback !== 'function') return callback
 
-    const oldStore = legacyStorage.getStore()
-    const newStore = span ? legacyStorage.getStore(span._store) : oldStore
+    const previous = legacyStorage.getHandle()
+    const source = span ? legacyStorage.getCapturedScope(span._store) : legacyStorage.getActivation(previous)
 
-    legacyStorage.enterWith({ ...newStore, span })
+    legacyStorage.enterWith(createLegacyScope(source, span))
 
     try {
       return callback()
@@ -29,7 +30,11 @@ class Scope {
 
       throw e
     } finally {
-      legacyStorage.enterWith(oldStore)
+      if (isACFActive || previous === undefined) {
+        legacyStorage.enterWith(previous)
+      } else {
+        legacyStorage.restoreHandle(previous)
+      }
     }
   }
 
