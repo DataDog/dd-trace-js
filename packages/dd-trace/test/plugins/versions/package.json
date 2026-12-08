@@ -255,7 +255,6 @@
     "tedious": "20.4.4",
     "tinypool": "2.2.0",
     "typescript": "7.0.2",
-    "uglify-js": "3.19.3",
     "undici": "8.14.1",
     "vite": "8.4.1",
     "vitest": "5.1.2",

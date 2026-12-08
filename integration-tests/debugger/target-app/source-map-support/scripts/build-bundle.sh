@@ -4,8 +4,8 @@ set -e
 
 sh "$(dirname "$0")/build-typescript.sh"
 
-ESBUILD=$(node -p "require('./versions/esbuild').getPath('esbuild/bin/esbuild')")
-"$ESBUILD" integration-tests/debugger/target-app/source-map-support/typescript.ts \
+./node_modules/.bin/bun x esbuild@0.28.2 \
+  integration-tests/debugger/target-app/source-map-support/typescript.ts \
   --bundle \
   --platform=node \
   --target=node22 \
