@@ -169,6 +169,43 @@ describe('loader hook', () => {
     })
   })
 
+  describe('CJS startup with require(esm)', () => {
+    before(async function () {
+      const { supportsSyncHooks } = await import('import-in-the-middle/supports-sync-hooks.mjs')
+      // eslint-disable-next-line n/no-unsupported-features/node-builtins -- Skip runtimes without require(esm).
+      if (!supportsSyncHooks() || !process.features.require_module) {
+        // The fallback is only installed when both features are usable.
+        this.skip()
+      }
+    })
+
+    for (const [scenario, mode] of [
+      ['rewrites dependencies of a required ESM entry point', 'require-first'],
+      ['rewrites direct targets once when Node also calls _compile', 'direct'],
+      ['instruments a shared module when import() runs first', 'import-first'],
+      ['works with programmatic init', 'programmatic'],
+      ['does not rewrite source already transformed on the async loader worker', 'async'],
+      ['hands off to the explicit loader before the app loads', 'explicit'],
+      ['leaves ownership with an already registered explicit loader', 'explicit-first'],
+    ]) {
+      it(scenario, function () {
+        if (mode === 'async' && typeof require('node:module').register !== 'function') {
+          // This test needs both Node.js loader APIs in the same process.
+          this.skip()
+        }
+
+        assert.deepStrictEqual(runRequireEsmPipeline(mode), {
+          loadedBeforeTarget: false,
+          compatibility: ['rewritten'],
+          starts: 2,
+          sameModule: true,
+          results: ['added', 'added'],
+          fallbackLoads: mode.startsWith('explicit') ? 0 : null,
+        })
+      })
+    }
+  })
+
   it('does not rewrite or activate disabled and unsupported pure modules in the asynchronous loader', () => {
     assert.deepStrictEqual(runPureLoaderPipeline({ disabled: true, version: '5.66.0' }), {
       activations: 0,
@@ -309,6 +346,93 @@ describe('loader hook', () => {
       assert.deepStrictEqual(reported, ['node_modules/esm-only/index.js', 'node_modules/cjs-imported/index.js'])
     })
   })
+
+  function runRequireEsmPipeline (mode) {
+    const packageDirectory = join(temporaryDirectory, 'node_modules', 'bullmq')
+    const target = 'dist/esm/classes/queue.js'
+    const fixturePath = join(packageDirectory, target)
+    mkdirSync(join(packageDirectory, 'dist', 'esm', 'classes'), { recursive: true })
+    writeFileSync(join(packageDirectory, 'package.json'), JSON.stringify({
+      type: 'module',
+      version: '5.66.0',
+      exports: mode === 'direct' ? `./${target}` : './index.mjs',
+    }))
+    writeFileSync(join(packageDirectory, 'index.mjs'), `export { Queue } from './${target}'\n`)
+    writeFileSync(fixturePath, 'export class Queue { async add () { return "added" } }\n')
+
+    const main = join(temporaryDirectory, 'main.cjs')
+    const init = join(repositoryRoot, 'init.js')
+    const transformer = join(repositoryRoot, 'vendor', 'dist', '@apm-js-collab', 'code-transformer')
+    writeFileSync(main, `
+      const { register } = require('node:module')
+      const { pathToFileURL } = require('node:url')
+      const dc = require(${JSON.stringify(require.resolve('dc-polyfill'))})
+      const mode = ${JSON.stringify(mode)}
+      if (mode === 'programmatic') require(${JSON.stringify(repositoryRoot)}).init()
+      if (mode === 'async') register(${JSON.stringify(loaderHookUrl)}, pathToFileURL(__filename))
+
+      const loadedBeforeTarget = require.cache[require.resolve(${JSON.stringify(transformer)})] !== undefined
+      let starts = 0
+      const compatibility = []
+      dc.channel('dd-trace:instrumentation:load:orchestrion').subscribe(({ moduleName, result }) => {
+        if (moduleName === 'bullmq') compatibility.push(result)
+      })
+      dc.tracingChannel('orchestrion:bullmq:Queue_add').subscribe({ start () { starts++ } })
+
+      ;(async () => {
+        const first = mode === 'import-first' ? await import('bullmq') : require('bullmq')
+        const second = mode === 'import-first' ? require('bullmq') : await import('bullmq')
+        const results = [await new first.Queue().add(), await new second.Queue().add()]
+        console.log(JSON.stringify({
+          loadedBeforeTarget, compatibility, starts, results, sameModule: first === second,
+          fallbackLoads: globalThis.fallbackLoads ?? null,
+        }))
+      })().catch(error => {
+        console.error(error)
+        process.exitCode = 1
+      })
+    `)
+
+    const args = []
+    if (mode.startsWith('explicit')) {
+      const observe = join(temporaryDirectory, 'observe.cjs')
+      writeFileSync(observe, `
+        const Module = require('node:module')
+        const { registerHooks } = Module
+        globalThis.fallbackLoads = 0
+        Module.registerHooks = hooks => {
+          if (hooks.resolve) return registerHooks(hooks)
+          return registerHooks({ load (url, context, nextLoad) {
+            if (url.includes('/node_modules/bullmq/') || url.endsWith('/entry.mjs')) globalThis.fallbackLoads++
+            return hooks.load(url, context, nextLoad)
+          } })
+        }
+      `)
+      args.push('--require', observe)
+    }
+    if (mode === 'explicit-first') args.push('--require', join(repositoryRoot, 'register.js'))
+    if (mode !== 'programmatic') args.push('--require', init)
+    let entry = main
+    if (mode === 'explicit') {
+      args.push('--import', pathToFileURL(join(repositoryRoot, 'initialize.mjs')).href)
+      entry = join(temporaryDirectory, 'entry.mjs')
+      writeFileSync(entry, 'import "./main.cjs"\n')
+    }
+    const result = spawnSync(process.execPath, [...args, entry], {
+      encoding: 'utf8',
+      timeout: 10000,
+      env: {
+        ...process.env,
+        NODE_OPTIONS: '',
+        DD_INJECT_FORCE: 'true',
+        DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false',
+        DD_TRACE_STARTUP_LOGS: 'false',
+      },
+    })
+    assert.ifError(result.error)
+    assert.strictEqual(result.status, 0, result.stderr)
+    return JSON.parse(result.stdout)
+  }
 
   function runPureLoaderPipeline ({ disabled = false, version }) {
     const packageDirectory = join(temporaryDirectory, 'node_modules', 'bullmq')

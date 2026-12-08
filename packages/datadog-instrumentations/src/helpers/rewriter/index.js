@@ -44,6 +44,9 @@ let matcherEsm
 // string literals as this file's own inline map.
 // eslint-disable-next-line unicorn/no-useless-concat -- Keep the source-map marker non-contiguous.
 const SOURCE_MAP_PREFIX = '//# sourceMapping' + 'URL=data:application/json;base64,'
+// A required ESM file can also reach _compile, and async hooks run in a separate
+// thread. Keep the rewrite marker with the source rather than in a URL cache.
+const ESM_REWRITE_MARKER = '\n/* dd-trace:orchestrion-rewritten */\n'
 
 /**
  * Loader hooks hand `file://` URLs to the rewriter while CommonJS and bundler
@@ -60,11 +63,11 @@ function normalizeFilename (filename) {
 }
 
 /**
- * @param {string|Buffer|ArrayBuffer|Uint8Array} content
+ * @param {import('node:module').ModuleSource} content
  * @param {string} filename
  * @param {string} [format]
  * @param {{ moduleName: string, filePath: string, activate?: boolean, sourceMatch?: string }} [target]
- * @returns {string|Buffer|ArrayBuffer|Uint8Array}
+ * @returns {import('node:module').ModuleSource}
  */
 function rewrite (content, filename, format, target) {
   if (!content) return content
@@ -81,7 +84,9 @@ function rewrite (content, filename, format, target) {
     const version = getVersion(filename, filePath)
     if (!version) return content
 
-    const matchedSource = sourceMatch && getSourceText(content)
+    const isEsm = moduleType === 'esm'
+    const matchedSource = sourceMatch || isEsm ? getSourceText(content) : undefined
+    if (isEsm && matchedSource?.includes(ESM_REWRITE_MARKER)) return content
     if (sourceMatch && !matchedSource?.includes(sourceMatch)) return content
 
     const transformer = getMatcher(moduleType).getTransformer(moduleName, version, filePath)
@@ -91,11 +96,12 @@ function rewrite (content, filename, format, target) {
     const source = matchedSource ?? getSourceText(content)
 
     if (!transformer) {
-      return appendOrchestrionLoad(
+      const code = appendOrchestrionLoad(
         source,
         { moduleName, version, result: 'unsupported' },
         moduleType
       )
+      return isEsm ? code + ESM_REWRITE_MARKER : code
     }
 
     // TODO: pass existing sourcemap as input for remapping
@@ -115,6 +121,7 @@ function rewrite (content, filename, format, target) {
       code = appendOrchestrionLoad(code, { moduleName, version, result }, moduleType)
     }
 
+    if (isEsm && (code !== source || map)) code += ESM_REWRITE_MARKER
     if (!map) return code
 
     const inlineMap = Buffer.from(typeof map === 'string' ? map : JSON.stringify(map)).toString('base64')

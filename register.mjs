@@ -11,7 +11,7 @@ import * as Module from 'node:module'
 
 import { supportsSyncHooks } from 'import-in-the-middle/supports-sync-hooks.mjs'
 
-import registerLoader from './packages/dd-trace/src/register-loader.js'
+import { registerLoader } from './packages/dd-trace/src/register-loader.js'
 
 let registerSyncLoaderHooks
 
