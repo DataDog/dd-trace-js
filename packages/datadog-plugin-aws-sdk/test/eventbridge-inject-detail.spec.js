@@ -400,7 +400,36 @@ describe('EventBridge plugin requestInject', () => {
     assert.deepStrictEqual(infos, [['Payload size too large to pass context']])
   })
 
-  it('counts the whole batch against the cap, not a single entry', () => {
+  it('counts the UTF-8 bytes of the other fields against a single entry limit', () => {
+    buildChannelPlugin()
+    const source = '源'
+    const detail = makeEventDetail(MAX_PUT_EVENTS_BYTES - TRACE_CONTEXT_BYTES - Buffer.byteLength(source))
+    const request = {
+      operation: 'putEvents',
+      params: { Entries: [{ Detail: detail, Source: source }] },
+    }
+
+    const infos = captureLog('info', () => publishRequest(request))
+
+    assert.strictEqual(request.params.Entries[0].Detail, detail)
+    assert.deepStrictEqual(infos, [['Payload size too large to pass context']])
+  })
+
+  it('counts the whole batch against the cap when propagating to the first entry', () => {
+    buildChannelPlugin()
+    const detail = makeEventDetail(MAX_PUT_EVENTS_BYTES / 2)
+    const request = {
+      operation: 'putEvents',
+      params: { Entries: [{ Detail: detail }, { Detail: detail }] },
+    }
+
+    const infos = captureLog('info', () => publishRequest(request))
+
+    assert.deepStrictEqual(request.params.Entries, [{ Detail: detail }, { Detail: detail }])
+    assert.deepStrictEqual(infos, [['Payload size too large to pass context']])
+  })
+
+  it('counts the whole batch against the cap when propagating to all entries', () => {
     buildChannelPlugin({ batchPropagationEnabled: true })
     const detail = makeEventDetail(MAX_PUT_EVENTS_BYTES / 2)
     const request = {

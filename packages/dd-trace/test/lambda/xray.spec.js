@@ -324,13 +324,15 @@ describe('Lambda X-Ray metadata lifecycle', () => {
     })
   }
 
-  it('retains source Step Functions metadata across warm successful extraction until outer fallback runs', async () => {
+  it('uses current HTTP metadata after a Step Functions invocation', async () => {
     const wrapped = facade.wrap(async () => ({}), { injectLogContext: false })
     await wrapped(stepEvent, { ...context })
     assert.deepStrictEqual(messages, [{ root_span_metadata: stepMetadata }, { lambda_function_tags: stepTrigger }])
     messages.length = 0; traces.length = 0
     await wrapped(httpEvent(), { ...context, awsRequestId: 'second' })
-    assert.deepStrictEqual(messages[0], { root_span_metadata: stepMetadata })
+    assert.deepStrictEqual(messages[0], {
+      trace: { 'trace-id': '1234', 'parent-id': '5678', 'sampling-priority': 2 },
+    })
     assert.strictEqual(messages.length, 2)
     assert.strictEqual(messages[1].lambda_function_tags['http.status_code'], '200')
     let span = assertExactlyOneLambdaSpan(traces)
@@ -352,26 +354,35 @@ describe('Lambda X-Ray metadata lifecycle', () => {
     assert.strictEqual(span.parent_id.toString(10), inferred.span_id.toString(10))
   })
 
-  it('retains source metadata when a later custom extractor succeeds on the same wrapper', async () => {
+  it('uses current custom metadata after a Step Functions invocation', async () => {
     const wrapped = facade.wrap(async () => ({}), {
       injectLogContext: false, traceExtractor: event => event.custom,
     })
     await wrapped(stepEvent, { ...context })
     messages.length = 0; traces.length = 0
     await wrapped({ custom: customParent }, { ...context })
-    assert.deepStrictEqual(messages, [{ root_span_metadata: stepMetadata }, { lambda_function_tags: {} }])
+    assert.deepStrictEqual(messages, [{
+      trace: { 'trace-id': '1234', 'parent-id': '5678', 'sampling-priority': 2 },
+    }, { lambda_function_tags: {} }])
     assert.strictEqual(assertExactlyOneLambdaSpan(traces).parent_id.toString(10), '5678')
   })
 
-  it('retains outer metadata when the next invocation extracts different Step Functions message context', async () => {
+  it('uses current message metadata after an outer Step Functions invocation', async () => {
     const wrapped = facade.wrap(async () => ({}), { injectLogContext: false, createInferredSpan: false })
     await wrapped(stepEvent, { ...context })
     messages.length = 0; traces.length = 0
     const next = structuredClone(stepEvent)
     next.State.Name = 'next-state'
     await wrapped({ Records: [sqs(next)] }, { ...context })
-    assert.deepStrictEqual(messages[0], { root_span_metadata: stepMetadata })
-    assert.strictEqual(assertExactlyOneLambdaSpan(traces).meta.state_name, 'next-state')
+    const span = assertExactlyOneLambdaSpan(traces)
+    assert.deepStrictEqual(messages[0], {
+      trace: {
+        'trace-id': span.trace_id.toString(10),
+        'parent-id': span.parent_id.toString(10),
+        'sampling-priority': '1',
+      },
+    })
+    assert.strictEqual(span.meta.state_name, 'next-state')
   })
 
   for (const forceWrap of [false, true]) {
@@ -444,7 +455,7 @@ describe('Lambda X-Ray metadata lifecycle', () => {
   for (const phase of ['extraction', 'completion']) {
     for (const throws of [false, true]) {
       for (const createInferredSpan of [false, true]) {
-        it(`preserves ${phase} failure order and warm recovery, error=${throws}, inferred=${createInferredSpan}`,
+        it(`isolates ${phase} failure, customer error=${throws}, inferred=${createInferredSpan}`,
           async () => {
             const failure = Error('metadata generation failed')
             const randomBytes = sinon.stub(crypto, 'randomBytes').callThrough()
@@ -471,10 +482,12 @@ describe('Lambda X-Ray metadata lifecycle', () => {
             } else {
               assert.strictEqual(messages.length, 1)
               assert.ok(messages[0].trace)
-              // Source completion aborts before inferred.finish when X-Ray generation throws.
-              assert.deepStrictEqual(order, ['trace', 'aws.lambda:finish'])
+              assert.deepStrictEqual(order, createInferredSpan
+                ? ['trace', 'aws.lambda:finish', 'aws.apigateway:finish']
+                : ['trace', 'aws.lambda:finish'])
             }
-            messages.length = 0; order.length = 0
+            assertExactlyOneLambdaSpan(traces)
+            messages.length = 0; order.length = 0; traces.length = 0
             const second = wrapped(httpEvent(), { ...context })
             if (throws) await assert.rejects(second, error => error === customerError)
             else assert.strictEqual(await second, result)
@@ -489,6 +502,27 @@ describe('Lambda X-Ray metadata lifecycle', () => {
           })
       }
     }
+  }
+
+  for (const createInferredSpan of [false, true]) {
+    it(`keeps authorizer context after metadata failure, inferred=${createInferredSpan}`, async () => {
+      sinon.stub(crypto, 'randomBytes').callThrough().onCall(1).throws(Error('metadata generation failed'))
+      const result = { principalId: 'user', policyDocument: {} }
+      const wrapped = facade.wrap(() => result, {
+        injectLogContext: false, createInferredSpan, encodeAuthorizerContext: true,
+      })
+      assert.strictEqual(await wrapped(httpEvent(), { ...context }), result)
+      const invocation = assertExactlyOneLambdaSpan(traces)
+      const parent = createInferredSpan
+        ? traces.flat().find(span => span.name === 'aws.apigateway')
+        : invocation
+      const carrier = JSON.parse(Buffer.from(result.context._datadog, 'base64').toString())
+      assert.strictEqual(carrier['x-datadog-trace-id'], '1234')
+      assert.strictEqual(carrier['x-datadog-parent-id'], parent.span_id.toString(10))
+      assert.strictEqual(messages.length, 1)
+      assert.ok(messages[0].trace)
+      assert.strictEqual(clock.countTimers(), 0)
+    })
   }
 
   for (const duringHandler of [false, true]) {
@@ -534,7 +568,7 @@ describe('Lambda X-Ray metadata lifecycle', () => {
     }
   }
 
-  it('retains wrapper metadata through native plugin disable and re-enable', async () => {
+  it('uses current metadata after native plugin disable and re-enable', async () => {
     const wrapped = facade.wrap(async () => ({}), { injectLogContext: false })
     await wrapped(stepEvent, { ...context })
     messages.length = 0; traces.length = 0
@@ -544,7 +578,9 @@ describe('Lambda X-Ray metadata lifecycle', () => {
     assert.strictEqual(traces.flat().length, 0)
     tracer.use('aws-lambda', {})
     await wrapped(httpEvent(), { ...context })
-    assert.deepStrictEqual(messages[0], { root_span_metadata: stepMetadata })
+    assert.deepStrictEqual(messages[0], {
+      trace: { 'trace-id': '1234', 'parent-id': '5678', 'sampling-priority': 2 },
+    })
     assertExactlyOneLambdaSpan(traces)
     assert.strictEqual(clock.countTimers(), 0)
   })

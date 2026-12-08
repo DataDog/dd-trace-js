@@ -332,6 +332,83 @@ describe('input message http requests', function () {
     done()
   })
 
+  it('should resend every payload that was in flight to v2 when the first 404 arrived', function () {
+    // Room for exactly two payloads in flight, as every message in this test serializes to the same length
+    const queueMaxBytes = 2 * (Buffer.byteLength(JSON.stringify(getPayload('message-1'))) + 2)
+    const configStub = createConfigMock({ inputPath: '/debugger/v2/input', queueMaxBytes })
+    const logStub = { debug: sinon.stub(), error: sinon.stub(), warn: sinon.stub(), '@noCallThru': true }
+
+    const sendV2 = proxyquire('../../../src/debugger/devtools_client/send', {
+      './config': configStub,
+      './json-buffer': JSONBuffer,
+      './log': logStub,
+      '../../exporters/common/request': request,
+      './snapshot-pruner': { pruneSnapshot: pruneSnapshotStub },
+      './guardrail-metrics': guardrailMetrics,
+    })
+
+    // Flush two payloads to v2 before either response arrives
+    sendV2('message-1', logger, dd, snapshot, undefined, EVENT_TYPE.LOG, 0)
+    clock.tick(1000)
+    sendV2('message-2', logger, dd, snapshot, undefined, EVENT_TYPE.LOG, 0)
+    clock.tick(1000)
+    sinon.assert.calledTwice(request)
+    assertRequest(0, '/debugger/v2/input', 'message-1')
+    assertRequest(1, '/debugger/v2/input', 'message-2')
+
+    request.getCall(0).args[2](new Error('404'), null, 404)
+    request.getCall(1).args[2](new Error('404'), null, 404)
+
+    sinon.assert.callCount(request, 4)
+    assertRequest(2, '/debugger/v1/diagnostics', 'message-1')
+    assertRequest(3, '/debugger/v1/diagnostics', 'message-2')
+    sinon.assert.calledOnce(logStub.warn)
+    sinon.assert.notCalled(logStub.error)
+    assert.strictEqual(configStub.inputPath, '/debugger/v1/diagnostics')
+
+    // Both payloads hold their bytes until their resends complete, then release them
+    sendV2('message-3', logger, dd, snapshot, undefined, EVENT_TYPE.LOG, 0)
+    sinon.assert.calledOnceWithExactly(guardrailMetrics.eventDropped, DROPPED_REASON.QUEUE_FULL, EVENT_TYPE.LOG)
+    request.getCall(2).args[2](null)
+    request.getCall(3).args[2](null)
+    sendV2('message-1', logger, dd, snapshot, undefined, EVENT_TYPE.LOG, 0)
+    sendV2('message-2', logger, dd, snapshot, undefined, EVENT_TYPE.LOG, 0)
+    sinon.assert.calledOnce(guardrailMetrics.eventDropped)
+
+    /**
+     * @param {number} index - The index of the request call
+     * @param {string} path - The expected input path
+     * @param {string} expectedMessage - The message of the payload's only snapshot
+     */
+    function assertRequest (index, path, expectedMessage) {
+      const [payload, opts] = request.getCall(index).args
+      assert.strictEqual(opts.path.split('?')[0], path)
+      assert.deepStrictEqual(JSON.parse(payload), [getPayload(expectedMessage)])
+    }
+  })
+
+  it('should not resend a payload when the diagnostics endpoint returns 404', function () {
+    const logStub = { debug: sinon.stub(), error: sinon.stub(), warn: sinon.stub(), '@noCallThru': true }
+
+    const sendDiagnostics = proxyquire('../../../src/debugger/devtools_client/send', {
+      './config': createConfigMock({ inputPath: '/debugger/v1/diagnostics' }),
+      './json-buffer': JSONBuffer,
+      './log': logStub,
+      '../../exporters/common/request': request,
+      './snapshot-pruner': { pruneSnapshot: pruneSnapshotStub },
+      './guardrail-metrics': guardrailMetrics,
+    })
+
+    sendDiagnostics(message, logger, dd, snapshot, undefined, EVENT_TYPE.LOG, 0)
+    clock.tick(1000)
+    const error = new Error('404')
+    request.lastCall.args[2](error, null, 404)
+
+    sinon.assert.calledOnce(request)
+    sinon.assert.notCalled(logStub.warn)
+    sinon.assert.calledOnceWithExactly(logStub.error, '[debugger:devtools_client] Error sending probe payload', error)
+  })
+
   it('should include the snapshot timestamp at root level', function () {
     send(message, logger, dd, snapshot, undefined, EVENT_TYPE.LOG, 0)
 

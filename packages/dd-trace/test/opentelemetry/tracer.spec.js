@@ -16,13 +16,16 @@ require('../../').init()
 const {
   SAMPLING_MECHANISM_APPSEC,
   SAMPLING_MECHANISM_AI_GUARD,
+  TOP_LEVEL_KEY,
 } = require('../../src/constants')
 const TracerProvider = require('../../src/opentelemetry/tracer_provider')
 const Tracer = require('../../src/opentelemetry/tracer')
 const Span = require('../../src/opentelemetry/span')
 const NoopTracer = require('../../src/noop/tracer')
 const DatadogSpan = require('../../src/opentracing/span')
+const DatadogTracer = require('../../src/opentracing/tracer')
 const tracer = require('../../')
+const { getConfigFresh } = require('../helpers/config')
 
 function isChildOf (child, parent) {
   const parentContext = parent.context()
@@ -34,6 +37,42 @@ function isChildOf (child, parent) {
 }
 
 describe('OTel Tracer', () => {
+  it('exports service-entry metrics for bridge spans with local parents', () => {
+    const config = getConfigFresh({ service: 'web', flushMinSpans: 1 })
+    config.OTEL_TRACES_SPAN_METRICS_ENABLED = true
+    config.OTEL_EXPORTER_OTLP_METRICS_PROTOCOL = 'http/json'
+    config.stats.DD_TRACE_STATS_COMPUTATION_ENABLED = true
+    const datadogTracer = new DatadogTracer(config)
+    const exportTrace = sinon.stub(datadogTracer._exporter, 'export')
+    const stats = datadogTracer._processor._stats
+    clearInterval(stats.timer)
+    const sendPayload = sinon.stub(stats.otlpExporter, 'sendPayload').callsFake((payload, done) => done({ code: 0 }))
+    const otelTracer = new TracerProvider().getTracer('service-entry-test')
+    const originalTracer = tracer._tracer
+    tracer._tracer = datadogTracer
+    try {
+      const parent = otelTracer.startSpan('parent')
+      const context = api.trace.setSpan(api.ROOT_CONTEXT, parent)
+      otelTracer.startSpan('internal', {}, context).end()
+      parent.end()
+      otelTracer.startSpan('entry', { attributes: { 'service.name': 'db' } }, context).end()
+    } finally {
+      tracer._tracer = originalTracer
+    }
+
+    const entry = exportTrace.lastCall.args[0][0]
+    assert.strictEqual(entry.metrics[TOP_LEVEL_KEY], undefined)
+    stats.forceFlush()
+    const metrics = JSON.parse(sendPayload.firstCall.args[0]).resourceMetrics
+      .flatMap(resource => resource.scopeMetrics)
+      .flatMap(scope => scope.metrics)
+    const points = metrics.flatMap(metric => metric.histogram.dataPoints).map(point => {
+      const attrs = Object.fromEntries(point.attributes.map(({ key, value }) => [key, Object.values(value)[0]]))
+      return [attrs['datadog.operation.name'], attrs['datadog.span.top_level']]
+    })
+    assert.deepStrictEqual(points.sort(), [['entry', true], ['parent', true]])
+  })
+
   it('should get resource', () => {
     const tracerProvider = new TracerProvider({
       resource: 'some resource',
