@@ -842,10 +842,11 @@ describe('Tracer', () => {
   })
 
   describe('MicroVM service discovery metadata', () => {
-    it('should defer storing metadata while a MicroVM image is being built', () => {
+    it('should not store metadata in other serverless environments', () => {
       const storeConfig = sinon.stub()
       const PatchedTracer = proxyquire('../src/tracer', {
         './serverless': {
+          IS_AWS_LAMBDA_MICROVM: false,
           IS_SERVERLESS: true,
         },
         './tracer_metadata': storeConfig,
@@ -855,6 +856,23 @@ describe('Tracer', () => {
       new PatchedTracer(getConfig({ service: 'service' }))
 
       sinon.assert.notCalled(storeConfig)
+    })
+
+    it('should store metadata when a MicroVM builds the tracer on /run', () => {
+      const storeConfig = sinon.stub().returns({})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './serverless': {
+          IS_AWS_LAMBDA_MICROVM: true,
+          IS_SERVERLESS: true,
+        },
+        './tracer_metadata': storeConfig,
+      })
+      const config = getConfig({ service: 'service' })
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(config)
+
+      sinon.assert.calledOnceWithExactly(storeConfig, config)
     })
   })
 })

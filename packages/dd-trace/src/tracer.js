@@ -12,7 +12,7 @@ const Tracer = require('./opentracing/tracer')
 const Scope = require('./scope')
 const { isError } = require('./util')
 const { DataStreamsCheckpointer, DataStreamsManager, DataStreamsProcessor } = require('./datastreams')
-const { IS_SERVERLESS } = require('./serverless')
+const { IS_AWS_LAMBDA_MICROVM, IS_SERVERLESS } = require('./serverless')
 const { flushServerlessTelemetry } = require('./flush')
 const log = require('./log')
 // Always-on writer (console.warn), not the channel-gated `log`: these surface regardless of
@@ -44,7 +44,8 @@ class DatadogTracer extends Tracer {
       flushLoadOrderWarnings(logDiagnostic)
     }
 
-    if (!IS_SERVERLESS) {
+    // A MicroVM builds the tracer on /run, so each clone stores its own metadata.
+    if (!IS_SERVERLESS || IS_AWS_LAMBDA_MICROVM) {
       const storeConfig = require('./tracer_metadata')
       const metadata = storeConfig(config)
       if (metadata === undefined) {

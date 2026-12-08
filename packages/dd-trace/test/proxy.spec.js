@@ -3,8 +3,11 @@
 const assert = require('node:assert/strict')
 const { spawnSync } = require('node:child_process')
 const { once } = require('node:events')
+const fs = require('node:fs')
 const http = require('node:http')
+const os = require('node:os')
 const path = require('node:path')
+const { pathToFileURL } = require('node:url')
 const { inspect } = require('node:util')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
@@ -1806,18 +1809,20 @@ describe('TracerProxy', () => {
     })
   })
 
-  describe('MicroVM identity reset', () => {
+  describe('MicroVM delayed start', () => {
+    const RUN = { method: 'POST', url: '/aws/lambda-microvms/runtime/v1/run' }
+
     let channelMock
-    let diagnosticsChannelMock
     let microProxy
-    let storeConfig
     let uuidStub
     let buildProxy
     let id
     let randomFillSync
     let libdatadogExtras
+    let llmobsSdk
 
     beforeEach(() => {
+      log.debug = sinon.spy()
       uuidStub = sinon.stub().returns('00000000-0000-4000-8000-000000000000')
       randomFillSync = sinon.stub().callsFake(data => data.fill(randomFillSync.callCount))
       id = proxyquire('../src/id', { crypto: { randomFillSync } })
@@ -1827,25 +1832,18 @@ describe('TracerProxy', () => {
         unsubscribe: sinon.stub(),
         publish: sinon.stub(),
       }
-
-      const microVmChannelNames = new Set([
-        'http.server.request.start',
-        'datadog:identity:update',
-        'datadog:identity:refresh',
-      ])
       const otherChannelMocks = new Map()
-
-      diagnosticsChannelMock = {
+      const diagnosticsChannelMock = {
         channel: sinon.stub().callsFake((name) => {
-          if (microVmChannelNames.has(name)) return channelMock
+          if (name === 'http.server.request.start') return channelMock
           if (!otherChannelMocks.has(name)) {
             otherChannelMocks.set(name, { subscribe: sinon.stub(), unsubscribe: sinon.stub(), publish: sinon.stub() })
           }
           return otherChannelMocks.get(name)
         }),
       }
-      storeConfig = sinon.stub().returns({})
       libdatadogExtras = { '@noCallThru': true, maybeLoad: sinon.stub() }
+      llmobsSdk = { trace: sinon.stub().returns('llmobs') }
 
       buildProxy = (nodeBundlesOpenssl = false, extras = libdatadogExtras) => new (proxyquire('../src/proxy', {
         './tracer': DatadogTracer,
@@ -1856,7 +1854,6 @@ describe('TracerProxy', () => {
         './runtime_metrics': runtimeMetrics,
         './log': log,
         './profiler': profiler,
-        './tracer_metadata': storeConfig,
         '@datadog/libdatadog-extras': extras,
         './aiguard': aiguard,
         './serverless': {
@@ -1866,10 +1863,12 @@ describe('TracerProxy', () => {
         },
         './appsec': appsec,
         './appsec/iast': iast,
+        './appsec/iast/taint-tracking/rewriter': rewriter,
         './telemetry': telemetry,
         './remote_config': RemoteConfig,
         './aiguard/sdk': AIGuardSdk,
         './appsec/sdk': AppsecSdk,
+        './llmobs/sdk': sinon.stub().returns(llmobsSdk),
         './dogstatsd': dogStatsD,
         './noop/dogstatsd': NoopDogStatsDClient,
         './flare': flare,
@@ -1882,49 +1881,112 @@ describe('TracerProxy', () => {
       microProxy = buildProxy()
     })
 
-    it('should register the MicroVM hook when env var is set', () => {
-      microProxy.init()
+    function run (request = RUN) {
+      channelMock.subscribe.firstCall.args[0]({ request })
+    }
 
-      sinon.assert.calledWith(diagnosticsChannelMock.channel, 'http.server.request.start')
+    it('should start nothing at init() and wait for POST /run', () => {
+      assert.strictEqual(microProxy.init(), microProxy)
+
       sinon.assert.calledOnce(channelMock.subscribe)
+      sinon.assert.notCalled(Config)
+      sinon.assert.notCalled(DatadogTracer)
+      sinon.assert.notCalled(telemetry.start)
+      sinon.assert.notCalled(runtimeMetrics.start)
+      sinon.assert.notCalled(uuidStub)
+      assert.strictEqual(microProxy._tracingInitialized, false)
     })
 
-    it('should keep the MicroVM identity refresh when tracer initialization fails', () => {
+    it('should start once on POST /run with the options given to init()', () => {
+      const options = { service: 'boot-service' }
+      microProxy.init(options)
+
+      run()
+      run()
+
+      sinon.assert.calledOnceWithExactly(Config, options)
+      sinon.assert.calledOnce(DatadogTracer)
+      sinon.assert.calledWithExactly(channelMock.unsubscribe, channelMock.subscribe.firstCall.args[0])
+      assert.strictEqual(microProxy._tracingInitialized, true)
+      assert.strictEqual(microProxy._tracer, tracer)
+    })
+
+    it('should not start on /ready, GET /run or another path', () => {
+      microProxy.init()
+
+      run({ method: 'POST', url: '/aws/lambda-microvms/runtime/v1/ready' })
+      run({ method: 'GET', url: '/aws/lambda-microvms/runtime/v1/run' })
+      run({ method: 'POST', url: '/other' })
+
+      sinon.assert.notCalled(Config)
+      sinon.assert.notCalled(uuidStub)
+      sinon.assert.notCalled(channelMock.unsubscribe)
+    })
+
+    it('should start at once when init() is first called after /run', () => {
+      run()
+      sinon.assert.notCalled(Config)
+
+      microProxy.init()
+
+      sinon.assert.calledOnce(Config)
+      sinon.assert.calledOnce(DatadogTracer)
+    })
+
+    it('should ignore a second init() before or after /run', () => {
+      microProxy.init({ service: 'first' })
+      microProxy.init({ service: 'second' })
+      run()
+      microProxy.init({ service: 'third' })
+
+      sinon.assert.calledOnceWithExactly(Config, { service: 'first' })
+    })
+
+    it('should drain the UUID pool and reseed IDs before building the configuration', () => {
+      const before = id().toString()
+      microProxy.init()
+
+      run()
+
+      sinon.assert.callCount(uuidStub, 128)
+      assert.ok(uuidStub.lastCall.callId < Config.firstCall.callId)
+      assert.notStrictEqual(id().toString(), before)
+      sinon.assert.calledTwice(randomFillSync)
+    })
+
+    it('should serve the /run request and log when the start throws', () => {
       const error = new Error('tracer initialization failed')
       DatadogTracer.throws(error)
-
       microProxy.init()
 
-      const subscriber = channelMock.subscribe.firstCall.args[0]
-      subscriber({ request: { method: 'POST', url: '/aws/lambda-microvms/runtime/v1/run' } })
+      run()
 
-      sinon.assert.calledTwice(channelMock.publish)
-      sinon.assert.alwaysCalledWithExactly(channelMock.publish, config)
-      sinon.assert.notCalled(storeConfig)
       sinon.assert.calledOnceWithExactly(log.error, 'Error initializing tracer', error)
+      run()
+      sinon.assert.calledOnce(DatadogTracer)
     })
 
-    it('should not store tracer metadata when tracing is disabled', () => {
-      config.DD_TRACE_ENABLED = false
+    it('should not let an error outside the init body escape the /run subscriber', () => {
+      const error = new Error('no entropy')
+      uuidStub.throws(error)
       microProxy.init()
 
-      const subscriber = channelMock.subscribe.firstCall.args[0]
-      subscriber({ request: { method: 'POST', url: '/aws/lambda-microvms/runtime/v1/run' } })
+      run()
 
-      sinon.assert.notCalled(storeConfig)
-      sinon.assert.calledTwice(channelMock.publish)
+      sinon.assert.calledOnceWithExactly(log.error, 'Error starting the tracer on MicroVM /run', error)
+      sinon.assert.notCalled(Config)
     })
 
-    it('should preload process-discovery at registration and store metadata only on /run', () => {
+    it('should preload process-discovery at init() and keep working without libdatadog-extras', () => {
       microProxy.init()
-
       sinon.assert.calledOnceWithExactly(libdatadogExtras.maybeLoad, 'process-discovery')
-      sinon.assert.notCalled(storeConfig)
 
-      const subscriber = channelMock.subscribe.firstCall.args[0]
-      subscriber({ request: { method: 'POST', url: '/aws/lambda-microvms/runtime/v1/run' } })
+      const withoutExtras = buildProxy(false, null)
+      withoutExtras.init()
+      channelMock.subscribe.lastCall.args[0]({ request: RUN })
 
-      sinon.assert.calledOnceWithExactly(storeConfig, config)
+      sinon.assert.notCalled(log.error)
+      assert.strictEqual(withoutExtras._tracingInitialized, true)
     })
 
     it('should load the tracer metadata module during init, before /run', () => {
@@ -1937,114 +1999,17 @@ describe('TracerProxy', () => {
         tracer.init()
         process.stdout.write(JSON.stringify({ beforeInit, afterInit: isLoaded() }), () => process.exit(0))
       `
-      const inherited = Object.fromEntries(Object.entries(process.env)
-        .filter(([name]) => !/^(DD_|_DD_|OTEL_)/.test(name)))
       const result = spawnSync(process.execPath, ['--eval', script], {
         encoding: 'utf8',
         timeout: 10_000,
-        env: { ...inherited, AWS_LAMBDA_MICROVM_IMAGE_ARN: 'arn:aws:lambda:us-east-1:123456789012:microvm-image:test' },
+        env: microVmEnv(),
       })
 
       assert.strictEqual(result.status, 0, result.stderr)
       assert.deepStrictEqual(JSON.parse(result.stdout), { beforeInit: false, afterInit: true })
     })
 
-    it('should not preload process-discovery when tracing is disabled', () => {
-      config.DD_TRACE_ENABLED = false
-      microProxy.init()
-
-      sinon.assert.notCalled(libdatadogExtras.maybeLoad)
-    })
-
-    it('should keep the /run identity refresh when libdatadog-extras is not installed', () => {
-      buildProxy(false, null).init()
-
-      sinon.assert.notCalled(log.error)
-
-      const subscriber = channelMock.subscribe.firstCall.args[0]
-      subscriber({ request: { method: 'POST', url: '/aws/lambda-microvms/runtime/v1/run' } })
-
-      sinon.assert.calledTwice(channelMock.publish)
-      sinon.assert.alwaysCalledWithExactly(channelMock.publish, config)
-      sinon.assert.calledOnceWithExactly(storeConfig, config)
-    })
-
-    it('should publish datadog:identity:update with the tracer config on POST .../run', () => {
-      microProxy.init()
-
-      const subscriber = channelMock.subscribe.firstCall.args[0]
-      sinon.assert.notCalled(channelMock.publish)
-
-      subscriber({ request: { method: 'POST', url: '/aws/lambda-microvms/runtime/v1/run' } })
-
-      sinon.assert.calledWith(diagnosticsChannelMock.channel, 'datadog:identity:update')
-      sinon.assert.calledWith(diagnosticsChannelMock.channel, 'datadog:identity:refresh')
-      sinon.assert.calledTwice(channelMock.publish)
-      sinon.assert.alwaysCalledWithExactly(channelMock.publish, config)
-    })
-
-    for (const state of ['enabled', 'disabled', 'failed']) {
-      it(`should reseed IDs before publishing identity updates when tracing is ${state}`, () => {
-        const before = id().toString()
-        if (state === 'disabled') config.DD_TRACE_ENABLED = false
-        if (state === 'failed') DatadogTracer.throws(new Error('tracer initialization failed'))
-        microProxy.init()
-
-        channelMock.publish.callsFake(() => {
-          assert.notStrictEqual(id().toString(), before)
-        })
-        const subscriber = channelMock.subscribe.firstCall.args[0]
-        subscriber({ request: { method: 'POST', url: '/aws/lambda-microvms/runtime/v1/run' } })
-
-        sinon.assert.calledTwice(channelMock.publish)
-        sinon.assert.calledTwice(randomFillSync)
-      })
-    }
-
-    it('should update identity, store metadata, and then refresh consumers', () => {
-      // Core identity producers (id/config/remote_config) must finish reseeding before
-      // identity:refresh notifies downstream cache-holders
-      // (dogstatsd, otel metrics, debugger); otherwise those subsystems would refresh from the
-      // pre-reseed identity.
-      storeConfig.returns(undefined)
-      microProxy.init()
-
-      const subscriber = channelMock.subscribe.firstCall.args[0]
-      subscriber({ request: { method: 'POST', url: '/aws/lambda-microvms/runtime/v1/run' } })
-
-      const channelNames = diagnosticsChannelMock.channel.getCalls().map(call => call.args[0])
-      const updateIndex = channelNames.indexOf('datadog:identity:update')
-      const refreshIndex = channelNames.indexOf('datadog:identity:refresh')
-
-      assert.notStrictEqual(updateIndex, -1)
-      assert.notStrictEqual(refreshIndex, -1)
-
-      const updateCall = diagnosticsChannelMock.channel.getCall(updateIndex)
-      const refreshCall = diagnosticsChannelMock.channel.getCall(refreshIndex)
-      assert.ok(updateCall.callId < storeConfig.firstCall.callId)
-      assert.ok(storeConfig.firstCall.callId < refreshCall.callId)
-      sinon.assert.calledOnceWithExactly(log.warn, 'Could not store tracer configuration for service discovery')
-    })
-
-    it('should NOT fire refreshIdentity on GET /aws/lambda-microvms/runtime/v1/run', () => {
-      microProxy.init()
-
-      const subscriber = channelMock.subscribe.firstCall.args[0]
-      subscriber({ request: { method: 'GET', url: '/aws/lambda-microvms/runtime/v1/run' } })
-
-      sinon.assert.notCalled(channelMock.publish)
-    })
-
-    it('should NOT fire refreshIdentity on POST /other', () => {
-      microProxy.init()
-
-      const subscriber = channelMock.subscribe.firstCall.args[0]
-      subscriber({ request: { method: 'POST', url: '/other' } })
-
-      sinon.assert.notCalled(channelMock.publish)
-    })
-
-    it('should log an error at registration when Node bundles its own OpenSSL', () => {
+    it('should log an error at init() when Node bundles its own OpenSSL', () => {
       buildProxy(true).init()
 
       sinon.assert.calledOnce(log.error)
@@ -2057,65 +2022,146 @@ describe('TracerProxy', () => {
       sinon.assert.notCalled(log.error)
     })
 
-    it('should drain a full UUID batch before publishing datadog:identity:update', () => {
+    it('should forward SDK references taken at boot to the started objects', () => {
+      config.dogstatsd = { hostname: 'localhost', port: 8125 }
+      tracer.dataStreamsCheckpointer = { setProduceCheckpoint: sinon.stub().returns('produced') }
       microProxy.init()
+      const { aiguard, appsec, dataStreamsCheckpointer, dogstatsd, llmobs } = microProxy
 
-      const subscriber = channelMock.subscribe.firstCall.args[0]
-      sinon.assert.notCalled(uuidStub)
+      dogstatsd.increment('boot')
+      appsec.trackCustomEvent('boot')
+      aiguard.evaluate('boot')
+      assert.strictEqual(dataStreamsCheckpointer.setProduceCheckpoint('kafka', 'topic', {}), undefined)
+      assert.strictEqual(llmobs.enabled, false)
+      sinon.assert.calledOnceWithExactly(noopDogStatsDClient.increment, 'boot')
+      sinon.assert.calledOnceWithExactly(noopAppsecSdk.trackCustomEvent, 'boot')
+      sinon.assert.calledOnceWithExactly(noopAiguardSdk.evaluate, 'boot')
 
-      subscriber({ request: { method: 'POST', url: '/aws/lambda-microvms/runtime/v1/run' } })
+      run()
 
-      // a full batch, so the pool's cursor wraps and refills wherever the snapshot froze it
-      sinon.assert.callCount(uuidStub, 128)
-
-      const updateIndex = diagnosticsChannelMock.channel.getCalls()
-        .findIndex(call => call.args[0] === 'datadog:identity:update')
-      const updateCall = diagnosticsChannelMock.channel.getCall(updateIndex)
-
-      assert.ok(uuidStub.lastCall.callId < updateCall.callId)
+      dogstatsd.increment('after')
+      appsec.trackCustomEvent('after')
+      aiguard.evaluate('after')
+      assert.deepStrictEqual([...dogStatsD._increments()[0]], ['after'])
+      sinon.assert.calledOnceWithExactly(appsecSdk.trackCustomEvent, 'after')
+      sinon.assert.calledOnceWithExactly(aiguardSdk.evaluate, 'after')
+      assert.strictEqual(dataStreamsCheckpointer.setProduceCheckpoint('kafka', 'topic', {}), 'produced')
+      assert.strictEqual(llmobs.trace(), 'llmobs')
     })
 
-    it('should not drain the UUID pool when the request is not the run hook', () => {
-      id()
+    it('should keep a boot reference on its noop when the started tracer leaves the product off', () => {
+      config.dogstatsd = null
       microProxy.init()
+      const { dogstatsd } = microProxy
 
-      const subscriber = channelMock.subscribe.firstCall.args[0]
-      subscriber({ request: { method: 'GET', url: '/aws/lambda-microvms/runtime/v1/run' } })
-      subscriber({ request: { method: 'POST', url: '/other' } })
+      run()
+      dogstatsd.increment('after')
 
-      sinon.assert.notCalled(uuidStub)
-      id()
-      sinon.assert.calledOnce(randomFillSync)
+      sinon.assert.calledOnceWithExactly(noopDogStatsDClient.increment, 'after')
     })
 
-    it('should unsubscribe HTTP channel after first fire', () => {
+    it('should create the OpenFeature provider on /run when the application took it at boot', () => {
+      config.featureFlags.DD_FEATURE_FLAGS_ENABLED = true
+      microProxy.init()
+      const provider = microProxy.openfeature
+      assert.strictEqual(provider.metadata.name, 'NoopFlaggingProvider')
+      sinon.assert.notCalled(OpenFeatureProvider)
+
+      run()
+
+      sinon.assert.calledOnce(OpenFeatureProvider)
+      provider.setConfiguration('flags')
+      sinon.assert.calledOnceWithExactly(openfeatureProvider.setConfiguration, 'flags')
+    })
+
+    it('should not create the OpenFeature provider on /run when nothing took it', () => {
+      config.featureFlags.DD_FEATURE_FLAGS_ENABLED = true
       microProxy.init()
 
-      const subscriber = channelMock.subscribe.firstCall.args[0]
-      subscriber({ request: { method: 'POST', url: '/aws/lambda-microvms/runtime/v1/run' } })
+      run()
 
-      sinon.assert.calledOnceWithExactly(channelMock.unsubscribe, subscriber)
+      sinon.assert.notCalled(OpenFeatureProvider)
+    })
+
+    it('should trace a function wrapped at boot once the tracer starts', () => {
+      tracer.wrap = sinon.stub().callsFake((name, options, fn) => (...args) => ['traced', fn(...args)])
+      microProxy.init()
+      const original = (err, req, res, next) => `called ${err}`
+      const wrapped = microProxy.wrap('boot.wrapped', original)
+
+      assert.strictEqual(wrapped.length, 4)
+      assert.strictEqual(wrapped('before'), 'called before')
+      sinon.assert.notCalled(noop.wrap)
+
+      run()
+
+      assert.deepStrictEqual(wrapped('after'), ['traced', 'called after'])
+      assert.deepStrictEqual(wrapped('again'), ['traced', 'called again'])
+      sinon.assert.calledOnceWithExactly(tracer.wrap, 'boot.wrapped', {}, original)
+    })
+
+    it('should read the started scope through a scope taken at boot', () => {
+      const noopScope = { active: () => 'noop span' }
+      const startedScope = { active: () => 'started span' }
+      noop.scope = sinon.stub().returns(noopScope)
+      tracer.scope = sinon.stub().returns(startedScope)
+      microProxy.init()
+      const scope = microProxy.scope()
+
+      assert.strictEqual(microProxy.scope(), scope)
+      assert.strictEqual(scope.active(), 'noop span')
+
+      run()
+
+      assert.strictEqual(scope.active(), 'started span')
+      assert.strictEqual(microProxy.scope(), startedScope)
+    })
+
+    it('should not trace a span started before /run, even if it finishes after', () => {
+      microProxy.init()
+      const span = microProxy.startSpan('boot')
+
+      run()
+
+      assert.strictEqual(span, 'span')
+      sinon.assert.calledOnce(noop.startSpan)
+      sinon.assert.notCalled(tracer.startSpan)
+    })
+
+    it('should enable the IAST rewriter only on /run, so code compiled at boot is not rewritten', () => {
+      // The rewriter hooks Module.prototype._compile and needs the configuration built on /run.
+      config.iast = { DD_IAST_ENABLED: true }
+      microProxy.init()
+      sinon.assert.notCalled(rewriter.enable)
+
+      run()
+
+      sinon.assert.calledOnceWithExactly(rewriter.enable, config)
+    })
+
+    it('should stay deferred in a process that never receives /run', () => {
+      // A cluster worker other than the one the platform sends /run to: nothing in the process
+      // ever publishes /run there, so its tracer never starts and its spans are lost.
+      microProxy.init()
+
+      sinon.assert.notCalled(Config)
+      assert.strictEqual(microProxy._tracingInitialized, false)
     })
   })
 
-  describe('MicroVM identity refresh (real modules)', () => {
+  describe('MicroVM delayed start (real modules)', () => {
     let RealConfig
-    let RealRemoteConfig
     let udp4Send
-    let MicroVmProxy
     let microProxy
     let capturedConfig
-    let storedRuntimeId
-    let storeConfig
+    let configBuilds
     let server
 
     beforeEach(async () => {
-      // Real (not proxied) config/remote_config/dogstatsd modules, so this test proves the
+      // Real (not proxied) config, dogstatsd and dc-polyfill modules, so this test proves the
       // actual production wiring — not that mocks were called correctly.
       const loadConfig = proxyquire.noPreserveCache()
       RealConfig = loadConfig('../src/config', {})
-      const loadRemoteConfig = proxyquire.noPreserveCache()
-      RealRemoteConfig = loadRemoteConfig('../src/remote_config', {})
 
       udp4Send = sinon.spy()
       const udp4 = { send: udp4Send, on: sinon.stub(), unref: sinon.stub() }
@@ -2126,13 +2172,10 @@ describe('TracerProxy', () => {
       const loadCustomMetrics = proxyquire.noPreserveCache()
       const RealCustomMetrics = loadCustomMetrics('../src/dogstatsd', { dgram }).CustomMetrics
 
-      storeConfig = sinon.stub().callsFake(metadataConfig => {
-        storedRuntimeId = metadataConfig.tags['runtime-id']
-        return {}
-      })
-
       capturedConfig = null
+      configBuilds = 0
       const CapturingConfig = (...args) => {
+        configBuilds++
         capturedConfig = RealConfig(...args)
         capturedConfig.lookup = dns.lookup
         capturedConfig.runtimeMetricsRuntimeId = true
@@ -2142,15 +2185,14 @@ describe('TracerProxy', () => {
         return capturedConfig
       }
 
-      MicroVmProxy = proxyquire('../src/proxy', {
+      const MicroVmProxy = proxyquire('../src/proxy', {
         './tracer': DatadogTracer,
         './noop/proxy': NoopProxy,
         './config': CapturingConfig,
         './plugin_manager': PluginManager,
         './runtime_metrics': runtimeMetrics,
-        './log': log,
+        './log': { ...log, debug: sinon.spy() },
         './profiler': profiler,
-        './tracer_metadata': storeConfig,
         './aiguard': aiguard,
         './serverless': {
           IS_AWS_LAMBDA_MICROVM: true,
@@ -2187,48 +2229,209 @@ describe('TracerProxy', () => {
       await closed
     })
 
-    it('refreshes config, remote config, and dogstatsd tags together on a real /run request', async () => {
+    it('builds the configuration on a real /run request and sends boot-held metrics under its runtime ID',
+      async () => {
+        microProxy.init()
+        const customMetrics = microProxy.dogstatsd
+        customMetrics.gauge('boot.metric', 1)
+
+        assert.strictEqual(capturedConfig, null)
+
+        await triggerMicroVmRun(server)
+
+        const runtimeId = capturedConfig.tags['runtime-id']
+        assert.match(runtimeId, /^[0-9a-f-]{36}$/)
+        customMetrics.gauge('test.metric', 1)
+        customMetrics.flush()
+
+        sinon.assert.called(udp4Send)
+        const payload = udp4Send.firstCall.args[0].toString()
+        assert.ok(payload.includes(`runtime-id:${runtimeId}`), `expected the /run runtime-id, got: ${payload}`)
+        assert.ok(!payload.includes('boot.metric'), `expected no boot-time metric in payload, got: ${payload}`)
+      })
+
+    it('starts once across repeated /run requests', async () => {
       microProxy.init()
 
-      // Constructed independently from the same real remote_config module proxy.js uses
-      // internally — refreshClientId() mutates module-scoped state shared by every instance.
-      const rc = new RealRemoteConfig(capturedConfig)
-      const originalRuntimeId = capturedConfig.tags['runtime-id']
-      const originalClientId = rc.state.client.id
-
-      const customMetrics = microProxy.dogstatsd
-
+      await triggerMicroVmRun(server)
       await triggerMicroVmRun(server)
 
-      assert.notStrictEqual(capturedConfig.tags['runtime-id'], originalRuntimeId)
-      assert.notStrictEqual(rc.state.client.id, originalClientId)
+      assert.strictEqual(configBuilds, 1)
+      sinon.assert.calledOnce(DatadogTracer)
+    })
+  })
 
-      customMetrics.gauge('test.metric', 1)
-      customMetrics.flush()
+  describe('MicroVM delayed start (processes)', function () {
+    this.timeout(30_000)
 
-      sinon.assert.called(udp4Send)
-      const payload = udp4Send.firstCall.args[0].toString()
-      assert.ok(
-        payload.includes(`runtime-id:${capturedConfig.tags['runtime-id']}`),
-        `expected refreshed runtime-id in payload, got: ${payload}`
-      )
+    const repoRoot = path.resolve(__dirname, '../../..')
+
+    /**
+     * A file rather than `--eval`, so `cluster.fork()` has an entry point to run.
+     *
+     * @param {string[]} args
+     * @param {string} script
+     * @param {string} [extension]
+     * @param {Record<string, string>} [env]
+     */
+    function runScript (args, script, extension = '.js', env = {}) {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-trace-microvm-'))
+      const file = path.join(directory, `script${extension}`)
+      fs.writeFileSync(file, script)
+      try {
+        const result = spawnSync(process.execPath, [...args, file], {
+          encoding: 'utf8',
+          timeout: 20_000,
+          env: { ...microVmEnv(), ...env },
+        })
+        assert.strictEqual(result.status, 0, result.stderr)
+        return JSON.parse(result.stdout)
+      } finally {
+        fs.rmSync(directory, { recursive: true, force: true })
+      }
+    }
+
+    const postRun = `
+      const postRun = (port) => new Promise((resolve, reject) => {
+        const request = require('node:http').request({
+          host: '127.0.0.1', port, method: 'POST', path: '/aws/lambda-microvms/runtime/v1/run',
+        }, response => response.resume().on('end', resolve))
+        request.on('error', reject)
+        request.end()
+      })
+    `
+
+    it('starts worker threads created before and after /run when the main thread receives /run', () => {
+      const worker = `
+        const { parentPort } = require('node:worker_threads')
+        const tracer = require(${JSON.stringify(repoRoot)}).init()
+        parentPort.on('message', () => parentPort.postMessage(tracer._tracingInitialized))
+      `
+      const result = runScript([], `
+        ${postRun}
+        const { once } = require('node:events')
+        const { Worker } = require('node:worker_threads')
+        const { setTimeout: delay } = require('node:timers/promises')
+        const tracer = require(${JSON.stringify(repoRoot)}).init()
+        const started = async (thread) => {
+          for (let i = 0; i < 100; i++) {
+            thread.postMessage('state')
+            const [value] = await once(thread, 'message')
+            if (value) return true
+            await delay(20)
+          }
+          return false
+        }
+        ;(async () => {
+          const server = require('node:http').createServer((req, res) => res.end())
+          await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+          const early = new Worker(${JSON.stringify(worker)}, { eval: true })
+          early.postMessage('state')
+          const [earlyBefore] = await once(early, 'message')
+          await delay(200)
+          early.postMessage('state')
+          const [earlyHeld] = await once(early, 'message')
+          const mainBefore = tracer._tracingInitialized
+          await postRun(server.address().port)
+          const main = tracer._tracingInitialized
+          const result = { mainBefore, earlyBefore, earlyHeld, main, early: await started(early) }
+          result.late = await started(new Worker(${JSON.stringify(worker)}, { eval: true }))
+          process.stdout.write(JSON.stringify(result), () => process.exit(0))
+        })()
+      `)
+
+      assert.deepStrictEqual(result, {
+        mainBefore: false, earlyBefore: false, earlyHeld: false, main: true, early: true, late: true,
+      })
     })
 
-    it('stores process metadata once with the refreshed /run identity', async () => {
-      microProxy.init()
+    it('defers the ESM zero-code launcher until /run', () => {
+      const result = runScript(['--import', pathToFileURL(path.join(repoRoot, 'initialize.mjs')).href], `
+        import http from 'node:http'
+        ${postRun.replace("require('node:http')", 'http')}
+        const tracer = globalThis._ddtrace
+        const server = http.createServer((req, res) => res.end())
+        await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+        const before = { initialized: tracer._initialized, started: tracer._tracingInitialized }
+        await postRun(server.address().port)
+        process.stdout.write(JSON.stringify({ before, started: tracer._tracingInitialized }), () => process.exit(0))
+      `, '.mjs')
 
-      const originalRuntimeId = capturedConfig.tags['runtime-id']
-      sinon.assert.notCalled(storeConfig)
+      assert.deepStrictEqual(result, { before: { initialized: true, started: false }, started: true })
+    })
 
-      await triggerMicroVmRun(server)
-      await triggerMicroVmRun(server)
+    it('leaves an OpenTelemetry meter taken before /run on the API no-op meter', () => {
+      // @opentelemetry/api has no proxy meter provider, so the application must get its meter after /run.
+      const api = require.resolve('@opentelemetry/api', { paths: [repoRoot] })
+      const result = runScript([], `
+        ${postRun}
+        const { metrics } = require(${JSON.stringify(api)})
+        require(${JSON.stringify(repoRoot)}).init()
+        const boot = metrics.getMeter('boot')
+        const server = require('node:http').createServer((req, res) => res.end())
+        server.listen(0, '127.0.0.1', async () => {
+          await postRun(server.address().port)
+          const after = metrics.getMeter('after')
+          const meters = { boot: boot.constructor.name, after: after.constructor.name }
+          process.stdout.write(JSON.stringify(meters), () => process.exit(0))
+        })
+      `, '.js', { DD_METRICS_OTEL_ENABLED: 'true', OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'http://127.0.0.1:1/v1/metrics' })
 
-      sinon.assert.calledOnceWithExactly(storeConfig, capturedConfig)
-      assert.notStrictEqual(storedRuntimeId, originalRuntimeId)
-      assert.strictEqual(storedRuntimeId, capturedConfig.tags['runtime-id'])
+      assert.strictEqual(result.boot, 'NoopMeter')
+      assert.notStrictEqual(result.after, 'NoopMeter')
+    })
+
+    it('leaves cluster workers that do not receive /run deferred, for want of a cross-process relay', () => {
+      // The only channel between cluster processes is the application's own IPC channel, whose
+      // 'message' listeners are the application's, so the tracer has no private way to relay /run.
+      const result = runScript([], `
+        ${postRun}
+        const cluster = require('node:cluster')
+        const http = require('node:http')
+        if (cluster.isWorker) {
+          const tracer = require(${JSON.stringify(repoRoot)}).init()
+          const state = () => JSON.stringify({ pid: process.pid, started: tracer._tracingInitialized })
+          http.createServer((req, res) => res.end(state())).listen(Number(process.env.PORT), '127.0.0.1')
+        } else {
+          const port = 20000 + (process.pid % 20000)
+          const get = () => new Promise((resolve, reject) => {
+            http.get({ host: '127.0.0.1', port, agent: false }, response => {
+              let body = ''
+              response.on('data', chunk => { body += chunk }).on('end', () => resolve(JSON.parse(body)))
+            }).on('error', reject)
+          })
+          cluster.schedulingPolicy = cluster.SCHED_RR
+          const workers = [cluster.fork({ PORT: port }), cluster.fork({ PORT: port })]
+          let listening = 0
+          cluster.on('listening', async () => {
+            if (++listening < workers.length) return
+            await postRun(port)
+            const seen = new Map()
+            for (let i = 0; i < 20 && seen.size < workers.length; i++) {
+              const { pid, started } = await get()
+              seen.set(pid, started)
+            }
+            for (const worker of workers) worker.kill()
+            process.stdout.write(JSON.stringify([...seen.values()].sort()), () => process.exit(0))
+          })
+        }
+      `)
+
+      assert.deepStrictEqual(result, [false, true])
     })
   })
 })
+
+function microVmEnv () {
+  const inherited = Object.fromEntries(Object.entries(process.env)
+    .filter(([name]) => !/^(DD_|_DD_|OTEL_)/.test(name)))
+  return {
+    ...inherited,
+    AWS_LAMBDA_MICROVM_IMAGE_ARN: 'arn:aws:lambda:us-east-1:123456789012:microvm-image:test',
+    DD_TRACE_AGENT_URL: 'http://127.0.0.1:1',
+    DD_TRACE_STARTUP_LOGS: 'false',
+  }
+}
 
 /**
  * @param {import('node:http').Server} server
