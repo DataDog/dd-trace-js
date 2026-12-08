@@ -538,7 +538,10 @@ function processChunks (chunks, agentCtx) {
   while (chunkIndex < chunks.length) {
     const chunk = chunks[chunkIndex]
     if (chunk.type === 'result') {
-      stepStartIndex = chunkIndex + 1
+      stepStartIndex = undefined
+    } else if (stepStartIndex === undefined && chunk.type === 'system' &&
+      (chunk.subtype === 'init' || chunk.subtype === 'task_notification')) {
+      stepStartIndex = chunkIndex
     }
     if (chunk.type !== 'assistant' || chunk.parent_tool_use_id != null) {
       chunkIndex++
@@ -547,7 +550,7 @@ function processChunks (chunks, agentCtx) {
 
     const stepCtx = {
       stepIndex,
-      startTime: chunkEmitTimes.get(chunks[stepStartIndex]),
+      startTime: chunkEmitTimes.get(chunks[stepStartIndex ?? chunkIndex]),
       sessionId: agentCtx.session_id,
     }
 

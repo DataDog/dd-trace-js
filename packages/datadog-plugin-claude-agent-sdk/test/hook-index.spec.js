@@ -300,6 +300,27 @@ describe('claude-agent-sdk hook index instrumentation', () => {
       assert.deepEqual(steps.map(step => step.stepIndex), [0, 1, 2])
       assert.deepEqual(llms.map(llm => [llm.llmStartIdx, llm.parentToolUseId]), [[1, null], [4, null], [9, null]])
     })
+
+    for (const withNotification of [true, false]) {
+      const start = withNotification ? 'the task completion' : 'the first assistant message'
+
+      it(`starts a follow-up turn at ${start}`, async () => {
+        const chunks = [
+          { type: 'system', subtype: 'init', session_id: 'stream-session' },
+          text('main-1', 'started'),
+          { type: 'result', subtype: 'success', result: 'started' },
+          { type: 'system', subtype: 'task_progress', task_id: 'task' },
+        ]
+        if (withNotification) {
+          chunks.push({ type: 'system', subtype: 'task_notification', task_id: 'task', status: 'completed' })
+        }
+        chunks.push(text('main-2', 'summarized'), { type: 'result', subtype: 'success', result: 'summarized' })
+
+        const { steps, llms } = await trace(chunks)
+        assert.deepEqual(steps.map(step => step.startTime), [1010, 1050])
+        assert.deepEqual(llms.map(llm => llm.startTime), [1010, 1050])
+      })
+    }
   })
 
   it('does not add tracer hooks when no downstream subscribers exist', async () => {
@@ -636,7 +657,7 @@ describe('claude-agent-sdk hook index instrumentation', () => {
             id: 'msg-1',
             model: 'claude-sonnet-4-6',
             usage: { input_tokens: 1, output_tokens: 1 },
-            content: [{ type: 'text', text: 'partial response' }],
+            content: [{ type: 'tool_use', id: 'read', name: 'Read', input: { file_path: '/tmp/report' } }],
           },
         },
         {
@@ -657,6 +678,11 @@ describe('claude-agent-sdk hook index instrumentation', () => {
     const iterator = ctx.result[Symbol.asyncIterator]()
     assert.equal((await iterator.next()).done, false)
     assert.equal((await iterator.next()).done, false)
+    await runHooks(ctx.arguments[0].options.hooks, 'PostToolUse', {
+      session_id: 'stream-session',
+      tool_name: 'Read',
+      tool_response: 'read result',
+    }, 'read')
     assert.deepEqual(await iterator.return(), { done: true })
 
     assert.equal(ctx.streamResolved, true)
@@ -669,5 +695,7 @@ describe('claude-agent-sdk hook index instrumentation', () => {
       event.channelName === 'apm:claude-agent-sdk:llm' &&
       event.point === 'start'
     ).length, 1)
+    const toolEnd = events.find(event => event.channelName === 'apm:claude-agent-sdk:tool' && event.point === 'end')
+    assert.equal(toolEnd?.ctx.output, 'read result')
   })
 })
