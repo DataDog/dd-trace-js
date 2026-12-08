@@ -204,6 +204,17 @@ describe('loader hook', () => {
         })
       })
     }
+
+    it('does not install the fallback in Electron even on a supported Node version', () => {
+      assert.deepStrictEqual(runRequireEsmPipeline('electron'), {
+        loadedBeforeTarget: false,
+        compatibility: [],
+        starts: 0,
+        sameModule: true,
+        results: ['added', 'added'],
+        fallbackLoads: null,
+      })
+    })
   })
 
   it('does not rewrite or activate disabled and unsupported pure modules in the asynchronous loader', () => {
@@ -368,7 +379,8 @@ describe('loader hook', () => {
       const { pathToFileURL } = require('node:url')
       const dc = require(${JSON.stringify(require.resolve('dc-polyfill'))})
       const mode = ${JSON.stringify(mode)}
-      if (mode === 'programmatic') require(${JSON.stringify(repositoryRoot)}).init()
+      if (mode === 'electron') Object.defineProperty(process.versions, 'electron', { value: '40.10.6' })
+      if (mode === 'programmatic' || mode === 'electron') require(${JSON.stringify(repositoryRoot)}).init()
       if (mode === 'async') register(${JSON.stringify(loaderHookUrl)}, pathToFileURL(__filename))
 
       const loadedBeforeTarget = require.cache[require.resolve(${JSON.stringify(transformer)})] !== undefined
@@ -411,7 +423,7 @@ describe('loader hook', () => {
       args.push('--require', observe)
     }
     if (mode === 'explicit-first') args.push('--require', join(repositoryRoot, 'register.js'))
-    if (mode !== 'programmatic') args.push('--require', init)
+    if (mode !== 'programmatic' && mode !== 'electron') args.push('--require', init)
     let entry = main
     if (mode === 'explicit') {
       args.push('--import', pathToFileURL(join(repositoryRoot, 'initialize.mjs')).href)
