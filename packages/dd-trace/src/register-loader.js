@@ -1,7 +1,37 @@
 'use strict'
 
+/* eslint n/no-unsupported-features/node-builtins: ['error', {
+  ignores: ['module.registerHooks', 'process.features.require_module']
+}] */
+
+const Module = require('node:module')
+
+const { NODE_MAJOR, NODE_MINOR, NODE_PATCH } = require('../../../version')
+
 // CommonJS and ESM preloads can both be used in the same process.
 let registered = false
+/** @type {{ deregister: () => void } | undefined} */
+let rewriteFallback
+
+function registerRewriteFallback () {
+  if (registered || rewriteFallback || !isSyncLoaderHookVersionSupported() ||
+      !('require_module' in process.features) || !process.features.require_module ||
+      !('registerHooks' in Module) || typeof Module.registerHooks !== 'function') return
+
+  const rewriteLoadResult = require('../../datadog-instrumentations/src/helpers/rewriter/load-result')
+  rewriteFallback = Module.registerHooks({
+    load (url, context, nextLoad) {
+      return rewriteLoadResult(nextLoad(url, context), url, context)
+    },
+  })
+}
+
+function finishRegistration () {
+  registered = true
+  // A --require preload can install the fallback before --import installs the full loader.
+  rewriteFallback?.deregister()
+  rewriteFallback = undefined
+}
 
 /**
  * @param {typeof import('node:module').register | undefined} registerAsync
@@ -21,7 +51,7 @@ function registerLoader (registerAsync, parentURL, tryRegisterSync) {
   }
 
   if (syncResult) {
-    registered = true
+    finishRegistration()
     return
   }
 
@@ -36,8 +66,18 @@ function registerLoader (registerAsync, parentURL, tryRegisterSync) {
   if (registerAsync) {
     const { getLoaderRegisterOptions } = require('./esm-module-load')
     registerAsync('./loader-hook.mjs', parentURL, getLoaderRegisterOptions())
-    registered = true
+    finishRegistration()
   }
 }
 
-module.exports = registerLoader
+// Sync load hooks must accept null CommonJS sources returned by an async loader
+// (nodejs/node#59929), even when our hook only rewrites ESM.
+function isSyncLoaderHookVersionSupported () {
+  if (NODE_MAJOR >= 26) return true
+  if (NODE_MAJOR === 25) return NODE_MINOR >= 1
+  if (NODE_MAJOR === 24) return NODE_MINOR > 11 || (NODE_MINOR === 11 && NODE_PATCH >= 1)
+  if (NODE_MAJOR === 22) return NODE_MINOR > 22 || (NODE_MINOR === 22 && NODE_PATCH >= 3)
+  return false
+}
+
+module.exports = { isSyncLoaderHookVersionSupported, registerLoader, registerRewriteFallback }
