@@ -361,6 +361,7 @@ describe('FakeCiVisIntake.gatherPayloadsUntilChildExit connection drain', () => 
    */
   async function waitForTimers (count) {
     while (clock.countTimers() < count) {
+      assert.ok(intake.server.listening, 'Intake closed before scheduling the response')
       await new Promise(resolve => setImmediate(resolve))
     }
   }
