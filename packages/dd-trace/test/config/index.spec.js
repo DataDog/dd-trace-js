@@ -18,14 +18,30 @@ const { channel } = require('dc-polyfill')
 
 require('../setup/core')
 const exporters = require('../../../../ext/exporters')
-const { defaults } = require('../../src/config/defaults')
-const { getEnvironmentVariable, getEnvironmentVariables } = require('../../src/config/helper')
 const { assertObjectContains } = require('../../../../integration-tests/helpers')
 const applyConfigOverrides = require('../../../../scripts/release/apply-config-overrides')
 const { DD_MAJOR } = require('../../../../version')
 const StableConfig = require('../../src/config/stable')
 const telemetryMetrics = require('../../src/telemetry/metrics')
 const { getDynamicAtrBuckets } = require('../../src/ci-visibility/dynamic-atr-retries')
+
+const loadFixtureModule = proxyquire.noPreserveCache()
+
+/**
+ * @param {number} ddMajor
+ */
+function loadConfigSchema (ddMajor) {
+  const schema = loadFixtureModule('../../src/config/supported-configurations.json', {})
+  applyConfigOverrides(schema.supportedConfigurations, ddMajor)
+  return schema
+}
+
+const schemaStub = { './supported-configurations.json': loadConfigSchema(DD_MAJOR) }
+const { defaults } = loadFixtureModule('../../src/config/defaults', {
+  ...schemaStub,
+  './parsers': loadFixtureModule('../../src/config/parsers', {}),
+})
+const { getEnvironmentVariable, getEnvironmentVariables } = loadFixtureModule('../../src/config/helper', schemaStub)
 
 const GRPC_CLIENT_ERROR_STATUSES = defaults.DD_GRPC_CLIENT_ERROR_STATUSES
 const GRPC_SERVER_ERROR_STATUSES = defaults.DD_GRPC_SERVER_ERROR_STATUSES
@@ -85,9 +101,7 @@ describe('Config', () => {
     logWriter = { warn: sinon.stub() }
     const loadParsers = proxyquire.noPreserveCache()
     const parsers = loadParsers('../../src/config/parsers', {})
-    const loadSupportedConfigurations = proxyquire.noPreserveCache()
-    const supportedConfigurations = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
-    applyConfigOverrides(supportedConfigurations.supportedConfigurations, ddMajor)
+    const supportedConfigurations = loadConfigSchema(ddMajor)
     const loadDefaults = proxyquire.noPreserveCache()
     const configDefaults = loadDefaults('../../src/config/defaults', {
       './supported-configurations.json': supportedConfigurations,
@@ -233,11 +247,9 @@ describe('Config', () => {
       })
 
     const loadFreshHelper = () => {
-      const loadSupportedConfigurations = proxyquire.noPreserveCache()
-      const fresh = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
       const loadHelper = proxyquire.noPreserveCache()
       return loadHelper('../../src/config/helper', {
-        './supported-configurations.json': fresh,
+        './supported-configurations.json': loadConfigSchema(DD_MAJOR),
       })
     }
 
@@ -8375,8 +8387,7 @@ rules:
       const uuid = overrides.uuid || require('../../../../vendor/dist/crypto-randomuuid')
       const loadParsers = proxyquire.noPreserveCache()
       const parsers = loadParsers('../../src/config/parsers', {})
-      const loadSupportedConfigurations = proxyquire.noPreserveCache()
-      const supportedConfigurations = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
+      const supportedConfigurations = loadConfigSchema(DD_MAJOR)
       const loadDefaults = proxyquire.noPreserveCache()
       const configDefaults = loadDefaults('../../src/config/defaults', {
         './supported-configurations.json': supportedConfigurations,
