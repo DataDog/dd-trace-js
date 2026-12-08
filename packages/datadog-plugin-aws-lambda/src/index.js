@@ -14,6 +14,7 @@ const { patchConsole, unpatchConsole } = require('./console-patcher')
 const { extractDurableFunctionContext, extractDurableExecutionStatus } = require('./context/durable-function')
 const { getInvocationTags } = require('./invocation-metadata')
 const { tagObject } = require('./payload')
+const { addLambdaTriggerTags } = require('./xray')
 const { parseEventSource, extractTriggerTags, extractHTTPStatusCodeTag } = require('./trigger')
 
 const legacyStorage = storage('legacy')
@@ -172,6 +173,11 @@ class AwsLambdaPlugin extends TracingPlugin {
       // it fired is left untouched here.
       // The shim's tracer.wrap finishes the invocation before onCompleteInvocation finishes its parent.
       context.lambdaSpan?.finish()
+      try {
+        if (context.triggerTags) addLambdaTriggerTags(context.triggerTags)
+      } catch (error) {
+        log.debug('Unable to add Lambda trigger tags to X-Ray metadata: %s', error)
+      }
       const inferred = context.inferredSpan
       let finishTime
       try {
@@ -193,6 +199,10 @@ class AwsLambdaPlugin extends TracingPlugin {
           log.debug('Unable to inject Lambda authorizer context: %s', error)
         }
       }
+    } catch (error) {
+      // The shim catches onCompleteInvocation failures outside the listener and retries next invocation.
+      // Keep that boundary here so an escaping listener error cannot disable the native plugin.
+      if (error instanceof Error) log.debug('Failed to complete Lambda listener: %s', error)
     } finally {
       if (context.lambdaLogContext) context.lambdaLogContext.active = false
     }

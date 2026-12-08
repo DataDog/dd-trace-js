@@ -68,7 +68,8 @@ class FlaggingProvider extends DatadogNodeServerProvider {
     const telemetryHook = hook => enableOptOut ? new EvaluationTelemetryOptOutHook(hook) : hook
 
     if (config.DD_METRICS_OTEL_ENABLED === true) {
-      this.hooks.push(telemetryHook(new EvalMetricsHook(config)))
+      // Per-subject opt-out applies to identifiable telemetry, not the aggregate OTel counter.
+      this.hooks.push(new EvalMetricsHook(config, enableOptOut))
     } else {
       log.debug('Feature Flags: evaluation metrics disabled; set %s=true to enable', 'DD_METRICS_OTEL_ENABLED')
     }

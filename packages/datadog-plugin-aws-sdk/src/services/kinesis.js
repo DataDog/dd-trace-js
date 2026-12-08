@@ -182,10 +182,23 @@ class Kinesis extends BaseAwsSdkPlugin {
     if (!response || !response.Records || !response.Records[0]) return
 
     const record = response.Records[0]
+    if (record.Data == null) return
+
+    let decodedData
+    try {
+      const stringData = recordDataAsString(record.Data)
+      if (stringData[0] !== '{') {
+        return
+      }
+      decodedData = JSON.parse(stringData)
+    } catch {
+      // Non-JSON record: carries no injected trace context.
+      return
+    }
+
+    if (!decodedData) return
 
     try {
-      const decodedData = JSON.parse(recordDataAsString(record.Data))
-
       return {
         maybeChildOf: this.tracer.extract('text_map', decodedData._datadog),
         parsedAttributes: decodedData._datadog,
