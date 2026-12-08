@@ -1,6 +1,7 @@
 #!/usr/bin/env sh
 
 # This script runs all the build scripts in the current directory
+# Install the tools first with PLUGINS="esbuild|uglify-js" npm run services.
 
 set -e  # Exit on any error
 

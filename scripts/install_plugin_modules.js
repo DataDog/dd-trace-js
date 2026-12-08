@@ -11,6 +11,7 @@ const { join } = require('path')
 const semver = require('semver')
 
 const externals = require('../packages/dd-trace/test/plugins/externals')
+const latests = require('../packages/dd-trace/test/plugins/versions/package.json').dependencies
 const {
   getInstrumentation,
   getInstrumentationNames,
@@ -76,6 +77,15 @@ async function assertPrerequisites () {
   const moduleNames = getInstrumentationNames().filter(name => !filter || filter.includes(name))
 
   const packages = collectPackages(moduleNames)
+
+  if (filter) {
+    for (const name of filter) {
+      const declared = packages.some(pkg => pkg.name === name && pkg.version === null)
+      if (!moduleNames.includes(name) && Object.hasOwn(latests, name) && !declared) {
+        packages.push({ name, version: null, range: '' })
+      }
+    }
+  }
 
   applyExternalConfiguration(moduleNames, packages)
   await mapWithConcurrency(packages, FS_CONCURRENCY, assertPackage)

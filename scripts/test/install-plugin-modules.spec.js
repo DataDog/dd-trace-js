@@ -91,6 +91,18 @@ describe('scripts/install_plugin_modules.js', function () {
     ])
   })
 
+  it('installs explicitly selected versioned tools without instrumentation', () => {
+    runInstall('esbuild|uglify-js')
+
+    const { dependencies } = require('../../packages/dd-trace/test/plugins/versions/package.json')
+    for (const name of ['esbuild', 'uglify-js']) {
+      const tool = require(path.join(versionsDir, name))
+      assert.strictEqual(tool.version(), dependencies[name])
+    }
+    assert.ok(fs.existsSync(require(path.join(versionsDir, 'esbuild')).getPath('esbuild/bin/esbuild')))
+    assert.ok(fs.existsSync(require(path.join(versionsDir, 'uglify-js')).getPath('uglify-js/bin/uglifyjs')))
+  })
+
   it('installs the latest GraphQL executor in each major despite older transitive dependencies', () => {
     runInstall('graphql')
 
