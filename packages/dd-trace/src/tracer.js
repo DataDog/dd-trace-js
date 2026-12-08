@@ -31,7 +31,7 @@ class DatadogTracer extends Tracer {
 
   constructor (config, prioritySampler) {
     super(config, prioritySampler)
-    this.#dataStreamsEnabled = config.dsmEnabled
+    this.#dataStreamsEnabled = config.dataStreams.DD_DATA_STREAMS_ENABLED
     this._dataStreamsProcessor = new DataStreamsProcessor(config)
     this._dataStreamsManager = new DataStreamsManager(this._dataStreamsProcessor)
     this.dataStreamsCheckpointer = new DataStreamsCheckpointer(this)
@@ -54,13 +54,12 @@ class DatadogTracer extends Tracer {
   }
 
   configure (config) {
-    const { env, sampler } = config
-    this._prioritySampler.configure(env, sampler, config)
-    this.#configureDataStreams(config.dsmEnabled)
+    this._prioritySampler.configure(config.env, config.sampling, config)
+    this.#configureDataStreams(config.dataStreams.DD_DATA_STREAMS_ENABLED)
   }
 
   /**
-   * Starts or stops the DSM processor when remote config flips `dsmEnabled`. Never throws.
+   * Applies Data Streams Monitoring updates from Remote Configuration.
    *
    * @param {boolean|undefined} dsmEnabled
    */
