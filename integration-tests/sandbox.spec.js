@@ -103,3 +103,70 @@ describe('failed source', () => {
     })
   })
 })
+
+describe('sandbox package installs', () => {
+  const directory = path.join(os.tmpdir(), `dd-trace-sandbox-install-${randomUUID()}`)
+  const spec = path.join(directory, 'install.spec.cjs')
+  const tarball = path.join(directory, 'dd-trace.tgz')
+
+  before(() => {
+    fs.mkdirSync(directory)
+    fs.writeFileSync(tarball, '')
+    fs.writeFileSync(spec, `
+'use strict'
+const childProcess = require('node:child_process')
+childProcess.execSync = (command, options) => {
+  if (command.includes(' add ')) {
+    const phase = command.includes(' add file:') ? 'dd-trace tarball' : 'fixture dependencies'
+    console.log('sandbox-install', phase, options.env.BUN_CONFIG_HTTP_IDLE_TIMEOUT)
+    if (phase === process.env.FAIL_SANDBOX_INSTALL) {
+      throw new Error('Bun install failed')
+    }
+  }
+}
+const { useSandbox } = require(${JSON.stringify(path.join(__dirname, 'helpers'))})
+useSandbox(['fixture@1.0.0'], false, [])
+it('sets up the sandbox', () => {})
+`)
+  })
+
+  after(() => fs.rmSync(directory, { recursive: true, force: true }))
+
+  for (const { name, ci, idleTimeout, expected, failure } of [
+    { name: 'sets the default HTTP idle timeout in CI', ci: 'true', expected: '15' },
+    { name: 'honors an explicit HTTP idle timeout', ci: 'true', idleTimeout: '0', expected: '0' },
+    { name: 'uses the Bun default for local runs', ci: 'false' },
+    { name: 'reports fixture dependency failures', ci: 'true', expected: '15', failure: 'fixture dependencies' },
+    { name: 'reports tracer tarball failures', ci: 'true', expected: '15', failure: 'dd-trace tarball' },
+  ]) {
+    it(name, () => {
+      const { status, stdout, stderr } = spawnSync(process.execPath, [
+        require.resolve('mocha/bin/mocha.js'), '--no-config', '--no-package', spec,
+      ], {
+        cwd: path.join(__dirname, '..'),
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          CI: ci,
+          BUN_CONFIG_HTTP_IDLE_TIMEOUT: idleTimeout,
+          DD_TEST_SANDBOX_TARBALL_PATH: tarball,
+          FAIL_SANDBOX_INSTALL: failure,
+          MOCHA_OPTIONS: undefined,
+          TESTING_NO_INTEGRATION_SANDBOX: '0',
+          TMPDIR: directory,
+          TMP: directory,
+          TEMP: directory,
+        },
+      })
+      assert.strictEqual(status, failure ? 1 : 0, stdout + stderr)
+      if (failure) {
+        assert.match(stderr, new RegExp(`Bun failed to install ${failure} after \\d+ ms`))
+        assert.match(stdout, /Error: Bun install failed/)
+      }
+
+      const phases = failure === 'fixture dependencies' ? [failure] : ['fixture dependencies', 'dd-trace tarball']
+      const installs = phases.map(phase => `sandbox-install ${phase} ${expected}`)
+      assert.deepStrictEqual(stdout.match(/^sandbox-install .+$/gm), installs)
+    })
+  }
+})

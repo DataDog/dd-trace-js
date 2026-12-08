@@ -216,7 +216,7 @@ function addHeaderTags (span, headers, prefix, config) {
   if (!headers) return
 
   for (const key of config.headers) {
-    const value = headers[key]
+    const value = Array.isArray(headers[key]) ? headers[key].join(',') : headers[key]
 
     if (value) {
       span.setTag(`${prefix}.${key}`, value)

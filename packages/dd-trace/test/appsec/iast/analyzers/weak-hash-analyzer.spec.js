@@ -1,9 +1,11 @@
 'use strict'
 
+/* eslint n/no-unsupported-features/node-builtins: ['error', { ignores: ['crypto.hash'] }] */
+
 const assert = require('node:assert/strict')
 const path = require('node:path')
 
-const { before, describe, it } = require('mocha')
+const { afterEach, before, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
@@ -38,6 +40,22 @@ describe('weak-hash-analyzer', () => {
     assert.strictEqual(isVulnerable, true)
     assert.strictEqual(isVulnerableInLowerCase, true)
     assert.strictEqual(isVulnerableInUpperCase, true)
+  })
+
+  describe('OpenSSL aliases and OIDs', () => {
+    // OpenSSL 3 resolves these names to SHA-1, MD5 and MD4.
+    for (const algorithm of ['SHA-1', 'sha-1', '1.3.14.3.2.26', '1.2.840.113549.2.5', '1.2.840.113549.2.4']) {
+      it(`should detect vulnerability for ${algorithm}`, () => {
+        assert.strictEqual(weakHashAnalyzer._isVulnerable(algorithm), true)
+      })
+    }
+
+    // Hashes that are not weak today must not be reported, even if they are not quantum-safe.
+    for (const algorithm of ['sha224', 'sha256', 'SHA-256', 'sha512-256', 'sha3-256', 'ripemd160', 'blake2b512']) {
+      it(`should not detect vulnerability for ${algorithm}`, () => {
+        assert.strictEqual(weakHashAnalyzer._isVulnerable(algorithm), false)
+      })
+    }
   })
 
   it('should report "WEAK_HASH" vulnerability', () => {
@@ -151,11 +169,46 @@ describe('weak-hash-analyzer', () => {
   })
 
   describe('full feature', () => {
-    prepareTestServerForIast('inside request', (testThatRequestHasVulnerability) => {
+    prepareTestServerForIast('inside request', (testThatRequestHasVulnerability, testThatRequestHasNoVulnerability) => {
       testThatRequestHasVulnerability(() => {
         const crypto = require('crypto')
         crypto.createHash(VULNERABLE_ALGORITHM)
       }, 'WEAK_HASH')
+
+      const description = 'should have WEAK_HASH vulnerability for crypto.hash()'
+      if (typeof require('node:crypto').hash === 'function') {
+        testThatRequestHasVulnerability(() => {
+          require('node:crypto').hash(VULNERABLE_ALGORITHM, 'data')
+        }, 'WEAK_HASH', undefined, undefined, undefined, description)
+      } else {
+        it(description, function () {
+          // crypto.hash() exists since Node.js 20.12.0 and 21.7.0.
+          this.skip()
+        })
+      }
+
+      describe('when the request takes the full trace timeout', () => {
+        let clock
+
+        beforeEach(() => {
+          clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        })
+
+        afterEach(() => clock.restore())
+
+        async function elapseTraceTimeout () {
+          const requestClock = clock
+          await requestClock.tickAsync(1000)
+          requestClock.restore()
+        }
+
+        testThatRequestHasVulnerability(async () => {
+          await elapseTraceTimeout()
+          require('node:crypto').createHash(VULNERABLE_ALGORITHM)
+        }, 'WEAK_HASH')
+
+        testThatRequestHasNoVulnerability(elapseTraceTimeout, 'WEAK_HASH')
+      })
     })
 
     describe('outside request', () => {

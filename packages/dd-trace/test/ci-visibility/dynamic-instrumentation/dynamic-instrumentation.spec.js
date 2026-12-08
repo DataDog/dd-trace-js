@@ -747,4 +747,189 @@ describe('test visibility with dynamic instrumentation', () => {
     dynamicInstrumentation.breakpointRemoveChannel.port1.close()
     dynamicInstrumentation.breakpointRemoveChannel.port2.close()
   })
+
+  it('resumes the debugger when Debugger.paused fires without hitBreakpoints or on capture errors', async () => {
+    const breakpointSetChannel = new EventEmitter()
+    const breakpointHitChannel = new EventEmitter()
+    const breakpointRemoveChannel = new EventEmitter()
+    const postedBreakpointHits = []
+    const session = new EventEmitter()
+    const log = {
+      error: sinon.stub(),
+      warn: sinon.stub(),
+    }
+    session.post = sinon.stub()
+    session.post.withArgs('Debugger.enable').resolves()
+    session.post.withArgs('Debugger.setBreakpoint').resolves({ breakpointId: 'breakpoint-id' })
+    session.post.withArgs('Debugger.resume').resolves()
+    breakpointSetChannel.postMessage = sinon.stub()
+    breakpointHitChannel.postMessage = (message) => postedBreakpointHits.push(message)
+    breakpointRemoveChannel.postMessage = sinon.stub()
+
+    const stackError = new Error('stack capture failed')
+    proxyquire('../../../src/ci-visibility/dynamic-instrumentation/worker', {
+      worker_threads: {
+        workerData: {
+          config: {},
+          breakpointSetChannel,
+          breakpointHitChannel,
+          breakpointRemoveChannel,
+        },
+      },
+      '../../../debugger/devtools_client/session': session,
+      '../../../debugger/devtools_client/source-maps': {
+        getGeneratedPosition: sinon.stub(),
+      },
+      '../../../debugger/devtools_client/snapshot': {
+        getLocalStateForCallFrame: sinon.stub().rejects(new Error('should not be called')),
+      },
+      '../../../debugger/devtools_client/snapshot/constants': {
+        DEFAULT_MAX_REFERENCE_DEPTH: 1,
+        DEFAULT_MAX_COLLECTION_SIZE: 1,
+        DEFAULT_MAX_FIELD_COUNT: 1,
+        DEFAULT_MAX_LENGTH: 1,
+      },
+      '../../../debugger/devtools_client/state': {
+        findScriptFromPartialPath: () => ({ url: 'file.js', scriptId: 'script-id' }),
+        getStackFromCallFrames: sinon.stub().rejects(stackError),
+      },
+      '../../../log': log,
+    })
+
+    breakpointSetChannel.emit('message', { id: 'probe-id', file: 'file.js', line: 10 })
+    await setImmediatePromise()
+
+    // User `debugger;` pause with missing or empty hitBreakpoints must still resume cleanly.
+    session.emit('Debugger.paused', { params: { callFrames: [] } })
+    session.emit('Debugger.paused', { params: { hitBreakpoints: [], callFrames: [] } })
+    await setImmediatePromise()
+
+    // Capture failure during a matched breakpoint hit must resume in finally and still drain.
+    breakpointHitChannel.emit('message', { drainRequestId: 'drain-after-error' })
+    session.emit('Debugger.paused', {
+      params: {
+        hitBreakpoints: ['breakpoint-id'],
+        callFrames: [{ callFrameId: 'call-frame-id' }],
+      },
+    })
+    await setImmediatePromise()
+    await setImmediatePromise()
+
+    sinon.assert.callCount(session.post.withArgs('Debugger.resume'), 3)
+    sinon.assert.calledWithExactly(log.error, 'Error handling breakpoint hit', stackError)
+    assert.deepStrictEqual(postedBreakpointHits, [{ drainRequestId: 'drain-after-error' }])
+  })
+
+  it('handles DI worker startup failure without throwing or stalling subsequent calls', async () => {
+    const startError = new Error('worker failed to start')
+    const log = {
+      debug: sinon.stub(),
+      error: sinon.stub(),
+      warn: sinon.stub(),
+    }
+    const Worker = sinon.stub().throws(startError)
+    const createDynamicInstrumentation = proxyquire('../../../src/ci-visibility/dynamic-instrumentation', {
+      worker_threads: {
+        Worker,
+        threadId: 0,
+      },
+      '../../config/helper': {
+        getEnvironmentVariables: sinon.stub().returns({}),
+      },
+      '../../debugger/config': sinon.stub().returns({}),
+      '../../log': log,
+    })
+    const dynamicInstrumentation = createDynamicInstrumentation({})
+
+    const [probeId, setPromise] = dynamicInstrumentation.addLineProbe({ file: 'test.js', line: 10 }, sinon.stub())
+    assert.strictEqual(probeId, undefined)
+    await Promise.all([
+      setPromise,
+      dynamicInstrumentation.isReady(),
+      dynamicInstrumentation.removeProbe(probeId),
+      dynamicInstrumentation.waitForInFlightBreakpointHits(),
+    ])
+
+    // Does not repeatedly try to spawn the worker after failure.
+    const [secondProbeId, secondSetPromise] = dynamicInstrumentation.addLineProbe(
+      { file: 'test.js', line: 20 },
+      sinon.stub()
+    )
+    assert.strictEqual(secondProbeId, undefined)
+    await secondSetPromise
+    sinon.assert.calledOnce(Worker)
+    sinon.assert.calledWithExactly(
+      log.error,
+      'Failed to start Test Visibility - Dynamic Instrumentation worker',
+      startError
+    )
+
+    dynamicInstrumentation.breakpointSetChannel.port1.close()
+    dynamicInstrumentation.breakpointSetChannel.port2.close()
+    dynamicInstrumentation.breakpointHitChannel.port1.close()
+    dynamicInstrumentation.breakpointHitChannel.port2.close()
+    dynamicInstrumentation.breakpointRemoveChannel.port1.close()
+    dynamicInstrumentation.breakpointRemoveChannel.port2.close()
+  })
+
+  it('clears worker state and settles pending probe and drain promises when the DI worker exits', async () => {
+    const worker = new EventEmitter()
+    worker.unref = sinon.stub()
+    const Worker = sinon.stub().returns(worker)
+    const log = {
+      debug: sinon.stub(),
+      error: sinon.stub(),
+      warn: sinon.stub(),
+    }
+    const createDynamicInstrumentation = proxyquire('../../../src/ci-visibility/dynamic-instrumentation', {
+      worker_threads: {
+        Worker,
+        threadId: 0,
+      },
+      '../../config/helper': {
+        getEnvironmentVariables: sinon.stub().returns({}),
+      },
+      '../../debugger/config': sinon.stub().returns({}),
+      '../../log': log,
+    })
+    const dynamicInstrumentation = createDynamicInstrumentation({})
+
+    const [probeId, setPromise] = dynamicInstrumentation.addLineProbe({ file: 'test.js', line: 10 }, sinon.stub())
+    const removePromise = dynamicInstrumentation.removeProbe(probeId)
+    const drainPromise = dynamicInstrumentation.waitForInFlightBreakpointHits()
+
+    worker.emit('exit', 1)
+
+    await Promise.all([
+      setPromise,
+      removePromise,
+      drainPromise,
+      dynamicInstrumentation.isReady(),
+    ])
+    assert.strictEqual(dynamicInstrumentation.worker, null)
+    sinon.assert.calledWithExactly(
+      log.error,
+      'Test Visibility - Dynamic Instrumentation worker exited with code %s',
+      1
+    )
+
+    // Subsequent calls settle immediately without attempting to reuse neutered ports.
+    const [nextProbeId, nextSetPromise] = dynamicInstrumentation.addLineProbe(
+      { file: 'test.js', line: 15 },
+      sinon.stub()
+    )
+    assert.strictEqual(nextProbeId, undefined)
+    await Promise.all([
+      nextSetPromise,
+      dynamicInstrumentation.waitForInFlightBreakpointHits(),
+    ])
+    sinon.assert.calledOnce(Worker)
+
+    dynamicInstrumentation.breakpointSetChannel.port1.close()
+    dynamicInstrumentation.breakpointSetChannel.port2.close()
+    dynamicInstrumentation.breakpointHitChannel.port1.close()
+    dynamicInstrumentation.breakpointHitChannel.port2.close()
+    dynamicInstrumentation.breakpointRemoveChannel.port1.close()
+    dynamicInstrumentation.breakpointRemoveChannel.port2.close()
+  })
 })

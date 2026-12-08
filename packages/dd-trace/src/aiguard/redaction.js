@@ -89,7 +89,7 @@ function resolveWritableString (root, path) {
   const segments = parsePath(path)
   if (!segments || !isRedactablePath(segments)) return
 
-  const terminal = segments.at(-1)
+  const terminal = /** @type {{ name: string, index: number|undefined }} */ (segments.at(-1))
   let node = root
   for (let i = 0; i < segments.length - 1; i++) {
     const { name, index } = segments[i]

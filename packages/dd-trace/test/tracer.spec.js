@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { ServerResponse } = require('node:http')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
 const proxyquire = require('proxyquire').noPreserveCache()
@@ -10,9 +11,11 @@ const { assertObjectContains } = require('../../../integration-tests/helpers')
 require('./setup/core')
 const Tracer = require('../src/tracer')
 const Span = require('../src/opentracing/span')
+const TraceSourcePrioritySampler = require('../src/standalone/tracesource_priority_sampler')
 const getConfig = require('../src/config')
+const { AUTO_KEEP, AUTO_REJECT } = require('../../../ext/priority')
 const tags = require('../../../ext/tags')
-const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = require('../../dd-trace/src/constants')
+const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK, SAMPLING_PRIORITY_KEY } = require('../../dd-trace/src/constants')
 
 const SPAN_TYPE = tags.SPAN_TYPE
 const RESOURCE_NAME = tags.RESOURCE_NAME
@@ -36,11 +39,39 @@ describe('Tracer', () => {
   describe('configure', () => {
     it('should pass the sampling options to the priority sampler', () => {
       const env = 'test'
-      const sampler = { sampleRate: 0.5 }
-      const options = { env, sampler }
+      const sampling = { DD_TRACE_SAMPLE_RATE: 0.5 }
+      const options = { env, sampling, dataStreams: config.dataStreams }
       tracer.configure(options)
-      sinon.assert.calledWith(tracer._prioritySampler.configure, env, sampler)
+      sinon.assert.calledOnceWithExactly(tracer._prioritySampler.configure, env, sampling, options)
     })
+
+    for (const [appsec, iast, firstPriority] of [
+      [true, false, AUTO_KEEP],
+      [false, true, AUTO_KEEP],
+      [false, false, AUTO_REJECT],
+    ]) {
+      it(`should preserve standalone sampling with AppSec=${appsec} and IAST=${iast}`, () => {
+        const clock = sinon.useFakeTimers()
+        try {
+          const options = {
+            ...config,
+            apmTracingEnabled: false,
+            appsec: { DD_APPSEC_ENABLED: appsec },
+            iast: { DD_IAST_ENABLED: iast },
+          }
+          const standaloneTracer = new Tracer(options, new TraceSourcePrioritySampler(options.env))
+          const exportSpans = sinon.stub(standaloneTracer._exporter, 'export')
+          standaloneTracer.configure(options)
+          standaloneTracer.startSpan('first').finish()
+          standaloneTracer.startSpan('second').finish()
+
+          const priorities = exportSpans.args.map(([spans]) => spans[0].metrics[SAMPLING_PRIORITY_KEY])
+          assert.deepStrictEqual(priorities, [firstPriority, AUTO_REJECT])
+        } finally {
+          clock.restore()
+        }
+      })
+    }
   })
 
   describe('setUrl', () => {
@@ -291,6 +322,45 @@ describe('Tracer', () => {
     })
 
     describe('with a callback taking a callback', () => {
+      for (const rejected of [false, true]) {
+        it(`should preserve ${rejected ? 'rejected' : 'fulfilled'} thenables with explicit completion`, async () => {
+          const error = new Error('boom')
+          const promise = rejected ? Promise.reject(error) : Promise.resolve('value')
+          const thenable = { then: promise.then.bind(promise) }
+          const result = tracer.trace('name', {}, (_span, done) => {
+            thenable.then(() => done(), error => done(error))
+            return thenable
+          })
+
+          assert.strictEqual(result, thenable)
+          if (rejected) {
+            await assert.rejects(async () => result, error)
+          } else {
+            assert.strictEqual(await result, 'value')
+          }
+          sinon.assert.calledOnce(tracer._exporter.export)
+          assert.strictEqual(tracer._exporter.export.firstCall.args[0][0].error, Number(rejected))
+        })
+      }
+
+      it('should preserve the return value and wait for explicit completion after a promise settles', async () => {
+        const promise = Promise.resolve('value')
+        let complete
+
+        const result = tracer.trace('name', {}, (_span, done) => {
+          complete = done
+          return promise
+        })
+
+        assert.strictEqual(result, promise)
+        assert.strictEqual(await result, 'value')
+        sinon.assert.notCalled(tracer._exporter.export)
+
+        complete()
+
+        sinon.assert.calledOnce(tracer._exporter.export)
+      })
+
       it('should wait for the callback to be called before finishing the span', () => {
         let span
         let done
@@ -381,6 +451,24 @@ describe('Tracer', () => {
           .catch(done)
       })
 
+      it('should preserve a false error tag on rejected promises', async () => {
+        const error = new Error('boom')
+
+        await assert.rejects(
+          () => tracer.trace('name', {}, span => {
+            span.setTag('error', false)
+            return Promise.reject(error)
+          }),
+          { message: error.message }
+        )
+
+        const trace = tracer._exporter.export.getCall(0).args[0][0]
+        assert.strictEqual(trace.error, 0)
+        assert.strictEqual(trace.meta[ERROR_TYPE], error.name)
+        assert.strictEqual(trace.meta[ERROR_MESSAGE], error.message)
+        assert.strictEqual(trace.meta[ERROR_STACK], error.stack)
+      })
+
       it('should not treat rejections as handled', done => {
         const err = new Error('boom')
 
@@ -452,6 +540,80 @@ describe('Tracer', () => {
   })
 
   describe('wrap', () => {
+    it('should leave HTTP response completion to the caller', () => {
+      const response = new ServerResponse({ method: 'GET' })
+      let complete
+      const callback = sinon.spy()
+      const fn = tracer.wrap('name', {}, function (_error, _request, response, next) {
+        complete = next
+        response.end('value')
+      })
+
+      fn(undefined, {}, response, callback)
+
+      sinon.assert.notCalled(tracer._exporter.export)
+      assert.strictEqual(response.listenerCount('finish'), 0)
+      assert.strictEqual(response.listenerCount('close'), 0)
+
+      complete()
+
+      sinon.assert.calledOnce(tracer._exporter.export)
+      sinon.assert.calledOnce(callback)
+    })
+
+    it('should trace a synchronous terminal HTTP handler through an explicit adapter', () => {
+      const response = new ServerResponse({ method: 'GET' })
+
+      function handler (error, request, response, next) {
+        return tracer.trace('name', {}, () => response.end(error.message))
+      }
+
+      const result = handler(new Error('boom'), {}, response, () => {})
+
+      assert.strictEqual(result, response)
+      assert.strictEqual(response.writableEnded, true)
+      sinon.assert.calledOnce(tracer._exporter.export)
+    })
+
+    it('should preserve function-valued data through a trace adapter', async () => {
+      class Value {}
+      const receiver = { value: 'value' }
+
+      async function original (Constructor) {
+        assert.strictEqual(Constructor, Value)
+        assert.strictEqual(this, receiver)
+        return new Constructor()
+      }
+
+      function adapted (...args) {
+        return tracer.trace('name', {}, () => original.apply(this, args))
+      }
+
+      assert.ok(await adapted.call(receiver, Value) instanceof Value)
+      sinon.assert.calledOnce(tracer._exporter.export)
+    })
+
+    it('should wait for the final callback even after a returned promise settles', async () => {
+      const promise = Promise.resolve('value')
+      let complete
+      const callback = sinon.spy()
+      const fn = tracer.wrap('name', {}, done => {
+        complete = done
+        return promise
+      })
+
+      const result = fn(callback)
+
+      assert.strictEqual(result, promise)
+      assert.strictEqual(await result, 'value')
+      sinon.assert.notCalled(tracer._exporter.export)
+
+      complete()
+
+      sinon.assert.calledOnce(tracer._exporter.export)
+      sinon.assert.calledOnce(callback)
+    })
+
     it('should return a new function that automatically calls tracer.trace()', () => {
       const it = {}
       const callback = sinon.spy(function (foo) {

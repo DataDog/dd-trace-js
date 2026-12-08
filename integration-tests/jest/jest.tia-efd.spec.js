@@ -104,7 +104,6 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
 
   useSandbox([
     `jest@${JEST_VERSION}`,
-    `jest-jasmine2@${JEST_VERSION}`,
     `babel-jest@${JEST_VERSION}`,
     // jest-environment-jsdom is included in older versions of jest
     shouldInstallJestEnvironmentJsdom ? `jest-environment-jsdom@${JEST_VERSION}` : '',
@@ -113,7 +112,6 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
     ...getBabelDependencies(JEST_VERSION),
     '@happy-dom/jest-environment',
     'office-addin-mock',
-    'winston',
     'jest-image-snapshot',
   ].filter(Boolean), true)
 

@@ -3,6 +3,8 @@
 const { readFileSync, writeFileSync } = require('node:fs')
 const path = require('node:path')
 
+const applyConfigOverrides = require('./release/apply-config-overrides')
+
 const CHECK_FLAG = '--check'
 const OUTPUT_PATH_IN_REPOSITORY = 'packages/dd-trace/src/config/generated-config-types.d.ts'
 const SUPPORTED_CONFIGURATIONS_PATH = path.join(
@@ -33,10 +35,9 @@ const BASE_TYPES = {
 
 const SIMPLE_ALLOWED_VALUE = /^[A-Za-z0-9 _./:-]+$/
 const PROPERTY_TYPE_OVERRIDES = {
-  'dogstatsd.port': 'string | number',
   port: 'string | number',
-  samplingRules: "import('../../../../index').SamplingRule[]",
-  spanSamplingRules: "import('../../../../index').SpanSamplingRule[]",
+  'sampling.DD_SPAN_SAMPLING_RULES': "import('../../../../index').SpanSamplingRule[]",
+  'sampling.DD_TRACE_SAMPLING_RULES': "import('../../../../index').SamplingRule[]",
   url: 'string | URL',
 }
 const TRANSFORM_TYPE_OVERRIDES = {
@@ -274,6 +275,8 @@ function generateEnvVarConfigTypes (supportedConfigurations) {
 
 function generateConfigTypes () {
   const { supportedConfigurations } = JSON.parse(readFileSync(SUPPORTED_CONFIGURATIONS_PATH, 'utf8'))
+  // Backport code still references v5-only configuration fields.
+  applyConfigOverrides(supportedConfigurations, 5)
   const root = createTreeNode()
 
   for (const [canonicalName, entries] of Object.entries(supportedConfigurations)) {

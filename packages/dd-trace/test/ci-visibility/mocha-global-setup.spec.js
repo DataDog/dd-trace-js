@@ -29,6 +29,8 @@ describe('Mocha global setup with Test Optimization', function () {
       NODE_OPTIONS: '--require ./ci/init.js',
       DD_INJECT_FORCE: 'true',
       DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: 'false',
+      // The fixture exercises Mocha startup without reading the checkout's Git metadata.
+      GIT_DIR: path.join(fixtures, '.git'),
     }
   })
 

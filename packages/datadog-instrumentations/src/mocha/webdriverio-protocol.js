@@ -31,12 +31,21 @@ function sendWebdriverioWorkerMessage (message, onError, onDone) {
     return
   }
 
-  process.send(createWebdriverioWorkerMessage(message), (error) => {
+  let settled = false
+  const complete = (error) => {
+    if (settled) return
+    settled = true
     if (error) {
       onError?.(error)
     }
     onDone?.()
-  })
+  }
+
+  try {
+    process.send(createWebdriverioWorkerMessage(message), complete)
+  } catch (error) {
+    complete(error)
+  }
 }
 
 let mediaUploadRequestId = 0

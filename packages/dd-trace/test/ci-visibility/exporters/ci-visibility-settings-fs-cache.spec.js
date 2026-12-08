@@ -882,4 +882,123 @@ describe('ci-visibility settings filesystem cache', () => {
       try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
     }
   })
+
+  it('closes the lock file descriptor and cleans up when writeSync throws during lock acquisition', () => {
+    const key = buildCacheKey('settings-lock-write-error', [process.pid])
+    const lockPath = getLockPath(key)
+    try { fs.unlinkSync(getCachePath(key)) } catch { /* ignore */ }
+    try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
+
+    const closeSpy = sinon.spy(fs, 'closeSync')
+    const writeStub = sinon.stub(fs, 'writeSync').throws(Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }))
+    const fetchFn = sinon.spy((activeCacheKey, done) => {
+      assert.strictEqual(activeCacheKey, null)
+      done(null, 'bypassed')
+    })
+    const doneSpy = sinon.spy()
+
+    try {
+      withCache(key, fetchFn, doneSpy)
+      sinon.assert.calledOnce(closeSpy)
+      sinon.assert.calledOnce(fetchFn)
+      sinon.assert.calledOnceWithExactly(doneSpy, null, 'bypassed')
+      assert.strictEqual(fs.existsSync(lockPath), false)
+    } finally {
+      writeStub.restore()
+      closeSpy.restore()
+      try { fs.unlinkSync(getCachePath(key)) } catch { /* ignore */ }
+      try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
+    }
+  })
+
+  it('uses unique temporary filenames when writing to the filesystem cache', () => {
+    const { writeToCache } = require('../../../src/ci-visibility/requests/fs-cache')
+    const key = buildCacheKey('settings-unique-tmp', [process.pid])
+    const cachePath = getCachePath(key)
+    const tmpPaths = []
+    const originalWriteFileSync = fs.writeFileSync
+    const writeFileStub = sinon.stub(fs, 'writeFileSync').callsFake((filePath, ...args) => {
+      if (typeof filePath === 'string' && filePath.startsWith(`${cachePath}.tmp.`)) {
+        tmpPaths.push(filePath)
+      }
+      return originalWriteFileSync(filePath, ...args)
+    })
+
+    try {
+      writeToCache(key, { first: true })
+      writeToCache(key, { second: true })
+      assert.strictEqual(tmpPaths.length, 2)
+      assert.notStrictEqual(tmpPaths[0], tmpPaths[1])
+    } finally {
+      writeFileStub.restore()
+      try { fs.unlinkSync(cachePath) } catch { /* ignore */ }
+    }
+  })
+
+  it('falls back to a live fetch when waiting on a refreshed lock exceeds the wait timeout', async () => {
+    const clock = sinon.useFakeTimers({ now: 1_000_000 })
+    const key = buildCacheKey('settings-wait-timeout', [process.pid])
+    const lockPath = getLockPath(key)
+    try { fs.unlinkSync(getCachePath(key)) } catch { /* ignore */ }
+    try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
+    fs.writeFileSync(lockPath, String(Date.now()), 'utf8')
+
+    // Simulate a stalled lock holder whose heartbeat keeps refreshing the lock timestamp.
+    const heartbeat = setInterval(() => {
+      fs.writeFileSync(lockPath, String(Date.now()), 'utf8')
+    }, 30_000)
+
+    try {
+      let fetchedKey
+      const resultPromise = new Promise((resolve, reject) => {
+        withCache(key, (activeCacheKey, done) => {
+          fetchedKey = activeCacheKey
+          done(null, 'live-fallback')
+        }, (err, result) => {
+          if (err) return reject(err)
+          resolve(result)
+        })
+      })
+
+      await clock.tickAsync(120_000)
+      assert.strictEqual(await resultPromise, 'live-fallback')
+      assert.strictEqual(fetchedKey, null)
+    } finally {
+      clearInterval(heartbeat)
+      clock.restore()
+      try { fs.unlinkSync(getCachePath(key)) } catch { /* ignore */ }
+      try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
+    }
+  })
+
+  it('bounds retries when the filesystem cache repeatedly returns invalid settings', async () => {
+    const proxyquire = require('proxyquire')
+    let withCacheCalls = 0
+    const MockedExporter = proxyquire('../../../src/ci-visibility/exporters/ci-visibility-exporter', {
+      '../requests/fs-cache': {
+        getCachePath,
+        writeToCache: sinon.stub(),
+        withCache: (key, fetchFn, done) => {
+          withCacheCalls++
+          done(null, { invalid: true })
+        },
+      },
+    })
+    const exporter = new MockedExporter({
+      url,
+      env: 'test',
+      service: 'dd-trace-js',
+      testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true },
+    })
+    exporter._resolveCanUseCiVisProtocol(true)
+
+    const scope = nock(url)
+      .post('/api/v2/libraries/tests/services/setting')
+      .reply(200, JSON.stringify(SETTINGS_NO_GIT))
+
+    const libraryConfig = await requestLibraryConfiguration(exporter)
+    assert.strictEqual(libraryConfig.requireGit, false)
+    assert.strictEqual(withCacheCalls, 2)
+    assert.strictEqual(scope.isDone(), true)
+  })
 })

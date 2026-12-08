@@ -399,9 +399,8 @@ describe('known-tests pagination telemetry', () => {
     distributionMetric = sinon.spy()
     writeToCache = sinon.spy()
     fetchKnownTests = proxyquire('../../../src/ci-visibility/early-flake-detection/get-known-tests', {
-      'node:perf_hooks': { performance: { now: () => clock.now } },
       '../../config': () => ({ DD_API_KEY: 'test-api-key' }),
-      '../../ci-visibility/telemetry': { distributionMetric },
+      '../../ci-visibility/telemetry': { distributionMetric, monotonicNow: () => clock.now },
       '../../plugins/util/test': {
         getNumFromKnownTests: () => {
           clock.tick(11)
@@ -525,4 +524,82 @@ describe('known-tests pagination telemetry', () => {
       done()
     })
   })
+
+  it('merges modules and suites named after Object.prototype properties without crashing', (done) => {
+    request.onFirstCall().callsFake((data, options, callback) => {
+      callback(null, JSON.stringify({
+        data: {
+          attributes: {
+            tests: {
+              toString: { constructor: ['test1'] },
+              jest: { valueOf: ['test2'] },
+            },
+            page_info: { has_next: true, cursor: 'page-2' },
+          },
+        },
+      }), 200)
+    })
+    request.onSecondCall().callsFake((data, options, callback) => {
+      callback(null, JSON.stringify({
+        data: {
+          attributes: {
+            tests: {
+              toString: { constructor: ['test3'] },
+              constructor: { toString: ['test4'] },
+            },
+            page_info: { has_next: false },
+          },
+        },
+      }), 200)
+    })
+
+    fetchKnownTests(DEFAULT_PARAMS, (err, tests) => {
+      assert.strictEqual(err, null)
+      assert.deepStrictEqual(tests, {
+        toString: { constructor: ['test1', 'test3'] },
+        jest: { valueOf: ['test2'] },
+        constructor: { toString: ['test4'] },
+      })
+      done()
+    })
+  })
+
+  for (const [label, invalidData] of [
+    ['a primitive', 'corrupt'],
+    ['an array', ['test1']],
+    ['non-array suite tests', { jest: { 'suite1.spec.js': 'not-an-array' } }],
+    ['non-string test names', { jest: { 'suite1.spec.js': [123] } }],
+  ]) {
+    it(`treats invalid cached known tests (${label}) as a miss and falls back to the API`, (done) => {
+      process.env.DD_API_KEY = 'test-api-key'
+      getConfig().DD_API_KEY = 'test-api-key'
+      process.env.DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE = 'true'
+      getConfig().DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE = true
+      cleanup(DEFAULT_PARAMS)
+
+      const key = cacheKeyForParams(DEFAULT_PARAMS)
+      fs.writeFileSync(getCachePath(key), JSON.stringify({ timestamp: Date.now(), data: invalidData }), 'utf8')
+
+      const scope = nock(BASE_URL)
+        .post('/api/v2/ci/libraries/tests')
+        .reply(200, JSON.stringify(KNOWN_TESTS_RESPONSE))
+
+      getKnownTests(DEFAULT_PARAMS, (err, tests) => {
+        delete process.env.DD_API_KEY
+        getConfig().DD_API_KEY = undefined
+        delete process.env.DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE
+        getConfig().DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE = false
+        cleanup(DEFAULT_PARAMS)
+        nock.cleanAll()
+        try {
+          assert.strictEqual(err, null)
+          assert.deepStrictEqual(tests, KNOWN_TESTS_RESPONSE.data.attributes.tests)
+          assert.strictEqual(scope.isDone(), true)
+          done()
+        } catch (assertErr) {
+          done(assertErr)
+        }
+      })
+    })
+  }
 })

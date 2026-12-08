@@ -1147,7 +1147,7 @@ describe('Plugin', () => {
           config = {
             server: false,
             client: {
-              headers: [':path', 'x-foo'],
+              headers: [':path', 'x-foo', 'set-cookie'],
             },
           }
 
@@ -1161,6 +1161,7 @@ describe('Plugin', () => {
           const app = (stream, headers) => {
             stream.respond({
               'x-foo': 'bar',
+              'set-cookie': ['a=1', 'b=2'],
               ':status': 200,
             })
             stream.end()
@@ -1173,6 +1174,7 @@ describe('Plugin', () => {
 
                 assert.strictEqual(meta[`${HTTP_REQUEST_HEADERS}.:path`], '/user')
                 assert.strictEqual(meta[`${HTTP_RESPONSE_HEADERS}.x-foo`], 'bar')
+                assert.strictEqual(meta[`${HTTP_RESPONSE_HEADERS}.set-cookie`], 'a=1,b=2')
               })
               .then(done)
               .catch(done)

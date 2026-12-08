@@ -14,12 +14,16 @@ const {
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { promisify } = require('node:util')
+const { gunzipSync } = require('node:zlib')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 require('../../setup/core')
+
+const { getAgent } = require('../../../src/ci-visibility/exporters/agents')
+const commonRetry = require('../../../src/exporters/common/retry')
 
 describe('ci-visibility/requests/upload-coverage-report', () => {
   let filePath
@@ -37,7 +41,7 @@ describe('ci-visibility/requests/upload-coverage-report', () => {
       '../../../src/ci-visibility/requests/upload-coverage-report',
       {
         '../../config': () => ({ DD_API_KEY: 'test-api-key' }),
-        '../../exporters/common/request': requestStub,
+        '../exporters/request': requestStub,
       }
     )
     uploadCoverageReport = upload
@@ -154,7 +158,7 @@ describe('ci-visibility/requests/upload-coverage-report', () => {
       {
         'node:fs': { fstatSync },
         '../../config': () => ({ DD_API_KEY: 'test-api-key' }),
-        '../../exporters/common/request': requestStub,
+        '../exporters/request': requestStub,
       }
     )
 
@@ -185,7 +189,7 @@ describe('ci-visibility/requests/upload-coverage-report', () => {
           },
         },
         '../../config': () => ({ DD_API_KEY: 'test-api-key' }),
-        '../../exporters/common/request': requestStub,
+        '../exporters/request': requestStub,
       }
     )
     requestStub.yields(null, 'ok', 200)
@@ -228,5 +232,73 @@ describe('ci-visibility/requests/upload-coverage-report', () => {
       message: /failed to read coverage report/i,
     })
     sinon.assert.notCalled(requestStub)
+  })
+
+  it('passes the Test Optimization agent and retries transient 503 failures with intact multipart body', async () => {
+    const clock = sinon.useFakeTimers({ now: 10_000 })
+    const setTimeoutSpy = sinon.spy(global, 'setTimeout')
+    try {
+      const url = new URL('http://localhost:8126')
+      const attempts = []
+      const commonRequest = (data, options, callback) => {
+        attempts.push({ data, options, callback })
+      }
+      commonRequest.writable = true
+
+      const exporterRequest = proxyquire('../../../src/ci-visibility/exporters/request', {
+        '../../exporters/common/request': commonRequest,
+        '../../exporters/common/retry': {
+          ...commonRetry,
+          getMaxAttempts: () => 2,
+          getRetryDelay: () => 100,
+        },
+      })
+      const { uploadCoverageReport: upload } = proxyquire(
+        '../../../src/ci-visibility/requests/upload-coverage-report',
+        {
+          '../../config': () => ({ DD_API_KEY: 'test-api-key' }),
+          '../exporters/request': exporterRequest,
+        }
+      )
+
+      const fileStats = lstatSync(filePath, { bigint: true })
+      const done = sinon.spy()
+      upload({
+        filePath,
+        fileDevice: fileStats.dev,
+        fileInode: fileStats.ino,
+        format: 'cobertura',
+        testEnvironmentMetadata: { 'git.commit.sha': 'abc123' },
+        url,
+      }, done)
+
+      await clock.tickAsync(0)
+      assert.strictEqual(attempts.length, 1)
+      assert.strictEqual(attempts[0].options.agent, getAgent(url))
+
+      const retryError = Object.assign(new Error('unavailable'), { status: 503 })
+      attempts[0].callback(retryError, null, 503, {})
+      assert.strictEqual(setTimeoutSpy.lastCall.returnValue.hasRef(), true)
+      await clock.tickAsync(100)
+
+      assert.strictEqual(attempts.length, 2)
+      const firstBody = Buffer.concat(attempts[0].data.map(chunk => Buffer.from(chunk)))
+      const secondBody = Buffer.concat(attempts[1].data.map(chunk => Buffer.from(chunk)))
+      assert.deepStrictEqual(secondBody, firstBody)
+
+      // Confirm the gzipped coverage part decompresses cleanly to the original coverage file content.
+      const gzipHeaderMarker = Buffer.from('Content-Type: application/gzip\r\n\r\n')
+      const coverageStart = secondBody.indexOf(gzipHeaderMarker) + gzipHeaderMarker.length
+      const boundaryMarker = Buffer.from('\r\n--')
+      const coverageEnd = secondBody.indexOf(boundaryMarker, coverageStart)
+      const compressedCoverage = secondBody.subarray(coverageStart, coverageEnd)
+      assert.strictEqual(gunzipSync(compressedCoverage).toString('utf8'), '<coverage />')
+
+      attempts[1].callback(null, 'ok', 200, {})
+      sinon.assert.calledOnceWithExactly(done, null)
+    } finally {
+      setTimeoutSpy.restore()
+      clock.restore()
+    }
   })
 })

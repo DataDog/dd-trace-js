@@ -1,17 +1,19 @@
 'use strict'
 
 const { closeSync, constants, fstatSync, openSync, readFileSync } = require('node:fs')
-const { gzipSync } = require('node:zlib')
+const { constants: { Z_BEST_SPEED }, gzipSync } = require('node:zlib')
 
 const getConfig = require('../../config')
 const { EVP_SUBDOMAIN_HEADER_NAME } = require('../../evp_proxy/constants')
 const { joinEVPProxyPath } = require('../../evp_proxy/path')
 const FormData = require('../../exporters/common/form-data')
-const request = require('../../exporters/common/request')
 const log = require('../../log')
+const { getAgent } = require('../exporters/agents')
+const request = require('../exporters/request')
 const {
   incrementCountMetric,
   distributionMetric,
+  monotonicNow,
   TELEMETRY_COVERAGE_UPLOAD,
   TELEMETRY_COVERAGE_UPLOAD_MS,
   TELEMETRY_COVERAGE_UPLOAD_ERRORS,
@@ -62,7 +64,7 @@ function uploadCoverageReport (
     } finally {
       closeSync(fileDescriptor)
     }
-    compressedCoverage = gzipSync(coverageContent)
+    compressedCoverage = gzipSync(coverageContent, { level: Z_BEST_SPEED })
   } catch (error) {
     return callback(new Error(`Failed to read coverage report at ${filePath}: ${error.message}`))
   }
@@ -97,6 +99,8 @@ function uploadCoverageReport (
     },
     timeout: UPLOAD_TIMEOUT_MS,
     url,
+    agent: getAgent(url),
+    keepProcessAlive: true,
   }
 
   if (isEvpProxy) {
@@ -112,10 +116,10 @@ function uploadCoverageReport (
   incrementCountMetric(TELEMETRY_COVERAGE_UPLOAD)
   distributionMetric(TELEMETRY_COVERAGE_UPLOAD_BYTES, {}, compressedCoverage.length)
 
-  const startTime = Date.now()
+  const startTime = monotonicNow()
 
   request(form, options, (err, res, statusCode) => {
-    distributionMetric(TELEMETRY_COVERAGE_UPLOAD_MS, {}, Date.now() - startTime)
+    distributionMetric(TELEMETRY_COVERAGE_UPLOAD_MS, {}, monotonicNow() - startTime)
     if (err) {
       incrementCountMetric(TELEMETRY_COVERAGE_UPLOAD_ERRORS, { statusCode })
       log.error('Error uploading coverage report: %s', err.message)

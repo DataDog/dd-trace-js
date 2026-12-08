@@ -254,4 +254,143 @@ describe('ci-visibility/requests/request', () => {
       done()
     })
   })
+
+  it('honors a custom HTTP method instead of always forcing POST', (done) => {
+    const scope = nock('http://localhost:8126')
+      .put('/path')
+      .reply(200, 'updated')
+
+    request('{}', { url: 'http://localhost:8126', path: '/path', method: 'PUT' }, (err, res, statusCode) => {
+      try {
+        assert.strictEqual(err, null)
+        assert.strictEqual(res, 'updated')
+        assert.strictEqual(statusCode, 200)
+        assert.strictEqual(scope.isDone(), true)
+      } catch (error) {
+        return done(error)
+      }
+      done()
+    })
+  })
+
+  it('propagates gzip decompression errors instead of returning an empty success body', (done) => {
+    nock('http://localhost:8126')
+      .post('/path')
+      .reply(200, Buffer.from('not-valid-gzip'), { 'content-encoding': 'gzip' })
+
+    request('{}', { url: 'http://localhost:8126', path: '/path' }, (err, res, statusCode) => {
+      try {
+        assert.ok(err instanceof Error)
+        assert.strictEqual(res, null)
+        assert.strictEqual(statusCode, 200)
+      } catch (error) {
+        return done(error)
+      }
+      done()
+    })
+  })
+
+  it('settles once and retries when a response stream aborts mid-body', () => {
+    timeoutStub.restore()
+    clock.restore()
+    clock = sinon.useFakeTimers({ now: 1_700_000_000_000 })
+
+    const { EventEmitter } = require('node:events')
+    const attempts = []
+    const fakeHttp = {
+      STATUS_CODES: http.STATUS_CODES,
+      request: sinon.stub().callsFake((opts, onResponse) => {
+        const req = new EventEmitter()
+        req.socket = { destroy: sinon.spy() }
+        req.destroy = sinon.spy()
+        req.setTimeout = sinon.spy()
+        req.write = sinon.spy()
+        req.end = sinon.spy(() => {
+          const res = new EventEmitter()
+          res.statusCode = 200
+          res.headers = {}
+          res.setTimeout = sinon.spy()
+          attempts.push({ req, res })
+          onResponse(res)
+        })
+        return req
+      }),
+    }
+    const stubbedRequest = proxyquire('../../../src/ci-visibility/requests/request', {
+      http: fakeHttp,
+      '../../exporters/common/proxy': { getHttpsProxyAgent },
+    })
+
+    const callback = sinon.spy()
+    stubbedRequest('{}', { url: 'http://localhost:8126', path: '/path', timeout: 50 }, callback)
+
+    // First attempt aborts mid-body and also emits a trailing error + end.
+    attempts[0].res.emit('aborted')
+    attempts[0].res.emit('error', new Error('stream error'))
+    attempts[0].res.emit('end')
+    attempts[0].req.emit('error', new Error('socket hang up'))
+
+    assert.strictEqual(attempts.length, 1)
+    clock.tick(10_000)
+    assert.strictEqual(attempts.length, 2)
+
+    attempts[1].res.emit('data', Buffer.from('recovered'))
+    attempts[1].res.emit('end')
+    // Duplicate error after settlement must not re-invoke callback.
+    attempts[1].req.emit('error', new Error('late error'))
+
+    sinon.assert.calledOnceWithExactly(callback, null, 'recovered', 200)
+  })
+
+  it('destroys the request and settles once when response timeout fires', () => {
+    timeoutStub.restore()
+    clock.restore()
+    clock = sinon.useFakeTimers({ now: 1_700_000_000_000 })
+
+    const { EventEmitter } = require('node:events')
+    const attempts = []
+    const fakeHttp = {
+      STATUS_CODES: http.STATUS_CODES,
+      request: sinon.stub().callsFake((opts, onResponse) => {
+        const req = new EventEmitter()
+        req.socket = { destroy: sinon.spy() }
+        req.destroy = sinon.spy((err) => {
+          if (err) req.emit('error', err)
+        })
+        req.setTimeout = sinon.spy()
+        req.write = sinon.spy()
+        req.end = sinon.spy(() => {
+          const res = new EventEmitter()
+          res.statusCode = 200
+          res.headers = {}
+          res.setTimeout = sinon.spy((ms, cb) => {
+            res._onTimeout = cb
+          })
+          attempts.push({ req, res })
+          onResponse(res)
+        })
+        return req
+      }),
+    }
+    const stubbedRequest = proxyquire('../../../src/ci-visibility/requests/request', {
+      http: fakeHttp,
+      '../../exporters/common/proxy': { getHttpsProxyAgent },
+    })
+
+    const callback = sinon.spy()
+    stubbedRequest('{}', { url: 'http://localhost:8126', path: '/path', timeout: 50 }, callback)
+
+    assert.strictEqual(typeof attempts[0].res._onTimeout, 'function')
+    attempts[0].res._onTimeout()
+    sinon.assert.calledOnce(attempts[0].req.destroy)
+
+    assert.strictEqual(attempts.length, 1)
+    clock.tick(10_000)
+    assert.strictEqual(attempts.length, 2)
+
+    attempts[1].res._onTimeout()
+    sinon.assert.calledOnce(callback)
+    assert.strictEqual(callback.firstCall.args[0].code, 'ETIMEDOUT')
+    assert.strictEqual(callback.firstCall.args[1], null)
+  })
 })

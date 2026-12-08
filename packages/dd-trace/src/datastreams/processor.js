@@ -9,13 +9,11 @@ const log = require('../log')
 const processTags = require('../process-tags')
 const propagationHash = require('../propagation-hash')
 const telemetryMetrics = require('../telemetry/metrics')
-const { computePathwayHash, statsPointKey } = require('./pathway')
+const { computePathwayHash, ENTRY_PARENT_HASH, statsPointKey } = require('./pathway')
 const { DataStreamsWriter } = require('./writer')
 const { getAmqpMessageSize, getHeadersSize, getMessageSize, getSizeOrZero, PATHWAY_FIELD_BYTES } = require('./size')
 const { SchemaBuilder } = require('./schemas/schema_builder')
 const { SchemaSampler } = require('./schemas/schema_sampler')
-
-const ENTRY_PARENT_HASH = Buffer.from('0000000000000000', 'hex')
 
 // Parent hashes come from inbound headers, so without a bound a caller can grow a bucket without limit.
 const MAX_CHECKPOINTS_PER_BUCKET = 2000
@@ -216,7 +214,7 @@ class TimeBuckets extends Map {
 
 class DataStreamsProcessor {
   constructor ({
-    dsmEnabled,
+    dataStreams,
     hostname,
     port,
     url,
@@ -234,7 +232,7 @@ class DataStreamsProcessor {
     this.bucketSizeNs = 1e10
     this.buckets = new TimeBuckets()
     this.hostname = os.hostname()
-    this.enabled = dsmEnabled
+    this.enabled = dataStreams.DD_DATA_STREAMS_ENABLED
     this.env = env
     this.tags = tags || {}
     this.service = service || 'unnamed-nodejs-service'
@@ -248,11 +246,35 @@ class DataStreamsProcessor {
     // (agent exporter `export()`); a background timer of `0` would instead fire on every event-loop
     // tick, decoupled from when checkpoints are recorded, and a single tick landing while the agent
     // is unreachable drops the bucket for good (it is cleared on serialize). Push on record instead.
-    if (this.enabled && flushInterval !== 0) {
-      this.timer = setInterval(this.onInterval.bind(this), flushInterval)
-      this.timer.unref?.()
-    }
+    if (this.enabled) this._startTimer()
     globalThis[Symbol.for('dd-trace')].beforeExitHandlers.add(this.onInterval.bind(this))
+  }
+
+  _startTimer () {
+    if (this.flushInterval === 0 || this.timer) return
+    this.timer = setInterval(this.onInterval.bind(this), this.flushInterval)
+    this.timer.unref?.()
+  }
+
+  /**
+   * Starts recording and flushing at runtime. Idempotent; the processor is synchronous
+   * and single-threaded, so concurrent callers cannot create a second timer.
+   */
+  start () {
+    if (this.enabled) return
+    this.enabled = true
+    this._startTimer()
+  }
+
+  /**
+   * Stops recording at runtime and flushes what was already recorded. Idempotent.
+   */
+  stop () {
+    if (!this.enabled) return
+    this.enabled = false
+    clearInterval(this.timer)
+    this.timer = undefined
+    this.onInterval()
   }
 
   onInterval () {
@@ -411,7 +433,7 @@ class DataStreamsProcessor {
    */
   trackTransaction (transactionId, checkpointName, span = null) {
     if (!this.enabled) {
-      log.warn('trackTransaction called but DD_DATA_STREAMS_ENABLED is not set. Transaction will not be tracked.')
+      log.warn('trackTransaction called but Data Streams Monitoring is disabled. Transaction will not be tracked.')
       return
     }
 

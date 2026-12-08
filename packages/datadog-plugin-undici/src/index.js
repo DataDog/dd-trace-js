@@ -284,8 +284,7 @@ function normalizeHeaders (headers) {
       const colonIndex = line.indexOf(':')
       if (colonIndex > 0) {
         const key = line.slice(0, colonIndex).toLowerCase().trim()
-        const value = line.slice(colonIndex + 1).trim()
-        result[key] = value
+        addHeader(result, key, line.slice(colonIndex + 1).trim())
       }
     }
     return result
@@ -297,9 +296,9 @@ function normalizeHeaders (headers) {
     for (let i = 0; i < headers.length; i += 2) {
       const key = headers[i]
       if (typeof key === 'string') {
-        result[key.toLowerCase()] = headers[i + 1]
+        addHeader(result, key.toLowerCase(), headers[i + 1])
       } else if (Buffer.isBuffer(key)) {
-        result[key.toString().toLowerCase()] = headers[i + 1]?.toString?.() || headers[i + 1]
+        addHeader(result, key.toString().toLowerCase(), headers[i + 1]?.toString?.() || headers[i + 1])
       }
     }
     return result
@@ -307,6 +306,11 @@ function normalizeHeaders (headers) {
 
   // Object format: use as-is
   return headers
+}
+
+// Repeated headers such as `set-cookie` arrive as separate entries; keep every value.
+function addHeader (result, key, value) {
+  result[key] = Object.hasOwn(result, key) ? `${result[key]},${value}` : value
 }
 
 function normalizeConfig (config) {

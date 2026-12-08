@@ -2,10 +2,23 @@
 
 const dc = require('dc-polyfill')
 
+const { storage } = require('../../datadog-core')
+
 const { getEnvironmentVariable } = require('../../dd-trace/src/config/helper')
 const TracingPlugin = require('../../dd-trace/src/plugins/tracing')
 const log = require('../../dd-trace/src/log')
 const TraceContextExtractor = require('./context/extractor')
+const { injectAuthorizerSpan } = require('./context/http')
+const SpanInferrer = require('./span-inferrer')
+const { patchConsole, unpatchConsole } = require('./console-patcher')
+const { extractDurableFunctionContext, extractDurableExecutionStatus } = require('./context/durable-function')
+const { getInvocationTags } = require('./invocation-metadata')
+const { tagObject } = require('./payload')
+const { getSpanPointerAttributes } = require('./span-pointers')
+const { addLambdaTriggerTags } = require('./xray')
+const { parseEventSource, extractTriggerTags, extractHTTPStatusCodeTag } = require('./trigger')
+
+const legacyStorage = storage('legacy')
 
 const invocationStartChannel = dc.channel('datadog:aws-lambda:invocation:start')
 const invocationEndChannel = dc.channel('datadog:aws-lambda:invocation:end')
@@ -29,6 +42,7 @@ class AwsLambdaPlugin extends TracingPlugin {
     }
     const extractor = new TraceContextExtractor(this.tracer, config)
     const apply = extracted => {
+      context.stepFunctionContext = extracted.stepFunctionContext
       const merge = context.config?.mergeXrayTraces ??
         context.config?.mergeDatadogXrayTraces ?? this.config.mergeXrayTraces
       if (extracted.source === 'event' || merge) {
@@ -70,18 +84,65 @@ class AwsLambdaPlugin extends TracingPlugin {
   bindStart (context) {
     const functionName = context.context?.functionName ||
       getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME')
-    const span = this.startSpan('aws.lambda', {
-      childOf: context.parent || null,
-      meta: context.parent && (context.parentSource === 'event' || context.parentSource === 'xray')
-        ? { '_dd.parent_source': context.parentSource }
-        : undefined,
+    if (context.config?.createInferredSpan ?? this.config.createInferredSpan) {
+      const inferrer = new SpanInferrer(this.tracer, {
+        service: getEnvironmentVariable('DD_SERVICE'),
+        serviceMapping: this._tracerConfig.serviceMapping,
+        serviceRepresentationEnabled: context.config?.serviceRepresentationEnabled ??
+          this.config.serviceRepresentationEnabled,
+        removeIntegrationServiceNamesEnabled: this._tracerConfig.spanRemoveIntegrationFromService,
+      })
+      try {
+        // The source listener gates inferred authorizer decoding with encodeAuthorizerContext.
+        context.inferredSpan = this.tracer.scope().activate(null, () =>
+          inferrer.createInferredSpan(context.event, context.context, context.parent,
+            context.config?.encodeAuthorizerContext ?? this.config.encodeAuthorizerContext))
+      } catch (error) {
+        log.debug('Unable to create Lambda inferred span: %s', error)
+      }
+    }
+    let meta = {}
+    try {
+      meta = getInvocationTags(context.context, context.stepFunctionContext, context.config?.datadogLambdaVersion)
+      const eventSource = parseEventSource(context.event)
+      context.triggerTags = extractTriggerTags(context.event, context.context, eventSource)
+      Object.assign(meta, context.triggerTags)
+      context.durableFunctionContext = extractDurableFunctionContext(context.event)
+      const addSpanPointers = context.config?.addSpanPointers
+      // The shim falls back only for undefined; an explicit null stays disabled.
+      if (addSpanPointers === undefined ? this.config.addSpanPointers : addSpanPointers) {
+        context.spanPointers = getSpanPointerAttributes(eventSource, context.event)
+      }
+    } catch (error) {
+      log.debug('Unable to prepare Lambda invocation metadata: %s', error)
+    }
+    if (context.parent && (context.parentSource === 'event' || context.parentSource === 'xray')) {
+      meta['_dd.parent_source'] = context.parentSource
+    }
+    const injectLogs = context.config?.injectLogContext ?? context.config?.logInjection ??
+      this.config.injectLogContext ?? this.config.logInjection
+    context.lambdaLogContext = injectLogs ? { active: true } : undefined
+    // Reactivating a span restores its creation store, so include the shared marker before creating it.
+    const span = legacyStorage.run({
+      ...legacyStorage.getStore(),
+      lambdaLogContext: context.lambdaLogContext,
+    }, () => this.startSpan('aws.lambda', {
+      childOf: context.inferredSpan?.span || context.parent || null,
+      meta,
       kind: 'server',
       resource: functionName,
       service: resolveServiceName(functionName, this.config, context.config),
       type: 'serverless',
-    }, context)
+    }, context))
 
     context.lambdaSpan = span
+    if (injectLogs) {
+      try {
+        patchConsole(console, getConsoleTraceContext)
+      } catch (error) {
+        log.debug('Unable to patch Lambda console: %s', error)
+      }
+    }
     invocationStartChannel.publish(context)
 
     return context.currentStore
@@ -112,11 +173,101 @@ class AwsLambdaPlugin extends TracingPlugin {
    * @param {object} context Invocation channel context.
    */
   asyncStart (context) {
-    invocationEndChannel.publish(context)
-    // Span.finish() is idempotent, so a span the impending-timeout monitor already finished when
-    // it fired is left untouched here.
-    context.lambdaSpan?.finish()
+    try {
+      this.#endInvocation(context)
+      invocationEndChannel.publish(context)
+      // Span.finish() is idempotent, so a span the impending-timeout monitor already finished when
+      // it fired is left untouched here.
+      // The shim's tracer.wrap finishes the invocation before onCompleteInvocation finishes its parent.
+      context.lambdaSpan?.finish()
+      try {
+        if (context.triggerTags) addLambdaTriggerTags(context.triggerTags)
+      } catch (error) {
+        log.debug('Unable to add Lambda trigger tags to X-Ray metadata: %s', error)
+      }
+      const inferred = context.inferredSpan
+      let finishTime
+      try {
+        if (inferred) {
+          if (context.error && !inferred.isAsync) inferred.span.setTag('error', context.error)
+          finishTime = inferred.isAsync ? context.lambdaSpan._startTime : Date.now()
+          inferred.span.finish(finishTime)
+        }
+      } catch (error) {
+        log.debug('Unable to finish Lambda inferred span: %s', error)
+      }
+      if ((context.config?.encodeAuthorizerContext ?? this.config.encodeAuthorizerContext) &&
+          context.result?.principalId && context.result?.policyDocument) {
+        try {
+          const span = inferred?.span || context.lambdaSpan
+          finishTime ??= span._startTime + span._duration
+          injectAuthorizerSpan(this.tracer, context.result, span, context.event?.requestContext?.requestId, finishTime)
+        } catch (error) {
+          log.debug('Unable to inject Lambda authorizer context: %s', error)
+        }
+      }
+    } catch (error) {
+      // The shim catches onCompleteInvocation failures outside the listener and retries next invocation.
+      // Keep that boundary here so an escaping listener error cannot disable the native plugin.
+      if (error instanceof Error) log.debug('Failed to complete Lambda listener: %s', error)
+    } finally {
+      if (context.lambdaLogContext) context.lambdaLogContext.active = false
+    }
   }
+
+  /** @param {object} context Invocation channel context. */
+  #endInvocation (context) {
+    try {
+      if (context.config?.captureLambdaPayload ?? this.config.captureLambdaPayload) {
+        const depth = context.config?.captureLambdaPayloadMaxDepth ?? this.config.captureLambdaPayloadMaxDepth
+        tagObject(context.lambdaSpan, 'function.request', context.event, 0, depth)
+        tagObject(context.lambdaSpan, 'function.response', context.result, 0, depth)
+      }
+    } catch (error) {
+      log.debug('Unable to capture Lambda payload: %s', error)
+    }
+    try {
+      const status = extractHTTPStatusCodeTag(context.triggerTags, context.result, context.isResponseStream)
+      if (context.triggerTags) {
+        context.triggerTags['http.status_code'] = status
+        context.lambdaSpan.setTag('http.status_code', status)
+        context.inferredSpan?.span.setTag('http.status_code', status)
+      }
+      // TODO: Port AppSec here: API Security needs the tagged status, and 5xx responses must reach the WAF.
+      // Preserve the source's inferred-span guard and its early return before Durable tagging.
+      if (context.inferredSpan && status?.length === 3 && status.startsWith('5')) {
+        this.addError(context.error, context.lambdaSpan)
+        return
+      }
+      if (context.durableFunctionContext) context.lambdaSpan.addTags(context.durableFunctionContext)
+      const executionStatus = extractDurableExecutionStatus(context.event, context.result)
+      if (executionStatus !== undefined) context.lambdaSpan.setTag('aws.durable.execution_status', executionStatus)
+      if (context.spanPointers) {
+        const root = context.inferredSpan?.span || context.lambdaSpan
+        for (const pointer of context.spanPointers) {
+          try {
+            root.addSpanPointer(pointer.kind, pointer.direction, pointer.hash)
+          } catch (error) {
+            log.debug('Unable to add Lambda span pointer: %s', error)
+          }
+        }
+      }
+    } catch (error) {
+      log.debug('Unable to tag completed Lambda invocation: %s', error)
+    }
+  }
+
+  /** @param {object} config Plugin configuration. */
+  configure (config) {
+    if (config === false || config.enabled === false) unpatchConsole(console)
+    return super.configure(config)
+  }
+}
+
+/** Reads only active invocation state; it cannot retain an event or leak IDs into the next invocation. */
+function getConsoleTraceContext () {
+  const store = legacyStorage.getStore()
+  return store?.lambdaLogContext?.active ? store.span?.context() : null
 }
 
 /**

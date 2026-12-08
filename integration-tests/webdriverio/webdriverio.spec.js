@@ -155,7 +155,10 @@ function stopServer (server) {
   if (!server?.listening) {
     return Promise.resolve()
   }
-  return new Promise(resolve => server.close(resolve))
+  return new Promise(resolve => {
+    server.close(resolve)
+    server.closeAllConnections?.()
+  })
 }
 
 /**
@@ -173,16 +176,9 @@ function createScenarioIt (mochaIt, concurrency) {
   const scenarioIt = (name, fn) => register(name, async (receiver, run) => {
     receiver.setSettings(disabledSettings)
     const webDriver = await startWebDriverServer()
+    run.onCleanup(() => stopServer(webDriver.server))
 
-    try {
-      await scenarioContext.run({ receiver, run, webDriver }, fn)
-    } finally {
-      try {
-        await run.stop()
-      } finally {
-        await stopServer(webDriver.server)
-      }
-    }
+    await scenarioContext.run({ receiver, run, webDriver }, fn)
   })
   scenarioIt.skip = mochaIt.skip.bind(mochaIt)
 

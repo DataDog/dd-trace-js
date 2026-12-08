@@ -141,6 +141,33 @@ describe('get-test-management-tests', () => {
       done()
     })
   })
+
+  for (const [label, invalidData] of [
+    ['a primitive', 'corrupt'],
+    ['an array', []],
+    ['non-object module', { jest: 'invalid' }],
+    ['non-object suites', { jest: { suites: [] } }],
+  ]) {
+    it(`treats invalid cached test management tests (${label}) as a miss and falls back to the API`, (done) => {
+      const key = cacheKeyForParams(DEFAULT_PARAMS)
+      fs.writeFileSync(getCachePath(key), JSON.stringify({ timestamp: Date.now(), data: invalidData }), 'utf8')
+
+      const scope = nock(BASE_URL)
+        .post('/api/v2/test/libraries/test-management/tests')
+        .reply(200, JSON.stringify(TEST_MGMT_RESPONSE))
+
+      getTestManagementTests(DEFAULT_PARAMS, (err, tests) => {
+        try {
+          assert.strictEqual(err, null)
+          assert.deepStrictEqual(tests, TEST_MGMT_RESPONSE.data.attributes.modules)
+          assert.strictEqual(scope.isDone(), true)
+          done()
+        } catch (assertErr) {
+          done(assertErr)
+        }
+      })
+    })
+  }
 })
 
 describe('parseTestManagementTestsResponse', () => {

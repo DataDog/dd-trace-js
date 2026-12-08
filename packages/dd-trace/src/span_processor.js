@@ -18,6 +18,7 @@ const traceSampledCh = channel('dd-trace:trace:sampled')
 const startedSpans = new WeakSet()
 const finishedSpans = new WeakSet()
 
+let partialFlushOnFinishKey
 let otelSampling
 
 /** @param {import('./opentracing/span_context')} context */
@@ -30,6 +31,9 @@ function serializeOtlpTraceState (context) {
 
 class SpanProcessor {
   #exportOtlpTraces
+
+  /** @type {typeof import('./span_stats').spanMetricsLifecycle | undefined} */
+  spanMetricsLifecycle
 
   /**
    * @readonly
@@ -46,9 +50,10 @@ class SpanProcessor {
 
     if (config.stats?.DD_TRACE_STATS_COMPUTATION_ENABLED &&
         !config.appsec?.DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED) {
-      const { SpanStatsProcessor } = require('./span_stats')
+      const { SpanStatsProcessor, spanMetricsLifecycle } = require('./span_stats')
       this._stats = new SpanStatsProcessor(config, otlpStatsExporter)
       if (otlpStatsExporter) {
+        this.spanMetricsLifecycle = spanMetricsLifecycle
         this.#spanMetricsStartupConfig = {
           protocol: otlpStatsExporter.protocol,
           resourceAttributes: otlpStatsExporter.getStartupResourceAttributes(),
@@ -56,7 +61,7 @@ class SpanProcessor {
       }
     }
 
-    this._spanSampler = new SpanSampler(config.sampler)
+    this._spanSampler = new SpanSampler(config.sampling)
     this._gitMetadataTagger = new GitMetadataTagger(config)
 
     this._processTags = config.DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED
@@ -90,7 +95,13 @@ class SpanProcessor {
     return spanContext._sampling.discard && spanContext._sampling.priority <= AUTO_REJECT
   }
 
-  process (span) {
+  /** @param {import('./opentracing/span')} span */
+  static requestPartialFlushOnFinish (span) {
+    partialFlushOnFinishKey ??= Symbol('partialFlushOnFinish')
+    span.context()[partialFlushOnFinishKey] = true
+  }
+
+  process (span, flushPartial = false) {
     const spanContext = span.context()
     const active = []
     const formatted = []
@@ -103,7 +114,7 @@ class SpanProcessor {
       this._erase(trace, active)
       return
     }
-    if (started.length === finished.length || finished.length >= flushMinSpans) {
+    if (started.length === finished.length || finished.length >= flushMinSpans || flushPartial) {
       this.sample(span)
       this._gitMetadataTagger.tagGitMetadata(spanContext)
 
@@ -153,6 +164,12 @@ class SpanProcessor {
       }
 
       this._erase(trace, active)
+    } else if (partialFlushOnFinishKey !== undefined && spanContext[partialFlushOnFinishKey] === true) {
+      queueMicrotask(() => {
+        if (trace.finished === finished) {
+          this.process(span, true)
+        }
+      })
     }
 
     if (this._killAll) {

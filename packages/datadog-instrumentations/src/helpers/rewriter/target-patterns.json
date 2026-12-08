@@ -1,5 +1,10 @@
 [
   {
+    "name": "ai",
+    "source": "^dist\\/default-stop-condition-[\\w-]+\\.js$",
+    "flags": ""
+  },
+  {
     "name": "@modelcontextprotocol/client",
     "source": "^dist\\/index\\.[cm]js$",
     "flags": ""
@@ -34,6 +39,18 @@
     "source": "^dist\\/(?:development|production)\\/chunk-[A-Z0-9]+\\.mjs$",
     "flags": "",
     "sourceMatch": "function derive("
+  },
+  {
+    "name": "router",
+    "source": "^lib\\/layer\\.js$",
+    "flags": "",
+    "sourceMatch": "this.path = match.path"
+  },
+  {
+    "name": "router",
+    "source": "^index\\.js$",
+    "flags": "",
+    "sourceMatch": "const layerPath = layer.path"
   },
   {
     "name": "@trpc/server",
