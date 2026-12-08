@@ -14,7 +14,8 @@ let registered = false
 let rewriteFallback
 
 function registerRewriteFallback () {
-  if (registered || rewriteFallback || !isSyncLoaderHookVersionSupported() ||
+  // Electron's loader can reject null sources even when its embedded Node passes the version check.
+  if (registered || rewriteFallback || process.versions.electron || !isSyncLoaderHookVersionSupported() ||
       !('require_module' in process.features) || !process.features.require_module ||
       !('registerHooks' in Module) || typeof Module.registerHooks !== 'function') return
 
