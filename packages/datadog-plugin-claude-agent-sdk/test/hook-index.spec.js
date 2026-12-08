@@ -266,6 +266,40 @@ describe('claude-agent-sdk hook index instrumentation', () => {
       assert.deepEqual(steps.map(step => step.stepIndex), [0])
       assert.deepEqual(llms.map(llm => llm.llmStartIdx), [1])
     })
+
+    it('keeps late subagent messages out of main-agent turns', async () => {
+      const launch = text('main-1', '')
+      launch.message.content = [{
+        type: 'tool_use', id: 'agent', name: 'Agent', input: { run_in_background: true },
+      }]
+      const child = text('child', '')
+      child.parent_tool_use_id = 'agent'
+      child.message.content = [{ type: 'tool_use', id: 'read', name: 'Read', input: { file_path: '/tmp/report' } }]
+      const { steps, llms } = await trace([
+        { type: 'system', subtype: 'init', session_id: 'stream-session' },
+        launch,
+        { type: 'system', subtype: 'task_started', tool_use_id: 'agent' },
+        {
+          type: 'user',
+          parent_tool_use_id: null,
+          message: { content: [{ type: 'tool_result', tool_use_id: 'agent', content: 'launched' }] },
+        },
+        text('main-2', 'started'),
+        { type: 'result', subtype: 'success', result: 'started' },
+        child,
+        {
+          type: 'user',
+          parent_tool_use_id: 'agent',
+          message: { content: [{ type: 'tool_result', tool_use_id: 'read', content: 'report' }] },
+        },
+        { type: 'system', subtype: 'task_notification', tool_use_id: 'agent', status: 'completed' },
+        text('main-3', 'summarized'),
+        { type: 'result', subtype: 'success', result: 'summarized' },
+      ])
+
+      assert.deepEqual(steps.map(step => step.stepIndex), [0, 1, 2])
+      assert.deepEqual(llms.map(llm => [llm.llmStartIdx, llm.parentToolUseId]), [[1, null], [4, null], [9, null]])
+    })
   })
 
   it('does not add tracer hooks when no downstream subscribers exist', async () => {

@@ -405,7 +405,7 @@ function processTool (chunks, startIndex, toolUseId, sessionCtx, getLifecycle, l
 
 /**
  * @param {Chunk[]} chunks
- * @param {number} startIndex
+ * @param {number} llmStartIdx
  * @param {number | undefined} stepStartTime
  * @param {string | null | undefined} parentToolUseId
  * @param {string | undefined} initialPrompt
@@ -415,7 +415,7 @@ function processTool (chunks, startIndex, toolUseId, sessionCtx, getLifecycle, l
  */
 function processStep (
   chunks,
-  startIndex,
+  llmStartIdx,
   stepStartTime,
   parentToolUseId = null,
   initialPrompt,
@@ -423,111 +423,87 @@ function processStep (
   sessionCtx = null,
   getLifecycle
 ) {
-  for (let idx = startIndex; idx < chunks.length; idx++) {
-    const chunk = chunks[idx]
+  const chunk = chunks[llmStartIdx]
+  const { id: messageId, model, usage } = chunk.message
 
-    if (chunk.type !== 'assistant') continue
-
-    const { id: messageId, model, usage } = chunk.message
-
-    // collect all chunks belonging to the same message (parallel tool_uses arrive as separate chunks)
-    const toolUses = []
-    let messageEndIdx = idx
-    for (let j = idx; j < chunks.length; j++) {
-      const c = chunks[j]
-      if (c.type !== 'assistant' || c.message.id !== messageId) break
-      if (c.message.content[0]?.type === 'tool_use') {
-        toolUses.push({ toolUse: c.message.content[0], startTime: chunkEmitTimes.get(c) })
-      }
-      messageEndIdx = j + 1
+  // collect all chunks belonging to the same message (parallel tool_uses arrive as separate chunks)
+  const toolUses = []
+  let messageEndIdx = llmStartIdx
+  for (let j = llmStartIdx; j < chunks.length; j++) {
+    const c = chunks[j]
+    if (c.type !== 'assistant' || c.message.id !== messageId) break
+    if (c.message.content[0]?.type === 'tool_use') {
+      toolUses.push({ toolUse: c.message.content[0], startTime: chunkEmitTimes.get(c) })
     }
+    messageEndIdx = j + 1
+  }
 
-    if (stepCtx) {
-      stepCtx.chunks = chunks
-      stepCtx.llmStartIdx = idx
-      stepCtx.llmEndIdx = messageEndIdx
-      stepCtx.toolOutputs = []
-    }
+  if (stepCtx) {
+    stepCtx.chunks = chunks
+    stepCtx.llmStartIdx = llmStartIdx
+    stepCtx.llmEndIdx = messageEndIdx
+    stepCtx.toolOutputs = []
+  }
 
-    llmCh.traceSync(() => {}, {
-      model,
-      usage,
-      systemPrompt: parentToolUseId ? undefined : sessionCtx?.systemPrompt,
-      startTime: stepStartTime,
-      finishTime: chunkEmitTimes.get(chunks[messageEndIdx - 1]),
-      chunks,
-      llmStartIdx: idx,
-      llmEndIdx: messageEndIdx,
-      parentToolUseId,
-      initialPrompt,
+  llmCh.traceSync(() => {}, {
+    model,
+    usage,
+    systemPrompt: parentToolUseId ? undefined : sessionCtx?.systemPrompt,
+    startTime: stepStartTime,
+    finishTime: chunkEmitTimes.get(chunks[messageEndIdx - 1]),
+    chunks,
+    llmStartIdx,
+    llmEndIdx: messageEndIdx,
+    parentToolUseId,
+    initialPrompt,
+    sessionId: chunks[0]?.session_id,
+  })
+
+  if (toolUses.length === 0) {
+    return messageEndIdx
+  }
+
+  // for parallel tool calls, each processTool starts from the same messageEndIdx
+  // and independently scans for its own tool_result; take the max to advance past all results
+  let nextIdx = messageEndIdx
+  for (const { toolUse: { id, name, input }, startTime: toolUseStartTime } of toolUses) {
+    const hookTool = sessionCtx?.tools.get(id)
+    const lifecycle = getLifecycle(messageEndIdx, id)
+    // Agent tools emit a system:task_started chunk with a more precise start time
+    const taskStartedChunk = lifecycle.taskStartedChunk
+    const toolCtx = {
+      id,
+      name: hookTool?.name || name,
+      input: hookTool?.input || input,
+      startTime: hookTool?.hookStartTime ||
+        (taskStartedChunk ? chunkEmitTimes.get(taskStartedChunk) : toolUseStartTime),
       sessionId: chunks[0]?.session_id,
-    })
-
-    if (toolUses.length === 0) {
-      return messageEndIdx
     }
-
-    // for parallel tool calls, each processTool starts from the same messageEndIdx
-    // and independently scans for its own tool_result; take the max to advance past all results
-    let nextIdx = messageEndIdx
-    for (const { toolUse: { id, name, input }, startTime: toolUseStartTime } of toolUses) {
-      const hookTool = sessionCtx?.tools.get(id)
-      const lifecycle = getLifecycle(messageEndIdx, id)
-      // Agent tools emit a system:task_started chunk with a more precise start time
-      const taskStartedChunk = lifecycle.taskStartedChunk
-      const toolCtx = {
-        id,
-        name: hookTool?.name || name,
-        input: hookTool?.input || input,
-        startTime: hookTool?.hookStartTime ||
-          (taskStartedChunk ? chunkEmitTimes.get(taskStartedChunk) : toolUseStartTime),
-        sessionId: chunks[0]?.session_id,
+    const toolEndIdx = toolCh.traceSync(() => {
+      const endIdx = processTool(chunks, messageEndIdx, id, sessionCtx, getLifecycle, lifecycle)
+      const resultChunk = chunks[endIdx - 1]
+      if (hookTool?.isInterrupt) toolCtx.isInterrupt = hookTool.isInterrupt
+      if (hookTool?.error) {
+        toolCtx.error = hookTool.error
+        toolCh.error.publish(toolCtx)
       }
-      const toolEndIdx = toolCh.traceSync(() => {
-        const endIdx = processTool(chunks, messageEndIdx, id, sessionCtx, getLifecycle, lifecycle)
-        const resultChunk = chunks[endIdx - 1]
-        if (hookTool?.isInterrupt) toolCtx.isInterrupt = hookTool.isInterrupt
-        if (hookTool?.error) {
-          toolCtx.error = hookTool.error
-          toolCh.error.publish(toolCtx)
-        }
-        const resultOutput = getToolResultContent(resultChunk, id)
-        if (resultOutput) {
-          toolCtx.output = resultOutput
-        } else if (hookTool?.output) {
-          toolCtx.output = hookTool.output
-        }
-        toolCtx.finishTime = hookTool?.hookFinishTime ||
-          chunkEmitTimes.get(chunks[Math.min(endIdx - 1, chunks.length - 1)])
-        return endIdx
-      }, toolCtx)
+      const resultOutput = getToolResultContent(resultChunk, id)
+      if (resultOutput) {
+        toolCtx.output = resultOutput
+      } else if (hookTool?.output) {
+        toolCtx.output = hookTool.output
+      }
+      toolCtx.finishTime = hookTool?.hookFinishTime ||
+        chunkEmitTimes.get(chunks[Math.min(endIdx - 1, chunks.length - 1)])
+      return endIdx
+    }, toolCtx)
 
-      if (stepCtx && toolCtx.output) stepCtx.toolOutputs.push(toolCtx.output)
+    if (stepCtx && toolCtx.output) stepCtx.toolOutputs.push(toolCtx.output)
 
-      nextIdx = Math.max(nextIdx, toolEndIdx)
-    }
-
-    return nextIdx
+    nextIdx = Math.max(nextIdx, toolEndIdx)
   }
 
-  return chunks.length + 1
-}
-
-/**
- * The SDK can run more turns in the same stream after a result, for example when background tasks finish.
- * Returns where the next step starts: `startIndex`, or the first chunk after a result when the next assistant
- * message belongs to a later turn. Returns `chunks.length` when no assistant message follows.
- *
- * @param {Chunk[]} chunks
- * @param {number} startIndex
- */
-function findNextStepStart (chunks, startIndex) {
-  let stepStart = startIndex
-  for (let idx = startIndex; idx < chunks.length; idx++) {
-    if (chunks[idx].type === 'assistant') return stepStart
-    if (chunks[idx].type === 'result') stepStart = idx + 1
-  }
-  return chunks.length
+  return nextIdx
 }
 
 /**
@@ -545,6 +521,7 @@ function findNextStepStart (chunks, startIndex) {
 function processChunks (chunks, agentCtx) {
   let chunkIndex = 0
   let stepIndex = 0
+  let stepStartIndex = 0
   const sessionCtx = agentCtx.sessionCtx
   const getLifecycle = createStreamLookup(chunks)
 
@@ -558,13 +535,21 @@ function processChunks (chunks, agentCtx) {
     if (sessionCtx.lastAssistantMessage && !agentCtx.output) agentCtx.output = sessionCtx.lastAssistantMessage
   }
 
-  chunkIndex = findNextStepStart(chunks, chunkIndex)
   while (chunkIndex < chunks.length) {
-    // the first step of a turn starts with the turn, not at the previous turn's result
-    const prevChunk = chunkIndex > 0 && chunks[chunkIndex - 1].type !== 'result'
-      ? chunks[chunkIndex - 1]
-      : chunks[chunkIndex]
-    const stepCtx = { stepIndex, startTime: chunkEmitTimes.get(prevChunk), sessionId: agentCtx.session_id }
+    const chunk = chunks[chunkIndex]
+    if (chunk.type === 'result') {
+      stepStartIndex = chunkIndex + 1
+    }
+    if (chunk.type !== 'assistant' || chunk.parent_tool_use_id != null) {
+      chunkIndex++
+      continue
+    }
+
+    const stepCtx = {
+      stepIndex,
+      startTime: chunkEmitTimes.get(chunks[stepStartIndex]),
+      sessionId: agentCtx.session_id,
+    }
 
     const run = agentCtx.runInContext ?? (fn => fn())
     chunkIndex = run(() => stepCh.traceSync(() => {
@@ -584,7 +569,7 @@ function processChunks (chunks, agentCtx) {
     }, stepCtx))
 
     stepIndex++
-    chunkIndex = findNextStepStart(chunks, chunkIndex)
+    stepStartIndex = chunkIndex - 1
   }
 }
 
