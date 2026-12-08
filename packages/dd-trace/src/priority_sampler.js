@@ -14,6 +14,7 @@ const {
     USER_KEEP,
   },
 } = require('../../../ext')
+const { getPendingResource } = require('./http-resource')
 const log = require('./log')
 const RateLimiter = require('./rate_limiter')
 const Sampler = require('./sampler')
@@ -65,6 +66,8 @@ function isProductForceKeep (context) {
  * @typedef {import('./sampling_rule')|Record<string, unknown>} SamplingRuleLike
  */
 class PrioritySampler {
+  #samplesPendingResources = false
+
   /**
    * Creates an instance of PrioritySampler.
    *
@@ -91,10 +94,15 @@ class PrioritySampler {
     const { sampleRate, provenance, rateLimit = 100, rules } = config
     this._env = env
     this._rules = this.#normalizeRules(rules || [], sampleRate, rateLimit, provenance)
+    this.#samplesPendingResources = this._rules.some(rule => rule.canKeepFromPendingResource())
     this._limiter = new RateLimiter(rateLimit)
 
     log.trace(env, config)
     setSamplingRules(this._rules)
+  }
+
+  hasPendingResourceRules () {
+    return this.#samplesPendingResources
   }
 
   /**
@@ -236,9 +244,26 @@ class PrioritySampler {
    */
   decideFromAuto (span) {
     const context = this._getContext(span)
+    let limitAllowed
+
+    // A downstream reply can change the route. Use the pending resource only for an admitted keep.
+    const resource = this.#samplesPendingResources ? getPendingResource(context) : undefined
+    if (resource !== undefined) {
+      const pendingRule = this.#findRule(span, resource)
+      if (pendingRule?.canKeepFromPendingResource() && pendingRule.sample(context, true) === true) {
+        limitAllowed = this._limiter.isAllowed()
+        if (limitAllowed) {
+          this.#setMatchedRuleMetadata(context, pendingRule, true)
+          this._isSampledByRateLimit(context, limitAllowed)
+          context._sampling.priority = USER_KEEP
+          return USER_KEEP
+        }
+      }
+    }
+
     const rule = this.#findRule(span)
     const priority = rule
-      ? this.#getPriorityByRule(context, rule, true)
+      ? this.#getPriorityByRule(context, rule, true, limitAllowed)
       : this.#getPriorityByAgent(context, true)
 
     context._sampling.priority = priority
@@ -332,9 +357,32 @@ class PrioritySampler {
    * @param {DatadogSpanContext} context
    * @param {import('./sampling_rule')} rule
    * @param {boolean} recordDecision
+   * @param {boolean} [limitAllowed]
    * @returns {SamplingPriority}
    */
-  #getPriorityByRule (context, rule, recordDecision) {
+  #getPriorityByRule (context, rule, recordDecision, limitAllowed) {
+    this.#setMatchedRuleMetadata(context, rule, recordDecision)
+    const sampled = rule.sample(context, true)
+    if (sampled !== true) {
+      if (recordDecision && sampled === undefined) this._recordDecisionMetadata(context)
+      return USER_REJECT
+    }
+
+    if (!this._isSampledByRateLimit(context, limitAllowed)) {
+      // The limiter makes only rejected traces non-probabilistic; allowed traces retain the rule probability.
+      if (recordDecision) this._recordDecisionMetadata(context)
+      return USER_REJECT
+    }
+
+    return USER_KEEP
+  }
+
+  /**
+   * @param {DatadogSpanContext} context
+   * @param {import('./sampling_rule')} rule
+   * @param {boolean} recordDecision
+   */
+  #setMatchedRuleMetadata (context, rule, recordDecision) {
     if (recordDecision) context._trace[SAMPLING_RULE_DECISION] = rule.sampleRate
     context._trace.tags[SAMPLING_KNUTH_RATE] = formatKnuthRate(rule.sampleRate)
     if (recordDecision) {
@@ -349,20 +397,6 @@ class PrioritySampler {
     if (rule.discard) {
       context._sampling.discard = true
     }
-
-    const sampled = rule.sample(context, true)
-    if (sampled !== true) {
-      if (recordDecision && sampled === undefined) this._recordDecisionMetadata(context)
-      return USER_REJECT
-    }
-
-    if (!this._isSampledByRateLimit(context)) {
-      // The limiter makes only rejected traces non-probabilistic; allowed traces retain the rule probability.
-      if (recordDecision) this._recordDecisionMetadata(context)
-      return USER_REJECT
-    }
-
-    return USER_KEEP
   }
 
   /**
@@ -370,11 +404,9 @@ class PrioritySampler {
    * records the effective rate on the trace.
    *
    * @param {DatadogSpanContext} context
+   * @param {boolean} [allowed]
    */
-  _isSampledByRateLimit (context) {
-    // TODO: Change underscored properties to private ones.
-    const allowed = this._limiter.isAllowed()
-
+  _isSampledByRateLimit (context, allowed = this._limiter.isAllowed()) {
     context._trace[SAMPLING_LIMIT_DECISION] = this._limiter.effectiveRate()
 
     return allowed
@@ -482,15 +514,13 @@ class PrioritySampler {
    * Finds the first matching rule for the given span.
    *
    * @param {DatadogSpan} span
+   * @param {string} [pendingResource]
    * @returns {import('./sampling_rule')|undefined}
    */
-  #findRule (span) {
+  #findRule (span, pendingResource) {
     // TODO: Change underscored properties to private ones.
     for (const rule of this._rules) {
-      // Rule is a special object with a .match() property.
-      // It has nothing to do with a regular expression.
-      // eslint-disable-next-line unicorn/prefer-regexp-test
-      if (rule.match(span)) return rule
+      if (rule.match(span, pendingResource)) return rule
     }
   }
 

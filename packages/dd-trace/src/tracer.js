@@ -59,6 +59,10 @@ class DatadogTracer extends Tracer {
     this.#configureDataStreams(config.dsmEnabled)
   }
 
+  hasPendingResourceRules () {
+    return this._prioritySampler.hasPendingResourceRules()
+  }
+
   /**
    * Starts or stops the DSM processor when remote config flips `dsmEnabled`. Never throws.
    *
