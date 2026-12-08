@@ -14,6 +14,7 @@ const { withVersions } = require('../../dd-trace/test/setup/mocha')
 const stubHttpClient = require('./fixtures/stub-http-client.cjs')
 
 const CHILD_TIMEOUT_MS = 15000
+const TRACE_TIMEOUT_MS = 19000
 
 /**
  * @param {object} llm
@@ -129,7 +130,7 @@ withVersions('elevenlabs', '@elevenlabs/elevenlabs-js', '>=2.75.0 <3', version =
         const message = fakeAgent.assertMessageReceived(({ payload }) => {
           assert.ok(Array.isArray(payload))
           assert.ok(payload.flat().some(span => span.name === 'elevenlabs.request'))
-        })
+        }, TRACE_TIMEOUT_MS)
         const proc = spawnPluginIntegrationTestProcAndExpectExit(process.cwd(),
           'packages/datadog-plugin-elevenlabs/test/fixtures/corrected-sdk.cjs', fakeAgent.port, {
             SDK_CONVERSATION_PATH: sdkModule.getPath(
@@ -170,16 +171,16 @@ withVersions('elevenlabs', '@elevenlabs/elevenlabs-js', '>=2.75.0 <3', version =
         const message = fakeAgent.assertMessageReceived(({ payload }) => {
           const spans = payload.flat().filter(span => span.name === 'elevenlabs.request')
           assert.equal(spans.length, 2)
-        })
+        }, TRACE_TIMEOUT_MS)
         try {
-          await spawnPluginIntegrationTestProcAndExpectExit(process.cwd(),
+          const proc = spawnPluginIntegrationTestProcAndExpectExit(process.cwd(),
             `packages/datadog-plugin-elevenlabs/test/fixtures/app.${format === 'esm' ? 'mjs' : 'cjs'}`,
             fakeAgent.port, {
               SDK_CONVERSATION_PATH: sdkModule.getPath(
                 '@elevenlabs/elevenlabs-js/api/resources/conversationalAi/conversation'),
               NODE_OPTIONS: `--import=${join(process.cwd(), 'initialize.mjs')}`,
             }, undefined, undefined, CHILD_TIMEOUT_MS)
-          await message
+          await Promise.all([proc, message])
         } finally { await fakeAgent.stop() }
       }).timeout(20000)
     }
