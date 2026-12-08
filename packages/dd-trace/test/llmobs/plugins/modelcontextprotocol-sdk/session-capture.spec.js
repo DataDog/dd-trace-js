@@ -1,7 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { createHash } = require('node:crypto')
+const { createHash, webcrypto } = require('node:crypto')
 const path = require('node:path')
 
 const { describe, it, before, after } = require('mocha')
@@ -595,6 +595,11 @@ describe('integrations', () => {
 
         const forecast = endpoint('/forecast', outputSchema)
         const strict = endpoint('/strict', { ...outputSchema, maxProperties: 1 })
+        const needsWebCrypto = globalThis.crypto === undefined
+        if (needsWebCrypto) {
+          globalThis.crypto = webcrypto
+        }
+
         try {
           await Promise.all([forecast.client.connect(forecast.transport), strict.client.connect(strict.transport)])
 
@@ -623,7 +628,13 @@ describe('integrations', () => {
           await getEvents(2)
           assert.deepStrictEqual(strictResult.structuredContent, { high: 20 })
         } finally {
-          await Promise.all([forecast.client.close(), strict.client.close()])
+          try {
+            await Promise.all([forecast.client.close(), strict.client.close()])
+          } finally {
+            if (needsWebCrypto) {
+              delete globalThis.crypto
+            }
+          }
         }
       })
 
