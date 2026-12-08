@@ -7,7 +7,7 @@ const { HTTP_ROUTE } = require('../../../ext/tags')
  * @typedef {{
  *   req: { method: string },
  *   paths: Array<string | false | undefined>,
- *   samplingRouteSelected?: boolean
+ *   samplingRouteContext?: WeakRef<object>
  * }} HttpResourceSource
  */
 
@@ -30,9 +30,20 @@ function joinRoute (paths) {
 /** @param {DatadogSpanContext} context */
 function getSamplingResource (context) {
   const source = samplingSources.get(context)?.deref()
-  if (!source?.samplingRouteSelected) return
+  if (!source?.samplingRouteContext) return
 
-  const route = context.hasTag(HTTP_ROUTE) ? context.getTag(HTTP_ROUTE) : joinRoute(source.paths)
+  let route
+  if (context.hasTag(HTTP_ROUTE)) {
+    route = context.getTag(HTTP_ROUTE)
+  } else {
+    const routeContext = source.samplingRouteContext.deref()
+    if (routeContext && 'routePath' in routeContext) {
+      // Legacy Koa routing can set the finish-time route from inside the handler.
+      route = Object.getOwnPropertyDescriptor(routeContext, 'routePath')?.value
+      if (typeof route !== 'string') return
+    }
+    route ||= joinRoute(source.paths)
+  }
   return httpResourceName(source.req.method, route)
 }
 

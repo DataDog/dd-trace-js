@@ -14,7 +14,7 @@ class KoaPlugin extends RouterPlugin {
     })
 
     this.addSub('apm:koa:request:route', ({ req, route }) => {
-      web.setRoute(req, route, web.getContext(req)?.samplingRouteSelected)
+      web.setRoute(req, route, undefined, true)
     })
   }
 }

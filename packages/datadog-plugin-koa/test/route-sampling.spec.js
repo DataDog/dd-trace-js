@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const { once } = require('node:events')
+const { createRequire } = require('node:module')
 
 const { after, before, describe, it } = require('mocha')
 const semver = require('semver')
@@ -53,6 +54,7 @@ describe('Koa resource sampling', () => {
         { resource: 'GET /pipeline/:id', sampleRate: 1 },
         { resource: /\/pipeline\/:name$/, sampleRate: 1 },
         { resource: 'GET /switch/:id', sampleRate: 1 },
+        { resource: 'GET /specificity/42', sampleRate: 1 },
       ],
     })
   })
@@ -69,6 +71,94 @@ describe('Koa resource sampling', () => {
 
   withVersions('koa', 'koa', koaVersion => {
     withVersions('koa', ['koa-router', '@koa/router'], (routerVersion, moduleName, version) => {
+      it('samples the GET when a later URL match is for POST', async function () {
+        if (moduleName === '@koa/router' && semver.gte(version, '15.0.0') && !Array.prototype.toReversed) {
+          this.skip()
+        }
+
+        const Koa = require(`../../../versions/koa@${koaVersion}`).get()
+        const Router = require(`../../../versions/${moduleName}@${routerVersion}`).get()
+        const router = new Router()
+        router.get('/products/:id', recordPriority)
+        router.post('/products/42', () => assert.fail('POST handler ran'))
+
+        const app = createApp(Koa)
+        app.use(typeof router.middleware === 'function' ? router.middleware() : router.routes())
+        await assertPaths(app, [['/products/42', '2']])
+      })
+
+      it('keeps sampling pending for mounted and manually invoked routers', async function () {
+        if (moduleName === '@koa/router' && semver.gte(version, '15.0.0') && !Array.prototype.toReversed) {
+          this.skip()
+        }
+
+        const koa = require(`../../../versions/koa@${koaVersion}`)
+        const Koa = koa.get()
+        const Router = require(`../../../versions/${moduleName}@${routerVersion}`).get()
+        const childRouter = new Router()
+        childRouter.get('/products/:id', (ctx, next) => {
+          recordPriority(ctx)
+          ctx.routerPath = ctx.path
+          return next()
+        })
+        const parentRouter = new Router()
+        parentRouter.get('/products/123456789', ctx => { ctx.state.laterRouter = true })
+
+        const child = new Koa().use(childRouter.routes())
+        const requireFromKoa = createRequire(koa.getPath())
+        const compose = requireFromKoa('koa-compose')
+        const app = createApp(Koa)
+        // koa-mount composes the child stack directly for a mount at '/'.
+        app.use(compose(child.middleware)).use(parentRouter.routes())
+        await assertPaths(app, [['/products/123456789', '-1', true]])
+
+        const childDispatch = childRouter.routes()
+        const parentDispatch = parentRouter.routes()
+        const delegated = createApp(Koa).use(async ctx => {
+          await childDispatch(ctx)
+          await parentDispatch(ctx)
+        })
+        await assertPaths(delegated, [['/products/123456789', '-1', true]])
+      })
+
+      it('samples the legacy route set inside the selected router handler', async function () {
+        if (moduleName === '@koa/router' && semver.gte(version, '15.0.0') && !Array.prototype.toReversed) {
+          this.skip()
+        }
+
+        const Koa = require(`../../../versions/koa@${koaVersion}`).get()
+        const Router = require(`../../../versions/${moduleName}@${routerVersion}`).get()
+        const legacyRoute = require('../../../versions/koa-route@3').get()
+        for (const [legacyPath, routerPath, priority] of [
+          ['/products/:product', '/products/:id', '-1'],
+          ['/products/:id', '/products/:product', '2'],
+          [/^\/products\/([^/]+)$/, '/products/:id', '-1'],
+        ]) {
+          const router = new Router()
+          router.get(routerPath, legacyRoute.get(legacyPath, ctx => {
+            if (ctx.path.endsWith('/override')) tracer.scope().active().setTag('http.route', '/products/:id')
+            recordPriority(ctx)
+          }))
+          const app = createApp(Koa).use(router.routes())
+          await assertPaths(app, [['/products/42', priority], ['/products/override', '2']])
+        }
+      })
+
+      if (moduleName === '@koa/router' && semver.gte(version, '15.0.0')) {
+        it('samples the route selected by exclusive specificity', async function () {
+          if (!Array.prototype.toReversed) this.skip()
+
+          const Koa = require(`../../../versions/koa@${koaVersion}`).get()
+          const Router = require(`../../../versions/${moduleName}@${routerVersion}`).get()
+          const router = new Router({ exclusive: 'specificity' })
+          router.get('/specificity/42', recordPriority)
+          router.get('/specificity/:id', () => assert.fail('parameterized handler ran'))
+
+          const app = createApp(Koa).use(router.routes())
+          await assertPaths(app, [['/specificity/42', '2']])
+        })
+      }
+
       it('matches the selected resource in route middleware', async function () {
         if (moduleName === '@koa/router' && semver.gte(version, '15.0.0') && !Array.prototype.toReversed) {
           this.skip()
@@ -80,8 +170,6 @@ describe('Koa resource sampling', () => {
         const secondRouter = new Router()
         const nestedRouter = new Router()
         router.use((ctx, next) => {
-          if (ctx.path.endsWith('/missing')) ctx.matched = undefined
-          if (ctx.path.endsWith('/empty')) ctx.matched = []
           if (ctx.path === '/methods/123456789') ctx.method = 'POST'
           return next()
         })
@@ -146,8 +234,6 @@ describe('Koa resource sampling', () => {
           ['/products/method', '-1'],
           ['/products/route', '-1'],
           ['/products/null-route', '-1'],
-          ['/products/missing', '-1'],
-          ['/products/empty', '-1'],
           ['/methods/123456789', '-1'],
           ['/pipeline/before', '-1'],
           ['/pipeline/after', '2'],
@@ -193,15 +279,7 @@ describe('Koa resource sampling', () => {
         })
         const methodOptions = [
           [undefined, '2'],
-          [{ throw: false }, '2'],
-          [{ throw: true }, '2'],
-          [Object.assign(Object.create(null), { throw: true, methodNotAllowed: false }), '2'],
-          [{ get throw () { return false } }, '-1'],
           [{ throw: true, methodNotAllowed () { return new Error('405') } }, '-1'],
-          [{ throw: true, get notImplemented () { return undefined } }, '-1'],
-          [new Proxy({}, {}), '-1'],
-          [Object.create({}), '-1'],
-          ['options', '-1'],
         ]
         for (const [options, priority] of methodOptions) {
           const withMethods = createApp(Koa)

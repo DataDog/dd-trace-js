@@ -149,7 +149,7 @@ const web = {
     }
   },
 
-  setRoute (req, path, selected = false) {
+  setRoute (req, path, routeContext, preserveSamplingRoute = false) {
     const context = contexts.get(req)
 
     if (!context?.span) return
@@ -157,11 +157,12 @@ const web = {
     const otel = context.config?.DD_TRACE_OTEL_SEMANTICS_ENABLED
     if (!path || !otel) {
       context.paths = [path]
-      if (selected && !otel && typeof path === 'string') {
-        context.samplingRouteSelected = true
+      const canSampleRoute = !otel && typeof path === 'string'
+      if (canSampleRoute && routeContext) {
+        context.samplingRouteContext = new WeakRef(routeContext)
         trackSamplingContext(context.span.context(), context)
-      } else if (context.samplingRouteSelected) {
-        context.samplingRouteSelected = false
+      } else if ((!canSampleRoute || !preserveSamplingRoute) && context.samplingRouteContext) {
+        context.samplingRouteContext = undefined
       }
       return
     }
@@ -603,9 +604,7 @@ function applyRouteOrEndpointTag (context) {
   // again. http.route is terminal once set; nothing supersedes it.
   if (spanContext.hasTag(HTTP_ROUTE)) return
 
-  // Skip the `Array.prototype.join` builtin in the empty / single-segment
-  // cases; `paths[0]` covers both (`undefined` is falsy for the empty case).
-  const route = paths.length > 1 ? paths.join('') : paths[0]
+  const route = joinRoute(paths)
 
   if (route) {
     // A framework route supersedes any http.endpoint fallback a pre-finish

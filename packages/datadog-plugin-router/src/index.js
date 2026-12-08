@@ -15,7 +15,7 @@ class RouterPlugin extends WebPlugin {
     super(...args)
 
     this.addSub(`apm:${this.constructor.id}:middleware:enter`, message => {
-      const { req, name, route, routeSelected, preserveSamplingRoute } = message
+      const { req, name, route, routeContext, preserveSamplingRoute } = message
       // One ALS hop covers both the parent-span fallback (when no
       // per-request context exists yet) and the `storeStack` push below.
       // The previous shape paid an ALS read inside `#getStoreSpan` and a
@@ -42,8 +42,7 @@ class RouterPlugin extends WebPlugin {
       this.enter(span, store)
 
       web.patch(req)
-      const selected = preserveSamplingRoute ? web.getContext(req)?.samplingRouteSelected : routeSelected
-      web.setRoute(req, context.route, selected)
+      web.setRoute(req, context.route, routeContext, preserveSamplingRoute)
     })
 
     this.addSub(`apm:${this.constructor.id}:middleware:next`, ({ req }) => {
