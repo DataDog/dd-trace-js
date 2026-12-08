@@ -63,9 +63,9 @@ class Sqs extends BaseAwsSdkPlugin {
 
     this.addBind('apm:aws:response:start:sqs', ctx => this.#startResponseSpan(ctx))
     this.#handlerScope = new Plugin(...args)
-    this.#handlerScope.addBind('tracing:orchestrion:sqs-consumer:execute-handler:start', ctx => {
+    this.#handlerScope.addBind('apm:aws:sqs:handler:start', ({ message }) => {
       const store = legacyStorage.getStore()
-      const dataStreamsContext = this.#messageCheckpoints.get(ctx.arguments[0])
+      const dataStreamsContext = this.#messageCheckpoints.get(message)
       return dataStreamsContext === undefined ? store : { ...store, dataStreamsContext }
     })
 
