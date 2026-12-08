@@ -376,8 +376,9 @@ The tool span gets a session ID from the first of these sources:
     `conversation_id` that the agent sends back (`echoed`), or a new ID
     (`generated`). The tool
     result gives a new ID to the agent as JSON data: in one extra text block
-    and, for tools with an `outputSchema`, in `structuredContent`. Clients that
-    do not send the ID back, such as scripts, get this block on every result.
+    and in `structuredContent` when a compatible tool list for that server or
+    stateless endpoint advertises the field. Clients that do not send the ID
+    back, such as scripts, get a new ID on every result.
 
 The `mcp_session_source` tag names the source.
 

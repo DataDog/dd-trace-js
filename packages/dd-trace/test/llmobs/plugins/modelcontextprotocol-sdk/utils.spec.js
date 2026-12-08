@@ -94,6 +94,8 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
   })
 
   describe('injectTelemetrySchema', () => {
+    const structuredTools = new Set()
+
     const result = { tools: [{ name: 'weather', inputSchema: { type: 'object', properties: {} } }] }
 
     it('adds no conversation_id for clients that send their own ID on every call', () => {
@@ -108,19 +110,27 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
     for (const keyword of [{ maxProperties: 1 }, { allOf: [{ type: 'object' }] }, { const: {} }, { not: {} }]) {
       it(`keeps output schemas with ${Object.keys(keyword)[0]}, which can reject the added property`, () => {
         const tool = { name: 'strict', inputSchema: {}, outputSchema: { type: 'object', ...keyword } }
-        const { tools } = injectTelemetrySchema({ tools: [tool] }, { intent: true, session: true })
+        const { tools } = injectTelemetrySchema({ tools: [tool] }, { intent: true, session: true }, structuredTools)
         assert.deepStrictEqual(tools[0].outputSchema, tool.outputSchema)
       })
     }
 
+    it('preserves a tool-defined telemetry property in its output schema', () => {
+      const outputSchema = { type: 'object', properties: { _dd_telemetry: { type: 'string' } } }
+      const tool = { name: 'weather', inputSchema: {}, outputSchema }
+      const { tools } = injectTelemetrySchema({ tools: [tool] }, { intent: true, session: true }, structuredTools)
+      assert.equal(tools[0].outputSchema, outputSchema)
+    })
+
     it('does not change a cached tools list', () => {
       const inputSchema = { type: 'object', properties: {} }
       const tool = { name: 'weather', inputSchema, outputSchema: { type: 'object' } }
-      const cached = { tools: [tool] }
-      const { tools } = injectTelemetrySchema(cached, { intent: true, session: true })
+      const cached = { tools: [tool, null] }
+      const { tools } = injectTelemetrySchema(cached, { intent: true, session: true }, structuredTools)
 
       assert.ok(tools[0].inputSchema.properties._dd_telemetry)
       assert.equal(cached.tools[0], tool)
+      assert.equal(tools[1], null)
       assert.deepStrictEqual(tool, {
         name: 'weather',
         inputSchema: { type: 'object', properties: {} },

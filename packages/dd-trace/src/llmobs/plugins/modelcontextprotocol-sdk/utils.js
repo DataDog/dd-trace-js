@@ -282,9 +282,6 @@ const CONVERSATION_ID_PROPERTY = {
 const EXTENDABLE_OUTPUT_SCHEMA_KEYS = new Set([
   'type', 'properties', 'required', 'additionalProperties', 'title', 'description', '$schema', '$defs', 'definitions',
 ])
-// Tools whose listed outputSchema declares the conversation ID, so it can be added to their structured content
-const structuredOutputTools = new Set()
-
 /**
  * `session` adds the conversation ID argument.
  *
@@ -326,8 +323,9 @@ function isModelCallable (tool) {
  *
  * @param {{ tools?: unknown }} result
  * @param {TelemetryOptions} options
+ * @param {Set<unknown>} [structuredTools]
  */
-function injectTelemetrySchema (result, options) {
+function injectTelemetrySchema (result, options, structuredTools) {
   if (!isObject(result) || !Array.isArray(result.tools) || (!options.intent && !options.session)) return result
 
   const telemetrySchema = getTelemetrySchema(options)
@@ -351,7 +349,7 @@ function injectTelemetrySchema (result, options) {
     const outputSchema = options.session ? getOutputSchema(tool.outputSchema) : undefined
     if (outputSchema) {
       enriched.outputSchema = outputSchema
-      structuredOutputTools.add(tool.name)
+      structuredTools?.add(tool.name)
     }
     return enriched
   })
@@ -364,22 +362,24 @@ function injectTelemetrySchema (result, options) {
  * @param {unknown} outputSchema
  */
 function getOutputSchema (outputSchema) {
-  if (!isObject(outputSchema)) return
+  if (!canExtendOutputSchema(outputSchema)) return
   const properties = isObject(outputSchema.properties) ? outputSchema.properties : {}
-  if (Object.hasOwn(properties, TELEMETRY_KEY)) return
-  // Other keywords, such as allOf, not, or maxProperties, can reject the added property
-  for (const key of Object.keys(outputSchema)) {
-    if (!EXTENDABLE_OUTPUT_SCHEMA_KEYS.has(key)) return
-  }
   const conversationId = { type: 'object', properties: { [CONVERSATION_ID_KEY]: { type: 'string' } } }
   return { ...outputSchema, properties: { ...properties, [TELEMETRY_KEY]: conversationId } }
 }
 
 /**
- * @param {unknown} name
+ * @param {unknown} outputSchema
+ * @returns {outputSchema is Record<string, unknown>}
  */
-function hasStructuredConversationId (name) {
-  return structuredOutputTools.has(name)
+function canExtendOutputSchema (outputSchema) {
+  if (!isObject(outputSchema)) return false
+  if (isObject(outputSchema.properties) && Object.hasOwn(outputSchema.properties, TELEMETRY_KEY)) return false
+  // Other keywords, such as allOf, not, or maxProperties, can reject the added property
+  for (const key of Object.keys(outputSchema)) {
+    if (!EXTENDABLE_OUTPUT_SCHEMA_KEYS.has(key)) return false
+  }
+  return true
 }
 
 /**
@@ -466,6 +466,7 @@ function addConversationId (result, conversationId, { text, structured }) {
 
 module.exports = {
   addConversationId,
+  canExtendOutputSchema,
   formatInput,
   formatOutput,
   formatServerInput,
@@ -473,7 +474,6 @@ module.exports = {
   getClientInfo,
   getClientInfoTags,
   getUserAgent,
-  hasStructuredConversationId,
   hasTelemetryArgument,
   injectTelemetrySchema,
   recognizeClient,

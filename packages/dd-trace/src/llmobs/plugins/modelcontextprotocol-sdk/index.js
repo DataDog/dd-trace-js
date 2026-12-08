@@ -1,10 +1,14 @@
 'use strict'
 
-const { randomUUID } = require('node:crypto')
+const { AsyncLocalStorage } = require('node:async_hooks')
+const { createHash, randomUUID } = require('node:crypto')
 
+const { LRUCache } = require('../../../../../../vendor/dist/lru-cache')
+const shimmer = require('../../../../../datadog-shimmer')
 const LLMObsPlugin = require('../base')
 const {
   addConversationId,
+  canExtendOutputSchema,
   formatInput,
   formatOutput,
   formatServerInput,
@@ -12,7 +16,6 @@ const {
   getClientInfo,
   getClientInfoTags,
   getUserAgent,
-  hasStructuredConversationId,
   hasTelemetryArgument,
   injectTelemetrySchema,
   recognizeClient,
@@ -22,6 +25,8 @@ const {
 
 // The shape of IDs this integration generates, so values an agent made up are not used as sessions
 const CONVERSATION_ID_PATTERN = /^[0-9a-f]{32}$/
+const SERVER_V2_PREFIX = 'tracing:orchestrion:@modelcontextprotocol/server'
+const MAX_HTTP_ENDPOINTS = 1024
 
 class McpToolCallLLMObsPlugin extends LLMObsPlugin {
   static id = 'llmobs_mcp_tool_call'
@@ -90,6 +95,36 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
   static integration = 'modelcontextprotocol-sdk'
   static prefix = 'tracing:apm:mcp:server:request'
 
+  #httpHandlers = new AsyncLocalStorage()
+  #scopedRequests = new WeakMap()
+  #toolsByServer = new WeakMap()
+  #toolsByEndpoint
+
+  /**
+   * @param {object} tracer
+   * @param {import('../../../config/config-base')} tracerConfig
+   */
+  constructor (tracer, tracerConfig) {
+    super(tracer, tracerConfig)
+
+    this.addSub(`${SERVER_V2_PREFIX}:createMcpHandler:end`, ({ result }) => {
+      const plugin = this
+      shimmer.wrap(result, 'fetch', fetch => function tracedFetch () {
+        if (!plugin._enabled || !plugin._llmobsEnabled || !plugin._tracerConfig.mcp?.DD_MCP_ENRICHMENT_ENABLED) {
+          return fetch.apply(this, arguments)
+        }
+        return plugin.#httpHandlers.run(result, Reflect.apply, fetch, this, arguments)
+      })
+    })
+    this.addSub(`${SERVER_V2_PREFIX}:Server_projectCallToolResult:end`, ({ self, arguments: args }) => {
+      const span = this.activeSpan
+      const request = this.#scopedRequests.get(span)
+      if (request && request.server === self) {
+        request.llmobs.outputSchema = args[1]
+      }
+    })
+  }
+
   getLLMObsSpanRegisterOptions (ctx) {
     const { request } = ctx
     if (request?.method === 'tools/call') {
@@ -124,7 +159,11 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
       // Clients that send their own ID on every call, and stateful transports, need no conversation_id.
       const sendsOwnId = recognizeClient(getUserAgent(ctx.extra), getClientName(ctx))?.sendsOnEveryCall
       const listOptions = { ...options, session: enrichment && !sendsOwnId && !getTransportSessionId(ctx) }
-      if (enrichment) ctx.transformResult = result => injectTelemetrySchema(result, listOptions)
+      if (enrichment) {
+        ctx.transformResult = result => injectTelemetrySchema(
+          result, listOptions, listOptions.session ? this.#getStructuredTools(ctx, true) : undefined
+        )
+      }
     } else if (method === 'tools/call') {
       const stripped = stripTelemetry(ctx.request)
       // Any other value is the tool's own telemetry argument, so the call is left as it is
@@ -139,6 +178,36 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
       if (options.intent) ctx.llmobs.intent = stripped?.intent
       this.#captureSession(ctx, options, stripped)
     }
+  }
+
+  /**
+   * @param {{ server: object, extra?: { http?: { req?: Request }, requestInfo?: { url?: URL } } }} ctx
+   * @param {boolean} [create]
+   */
+  #getStructuredTools ({ extra, server }, create = false) {
+    const request = extra?.http?.req
+    const handler = request && this.#httpHandlers.getStore()
+    const url = handler ? undefined : extra?.requestInfo?.url?.href ?? request?.url
+
+    let registry = this.#toolsByServer
+    let scope = handler ?? server
+    if (url) {
+      // Applications can create a fresh server for each request. Bound the retained endpoint state and avoid keeping
+      // request URLs, including their query strings, alive.
+      if (!this.#toolsByEndpoint) {
+        if (!create) return
+        this.#toolsByEndpoint = new LRUCache({ max: MAX_HTTP_ENDPOINTS })
+      }
+      registry = this.#toolsByEndpoint
+      scope = createHash('sha256').update(url).digest('base64url')
+    }
+
+    let tools = registry.get(scope)
+    if (!tools && create) {
+      tools = new Set()
+      registry.set(scope, tools)
+    }
+    return tools
   }
 
   /**
@@ -174,16 +243,26 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
 
     // With intent capture, a call without telemetry can come from a client that listed the tools before enrichment
     // changed their outputSchema, and would reject an undeclared structuredContent property
-    const structured = hasStructuredConversationId(request?.params?.name) && (Boolean(stripped) || !options.intent)
-    if (conversationId && CONVERSATION_ID_PATTERN.test(conversationId)) {
-      ctx.llmobs.sessionSource = 'echoed'
+    const advertised = (stripped || !options.intent) &&
+      this.#getStructuredTools(ctx)?.has(request?.params?.name) === true
+    // A stateless factory can register a different schema for the same name on the next request.
+    const checkSchema = advertised && extra?.http?.req
+    if (checkSchema) {
+      ctx.llmobs.captureOutputSchema = true
+      this.#scopedRequests.set(span, ctx)
+    }
+
+    const echoed = Boolean(conversationId && CONVERSATION_ID_PATTERN.test(conversationId))
+    if (!echoed) conversationId = randomUUID().replaceAll('-', '')
+    ctx.llmobs.sessionSource = echoed ? 'echoed' : 'generated'
+    if (advertised || !echoed) {
       const id = conversationId
-      if (structured) ctx.transformResult = result => addConversationId(result, id, { text: false, structured })
-    } else {
-      const id = randomUUID().replaceAll('-', '')
-      conversationId = id
-      ctx.transformResult = result => addConversationId(result, id, { text: true, structured })
-      ctx.llmobs.sessionSource = 'generated'
+      ctx.transformResult = result => addConversationId(result, id, {
+        text: !echoed,
+        structured: advertised && (
+          !Object.hasOwn(ctx.llmobs, 'outputSchema') || canExtendOutputSchema(ctx.llmobs.outputSchema)
+        ),
+      })
     }
     this._tagger.tagSessionId(span, conversationId)
   }
@@ -192,6 +271,7 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     const span = ctx.currentStore?.span
     if (!span) return
 
+    if (ctx.llmobs?.captureOutputSchema) this.#scopedRequests.delete(span)
     if (ctx.llmobs?.intent) this._tagger.tagIntent(span, ctx.llmobs.intent)
 
     const { request, extra, server } = ctx
