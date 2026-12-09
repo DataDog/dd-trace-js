@@ -45,6 +45,71 @@ const EMPTY_NATIVE_HEADERS = []
  * @type {WeakMap<object, string>}
  */
 const clusterIds = new WeakMap()
+const kafkaJsConsumers = new WeakMap()
+
+const kafkaJsRunStart = channel('tracing:orchestrion:@confluentinc/kafka-javascript:runInternal:start')
+kafkaJsRunStart.subscribe(({ self, arguments: [options] }) => {
+  const state = channels.consumerStart.hasSubscribers && kafkaJsConsumers.get(self)
+  if (!state) {
+    return
+  }
+
+  const { groupId, offsets } = state
+  const nativeClient = getConnectedNativeClient(self)
+  const bootstrapServers = getBootstrapServers(nativeClient?.globalConfig)
+  const metrics = nativeClient?.metrics
+
+  const eachMessage = Object.getOwnPropertyDescriptor(options, 'eachMessage')
+  if (typeof eachMessage?.value === 'function' && eachMessage.writable) {
+    options.eachMessage = wrapKafkaCallback(
+      eachMessage.value,
+      {
+        startCh: channels.consumerStart,
+        commitCh: channels.consumerCommit,
+        finishCh: channels.consumerFinish,
+        errorCh: channels.consumerError,
+      },
+      (payload) => {
+        return {
+          topic: payload?.topic,
+          partition: payload?.partition,
+          offset: payload?.message?.offset,
+          message: payload?.message,
+          groupId,
+          clusterId: clusterIds.get(metrics),
+          bootstrapServers,
+        }
+      },
+      offsets
+    )
+  }
+
+  const eachBatch = Object.getOwnPropertyDescriptor(options, 'eachBatch')
+  if (typeof eachBatch?.value === 'function' && eachBatch.writable) {
+    options.eachBatch = wrapKafkaCallback(
+      eachBatch.value,
+      {
+        startCh: channels.batchConsumerStart,
+        commitCh: channels.batchConsumerCommit,
+        finishCh: channels.batchConsumerFinish,
+        errorCh: channels.batchConsumerError,
+      },
+      (payload) => {
+        const { batch } = payload
+        return {
+          topic: batch?.topic,
+          partition: batch?.partition,
+          offset: batch?.messages[batch?.messages?.length - 1]?.offset,
+          messages: batch?.messages,
+          groupId,
+          clusterId: clusterIds.get(metrics),
+          bootstrapServers,
+        }
+      },
+      offsets
+    )
+  }
+})
 
 addHook({ name: '@confluentinc/kafka-javascript', versions: ['>=1.0.0'] }, (module) => {
   // Hook native module classes first
@@ -367,66 +432,8 @@ function instrumentKafkaJS (kafkaJS) {
               const groupId = getGroupId(config)
               const offsets = new Map()
 
-              // Wrap the run method for handling message consumption
               if (typeof consumer?.run === 'function') {
-                shimmer.wrap(consumer, 'run', function wrapRun (run) {
-                  return function wrappedRun (options) {
-                    if (!channels.consumerStart.hasSubscribers || options !== Object(options)) {
-                      return run.apply(this, arguments)
-                    }
-
-                    const nativeClient = getConnectedNativeClient(consumer)
-                    const bootstrapServers = getBootstrapServers(nativeClient?.globalConfig)
-                    const metrics = nativeClient?.metrics
-                    const runOptions = wrapKafkaRunOptions(options, {
-                      eachMessage: callback => wrapKafkaCallback(
-                        callback,
-                        {
-                          startCh: channels.consumerStart,
-                          commitCh: channels.consumerCommit,
-                          finishCh: channels.consumerFinish,
-                          errorCh: channels.consumerError,
-                        },
-                        (payload) => {
-                          return {
-                            topic: payload?.topic,
-                            partition: payload?.partition,
-                            offset: payload?.message?.offset,
-                            message: payload?.message,
-                            groupId,
-                            clusterId: clusterIds.get(metrics),
-                            bootstrapServers,
-                          }
-                        },
-                        offsets
-                      ),
-                      eachBatch: callback => wrapKafkaCallback(
-                        callback,
-                        {
-                          startCh: channels.batchConsumerStart,
-                          commitCh: channels.batchConsumerCommit,
-                          finishCh: channels.batchConsumerFinish,
-                          errorCh: channels.batchConsumerError,
-                        },
-                        (payload) => {
-                          const { batch } = payload
-                          return {
-                            topic: batch?.topic,
-                            partition: batch?.partition,
-                            offset: batch?.messages[batch?.messages?.length - 1]?.offset,
-                            messages: batch?.messages,
-                            groupId,
-                            clusterId: clusterIds.get(metrics),
-                            bootstrapServers,
-                          }
-                        },
-                        offsets
-                      ),
-                    })
-
-                    return run.call(this, runOptions)
-                  }
-                })
+                kafkaJsConsumers.set(consumer, { groupId, offsets })
               }
 
               // Wrap the commit method for handling offset commits
@@ -443,31 +450,6 @@ function instrumentKafkaJS (kafkaJS) {
       }
     })
   }
-}
-
-/**
- * @param {object} options
- * @param {Record<'eachMessage' | 'eachBatch',
- *   (callback: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown>} wrap
- */
-function wrapKafkaRunOptions (options, wrap) {
-  // Confluent checks own properties before copying options. Read from the caller's object so getters run in that order.
-  return new Proxy({}, {
-    ownKeys () {
-      return Reflect.ownKeys(options)
-    },
-    getOwnPropertyDescriptor (target, key) {
-      const descriptor = Reflect.getOwnPropertyDescriptor(options, key)
-      // The proxy has an empty target, including when the caller freezes its options.
-      if (descriptor) descriptor.configurable = true
-      return descriptor
-    },
-    get (target, key) {
-      const value = Reflect.get(options, key)
-      if (typeof value === 'function' && (key === 'eachMessage' || key === 'eachBatch')) return wrap[key](value)
-      return value
-    },
-  })
 }
 
 function wrapCommit (commit, offsets) {

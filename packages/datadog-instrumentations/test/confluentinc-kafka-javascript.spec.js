@@ -16,6 +16,7 @@ const producerStart = dc.channel('apm:confluentinc-kafka-javascript:produce:star
 const consumerStart = dc.channel('apm:confluentinc-kafka-javascript:consume:start')
 const batchConsumerStart = dc.channel('apm:confluentinc-kafka-javascript:consume-batch:start')
 const consumerCommit = dc.channel('apm:confluentinc-kafka-javascript:consume:commit')
+const kafkaJsRunStart = dc.channel('tracing:orchestrion:@confluentinc/kafka-javascript:runInternal:start')
 const TRACEPARENT = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'
 
 /** @typedef {Array<Record<string, string | Buffer>>} NativeHeaders */
@@ -297,6 +298,7 @@ describe('packages/datadog-instrumentations/src/confluentinc-kafka-javascript.js
            */
           async run (options) {
             this.runOptions = { ...options }
+            kafkaJsRunStart.publish({ self: this, arguments: [this.runOptions] })
             const { eachMessage, eachBatch } = this.runOptions
             const message = { offset: this.offset, headers: {} }
             if (eachMessage) {
