@@ -609,6 +609,56 @@ describe('SpanProcessor', () => {
   })
 })
 
+describe('v0.6 stats service entries', () => {
+  before(() => require('../src/process-tags').initialize())
+
+  for (const flushMinSpans of [1, 1000]) {
+    it(`counts service entries with a partial-flush threshold of ${flushMinSpans}`, () => {
+      const config = getConfigFresh({ service: 'web', stats: true })
+      config.flushMinSpans = flushMinSpans
+      const tracer = new Tracer(config)
+      const exportTrace = sinon.stub(tracer._exporter, 'export')
+      const stats = tracer._processor._stats
+      clearInterval(stats.timer)
+      const exportStats = sinon.stub(stats.exporter, 'export')
+
+      const remoteParent = tracer.extract('http_headers', {
+        'x-datadog-trace-id': '1234',
+        'x-datadog-parent-id': '5678',
+        'x-datadog-sampling-priority': '1',
+      })
+      tracer.startSpan('remote', { childOf: remoteParent }).finish()
+      tracer.startSpan('remote-measured', { childOf: remoteParent, tags: { [MEASURED]: 1 } }).finish()
+
+      const root = tracer.startSpan('root')
+      tracer.startSpan('cross-service', { childOf: root, tags: { service: 'db' } }).finish()
+      tracer.startSpan('cross-service-measured', { childOf: root, tags: { service: 'db', [MEASURED]: 1 } }).finish()
+      tracer.startSpan('same-service', { childOf: root }).finish()
+      tracer.startSpan('same-service-measured', { childOf: root, tags: { [MEASURED]: 1 } }).finish()
+      root.finish()
+      tracer.startSpan('late-same-service', { childOf: root }).finish()
+      tracer.startSpan('late-cross-service', { childOf: root, tags: { service: 'db' } }).finish()
+
+      stats.forceFlush()
+      const rows = exportStats.firstCall.args[0].Stats.flatMap(bucket => bucket.Stats)
+      assert.deepStrictEqual(rows.map(row => [row.Name, row.Hits, row.TopLevelHits]).sort(), [
+        ['cross-service', 1, 1],
+        ['cross-service-measured', 1, 1],
+        ['late-cross-service', 1, 1],
+        ['remote', 1, 1],
+        ['remote-measured', 1, 1],
+        ['root', 1, 1],
+        ['same-service-measured', 1, 0],
+      ])
+
+      const marked = exportTrace.args.flatMap(([batch]) => batch)
+        .filter(span => span.metrics[TOP_LEVEL_KEY])
+        .map(span => span.name)
+      assert.deepStrictEqual(marked, ['root'])
+    })
+  }
+})
+
 describe('OTLP span metrics service entries', () => {
   let config
   let tracer
