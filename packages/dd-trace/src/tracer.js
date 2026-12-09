@@ -1,5 +1,6 @@
 'use strict'
 
+const exporters = require('../../../ext/exporters')
 const tags = require('../../../ext/tags')
 const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = require('../../dd-trace/src/constants')
 const {
@@ -44,7 +45,11 @@ class DatadogTracer extends Tracer {
       flushLoadOrderWarnings(logDiagnostic)
     }
 
-    if (!IS_SERVERLESS && (!config.isCiVisibility || config.DD_TRACE_OTEL_CTX_ENABLED)) {
+    if (!IS_SERVERLESS && (
+      !config.isCiVisibility ||
+      config.DD_TRACE_OTEL_CTX_ENABLED ||
+      config.tracing.DD_TRACE_EXPERIMENTAL_EXPORTER === exporters.AGENT_PROXY
+    )) {
       const storeConfig = require('./tracer_metadata')
       const metadata = storeConfig(config)
       if (metadata === undefined) {

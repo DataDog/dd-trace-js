@@ -4787,7 +4787,7 @@ describe('Config', () => {
       assert.strictEqual(config.DD_CRASHTRACKING_ENABLED, false)
     })
 
-    it(`should ignore explicit telemetry and crashtracking in the ${exporter} Test Optimization worker`, () => {
+    it(`should ignore explicit telemetry and keep explicit crashtracking in ${exporter} workers`, () => {
       process.env.DD_INSTRUMENTATION_TELEMETRY_ENABLED = 'true'
       process.env.DD_CRASHTRACKING_ENABLED = 'true'
 
@@ -4797,7 +4797,7 @@ describe('Config', () => {
       })
 
       assert.strictEqual(config.telemetry.DD_INSTRUMENTATION_TELEMETRY_ENABLED, false)
-      assert.strictEqual(config.DD_CRASHTRACKING_ENABLED, false)
+      assert.strictEqual(config.DD_CRASHTRACKING_ENABLED, true)
     })
   }
 

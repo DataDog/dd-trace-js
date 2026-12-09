@@ -907,6 +907,22 @@ describe('Tracer', () => {
       sinon.assert.calledOnce(storeConfig)
     })
 
+    it('should store service discovery metadata for Agent-backed Test Optimization coordinators', () => {
+      const storeConfig = sinon.stub().returns({})
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({
+        isCiVisibility: true,
+        experimental: { exporter: 'agent_proxy' },
+      }))
+
+      sinon.assert.calledOnce(storeConfig)
+    })
+
     it('should store service discovery metadata for regular APM tracer instances', () => {
       const storeConfig = sinon.stub().returns({})
       const freshGetConfig = proxyquire('../src/config', {})
