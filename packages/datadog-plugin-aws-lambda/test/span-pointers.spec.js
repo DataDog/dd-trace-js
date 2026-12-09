@@ -151,20 +151,20 @@ describe('Lambda span pointer boundaries and shared producer hashing', () => {
       it(`matches actual S3 producer output for ${operation} ${placement} ${JSON.stringify(eTag)}`, () => {
         const producer = new S3({}, {})
         const span = { addSpanPointer: sinon.spy() }
-        const response = { request: { operation, params: { Bucket: 'bucket', Key: 'raw+key%20你好' } } }
+        const response = { request: { operation, params: { Bucket: 'bucket', Key: 'raw key +%20你好' } } }
         if (placement === 'ETag') response.ETag = eTag
         else if (placement === 'CopyObjectResult') response.CopyObjectResult = { ETag: eTag }
         else if (placement === 'data') response.data = { ETag: eTag }
         else response.data = { CopyObjectResult: { ETag: eTag } }
         producer.addSpanPointers(span, response)
         const [consumer] = getSpanPointerAttributes(eventTypes.s3, {
-          Records: [s3Record('bucket', 'raw+key%20你好', eTag)],
+          Records: [s3Record('bucket', 'raw+key+%2B%2520%E4%BD%A0%E5%A5%BD', eTag)],
         })
         sinon.assert.calledOnceWithExactly(span.addSpanPointer,
           consumer.kind, SPAN_POINTER_DIRECTION.DOWNSTREAM, consumer.hash)
         assert.strictEqual(consumer.direction, SPAN_POINTER_DIRECTION.UPSTREAM)
         const expectedETag = eTag.startsWith('"') && eTag.endsWith('"') ? eTag.slice(1, -1) : eTag
-        assert.strictEqual(consumer.hash, aws.generatePointerHash(['bucket', 'raw+key%20你好', expectedETag]))
+        assert.strictEqual(consumer.hash, aws.generatePointerHash(['bucket', 'raw key +%20你好', expectedETag]))
       })
     }
   }
