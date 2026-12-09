@@ -655,6 +655,47 @@ describe('integrations', () => {
               })
             })
           }
+
+          it('keeps an in-flight result valid after the client lists a stricter schema', async () => {
+            let notifyStarted
+            let releaseResult
+            const started = new Promise(resolve => { notifyStarted = resolve })
+            const ready = new Promise(resolve => { releaseResult = resolve })
+            const controls = {
+              strict: false,
+              async beforeResult () {
+                notifyStarted()
+                await ready
+              },
+            }
+
+            await withStatelessHttpClients(version, transportVersion, async createClient => {
+              const { client, transport } = createClient(`/in-flight-${version}-v${transportVersion}`)
+              await client.connect(transport)
+              const listed = await client.listTools()
+              await getEvents(2)
+              assert.ok(listed.tools[0].outputSchema.properties._dd_telemetry)
+
+              const [result] = await Promise.all([
+                client.callTool({ name: 'forecast', arguments: {} }),
+                relist(),
+              ])
+              await getEvents(4)
+              assert.deepStrictEqual(result.structuredContent, { high: 20 })
+              assert.ok(getInstructedConversationId(result))
+
+              async function relist () {
+                try {
+                  await started
+                  controls.strict = true
+                  const strict = await client.listTools()
+                  assert.equal(strict.tools[0].outputSchema.properties._dd_telemetry, undefined)
+                } finally {
+                  releaseResult()
+                }
+              }
+            }, controls)
+          })
         })
       }
 

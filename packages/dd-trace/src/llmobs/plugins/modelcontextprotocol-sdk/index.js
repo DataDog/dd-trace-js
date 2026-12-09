@@ -245,8 +245,9 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
 
     // With intent capture, a call without telemetry can come from a client that listed the tools before enrichment
     // changed their outputSchema, and would reject an undeclared structuredContent property
-    const advertised = (stripped || !options.intent) &&
-      this.#getStructuredTools(ctx)?.tools.get(request?.params?.name) === true
+    const toolName = request?.params?.name
+    const tools = stripped || !options.intent ? this.#getStructuredTools(ctx)?.tools : undefined
+    const advertised = tools?.get(toolName) === true
     // A stateless factory can register a different schema for the same name on the next request.
     const checkSchema = advertised && extra?.http?.req
     if (checkSchema) {
@@ -261,7 +262,8 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
       const id = conversationId
       ctx.transformResult = result => addConversationId(result, id, {
         text: !echoed,
-        structured: advertised && (
+        // A list can serve a stricter schema while the tool handler is in flight.
+        structured: advertised && tools.get(toolName) === true && (
           !Object.hasOwn(ctx.llmobs, 'outputSchema') || canExtendOutputSchema(ctx.llmobs.outputSchema)
         ),
       })

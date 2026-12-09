@@ -11,8 +11,9 @@ const { webcrypto } = require('node:crypto')
  *   transport: import('@modelcontextprotocol/sdk/client/streamableHttp.js').StreamableHTTPClientTransport,
  * },
  *   getServerCount: () => number) => Promise<void>} run
+ * @param {{ strict?: boolean, beforeResult: () => Promise<void> }} [controls]
  */
-async function withStatelessHttpClients (version, transportVersion, run) {
+async function withStatelessHttpClients (version, transportVersion, run, controls) {
   const sdk = require(`../../../../../../../versions/@modelcontextprotocol/sdk@${version}`)
   const { Client } = sdk.get('@modelcontextprotocol/sdk/client')
   const { StreamableHTTPClientTransport } = sdk.get('@modelcontextprotocol/sdk/client/streamableHttp.js')
@@ -44,17 +45,20 @@ async function withStatelessHttpClients (version, transportVersion, run) {
 
         const server = new Server({ name: 'test-server', version: '1.0.0' }, { capabilities: { tools: {} } })
         servers++
-        const forecastSchema = request.headers.has('x-test-schema') ? strictSchema : outputSchema
+        const forecastSchema = request.headers.has('x-test-schema') || controls?.strict ? strictSchema : outputSchema
         server.setRequestHandler(ListToolsRequestSchema, () => ({
           tools: [
             { name: 'forecast', inputSchema: { type: 'object' }, outputSchema: forecastSchema },
             { name: 'humidity', inputSchema: { type: 'object' }, outputSchema },
           ],
         }))
-        server.setRequestHandler(CallToolRequestSchema, () => ({
-          content: [{ type: 'text', text: '{"high":20}' }],
-          structuredContent: { high: 20 },
-        }))
+        server.setRequestHandler(CallToolRequestSchema, async () => {
+          await controls?.beforeResult()
+          return {
+            content: [{ type: 'text', text: '{"high":20}' }],
+            structuredContent: { high: 20 },
+          }
+        })
         const http = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true })
         await server.connect(http)
         try {
