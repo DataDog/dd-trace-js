@@ -592,7 +592,7 @@ class FakeCiVisIntake extends FakeAgent {
     app.post([
       '/api/v2/test/libraries/test-management/tests',
       '/evp_proxy/:version/api/v2/test/libraries/test-management/tests',
-    ], (req, res) => {
+    ], express.json(), (req, res) => {
       res.setHeader('content-type', 'application/json')
       const testManagementResponse = this.#testManagementResponses.length
         ? this.#testManagementResponses.shift()
@@ -607,6 +607,7 @@ class FakeCiVisIntake extends FakeAgent {
       res.status(this.#testManagementResponseStatusCode).send(data)
       this.emit('message', {
         headers: req.headers,
+        payload: req.body,
         url: req.url,
       })
     })
