@@ -41,7 +41,7 @@ include:
   - local: ".gitlab/one-pipeline.locked.yml"
   - local: ".gitlab/benchmarks/gitlab-ci.yml"
   - project: "ddoghq/llm-validation-platform"
-    ref: &llmval_platform_sha "745818b5d65805d5852b07cbdf4d09c29b3da6c9" # v0.1.6
+    ref: &llmval_platform_sha "fefb77b8fd046dc73e64a0696860c08d63b272b0" # v0.1.8
     file: "/ci/llm-validation.gitlab-ci.yml"
   - project: "DataDog/apm-reliability/apm-sdks-benchmarks"
     file: ".gitlab/ci-node-express-realworld-parallel.yml"
