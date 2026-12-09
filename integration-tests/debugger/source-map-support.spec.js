@@ -144,6 +144,45 @@ describe('Dynamic Instrumentation', function () {
       })
     })
 
+    describe('Index source map', function () {
+      const t = setup({
+        testApp: 'target-app/index-maps/source-map-support/typescript.js',
+        testAppSource: 'target-app/source-map-support/typescript.ts',
+      })
+
+      before(async function () {
+        // Turbopack writes index maps, which list their sources only in the regular maps of their sections
+        const targetApp = join(sandboxCwd(), 'debugger', 'target-app')
+        const deployed = join(targetApp, 'index-maps', 'source-map-support')
+        await cp(join(targetApp, 'source-map-support'), deployed, { recursive: true })
+        const sourceMapPath = join(deployed, 'typescript.js.map')
+        const sourceMap = JSON.parse(await readFile(sourceMapPath, 'utf8'))
+        await writeFile(sourceMapPath, JSON.stringify({
+          version: 3,
+          sections: [{ offset: { line: 0, column: 0 }, map: sourceMap }],
+        }))
+      })
+
+      beforeEach(() => { t.triggerBreakpoint() })
+
+      it('should support source maps', function (done) {
+        t.agent.on('debugger-input', ({ payload: [{ debugger: { snapshot: { probe: { location }, stack } } }] }) => {
+          assert.deepStrictEqual(location, {
+            file: 'target-app/source-map-support/typescript.ts',
+            lines: [String(t.breakpoint.line)],
+          })
+
+          const topFrame = stack[0]
+          assert.match(topFrame.fileName, /\/target-app\/index-maps\/source-map-support\/typescript\.ts$/)
+          assert.strictEqual(topFrame.lineNumber, t.breakpoint.line)
+
+          done()
+        })
+
+        t.agent.addRemoteConfig(t.rcConfig)
+      })
+    })
+
     // The source map for the bundled application contains a relative path in its `sources` array, which will fail this
     // test if not properly handled
     describe('Relative source paths', function () {

@@ -5,9 +5,32 @@ const { inspect } = require('node:util')
 
 const { before, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
+const sinon = require('sinon')
 require('../../setup/mocha')
 
+const sourceMaps = require('../../../src/debugger/devtools_client/source-maps')
 const { canEmulateWindowsPaths, windowsPathStubs } = require('./utils')
+
+/**
+ * Get a source map URL that holds the source map.
+ *
+ * @param {object} sourceMap - The source map to inline
+ */
+function inlineSourceMap (sourceMap) {
+  return `data:application/json;base64,${Buffer.from(JSON.stringify(sourceMap)).toString('base64')}`
+}
+
+/**
+ * Create a section of an index source map.
+ *
+ * @param {string[]} sources - The sources of the section
+ * @param {number} line - The line of the generated script that the section starts at
+ * @param {object} [fields] - Other fields of the section's map
+ */
+function section (sources, line, fields) {
+  // Lines 1 and 2 of the first source map to lines 1 and 2 of the section
+  return { offset: { line, column: 0 }, map: { version: 3, sources, names: [], mappings: 'AAAA;AACA', ...fields } }
+}
 
 describe('findScriptFromPartialPath', function () {
   let state
@@ -451,6 +474,116 @@ describe('findScriptFromPartialPath', function () {
     })
   })
 
+  describe('index source maps', function () {
+    /**
+     * Create a state instance that has loaded the given scripts and reads their source maps.
+     *
+     * @param {object[]} scripts - The `Debugger.scriptParsed` event parameters of each script
+     * @param {Function} [error] - The `log.error` stub
+     * @returns {object} - The state module
+     */
+    function createState (scripts, error = () => {}) {
+      return proxyquire('../../../src/debugger/devtools_client/state', {
+        './session': {
+          '@noCallThru': true,
+          on (event, listener) {
+            if (event === 'Debugger.scriptParsed') {
+              for (const params of scripts) listener({ params })
+            }
+          },
+          emit () {},
+        },
+        './log': { error },
+      })
+    }
+
+    it('should match the sources of every section', function () {
+      const url = 'file:///app/dist/chunk.js'
+      const sourceMapURL = inlineSourceMap({
+        version: 3,
+        sections: [section(['../src/a.ts'], 0), section(['../src/./b.ts', '../src/c.ts'], 2)],
+      })
+      const state = createState([{ scriptId: 'script-id', url, sourceMapURL }])
+
+      for (const [path, source] of [
+        ['src/a.ts', '../src/a.ts'],
+        ['src/b.ts', '../src/b.ts'],
+        ['src/c.ts', '../src/c.ts'],
+      ]) {
+        assert.deepStrictEqual(state.findScriptFromPartialPath(path), {
+          url,
+          scriptId: 'script-id',
+          sourceMapURL,
+          source,
+        })
+      }
+    })
+
+    it('should match a percent-encoded source in a section by its decoded path', function () {
+      const source = '../src/app/%5Bid%5D/page.tsx'
+      const sourceMapURL = inlineSourceMap({
+        version: 3,
+        sections: [section(['../src/a.ts'], 0), section([source], 2)],
+      })
+      const state = createState([
+        { scriptId: 'script-id', url: 'file:///app/dist/chunk.js', sourceMapURL },
+        { scriptId: 'decoy', url: 'file:///page.tsx' },
+      ])
+
+      assert.strictEqual(state.findScriptFromPartialPath('src/app/[id]/page.tsx')?.scriptId, 'script-id')
+    })
+
+    it('should find the generated position of a source in a later section with its own sourceRoot', async function () {
+      const sourceMapURL = inlineSourceMap({
+        version: 3,
+        sections: [section(['a.ts'], 0), section(['b.ts'], 10, { sourceRoot: 'lib/' })],
+      })
+      const state = createState([{ scriptId: 'script-id', url: 'file:///app/chunk.js', sourceMapURL }])
+      const { url, source } = state.findScriptFromPartialPath('b.ts')
+
+      // Line 2 of `b.ts` is on line 2 of its section, which starts after line 10 of the script
+      assert.deepStrictEqual(await sourceMaps.getGeneratedPosition(url, source, 2, sourceMapURL), {
+        line: 12,
+        column: 0,
+        lastColumn: null,
+      })
+    })
+
+    describe('invalid source maps', function () {
+      const message = '[debugger:devtools_client] could not load inline source map for "%s"'
+      const invalidSourceMapError = sinon.match.instanceOf(TypeError).and(sinon.match.has(
+        'message',
+        'Source map has neither sources nor sections that each have a map with sources'
+      ))
+
+      it('should log an error for a source map with neither sources nor sections', function () {
+        const error = sinon.spy()
+        const url = 'file:///app/invalid.js'
+        const state = createState([
+          { scriptId: 'invalid', url, sourceMapURL: inlineSourceMap({ version: 3, names: [], mappings: 'AAAA' }) },
+          { scriptId: 'plain', url: 'file:///app/plain.js' },
+        ], error)
+
+        sinon.assert.calledOnceWithExactly(error, message, url, invalidSourceMapError)
+        assert.strictEqual(state.findScriptFromPartialPath('app/plain.js')?.scriptId, 'plain')
+      })
+
+      it('should log an error and match no sources for a section without a map', function () {
+        const error = sinon.spy()
+        const url = 'file:///app/chunk.js'
+        // ECMA-426 doesn't include the older `url` form of a section, and neither does the `source-map` dependency
+        const sourceMapURL = inlineSourceMap({
+          version: 3,
+          sections: [section(['a.ts'], 0), { offset: { line: 2, column: 0 }, url: 'b.js.map' }],
+        })
+        const state = createState([{ scriptId: 'script-id', url, sourceMapURL }], error)
+
+        sinon.assert.calledOnceWithExactly(error, message, url, invalidSourceMapError)
+        assert.strictEqual(state.findScriptFromPartialPath('a.ts'), null)
+      })
+    })
+  })
+
   describe('should abort if the path is', function () {
     it('unknown', testPathNoMatch('this/path/does/not/exist.js'))
 
@@ -698,6 +831,29 @@ describe('getStackFromCallFrames', function () {
       '/app dir/src/task.ts?variant=%61',
       '/app dir/src/100%.ts',
       '/app dir/src/index.ts',
+    ])
+  })
+
+  it('should apply index source maps to stack frames', async function () {
+    // Lines 1 and 2 of `b.ts` are on lines 11 and 12 of the script
+    const sourceMapURL = inlineSourceMap({
+      version: 3,
+      sections: [section(['src/a.ts'], 0), section(['src/b.ts'], 10)],
+    })
+    const stateWithIndexMap = createState({
+      scripts: [{ scriptId: 'chunk', url: 'file:///app/chunk.js', sourceMapURL }],
+      getOriginalPosition: sourceMaps.getOriginalPosition,
+      loadSourceMapSync: sourceMaps.loadSourceMapSync,
+    })
+
+    const result = await stateWithIndexMap.getStackFromCallFrames([
+      { functionName: 'a', location: { scriptId: 'chunk', lineNumber: 0, columnNumber: 0 } },
+      { functionName: 'b', location: { scriptId: 'chunk', lineNumber: 11, columnNumber: 0 } },
+    ])
+
+    assert.deepStrictEqual(result.map(({ fileName, lineNumber }) => ({ fileName, lineNumber })), [
+      { fileName: '/app/src/a.ts', lineNumber: 1 },
+      { fileName: '/app/src/b.ts', lineNumber: 2 },
     ])
   })
 

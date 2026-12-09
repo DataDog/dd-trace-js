@@ -207,7 +207,14 @@ session.on('Debugger.scriptParsed', ({ params }) => {
       const dir = safeDecodeURIComponent(posix.dirname(new URL(params.url).pathname))
       let sources
       try {
-        sources = loadSourceMapSync(params.url, params.sourceMapURL).sources
+        const map = loadSourceMapSync(params.url, params.sourceMapURL)
+        // An index map, such as the ones Turbopack writes, has no sources of its own. Each of its sections holds a
+        // regular map, and the `source-map` dependency looks up a source in each of these maps in turn.
+        const sourceLists = map.sections ? map.sections.map((section) => section.map?.sources) : [map.sources]
+        if (!sourceLists.every(Array.isArray)) {
+          throw new TypeError('Source map has neither sources nor sections that each have a map with sources')
+        }
+        sources = sourceLists.flat()
       } catch (err) {
         if (typeof params.sourceMapURL === 'string' && params.sourceMapURL.startsWith('data:')) {
           log.error('[debugger:devtools_client] could not load inline source map for "%s"', params.url, err)
