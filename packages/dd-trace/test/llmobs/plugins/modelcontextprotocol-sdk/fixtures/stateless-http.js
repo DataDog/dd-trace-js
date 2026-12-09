@@ -5,7 +5,7 @@ const { webcrypto } = require('node:crypto')
 
 /**
  * @param {string} version
- * @param {1 | 2} transportVersion
+ * @param {string | undefined} sdk2Version
  * @param {(createClient: (pathname: string, strict?: boolean, scopeUrl?: (url: string | URL) => URL) => {
  *   client: import('@modelcontextprotocol/sdk/client').Client,
  *   transport: import('@modelcontextprotocol/sdk/client/streamableHttp.js').StreamableHTTPClientTransport,
@@ -13,14 +13,14 @@ const { webcrypto } = require('node:crypto')
  *   getServerCount: () => number) => Promise<void>} run
  * @param {{ strict?: boolean, beforeResult: () => Promise<void> }} [controls]
  */
-async function withStatelessHttpClients (version, transportVersion, run, controls) {
+async function withStatelessHttpClients (version, sdk2Version, run, controls) {
   const sdk = require(`../../../../../../../versions/@modelcontextprotocol/sdk@${version}`)
   const { Client } = sdk.get('@modelcontextprotocol/sdk/client')
   const { StreamableHTTPClientTransport } = sdk.get('@modelcontextprotocol/sdk/client/streamableHttp.js')
   const { Server } = sdk.get('@modelcontextprotocol/sdk/server/index.js')
-  const { WebStandardStreamableHTTPServerTransport } = transportVersion === 1
+  const { WebStandardStreamableHTTPServerTransport } = sdk2Version === undefined
     ? sdk.get('@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js')
-    : require('../../../../../../../versions/@modelcontextprotocol/server@2').get()
+    : require(`../../../../../../../versions/@modelcontextprotocol/server@${sdk2Version}`).get()
   const { CallToolRequestSchema, ListToolsRequestSchema } = sdk.get('@modelcontextprotocol/sdk/types.js')
   const outputSchema = {
     type: 'object',
@@ -97,7 +97,7 @@ async function withStatelessHttpClients (version, transportVersion, run, control
 async function verifyEndpointLimit (version) {
   require('../../../../../../..').init().use('modelcontextprotocol-sdk')
 
-  await withStatelessHttpClients(version, 2, async createClient => {
+  await withStatelessHttpClients(version, undefined, async createClient => {
     const strict = createClient('/mcp', true)
     const relaxed = createClient('/mcp')
     const stable = createClient('/stable')

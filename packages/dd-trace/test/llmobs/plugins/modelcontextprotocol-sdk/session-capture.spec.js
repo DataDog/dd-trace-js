@@ -575,12 +575,17 @@ describe('integrations', () => {
         }
       })
 
-      for (const transportVersion of [1, 2]) {
+      /**
+       * @param {string} [sdk2Version]
+       */
+      function describeStatelessHttpTests (sdk2Version) {
+        const transportVersion = sdk2Version === undefined ? 1 : 2
+        const endpointSuffix = `${version}-v${sdk2Version ?? '1'}`
         describe(`SDK 1 server over SDK ${transportVersion} stateless HTTP transport`, () => {
           it('scopes structured session metadata to the endpoint', async () => {
-            await withStatelessHttpClients(version, transportVersion, async (createClient, getServerCount) => {
-              const forecast = createClient(`/forecast-v${transportVersion}`)
-              const strict = createClient(`/strict-v${transportVersion}`, true)
+            await withStatelessHttpClients(version, sdk2Version, async (createClient, getServerCount) => {
+              const forecast = createClient(`/forecast-${endpointSuffix}`)
+              const strict = createClient(`/strict-${endpointSuffix}`, true)
               await Promise.all([forecast.client.connect(forecast.transport), strict.client.connect(strict.transport)])
 
               const listed = (await forecast.client.listTools()).tools[0]
@@ -613,8 +618,8 @@ describe('integrations', () => {
           for (const strictFirst of [true, false]) {
             const firstSchema = strictFirst ? 'strict' : 'compatible'
             it(`keeps results valid when the ${firstSchema} schema is listed first`, async () => {
-              await withStatelessHttpClients(version, transportVersion, async createClient => {
-                const pathname = `/variant-${version}-v${transportVersion}-${firstSchema}`
+              await withStatelessHttpClients(version, sdk2Version, async createClient => {
+                const pathname = `/variant-${endpointSuffix}-${firstSchema}`
                 const strict = createClient(pathname, true)
                 const compatible = createClient(pathname)
                 await Promise.all([
@@ -669,8 +674,8 @@ describe('integrations', () => {
               },
             }
 
-            await withStatelessHttpClients(version, transportVersion, async createClient => {
-              const { client, transport } = createClient(`/in-flight-${version}-v${transportVersion}`)
+            await withStatelessHttpClients(version, sdk2Version, async createClient => {
+              const { client, transport } = createClient(`/in-flight-${endpointSuffix}`)
               await client.connect(transport)
               const listed = await client.listTools()
               await getEvents(2)
@@ -698,6 +703,9 @@ describe('integrations', () => {
           })
         })
       }
+
+      describeStatelessHttpTests()
+      withVersions('modelcontextprotocol-sdk', '@modelcontextprotocol/server', '>=2', describeStatelessHttpTests)
 
       it('preserves prior tool schemas after reaching the stateless HTTP endpoint limit', async () => {
         try {
