@@ -1,6 +1,9 @@
 #!/usr/bin/env sh
 
-npx esbuild integration-tests/debugger/target-app/source-map-support/typescript.ts \
+BUN=./node_modules/.bin/bun
+MINIMUM_RELEASE_AGE=$("$BUN" -p "require('./bunfig.toml').install.minimumReleaseAge")
+"$BUN" x --minimum-release-age "$MINIMUM_RELEASE_AGE" \
+  esbuild integration-tests/debugger/target-app/source-map-support/typescript.ts \
   --bundle \
   --platform=node \
   --target=node22 \

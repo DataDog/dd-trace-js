@@ -37,7 +37,7 @@ describe('Vite integration with dd-trace bundled without a plugin', () => {
 
       before(function () {
         this.timeout(120_000)
-        execSync('npm exec -- vite build', {
+        execSync('npm exec --no -- vite build', {
           cwd: applicationDirectory,
           env: { ...process.env, NODE_OPTIONS: '', VITE_OUTPUT_FORMAT: format },
           stdio: 'inherit',

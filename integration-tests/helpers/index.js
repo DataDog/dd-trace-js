@@ -1269,7 +1269,7 @@ function installPlaywrightChromium (cwd) {
     return
   }
 
-  execSync('npx playwright install chromium', { cwd, env, stdio: 'inherit' })
+  execSync('npm exec --no -- playwright install chromium', { cwd, env, stdio: 'inherit' })
 }
 
 /**
