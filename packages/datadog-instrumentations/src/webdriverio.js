@@ -1282,9 +1282,8 @@ function completeCoordinatorInitialization (state) {
  * @param {CoordinatorState} state
  * @param {import('node:diagnostics_channel').Channel} requestChannel
  * @param {(response: object) => void} onDone
- * @param {string} [testManagementModule]
  */
-function requestCoordinatorData (state, requestChannel, onDone, testManagementModule) {
+function requestCoordinatorData (state, requestChannel, onDone) {
   if (!requestChannel.hasSubscribers) {
     onDone({ err: new Error('Test optimization was not initialized correctly') })
     return
@@ -1292,7 +1291,6 @@ function requestCoordinatorData (state, requestChannel, onDone, testManagementMo
 
   try {
     requestChannel.runStores({
-      testManagementModule,
       onDone: response => state.asyncResource.runInAsyncScope(onDone, undefined, response),
     }, () => {})
   } catch (error) {
@@ -1399,7 +1397,8 @@ function configureCoordinator (state, response) {
 
   if (configuration.isTestManagementTestsEnabled) {
     pendingRequests++
-    const applyTestManagementTests = ({ err, testManagementTests } = {}) => {
+    // Retrieve WebdriverIO and legacy Mocha policies in one request before worker startup times out.
+    requestCoordinatorData(state, testManagementTestsCh, ({ err, testManagementTests } = {}) => {
       if (err) {
         configuration.isTestManagementTestsEnabled = false
         configuration.testManagementAttemptToFixRetries = 0
@@ -1408,16 +1407,7 @@ function configureCoordinator (state, response) {
         configuration.testManagementTests = { mocha: mochaTestManagementTests }
       }
       finishRequest()
-    }
-    requestCoordinatorData(state, testManagementTestsCh, response => {
-      // The response may already include legacy Mocha policies when it came from a precomputed manifest.
-      if (!response?.err && response?.testManagementTests !== undefined &&
-          getMochaFrameworkData(response.testManagementTests) === undefined) {
-        requestCoordinatorData(state, testManagementTestsCh, applyTestManagementTests, 'mocha')
-        return
-      }
-      applyTestManagementTests(response)
-    }, TEST_FRAMEWORK)
+    })
   }
 
   if (configuration.isImpactedTestsEnabled) {

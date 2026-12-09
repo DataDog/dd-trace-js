@@ -282,7 +282,6 @@ function getJasmineFailureFile (result, specs) {
 
 class MochaPlugin extends CiPlugin {
   static id = 'mocha'
-  static testManagementModule = 'mocha'
 
   #pendingWebdriverioVideos = new Set()
   #webdriverioJasmineAnnotations = new Map()

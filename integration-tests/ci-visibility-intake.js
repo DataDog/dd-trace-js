@@ -318,7 +318,7 @@ class FakeCiVisIntake extends FakeAgent {
   /**
    * Sets Test Management responses to return in order.
    *
-   * @param {(object | null)[]} responses
+   * @param {object[]} responses
    */
   setTestManagementTestResponses (responses) {
     this.#testManagementResponses = responses.slice()

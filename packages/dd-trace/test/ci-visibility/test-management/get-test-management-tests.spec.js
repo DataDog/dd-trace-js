@@ -133,7 +133,7 @@ describe('get-test-management-tests', () => {
   it('keeps unscoped and different module responses in separate cache entries', async () => {
     const cases = [
       [DEFAULT_PARAMS, TEST_MGMT_RESPONSE.data.attributes.modules],
-      [{ ...DEFAULT_PARAMS, testManagementModule: 'webdriverio' }, { webdriverio: { suites: {} } }],
+      [{ ...DEFAULT_PARAMS, testManagementModule: 'vitest' }, { vitest: { suites: {} } }],
       [{ ...DEFAULT_PARAMS, testManagementModule: 'mocha' }, { mocha: { suites: {} } }],
     ]
     const getTests = promisify(getTestManagementTests)

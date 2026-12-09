@@ -805,7 +805,7 @@ for (const version of versions) {
           await runScenario('parallel', 2, payloads => {
             assert.strictEqual(countRequests(payloads, SETTINGS_PATH), 1)
             assert.strictEqual(countRequests(payloads, KNOWN_TESTS_PATH), 1)
-            assert.deepStrictEqual(receiver.getTestManagementRequestModules(), ['webdriverio'])
+            assert.deepStrictEqual(receiver.getTestManagementRequestModules(), [undefined])
             assert.strictEqual(countRequests(payloads, SKIPPABLE_TESTS_PATH), 0)
             assert.strictEqual(countRequests(payloads, '/api/v2/citestcov'), 0)
 
@@ -1313,34 +1313,29 @@ for (const version of versions) {
           })
         }
 
-        for (const [label, modules] of [['empty', {}], ['null', null]]) {
-          it(`uses legacy Mocha policies when WebdriverIO modules are ${label}`, async () => {
-            receiver.setSettings({ test_management: { enabled: true } })
-            receiver.setTestManagementTestResponses([
-              modules,
-              {
-                mocha: {
-                  suites: {
-                    'test-management.e2e.js': {
-                      tests: {
-                        'WebdriverIO Test Management is disabled': { properties: { disabled: true } },
-                      },
-                    },
+        it('uses legacy Mocha policies from a single Test Management request', async () => {
+          receiver.setSettings({ test_management: { enabled: true } })
+          receiver.setTestManagementTests({
+            mocha: {
+              suites: {
+                'test-management.e2e.js': {
+                  tests: {
+                    'WebdriverIO Test Management is disabled': { properties: { disabled: true } },
                   },
                 },
               },
-            ])
-
-            await runScenario('testManagement', 1, payloads => {
-              const disabled = getEvents(payloads).find(event =>
-                event.type === 'test' && event.content.meta[TEST_NAME].endsWith('is disabled')
-              )
-              assert.deepStrictEqual(receiver.getTestManagementRequestModules(), ['webdriverio', 'mocha'])
-              assert.strictEqual(disabled.content.meta[TEST_STATUS], 'skip')
-              assert.strictEqual(disabled.content.meta[TEST_MANAGEMENT_IS_DISABLED], 'true')
-            }, {}, 1)
+            },
           })
-        }
+
+          await runScenario('testManagement', 1, payloads => {
+            const disabled = getEvents(payloads).find(event =>
+              event.type === 'test' && event.content.meta[TEST_NAME].endsWith('is disabled')
+            )
+            assert.deepStrictEqual(receiver.getTestManagementRequestModules(), [undefined])
+            assert.strictEqual(disabled.content.meta[TEST_STATUS], 'skip')
+            assert.strictEqual(disabled.content.meta[TEST_MANAGEMENT_IS_DISABLED], 'true')
+          }, {}, 1)
+        })
 
         it('applies disabled, quarantined, and attempt-to-fix policies', async () => {
           receiver.setSettings({
@@ -1350,6 +1345,15 @@ for (const version of versions) {
             },
           })
           receiver.setTestManagementTests({
+            mocha: {
+              suites: {
+                'test-management.e2e.js': {
+                  tests: {
+                    'WebdriverIO Test Management is disabled': { properties: { quarantined: true } },
+                  },
+                },
+              },
+            },
             webdriverio: {
               suites: {
                 'test-management.e2e.js': {
@@ -1386,7 +1390,7 @@ for (const version of versions) {
             const allFailed = tests.filter(test => test.meta[TEST_NAME].endsWith('fails every attempt to fix'))
             const mixed = tests.filter(test => test.meta[TEST_NAME].endsWith('has mixed attempt to fix results'))
 
-            assert.deepStrictEqual(receiver.getTestManagementRequestModules(), ['webdriverio'])
+            assert.deepStrictEqual(receiver.getTestManagementRequestModules(), [undefined])
             assert.strictEqual(session.meta[TEST_MANAGEMENT_ENABLED], 'true')
             assert.strictEqual(disabled.meta[TEST_STATUS], 'skip')
             assert.strictEqual(disabled.meta[TEST_FINAL_STATUS], 'skip')
