@@ -43,6 +43,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/node/latest
       - uses: ./.github/actions/install
+        with:
+          prepare-tracer-config: 'false'
       - run: npm run lint
 
   lint-windows:
@@ -51,6 +53,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/node/latest
       - uses: ./.github/actions/install
+        with:
+          prepare-tracer-config: 'false'
       - run: npm run lint
 
   lint-editorconfig:
@@ -65,6 +69,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/node/latest
       - uses: ./.github/actions/install
+        with:
+          prepare-tracer-config: 'false'
       - run: npm run test:release
       - run: npm run test:scripts
 
@@ -161,6 +167,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/node/latest
       - uses: ./.github/actions/install
+        with:
+          prepare-tracer-config: 'false'
       - run: npm run type:doc:test
       - run: npm run type:doc:build
 
@@ -170,6 +178,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/node/latest
       - uses: ./.github/actions/install
+        with:
+          prepare-tracer-config: 'false'
       - run: npm run type:check:ci
 
   # TODO: Remove need for `npm show` before re-enabling to avoid rate limit errors.
