@@ -263,10 +263,14 @@ class PlaywrightPlugin extends CiPlugin {
       }
 
       if (this.pendingTestFinishes > 0) {
-        this.#finishPendingTestFinishes = () => this.tracer._exporter.flush(onDone)
+        this.#finishPendingTestFinishes = () => {
+          this.#clearPathCaches()
+          this.tracer._exporter.flush(onDone)
+        }
         finishSession(noop)
       } else {
         finishSession(onDone)
+        this.#clearPathCaches()
       }
     })
 
@@ -908,6 +912,13 @@ class PlaywrightPlugin extends CiPlugin {
       })
     }
     return true
+  }
+
+  #clearPathCaches () {
+    this.#cachedRootDir = undefined
+    this.#suitePathByAbsolutePath.clear()
+    this.#cachedRepositoryRoot = undefined
+    this.#sourcePathByAbsolutePath.clear()
   }
 
   // TODO: this runs both in worker and main process (main process: skipped tests that do not go through _runTest)
