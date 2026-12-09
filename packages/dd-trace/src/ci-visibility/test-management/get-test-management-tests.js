@@ -18,6 +18,7 @@ const { createApiRequestRoute } = require('../requests/route')
 const {
   buildCacheKey,
   getApiRequestCacheScope,
+  isCacheEnabled,
   writeToCache,
   withCache,
 } = require('../requests/fs-cache')
@@ -145,7 +146,7 @@ function getTestManagementTests (params, done) {
     return done(new Error('Test management tests were not fetched because Datadog API key is not defined.'))
   }
 
-  const cacheKey = buildTestManagementCacheKey(params)
+  const cacheKey = isCacheEnabled() ? buildTestManagementCacheKey(params) : null
 
   withCache(cacheKey, (activeCacheKey, cb) => {
     fetchFromApi({

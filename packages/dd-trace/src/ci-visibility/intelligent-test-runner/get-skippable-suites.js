@@ -277,7 +277,7 @@ function getSkippableSuites (params, done) {
   }
 
   const shouldConsiderLineCoverage = Boolean(isCoverageReportUploadEnabled && isLineCoverageSupported)
-  const cacheKey = buildSkippableSuitesCacheKey(params)
+  const cacheKey = isCacheEnabled() ? buildSkippableSuitesCacheKey(params) : null
 
   withCache(cacheKey, (activeCacheKey, cb) => {
     fetchFromApi({

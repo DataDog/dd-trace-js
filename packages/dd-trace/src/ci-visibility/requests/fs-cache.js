@@ -1,6 +1,6 @@
 'use strict'
 
-const { createHash, randomUUID } = require('node:crypto')
+const { createHash, createHmac, randomUUID } = require('node:crypto')
 const fs = require('node:fs')
 const { hostname, tmpdir } = require('node:os')
 const path = require('node:path')
@@ -195,11 +195,15 @@ function getCiRunScope (env) {
 function getApiRequestCacheScope ({ url, isEvpProxy, evpProxyPrefix } = {}) {
   const normalizedUrl = typeof url === 'string' ? url : url?.href || ''
   const useEvpProxy = Boolean(isEvpProxy)
-  let apiKeyHash = ''
+  let apiKeyScope = ''
   if (!useEvpProxy) {
     const apiKey = getConfig().DD_API_KEY
     if (apiKey !== undefined) {
-      apiKeyHash = createHash('sha256').update(String(apiKey)).digest('hex').slice(0, 16)
+      // Derive a domain-separated cache scope tag using the high-entropy API key as an HMAC key.
+      apiKeyScope = createHmac('sha256', String(apiKey))
+        .update(CACHE_DIR_PREFIX)
+        .digest('hex')
+        .slice(0, 16)
     }
   }
   return [
@@ -207,7 +211,7 @@ function getApiRequestCacheScope ({ url, isEvpProxy, evpProxyPrefix } = {}) {
     normalizedUrl,
     useEvpProxy,
     evpProxyPrefix || '',
-    apiKeyHash,
+    apiKeyScope,
     getCiRunScope(),
   ]
 }
