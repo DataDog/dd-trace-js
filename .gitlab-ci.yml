@@ -49,7 +49,9 @@ include:
   - project: "DataDog/apm-reliability/apm-sdks-benchmarks"
     file: ".gitlab/ci-node-hapi-redis-parallel.yml"
     ref: "main"
-  # Manual, allowed-to-fail Speedlab macrobenchmarks measuring this pipeline's commit.
+  # Speedlab macrobenchmarks measuring this pipeline's commit; allowed to fail, started per
+  # the workflow:rules below.
+  # See .gitlab/benchmarks/README.md.
   - project: "DataDog/apm-reliability/speedlab"
     file: ".gitlab/ci-sdk-node-express-realworld.yml"
     ref: "a66a5d18ef5669bbd6ec100dfac7a0d2a583734b"
@@ -63,6 +65,15 @@ include:
       stage: benchmarks
       speedlab_ref: "a66a5d18ef5669bbd6ec100dfac7a0d2a583734b"
 
+# Every pipeline is still created: the rules after the release tag rule only set the
+# Speedlab run variables. Speedlab macrobenchmark cadence:
+# - master schedule (daily) and vX.Y.Z-proposal branches: all benchmark jobs start.
+# - other master pipelines: speedlab-node-express-realworld starts; the rest stay manual.
+# - anything else (PRs, merge queue, v*.x, tags): manual.
+# Pipeline variables override these: a pipeline run with SPEEDLAB_RUN=true starts the jobs
+# on any branch. On master it still gets the SPEEDLAB_RUN_JOBS subset below unless
+# SPEEDLAB_RUN_JOBS is also set (e.g. /.*/).
+# See .gitlab/benchmarks/README.md.
 workflow:
   auto_cancel:
     on_new_commit: interruptible
@@ -70,6 +81,16 @@ workflow:
     - if: $CI_COMMIT_TAG =~ /^v?[0-9]+\.[0-9]+\.[0-9]+$/
       variables:
         DANGEROUSLY_SKIP_SHARED_PIPELINE_TESTS: "true"
+    - if: $CI_COMMIT_BRANCH == "master" && $CI_PIPELINE_SOURCE == "schedule"
+      variables:
+        SPEEDLAB_RUN: "true"
+    - if: $CI_COMMIT_BRANCH =~ /^v[0-9]+\.[0-9]+\.[0-9]+-proposal$/
+      variables:
+        SPEEDLAB_RUN: "true"
+    - if: $CI_COMMIT_BRANCH == "master"
+      variables:
+        SPEEDLAB_RUN: "true"
+        SPEEDLAB_RUN_JOBS: /^speedlab-node-express-realworld$/
     - when: always
 
 variables:
