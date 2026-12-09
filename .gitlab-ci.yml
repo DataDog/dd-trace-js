@@ -129,4 +129,5 @@ requirements_json_test:
 generate-supported-versions:
   before_script:
     # Keep lifecycle scripts enabled to build the vendored bundle used by the generator.
-    - npm exec --yes --package=bun -- bun install --frozen-lockfile
+    - BUN_VERSION=$(node -p "require('./package.json').devDependencies.bun")
+    - npm exec --yes --package="bun@$BUN_VERSION" -- bun install --frozen-lockfile
