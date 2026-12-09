@@ -276,13 +276,16 @@ describe('findScriptFromPartialPath', function () {
      * match the whole path.
      *
      * @param {object[]} scripts - The `Debugger.scriptParsed` event parameters of each script
-     * @param {string[]} [sources] - The `sources` of the source map of each script that has one
+     * @param {string[] | Record<string, string[]>} [sources] - The `sources` of every source map, or of each source map
+     *   by its URL
      * @returns {object} - The state module
      */
     function createState (scripts, sources = []) {
       return proxyquire('../../../src/debugger/devtools_client/state', {
         './source-maps': {
-          loadSourceMapSync: () => ({ sources }),
+          loadSourceMapSync: (url, sourceMapURL) => ({
+            sources: Array.isArray(sources) ? sources : sources[sourceMapURL],
+          }),
         },
         './session': {
           '@noCallThru': true,
@@ -320,6 +323,7 @@ describe('findScriptFromPartialPath', function () {
       ])
 
       assert.strictEqual(state.findScriptFromPartialPath(url)?.scriptId, 'script-id')
+      assert.strictEqual(state.findScriptFromPartialPath(url.toUpperCase())?.scriptId, 'script-id')
     })
 
     it('should match a script by the host of its UNC file URL', function () {
@@ -367,11 +371,27 @@ describe('findScriptFromPartialPath', function () {
     })
 
     it('should prefer a source whose literal path matches over one whose decoded path does', function () {
-      const state = createState([
+      // `src/a%2520b.ts` decodes to the literal path of the other source
+      const sameMap = createState([
         { scriptId: 'script-id', url: 'file:///app/index.js', sourceMapURL: 'index.js.map' },
       ], ['src/a%2520b.ts', 'src/a%20b.ts'])
+      const laterMap = createState([
+        { scriptId: 'decoded', url: 'file:///app/a.js', sourceMapURL: 'a.js.map' },
+        { scriptId: 'literal', url: 'file:///app/b.js', sourceMapURL: 'b.js.map' },
+      ], { 'a.js.map': ['src/a%2520b.ts'], 'b.js.map': ['src/a%20b.ts'] })
 
-      assert.strictEqual(state.findScriptFromPartialPath('src/a%20b.ts')?.source, 'src/a%20b.ts')
+      assert.strictEqual(sameMap.findScriptFromPartialPath('src/a%20b.ts')?.source, 'src/a%20b.ts')
+      assert.strictEqual(laterMap.findScriptFromPartialPath('src/a%20b.ts')?.scriptId, 'literal')
+    })
+
+    it('should prefer the shorter path of a source over a longer script path when the two tie', function () {
+      // Compare the source's own path, not the long URL of the chunk it was bundled into
+      const state = createState([
+        { scriptId: 'source', url: 'file:///app/.next/server/chunks/ssr/[root]__0a1b2c._.js', sourceMapURL: 'x.map' },
+        { scriptId: 'dependency', url: 'file:///app/node_modules/x/src/index.ts' },
+      ], ['../../../../src/index.ts'])
+
+      assert.strictEqual(state.findScriptFromPartialPath('src/index.ts')?.scriptId, 'source')
     })
 
     it('should resolve a source with backslashes', function () {

@@ -26,6 +26,7 @@ const log = require('./log')
  */
 
 const WINDOWS_DRIVE_LETTER_REGEX = /[a-zA-Z]/
+const FILE_URL_REGEX = /^file:/i
 
 const loadedScripts = []
 const scriptUrls = new Map()
@@ -52,14 +53,15 @@ module.exports = {
     if (!path) return null // This shouldn't happen, but better safe than sorry
 
     // Script file paths are decoded, so a probe given as a file URL has to be decoded too
-    if (path.startsWith('file:')) path = decodePath(path)
+    if (FILE_URL_REGEX.test(path)) path = decodePath(path)
     path = path.toLowerCase()
 
     const bestMatch = { url: null, scriptId: null, sourceMapURL: null, source: null }
     let maxMatchLength = -1
     let bestFilePathLength = 0
+    let bestIsDecoded = false
 
-    for (const { filePath, url, scriptId, sourceMapURL, source } of loadedScripts) {
+    for (const { filePath, decoded, url, scriptId, sourceMapURL, source } of loadedScripts) {
       let i = filePath.length - 1
       let j = path.length - 1
       let matchLength = 0
@@ -108,10 +110,14 @@ module.exports = {
       // If we found a valid match and it's better than our previous best
       if (atBoundary && (
         lastBoundaryPos > maxMatchLength ||
-        (lastBoundaryPos === maxMatchLength && filePath.length < bestFilePathLength) // Prefer shorter paths
+        (lastBoundaryPos === maxMatchLength && (
+          filePath.length < bestFilePathLength || // Prefer shorter paths
+          (filePath.length === bestFilePathLength && bestIsDecoded && !decoded) // Then literal over decoded paths
+        ))
       )) {
         maxMatchLength = lastBoundaryPos
         bestFilePathLength = filePath.length
+        bestIsDecoded = decoded
         bestMatch.url = url
         bestMatch.scriptId = scriptId
         bestMatch.sourceMapURL = sourceMapURL
@@ -154,7 +160,7 @@ module.exports = {
           if (original.source && original.line !== null) {
             // Convert source map source path to absolute file path. Decode the directory and the source separately,
             // so a `%` that doesn't start an escape sequence in one doesn't keep the other encoded.
-            const dir = posix.dirname(decodePath(new URL(sourceMapInfo.url).pathname))
+            const dir = decodePath(posix.dirname(new URL(sourceMapInfo.url).pathname))
             fileName = resolveSource(dir, decodePath(original.source))
             lineNumber = original.line
             columnNumber = original.column ?? columnNumber
@@ -200,7 +206,7 @@ session.on('Debugger.scriptParsed', ({ params }) => {
         url: params.url,
         sourceMapURL: params.sourceMapURL,
       })
-      const dir = posix.dirname(decodePath(new URL(params.url).pathname))
+      const dir = decodePath(posix.dirname(new URL(params.url).pathname))
       let sources
       try {
         sources = loadSourceMapSync(params.url, params.sourceMapURL).sources
@@ -214,13 +220,11 @@ session.on('Debugger.scriptParsed', ({ params }) => {
         return
       }
       const { url, scriptId, sourceMapURL } = params
-      // Some bundlers, such as Turbopack, percent-encode sources. Others, such as webpack, write them as is. Match
-      // both, but add the decoded aliases last, so a source whose literal path matches a probe wins a tie.
-      let aliases
       for (const source of sources) {
         // TODO: Take source map `sourceRoot` into account?
         const script = {
           filePath: `file://${resolveSource(dir, source)}`,
+          decoded: false,
           url,
           scriptId,
           sourceMapURL,
@@ -233,18 +237,16 @@ session.on('Debugger.scriptParsed', ({ params }) => {
           source: normalize(source),
         }
         loadedScripts.push(script)
-        const decoded = decodePath(source)
-        if (decoded !== source) {
-          aliases ??= []
-          aliases.push({ ...script, filePath: `file://${resolveSource(dir, decoded)}` })
+        // Some bundlers, such as Turbopack, percent-encode sources. Others, such as webpack, write them as is. Match
+        // both, but prefer the literal path when the two tie.
+        const decodedSource = decodePath(source)
+        if (decodedSource !== source) {
+          loadedScripts.push({ ...script, filePath: `file://${resolveSource(dir, decodedSource)}`, decoded: true })
         }
-      }
-      if (aliases !== undefined) {
-        for (const alias of aliases) loadedScripts.push(alias)
       }
     } else {
       const { url, scriptId, sourceMapURL } = params
-      loadedScripts.push({ filePath: decodePath(url), url, scriptId, sourceMapURL, source: undefined })
+      loadedScripts.push({ filePath: decodePath(url), decoded: false, url, scriptId, sourceMapURL, source: undefined })
     }
 
     if (reEvaluateProbesTimer === null) {
