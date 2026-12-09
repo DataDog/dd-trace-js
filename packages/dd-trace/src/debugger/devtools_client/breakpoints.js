@@ -364,12 +364,20 @@ async function reEvaluateProbe (probe) {
 
   if (probe.scriptId !== script?.scriptId) {
     log.debug('[debugger:devtools_client] Better match found for probe %s, re-evaluating', probe.id)
-    if (probeToLocation.has(probe.id)) {
-      await removeBreakpoint(probe, true)
+    const wasInstalled = probeToLocation.has(probe.id)
+    try {
+      if (wasInstalled) await removeBreakpoint(probe, true)
+      // TODO: Revisit diagnostic status handling for probes that recover during re-evaluation. A probe can initially
+      // report ERROR because no script matched, then attach successfully here without reporting INSTALLED.
+      await addBreakpoint(probe, probe.samplingIndex)
+    } catch (err) {
+      if (wasInstalled) {
+        // The probe is no longer attached anywhere, and nothing else would remove the state it kept to be re-added
+        samplingIndexToProbe.delete(probe.samplingIndex)
+        await removeProbeFromSampler(probe)
+      }
+      throw err
     }
-    // TODO: Revisit diagnostic status handling for probes that recover during re-evaluation. A probe can initially
-    // report ERROR because no script matched, then attach successfully here without reporting INSTALLED.
-    await addBreakpoint(probe, probe.samplingIndex)
   }
 }
 

@@ -315,6 +315,33 @@ describe('breakpoints', function () {
         assert.strictEqual(stateMock.samplingIndexToProbe.get(1)?.id, 'probe-2')
       })
 
+      it('should remove the sampler state of a probe that fails to be re-added for a better script', async function () {
+        await addProbe()
+        await addProbe({ id: 'probe-2', where: { sourceFile: 'test2.js', lines: ['20'] } })
+        sessionMock.post.resetHistory()
+        const cause = new Error('inspector failure')
+        stateMock.findScriptFromPartialPath.callsFake((path) => ({
+          url: `file:///path/to/better/${path}`,
+          scriptId: path === 'test.js' ? 'script-2' : 'script-1',
+          sourceMapURL: null,
+          source: null,
+        }))
+        sessionMock.post.callsFake((method, { location } = {}) => {
+          if (method === 'Debugger.setBreakpoint') return Promise.reject(cause)
+          return Promise.resolve({})
+        })
+
+        scriptLoadingStabilizedCallback()
+        await setImmediatePromise()
+
+        sinon.assert.calledWith(sessionMock.post, 'Runtime.evaluate', {
+          expression: removeProbeExpression('probe-1', 0),
+        })
+        assert.strictEqual(stateMock.samplingIndexToProbe.has(0), false)
+        assert.strictEqual(stateMock.samplingIndexToProbe.get(1)?.id, 'probe-2', 'should not affect other probes')
+        sinon.assert.calledWith(logMock.error, '[debugger:devtools_client] Error re-evaluating probe %s', 'probe-1')
+      })
+
       it('should give a probe that is added again after being removed a new sampling index', async function () {
         await addProbe()
         await breakpoints.removeBreakpoint({ id: 'probe-1' })
