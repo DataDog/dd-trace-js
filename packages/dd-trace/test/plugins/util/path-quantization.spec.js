@@ -105,6 +105,11 @@ describe('plugins/util/path-quantization', () => {
     it('replaces a segment that is still special once decoded', () => {
       assert.strictEqual(quantizePath('/search/hello%20world'), '/search/*')
       assert.strictEqual(quantizePath('/articles/caf%C3%A9'), '/articles/*')
+      assert.strictEqual(quantizePath('/users/%31%32%33'), '/users/*')
+    })
+
+    it('decodes later escapes after replacing a segment with an invalid prefix', () => {
+      assert.strictEqual(quantizePath('/api/v12x%41/%76%32/%68ealth'), '/api/*/v2/health')
     })
 
     it('replaces segments containing invalid escapes', () => {

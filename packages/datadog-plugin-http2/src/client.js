@@ -51,11 +51,14 @@ class Http2ClientPlugin extends ClientPlugin {
       ? `${sessionDetails.protocol}//REDACTED:REDACTED@${sessionDetails.host}:${sessionDetails.port}`
       : base
     const otelUri = sessionDetails.hasAuth ? `${otelBase}${pathname}` : uri
-    const classicConnect = method === 'CONNECT' && headers[HTTP2_HEADER_PROTOCOL] === undefined
-    const resourcePath = requestPath === undefined && classicConnect ? '' : pathname
-    const resource = otelSemantics
-      ? otelHttpResourceName(method)
-      : clientResourceName(method, resourcePath, this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE)
+    let resource = method
+    if (otelSemantics) {
+      resource = otelHttpResourceName(method)
+    } else if (this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE) {
+      const classicConnect = requestPath === undefined && method === 'CONNECT' &&
+        headers[HTTP2_HEADER_PROTOCOL] === undefined
+      resource = clientResourceName(method, classicConnect ? '' : pathname, true)
+    }
 
     const store = storage('legacy').getStore()
     const childOf = store && allowed ? store.span : null

@@ -1,5 +1,6 @@
 'use strict'
 
+const assert = require('node:assert/strict')
 const { once } = require('node:events')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
@@ -59,6 +60,36 @@ describe('Plugin', () => {
 
             request(port, '/users/123').on('error', done)
           })
+        })
+
+        it('lets standard header handling read the CONNECT protocol', async () => {
+          const port = await new Promise(resolve => {
+            appListener = server(resolve)
+          })
+          const session = http2.connect(`http://localhost:${port}`)
+          let protocolReads = 0
+          let headerReads = 0
+          try {
+            const trace = agent.assertFirstTraceSpan({ resource: 'CONNECT' })
+            const req = session.request({
+              ':method': 'CONNECT',
+              ':authority': 'example.test:443',
+              get ':protocol' () {
+                protocolReads++
+                return undefined
+              },
+              get 'x-test-header' () {
+                headerReads++
+                return 'test'
+              },
+            })
+            req.resume()
+            req.end()
+            await Promise.all([trace, once(req, 'end')])
+            assert.strictEqual(protocolReads, headerReads)
+          } finally {
+            session.destroy()
+          }
         })
       })
 

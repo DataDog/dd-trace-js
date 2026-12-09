@@ -1,6 +1,8 @@
 'use strict'
 
+const assert = require('node:assert/strict')
 const { once } = require('node:events')
+const { readFileSync } = require('node:fs')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
 
@@ -137,6 +139,44 @@ describe('Plugin', () => {
               const trace = agent.assertFirstTraceSpan({ resource: 'CONNECT' })
               const connection = client.connect({ path: 'example.test:443' }).then(({ socket }) => socket.destroy())
               await Promise.all([trace, connection])
+            } finally {
+              await client.close()
+            }
+          })
+
+          it('uses the method alone when Undici supplies a default path for HTTP/2 CONNECT', async function () {
+            // Undici 5.26.0 stopped sending :path for HTTP/2 CONNECT.
+            if (!satisfies(resolvedVersion, '>=5.26.0')) {
+              this.skip()
+              return
+            }
+
+            const key = readFileSync(require.resolve('../../datadog-plugin-http2/test/ssl/test.key'))
+            const cert = readFileSync(require.resolve('../../datadog-plugin-http2/test/ssl/test.crt'))
+            appListener = require('node:http2').createSecureServer({ key, cert })
+            appListener.on('stream', stream => {
+              stream.respond({ ':status': 200 })
+              stream.end()
+            })
+            appListener.listen(0, 'localhost')
+            await once(appListener, 'listening')
+
+            const port = (/** @type {import('net').AddressInfo} */ (appListener.address())).port
+            const origin = `https://localhost:${port}`
+            const client = new fetch.Client(origin, { allowH2: true, connect: { rejectUnauthorized: false } })
+            try {
+              const trace = agent.assertFirstTraceSpan({ resource: 'CONNECT' })
+              const wire = once(appListener, 'stream')
+              const connection = fetch.connect(origin, { dispatcher: client }).then(({ socket }) => {
+                const closed = once(socket, 'close')
+                socket.resume()
+                socket.end()
+                return closed
+              })
+              const [, [, headers]] = await Promise.all([trace, wire, connection])
+              assert.strictEqual(headers[':method'], 'CONNECT')
+              assert.strictEqual(headers[':path'], undefined)
+              assert.strictEqual(headers[':protocol'], undefined)
             } finally {
               await client.close()
             }

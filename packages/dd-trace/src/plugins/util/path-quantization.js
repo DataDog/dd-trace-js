@@ -1,32 +1,38 @@
 'use strict'
 
 const PLACEHOLDER = '*'
+const ABSOLUTE_HTTP_TARGET = /^https?:\/\//i
 
 /**
- * Preserve ASCII letters, hyphens, underscores, and API versions such as v2.
+ * Allow letters, hyphens and underscores in static path segments.
+ *
+ * @param {number} code character code
+ */
+function isStaticPathCharacter (code) {
+  const lower = code | 32
+  return (lower >= 97 && lower <= 122) || code === 45 || code === 95
+}
+
+/**
+ * Find where a static segment or API version stops, up to the next escape.
  *
  * @param {string} path request path or decoded segment
  * @param {number} start inclusive segment start
- * @param {number} end exclusive segment end
+ * @param {number} limit exclusive scan limit
  */
-function isPreservedSegment (path, start, end) {
-  if (path.charCodeAt(start) === 118 && start + 1 < end) {
-    const next = path.charCodeAt(start + 1)
-    if (next >= 48 && next <= 57) {
-      for (let i = start + 2; i < end; i++) {
-        const code = path.charCodeAt(i)
-        if (code < 48 || code > 57) return false
-      }
-      return true
-    }
+function preservedSegmentEnd (path, start, limit) {
+  let end = start
+  for (; end < limit; end++) {
+    if (!isStaticPathCharacter(path.charCodeAt(end))) break
   }
 
-  for (let i = start; i < end; i++) {
-    const code = path.charCodeAt(i)
-    const lower = code | 32
-    if ((lower < 97 || lower > 122) && code !== 45 && code !== 95) return false
+  if (end === start + 1 && path.charCodeAt(start) === 118) {
+    for (; end < limit; end++) {
+      const code = path.charCodeAt(end)
+      if (code < 48 || code > 57) break
+    }
   }
-  return true
+  return end
 }
 
 /**
@@ -42,8 +48,8 @@ function hexValue (code) {
 }
 
 /**
- * Decode within the original segment boundary. Each non-ASCII byte or invalid
- * escape makes the segment ineligible for preservation.
+ * Decode within the original segment boundary. Stop as soon as a byte rules
+ * out preserving the segment.
  *
  * @param {string} path request path
  * @param {number} start inclusive segment start
@@ -56,11 +62,15 @@ function decodeSegment (path, start, end, escape) {
   do {
     if (escape + 2 >= end) return
     const high = hexValue(path.charCodeAt(escape + 1))
-    if (high === -1) return
+    // The preserved ASCII characters fall between '-' (0x2d) and 'z' (0x7a).
+    if (high < 2 || high > 7) return
     const low = hexValue(path.charCodeAt(escape + 2))
     if (low === -1) return
 
-    decoded += path.slice(start, escape) + String.fromCharCode(high * 16 + low)
+    const code = high * 16 + low
+    if (!isStaticPathCharacter(code) && (code < 48 || code > 57)) return
+
+    decoded += path.slice(start, escape) + String.fromCharCode(code)
     start = escape + 3
     escape = path.indexOf('%', start)
   } while (escape !== -1 && escape < end)
@@ -97,27 +107,34 @@ function quantizePath (path) {
   let start = rooted ? 1 : 0
 
   while (start < length) {
-    const slash = path.indexOf('/', start)
+    const stop = preservedSegmentEnd(path, start, escape)
+    if (stop === length) break
+    if (path.charCodeAt(stop) === 47) {
+      start = stop + 1
+      continue
+    }
+
+    const slash = path.indexOf('/', stop)
     const end = slash === -1 ? length : slash
-    let replacement
+    let replacement = PLACEHOLDER
 
     if (escape < end) {
-      const decoded = decodeSegment(path, start, end, escape)
-      replacement = decoded && isPreservedSegment(decoded, 0, decoded.length) ? decoded : PLACEHOLDER
+      if (stop === escape) {
+        const decoded = decodeSegment(path, start, end, escape)
+        if (decoded && preservedSegmentEnd(decoded, 0, decoded.length) === decoded.length) {
+          replacement = decoded
+        }
+      }
       escape = path.indexOf('%', end + 1)
       if (escape === -1) escape = length
-    } else if (start !== end && !isPreservedSegment(path, start, end)) {
-      replacement = PLACEHOLDER
     }
 
-    if (replacement !== undefined) {
-      quantized += path.slice(copyFrom, start) + replacement
-      copyFrom = end
-    }
+    quantized += path.slice(copyFrom, start) + replacement
+    copyFrom = end
     start = end + 1
   }
 
-  return quantized + path.slice(copyFrom)
+  return quantized + (copyFrom === 0 ? path : path.slice(copyFrom))
 }
 
 /**
@@ -138,14 +155,10 @@ function clientResourceName (method, path, enabled) {
     if (path === '*') return `${method} *`
     if (method === 'CONNECT') return method
 
-    // Both http:// and https:// have a slash at index 6.
-    if ((firstChar === 'h' || firstChar === 'H') && path[6] === '/') {
-      const prefix = path.slice(0, 8).toLowerCase()
-      const authorityStart = prefix.startsWith('http://') ? 7 : prefix === 'https://' ? 8 : 0
-      if (authorityStart) {
-        const pathStart = path.indexOf('/', authorityStart)
-        path = pathStart === -1 ? '/' : path.slice(pathStart)
-      }
+    if ((firstChar === 'h' || firstChar === 'H') && ABSOLUTE_HTTP_TARGET.test(path)) {
+      const authorityStart = path[4] === ':' ? 7 : 8
+      const pathStart = path.indexOf('/', authorityStart)
+      path = pathStart === -1 ? '/' : path.slice(pathStart)
     }
   }
 
