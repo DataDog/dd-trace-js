@@ -14,7 +14,7 @@ function monotonicNow () {
 
 const ciVisibilityMetrics = telemetryMetrics.manager.namespace('civisibility')
 
-const formattedTags = {
+const formattedTags = Object.assign(Object.create(null), {
   testLevel: 'event_type',
   testFramework: 'test_framework',
   errorType: 'error_type',
@@ -43,6 +43,11 @@ const formattedTags = {
   isModified: 'is_modified',
   isRetry: 'is_retry',
   retryReason: 'retry_reason',
+})
+
+const formattedFalseTags = Object.create(null)
+for (const key of Object.keys(formattedTags)) {
+  formattedFalseTags[key] = `${formattedTags[key]}:false`
 }
 
 // Transform tags dictionary to array of strings.
@@ -52,29 +57,48 @@ const formattedTags = {
  * @returns {string[]}
  */
 function formatMetricTags (tagsDictionary) {
-  return Object.keys(tagsDictionary).reduce((/** @type {string[]} */ acc, tagKey) => {
+  const keys = Object.keys(tagsDictionary)
+  const length = keys.length
+  if (length === 0) {
+    return []
+  }
+
+  /** @type {string[]} */
+  const acc = []
+  for (let i = 0; i < length; i++) {
+    const tagKey = keys[i]
+    const value = tagsDictionary[tagKey]
+
     if (tagKey === 'statusCode') {
-      const statusCode = tagsDictionary[tagKey]
-      if (statusCode) {
-        acc.push(`status_code:${statusCode}`, `error_type:${getErrorTypeFromStatusCode(statusCode)}`)
+      if (value) {
+        acc.push(`status_code:${value}`, `error_type:${getErrorTypeFromStatusCode(value)}`)
       } else if (!tagsDictionary.errorType) {
         acc.push('error_type:network')
       }
-      return acc
+      continue
     }
+
     if (tagKey === 'errorType') {
-      const errorType = tagsDictionary[tagKey]
-      if (errorType) acc.push(`error_type:${errorType}`)
-      return acc
+      if (value) {
+        acc.push(`error_type:${value}`)
+      }
+      continue
     }
-    const formattedTagKey = /** @type {string} */(formattedTags[tagKey] || tagKey)
-    if (tagsDictionary[tagKey] === true) {
-      acc.push(formattedTagKey)
-    } else if (tagsDictionary[tagKey] !== undefined && tagsDictionary[tagKey] !== null) {
-      acc.push(`${formattedTagKey}:${tagsDictionary[tagKey]}`)
+
+    if (value === undefined || value === null) {
+      continue
     }
-    return acc
-  }, [])
+
+    if (value === true) {
+      acc.push(/** @type {string} */ (formattedTags[tagKey] || tagKey))
+    } else if (value === false) {
+      acc.push(/** @type {string} */ (formattedFalseTags[tagKey] || `${tagKey}:false`))
+    } else {
+      const formattedTagKey = /** @type {string} */ (formattedTags[tagKey] || tagKey)
+      acc.push(`${formattedTagKey}:${value}`)
+    }
+  }
+  return acc
 }
 
 function incrementCountMetric (name, tags = {}, value = 1) {
