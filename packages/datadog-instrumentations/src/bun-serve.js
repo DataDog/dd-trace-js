@@ -9,6 +9,8 @@ const shimmer = require('../../datadog-shimmer')
 const requests = require('./helpers/bun-requests')
 const { channel } = require('./helpers/instrument')
 
+const absoluteUrlPrefix = /^https?:\/\/[^/]*\//
+
 const start = channel('apm:http:server:request:start')
 const exit = channel('apm:http:server:request:exit')
 const finish = channel('apm:http:server:request:finish')
@@ -59,20 +61,21 @@ function wrapOptions (options, errors, upgraded, handlers) {
   const wrapHandler = (fetch, route) => function (request, server) {
     if (!start.hasSubscribers) return fetch.apply(this, arguments)
 
-    // Malformed Host headers can produce request URLs that applications still receive but cannot be parsed.
-    const url = URL.parse(request.url)
-    if (url === null) return fetch.apply(this, arguments)
+    const rawUrl = request.url
+    const url = URL.parse(rawUrl)
     // Direct `server.fetch(request)` calls omit the server argument but still bind the server as `this`.
     const direct = server === undefined
-    const address = (server ?? this).requestIP(request)
+    const bunServer = server ?? this
+    const address = bunServer.requestIP(request)
     const headers = Object.fromEntries(request.headers)
     // Requests constructed for direct dispatch can lack the Host header that network requests always carry.
-    headers.host ??= url.host
+    headers.host ??= url?.host
     const req = {
       method: request.method,
-      url: url.pathname + url.search,
+      // Bun can prefix a request target with an authority URL.parse cannot parse.
+      url: url ? url.pathname + url.search : rawUrl.replace(absoluteUrlPrefix, '/'),
       headers,
-      socket: { encrypted: url.protocol === 'https:', remoteAddress: address?.address },
+      socket: { encrypted: (url ?? bunServer.url).protocol === 'https:', remoteAddress: address?.address },
     }
     const res = new ResponseAdapter()
     const ctx = { req, res }
@@ -130,7 +133,6 @@ function wrapOptions (options, errors, upgraded, handlers) {
 
     const fail = error => {
       errorChannel.publish({ req, error })
-      if (res.blockingResponse) return complete(res.blockingResponse)
       if (direct) {
         // Bun rethrows direct dispatch failures to the caller without invoking its error callback.
         complete()

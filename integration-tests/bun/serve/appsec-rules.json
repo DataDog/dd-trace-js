@@ -20,6 +20,24 @@
       "on_match": ["block"]
     },
     {
+      "id": "bun-block-uri",
+      "name": "Bun blocking by request target",
+      "tags": {
+        "type": "test",
+        "category": "test"
+      },
+      "conditions": [
+        {
+          "operator": "exact_match",
+          "parameters": {
+            "inputs": [{ "address": "server.request.uri.raw" }],
+            "list": ["/inspect?value=1"]
+          }
+        }
+      ],
+      "on_match": ["block"]
+    },
+    {
       "id": "bun-empty-block",
       "name": "Bun empty blocking response test",
       "tags": {
