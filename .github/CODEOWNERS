@@ -26,6 +26,9 @@
 /packages/dd-trace/test/fixtures/esm/ @DataDog/lang-platform-js
 
 # AppSec
+/.agents/skills/appsec/ @DataDog/asm-js
+/.claude/skills/appsec @DataDog/asm-js
+/.cursor/skills/appsec @DataDog/asm-js
 /benchmark/sirun/appsec/ @DataDog/asm-js
 /benchmark/sirun/appsec-waf/ @DataDog/asm-js
 /benchmark/sirun/appsec-iast/ @DataDog/asm-js
@@ -599,6 +602,7 @@
 /docs/test.ts @DataDog/apm-idm-js
 /index.d.ts @DataDog/apm-sdk-capabilities @DataDog/apm-idm-js
 /index.d.v*.ts @DataDog/apm-sdk-capabilities @DataDog/apm-idm-js
+/packages/dd-trace/test/types-v5-parity.spec.js @DataDog/apm-sdk-capabilities @DataDog/apm-idm-js
 /.gitlab/benchmarks/ @DataDog/lang-platform-js @DataDog/ecosystems-performance
 /eslint-rules/* @DataDog/apm-sdk-capabilities @DataDog/lang-platform-js
 /ext/exporters.* @DataDog/apm-idm-js @DataDog/ci-app-libraries @DataDog/lang-platform-js

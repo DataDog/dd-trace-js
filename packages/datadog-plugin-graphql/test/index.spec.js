@@ -412,6 +412,7 @@ describe('Plugin', () => {
           schema.getType('Input').parseValue = () => ({ value: 'coerced' })
           let resource
           let inputRef
+          let rawVariablesRef
 
           schema.getQueryType().getFields().outer.resolve = (source, args) => {
             resource = new AsyncResource('graphql-test', { requireManualDestroy: true })
@@ -421,15 +422,21 @@ describe('Plugin', () => {
 
           function abandonExecution () {
             const contextValue = {}
-            graphql.execute({ schema, document, contextValue, variableValues: { input: 'raw' } })
+            const variableValues = { input: 'raw' }
+            rawVariablesRef = new WeakRef(variableValues)
+            graphql.execute({ schema, document, contextValue, variableValues })
             return new WeakRef(contextValue)
           }
 
           const contextRef = abandonExecution()
           try {
             assert.ok(resource)
-            const collected = await Promise.all([waitForCollection(contextRef), waitForCollection(inputRef)])
-            assert.deepStrictEqual(collected, [true, true])
+            const collected = await Promise.all([
+              waitForCollection(contextRef),
+              waitForCollection(inputRef),
+              waitForCollection(rawVariablesRef),
+            ])
+            assert.deepStrictEqual(collected, [true, true, true])
           } finally {
             resource?.emitDestroy()
           }

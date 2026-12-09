@@ -1,6 +1,7 @@
 'use strict'
 const { DsmPathwayCodec, getSizeOrZero, PATHWAY_FIELD_BYTES } = require('../../../dd-trace/src/datastreams')
 const log = require('../../../dd-trace/src/log')
+const { exceedsUtf8ByteLimit } = require('../../../dd-trace/src/util')
 const BaseAwsSdkPlugin = require('../base')
 
 function recordDataAsString (data) {
@@ -181,10 +182,23 @@ class Kinesis extends BaseAwsSdkPlugin {
     if (!response || !response.Records || !response.Records[0]) return
 
     const record = response.Records[0]
+    if (record.Data == null) return
+
+    let decodedData
+    try {
+      const stringData = recordDataAsString(record.Data)
+      if (stringData[0] !== '{') {
+        return
+      }
+      decodedData = JSON.parse(stringData)
+    } catch {
+      // Non-JSON record: carries no injected trace context.
+      return
+    }
+
+    if (!decodedData) return
 
     try {
-      const decodedData = JSON.parse(recordDataAsString(record.Data))
-
       return {
         maybeChildOf: this.tracer.extract('text_map', decodedData._datadog),
         parsedAttributes: decodedData._datadog,
@@ -300,10 +314,8 @@ class Kinesis extends BaseAwsSdkPlugin {
     let serialized = JSON.stringify(parsedData)
     const reservedBytes = dsmEnabled ? PATHWAY_FIELD_BYTES : 0
     const partitionKeyBytes = Buffer.byteLength(params.PartitionKey ?? '', 'utf8')
-    if (
-      Buffer.byteLength(serialized, 'utf8') + partitionKeyBytes + reservedBytes >
-      KINESIS_DEFAULT_MAX_RECORD_BYTES
-    ) {
+    const maxDataBytes = KINESIS_DEFAULT_MAX_RECORD_BYTES - partitionKeyBytes - reservedBytes
+    if (exceedsUtf8ByteLimit(serialized, maxDataBytes)) {
       log.info('Payload size too large to pass context')
       return
     }

@@ -1,6 +1,10 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { cp, readFile, rename, writeFile } = require('node:fs/promises')
+const { join } = require('node:path')
+
+const { sandboxCwd } = require('../helpers')
 const { setup } = require('./utils')
 
 describe('Dynamic Instrumentation', function () {
@@ -55,6 +59,46 @@ describe('Dynamic Instrumentation', function () {
           const topFrame = stack[0]
           assert.match(topFrame.fileName, /minify\.js$/, 'Top frame should reference original minified source file')
           assert.strictEqual(topFrame.lineNumber, 9, 'Top frame should have original line number')
+
+          done()
+        })
+
+        t.agent.addRemoteConfig(t.rcConfig)
+      })
+    })
+
+    describe('Literal percent escape in a map filename under a directory with a space', function () {
+      const t = setup({
+        // The probe targets the source file by its path in the repository, which only shares a suffix with the
+        // deployed path
+        testApp: 'target-app/with space/source-map-support/typescript.js',
+        testAppSource: 'target-app/source-map-support/typescript.ts',
+      })
+
+      before(async function () {
+        // Create the directory in the sandbox only, as a space in a committed path is a hazard for tooling
+        const targetApp = join(sandboxCwd(), 'debugger', 'target-app')
+        const deployed = join(targetApp, 'with space', 'source-map-support')
+        await cp(join(targetApp, 'source-map-support'), deployed, { recursive: true })
+        await rename(join(deployed, 'typescript.js.map'), join(deployed, 'typescript%20v1.js.map'))
+        const scriptPath = join(deployed, 'typescript.js')
+        const script = await readFile(scriptPath, 'utf8')
+        await writeFile(scriptPath, script.replace('sourceMappingURL=typescript.js.map',
+          'sourceMappingURL=typescript%20v1.js.map'))
+      })
+
+      beforeEach(() => { t.triggerBreakpoint() })
+
+      it('should support source maps', function (done) {
+        t.agent.on('debugger-input', ({ payload: [{ debugger: { snapshot: { probe: { location }, stack } } }] }) => {
+          assert.deepStrictEqual(location, {
+            file: 'target-app/source-map-support/typescript.ts',
+            lines: ['11'],
+          })
+
+          const topFrame = stack[0]
+          assert.match(topFrame.fileName, /typescript\.ts$/, 'Top frame should reference original TypeScript file')
+          assert.strictEqual(topFrame.lineNumber, 11, 'Top frame should have original line number')
 
           done()
         })

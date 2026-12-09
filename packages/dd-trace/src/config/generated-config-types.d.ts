@@ -14,6 +14,7 @@ export interface GeneratedConfig {
     DD_AI_GUARD_ENDPOINT: string | undefined;
     DD_AI_GUARD_MAX_CONTENT_SIZE: number;
     DD_AI_GUARD_MAX_MESSAGES_LENGTH: number;
+    DD_AI_GUARD_MCP_ENABLED: boolean;
     DD_AI_GUARD_REDACTION_ENABLED: boolean;
     DD_AI_GUARD_TIMEOUT: number;
   };
@@ -66,10 +67,13 @@ export interface GeneratedConfig {
       };
     };
   };
-  dbm: {
-    injectSqlBaseHash: boolean;
+  dataStreams: {
+    DD_DATA_STREAMS_ENABLED: boolean;
   };
-  dbmPropagationMode: "disabled" | "service" | "full" | "dynamic_service";
+  dbm: {
+    DD_DBM_INJECT_SQL_BASEHASH: boolean;
+    DD_DBM_PROPAGATION_MODE: "disabled" | "service" | "full" | "dynamic_service";
+  };
   DD_ACTION_EXECUTION_ID: string | undefined;
   DD_AGENTLESS_ENABLED: boolean;
   DD_AGENTLESS_LOG_SUBMISSION_ENABLED: boolean;
@@ -420,10 +424,9 @@ export interface GeneratedConfig {
   DD_TRACE_X_DATADOG_TAGS_MAX_LENGTH: number;
   DD_VITEST_WORKER: string | undefined;
   dogstatsd: {
-    hostname: string;
-    port: string | number;
+    DD_DOGSTATSD_HOST: string;
+    DD_DOGSTATSD_PORT: number;
   };
-  dsmEnabled: boolean;
   dynamicInstrumentation: {
     DD_DYNAMIC_INSTRUMENTATION_CAPTURE_TIMEOUT_MS: number;
     DD_DYNAMIC_INSTRUMENTATION_ENABLED: boolean;
@@ -502,7 +505,9 @@ export interface GeneratedConfig {
   logInjection: boolean;
   logLevel: "debug" | "info" | "warn" | "error";
   mcp: {
-    DD_MCP_CAPTURE_INTENT: boolean;
+    DD_MCP_CAPTURE_INTENT: boolean | undefined;
+    DD_MCP_DISTRIBUTED_TRACING: boolean;
+    DD_MCP_ENRICHMENT_ENABLED: boolean;
   };
   middlewareTracingEnabled: boolean;
   openai: {
@@ -553,7 +558,6 @@ export interface GeneratedConfig {
     DD_PROFILING_ENABLED: 'true' | 'false' | 'auto';
   };
   protocolVersion: string;
-  rateLimit: number;
   remoteConfig: {
     DD_REMOTE_CONFIGURATION_ENABLED: boolean;
     pollInterval: number;
@@ -569,15 +573,18 @@ export interface GeneratedConfig {
     native: boolean;
   };
   runtimeMetricsRuntimeId: boolean;
-  sampleRate: number | undefined;
-  samplingRules: import('../../../../index').SamplingRule[];
+  sampling: {
+    DD_SPAN_SAMPLING_RULES: import('../../../../index').SpanSamplingRule[] | undefined;
+    DD_TRACE_RATE_LIMIT: number;
+    DD_TRACE_SAMPLE_RATE: number | undefined;
+    DD_TRACE_SAMPLING_RULES: import('../../../../index').SamplingRule[];
+  };
   service: string;
   serviceMapping: Record<string, string>;
   site: string;
   spanAttributeSchema: "v0" | "v1";
   spanComputePeerService: boolean;
   spanRemoveIntegrationFromService: boolean;
-  spanSamplingRules: import('../../../../index').SpanSamplingRule[] | undefined;
   startupLogs: boolean;
   stats: {
     DD_TRACE_STATS_COMPUTATION_ENABLED: boolean;
@@ -614,7 +621,7 @@ export interface GeneratedConfig {
     DD_CIVISIBILITY_TEST_COMMAND: string | undefined;
     DD_CIVISIBILITY_TEST_MODULE_ID: string | undefined;
     DD_CIVISIBILITY_TEST_SESSION_ID: string | undefined;
-    DD_CODE_COVERAGE_FLAGS: string | undefined;
+    DD_CODE_COVERAGE_FLAGS: string[] | undefined;
     DD_TEST_EARLY_FLAKE_DETECTION_RETRY_COUNT: number | undefined;
     DD_TEST_FAILED_TEST_REPLAY_ENABLED: boolean;
     DD_TEST_FAILURE_SCREENSHOTS_ENABLED: boolean;
@@ -663,6 +670,7 @@ export interface GeneratedEnvVarConfig {
   DD_AI_GUARD_ENDPOINT: string | undefined;
   DD_AI_GUARD_MAX_CONTENT_SIZE: number;
   DD_AI_GUARD_MAX_MESSAGES_LENGTH: number;
+  DD_AI_GUARD_MCP_ENABLED: boolean;
   DD_AI_GUARD_REDACTION_ENABLED: boolean;
   DD_AI_GUARD_TIMEOUT: number;
   DD_API_KEY: string | undefined;
@@ -725,7 +733,7 @@ export interface GeneratedEnvVarConfig {
   DD_CIVISIBILITY_TEST_COMMAND: string | undefined;
   DD_CIVISIBILITY_TEST_MODULE_ID: string | undefined;
   DD_CIVISIBILITY_TEST_SESSION_ID: string | undefined;
-  DD_CODE_COVERAGE_FLAGS: string | undefined;
+  DD_CODE_COVERAGE_FLAGS: string[] | undefined;
   DD_CODE_ORIGIN_FOR_SPANS_ENABLED: boolean;
   DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: boolean;
   DD_COLD_START_TRACE_SKIP_LIB: string;
@@ -740,7 +748,7 @@ export interface GeneratedEnvVarConfig {
   DD_DECODE_AUTHORIZER_CONTEXT: boolean;
   DD_DOGSTATSD_HOST: string;
   DD_DOGSTATSD_HOSTNAME: string;
-  DD_DOGSTATSD_PORT: string | number;
+  DD_DOGSTATSD_PORT: number;
   DD_DURABLE_CROSS_INVOCATION_TRACING_ENABLED: boolean;
   DD_DYNAMIC_INSTRUMENTATION_CAPTURE_TIMEOUT_MS: number;
   DD_DYNAMIC_INSTRUMENTATION_ENABLED: boolean;
@@ -838,7 +846,9 @@ export interface GeneratedEnvVarConfig {
   DD_LOG_LEVEL: "debug" | "info" | "warn" | "error";
   DD_LOGS_INJECTION: boolean;
   DD_LOGS_OTEL_ENABLED: boolean;
-  DD_MCP_CAPTURE_INTENT: boolean;
+  DD_MCP_CAPTURE_INTENT: boolean | undefined;
+  DD_MCP_DISTRIBUTED_TRACING: boolean;
+  DD_MCP_ENRICHMENT_ENABLED: boolean;
   DD_MERGE_XRAY_TRACES: boolean;
   DD_METRICS_OTEL_ENABLED: boolean;
   DD_MIN_COLD_START_DURATION: number;

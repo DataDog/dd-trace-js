@@ -119,6 +119,7 @@ class DatadogSpan {
     this._spanContext._hostname = hostname
 
     this._spanContext._trace.started.push(this)
+    processor.spanMetricsLifecycle?.start(this._spanContext)
 
     this._startTime = fields.startTime || this._getTime()
 
@@ -375,6 +376,8 @@ class DatadogSpan {
     this._duration = finishTime - this._startTime
     this._spanContext._trace.finished.push(this)
     this._spanContext._isFinished = true
+    // A finish subscriber can flush this trace by finishing a child.
+    this._processor.spanMetricsLifecycle?.finish(this._spanContext)
     finishCh.publish(this)
     this._processor.process(this)
   }

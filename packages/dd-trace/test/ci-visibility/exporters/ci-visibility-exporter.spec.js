@@ -2134,7 +2134,7 @@ describe('CI Visibility Exporter', () => {
 
     it('reuses exactly 32 coverage report flags for every upload', () => {
       const flags = Array.from({ length: 32 }, (_, index) => `flag-${index}`)
-      const exporter = createExporter(flags.join(','))
+      const exporter = createExporter(flags)
       const callback = sinon.spy()
 
       upload(exporter, callback)
@@ -2151,21 +2151,9 @@ describe('CI Visibility Exporter', () => {
       sinon.assert.notCalled(warn)
     })
 
-    it('normalizes coverage report flags when the exporter is created', () => {
-      const exporter = createExporter(' type:unit-tests, ,jvm-21,type:unit-tests, ')
-
-      upload(exporter)
-
-      assert.deepStrictEqual(
-        uploadCoverageReportRequest.firstCall.args[0].flags,
-        ['type:unit-tests', 'jvm-21', 'type:unit-tests']
-      )
-      sinon.assert.notCalled(warn)
-    })
-
     it('warns once, omits 33 coverage report flags, and continues every upload', () => {
       const flags = Array.from({ length: 33 }, (_, index) => `flag-${index}`)
-      const exporter = createExporter(flags.join(','))
+      const exporter = createExporter(flags)
       const callback = sinon.spy()
 
       upload(exporter, callback)
@@ -2184,8 +2172,8 @@ describe('CI Visibility Exporter', () => {
       sinon.assert.alwaysCalledWithExactly(callback, null)
     })
 
-    it('omits an empty coverage report flags string without warning', () => {
-      const exporter = createExporter('')
+    it('omits an empty coverage report flags array without warning', () => {
+      const exporter = createExporter([])
 
       upload(exporter)
 
@@ -2193,6 +2181,16 @@ describe('CI Visibility Exporter', () => {
       assert.strictEqual(uploadCoverageReportRequest.firstCall.args[0].flags, undefined)
       sinon.assert.notCalled(warn)
     })
+  })
+
+  it('uses the parsed tracer config to gate media uploads', () => {
+    const config = getConfig()
+    const { testOptimization } = config
+    const exporter = new CiVisibilityExporterBase(config)
+    exporter._testScreenshotUploadUrl = url
+
+    assert.strictEqual(exporter.canUploadTestScreenshots(), testOptimization.DD_TEST_FAILURE_SCREENSHOTS_ENABLED)
+    assert.strictEqual(exporter.canUploadTestVideos(), testOptimization.DD_TEST_FAILURE_VIDEOS_ENABLED)
   })
 
   describe('canUploadTestScreenshots', () => {
@@ -2209,12 +2207,6 @@ describe('CI Visibility Exporter', () => {
         url,
         testOptimization: { DD_TEST_FAILURE_SCREENSHOTS_ENABLED: false },
       })
-      ciVisibilityExporter._testScreenshotUploadUrl = url
-      assert.strictEqual(ciVisibilityExporter.canUploadTestScreenshots(), false)
-    })
-
-    it('should return false when the URL is set but the exporter configuration is incomplete', () => {
-      const ciVisibilityExporter = new CiVisibilityExporter({ url })
       ciVisibilityExporter._testScreenshotUploadUrl = url
       assert.strictEqual(ciVisibilityExporter.canUploadTestScreenshots(), false)
     })

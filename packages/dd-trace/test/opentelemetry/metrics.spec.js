@@ -1,8 +1,8 @@
 'use strict'
 
-const assert = require('assert')
-const http = require('http')
-const { format, inspect } = require('util')
+const assert = require('node:assert/strict')
+const http = require('node:http')
+const { format, inspect, promisify } = require('node:util')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
 const sinon = require('sinon')
@@ -36,8 +36,10 @@ function assertWireRoundTrip (type, originalPayload) {
 }
 
 describe('OpenTelemetry Meter Provider', () => {
+  const exportInterval = 100
   let originalEnv
   let httpStub
+  let clock
 
   function setupMetrics (envOverrides, setDefaultEnv = true) {
     if (setDefaultEnv) {
@@ -45,7 +47,7 @@ describe('OpenTelemetry Meter Provider', () => {
       process.env.DD_SERVICE = 'test-service'
       process.env.DD_VERSION = '1.0.0'
       process.env.DD_ENV = 'test'
-      process.env.OTEL_METRIC_EXPORT_INTERVAL = '100'
+      process.env.OTEL_METRIC_EXPORT_INTERVAL = String(exportInterval)
       process.env.OTEL_EXPORTER_OTLP_METRICS_TIMEOUT = '5000'
     }
     if (envOverrides) {
@@ -127,6 +129,7 @@ describe('OpenTelemetry Meter Provider', () => {
 
   beforeEach(() => {
     originalEnv = { ...process.env }
+    clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
   })
 
   afterEach(() => {
@@ -146,7 +149,7 @@ describe('OpenTelemetry Meter Provider', () => {
   })
 
   describe('Basic Functionality', () => {
-    it('exports counter metrics', (done) => {
+    it('exports counter metrics', () => {
       const validator = mockOtlpExport((decoded) => {
         const metrics = decoded.resourceMetrics[0].scopeMetrics[0].metrics
         assert.strictEqual(metrics.length, 1)
@@ -161,10 +164,11 @@ describe('OpenTelemetry Meter Provider', () => {
       counter.add(5.1)
       counter.add(5.2)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('exports histogram metrics', (done) => {
+    it('exports histogram metrics', () => {
       const validator = mockOtlpExport((decoded) => {
         const histogram = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(histogram.name, 'duration')
@@ -176,10 +180,11 @@ describe('OpenTelemetry Meter Provider', () => {
       const meter = metrics.getMeter('app')
       meter.createHistogram('duration').record(100)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('ignores negative values and callback errors', (done) => {
+    it('ignores negative values and callback errors', () => {
       let validated = false
       const validator = mockOtlpExport((decoded) => {
         const allMetrics = decoded.resourceMetrics[0].scopeMetrics[0].metrics
@@ -215,14 +220,12 @@ describe('OpenTelemetry Meter Provider', () => {
       gauge.addCallback(() => { throw new Error('Callback error') })
       gauge.addCallback((result) => result.observe(100))
 
-      setTimeout(() => {
-        assert(validated, 'Should have validated an export with all metrics')
-        validator()
-        done()
-      }, 150)
+      clock.tick(exportInterval)
+      assert(validated, 'Should have validated an export with all metrics')
+      validator()
     })
 
-    it('exports gauge metrics (last value wins)', (done) => {
+    it('exports gauge metrics (last value wins)', () => {
       const validator = mockOtlpExport((decoded) => {
         const gauge = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(gauge.name, 'temperature')
@@ -235,10 +238,11 @@ describe('OpenTelemetry Meter Provider', () => {
       temp.record(72)
       temp.record(75)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('exports updowncounter metrics', (done) => {
+    it('exports updowncounter metrics', () => {
       const validator = mockOtlpExport((decoded) => {
         const updown = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(updown.name, 'queue')
@@ -252,10 +256,11 @@ describe('OpenTelemetry Meter Provider', () => {
       queue.add(10)
       queue.add(-3)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('exports observable gauge metrics', (done) => {
+    it('exports observable gauge metrics', () => {
       const validator = mockOtlpExport((decoded) => {
         const gauge = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(gauge.name, 'memory')
@@ -270,10 +275,11 @@ describe('OpenTelemetry Meter Provider', () => {
       const mem = meter.createObservableGauge('memory')
       mem.addCallback((result) => result.observe(process.memoryUsage().heapUsed, { type: 'heap' }))
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('exports observable counter metrics', (done) => {
+    it('exports observable counter metrics', () => {
       const validator = mockOtlpExport((decoded) => {
         const counter = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(counter.name, 'connections')
@@ -286,10 +292,11 @@ describe('OpenTelemetry Meter Provider', () => {
       const conn = meter.createObservableCounter('connections')
       conn.addCallback((result) => result.observe(42))
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('exports observable updowncounter metrics', (done) => {
+    it('exports observable updowncounter metrics', () => {
       const validator = mockOtlpExport((decoded) => {
         const updown = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(updown.name, 'tasks')
@@ -302,12 +309,13 @@ describe('OpenTelemetry Meter Provider', () => {
       const tasks = meter.createObservableUpDownCounter('tasks')
       tasks.addCallback((result) => result.observe(15))
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
   })
 
   describe('Configuration', () => {
-    it('uses protobuf with numeric timestamps by default', (done) => {
+    it('uses protobuf with numeric timestamps by default', () => {
       const validator = mockOtlpExport((decoded, headers) => {
         assert.strictEqual(headers['Content-Type'], 'application/x-protobuf')
         const dataPoint = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0].sum.dataPoints[0]
@@ -319,10 +327,11 @@ describe('OpenTelemetry Meter Provider', () => {
       const meter = metrics.getMeter('app')
       meter.createCounter('test').add(5)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('timestamps data points with UNIX-epoch nanoseconds, not the monotonic clock', (done) => {
+    it('timestamps data points with UNIX-epoch nanoseconds, not the monotonic clock', () => {
       // The delta counter pins the per-measurement timestamp; the UpDownCounter
       // is always CUMULATIVE, so it pins the aggregator's start time too.
       const lowerBoundNano = Date.now() * 1e6
@@ -349,10 +358,11 @@ describe('OpenTelemetry Meter Provider', () => {
       meter.createCounter('counter').add(5)
       meter.createUpDownCounter('updown').add(3)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('uses JSON with string timestamps when configured', (done) => {
+    it('uses JSON with string timestamps when configured', () => {
       const validator = mockOtlpExport((decoded, headers) => {
         assert.strictEqual(headers['Content-Type'], 'application/json')
         const metrics = decoded.resourceMetrics[0].scopeMetrics[0].metrics
@@ -372,10 +382,11 @@ describe('OpenTelemetry Meter Provider', () => {
       meter.createHistogram('histogram').record(20)
       meter.createGauge('gauge').record(100)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('includes custom resource attributes and hostname when enabled', (done) => {
+    it('includes custom resource attributes and hostname when enabled', () => {
       const validator = mockOtlpExport((decoded) => {
         const attrs = {}
         decoded.resourceMetrics[0].resource.attributes.forEach(attr => {
@@ -396,10 +407,11 @@ describe('OpenTelemetry Meter Provider', () => {
       const meter = metrics.getMeter('app')
       meter.createCounter('test').add(1)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('supports multiple attributes and data points', (done) => {
+    it('supports multiple attributes and data points', () => {
       const validator = mockOtlpExport((decoded) => {
         const counter = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(counter.name, 'api')
@@ -417,10 +429,11 @@ describe('OpenTelemetry Meter Provider', () => {
       api.add(10, { method: 'GET' })
       api.add(5, { method: 'POST' })
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('aggregates data points with the same attributes', (done) => {
+    it('aggregates data points with the same attributes', () => {
       const validator = mockOtlpExport((decoded) => {
         const counter = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(counter.name, 'api')
@@ -441,10 +454,11 @@ describe('OpenTelemetry Meter Provider', () => {
       api.add(100, { method: 'POST', status: 200 })
       api.add(50, { status: 200, method: 'POST' })
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('encodes different attribute types and drops objects', (done) => {
+    it('encodes different attribute types and drops objects', () => {
       let validated = false
       const validator = mockOtlpExport((decoded) => {
         if (validated) return
@@ -475,16 +489,14 @@ describe('OpenTelemetry Meter Provider', () => {
         obj: { nested: 'dropped' },
       })
 
-      setTimeout(() => {
-        assert(validated, 'Should have validated attributes')
-        validator()
-        done()
-      }, 150)
+      clock.tick(exportInterval)
+      assert(validated, 'Should have validated attributes')
+      validator()
     })
   })
 
   describe('Temporality', () => {
-    it('supports CUMULATIVE for counters', (done) => {
+    it('supports CUMULATIVE for counters', () => {
       const validator = mockOtlpExport((decoded) => {
         const counter = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(counter.name, 'test')
@@ -498,10 +510,11 @@ describe('OpenTelemetry Meter Provider', () => {
       counter.add(5)
       counter.add(3)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('supports DELTA for counters', (done) => {
+    it('supports DELTA for counters', () => {
       const exportedValues = []
 
       mockOtlpExport((decoded) => {
@@ -517,19 +530,16 @@ describe('OpenTelemetry Meter Provider', () => {
 
       counter.add(5)
 
-      setTimeout(() => {
-        counter.add(3)
+      clock.tick(exportInterval)
+      counter.add(3)
+      clock.tick(exportInterval)
 
-        setTimeout(() => {
-          assert.strictEqual(exportedValues.length, 2, 'should have 2 exports')
-          assert.strictEqual(exportedValues[0], 5, 'first export should be 5')
-          assert.strictEqual(exportedValues[1], 3, 'second export should be 3 (delta), not 8 (cumulative)')
-          done()
-        }, 120)
-      }, 120)
+      assert.strictEqual(exportedValues.length, 2, 'should have 2 exports')
+      assert.strictEqual(exportedValues[0], 5, 'first export should be 5')
+      assert.strictEqual(exportedValues[1], 3, 'second export should be 3 (delta), not 8 (cumulative)')
     })
 
-    it('LOWMEMORY uses DELTA for sync counters', (done) => {
+    it('LOWMEMORY uses DELTA for sync counters', () => {
       const validator = mockOtlpExport((decoded) => {
         const counter = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(counter.sum.aggregationTemporality, 1)
@@ -540,10 +550,11 @@ describe('OpenTelemetry Meter Provider', () => {
       const meter = metrics.getMeter('app')
       meter.createCounter('sync').add(5)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('LOWMEMORY uses CUMULATIVE for observable counters', (done) => {
+    it('LOWMEMORY uses CUMULATIVE for observable counters', () => {
       const validator = mockOtlpExport((decoded) => {
         const counter = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(counter.sum.aggregationTemporality, 2)
@@ -555,10 +566,11 @@ describe('OpenTelemetry Meter Provider', () => {
       const obs = meter.createObservableCounter('obs')
       obs.addCallback((result) => result.observe(10))
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('updowncounter always uses CUMULATIVE', (done) => {
+    it('updowncounter always uses CUMULATIVE', () => {
       const validator = mockOtlpExport((decoded) => {
         const updown = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(updown.sum.aggregationTemporality, 2)
@@ -569,10 +581,11 @@ describe('OpenTelemetry Meter Provider', () => {
       const meter = metrics.getMeter('app')
       meter.createUpDownCounter('updown').add(5)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('observable updowncounter always uses CUMULATIVE', (done) => {
+    it('observable updowncounter always uses CUMULATIVE', () => {
       const validator = mockOtlpExport((decoded) => {
         const updown = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(updown.name, 'obs.updown')
@@ -585,10 +598,11 @@ describe('OpenTelemetry Meter Provider', () => {
       const obs = meter.createObservableUpDownCounter('obs.updown')
       obs.addCallback((result) => result.observe(10))
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('histograms support DELTA temporality', (done) => {
+    it('histograms support DELTA temporality', () => {
       const validator = mockOtlpExport((decoded) => {
         const histogram = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(histogram.histogram.aggregationTemporality, 1)
@@ -601,10 +615,11 @@ describe('OpenTelemetry Meter Provider', () => {
       meter.createHistogram('latency').record(10)
       meter.createHistogram('latency').record(20)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('histograms support CUMULATIVE temporality', (done) => {
+    it('histograms support CUMULATIVE temporality', () => {
       const validator = mockOtlpExport((decoded) => {
         const histogram = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(histogram.histogram.aggregationTemporality, 2)
@@ -618,7 +633,8 @@ describe('OpenTelemetry Meter Provider', () => {
       meter.createHistogram('latency').record(20)
       meter.createHistogram('latency').record(30)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
   })
 
@@ -630,7 +646,7 @@ describe('OpenTelemetry Meter Provider', () => {
       assert.strictEqual(meter1, meter2)
     })
 
-    it('metric names are case-insensitive', (done) => {
+    it('metric names are case-insensitive', () => {
       const validator = mockOtlpExport((decoded) => {
         const counter = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(counter.name, 'mymetric')
@@ -645,10 +661,11 @@ describe('OpenTelemetry Meter Provider', () => {
       c2.add(2)
       meter.createCounter('MYMETRIC').add(3)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('different instrument types with same name are distinct', (done) => {
+    it('different instrument types with same name are distinct', () => {
       const validator = mockOtlpExport((decoded) => {
         const metrics = decoded.resourceMetrics[0].scopeMetrics[0].metrics
         assert.strictEqual(metrics.length, 2)
@@ -669,7 +686,8 @@ describe('OpenTelemetry Meter Provider', () => {
       meter.createCounter('Test').add(5)
       meter.createHistogram('TEST').record(100)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
   })
 
@@ -834,7 +852,7 @@ describe('OpenTelemetry Meter Provider', () => {
       })
     })
 
-    it('removes callbacks from observable instruments', (done) => {
+    it('removes callbacks from observable instruments', () => {
       const validator = mockOtlpExport((decoded) => {
         const gauge = decoded.resourceMetrics[0].scopeMetrics[0].metrics[0]
         assert.strictEqual(gauge.gauge.dataPoints[0].asInt, 200)
@@ -850,10 +868,11 @@ describe('OpenTelemetry Meter Provider', () => {
       gauge.addCallback(cb2)
       gauge.removeCallback(cb1)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('includes attributes in instrumentation scope', (done) => {
+    it('includes attributes in instrumentation scope', () => {
       const validator = mockOtlpExport((decoded) => {
         const scopeMetrics = decoded.resourceMetrics[0].scopeMetrics[0]
         assert.strictEqual(scopeMetrics.metrics.length, 2)
@@ -870,12 +889,13 @@ describe('OpenTelemetry Meter Provider', () => {
       meter.createCounter('num.monkies').add(1)
       meter.createCounter('num.baboons').add(2)
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
   })
 
   describe('Batch Observable Callbacks', () => {
-    it('emits values for every observable in the registered set on each collection', (done) => {
+    it('emits values for every observable in the registered set on each collection', () => {
       const validator = mockOtlpExport((decoded) => {
         const exported = {}
         for (const m of decoded.resourceMetrics[0].scopeMetrics[0].metrics) {
@@ -897,10 +917,11 @@ describe('OpenTelemetry Meter Provider', () => {
         result.observe(cpu, 0.42)
       }, [memory, cpu])
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('drops writes to instruments not in the registered set', (done) => {
+    it('drops writes to instruments not in the registered set', () => {
       const validator = mockOtlpExport((decoded) => {
         const names = decoded.resourceMetrics[0].scopeMetrics[0].metrics.map(m => m.name)
         assert.ok(names.includes('inset'), `expected 'inset' in exported metrics, got: ${names.join(', ')}`)
@@ -918,10 +939,11 @@ describe('OpenTelemetry Meter Provider', () => {
         result.observe(notInSet, 99)
       }, [inSet])
 
-      setTimeout(() => { validator(); done() }, 150)
+      clock.tick(exportInterval)
+      validator()
     })
 
-    it('stops invoking the callback after removeBatchObservableCallback', (done) => {
+    it('stops invoking the callback after removeBatchObservableCallback', () => {
       let memSeen = false
 
       setupMetrics()
@@ -931,18 +953,21 @@ describe('OpenTelemetry Meter Provider', () => {
       // and the empty-export early-return in #collectAndExport prevents any HTTP call.
       const sentinel = meter.createCounter('sentinel')
 
-      mockOtlpExport((decoded) => {
+      const verify = mockOtlpExport((decoded) => {
         for (const m of decoded.resourceMetrics?.[0]?.scopeMetrics?.[0]?.metrics ?? []) {
           if (m.name === 'mem') memSeen = true
         }
       })
 
-      const cb = (result) => result.observe(mem, 42)
-      meter.addBatchObservableCallback(cb, [mem])
-      meter.removeBatchObservableCallback(cb, [mem])
+      const callback = sinon.spy(result => result.observe(mem, 42))
+      meter.addBatchObservableCallback(callback, [mem])
+      meter.removeBatchObservableCallback(callback, [mem])
       sentinel.add(1) // forces an export
 
-      setTimeout(() => { assert.strictEqual(memSeen, false); done() }, 150)
+      clock.tick(exportInterval)
+      sinon.assert.notCalled(callback)
+      assert.strictEqual(memSeen, false)
+      verify()
     })
 
     it('ignores non-observable instruments and dedupes identical registrations', () => {
@@ -1237,7 +1262,7 @@ describe('OpenTelemetry Meter Provider', () => {
       return metrics.resourceMetrics[0].scopeMetrics[0].metrics.length
     }
 
-    it('overflows with 4 synchronous metrics when max is 3', (done) => {
+    it('overflows with 4 synchronous metrics when max is 3', () => {
       const log = require('../../src/log')
       const warnSpy = sinon.spy(log, 'warn')
       const validator = mockOtlpExport((metrics) => {
@@ -1249,20 +1274,23 @@ describe('OpenTelemetry Meter Provider', () => {
         )
       })
 
-      setupMetrics(
-        { DD_METRICS_OTEL_ENABLED: 'true', OTEL_METRIC_EXPORT_INTERVAL: '100', OTEL_BSP_MAX_QUEUE_SIZE: '3' }
-        , false
-      )
+      setupMetrics({
+        DD_METRICS_OTEL_ENABLED: 'true',
+        OTEL_METRIC_EXPORT_INTERVAL: String(exportInterval),
+        OTEL_BSP_MAX_QUEUE_SIZE: '3',
+      }, false)
       const meter = metrics.getMeterProvider().getMeter('test')
       meter.createCounter('counter.1').add(1)
       meter.createCounter('counter.2').add(2)
       meter.createCounter('counter.3').add(3)
       meter.createCounter('counter.4').add(4)
 
-      setTimeout(() => { validator(); warnSpy.restore(); done() }, 200)
+      clock.tick(exportInterval)
+      validator()
+      warnSpy.restore()
     })
 
-    it('overflows with 4 observable metrics when max is 3', (done) => {
+    it('overflows with 4 observable metrics when max is 3', () => {
       const log = require('../../src/log')
       const warnSpy = sinon.spy(log, 'warn')
       let callCount = 0
@@ -1277,20 +1305,23 @@ describe('OpenTelemetry Meter Provider', () => {
         }
       })
 
-      setupMetrics(
-        { DD_METRICS_OTEL_ENABLED: 'true', OTEL_METRIC_EXPORT_INTERVAL: '100', OTEL_BSP_MAX_QUEUE_SIZE: '3' },
-        false
-      )
+      setupMetrics({
+        DD_METRICS_OTEL_ENABLED: 'true',
+        OTEL_METRIC_EXPORT_INTERVAL: String(exportInterval),
+        OTEL_BSP_MAX_QUEUE_SIZE: '3',
+      }, false)
       const meter = metrics.getMeterProvider().getMeter('test')
       meter.createObservableGauge('gauge.1').addCallback((result) => result.observe(10))
       meter.createObservableGauge('gauge.2').addCallback((result) => result.observe(20))
       meter.createObservableGauge('gauge.3').addCallback((result) => result.observe(30))
       meter.createObservableGauge('gauge.4').addCallback((result) => result.observe(40))
 
-      setTimeout(() => { validator(); warnSpy.restore(); done() }, 200)
+      clock.tick(exportInterval)
+      validator()
+      warnSpy.restore()
     })
 
-    it('overflows with 2 synchronous + 2 observable metrics when max is 3', (done) => {
+    it('overflows with 2 synchronous + 2 observable metrics when max is 3', () => {
       const log = require('../../src/log')
       const warnSpy = sinon.spy(log, 'warn')
       let firstExport = true
@@ -1305,20 +1336,23 @@ describe('OpenTelemetry Meter Provider', () => {
         )
       })
 
-      setupMetrics(
-        { DD_METRICS_OTEL_ENABLED: 'true', OTEL_METRIC_EXPORT_INTERVAL: '100', OTEL_BSP_MAX_QUEUE_SIZE: '3' },
-        false
-      )
+      setupMetrics({
+        DD_METRICS_OTEL_ENABLED: 'true',
+        OTEL_METRIC_EXPORT_INTERVAL: String(exportInterval),
+        OTEL_BSP_MAX_QUEUE_SIZE: '3',
+      }, false)
       const meter = metrics.getMeterProvider().getMeter('test')
       meter.createCounter('counter.1').add(1)
       meter.createCounter('counter.2').add(2)
       meter.createObservableGauge('gauge.1').addCallback((result) => result.observe(10))
       meter.createObservableGauge('gauge.2').addCallback((result) => result.observe(20))
 
-      setTimeout(() => { validator(); warnSpy.restore(); done() }, 200)
+      clock.tick(exportInterval)
+      validator()
+      warnSpy.restore()
     })
 
-    it('drops measurements when DEFAULT_MAX_MEASUREMENT_QUEUE_SIZE is exceeded', (done) => {
+    it('drops measurements when DEFAULT_MAX_MEASUREMENT_QUEUE_SIZE is exceeded', async () => {
       const log = require('../../src/log')
       const warnSpy = sinon.spy(log, 'warn')
       let firstExport = true
@@ -1356,8 +1390,11 @@ describe('OpenTelemetry Meter Provider', () => {
       meter.createCounter('counter.overflow').add(1)
       meter.createObservableGauge('gauge.overflow').addCallback((result) => result.observe(1))
 
-      metrics.getMeterProvider().reader.forceFlush()
-      setTimeout(() => { validator(); warnSpy.restore(); done() }, 100)
+      const { reader } = metrics.getMeterProvider()
+      const flush = promisify(reader.forceFlush.bind(reader))
+      await flush()
+      validator()
+      warnSpy.restore()
     })
   })
 
@@ -1370,9 +1407,6 @@ describe('OpenTelemetry Meter Provider', () => {
         httpStub.restore()
         httpStub = null
       }
-
-      // Install fake timers before setupMetrics() so the reader's periodic export interval is faked.
-      const clock = sinon.useFakeTimers()
 
       httpStub = sinon.stub(http, 'request').callsFake((options, callback) => {
         requestCount++
@@ -1404,30 +1438,25 @@ describe('OpenTelemetry Meter Provider', () => {
         return mockReq
       })
 
-      try {
-        const { config } = setupMetrics()
-        const exportIntervalMs = Number(config.OTEL_METRIC_EXPORT_INTERVAL)
-        // One export interval plus a margin for the stub's 10ms socket-handler delay.
-        const exportRoundTripMs = exportIntervalMs + 20
-        const meter = metrics.getMeter('app')
+      const { config } = setupMetrics()
+      const exportIntervalMs = Number(config.OTEL_METRIC_EXPORT_INTERVAL)
+      // One export interval plus a margin for the stub's 10ms socket-handler delay.
+      const exportRoundTripMs = exportIntervalMs + 20
+      const meter = metrics.getMeter('app')
 
-        meter.createCounter('test1').add(1)
-        await clock.tickAsync(exportRoundTripMs)
-        assert(results.timeout, 'first export should surface a socket timeout')
+      meter.createCounter('test1').add(1)
+      await clock.tickAsync(exportRoundTripMs)
+      assert(results.timeout, 'first export should surface a socket timeout')
 
-        // Fresh data forces a second (delta) export.
-        meter.createCounter('test2').add(2)
-        await clock.tickAsync(exportRoundTripMs)
-        assert(results.error, 'second export should surface a socket error')
-      } finally {
-        clock.restore()
-      }
+      // Fresh data forces a second (delta) export.
+      meter.createCounter('test2').add(2)
+      await clock.tickAsync(exportRoundTripMs)
+      assert(results.error, 'second export should surface a socket error')
     })
   })
 
   describe('Identity refresh', () => {
     it('exports refreshed resources without resetting the ObservableCounter delta baseline', () => {
-      const clock = sinon.useFakeTimers()
       const exportedMetrics = []
       mockOtlpExport((decoded) => {
         const resourceAttributes = decoded.resourceMetrics[0].resource.attributes
@@ -1445,14 +1474,14 @@ describe('OpenTelemetry Meter Provider', () => {
       let value = 20
       meter.createObservableCounter('obs').addCallback((result) => result.observe(value))
 
-      clock.tick(100)
+      clock.tick(exportInterval)
 
       // Refresh happens after the first export already established a baseline of 20.
       config.tags['runtime-id'] = 'refreshed-id'
       identityRefreshChannel.publish(config)
       value = 25
 
-      clock.tick(100)
+      clock.tick(exportInterval)
 
       assert.deepStrictEqual(exportedMetrics, [
         { runtimeId: initialRuntimeId, value: 20 },
