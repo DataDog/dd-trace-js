@@ -57,7 +57,10 @@ class AnthropicLLMObsPlugin extends LLMObsPlugin {
             } else if (type === 'thinking') {
               response.content.push({ type, thinking: contentBlock.thinking ?? '' })
             } else if (type?.includes('tool_use')) {
-              response.content.push({ type, name: contentBlock.name, input: '', id: contentBlock.id })
+              // A call made by code execution sends its whole input here and no input_json_delta;
+              // any delta that does follow replaces it.
+              const { name, input = '', id } = contentBlock
+              response.content.push({ type, name, input, id })
             } else if (type?.includes('tool_result')) {
               // Server tool results (e.g. `web_search_tool_result`) arrive whole in the start event.
               response.content.push({ type, tool_use_id: contentBlock.tool_use_id, content: contentBlock.content })
@@ -78,6 +81,7 @@ class AnthropicLLMObsPlugin extends LLMObsPlugin {
               // Signature is for internal verification only; skip it.
             } else if (delta.type === 'input_json_delta') {
               const partialJson = delta.partial_json
+              if (typeof lastBlock.input !== 'string') lastBlock.input = ''
               if (partialJson) lastBlock.input += partialJson
             } else {
               const { text } = delta
