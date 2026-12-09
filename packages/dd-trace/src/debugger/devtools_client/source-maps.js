@@ -12,6 +12,8 @@ let cacheTimer = null
 let cacheTime = null
 
 const self = module.exports = {
+  decodePath,
+
   async loadSourceMap (url, sourceMapURL) {
     if (sourceMapURL.startsWith('data:')) {
       return loadInlineSourceMap(sourceMapURL)
@@ -96,7 +98,9 @@ function getSourceMapFallbackPath (dir, sourceMapURL, path, error) {
   if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR' && error.code !== 'ENAMETOOLONG') {
     throw error
   }
-  const decoded = decodeSourceMapURL(sourceMapURL)
+  // Compilers percent-encode some characters in the source map URL, such as spaces, but leave others, such as `#`, as
+  // is. Parsing it as a URL would cut the file name short at such a character, so decode it as a path instead.
+  const decoded = decodePath(sourceMapURL)
   if (decoded === sourceMapURL) {
     throw error
   }
@@ -108,17 +112,16 @@ function getSourceMapFallbackPath (dir, sourceMapURL, path, error) {
 }
 
 /**
- * Compilers percent-encode some characters in the source map URL, such as spaces, but leave others, such as `#`, as
- * is. Parsing it as a URL would cut the file name short at such a character, so decode it as a path instead.
+ * Decode the percent-encoding in a path or URL, keeping it as is when a `%` doesn't start an escape sequence.
  *
- * @param {string} sourceMapURL - The URL of the script's source map
+ * @param {string} path - The path or URL to decode
  */
-function decodeSourceMapURL (sourceMapURL) {
+function decodePath (path) {
   try {
-    return decodeURIComponent(sourceMapURL)
+    return decodeURIComponent(path)
   } catch {
     // A `%` that doesn't start an escape sequence is part of the file name
-    return sourceMapURL
+    return path
   }
 }
 

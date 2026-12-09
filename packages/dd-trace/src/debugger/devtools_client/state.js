@@ -4,7 +4,7 @@ const { join, dirname } = require('path')
 const { normalize } = /** @type {{ normalize: (path: string) => string }} */ (
   require('../../../../../vendor/dist/source-map/lib/util')
 )
-const { loadSourceMapSync, getOriginalPosition } = require('./source-maps')
+const { decodePath, loadSourceMapSync, getOriginalPosition } = require('./source-maps')
 const session = require('./session')
 const log = require('./log')
 
@@ -54,9 +54,10 @@ module.exports = {
 
     const bestMatch = { url: null, scriptId: null, sourceMapURL: null, source: null }
     let maxMatchLength = -1
+    let bestFilePathLength = 0
 
-    for (const { url, sourceUrl, scriptId, sourceMapURL, source } of loadedScripts) {
-      let i = url.length - 1
+    for (const { filePath, url, scriptId, sourceMapURL, source } of loadedScripts) {
+      let i = filePath.length - 1
       let j = path.length - 1
       let matchLength = 0
       let lastBoundaryPos = -1
@@ -64,15 +65,15 @@ module.exports = {
 
       // Compare characters from the end
       while (i >= 0 && j >= 0) {
-        const urlChar = url[i].toLowerCase()
+        const fileChar = filePath[i].toLowerCase()
         const pathChar = path[j]
 
         // Check if both characters is a path boundary
-        const isBoundary = (urlChar === '/' || urlChar === '\\') && (pathChar === '/' || pathChar === '\\' ||
+        const isBoundary = (fileChar === '/' || fileChar === '\\') && (pathChar === '/' || pathChar === '\\' ||
           (j === 1 && pathChar === ':' && WINDOWS_DRIVE_LETTER_REGEX.test(path[0])))
 
         // If both are boundaries, or if characters match exactly
-        if (isBoundary || urlChar === pathChar) {
+        if (isBoundary || fileChar === pathChar) {
           if (isBoundary) {
             atBoundary = true
             lastBoundaryPos = matchLength
@@ -90,8 +91,8 @@ module.exports = {
       // If we've matched the entire path pattern, ensure it starts at a path boundary
       if (j === -1) {
         if (i >= 0) {
-          // If there are more characters in the URL, the next one must be a slash
-          if (url[i] === '/' || url[i] === '\\') {
+          // If there are more characters in the file path, the next one must be a slash
+          if (filePath[i] === '/' || filePath[i] === '\\') {
             atBoundary = true
             lastBoundaryPos = matchLength
           }
@@ -102,17 +103,13 @@ module.exports = {
       }
 
       // If we found a valid match and it's better than our previous best
-      // Note: bestMatch.url cannot be null when comparing lengths because:
-      // - The first time we enter this block, lastBoundaryPos > maxMatchLength is always true
-      // - We set bestMatch.url before we could evaluate the second condition
-      // - Subsequent evaluations have bestMatch.url already set
       if (atBoundary && (
         lastBoundaryPos > maxMatchLength ||
-        (lastBoundaryPos === maxMatchLength &&
-          url.length < /** @type {string} */ (/** @type {unknown} */ (bestMatch.url)).length) // Prefer shorter paths
+        (lastBoundaryPos === maxMatchLength && filePath.length < bestFilePathLength) // Prefer shorter paths
       )) {
         maxMatchLength = lastBoundaryPos
-        bestMatch.url = sourceUrl || url
+        bestFilePathLength = filePath.length
+        bestMatch.url = url
         bestMatch.scriptId = scriptId
         bestMatch.sourceMapURL = sourceMapURL
         bestMatch.source = source
@@ -135,7 +132,7 @@ module.exports = {
       // the `scriptUrls` map. That might result in this the `scriptUrls.get` call above returning `undefined`, which
       // will throw when `startsWith` is called on it.
       let fileName = scriptUrls.get(frame.location.scriptId)
-      if (fileName.startsWith('file://')) fileName = fileName.slice(7) // TODO: This might not be required
+      if (fileName.startsWith('file://')) fileName = decodePath(fileName.slice(7)) // TODO: This might not be required
 
       let lineNumber = frame.location.lineNumber + 1 // Beware! lineNumber is zero-indexed
       let columnNumber = (frame.location.columnNumber ?? 0) + 1 // Beware! columnNumber is zero-indexed
@@ -154,7 +151,7 @@ module.exports = {
           if (original.source && original.line !== null) {
             // Convert source map source path to absolute file path
             const dir = dirname(new URL(sourceMapInfo.url).pathname)
-            fileName = new URL(join(dir, original.source), 'file:').href.slice(7)
+            fileName = decodePath(new URL(join(dir, original.source), 'file:').href.slice(7))
             lineNumber = original.line
             columnNumber = original.column ?? columnNumber
           }
@@ -193,13 +190,14 @@ module.exports = {
 session.on('Debugger.scriptParsed', ({ params }) => {
   scriptUrls.set(params.scriptId, params.url)
   if (params.url.startsWith('file:')) {
+    // V8 percent-encodes characters such as spaces in script URLs, but probes use literal file paths
+    const filePath = decodePath(new URL(params.url).pathname)
     if (params.sourceMapURL) {
       scriptSourceMaps.set(params.scriptId, {
         url: params.url,
         sourceMapURL: params.sourceMapURL,
       })
-      // Not a file path: building the source URLs below relies on its percent-encoding
-      const dir = dirname(new URL(params.url).pathname)
+      const dir = dirname(filePath)
       let sources
       try {
         sources = loadSourceMapSync(params.url, params.sourceMapURL).sources
@@ -214,10 +212,9 @@ session.on('Debugger.scriptParsed', ({ params }) => {
       }
       for (const source of sources) {
         // TODO: Take source map `sourceRoot` into account?
-        loadedScripts.push({
+        const script = {
           ...params,
-          sourceUrl: params.url,
-          url: new URL(join(dir, source), 'file:').href,
+          filePath: join(dir, source),
           // The source url provided by V8 unfortunately doesn't always match the source url used internally in the
           // `source-map` dependency. Both read the same source maps, but the `source-map` dependency iterates over all
           // the `sources` and normalize them using an internal `normalize` function. If these two strings don't match,
@@ -225,10 +222,16 @@ session.on('Debugger.scriptParsed', ({ params }) => {
           // internal `normalize` function, to ensure compatibility.
           // TODO: Consider swapping out the `source-map` dependency for something better so we don't have to do this.
           source: normalize(source),
-        })
+        }
+        loadedScripts.push(script)
+        // Some bundlers, such as Turbopack, percent-encode sources. Others, such as webpack, write them as is.
+        const decodedSource = decodePath(source)
+        if (decodedSource !== source) {
+          loadedScripts.push({ ...script, filePath: join(dir, decodedSource) })
+        }
       }
     } else {
-      loadedScripts.push(params)
+      loadedScripts.push({ ...params, filePath })
     }
 
     if (reEvaluateProbesTimer === null) {

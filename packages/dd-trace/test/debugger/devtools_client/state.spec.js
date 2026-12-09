@@ -235,13 +235,15 @@ describe('findScriptFromPartialPath', function () {
         // The file URL encodes the space in the directory name as `%20`
         const url = 'file:///app%20dir/dist/index.js'
         const state = createState(url, '/app dir/dist/index.js.map')
-
-        assert.deepStrictEqual(state.findScriptFromPartialPath('src/index.ts'), {
+        const expected = {
           url,
           scriptId: 'script-id',
           sourceMapURL: 'index.js.map',
           source: '../src/index.ts',
-        })
+        }
+
+        assert.deepStrictEqual(state.findScriptFromPartialPath('src/index.ts'), expected)
+        assert.deepStrictEqual(state.findScriptFromPartialPath('app dir/src/index.ts'), expected)
       })
 
       describe('on Windows', function () {
@@ -261,8 +263,88 @@ describe('findScriptFromPartialPath', function () {
 
           assert.deepStrictEqual(state.findScriptFromPartialPath('src/index.ts'), expected)
           assert.deepStrictEqual(state.findScriptFromPartialPath('src\\index.ts'), expected)
+          assert.deepStrictEqual(state.findScriptFromPartialPath('C:\\app dir\\src\\index.ts'), expected)
         })
       })
+    })
+  })
+
+  describe('percent-encoded paths', function () {
+    /**
+     * Create a state instance that has loaded the given scripts. A partial path can also match a script by its file
+     * name alone, so some tests load a decoy script with the same file name, which wins if the intended script doesn't
+     * match the whole path.
+     *
+     * @param {object[]} scripts - The `Debugger.scriptParsed` event parameters of each script
+     * @param {string[]} [sources] - The `sources` of the source map of each script that has one
+     * @returns {object} - The state module
+     */
+    function createState (scripts, sources = []) {
+      return proxyquire('../../../src/debugger/devtools_client/state', {
+        './source-maps': {
+          loadSourceMapSync: () => ({ sources }),
+        },
+        './session': {
+          '@noCallThru': true,
+          on (event, listener) {
+            if (event === 'Debugger.scriptParsed') {
+              for (const params of scripts) listener({ params })
+            }
+          },
+          emit () {},
+        },
+      })
+    }
+
+    it('should match a script by its decoded file path', function () {
+      // V8 encodes the space and the non-ASCII characters
+      const url = 'file:///app%20dir/%C3%A6/index.js'
+      const state = createState([
+        { scriptId: 'script-id', url },
+        { scriptId: 'decoy', url: 'file:///index.js' },
+      ])
+
+      assert.deepStrictEqual(state.findScriptFromPartialPath('app dir/æ/index.js'), {
+        url,
+        scriptId: 'script-id',
+        sourceMapURL: undefined,
+        source: undefined,
+      })
+    })
+
+    it('should match a percent-encoded source by its decoded path', function () {
+      // Turbopack encodes the brackets and parentheses of Next.js dynamic segments and route groups
+      const source = '../src/app/%5Bid%5D/%28group%29/route.ts'
+      const url = 'file:///app/.next/server/chunk.js'
+      const state = createState([
+        { scriptId: 'script-id', url, sourceMapURL: 'chunk.js.map' },
+        { scriptId: 'decoy', url: 'file:///route.ts' },
+      ], [source])
+
+      assert.deepStrictEqual(state.findScriptFromPartialPath('src/app/[id]/(group)/route.ts'), {
+        url,
+        scriptId: 'script-id',
+        sourceMapURL: 'chunk.js.map',
+        source,
+      })
+    })
+
+    it('should match a source that might be percent-encoded by its literal and decoded path', function () {
+      // webpack writes file names as is, so this could be a file named `a%20b.ts` or one named `a b.ts`
+      const state = createState([
+        { scriptId: 'script-id', url: 'file:///app/index.js', sourceMapURL: 'index.js.map' },
+      ], ['src/a%20b.ts'])
+
+      assert.strictEqual(state.findScriptFromPartialPath('src/a%20b.ts')?.scriptId, 'script-id')
+      assert.strictEqual(state.findScriptFromPartialPath('src/a b.ts')?.scriptId, 'script-id')
+    })
+
+    it('should match a source with a `%` that does not start an escape sequence', function () {
+      const state = createState([
+        { scriptId: 'script-id', url: 'file:///app/index.js', sourceMapURL: 'index.js.map' },
+      ], ['src/100%.ts'])
+
+      assert.strictEqual(state.findScriptFromPartialPath('src/100%.ts')?.scriptId, 'script-id')
     })
   })
 
@@ -474,6 +556,26 @@ describe('getStackFromCallFrames', function () {
       lineNumber: 10,
       columnNumber: 5,
     })
+  })
+
+  it('should decode percent-encoded file names', async function () {
+    const stateWithEncoding = createState({
+      scripts: [
+        { scriptId: 'plain', url: 'file:///app%20dir/plain.js' },
+        { scriptId: 'bundle', url: 'file:///app%20dir/bundle.js', sourceMapURL: 'bundle.js.map' },
+      ],
+      getOriginalPosition: async () => ({ source: 'src/%5Bid%5D/original.ts', line: 42, column: 10, name: null }),
+    })
+
+    const result = await stateWithEncoding.getStackFromCallFrames([
+      { functionName: 'plainFunction', location: { scriptId: 'plain', lineNumber: 0, columnNumber: 0 } },
+      { functionName: 'bundledFunction', location: { scriptId: 'bundle', lineNumber: 0, columnNumber: 0 } },
+    ])
+
+    assert.deepStrictEqual(result.map(({ fileName }) => fileName), [
+      '/app dir/plain.js',
+      '/app dir/src/[id]/original.ts',
+    ])
   })
 
   it('should gracefully handle source map errors', async function () {
