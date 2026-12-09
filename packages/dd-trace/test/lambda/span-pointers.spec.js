@@ -118,6 +118,23 @@ describe('Lambda span pointer lifecycle', () => {
     })
   }
 
+  it('exports the valid S3 pointer when other records have malformed keys', async () => {
+    const input = fixture('s3')
+    const [record] = input.Records
+    const expected = expectedPointers('s3', input)
+    record.s3.object.key = 'test%2Fkey'
+
+    for (const key of ['bad%ZZ', 'bad%C3']) {
+      const malformed = structuredClone(record)
+      malformed.s3.object.key = key
+      input.Records.unshift(malformed)
+    }
+
+    await invoke(input)
+    assertPointers(expected, 'aws.s3')
+    assert.strictEqual(record.s3.object.key, 'test%2Fkey')
+  })
+
   for (const eventName of ['INSERT', 'MODIFY', 'REMOVE', 'UPDATE']) {
     it(`preserves the DynamoDB event filter through export for ${eventName}`, async () => {
       const input = fixture('dynamodb'); input.Records = [input.Records[0]]; input.Records[0].eventName = eventName
