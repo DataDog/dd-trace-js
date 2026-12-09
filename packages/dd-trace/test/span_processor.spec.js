@@ -282,9 +282,9 @@ describe('SpanProcessor', () => {
       stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false },
       appsec: {},
       tracing: {},
-      sampler: {
-        sampleRate: 0,
-        spanSamplingRules: [
+      sampling: {
+        DD_TRACE_SAMPLE_RATE: 0,
+        DD_SPAN_SAMPLING_RULES: [
           {
             service: 'foo',
             name: 'bar',
@@ -298,7 +298,7 @@ describe('SpanProcessor', () => {
     const processor = new SpanProcessor(exporter, prioritySampler, config)
     processor.process(finishedSpan)
 
-    sinon.assert.calledWith(SpanSampler, config.sampler)
+    sinon.assert.calledWith(SpanSampler, config.sampling)
   })
 
   it('should erase the trace and stop execution when tracing=false', () => {
@@ -761,7 +761,9 @@ describe('OTLP span metrics service entries', () => {
 
   it('retains the service of a discarded parent when the trace is later kept', () => {
     config.flushMinSpans = 1
-    tracer._prioritySampler.configure(config.env, { rules: [{ sampleRate: 0, discard: true }] })
+    tracer._prioritySampler.configure(config.env, {
+      DD_TRACE_SAMPLING_RULES: [{ sampleRate: 0, discard: true }],
+    })
     const root = tracer.startSpan('root')
     const internal = tracer.startSpan('internal', { childOf: root })
     const entry = tracer.startSpan('entry', { childOf: root, tags: { service: 'db' } })
