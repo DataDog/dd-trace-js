@@ -349,29 +349,31 @@ class CiVisibilityExporter extends BufferingExporter {
       const { skippableSuites, correlationId, coverage } = cachedSkippableSuites
       return callback(null, skippableSuites, correlationId, coverage)
     }
-    const fsCacheKey = this.#prefetchedFsSkippableSuites.size > 0
-      ? buildSkippableSuitesCacheKey(requestConfiguration)
-      : undefined
-    const prefetchedSkippableSuites = fsCacheKey
-      ? this.#prefetchedFsSkippableSuites.get(fsCacheKey)
-      : undefined
-    if (prefetchedSkippableSuites) {
-      this.#prefetchedFsSkippableSuites.delete(fsCacheKey)
-    }
-    const fsCachedSkippableSuites = prefetchedSkippableSuites || readCachedSkippableSuites(requestConfiguration)
-    if (fsCachedSkippableSuites) {
-      const testLevel = requestConfiguration.testLevel || 'suite'
-      const shouldConsiderLineCoverage = Boolean(
-        requestConfiguration.isCoverageReportUploadEnabled &&
-        requestConfiguration.isLineCoverageSupported !== false
-      )
-      logSkippableSuitesResponse(fsCachedSkippableSuites, testLevel, shouldConsiderLineCoverage)
-      return callback(
-        null,
-        fsCachedSkippableSuites.skippableSuites,
-        fsCachedSkippableSuites.correlationId,
-        fsCachedSkippableSuites.coverage
-      )
+    if (!this._libraryConfig?.requireGit) {
+      const fsCacheKey = this.#prefetchedFsSkippableSuites.size > 0
+        ? buildSkippableSuitesCacheKey(requestConfiguration)
+        : undefined
+      const prefetchedSkippableSuites = fsCacheKey
+        ? this.#prefetchedFsSkippableSuites.get(fsCacheKey)
+        : undefined
+      if (prefetchedSkippableSuites) {
+        this.#prefetchedFsSkippableSuites.delete(fsCacheKey)
+      }
+      const fsCachedSkippableSuites = prefetchedSkippableSuites || readCachedSkippableSuites(requestConfiguration)
+      if (fsCachedSkippableSuites) {
+        const testLevel = requestConfiguration.testLevel || 'suite'
+        const shouldConsiderLineCoverage = Boolean(
+          requestConfiguration.isCoverageReportUploadEnabled &&
+          requestConfiguration.isLineCoverageSupported !== false
+        )
+        logSkippableSuitesResponse(fsCachedSkippableSuites, testLevel, shouldConsiderLineCoverage)
+        return callback(
+          null,
+          fsCachedSkippableSuites.skippableSuites,
+          fsCachedSkippableSuites.correlationId,
+          fsCachedSkippableSuites.coverage
+        )
+      }
     }
     if (this.#deferredGitUpload) {
       const deferred = this.#deferredGitUpload

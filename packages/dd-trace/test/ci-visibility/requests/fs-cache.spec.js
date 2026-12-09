@@ -139,6 +139,43 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.lstatSync(cacheDir).mode & 0o777, 0o700)
     })
 
+    it('bypasses cache when cache directory is writable by group or others on POSIX', function () {
+      if (process.platform === 'win32' || typeof process.getuid !== 'function') {
+        // POSIX-only file mode bits test.
+        this.skip()
+      }
+
+      for (const mode of [0o770, 0o702]) {
+        const fsCache = loadFsCache()
+        const cacheDir = fsCache.getCacheDir()
+        realFs.rmSync(cacheDir, { recursive: true, force: true })
+        realFs.mkdirSync(cacheDir, { mode })
+        realFs.chmodSync(cacheDir, mode)
+
+        const poisonedPath = path.join(cacheDir, 'dd-poisoned.json')
+        realFs.writeFileSync(poisonedPath, JSON.stringify({ timestamp: Date.now(), data: { poisoned: true } }), 'utf8')
+
+        assert.strictEqual(fsCache.readFromCache('poisoned'), undefined)
+        fsCache.writeToCache('should-not-write', { ok: true })
+        assert.strictEqual(realFs.existsSync(path.join(cacheDir, 'dd-should-not-write.json')), false)
+
+        let receivedKey
+        const onDone = sinon.spy()
+        fsCache.withCache(
+          'poisoned',
+          (cacheKey, cb) => {
+            receivedKey = cacheKey
+            cb(null, { live: true })
+          },
+          onDone
+        )
+
+        assert.strictEqual(receivedKey, null)
+        sinon.assert.calledOnceWithExactly(onDone, null, { live: true })
+        assert.strictEqual(realFs.lstatSync(cacheDir).mode & 0o777, mode)
+      }
+    })
+
     it('bypasses cache when cache directory path is a symlink', function () {
       if (process.platform === 'win32') {
         // Symlink creation without elevation is POSIX-only.
@@ -688,6 +725,52 @@ describe('ci-visibility/requests/fs-cache', () => {
       sinon.assert.calledOnceWithExactly(firstDone, null, { staleOwner: true })
       assert.strictEqual(realFs.existsSync(lockPath), true)
       assert.strictEqual(realFs.readFileSync(lockPath, 'utf8'), replacementLock)
+    })
+
+    it('keeps lock heartbeat and exit cleanup active across transient EBUSY ownership read errors', () => {
+      useFakeClock()
+      const key = 'heartbeat-ebusy'
+      const lockSuffix = `dd-${key}.lock`
+      let lockReadAttempt = 0
+      const fsCache = loadFsCache({
+        fs: {
+          readFileSync: (target, ...args) => {
+            if (typeof target === 'string' && target.endsWith(lockSuffix)) {
+              lockReadAttempt++
+              // Fail the first ownership check on tick 1 and the pre-rename check on tick 2
+              if (lockReadAttempt === 1 || lockReadAttempt === 3) {
+                throw Object.assign(new Error('resource busy'), { code: 'EBUSY' })
+              }
+            }
+            return realFs.readFileSync(target, ...args)
+          },
+        },
+      })
+
+      const targetLockPath = fsCache.getLockPath(key)
+      const onDone = sinon.spy()
+
+      fsCache.withCache(key, () => {}, onDone)
+      const initialTimestamp = JSON.parse(realFs.readFileSync(targetLockPath, 'utf8')).timestamp
+
+      // Tick 1 (30s): first ownership check hits EBUSY -> skips refresh without stopping heartbeat
+      clock.tick(30_000)
+      assert.strictEqual(JSON.parse(realFs.readFileSync(targetLockPath, 'utf8')).timestamp, initialTimestamp)
+
+      // Tick 2 (60s): second ownership check (pre-rename) hits EBUSY -> skips rename without stopping heartbeat
+      clock.tick(30_000)
+      assert.strictEqual(JSON.parse(realFs.readFileSync(targetLockPath, 'utf8')).timestamp, initialTimestamp)
+
+      // Tick 3 (90s): reads succeed -> heartbeat refreshes the lock timestamp
+      clock.tick(30_000)
+      const refreshedTimestamp = JSON.parse(realFs.readFileSync(targetLockPath, 'utf8')).timestamp
+      assert.ok(refreshedTimestamp > initialTimestamp)
+
+      // Lock must still be tracked for abnormal exit cleanup
+      const exitListeners = process.listeners('exit').filter(fn => !initialExitListeners.has(fn))
+      assert.strictEqual(exitListeners.length, 1)
+      exitListeners[0]()
+      assert.strictEqual(realFs.existsSync(targetLockPath), false)
     })
 
     it('cleans up heartbeat and releases lock if fetchFn throws synchronously', () => {

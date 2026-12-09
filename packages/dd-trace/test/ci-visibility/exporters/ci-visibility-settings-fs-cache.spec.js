@@ -1364,6 +1364,86 @@ describe('ci-visibility settings filesystem cache', () => {
     }
   })
 
+  it('honors required git uploads before serving fs-cached skippable suites', async () => {
+    const {
+      buildSkippableSuitesCacheKey,
+    } = require('../../../src/ci-visibility/intelligent-test-runner/get-skippable-suites')
+    const requireGitSettings = parseLibraryConfigurationResponse(SETTINGS_REQUIRE_GIT)
+
+    const failingExporter = makeExporter({
+      DD_CIVISIBILITY_ITR_ENABLED: true,
+      DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+    })
+    failingExporter._resolveCanUseCiVisProtocol(true)
+
+    const succeedingExporter = makeExporter({
+      DD_CIVISIBILITY_ITR_ENABLED: true,
+      DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+    })
+    succeedingExporter._resolveCanUseCiVisProtocol(true)
+
+    const settingsKey = cacheKeyForConfiguration(failingExporter, TEST_CONFIGURATION)
+    const skippableKey = buildSkippableSuitesCacheKey(failingExporter.getRequestConfiguration(TEST_CONFIGURATION))
+
+    try {
+      fs.writeFileSync(
+        getCachePath(settingsKey),
+        JSON.stringify({ timestamp: Date.now(), data: requireGitSettings }),
+        'utf8'
+      )
+      fs.writeFileSync(
+        getCachePath(skippableKey),
+        JSON.stringify({
+          timestamp: Date.now(),
+          data: { skippableSuites: ['cached.spec.js'], correlationId: 'corr-cached' },
+        }),
+        'utf8'
+      )
+
+      const uploadError = new Error('git upload failed')
+      failingExporter.sendGitMetadata = function () {
+        setImmediate(() => this._resolveGit(uploadError))
+      }
+
+      await requestLibraryConfiguration(failingExporter)
+      const failedResult = await new Promise((resolve) => {
+        failingExporter.getSkippableSuites(TEST_CONFIGURATION, (err, suites) => {
+          resolve({ err, suites })
+        })
+      })
+      assert.strictEqual(failedResult.err, uploadError)
+      assert.deepStrictEqual(failedResult.suites, [])
+
+      // Once the required git upload succeeds, the cached skippable entry is served without hitting the API
+      let finishGitUpload
+      succeedingExporter.sendGitMetadata = function () {
+        finishGitUpload = () => this._resolveGit(null)
+      }
+
+      await requestLibraryConfiguration(succeedingExporter)
+      let settled = false
+      const gatedRequest = new Promise((resolve, reject) => {
+        succeedingExporter.getSkippableSuites(TEST_CONFIGURATION, (err, suites, correlationId) => {
+          settled = true
+          if (err) return reject(err)
+          resolve({ suites, correlationId })
+        })
+      })
+
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(settled, false, 'must wait for required git upload before serving fs-cached skippable suites')
+
+      finishGitUpload()
+      assert.deepStrictEqual(await gatedRequest, {
+        suites: ['cached.spec.js'],
+        correlationId: 'corr-cached',
+      })
+    } finally {
+      cleanup(failingExporter, TEST_CONFIGURATION)
+      try { fs.unlinkSync(getCachePath(skippableKey)) } catch { /* ignore */ }
+    }
+  })
+
   it('preserves shallow-history recovery for impacted tests when settings and skippable are fs-cached', async () => {
     const {
       buildSkippableSuitesCacheKey,

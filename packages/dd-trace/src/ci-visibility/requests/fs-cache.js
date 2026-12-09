@@ -250,6 +250,10 @@ function ensureCacheDir () {
         log.debug('Filesystem cache directory is not owned by current user: %s', dir)
         return
       }
+      if ((stats.mode & 0o022) !== 0) {
+        log.debug('Filesystem cache directory is writable by group or others: %s', dir)
+        return
+      }
       if ((stats.mode & 0o077) !== 0) {
         fs.chmodSync(dir, 0o700)
       }
@@ -680,18 +684,23 @@ function acquireLockFile (lockPath, token, purpose) {
 }
 
 /**
- * Checks whether `lockPath` currently holds a lock owned by `token`.
+ * Checks whether `lockPath` currently holds a lock owned by `token`, distinguishing
+ * transient read errors (`EACCES`, `EPERM`, `EBUSY`) from confirmed loss of ownership.
  *
  * @param {string} lockPath
  * @param {string} token
+ * @returns {'owned' | 'not-owned' | 'unreadable'}
  */
-function isLockOwnedBy (lockPath, token) {
+function checkLockOwnership (lockPath, token) {
   try {
     const content = fs.readFileSync(lockPath, 'utf8')
     const lock = parseLockContent(content)
-    return lock?.token === token
-  } catch {
-    return false
+    return lock?.token === token ? 'owned' : 'not-owned'
+  } catch (err) {
+    if (TRANSIENT_LOCK_READ_CODES.has(err.code)) {
+      return 'unreadable'
+    }
+    return 'not-owned'
   }
 }
 
@@ -702,7 +711,7 @@ function isLockOwnedBy (lockPath, token) {
  * @param {string} token
  */
 function releaseOwnedLock (lockPath, token) {
-  if (!isLockOwnedBy(lockPath, token)) {
+  if (checkLockOwnership(lockPath, token) !== 'owned') {
     return false
   }
   try {
@@ -720,16 +729,18 @@ function releaseOwnedLock (lockPath, token) {
  * @param {string} token
  */
 function touchOwnedLock (lockPath, token) {
-  if (!isLockOwnedBy(lockPath, token)) {
-    return false
+  const ownership = checkLockOwnership(lockPath, token)
+  if (ownership !== 'owned') {
+    return ownership === 'unreadable'
   }
 
   const tmpPath = `${lockPath}.tmp.${process.pid}.${randomUUID()}`
   try {
     fs.writeFileSync(tmpPath, serializeLock(token), { encoding: 'utf8', mode: 0o600 })
-    if (!isLockOwnedBy(lockPath, token)) {
+    const ownershipBeforeRename = checkLockOwnership(lockPath, token)
+    if (ownershipBeforeRename !== 'owned') {
       try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
-      return false
+      return ownershipBeforeRename === 'unreadable'
     }
     renameAtomic(tmpPath, lockPath)
     return true
