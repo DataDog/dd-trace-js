@@ -1313,32 +1313,34 @@ for (const version of versions) {
           })
         }
 
-        it('uses legacy Mocha policies when there are no WebdriverIO policies', async () => {
-          receiver.setSettings({ test_management: { enabled: true } })
-          receiver.setTestManagementTestResponses([
-            {},
-            {
-              mocha: {
-                suites: {
-                  'test-management.e2e.js': {
-                    tests: {
-                      'WebdriverIO Test Management is disabled': { properties: { disabled: true } },
+        for (const [label, modules] of [['empty', {}], ['null', null]]) {
+          it(`uses legacy Mocha policies when WebdriverIO modules are ${label}`, async () => {
+            receiver.setSettings({ test_management: { enabled: true } })
+            receiver.setTestManagementTestResponses([
+              modules,
+              {
+                mocha: {
+                  suites: {
+                    'test-management.e2e.js': {
+                      tests: {
+                        'WebdriverIO Test Management is disabled': { properties: { disabled: true } },
+                      },
                     },
                   },
                 },
               },
-            },
-          ])
+            ])
 
-          await runScenario('testManagement', 1, payloads => {
-            const disabled = getEvents(payloads).find(event =>
-              event.type === 'test' && event.content.meta[TEST_NAME].endsWith('is disabled')
-            )
-            assert.deepStrictEqual(receiver.getTestManagementRequestModules(), ['webdriverio', 'mocha'])
-            assert.strictEqual(disabled.content.meta[TEST_STATUS], 'skip')
-            assert.strictEqual(disabled.content.meta[TEST_MANAGEMENT_IS_DISABLED], 'true')
-          }, {}, 1)
-        })
+            await runScenario('testManagement', 1, payloads => {
+              const disabled = getEvents(payloads).find(event =>
+                event.type === 'test' && event.content.meta[TEST_NAME].endsWith('is disabled')
+              )
+              assert.deepStrictEqual(receiver.getTestManagementRequestModules(), ['webdriverio', 'mocha'])
+              assert.strictEqual(disabled.content.meta[TEST_STATUS], 'skip')
+              assert.strictEqual(disabled.content.meta[TEST_MANAGEMENT_IS_DISABLED], 'true')
+            }, {}, 1)
+          })
+        }
 
         it('applies disabled, quarantined, and attempt-to-fix policies', async () => {
           receiver.setSettings({

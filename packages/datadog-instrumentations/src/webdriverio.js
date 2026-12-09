@@ -1411,7 +1411,7 @@ function configureCoordinator (state, response) {
     }
     requestCoordinatorData(state, testManagementTestsCh, response => {
       // The response may already include legacy Mocha policies when it came from a precomputed manifest.
-      if (!response?.err && response?.testManagementTests &&
+      if (!response?.err && response?.testManagementTests !== undefined &&
           getMochaFrameworkData(response.testManagementTests) === undefined) {
         requestCoordinatorData(state, testManagementTestsCh, applyTestManagementTests, 'mocha')
         return
