@@ -17,6 +17,7 @@ const {
 const { getClientStatusValidator } = require('../../dd-trace/src/plugins/util/status-validator')
 const { buildClientHttpUrl, getQsObfuscator } = require('../../dd-trace/src/plugins/util/url')
 const { clientResourceName } = require('../../dd-trace/src/plugins/util/path-quantization')
+const { stripQueryAndFragment } = require('../../dd-trace/src/util')
 
 const HTTP_HEADERS = formats.HTTP_HEADERS
 const HTTP_STATUS_CODE = tags.HTTP_STATUS_CODE
@@ -27,6 +28,7 @@ const CLIENT = kinds.CLIENT
 
 const HTTP2_HEADER_METHOD = ':method'
 const HTTP2_HEADER_PATH = ':path'
+const HTTP2_HEADER_PROTOCOL = ':protocol'
 const HTTP2_HEADER_STATUS = ':status'
 const HTTP2_METHOD_GET = 'GET'
 
@@ -38,8 +40,9 @@ class Http2ClientPlugin extends ClientPlugin {
     const { authority, options, headers = {} } = message
     const otelSemantics = this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED
     const sessionDetails = extractSessionDetails(authority, options, otelSemantics)
-    const path = headers[HTTP2_HEADER_PATH] || '/'
-    const pathname = path.split(/[?#]/, 1)[0]
+    const requestPath = headers[HTTP2_HEADER_PATH]
+    const path = requestPath || '/'
+    const pathname = stripQueryAndFragment(path)
     const method = headers[HTTP2_HEADER_METHOD] || HTTP2_METHOD_GET
     const base = `${sessionDetails.protocol}//${sessionDetails.host}:${sessionDetails.port}`
     const uri = `${base}${pathname}`
@@ -48,9 +51,11 @@ class Http2ClientPlugin extends ClientPlugin {
       ? `${sessionDetails.protocol}//REDACTED:REDACTED@${sessionDetails.host}:${sessionDetails.port}`
       : base
     const otelUri = sessionDetails.hasAuth ? `${otelBase}${pathname}` : uri
+    const classicConnect = method === 'CONNECT' && headers[HTTP2_HEADER_PROTOCOL] === undefined
+    const resourcePath = requestPath === undefined && classicConnect ? '' : pathname
     const resource = otelSemantics
       ? otelHttpResourceName(method)
-      : clientResourceName(method, pathname, this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE)
+      : clientResourceName(method, resourcePath, this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE)
 
     const store = storage('legacy').getStore()
     const childOf = store && allowed ? store.span : null

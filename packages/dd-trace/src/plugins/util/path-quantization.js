@@ -1,20 +1,36 @@
 'use strict'
 
-// Segments made up only of letters, hyphens and underscores carry no
-// request-specific value, so they survive quantization. Anything containing a
-// digit, a special character or a non-ASCII byte is replaced.
-const PRESERVED_SEGMENT = /^[A-Za-z_-]+$/
-
-// API version segments (eg. `v1`) are kept despite containing digits.
-const API_VERSION_SEGMENT = /^v[0-9]+$/
-
-// Matches the placeholder used by the Ruby and Go tracers for this same
-// setting, so the same request quantizes identically across languages. Unlike
-// `?`, it cannot be mistaken for the start of a query string downstream.
 const PLACEHOLDER = '*'
 
 /**
- * Value of a single hex digit, or -1 when the character is not a hex digit.
+ * Preserve ASCII letters, hyphens, underscores, and API versions such as v2.
+ *
+ * @param {string} path request path or decoded segment
+ * @param {number} start inclusive segment start
+ * @param {number} end exclusive segment end
+ */
+function isPreservedSegment (path, start, end) {
+  if (path.charCodeAt(start) === 118 && start + 1 < end) {
+    const next = path.charCodeAt(start + 1)
+    if (next >= 48 && next <= 57) {
+      for (let i = start + 2; i < end; i++) {
+        const code = path.charCodeAt(i)
+        if (code < 48 || code > 57) return false
+      }
+      return true
+    }
+  }
+
+  for (let i = start; i < end; i++) {
+    const code = path.charCodeAt(i)
+    const lower = code | 32
+    if ((lower < 97 || lower > 122) && code !== 45 && code !== 95) return false
+  }
+  return true
+}
+
+/**
+ * Value of a single hex digit, or -1 for an invalid digit.
  *
  * @param {number} code character code
  */
@@ -26,42 +42,30 @@ function hexValue (code) {
 }
 
 /**
- * Percent-decode a single path segment so that an encoded but otherwise
- * unremarkable segment (eg. `%68ello`) is not quantized purely for being
- * encoded.
+ * Decode within the original segment boundary. Each non-ASCII byte or invalid
+ * escape makes the segment ineligible for preservation.
  *
- * Decoding one segment at a time is deliberate: decoding the whole path first
- * would turn an encoded `%2F` into a separator and invent path structure that
- * the request never had.
- *
- * Invalid escapes are emitted verbatim rather than throwing, so this never
- * needs a caller-side guard. Multi-byte UTF-8 escapes decode to individual
- * bytes, which is harmless here because any byte above ASCII fails
- * `PRESERVED_SEGMENT` and the segment is replaced before it can be emitted.
- *
- * @param {string} segment raw path segment
+ * @param {string} path request path
+ * @param {number} start inclusive segment start
+ * @param {number} end exclusive segment end
+ * @param {number} escape index of the first percent sign in the segment
  */
-function decodeSegment (segment) {
-  if (!segment.includes('%')) return segment
-
+function decodeSegment (path, start, end, escape) {
   let decoded = ''
 
-  for (let i = 0; i < segment.length; i++) {
-    if (segment[i] === '%' && i + 2 < segment.length) {
-      const high = hexValue(segment.charCodeAt(i + 1))
-      const low = hexValue(segment.charCodeAt(i + 2))
+  do {
+    if (escape + 2 >= end) return
+    const high = hexValue(path.charCodeAt(escape + 1))
+    if (high === -1) return
+    const low = hexValue(path.charCodeAt(escape + 2))
+    if (low === -1) return
 
-      if (high !== -1 && low !== -1) {
-        decoded += String.fromCharCode(high * 16 + low)
-        i += 2
-        continue
-      }
-    }
+    decoded += path.slice(start, escape) + String.fromCharCode(high * 16 + low)
+    start = escape + 3
+    escape = path.indexOf('%', start)
+  } while (escape !== -1 && escape < end)
 
-    decoded += segment[i]
-  }
-
-  return decoded
+  return decoded + path.slice(start, end)
 }
 
 /**
@@ -84,20 +88,36 @@ function decodeSegment (segment) {
 function quantizePath (path) {
   if (!path || path === '/') return '/'
 
-  const segments = path.split('/')
-  let quantized = ''
+  const rooted = path[0] === '/'
+  const length = path.length
+  let quantized = rooted ? '' : '/'
+  let copyFrom = 0
+  let escape = path.indexOf('%')
+  if (escape === -1) escape = length
+  let start = rooted ? 1 : 0
 
-  for (let i = 0; i < segments.length; i++) {
-    const segment = decodeSegment(segments[i])
+  while (start < length) {
+    const slash = path.indexOf('/', start)
+    const end = slash === -1 ? length : slash
+    let replacement
 
-    if (i > 0) quantized += '/'
+    if (escape < end) {
+      const decoded = decodeSegment(path, start, end, escape)
+      replacement = decoded && isPreservedSegment(decoded, 0, decoded.length) ? decoded : PLACEHOLDER
+      escape = path.indexOf('%', end + 1)
+      if (escape === -1) escape = length
+    } else if (start !== end && !isPreservedSegment(path, start, end)) {
+      replacement = PLACEHOLDER
+    }
 
-    quantized += segment === '' || PRESERVED_SEGMENT.test(segment) || API_VERSION_SEGMENT.test(segment)
-      ? segment
-      : PLACEHOLDER
+    if (replacement !== undefined) {
+      quantized += path.slice(copyFrom, start) + replacement
+      copyFrom = end
+    }
+    start = end + 1
   }
 
-  return quantized.startsWith('/') ? quantized : `/${quantized}`
+  return quantized + path.slice(copyFrom)
 }
 
 /**
@@ -113,13 +133,17 @@ function clientResourceName (method, path, enabled) {
     return method
   }
 
-  if (path && path[0] !== '/') {
-    const firstChar = path[0]
+  const firstChar = path?.[0]
+  if (firstChar !== '/') {
+    if (path === '*') return `${method} *`
+    if (method === 'CONNECT') return method
+
     // Both http:// and https:// have a slash at index 6.
     if ((firstChar === 'h' || firstChar === 'H') && path[6] === '/') {
       const prefix = path.slice(0, 8).toLowerCase()
-      if (prefix.startsWith('http://') || prefix.startsWith('https://')) {
-        const pathStart = path.indexOf('/', path.indexOf(':') + 3)
+      const authorityStart = prefix.startsWith('http://') ? 7 : prefix === 'https://' ? 8 : 0
+      if (authorityStart) {
+        const pathStart = path.indexOf('/', authorityStart)
         path = pathStart === -1 ? '/' : path.slice(pathStart)
       }
     }

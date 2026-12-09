@@ -1,5 +1,7 @@
 'use strict'
 
+const { once } = require('node:events')
+
 const { afterEach, beforeEach, describe, it } = require('mocha')
 
 const satisfies = require('../../../vendor/dist/semifies')
@@ -113,6 +115,31 @@ describe('Plugin', () => {
 
               fetch.fetch(`http://localhost:${port}/users/123?token=secret`, { method: 'GET' })
             })
+          })
+
+          it('uses the method alone for a classic CONNECT request', async function () {
+            // Undici 5.6.0 first accepts authority-form CONNECT targets.
+            if (!satisfies(resolvedVersion, '>=5.6.0')) {
+              this.skip()
+              return
+            }
+
+            appListener = require('http').createServer()
+            appListener.on('connect', (req, socket) => {
+              socket.end('HTTP/1.1 200 Connection Established\r\n\r\n')
+            })
+            appListener.listen(0, 'localhost')
+            await once(appListener, 'listening')
+
+            const port = (/** @type {import('net').AddressInfo} */ (appListener.address())).port
+            const client = new fetch.Client(`http://localhost:${port}`)
+            try {
+              const trace = agent.assertFirstTraceSpan({ resource: 'CONNECT' })
+              const connection = client.connect({ path: 'example.test:443' }).then(({ socket }) => socket.destroy())
+              await Promise.all([trace, connection])
+            } finally {
+              await client.close()
+            }
           })
         })
 

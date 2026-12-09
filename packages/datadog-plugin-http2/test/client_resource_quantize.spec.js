@@ -1,5 +1,7 @@
 'use strict'
 
+const { once } = require('node:events')
+
 const { afterEach, beforeEach, describe, it } = require('mocha')
 
 const agent = require('../../dd-trace/test/plugins/agent')
@@ -10,8 +12,8 @@ describe('Plugin', () => {
       let http2
       let appListener
 
-      function server (listener) {
-        const server = require('http2').createServer()
+      function server (listener, options) {
+        const server = require('http2').createServer(options)
         server.on('stream', stream => {
           stream.respond({ ':status': 200 })
           stream.end()
@@ -22,9 +24,9 @@ describe('Plugin', () => {
         return server
       }
 
-      function request (port, path) {
+      function request (port, path, headers) {
         const client = http2.connect(`http://localhost:${port}`)
-        const req = client.request({ ':path': path, ':method': 'GET' })
+        const req = client.request({ ':path': path, ...headers })
         req.on('response', () => {
           req.resume()
           req.on('end', () => client.close())
@@ -78,6 +80,39 @@ describe('Plugin', () => {
 
             request(port, '/users/123').on('error', done)
           })
+        })
+
+        it('keeps the asterisk in server-wide OPTIONS', done => {
+          appListener = server(port => {
+            agent.assertFirstTraceSpan({ resource: 'OPTIONS *' }).then(done).catch(done)
+
+            request(port, '*', { ':method': 'OPTIONS' }).on('error', done)
+          })
+        })
+
+        it('uses the method alone for a classic CONNECT request', done => {
+          appListener = server(port => {
+            agent.assertFirstTraceSpan({ resource: 'CONNECT' }).then(done).catch(done)
+
+            request(port, undefined, { ':method': 'CONNECT', ':authority': 'example.test:443' }).on('error', done)
+          })
+        })
+
+        it('uses the default path for an extended CONNECT request', async () => {
+          const port = await new Promise(resolve => {
+            appListener = server(resolve, { settings: { enableConnectProtocol: true } })
+          })
+          const session = http2.connect(`http://localhost:${port}`)
+          try {
+            await once(session, 'remoteSettings')
+            const trace = agent.assertFirstTraceSpan({ resource: 'CONNECT /' })
+            const req = session.request({ ':method': 'CONNECT', ':protocol': 'websocket' })
+            req.resume()
+            req.end()
+            await Promise.all([trace, once(req, 'end')])
+          } finally {
+            session.destroy()
+          }
         })
 
         it('keeps the query string out of the resource name', done => {
