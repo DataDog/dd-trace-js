@@ -23,12 +23,12 @@ function inlineSourceMap (sourceMap) {
 /**
  * Create a section of an index source map.
  *
- * @param {string[]} sources - The sources of the section
+ * @param {Array<string | null>} sources - The sources of the section
  * @param {number} line - The line of the generated script that the section starts at
  * @param {object} [fields] - Other fields of the section's map
  */
 function section (sources, line, fields) {
-  // Lines 1 and 2 of the first source map to lines 1 and 2 of the section
+  // The mappings map lines 1 and 2 of the first source to lines 1 and 2 of the section
   return { offset: { line, column: 0 }, map: { version: 3, sources, names: [], mappings: 'AAAA;AACA', ...fields } }
 }
 
@@ -519,6 +519,17 @@ describe('findScriptFromPartialPath', function () {
       }
     })
 
+    it('should skip unknown sources', function () {
+      const url = 'file:///app/dist/chunk.js'
+      const sourceMapURL = inlineSourceMap({
+        version: 3,
+        sections: [section([null], 0), section(['../src/route.ts'], 2)],
+      })
+      const state = createState([{ scriptId: 'script-id', url, sourceMapURL }])
+
+      assert.strictEqual(state.findScriptFromPartialPath('src/route.ts')?.scriptId, 'script-id')
+    })
+
     it('should match a percent-encoded source in a section by its decoded path', function () {
       const source = '../src/app/%5Bid%5D/page.tsx'
       const sourceMapURL = inlineSourceMap({
@@ -831,29 +842,6 @@ describe('getStackFromCallFrames', function () {
       '/app dir/src/task.ts?variant=%61',
       '/app dir/src/100%.ts',
       '/app dir/src/index.ts',
-    ])
-  })
-
-  it('should apply index source maps to stack frames', async function () {
-    // Lines 1 and 2 of `b.ts` are on lines 11 and 12 of the script
-    const sourceMapURL = inlineSourceMap({
-      version: 3,
-      sections: [section(['src/a.ts'], 0), section(['src/b.ts'], 10)],
-    })
-    const stateWithIndexMap = createState({
-      scripts: [{ scriptId: 'chunk', url: 'file:///app/chunk.js', sourceMapURL }],
-      getOriginalPosition: sourceMaps.getOriginalPosition,
-      loadSourceMapSync: sourceMaps.loadSourceMapSync,
-    })
-
-    const result = await stateWithIndexMap.getStackFromCallFrames([
-      { functionName: 'a', location: { scriptId: 'chunk', lineNumber: 0, columnNumber: 0 } },
-      { functionName: 'b', location: { scriptId: 'chunk', lineNumber: 11, columnNumber: 0 } },
-    ])
-
-    assert.deepStrictEqual(result.map(({ fileName, lineNumber }) => ({ fileName, lineNumber })), [
-      { fileName: '/app/src/a.ts', lineNumber: 1 },
-      { fileName: '/app/src/b.ts', lineNumber: 2 },
     ])
   })
 

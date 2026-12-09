@@ -210,7 +210,7 @@ session.on('Debugger.scriptParsed', ({ params }) => {
         const map = loadSourceMapSync(params.url, params.sourceMapURL)
         // An index map, such as the ones Turbopack writes, has no sources of its own. Each of its sections holds a
         // regular map, and the `source-map` dependency looks up a source in each of these maps in turn.
-        const sourceLists = map.sections ? map.sections.map((section) => section.map?.sources) : [map.sources]
+        const sourceLists = map.sections == null ? [map.sources] : map.sections.map((section) => section?.map?.sources)
         if (!sourceLists.every(Array.isArray)) {
           throw new TypeError('Source map has neither sources nor sections that each have a map with sources')
         }
@@ -226,6 +226,8 @@ session.on('Debugger.scriptParsed', ({ params }) => {
       }
       const { url, scriptId, sourceMapURL } = params
       for (const source of sources) {
+        // A source is `null` when it's unknown, such as for code a bundler generated
+        if (typeof source !== 'string') continue
         // TODO: Take source map `sourceRoot` into account?
         const script = {
           // Lowercase file paths once here, rather than on every probe lookup
