@@ -130,27 +130,31 @@ describe('get-test-management-tests', () => {
     })
   })
 
-  it('keeps module-scoped and unscoped responses in separate cache entries', async () => {
-    const params = { ...DEFAULT_PARAMS, testManagementModule: 'vitest' }
-    const vitestModules = { vitest: { suites: {} } }
+  it('keeps unscoped and different module responses in separate cache entries', async () => {
+    const cases = [
+      [DEFAULT_PARAMS, TEST_MGMT_RESPONSE.data.attributes.modules],
+      [{ ...DEFAULT_PARAMS, testManagementModule: 'webdriverio' }, { webdriverio: { suites: {} } }],
+      [{ ...DEFAULT_PARAMS, testManagementModule: 'mocha' }, { mocha: { suites: {} } }],
+    ]
     const getTests = promisify(getTestManagementTests)
-    const path = '/api/v2/test/libraries/test-management/tests'
+    const requests = nock(BASE_URL)
 
-    cleanup(params)
     try {
-      const requests = nock(BASE_URL)
-        .post(path, body => !Object.hasOwn(body.data.attributes, 'module'))
-        .reply(200, JSON.stringify(TEST_MGMT_RESPONSE))
-        .post(path, body => body.data.attributes.module === 'vitest')
-        .reply(200, JSON.stringify({ data: { attributes: { modules: vitestModules } } }))
+      for (const [params, modules] of cases) {
+        cleanup(params)
+        requests
+          .post('/api/v2/test/libraries/test-management/tests',
+            body => body.data.attributes.module === params.testManagementModule)
+          .reply(200, JSON.stringify({ data: { attributes: { modules } } }))
+        assert.deepStrictEqual(await getTests(params), modules)
+      }
 
-      assert.deepStrictEqual(await getTests(DEFAULT_PARAMS), TEST_MGMT_RESPONSE.data.attributes.modules)
-      assert.deepStrictEqual(await getTests(params), vitestModules)
       requests.done()
-      assert.deepStrictEqual(await getTests(DEFAULT_PARAMS), TEST_MGMT_RESPONSE.data.attributes.modules)
-      assert.deepStrictEqual(await getTests(params), vitestModules)
+      for (const [params, modules] of cases) {
+        assert.deepStrictEqual(await getTests(params), modules)
+      }
     } finally {
-      cleanup(params)
+      for (const [params] of cases) cleanup(params)
     }
   })
 

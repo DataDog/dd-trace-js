@@ -100,6 +100,7 @@ function isPlaywrightFailureVideo (attachment) {
 
 class PlaywrightPlugin extends CiPlugin {
   static id = 'playwright'
+  static testManagementModule = 'playwright'
 
   #isFinalizingAfterError = false
   #finishPendingTestFinishes

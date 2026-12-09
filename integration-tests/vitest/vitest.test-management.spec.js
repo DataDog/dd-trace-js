@@ -1058,12 +1058,6 @@ versions.forEach((version) => {
           const runDisableTest = (done, isDisabling, extraEnvVars = {}) => {
             let stdout = ''
             const testAssertionsPromise = getTestAssertions(isDisabling)
-            const requestedModules = []
-            receiver.on('message', ({ url, payload }) => {
-              if (url === '/api/v2/test/libraries/test-management/tests') {
-                requestedModules.push(payload?.data?.attributes?.module)
-              }
-            })
 
             childProcess = exec(
               './node_modules/.bin/vitest run',
@@ -1087,7 +1081,7 @@ versions.forEach((version) => {
 
             childProcess.on('exit', (exitCode) => {
               testAssertionsPromise.then(() => {
-                assert.deepStrictEqual(requestedModules, isDisabling ? ['vitest'] : [])
+                assert.deepStrictEqual(receiver.getTestManagementRequestModules(), isDisabling ? ['vitest'] : [])
                 if (isDisabling) {
                   assert.doesNotMatch(stdout, /I am running/)
                   assert.match(stdout, /Disabled: \d+ tests? skipped\./)

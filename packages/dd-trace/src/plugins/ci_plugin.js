@@ -445,13 +445,16 @@ module.exports = class CiPlugin extends Plugin {
       return ctx.currentStore
     })
 
-    this.addSub(`ci:${this.constructor.id}:test-management-tests`, ({ onDone }) => {
+    this.addSub(`ci:${this.constructor.id}:test-management-tests`, ({
+      onDone,
+      testManagementModule = this.constructor.testManagementModule,
+    }) => {
       if (!this.tracer._exporter?.getTestManagementTests) {
         return onDone({ err: new Error('Test optimization was not initialized correctly') })
       }
       const testConfiguration = {
         ...this.testConfiguration,
-        testManagementModule: this.constructor.testManagementModule,
+        testManagementModule,
       }
       this.tracer._exporter.getTestManagementTests(testConfiguration, (err, testManagementTests) => {
         if (err) {
