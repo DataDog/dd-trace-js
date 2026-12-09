@@ -288,31 +288,47 @@ describe('bundled flagging provider smoke tests', () => {
     })
   }
 
-  for (const { name, attribute, context, variant } of [
+  // Rules on targetingKey read the context targeting key; id rules keep working.
+  for (const { name, operator = 'ONE_OF', value = ['user'], attribute = 'targetingKey', context, variant } of [
+    { name: 'matches a targetingKey rule', context: { targetingKey: 'user' }, variant: 'on' },
     {
-      name: 'matches a targetingKey rule',
-      attribute: 'targetingKey',
+      name: 'matches one of several targeting keys',
+      value: ['user', 'baz'],
+      context: { targetingKey: 'baz' },
+      variant: 'on',
+    },
+    { name: 'does not match a targetingKey rule for another key', context: { targetingKey: 'other' }, variant: 'off' },
+    { name: 'does not match a targetingKey rule without a key', context: {}, variant: 'off' },
+    {
+      name: 'matches an unlisted key under NOT_ONE_OF',
+      operator: 'NOT_ONE_OF',
+      context: { targetingKey: 'other' },
+      variant: 'on',
+    },
+    { name: 'does not match NOT_ONE_OF without a key', operator: 'NOT_ONE_OF', context: {}, variant: 'off' },
+    {
+      name: 'matches a targetingKey pattern',
+      operator: 'MATCHES',
+      value: '^us',
       context: { targetingKey: 'user' },
       variant: 'on',
     },
     {
-      name: 'does not match a targetingKey rule for another key',
-      attribute: 'targetingKey',
-      context: { targetingKey: 'other' },
+      name: 'does not treat a present targeting key as null',
+      operator: 'IS_NULL',
+      value: true,
+      context: { targetingKey: 'user' },
       variant: 'off',
     },
-    {
-      name: 'does not match a targetingKey rule without a key',
-      attribute: 'targetingKey',
-      context: {},
-      variant: 'off',
-    },
+    { name: 'treats a missing targeting key as null', operator: 'IS_NULL', value: true, context: {}, variant: 'on' },
     { name: 'keeps matching an id rule', attribute: 'id', context: { targetingKey: 'user' }, variant: 'on' },
   ]) {
-    it(`${name} against the context targeting key through the bundled provider`, async () => {
-      provider.setConfiguration(ruleConfiguration('ONE_OF', ['user'], attribute))
+    it(`${name} through the bundled provider`, async () => {
+      provider.setConfiguration(ruleConfiguration(operator, value, attribute))
       const details = await provider.resolveBooleanEvaluation('flag', false, context, log)
       assert.strictEqual(details.variant, variant)
+      assert.strictEqual(details.value, variant === 'on')
+      assert.strictEqual(details.reason, variant === 'on' ? 'TARGETING_MATCH' : 'STATIC')
       assert.strictEqual(details.errorCode, undefined)
     })
   }
