@@ -79,6 +79,45 @@ Please read the [CONTRIBUTING.md](https://github.com/DataDog/dd-trace-js/blob/ma
 ESM support requires an _additional_ command line argument when starting the Node.js process.
 For more information, see the [section on ESM support](https://docs.datadoghq.com/tracing/trace_collection/automatic_instrumentation/dd_libraries/nodejs/#esm-applications-only-import-the-loader) in the Node.js tracer documentation.
 
+### Experimental Bun ESM/CJS instrumentation
+
+On Bun 1.4.6 or later (currently canary builds only), you can opt in to a Bun `onLoad` plugin that
+instruments dependencies in `node_modules` instead of patching `require()`. Opt in by preloading one of these
+entry points:
+
+- `bun --preload dd-trace/bun` turns on the plugin and initializes the tracer.
+- `bun --preload dd-trace/bun/register` only turns on the plugin, for applications that call
+  `require('dd-trace').init()` themselves.
+
+Both can also be listed under `preload` in `bunfig.toml`. The entry point must load before the tracer; one
+that loads later only emits a warning, and the tracer keeps patching `require()`. Without the opt-in, or on
+older Bun releases, the tracer keeps its previous behavior.
+
+The plugin applies Orchestrion source rewriting and hands the modules of instrumented packages to the existing
+instrumentation hooks:
+
+- ESM files of instrumented packages load through an `import-in-the-middle` facade. The original module
+  loads at the same path with a `?dd-trace-bun-original` query, which also appears in its `import.meta.url`.
+- CommonJS files that an instrumentation targets are wrapped, so their exports reach the hooks once,
+  whether `import` or `require()` loads them.
+- Instrumented Node.js builtins are instrumented once when the tracer starts. Bun serves its own `ws` and
+  `undici` for those bare specifiers; the tracer instruments the npm packages only when their files load,
+  such as through a deep `undici/lib/...` path.
+
+Hooks for files outside `node_modules`, such as the AWS Lambda handler, are not applied on these Bun releases.
+
+With `dd-trace/bun/register`, initialize the tracer before those dependencies load. If your entry point imports
+them statically, prefer `bun --preload dd-trace/bun`. Put it before other preloads that import Node.js builtins:
+Bun does not update named ESM exports on builtin modules that have already been imported.
+
+Bun's load hook does not report the file format. The tracer looks for CommonJS `module`/`exports` references or
+static ESM declarations in `.js`, `.cjs`, and `.mjs` files rather than inferring the format from `require()`,
+`import()`, or package metadata. Untyped `.js` can use either format.
+Mixed-mode or ambiguous sources (including files without recognizable format markers) fall through to Bun
+unchanged.
+The hook cannot distinguish a target imported as text from the same file loaded as code;
+a text import of an instrumented file may therefore return its rewritten or wrapped source.
+
 
 ## Serverless / Lambda
 
