@@ -875,6 +875,30 @@ describe('Tracer', () => {
       sinon.assert.notCalled(storeConfig)
     })
 
+    it('should store service discovery metadata when thread context is enabled under Test Optimization', () => {
+      const storeConfig = sinon.stub().returns({})
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+      const originalOtelCtx = process.env.DD_TRACE_OTEL_CTX_ENABLED
+
+      try {
+        process.env.DD_TRACE_OTEL_CTX_ENABLED = 'true'
+
+        // eslint-disable-next-line no-new
+        new PatchedTracer(freshGetConfig({
+          isCiVisibility: true,
+          experimental: { exporter: 'playwright_worker' },
+        }))
+
+        sinon.assert.calledOnce(storeConfig)
+      } finally {
+        if (originalOtelCtx === undefined) delete process.env.DD_TRACE_OTEL_CTX_ENABLED
+        else process.env.DD_TRACE_OTEL_CTX_ENABLED = originalOtelCtx
+      }
+    })
+
     it('should store service discovery metadata for regular APM tracer instances', () => {
       const storeConfig = sinon.stub().returns({})
       const freshGetConfig = proxyquire('../src/config', {})

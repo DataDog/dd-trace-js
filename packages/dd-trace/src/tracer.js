@@ -44,7 +44,7 @@ class DatadogTracer extends Tracer {
       flushLoadOrderWarnings(logDiagnostic)
     }
 
-    if (!IS_SERVERLESS && !config.isCiVisibility) {
+    if (!IS_SERVERLESS && (!config.isCiVisibility || config.DD_TRACE_OTEL_CTX_ENABLED)) {
       const storeConfig = require('./tracer_metadata')
       const metadata = storeConfig(config)
       if (metadata === undefined) {
