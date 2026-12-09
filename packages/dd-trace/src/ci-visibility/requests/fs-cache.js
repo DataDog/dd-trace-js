@@ -4,6 +4,7 @@ const { createHash, createHmac, randomUUID } = require('node:crypto')
 const fs = require('node:fs')
 const { hostname, tmpdir } = require('node:os')
 const path = require('node:path')
+const { types } = require('node:util')
 
 const { version: tracerVersion } = require('../../../../../package.json')
 const getConfig = require('../../config')
@@ -93,6 +94,7 @@ function canonicalizeValue (value, seen = new Set()) {
   if (value === undefined) return UNDEFINED_SENTINEL
   if (value === null || typeof value !== 'object') return value
   if (value instanceof URL) return value.href
+  if (types.isDate(value)) return Date.prototype.toJSON.call(value)
   if (seen.has(value)) return '[Circular]'
 
   seen.add(value)
@@ -350,18 +352,24 @@ function pruneExpiredCacheFile (dir, name, filePath) {
   const key = name.slice(3, -5)
   const lockPath = path.join(dir, `dd-${key}.lock`)
   const pruneToken = randomUUID()
+  const pruneDeadline = monotonicNowMs() + TAKEOVER_WRITE_WINDOW_MS
   const acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE)
   if (acquired !== true) return
 
   try {
     const stats = fs.lstatSync(filePath)
-    if (stats.isFile() && Date.now() - stats.mtimeMs > MAX_CACHE_FILE_AGE_MS) {
-      fs.unlinkSync(filePath)
+    if (!stats.isFile() || Date.now() - stats.mtimeMs <= MAX_CACHE_FILE_AGE_MS) {
+      return
     }
+    const ownership = inspectOwnedLock(lockPath, pruneToken, TAKEOVER_LOCK_TIMEOUT_MS)
+    if (ownership.state !== 'owned' || ownership.nearExpiry || monotonicNowMs() >= pruneDeadline) {
+      return
+    }
+    fs.unlinkSync(filePath)
   } catch {
     // Ignore concurrent removals or stat errors
   } finally {
-    releaseOwnedLock(lockPath, pruneToken)
+    releaseOwnedLock(lockPath, pruneToken, TAKEOVER_LOCK_TIMEOUT_MS)
   }
 }
 

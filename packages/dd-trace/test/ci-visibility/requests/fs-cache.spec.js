@@ -5,6 +5,7 @@ const { createHash } = require('node:crypto')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const vm = require('node:vm')
 
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
@@ -287,6 +288,31 @@ describe('ci-visibility/requests/fs-cache', () => {
       const circular = { name: 'loop' }
       circular.self = circular
       assert.match(fsCache.buildCacheKey('circ', [circular]), /^circ-[0-9a-f]{32}$/)
+    })
+
+    it('preserves Date values (including cross-realm and invalid dates) in cache keys', () => {
+      const fsCache = loadFsCache()
+
+      const dateA = new Date('2026-01-01T00:00:00.000Z')
+      const dateB = new Date('2026-01-02T00:00:00.000Z')
+      const crossRealmDateA = vm.runInNewContext('new Date("2026-01-01T00:00:00.000Z")')
+      const invalidDate = new Date(NaN)
+
+      const keyA = fsCache.buildCacheKey('settings', [{ custom: { releaseDate: dateA } }])
+      const keyB = fsCache.buildCacheKey('settings', [{ custom: { releaseDate: dateB } }])
+      const keyIsoA = fsCache.buildCacheKey('settings', [{ custom: { releaseDate: '2026-01-01T00:00:00.000Z' } }])
+      const keyCrossRealmA = fsCache.buildCacheKey('settings', [{ custom: { releaseDate: crossRealmDateA } }])
+      const keyEmptyObj = fsCache.buildCacheKey('settings', [{ custom: { releaseDate: {} } }])
+      const keyInvalid = fsCache.buildCacheKey('settings', [{ custom: { releaseDate: invalidDate } }])
+      const keyNull = fsCache.buildCacheKey('settings', [{ custom: { releaseDate: null } }])
+
+      assert.notStrictEqual(keyA, keyB)
+      assert.notStrictEqual(keyA, keyEmptyObj)
+      assert.strictEqual(keyA, keyIsoA)
+      assert.strictEqual(keyA, keyCrossRealmA)
+      assert.strictEqual(keyInvalid, keyNull)
+      assert.notStrictEqual(keyInvalid, keyEmptyObj)
+      assert.notStrictEqual(keyInvalid, keyA)
     })
 
     it('detects CI run scopes across providers and returns empty string outside CI', () => {
@@ -734,6 +760,75 @@ describe('ci-visibility/requests/fs-cache', () => {
         realFs.existsSync(`${uncontendedLockPath}.takeover.${staleLockId(uncontendedContent)}.0`),
         false
       )
+    })
+
+    it('prevents a stalled pruner from deleting a fresh cache entry written after prune-lock expiry', () => {
+      useFakeClock()
+      const lstatCounts = new Map()
+      const stalls = {}
+
+      const fsCache = loadFsCache({
+        fs: {
+          lstatSync: (target) => {
+            const stats = realFs.lstatSync(target)
+            const count = (lstatCounts.get(target) || 0) + 1
+            lstatCounts.set(target, count)
+
+            // Second lstatSync runs inside pruneExpiredCacheFile while holding the prune lock
+            if (stalls.target && target === stalls.target.jsonPath && count === 2) {
+              // Simulate pruner stalling past the 5s prune lock timeout while another worker
+              // takes over the lock and writes a fresh cache entry
+              clock.tick(6_000)
+              realFs.writeFileSync(stalls.target.lockPath, JSON.stringify({
+                token: 'replacement-worker',
+                pid: process.pid,
+                host: os.hostname(),
+                timestamp: Date.now(),
+              }), 'utf8')
+              realFs.writeFileSync(stalls.target.jsonPath, JSON.stringify({
+                timestamp: Date.now(),
+                data: { freshAfterPruneStall: true },
+              }), 'utf8')
+            } else if (stalls.nearExpiry && target === stalls.nearExpiry.jsonPath && count === 2) {
+              // Simulate pruner stalling past the 2.5s safe lease window even before takeover occurs
+              clock.tick(2_600)
+            }
+
+            return stats
+          },
+        },
+      })
+
+      const cacheDir = fsCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+      const nowSec = Math.floor(Date.now() / 1000)
+
+      // Case 1: pruner loses its 5s prune lock after lstatSync -> must NOT unlink the fresh replacement entry
+      const targetJson = path.join(cacheDir, 'dd-stalled-pruner-target.json')
+      const targetLock = path.join(cacheDir, 'dd-stalled-pruner-target.lock')
+      realFs.writeFileSync(targetJson, JSON.stringify({ timestamp: Date.now() - 4_000_000, data: { v: 1 } }), 'utf8')
+      realFs.utimesSync(targetJson, nowSec - 4000, nowSec - 4000)
+      stalls.target = { jsonPath: targetJson, lockPath: targetLock }
+
+      // Case 2: pruner stalls past the 2.5s safe write window before takeover -> must abort before unlinking
+      const nearExpiryJson = path.join(cacheDir, 'dd-stalled-pruner-window.json')
+      realFs.writeFileSync(
+        nearExpiryJson,
+        JSON.stringify({ timestamp: Date.now() - 4_000_000, data: { v: 1 } }),
+        'utf8'
+      )
+      realFs.utimesSync(nearExpiryJson, nowSec - 4000, nowSec - 4000)
+      stalls.nearExpiry = { jsonPath: nearExpiryJson }
+
+      fsCache.writeToCache('trigger-stalled-pruner', { ok: true })
+
+      assert.strictEqual(realFs.existsSync(targetJson), true)
+      assert.deepStrictEqual(
+        JSON.parse(realFs.readFileSync(targetJson, 'utf8')).data,
+        { freshAfterPruneStall: true }
+      )
+      assert.strictEqual(JSON.parse(realFs.readFileSync(targetLock, 'utf8')).token, 'replacement-worker')
+      assert.strictEqual(realFs.existsSync(nearExpiryJson), true)
     })
   })
 
