@@ -19,10 +19,6 @@ GitLab CI configuration for the benchmarks that run on the
   `benchmark/sirun`.
 - `container/`: base CI image for the benchmark jobs, built manually via
   `build-benchmark-ci-images`.
-- `node-express-realworld-parallel` and `node-hapi-redis-parallel` stages: included in the root
-  `.gitlab-ci.yml` from
-  [apm-sdks-benchmarks](https://github.com/DataDog/apm-sdks-benchmarks/tree/main/.gitlab).
-    - Change them there.
 - `speedlab-*` jobs in the `benchmarks` stage: Speedlab macrobenchmarks included in the root
   `.gitlab-ci.yml`. See [Macrobenchmarks: Speedlab](#macrobenchmarks-speedlab).
 
@@ -30,10 +26,9 @@ GitLab CI configuration for the benchmarks that run on the
 
 The root `.gitlab-ci.yml` includes the Speedlab macrobenchmark jobs from
 [`DataDog/apm-reliability/speedlab`](https://gitlab.ddbuild.io/DataDog/apm-reliability/speedlab)
-in the `benchmarks` stage, next to the `node-express-realworld-parallel` and
-`node-hapi-redis-parallel` suites. They measure this pipeline's commit: each benchmark job
-builds the workload against `CI_COMMIT_SHA` on its own EC2 host, and its convert job turns the
-results into Benchmarking Platform format.
+in the `benchmarks` stage. They measure this pipeline's commit: each benchmark job builds the
+workload against `CI_COMMIT_SHA` on its own EC2 host, and its convert job turns the results into
+Benchmarking Platform format.
 
 | Include | Workload |
 | --- | --- |
@@ -84,9 +79,8 @@ the PRs ahead of it, and only the last PR's label applies.
 
 Add it to `FLAKY_BENCHMARKS_REGEX` in `.benchmarks` (the shared template in `gitlab-ci.yml`).
 
-The benchmark still runs and reports, but doesn't fail performance quality gates:
-`check-big-regressions` (percentage-based) and the `*-check-slo-breaches` jobs of the
-apm-sdks-benchmarks suites (SLO-based).
+The benchmark still runs and reports, but doesn't fail the `check-big-regressions` performance
+quality gate (percentage-based).
 
 - The regex matches anywhere in the scenario name.
     - `debugger-line-probe-with-snapshot` quarantines every variant of that scenario.
