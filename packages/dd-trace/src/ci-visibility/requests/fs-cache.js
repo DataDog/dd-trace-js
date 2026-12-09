@@ -20,6 +20,8 @@ const TAKEOVER_LOCK_TIMEOUT_MS = 5000
 const TAKEOVER_WRITE_WINDOW_MS = Math.floor(TAKEOVER_LOCK_TIMEOUT_MS / 2)
 const MAX_TAKEOVER_GENERATIONS = 8
 const TAKEOVER_MARKER_INFIX = '.lock.takeover.'
+const PRUNE_LOCK_PURPOSE = 'prune'
+const MAX_PRUNE_LOCK_RETRIES = 3
 const EMPTY_LOCK_GRACE_MS = 2000
 const MAX_CLOCK_SKEW_MS = 5000
 const PRUNE_INTERVAL_MS = 5 * 60 * 1000
@@ -343,7 +345,7 @@ function pruneExpiredCacheFile (dir, name, filePath) {
   const key = name.slice(3, -5)
   const lockPath = path.join(dir, `dd-${key}.lock`)
   const pruneToken = randomUUID()
-  const acquired = acquireLockFile(lockPath, pruneToken)
+  const acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE)
   if (acquired !== true) return
 
   try {
@@ -563,10 +565,12 @@ function writeToCache (cacheKey, data) {
  * Serializes lock metadata including an ownership token and process identity.
  *
  * @param {string} token
+ * @param {string} [purpose]
  */
-function serializeLock (token) {
+function serializeLock (token, purpose) {
   return JSON.stringify({
     token,
+    purpose,
     pid: process.pid,
     host: HOST_ID,
     ns: PID_NS_ID,
@@ -578,7 +582,14 @@ function serializeLock (token) {
  * Parses either structured JSON lock content or legacy numeric timestamp locks.
  *
  * @param {string} content
- * @returns {{ token?: string, pid?: number, host?: string, ns?: string, timestamp: number } | undefined}
+ * @returns {{
+ *   token?: string,
+ *   purpose?: string,
+ *   pid?: number,
+ *   host?: string,
+ *   ns?: string,
+ *   timestamp: number,
+ * } | undefined}
  */
 function parseLockContent (content) {
   const trimmed = content.trim()
@@ -590,6 +601,7 @@ function parseLockContent (content) {
       if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
       return {
         token: typeof parsed.token === 'string' ? parsed.token : undefined,
+        purpose: typeof parsed.purpose === 'string' ? parsed.purpose : undefined,
         pid: typeof parsed.pid === 'number' ? parsed.pid : undefined,
         host: typeof parsed.host === 'string' ? parsed.host : undefined,
         ns: typeof parsed.ns === 'string' ? parsed.ns : undefined,
@@ -626,10 +638,11 @@ function isProcessAlive (pid) {
  *
  * @param {string} lockPath
  * @param {string} token
+ * @param {string} [purpose]
  * @returns {boolean | undefined}
  */
-function acquireLockFile (lockPath, token) {
-  const payload = serializeLock(token)
+function acquireLockFile (lockPath, token, purpose) {
+  const payload = serializeLock(token, purpose)
   const tmpPath = `${lockPath}.tmp.${process.pid}.${randomUUID()}`
 
   try {
@@ -775,7 +788,7 @@ function startLockHeartbeat (cacheKey, lockPath, token) {
  *
  * @param {string} lockPath
  * @param {number} [timeoutMs]
- * @returns {{ state: 'missing' | 'active' | 'unreadable' | 'stale', staleId?: string }}
+ * @returns {{ state: 'missing' | 'active' | 'unreadable' | 'stale', staleId?: string, purpose?: string }}
  */
 function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
   let content
@@ -793,7 +806,7 @@ function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
     try {
       const stats = fs.statSync(lockPath)
       if (Math.abs(now - stats.mtimeMs) < EMPTY_LOCK_GRACE_MS) {
-        return { state: 'active' }
+        return { state: 'active', purpose: 'initializing' }
       }
     } catch (err) {
       if (err.code === 'ENOENT') return { state: 'missing' }
@@ -802,7 +815,13 @@ function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
   }
 
   const lock = parseLockContent(content)
-  if (!lock || !isValidTimestamp(lock.timestamp, now) || now - lock.timestamp > timeoutMs) {
+  if (!lock) {
+    return { state: 'stale', staleId: getStaleLockId(content) }
+  }
+  const effectiveTimeoutMs = lock.purpose === PRUNE_LOCK_PURPOSE
+    ? Math.min(timeoutMs, TAKEOVER_LOCK_TIMEOUT_MS)
+    : timeoutMs
+  if (!isValidTimestamp(lock.timestamp, now) || now - lock.timestamp > effectiveTimeoutMs) {
     return { state: 'stale', staleId: getStaleLockId(content) }
   }
 
@@ -822,7 +841,7 @@ function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
     return { state: 'stale', staleId: getStaleLockId(content) }
   }
 
-  return { state: 'active' }
+  return { state: 'active', purpose: lock.purpose }
 }
 
 /**
@@ -1028,6 +1047,8 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
   const dir = path.dirname(lockPath)
   const waitDeadline = monotonicNowMs() + CACHE_WAIT_TIMEOUT_MS
   let attempt = 0
+  let sawFetchLock = false
+  let lockRetryCount = 0
 
   const scheduleNextPoll = () => {
     const remainingMs = waitDeadline - monotonicNowMs()
@@ -1081,6 +1102,27 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
         log.debug('%s takeover lock is stale while main lock is missing, attempting takeover', cacheKey)
         return attemptTakeover(takeoverMarker.staleId)
       }
+      if (!sawFetchLock && lockRetryCount < MAX_PRUNE_LOCK_RETRIES) {
+        lockRetryCount++
+        const token = randomUUID()
+        const acquired = acquireLockFile(lockPath, token)
+        if (acquired === undefined) {
+          return runBypassFetch(fetchFn, done)
+        }
+        if (acquired) {
+          const cachedAfterAcquire = readFromCache(cacheKey, cacheTtlMs, validate)
+          if (cachedAfterAcquire) {
+            releaseOwnedLock(lockPath, token)
+            return done(null, cachedAfterAcquire.data)
+          }
+          return runFetchWithLock(cacheKey, { lockPath, token }, fetchFn, done)
+        }
+        const cachedAfterContention = readFromCache(cacheKey, cacheTtlMs, validate)
+        if (cachedAfterContention) {
+          return done(null, cachedAfterContention.data)
+        }
+        return scheduleNextPoll()
+      }
       log.debug('%s lock released without cache entry, bypassing cache', cacheKey)
       return runBypassFetch(fetchFn, done)
     }
@@ -1088,6 +1130,10 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
     if (inspected.state === 'stale' && inspected.staleId) {
       log.debug('%s lock is stale, attempting takeover', cacheKey)
       return attemptTakeover(inspected.staleId)
+    }
+
+    if (inspected.state === 'active' && inspected.purpose === undefined) {
+      sawFetchLock = true
     }
 
     scheduleNextPoll()

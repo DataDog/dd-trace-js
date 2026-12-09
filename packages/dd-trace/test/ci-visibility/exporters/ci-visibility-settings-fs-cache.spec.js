@@ -1237,6 +1237,133 @@ describe('ci-visibility settings filesystem cache', () => {
     }
   })
 
+  it('defers git upload when one coverage variant is fs-cached and triggers it on variant miss', async () => {
+    const {
+      buildSkippableSuitesCacheKey,
+    } = require('../../../src/ci-visibility/intelligent-test-runner/get-skippable-suites')
+    const coverageSettings = parseLibraryConfigurationResponse({
+      data: {
+        attributes: {
+          itr_enabled: true,
+          require_git: false,
+          code_coverage: true,
+          tests_skipping: true,
+          known_tests_enabled: false,
+          coverage_report_upload_enabled: true,
+        },
+      },
+    })
+
+    const hitExporter = makeExporter({
+      DD_CIVISIBILITY_ITR_ENABLED: true,
+      DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+    })
+    hitExporter._resolveCanUseCiVisProtocol(true)
+
+    const missExporter = makeExporter({
+      DD_CIVISIBILITY_ITR_ENABLED: true,
+      DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+    })
+    missExporter._resolveCanUseCiVisProtocol(true)
+
+    const settingsKey = cacheKeyForConfiguration(hitExporter, TEST_CONFIGURATION)
+    const lineCovConfig = {
+      ...TEST_CONFIGURATION,
+      isCoverageReportUploadEnabled: true,
+      isLineCoverageSupported: true,
+    }
+    const noLineCovConfig = {
+      ...TEST_CONFIGURATION,
+      isCoverageReportUploadEnabled: true,
+      isLineCoverageSupported: false,
+    }
+    const lineCovKey = buildSkippableSuitesCacheKey(hitExporter.getRequestConfiguration(lineCovConfig))
+    const noLineCovKey = buildSkippableSuitesCacheKey(missExporter.getRequestConfiguration(noLineCovConfig))
+
+    try {
+      fs.writeFileSync(
+        getCachePath(settingsKey),
+        JSON.stringify({ timestamp: Date.now(), data: coverageSettings }),
+        'utf8'
+      )
+      // Only the line-coverage-supported variant is cached (e.g. from Jest/Mocha), not the unsupported variant
+      fs.writeFileSync(
+        getCachePath(lineCovKey),
+        JSON.stringify({
+          timestamp: Date.now(),
+          data: {
+            skippableSuites: ['covered.spec.js'],
+            correlationId: 'corr-line-cov',
+            coverage: { 'covered.spec.js': 'AQ==' },
+          },
+        }),
+        'utf8'
+      )
+
+      let hitGitUploadCalls = 0
+      hitExporter.sendGitMetadata = function () {
+        hitGitUploadCalls++
+        this._resolveGit()
+      }
+
+      await requestLibraryConfiguration(hitExporter)
+      assert.strictEqual(hitGitUploadCalls, 0, 'should defer git upload when one coverage variant is cached')
+
+      const hitResult = await new Promise((resolve, reject) => {
+        hitExporter.getSkippableSuites(lineCovConfig, (err, suites, correlationId) => {
+          if (err) return reject(err)
+          resolve({ suites, correlationId })
+        })
+      })
+      assert.strictEqual(hitGitUploadCalls, 0)
+      assert.deepStrictEqual(hitResult, {
+        suites: ['covered.spec.js'],
+        correlationId: 'corr-line-cov',
+      })
+
+      // Requesting the uncached variant must start the deferred git upload and gate the live API call
+      let missGitUploadCalls = 0
+      let finishMissGitUpload
+      missExporter.sendGitMetadata = function () {
+        missGitUploadCalls++
+        finishMissGitUpload = (err) => this._resolveGit(err)
+      }
+
+      const skippableScope = nock(`http://${hostname}:${port}`)
+        .post('/api/v2/ci/tests/skippable')
+        .reply(200, {
+          meta: { correlation_id: 'corr-vitest' },
+          data: [{ type: 'suite', attributes: { suite: 'vitest.spec.js' } }],
+        })
+
+      await requestLibraryConfiguration(missExporter)
+      assert.strictEqual(missGitUploadCalls, 0)
+
+      const missRequest = new Promise((resolve, reject) => {
+        missExporter.getSkippableSuites(noLineCovConfig, (err, suites, correlationId) => {
+          if (err) return reject(err)
+          resolve({ suites, correlationId })
+        })
+      })
+      assert.strictEqual(missGitUploadCalls, 1)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(skippableScope.isDone(), false)
+
+      finishMissGitUpload(null)
+      const missResult = await missRequest
+      assert.strictEqual(skippableScope.isDone(), true)
+      assert.deepStrictEqual(missResult, {
+        suites: ['vitest.spec.js'],
+        correlationId: 'corr-vitest',
+      })
+    } finally {
+      cleanup(hitExporter, TEST_CONFIGURATION)
+      try { fs.unlinkSync(getCachePath(lineCovKey)) } catch { /* ignore */ }
+      try { fs.unlinkSync(getCachePath(noLineCovKey)) } catch { /* ignore */ }
+      try { fs.unlinkSync(getLockPath(noLineCovKey)) } catch { /* ignore */ }
+    }
+  })
+
   it('preserves shallow-history recovery for impacted tests when settings and skippable are fs-cached', async () => {
     const {
       buildSkippableSuitesCacheKey,
@@ -1336,6 +1463,64 @@ describe('ci-visibility settings filesystem cache', () => {
         0,
         'non-shallow checkout with cached skippable suites should still skip redundant git upload'
       )
+
+      // Complete HTTP cache manifest on a shallow checkout must still bypass git upload even when
+      // require_git, impacted_tests_enabled, git upload, and unshallowing are all enabled.
+      const httpCachePath = path.join(shallowDir, '.testoptimization', 'cache', 'http')
+      fs.mkdirSync(httpCachePath, { recursive: true })
+      fs.writeFileSync(path.join(shallowDir, '.testoptimization', 'manifest.txt'), '1\n')
+      fs.writeFileSync(path.join(httpCachePath, 'settings.json'), JSON.stringify({
+        data: {
+          attributes: {
+            itr_enabled: true,
+            require_git: true,
+            code_coverage: true,
+            tests_skipping: true,
+            known_tests_enabled: false,
+            early_flake_detection: { enabled: false },
+            flaky_test_retries_enabled: false,
+            di_enabled: false,
+            test_management: { enabled: false },
+            impacted_tests_enabled: true,
+            coverage_report_upload_enabled: false,
+          },
+        },
+      }))
+      fs.writeFileSync(path.join(httpCachePath, 'skippable_tests.json'), JSON.stringify({
+        meta: { correlation_id: 'corr-http-manifest' },
+        data: [{ type: 'suite', attributes: { suite: 'manifest.spec.js' } }],
+      }))
+
+      const previousCwd = process.cwd()
+      const previousFsCacheFlag = getConfig().DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE
+      try {
+        process.chdir(shallowDir)
+        getConfig().DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE = false
+        const httpManifestExporter = makeExporter({
+          DD_CIVISIBILITY_ITR_ENABLED: true,
+          DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+          DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED: true,
+          DD_CIVISIBILITY_IMPACTED_TESTS_DETECTION_ENABLED: true,
+        })
+        httpManifestExporter._resolveCanUseCiVisProtocol(true)
+
+        let httpManifestGitUploadCalls = 0
+        httpManifestExporter.sendGitMetadata = function () {
+          httpManifestGitUploadCalls++
+          this._resolveGit()
+        }
+
+        await requestLibraryConfiguration(httpManifestExporter, shallowConfig)
+        assert.strictEqual(
+          httpManifestGitUploadCalls,
+          0,
+          'complete HTTP cache manifest on a shallow checkout must preserve the git upload bypass'
+        )
+        assert.strictEqual(await httpManifestExporter._gitUploadPromise, undefined)
+      } finally {
+        process.chdir(previousCwd)
+        getConfig().DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE = previousFsCacheFlag
+      }
     } finally {
       cleanup(shallowExporter, shallowConfig)
       try { fs.unlinkSync(getCachePath(skippableKey)) } catch { /* ignore */ }

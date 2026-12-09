@@ -6,7 +6,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
-const proxyquire = require('proxyquire').noPreserveCache()
+const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 const { version: tracerVersion } = require('../../../../../package.json')
@@ -514,6 +514,65 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.deepStrictEqual(JSON.parse(realFs.readFileSync(racingJson, 'utf8')).data, { refreshed: true })
       assert.strictEqual(realFs.existsSync(racingStaleLock), true)
       assert.strictEqual(JSON.parse(realFs.readFileSync(racingStaleLock, 'utf8')).token, 'live-replacement')
+    })
+
+    it('lets waiters retry lock acquisition after pruning while still bypassing after a failed fetch', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+
+      // Case 1: active prune lock released without cache -> waiter retries lock acquisition and fills cache
+      const prunedKey = 'waiter-after-prune'
+      const prunedLockPath = fsCache.getLockPath(prunedKey)
+      realFs.writeFileSync(prunedLockPath, JSON.stringify({
+        token: 'pruner',
+        purpose: 'prune',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+
+      const prunedFetch = sinon.spy((cacheKey, done) => {
+        fsCache.writeToCache(cacheKey, { filledAfterPrune: true })
+        done(null, { filledAfterPrune: true })
+      })
+      const prunedDone = sinon.spy()
+
+      fsCache.withCache(prunedKey, prunedFetch, prunedDone)
+      sinon.assert.notCalled(prunedFetch)
+
+      // Pruner deletes expired file and releases prune lock
+      realFs.unlinkSync(prunedLockPath)
+      clock.tick(30)
+
+      sinon.assert.calledOnce(prunedFetch)
+      assert.strictEqual(prunedFetch.firstCall.args[0], prunedKey)
+      sinon.assert.calledOnceWithExactly(prunedDone, null, { filledAfterPrune: true })
+      assert.deepStrictEqual(fsCache.readFromCache(prunedKey), { data: { filledAfterPrune: true } })
+
+      // Case 2: orphaned prune lock expires after 5s (not 120s) and is recovered via takeover
+      const stalePruneKey = 'stale-prune-lock'
+      const stalePruneLockPath = fsCache.getLockPath(stalePruneKey)
+      realFs.writeFileSync(stalePruneLockPath, JSON.stringify({
+        token: 'stuck-pruner',
+        purpose: 'prune',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+
+      const stalePruneFetch = sinon.spy((cacheKey, done) => {
+        fsCache.writeToCache(cacheKey, { recoveredPruneLock: true })
+        done(null, { recoveredPruneLock: true })
+      })
+      const stalePruneDone = sinon.spy()
+
+      fsCache.withCache(stalePruneKey, stalePruneFetch, stalePruneDone)
+      clock.tick(3_000)
+      sinon.assert.notCalled(stalePruneFetch)
+      clock.tick(3_000)
+      sinon.assert.calledOnce(stalePruneFetch)
+      assert.strictEqual(stalePruneFetch.firstCall.args[0], stalePruneKey)
+      sinon.assert.calledOnceWithExactly(stalePruneDone, null, { recoveredPruneLock: true })
     })
   })
 

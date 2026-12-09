@@ -494,18 +494,13 @@ class CiVisibilityExporter extends BufferingExporter {
           { ...configuration, isCoverageReportUploadEnabled: true, isLineCoverageSupported: false },
         ]
       : [{ ...configuration, isCoverageReportUploadEnabled: false }]
-    const prefetched = []
     for (const cfg of configs) {
       const cached = readCachedSkippableSuites(cfg)
-      if (!cached) {
-        return false
+      if (cached) {
+        this.#prefetchedFsSkippableSuites.set(buildSkippableSuitesCacheKey(cfg), cached)
       }
-      prefetched.push([buildSkippableSuitesCacheKey(cfg), cached])
     }
-    for (const [key, value] of prefetched) {
-      this.#prefetchedFsSkippableSuites.set(key, value)
-    }
-    return true
+    return this.#prefetchedFsSkippableSuites.size > 0
   }
 
   /**
@@ -530,6 +525,7 @@ class CiVisibilityExporter extends BufferingExporter {
     this._recordDynamicAtrTelemetry()
     const gitRoot = configuration.gitRoot || process.cwd()
     const needsShallowHistoryRecovery = Boolean(
+      isFilesystemCache &&
       this._libraryConfig.isImpactedTestsEnabled &&
       this._config.testOptimization.DD_CIVISIBILITY_GIT_UPLOAD_ENABLED &&
       this._config.testOptimization.DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED &&
