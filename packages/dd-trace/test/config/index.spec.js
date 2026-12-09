@@ -27,6 +27,8 @@ const StableConfig = require('../../src/config/stable')
 const telemetryMetrics = require('../../src/telemetry/metrics')
 const { getDynamicAtrBuckets } = require('../../src/ci-visibility/dynamic-atr-retries')
 
+const baseConfigSchemaPath = process.env.DD_TEST_BASE_CONFIG_SCHEMA ?? '../../src/config/supported-configurations.json'
+
 const GRPC_CLIENT_ERROR_STATUSES = defaults.DD_GRPC_CLIENT_ERROR_STATUSES
 const GRPC_SERVER_ERROR_STATUSES = defaults.DD_GRPC_SERVER_ERROR_STATUSES
 
@@ -86,7 +88,7 @@ describe('Config', () => {
     const loadParsers = proxyquire.noPreserveCache()
     const parsers = loadParsers('../../src/config/parsers', {})
     const loadSupportedConfigurations = proxyquire.noPreserveCache()
-    const supportedConfigurations = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
+    const supportedConfigurations = loadSupportedConfigurations(baseConfigSchemaPath, {})
     applyConfigOverrides(supportedConfigurations.supportedConfigurations, ddMajor)
     const loadDefaults = proxyquire.noPreserveCache()
     const configDefaults = loadDefaults('../../src/config/defaults', {
