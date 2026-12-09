@@ -231,6 +231,18 @@ describe('diagnostic message http requests', function () {
       })))
     })
 
+    it('should not let a probe that emits again report that it is emitting twice', function () {
+      statusproxy.ackBudgetExceeded(probe)
+      // Past the deduplication of statuses
+      clock.tick(60 * 60 * 1000 + 1)
+      jsonBuffer.write.resetHistory()
+
+      statusproxy.ackBudgetEmitting(probe)
+      statusproxy.ackEmitting(probe)
+
+      sinon.assert.calledOnce(jsonBuffer.write)
+    })
+
     it('should not let an exceeded budget affect another version of the probe', function () {
       statusproxy.ackBudgetExceeded(probe)
       jsonBuffer.write.resetHistory()

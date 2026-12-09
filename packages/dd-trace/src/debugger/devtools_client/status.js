@@ -98,8 +98,8 @@ function ackBudgetExceeded (probe) {
   const { id: probeId, version, budget: { limit, unit } } = probe
   log.debug('[debugger:devtools_client] Queueing BUDGET_EXCEEDED status for probe %s (version: %d)', probeId, version)
 
-  // An exhausted budget means the probe emitted, but the events may still be on their way, and their `EMITTING` status
-  // must not be reported after this one
+  // The hits that used up the budget report `EMITTING` once their events are sent, which can be after this status.
+  // Report it now instead, so it can't follow this one.
   ackEmitting(probe)
 
   const payload = {
@@ -123,6 +123,9 @@ function ackBudgetEmitting (probe) {
 
   if (!send(statusPayload(probeId, version, STATUSES.EMITTING))) return false
   budgetExceededProbes.delete(probe)
+  // The event of the hit that emits again would otherwise report `EMITTING` too, if the last report has expired
+  const key = `${STATUSES.EMITTING}-${probeId}-${version}`
+  if (!cache.has(key)) cache.add(key)
   return true
 }
 

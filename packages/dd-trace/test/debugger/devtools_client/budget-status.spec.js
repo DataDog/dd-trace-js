@@ -24,7 +24,7 @@ describe('budget status', function () {
   const probe = { id: 'probe-1', version: 0, samplingIndex: 7, budget: { limit: 5, unit: 'HOUR' } }
 
   beforeEach(function () {
-    clock = sinon.useFakeTimers({ now: 1_700_000_000_000, toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    clock = sinon.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
     budgetPort = new EventEmitter()
     samplingIndexToProbe = new Map([[probe.samplingIndex, probe]])
     ackBudgetExceeded = sinon.stub().returns(true)
@@ -138,12 +138,30 @@ describe('budget status', function () {
     sinon.assert.calledWithExactly(ackBudgetExceeded.secondCall, otherProbe)
   })
 
-  it('should report a change again if the previous report could not be queued', function () {
+  it('should try to report a change again a minute after it could not be queued', function () {
     ackBudgetExceeded.returns(false)
     budgetChanged(true)
-    ackBudgetExceeded.returns(true)
-    budgetChanged(true)
+    sinon.assert.calledOnce(ackBudgetExceeded)
 
+    clock.tick(MINUTE_MS)
     sinon.assert.calledTwice(ackBudgetExceeded)
+
+    ackBudgetExceeded.returns(true)
+    clock.tick(MINUTE_MS)
+    sinon.assert.calledThrice(ackBudgetExceeded)
+
+    // Once queued, the change is not reported again
+    clock.tick(MINUTE_MS)
+    sinon.assert.calledThrice(ackBudgetExceeded)
+  })
+
+  it('should stop trying to report a change once the probe has been removed', function () {
+    ackBudgetExceeded.returns(false)
+    budgetChanged(true)
+    samplingIndexToProbe.delete(probe.samplingIndex)
+
+    clock.tick(MINUTE_MS)
+
+    sinon.assert.calledOnce(ackBudgetExceeded)
   })
 })
