@@ -709,14 +709,14 @@ describe('ci-visibility settings filesystem cache', () => {
     cleanup(exporter, TEST_CONFIGURATION)
 
     const lockPath = getLockPath(cacheKeyForConfiguration(exporter, TEST_CONFIGURATION))
-    const openSync = fs.openSync
-    const openStub = sinon.stub(fs, 'openSync').callsFake((filePath, ...args) => {
-      if (filePath === lockPath) {
+    const linkSync = fs.linkSync
+    const linkStub = sinon.stub(fs, 'linkSync').callsFake((existingPath, newPath) => {
+      if (newPath === lockPath) {
         const err = new Error('permission denied')
         err.code = 'EACCES'
         throw err
       }
-      return openSync(filePath, ...args)
+      return linkSync(existingPath, newPath)
     })
     const scope = nock(url)
       .post('/api/v2/libraries/tests/services/setting')
@@ -727,7 +727,7 @@ describe('ci-visibility settings filesystem cache', () => {
       assert.strictEqual(libraryConfig.requireGit, false)
       assert.strictEqual(scope.isDone(), true, 'an unavailable lock should bypass the cache')
     } finally {
-      openStub.restore()
+      linkStub.restore()
       cleanup(exporter, TEST_CONFIGURATION)
     }
   })
@@ -818,15 +818,15 @@ describe('ci-visibility settings filesystem cache', () => {
 
     const lockPath = getLockPath(cacheKeyForConfiguration(exporter, TEST_CONFIGURATION))
     fs.writeFileSync(lockPath, '0', 'utf8')
-    const openSync = fs.openSync
-    let lockOpenCount = 0
-    const openStub = sinon.stub(fs, 'openSync').callsFake((filePath, ...args) => {
-      if (filePath === lockPath && ++lockOpenCount === 2) {
+    const linkSync = fs.linkSync
+    let lockLinkCount = 0
+    const linkStub = sinon.stub(fs, 'linkSync').callsFake((existingPath, newPath) => {
+      if (newPath === lockPath && ++lockLinkCount === 2) {
         const err = new Error('permission denied')
         err.code = 'EACCES'
         throw err
       }
-      return openSync(filePath, ...args)
+      return linkSync(existingPath, newPath)
     })
     const scope = nock(url)
       .post('/api/v2/libraries/tests/services/setting')
@@ -837,7 +837,7 @@ describe('ci-visibility settings filesystem cache', () => {
       assert.strictEqual(libraryConfig.requireGit, false)
       assert.strictEqual(scope.isDone(), true, 'a failed stale-lock takeover should bypass the cache')
     } finally {
-      openStub.restore()
+      linkStub.restore()
       cleanup(exporter, TEST_CONFIGURATION)
     }
   })
@@ -849,18 +849,16 @@ describe('ci-visibility settings filesystem cache', () => {
     try { fs.unlinkSync(getCachePath(key)) } catch { /* ignore */ }
     try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
     fs.writeFileSync(lockPath, '0', 'utf8')
-    const openSync = fs.openSync
-    let lockOpenCount = 0
-    const openStub = sinon.stub(fs, 'openSync').callsFake((filePath, ...args) => {
-      if (filePath === lockPath && ++lockOpenCount === 2) {
-        const fd = openSync(filePath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY)
-        fs.writeSync(fd, '0')
-        fs.closeSync(fd)
+    const linkSync = fs.linkSync
+    let lockLinkCount = 0
+    const linkStub = sinon.stub(fs, 'linkSync').callsFake((existingPath, newPath) => {
+      if (newPath === lockPath && ++lockLinkCount === 2) {
+        fs.writeFileSync(newPath, '0', 'utf8')
         const err = new Error('lock replaced by another process')
         err.code = 'EEXIST'
         throw err
       }
-      return openSync(filePath, ...args)
+      return linkSync(existingPath, newPath)
     })
 
     try {
@@ -876,19 +874,26 @@ describe('ci-visibility settings filesystem cache', () => {
       await clock.tickAsync(500)
       assert.strictEqual(await cacheResult, 'fetched')
     } finally {
-      openStub.restore()
+      linkStub.restore()
       clock.restore()
       try { fs.unlinkSync(getCachePath(key)) } catch { /* ignore */ }
       try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
     }
   })
 
-  it('closes the lock file descriptor and cleans up when writeSync throws during lock acquisition', () => {
+  it('closes the lock file descriptor and cleans up when writeSync throws on open fallback', () => {
     const key = buildCacheKey('settings-lock-write-error', [process.pid])
     const lockPath = getLockPath(key)
     try { fs.unlinkSync(getCachePath(key)) } catch { /* ignore */ }
     try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
 
+    const linkSync = fs.linkSync
+    const linkStub = sinon.stub(fs, 'linkSync').callsFake((existingPath, newPath) => {
+      if (newPath === lockPath) {
+        throw Object.assign(new Error('hardlinks unsupported'), { code: 'ENOTSUP' })
+      }
+      return linkSync(existingPath, newPath)
+    })
     const closeSpy = sinon.spy(fs, 'closeSync')
     const writeStub = sinon.stub(fs, 'writeSync').throws(Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }))
     const fetchFn = sinon.spy((activeCacheKey, done) => {
@@ -906,6 +911,7 @@ describe('ci-visibility settings filesystem cache', () => {
     } finally {
       writeStub.restore()
       closeSpy.restore()
+      linkStub.restore()
       try { fs.unlinkSync(getCachePath(key)) } catch { /* ignore */ }
       try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
     }
@@ -971,15 +977,16 @@ describe('ci-visibility settings filesystem cache', () => {
     }
   })
 
-  it('bounds retries when the filesystem cache repeatedly returns invalid settings', async () => {
+  it('passes settings validator to withCache and falls back directly if cache returns invalid settings', async () => {
     const proxyquire = require('proxyquire')
     let withCacheCalls = 0
+    let receivedValidator
     const MockedExporter = proxyquire('../../../src/ci-visibility/exporters/ci-visibility-exporter', {
       '../requests/fs-cache': {
-        getCachePath,
         writeToCache: sinon.stub(),
-        withCache: (key, fetchFn, done) => {
+        withCache: (key, fetchFn, done, ttlMs, validate) => {
           withCacheCalls++
+          receivedValidator = validate
           done(null, { invalid: true })
         },
       },
@@ -998,7 +1005,144 @@ describe('ci-visibility settings filesystem cache', () => {
 
     const libraryConfig = await requestLibraryConfiguration(exporter)
     assert.strictEqual(libraryConfig.requireGit, false)
-    assert.strictEqual(withCacheCalls, 2)
+    assert.strictEqual(typeof receivedValidator, 'function')
+    assert.strictEqual(receivedValidator({ invalid: true }), false)
+    assert.strictEqual(withCacheCalls, 1)
     assert.strictEqual(scope.isDone(), true)
+  })
+
+  it('isolates filesystem settings by API key and does not serve cache when API key is missing', async () => {
+    const exporter = makeExporter({ DD_CIVISIBILITY_ITR_ENABLED: true })
+    exporter._resolveCanUseCiVisProtocol(true)
+    cleanup(exporter, TEST_CONFIGURATION)
+
+    const firstKey = cacheKeyForConfiguration(exporter, TEST_CONFIGURATION)
+    let secondKey
+    try {
+      nock(url)
+        .post('/api/v2/libraries/tests/services/setting')
+        .reply(200, JSON.stringify(SETTINGS_NO_GIT))
+      const firstConfig = await requestLibraryConfiguration(exporter)
+      assert.strictEqual(firstConfig.isSuitesSkippingEnabled, true)
+
+      getConfig().DD_API_KEY = '2'
+      secondKey = cacheKeyForConfiguration(exporter, TEST_CONFIGURATION)
+      assert.notStrictEqual(secondKey, firstKey)
+
+      const secondScope = nock(url)
+        .post('/api/v2/libraries/tests/services/setting')
+        .reply(200, JSON.stringify(SETTINGS_NO_SKIPPING))
+      const secondConfig = await requestLibraryConfiguration(exporter)
+      assert.strictEqual(secondScope.isDone(), true)
+      assert.strictEqual(secondConfig.isSuitesSkippingEnabled, false)
+
+      getConfig().DD_API_KEY = undefined
+      await assert.rejects(
+        requestLibraryConfiguration(exporter),
+        /Request to settings endpoint was not done because Datadog API key is not defined\./
+      )
+    } finally {
+      try { fs.unlinkSync(getCachePath(firstKey)) } catch { /* ignore */ }
+      if (secondKey) try { fs.unlinkSync(getCachePath(secondKey)) } catch { /* ignore */ }
+    }
+  })
+
+  it('emits settings response telemetry on filesystem cache hits', async () => {
+    const proxyquire = require('proxyquire')
+    const incrementCountMetric = sinon.spy()
+    const MockedExporter = proxyquire('../../../src/ci-visibility/exporters/ci-visibility-exporter', {
+      '../telemetry': {
+        incrementCountMetric,
+        recordDynamicAtrRetries: sinon.stub(),
+        TELEMETRY_ENDPOINT_PAYLOAD_DROPPED: 'endpoint_payload.dropped',
+        TELEMETRY_GIT_REQUESTS_SETTINGS_RESPONSE: 'git_requests.settings_response',
+      },
+    })
+    const exporter = new MockedExporter({
+      url,
+      env: 'test',
+      service: 'dd-trace-js',
+      testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true },
+    })
+    exporter._resolveCanUseCiVisProtocol(true)
+    cleanup(exporter, TEST_CONFIGURATION)
+
+    const key = cacheKeyForConfiguration(exporter, TEST_CONFIGURATION)
+    const cachedSettings = parseLibraryConfigurationResponse(SETTINGS_NO_GIT)
+    fs.writeFileSync(
+      getCachePath(key),
+      JSON.stringify({ timestamp: Date.now(), data: cachedSettings }),
+      'utf8'
+    )
+
+    try {
+      await requestLibraryConfiguration(exporter)
+      sinon.assert.calledOnce(incrementCountMetric)
+      assert.deepStrictEqual(
+        incrementCountMetric.firstCall.args,
+        ['git_requests.settings_response', JSON.parse(JSON.stringify(cachedSettings))]
+      )
+    } finally {
+      cleanup(exporter, TEST_CONFIGURATION)
+    }
+  })
+
+  it('skips redundant git upload and git gate when skippable suites are already in the filesystem cache', async () => {
+    const {
+      buildSkippableSuitesCacheKey,
+    } = require('../../../src/ci-visibility/intelligent-test-runner/get-skippable-suites')
+    const exporter = makeExporter({
+      DD_CIVISIBILITY_ITR_ENABLED: true,
+      DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+    })
+    exporter._resolveCanUseCiVisProtocol(true)
+    cleanup(exporter, TEST_CONFIGURATION)
+
+    const settingsKey = cacheKeyForConfiguration(exporter, TEST_CONFIGURATION)
+    const cachedSettings = parseLibraryConfigurationResponse(SETTINGS_NO_GIT)
+    fs.writeFileSync(
+      getCachePath(settingsKey),
+      JSON.stringify({ timestamp: Date.now(), data: cachedSettings }),
+      'utf8'
+    )
+
+    const requestConfiguration = exporter.getRequestConfiguration(TEST_CONFIGURATION)
+    const skippableKey = buildSkippableSuitesCacheKey(requestConfiguration)
+    fs.writeFileSync(
+      getCachePath(skippableKey),
+      JSON.stringify({
+        timestamp: Date.now(),
+        data: {
+          skippableSuites: ['cached.spec.js'],
+          correlationId: 'corr-cached',
+        },
+      }),
+      'utf8'
+    )
+
+    let gitUploadStarted = false
+    exporter.sendGitMetadata = function () {
+      gitUploadStarted = true
+    }
+
+    try {
+      await requestLibraryConfiguration(exporter)
+      assert.strictEqual(gitUploadStarted, false, 'should not start redundant git upload when skippable is cached')
+      assert.strictEqual(await exporter._gitUploadPromise, undefined)
+
+      const skippableResult = await new Promise((resolve, reject) => {
+        exporter.getSkippableSuites(TEST_CONFIGURATION, (err, suites, correlationId) => {
+          if (err) return reject(err)
+          resolve({ suites, correlationId })
+        })
+      })
+      assert.deepStrictEqual(skippableResult, {
+        suites: ['cached.spec.js'],
+        correlationId: 'corr-cached',
+      })
+    } finally {
+      cleanup(exporter, TEST_CONFIGURATION)
+      try { fs.unlinkSync(getCachePath(skippableKey)) } catch { /* ignore */ }
+    }
   })
 })

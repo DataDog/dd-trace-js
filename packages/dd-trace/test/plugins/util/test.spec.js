@@ -2507,6 +2507,52 @@ describe('getModifiedFilesForCheckout', () => {
       sinon.assert.callCount(getGitDiffAsyncStub, 4)
     })
 
+  it('passes a validator to fs-cache that rejects corrupt cached modified-files payloads', async () => {
+    const getGitDiffAsyncStub = sinon.stub().resolves('test/fresh.spec.js\n')
+    const hasWorkingTreeChangesAsyncStub = sinon.stub().resolves(false)
+    const getRevParseAsyncStub = sinon.stub().resolves('5'.repeat(40))
+    let capturedValidate
+
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        getGitDiffAsync: getGitDiffAsyncStub,
+        hasWorkingTreeChangesAsync: hasWorkingTreeChangesAsyncStub,
+        getRevParseAsync: getRevParseAsyncStub,
+      },
+      '../../ci-visibility/requests/fs-cache': {
+        isCacheEnabled: () => true,
+        buildCacheKey: (prefix, parts) => `${prefix}:${JSON.stringify(parts)}`,
+        writeToCache: () => {},
+        withCache: (key, fetchFn, done, _cacheTtlMs, validate) => {
+          capturedValidate = validate
+          fetchFn(key, done)
+        },
+      },
+    })
+
+    const result = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': '5'.repeat(40),
+        'git.pull_request.base_branch_sha': '6'.repeat(40),
+      },
+      gitRoot: '/repo',
+      testFramework: 'vitest',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+
+    assert.deepStrictEqual(result, { 'test/fresh.spec.js': [1] })
+    assert.strictEqual(typeof capturedValidate, 'function')
+    assert.strictEqual(capturedValidate({ 'a.js': [1, 42], 'b.js': [] }), true)
+    assert.strictEqual(capturedValidate({}), true)
+    assert.strictEqual(capturedValidate(null), false)
+    assert.strictEqual(capturedValidate([]), false)
+    assert.strictEqual(capturedValidate('bad'), false)
+    assert.strictEqual(capturedValidate({ 'a.js': 'not-an-array' }), false)
+    assert.strictEqual(capturedValidate({ 'a.js': [-1] }), false)
+    assert.strictEqual(capturedValidate({ 'a.js': [1.5] }), false)
+    assert.strictEqual(capturedValidate({ 'a.js': ['1'] }), false)
+  })
+
   it('bypasses fs-cache when base SHA is unpinned so moved base refs are never served stale', async () => {
     const cacheStore = new Map()
     const headSha = '5'.repeat(40)

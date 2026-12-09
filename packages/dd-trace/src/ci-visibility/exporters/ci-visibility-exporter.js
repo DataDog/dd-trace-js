@@ -1,18 +1,23 @@
 'use strict'
 
-const fs = require('node:fs')
 const { hostname: getHostname } = require('node:os')
 const URL = require('url').URL
 
 const { version: tracerVersion } = require('../../../../../package.json')
+const getConfig = require('../../config')
 const { EMPTY_EFD_RETRY_POLICY, createEfdRetryPolicy } = require('../efd-retry-policy')
 const {
   getDynamicAtrBuckets,
   isDynamicAtrEnabled,
 } = require('../dynamic-atr-retries')
 const { getLibraryConfiguration: getLibraryConfigurationRequest } = require('../requests/get-library-configuration')
-const { getCachePath, withCache, writeToCache } = require('../requests/fs-cache')
-const { getSkippableSuites: getSkippableSuitesRequest } = require('../intelligent-test-runner/get-skippable-suites')
+const { withCache, writeToCache } = require('../requests/fs-cache')
+const {
+  getSkippableSuites: getSkippableSuitesRequest,
+  hasValidCachedSkippableSuites,
+  logSkippableSuitesResponse,
+  readCachedSkippableSuites,
+} = require('../intelligent-test-runner/get-skippable-suites')
 const { getKnownTests: getKnownTestsRequest } = require('../early-flake-detection/get-known-tests')
 const { getTestManagementTests: getTestManagementTestsRequest } =
   require('../test-management/get-test-management-tests')
@@ -35,7 +40,12 @@ const {
   FINAL_FLUSH_FALLBACK_DELAY,
   FINAL_FLUSH_TIMEOUT,
 } = require('../final-flush')
-const { incrementCountMetric, recordDynamicAtrRetries, TELEMETRY_ENDPOINT_PAYLOAD_DROPPED } = require('../telemetry')
+const {
+  incrementCountMetric,
+  recordDynamicAtrRetries,
+  TELEMETRY_ENDPOINT_PAYLOAD_DROPPED,
+  TELEMETRY_GIT_REQUESTS_SETTINGS_RESPONSE,
+} = require('../telemetry')
 const { sendGitMetadata: sendGitMetadataRequest } = require('./git/git_metadata')
 const buildSettingsCacheKey = require('./settings-cache-key')
 
@@ -332,6 +342,21 @@ class CiVisibilityExporter extends BufferingExporter {
       const { skippableSuites, correlationId, coverage } = cachedSkippableSuites
       return callback(null, skippableSuites, correlationId, coverage)
     }
+    const fsCachedSkippableSuites = readCachedSkippableSuites(requestConfiguration)
+    if (fsCachedSkippableSuites) {
+      const testLevel = requestConfiguration.testLevel || 'suite'
+      const shouldConsiderLineCoverage = Boolean(
+        requestConfiguration.isCoverageReportUploadEnabled &&
+        requestConfiguration.isLineCoverageSupported !== false
+      )
+      logSkippableSuitesResponse(fsCachedSkippableSuites, testLevel, shouldConsiderLineCoverage)
+      return callback(
+        null,
+        fsCachedSkippableSuites.skippableSuites,
+        fsCachedSkippableSuites.correlationId,
+        fsCachedSkippableSuites.coverage
+      )
+    }
     this._gitUploadPromise.then(gitUploadError => {
       const isKnownCommitUnavailable = gitUploadError?.code === 'ERR_GIT_COMMIT_UNAVAILABLE' &&
         this._libraryConfig?.requireGit === false
@@ -404,7 +429,6 @@ class CiVisibilityExporter extends BufferingExporter {
         liveFetchStarted = true
         this._fetchLibraryConfigurationFromBackend(configuration, repositoryUrl, activeCacheKey, done)
       }
-      let corruptCacheRetries = 0
       const applySettings = (err, libraryConfig) => {
         /**
          * **Important**: this._libraryConfig remains empty in testing frameworks
@@ -424,27 +448,14 @@ class CiVisibilityExporter extends BufferingExporter {
         }
         // Filesystem cache hit: no git upload was started in this process.
         if (!isValidCachedSettings(libraryConfig)) {
-          // A syntactically valid cache file with an invalid settings payload is corrupt.
-          // Settings never writes such a value, so this is external corruption. Remove the
-          // file and fall back to the backend so we never serve a garbage config that would
-          // crash filterConfiguration or silently disable every feature.
-          try {
-            fs.unlinkSync(getCachePath(fsCacheKey))
-          } catch (err) {
-            if (err.code !== 'ENOENT') {
-              return fetchSettings(null, applySettings)
-            }
-          }
-          if (corruptCacheRetries >= 1) {
-            return fetchSettings(null, applySettings)
-          }
-          corruptCacheRetries++
-          liveFetchStarted = false
-          return withCache(fsCacheKey, fetchSettings, applySettings, SETTINGS_CACHE_TTL_MS)
+          return fetchSettings(null, applySettings)
         }
         this._applyCachedSettings(libraryConfig, configuration, repositoryUrl, true, callback)
       }
-      withCache(fsCacheKey, fetchSettings, applySettings, SETTINGS_CACHE_TTL_MS)
+      if (!configuration.isEvpProxy && getConfig().DD_API_KEY === undefined) {
+        return fetchSettings(null, applySettings)
+      }
+      withCache(fsCacheKey, fetchSettings, applySettings, SETTINGS_CACHE_TTL_MS, isValidCachedSettings)
     })
   }
 
@@ -460,10 +471,30 @@ class CiVisibilityExporter extends BufferingExporter {
    * @param {Function} callback - Completion callback.
    */
   _applyCachedSettings (settings, configuration, repositoryUrl, isFilesystemCache, callback) {
+    if (isFilesystemCache) {
+      incrementCountMetric(TELEMETRY_GIT_REQUESTS_SETTINGS_RESPONSE, settings)
+    }
     writeSettingsToCache(settings)
     this._libraryConfig = this.filterConfiguration(settings)
     this._recordDynamicAtrTelemetry()
+    const hasFsCachedSkippableSuites = isFilesystemCache && !this._libraryConfig.requireGit && (
+      this._libraryConfig.isCoverageReportUploadEnabled
+        ? (
+            hasValidCachedSkippableSuites({
+              ...configuration,
+              isCoverageReportUploadEnabled: true,
+              isLineCoverageSupported: true,
+            }) &&
+            hasValidCachedSkippableSuites({
+              ...configuration,
+              isCoverageReportUploadEnabled: true,
+              isLineCoverageSupported: false,
+            })
+          )
+        : hasValidCachedSkippableSuites(configuration)
+    )
     const canUseCachedSkippableSuites = !this.shouldRequestSkippableSuites() ||
+      hasFsCachedSkippableSuites ||
       this._testOptimizationHttpCache.hasValidSkippableSuites({
         testLevel: configuration.testLevel,
         isCoverageReportUploadEnabled: configuration.isCoverageReportUploadEnabled,

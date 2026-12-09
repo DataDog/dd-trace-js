@@ -1,0 +1,870 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+
+const proxyquire = require('proxyquire').noPreserveCache()
+const sinon = require('sinon')
+
+const { version: tracerVersion } = require('../../../../../package.json')
+
+const realFs = fs
+
+describe('ci-visibility/requests/fs-cache', () => {
+  let tempRoot
+  let configMock
+  let logMock
+  let clock
+  let initialExitListeners
+
+  function useFakeClock (now = 1_700_000_000_000) {
+    clock = sinon.useFakeTimers({
+      now,
+      toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    })
+    return clock
+  }
+
+  function loadFsCache (overrides = {}) {
+    const fsOverride = overrides.fs ? { ...realFs, ...overrides.fs } : realFs
+    const osOverride = {
+      ...os,
+      tmpdir: () => tempRoot,
+      ...overrides.os,
+    }
+
+    return proxyquire('../../../src/ci-visibility/requests/fs-cache', {
+      'node:fs': fsOverride,
+      'node:os': osOverride,
+      '../../config': () => configMock,
+      '../../log': logMock,
+      ...overrides.extra,
+    })
+  }
+
+  beforeEach(() => {
+    tempRoot = realFs.mkdtempSync(path.join(os.tmpdir(), 'dd-fs-cache-spec-'))
+    configMock = {
+      DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE: true,
+      DD_API_KEY: 'test-api-key',
+    }
+    logMock = {
+      debug: sinon.stub(),
+      error: sinon.stub(),
+      warn: sinon.stub(),
+    }
+    initialExitListeners = new Set(process.listeners('exit'))
+  })
+
+  afterEach(() => {
+    if (clock) {
+      clock.restore()
+      clock = undefined
+    }
+    sinon.restore()
+
+    for (const listener of process.listeners('exit')) {
+      if (!initialExitListeners.has(listener)) {
+        process.removeListener('exit', listener)
+      }
+    }
+
+    if (tempRoot) {
+      realFs.rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  describe('private cache directory and permissions', () => {
+    it('creates a per-user 0o700 directory and writes 0o600 cache and lock files on POSIX', () => {
+      const fsCache = loadFsCache()
+      const cacheDir = fsCache.getCacheDir()
+
+      if (typeof process.getuid === 'function') {
+        assert.match(cacheDir, new RegExp(`dd-trace-test-opt-cache-${process.getuid()}$`))
+      }
+
+      fsCache.writeToCache('perm-test', { ok: true })
+      const cachePath = fsCache.getCachePath('perm-test')
+
+      assert.strictEqual(path.dirname(cachePath), cacheDir)
+      assert.deepStrictEqual(fsCache.readFromCache('perm-test'), { data: { ok: true } })
+
+      if (process.platform !== 'win32') {
+        assert.strictEqual(realFs.lstatSync(cacheDir).mode & 0o777, 0o700)
+        assert.strictEqual(realFs.lstatSync(cachePath).mode & 0o777, 0o600)
+      }
+
+      let observedLockMode
+      const onDone = sinon.spy()
+      fsCache.withCache(
+        'perm-lock-test',
+        (cacheKey, cb) => {
+          const lockPath = fsCache.getLockPath(cacheKey)
+          if (process.platform !== 'win32') {
+            observedLockMode = realFs.lstatSync(lockPath).mode & 0o777
+          }
+          fsCache.writeToCache(cacheKey, { ok: true })
+          cb(null, { ok: true })
+        },
+        onDone
+      )
+      sinon.assert.calledOnceWithExactly(onDone, null, { ok: true })
+
+      if (process.platform !== 'win32') {
+        assert.strictEqual(observedLockMode, 0o600)
+      }
+    })
+
+    it('tightens overly permissive cache directory permissions back to 0o700 on POSIX', function () {
+      if (process.platform === 'win32' || typeof process.getuid !== 'function') {
+        // POSIX-only file mode bits test.
+        this.skip()
+      }
+
+      const fsCache = loadFsCache()
+      const cacheDir = fsCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { mode: 0o755 })
+      realFs.chmodSync(cacheDir, 0o755)
+
+      fsCache.writeToCache('tighten-mode', { ok: true })
+
+      assert.strictEqual(realFs.lstatSync(cacheDir).mode & 0o777, 0o700)
+    })
+
+    it('bypasses cache when cache directory path is a symlink', function () {
+      if (process.platform === 'win32') {
+        // Symlink creation without elevation is POSIX-only.
+        this.skip()
+      }
+
+      const fsCache = loadFsCache()
+      const targetDir = path.join(tempRoot, 'attacker-target')
+      realFs.mkdirSync(targetDir)
+      realFs.symlinkSync(targetDir, fsCache.getCacheDir())
+
+      fsCache.writeToCache('symlink-test', { secret: 'value' })
+      assert.strictEqual(realFs.readdirSync(targetDir).length, 0)
+      assert.strictEqual(fsCache.readFromCache('symlink-test'), undefined)
+
+      let receivedKey
+      const onDone = sinon.spy()
+      fsCache.withCache(
+        'symlink-test',
+        (cacheKey, cb) => {
+          receivedKey = cacheKey
+          cb(null, { fetched: true })
+        },
+        onDone
+      )
+      sinon.assert.calledOnceWithExactly(onDone, null, { fetched: true })
+      assert.strictEqual(receivedKey, null)
+    })
+
+    it('bypasses cache when cache directory path is a regular file', () => {
+      const fsCache = loadFsCache()
+      realFs.writeFileSync(fsCache.getCacheDir(), 'not-a-dir', 'utf8')
+
+      assert.strictEqual(fsCache.readFromCache('file-path-test'), undefined)
+
+      let receivedKey
+      const onDone = sinon.spy()
+      fsCache.withCache(
+        'file-path-test',
+        (cacheKey, cb) => {
+          receivedKey = cacheKey
+          cb(null, { bypassed: true })
+        },
+        onDone
+      )
+      sinon.assert.calledOnceWithExactly(onDone, null, { bypassed: true })
+      assert.strictEqual(receivedKey, null)
+    })
+
+    it('bypasses cache when cache directory is owned by another user on POSIX', function () {
+      if (typeof process.getuid !== 'function') {
+        // POSIX-only UID ownership check.
+        this.skip()
+      }
+
+      const otherUid = process.getuid() + 1
+      const fsCache = loadFsCache({
+        fs: {
+          lstatSync: (targetPath) => {
+            const stats = realFs.lstatSync(targetPath)
+            if (targetPath === fsCache.getCacheDir()) {
+              return {
+                isSymbolicLink: () => false,
+                isDirectory: () => true,
+                uid: otherUid,
+                mode: 0o40700,
+              }
+            }
+            return stats
+          },
+        },
+      })
+
+      let receivedKey
+      const onDone = sinon.spy()
+      fsCache.withCache(
+        'foreign-owner',
+        (cacheKey, cb) => {
+          receivedKey = cacheKey
+          cb(null, { bypassed: true })
+        },
+        onDone
+      )
+      sinon.assert.calledOnceWithExactly(onDone, null, { bypassed: true })
+      assert.strictEqual(receivedKey, null)
+    })
+  })
+
+  describe('buildCacheKey, getCiRunScope, and getApiRequestCacheScope', () => {
+    it('hashes canonicalized inputs to 32 hex chars and distinguishes undefined vs null', () => {
+      const fsCache = loadFsCache()
+
+      const keyA = fsCache.buildCacheKey('settings', [
+        { b: 2, a: 1, c: undefined },
+        new URL('https://api.datadoghq.com/v2/test'),
+      ])
+      const keyB = fsCache.buildCacheKey('settings', [
+        { a: 1, b: 2 },
+        'https://api.datadoghq.com/v2/test',
+      ])
+
+      assert.match(keyA, /^settings-[0-9a-f]{32}$/)
+      assert.strictEqual(keyA, keyB)
+
+      const keyUndefined = fsCache.buildCacheKey('arr', [undefined])
+      const keyNull = fsCache.buildCacheKey('arr', [null])
+      assert.notStrictEqual(keyUndefined, keyNull)
+
+      const circular = { name: 'loop' }
+      circular.self = circular
+      assert.match(fsCache.buildCacheKey('circ', [circular]), /^circ-[0-9a-f]{32}$/)
+    })
+
+    it('detects CI run scopes across providers and returns empty string outside CI', () => {
+      const fsCache = loadFsCache()
+
+      assert.strictEqual(fsCache.getCiRunScope({}), '')
+      assert.strictEqual(
+        fsCache.getCiRunScope({ GITHUB_RUN_ID: '100', GITHUB_RUN_ATTEMPT: '2' }),
+        'github:100:2'
+      )
+      assert.strictEqual(fsCache.getCiRunScope({ CI_PIPELINE_ID: '42' }), 'gitlab:42')
+      assert.strictEqual(fsCache.getCiRunScope({ BUILDKITE_BUILD_ID: 'bk-1' }), 'buildkite:bk-1')
+      assert.strictEqual(fsCache.getCiRunScope({ CIRCLE_WORKFLOW_ID: 'cw-1' }), 'circleci:cw-1')
+      assert.strictEqual(
+        fsCache.getCiRunScope({ BUILD_BUILDID: '9', TF_BUILD: 'True', SYSTEM_STAGEATTEMPT: '3' }),
+        'azure:9:3'
+      )
+      assert.strictEqual(fsCache.getCiRunScope({ BITBUCKET_PIPELINE_UUID: 'bb-1' }), 'bitbucket:bb-1')
+      assert.strictEqual(
+        fsCache.getCiRunScope({ JENKINS_URL: 'https://ci', BUILD_TAG: 'job-1' }),
+        'jenkins:job-1'
+      )
+      assert.strictEqual(fsCache.getCiRunScope({ TRAVIS_BUILD_ID: 'tr-1' }), 'travis:tr-1')
+      assert.strictEqual(fsCache.getCiRunScope({ CF_BUILD_ID: 'cf-1' }), 'codefresh:cf-1')
+      assert.strictEqual(
+        fsCache.getCiRunScope({ BUDDY_PIPELINE_ID: 'bp-1', BUDDY_EXECUTION_ID: 'ex-2' }),
+        'buddy:bp-1:ex-2'
+      )
+      assert.strictEqual(fsCache.getCiRunScope({ APPVEYOR_BUILD_ID: 'av-1' }), 'appveyor:av-1')
+      assert.strictEqual(fsCache.getCiRunScope({ BITRISE_BUILD_SLUG: 'br-1' }), 'bitrise:br-1')
+      assert.strictEqual(fsCache.getCiRunScope({ DD_PIPELINE_EXECUTION_ID: 'dd-1' }), 'dd:dd-1')
+    })
+
+    it('builds API request cache scope with hashed API key only when not using EVP proxy', () => {
+      const fsCache = loadFsCache()
+      const scopeA = fsCache.getApiRequestCacheScope({
+        url: new URL('https://intake.datadoghq.com'),
+        isEvpProxy: false,
+        evpProxyPrefix: '',
+      })
+
+      assert.strictEqual(scopeA[0], tracerVersion)
+      assert.strictEqual(scopeA[1], 'https://intake.datadoghq.com/')
+      assert.strictEqual(scopeA[2], false)
+      assert.strictEqual(scopeA[3], '')
+      assert.match(scopeA[4], /^[0-9a-f]{16}$/)
+      assert.notStrictEqual(scopeA[4], configMock.DD_API_KEY)
+
+      configMock.DD_API_KEY = 'different-api-key'
+      const scopeB = fsCache.getApiRequestCacheScope({
+        url: 'https://intake.datadoghq.com/',
+        isEvpProxy: false,
+      })
+      assert.notStrictEqual(scopeA[4], scopeB[4])
+
+      const evpScope = fsCache.getApiRequestCacheScope({
+        url: 'http://127.0.0.1:8126',
+        isEvpProxy: true,
+        evpProxyPrefix: '/evp_proxy/v2',
+      })
+      assert.strictEqual(evpScope[2], true)
+      assert.strictEqual(evpScope[3], '/evp_proxy/v2')
+      assert.strictEqual(evpScope[4], '')
+    })
+  })
+
+  describe('timestamps, clock skew, logging, Windows rename, and pruning', () => {
+    it('enforces exact TTL and future clock-skew boundaries', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+      const key = 'boundary-test'
+      const cachePath = fsCache.getCachePath(key)
+      const ttlMs = 10_000
+
+      // Exact TTL boundary: last accepted (age === ttlMs) and first rejected (age === ttlMs + 1)
+      realFs.writeFileSync(cachePath, JSON.stringify({ timestamp: Date.now() - ttlMs, data: { ok: 1 } }))
+      assert.deepStrictEqual(fsCache.readFromCache(key, ttlMs), { data: { ok: 1 } })
+
+      realFs.writeFileSync(cachePath, JSON.stringify({ timestamp: Date.now() - ttlMs - 1, data: { ok: 1 } }))
+      assert.strictEqual(fsCache.readFromCache(key, ttlMs), undefined)
+
+      // Exact future clock-skew boundary: last accepted (+5_000ms) and first rejected (+5_001ms)
+      realFs.writeFileSync(cachePath, JSON.stringify({ timestamp: Date.now() + 5_000, data: { ok: 2 } }))
+      assert.deepStrictEqual(fsCache.readFromCache(key, ttlMs), { data: { ok: 2 } })
+
+      realFs.writeFileSync(cachePath, JSON.stringify({ timestamp: Date.now() + 5_001, data: { ok: 2 } }))
+      assert.strictEqual(fsCache.readFromCache(key, ttlMs), undefined)
+
+      // Negative timestamp rejected
+      realFs.writeFileSync(cachePath, JSON.stringify({ timestamp: -1, data: { ok: 3 } }))
+      assert.strictEqual(fsCache.readFromCache(key, ttlMs), undefined)
+    })
+
+    it('logs write errors at debug level rather than error and cleans up the temp file', () => {
+      const fsCache = loadFsCache({
+        fs: {
+          renameSync: () => {
+            throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+          },
+        },
+      })
+
+      fsCache.writeToCache('write-fail', { ok: true })
+
+      sinon.assert.notCalled(logMock.error)
+      sinon.assert.calledWithMatch(logMock.debug, 'Failed to write cache %s: %s', 'write-fail', 'disk full')
+
+      const remainingTmpFiles = realFs.readdirSync(fsCache.getCacheDir()).filter(name => name.includes('.tmp.'))
+      assert.deepStrictEqual(remainingTmpFiles, [])
+    })
+
+    it('retries transient Windows rename failures and succeeds once cleared', () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+      let attempts = 0
+      const fsCache = loadFsCache({
+        fs: {
+          renameSync: (src, dest) => {
+            attempts++
+            if (attempts < 3) {
+              throw Object.assign(new Error('sharing violation'), { code: 'EPERM' })
+            }
+            return realFs.renameSync(src, dest)
+          },
+        },
+      })
+
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+      try {
+        fsCache.writeToCache('win-retry', { retried: true })
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform)
+      }
+
+      assert.strictEqual(attempts, 3)
+      assert.deepStrictEqual(fsCache.readFromCache('win-retry'), { data: { retried: true } })
+    })
+
+    it('opportunistically prunes expired cache, lock, and tmp files on write and throttles pruning', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+      const dir = fsCache.getCacheDir()
+      realFs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+
+      const oldJson = path.join(dir, 'dd-old.json')
+      const freshJson = path.join(dir, 'dd-fresh.json')
+      const oldTmp = path.join(dir, 'dd-orphan.json.tmp.123.abc')
+      const oldLock = path.join(dir, 'dd-stale.lock')
+      const oldTakeover = path.join(dir, 'dd-stale.lock.takeover')
+      const nonCacheFile = path.join(dir, 'keep-me.txt')
+
+      for (const file of [oldJson, freshJson, oldTmp, oldLock, oldTakeover, nonCacheFile]) {
+        realFs.writeFileSync(file, '{}', 'utf8')
+      }
+
+      const nowSec = Date.now() / 1000
+      realFs.utimesSync(oldJson, nowSec - 4000, nowSec - 4000) // > 60m
+      realFs.utimesSync(freshJson, nowSec - 60, nowSec - 60) // 1m old
+      realFs.utimesSync(oldTmp, nowSec - 600, nowSec - 600) // > 5m
+      realFs.utimesSync(oldLock, nowSec - 300, nowSec - 300) // > 4m
+      realFs.utimesSync(oldTakeover, nowSec - 300, nowSec - 300) // > 4m
+      realFs.utimesSync(nonCacheFile, nowSec - 99999, nowSec - 99999)
+
+      fsCache.writeToCache('trigger-prune', { ok: true })
+
+      assert.strictEqual(realFs.existsSync(oldJson), false)
+      assert.strictEqual(realFs.existsSync(oldTmp), false)
+      assert.strictEqual(realFs.existsSync(oldLock), false)
+      assert.strictEqual(realFs.existsSync(oldTakeover), false)
+      assert.strictEqual(realFs.existsSync(freshJson), true)
+      assert.strictEqual(realFs.existsSync(nonCacheFile), true)
+
+      // Immediate second write is throttled and does not prune newly expired files until interval elapses
+      const secondOldJson = path.join(dir, 'dd-old-2.json')
+      realFs.writeFileSync(secondOldJson, '{}', 'utf8')
+      realFs.utimesSync(secondOldJson, nowSec - 4000, nowSec - 4000)
+
+      fsCache.writeToCache('throttled-write', { ok: true })
+      assert.strictEqual(realFs.existsSync(secondOldJson), true)
+
+      clock.tick(5 * 60 * 1000 + 1)
+      fsCache.writeToCache('post-interval-write', { ok: true })
+      assert.strictEqual(realFs.existsSync(secondOldJson), false)
+    })
+  })
+
+  describe('atomic locks, token ownership, and crash recovery', () => {
+    it('acquires lock via linkSync with JSON payload and falls back to openSync on ENOTSUP', () => {
+      const linkSpy = sinon.spy((...args) => realFs.linkSync(...args))
+      const fsCache = loadFsCache({ fs: { linkSync: linkSpy } })
+
+      let lockContent
+      const onAtomicDone = sinon.spy()
+      fsCache.withCache(
+        'atomic-link',
+        (cacheKey, cb) => {
+          lockContent = JSON.parse(realFs.readFileSync(fsCache.getLockPath(cacheKey), 'utf8'))
+          fsCache.writeToCache(cacheKey, { ok: 1 })
+          cb(null, { ok: 1 })
+        },
+        onAtomicDone
+      )
+      sinon.assert.calledOnceWithExactly(onAtomicDone, null, { ok: 1 })
+
+      sinon.assert.calledOnce(linkSpy)
+      assert.strictEqual(typeof lockContent.token, 'string')
+      assert.strictEqual(lockContent.pid, process.pid)
+      assert.strictEqual(lockContent.host, os.hostname())
+      assert.strictEqual(Number.isSafeInteger(lockContent.timestamp), true)
+      assert.strictEqual(realFs.existsSync(fsCache.getLockPath('atomic-link')), false)
+
+      // Fallback when hard links are unsupported
+      const openSpy = sinon.spy((...args) => realFs.openSync(...args))
+      const fallbackCache = loadFsCache({
+        fs: {
+          linkSync: () => {
+            throw Object.assign(new Error('not supported'), { code: 'ENOTSUP' })
+          },
+          openSync: openSpy,
+        },
+      })
+
+      const onFallbackDone = sinon.spy()
+      fallbackCache.withCache(
+        'open-fallback',
+        (cacheKey, cb) => {
+          const parsed = JSON.parse(realFs.readFileSync(fallbackCache.getLockPath(cacheKey), 'utf8'))
+          assert.strictEqual(typeof parsed.token, 'string')
+          fallbackCache.writeToCache(cacheKey, { fallback: true })
+          cb(null, { fallback: true })
+        },
+        onFallbackDone
+      )
+      sinon.assert.calledOnceWithExactly(onFallbackDone, null, { fallback: true })
+      sinon.assert.calledOnce(openSpy)
+    })
+
+    it('honors the 2-second grace window for empty fallback locks before treating them as stale', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+      const key = 'empty-grace'
+      const lockPath = fsCache.getLockPath(key)
+      const nowSec = Date.now() / 1000
+
+      // Fresh 0-byte lock: must be treated as active, not immediately stolen
+      realFs.writeFileSync(lockPath, '', 'utf8')
+      realFs.utimesSync(lockPath, nowSec, nowSec)
+
+      const fetchFn = sinon.spy((cacheKey, done) => {
+        fsCache.writeToCache(cacheKey, { stolen: true })
+        done(null, { stolen: true })
+      })
+      const onDone = sinon.spy()
+
+      fsCache.withCache(key, fetchFn, onDone)
+      sinon.assert.notCalled(fetchFn)
+
+      // After 2_000ms elapses while lock stays 0-byte, waiter treats it as stale and takes over
+      clock.tick(2_500)
+      sinon.assert.calledOnce(fetchFn)
+      sinon.assert.calledWithExactly(onDone, null, { stolen: true })
+    })
+
+    it('does not allow heartbeat or completion to clobber or delete a lock taken over by another owner', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+      const key = 'token-ownership'
+      const lockPath = fsCache.getLockPath(key)
+
+      let completeFirstFetch
+      const firstDone = sinon.spy()
+
+      fsCache.withCache(
+        key,
+        (cacheKey, done) => {
+          completeFirstFetch = () => done(null, { staleOwner: true })
+        },
+        firstDone
+      )
+
+      // Replace the lock with another owner's token
+      const replacementLock = JSON.stringify({
+        token: 'replacement-owner-token',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      })
+      realFs.writeFileSync(lockPath, replacementLock, 'utf8')
+
+      // Advance past multiple heartbeat intervals: old heartbeat must notice token mismatch and stop
+      clock.tick(65_000)
+      assert.strictEqual(realFs.readFileSync(lockPath, 'utf8'), replacementLock)
+
+      // Completing the original fetch must NOT unlink the replacement owner's lock
+      completeFirstFetch()
+      sinon.assert.calledOnceWithExactly(firstDone, null, { staleOwner: true })
+      assert.strictEqual(realFs.existsSync(lockPath), true)
+      assert.strictEqual(realFs.readFileSync(lockPath, 'utf8'), replacementLock)
+    })
+
+    it('cleans up heartbeat and releases lock if fetchFn throws synchronously', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+      const key = 'sync-throw'
+      const lockPath = fsCache.getLockPath(key)
+      const onDone = sinon.spy()
+      const boom = new Error('sync boom')
+
+      fsCache.withCache(
+        key,
+        () => {
+          assert.strictEqual(realFs.existsSync(lockPath), true)
+          throw boom
+        },
+        onDone
+      )
+
+      sinon.assert.calledOnceWithExactly(onDone, boom)
+      assert.strictEqual(realFs.existsSync(lockPath), false)
+
+      // Heartbeat must have been cleared so advancing timers never recreates the lock
+      clock.tick(90_000)
+      assert.strictEqual(realFs.existsSync(lockPath), false)
+    })
+
+    it('releases owned active locks on abnormal process exit without deleting other owners locks', () => {
+      const fsCache = loadFsCache()
+      const ownedKey = 'exit-owned'
+      const stolenKey = 'exit-stolen'
+      const ownedLockPath = fsCache.getLockPath(ownedKey)
+      const stolenLockPath = fsCache.getLockPath(stolenKey)
+
+      fsCache.withCache(ownedKey, () => {}, () => {})
+      fsCache.withCache(stolenKey, () => {}, () => {})
+
+      assert.strictEqual(realFs.existsSync(ownedLockPath), true)
+      assert.strictEqual(realFs.existsSync(stolenLockPath), true)
+
+      const otherLock = JSON.stringify({
+        token: 'other-owner',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      })
+      realFs.writeFileSync(stolenLockPath, otherLock, 'utf8')
+
+      const addedListeners = process.listeners('exit').filter(fn => !initialExitListeners.has(fn))
+      assert.strictEqual(addedListeners.length, 1)
+      addedListeners[0]()
+
+      assert.strictEqual(realFs.existsSync(ownedLockPath), false)
+      assert.strictEqual(realFs.existsSync(stolenLockPath), true)
+      assert.strictEqual(realFs.readFileSync(stolenLockPath, 'utf8'), otherLock)
+    })
+  })
+
+  describe('dead PID detection, takeover serialization, failure cascades, and backoff', () => {
+    it('immediately takes over a lock owned by a dead PID on the same host and PID namespace', () => {
+      useFakeClock()
+      const deadPid = 999_999
+      sinon.stub(process, 'kill').callsFake((pid, sig) => {
+        if (pid === deadPid && sig === 0) {
+          throw Object.assign(new Error('no such process'), { code: 'ESRCH' })
+        }
+        return true
+      })
+
+      const fsCache = loadFsCache({
+        fs: {
+          readlinkSync: (target) => {
+            if (target === '/proc/self/ns/pid') return 'pid:[4026531836]'
+            return realFs.readlinkSync(target)
+          },
+        },
+      })
+      const key = 'dead-pid'
+      const lockPath = fsCache.getLockPath(key)
+      realFs.writeFileSync(lockPath, JSON.stringify({
+        token: 'dead-token',
+        pid: deadPid,
+        host: os.hostname(),
+        ns: process.platform === 'linux' ? 'pid:[4026531836]' : undefined,
+        timestamp: Date.now(),
+      }))
+
+      const fetchFn = sinon.spy((cacheKey, done) => {
+        fsCache.writeToCache(cacheKey, { recovered: true })
+        done(null, { recovered: true })
+      })
+      const onDone = sinon.spy()
+
+      fsCache.withCache(key, fetchFn, onDone)
+
+      sinon.assert.calledOnce(fetchFn)
+      sinon.assert.calledOnceWithExactly(onDone, null, { recovered: true })
+    })
+
+    it('does not treat a lock as dead when host differs or process.kill throws EPERM', () => {
+      useFakeClock()
+      sinon.stub(process, 'kill').callsFake(() => {
+        throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' })
+      })
+
+      const fsCache = loadFsCache()
+
+      // Different host
+      const remoteKey = 'remote-host-lock'
+      realFs.writeFileSync(fsCache.getLockPath(remoteKey), JSON.stringify({
+        token: 'remote',
+        pid: 888_888,
+        host: 'different-host.example',
+        timestamp: Date.now(),
+      }))
+
+      const remoteFetch = sinon.spy()
+      const remoteDone = sinon.spy()
+      fsCache.withCache(remoteKey, remoteFetch, remoteDone)
+      clock.tick(100)
+      sinon.assert.notCalled(remoteFetch)
+      fsCache.writeToCache(remoteKey, { fromRemote: true })
+      clock.tick(500)
+      sinon.assert.calledOnceWithExactly(remoteDone, null, { fromRemote: true })
+
+      // Same host but EPERM (process alive, owned by another user)
+      const epermKey = 'eperm-lock'
+      realFs.writeFileSync(fsCache.getLockPath(epermKey), JSON.stringify({
+        token: 'eperm',
+        pid: 777_777,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+
+      const epermFetch = sinon.spy()
+      const epermDone = sinon.spy()
+      fsCache.withCache(epermKey, epermFetch, epermDone)
+      clock.tick(100)
+      sinon.assert.notCalled(epermFetch)
+      fsCache.writeToCache(epermKey, { fromAlivePid: true })
+      clock.tick(500)
+      sinon.assert.calledOnceWithExactly(epermDone, null, { fromAlivePid: true })
+    })
+
+    it('serializes stale lock takeover behind a .takeover lock and recovers when .takeover is stale', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+      const key = 'takeover-serialized'
+      const lockPath = fsCache.getLockPath(key)
+      const takeoverPath = `${lockPath}.takeover`
+
+      // Stale main lock + active takeover lock held by another process
+      realFs.writeFileSync(lockPath, JSON.stringify({
+        token: 'stale-main',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now() - 180_000,
+      }))
+      realFs.writeFileSync(takeoverPath, JSON.stringify({
+        token: 'active-takeover',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+
+      const fetchFn = sinon.spy((cacheKey, done) => {
+        fsCache.writeToCache(cacheKey, { wonTakeover: true })
+        done(null, { wonTakeover: true })
+      })
+      const onDone = sinon.spy()
+
+      fsCache.withCache(key, fetchFn, onDone)
+
+      // While .takeover is fresh (< 5s), waiter must remain contended and NOT steal the lock
+      clock.tick(3_000)
+      sinon.assert.notCalled(fetchFn)
+
+      // Once .takeover ages past 5_000ms, waiter recovers .takeover and takes over the stale main lock
+      clock.tick(3_000)
+      sinon.assert.calledOnce(fetchFn)
+      sinon.assert.calledOnceWithExactly(onDone, null, { wonTakeover: true })
+      assert.strictEqual(realFs.existsSync(takeoverPath), false)
+    })
+
+    it('bypasses cache immediately when lock disappears without cache, unless .takeover is active', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+      const key = 'missing-lock-bypass'
+      const lockPath = fsCache.getLockPath(key)
+      const takeoverPath = `${lockPath}.takeover`
+
+      realFs.writeFileSync(lockPath, JSON.stringify({
+        token: 'holder',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+
+      const fetchFn = sinon.spy((cacheKey, done) => {
+        done(null, { bypassedKey: cacheKey })
+      })
+      const onDone = sinon.spy()
+
+      fsCache.withCache(key, fetchFn, onDone)
+      sinon.assert.notCalled(fetchFn)
+
+      // Simulate takeover in progress while main lock is temporarily absent: waiter should keep polling
+      realFs.writeFileSync(takeoverPath, JSON.stringify({
+        token: 'taking-over',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+      realFs.unlinkSync(lockPath)
+      clock.tick(30)
+      sinon.assert.notCalled(fetchFn)
+
+      // Once .takeover is gone and no cache exists, waiter bypasses immediately without re-locking
+      realFs.unlinkSync(takeoverPath)
+      clock.tick(60)
+      sinon.assert.calledOnce(fetchFn)
+      assert.strictEqual(fetchFn.firstCall.args[0], null)
+      sinon.assert.calledOnceWithExactly(onDone, null, { bypassedKey: null })
+    })
+
+    it('uses fast adaptive polling for cache hits and monotonic deadline immune to clock jumps', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+
+      // Fast adaptive polling (< 30ms instead of 200ms)
+      const fastKey = 'fast-poll'
+      realFs.writeFileSync(fsCache.getLockPath(fastKey), JSON.stringify({
+        token: 'holder',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+
+      const fastDone = sinon.spy()
+      fsCache.withCache(fastKey, sinon.spy(), fastDone)
+      fsCache.writeToCache(fastKey, { fast: true })
+      clock.tick(25)
+      sinon.assert.calledOnceWithExactly(fastDone, null, { fast: true })
+
+      // Monotonic deadline: wall clock moving backward must not delay the 120s timeout
+      const skewKey = 'monotonic-deadline'
+      const skewLockPath = fsCache.getLockPath(skewKey)
+      realFs.writeFileSync(skewLockPath, JSON.stringify({
+        token: 'holder',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+
+      const skewFetch = sinon.spy((cacheKey, done) => done(null, { timedOut: true, cacheKey }))
+      const skewDone = sinon.spy()
+      fsCache.withCache(skewKey, skewFetch, skewDone)
+
+      // Step wall-clock Date.now() backward by 10 minutes while keeping lock refreshed
+      clock.tick(30_000)
+      clock.setSystemTime(Date.now() - 10 * 60 * 1000)
+      realFs.writeFileSync(skewLockPath, JSON.stringify({
+        token: 'holder',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+      clock.tick(30_000)
+      realFs.writeFileSync(skewLockPath, JSON.stringify({
+        token: 'holder',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+      clock.tick(30_000)
+      realFs.writeFileSync(skewLockPath, JSON.stringify({
+        token: 'holder',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+      sinon.assert.notCalled(skewFetch)
+
+      // Reaching 120_000ms monotonic elapsed time triggers timeout despite backward Date.now jump
+      clock.tick(30_500)
+      sinon.assert.calledOnce(skewFetch)
+      sinon.assert.calledOnceWithExactly(skewDone, null, { timedOut: true, cacheKey: null })
+    })
+  })
+
+  describe('in-process coalescing', () => {
+    it('coalesces concurrent callers for the same cache key and isolates throwing waiters', () => {
+      const fsCache = loadFsCache()
+      const key = 'coalesce-key'
+
+      let resolveFetch
+      const fetchFn = sinon.spy((cacheKey, done) => {
+        resolveFetch = () => {
+          fsCache.writeToCache(cacheKey, { shared: 42 })
+          done(null, { shared: 42 })
+        }
+      })
+
+      const waiter1 = sinon.spy()
+      const waiter2 = sinon.stub().throws(new Error('waiter2 crashed'))
+      const waiter3 = sinon.spy()
+
+      fsCache.withCache(key, fetchFn, waiter1)
+      fsCache.withCache(key, fetchFn, waiter2)
+      fsCache.withCache(key, fetchFn, waiter3)
+
+      sinon.assert.calledOnce(fetchFn)
+
+      assert.throws(() => resolveFetch(), { message: 'waiter2 crashed' })
+
+      sinon.assert.calledOnceWithExactly(waiter1, null, { shared: 42 })
+      sinon.assert.calledOnceWithExactly(waiter2, null, { shared: 42 })
+      sinon.assert.calledOnceWithExactly(waiter3, null, { shared: 42 })
+
+      // Subsequent call hits filesystem cache immediately
+      const waiter4 = sinon.spy()
+      fsCache.withCache(key, fetchFn, waiter4)
+      sinon.assert.calledOnce(fetchFn)
+      sinon.assert.calledOnceWithExactly(waiter4, null, { shared: 42 })
+    })
+  })
+})

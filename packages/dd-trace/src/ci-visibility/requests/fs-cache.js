@@ -1,18 +1,63 @@
 'use strict'
 
-const fs = require('node:fs')
-const path = require('node:path')
 const { createHash, randomUUID } = require('node:crypto')
-const { tmpdir } = require('node:os')
+const fs = require('node:fs')
+const { hostname, tmpdir } = require('node:os')
+const path = require('node:path')
 
+const { version: tracerVersion } = require('../../../../../package.json')
 const getConfig = require('../../config')
+const { getEnvironmentVariable } = require('../../config/helper')
 const log = require('../../log')
 
+const CACHE_DIR_PREFIX = 'dd-trace-test-opt-cache'
 const CACHE_TTL_MS = 30 * 60 * 1000 // 30 minutes
-const CACHE_LOCK_POLL_MS = 500
+const CACHE_LOCK_POLL_INTERVALS_MS = Object.freeze([25, 50, 100, 200, 500])
 const CACHE_LOCK_TIMEOUT_MS = 120_000 // 2 minutes
 const CACHE_LOCK_HEARTBEAT_MS = 30_000 // 30 seconds
 const CACHE_WAIT_TIMEOUT_MS = CACHE_LOCK_TIMEOUT_MS
+const TAKEOVER_LOCK_TIMEOUT_MS = 5000
+const EMPTY_LOCK_GRACE_MS = 2000
+const MAX_CLOCK_SKEW_MS = 5000
+const PRUNE_INTERVAL_MS = 5 * 60 * 1000
+const MAX_CACHE_FILE_AGE_MS = 2 * CACHE_TTL_MS
+const MAX_TMP_FILE_AGE_MS = 5 * 60 * 1000
+const MAX_PRUNE_ENTRIES = 200
+const WINDOWS_RENAME_MAX_RETRIES = 5
+const WINDOWS_RENAME_RETRY_DELAY_MS = 10
+
+const HARDLINK_UNSUPPORTED_CODES = new Set(['EPERM', 'EXDEV', 'ENOTSUP', 'EINVAL', 'EOPNOTSUPP'])
+const TRANSIENT_LOCK_READ_CODES = new Set(['EACCES', 'EPERM', 'EBUSY'])
+const TRANSIENT_WINDOWS_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+const UNDEFINED_SENTINEL = Object.freeze(['__dd_fs_cache_undefined__'])
+
+const HOST_ID = hostname()
+const PID_NS_ID = getPidNamespaceId()
+const sleepArray = typeof SharedArrayBuffer === 'function'
+  ? new Int32Array(new SharedArrayBuffer(4))
+  : undefined
+
+/** @type {Map<string, Array<Function>>} */
+const inFlightRequests = new Map()
+/** @type {Map<string, { lockPath: string, token: string }>} */
+const activeLocks = new Map()
+let exitCleanupRegistered = false
+let lastPruneTimeMs
+
+/**
+ * Returns the Linux PID namespace identifier so PID liveness checks never cross containers
+ * sharing a mounted temporary directory.
+ *
+ * @returns {string | undefined}
+ */
+function getPidNamespaceId () {
+  if (process.platform !== 'linux') return
+  try {
+    return fs.readlinkSync('/proc/self/ns/pid')
+  } catch {
+    // /proc may be unavailable in restricted sandboxes
+  }
+}
 
 /**
  * Returns whether the filesystem cache is enabled via config.
@@ -23,39 +68,296 @@ function isCacheEnabled () {
 }
 
 /**
+ * Returns a monotonic timestamp in milliseconds immune to wall-clock adjustments.
+ *
+ */
+function monotonicNowMs () {
+  return performance.now()
+}
+
+/**
+ * Normalizes a value recursively so equivalent inputs hash identically regardless of
+ * object key insertion order and without collapsing `undefined` array elements into `null`.
+ *
+ * @param {unknown} value
+ * @param {Set<object>} [seen]
+ * @returns {unknown}
+ */
+function canonicalizeValue (value, seen = new Set()) {
+  if (value === undefined) return UNDEFINED_SENTINEL
+  if (value === null || typeof value !== 'object') return value
+  if (value instanceof URL) return value.href
+  if (seen.has(value)) return '[Circular]'
+
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      return value.map(item => canonicalizeValue(item, seen))
+    }
+
+    const keys = Object.keys(value).sort()
+    const normalized = {}
+    for (const key of keys) {
+      const entry = value[key]
+      if (entry !== undefined) {
+        normalized[key] = canonicalizeValue(entry, seen)
+      }
+    }
+    return normalized
+  } finally {
+    seen.delete(value)
+  }
+}
+
+/**
  * Builds a deterministic cache key by hashing arbitrary key-value parts.
  *
  * @param {string} prefix - Cache file prefix (e.g. 'known-tests', 'skippable', 'test-mgmt')
  * @param {Array<unknown>} parts - Values that uniquely identify the cached response
  */
 function buildCacheKey (prefix, parts) {
-  const hash = createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16)
+  const serialized = JSON.stringify(canonicalizeValue(parts))
+  const hash = createHash('sha256').update(serialized).digest('hex').slice(0, 32)
   return `${prefix}-${hash}`
+}
+
+/**
+ * Returns a CI pipeline/run-attempt identifier when running inside a recognized CI provider.
+ * Parallel jobs/steps in the same run attempt share this scope, while a re-run or new
+ * pipeline gets a fresh scope so UI changes (e.g. quarantined tests or settings) take effect.
+ *
+ * @param {Record<string, string | undefined>} [env]
+ */
+function getCiRunScope (env) {
+  const readEnv = env ? name => env[name] : getEnvironmentVariable
+  const githubRunId = readEnv('GITHUB_RUN_ID')
+  if (githubRunId) {
+    return `github:${githubRunId}:${readEnv('GITHUB_RUN_ATTEMPT') || ''}`
+  }
+  const gitlabPipelineId = readEnv('CI_PIPELINE_ID')
+  if (gitlabPipelineId) {
+    return `gitlab:${gitlabPipelineId}`
+  }
+  const buildkiteBuildId = readEnv('BUILDKITE_BUILD_ID')
+  if (buildkiteBuildId) {
+    return `buildkite:${buildkiteBuildId}`
+  }
+  const circleWorkflowId = readEnv('CIRCLE_WORKFLOW_ID')
+  if (circleWorkflowId) {
+    return `circleci:${circleWorkflowId}`
+  }
+  const azureBuildId = readEnv('BUILD_BUILDID')
+  if (azureBuildId && (readEnv('TF_BUILD') || readEnv('SYSTEM_TEAMFOUNDATIONCOLLECTIONURI'))) {
+    return `azure:${azureBuildId}:${readEnv('SYSTEM_STAGEATTEMPT') || ''}`
+  }
+  const bitbucketPipelineUuid = readEnv('BITBUCKET_PIPELINE_UUID')
+  if (bitbucketPipelineUuid) {
+    return `bitbucket:${bitbucketPipelineUuid}`
+  }
+  const jenkinsBuildTag = readEnv('BUILD_TAG')
+  if (readEnv('JENKINS_URL') && jenkinsBuildTag) {
+    return `jenkins:${jenkinsBuildTag}`
+  }
+  const travisBuildId = readEnv('TRAVIS_BUILD_ID')
+  if (travisBuildId) {
+    return `travis:${travisBuildId}`
+  }
+  const codefreshBuildId = readEnv('CF_BUILD_ID')
+  if (codefreshBuildId) {
+    return `codefresh:${codefreshBuildId}`
+  }
+  const buddyPipelineId = readEnv('BUDDY_PIPELINE_ID')
+  if (buddyPipelineId) {
+    return `buddy:${buddyPipelineId}:${readEnv('BUDDY_EXECUTION_ID') || ''}`
+  }
+  const appveyorBuildId = readEnv('APPVEYOR_BUILD_ID')
+  if (appveyorBuildId) {
+    return `appveyor:${appveyorBuildId}`
+  }
+  const bitriseBuildSlug = readEnv('BITRISE_BUILD_SLUG')
+  if (bitriseBuildSlug) {
+    return `bitrise:${bitriseBuildSlug}`
+  }
+  const ddPipelineExecutionId = readEnv('DD_PIPELINE_EXECUTION_ID')
+  if (ddPipelineExecutionId) {
+    return `dd:${ddPipelineExecutionId}`
+  }
+  return ''
+}
+
+/**
+ * Returns shared cache-key isolation parts for Test Optimization backend API requests:
+ * tracer version, endpoint routing, API key hash (when not using EVP proxy), and CI run scope.
+ *
+ * @param {{ url?: URL | string, isEvpProxy?: boolean, evpProxyPrefix?: string }} route
+ * @returns {Array<unknown>}
+ */
+function getApiRequestCacheScope ({ url, isEvpProxy, evpProxyPrefix } = {}) {
+  const normalizedUrl = typeof url === 'string' ? url : url?.href || ''
+  const useEvpProxy = Boolean(isEvpProxy)
+  let apiKeyHash = ''
+  if (!useEvpProxy) {
+    const apiKey = getConfig().DD_API_KEY
+    if (apiKey !== undefined) {
+      apiKeyHash = createHash('sha256').update(String(apiKey)).digest('hex').slice(0, 16)
+    }
+  }
+  return [
+    tracerVersion,
+    normalizedUrl,
+    useEvpProxy,
+    evpProxyPrefix || '',
+    apiKeyHash,
+    getCiRunScope(),
+  ]
+}
+
+/**
+ * Returns the per-user private directory used for filesystem cache entries.
+ *
+ */
+function getCacheDir () {
+  const suffix = typeof process.getuid === 'function' ? `-${process.getuid()}` : ''
+  return path.join(tmpdir(), `${CACHE_DIR_PREFIX}${suffix}`)
+}
+
+/**
+ * Ensures the per-user private cache directory exists, is not a symlink, and is owned by
+ * the current user with `0o700` permissions on POSIX systems.
+ *
+ * @returns {string | undefined}
+ */
+function ensureCacheDir () {
+  const dir = getCacheDir()
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const stats = fs.lstatSync(dir)
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      log.debug('Filesystem cache directory is not a regular directory: %s', dir)
+      return
+    }
+    if (typeof process.getuid === 'function') {
+      if (stats.uid !== process.getuid()) {
+        log.debug('Filesystem cache directory is not owned by current user: %s', dir)
+        return
+      }
+      if ((stats.mode & 0o077) !== 0) {
+        fs.chmodSync(dir, 0o700)
+      }
+    }
+    return dir
+  } catch (err) {
+    log.debug('Filesystem cache directory unavailable: %s', err.message)
+  }
 }
 
 /**
  * @param {string} cacheKey
  */
 function getCachePath (cacheKey) {
-  return path.join(tmpdir(), `dd-${cacheKey}.json`)
+  ensureCacheDir()
+  return path.join(getCacheDir(), `dd-${cacheKey}.json`)
 }
 
 /**
  * @param {string} cacheKey
  */
 function getLockPath (cacheKey) {
-  return path.join(tmpdir(), `dd-${cacheKey}.lock`)
+  ensureCacheDir()
+  return path.join(getCacheDir(), `dd-${cacheKey}.lock`)
+}
+
+/**
+ * @param {string} lockPath
+ */
+function getTakeoverLockPath (lockPath) {
+  return `${lockPath}.takeover`
 }
 
 /**
  * Checks whether a filesystem cache timestamp can be safely compared with the current time.
+ * Allows a small future tolerance for minor NTP clock steps.
  *
  * @param {unknown} timestamp - Timestamp read from a cache or lock file.
  * @param {number} now - Current Unix timestamp in milliseconds.
  * @returns {timestamp is number}
  */
 function isValidTimestamp (timestamp, now) {
-  return Number.isSafeInteger(timestamp) && timestamp >= 0 && timestamp <= now
+  return Number.isSafeInteger(timestamp) && timestamp >= 0 && timestamp <= now + MAX_CLOCK_SKEW_MS
+}
+
+/**
+ * Renames `src` to `dest`, retrying transient sharing violations on Windows where polling
+ * readers or antivirus scanners can briefly hold the destination path open.
+ *
+ * @param {string} src
+ * @param {string} dest
+ */
+function renameAtomic (src, dest) {
+  const maxAttempts = process.platform === 'win32' ? WINDOWS_RENAME_MAX_RETRIES : 1
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      fs.renameSync(src, dest)
+      return
+    } catch (err) {
+      if (attempt >= maxAttempts || !TRANSIENT_WINDOWS_RENAME_CODES.has(err.code)) {
+        throw err
+      }
+      if (sleepArray) {
+        Atomics.wait(sleepArray, 0, 0, WINDOWS_RENAME_RETRY_DELAY_MS * attempt)
+      }
+    }
+  }
+}
+
+/**
+ * Opportunistically removes expired cache entries, stale locks, and orphaned temp files
+ * inside the private cache directory so long-lived runners do not accumulate files forever.
+ *
+ * @param {string} dir
+ * @param {string} [excludeBasename]
+ */
+function pruneCacheDir (dir, excludeBasename) {
+  const nowMono = monotonicNowMs()
+  if (lastPruneTimeMs !== undefined && nowMono >= lastPruneTimeMs && nowMono - lastPruneTimeMs < PRUNE_INTERVAL_MS) {
+    return
+  }
+  lastPruneTimeMs = nowMono
+
+  try {
+    const entries = fs.readdirSync(dir)
+    const now = Date.now()
+    const limit = Math.min(entries.length, MAX_PRUNE_ENTRIES)
+    for (let i = 0; i < limit; i++) {
+      const name = entries[i]
+      if (!name.startsWith('dd-') || name === excludeBasename) continue
+
+      let maxAgeMs
+      if (name.includes('.tmp.')) {
+        maxAgeMs = MAX_TMP_FILE_AGE_MS
+      } else if (name.endsWith('.lock') || name.endsWith('.takeover')) {
+        maxAgeMs = CACHE_LOCK_TIMEOUT_MS * 2
+      } else if (name.endsWith('.json')) {
+        maxAgeMs = MAX_CACHE_FILE_AGE_MS
+      } else {
+        continue
+      }
+
+      const filePath = path.join(dir, name)
+      try {
+        const stats = fs.lstatSync(filePath)
+        if (!stats.isFile()) continue
+        const age = now - stats.mtimeMs
+        if (age > maxAgeMs) {
+          fs.unlinkSync(filePath)
+        }
+      } catch {
+        // Ignore concurrent removals or stat errors
+      }
+    }
+  } catch {
+    // Best-effort cleanup
+  }
 }
 
 /**
@@ -67,11 +369,14 @@ function isValidTimestamp (timestamp, now) {
  * @returns {{ data: unknown } | undefined}
  */
 function readFromCache (cacheKey, cacheTtlMs = CACHE_TTL_MS, validate) {
-  const cachePath = getCachePath(cacheKey)
+  const dir = ensureCacheDir()
+  if (!dir) return
+
+  const cachePath = path.join(dir, `dd-${cacheKey}.json`)
   try {
     const raw = fs.readFileSync(cachePath, 'utf8')
     const parsed = JSON.parse(raw)
-    if (!Object.hasOwn(parsed, 'data')) {
+    if (parsed === null || typeof parsed !== 'object' || !Object.hasOwn(parsed, 'data')) {
       log.debug('%s cache file has no data field, ignoring', cacheKey)
       return
     }
@@ -105,36 +410,123 @@ function readFromCache (cacheKey, cacheTtlMs = CACHE_TTL_MS, validate) {
  */
 function writeToCache (cacheKey, data) {
   if (!cacheKey) return
-  const cachePath = getCachePath(cacheKey)
+  const dir = ensureCacheDir()
+  if (!dir) return
+
+  const cacheBasename = `dd-${cacheKey}.json`
+  const cachePath = path.join(dir, cacheBasename)
   const tmpPath = `${cachePath}.tmp.${process.pid}.${randomUUID()}`
   try {
-    fs.writeFileSync(tmpPath, JSON.stringify({ timestamp: Date.now(), data }), 'utf8')
-    fs.renameSync(tmpPath, cachePath)
+    fs.writeFileSync(tmpPath, JSON.stringify({ timestamp: Date.now(), data }), {
+      encoding: 'utf8',
+      mode: 0o600,
+    })
+    renameAtomic(tmpPath, cachePath)
     log.debug('Cache written: %s', cachePath)
+    pruneCacheDir(dir, cacheBasename)
   } catch (err) {
-    log.error('Failed to write cache %s: %s', cacheKey, err.message)
+    log.debug('Failed to write cache %s: %s', cacheKey, err.message)
     try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
   }
 }
 
 /**
- * Attempts to acquire an exclusive lock using O_CREAT|O_EXCL.
+ * Serializes lock metadata including an ownership token and process identity.
  *
- * @param {string} cacheKey
- * @returns {boolean|undefined}
+ * @param {string} token
  */
-function tryAcquireLock (cacheKey) {
-  const lockPath = getLockPath(cacheKey)
+function serializeLock (token) {
+  return JSON.stringify({
+    token,
+    pid: process.pid,
+    host: HOST_ID,
+    ns: PID_NS_ID,
+    timestamp: Date.now(),
+  })
+}
+
+/**
+ * Parses either structured JSON lock content or legacy numeric timestamp locks.
+ *
+ * @param {string} content
+ * @returns {{ token?: string, pid?: number, host?: string, ns?: string, timestamp: number } | undefined}
+ */
+function parseLockContent (content) {
+  const trimmed = content.trim()
+  if (!trimmed) return
+
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      return {
+        token: typeof parsed.token === 'string' ? parsed.token : undefined,
+        pid: typeof parsed.pid === 'number' ? parsed.pid : undefined,
+        host: typeof parsed.host === 'string' ? parsed.host : undefined,
+        ns: typeof parsed.ns === 'string' ? parsed.ns : undefined,
+        timestamp: parsed.timestamp,
+      }
+    } catch {
+      return
+    }
+  }
+
+  const timestamp = Number(trimmed)
+  if (!Number.isSafeInteger(timestamp)) return
+  return { timestamp }
+}
+
+/**
+ * Checks whether a PID in the same host and PID namespace is still running.
+ *
+ * @param {number} pid
+ */
+function isProcessAlive (pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err.code !== 'ESRCH'
+  }
+}
+
+/**
+ * Acquires an exclusive lock file atomically with its payload already populated so readers
+ * never observe a 0-byte lock file. Falls back to `O_CREAT|O_EXCL` on filesystems that do
+ * not support hard links.
+ *
+ * @param {string} lockPath
+ * @param {string} token
+ * @returns {boolean | undefined}
+ */
+function acquireLockFile (lockPath, token) {
+  const payload = serializeLock(token)
+  const tmpPath = `${lockPath}.tmp.${process.pid}.${randomUUID()}`
+
+  try {
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 })
+    fs.linkSync(tmpPath, lockPath)
+    return true
+  } catch (err) {
+    if (err.code === 'EEXIST') return false
+    if (!HARDLINK_UNSUPPORTED_CODES.has(err.code)) {
+      log.debug('%s lock cannot be created, bypassing cache: %s', lockPath, err.message)
+      return
+    }
+  } finally {
+    try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
+  }
+
   let fd
   let lockWritten = false
   try {
-    fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY)
-    fs.writeSync(fd, String(Date.now()))
+    fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600)
+    fs.writeSync(fd, payload)
     lockWritten = true
     return true
   } catch (err) {
     if (err.code === 'EEXIST') return false
-    log.debug('%s lock cannot be created, bypassing cache: %s', cacheKey, err.message)
+    log.debug('%s lock cannot be created, bypassing cache: %s', lockPath, err.message)
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd) } catch { /* ignore */ }
@@ -146,13 +538,33 @@ function tryAcquireLock (cacheKey) {
 }
 
 /**
- * Removes the lock file.
+ * Checks whether `lockPath` currently holds a lock owned by `token`.
  *
- * @param {string} cacheKey
+ * @param {string} lockPath
+ * @param {string} token
  */
-function releaseLock (cacheKey) {
+function isLockOwnedBy (lockPath, token) {
   try {
-    fs.unlinkSync(getLockPath(cacheKey))
+    const content = fs.readFileSync(lockPath, 'utf8')
+    const lock = parseLockContent(content)
+    return lock?.token === token
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Releases a lock file only if it is still owned by `token`.
+ *
+ * @param {string} lockPath
+ * @param {string} token
+ */
+function releaseOwnedLock (lockPath, token) {
+  if (!isLockOwnedBy(lockPath, token)) {
+    return false
+  }
+  try {
+    fs.unlinkSync(lockPath)
     return true
   } catch (err) {
     return err.code === 'ENOENT'
@@ -160,108 +572,321 @@ function releaseLock (cacheKey) {
 }
 
 /**
- * Updates the lock file timestamp so waiters know the owner is still alive.
+ * Updates the lock file timestamp only while this process still owns `token`.
  *
- * @param {string} cacheKey
+ * @param {string} lockPath
+ * @param {string} token
  */
-function touchLock (cacheKey) {
-  const lockPath = getLockPath(cacheKey)
+function touchOwnedLock (lockPath, token) {
+  if (!isLockOwnedBy(lockPath, token)) {
+    return false
+  }
+
   const tmpPath = `${lockPath}.tmp.${process.pid}.${randomUUID()}`
   try {
-    fs.writeFileSync(tmpPath, String(Date.now()))
-    fs.renameSync(tmpPath, lockPath)
+    fs.writeFileSync(tmpPath, serializeLock(token), { encoding: 'utf8', mode: 0o600 })
+    if (!isLockOwnedBy(lockPath, token)) {
+      try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
+      return false
+    }
+    renameAtomic(tmpPath, lockPath)
+    return true
   } catch {
     try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
-  }
-}
-
-/**
- * Starts a periodic heartbeat that touches the lock file.
- * Returns a function that stops the heartbeat and releases the lock.
- *
- * @param {string} cacheKey
- * @returns {Function}
- */
-function startLockHeartbeat (cacheKey) {
-  const interval = setInterval(() => touchLock(cacheKey), CACHE_LOCK_HEARTBEAT_MS)
-  interval.unref?.()
-  return () => {
-    clearInterval(interval)
-    try { fs.unlinkSync(getLockPath(cacheKey)) } catch { /* ignore */ }
-  }
-}
-
-/**
- * Checks whether the lock file is stale (older than the lock timeout).
- *
- * @param {string} cacheKey
- */
-function isLockStale (cacheKey) {
-  try {
-    const content = fs.readFileSync(getLockPath(cacheKey), 'utf8')
-    const timestamp = Number(content)
-    const now = Date.now()
-    return !isValidTimestamp(timestamp, now) || now - timestamp > CACHE_LOCK_TIMEOUT_MS
-  } catch {
     return true
   }
 }
 
 /**
- * Polls until the cache file appears or the timeout is reached.
+ * Releases any locks still held by this process if the process exits abnormally.
+ */
+function cleanupActiveLocks () {
+  for (const [cacheKey, { lockPath, token }] of activeLocks) {
+    activeLocks.delete(cacheKey)
+    releaseOwnedLock(lockPath, token)
+  }
+}
+
+/**
+ * Starts a periodic heartbeat that refreshes an owned lock file and registers process-exit
+ * cleanup. Returns an idempotent function that stops the heartbeat and releases the lock.
  *
  * @param {string} cacheKey
+ * @param {string} lockPath
+ * @param {string} token
+ * @returns {() => void}
+ */
+function startLockHeartbeat (cacheKey, lockPath, token) {
+  if (!exitCleanupRegistered) {
+    exitCleanupRegistered = true
+    process.once('exit', cleanupActiveLocks)
+  }
+  activeLocks.set(cacheKey, { lockPath, token })
+
+  const interval = setInterval(() => {
+    if (!touchOwnedLock(lockPath, token)) {
+      clearInterval(interval)
+      activeLocks.delete(cacheKey)
+    }
+  }, CACHE_LOCK_HEARTBEAT_MS)
+  interval.unref?.()
+
+  let stopped = false
+  return () => {
+    if (stopped) return
+    stopped = true
+    clearInterval(interval)
+    activeLocks.delete(cacheKey)
+    releaseOwnedLock(lockPath, token)
+  }
+}
+
+/**
+ * Inspects a lock file to distinguish missing, active, transiently unreadable, and stale locks.
+ *
+ * @param {string} lockPath
+ * @param {number} [timeoutMs]
+ * @returns {{ state: 'missing' | 'active' | 'unreadable' | 'stale' }}
+ */
+function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
+  let content
+  try {
+    content = fs.readFileSync(lockPath, 'utf8')
+  } catch (err) {
+    if (err.code === 'ENOENT') return { state: 'missing' }
+    if (TRANSIENT_LOCK_READ_CODES.has(err.code)) return { state: 'unreadable' }
+    return { state: 'stale' }
+  }
+
+  const now = Date.now()
+  if (content === '') {
+    // Defense in depth for filesystems using the O_CREAT|O_EXCL fallback before writeSync completes.
+    try {
+      const stats = fs.statSync(lockPath)
+      if (Math.abs(now - stats.mtimeMs) < EMPTY_LOCK_GRACE_MS) {
+        return { state: 'active' }
+      }
+    } catch (err) {
+      if (err.code === 'ENOENT') return { state: 'missing' }
+    }
+    return { state: 'stale' }
+  }
+
+  const lock = parseLockContent(content)
+  if (!lock || !isValidTimestamp(lock.timestamp, now) || now - lock.timestamp > timeoutMs) {
+    return { state: 'stale' }
+  }
+
+  const isSamePidNamespace = process.platform === 'linux'
+    ? PID_NS_ID !== undefined && lock.ns === PID_NS_ID
+    : lock.ns === undefined
+
+  if (
+    lock.pid !== undefined &&
+    Number.isInteger(lock.pid) &&
+    lock.pid > 0 &&
+    lock.pid !== process.pid &&
+    lock.host === HOST_ID &&
+    isSamePidNamespace &&
+    !isProcessAlive(lock.pid)
+  ) {
+    return { state: 'stale' }
+  }
+
+  return { state: 'active' }
+}
+
+/**
+ * Serializes stale-lock replacement behind a short-lived takeover lock so two waiters
+ * observing the same stale lock cannot delete each other's freshly acquired lock.
+ *
+ * @param {string} cacheKey
+ * @param {string} lockPath
+ * @returns {{ lockPath: string, token: string } | 'contended' | 'bypass'}
+ */
+function tryTakeoverStaleLock (cacheKey, lockPath) {
+  const takeoverPath = getTakeoverLockPath(lockPath)
+  const takeoverToken = randomUUID()
+  let takeoverAcquired = acquireLockFile(takeoverPath, takeoverToken)
+
+  if (takeoverAcquired === undefined) return 'bypass'
+
+  if (!takeoverAcquired) {
+    if (inspectLockFile(takeoverPath, TAKEOVER_LOCK_TIMEOUT_MS).state !== 'stale') {
+      return 'contended'
+    }
+    try {
+      fs.unlinkSync(takeoverPath)
+    } catch (err) {
+      if (err.code !== 'ENOENT') return 'bypass'
+    }
+    takeoverAcquired = acquireLockFile(takeoverPath, takeoverToken)
+    if (takeoverAcquired === undefined) return 'bypass'
+    if (!takeoverAcquired) return 'contended'
+  }
+
+  try {
+    const currentState = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS).state
+    if (currentState === 'active' || currentState === 'unreadable') {
+      return 'contended'
+    }
+    if (currentState === 'stale') {
+      try {
+        fs.unlinkSync(lockPath)
+      } catch (err) {
+        if (err.code !== 'ENOENT') return 'bypass'
+      }
+    }
+
+    const token = randomUUID()
+    const acquired = acquireLockFile(lockPath, token)
+    if (acquired === undefined) return 'bypass'
+    if (!acquired) return 'contended'
+    return { lockPath, token }
+  } finally {
+    releaseOwnedLock(takeoverPath, takeoverToken)
+  }
+}
+
+/**
+ * Computes the next poll delay with adaptive backoff and downward jitter so callers recover
+ * quickly from fast requests without synchronized thundering herds.
+ *
+ * @param {number} attempt
+ * @param {number} remainingMs
+ */
+function getNextPollDelayMs (attempt, remainingMs) {
+  const index = Math.min(attempt, CACHE_LOCK_POLL_INTERVALS_MS.length - 1)
+  const baseMs = CACHE_LOCK_POLL_INTERVALS_MS[index]
+  const jitteredMs = Math.max(1, Math.floor(baseMs * (0.85 + Math.random() * 0.15)))
+  return Math.max(1, Math.min(jitteredMs, Math.ceil(remainingMs)))
+}
+
+/**
+ * Runs `fetchFn` while holding an owned lock, guaranteeing heartbeat cleanup even if
+ * `fetchFn` throws synchronously.
+ *
+ * @param {string} cacheKey
+ * @param {{ lockPath: string, token: string }} lock
+ * @param {Function} fetchFn
+ * @param {Function} done
+ */
+function runFetchWithLock (cacheKey, { lockPath, token }, fetchFn, done) {
+  const stopHeartbeat = startLockHeartbeat(cacheKey, lockPath, token)
+  let completed = false
+  const onDone = (err, ...results) => {
+    if (completed) return
+    completed = true
+    stopHeartbeat()
+    done(err, ...results)
+  }
+
+  try {
+    fetchFn(cacheKey, onDone)
+  } catch (err) {
+    onDone(err)
+  }
+}
+
+/**
+ * Runs `fetchFn` without caching while ensuring synchronous throws still settle `done`.
+ *
+ * @param {Function} fetchFn
+ * @param {Function} done
+ */
+function runBypassFetch (fetchFn, done) {
+  let completed = false
+  const onDone = (err, ...results) => {
+    if (completed) return
+    completed = true
+    done(err, ...results)
+  }
+
+  try {
+    fetchFn(null, onDone)
+  } catch (err) {
+    onDone(err)
+  }
+}
+
+/**
+ * Polls until the cache file appears, the lock is taken over, or the wait deadline expires.
+ *
+ * @param {string} cacheKey
+ * @param {string} lockPath
  * @param {Function} fetchFn - function(cacheKey, done) that fetches from the API
  * @param {Function} done - callback(err, ...results)
  * @param {number} cacheTtlMs - Maximum cache age in milliseconds.
  * @param {(data: unknown) => boolean} [validate] - Optional cached payload validator.
  */
-function waitForCache (cacheKey, fetchFn, done, cacheTtlMs, validate) {
-  const waitDeadline = Date.now() + CACHE_WAIT_TIMEOUT_MS
+function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) {
+  const waitDeadline = monotonicNowMs() + CACHE_WAIT_TIMEOUT_MS
+  let attempt = 0
+
+  const scheduleNextPoll = () => {
+    const remainingMs = waitDeadline - monotonicNowMs()
+    if (remainingMs <= 0) {
+      log.debug('%s cache wait timed out after %d ms, bypassing cache', cacheKey, CACHE_WAIT_TIMEOUT_MS)
+      return runBypassFetch(fetchFn, done)
+    }
+    const delayMs = getNextPollDelayMs(attempt++, remainingMs)
+    setTimeout(poll, delayMs)
+  }
+
   const poll = () => {
     const cached = readFromCache(cacheKey, cacheTtlMs, validate)
     if (cached) {
       return done(null, cached.data)
     }
-    if (Date.now() >= waitDeadline) {
+    if (monotonicNowMs() >= waitDeadline) {
       log.debug('%s cache wait timed out after %d ms, bypassing cache', cacheKey, CACHE_WAIT_TIMEOUT_MS)
-      return fetchFn(null, done)
+      return runBypassFetch(fetchFn, done)
     }
-    if (isLockStale(cacheKey)) {
+
+    const { state } = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
+    if (state === 'missing') {
+      const cachedAfterRelease = readFromCache(cacheKey, cacheTtlMs, validate)
+      if (cachedAfterRelease) {
+        return done(null, cachedAfterRelease.data)
+      }
+      if (fs.existsSync(getTakeoverLockPath(lockPath))) {
+        return scheduleNextPoll()
+      }
+      log.debug('%s lock released without cache entry, bypassing cache', cacheKey)
+      return runBypassFetch(fetchFn, done)
+    }
+
+    if (state === 'stale') {
       log.debug('%s lock is stale, attempting takeover', cacheKey)
-      if (!releaseLock(cacheKey)) {
-        return fetchFn(null, done)
+      const takeover = tryTakeoverStaleLock(cacheKey, lockPath)
+      if (takeover === 'bypass') {
+        return runBypassFetch(fetchFn, done)
       }
-      const isLockOwner = tryAcquireLock(cacheKey)
-      if (isLockOwner === undefined) {
-        return fetchFn(null, done)
-      }
-      if (!isLockOwner) {
-        return setTimeout(poll, CACHE_LOCK_POLL_MS)
+      if (takeover === 'contended') {
+        return scheduleNextPoll()
       }
 
       const cachedAfterTakeover = readFromCache(cacheKey, cacheTtlMs, validate)
       if (cachedAfterTakeover) {
-        releaseLock(cacheKey)
+        releaseOwnedLock(takeover.lockPath, takeover.token)
         return done(null, cachedAfterTakeover.data)
       }
 
-      const stopHeartbeat = startLockHeartbeat(cacheKey)
-      return fetchFn(cacheKey, (err, ...results) => {
-        stopHeartbeat()
-        done(err, ...results)
-      })
+      return runFetchWithLock(cacheKey, takeover, fetchFn, done)
     }
-    setTimeout(poll, CACHE_LOCK_POLL_MS)
+
+    scheduleNextPoll()
   }
+
   poll()
 }
 
 /**
- * Wraps a fetch function with filesystem-based caching and cross-process deduplication.
+ * Wraps a fetch function with filesystem-based caching, in-process coalescing, and
+ * cross-process deduplication.
  *
  * When cache is disabled (env var not set), calls fetchFn directly.
- * When enabled, checks cache → acquires lock → fetches → writes cache → releases lock.
+ * When enabled, checks cache → coalesces in-process → acquires lock → fetches → writes cache → releases lock.
  *
  * @param {string} cacheKey - Unique cache key for this request
  * @param {Function} fetchFn - function(cacheKey, done) that performs the API request.
@@ -281,30 +906,61 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
     return done(null, cached.data)
   }
 
-  // Try to become the fetcher (lock owner)
-  const isLockOwner = tryAcquireLock(cacheKey)
-
-  if (isLockOwner === undefined) {
-    return fetchFn(null, done)
+  // Coalesce concurrent callers within the same process before touching the filesystem lock.
+  const existingWaiters = inFlightRequests.get(cacheKey)
+  if (existingWaiters) {
+    existingWaiters.push(done)
+    return
   }
 
-  if (!isLockOwner) {
+  const waiters = [done]
+  inFlightRequests.set(cacheKey, waiters)
+  let settled = false
+  const finish = (err, ...results) => {
+    if (settled) return
+    settled = true
+    inFlightRequests.delete(cacheKey)
+    let firstError
+    for (const waiter of waiters) {
+      try {
+        waiter(err, ...results)
+      } catch (waiterErr) {
+        if (firstError === undefined) firstError = waiterErr
+        else log.debug('Error in cache waiter callback for %s: %s', cacheKey, waiterErr.message)
+      }
+    }
+    if (firstError !== undefined) throw firstError
+  }
+
+  // Try to become the fetcher (lock owner)
+  const dir = ensureCacheDir()
+  if (!dir) {
+    return runBypassFetch(fetchFn, finish)
+  }
+
+  const lockPath = path.join(dir, `dd-${cacheKey}.lock`)
+  const token = randomUUID()
+  const acquired = acquireLockFile(lockPath, token)
+
+  if (acquired === undefined) {
+    return runBypassFetch(fetchFn, finish)
+  }
+
+  if (!acquired) {
     log.debug('%s lock held by another process, waiting for cache', cacheKey)
-    return waitForCache(cacheKey, fetchFn, done, cacheTtlMs, validate)
+    return waitForCache(cacheKey, lockPath, fetchFn, finish, cacheTtlMs, validate)
   }
 
   // This process owns the lock — start heartbeat and fetch
-  const stopHeartbeat = startLockHeartbeat(cacheKey)
-
-  fetchFn(cacheKey, (err, ...results) => {
-    stopHeartbeat()
-    done(err, ...results)
-  })
+  runFetchWithLock(cacheKey, { lockPath, token }, fetchFn, finish)
 }
 
 module.exports = {
   isCacheEnabled,
   buildCacheKey,
+  getApiRequestCacheScope,
+  getCiRunScope,
+  getCacheDir,
   readFromCache,
   writeToCache,
   withCache,
