@@ -1,10 +1,11 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { fork } = require('node:child_process')
+const { execFile } = require('node:child_process')
 const { once } = require('node:events')
 const http = require('node:http')
 const os = require('node:os')
+const { promisify } = require('node:util')
 
 const { describe, it } = require('mocha')
 
@@ -13,6 +14,8 @@ const { fixture, getConfigFresh, runStartup: run } = require('../helpers/config'
 const { DD_MAJOR } = require('../../../../version')
 const startupConfig = require('../../src/opentelemetry/startup-config')
 const { getProtobufTypes } = require('../../src/opentelemetry/otlp/protobuf_loader')
+
+const execFileAsync = promisify(execFile)
 
 const allSignals = {
   OTEL_TRACES_EXPORTER: 'otlp',
@@ -533,53 +536,40 @@ describe('effective OTel startup configuration', () => {
   ]) {
     it(`matches real OTLP transports and resource attributes: ${scenario.name}`, async () => {
       const received = new Map()
-      let complete
-      const requests = new Promise(resolve => { complete = resolve })
       const server = http.createServer((req, res) => {
         const chunks = []
         req.on('data', chunk => chunks.push(chunk))
-        req.on('end', () => {
+        req.once('end', () => {
           const path = new URL(req.url ?? '/', 'http://collector').pathname
           received.set(path, { headers: req.headers, body: Buffer.concat(chunks) })
           res.writeHead(200).end('{}')
-          if (received.size === 3) complete()
         })
       })
       server.listen(0, '127.0.0.1')
       await once(server, 'listening')
-      const address = server.address()
-      assert.ok(address && typeof address !== 'string')
-      const origin = `http://127.0.0.1:${address.port}`
-      const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(DD_|_DD_|OTEL_)/.test(name)))
-      const child = fork(fixture, [JSON.stringify(scenario.options ?? {})], {
-        silent: true,
-        env: {
-          ...inherited,
-          ...allSignals,
-          OTEL_STARTUP_EMIT: 'true',
-          OTEL_EXPORTER_OTLP_ENDPOINT: origin,
-          OTEL_EXPORTER_OTLP_HEADERS: 'authorization=wire-secret',
-          OTEL_EXPORTER_OTLP_PROTOCOL: 'grpc',
-          OTEL_BSP_MAX_EXPORT_BATCH_SIZE: '1',
-          OTEL_METRIC_EXPORT_INTERVAL: '25',
-          DD_SERVICE: 'wire-service',
-          DD_TAGS: 'custom:wire',
-          ...scenario.env,
-        },
-      })
-      assert.ok(child.stdout && child.stderr)
-      let stdout = ''
-      let stderr = ''
-      child.stdout.on('data', chunk => { stdout += chunk })
-      child.stderr.on('data', chunk => { stderr += chunk })
-      const exited = once(child, 'exit')
-      let timeout
       try {
-        await Promise.race([requests, new Promise((resolve, reject) => {
-          timeout = setTimeout(() => reject(new Error(`Missing OTLP requests: ${stderr}`)), 10000)
-        })])
-        child.send('stop')
-        await exited
+        const address = server.address()
+        assert.ok(address && typeof address !== 'string')
+        const origin = `http://127.0.0.1:${address.port}`
+        const inherited = Object.fromEntries(
+          Object.entries(process.env).filter(([name]) => !/^(DD_|_DD_|OTEL_)/.test(name))
+        )
+        const { stdout } = await execFileAsync(process.execPath, [fixture, JSON.stringify(scenario.options ?? {})], {
+          timeout: 10000,
+          env: {
+            ...inherited,
+            ...allSignals,
+            OTEL_STARTUP_EMIT: 'true',
+            OTEL_EXPORTER_OTLP_ENDPOINT: origin,
+            OTEL_EXPORTER_OTLP_HEADERS: 'authorization=wire-secret',
+            OTEL_EXPORTER_OTLP_PROTOCOL: 'grpc',
+            OTEL_BSP_MAX_EXPORT_BATCH_SIZE: '1',
+            DD_SERVICE: 'wire-service',
+            DD_TAGS: 'custom:wire',
+            ...scenario.env,
+          },
+        })
+        assert.deepStrictEqual([...received.keys()].sort(), ['/v1/logs', '/v1/metrics', '/v1/traces'])
         const { configuration: c, flare } = JSON.parse(stdout.split('STARTUP_RESULT ')[1])
         assert.equal(c.OTEL_SERVICE_NAME, scenario.service)
         assert.equal(c.OTEL_RESOURCE_ATTRIBUTES['deployment.environment.name'], scenario.envName)
@@ -619,9 +609,10 @@ describe('effective OTel startup configuration', () => {
             attribute.value.stringValue === c.OTEL_RESOURCE_ATTRIBUTES.custom))
         }
       } finally {
-        clearTimeout(timeout)
-        child.kill()
-        await new Promise(resolve => server.close(resolve))
+        const closed = once(server, 'close')
+        server.close()
+        server.closeAllConnections()
+        await closed
       }
     }).timeout(15000)
   }

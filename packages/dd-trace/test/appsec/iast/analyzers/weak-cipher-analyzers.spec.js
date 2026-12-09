@@ -39,6 +39,30 @@ describe('weak-cipher-analyzer', () => {
     assert.strictEqual(isVulnerableInUpperCase, true)
   })
 
+  describe('OpenSSL aliases and OIDs', () => {
+    // OpenSSL 3 resolves these names to DES, 3DES, RC2, RC4 and Blowfish ciphers.
+    const aliases = [
+      'desx', 'desx-cbc', 'id-smime-alg-CMS3DESwrap',
+      'bf', 'bf-cbc', 'bf-cfb', 'bf-ecb', 'bf-ofb',
+      '1.3.14.3.2.6', '1.3.14.3.2.7', '1.3.14.3.2.8', '1.3.14.3.2.9',
+      '1.3.14.3.2.17', '1.2.840.113549.3.7', '1.2.840.113549.1.9.16.3.6',
+      '1.2.840.113549.3.2', '1.2.840.113549.3.4', '1.3.6.1.4.1.3029.1.2',
+    ]
+    for (const algorithm of aliases) {
+      it(`should detect vulnerability for ${algorithm}`, () => {
+        assert.strictEqual(weakCipherAnalyzer._isVulnerable(algorithm), true)
+      })
+    }
+
+    // Ciphers that are not weak today must not be reported, even if they are not quantum-safe.
+    const notWeak = ['aes-128-gcm', 'aes-192-cbc', 'aes-256-cbc', 'aes-128-ecb', 'chacha20-poly1305', 'seed-cbc']
+    for (const algorithm of notWeak) {
+      it(`should not detect vulnerability for ${algorithm}`, () => {
+        assert.strictEqual(weakCipherAnalyzer._isVulnerable(algorithm), false)
+      })
+    }
+  })
+
   it('should report "WEAK_CIPHER" vulnerability', () => {
     const addVulnerability = sinon.stub()
     const iastContext = {

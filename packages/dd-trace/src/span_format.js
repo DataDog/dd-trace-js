@@ -5,6 +5,7 @@ const constants = require('./constants')
 const {
   MAX_META_KEY_LENGTH,
   MAX_META_VALUE_LENGTH,
+  formatServiceName,
   MAX_METRIC_KEY_LENGTH,
 } = require('./encode/tags-processors')
 const id = require('./id')
@@ -200,9 +201,7 @@ function extractTags (formattedSpan, span) {
     switch (tag) {
       case 'service.name':
         if (typeof value === 'string') {
-          formattedSpan.service = value.length > MAX_META_VALUE_LENGTH
-            ? `${value.slice(0, MAX_META_VALUE_LENGTH)}...`
-            : value
+          formattedSpan.service = formatServiceName(value)
         }
         break
       case 'span.type':
@@ -249,7 +248,7 @@ function extractTags (formattedSpan, span) {
         // HACK: remove when implemented in the backend
         if (context._name === 'fs.operation') break
         // otel.recordException should not influence trace.error
-        if (!tags[IGNORE_OTEL_ERROR]) {
+        if (!(tags[IGNORE_OTEL_ERROR] ?? (tags.error === false))) {
           formattedSpan.error = 1
         }
         if (value != null) writeErrorMeta(meta, tag, value)
@@ -431,10 +430,7 @@ function addMixedTag (meta, metrics, key, value, nested) {
       // Special case for Node.js Buffer and URL
       // TODO(BridgeAR)[31.03.2025]: Figure out if all typed arrays should be treated as buffers.
       if (isNodeBuffer(value) || isUrl(value)) {
-        if (key.length > MAX_METRIC_KEY_LENGTH) {
-          key = `${key.slice(0, MAX_METRIC_KEY_LENGTH)}...`
-        }
-        metrics[key] = value.toString()
+        addMixedTag(meta, metrics, key, value.toString(), nested)
       } else if (!Array.isArray(value) && !nested) {
         for (const [prop, val] of Object.entries(value)) {
           addMixedTag(meta, metrics, `${key}.${prop}`, val, true)

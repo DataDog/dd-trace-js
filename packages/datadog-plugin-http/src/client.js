@@ -172,12 +172,8 @@ class HttpClientPlugin extends ClientPlugin {
 function addResponseHeaders (res, span, config) {
   if (!res.headers) return
 
-  const headers = typeof res.headers.entries === 'function'
-    ? Object.fromEntries(res.headers.entries())
-    : res.headers
-
   for (const [key, tag] of config.headers) {
-    const value = headers[key]
+    const value = getHeaderValue(res.headers, key)
 
     if (value) {
       span.setTag(tag || `${HTTP_RESPONSE_HEADERS}.${key}`, value)
@@ -186,17 +182,35 @@ function addResponseHeaders (res, span, config) {
 }
 
 function addRequestHeaders (req, span, config) {
-  const headers = req.headers && typeof req.headers.entries === 'function'
-    ? Object.fromEntries(req.headers.entries())
-    : req.headers || req.getHeaders()
+  const headers = req.headers || req.getHeaders()
 
   for (const [key, tag] of config.headers) {
-    const value = Array.isArray(headers[key]) ? headers[key].toString() : headers[key]
+    const value = getHeaderValue(headers, key)
 
     if (value) {
       span.setTag(tag || `${HTTP_REQUEST_HEADERS}.${key}`, value)
     }
   }
+}
+
+/**
+ * Reads a header from a plain object or a Fetch `Headers` instance, joining repeated values with a comma.
+ *
+ * @param {Record<string, string | string[] | undefined> | Headers} headers
+ * @param {string} key
+ * @returns {string | undefined}
+ */
+function getHeaderValue (headers, key) {
+  if (typeof headers.get === 'function') {
+    // `Headers.get()` merges `set-cookie` with ", ", so read each value on its own.
+    if (key === 'set-cookie' && typeof headers.getSetCookie === 'function') {
+      return headers.getSetCookie().join(',') || undefined
+    }
+    return headers.get(key) ?? undefined
+  }
+
+  const value = headers[key]
+  return Array.isArray(value) ? value.join(',') : value
 }
 
 function normalizeClientConfig (config) {

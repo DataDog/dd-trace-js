@@ -66,6 +66,151 @@ class FakeCiVisIntake extends FakeAgent {
   #testManagementResponses = []
   #testManagementResponseStatusCode = DEFAULT_TEST_MANAGEMENT_TESTS_RESPONSE_STATUS
   #skippableSuitesResponseStatusCode = 200
+  #stopped = false
+  #pendingWaits = new Set()
+  #responseTimers = new Set()
+  /** @type {Set<import('net').Socket>} */
+  #sockets = new Set()
+  #pendingRequests = 0
+  /** @type {Set<() => void>} */
+  #drainListeners = new Set()
+
+  /**
+   * @param {number} delayMs
+   * @param {() => void} fn
+   */
+  #scheduleResponse (delayMs, fn) {
+    // A delayed response is still emitted after the client disconnects,
+    // so it stays pending until then.
+    this.#pendingRequests++
+    const timerId = setTimeout(() => {
+      this.#responseTimers.delete(timerId)
+      if (!this.#stopped) fn()
+      this.#settleRequest()
+    }, delayMs)
+    this.#responseTimers.add(timerId)
+  }
+
+  #settleRequest () {
+    this.#pendingRequests--
+    this.#notifyDrain()
+  }
+
+  #notifyDrain () {
+    for (const listener of this.#drainListeners) listener()
+  }
+
+  /**
+   * Waits until every connection is closed and every request has been answered or aborted.
+   *
+   * @param {number} timeoutMs - Upper bound for connections that outlive the exited child.
+   * @returns {Promise<void>}
+   */
+  #waitForDrain (timeoutMs) {
+    return this.#createCancellableWait(({ resolve, onCleanup, setTimer }) => {
+      let immediate
+      const check = () => {
+        if (this.#sockets.size === 0 && this.#pendingRequests <= 0) resolve()
+      }
+      onCleanup(() => {
+        clearImmediate(immediate)
+        this.#drainListeners.delete(check)
+      })
+      setTimer(resolve, timeoutMs)
+      // An exited child's loopback connections are already queued, so let
+      // one poll phase accept them before checking.
+      setTimer(() => {
+        immediate = setImmediate(() => {
+          this.#drainListeners.add(check)
+          check()
+        })
+      }, 0)
+    })
+  }
+
+  /**
+   * Creates a promise whose timers and listeners are cleaned up automatically on
+   * settlement or when `stop()` / `cancelPendingWaits()` cancels pending waits.
+   *
+   * @template T
+   * @param {(helpers: {
+   *   resolve: (value?: T) => void,
+   *   reject: (error: unknown) => void,
+   *   onCleanup: (fn: () => void) => void,
+   *   listenMessages: (handler: (message: object) => void) => () => void,
+   *   setTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>,
+   *   isSettled: () => boolean,
+   * }) => void} setup
+   * @returns {Promise<T>}
+   */
+  #createCancellableWait (setup) {
+    if (this.#stopped) {
+      const promise = Promise.reject(new Error('FakeCiVisIntake stopped'))
+      promise.catch(() => {})
+      return promise
+    }
+    let cancelWait
+    const promise = new Promise((resolve, reject) => {
+      let settled = false
+      const cleanups = []
+      const runCleanups = () => {
+        if (settled) return false
+        settled = true
+        this.#pendingWaits.delete(cancelWait)
+        for (const fn of cleanups) {
+          fn()
+        }
+        return true
+      }
+      cancelWait = (reason) => {
+        if (!runCleanups()) return
+        promise.catch(() => {})
+        reject(reason)
+      }
+      this.#pendingWaits.add(cancelWait)
+      try {
+        setup({
+          resolve: (value) => {
+            if (runCleanups()) resolve(value)
+          },
+          reject: (error) => {
+            if (runCleanups()) reject(error)
+          },
+          onCleanup: (fn) => {
+            cleanups.push(fn)
+          },
+          listenMessages: (handler) => {
+            this.on('message', handler)
+            const stopListening = () => this.off('message', handler)
+            cleanups.push(stopListening)
+            return stopListening
+          },
+          setTimer: (fn, ms) => {
+            const timerId = setTimeout(fn, ms)
+            cleanups.push(() => clearTimeout(timerId))
+            return timerId
+          },
+          isSettled: () => settled,
+        })
+      } catch (error) {
+        if (runCleanups()) reject(error)
+      }
+    })
+    return promise
+  }
+
+  /**
+   * Cancels all in-flight intake wait promises without invoking their assertion callbacks.
+   *
+   * @param {Error} [reason]
+   */
+  cancelPendingWaits (reason = new Error('FakeCiVisIntake stopped')) {
+    const waits = Array.from(this.#pendingWaits)
+    this.#pendingWaits.clear()
+    for (const cancel of waits) {
+      cancel(reason)
+    }
+  }
 
   #getSkippableResponse () {
     const meta = { correlation_id: this.#correlationId }
@@ -183,7 +328,15 @@ class FakeCiVisIntake extends FakeAgent {
   }
 
   async start () {
+    this.#stopped = false
+    // A previous run's delayed responses may have been cleared by stop().
+    this.#pendingRequests = 0
     const app = express()
+    app.use((req, res, next) => {
+      this.#pendingRequests++
+      res.once('close', () => this.#settleRequest())
+      next()
+    })
     app.use(bodyParser.raw({ limit: Infinity, type: 'application/msgpack' }))
 
     const handleV04Traces = (req, res) => {
@@ -216,14 +369,14 @@ class FakeCiVisIntake extends FakeAgent {
 
     // It can be slowed down with setWaitingTime
     app.post(['/api/v2/citestcycle', '/evp_proxy/:version/api/v2/citestcycle'], (req, res) => {
-      this.waitingTimeoutId = setTimeout(() => {
+      this.#scheduleResponse(this.#waitingTime || 0, () => {
         res.status(200).send('OK')
         this.emit('message', {
           headers: req.headers,
           payload: msgpack.decode(req.body, { useBigInt64: true }),
           url: req.url,
         })
-      }, this.#waitingTime || 0)
+      })
     })
 
     app.post([
@@ -327,7 +480,7 @@ class FakeCiVisIntake extends FakeAgent {
         return
       }
       if (this.#mediaResponseDelayMs > 0) {
-        setTimeout(respond, this.#mediaResponseDelayMs)
+        this.#scheduleResponse(this.#mediaResponseDelayMs, respond)
       } else {
         respond()
       }
@@ -360,7 +513,7 @@ class FakeCiVisIntake extends FakeAgent {
       }
 
       if (this.#settingsResponseDelayMs > 0) {
-        setTimeout(respond, this.#settingsResponseDelayMs)
+        this.#scheduleResponse(this.#settingsResponseDelayMs, respond)
       } else {
         respond()
       }
@@ -474,6 +627,13 @@ class FakeCiVisIntake extends FakeAgent {
       }, 10000)
       this.server = http.createServer(app)
       this.server.on('error', reject)
+      this.server.on('connection', (socket) => {
+        this.#sockets.add(socket)
+        socket.once('close', () => {
+          this.#sockets.delete(socket)
+          this.#notifyDrain()
+        })
+      })
       this.server.listen(this.port, () => {
         this.port = (/** @type {import('net').AddressInfo} */ (this.server.address())).port
         clearTimeout(timeoutObj)
@@ -487,6 +647,7 @@ class FakeCiVisIntake extends FakeAgent {
   }
 
   stop () {
+    this.#stopped = true
     this.#settings = DEFAULT_SETTINGS
     this.#settingsResponses = []
     this.#settingsResponseDelayMs = 0
@@ -504,18 +665,21 @@ class FakeCiVisIntake extends FakeAgent {
     this.#testManagementResponse = DEFAULT_TEST_MANAGEMENT_TESTS
     this.#testManagementResponses = []
     this.#skippableSuitesResponseStatusCode = 200
-    this.removeAllListeners()
-    if (this.waitingTimeoutId) {
-      clearTimeout(this.waitingTimeoutId)
+    this.cancelPendingWaits()
+    for (const timerId of this.#responseTimers) {
+      clearTimeout(timerId)
     }
+    this.#responseTimers.clear()
+    this.removeAllListeners()
     this.#waitingTime = 0
     return super.stop()
   }
 
   // Gather payloads while childProcess runs, then run onPayload once on the
-  // accumulated buffer after the child emits `'exit'` plus `gracePeriod` ms of HTTP
-  // drain. `hardTimeout` is a backstop for a genuinely hung child — bump it per-call
-  // only when a workload's child runtime is provably above the default.
+  // accumulated buffer after the child emits `'exit'` and the intake has drained its
+  // connections, waiting at most `gracePeriod` ms for that drain. `hardTimeout`
+  // is a backstop for a genuinely hung child — bump it per-call only when a
+  // workload's child runtime is provably above the default.
   /**
    * @param {import('child_process').ChildProcess | import('node:events').EventEmitter} childProcess
    *   Source of the `'exit'` event. `exitCode` / `signalCode` are read synchronously
@@ -533,71 +697,56 @@ class FakeCiVisIntake extends FakeAgent {
     let stdout = ''
     let stderr = ''
 
-    return new Promise((resolve, reject) => {
-      let settled = false
-      let graceTimer = null
-
+    return this.#createCancellableWait(({ resolve, reject, onCleanup, listenMessages, setTimer, isSettled }) => {
       const stdoutHandler = chunk => { stdout = (stdout + chunk.toString()).slice(-64 * 1024) }
       const stderrHandler = chunk => { stderr = (stderr + chunk.toString()).slice(-64 * 1024) }
 
-      const cleanup = () => {
-        settled = true
-        this.off('message', messageHandler)
-        childProcess.off('exit', exitHandler)
-        if (captureOutput) {
-          childProcess.stdout?.off('data', stdoutHandler)
-          childProcess.stderr?.off('data', stderrHandler)
-        }
-        clearTimeout(hardTimer)
-        clearTimeout(graceTimer)
-      }
-
-      const messageHandler = (message) => {
-        if (settled) return
-        if (!payloadMatch || payloadMatch(message)) {
-          payloads.push(message)
-        }
-      }
-
       const exitHandler = () => {
-        if (settled) return
+        if (isSettled()) return
         // Hung-child backstop is moot once the child has exited; only the
         // grace period applies from here. Without this, a child exiting
         // close to `hardTimeout` races the grace timer and rejects with a
         // wrong "child still running" message instead of running the
         // assertion.
         clearTimeout(hardTimer)
-        graceTimer = setTimeout(() => {
-          if (settled) return
+        this.#waitForDrain(gracePeriod).then(() => {
+          if (isSettled()) return
           if (payloads.length === 0) {
-            cleanup()
             reject(new Error(
               'gatherPayloadsUntilChildExit: child exited with no matching payloads ' +
-              `(after ${gracePeriod}ms grace period)`
+              `(after draining the intake for at most ${gracePeriod}ms)`
             ))
             return
           }
           try {
             onPayload(payloads)
-            cleanup()
             resolve()
           } catch (error) {
-            cleanup()
             reject(error)
           }
-        }, gracePeriod)
+        }, reject)
       }
 
-      const hardTimer = setTimeout(() => {
-        if (settled) return
-        cleanup()
+      const hardTimer = setTimer(() => {
         reject(new Error(
           `gatherPayloadsUntilChildExit: hard timeout of ${hardTimeout}ms expired (child still running)` +
           (captureOutput ? `\nChild stdout:\n${stdout}\nChild stderr:\n${stderr}` : '')
         ))
       }, hardTimeout)
 
-      this.on('message', messageHandler)
+      listenMessages((message) => {
+        if (!isSettled() && (!payloadMatch || payloadMatch(message))) {
+          payloads.push(message)
+        }
+      })
+
+      onCleanup(() => {
+        childProcess.off('exit', exitHandler)
+        if (captureOutput) {
+          childProcess.stdout?.off('data', stdoutHandler)
+          childProcess.stderr?.off('data', stderrHandler)
+        }
+      })
       if (captureOutput) {
         childProcess.stdout?.on('data', stdoutHandler)
         childProcess.stderr?.on('data', stderrHandler)
@@ -617,74 +766,92 @@ class FakeCiVisIntake extends FakeAgent {
   // always be faster or as fast as gatherPayloads
   gatherPayloadsMaxTimeout (payloadMatch, onPayload, maxGatheringTime = 15000) {
     const payloads = []
-    return /** @type {Promise<void>} */ (new Promise((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        try {
-          onPayload(payloads)
-          resolve()
-        } catch (e) {
-          reject(e)
-        } finally {
-          this.off('message', messageHandler)
-        }
-      }, maxGatheringTime)
-      const messageHandler = (message) => {
-        if (!payloadMatch || payloadMatch(message)) {
-          payloads.push(message)
+    return /** @type {Promise<void>} */ (this.#createCancellableWait(
+      ({ resolve, reject, listenMessages, setTimer, isSettled }) => {
+        setTimer(() => {
+          if (isSettled()) return
           try {
             onPayload(payloads)
-            clearTimeout(timeoutId)
-            this.off('message', messageHandler)
             resolve()
-          } catch {
-            // Assertion not yet satisfied — we'll try again when a new payload arrives.
-            // The timeout handler will re-run onPayload and reject with the actual error.
+          } catch (e) {
+            reject(e)
           }
-        }
+        }, maxGatheringTime)
+        listenMessages((message) => {
+          if (isSettled()) return
+          if (!payloadMatch || payloadMatch(message)) {
+            payloads.push(message)
+            try {
+              onPayload(payloads)
+              resolve()
+            } catch {
+              // Assertion not yet satisfied — we'll try again when a new payload arrives.
+              // The timeout handler will re-run onPayload and reject with the actual error.
+            }
+          }
+        })
       }
-      this.on('message', messageHandler)
-    }))
+    ))
   }
 
   gatherPayloads (payloadMatch, gatheringTime = 15000) {
     const payloads = []
-    return new Promise((resolve, reject) => {
-      setTimeout(() => {
-        this.off('message', messageHandler)
+    return this.#createCancellableWait(({ resolve, reject, listenMessages, setTimer, isSettled }) => {
+      setTimer(() => {
         if (payloads.length === 0) {
           reject(new Error('No payloads were received'))
         } else {
           resolve(payloads)
         }
       }, gatheringTime)
-      const messageHandler = (message) => {
+      listenMessages((message) => {
+        if (isSettled()) return
         if (!payloadMatch || payloadMatch(message)) {
           payloads.push(message)
         }
-      }
-      this.on('message', messageHandler)
+      })
+    })
+  }
+
+  /**
+   * @template T
+   * @param {((message: object) => boolean) | undefined} payloadMatch
+   * @param {number | undefined} timeout
+   * @param {(message: object) => T | Promise<T>} [onMatch]
+   * @returns {Promise<T>}
+   */
+  #waitForPayload (payloadMatch, timeout, onMatch) {
+    return this.#createCancellableWait(({ resolve, reject, listenMessages, setTimer, isSettled }) => {
+      let matched = false
+      const timeoutId = setTimer(() => {
+        if (!matched) {
+          reject(new Error('Timeout'))
+        }
+      }, timeout || 15000)
+      const stopListening = listenMessages((message) => {
+        if (matched || isSettled()) return
+        if (!payloadMatch || payloadMatch(message)) {
+          matched = true
+          clearTimeout(timeoutId)
+          stopListening()
+          if (typeof onMatch !== 'function') {
+            resolve(/** @type {T} */ (message))
+            return
+          }
+          Promise.resolve()
+            .then(() => isSettled() ? undefined : onMatch(message))
+            .then(resolve, reject)
+        }
+      })
     })
   }
 
   payloadReceived (payloadMatch, timeout) {
-    return new Promise((resolve, reject) => {
-      const timeoutId = setTimeout(() => {
-        this.off('message', messageHandler)
-        reject(new Error('Timeout'))
-      }, timeout || 15000)
-      const messageHandler = (message) => {
-        if (!payloadMatch || payloadMatch(message)) {
-          clearTimeout(timeoutId)
-          resolve(message)
-          this.off('message', messageHandler)
-        }
-      }
-      this.on('message', messageHandler)
-    })
+    return this.#waitForPayload(payloadMatch, timeout)
   }
 
   assertPayloadReceived (fn, messageMatch, timeout) {
-    return this.payloadReceived(messageMatch, timeout).then(fn)
+    return this.#waitForPayload(messageMatch, timeout, fn)
   }
 }
 

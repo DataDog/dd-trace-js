@@ -352,6 +352,7 @@ class PlaywrightPlugin extends CiPlugin {
           }
           if (span.name === 'playwright.test') {
             formattedTestSpan = formattedSpan
+            this._applyCoordinatorRepositoryMetadata(formattedSpan.meta)
             // TODO: remove this comment
             // TODO: Let's pass rootDir, repositoryRoot, command, session id and module id as env vars
             // so we don't need this re-serialization logic. This can be passed just once, since they're unique
@@ -377,9 +378,27 @@ class PlaywrightPlugin extends CiPlugin {
             // we need to rewrite this because this.rootDir and this.repositoryRoot are not available in the worker
             formattedSpan.meta[TEST_SUITE] = testSuitePath
             formattedSpan.meta[TEST_SOURCE_FILE] = testSourceFile
+            const codeOwners = this.getCodeOwners(formattedSpan.meta)
+            if (codeOwners) {
+              formattedSpan.meta[TEST_CODE_OWNERS] = codeOwners
+            }
             formattedSpan.resource = `${testSuitePath}.${formattedSpan.meta[TEST_NAME]}`
             delete formattedSpan.meta.test_suite_absolute_path
             delete formattedSpan.meta.test_source_absolute_path
+            this.telemetry.ciVisEvent(TELEMETRY_EVENT_CREATED, 'test', { hasCodeOwners: !!codeOwners })
+            this.telemetry.ciVisEvent(
+              TELEMETRY_EVENT_FINISHED,
+              'test',
+              {
+                hasCodeOwners: !!codeOwners,
+                isNew: formattedSpan.meta[TEST_IS_NEW] === 'true',
+                isRum: formattedSpan.meta[TEST_IS_RUM_ACTIVE] === 'true' || undefined,
+                browserDriver: 'playwright',
+                isQuarantined: formattedSpan.meta[TEST_MANAGEMENT_IS_QUARANTINED] === 'true',
+                isDisabled: formattedSpan.meta[TEST_MANAGEMENT_IS_DISABLED] === 'true',
+                isModified: formattedSpan.meta[TEST_IS_MODIFIED] === 'true',
+              }
+            )
           }
           formattedTrace.push(formattedSpan)
         }
@@ -658,19 +677,21 @@ class PlaywrightPlugin extends CiPlugin {
         }
         stepSpan.finish(stepStartTime + stepDuration)
       }
-      this.telemetry.ciVisEvent(
-        TELEMETRY_EVENT_FINISHED,
-        'test',
-        {
-          hasCodeOwners: !!span.context().getTag(TEST_CODE_OWNERS),
-          isNew,
-          isRum: isRUMActive === 'true' || undefined,
-          browserDriver: 'playwright',
-          isQuarantined,
-          isDisabled,
-          isModified,
-        }
-      )
+      if (!this._tracerConfig.DD_PLAYWRIGHT_WORKER) {
+        this.telemetry.ciVisEvent(
+          TELEMETRY_EVENT_FINISHED,
+          'test',
+          {
+            hasCodeOwners: !!span.context().getTag(TEST_CODE_OWNERS),
+            isNew,
+            isRum: isRUMActive === 'true' || undefined,
+            browserDriver: 'playwright',
+            isQuarantined,
+            isDisabled,
+            isModified,
+          }
+        )
+      }
       if (retryTestId !== undefined && !this._tracerConfig.DD_PLAYWRIGHT_WORKER) {
         const finishPrevious = this.#pendingRetryTestFinishes.get(retryTestId)
         finishPrevious?.(false)
@@ -891,7 +912,15 @@ class PlaywrightPlugin extends CiPlugin {
       extraTags.test_source_absolute_path = testSourceFileAbsolutePath
     }
 
-    return super.startTestSpan(testName, testSuite, testSuiteSpan, extraTags)
+    return super.startTestSpan(
+      testName,
+      testSuite,
+      testSuiteSpan,
+      extraTags,
+      undefined,
+      undefined,
+      { skipCreatedTelemetry: !!this._tracerConfig.DD_PLAYWRIGHT_WORKER }
+    )
   }
 }
 

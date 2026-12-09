@@ -32,6 +32,9 @@ function serializeOtlpTraceState (context) {
 class SpanProcessor {
   #exportOtlpTraces
 
+  /** @type {typeof import('./span_stats').spanMetricsLifecycle | undefined} */
+  spanMetricsLifecycle
+
   /**
    * @readonly
    * @type {import('./opentelemetry/startup-config').InitializedExporter | undefined}
@@ -47,9 +50,10 @@ class SpanProcessor {
 
     if (config.stats?.DD_TRACE_STATS_COMPUTATION_ENABLED &&
         !config.appsec?.DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED) {
-      const { SpanStatsProcessor } = require('./span_stats')
+      const { SpanStatsProcessor, spanMetricsLifecycle } = require('./span_stats')
       this._stats = new SpanStatsProcessor(config, otlpStatsExporter)
       if (otlpStatsExporter) {
+        this.spanMetricsLifecycle = spanMetricsLifecycle
         this.#spanMetricsStartupConfig = {
           protocol: otlpStatsExporter.protocol,
           resourceAttributes: otlpStatsExporter.getStartupResourceAttributes(),
@@ -57,7 +61,7 @@ class SpanProcessor {
       }
     }
 
-    this._spanSampler = new SpanSampler(config.sampler)
+    this._spanSampler = new SpanSampler(config.sampling)
     this._gitMetadataTagger = new GitMetadataTagger(config)
 
     this._processTags = config.DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED

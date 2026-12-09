@@ -88,7 +88,9 @@ class JestPlugin extends CiPlugin {
 
     if (isJestWorker) {
       // Used to handle the end of a jest worker to be able to flush
-      const handler = ([message]) => {
+      const handler = (data) => {
+        if (!Array.isArray(data)) return
+        const [message] = data
         if (message === CHILD_MESSAGE_END) {
           // testSuiteSpan is not defined for older versions of jest, where jest-jasmine2 is still used
           if (this.testSuiteSpan) {
@@ -212,6 +214,7 @@ class JestPlugin extends CiPlugin {
         config._ddIsEarlyFlakeDetectionEnabled = !!this.libraryConfig?.isEarlyFlakeDetectionEnabled
         config._ddEarlyFlakeDetectionRetryPolicy = this.libraryConfig?.earlyFlakeDetectionRetryPolicy
         config._ddRepositoryRoot = this.repositoryRoot
+        config._ddCodeOwnersEntries = this.codeOwnersEntries
         config._ddIsFlakyTestRetriesEnabled = this.libraryConfig?.isFlakyTestRetriesEnabled ?? false
         config._ddIsTestManagementTestsEnabled = this.libraryConfig?.isTestManagementEnabled ?? false
         config._ddTestManagementAttemptToFixRetries = this.libraryConfig?.testManagementAttemptToFixRetries ?? 0
@@ -243,7 +246,11 @@ class JestPlugin extends CiPlugin {
         _ddUnskippable,
         _ddTestCodeCoverageEnabled,
         _ddItrSkippingEnabledTags: itrSkippingEnabledTags,
+        _ddRepositoryRoot: repositoryRoot,
+        _ddCodeOwnersEntries: codeOwnersEntries,
       } = testEnvironmentOptions
+
+      this._setRepositoryRoot(repositoryRoot, codeOwnersEntries)
 
       const carrier = /** @type {Record<string, unknown>} */ ({})
       writeDatadogTraceId(carrier, testSessionId)
@@ -387,6 +394,9 @@ class JestPlugin extends CiPlugin {
      * fetching the ITR config.
      */
     this.addSub('ci:jest:test-suite:code-coverage', ({ coverageFiles, testSuite, mockedFiles }) => {
+      if (!this.testSuiteSpan) {
+        return
+      }
       if (!coverageFiles.length) {
         this.telemetry.count(TELEMETRY_CODE_COVERAGE_EMPTY)
       }

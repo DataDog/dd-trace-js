@@ -120,4 +120,30 @@ describe('nyc instrumentation', () => {
 
     assert.strictEqual(settled, true)
   })
+
+  it('does not hang when report subscribers unsubscribe while nyc.report() is running', async () => {
+    tempDirectory = await mkdtemp(path.join(tmpdir(), 'dd-trace-nyc-'))
+    const nyc = new NYC({ reporter: [], tempDir: tempDirectory })
+
+    const subscriber = sinon.spy()
+    subscribe(subscriber)
+    const originalGetMap = nyc.getCoverageMapFromAllCoverageFiles.bind(nyc)
+    sinon.stub(nyc, 'getCoverageMapFromAllCoverageFiles').callsFake(async (...args) => {
+      reportChannel.unsubscribe(subscriber)
+      reportSubscriber = undefined
+      return originalGetMap(...args)
+    })
+
+    await nyc.report()
+    sinon.assert.notCalled(subscriber)
+  })
+
+  it('does not hang when channel.publish throws synchronously during report', async () => {
+    tempDirectory = await mkdtemp(path.join(tmpdir(), 'dd-trace-nyc-'))
+    const nyc = new NYC({ reporter: [], tempDir: tempDirectory })
+    subscribe(sinon.stub())
+    sinon.stub(reportChannel, 'publish').throws(new Error('publish failed'))
+
+    await nyc.report()
+  })
 })

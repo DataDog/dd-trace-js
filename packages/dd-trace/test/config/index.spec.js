@@ -21,6 +21,7 @@ const exporters = require('../../../../ext/exporters')
 const { defaults } = require('../../src/config/defaults')
 const { getEnvironmentVariable, getEnvironmentVariables } = require('../../src/config/helper')
 const { assertObjectContains } = require('../../../../integration-tests/helpers')
+const applyConfigOverrides = require('../../../../scripts/release/apply-config-overrides')
 const { DD_MAJOR } = require('../../../../version')
 const StableConfig = require('../../src/config/stable')
 const telemetryMetrics = require('../../src/telemetry/metrics')
@@ -86,17 +87,16 @@ describe('Config', () => {
     const parsers = loadParsers('../../src/config/parsers', {})
     const loadSupportedConfigurations = proxyquire.noPreserveCache()
     const supportedConfigurations = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
+    applyConfigOverrides(supportedConfigurations.supportedConfigurations, ddMajor)
     const loadDefaults = proxyquire.noPreserveCache()
     const configDefaults = loadDefaults('../../src/config/defaults', {
       './supported-configurations.json': supportedConfigurations,
       '../log': log,
       './parsers': parsers,
-      '../../../../version': { DD_MAJOR: ddMajor },
     })
     const loadHelper = proxyquire.noPreserveCache()
     const configHelper = loadHelper('../../src/config/helper', {
       './supported-configurations.json': supportedConfigurations,
-      '../../../../version': { DD_MAJOR: ddMajor },
     })
     const loadServerless = proxyquire.noPreserveCache()
     const serverless = loadServerless('../../src/serverless', {})
@@ -143,6 +143,17 @@ describe('Config', () => {
   })
 
   describe('config-helper', () => {
+    for (const ddMajor of [5, 6, 7]) {
+      it(`uses the v${ddMajor} Electron default`, () => {
+        const config = getConfig({}, { ddMajor })
+
+        assert.strictEqual(config.DD_TRACE_ELECTRON_ENABLED, ddMajor < 7)
+        assertConfigUpdateContains(updateConfig.lastCall.args[0], [
+          { name: 'DD_TRACE_ELECTRON_ENABLED', value: ddMajor < 7, origin: 'default' },
+        ])
+      })
+    }
+
     it('enables tRPC tracing by default', () => {
       assert.strictEqual(getConfig().DD_TRACE_TRPC_ENABLED, true)
     })
@@ -221,8 +232,6 @@ describe('Config', () => {
         )
       })
 
-    // Load `helper.js` in isolation so a missing alias filter in helper.js cannot be masked by
-    // the same overrides applied from `defaults.js` against a shared module cache.
     const loadFreshHelper = () => {
       const loadSupportedConfigurations = proxyquire.noPreserveCache()
       const fresh = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
@@ -262,50 +271,6 @@ describe('Config', () => {
         () => helper.getEnvironmentVariable('DD_PROFILING_EXPERIMENTAL_CPU_ENABLED'),
         /Missing DD_PROFILING_EXPERIMENTAL_CPU_ENABLED env\/configuration in "supported-configurations.json" file./
       )
-    })
-
-    itV6Filter('applyMajorOverrides is idempotent on the same supportedConfigurations object', () => {
-      const loadSupportedConfigurations = proxyquire.noPreserveCache()
-      const fresh = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
-      const loadMajorOverrides = proxyquire.noPreserveCache()
-      const applyMajorOverrides = loadMajorOverrides('../../src/config/major-overrides', {})
-      const supported = fresh.supportedConfigurations
-      assert.ok('DD_PROFILING_EXPERIMENTAL_CPU_ENABLED' in supported)
-      supported.DD_PROFILING_CPU_ENABLED[0].aliases.push('DD_PROFILING_TEST_ALIAS')
-      applyMajorOverrides(supported, 6)
-      assert.strictEqual('DD_PROFILING_EXPERIMENTAL_CPU_ENABLED' in supported, false)
-      assert.strictEqual('DD_TRACE_EXPERIMENTAL_B3_ENABLED' in supported, false)
-      assert.strictEqual('DD_TRACE_EXPERIMENTAL_RUNTIME_ID_ENABLED' in supported, false)
-      const cpuEntry = supported.DD_PROFILING_CPU_ENABLED[0]
-      assert.ok(
-        !cpuEntry.aliases?.some((alias) => alias.startsWith('DD_PROFILING_EXPERIMENTAL_')),
-        `Got: ${inspect(cpuEntry.aliases)}`
-      )
-      assert.deepStrictEqual(cpuEntry.aliases, ['DD_PROFILING_TEST_ALIAS'])
-      const runtimeIdEntry = supported.DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED[0]
-      assert.strictEqual(runtimeIdEntry.aliases, undefined)
-
-      const beforeKeyCount = Object.keys(supported).length
-      applyMajorOverrides(supported, 6)
-      assert.strictEqual(Object.keys(supported).length, beforeKeyCount)
-    })
-
-    it('applyMajorOverrides is idempotent for v5 security controls', () => {
-      const loadSupportedConfigurations = proxyquire.noPreserveCache()
-      const fresh = loadSupportedConfigurations('../../src/config/supported-configurations.json', {})
-      const loadMajorOverrides = proxyquire.noPreserveCache()
-      const applyMajorOverrides = loadMajorOverrides('../../src/config/major-overrides', {})
-      const supported = fresh.supportedConfigurations
-      const iastEntry = supported.DD_IAST_SECURITY_CONTROLS_CONFIGURATION[0]
-
-      applyMajorOverrides(supported, 5)
-      applyMajorOverrides(supported, 5)
-
-      assert.deepStrictEqual(iastEntry.configurationNames, [
-        'iast.securityControlsConfiguration',
-        'experimental.iast.securityControlsConfiguration',
-      ])
-      assert.strictEqual(iastEntry.internalPropertyName, undefined)
     })
 
     it('does not retain any internalPropertyName entries in supported-configurations.json', () => {
@@ -376,15 +341,27 @@ describe('Config', () => {
     })
   })
 
-  describe('DD_MCP_CAPTURE_INTENT', () => {
-    it('defaults to false', () => {
-      assert.strictEqual(getConfig().mcp.DD_MCP_CAPTURE_INTENT, false)
+  describe('DD_MCP_ENRICHMENT_ENABLED', () => {
+    it('defaults to true', () => {
+      assert.strictEqual(getConfig().mcp.DD_MCP_ENRICHMENT_ENABLED, true)
     })
 
-    it('can be enabled with the environment variable', () => {
-      process.env.DD_MCP_CAPTURE_INTENT = 'true'
+    it('can be disabled with the environment variable', () => {
+      process.env.DD_MCP_ENRICHMENT_ENABLED = 'false'
 
-      assert.strictEqual(getConfig().mcp.DD_MCP_CAPTURE_INTENT, true)
+      assert.strictEqual(getConfig().mcp.DD_MCP_ENRICHMENT_ENABLED, false)
+    })
+  })
+
+  describe('DD_MCP_CAPTURE_INTENT', () => {
+    it('has no default, so MCP enrichment decides', () => {
+      assert.strictEqual(getConfig().mcp.DD_MCP_CAPTURE_INTENT, undefined)
+    })
+
+    it('can be set with the environment variable', () => {
+      process.env.DD_MCP_CAPTURE_INTENT = 'false'
+
+      assert.strictEqual(getConfig().mcp.DD_MCP_CAPTURE_INTENT, false)
     })
   })
 
@@ -417,6 +394,28 @@ describe('Config', () => {
       assert.strictEqual(config.DD_DATA_STREAMS_HTTP_ENABLED, false)
       assertConfigUpdateContains(updateConfig.firstCall.args[0], [
         { name: 'DD_DATA_STREAMS_HTTP_ENABLED', value: false, origin: 'env_var' },
+      ])
+    })
+  })
+
+  describe('DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED', () => {
+    it('defaults to true', () => {
+      const config = getConfig()
+
+      assert.strictEqual(config.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED, true)
+      assertConfigUpdateContains(updateConfig.firstCall.args[0], [
+        { name: 'DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED', value: true, origin: 'default' },
+      ])
+    })
+
+    it('can be disabled from the environment', () => {
+      process.env.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED = 'false'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED, false)
+      assertConfigUpdateContains(updateConfig.firstCall.args[0], [
+        { name: 'DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED', value: false, origin: 'env_var' },
       ])
     })
   })
@@ -457,27 +456,27 @@ describe('Config', () => {
     const samplingRules = [{ name, service, resource, tags: { status: tag }, sampleRate: 0 }]
     const config = getConfig({ samplingRules })
 
-    assert.ok(config.samplingRules[0].name instanceof RegExp)
-    assert.ok(config.samplingRules[0].service instanceof RegExp)
-    assert.ok(config.samplingRules[0].resource instanceof RegExp)
-    assert.ok(config.samplingRules[0].tags.status instanceof RegExp)
-    assert.notStrictEqual(config.samplingRules[0].name, name)
-    assert.notStrictEqual(config.samplingRules[0].service, service)
-    assert.notStrictEqual(config.samplingRules[0].resource, resource)
-    assert.notStrictEqual(config.samplingRules[0].tags.status, tag)
+    assert.ok(config.sampling.DD_TRACE_SAMPLING_RULES[0].name instanceof RegExp)
+    assert.ok(config.sampling.DD_TRACE_SAMPLING_RULES[0].service instanceof RegExp)
+    assert.ok(config.sampling.DD_TRACE_SAMPLING_RULES[0].resource instanceof RegExp)
+    assert.ok(config.sampling.DD_TRACE_SAMPLING_RULES[0].tags.status instanceof RegExp)
+    assert.notStrictEqual(config.sampling.DD_TRACE_SAMPLING_RULES[0].name, name)
+    assert.notStrictEqual(config.sampling.DD_TRACE_SAMPLING_RULES[0].service, service)
+    assert.notStrictEqual(config.sampling.DD_TRACE_SAMPLING_RULES[0].resource, resource)
+    assert.notStrictEqual(config.sampling.DD_TRACE_SAMPLING_RULES[0].tags.status, tag)
 
-    const activeName = config.samplingRules[0].name
+    const activeName = config.sampling.DD_TRACE_SAMPLING_RULES[0].name
     activeName.lastIndex = 2
 
     config.setRemoteConfig({ DD_TRACE_SAMPLING_RULES: '[{"name":"remote","sample_rate":1}]' })
     config.setRemoteConfig(null)
 
-    assert.ok(config.samplingRules[0].name instanceof RegExp)
-    assert.ok(config.samplingRules[0].service instanceof RegExp)
-    assert.ok(config.samplingRules[0].resource instanceof RegExp)
-    assert.ok(config.samplingRules[0].tags.status instanceof RegExp)
-    assert.notStrictEqual(config.samplingRules[0].name, activeName)
-    assert.strictEqual(config.samplingRules[0].name.lastIndex, 0)
+    assert.ok(config.sampling.DD_TRACE_SAMPLING_RULES[0].name instanceof RegExp)
+    assert.ok(config.sampling.DD_TRACE_SAMPLING_RULES[0].service instanceof RegExp)
+    assert.ok(config.sampling.DD_TRACE_SAMPLING_RULES[0].resource instanceof RegExp)
+    assert.ok(config.sampling.DD_TRACE_SAMPLING_RULES[0].tags.status instanceof RegExp)
+    assert.notStrictEqual(config.sampling.DD_TRACE_SAMPLING_RULES[0].name, activeName)
+    assert.strictEqual(config.sampling.DD_TRACE_SAMPLING_RULES[0].name.lastIndex, 0)
     assert.strictEqual(samplingRules[0].name, name)
     assert.strictEqual(samplingRules[0].service, service)
     assert.strictEqual(samplingRules[0].resource, resource)
@@ -509,7 +508,7 @@ describe('Config', () => {
       debug: false,
       service: 'service',
       logLevel: 'error',
-      sampleRate: 0.5,
+      sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
       runtimeMetrics: {
         enabled: true,
       },
@@ -686,7 +685,7 @@ describe('Config', () => {
       debug: true,
       service: 'otel_service',
       logLevel: 'debug',
-      sampleRate: 0.1,
+      sampling: { DD_TRACE_SAMPLE_RATE: 0.1 },
       runtimeMetrics: {
         enabled: false,
       },
@@ -901,6 +900,36 @@ describe('Config', () => {
         sinon.assert.calledWithExactly(logWriter.warn, sdkDisabledDiagnostic('DD_LOGS_OTEL_ENABLED'))
       })
     }
+
+    it('should disable explicitly enabled profiling with OTLP export', () => {
+      process.env.DD_TRACE_STARTUP_LOGS = 'true'
+      process.env.OTEL_SDK_DISABLED = 'true'
+      process.env.DD_TRACE_ENABLED = 'true'
+      process.env.DD_PROFILING_ENABLED = 'true'
+      process.env.OTEL_PROFILES_EXPORTER = 'otlp'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'false')
+      assert.strictEqual(config.getOrigin('profiling.DD_PROFILING_ENABLED'), 'calculated')
+      sinon.assert.calledOnceWithExactly(
+        logWriter.warn,
+        'DATADOG TRACER DIAGNOSTIC - Profiling is disabled, because OTEL_SDK_DISABLED=true disables the ' +
+          'OpenTelemetry SDK, which exports profiles with OTEL_PROFILES_EXPORTER=otlp.'
+      )
+    })
+
+    it('should keep profiling without OTLP export', () => {
+      process.env.DD_TRACE_STARTUP_LOGS = 'true'
+      process.env.OTEL_SDK_DISABLED = 'true'
+      process.env.DD_TRACE_ENABLED = 'true'
+      process.env.DD_PROFILING_ENABLED = 'true'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'true')
+      sinon.assert.notCalled(logWriter.warn)
+    })
 
     it('should not explain anything when OTel metrics and logs are not enabled', () => {
       process.env.DD_TRACE_STARTUP_LOGS = 'true'
@@ -1736,6 +1765,7 @@ describe('Config', () => {
     delete process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
     delete process.env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
     delete process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
+    delete process.env.OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT
     delete process.env.DD_AGENT_HOST
     const config = getConfig()
     // Host follows the DD agent (default 127.0.0.1); the signal subpath is baked into the default
@@ -1743,6 +1773,29 @@ describe('Config', () => {
     assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, 'http://127.0.0.1:4318/v1/traces')
     assert.strictEqual(config.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, 'http://127.0.0.1:4318/v1/metrics')
     assert.strictEqual(config.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, 'http://127.0.0.1:4318/v1/logs')
+    // Only profiles exported over OTLP get an endpoint
+    assert.strictEqual(config.OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT, undefined)
+  })
+
+  it('should default the OTLP profiles endpoint with OTEL_PROFILES_EXPORTER=otlp', () => {
+    delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT
+    delete process.env.OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT
+    delete process.env.DD_AGENT_HOST
+    process.env.OTEL_PROFILES_EXPORTER = 'otlp'
+    const config = getConfig()
+    // Profiles are an OTLP signal in development, with its own path
+    assert.strictEqual(
+      config.OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT,
+      'http://127.0.0.1:4318/v1development/profiles'
+    )
+  })
+
+  it('should disable profiling with OTEL_PROFILES_EXPORTER=none unless DD_PROFILING_ENABLED is set', () => {
+    process.env.OTEL_PROFILES_EXPORTER = 'none'
+    assert.strictEqual(getConfig().profiling.DD_PROFILING_ENABLED, 'false')
+
+    process.env.DD_PROFILING_ENABLED = 'true'
+    assert.strictEqual(getConfig().profiling.DD_PROFILING_ENABLED, 'true')
   })
 
   it('should treat an empty generic OTLP endpoint as unset', () => {
@@ -1777,27 +1830,27 @@ describe('Config', () => {
     process.env.OTEL_TRACES_SAMPLER = 'always_on'
     process.env.OTEL_TRACES_SAMPLER_ARG = '0.1'
     let config = getConfig()
-    assert.strictEqual(config.sampleRate, 1.0)
+    assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 1.0)
 
     process.env.OTEL_TRACES_SAMPLER = 'always_off'
     config = getConfig()
-    assert.strictEqual(config.sampleRate, 0.0)
+    assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0.0)
 
     process.env.OTEL_TRACES_SAMPLER = 'traceidratio'
     config = getConfig()
-    assert.strictEqual(config.sampleRate, 0.1)
+    assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0.1)
 
     process.env.OTEL_TRACES_SAMPLER = 'parentbased_always_on'
     config = getConfig()
-    assert.strictEqual(config.sampleRate, 1.0)
+    assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 1.0)
 
     process.env.OTEL_TRACES_SAMPLER = 'parentbased_always_off'
     config = getConfig()
-    assert.strictEqual(config.sampleRate, 0.0)
+    assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0.0)
 
     process.env.OTEL_TRACES_SAMPLER = 'parentbased_traceidratio'
     config = getConfig()
-    assert.strictEqual(config.sampleRate, 0.1)
+    assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0.1)
   })
 
   it('should log when a non-parentbased sampler is upgraded to its parentbased equivalent', () => {
@@ -1835,25 +1888,25 @@ describe('Config', () => {
   it('should default OTEL_TRACES_SAMPLER to parentbased_always_on when OTEL_TRACES_EXPORTER is otlp', () => {
     process.env.OTEL_TRACES_EXPORTER = 'otlp'
     const config = getConfig()
-    assert.strictEqual(config.sampleRate, 1.0)
+    assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 1.0)
   })
 
   it('should not default OTEL_TRACES_SAMPLER when OTEL_TRACES_EXPORTER is not otlp', () => {
     const config = getConfig()
-    assert.strictEqual(config.sampleRate, undefined)
+    assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, undefined)
   })
 
   it('should not default OTEL_TRACES_SAMPLER when OTEL_TRACES_EXPORTER is otlp but the exporter is electron', () => {
     process.env.OTEL_TRACES_EXPORTER = 'otlp'
     const config = getConfig({ experimental: { exporter: 'electron' } })
-    assert.strictEqual(config.sampleRate, undefined)
+    assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, undefined)
   })
 
   it('should still respect an explicit OTEL_TRACES_SAMPLER when the exporter is electron', () => {
     process.env.OTEL_TRACES_EXPORTER = 'otlp'
     process.env.OTEL_TRACES_SAMPLER = 'always_off'
     const config = getConfig({ experimental: { exporter: 'electron' } })
-    assert.strictEqual(config.sampleRate, 0)
+    assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0)
   })
 
   for (const [name, options] of [
@@ -1866,7 +1919,7 @@ describe('Config', () => {
       process.env.DD_METRICS_OTEL_ENABLED = 'true'
       const config = getConfig(options)
 
-      assert.strictEqual(config.sampleRate, undefined)
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, undefined)
       assert.strictEqual(config.OTEL_TRACES_SPAN_METRICS_ENABLED, false)
     })
 
@@ -1876,7 +1929,7 @@ describe('Config', () => {
       process.env.OTEL_TRACES_SPAN_METRICS_ENABLED = 'true'
       const config = getConfig(options)
 
-      assert.strictEqual(config.sampleRate, 0)
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0)
       assert.strictEqual(config.OTEL_TRACES_SPAN_METRICS_ENABLED, true)
     })
   }
@@ -2122,7 +2175,7 @@ describe('Config', () => {
     process.env.OTEL_TRACES_EXPORTER = 'otlp'
     process.env.DD_TRACE_SAMPLE_RATE = '0.5'
     const config = getConfig()
-    assert.strictEqual(config.sampleRate, 0.5)
+    assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0.5)
   })
 
   it('should leave span metrics disabled when OTLP traces and OTel metrics are enabled', () => {
@@ -2292,8 +2345,8 @@ describe('Config', () => {
       DD_CRASHTRACKING_ENABLED: true,
       debug: false,
       dogstatsd: {
-        hostname: '127.0.0.1',
-        port: 8125,
+        DD_DOGSTATSD_HOST: '127.0.0.1',
+        DD_DOGSTATSD_PORT: 8125,
       },
       dynamicInstrumentation: {
         DD_DYNAMIC_INSTRUMENTATION_ENABLED: false,
@@ -2307,6 +2360,7 @@ describe('Config', () => {
         DD_AI_GUARD_ENABLED: false,
         DD_AI_GUARD_ENDPOINT: undefined,
         DD_AI_GUARD_MAX_MESSAGES_LENGTH: 16,
+        DD_AI_GUARD_MCP_ENABLED: true,
         DD_AI_GUARD_REDACTION_ENABLED: true,
         DD_AI_GUARD_TIMEOUT: 10_000,
         DD_AI_GUARD_MAX_CONTENT_SIZE: 512 * 1024,
@@ -2362,7 +2416,7 @@ describe('Config', () => {
         gc: true,
       },
       runtimeMetricsRuntimeId: false,
-      sampleRate: undefined,
+      sampling: { DD_TRACE_SAMPLE_RATE: undefined },
       DD_TRACE_SCOPE: undefined,
       service: 'node',
       spanAttributeSchema: 'v0',
@@ -2451,6 +2505,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_ENDPOINT', value: null, origin: 'default' },
       { name: 'DD_AI_GUARD_MAX_CONTENT_SIZE', value: 512 * 1024, origin: 'default' },
       { name: 'DD_AI_GUARD_MAX_MESSAGES_LENGTH', value: 16, origin: 'default' },
+      { name: 'DD_AI_GUARD_MCP_ENABLED', value: true, origin: 'default' },
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: true, origin: 'default' },
       { name: 'DD_AI_GUARD_TIMEOUT', value: 10_000, origin: 'default' },
       { name: 'DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED', value: false, origin: 'default' },
@@ -2623,6 +2678,7 @@ describe('Config', () => {
     process.env.DD_AI_GUARD_ENDPOINT = 'https://dd.datad0g.com/api/unstable/ai-guard'
     process.env.DD_AI_GUARD_MAX_CONTENT_SIZE = String(1024 * 1024)
     process.env.DD_AI_GUARD_MAX_MESSAGES_LENGTH = '32'
+    process.env.DD_AI_GUARD_MCP_ENABLED = 'false'
     process.env.DD_AI_GUARD_REDACTION_ENABLED = 'false'
     process.env.DD_AI_GUARD_TIMEOUT = '2000'
     process.env.DD_API_SECURITY_ENABLED = 'true'
@@ -2790,8 +2846,8 @@ describe('Config', () => {
       DD_CRASHTRACKING_ENABLED: false,
       debug: true,
       dogstatsd: {
-        hostname: 'dsd-agent',
-        port: 5218,
+        DD_DOGSTATSD_HOST: 'dsd-agent',
+        DD_DOGSTATSD_PORT: 5218,
       },
       dynamicInstrumentation: {
         DD_DYNAMIC_INSTRUMENTATION_ENABLED: true,
@@ -2808,6 +2864,7 @@ describe('Config', () => {
         DD_AI_GUARD_ENDPOINT: 'https://dd.datad0g.com/api/unstable/ai-guard',
         DD_AI_GUARD_MAX_CONTENT_SIZE: 1024 * 1024,
         DD_AI_GUARD_MAX_MESSAGES_LENGTH: 32,
+        DD_AI_GUARD_MCP_ENABLED: false,
         DD_AI_GUARD_REDACTION_ENABLED: false,
         DD_AI_GUARD_TIMEOUT: 2000,
       },
@@ -2851,7 +2908,7 @@ describe('Config', () => {
         native: false,
       },
       runtimeMetricsRuntimeId: true,
-      sampleRate: 0.5,
+      sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
       service: 'service',
       spanAttributeSchema: 'v1',
       spanComputePeerService: true,
@@ -2875,16 +2932,17 @@ describe('Config', () => {
     assert.strictEqual(config.DD_INSTRUMENTATION_INSTALL_TYPE, 'k8s_single_step')
     assert.strictEqual(config.DD_INSTRUMENTATION_INSTALL_TIME, '1703188212')
     assert.deepStrictEqual(config.peerServiceMapping, { c: 'cc', d: 'dd' })
-    assert.deepStrictEqual(config.sampler, {
-      sampleRate: 0.5,
-      rateLimit: -1,
-      rules: [
+    assert.strictEqual(Object.hasOwn(config, 'sampler'), false)
+    assert.deepStrictEqual(config.sampling, {
+      DD_TRACE_SAMPLE_RATE: 0.5,
+      DD_TRACE_RATE_LIMIT: -1,
+      DD_TRACE_SAMPLING_RULES: [
         { service: 'usersvc', name: 'healthcheck', sampleRate: 0.0, discard: true },
         { service: 'usersvc', sampleRate: 0.5 },
         { service: 'authsvc', sampleRate: 1.0 },
         { sampleRate: 0.1 },
       ],
-      spanSamplingRules: [
+      DD_SPAN_SAMPLING_RULES: [
         { service: 'mysql', name: 'mysql.query', sampleRate: 0.0, maxPerSecond: 1 },
         { service: 'mysql', sampleRate: 0.5 },
         { service: 'mysql', sampleRate: 1.0 },
@@ -2944,6 +3002,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_ENDPOINT', value: null, origin: 'default' },
       { name: 'DD_AI_GUARD_MAX_CONTENT_SIZE', value: 512 * 1024, origin: 'default' },
       { name: 'DD_AI_GUARD_MAX_MESSAGES_LENGTH', value: 16, origin: 'default' },
+      { name: 'DD_AI_GUARD_MCP_ENABLED', value: true, origin: 'default' },
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: true, origin: 'default' },
       { name: 'DD_AI_GUARD_TIMEOUT', value: 10_000, origin: 'default' },
       { name: 'DD_AI_GUARD_ANALYZE_STREAM_RESPONSES_ENABLED', value: true, origin: 'env_var' },
@@ -2953,6 +3012,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_TIMEOUT', value: 2000, origin: 'env_var' },
       { name: 'DD_AI_GUARD_MAX_CONTENT_SIZE', value: 1024 * 1024, origin: 'env_var' },
       { name: 'DD_AI_GUARD_MAX_MESSAGES_LENGTH', value: 32, origin: 'env_var' },
+      { name: 'DD_AI_GUARD_MCP_ENABLED', value: false, origin: 'env_var' },
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: false, origin: 'env_var' },
       { name: 'DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED', value: true, origin: 'env_var' },
       { name: 'DD_TRACE_EXPERIMENTAL_EXPORTER', value: 'log', origin: 'env_var' },
@@ -3126,6 +3186,17 @@ describe('Config', () => {
     ])
   })
 
+  it('should use the canonical Data Streams name internally', () => {
+    const config = getConfig({ dsmEnabled: true })
+
+    assert.strictEqual(config.dataStreams.DD_DATA_STREAMS_ENABLED, true)
+    assert.strictEqual(Object.hasOwn(config, 'dsmEnabled'), false)
+    assert.strictEqual(config.getOrigin('dataStreams.DD_DATA_STREAMS_ENABLED'), 'code')
+    assertConfigUpdateContains(updateConfig.firstCall.args[0], [
+      { name: 'DD_DATA_STREAMS_ENABLED', value: true, origin: 'code' },
+    ])
+  })
+
   it('should transform safe programmatic option types', () => {
     const config = getConfig({
       startupLogs: 'False',
@@ -3234,7 +3305,7 @@ describe('Config', () => {
     assert.deepStrictEqual(config.baggageTagKeys, defaults.baggageTagKeys)
     assert.deepStrictEqual(config.headerTags, defaults.headerTags)
     assert.deepStrictEqual(config.serviceMapping, defaults.serviceMapping)
-    assert.deepStrictEqual(config.samplingRules, defaults.samplingRules)
+    assert.deepStrictEqual(config.sampling.DD_TRACE_SAMPLING_RULES, defaults['sampling.DD_TRACE_SAMPLING_RULES'])
     sinon.assert.calledWithExactly(
       log.warn,
       "Invalid BOOLEAN input: 'yes' for startupLogs (source: code), picked default",
@@ -3282,7 +3353,7 @@ describe('Config', () => {
     assertObjectContains(config, {
       DD_TRACE_ENABLED: false,
       dogstatsd: {
-        hostname: 'agent',
+        DD_DOGSTATSD_HOST: 'agent',
       },
       site: 'datadoghq.eu',
       service: 'service',
@@ -3390,6 +3461,7 @@ describe('Config', () => {
           endpoint: 'https://dd.datad0g.com/api/unstable/ai-guard',
           maxContentSize: 1024 * 1024,
           maxMessagesLength: 32,
+          mcpEnabled: false,
           redactionEnabled: true,
           timeout: 2000,
         },
@@ -3481,8 +3553,8 @@ describe('Config', () => {
         },
       },
       dogstatsd: {
-        hostname: 'agent-dsd',
-        port: 5218,
+        DD_DOGSTATSD_HOST: 'agent-dsd',
+        DD_DOGSTATSD_PORT: 5218,
       },
       dynamicInstrumentation: {
         DD_DYNAMIC_INSTRUMENTATION_ENABLED: true,
@@ -3497,6 +3569,7 @@ describe('Config', () => {
         DD_AI_GUARD_ENDPOINT: 'https://dd.datad0g.com/api/unstable/ai-guard',
         DD_AI_GUARD_MAX_CONTENT_SIZE: 1024 * 1024,
         DD_AI_GUARD_MAX_MESSAGES_LENGTH: 32,
+        DD_AI_GUARD_MCP_ENABLED: false,
         DD_AI_GUARD_REDACTION_ENABLED: true,
         DD_AI_GUARD_TIMEOUT: 2000,
       },
@@ -3539,7 +3612,7 @@ describe('Config', () => {
         gc: false,
       },
       runtimeMetricsRuntimeId: true,
-      sampleRate: 0.5,
+      sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
       service: 'service',
       site: 'datadoghq.eu',
       spanComputePeerService: true,
@@ -3575,16 +3648,16 @@ describe('Config', () => {
     } else {
       assert.ok(!('iast.securityControlsConfiguration' in config))
     }
-    assert.deepStrictEqual(config.sampler, {
-      rateLimit: 1000,
-      rules: [
+    assert.deepStrictEqual(config.sampling, {
+      DD_TRACE_RATE_LIMIT: 1000,
+      DD_TRACE_SAMPLING_RULES: [
         { service: 'usersvc', name: 'healthcheck', sampleRate: 0.0 },
         { service: 'usersvc', sampleRate: 0.5 },
         { service: 'authsvc', sampleRate: 1.0 },
         { sampleRate: 0.1 },
       ],
-      sampleRate: 0.5,
-      spanSamplingRules: [
+      DD_TRACE_SAMPLE_RATE: 0.5,
+      DD_SPAN_SAMPLING_RULES: [
         { service: 'mysql', name: 'mysql.query', sampleRate: 0.0, maxPerSecond: 1 },
         { service: 'mysql', sampleRate: 0.5 },
         { service: 'mysql', sampleRate: 1.0 },
@@ -3652,6 +3725,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_ENDPOINT', value: 'https://dd.datad0g.com/api/unstable/ai-guard', origin: 'code' },
       { name: 'DD_AI_GUARD_MAX_CONTENT_SIZE', value: 1024 * 1024, origin: 'code' },
       { name: 'DD_AI_GUARD_MAX_MESSAGES_LENGTH', value: 32, origin: 'code' },
+      { name: 'DD_AI_GUARD_MCP_ENABLED', value: false, origin: 'code' },
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: true, origin: 'code' },
       { name: 'DD_AI_GUARD_TIMEOUT', value: 2_000, origin: 'code' },
       { name: 'DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED', value: true, origin: 'code' },
@@ -3729,7 +3803,7 @@ describe('Config', () => {
       site: 'datadoghq.eu',
       service: 'service',
       env: 'test',
-      sampleRate: 0.5,
+      sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
     })
     assert.strictEqual(config.logger, logger)
     assert.strictEqual(config.tags.foo, 'bar')
@@ -3833,7 +3907,7 @@ describe('Config', () => {
 
     let config = getConfig()
 
-    assert.strictEqual(config.dogstatsd.port, 1)
+    assert.strictEqual(config.dogstatsd.DD_DOGSTATSD_PORT, 1)
     assert.strictEqual(config.port, 1)
 
     process.env.DD_DOGSTATSD_PORT = '65535'
@@ -3841,7 +3915,7 @@ describe('Config', () => {
 
     config = getConfig()
 
-    assert.strictEqual(config.dogstatsd.port, 65535)
+    assert.strictEqual(config.dogstatsd.DD_DOGSTATSD_PORT, 65535)
     assert.strictEqual(config.port, 65535)
   })
 
@@ -3859,7 +3933,7 @@ describe('Config', () => {
       log.warn,
       'Invalid value: 0 for DD_TRACE_AGENT_PORT (source: env_var), picked default',
     )
-    assert.strictEqual(config.dogstatsd.port, 8125)
+    assert.strictEqual(config.dogstatsd.DD_DOGSTATSD_PORT, 8125)
     assert.strictEqual(config.port, 8126)
 
     process.env.DD_DOGSTATSD_PORT = '65536'
@@ -3875,7 +3949,7 @@ describe('Config', () => {
       log.warn,
       'Invalid value: 65536 for DD_TRACE_AGENT_PORT (source: env_var), picked default',
     )
-    assert.strictEqual(config.dogstatsd.port, 8125)
+    assert.strictEqual(config.dogstatsd.DD_DOGSTATSD_PORT, 8125)
     assert.strictEqual(config.port, 8126)
   })
 
@@ -3981,6 +4055,7 @@ describe('Config', () => {
     process.env.DD_AI_GUARD_ENDPOINT = 'https://dd.datadog.com/api/unstable/ai-guard'
     process.env.DD_AI_GUARD_MAX_CONTENT_SIZE = String(512 * 1024)
     process.env.DD_AI_GUARD_MAX_MESSAGES_LENGTH = '16'
+    process.env.DD_AI_GUARD_MCP_ENABLED = 'true'
     process.env.DD_AI_GUARD_REDACTION_ENABLED = 'false'
     process.env.DD_AI_GUARD_TIMEOUT = '1000'
     process.env.DD_API_KEY = '123'
@@ -4120,6 +4195,7 @@ describe('Config', () => {
           endpoint: 'https://dd.datad0g.com/api/unstable/ai-guard',
           maxContentSize: 1024 * 1024,
           maxMessagesLength: 32,
+          mcpEnabled: false,
           redactionEnabled: true,
           timeout: 2000,
         },
@@ -4209,8 +4285,8 @@ describe('Config', () => {
         },
       },
       dogstatsd: {
-        hostname: 'server',
-        port: 8888,
+        DD_DOGSTATSD_HOST: 'server',
+        DD_DOGSTATSD_PORT: 8888,
       },
       dynamicInstrumentation: {
         DD_DYNAMIC_INSTRUMENTATION_ENABLED: false,
@@ -4227,6 +4303,7 @@ describe('Config', () => {
         DD_AI_GUARD_ENDPOINT: 'https://dd.datad0g.com/api/unstable/ai-guard',
         DD_AI_GUARD_MAX_CONTENT_SIZE: 1024 * 1024,
         DD_AI_GUARD_MAX_MESSAGES_LENGTH: 32,
+        DD_AI_GUARD_MCP_ENABLED: false,
         DD_AI_GUARD_REDACTION_ENABLED: true,
         DD_AI_GUARD_TIMEOUT: 2000,
       },
@@ -4470,8 +4547,8 @@ describe('Config', () => {
       },
     })
 
-    assert.strictEqual(config.sampleRate, undefined)
-    assert.strictEqual(config.rateLimit, 100)
+    assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, undefined)
+    assert.strictEqual(config.sampling.DD_TRACE_RATE_LIMIT, 100)
     sinon.assert.calledWith(
       log.warn,
       'Unknown option %s with value %o',
@@ -4520,9 +4597,9 @@ describe('Config', () => {
   })
 
   it('should sanitize the sample rate to be between 0 and 1', () => {
-    assert.strictEqual(getConfig({ sampleRate: -1 }).sampleRate, 0)
-    assert.strictEqual(getConfig({ sampleRate: 2 }).sampleRate, 1)
-    assert.strictEqual(getConfig({ sampleRate: NaN }).sampleRate, undefined)
+    assert.strictEqual(getConfig({ sampleRate: -1 }).sampling.DD_TRACE_SAMPLE_RATE, 0)
+    assert.strictEqual(getConfig({ sampleRate: 2 }).sampling.DD_TRACE_SAMPLE_RATE, 1)
+    assert.strictEqual(getConfig({ sampleRate: NaN }).sampling.DD_TRACE_SAMPLE_RATE, undefined)
   })
 
   it('should ignore empty service names', () => {
@@ -4663,7 +4740,7 @@ describe('Config', () => {
         const config = getConfig({ isCiVisibility: true, experimental: { exporter } })
 
         assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, profiling)
-        assert.strictEqual(config.dsmEnabled, true)
+        assert.strictEqual(config.dataStreams.DD_DATA_STREAMS_ENABLED, true)
       })
     }
 
@@ -5016,7 +5093,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.deepStrictEqual(config.sampler?.spanSamplingRules, [
+    assert.deepStrictEqual(config.sampling?.DD_SPAN_SAMPLING_RULES, [
       { service: 'mysql', name: 'mysql.query', sampleRate: 0.0, maxPerSecond: 1 },
       { service: 'mysql', sampleRate: 0.5 },
       { service: 'mysql', sampleRate: 1.0 },
@@ -5038,7 +5115,7 @@ describe('Config', () => {
     try {
       const config = getConfig()
 
-      assert.strictEqual(config.sampler?.spanSamplingRules, undefined)
+      assert.strictEqual(config.sampling?.DD_SPAN_SAMPLING_RULES, undefined)
       sinon.assert.calledWithMatch(
         log.warn,
         'Error reading span sampling rules file %s; %o',
@@ -5140,7 +5217,9 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.dogstatsd.hostname, 'localhost')
+    assert.strictEqual(config.dogstatsd.DD_DOGSTATSD_HOST, 'localhost')
+    assert.strictEqual(Object.hasOwn(config.dogstatsd, 'hostname'), false)
+    assert.strictEqual(Object.hasOwn(config.dogstatsd, 'port'), false)
   })
 
   it('should use domain namespaces for experimental controls internally', () => {
@@ -5326,12 +5405,12 @@ describe('Config', () => {
         const config = getConfig(options)
         assert.strictEqual(config.testOptimization.DD_CODE_COVERAGE_FLAGS, undefined)
       })
-      it('should read code coverage flags from the environment as a string', () => {
+      it('should parse code coverage flags from the environment as an array', () => {
         process.env.DD_CODE_COVERAGE_FLAGS = ' type:unit-tests, ,jvm-21,type:unit-tests, '
         const config = getConfig(options)
-        assert.strictEqual(
+        assert.deepStrictEqual(
           config.testOptimization.DD_CODE_COVERAGE_FLAGS,
-          ' type:unit-tests, ,jvm-21,type:unit-tests, '
+          ['type:unit-tests', 'jvm-21', 'type:unit-tests']
         )
       })
       it('should activate ITR by default', () => {
@@ -5577,6 +5656,35 @@ describe('Config', () => {
     })
   })
 
+  context('MCP distributed tracing', () => {
+    it('enables propagation by default and reports its origin', () => {
+      const config = getConfig()
+
+      assert.strictEqual(config.mcp.DD_MCP_DISTRIBUTED_TRACING, true)
+      assertConfigUpdateContains(updateConfig.firstCall.args[0], [{
+        name: 'DD_MCP_DISTRIBUTED_TRACING', value: true, origin: 'default',
+      }])
+    })
+
+    for (const { value, expected } of [
+      { value: 'true', expected: true },
+      { value: '1', expected: true },
+      { value: 'false', expected: false },
+      { value: '0', expected: false },
+    ]) {
+      it(`parses DD_MCP_DISTRIBUTED_TRACING=${value} and reports the environment origin`, () => {
+        process.env.DD_MCP_DISTRIBUTED_TRACING = value
+
+        const config = getConfig()
+
+        assert.strictEqual(config.mcp.DD_MCP_DISTRIBUTED_TRACING, expected)
+        assertConfigUpdateContains(updateConfig.firstCall.args[0], [{
+          name: 'DD_MCP_DISTRIBUTED_TRACING', value: expected, origin: 'env_var',
+        }])
+      })
+    }
+  })
+
   context('llmobs config', () => {
     it('should use canonical LLMObs names internally', () => {
       const config = getConfig({
@@ -5688,6 +5796,50 @@ describe('Config', () => {
       assertConfigUpdateContains(updateConfig.getCall(0).args[0], [{
         name: 'DD_LLMOBS_ENABLED', value: false, origin: 'env_var',
       }])
+    })
+  })
+
+  context('DBM configuration', () => {
+    afterEach(() => {
+      delete process.env.DD_DBM_INJECT_SQL_BASEHASH
+      delete process.env.DD_DBM_PROPAGATION_MODE
+    })
+
+    it('uses canonical internal names', () => {
+      const { dbm } = getConfig()
+
+      assert.deepStrictEqual(dbm, {
+        DD_DBM_INJECT_SQL_BASEHASH: false,
+        DD_DBM_PROPAGATION_MODE: 'disabled',
+      })
+      assert.strictEqual(Object.hasOwn(dbm, 'injectSqlBaseHash'), false)
+    })
+
+    it('maps environment variables to canonical internal names', () => {
+      process.env.DD_DBM_INJECT_SQL_BASEHASH = 'true'
+      process.env.DD_DBM_PROPAGATION_MODE = 'service'
+
+      const config = getConfig()
+
+      assert.deepStrictEqual(config.dbm, {
+        DD_DBM_INJECT_SQL_BASEHASH: true,
+        DD_DBM_PROPAGATION_MODE: 'service',
+      })
+      assert.strictEqual(config.getOrigin('dbm.DD_DBM_INJECT_SQL_BASEHASH'), 'env_var')
+      assert.strictEqual(config.getOrigin('dbm.DD_DBM_PROPAGATION_MODE'), 'env_var')
+    })
+
+    it('keeps programmatic names as public aliases', () => {
+      const config = getConfig({
+        dbm: { injectSqlBaseHash: true },
+        dbmPropagationMode: 'full',
+      })
+
+      assert.deepStrictEqual(config.dbm, {
+        DD_DBM_INJECT_SQL_BASEHASH: true,
+        DD_DBM_PROPAGATION_MODE: 'full',
+      })
+      assert.strictEqual(Object.hasOwn(config, 'dbmPropagationMode'), false)
     })
   })
 
@@ -6717,11 +6869,55 @@ rules:
       ])
     })
 
+    describe('DD_DATA_STREAMS_ENABLED', () => {
+      const envValues = [undefined, 'true', 'false']
+      const rcValues = [undefined, 'true', 'false']
+
+      for (const envValue of envValues) {
+        for (const rcValue of rcValues) {
+          const expected = rcValue === undefined ? envValue === 'true' : rcValue === 'true'
+
+          it(`should resolve dsmEnabled to ${expected} with env ${envValue} and remote config ${rcValue}`, () => {
+            if (envValue !== undefined) process.env.DD_DATA_STREAMS_ENABLED = envValue
+            const config = getConfig()
+
+            config.setRemoteConfig(rcValue === undefined ? {} : { DD_DATA_STREAMS_ENABLED: rcValue })
+
+            assert.strictEqual(config.dataStreams.DD_DATA_STREAMS_ENABLED, expected)
+            assert.strictEqual(
+              config.getOrigin('dataStreams.DD_DATA_STREAMS_ENABLED'),
+              rcValue === undefined ? (envValue === undefined ? 'default' : 'env_var') : 'remote_config'
+            )
+          })
+
+          it(`should fall back to env ${envValue} when remote config ${rcValue} is removed`, () => {
+            if (envValue !== undefined) process.env.DD_DATA_STREAMS_ENABLED = envValue
+            const config = getConfig()
+
+            if (rcValue !== undefined) config.setRemoteConfig({ DD_DATA_STREAMS_ENABLED: rcValue })
+            config.setRemoteConfig(null)
+
+            assert.strictEqual(config.dataStreams.DD_DATA_STREAMS_ENABLED, envValue === 'true')
+          })
+        }
+      }
+
+      it('should keep dsmEnabled false in agentless mode even when remote config enables it', () => {
+        process.env.DD_AGENTLESS_ENABLED = 'true'
+        process.env.DD_API_KEY = 'api-key'
+        const config = getConfig()
+
+        config.setRemoteConfig({ DD_DATA_STREAMS_ENABLED: 'true' })
+
+        assert.strictEqual(config.dataStreams.DD_DATA_STREAMS_ENABLED, false)
+      })
+    })
+
     it('should resolve env-var-keyed configs via configurationsTable', () => {
       const config = getConfig()
-      assert.strictEqual(config.sampleRate, undefined)
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, undefined)
       config.setRemoteConfig({ DD_TRACE_SAMPLE_RATE: '0.5' })
-      assert.strictEqual(config.sampleRate, 0.5)
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0.5)
     })
 
     it('should resolve a boolean env-var-keyed config', () => {
@@ -6733,33 +6929,32 @@ rules:
 
     it('should resolve a structured (JSON) env-var-keyed config', () => {
       const config = getConfig()
-      assert.deepStrictEqual(config.sampler.rules, [])
+      assert.deepStrictEqual(config.sampling.DD_TRACE_SAMPLING_RULES, [])
       config.setRemoteConfig({ DD_TRACE_SAMPLING_RULES: '[{"sample_rate":0.5}]' })
-      assert.deepStrictEqual(config.samplingRules, [{ sampleRate: 0.5 }])
-      assert.deepStrictEqual(config.sampler.rules, [{ sampleRate: 0.5 }])
+      assert.deepStrictEqual(config.sampling.DD_TRACE_SAMPLING_RULES, [{ sampleRate: 0.5 }])
     })
 
     it('should silently ignore keys this tracer version does not recognize', () => {
       const config = getConfig()
-      assert.strictEqual(config.sampleRate, undefined)
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, undefined)
       config.setRemoteConfig({
         DD_TRACE_SAMPLE_RATE: '0.5',
         DD_SOME_FUTURE_UNRECOGNIZED_SETTING: 'value',
       })
-      assert.strictEqual(config.sampleRate, 0.5)
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0.5)
     })
 
     it('should clamp a sample rate outside the 0-1 range', () => {
       const config = getConfig()
       config.setRemoteConfig({ DD_TRACE_SAMPLE_RATE: '1.5' })
-      assert.strictEqual(config.sampleRate, 1)
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 1)
     })
 
     it('should ignore an invalid sample rate and fall back to the previous source', () => {
       const config = getConfig({ sampleRate: 0.5 })
       config.setRemoteConfig({ DD_TRACE_SAMPLE_RATE: 'not-a-number' })
-      assert.strictEqual(config.sampleRate, 0.5)
-      assert.strictEqual(config.getOrigin('sampleRate'), 'code')
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0.5)
+      assert.strictEqual(config.getOrigin('sampling.DD_TRACE_SAMPLE_RATE'), 'code')
     })
 
     it('should resolve dynamic instrumentation enablement to a nested property', () => {
@@ -6818,7 +7013,7 @@ rules:
       assertObjectContains(config, {
         DD_TRACE_ENABLED: true,
         logInjection: true,
-        sampleRate: 0.5,
+        sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
       })
 
       config.setRemoteConfig({ DD_TRACE_ENABLED: 'false' })
@@ -6826,7 +7021,7 @@ rules:
       assertObjectContains(config, {
         DD_TRACE_ENABLED: false,
         logInjection: true,
-        sampleRate: 0.5,
+        sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
       })
 
       config.setRemoteConfig(null)
@@ -6834,7 +7029,7 @@ rules:
       assertObjectContains(config, {
         DD_TRACE_ENABLED: true,
         logInjection: true,
-        sampleRate: 0.5,
+        sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
       })
     })
   })
@@ -6872,15 +7067,15 @@ rules:
         DD_LOGS_INJECTION: 'false',
       })
 
-      assert.strictEqual(config.getOrigin('sampleRate'), 'remote_config')
+      assert.strictEqual(config.getOrigin('sampling.DD_TRACE_SAMPLE_RATE'), 'remote_config')
       assert.strictEqual(config.getOrigin('logInjection'), 'remote_config')
 
       config.setRemoteConfig({
         DD_LOGS_INJECTION: 'false',
       })
 
-      assert.strictEqual(config.sampleRate, 0.5)
-      assert.strictEqual(config.getOrigin('sampleRate'), 'code')
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0.5)
+      assert.strictEqual(config.getOrigin('sampling.DD_TRACE_SAMPLE_RATE'), 'code')
       assert.strictEqual(config.getOrigin('logInjection'), 'remote_config')
     })
 
@@ -6920,16 +7115,16 @@ rules:
       })
 
       assert.strictEqual(config.getOrigin('DD_TRACE_ENABLED'), 'remote_config')
-      assert.strictEqual(config.getOrigin('sampleRate'), 'remote_config')
+      assert.strictEqual(config.getOrigin('sampling.DD_TRACE_SAMPLE_RATE'), 'remote_config')
 
       config.setRemoteConfig({
         DD_TRACE_SAMPLE_RATE: '0.8',
       })
 
       assert.strictEqual(config.DD_TRACE_ENABLED, true)
-      assert.strictEqual(config.sampleRate, 0.8)
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0.8)
       assert.strictEqual(config.getOrigin('DD_TRACE_ENABLED'), 'default')
-      assert.strictEqual(config.getOrigin('sampleRate'), 'remote_config')
+      assert.strictEqual(config.getOrigin('sampling.DD_TRACE_SAMPLE_RATE'), 'remote_config')
     })
 
     it('should update telemetry when an individual RC option falls back to defaults', () => {
@@ -6965,7 +7160,7 @@ rules:
         logInjection: true,
       })
 
-      assert.strictEqual(config.sampleRate, undefined)
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, undefined)
 
       config.setRemoteConfig({
         DD_TRACE_ENABLED: 'true',
@@ -6976,7 +7171,7 @@ rules:
       assertObjectContains(config, {
         DD_TRACE_ENABLED: true,
         logInjection: false,
-        sampleRate: 0.8,
+        sampling: { DD_TRACE_SAMPLE_RATE: 0.8 },
       })
 
       config.setRemoteConfig({
@@ -6987,7 +7182,7 @@ rules:
         DD_TRACE_ENABLED: false,
         logInjection: true,
       })
-      assert.strictEqual(config.sampleRate, undefined)
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, undefined)
     })
   })
 
@@ -7092,7 +7287,7 @@ rules:
       assert.strictEqual(config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE, 'agentless')
       assert.strictEqual(config.remoteConfig.DD_REMOTE_CONFIGURATION_ENABLED, true)
       assert.strictEqual(config.runtimeMetrics.enabled, false)
-      assert.strictEqual(config.dsmEnabled, false)
+      assert.strictEqual(config.dataStreams.DD_DATA_STREAMS_ENABLED, false)
       assert.strictEqual(config.dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_ENABLED, true)
       assert.strictEqual(config.DD_CRASHTRACKING_ENABLED, true)
       assert.strictEqual(config.DD_LOGS_OTEL_ENABLED, true)
@@ -7105,14 +7300,52 @@ rules:
       assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'false')
     })
 
+    it('should keep profiling enabled in agentless mode when profiles are sent as OTLP', () => {
+      process.env.DD_AGENTLESS_ENABLED = 'true'
+      process.env.DD_API_KEY = 'agentless-api-key'
+      process.env.DD_PROFILING_ENABLED = 'true'
+      process.env.DD_PROFILING_EXPORTERS = 'agent'
+      process.env.OTEL_PROFILES_EXPORTER = 'otlp'
+      const config = getConfig()
+
+      // The agent destination becomes the agentless OTLP profiles endpoint
+      assert.deepStrictEqual(config.DD_PROFILING_EXPORTERS, ['agent'])
+      assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'true')
+    })
+
+    it('should explain why it disables explicitly enabled profiling without another destination', () => {
+      process.env.DD_TRACE_STARTUP_LOGS = 'true'
+      process.env.DD_AGENTLESS_ENABLED = 'true'
+      process.env.DD_API_KEY = 'agentless-api-key'
+      process.env.DD_PROFILING_ENABLED = 'true'
+      const config = getConfig()
+
+      assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'false')
+      sinon.assert.calledOnceWithExactly(
+        logWriter.warn,
+        'DATADOG TRACER DIAGNOSTIC - Profiling is disabled, because agentless mode has no agent to send profiles ' +
+          'to, and DD_PROFILING_EXPORTERS lists no other destination.'
+      )
+    })
+
+    it('should keep profiling enabled in agentless mode with the file destination', () => {
+      process.env.DD_AGENTLESS_ENABLED = 'true'
+      process.env.DD_API_KEY = 'agentless-api-key'
+      process.env.DD_PROFILING_ENABLED = 'true'
+      process.env.DD_PROFILING_EXPORTERS = 'agent,file'
+      const config = getConfig()
+
+      assert.deepStrictEqual(config.DD_PROFILING_EXPORTERS, ['file'])
+      assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'true')
+    })
+
     it('should preserve an explicit trace sample rate', () => {
       process.env.DD_AGENTLESS_ENABLED = 'true'
       process.env.DD_TRACE_SAMPLE_RATE = '0.5'
 
       const config = getConfig()
 
-      assert.strictEqual(config.sampleRate, 0.5)
-      assert.strictEqual(config.sampler.sampleRate, 0.5)
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0.5)
     })
 
     it('should preserve an explicit OTel trace sampler', () => {
@@ -7124,7 +7357,7 @@ rules:
       const config = getConfig()
 
       assert.strictEqual(config.OTEL_TRACES_EXPORTER, 'otlp')
-      assert.strictEqual(config.sampleRate, 0.25)
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0.25)
     })
 
     it('should retain native sampling when agentless overrides the OTLP trace exporter', () => {
@@ -7134,7 +7367,7 @@ rules:
       const config = getConfig()
 
       assert.strictEqual(config.OTEL_TRACES_EXPORTER, 'otlp')
-      assert.strictEqual(config.sampleRate, undefined)
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, undefined)
     })
 
     it('should preserve explicit OTel span metrics', () => {
@@ -7257,7 +7490,8 @@ rules:
     it('should disable rate limiting when agentless is enabled', () => {
       process.env._DD_APM_TRACING_AGENTLESS_ENABLED = 'true'
       const config = getConfig()
-      assert.strictEqual(config.sampler.rateLimit, -1)
+      assert.strictEqual(config.sampling.DD_TRACE_RATE_LIMIT, -1)
+      assert.strictEqual(config.getOrigin('sampling.DD_TRACE_RATE_LIMIT'), 'calculated')
     })
 
     it('should disable stats computation when agentless is enabled', () => {
@@ -7276,9 +7510,11 @@ rules:
     it('should preserve the trace sample rate and clear sampling rules when agentless is enabled', () => {
       process.env._DD_APM_TRACING_AGENTLESS_ENABLED = 'true'
       process.env.DD_TRACE_SAMPLE_RATE = '0.5'
+      process.env.DD_TRACE_SAMPLING_RULES = '[{"sample_rate":1}]'
       const config = getConfig()
-      assert.deepStrictEqual(config.sampler.rules, [])
-      assert.strictEqual(config.sampler.sampleRate, 0.5)
+      assert.deepStrictEqual(config.sampling.DD_TRACE_SAMPLING_RULES, [])
+      assert.strictEqual(config.getOrigin('sampling.DD_TRACE_SAMPLING_RULES'), 'calculated')
+      assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0.5)
     })
 
     it('should disable 128-bit trace ID generation when agentless is enabled', () => {
@@ -7299,7 +7535,7 @@ rules:
       process.env._DD_APM_TRACING_AGENTLESS_ENABLED = 'false'
       const config = getConfig()
       assert.notStrictEqual(config.tracing.DD_TRACE_EXPERIMENTAL_EXPORTER, 'agentless')
-      assert.notStrictEqual(config.sampler.rateLimit, -1)
+      assert.notStrictEqual(config.sampling.DD_TRACE_RATE_LIMIT, -1)
     })
 
     it('should default OTLP logs/metrics endpoints to the per-site intake and add the API key ' +
@@ -7307,10 +7543,16 @@ rules:
       process.env._DD_APM_TRACING_AGENTLESS_ENABLED = 'true'
       process.env.DD_API_KEY = 'agentless-api-key'
       process.env.DD_SITE = 'datadoghq.eu'
+      process.env.OTEL_PROFILES_EXPORTER = 'otlp'
       const config = getConfig()
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, 'https://otlp.datadoghq.eu/v1/logs')
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, 'https://otlp.datadoghq.eu/v1/metrics')
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, 'https://otlp.datadoghq.eu/v1/traces')
+      assert.strictEqual(
+        config.OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT,
+        'https://otlp.datadoghq.eu/v1development/profiles'
+      )
+      assert.strictEqual(config.OTEL_EXPORTER_OTLP_PROFILES_HEADERS['dd-api-key'], 'agentless-api-key')
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_LOGS_HEADERS['dd-api-key'], 'agentless-api-key')
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_METRICS_HEADERS['dd-api-key'], 'agentless-api-key')
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_HEADERS['dd-api-key'], 'agentless-api-key')
@@ -7328,6 +7570,60 @@ rules:
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_METRICS_HEADERS, undefined)
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_TRACES_HEADERS, undefined)
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_HEADERS, undefined)
+    })
+  })
+
+  context('profiling destinations', () => {
+    for (const agentless of [false, true]) {
+      for (const otlp of [false, true]) {
+        const mode = `${agentless ? 'agentless' : 'agent'} mode with ${otlp ? 'OTLP' : 'pprof'} profiles`
+
+        it(`should disable profiling without any destination in ${mode}`, () => {
+          process.env.DD_TRACE_STARTUP_LOGS = 'true'
+          process.env.DD_PROFILING_ENABLED = 'true'
+          process.env.DD_PROFILING_EXPORTERS = ''
+          if (agentless) {
+            process.env.DD_AGENTLESS_ENABLED = 'true'
+            process.env.DD_API_KEY = 'agentless-api-key'
+          }
+          if (otlp) process.env.OTEL_PROFILES_EXPORTER = 'otlp'
+
+          const config = getConfig()
+
+          assert.deepStrictEqual(config.DD_PROFILING_EXPORTERS, [])
+          assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'false')
+          assert.strictEqual(config.getOrigin('profiling.DD_PROFILING_ENABLED'), 'calculated')
+          sinon.assert.calledOnceWithExactly(
+            logWriter.warn,
+            agentless && !otlp
+              ? 'DATADOG TRACER DIAGNOSTIC - Profiling is disabled, because agentless mode has no agent to send ' +
+                'profiles to, and DD_PROFILING_EXPORTERS lists no other destination.'
+              : 'DATADOG TRACER DIAGNOSTIC - Profiling is disabled, because DD_PROFILING_EXPORTERS lists no ' +
+                'destination for profiles.'
+          )
+        })
+      }
+    }
+
+    it('should keep profiling enabled with the default destination', () => {
+      process.env.DD_TRACE_STARTUP_LOGS = 'true'
+      process.env.DD_PROFILING_ENABLED = 'true'
+
+      const config = getConfig()
+
+      assert.deepStrictEqual(config.DD_PROFILING_EXPORTERS, ['agent'])
+      assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'true')
+      sinon.assert.notCalled(logWriter.warn)
+    })
+
+    it('should not explain anything when profiling is not enabled explicitly', () => {
+      process.env.DD_TRACE_STARTUP_LOGS = 'true'
+      process.env.DD_PROFILING_EXPORTERS = ''
+
+      const config = getConfig()
+
+      assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'false')
+      sinon.assert.notCalled(logWriter.warn)
     })
   })
 
@@ -7413,7 +7709,7 @@ rules:
         // The rest of a later update still applies
         config.setRemoteConfig({ DD_DYNAMIC_INSTRUMENTATION_ENABLED: 'true', DD_TRACE_SAMPLE_RATE: '0.5' })
         assert.strictEqual(config.dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_ENABLED, false)
-        assert.strictEqual(config.sampleRate, 0.5)
+        assert.strictEqual(config.sampling.DD_TRACE_SAMPLE_RATE, 0.5)
 
         config.setRemoteConfig(null)
         assert.strictEqual(config.dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_ENABLED, false)
@@ -8086,7 +8382,6 @@ rules:
         './supported-configurations.json': supportedConfigurations,
         '../log': log,
         './parsers': parsers,
-        '../../../../version': { DD_MAJOR },
       })
       const loadHelper = proxyquire.noPreserveCache()
       const configHelper = loadHelper('../../src/config/helper', {

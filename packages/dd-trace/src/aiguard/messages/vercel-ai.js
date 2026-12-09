@@ -3,20 +3,33 @@
 const { stringifyIfNeeded } = require('./utils')
 
 /**
+ * @typedef {object} VercelPart A part of a language model prompt message or of a model result.
+ * @property {string} type
+ * @property {string} [text]
+ * @property {string} [mediaType]
+ * @property {URL|string|Uint8Array|{type: 'url', url: URL}|{type: 'data', data: string|Uint8Array}} [data]
+ * @property {string} [toolCallId]
+ * @property {string} [toolName]
+ * @property {unknown} [args]
+ * @property {unknown} [input]
+ * @property {unknown} [result]
+ * @property {unknown} [output]
+ */
+
+/**
  * Converts a language model file part with an image mediaType to an AI Guard style image_url content part.
  *
- * @param {object} part
- * @param {URL|string|Uint8Array|{type: 'url', url: URL}|{type: 'data', data: string|Uint8Array}} part.data
- * @param {string} part.mediaType
- * @returns {{type: 'image_url', image_url: {url: string}}|undefined}
+ * @param {VercelPart} part
+ * @returns {{type: 'image_url', image_url: {url: string}}|void}
  */
 function convertFilePartToImageUrl (part) {
   const { mediaType } = part
   let { data } = part
 
   // LanguageModelV4 tags file data; earlier provider contracts pass it directly.
-  if (data?.type === 'url') data = data.url
-  else if (data?.type === 'data') data = data.data
+  const tagged = /** @type {{type?: string, url?: URL, data?: string|Uint8Array}|undefined} */ (data)
+  if (tagged?.type === 'url') data = tagged.url
+  else if (tagged?.type === 'data') data = tagged.data
 
   if (data instanceof URL) {
     return { type: 'image_url', image_url: { url: data.toString() } }
@@ -37,8 +50,9 @@ function convertFilePartToImageUrl (part) {
 /**
  * Converts a language model prompt to the AI Guard style message format.
  *
- * @param {Array<{role: string, content: string|Array<{type: string}>}>} prompt
- * @returns {Array<{role: string, content?: string|Array<{type: string}>, tool_calls?: Array, tool_call_id?: string}>}
+ * @param {Array<{role: string, content: string|Array<VercelPart>}>} prompt
+ * @returns {Array<{role: string, content?: string|null|void|Array<{type: string}>, tool_calls?: Array,
+ *   tool_call_id?: string}>}
  */
 function convertVercelPromptToMessages (prompt) {
   if (!Array.isArray(prompt)) return []
@@ -53,6 +67,7 @@ function convertVercelPromptToMessages (prompt) {
       case 'user': {
         if (!Array.isArray(msg.content)) break
 
+        /** @type {Array<{type: string, text?: string, image_url?: {url: string}}>} */
         const contentParts = []
         for (const part of msg.content) {
           if (part.type === 'text') {
@@ -133,7 +148,7 @@ function convertVercelPromptToMessages (prompt) {
  * Converts LLM output tool calls to AI Guard style message format.
  *
  * @param {Array<object>} inputMessages - The input messages already in AI Guard style format
- * @param {Array<{toolCallId: string, toolName: string, args?: unknown, input?: unknown}>} toolCalls
+ * @param {Array<VercelPart>} toolCalls
  * @returns {Array<object>}
  */
 function buildToolCallOutputMessages (inputMessages, toolCalls) {
@@ -171,7 +186,7 @@ function buildTextOutputMessages (inputMessages, text) {
  * Returns `[]` when no assistant tool calls or text content were extractable.
  *
  * @param {Array<object>} inputMessages - The input messages already in AI Guard style format
- * @param {Array<{type: string}>} content - Vercel AI content array from doGenerate/doStream result
+ * @param {Array<VercelPart>} content - Vercel AI content array from doGenerate/doStream result
  * @returns {Array<object>}
  */
 function buildOutputMessages (inputMessages, content) {

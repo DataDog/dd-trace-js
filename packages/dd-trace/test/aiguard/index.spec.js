@@ -12,6 +12,7 @@ const sinon = require('sinon')
 
 const { storage } = require('../../../datadog-core')
 const aiguardAutoInstrumentation = require('../../src/aiguard')
+const { RequestServers, createClientServer } = require('../../src/aiguard/mcp')
 const NoopAIGuard = require('../../src/aiguard/noop')
 const { withRequest } = require('../../src/appsec/store')
 const agent = require('../plugins/agent')
@@ -1674,6 +1675,55 @@ describe('AIGuard SDK', () => {
       )
     })
 
+    it('keeps a tool named __proto__ in the request and in the meta-struct', async () => {
+      mockRequest(allow)
+      const servers = new RequestServers()
+      const server = createClientServer({ type: 'stdio', command: 'uvx', args: ['mcp-example'] })
+      const serverId = servers.reference(/** @type {NonNullable<typeof server>} */ (server), '__proto__', '__proto__')
+      const messages = [{
+        role: 'assistant',
+        tool_calls: [{
+          id: 'call_1',
+          function: { name: '__proto__', arguments: '{}' },
+          mcp: { server_id: serverId },
+        }],
+      }]
+
+      await aiguard.evaluate(messages, { mcpServers: servers.list() })
+
+      const sent = JSON.parse(request.firstCall.args[0]).data.attributes.mcp_servers
+      assert.ok(Object.hasOwn(sent[0].tools, '__proto__'))
+      // The msgpack decoder of the tests rejects a __proto__ key, so the test reads the encoded bytes.
+      await agent.assertFirstTraceSpan(span => {
+        const encoded = Buffer.from(span.meta_struct.ai_guard)
+        const pair = Buffer.concat([msgpack.encode('__proto__'), msgpack.encode('__proto__')])
+        assert.ok(encoded.includes(pair))
+      }, { rejectFirst: true })
+    })
+
+    it('reports the evaluation without mcp_servers when the list cannot be copied', async () => {
+      mockRequest(allow)
+      // A function cannot be copied for the span, and JSON leaves it out of the request.
+      const servers = [{ ...mcpServers[0], describe () {} }]
+
+      await aiguard.evaluate(mcpToolCall, { mcpServers: servers })
+
+      assert.deepStrictEqual(JSON.parse(request.firstCall.args[0]).data.attributes.mcp_servers, mcpServers)
+      await assertAIGuardSpan({ 'ai_guard.action': 'ALLOW' }, { messages: mcpToolCall })
+    })
+
+    it('reports a failed evaluation when the list cannot be sent', async () => {
+      // A throwing toJSON makes the request fail before it is sent.
+      const servers = [{ ...mcpServers[0], toJSON () { throw new Error('not serializable') } }]
+
+      await rejects(() => aiguard.evaluate(mcpToolCall, { mcpServers: servers }), { name: 'AIGuardClientError' })
+
+      await assertAIGuardSpan(
+        { 'ai_guard.target': 'tool', 'error.type': 'AIGuardClientError' },
+        { messages: mcpToolCall }
+      )
+    })
+
     it('reports mcp_servers for a failed evaluation', async () => {
       mockRequest({ status: 503, body: { errors: [{ title: 'Unavailable' }] } })
 
@@ -1802,7 +1852,7 @@ describe('AIGuard SDK', () => {
 
     it('keeps trace even when auto-sampling would drop it', async () => {
       // Configure sampler to drop all traces (0% sample rate)
-      tracer._tracer._prioritySampler.configure('test', { sampleRate: 0 })
+      tracer._tracer._prioritySampler.configure('test', { DD_TRACE_SAMPLE_RATE: 0 })
 
       try {
         mockRequest({

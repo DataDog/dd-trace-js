@@ -3,6 +3,7 @@ const { MsgpackChunk, MAX_SIZE: MAX_CHUNK_SIZE } = require('../msgpack')
 
 const {
   distributionMetric,
+  monotonicNow,
   TELEMETRY_ENDPOINT_PAYLOAD_SERIALIZATION_MS,
   TELEMETRY_ENDPOINT_PAYLOAD_EVENTS_COUNT,
 } = require('../ci-visibility/telemetry')
@@ -12,6 +13,7 @@ const { AgentEncoder } = require('./0.4')
 
 const COVERAGE_PAYLOAD_VERSION = 2
 const COVERAGE_KEYS_LENGTH = 2
+const COVERAGE_SOFT_LIMIT = 2 * 1024 * 1024 // 2MB
 
 function getBitmapBuffer (bitmap) {
   if (!bitmap) return
@@ -25,8 +27,13 @@ function getBitmapBuffer (bitmap) {
 }
 
 class CoverageCIVisibilityEncoder extends AgentEncoder {
-  constructor () {
-    super(...arguments)
+  #writer
+  #limit
+
+  constructor (writer, limit = COVERAGE_SOFT_LIMIT) {
+    super(writer, limit)
+    this.#writer = writer
+    this.#limit = limit
     this._coverageBytes = new MsgpackChunk()
     this.form = new FormData()
     this._coveragesCount = 0
@@ -38,7 +45,8 @@ class CoverageCIVisibilityEncoder extends AgentEncoder {
   }
 
   encode (coverage) {
-    const startTime = Date.now()
+    const startTime = monotonicNow()
+    const stringBufferAtStart = this._stringBytes.buffer
 
     this._coveragesCount++
     try {
@@ -60,11 +68,20 @@ class CoverageCIVisibilityEncoder extends AgentEncoder {
       return
     }
 
+    if (this._stringBytes.buffer !== stringBufferAtStart) {
+      this._refreshStringCache()
+    }
+
     distributionMetric(
       TELEMETRY_ENDPOINT_PAYLOAD_SERIALIZATION_MS,
       { endpoint: 'code_coverage' },
-      Date.now() - startTime
+      monotonicNow() - startTime
     )
+
+    if (this.#writer && (this._coverageBytes.length > this.#limit || this._stringBytes.length > this.#limit)) {
+      log.debug('Coverage buffer went over soft limit, flushing')
+      this.#writer.flush()
+    }
   }
 
   encodeCodeCoverage (bytes, coverage) {

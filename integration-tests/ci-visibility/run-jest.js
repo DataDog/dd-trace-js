@@ -1,6 +1,46 @@
 'use strict'
 
+const fs = require('node:fs')
+const path = require('node:path')
+
 const jest = require('jest')
+
+function hasTopLevelAlternation (pattern) {
+  let depth = 0
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]
+    if (ch === '\\') {
+      i++
+      continue
+    }
+    if (ch === '(') depth++
+    else if (ch === ')' && depth > 0) depth--
+    else if (ch === '|' && depth === 0) return true
+  }
+  return false
+}
+
+function resolveJestRoots (testsToRun) {
+  if (process.env.ENABLE_CODE_COVERAGE || process.env.SETUP_FILES_AFTER_ENV || process.argv.length > 2) {
+    return undefined
+  }
+  if (!testsToRun) {
+    return [path.join(__dirname, 'test')]
+  }
+  const normalized = testsToRun.replace(/^ci-visibility\//, '')
+  if (hasTopLevelAlternation(normalized)) {
+    return undefined
+  }
+  const match = normalized.match(/^([a-zA-Z0-9._-]+)\//)
+  if (!match) {
+    return undefined
+  }
+  const candidate = path.join(__dirname, match[1])
+  if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+    return [candidate]
+  }
+  return undefined
+}
 
 function getJestRunArgs (options) {
   const args = [
@@ -60,6 +100,11 @@ const options = {
   setupFilesAfterEnv: process.env.SETUP_FILES_AFTER_ENV ? process.env.SETUP_FILES_AFTER_ENV.split(',') : [],
   testRunner: 'jest-circus/runner',
   testEnvironment: 'node',
+}
+
+const roots = resolveJestRoots(process.env.TESTS_TO_RUN)
+if (roots) {
+  options.roots = roots
 }
 
 if (process.env.RUN_IN_PARALLEL) {

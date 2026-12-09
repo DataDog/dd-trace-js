@@ -113,6 +113,27 @@ describe('AIGuard integration wiring', () => {
     })
   }
 
+  for (const mcpEnabled of [true, false]) {
+    it(`identifies the hosted MCP servers of OpenAI calls when DD_AI_GUARD_MCP_ENABLED is ${mcpEnabled}`, async () => {
+      aiguard.enable({}, { aiguard: { ...config.aiguard, DD_AI_GUARD_MCP_ENABLED: mcpEnabled } })
+
+      const ctx = {
+        arguments: [{
+          input: [
+            { type: 'mcp_call', id: 'mcp_a', server_label: 'deepwiki', name: 'ask_question', arguments: '{}' },
+            { role: 'user', content: 'Thanks' },
+          ],
+        }],
+      }
+      channel('dd-trace:openai:responses:intercept').publish(ctx)
+      await ctx.beforeResult()
+
+      const [messages, opts] = evaluate.lastCall.args
+      assert.strictEqual(Object.hasOwn(messages[0].tool_calls[0], 'mcp'), mcpEnabled)
+      assert.strictEqual(Object.hasOwn(opts, 'mcpServers'), mcpEnabled)
+    })
+  }
+
   it('applies a new disabled list after disabling and re-enabling AI Guard', async () => {
     aiguard.enable({}, {
       aiguard: { ...config.aiguard, DD_AI_GUARD_DISABLED_INTEGRATIONS: ['openai'] },
@@ -152,11 +173,11 @@ describe('AIGuard integration wiring', () => {
     })
     const aiguard = { evaluate }
 
-    integrations.enable(aiguard, true, true)
+    integrations.enable(aiguard, true, true, [], false)
     integrations.disable()
 
     sinon.assert.calledOnceWithExactly(anthropicIntegration.enable, aiguard, true, true)
-    sinon.assert.calledOnceWithExactly(openaiIntegration.enable, aiguard, true, true)
+    sinon.assert.calledOnceWithExactly(openaiIntegration.enable, aiguard, true, true, false)
     sinon.assert.calledOnceWithExactly(vercelAiIntegration.enable, aiguard, true, true)
     sinon.assert.calledOnce(anthropicIntegration.disable)
     sinon.assert.calledOnce(openaiIntegration.disable)

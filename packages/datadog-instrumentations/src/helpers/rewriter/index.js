@@ -193,9 +193,13 @@ function createMatcher (dcModule) {
     configureGraphqlJitDeferredField,
     configureGraphqlJitExecute,
     configureGraphqlJitRuntime,
+    configureGraphqlRootExecution,
     configureMercuriusRequest,
     publishDurableOrchestrationFailure,
+    publishGraphqlExecutionContext,
     publishTrpcRequestInfo,
+    traceGraphqlExecuteSync,
+    traceGraphqlSubscriptionEvent,
     waitForAsyncEnd,
   } = require('./transforms')
   const {
@@ -207,6 +211,7 @@ function createMatcher (dcModule) {
     postgresQueryLifecycle,
     postgresQueryPreparation,
   } = require('./transforms/postgres')
+  const { captureRouterLayerMatch, carryRouterLayerMatch } = require('./transforms/router')
 
   const matcher = create(instrumentations, dcModule)
 
@@ -217,6 +222,10 @@ function createMatcher (dcModule) {
   matcher.addTransform('configureGraphqlJitDeferredField', configureGraphqlJitDeferredField)
   matcher.addTransform('configureGraphqlJitExecute', configureGraphqlJitExecute)
   matcher.addTransform('configureGraphqlJitRuntime', configureGraphqlJitRuntime)
+  matcher.addTransform('configureGraphqlRootExecution', configureGraphqlRootExecution)
+  matcher.addTransform('publishGraphqlExecutionContext', publishGraphqlExecutionContext)
+  matcher.addTransform('traceGraphqlExecuteSync', traceGraphqlExecuteSync)
+  matcher.addTransform('traceGraphqlSubscriptionEvent', traceGraphqlSubscriptionEvent)
   matcher.addTransform('configureMercuriusRequest', configureMercuriusRequest)
   matcher.addTransform('publishDurableOrchestrationFailure', publishDurableOrchestrationFailure)
   matcher.addTransform('postgresNativeCopy', postgresNativeCopy)
@@ -227,6 +236,8 @@ function createMatcher (dcModule) {
   matcher.addTransform('postgresQueryHandlers', postgresQueryHandlers)
   matcher.addTransform('postgresQueryLifecycle', postgresQueryLifecycle)
   matcher.addTransform('postgresQueryPreparation', postgresQueryPreparation)
+  matcher.addTransform('captureRouterLayerMatch', captureRouterLayerMatch)
+  matcher.addTransform('carryRouterLayerMatch', carryRouterLayerMatch)
 
   return matcher
 }
