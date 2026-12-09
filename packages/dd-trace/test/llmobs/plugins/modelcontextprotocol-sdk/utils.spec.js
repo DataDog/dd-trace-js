@@ -94,7 +94,7 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
   })
 
   describe('injectTelemetrySchema', () => {
-    const structuredTools = new Set()
+    const structuredTools = { tools: new Map(), sharedAcrossServers: false }
 
     const result = { tools: [{ name: 'weather', inputSchema: { type: 'object', properties: {} } }] }
 

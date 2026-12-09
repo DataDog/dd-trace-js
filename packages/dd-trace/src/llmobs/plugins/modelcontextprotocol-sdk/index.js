@@ -3,7 +3,6 @@
 const { AsyncLocalStorage } = require('node:async_hooks')
 const { createHash, randomUUID } = require('node:crypto')
 
-const { LRUCache } = require('../../../../../../vendor/dist/lru-cache')
 const shimmer = require('../../../../../datadog-shimmer')
 const LLMObsPlugin = require('../base')
 const {
@@ -181,11 +180,12 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
   }
 
   /**
-   * @param {{ server: object, extra?: { http?: { req?: Request }, requestInfo?: { url?: URL } } }} ctx
+   * @param {{ server: object, extra?: { http?: { req?: Request }, request?: Request,
+   *   requestInfo?: { url?: URL } } }} ctx
    * @param {boolean} [create]
    */
   #getStructuredTools ({ extra, server }, create = false) {
-    const request = extra?.http?.req
+    const request = extra?.http?.req ?? extra?.request
     const handler = request && this.#httpHandlers.getStore()
     const url = handler ? undefined : extra?.requestInfo?.url?.href ?? request?.url
 
@@ -196,7 +196,7 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
       // request URLs, including their query strings, alive.
       if (!this.#toolsByEndpoint) {
         if (!create) return
-        this.#toolsByEndpoint = new LRUCache({ max: MAX_HTTP_ENDPOINTS })
+        this.#toolsByEndpoint = new Map()
       }
       registry = this.#toolsByEndpoint
       scope = createHash('sha256').update(url).digest('base64url')
@@ -204,7 +204,9 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
 
     let tools = registry.get(scope)
     if (!tools && create) {
-      tools = new Set()
+      // Clients can keep earlier schemas after the endpoint is evicted.
+      if (url && this.#toolsByEndpoint.size >= MAX_HTTP_ENDPOINTS) return
+      tools = { tools: new Map(), sharedAcrossServers: Boolean(handler || url) }
       registry.set(scope, tools)
     }
     return tools
@@ -244,7 +246,7 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     // With intent capture, a call without telemetry can come from a client that listed the tools before enrichment
     // changed their outputSchema, and would reject an undeclared structuredContent property
     const advertised = (stripped || !options.intent) &&
-      this.#getStructuredTools(ctx)?.has(request?.params?.name) === true
+      this.#getStructuredTools(ctx)?.tools.get(request?.params?.name) === true
     // A stateless factory can register a different schema for the same name on the next request.
     const checkSchema = advertised && extra?.http?.req
     if (checkSchema) {

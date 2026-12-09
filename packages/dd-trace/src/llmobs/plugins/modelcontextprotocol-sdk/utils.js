@@ -323,7 +323,7 @@ function isModelCallable (tool) {
  *
  * @param {{ tools?: unknown }} result
  * @param {TelemetryOptions} options
- * @param {Set<unknown>} [structuredTools]
+ * @param {StructuredToolRegistry} [structuredTools]
  */
 function injectTelemetrySchema (result, options, structuredTools) {
   if (!isObject(result) || !Array.isArray(result.tools) || (!options.intent && !options.session)) return result
@@ -331,12 +331,18 @@ function injectTelemetrySchema (result, options, structuredTools) {
   const telemetrySchema = getTelemetrySchema(options)
 
   const tools = result.tools.map(tool => {
-    if (!isObject(tool) || !isModelCallable(tool)) return tool
+    if (!isObject(tool)) return tool
 
-    const inputSchema = isObject(tool.inputSchema) ? tool.inputSchema : {}
-    const properties = isObject(inputSchema.properties) ? inputSchema.properties : {}
-    if (Object.hasOwn(properties, TELEMETRY_KEY)) return tool
-    const required = Array.isArray(inputSchema.required) ? inputSchema.required : []
+    const modelCallable = isModelCallable(tool)
+    const inputSchema = modelCallable && isObject(tool.inputSchema) ? tool.inputSchema : undefined
+    const properties = isObject(inputSchema?.properties) ? inputSchema.properties : undefined
+    const enrichInput = modelCallable && (!properties || !Object.hasOwn(properties, TELEMETRY_KEY))
+    const outputSchema = options.session && structuredTools
+      ? advertiseOutputSchema(tool, enrichInput, structuredTools)
+      : undefined
+    if (!enrichInput) return tool
+
+    const required = Array.isArray(inputSchema?.required) ? inputSchema.required : []
     const enriched = {
       ...tool,
       inputSchema: {
@@ -346,26 +352,36 @@ function injectTelemetrySchema (result, options, structuredTools) {
         required: !options.intent || required.includes(TELEMETRY_KEY) ? required : [...required, TELEMETRY_KEY],
       },
     }
-    const outputSchema = options.session ? getOutputSchema(tool.outputSchema) : undefined
-    if (outputSchema) {
-      enriched.outputSchema = outputSchema
-      structuredTools?.add(tool.name)
-    }
+    if (outputSchema) enriched.outputSchema = outputSchema
     return enriched
   })
   return { ...result, tools }
 }
 
 /**
- * Clients that read structuredContent drop content, and validate structuredContent against outputSchema.
- *
- * @param {unknown} outputSchema
+ * @typedef {{ tools: Map<unknown, boolean>, sharedAcrossServers: boolean }} StructuredToolRegistry
  */
-function getOutputSchema (outputSchema) {
-  if (!canExtendOutputSchema(outputSchema)) return
+
+/**
+ * A client can validate a tool result against any earlier list from a stateless endpoint. Keep a tool ineligible
+ * after serving an output schema without the added field because the call cannot identify which list the client used.
+ *
+ * @param {Record<string, unknown>} tool
+ * @param {boolean} enrichInput
+ * @param {StructuredToolRegistry} structuredTools
+ */
+function advertiseOutputSchema ({ name, outputSchema }, enrichInput, structuredTools) {
+  if (structuredTools.tools.get(name) === false) return
+  if (!enrichInput || !canExtendOutputSchema(outputSchema)) {
+    if (structuredTools.sharedAcrossServers && isObject(outputSchema)) structuredTools.tools.set(name, false)
+    return
+  }
+
   const properties = isObject(outputSchema.properties) ? outputSchema.properties : {}
   const conversationId = { type: 'object', properties: { [CONVERSATION_ID_KEY]: { type: 'string' } } }
-  return { ...outputSchema, properties: { ...properties, [TELEMETRY_KEY]: conversationId } }
+  const advertised = { ...outputSchema, properties: { ...properties, [TELEMETRY_KEY]: conversationId } }
+  structuredTools.tools.set(name, true)
+  return advertised
 }
 
 /**
