@@ -1192,6 +1192,62 @@ describe('ci-visibility settings filesystem cache', () => {
     }
   })
 
+  it('lets another exporter recover when a coalesced require_git fetch fails git upload', async () => {
+    const exporter1 = makeExporter({
+      DD_CIVISIBILITY_ITR_ENABLED: true,
+      DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+    })
+    const exporter2 = makeExporter({
+      DD_CIVISIBILITY_ITR_ENABLED: true,
+      DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+    })
+    exporter1._resolveCanUseCiVisProtocol(true)
+    exporter2._resolveCanUseCiVisProtocol(true)
+    cleanup(exporter1, TEST_CONFIGURATION)
+
+    const gitError = new Error('missing commit in exporter1 checkout')
+    let gitCalls1 = 0
+    let gitCalls2 = 0
+    exporter1.sendGitMetadata = function () {
+      gitCalls1++
+      this._resolveGit(gitError)
+    }
+    exporter2.sendGitMetadata = function () {
+      gitCalls2++
+      this._resolveGit()
+    }
+
+    const scope = nock(url)
+      .post('/api/v2/libraries/tests/services/setting')
+      .reply(200, JSON.stringify(SETTINGS_REQUIRE_GIT))
+      .post('/api/v2/libraries/tests/services/setting')
+      .reply(200, JSON.stringify(SETTINGS_REQUIRE_GIT))
+      .post('/api/v2/libraries/tests/services/setting')
+      .reply(200, JSON.stringify(SETTINGS_FINAL_AFTER_GIT))
+
+    try {
+      // Two calls on exporter1 (same checkout) plus one call on exporter2 (healthy checkout)
+      const [result1a, result1b, result2] = await Promise.allSettled([
+        requestLibraryConfiguration(exporter1),
+        requestLibraryConfiguration(exporter1),
+        requestLibraryConfiguration(exporter2),
+      ])
+
+      assert.strictEqual(scope.isDone(), true)
+      assert.strictEqual(result1a.status, 'rejected')
+      assert.strictEqual(result1a.reason, gitError)
+      assert.strictEqual(result1b.status, 'rejected')
+      assert.strictEqual(result1b.reason, gitError)
+      assert.strictEqual(result2.status, 'fulfilled')
+      assert.strictEqual(result2.value.requireGit, false)
+      assert.strictEqual(result2.value.isCoverageReportUploadEnabled, true)
+      assert.strictEqual(gitCalls1, 1)
+      assert.strictEqual(gitCalls2, 1)
+    } finally {
+      cleanup(exporter1, TEST_CONFIGURATION)
+    }
+  })
+
   it('skips redundant git upload when skippable suites are fs-cached and retains the snapshot', async () => {
     const {
       buildSkippableSuitesCacheKey,

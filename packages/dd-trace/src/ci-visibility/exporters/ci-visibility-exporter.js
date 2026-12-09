@@ -457,6 +457,9 @@ class CiVisibilityExporter extends BufferingExporter {
          * because `getLibraryConfiguration` is called only once in the main process.
          */
         if (err) {
+          if (libraryConfig?.requireGit && liveFetchOwner && liveFetchOwner !== this) {
+            return fetchSettings(null, applySettings)
+          }
           return callback(err, {})
         }
         if (liveFetchOwner === this) {
@@ -596,13 +599,13 @@ class CiVisibilityExporter extends BufferingExporter {
       // skippable path's `_gitUploadPromise` await behave identically to the uncached flow.
       this._libraryConfig = this.filterConfiguration(libraryConfig)
       if (err) {
-        return done(err, libraryConfig)
+        return done(err, libraryConfig, this)
       }
       if (libraryConfig?.requireGit) {
         // If the backend requires git, wait for the upload to finish and request settings again
         this._gitUploadPromise.then(gitUploadError => {
           if (gitUploadError) {
-            return done(gitUploadError, libraryConfig)
+            return done(gitUploadError, libraryConfig, this)
           }
           getLibraryConfigurationRequest(configuration, (finalErr, finalLibraryConfig) => {
             if (finalErr) {
@@ -610,7 +613,7 @@ class CiVisibilityExporter extends BufferingExporter {
               // (failed) response so stale phase-1 feature flags don't stay installed.
               // On error `finalLibraryConfig` is undefined, so this resolves to empty settings.
               this._libraryConfig = this.filterConfiguration(finalLibraryConfig)
-              return done(finalErr, finalLibraryConfig)
+              return done(finalErr, finalLibraryConfig, this)
             }
             writeToCache(cacheKey, finalLibraryConfig)
             done(null, finalLibraryConfig, this)

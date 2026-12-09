@@ -17,14 +17,16 @@ const CACHE_LOCK_POLL_INTERVALS_MS = Object.freeze([25, 50, 100, 200, 500])
 const CACHE_LOCK_TIMEOUT_MS = 120_000 // 2 minutes
 const CACHE_LOCK_HEARTBEAT_MS = 30_000 // 30 seconds
 const CACHE_WAIT_TIMEOUT_MS = CACHE_LOCK_TIMEOUT_MS
-const TAKEOVER_LOCK_TIMEOUT_MS = 5000
-const TAKEOVER_WRITE_WINDOW_MS = Math.floor(TAKEOVER_LOCK_TIMEOUT_MS / 2)
+const MAX_CLOCK_SKEW_MS = 5000
+const TAKEOVER_WRITE_WINDOW_MS = 2500
+// Must exceed TAKEOVER_WRITE_WINDOW_MS + MAX_CLOCK_SKEW_MS so a host whose clock is ahead
+// by up to MAX_CLOCK_SKEW_MS never expires another host's takeover marker mid-write-window.
+const TAKEOVER_LOCK_TIMEOUT_MS = TAKEOVER_WRITE_WINDOW_MS + MAX_CLOCK_SKEW_MS + 2500
 const MAX_TAKEOVER_GENERATIONS = 8
 const TAKEOVER_MARKER_INFIX = '.lock.takeover.'
 const PRUNE_LOCK_PURPOSE = 'prune'
 const MAX_PRUNE_LOCK_RETRIES = 3
 const EMPTY_LOCK_GRACE_MS = 2000
-const MAX_CLOCK_SKEW_MS = 5000
 const PRUNE_INTERVAL_MS = 5 * 60 * 1000
 const MAX_CACHE_FILE_AGE_MS = 2 * CACHE_TTL_MS
 const MAX_TMP_FILE_AGE_MS = 5 * 60 * 1000
@@ -38,6 +40,7 @@ const TRANSIENT_WINDOWS_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
 const UNDEFINED_SENTINEL = Object.freeze(['__dd_fs_cache_undefined__'])
 
 const HOST_ID = hostname()
+const BOOT_ID = getBootId()
 const PID_NS_ID = getPidNamespaceId()
 const sleepArray = typeof SharedArrayBuffer === 'function'
   ? new Int32Array(new SharedArrayBuffer(4))
@@ -50,6 +53,22 @@ const activeLocks = new Map()
 let exitCleanupRegistered = false
 let lastPruneTimeMs
 let pruneCursor
+
+/**
+ * Returns the Linux kernel boot UUID so PID liveness checks never cross distinct Linux hosts
+ * that share a hostname and PID namespace inode number over a network filesystem.
+ *
+ * @returns {string | undefined}
+ */
+function getBootId () {
+  if (process.platform !== 'linux') return
+  try {
+    const bootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
+    return bootId || undefined
+  } catch {
+    // /proc may be unavailable in restricted sandboxes
+  }
+}
 
 /**
  * Returns the Linux PID namespace identifier so PID liveness checks never cross containers
@@ -382,12 +401,14 @@ function pruneExpiredCacheFile (dir, name, filePath) {
 function pruneStaleLockFile (lockPath) {
   const inspected = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
   if (inspected.state !== 'stale' || !inspected.staleId) return
+  if (inspected.purpose === PRUNE_LOCK_PURPOSE && !inspected.ownerConfirmedDead) return
 
   withTakeoverLock(lockPath, inspected.staleId, (takeoverDeadline, markRemoved) => {
     const current = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
     if (
       current.state !== 'stale' ||
       current.staleId !== inspected.staleId ||
+      (current.purpose === PRUNE_LOCK_PURPOSE && !current.ownerConfirmedDead) ||
       monotonicNowMs() >= takeoverDeadline
     ) {
       return
@@ -593,6 +614,7 @@ function serializeLock (token, purpose) {
     purpose,
     pid: process.pid,
     host: HOST_ID,
+    bootId: BOOT_ID,
     ns: PID_NS_ID,
     timestamp: Date.now(),
   })
@@ -607,6 +629,7 @@ function serializeLock (token, purpose) {
  *   purpose?: string,
  *   pid?: number,
  *   host?: string,
+ *   bootId?: string,
  *   ns?: string,
  *   timestamp: number,
  * } | undefined}
@@ -624,6 +647,7 @@ function parseLockContent (content) {
         purpose: typeof parsed.purpose === 'string' ? parsed.purpose : undefined,
         pid: typeof parsed.pid === 'number' ? parsed.pid : undefined,
         host: typeof parsed.host === 'string' ? parsed.host : undefined,
+        bootId: typeof parsed.bootId === 'string' ? parsed.bootId : undefined,
         ns: typeof parsed.ns === 'string' ? parsed.ns : undefined,
         timestamp: parsed.timestamp,
       }
@@ -730,7 +754,7 @@ function inspectOwnedLock (lockPath, token, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
     : timeoutMs
   const safeLeaseWindowMs = effectiveTimeoutMs > TAKEOVER_LOCK_TIMEOUT_MS
     ? effectiveTimeoutMs - TAKEOVER_LOCK_TIMEOUT_MS
-    : Math.floor(effectiveTimeoutMs / 2)
+    : TAKEOVER_WRITE_WINDOW_MS
   const now = Date.now()
   const nearExpiry = !isValidTimestamp(lock.timestamp, now) || now - lock.timestamp >= safeLeaseWindowMs
   return { state: 'owned', nearExpiry, staleId: getStaleLockId(content) }
@@ -863,7 +887,12 @@ function startLockHeartbeat (cacheKey, lockPath, token) {
  *
  * @param {string} lockPath
  * @param {number} [timeoutMs]
- * @returns {{ state: 'missing' | 'active' | 'unreadable' | 'stale', staleId?: string, purpose?: string }}
+ * @returns {{
+ *   state: 'missing' | 'active' | 'unreadable' | 'stale',
+ *   staleId?: string,
+ *   purpose?: string,
+ *   ownerConfirmedDead?: boolean,
+ * }}
  */
 function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
   let content
@@ -893,18 +922,12 @@ function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
   if (!lock) {
     return { state: 'stale', staleId: getStaleLockId(content) }
   }
-  const effectiveTimeoutMs = lock.purpose === PRUNE_LOCK_PURPOSE
-    ? Math.min(timeoutMs, TAKEOVER_LOCK_TIMEOUT_MS)
-    : timeoutMs
-  if (!isValidTimestamp(lock.timestamp, now) || now - lock.timestamp > effectiveTimeoutMs) {
-    return { state: 'stale', staleId: getStaleLockId(content) }
-  }
 
   const isSamePidNamespace = process.platform === 'linux'
-    ? PID_NS_ID !== undefined && lock.ns === PID_NS_ID
-    : lock.ns === undefined
+    ? BOOT_ID !== undefined && lock.bootId === BOOT_ID && PID_NS_ID !== undefined && lock.ns === PID_NS_ID
+    : lock.bootId === undefined && lock.ns === undefined
 
-  if (
+  const ownerConfirmedDead = (
     lock.pid !== undefined &&
     Number.isInteger(lock.pid) &&
     lock.pid > 0 &&
@@ -912,8 +935,16 @@ function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
     lock.host === HOST_ID &&
     isSamePidNamespace &&
     !isProcessAlive(lock.pid)
-  ) {
-    return { state: 'stale', staleId: getStaleLockId(content) }
+  )
+  if (ownerConfirmedDead) {
+    return { state: 'stale', staleId: getStaleLockId(content), purpose: lock.purpose, ownerConfirmedDead: true }
+  }
+
+  const effectiveTimeoutMs = lock.purpose === PRUNE_LOCK_PURPOSE
+    ? Math.min(timeoutMs, TAKEOVER_LOCK_TIMEOUT_MS)
+    : timeoutMs
+  if (!isValidTimestamp(lock.timestamp, now) || now - lock.timestamp > effectiveTimeoutMs) {
+    return { state: 'stale', staleId: getStaleLockId(content), purpose: lock.purpose, ownerConfirmedDead: false }
   }
 
   return { state: 'active', purpose: lock.purpose }
@@ -1026,6 +1057,9 @@ function tryTakeoverStaleLock (lockPath, staleId) {
       return 'contended'
     }
     if (current.state === 'stale') {
+      if (current.purpose === PRUNE_LOCK_PURPOSE && !current.ownerConfirmedDead) {
+        return 'bypass'
+      }
       if (current.staleId !== staleId || monotonicNowMs() >= takeoverDeadline) {
         return 'contended'
       }
@@ -1203,6 +1237,10 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
     }
 
     if (inspected.state === 'stale' && inspected.staleId) {
+      if (inspected.purpose === PRUNE_LOCK_PURPOSE && !inspected.ownerConfirmedDead) {
+        log.debug('%s prune lock expired while owner may still be alive, bypassing cache', cacheKey)
+        return runBypassFetch(fetchFn, done)
+      }
       log.debug('%s lock is stale, attempting takeover', cacheKey)
       return attemptTakeover(inspected.staleId)
     }
