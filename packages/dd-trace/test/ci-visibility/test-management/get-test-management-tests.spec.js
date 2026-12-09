@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
+const { promisify } = require('node:util')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
 const nock = require('nock')
@@ -54,7 +55,9 @@ const TEST_MGMT_RESPONSE = {
 
 function cacheKeyForParams (params) {
   const effectiveSha = params.commitHeadSha || params.sha
-  return buildCacheKey('test-mgmt', [effectiveSha, params.repositoryUrl, params.branch])
+  const parts = [effectiveSha, params.repositoryUrl, params.branch]
+  if (params.testManagementModule !== undefined) parts.push(params.testManagementModule)
+  return buildCacheKey('test-mgmt', parts)
 }
 
 function cleanup (params) {
@@ -83,7 +86,7 @@ describe('get-test-management-tests', () => {
 
   it('should fetch from API and return test management tests', (done) => {
     nock(BASE_URL)
-      .post('/api/v2/test/libraries/test-management/tests')
+      .post('/api/v2/test/libraries/test-management/tests', body => !Object.hasOwn(body.data.attributes, 'module'))
       .reply(200, JSON.stringify(TEST_MGMT_RESPONSE))
 
     getTestManagementTests(DEFAULT_PARAMS, (err, tests) => {
@@ -125,6 +128,34 @@ describe('get-test-management-tests', () => {
         done()
       })
     })
+  })
+
+  it('keeps unscoped and different module responses in separate cache entries', async () => {
+    const cases = [
+      [DEFAULT_PARAMS, TEST_MGMT_RESPONSE.data.attributes.modules],
+      [{ ...DEFAULT_PARAMS, testManagementModule: 'vitest' }, { vitest: { suites: {} } }],
+      [{ ...DEFAULT_PARAMS, testManagementModule: 'mocha' }, { mocha: { suites: {} } }],
+    ]
+    const getTests = promisify(getTestManagementTests)
+    const requests = nock(BASE_URL)
+
+    try {
+      for (const [params, modules] of cases) {
+        cleanup(params)
+        requests
+          .post('/api/v2/test/libraries/test-management/tests',
+            body => body.data.attributes.module === params.testManagementModule)
+          .reply(200, JSON.stringify({ data: { attributes: { modules } } }))
+        assert.deepStrictEqual(await getTests(params), modules)
+      }
+
+      requests.done()
+      for (const [params, modules] of cases) {
+        assert.deepStrictEqual(await getTests(params), modules)
+      }
+    } finally {
+      for (const [params] of cases) cleanup(params)
+    }
   })
 
   it('should write cache and clean up lock after successful fetch', (done) => {
