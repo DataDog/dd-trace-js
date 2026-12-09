@@ -226,6 +226,7 @@ class CiVisibilityExporter extends BufferingExporter {
   #deferredTestSuiteSpans = new Map()
   #deferredGitUpload
   #prefetchedFsSkippableSuites = new Map()
+  #inFlightSettingsRecovery = new Map()
   #gitUploadTimeoutId
   #gitHistoryReadyPromise
   #resolveGitHistoryReady
@@ -458,7 +459,7 @@ class CiVisibilityExporter extends BufferingExporter {
          */
         if (err) {
           if (libraryConfig?.requireGit && liveFetchOwner && liveFetchOwner !== this) {
-            return fetchSettings(null, applySettings)
+            return this.#recoverSettingsAfterRemoteGitFailure(fsCacheKey, fetchSettings, applySettings)
           }
           return callback(err, {})
         }
@@ -488,8 +489,52 @@ class CiVisibilityExporter extends BufferingExporter {
       if (!configuration.isEvpProxy && getConfig().DD_API_KEY === undefined) {
         return fetchSettings(null, applySettings)
       }
+      const existingRecovery = this.#inFlightSettingsRecovery.get(fsCacheKey)
+      if (existingRecovery) {
+        existingRecovery.push(applySettings)
+        return
+      }
       withCache(fsCacheKey, fetchSettings, applySettings, SETTINGS_CACHE_TTL_MS, isValidCachedSettings)
     })
+  }
+
+  /**
+   * Coalesces same-exporter recovery fetches when another exporter's shared `require_git`
+   * settings fetch fails at the Git upload step, avoiding duplicate Git uploads on `this`.
+   *
+   * @param {string} fsCacheKey
+   * @param {(cacheKey: string | null, done: Function) => void} fetchSettings
+   * @param {Function} applySettings
+   */
+  #recoverSettingsAfterRemoteGitFailure (fsCacheKey, fetchSettings, applySettings) {
+    const existingWaiters = this.#inFlightSettingsRecovery.get(fsCacheKey)
+    if (existingWaiters) {
+      existingWaiters.push(applySettings)
+      return
+    }
+    const waiters = [applySettings]
+    this.#inFlightSettingsRecovery.set(fsCacheKey, waiters)
+    let settled = false
+    const onRecoveryDone = (err, libraryConfig, liveFetchOwner) => {
+      if (settled) return
+      settled = true
+      this.#inFlightSettingsRecovery.delete(fsCacheKey)
+      let firstError
+      for (const waiter of waiters) {
+        try {
+          waiter(err, libraryConfig, liveFetchOwner)
+        } catch (waiterErr) {
+          if (firstError === undefined) firstError = waiterErr
+        }
+      }
+      if (firstError !== undefined) throw firstError
+    }
+    try {
+      fetchSettings(null, onRecoveryDone)
+    } catch (syncErr) {
+      if (settled) throw syncErr
+      onRecoveryDone(syncErr, undefined, this)
+    }
   }
 
   /**

@@ -612,8 +612,8 @@ describe('ci-visibility/requests/fs-cache', () => {
       sinon.assert.calledOnceWithExactly(prunedDone, null, { filledAfterPrune: true })
       assert.deepStrictEqual(fsCache.readFromCache(prunedKey), { data: { filledAfterPrune: true } })
 
-      // Case 2: expired prune lock whose owner may still be alive bypasses cache after 10s
-      // without taking over or publishing a replacement entry the resumed pruner could unlink
+      // Case 2: abandoned prune lock (e.g. after runner reboot or across PID namespaces) is reclaimed
+      // after 10s by advancing the monotonic epoch so a resumed pruner cannot delete the fresh entry
       const stalePruneKey = 'stale-prune-lock'
       const stalePruneLockPath = fsCache.getLockPath(stalePruneKey)
       realFs.writeFileSync(stalePruneLockPath, JSON.stringify({
@@ -621,6 +621,7 @@ describe('ci-visibility/requests/fs-cache', () => {
         purpose: 'prune',
         pid: process.pid,
         host: os.hostname(),
+        bootId: 'old-boot-before-reboot',
         timestamp: Date.now(),
       }))
 
@@ -635,10 +636,18 @@ describe('ci-visibility/requests/fs-cache', () => {
       sinon.assert.notCalled(stalePruneFetch)
       clock.tick(3_000)
       sinon.assert.calledOnce(stalePruneFetch)
-      assert.strictEqual(stalePruneFetch.firstCall.args[0], null)
+      assert.strictEqual(stalePruneFetch.firstCall.args[0], stalePruneKey)
       sinon.assert.calledOnceWithExactly(stalePruneDone, null, { recoveredPruneLock: true })
-      assert.strictEqual(realFs.existsSync(stalePruneLockPath), true)
-      assert.strictEqual(realFs.existsSync(fsCache.getCachePath(stalePruneKey)), false)
+      assert.strictEqual(realFs.existsSync(stalePruneLockPath), false)
+      assert.strictEqual(
+        realFs.existsSync(path.join(fsCache.getCacheDir(), `dd-${stalePruneKey}.gen.1`)),
+        true
+      )
+      assert.strictEqual(
+        realFs.existsSync(path.join(fsCache.getCacheDir(), `dd-${stalePruneKey}.g1.json`)),
+        true
+      )
+      assert.deepStrictEqual(fsCache.readFromCache(stalePruneKey), { data: { recoveredPruneLock: true } })
 
       // Case 3: orphaned prune lock whose owner PID is confirmed dead is immediately taken over
       const deadPrunePid = 999_997
@@ -683,6 +692,10 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(deadPruneFetch.firstCall.args[0], deadPruneKey)
       sinon.assert.calledOnceWithExactly(deadPruneDone, null, { recoveredDeadPrune: true })
       assert.deepStrictEqual(deadPruneCache.readFromCache(deadPruneKey), { data: { recoveredDeadPrune: true } })
+      assert.strictEqual(
+        realFs.existsSync(path.join(deadPruneCache.getCacheDir(), `dd-${deadPruneKey}.gen.1`)),
+        true
+      )
     })
 
     it('rotates the pruning cursor so expired files beyond the 200-entry window are pruned', () => {
@@ -878,7 +891,7 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.existsSync(nearExpiryJson), true)
     })
 
-    it('prevents a replacement entry from being published while a live pruner is paused before unlink', () => {
+    it('advances generation when reclaiming a paused or reboot-abandoned prune lock', () => {
       useFakeClock()
       const paused = {}
       let workerFetch
@@ -890,11 +903,12 @@ describe('ci-visibility/requests/fs-cache', () => {
           unlinkSync: (target) => {
             if (!intercepted && paused.target && target === paused.target.jsonPath) {
               intercepted = true
-              // Pruner already passed its final ownership check and pauses past the prune lock expiry
+              // Pruner already passed its final ownership check and pauses past the 10s prune lock expiry
               // right before executing unlinkSync(filePath).
               clock.tick(15_000)
 
-              // Concurrent worker runs withCache while the expired prune lock is still held by the live pruner.
+              // Concurrent worker reclaims the expired prune lock, advances generation to 1, and publishes
+              // its fresh entry to dd-<key>.g1.json while the pruner still targets dd-<key>.json.
               workerFetch = sinon.spy((cacheKey, done) => {
                 fsCache.writeToCache(cacheKey, { freshDuringPrunePause: true })
                 done(null, { freshDuringPrunePause: true })
@@ -902,11 +916,9 @@ describe('ci-visibility/requests/fs-cache', () => {
               workerDone = sinon.spy()
               fsCache.withCache(paused.target.key, workerFetch, workerDone)
 
-              // Worker must bypass without replacing the prune lock or publishing a fresh cache file.
               sinon.assert.calledOnce(workerFetch)
-              assert.strictEqual(workerFetch.firstCall.args[0], null)
+              assert.strictEqual(workerFetch.firstCall.args[0], paused.target.key)
               sinon.assert.calledOnceWithExactly(workerDone, null, { freshDuringPrunePause: true })
-              assert.strictEqual(realFs.existsSync(paused.target.lockPath), true)
             }
             return realFs.unlinkSync(target)
           },
@@ -923,23 +935,115 @@ describe('ci-visibility/requests/fs-cache', () => {
       realFs.utimesSync(jsonPath, nowSec - 4000, nowSec - 4000)
       paused.target = { key, jsonPath, lockPath }
 
+      // Also place a long-stale abandoned prune lock from a prior boot so background pruning reclaims it
+      const rebootKey = 'reboot-abandoned-prune'
+      const rebootLockPath = fsCache.getLockPath(rebootKey)
+      realFs.writeFileSync(rebootLockPath, JSON.stringify({
+        token: 'prior-boot-pruner',
+        purpose: 'prune',
+        pid: process.pid,
+        host: os.hostname(),
+        bootId: 'prior-boot-id',
+        ns: 'pid:[different-namespace]',
+        timestamp: Date.now() - 300_000,
+      }), 'utf8')
+      realFs.utimesSync(rebootLockPath, nowSec - 300, nowSec - 300)
+
       fsCache.writeToCache('trigger-paused-prune', { ok: true })
 
       assert.strictEqual(intercepted, true)
-      // Pruner deleted only the old expired file and released its lock
+      // Resumed pruner deleted only the old gen-0 file; the fresh gen-1 cache entry survives intact
       assert.strictEqual(realFs.existsSync(jsonPath), false)
       assert.strictEqual(realFs.existsSync(lockPath), false)
+      assert.deepStrictEqual(fsCache.readFromCache(key), { data: { freshDuringPrunePause: true } })
 
-      // Subsequent worker populates and retains a fresh cache entry cleanly
-      const nextFetch = sinon.spy((cacheKey, done) => {
-        fsCache.writeToCache(cacheKey, { freshAfterPrune: true })
-        done(null, { freshAfterPrune: true })
-      })
+      // Subsequent worker gets a cache hit from gen-1 without re-fetching
+      const nextFetch = sinon.spy()
       const nextDone = sinon.spy()
       fsCache.withCache(key, nextFetch, nextDone)
-      sinon.assert.calledOnce(nextFetch)
-      assert.strictEqual(nextFetch.firstCall.args[0], key)
-      assert.deepStrictEqual(fsCache.readFromCache(key), { data: { freshAfterPrune: true } })
+      sinon.assert.notCalled(nextFetch)
+      sinon.assert.calledOnceWithExactly(nextDone, null, { freshDuringPrunePause: true })
+
+      // Background pruning reclaimed the reboot-abandoned prune lock and bumped its epoch
+      assert.strictEqual(realFs.existsSync(rebootLockPath), false)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${rebootKey}.gen.1`)), true)
+    })
+
+    it('prevents a stalled stale-lock pruner from deleting a replacement lock', () => {
+      useFakeClock()
+      const stalledPrune = {}
+      let intercepted = false
+      let worker1Finish
+      let worker1FetchCalls = 0
+      let worker2FetchCalls = 0
+
+      const fsCache = loadFsCache({
+        fs: {
+          unlinkSync: (target) => {
+            if (!intercepted && stalledPrune.lockPath && target === stalledPrune.lockPath) {
+              intercepted = true
+              // Stale-lock pruner passed its final takeover check and stalls past the 10s
+              // takeover marker expiry right before executing unlinkSync(lockPath).
+              clock.tick(15_000)
+
+              // Worker 1 observes the expired takeover marker / new epoch and installs a fresh
+              // live fetch lock on the next epoch without completing its fetch yet.
+              const worker1Cache = loadFsCache()
+              worker1Cache.withCache(stalledPrune.key, (activeKey, done) => {
+                worker1FetchCalls++
+                worker1Finish = () => {
+                  worker1Cache.writeToCache(activeKey, { fromWorker1: true })
+                  done(null, { fromWorker1: true })
+                }
+              }, () => {})
+              assert.strictEqual(worker1FetchCalls, 1)
+              assert.strictEqual(realFs.existsSync(worker1Cache.getLockPath(stalledPrune.key)), true)
+            }
+            return realFs.unlinkSync(target)
+          },
+        },
+      })
+
+      const cacheDir = fsCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+      const key = 'stalled-lock-pruner-race'
+      const gen0LockPath = fsCache.getLockPath(key)
+      const nowSec = Math.floor(Date.now() / 1000)
+      realFs.writeFileSync(gen0LockPath, JSON.stringify({
+        token: 'long-stale-owner',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now() - 300_000,
+      }), 'utf8')
+      realFs.utimesSync(gen0LockPath, nowSec - 300, nowSec - 300)
+      stalledPrune.key = key
+      stalledPrune.lockPath = gen0LockPath
+
+      // Trigger background pruning of the long-stale gen-0 lock
+      fsCache.writeToCache('trigger-stalled-lock-prune', { ok: true })
+
+      assert.strictEqual(intercepted, true)
+      assert.strictEqual(realFs.existsSync(gen0LockPath), false)
+      // Worker 1's live replacement lock on epoch 1 must survive the resumed pruner's unlink
+      const gen1LockPath = path.join(cacheDir, `dd-${key}.g1.lock`)
+      assert.strictEqual(realFs.existsSync(gen1LockPath), true)
+
+      // Worker 2 arriving in another process sees Worker 1's active gen-1 lock and waits instead
+      // of starting a duplicate API fetch
+      const worker2Cache = loadFsCache()
+      const worker2Done = sinon.spy()
+      worker2Cache.withCache(key, (activeKey, done) => {
+        worker2FetchCalls++
+        done(null, { fromWorker2: true })
+      }, worker2Done)
+      clock.tick(200)
+      assert.strictEqual(worker2FetchCalls, 0)
+
+      // Once Worker 1 finishes and writes the gen-1 cache, Worker 2 gets a cache hit
+      worker1Finish()
+      clock.tick(600)
+      assert.strictEqual(worker2FetchCalls, 0)
+      sinon.assert.calledOnceWithExactly(worker2Done, null, { fromWorker1: true })
     })
   })
 
@@ -1396,6 +1500,36 @@ describe('ci-visibility/requests/fs-cache', () => {
       sinon.assert.calledOnceWithExactly(onDone, null, { wonTakeover: true })
       assert.strictEqual(realFs.existsSync(takeoverPath), false)
       assert.strictEqual(realFs.existsSync(`${lockPath}.takeover.${staleLockId(staleMainContent)}.1`), false)
+
+      // Empty takeover marker created on exclusive-create fallback also stays active through 4s skew
+      const emptyKey = 'takeover-empty-skew'
+      const emptyLockPath = fsCache.getLockPath(emptyKey)
+      const emptyMainContent = JSON.stringify({
+        token: 'stale-empty-main',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now() - 180_000,
+      })
+      const emptyTakeoverPath = `${emptyLockPath}.takeover.${staleLockId(emptyMainContent)}.0`
+      realFs.writeFileSync(emptyLockPath, emptyMainContent)
+      realFs.writeFileSync(emptyTakeoverPath, '')
+      const skewedSec = (Date.now() - 4_000) / 1000
+      realFs.utimesSync(emptyTakeoverPath, skewedSec, skewedSec)
+
+      const emptyFetch = sinon.spy((cacheKey, done) => {
+        fsCache.writeToCache(cacheKey, { wonEmptyTakeover: true })
+        done(null, { wonEmptyTakeover: true })
+      })
+      const emptyDone = sinon.spy()
+
+      fsCache.withCache(emptyKey, emptyFetch, emptyDone)
+      clock.tick(3_000)
+      sinon.assert.notCalled(emptyFetch)
+
+      clock.tick(4_000)
+      sinon.assert.calledOnce(emptyFetch)
+      sinon.assert.calledOnceWithExactly(emptyDone, null, { wonEmptyTakeover: true })
+      assert.strictEqual(realFs.existsSync(emptyTakeoverPath), false)
     })
 
     it('advances takeover generation without unlinking an existing marker during stale-marker recovery', () => {
@@ -1714,6 +1848,48 @@ describe('ci-visibility/requests/fs-cache', () => {
       fsCache.withCache(key, fetchFn, waiter4)
       sinon.assert.calledOnce(fetchFn)
       sinon.assert.calledOnceWithExactly(waiter4, null, { shared: 42 })
+    })
+
+    it('propagates exceptions thrown by synchronously invoked callbacks on locked and bypass paths', () => {
+      const fsCache = loadFsCache()
+
+      // Locked path: fetchFn invokes done synchronously and the completion callback throws
+      const lockedKey = 'sync-callback-throw-locked'
+      const lockedLockPath = fsCache.getLockPath(lockedKey)
+      assert.throws(() => {
+        fsCache.withCache(
+          lockedKey,
+          (cacheKey, done) => {
+            fsCache.writeToCache(cacheKey, { ok: true })
+            done(null, { ok: true })
+          },
+          () => {
+            throw new Error('locked callback boom')
+          }
+        )
+      }, { message: 'locked callback boom' })
+      assert.strictEqual(realFs.existsSync(lockedLockPath), false)
+
+      // Bypass path: lock creation fails, fetchFn invokes done synchronously, and callback throws
+      const bypassCache = loadFsCache({
+        fs: {
+          linkSync: () => {
+            throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
+          },
+        },
+      })
+      assert.throws(() => {
+        bypassCache.withCache(
+          'sync-callback-throw-bypass',
+          (cacheKey, done) => {
+            assert.strictEqual(cacheKey, null)
+            done(null, { bypassed: true })
+          },
+          () => {
+            throw new Error('bypass callback boom')
+          }
+        )
+      }, { message: 'bypass callback boom' })
     })
   })
 })

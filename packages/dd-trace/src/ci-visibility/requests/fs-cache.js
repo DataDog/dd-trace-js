@@ -288,18 +288,150 @@ function ensureCacheDir () {
 
 /**
  * @param {string} cacheKey
+ * @param {number} [gen]
+ */
+function getCacheFilename (cacheKey, gen = 0) {
+  return gen > 0 ? `dd-${cacheKey}.g${gen}.json` : `dd-${cacheKey}.json`
+}
+
+/**
+ * @param {string} cacheKey
+ * @param {number} [gen]
+ */
+function getLockFilename (cacheKey, gen = 0) {
+  return gen > 0 ? `dd-${cacheKey}.g${gen}.lock` : `dd-${cacheKey}.lock`
+}
+
+/**
+ * Parses a cache `.json` filename into its cache key and monotonic epoch generation.
+ *
+ * @param {string} name
+ * @returns {{ key: string, gen: number } | undefined}
+ */
+function parseCacheFilename (name) {
+  const match = /^dd-(.+?)(?:\.g([1-9]\d*))?\.json$/.exec(name)
+  if (!match) return
+  const gen = match[2] === undefined ? 0 : Number(match[2])
+  if (!Number.isSafeInteger(gen)) return
+  return { key: match[1], gen }
+}
+
+/**
+ * Parses a cache `.lock` filename into its cache key and monotonic epoch generation.
+ *
+ * @param {string} name
+ * @returns {{ key: string, gen: number } | undefined}
+ */
+function parseLockFilename (name) {
+  const match = /^dd-(.+?)(?:\.g([1-9]\d*))?\.lock$/.exec(name)
+  if (!match) return
+  const gen = match[2] === undefined ? 0 : Number(match[2])
+  if (!Number.isSafeInteger(gen)) return
+  return { key: match[1], gen }
+}
+
+/**
+ * @param {string} dir
+ * @param {string} cacheKey
+ * @param {number} gen
+ */
+function getCacheEpochPath (dir, cacheKey, gen) {
+  return path.join(dir, `dd-${cacheKey}.gen.${gen}`)
+}
+
+/**
+ * Checks whether the create-only epoch marker for `(cacheKey, gen)` exists.
+ * Returns `undefined` when existence cannot be determined safely.
+ *
+ * @param {string} dir
+ * @param {string} cacheKey
+ * @param {number} gen
+ * @returns {boolean | undefined}
+ */
+function hasCacheEpochMarker (dir, cacheKey, gen) {
+  try {
+    fs.lstatSync(getCacheEpochPath(dir, cacheKey, gen))
+    return true
+  } catch (err) {
+    if (err.code === 'ENOENT') return false
+  }
+}
+
+/**
+ * Reads the active monotonic epoch generation for `cacheKey`. Returns `0` when no epoch
+ * markers exist, or `undefined` when epoch state cannot be read safely.
+ *
+ * @param {string} dir
+ * @param {string} cacheKey
+ * @returns {number | undefined}
+ */
+function readCacheGen (dir, cacheKey) {
+  const hasFirst = hasCacheEpochMarker(dir, cacheKey, 1)
+  if (hasFirst === undefined) return
+  if (!hasFirst) return 0
+
+  let low = 1
+  let high = 2
+  while (high < Number.MAX_SAFE_INTEGER) {
+    const exists = hasCacheEpochMarker(dir, cacheKey, high)
+    if (exists === undefined) return
+    if (!exists) break
+    low = high
+    high = Math.min(high * 2, Number.MAX_SAFE_INTEGER)
+  }
+
+  while (low + 1 < high) {
+    const mid = low + Math.floor((high - low) / 2)
+    const exists = hasCacheEpochMarker(dir, cacheKey, mid)
+    if (exists === undefined) return
+    if (exists) low = mid
+    else high = mid
+  }
+  return low
+}
+
+/**
+ * Advances the active monotonic epoch past `expectedGen` using create-only `O_CREAT|O_EXCL`
+ * markers so a resumed pruner or expired takeover holder from an earlier epoch can never
+ * unlink a newer epoch's lock or cache file, and a stalled advancement can never roll back.
+ *
+ * @param {string} dir
+ * @param {string} cacheKey
+ * @param {number} expectedGen
+ * @returns {number | undefined}
+ */
+function advanceCacheGen (dir, cacheKey, expectedGen) {
+  const currentGen = readCacheGen(dir, cacheKey)
+  if (currentGen === undefined) return
+  if (currentGen > expectedGen) return currentGen
+  if (currentGen < expectedGen) return
+
+  const epochPath = getCacheEpochPath(dir, cacheKey, expectedGen + 1)
+  try {
+    const fd = fs.openSync(epochPath, 'wx', 0o600)
+    try { fs.closeSync(fd) } catch { /* ignore */ }
+  } catch (err) {
+    if (err.code !== 'EEXIST') return
+  }
+  return readCacheGen(dir, cacheKey)
+}
+
+/**
+ * @param {string} cacheKey
  */
 function getCachePath (cacheKey) {
-  ensureCacheDir()
-  return path.join(getCacheDir(), `dd-${cacheKey}.json`)
+  const dir = ensureCacheDir() || getCacheDir()
+  const gen = readCacheGen(dir, cacheKey) ?? 0
+  return path.join(dir, getCacheFilename(cacheKey, gen))
 }
 
 /**
  * @param {string} cacheKey
  */
 function getLockPath (cacheKey) {
-  ensureCacheDir()
-  return path.join(getCacheDir(), `dd-${cacheKey}.lock`)
+  const dir = ensureCacheDir() || getCacheDir()
+  const gen = readCacheGen(dir, cacheKey) ?? 0
+  return path.join(dir, getLockFilename(cacheKey, gen))
 }
 
 /**
@@ -368,8 +500,11 @@ function renameAtomic (src, dest) {
  * @param {string} filePath
  */
 function pruneExpiredCacheFile (dir, name, filePath) {
-  const key = name.slice(3, -5)
-  const lockPath = path.join(dir, `dd-${key}.lock`)
+  const parsed = parseCacheFilename(name)
+  if (!parsed) return
+
+  const { key, gen } = parsed
+  const lockPath = path.join(dir, getLockFilename(key, gen))
   const pruneToken = randomUUID()
   const pruneDeadline = monotonicNowMs() + TAKEOVER_WRITE_WINDOW_MS
   const acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE)
@@ -399,16 +534,17 @@ function pruneExpiredCacheFile (dir, name, filePath) {
  * @param {string} lockPath
  */
 function pruneStaleLockFile (lockPath) {
+  const parsed = parseLockFilename(path.basename(lockPath))
+  if (!parsed) return
+
   const inspected = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
   if (inspected.state !== 'stale' || !inspected.staleId) return
-  if (inspected.purpose === PRUNE_LOCK_PURPOSE && !inspected.ownerConfirmedDead) return
 
   withTakeoverLock(lockPath, inspected.staleId, (takeoverDeadline, markRemoved) => {
     const current = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
     if (
       current.state !== 'stale' ||
       current.staleId !== inspected.staleId ||
-      (current.purpose === PRUNE_LOCK_PURPOSE && !current.ownerConfirmedDead) ||
       monotonicNowMs() >= takeoverDeadline
     ) {
       return
@@ -418,6 +554,19 @@ function pruneStaleLockFile (lockPath) {
       if (!stats.isFile() || Date.now() - stats.mtimeMs <= CACHE_LOCK_TIMEOUT_MS * 2) {
         return
       }
+    } catch {
+      return
+    }
+    const dir = path.dirname(lockPath)
+    const activeGen = readCacheGen(dir, parsed.key)
+    if (activeGen === undefined) return
+    if (activeGen === parsed.gen && advanceCacheGen(dir, parsed.key, parsed.gen) === undefined) {
+      return
+    }
+    if (monotonicNowMs() >= takeoverDeadline) {
+      return
+    }
+    try {
       fs.unlinkSync(lockPath)
       markRemoved()
     } catch {
@@ -544,7 +693,9 @@ function readFromCache (cacheKey, cacheTtlMs = CACHE_TTL_MS, validate) {
   const dir = ensureCacheDir()
   if (!dir) return
 
-  const cachePath = path.join(dir, `dd-${cacheKey}.json`)
+  const gen = readCacheGen(dir, cacheKey)
+  if (gen === undefined) return
+  const cachePath = path.join(dir, getCacheFilename(cacheKey, gen))
   try {
     const raw = fs.readFileSync(cachePath, 'utf8')
     const parsed = JSON.parse(raw)
@@ -585,7 +736,9 @@ function writeToCache (cacheKey, data) {
   const dir = ensureCacheDir()
   if (!dir) return
 
-  const cacheBasename = `dd-${cacheKey}.json`
+  const gen = readCacheGen(dir, cacheKey)
+  if (gen === undefined) return
+  const cacheBasename = getCacheFilename(cacheKey, gen)
   const cachePath = path.join(dir, cacheBasename)
   const tmpPath = `${cachePath}.tmp.${process.pid}.${randomUUID()}`
   try {
@@ -909,7 +1062,10 @@ function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
     // Defense in depth for filesystems using the O_CREAT|O_EXCL fallback before writeSync completes.
     try {
       const stats = fs.statSync(lockPath)
-      if (Math.abs(now - stats.mtimeMs) < EMPTY_LOCK_GRACE_MS) {
+      const isActive = timeoutMs === TAKEOVER_LOCK_TIMEOUT_MS
+        ? stats.mtimeMs <= now + MAX_CLOCK_SKEW_MS && now - stats.mtimeMs < timeoutMs
+        : Math.abs(now - stats.mtimeMs) < EMPTY_LOCK_GRACE_MS
+      if (isActive) {
         return { state: 'active', purpose: 'initializing' }
       }
     } catch (err) {
@@ -937,28 +1093,38 @@ function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
     !isProcessAlive(lock.pid)
   )
   if (ownerConfirmedDead) {
-    return { state: 'stale', staleId: getStaleLockId(content), purpose: lock.purpose, ownerConfirmedDead: true }
+    return {
+      state: 'stale',
+      staleId: getStaleLockId(content),
+      purpose: lock.purpose,
+      ownerConfirmedDead: true,
+    }
   }
 
   const effectiveTimeoutMs = lock.purpose === PRUNE_LOCK_PURPOSE
     ? Math.min(timeoutMs, TAKEOVER_LOCK_TIMEOUT_MS)
     : timeoutMs
   if (!isValidTimestamp(lock.timestamp, now) || now - lock.timestamp > effectiveTimeoutMs) {
-    return { state: 'stale', staleId: getStaleLockId(content), purpose: lock.purpose, ownerConfirmedDead: false }
+    return {
+      state: 'stale',
+      staleId: getStaleLockId(content),
+      purpose: lock.purpose,
+      ownerConfirmedDead: false,
+    }
   }
 
   return { state: 'active', purpose: lock.purpose }
 }
 
 /**
- * Inspects takeover markers for `cacheKey` when the main lock file is absent.
+ * Inspects takeover markers for `lockPath` when the main lock file is absent.
  *
  * @param {string} dir
- * @param {string} cacheKey
+ * @param {string} lockPath
  * @returns {{ state: 'missing' | 'active' | 'stale', staleId?: string }}
  */
-function inspectTakeoverMarkers (dir, cacheKey) {
-  const prefix = `dd-${cacheKey}${TAKEOVER_MARKER_INFIX}`
+function inspectTakeoverMarkers (dir, lockPath) {
+  const prefix = `${path.basename(lockPath)}.takeover.`
   let entries
   try {
     entries = fs.readdirSync(dir)
@@ -1043,41 +1209,61 @@ function withTakeoverLock (lockPath, staleId, fn) {
 }
 
 /**
- * Serializes stale-lock replacement behind a generation-numbered takeover marker so two waiters
- * observing the same stale lock (or stale takeover marker) cannot delete each other's fresh lock.
+ * Serializes stale-lock replacement behind a generation-numbered takeover marker and advances
+ * the key's monotonic epoch so an expired owner, pruner, or takeover holder from an earlier
+ * epoch can never unlink the replacement lock or cache entry.
  *
+ * @param {string} dir
+ * @param {string} cacheKey
+ * @param {number} gen
  * @param {string} lockPath
  * @param {string} staleId
  * @returns {{ lockPath: string, token: string } | 'contended' | 'bypass'}
  */
-function tryTakeoverStaleLock (lockPath, staleId) {
+function tryTakeoverStaleLock (dir, cacheKey, gen, lockPath, staleId) {
   return withTakeoverLock(lockPath, staleId, (takeoverDeadline, markReplaced) => {
+    if (readCacheGen(dir, cacheKey) !== gen) {
+      return 'contended'
+    }
     const current = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
     if (current.state === 'active' || current.state === 'unreadable') {
       return 'contended'
     }
     if (current.state === 'stale') {
-      if (current.purpose === PRUNE_LOCK_PURPOSE && !current.ownerConfirmedDead) {
-        return 'bypass'
-      }
       if (current.staleId !== staleId || monotonicNowMs() >= takeoverDeadline) {
         return 'contended'
-      }
-      try {
-        fs.unlinkSync(lockPath)
-      } catch (err) {
-        if (err.code !== 'ENOENT') return 'bypass'
       }
     } else if (monotonicNowMs() >= takeoverDeadline) {
       return 'contended'
     }
 
+    const nextGen = advanceCacheGen(dir, cacheKey, gen)
+    if (nextGen === undefined) {
+      return 'bypass'
+    }
+    if (monotonicNowMs() >= takeoverDeadline) {
+      return 'contended'
+    }
+
+    if (current.state === 'stale') {
+      try {
+        fs.unlinkSync(lockPath)
+      } catch (err) {
+        if (err.code !== 'ENOENT') return 'bypass'
+      }
+    }
+    markReplaced()
+
+    const nextLockPath = path.join(dir, getLockFilename(cacheKey, nextGen))
     const token = randomUUID()
-    const acquired = acquireLockFile(lockPath, token)
+    const acquired = acquireLockFile(nextLockPath, token)
     if (acquired === undefined) return 'bypass'
     if (!acquired) return 'contended'
-    markReplaced()
-    return { lockPath, token }
+    if (readCacheGen(dir, cacheKey) !== nextGen) {
+      releaseOwnedLock(nextLockPath, token)
+      return 'contended'
+    }
+    return { lockPath: nextLockPath, token }
   })
 }
 
@@ -1117,6 +1303,7 @@ function runFetchWithLock (cacheKey, { lockPath, token }, fetchFn, done) {
   try {
     fetchFn(cacheKey, onDone)
   } catch (err) {
+    if (completed) throw err
     onDone(err)
   }
 }
@@ -1138,6 +1325,7 @@ function runBypassFetch (fetchFn, done) {
   try {
     fetchFn(null, onDone)
   } catch (err) {
+    if (completed) throw err
     onDone(err)
   }
 }
@@ -1146,18 +1334,32 @@ function runBypassFetch (fetchFn, done) {
  * Polls until the cache file appears, the lock is taken over, or the wait deadline expires.
  *
  * @param {string} cacheKey
- * @param {string} lockPath
+ * @param {string} dir
+ * @param {number} initialGen
  * @param {Function} fetchFn - function(cacheKey, done) that fetches from the API
  * @param {Function} done - callback(err, ...results)
  * @param {number} cacheTtlMs - Maximum cache age in milliseconds.
  * @param {(data: unknown) => boolean} [validate] - Optional cached payload validator.
  */
-function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) {
-  const dir = path.dirname(lockPath)
+function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, validate) {
   const waitDeadline = monotonicNowMs() + CACHE_WAIT_TIMEOUT_MS
+  let activeGen = initialGen
+  let lockPath = path.join(dir, getLockFilename(cacheKey, activeGen))
   let attempt = 0
   let sawFetchLock = false
   let lockRetryCount = 0
+
+  const syncEpoch = () => {
+    const currentGen = readCacheGen(dir, cacheKey)
+    if (currentGen === undefined) return false
+    if (currentGen > activeGen) {
+      activeGen = currentGen
+      lockPath = path.join(dir, getLockFilename(cacheKey, activeGen))
+      sawFetchLock = false
+      lockRetryCount = 0
+    }
+    return true
+  }
 
   const scheduleNextPoll = () => {
     const remainingMs = waitDeadline - monotonicNowMs()
@@ -1170,7 +1372,7 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
   }
 
   const attemptTakeover = (staleId) => {
-    const takeover = tryTakeoverStaleLock(lockPath, staleId)
+    const takeover = tryTakeoverStaleLock(dir, cacheKey, activeGen, lockPath, staleId)
     if (takeover === 'bypass') {
       return runBypassFetch(fetchFn, done)
     }
@@ -1188,6 +1390,9 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
   }
 
   const poll = () => {
+    if (!syncEpoch()) {
+      return runBypassFetch(fetchFn, done)
+    }
     const cached = readFromCache(cacheKey, cacheTtlMs, validate)
     if (cached) {
       return done(null, cached.data)
@@ -1199,11 +1404,18 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
 
     const inspected = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
     if (inspected.state === 'missing') {
+      const observedGen = activeGen
+      if (!syncEpoch()) {
+        return runBypassFetch(fetchFn, done)
+      }
+      if (activeGen !== observedGen) {
+        return scheduleNextPoll()
+      }
       const cachedAfterRelease = readFromCache(cacheKey, cacheTtlMs, validate)
       if (cachedAfterRelease) {
         return done(null, cachedAfterRelease.data)
       }
-      const takeoverMarker = inspectTakeoverMarkers(dir, cacheKey)
+      const takeoverMarker = inspectTakeoverMarkers(dir, lockPath)
       if (takeoverMarker.state === 'active') {
         return scheduleNextPoll()
       }
@@ -1219,6 +1431,10 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
           return runBypassFetch(fetchFn, done)
         }
         if (acquired) {
+          if (readCacheGen(dir, cacheKey) !== activeGen) {
+            releaseOwnedLock(lockPath, token)
+            return scheduleNextPoll()
+          }
           const cachedAfterAcquire = readFromCache(cacheKey, cacheTtlMs, validate)
           if (cachedAfterAcquire) {
             releaseOwnedLock(lockPath, token)
@@ -1237,10 +1453,6 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
     }
 
     if (inspected.state === 'stale' && inspected.staleId) {
-      if (inspected.purpose === PRUNE_LOCK_PURPOSE && !inspected.ownerConfirmedDead) {
-        log.debug('%s prune lock expired while owner may still be alive, bypassing cache', cacheKey)
-        return runBypassFetch(fetchFn, done)
-      }
       log.debug('%s lock is stale, attempting takeover', cacheKey)
       return attemptTakeover(inspected.staleId)
     }
@@ -1312,21 +1524,43 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
     return runBypassFetch(fetchFn, finish)
   }
 
-  const lockPath = path.join(dir, `dd-${cacheKey}.lock`)
-  const token = randomUUID()
-  const acquired = acquireLockFile(lockPath, token)
-
-  if (acquired === undefined) {
+  let gen = readCacheGen(dir, cacheKey)
+  if (gen === undefined) {
     return runBypassFetch(fetchFn, finish)
   }
 
-  if (!acquired) {
-    log.debug('%s lock held by another process, waiting for cache', cacheKey)
-    return waitForCache(cacheKey, lockPath, fetchFn, finish, cacheTtlMs, validate)
+  for (let attempt = 0; attempt < MAX_PRUNE_LOCK_RETRIES; attempt++) {
+    const lockPath = path.join(dir, getLockFilename(cacheKey, gen))
+    const token = randomUUID()
+    const acquired = acquireLockFile(lockPath, token)
+
+    if (acquired === undefined) {
+      return runBypassFetch(fetchFn, finish)
+    }
+
+    if (!acquired) {
+      log.debug('%s lock held by another process, waiting for cache', cacheKey)
+      return waitForCache(cacheKey, dir, gen, fetchFn, finish, cacheTtlMs, validate)
+    }
+
+    const currentGen = readCacheGen(dir, cacheKey)
+    if (currentGen === gen) {
+      // This process owns the active generation's lock — start heartbeat and fetch
+      return runFetchWithLock(cacheKey, { lockPath, token }, fetchFn, finish)
+    }
+
+    releaseOwnedLock(lockPath, token)
+    if (currentGen === undefined) {
+      return runBypassFetch(fetchFn, finish)
+    }
+    const cachedAfterRollover = readFromCache(cacheKey, cacheTtlMs, validate)
+    if (cachedAfterRollover) {
+      return finish(null, cachedAfterRollover.data)
+    }
+    gen = currentGen
   }
 
-  // This process owns the lock — start heartbeat and fetch
-  runFetchWithLock(cacheKey, { lockPath, token }, fetchFn, finish)
+  waitForCache(cacheKey, dir, gen, fetchFn, finish, cacheTtlMs, validate)
 }
 
 module.exports = {

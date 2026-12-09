@@ -818,12 +818,13 @@ describe('ci-visibility settings filesystem cache', () => {
     exporter._resolveCanUseCiVisProtocol(true)
     cleanup(exporter, TEST_CONFIGURATION)
 
-    const lockPath = getLockPath(cacheKeyForConfiguration(exporter, TEST_CONFIGURATION))
+    const key = cacheKeyForConfiguration(exporter, TEST_CONFIGURATION)
+    const lockPath = getLockPath(key)
     fs.writeFileSync(lockPath, '0', 'utf8')
     const linkSync = fs.linkSync
     let lockLinkCount = 0
     const linkStub = sinon.stub(fs, 'linkSync').callsFake((existingPath, newPath) => {
-      if (newPath === lockPath && ++lockLinkCount === 2) {
+      if (path.basename(newPath).startsWith(`dd-${key}.`) && newPath.endsWith('.lock') && ++lockLinkCount === 2) {
         const err = new Error('permission denied')
         err.code = 'EACCES'
         throw err
@@ -854,7 +855,7 @@ describe('ci-visibility settings filesystem cache', () => {
     const linkSync = fs.linkSync
     let lockLinkCount = 0
     const linkStub = sinon.stub(fs, 'linkSync').callsFake((existingPath, newPath) => {
-      if (newPath === lockPath && ++lockLinkCount === 2) {
+      if (path.basename(newPath).startsWith(`dd-${key}.`) && newPath.endsWith('.lock') && ++lockLinkCount === 2) {
         fs.writeFileSync(newPath, '0', 'utf8')
         const err = new Error('lock replaced by another process')
         err.code = 'EEXIST'
@@ -1226,10 +1227,12 @@ describe('ci-visibility settings filesystem cache', () => {
       .reply(200, JSON.stringify(SETTINGS_FINAL_AFTER_GIT))
 
     try {
-      // Two calls on exporter1 (same checkout) plus one call on exporter2 (healthy checkout)
-      const [result1a, result1b, result2] = await Promise.allSettled([
+      // Two calls on exporter1 (failing checkout) plus two calls on exporter2 (healthy checkout):
+      // exporter2 must coalesce its recovery into a single backend fetch and single git upload.
+      const [result1a, result1b, result2a, result2b] = await Promise.allSettled([
         requestLibraryConfiguration(exporter1),
         requestLibraryConfiguration(exporter1),
+        requestLibraryConfiguration(exporter2),
         requestLibraryConfiguration(exporter2),
       ])
 
@@ -1238,9 +1241,12 @@ describe('ci-visibility settings filesystem cache', () => {
       assert.strictEqual(result1a.reason, gitError)
       assert.strictEqual(result1b.status, 'rejected')
       assert.strictEqual(result1b.reason, gitError)
-      assert.strictEqual(result2.status, 'fulfilled')
-      assert.strictEqual(result2.value.requireGit, false)
-      assert.strictEqual(result2.value.isCoverageReportUploadEnabled, true)
+      assert.strictEqual(result2a.status, 'fulfilled')
+      assert.strictEqual(result2a.value.requireGit, false)
+      assert.strictEqual(result2a.value.isCoverageReportUploadEnabled, true)
+      assert.strictEqual(result2b.status, 'fulfilled')
+      assert.strictEqual(result2b.value.requireGit, false)
+      assert.strictEqual(result2b.value.isCoverageReportUploadEnabled, true)
       assert.strictEqual(gitCalls1, 1)
       assert.strictEqual(gitCalls2, 1)
     } finally {
@@ -1614,17 +1620,28 @@ describe('ci-visibility settings filesystem cache', () => {
     const fullDir = path.join(tempDir, 'full')
     fs.mkdirSync(originDir)
 
+    const emptyGitConfig = path.join(tempDir, 'empty.gitconfig')
+    fs.writeFileSync(emptyGitConfig, '')
+    const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: emptyGitConfig }
     const gitArgs = ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com']
-    execFileSync('git', ['init', '-b', 'main'], { cwd: originDir, stdio: 'pipe' })
+    execFileSync('git', ['init', '-b', 'main'], { cwd: originDir, env: gitEnv, stdio: 'pipe' })
     fs.writeFileSync(path.join(originDir, 'a.txt'), 'one\n')
-    execFileSync('git', ['add', 'a.txt'], { cwd: originDir, stdio: 'pipe' })
-    execFileSync('git', [...gitArgs, 'commit', '-m', 'first'], { cwd: originDir, stdio: 'pipe' })
+    execFileSync('git', ['add', 'a.txt'], { cwd: originDir, env: gitEnv, stdio: 'pipe' })
+    execFileSync('git', [...gitArgs, 'commit', '--no-verify', '-m', 'first'], {
+      cwd: originDir,
+      env: gitEnv,
+      stdio: 'pipe',
+    })
     fs.writeFileSync(path.join(originDir, 'a.txt'), 'two\n')
-    execFileSync('git', ['add', 'a.txt'], { cwd: originDir, stdio: 'pipe' })
-    execFileSync('git', [...gitArgs, 'commit', '-m', 'second'], { cwd: originDir, stdio: 'pipe' })
+    execFileSync('git', ['add', 'a.txt'], { cwd: originDir, env: gitEnv, stdio: 'pipe' })
+    execFileSync('git', [...gitArgs, 'commit', '--no-verify', '-m', 'second'], {
+      cwd: originDir,
+      env: gitEnv,
+      stdio: 'pipe',
+    })
     const originUrl = pathToFileURL(originDir).href
-    execFileSync('git', ['clone', '--depth=1', originUrl, shallowDir], { stdio: 'pipe' })
-    execFileSync('git', ['clone', originUrl, fullDir], { stdio: 'pipe' })
+    execFileSync('git', ['clone', '--depth=1', originUrl, shallowDir], { env: gitEnv, stdio: 'pipe' })
+    execFileSync('git', ['clone', originUrl, fullDir], { env: gitEnv, stdio: 'pipe' })
 
     const impactedSettings = parseLibraryConfigurationResponse({
       data: {
