@@ -1,6 +1,7 @@
 'use strict'
 
 const { randomUUID } = require('node:crypto')
+const { types } = require('node:util')
 
 const { channel } = require('dc-polyfill')
 
@@ -157,7 +158,8 @@ function evaluateToolCall (ctx) {
 /**
  * Gives an in-process server back each Date of the arguments, which gets the objects themselves and
  * can expect a Date. The ISO text that AI Guard evaluates fully describes a Date, so only a string
- * equal to the ISO text of an exact Date at the same place becomes a Date again.
+ * equal to the canonical ISO text of an exact Date at the same place becomes a Date again. It reads
+ * the time of the Date, and never calls a toJSON of the application again.
  *
  * @param {object} sent The JSON form of the arguments, which this changes.
  * @param {object} args The arguments of the application.
@@ -167,9 +169,8 @@ function restoreDates (sent, args) {
     const value = sent[key]
     const source = args[key]
     if (typeof value === 'string') {
-      if (Object.getPrototypeOf(source ?? {}) === Date.prototype && value === source.toJSON()) {
-        sent[key] = new Date(value)
-      }
+      const time = getDateTime(source)
+      if (time !== undefined && value === new Date(time).toISOString()) sent[key] = new Date(time)
     } else if (
       value !== null && typeof value === 'object' &&
       source !== null && typeof source === 'object' && typeof source.toJSON !== 'function'
@@ -178,6 +179,19 @@ function restoreDates (sent, args) {
       restoreDates(value, source)
     }
   }
+}
+
+/**
+ * Returns the time of an exact Date from its internal value, without its toJSON or other methods.
+ *
+ * @param {unknown} value
+ * @returns {number|undefined} undefined for other values, subclasses and invalid Dates.
+ */
+function getDateTime (value) {
+  if (!types.isDate(value) || Object.getPrototypeOf(value) !== Date.prototype) return
+
+  const time = Date.prototype.getTime.call(value)
+  return Number.isNaN(time) ? undefined : time
 }
 
 module.exports = { enable, disable }
