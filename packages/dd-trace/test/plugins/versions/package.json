@@ -250,6 +250,7 @@
     "sharedb": "8.0.0",
     "sinon": "22.1.0",
     "sqlite3": "6.0.1",
+    "sqs-consumer": "15.0.5",
     "stripe": "23.2.0",
     "tedious": "20.4.4",
     "tinypool": "2.2.0",
