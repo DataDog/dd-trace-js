@@ -195,12 +195,12 @@ function getCiRunScope (env) {
 function getApiRequestCacheScope ({ url, isEvpProxy, evpProxyPrefix } = {}) {
   const normalizedUrl = typeof url === 'string' ? url : url?.href || ''
   const useEvpProxy = Boolean(isEvpProxy)
-  let apiKeyScope = ''
+  let apiKeyHash = ''
   if (!useEvpProxy) {
     const apiKey = getConfig().DD_API_KEY
     if (apiKey !== undefined) {
-      // Derive a domain-separated cache scope tag using the high-entropy API key as an HMAC key.
-      apiKeyScope = createHmac('sha256', String(apiKey))
+      // Derive a domain-separated cache scope digest using the high-entropy API key as an HMAC key.
+      apiKeyHash = createHmac('sha256', String(apiKey))
         .update(CACHE_DIR_PREFIX)
         .digest('hex')
         .slice(0, 16)
@@ -211,7 +211,7 @@ function getApiRequestCacheScope ({ url, isEvpProxy, evpProxyPrefix } = {}) {
     normalizedUrl,
     useEvpProxy,
     evpProxyPrefix || '',
-    apiKeyScope,
+    apiKeyHash,
     getCiRunScope(),
   ]
 }
@@ -837,6 +837,24 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
     setTimeout(poll, delayMs)
   }
 
+  const attemptTakeover = () => {
+    const takeover = tryTakeoverStaleLock(cacheKey, lockPath)
+    if (takeover === 'bypass') {
+      return runBypassFetch(fetchFn, done)
+    }
+    if (takeover === 'contended') {
+      return scheduleNextPoll()
+    }
+
+    const cachedAfterTakeover = readFromCache(cacheKey, cacheTtlMs, validate)
+    if (cachedAfterTakeover) {
+      releaseOwnedLock(takeover.lockPath, takeover.token)
+      return done(null, cachedAfterTakeover.data)
+    }
+
+    return runFetchWithLock(cacheKey, takeover, fetchFn, done)
+  }
+
   const poll = () => {
     const cached = readFromCache(cacheKey, cacheTtlMs, validate)
     if (cached) {
@@ -853,8 +871,13 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
       if (cachedAfterRelease) {
         return done(null, cachedAfterRelease.data)
       }
-      if (fs.existsSync(getTakeoverLockPath(lockPath))) {
+      const takeoverState = inspectLockFile(getTakeoverLockPath(lockPath), TAKEOVER_LOCK_TIMEOUT_MS).state
+      if (takeoverState === 'active' || takeoverState === 'unreadable') {
         return scheduleNextPoll()
+      }
+      if (takeoverState === 'stale') {
+        log.debug('%s takeover lock is stale while main lock is missing, attempting takeover', cacheKey)
+        return attemptTakeover()
       }
       log.debug('%s lock released without cache entry, bypassing cache', cacheKey)
       return runBypassFetch(fetchFn, done)
@@ -862,21 +885,7 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
 
     if (state === 'stale') {
       log.debug('%s lock is stale, attempting takeover', cacheKey)
-      const takeover = tryTakeoverStaleLock(cacheKey, lockPath)
-      if (takeover === 'bypass') {
-        return runBypassFetch(fetchFn, done)
-      }
-      if (takeover === 'contended') {
-        return scheduleNextPoll()
-      }
-
-      const cachedAfterTakeover = readFromCache(cacheKey, cacheTtlMs, validate)
-      if (cachedAfterTakeover) {
-        releaseOwnedLock(takeover.lockPath, takeover.token)
-        return done(null, cachedAfterTakeover.data)
-      }
-
-      return runFetchWithLock(cacheKey, takeover, fetchFn, done)
+      return attemptTakeover()
     }
 
     scheduleNextPoll()

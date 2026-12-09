@@ -766,6 +766,103 @@ describe('ci-visibility/requests/fs-cache', () => {
       sinon.assert.calledOnceWithExactly(onDone, null, { bypassedKey: null })
     })
 
+    it('recovers orphaned .takeover lock when main lock is missing after expiry or dead PID', () => {
+      useFakeClock()
+      const deadPid = 999_998
+      sinon.stub(process, 'kill').callsFake((pid, sig) => {
+        if (pid === deadPid && sig === 0) {
+          throw Object.assign(new Error('no such process'), { code: 'ESRCH' })
+        }
+        return true
+      })
+
+      const fsCache = loadFsCache({
+        fs: {
+          readlinkSync: (target) => {
+            if (target === '/proc/self/ns/pid') return 'pid:[4026531836]'
+            return realFs.readlinkSync(target)
+          },
+        },
+      })
+
+      // Case 1: main lock unlinked and orphaned .takeover expires after 5s (well before 120s deadline)
+      const expiredKey = 'orphaned-takeover-expired'
+      const expiredLockPath = fsCache.getLockPath(expiredKey)
+      const expiredTakeoverPath = `${expiredLockPath}.takeover`
+
+      realFs.writeFileSync(expiredLockPath, JSON.stringify({
+        token: 'holder',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+
+      const expiredFetch = sinon.spy((cacheKey, done) => {
+        fsCache.writeToCache(cacheKey, { recoveredAfterExpiry: true })
+        done(null, { recoveredAfterExpiry: true })
+      })
+      const expiredDone = sinon.spy()
+
+      fsCache.withCache(expiredKey, expiredFetch, expiredDone)
+      sinon.assert.notCalled(expiredFetch)
+
+      // Takeover process acquires .takeover, unlinks main lock, and stalls/dies
+      realFs.writeFileSync(expiredTakeoverPath, JSON.stringify({
+        token: 'orphaned-takeover',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+      realFs.unlinkSync(expiredLockPath)
+
+      // Within the 5s takeover timeout, waiter keeps polling
+      clock.tick(3_000)
+      sinon.assert.notCalled(expiredFetch)
+
+      // Once .takeover passes 5_000ms, waiter recovers takeover instead of stalling to 120s
+      clock.tick(3_000)
+      sinon.assert.calledOnce(expiredFetch)
+      assert.strictEqual(expiredFetch.firstCall.args[0], expiredKey)
+      sinon.assert.calledOnceWithExactly(expiredDone, null, { recoveredAfterExpiry: true })
+      assert.strictEqual(realFs.existsSync(expiredTakeoverPath), false)
+
+      // Case 2: main lock unlinked and orphaned .takeover belongs to a dead PID -> immediate recovery
+      const deadKey = 'orphaned-takeover-dead-pid'
+      const deadLockPath = fsCache.getLockPath(deadKey)
+      const deadTakeoverPath = `${deadLockPath}.takeover`
+
+      realFs.writeFileSync(deadLockPath, JSON.stringify({
+        token: 'holder',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+
+      const deadFetch = sinon.spy((cacheKey, done) => {
+        fsCache.writeToCache(cacheKey, { recoveredDeadTakeover: true })
+        done(null, { recoveredDeadTakeover: true })
+      })
+      const deadDone = sinon.spy()
+
+      fsCache.withCache(deadKey, deadFetch, deadDone)
+      sinon.assert.notCalled(deadFetch)
+
+      realFs.writeFileSync(deadTakeoverPath, JSON.stringify({
+        token: 'dead-takeover',
+        pid: deadPid,
+        host: os.hostname(),
+        ns: process.platform === 'linux' ? 'pid:[4026531836]' : undefined,
+        timestamp: Date.now(),
+      }))
+      realFs.unlinkSync(deadLockPath)
+
+      clock.tick(50)
+      sinon.assert.calledOnce(deadFetch)
+      assert.strictEqual(deadFetch.firstCall.args[0], deadKey)
+      sinon.assert.calledOnceWithExactly(deadDone, null, { recoveredDeadTakeover: true })
+      assert.strictEqual(realFs.existsSync(deadTakeoverPath), false)
+    })
+
     it('uses fast adaptive polling for cache hits and monotonic deadline immune to clock jumps', () => {
       useFakeClock()
       const fsCache = loadFsCache()
