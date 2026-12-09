@@ -672,6 +672,9 @@ class Config extends ConfigBase {
       TEST_OPTIMIZATION_WORKER_EXPORTERS.has(this.tracing.DD_TRACE_EXPERIMENTAL_EXPORTER)
     if (isTestOptimizationWorker) {
       setAndTrack(this, 'telemetry.DD_INSTRUMENTATION_TELEMETRY_ENABLED', false)
+      if (!trackedConfigOrigins.has('DD_CRASHTRACKING_ENABLED')) {
+        setAndTrack(this, 'DD_CRASHTRACKING_ENABLED', false)
+      }
     }
 
     if (this.DD_AGENTLESS_ENABLED) {
