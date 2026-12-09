@@ -3,8 +3,6 @@
 # @see https://github.com/DataDog/benchmarking-platform-tools/blob/main/images/templates/gitlab/build-ci-images.template.yml
 include:
   - project: 'DataDog/benchmarking-platform-tools'
-    # TODO: drop this ref once content addressing reaches the default branch.
-    ref: 'brian.marks/autobump-ci-images'
     file: 'images/templates/gitlab/build-ci-images.template.yml'
 
 variables:
