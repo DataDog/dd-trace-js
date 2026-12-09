@@ -14,6 +14,7 @@ const { DataStreamsWriter } = require('./writer')
 const { getAmqpMessageSize, getHeadersSize, getMessageSize, getSizeOrZero, PATHWAY_FIELD_BYTES } = require('./size')
 const { SchemaBuilder } = require('./schemas/schema_builder')
 const { SchemaSampler } = require('./schemas/schema_sampler')
+const { TxnTracker } = require('./txn')
 
 // Parent hashes come from inbound headers, so without a bound a caller can grow a bucket without limit.
 const MAX_CHECKPOINTS_PER_BUCKET = 2000
@@ -223,6 +224,11 @@ class DataStreamsProcessor {
     version,
     service,
     flushInterval,
+    DD_DATA_STREAMS_TXN_ENABLED: txnEnabled,
+    DD_DATA_STREAMS_TXN_SAMPLE_RATE: txnSampleRate,
+    DD_DATA_STREAMS_TXN_ROTATE_SECONDS: txnRotateSeconds,
+    DD_DATA_STREAMS_TXN_MAX_PER_SECOND: txnMaxPerSecond,
+    DD_DATA_STREAMS_TXN_ATTRIBUTES: txnAttributes,
   } = {}) {
     this.writer = new DataStreamsWriter({
       hostname,
@@ -241,6 +247,15 @@ class DataStreamsProcessor {
     this.flushInterval = flushInterval
     this._schemaSamplers = {}
     this._checkpointRegistry = new CheckpointRegistry()
+    /** @type {TxnTracker | undefined} */
+    this._txn = txnEnabled
+      ? new TxnTracker({
+        sampleRate: txnSampleRate,
+        rotateSeconds: txnRotateSeconds,
+        maxPerSecond: txnMaxPerSecond,
+        attributes: txnAttributes ?? [],
+      })
+      : undefined
 
     // `flushInterval === 0` is the "flush on write" sentinel the trace exporter already honors
     // (agent exporter `export()`); a background timer of `0` would instead fire on every event-loop
@@ -279,7 +294,8 @@ class DataStreamsProcessor {
 
   onInterval () {
     const { Stats } = this._serializeBuckets()
-    if (Stats.length === 0) return
+    const txn = this._txn?.hasRecords ? this._txn.drain() : undefined
+    if (Stats.length === 0 && txn === undefined) return
 
     const payload = {
       Env: this.env,
@@ -295,6 +311,8 @@ class DataStreamsProcessor {
     if (propagationHash.isEnabled() && processTags.serialized) {
       payload.ProcessTags = processTags.serialized.split(',')
     }
+
+    if (txn !== undefined) Object.assign(payload, txn)
 
     this.writer.flush(payload)
   }
@@ -332,9 +350,10 @@ class DataStreamsProcessor {
    * @param {number} [pathwayContextSize] Bytes the pathway context adds to an outbound payload.
    *   Most producers size their payload before this call hands them the context to inject, so they
    *   cannot measure it and take the default estimate. Pass `0` to report the payload alone.
+   * @param {object} [carrier] HTTP headers or the Kafka message, read for transaction attributes.
    * @returns {object|undefined}
    */
-  setCheckpoint (edgeTags, span, ctx, payloadSize = 0, pathwayContextSize = PATHWAY_FIELD_BYTES) {
+  setCheckpoint (edgeTags, span, ctx, payloadSize = 0, pathwayContextSize = PATHWAY_FIELD_BYTES, carrier) {
     if (!this.enabled) return
     const nowNs = Date.now() * 1e6
     const direction = edgeTags[0]
@@ -343,6 +362,10 @@ class DataStreamsProcessor {
     let parentHash = ENTRY_PARENT_HASH
     let closestOppositeDirectionHash = ENTRY_PARENT_HASH
     let closestOppositeDirectionEdgeStart = nowNs
+    // Transaction state follows the parent hash: a same-direction checkpoint continues from the closest
+    // opposite-direction one, so sibling produces do not inherit each other's state.
+    let parentTxn
+    let closestOppositeDirectionTxn
     if (ctx == null) {
       log.debug('Setting DSM Checkpoint with empty parent context.')
     } else {
@@ -351,7 +374,9 @@ class DataStreamsProcessor {
       parentHash = ctx.hash
       closestOppositeDirectionHash = ctx.closestOppositeDirectionHash || ENTRY_PARENT_HASH
       closestOppositeDirectionEdgeStart = ctx.closestOppositeDirectionEdgeStart || nowNs
+      closestOppositeDirectionTxn = ctx.closestOppositeDirectionTxn
       if (direction === ctx.previousDirection) {
+        parentTxn = ctx.closestOppositeDirectionTxn
         parentHash = ctx.closestOppositeDirectionHash
         if (parentHash === ENTRY_PARENT_HASH) {
           // if the closest hash from opposite direction is the entry hash, that means
@@ -363,8 +388,10 @@ class DataStreamsProcessor {
           edgeStartNs = ctx.closestOppositeDirectionEdgeStart
         }
       } else {
+        parentTxn = ctx.txn
         closestOppositeDirectionHash = parentHash
         closestOppositeDirectionEdgeStart = edgeStartNs
+        closestOppositeDirectionTxn = ctx.txn
       }
       log.debug(
         'Setting DSM Checkpoint from extracted parent context with hash: %s and edge tags: %s',
@@ -388,6 +415,22 @@ class DataStreamsProcessor {
       previousDirection: direction,
       closestOppositeDirectionHash,
       closestOppositeDirectionEdgeStart,
+    }
+    if (this._txn !== undefined) {
+      dataStreamsContext.closestOppositeDirectionTxn = closestOppositeDirectionTxn
+      const txn = this._txn.onCheckpoint({
+        parent: parentTxn,
+        isOrigin: parentHash === ENTRY_PARENT_HASH,
+        hash,
+        parentHash,
+        edgeTags,
+        edgeLatencyNs,
+        pathwayLatencyNs,
+        nowNs,
+        carrier,
+        span,
+      })
+      if (txn !== undefined) dataStreamsContext.txn = txn
     }
     if (direction === 'direction:out') {
       payloadSize += pathwayContextSize

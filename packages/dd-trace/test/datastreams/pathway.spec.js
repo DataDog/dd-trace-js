@@ -86,6 +86,39 @@ describe('encoding', () => {
     })
   })
 
+  describe('transaction extension', () => {
+    const base = {
+      hash: Buffer.from('67b0b35e65c0acfa', 'hex'),
+      pathwayStartNs: 1685673482722000000,
+      edgeStartNs: 1685673506404000000,
+    }
+    const txn = { flags: 3, trailId: Buffer.from('0011223344556677', 'hex'), ruleId: 9, hops: [0, 15, 1200] }
+
+    it('appends the extension after the 20 fixed bytes and round-trips it', () => {
+      const carrier = DsmPathwayCodec.encode({ ...base, txn })
+      const wire = Buffer.from(carrier['dd-pathway-ctx-base64'], 'base64')
+
+      assert.deepStrictEqual(wire.subarray(0, 20), Buffer.from('Z7CzXmXArPrE58Cfj2LI2cOfj2I=', 'base64'))
+      assert.strictEqual(wire[20], 0xD5)
+      assert.deepStrictEqual(DsmPathwayCodec.decode(carrier), { ...base, txn })
+    })
+
+    it('decodes a 20-byte context without transaction state', () => {
+      const decoded = DsmPathwayCodec.decode({ 'dd-pathway-ctx-base64': 'Z7CzXmXArPrE58Cfj2LI2cOfj2I=' })
+
+      assert.deepStrictEqual(decoded, base)
+    })
+
+    it('keeps the base context when the extension is not one it understands', () => {
+      const wire = Buffer.concat([
+        Buffer.from('Z7CzXmXArPrE58Cfj2LI2cOfj2I=', 'base64'),
+        Buffer.from('d502030405060708090a0b0c0d0e0f', 'hex'),
+      ])
+
+      assert.deepStrictEqual(DsmPathwayCodec.decode({ 'dd-pathway-ctx-base64': wire.toString('base64') }), base)
+    })
+  })
+
   it('rejects a truncated pathway hash or timestamp', () => {
     const wire = Buffer.from('Z7CzXmXArPrE58Cfj2LI2cOfj2I=', 'base64')
 

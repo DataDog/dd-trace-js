@@ -926,6 +926,46 @@
         "default": "true"
       }
     ],
+    "DD_DATA_STREAMS_TXN_ATTRIBUTES": [
+      {
+        "implementation": "A",
+        "type": "array",
+        "default": null,
+        "description": "Attribute keys reported with DSM transaction records: http.header.<name>, kafka.key or kafka.header.<name>."
+      }
+    ],
+    "DD_DATA_STREAMS_TXN_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "false",
+        "description": "Enables DSM transaction discovery: rotating samples of messages with per-hop latencies, and watch rules from Remote Config."
+      }
+    ],
+    "DD_DATA_STREAMS_TXN_MAX_PER_SECOND": [
+      {
+        "implementation": "A",
+        "type": "int",
+        "default": "50",
+        "description": "Upper bound on DSM transaction origins sampled per second per process."
+      }
+    ],
+    "DD_DATA_STREAMS_TXN_ROTATE_SECONDS": [
+      {
+        "implementation": "A",
+        "type": "decimal",
+        "default": "5",
+        "description": "Each DSM pathway origin is sampled at least once per this many seconds."
+      }
+    ],
+    "DD_DATA_STREAMS_TXN_SAMPLE_RATE": [
+      {
+        "implementation": "A",
+        "type": "decimal",
+        "default": "0.05",
+        "description": "Share of DSM pathway origins sampled for transaction discovery, from 0 to 1."
+      }
+    ],
     "DD_DBM_INJECT_SQL_BASEHASH": [
       {
         "implementation": "A",

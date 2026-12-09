@@ -19,7 +19,7 @@ const SERVER_EDGE_TAGS = prepareHttpEdgeTags('direction:in')
  * @returns {object | undefined}
  */
 function setHttpClientCheckpoint (tracer, span, parentContext, headers) {
-  const ctx = tracer._dataStreamsProcessor.setCheckpoint(CLIENT_EDGE_TAGS, span, parentContext, 0, 0)
+  const ctx = tracer._dataStreamsProcessor.setCheckpoint(CLIENT_EDGE_TAGS, span, parentContext, 0, 0, headers)
   DsmPathwayCodec.encode(ctx, headers)
   return ctx
 }
@@ -34,7 +34,7 @@ function setHttpClientCheckpoint (tracer, span, parentContext, headers) {
  */
 function setHttpServerCheckpoint (tracer, span, headers) {
   const parentContext = DsmPathwayCodec.decode(headers)
-  return tracer._dataStreamsProcessor.setCheckpoint(SERVER_EDGE_TAGS, span, parentContext, 0, 0)
+  return tracer._dataStreamsProcessor.setCheckpoint(SERVER_EDGE_TAGS, span, parentContext, 0, 0, headers)
 }
 
 /**

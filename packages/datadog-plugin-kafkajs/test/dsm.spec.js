@@ -16,6 +16,7 @@ const { computePathwayHash } = require('../../dd-trace/src/datastreams/pathway')
 const { ENTRY_PARENT_HASH, DataStreamsProcessor } = require('../../dd-trace/src/datastreams/processor')
 const processTags = require('../../dd-trace/src/process-tags')
 const propagationHash = require('../../dd-trace/src/propagation-hash')
+const { FLAG_TRACKED, setRules } = require('../../dd-trace/src/datastreams/txn')
 const { assertObjectContains } = require('../../../integration-tests/helpers')
 const { createTopicWithRetry } = require('./helpers')
 
@@ -202,6 +203,53 @@ describe('Plugin', () => {
             } finally {
               recordCheckpointSpy.restore()
             }
+          })
+        })
+
+        describe('transaction watch rules', () => {
+          let consumer
+          let setCheckpointSpy
+
+          beforeEach(async () => {
+            await agent.close()
+            process.env.DD_DATA_STREAMS_TXN_ENABLED = 'true'
+            tracer = await agent.load('kafkajs')
+            tracer.init()
+            tracer.use('kafkajs', { dsmEnabled: true })
+            setRules('test', [{ id: 5, attribute: 'kafka.key', op: 'eq', value: 'watched' }])
+            consumer = kafka.consumer({ groupId: 'test-group' })
+            await consumer.connect()
+            await consumer.subscribe({ topic: testTopic, fromBeginning: true })
+            setCheckpointSpy = sinon.spy(DataStreamsProcessor.prototype, 'setCheckpoint')
+          })
+
+          afterEach(async () => {
+            setCheckpointSpy.restore()
+            setRules('test', undefined)
+            delete process.env.DD_DATA_STREAMS_TXN_ENABLED
+            await consumer.disconnect()
+          })
+
+          it('tracks a message whose key matches from produce to consume', async () => {
+            const consumed = new Promise(resolve => {
+              let count = 0
+              consumer.run({ eachMessage: async () => { if (++count === 2) resolve() } })
+            })
+
+            await sendMessages(kafka, testTopic, [{ key: 'watched', value: 'a' }, { key: 'other', value: 'b' }])
+            await consumed
+
+            const calls = setCheckpointSpy.getCalls()
+            const byKey = (direction, key) => calls.find(call =>
+              call.args[0][0] === `direction:${direction}` && String(call.args[5]?.key) === key
+            ).returnValue
+            const produced = byKey('out', 'watched')
+            const received = byKey('in', 'watched')
+            assert.strictEqual(produced.txn.flags & FLAG_TRACKED, FLAG_TRACKED)
+            assert.strictEqual(received.txn.ruleId, 5)
+            assert.deepStrictEqual(received.txn.trailId, produced.txn.trailId)
+            assert.strictEqual(received.txn.hops.length, 2)
+            assert.strictEqual((byKey('in', 'other').txn?.flags ?? 0) & FLAG_TRACKED, 0)
           })
         })
 

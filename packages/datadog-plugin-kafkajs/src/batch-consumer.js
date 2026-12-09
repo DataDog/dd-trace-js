@@ -44,7 +44,7 @@ class KafkajsBatchConsumerPlugin extends ConsumerPlugin {
       if (clusterId) {
         edgeTags.push(`kafka_cluster_id:${clusterId}`)
       }
-      this.tracer.setCheckpoint(edgeTags, null, payloadSize)
+      this.tracer.setCheckpoint(edgeTags, null, payloadSize, undefined, message)
     }
 
     return ctx.currentStore

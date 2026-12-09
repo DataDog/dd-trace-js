@@ -85,10 +85,11 @@ class DatadogTracer extends Tracer {
    * @param {import('./opentracing/span')|null} span
    * @param {number} [payloadSize]
    * @param {number} [pathwayContextSize] See `DataStreamsProcessor#setCheckpoint`.
+   * @param {object} [carrier] See `DataStreamsProcessor#setCheckpoint`.
    * @returns {object|undefined}
    */
-  setCheckpoint (edgeTags, span, payloadSize = 0, pathwayContextSize) {
-    return this._dataStreamsManager.setCheckpoint(edgeTags, span, payloadSize, pathwayContextSize)
+  setCheckpoint (edgeTags, span, payloadSize = 0, pathwayContextSize, carrier) {
+    return this._dataStreamsManager.setCheckpoint(edgeTags, span, payloadSize, pathwayContextSize, carrier)
   }
 
   decodeDataStreamsContext (carrier) {

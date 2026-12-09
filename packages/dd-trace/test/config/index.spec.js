@@ -398,6 +398,39 @@ describe('Config', () => {
     })
   })
 
+  describe('DD_DATA_STREAMS_TXN_*', () => {
+    it('defaults to disabled, with 5% sampling every 5 seconds and at most 50 per second', () => {
+      const config = getConfig()
+
+      assert.strictEqual(config.DD_DATA_STREAMS_TXN_ENABLED, false)
+      assert.strictEqual(config.DD_DATA_STREAMS_TXN_SAMPLE_RATE, 0.05)
+      assert.strictEqual(config.DD_DATA_STREAMS_TXN_ROTATE_SECONDS, 5)
+      assert.strictEqual(config.DD_DATA_STREAMS_TXN_MAX_PER_SECOND, 50)
+      assertConfigUpdateContains(updateConfig.firstCall.args[0], [
+        { name: 'DD_DATA_STREAMS_TXN_ENABLED', value: false, origin: 'default' },
+      ])
+    })
+
+    it('reads every option from the environment', () => {
+      process.env.DD_DATA_STREAMS_TXN_ENABLED = 'true'
+      process.env.DD_DATA_STREAMS_TXN_SAMPLE_RATE = '0.2'
+      process.env.DD_DATA_STREAMS_TXN_ROTATE_SECONDS = '2.5'
+      process.env.DD_DATA_STREAMS_TXN_MAX_PER_SECOND = '7'
+      process.env.DD_DATA_STREAMS_TXN_ATTRIBUTES = 'http.header.x-merchant-id, kafka.key'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.DD_DATA_STREAMS_TXN_ENABLED, true)
+      assert.strictEqual(config.DD_DATA_STREAMS_TXN_SAMPLE_RATE, 0.2)
+      assert.strictEqual(config.DD_DATA_STREAMS_TXN_ROTATE_SECONDS, 2.5)
+      assert.strictEqual(config.DD_DATA_STREAMS_TXN_MAX_PER_SECOND, 7)
+      assert.deepStrictEqual(config.DD_DATA_STREAMS_TXN_ATTRIBUTES, ['http.header.x-merchant-id', 'kafka.key'])
+      assertConfigUpdateContains(updateConfig.firstCall.args[0], [
+        { name: 'DD_DATA_STREAMS_TXN_ENABLED', value: true, origin: 'env_var' },
+      ])
+    })
+  })
+
   describe('DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED', () => {
     it('defaults to true', () => {
       const config = getConfig()

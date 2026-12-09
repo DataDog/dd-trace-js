@@ -13,11 +13,12 @@ class DataStreamsManager {
    * @param {import('../opentracing/span')|null} span
    * @param {number} [payloadSize]
    * @param {number} [pathwayContextSize] See `DataStreamsProcessor#setCheckpoint`.
+   * @param {object} [carrier] See `DataStreamsProcessor#setCheckpoint`.
    * @returns {object|undefined}
    */
-  setCheckpoint (edgeTags, span, payloadSize = 0, pathwayContextSize) {
+  setCheckpoint (edgeTags, span, payloadSize = 0, pathwayContextSize, carrier) {
     const ctx = this._dataStreamsProcessor.setCheckpoint(
-      edgeTags, span, DataStreamsContext.getDataStreamsContext(), payloadSize, pathwayContextSize
+      edgeTags, span, DataStreamsContext.getDataStreamsContext(), payloadSize, pathwayContextSize, carrier
     )
     DataStreamsContext.setDataStreamsContext(ctx)
     return ctx
