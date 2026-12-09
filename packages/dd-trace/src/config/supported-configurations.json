@@ -4335,7 +4335,7 @@
     ],
     "DD_TRACE_STARTUP_LOGS_OUTPUT": [
       {
-        "implementation": "C",
+        "implementation": "A",
         "type": "string",
         "allowed": "stderr|stdout|stderr-json",
         "transform": "toLowerCase",
