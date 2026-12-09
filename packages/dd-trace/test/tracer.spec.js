@@ -872,6 +872,8 @@ describe('Tracer', () => {
     })
 
     it('should skip storing service discovery metadata when Test Optimization is enabled', () => {
+      process.env.DD_TRACE_OTEL_CTX_ENABLED = 'false'
+
       const storeConfig = sinon.stub()
       const freshGetConfig = proxyquire('../src/config', {})
       const PatchedTracer = proxyquire('../src/tracer', {
