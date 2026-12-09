@@ -611,6 +611,130 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(stalePruneFetch.firstCall.args[0], stalePruneKey)
       sinon.assert.calledOnceWithExactly(stalePruneDone, null, { recoveredPruneLock: true })
     })
+
+    it('rotates the pruning cursor so expired files beyond the 200-entry window are pruned', () => {
+      useFakeClock()
+      const freshNames = Array.from({ length: 204 }, (_, idx) => `dd-fresh-${String(idx).padStart(3, '0')}.json`)
+      const expiredTailName = 'dd-expired-tail.json'
+      const orderedEntries = [...freshNames.slice(0, 200), expiredTailName, ...freshNames.slice(200)]
+
+      const randomStub = sinon.stub(Math, 'random').returns(0)
+      try {
+        const fsCache = loadFsCache({
+          fs: {
+            readdirSync: () => orderedEntries,
+          },
+        })
+
+        const cacheDir = fsCache.getCacheDir()
+        realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+        const nowSec = Math.floor(Date.now() / 1000)
+        const expiredTailPath = path.join(cacheDir, expiredTailName)
+        realFs.writeFileSync(
+          expiredTailPath,
+          JSON.stringify({ timestamp: Date.now() - 4_000_000, data: { old: true } }),
+          'utf8'
+        )
+        realFs.utimesSync(expiredTailPath, nowSec - 4000, nowSec - 4000)
+
+        // Pass 1 starts at index 0 and scans 0..199, leaving index 200 untouched
+        fsCache.writeToCache('trigger-cursor-1', { ok: true })
+        assert.strictEqual(realFs.existsSync(expiredTailPath), true)
+
+        // Pass 2 advances the cursor to index 200 and prunes the expired tail entry
+        clock.tick(5 * 60 * 1000 + 1)
+        fsCache.writeToCache('trigger-cursor-2', { ok: true })
+        assert.strictEqual(realFs.existsSync(expiredTailPath), false)
+
+        // A fresh process picks a random initial offset so tail entries can be pruned on the first pass
+        randomStub.returns(0.98)
+        const secondCache = loadFsCache({
+          fs: {
+            readdirSync: () => orderedEntries,
+          },
+        })
+        const nowSec2 = Math.floor(Date.now() / 1000)
+        realFs.writeFileSync(
+          expiredTailPath,
+          JSON.stringify({ timestamp: Date.now() - 4_000_000, data: { old: true } }),
+          'utf8'
+        )
+        realFs.utimesSync(expiredTailPath, nowSec2 - 4000, nowSec2 - 4000)
+
+        secondCache.writeToCache('trigger-random-start', { ok: true })
+        assert.strictEqual(realFs.existsSync(expiredTailPath), false)
+      } finally {
+        randomStub.restore()
+      }
+    })
+
+    it('prevents a stalled owner from unlinking or refreshing an expired lock while a takeover is active', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+
+      // Case 1: stalled owner wakes up while pruner/takeover holds the takeover marker -> must NOT unlink lock
+      const contendedKey = 'stalled-owner-contended'
+      const contendedLockPath = fsCache.getLockPath(contendedKey)
+      let completeContendedFetch
+      const contendedDone = sinon.spy()
+
+      fsCache.withCache(
+        contendedKey,
+        (cacheKey, done) => {
+          completeContendedFetch = () => done(null, { stalled: true })
+        },
+        contendedDone
+      )
+      const originalLockContent = realFs.readFileSync(contendedLockPath, 'utf8')
+
+      // Simulate process freeze past CACHE_LOCK_TIMEOUT_MS without prior heartbeats firing
+      clock.setSystemTime(Date.now() + 250_000)
+
+      // Heartbeat firing after expiry must stop without refreshing the expired lock
+      clock.tick(30_000)
+      assert.strictEqual(realFs.readFileSync(contendedLockPath, 'utf8'), originalLockContent)
+
+      // Active takeover marker held by pruning or stale-lock takeover
+      const takeoverPath = `${contendedLockPath}.takeover.${staleLockId(originalLockContent)}.0`
+      realFs.writeFileSync(takeoverPath, JSON.stringify({
+        token: 'pruner-takeover',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }), 'utf8')
+
+      // Stalled owner completes and attempts release: must NOT unlink lockPath while takeover marker is active
+      completeContendedFetch()
+      sinon.assert.calledOnceWithExactly(contendedDone, null, { stalled: true })
+      assert.strictEqual(realFs.existsSync(contendedLockPath), true)
+      assert.strictEqual(realFs.readFileSync(contendedLockPath, 'utf8'), originalLockContent)
+      realFs.unlinkSync(takeoverPath)
+
+      // Case 2: stalled owner wakes up with NO active takeover -> serializes removal via takeover and cleans up
+      const uncontendedKey = 'stalled-owner-uncontended'
+      const uncontendedLockPath = fsCache.getLockPath(uncontendedKey)
+      let completeUncontendedFetch
+      const uncontendedDone = sinon.spy()
+
+      fsCache.withCache(
+        uncontendedKey,
+        (cacheKey, done) => {
+          completeUncontendedFetch = () => done(null, { cleaned: true })
+        },
+        uncontendedDone
+      )
+      const uncontendedContent = realFs.readFileSync(uncontendedLockPath, 'utf8')
+
+      clock.setSystemTime(Date.now() + 250_000)
+      completeUncontendedFetch()
+
+      sinon.assert.calledOnceWithExactly(uncontendedDone, null, { cleaned: true })
+      assert.strictEqual(realFs.existsSync(uncontendedLockPath), false)
+      assert.strictEqual(
+        realFs.existsSync(`${uncontendedLockPath}.takeover.${staleLockId(uncontendedContent)}.0`),
+        false
+      )
+    })
   })
 
   describe('atomic locks, token ownership, and crash recovery', () => {

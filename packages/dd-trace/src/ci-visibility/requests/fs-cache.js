@@ -48,6 +48,7 @@ const inFlightRequests = new Map()
 const activeLocks = new Map()
 let exitCleanupRegistered = false
 let lastPruneTimeMs
+let pruneCursor
 
 /**
  * Returns the Linux PID namespace identifier so PID liveness checks never cross containers
@@ -451,8 +452,15 @@ function pruneCacheDir (dir, excludeBasename) {
     const entries = fs.readdirSync(dir)
     const now = Date.now()
     const limit = Math.min(entries.length, MAX_PRUNE_ENTRIES)
+    let start = 0
+    if (entries.length > limit) {
+      start = pruneCursor === undefined
+        ? Math.floor(Math.random() * entries.length)
+        : pruneCursor % entries.length
+      pruneCursor = (start + limit) % entries.length
+    }
     for (let i = 0; i < limit; i++) {
-      const name = entries[i]
+      const name = entries[(start + i) % entries.length]
       if (!name.startsWith('dd-') || name === excludeBasename) continue
 
       let kind
@@ -685,34 +693,78 @@ function acquireLockFile (lockPath, token, purpose) {
 
 /**
  * Checks whether `lockPath` currently holds a lock owned by `token`, distinguishing
- * transient read errors (`EACCES`, `EPERM`, `EBUSY`) from confirmed loss of ownership.
+ * transient read errors (`EACCES`, `EPERM`, `EBUSY`) from confirmed loss of ownership
+ * and reporting whether the lock is close to or past its staleness threshold.
  *
  * @param {string} lockPath
  * @param {string} token
- * @returns {'owned' | 'not-owned' | 'unreadable'}
+ * @param {number} [timeoutMs]
+ * @returns {{ state: 'owned' | 'not-owned' | 'unreadable', nearExpiry?: boolean, staleId?: string }}
  */
-function checkLockOwnership (lockPath, token) {
+function inspectOwnedLock (lockPath, token, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
+  let content
   try {
-    const content = fs.readFileSync(lockPath, 'utf8')
-    const lock = parseLockContent(content)
-    return lock?.token === token ? 'owned' : 'not-owned'
+    content = fs.readFileSync(lockPath, 'utf8')
   } catch (err) {
     if (TRANSIENT_LOCK_READ_CODES.has(err.code)) {
-      return 'unreadable'
+      return { state: 'unreadable' }
     }
-    return 'not-owned'
+    return { state: 'not-owned' }
   }
+
+  const lock = parseLockContent(content)
+  if (lock?.token !== token) {
+    return { state: 'not-owned' }
+  }
+
+  const effectiveTimeoutMs = lock.purpose === PRUNE_LOCK_PURPOSE
+    ? Math.min(timeoutMs, TAKEOVER_LOCK_TIMEOUT_MS)
+    : timeoutMs
+  const safeLeaseWindowMs = effectiveTimeoutMs > TAKEOVER_LOCK_TIMEOUT_MS
+    ? effectiveTimeoutMs - TAKEOVER_LOCK_TIMEOUT_MS
+    : Math.floor(effectiveTimeoutMs / 2)
+  const now = Date.now()
+  const nearExpiry = !isValidTimestamp(lock.timestamp, now) || now - lock.timestamp >= safeLeaseWindowMs
+  return { state: 'owned', nearExpiry, staleId: getStaleLockId(content) }
 }
 
 /**
- * Releases a lock file only if it is still owned by `token`.
+ * Releases a lock file only if it is still owned by `token`. If the lock is close to or
+ * past expiry, coordinates removal through `withTakeoverLock` so a stalled owner cannot
+ * race stale-lock pruning or takeover and expose a replacement lock to deletion.
  *
  * @param {string} lockPath
  * @param {string} token
+ * @param {number} [timeoutMs]
  */
-function releaseOwnedLock (lockPath, token) {
-  if (checkLockOwnership(lockPath, token) !== 'owned') {
+function releaseOwnedLock (lockPath, token, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
+  const ownership = inspectOwnedLock(lockPath, token, timeoutMs)
+  if (ownership.state !== 'owned') {
     return false
+  }
+  if (ownership.nearExpiry && ownership.staleId && !lockPath.includes(TAKEOVER_MARKER_INFIX)) {
+    let released = false
+    withTakeoverLock(lockPath, ownership.staleId, (takeoverDeadline, markRemoved) => {
+      const current = inspectOwnedLock(lockPath, token, timeoutMs)
+      if (
+        current.state !== 'owned' ||
+        current.staleId !== ownership.staleId ||
+        monotonicNowMs() >= takeoverDeadline
+      ) {
+        return
+      }
+      try {
+        fs.unlinkSync(lockPath)
+        markRemoved()
+        released = true
+      } catch (err) {
+        if (err.code === 'ENOENT') {
+          markRemoved()
+          released = true
+        }
+      }
+    })
+    return released
   }
   try {
     fs.unlinkSync(lockPath)
@@ -723,24 +775,28 @@ function releaseOwnedLock (lockPath, token) {
 }
 
 /**
- * Updates the lock file timestamp only while this process still owns `token`.
+ * Updates the lock file timestamp only while this process still owns `token` within its
+ * active lease window.
  *
  * @param {string} lockPath
  * @param {string} token
  */
 function touchOwnedLock (lockPath, token) {
-  const ownership = checkLockOwnership(lockPath, token)
-  if (ownership !== 'owned') {
-    return ownership === 'unreadable'
+  const ownership = inspectOwnedLock(lockPath, token)
+  if (ownership.state !== 'owned') {
+    return ownership.state === 'unreadable'
+  }
+  if (ownership.nearExpiry) {
+    return false
   }
 
   const tmpPath = `${lockPath}.tmp.${process.pid}.${randomUUID()}`
   try {
     fs.writeFileSync(tmpPath, serializeLock(token), { encoding: 'utf8', mode: 0o600 })
-    const ownershipBeforeRename = checkLockOwnership(lockPath, token)
-    if (ownershipBeforeRename !== 'owned') {
+    const ownershipBeforeRename = inspectOwnedLock(lockPath, token)
+    if (ownershipBeforeRename.state !== 'owned' || ownershipBeforeRename.nearExpiry) {
       try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
-      return ownershipBeforeRename === 'unreadable'
+      return ownershipBeforeRename.state === 'unreadable'
     }
     renameAtomic(tmpPath, lockPath)
     return true
@@ -934,7 +990,7 @@ function withTakeoverLock (lockPath, staleId, fn) {
       completed = true
     })
   } finally {
-    releaseOwnedLock(takeoverPath, takeoverToken)
+    releaseOwnedLock(takeoverPath, takeoverToken, TAKEOVER_LOCK_TIMEOUT_MS)
     if (completed) {
       // Safe to remove dead prior generations only after `lockPath` no longer matches `staleId`.
       for (let gen = 0; gen < nextGen; gen++) {

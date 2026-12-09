@@ -446,13 +446,11 @@ class CiVisibilityExporter extends BufferingExporter {
       //   - Filesystem cache hit: no upload was started in this process, so `_applyCachedSettings`
       //     resolves the git promise locally (starting an upload only if the cached config still
       //     requires git and we lack valid cached skippable suites).
-      let liveFetchStarted = false
       const fsCacheKey = buildSettingsCacheKey(configuration)
       const fetchSettings = (activeCacheKey, done) => {
-        liveFetchStarted = true
         this._fetchLibraryConfigurationFromBackend(configuration, repositoryUrl, activeCacheKey, done)
       }
-      const applySettings = (err, libraryConfig) => {
+      const applySettings = (err, libraryConfig, liveFetchOwner) => {
         /**
          * **Important**: this._libraryConfig remains empty in testing frameworks
          * where the tests run in a subprocess, like Jest,
@@ -461,19 +459,28 @@ class CiVisibilityExporter extends BufferingExporter {
         if (err) {
           return callback(err, {})
         }
-        if (liveFetchStarted) {
-          // Live fetch: the git upload was already started and resolves
-          // `_gitUploadPromise` itself. Do not call `_resolveGit()`.
+        if (liveFetchOwner === this) {
+          // Live fetch (including coalesced calls on this exporter): the git upload was already
+          // started and resolves `_gitUploadPromise` itself. Do not call `_resolveGit()`.
           writeSettingsToCache(libraryConfig)
           this._libraryConfig = this.filterConfiguration(libraryConfig)
           this._recordDynamicAtrTelemetry()
           return callback(null, this._libraryConfig)
         }
-        // Filesystem cache hit: no git upload was started in this process.
+        // Filesystem cache hit (or coalesced onto another exporter's live fetch):
+        // no git upload was started on this exporter yet.
         if (!isValidCachedSettings(libraryConfig)) {
           return fetchSettings(null, applySettings)
         }
-        this._applyCachedSettings(libraryConfig, configuration, repositoryUrl, true, callback)
+        const shouldRecordSettingsTelemetry = liveFetchOwner === undefined
+        this._applyCachedSettings(
+          libraryConfig,
+          configuration,
+          repositoryUrl,
+          true,
+          callback,
+          shouldRecordSettingsTelemetry
+        )
       }
       if (!configuration.isEvpProxy && getConfig().DD_API_KEY === undefined) {
         return fetchSettings(null, applySettings)
@@ -515,11 +522,19 @@ class CiVisibilityExporter extends BufferingExporter {
    * @param {string} repositoryUrl - Repository URL for git metadata upload.
    * @param {boolean} isFilesystemCache - Whether settings came from the cross-process cache.
    * @param {Function} callback - Completion callback.
+   * @param {boolean} [shouldRecordSettingsTelemetry] - Whether to record settings-response telemetry.
    */
-  _applyCachedSettings (settings, configuration, repositoryUrl, isFilesystemCache, callback) {
+  _applyCachedSettings (
+    settings,
+    configuration,
+    repositoryUrl,
+    isFilesystemCache,
+    callback,
+    shouldRecordSettingsTelemetry = isFilesystemCache
+  ) {
     this.#deferredGitUpload = undefined
     this.#prefetchedFsSkippableSuites.clear()
-    if (isFilesystemCache) {
+    if (shouldRecordSettingsTelemetry) {
       incrementCountMetric(TELEMETRY_GIT_REQUESTS_SETTINGS_RESPONSE, settings)
     }
     writeSettingsToCache(settings)
@@ -598,12 +613,12 @@ class CiVisibilityExporter extends BufferingExporter {
               return done(finalErr, finalLibraryConfig)
             }
             writeToCache(cacheKey, finalLibraryConfig)
-            done(null, finalLibraryConfig)
+            done(null, finalLibraryConfig, this)
           })
         })
       } else {
         writeToCache(cacheKey, libraryConfig)
-        done(null, libraryConfig)
+        done(null, libraryConfig, this)
       }
     })
   }

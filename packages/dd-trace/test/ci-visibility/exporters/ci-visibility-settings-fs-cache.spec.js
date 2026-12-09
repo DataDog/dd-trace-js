@@ -1089,6 +1089,109 @@ describe('ci-visibility settings filesystem cache', () => {
     }
   })
 
+  it('does not treat coalesced live settings fetches as filesystem cache hits', async () => {
+    const proxyquire = require('proxyquire')
+    const incrementCountMetric = sinon.spy()
+    const MockedExporter = proxyquire('../../../src/ci-visibility/exporters/ci-visibility-exporter', {
+      '../telemetry': {
+        incrementCountMetric,
+        recordDynamicAtrRetries: sinon.stub(),
+        TELEMETRY_ENDPOINT_PAYLOAD_DROPPED: 'endpoint_payload.dropped',
+        TELEMETRY_GIT_REQUESTS_SETTINGS_RESPONSE: 'git_requests.settings_response',
+      },
+    })
+
+    const exporter1 = new MockedExporter({
+      url,
+      env: 'test',
+      service: 'dd-trace-js',
+      testOptimization: {
+        DD_CIVISIBILITY_ITR_ENABLED: true,
+        DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+      },
+    })
+    exporter1._resolveCanUseCiVisProtocol(true)
+    cleanup(exporter1, TEST_CONFIGURATION)
+
+    let gitUploadCalls1 = 0
+    let finishGitUpload1
+    exporter1.sendGitMetadata = function () {
+      gitUploadCalls1++
+      finishGitUpload1 = () => this._resolveGit()
+    }
+
+    const scope1 = nock(url)
+      .post('/api/v2/libraries/tests/services/setting')
+      .reply(200, JSON.stringify(SETTINGS_NO_GIT))
+
+    try {
+      // Two concurrent calls on the same exporter coalesce onto a single live fetch
+      const [config1, config2] = await Promise.all([
+        requestLibraryConfiguration(exporter1),
+        requestLibraryConfiguration(exporter1),
+      ])
+
+      assert.strictEqual(scope1.isDone(), true)
+      assert.strictEqual(config1.isSuitesSkippingEnabled, true)
+      assert.strictEqual(config2.isSuitesSkippingEnabled, true)
+      assert.strictEqual(gitUploadCalls1, 1, 'coalesced same-exporter call must not start a second git upload')
+      sinon.assert.notCalled(incrementCountMetric)
+
+      // Coalesced call must not prematurely resolve `_gitUploadPromise` while the live upload is in flight
+      let gitSettled = false
+      exporter1._gitUploadPromise.then(() => { gitSettled = true })
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(gitSettled, false)
+      finishGitUpload1()
+      await exporter1._gitUploadPromise
+      assert.strictEqual(gitSettled, true)
+
+      // Cross-exporter coalescing onto another exporter's live fetch must not emit duplicate telemetry
+      cleanup(exporter1, TEST_CONFIGURATION)
+      const exporter2 = new MockedExporter({
+        url,
+        env: 'test',
+        service: 'dd-trace-js',
+        testOptimization: {
+          DD_CIVISIBILITY_ITR_ENABLED: true,
+          DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+        },
+      })
+      const exporter3 = new MockedExporter({
+        url,
+        env: 'test',
+        service: 'dd-trace-js',
+        testOptimization: {
+          DD_CIVISIBILITY_ITR_ENABLED: true,
+          DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+        },
+      })
+      exporter2._resolveCanUseCiVisProtocol(true)
+      exporter3._resolveCanUseCiVisProtocol(true)
+
+      exporter2.sendGitMetadata = function () { this._resolveGit() }
+      exporter3.sendGitMetadata = function () { this._resolveGit() }
+
+      const scope2 = nock(url)
+        .post('/api/v2/libraries/tests/services/setting')
+        .reply(200, JSON.stringify(SETTINGS_NO_GIT))
+
+      const [crossConfig2, crossConfig3] = await Promise.all([
+        requestLibraryConfiguration(exporter2),
+        requestLibraryConfiguration(exporter3),
+      ])
+
+      assert.strictEqual(scope2.isDone(), true)
+      assert.strictEqual(crossConfig2.isSuitesSkippingEnabled, true)
+      assert.strictEqual(crossConfig3.isSuitesSkippingEnabled, true)
+      sinon.assert.notCalled(incrementCountMetric)
+      assert.strictEqual(await exporter2._gitUploadPromise, undefined)
+      assert.strictEqual(await exporter3._gitUploadPromise, undefined)
+    } finally {
+      cleanup(exporter1, TEST_CONFIGURATION)
+    }
+  })
+
   it('skips redundant git upload when skippable suites are fs-cached and retains the snapshot', async () => {
     const {
       buildSkippableSuitesCacheKey,
