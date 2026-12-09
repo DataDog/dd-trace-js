@@ -198,6 +198,21 @@ function truncateString (value, maxLength, suffix = '') {
   return (' ' + value.slice(0, maxLength - suffix.length)).slice(1) + suffix
 }
 
+/**
+ * Decode the percent-encoding in a path or URL, keeping it as is when a `%` doesn't start an escape sequence.
+ *
+ * @param {string} path - The path or URL to decode
+ */
+function decodePath (path) {
+  if (!path.includes('%')) return path
+  try {
+    return decodeURIComponent(path)
+  } catch {
+    // A `%` that doesn't start an escape sequence is part of the file name
+    return path
+  }
+}
+
 module.exports = {
   isEmpty,
   isTrue,
@@ -206,6 +221,7 @@ module.exports = {
   globMatch,
   getSegment,
   stripQueryAndFragment,
+  decodePath,
   ddBasePath: globalThis.__DD_ESBUILD_BASEPATH ||
     calculateDDBasePath(typeof __dirname === 'string' ? __dirname : undefined),
   normalizePluginEnvName,

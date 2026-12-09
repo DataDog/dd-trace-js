@@ -3191,6 +3191,25 @@ describe('getFileAndLineNumberFromError', () => {
     assert.deepStrictEqual(getFileAndLineNumberFromError(error, '/repo'), ['/repo/src/run.js', 42, 0])
   })
 
+  it('decodes the file paths of file URLs, but not of plain file paths', () => {
+    // ESM frames show file URLs, which percent-encode characters such as spaces and brackets
+    const fileUrlError = { stack: 'Error\n    at file:///repo/test%20dir/%5Bid%5D.spec.mjs:3:7' }
+    const fileUrlWithoutColumnError = { stack: 'Error\n    at handler (file:///repo/test%20dir/a.spec.mjs:3)' }
+    const evalError = { stack: 'Error\n    at eval (eval at run (file:///repo/test%20dir/a.mjs:42:13), <anonymous>:1:3)' }
+    const filePathError = { stack: 'Error\n    at /repo/test%20dir/a.spec.js:3:7' }
+
+    assert.deepStrictEqual(
+      getFileAndLineNumberFromError(fileUrlError, '/repo'),
+      ['/repo/test dir/[id].spec.mjs', 3, 0]
+    )
+    assert.deepStrictEqual(
+      getFileAndLineNumberFromError(fileUrlWithoutColumnError, '/repo'),
+      ['/repo/test dir/a.spec.mjs', 3, 0]
+    )
+    assert.deepStrictEqual(getFileAndLineNumberFromError(evalError, '/repo'), ['/repo/test dir/a.mjs', 42, 0])
+    assert.deepStrictEqual(getFileAndLineNumberFromError(filePathError, '/repo'), ['/repo/test%20dir/a.spec.js', 3, 0])
+  })
+
   it('returns an empty array when only dependency frames match', () => {
     const error = { stack: 'Error\n    at dep (/repo/node_modules/x.js:1:1)' }
     assert.deepStrictEqual(getFileAndLineNumberFromError(error, '/repo'), [])
@@ -3216,6 +3235,14 @@ describe('getNonDependencyStackFramesFromError', () => {
     assert.deepStrictEqual(getNonDependencyStackFramesFromError(error, '/repo'), [
       { file: '/repo/src/server.js', line: 128 },
       { file: '/repo/test/server.spec.js', line: 7 },
+    ])
+  })
+
+  it('decodes the file paths of file URLs', () => {
+    const error = { stack: 'Error: boom\n    at handler (file:///repo/src%20dir/server.mjs:128:20)' }
+
+    assert.deepStrictEqual(getNonDependencyStackFramesFromError(error, '/repo'), [
+      { file: '/repo/src dir/server.mjs', line: 128 },
     ])
   })
 

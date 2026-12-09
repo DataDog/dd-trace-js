@@ -8,7 +8,7 @@ const { getLageTestSessionName } = require('../../ci-visibility/lage')
 const resolveRunfilePath = require('../../ci-visibility/resolve-runfile-path')
 const log = require('../../log')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../config/helper')
-const { getSegment } = require('../../util')
+const { decodePath, getSegment } = require('../../util')
 const { parse } = require('../../../../../vendor/dist/jest-docblock')
 const satisfies = require('../../../../../vendor/dist/semifies')
 
@@ -2160,6 +2160,8 @@ function parseStackFrameLocation (frame, expectedPath) {
     if (previousPathStart === -1) break
     pathStart = previousPathStart
   }
+  // ESM frames show percent-encoded file URLs, but CommonJS frames and debugger snapshots show literal file paths
+  const isFileUrl = frame.startsWith('file://', pathStart - 7)
   const scope = frame.slice(pathStart)
   let end = scope.length
   if (scope.charCodeAt(end - 1) === 0x29 /* ) */) end--
@@ -2189,9 +2191,11 @@ function parseStackFrameLocation (frame, expectedPath) {
         while (scope.charCodeAt(end - 1) === 0x29 /* ) */) end--
         continue
       }
-      return { file: scope.slice(0, fileEnd), line: Number(scope.slice(lineStart, colonBeforeLast)) }
+      const file = scope.slice(0, fileEnd)
+      return { file: isFileUrl ? decodePath(file) : file, line: Number(scope.slice(lineStart, colonBeforeLast)) }
     }
-    return { file: scope.slice(0, colonBeforeLast), line: Number(scope.slice(lastNumberStart, end)) }
+    const file = scope.slice(0, colonBeforeLast)
+    return { file: isFileUrl ? decodePath(file) : file, line: Number(scope.slice(lastNumberStart, end)) }
   }
 }
 

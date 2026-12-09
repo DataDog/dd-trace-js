@@ -312,6 +312,25 @@ describe('findScriptFromPartialPath', function () {
       })
     })
 
+    it('should match a probe given as a percent-encoded file URL', function () {
+      const url = 'file:///app%20dir/index.mjs'
+      const state = createState([
+        { scriptId: 'script-id', url },
+        { scriptId: 'decoy', url: 'file:///index.mjs' },
+      ])
+
+      assert.strictEqual(state.findScriptFromPartialPath(url)?.scriptId, 'script-id')
+    })
+
+    it('should match a script by the host of its UNC file URL', function () {
+      const state = createState([
+        { scriptId: 'server-a', url: 'file://server-a/share/index.js' },
+        { scriptId: 'server-b', url: 'file://server-b/share/index.js' },
+      ])
+
+      assert.strictEqual(state.findScriptFromPartialPath('\\\\server-b\\share\\index.js')?.scriptId, 'server-b')
+    })
+
     it('should match a percent-encoded source by its decoded path', function () {
       // Turbopack encodes the brackets and parentheses of Next.js dynamic segments and route groups
       const source = '../src/app/%5Bid%5D/%28group%29/route.ts'
@@ -345,6 +364,23 @@ describe('findScriptFromPartialPath', function () {
       ], ['src/100%.ts'])
 
       assert.strictEqual(state.findScriptFromPartialPath('src/100%.ts')?.scriptId, 'script-id')
+    })
+
+    it('should prefer a source whose literal path matches over one whose decoded path does', function () {
+      const state = createState([
+        { scriptId: 'script-id', url: 'file:///app/index.js', sourceMapURL: 'index.js.map' },
+      ], ['src/a%2520b.ts', 'src/a%20b.ts'])
+
+      assert.strictEqual(state.findScriptFromPartialPath('src/a%20b.ts')?.source, 'src/a%20b.ts')
+    })
+
+    it('should resolve a source with backslashes', function () {
+      const state = createState([
+        { scriptId: 'script-id', url: 'file:///app/dist/index.js', sourceMapURL: 'index.js.map' },
+        { scriptId: 'decoy', url: 'file:///src/index.ts' },
+      ], ['..\\src\\index.ts'])
+
+      assert.strictEqual(state.findScriptFromPartialPath('app/src/index.ts')?.scriptId, 'script-id')
     })
   })
 
@@ -559,22 +595,36 @@ describe('getStackFromCallFrames', function () {
   })
 
   it('should decode percent-encoded file names', async function () {
+    /** @type {Record<string, string>} */
+    const originalSources = {
+      'encoded.js.map': 'src/%5Bid%5D/original.ts',
+      'literal.js.map': 'src/100%.ts',
+      'backslashes.js.map': '..\\src\\index.ts',
+    }
     const stateWithEncoding = createState({
       scripts: [
         { scriptId: 'plain', url: 'file:///app%20dir/plain.js' },
-        { scriptId: 'bundle', url: 'file:///app%20dir/bundle.js', sourceMapURL: 'bundle.js.map' },
+        { scriptId: 'encoded', url: 'file:///app%20dir/encoded.js', sourceMapURL: 'encoded.js.map' },
+        { scriptId: 'literal', url: 'file:///app%20dir/literal.js', sourceMapURL: 'literal.js.map' },
+        { scriptId: 'backslashes', url: 'file:///app%20dir/dist/backslashes.js', sourceMapURL: 'backslashes.js.map' },
       ],
-      getOriginalPosition: async () => ({ source: 'src/%5Bid%5D/original.ts', line: 42, column: 10, name: null }),
+      getOriginalPosition: async (url, line, column, sourceMapURL) => ({
+        source: originalSources[sourceMapURL],
+        line: 42,
+        column: 10,
+        name: null,
+      }),
     })
 
-    const result = await stateWithEncoding.getStackFromCallFrames([
-      { functionName: 'plainFunction', location: { scriptId: 'plain', lineNumber: 0, columnNumber: 0 } },
-      { functionName: 'bundledFunction', location: { scriptId: 'bundle', lineNumber: 0, columnNumber: 0 } },
-    ])
+    const result = await stateWithEncoding.getStackFromCallFrames(['plain', 'encoded', 'literal', 'backslashes'].map(
+      (scriptId) => ({ functionName: 'fn', location: { scriptId, lineNumber: 0, columnNumber: 0 } })
+    ))
 
     assert.deepStrictEqual(result.map(({ fileName }) => fileName), [
       '/app dir/plain.js',
       '/app dir/src/[id]/original.ts',
+      '/app dir/src/100%.ts',
+      '/app dir/src/index.ts',
     ])
   })
 

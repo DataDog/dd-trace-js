@@ -5,6 +5,7 @@ const { readFileSync } = require('fs')
 const { readFile } = require('fs/promises')
 const { fileURLToPath } = require('node:url')
 const { SourceMapConsumer } = require('../../../../../vendor/dist/source-map')
+const { decodePath } = require('../../util')
 
 // Distinct references can resolve to the same literal path and have different decoded fallbacks.
 const cache = new Map()
@@ -12,8 +13,6 @@ let cacheTimer = null
 let cacheTime = null
 
 const self = module.exports = {
-  decodePath,
-
   async loadSourceMap (url, sourceMapURL) {
     if (sourceMapURL.startsWith('data:')) {
       return loadInlineSourceMap(sourceMapURL)
@@ -109,20 +108,6 @@ function getSourceMapFallbackPath (dir, sourceMapURL, path, error) {
     throw error
   }
   return fallback
-}
-
-/**
- * Decode the percent-encoding in a path or URL, keeping it as is when a `%` doesn't start an escape sequence.
- *
- * @param {string} path - The path or URL to decode
- */
-function decodePath (path) {
-  try {
-    return decodeURIComponent(path)
-  } catch {
-    // A `%` that doesn't start an escape sequence is part of the file name
-    return path
-  }
 }
 
 function cacheIt (key, value) {

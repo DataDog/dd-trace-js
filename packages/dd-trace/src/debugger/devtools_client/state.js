@@ -1,10 +1,11 @@
 'use strict'
 
-const { join, dirname } = require('path')
+const { posix } = require('path')
 const { normalize } = /** @type {{ normalize: (path: string) => string }} */ (
   require('../../../../../vendor/dist/source-map/lib/util')
 )
-const { decodePath, loadSourceMapSync, getOriginalPosition } = require('./source-maps')
+const { decodePath } = require('../../util')
+const { loadSourceMapSync, getOriginalPosition } = require('./source-maps')
 const session = require('./session')
 const log = require('./log')
 
@@ -50,6 +51,8 @@ module.exports = {
   findScriptFromPartialPath (path) {
     if (!path) return null // This shouldn't happen, but better safe than sorry
 
+    // Script file paths are decoded, so a probe given as a file URL has to be decoded too
+    if (path.startsWith('file:')) path = decodePath(path)
     path = path.toLowerCase()
 
     const bestMatch = { url: null, scriptId: null, sourceMapURL: null, source: null }
@@ -132,7 +135,7 @@ module.exports = {
       // the `scriptUrls` map. That might result in this the `scriptUrls.get` call above returning `undefined`, which
       // will throw when `startsWith` is called on it.
       let fileName = scriptUrls.get(frame.location.scriptId)
-      if (fileName.startsWith('file://')) fileName = decodePath(fileName.slice(7)) // TODO: This might not be required
+      if (fileName.startsWith('file://')) fileName = decodePath(fileName.slice(7))
 
       let lineNumber = frame.location.lineNumber + 1 // Beware! lineNumber is zero-indexed
       let columnNumber = (frame.location.columnNumber ?? 0) + 1 // Beware! columnNumber is zero-indexed
@@ -149,9 +152,10 @@ module.exports = {
           )
 
           if (original.source && original.line !== null) {
-            // Convert source map source path to absolute file path
-            const dir = dirname(new URL(sourceMapInfo.url).pathname)
-            fileName = decodePath(new URL(join(dir, original.source), 'file:').href.slice(7))
+            // Convert source map source path to absolute file path. Decode the directory and the source separately,
+            // so a `%` that doesn't start an escape sequence in one doesn't keep the other encoded.
+            const dir = posix.dirname(decodePath(new URL(sourceMapInfo.url).pathname))
+            fileName = resolveSource(dir, decodePath(original.source))
             lineNumber = original.line
             columnNumber = original.column ?? columnNumber
           }
@@ -191,13 +195,12 @@ session.on('Debugger.scriptParsed', ({ params }) => {
   scriptUrls.set(params.scriptId, params.url)
   if (params.url.startsWith('file:')) {
     // V8 percent-encodes characters such as spaces in script URLs, but probes use literal file paths
-    const filePath = decodePath(new URL(params.url).pathname)
     if (params.sourceMapURL) {
       scriptSourceMaps.set(params.scriptId, {
         url: params.url,
         sourceMapURL: params.sourceMapURL,
       })
-      const dir = dirname(filePath)
+      const dir = posix.dirname(decodePath(new URL(params.url).pathname))
       let sources
       try {
         sources = loadSourceMapSync(params.url, params.sourceMapURL).sources
@@ -210,11 +213,17 @@ session.on('Debugger.scriptParsed', ({ params }) => {
         }
         return
       }
+      const { url, scriptId, sourceMapURL } = params
+      // Some bundlers, such as Turbopack, percent-encode sources. Others, such as webpack, write them as is. Match
+      // both, but add the decoded aliases last, so a source whose literal path matches a probe wins a tie.
+      let aliases
       for (const source of sources) {
         // TODO: Take source map `sourceRoot` into account?
         const script = {
-          ...params,
-          filePath: join(dir, source),
+          filePath: `file://${resolveSource(dir, source)}`,
+          url,
+          scriptId,
+          sourceMapURL,
           // The source url provided by V8 unfortunately doesn't always match the source url used internally in the
           // `source-map` dependency. Both read the same source maps, but the `source-map` dependency iterates over all
           // the `sources` and normalize them using an internal `normalize` function. If these two strings don't match,
@@ -224,14 +233,18 @@ session.on('Debugger.scriptParsed', ({ params }) => {
           source: normalize(source),
         }
         loadedScripts.push(script)
-        // Some bundlers, such as Turbopack, percent-encode sources. Others, such as webpack, write them as is.
-        const decodedSource = decodePath(source)
-        if (decodedSource !== source) {
-          loadedScripts.push({ ...script, filePath: join(dir, decodedSource) })
+        const decoded = decodePath(source)
+        if (decoded !== source) {
+          aliases ??= []
+          aliases.push({ ...script, filePath: `file://${resolveSource(dir, decoded)}` })
         }
       }
+      if (aliases !== undefined) {
+        for (const alias of aliases) loadedScripts.push(alias)
+      }
     } else {
-      loadedScripts.push({ ...params, filePath })
+      const { url, scriptId, sourceMapURL } = params
+      loadedScripts.push({ filePath: decodePath(url), url, scriptId, sourceMapURL, source: undefined })
     }
 
     if (reEvaluateProbesTimer === null) {
@@ -244,3 +257,14 @@ session.on('Debugger.scriptParsed', ({ params }) => {
     }
   }
 })
+
+/**
+ * Resolve a source map source against the directory of its script. Sources use `/` as the separator, but some
+ * compilers write `\` on Windows.
+ *
+ * @param {string} dir - The decoded directory of the script
+ * @param {string} source - The source, as listed in the source map
+ */
+function resolveSource (dir, source) {
+  return posix.join(dir, source.replaceAll('\\', '/'))
+}
