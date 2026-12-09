@@ -460,6 +460,7 @@
 /.cursor/skills/flaky-test-fixer @DataDog/lang-platform-js
 /* @DataDog/lang-platform-js
 /AGENTS.md @DataDog/lang-platform-js
+/bun/ @DataDog/lang-platform-js
 /openfeature.d.ts @DataDog/lang-platform-js @DataDog/feature-flagging-and-experimentation-sdk
 /openfeature.js @DataDog/lang-platform-js @DataDog/feature-flagging-and-experimentation-sdk
 /openfeature/ @DataDog/lang-platform-js @DataDog/feature-flagging-and-experimentation-sdk
