@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { setImmediate: setImmediatePromise } = require('node:timers/promises')
 const { inspect } = require('node:util')
 
 const { beforeEach, describe, it } = require('mocha')
@@ -64,6 +65,7 @@ describe('breakpoints', function () {
    *     template: string;
    *     templateRedactionErrors?: { expr: string; message: string }[];
    *     nsBetweenSampling: bigint;
+   *     budget?: { limit: number; unit: string; windowNs: number };
    *     compiledCaptureExpressions?:
    *       import('../../../src/debugger/devtools_client/snapshot').CompiledCaptureExpression[];
    *   }>>;
@@ -75,6 +77,8 @@ describe('breakpoints', function () {
   let stateMock
 
   const breakpointId = 'bp-script-1:9:0'
+  // The default budget: 10,000 events per hour
+  const budget = { limit: 10_000, unit: 'HOUR', windowNs: 3_600_000_000_000 }
 
   beforeEach(function () {
     sessionMock = {
@@ -156,7 +160,9 @@ describe('breakpoints', function () {
           lineNumber: 9,
           columnNumber: 0,
         },
-        condition: compileBreakpointCondition([{ id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 200000n }]),
+        condition: compileBreakpointCondition([
+          { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 200000n, budget },
+        ]),
       })
       sinon.assert.calledTwice(sessionMock.post)
     })
@@ -241,7 +247,9 @@ describe('breakpoints', function () {
           lineNumber: 11,
           columnNumber: 4,
         },
-        condition: compileBreakpointCondition([{ id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 200000n }]),
+        condition: compileBreakpointCondition([
+          { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 200000n, budget },
+        ]),
       })
     })
 
@@ -260,6 +268,62 @@ describe('breakpoints', function () {
           message: 'Could not find generated position for file:///path/to/test.js:10:0 (probe: probe-1, version: 1)',
         }
       )
+    })
+
+    describe('budget', function () {
+      it('should pass the budget of the probe to the breakpoint condition', async function () {
+        await addProbe({ budget: { limit: 5, unit: 'DAY' } })
+
+        assert.deepStrictEqual(getInstalledProbe().budget, { limit: 5, unit: 'DAY', windowNs: 86_400_000_000_000 })
+        sinon.assert.calledWith(sessionMock.post.secondCall, 'Debugger.setBreakpoint', {
+          location: { scriptId: 'script-1', lineNumber: 9, columnNumber: 0 },
+          condition: compileBreakpointCondition([{
+            id: 'probe-1',
+            samplingIndex: 0,
+            nsBetweenSampling: 200000n,
+            budget: { limit: 5, windowNs: 86_400_000_000_000 },
+          }]),
+        })
+      })
+
+      it('should give a probe without a budget the default budget', async function () {
+        await addProbe()
+
+        assert.deepStrictEqual(getInstalledProbe().budget, budget)
+      })
+
+      it('should keep the budget settings of a probe re-added for a better matching script', async function () {
+        await addProbe({ budget: { limit: 5, unit: 'TOTAL' } })
+        stateMock.findScriptFromPartialPath.returns({
+          url: 'file:///path/to/better/test.js',
+          scriptId: 'script-2',
+          sourceMapURL: null,
+          source: null,
+        })
+
+        scriptLoadingStabilizedCallback()
+        await setImmediatePromise()
+
+        assert.deepStrictEqual(
+          stateMock.breakpointToProbes.get('bp-script-2:9:0')?.get('probe-1')?.budget,
+          { limit: 5, unit: 'TOTAL', windowNs: 0 }
+        )
+      })
+
+      it('should not install a probe with an invalid budget, nor keep it for re-evaluation', async function () {
+        await assert.rejects(addProbe({ budget: { limit: 0, unit: 'HOUR' } }), {
+          name: 'Error',
+          message: 'Invalid budget limit 0: it must be an integer above 0 (probe: probe-1, version: 1)',
+          reason: 'invalid_budget',
+        })
+
+        sinon.assert.notCalled(sessionMock.post)
+        assert.strictEqual(stateMock.samplingIndexToProbe.size, 0)
+
+        scriptLoadingStabilizedCallback()
+        await Promise.resolve()
+        sinon.assert.notCalled(sessionMock.post)
+      })
     })
 
     describe('capture limits', function () {
@@ -382,8 +446,8 @@ describe('breakpoints', function () {
             columnNumber: 0,
           },
           condition: compileBreakpointCondition([
-            { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 200000n },
-            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n },
+            { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 200000n, budget },
+            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, budget },
           ]),
         })
         sinon.assert.calledTwice(sessionMock.post)
@@ -410,8 +474,8 @@ describe('breakpoints', function () {
             columnNumber: 0,
           },
           condition: compileBreakpointCondition([
-            { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 200000n, condition: '(foo) === (42)' },
-            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n },
+            { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 200000n, condition: '(foo) === (42)', budget },
+            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, budget },
           ]),
         })
         sinon.assert.calledTwice(sessionMock.post)
@@ -438,8 +502,8 @@ describe('breakpoints', function () {
             columnNumber: 0,
           },
           condition: compileBreakpointCondition([
-            { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 200000n },
-            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, condition: '(foo) === (42)' },
+            { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 200000n, budget },
+            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, condition: '(foo) === (42)', budget },
           ]),
         })
         sinon.assert.calledTwice(sessionMock.post)
@@ -472,8 +536,8 @@ describe('breakpoints', function () {
             columnNumber: 0,
           },
           condition: compileBreakpointCondition([
-            { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 200000n, condition: '(foo) === (42)' },
-            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, condition: '(foo) === (43)' },
+            { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 200000n, condition: '(foo) === (42)', budget },
+            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, condition: '(foo) === (43)', budget },
           ]),
         })
         sinon.assert.calledTwice(sessionMock.post)
@@ -755,7 +819,7 @@ describe('breakpoints', function () {
         // the global snapshot limit to it.
         assert.match(
           /** @type {string} */ (sessionMock.post.secondCall.args[1].condition),
-          /makeSampleDecision\(0, "probe-1", 1000000000n, true\)/
+          /makeSampleDecision\(0, "probe-1", 1000000000n, true, /
         )
       })
 
@@ -840,7 +904,7 @@ describe('breakpoints', function () {
       await breakpoints.removeBreakpoint({ id: 'probe-1' })
 
       sinon.assert.calledWith(sessionMock.post.firstCall, 'Runtime.evaluate', {
-        expression: removeProbeExpression('probe-1'),
+        expression: removeProbeExpression('probe-1', 0),
       })
       sinon.assert.calledWith(sessionMock.post.secondCall, 'Debugger.disable')
       sinon.assert.calledTwice(sessionMock.post)
@@ -855,7 +919,7 @@ describe('breakpoints', function () {
       await breakpoints.removeBreakpoint({ id: 'probe-1' })
 
       sinon.assert.calledWith(sessionMock.post.firstCall, 'Runtime.evaluate', {
-        expression: removeProbeExpression('probe-1'),
+        expression: removeProbeExpression('probe-1', 0),
       })
       sinon.assert.calledWith(sessionMock.post.secondCall,
         'Debugger.removeBreakpoint',
@@ -875,7 +939,7 @@ describe('breakpoints', function () {
       ])
 
       sinon.assert.calledWith(sessionMock.post.firstCall, 'Runtime.evaluate', {
-        expression: removeProbeExpression('probe-1'),
+        expression: removeProbeExpression('probe-1', 0),
       })
       sinon.assert.calledWith(sessionMock.post.secondCall, 'Debugger.disable')
       sinon.assert.calledWith(sessionMock.post.thirdCall, 'Debugger.enable')
@@ -895,7 +959,7 @@ describe('breakpoints', function () {
 
       sinon.assert.calledWith(sessionMock.post.firstCall, 'Debugger.setBreakpoint')
       sinon.assert.calledWith(sessionMock.post.secondCall, 'Runtime.evaluate', {
-        expression: removeProbeExpression('probe-1'),
+        expression: removeProbeExpression('probe-1', 0),
       })
       sinon.assert.calledWith(sessionMock.post.thirdCall, 'Debugger.removeBreakpoint')
       sinon.assert.calledThrice(sessionMock.post)
@@ -939,7 +1003,7 @@ describe('breakpoints', function () {
         await breakpoints.removeBreakpoint({ id: 'probe-1' })
 
         sinon.assert.calledWith(sessionMock.post.firstCall, 'Runtime.evaluate', {
-          expression: removeProbeExpression('probe-1'),
+          expression: removeProbeExpression('probe-1', 0),
         })
         sinon.assert.calledWith(sessionMock.post.secondCall, 'Debugger.removeBreakpoint', { breakpointId })
         sinon.assert.calledWith(sessionMock.post.thirdCall, 'Debugger.setBreakpoint', {
@@ -948,7 +1012,9 @@ describe('breakpoints', function () {
             lineNumber: 9,
             columnNumber: 0,
           },
-          condition: compileBreakpointCondition([{ id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n }]),
+          condition: compileBreakpointCondition([
+            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, budget },
+          ]),
         })
         sinon.assert.calledThrice(sessionMock.post)
       })
@@ -967,7 +1033,7 @@ describe('breakpoints', function () {
         await breakpoints.removeBreakpoint({ id: 'probe-1' })
 
         sinon.assert.calledWith(sessionMock.post.firstCall, 'Runtime.evaluate', {
-          expression: removeProbeExpression('probe-1'),
+          expression: removeProbeExpression('probe-1', 0),
         })
         sinon.assert.calledWith(sessionMock.post.secondCall, 'Debugger.removeBreakpoint', { breakpointId })
         sinon.assert.calledWith(sessionMock.post.thirdCall, 'Debugger.setBreakpoint', {
@@ -977,7 +1043,7 @@ describe('breakpoints', function () {
             columnNumber: 0,
           },
           condition: compileBreakpointCondition([
-            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, condition: '(foo) === (42)' },
+            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, condition: '(foo) === (42)', budget },
           ]),
         })
         sinon.assert.calledThrice(sessionMock.post)
@@ -996,7 +1062,7 @@ describe('breakpoints', function () {
         await breakpoints.removeBreakpoint({ id: 'probe-1' })
 
         sinon.assert.calledWith(sessionMock.post.firstCall, 'Runtime.evaluate', {
-          expression: removeProbeExpression('probe-1'),
+          expression: removeProbeExpression('probe-1', 0),
         })
         sinon.assert.calledWith(sessionMock.post.secondCall, 'Debugger.removeBreakpoint', { breakpointId })
         sinon.assert.calledWith(sessionMock.post.thirdCall, 'Debugger.setBreakpoint', {
@@ -1005,7 +1071,9 @@ describe('breakpoints', function () {
             lineNumber: 9,
             columnNumber: 0,
           },
-          condition: compileBreakpointCondition([{ id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n }]),
+          condition: compileBreakpointCondition([
+            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, budget },
+          ]),
         })
         sinon.assert.calledThrice(sessionMock.post)
       })
@@ -1029,7 +1097,7 @@ describe('breakpoints', function () {
         await breakpoints.removeBreakpoint({ id: 'probe-1' })
 
         sinon.assert.calledWith(sessionMock.post.firstCall, 'Runtime.evaluate', {
-          expression: removeProbeExpression('probe-1'),
+          expression: removeProbeExpression('probe-1', 0),
         })
         sinon.assert.calledWith(sessionMock.post.secondCall, 'Debugger.removeBreakpoint', { breakpointId })
         sinon.assert.calledWith(sessionMock.post.thirdCall, 'Debugger.setBreakpoint', {
@@ -1039,7 +1107,7 @@ describe('breakpoints', function () {
             columnNumber: 0,
           },
           condition: compileBreakpointCondition([
-            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, condition: '(foo) === (43)' },
+            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, condition: '(foo) === (43)', budget },
           ]),
         })
         sinon.assert.calledThrice(sessionMock.post)
@@ -1075,7 +1143,7 @@ describe('breakpoints', function () {
         await breakpoints.removeBreakpoint({ id: 'probe-1' })
 
         sinon.assert.calledWith(sessionMock.post.firstCall, 'Runtime.evaluate', {
-          expression: removeProbeExpression('probe-1'),
+          expression: removeProbeExpression('probe-1', 0),
         })
         sinon.assert.calledWith(sessionMock.post.secondCall, 'Debugger.removeBreakpoint', { breakpointId: 'bp-2' })
         sinon.assert.calledWith(sessionMock.post.thirdCall, 'Debugger.setBreakpoint', {
@@ -1085,7 +1153,7 @@ describe('breakpoints', function () {
             columnNumber: 0,
           },
           condition: compileBreakpointCondition([
-            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, condition: '(foo) === (43)' },
+            { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, condition: '(foo) === (43)', budget },
           ]),
         })
         sinon.assert.calledThrice(sessionMock.post)
@@ -1214,7 +1282,7 @@ describe('breakpoints', function () {
       await breakpoints.modifyBreakpoint(probe)
 
       sinon.assert.calledWith(sessionMock.post.firstCall, 'Runtime.evaluate', {
-        expression: removeProbeExpression('probe-1'),
+        expression: removeProbeExpression('probe-1', 0),
       })
       sinon.assert.calledWith(sessionMock.post.secondCall, 'Debugger.disable')
       sinon.assert.calledWith(sessionMock.post.thirdCall, 'Debugger.enable')
@@ -1225,7 +1293,7 @@ describe('breakpoints', function () {
           columnNumber: 0,
         },
         condition: compileBreakpointCondition([
-          { id: 'probe-1', samplingIndex: 1, nsBetweenSampling: 200000n, condition: '(foo) === (42)' },
+          { id: 'probe-1', samplingIndex: 1, nsBetweenSampling: 200000n, condition: '(foo) === (42)', budget },
         ]),
       })
       sinon.assert.callCount(sessionMock.post, 4)
@@ -1247,7 +1315,7 @@ describe('breakpoints', function () {
       await breakpoints.modifyBreakpoint(probe)
 
       sinon.assert.calledWith(sessionMock.post.firstCall, 'Runtime.evaluate', {
-        expression: removeProbeExpression('probe-1'),
+        expression: removeProbeExpression('probe-1', 0),
       })
       sinon.assert.calledWith(sessionMock.post.secondCall, 'Debugger.removeBreakpoint', { breakpointId })
       sinon.assert.calledWith(sessionMock.post.thirdCall, 'Debugger.setBreakpoint', {
@@ -1257,7 +1325,7 @@ describe('breakpoints', function () {
           columnNumber: 0,
         },
         condition: compileBreakpointCondition([
-          { id: 'probe-1', samplingIndex: 2, nsBetweenSampling: 200000n, condition: '(foo) === (42)' },
+          { id: 'probe-1', samplingIndex: 2, nsBetweenSampling: 200000n, condition: '(foo) === (42)', budget },
         ]),
       })
       sinon.assert.calledThrice(sessionMock.post)
@@ -1296,7 +1364,7 @@ describe('breakpoints', function () {
             columnNumber: 0,
           },
           condition: compileBreakpointCondition([
-            { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 1000000000n, captureSnapshot: false },
+            { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 1000000000n, captureSnapshot: false, budget },
           ]),
         })
         sinon.assert.calledTwice(sessionMock.post)
@@ -1327,7 +1395,7 @@ describe('breakpoints', function () {
       sinon.assert.calledWith(sessionMock.post.secondCall, 'Debugger.setBreakpoint', {
         location: { scriptId: 'script-1', lineNumber: 9, columnNumber: 0 },
         condition: compileBreakpointCondition([
-          { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 1000000000n, captureSnapshot: false },
+          { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 1000000000n, captureSnapshot: false, budget },
         ]),
       })
       sinon.assert.calledWith(sessionMock.post.thirdCall, 'Debugger.removeBreakpoint', {
@@ -1336,7 +1404,7 @@ describe('breakpoints', function () {
       sinon.assert.calledWith(sessionMock.post.getCall(3), 'Debugger.setBreakpoint', {
         location: { scriptId: 'script-1', lineNumber: 19, columnNumber: 0 },
         condition: compileBreakpointCondition([
-          { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 1000000000n, captureSnapshot: false },
+          { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 1000000000n, captureSnapshot: false, budget },
         ]),
       })
       sinon.assert.callCount(sessionMock.post, 4)
@@ -1360,8 +1428,8 @@ describe('breakpoints', function () {
       sinon.assert.calledWith(sessionMock.post.secondCall, 'Debugger.setBreakpoint', {
         location: { scriptId: 'script-1', lineNumber: 9, columnNumber: 0 },
         condition: compileBreakpointCondition([
-          { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 1000000000n, captureSnapshot: false },
-          { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 1000000000n, captureSnapshot: false },
+          { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 1000000000n, captureSnapshot: false, budget },
+          { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 1000000000n, captureSnapshot: false, budget },
         ]),
       })
       sinon.assert.calledTwice(sessionMock.post)
@@ -1420,7 +1488,7 @@ describe('breakpoints', function () {
       sinon.assert.calledWith(sessionMock.post, 'Debugger.setBreakpoint', {
         location: { scriptId: 'script-1', lineNumber: 19, columnNumber: 0 },
         condition: compileBreakpointCondition([
-          { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 1000000000n, captureSnapshot: false },
+          { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 1000000000n, captureSnapshot: false, budget },
         ]),
       })
       assert.strictEqual(stateMock.breakpointToProbes.get('bp-script-1:19:0')?.get('probe-2'), otherProbe)
@@ -1557,8 +1625,9 @@ function genProbeConfig ({ id, version, where, when, ...rest } = {}) {
  * Build the runtime sampler cleanup expression.
  *
  * @param {string} id - The probe id.
+ * @param {number} samplingIndex - The probe sampling index.
  */
-function removeProbeExpression (id) {
+function removeProbeExpression (id, samplingIndex) {
   return 'globalThis[Symbol.for("dd-trace")]?.[Symbol.for("dd-trace.debugger.probeSampler")]' +
-    `?.remove(${JSON.stringify(id)})`
+    `?.remove(${JSON.stringify(id)}, ${samplingIndex})`
 }

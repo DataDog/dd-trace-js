@@ -3,6 +3,7 @@
 const createMutex = require('../../../../../vendor/dist/mutexify/promise')
 const SafeError = require('../../log/safe-error')
 const mutex = createMutex()
+const { parseBudget } = require('./budget')
 const { getGeneratedPosition } = require('./source-maps')
 const session = require('./session')
 const {
@@ -68,6 +69,9 @@ module.exports = {
 }
 
 async function addBreakpoint (probe) {
+  // Validated before anything else, so a probe with an invalid budget is never installed, nor kept for re-evaluation
+  probe.budget = parseBudget(probe)
+
   if (!sessionStarted) await start()
 
   probes.set(probe.id, probe)
@@ -223,12 +227,13 @@ async function removeBreakpoint ({ id }) {
   }
 
   probes.delete(id)
-  await removeProbeFromSampler(id)
 
   const locationKey = probeToLocation.get(id)
   const breakpoint = locationToBreakpoint.get(locationKey)
   const probesAtLocation = breakpointToProbes.get(breakpoint.id)
   const probe = probesAtLocation.get(id)
+
+  await removeProbeFromSampler(probe)
 
   samplingIndexToProbe.delete(probe.samplingIndex)
   probesAtLocation.delete(id)
@@ -393,16 +398,16 @@ function lock (fn) {
 /**
  * Remove cached sampling state for a probe from the runtime sampler.
  *
- * @param {string} id - The probe id.
+ * @param {{ id: string, samplingIndex: number }} probe - The probe to remove.
  * @returns {Promise<void>}
  */
-async function removeProbeFromSampler (id) {
+async function removeProbeFromSampler (probe) {
   try {
     await session.post('Runtime.evaluate', {
-      expression: getRemoveProbeExpression(id),
+      expression: getRemoveProbeExpression(probe),
     })
   } catch (err) {
-    log.error('[debugger:devtools_client] Error removing probe %s from sampler', id, err)
+    log.error('[debugger:devtools_client] Error removing probe %s from sampler', probe.id, err)
   }
 }
 

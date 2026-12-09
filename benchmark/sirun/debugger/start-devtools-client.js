@@ -161,8 +161,9 @@ function startDebugger (onProbeInstalled) {
           maxLength: intEnv('MAX_LENGTH'),
         },
         // Accept every hit instead of letting the real-time per-probe limiter vary
-        // the amount of captured work.
+        // the amount of captured work, or the budget cap it.
         sampling: { snapshotsPerSecond: 1e10 },
+        budget: { limit: Number.MAX_SAFE_INTEGER },
       })
       cb(action, conf, 'id', (error) => {
         if (error) throw error

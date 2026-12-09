@@ -21,6 +21,8 @@ module.exports = {
   ackInstalled,
   ackEmitting,
   ackError,
+  ackBudgetExceeded,
+  ackBudgetEmitting,
 }
 
 const ddsource = 'dd_debugger'
@@ -29,6 +31,14 @@ const runtimeId = config.runtimeId
 const ddtags = buildTags(config, getHostname(), version, log)
 
 const cache = new TTLSet(60 * 60 * 1000) // 1 hour
+
+/**
+ * The probes whose budget was last reported as exceeded. Their events don't report `EMITTING`, as that would hide the
+ * exceeded budget: only {@link ackBudgetEmitting} does, once the probe emits again.
+ *
+ * @type {WeakSet<object>}
+ */
+const budgetExceededProbes = new WeakSet()
 
 // Diagnostics are queued separately from probe results so that large snapshots cannot starve them. Each diagnostic is
 // a few hundred bytes, so this bound leaves room for thousands of pending status updates.
@@ -44,6 +54,7 @@ const STATUSES = {
   INSTALLED: 'INSTALLED',
   EMITTING: 'EMITTING',
   ERROR: 'ERROR',
+  BUDGET_EXCEEDED: 'BUDGET_EXCEEDED',
   // TODO: Add BLOCKED once support for allow list, deny list or max probe limit has been added
 }
 
@@ -65,13 +76,54 @@ function ackInstalled ({ id: probeId, version }) {
   )
 }
 
-function ackEmitting ({ id: probeId, version }) {
+function ackEmitting (probe) {
+  if (budgetExceededProbes.has(probe)) return
+
+  const { id: probeId, version } = probe
   log.debug('[debugger:devtools_client] Queueing EMITTING status for probe %s (version: %d)', probeId, version)
 
   onlyUniqueUpdates(
     STATUSES.EMITTING, probeId, version,
     () => send(statusPayload(probeId, version, STATUSES.EMITTING))
   )
+}
+
+/**
+ * Report that a probe stopped emitting because its budget is exhausted, and return whether the status was queued.
+ * Unlike the other statuses, it isn't deduplicated, as a budget can be exhausted again once the probe emitted again.
+ *
+ * @param {{ id: string, version: number, budget: { limit: number, unit: string } }} probe - The probe.
+ */
+function ackBudgetExceeded (probe) {
+  const { id: probeId, version, budget: { limit, unit } } = probe
+  log.debug('[debugger:devtools_client] Queueing BUDGET_EXCEEDED status for probe %s (version: %d)', probeId, version)
+
+  // An exhausted budget means the probe emitted, but the events may still be on their way, and their `EMITTING` status
+  // must not be reported after this one
+  ackEmitting(probe)
+
+  const payload = {
+    ...statusPayload(probeId, version, STATUSES.BUDGET_EXCEEDED),
+    message: `Probe ${probeId} has exceeded its budget of ${limit} events (${unit}).`,
+  }
+  if (!send(payload)) return false
+  budgetExceededProbes.add(probe)
+  return true
+}
+
+/**
+ * Report that a probe emits again after its budget was reported as exceeded, and return whether the status was queued.
+ *
+ * @param {{ id: string, version: number }} probe - The probe.
+ */
+function ackBudgetEmitting (probe) {
+  const { id: probeId, version } = probe
+  log.debug('[debugger:devtools_client] Queueing EMITTING status for probe %s (version: %d) as it emits again',
+    probeId, version)
+
+  if (!send(statusPayload(probeId, version, STATUSES.EMITTING))) return false
+  budgetExceededProbes.delete(probe)
+  return true
 }
 
 function ackError (err, { id: probeId, version }) {

@@ -351,12 +351,31 @@ describe('debugger/index', () => {
       sinon.assert.calledOnce(worker.unref)
 
       // All message channel ports should be unreffed
-      assert.strictEqual(messageChannels.length, 3)
+      assert.strictEqual(messageChannels.length, 4)
 
       for (const channel of messageChannels) {
         sinon.assert.calledOnce(channel.port1.unref)
         sinon.assert.calledOnce(channel.port2.unref)
       }
+    })
+  })
+
+  describe('probe budget', () => {
+    it('should hand the worker the port that the probe sampler reports budget changes on', () => {
+      DynamicInstrumentation.start(config, rc)
+
+      const budgetChannel = messageChannels[3]
+      const { workerData, transferList } = Worker.firstCall.args[1]
+      assert.strictEqual(workerData.budgetPort, budgetChannel.port1)
+      assert.ok(transferList.includes(budgetChannel.port1))
+
+      const sampler = /** @type {{ makeSampleDecision: Function }} */ (
+        globalThis[Symbol.for('dd-trace')][Symbol.for('dd-trace.debugger.probeSampler')]
+      )
+      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 1, 0), true)
+      sinon.assert.notCalled(budgetChannel.port2.postMessage)
+      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 1, 0), false)
+      sinon.assert.calledOnceWithExactly(budgetChannel.port2.postMessage, { probeIndex: 7, exhausted: true })
     })
   })
 
@@ -583,13 +602,14 @@ describe('debugger/index', () => {
     it('should apply the evaluation time budget to the probe sampler', () => {
       DynamicInstrumentation.start(config, rc)
       const sampler = globalThis[Symbol.for('dd-trace')][Symbol.for('dd-trace.debugger.probeSampler')]
+      const budgetArgs = [10_000, 3_600_000_000_000]
       const hrtime = sinon.stub(process.hrtime, 'bigint')
       try {
         // A 15ms evaluation is within the configured 10ms budget only once the budget is raised
         hrtime.returns(0n)
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1', false), true)
+        assert.strictEqual(sampler.shouldEvaluateCondition(0, 'probe-1', false), true)
         hrtime.returns(15_000_000n)
-        assert.strictEqual(sampler.conditionEvaluated(0, 'probe-1', true, 0n, false), true)
+        assert.strictEqual(sampler.conditionEvaluated(0, 'probe-1', true, 0n, false, ...budgetArgs), true)
         assert.strictEqual(
           sampler.takeConditionError('probe-1'),
           'Condition evaluation exceeded its time budget of 10ms (took 15.0ms)'
@@ -597,12 +617,12 @@ describe('debugger/index', () => {
 
         config.dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS = 20
         DynamicInstrumentation.configure(config)
-        sampler.remove('probe-1')
+        sampler.remove('probe-1', 0)
 
         hrtime.returns(0n)
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1', false), true)
+        assert.strictEqual(sampler.shouldEvaluateCondition(0, 'probe-1', false), true)
         hrtime.returns(15_000_000n)
-        assert.strictEqual(sampler.conditionEvaluated(0, 'probe-1', true, 0n, false), true)
+        assert.strictEqual(sampler.conditionEvaluated(0, 'probe-1', true, 0n, false, ...budgetArgs), true)
         assert.strictEqual(sampler.takeConditionError('probe-1'), undefined)
       } finally {
         hrtime.restore()

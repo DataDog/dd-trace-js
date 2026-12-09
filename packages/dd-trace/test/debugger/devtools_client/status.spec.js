@@ -171,6 +171,94 @@ describe('diagnostic message http requests', function () {
     })
   }
 
+  describe('budget statuses', function () {
+    const probe = { id: 'foo', version: 0, budget: { limit: 5, unit: 'TOTAL' } }
+    const emitting = formatAsDiagnosticsEvent({ probeId: 'foo', version: 0, status: 'EMITTING', exception: undefined })
+    const budgetExceeded = {
+      ...formatAsDiagnosticsEvent({
+        probeId: 'foo', version: 0, status: 'BUDGET_EXCEEDED', exception: undefined,
+      }),
+      message: 'Probe foo has exceeded its budget of 5 events (TOTAL).',
+    }
+
+    it('should report an exceeded budget with its limit and unit', function () {
+      statusproxy.ackEmitting(probe)
+      assert.strictEqual(statusproxy.ackBudgetExceeded(probe), true)
+      clock.tick(1000)
+
+      assert.deepStrictEqual(getFormPayload(request), [emitting, budgetExceeded])
+    })
+
+    it('should report that the probe is emitting before its budget is exceeded, if it has not yet', function () {
+      statusproxy.ackBudgetExceeded(probe)
+      clock.tick(1000)
+
+      assert.deepStrictEqual(getFormPayload(request), [emitting, budgetExceeded])
+    })
+
+    it('should not report that a probe whose budget was reported as exceeded is emitting', function () {
+      statusproxy.ackBudgetExceeded(probe)
+      jsonBuffer.write.resetHistory()
+
+      statusproxy.ackEmitting(probe)
+      // Past the deduplication of statuses
+      clock.tick(60 * 60 * 1000 + 1)
+      statusproxy.ackEmitting(probe)
+
+      sinon.assert.notCalled(jsonBuffer.write)
+    })
+
+    it('should report that the probe emits again, and that its budget is exceeded again', function () {
+      statusproxy.ackBudgetExceeded(probe)
+      assert.strictEqual(statusproxy.ackBudgetEmitting(probe), true)
+      statusproxy.ackBudgetExceeded(probe)
+      clock.tick(1000)
+
+      assert.deepStrictEqual(getFormPayload(request), [emitting, budgetExceeded, emitting, budgetExceeded])
+    })
+
+    it('should report that a probe is emitting once it emits again after its budget was exceeded', function () {
+      statusproxy.ackBudgetExceeded(probe)
+      statusproxy.ackBudgetEmitting(probe)
+      jsonBuffer.write.resetHistory()
+
+      // Past the deduplication of statuses
+      clock.tick(60 * 60 * 1000 + 1)
+      statusproxy.ackEmitting(probe)
+
+      sinon.assert.calledOnceWithExactly(jsonBuffer.write, JSON.stringify(formatAsDiagnosticsEvent({
+        probeId: 'foo', version: 0, status: 'EMITTING', exception: undefined, timestamp: now + 60 * 60 * 1000 + 1,
+      })))
+    })
+
+    it('should not let an exceeded budget affect another version of the probe', function () {
+      statusproxy.ackBudgetExceeded(probe)
+      jsonBuffer.write.resetHistory()
+
+      statusproxy.ackEmitting({ ...probe, version: 1 })
+
+      sinon.assert.calledOnceWithExactly(jsonBuffer.write, JSON.stringify(formatAsDiagnosticsEvent({
+        probeId: 'foo', version: 1, status: 'EMITTING', exception: undefined,
+      })))
+    })
+
+    it('should not consider a budget status reported if the diagnostics queue is full', function () {
+      statusproxy.ackEmitting(probe)
+      jsonBuffer.write.restore()
+      const write = sinon.stub(jsonBuffer, 'write').returns(false)
+
+      assert.strictEqual(statusproxy.ackBudgetExceeded(probe), false)
+      assert.strictEqual(statusproxy.ackBudgetEmitting(probe), false)
+
+      write.restore()
+      sinon.spy(jsonBuffer, 'write')
+      // Past the deduplication of statuses
+      clock.tick(60 * 60 * 1000 + 1)
+      statusproxy.ackEmitting(probe)
+      sinon.assert.calledOnce(jsonBuffer.write)
+    })
+  })
+
   describe('diagnostics queue', function () {
     it('should bound the queue, release completed uploads, and retry a dropped status', function () {
       let accepted = 0
