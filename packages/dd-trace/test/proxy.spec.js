@@ -170,6 +170,8 @@ describe('TracerProxy', () => {
       DD_APP_KEY: 'app-key',
       DD_TRACE_ENABLED: true,
       testOptimization: {},
+      dataStreams: { DD_DATA_STREAMS_ENABLED: false },
+      dbm: { DD_DBM_PROPAGATION_MODE: 'disabled' },
       featureFlags: {
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_ENABLED: false,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 30_000,
@@ -864,6 +866,17 @@ describe('TracerProxy', () => {
         sinon.assert.calledWith(config.setRemoteConfig, conf)
         sinon.assert.calledWith(tracer.configure, config)
         sinon.assert.calledWith(pluginManager.configure, config)
+      })
+
+      it('applies DD_DATA_STREAMS_ENABLED to the config before reconfiguring the tracer', () => {
+        proxy.init()
+        tracer.configure.resetHistory()
+
+        const handleApmTracing = handlers.get('APM_TRACING')
+        handleApmTracing(createApmTracingTransaction('dsm', { DD_DATA_STREAMS_ENABLED: 'true' }))
+
+        sinon.assert.calledWith(config.setRemoteConfig, { DD_DATA_STREAMS_ENABLED: 'true' })
+        sinon.assert.callOrder(config.setRemoteConfig, tracer.configure)
       })
 
       it('logs missing AI Guard configuration once across remote config updates', () => {
