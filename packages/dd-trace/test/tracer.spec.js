@@ -859,6 +859,18 @@ describe('Tracer', () => {
   })
 
   describe('Test Optimization service discovery metadata', () => {
+    let originalOtelCtx
+
+    beforeEach(() => {
+      originalOtelCtx = process.env.DD_TRACE_OTEL_CTX_ENABLED
+      delete process.env.DD_TRACE_OTEL_CTX_ENABLED
+    })
+
+    afterEach(() => {
+      if (originalOtelCtx === undefined) delete process.env.DD_TRACE_OTEL_CTX_ENABLED
+      else process.env.DD_TRACE_OTEL_CTX_ENABLED = originalOtelCtx
+    })
+
     it('should skip storing service discovery metadata when Test Optimization is enabled', () => {
       const storeConfig = sinon.stub()
       const freshGetConfig = proxyquire('../src/config', {})
@@ -881,22 +893,16 @@ describe('Tracer', () => {
       const PatchedTracer = proxyquire('../src/tracer', {
         './tracer_metadata': storeConfig,
       })
-      const originalOtelCtx = process.env.DD_TRACE_OTEL_CTX_ENABLED
 
-      try {
-        process.env.DD_TRACE_OTEL_CTX_ENABLED = 'true'
+      process.env.DD_TRACE_OTEL_CTX_ENABLED = 'true'
 
-        // eslint-disable-next-line no-new
-        new PatchedTracer(freshGetConfig({
-          isCiVisibility: true,
-          experimental: { exporter: 'playwright_worker' },
-        }))
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({
+        isCiVisibility: true,
+        experimental: { exporter: 'playwright_worker' },
+      }))
 
-        sinon.assert.calledOnce(storeConfig)
-      } finally {
-        if (originalOtelCtx === undefined) delete process.env.DD_TRACE_OTEL_CTX_ENABLED
-        else process.env.DD_TRACE_OTEL_CTX_ENABLED = originalOtelCtx
-      }
+      sinon.assert.calledOnce(storeConfig)
     })
 
     it('should store service discovery metadata for regular APM tracer instances', () => {
