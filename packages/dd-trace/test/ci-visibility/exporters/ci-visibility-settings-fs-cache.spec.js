@@ -1,9 +1,11 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { pathToFileURL } = require('node:url')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
 const nock = require('nock')
@@ -108,9 +110,9 @@ function makeExporter (testOptimization, exporterUrl = url) {
   })
 }
 
-function requestLibraryConfiguration (exporter) {
+function requestLibraryConfiguration (exporter, testConfiguration = TEST_CONFIGURATION) {
   return new Promise((resolve, reject) => {
-    exporter.getLibraryConfiguration(TEST_CONFIGURATION, (err, libraryConfig) => {
+    exporter.getLibraryConfiguration(testConfiguration, (err, libraryConfig) => {
       if (err) return reject(err)
       resolve(libraryConfig)
     })
@@ -1087,7 +1089,7 @@ describe('ci-visibility settings filesystem cache', () => {
     }
   })
 
-  it('skips redundant git upload and git gate when skippable suites are already in the filesystem cache', async () => {
+  it('skips redundant git upload when skippable suites are fs-cached and retains the snapshot', async () => {
     const {
       buildSkippableSuitesCacheKey,
     } = require('../../../src/ci-visibility/intelligent-test-runner/get-skippable-suites')
@@ -1128,7 +1130,10 @@ describe('ci-visibility settings filesystem cache', () => {
     try {
       await requestLibraryConfiguration(exporter)
       assert.strictEqual(gitUploadStarted, false, 'should not start redundant git upload when skippable is cached')
-      assert.strictEqual(await exporter._gitUploadPromise, undefined)
+
+      // Even if the filesystem entry expires or disappears before getSkippableSuites runs,
+      // the validated snapshot prefetched while applying settings is still served without a live request.
+      fs.unlinkSync(getCachePath(skippableKey))
 
       const skippableResult = await new Promise((resolve, reject) => {
         exporter.getSkippableSuites(TEST_CONFIGURATION, (err, suites, correlationId) => {
@@ -1136,6 +1141,7 @@ describe('ci-visibility settings filesystem cache', () => {
           resolve({ suites, correlationId })
         })
       })
+      assert.strictEqual(gitUploadStarted, false)
       assert.deepStrictEqual(skippableResult, {
         suites: ['cached.spec.js'],
         correlationId: 'corr-cached',
@@ -1143,6 +1149,197 @@ describe('ci-visibility settings filesystem cache', () => {
     } finally {
       cleanup(exporter, TEST_CONFIGURATION)
       try { fs.unlinkSync(getCachePath(skippableKey)) } catch { /* ignore */ }
+    }
+  })
+
+  it('starts deferred git upload and preserves git gate when getSkippableSuites misses cache', async () => {
+    const {
+      buildSkippableSuitesCacheKey,
+    } = require('../../../src/ci-visibility/intelligent-test-runner/get-skippable-suites')
+    const exporter = makeExporter({
+      DD_CIVISIBILITY_ITR_ENABLED: true,
+      DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+    })
+    exporter._resolveCanUseCiVisProtocol(true)
+    cleanup(exporter, TEST_CONFIGURATION)
+
+    const settingsKey = cacheKeyForConfiguration(exporter, TEST_CONFIGURATION)
+    const cachedSettings = parseLibraryConfigurationResponse(SETTINGS_NO_GIT)
+    fs.writeFileSync(
+      getCachePath(settingsKey),
+      JSON.stringify({ timestamp: Date.now(), data: cachedSettings }),
+      'utf8'
+    )
+
+    // Only the default testLevel ('suite') entry is present when settings are applied.
+    const suiteRequestConfig = exporter.getRequestConfiguration(TEST_CONFIGURATION)
+    const suiteSkippableKey = buildSkippableSuitesCacheKey(suiteRequestConfig)
+    fs.writeFileSync(
+      getCachePath(suiteSkippableKey),
+      JSON.stringify({
+        timestamp: Date.now(),
+        data: {
+          skippableSuites: ['cached.spec.js'],
+          correlationId: 'corr-cached',
+        },
+      }),
+      'utf8'
+    )
+
+    const testLevelConfig = { ...TEST_CONFIGURATION, testLevel: 'test' }
+    const testSkippableKey = buildSkippableSuitesCacheKey(exporter.getRequestConfiguration(testLevelConfig))
+
+    let gitUploadCalls = 0
+    let finishGitUpload
+    exporter.sendGitMetadata = function () {
+      gitUploadCalls++
+      finishGitUpload = (err) => this._resolveGit(err)
+    }
+
+    const skippableScope = nock(`http://${hostname}:${port}`)
+      .post('/api/v2/ci/tests/skippable')
+      .reply(200, {
+        meta: { correlation_id: 'corr-live' },
+        data: [{ type: 'test', attributes: { suite: 'live.spec.js', name: 'runs live' } }],
+      })
+
+    try {
+      await requestLibraryConfiguration(exporter)
+      assert.strictEqual(gitUploadCalls, 0)
+
+      let settled = false
+      const liveRequest = new Promise((resolve, reject) => {
+        exporter.getSkippableSuites(testLevelConfig, (err, suites, correlationId) => {
+          settled = true
+          if (err) return reject(err)
+          resolve({ suites, correlationId })
+        })
+      })
+
+      // Requesting an uncached variant must trigger the deferred git upload and wait for it before calling the API.
+      assert.strictEqual(gitUploadCalls, 1)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(settled, false)
+      assert.strictEqual(skippableScope.isDone(), false)
+
+      finishGitUpload(null)
+      const result = await liveRequest
+      assert.strictEqual(skippableScope.isDone(), true)
+      assert.deepStrictEqual(result, {
+        suites: [{ suite: 'live.spec.js', name: 'runs live' }],
+        correlationId: 'corr-live',
+      })
+    } finally {
+      cleanup(exporter, TEST_CONFIGURATION)
+      try { fs.unlinkSync(getCachePath(suiteSkippableKey)) } catch { /* ignore */ }
+      try { fs.unlinkSync(getCachePath(testSkippableKey)) } catch { /* ignore */ }
+      try { fs.unlinkSync(getLockPath(testSkippableKey)) } catch { /* ignore */ }
+    }
+  })
+
+  it('preserves shallow-history recovery for impacted tests when settings and skippable are fs-cached', async () => {
+    const {
+      buildSkippableSuitesCacheKey,
+    } = require('../../../src/ci-visibility/intelligent-test-runner/get-skippable-suites')
+
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-shallow-impacted-'))
+    const originDir = path.join(tempDir, 'origin')
+    const shallowDir = path.join(tempDir, 'shallow')
+    const fullDir = path.join(tempDir, 'full')
+    fs.mkdirSync(originDir)
+
+    const gitArgs = ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com']
+    execFileSync('git', ['init', '-b', 'main'], { cwd: originDir, stdio: 'pipe' })
+    fs.writeFileSync(path.join(originDir, 'a.txt'), 'one\n')
+    execFileSync('git', ['add', 'a.txt'], { cwd: originDir, stdio: 'pipe' })
+    execFileSync('git', [...gitArgs, 'commit', '-m', 'first'], { cwd: originDir, stdio: 'pipe' })
+    fs.writeFileSync(path.join(originDir, 'a.txt'), 'two\n')
+    execFileSync('git', ['add', 'a.txt'], { cwd: originDir, stdio: 'pipe' })
+    execFileSync('git', [...gitArgs, 'commit', '-m', 'second'], { cwd: originDir, stdio: 'pipe' })
+    const originUrl = pathToFileURL(originDir).href
+    execFileSync('git', ['clone', '--depth=1', originUrl, shallowDir], { stdio: 'pipe' })
+    execFileSync('git', ['clone', originUrl, fullDir], { stdio: 'pipe' })
+
+    const impactedSettings = parseLibraryConfigurationResponse({
+      data: {
+        attributes: {
+          itr_enabled: true,
+          require_git: false,
+          code_coverage: true,
+          tests_skipping: true,
+          known_tests_enabled: false,
+          impacted_tests_enabled: true,
+        },
+      },
+    })
+
+    const shallowConfig = { ...TEST_CONFIGURATION, gitRoot: shallowDir }
+    const fullConfig = { ...TEST_CONFIGURATION, gitRoot: fullDir }
+
+    const shallowExporter = makeExporter({
+      DD_CIVISIBILITY_ITR_ENABLED: true,
+      DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+      DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED: true,
+      DD_CIVISIBILITY_IMPACTED_TESTS_DETECTION_ENABLED: true,
+    })
+    shallowExporter._resolveCanUseCiVisProtocol(true)
+
+    const fullExporter = makeExporter({
+      DD_CIVISIBILITY_ITR_ENABLED: true,
+      DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+      DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED: true,
+      DD_CIVISIBILITY_IMPACTED_TESTS_DETECTION_ENABLED: true,
+    })
+    fullExporter._resolveCanUseCiVisProtocol(true)
+
+    const settingsKey = cacheKeyForConfiguration(shallowExporter, shallowConfig)
+    const skippableKey = buildSkippableSuitesCacheKey(shallowExporter.getRequestConfiguration(shallowConfig))
+
+    try {
+      fs.writeFileSync(
+        getCachePath(settingsKey),
+        JSON.stringify({ timestamp: Date.now(), data: impactedSettings }),
+        'utf8'
+      )
+      fs.writeFileSync(
+        getCachePath(skippableKey),
+        JSON.stringify({
+          timestamp: Date.now(),
+          data: { skippableSuites: ['cached.spec.js'], correlationId: 'corr-cached' },
+        }),
+        'utf8'
+      )
+
+      let shallowGitUploadCalls = 0
+      shallowExporter.sendGitMetadata = function () {
+        shallowGitUploadCalls++
+        this._resolveGit()
+      }
+
+      await requestLibraryConfiguration(shallowExporter, shallowConfig)
+      assert.strictEqual(
+        shallowGitUploadCalls,
+        1,
+        'shallow checkout with impacted tests enabled must still start git upload for shallow-history recovery'
+      )
+
+      // Non-shallow checkout with impacted tests enabled should still skip redundant git upload
+      let fullGitUploadCalls = 0
+      fullExporter.sendGitMetadata = function () {
+        fullGitUploadCalls++
+        this._resolveGit()
+      }
+
+      await requestLibraryConfiguration(fullExporter, fullConfig)
+      assert.strictEqual(
+        fullGitUploadCalls,
+        0,
+        'non-shallow checkout with cached skippable suites should still skip redundant git upload'
+      )
+    } finally {
+      cleanup(shallowExporter, shallowConfig)
+      try { fs.unlinkSync(getCachePath(skippableKey)) } catch { /* ignore */ }
+      fs.rmSync(tempDir, { recursive: true, force: true })
     }
   })
 })

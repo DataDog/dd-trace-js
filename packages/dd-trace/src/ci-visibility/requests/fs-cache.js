@@ -17,6 +17,9 @@ const CACHE_LOCK_TIMEOUT_MS = 120_000 // 2 minutes
 const CACHE_LOCK_HEARTBEAT_MS = 30_000 // 30 seconds
 const CACHE_WAIT_TIMEOUT_MS = CACHE_LOCK_TIMEOUT_MS
 const TAKEOVER_LOCK_TIMEOUT_MS = 5000
+const TAKEOVER_WRITE_WINDOW_MS = Math.floor(TAKEOVER_LOCK_TIMEOUT_MS / 2)
+const MAX_TAKEOVER_GENERATIONS = 8
+const TAKEOVER_MARKER_INFIX = '.lock.takeover.'
 const EMPTY_LOCK_GRACE_MS = 2000
 const MAX_CLOCK_SKEW_MS = 5000
 const PRUNE_INTERVAL_MS = 5 * 60 * 1000
@@ -272,10 +275,24 @@ function getLockPath (cacheKey) {
 }
 
 /**
+ * Builds the generation-numbered takeover marker path scoped to a specific stale lock identity.
+ *
  * @param {string} lockPath
+ * @param {string} staleId
+ * @param {number} generation
  */
-function getTakeoverLockPath (lockPath) {
-  return `${lockPath}.takeover`
+function getTakeoverMarkerPath (lockPath, staleId, generation) {
+  return `${lockPath}.takeover.${staleId}.${generation}`
+}
+
+/**
+ * Derives a filename-safe identifier for a stale lock's raw contents.
+ *
+ * @param {string} content
+ */
+function getStaleLockId (content) {
+  if (content === '') return 'empty'
+  return createHash('sha256').update(content).digest('hex').slice(0, 16)
 }
 
 /**
@@ -315,6 +332,102 @@ function renameAtomic (src, dest) {
 }
 
 /**
+ * Removes an expired `.json` cache file while holding its corresponding lock so pruning
+ * cannot delete a fresh entry written by a concurrent worker.
+ *
+ * @param {string} dir
+ * @param {string} name
+ * @param {string} filePath
+ */
+function pruneExpiredCacheFile (dir, name, filePath) {
+  const key = name.slice(3, -5)
+  const lockPath = path.join(dir, `dd-${key}.lock`)
+  const pruneToken = randomUUID()
+  const acquired = acquireLockFile(lockPath, pruneToken)
+  if (acquired !== true) return
+
+  try {
+    const stats = fs.lstatSync(filePath)
+    if (stats.isFile() && Date.now() - stats.mtimeMs > MAX_CACHE_FILE_AGE_MS) {
+      fs.unlinkSync(filePath)
+    }
+  } catch {
+    // Ignore concurrent removals or stat errors
+  } finally {
+    releaseOwnedLock(lockPath, pruneToken)
+  }
+}
+
+/**
+ * Removes a long-stale `.lock` file behind the serialized takeover protocol so pruning
+ * cannot unlink a live replacement lock acquired by a concurrent worker.
+ *
+ * @param {string} lockPath
+ */
+function pruneStaleLockFile (lockPath) {
+  const inspected = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
+  if (inspected.state !== 'stale' || !inspected.staleId) return
+
+  withTakeoverLock(lockPath, inspected.staleId, (takeoverDeadline, markRemoved) => {
+    const current = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
+    if (
+      current.state !== 'stale' ||
+      current.staleId !== inspected.staleId ||
+      monotonicNowMs() >= takeoverDeadline
+    ) {
+      return
+    }
+    try {
+      const stats = fs.lstatSync(lockPath)
+      if (!stats.isFile() || Date.now() - stats.mtimeMs <= CACHE_LOCK_TIMEOUT_MS * 2) {
+        return
+      }
+      fs.unlinkSync(lockPath)
+      markRemoved()
+    } catch {
+      // Ignore concurrent removals or stat errors
+    }
+  })
+}
+
+/**
+ * Removes an orphaned takeover marker once it is long-stale and no longer corresponds to
+ * the current main lock file.
+ *
+ * @param {string} dir
+ * @param {string} name
+ * @param {string} filePath
+ */
+function pruneStaleTakeoverMarker (dir, name, filePath) {
+  if (inspectLockFile(filePath, TAKEOVER_LOCK_TIMEOUT_MS).state !== 'stale') {
+    return
+  }
+
+  const infixIndex = name.indexOf(TAKEOVER_MARKER_INFIX)
+  if (infixIndex > 0) {
+    const lockPath = path.join(dir, `${name.slice(0, infixIndex)}.lock`)
+    const suffix = name.slice(infixIndex + TAKEOVER_MARKER_INFIX.length)
+    const dotIndex = suffix.lastIndexOf('.')
+    const markerStaleId = dotIndex > 0 ? suffix.slice(0, dotIndex) : undefined
+    if (markerStaleId) {
+      const mainLock = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
+      if (mainLock.state === 'stale' && mainLock.staleId === markerStaleId) {
+        return
+      }
+    }
+  }
+
+  try {
+    const stats = fs.lstatSync(filePath)
+    if (stats.isFile() && Date.now() - stats.mtimeMs > CACHE_LOCK_TIMEOUT_MS * 2) {
+      fs.unlinkSync(filePath)
+    }
+  } catch {
+    // Ignore concurrent removals or stat errors
+  }
+}
+
+/**
  * Opportunistically removes expired cache entries, stale locks, and orphaned temp files
  * inside the private cache directory so long-lived runners do not accumulate files forever.
  *
@@ -336,12 +449,19 @@ function pruneCacheDir (dir, excludeBasename) {
       const name = entries[i]
       if (!name.startsWith('dd-') || name === excludeBasename) continue
 
+      let kind
       let maxAgeMs
       if (name.includes('.tmp.')) {
+        kind = 'tmp'
         maxAgeMs = MAX_TMP_FILE_AGE_MS
-      } else if (name.endsWith('.lock') || name.endsWith('.takeover')) {
+      } else if (name.includes(TAKEOVER_MARKER_INFIX) || name.endsWith('.takeover')) {
+        kind = 'takeover'
+        maxAgeMs = CACHE_LOCK_TIMEOUT_MS * 2
+      } else if (name.endsWith('.lock')) {
+        kind = 'lock'
         maxAgeMs = CACHE_LOCK_TIMEOUT_MS * 2
       } else if (name.endsWith('.json')) {
+        kind = 'json'
         maxAgeMs = MAX_CACHE_FILE_AGE_MS
       } else {
         continue
@@ -350,10 +470,15 @@ function pruneCacheDir (dir, excludeBasename) {
       const filePath = path.join(dir, name)
       try {
         const stats = fs.lstatSync(filePath)
-        if (!stats.isFile()) continue
-        const age = now - stats.mtimeMs
-        if (age > maxAgeMs) {
+        if (!stats.isFile() || now - stats.mtimeMs <= maxAgeMs) continue
+        if (kind === 'tmp') {
           fs.unlinkSync(filePath)
+        } else if (kind === 'json') {
+          pruneExpiredCacheFile(dir, name, filePath)
+        } else if (kind === 'lock') {
+          pruneStaleLockFile(filePath)
+        } else {
+          pruneStaleTakeoverMarker(dir, name, filePath)
         }
       } catch {
         // Ignore concurrent removals or stat errors
@@ -650,7 +775,7 @@ function startLockHeartbeat (cacheKey, lockPath, token) {
  *
  * @param {string} lockPath
  * @param {number} [timeoutMs]
- * @returns {{ state: 'missing' | 'active' | 'unreadable' | 'stale' }}
+ * @returns {{ state: 'missing' | 'active' | 'unreadable' | 'stale', staleId?: string }}
  */
 function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
   let content
@@ -659,7 +784,7 @@ function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
   } catch (err) {
     if (err.code === 'ENOENT') return { state: 'missing' }
     if (TRANSIENT_LOCK_READ_CODES.has(err.code)) return { state: 'unreadable' }
-    return { state: 'stale' }
+    return { state: 'stale', staleId: 'unreadable' }
   }
 
   const now = Date.now()
@@ -673,12 +798,12 @@ function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
     } catch (err) {
       if (err.code === 'ENOENT') return { state: 'missing' }
     }
-    return { state: 'stale' }
+    return { state: 'stale', staleId: getStaleLockId(content) }
   }
 
   const lock = parseLockContent(content)
   if (!lock || !isValidTimestamp(lock.timestamp, now) || now - lock.timestamp > timeoutMs) {
-    return { state: 'stale' }
+    return { state: 'stale', staleId: getStaleLockId(content) }
   }
 
   const isSamePidNamespace = process.platform === 'linux'
@@ -694,62 +819,138 @@ function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
     isSamePidNamespace &&
     !isProcessAlive(lock.pid)
   ) {
-    return { state: 'stale' }
+    return { state: 'stale', staleId: getStaleLockId(content) }
   }
 
   return { state: 'active' }
 }
 
 /**
- * Serializes stale-lock replacement behind a short-lived takeover lock so two waiters
- * observing the same stale lock cannot delete each other's freshly acquired lock.
+ * Inspects takeover markers for `cacheKey` when the main lock file is absent.
  *
+ * @param {string} dir
  * @param {string} cacheKey
- * @param {string} lockPath
- * @returns {{ lockPath: string, token: string } | 'contended' | 'bypass'}
+ * @returns {{ state: 'missing' | 'active' | 'stale', staleId?: string }}
  */
-function tryTakeoverStaleLock (cacheKey, lockPath) {
-  const takeoverPath = getTakeoverLockPath(lockPath)
-  const takeoverToken = randomUUID()
-  let takeoverAcquired = acquireLockFile(takeoverPath, takeoverToken)
-
-  if (takeoverAcquired === undefined) return 'bypass'
-
-  if (!takeoverAcquired) {
-    if (inspectLockFile(takeoverPath, TAKEOVER_LOCK_TIMEOUT_MS).state !== 'stale') {
-      return 'contended'
-    }
-    try {
-      fs.unlinkSync(takeoverPath)
-    } catch (err) {
-      if (err.code !== 'ENOENT') return 'bypass'
-    }
-    takeoverAcquired = acquireLockFile(takeoverPath, takeoverToken)
-    if (takeoverAcquired === undefined) return 'bypass'
-    if (!takeoverAcquired) return 'contended'
+function inspectTakeoverMarkers (dir, cacheKey) {
+  const prefix = `dd-${cacheKey}${TAKEOVER_MARKER_INFIX}`
+  let entries
+  try {
+    entries = fs.readdirSync(dir)
+  } catch {
+    return { state: 'missing' }
   }
 
-  try {
-    const currentState = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS).state
-    if (currentState === 'active' || currentState === 'unreadable') {
+  let staleId
+  for (const name of entries) {
+    if (!name.startsWith(prefix)) continue
+    const markerPath = path.join(dir, name)
+    const { state } = inspectLockFile(markerPath, TAKEOVER_LOCK_TIMEOUT_MS)
+    if (state === 'active' || state === 'unreadable') {
+      return { state: 'active' }
+    }
+    if (state === 'stale' && staleId === undefined) {
+      const suffix = name.slice(prefix.length)
+      const dotIndex = suffix.lastIndexOf('.')
+      if (dotIndex > 0) {
+        staleId = suffix.slice(0, dotIndex)
+      }
+    }
+  }
+
+  return staleId === undefined ? { state: 'missing' } : { state: 'stale', staleId }
+}
+
+/**
+ * Runs `fn` while holding an exclusive generation-numbered takeover marker for `(lockPath, staleId)`.
+ * Waiters never unlink an existing takeover marker to recover a stale takeover; instead they
+ * advance atomically to the next generation so two waiters cannot delete each other's fresh marker.
+ *
+ * @template T
+ * @param {string} lockPath
+ * @param {string} staleId
+ * @param {(takeoverDeadline: number, markDone: () => void) => T} fn
+ * @returns {T | 'contended' | 'bypass'}
+ */
+function withTakeoverLock (lockPath, staleId, fn) {
+  let highestStaleGen = -1
+  for (let gen = 0; gen < MAX_TAKEOVER_GENERATIONS; gen++) {
+    const markerPath = getTakeoverMarkerPath(lockPath, staleId, gen)
+    const { state } = inspectLockFile(markerPath, TAKEOVER_LOCK_TIMEOUT_MS)
+    if (state === 'active' || state === 'unreadable') {
       return 'contended'
     }
-    if (currentState === 'stale') {
+    if (state === 'stale') {
+      highestStaleGen = gen
+    }
+  }
+
+  const nextGen = highestStaleGen + 1
+  if (nextGen >= MAX_TAKEOVER_GENERATIONS) {
+    return 'bypass'
+  }
+
+  const takeoverPath = getTakeoverMarkerPath(lockPath, staleId, nextGen)
+  const takeoverToken = randomUUID()
+  const takeoverDeadline = monotonicNowMs() + TAKEOVER_WRITE_WINDOW_MS
+  const acquired = acquireLockFile(takeoverPath, takeoverToken)
+
+  if (acquired === undefined) return 'bypass'
+  if (!acquired) return 'contended'
+
+  let completed = false
+  try {
+    return fn(takeoverDeadline, () => {
+      completed = true
+    })
+  } finally {
+    releaseOwnedLock(takeoverPath, takeoverToken)
+    if (completed) {
+      // Safe to remove dead prior generations only after `lockPath` no longer matches `staleId`.
+      for (let gen = 0; gen < nextGen; gen++) {
+        const oldPath = getTakeoverMarkerPath(lockPath, staleId, gen)
+        if (inspectLockFile(oldPath, TAKEOVER_LOCK_TIMEOUT_MS).state === 'stale') {
+          try { fs.unlinkSync(oldPath) } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Serializes stale-lock replacement behind a generation-numbered takeover marker so two waiters
+ * observing the same stale lock (or stale takeover marker) cannot delete each other's fresh lock.
+ *
+ * @param {string} lockPath
+ * @param {string} staleId
+ * @returns {{ lockPath: string, token: string } | 'contended' | 'bypass'}
+ */
+function tryTakeoverStaleLock (lockPath, staleId) {
+  return withTakeoverLock(lockPath, staleId, (takeoverDeadline, markReplaced) => {
+    const current = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
+    if (current.state === 'active' || current.state === 'unreadable') {
+      return 'contended'
+    }
+    if (current.state === 'stale') {
+      if (current.staleId !== staleId || monotonicNowMs() >= takeoverDeadline) {
+        return 'contended'
+      }
       try {
         fs.unlinkSync(lockPath)
       } catch (err) {
         if (err.code !== 'ENOENT') return 'bypass'
       }
+    } else if (monotonicNowMs() >= takeoverDeadline) {
+      return 'contended'
     }
 
     const token = randomUUID()
     const acquired = acquireLockFile(lockPath, token)
     if (acquired === undefined) return 'bypass'
     if (!acquired) return 'contended'
+    markReplaced()
     return { lockPath, token }
-  } finally {
-    releaseOwnedLock(takeoverPath, takeoverToken)
-  }
+  })
 }
 
 /**
@@ -824,6 +1025,7 @@ function runBypassFetch (fetchFn, done) {
  * @param {(data: unknown) => boolean} [validate] - Optional cached payload validator.
  */
 function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) {
+  const dir = path.dirname(lockPath)
   const waitDeadline = monotonicNowMs() + CACHE_WAIT_TIMEOUT_MS
   let attempt = 0
 
@@ -837,8 +1039,8 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
     setTimeout(poll, delayMs)
   }
 
-  const attemptTakeover = () => {
-    const takeover = tryTakeoverStaleLock(cacheKey, lockPath)
+  const attemptTakeover = (staleId) => {
+    const takeover = tryTakeoverStaleLock(lockPath, staleId)
     if (takeover === 'bypass') {
       return runBypassFetch(fetchFn, done)
     }
@@ -865,27 +1067,27 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
       return runBypassFetch(fetchFn, done)
     }
 
-    const { state } = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
-    if (state === 'missing') {
+    const inspected = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
+    if (inspected.state === 'missing') {
       const cachedAfterRelease = readFromCache(cacheKey, cacheTtlMs, validate)
       if (cachedAfterRelease) {
         return done(null, cachedAfterRelease.data)
       }
-      const takeoverState = inspectLockFile(getTakeoverLockPath(lockPath), TAKEOVER_LOCK_TIMEOUT_MS).state
-      if (takeoverState === 'active' || takeoverState === 'unreadable') {
+      const takeoverMarker = inspectTakeoverMarkers(dir, cacheKey)
+      if (takeoverMarker.state === 'active') {
         return scheduleNextPoll()
       }
-      if (takeoverState === 'stale') {
+      if (takeoverMarker.state === 'stale' && takeoverMarker.staleId) {
         log.debug('%s takeover lock is stale while main lock is missing, attempting takeover', cacheKey)
-        return attemptTakeover()
+        return attemptTakeover(takeoverMarker.staleId)
       }
       log.debug('%s lock released without cache entry, bypassing cache', cacheKey)
       return runBypassFetch(fetchFn, done)
     }
 
-    if (state === 'stale') {
+    if (inspected.state === 'stale' && inspected.staleId) {
       log.debug('%s lock is stale, attempting takeover', cacheKey)
-      return attemptTakeover()
+      return attemptTakeover(inspected.staleId)
     }
 
     scheduleNextPoll()

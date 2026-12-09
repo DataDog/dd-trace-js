@@ -13,8 +13,8 @@ const {
 const { getLibraryConfiguration: getLibraryConfigurationRequest } = require('../requests/get-library-configuration')
 const { withCache, writeToCache } = require('../requests/fs-cache')
 const {
+  buildSkippableSuitesCacheKey,
   getSkippableSuites: getSkippableSuitesRequest,
-  hasValidCachedSkippableSuites,
   logSkippableSuitesResponse,
   readCachedSkippableSuites,
 } = require('../intelligent-test-runner/get-skippable-suites')
@@ -34,6 +34,11 @@ const log = require('../../log')
 const telemetry = require('../../telemetry')
 const { getSegment } = require('../../util')
 const BufferingExporter = require('../../exporters/common/buffering-exporter')
+const {
+  hasGitRepository,
+  isGitAvailable,
+  isShallowRepository,
+} = require('../../plugins/util/git')
 const { GIT_REPOSITORY_URL, GIT_COMMIT_SHA } = require('../../plugins/util/tags')
 const {
   createFinalFlushTimeoutError,
@@ -219,6 +224,8 @@ class CiVisibilityExporter extends BufferingExporter {
   #pendingMediaUploads = new Set()
   #mediaFlushWaiters = new Set()
   #deferredTestSuiteSpans = new Map()
+  #deferredGitUpload
+  #prefetchedFsSkippableSuites = new Map()
   #gitUploadTimeoutId
   #gitHistoryReadyPromise
   #resolveGitHistoryReady
@@ -342,7 +349,16 @@ class CiVisibilityExporter extends BufferingExporter {
       const { skippableSuites, correlationId, coverage } = cachedSkippableSuites
       return callback(null, skippableSuites, correlationId, coverage)
     }
-    const fsCachedSkippableSuites = readCachedSkippableSuites(requestConfiguration)
+    const fsCacheKey = this.#prefetchedFsSkippableSuites.size > 0
+      ? buildSkippableSuitesCacheKey(requestConfiguration)
+      : undefined
+    const prefetchedSkippableSuites = fsCacheKey
+      ? this.#prefetchedFsSkippableSuites.get(fsCacheKey)
+      : undefined
+    if (prefetchedSkippableSuites) {
+      this.#prefetchedFsSkippableSuites.delete(fsCacheKey)
+    }
+    const fsCachedSkippableSuites = prefetchedSkippableSuites || readCachedSkippableSuites(requestConfiguration)
     if (fsCachedSkippableSuites) {
       const testLevel = requestConfiguration.testLevel || 'suite'
       const shouldConsiderLineCoverage = Boolean(
@@ -356,6 +372,11 @@ class CiVisibilityExporter extends BufferingExporter {
         fsCachedSkippableSuites.correlationId,
         fsCachedSkippableSuites.coverage
       )
+    }
+    if (this.#deferredGitUpload) {
+      const deferred = this.#deferredGitUpload
+      this.#deferredGitUpload = undefined
+      this.sendGitMetadata(deferred.repositoryUrl, deferred.sha, deferred.gitRoot)
     }
     this._gitUploadPromise.then(gitUploadError => {
       const isKnownCommitUnavailable = gitUploadError?.code === 'ERR_GIT_COMMIT_UNAVAILABLE' &&
@@ -460,6 +481,34 @@ class CiVisibilityExporter extends BufferingExporter {
   }
 
   /**
+   * Reads and retains validated filesystem-cached skippable suites for the current configuration
+   * so `getSkippableSuites` can consume the same snapshot even if the cache expires in between.
+   *
+   * @param {object} configuration
+   */
+  #prefetchFsCachedSkippableSuites (configuration) {
+    this.#prefetchedFsSkippableSuites.clear()
+    const configs = this._libraryConfig.isCoverageReportUploadEnabled
+      ? [
+          { ...configuration, isCoverageReportUploadEnabled: true, isLineCoverageSupported: true },
+          { ...configuration, isCoverageReportUploadEnabled: true, isLineCoverageSupported: false },
+        ]
+      : [{ ...configuration, isCoverageReportUploadEnabled: false }]
+    const prefetched = []
+    for (const cfg of configs) {
+      const cached = readCachedSkippableSuites(cfg)
+      if (!cached) {
+        return false
+      }
+      prefetched.push([buildSkippableSuitesCacheKey(cfg), cached])
+    }
+    for (const [key, value] of prefetched) {
+      this.#prefetchedFsSkippableSuites.set(key, value)
+    }
+    return true
+  }
+
+  /**
    * Applies a resolved (cached or freshly fetched) library configuration: writes it to the
    * shared settings cache, filters it through local kill switches, and resolves the git
    * upload promise according to whether git metadata still needs to be uploaded.
@@ -471,35 +520,42 @@ class CiVisibilityExporter extends BufferingExporter {
    * @param {Function} callback - Completion callback.
    */
   _applyCachedSettings (settings, configuration, repositoryUrl, isFilesystemCache, callback) {
+    this.#deferredGitUpload = undefined
+    this.#prefetchedFsSkippableSuites.clear()
     if (isFilesystemCache) {
       incrementCountMetric(TELEMETRY_GIT_REQUESTS_SETTINGS_RESPONSE, settings)
     }
     writeSettingsToCache(settings)
     this._libraryConfig = this.filterConfiguration(settings)
     this._recordDynamicAtrTelemetry()
-    const hasFsCachedSkippableSuites = isFilesystemCache && !this._libraryConfig.requireGit && (
-      this._libraryConfig.isCoverageReportUploadEnabled
-        ? (
-            hasValidCachedSkippableSuites({
-              ...configuration,
-              isCoverageReportUploadEnabled: true,
-              isLineCoverageSupported: true,
-            }) &&
-            hasValidCachedSkippableSuites({
-              ...configuration,
-              isCoverageReportUploadEnabled: true,
-              isLineCoverageSupported: false,
-            })
-          )
-        : hasValidCachedSkippableSuites(configuration)
+    const gitRoot = configuration.gitRoot || process.cwd()
+    const needsShallowHistoryRecovery = Boolean(
+      this._libraryConfig.isImpactedTestsEnabled &&
+      this._config.testOptimization.DD_CIVISIBILITY_GIT_UPLOAD_ENABLED &&
+      this._config.testOptimization.DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED &&
+      isGitAvailable() &&
+      hasGitRepository(gitRoot) &&
+      isShallowRepository(true, gitRoot)
     )
-    const canUseCachedSkippableSuites = !this.shouldRequestSkippableSuites() ||
-      hasFsCachedSkippableSuites ||
+    const hasHttpCachedSkippableSuites = !this.shouldRequestSkippableSuites() ||
       this._testOptimizationHttpCache.hasValidSkippableSuites({
         testLevel: configuration.testLevel,
         isCoverageReportUploadEnabled: configuration.isCoverageReportUploadEnabled,
       })
-    if (!canUseCachedSkippableSuites && (this._libraryConfig.requireGit || isFilesystemCache)) {
+    const hasFsCachedSkippableSuites = !hasHttpCachedSkippableSuites &&
+      isFilesystemCache &&
+      !this._libraryConfig.requireGit &&
+      !needsShallowHistoryRecovery &&
+      this.#prefetchFsCachedSkippableSuites(configuration)
+
+    if (hasFsCachedSkippableSuites) {
+      // Defer git metadata upload so cached skippable suites avoid redundant uploads,
+      // while preserving the upload gate if getSkippableSuites later needs a live request.
+      this.#deferredGitUpload = { repositoryUrl, sha: configuration.sha, gitRoot: configuration.gitRoot }
+    } else if (
+      (!hasHttpCachedSkippableSuites || needsShallowHistoryRecovery) &&
+      (this._libraryConfig.requireGit || isFilesystemCache)
+    ) {
       this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
     } else {
       this._resolveGit()
@@ -518,6 +574,8 @@ class CiVisibilityExporter extends BufferingExporter {
    * @param {Function} done - Completion callback.
    */
   _fetchLibraryConfigurationFromBackend (configuration, repositoryUrl, cacheKey, done) {
+    this.#deferredGitUpload = undefined
+    this.#prefetchedFsSkippableSuites.clear()
     this.sendGitMetadata(repositoryUrl, configuration.sha, configuration.gitRoot)
     getLibraryConfigurationRequest(configuration, (err, libraryConfig) => {
       // Mirror the original live path: keep the phase-1 config on `_libraryConfig` even
@@ -637,6 +695,7 @@ class CiVisibilityExporter extends BufferingExporter {
   }
 
   sendGitMetadata (repositoryUrl, sha, gitRoot = process.cwd()) {
+    this.#deferredGitUpload = undefined
     if (!this._config.testOptimization.DD_CIVISIBILITY_GIT_UPLOAD_ENABLED) {
       this._resolveGit()
       return

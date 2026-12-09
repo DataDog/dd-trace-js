@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -11,6 +12,11 @@ const sinon = require('sinon')
 const { version: tracerVersion } = require('../../../../../package.json')
 
 const realFs = fs
+
+function staleLockId (content) {
+  if (content === '') return 'empty'
+  return createHash('sha256').update(content).digest('hex').slice(0, 16)
+}
 
 describe('ci-visibility/requests/fs-cache', () => {
   let tempRoot
@@ -427,6 +433,88 @@ describe('ci-visibility/requests/fs-cache', () => {
       fsCache.writeToCache('post-interval-write', { ok: true })
       assert.strictEqual(realFs.existsSync(secondOldJson), false)
     })
+
+    it('protects fresh or concurrently locked cache files and locks from pruning', () => {
+      useFakeClock()
+      let refreshTargetBeforeLock
+      let replaceLockBeforeTakeover
+      const fsCache = loadFsCache({
+        fs: {
+          linkSync: (src, dest) => {
+            if (refreshTargetBeforeLock && dest === refreshTargetBeforeLock.lockPath) {
+              const refreshedSec = Math.floor(Date.now() / 1000)
+              realFs.writeFileSync(
+                refreshTargetBeforeLock.jsonPath,
+                JSON.stringify({ timestamp: Date.now(), data: { refreshed: true } }),
+                'utf8'
+              )
+              realFs.utimesSync(refreshTargetBeforeLock.jsonPath, refreshedSec, refreshedSec)
+              refreshTargetBeforeLock = undefined
+            }
+            if (replaceLockBeforeTakeover && dest === replaceLockBeforeTakeover.takeoverPath) {
+              realFs.writeFileSync(
+                replaceLockBeforeTakeover.lockPath,
+                JSON.stringify({
+                  token: 'live-replacement',
+                  pid: process.pid,
+                  host: os.hostname(),
+                  timestamp: Date.now(),
+                }),
+                'utf8'
+              )
+              replaceLockBeforeTakeover = undefined
+            }
+            return realFs.linkSync(src, dest)
+          },
+        },
+      })
+
+      const cacheDir = fsCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+      const nowSec = Math.floor(Date.now() / 1000)
+
+      // Case 1: expired .json whose lock is actively held must not be pruned
+      const lockedJson = path.join(cacheDir, 'dd-locked-old.json')
+      const lockedLock = path.join(cacheDir, 'dd-locked-old.lock')
+      realFs.writeFileSync(lockedJson, JSON.stringify({ timestamp: Date.now() - 4_000_000, data: { v: 1 } }), 'utf8')
+      realFs.utimesSync(lockedJson, nowSec - 4000, nowSec - 4000)
+      realFs.writeFileSync(lockedLock, JSON.stringify({
+        token: 'active-writer',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }), 'utf8')
+
+      // Case 2: expired .json refreshed just before pruning acquires its lock must not be deleted
+      const racingJson = path.join(cacheDir, 'dd-racing-refresh.json')
+      const racingLock = path.join(cacheDir, 'dd-racing-refresh.lock')
+      realFs.writeFileSync(racingJson, JSON.stringify({ timestamp: Date.now() - 4_000_000, data: { v: 1 } }), 'utf8')
+      realFs.utimesSync(racingJson, nowSec - 4000, nowSec - 4000)
+      refreshTargetBeforeLock = { jsonPath: racingJson, lockPath: racingLock }
+
+      // Case 3: stale .lock replaced with a live lock just before pruning acquires takeover must not be deleted
+      const racingStaleLock = path.join(cacheDir, 'dd-racing-lock.lock')
+      const staleLockContent = JSON.stringify({
+        token: 'old-dead-lock',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now() - 300_000,
+      })
+      realFs.writeFileSync(racingStaleLock, staleLockContent, 'utf8')
+      realFs.utimesSync(racingStaleLock, nowSec - 300, nowSec - 300)
+      replaceLockBeforeTakeover = {
+        lockPath: racingStaleLock,
+        takeoverPath: `${racingStaleLock}.takeover.${staleLockId(staleLockContent)}.0`,
+      }
+
+      fsCache.writeToCache('trigger-safe-prune', { ok: true })
+
+      assert.strictEqual(realFs.existsSync(lockedJson), true)
+      assert.strictEqual(realFs.existsSync(racingJson), true)
+      assert.deepStrictEqual(JSON.parse(realFs.readFileSync(racingJson, 'utf8')).data, { refreshed: true })
+      assert.strictEqual(realFs.existsSync(racingStaleLock), true)
+      assert.strictEqual(JSON.parse(realFs.readFileSync(racingStaleLock, 'utf8')).token, 'live-replacement')
+    })
   })
 
   describe('atomic locks, token ownership, and crash recovery', () => {
@@ -690,15 +778,16 @@ describe('ci-visibility/requests/fs-cache', () => {
       const fsCache = loadFsCache()
       const key = 'takeover-serialized'
       const lockPath = fsCache.getLockPath(key)
-      const takeoverPath = `${lockPath}.takeover`
-
-      // Stale main lock + active takeover lock held by another process
-      realFs.writeFileSync(lockPath, JSON.stringify({
+      const staleMainContent = JSON.stringify({
         token: 'stale-main',
         pid: process.pid,
         host: os.hostname(),
         timestamp: Date.now() - 180_000,
-      }))
+      })
+      const takeoverPath = `${lockPath}.takeover.${staleLockId(staleMainContent)}.0`
+
+      // Stale main lock + active takeover lock held by another process
+      realFs.writeFileSync(lockPath, staleMainContent)
       realFs.writeFileSync(takeoverPath, JSON.stringify({
         token: 'active-takeover',
         pid: process.pid,
@@ -714,15 +803,88 @@ describe('ci-visibility/requests/fs-cache', () => {
 
       fsCache.withCache(key, fetchFn, onDone)
 
-      // While .takeover is fresh (< 5s), waiter must remain contended and NOT steal the lock
+      // While generation 0 takeover marker is fresh (< 5s), waiter must remain contended and NOT steal the lock
       clock.tick(3_000)
       sinon.assert.notCalled(fetchFn)
 
-      // Once .takeover ages past 5_000ms, waiter recovers .takeover and takes over the stale main lock
+      // Once generation 0 ages past 5_000ms, waiter advances to generation 1, replaces the stale main lock,
+      // and cleans up the dead prior generation afterward
       clock.tick(3_000)
       sinon.assert.calledOnce(fetchFn)
       sinon.assert.calledOnceWithExactly(onDone, null, { wonTakeover: true })
       assert.strictEqual(realFs.existsSync(takeoverPath), false)
+      assert.strictEqual(realFs.existsSync(`${lockPath}.takeover.${staleLockId(staleMainContent)}.1`), false)
+    })
+
+    it('advances takeover generation without unlinking an existing marker during stale-marker recovery', () => {
+      useFakeClock()
+      const unlinkedBeforeFetch = []
+      const linkDestinations = []
+      const fsCache = loadFsCache({
+        fs: {
+          linkSync: (src, dest) => {
+            linkDestinations.push(dest)
+            return realFs.linkSync(src, dest)
+          },
+          unlinkSync: (target) => {
+            unlinkedBeforeFetch.push(target)
+            return realFs.unlinkSync(target)
+          },
+        },
+      })
+
+      const key = 'takeover-generation-race'
+      const lockPath = fsCache.getLockPath(key)
+      const staleMainContent = JSON.stringify({
+        token: 'stale-main',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now() - 180_000,
+      })
+      const id = staleLockId(staleMainContent)
+      const gen0Path = `${lockPath}.takeover.${id}.0`
+      const gen1Path = `${lockPath}.takeover.${id}.1`
+      const gen2Path = `${lockPath}.takeover.${id}.2`
+
+      // Generation 0 is stale, and another winner already holds a fresh generation 1 marker
+      realFs.writeFileSync(lockPath, staleMainContent)
+      realFs.writeFileSync(gen0Path, JSON.stringify({
+        token: 'dead-gen0',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now() - 10_000,
+      }))
+      realFs.writeFileSync(gen1Path, JSON.stringify({
+        token: 'live-gen1',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }))
+
+      const fetchFn = sinon.spy((cacheKey, done) => {
+        fsCache.writeToCache(cacheKey, { recoveredGen2: true })
+        done(null, { recoveredGen2: true })
+      })
+      const onDone = sinon.spy()
+
+      fsCache.withCache(key, fetchFn, onDone)
+
+      // Waiter sees active gen1 and must NOT unlink gen0 or gen1
+      clock.tick(3_000)
+      sinon.assert.notCalled(fetchFn)
+      assert.strictEqual(realFs.existsSync(gen0Path), true)
+      assert.strictEqual(realFs.existsSync(gen1Path), true)
+      assert.strictEqual(unlinkedBeforeFetch.includes(gen0Path), false)
+      assert.strictEqual(unlinkedBeforeFetch.includes(gen1Path), false)
+
+      // Once gen1 also expires, waiter atomically acquires gen2 (never unlinking gen0/gen1 first)
+      clock.tick(3_000)
+      sinon.assert.calledOnce(fetchFn)
+      sinon.assert.calledOnceWithExactly(onDone, null, { recoveredGen2: true })
+      assert.strictEqual(linkDestinations.includes(gen2Path), true)
+      assert.strictEqual(realFs.existsSync(gen0Path), false)
+      assert.strictEqual(realFs.existsSync(gen1Path), false)
+      assert.strictEqual(realFs.existsSync(gen2Path), false)
     })
 
     it('bypasses cache immediately when lock disappears without cache, unless .takeover is active', () => {
@@ -730,14 +892,15 @@ describe('ci-visibility/requests/fs-cache', () => {
       const fsCache = loadFsCache()
       const key = 'missing-lock-bypass'
       const lockPath = fsCache.getLockPath(key)
-      const takeoverPath = `${lockPath}.takeover`
-
-      realFs.writeFileSync(lockPath, JSON.stringify({
+      const holderContent = JSON.stringify({
         token: 'holder',
         pid: process.pid,
         host: os.hostname(),
         timestamp: Date.now(),
-      }))
+      })
+      const takeoverPath = `${lockPath}.takeover.${staleLockId(holderContent)}.0`
+
+      realFs.writeFileSync(lockPath, holderContent)
 
       const fetchFn = sinon.spy((cacheKey, done) => {
         done(null, { bypassedKey: cacheKey })
@@ -788,14 +951,15 @@ describe('ci-visibility/requests/fs-cache', () => {
       // Case 1: main lock unlinked and orphaned .takeover expires after 5s (well before 120s deadline)
       const expiredKey = 'orphaned-takeover-expired'
       const expiredLockPath = fsCache.getLockPath(expiredKey)
-      const expiredTakeoverPath = `${expiredLockPath}.takeover`
-
-      realFs.writeFileSync(expiredLockPath, JSON.stringify({
+      const expiredHolderContent = JSON.stringify({
         token: 'holder',
         pid: process.pid,
         host: os.hostname(),
         timestamp: Date.now(),
-      }))
+      })
+      const expiredTakeoverPath = `${expiredLockPath}.takeover.${staleLockId(expiredHolderContent)}.0`
+
+      realFs.writeFileSync(expiredLockPath, expiredHolderContent)
 
       const expiredFetch = sinon.spy((cacheKey, done) => {
         fsCache.writeToCache(cacheKey, { recoveredAfterExpiry: true })
@@ -829,14 +993,15 @@ describe('ci-visibility/requests/fs-cache', () => {
       // Case 2: main lock unlinked and orphaned .takeover belongs to a dead PID -> immediate recovery
       const deadKey = 'orphaned-takeover-dead-pid'
       const deadLockPath = fsCache.getLockPath(deadKey)
-      const deadTakeoverPath = `${deadLockPath}.takeover`
-
-      realFs.writeFileSync(deadLockPath, JSON.stringify({
+      const deadHolderContent = JSON.stringify({
         token: 'holder',
         pid: process.pid,
         host: os.hostname(),
         timestamp: Date.now(),
-      }))
+      })
+      const deadTakeoverPath = `${deadLockPath}.takeover.${staleLockId(deadHolderContent)}.0`
+
+      realFs.writeFileSync(deadLockPath, deadHolderContent)
 
       const deadFetch = sinon.spy((cacheKey, done) => {
         fsCache.writeToCache(cacheKey, { recoveredDeadTakeover: true })

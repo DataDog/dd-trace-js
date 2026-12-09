@@ -242,15 +242,6 @@ function readCachedSkippableSuites (params) {
   return cached?.data
 }
 
-/**
- * Checks whether a valid skippable suites entry already exists in the filesystem cache.
- *
- * @param {object} params
- */
-function hasValidCachedSkippableSuites (params) {
-  return readCachedSkippableSuites(params) !== undefined
-}
-
 function getSkippableSuites (params, done) {
   const {
     url,
@@ -424,7 +415,6 @@ function fetchFromApi ({
 module.exports = {
   buildSkippableSuitesCacheKey,
   getSkippableSuites,
-  hasValidCachedSkippableSuites,
   logSkippableSuitesResponse,
   parseSkippableSuitesResponse,
   readCachedSkippableSuites,
