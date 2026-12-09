@@ -6,10 +6,6 @@ stages:
   - benchmarks
   - benchmarks-pr-comment
   - single-step-instrumentation-tests
-  - node-express-realworld-parallel
-  - node-express-realworld-parallel-slo
-  - node-hapi-redis-parallel
-  - node-hapi-redis-parallel-slo
 
 # Config Registry CI jobs
 validate_supported_configurations_v2_local_file:
@@ -43,12 +39,6 @@ include:
   - project: "ddoghq/llm-validation-platform"
     ref: &llmval_platform_sha "68250345c9e358d4345545516f4c180e0370eb76"
     file: "/ci/llm-validation.gitlab-ci.yml"
-  - project: "DataDog/apm-reliability/apm-sdks-benchmarks"
-    file: ".gitlab/ci-node-express-realworld-parallel.yml"
-    ref: "main"
-  - project: "DataDog/apm-reliability/apm-sdks-benchmarks"
-    file: ".gitlab/ci-node-hapi-redis-parallel.yml"
-    ref: "main"
   # Speedlab macrobenchmarks measuring this pipeline's commit; allowed to fail, started per
   # the workflow:rules below.
   # See .gitlab/benchmarks/README.md.
