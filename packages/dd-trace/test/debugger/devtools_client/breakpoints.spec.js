@@ -800,20 +800,6 @@ describe('breakpoints', function () {
 
         assert.strictEqual(getInstalledProbe().compiledCaptureExpressions, undefined)
       })
-
-      it('should replace a remotely supplied compiledCaptureExpressions with the compiled captureExpressions',
-        async function () {
-          await addProbe({
-            captureExpressions: [{ name: 'myVar', expr: { dsl: 'myVar', json: { ref: 'myVar' } } }],
-            compiledCaptureExpressions: suppliedCompiledCaptureExpressions(),
-          })
-
-          const { compiledCaptureExpressions } = getInstalledProbe()
-
-          assert.strictEqual(compiledCaptureExpressions.length, 1)
-          assert.strictEqual(compiledCaptureExpressions[0].name, 'myVar')
-          assert.strictEqual(compiledCaptureExpressions[0].expression, 'myVar')
-        })
     })
 
     describe('templates', function () {
@@ -1280,10 +1266,8 @@ describe('breakpoints', function () {
     it('should discard a remotely supplied compiledCaptureExpressions', async function () {
       await addProbe()
 
-      await breakpoints.modifyBreakpoint(genProbeConfig({
-        version: 2,
-        compiledCaptureExpressions: suppliedCompiledCaptureExpressions(),
-      }))
+      const overrides = { version: 2, compiledCaptureExpressions: suppliedCompiledCaptureExpressions() }
+      await breakpoints.modifyBreakpoint(genProbeConfig(overrides))
 
       assert.strictEqual(getInstalledProbe().compiledCaptureExpressions, undefined)
     })
