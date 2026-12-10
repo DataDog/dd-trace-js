@@ -1,4 +1,5 @@
 import { ClientRequest, IncomingMessage, OutgoingMessage, ServerResponse } from "http";
+import { Http2ServerRequest, Http2ServerResponse } from "node:http2";
 import { LookupFunction } from 'net';
 import * as opentracing from "opentracing";
 import * as otel from "@opentelemetry/api";
@@ -3139,20 +3140,25 @@ declare namespace tracer {
      */
     interface jest extends Integration {}
 
+    interface KoaContext {
+      req: IncomingMessage | Http2ServerRequest;
+      res: ServerResponse | Http2ServerResponse;
+      request: {
+        body?: unknown;
+        query: import('node:querystring').ParsedUrlQuery;
+      };
+      params?: Record<string, string | undefined>;
+      state: Record<string, unknown>;
+    }
+
     /**
      * This plugin automatically instruments the
      * [koa](https://koajs.com/) module.
      */
     interface koa extends HttpServer {
-      /**
-       * Hooks to run before spans are finished.
-       */
       hooks?: {
-        /**
-         * Hook to execute just before the request span finishes. The fourth
-         * argument is the Koa context of the request.
-         */
-        request?: (span?: Span, req?: IncomingMessage, res?: ServerResponse, ctx?: any) => any;
+        /** Receives the same context object as Koa middleware before the request span finishes. */
+        request?: (span?: Span, req?: IncomingMessage, res?: ServerResponse, ctx?: KoaContext) => void;
       };
     }
 

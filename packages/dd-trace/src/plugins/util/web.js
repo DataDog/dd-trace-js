@@ -343,7 +343,7 @@ const web = {
     addRequestHeaders(context)
     addResponseTags(context)
 
-    context.config.hooks.request(context.span, req, res, context.frameworkContext)
+    context.config.hooks.request(context.span, req, res)
     addResourceTag(context)
 
     context.span.finish()

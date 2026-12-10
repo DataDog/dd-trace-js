@@ -3,14 +3,16 @@
 const shimmer = require('../../datadog-shimmer')
 const { addHook, channel, createErrorPublisher } = require('./helpers/instrument')
 
+/** @typedef {import('../../..').plugins.KoaContext} KoaContext */
+
 const enterChannel = channel('apm:koa:middleware:enter')
 const exitChannel = channel('apm:koa:middleware:exit')
 const errorChannel = channel('apm:koa:middleware:error')
 const nextChannel = channel('apm:koa:middleware:next')
 const finishChannel = channel('apm:koa:middleware:finish')
 const handleChannel = channel('apm:koa:request:handle')
-const routeChannel = channel('apm:koa:request:route')
 const contextChannel = channel('apm:koa:request:context')
+const routeChannel = channel('apm:koa:request:route')
 const publishError = createErrorPublisher(errorChannel)
 
 const originals = new WeakMap()
@@ -29,15 +31,25 @@ function wrapCallback (callback) {
   }
 }
 
+/**
+ * @param {(
+ *   req: KoaContext['req'],
+ *   res: KoaContext['res']
+ * ) => KoaContext} createContext
+ */
 function wrapCreateContext (createContext) {
-  return function createContextWithTrace (req) {
-    const ctx = createContext.apply(this, arguments)
+  /**
+   * @param {KoaContext['req']} req
+   * @param {KoaContext['res']} res
+   */
+  return function createContextWithTrace (req, res) {
+    const koaContext = createContext.apply(this, arguments)
 
-    if (contextChannel.hasSubscribers) {
-      contextChannel.publish({ req, ctx })
+    if (contextChannel.hasSubscribers && res !== null && typeof res === 'object') {
+      contextChannel.publish({ res, koaContext })
     }
 
-    return ctx
+    return koaContext
   }
 }
 
@@ -167,6 +179,7 @@ function wrapNext (req, next) {
 
 addHook({ name: 'koa', versions: ['>=2'] }, Koa => {
   shimmer.wrap(Koa.prototype, 'callback', wrapCallback)
+  // Koa 2.0 calls middleware from callback() without invoking handleRequest().
   shimmer.wrap(Koa.prototype, 'createContext', wrapCreateContext)
   shimmer.wrap(Koa.prototype, 'use', wrapUse)
 
