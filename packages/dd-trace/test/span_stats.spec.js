@@ -1074,7 +1074,7 @@ describe('SpanStatsProcessor', () => {
   it('should respect measured: false on child spans with a span kind', () => {
     const tracerConfig = getConfigFresh({ service: 'service' })
     tracerConfig.stats.DD_TRACE_STATS_COMPUTATION_ENABLED = true
-    tracerConfig.url = undefined
+    tracerConfig.agent.DD_TRACE_AGENT_URL = undefined
     const tracer = new Tracer(tracerConfig)
     const stats = tracer._processor._stats
     clearInterval(stats.timer)
