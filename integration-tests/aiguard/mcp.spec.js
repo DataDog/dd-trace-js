@@ -184,7 +184,8 @@ describe('AIGuard MCP client tool calls', () => {
     }
   })
 
-  // The server gets a structured clone of the arguments, and the check gets their JSON text.
+  // The server gets the JSON form of the arguments that the check evaluated. An in-process server also gets back
+  // each exact Date.
   describe('arguments that the server gets', () => {
     beforeEach(harness.startApp)
 
@@ -255,7 +256,7 @@ describe('AIGuard MCP client tool calls', () => {
         }
       })
 
-      it(`sends the evaluated JSON form when the arguments cannot be cloned (${sdk})`, async () => {
+      it(`drops a function from the arguments and sends the evaluated JSON form (${sdk})`, async () => {
         const response = await get(`/mcp/change?sdk=${sdk}&kind=function`)
 
         assert.strictEqual(response.status, 200)
