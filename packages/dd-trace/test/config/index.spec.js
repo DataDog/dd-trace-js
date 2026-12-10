@@ -7405,7 +7405,7 @@ rules:
       assert.strictEqual(config.DD_METRICS_OTEL_ENABLED, true)
       assert.strictEqual(config.OTEL_TRACES_EXPORTER, 'otlp')
       assert.strictEqual(config.OTEL_TRACES_SPAN_METRICS_ENABLED, true)
-      assert.strictEqual(config.tracing.DD_LOGS_INJECTION, false)
+      assert.strictEqual(config.tracing.DD_LOGS_INJECTION, true)
       assert.strictEqual(config.stats.DD_TRACE_STATS_COMPUTATION_ENABLED, true)
       assert.deepStrictEqual(config.DD_PROFILING_EXPORTERS, [])
       assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'false')
@@ -7530,14 +7530,14 @@ rules:
       assert.strictEqual(config.DD_LOGS_OTEL_ENABLED, false)
     })
 
-    it('should disable log injection when tracing-only agentless mode keeps OTEL logs enabled', () => {
+    it('should keep log injection when tracing-only agentless mode keeps OTEL logs enabled', () => {
       process.env._DD_APM_TRACING_AGENTLESS_ENABLED = 'true'
       process.env.DD_LOGS_OTEL_ENABLED = 'true'
 
       const config = getConfig()
 
       assert.strictEqual(config.DD_LOGS_OTEL_ENABLED, true)
-      assert.strictEqual(config.tracing.DD_LOGS_INJECTION, false)
+      assert.strictEqual(config.tracing.DD_LOGS_INJECTION, true)
     })
 
     it('should disable Dynamic Instrumentation without an API key', () => {
