@@ -25,7 +25,6 @@ describe('Feature Flags shared event delivery', () => {
       site: 'datadoghq.com',
       DD_API_KEY: 'direct-only-key',
       service: 'checkout',
-      logging: {},
       featureFlags: {
         DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless',
         DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true,

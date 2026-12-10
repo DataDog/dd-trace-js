@@ -132,7 +132,6 @@ async function main () {
       service,
       agent: { DD_TRACE_AGENT_URL: url },
 
-      logging: {},
       featureFlags: {
         DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 1000,

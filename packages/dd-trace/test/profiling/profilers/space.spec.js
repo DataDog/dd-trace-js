@@ -203,7 +203,6 @@ describe('profilers/native/space', () => {
       exporters: [new AgentExporter({
         agent: { DD_TRACE_AGENT_URL: url },
         DD_PROFILING_UPLOAD_TIMEOUT: 60_000,
-        serviceIdentity: {},
         tracing: {},
         reportHostname: false,
       })],
@@ -242,12 +241,7 @@ describe('profilers/native/space', () => {
     const profiler = makeSpace(NativeSpaceProfiler, {
       oomMonitoringEnabled: true,
       exportStrategies: ['process'],
-      exporters: [new FileExporter({
-        DD_PROFILING_PPROF_PREFIX: '/tmp/profile-',
-        serviceIdentity: {},
-        tracing: {},
-        reportHostname: false,
-      })],
+      exporters: [new FileExporter({ DD_PROFILING_PPROF_PREFIX: '/tmp/profile-' })],
     })
 
     profiler.start()
@@ -286,7 +280,6 @@ describe('profilers/native/space', () => {
       exporters: [new AgentExporter({
         agent: { DD_TRACE_AGENT_URL: url },
         DD_PROFILING_UPLOAD_TIMEOUT: 60_000,
-        serviceIdentity: {},
         tracing: {},
         reportHostname: false,
       })],

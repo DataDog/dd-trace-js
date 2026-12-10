@@ -47,7 +47,6 @@ const config = {
   },
   tracing: {},
   apmTracingEnabled: true,
-  serviceIdentity: {},
   appsec: {},
 }
 const sp = new SpanProcessor(exporter, prioritySampler, config)

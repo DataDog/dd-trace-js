@@ -598,7 +598,6 @@ describe('DataStreamsProcessor', () => {
       })
       const withProcessTags = new Processor({
         ...config,
-        serviceIdentity: { ...config.serviceIdentity },
         service: 'service-b',
         env: 'test',
       })

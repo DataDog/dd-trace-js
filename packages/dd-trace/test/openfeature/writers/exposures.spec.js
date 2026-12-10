@@ -565,7 +565,6 @@ describe('OpenFeature Exposures Writer', () => {
     it('should handle optional config values', () => {
       const writerWithoutOptionals = new ExposuresWriter({
         ...config,
-        serviceIdentity: { ...config.serviceIdentity },
         version: undefined,
         env: undefined,
       })
@@ -948,10 +947,7 @@ describe('OpenFeature Exposures Writer', () => {
       const lines = [...log.debug.args, ...log.error.args].filter(args => typeof args[0] === 'string')
         .map(args => format(...args)).join('\n')
       assert.match(lines, /accepted 1 events at https:\/\/example.test \(HTTP receiver, status 202\)/)
-      assert.match(
-        lines,
-        /failed to send 1 events to https:\/\/example.test \(status=403, cause=none\); events dropped/
-      )
+      assert.match(lines, /failed to send 1 events to https:\/\/example.test \(status=403, cause=none\); events dropped/)
       assert.doesNotMatch(lines, /secret|user:|token|key=/)
     })
 

@@ -123,8 +123,7 @@ class RemoteConfig {
       }
       const siteUrl = createSiteUrl(config.site)
       if (siteUrl === undefined) {
-        log.error('[RC] Invalid DD_SITE for agentless Remote Config: %s; Remote Config is disabled',
-          config.site)
+        log.error('[RC] Invalid DD_SITE for agentless Remote Config: %s; Remote Config is disabled', config.site)
         return
       }
 

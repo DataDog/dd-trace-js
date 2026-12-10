@@ -52,7 +52,7 @@ describe('module', () => {
 
   /** @param {import('../../src/config/config-base')} config */
   function enable (config) {
-    llmobsModule.enable({ agent: {}, serviceIdentity: {}, ...config })
+    llmobsModule.enable({ agent: {}, ...config })
   }
 
   function loadLlmobsModuleOnVercel () {
@@ -569,10 +569,7 @@ describe('module', () => {
 
     describe('when no site is provided', () => {
       it('throws an error', () => {
-        enable({
-          llmobs: { DD_LLMOBS_AGENTLESS_ENABLED: true, apiKey: 'test' },
-          startupLogs: true,
-        })
+        enable({ llmobs: { DD_LLMOBS_AGENTLESS_ENABLED: true, apiKey: 'test' }, startupLogs: true })
 
         sinon.assert.calledWith(startupLogStub, INCOMPATIBLE_INITIALIZATION)
       })
@@ -623,10 +620,7 @@ describe('module', () => {
 
         describe('when no API key is provided', () => {
           it('throws an error', () => {
-            enable({
-              llmobs: { DD_LLMOBS_ML_APP: 'test', site: 'datadoghq.com' },
-              startupLogs: true,
-            })
+            enable({ llmobs: { DD_LLMOBS_ML_APP: 'test', site: 'datadoghq.com' }, startupLogs: true })
 
             sinon.assert.calledWith(startupLogStub, INCOMPATIBLE_INITIALIZATION)
           })
@@ -634,10 +628,7 @@ describe('module', () => {
 
         describe('when no site is provided', () => {
           it('throws an error', () => {
-            enable({
-              llmobs: { DD_LLMOBS_ML_APP: 'test', apiKey: 'test' },
-              startupLogs: true,
-            })
+            enable({ llmobs: { DD_LLMOBS_ML_APP: 'test', apiKey: 'test' }, startupLogs: true })
 
             sinon.assert.calledWith(startupLogStub, INCOMPATIBLE_INITIALIZATION)
           })
@@ -713,10 +704,7 @@ describe('module', () => {
 
       describe('when no API key is provided', () => {
         it('throws an error', () => {
-          enable({
-            llmobs: { DD_LLMOBS_ML_APP: 'test', site: 'datadoghq.com' },
-            startupLogs: true,
-          })
+          enable({ llmobs: { DD_LLMOBS_ML_APP: 'test', site: 'datadoghq.com' }, startupLogs: true })
 
           sinon.assert.calledWith(startupLogStub, INCOMPATIBLE_INITIALIZATION)
         })
