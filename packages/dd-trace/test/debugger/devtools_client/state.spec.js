@@ -666,6 +666,7 @@ describe('getStackFromCallFrames', function () {
     /** @type {Record<string, string>} */
     const originalSources = {
       'encoded.js.map': 'src/%5Bid%5D/original.ts',
+      'query.js.map': 'src/task.ts?variant=%61',
       'literal.js.map': 'src/100%.ts',
       'backslashes.js.map': '..\\src\\index.ts',
     }
@@ -674,6 +675,7 @@ describe('getStackFromCallFrames', function () {
         { scriptId: 'plain', url: 'file:///app%20dir/plain.js' },
         { scriptId: 'query', url: 'file:///app%20dir/query.mjs?variant=%61' },
         { scriptId: 'encoded', url: 'file:///app%20dir/encoded.js', sourceMapURL: 'encoded.js.map' },
+        { scriptId: 'sourceQuery', url: 'file:///app%20dir/query.js', sourceMapURL: 'query.js.map' },
         { scriptId: 'literal', url: 'file:///app%20dir/literal.js', sourceMapURL: 'literal.js.map' },
         { scriptId: 'backslashes', url: 'file:///app%20dir/dist/backslashes.js', sourceMapURL: 'backslashes.js.map' },
       ],
@@ -685,7 +687,7 @@ describe('getStackFromCallFrames', function () {
       }),
     })
 
-    const scriptIds = ['plain', 'query', 'encoded', 'literal', 'backslashes']
+    const scriptIds = ['plain', 'query', 'encoded', 'sourceQuery', 'literal', 'backslashes']
     const result = await stateWithEncoding.getStackFromCallFrames(scriptIds.map(
       (scriptId) => ({ functionName: 'fn', location: { scriptId, lineNumber: 0, columnNumber: 0 } })
     ))
@@ -694,6 +696,7 @@ describe('getStackFromCallFrames', function () {
       '/app dir/plain.js',
       '/app dir/query.mjs?variant=%61',
       '/app dir/src/[id]/original.ts',
+      '/app dir/src/task.ts?variant=%61',
       '/app dir/src/100%.ts',
       '/app dir/src/index.ts',
     ])

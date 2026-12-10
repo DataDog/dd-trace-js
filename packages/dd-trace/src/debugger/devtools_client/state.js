@@ -164,7 +164,7 @@ module.exports = {
             // Convert source map source path to absolute file path. Decode the directory and the source separately,
             // so a `%` that doesn't start an escape sequence in one doesn't keep the other encoded.
             const dir = decodePath(posix.dirname(new URL(sourceMapInfo.url).pathname))
-            fileName = resolveSource(dir, decodePath(original.source))
+            fileName = resolveSource(dir, decodeFileUrl(original.source))
             lineNumber = original.line
             columnNumber = original.column ?? columnNumber
           }
