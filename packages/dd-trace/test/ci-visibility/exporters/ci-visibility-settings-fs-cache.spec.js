@@ -897,14 +897,41 @@ describe('ci-visibility settings filesystem cache', () => {
     try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
 
     const linkSync = fs.linkSync
+    const openSync = fs.openSync
+    const writeSync = fs.writeSync
+    const closeSync = fs.closeSync
+    const openFallbackLockFds = new Set()
+    let fallbackOpenCount = 0
+    let fallbackWriteErrorCount = 0
+    let fallbackCloseCount = 0
+
     const linkStub = sinon.stub(fs, 'linkSync').callsFake((existingPath, newPath) => {
       if (newPath === lockPath) {
         throw Object.assign(new Error('hardlinks unsupported'), { code: 'ENOTSUP' })
       }
       return linkSync(existingPath, newPath)
     })
-    const closeSpy = sinon.spy(fs, 'closeSync')
-    const writeStub = sinon.stub(fs, 'writeSync').throws(Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }))
+    const openStub = sinon.stub(fs, 'openSync').callsFake((filePath, flags, ...rest) => {
+      const fd = openSync(filePath, flags, ...rest)
+      if (filePath === lockPath && typeof flags === 'number' && (flags & fs.constants.O_CREAT) !== 0) {
+        openFallbackLockFds.add(fd)
+        fallbackOpenCount++
+      }
+      return fd
+    })
+    const closeStub = sinon.stub(fs, 'closeSync').callsFake((fd) => {
+      if (openFallbackLockFds.delete(fd)) {
+        fallbackCloseCount++
+      }
+      return closeSync(fd)
+    })
+    const writeStub = sinon.stub(fs, 'writeSync').callsFake((fd, ...args) => {
+      if (openFallbackLockFds.has(fd)) {
+        fallbackWriteErrorCount++
+        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })
+      }
+      return writeSync(fd, ...args)
+    })
     const fetchFn = sinon.spy((activeCacheKey, done) => {
       assert.strictEqual(activeCacheKey, null)
       done(null, 'bypassed')
@@ -913,14 +940,21 @@ describe('ci-visibility settings filesystem cache', () => {
 
     try {
       withCache(key, fetchFn, doneSpy)
-      sinon.assert.calledOnce(closeSpy)
+      assert.ok(fallbackOpenCount >= 1)
+      assert.strictEqual(fallbackWriteErrorCount, fallbackOpenCount)
+      assert.strictEqual(fallbackCloseCount, fallbackOpenCount)
+      assert.strictEqual(openFallbackLockFds.size, 0)
       sinon.assert.calledOnce(fetchFn)
       sinon.assert.calledOnceWithExactly(doneSpy, null, 'bypassed')
       assert.strictEqual(fs.existsSync(lockPath), false)
     } finally {
       writeStub.restore()
-      closeSpy.restore()
+      closeStub.restore()
+      openStub.restore()
       linkStub.restore()
+      for (const fd of openFallbackLockFds) {
+        try { closeSync(fd) } catch { /* ignore */ }
+      }
       try { fs.unlinkSync(getCachePath(key)) } catch { /* ignore */ }
       try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
     }
