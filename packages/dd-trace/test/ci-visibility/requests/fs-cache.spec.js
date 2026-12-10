@@ -1719,11 +1719,124 @@ describe('ci-visibility/requests/fs-cache', () => {
       realFs.utimesSync(expiredKeyPath, expiredSec, expiredSec)
       for (let i = 10; i < 215; i++) {
         realFs.writeFileSync(path.join(cacheDir, `dd-epoch.step.${i}.decision`), '', 'utf8')
+        realFs.writeFileSync(path.join(cacheDir, `dd-epoch.step.${i}.floor.${i}`), '', 'utf8')
       }
 
       clock.tick(5 * 60 * 1000 + 1)
       baseCache.writeToCache('prune-budget-trigger', { ok: true })
       assert.strictEqual(realFs.existsSync(expiredKeyPath), false)
+    })
+
+    it('preserves committed floor independently of step payload when damaged', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+      const cacheDir = fsCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      // Case 1 (hardlink path): floor 2 retires a generation-1 marker and writes a floor-2 entry,
+      // then dd-epoch.step.1 is truncated (both fresh and stale mtimes). Recovery must preserve
+      // floor 2, never seal floor 0, never acquire a gen-0 lock, and keep floor-2 hits readable.
+      const oldSec = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      const retiredMarker = path.join(cacheDir, 'dd-retired-gen1.gen.1')
+      realFs.writeFileSync(retiredMarker, '', 'utf8')
+      realFs.utimesSync(retiredMarker, oldSec, oldSec)
+
+      const floor2Key = 'written-at-floor-2'
+      fsCache.writeToCache(floor2Key, { floor: 2 })
+      const step1Path = path.join(cacheDir, 'dd-epoch.step.1')
+      const step1FloorMarker = path.join(cacheDir, 'dd-epoch.step.1.floor.2')
+      assert.strictEqual(realFs.existsSync(retiredMarker), false)
+      assert.strictEqual(realFs.existsSync(step1Path), true)
+      assert.strictEqual(realFs.existsSync(step1FloorMarker), true)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${floor2Key}.g2.json`)), true)
+
+      // Truncate dd-epoch.step.1 while fresh AND after aging past TAKEOVER_LOCK_TIMEOUT_MS
+      realFs.truncateSync(step1Path, 0)
+      const truncSec = Date.now() / 1000
+      realFs.utimesSync(step1Path, truncSec, truncSec)
+      assert.deepStrictEqual(fsCache.readFromCache(floor2Key), { data: { floor: 2 } })
+
+      clock.tick(10_000)
+      assert.deepStrictEqual(fsCache.readFromCache(floor2Key), { data: { floor: 2 } })
+      assert.strictEqual(realFs.existsSync(`${step1Path}.decision`), false)
+
+      let acquiredLockName
+      const onLockedDone = sinon.spy()
+      fsCache.withCache(
+        'post-damage-lock-key',
+        (cacheKey, done) => {
+          acquiredLockName = path.basename(fsCache.getLockPath(cacheKey))
+          fsCache.writeToCache(cacheKey, { ok: true })
+          done(null, { ok: true })
+        },
+        onLockedDone
+      )
+      sinon.assert.calledOnceWithExactly(onLockedDone, null, { ok: true })
+      assert.strictEqual(acquiredLockName, 'dd-post-damage-lock-key.g2.lock')
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, 'dd-post-damage-lock-key.lock')), false)
+
+      // Pruning heals the damaged step by sealing step 2 at floor 2 (never floor 0)
+      clock.tick(5 * 60 * 1000 + 1)
+      fsCache.writeToCache('heal-step-1-trigger', { ok: true })
+      const step2Path = path.join(cacheDir, 'dd-epoch.step.2')
+      assert.strictEqual(realFs.existsSync(step2Path), true)
+      const step2Record = JSON.parse(realFs.readFileSync(step2Path, 'utf8'))
+      assert.strictEqual(step2Record.step, 2)
+      assert.strictEqual(step2Record.currFloor, 2)
+      assert.strictEqual(step2Record.prevFloor, 2)
+      assert.strictEqual(step2Record.rotatedAt, 0)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, 'dd-epoch.step.2.floor.2')), true)
+      assert.deepStrictEqual(fsCache.readFromCache(floor2Key), { data: { floor: 2 } })
+
+      // Case 2 (O_EXCL fallback path): step 3 rotates to floor 5 (retiring a gen-4 marker),
+      // writes a floor-5 entry, then dd-epoch.step.3 is truncated -> backup payload in
+      // dd-epoch.step.3.decision preserves full floor 5 metadata; even if BOTH step 3 and its
+      // decision file are truncated, dd-epoch.step.3.floor.5 still preserves floor 5.
+      const fallbackCache = loadFsCache({
+        fs: {
+          linkSync: () => {
+            throw Object.assign(new Error('hard links unsupported'), { code: 'ENOTSUP' })
+          },
+        },
+      })
+      clock.tick(65 * 60 * 1000)
+      const oldSec2 = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      const retiredGen4 = path.join(cacheDir, 'dd-retired-gen4.gen.4')
+      realFs.writeFileSync(retiredGen4, '', 'utf8')
+      realFs.utimesSync(retiredGen4, oldSec2, oldSec2)
+
+      const floor5Key = 'written-at-floor-5'
+      fallbackCache.writeToCache(floor5Key, { floor: 5 })
+      const step3Path = path.join(cacheDir, 'dd-epoch.step.3')
+      const step3DecisionPath = `${step3Path}.decision`
+      const step3FloorMarker = path.join(cacheDir, 'dd-epoch.step.3.floor.5')
+      assert.strictEqual(realFs.existsSync(retiredGen4), false)
+      assert.strictEqual(realFs.lstatSync(step3DecisionPath).isFile(), true)
+      assert.strictEqual(realFs.existsSync(step3FloorMarker), true)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${floor5Key}.g5.json`)), true)
+
+      // Truncate step 3 payload only -> recovered from fsynced decision backup
+      realFs.truncateSync(step3Path, 0)
+      const truncSec3 = Date.now() / 1000
+      realFs.utimesSync(step3Path, truncSec3, truncSec3)
+      clock.tick(10_000)
+      assert.deepStrictEqual(fallbackCache.readFromCache(floor5Key), { data: { floor: 5 } })
+
+      // Truncate decision payload as well -> still recovered from dd-epoch.step.3.floor.5 (never floor 2)
+      realFs.truncateSync(step3DecisionPath, 0)
+      assert.deepStrictEqual(fallbackCache.readFromCache(floor5Key), { data: { floor: 5 } })
+      assert.strictEqual(path.basename(fallbackCache.getLockPath('floor5-lock-check')), 'dd-floor5-lock-check.g5.lock')
+
+      clock.tick(5 * 60 * 1000 + 1)
+      fallbackCache.writeToCache('heal-step-3-trigger', { ok: true })
+      const step4Path = path.join(cacheDir, 'dd-epoch.step.4')
+      assert.strictEqual(realFs.existsSync(step4Path), true)
+      const step4Record = JSON.parse(realFs.readFileSync(step4Path, 'utf8'))
+      assert.strictEqual(step4Record.step, 4)
+      assert.strictEqual(step4Record.currFloor, 5)
+      assert.strictEqual(step4Record.prevFloor, 5)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, 'dd-epoch.step.4.floor.5')), true)
+      assert.deepStrictEqual(fallbackCache.readFromCache(floor5Key), { data: { floor: 5 } })
     })
   })
 
