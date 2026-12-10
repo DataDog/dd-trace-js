@@ -452,22 +452,23 @@ describe('generate supported integrations', () => {
     })
   }
 
-  it('uses the CI alias resolver with pinned versions, sparse checkouts, and custom latest versions', () => {
+  it('resolves CI aliases from manifest dependencies before Node.js is on PATH', () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'dd-node-alias-'))
-    const action = YAML.parse(readFileSync(path.join(repositoryDirectory,
+    const setup = YAML.parse(readFileSync(path.join(repositoryDirectory,
       '.github/actions/node/setup/action.yml'), 'utf8'))
-    const command = action.runs.steps.find(step => step.id === 'node-version').run
+    const script = setup.runs.steps.find(step => step.id === 'node-version').with.script
     const output = path.join(directory, 'output')
     const envOutput = path.join(directory, 'env')
-    const resolve = (alias, cwd, latestVersion = '') => {
+    const resolve = (alias, workspace, latestVersion = '') => {
       rmSync(output, { force: true })
-      return spawnSync('/bin/bash', ['-c', command], {
-        cwd,
+      return spawnSync(process.execPath, ['-e', script], {
+        cwd: repositoryDirectory,
         env: {
           ...process.env,
           PATH: directory,
           VERSION: alias,
           LATEST_VERSION: latestVersion,
+          GITHUB_WORKSPACE: workspace,
           GITHUB_OUTPUT: output,
           GITHUB_ENV: envOutput,
         },
@@ -491,18 +492,43 @@ describe('generate supported integrations', () => {
       const sparse = resolve('maintenance', directory)
       assert.strictEqual(sparse.status, 0, sparse.stderr)
       assert.strictEqual(readFileSync(output, 'utf8'), 'version=20\n')
-      const custom = resolve('latest', repositoryDirectory, '27.0.0-nightly')
+
+      const pinned = resolve('22-pinned', repositoryDirectory, '27.0.0-nightly')
+      assert.strictEqual(pinned.status, 0, pinned.stderr)
+      assert.strictEqual(readFileSync(output, 'utf8'), `version=${node22}\n`)
+      assert.strictEqual(existsSync(envOutput), false)
+      const custom = resolve('latest', directory, '27.0.0-nightly')
       assert.strictEqual(custom.status, 0, custom.stderr)
       assert.strictEqual(readFileSync(output, 'utf8'), 'version=27.0.0-nightly\n')
       assert.strictEqual(readFileSync(envOutput, 'utf8'), 'DD_INJECT_FORCE=true\n')
 
       const manifest = path.join(directory, 'packages/dd-trace/test/plugins/versions/package.json')
       mkdirSync(path.dirname(manifest), { recursive: true })
-      writeFileSync(manifest, JSON.stringify({ dependencies: { 'node-22': 'npm:node@22' } }, undefined, 2))
-      const invalid = resolve('22-pinned', directory)
+      const pins = { 'node-22': dependencies['node-22'] }
+      const devDependencies = { 'node-22': 'npm:node@22.0.0' }
+      for (const data of [
+        JSON.stringify({ dependencies: pins }),
+        JSON.stringify({ devDependencies, dependencies: pins }, undefined, 2),
+      ]) {
+        writeFileSync(manifest, data)
+        const result = resolve('22-pinned', directory)
+        assert.strictEqual(result.status, 0, result.stderr)
+        assert.strictEqual(readFileSync(output, 'utf8'), `version=${node22}\n`)
+      }
+      for (const dependencies of [{}, { 'node-22': 'npm:node@22' }]) {
+        writeFileSync(manifest, JSON.stringify({ devDependencies, dependencies }))
+        const invalid = resolve('22-pinned', directory)
+        assert.strictEqual(existsSync(output), false)
+        assert.strictEqual(invalid.status, 1)
+        assert.match(invalid.stderr, /Missing or invalid node-22 pin/)
+      }
+
+      rmSync(manifest)
+      mkdirSync(manifest)
+      const unreadable = resolve('22-pinned', directory)
       assert.strictEqual(existsSync(output), false)
-      assert.strictEqual(invalid.status, 1)
-      assert.match(invalid.stderr, /Missing or invalid node-22 pin/)
+      assert.strictEqual(unreadable.status, 1)
+      assert.match(unreadable.stderr, /EISDIR/)
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }

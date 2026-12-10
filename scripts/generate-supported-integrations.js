@@ -1,16 +1,15 @@
 #!/usr/bin/env node
 'use strict'
 
-const { execFileSync } = require('node:child_process')
-const { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require('node:fs')
+const { readFileSync, readdirSync, writeFileSync } = require('node:fs')
 const { builtinModules } = require('node:module')
-const { tmpdir } = require('node:os')
 const path = require('node:path')
 
 // eslint-disable-next-line n/no-restricted-require
 const semver = require('semver')
 const YAML = require('yaml')
 
+const { resolveNodeVersion } = require('../.github/actions/node/resolve-version')
 const {
   brokenVersionReason,
   getCappedRange,
@@ -378,10 +377,6 @@ function readTestRuns () {
   const runs = []
   const actions = new Map()
   const nodeRanges = new Map()
-  const setup = YAML.parse(readFileSync(path.join(ROOT, '.github/actions/node/setup/action.yml'), 'utf8'))
-  const nodeVersionCommand = setup.runs.steps.find(step => step.id === 'node-version').run
-  const directory = mkdtempSync(path.join(tmpdir(), 'dd-supported-versions-'))
-  const output = path.join(directory, 'output')
 
   /**
    * @param {WorkflowStep[]} steps
@@ -403,13 +398,7 @@ function readTestRuns () {
       } else if (nodeAction) {
         const version = expandTestValue(step.with?.version ?? 'latest', context)
         if (!nodeRanges.has(version)) {
-          writeFileSync(output, '')
-          execFileSync('bash', ['-c', nodeVersionCommand], {
-            cwd: ROOT,
-            env: { ...process.env, VERSION: version, LATEST_VERSION: '', GITHUB_OUTPUT: output },
-            encoding: 'utf8',
-          })
-          const range = readFileSync(output, 'utf8').trim().replace(/^version=/, '')
+          const range = resolveNodeVersion(version, ROOT)
           if (!semver.validRange(range)) throw new Error(`Invalid test Node.js version: ${range}`)
           nodeRanges.set(version, range)
         }
@@ -447,23 +436,19 @@ function readTestRuns () {
     }
   }
 
-  try {
-    for (const file of readdirSync(path.join(ROOT, '.github/workflows')).sort()) {
-      if (!file.endsWith('.yml')) continue
-      const workflow = YAML.parse(readFileSync(path.join(ROOT, '.github/workflows', file), 'utf8'))
-      for (const job of Object.values(workflow.jobs)) {
-        if (!job.env?.PLUGINS && !job.steps?.some(step =>
-          step.env?.PLUGINS || FRAMEWORK_COMMAND.test(step.run ?? '')
-        )) continue
-        for (const matrix of expandTestMatrix(job.strategy?.matrix)) {
-          collect(job.steps, { matrix, inputs: {} }, { ...workflow.env, ...job.env }, {})
-        }
+  for (const file of readdirSync(path.join(ROOT, '.github/workflows')).sort()) {
+    if (!file.endsWith('.yml')) continue
+    const workflow = YAML.parse(readFileSync(path.join(ROOT, '.github/workflows', file), 'utf8'))
+    for (const job of Object.values(workflow.jobs)) {
+      if (!job.env?.PLUGINS && !job.steps?.some(step =>
+        step.env?.PLUGINS || FRAMEWORK_COMMAND.test(step.run ?? '')
+      )) continue
+      for (const matrix of expandTestMatrix(job.strategy?.matrix)) {
+        collect(job.steps, { matrix, inputs: {} }, { ...workflow.env, ...job.env }, {})
       }
     }
-    return runs
-  } finally {
-    rmSync(directory, { recursive: true, force: true })
   }
+  return runs
 }
 
 /**
