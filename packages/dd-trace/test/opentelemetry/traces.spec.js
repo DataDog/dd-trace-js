@@ -489,6 +489,49 @@ describe('OpenTelemetry Traces', () => {
       })
     })
 
+    it('preserves shared non-cyclic object and array references in meta_struct', () => {
+      const sharedTools = { fetch: 'fetch_url' }
+      const sharedList = ['a', 'b']
+      const mcpServers = structuredClone([
+        { id: 'mcp_1', tools: sharedTools, tags: sharedList },
+        { id: 'mcp_2', tools: sharedTools, tags: sharedList },
+      ])
+      const span = createMockSpan({
+        meta_struct: {
+          ai_guard: {
+            mcp_servers: mcpServers,
+            shared: { first: sharedTools, second: sharedTools },
+            lists: [sharedList, sharedList],
+          },
+        },
+      })
+
+      const agentEncoder = new AgentEncoder({ flush: () => {} })
+      agentEncoder.encode([span])
+      const agentBytes = Buffer.from(msgpack.decode(agentEncoder.makePayload())[0][0].meta_struct.ai_guard)
+
+      const jsonTransformer = new OtlpTraceTransformer({}, 'http/json')
+      const protoTransformer = new OtlpTraceTransformer({}, 'http/protobuf')
+      const jsonAttrs = decodePayload(jsonTransformer.transformSpans([span]))
+        .resourceSpans[0].scopeSpans[0].spans[0].attributes
+      const protoAttrs = decodeProtobufPayload(protoTransformer.transformSpans([span]))
+        .resourceSpans[0].scopeSpans[0].spans[0].attributes
+
+      const jsonBytes = Buffer.from(jsonAttrs.find(a => a.key === 'ai_guard').value.bytesValue, 'base64')
+      const protoBytes = Buffer.from(protoAttrs.find(a => a.key === 'ai_guard').value.bytesValue)
+
+      assert.deepStrictEqual(jsonBytes, agentBytes)
+      assert.deepStrictEqual(protoBytes, agentBytes)
+      assert.deepStrictEqual(msgpack.decode(protoBytes), {
+        mcp_servers: [
+          { id: 'mcp_1', tools: { fetch: 'fetch_url' }, tags: ['a', 'b'] },
+          { id: 'mcp_2', tools: { fetch: 'fetch_url' }, tags: ['a', 'b'] },
+        ],
+        shared: { first: { fetch: 'fetch_url' }, second: { fetch: 'fetch_url' } },
+        lists: [['a', 'b'], ['a', 'b']],
+      })
+    })
+
     it('ignores array meta_struct like the v0.4 agent encoder', () => {
       const span = createMockSpan({ meta_struct: ['ignored'] })
       const protoTransformer = new OtlpTraceTransformer({}, 'http/protobuf')

@@ -978,6 +978,44 @@ describe('encode', () => {
         assert.deepStrictEqual(msgpack.decode(trace[0].meta_struct.foo), expectedMetaStruct.foo)
       })
 
+      it('should encode meta_struct preserving shared non-cyclic object and array references', () => {
+        const sharedTools = { search: 'search_docs' }
+        const sharedTags = ['read', 'mcp']
+        const sharedWithCycle = { label: 'node' }
+        sharedWithCycle.self = sharedWithCycle
+
+        data[0].meta_struct = {
+          ai_guard: {
+            mcp_servers: [
+              { id: 'mcp_1', tools: sharedTools, tags: sharedTags },
+              { id: 'mcp_2', tools: sharedTools, tags: sharedTags },
+            ],
+            duplicated: {
+              first: sharedTools,
+              second: sharedTools,
+              lists: [sharedTags, sharedTags],
+              cyclic: [sharedWithCycle, sharedWithCycle],
+            },
+          },
+        }
+
+        encoder.encode(data)
+
+        const [[span]] = msgpack.decode(encoder.makePayload(), { useBigInt64: true })
+        assert.deepStrictEqual(msgpack.decode(span.meta_struct.ai_guard), {
+          mcp_servers: [
+            { id: 'mcp_1', tools: { search: 'search_docs' }, tags: ['read', 'mcp'] },
+            { id: 'mcp_2', tools: { search: 'search_docs' }, tags: ['read', 'mcp'] },
+          ],
+          duplicated: {
+            first: { search: 'search_docs' },
+            second: { search: 'search_docs' },
+            lists: [['read', 'mcp'], ['read', 'mcp']],
+            cyclic: [{ label: 'node' }, { label: 'node' }],
+          },
+        })
+      })
+
       it('should encode meta_struct ignoring undefined properties', () => {
         const metaStruct = {
           foo: 'bar',

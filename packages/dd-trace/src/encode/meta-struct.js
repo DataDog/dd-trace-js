@@ -120,9 +120,11 @@ function encodeMetaStructObject (bytes, value, encodeString = writeStringDirect,
   if (Array.isArray(value)) {
     seen.add(value)
     encodeObjectAsArray(bytes, value, seen, encodeString)
+    seen.delete(value)
   } else if (value !== null && typeof value === 'object') {
     seen.add(value)
     encodeObjectAsMap(bytes, /** @type {Record<string, unknown>} */ (value), seen, encodeString)
+    seen.delete(value)
   } else if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
     encodePrimitive(bytes, value, encodeString)
   }
