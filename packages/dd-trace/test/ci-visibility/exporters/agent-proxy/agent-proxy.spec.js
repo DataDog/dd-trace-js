@@ -51,8 +51,8 @@ describe('AgentProxyCiVisibilityExporter', () => {
   })
 
   const flushInterval = 50
-  const hostname = defaults.hostname
-  const port = defaults.port
+  const hostname = defaults['agent.DD_AGENT_HOST']
+  const port = defaults['agent.DD_TRACE_AGENT_PORT']
   const url = new URL(`http://${hostname}:${port}`)
   const queryDelay = 50
   const agentInfoTimeoutMs = 5000

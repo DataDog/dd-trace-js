@@ -395,7 +395,7 @@ class TextMapPropagator {
     let injectedCarrier = this.#injectBaggageItems(spanContext, carrier)
     if (!spanContext) return injectedCarrier
 
-    const injectTraceContext = this.#config.apmTracingEnabled !== false ||
+    const injectTraceContext = this.#config.tracing.DD_APM_TRACING_ENABLED !== false ||
       hasTraceSourcePropagationTag(spanContext._trace.tags)
     let traceTagReplacements
     let optionalTraceTagCount = 0

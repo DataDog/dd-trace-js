@@ -52,7 +52,9 @@ describe('Plugin Manager', () => {
       // The real tracer Config always carries the testOptimization namespace;
       // #getSharedConfig reads it, so the stand-in must provide it too.
       testOptimization: {},
-      codeOriginForSpans: { enabled: true },
+      codeOriginForSpans: {
+        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: true,
+      },
       dbm: {
         DD_DBM_INJECT_SQL_BASEHASH: false,
         DD_DBM_PROPAGATION_MODE: 'disabled',
@@ -60,8 +62,10 @@ describe('Plugin Manager', () => {
       dataStreams: {
         DD_DATA_STREAMS_ENABLED: false,
       },
-      clientIpEnabled: false,
-      clientIpHeader: undefined,
+      clientIp: {
+        DD_TRACE_CLIENT_IP_ENABLED: false,
+        DD_TRACE_CLIENT_IP_HEADER: undefined,
+      },
       ...overrides,
       tracing: {
         DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0',
@@ -657,6 +661,19 @@ describe('Plugin Manager', () => {
       })
     })
 
+    it('translates the canonical code origin setting for composite plugins', () => {
+      pm.configure(makeTracerConfig({
+        codeOriginForSpans: {
+          DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+        },
+      }))
+      loadChannel.publish({ name: 'two' })
+
+      sinon.assert.calledWithMatch(Two.prototype.configure, {
+        codeOriginForSpans: { enabled: false },
+      })
+    })
+
     describe('without the load event', () => {
       it('should not instantiate plugins', () => {
         pm.configure(makeTracerConfig())
@@ -854,8 +871,10 @@ describe('Plugin Manager', () => {
       }
       pm.configure(makeTracerConfig({
         DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP: '.*',
-        clientIpEnabled: true,
-        clientIpHeader: 'x-client-ip',
+        clientIp: {
+          DD_TRACE_CLIENT_IP_ENABLED: true,
+          DD_TRACE_CLIENT_IP_HEADER: 'x-client-ip',
+        },
         tracing,
       }))
       loadChannel.publish({ name: 'two' })

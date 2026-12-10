@@ -16,8 +16,7 @@ describe('tracer_metadata', () => {
   let otelThreadCtxStub
 
   const baseConfig = {
-    agent: {},
-    hostname: 'test-host',
+    agent: { DD_AGENT_HOST: 'test-host' },
     serviceIdentity: {
       DD_TAGS: { 'runtime-id': 'test-runtime-id' },
       DD_SERVICE: 'test-service',

@@ -45,8 +45,7 @@ const config = {
   stats: {
     DD_TRACE_STATS_COMPUTATION_ENABLED: WITH_STATS,
   },
-  tracing: {},
-  apmTracingEnabled: true,
+  tracing: { DD_APM_TRACING_ENABLED: true },
   serviceIdentity: {},
   appsec: {},
 }

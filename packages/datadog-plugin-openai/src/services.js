@@ -28,7 +28,7 @@ module.exports.init = function (tracerConfig) {
   logger = tracerConfig && tracerConfig.DD_API_KEY
     ? new ExternalLogger({
       ddsource: 'openai',
-      hostname: tracerConfig.hostname,
+      hostname: tracerConfig.agent.DD_AGENT_HOST,
       service: tracerConfig.serviceIdentity.DD_SERVICE,
       apiKey: tracerConfig.DD_API_KEY,
       interval: FLUSH_INTERVAL,

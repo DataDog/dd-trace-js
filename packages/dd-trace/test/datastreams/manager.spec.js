@@ -25,10 +25,12 @@ const ENTRY_PARENT_HASH_HEX = ENTRY_PARENT_HASH.toString('hex')
 const config = {
   dataStreams: { DD_DATA_STREAMS_ENABLED: true },
   flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
-  hostname: '127.0.0.1',
-  port: 8126,
   serviceIdentity: { DD_SERVICE: 'service1', DD_ENV: 'test', DD_TAGS: {}, DD_VERSION: 'v1' },
-  agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
+  agent: {
+    DD_AGENT_HOST: '127.0.0.1',
+    DD_TRACE_AGENT_PORT: 8126,
+    DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126'),
+  },
 }
 
 describe('DataStreamsManager', () => {

@@ -633,8 +633,8 @@ describe('FlaggingProvider Initialization Timeout', () => {
     beforeEach(() => {
       sourceError = new Error(SOURCE_ERROR_MESSAGE)
       writer = { warn: sinon.spy() }
-      mockConfig.startupLogs = true
-      mockConfig.getOrigin = name => name === 'startupLogs' ? 'env_var' : 'default'
+      mockConfig.logging.DD_TRACE_STARTUP_LOGS = true
+      mockConfig.getOrigin = name => name === 'logging.DD_TRACE_STARTUP_LOGS' ? 'env_var' : 'default'
 
       FlaggingProvider = proxyquire('../../src/openfeature/flagging_provider', {
         'dc-polyfill': {
@@ -687,8 +687,8 @@ describe('FlaggingProvider Initialization Timeout', () => {
     })
 
     it('writes the cause when startup logs are off by default', () => {
-      mockConfig.startupLogs = false
-      mockConfig.getOrigin = name => name === 'startupLogs' ? 'default' : 'env_var'
+      mockConfig.logging.DD_TRACE_STARTUP_LOGS = false
+      mockConfig.getOrigin = name => name === 'logging.DD_TRACE_STARTUP_LOGS' ? 'default' : 'env_var'
 
       // eslint-disable-next-line no-new
       new FlaggingProvider(mockTracer, mockConfig)
@@ -697,7 +697,7 @@ describe('FlaggingProvider Initialization Timeout', () => {
     })
 
     it('does not write the diagnostic when startup logs are explicitly disabled', () => {
-      mockConfig.startupLogs = false
+      mockConfig.logging.DD_TRACE_STARTUP_LOGS = false
 
       // eslint-disable-next-line no-new
       new FlaggingProvider(mockTracer, mockConfig)

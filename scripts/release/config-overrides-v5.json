@@ -134,6 +134,7 @@
       {
         "implementation": "D",
         "type": "boolean",
+        "namespace": "logging",
         "configurationNames": [
           "startupLogs"
         ],

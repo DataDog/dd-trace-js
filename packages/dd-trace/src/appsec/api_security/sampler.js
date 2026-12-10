@@ -32,9 +32,9 @@ class NoopTTLCache {
   has (_key) { return false }
 }
 
-function configure ({ appsec, apmTracingEnabled }) {
+function configure ({ appsec, tracing }) {
   enabled = appsec.DD_API_SECURITY_ENABLED
-  asmStandaloneEnabled = apmTracingEnabled === false
+  asmStandaloneEnabled = tracing.DD_APM_TRACING_ENABLED === false
   sampledRequests = appsec.DD_API_SECURITY_SAMPLE_DELAY === 0
     ? new NoopTTLCache()
     : new TTLCache({ max: MAX_SIZE, ttl: appsec.DD_API_SECURITY_SAMPLE_DELAY * 1000 })

@@ -339,7 +339,9 @@ describe('Config', () => {
     assertObjectContains(config, {
       debug: true,
       logger: undefined,
-      logLevel: 'error',
+      logging: {
+        DD_TRACE_LOG_LEVEL: 'error',
+      },
     })
   })
 
@@ -515,14 +517,8 @@ describe('Config', () => {
           baz: 'qux',
         },
       },
-      logLevel: 'error',
-      sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
-      runtimeMetrics: {
-        DD_RUNTIME_METRICS_ENABLED: true,
-      },
-      propagation: {
-        DD_TRACE_PROPAGATION_STYLE_INJECT: ['b3', 'tracecontext'],
-        DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['b3', 'tracecontext'],
+      logging: {
+        DD_TRACE_LOG_LEVEL: 'error',
       },
     })
 
@@ -694,14 +690,8 @@ describe('Config', () => {
           baz: 'qux1',
         },
       },
-      logLevel: 'debug',
-      sampling: { DD_TRACE_SAMPLE_RATE: 0.1 },
-      runtimeMetrics: {
-        DD_RUNTIME_METRICS_ENABLED: false,
-      },
-      propagation: {
-        DD_TRACE_PROPAGATION_STYLE_INJECT: ['b3', 'datadog'],
-        DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['b3', 'datadog'],
+      logging: {
+        DD_TRACE_LOG_LEVEL: 'debug',
       },
     })
 
@@ -1116,7 +1106,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.apmTracingEnabled, false)
+    assert.strictEqual(config.tracing.DD_APM_TRACING_ENABLED, false)
     assert.strictEqual(config.dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_ENABLED, true)
 
     delete require.cache[require.resolve('../../src/index')]
@@ -1131,7 +1121,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.apmTracingEnabled, false)
+    assert.strictEqual(config.tracing.DD_APM_TRACING_ENABLED, false)
     assert.strictEqual(config.dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_ENABLED, true)
 
     delete require.cache[require.resolve('../../src/index')]
@@ -1146,7 +1136,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.apmTracingEnabled, false)
+    assert.strictEqual(config.tracing.DD_APM_TRACING_ENABLED, false)
     assert.strictEqual(config.appsec.DD_APPSEC_ENABLED, true)
 
     delete require.cache[require.resolve('../../src/index')]
@@ -1161,7 +1151,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.apmTracingEnabled, true)
+    assert.strictEqual(config.tracing.DD_APM_TRACING_ENABLED, true)
   })
 
   it('should prefer DD propagation style over OTEL propagators', () => {
@@ -2357,12 +2347,8 @@ describe('Config', () => {
       clientIpEnabled: false,
       clientIpHeader: undefined,
       codeOriginForSpans: {
-        enabled: true,
-        experimental: {
-          exit_spans: {
-            enabled: false,
-          },
-        },
+        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: true,
+        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
       },
       DD_CRASHTRACKING_ENABLED: true,
       debug: false,
@@ -2442,7 +2428,7 @@ describe('Config', () => {
       DD_TRACE_ENABLED: true,
       remoteConfig: {
         DD_REMOTE_CONFIGURATION_ENABLED: true,
-        pollInterval: 5,
+        DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: 5,
       },
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: false,
@@ -2457,6 +2443,32 @@ describe('Config', () => {
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
       },
       DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT: 'continue',
+      tracing: {
+        DD_APM_TRACING_ENABLED: true,
+        DD_TRACE_REPORT_HOSTNAME: false,
+        DD_TRACE_EXPERIMENTAL_EXPORTER: '',
+        DD_TRACE_MIDDLEWARE_TRACING_ENABLED: true,
+        DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0',
+        DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: false,
+        DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: false,
+      },
+      clientIp: {
+        DD_TRACE_CLIENT_IP_ENABLED: false,
+        DD_TRACE_CLIENT_IP_HEADER: undefined,
+      },
+      serviceIdentity: {
+        DD_ENV: undefined,
+        DD_TAGS: {
+          service: 'node',
+        },
+        DD_SERVICE: 'node',
+      },
+      logging: {
+        DD_TRACE_LOG_LEVEL: 'debug',
+      },
+      agent: {
+        DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
+      },
     })
     assert.deepStrictEqual(config.dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_REDACTED_IDENTIFIERS, [])
     assert.deepStrictEqual(
@@ -2871,12 +2883,8 @@ describe('Config', () => {
       clientIpEnabled: true,
       clientIpHeader: 'x-true-client-ip',
       codeOriginForSpans: {
-        enabled: false,
-        experimental: {
-          exit_spans: {
-            enabled: true,
-          },
-        },
+        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: true,
       },
       DD_CRASHTRACKING_ENABLED: false,
       debug: true,
@@ -2950,7 +2958,7 @@ describe('Config', () => {
       DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP: '.*',
       remoteConfig: {
         DD_REMOTE_CONFIGURATION_ENABLED: false,
-        pollInterval: 42,
+        DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: 42,
       },
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: true,
@@ -2966,6 +2974,35 @@ describe('Config', () => {
       },
       DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT: 'restart',
       DD_TRACE_ENABLED: true,
+      tracing: {
+        DD_APM_TRACING_ENABLED: false,
+        DD_TRACE_REPORT_HOSTNAME: true,
+        DD_TRACE_EXPERIMENTAL_EXPORTER: 'log',
+        DD_TRACE_MIDDLEWARE_TRACING_ENABLED: false,
+        DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v1',
+        DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: true,
+        DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: true,
+      },
+      clientIp: {
+        DD_TRACE_CLIENT_IP_ENABLED: true,
+        DD_TRACE_CLIENT_IP_HEADER: 'x-true-client-ip',
+      },
+      serviceIdentity: {
+        DD_ENV: 'test',
+        DD_SERVICE: 'service',
+        DD_TAGS: {
+          foo: 'bar',
+          baz: 'qux',
+          service: 'service',
+          version: '1.0.0',
+          env: 'test',
+        },
+        DD_VERSION: '1.0.0',
+      },
+      agent: {
+        DD_AGENT_HOST: 'agent',
+        DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
+      },
     })
     assert.deepStrictEqual(config.DD_GRPC_CLIENT_ERROR_STATUSES, [3, 13, 400, 401, 402, 403])
     assert.deepStrictEqual(config.DD_GRPC_SERVER_ERROR_STATUSES, [3, 13, 400, 401, 402, 403])
@@ -3190,6 +3227,9 @@ describe('Config', () => {
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: false,
       },
+      tracing: {
+        DD_APM_TRACING_ENABLED: false,
+      },
     })
   })
 
@@ -3297,6 +3337,12 @@ describe('Config', () => {
     assert.deepStrictEqual(config.propagation.DD_TRACE_PROPAGATION_STYLE_INJECT, styles)
   })
 
+  it('should use canonical startup logging with the v5 schema', () => {
+    const config = getConfig({ startupLogs: true }, { ddMajor: 5 })
+    assert.strictEqual(config.logging.DD_TRACE_STARTUP_LOGS, true)
+    assert.strictEqual(config.getOrigin('logging.DD_TRACE_STARTUP_LOGS'), 'code')
+  })
+
   it('should transform safe programmatic option types', () => {
     const config = getConfig({
       startupLogs: 'False',
@@ -3309,9 +3355,9 @@ describe('Config', () => {
       baggageTagKeys: ['valid', 1, true],
     })
 
-    assert.strictEqual(config.startupLogs, false)
+    assert.strictEqual(config.logging.DD_TRACE_STARTUP_LOGS, false)
     assert.strictEqual(config.flush.DD_TRACE_FLUSH_INTERVAL, 1234)
-    assert.strictEqual(config.remoteConfig.pollInterval, 2.5)
+    assert.strictEqual(config.remoteConfig.DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS, 2.5)
     assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'true')
     assert.strictEqual(config.serviceIdentity.DD_SERVICE, '1234')
     assert.deepStrictEqual(config.baggage.DD_TRACE_BAGGAGE_TAG_KEYS, ['valid', 1, true])
@@ -3326,7 +3372,7 @@ describe('Config', () => {
     })
 
     assert.strictEqual(config.flush.DD_TRACE_FLUSH_INTERVAL, Infinity)
-    assert.strictEqual(config.remoteConfig.pollInterval, -Infinity)
+    assert.strictEqual(config.remoteConfig.DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS, -Infinity)
   })
 
   it('should reject non-finite dynamic instrumentation evaluation timeouts', () => {
@@ -3367,7 +3413,7 @@ describe('Config', () => {
   it('should ignore undefined programmatic option values', () => {
     const config = getConfig({ startupLogs: undefined })
 
-    assert.strictEqual(config.startupLogs, defaults.startupLogs)
+    assert.strictEqual(config.logging.DD_TRACE_STARTUP_LOGS, defaults['logging.DD_TRACE_STARTUP_LOGS'])
     sinon.assert.notCalled(log.warn)
   })
 
@@ -3398,9 +3444,12 @@ describe('Config', () => {
       samplingRules,
     })
 
-    assert.strictEqual(config.startupLogs, defaults.startupLogs)
+    assert.strictEqual(config.logging.DD_TRACE_STARTUP_LOGS, defaults['logging.DD_TRACE_STARTUP_LOGS'])
     assert.strictEqual(config.flush.DD_TRACE_FLUSH_INTERVAL, defaults['flush.DD_TRACE_FLUSH_INTERVAL'])
-    assert.strictEqual(config.remoteConfig.pollInterval, defaults['remoteConfig.pollInterval'])
+    assert.strictEqual(
+      config.remoteConfig.DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS,
+      defaults['remoteConfig.DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS']
+    )
     assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'node')
     assert.deepStrictEqual(
       config.baggage.DD_TRACE_BAGGAGE_TAG_KEYS,
@@ -3434,9 +3483,12 @@ describe('Config', () => {
       service: null,
     })
 
-    assert.strictEqual(config.startupLogs, defaults.startupLogs)
+    assert.strictEqual(config.logging.DD_TRACE_STARTUP_LOGS, defaults['logging.DD_TRACE_STARTUP_LOGS'])
     assert.strictEqual(config.flush.DD_TRACE_FLUSH_INTERVAL, defaults['flush.DD_TRACE_FLUSH_INTERVAL'])
-    assert.strictEqual(config.remoteConfig.pollInterval, defaults['remoteConfig.pollInterval'])
+    assert.strictEqual(
+      config.remoteConfig.DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS,
+      defaults['remoteConfig.DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS']
+    )
     assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'node')
   })
 
@@ -3659,12 +3711,8 @@ describe('Config', () => {
       clientIpEnabled: true,
       clientIpHeader: 'x-true-client-ip',
       codeOriginForSpans: {
-        enabled: false,
-        experimental: {
-          exit_spans: {
-            enabled: true,
-          },
-        },
+        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: true,
       },
       dogstatsd: {
         DD_DOGSTATSD_HOST: 'agent-dsd',
@@ -3734,7 +3782,7 @@ describe('Config', () => {
       port: 6218,
       agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4', DD_SITE: 'datadoghq.eu' },
       remoteConfig: {
-        pollInterval: 42,
+        DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: 42,
       },
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: true,
@@ -3746,6 +3794,38 @@ describe('Config', () => {
       traceId: {
         DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
+      },
+      clientIp: {
+        DD_TRACE_CLIENT_IP_ENABLED: true,
+        DD_TRACE_CLIENT_IP_HEADER: 'x-true-client-ip',
+      },
+      serviceIdentity: {
+        DD_ENV: 'test',
+        DD_SERVICE: 'service',
+        DD_TAGS: {
+          env: 'test',
+          foo: 'bar',
+          service: 'service',
+          version: '0.1.0',
+        },
+        DD_VERSION: '0.1.0',
+      },
+      agent: {
+        DD_AGENT_HOST: 'agent',
+        DD_TRACE_AGENT_PORT: 6218,
+        DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
+        DD_SITE: 'datadoghq.eu',
+      },
+      logging: {
+        DD_TRACE_LOG_LEVEL: logLevel,
+      },
+      tracing: {
+        DD_TRACE_REPORT_HOSTNAME: true,
+        DD_TRACE_EXPERIMENTAL_EXPORTER: 'log',
+        DD_TRACE_MIDDLEWARE_TRACING_ENABLED: false,
+        DD_TRACE_PEER_SERVICE_MAPPING: { d: 'dd' },
+        DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: true,
+        DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: true,
       },
     })
     assert.deepStrictEqual(
@@ -4044,7 +4124,7 @@ describe('Config', () => {
     let config = getConfig()
 
     assert.strictEqual(config.dogstatsd.DD_DOGSTATSD_PORT, 1)
-    assert.strictEqual(config.port, 1)
+    assert.strictEqual(config.agent.DD_TRACE_AGENT_PORT, 1)
 
     process.env.DD_DOGSTATSD_PORT = '65535'
     process.env.DD_TRACE_AGENT_PORT = '65535'
@@ -4052,7 +4132,7 @@ describe('Config', () => {
     config = getConfig()
 
     assert.strictEqual(config.dogstatsd.DD_DOGSTATSD_PORT, 65535)
-    assert.strictEqual(config.port, 65535)
+    assert.strictEqual(config.agent.DD_TRACE_AGENT_PORT, 65535)
   })
 
   it('should reject invalid port boundaries', () => {
@@ -4070,7 +4150,7 @@ describe('Config', () => {
       'Invalid value: 0 for DD_TRACE_AGENT_PORT (source: env_var), picked default',
     )
     assert.strictEqual(config.dogstatsd.DD_DOGSTATSD_PORT, 8125)
-    assert.strictEqual(config.port, 8126)
+    assert.strictEqual(config.agent.DD_TRACE_AGENT_PORT, 8126)
 
     process.env.DD_DOGSTATSD_PORT = '65536'
     process.env.DD_TRACE_AGENT_PORT = '65536'
@@ -4086,7 +4166,7 @@ describe('Config', () => {
       'Invalid value: 65536 for DD_TRACE_AGENT_PORT (source: env_var), picked default',
     )
     assert.strictEqual(config.dogstatsd.DD_DOGSTATSD_PORT, 8125)
-    assert.strictEqual(config.port, 8126)
+    assert.strictEqual(config.agent.DD_TRACE_AGENT_PORT, 8126)
   })
 
   it('should parse integer range sets', () => {
@@ -4180,7 +4260,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.hostname, 'agent')
+    assert.strictEqual(config.agent.DD_AGENT_HOST, 'agent')
     assertObjectContains(config.serviceIdentity.DD_TAGS, { foo: 'foo', baz: 'qux' })
   })
 
@@ -4413,12 +4493,8 @@ describe('Config', () => {
       clientIpEnabled: true,
       clientIpHeader: 'x-true-client-ip',
       codeOriginForSpans: {
-        enabled: true,
-        experimental: {
-          exit_spans: {
-            enabled: false,
-          },
-        },
+        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: true,
+        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
       },
       dogstatsd: {
         DD_DOGSTATSD_HOST: 'server',
@@ -4491,7 +4567,7 @@ describe('Config', () => {
         DD_SITE: 'datadoghq.com',
       },
       remoteConfig: {
-        pollInterval: 42,
+        DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: 42,
       },
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: false,
@@ -4504,6 +4580,36 @@ describe('Config', () => {
       propagation: {
         DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['abc'],
         DD_TRACE_PROPAGATION_STYLE_INJECT: ['abc'],
+      },
+      tracing: {
+        DD_APM_TRACING_ENABLED: true,
+        DD_TRACE_REPORT_HOSTNAME: false,
+        DD_TRACE_EXPERIMENTAL_EXPORTER: 'agent',
+        DD_TRACE_MIDDLEWARE_TRACING_ENABLED: true,
+        DD_TRACE_PEER_SERVICE_MAPPING: { d: 'dd' },
+        DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v1',
+        DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: true,
+        DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: true,
+        DD_SERVICE_MAPPING: { b: 'bb' },
+      },
+      clientIp: {
+        DD_TRACE_CLIENT_IP_ENABLED: true,
+        DD_TRACE_CLIENT_IP_HEADER: 'x-true-client-ip',
+      },
+      serviceIdentity: {
+        DD_ENV: 'development',
+        DD_SERVICE: 'test',
+        DD_VERSION: '1.0.0',
+        DD_TAGS: {
+          foo: 'foo',
+          service: 'test',
+          version: '1.0.0',
+          env: 'development',
+        },
+      },
+      agent: {
+        DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
+        DD_SITE: 'datadoghq.com',
       },
     })
     assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent2:6218/')
@@ -4665,7 +4771,7 @@ describe('Config', () => {
       assert.strictEqual(config.appsec.DD_APPSEC_ENABLED, undefined)
       assert.strictEqual(config.appsec.DD_APPSEC_TRACE_RATE_LIMIT, 100)
       assert.strictEqual(config.appsec.DD_APPSEC_RULES, undefined)
-      assert.strictEqual(config.apmTracingEnabled, true)
+      assert.strictEqual(config.tracing.DD_APM_TRACING_ENABLED, true)
 
       sinon.assert.calledWith(
         log.warn,
@@ -6023,9 +6129,9 @@ describe('Config', () => {
     it('defaults', () => {
       const taggingConfig = getConfig().cloudPayloadTagging
       assertObjectContains(taggingConfig, {
-        request: undefined,
-        response: undefined,
-        maxDepth: 10,
+        DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING: undefined,
+        DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING: undefined,
+        DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH: 10,
       })
     })
 
@@ -6033,9 +6139,9 @@ describe('Config', () => {
       process.env.DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING = 'all'
       const taggingConfig = getConfig().cloudPayloadTagging
       assertObjectContains(taggingConfig, {
-        request: [],
-        response: undefined,
-        maxDepth: 10,
+        DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING: [],
+        DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING: undefined,
+        DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH: 10,
         rules: { aws: { dynamodb: { request: [], response: [], expand: [] } } },
       })
       const awsRules = taggingConfig.rules.aws
@@ -6048,9 +6154,9 @@ describe('Config', () => {
       process.env.DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING = '$.foo.bar'
       const taggingConfig = getConfig().cloudPayloadTagging
       assertObjectContains(taggingConfig, {
-        request: ['$.foo.bar'],
-        response: undefined,
-        maxDepth: 10,
+        DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING: ['$.foo.bar'],
+        DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING: undefined,
+        DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH: 10,
       })
       const awsRules = taggingConfig.rules.aws
       for (const [, service] of Object.entries(awsRules)) {
@@ -6064,9 +6170,9 @@ describe('Config', () => {
       process.env.DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING = 'all'
       const taggingConfig = getConfig().cloudPayloadTagging
       assertObjectContains(taggingConfig, {
-        request: undefined,
-        response: [],
-        maxDepth: 10,
+        DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING: undefined,
+        DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING: [],
+        DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH: 10,
         rules: { aws: { dynamodb: { request: [], response: [], expand: [] } } },
       })
       const awsRules = taggingConfig.rules.aws
@@ -6079,9 +6185,9 @@ describe('Config', () => {
       process.env.DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING = '$.foo.bar'
       const taggingConfig = getConfig().cloudPayloadTagging
       assertObjectContains(taggingConfig, {
-        request: undefined,
-        response: ['$.foo.bar'],
-        maxDepth: 10,
+        DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING: undefined,
+        DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING: ['$.foo.bar'],
+        DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH: 10,
         rules: { aws: { dynamodb: { request: [], response: [], expand: [] } } },
       })
       const awsRules = taggingConfig.rules.aws
@@ -6099,9 +6205,9 @@ describe('Config', () => {
 
       let { cloudPayloadTagging } = getConfig()
       assertObjectContains(cloudPayloadTagging, {
-        maxDepth: 7,
-        request: [],
-        response: [],
+        DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH: 7,
+        DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING: [],
+        DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING: [],
         rules: { aws: { dynamodb: { request: [], response: [], expand: [] } } },
       })
 
@@ -6109,9 +6215,9 @@ describe('Config', () => {
 
       ; ({ cloudPayloadTagging } = getConfig({ cloudPayloadTagging: { maxDepth: 7 } }))
       assertObjectContains(cloudPayloadTagging, {
-        maxDepth: 7,
-        request: [],
-        response: [],
+        DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH: 7,
+        DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING: [],
+        DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING: [],
         rules: { aws: { dynamodb: { request: [], response: [], expand: [] } } },
       })
     })
@@ -6121,16 +6227,16 @@ describe('Config', () => {
 
       let { cloudPayloadTagging } = getConfig()
       assertObjectContains(cloudPayloadTagging, {
-        maxDepth: 10,
+        DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH: 10,
       })
 
       delete process.env.DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH
 
       ; ({ cloudPayloadTagging } = getConfig({ cloudPayloadTagging: { maxDepth: NaN } }))
       assertObjectContains(cloudPayloadTagging, {
-        maxDepth: 10,
-        request: undefined,
-        response: undefined,
+        DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH: 10,
+        DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING: undefined,
+        DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING: undefined,
       })
       assert.ok(
         !(Object.hasOwn(cloudPayloadTagging, 'rules')),
@@ -6146,7 +6252,7 @@ describe('Config', () => {
       process.env.DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED = '1'
 
       const config = getConfig(undefined, { ddMajor: 5 })
-      assert.strictEqual(config.apmTracingEnabled, false)
+      assert.strictEqual(config.tracing.DD_APM_TRACING_ENABLED, false)
     })
 
     it('should disable apm tracing with legacy experimental.appsec.standalone.enabled option', () => {
@@ -6156,19 +6262,19 @@ describe('Config', () => {
         { experimental: { appsec: { standalone: { enabled: true } } } },
         { ddMajor: 5 }
       )
-      assert.strictEqual(config.apmTracingEnabled, false)
+      assert.strictEqual(config.tracing.DD_APM_TRACING_ENABLED, false)
     })
 
     itV6Standalone('should ignore legacy DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED in v6', () => {
       process.env.DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED = '1'
 
       const config = getConfig()
-      assert.strictEqual(config.apmTracingEnabled, true)
+      assert.strictEqual(config.tracing.DD_APM_TRACING_ENABLED, true)
     })
 
     itV6Standalone('should ignore legacy experimental.appsec.standalone.enabled programmatic option in v6', () => {
       const config = getConfig({ experimental: { appsec: { standalone: { enabled: true } } } })
-      assert.strictEqual(config.apmTracingEnabled, true)
+      assert.strictEqual(config.tracing.DD_APM_TRACING_ENABLED, true)
     })
 
     it('should win DD_APM_TRACING_ENABLED', () => {
@@ -6176,7 +6282,7 @@ describe('Config', () => {
       process.env.DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED = 'true'
 
       const config = getConfig()
-      assert.strictEqual(config.apmTracingEnabled, true)
+      assert.strictEqual(config.tracing.DD_APM_TRACING_ENABLED, true)
     })
 
     it('should win apmTracingEnabled option', () => {
@@ -6186,7 +6292,7 @@ describe('Config', () => {
         apmTracingEnabled: false,
         ...DD_MAJOR < 6 && { experimental: { appsec: { standalone: { enabled: true } } } },
       })
-      assert.strictEqual(config.apmTracingEnabled, false)
+      assert.strictEqual(config.tracing.DD_APM_TRACING_ENABLED, false)
     })
 
     it('should not affect stats', () => {
@@ -6197,6 +6303,9 @@ describe('Config', () => {
         apmTracingEnabled: true,
         stats: {
           DD_TRACE_STATS_COMPUTATION_ENABLED: true,
+        },
+        tracing: {
+          DD_APM_TRACING_ENABLED: true,
         },
       })
 
@@ -6216,6 +6325,9 @@ describe('Config', () => {
         stats: {
           DD_TRACE_STATS_COMPUTATION_ENABLED: false,
         },
+        tracing: {
+          DD_APM_TRACING_ENABLED: false,
+        },
       })
 
       assertConfigUpdateContains(updateConfig.getCall(0).args[0], [
@@ -6233,6 +6345,9 @@ describe('Config', () => {
         apmTracingEnabled: false,
         stats: {
           DD_TRACE_STATS_COMPUTATION_ENABLED: false,
+        },
+        tracing: {
+          DD_APM_TRACING_ENABLED: false,
         },
       })
     })
@@ -6487,8 +6602,8 @@ apm_configuration_default:
         DD_INSTRUMENTATION_INSTALL_TIME: '1234567890',
         DD_INSTRUMENTATION_INSTALL_TYPE: 'local_install',
         cloudPayloadTagging: {
-          request: [],
-          maxDepth: 5,
+          DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING: [],
+          DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH: 5,
         },
       })
 
@@ -6503,7 +6618,7 @@ apm_configuration_default:
         DD_APP_KEY: 'env-app-key',
         DD_INSTRUMENTATION_INSTALL_ID: 'env-install-id',
         cloudPayloadTagging: {
-          maxDepth: 7,
+          DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH: 7,
         },
       })
 
@@ -6535,9 +6650,9 @@ rules:
         DD_INSTRUMENTATION_INSTALL_TIME: '9999999999',
         DD_INSTRUMENTATION_INSTALL_TYPE: 'fleet_install',
         cloudPayloadTagging: {
-          request: undefined,
-          response: [],
-          maxDepth: 15,
+          DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING: undefined,
+          DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING: [],
+          DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH: 15,
         },
       })
     })
@@ -7132,9 +7247,9 @@ rules:
 
     it('should resolve code origin for spans enablement to a nested property', () => {
       const config = getConfig()
-      assert.strictEqual(config.codeOriginForSpans.enabled, true)
+      assert.strictEqual(config.codeOriginForSpans.DD_CODE_ORIGIN_FOR_SPANS_ENABLED, true)
       config.setRemoteConfig({ DD_CODE_ORIGIN_FOR_SPANS_ENABLED: 'false' })
-      assert.strictEqual(config.codeOriginForSpans.enabled, false)
+      assert.strictEqual(config.codeOriginForSpans.DD_CODE_ORIGIN_FOR_SPANS_ENABLED, false)
     })
 
     it('should resolve logs injection enablement', () => {

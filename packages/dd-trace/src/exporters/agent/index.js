@@ -18,7 +18,7 @@ class AgentExporter {
     this._url = DD_TRACE_AGENT_URL
 
     const headers = {}
-    if (stats.DD_TRACE_STATS_COMPUTATION_ENABLED || apmTracingEnabled === false) {
+    if (stats.DD_TRACE_STATS_COMPUTATION_ENABLED || config.tracing.DD_APM_TRACING_ENABLED === false) {
       headers['Datadog-Client-Computed-Stats'] = 'yes'
     }
 

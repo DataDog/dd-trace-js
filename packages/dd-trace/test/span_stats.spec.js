@@ -690,9 +690,11 @@ describe('SpanStatsProcessor', () => {
 
   const config = {
     tracing: {},
-    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
-    hostname: '127.0.0.1',
-    port: 8126,
+    agent: {
+      DD_AGENT_HOST: '127.0.0.1',
+      DD_TRACE_AGENT_PORT: 8126,
+      DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126'),
+    },
     stats: {
       DD_TRACE_STATS_COMPUTATION_ENABLED: true,
       interval: 10,
@@ -709,8 +711,8 @@ describe('SpanStatsProcessor', () => {
     clearTimeout(processor.timer)
 
     assert.deepStrictEqual(SpanStatsExporter.lastCall.args[0], {
-      hostname: config.hostname,
-      port: config.port,
+      hostname: config.agent.DD_AGENT_HOST,
+      port: config.agent.DD_TRACE_AGENT_PORT,
       url: config.agent.DD_TRACE_AGENT_URL,
       tags: config.serviceIdentity.DD_TAGS,
     })
@@ -1061,9 +1063,11 @@ describe('SpanStatsProcessor', () => {
     otlpExporter.export.resetHistory()
     const p = new SpanStatsProcessor({
       tracing: {},
-      agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
-      hostname: '127.0.0.1',
-      port: 8126,
+      agent: {
+        DD_AGENT_HOST: '127.0.0.1',
+        DD_TRACE_AGENT_PORT: 8126,
+        DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126'),
+      },
       stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false, interval: 10 },
       serviceIdentity: {
         DD_ENV: 'test',

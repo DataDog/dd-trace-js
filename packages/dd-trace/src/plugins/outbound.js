@@ -42,8 +42,8 @@ class OutboundPlugin extends TracingPlugin {
   startSpan (name, options, enterOrCtx) {
     const span = super.startSpan(name, options, enterOrCtx)
     if (
-      this._tracerConfig.codeOriginForSpans.enabled &&
-      this._tracerConfig.codeOriginForSpans.experimental.exit_spans.enabled
+      this._tracerConfig.codeOriginForSpans.DD_CODE_ORIGIN_FOR_SPANS_ENABLED &&
+      this._tracerConfig.codeOriginForSpans.DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED
     ) {
       span.addTags(exitTags(this.startSpan))
     }
