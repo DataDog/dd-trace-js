@@ -922,67 +922,9 @@ describe('encode', () => {
         assert.deepStrictEqual(msgpack.decode(trace[0].meta_struct['_dd.stack']), metaStruct['_dd.stack'])
       })
 
-      it('should encode meta_struct ignoring circular references in objects', () => {
-        const circular = {
-          bar: 'baz',
-          deeper: {
-            foo: 'bar',
-          },
-        }
-        circular.deeper.circular = circular
-        const metaStruct = {
-          foo: circular,
-        }
-        data[0].meta_struct = metaStruct
-
-        encoder.encode(data)
-
-        const buffer = encoder.makePayload()
-
-        const decoded = msgpack.decode(buffer, { useBigInt64: true })
-        const trace = decoded[0]
-
-        const expectedMetaStruct = {
-          foo: {
-            bar: 'baz',
-            deeper: {
-              foo: 'bar',
-            },
-          },
-        }
-        assert.deepStrictEqual(msgpack.decode(trace[0].meta_struct.foo), expectedMetaStruct.foo)
-      })
-
-      it('should encode meta_struct ignoring circular references in arrays', () => {
-        const circular = [{
-          bar: 'baz',
-        }]
-        circular.push(circular)
-        const metaStruct = {
-          foo: circular,
-        }
-        data[0].meta_struct = metaStruct
-
-        encoder.encode(data)
-
-        const buffer = encoder.makePayload()
-
-        const decoded = msgpack.decode(buffer, { useBigInt64: true })
-        const trace = decoded[0]
-
-        const expectedMetaStruct = {
-          foo: [{
-            bar: 'baz',
-          }],
-        }
-        assert.deepStrictEqual(msgpack.decode(trace[0].meta_struct.foo), expectedMetaStruct.foo)
-      })
-
       it('should encode meta_struct preserving shared non-cyclic object and array references', () => {
         const sharedTools = { search: 'search_docs' }
         const sharedTags = ['read', 'mcp']
-        const sharedWithCycle = { label: 'node' }
-        sharedWithCycle.self = sharedWithCycle
 
         data[0].meta_struct = {
           ai_guard: {
@@ -994,7 +936,6 @@ describe('encode', () => {
               first: sharedTools,
               second: sharedTools,
               lists: [sharedTags, sharedTags],
-              cyclic: [sharedWithCycle, sharedWithCycle],
             },
           },
         }
@@ -1011,7 +952,6 @@ describe('encode', () => {
             first: { search: 'search_docs' },
             second: { search: 'search_docs' },
             lists: [['read', 'mcp'], ['read', 'mcp']],
-            cyclic: [{ label: 'node' }, { label: 'node' }],
           },
         })
       })

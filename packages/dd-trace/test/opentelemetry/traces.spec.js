@@ -411,9 +411,6 @@ describe('OpenTelemetry Traces', () => {
     })
 
     it('matches the v0.4 agent encoder for meta_struct edge cases', () => {
-      const circular = { keep: 'ok' }
-      circular.self = circular
-
       const metaStruct = {
         '_dd.stack': {
           exploit: [{
@@ -437,7 +434,6 @@ describe('OpenTelemetry Traces', () => {
           hugeNegative: -1e20,
           notANumber: Number.NaN,
           items: [1, null, undefined, 'two', 1, 'two'],
-          circular,
         },
         droppedNull: null,
         droppedUndefined: undefined,
@@ -478,7 +474,6 @@ describe('OpenTelemetry Traces', () => {
       assert.strictEqual(decodedBody.hugeNegative, -1e20)
       assert.ok(Number.isNaN(decodedBody.notANumber))
       assert.deepStrictEqual(decodedBody.items, [1, 'two', 1, 'two'])
-      assert.deepStrictEqual(decodedBody.circular, { keep: 'ok' })
 
       const decodedStack = msgpack.decode(protoAttrs.find(a => a.key === '_dd.stack').value.bytesValue)
       assert.deepStrictEqual(decodedStack.exploit[0].frames[0], {

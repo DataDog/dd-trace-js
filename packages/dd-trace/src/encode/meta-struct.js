@@ -24,16 +24,6 @@ function isEncodableMetaStructValue (value) {
 }
 
 /**
- * @param {unknown} value
- * @param {Set<unknown>} seen
- */
-function isEncodableNestedValue (value, seen) {
-  const type = typeof value
-  if (type === 'string' || type === 'number' || type === 'boolean') return true
-  return value !== null && type === 'object' && !seen.has(value)
-}
-
-/**
  * @param {MsgpackChunk} bytes
  * @param {string | number | boolean} value
  * @param {StringEncoder} encodeString
@@ -55,10 +45,9 @@ function encodePrimitive (bytes, value, encodeString) {
 /**
  * @param {MsgpackChunk} bytes
  * @param {Record<string, unknown>} value
- * @param {Set<unknown>} seen
  * @param {StringEncoder} encodeString
  */
-function encodeObjectAsMap (bytes, value, seen, encodeString) {
+function encodeObjectAsMap (bytes, value, encodeString) {
   const offset = bytes.length
   bytes.reserve(5)
   bytes.buffer[offset] = 0xDF
@@ -66,9 +55,9 @@ function encodeObjectAsMap (bytes, value, seen, encodeString) {
   let count = 0
   for (const key of Object.keys(value)) {
     const entryValue = value[key]
-    if (isEncodableNestedValue(entryValue, seen)) {
+    if (isEncodableMetaStructValue(entryValue)) {
       encodeString(bytes, key)
-      encodeMetaStructObject(bytes, entryValue, encodeString, seen)
+      encodeMetaStructObject(bytes, entryValue, encodeString)
       count++
     }
   }
@@ -83,18 +72,17 @@ function encodeObjectAsMap (bytes, value, seen, encodeString) {
 /**
  * @param {MsgpackChunk} bytes
  * @param {unknown[]} value
- * @param {Set<unknown>} seen
  * @param {StringEncoder} encodeString
  */
-function encodeObjectAsArray (bytes, value, seen, encodeString) {
+function encodeObjectAsArray (bytes, value, encodeString) {
   const offset = bytes.length
   bytes.reserve(5)
   bytes.buffer[offset] = 0xDD
 
   let count = 0
   for (const item of value) {
-    if (isEncodableNestedValue(item, seen)) {
-      encodeMetaStructObject(bytes, item, encodeString, seen)
+    if (isEncodableMetaStructValue(item)) {
+      encodeMetaStructObject(bytes, item, encodeString)
       count++
     }
   }
@@ -108,23 +96,18 @@ function encodeObjectAsArray (bytes, value, seen, encodeString) {
 
 /**
  * Encode one `meta_struct` entry value into `bytes` using the v0.4 trace
- * representation (numbers as float64, `null`/`undefined`/unsupported types and
- * circular references omitted).
+ * representation (numbers as float64, `null`/`undefined`/unsupported types
+ * omitted). Callers must pass acyclic values.
  *
  * @param {MsgpackChunk} bytes
  * @param {unknown} value
  * @param {StringEncoder} [encodeString]
- * @param {Set<unknown>} [seen]
  */
-function encodeMetaStructObject (bytes, value, encodeString = writeStringDirect, seen = new Set()) {
+function encodeMetaStructObject (bytes, value, encodeString = writeStringDirect) {
   if (Array.isArray(value)) {
-    seen.add(value)
-    encodeObjectAsArray(bytes, value, seen, encodeString)
-    seen.delete(value)
+    encodeObjectAsArray(bytes, value, encodeString)
   } else if (value !== null && typeof value === 'object') {
-    seen.add(value)
-    encodeObjectAsMap(bytes, /** @type {Record<string, unknown>} */ (value), seen, encodeString)
-    seen.delete(value)
+    encodeObjectAsMap(bytes, /** @type {Record<string, unknown>} */ (value), encodeString)
   } else if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
     encodePrimitive(bytes, value, encodeString)
   }
