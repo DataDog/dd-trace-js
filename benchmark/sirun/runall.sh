@@ -5,6 +5,10 @@ set -e
 DIRS=($(ls -d */ | sed 's:/$::')) # Array of subdirectories
 CWD=$(pwd)
 
+# The baseline run reuses a copy of the candidate's benchmark/sirun directory,
+# so drop any results.ndjson left over from the candidate run before appending.
+rm -f "${CWD}/results.ndjson"
+
 # Background subshells can't share a bash variable, so failed variants
 # write their dir/variant name here and the parent counts lines after `wait`.
 FAILURES_FILE=$(mktemp)
