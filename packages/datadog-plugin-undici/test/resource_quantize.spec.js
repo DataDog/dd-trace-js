@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict')
 const { once } = require('node:events')
 const { readFileSync } = require('node:fs')
+const { createServer } = require('node:net')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
 
@@ -106,6 +107,42 @@ describe('Plugin', () => {
                 agent.assertFirstTraceSpan({ resource: 'GET /users/*' }),
                 sendRequest(),
               ])
+            } finally {
+              await client.close()
+            }
+          })
+
+          it('quantizes an absolute-form target for the lowercase connect method', async function () {
+            if (!satisfies(resolvedVersion, '>=4.7.0')) {
+              this.skip()
+              return
+            }
+
+            let requestHead = ''
+            appListener = createServer(socket => {
+              socket.setEncoding('latin1')
+              socket.on('data', function readHead (chunk) {
+                requestHead += chunk
+                if (requestHead.includes('\r\n\r\n')) {
+                  socket.off('data', readHead)
+                  socket.end('HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+                }
+              })
+            })
+            appListener.listen(0, 'localhost')
+            await once(appListener, 'listening')
+
+            const { port } = /** @type {import('node:net').AddressInfo} */ (appListener.address())
+            const client = new fetch.Client(`http://localhost:${port}`)
+            const path = 'http://example.test/users/123?view=full'
+            try {
+              const [response] = await Promise.all([
+                client.request({ method: 'connect', path }),
+                agent.assertFirstTraceSpan({ resource: 'CONNECT /users/*' }),
+              ])
+              await response.body.text()
+              assert.strictEqual(response.statusCode, 200)
+              assert.strictEqual(requestHead.split('\r\n', 1)[0], `connect ${path} HTTP/1.1`)
             } finally {
               await client.close()
             }

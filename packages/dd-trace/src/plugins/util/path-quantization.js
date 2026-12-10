@@ -2,6 +2,7 @@
 
 const PLACEHOLDER = '*'
 const ABSOLUTE_HTTP_TARGET = /^https?:\/\//i
+const PRESERVED_PATH_PREFIX = /(?:v[0-9]+|[A-Za-z_-]+)?(?:\/(?:v[0-9]+|[A-Za-z_-]+)?)*/y
 
 /**
  * Allow letters, hyphens and underscores in static path segments.
@@ -14,25 +15,15 @@ function isStaticPathCharacter (code) {
 }
 
 /**
- * Find where a static segment or API version stops, up to the next escape.
+ * Scan preserved segments from the start of the path or a slash.
  *
  * @param {string} path request path or decoded segment
- * @param {number} start inclusive segment start
- * @param {number} limit exclusive scan limit
+ * @param {number} start inclusive scan offset
  */
-function preservedSegmentEnd (path, start, limit) {
-  let end = start
-  for (; end < limit; end++) {
-    if (!isStaticPathCharacter(path.charCodeAt(end))) break
-  }
-
-  if (end === start + 1 && path.charCodeAt(start) === 118) {
-    for (; end < limit; end++) {
-      const code = path.charCodeAt(end)
-      if (code < 48 || code > 57) break
-    }
-  }
-  return end
+function preservedPathEnd (path, start) {
+  PRESERVED_PATH_PREFIX.lastIndex = start
+  PRESERVED_PATH_PREFIX.test(path)
+  return PRESERVED_PATH_PREFIX.lastIndex
 }
 
 /**
@@ -98,40 +89,28 @@ function decodeSegment (path, start, end, escape) {
 function quantizePath (path) {
   if (!path || path === '/') return '/'
 
-  const rooted = path[0] === '/'
   const length = path.length
-  let quantized = rooted ? '' : '/'
+  let quantized = path[0] === '/' ? '' : '/'
   let copyFrom = 0
-  let escape = path.indexOf('%')
-  if (escape === -1) escape = length
-  let start = rooted ? 1 : 0
 
-  while (start < length) {
-    const stop = preservedSegmentEnd(path, start, escape)
+  while (copyFrom < length) {
+    const stop = preservedPathEnd(path, copyFrom)
     if (stop === length) break
-    if (path.charCodeAt(stop) === 47) {
-      start = stop + 1
-      continue
-    }
 
+    const segmentStart = path.lastIndexOf('/', stop - 1) + 1
     const slash = path.indexOf('/', stop)
     const end = slash === -1 ? length : slash
     let replacement = PLACEHOLDER
 
-    if (escape < end) {
-      if (stop === escape) {
-        const decoded = decodeSegment(path, start, end, escape)
-        if (decoded && preservedSegmentEnd(decoded, 0, decoded.length) === decoded.length) {
-          replacement = decoded
-        }
+    if (path[stop] === '%') {
+      const decoded = decodeSegment(path, segmentStart, end, stop)
+      if (decoded && preservedPathEnd(decoded, 0) === decoded.length) {
+        replacement = decoded
       }
-      escape = path.indexOf('%', end + 1)
-      if (escape === -1) escape = length
     }
 
-    quantized += path.slice(copyFrom, start) + replacement
+    quantized += path.slice(copyFrom, segmentStart) + replacement
     copyFrom = end
-    start = end + 1
   }
 
   return quantized + (copyFrom === 0 ? path : path.slice(copyFrom))
@@ -153,12 +132,13 @@ function clientResourceName (method, path, enabled) {
   const firstChar = path?.[0]
   if (firstChar !== '/') {
     if (path === '*') return `${method} *`
-    if (method === 'CONNECT') return method
 
     if ((firstChar === 'h' || firstChar === 'H') && ABSOLUTE_HTTP_TARGET.test(path)) {
       const authorityStart = path[4] === ':' ? 7 : 8
       const pathStart = path.indexOf('/', authorityStart)
       path = pathStart === -1 ? '/' : path.slice(pathStart)
+    } else if (method === 'CONNECT') {
+      return method
     }
   }
 

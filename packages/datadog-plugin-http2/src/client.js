@@ -38,12 +38,13 @@ class Http2ClientPlugin extends ClientPlugin {
 
   bindStart (message) {
     const { authority, options, headers = {} } = message
+    const requestHeaders = Array.isArray(headers) ? getRequestPseudoHeaders(headers) : headers
     const otelSemantics = this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED
     const sessionDetails = extractSessionDetails(authority, options, otelSemantics)
-    const requestPath = headers[HTTP2_HEADER_PATH]
+    const requestPath = requestHeaders[HTTP2_HEADER_PATH]
     const path = requestPath || '/'
     const pathname = stripQueryAndFragment(path)
-    const method = headers[HTTP2_HEADER_METHOD] || HTTP2_METHOD_GET
+    const method = requestHeaders[HTTP2_HEADER_METHOD] || HTTP2_METHOD_GET
     const base = `${sessionDetails.protocol}//${sessionDetails.host}:${sessionDetails.port}`
     const uri = `${base}${pathname}`
     const allowed = this.config.filter(uri)
@@ -56,7 +57,7 @@ class Http2ClientPlugin extends ClientPlugin {
       resource = otelHttpResourceName(method)
     } else if (this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE) {
       const classicConnect = requestPath === undefined && method === 'CONNECT' &&
-        headers[HTTP2_HEADER_PROTOCOL] === undefined
+        requestHeaders[HTTP2_HEADER_PROTOCOL] === undefined
       resource = clientResourceName(method, classicConnect ? '' : pathname, true)
     }
 
@@ -150,6 +151,24 @@ class Http2ClientPlugin extends ClientPlugin {
   _onClose (ctx) {
     super.finish(ctx)
   }
+}
+
+/**
+ * @param {(import('node:http').OutgoingHttpHeader | undefined)[]} headers flat request header names and values
+ */
+function getRequestPseudoHeaders (headers) {
+  const pseudoHeaders = { __proto__: null }
+  for (let i = 0; i < headers.length; i += 2) {
+    const key = headers[i]
+    if (typeof key !== 'string' || key[0] !== ':') continue
+
+    const headerValue = headers[i + 1]
+    const value = Array.isArray(headerValue) && headerValue.length === 1 ? headerValue[0] : headerValue
+    if (typeof value === 'string' || typeof value === 'number') {
+      pseudoHeaders[key.toLowerCase()] = String(value)
+    }
+  }
+  return pseudoHeaders
 }
 
 /**
