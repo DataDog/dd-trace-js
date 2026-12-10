@@ -177,7 +177,7 @@ function evaluateToolCall (ctx) {
   let text
   if (isObject) {
     try {
-      text = JSON.stringify(args) ?? ''
+      text = JSON.stringify(args)
     } catch (error) {
       // MCP sends the arguments as JSON, so no JSON transport can send these. The call fails with the
       // JSON error before it starts, also on an in-process server, which would get them unchecked.
@@ -187,11 +187,14 @@ function evaluateToolCall (ctx) {
     text = stringifyOrEmpty(args)
   }
   // Every transport gets the JSON form that AI Guard evaluates, as the JSON transports write it, so
-  // a change to the arguments after the check cannot reach the server.
-  const sent = text && isObject ? JSON.parse(text) : args
+  // a change to the arguments after the check cannot reach the server. A toJSON that writes nothing
+  // leaves no arguments, as the JSON transports send them.
+  let sent = args
+  if (isObject) sent = text === undefined ? undefined : JSON.parse(text)
+  text ??= ''
   // The marks hold the JSON form of the model arguments, so the match uses it before Dates come back.
   const isChecked = consumeMark(activeTrace(), ctx.transport, name, sent)
-  if (sent !== args && ctx.transportInfo.type === 'in_process') restoreDates(sent, args)
+  if (sent !== null && typeof sent === 'object' && ctx.transportInfo.type === 'in_process') restoreDates(sent, args)
   ctx.arguments[0] = { ...params, arguments: sent }
   if (isChecked) return
 

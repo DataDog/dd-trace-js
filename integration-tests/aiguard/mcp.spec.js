@@ -190,7 +190,8 @@ describe('AIGuard MCP client tool calls', () => {
     }
   })
 
-  // The server gets a structured clone of the arguments, and the check gets their JSON text.
+  // The server gets the JSON form of the arguments that the check evaluated. An in-process server also gets back
+  // each exact Date.
   describe('arguments that the server gets', () => {
     beforeEach(harness.startApp)
 
@@ -219,7 +220,6 @@ describe('AIGuard MCP client tool calls', () => {
       for (const [value, label, error] of [
         ['bigint', 'a BigInt', /serialize a BigInt/],
         ['cycle', 'a cycle', /circular structure/],
-        ['deep', 'deeply nested arguments', /Maximum call stack size exceeded/],
       ]) {
         for (const transport of ['in_memory', 'stdio']) {
           it(`rejects ${label} that JSON cannot write before it evaluates it (${transport}, ${sdk})`, async () => {
@@ -230,9 +230,30 @@ describe('AIGuard MCP client tool calls', () => {
             const current = await state()
             assert.deepStrictEqual(current.inProcess, [])
             assert.deepStrictEqual(current.stdio, [])
-            assert.strictEqual(mcpEvaluations().length, 0)
+            assert.strictEqual(attributes().length, 0)
           })
         }
+      }
+
+      // How deep JSON.stringify can go depends on the Node.js version: Node.js 26 has no limit. Either way, the
+      // server never runs arguments that AI Guard did not evaluate.
+      for (const transport of ['in_memory', 'stdio']) {
+        it(`evaluates deeply nested arguments, or rejects them when JSON cannot write them (${transport}, ${sdk})`,
+          async () => {
+            const response = await callValue(transport, 'deep', 'bad [deny]')
+
+            if (canWriteDeepArguments()) {
+              assert.strictEqual(response.status, 403)
+              assert.strictEqual(attributes().length, 1)
+            } else {
+              assert.strictEqual(response.status, 500)
+              assert.match(response.body, /Maximum call stack size exceeded/)
+              assert.strictEqual(attributes().length, 0)
+            }
+            const current = await state()
+            assert.deepStrictEqual(current.inProcess, [])
+            assert.deepStrictEqual(current.stdio, [])
+          })
       }
 
       it(`sends the checked snapshot when the application changes a value in the check (${sdk})`, async () => {
@@ -261,7 +282,7 @@ describe('AIGuard MCP client tool calls', () => {
         }
       })
 
-      it(`sends the evaluated JSON form when the arguments cannot be cloned (${sdk})`, async () => {
+      it(`drops a function from the arguments and sends the evaluated JSON form (${sdk})`, async () => {
         const response = await get(`/mcp/change?sdk=${sdk}&kind=function`)
 
         assert.strictEqual(response.status, 200)
@@ -535,3 +556,15 @@ describe('AIGuard MCP client tool calls', () => {
     }
   })
 })
+
+/**
+ * Returns whether JSON.stringify of this Node.js version writes the deep arguments of the application.
+ */
+function canWriteDeepArguments () {
+  try {
+    JSON.stringify({ value: JSON.parse(`${'['.repeat(20_000)}${']'.repeat(20_000)}`) })
+    return true
+  } catch {
+    return false
+  }
+}
