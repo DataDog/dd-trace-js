@@ -649,7 +649,7 @@ describe('ci-visibility/requests/fs-cache', () => {
       )
       assert.deepStrictEqual(fsCache.readFromCache(stalePruneKey), { data: { recoveredPruneLock: true } })
 
-      // Case 3: orphaned prune lock whose owner PID is confirmed dead is immediately taken over
+      // Case 3: orphaned prune lock whose owner PID is confirmed dead on Linux is immediately taken over
       const deadPrunePid = 999_997
       sinon.stub(process, 'kill').callsFake((pid, sig) => {
         if (pid === deadPrunePid && sig === 0) {
@@ -657,45 +657,51 @@ describe('ci-visibility/requests/fs-cache', () => {
         }
         return true
       })
-      const deadPruneCache = loadFsCache({
-        fs: {
-          readFileSync: (target, ...args) => {
-            if (target === '/proc/sys/kernel/random/boot_id') return 'boot-uuid-prune\n'
-            return realFs.readFileSync(target, ...args)
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+      Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
+      try {
+        const deadPruneCache = loadFsCache({
+          fs: {
+            readFileSync: (target, ...args) => {
+              if (target === '/proc/sys/kernel/random/boot_id') return 'boot-uuid-prune\n'
+              return realFs.readFileSync(target, ...args)
+            },
+            readlinkSync: (target) => {
+              if (target === '/proc/self/ns/pid') return 'pid:[4026531836]'
+              return realFs.readlinkSync(target)
+            },
           },
-          readlinkSync: (target) => {
-            if (target === '/proc/self/ns/pid') return 'pid:[4026531836]'
-            return realFs.readlinkSync(target)
-          },
-        },
-      })
-      const deadPruneKey = 'dead-prune-lock'
-      const deadPruneLockPath = deadPruneCache.getLockPath(deadPruneKey)
-      realFs.writeFileSync(deadPruneLockPath, JSON.stringify({
-        token: 'dead-pruner',
-        purpose: 'prune',
-        pid: deadPrunePid,
-        host: os.hostname(),
-        bootId: process.platform === 'linux' ? 'boot-uuid-prune' : undefined,
-        ns: process.platform === 'linux' ? 'pid:[4026531836]' : undefined,
-        timestamp: Date.now(),
-      }))
+        })
+        const deadPruneKey = 'dead-prune-lock'
+        const deadPruneLockPath = deadPruneCache.getLockPath(deadPruneKey)
+        realFs.writeFileSync(deadPruneLockPath, JSON.stringify({
+          token: 'dead-pruner',
+          purpose: 'prune',
+          pid: deadPrunePid,
+          host: os.hostname(),
+          bootId: 'boot-uuid-prune',
+          ns: 'pid:[4026531836]',
+          timestamp: Date.now(),
+        }))
 
-      const deadPruneFetch = sinon.spy((cacheKey, done) => {
-        deadPruneCache.writeToCache(cacheKey, { recoveredDeadPrune: true })
-        done(null, { recoveredDeadPrune: true })
-      })
-      const deadPruneDone = sinon.spy()
+        const deadPruneFetch = sinon.spy((cacheKey, done) => {
+          deadPruneCache.writeToCache(cacheKey, { recoveredDeadPrune: true })
+          done(null, { recoveredDeadPrune: true })
+        })
+        const deadPruneDone = sinon.spy()
 
-      deadPruneCache.withCache(deadPruneKey, deadPruneFetch, deadPruneDone)
-      sinon.assert.calledOnce(deadPruneFetch)
-      assert.strictEqual(deadPruneFetch.firstCall.args[0], deadPruneKey)
-      sinon.assert.calledOnceWithExactly(deadPruneDone, null, { recoveredDeadPrune: true })
-      assert.deepStrictEqual(deadPruneCache.readFromCache(deadPruneKey), { data: { recoveredDeadPrune: true } })
-      assert.strictEqual(
-        realFs.existsSync(path.join(deadPruneCache.getCacheDir(), `dd-${deadPruneKey}.gen.1`)),
-        true
-      )
+        deadPruneCache.withCache(deadPruneKey, deadPruneFetch, deadPruneDone)
+        sinon.assert.calledOnce(deadPruneFetch)
+        assert.strictEqual(deadPruneFetch.firstCall.args[0], deadPruneKey)
+        sinon.assert.calledOnceWithExactly(deadPruneDone, null, { recoveredDeadPrune: true })
+        assert.deepStrictEqual(deadPruneCache.readFromCache(deadPruneKey), { data: { recoveredDeadPrune: true } })
+        assert.strictEqual(
+          realFs.existsSync(path.join(deadPruneCache.getCacheDir(), `dd-${deadPruneKey}.gen.1`)),
+          true
+        )
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform)
+      }
     })
 
     it('rotates the pruning cursor so expired files beyond the 200-entry window are pruned', () => {
@@ -1211,17 +1217,21 @@ describe('ci-visibility/requests/fs-cache', () => {
         }
       }, inFlightOwnerDone)
 
-      // Pass 1: expired .json is NOT starved behind the 210 .gen.1 markers, floor rotates to 2,
-      // the trigger write itself lands at the post-rotation activeGen, and 200 obsolete markers retire
+      // Pass 1: expired .json is NOT starved behind the 210 .gen.1 markers, exclusive step 1 commits
+      // floor 2, the trigger write itself lands at activeGen 2, and 200 obsolete markers retire
       fsCache.writeToCache('trigger-retire-1', { ok: true })
       assert.strictEqual(realFs.existsSync(fsCache.getCachePath('trigger-retire-1')), true)
       assert.strictEqual(path.basename(fsCache.getCachePath('trigger-retire-1')), 'dd-trigger-retire-1.g2.json')
       assert.strictEqual(realFs.existsSync(expiredCachePath), false)
-      const floorPath = path.join(cacheDir, 'dd-epoch.floor')
-      assert.strictEqual(realFs.existsSync(floorPath), true)
+      const step1Path = path.join(cacheDir, 'dd-epoch.step.1')
+      assert.strictEqual(realFs.existsSync(step1Path), true)
       if (process.platform !== 'win32') {
-        assert.strictEqual(realFs.statSync(floorPath).mode & 0o777, 0o600)
+        assert.strictEqual(realFs.statSync(step1Path).mode & 0o777, 0o600)
       }
+      const step1Record = JSON.parse(realFs.readFileSync(step1Path, 'utf8'))
+      assert.strictEqual(step1Record.step, 1)
+      assert.strictEqual(step1Record.currFloor, 2)
+      assert.strictEqual(step1Record.prevFloor, 0)
 
       const remainingObsoleteAfterPass1 = realFs.readdirSync(cacheDir)
         .filter(name => /^dd-obsolete-\d+\.gen\.1$/.test(name))
@@ -1240,6 +1250,13 @@ describe('ci-visibility/requests/fs-cache', () => {
         undefined
       )
       realFs.unlinkSync(activeGen0NewPath)
+      assert.deepStrictEqual(fsCache.readFromCache(activeGen0Key), { data: { gen0: true } })
+
+      // A truncated/interrupted step file must be rejected rather than parsed with a shortened timestamp
+      const step2Path = path.join(cacheDir, 'dd-epoch.step.2')
+      realFs.writeFileSync(step2Path, '{"step":2,"currFloor":5,"prevFloor":2,"rotatedAt":1796', 'utf8')
+      assert.strictEqual(fsCache.readFromCache(activeGen0Key), undefined)
+      realFs.unlinkSync(step2Path)
       assert.deepStrictEqual(fsCache.readFromCache(activeGen0Key), { data: { gen0: true } })
 
       const inFlightWaiterCache = loadFsCache()
@@ -1267,18 +1284,15 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${reusedKey}.json`)), false)
       assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${reusedKey}.g1.json`)), false)
 
-      // A competing stalled step-1 append to dd-epoch.floor cannot fork or override the committed step-1 floor
-      realFs.appendFileSync(floorPath, `\n1,99,0,${Date.now()}\n`, 'utf8')
-      assert.strictEqual(path.basename(fsCache.getCachePath('floor-cas-check')), 'dd-floor-cas-check.g2.json')
-
-      // Pass 2 (5 minutes later): remaining 10 sub-floor obsolete markers retire immediately without a second bump
-      const floorSnapshotBeforePass2 = realFs.readFileSync(floorPath, 'utf8')
+      // Pass 2 (5 minutes later): remaining 10 sub-floor obsolete markers retire immediately without a second step
+      const step1SnapshotBeforePass2 = realFs.readFileSync(step1Path, 'utf8')
       clock.tick(5 * 60 * 1000 + 1)
       fsCache.writeToCache('trigger-retire-2', { ok: true })
       const remainingObsoleteAfterPass2 = realFs.readdirSync(cacheDir)
         .filter(name => /^dd-obsolete-\d+\.gen\.1$/.test(name))
       assert.strictEqual(remainingObsoleteAfterPass2.length, 0)
-      assert.strictEqual(realFs.readFileSync(floorPath, 'utf8'), floorSnapshotBeforePass2)
+      assert.strictEqual(realFs.readFileSync(step1Path, 'utf8'), step1SnapshotBeforePass2)
+      assert.strictEqual(realFs.existsSync(step2Path), false)
 
       // Once activeGen1 migrates to floor 2 and its old g1 cache expires after the 1h grace window,
       // its sub-floor .gen.1 marker is also retired without disturbing the live g2 entry
@@ -1287,6 +1301,39 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.existsSync(activeGen1Path), false)
       assert.strictEqual(realFs.existsSync(activeGen1MarkerPath), false)
       assert.deepStrictEqual(fsCache.readFromCache(activeGen1Key), { data: { migratedToGen2: true } })
+
+      // Concurrent rotation race: if another worker exclusively commits dd-epoch.step.2 first with a
+      // smaller currFloor, the losing worker must neither overwrite step 2 nor unlink markers >= committed.currFloor
+      const highMarkerPath = path.join(cacheDir, 'dd-racing-high-gen.gen.5')
+      const lowMarkerPath = path.join(cacheDir, 'dd-racing-low-gen.gen.2')
+      const oldSec = Math.floor((Date.now() - 2 * 60 * 60 * 1000) / 1000)
+      realFs.writeFileSync(highMarkerPath, '', 'utf8')
+      realFs.utimesSync(highMarkerPath, oldSec, oldSec)
+      realFs.writeFileSync(lowMarkerPath, '', 'utf8')
+      realFs.utimesSync(lowMarkerPath, oldSec, oldSec)
+
+      let injectedConcurrentStep2 = false
+      const racingCache = loadFsCache({
+        fs: {
+          linkSync: (src, dest) => {
+            if (!injectedConcurrentStep2 && dest === step2Path) {
+              injectedConcurrentStep2 = true
+              realFs.writeFileSync(step2Path, JSON.stringify({
+                step: 2,
+                currFloor: 4,
+                prevFloor: 2,
+                rotatedAt: Date.now(),
+              }), 'utf8')
+            }
+            return realFs.linkSync(src, dest)
+          },
+        },
+      })
+      racingCache.writeToCache('trigger-racing-step2', { ok: true })
+      assert.strictEqual(injectedConcurrentStep2, true)
+      assert.strictEqual(JSON.parse(realFs.readFileSync(step2Path, 'utf8')).currFloor, 4)
+      assert.strictEqual(realFs.existsSync(lowMarkerPath), false)
+      assert.strictEqual(realFs.existsSync(highMarkerPath), true)
     })
   })
 
@@ -1507,94 +1554,154 @@ describe('ci-visibility/requests/fs-cache', () => {
   })
 
   describe('dead PID detection, takeover serialization, failure cascades, and backoff', () => {
-    it('immediately takes over a lock owned by a dead PID on the same host and PID namespace', () => {
+    it('immediately takes over a dead PID lock only when host and PID namespace identity can be verified', () => {
       useFakeClock()
       const deadPid = 999_999
-      sinon.stub(process, 'kill').callsFake((pid, sig) => {
+      const killStub = sinon.stub(process, 'kill').callsFake((pid, sig) => {
         if (pid === deadPid && sig === 0) {
           throw Object.assign(new Error('no such process'), { code: 'ESRCH' })
         }
         return true
       })
 
-      const fsCache = loadFsCache({
-        fs: {
-          readFileSync: (target, ...args) => {
-            if (target === '/proc/sys/kernel/random/boot_id') return 'boot-uuid-1\n'
-            return realFs.readFileSync(target, ...args)
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+      try {
+        // Case 1: Linux with verifiable boot_id and PID namespace -> probes PID and takes over immediately
+        Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
+        const linuxCache = loadFsCache({
+          fs: {
+            readFileSync: (target, ...args) => {
+              if (target === '/proc/sys/kernel/random/boot_id') return 'boot-uuid-1\n'
+              return realFs.readFileSync(target, ...args)
+            },
+            readlinkSync: (target) => {
+              if (target === '/proc/self/ns/pid') return 'pid:[4026531836]'
+              return realFs.readlinkSync(target)
+            },
           },
-          readlinkSync: (target) => {
-            if (target === '/proc/self/ns/pid') return 'pid:[4026531836]'
-            return realFs.readlinkSync(target)
-          },
-        },
-      })
-      const key = 'dead-pid'
-      const lockPath = fsCache.getLockPath(key)
-      realFs.writeFileSync(lockPath, JSON.stringify({
-        token: 'dead-token',
-        pid: deadPid,
-        host: os.hostname(),
-        bootId: process.platform === 'linux' ? 'boot-uuid-1' : undefined,
-        ns: process.platform === 'linux' ? 'pid:[4026531836]' : undefined,
-        timestamp: Date.now(),
-      }))
+        })
+        const linuxKey = 'dead-pid-linux'
+        realFs.writeFileSync(linuxCache.getLockPath(linuxKey), JSON.stringify({
+          token: 'dead-token',
+          pid: deadPid,
+          host: os.hostname(),
+          bootId: 'boot-uuid-1',
+          ns: 'pid:[4026531836]',
+          timestamp: Date.now(),
+        }))
 
-      const fetchFn = sinon.spy((cacheKey, done) => {
-        fsCache.writeToCache(cacheKey, { recovered: true })
-        done(null, { recovered: true })
-      })
-      const onDone = sinon.spy()
+        const linuxFetch = sinon.spy((cacheKey, done) => {
+          linuxCache.writeToCache(cacheKey, { recovered: true })
+          done(null, { recovered: true })
+        })
+        const linuxDone = sinon.spy()
 
-      fsCache.withCache(key, fetchFn, onDone)
+        linuxCache.withCache(linuxKey, linuxFetch, linuxDone)
 
-      sinon.assert.calledOnce(fetchFn)
-      sinon.assert.calledOnceWithExactly(onDone, null, { recovered: true })
+        sinon.assert.calledWithExactly(killStub, deadPid, 0)
+        sinon.assert.calledOnce(linuxFetch)
+        sinon.assert.calledOnceWithExactly(linuxDone, null, { recovered: true })
+
+        // Case 2: non-Linux host without verifiable boot_id/PID namespace -> must NOT probe PID,
+        // falling back to lease expiry so shared directories across same-hostname runners never false-ESRCH
+        killStub.resetHistory()
+        Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true })
+        const nonLinuxCache = loadFsCache()
+        const nonLinuxKey = 'dead-pid-non-linux'
+        realFs.writeFileSync(nonLinuxCache.getLockPath(nonLinuxKey), JSON.stringify({
+          token: 'remote-same-hostname-owner',
+          pid: deadPid,
+          host: os.hostname(),
+          timestamp: Date.now(),
+        }))
+
+        const nonLinuxFetch = sinon.spy((cacheKey, done) => {
+          nonLinuxCache.writeToCache(cacheKey, { recoveredAfterLease: true })
+          done(null, { recoveredAfterLease: true })
+        })
+        const nonLinuxDone = sinon.spy()
+
+        nonLinuxCache.withCache(nonLinuxKey, nonLinuxFetch, nonLinuxDone)
+        clock.tick(60_000)
+        sinon.assert.notCalled(killStub)
+        sinon.assert.notCalled(nonLinuxFetch)
+
+        // Once the fresh lease passes 120s without heartbeat, waiter takes over via lease expiry
+        clock.tick(61_000)
+        sinon.assert.notCalled(killStub)
+        sinon.assert.calledOnce(nonLinuxFetch)
+        sinon.assert.calledOnceWithExactly(nonLinuxDone, null, { recoveredAfterLease: true })
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform)
+      }
     })
 
     it('does not treat a lock as dead when host differs or process.kill throws EPERM', () => {
       useFakeClock()
-      sinon.stub(process, 'kill').callsFake(() => {
+      const killStub = sinon.stub(process, 'kill').callsFake(() => {
         throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' })
       })
 
-      const fsCache = loadFsCache()
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+      Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
+      try {
+        const fsCache = loadFsCache({
+          fs: {
+            readFileSync: (target, ...args) => {
+              if (target === '/proc/sys/kernel/random/boot_id') return 'boot-uuid-eperm\n'
+              return realFs.readFileSync(target, ...args)
+            },
+            readlinkSync: (target) => {
+              if (target === '/proc/self/ns/pid') return 'pid:[4026531836]'
+              return realFs.readlinkSync(target)
+            },
+          },
+        })
 
-      // Different host
-      const remoteKey = 'remote-host-lock'
-      realFs.writeFileSync(fsCache.getLockPath(remoteKey), JSON.stringify({
-        token: 'remote',
-        pid: 888_888,
-        host: 'different-host.example',
-        timestamp: Date.now(),
-      }))
+        // Different host
+        const remoteKey = 'remote-host-lock'
+        realFs.writeFileSync(fsCache.getLockPath(remoteKey), JSON.stringify({
+          token: 'remote',
+          pid: 888_888,
+          host: 'different-host.example',
+          bootId: 'boot-uuid-eperm',
+          ns: 'pid:[4026531836]',
+          timestamp: Date.now(),
+        }))
 
-      const remoteFetch = sinon.spy()
-      const remoteDone = sinon.spy()
-      fsCache.withCache(remoteKey, remoteFetch, remoteDone)
-      clock.tick(100)
-      sinon.assert.notCalled(remoteFetch)
-      fsCache.writeToCache(remoteKey, { fromRemote: true })
-      clock.tick(500)
-      sinon.assert.calledOnceWithExactly(remoteDone, null, { fromRemote: true })
+        const remoteFetch = sinon.spy()
+        const remoteDone = sinon.spy()
+        fsCache.withCache(remoteKey, remoteFetch, remoteDone)
+        clock.tick(100)
+        sinon.assert.notCalled(killStub)
+        sinon.assert.notCalled(remoteFetch)
+        fsCache.writeToCache(remoteKey, { fromRemote: true })
+        clock.tick(500)
+        sinon.assert.calledOnceWithExactly(remoteDone, null, { fromRemote: true })
 
-      // Same host but EPERM (process alive, owned by another user)
-      const epermKey = 'eperm-lock'
-      realFs.writeFileSync(fsCache.getLockPath(epermKey), JSON.stringify({
-        token: 'eperm',
-        pid: 777_777,
-        host: os.hostname(),
-        timestamp: Date.now(),
-      }))
+        // Same host, boot_id, and PID namespace, but EPERM (process alive, owned by another user)
+        const epermKey = 'eperm-lock'
+        realFs.writeFileSync(fsCache.getLockPath(epermKey), JSON.stringify({
+          token: 'eperm',
+          pid: 777_777,
+          host: os.hostname(),
+          bootId: 'boot-uuid-eperm',
+          ns: 'pid:[4026531836]',
+          timestamp: Date.now(),
+        }))
 
-      const epermFetch = sinon.spy()
-      const epermDone = sinon.spy()
-      fsCache.withCache(epermKey, epermFetch, epermDone)
-      clock.tick(100)
-      sinon.assert.notCalled(epermFetch)
-      fsCache.writeToCache(epermKey, { fromAlivePid: true })
-      clock.tick(500)
-      sinon.assert.calledOnceWithExactly(epermDone, null, { fromAlivePid: true })
+        const epermFetch = sinon.spy()
+        const epermDone = sinon.spy()
+        fsCache.withCache(epermKey, epermFetch, epermDone)
+        clock.tick(100)
+        sinon.assert.calledWithExactly(killStub, 777_777, 0)
+        sinon.assert.notCalled(epermFetch)
+        fsCache.writeToCache(epermKey, { fromAlivePid: true })
+        clock.tick(500)
+        sinon.assert.calledOnceWithExactly(epermDone, null, { fromAlivePid: true })
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform)
+      }
     })
 
     it('verifies Linux kernel boot_id before probing a lock owner PID', () => {
@@ -1898,98 +2005,104 @@ describe('ci-visibility/requests/fs-cache', () => {
         return true
       })
 
-      const fsCache = loadFsCache({
-        fs: {
-          readFileSync: (target, ...args) => {
-            if (target === '/proc/sys/kernel/random/boot_id') return 'boot-uuid-2\n'
-            return realFs.readFileSync(target, ...args)
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+      Object.defineProperty(process, 'platform', { value: 'linux', configurable: true })
+      try {
+        const fsCache = loadFsCache({
+          fs: {
+            readFileSync: (target, ...args) => {
+              if (target === '/proc/sys/kernel/random/boot_id') return 'boot-uuid-2\n'
+              return realFs.readFileSync(target, ...args)
+            },
+            readlinkSync: (target) => {
+              if (target === '/proc/self/ns/pid') return 'pid:[4026531836]'
+              return realFs.readlinkSync(target)
+            },
           },
-          readlinkSync: (target) => {
-            if (target === '/proc/self/ns/pid') return 'pid:[4026531836]'
-            return realFs.readlinkSync(target)
-          },
-        },
-      })
+        })
 
-      // Case 1: main lock unlinked and orphaned .takeover expires after 10s (well before 120s deadline)
-      const expiredKey = 'orphaned-takeover-expired'
-      const expiredLockPath = fsCache.getLockPath(expiredKey)
-      const expiredHolderContent = JSON.stringify({
-        token: 'holder',
-        pid: process.pid,
-        host: os.hostname(),
-        timestamp: Date.now(),
-      })
-      const expiredTakeoverPath = `${expiredLockPath}.takeover.${staleLockId(expiredHolderContent)}.0`
+        // Case 1: main lock unlinked and orphaned .takeover expires after 10s (well before 120s deadline)
+        const expiredKey = 'orphaned-takeover-expired'
+        const expiredLockPath = fsCache.getLockPath(expiredKey)
+        const expiredHolderContent = JSON.stringify({
+          token: 'holder',
+          pid: process.pid,
+          host: os.hostname(),
+          timestamp: Date.now(),
+        })
+        const expiredTakeoverPath = `${expiredLockPath}.takeover.${staleLockId(expiredHolderContent)}.0`
 
-      realFs.writeFileSync(expiredLockPath, expiredHolderContent)
+        realFs.writeFileSync(expiredLockPath, expiredHolderContent)
 
-      const expiredFetch = sinon.spy((cacheKey, done) => {
-        fsCache.writeToCache(cacheKey, { recoveredAfterExpiry: true })
-        done(null, { recoveredAfterExpiry: true })
-      })
-      const expiredDone = sinon.spy()
+        const expiredFetch = sinon.spy((cacheKey, done) => {
+          fsCache.writeToCache(cacheKey, { recoveredAfterExpiry: true })
+          done(null, { recoveredAfterExpiry: true })
+        })
+        const expiredDone = sinon.spy()
 
-      fsCache.withCache(expiredKey, expiredFetch, expiredDone)
-      sinon.assert.notCalled(expiredFetch)
+        fsCache.withCache(expiredKey, expiredFetch, expiredDone)
+        sinon.assert.notCalled(expiredFetch)
 
-      // Takeover process acquires .takeover, unlinks main lock, and stalls/dies
-      realFs.writeFileSync(expiredTakeoverPath, JSON.stringify({
-        token: 'orphaned-takeover',
-        pid: process.pid,
-        host: os.hostname(),
-        timestamp: Date.now(),
-      }))
-      realFs.unlinkSync(expiredLockPath)
+        // Takeover process acquires .takeover, unlinks main lock, and stalls/dies
+        realFs.writeFileSync(expiredTakeoverPath, JSON.stringify({
+          token: 'orphaned-takeover',
+          pid: process.pid,
+          host: os.hostname(),
+          timestamp: Date.now(),
+        }))
+        realFs.unlinkSync(expiredLockPath)
 
-      // Within the 10s takeover timeout, waiter keeps polling
-      clock.tick(8_000)
-      sinon.assert.notCalled(expiredFetch)
+        // Within the 10s takeover timeout, waiter keeps polling
+        clock.tick(8_000)
+        sinon.assert.notCalled(expiredFetch)
 
-      // Once .takeover passes 10_000ms, waiter recovers takeover instead of stalling to 120s
-      clock.tick(3_000)
-      sinon.assert.calledOnce(expiredFetch)
-      assert.strictEqual(expiredFetch.firstCall.args[0], expiredKey)
-      sinon.assert.calledOnceWithExactly(expiredDone, null, { recoveredAfterExpiry: true })
-      assert.strictEqual(realFs.existsSync(expiredTakeoverPath), false)
+        // Once .takeover passes 10_000ms, waiter recovers takeover instead of stalling to 120s
+        clock.tick(3_000)
+        sinon.assert.calledOnce(expiredFetch)
+        assert.strictEqual(expiredFetch.firstCall.args[0], expiredKey)
+        sinon.assert.calledOnceWithExactly(expiredDone, null, { recoveredAfterExpiry: true })
+        assert.strictEqual(realFs.existsSync(expiredTakeoverPath), false)
 
-      // Case 2: main lock unlinked and orphaned .takeover belongs to a dead PID -> immediate recovery
-      const deadKey = 'orphaned-takeover-dead-pid'
-      const deadLockPath = fsCache.getLockPath(deadKey)
-      const deadHolderContent = JSON.stringify({
-        token: 'holder',
-        pid: process.pid,
-        host: os.hostname(),
-        timestamp: Date.now(),
-      })
-      const deadTakeoverPath = `${deadLockPath}.takeover.${staleLockId(deadHolderContent)}.0`
+        // Case 2: main lock unlinked and orphaned .takeover belongs to a dead PID -> immediate recovery
+        const deadKey = 'orphaned-takeover-dead-pid'
+        const deadLockPath = fsCache.getLockPath(deadKey)
+        const deadHolderContent = JSON.stringify({
+          token: 'holder',
+          pid: process.pid,
+          host: os.hostname(),
+          timestamp: Date.now(),
+        })
+        const deadTakeoverPath = `${deadLockPath}.takeover.${staleLockId(deadHolderContent)}.0`
 
-      realFs.writeFileSync(deadLockPath, deadHolderContent)
+        realFs.writeFileSync(deadLockPath, deadHolderContent)
 
-      const deadFetch = sinon.spy((cacheKey, done) => {
-        fsCache.writeToCache(cacheKey, { recoveredDeadTakeover: true })
-        done(null, { recoveredDeadTakeover: true })
-      })
-      const deadDone = sinon.spy()
+        const deadFetch = sinon.spy((cacheKey, done) => {
+          fsCache.writeToCache(cacheKey, { recoveredDeadTakeover: true })
+          done(null, { recoveredDeadTakeover: true })
+        })
+        const deadDone = sinon.spy()
 
-      fsCache.withCache(deadKey, deadFetch, deadDone)
-      sinon.assert.notCalled(deadFetch)
+        fsCache.withCache(deadKey, deadFetch, deadDone)
+        sinon.assert.notCalled(deadFetch)
 
-      realFs.writeFileSync(deadTakeoverPath, JSON.stringify({
-        token: 'dead-takeover',
-        pid: deadPid,
-        host: os.hostname(),
-        bootId: process.platform === 'linux' ? 'boot-uuid-2' : undefined,
-        ns: process.platform === 'linux' ? 'pid:[4026531836]' : undefined,
-        timestamp: Date.now(),
-      }))
-      realFs.unlinkSync(deadLockPath)
+        realFs.writeFileSync(deadTakeoverPath, JSON.stringify({
+          token: 'dead-takeover',
+          pid: deadPid,
+          host: os.hostname(),
+          bootId: 'boot-uuid-2',
+          ns: 'pid:[4026531836]',
+          timestamp: Date.now(),
+        }))
+        realFs.unlinkSync(deadLockPath)
 
-      clock.tick(50)
-      sinon.assert.calledOnce(deadFetch)
-      assert.strictEqual(deadFetch.firstCall.args[0], deadKey)
-      sinon.assert.calledOnceWithExactly(deadDone, null, { recoveredDeadTakeover: true })
-      assert.strictEqual(realFs.existsSync(deadTakeoverPath), false)
+        clock.tick(50)
+        sinon.assert.calledOnce(deadFetch)
+        assert.strictEqual(deadFetch.firstCall.args[0], deadKey)
+        sinon.assert.calledOnceWithExactly(deadDone, null, { recoveredDeadTakeover: true })
+        assert.strictEqual(realFs.existsSync(deadTakeoverPath), false)
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform)
+      }
     })
 
     it('uses fast adaptive polling for cache hits and monotonic deadline immune to clock jumps', () => {
@@ -2091,6 +2204,87 @@ describe('ci-visibility/requests/fs-cache', () => {
       fsCache.withCache(key, fetchFn, waiter4)
       sinon.assert.calledOnce(fetchFn)
       sinon.assert.calledOnceWithExactly(waiter4, null, { shared: 42 })
+    })
+
+    it('enforces the two-minute cache wait deadline for coalesced callers', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+
+      // Case 1: slow leader exceeds 120s -> joined waiter bypasses at 120s and is not notified twice
+      const slowKey = 'coalesce-wait-timeout'
+      let finishLeader
+      const leaderFetch = sinon.spy((cacheKey, done) => {
+        finishLeader = () => {
+          fsCache.writeToCache(cacheKey, { fromLeader: true })
+          done(null, { fromLeader: true })
+        }
+      })
+      const waiterFetch = sinon.spy((cacheKey, done) => {
+        assert.strictEqual(cacheKey, null)
+        done(null, { fromBypass: true })
+      })
+      const leaderDone = sinon.spy()
+      const waiterDone = sinon.spy()
+
+      fsCache.withCache(slowKey, leaderFetch, leaderDone)
+      fsCache.withCache(slowKey, waiterFetch, waiterDone)
+
+      clock.tick(119_999)
+      sinon.assert.notCalled(waiterFetch)
+      sinon.assert.notCalled(waiterDone)
+
+      clock.tick(1)
+      sinon.assert.calledOnce(waiterFetch)
+      sinon.assert.calledOnceWithExactly(waiterDone, null, { fromBypass: true })
+      sinon.assert.notCalled(leaderDone)
+
+      // Leader settling later must not invoke the already-timed-out waiter again
+      clock.tick(30_000)
+      finishLeader()
+      sinon.assert.calledOnceWithExactly(leaderDone, null, { fromLeader: true })
+      sinon.assert.calledOnce(waiterDone)
+
+      // Case 2: cache file appears right before deadline while leader has not settled -> serves cache hit
+      const cachedKey = 'coalesce-cache-at-deadline'
+      let finishCachedLeader
+      const cachedLeaderFetch = sinon.spy((cacheKey, done) => {
+        finishCachedLeader = () => done(null, { fromLeaderAfterCache: true })
+      })
+      const cachedWaiterFetch = sinon.spy()
+      const cachedLeaderDone = sinon.spy()
+      const cachedWaiterDone = sinon.spy()
+
+      fsCache.withCache(cachedKey, cachedLeaderFetch, cachedLeaderDone)
+      fsCache.withCache(cachedKey, cachedWaiterFetch, cachedWaiterDone)
+
+      clock.tick(119_500)
+      fsCache.writeToCache(cachedKey, { cachedAtDeadline: true })
+      clock.tick(500)
+      sinon.assert.notCalled(cachedWaiterFetch)
+      sinon.assert.calledOnceWithExactly(cachedWaiterDone, null, { cachedAtDeadline: true })
+      finishCachedLeader()
+      sinon.assert.calledOnce(cachedWaiterDone)
+
+      // Case 3: fast leader clears the joined waiter's timer so it never fires at 120s
+      const fastKey = 'coalesce-fast-clears-timer'
+      let finishFastLeader
+      const fastLeaderFetch = sinon.spy((cacheKey, done) => {
+        finishFastLeader = () => {
+          fsCache.writeToCache(cacheKey, { fast: true })
+          done(null, { fast: true })
+        }
+      })
+      const fastWaiterFetch = sinon.spy()
+      const fastLeaderDone = sinon.spy()
+      const fastWaiterDone = sinon.spy()
+
+      fsCache.withCache(fastKey, fastLeaderFetch, fastLeaderDone)
+      fsCache.withCache(fastKey, fastWaiterFetch, fastWaiterDone)
+      clock.tick(50)
+      finishFastLeader()
+      clock.tick(130_000)
+      sinon.assert.notCalled(fastWaiterFetch)
+      sinon.assert.calledOnceWithExactly(fastWaiterDone, null, { fast: true })
     })
 
     it('propagates exceptions thrown by synchronously invoked callbacks on locked and bypass paths', () => {

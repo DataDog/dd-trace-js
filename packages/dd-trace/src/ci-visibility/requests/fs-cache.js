@@ -24,7 +24,7 @@ const TAKEOVER_WRITE_WINDOW_MS = 2500
 const TAKEOVER_LOCK_TIMEOUT_MS = TAKEOVER_WRITE_WINDOW_MS + MAX_CLOCK_SKEW_MS + 2500
 const MAX_TAKEOVER_GENERATIONS = 8
 const TAKEOVER_MARKER_INFIX = '.lock.takeover.'
-const EPOCH_FLOOR_FILENAME = 'dd-epoch.floor'
+const EPOCH_STEP_PREFIX = 'dd-epoch.step.'
 const PRUNE_LOCK_PURPOSE = 'prune'
 const MAX_PRUNE_LOCK_RETRIES = 3
 const EMPTY_LOCK_GRACE_MS = 2000
@@ -346,6 +346,20 @@ function parseEpochMarkerFilename (name) {
 }
 
 /**
+ * Parses a directory-wide epoch floor step filename `dd-epoch.step.<S>`.
+ *
+ * @param {string} name
+ * @returns {number | undefined}
+ */
+function parseEpochStepFilename (name) {
+  const match = /^dd-epoch\.step\.([1-9]\d*)$/.exec(name)
+  if (!match) return
+  const step = Number(match[1])
+  if (!Number.isSafeInteger(step)) return
+  return step
+}
+
+/**
  * Extracts the cache key and generation from any non-epoch-marker cache entry filename
  * (`.json`, `.lock`, `.takeover`, or `.tmp.`), returning `undefined` for unrelated filenames.
  *
@@ -353,7 +367,7 @@ function parseEpochMarkerFilename (name) {
  * @returns {{ key: string, gen: number } | undefined}
  */
 function parseCacheEntryName (name) {
-  if (!name.startsWith('dd-') || name === EPOCH_FLOOR_FILENAME) return
+  if (!name.startsWith('dd-') || parseEpochStepFilename(name) !== undefined) return
   let base = name
   const tmpIndex = base.indexOf('.tmp.')
   if (tmpIndex > 0) {
@@ -396,77 +410,130 @@ function hasCacheEpochMarker (dir, cacheKey, gen) {
 }
 
 /**
- * Reads the directory-wide append-only monotonic epoch floor log written when obsolete
- * per-key epoch markers are retired. Each step is first-writer-wins so concurrent or
- * stalled writers can never fork or roll back the committed floor chain.
+ * @param {string} dir
+ * @param {number} step
+ */
+function getEpochStepPath (dir, step) {
+  return path.join(dir, `${EPOCH_STEP_PREFIX}${step}`)
+}
+
+/**
+ * Checks whether the exclusively committed directory floor step file `dd-epoch.step.<S>` exists.
+ * Returns `undefined` when existence cannot be determined safely.
+ *
+ * @param {string} dir
+ * @param {number} step
+ * @returns {boolean | undefined}
+ */
+function hasEpochStepFile (dir, step) {
+  try {
+    fs.lstatSync(getEpochStepPath(dir, step))
+    return true
+  } catch (err) {
+    if (err.code === 'ENOENT') return false
+  }
+}
+
+/**
+ * Probes contiguous exclusively committed directory floor step files starting at step 1,
+ * returning the highest committed step (or `0` when none exist), or `undefined` on I/O error.
+ *
+ * @param {string} dir
+ * @returns {number | undefined}
+ */
+function probeEpochSteps (dir) {
+  const hasFirst = hasEpochStepFile(dir, 1)
+  if (hasFirst === undefined) return
+  if (!hasFirst) return 0
+
+  let low = 1
+  let step = 1
+  let high = 1 + step
+  while (high < Number.MAX_SAFE_INTEGER) {
+    const exists = hasEpochStepFile(dir, high)
+    if (exists === undefined) return
+    if (!exists) break
+    low = high
+    step *= 2
+    high = Math.min(1 + step, Number.MAX_SAFE_INTEGER)
+  }
+
+  while (low + 1 < high) {
+    const mid = low + Math.floor((high - low) / 2)
+    const exists = hasEpochStepFile(dir, mid)
+    if (exists === undefined) return
+    if (exists) low = mid
+    else high = mid
+  }
+  return low
+}
+
+/**
+ * Reads and strictly validates an exclusively committed floor step file. Because records are
+ * JSON objects, any interrupted or truncated write fails parsing instead of accepting a
+ * shortened timestamp.
+ *
+ * @param {string} dir
+ * @param {number} step
+ * @returns {{ step: number, currFloor: number, prevFloor: number, rotatedAt: number } | undefined}
+ */
+function readEpochStepFile (dir, step) {
+  try {
+    const raw = fs.readFileSync(getEpochStepPath(dir, step), 'utf8')
+    const parsed = JSON.parse(raw)
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    const { step: parsedStep, currFloor, prevFloor, rotatedAt } = parsed
+    if (
+      parsedStep !== step ||
+      !Number.isSafeInteger(currFloor) || currFloor <= 0 ||
+      !Number.isSafeInteger(prevFloor) || prevFloor < 0 || prevFloor >= currFloor ||
+      !Number.isSafeInteger(rotatedAt) || rotatedAt < 0
+    ) {
+      return
+    }
+    return { step: parsedStep, currFloor, prevFloor, rotatedAt }
+  } catch {
+    // Missing, unreadable, or truncated step file — fail safe
+  }
+}
+
+/**
+ * Reads the latest exclusively committed directory-wide monotonic epoch floor step.
+ * Returns step 0 when no rotation has occurred, or `undefined` if state cannot be read safely.
  *
  * @param {string} dir
  * @returns {{ step: number, currFloor: number, prevFloor: number, rotatedAt: number } | undefined}
  */
 function readDirFloor (dir) {
-  try {
-    const raw = fs.readFileSync(path.join(dir, EPOCH_FLOOR_FILENAME), 'utf8')
-    if (raw === '') {
-      return { step: 0, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
-    }
-    const lines = raw.split('\n')
-    // Ignore any trailing unterminated fragment from a concurrent or crashed partial append.
-    lines.pop()
-    let best = { step: 0, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
-    let sawNonEmptyLine = false
-    for (const line of lines) {
-      const trimmed = line.trim()
-      if (!trimmed) continue
-      sawNonEmptyLine = true
-      const parts = trimmed.split(',')
-      if (parts.length !== 4) continue
-      const step = Number(parts[0])
-      const currFloor = Number(parts[1])
-      const prevFloor = Number(parts[2])
-      const rotatedAt = Number(parts[3])
-      if (
-        !Number.isSafeInteger(step) || step <= 0 ||
-        !Number.isSafeInteger(currFloor) || currFloor <= 0 ||
-        !Number.isSafeInteger(prevFloor) || prevFloor < 0 ||
-        !Number.isSafeInteger(rotatedAt) || rotatedAt < 0
-      ) {
-        continue
-      }
-      if (
-        step === best.step + 1 &&
-        prevFloor === best.currFloor &&
-        currFloor > best.currFloor
-      ) {
-        best = { step, currFloor, prevFloor, rotatedAt }
-      }
-    }
-    if (sawNonEmptyLine && best.step === 0) return
-    return best
-  } catch (err) {
-    if (err.code === 'ENOENT') return { step: 0, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
+  const latestStep = probeEpochSteps(dir)
+  if (latestStep === undefined) return
+  if (latestStep === 0) {
+    return { step: 0, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
   }
+  return readEpochStepFile(dir, latestStep)
 }
 
 /**
- * Appends a monotonic directory epoch floor step via `O_APPEND`. Leading and trailing
- * newlines isolate each record from any partial line left by a crashed writer.
+ * Commits a directory epoch floor rotation step exclusively via atomic hardlink creation
+ * (falling back to `O_CREAT|O_EXCL`), so concurrent workers on NFS or local filesystems
+ * can never overwrite or fork a committed step.
  *
  * @param {string} dir
  * @param {number} step
  * @param {number} currFloor
  * @param {number} prevFloor
  * @param {number} rotatedAt
+ * @returns {{ step: number, currFloor: number, prevFloor: number, rotatedAt: number } | undefined}
  */
-function appendDirFloor (dir, step, currFloor, prevFloor, rotatedAt) {
-  try {
-    fs.appendFileSync(
-      path.join(dir, EPOCH_FLOOR_FILENAME),
-      `\n${step},${currFloor},${prevFloor},${rotatedAt}\n`,
-      { encoding: 'utf8', mode: 0o600 }
-    )
-    return true
-  } catch {
-    return false
+function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
+  const payload = JSON.stringify({ step, currFloor, prevFloor, rotatedAt })
+  const created = createExclusiveFile(getEpochStepPath(dir, step), payload)
+  if (created === true) {
+    return { step, currFloor, prevFloor, rotatedAt }
+  }
+  if (created === false) {
+    const committed = readDirFloor(dir)
+    return committed && committed.step >= step ? committed : undefined
   }
 }
 
@@ -807,8 +874,8 @@ function pruneStaleTakeoverMarker (dir, name, filePath) {
 /**
  * Retires obsolete per-key `.gen.<N>` markers once all cache, lock, takeover, and temp files
  * for that key have been removed and the marker has aged past `MAX_CACHE_FILE_AGE_MS`.
- * Advances `dd-epoch.floor` before deleting markers at or above the current floor so no key
- * can ever reuse a retired generation.
+ * Commits an exclusive `dd-epoch.step.<S>` floor rotation before deleting markers at or above
+ * the current floor so no key can ever reuse a retired generation.
  *
  * @param {string} dir
  * @param {string[]} entries
@@ -830,7 +897,7 @@ function retireObsoleteEpochMarkers (dir, entries, removedNames, now) {
   let maxDirGen = floor.currFloor
 
   for (const name of entries) {
-    if (!name.startsWith('dd-') || name === EPOCH_FLOOR_FILENAME || removedNames.has(name)) {
+    if (!name.startsWith('dd-') || parseEpochStepFilename(name) !== undefined || removedNames.has(name)) {
       continue
     }
     const marker = parseEpochMarkerFilename(name)
@@ -945,13 +1012,18 @@ function retireObsoleteEpochMarkers (dir, entries, removedNames, now) {
     unlinkObsoleteMarkers(entry, floor.currFloor)
   }
 
-  if (needsBump.length === 0 || !canBumpFloor || maxDirGen >= Number.MAX_SAFE_INTEGER) return
+  if (
+    needsBump.length === 0 ||
+    !canBumpFloor ||
+    floor.step >= Number.MAX_SAFE_INTEGER ||
+    maxDirGen >= Number.MAX_SAFE_INTEGER
+  ) {
+    return
+  }
 
   const newCurrFloor = maxDirGen + 1
-  if (!appendDirFloor(dir, floor.step + 1, newCurrFloor, floor.currFloor, now)) return
-
-  const committed = readDirFloor(dir)
-  if (!committed || committed.step < floor.step + 1) return
+  const committed = commitDirFloorStep(dir, floor.step + 1, newCurrFloor, floor.currFloor, now)
+  if (!committed) return
 
   for (const entry of needsBump) {
     if (entry.maxGen < committed.currFloor) {
@@ -979,7 +1051,7 @@ function pruneCacheDir (dir) {
     const prunableEntries = entries.filter(
       name => (
         name.startsWith('dd-') &&
-        name !== EPOCH_FLOOR_FILENAME &&
+        parseEpochStepFilename(name) === undefined &&
         !parseEpochMarkerFilename(name)
       )
     )
@@ -1212,6 +1284,52 @@ function isProcessAlive (pid) {
 }
 
 /**
+ * Creates a new file exclusively with its full payload already populated via atomic hardlink
+ * (falling back to `O_CREAT|O_EXCL` on filesystems that do not support hard links).
+ * Returns `true` when created, `false` when the path already exists, or `undefined` on error.
+ *
+ * @param {string} filePath
+ * @param {string} payload
+ * @returns {boolean | undefined}
+ */
+function createExclusiveFile (filePath, payload) {
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`
+
+  try {
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 })
+    fs.linkSync(tmpPath, filePath)
+    return true
+  } catch (err) {
+    if (err.code === 'EEXIST') return false
+    if (!HARDLINK_UNSUPPORTED_CODES.has(err.code)) {
+      log.debug('%s exclusive file cannot be created: %s', filePath, err.message)
+      return
+    }
+  } finally {
+    try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
+  }
+
+  let fd
+  let written = false
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600)
+    fs.writeSync(fd, payload)
+    written = true
+    return true
+  } catch (err) {
+    if (err.code === 'EEXIST') return false
+    log.debug('%s exclusive file cannot be created: %s', filePath, err.message)
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch { /* ignore */ }
+      if (!written) {
+        try { fs.unlinkSync(filePath) } catch { /* ignore */ }
+      }
+    }
+  }
+}
+
+/**
  * Acquires an exclusive lock file atomically with its payload already populated so readers
  * never observe a 0-byte lock file. Falls back to `O_CREAT|O_EXCL` on filesystems that do
  * not support hard links.
@@ -1222,41 +1340,7 @@ function isProcessAlive (pid) {
  * @returns {boolean | undefined}
  */
 function acquireLockFile (lockPath, token, purpose) {
-  const payload = serializeLock(token, purpose)
-  const tmpPath = `${lockPath}.tmp.${process.pid}.${randomUUID()}`
-
-  try {
-    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 })
-    fs.linkSync(tmpPath, lockPath)
-    return true
-  } catch (err) {
-    if (err.code === 'EEXIST') return false
-    if (!HARDLINK_UNSUPPORTED_CODES.has(err.code)) {
-      log.debug('%s lock cannot be created, bypassing cache: %s', lockPath, err.message)
-      return
-    }
-  } finally {
-    try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
-  }
-
-  let fd
-  let lockWritten = false
-  try {
-    fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600)
-    fs.writeSync(fd, payload)
-    lockWritten = true
-    return true
-  } catch (err) {
-    if (err.code === 'EEXIST') return false
-    log.debug('%s lock cannot be created, bypassing cache: %s', lockPath, err.message)
-  } finally {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd) } catch { /* ignore */ }
-      if (!lockWritten) {
-        try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
-      }
-    }
-  }
+  return createExclusiveFile(lockPath, serializeLock(token, purpose))
 }
 
 /**
@@ -1462,9 +1546,14 @@ function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
     return { state: 'stale', staleId: getStaleLockId(content) }
   }
 
-  const isSamePidNamespace = process.platform === 'linux'
-    ? BOOT_ID !== undefined && lock.bootId === BOOT_ID && PID_NS_ID !== undefined && lock.ns === PID_NS_ID
-    : lock.bootId === undefined && lock.ns === undefined
+  // Only probe process liveness when both host boot UUID and PID namespace can be verified;
+  // otherwise fall back to lease expiry so shared directories across hosts cannot false-ESRCH.
+  const isSamePidNamespace = (
+    BOOT_ID !== undefined &&
+    PID_NS_ID !== undefined &&
+    lock.bootId === BOOT_ID &&
+    lock.ns === PID_NS_ID
+  )
 
   const ownerConfirmedDead = (
     lock.pid !== undefined &&
@@ -1901,10 +1990,33 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
     return done(null, cached.data)
   }
 
-  // Coalesce concurrent callers within the same process before touching the filesystem lock.
+  // Coalesce concurrent callers within the same process before touching the filesystem lock,
+  // preserving the cache wait deadline so joined callers do not block indefinitely on a slow fetch.
   const existingWaiters = inFlightRequests.get(cacheKey)
   if (existingWaiters) {
-    existingWaiters.push(done)
+    let waiterSettled = false
+    const waiter = (err, ...results) => {
+      if (waiterSettled) return
+      waiterSettled = true
+      clearTimeout(timeout)
+      done(err, ...results)
+    }
+    const timeout = setTimeout(() => {
+      if (waiterSettled) return
+      waiterSettled = true
+      const index = existingWaiters.indexOf(waiter)
+      if (index !== -1) {
+        existingWaiters.splice(index, 1)
+      }
+
+      const cachedAtDeadline = readFromCache(cacheKey, cacheTtlMs, validate)
+      if (cachedAtDeadline) {
+        return done(null, cachedAtDeadline.data)
+      }
+      log.debug('%s coalesced cache wait timed out after %d ms, bypassing cache', cacheKey, CACHE_WAIT_TIMEOUT_MS)
+      runBypassFetch(fetchFn, done)
+    }, CACHE_WAIT_TIMEOUT_MS)
+    existingWaiters.push(waiter)
     return
   }
 
@@ -1916,7 +2028,8 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
     settled = true
     inFlightRequests.delete(cacheKey)
     let firstError
-    for (const waiter of waiters) {
+    const settledWaiters = [...waiters]
+    for (const waiter of settledWaiters) {
       try {
         waiter(err, ...results)
       } catch (waiterErr) {
