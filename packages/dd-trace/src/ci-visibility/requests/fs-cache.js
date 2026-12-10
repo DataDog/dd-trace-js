@@ -1443,10 +1443,14 @@ function advanceCacheGen (dir, cacheKey, expectedGen) {
     return epoch.activeGen
   }
 
-  const nextGen = epoch.activeGen + 1
+  // Retiring a previous-floor fallback generation only needs a marker at `activeGen` so
+  // `resolveKeyEpoch` stops exposing `fallbackGen` without invalidating a live lease on `activeGen`.
+  const nextGen = epoch.fallbackGen === expectedGen ? epoch.activeGen : epoch.activeGen + 1
   if (nextGen > Number.MAX_SAFE_INTEGER || !ensureKeyEpochMarker(dir, cacheKey, nextGen)) return
   const updated = resolveKeyEpoch(dir, cacheKey)
-  return updated && updated.activeGen >= nextGen ? updated.activeGen : undefined
+  return updated && updated.activeGen >= nextGen && updated.fallbackGen !== expectedGen
+    ? updated.activeGen
+    : undefined
 }
 
 /**
@@ -2726,10 +2730,10 @@ function tryTakeoverStaleLock (dir, cacheKey, gen, lockPath, staleId, cacheTtlMs
       return 'contended'
     }
 
-    // Preserve a valid cache entry published right before the previous lock expired.
-    const existingCache = readCacheFile(dir, cacheKey, gen, cacheTtlMs, validate)
-    if (existingCache.state === 'hit') {
-      return { cached: { data: existingCache.data } }
+    // Use the normal generation rules for responses published just before lock expiry.
+    const cached = readFromCache(cacheKey, cacheTtlMs, validate)
+    if (cached) {
+      return { cached }
     }
 
     const nextGen = advanceCacheGen(dir, cacheKey, gen)

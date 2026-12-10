@@ -3633,8 +3633,8 @@ describe('ci-visibility/requests/fs-cache', () => {
                 key,
                 (cacheKey, done) => {
                   finishWorkerB = () => {
-                    workerB.writeToCache(cacheKey, { from: 'replacement-gen3' })
-                    done(null, { from: 'replacement-gen3' })
+                    workerB.writeToCache(cacheKey, { from: 'replacement-gen2' })
+                    done(null, { from: 'replacement-gen2' })
                   }
                 },
                 doneB
@@ -3670,20 +3670,20 @@ describe('ci-visibility/requests/fs-cache', () => {
         rotatedAt: Date.now(),
       }))
 
-      // Worker A resumes its final rename into gen 0 while Worker B's gen-3 fetch is still pending
+      // Worker A resumes its final rename into gen 0 while Worker B's gen-2 fetch is still pending
       finishWorkerA()
       assert.strictEqual(workerAStalled, true)
       assert.strictEqual(typeof finishWorkerB, 'function')
-      assert.strictEqual(realFs.existsSync(keyGenPath(cacheDir, key, 3)), true)
-      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${key}.g3.lock`)), true)
+      assert.strictEqual(realFs.existsSync(keyGenPath(cacheDir, key, 2)), true)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${key}.g2.lock`)), true)
       assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${key}.json`)), true)
       // Expired owner's gen-0 entry must NOT be served while Worker B's replacement fetch is pending
       assert.strictEqual(workerB.readFromCache(key), undefined)
 
-      // Once Worker B finishes on gen 3, readers receive the replacement response
+      // Once Worker B finishes on gen 2, readers receive the replacement response
       finishWorkerB()
-      sinon.assert.calledOnceWithExactly(doneB, null, { from: 'replacement-gen3' })
-      assert.deepStrictEqual(workerB.readFromCache(key), { data: { from: 'replacement-gen3' } })
+      sinon.assert.calledOnceWithExactly(doneB, null, { from: 'replacement-gen2' })
+      assert.deepStrictEqual(workerB.readFromCache(key), { data: { from: 'replacement-gen2' } })
 
       // Case 2: stale-lock pruning during the grace period also retires fallbackGen before unlinking
       // an empty stale lock, while preserving a stale fallbackGen lock that has a valid cache hit
@@ -3717,7 +3717,7 @@ describe('ci-visibility/requests/fs-cache', () => {
       clock.tick(5 * 60 * 1000 + 1)
       workerB.writeToCache('trigger-grace-stale-prune', { ok: true })
       assert.strictEqual(realFs.existsSync(prunedLockPath), false)
-      assert.strictEqual(realFs.existsSync(keyGenPath(cacheDir, prunedKey, 3)), true)
+      assert.strictEqual(realFs.existsSync(keyGenPath(cacheDir, prunedKey, 2)), true)
       // Late write by expired gen-0 owner is never visible after prune retired fallbackGen
       realFs.writeFileSync(
         path.join(cacheDir, `dd-${prunedKey}.json`),
@@ -3728,6 +3728,176 @@ describe('ci-visibility/requests/fs-cache', () => {
       // Valid fresh fallbackGen entry was preserved by pruning
       assert.strictEqual(realFs.existsSync(preservedLockPath), true)
       assert.deepStrictEqual(workerB.readFromCache(preservedKey), { data: { preserved: true } })
+    })
+
+    it('preserves live current-generation fetch leases when pruning an abandoned previous-generation lock', () => {
+      useFakeClock()
+      const workerA = loadFsCache()
+      const workerB = loadFsCache()
+      const cacheDir = workerA.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      // Rotate directory floor from 0 -> 2 while grace window remains open
+      writeEpochFile(cacheDir, 'step.1', JSON.stringify({
+        step: 1,
+        currFloor: 2,
+        prevFloor: 0,
+        rotatedAt: Date.now(),
+      }))
+
+      // Case 1: abandoned prune lock on fallbackGen (0) is pruned by the live gen-2 fetcher's own writeToCache
+      const selfPruneKey = 'live-lease-with-stale-prev-prune-lock'
+      const stalePruneLockPath = path.join(cacheDir, `dd-${selfPruneKey}.lock`)
+      const staleTs = Date.now() - 10 * 60 * 1000
+      const staleSec = staleTs / 1000
+      realFs.writeFileSync(stalePruneLockPath, JSON.stringify({
+        token: 'abandoned-prune-owner',
+        purpose: 'prune',
+        pid: process.pid,
+        host: 'other-host',
+        timestamp: staleTs,
+      }), 'utf8')
+      realFs.utimesSync(stalePruneLockPath, staleSec, staleSec)
+
+      const doneA = sinon.spy()
+      workerA.withCache(
+        selfPruneKey,
+        (cacheKey, done) => {
+          workerA.writeToCache(cacheKey, { fresh: 'from-live-gen2' })
+          done(null, { fresh: 'from-live-gen2' })
+        },
+        doneA
+      )
+
+      sinon.assert.calledOnceWithExactly(doneA, null, { fresh: 'from-live-gen2' })
+      assert.strictEqual(realFs.existsSync(stalePruneLockPath), false)
+      assert.strictEqual(realFs.existsSync(keyGenPath(cacheDir, selfPruneKey, 2)), true)
+      assert.strictEqual(realFs.existsSync(keyGenPath(cacheDir, selfPruneKey, 3)), false)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${selfPruneKey}.g2.json`)), true)
+      assert.deepStrictEqual(workerB.readFromCache(selfPruneKey), { data: { fresh: 'from-live-gen2' } })
+
+      // Case 2: a peer prunes a stale fallbackGen prune lock while Worker A is mid-fetch on gen 2
+      const peerPruneKey = 'live-lease-with-peer-prune'
+      const peerStaleLockPath = path.join(cacheDir, `dd-${peerPruneKey}.lock`)
+      realFs.writeFileSync(peerStaleLockPath, JSON.stringify({
+        token: 'abandoned-peer-prune-owner',
+        purpose: 'prune',
+        pid: process.pid,
+        host: 'other-host',
+        timestamp: staleTs,
+      }), 'utf8')
+      realFs.utimesSync(peerStaleLockPath, staleSec, staleSec)
+
+      let finishMidFetch
+      const doneMidFetch = sinon.spy()
+      workerA.withCache(
+        peerPruneKey,
+        (cacheKey, done) => {
+          finishMidFetch = () => {
+            workerA.writeToCache(cacheKey, { fresh: 'survived-peer-prune' })
+            done(null, { fresh: 'survived-peer-prune' })
+          }
+        },
+        doneMidFetch
+      )
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${peerPruneKey}.g2.lock`)), true)
+
+      workerB.writeToCache('trigger-peer-stale-prune', { ok: true })
+      assert.strictEqual(realFs.existsSync(peerStaleLockPath), false)
+      assert.strictEqual(realFs.existsSync(keyGenPath(cacheDir, peerPruneKey, 2)), true)
+
+      finishMidFetch()
+      sinon.assert.calledOnceWithExactly(doneMidFetch, null, { fresh: 'survived-peer-prune' })
+      assert.deepStrictEqual(workerB.readFromCache(peerPruneKey), { data: { fresh: 'survived-peer-prune' } })
+    })
+
+    it('honors current-generation cache validation during fallback-generation takeover', () => {
+      useFakeClock()
+      const worker = loadFsCache()
+      const cacheDir = worker.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      // Rotate directory floor from 0 -> 2 while grace window remains open
+      writeEpochFile(cacheDir, 'step.1', JSON.stringify({
+        step: 1,
+        currFloor: 2,
+        prevFloor: 0,
+        rotatedAt: Date.now(),
+      }))
+
+      // Case 1: invalid current-generation cache file alongside a stale fallbackGen fetch lock and valid
+      // older fallbackGen cache file must trigger a fresh fetch instead of returning the outdated response
+      const invalidKey = 'grace-takeover-invalid-current'
+      const staleTs = Date.now() - 10 * 60 * 1000
+      const staleSec = staleTs / 1000
+      const staleLockPath = path.join(cacheDir, `dd-${invalidKey}.lock`)
+      realFs.writeFileSync(staleLockPath, JSON.stringify({
+        token: 'stale-gen0-owner',
+        pid: process.pid,
+        host: 'other-host',
+        timestamp: staleTs,
+      }), 'utf8')
+      realFs.utimesSync(staleLockPath, staleSec, staleSec)
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${invalidKey}.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { version: 1, valid: true } }),
+        'utf8'
+      )
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${invalidKey}.g2.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { version: 2, valid: false } }),
+        'utf8'
+      )
+
+      const fetchFn = sinon.spy((cacheKey, done) => {
+        worker.writeToCache(cacheKey, { version: 3, valid: true })
+        done(null, { version: 3, valid: true })
+      })
+      const done = sinon.spy()
+      const validate = data => Boolean(data && data.valid)
+
+      worker.withCache(invalidKey, fetchFn, done, 60_000, validate)
+
+      sinon.assert.calledOnce(fetchFn)
+      sinon.assert.calledOnceWithExactly(done, null, { version: 3, valid: true })
+      assert.strictEqual(realFs.existsSync(staleLockPath), false)
+      assert.strictEqual(realFs.existsSync(keyGenPath(cacheDir, invalidKey, 2)), true)
+      assert.deepStrictEqual(worker.readFromCache(invalidKey, 60_000, validate), {
+        data: { version: 3, valid: true },
+      })
+
+      // Case 2: expired current-generation cache file under a shorter caller TTL also triggers fresh fetch
+      const expiredKey = 'grace-takeover-expired-current'
+      const expiredLockPath = path.join(cacheDir, `dd-${expiredKey}.lock`)
+      realFs.writeFileSync(expiredLockPath, JSON.stringify({
+        token: 'stale-gen0-owner-2',
+        pid: process.pid,
+        host: 'other-host',
+        timestamp: staleTs,
+      }), 'utf8')
+      realFs.utimesSync(expiredLockPath, staleSec, staleSec)
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${expiredKey}.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { from: 'older-gen0' } }),
+        'utf8'
+      )
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${expiredKey}.g2.json`),
+        JSON.stringify({ timestamp: Date.now() - 10_000, data: { from: 'expired-gen2' } }),
+        'utf8'
+      )
+
+      const fetchExpired = sinon.spy((cacheKey, done) => {
+        worker.writeToCache(cacheKey, { from: 'fresh-gen2' })
+        done(null, { from: 'fresh-gen2' })
+      })
+      const doneExpired = sinon.spy()
+
+      worker.withCache(expiredKey, fetchExpired, doneExpired, 5_000)
+
+      sinon.assert.calledOnce(fetchExpired)
+      sinon.assert.calledOnceWithExactly(doneExpired, null, { from: 'fresh-gen2' })
+      assert.deepStrictEqual(worker.readFromCache(expiredKey, 5_000), { data: { from: 'fresh-gen2' } })
     })
   })
 
