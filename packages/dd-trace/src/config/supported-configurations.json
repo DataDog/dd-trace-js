@@ -1515,9 +1515,6 @@
         "implementation": "C",
         "type": "array",
         "namespace": "iast",
-        "configurationNames": [
-          "iast.weakCipherAlgorithms"
-        ],
         "default": null,
         "transform": "toLowerCase",
         "description": "Comma-separated cipher names that IAST reports as WEAK_CIPHER. Replaces the default list."
@@ -1528,9 +1525,6 @@
         "implementation": "F",
         "type": "array",
         "namespace": "iast",
-        "configurationNames": [
-          "iast.weakHashAlgorithms"
-        ],
         "default": null,
         "transform": "toLowerCase",
         "description": "Comma-separated hash algorithm names that IAST reports as WEAK_HASH. Replaces the default list."

@@ -42,8 +42,6 @@
     ],
     "DD_IAST_STACK_TRACE_ENABLED": ["experimental.iast.stackTrace.enabled"],
     "DD_IAST_TELEMETRY_VERBOSITY": ["experimental.iast.telemetryVerbosity"],
-    "DD_IAST_WEAK_CIPHER_ALGORITHMS": ["experimental.iast.weakCipherAlgorithms"],
-    "DD_IAST_WEAK_HASH_ALGORITHMS": ["experimental.iast.weakHashAlgorithms"],
     "DD_TRACE_RATE_LIMIT": ["ingestion.rateLimit"],
     "DD_TRACE_SAMPLE_RATE": ["ingestion.sampleRate"]
   },

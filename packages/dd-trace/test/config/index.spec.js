@@ -1545,10 +1545,7 @@ describe('Config', () => {
     }
   })
 
-  for (const [name, option] of [
-    ['DD_IAST_WEAK_HASH_ALGORITHMS', 'weakHashAlgorithms'],
-    ['DD_IAST_WEAK_CIPHER_ALGORITHMS', 'weakCipherAlgorithms'],
-  ]) {
+  for (const name of ['DD_IAST_WEAK_HASH_ALGORITHMS', 'DD_IAST_WEAK_CIPHER_ALGORITHMS']) {
     describe(name, () => {
       it('defaults to undefined and reports default telemetry', () => {
         const config = getConfig()
@@ -1576,29 +1573,6 @@ describe('Config', () => {
           ])
         })
       }
-
-      it(`reads iast.${option} and reports code telemetry`, () => {
-        const config = getConfig({ iast: { [option]: ['SHA256', 'des-cbc'] } })
-
-        assert.deepStrictEqual(config.iast[name], ['sha256', 'des-cbc'])
-        assertConfigUpdateContains(updateConfig.lastCall.args[0], [
-          { name, value: 'SHA256,des-cbc', origin: 'code' },
-        ])
-      })
-
-      it(`prefers iast.${option} over the environment variable`, () => {
-        process.env[name] = 'md5'
-
-        const config = getConfig({ iast: { [option]: ['sha256'] } })
-
-        assert.deepStrictEqual(config.iast[name], ['sha256'])
-      })
-
-      it(`v5 reads experimental.iast.${option}`, () => {
-        const config = getConfig({ experimental: { iast: { [option]: ['sha256'] } } }, { ddMajor: 5 })
-
-        assert.deepStrictEqual(config.iast[name], ['sha256'])
-      })
     })
   }
 
