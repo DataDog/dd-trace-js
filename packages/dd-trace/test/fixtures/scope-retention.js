@@ -114,7 +114,19 @@ function checkLiveStore () {
   const parent = tracer.startSpan('raw parent')
   for (const store of [{}, { span: parent }]) {
     legacy.run(store, () => {
-      tracer.trace('raw child', span => assert.strictEqual(scope.active(), span))
+      tracer.trace('raw child', span => {
+        assert.strictEqual(scope.active(), span)
+        const childStore = legacy.getStore()
+        assert.ok(childStore)
+
+        const captured = tracer.startSpan('captured from raw child')
+        captured.finish()
+
+        childStore[key] = initial
+        assert.strictEqual(scope.activate(captured, () => legacy.getStore()?.[key]), initial)
+        assert.strictEqual(legacy.getStore(), childStore)
+        assert.strictEqual(Object.hasOwn(store, key), false)
+      })
     })
   }
   parent.finish()

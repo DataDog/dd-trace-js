@@ -32,6 +32,8 @@ class SpanOnlyScope {
 }
 
 class MetadataScope {
+  #capture
+  #metadata
   #view
 
   /**
@@ -40,17 +42,22 @@ class MetadataScope {
    */
   constructor (span, metadata) {
     this.span = span
-    this[capture] = new Capture(metadata)
+    this.#metadata = metadata
+  }
+
+  get [capture] () {
+    this.#capture ??= new Capture(this.#metadata)
+    return this.#capture
   }
 
   get noop () {
-    return this[capture].getMetadata().noop
+    return this.#metadata.noop
   }
 
   // Legacy integrations read and write flat stores. Keep this view lazy so
   // trace creation and activation can use the underlying record directly.
   getStore () {
-    this.#view ??= new Proxy(this[capture].getMetadata(), this)
+    this.#view ??= new Proxy(this.#metadata, this)
     return this.#view
   }
 
@@ -119,12 +126,6 @@ function createLegacyScope (source, span) {
   const parentCapture = source instanceof Capture ? source : source[capture]
   if (parentCapture) {
     return new MetadataScope(span, { ...parentCapture.getMetadata() })
-  }
-
-  const keys = Object.keys(source)
-  if ((keys.length === 0 || (keys.length === 1 && keys[0] === 'span')) &&
-      Object.getOwnPropertySymbols(source).length === 0) {
-    return new SpanOnlyScope(span)
   }
 
   const { span: _span, ...metadata } = /** @type {Exclude<typeof source, Capture>} */ (source)
