@@ -1591,36 +1591,64 @@ function renameAtomic (src, dest) {
 }
 
 /**
- * Reclaims data blocks from an expired cache file in place when disk exhaustion prevents
- * creating a prune lock. Because cache writes always publish new inodes via `renameAtomic`,
- * truncating an opened and verified-expired file descriptor can never affect a concurrently
- * published replacement entry.
+ * Returns whether the cache file for `(cacheKey, gen)` is a 0-byte reclamation tombstone
+ * left by disk-full recovery before unlinking without a lock. Callers publishing to this
+ * key advance to the next generation so a paused reclaimer can never delete a fresh entry.
+ *
+ * @param {string} dir
+ * @param {string} cacheKey
+ * @param {number} gen
+ */
+function isEmptyCacheTombstone (dir, cacheKey, gen) {
+  const cachePath = path.join(dir, getCacheFilename(cacheKey, gen))
+  try {
+    const stats = fs.lstatSync(cachePath)
+    return stats.isFile() && stats.size === 0
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Truncates an expired cache file to 0 bytes in place (or claims an existing stale 0-byte
+ * tombstone) without allocating new inodes or data blocks. Because cache writes always
+ * publish non-empty payloads on fresh inodes via `renameAtomic`, a 0-byte file serves as a
+ * zero-allocation reclamation tombstone: concurrent publishers advance to the next generation
+ * instead of writing to the claimed path, and refreshing `mtime` to `Date.now()` prevents
+ * sibling reclaimers from racing the unlink.
  *
  * @param {string} filePath
+ * @returns {{ dev: number, ino: number, reclaimedBlocks: boolean } | undefined}
  */
-function tryReclaimExpiredCacheBlocks (filePath) {
-  if (process.platform === 'win32') return false
+function tryClaimExpiredCacheFile (filePath) {
+  if (process.platform === 'win32') return
   let fd
   try {
     const lstats = fs.lstatSync(filePath)
-    if (!lstats.isFile() || lstats.size === 0 || Date.now() - lstats.mtimeMs <= MAX_CACHE_FILE_AGE_MS) {
-      return false
+    const maxAgeMs = lstats.size === 0 ? TAKEOVER_LOCK_TIMEOUT_MS : MAX_CACHE_FILE_AGE_MS
+    if (!lstats.isFile() || Date.now() - lstats.mtimeMs <= maxAgeMs) {
+      return
     }
     const flags = fs.constants.O_RDWR | (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0)
     fd = fs.openSync(filePath, flags)
     const fstats = fs.fstatSync(fd)
-    if (!fstats.isFile() || fstats.size === 0 || Date.now() - fstats.mtimeMs <= MAX_CACHE_FILE_AGE_MS) {
-      return false
+    const fdMaxAgeMs = fstats.size === 0 ? TAKEOVER_LOCK_TIMEOUT_MS : MAX_CACHE_FILE_AGE_MS
+    if (!fstats.isFile() || Date.now() - fstats.mtimeMs <= fdMaxAgeMs) {
+      return
     }
-    fs.ftruncateSync(fd, 0)
+    const reclaimedBlocks = fstats.size > 0
+    if (reclaimedBlocks) {
+      fs.ftruncateSync(fd, 0)
+    }
+    const nowSec = Date.now() / 1000
     try {
-      fs.futimesSync(fd, fstats.atime, fstats.mtime)
+      fs.futimesSync(fd, nowSec, nowSec)
     } catch {
-      // Preserve expired mtime on a best-effort basis so the locked unlink sees it immediately
+      // Best-effort mtime refresh so sibling reclaimers back off during the claim window
     }
-    return true
+    return { dev: fstats.dev, ino: fstats.ino, reclaimedBlocks }
   } catch {
-    return false
+    return
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd) } catch { /* ignore */ }
@@ -1629,15 +1657,19 @@ function tryReclaimExpiredCacheBlocks (filePath) {
 }
 
 /**
- * Removes an expired `.json` cache file without acquiring a prune lock during disk-full
- * recovery when inode exhaustion prevents creating even a prune lock file.
+ * Removes a claimed 0-byte `.json` cache tombstone without acquiring a prune lock during
+ * disk-full recovery when inode exhaustion prevents creating even a prune lock file.
+ * Serialized with cache publication because publishers advance generation upon observing a
+ * 0-byte tombstone after acquiring the key lock, while any publisher that acquired the lock
+ * earlier either still holds the lock or replaced the inode.
  *
  * @param {string} dir
  * @param {string} lockPath
  * @param {string} filePath
+ * @param {{ dev: number, ino: number }} claimed
  * @param {number} pruneDeadline
  */
-function unlinkExpiredCacheFileWithoutLock (dir, lockPath, filePath, pruneDeadline) {
+function unlinkClaimedEmptyCacheFile (dir, lockPath, filePath, claimed, pruneDeadline) {
   if (
     inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS).state !== 'missing' ||
     inspectTakeoverMarkers(dir, lockPath).state !== 'missing'
@@ -1648,7 +1680,9 @@ function unlinkExpiredCacheFileWithoutLock (dir, lockPath, filePath, pruneDeadli
     const stats = fs.lstatSync(filePath)
     if (
       !stats.isFile() ||
-      Date.now() - stats.mtimeMs <= MAX_CACHE_FILE_AGE_MS ||
+      stats.size !== 0 ||
+      stats.dev !== claimed.dev ||
+      stats.ino !== claimed.ino ||
       inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS).state !== 'missing' ||
       monotonicNowMs() >= pruneDeadline
     ) {
@@ -1682,13 +1716,27 @@ function pruneExpiredCacheFile (dir, name, filePath, { isRecovery = false, onSpa
   const recordLockError = err => {
     lockErrorCode = err.code
   }
+  let claimed
   let acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE, CACHE_LOCK_TIMEOUT_MS, recordLockError)
-  if (acquired === undefined && DISK_FULL_CODES.has(lockErrorCode)) {
-    if (inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS).state !== 'missing') {
+  if ((acquired === undefined && DISK_FULL_CODES.has(lockErrorCode)) || (acquired === false && isRecovery)) {
+    const { state: lockState } = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
+    if (lockState !== 'missing' && lockState !== 'stale') {
       return false
     }
-    const truncated = tryReclaimExpiredCacheBlocks(filePath)
-    if (truncated) {
+    if (lockState === 'missing' && acquired === false) {
+      return false
+    }
+    claimed = tryClaimExpiredCacheFile(filePath)
+    if (!claimed) {
+      return false
+    }
+    if (lockState === 'stale') {
+      if (claimed.reclaimedBlocks && onSpaceReclaimed) {
+        onSpaceReclaimed()
+      }
+      return false
+    }
+    if (claimed.reclaimedBlocks) {
       lockErrorCode = undefined
       acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE, CACHE_LOCK_TIMEOUT_MS, recordLockError)
     }
@@ -1696,11 +1744,11 @@ function pruneExpiredCacheFile (dir, name, filePath, { isRecovery = false, onSpa
       acquired === undefined &&
       isRecovery &&
       DISK_FULL_CODES.has(lockErrorCode) &&
-      unlinkExpiredCacheFileWithoutLock(dir, lockPath, filePath, pruneDeadline)
+      unlinkClaimedEmptyCacheFile(dir, lockPath, filePath, claimed, pruneDeadline)
     ) {
       return true
     }
-    if (truncated && onSpaceReclaimed) {
+    if (claimed.reclaimedBlocks && onSpaceReclaimed) {
       onSpaceReclaimed()
     }
   }
@@ -1709,7 +1757,14 @@ function pruneExpiredCacheFile (dir, name, filePath, { isRecovery = false, onSpa
   let removed = false
   try {
     const stats = fs.lstatSync(filePath)
-    if (!stats.isFile() || Date.now() - stats.mtimeMs <= MAX_CACHE_FILE_AGE_MS) {
+    const isClaimedEmpty = (
+      claimed !== undefined &&
+      stats.size === 0 &&
+      stats.dev === claimed.dev &&
+      stats.ino === claimed.ino
+    )
+    const maxAgeMs = stats.size === 0 ? TAKEOVER_LOCK_TIMEOUT_MS : MAX_CACHE_FILE_AGE_MS
+    if (!stats.isFile() || (!isClaimedEmpty && Date.now() - stats.mtimeMs <= maxAgeMs)) {
       return false
     }
     const ownership = inspectOwnedLock(lockPath, pruneToken, TAKEOVER_LOCK_TIMEOUT_MS)
@@ -2268,7 +2323,8 @@ function pruneCacheDir (dir, { isRecovery = false } = {}) {
       const filePath = path.join(dir, name)
       try {
         const stats = fs.lstatSync(filePath)
-        if (!stats.isFile() || now - stats.mtimeMs <= maxAgeMs) continue
+        const effectiveMaxAgeMs = kind === 'json' && stats.size === 0 ? TAKEOVER_LOCK_TIMEOUT_MS : maxAgeMs
+        if (!stats.isFile() || now - stats.mtimeMs <= effectiveMaxAgeMs) continue
         if (kind === 'tmp') {
           fs.unlinkSync(filePath)
           removedNames.add(name)
@@ -2432,6 +2488,10 @@ function resolveActiveLeaseWriteGen (dir, cacheKey, lease) {
     lease.leaseLost = true
     return
   }
+  if (isEmptyCacheTombstone(dir, cacheKey, lease.gen)) {
+    lease.leaseLost = true
+    return
+  }
   // Publish only to the generation protected by the lock.
   return lease.gen
 }
@@ -2469,6 +2529,11 @@ function writeToCache (cacheKey, data) {
     const epoch = resolveKeyEpoch(dir, cacheKey)
     if (!epoch) return
     targetGen = epoch.activeGen
+    if (isEmptyCacheTombstone(dir, cacheKey, targetGen)) {
+      const advancedGen = advanceCacheGen(dir, cacheKey, targetGen)
+      if (advancedGen === undefined) return
+      targetGen = advancedGen
+    }
   }
 
   const cacheBasename = getCacheFilename(cacheKey, targetGen)
@@ -3304,6 +3369,11 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
             releaseOwnedLock(lockPath, token)
             return scheduleNextPoll()
           }
+          if (isEmptyCacheTombstone(dir, cacheKey, activeGen)) {
+            advanceCacheGen(dir, cacheKey, activeGen)
+            releaseOwnedLock(lockPath, token)
+            return scheduleNextPoll()
+          }
           const cachedAfterAcquire = readFromCache(cacheKey, cacheTtlMs, validate)
           if (cachedAfterAcquire) {
             releaseOwnedLock(lockPath, token)
@@ -3482,6 +3552,15 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
 
     const postEpoch = resolveKeyEpoch(dir, cacheKey)
     if (postEpoch && postEpoch.activeGen === gen) {
+      if (isEmptyCacheTombstone(dir, cacheKey, gen)) {
+        const advancedGen = advanceCacheGen(dir, cacheKey, gen)
+        releaseOwnedLock(lockPath, token)
+        if (advancedGen === undefined) {
+          return runBypassFetch(fetchFn, finish)
+        }
+        gen = advancedGen
+        continue
+      }
       // This process owns the active generation's lock — start heartbeat and fetch
       return runFetchWithLock(cacheKey, { lockPath, token, gen }, fetchFn, finish)
     }

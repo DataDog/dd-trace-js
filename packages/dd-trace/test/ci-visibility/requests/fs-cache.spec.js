@@ -1641,7 +1641,11 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.lstatSync(epochPath(cacheDir, 'step.5.decision')).isDirectory(), true)
     })
 
-    it('frees an inode from expired cache files under inode exhaustion without touching locked entries', () => {
+    it('frees an inode from expired cache files under inode exhaustion without touching locked entries', function () {
+      if (process.platform === 'win32') {
+        // In-place O_NOFOLLOW tombstone truncation and separate inode exhaustion are POSIX-only.
+        this.skip()
+      }
       useFakeClock()
       const enospc = () => Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
       const cacheDirHolder = { dir: '' }
@@ -1792,6 +1796,215 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.existsSync(step2Path), true)
       assert.strictEqual(realFs.lstatSync(epochPath(cacheDir, 'step.2.decision')).isDirectory(), true)
       assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.3')), false)
+
+      // Case 3: space becomes available after the final lock check and a peer publishes via
+      // withCache right before recovery unlinks the claimed 0-byte tombstone -> peer advances
+      // generation and its fresh entry survives recovery's unlink
+      const racedKey = 'inode-recovery-peer-publish-race'
+      const racedExpiredPath = path.join(cacheDir, `dd-${racedKey}.json`)
+      realFs.writeFileSync(
+        racedExpiredPath,
+        JSON.stringify({ timestamp: Date.now() - 2 * 60 * 60 * 1000, data: { stale: true } }),
+        'utf8'
+      )
+      realFs.utimesSync(racedExpiredPath, expiredJsonSec, expiredJsonSec)
+      const step3Path = writeEpochFile(
+        cacheDir,
+        'step.3',
+        JSON.stringify({ step: 3, currFloor: 4, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+        (Date.now() - 20_000) / 1000
+      )
+
+      const peerCache = loadFsCache()
+      let peerPublishedBeforeUnlink = false
+      const baseRaceFs = makeInodeFs({ hardlinksSupported: true })
+      const fsCache3 = loadFsCache({
+        fs: {
+          ...baseRaceFs,
+          unlinkSync: (target) => {
+            if (!peerPublishedBeforeUnlink && target === racedExpiredPath) {
+              peerPublishedBeforeUnlink = true
+              // Simulate space becoming available on the volume right before recovery unlinks
+              freeInodes = 10
+              const peerDone = sinon.spy()
+              peerCache.withCache(
+                racedKey,
+                (cacheKey, done) => {
+                  peerCache.writeToCache(cacheKey, { fresh: 'published-before-unlink' })
+                  done(null, { fresh: 'published-before-unlink' })
+                },
+                peerDone
+              )
+              sinon.assert.calledOnceWithExactly(peerDone, null, { fresh: 'published-before-unlink' })
+              assert.deepStrictEqual(peerCache.readFromCache(racedKey), {
+                data: { fresh: 'published-before-unlink' },
+              })
+            }
+            return baseRaceFs.unlinkSync(target)
+          },
+        },
+      })
+
+      freeInodes = 0
+      const fetch3 = sinon.spy()
+      const done3 = sinon.spy()
+      fsCache3.withCache(intactKey, fetch3, done3)
+
+      assert.strictEqual(peerPublishedBeforeUnlink, true)
+      sinon.assert.notCalled(fetch3)
+      sinon.assert.calledOnceWithExactly(done3, null, { intact: 'inode-v1' })
+      assert.strictEqual(realFs.existsSync(racedExpiredPath), false)
+      assert.strictEqual(realFs.existsSync(keyGenPath(cacheDir, racedKey, 1)), true)
+      assert.strictEqual(realFs.existsSync(step3Path), true)
+      assert.deepStrictEqual(peerCache.readFromCache(racedKey), {
+        data: { fresh: 'published-before-unlink' },
+      })
+
+      // Case 4: peer publishes via direct writeToCache right before recovery unlinks ->
+      // writeToCache also observes the 0-byte tombstone, advances generation, and survives
+      const directKey = 'inode-recovery-direct-write-race'
+      const directExpiredPath = path.join(cacheDir, `dd-${directKey}.json`)
+      realFs.writeFileSync(
+        directExpiredPath,
+        JSON.stringify({ timestamp: Date.now() - 2 * 60 * 60 * 1000, data: { stale: 'direct' } }),
+        'utf8'
+      )
+      realFs.utimesSync(directExpiredPath, expiredJsonSec, expiredJsonSec)
+      writeEpochFile(
+        cacheDir,
+        'step.4',
+        JSON.stringify({ step: 4, currFloor: 5, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+        (Date.now() - 20_000) / 1000
+      )
+
+      let directPublishedBeforeUnlink = false
+      const baseDirectFs = makeInodeFs({ hardlinksSupported: true })
+      const fsCache4 = loadFsCache({
+        fs: {
+          ...baseDirectFs,
+          unlinkSync: (target) => {
+            if (!directPublishedBeforeUnlink && target === directExpiredPath) {
+              directPublishedBeforeUnlink = true
+              freeInodes = 10
+              peerCache.writeToCache(directKey, { fresh: 'direct-before-unlink' })
+            }
+            return baseDirectFs.unlinkSync(target)
+          },
+        },
+      })
+
+      freeInodes = 0
+      const fetch4 = sinon.spy()
+      const done4 = sinon.spy()
+      fsCache4.withCache(intactKey, fetch4, done4)
+
+      assert.strictEqual(directPublishedBeforeUnlink, true)
+      sinon.assert.notCalled(fetch4)
+      sinon.assert.calledOnceWithExactly(done4, null, { intact: 'inode-v1' })
+      assert.strictEqual(realFs.existsSync(directExpiredPath), false)
+      assert.strictEqual(realFs.existsSync(keyGenPath(cacheDir, directKey, 1)), true)
+      assert.deepStrictEqual(peerCache.readFromCache(directKey), {
+        data: { fresh: 'direct-before-unlink' },
+      })
+    })
+
+    it('reclaims expired cache blocks behind abandoned stale locks under ENOSPC', function () {
+      if (process.platform === 'win32') {
+        // In-place O_NOFOLLOW block truncation is POSIX-only.
+        this.skip()
+      }
+      useFakeClock()
+      const enospc = () => Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+      let diskFull = true
+      const fsCache = loadFsCache({
+        fs: {
+          mkdirSync: (target, opts) => {
+            if (diskFull && typeof target === 'string' && target.includes('.decision')) {
+              throw enospc()
+            }
+            return realFs.mkdirSync(target, opts)
+          },
+          openSync: (target, flags, mode) => {
+            const isCreate = (
+              (typeof flags === 'number' && (flags & realFs.constants.O_CREAT) !== 0) ||
+              (typeof flags === 'string' && (flags.includes('w') || flags.includes('x')))
+            )
+            if (diskFull && isCreate) throw enospc()
+            return realFs.openSync(target, flags, mode)
+          },
+          writeFileSync: (target, data, opts) => {
+            if (diskFull) throw enospc()
+            return realFs.writeFileSync(target, data, opts)
+          },
+          ftruncateSync: (fd, len) => {
+            const res = realFs.ftruncateSync(fd, len)
+            diskFull = false
+            return res
+          },
+        },
+      })
+      const cacheDir = fsCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      const intactKey = 'intact-recovers-behind-stale-lock'
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${intactKey}.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { intact: 'stale-lock-reclaimed' } }),
+        'utf8'
+      )
+
+      const expiredJsonSec = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      const staleLockTs = Date.now() - 10 * 60 * 1000
+      const staleLockSec = staleLockTs / 1000
+
+      // Expired .json behind an ACTIVE lock must NOT be truncated
+      const activeLockedJson = path.join(cacheDir, 'dd-000-active-locked.json')
+      const activeLockedContent = JSON.stringify({
+        timestamp: Date.now() - 2 * 60 * 60 * 1000,
+        data: { active: 'x'.repeat(256) },
+      })
+      realFs.writeFileSync(activeLockedJson, activeLockedContent, 'utf8')
+      realFs.utimesSync(activeLockedJson, expiredJsonSec, expiredJsonSec)
+      realFs.writeFileSync(
+        path.join(cacheDir, 'dd-000-active-locked.lock'),
+        JSON.stringify({ token: 'live-owner', pid: process.pid, host: os.hostname(), timestamp: Date.now() }),
+        'utf8'
+      )
+
+      // Expired .json behind an ABANDONED STALE lock -> truncated to free data blocks
+      const staleLockedJson = path.join(cacheDir, 'dd-zzz-stale-locked.json')
+      const staleLockPath = path.join(cacheDir, 'dd-zzz-stale-locked.lock')
+      realFs.writeFileSync(
+        staleLockedJson,
+        JSON.stringify({ timestamp: Date.now() - 2 * 60 * 60 * 1000, data: { stale: 'y'.repeat(512) } }),
+        'utf8'
+      )
+      realFs.utimesSync(staleLockedJson, expiredJsonSec, expiredJsonSec)
+      realFs.writeFileSync(
+        staleLockPath,
+        JSON.stringify({ token: 'abandoned-owner', pid: process.pid, host: 'other-host', timestamp: staleLockTs }),
+        'utf8'
+      )
+      realFs.utimesSync(staleLockPath, staleLockSec, staleLockSec)
+
+      const step1Path = writeEpochFile(
+        cacheDir,
+        'step.1',
+        JSON.stringify({ step: 1, currFloor: 2, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+        (Date.now() - 20_000) / 1000
+      )
+
+      const fetchFn = sinon.spy()
+      const done = sinon.spy()
+      fsCache.withCache(intactKey, fetchFn, done)
+
+      sinon.assert.notCalled(fetchFn)
+      sinon.assert.calledOnceWithExactly(done, null, { intact: 'stale-lock-reclaimed' })
+      assert.strictEqual(realFs.lstatSync(staleLockedJson).size, 0)
+      assert.strictEqual(realFs.existsSync(staleLockPath), false)
+      assert.strictEqual(realFs.readFileSync(activeLockedJson, 'utf8'), activeLockedContent)
+      assert.strictEqual(realFs.existsSync(step1Path), true)
+      assert.strictEqual(realFs.lstatSync(epochPath(cacheDir, 'step.1.decision')).isDirectory(), true)
     })
 
     it('rotates priority candidates, reserves non-priority capacity, and preserves ordinary prune schedule', () => {
