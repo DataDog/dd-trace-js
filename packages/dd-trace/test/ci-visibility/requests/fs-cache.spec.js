@@ -1641,6 +1641,366 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.lstatSync(epochPath(cacheDir, 'step.5.decision')).isDirectory(), true)
     })
 
+    it('frees an inode from expired cache files under inode exhaustion without touching locked entries', () => {
+      useFakeClock()
+      const enospc = () => Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+      const cacheDirHolder = { dir: '' }
+      let freeInodes = 0
+      const makeInodeFs = ({ hardlinksSupported = true } = {}) => ({
+        ...(hardlinksSupported
+          ? {}
+          : {
+              linkSync: () => {
+                throw Object.assign(new Error('hard links unsupported'), { code: 'ENOTSUP' })
+              },
+            }),
+        mkdirSync: (target, opts) => {
+          if (typeof target === 'string' && target.startsWith(cacheDirHolder.dir) && !realFs.existsSync(target)) {
+            if (freeInodes <= 0) throw enospc()
+            freeInodes--
+          }
+          return realFs.mkdirSync(target, opts)
+        },
+        openSync: (target, flags, mode) => {
+          const isCreate = (
+            (typeof flags === 'number' && (flags & realFs.constants.O_CREAT) !== 0) ||
+            (typeof flags === 'string' && (flags.includes('w') || flags.includes('x')))
+          )
+          if (isCreate && typeof target === 'string' && target.startsWith(cacheDirHolder.dir)) {
+            const existed = realFs.existsSync(target)
+            if (!existed && freeInodes <= 0) throw enospc()
+            const fd = realFs.openSync(target, flags, mode)
+            if (!existed) freeInodes--
+            return fd
+          }
+          return realFs.openSync(target, flags, mode)
+        },
+        writeFileSync: (target, data, opts) => {
+          if (typeof target === 'string' && target.startsWith(cacheDirHolder.dir)) {
+            const existed = realFs.existsSync(target)
+            if (!existed && freeInodes <= 0) throw enospc()
+            const res = realFs.writeFileSync(target, data, opts)
+            if (!existed) freeInodes--
+            return res
+          }
+          return realFs.writeFileSync(target, data, opts)
+        },
+        unlinkSync: (target) => {
+          const res = realFs.unlinkSync(target)
+          if (typeof target === 'string' && target.startsWith(cacheDirHolder.dir)) {
+            freeInodes++
+          }
+          return res
+        },
+        rmdirSync: (target, opts) => {
+          const res = realFs.rmdirSync(target, opts)
+          if (typeof target === 'string' && target.startsWith(cacheDirHolder.dir)) {
+            freeInodes++
+          }
+          return res
+        },
+        // Truncation frees data blocks only, NOT inodes
+        ftruncateSync: (fd, len) => realFs.ftruncateSync(fd, len),
+      })
+
+      // Case 1: non-empty expired .json is the only reclaimable entry and 0 inodes are free;
+      // locked expired .json on a hardlink-capable FS must NOT be truncated or unlinked
+      const fsCache1 = loadFsCache({ fs: makeInodeFs({ hardlinksSupported: true }) })
+      const cacheDir = fsCache1.getCacheDir()
+      cacheDirHolder.dir = cacheDir
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      const intactKey = 'intact-survives-inode-enospc'
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${intactKey}.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { intact: 'inode-v1' } }),
+        'utf8'
+      )
+      const expiredJsonSec = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      const lockedExpiredPath = path.join(cacheDir, 'dd-000-locked-expired.json')
+      const lockedExpiredContent = JSON.stringify({
+        timestamp: Date.now() - 2 * 60 * 60 * 1000,
+        data: { locked: 'must-stay-intact' },
+      })
+      realFs.writeFileSync(lockedExpiredPath, lockedExpiredContent, 'utf8')
+      realFs.utimesSync(lockedExpiredPath, expiredJsonSec, expiredJsonSec)
+      realFs.writeFileSync(
+        path.join(cacheDir, 'dd-000-locked-expired.lock'),
+        JSON.stringify({
+          token: 'active-peer-lock',
+          pid: process.pid,
+          host: os.hostname(),
+          timestamp: Date.now(),
+        }),
+        'utf8'
+      )
+
+      const expiredJsonPath = path.join(cacheDir, 'dd-zzz-unlocked-expired.json')
+      realFs.writeFileSync(
+        expiredJsonPath,
+        JSON.stringify({ timestamp: Date.now() - 2 * 60 * 60 * 1000, data: { old: 'x'.repeat(256) } }),
+        'utf8'
+      )
+      realFs.utimesSync(expiredJsonPath, expiredJsonSec, expiredJsonSec)
+
+      const step1Path = writeEpochFile(
+        cacheDir,
+        'step.1',
+        JSON.stringify({ step: 1, currFloor: 2, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+        (Date.now() - 20_000) / 1000
+      )
+
+      freeInodes = 0
+      const fetch1 = sinon.spy()
+      const done1 = sinon.spy()
+      fsCache1.withCache(intactKey, fetch1, done1)
+
+      sinon.assert.notCalled(fetch1)
+      sinon.assert.calledOnceWithExactly(done1, null, { intact: 'inode-v1' })
+      assert.strictEqual(realFs.existsSync(expiredJsonPath), false)
+      assert.strictEqual(realFs.existsSync(lockedExpiredPath), true)
+      assert.strictEqual(realFs.readFileSync(lockedExpiredPath, 'utf8'), lockedExpiredContent)
+      assert.strictEqual(realFs.existsSync(step1Path), true)
+      assert.strictEqual(realFs.lstatSync(epochPath(cacheDir, 'step.1.decision')).isDirectory(), true)
+
+      // Case 2: already 0-byte expired .json under ENOTSUP two-phase FS also frees an inode
+      // without burning freed inodes on a new incomplete sealing step
+      const fsCache2 = loadFsCache({ fs: makeInodeFs({ hardlinksSupported: false }) })
+      const emptyExpired1 = path.join(cacheDir, 'dd-empty-expired-1.json')
+      const emptyExpired2 = path.join(cacheDir, 'dd-empty-expired-2.json')
+      realFs.writeFileSync(emptyExpired1, '', 'utf8')
+      realFs.writeFileSync(emptyExpired2, '', 'utf8')
+      realFs.utimesSync(emptyExpired1, expiredJsonSec, expiredJsonSec)
+      realFs.utimesSync(emptyExpired2, expiredJsonSec, expiredJsonSec)
+
+      const step2Path = writeEpochFile(
+        cacheDir,
+        'step.2',
+        JSON.stringify({ step: 2, currFloor: 3, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+        (Date.now() - 20_000) / 1000
+      )
+
+      freeInodes = 0
+      const fetch2 = sinon.spy()
+      const done2 = sinon.spy()
+      fsCache2.withCache(intactKey, fetch2, done2)
+
+      sinon.assert.notCalled(fetch2)
+      sinon.assert.calledOnceWithExactly(done2, null, { intact: 'inode-v1' })
+      assert.strictEqual(realFs.existsSync(emptyExpired1), false)
+      assert.strictEqual(realFs.existsSync(emptyExpired2), false)
+      assert.strictEqual(realFs.existsSync(step2Path), true)
+      assert.strictEqual(realFs.lstatSync(epochPath(cacheDir, 'step.2.decision')).isDirectory(), true)
+      assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.3')), false)
+    })
+
+    it('rotates priority candidates, reserves non-priority capacity, and preserves ordinary prune schedule', () => {
+      useFakeClock()
+      const randomStub = sinon.stub(Math, 'random').returns(0)
+      try {
+        const enospc = () => Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+        const cacheDirHolder = { dir: '' }
+        let diskFull = true
+        const makeSortedQuotaFs = () => ({
+          readdirSync: (target, ...args) => {
+            const entries = realFs.readdirSync(target, ...args)
+            return target === cacheDirHolder.dir ? [...entries].sort() : entries
+          },
+          mkdirSync: (target, opts) => {
+            if (diskFull && typeof target === 'string' && target.includes('.decision')) {
+              throw enospc()
+            }
+            return realFs.mkdirSync(target, opts)
+          },
+          openSync: (target, flags, mode) => {
+            const isCreate = (
+              (typeof flags === 'number' && (flags & realFs.constants.O_CREAT) !== 0) ||
+              (typeof flags === 'string' && (flags.includes('w') || flags.includes('x')))
+            )
+            if (diskFull && isCreate) throw enospc()
+            return realFs.openSync(target, flags, mode)
+          },
+          writeFileSync: (target, data, opts) => {
+            if (diskFull) throw enospc()
+            return realFs.writeFileSync(target, data, opts)
+          },
+          unlinkSync: (target) => {
+            const res = realFs.unlinkSync(target)
+            if (typeof target === 'string' && target.startsWith(cacheDirHolder.dir)) {
+              diskFull = false
+            }
+            return res
+          },
+        })
+
+        // Case 1: 205 fresh temp files sorted before 1 expired temp file -> recovery rotates
+        // priority candidates across passes instead of repeating the same 200 fresh temp files
+        const fsCache1 = loadFsCache({ fs: makeSortedQuotaFs() })
+        const cacheDir1 = fsCache1.getCacheDir()
+        cacheDirHolder.dir = cacheDir1
+        realFs.mkdirSync(cacheDir1, { recursive: true, mode: 0o700 })
+
+        const intactKey = 'intact-priority-rotation'
+        realFs.writeFileSync(
+          path.join(cacheDir1, `dd-${intactKey}.json`),
+          JSON.stringify({ timestamp: Date.now(), data: { intact: 'rotated' } }),
+          'utf8'
+        )
+        const freshSec = Date.now() / 1000
+        for (let i = 0; i < 205; i++) {
+          const p = path.join(cacheDir1, `dd-a-fresh-${String(i).padStart(3, '0')}.json.tmp.1.a`)
+          realFs.writeFileSync(p, 'fresh', 'utf8')
+          realFs.utimesSync(p, freshSec, freshSec)
+        }
+        const expiredTailTmp = path.join(cacheDir1, 'dd-z-expired-tail.json.tmp.1.z')
+        const expiredTmpSec = (Date.now() - 10 * 60 * 1000) / 1000
+        realFs.writeFileSync(expiredTailTmp, 'expired', 'utf8')
+        realFs.utimesSync(expiredTailTmp, expiredTmpSec, expiredTmpSec)
+        writeEpochFile(
+          cacheDir1,
+          'step.1',
+          JSON.stringify({ step: 1, currFloor: 2, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+          (Date.now() - 20_000) / 1000
+        )
+
+        // Pass 1 checks the first slice of fresh temp files and bypasses
+        const bypass1 = sinon.spy((cacheKey, done) => done(null, { from: 'bypass-1' }))
+        const bypassDone1 = sinon.spy()
+        fsCache1.withCache(intactKey, bypass1, bypassDone1)
+        sinon.assert.calledOnce(bypass1)
+        assert.strictEqual(realFs.existsSync(expiredTailTmp), true)
+
+        // Pass 2 after DISK_FULL_RECOVERY_INTERVAL_MS rotates past index 200 and reclaims the expired temp file
+        clock.tick(10_001)
+        const hitFetch1 = sinon.spy()
+        const hitDone1 = sinon.spy()
+        fsCache1.withCache(intactKey, hitFetch1, hitDone1)
+        sinon.assert.notCalled(hitFetch1)
+        sinon.assert.calledOnceWithExactly(hitDone1, null, { intact: 'rotated' })
+        assert.strictEqual(realFs.existsSync(expiredTailTmp), false)
+
+        // Case 2: 220 fresh temp files sorted before 1 expired .json -> reserved non-priority
+        // capacity reclaims the expired .json on the first recovery pass
+        diskFull = true
+        const expiredJsonPath = path.join(cacheDir1, 'dd-zzz-expired-reserved.json')
+        const expiredJsonSec = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+        realFs.writeFileSync(
+          expiredJsonPath,
+          JSON.stringify({ timestamp: Date.now() - 2 * 60 * 60 * 1000, data: { old: true } }),
+          'utf8'
+        )
+        realFs.utimesSync(expiredJsonPath, expiredJsonSec, expiredJsonSec)
+        for (let i = 205; i < 220; i++) {
+          const p = path.join(cacheDir1, `dd-a-fresh-${String(i).padStart(3, '0')}.json.tmp.1.a`)
+          realFs.writeFileSync(p, 'fresh', 'utf8')
+          realFs.utimesSync(p, Date.now() / 1000, Date.now() / 1000)
+        }
+        writeEpochFile(
+          cacheDir1,
+          'step.2',
+          JSON.stringify({ step: 2, currFloor: 3, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+          (Date.now() - 20_000) / 1000
+        )
+
+        const fsCache2 = loadFsCache({ fs: makeSortedQuotaFs() })
+        const hitFetch2 = sinon.spy()
+        const hitDone2 = sinon.spy()
+        fsCache2.withCache(intactKey, hitFetch2, hitDone2)
+        sinon.assert.notCalled(hitFetch2)
+        sinon.assert.calledOnceWithExactly(hitDone2, null, { intact: 'rotated' })
+        assert.strictEqual(realFs.existsSync(expiredJsonPath), false)
+
+        // Case 2b: both priority (>200) and non-priority (>100) exceed half the budget ->
+        // recovery rotates both slices across passes and reclaims an expired tail .json
+        const freshJsonPaths = []
+        const nowSec2b = Date.now() / 1000
+        for (let i = 0; i < 120; i++) {
+          const p = path.join(cacheDir1, `dd-a-fresh-json-${String(i).padStart(3, '0')}.json`)
+          realFs.writeFileSync(p, JSON.stringify({ timestamp: Date.now(), data: { i } }), 'utf8')
+          realFs.utimesSync(p, nowSec2b, nowSec2b)
+          freshJsonPaths.push(p)
+        }
+        const expiredTailJsonPath = path.join(cacheDir1, 'dd-zzz-expired-tail-other.json')
+        realFs.writeFileSync(
+          expiredTailJsonPath,
+          JSON.stringify({ timestamp: Date.now() - 2 * 60 * 60 * 1000, data: { oldTail: true } }),
+          'utf8'
+        )
+        realFs.utimesSync(expiredTailJsonPath, expiredJsonSec, expiredJsonSec)
+        diskFull = true
+        writeEpochFile(
+          cacheDir1,
+          'step.3',
+          JSON.stringify({ step: 3, currFloor: 4, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+          (Date.now() - 20_000) / 1000
+        )
+
+        const fsCache2b = loadFsCache({ fs: makeSortedQuotaFs() })
+        const bypass2b = sinon.spy((cacheKey, done) => done(null, { from: 'bypass-2b' }))
+        fsCache2b.withCache(intactKey, bypass2b, sinon.spy())
+        sinon.assert.calledOnce(bypass2b)
+        assert.strictEqual(realFs.existsSync(expiredTailJsonPath), true)
+
+        clock.tick(10_001)
+        const hitFetch2b = sinon.spy()
+        const hitDone2b = sinon.spy()
+        fsCache2b.withCache(intactKey, hitFetch2b, hitDone2b)
+        sinon.assert.notCalled(hitFetch2b)
+        sinon.assert.calledOnceWithExactly(hitDone2b, null, { intact: 'rotated' })
+        assert.strictEqual(realFs.existsSync(expiredTailJsonPath), false)
+
+        // Case 3: disk-full recovery passes do NOT reset the ordinary 5-minute pruning timer
+        for (const p of freshJsonPaths) {
+          if (realFs.existsSync(p)) realFs.unlinkSync(p)
+        }
+        for (let i = 0; i < 220; i++) {
+          const p = path.join(cacheDir1, `dd-a-fresh-${String(i).padStart(3, '0')}.json.tmp.1.a`)
+          if (realFs.existsSync(p)) realFs.unlinkSync(p)
+        }
+        diskFull = false
+        const fsCache3 = loadFsCache({ fs: makeSortedQuotaFs() })
+        // Trigger initial ordinary prune at t = 0
+        fsCache3.writeToCache('ordinary-prune-baseline', { ok: true })
+
+        // At t = 4m 55s, run a disk-full recovery pass that actually reclaims an expired temp file
+        clock.tick(4 * 60 * 1000 + 55_000)
+        const recoveryTmpPath = path.join(cacheDir1, 'dd-recovery-at-4m55s.json.tmp.1.r')
+        realFs.writeFileSync(recoveryTmpPath, 'expired-for-recovery', 'utf8')
+        const recoveryTmpSec = (Date.now() - 10 * 60 * 1000) / 1000
+        realFs.utimesSync(recoveryTmpPath, recoveryTmpSec, recoveryTmpSec)
+        diskFull = true
+        writeEpochFile(
+          cacheDir1,
+          'step.4',
+          JSON.stringify({ step: 4, currFloor: 5, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+          (Date.now() - 20_000) / 1000
+        )
+        const hitFetch3 = sinon.spy()
+        const hitDone3 = sinon.spy()
+        fsCache3.withCache(intactKey, hitFetch3, hitDone3)
+        sinon.assert.notCalled(hitFetch3)
+        sinon.assert.calledOnceWithExactly(hitDone3, null, { intact: 'rotated' })
+        assert.strictEqual(realFs.existsSync(recoveryTmpPath), false)
+
+        // Advance just 6s past the 5m mark from t = 0 (only 6s after recovery) and place an expired
+        // cache file; ordinary pruning must still run on schedule without waiting another 5m
+        clock.tick(6_000)
+        const ordinaryExpiredJson = path.join(cacheDir1, 'dd-ordinary-schedule-expired.json')
+        realFs.writeFileSync(
+          ordinaryExpiredJson,
+          JSON.stringify({ timestamp: Date.now() - 2 * 60 * 60 * 1000, data: { stale: true } }),
+          'utf8'
+        )
+        const staleOrdinarySec = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+        realFs.utimesSync(ordinaryExpiredJson, staleOrdinarySec, staleOrdinarySec)
+
+        fsCache3.writeToCache('ordinary-prune-on-schedule', { ok: true })
+        assert.strictEqual(realFs.existsSync(ordinaryExpiredJson), false)
+      } finally {
+        randomStub.restore()
+      }
+    })
+
     it('makes O_EXCL floor step completion and abandonment mutually exclusive to prevent floor rollbacks', () => {
       useFakeClock()
       const recoveryCache = loadFsCache()

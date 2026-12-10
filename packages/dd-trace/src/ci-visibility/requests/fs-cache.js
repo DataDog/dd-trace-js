@@ -64,6 +64,8 @@ let lastDiskFullRecoveryMs
 let pendingDiskFullRecovery = false
 let isPruning = false
 let pruneCursor
+let recoveryPriorityCursor
+let recoveryOtherCursor
 let markerPruneCursor
 
 /**
@@ -464,7 +466,12 @@ function ensurePrivateSubdir (dirPath) {
     fs.mkdirSync(dirPath, { mode: 0o700 })
     return true
   } catch (err) {
-    if (err.code !== 'EEXIST') return false
+    if (err.code !== 'EEXIST') {
+      if (DISK_FULL_CODES.has(err.code)) {
+        pendingDiskFullRecovery = true
+      }
+      return false
+    }
     try {
       return fs.lstatSync(dirPath).isDirectory()
     } catch {
@@ -1391,6 +1398,9 @@ function ensureKeyEpochMarker (dir, cacheKey, gen) {
         }
       }
       if (err.code === 'ENOENT' && attempt === 0) continue
+      if (DISK_FULL_CODES.has(err.code)) {
+        pendingDiskFullRecovery = true
+      }
       return false
     }
   }
@@ -1581,15 +1591,48 @@ function tryReclaimExpiredCacheBlocks (filePath) {
 }
 
 /**
+ * Removes an expired `.json` cache file without acquiring a prune lock during disk-full
+ * recovery when inode exhaustion prevents creating even a prune lock file.
+ *
+ * @param {string} dir
+ * @param {string} lockPath
+ * @param {string} filePath
+ * @param {number} pruneDeadline
+ */
+function unlinkExpiredCacheFileWithoutLock (dir, lockPath, filePath, pruneDeadline) {
+  if (
+    inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS).state !== 'missing' ||
+    inspectTakeoverMarkers(dir, lockPath).state !== 'missing'
+  ) {
+    return false
+  }
+  try {
+    const stats = fs.lstatSync(filePath)
+    if (
+      !stats.isFile() ||
+      Date.now() - stats.mtimeMs <= MAX_CACHE_FILE_AGE_MS ||
+      inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS).state !== 'missing' ||
+      monotonicNowMs() >= pruneDeadline
+    ) {
+      return false
+    }
+    fs.unlinkSync(filePath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
  * Removes an expired `.json` cache file while holding its corresponding lock so pruning
  * cannot delete a fresh entry written by a concurrent worker.
  *
  * @param {string} dir
  * @param {string} name
  * @param {string} filePath
- * @param {() => void} [onSpaceReclaimed]
+ * @param {{ isRecovery?: boolean, onSpaceReclaimed?: () => void }} [options]
  */
-function pruneExpiredCacheFile (dir, name, filePath, onSpaceReclaimed) {
+function pruneExpiredCacheFile (dir, name, filePath, { isRecovery = false, onSpaceReclaimed } = {}) {
   const parsed = parseCacheFilename(name)
   if (!parsed) return false
 
@@ -1602,9 +1645,26 @@ function pruneExpiredCacheFile (dir, name, filePath, onSpaceReclaimed) {
     lockErrorCode = err.code
   }
   let acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE, CACHE_LOCK_TIMEOUT_MS, recordLockError)
-  if (acquired === undefined && DISK_FULL_CODES.has(lockErrorCode) && tryReclaimExpiredCacheBlocks(filePath)) {
-    if (onSpaceReclaimed) onSpaceReclaimed()
-    acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE)
+  if (acquired === undefined && DISK_FULL_CODES.has(lockErrorCode)) {
+    if (inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS).state !== 'missing') {
+      return false
+    }
+    const truncated = tryReclaimExpiredCacheBlocks(filePath)
+    if (truncated) {
+      lockErrorCode = undefined
+      acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE, CACHE_LOCK_TIMEOUT_MS, recordLockError)
+    }
+    if (
+      acquired === undefined &&
+      isRecovery &&
+      DISK_FULL_CODES.has(lockErrorCode) &&
+      unlinkExpiredCacheFileWithoutLock(dir, lockPath, filePath, pruneDeadline)
+    ) {
+      return true
+    }
+    if (truncated && onSpaceReclaimed) {
+      onSpaceReclaimed()
+    }
   }
   if (acquired !== true) return false
 
@@ -1987,6 +2047,19 @@ function pruneOldEpochArtifacts (dir) {
   const entries = readPrivateSubdirEntries(epochDir)
   if (!entries || entries.length === 0) return false
 
+  let minStep = Infinity
+  let maxStep = 0
+  for (const name of entries) {
+    const step = parseEpochStepFilename(name)
+    if (step !== undefined) {
+      if (step < minStep) minStep = step
+      if (step > maxStep) maxStep = step
+    }
+  }
+  if (maxStep <= MAX_RETAINED_EPOCH_STEPS || minStep >= maxStep - MAX_RETAINED_EPOCH_STEPS + 1) {
+    return false
+  }
+
   const floor = readDirFloor(dir)
   if (
     !floor ||
@@ -1996,6 +2069,12 @@ function pruneOldEpochArtifacts (dir) {
   ) {
     return false
   }
+  const minRetainedStep = floor.step - MAX_RETAINED_EPOCH_STEPS + 1
+  const oldEntries = entries.filter(name => {
+    const step = parseEpochStepFilename(name)
+    return step !== undefined && step < minRetainedStep
+  })
+  if (oldEntries.length === 0) return false
   if (
     floor.currFloor > 0 &&
     !ensureEpochStepFloorMarker(dir, floor.step, floor.currFloor, floor.prevFloor, floor.rotatedAt)
@@ -2004,10 +2083,7 @@ function pruneOldEpochArtifacts (dir) {
   }
 
   let reclaimed = false
-  const minRetainedStep = floor.step - MAX_RETAINED_EPOCH_STEPS + 1
-  for (const name of entries) {
-    const step = parseEpochStepFilename(name)
-    if (step === undefined || step >= minRetainedStep) continue
+  for (const name of oldEntries) {
     const filePath = path.join(epochDir, name)
     try {
       const stats = fs.lstatSync(filePath)
@@ -2023,6 +2099,41 @@ function pruneOldEpochArtifacts (dir) {
     }
   }
   return reclaimed
+}
+
+/**
+ * Returns whether a cache directory entry can be reclaimed without creating a lock file.
+ *
+ * @param {string} name
+ */
+function isPriorityPruneEntry (name) {
+  return name.includes('.tmp.') || name.includes(TAKEOVER_MARKER_INFIX) || name.endsWith('.takeover')
+}
+
+/**
+ * Selects up to `count` entries from `items` using a rotating cursor so repeated bounded
+ * pruning passes visit every entry instead of stalling on the same prefix.
+ *
+ * @param {string[]} items
+ * @param {number} count
+ * @param {number | undefined} cursor
+ * @returns {{ selected: string[], nextCursor: number | undefined }}
+ */
+function selectRotatingSlice (items, count, cursor) {
+  if (count <= 0 || items.length === 0) {
+    return { selected: [], nextCursor: cursor }
+  }
+  if (items.length <= count) {
+    return { selected: items, nextCursor: cursor }
+  }
+  const start = cursor === undefined
+    ? Math.floor(Math.random() * items.length)
+    : cursor % items.length
+  const selected = []
+  for (let i = 0; i < count; i++) {
+    selected.push(items[(start + i) % items.length])
+  }
+  return { selected, nextCursor: (start + count) % items.length }
 }
 
 /**
@@ -2045,14 +2156,16 @@ function pruneCacheDir (dir, { isRecovery = false } = {}) {
     }
     lastDiskFullRecoveryMs = nowMono
     pendingDiskFullRecovery = false
-  } else if (
-    lastPruneTimeMs !== undefined &&
-    nowMono >= lastPruneTimeMs &&
-    nowMono - lastPruneTimeMs < PRUNE_INTERVAL_MS
-  ) {
-    return false
+  } else {
+    if (
+      lastPruneTimeMs !== undefined &&
+      nowMono >= lastPruneTimeMs &&
+      nowMono - lastPruneTimeMs < PRUNE_INTERVAL_MS
+    ) {
+      return false
+    }
+    lastPruneTimeMs = nowMono
   }
-  lastPruneTimeMs = nowMono
   isPruning = true
 
   try {
@@ -2070,41 +2183,31 @@ function pruneCacheDir (dir, { isRecovery = false } = {}) {
     )
     const removedNames = new Set()
     const limit = Math.min(prunableEntries.length, MAX_PRUNE_ENTRIES)
-    const selectedNames = []
+    let selectedNames
     if (isRecovery && prunableEntries.length > limit) {
+      const priorityEntries = []
+      const otherEntries = []
       for (const name of prunableEntries) {
-        if (name.includes('.tmp.') || name.includes(TAKEOVER_MARKER_INFIX) || name.endsWith('.takeover')) {
-          selectedNames.push(name)
-          if (selectedNames.length >= limit) break
+        if (isPriorityPruneEntry(name)) {
+          priorityEntries.push(name)
+        } else {
+          otherEntries.push(name)
         }
       }
-      if (selectedNames.length < limit) {
-        const remainingEntries = prunableEntries.filter(
-          name => !name.includes('.tmp.') && !name.includes(TAKEOVER_MARKER_INFIX) && !name.endsWith('.takeover')
-        )
-        const remainingLimit = Math.min(remainingEntries.length, limit - selectedNames.length)
-        let start = 0
-        if (remainingEntries.length > remainingLimit) {
-          start = pruneCursor === undefined
-            ? Math.floor(Math.random() * remainingEntries.length)
-            : pruneCursor % remainingEntries.length
-          pruneCursor = (start + remainingLimit) % remainingEntries.length
-        }
-        for (let i = 0; i < remainingLimit; i++) {
-          selectedNames.push(remainingEntries[(start + i) % remainingEntries.length])
-        }
-      }
+      const priorityCap = Math.min(
+        priorityEntries.length,
+        Math.max(Math.floor(limit / 2), limit - otherEntries.length)
+      )
+      const otherCap = Math.min(otherEntries.length, limit - priorityCap)
+      const prioritySlice = selectRotatingSlice(priorityEntries, priorityCap, recoveryPriorityCursor)
+      recoveryPriorityCursor = prioritySlice.nextCursor
+      const otherSlice = selectRotatingSlice(otherEntries, otherCap, recoveryOtherCursor)
+      recoveryOtherCursor = otherSlice.nextCursor
+      selectedNames = [...prioritySlice.selected, ...otherSlice.selected]
     } else {
-      let start = 0
-      if (prunableEntries.length > limit) {
-        start = pruneCursor === undefined
-          ? Math.floor(Math.random() * prunableEntries.length)
-          : pruneCursor % prunableEntries.length
-        pruneCursor = (start + limit) % prunableEntries.length
-      }
-      for (let i = 0; i < limit; i++) {
-        selectedNames.push(prunableEntries[(start + i) % prunableEntries.length])
-      }
+      const slice = selectRotatingSlice(prunableEntries, limit, pruneCursor)
+      pruneCursor = slice.nextCursor
+      selectedNames = slice.selected
     }
 
     // Reclaim lockless temp/takeover artifacts before lock-requiring json/lock files.
@@ -2133,7 +2236,7 @@ function pruneCacheDir (dir, { isRecovery = false } = {}) {
           removedNames.add(name)
           reclaimed = true
         } else if (kind === 'json') {
-          if (pruneExpiredCacheFile(dir, name, filePath, markReclaimed)) {
+          if (pruneExpiredCacheFile(dir, name, filePath, { isRecovery, onSpaceReclaimed: markReclaimed })) {
             removedNames.add(name)
             reclaimed = true
           }
@@ -2150,11 +2253,13 @@ function pruneCacheDir (dir, { isRecovery = false } = {}) {
         // Ignore concurrent removals or stat errors
       }
     }
-    const rotationResult = retireObsoleteEpochMarkers(dir, entries, removedNames, now)
-    if ((rotationResult === 'noop' || rotationResult === 'failed') && sealAbandonedEpochStep(dir)) {
-      reclaimed = true
+    if (!isRecovery) {
+      const rotationResult = retireObsoleteEpochMarkers(dir, entries, removedNames, now)
+      if ((rotationResult === 'noop' || rotationResult === 'failed') && sealAbandonedEpochStep(dir)) {
+        reclaimed = true
+      }
     }
-    if (pruneOldEpochArtifacts(dir)) {
+    if ((!isRecovery || !reclaimed) && pruneOldEpochArtifacts(dir)) {
       reclaimed = true
     }
     return reclaimed
@@ -2321,6 +2426,9 @@ function writeToCache (cacheKey, data) {
     renameAtomic(tmpPath, cachePath)
     log.debug('Cache written: %s', cachePath)
   } catch (err) {
+    if (DISK_FULL_CODES.has(err.code)) {
+      pendingDiskFullRecovery = true
+    }
     log.debug('Failed to write cache %s: %s', cacheKey, err.message)
     try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
   }
