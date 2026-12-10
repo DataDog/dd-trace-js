@@ -8,6 +8,7 @@ const sinon = require('sinon')
 
 const { HANDLER_STREAMING, STREAM_RESPONSE } = require('../../../datadog-instrumentations/src/helpers/lambda-handler')
 const shimmer = require('../../../datadog-shimmer')
+const log = require('../../src/log')
 const agent = require('../plugins/agent')
 const { assertExactlyOneLambdaSpan } = require('./helpers')
 
@@ -183,26 +184,62 @@ describe('Lambda AppSec lifecycle', () => {
     assert.strictEqual(responses.length, 1)
   })
 
-  it('rejects a source extraction failure without running ending hooks or disabling the next invocation', async () => {
-    const error = new Error('bad header value')
-    const event = httpEvent()
-    event.headers = { bad: { toString () { throw error } } }
-    const handler = sinon.stub().returns({ statusCode: 200 })
-    const wrapped = facade.wrap(handler, { appsecEnabled: true, injectLogContext: false, captureLambdaPayload: true })
-    await assert.rejects(wrapped(event, { ...context }), value => value === error)
-    sinon.assert.notCalled(handler)
-    const failure = assertExactlyOneLambdaSpan(traces)
-    assert.strictEqual(failure.error, 1)
-    assert.strictEqual(failure.meta['http.status_code'], undefined)
-    assert.strictEqual(failure.meta['function.request.version'], undefined)
-    assert.strictEqual(responses.length, 0)
-    traces.length = 0
-    await wrapped(httpEvent(), { ...context })
-    sinon.assert.calledOnce(handler)
-    assert.strictEqual(requests.length, 1)
-    assert.strictEqual(responses.length, 1)
-    assertExactlyOneLambdaSpan(traces)
-  })
+  for (const value of [null, { requestContext: null }, false, 0, 'payload', []]) {
+    for (const throws of [false, true]) {
+      it(`preserves the handler for ${JSON.stringify(value)}, throws=${throws}`, async () => {
+        const warn = sinon.stub(log, 'warn')
+        const error = new Error('customer failure')
+        const handler = sinon.spy(() => { if (throws) throw error; return 42 })
+        const wrapped = facade.wrap(handler, { appsecEnabled: true, injectLogContext: false })
+        if (throws) await assert.rejects(wrapped(value, { ...context }), failure => failure === error)
+        else assert.strictEqual(await wrapped(value, { ...context }), 42)
+        sinon.assert.calledOnce(handler)
+        sinon.assert.notCalled(warn)
+        assert.strictEqual(requests.length, 0)
+        assert.strictEqual(responses.length, 1)
+        assert.strictEqual(assertExactlyOneLambdaSpan(traces).metrics['_dd.appsec.unsupported_event_type'], 1)
+      })
+    }
+  }
+
+  for (const outcome of ['sync', 'promise', 'callback', 'throw', 'reject', 'callback-error']) {
+    it(`contains request extraction failure and preserves ${outcome} completion and warm recovery`, async () => {
+      const warn = sinon.stub(log, 'warn')
+      const extractionError = new Error('bad header value')
+      const customerError = new Error('customer failure')
+      const event = httpEvent()
+      event.headers = { bad: { toString () { throw extractionError } } }
+      const result = { statusCode: 200 }
+      let first = true
+      const fails = outcome === 'throw' || outcome === 'reject' || outcome === 'callback-error'
+      const handler = sinon.spy(outcome.startsWith('callback')
+        ? (event, ctx, callback) => callback(first && fails ? customerError : null, result)
+        : () => {
+            if (first && outcome === 'throw') throw customerError
+            if (first && outcome === 'reject') return Promise.reject(customerError)
+            return outcome === 'promise' ? Promise.resolve(result) : result
+          })
+      const wrapped = facade.wrap(handler, { appsecEnabled: true, injectLogContext: false, captureLambdaPayload: true })
+      if (fails) await assert.rejects(wrapped(event, { ...context }), error => error === customerError)
+      else assert.strictEqual(await wrapped(event, { ...context }), result)
+      sinon.assert.calledOnce(handler)
+      sinon.assert.calledOnceWithExactly(warn,
+        '[ASM] Unable to extract Lambda request data; skipping AppSec inspection', extractionError)
+      const invocation = assertExactlyOneLambdaSpan(traces)
+      assert.strictEqual(invocation.error, fails ? 1 : 0)
+      assert.strictEqual(invocation.meta['function.request.version'], '2')
+      assert.strictEqual(requests.length, 0)
+      assert.strictEqual(responses.length, 1)
+      first = false
+      traces.length = 0
+      assert.strictEqual(await wrapped(httpEvent(), { ...context }), result)
+      assert.strictEqual(handler.callCount, 2)
+      assert.strictEqual(requests.length, 1)
+      assert.strictEqual(responses.length, 2)
+      sinon.assert.calledOnce(warn)
+      assertExactlyOneLambdaSpan(traces)
+    })
+  }
 
   it('degrades a source-supported throwing response body getter to status alone', async () => {
     const result = { statusCode: 200, get body () { throw new Error('unreadable body') } }
@@ -287,5 +324,95 @@ describe('Lambda AppSec lifecycle', () => {
     assert.strictEqual(responses.length, 1)
     assert.strictEqual(responses[0].data.statusCode, '201')
     assertExactlyOneLambdaSpan(traces)
+  })
+})
+
+describe('Lambda AppSec warning context', () => {
+  let tracer, facade, traces, spans, finished, warnings, lookups, writer
+  const onStart = ({ span }) => {
+    assert.strictEqual(finished.has(span.context()._parentId?.toString(10)), false)
+    spans.push(span)
+  }
+  const onFinish = span => finished.add(span.context().toSpanId())
+
+  beforeEach(async () => {
+    process.env = { ...originalEnv, AWS_LAMBDA_FUNCTION_NAME: context.functionName, DD_APPSEC_ENABLED: 'false' }
+    delete process.env._X_AMZN_TRACE_ID
+    tracer = await agent.load(['aws-lambda', 'dns'], [{}, {}], {
+      appsec: false, experimental: { exporter: 'agent' },
+    })
+    delete require.cache[require.resolve('../../src/lambda/facade')]
+    facade = require('../../src/lambda/facade')
+    traces = []; spans = []; finished = new Set(); warnings = []; lookups = []
+    sinon.stub(tracer._tracer._exporter, 'export').callsFake(trace => traces.push(trace))
+    writer = require('../../src/log/writer')
+    const dns = require('node:dns')
+    writer.configure(true, 'warn', {
+      debug () {},
+      error () {},
+      warn (message) {
+        warnings.push(message)
+        lookups.push(new Promise(resolve => dns.lookup('localhost', { family: 4 }, error => resolve(error))))
+      },
+    })
+    dc.channel('dd-trace:span:start').subscribe(onStart)
+    dc.channel('dd-trace:span:finish').subscribe(onFinish)
+    start.subscribe(observe)
+  })
+
+  afterEach(async () => {
+    start.unsubscribe(observe)
+    dc.channel('dd-trace:span:start').unsubscribe(onStart)
+    dc.channel('dd-trace:span:finish').unsubscribe(onFinish)
+    writer.configure(false)
+    sinon.restore()
+    await agent.close({ ritmReset: false })
+    process.env = originalEnv
+  })
+
+  function observe () {}
+
+  it('suppresses logger DNS while preserving current customer parent IDs over warm failures', async () => {
+    const { lookup } = require('node:dns')
+    const { promisify } = require('node:util')
+    const customerLookup = promisify(lookup)
+    const parents = [{ traceId: '1234', parentId: '5678' }, { traceId: '4321', parentId: '8765' }]
+    let call = 0
+    const wrapped = facade.wrap(() => tracer.trace('customer', async () => {
+      await customerLookup('localhost', { family: 4 })
+      return { statusCode: 200 }
+    }), {
+      appsecEnabled: true,
+      createInferredSpan: true,
+      injectLogContext: false,
+      traceExtractor: async () => ({ ...parents[call++], sampleMode: 2, source: 'event' }),
+    })
+    for (const parent of parents) {
+      traces.length = 0
+      const event = httpEvent()
+      event.headers.bad = { toString () { throw new Error('unreadable header') } }
+      await wrapped(event, { ...context })
+      for (const error of await Promise.all(lookups.splice(0))) assert.ifError(error)
+      const invocation = assertExactlyOneLambdaSpan(traces)
+      const current = traces.flat().filter(span => span.trace_id.toString(10) === parent.traceId)
+      const inferred = current.find(span => span.name === 'aws.httpapi')
+      const child = current.find(span => span.name === 'customer')
+      const dns = current.filter(span => span.name === 'dns.lookup')
+      assert.strictEqual(invocation.trace_id.toString(10), parent.traceId)
+      assert.strictEqual(invocation.parent_id.toString(10), inferred.span_id.toString(10))
+      assert.strictEqual(inferred.parent_id.toString(10), parent.parentId)
+      assert.strictEqual(child.parent_id.toString(10), invocation.span_id.toString(10))
+      assert.strictEqual(dns.length, 1)
+      assert.strictEqual(dns[0].parent_id.toString(10), child.span_id.toString(10))
+    }
+    // The tracer logger publishes the formatted message and Error cause separately.
+    assert.strictEqual(warnings.length, 4)
+    for (const offset of [0, 2]) {
+      assert.strictEqual(warnings[offset], '[ASM] Unable to extract Lambda request data; skipping AppSec inspection')
+      assert.ok(warnings[offset + 1] instanceof Error)
+      assert.strictEqual(warnings[offset + 1].message, 'unreadable header')
+    }
+    assert.strictEqual(spans.filter(span => span._name === 'dns.lookup').length, 2)
+    for (const span of spans) assert.notStrictEqual(span._duration, undefined)
   })
 })

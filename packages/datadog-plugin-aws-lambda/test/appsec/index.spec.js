@@ -2,9 +2,11 @@
 
 const { format } = require('node:util')
 
-const { beforeEach, describe, it } = require('mocha')
+const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire').noCallThru()
 const sinon = require('sinon')
+
+const log = require('../../../dd-trace/src/log')
 
 const mockPublish = sinon.stub()
 const mockExtract = sinon.stub()
@@ -39,10 +41,14 @@ const publishResponse = (span, result, statusCode, mode) => processAppsecRespons
   responseStream: mode === 'stream',
 })
 describe('AppSec orchestrator', () => {
+  let warn
   beforeEach(() => {
     mockPublish.resetHistory()
-    mockExtract.resetHistory()
+    mockExtract.reset()
+    warn = sinon.stub(log, 'warn')
   })
+  afterEach(() => sinon.restore())
+
   describe('processAppSecRequest', () => {
     it('should not publish when span is falsy', () => {
       processAppsecRequest({}, null)
@@ -54,7 +60,19 @@ describe('AppSec orchestrator', () => {
       processAppsecRequest({}, span)
       sinon.assert.notCalled(mockPublish)
       sinon.assert.calledWithExactly(span.setTag, '_dd.appsec.unsupported_event_type', 1)
+      sinon.assert.notCalled(warn)
     })
+    for (const error of [new Error('extraction failed'), 'extraction failed']) {
+      it(`warns and skips request publication when extraction throws ${typeof error}`, () => {
+        mockExtract.callsFake(() => { throw error })
+        const span = { setTag: sinon.stub() }
+        processAppsecRequest({}, span)
+        sinon.assert.notCalled(mockPublish)
+        sinon.assert.notCalled(span.setTag)
+        sinon.assert.calledOnceWithExactly(warn,
+          '[ASM] Unable to extract Lambda request data; skipping AppSec inspection', error)
+      })
+    }
     it('should publish extracted HTTP data to the start-invocation channel', () => {
       const span = { setTag: sinon.stub() }
       const httpData = {

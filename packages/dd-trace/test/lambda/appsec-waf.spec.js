@@ -7,6 +7,7 @@ const dc = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const sinon = require('sinon')
 
+const log = require('../../src/log')
 const { getConfigFresh } = require('../helpers/config')
 const agent = require('../plugins/agent')
 const { assertExactlyOneLambdaSpan } = require('./helpers')
@@ -200,6 +201,33 @@ describe('Lambda AppSec real WAF and API Security', () => {
     appsec.enable(getConfigFresh({ appsec: { enabled: true } }))
     await wrapped(event(), { ...context })
     assert.strictEqual(assertExactlyOneLambdaSpan(traces).meta['appsec.event'], 'true')
+  })
+
+  it('starts a fresh real WAF context after unsupported input and extraction failure', async () => {
+    const warn = sinon.stub(log, 'warn')
+    const result = { statusCode: 200 }
+    const wrapped = facade.wrap(() => result, { injectLogContext: false })
+    const broken = event()
+    broken.headers.bad = { toString () { throw new Error('unreadable header') } }
+    for (const input of [null, { requestContext: null }, broken]) {
+      traces.length = 0
+      assert.strictEqual(await wrapped(input, { ...context }), result)
+      assert.strictEqual(assertExactlyOneLambdaSpan(traces).metrics['_dd.appsec.enabled'], undefined)
+      sinon.assert.notCalled(run)
+      sinon.assert.notCalled(dispose)
+      sinon.assert.notCalled(finishRequest)
+    }
+    sinon.assert.calledOnce(warn)
+    traces.length = 0
+    assert.strictEqual(await wrapped(event(), { ...context }), result)
+    assert.strictEqual(assertExactlyOneLambdaSpan(traces).meta['appsec.event'], 'true')
+    assert.strictEqual(dispose.callCount, 1)
+    assert.strictEqual(finishRequest.callCount, 1)
+    traces.length = 0
+    assert.strictEqual(await wrapped(event('v1', false), { ...context }), result)
+    assert.strictEqual(assertExactlyOneLambdaSpan(traces).meta['appsec.event'], undefined)
+    assert.strictEqual(dispose.callCount, 2)
+    sinon.assert.calledOnce(warn)
   })
 
   it('preserves customer outcomes when the actual AppSec subscriber catches a WAF failure', async () => {

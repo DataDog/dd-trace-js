@@ -17,10 +17,13 @@ const { normalizeHeaders } = require('./headers')
  * @property {string} [route]
  */
 /**
- * @param {Record<string, unknown>} event
+ * @param {unknown} event
  * @returns {ExtractedHTTPData|undefined}
  */
 function extractHTTPDataFromEvent (event) {
+  // Lambda also accepts arbitrary JSON for direct and non-HTTP invocations.
+  if (event === null || typeof event !== 'object' ||
+    event.requestContext === null || typeof event.requestContext !== 'object') { return }
   if (eventType.isLambdaUrlEvent(event)) {
     return extractFromLambdaUrl(event)
   }

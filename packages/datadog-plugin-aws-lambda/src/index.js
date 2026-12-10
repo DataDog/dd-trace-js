@@ -150,12 +150,8 @@ class AwsLambdaPlugin extends TracingPlugin {
     const appsecEnabled = context.config?.appsecEnabled
     if (appsecEnabled === undefined ? this.#appsecEnabled : appsecEnabled) {
       context.appsecEnabled = true
-      // Run in the handler's Promise path so source extraction errors reject the invocation,
-      // rather than disabling the entire plugin through the diagnostic subscriber's catch.
-      context.onRequestStart = () => {
-        processAppsecRequest(context.event, context.lambdaSpan)
-        context.appsecRequestCompleted = true
-      }
+      // The invocation span must be active before the AppSec request is published.
+      context.onRequestStart = () => processAppsecRequest(context.event, context.lambdaSpan)
     }
     invocationStartChannel.publish(context)
 
@@ -231,8 +227,6 @@ class AwsLambdaPlugin extends TracingPlugin {
 
   /** @param {object} context Invocation channel context. */
   #endInvocation (context) {
-    // The source never enters onEndingInvocation if onRequestStart throws before the handler.
-    if (context.appsecEnabled && !context.appsecRequestCompleted) return
     try {
       if (context.config?.captureLambdaPayload ?? this.config.captureLambdaPayload) {
         const depth = context.config?.captureLambdaPayloadMaxDepth ?? this.config.captureLambdaPayloadMaxDepth

@@ -9,6 +9,12 @@ const { extractHTTPDataFromEvent } = require('../../src/appsec/event-data-extrac
 'use strict'
 describe('extractHTTPDataFromEvent', () => {
   describe('non-HTTP events', () => {
+    for (const value of [undefined, null, false, 0, 'payload', [],
+      { requestContext: null }, { requestContext: false }, { requestContext: 1 }, { requestContext: 'context' }]) {
+      it(`returns undefined for an unsupported envelope: ${JSON.stringify(value)}`, () => {
+        assert.strictEqual(extractHTTPDataFromEvent(value), undefined)
+      })
+    }
     it('should return undefined for SQS events', () => {
       const event = { Records: [{ eventSource: 'aws:sqs', body: 'test' }] }
       assert.strictEqual(extractHTTPDataFromEvent(event), undefined)

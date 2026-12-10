@@ -18,12 +18,18 @@ const { normalizeHeaders } = require('./headers')
 const startInvocationChannel = dc.channel('datadog:lambda:start-invocation')
 const endInvocationChannel = dc.channel('datadog:lambda:end-invocation')
 /**
- * @param {Record<string, unknown>} event
+ * @param {unknown} event
  * @param {import("../../../dd-trace/src/opentracing/span")|undefined} span
  */
 function processAppsecRequest (event, span) {
   if (!span || !startInvocationChannel.hasSubscribers) { return }
-  const httpData = extractHTTPDataFromEvent(event)
+  let httpData
+  try {
+    httpData = extractHTTPDataFromEvent(event)
+  } catch (error) {
+    log.warn('[ASM] Unable to extract Lambda request data; skipping AppSec inspection', error)
+    return
+  }
   if (!httpData) {
     span.setTag('_dd.appsec.unsupported_event_type', 1)
     return
