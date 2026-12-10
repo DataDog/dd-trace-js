@@ -21,10 +21,11 @@ describe('Feature Flags shared event delivery', () => {
     handlers = new Set(globalThis[Symbol.for('dd-trace')].beforeExitHandlers)
     requests = []
     config = {
-      url: new URL('http://localhost:8126/prefix/'),
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126/prefix/') },
       site: 'datadoghq.com',
       DD_API_KEY: 'direct-only-key',
       service: 'checkout',
+      logging: {},
       featureFlags: {
         DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless',
         DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true,
@@ -117,7 +118,7 @@ describe('Feature Flags shared event delivery', () => {
       client.addHooks({ after: afterEvaluation })
 
       sinon.assert.calledOnce(discover)
-      discover.firstCall.args[2](null, route ? { url: config.url, basePath: route } : undefined)
+      discover.firstCall.args[2](null, route ? { url: config.agent.DD_TRACE_AGENT_URL, basePath: route } : undefined)
       await evaluate('customer')
 
       sinon.assert.calledOnce(afterEvaluation)
@@ -146,7 +147,7 @@ describe('Feature Flags shared event delivery', () => {
       it(`shares ${failedSignal} fallback after ${failure} without unsafe replay`, async () => {
         await initialize()
         sinon.assert.calledOnce(discover)
-        discover.firstCall.args[2](null, { url: config.url, basePath: '/prefix/evp_proxy/v4' })
+        discover.firstCall.args[2](null, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/prefix/evp_proxy/v4' })
         await evaluate('before-fallback')
         assert.strictEqual(requests.length, 2)
         for (const { options } of requests) {
@@ -190,7 +191,7 @@ describe('Feature Flags shared event delivery', () => {
     await initialize()
     sinon.assert.calledOnce(discover)
     provider.onClose()
-    discover.firstCall.args[2](null, { url: config.url, basePath: '/prefix/evp_proxy/v4' })
+    discover.firstCall.args[2](null, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/prefix/evp_proxy/v4' })
     channel('ffe:exposure:submit').publish({ flag: { key: 'remaining-consumer' }, subject: { id: 'customer' } })
     channel('ffe:writers:flush').publish()
     assert.strictEqual(requests.length, 1)

@@ -23,8 +23,7 @@ describe('LLMObsSpanWriter', () => {
       '../../log': logger,
     })
     config = {
-      url: new URL('http://localhost:8126'),
-      site: 'datadoghq.com',
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') }, site: 'datadoghq.com',
     }
   })
 

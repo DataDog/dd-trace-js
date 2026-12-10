@@ -101,7 +101,7 @@ function cleanup (exporter, testConfiguration) {
 
 function makeExporter (testOptimization, exporterUrl = url) {
   return new CiVisibilityExporter({
-    url: exporterUrl,
+    agent: { DD_TRACE_AGENT_URL: exporterUrl },
     env: 'test',
     service: 'dd-trace-js',
     testOptimization,
@@ -985,7 +985,7 @@ describe('ci-visibility settings filesystem cache', () => {
       },
     })
     const exporter = new MockedExporter({
-      url,
+      agent: { DD_TRACE_AGENT_URL: url },
       env: 'test',
       service: 'dd-trace-js',
       testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true },

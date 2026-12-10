@@ -124,9 +124,15 @@ async function main () {
       else if (message.type === 'stats') ({ collected, rows, bytes, privacyValid } = message)
     })
     await waitFor(() => collectorUrl !== undefined, 'collector startup')
+    const url = new URL(collectorUrl)
+    const service = 'openfeature-benchmark'
     const config = {
-      url: new URL(collectorUrl),
-      service: 'openfeature-benchmark',
+      // The comparison baseline still reads the Agent URL and service from the top level.
+      url,
+      service,
+      agent: { DD_TRACE_AGENT_URL: url },
+
+      logging: {},
       featureFlags: {
         DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 1000,

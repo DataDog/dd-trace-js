@@ -20,8 +20,9 @@ describe('direct EVP route', () => {
 
   it('creates an authenticated route from API key and site', () => {
     const route = createDirectEVPRoute({
-      DD_API_KEY: 'test-api-key',
+      agent: {},
       site: 'datadoghq.com',
+      DD_API_KEY: 'test-api-key',
     }, 'event-platform-intake')
 
     assert.deepStrictEqual(route, {
@@ -35,8 +36,9 @@ describe('direct EVP route', () => {
 
   it('normalizes site casing', () => {
     const route = createDirectEVPRoute({
-      DD_API_KEY: 'test-api-key',
+      agent: {},
       site: 'DATADOGHQ.EU',
+      DD_API_KEY: 'test-api-key',
     }, 'event-platform-intake')
 
     assert.deepStrictEqual(route, {
@@ -51,24 +53,27 @@ describe('direct EVP route', () => {
   it('normalizes surrounding whitespace and defaults a blank site', () => {
     assert.strictEqual(createDirectEVPRoute({
       DD_API_KEY: 'test-api-key',
+      agent: {},
       site: '  DATADOGHQ.EU  ',
     }, 'event-platform-intake').url.href, 'https://event-platform-intake.datadoghq.eu/')
 
     assert.strictEqual(createDirectEVPRoute({
       DD_API_KEY: 'test-api-key',
+      agent: {},
       site: '  ',
     }, 'event-platform-intake').url.href, 'https://event-platform-intake.datadoghq.com/')
   })
 
   it('does not create a route without an API key', () => {
     assert.strictEqual(createDirectEVPRoute({
-      site: 'datadoghq.com',
+      agent: {}, site: 'datadoghq.com',
     }, 'event-platform-intake'), undefined)
   })
 
   it('uses the default site when it is omitted', () => {
     const route = createDirectEVPRoute({
       DD_API_KEY: 'test-api-key',
+      agent: {},
     }, 'event-platform-intake')
 
     assert.strictEqual(route.url.href, 'https://event-platform-intake.datadoghq.com/')
@@ -76,8 +81,9 @@ describe('direct EVP route', () => {
 
   it('does not create a route for an invalid site', () => {
     assert.strictEqual(createDirectEVPRoute({
-      DD_API_KEY: 'test-api-key',
+      agent: {},
       site: 'not a host',
+      DD_API_KEY: 'test-api-key',
     }, 'event-platform-intake'), undefined)
 
     sinon.assert.calledOnceWithExactly(
@@ -89,6 +95,7 @@ describe('direct EVP route', () => {
   it('warns once without logging an invalid site or API key', () => {
     const config = {
       DD_API_KEY: 'sensitive-api-key',
+      agent: {},
       site: 'sensitive invalid site',
     }
 

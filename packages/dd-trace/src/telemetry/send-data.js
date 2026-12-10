@@ -128,14 +128,10 @@ function getPayload (payload) {
  * @param {SendDataCallback} [cb]
  */
 function sendData (config, application, host, reqType, payload = {}, cb = () => {}) {
-  const {
-    hostname,
-    port,
-    isCiVisibility,
-    testOptimization,
-  } = config
+  const { hostname, port } = config
+  const { isCiVisibility, testOptimization } = config
 
-  let url = config.url
+  let url = config.agent.DD_TRACE_AGENT_URL
 
   const isCiVisibilityAgentlessMode = isCiVisibility && testOptimization.DD_CIVISIBILITY_AGENTLESS_ENABLED
   const isApmTracingAgentlessMode =

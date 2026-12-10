@@ -244,7 +244,7 @@ NATIVE_METRICS_VARIANTS.forEach((nativeMetrics) => {
         runtimeMetrics = proxyquire('../src/runtime_metrics/runtime_metrics', proxiedObject)
 
         config = {
-          url: new URL('http://localhost:8126'),
+          agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
           dogstatsd: {
             DD_DOGSTATSD_HOST: 'localhost',
             DD_DOGSTATSD_PORT: 8125,
@@ -308,7 +308,7 @@ NATIVE_METRICS_VARIANTS.forEach((nativeMetrics) => {
         })
 
         it('it should initialize the Dogstatsd client with an IPv6 URL', function () {
-          config.url = new URL('http://[::1]:8126')
+          config.agent.DD_TRACE_AGENT_URL = new URL('http://[::1]:8126')
 
           runtimeMetrics.stop()
           runtimeMetrics.start(config)
@@ -352,7 +352,7 @@ NATIVE_METRICS_VARIANTS.forEach((nativeMetrics) => {
           runtimeMetrics.start(config)
           client.updateTags.resetHistory()
 
-          // Simulates `proxy.js#refreshIdentity` mutating `config.tags['runtime-id']` in place
+          // Simulates `proxy.js#refreshIdentity` mutating `config.tags` in place
           // and then publishing to the shared identity-refresh channel (MicroVM clone resume).
           config.tags['runtime-id'] = 'refreshed-id'
           identityRefreshChannel.publish(config)
@@ -1066,7 +1066,7 @@ describeSamplePerIteration('runtimeMetrics event loop delay via samplePerIterati
     })
 
     config = {
-      url: new URL('http://localhost:8126'),
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       dogstatsd: { DD_DOGSTATSD_HOST: 'localhost', DD_DOGSTATSD_PORT: 8125 },
       // native is explicitly true to prove the real version gate wins over it.
       runtimeMetrics: {
@@ -1665,12 +1665,14 @@ describe('OTLP runtime metrics — pipeline flow', () => {
   // the GC observer wiring + kind→type mapping is covered in the mock describe above.
   it('flushes every observable metric with correct wire shape (sum vs gauge) and scope name', () => {
     otlpRuntimeMetrics.start({
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: true,
         DD_RUNTIME_METRICS_EVENT_LOOP_ENABLED: true,
         DD_RUNTIME_METRICS_GC_ENABLED: false,
       },
       dogstatsd: { DD_DOGSTATSD_HOST: '127.0.0.1', DD_DOGSTATSD_PORT: 8125 },
+      tags: {},
     })
     reader.forceFlush()
 

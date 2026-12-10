@@ -15,12 +15,19 @@ const telemetryMetrics = require('../../../src/telemetry/metrics')
 
 const endpoint = '/api/v2/flagevaluation'
 const config = {
-  url: new URL('http://localhost:8126'),
+  logging: {},
+  agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
   service: 'checkout-service',
   env: 'test',
   version: '1.2.3',
 }
-const route = { url: config.url, basePath: '', headers: {} }
+const route = { url: config.agent.DD_TRACE_AGENT_URL, basePath: '', headers: {} }
+const consumerConfig = {
+  url: route.url,
+  service: config.service,
+  env: config.env,
+  version: config.version,
+}
 
 function loadWriter (overrides = {}) {
   const overriddenConstants = { ...constants, ...overrides }
@@ -173,7 +180,7 @@ describe('OpenFeature flag evaluations writer', () => {
   })
 
   it('bounds the deferred queue at 4096 without doing aggregation work inline', () => {
-    writer = new (loadWriter())(config)
+    writer = new (loadWriter())(consumerConfig)
     writer.setEnabled(true, route)
 
     for (let i = 0; i < 4096; i++) {
@@ -190,7 +197,7 @@ describe('OpenFeature flag evaluations writer', () => {
   for (const degraded of [false, true]) {
     it(`preserves split features and separates assignment groups (degraded=${degraded})`, async () => {
       const { bodies, received } = captureRequests()
-      writer = new (loadWriter({ FLAG_EVALUATION_PER_FLAG_CAP: degraded ? 0 : 10 }))(config)
+      writer = new (loadWriter({ FLAG_EVALUATION_PER_FLAG_CAP: degraded ? 0 : 10 }))(consumerConfig)
       writer.setEnabled(true, route)
       const features = { 'holdout.key': 'holdout', 'holdout.assignment_group': 'control', included: false }
       writer.enqueue(event({ features, observeFullEvaluationData: false }))
@@ -217,7 +224,7 @@ describe('OpenFeature flag evaluations writer', () => {
 
   it('aggregates out-of-order observations and enforces privacy at the wire boundary', async () => {
     const { bodies, received } = captureRequests()
-    writer = new (loadWriter())(config)
+    writer = new (loadWriter())(consumerConfig)
     writer.setEnabled(true, route)
     const attrs = Object.freeze({ plan: 'pro' })
 
@@ -385,7 +392,7 @@ describe('OpenFeature flag evaluations writer', () => {
 
   it('validates inputs without coercion and isolates one row serialization failure', async () => {
     const { bodies, received } = captureRequests()
-    writer = new (loadWriter())(config)
+    writer = new (loadWriter())(consumerConfig)
     writer.setEnabled(true, route)
     const queued = event({ flagKey: 'owned', attrs: Object.freeze({ original: true }) })
     writer.enqueue(queued)
@@ -425,7 +432,7 @@ describe('OpenFeature flag evaluations writer', () => {
     const initialHandlers = handlers.size
     const setImmediateSpy = sinon.spy(global, 'setImmediate')
     const clearImmediateSpy = sinon.spy(global, 'clearImmediate')
-    writer = new (loadWriter())(config)
+    writer = new (loadWriter())(consumerConfig)
     writer._sendPayload = () => {}
     writer.setEnabled(true, route)
     assert.strictEqual(handlers.size, initialHandlers + 1)
@@ -445,7 +452,7 @@ describe('OpenFeature flag evaluations writer', () => {
   it('rejects unavailable events, applies route changes, and drains exactly once on destroy', async () => {
     const first = captureRequests('/first/api/v2/flagevaluation')
     const second = captureRequests('/second/api/v2/flagevaluation')
-    writer = new (loadWriter())(config)
+    writer = new (loadWriter())(consumerConfig)
 
     assert.strictEqual(writer.hasCapacity(), false)
     assert.strictEqual(writer.enqueue(event()), false)
@@ -466,7 +473,7 @@ describe('OpenFeature flag evaluations writer', () => {
   })
 
   it('drops accepted queued and aggregated counts exactly when a route becomes unavailable', async () => {
-    writer = new (loadWriter())(config)
+    writer = new (loadWriter())(consumerConfig)
     const send = sinon.stub(writer, '_sendPayload')
     writer.setEnabled(true, route)
     writer.enqueue(event({ flagKey: 'aggregated' }))
@@ -495,9 +502,9 @@ describe('OpenFeature flag evaluations writer', () => {
         resolveDirect()
         return ''
       })
-    writer = new (loadWriter())(config)
+    writer = new (loadWriter())(consumerConfig)
     writer.setEnabled(true, {
-      url: config.url,
+      url: config.agent.DD_TRACE_AGENT_URL,
       basePath: '/evp_proxy/v4',
       headers: { 'x-datadog-evp-subdomain': 'event-platform-intake' },
       fallback: {
