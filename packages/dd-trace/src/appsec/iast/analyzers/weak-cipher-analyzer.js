@@ -24,7 +24,7 @@ class WeakCipherAnalyzer extends Analyzer {
   }
 
   configure (config) {
-    if (config?.tracerConfig) {
+    if (config.tracerConfig) {
       const ciphers = config.tracerConfig.iast.DD_IAST_WEAK_CIPHER_ALGORITHMS
       this.#ciphers = ciphers?.length ? new Set(ciphers) : INSECURE_CIPHERS
     }

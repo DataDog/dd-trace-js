@@ -41,7 +41,7 @@ class WeakHashAnalyzer extends Analyzer {
   }
 
   configure (config) {
-    if (config?.tracerConfig) {
+    if (config.tracerConfig) {
       const algorithms = config.tracerConfig.iast.DD_IAST_WEAK_HASH_ALGORITHMS
       this.#algorithms = algorithms?.length ? new Set(algorithms) : INSECURE_HASH_ALGORITHMS
     }
