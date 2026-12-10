@@ -38,7 +38,7 @@ describe('AIGuard SDK', () => {
   const config = {
     clientIp: {},
     flushInterval: 0,
-    service: 'ai_guard_demo',
+    serviceIdentity: { DD_SERVICE: 'ai_guard_demo' },
     env: 'test',
     version: '1.0.0',
     DD_API_KEY: 'API_KEY',
@@ -93,7 +93,7 @@ describe('AIGuard SDK', () => {
     tracer = await agent.load(null, [], {
       ...options,
       protocolVersion: agentConfig.DD_TRACE_AGENT_PROTOCOL_VERSION,
-      service: config.service,
+      service: serviceIdentity.DD_SERVICE,
       env: config.env,
       version: config.version,
     })
@@ -145,7 +145,7 @@ describe('AIGuard SDK', () => {
           attributes: {
             messages,
             meta: {
-              service: config.service,
+              service: config.serviceIdentity.DD_SERVICE,
               env: config.env,
             },
           },
@@ -936,7 +936,7 @@ describe('AIGuard SDK', () => {
 
       assert.strictEqual(result.action, 'ALLOW')
       await assertSpan(span => {
-        assert.strictEqual(span.service, config.service)
+        assert.strictEqual(span.service, config.serviceIdentity.DD_SERVICE)
         assert.strictEqual(span.resource, 'ai_guard')
         assert.strictEqual(span.type, undefined)
         assert.strictEqual(span.error, 0)
@@ -1657,7 +1657,7 @@ describe('AIGuard SDK', () => {
       }],
     }]
     const allow = { body: { data: { attributes: { action: 'ALLOW', reason: 'OK', is_blocking_enabled: false } } } }
-    const meta = { service: config.service, env: config.env }
+    const meta = { service: config.serviceIdentity.DD_SERVICE, env: config.env }
 
     it('sends mcp_servers after the messages and the meta', async () => {
       mockRequest(allow)
@@ -1823,8 +1823,7 @@ describe('AIGuard SDK', () => {
       const { DD_AI_GUARD_ENDPOINT: _discardedEndpoint, ...aiguard } = config.aiguard
       const newConfig = {
         ...config,
-        agent: { ...config.agent },
-        site,
+        agent: { ...config.agent, DD_SITE: site },
         aiguard,
       }
       const client = new AIGuard(tracer, newConfig)

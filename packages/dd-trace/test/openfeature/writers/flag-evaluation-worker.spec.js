@@ -56,7 +56,7 @@ describe('flag evaluation worker producer', () => {
     writer = new Writer({
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       logging: {},
-      service: 'test',
+      serviceIdentity: { DD_SERVICE: 'test' },
     })
   })
 
@@ -86,7 +86,7 @@ describe('flag evaluation worker producer', () => {
     writer.destroy()
     writer = new Writer({
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
-      service: 'test',
+      serviceIdentity: { DD_SERVICE: 'test' },
       debug: true,
       logLevel: 'error',
       logger: { debug () {}, error () {} },
@@ -127,7 +127,7 @@ describe('flag evaluation worker producer', () => {
     const hook = new Hook({
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       logging: {},
-      service: 'test',
+      serviceIdentity: { DD_SERVICE: 'test' },
     })
     try {
       hook.finally({ flagKey: 'before-route', context: { targetingKey: 'customer' } }, {

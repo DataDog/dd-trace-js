@@ -32,10 +32,11 @@ const { createExperiments: createVcrExperiments } = proxyquire('../../../src/llm
 })
 
 const enabledConfig = (overrides = {}) => ({
-  site: 'datadoghq.com',
+  agent: { DD_SITE: 'datadoghq.com' },
   DD_API_KEY: 'k',
   DD_APP_KEY: 'a',
   llmobs: { DD_LLMOBS_ENABLED: true, DD_LLMOBS_ML_APP: 'my-app' },
+  serviceIdentity: { DD_SERVICE: 'test' },
   ...overrides,
 })
 
@@ -78,7 +79,7 @@ describe('LLMObs Experiments facade', () => {
   function backendExperiments () {
     const options = backendClientOptions()
     return createVcrExperiments(enabledConfig({
-      site: options.site,
+      agent: { DD_SITE: options.site },
       DD_API_KEY: options.apiKey,
       DD_APP_KEY: options.appKey,
       llmobs: {
@@ -239,7 +240,7 @@ describe('LLMObs Experiments facade', () => {
 
     it('uses default-project when no project name is configured', () => {
       const exp = createExperiments(enabledConfig({
-        service: undefined,
+        serviceIdentity: { DD_SERVICE: undefined },
         llmobs: { DD_LLMOBS_ENABLED: true },
       }))
       assert.ok(!(exp instanceof NoopExperiments))
@@ -250,13 +251,13 @@ describe('LLMObs Experiments facade', () => {
 
     it('does not use mlApp or service as the experiment project fallback', () => {
       const withMlApp = createExperiments(enabledConfig({
-        service: 'my-service',
+        serviceIdentity: { DD_SERVICE: 'my-service' },
         llmobs: { DD_LLMOBS_ENABLED: true, DD_LLMOBS_ML_APP: 'my-app' },
       }))
       assert.equal(withMlApp.createDataset('with-ml-app').projectName(), 'default-project')
 
       const withService = createExperiments(enabledConfig({
-        service: 'my-service',
+        serviceIdentity: { DD_SERVICE: 'my-service' },
         llmobs: { DD_LLMOBS_ENABLED: true },
       }))
       assert.equal(withService.createDataset('with-service').projectName(), 'default-project')
@@ -681,7 +682,10 @@ describe('LLMObs Experiments facade', () => {
       stubExperimentRecorderClient()
       const warn = sinon.spy(log, 'warn')
 
-      const exp = createExperiments(enabledConfig({ service: undefined, llmobs: { DD_LLMOBS_ENABLED: true } }))
+      const exp = createExperiments(enabledConfig({
+        serviceIdentity: { DD_SERVICE: undefined },
+        llmobs: { DD_LLMOBS_ENABLED: true },
+      }))
       const recorder = await exp.startExperiment({
         name: 'override-run',
         projectName: 'override-project',

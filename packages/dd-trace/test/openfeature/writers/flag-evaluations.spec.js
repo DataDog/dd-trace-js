@@ -17,14 +17,14 @@ const endpoint = '/api/v2/flagevaluation'
 const config = {
   logging: {},
   agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
-  service: 'checkout-service',
+  serviceIdentity: { DD_SERVICE: 'checkout-service' },
   env: 'test',
   version: '1.2.3',
 }
 const route = { url: config.agent.DD_TRACE_AGENT_URL, basePath: '', headers: {} }
 const consumerConfig = {
   url: route.url,
-  service: config.service,
+  service: config.serviceIdentity.DD_SERVICE,
   env: config.env,
   version: config.version,
 }

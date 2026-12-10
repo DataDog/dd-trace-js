@@ -119,7 +119,7 @@ function createOtlpSpanStatsExporter (config) {
   const protocol = config.OTEL_EXPORTER_OTLP_METRICS_PROTOCOL || 'http/json'
   const buildSpanStatsResourceAttributes = () => buildResourceAttributes(config.tags, {
     reportHostname: config.reportHostname,
-    service: config.service,
+    service: config.serviceIdentity.DD_SERVICE,
     env: config.env,
     serviceVersion: config.version,
   })

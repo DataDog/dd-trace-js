@@ -125,7 +125,7 @@ if (mode === 'nested' && isMainThread) {
     writer = new Writer(/** @type {Config} */ ({
       agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:9') },
       logging: {},
-      service: 'worker-test',
+      serviceIdentity: { DD_SERVICE: 'worker-test' },
     }))
     const invalidRoute = /** @type {Route} */ ({ url: { href: 'invalid' }, basePath: '' })
     writer.setEnabled(true, mode === 'startup-failure' ? invalidRoute : undefined)
@@ -204,7 +204,7 @@ if (mode === 'nested' && isMainThread) {
       writer = new Writer(/** @type {Config} */ ({
         agent: { DD_TRACE_AGENT_URL: url },
         logging: {},
-        service: 'worker-test',
+        serviceIdentity: { DD_SERVICE: 'worker-test' },
         env: 'test',
       }))
       const directRoute = { url, basePath: '', headers: { 'DD-API-KEY': 'test-key' } }

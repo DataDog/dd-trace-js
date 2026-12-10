@@ -585,8 +585,7 @@ describe('module', () => {
             DD_LLMOBS_AGENTLESS_ENABLED: true,
           },
           DD_API_KEY: 'test',
-          agent: {},
-          site: 'datadoghq.com',
+          agent: { DD_SITE: 'datadoghq.com' },
         })
 
         sinon.assert.calledWith(LLMObsSpanWriterSpy().setAgentless, true)
@@ -647,8 +646,7 @@ describe('module', () => {
           enable({
             llmobs: {},
             DD_API_KEY: 'test',
-            agent: {},
-            site: 'datadoghq.com',
+            agent: { DD_SITE: 'datadoghq.com' },
           })
 
           sinon.assert.calledWith(LLMObsSpanWriterSpy().setAgentless, true)
@@ -732,7 +730,7 @@ describe('module', () => {
 
       describe('when an API key is provided', () => {
         it('configures the agentless writers', () => {
-          enable({ llmobs: {}, DD_API_KEY: 'test', agent: {}, site: 'datadoghq.com' })
+          enable({ llmobs: {}, DD_API_KEY: 'test', agent: { DD_SITE: 'datadoghq.com' } })
 
           sinon.assert.calledWith(LLMObsSpanWriterSpy().setAgentless, true)
           sinon.assert.calledWith(LLMObsEvalMetricsWriterSpy().setAgentless, true)

@@ -131,7 +131,7 @@ async function main () {
       url,
       service,
       agent: { DD_TRACE_AGENT_URL: url },
-
+      serviceIdentity: { DD_SERVICE: service },
       logging: {},
       featureFlags: {
         DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true,

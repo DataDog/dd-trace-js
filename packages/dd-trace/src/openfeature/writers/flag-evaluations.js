@@ -135,7 +135,7 @@ class FlagEvaluationsWriter {
     this.#route = { url: /** @type {URL} */ (config.agent.DD_TRACE_AGENT_URL), basePath: EVP_PROXY_PATH_V2 }
     this.#logging = { enabled: config.debug === true, level: config.logLevel }
     this.#context = {
-      service: typeof config.service === 'string' ? config.service : '',
+      service: typeof config.serviceIdentity.DD_SERVICE === 'string' ? config.serviceIdentity.DD_SERVICE : '',
       env: typeof config.env === 'string' ? config.env : undefined,
       version: typeof config.version === 'string' ? config.version : undefined,
     }

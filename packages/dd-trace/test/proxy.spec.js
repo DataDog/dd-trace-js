@@ -204,6 +204,7 @@ describe('TracerProxy', () => {
         DD_RUNTIME_METRICS_ENABLED: false,
       },
       codeOriginForSpans: {},
+      serviceIdentity: {},
       tags: {},
       websocket: {},
       setRemoteConfig: sinon.stub(),

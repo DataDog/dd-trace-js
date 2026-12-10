@@ -158,7 +158,8 @@ class PromptManager {
     this.getProvider = getProvider
     this.ttlMs = Math.round(config.DD_LLMOBS_PROMPTS_CACHE_TTL * 1000)
     this.timeoutMs = Math.round(config.DD_LLMOBS_PROMPTS_TIMEOUT * 1000)
-    const origin = getEnvironmentVariable('_DD_LLMOBS_OVERRIDE_ORIGIN') || createSiteUrl(config.site, 'api')?.origin
+    const origin = getEnvironmentVariable('_DD_LLMOBS_OVERRIDE_ORIGIN') ||
+      createSiteUrl(config.agent.DD_SITE, 'api')?.origin
     this.origin = origin?.replace(/\/$/, '')
     this.cacheGeneration = 0
     this.fetchTokens = new Map()

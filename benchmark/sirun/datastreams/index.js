@@ -15,11 +15,15 @@ const { getMessageSize } = require('../../../packages/dd-trace/src/datastreams/s
 const { VARIANT } = process.env
 
 const OPERATIONS = Number(process.env.OPERATIONS)
+const service = 'bench-svc'
+const env = 'bench-env'
 
 const processor = new DataStreamsProcessor({
   dataStreams: { DD_DATA_STREAMS_ENABLED: true },
-  service: 'bench-svc',
-  env: 'bench-env',
+  // The comparison baseline still reads service identity from the top level.
+  service,
+  env,
+  serviceIdentity: { DD_SERVICE: service },
   flush: { DD_TRACE_FLUSH_INTERVAL: 2_147_483_647 },
 })
 processor.writer.flush = () => {}

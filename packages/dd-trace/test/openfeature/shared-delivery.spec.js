@@ -21,10 +21,9 @@ describe('Feature Flags shared event delivery', () => {
     handlers = new Set(globalThis[Symbol.for('dd-trace')].beforeExitHandlers)
     requests = []
     config = {
-      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126/prefix/') },
-      site: 'datadoghq.com',
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126/prefix/'), DD_SITE: 'datadoghq.com' },
       DD_API_KEY: 'direct-only-key',
-      service: 'checkout',
+      serviceIdentity: { DD_SERVICE: 'checkout' },
       logging: {},
       featureFlags: {
         DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless',

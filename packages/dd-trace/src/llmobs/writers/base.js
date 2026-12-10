@@ -169,7 +169,7 @@ class BaseLLMObsWriter {
         this.#multiTenantBuffers.delete(apiKey)
         continue
       }
-      const site = buffer.routing.site || this._config.site
+      const site = buffer.routing.site || this._config.agent.DD_SITE
       const maskedApiKey = `****${apiKey.slice(-4)}`
       let options
       let url
@@ -253,7 +253,7 @@ class BaseLLMObsWriter {
 
   _getUrlAndPath () {
     if (this._agentless) {
-      const site = this._config.site
+      const site = this._config.agent.DD_SITE
       return {
         url: new URL(format({
           protocol: 'https:',
