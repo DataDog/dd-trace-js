@@ -219,6 +219,7 @@ class CiVisibilityExporter extends BufferingExporter {
     this._coverageTimer = undefined
     this._logsTimer = undefined
     this._coverageBuffer = []
+    this._metadataTagsBuffer = []
     const dynamicAtrEnabled = config.testOptimization.DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED
     const dynamicAtrBuckets = config.testOptimization.DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS
     this._dynamicAtrEnabled = isDynamicAtrEnabled(dynamicAtrEnabled)
@@ -891,7 +892,9 @@ class CiVisibilityExporter extends BufferingExporter {
       return
     }
 
-    this._canUseCiVisProtocolPromise.then(() => {
+    // Agent discovery can outlive the Test Optimization protocol decision, so wait for discovery itself.
+    const initialized = this._initializationRequest?.initialized ?? this._canUseCiVisProtocolPromise
+    initialized.then(() => {
       clearTimeout(initializationTimeoutId)
       if (!hasCompleted) flushWriters()
     })
@@ -931,15 +934,19 @@ class CiVisibilityExporter extends BufferingExporter {
 
   // By the time addMetadataTags is called, the agent info request might not have finished
   addMetadataTags (tags) {
-    if (this._writer?.addMetadataTags) {
-      this._writer.addMetadataTags(tags)
+    if (this._writer) {
+      this._writer.addMetadataTags?.(tags)
     } else {
-      this._canUseCiVisProtocolPromise.then(() => {
-        if (this._writer?.addMetadataTags) {
-          this._writer.addMetadataTags(tags)
-        }
-      })
+      this._metadataTagsBuffer.push(tags)
     }
+  }
+
+  /**
+   * Hands metadata tags added before the writer existed to it, before buffered events reach a payload.
+   */
+  exportUncodedMetadataTags () {
+    for (const tags of this._metadataTagsBuffer) this._writer.addMetadataTags?.(tags)
+    this._metadataTagsBuffer = []
   }
 
   /**

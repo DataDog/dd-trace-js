@@ -1,11 +1,12 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const net = require('node:net')
 const { inspect } = require('node:util')
 const { gunzipSync } = require('node:zlib')
 
 const msgpack = require('@msgpack/msgpack')
-const { describe, it, beforeEach } = require('mocha')
+const { describe, it, beforeEach, afterEach } = require('mocha')
 const context = describe
 const sinon = require('sinon')
 const nock = require('nock')
@@ -50,10 +51,13 @@ describe('AgentProxyCiVisibilityExporter', () => {
   const url = new URL(`http://${hostname}:${port}`)
   const queryDelay = 50
   const agentInfoTimeoutMs = 5000
+  const lateAgentInfoTimeoutMs = 60_000
   const tags = {}
 
-  function createControlledExporter () {
+  function createControlledExporter (exporterUrl = url) {
     const writers = []
+    const incrementCountMetric = sinon.spy()
+    const warn = sinon.spy()
     let finishAgentInfo
     let requestOptions
 
@@ -61,6 +65,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
       constructor () {
         this.append = sinon.spy()
         this.flush = sinon.spy(done => done?.())
+        this.addMetadataTags = sinon.spy()
         writers.push(this)
       }
     }
@@ -75,6 +80,8 @@ describe('AgentProxyCiVisibilityExporter', () => {
       '../../../exporters/agent/writer': Writer,
       '../agentless/writer': Writer,
       '../agentless/coverage-writer': Writer,
+      '../../telemetry': { incrementCountMetric },
+      '../../../log': { warn },
     })
     class ControlledExporter extends ControlledExporterBase {
       constructor (config) {
@@ -82,7 +89,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
       }
     }
 
-    const exporter = new ControlledExporter({ url, tags })
+    const exporter = new ControlledExporter({ url: exporterUrl, tags })
     return {
       exporter,
       finishAgentInfo (...args) {
@@ -91,9 +98,238 @@ describe('AgentProxyCiVisibilityExporter', () => {
       getRequestOptions () {
         return requestOptions
       },
+      incrementCountMetric,
+      warn,
       writers,
     }
   }
+
+  describe('when the Agent is late or unavailable', () => {
+    const sessionTrace = [{ type: 'test' }, { type: 'test_suite_end' }, { type: 'test_session_end' }]
+    const connectionRefused = () => Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8126'), {
+      code: 'ECONNREFUSED',
+    })
+    let clock
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers()
+    })
+
+    afterEach(() => {
+      clock.restore()
+    })
+
+    function assertDiscoveryResult (controlled, result) {
+      sinon.assert.calledOnceWithExactly(controlled.incrementCountMetric, 'agent_discovery', { result })
+    }
+
+    /**
+     * Fails the first discovery attempt, which gives up on library settings and starts looking for a late Agent.
+     *
+     * @param {ReturnType<typeof createControlledExporter>} controlled
+     * @param {Error} [error] how the first attempt failed
+     */
+    function missAgentForSettings (controlled, error = connectionRefused()) {
+      const { signal } = controlled.getRequestOptions()
+      clock.tick(agentInfoTimeoutMs)
+      controlled.finishAgentInfo(error)
+      const lateOptions = controlled.getRequestOptions()
+      assert.strictEqual(lateOptions.signal, signal)
+      assert.strictEqual(lateOptions.deadline, lateAgentInfoTimeoutMs)
+      assert.strictEqual(lateOptions.keepProcessAlive, undefined)
+      assert.strictEqual(typeof lateOptions.transport, 'function')
+    }
+
+    it('reports through EVP without warnings when the Agent answers in time for settings', async () => {
+      const controlled = createControlledExporter()
+
+      controlled.finishAgentInfo(null, { endpoints: ['/evp_proxy/v4/'] })
+
+      assert.strictEqual(await controlled.exporter._canUseCiVisProtocolPromise, true)
+      sinon.assert.notCalled(controlled.warn)
+      assertDiscoveryResult(controlled, 'evp')
+    })
+
+    it('disables settings but keeps buffering when the Agent misses the settings deadline', async () => {
+      const controlled = createControlledExporter()
+      controlled.exporter.export(sessionTrace)
+
+      missAgentForSettings(controlled)
+
+      assert.strictEqual(await controlled.exporter._canUseCiVisProtocolPromise, false)
+      assert.strictEqual(controlled.writers.length, 0)
+      assert.deepStrictEqual(controlled.exporter.getUncodedTraces(), [sessionTrace])
+      sinon.assert.calledOnce(controlled.warn)
+      assert.match(controlled.warn.firstCall.args[0], /not reachable .*Test Optimization features are disabled/)
+      sinon.assert.notCalled(controlled.incrementCountMetric)
+    })
+
+    it('reports session, module and suite events through EVP when the Agent answers late', () => {
+      const controlled = createControlledExporter()
+      controlled.exporter.export(sessionTrace)
+
+      missAgentForSettings(controlled)
+      controlled.finishAgentInfo(null, { endpoints: ['/evp_proxy/v4/'] })
+
+      assert.strictEqual(controlled.exporter._isUsingEvpProxy, true)
+      assert.strictEqual(controlled.exporter.canReportSessionTraces(), true)
+      sinon.assert.calledOnceWithExactly(controlled.writers[0].append, sessionTrace)
+      sinon.assert.calledOnce(controlled.warn)
+      assertDiscoveryResult(controlled, 'evp_late')
+    })
+
+    it('warns that sessions are lost when the Agent never answers', () => {
+      const controlled = createControlledExporter()
+      controlled.exporter.export(sessionTrace)
+      const error = connectionRefused()
+
+      missAgentForSettings(controlled)
+      controlled.finishAgentInfo(error)
+
+      assert.strictEqual(controlled.exporter.canReportSessionTraces(), false)
+      sinon.assert.calledOnceWithExactly(controlled.writers[0].append, [{ type: 'test' }])
+      sinon.assert.calledTwice(controlled.warn)
+      assert.match(controlled.warn.secondCall.args[0], /unreachable .*no test sessions, modules or suites/)
+      assert.strictEqual(controlled.warn.secondCall.args[2], 'ECONNREFUSED')
+      assertDiscoveryResult(controlled, 'legacy_unreachable')
+    })
+
+    it('falls back at once when the Agent answers with an error', () => {
+      const controlled = createControlledExporter()
+      const error = Object.assign(new Error('Error from http://127.0.0.1:8126/info: 503'), { status: 503 })
+
+      controlled.finishAgentInfo(error)
+
+      assert.strictEqual(controlled.writers.length, 1)
+      assert.strictEqual(controlled.exporter.canReportSessionTraces(), false)
+      sinon.assert.calledOnce(controlled.warn)
+      assertDiscoveryResult(controlled, 'legacy_unreachable')
+    })
+
+    it('keeps metadata tags added while waiting for a late Agent for the first payload', async () => {
+      const controlled = createControlledExporter()
+      const metadataTags = { test_session: { 'test.command': 'vitest run' } }
+      missAgentForSettings(controlled)
+
+      controlled.exporter.addMetadataTags(metadataTags)
+      controlled.exporter.export(sessionTrace)
+      await Promise.resolve()
+      controlled.finishAgentInfo(null, { endpoints: ['/evp_proxy/v4/'] })
+
+      const [writer] = controlled.writers
+      sinon.assert.calledOnceWithExactly(writer.addMetadataTags, metadataTags)
+      sinon.assert.callOrder(writer.addMetadataTags, writer.append)
+    })
+
+    it('waits for a late Agent when the first attempt timed out on a connected Agent', () => {
+      const controlled = createControlledExporter()
+      controlled.exporter.export(sessionTrace)
+
+      missAgentForSettings(controlled, Object.assign(new Error('timed out'), {
+        code: 'ERR_DD_TEST_OPTIMIZATION_REQUEST_TIMEOUT',
+      }))
+      controlled.finishAgentInfo(null, { endpoints: ['/evp_proxy/v4/'] })
+
+      sinon.assert.calledOnceWithExactly(controlled.writers[0].append, sessionTrace)
+      assertDiscoveryResult(controlled, 'evp_late')
+    })
+
+    it('does not log Agent URL credentials, path or query', () => {
+      const controlled = createControlledExporter(new URL('http://user:secret@agent:8126/base?token=secret'))
+
+      missAgentForSettings(controlled)
+      controlled.finishAgentInfo(connectionRefused())
+
+      sinon.assert.calledTwice(controlled.warn)
+      for (const { args } of controlled.warn.getCalls()) {
+        assert.strictEqual(args[1], 'http://agent:8126')
+        assert.ok(!args.join(' ').includes('secret'))
+      }
+    })
+
+    it('warns that sessions are lost when the Agent has no EVP proxy', () => {
+      const controlled = createControlledExporter()
+
+      controlled.finishAgentInfo(null, { endpoints: ['/v0.4/traces'] })
+
+      sinon.assert.calledOnce(controlled.warn)
+      assert.match(controlled.warn.firstCall.args[0], /has no EVP proxy: no test sessions/)
+      assertDiscoveryResult(controlled, 'legacy_no_evp')
+    })
+
+    it('waits in the final flush for a late Agent and reports sessions through EVP', async () => {
+      const controlled = createControlledExporter()
+      const done = sinon.spy()
+      controlled.exporter.export(sessionTrace)
+      missAgentForSettings(controlled)
+
+      controlled.exporter.flush(done)
+      clock.tick(20_000)
+      sinon.assert.notCalled(done)
+
+      controlled.finishAgentInfo(null, { endpoints: ['/evp_proxy/v4/'] })
+      await Promise.resolve()
+
+      sinon.assert.calledOnceWithExactly(controlled.writers[0].append, sessionTrace)
+      sinon.assert.calledOnce(controlled.writers[0].flush)
+      sinon.assert.calledOnceWithExactly(done, undefined)
+      assertDiscoveryResult(controlled, 'evp_late')
+    })
+
+    it('flushes with the fallback writer when the Agent never answers during the final flush', async () => {
+      const controlled = createControlledExporter()
+      const done = sinon.spy()
+      const trace = [{ type: 'test' }]
+      controlled.exporter.export(trace)
+      missAgentForSettings(controlled)
+
+      controlled.exporter.flush(done)
+      clock.tick(lateAgentInfoTimeoutMs - agentInfoTimeoutMs)
+      controlled.finishAgentInfo(connectionRefused())
+      await Promise.resolve()
+
+      sinon.assert.calledOnceWithExactly(controlled.writers[0].append, trace)
+      sinon.assert.calledOnceWithExactly(done, undefined)
+      assertDiscoveryResult(controlled, 'legacy_unreachable')
+    })
+  })
+
+  it('ends late Agent discovery on an HTTP error but keeps retrying while the Agent is not listening', async () => {
+    const controlled = createControlledExporter()
+    controlled.finishAgentInfo(Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }))
+    const { transport } = controlled.getRequestOptions()
+    nock(url)
+      .get('/info').reply(503)
+      .get('/info').replyWithError(Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }))
+    const send = () => new Promise(resolve => {
+      transport('', { url, path: '/info', method: 'GET', retry: false }, error => resolve(error))
+    })
+
+    const httpError = await send()
+    const networkError = await send()
+
+    assert.strictEqual(httpError.status, 503)
+    assert.strictEqual(httpError.retryable, false)
+    assert.strictEqual(networkError.code, 'ECONNREFUSED')
+    assert.strictEqual(networkError.retryable, undefined)
+  })
+
+  it('does not let late Agent discovery sockets keep the process alive', () => {
+    const controlled = createControlledExporter()
+    controlled.finishAgentInfo(Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }))
+    const { agent } = controlled.getRequestOptions()
+    const unref = sinon.spy(net.Socket.prototype, 'unref')
+
+    try {
+      const socket = agent.createConnection({ host: '127.0.0.1', port: 1 })
+      socket.on('error', () => {})
+      socket.destroy()
+
+      sinon.assert.calledOn(unref, socket)
+    } finally {
+      unref.restore()
+    }
+  })
 
   it('should query /info right when it is instantiated', async () => {
     const scope = nock(url)
