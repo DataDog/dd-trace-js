@@ -41,6 +41,7 @@ const tracer = {
   _nomenclature: { opName: () => 'mongodb.query' },
 }
 const tracerConfig = {
+  spanComputePeerService: false,
   tracing: { DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: false },
 }
 const plugin = new BenchedMongoPlugin(tracer, tracerConfig)
