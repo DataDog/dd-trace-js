@@ -6,6 +6,7 @@ const {
   getAzureResourceAttributesFromMetadata,
 } = require('../azure_metadata')
 const { getEnvironmentVariable } = require('../config/helper')
+const log = require('../log')
 const { getIsAzureFunction } = require('../serverless')
 
 /**
@@ -44,6 +45,9 @@ function getCloudResourceAttributes (config) {
   if (containerAppName !== undefined) {
     const subscriptionId = config.DD_AZURE_SUBSCRIPTION_ID
     const resourceGroup = config.DD_AZURE_RESOURCE_GROUP
+    if (!subscriptionId || !resourceGroup) {
+      warnOfMissingContainerAppConfig()
+    }
     return withoutUnset({
       'cloud.provider': 'azure',
       'cloud.platform': 'azure.container_apps',
@@ -57,6 +61,22 @@ function getCloudResourceAttributes (config) {
   }
   const azureMetadata = getIsAzureFunction() ? getAzureFunctionMetadata() : getAzureAppMetadata()
   return getAzureResourceAttributesFromMetadata(azureMetadata)
+}
+
+let warnedOfMissingContainerAppConfig = false
+
+/**
+ * Warns once that a container app's profiles can't have its resource ID. serverless-init requires the configuration,
+ * but OTLP profiles can be sent without it.
+ */
+function warnOfMissingContainerAppConfig () {
+  if (warnedOfMissingContainerAppConfig) return
+  warnedOfMissingContainerAppConfig = true
+  log.warn(
+    'Set %s and %s as for serverless-init: without them, OTLP profiles have no resource ID for this container app.',
+    'DD_AZURE_SUBSCRIPTION_ID',
+    'DD_AZURE_RESOURCE_GROUP'
+  )
 }
 
 /**

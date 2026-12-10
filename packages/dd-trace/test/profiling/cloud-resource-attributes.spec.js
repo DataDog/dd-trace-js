@@ -3,6 +3,8 @@
 const assert = require('node:assert/strict')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
+const proxyquire = require('proxyquire').noPreserveCache()
+const sinon = require('sinon')
 
 require('../setup/core')
 const { getConfigFresh } = require('../helpers/config')
@@ -95,6 +97,39 @@ describe('profiling cloud resource attributes', () => {
     assert.deepStrictEqual(getCloudResourceAttributes({ DD_AZURE_RESOURCE_GROUP: 'group' }), {
       'cloud.provider': 'azure',
       'cloud.platform': 'azure.container_apps',
+    })
+  })
+
+  describe('without the Azure configuration of a container app', () => {
+    let getAttributes
+    let warn
+
+    beforeEach(() => {
+      warn = sinon.stub()
+      // A fresh module, whose warning hasn't been logged yet
+      getAttributes = proxyquire('../../src/profiling/cloud-resource-attributes', {
+        '../log': { warn },
+      }).getCloudResourceAttributes
+      process.env.CONTAINER_APP_NAME = 'my-app'
+    })
+
+    it('warns once that profiles have no resource ID', () => {
+      getAttributes({ DD_AZURE_SUBSCRIPTION_ID: 'subscription' })
+      getAttributes({})
+      sinon.assert.calledOnce(warn)
+      sinon.assert.calledWith(warn, sinon.match(/no resource ID/), 'DD_AZURE_SUBSCRIPTION_ID', 'DD_AZURE_RESOURCE_GROUP')
+    })
+
+    it('does not warn with it', () => {
+      getAttributes(config)
+      sinon.assert.notCalled(warn)
+    })
+
+    it('does not warn on other platforms', () => {
+      delete process.env.CONTAINER_APP_NAME
+      process.env.K_SERVICE = 'my-service'
+      getAttributes({})
+      sinon.assert.notCalled(warn)
     })
   })
 
