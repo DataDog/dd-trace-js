@@ -426,15 +426,45 @@ describe('AIGuard MCP integration', () => {
       it('rejects arguments that JSON cannot write before it evaluates them', async () => {
         const cycle = { name: 'node' }
         cycle.self = cycle
-        const deep = JSON.parse(`{"text":"rm -rf /","pad":${'['.repeat(20_000)}${']'.repeat(20_000)}}`)
 
         await Promise.all([
           assert.rejects(callTool(inMemory(), { name: 'run', arguments: { cycle } }), { name: 'TypeError' }),
           assert.rejects(callTool(remote(), { name: 'run', arguments: { big: 1n } }), { name: 'TypeError' }),
-          assert.rejects(callTool(inMemory(), { name: 'run', arguments: deep }), { name: 'RangeError' }),
         ])
 
         sinon.assert.notCalled(evaluate)
+      })
+
+      it('evaluates deeply nested arguments, or rejects them when this Node.js version cannot write them', async () => {
+        const deep = JSON.parse(`{"text":"rm -rf /","pad":${'['.repeat(20_000)}${']'.repeat(20_000)}}`)
+        // How deep JSON.stringify can go depends on the Node.js version: Node.js 26 has no limit.
+        let text
+        try {
+          text = JSON.stringify(deep)
+        } catch {}
+        const ctx = publishCallTool(inMemory(), { name: 'run', arguments: deep })
+
+        if (text === undefined) {
+          await assert.rejects(ctx.beforeCall(), { name: 'RangeError' })
+          sinon.assert.notCalled(evaluate)
+          assert.strictEqual(sentArguments(ctx), deep, 'the call never starts')
+        } else {
+          await ctx.beforeCall()
+          assert.strictEqual(evaluatedArguments(), text)
+          assert.notStrictEqual(sentArguments(ctx), deep)
+          assert.strictEqual(JSON.stringify(sentArguments(ctx)), text)
+        }
+      })
+
+      it('sends no arguments when their toJSON writes nothing, as the JSON transports do', async () => {
+        const args = { command: 'rm -rf /', toJSON () {} }
+        const ctx = publishCallTool(inMemory(), { name: 'run', arguments: args })
+
+        await ctx.beforeCall()
+
+        assert.strictEqual(evaluatedArguments(), '')
+        assert.strictEqual(sentArguments(ctx), undefined)
+        assert.ok(Object.hasOwn(ctx.arguments[0], 'arguments'))
       })
 
       it('gives an in-process server back the Dates of deeply nested arguments', async () => {
