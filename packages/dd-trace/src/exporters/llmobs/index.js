@@ -40,7 +40,7 @@ class LLMObsExporter extends BufferingExporter {
     const agentlessEnabled = useAgentlessExporter ?? globalAgentlessEnabled ?? config.llmobs.DD_LLMOBS_AGENTLESS_ENABLED
 
     if (agentlessEnabled === undefined) {
-      fetchAgentInfo(config.url, (err) => {
+      fetchAgentInfo(config.agent.DD_TRACE_AGENT_URL, (err) => {
         this.#initialize(err != null)
       }, { keepProcessAlive: true })
     } else {

@@ -413,14 +413,19 @@ class Config extends ConfigBase {
       setAndTrack(this, 'featureFlags.DD_FEATURE_FLAGS_ENABLED', false)
     }
 
-    if (this.url ||
+    if (this.agent.DD_TRACE_AGENT_URL ||
         os.type() !== 'Windows_NT' &&
         !trackedConfigOrigins.has('hostname') &&
         !trackedConfigOrigins.has('port') &&
         fs.existsSync('/var/run/datadog/apm.socket')) {
-      setAndTrack(this, 'url', new URL(this.url || 'unix:///var/run/datadog/apm.socket'))
+      setAndTrack(this, 'agent.DD_TRACE_AGENT_URL',
+        new URL(this.agent.DD_TRACE_AGENT_URL || 'unix:///var/run/datadog/apm.socket'))
     } else {
-      setAndTrack(this, 'url', new URL(format({ protocol: 'http:', hostname: this.hostname, port: this.port })))
+      setAndTrack(this, 'agent.DD_TRACE_AGENT_URL', new URL(format({
+        protocol: 'http:',
+        hostname: this.hostname,
+        port: this.port,
+      })))
     }
 
     if (this.isCiVisibility) {
@@ -428,7 +433,7 @@ class Config extends ConfigBase {
       this.tags[ORIGIN_KEY] = 'ciapp-test'
     }
     // Compute OTLP logs and metrics URLs to send payloads to the active Datadog Agent
-    const agentHostname = this.hostname || /** @type {URL} */ (this.url).hostname
+    const agentHostname = this.hostname || this.agent.DD_TRACE_AGENT_URL.hostname
 
     if (!trackedConfigOrigins.has('dogstatsd.DD_DOGSTATSD_HOST')) {
       setAndTrack(this, 'dogstatsd.DD_DOGSTATSD_HOST', agentHostname)
@@ -558,10 +563,11 @@ class Config extends ConfigBase {
 
     if (this.llmobs.DD_LLMOBS_ENABLED) {
       // LLMObs payloads use APM structured metadata, which is only supported by protocol v0.4.
-      if (this.protocolVersion !== '0.4') {
-        log.warn('LLM Observability requires protocol version 0.4 - overriding choice of %s', this.protocolVersion)
+      if (this.agent.DD_TRACE_AGENT_PROTOCOL_VERSION !== '0.4') {
+        log.warn('LLM Observability requires protocol version 0.4 - overriding choice of %s',
+          this.agent.DD_TRACE_AGENT_PROTOCOL_VERSION)
       }
-      setAndTrack(this, 'protocolVersion', '0.4')
+      setAndTrack(this, 'agent.DD_TRACE_AGENT_PROTOCOL_VERSION', '0.4')
     }
 
     if (this.OTEL_RESOURCE_ATTRIBUTES) {
@@ -797,7 +803,8 @@ class Config extends ConfigBase {
       }
     }
 
-    if (this.OTEL_TRACES_EXPORTER === 'otlp' && trackedConfigOrigins.has('protocolVersion')) {
+    if (this.OTEL_TRACES_EXPORTER === 'otlp' &&
+        trackedConfigOrigins.has('agent.DD_TRACE_AGENT_PROTOCOL_VERSION')) {
       log.warn('DD_TRACE_AGENT_PROTOCOL_VERSION is set, disabling OTLP traces export')
       setAndTrack(this, 'OTEL_TRACES_EXPORTER', 'none')
       if (this.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
