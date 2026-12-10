@@ -42,16 +42,17 @@ class Http2ClientPlugin extends ClientPlugin {
     const otelSemantics = this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED
     const sessionDetails = extractSessionDetails(authority, options, otelSemantics)
     const requestPath = requestHeaders[HTTP2_HEADER_PATH]
-    const path = requestPath || '/'
+    const path = getPseudoHeaderValue(requestPath) || '/'
     const pathname = stripQueryAndFragment(path)
     const method = requestHeaders[HTTP2_HEADER_METHOD] || HTTP2_METHOD_GET
     const base = `${sessionDetails.protocol}//${sessionDetails.host}:${sessionDetails.port}`
-    const uri = `${base}${pathname}`
+    const urlPath = path === '*' ? '/' : pathname
+    const uri = `${base}${urlPath}`
     const allowed = this.config.filter(uri)
     const otelBase = sessionDetails.hasAuth
       ? `${sessionDetails.protocol}//REDACTED:REDACTED@${sessionDetails.host}:${sessionDetails.port}`
       : base
-    const otelUri = sessionDetails.hasAuth ? `${otelBase}${pathname}` : uri
+    const otelUri = sessionDetails.hasAuth ? `${otelBase}${urlPath}` : uri
     let resource = method
     if (otelSemantics) {
       resource = otelHttpResourceName(method)
@@ -162,13 +163,26 @@ function getRequestPseudoHeaders (headers) {
     const key = headers[i]
     if (typeof key !== 'string' || key[0] !== ':') continue
 
-    const headerValue = headers[i + 1]
-    const value = Array.isArray(headerValue) && headerValue.length === 1 ? headerValue[0] : headerValue
-    if (typeof value === 'string' || typeof value === 'number') {
-      pseudoHeaders[key.toLowerCase()] = String(value)
+    const value = getPseudoHeaderValue(headers[i + 1])
+    if (value !== undefined) {
+      pseudoHeaders[key.toLowerCase()] = value
     }
   }
   return pseudoHeaders
+}
+
+/**
+ * @param {import('node:http').OutgoingHttpHeader | undefined} headerValue
+ */
+function getPseudoHeaderValue (headerValue) {
+  if (typeof headerValue === 'string') {
+    return headerValue
+  }
+
+  const value = Array.isArray(headerValue) && headerValue.length === 1 ? headerValue[0] : headerValue
+  if (typeof value === 'string' || typeof value === 'number') {
+    return String(value)
+  }
 }
 
 /**

@@ -10,6 +10,9 @@ const agent = require('../../dd-trace/test/plugins/agent')
 
 /** @import { OutgoingHttpHeader } from 'node:http' */
 
+// Node.js added request header arrays in v22.17.0 and v24.0.0.
+const supportsRawHeaders = !satisfies(process.versions.node, '<22.17.0 || 23.x')
+
 describe('Plugin', () => {
   describe('http2/client', () => {
     describe('resource name quantization', () => {
@@ -41,17 +44,18 @@ describe('Plugin', () => {
 
       /**
        * @param {import('node:http2').OutgoingHttpHeaders | (OutgoingHttpHeader | undefined)[]} headers
-       * @param {string} resource
+       * @param {Parameters<typeof agent.assertFirstTraceSpan>[0]} expectedSpan
        * @param {import('node:http2').ServerOptions} [options]
+       * @param {string} [userinfo] credentials with the trailing @
        */
-      async function traceRequest (headers, resource, options) {
+      async function traceRequest (headers, expectedSpan, options, userinfo = '') {
         const port = await new Promise(resolve => {
           appListener = server(resolve, options)
         })
-        const session = http2.connect(`http://localhost:${port}`)
+        const session = http2.connect(`http://${userinfo}localhost:${port}`)
         try {
           await once(session, 'remoteSettings')
-          const trace = agent.assertFirstTraceSpan({ resource })
+          const trace = agent.assertFirstTraceSpan(expectedSpan)
           const stream = once(appListener, 'stream')
           const req = session.request(headers)
           const end = once(req, 'end')
@@ -61,6 +65,51 @@ describe('Plugin', () => {
           return wireHeaders
         } finally {
           session.destroy()
+        }
+      }
+
+      /**
+       * @param {string} resource
+       * @param {'http.url' | 'url.full'} [urlTag]
+       * @param {string} [userinfo] credentials with the trailing @
+       */
+      function testAsteriskTarget (resource, urlTag = 'http.url', userinfo = '') {
+        const suffix = userinfo ? ' and userinfo' : ''
+        for (const raw of [false, true]) {
+          const shape = raw ? 'raw' : 'object'
+          it(`uses the origin URL for server-wide OPTIONS with ${shape} headers${suffix}`, async function () {
+            if (raw && !supportsRawHeaders) {
+              this.skip()
+            }
+
+            let filterUrl
+            agent.reload('http2', {
+              server: false,
+              filter (url) {
+                filterUrl = url
+                return true
+              },
+            })
+
+            const headers = raw ? [':method', 'OPTIONS', ':path', '*'] : { ':method': 'OPTIONS', ':path': '*' }
+            let spanUrl
+            const wireHeaders = await traceRequest(headers, span => {
+              assert.strictEqual(span.resource, resource)
+              spanUrl = span.meta[urlTag]
+            }, undefined, userinfo)
+
+            assert.strictEqual(wireHeaders[':method'], 'OPTIONS')
+            assert.strictEqual(wireHeaders[':path'], '*')
+            const url = new URL(filterUrl)
+            assert.strictEqual(url.pathname, '/')
+            assert.strictEqual(url.username, '')
+            assert.strictEqual(url.password, '')
+            if (userinfo) {
+              url.username = 'REDACTED'
+              url.password = 'REDACTED'
+            }
+            assert.strictEqual(spanUrl, url.href)
+          })
         }
       }
 
@@ -90,8 +139,13 @@ describe('Plugin', () => {
           })
         })
 
+        testAsteriskTarget('OPTIONS')
+
         it('uses the bare method for a classic CONNECT request', async () => {
-          const headers = await traceRequest({ ':method': 'CONNECT', ':authority': 'example.test:443' }, 'CONNECT')
+          const headers = await traceRequest(
+            { ':method': 'CONNECT', ':authority': 'example.test:443' },
+            { resource: 'CONNECT' }
+          )
           assert.strictEqual(headers[':path'], undefined)
           assert.strictEqual(headers[':method'], 'CONNECT')
         })
@@ -117,13 +171,15 @@ describe('Plugin', () => {
           })
         })
 
-        it('keeps the asterisk in server-wide OPTIONS', done => {
-          appListener = server(port => {
-            agent.assertFirstTraceSpan({ resource: 'OPTIONS *' }).then(done).catch(done)
-
-            request(port, '*', { ':method': 'OPTIONS' }).on('error', done)
+        it('uses the path from a singleton array in object headers', async () => {
+          const headers = await traceRequest({ ':method': 'POST', ':path': ['/users/123?view=compact'] }, span => {
+            assert.strictEqual(span.resource, 'POST /users/*')
+            assert.match(span.meta['http.url'], /^http:\/\/localhost:\d+\/users\/123$/)
           })
+          assert.strictEqual(headers[':path'], '/users/123?view=compact')
         })
+
+        testAsteriskTarget('OPTIONS *')
 
         it('uses the method alone for a classic CONNECT request', done => {
           appListener = server(port => {
@@ -136,7 +192,7 @@ describe('Plugin', () => {
         it('uses the default path for an extended CONNECT request', async () => {
           const headers = await traceRequest(
             { ':method': 'CONNECT', ':protocol': 'websocket' },
-            'CONNECT /',
+            { resource: 'CONNECT /' },
             { settings: { enableConnectProtocol: true } }
           )
           assert.strictEqual(headers[':path'], '/')
@@ -144,14 +200,13 @@ describe('Plugin', () => {
 
         describe('with raw headers', () => {
           before(function () {
-            // Node.js added request header arrays in v22.17.0 and v24.0.0.
-            if (satisfies(process.versions.node, '<22.17.0 || 23.x')) this.skip()
+            if (!supportsRawHeaders) this.skip()
           })
 
           it('uses the method and path from raw headers', async () => {
             const headers = await traceRequest(
               [':Method', 'POST', ':Path', '/users/123?view=compact', 'x-request', 'test'],
-              'POST /users/*'
+              { resource: 'POST /users/*' }
             )
             assert.strictEqual(headers[':method'], 'POST')
             assert.strictEqual(headers[':path'], '/users/123?view=compact')
@@ -159,7 +214,10 @@ describe('Plugin', () => {
           })
 
           it('uses singleton arrays in raw pseudo-headers', async () => {
-            const headers = await traceRequest([':method', ['POST'], ':path', ['/users/123']], 'POST /users/*')
+            const headers = await traceRequest(
+              [':method', ['POST'], ':path', ['/users/123']],
+              { resource: 'POST /users/*' }
+            )
             assert.strictEqual(headers[':method'], 'POST')
             assert.strictEqual(headers[':path'], '/users/123')
           })
@@ -167,7 +225,7 @@ describe('Plugin', () => {
           it('keeps classic CONNECT pathless with raw headers', async () => {
             const headers = await traceRequest(
               [':method', 'CONNECT', ':authority', 'example.test:443', ':path', undefined],
-              'CONNECT'
+              { resource: 'CONNECT' }
             )
             assert.strictEqual(headers[':path'], undefined)
             assert.strictEqual(headers[':method'], 'CONNECT')
@@ -176,7 +234,7 @@ describe('Plugin', () => {
           it('uses the default path for extended CONNECT with raw headers', async () => {
             const headers = await traceRequest(
               [':method', 'CONNECT', ':protocol', ['websocket']],
-              'CONNECT /',
+              { resource: 'CONNECT /' },
               { settings: { enableConnectProtocol: true } }
             )
             assert.strictEqual(headers[':path'], '/')
@@ -186,7 +244,7 @@ describe('Plugin', () => {
           it('uses the default path for a numeric protocol header', async () => {
             const headers = await traceRequest(
               [':method', 'CONNECT', ':protocol', 1],
-              'CONNECT /',
+              { resource: 'CONNECT /' },
               { settings: { enableConnectProtocol: true } }
             )
             assert.strictEqual(headers[':path'], '/')
@@ -225,6 +283,9 @@ describe('Plugin', () => {
             request(port, '/users/123').on('error', done)
           })
         })
+
+        testAsteriskTarget('OPTIONS', 'url.full')
+        testAsteriskTarget('OPTIONS', 'url.full', 'user:secret@')
       })
     })
   })
