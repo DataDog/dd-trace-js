@@ -281,9 +281,8 @@ describe('SpanProcessor', () => {
     const config = {
       flush: { DD_TRACE_PARTIAL_FLUSH_MIN_SPANS: 3 },
       stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false },
-      tracing: {},
-      apmTracingEnabled: true,
       appsec: {},
+      tracing: {},
       sampling: {
         DD_TRACE_SAMPLE_RATE: 0,
         DD_SPAN_SAMPLING_RULES: [

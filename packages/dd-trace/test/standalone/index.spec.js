@@ -31,12 +31,9 @@ describe('Disabled APM Tracing or Standalone', () => {
 
   beforeEach(() => {
     config = {
-      tracing: {},
       apmTracingEnabled: false,
 
-      resource: {
-        DD_ENV: '',
-      },
+      resource: {},
 
       baggage: {
         DD_TRACE_BAGGAGE_MAX_BYTES: 8192,
@@ -111,9 +108,7 @@ describe('Disabled APM Tracing or Standalone', () => {
     })
 
     it('should not return a prioritySampler when standalone ASM is disabled', () => {
-      const prioritySampler = standalone.configure({
-        tracing: {}, apmTracingEnabled: true,
-      })
+      const prioritySampler = standalone.configure({ apmTracingEnabled: true })
 
       assert.strictEqual(prioritySampler, undefined)
     })
@@ -202,7 +197,7 @@ describe('Disabled APM Tracing or Standalone', () => {
             assert.match(injected.traceparent, /-01$/)
             assert.strictEqual(TraceState.fromString(injected.tracestate).get('ot'), 'rv:123456789abcde;extra:value')
           } finally {
-            standalone.configure({ tracing: {}, apmTracingEnabled: true })
+            standalone.configure({ apmTracingEnabled: true })
           }
         })
       }
@@ -292,7 +287,7 @@ describe('Disabled APM Tracing or Standalone', () => {
         assert.strictEqual(extracted._sampling.priority, USER_KEEP)
         assert.strictEqual(extracted._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], '02')
       } finally {
-        standalone.configure({ tracing: {}, apmTracingEnabled: true })
+        standalone.configure({ apmTracingEnabled: true })
       }
     })
 

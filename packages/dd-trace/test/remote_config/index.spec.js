@@ -105,7 +105,9 @@ describe('RemoteConfig', () => {
         DD_ENV: 'serviceEnv',
         DD_VERSION: 'appVersion',
       },
-      remoteConfig: { pollInterval: 5 },
+      remoteConfig: {
+        pollInterval: 5,
+      },
     }
 
     rc = new RemoteConfig(config)

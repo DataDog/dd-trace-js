@@ -508,20 +508,6 @@ describe('Config', () => {
 
     assertObjectContains(config, {
       debug: false,
-      resource: { DD_SERVICE: 'service' },
-      logLevel: 'error',
-      sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
-      runtimeMetrics: {
-        DD_RUNTIME_METRICS_ENABLED: true,
-      },
-      tags: {
-        foo: 'bar',
-        baz: 'qux',
-      },
-      propagation: {
-        DD_TRACE_PROPAGATION_STYLE_INJECT: ['b3', 'tracecontext'],
-        DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['b3', 'tracecontext'],
-      },
       resource: {
         DD_SERVICE: 'service',
         DD_TAGS: {
@@ -530,6 +516,14 @@ describe('Config', () => {
         },
       },
       logLevel: 'error',
+      sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
+      runtimeMetrics: {
+        DD_RUNTIME_METRICS_ENABLED: true,
+      },
+      propagation: {
+        DD_TRACE_PROPAGATION_STYLE_INJECT: ['b3', 'tracecontext'],
+        DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['b3', 'tracecontext'],
+      },
     })
 
     const indexFile = require('../../src/index')
@@ -693,20 +687,6 @@ describe('Config', () => {
 
     assertObjectContains(config, {
       debug: true,
-      resource: { DD_SERVICE: 'otel_service' },
-      logLevel: 'debug',
-      sampling: { DD_TRACE_SAMPLE_RATE: 0.1 },
-      runtimeMetrics: {
-        DD_RUNTIME_METRICS_ENABLED: false,
-      },
-      tags: {
-        foo: 'bar1',
-        baz: 'qux1',
-      },
-      propagation: {
-        DD_TRACE_PROPAGATION_STYLE_INJECT: ['b3', 'datadog'],
-        DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['b3', 'datadog'],
-      },
       resource: {
         DD_SERVICE: 'otel_service',
         DD_TAGS: {
@@ -715,6 +695,14 @@ describe('Config', () => {
         },
       },
       logLevel: 'debug',
+      sampling: { DD_TRACE_SAMPLE_RATE: 0.1 },
+      runtimeMetrics: {
+        DD_RUNTIME_METRICS_ENABLED: false,
+      },
+      propagation: {
+        DD_TRACE_PROPAGATION_STYLE_INJECT: ['b3', 'datadog'],
+        DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['b3', 'datadog'],
+      },
     })
 
     delete require.cache[require.resolve('../../src/index')]
@@ -2452,7 +2440,13 @@ describe('Config', () => {
         DD_DYNAMIC_INSTRUMENTATION_PROBE_FILE: undefined,
         DD_DYNAMIC_INSTRUMENTATION_UPLOAD_INTERVAL_SECONDS: 1,
       },
-      env: undefined,
+      resource: {
+        DD_ENV: undefined,
+        DD_TAGS: {
+          service: 'node',
+        },
+        DD_SERVICE: 'node',
+      },
       aiguard: {
         DD_AI_GUARD_BLOCK: true,
         DD_AI_GUARD_ENABLED: false,
@@ -2465,6 +2459,7 @@ describe('Config', () => {
       },
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: false },
       tracing: {
+        DD_TRACE_REPORT_HOSTNAME: false,
         DD_TRACE_EXPERIMENTAL_EXPORTER: '',
         DD_TRACE_MIDDLEWARE_TRACING_ENABLED: true,
         DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0',
@@ -2509,14 +2504,10 @@ describe('Config', () => {
         DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
       },
       DD_TRACE_ENABLED: true,
-      tags: {
-        service: 'node',
-      },
       remoteConfig: {
         DD_REMOTE_CONFIGURATION_ENABLED: true,
         pollInterval: 5,
       },
-      reportHostname: false,
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: false,
         DD_RUNTIME_METRICS_EVENT_LOOP_ENABLED: true,
@@ -2525,34 +2516,11 @@ describe('Config', () => {
       },
       sampling: { DD_TRACE_SAMPLE_RATE: undefined },
       DD_TRACE_SCOPE: undefined,
-      resource: { DD_SERVICE: 'node' },
       traceId: {
         DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
       },
       DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT: 'continue',
-      tracing: {
-        DD_TRACE_REPORT_HOSTNAME: false,
-        DD_TRACE_EXPERIMENTAL_EXPORTER: '',
-        DD_TRACE_MIDDLEWARE_TRACING_ENABLED: true,
-        DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0',
-        DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: false,
-        DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: false,
-      },
-      apmTracingEnabled: true,
-      clientIpEnabled: false,
-      clientIpHeader: undefined,
-      resource: {
-        DD_ENV: undefined,
-        DD_TAGS: {
-          service: 'node',
-        },
-        DD_SERVICE: 'node',
-      },
-      logLevel: 'debug',
-      agent: {
-        DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
-      },
     })
     assert.deepStrictEqual(config.dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_REDACTED_IDENTIFIERS, [])
     assert.deepStrictEqual(
@@ -2988,7 +2956,18 @@ describe('Config', () => {
         DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: ['a', 'b', 'c'],
         DD_DYNAMIC_INSTRUMENTATION_UPLOAD_INTERVAL_SECONDS: 0.1,
       },
-      env: 'test',
+      resource: {
+        DD_ENV: 'test',
+        DD_SERVICE: 'service',
+        DD_TAGS: {
+          foo: 'bar',
+          baz: 'qux',
+          service: 'service',
+          version: '1.0.0',
+          env: 'test',
+        },
+        DD_VERSION: '1.0.0',
+      },
       aiguard: {
         DD_AI_GUARD_BLOCK: true,
         DD_AI_GUARD_ENABLED: true,
@@ -3001,6 +2980,7 @@ describe('Config', () => {
       },
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: true },
       tracing: {
+        DD_TRACE_REPORT_HOSTNAME: true,
         DD_TRACE_EXPERIMENTAL_EXPORTER: 'log',
         DD_TRACE_MIDDLEWARE_TRACING_ENABLED: false,
         DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v1',
@@ -3036,7 +3016,6 @@ describe('Config', () => {
         DD_REMOTE_CONFIGURATION_ENABLED: false,
         pollInterval: 42,
       },
-      reportHostname: true,
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: true,
         DD_RUNTIME_METRICS_EVENT_LOOP_ENABLED: false,
@@ -3051,31 +3030,6 @@ describe('Config', () => {
       },
       DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT: 'restart',
       DD_TRACE_ENABLED: true,
-      tracing: {
-        DD_TRACE_REPORT_HOSTNAME: true,
-        DD_TRACE_EXPERIMENTAL_EXPORTER: 'log',
-        DD_TRACE_MIDDLEWARE_TRACING_ENABLED: false,
-        DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v1',
-        DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: true,
-        DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: true,
-      },
-      apmTracingEnabled: false,
-      clientIpEnabled: true,
-      clientIpHeader: 'x-true-client-ip',
-      resource: {
-        DD_ENV: 'test',
-        DD_SERVICE: 'service',
-        DD_TAGS: {
-          foo: 'bar',
-          baz: 'qux',
-          service: 'service',
-          version: '1.0.0',
-          env: 'test',
-        },
-        DD_VERSION: '1.0.0',
-      },
-      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4' },
-      hostname: 'agent',
     })
     assert.deepStrictEqual(config.DD_GRPC_CLIENT_ERROR_STATUSES, [3, 13, 400, 401, 402, 403])
     assert.deepStrictEqual(config.DD_GRPC_SERVER_ERROR_STATUSES, [3, 13, 400, 401, 402, 403])
@@ -3256,6 +3210,7 @@ describe('Config', () => {
     config = getConfig()
 
     assertObjectContains(config.resource.DD_TAGS, {
+      env: 'test',
       aKey: 'aVal',
       bKey: 'bVal',
       cKey: '',
@@ -3266,7 +3221,6 @@ describe('Config', () => {
     config = getConfig()
 
     assertObjectContains(config.resource.DD_TAGS, {
-      aKey: 'aVal bKey:bVal cKey:',
       env: 'test',
       aKey: 'aVal bKey:bVal cKey:',
     })
@@ -3786,7 +3740,17 @@ describe('Config', () => {
         DD_DYNAMIC_INSTRUMENTATION_PROBE_FILE: 'probes.json',
         DD_DYNAMIC_INSTRUMENTATION_UPLOAD_INTERVAL_SECONDS: 0.1,
       },
-      env: 'test',
+      resource: {
+        DD_ENV: 'test',
+        DD_SERVICE: 'service',
+        DD_TAGS: {
+          env: 'test',
+          foo: 'bar',
+          service: 'service',
+          version: '0.1.0',
+        },
+        DD_VERSION: '0.1.0',
+      },
       aiguard: {
         DD_AI_GUARD_BLOCK: true,
         DD_AI_GUARD_ENABLED: true,
@@ -3799,6 +3763,7 @@ describe('Config', () => {
       },
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: true },
       tracing: {
+        DD_TRACE_REPORT_HOSTNAME: true,
         DD_TRACE_EXPERIMENTAL_EXPORTER: 'log',
         DD_TRACE_MIDDLEWARE_TRACING_ENABLED: false,
         DD_TRACE_PEER_SERVICE_MAPPING: { d: 'dd' },
@@ -3835,7 +3800,6 @@ describe('Config', () => {
       remoteConfig: {
         pollInterval: 42,
       },
-      reportHostname: true,
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: true,
         DD_RUNTIME_METRICS_EVENT_LOOP_ENABLED: false,
@@ -3846,31 +3810,6 @@ describe('Config', () => {
       traceId: {
         DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
-      },
-      clientIpEnabled: true,
-      clientIpHeader: 'x-true-client-ip',
-      resource: {
-        DD_ENV: 'test',
-        DD_SERVICE: 'service',
-        DD_TAGS: {
-          env: 'test',
-          foo: 'bar',
-          service: 'service',
-          version: '0.1.0',
-        },
-        DD_VERSION: '0.1.0',
-      },
-      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4', DD_SITE: 'datadoghq.eu' },
-      hostname: 'agent',
-      port: 6218,
-      logLevel,
-      tracing: {
-        DD_TRACE_REPORT_HOSTNAME: true,
-        DD_TRACE_EXPERIMENTAL_EXPORTER: 'log',
-        DD_TRACE_MIDDLEWARE_TRACING_ENABLED: false,
-        DD_TRACE_PEER_SERVICE_MAPPING: { d: 'dd' },
-        DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: true,
-        DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: true,
       },
     })
     assert.deepStrictEqual(
@@ -4062,6 +4001,7 @@ describe('Config', () => {
         DD_SERVICE: 'service',
         DD_ENV: 'test',
       },
+      sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
     })
     assert.strictEqual(config.logger, logger)
     assert.strictEqual(config.resource.DD_TAGS.foo, 'bar')
@@ -4556,7 +4496,17 @@ describe('Config', () => {
         DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: ['a2', 'b2'],
         DD_DYNAMIC_INSTRUMENTATION_UPLOAD_INTERVAL_SECONDS: 0.2,
       },
-      env: 'development',
+      resource: {
+        DD_ENV: 'development',
+        DD_SERVICE: 'test',
+        DD_VERSION: '1.0.0',
+        DD_TAGS: {
+          foo: 'foo',
+          service: 'test',
+          version: '1.0.0',
+          env: 'development',
+        },
+      },
       aiguard: {
         DD_AI_GUARD_BLOCK: true,
         DD_AI_GUARD_ENABLED: true,
@@ -4569,6 +4519,7 @@ describe('Config', () => {
       },
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: false },
       tracing: {
+        DD_TRACE_REPORT_HOSTNAME: false,
         DD_TRACE_EXPERIMENTAL_EXPORTER: 'agent',
         DD_TRACE_MIDDLEWARE_TRACING_ENABLED: true,
         DD_TRACE_PEER_SERVICE_MAPPING: { d: 'dd' },
@@ -4606,43 +4557,13 @@ describe('Config', () => {
       remoteConfig: {
         pollInterval: 42,
       },
-      reportHostname: false,
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: false,
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: false,
       },
-      resource: { DD_SERVICE: 'test' },
       traceId: {
         DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: false,
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: false,
-      },
-      propagation: {
-        DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['abc'],
-        DD_TRACE_PROPAGATION_STYLE_INJECT: ['abc'],
-      },
-      tracing: {
-        DD_TRACE_REPORT_HOSTNAME: false,
-        DD_TRACE_EXPERIMENTAL_EXPORTER: 'agent',
-        DD_TRACE_MIDDLEWARE_TRACING_ENABLED: true,
-        DD_TRACE_PEER_SERVICE_MAPPING: { d: 'dd' },
-        DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v1',
-        DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: true,
-        DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: true,
-        DD_SERVICE_MAPPING: { b: 'bb' },
-      },
-      apmTracingEnabled: true,
-      clientIpEnabled: true,
-      clientIpHeader: 'x-true-client-ip',
-      resource: {
-        DD_ENV: 'development',
-        DD_SERVICE: 'test',
-        DD_VERSION: '1.0.0',
-        DD_TAGS: {
-          foo: 'foo',
-          service: 'test',
-          version: '1.0.0',
-          env: 'development',
-        },
       },
       propagation: {
         DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['abc'],
@@ -6868,6 +6789,7 @@ rules:
 
     it('should remain false when appsec is enabled on Vercel', () => {
       process.env.VERCEL = '1'
+      process.env.VERCEL_PROJECT_ID = 'project-id'
       process.env.DD_APPSEC_ENABLED = 'true'
       const config = getConfig()
       assert.strictEqual(config.DD_TRACE_OTEL_CTX_ENABLED, false)
