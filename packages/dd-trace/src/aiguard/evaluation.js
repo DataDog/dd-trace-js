@@ -402,6 +402,7 @@ class EvaluationReporter {
     if (options.mcpServers?.length) {
       try {
         const cloned = structuredClone(options.mcpServers)
+        // structuredClone preserves cycles; stringify only to reject circular references before encoding.
         JSON.stringify(cloned)
         metaStruct.mcp_servers = cloned
       } catch (error) {
