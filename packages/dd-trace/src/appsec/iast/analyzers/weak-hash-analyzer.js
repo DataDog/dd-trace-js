@@ -34,8 +34,18 @@ const EXCLUDED_PATHS_FROM_STACK = [
   path.join('node_modules', 'keygrip', path.sep),
 ]
 class WeakHashAnalyzer extends Analyzer {
+  #algorithms = INSECURE_HASH_ALGORITHMS
+
   constructor () {
     super(WEAK_HASH)
+  }
+
+  configure (config) {
+    if (config.tracerConfig) {
+      const algorithms = config.tracerConfig.iast.DD_IAST_WEAK_HASH_ALGORITHMS
+      this.#algorithms = algorithms?.length ? new Set(algorithms) : INSECURE_HASH_ALGORITHMS
+    }
+    super.configure(config)
   }
 
   onConfigure () {
@@ -44,7 +54,7 @@ class WeakHashAnalyzer extends Analyzer {
 
   _isVulnerable (algorithm) {
     if (typeof algorithm === 'string') {
-      return INSECURE_HASH_ALGORITHMS.has(algorithm.toLowerCase())
+      return this.#algorithms.has(algorithm.toLowerCase())
     }
     return false
   }

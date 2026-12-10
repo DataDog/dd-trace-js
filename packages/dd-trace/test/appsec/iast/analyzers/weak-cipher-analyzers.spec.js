@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict')
 
-const { describe, it } = require('mocha')
+const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
@@ -63,6 +63,37 @@ describe('weak-cipher-analyzer', () => {
     }
   })
 
+  describe('DD_IAST_WEAK_CIPHER_ALGORITHMS', () => {
+    function configure (ciphers) {
+      const tracerConfig = { iast: { DD_IAST_WEAK_CIPHER_ALGORITHMS: ciphers } }
+      weakCipherAnalyzer.configure({ enabled: true, tracerConfig })
+    }
+
+    afterEach(() => configure(undefined))
+
+    it('should replace the default list with the configured one', () => {
+      configure(['aes-128-gcm'])
+
+      assert.strictEqual(weakCipherAnalyzer._isVulnerable('AES-128-GCM'), true)
+      assert.strictEqual(weakCipherAnalyzer._isVulnerable(VULNERABLE_CIPHER), false)
+    })
+
+    it('should keep the default list when the configured list is empty', () => {
+      configure([])
+
+      assert.strictEqual(weakCipherAnalyzer._isVulnerable(VULNERABLE_CIPHER), true)
+      assert.strictEqual(weakCipherAnalyzer._isVulnerable('aes-128-gcm'), false)
+    })
+
+    it('should restore the default list when IAST is enabled again without the setting', () => {
+      configure(['aes-128-gcm'])
+      configure(undefined)
+
+      assert.strictEqual(weakCipherAnalyzer._isVulnerable(VULNERABLE_CIPHER), true)
+      assert.strictEqual(weakCipherAnalyzer._isVulnerable('aes-128-gcm'), false)
+    })
+  })
+
   it('should report "WEAK_CIPHER" vulnerability', () => {
     const addVulnerability = sinon.stub()
     const iastContext = {
@@ -99,5 +130,26 @@ describe('weak-cipher-analyzer', () => {
       const iv = 'abcdefgh'
       crypto.createCipheriv(VULNERABLE_CIPHER, key, iv)
     }, 'WEAK_CIPHER', { occurrences: 1 })
+  })
+
+  describe('with DD_IAST_WEAK_CIPHER_ALGORITHMS', () => {
+    beforeEach(() => {
+      process.env.DD_IAST_WEAK_CIPHER_ALGORITHMS = 'AES-256-CBC'
+    })
+
+    afterEach(() => {
+      delete process.env.DD_IAST_WEAK_CIPHER_ALGORITHMS
+    })
+
+    prepareTestServerForIast('full feature', (testThatRequestHasVulnerability, testThatRequestHasNoVulnerability) => {
+      testThatRequestHasVulnerability(() => {
+        const crypto = require('crypto')
+        crypto.createCipheriv('aes-256-cbc', crypto.randomBytes(32), crypto.randomBytes(16))
+      }, 'WEAK_CIPHER', { occurrences: 1 }, undefined, undefined, 'should report a configured cipher')
+
+      testThatRequestHasNoVulnerability(() => {
+        require('crypto').createCipheriv(VULNERABLE_CIPHER, '1111111111111111', 'abcdefgh')
+      }, 'WEAK_CIPHER', undefined, 'should not report a default cipher that is not configured')
+    })
   })
 })
