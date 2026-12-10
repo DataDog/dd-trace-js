@@ -181,16 +181,16 @@ describe('Plugin', () => {
             }
           })
 
-          it('uses the method alone when Undici supplies a default path for HTTP/2 CONNECT', async function () {
-            // Undici 5.26.0 stopped sending :path for HTTP/2 CONNECT.
-            if (!satisfies(resolvedVersion, '>=5.26.0')) {
-              this.skip()
-              return
-            }
-
+          /**
+           * @param {string} resource
+           * @param {(client: import('undici').Client, origin: string) =>
+           *   Promise<Pick<import('undici').Dispatcher.ConnectData, 'socket'>>} connect
+           * @param {import('node:http2').Settings} [settings]
+           */
+          async function traceHttp2Connect (resource, connect, settings) {
             const key = readFileSync(require.resolve('../../datadog-plugin-http2/test/ssl/test.key'))
             const cert = readFileSync(require.resolve('../../datadog-plugin-http2/test/ssl/test.crt'))
-            appListener = require('node:http2').createSecureServer({ key, cert })
+            appListener = require('node:http2').createSecureServer({ key, cert, settings })
             appListener.on('stream', stream => {
               stream.respond({ ':status': 200 })
               stream.end()
@@ -202,22 +202,55 @@ describe('Plugin', () => {
             const origin = `https://localhost:${port}`
             const client = new fetch.Client(origin, { allowH2: true, connect: { rejectUnauthorized: false } })
             try {
-              const trace = agent.assertFirstTraceSpan({ resource: 'CONNECT' })
+              const trace = agent.assertFirstTraceSpan({ resource })
               const wire = once(appListener, 'stream')
-              const connection = fetch.connect(origin, { dispatcher: client }).then(({ socket }) => {
-                const closed = once(socket, 'close')
-                socket.resume()
-                socket.end()
-                return closed
-              })
-              const [, [, headers]] = await Promise.all([trace, wire, connection])
-              assert.strictEqual(headers[':method'], 'CONNECT')
-              assert.strictEqual(headers[':path'], undefined)
-              assert.strictEqual(headers[':protocol'], undefined)
+              const [, [, headers]] = await Promise.all([trace, wire, closeConnection()])
+              return headers
             } finally {
               await client.close()
             }
+
+            async function closeConnection () {
+              const { socket } = await connect(client, origin)
+              const closed = once(socket, 'close')
+              socket.resume()
+              socket.end()
+              await closed
+            }
+          }
+
+          it('uses the method alone when Undici supplies a default path for HTTP/2 CONNECT', async function () {
+            // Undici 5.26.0 stopped sending :path for HTTP/2 CONNECT.
+            if (!satisfies(resolvedVersion, '>=5.26.0')) {
+              this.skip()
+              return
+            }
+
+            const headers = await traceHttp2Connect('CONNECT',
+              (client, origin) => fetch.connect(origin, { dispatcher: client }))
+            assert.strictEqual(headers[':method'], 'CONNECT')
+            assert.strictEqual(headers[':path'], undefined)
+            assert.strictEqual(headers[':protocol'], undefined)
           })
+
+          for (const method of [undefined, 'CONNECT']) {
+            const resourceMethod = method ?? 'GET'
+            it(`keeps the path for an HTTP/2 WebSocket upgrade with the ${resourceMethod} method`, async function () {
+              // Undici 7.17.0 added WebSocket upgrades over HTTP/2.
+              if (!satisfies(resolvedVersion, '>=7.17.0')) {
+                this.skip()
+                return
+              }
+
+              const path = '/users/123?view=full'
+              const headers = await traceHttp2Connect(`${resourceMethod} /users/*`,
+                client => client.upgrade({ method, path, protocol: 'websocket' }),
+                { enableConnectProtocol: true })
+              assert.strictEqual(headers[':method'], 'CONNECT')
+              assert.strictEqual(headers[':path'], path)
+              assert.strictEqual(headers[':protocol'], 'websocket')
+            })
+          }
         })
 
         // OTel span naming takes precedence, matching dd-trace-go.

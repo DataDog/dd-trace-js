@@ -1,6 +1,8 @@
 'use strict'
 
-const URL = require('url').URL
+const { Buffer } = require('node:buffer')
+const { URL } = require('node:url')
+const { TextDecoder, types: { isProxy, isUint8Array } } = require('node:util')
 
 const { storage } = require('../../datadog-core')
 const ClientPlugin = require('../../dd-trace/src/plugins/client')
@@ -31,6 +33,10 @@ const HTTP2_HEADER_PATH = ':path'
 const HTTP2_HEADER_PROTOCOL = ':protocol'
 const HTTP2_HEADER_STATUS = ':status'
 const HTTP2_METHOD_GET = 'GET'
+const UNOBSERVABLE_HEADER = Symbol('unobservable HTTP/2 header')
+const bufferToString = Object.getOwnPropertyDescriptor(Buffer.prototype, 'toString')?.value
+const bufferUtf8Slice = Object.getOwnPropertyDescriptor(Buffer.prototype, 'utf8Slice')?.value
+let bufferHeaderDecoder
 
 class Http2ClientPlugin extends ClientPlugin {
   static id = 'http2'
@@ -38,28 +44,51 @@ class Http2ClientPlugin extends ClientPlugin {
 
   bindStart (message) {
     const { authority, options, headers = {} } = message
-    const requestHeaders = Array.isArray(headers) ? getRequestPseudoHeaders(headers) : headers
     const otelSemantics = this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED
+    const quantize = !otelSemantics && this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE && !isProxy(headers)
+    const readRaw = quantize && Array.isArray(headers)
+    const requestHeaders = readRaw ? getRequestPseudoHeaders(headers) : headers
     const sessionDetails = extractSessionDetails(authority, options, otelSemantics)
-    const requestPath = requestHeaders[HTTP2_HEADER_PATH]
-    const path = getPseudoHeaderValue(requestPath) || '/'
+    const requestPath = requestHeaders?.[HTTP2_HEADER_PATH]
+    const observedPath = getPseudoHeaderValue(requestPath)
+    const path = observedPath || '/'
     const pathname = stripQueryAndFragment(path)
-    const method = requestHeaders[HTTP2_HEADER_METHOD] || HTTP2_METHOD_GET
+    const requestMethod = requestHeaders?.[HTTP2_HEADER_METHOD]
+    let resourceMethod
+    let resourceTarget
+    if (quantize && requestHeaders) {
+      const methodHeader = readRaw ? requestMethod : getHeaderData(requestHeaders, HTTP2_HEADER_METHOD)
+      const pathHeader = readRaw ? requestPath : getHeaderData(requestHeaders, HTTP2_HEADER_PATH)
+      resourceMethod = getPseudoHeaderValue(methodHeader === undefined ? HTTP2_METHOD_GET : methodHeader)
+
+      if (pathHeader === undefined) {
+        resourceTarget = '/'
+        if (methodHeader === 'CONNECT') {
+          const protocol = getHeaderData(requestHeaders, HTTP2_HEADER_PROTOCOL)
+          if (protocol === undefined || protocol === UNOBSERVABLE_HEADER) {
+            resourceTarget = ''
+          }
+        }
+      } else if (pathHeader === requestPath && observedPath !== undefined) {
+        resourceTarget = pathname
+      }
+    }
+    const method = (readRaw ? resourceMethod : requestMethod) || HTTP2_METHOD_GET
     const base = `${sessionDetails.protocol}//${sessionDetails.host}:${sessionDetails.port}`
+    const filterPath = readRaw ? '/' : pathname
+    const filterUri = `${base}${filterPath}`
+    const allowed = this.config.filter(filterUri)
     const urlPath = path === '*' ? '/' : pathname
-    const uri = `${base}${urlPath}`
-    const allowed = this.config.filter(uri)
+    const uri = filterPath === urlPath ? filterUri : `${base}${urlPath}`
     const otelBase = sessionDetails.hasAuth
       ? `${sessionDetails.protocol}//REDACTED:REDACTED@${sessionDetails.host}:${sessionDetails.port}`
       : base
     const otelUri = sessionDetails.hasAuth ? `${otelBase}${urlPath}` : uri
-    let resource = method
+    let resource = resourceMethod ?? method
     if (otelSemantics) {
       resource = otelHttpResourceName(method)
-    } else if (this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE) {
-      const classicConnect = requestPath === undefined && method === 'CONNECT' &&
-        requestHeaders[HTTP2_HEADER_PROTOCOL] === undefined
-      resource = clientResourceName(method, classicConnect ? '' : pathname, true)
+    } else if (resourceMethod !== undefined && resourceTarget !== undefined) {
+      resource = clientResourceName(resourceMethod, resourceTarget, true)
     }
 
     const store = storage('legacy').getStore()
@@ -94,7 +123,7 @@ class Http2ClientPlugin extends ClientPlugin {
 
     addHeaderTags(span, headers, HTTP_REQUEST_HEADERS, this.config)
 
-    if (!hasAmazonSignature(headers, path)) {
+    if (!hasAmazonSignature(headers, readRaw ? '/' : path)) {
       this.tracer.inject(span, HTTP_HEADERS, headers)
     }
 
@@ -160,28 +189,70 @@ class Http2ClientPlugin extends ClientPlugin {
 function getRequestPseudoHeaders (headers) {
   const pseudoHeaders = { __proto__: null }
   for (let i = 0; i < headers.length; i += 2) {
-    const key = headers[i]
-    if (typeof key !== 'string' || key[0] !== ':') continue
-
-    const value = getPseudoHeaderValue(headers[i + 1])
-    if (value !== undefined) {
-      pseudoHeaders[key.toLowerCase()] = value
+    const key = getHeaderData(headers, i)
+    if (typeof key !== 'string') {
+      return
     }
+    if (key[0] !== ':') {
+      continue
+    }
+
+    const name = key.toLowerCase()
+    if (name !== HTTP2_HEADER_METHOD && name !== HTTP2_HEADER_PATH && name !== HTTP2_HEADER_PROTOCOL) {
+      continue
+    }
+
+    pseudoHeaders[name] = getHeaderData(headers, i + 1)
   }
   return pseudoHeaders
 }
 
 /**
- * @param {import('node:http').OutgoingHttpHeader | undefined} headerValue
+ * @param {object} headers
+ * @param {string | number} key
+ */
+function getHeaderData (headers, key) {
+  // Node reads raw array slots directly and copies enumerable properties from header objects.
+  const descriptor = Object.getOwnPropertyDescriptor(headers, key)
+  if (!descriptor) {
+    if (typeof key === 'number' && (Object.getPrototypeOf(headers) !== Array.prototype ||
+      Object.getPrototypeOf(Array.prototype) !== Object.prototype || Object.hasOwn(Array.prototype, key) ||
+      Object.hasOwn(Object.prototype, key))) {
+      return UNOBSERVABLE_HEADER
+    }
+    return
+  }
+  if (typeof key === 'string' && !descriptor.enumerable) {
+    return
+  }
+  return Object.hasOwn(descriptor, 'value') ? descriptor.value : UNOBSERVABLE_HEADER
+}
+
+/**
+ * @param {import('node:http').OutgoingHttpHeader | Buffer | undefined} headerValue
  */
 function getPseudoHeaderValue (headerValue) {
-  if (typeof headerValue === 'string') {
+  if (typeof headerValue === 'string' || headerValue === undefined) {
     return headerValue
   }
+  if (isProxy(headerValue)) {
+    return
+  }
 
-  const value = Array.isArray(headerValue) && headerValue.length === 1 ? headerValue[0] : headerValue
+  const value = Array.isArray(headerValue) && headerValue.length === 1 ? getHeaderData(headerValue, 0) : headerValue
   if (typeof value === 'string' || typeof value === 'number') {
     return String(value)
+  }
+
+  // Leave custom conversions to Node's serializer.
+  if (isUint8Array(value) && Object.getPrototypeOf(value) === Buffer.prototype &&
+    !Object.hasOwn(value, Symbol.toPrimitive) && !Object.hasOwn(value, 'toString') &&
+    !Object.hasOwn(value, 'utf8Slice') && !Object.hasOwn(value, 'length') &&
+    !Object.hasOwn(Buffer.prototype, Symbol.toPrimitive) && !Object.hasOwn(Buffer.prototype, 'length') &&
+    Object.getOwnPropertyDescriptor(Buffer.prototype, 'toString')?.value === bufferToString &&
+    Object.getOwnPropertyDescriptor(Buffer.prototype, 'utf8Slice')?.value === bufferUtf8Slice) {
+    bufferHeaderDecoder ??= new TextDecoder('utf-8', { ignoreBOM: true })
+    return bufferHeaderDecoder.decode(value)
   }
 }
 
@@ -216,12 +287,16 @@ function hasAmazonSignature (headers, path) {
   }
 
   if (headers) {
-    for (const [key, value] of Object.entries(headers)) {
+    for (const key of Object.keys(headers)) {
       const lowerCaseKey = key.toLowerCase()
-      if (lowerCaseKey === 'x-amz-signature' && value) {
+      if (lowerCaseKey === 'x-amz-signature' && headers[key]) {
         return true
       }
-      if (lowerCaseKey === 'authorization' && value) {
+      if (lowerCaseKey === 'authorization') {
+        const value = headers[key]
+        if (!value) {
+          continue
+        }
         const authorization = Array.isArray(value) ? value : [value]
         if (authorization.some((val) => val.startsWith('AWS4-HMAC-SHA256'))) {
           return true

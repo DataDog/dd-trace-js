@@ -90,6 +90,7 @@ describe('plugins/util/path-quantization', () => {
   describe('percent-decoding', () => {
     it('keeps a segment that is unremarkable once decoded', () => {
       assert.strictEqual(quantizePath('/%68ello/123'), '/hello/*')
+      assert.strictEqual(quantizePath('/user%2dsettings/123'), '/user-settings/*')
       assert.strictEqual(quantizePath('/v1/%41BC'), '/v1/ABC')
       assert.strictEqual(quantizePath('/static/v2/%75sers/%76%31/photos//123/'), '/static/v2/users/v1/photos//*/')
     })

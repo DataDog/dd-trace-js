@@ -44,7 +44,7 @@ describe('Plugin', () => {
 
       /**
        * @param {import('node:http2').OutgoingHttpHeaders | (OutgoingHttpHeader | undefined)[]} headers
-       * @param {Parameters<typeof agent.assertFirstTraceSpan>[0]} expectedSpan
+       * @param {Parameters<typeof agent.assertFirstTraceSpan>[0]} [expectedSpan]
        * @param {import('node:http2').ServerOptions} [options]
        * @param {string} [userinfo] credentials with the trailing @
        */
@@ -55,7 +55,7 @@ describe('Plugin', () => {
         const session = http2.connect(`http://${userinfo}localhost:${port}`)
         try {
           await once(session, 'remoteSettings')
-          const trace = agent.assertFirstTraceSpan(expectedSpan)
+          const trace = expectedSpan && agent.assertFirstTraceSpan(expectedSpan)
           const stream = once(appListener, 'stream')
           const req = session.request(headers)
           const end = once(req, 'end')
@@ -65,15 +65,18 @@ describe('Plugin', () => {
           return wireHeaders
         } finally {
           session.destroy()
+          appListener.close()
+          appListener = null
         }
       }
 
       /**
        * @param {string} resource
+       * @param {string} [rawResource]
        * @param {'http.url' | 'url.full'} [urlTag]
        * @param {string} [userinfo] credentials with the trailing @
        */
-      function testAsteriskTarget (resource, urlTag = 'http.url', userinfo = '') {
+      function testAsteriskTarget (resource, rawResource = resource, urlTag = 'http.url', userinfo = '') {
         const suffix = userinfo ? ' and userinfo' : ''
         for (const raw of [false, true]) {
           const shape = raw ? 'raw' : 'object'
@@ -94,16 +97,15 @@ describe('Plugin', () => {
             const headers = raw ? [':method', 'OPTIONS', ':path', '*'] : { ':method': 'OPTIONS', ':path': '*' }
             let spanUrl
             const wireHeaders = await traceRequest(headers, span => {
-              assert.strictEqual(span.resource, resource)
+              assert.strictEqual(span.resource, raw ? rawResource : resource)
               spanUrl = span.meta[urlTag]
             }, undefined, userinfo)
 
             assert.strictEqual(wireHeaders[':method'], 'OPTIONS')
             assert.strictEqual(wireHeaders[':path'], '*')
-            const url = new URL(filterUrl)
-            assert.strictEqual(url.pathname, '/')
-            assert.strictEqual(url.username, '')
-            assert.strictEqual(url.password, '')
+            const origin = `http://${wireHeaders[':authority']}`
+            assert.strictEqual(filterUrl, raw ? `${origin}/` : `${origin}*`)
+            const url = new URL(origin)
             if (userinfo) {
               url.username = 'REDACTED'
               url.password = 'REDACTED'
@@ -111,6 +113,25 @@ describe('Plugin', () => {
             assert.strictEqual(spanUrl, url.href)
           })
         }
+      }
+
+      function testRawSingletonAccessor () {
+        it('lets Node read a path stored in a raw singleton array', async function () {
+          if (!supportsRawHeaders) this.skip()
+
+          const paths = ['/users/123']
+          let path = '/users/123'
+          Object.defineProperty(paths, 0, {
+            get () {
+              const current = path
+              path = '/other/456'
+              return current
+            },
+          })
+
+          const headers = await traceRequest([':path', paths])
+          assert.strictEqual(headers[':path'], '/users/123')
+        })
       }
 
       beforeEach(() => {
@@ -139,7 +160,8 @@ describe('Plugin', () => {
           })
         })
 
-        testAsteriskTarget('OPTIONS')
+        testAsteriskTarget('OPTIONS', 'GET')
+        testRawSingletonAccessor()
 
         it('uses the bare method for a classic CONNECT request', async () => {
           const headers = await traceRequest(
@@ -172,14 +194,96 @@ describe('Plugin', () => {
         })
 
         it('uses the path from a singleton array in object headers', async () => {
-          const headers = await traceRequest({ ':method': 'POST', ':path': ['/users/123?view=compact'] }, span => {
+          const headers = await traceRequest({ ':method': ['POST'], ':path': ['/users/123?view=compact'] }, span => {
             assert.strictEqual(span.resource, 'POST /users/*')
             assert.match(span.meta['http.url'], /^http:\/\/localhost:\d+\/users\/123$/)
           })
+          assert.strictEqual(headers[':method'], 'POST')
           assert.strictEqual(headers[':path'], '/users/123?view=compact')
         })
 
         testAsteriskTarget('OPTIONS *')
+        testRawSingletonAccessor()
+
+        it('uses the default method and path with empty headers', async () => {
+          const headers = await traceRequest({}, { resource: 'GET /' })
+          assert.strictEqual(headers[':method'], 'GET')
+          assert.strictEqual(headers[':path'], '/')
+        })
+
+        it('injects trace context with an empty authorization header', async () => {
+          const headers = await traceRequest({ authorization: '' }, { resource: 'GET /' })
+          assert.strictEqual(headers.authorization, '')
+          assert.ok(headers['x-datadog-trace-id'])
+        })
+
+        it('lets Node coerce an object-valued method', async () => {
+          let method = 'GET'
+          const requestMethod = {
+            toString () {
+              const current = method
+              method = 'POST'
+              return current
+            },
+          }
+          const headers = await traceRequest({ ':method': requestMethod, ':path': '/users/123' })
+          assert.strictEqual(headers[':method'], 'GET')
+        })
+
+        for (const raw of [false, true]) {
+          const shape = raw ? 'raw' : 'object'
+          it(`uses a Buffer path in ${shape} headers`, async function () {
+            if (raw && !supportsRawHeaders) this.skip()
+
+            const path = Buffer.from('/users/123?view=compact')
+            const requestHeaders = raw ? [':path', path] : { ':path': path }
+            const headers = await traceRequest(requestHeaders, { resource: 'GET /users/*' })
+            assert.strictEqual(headers[':path'], '/users/123?view=compact')
+          })
+        }
+
+        it('uses the bare method for a Buffer with custom string conversion', async () => {
+          const path = Buffer.from('/other/456')
+          path.toString = () => '/users/123'
+          const headers = await traceRequest({ ':path': path }, { resource: 'GET' })
+          assert.strictEqual(headers[':path'], '/users/123')
+        })
+
+        it('lets Node stringify a Buffer with an overridden prototype method', async () => {
+          const path = Buffer.from('/users/123')
+          const toString = Buffer.prototype.toString
+          let wirePath = '/users/123'
+          Buffer.prototype.toString = function () {
+            if (this !== path) {
+              return Reflect.apply(toString, this, arguments)
+            }
+            const current = wirePath
+            wirePath = '/other/456'
+            return current
+          }
+
+          try {
+            const headers = await traceRequest({ ':path': path }, { resource: 'GET' })
+            assert.strictEqual(headers[':path'], '/users/123')
+          } finally {
+            Buffer.prototype.toString = toString
+          }
+        })
+
+        it('uses Node defaults for inherited and nonenumerable pseudo-headers', async () => {
+          const requestHeaders = Object.create({ ':path': '/users/123' })
+          Object.defineProperty(requestHeaders, ':method', { value: 'POST' })
+          const headers = await traceRequest(requestHeaders, { resource: 'GET /' })
+          assert.strictEqual(headers[':path'], '/')
+          assert.strictEqual(headers[':method'], 'GET')
+        })
+
+        it('uses the observed method for a proxied path', async () => {
+          const path = new Proxy(['/users/123'], {})
+          const headers = await traceRequest({ ':method': ['POST'], ':path': path }, { resource: 'POST' })
+          assert.strictEqual(headers[':path'], '/users/123')
+          assert.strictEqual(headers[':method'], 'POST')
+        })
 
         it('uses the method alone for a classic CONNECT request', done => {
           appListener = server(port => {
@@ -204,13 +308,25 @@ describe('Plugin', () => {
           })
 
           it('uses the method and path from raw headers', async () => {
+            let filterUrl
+            agent.reload('http2', {
+              server: false,
+              filter (url) {
+                filterUrl = url
+                return true
+              },
+            })
             const headers = await traceRequest(
               [':Method', 'POST', ':Path', '/users/123?view=compact', 'x-request', 'test'],
-              { resource: 'POST /users/*' }
+              span => {
+                assert.strictEqual(span.resource, 'POST /users/*')
+                assert.match(span.meta['http.url'], /^http:\/\/localhost:\d+\/users\/123$/)
+              }
             )
             assert.strictEqual(headers[':method'], 'POST')
             assert.strictEqual(headers[':path'], '/users/123?view=compact')
             assert.strictEqual(headers['x-request'], 'test')
+            assert.strictEqual(filterUrl, `http://${headers[':authority']}/`)
           })
 
           it('uses singleton arrays in raw pseudo-headers', async () => {
@@ -250,6 +366,57 @@ describe('Plugin', () => {
             assert.strictEqual(headers[':path'], '/')
             assert.strictEqual(headers[':protocol'], '1')
           })
+
+          it('uses the default path when Node coerces a Buffer protocol header', async () => {
+            const headers = await traceRequest(
+              [':method', 'CONNECT', ':protocol', Buffer.from('websocket')],
+              { resource: 'CONNECT /' },
+              { settings: { enableConnectProtocol: true } }
+            )
+            assert.strictEqual(headers[':path'], '/')
+            assert.strictEqual(headers[':protocol'], 'websocket')
+          })
+
+          it('uses the bare method when the raw path slot is an accessor', async () => {
+            function rawHeaders () {
+              const headers = [':method', 'POST', ':path', '/users/123']
+              let pathNumber = 1
+              Object.defineProperty(headers, 3, { get: () => `/users/${pathNumber++}` })
+              return headers
+            }
+
+            agent.reload('http2', { enabled: false })
+            const nativeHeaders = await traceRequest(rawHeaders())
+
+            agent.reload('http2', { server: false })
+            const headers = await traceRequest(rawHeaders(), { resource: 'POST' })
+            assert.strictEqual(headers[':path'], nativeHeaders[':path'])
+            assert.strictEqual(headers[':method'], 'POST')
+          })
+
+          it('uses the bare method when the raw header name is an accessor', async () => {
+            const requestHeaders = [':path', '/users/123']
+            Object.defineProperty(requestHeaders, 0, { get: () => ':path' })
+            const headers = await traceRequest(requestHeaders, { resource: 'GET' })
+            assert.strictEqual(headers[':path'], '/users/123')
+          })
+
+          it('uses the default path when a raw path value is missing', async () => {
+            const requestHeaders = [':method', 'POST', ':path']
+            requestHeaders.length = 4
+            const headers = await traceRequest(requestHeaders, { resource: 'POST /' })
+            assert.strictEqual(headers[':path'], '/')
+            assert.strictEqual(headers[':method'], 'POST')
+          })
+
+          it('uses the observed method when a raw path value is inherited', async () => {
+            const requestHeaders = [':method', 'POST', ':path']
+            requestHeaders.length = 4
+            Object.setPrototypeOf(requestHeaders, Object.create(Array.prototype, { 3: { value: '/users/123' } }))
+            const headers = await traceRequest(requestHeaders, { resource: 'POST' })
+            assert.strictEqual(headers[':path'], '/users/123')
+            assert.strictEqual(headers[':method'], 'POST')
+          })
         })
 
         it('keeps the query string out of the resource name', done => {
@@ -284,8 +451,9 @@ describe('Plugin', () => {
           })
         })
 
-        testAsteriskTarget('OPTIONS', 'url.full')
-        testAsteriskTarget('OPTIONS', 'url.full', 'user:secret@')
+        testAsteriskTarget('OPTIONS', 'GET', 'url.full')
+        testAsteriskTarget('OPTIONS', 'GET', 'url.full', 'user:secret@')
+        testRawSingletonAccessor()
       })
     })
   })
