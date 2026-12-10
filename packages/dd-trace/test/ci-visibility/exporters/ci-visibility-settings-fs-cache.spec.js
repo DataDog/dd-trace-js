@@ -16,7 +16,7 @@ const getConfig = require('../../../src/config')
 const { defaults: { hostname, port } } = require('../../../src/config/defaults')
 const { parseLibraryConfigurationResponse } =
   require('../../../src/ci-visibility/requests/get-library-configuration')
-const { buildCacheKey, getCachePath, getLockPath, withCache } =
+const { buildCacheKey, getCacheDir, getCachePath, getLockPath, withCache } =
   require('../../../src/ci-visibility/requests/fs-cache')
 const CiVisibilityExporter =
   require('../../../src/ci-visibility/exporters/ci-visibility-exporter')
@@ -97,8 +97,14 @@ function cacheKeyForConfiguration (exporter, testConfiguration) {
 
 function cleanup (exporter, testConfiguration) {
   const key = cacheKeyForConfiguration(exporter, testConfiguration)
-  try { fs.unlinkSync(getCachePath(key)) } catch { /* ignore */ }
-  try { fs.unlinkSync(getLockPath(key)) } catch { /* ignore */ }
+  const dir = getCacheDir()
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (name.startsWith(`dd-${key}.`) && (name.endsWith('.json') || name.endsWith('.lock'))) {
+        try { fs.unlinkSync(path.join(dir, name)) } catch { /* ignore */ }
+      }
+    }
+  } catch { /* ignore */ }
 }
 
 function makeExporter (testOptimization, exporterUrl = url) {

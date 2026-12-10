@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
+const path = require('node:path')
 const { promisify } = require('node:util')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
@@ -16,6 +17,7 @@ const {
 } = require('../../../src/ci-visibility/test-management/get-test-management-tests')
 const getConfig = require('../../../src/config')
 const {
+  getCacheDir,
   getCachePath,
   getLockPath,
 } = require('../../../src/ci-visibility/requests/fs-cache')
@@ -59,8 +61,14 @@ function cacheKeyForParams (params) {
 
 function cleanup (params) {
   const key = cacheKeyForParams(params)
-  try { fs.unlinkSync(getCachePath(key)) } catch { /* ignore */ }
-  try { fs.unlinkSync(getLockPath(key)) } catch { /* ignore */ }
+  const dir = getCacheDir()
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (name.startsWith(`dd-${key}.`) && (name.endsWith('.json') || name.endsWith('.lock'))) {
+        try { fs.unlinkSync(path.join(dir, name)) } catch { /* ignore */ }
+      }
+    }
+  } catch { /* ignore */ }
 }
 
 describe('get-test-management-tests', () => {
