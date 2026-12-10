@@ -30,7 +30,7 @@ class AgentlessExporter {
 
     try {
       // Agentless traffic carries the Datadog API key, so the intake is always an https endpoint
-      // derived from the site; never config.url (the agent's cleartext http) or the key leaks.
+      // derived from the site. The Agent URL can use cleartext HTTP.
       this._url = new URL(computeIntakeUrl(site))
     } catch (err) {
       log.error('Invalid site for agentless exporter. site=%s. Error: %s', site, err.message)

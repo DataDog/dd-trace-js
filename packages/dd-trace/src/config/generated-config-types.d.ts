@@ -6,6 +6,10 @@ export interface GeneratedConfig {
   _DD_TEST_PARALLELIZATION_ENABLED: boolean | undefined;
   _DD_TEST_PARALLELIZATION_METADATA_FILE: string | undefined;
   _DD_TRACE_METRICS_OTEL_FLUSH_INTERVAL: number;
+  agent: {
+    DD_TRACE_AGENT_PROTOCOL_VERSION: string;
+    DD_TRACE_AGENT_URL: URL;
+  };
   aiguard: {
     DD_AI_GUARD_ANALYZE_STREAM_RESPONSES_ENABLED: boolean;
     DD_AI_GUARD_BLOCK: boolean;
@@ -559,7 +563,6 @@ export interface GeneratedConfig {
     DD_TRACE_PROPAGATION_STYLE_EXTRACT: string[];
     DD_TRACE_PROPAGATION_STYLE_INJECT: string[];
   };
-  protocolVersion: string;
   remoteConfig: {
     DD_REMOTE_CONFIGURATION_ENABLED: boolean;
     pollInterval: number;
@@ -648,7 +651,6 @@ export interface GeneratedConfig {
     DD_TRACE_WEBSOCKET_MESSAGES_INHERIT_SAMPLING: boolean;
     DD_TRACE_WEBSOCKET_MESSAGES_SEPARATE_TRACES: boolean;
   };
-  url: string | URL;
   version: string | undefined;
   vertexai: {
     DD_VERTEXAI_SPAN_CHAR_LIMIT: number;
@@ -931,7 +933,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_AGENT_HOSTNAME: string;
   DD_TRACE_AGENT_PORT: string | number;
   DD_TRACE_AGENT_PROTOCOL_VERSION: string;
-  DD_TRACE_AGENT_URL: string | URL;
+  DD_TRACE_AGENT_URL: string;
   DD_TRACE_AI_ENABLED: boolean;
   DD_TRACE_AMQP10_ENABLED: boolean;
   DD_TRACE_AMQPLIB_ENABLED: boolean;
@@ -1211,7 +1213,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_TRPC_ENABLED: boolean;
   DD_TRACE_TYPESAFE_ENABLED: boolean;
   DD_TRACE_UNDICI_ENABLED: boolean;
-  DD_TRACE_URL: string | URL;
+  DD_TRACE_URL: string;
   DD_TRACE_URL_ENABLED: boolean;
   DD_TRACE_VITEST_ENABLED: boolean;
   DD_TRACE_VITEST_RUNNER_ENABLED: boolean;

@@ -429,12 +429,8 @@ class SpanStatsProcessor {
         DD_TRACE_STATS_COMPUTATION_ENABLED: enabled = false,
         interval = 10,
       } = {},
-      hostname,
-      port,
-      url,
-      env,
-      tags,
-      version: appVersion,
+      agent: { DD_TRACE_AGENT_URL: url }, hostname, port,
+      env, tags, version: appVersion,
       reportHostname,
       _DD_TRACE_METRICS_OTEL_FLUSH_INTERVAL: flushIntervalMs,
     } = config
@@ -473,7 +469,7 @@ class SpanStatsProcessor {
    * computed before the first answer carry no peer tags; while the Agent does not answer, the last answer applies.
    */
   #refreshPeerTagKeys () {
-    const { url } = this.#config
+    const url = this.#config.agent.DD_TRACE_AGENT_URL
     // Without an Agent URL, as in partial configurations built by benchmarks, there is no `/info` to read.
     if (!this.enabled || this.otlpExporter || this.#fetchingAgentInfo || !url) return
 

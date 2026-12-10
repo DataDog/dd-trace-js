@@ -48,7 +48,7 @@ class FlagEvaluationConsumer extends BaseFFEWriter {
   #onIdle
 
   /**
-   * @param {import('../../config/config-base')} config
+   * @param {{ url: URL, service?: string, env?: string, version?: string }} config
    * @param {FlagEvaluationRoute} [route]
    * @param {object} [callbacks] - Worker ownership callbacks
    * @param {(count: number) => void} [callbacks.onProcessed] - Release input credit after processing
@@ -57,12 +57,11 @@ class FlagEvaluationConsumer extends BaseFFEWriter {
    */
   constructor (config, route, { onProcessed, onDelivered, onIdle } = {}) {
     route ??= {
-      url: /** @type {URL} */ (config.url),
+      url: config.url,
       basePath: EVP_PROXY_PATH_V2,
     }
     const headers = route.headers ?? { [EVP_SUBDOMAIN_HEADER_NAME]: EVP_EVENT_PLATFORM_SUBDOMAIN }
     super({
-      config,
       interval: FLAG_EVALUATION_FLUSH_INTERVAL,
       agentUrl: route.url,
       endpoint: joinEVPProxyPath(route.basePath, FLAG_EVALUATION_ENDPOINT),
