@@ -22,7 +22,7 @@ const spanFinishCh = dc.channel('dd-trace:span:finish')
 const tagsUpdateCh = dc.channel('dd-trace:span:tags:update')
 
 function getActiveSpan () {
-  const store = storage('legacy').getStore()
+  const store = storage('legacy').getActivation()
   return store && store.span
 }
 
