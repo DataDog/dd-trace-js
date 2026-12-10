@@ -28,6 +28,8 @@ const EPOCH_DIRNAME = 'dd-epoch'
 const EPOCH_HEAD_FILENAME = 'head'
 const EPOCH_STEP_PREFIX = 'step.'
 const EPOCH_GEN_DIRNAME = 'dd-gen'
+const EPOCH_EMERGENCY_FLOOR_FILENAME = 'dd-epoch-floor'
+const MAX_EMERGENCY_FLOOR_BYTES = 64 * 1024
 const MAX_RETAINED_EPOCH_STEPS = 4
 const PRUNE_LOCK_PURPOSE = 'prune'
 const MAX_PRUNE_LOCK_RETRIES = 3
@@ -238,9 +240,22 @@ function getCiRunScope (env) {
   if (bitriseBuildSlug) {
     return `bitrise:${bitriseBuildSlug}`
   }
+  const droneBuildLink = readEnv('DRONE_BUILD_LINK')
+  const droneBuildNumber = readEnv('DRONE_BUILD_NUMBER')
+  if (droneBuildLink || droneBuildNumber) {
+    return `drone:${droneBuildLink || ''}:${droneBuildNumber || ''}`
+  }
+  const teamcityBuildId = readEnv('DATADOG_BUILD_ID') || readEnv('BUILD_URL')
+  if (readEnv('TEAMCITY_VERSION') && teamcityBuildId) {
+    return `teamcity:${teamcityBuildId}`
+  }
   const ddPipelineExecutionId = readEnv('DD_PIPELINE_EXECUTION_ID')
   if (ddPipelineExecutionId) {
     return `dd:${ddPipelineExecutionId}`
+  }
+  const codebuildBuildId = readEnv('CODEBUILD_BUILD_ARN') || readEnv('CODEBUILD_BUILD_ID')
+  if (codebuildBuildId) {
+    return `codebuild:${codebuildBuildId}`
   }
   return ''
 }
@@ -475,7 +490,14 @@ function parseEpochStepFloorMarkerFilename (name, expectedStep) {
  * @returns {{ key: string, gen: number } | undefined}
  */
 function parseCacheEntryName (name) {
-  if (!name.startsWith('dd-') || name === EPOCH_DIRNAME || name === EPOCH_GEN_DIRNAME) return
+  if (
+    !name.startsWith('dd-') ||
+    name === EPOCH_DIRNAME ||
+    name === EPOCH_GEN_DIRNAME ||
+    name === EPOCH_EMERGENCY_FLOOR_FILENAME
+  ) {
+    return
+  }
   let base = name
   const tmpIndex = base.indexOf('.tmp.')
   if (tmpIndex > 0) {
@@ -545,6 +567,16 @@ function readPrivateSubdirEntries (dirPath) {
  */
 function getEpochDir (dir) {
   return path.join(dir, EPOCH_DIRNAME)
+}
+
+/**
+ * Path of the top-level emergency monotonic floor file `dd-epoch-floor` used only when
+ * inode exhaustion prevents creating `dd-epoch/` while retiring abandoned fetch locks.
+ *
+ * @param {string} dir
+ */
+function getEmergencyFloorPath (dir) {
+  return path.join(dir, EPOCH_EMERGENCY_FLOOR_FILENAME)
 }
 
 /**
@@ -1192,6 +1224,100 @@ function readEpochStepFile (dir, step, entries, head) {
 }
 
 /**
+ * Reads the optional top-level emergency floor file (`dd-epoch-floor`) created when inode
+ * exhaustion prevented creating `dd-epoch/` while retiring abandoned fetch locks. Returns
+ * the highest valid monotonic floor record so concurrent appends can never roll back `currFloor`.
+ *
+ * @param {string} dir
+ * @returns {{
+ *   state: 'missing' | 'unreadable' | 'found',
+ *   currFloor?: number,
+ *   prevFloor?: number,
+ *   rotatedAt?: number,
+ * }}
+ */
+function readEmergencyFloor (dir) {
+  const floorPath = getEmergencyFloorPath(dir)
+  let raw
+  try {
+    const stats = fs.lstatSync(floorPath)
+    if (!stats.isFile() || stats.size > MAX_EMERGENCY_FLOOR_BYTES * 2) {
+      return { state: 'unreadable' }
+    }
+    raw = fs.readFileSync(floorPath, 'utf8')
+  } catch (err) {
+    if (err.code === 'ENOENT') return { state: 'missing' }
+    return { state: 'unreadable' }
+  }
+
+  let best
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const record = parseEpochStepRecord(trimmed)
+    if (!record || record.pending) continue
+    if (
+      !best ||
+      record.currFloor > best.currFloor ||
+      (
+        record.currFloor === best.currFloor &&
+        (
+          record.prevFloor < best.prevFloor ||
+          (record.prevFloor === best.prevFloor && record.rotatedAt > best.rotatedAt)
+        )
+      )
+    ) {
+      best = record
+    }
+  }
+  if (!best) return { state: 'unreadable' }
+  return {
+    state: 'found',
+    currFloor: best.currFloor,
+    prevFloor: best.prevFloor,
+    rotatedAt: best.rotatedAt,
+  }
+}
+
+/**
+ * Merges any higher floor recorded in `dd-epoch-floor` into the resolved `dd-epoch/` floor,
+ * failing closed if `dd-epoch-floor` is present but unreadable.
+ *
+ * @param {string} dir
+ * @param {{
+ *   step: number,
+ *   nextStep: number,
+ *   currFloor: number,
+ *   prevFloor: number,
+ *   rotatedAt: number,
+ *   needsSeal?: boolean,
+ * }} dirFloor
+ * @returns {{
+ *   step: number,
+ *   nextStep: number,
+ *   currFloor: number,
+ *   prevFloor: number,
+ *   rotatedAt: number,
+ *   needsSeal?: boolean,
+ *   fromEmergencyFloor?: boolean,
+ * } | undefined}
+ */
+function mergeEmergencyFloor (dir, dirFloor) {
+  const emergency = readEmergencyFloor(dir)
+  if (emergency.state === 'unreadable') return
+  if (emergency.state === 'found' && emergency.currFloor > dirFloor.currFloor) {
+    return {
+      ...dirFloor,
+      currFloor: emergency.currFloor,
+      prevFloor: emergency.prevFloor,
+      rotatedAt: emergency.rotatedAt,
+      fromEmergencyFloor: true,
+    }
+  }
+  return dirFloor
+}
+
+/**
  * Reads the latest valid exclusively committed directory-wide monotonic epoch floor step from
  * the isolated `dd-epoch/` subdirectory so lookups never scan unrelated cache entries, remain
  * O(1) even in large cache directories, and recover across missing/stale checkpoints and step gaps.
@@ -1208,6 +1334,7 @@ function readEpochStepFile (dir, step, entries, head) {
  *   prevFloor: number,
  *   rotatedAt: number,
  *   needsSeal?: boolean,
+ *   fromEmergencyFloor?: boolean,
  * } | undefined}
  */
 function readDirFloor (dir) {
@@ -1242,7 +1369,7 @@ function readDirFloor (dir) {
   }
 
   if (stepSet.size === 0) {
-    return { step: 0, nextStep: 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
+    return mergeEmergencyFloor(dir, { step: 0, nextStep: 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 })
   }
 
   if (skipRanges.length > 1) {
@@ -1310,10 +1437,12 @@ function readDirFloor (dir) {
       if (headNeedsUpdate) {
         writeEpochHead(dir, floor)
       }
-      if (skipRanges.length > 0 && floor.nextStep > floor.step + 1) {
-        return trySealResolvedFloor(dir, floor)
+      const merged = mergeEmergencyFloor(dir, floor)
+      if (!merged) return
+      if (skipRanges.length > 0 && merged.nextStep > merged.step + 1) {
+        return trySealResolvedFloor(dir, merged)
       }
-      return floor
+      return merged
     }
     if (entry.state === 'abandoned') {
       if (runHigh === undefined) {
@@ -1337,7 +1466,14 @@ function readDirFloor (dir) {
     persistAbandonedSkipRuns(dir, verifiedRuns)
   }
 
-  const floor0 = { step: 0, nextStep: latestStep + 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
+  const floor0 = mergeEmergencyFloor(dir, {
+    step: 0,
+    nextStep: latestStep + 1,
+    currFloor: 0,
+    prevFloor: 0,
+    rotatedAt: 0,
+  })
+  if (!floor0) return
   if (skipRanges.length > 0 && floor0.nextStep > 1) {
     return trySealResolvedFloor(dir, floor0)
   }
@@ -1386,6 +1522,7 @@ function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
         committed.step < step ||
         (
           committed.currFloor > 0 &&
+          !committed.fromEmergencyFloor &&
           !ensureEpochStepFloorMarker(
             dir,
             committed.step,
@@ -1454,6 +1591,7 @@ function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
         committed.step < step ||
         (
           committed.currFloor > 0 &&
+          !committed.fromEmergencyFloor &&
           !ensureEpochStepFloorMarker(
             dir,
             committed.step,
@@ -2125,10 +2263,204 @@ function pruneExpiredCacheFile (dir, name, filePath, { isRecovery = false, onSpa
 }
 
 /**
+ * Rewrites the already-verified shared lock inode in place without following symlinks and
+ * flushes the new contents before the inode is linked to a floor artifact.
+ *
+ * @param {string} filePath
+ * @param {fs.Stats} origStats
+ * @param {string} payload
+ */
+function writeOwnedLockInode (filePath, origStats, payload) {
+  const openFlags = fs.constants.O_RDWR | (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0)
+  let fd
+  try {
+    fd = fs.openSync(filePath, openFlags)
+    const fstats = fs.fstatSync(fd)
+    if (
+      !fstats.isFile() ||
+      (process.platform !== 'win32' && (fstats.dev !== origStats.dev || fstats.ino !== origStats.ino))
+    ) {
+      return false
+    }
+    writeAllSync(fd, payload)
+    fs.ftruncateSync(fd, Buffer.byteLength(payload, 'utf8'))
+    fs.fsyncSync(fd)
+    return true
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Retires `expectedGen` under inode exhaustion by advancing the directory-wide monotonic floor
+ * without allocating any new inodes: hardlinks the already-owned abandoned lock inode to the
+ * next immutable `dd-epoch/step.<n>` (and its create-only floor marker) when `dd-epoch/` exists,
+ * or to the top-level `dd-epoch-floor` fallback when `dd-epoch/` itself cannot be created.
+ *
+ * @param {string} dir
+ * @param {string} lockPath
+ * @param {string} takeoverPath
+ * @param {fs.Stats} origStats
+ * @param {string} cacheKey
+ * @param {number} expectedGen
+ * @param {string} reclaimToken
+ * @param {number} reclaimDeadline
+ */
+function retireGenerationViaFloorHardlink (
+  dir,
+  lockPath,
+  takeoverPath,
+  origStats,
+  cacheKey,
+  expectedGen,
+  reclaimToken,
+  reclaimDeadline
+) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ownership = inspectOwnedLock(lockPath, reclaimToken, TAKEOVER_LOCK_TIMEOUT_MS)
+    if (ownership.state !== 'owned' || ownership.nearExpiry || monotonicNowMs() >= reclaimDeadline) {
+      return false
+    }
+    const epoch = resolveKeyEpoch(dir, cacheKey)
+    if (!epoch) return false
+    if (epoch.activeGen > expectedGen) return true
+
+    const floor = readDirFloor(dir)
+    if (!floor) return false
+    if (floor.currFloor > expectedGen) {
+      const refreshed = resolveKeyEpoch(dir, cacheKey)
+      return Boolean(refreshed && refreshed.activeGen > expectedGen)
+    }
+
+    const newCurrFloor = Math.max(floor.currFloor, expectedGen) + 1
+    if (newCurrFloor > Number.MAX_SAFE_INTEGER) return false
+    const newPrevFloor = floor.currFloor
+    const newRotatedAt = Date.now()
+
+    if (ensurePrivateSubdir(getEpochDir(dir))) {
+      const step = floor.nextStep
+      if (step > Number.MAX_SAFE_INTEGER) return false
+      const payload = JSON.stringify({
+        token: reclaimToken,
+        purpose: PRUNE_LOCK_PURPOSE,
+        pid: process.pid,
+        host: HOST_ID,
+        bootId: BOOT_ID,
+        ns: PID_NS_ID,
+        timestamp: newRotatedAt,
+        step,
+        currFloor: newCurrFloor,
+        prevFloor: newPrevFloor,
+        rotatedAt: newRotatedAt,
+      })
+      if (!writeOwnedLockInode(takeoverPath, origStats, payload)) return false
+      const preLinkOwnership = inspectOwnedLock(lockPath, reclaimToken, TAKEOVER_LOCK_TIMEOUT_MS)
+      if (preLinkOwnership.state !== 'owned' || preLinkOwnership.nearExpiry || monotonicNowMs() >= reclaimDeadline) {
+        return false
+      }
+      const stepPath = getEpochStepPath(dir, step)
+      try {
+        fs.linkSync(takeoverPath, stepPath)
+      } catch (err) {
+        if (err.code === 'EEXIST') continue
+        return false
+      }
+      // Once linked to stepPath, this inode is an immutable committed epoch step; never rewrite it.
+      try {
+        fs.linkSync(takeoverPath, getEpochStepFloorPath(dir, step, newCurrFloor, newPrevFloor, newRotatedAt))
+      } catch {
+        // Best-effort zero-inode floor marker
+      }
+      writeEpochHead(dir, {
+        step,
+        nextStep: step + 1,
+        currFloor: newCurrFloor,
+        prevFloor: newPrevFloor,
+        rotatedAt: newRotatedAt,
+      })
+      const updated = resolveKeyEpoch(dir, cacheKey)
+      return Boolean(updated && updated.activeGen > expectedGen)
+    }
+
+    const emergencyFloorPath = getEmergencyFloorPath(dir)
+    const emergency = readEmergencyFloor(dir)
+    if (emergency.state === 'unreadable') return false
+    if (emergency.state === 'missing') {
+      const payload = `${JSON.stringify({
+        token: reclaimToken,
+        purpose: PRUNE_LOCK_PURPOSE,
+        pid: process.pid,
+        host: HOST_ID,
+        bootId: BOOT_ID,
+        ns: PID_NS_ID,
+        timestamp: newRotatedAt,
+        step: 1,
+        currFloor: newCurrFloor,
+        prevFloor: newPrevFloor,
+        rotatedAt: newRotatedAt,
+      })}\n`
+      if (!writeOwnedLockInode(takeoverPath, origStats, payload)) return false
+      const preLinkOwnership = inspectOwnedLock(lockPath, reclaimToken, TAKEOVER_LOCK_TIMEOUT_MS)
+      if (preLinkOwnership.state !== 'owned' || preLinkOwnership.nearExpiry || monotonicNowMs() >= reclaimDeadline) {
+        return false
+      }
+      try {
+        fs.linkSync(takeoverPath, emergencyFloorPath)
+      } catch (err) {
+        if (err.code === 'EEXIST') continue
+        return false
+      }
+      const updated = resolveKeyEpoch(dir, cacheKey)
+      return Boolean(updated && updated.activeGen > expectedGen)
+    }
+
+    const appendLine = `\n${JSON.stringify({
+      step: 1,
+      currFloor: newCurrFloor,
+      prevFloor: newPrevFloor,
+      rotatedAt: newRotatedAt,
+    })}\n`
+    const openFlags = (
+      fs.constants.O_WRONLY |
+      fs.constants.O_APPEND |
+      (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0)
+    )
+    let fd
+    try {
+      const stats = fs.lstatSync(emergencyFloorPath)
+      if (!stats.isFile() || stats.size + Buffer.byteLength(appendLine, 'utf8') > MAX_EMERGENCY_FLOOR_BYTES) {
+        return false
+      }
+      fd = fs.openSync(emergencyFloorPath, openFlags)
+      const fstats = fs.fstatSync(fd)
+      if (!fstats.isFile() || monotonicNowMs() >= reclaimDeadline) {
+        return false
+      }
+      writeAllSync(fd, appendLine)
+      fs.fsyncSync(fd)
+    } catch {
+      return false
+    } finally {
+      if (fd !== undefined) {
+        try { fs.closeSync(fd) } catch { /* ignore */ }
+      }
+    }
+    const updated = resolveKeyEpoch(dir, cacheKey)
+    return Boolean(updated && updated.activeGen > expectedGen)
+  }
+  return false
+}
+
+/**
  * Exclusively reclaims an abandoned fetch lock under inode exhaustion without allocating any
  * new inodes by atomically hardlinking `lockPath` to the next generation-numbered takeover
  * marker, verifying the linked inode still matches the exact abandoned fetch lock, overwriting
- * the shared inode with an owned prune-lock payload, and unlinking `lockPath` then the marker.
+ * the shared inode with an owned prune-lock payload, retiring `parsed.gen` via the directory
+ * floor if still active, and unlinking `lockPath` then the marker.
  *
  * @param {string} dir
  * @param {string} lockPath
@@ -2202,7 +2534,8 @@ function reclaimAbandonedLockViaHardlink (dir, lockPath, parsed, expectedStaleId
     linkedLock.state !== 'stale' ||
     linkedLock.staleId !== expectedStaleId ||
     linkedLock.purpose !== undefined ||
-    readCacheFile(dir, parsed.key, parsed.gen, CACHE_TTL_MS).state === 'hit'
+    readCacheFile(dir, parsed.key, parsed.gen, CACHE_TTL_MS).state === 'hit' ||
+    !resolveKeyEpoch(dir, parsed.key)
   ) {
     cleanupTakeoverLink()
     return false
@@ -2211,25 +2544,39 @@ function reclaimAbandonedLockViaHardlink (dir, lockPath, parsed, expectedStaleId
   const reclaimToken = randomUUID()
   const reclaimPayload = serializeLock(reclaimToken, PRUNE_LOCK_PURPOSE)
   const reclaimDeadline = monotonicNowMs() + TAKEOVER_WRITE_WINDOW_MS
-  const openFlags = fs.constants.O_RDWR | (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0)
-  let fd
-  try {
-    fd = fs.openSync(takeoverPath, openFlags)
-    writeAllSync(fd, reclaimPayload)
-    fs.ftruncateSync(fd, Buffer.byteLength(reclaimPayload, 'utf8'))
-  } catch {
+  if (!writeOwnedLockInode(takeoverPath, origStats, reclaimPayload)) {
     cleanupTakeoverLink()
     return false
-  } finally {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd) } catch { /* ignore */ }
-    }
   }
 
   let removed = false
   try {
+    const epoch = resolveKeyEpoch(dir, parsed.key)
+    if (!epoch) return false
+    if (
+      epoch.activeGen <= parsed.gen &&
+      !retireGenerationViaFloorHardlink(
+        dir,
+        lockPath,
+        takeoverPath,
+        origStats,
+        parsed.key,
+        parsed.gen,
+        reclaimToken,
+        reclaimDeadline
+      )
+    ) {
+      return false
+    }
+    const postEpoch = resolveKeyEpoch(dir, parsed.key)
     const ownership = inspectOwnedLock(lockPath, reclaimToken, TAKEOVER_LOCK_TIMEOUT_MS)
-    if (ownership.state === 'owned' && !ownership.nearExpiry && monotonicNowMs() < reclaimDeadline) {
+    if (
+      postEpoch &&
+      postEpoch.activeGen > parsed.gen &&
+      ownership.state === 'owned' &&
+      !ownership.nearExpiry &&
+      monotonicNowMs() < reclaimDeadline
+    ) {
       fs.unlinkSync(lockPath)
       removed = true
     }
@@ -2308,9 +2655,11 @@ function pruneStaleLockFile (lockPath, { isRecovery = false, allowRecentStale = 
         ) {
           return false
         }
-        const diskFullBeforeAdvance = diskFullErrorCount
-        if (advanceCacheGen(dir, parsed.key, parsed.gen) === undefined) {
-          return diskFullErrorCount > diskFullBeforeAdvance ? 'disk-full' : false
+        if (epoch.activeGen === parsed.gen || !isRecovery) {
+          const diskFullBeforeAdvance = diskFullErrorCount
+          if (advanceCacheGen(dir, parsed.key, parsed.gen) === undefined) {
+            return diskFullErrorCount > diskFullBeforeAdvance ? 'disk-full' : false
+          }
         }
       }
       if (monotonicNowMs() >= takeoverDeadline) {
@@ -2355,9 +2704,9 @@ function pruneStaleLockFile (lockPath, { isRecovery = false, allowRecentStale = 
     }
   }
 
-  // 2. Active-generation (or unknown-epoch during pending-step ENOSPC) abandoned fetch locks:
-  //    reclaim exclusively via zero-inode hardlink takeover so live locks are never touched.
-  if (inspected.purpose !== undefined) {
+  // 2. Active-generation abandoned fetch locks: reclaim exclusively via zero-inode hardlink
+  //    takeover and retire the generation via the directory floor before unlinking.
+  if (!initialEpoch || inspected.purpose !== undefined) {
     return false
   }
   return reclaimAbandonedLockViaHardlink(dir, lockPath, parsed, inspected.staleId)
@@ -2433,6 +2782,7 @@ function retireObsoleteEpochMarkers (dir, entries, removedNames, now) {
       !name.startsWith('dd-') ||
       name === EPOCH_DIRNAME ||
       name === EPOCH_GEN_DIRNAME ||
+      name === EPOCH_EMERGENCY_FLOOR_FILENAME ||
       removedNames.has(name)
     ) {
       continue
@@ -2585,6 +2935,7 @@ function retireObsoleteEpochMarkers (dir, entries, removedNames, now) {
     immediate.length > 0 &&
     (
       floor.currFloor <= 0 ||
+      floor.fromEmergencyFloor ||
       ensureEpochStepFloorMarker(dir, floor.step, floor.currFloor, floor.prevFloor, floor.rotatedAt)
     )
   ) {
@@ -2676,7 +3027,7 @@ function pruneOldEpochArtifacts (dir) {
   }
 
   const floor = readDirFloor(dir)
-  if (!floor || floor.needsSeal || floor.nextStep !== floor.step + 1) {
+  if (!floor || floor.needsSeal || floor.fromEmergencyFloor || floor.nextStep !== floor.step + 1) {
     return false
   }
   const minRetainedStep = floor.step - MAX_RETAINED_EPOCH_STEPS + 1
@@ -2792,7 +3143,12 @@ function pruneCacheDir (dir, { isRecovery = false } = {}) {
 
     const entries = fs.readdirSync(dir)
     const prunableEntries = entries.filter(
-      name => name.startsWith('dd-') && name !== EPOCH_DIRNAME && name !== EPOCH_GEN_DIRNAME
+      name => (
+        name.startsWith('dd-') &&
+        name !== EPOCH_DIRNAME &&
+        name !== EPOCH_GEN_DIRNAME &&
+        name !== EPOCH_EMERGENCY_FLOOR_FILENAME
+      )
     )
     const removedNames = new Set()
     const limit = Math.min(prunableEntries.length, MAX_PRUNE_ENTRIES)
@@ -2874,6 +3230,9 @@ function pruneCacheDir (dir, { isRecovery = false } = {}) {
     }
 
     runPruneBatch([...locklessBatch, ...jsonBatch], false)
+    if (isRecovery && !reclaimed && pruneOldEpochArtifacts(dir)) {
+      reclaimed = true
+    }
     runPruneBatch(lockBatch, isRecovery && !reclaimed)
     if (!isRecovery) {
       const rotationResult = retireObsoleteEpochMarkers(dir, entries, removedNames, now)

@@ -371,7 +371,72 @@ describe('ci-visibility/requests/fs-cache', () => {
       )
       assert.strictEqual(fsCache.getCiRunScope({ APPVEYOR_BUILD_ID: 'av-1' }), 'appveyor:av-1')
       assert.strictEqual(fsCache.getCiRunScope({ BITRISE_BUILD_SLUG: 'br-1' }), 'bitrise:br-1')
+      assert.strictEqual(
+        fsCache.getCiRunScope({
+          CI: 'true',
+          DRONE: 'true',
+          DRONE_BUILD_LINK: 'https://drone.company.com/org/repo/42',
+          DRONE_BUILD_NUMBER: '42',
+        }),
+        'drone:https://drone.company.com/org/repo/42:42'
+      )
+      assert.strictEqual(
+        fsCache.getCiRunScope({ DRONE_BUILD_LINK: 'https://drone.company.com/org/repo/43' }),
+        'drone:https://drone.company.com/org/repo/43:'
+      )
+      assert.strictEqual(fsCache.getCiRunScope({ DRONE_BUILD_NUMBER: '44' }), 'drone::44')
+      assert.notStrictEqual(
+        fsCache.getCiRunScope({
+          CI: 'true',
+          DRONE: 'true',
+          DRONE_BUILD_LINK: 'https://drone.company.com/org/repo/42',
+          DRONE_BUILD_NUMBER: '42',
+        }),
+        fsCache.getCiRunScope({
+          CI: 'true',
+          DRONE: 'true',
+          DRONE_BUILD_LINK: 'https://drone.company.com/org/repo/43',
+          DRONE_BUILD_NUMBER: '43',
+        })
+      )
+      assert.strictEqual(
+        fsCache.getCiRunScope({
+          TEAMCITY_VERSION: '2022.10',
+          DATADOG_BUILD_ID: 'tc-dd-1',
+          BUILD_URL: 'https://teamcity.example/viewLog.html?buildId=10',
+        }),
+        'teamcity:tc-dd-1'
+      )
+      assert.strictEqual(
+        fsCache.getCiRunScope({
+          TEAMCITY_VERSION: '2022.10',
+          BUILD_URL: 'https://teamcity.example/viewLog.html?buildId=11',
+        }),
+        'teamcity:https://teamcity.example/viewLog.html?buildId=11'
+      )
+      assert.strictEqual(
+        fsCache.getCiRunScope({ BUILD_URL: 'https://teamcity.example/viewLog.html?buildId=11' }),
+        ''
+      )
       assert.strictEqual(fsCache.getCiRunScope({ DD_PIPELINE_EXECUTION_ID: 'dd-1' }), 'dd:dd-1')
+      assert.strictEqual(
+        fsCache.getCiRunScope({
+          DD_PIPELINE_EXECUTION_ID: 'dd-1',
+          CODEBUILD_BUILD_ARN: 'arn:aws:codebuild:us-east-1:123:build/proj:abc',
+        }),
+        'dd:dd-1'
+      )
+      assert.strictEqual(
+        fsCache.getCiRunScope({
+          CODEBUILD_BUILD_ARN: 'arn:aws:codebuild:us-east-1:123:build/proj:abc',
+          CODEBUILD_BUILD_ID: 'proj:abc',
+        }),
+        'codebuild:arn:aws:codebuild:us-east-1:123:build/proj:abc'
+      )
+      assert.strictEqual(
+        fsCache.getCiRunScope({ CODEBUILD_BUILD_ID: 'proj:def' }),
+        'codebuild:proj:def'
+      )
     })
 
     it('builds API request cache scope with hashed API key only when not using EVP proxy', () => {
@@ -2062,11 +2127,29 @@ describe('ci-visibility/requests/fs-cache', () => {
           }
           return res
         },
+        renameSync: (src, dst) => {
+          let freesInode = false
+          if (typeof dst === 'string' && dst.startsWith(cacheDirHolder.dir)) {
+            try {
+              const srcStat = realFs.lstatSync(src)
+              const dstStat = realFs.lstatSync(dst)
+              freesInode = dstStat.isFile() && dstStat.nlink <= 1 && dstStat.ino !== srcStat.ino
+            } catch {
+              freesInode = false
+            }
+          }
+          const res = realFs.renameSync(src, dst)
+          if (freesInode) {
+            freeInodes++
+          }
+          return res
+        },
       })
 
       // Case 1: abandoned fetch locks are the ONLY reclaimable entries under 0 free inodes ->
-      // recovery reclaims them via zero-inode hardlink takeover and resumes caching, while
-      // leaving active locks and stale locks backing valid cache hits intact
+      // recovery retires gen 0 via the zero-inode emergency floor, frees net inodes from the
+      // remaining abandoned locks, resumes caching at gen 1, leaves active locks and stale locks
+      // backing valid cache hits intact, and prevents a resumed original owner from overwriting gen 1
       const fsCache1 = loadFsCache({ fs: makeInodeFs() })
       const cacheDir = fsCache1.getCacheDir()
       cacheDirHolder.dir = cacheDir
@@ -2076,10 +2159,15 @@ describe('ci-visibility/requests/fs-cache', () => {
       const staleSec = staleTs / 1000
       const abandonedLock1 = path.join(cacheDir, 'dd-abandoned-only-1.lock')
       const abandonedLock2 = path.join(cacheDir, 'dd-abandoned-only-2.lock')
+      const abandonedLock3 = path.join(cacheDir, 'dd-abandoned-only-3.lock')
       const activeLock = path.join(cacheDir, 'dd-active-lock-stays.lock')
       const hitBackedLock = path.join(cacheDir, 'dd-hit-backed-stale.lock')
 
-      for (const [lockPath, token] of [[abandonedLock1, 'dead-1'], [abandonedLock2, 'dead-2']]) {
+      for (const [lockPath, token] of [
+        [abandonedLock1, 'dead-1'],
+        [abandonedLock2, 'dead-2'],
+        [abandonedLock3, 'dead-3'],
+      ]) {
         realFs.writeFileSync(lockPath, JSON.stringify({
           token,
           pid: process.pid,
@@ -2119,19 +2207,33 @@ describe('ci-visibility/requests/fs-cache', () => {
       sinon.assert.calledOnceWithExactly(done1, null, { resumed: true })
       assert.strictEqual(realFs.existsSync(abandonedLock1), false)
       assert.strictEqual(realFs.existsSync(abandonedLock2), false)
+      assert.strictEqual(realFs.existsSync(abandonedLock3), false)
       assert.strictEqual(realFs.existsSync(activeLock), true)
       assert.strictEqual(realFs.existsSync(hitBackedLock), true)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, 'dd-epoch-floor')), true)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, 'dd-abandoned-only-1.g1.json')), true)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, 'dd-abandoned-only-1.json')), false)
       assert.deepStrictEqual(fsCache1.readFromCache('abandoned-only-1'), { data: { resumed: true } })
+      assert.deepStrictEqual(fsCache1.readFromCache('hit-backed-stale'), { data: { preserved: true } })
       assert.deepStrictEqual(
         realFs.readdirSync(cacheDir).filter(name => name.includes('.takeover.')),
         []
       )
 
+      // Simulate the paused original owner of abandonedLock1 resuming right after its final
+      // resolveActiveLeaseWriteGen check and publishing to gen 0 -> cannot overwrite gen 1
+      realFs.writeFileSync(
+        path.join(cacheDir, 'dd-abandoned-only-1.json'),
+        JSON.stringify({ timestamp: Date.now(), data: { staleOriginal: true } }),
+        'utf8'
+      )
+      assert.deepStrictEqual(fsCache1.readFromCache('abandoned-only-1'), { data: { resumed: true } })
+
       // Case 2: stalled reclaimer pauses right before linkSync while the abandoned lock is
       // replaced by a live worker -> reclaimer detects the replacement lock, removes only its
       // own takeover hardlink, and leaves the live replacement lock intact
       const replacedKey = 'abandoned-lock-replaced-before-link'
-      const replacedLockPath = path.join(cacheDir, `dd-${replacedKey}.lock`)
+      const replacedLockPath = path.join(cacheDir, `dd-${replacedKey}.g1.lock`)
       realFs.writeFileSync(replacedLockPath, JSON.stringify({
         token: 'old-abandoned-owner',
         pid: process.pid,
@@ -2175,6 +2277,146 @@ describe('ci-visibility/requests/fs-cache', () => {
         realFs.readdirSync(cacheDir).filter(name => name.includes('.takeover.')),
         []
       )
+
+      // Case 3: second inode-exhaustion round while dd-epoch-floor already exists at currFloor 1
+      // and dd-epoch/ still cannot be created -> appends currFloor 2 to dd-epoch-floor with zero
+      // new inodes, frees both abandoned gen 1 locks, caches at gen 2, and blocks gen 1 overwrite
+      realFs.unlinkSync(replacedLockPath)
+      const round2Lock1 = path.join(cacheDir, 'dd-round2-1.g1.lock')
+      const round2Lock2 = path.join(cacheDir, 'dd-round2-2.g1.lock')
+      for (const [lockPath, token] of [[round2Lock1, 'r2-dead-1'], [round2Lock2, 'r2-dead-2']]) {
+        realFs.writeFileSync(lockPath, JSON.stringify({
+          token,
+          pid: process.pid,
+          host: 'other-host',
+          timestamp: staleTs,
+        }), 'utf8')
+        realFs.utimesSync(lockPath, staleSec, staleSec)
+      }
+
+      freeInodes = 0
+      const fsCache3 = loadFsCache({ fs: makeInodeFs() })
+      const fetch3 = sinon.spy((cacheKey, done) => {
+        fsCache3.writeToCache(cacheKey, { round: 2 })
+        done(null, { round: 2 })
+      })
+      const done3 = sinon.spy()
+      fsCache3.withCache('round2-1', fetch3, done3)
+
+      sinon.assert.calledOnce(fetch3)
+      sinon.assert.calledOnceWithExactly(done3, null, { round: 2 })
+      assert.strictEqual(realFs.existsSync(round2Lock1), false)
+      assert.strictEqual(realFs.existsSync(round2Lock2), false)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, 'dd-round2-1.g2.json')), true)
+      realFs.writeFileSync(
+        path.join(cacheDir, 'dd-round2-1.g1.json'),
+        JSON.stringify({ timestamp: Date.now(), data: { staleRound1: true } }),
+        'utf8'
+      )
+      assert.deepStrictEqual(fsCache3.readFromCache('round2-1'), { data: { round: 2 } })
+
+      // Case 4: once inodes return and normal floor rotation commits dd-epoch/step.1 above
+      // dd-epoch-floor, dd-epoch/ supersedes dd-epoch-floor cleanly
+      freeInodes = 100
+      realFs.unlinkSync(activeLock)
+      realFs.unlinkSync(hitBackedLock)
+      const markerKeyDir = path.join(cacheDir, 'dd-gen', 'retired-after-emergency')
+      realFs.mkdirSync(markerKeyDir, { recursive: true, mode: 0o700 })
+      const oldMarkerPath = path.join(markerKeyDir, '2')
+      realFs.writeFileSync(oldMarkerPath, '', { mode: 0o600 })
+      const oldMarkerSec = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      realFs.utimesSync(oldMarkerPath, oldMarkerSec, oldMarkerSec)
+      clock.tick(65 * 60 * 1000)
+      const fsCache4 = loadFsCache({ fs: makeInodeFs() })
+      fsCache4.writeToCache('promote-emergency-floor', { promoted: true })
+      assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.1')), true)
+      const promotedStep = JSON.parse(realFs.readFileSync(epochPath(cacheDir, 'step.1'), 'utf8'))
+      assert.strictEqual(promotedStep.currFloor, 3)
+
+      // Case 5: when dd-epoch/ already exists under 0 free inodes, recovery advances the floor
+      // via zero-inode hardlink directly into dd-epoch/step.2 and its create-only floor marker
+      const staleTs5 = Date.now() - 240_000
+      const staleSec5 = staleTs5 / 1000
+      const epochDirLocks = [
+        path.join(cacheDir, 'dd-epoch-dir-1.g3.lock'),
+        path.join(cacheDir, 'dd-epoch-dir-2.g3.lock'),
+        path.join(cacheDir, 'dd-epoch-dir-3.g3.lock'),
+      ]
+      for (const [idx, lockPath] of epochDirLocks.entries()) {
+        realFs.writeFileSync(lockPath, JSON.stringify({
+          token: `ed-dead-${idx}`,
+          pid: process.pid,
+          host: 'other-host',
+          timestamp: staleTs5,
+        }), 'utf8')
+        realFs.utimesSync(lockPath, staleSec5, staleSec5)
+      }
+
+      freeInodes = 0
+      const fsCache5 = loadFsCache({ fs: makeInodeFs() })
+      const fetch5 = sinon.spy((cacheKey, done) => {
+        fsCache5.writeToCache(cacheKey, { gen: 4 })
+        done(null, { gen: 4 })
+      })
+      const done5 = sinon.spy()
+      fsCache5.withCache('epoch-dir-1', fetch5, done5)
+
+      sinon.assert.calledOnce(fetch5)
+      sinon.assert.calledOnceWithExactly(done5, null, { gen: 4 })
+      for (const lockPath of epochDirLocks) {
+        assert.strictEqual(realFs.existsSync(lockPath), false)
+      }
+      assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.2')), true)
+      const step2 = JSON.parse(realFs.readFileSync(epochPath(cacheDir, 'step.2'), 'utf8'))
+      assert.strictEqual(step2.currFloor, 4)
+      assert.strictEqual(
+        realFs.existsSync(epochPath(cacheDir, `step.2.floor.4.3.${step2.rotatedAt}`)),
+        true
+      )
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, 'dd-epoch-dir-1.g4.json')), true)
+      realFs.writeFileSync(
+        path.join(cacheDir, 'dd-epoch-dir-1.g3.json'),
+        JSON.stringify({ timestamp: Date.now(), data: { staleGen3: true } }),
+        'utf8'
+      )
+      assert.deepStrictEqual(fsCache5.readFromCache('epoch-dir-1'), { data: { gen: 4 } })
+
+      // Case 6: fail-closed when floor retirement itself fails -> active-gen lock is NOT removed
+      const failLock = path.join(cacheDir, 'dd-retire-fail.g4.lock')
+      realFs.writeFileSync(failLock, JSON.stringify({
+        token: 'dead-unretirable',
+        pid: process.pid,
+        host: 'other-host',
+        timestamp: staleTs5,
+      }), 'utf8')
+      realFs.utimesSync(failLock, staleSec5, staleSec5)
+
+      freeInodes = 0
+      const baseFs6 = makeInodeFs()
+      const fsCache6 = loadFsCache({
+        fs: {
+          ...baseFs6,
+          linkSync: (src, dst) => {
+            if (typeof dst === 'string' && dst.includes(`${path.sep}dd-epoch${path.sep}step.`)) {
+              throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' })
+            }
+            return realFs.linkSync(src, dst)
+          },
+        },
+      })
+      const fetch6 = sinon.spy((k, done) => done(null, { bypass: true }))
+      const done6 = sinon.spy()
+      fsCache6.withCache('retire-fail', fetch6, done6)
+
+      assert.strictEqual(realFs.existsSync(failLock), true)
+      assert.deepStrictEqual(
+        realFs.readdirSync(cacheDir).filter(name => name.includes('.takeover.')),
+        []
+      )
+
+      // Corrupt dd-epoch-floor fails closed rather than dropping currFloor back to 0
+      realFs.writeFileSync(path.join(cacheDir, 'dd-epoch-floor'), 'not-valid-json\n', 'utf8')
+      assert.strictEqual(fsCache6.readFromCache('epoch-dir-1'), undefined)
     })
 
     it('reclaims expired cache blocks behind abandoned stale locks under ENOSPC', function () {
