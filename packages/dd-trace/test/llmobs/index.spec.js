@@ -52,7 +52,7 @@ describe('module', () => {
 
   /** @param {import('../../src/config/config-base')} config */
   function enable (config) {
-    llmobsModule.enable({ agent: {}, serviceIdentity: {}, ...config })
+    llmobsModule.enable({ agent: {}, resource: {}, ...config })
   }
 
   function loadLlmobsModuleOnVercel () {

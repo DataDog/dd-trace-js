@@ -37,7 +37,7 @@ class Experiments {
 
   constructor (config, llmobs) {
     this.#config = config
-    this.#llmobs = config.llmobs?.DD_LLMOBS_ML_APP || config.serviceIdentity.DD_SERVICE ? llmobs : undefined
+    this.#llmobs = config.llmobs?.DD_LLMOBS_ML_APP || config.resource.DD_SERVICE ? llmobs : undefined
     this.#projectName = config.llmobs?.DD_LLMOBS_PROJECT_NAME || DEFAULT_PROJECT_NAME
     this.#client = this.#clientForProject(this.#projectName)
   }

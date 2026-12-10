@@ -24,7 +24,7 @@ const processor = new DataStreamsProcessor({
   dsmEnabled,
   dataStreams: { DD_DATA_STREAMS_ENABLED: dsmEnabled },
   service,
-  serviceIdentity: { DD_SERVICE: service },
+  resource: { DD_SERVICE: service },
   env: 'bench-env',
   flushInterval,
   flush: { DD_TRACE_FLUSH_INTERVAL: flushInterval },

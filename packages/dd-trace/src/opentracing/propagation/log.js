@@ -27,8 +27,8 @@ class LogPropagator {
       dd.span_id = spanContext.toSpanId()
       hasField = true
     }
-    if (this._config.serviceIdentity.DD_SERVICE) {
-      dd.service = this._config.serviceIdentity.DD_SERVICE
+    if (this._config.resource.DD_SERVICE) {
+      dd.service = this._config.resource.DD_SERVICE
       hasField = true
     }
     if (this._config.version) {

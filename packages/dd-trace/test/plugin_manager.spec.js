@@ -46,7 +46,7 @@ describe('Plugin Manager', () => {
         DD_SITE: 'datadoghq.com',
         DD_TRACE_AGENT_URL: new URL('http://localhost:8126'),
       },
-      serviceIdentity: {
+      resource: {
         DD_SERVICE_MAPPING: undefined,
       },
       // The real tracer Config always carries the testOptimization namespace;

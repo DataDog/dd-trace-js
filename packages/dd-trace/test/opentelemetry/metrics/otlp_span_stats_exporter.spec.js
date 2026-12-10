@@ -132,7 +132,7 @@ describe('createOtlpSpanStatsExporter', () => {
   it('returns an OtlpStatsExporter configured from config', () => {
     const exporter = createOtlpSpanStatsExporter({
       OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'http://localhost:4318/v1/metrics',
-      serviceIdentity: { DD_SERVICE: 'svc' },
+      resource: { DD_SERVICE: 'svc' },
       tags: {},
       tracing: {},
     })
@@ -142,7 +142,7 @@ describe('createOtlpSpanStatsExporter', () => {
   it('exports resource attributes rebuilt after identity refresh', () => {
     const config = {
       OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'http://localhost:4318/v1/metrics',
-      serviceIdentity: { DD_SERVICE: 'svc' },
+      resource: { DD_SERVICE: 'svc' },
       version: '1.0.0',
       env: 'prod',
       tags: { 'runtime-id': 'initial-id' },

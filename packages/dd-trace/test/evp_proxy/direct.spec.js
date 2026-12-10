@@ -98,7 +98,7 @@ describe('direct EVP route', () => {
 
     sinon.assert.calledOnce(log.warn)
     const message = log.warn.firstCall.args.join(' ')
-    assert.ok(!message.includes(config.site))
+    assert.ok(!message.includes(config.agent.DD_SITE))
     assert.ok(!message.includes(config.DD_API_KEY))
   })
 })

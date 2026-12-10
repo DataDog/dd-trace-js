@@ -25,7 +25,7 @@ const baseConfig = {
   agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
   env: 'test',
   version: 'v1',
-  serviceIdentity: { DD_SERVICE: 'service1' },
+  resource: { DD_SERVICE: 'service1' },
   tags: { foo: 'foovalue', bar: 'barvalue' },
 }
 

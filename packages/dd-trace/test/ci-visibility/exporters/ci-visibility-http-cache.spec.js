@@ -36,7 +36,7 @@ function withTestOptimizationDefaults (Exporter) {
   return class CiVisibilityExporter extends Exporter {
     constructor (config = {}) {
       const { url, ...options } = config
-      super({ agent: { DD_TRACE_AGENT_URL: url }, serviceIdentity: {}, testOptimization: {}, ...options })
+      super({ agent: { DD_TRACE_AGENT_URL: url }, resource: {}, testOptimization: {}, ...options })
     }
   }
 }

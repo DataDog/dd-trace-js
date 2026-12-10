@@ -212,7 +212,7 @@ describe('exporters/agent', function () {
     return new AgentExporter({
       agent: { DD_TRACE_AGENT_URL: url },
       DD_PROFILING_UPLOAD_TIMEOUT: uploadTimeout,
-      serviceIdentity: { DD_SERVICE: SERVICE },
+      resource: { DD_SERVICE: SERVICE },
       env: ENV,
       version: APP_VERSION,
       tracing: {},
@@ -393,7 +393,7 @@ describe('exporters/agent', function () {
       const exporter = new AgentExporterStubbed({
         agent: { DD_TRACE_AGENT_URL: url },
         DD_PROFILING_UPLOAD_TIMEOUT: 100,
-        serviceIdentity: { DD_SERVICE: SERVICE },
+        resource: { DD_SERVICE: SERVICE },
         env: ENV,
         version: APP_VERSION,
         tracing: {},

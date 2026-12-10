@@ -47,7 +47,7 @@ function buildProcessTags (config) {
 
   // If config dependent tags keep growing, we should consider moving this into a function
   if (config?.isServiceNameInferred) {
-    tags.push(['svc.auto', config.serviceIdentity.DD_SERVICE])
+    tags.push(['svc.auto', config.resource.DD_SERVICE])
   } else if (config) {
     tags.push(['svc.user', true])
   }

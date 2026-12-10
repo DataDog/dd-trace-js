@@ -94,7 +94,7 @@ const config = {
   logLevel: 'error',
   port: 8126,
   service,
-  serviceIdentity: { DD_SERVICE: service },
+  resource: { DD_SERVICE: service },
   tags: { 'runtime-id': 'debugger-benchmark' },
   agent: { DD_TRACE_AGENT_URL: url },
   url,

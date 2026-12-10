@@ -53,7 +53,7 @@ describe('AgentlessWriter', () => {
       '../../../../../package.json': { version: 'tracer-version' },
       '../../config': () => ({
         DD_API_KEY: apiKey,
-        serviceIdentity: { DD_SERVICE: 'test-service' },
+        resource: { DD_SERVICE: 'test-service' },
         version: 'test-version',
       }),
       '../../encode/0.4': { AgentEncoder },

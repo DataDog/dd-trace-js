@@ -35,7 +35,7 @@ const OtlpHttpTraceExporter = require('./otlp_http_trace_exporter')
  */
 function buildResourceAttributes (config) {
   const resourceAttributes = {
-    'service.name': config.serviceIdentity.DD_SERVICE,
+    'service.name': config.resource.DD_SERVICE,
     'telemetry.sdk.name': 'datadog',
     'telemetry.sdk.version': VERSION,
     'telemetry.sdk.language': 'nodejs',

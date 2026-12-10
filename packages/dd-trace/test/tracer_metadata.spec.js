@@ -18,7 +18,7 @@ describe('tracer_metadata', () => {
   const baseConfig = {
     agent: {},
     hostname: 'test-host',
-    serviceIdentity: { DD_SERVICE: 'test-service' },
+    resource: { DD_SERVICE: 'test-service' },
     tags: { 'runtime-id': 'test-runtime-id' },
     env: 'test-env',
     version: '1.0.0',
@@ -80,7 +80,7 @@ describe('tracer_metadata', () => {
   it('passes null when the service version is unavailable', () => {
     storeConfig({
       ...baseConfig,
-      serviceIdentity: { ...baseConfig.serviceIdentity },
+      resource: { ...baseConfig.resource },
       version: undefined,
     })
 
@@ -149,7 +149,7 @@ describe('tracer_metadata', () => {
   it('passes null for service when DD_SERVICE is falsy', () => {
     storeConfig({
       ...baseConfig,
-      serviceIdentity: { ...baseConfig.serviceIdentity, DD_SERVICE: undefined },
+      resource: { ...baseConfig.resource, DD_SERVICE: undefined },
     })
 
     const args = TracerMetadataStub.firstCall.args

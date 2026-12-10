@@ -94,7 +94,7 @@ describe('Tracer', () => {
 
     config = {
       traceId: {},
-      serviceIdentity: { DD_SERVICE: 'service' },
+      resource: { DD_SERVICE: 'service' },
       tags: {},
       url: 'http://test:7777',
       flush: { DD_TRACE_FLUSH_INTERVAL: 2000 },

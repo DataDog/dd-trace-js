@@ -21,7 +21,7 @@ const traceId = {
 const config = {
   // Benchmark CI runs this fixture against the baseline propagator too.
   service,
-  serviceIdentity: { DD_SERVICE: service },
+  resource: { DD_SERVICE: service },
   version: '1.2.3',
   env: 'production',
   traceId,

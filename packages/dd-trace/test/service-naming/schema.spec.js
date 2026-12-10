@@ -56,7 +56,7 @@ describe('Service naming', () => {
         singleton = require('../../src/service-naming')
         singleton.configure({
           tracing: { DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0' },
-          serviceIdentity: { DD_SERVICE: 'test-service' },
+          resource: { DD_SERVICE: 'test-service' },
         })
         singleton.schemas = versions
       })

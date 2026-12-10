@@ -49,7 +49,7 @@ class SchemaManager {
       ? this.schemas.v1
       : this.schema
 
-    return schema.getServiceName(type, kind, plugin, { ...opts, tracerService: this.config.serviceIdentity.DD_SERVICE })
+    return schema.getServiceName(type, kind, plugin, { ...opts, tracerService: this.config.resource.DD_SERVICE })
   }
 
   /**
@@ -57,8 +57,8 @@ class SchemaManager {
    * @param {object} config.tracing
    * @param {string} config.tracing.DD_TRACE_SPAN_ATTRIBUTE_SCHEMA
    * @param {boolean} config.tracing.DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED
-   * @param {object} config.serviceIdentity
-   * @param {string} [config.serviceIdentity.DD_SERVICE]
+   * @param {object} config.resource
+   * @param {string} [config.resource.DD_SERVICE]
    */
   configure (config) {
     const {

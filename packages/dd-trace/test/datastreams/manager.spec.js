@@ -28,7 +28,7 @@ const config = {
   env: 'test',
   hostname: '127.0.0.1',
   port: 8126,
-  serviceIdentity: { DD_SERVICE: 'service1' },
+  resource: { DD_SERVICE: 'service1' },
   tags: {},
   agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
   version: 'v1',

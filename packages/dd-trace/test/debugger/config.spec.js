@@ -53,7 +53,7 @@ describe('getDebuggerConfig', function () {
       port: tracerConfig.port,
       repositoryUrl: REPOSITORY_URL,
       runtimeId: tracerConfig.tags['runtime-id'],
-      service: tracerConfig.serviceIdentity.DD_SERVICE,
+      service: tracerConfig.resource.DD_SERVICE,
       url: tracerConfig.agent.DD_TRACE_AGENT_URL.toString(),
       version: tracerConfig.version,
     })

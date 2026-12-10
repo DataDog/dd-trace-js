@@ -19,7 +19,7 @@ describe('LogPropagator', () => {
   beforeEach(() => {
     config = {
       traceId: {},
-      serviceIdentity: { DD_SERVICE: 'test' },
+      resource: { DD_SERVICE: 'test' },
       env: 'dev',
       version: '1.0.0',
     }
@@ -144,7 +144,7 @@ describe('LogPropagator', () => {
     })
 
     it('should not assign dd when no span, service, env, or version is set', () => {
-      propagator = new LogPropagator({ serviceIdentity: {} })
+      propagator = new LogPropagator({ resource: {} })
 
       assert.strictEqual(propagator.inject(null), undefined)
     })

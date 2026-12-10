@@ -41,7 +41,7 @@ function storeConfig (config) {
       config.tags['runtime-id'],
       tracerVersion,
       config.hostname,
-      config.serviceIdentity.DD_SERVICE || null,
+      config.resource.DD_SERVICE || null,
       config.env || null,
       config.version || null,
       processTagsSerialized,

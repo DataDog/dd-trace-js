@@ -27,7 +27,7 @@ describe('OpenFeature configuration source', () => {
         DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_POLL_INTERVAL_SECONDS: 30,
         DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_REQUEST_TIMEOUT_SECONDS: 5,
       },
-      serviceIdentity: {},
+      resource: {},
       env: 'my env',
     }
     log = {
@@ -255,13 +255,13 @@ describe('OpenFeature configuration source', () => {
   })
 
   it('passes the tracer service so the CDN can attribute usage to it', () => {
-    config.serviceIdentity.DD_SERVICE = 'checkout'
+    config.resource.DD_SERVICE = 'checkout'
 
     assert.strictEqual(createSourceConfig().service, 'checkout')
   })
 
   it('passes the service to a custom endpoint, unlike the API key', () => {
-    config.serviceIdentity.DD_SERVICE = 'checkout'
+    config.resource.DD_SERVICE = 'checkout'
     config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL =
       'https://flags.example.test/custom/ufc'
 
@@ -287,24 +287,24 @@ describe('OpenFeature configuration source', () => {
   it('passes the normalized service, or none when nothing is left of it', () => {
     for (const [service, sent] of NORMALIZED_SERVICES) {
       AgentlessConfigurationSource.resetHistory()
-      config.serviceIdentity.DD_SERVICE = service
+      config.resource.DD_SERVICE = service
 
       assert.strictEqual(createSourceConfig().service, sent, JSON.stringify(service))
     }
   })
 
   it('derives only the service it sends, not the tracer service', () => {
-    config.serviceIdentity.DD_SERVICE = 'My Service'
+    config.resource.DD_SERVICE = 'My Service'
 
     assert.strictEqual(createSourceConfig().service, 'my_service')
-    assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'My Service')
+    assert.strictEqual(config.resource.DD_SERVICE, 'My Service')
   })
 
   it('logs a service that has no normalized name', () => {
     for (const service of ['支付', '___']) {
       AgentlessConfigurationSource.resetHistory()
       log.debug.resetHistory()
-      config.serviceIdentity.DD_SERVICE = service
+      config.resource.DD_SERVICE = service
 
       assert.strictEqual(createSourceConfig().service, undefined, service)
       sinon.assert.calledWithExactly(
@@ -316,7 +316,7 @@ describe('OpenFeature configuration source', () => {
   })
 
   it('does not pass an empty service', () => {
-    config.serviceIdentity.DD_SERVICE = ''
+    config.resource.DD_SERVICE = ''
 
     assert.strictEqual(createSourceConfig().service, undefined)
     sinon.assert.calledOnce(log.debug)
@@ -354,13 +354,13 @@ describe('OpenFeature configuration source', () => {
     }
 
     it('sends the normalized service in DD-Service', async () => {
-      config.serviceIdentity.DD_SERVICE = 'My Service'
+      config.resource.DD_SERVICE = 'My Service'
 
       assert.strictEqual((await firstRequestHeaders())['DD-Service'], 'my_service')
     })
 
     it('sends a non-ASCII service as its normalized name, which Node.js accepts in a header', async () => {
-      config.serviceIdentity.DD_SERVICE = 'caf\u00E9-api'
+      config.resource.DD_SERVICE = 'caf\u00E9-api'
 
       const headers = await firstRequestHeaders()
 
@@ -373,7 +373,7 @@ describe('OpenFeature configuration source', () => {
       for (const service of ['支付', '___']) {
         source?.stop()
         requests = []
-        config.serviceIdentity.DD_SERVICE = service
+        config.resource.DD_SERVICE = service
 
         assert.strictEqual(Object.hasOwn(await firstRequestHeaders(), 'DD-Service'), false, service)
       }

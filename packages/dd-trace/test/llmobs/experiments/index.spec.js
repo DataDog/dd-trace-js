@@ -36,7 +36,7 @@ const enabledConfig = (overrides = {}) => ({
   DD_API_KEY: 'k',
   DD_APP_KEY: 'a',
   llmobs: { DD_LLMOBS_ENABLED: true, DD_LLMOBS_ML_APP: 'my-app' },
-  serviceIdentity: { DD_SERVICE: 'test' },
+  resource: { DD_SERVICE: 'test' },
   ...overrides,
 })
 
@@ -240,7 +240,7 @@ describe('LLMObs Experiments facade', () => {
 
     it('uses default-project when no project name is configured', () => {
       const exp = createExperiments(enabledConfig({
-        serviceIdentity: { DD_SERVICE: undefined },
+        resource: { DD_SERVICE: undefined },
         llmobs: { DD_LLMOBS_ENABLED: true },
       }))
       assert.ok(!(exp instanceof NoopExperiments))
@@ -251,13 +251,13 @@ describe('LLMObs Experiments facade', () => {
 
     it('does not use mlApp or service as the experiment project fallback', () => {
       const withMlApp = createExperiments(enabledConfig({
-        serviceIdentity: { DD_SERVICE: 'my-service' },
+        resource: { DD_SERVICE: 'my-service' },
         llmobs: { DD_LLMOBS_ENABLED: true, DD_LLMOBS_ML_APP: 'my-app' },
       }))
       assert.equal(withMlApp.createDataset('with-ml-app').projectName(), 'default-project')
 
       const withService = createExperiments(enabledConfig({
-        serviceIdentity: { DD_SERVICE: 'my-service' },
+        resource: { DD_SERVICE: 'my-service' },
         llmobs: { DD_LLMOBS_ENABLED: true },
       }))
       assert.equal(withService.createDataset('with-service').projectName(), 'default-project')
@@ -683,7 +683,7 @@ describe('LLMObs Experiments facade', () => {
       const warn = sinon.spy(log, 'warn')
 
       const exp = createExperiments(enabledConfig({
-        serviceIdentity: { DD_SERVICE: undefined },
+        resource: { DD_SERVICE: undefined },
         llmobs: { DD_LLMOBS_ENABLED: true },
       }))
       const recorder = await exp.startExperiment({

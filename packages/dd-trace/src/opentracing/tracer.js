@@ -29,7 +29,7 @@ class DatadogTracer {
 
   constructor (config, prioritySampler) {
     this._config = config
-    const service = config.serviceIdentity.DD_SERVICE
+    const service = config.resource.DD_SERVICE
     this._service = service
     // Lowercased once for span_format's per-span base-service comparison.
     this.serviceLower = typeof service === 'string' ? service.toLowerCase() : ''

@@ -76,7 +76,7 @@ function create (config, applyConfiguration) {
     requestTimeoutMs: requestTimeoutSeconds * 1000,
     apiKey: hasCustomEndpoint ? undefined : config.DD_API_KEY,
     env: config.env,
-    service: usageService(config.serviceIdentity.DD_SERVICE),
+    service: usageService(config.resource.DD_SERVICE),
   }, applyConfiguration)
 }
 

@@ -120,7 +120,7 @@ class ExposuresWriter extends BaseFFEWriter {
 
     /** @type {ExposureContext} */
     const context = {
-      service: config.serviceIdentity.DD_SERVICE,
+      service: config.resource.DD_SERVICE,
     }
 
     if (config.version !== undefined) {

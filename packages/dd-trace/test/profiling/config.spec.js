@@ -77,7 +77,7 @@ describe('config', () => {
       profilers,
       flushInterval,
       uploadCompression,
-      service: tracerConfig.serviceIdentity.DD_SERVICE,
+      service: tracerConfig.resource.DD_SERVICE,
       version: tracerConfig.version,
       env: tracerConfig.env,
       activation: getActivation(tracerConfig.profiling.DD_PROFILING_ENABLED),

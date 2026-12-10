@@ -38,7 +38,7 @@ const pluginConfig = {
   DD_AGENTLESS_LOG_SUBMISSION_ENABLED: true,
   DD_AGENTLESS_LOG_SUBMISSION_URL: 'http://127.0.0.1:8126',
   DD_API_KEY: 'secret',
-  serviceIdentity: { DD_SERVICE: 'my service' },
+  resource: { DD_SERVICE: 'my service' },
   agent: { DD_SITE: 'datadoghq.com' },
 }
 const LogSubmissionPlugin = proxyquire('../../src/log-submission/log-submission-plugin', {

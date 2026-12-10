@@ -44,7 +44,7 @@ describe('OpenFeature Exposures Writer transport', () => {
           DD_SITE: 'datadoghq.com',
         },
         DD_API_KEY: 'test-api-key',
-        serviceIdentity: { DD_SERVICE: 'test-service' },
+        resource: { DD_SERVICE: 'test-service' },
         featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'remote_config' },
       }
       const infoRequest = nock('http://localhost:8126').get('/agent-prefix/info').reply(status, info)
@@ -106,7 +106,7 @@ describe('OpenFeature Exposures Writer transport', () => {
         DD_TRACE_AGENT_URL: new URL('http://localhost:8126'),
       },
       DD_API_KEY: 'test-api-key',
-      serviceIdentity: { DD_SERVICE: 'test-service' },
+      resource: { DD_SERVICE: 'test-service' },
       featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless' },
     }
     const infoRequest = nock('http://localhost:8126')
@@ -174,7 +174,7 @@ describe('OpenFeature Exposures Writer transport', () => {
         DD_TRACE_AGENT_URL: new URL('http://localhost:8126'),
       },
       DD_API_KEY: 'test-api-key',
-      serviceIdentity: { DD_SERVICE: 'test-service' },
+      resource: { DD_SERVICE: 'test-service' },
       featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless' },
     }
     const infoRequest = nock('http://localhost:8126')
@@ -243,7 +243,7 @@ describe('OpenFeature Exposures Writer transport', () => {
         DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:9'),
       },
       DD_API_KEY: 'test-api-key',
-      serviceIdentity: { DD_SERVICE: 'test-service' },
+      resource: { DD_SERVICE: 'test-service' },
       featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless' },
     }
     const infoRequest = nock('http://127.0.0.1:9')
@@ -306,7 +306,7 @@ describe('OpenFeature Exposures Writer transport', () => {
         DD_SITE: 'datadoghq.com',
       },
       DD_API_KEY: 'test-api-key',
-      serviceIdentity: { DD_SERVICE: 'test-service' },
+      resource: { DD_SERVICE: 'test-service' },
       featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless' },
     }
     const rootInfo = nock('http://localhost:8126').get('/info').reply(200, { endpoints: [] })
@@ -364,7 +364,7 @@ describe('OpenFeature Exposures Writer transport', () => {
           DD_SITE: 'datadoghq.com',
         },
         DD_API_KEY: hasCredentials ? 'test-api-key' : undefined,
-        serviceIdentity: { DD_SERVICE: 'test-service' },
+        resource: { DD_SERVICE: 'test-service' },
         featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless' },
       }
       const infoRequest = nock('http://localhost:8126').get('/info').reply(200, {
@@ -438,7 +438,7 @@ describe('OpenFeature Exposures Writer transport', () => {
         DD_SITE: 'datadoghq.com',
       },
       DD_API_KEY: 'test-api-key',
-      serviceIdentity: { DD_SERVICE: 'test-service' },
+      resource: { DD_SERVICE: 'test-service' },
       featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless' },
     }
     const infoRequest = nock('http://127.0.0.1:9')

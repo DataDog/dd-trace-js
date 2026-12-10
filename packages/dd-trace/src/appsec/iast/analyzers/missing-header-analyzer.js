@@ -44,7 +44,7 @@ class MissingHeaderAnalyzer extends Analyzer {
   }
 
   _createHashSource (type, evidence, location) {
-    return `${type}:${this.config.tracerConfig.serviceIdentity.DD_SERVICE}`
+    return `${type}:${this.config.tracerConfig.resource.DD_SERVICE}`
   }
 
   _getEvidence ({ res, storedHeaders }) {

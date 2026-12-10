@@ -102,7 +102,7 @@ class RemoteConfig {
           runtime_id: config.tags['runtime-id'],
           language: 'node',
           tracer_version: tracerVersion,
-          service: config.serviceIdentity.DD_SERVICE,
+          service: config.resource.DD_SERVICE,
           env: config.env,
           app_version: config.version,
           extra_services: /** @type {string[]} */ ([]),
@@ -131,7 +131,7 @@ class RemoteConfig {
       this.#fetcher = createAgentlessFetcher({
         clientId,
         runtimeId: config.tags['runtime-id'],
-        service: config.serviceIdentity.DD_SERVICE,
+        service: config.resource.DD_SERVICE,
         env: config.env ?? '',
         appVersion: config.version ?? '',
         tags: tracerTags,

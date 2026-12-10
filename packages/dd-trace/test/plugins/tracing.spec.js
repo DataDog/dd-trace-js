@@ -188,7 +188,7 @@ describe('common Plugin behaviour', () => {
 
     start () {
       return this.startSpan('common.operation', {
-        service: this.config.service || this._tracerConfig.serviceIdentity.DD_SERVICE,
+        service: this.config.service || this._tracerConfig.resource.DD_SERVICE,
       }, true)
     }
   }

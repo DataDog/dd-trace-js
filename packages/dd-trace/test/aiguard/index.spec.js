@@ -37,7 +37,7 @@ const {
 describe('AIGuard SDK', () => {
   const config = {
     flushInterval: 0,
-    serviceIdentity: { DD_SERVICE: 'ai_guard_demo' },
+    resource: { DD_SERVICE: 'ai_guard_demo' },
     env: 'test',
     version: '1.0.0',
     DD_API_KEY: 'API_KEY',
@@ -88,10 +88,10 @@ describe('AIGuard SDK', () => {
   let AIGuard
 
   beforeEach(async () => {
-    const { serviceIdentity, ...options } = config
+    const { resource, ...options } = config
     tracer = await agent.load(null, [], {
       ...options,
-      service: serviceIdentity.DD_SERVICE,
+      service: resource.DD_SERVICE,
     })
 
     request = sinon.stub()
@@ -141,7 +141,7 @@ describe('AIGuard SDK', () => {
           attributes: {
             messages,
             meta: {
-              service: config.serviceIdentity.DD_SERVICE,
+              service: config.resource.DD_SERVICE,
               env: config.env,
             },
           },
@@ -932,7 +932,7 @@ describe('AIGuard SDK', () => {
 
       assert.strictEqual(result.action, 'ALLOW')
       await assertSpan(span => {
-        assert.strictEqual(span.service, config.serviceIdentity.DD_SERVICE)
+        assert.strictEqual(span.service, config.resource.DD_SERVICE)
         assert.strictEqual(span.resource, 'ai_guard')
         assert.strictEqual(span.type, undefined)
         assert.strictEqual(span.error, 0)
@@ -1653,7 +1653,7 @@ describe('AIGuard SDK', () => {
       }],
     }]
     const allow = { body: { data: { attributes: { action: 'ALLOW', reason: 'OK', is_blocking_enabled: false } } } }
-    const meta = { service: config.serviceIdentity.DD_SERVICE, env: config.env }
+    const meta = { service: config.resource.DD_SERVICE, env: config.env }
 
     it('sends mcp_servers after the messages and the meta', async () => {
       mockRequest(allow)

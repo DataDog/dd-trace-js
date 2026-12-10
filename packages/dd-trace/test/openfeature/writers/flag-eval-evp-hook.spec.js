@@ -13,7 +13,7 @@ const telemetryMetrics = require('../../../src/telemetry/metrics')
 
 const config = {
   agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
-  serviceIdentity: { DD_SERVICE: 'checkout' },
+  resource: { DD_SERVICE: 'checkout' },
   featureFlags: { DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true },
 }
 const route = { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' }

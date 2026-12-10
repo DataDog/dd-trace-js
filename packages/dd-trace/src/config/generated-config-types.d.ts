@@ -571,6 +571,9 @@ export interface GeneratedConfig {
     pollInterval: number;
   };
   reportHostname: boolean;
+  resource: {
+    DD_SERVICE: string;
+  };
   rum: {
     DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: boolean;
   };
@@ -586,9 +589,6 @@ export interface GeneratedConfig {
     DD_TRACE_RATE_LIMIT: number;
     DD_TRACE_SAMPLE_RATE: number | undefined;
     DD_TRACE_SAMPLING_RULES: import('../../../../index').SamplingRule[];
-  };
-  serviceIdentity: {
-    DD_SERVICE: string;
   };
   startupLogs: boolean;
   stats: {

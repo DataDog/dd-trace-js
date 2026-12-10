@@ -10,7 +10,7 @@ describe('exporters/file', () => {
   let FileExporter
   let fs
 
-  const config = { serviceIdentity: {}, tracing: {} }
+  const config = { resource: {}, tracing: {} }
 
   beforeEach(() => {
     fs = {

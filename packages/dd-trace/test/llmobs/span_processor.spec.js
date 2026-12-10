@@ -46,7 +46,7 @@ describe('span processor', () => {
 
     processor = new LLMObsSpanProcessor({
       llmobs: { DD_LLMOBS_ENABLED: true },
-      serviceIdentity: {},
+      resource: {},
     })
     processor.setWriter(writer)
   })

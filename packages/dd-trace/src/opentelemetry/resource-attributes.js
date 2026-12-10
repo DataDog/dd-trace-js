@@ -28,7 +28,7 @@ function refreshActiveResourceAttributes () {
 function buildResourceAttributes (config) {
   const { service, version, env, ...tags } = config.tags
   const resourceAttributes = {
-    'service.name': config.serviceIdentity.DD_SERVICE,
+    'service.name': config.resource.DD_SERVICE,
     'service.version': config.version,
     'deployment.environment.name': config.env,
     ...tags,

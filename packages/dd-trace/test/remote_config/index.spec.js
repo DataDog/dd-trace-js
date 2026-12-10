@@ -97,7 +97,7 @@ describe('RemoteConfig', () => {
         DD_SITE: 'datadoghq.com',
         DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337'),
       },
-      serviceIdentity: { DD_SERVICE: 'serviceName' },
+      resource: { DD_SERVICE: 'serviceName' },
       tags: {
         'runtime-id': 'runtimeId',
       },
@@ -151,7 +151,7 @@ describe('RemoteConfig', () => {
           runtime_id: config.tags['runtime-id'],
           language: 'node',
           tracer_version: '3.0.0',
-          service: config.serviceIdentity.DD_SERVICE,
+          service: config.resource.DD_SERVICE,
           env: config.env,
           app_version: config.version,
           extra_services: [],
@@ -1251,7 +1251,7 @@ describe('RemoteConfig', () => {
     it('should rebuild client_tracer.tags to reflect the refreshed _dd.rc.client_id', () => {
       const rcConfig = {
         agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
-        serviceIdentity: { DD_SERVICE: 'serviceName' },
+        resource: { DD_SERVICE: 'serviceName' },
         tags: { 'runtime-id': 'runtimeId', '_dd.rc.client_id': 'old-client-id' },
         env: 'serviceEnv',
         version: 'appVersion',
@@ -1277,7 +1277,7 @@ describe('RemoteConfig', () => {
     it('should set clientId to the value returned by uuid after a client exists', () => {
       const rcConfig = {
         agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
-        serviceIdentity: { DD_SERVICE: 'serviceName' },
+        resource: { DD_SERVICE: 'serviceName' },
         tags: { 'runtime-id': 'runtimeId', '_dd.rc.client_id': 'old' },
         env: 'serviceEnv',
         version: 'appVersion',
@@ -1294,7 +1294,7 @@ describe('RemoteConfig', () => {
     it('should not add DD_TAGS[_dd.rc.client_id] before a client exists', () => {
       const rcConfig = {
         agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
-        serviceIdentity: { DD_SERVICE: 'serviceName' },
+        resource: { DD_SERVICE: 'serviceName' },
         tags: { 'runtime-id': 'runtimeId' },
         env: 'serviceEnv',
         version: 'appVersion',

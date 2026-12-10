@@ -26,7 +26,7 @@ module.exports = function getDebuggerConfig (config, inputPath) {
     propagateProcessTags: { enabled: config.DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED },
     repositoryUrl,
     runtimeId: config.tags['runtime-id'],
-    service: config.serviceIdentity.DD_SERVICE,
+    service: config.resource.DD_SERVICE,
     url: agentlessUrl === undefined ? config.agent.DD_TRACE_AGENT_URL.toString() : agentlessUrl.origin,
     version: config.version,
     inputPath,

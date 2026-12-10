@@ -74,7 +74,7 @@ function asTracerConfig (config) {
  * @param {string} source
  */
 function getLogSubmissionPath (config, source) {
-  return `/api/v2/logs?${new URLSearchParams({ ddsource: source, service: config.serviceIdentity.DD_SERVICE })}`
+  return `/api/v2/logs?${new URLSearchParams({ ddsource: source, service: config.resource.DD_SERVICE })}`
 }
 
 /**

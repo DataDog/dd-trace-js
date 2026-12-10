@@ -43,7 +43,7 @@ const processor = new LLMObsSpanProcessor({
   version,
   env,
   service,
-  serviceIdentity: { DD_SERVICE: service, DD_ENV: env, DD_VERSION: version },
+  resource: { DD_SERVICE: service },
   parsedDdTags: {},
 })
 

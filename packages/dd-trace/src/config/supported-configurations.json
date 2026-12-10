@@ -2088,7 +2088,7 @@
       {
         "implementation": "D",
         "type": "string",
-        "namespace": "serviceIdentity",
+        "namespace": "resource",
         "configurationNames": [
           "service"
         ],

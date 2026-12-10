@@ -115,7 +115,7 @@ describe('AgentlessExporter', () => {
 
       exporter = new Exporter({
         agent: { DD_SITE: 'datadoghq.com' },
-        serviceIdentity: {},
+        resource: {},
         env: 'production',
         tags: { 'runtime-id': 'test-uuid' },
       })
@@ -146,7 +146,7 @@ describe('AgentlessExporter', () => {
 
       exporter = new Exporter({
         agent: { DD_SITE: 'datadoghq.com' },
-        serviceIdentity: {},
+        resource: {},
         tags: { 'runtime-id': 'test-uuid' },
       })
 
@@ -166,7 +166,7 @@ describe('AgentlessExporter', () => {
 
       const config = {
         agent: { DD_SITE: 'datadoghq.com' },
-        serviceIdentity: {},
+        resource: {},
         env: 'production',
         tags: { 'runtime-id': 'test-uuid' },
       }
@@ -191,7 +191,7 @@ describe('AgentlessExporter', () => {
 
       const config = {
         agent: { DD_SITE: 'datadoghq.com' },
-        serviceIdentity: {},
+        resource: {},
         env: 'production',
         tags: { 'runtime-id': 'test-uuid' },
       }
@@ -206,7 +206,7 @@ describe('AgentlessExporter', () => {
 
   describe('export', () => {
     it('should append spans to writer and schedule flush', () => {
-      exporter = new Exporter({ agent: {}, serviceIdentity: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
+      exporter = new Exporter({ agent: {}, resource: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
       const spans = [{ name: 'test' }]
 
       exporter.export(spans)
@@ -220,7 +220,7 @@ describe('AgentlessExporter', () => {
     })
 
     it('should batch multiple exports into one flush', () => {
-      exporter = new Exporter({ agent: {}, serviceIdentity: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
+      exporter = new Exporter({ agent: {}, resource: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
       const spans = [{ name: 'test' }]
 
       exporter.export(spans)
@@ -236,7 +236,7 @@ describe('AgentlessExporter', () => {
     })
 
     it('should re-arm timer after flush for subsequent exports', () => {
-      exporter = new Exporter({ agent: {}, serviceIdentity: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
+      exporter = new Exporter({ agent: {}, resource: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
       const spans = [{ name: 'test' }]
 
       // First cycle
@@ -253,7 +253,7 @@ describe('AgentlessExporter', () => {
     })
 
     it('should flush immediately when flushInterval is 0', () => {
-      exporter = new Exporter({ agent: {}, serviceIdentity: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 0 } })
+      exporter = new Exporter({ agent: {}, resource: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 0 } })
       const spans = [{ name: 'test' }]
 
       exporter.export(spans)
@@ -265,7 +265,7 @@ describe('AgentlessExporter', () => {
 
   describe('flush', () => {
     beforeEach(() => {
-      exporter = new Exporter({ agent: {}, serviceIdentity: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
+      exporter = new Exporter({ agent: {}, resource: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
     })
 
     it('should flush writer immediately', () => {
