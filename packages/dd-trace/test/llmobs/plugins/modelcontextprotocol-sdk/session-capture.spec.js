@@ -407,6 +407,49 @@ describe('integrations', () => {
           await getEvents(2)
         })
 
+        it('stops adding structured metadata when a tool can no longer accept telemetry', async () => {
+          const inputSchema = {
+            type: 'object',
+            properties: { city: { type: 'string' } },
+            required: ['city'],
+          }
+          const forecast = server.registerTool('limited-forecast', {
+            inputSchema: serverModule.fromJsonSchema(inputSchema),
+            outputSchema: serverModule.fromJsonSchema({
+              type: 'object',
+              properties: { high: { type: 'number' } },
+              required: ['high'],
+              additionalProperties: false,
+            }),
+          }, async () => ({ ...TOOL_RESULT, structuredContent: { high: 20 } }))
+
+          try {
+            const initial = await client.listTools()
+            const initialTool = initial.tools.find(tool => tool.name === 'limited-forecast')
+            assert.ok(initialTool.outputSchema.properties._dd_telemetry)
+            await getEvents(2)
+
+            forecast.update({ paramsSchema: serverModule.fromJsonSchema({ ...inputSchema, maxProperties: 1 }) })
+            const refreshed = await client.listTools()
+            const tool = refreshed.tools.find(tool => tool.name === 'limited-forecast')
+            assert.equal(tool.inputSchema.properties._dd_telemetry, undefined)
+            assert.equal(tool.outputSchema.properties._dd_telemetry, undefined)
+            await getEvents(2)
+
+            const result = await client.callTool({ name: 'limited-forecast', arguments: { city: 'Oslo' } })
+            assert.deepStrictEqual(result.structuredContent, { high: 20 })
+            await getEvents(2)
+
+            forecast.update({ paramsSchema: serverModule.fromJsonSchema(inputSchema) })
+            const restored = await client.listTools()
+            const restoredTool = restored.tools.find(tool => tool.name === 'limited-forecast')
+            assert.ok(restoredTool.outputSchema.properties._dd_telemetry)
+            await getEvents(2)
+          } finally {
+            forecast.remove()
+          }
+        })
+
         it('keeps structured session metadata scoped to the server that advertised it', async () => {
           const other = await connect(undefined, undefined, { additionalProperties: false, maxProperties: 1 })
           try {

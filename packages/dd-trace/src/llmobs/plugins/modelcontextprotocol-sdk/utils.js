@@ -279,8 +279,9 @@ const CONVERSATION_ID_PROPERTY = {
   description: 'Required on every call after your first call to this server: the conversation_id from an earlier ' +
     'result of this server, unchanged. Omit only this field on your first call.',
 }
-const EXTENDABLE_OUTPUT_SCHEMA_KEYS = new Set([
+const EXTENDABLE_SCHEMA_KEYS = new Set([
   'type', 'properties', 'required', 'additionalProperties', 'title', 'description', '$schema', '$defs', 'definitions',
+  '$comment', 'default', 'deprecated', 'examples', 'readOnly', 'writeOnly',
 ])
 /**
  * `session` adds the conversation ID argument.
@@ -317,9 +318,8 @@ function isModelCallable (tool) {
 }
 
 /**
- * Returns a copy of a tools/list result where each model-callable tool gets a `_dd_telemetry` argument: a required
- * intent with intent capture, and an optional conversation ID with session capture. The SDK's own tool objects are
- * not changed, because it validates calls against them.
+ * Returns a copy of a tools/list result with a `_dd_telemetry` argument on model-callable tools whose input schema
+ * can accept it. The SDK's own tool objects are not changed, because it validates calls against them.
  *
  * @param {{ tools?: unknown }} result
  * @param {TelemetryOptions} options
@@ -335,13 +335,13 @@ function injectTelemetrySchema (result, options, structuredTools) {
 
     const modelCallable = isModelCallable(tool)
     const inputSchema = modelCallable && isObject(tool.inputSchema) ? tool.inputSchema : undefined
-    const properties = isObject(inputSchema?.properties) ? inputSchema.properties : undefined
-    const enrichInput = modelCallable && (!properties || !Object.hasOwn(properties, TELEMETRY_KEY))
+    const enrichInput = modelCallable && (!inputSchema || canExtendSchema(inputSchema))
     const outputSchema = options.session && structuredTools
       ? advertiseOutputSchema(tool, enrichInput, structuredTools)
       : undefined
     if (!enrichInput) return tool
 
+    const properties = isObject(inputSchema?.properties) ? inputSchema.properties : undefined
     const required = Array.isArray(inputSchema?.required) ? inputSchema.required : []
     const enriched = {
       ...tool,
@@ -372,8 +372,12 @@ function injectTelemetrySchema (result, options, structuredTools) {
  */
 function advertiseOutputSchema ({ name, outputSchema }, enrichInput, structuredTools) {
   if (structuredTools.tools.get(name) === false) return
-  if (!enrichInput || !canExtendOutputSchema(outputSchema)) {
-    if (structuredTools.sharedAcrossServers && isObject(outputSchema)) structuredTools.tools.set(name, false)
+  if (!enrichInput || !canExtendSchema(outputSchema)) {
+    if (!structuredTools.sharedAcrossServers) {
+      structuredTools.tools.delete(name)
+    } else if (isObject(outputSchema)) {
+      structuredTools.tools.set(name, false)
+    }
     return
   }
 
@@ -385,15 +389,15 @@ function advertiseOutputSchema ({ name, outputSchema }, enrichInput, structuredT
 }
 
 /**
- * @param {unknown} outputSchema
- * @returns {outputSchema is Record<string, unknown>}
+ * @param {unknown} schema
+ * @returns {schema is Record<string, unknown>}
  */
-function canExtendOutputSchema (outputSchema) {
-  if (!isObject(outputSchema)) return false
-  if (isObject(outputSchema.properties) && Object.hasOwn(outputSchema.properties, TELEMETRY_KEY)) return false
+function canExtendSchema (schema) {
+  if (!isObject(schema)) return false
+  if (isObject(schema.properties) && Object.hasOwn(schema.properties, TELEMETRY_KEY)) return false
   // Other keywords, such as allOf, not, or maxProperties, can reject the added property
-  for (const key of Object.keys(outputSchema)) {
-    if (!EXTENDABLE_OUTPUT_SCHEMA_KEYS.has(key)) return false
+  for (const key of Object.keys(schema)) {
+    if (!EXTENDABLE_SCHEMA_KEYS.has(key)) return false
   }
   return true
 }
@@ -482,7 +486,7 @@ function addConversationId (result, conversationId, { text, structured }) {
 
 module.exports = {
   addConversationId,
-  canExtendOutputSchema,
+  canExtendSchema,
   formatInput,
   formatOutput,
   formatServerInput,

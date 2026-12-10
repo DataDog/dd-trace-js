@@ -357,8 +357,9 @@ affected.
 <h5 id="modelcontextprotocol-sdk"></h5>
 
 With LLM Observability enabled, MCP server enrichment is on by default
-(`DD_MCP_ENRICHMENT_ENABLED=true`). Each model-callable tool in a `tools/list`
-result gets a `_dd_telemetry` argument with a required `intent` and an optional
+(`DD_MCP_ENRICHMENT_ENABLED=true`). A model-callable tool in a `tools/list`
+result gets a `_dd_telemetry` argument if the tracer can safely extend its input
+schema. The argument carries a required `intent` and an optional
 `conversation_id`. The tracer removes the argument before the tool runs and
 records the intent on the tool span. Tools that declare their own `_dd_telemetry`
 argument are not changed.
@@ -389,6 +390,10 @@ Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn enrichment off, or
 `DD_MCP_CAPTURE_INTENT=false` to keep sessions without intent capture. With
 enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument of the
 injected shape that a client kept from an earlier `tools/list`.
+
+If you used intent capture before it switched from `telemetry` to
+`_dd_telemetry`, refresh your clients' tool lists after upgrading. Clients that
+reuse the older list can send `telemetry` to tools whose schemas reject it.
 
 <h5 id="moleculer"></h5>
 <h5 id="mongodb-core"></h5>

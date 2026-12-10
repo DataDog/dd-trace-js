@@ -7,7 +7,7 @@ const shimmer = require('../../../../../datadog-shimmer')
 const LLMObsPlugin = require('../base')
 const {
   addConversationId,
-  canExtendOutputSchema,
+  canExtendSchema,
   formatInput,
   formatOutput,
   formatServerInput,
@@ -264,7 +264,7 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
         text: !echoed,
         // A list can serve a stricter schema while the tool handler is in flight.
         structured: advertised && tools.get(toolName) === true && (
-          !Object.hasOwn(ctx.llmobs, 'outputSchema') || canExtendOutputSchema(ctx.llmobs.outputSchema)
+          !Object.hasOwn(ctx.llmobs, 'outputSchema') || canExtendSchema(ctx.llmobs.outputSchema)
         ),
       })
     }
