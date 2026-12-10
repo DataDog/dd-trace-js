@@ -38,9 +38,11 @@ describe('Profiling Remote Config', () => {
       }),
     }
     config = {
-      resource: { DD_SERVICE: 'my-service' },
-      env: 'prod',
-      tags: { team: 'profiling', region: 'eu' },
+      resource: {
+        DD_SERVICE: 'my-service',
+        DD_ENV: 'prod',
+        DD_TAGS: { team: 'profiling', region: 'eu' },
+      },
       setRemoteConfig: sinon.spy(),
     }
     // Unless a test says otherwise, every profile type already runs under local configuration, so

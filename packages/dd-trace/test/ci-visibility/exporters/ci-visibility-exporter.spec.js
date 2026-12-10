@@ -89,8 +89,7 @@ class CiVisibilityExporter extends CiVisibilityExporterBase {
     const { url = DEFAULT_AGENT_URL, ...tracerConfig } = config
     super({
       agent: { DD_TRACE_AGENT_URL: url },
-      resource: {},
-      tags: {},
+      resource: { DD_TAGS: {} },
       testOptimization: {},
       flush: { DD_TRACE_FLUSH_INTERVAL: defaults['flush.DD_TRACE_FLUSH_INTERVAL'] },
       ...tracerConfig,
@@ -574,9 +573,10 @@ describe('CI Visibility Exporter', () => {
         const ciVisibilityExporter = new CiVisibilityExporter({
           url,
           testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true },
-          resource: {},
-          tags: {
-            'test.configuration.my_custom_config': 'my_custom_config_value',
+          resource: {
+            DD_TAGS: {
+              'test.configuration.my_custom_config': 'my_custom_config_value',
+            },
           },
         })
 
@@ -1094,9 +1094,10 @@ describe('CI Visibility Exporter', () => {
             DD_CIVISIBILITY_ITR_ENABLED: true,
             DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
           },
-          resource: {},
-          tags: {
-            'test.configuration.my_custom_config_2': 'my_custom_config_value_2',
+          resource: {
+            DD_TAGS: {
+              'test.configuration.my_custom_config_2': 'my_custom_config_value_2',
+            },
           },
         })
 
@@ -2073,9 +2074,11 @@ describe('CI Visibility Exporter', () => {
           },
         }
         const ciVisibilityExporter = new CiVisibilityExporter({
-          resource: { DD_SERVICE: 'my-service' },
-          env: 'ci',
-          version: '1.0.0',
+          resource: {
+            DD_ENV: 'ci',
+            DD_VERSION: '1.0.0',
+            DD_SERVICE: 'my-service',
+          },
           url,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })

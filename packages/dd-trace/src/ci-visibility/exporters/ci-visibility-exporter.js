@@ -312,12 +312,12 @@ class CiVisibilityExporter extends BufferingExporter {
   getRequestConfiguration (testConfiguration) {
     return {
       url: this._getApiUrl(),
-      env: this._config.env,
+      env: this._config.resource.DD_ENV,
       service: this._config.resource.DD_SERVICE,
       isEvpProxy: !!this._isUsingEvpProxy,
       isGzipCompatible: this._isGzipCompatible,
       evpProxyPrefix: this.evpProxyPrefix,
-      custom: getTestConfigurationTags(this._config.tags),
+      custom: getTestConfigurationTags(this._config.resource.DD_TAGS),
       ...testConfiguration,
     }
   }
@@ -772,7 +772,11 @@ class CiVisibilityExporter extends BufferingExporter {
       [GIT_COMMIT_SHA]: gitCommitSha,
     } = testEnvironmentMetadata
 
-    const { env, version, resource: { DD_SERVICE: service } } = this._config
+    const {
+      DD_SERVICE: service,
+      DD_ENV: env,
+      DD_VERSION: version,
+    } = this._config.resource
 
     return {
       ...logMessage,

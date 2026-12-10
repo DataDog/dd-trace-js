@@ -23,10 +23,12 @@ const baseConfig = {
   hostname: '127.0.0.1',
   port: 8126,
   agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
-  env: 'test',
-  version: 'v1',
-  resource: { DD_SERVICE: 'service1' },
-  tags: { foo: 'foovalue', bar: 'barvalue' },
+  resource: {
+    DD_SERVICE: 'service1',
+    DD_ENV: 'test',
+    DD_TAGS: { foo: 'foovalue', bar: 'barvalue' },
+    DD_VERSION: 'v1',
+  },
 }
 
 const checkpoint = {

@@ -44,7 +44,7 @@ function createMetricsClient (config) {
 
 /**
  * Subscribes a runtime-metrics client to the identity-refresh channel so its DogStatsD tags
- * (runtime-id, RC client id) reflect `config.tags` after a MicroVM clone resume.
+ * (runtime-id, RC client id) reflect `config.resource.DD_TAGS` after a MicroVM clone resume.
  *
  * @param {ReturnType<typeof createMetricsAggregationClient>} client - The client returned by `createMetricsClient()`
  * @param {import('../config/config-base')} config - Tracer configuration

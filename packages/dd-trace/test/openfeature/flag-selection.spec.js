@@ -64,8 +64,7 @@ describe('OpenFeature flag selection', () => {
         DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_REQUEST_TIMEOUT_SECONDS: 5,
       },
       agent: { DD_SITE: 'datadoghq.com' },
-      resource: {},
-      env: 'my env',
+      resource: { DD_ENV: 'my env' },
     }
     log = {
       debug: sinon.spy(),

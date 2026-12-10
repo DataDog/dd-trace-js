@@ -20,7 +20,7 @@ const cache = {}
 
 /**
  * @param {Pick<import('./config/config-types').ConfigProperties, 'DD_GIT_COMMIT_SHA' | 'DD_GIT_FOLDER_PATH' |
- *   'DD_GIT_PROPERTIES_FILE' | 'DD_GIT_REPOSITORY_URL' | 'DD_TRACE_GIT_METADATA_ENABLED' | 'tags'>} config
+ *   'DD_GIT_PROPERTIES_FILE' | 'DD_GIT_REPOSITORY_URL' | 'DD_TRACE_GIT_METADATA_ENABLED' | 'resource'>} config
  */
 function getGitMetadata (config) {
   if (!config.DD_TRACE_GIT_METADATA_ENABLED) {
@@ -29,8 +29,10 @@ function getGitMetadata (config) {
   }
   if (cache.enabled) return cache.enabled
 
-  let repositoryUrl = removeUserSensitiveInfo(config.DD_GIT_REPOSITORY_URL ?? config.tags[GIT_REPOSITORY_URL])
-  let commitSHA = config.DD_GIT_COMMIT_SHA ?? config.tags[GIT_COMMIT_SHA]
+  let repositoryUrl = removeUserSensitiveInfo(
+    config.DD_GIT_REPOSITORY_URL ?? config.resource.DD_TAGS[GIT_REPOSITORY_URL]
+  )
+  let commitSHA = config.DD_GIT_COMMIT_SHA ?? config.resource.DD_TAGS[GIT_COMMIT_SHA]
 
   if (!repositoryUrl || !commitSHA) {
     const propertiesFile = config.DD_GIT_PROPERTIES_FILE

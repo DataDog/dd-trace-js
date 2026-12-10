@@ -41,10 +41,10 @@ function buildResourceAttributes (config) {
     'telemetry.sdk.language': 'nodejs',
   }
 
-  if (config.env) resourceAttributes['deployment.environment.name'] = config.env
-  if (config.version) resourceAttributes['service.version'] = config.version
+  if (config.resource.DD_ENV) resourceAttributes['deployment.environment.name'] = config.resource.DD_ENV
+  if (config.resource.DD_VERSION) resourceAttributes['service.version'] = config.resource.DD_VERSION
 
-  const { service, version, env, ...filteredTags } = config.tags
+  const { service, version, env, ...filteredTags } = config.resource.DD_TAGS
   Object.assign(resourceAttributes, filteredTags)
 
   // Tracer-owned adoption markers; set after the global tags so a user tag can't contradict them.

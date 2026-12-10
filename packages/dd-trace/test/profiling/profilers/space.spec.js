@@ -36,8 +36,7 @@ function makeSpace (Cls, {
     DD_PROFILING_EXPERIMENTAL_OOM_HEAP_LIMIT_EXTENSION_SIZE: heapLimitExtensionSize,
     DD_PROFILING_EXPERIMENTAL_OOM_MAX_HEAP_EXTENSION_COUNT: maxHeapExtensionCount,
     DD_PROFILING_EXPERIMENTAL_OOM_EXPORT_STRATEGIES: exportStrategies,
-    resource: {},
-    tags,
+    resource: { DD_TAGS: tags },
   }, { tags: { ...tags }, exporters })
   activeProfilers.push(profiler)
   return profiler
@@ -205,8 +204,7 @@ describe('profilers/native/space', () => {
         agent: { DD_TRACE_AGENT_URL: url },
         DD_PROFILING_UPLOAD_TIMEOUT: 60_000,
         resource: {},
-        tracing: {},
-        reportHostname: false,
+        tracing: { DD_TRACE_REPORT_HOSTNAME: false },
       })],
     })
 
@@ -246,8 +244,7 @@ describe('profilers/native/space', () => {
       exporters: [new FileExporter({
         DD_PROFILING_PPROF_PREFIX: '/tmp/profile-',
         resource: {},
-        tracing: {},
-        reportHostname: false,
+        tracing: { DD_TRACE_REPORT_HOSTNAME: false },
       })],
     })
 
@@ -288,8 +285,7 @@ describe('profilers/native/space', () => {
         agent: { DD_TRACE_AGENT_URL: url },
         DD_PROFILING_UPLOAD_TIMEOUT: 60_000,
         resource: {},
-        tracing: {},
-        reportHostname: false,
+        tracing: { DD_TRACE_REPORT_HOSTNAME: false },
       })],
     })
 
