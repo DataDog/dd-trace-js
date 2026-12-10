@@ -213,6 +213,17 @@ function decodePath (path) {
   }
 }
 
+/**
+ * Decode the percent-encoding in the path of a file URL, but keep its query and fragment as they are, because URLs
+ * whose queries only differ in their encoding load distinct ES modules.
+ *
+ * @param {string} url - The file URL, or the part of it that follows `file://`
+ */
+function decodeFileUrl (url) {
+  const path = stripQueryAndFragment(url)
+  return path === url ? decodePath(url) : decodePath(path) + url.slice(path.length)
+}
+
 module.exports = {
   isEmpty,
   isTrue,
@@ -222,6 +233,7 @@ module.exports = {
   getSegment,
   stripQueryAndFragment,
   decodePath,
+  decodeFileUrl,
   ddBasePath: globalThis.__DD_ESBUILD_BASEPATH ||
     calculateDDBasePath(typeof __dirname === 'string' ? __dirname : undefined),
   normalizePluginEnvName,

@@ -4,7 +4,7 @@ const { posix } = require('path')
 const { normalize } = /** @type {{ normalize: (path: string) => string }} */ (
   require('../../../../../vendor/dist/source-map/lib/util')
 )
-const { decodePath } = require('../../util')
+const { decodeFileUrl, decodePath } = require('../../util')
 const { loadSourceMapSync, getOriginalPosition } = require('./source-maps')
 const session = require('./session')
 const log = require('./log')
@@ -53,8 +53,7 @@ module.exports = {
     if (!path) return null // This shouldn't happen, but better safe than sorry
 
     // Script file paths are decoded, so a probe given as a file URL has to be decoded too
-    if (FILE_URL_REGEX.test(path)) path = decodePath(path)
-    path = path.toLowerCase()
+    if (FILE_URL_REGEX.test(path)) path = decodeFileUrl(path)
 
     const bestMatch = { url: null, scriptId: null, sourceMapURL: null, source: null }
     let maxMatchLength = -1
@@ -70,8 +69,10 @@ module.exports = {
 
       // Compare characters from the end
       while (i >= 0 && j >= 0) {
+        // Lowercase both paths one character at a time, because lowercasing a whole string depends on the surrounding
+        // characters, which turns a `Σ` that ends a word into `ς` instead of `σ`
         const fileChar = filePath[i].toLowerCase()
-        const pathChar = path[j]
+        const pathChar = path[j].toLowerCase()
 
         // Check if both characters is a path boundary
         const isBoundary = (fileChar === '/' || fileChar === '\\') && (pathChar === '/' || pathChar === '\\' ||
@@ -141,7 +142,7 @@ module.exports = {
       // the `scriptUrls` map. That might result in this the `scriptUrls.get` call above returning `undefined`, which
       // will throw when `startsWith` is called on it.
       let fileName = scriptUrls.get(frame.location.scriptId)
-      if (fileName.startsWith('file://')) fileName = decodePath(fileName.slice(7))
+      if (fileName.startsWith('file://')) fileName = decodeFileUrl(fileName.slice(7))
 
       let lineNumber = frame.location.lineNumber + 1 // Beware! lineNumber is zero-indexed
       let columnNumber = (frame.location.columnNumber ?? 0) + 1 // Beware! columnNumber is zero-indexed
@@ -246,7 +247,14 @@ session.on('Debugger.scriptParsed', ({ params }) => {
       }
     } else {
       const { url, scriptId, sourceMapURL } = params
-      loadedScripts.push({ filePath: decodePath(url), decoded: false, url, scriptId, sourceMapURL, source: undefined })
+      loadedScripts.push({
+        filePath: decodeFileUrl(url),
+        decoded: false,
+        url,
+        scriptId,
+        sourceMapURL,
+        source: undefined,
+      })
     }
 
     if (reEvaluateProbesTimer === null) {

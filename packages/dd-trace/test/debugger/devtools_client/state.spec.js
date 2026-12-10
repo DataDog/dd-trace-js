@@ -326,6 +326,31 @@ describe('findScriptFromPartialPath', function () {
       assert.strictEqual(state.findScriptFromPartialPath(url.toUpperCase())?.scriptId, 'script-id')
     })
 
+    it('should keep the query and fragment of a file URL encoded', function () {
+      // Each URL loads a distinct ES module, even though their queries and fragments decode to the same strings
+      const literal = 'file:///app%20dir/task.mjs?variant=a#x'
+      const encoded = 'file:///app%20dir/task.mjs?variant=%61#%78'
+      const state = createState([
+        { scriptId: 'literal', url: literal },
+        { scriptId: 'encoded', url: encoded },
+      ])
+
+      assert.strictEqual(state.findScriptFromPartialPath(literal)?.scriptId, 'literal')
+      assert.strictEqual(state.findScriptFromPartialPath(encoded)?.scriptId, 'encoded')
+    })
+
+    it('should match a path that lowercases differently as a whole than one character at a time', function () {
+      // Lowercased as a whole, `ΟΣ` becomes `ος`, but one character at a time, it becomes `οσ`
+      const url = 'file:///app/%CE%9F%CE%A3/index.mjs'
+      const state = createState([
+        { scriptId: 'script-id', url },
+        { scriptId: 'decoy', url: 'file:///index.mjs' },
+      ])
+
+      assert.strictEqual(state.findScriptFromPartialPath(url)?.scriptId, 'script-id')
+      assert.strictEqual(state.findScriptFromPartialPath('/app/ΟΣ/index.mjs')?.scriptId, 'script-id')
+    })
+
     it('should match a script by the host of its UNC file URL', function () {
       const state = createState([
         { scriptId: 'server-a', url: 'file://server-a/share/index.js' },
@@ -624,6 +649,7 @@ describe('getStackFromCallFrames', function () {
     const stateWithEncoding = createState({
       scripts: [
         { scriptId: 'plain', url: 'file:///app%20dir/plain.js' },
+        { scriptId: 'query', url: 'file:///app%20dir/query.mjs?variant=%61' },
         { scriptId: 'encoded', url: 'file:///app%20dir/encoded.js', sourceMapURL: 'encoded.js.map' },
         { scriptId: 'literal', url: 'file:///app%20dir/literal.js', sourceMapURL: 'literal.js.map' },
         { scriptId: 'backslashes', url: 'file:///app%20dir/dist/backslashes.js', sourceMapURL: 'backslashes.js.map' },
@@ -636,12 +662,14 @@ describe('getStackFromCallFrames', function () {
       }),
     })
 
-    const result = await stateWithEncoding.getStackFromCallFrames(['plain', 'encoded', 'literal', 'backslashes'].map(
+    const scriptIds = ['plain', 'query', 'encoded', 'literal', 'backslashes']
+    const result = await stateWithEncoding.getStackFromCallFrames(scriptIds.map(
       (scriptId) => ({ functionName: 'fn', location: { scriptId, lineNumber: 0, columnNumber: 0 } })
     ))
 
     assert.deepStrictEqual(result.map(({ fileName }) => fileName), [
       '/app dir/plain.js',
+      '/app dir/query.mjs?variant=%61',
       '/app dir/src/[id]/original.ts',
       '/app dir/src/100%.ts',
       '/app dir/src/index.ts',

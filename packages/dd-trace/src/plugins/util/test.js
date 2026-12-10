@@ -8,7 +8,7 @@ const { getLageTestSessionName } = require('../../ci-visibility/lage')
 const resolveRunfilePath = require('../../ci-visibility/resolve-runfile-path')
 const log = require('../../log')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../config/helper')
-const { decodePath, getSegment } = require('../../util')
+const { decodeFileUrl, getSegment } = require('../../util')
 const { parse } = require('../../../../../vendor/dist/jest-docblock')
 const satisfies = require('../../../../../vendor/dist/semifies')
 
@@ -2193,10 +2193,10 @@ function parseStackFrameLocation (frame, expectedPath) {
         continue
       }
       const file = scope.slice(0, fileEnd)
-      return { file: isFileUrl ? decodePath(file) : file, line: Number(scope.slice(lineStart, colonBeforeLast)) }
+      return { file: isFileUrl ? decodeFileUrl(file) : file, line: Number(scope.slice(lineStart, colonBeforeLast)) }
     }
     const file = scope.slice(0, colonBeforeLast)
-    return { file: isFileUrl ? decodePath(file) : file, line: Number(scope.slice(lastNumberStart, end)) }
+    return { file: isFileUrl ? decodeFileUrl(file) : file, line: Number(scope.slice(lastNumberStart, end)) }
   }
 }
 

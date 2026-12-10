@@ -3197,6 +3197,7 @@ describe('getFileAndLineNumberFromError', () => {
     const fileUrlWithoutColumnError = { stack: 'Error\n    at handler (file:///repo/test%20dir/a.spec.mjs:3)' }
     const evalError = { stack: 'Error\n    at eval (eval at run (file:///repo/test%20dir/a.mjs:42:13), <anonymous>:1:3)' }
     const filePathError = { stack: 'Error\n    at /repo/test%20dir/a.spec.js:3:7' }
+    const queryError = { stack: 'Error\n    at file:///repo/test%20dir/a.spec.mjs?variant=%61#%78:3:7' }
     // On Windows, the repository root starts with the drive letter
     const windowsFileUrlError = { stack: 'Error\n    at file:///C:/repo/test%20dir/a.spec.mjs:3:7' }
 
@@ -3210,6 +3211,11 @@ describe('getFileAndLineNumberFromError', () => {
     )
     assert.deepStrictEqual(getFileAndLineNumberFromError(evalError, '/repo'), ['/repo/test dir/a.mjs', 42, 0])
     assert.deepStrictEqual(getFileAndLineNumberFromError(filePathError, '/repo'), ['/repo/test%20dir/a.spec.js', 3, 0])
+    // Only the path of a file URL is decoded, as each query loads a distinct ES module
+    assert.deepStrictEqual(
+      getFileAndLineNumberFromError(queryError, '/repo'),
+      ['/repo/test dir/a.spec.mjs?variant=%61#%78', 3, 0]
+    )
     assert.deepStrictEqual(
       getFileAndLineNumberFromError(windowsFileUrlError, 'C:/repo'),
       ['C:/repo/test dir/a.spec.mjs', 3, 0]
