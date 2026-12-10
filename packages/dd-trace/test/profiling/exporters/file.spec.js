@@ -10,6 +10,8 @@ describe('exporters/file', () => {
   let FileExporter
   let fs
 
+  const config = { serviceIdentity: {}, tracing: {} }
+
   beforeEach(() => {
     fs = {
       writeFile: sinon.stub().yields(),
@@ -21,7 +23,7 @@ describe('exporters/file', () => {
   })
 
   it('should export to a file per profile type', async () => {
-    const exporter = new FileExporter({ DD_PROFILING_PPROF_PREFIX: '' })
+    const exporter = new FileExporter({ ...config, DD_PROFILING_PPROF_PREFIX: '' })
     const buffer = Buffer.from('profile')
     const profiles = {
       test: buffer,
@@ -37,7 +39,7 @@ describe('exporters/file', () => {
   })
 
   it('should export the OTLP request of a cycle to a file', async () => {
-    const exporter = new FileExporter({ DD_PROFILING_PPROF_PREFIX: 'myprefix_' })
+    const exporter = new FileExporter({ ...config, DD_PROFILING_PPROF_PREFIX: 'myprefix_' })
     const otlp = Buffer.from('otlp')
     await exporter.export({
       profiles: {},
@@ -51,7 +53,7 @@ describe('exporters/file', () => {
   })
 
   it('should export to a file per profile type with given prefix', async () => {
-    const exporter = new FileExporter({ DD_PROFILING_PPROF_PREFIX: 'myprefix_' })
+    const exporter = new FileExporter({ ...config, DD_PROFILING_PPROF_PREFIX: 'myprefix_' })
     const buffer = Buffer.from('profile')
     const profiles = {
       test: buffer,

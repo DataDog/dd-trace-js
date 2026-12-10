@@ -112,7 +112,7 @@ function enable (config) {
   if (!isReinitializing) injectCh.subscribe(handleLLMObsInjection)
 
   setAgentStrategy(config, useAgentless => {
-    if (useAgentless && !(config.DD_API_KEY && config.site)) {
+    if (useAgentless && !(config.DD_API_KEY && config.agent.DD_SITE)) {
       if (DD_MAJOR < 6 || !config?.startupLogs) {
         // eslint-disable-next-line no-console
         console.error(INCOMPATIBLE_INITIALIZATION)

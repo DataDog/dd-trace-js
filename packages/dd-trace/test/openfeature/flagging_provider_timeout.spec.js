@@ -29,7 +29,7 @@ describe('FlaggingProvider Initialization Timeout', () => {
     }
 
     mockConfig = {
-      service: 'test-service',
+      serviceIdentity: { DD_SERVICE: 'test-service' },
       version: '1.0.0',
       env: 'test',
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },

@@ -20,9 +20,12 @@ const configWithStartupLogs = {
   sampling: {
     DD_TRACE_SAMPLE_RATE: 1,
   },
+  serviceIdentity: { DD_SERVICE: 'test' },
   env: 'production',
-  service: 'test',
-  tags: { version: '1.2.3', invalid_but_listed_due_to_mocking: 42n },
+  tags: {
+    version: '1.2.3',
+    invalid_but_listed_due_to_mocking: 42n,
+  },
   tracing: { DD_LOGS_INJECTION: true },
   runtimeMetrics: true,
   appsec: { DD_APPSEC_ENABLED: true },

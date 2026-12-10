@@ -54,7 +54,7 @@ describe('telemetry (proxy)', () => {
   })
 
   it('should proxy when enabled', () => {
-    const config = { telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
+    const config = { serviceIdentity: {}, telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
 
     proxy.start(config)
     proxy.updateIntegrations()
@@ -75,7 +75,7 @@ describe('telemetry (proxy)', () => {
   })
 
   it('should proxy the profiler state once telemetry is started', () => {
-    const config = { telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
+    const config = { serviceIdentity: {}, telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
 
     proxy.start(config)
     proxy.updateProfilerEnabled(true)
@@ -84,7 +84,7 @@ describe('telemetry (proxy)', () => {
   })
 
   it('should proxy when enabled from updateConfig', () => {
-    const config = { telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
+    const config = { serviceIdentity: {}, telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
 
     proxy.updateConfig([], config)
     proxy.updateIntegrations()
@@ -168,12 +168,10 @@ describe('telemetry', () => {
       agent: {},
       hostname: 'localhost',
       port: traceAgent.address().port,
-      service: 'test service',
+      serviceIdentity: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       env: 'preprod',
-      tags: {
-        'runtime-id': '1a2b3c',
-      },
+      tags: { 'runtime-id': '1a2b3c' },
       circularObject,
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: 'true' },
@@ -415,15 +413,11 @@ describe('telemetry app-heartbeat', () => {
       agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      serviceIdentity: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: {
-        'runtime-id': '1a2b3c',
-      },
     }, { _pluginsByName: pluginsByName })
     clock.tick(HEARTBEAT_INTERVAL)
     assert.strictEqual(beats, 1)
@@ -480,13 +474,13 @@ describe('Telemetry profiler product', () => {
       agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      serviceIdentity: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
+      env: 'preprod',
+      tags: { 'runtime-id': '1a2b3c' },
       appsec: { DD_APPSEC_ENABLED: false, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: profilingEnabled },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: { 'runtime-id': '1a2b3c' },
     }, { _pluginsByName: {} })
   }
 
@@ -562,7 +556,7 @@ describe('Telemetry profiler product', () => {
   it('still batches a pending retry of another request with a profiler change', () => {
     start('auto')
     const configuration = [{ name: 'DD_TRACE_SAMPLE_RATE', value: 0.5, origin: 'remote_config', seq_id: 1 }]
-    const config = { telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
+    const config = { serviceIdentity: {}, telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
     telemetry.updateConfig(configuration, config)
     failNextRequest = true
     telemetry.updateConfig(configuration, config)
@@ -639,15 +633,11 @@ describe('Telemetry extended heartbeat', () => {
       agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      serviceIdentity: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: {
-        'runtime-id': '1a2b3c',
-      },
     }, pluginManager)
     clock.tick(DEFAULT_EXTENDED_HEARTBEAT_INTERVAL)
     assert.strictEqual(extendedHeartbeatRequest, 'app-extended-heartbeat')
@@ -686,15 +676,15 @@ describe('Telemetry extended heartbeat', () => {
       agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      serviceIdentity: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
-      appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
-      profiling: { DD_PROFILING_ENABLED: true },
-      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
       env: 'preprod',
       tags: {
         'runtime-id': '1a2b3c',
       },
+      appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
+      profiling: { DD_PROFILING_ENABLED: true },
+      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
     }
 
     telemetry.start(config, pluginManager)
@@ -795,15 +785,15 @@ describe('Telemetry extended heartbeat', () => {
       agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      serviceIdentity: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
-      appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
-      profiling: { DD_PROFILING_ENABLED: true },
-      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
       env: 'preprod',
       tags: {
         'runtime-id': '1a2b3c',
       },
+      appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
+      profiling: { DD_PROFILING_ENABLED: true },
+      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
     }
 
     telemetry.start(config, pluginManager)
@@ -893,15 +883,15 @@ describe('Telemetry retry', () => {
       agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      serviceIdentity: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
-      appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
-      profiling: { DD_PROFILING_ENABLED: true },
-      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
       env: 'preprod',
       tags: {
         'runtime-id': '1a2b3c',
       },
+      appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
+      profiling: { DD_PROFILING_ENABLED: true },
+      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
     }, {
       _pluginsByName: pluginsByName,
     })
@@ -988,15 +978,15 @@ describe('Telemetry retry', () => {
       agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      serviceIdentity: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
-      appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
-      profiling: { DD_PROFILING_ENABLED: true },
-      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
       env: 'preprod',
       tags: {
         'runtime-id': '1a2b3c',
       },
+      appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
+      profiling: { DD_PROFILING_ENABLED: true },
+      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
     }, {
       _pluginsByName: pluginsByName,
     })
@@ -1065,15 +1055,15 @@ describe('Telemetry retry', () => {
       agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      serviceIdentity: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
-      appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
-      profiling: { DD_PROFILING_ENABLED: true },
-      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
       env: 'preprod',
       tags: {
         'runtime-id': '1a2b3c',
       },
+      appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
+      profiling: { DD_PROFILING_ENABLED: true },
+      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
     }, {
       _pluginsByName: pluginsByName,
     })
@@ -1133,15 +1123,15 @@ describe('Telemetry retry', () => {
       agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      serviceIdentity: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
-      appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
-      profiling: { DD_PROFILING_ENABLED: true },
-      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
       env: 'preprod',
       tags: {
         'runtime-id': '1a2b3c',
       },
+      appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
+      profiling: { DD_PROFILING_ENABLED: true },
+      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
     }, {
       _pluginsByName: pluginsByName,
     })
@@ -1223,15 +1213,11 @@ describe('Telemetry retry', () => {
       agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      serviceIdentity: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: {
-        'runtime-id': '1a2b3c',
-      },
     },
     {
       _pluginsByName: pluginsByName,
@@ -1325,12 +1311,10 @@ describe('AVM OSS', () => {
             agent: {},
             hostname: 'localhost',
             port: traceAgent.address().port,
-            service: 'test service',
+            serviceIdentity: { DD_SERVICE: 'test service' },
             version: '1.2.3-beta4',
             env: 'preprod',
-            tags: {
-              'runtime-id': '1a2b3c',
-            },
+            tags: { 'runtime-id': '1a2b3c' },
             appsec: { DD_APPSEC_ENABLED: false, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
             profiling: { DD_PROFILING_ENABLED: false },
             dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
@@ -1443,13 +1427,13 @@ describe('Telemetry runtime detection', () => {
       agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      serviceIdentity: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
+      env: 'preprod',
+      tags: { 'runtime-id': '1a2b3c' },
       appsec: { DD_APPSEC_ENABLED: false, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: 'false' },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: { 'runtime-id': '1a2b3c' },
     }, { _pluginsByName: {} })
 
     return capturedApplication

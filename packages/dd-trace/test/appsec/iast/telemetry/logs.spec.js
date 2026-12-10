@@ -41,6 +41,7 @@ describe('Telemetry logs', () => {
         DD_TELEMETRY_LOG_COLLECTION_ENABLED: true,
       },
       tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: '' },
+      serviceIdentity: {},
       version: '1.2.3-beta4',
       env: 'preprod',
       tags: { 'runtime-id': '1a2b3c' },
