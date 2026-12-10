@@ -1090,6 +1090,33 @@ describe('ci-visibility settings filesystem cache', () => {
     }
   })
 
+  it('does not fail settings startup when cached settings telemetry formatting throws', async () => {
+    const exporter = makeExporter({ DD_CIVISIBILITY_ITR_ENABLED: true })
+    exporter._resolveCanUseCiVisProtocol(true)
+    cleanup(exporter, TEST_CONFIGURATION)
+
+    const key = cacheKeyForConfiguration(exporter, TEST_CONFIGURATION)
+    const cachedSettings = {
+      ...parseLibraryConfigurationResponse(SETTINGS_NO_GIT),
+      // Valid JSON object whose string coercion throws TypeError in telemetry tag formatting
+      extraUnformattable: { toString: null },
+    }
+    fs.writeFileSync(
+      getCachePath(key),
+      JSON.stringify({ timestamp: Date.now(), data: cachedSettings }),
+      'utf8'
+    )
+
+    try {
+      const resolved = await requestLibraryConfiguration(exporter)
+      assert.strictEqual(resolved.isCodeCoverageEnabled, true)
+      assert.strictEqual(resolved.isSuitesSkippingEnabled, true)
+      assert.strictEqual(resolved.isItrEnabled, true)
+    } finally {
+      cleanup(exporter, TEST_CONFIGURATION)
+    }
+  })
+
   it('does not treat coalesced live settings fetches as filesystem cache hits', async () => {
     const proxyquire = require('proxyquire')
     const incrementCountMetric = sinon.spy()

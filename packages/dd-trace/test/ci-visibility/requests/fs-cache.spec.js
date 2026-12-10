@@ -1599,6 +1599,132 @@ describe('ci-visibility/requests/fs-cache', () => {
       )
       assert.deepStrictEqual(racingReaderCache.readFromCache(floor4Key), { data: { floor4: true } })
     })
+
+    it('syncs fallback floor payloads before committing and excludes decisions from pruning budget', () => {
+      useFakeClock()
+      const baseCache = loadFsCache()
+      const cacheDir = baseCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      // Case 1: O_EXCL fallback fsyncs the payload fd BEFORE creating the commit decision file
+      const events = []
+      const step1Path = path.join(cacheDir, 'dd-epoch.step.1')
+      const step1DecisionPath = `${step1Path}.decision`
+      let step1Fd
+      const syncedFallbackCache = loadFsCache({
+        fs: {
+          linkSync: () => {
+            throw Object.assign(new Error('hard links unsupported'), { code: 'ENOTSUP' })
+          },
+          openSync: (filePath, flags, mode) => {
+            const fd = realFs.openSync(filePath, flags, mode)
+            if (filePath === step1Path) {
+              step1Fd = fd
+              events.push('open-step')
+            } else if (filePath === step1DecisionPath) {
+              events.push('open-decision')
+            }
+            return fd
+          },
+          fsyncSync: (fd) => {
+            if (fd === step1Fd) events.push('fsync-step')
+            return realFs.fsyncSync(fd)
+          },
+          closeSync: (fd) => {
+            if (fd === step1Fd) {
+              events.push('close-step')
+              step1Fd = undefined
+            }
+            return realFs.closeSync(fd)
+          },
+        },
+      })
+
+      const oldSec = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      const marker1 = path.join(cacheDir, 'dd-sync-retired.gen.1')
+      realFs.writeFileSync(marker1, '', 'utf8')
+      realFs.utimesSync(marker1, oldSec, oldSec)
+
+      syncedFallbackCache.writeToCache('sync-trigger', { ok: true })
+      assert.deepStrictEqual(events, ['open-step', 'fsync-step', 'close-step', 'open-decision'])
+      assert.strictEqual(realFs.lstatSync(step1DecisionPath).isFile(), true)
+
+      // Case 2: if fsyncSync fails on the fallback step payload, decisionPath is never published
+      const step2Path = path.join(cacheDir, 'dd-epoch.step.2')
+      const step2DecisionPath = `${step2Path}.decision`
+      let step2Fd
+      const failingSyncCache = loadFsCache({
+        fs: {
+          linkSync: () => {
+            throw Object.assign(new Error('hard links unsupported'), { code: 'ENOTSUP' })
+          },
+          openSync: (filePath, flags, mode) => {
+            const fd = realFs.openSync(filePath, flags, mode)
+            if (filePath === step2Path) step2Fd = fd
+            return fd
+          },
+          fsyncSync: (fd) => {
+            if (fd === step2Fd) {
+              const createdSec = Date.now() / 1000
+              realFs.utimesSync(step2Path, createdSec, createdSec)
+              throw Object.assign(new Error('i/o error'), { code: 'EIO' })
+            }
+            return realFs.fsyncSync(fd)
+          },
+        },
+      })
+      clock.tick(65 * 60 * 1000)
+      const oldSec2 = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      const marker2 = path.join(cacheDir, 'dd-fsync-fail.gen.3')
+      realFs.writeFileSync(marker2, '', 'utf8')
+      realFs.utimesSync(marker2, oldSec2, oldSec2)
+
+      failingSyncCache.writeToCache('fsync-fail-trigger', { ok: true })
+      assert.strictEqual(realFs.existsSync(step2Path), true)
+      assert.strictEqual(realFs.existsSync(step2DecisionPath), false)
+
+      // Case 3: even if an unclean crash leaves a committed decision next to a truncated payload,
+      // readers recover past TAKEOVER_LOCK_TIMEOUT_MS and pruning seals the next step
+      realFs.writeFileSync(step2Path, '{"step":2,"currFloor":4', 'utf8')
+      const crashSec = Date.now() / 1000
+      realFs.utimesSync(step2Path, crashSec, crashSec)
+      realFs.writeFileSync(step2DecisionPath, '', 'utf8')
+      const unrelatedKey = 'unrelated-survives-crash'
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${unrelatedKey}.g2.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { ok: true } }),
+        'utf8'
+      )
+
+      clock.tick(10_000)
+      assert.deepStrictEqual(baseCache.readFromCache(unrelatedKey), { data: { ok: true } })
+      clock.tick(5 * 60 * 1000 + 1)
+      baseCache.writeToCache('seal-after-crash', { ok: true })
+      const step3Path = path.join(cacheDir, 'dd-epoch.step.3')
+      assert.strictEqual(realFs.existsSync(step3Path), true)
+      const step3Record = JSON.parse(realFs.readFileSync(step3Path, 'utf8'))
+      assert.strictEqual(step3Record.currFloor, 4)
+      assert.strictEqual(step3Record.prevFloor, 2)
+      assert.strictEqual(realFs.existsSync(marker2), false)
+
+      // Case 4: 205 decision artifacts ahead of an expired cache file must not consume the
+      // 200-entry pruning budget; the expired file is reclaimed in a single prune pass
+      const expiredKeyPath = path.join(cacheDir, 'dd-zzz-expired-after-decisions.json')
+      const expiredSec = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      realFs.writeFileSync(
+        expiredKeyPath,
+        JSON.stringify({ timestamp: Date.now() - 2 * 60 * 60 * 1000, data: { old: true } }),
+        'utf8'
+      )
+      realFs.utimesSync(expiredKeyPath, expiredSec, expiredSec)
+      for (let i = 10; i < 215; i++) {
+        realFs.writeFileSync(path.join(cacheDir, `dd-epoch.step.${i}.decision`), '', 'utf8')
+      }
+
+      clock.tick(5 * 60 * 1000 + 1)
+      baseCache.writeToCache('prune-budget-trigger', { ok: true })
+      assert.strictEqual(realFs.existsSync(expiredKeyPath), false)
+    })
   })
 
   describe('atomic locks, token ownership, and crash recovery', () => {
@@ -2677,6 +2803,64 @@ describe('ci-visibility/requests/fs-cache', () => {
       clock.tick(1_000)
       finishWorkerA4()
       assert.deepStrictEqual(JSON.parse(realFs.readFileSync(gen3CachePath4, 'utf8')), cachedByB4)
+    })
+
+    it('keeps cache writes in the generation protected by the lease across floor rotations', () => {
+      useFakeClock()
+
+      // Worker A acquires gen 0 lock, directory floor rotates to 2 (within grace window),
+      // and Worker A stalls RIGHT before renameSync while the grace window closes and
+      // Worker B populates gen 2. Because Worker A targets its lease-protected path (gen 0)
+      // rather than the rotated activeGen (gen 2), resuming renameSync never overwrites gen 2.
+      const key = 'floor-rotation-post-check-stall'
+      const workerB = loadFsCache()
+      const cacheDir = workerB.getCacheDir()
+      let stalledBeforeRename = false
+      const workerA = loadFsCache({
+        fs: {
+          renameSync: (src, dest) => {
+            if (!stalledBeforeRename && typeof dest === 'string' && dest.endsWith('.json')) {
+              stalledBeforeRename = true
+              // Grace window closes while Worker A is paused between pre-rename check and renameSync
+              clock.tick(65 * 60 * 1000)
+              workerB.withCache(key, (cacheKey, done) => {
+                workerB.writeToCache(cacheKey, { from: 'replacement-gen2' })
+                done(null, { from: 'replacement-gen2' })
+              }, () => {})
+            }
+            return realFs.renameSync(src, dest)
+          },
+        },
+      })
+
+      let finishWorkerA
+      const doneA = sinon.spy()
+      workerA.withCache(key, (cacheKey, done) => {
+        finishWorkerA = () => {
+          workerA.writeToCache(cacheKey, { from: 'stale-gen0' })
+          done(null, { from: 'stale-gen0' })
+        }
+      }, doneA)
+
+      // Rotate directory floor to 2 while Worker A's gen 0 lease is still active (within grace window)
+      realFs.writeFileSync(path.join(cacheDir, 'dd-epoch.step.1'), JSON.stringify({
+        step: 1,
+        currFloor: 2,
+        prevFloor: 0,
+        rotatedAt: Date.now(),
+      }), 'utf8')
+
+      finishWorkerA()
+      assert.strictEqual(stalledBeforeRename, true)
+      sinon.assert.calledOnceWithExactly(doneA, null, { from: 'stale-gen0' })
+
+      // Worker A landed in gen 0 (protected by its lock), leaving Worker B's gen 2 entry intact
+      const gen2CachePath = path.join(cacheDir, `dd-${key}.g2.json`)
+      const gen0CachePath = path.join(cacheDir, `dd-${key}.json`)
+      assert.strictEqual(realFs.existsSync(gen2CachePath), true)
+      assert.strictEqual(realFs.existsSync(gen0CachePath), true)
+      assert.deepStrictEqual(JSON.parse(realFs.readFileSync(gen2CachePath, 'utf8')).data, { from: 'replacement-gen2' })
+      assert.deepStrictEqual(workerB.readFromCache(key), { data: { from: 'replacement-gen2' } })
     })
   })
 

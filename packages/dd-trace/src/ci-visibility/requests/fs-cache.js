@@ -349,13 +349,14 @@ function parseEpochMarkerFilename (name) {
 }
 
 /**
- * Parses a directory-wide epoch floor step filename `dd-epoch.step.<S>`.
+ * Parses a directory-wide epoch floor step filename `dd-epoch.step.<S>` or its
+ * decision artifact `dd-epoch.step.<S>.decision`.
  *
  * @param {string} name
  * @returns {number | undefined}
  */
 function parseEpochStepFilename (name) {
-  const match = /^dd-epoch\.step\.([1-9]\d*)$/.exec(name)
+  const match = /^dd-epoch\.step\.([1-9]\d*)(?:\.decision)?$/.exec(name)
   if (!match) return
   const step = Number(match[1])
   if (!Number.isSafeInteger(step)) return
@@ -541,7 +542,7 @@ function inspectEpochStepDecision (decisionPath) {
  * @param {number} step
  * @returns {
  *   { state: 'valid', step: number, currFloor: number, prevFloor: number, rotatedAt: number } |
- *   { state: 'unreadable' }
+ *   { state: 'initializing' | 'abandoned' | 'unreadable' }
  * }
  */
 function readCommittedPendingStep (stepPath, step) {
@@ -552,13 +553,29 @@ function readCommittedPendingStep (stepPath, step) {
     return { state: 'unreadable' }
   }
   const record = parseEpochStepRecord(raw, step)
-  if (!record) return { state: 'unreadable' }
-  return {
-    state: 'valid',
-    step: record.step,
-    currFloor: record.currFloor,
-    prevFloor: record.prevFloor,
-    rotatedAt: record.rotatedAt,
+  if (record) {
+    return {
+      state: 'valid',
+      step: record.step,
+      currFloor: record.currFloor,
+      prevFloor: record.prevFloor,
+      rotatedAt: record.rotatedAt,
+    }
+  }
+  // Even with fsyncSync before commit, an unclean restart on a non-barrier filesystem could
+  // leave a committed decision next to a truncated payload. Because the writer already closed
+  // stepPath before creating decisionPath, treating a stale truncated payload as abandoned
+  // lets recovery advance without risking a late-write rollback.
+  try {
+    const stats = fs.lstatSync(stepPath)
+    if (!stats.isFile()) return { state: 'unreadable' }
+    const now = Date.now()
+    if (stats.mtimeMs <= now + MAX_CLOCK_SKEW_MS && now - stats.mtimeMs < TAKEOVER_LOCK_TIMEOUT_MS) {
+      return { state: 'initializing' }
+    }
+    return { state: 'abandoned' }
+  } catch {
+    return { state: 'unreadable' }
   }
 }
 
@@ -737,6 +754,7 @@ function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
       return
     }
     writeAllSync(fd, pendingPayload)
+    fs.fsyncSync(fd)
     fs.closeSync(fd)
     fd = undefined
     if (monotonicNowMs() >= writeDeadline) {
@@ -1449,7 +1467,8 @@ function resolveActiveLeaseWriteGen (dir, cacheKey, lease) {
     lease.leaseLost = true
     return
   }
-  return epoch.activeGen
+  // Publish only to the generation protected by the lock.
+  return lease.gen
 }
 
 /**

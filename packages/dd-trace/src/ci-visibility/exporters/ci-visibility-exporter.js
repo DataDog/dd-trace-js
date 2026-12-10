@@ -583,7 +583,11 @@ class CiVisibilityExporter extends BufferingExporter {
     this.#deferredGitUpload = undefined
     this.#prefetchedFsSkippableSuites.clear()
     if (shouldRecordSettingsTelemetry) {
-      incrementCountMetric(TELEMETRY_GIT_REQUESTS_SETTINGS_RESPONSE, settings)
+      try {
+        incrementCountMetric(TELEMETRY_GIT_REQUESTS_SETTINGS_RESPONSE, settings)
+      } catch (err) {
+        log.debug('Failed to record cached settings telemetry: %s', err?.message || err)
+      }
     }
     writeSettingsToCache(settings)
     this._libraryConfig = this.filterConfiguration(settings)
