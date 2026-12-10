@@ -37,9 +37,7 @@ describe('FlaggingProvider', () => {
     }
 
     mockConfig = {
-      serviceIdentity: { DD_SERVICE: 'test-service' },
-      version: '1.0.0',
-      env: 'test',
+      serviceIdentity: { DD_SERVICE: 'test-service', DD_VERSION: '1.0.0', DD_ENV: 'test' },
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       logging: {},
       debug: true,
@@ -121,7 +119,7 @@ describe('FlaggingProvider', () => {
 
     it('logs the configuration source and an unset SDK environment', () => {
       mockConfig.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE = 'remote_config'
-      delete mockConfig.env
+      delete mockConfig.serviceIdentity.DD_ENV
 
       // eslint-disable-next-line no-new
       new FlaggingProvider(mockTracer, mockConfig)

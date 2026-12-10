@@ -281,8 +281,9 @@ describe('SpanProcessor', () => {
     const config = {
       flush: { DD_TRACE_PARTIAL_FLUSH_MIN_SPANS: 3 },
       stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false },
-      appsec: {},
       tracing: {},
+      apmTracingEnabled: true,
+      appsec: {},
       sampling: {
         DD_TRACE_SAMPLE_RATE: 0,
         DD_SPAN_SAMPLING_RULES: [
@@ -763,7 +764,7 @@ describe('OTLP span metrics service entries', () => {
 
   it('retains the service of a discarded parent when the trace is later kept', () => {
     config.flush.DD_TRACE_PARTIAL_FLUSH_MIN_SPANS = 1
-    tracer._prioritySampler.configure(config.env, {
+    tracer._prioritySampler.configure(config.serviceIdentity.DD_ENV, {
       DD_TRACE_SAMPLING_RULES: [{ sampleRate: 0, discard: true }],
     })
     const root = tracer.startSpan('root')

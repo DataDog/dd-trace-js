@@ -87,7 +87,7 @@ function getHeaders (config, application, reqType, apiKey) {
     'content-type': 'application/json',
     'dd-telemetry-api-version': 'v2',
     'dd-telemetry-request-type': reqType,
-    'dd-session-id': config.tags['runtime-id'],
+    'dd-session-id': config.serviceIdentity.DD_TAGS['runtime-id'],
   }
   if (config.DD_ROOT_JS_SESSION_ID) {
     headers['dd-root-session-id'] = config.DD_ROOT_JS_SESSION_ID
@@ -169,7 +169,7 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
     naming_schema_version: config.tracing.DD_TRACE_SPAN_ATTRIBUTE_SCHEMA ?? '',
     request_type: reqType,
     tracer_time: Math.floor(Date.now() / 1000),
-    runtime_id: config.tags['runtime-id'],
+    runtime_id: config.serviceIdentity.DD_TAGS['runtime-id'],
     seq_id: ++seqId,
     payload: getPayload(payload),
     application,

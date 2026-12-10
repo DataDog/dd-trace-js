@@ -20,8 +20,8 @@ const config = getConfig({ service: 'benchmark', version: '1.0.0', env: 'test' }
 const consumerConfig = {
   url: config.agent.DD_TRACE_AGENT_URL,
   service: config.serviceIdentity.DD_SERVICE,
-  env: config.env,
-  version: config.version,
+  env: config.serviceIdentity.DD_ENV,
+  version: config.serviceIdentity.DD_VERSION,
 }
 const suite = benchmark('openfeature')
 

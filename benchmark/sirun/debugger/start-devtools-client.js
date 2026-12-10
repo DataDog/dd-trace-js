@@ -76,6 +76,7 @@ const captureTimeoutMs = Number(process.env.DD_DYNAMIC_INSTRUMENTATION_CAPTURE_T
 const evaluationTimeoutMs = Number(process.env.DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS || '50')
 const url = new URL('http://127.0.0.1:8126')
 const service = 'debugger-benchmark'
+const tags = { 'runtime-id': 'debugger-benchmark' }
 const config = {
   DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED: false,
   DD_TRACE_GIT_METADATA_ENABLED: false,
@@ -94,8 +95,8 @@ const config = {
   logLevel: 'error',
   port: 8126,
   service,
-  serviceIdentity: { DD_SERVICE: service },
-  tags: { 'runtime-id': 'debugger-benchmark' },
+  serviceIdentity: { DD_SERVICE: service, DD_TAGS: tags },
+  tags,
   agent: { DD_TRACE_AGENT_URL: url },
   url,
   version: undefined,

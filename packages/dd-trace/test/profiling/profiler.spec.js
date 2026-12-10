@@ -95,7 +95,7 @@ describe('profiler', function () {
       const [method, level0] = compression.split('-')
       const level = level0 ? Number.parseInt(level0, 10) : undefined
       return {
-        tags: { ...config.tags },
+        tags: { ...config.serviceIdentity.DD_TAGS },
         exporters,
         flushInterval: config.DD_PROFILING_UPLOAD_PERIOD * 1000,
         profilers,
@@ -104,7 +104,7 @@ describe('profiler', function () {
         otlp,
       }
     },
-    getProfilingTags: (config) => ({ ...config.tags }),
+    getProfilingTags: (config) => ({ ...config.serviceIdentity.DD_TAGS }),
   }
 
   async function waitForExport () {
@@ -182,8 +182,7 @@ describe('profiler', function () {
       exporters,
       url: 'http://127.0.0.1:8126',
       DD_PROFILING_UPLOAD_PERIOD: flushInterval / 1000,
-      serviceIdentity: {},
-      tags: {},
+      serviceIdentity: { DD_TAGS: {} },
       tracing: {},
       ...overrides,
     }
@@ -594,7 +593,7 @@ describe('profiler', function () {
       wallProfiler.capture.returns({ visit: sinon.stub().throws(new Error('wall visit failed')) })
       wallProfiler.getInfo.returns({ wall: true })
       spaceProfiler.getInfo.returns({ space: true })
-      await profiler.start(makeStartOptions({ serviceIdentity: {}, tags: { service: 'otlp-service' } }))
+      await profiler.start(makeStartOptions({ serviceIdentity: { DD_TAGS: { service: 'otlp-service' } } }))
 
       await profiler._collect('periodic')
 
@@ -738,7 +737,7 @@ describe('profiler', function () {
       process.env.WEBSITE_SITE_NAME = 'website_name'
       process.env.WEBSITE_OWNER_NAME = 'subscription_id+resource_group-regionwebspace'
       try {
-        await profiler.start(makeStartOptions({ serviceIdentity: { DD_SERVICE: 'otlp-service' }, tags }))
+        await profiler.start(makeStartOptions({ serviceIdentity: { DD_SERVICE: 'otlp-service', DD_TAGS: tags } }))
         clock.tick(interval)
         for (let i = 0; i < 100 && exporter.export.notCalled; i++) {
           await new Promise(resolve => setImmediate(resolve))
@@ -802,7 +801,7 @@ describe('profiler', function () {
       process.env.AWS_LAMBDA_FUNCTION_NAME = 'otlp-function'
       try {
         await profiler.start(makeStartOptions({
-          serviceIdentity: { DD_SERVICE: 'otlp-service' }, tags: { service: 'otlp-service' },
+          serviceIdentity: { DD_SERVICE: 'otlp-service', DD_TAGS: { service: 'otlp-service' } },
         }))
         clock.tick(interval)
         // Encoding the request yields to the event loop
@@ -965,7 +964,7 @@ describe('profiler', function () {
       process.env = {
         DD_PROFILING_DEBUG_UPLOAD_COMPRESSION: compression,
       }
-      await profiler.start(makeStartOptions({ serviceIdentity: {}, tags: { foo: 'foo' } }))
+      await profiler.start(makeStartOptions({ serviceIdentity: { DD_TAGS: { foo: 'foo' } } }))
       process.env = env
 
       clock.tick(interval)
@@ -1313,10 +1312,10 @@ describe('profiler', function () {
         exportSpecs.push(exportSpec)
         return Promise.resolve()
       })
-      const startOptions = makeStartOptions({ serviceIdentity: {}, tags: { 'runtime-id': 'initial-id' } })
+      const startOptions = makeStartOptions({ serviceIdentity: { DD_TAGS: { 'runtime-id': 'initial-id' } } })
       await profiler.start(startOptions)
 
-      startOptions.tags['runtime-id'] = 'refreshed-id'
+      startOptions.serviceIdentity.DD_TAGS['runtime-id'] = 'refreshed-id'
 
       await clock.tickAsync(interval)
 
@@ -1336,10 +1335,10 @@ describe('profiler', function () {
           return Promise.resolve()
         }
       })
-      const startOptions = makeStartOptions({ serviceIdentity: {}, tags: { 'runtime-id': 'initial-id' } })
+      const startOptions = makeStartOptions({ serviceIdentity: { DD_TAGS: { 'runtime-id': 'initial-id' } } })
       await profiler.start(startOptions)
 
-      startOptions.tags['runtime-id'] = 'refreshed-id'
+      startOptions.serviceIdentity.DD_TAGS['runtime-id'] = 'refreshed-id'
       wallProfiler.start.firstCall.args[0].nearOOMCallback('wall', wallProfile, {})
 
       const { tags } = await exporterPromise

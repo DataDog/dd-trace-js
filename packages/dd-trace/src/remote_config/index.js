@@ -61,7 +61,7 @@ class RemoteConfig {
     this.#agentless = config.DD_AGENTLESS_ENABLED
     this.url = config.agent.DD_TRACE_AGENT_URL
 
-    tagger.add(config.tags, {
+    tagger.add(config.serviceIdentity.DD_TAGS, {
       '_dd.rc.client_id': clientId,
     })
 
@@ -99,12 +99,12 @@ class RemoteConfig {
         products: /** @type {string[]} */ ([]), // updated by `updateProducts()`
         is_tracer: true,
         client_tracer: {
-          runtime_id: config.tags['runtime-id'],
+          runtime_id: config.serviceIdentity.DD_TAGS['runtime-id'],
           language: 'node',
           tracer_version: tracerVersion,
           service: config.serviceIdentity.DD_SERVICE,
-          env: config.env,
-          app_version: config.version,
+          env: config.serviceIdentity.DD_ENV,
+          app_version: config.serviceIdentity.DD_VERSION,
           extra_services: /** @type {string[]} */ ([]),
           tags: tracerTags,
           [processTags.REMOTE_CONFIG_FIELD_NAME]: processTags.tagsArray,
@@ -130,10 +130,10 @@ class RemoteConfig {
 
       this.#fetcher = createAgentlessFetcher({
         clientId,
-        runtimeId: config.tags['runtime-id'],
+        runtimeId: config.serviceIdentity.DD_TAGS['runtime-id'],
         service: config.serviceIdentity.DD_SERVICE,
-        env: config.env ?? '',
-        appVersion: config.version ?? '',
+        env: config.serviceIdentity.DD_ENV ?? '',
+        appVersion: config.serviceIdentity.DD_VERSION ?? '',
         tags: tracerTags,
         processTags: processTags.tagsArray,
         language: 'node',
@@ -772,11 +772,11 @@ function decodeCapabilities (encodedCapabilities) {
 function getTagsString (config, repositoryUrl, commitSHA) {
   const tags = repositoryUrl
     ? {
-        ...config.tags,
+        ...config.serviceIdentity.DD_TAGS,
         [GIT_REPOSITORY_URL]: repositoryUrl,
         [GIT_COMMIT_SHA]: commitSHA,
       }
-    : config.tags
+    : config.serviceIdentity.DD_TAGS
   return Object.entries(tags).map((pair) => pair.join(':'))
 }
 
@@ -789,9 +789,9 @@ function getTagsString (config, repositoryUrl, commitSHA) {
 function refreshIdentity (config) {
   clientId = uuid()
   if (client !== undefined) {
-    config.tags['_dd.rc.client_id'] = clientId
+    config.serviceIdentity.DD_TAGS['_dd.rc.client_id'] = clientId
     client.id = clientId
-    client.client_tracer.runtime_id = config.tags['runtime-id']
+    client.client_tracer.runtime_id = config.serviceIdentity.DD_TAGS['runtime-id']
     const { commitSHA, repositoryUrl } = getGitMetadata(config)
     client.client_tracer.tags = getTagsString(config, repositoryUrl, commitSHA)
   }

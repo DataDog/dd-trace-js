@@ -204,8 +204,7 @@ if (mode === 'nested' && isMainThread) {
       writer = new Writer(/** @type {Config} */ ({
         agent: { DD_TRACE_AGENT_URL: url },
         logging: {},
-        serviceIdentity: { DD_SERVICE: 'worker-test' },
-        env: 'test',
+        serviceIdentity: { DD_SERVICE: 'worker-test', DD_ENV: 'test', DD_VERSION: '1.2.3' },
       }))
       const directRoute = { url, basePath: '', headers: { 'DD-API-KEY': 'test-key' } }
       writer.setEnabled(true, mode === 'fallback'

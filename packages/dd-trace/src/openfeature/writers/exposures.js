@@ -123,12 +123,12 @@ class ExposuresWriter extends BaseFFEWriter {
       service: config.serviceIdentity.DD_SERVICE,
     }
 
-    if (config.version !== undefined) {
-      context.version = config.version
+    if (config.serviceIdentity.DD_VERSION !== undefined) {
+      context.version = config.serviceIdentity.DD_VERSION
     }
 
-    if (config.env !== undefined) {
-      context.env = config.env
+    if (config.serviceIdentity.DD_ENV !== undefined) {
+      context.env = config.serviceIdentity.DD_ENV
     }
 
     this.#context = context

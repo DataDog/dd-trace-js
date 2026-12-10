@@ -11,7 +11,7 @@ class AgentlessCiVisibilityExporter extends CiVisibilityExporter {
     super(config)
     const site = config.agent.DD_SITE
     const { testOptimization } = config
-    const tags = config.tags
+    const tags = config.serviceIdentity.DD_TAGS
     const { DD_CIVISIBILITY_AGENTLESS_URL: url } = testOptimization
     // we don't need to request /info because we are using agentless by configuration
     this._isInitialized = true

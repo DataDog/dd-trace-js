@@ -96,7 +96,7 @@ function configInfo () {
     version: tracerVersion,
     lang: 'nodejs',
     lang_version: process.versions.node,
-    env: config.env,
+    env: config.serviceIdentity.DD_ENV,
     enabled: config.enabled,
     service: config.serviceIdentity.DD_SERVICE,
     agent_url: url,
@@ -104,7 +104,7 @@ function configInfo () {
     sample_rate: config.sampling.DD_TRACE_SAMPLE_RATE,
     sample_rate_limit: config.sampling.DD_TRACE_RATE_LIMIT,
     sampling_rules: samplingRules,
-    tags: config.tags,
+    tags: config.serviceIdentity.DD_TAGS,
     log_injection_enabled: !!config.tracing.DD_LOGS_INJECTION,
     runtime_metrics_enabled: !!config.runtimeMetrics,
     profiling_enabled: profilingEnabled === 'true' || profilingEnabled === 'auto',
@@ -112,7 +112,7 @@ function configInfo () {
     data_streams_enabled: !!config.dataStreams.DD_DATA_STREAMS_ENABLED,
     ...otelConfig,
   }
-  if (config.tags?.version) startupLog.dd_version = config.tags.version
+  if (config.serviceIdentity.DD_TAGS?.version) startupLog.dd_version = config.serviceIdentity.DD_TAGS.version
   return startupLog
 }
 

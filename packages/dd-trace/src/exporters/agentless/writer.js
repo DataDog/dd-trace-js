@@ -163,7 +163,7 @@ class AgentlessWriter extends BaseWriter {
       hostname: this.#metadata.hostname,
       env,
       service: config.serviceIdentity.DD_SERVICE,
-      version: config.version,
+      version: config.serviceIdentity.DD_VERSION,
       runtimeId: runtimeID,
       containerId: this.#metadata.containerId,
       tracerVersion,

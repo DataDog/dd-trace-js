@@ -38,12 +38,12 @@ function storeConfig (config) {
       : undefined
 
     const metadata = new processDiscovery.TracerMetadata(
-      config.tags['runtime-id'],
+      config.serviceIdentity.DD_TAGS['runtime-id'],
       tracerVersion,
       config.hostname,
       config.serviceIdentity.DD_SERVICE || null,
-      config.env || null,
-      config.version || null,
+      config.serviceIdentity.DD_ENV || null,
+      config.serviceIdentity.DD_VERSION || null,
       processTagsSerialized,
       containerId || null,
       threadlocalMetadata

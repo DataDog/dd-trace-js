@@ -19,9 +19,11 @@ describe('LogPropagator', () => {
   beforeEach(() => {
     config = {
       traceId: {},
-      serviceIdentity: { DD_SERVICE: 'test' },
-      env: 'dev',
-      version: '1.0.0',
+      serviceIdentity: {
+        DD_SERVICE: 'test',
+        DD_ENV: 'dev',
+        DD_VERSION: '1.0.0',
+      },
     }
     LogPropagator = require('../../../src/opentracing/propagation/log')
     propagator = new LogPropagator(config)

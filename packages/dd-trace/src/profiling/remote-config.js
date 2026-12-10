@@ -249,7 +249,7 @@ function getSpecificity (targets, config) {
     const hasEnv = env !== undefined && env !== '*'
     // The agent and the backend match normalized values, so compare normalized values too.
     if ((hasService && normalizeService(service) !== normalizeService(config.serviceIdentity.DD_SERVICE)) ||
-        (hasEnv && normalizeService(env) !== normalizeService(config.env))) {
+        (hasEnv && normalizeService(env) !== normalizeService(config.serviceIdentity.DD_ENV))) {
       continue
     }
 

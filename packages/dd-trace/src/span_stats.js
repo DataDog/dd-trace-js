@@ -430,8 +430,12 @@ class SpanStatsProcessor {
         interval = 10,
       } = {},
       agent: { DD_TRACE_AGENT_URL: url }, hostname, port,
-      env, tags, version: appVersion,
-      reportHostname,
+      serviceIdentity: {
+        DD_ENV: env,
+        DD_TAGS: tags,
+        DD_VERSION: appVersion,
+      },
+      tracing: { DD_TRACE_REPORT_HOSTNAME: reportHostname },
       _DD_TRACE_METRICS_OTEL_FLUSH_INTERVAL: flushIntervalMs,
     } = config
     if (!otlpExporter) {
@@ -507,7 +511,7 @@ class SpanStatsProcessor {
         Stats: this.#toV06Payload(drained),
         Lang: 'javascript',
         TracerVersion: pkg.version,
-        RuntimeID: this.#config.tags['runtime-id'],
+        RuntimeID: this.#config.serviceIdentity.DD_TAGS['runtime-id'],
         Sequence: ++this.sequence,
         ProcessTags: processTags.serialized,
       }, done)

@@ -1065,6 +1065,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "namespace": "serviceIdentity",
         "configurationNames": [
           "env"
         ],
@@ -2127,6 +2128,7 @@
       {
         "implementation": "A",
         "type": "map",
+        "namespace": "serviceIdentity",
         "default": "",
         "configurationNames": [
           "tags"
@@ -4171,6 +4173,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "configurationNames": [
           "reportHostname"
         ],
@@ -4478,6 +4481,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "namespace": "serviceIdentity",
         "configurationNames": [
           "version"
         ],

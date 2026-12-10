@@ -409,7 +409,7 @@ class PromptManager {
     }
 
     const request = promptRequest(promptId, {
-      env: this.config.env,
+      env: this.config.serviceIdentity.DD_ENV,
       targetingKey,
       attributes,
     })
@@ -431,7 +431,7 @@ class PromptManager {
   async refreshPrompt (promptId) {
     this.#requireOrigin()
     this.#requireApiKey()
-    const request = promptRequest(promptId, { env: this.config.env })
+    const request = promptRequest(promptId, { env: this.config.serviceIdentity.DD_ENV })
     this.pendingFetches.delete(request.key)
     const result = await this.#fetchAndCache(request)
     return result.prompt
