@@ -12,7 +12,7 @@ describe('Plugin', () => {
       services.shutdown()
     })
 
-    it('should initialize DogStatsDClient with explicit config values', () => {
+    it('should initialize DogStatsDClient and ExternalLogger with explicit config values', () => {
       const flush = sinon.stub()
       const DogStatsDClient = sinon.stub().returns({
         flush,
@@ -37,7 +37,7 @@ describe('Plugin', () => {
         version: '1.2.3',
       })
 
-      proxiedServices.init(config)
+      proxiedServices.init({ ...config, DD_API_KEY: 'api-key' })
 
       sinon.assert.calledOnceWithExactly(DogStatsDClient, {
         host: config.dogstatsd.DD_DOGSTATSD_HOST,
@@ -50,6 +50,7 @@ describe('Plugin', () => {
         ],
       })
       sinon.assert.notCalled(NoopDogStatsDClient)
+      sinon.assert.calledOnceWithMatch(ExternalLogger, { service: 'bar' })
 
       proxiedServices.shutdown()
     })

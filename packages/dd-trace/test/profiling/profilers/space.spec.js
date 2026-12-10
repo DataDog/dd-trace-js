@@ -36,6 +36,7 @@ function makeSpace (Cls, {
     DD_PROFILING_EXPERIMENTAL_OOM_HEAP_LIMIT_EXTENSION_SIZE: heapLimitExtensionSize,
     DD_PROFILING_EXPERIMENTAL_OOM_MAX_HEAP_EXTENSION_COUNT: maxHeapExtensionCount,
     DD_PROFILING_EXPERIMENTAL_OOM_EXPORT_STRATEGIES: exportStrategies,
+    serviceIdentity: {},
     tags,
   }, { tags: { ...tags }, exporters })
   activeProfilers.push(profiler)

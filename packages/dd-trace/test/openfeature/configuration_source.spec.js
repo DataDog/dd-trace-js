@@ -16,6 +16,9 @@ describe('OpenFeature configuration source', () => {
 
   beforeEach(() => {
     config = {
+      agent: {
+        DD_SITE: 'datadoghq.com',
+      },
       DD_API_KEY: 'test-api-key',
       featureFlags: {
         DD_FEATURE_FLAGS_ENABLED: true,
@@ -24,7 +27,7 @@ describe('OpenFeature configuration source', () => {
         DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_POLL_INTERVAL_SECONDS: 30,
         DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_REQUEST_TIMEOUT_SECONDS: 5,
       },
-      site: 'datadoghq.com',
+      serviceIdentity: {},
       env: 'my env',
     }
     log = {
@@ -58,7 +61,7 @@ describe('OpenFeature configuration source', () => {
   })
 
   it('derives the staging UFC CDN endpoint from DD_SITE', () => {
-    config.site = 'datad0g.com'
+    config.agent.DD_SITE = 'datad0g.com'
     config.env = 'staging'
 
     assert.strictEqual(
@@ -68,7 +71,7 @@ describe('OpenFeature configuration source', () => {
   })
 
   it('uses shared site normalization for the managed UFC endpoint', () => {
-    config.site = '  MOCK-INTAKE.INVALID  '
+    config.agent.DD_SITE = '  MOCK-INTAKE.INVALID  '
 
     assert.strictEqual(
       createSourceConfig().endpoint.toString(),
@@ -77,7 +80,7 @@ describe('OpenFeature configuration source', () => {
   })
 
   it('rejects an invalid managed site without including its value', () => {
-    config.site = 'sensitive\\invalid.example'
+    config.agent.DD_SITE = 'sensitive\\invalid.example'
 
     assert.throws(
       () => configurationSource.create(config, sinon.spy()),
@@ -176,7 +179,7 @@ describe('OpenFeature configuration source', () => {
   })
 
   it('derives and creates the managed GovCloud endpoint without hard-coding availability', () => {
-    config.site = 'DDOG-GOV.COM'
+    config.agent.DD_SITE = 'DDOG-GOV.COM'
     config.env = 'prod'
     const applyConfiguration = sinon.spy()
 
@@ -204,7 +207,7 @@ describe('OpenFeature configuration source', () => {
   })
 
   it('allows an operator-owned agentless endpoint on GovCloud', () => {
-    config.site = 'ddog-gov.com'
+    config.agent.DD_SITE = 'ddog-gov.com'
     config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL =
       'https://flags.example.test/custom/ufc?tenant=test'
 
@@ -252,13 +255,13 @@ describe('OpenFeature configuration source', () => {
   })
 
   it('passes the tracer service so the CDN can attribute usage to it', () => {
-    config.service = 'checkout'
+    config.serviceIdentity.DD_SERVICE = 'checkout'
 
     assert.strictEqual(createSourceConfig().service, 'checkout')
   })
 
   it('passes the service to a custom endpoint, unlike the API key', () => {
-    config.service = 'checkout'
+    config.serviceIdentity.DD_SERVICE = 'checkout'
     config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL =
       'https://flags.example.test/custom/ufc'
 
@@ -284,24 +287,24 @@ describe('OpenFeature configuration source', () => {
   it('passes the normalized service, or none when nothing is left of it', () => {
     for (const [service, sent] of NORMALIZED_SERVICES) {
       AgentlessConfigurationSource.resetHistory()
-      config.service = service
+      config.serviceIdentity.DD_SERVICE = service
 
       assert.strictEqual(createSourceConfig().service, sent, JSON.stringify(service))
     }
   })
 
   it('derives only the service it sends, not the tracer service', () => {
-    config.service = 'My Service'
+    config.serviceIdentity.DD_SERVICE = 'My Service'
 
     assert.strictEqual(createSourceConfig().service, 'my_service')
-    assert.strictEqual(config.service, 'My Service')
+    assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'My Service')
   })
 
   it('logs a service that has no normalized name', () => {
     for (const service of ['支付', '___']) {
       AgentlessConfigurationSource.resetHistory()
       log.debug.resetHistory()
-      config.service = service
+      config.serviceIdentity.DD_SERVICE = service
 
       assert.strictEqual(createSourceConfig().service, undefined, service)
       sinon.assert.calledWithExactly(
@@ -313,7 +316,7 @@ describe('OpenFeature configuration source', () => {
   })
 
   it('does not pass an empty service', () => {
-    config.service = ''
+    config.serviceIdentity.DD_SERVICE = ''
 
     assert.strictEqual(createSourceConfig().service, undefined)
     sinon.assert.calledOnce(log.debug)
@@ -351,13 +354,13 @@ describe('OpenFeature configuration source', () => {
     }
 
     it('sends the normalized service in DD-Service', async () => {
-      config.service = 'My Service'
+      config.serviceIdentity.DD_SERVICE = 'My Service'
 
       assert.strictEqual((await firstRequestHeaders())['DD-Service'], 'my_service')
     })
 
     it('sends a non-ASCII service as its normalized name, which Node.js accepts in a header', async () => {
-      config.service = 'caf\u00E9-api'
+      config.serviceIdentity.DD_SERVICE = 'caf\u00E9-api'
 
       const headers = await firstRequestHeaders()
 
@@ -370,7 +373,7 @@ describe('OpenFeature configuration source', () => {
       for (const service of ['支付', '___']) {
         source?.stop()
         requests = []
-        config.service = service
+        config.serviceIdentity.DD_SERVICE = service
 
         assert.strictEqual(Object.hasOwn(await firstRequestHeaders(), 'DD-Service'), false, service)
       }
@@ -414,7 +417,7 @@ describe('OpenFeature configuration source', () => {
 
   it('does not create an agentless source for Remote Config delivery', () => {
     config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE = 'remote_config'
-    delete config.site
+    delete config.agent.DD_SITE
 
     const source = configurationSource.create(config, sinon.spy())
 
@@ -451,7 +454,7 @@ describe('OpenFeature configuration source', () => {
 
   it('does not create an agentless source when Feature Flags are disabled', () => {
     config.featureFlags.DD_FEATURE_FLAGS_ENABLED = false
-    delete config.site
+    delete config.agent.DD_SITE
 
     const source = configurationSource.create(config, sinon.spy())
 

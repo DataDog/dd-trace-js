@@ -113,7 +113,8 @@ describe('evaluation telemetry opt-out', () => {
   async function register (enabled, consent = false, name = 'telemetry-opt-out', ready = true) {
     const config = {
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
-      service: 'telemetry-opt-out',
+      serviceIdentity: { DD_SERVICE: 'telemetry-opt-out' },
+      logging: {},
       DD_METRICS_OTEL_ENABLED: true,
       featureFlags: {
         [option]: enabled,

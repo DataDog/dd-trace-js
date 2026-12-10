@@ -209,7 +209,7 @@ describe('test agent helper', () => {
       const secondConfig = global._ddtrace._tracer._config
       assert.notStrictEqual(secondConfig, firstConfig)
       assert.strictEqual(secondConfig.codeOriginForSpans.enabled, true)
-      assert.strictEqual(secondConfig.service, 'second')
+      assert.strictEqual(secondConfig.serviceIdentity.DD_SERVICE, 'second')
     })
 
     it('rebuilds when a previously-passed tracerConfig is mutated in place', async () => {
@@ -220,7 +220,7 @@ describe('test agent helper', () => {
       cfg.service = 'second'
       await agent.load([], {}, cfg)
       assert.notStrictEqual(global._ddtrace._tracer._config.tags['runtime-id'], firstId)
-      assert.strictEqual(global._ddtrace._tracer._config.service, 'second')
+      assert.strictEqual(global._ddtrace._tracer._config.serviceIdentity.DD_SERVICE, 'second')
     })
 
     it('rebuilds the tracer when a DD_* env changes between consecutive loads', async () => {

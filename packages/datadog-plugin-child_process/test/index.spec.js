@@ -40,7 +40,7 @@ describe('Child process plugin', () => {
       }
 
       configStub = {
-        service: 'test-service',
+        serviceIdentity: { DD_SERVICE: 'test-service' },
       }
     })
 
