@@ -25,6 +25,7 @@ variables:
   MD_REPORT_ONLY_CHANGES: "1"
 
 build-benchmark-ci-images:
+  stage: benchmarks
   rules:
     - if: '$CI_COMMIT_REF_NAME =~ /^graphite-base\/.*$/'
       when: never
