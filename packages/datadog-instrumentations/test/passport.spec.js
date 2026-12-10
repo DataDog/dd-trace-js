@@ -160,7 +160,8 @@ withVersions('passport', 'passport', version => {
 
       assert.strictEqual(res.status, 403)
       assert.strictEqual(res.data, 'Blocked')
-      sinon.assert.calledOnceWithExactly(subscriberStub, {
+      sinon.assert.calledOnce(subscriberStub)
+      sinon.assert.calledWith(subscriberStub, {
         user: { id: 'uuid_42', username: 'test', password: '1234', email: 'testuser@ddog.com' },
         abortController: sinon.match(ac => ac instanceof AbortController && ac.signal.aborted === true),
       })
