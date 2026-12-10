@@ -48,13 +48,13 @@ const { NODE_MAJOR } = require('../../version')
 
 const latestVersions = require('../../packages/dd-trace/test/plugins/versions/package.json').dependencies
 const { suiteLocalExpectations, assertDeclarationLocations } = require('./exclusion-executions')
+const { getVitestBrowserConfig } = require('./versions')
 
-const isLegacyBrowserProvider = process.env.VITEST_BROWSER_LEGACY === '1' || NODE_MAJOR <= 18
-const browserProvider = process.env.VITEST_BROWSER_PROVIDER || 'playwright'
-const latestVitestVersion = browserProvider === 'webdriverio'
-  ? latestVersions['@vitest/browser-webdriverio']
-  : latestVersions.vitest
-const vitestVersion = isLegacyBrowserProvider ? '3.2.6' : latestVitestVersion
+const {
+  provider: browserProvider,
+  legacy: isLegacyBrowserProvider,
+  version: vitestVersion,
+} = getVitestBrowserConfig(NODE_MAJOR, process.env)
 const browserName = browserProvider === 'webdriverio' ? 'chrome' : 'chromium'
 const browserProjectName = `browser-${browserName}`
 const browserProviderDescription = browserProvider === 'playwright' ? '' : ` with ${browserProvider}`

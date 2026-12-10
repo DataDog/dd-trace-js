@@ -25,7 +25,7 @@ const {
   oldest: oldestPlaywrightVersion,
 } = require('../integration-tests/playwright/versions')
 const seleniumVersions = require('../integration-tests/selenium/versions')
-const { getVitestVersions } = require('../integration-tests/vitest/versions')
+const { getVitestBrowserConfig, getVitestVersions } = require('../integration-tests/vitest/versions')
 const { getWebdriverioVersions } = require('../integration-tests/webdriverio/versions')
 const { DD_MAJOR } = require('../version')
 
@@ -436,6 +436,11 @@ function readTestRuns () {
           testEnv.PACKAGE_NAMES = FRAMEWORK_PACKAGES[framework]
           const selector = `${framework.toUpperCase()}_VERSION`
           testEnv[selector] = expandTestValue(env[selector] ?? 'latest', context)
+          if (framework === 'vitest') {
+            for (const name of ['SPEC', 'VITEST_BROWSER_PROVIDER', 'VITEST_BROWSER_LEGACY']) {
+              if (env[name] !== undefined) testEnv[name] = expandTestValue(env[name], context)
+            }
+          }
         }
         runs.push({ nodeRange: state.nodeRange, env: testEnv, framework })
       }
@@ -507,13 +512,16 @@ function readTestDeclarations (dependency, integration, plugins) {
 
 /**
  * @param {string} framework
- * @param {string} selector
+ * @param {typeof process.env} env
  * @param {string} nodeVersion
  */
-function readFrameworkVersions (framework, selector, nodeVersion) {
+function readFrameworkVersions (framework, env, nodeVersion) {
+  const selector = env[`${framework.toUpperCase()}_VERSION`]
   if (framework === 'selenium') return seleniumVersions
   if (framework === 'vitest') {
-    const versions = getVitestVersions(semver.major(nodeVersion))
+    const nodeMajor = semver.major(nodeVersion)
+    if (env.SPEC === 'vitest.browser') return [getVitestBrowserConfig(nodeMajor, env).version]
+    const versions = getVitestVersions(nodeMajor)
     if (selector === 'all') return versions
     if (selector === 'oldest') return [versions[0]]
     if (selector === 'latest') return [versions.at(-1)]
@@ -560,8 +568,7 @@ function resolveDependencyVersions (
 
   for (const { env, framework } of testEnvironments) {
     if (framework) {
-      const selector = env[`${framework.toUpperCase()}_VERSION`]
-      for (const range of readFrameworkVersions(framework, selector, nodeVersion)) {
+      for (const range of readFrameworkVersions(framework, env, nodeVersion)) {
         const version = semver.maxSatisfying(packageVersions, getCappedRange(dependency, range))
         if (!version) throw new Error(`Could not resolve '${dependency}@${range}' from npm metadata`)
         if (!brokenVersionReason(dependency, version, nodeVersion)) {

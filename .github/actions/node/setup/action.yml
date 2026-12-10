@@ -23,11 +23,24 @@ runs:
         LATEST_VERSION: ${{ env.LATEST_VERSION }}
       shell: bash
       run: |
+        set -e
         node_version() {
           local file="packages/dd-trace/test/plugins/versions/package.json"
-          [ -f "$file" ] && node -p \
-            "require('./${file}').dependencies['node-${1}'].replace('npm:node@','')" \
-            || echo "${1}"
+          if [ ! -f "$file" ]; then
+            echo "$1"
+            return
+          fi
+          # Browser images run setup before Node is installed. npm writes one dependency per line.
+          local entry='^[[:space:]]*"node-'"$1"'"[[:space:]]*:[[:space:]]*"npm:node@([0-9]+\.[0-9]+\.[0-9]+)"'
+          local line
+          while IFS= read -r line; do
+            if [[ "$line" =~ $entry ]]; then
+              echo "${BASH_REMATCH[1]}"
+              return
+            fi
+          done < "$file"
+          echo "Missing or invalid node-$1 pin in $file" >&2
+          return 1
         }
         case "$VERSION" in
           eol)         version=16 ;;
@@ -36,6 +49,7 @@ runs:
           # See the Widen engines.node for CI step below, which restores >=18 on the 18/20 legs.
           oldest)      version=$(node_version 18) ;;
           maintenance) version=$(node_version 20) ;;
+          22-pinned)   version=$(node_version 22) ;;
           active)      version=$(node_version 24) ;;
           latest)      version=${LATEST_VERSION:-$(node_version 26)}
                       # When a custom/nightly version is requested via latest,

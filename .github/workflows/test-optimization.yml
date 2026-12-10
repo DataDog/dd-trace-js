@@ -252,19 +252,18 @@ jobs:
       matrix:
         # Keep the regular, failure video, and Test Optimization suites in separate lanes; together they exceed the
         # CI time budget. Both Test Optimization versions also run each adapter in its own lane.
-        # The shared "latest" resolves to Node 26.2.0; WebdriverIO 10.2 requires >=26.12.1 on Node 26.
-        # Use its supported Node 22 runtime here to avoid changing Node versions for unrelated jobs.
+        # Keep the latest WebdriverIO suite on Node 22 when the shared latest alias moves.
         include:
           - node-version: oldest
             webdriverio-version: oldest
             spec: webdriverio
-          - node-version: '22.24.0'
+          - node-version: 22-pinned
             webdriverio-version: latest
             spec: webdriverio
           - node-version: oldest
             webdriverio-version: oldest
             spec: webdriverio.failure-videos
-          - node-version: '22.24.0'
+          - node-version: 22-pinned
             webdriverio-version: latest
             spec: webdriverio.failure-videos
           - node-version: oldest
@@ -275,11 +274,11 @@ jobs:
             webdriverio-version: oldest
             spec: webdriverio.test-optimization
             adapter: jasmine
-          - node-version: '22.24.0'
+          - node-version: 22-pinned
             webdriverio-version: latest
             spec: webdriverio.test-optimization
             adapter: mocha
-          - node-version: '22.24.0'
+          - node-version: 22-pinned
             webdriverio-version: latest
             spec: webdriverio.test-optimization
             adapter: jasmine
@@ -673,7 +672,7 @@ jobs:
             browser-provider: playwright
             container-image: ${{ fromJson(needs.playwright-image.outputs.images).latest.latest }}
           # Use the same WebdriverIO-compatible runtime as integration-webdriverio above.
-          - version: '22.24.0'
+          - version: 22-pinned
             browser-provider: webdriverio
             container-image: ${{ needs.browser-tools.outputs.image }}
             browser-binary: /usr/bin/google-chrome
