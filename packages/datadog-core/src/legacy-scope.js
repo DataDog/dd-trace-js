@@ -50,6 +50,10 @@ class MetadataScope {
     return this.#capture
   }
 
+  getMetadata () {
+    return this.#metadata
+  }
+
   get noop () {
     return this.#metadata.noop
   }
@@ -147,7 +151,10 @@ function getStoreView (store) {
 
 /** @param {MetadataScope | Record<string | symbol, unknown> | undefined} store */
 function getLegacyMetadata (store) {
-  return store?.[capture]?.getMetadata() ?? store
+  const scope = store instanceof MetadataScope
+    ? store
+    : /** @type {MetadataScope | undefined} */ (store?.[activation])
+  return scope?.getMetadata() ?? store
 }
 
 /**

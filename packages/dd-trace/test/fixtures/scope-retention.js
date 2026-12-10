@@ -8,7 +8,7 @@ const { context, ROOT_CONTEXT, trace } = require('@opentelemetry/api')
 const { isACFActive, storage } = require('../../../datadog-core/src/storage')
 const { getDataStreamsContext, setDataStreamsContext } = require('../../src/datastreams/context')
 const TracerProvider = require('../../src/opentelemetry/tracer_provider')
-const { acquireChannels, enterCh, releaseChannels } = require('../../src/storage-channels')
+const { acquireChannels, enterCh, getActiveSpan, releaseChannels } = require('../../src/storage-channels')
 
 const tracer = require('../../../..').init({ plugins: false, startupLogs: false, url: 'http://127.0.0.1:1' })
 const scope = tracer.scope()
@@ -131,15 +131,18 @@ function checkLiveStore () {
   }
   parent.finish()
 
-  legacy.run({ noop: true, [key]: initial }, () => {
+  legacy.run({ noop: true, [key]: initial, dataStreamsContext: pathway }, () => {
     tracer.trace('origin', span => {
       const store = legacy.getStore()
       assert.strictEqual(legacy.getHandle().noop, true)
-      assert.deepStrictEqual({ ...store }, { span, noop: true, [key]: initial })
+      assert.deepStrictEqual({ ...store }, { span, noop: true, [key]: initial, dataStreamsContext: pathway })
       assert.ok('span' in store)
       assert.ok(key in store)
 
-      const captured = legacy.run(store, () => tracer.startSpan('captured'))
+      const captured = legacy.run(store, () => {
+        assert.strictEqual(getDataStreamsContext(), pathway)
+        return tracer.startSpan('captured')
+      })
       captured.finish()
       assert.doesNotMatch(inspect(captured), /request context for inspection/)
 
@@ -170,7 +173,7 @@ function checkTransitions () {
   const child = tracer.startSpan('child')
   const transitions = []
   const error = new Error('scope callback')
-  const onEnter = () => transitions.push(scope.active())
+  const onEnter = () => transitions.push(getActiveSpan() ?? null)
 
   acquireChannels(false)
   enterCh.subscribe(onEnter)
