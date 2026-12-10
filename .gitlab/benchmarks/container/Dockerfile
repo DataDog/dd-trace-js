@@ -71,5 +71,7 @@ WORKDIR /app
 
 # Benchmarking Platform tooling (bp-runner, analyzer, github-tools) at BP_TOOLS_REF.
 ENV PATH="/etc/poetry/bin:$PATH"
-RUN --mount=type=ssh BP_TOOLS_REF=$(cat /etc/bp-tools-ref) bp-install bp-runner benchmark-analyzer github-tools
+RUN --mount=type=ssh export BP_TOOLS_REF="$(cat /etc/bp-tools-ref)" \
+  && test -n "$BP_TOOLS_REF" \
+  && bp-install bp-runner benchmark-analyzer github-tools
 RUN python3 -m pip check
