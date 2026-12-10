@@ -508,6 +508,9 @@ export interface GeneratedConfig {
     DD_LLMOBS_PROJECT_NAME: string | undefined;
     DD_LLMOBS_SAMPLE_RATE: number;
   };
+  logging: {
+    DD_TRACE_STARTUP_LOGS_OUTPUT: "stderr" | "stdout" | "stderr-json";
+  };
   logLevel: "debug" | "info" | "warn" | "error";
   mcp: {
     DD_MCP_CAPTURE_INTENT: boolean | undefined;
@@ -589,7 +592,6 @@ export interface GeneratedConfig {
   service: string;
   site: string;
   startupLogs: boolean;
-  startupLogsOutput: "stderr" | "stdout" | "stderr-json";
   stats: {
     DD_TRACE_STATS_COMPUTATION_ENABLED: boolean;
   };

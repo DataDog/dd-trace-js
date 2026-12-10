@@ -18,6 +18,7 @@ const configWithStartupLogs = {
   agent: { DD_TRACE_AGENT_URL: new URL('http://example.com:4321/') },
   debug: true,
   startupLogs: true,
+  logging: { DD_TRACE_STARTUP_LOGS_OUTPUT: 'stderr' },
   sampling: {
     DD_TRACE_SAMPLE_RATE: 1,
   },

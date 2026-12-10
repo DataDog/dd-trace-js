@@ -3307,19 +3307,19 @@ describe('Config', () => {
 
   describe('startup log output', () => {
     it('defaults to stderr-json', () => {
-      assert.strictEqual(getConfig().startupLogsOutput, 'stderr-json')
+      assert.strictEqual(getConfig().logging.DD_TRACE_STARTUP_LOGS_OUTPUT, 'stderr-json')
     })
 
     it('preserves the v5 startup logs default', () => {
       const config = getConfig({ startupLogsOutput: 'stdout' }, { ddMajor: 5 })
       assert.strictEqual(config.startupLogs, false)
-      assert.strictEqual(config.startupLogsOutput, 'stdout')
+      assert.strictEqual(config.logging.DD_TRACE_STARTUP_LOGS_OUTPUT, 'stdout')
     })
 
     for (const output of ['stderr', 'stdout', 'stderr-json']) {
       it(`accepts ${output} from the environment and reports its origin`, () => {
         process.env.DD_TRACE_STARTUP_LOGS_OUTPUT = output.toUpperCase()
-        assert.strictEqual(getConfig().startupLogsOutput, output)
+        assert.strictEqual(getConfig().logging.DD_TRACE_STARTUP_LOGS_OUTPUT, output)
         assertConfigUpdateContains(updateConfig.lastCall.args[0], [{
           name: 'DD_TRACE_STARTUP_LOGS_OUTPUT', value: output.toUpperCase(), origin: 'env_var',
         }])
@@ -3327,7 +3327,8 @@ describe('Config', () => {
 
       it(`gives programmatic ${output} precedence over the environment`, () => {
         process.env.DD_TRACE_STARTUP_LOGS_OUTPUT = output === 'stdout' ? 'stderr' : 'stdout'
-        assert.strictEqual(getConfig({ startupLogsOutput: output }).startupLogsOutput, output)
+        const config = getConfig({ startupLogsOutput: output })
+        assert.strictEqual(config.logging.DD_TRACE_STARTUP_LOGS_OUTPUT, output)
         assertConfigUpdateContains(updateConfig.lastCall.args[0], [{
           name: 'DD_TRACE_STARTUP_LOGS_OUTPUT', value: output, origin: 'code',
         }])
@@ -3337,7 +3338,7 @@ describe('Config', () => {
     for (const output of ['auto', '', 'file']) {
       it(`rejects unsupported environment output ${JSON.stringify(output)}`, () => {
         process.env.DD_TRACE_STARTUP_LOGS_OUTPUT = output
-        assert.strictEqual(getConfig().startupLogsOutput, 'stderr-json')
+        assert.strictEqual(getConfig().logging.DD_TRACE_STARTUP_LOGS_OUTPUT, 'stderr-json')
         sinon.assert.calledWithExactly(
           log.warn,
           `Invalid value: ${inspect(output)} for DD_TRACE_STARTUP_LOGS_OUTPUT (source: env_var), picked default`,
@@ -3345,7 +3346,8 @@ describe('Config', () => {
       })
 
       it(`rejects unsupported programmatic output ${JSON.stringify(output)}`, () => {
-        assert.strictEqual(getConfig({ startupLogsOutput: output }).startupLogsOutput, 'stderr-json')
+        const config = getConfig({ startupLogsOutput: output })
+        assert.strictEqual(config.logging.DD_TRACE_STARTUP_LOGS_OUTPUT, 'stderr-json')
         sinon.assert.calledWithExactly(
           log.warn,
           `Invalid value: ${inspect(output)} for startupLogsOutput (source: code), picked default`,

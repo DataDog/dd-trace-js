@@ -133,7 +133,7 @@ function tracerInfo () {
  */
 function setStartupLogConfig (aConfig, pipelines) {
   config = aConfig
-  switch (config.startupLogsOutput) {
+  switch (config.logging.DD_TRACE_STARTUP_LOGS_OUTPUT) {
     case 'stdout':
       writeSummary = info
       break

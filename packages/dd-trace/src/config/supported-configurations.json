@@ -4337,6 +4337,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "namespace": "logging",
         "allowed": "stderr|stdout|stderr-json",
         "transform": "toLowerCase",
         "configurationNames": [
