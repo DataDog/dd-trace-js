@@ -13,11 +13,13 @@ const fs = require('node:fs')
 const { describe, before, it } = require('mocha')
 const semver = require('semver')
 
+const { BUN, BUN_CONFIG, withBun } = require('../helpers/bun')
+
 // sub process must be executed inside TEST_DIR
 const TEST_DIR = pathModule.join(__dirname, '.')
 const execSync = (command, options) => {
   console.log(command)
-  chproc.execSync(command, { ...(options ?? {}), cwd: TEST_DIR })
+  chproc.execSync(command, { env: withBun(), ...(options ?? {}), cwd: TEST_DIR })
 }
 const rmSync = (path, options) => fs.rmSync(pathModule.join(TEST_DIR, path), options)
 const readFileSync = (path, options) => fs.readFileSync(pathModule.join(TEST_DIR, path), options)
@@ -37,17 +39,17 @@ esbuildVersions.forEach((version) => {
 
     before(() => {
       process.chdir(TEST_DIR)
-      execSync('npm install', {
+      execSync(`"${BUN}" install --config="${BUN_CONFIG}" --linker=hoisted --no-save`, {
         timeout,
       })
-      execSync(`npm install esbuild@${version}`, {
+      execSync(`"${BUN}" add esbuild@${version} --config="${BUN_CONFIG}" --linker=hoisted --no-save`, {
         timeout,
       })
     })
 
     after(() => {
       process.chdir(originalDir)
-      execSync('npm remove esbuild', {
+      execSync(`"${BUN}" remove esbuild --config="${BUN_CONFIG}" --linker=hoisted --no-save`, {
         timeout,
       })
     })

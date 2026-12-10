@@ -42,13 +42,22 @@ describe('Plugin Manager', () => {
   function makeTracerConfig (overrides = {}) {
     return {
       plugins: true,
-      spanAttributeSchema: 'v0',
-      spanRemoveIntegrationFromService: false,
       // The real tracer Config always carries the testOptimization namespace;
       // #getSharedConfig reads it, so the stand-in must provide it too.
       testOptimization: {},
-      tracing: {},
+      dbm: {
+        DD_DBM_INJECT_SQL_BASEHASH: false,
+        DD_DBM_PROPAGATION_MODE: 'disabled',
+      },
+      dataStreams: {
+        DD_DATA_STREAMS_ENABLED: false,
+      },
       ...overrides,
+      tracing: {
+        DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0',
+        DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: false,
+        ...overrides.tracing,
+      },
     }
   }
 
@@ -243,9 +252,10 @@ describe('Plugin Manager', () => {
 
       it('should keep the config for future configure calls', () => {
         pm.configurePlugin('two', { foo: 'bar' })
-        pm.configure(makeTracerConfig())
+        pm.configure(makeTracerConfig({ dataStreams: { DD_DATA_STREAMS_ENABLED: true } }))
         loadChannel.publish({ name: 'two' })
         sinon.assert.calledWithMatch(Two.prototype.configure, {
+          dsmEnabled: true,
           enabled: true,
           foo: 'bar',
         })
@@ -424,8 +434,8 @@ describe('Plugin Manager', () => {
       })
 
       it('configures the plugin once per configuration with the latest settings', () => {
-        pm.configure(makeTracerConfig({ serviceMapping: { 'aws-lambda': 'first' } }))
-        pm.configure(makeTracerConfig({ serviceMapping: { 'aws-lambda': 'second' } }))
+        pm.configure(makeTracerConfig({ tracing: { DD_SERVICE_MAPPING: { 'aws-lambda': 'first' } } }))
+        pm.configure(makeTracerConfig({ tracing: { DD_SERVICE_MAPPING: { 'aws-lambda': 'second' } } }))
 
         assert.deepStrictEqual(instantiated, ['aws-lambda'])
         sinon.assert.calledTwice(AwsLambda.prototype.configure)
@@ -438,7 +448,7 @@ describe('Plugin Manager', () => {
           DD_API_KEY: 'api-key',
           DD_APM_FLUSH_DEADLINE_MILLISECONDS: 25,
           DD_TRACE_AWS_ADD_SPAN_POINTERS: true,
-          dsmEnabled: true,
+          dataStreams: { DD_DATA_STREAMS_ENABLED: true },
           lambda: {
             DD_API_KEY_SECRET_ARN: 'secret-arn',
             DD_CAPTURE_LAMBDA_PAYLOAD: true,
@@ -456,7 +466,7 @@ describe('Plugin Manager', () => {
             DD_TRACE_AWS_SERVICE_REPRESENTATION_ENABLED: false,
             DD_TRACE_MANAGED_SERVICES: false,
           },
-          logInjection: false,
+          tracing: { DD_LOGS_INJECTION: false },
           site: 'datadoghq.eu',
         }))
 
@@ -616,12 +626,25 @@ describe('Plugin Manager', () => {
 
       process.env.AWS_LAMBDA_FUNCTION_NAME = 'late-lambda'
       try {
-        pm.configure(makeTracerConfig({ serviceMapping: { 'aws-lambda': 'late-service' } }))
+        pm.configure(makeTracerConfig({ tracing: { DD_SERVICE_MAPPING: { 'aws-lambda': 'late-service' } } }))
         assert.deepStrictEqual(instantiated, ['aws-lambda'])
         sinon.assert.calledOnceWithMatch(AwsLambda.prototype.configure, { enabled: true, service: 'late-service' })
       } finally {
         delete process.env.AWS_LAMBDA_FUNCTION_NAME
       }
+    })
+
+    it('translates canonical DBM settings for database plugins', () => {
+      pm.configure(makeTracerConfig({
+        dbm: {
+          DD_DBM_PROPAGATION_MODE: 'service',
+        },
+      }))
+      loadChannel.publish({ name: 'two' })
+
+      sinon.assert.calledWithMatch(Two.prototype.configure, {
+        dbmPropagationMode: 'service',
+      })
     })
 
     describe('without the load event', () => {
@@ -809,10 +832,17 @@ describe('Plugin Manager', () => {
     })
 
     it('observes configuration options', () => {
-      const tracing = { DD_TRACE_EXPERIMENTAL_EXPORTER: 'jest_worker' }
+      const tracing = {
+        DD_LOGS_INJECTION: true,
+        DD_SERVICE_MAPPING: { two: 'deux' },
+        DD_TRACE_EXPERIMENTAL_EXPORTER: 'jest_worker',
+        DD_TRACE_HEADER_TAGS: ['x-foo:bar'],
+        DD_TRACE_MIDDLEWARE_TRACING_ENABLED: false,
+        DD_TRACE_WEBSOCKET_MESSAGES_ENABLED: true,
+        DD_TRACE_WEBSOCKET_MESSAGES_INHERIT_SAMPLING: false,
+        DD_TRACE_WEBSOCKET_MESSAGES_SEPARATE_TRACES: true,
+      }
       pm.configure(makeTracerConfig({
-        serviceMapping: { two: 'deux' },
-        logInjection: true,
         DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP: '.*',
         clientIpEnabled: true,
         tracing,
@@ -822,9 +852,14 @@ describe('Plugin Manager', () => {
       sinon.assert.calledWithMatch(Two.prototype.configure, {
         enabled: true,
         service: 'deux',
+        headers: ['x-foo:bar'],
         logInjection: true,
+        middleware: false,
         queryStringObfuscation: '.*',
         clientIpEnabled: true,
+        traceWebsocketMessagesEnabled: true,
+        traceWebsocketMessagesInheritSampling: false,
+        traceWebsocketMessagesSeparateTraces: true,
         tracing,
       })
       sinon.assert.calledWithMatch(Four.prototype.configure, {
@@ -837,16 +872,16 @@ describe('Plugin Manager', () => {
     })
 
     it('passes the live dsmEnabled to already loaded plugins on every configure', () => {
-      const config = makeTracerConfig({ dsmEnabled: false })
+      const config = makeTracerConfig()
       pm.configure(config)
       loadChannel.publish({ name: 'two' })
       assert.strictEqual(Two.prototype.configure.lastCall.args[0].dsmEnabled, false)
 
-      config.dsmEnabled = true
+      config.dataStreams.DD_DATA_STREAMS_ENABLED = true
       pm.configure(config)
       assert.strictEqual(Two.prototype.configure.lastCall.args[0].dsmEnabled, true)
 
-      config.dsmEnabled = false
+      config.dataStreams.DD_DATA_STREAMS_ENABLED = false
       pm.configure(config)
       assert.strictEqual(Two.prototype.configure.lastCall.args[0].dsmEnabled, false)
     })

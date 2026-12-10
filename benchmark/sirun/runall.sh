@@ -64,7 +64,7 @@ fi
     bun install --frozen-lockfile || (sleep 60 && bun install --frozen-lockfile)
     PLUGINS="bluebird|q|graphql|express" npm run services
   else
-    yarn install --ignore-engines || (sleep 60 && yarn install --ignore-engines)
+    yarn install --frozen-lockfile --ignore-engines || (sleep 60 && yarn install --frozen-lockfile --ignore-engines)
     PLUGINS="bluebird|q|graphql|express" yarn services
   fi
 )

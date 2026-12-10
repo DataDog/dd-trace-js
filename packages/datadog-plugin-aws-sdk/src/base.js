@@ -195,6 +195,17 @@ class BaseAwsSdkPlugin extends ClientPlugin {
     })
   }
 
+  /**
+   * @template T
+   * @param {Record<string, unknown> | undefined} store
+   * @param {() => T} fn
+   */
+  withResponseStore (store, fn) {
+    const legacyStorage = storage('legacy')
+    // Node skips restoring the store when run() receives the already-active store.
+    return legacyStorage.run(store === legacyStorage.getStore() ? { ...store } : store, fn)
+  }
+
   requestInject (span, request) {
     // implemented by subclasses, or not
   }

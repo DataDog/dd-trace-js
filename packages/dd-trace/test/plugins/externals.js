@@ -93,6 +93,10 @@ module.exports = {
       versions: ['>=3'],
     },
     {
+      name: 'sqs-consumer',
+      versions: ['15.0.5'],
+    },
+    {
       name: '@aws-sdk/node-http-handler',
       versions: ['>=3'],
     },

@@ -147,6 +147,15 @@
         "namespace": "mcp"
       }
     ],
+    "DD_MCP_DISTRIBUTED_TRACING": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "true",
+        "namespace": "mcp",
+        "description": "Propagate trace context through metadata on instrumented MCP requests."
+      }
+    ],
     "DD_MIN_COLD_START_DURATION": [
       {
         "implementation": "B",
@@ -903,6 +912,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "dataStreams",
         "default": "false",
         "configurationNames": [
           "dsmEnabled"
@@ -920,6 +930,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "dbm",
         "configurationNames": [
           "dbm.injectSqlBaseHash"
         ],
@@ -930,6 +941,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "namespace": "dbm",
         "configurationNames": [
           "dbmPropagationMode"
         ],
@@ -942,6 +954,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "namespace": "dogstatsd",
         "configurationNames": [
           "dogstatsd.hostname"
         ],
@@ -955,6 +968,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "namespace": "dogstatsd",
         "configurationNames": [
           "dogstatsd.port"
         ],
@@ -1677,6 +1691,7 @@
       {
         "implementation": "B",
         "type": "boolean",
+        "namespace": "tracing",
         "configurationNames": [
           "logInjection"
         ],
@@ -1986,7 +2001,8 @@
           "runtimeMetrics.enabled",
           "runtimeMetrics"
         ],
-        "default": "false"
+        "default": "false",
+        "namespace": "runtimeMetrics"
       }
     ],
     "DD_RUNTIME_METRICS_EVENT_LOOP_ENABLED": [
@@ -1996,7 +2012,8 @@
         "configurationNames": [
           "runtimeMetrics.eventLoop"
         ],
-        "default": "true"
+        "default": "true",
+        "namespace": "runtimeMetrics"
       }
     ],
     "DD_RUNTIME_METRICS_FLUSH_INTERVAL": [
@@ -2013,7 +2030,8 @@
         "configurationNames": [
           "runtimeMetrics.native"
         ],
-        "default": "true"
+        "default": "true",
+        "namespace": "runtimeMetrics"
       }
     ],
     "DD_RUNTIME_METRICS_GC_ENABLED": [
@@ -2023,7 +2041,8 @@
         "configurationNames": [
           "runtimeMetrics.gc"
         ],
-        "default": "true"
+        "default": "true",
+        "namespace": "runtimeMetrics"
       }
     ],
     "DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED": [
@@ -2033,7 +2052,8 @@
         "configurationNames": [
           "runtimeMetricsRuntimeId"
         ],
-        "default": "false"
+        "default": "false",
+        "namespace": "runtimeMetrics"
       }
     ],
     "DD_ROOT_JS_SESSION_ID": [
@@ -2063,6 +2083,7 @@
       {
         "implementation": "C",
         "type": "map",
+        "namespace": "tracing",
         "configurationNames": [
           "serviceMapping"
         ],
@@ -2084,6 +2105,7 @@
       {
         "implementation": "D",
         "type": "json",
+        "namespace": "sampling",
         "configurationNames": [
           "spanSamplingRules"
         ],
@@ -2265,7 +2287,8 @@
         "default": "true",
         "configurationNames": [
           "traceId128BitGenerationEnabled"
-        ]
+        ],
+        "namespace": "traceId"
       }
     ],
     "DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED": [
@@ -2275,7 +2298,8 @@
         "default": "true",
         "configurationNames": [
           "traceId128BitLoggingEnabled"
-        ]
+        ],
+        "namespace": "traceId"
       }
     ],
     "DD_TRACE_AEROSPIKE_ENABLED": [
@@ -2715,6 +2739,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "namespace": "baggage",
         "default": "8192",
         "configurationNames": [
           "baggageMaxBytes"
@@ -2725,6 +2750,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "namespace": "baggage",
         "default": "64",
         "configurationNames": [
           "baggageMaxItems"
@@ -2735,6 +2761,7 @@
       {
         "implementation": "A",
         "type": "array",
+        "namespace": "baggage",
         "default": "user.id, session.id, account.id",
         "configurationNames": [
           "baggageTagKeys"
@@ -3094,6 +3121,7 @@
       {
         "implementation": "B",
         "type": "int",
+        "namespace": "flush",
         "configurationNames": [
           "flushInterval"
         ],
@@ -3280,6 +3308,7 @@
       {
         "implementation": "A",
         "type": "array",
+        "namespace": "tracing",
         "default": "",
         "configurationNames": [
           "headerTags"
@@ -3549,6 +3578,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "baggage",
         "default": "true",
         "configurationNames": [
           "legacyBaggageEnabled"
@@ -3623,6 +3653,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "default": "true",
         "configurationNames": [
           "middlewareTracingEnabled"
@@ -3852,6 +3883,7 @@
       {
         "implementation": "B",
         "type": "int",
+        "namespace": "flush",
         "configurationNames": [
           "flushMinSpans"
         ],
@@ -3883,6 +3915,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "configurationNames": [
           "spanComputePeerService"
         ],
@@ -3893,6 +3926,7 @@
       {
         "implementation": "A",
         "type": "map",
+        "namespace": "tracing",
         "configurationNames": [
           "peerServiceMapping"
         ],
@@ -4025,6 +4059,7 @@
       {
         "implementation": "B",
         "type": "array",
+        "namespace": "propagation",
         "configurationNames": [
           "tracePropagationStyle.extract"
         ],
@@ -4039,6 +4074,7 @@
       {
         "implementation": "B",
         "type": "array",
+        "namespace": "propagation",
         "configurationNames": [
           "tracePropagationStyle.inject"
         ],
@@ -4074,6 +4110,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "namespace": "sampling",
         "configurationNames": [
           "rateLimit"
         ],
@@ -4119,6 +4156,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "default": "false",
         "configurationNames": [
           "spanRemoveIntegrationFromService"
@@ -4174,6 +4212,7 @@
       {
         "implementation": "B",
         "type": "decimal",
+        "namespace": "sampling",
         "configurationNames": [
           "sampleRate"
         ],
@@ -4185,6 +4224,7 @@
       {
         "implementation": "E",
         "type": "json",
+        "namespace": "sampling",
         "configurationNames": [
           "samplingRules"
         ],
@@ -4238,6 +4278,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "namespace": "tracing",
         "allowed": "v0|v1",
         "transform": "toLowerCase",
         "configurationNames": [
@@ -4365,6 +4406,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "default": "true",
         "configurationNames": [
           "traceWebsocketMessagesEnabled"
@@ -4375,6 +4417,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "default": "true",
         "configurationNames": [
           "traceWebsocketMessagesInheritSampling"
@@ -4385,6 +4428,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "default": "true",
         "configurationNames": [
           "traceWebsocketMessagesSeparateTraces"

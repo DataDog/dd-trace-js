@@ -55,6 +55,7 @@ const {
   TEST_ITR_SKIPPING_ENABLED,
   TEST_MODULE,
   TEST_MODULE_ID,
+  TEST_NAME,
   TEST_SESSION_ID,
   TEST_SOURCE_FILE,
   TEST_SUITE,
@@ -743,7 +744,11 @@ describe('CiPlugin', () => {
       'runs fast',
       'tests/perf.spec.js',
       suiteSpan,
-      { [TEST_SOURCE_FILE]: 'tests/perf.spec.js', [GIT_BRANCH]: 'override-branch' },
+      {
+        [TEST_SOURCE_FILE]: 'tests/perf.spec.js',
+        [GIT_BRANCH]: 'override-branch',
+        [TEST_FRAMEWORK_ADAPTER]: 'extra-adapter',
+      },
       'exec-42',
       9999
     )
@@ -761,6 +766,8 @@ describe('CiPlugin', () => {
     assert.strictEqual(options.integrationName, 'vitest')
     assert.strictEqual(options.tags[GIT_COMMIT_SHA], plugin.testEnvironmentMetadata[GIT_COMMIT_SHA])
     assert.strictEqual(options.tags[GIT_BRANCH], 'override-branch')
+    assert.strictEqual(options.tags[TEST_NAME], 'runs fast')
+    assert.strictEqual(options.tags[TEST_SUITE], 'tests/perf.spec.js')
     assert.strictEqual(options.tags[TEST_FRAMEWORK], 'vitest')
     assert.strictEqual(options.tags[TEST_FRAMEWORK_VERSION], '3.1.0')
     assert.strictEqual(options.tags[TEST_FRAMEWORK_ADAPTER], 'custom-adapter')
@@ -797,6 +804,11 @@ describe('CiPlugin', () => {
       isUnsupportedCIProvider: false,
       tags: { hasCodeOwners: false },
     })
+
+    plugin.startTestSpan('silent test', 'tests/silent.spec.js', undefined, undefined, undefined, undefined, {
+      skipCreatedTelemetry: true,
+    })
+    sinon.assert.calledTwice(exportTelemetry)
   })
 
   it('uploads regular coverage reports from canonical paths', () => {

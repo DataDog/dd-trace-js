@@ -583,6 +583,7 @@ module.exports = {
   getTestSuitePath,
   getCodeOwnersFileEntries,
   getCodeOwnersForFilename,
+  assignTestCommonTags,
   getTestCommonTags,
   getTestLevelsMetadataTags,
   getTestSessionCommonTags,
@@ -1089,19 +1090,32 @@ function getTestParentSpan (tracer, testExecutionId) {
   return tracer.extract('text_map', carrier)
 }
 
+/**
+ * Assigns common test-level tags directly onto an existing span tags object.
+ *
+ * @param {Record<string, unknown>} target
+ * @param {string} name
+ * @param {string} suite
+ * @param {string | undefined} version
+ * @param {string} testFramework
+ */
+function assignTestCommonTags (target, name, suite, version, testFramework) {
+  target[SPAN_TYPE] = 'test'
+  target[TEST_TYPE] = getTestTypeFromFramework(testFramework)
+  target[TEST_FRAMEWORK] = testFramework
+  target[SAMPLING_RULE_DECISION] = 1
+  target[SAMPLING_PRIORITY] = AUTO_KEEP
+  target[TEST_NAME] = name
+  target[TEST_SUITE] = suite
+  target[RESOURCE_NAME] = `${suite}.${name}`
+  target[TEST_FRAMEWORK_VERSION] = version
+  target[LIBRARY_VERSION] = ddTraceVersion
+}
+
 function getTestCommonTags (name, suite, version, testFramework) {
-  return {
-    [SPAN_TYPE]: 'test',
-    [TEST_TYPE]: getTestTypeFromFramework(testFramework),
-    [TEST_FRAMEWORK]: testFramework,
-    [SAMPLING_RULE_DECISION]: 1,
-    [SAMPLING_PRIORITY]: AUTO_KEEP,
-    [TEST_NAME]: name,
-    [TEST_SUITE]: suite,
-    [RESOURCE_NAME]: `${suite}.${name}`,
-    [TEST_FRAMEWORK_VERSION]: version,
-    [LIBRARY_VERSION]: ddTraceVersion,
-  }
+  const tags = {}
+  assignTestCommonTags(tags, name, suite, version, testFramework)
+  return tags
 }
 
 /**

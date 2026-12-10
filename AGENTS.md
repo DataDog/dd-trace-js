@@ -9,6 +9,8 @@ precedence within their scope.
 
 - Use a Node.js version satisfying `package.json#engines`; service-backed tests require Docker with Docker Compose.
 - Use Bun (pinned in `package.json`) for dependency installs and npm to run `npm run services`.
+- Apply the root `bunfig.toml` release-age policy to all floating installs, including tool downloads.
+  Exact version pins and frozen lockfiles may bypass it.
 - Use npm for scripts, tests, linting, builds, and all other commands: `npm run <script>`.
 - Never run the root `npm test`; it is intentionally disabled. Use a targeted `test:<area>` script or spec below.
 
