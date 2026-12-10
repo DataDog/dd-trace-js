@@ -1690,8 +1690,16 @@ describe('ci-visibility/requests/fs-cache', () => {
           return realFs.writeFileSync(target, data, opts)
         },
         unlinkSync: (target) => {
-          const res = realFs.unlinkSync(target)
+          let freesInode = false
           if (typeof target === 'string' && target.startsWith(cacheDirHolder.dir)) {
+            try {
+              freesInode = realFs.lstatSync(target).nlink <= 1
+            } catch {
+              freesInode = false
+            }
+          }
+          const res = realFs.unlinkSync(target)
+          if (freesInode) {
             freeInodes++
           }
           return res
@@ -1767,9 +1775,9 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.existsSync(step1Path), true)
       assert.strictEqual(realFs.lstatSync(epochPath(cacheDir, 'step.1.decision')).isDirectory(), true)
 
-      // Case 2: already 0-byte expired .json under ENOTSUP two-phase FS also frees an inode
+      // Case 2: already 0-byte expired .json also frees inodes via zero-inode hardlink lock
       // without burning freed inodes on a new incomplete sealing step
-      const fsCache2 = loadFsCache({ fs: makeInodeFs({ hardlinksSupported: false }) })
+      const fsCache2 = loadFsCache({ fs: makeInodeFs({ hardlinksSupported: true }) })
       const emptyExpired1 = path.join(cacheDir, 'dd-empty-expired-1.json')
       const emptyExpired2 = path.join(cacheDir, 'dd-empty-expired-2.json')
       realFs.writeFileSync(emptyExpired1, '', 'utf8')
@@ -1797,9 +1805,10 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.lstatSync(epochPath(cacheDir, 'step.2.decision')).isDirectory(), true)
       assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.3')), false)
 
-      // Case 3: space becomes available after the final lock check and a peer publishes via
-      // withCache right before recovery unlinks the claimed 0-byte tombstone -> peer advances
-      // generation and its fresh entry survives recovery's unlink
+      // Case 3: competing reclaimers both inspect the same expired inode before truncation, and
+      // the winning reclaimer pauses right before unlinking -> the competing reclaimer cannot
+      // unlink the tombstone, and even if the prune lock later expires and a publisher takes over,
+      // the publisher advances generation so its fresh entry survives the paused reclaimer's unlink
       const racedKey = 'inode-recovery-peer-publish-race'
       const racedExpiredPath = path.join(cacheDir, `dd-${racedKey}.json`)
       realFs.writeFileSync(
@@ -1816,16 +1825,29 @@ describe('ci-visibility/requests/fs-cache', () => {
       )
 
       const peerCache = loadFsCache()
+      let competitorRan = false
       let peerPublishedBeforeUnlink = false
       const baseRaceFs = makeInodeFs({ hardlinksSupported: true })
+      const competitorCache = loadFsCache({ fs: makeInodeFs({ hardlinksSupported: true }) })
       const fsCache3 = loadFsCache({
         fs: {
           ...baseRaceFs,
           unlinkSync: (target) => {
             if (!peerPublishedBeforeUnlink && target === racedExpiredPath) {
               peerPublishedBeforeUnlink = true
-              // Simulate space becoming available on the volume right before recovery unlinks
+              // Competing reclaimer tries to recover the exact same expired path under 0 inodes:
+              // linkSync fails with EEXIST, so it must NOT remove racedExpiredPath or its lock.
+              const compFetch = sinon.spy((k, d) => d(null, { bypass: true }))
+              const compDone = sinon.spy()
+              competitorCache.withCache(intactKey, compFetch, compDone)
+              competitorRan = true
+              assert.strictEqual(realFs.existsSync(racedExpiredPath), true)
+              assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${racedKey}.lock`)), true)
+
+              // Simulate space freeing and the paused reclaimer stalling past prune-lock expiry:
+              // peer takes over the expired prune lock, advances to gen 1, and publishes fresh data.
               freeInodes = 10
+              clock.tick(15_000)
               const peerDone = sinon.spy()
               peerCache.withCache(
                 racedKey,
@@ -1850,6 +1872,7 @@ describe('ci-visibility/requests/fs-cache', () => {
       const done3 = sinon.spy()
       fsCache3.withCache(intactKey, fetch3, done3)
 
+      assert.strictEqual(competitorRan, true)
       assert.strictEqual(peerPublishedBeforeUnlink, true)
       sinon.assert.notCalled(fetch3)
       sinon.assert.calledOnceWithExactly(done3, null, { intact: 'inode-v1' })
@@ -1861,7 +1884,7 @@ describe('ci-visibility/requests/fs-cache', () => {
       })
 
       // Case 4: peer publishes via direct writeToCache right before recovery unlinks ->
-      // writeToCache also observes the 0-byte tombstone, advances generation, and survives
+      // writeToCache observes the prune-lock tombstone, advances generation, and survives
       const directKey = 'inode-recovery-direct-write-race'
       const directExpiredPath = path.join(cacheDir, `dd-${directKey}.json`)
       realFs.writeFileSync(
@@ -1906,6 +1929,252 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.deepStrictEqual(peerCache.readFromCache(directKey), {
         data: { fresh: 'direct-before-unlink' },
       })
+    })
+
+    it('preserves disk-full expired-cache block reclamation on Windows', () => {
+      useFakeClock()
+      sinon.stub(process, 'platform').value('win32')
+      const enospc = () => Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+      let diskFull = true
+      let truncatedExpired = false
+      const fsCache = loadFsCache({
+        fs: {
+          mkdirSync: (target, opts) => {
+            if (diskFull && typeof target === 'string' && target.includes('.decision')) {
+              throw enospc()
+            }
+            return realFs.mkdirSync(target, opts)
+          },
+          openSync: (target, flags, mode) => {
+            const isCreate = (
+              (typeof flags === 'number' && (flags & realFs.constants.O_CREAT) !== 0) ||
+              (typeof flags === 'string' && (flags.includes('w') || flags.includes('x')))
+            )
+            if (diskFull && isCreate) throw enospc()
+            return realFs.openSync(target, flags, mode)
+          },
+          writeFileSync: (target, data, opts) => {
+            if (diskFull) throw enospc()
+            return realFs.writeFileSync(target, data, opts)
+          },
+          ftruncateSync: (fd, len) => {
+            const res = realFs.ftruncateSync(fd, len)
+            if (len === 0) {
+              truncatedExpired = true
+              diskFull = false
+            }
+            return res
+          },
+        },
+      })
+
+      const cacheDir = fsCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      const intactKey = 'windows-enospc-intact'
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${intactKey}.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { platform: 'win32', ok: true } }),
+        'utf8'
+      )
+      const expiredJsonPath = path.join(cacheDir, 'dd-win32-expired.json')
+      const expiredSec = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      realFs.writeFileSync(
+        expiredJsonPath,
+        JSON.stringify({ timestamp: Date.now() - 2 * 60 * 60 * 1000, data: { old: 'w'.repeat(512) } }),
+        'utf8'
+      )
+      realFs.utimesSync(expiredJsonPath, expiredSec, expiredSec)
+      writeEpochFile(
+        cacheDir,
+        'step.1',
+        JSON.stringify({ step: 1, currFloor: 2, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+        (Date.now() - 20_000) / 1000
+      )
+
+      const fetchFn = sinon.spy()
+      const done = sinon.spy()
+      fsCache.withCache(intactKey, fetchFn, done)
+
+      assert.strictEqual(truncatedExpired, true)
+      sinon.assert.notCalled(fetchFn)
+      sinon.assert.calledOnceWithExactly(done, null, { platform: 'win32', ok: true })
+      assert.strictEqual(realFs.existsSync(expiredJsonPath), false)
+      assert.strictEqual(realFs.lstatSync(epochPath(cacheDir, 'step.1.decision')).isDirectory(), true)
+    })
+
+    it('reclaims abandoned fetch locks under inode exhaustion without touching live locks or valid hits', () => {
+      useFakeClock()
+      const enospc = () => Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+      const cacheDirHolder = { dir: '' }
+      let freeInodes = 0
+      const makeInodeFs = () => ({
+        mkdirSync: (target, opts) => {
+          if (typeof target === 'string' && target.startsWith(cacheDirHolder.dir) && !realFs.existsSync(target)) {
+            if (freeInodes <= 0) throw enospc()
+            freeInodes--
+          }
+          return realFs.mkdirSync(target, opts)
+        },
+        openSync: (target, flags, mode) => {
+          const isCreate = (
+            (typeof flags === 'number' && (flags & realFs.constants.O_CREAT) !== 0) ||
+            (typeof flags === 'string' && (flags.includes('w') || flags.includes('x')))
+          )
+          if (isCreate && typeof target === 'string' && target.startsWith(cacheDirHolder.dir)) {
+            const existed = realFs.existsSync(target)
+            if (!existed && freeInodes <= 0) throw enospc()
+            const fd = realFs.openSync(target, flags, mode)
+            if (!existed) freeInodes--
+            return fd
+          }
+          return realFs.openSync(target, flags, mode)
+        },
+        writeFileSync: (target, data, opts) => {
+          if (typeof target === 'string' && target.startsWith(cacheDirHolder.dir)) {
+            const existed = realFs.existsSync(target)
+            if (!existed && freeInodes <= 0) throw enospc()
+            const res = realFs.writeFileSync(target, data, opts)
+            if (!existed) freeInodes--
+            return res
+          }
+          return realFs.writeFileSync(target, data, opts)
+        },
+        unlinkSync: (target) => {
+          let freesInode = false
+          if (typeof target === 'string' && target.startsWith(cacheDirHolder.dir)) {
+            try {
+              freesInode = realFs.lstatSync(target).nlink <= 1
+            } catch {
+              freesInode = false
+            }
+          }
+          const res = realFs.unlinkSync(target)
+          if (freesInode) {
+            freeInodes++
+          }
+          return res
+        },
+        rmdirSync: (target, opts) => {
+          const res = realFs.rmdirSync(target, opts)
+          if (typeof target === 'string' && target.startsWith(cacheDirHolder.dir)) {
+            freeInodes++
+          }
+          return res
+        },
+      })
+
+      // Case 1: abandoned fetch locks are the ONLY reclaimable entries under 0 free inodes ->
+      // recovery reclaims them via zero-inode hardlink takeover and resumes caching, while
+      // leaving active locks and stale locks backing valid cache hits intact
+      const fsCache1 = loadFsCache({ fs: makeInodeFs() })
+      const cacheDir = fsCache1.getCacheDir()
+      cacheDirHolder.dir = cacheDir
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      const staleTs = Date.now() - 240_000
+      const staleSec = staleTs / 1000
+      const abandonedLock1 = path.join(cacheDir, 'dd-abandoned-only-1.lock')
+      const abandonedLock2 = path.join(cacheDir, 'dd-abandoned-only-2.lock')
+      const activeLock = path.join(cacheDir, 'dd-active-lock-stays.lock')
+      const hitBackedLock = path.join(cacheDir, 'dd-hit-backed-stale.lock')
+
+      for (const [lockPath, token] of [[abandonedLock1, 'dead-1'], [abandonedLock2, 'dead-2']]) {
+        realFs.writeFileSync(lockPath, JSON.stringify({
+          token,
+          pid: process.pid,
+          host: 'other-host',
+          timestamp: staleTs,
+        }), 'utf8')
+        realFs.utimesSync(lockPath, staleSec, staleSec)
+      }
+      realFs.writeFileSync(activeLock, JSON.stringify({
+        token: 'live-peer',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      }), 'utf8')
+      realFs.writeFileSync(hitBackedLock, JSON.stringify({
+        token: 'dead-with-hit',
+        pid: process.pid,
+        host: 'other-host',
+        timestamp: staleTs,
+      }), 'utf8')
+      realFs.utimesSync(hitBackedLock, staleSec, staleSec)
+      realFs.writeFileSync(
+        path.join(cacheDir, 'dd-hit-backed-stale.json'),
+        JSON.stringify({ timestamp: Date.now(), data: { preserved: true } }),
+        'utf8'
+      )
+
+      freeInodes = 0
+      const fetch1 = sinon.spy((cacheKey, done) => {
+        fsCache1.writeToCache(cacheKey, { resumed: true })
+        done(null, { resumed: true })
+      })
+      const done1 = sinon.spy()
+      fsCache1.withCache('abandoned-only-1', fetch1, done1)
+
+      sinon.assert.calledOnce(fetch1)
+      sinon.assert.calledOnceWithExactly(done1, null, { resumed: true })
+      assert.strictEqual(realFs.existsSync(abandonedLock1), false)
+      assert.strictEqual(realFs.existsSync(abandonedLock2), false)
+      assert.strictEqual(realFs.existsSync(activeLock), true)
+      assert.strictEqual(realFs.existsSync(hitBackedLock), true)
+      assert.deepStrictEqual(fsCache1.readFromCache('abandoned-only-1'), { data: { resumed: true } })
+      assert.deepStrictEqual(
+        realFs.readdirSync(cacheDir).filter(name => name.includes('.takeover.')),
+        []
+      )
+
+      // Case 2: stalled reclaimer pauses right before linkSync while the abandoned lock is
+      // replaced by a live worker -> reclaimer detects the replacement lock, removes only its
+      // own takeover hardlink, and leaves the live replacement lock intact
+      const replacedKey = 'abandoned-lock-replaced-before-link'
+      const replacedLockPath = path.join(cacheDir, `dd-${replacedKey}.lock`)
+      realFs.writeFileSync(replacedLockPath, JSON.stringify({
+        token: 'old-abandoned-owner',
+        pid: process.pid,
+        host: 'other-host',
+        timestamp: staleTs,
+      }), 'utf8')
+      realFs.utimesSync(replacedLockPath, staleSec, staleSec)
+      const liveReplacementPayload = JSON.stringify({
+        token: 'brand-new-live-owner',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now(),
+      })
+
+      let replacedBeforeLink = false
+      const baseFs2 = makeInodeFs()
+      const fsCache2 = loadFsCache({
+        fs: {
+          ...baseFs2,
+          linkSync: (src, dst) => {
+            if (!replacedBeforeLink && src === replacedLockPath && dst.includes('.takeover.')) {
+              replacedBeforeLink = true
+              // Simulate another worker removing the abandoned lock and a live owner acquiring it
+              realFs.unlinkSync(replacedLockPath)
+              realFs.writeFileSync(replacedLockPath, liveReplacementPayload, 'utf8')
+            }
+            return realFs.linkSync(src, dst)
+          },
+        },
+      })
+
+      freeInodes = 0
+      const fetch2 = sinon.spy((k, done) => done(null, { bypass: true }))
+      const done2 = sinon.spy()
+      fsCache2.withCache('trigger-replacement-race', fetch2, done2)
+
+      assert.strictEqual(replacedBeforeLink, true)
+      assert.strictEqual(realFs.existsSync(replacedLockPath), true)
+      assert.strictEqual(realFs.readFileSync(replacedLockPath, 'utf8'), liveReplacementPayload)
+      assert.deepStrictEqual(
+        realFs.readdirSync(cacheDir).filter(name => name.includes('.takeover.')),
+        []
+      )
     })
 
     it('reclaims expired cache blocks behind abandoned stale locks under ENOSPC', function () {

@@ -63,6 +63,7 @@ let lastPruneTimeMs
 let lastDiskFullRecoveryMs
 let lastAbandonedStepSealMs
 let pendingDiskFullRecovery = false
+let diskFullErrorCount = 0
 let pendingAbandonedStepSeal = false
 let isPruning = false
 let pruneCursor
@@ -79,6 +80,7 @@ let markerPruneCursor
 function recordDiskFullError (err) {
   if (err && DISK_FULL_CODES.has(err.code)) {
     pendingDiskFullRecovery = true
+    diskFullErrorCount++
   }
 }
 
@@ -1727,49 +1729,88 @@ function renameAtomic (src, dest) {
   }
 }
 
+const MAX_CACHE_TOMBSTONE_BYTES = 512
+
 /**
- * Returns whether the cache file for `(cacheKey, gen)` is a 0-byte reclamation tombstone
- * left by disk-full recovery before unlinking without a lock. Callers publishing to this
- * key advance to the next generation so a paused reclaimer can never delete a fresh entry.
+ * Returns whether an existing cache file on disk is a reclamation tombstone (either a 0-byte
+ * truncated file or a small prune-lock payload written before hardlink locking).
  *
- * @param {string} dir
- * @param {string} cacheKey
- * @param {number} gen
+ * @param {string} filePath
+ * @param {fs.Stats} stats
  */
-function isEmptyCacheTombstone (dir, cacheKey, gen) {
-  const cachePath = path.join(dir, getCacheFilename(cacheKey, gen))
+function isCacheTombstoneFile (filePath, stats) {
+  if (!stats.isFile()) return false
+  if (stats.size === 0) return true
+  if (stats.size > MAX_CACHE_TOMBSTONE_BYTES) return false
   try {
-    const stats = fs.lstatSync(cachePath)
-    return stats.isFile() && stats.size === 0
+    const lock = parseLockContent(fs.readFileSync(filePath, 'utf8'))
+    return lock?.purpose === PRUNE_LOCK_PURPOSE
   } catch {
     return false
   }
 }
 
 /**
- * Truncates an expired cache file to 0 bytes in place (or claims an existing stale 0-byte
- * tombstone) without allocating new inodes or data blocks. Because cache writes always
- * publish non-empty payloads on fresh inodes via `renameAtomic`, a 0-byte file serves as a
- * zero-allocation reclamation tombstone: concurrent publishers advance to the next generation
- * instead of writing to the claimed path, and refreshing `mtime` to `Date.now()` prevents
- * sibling reclaimers from racing the unlink.
+ * Returns whether the cache file for `(cacheKey, gen)` is a reclamation tombstone left by
+ * disk-full recovery. Callers publishing to this key advance to the next generation so a
+ * paused reclaimer can never race with or delete a fresh entry.
+ *
+ * @param {string} dir
+ * @param {string} cacheKey
+ * @param {number} gen
+ */
+function isCacheReclamationTombstone (dir, cacheKey, gen) {
+  const cachePath = path.join(dir, getCacheFilename(cacheKey, gen))
+  try {
+    return isCacheTombstoneFile(cachePath, fs.lstatSync(cachePath))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Returns whether an already-open cache file descriptor points to a reclamation tombstone
+ * (0-byte truncated file or small prune-lock payload), avoiding any path-vs-fd TOCTOU.
+ *
+ * @param {number} fd
+ * @param {fs.Stats} stats
+ */
+function isCacheTombstoneFd (fd, stats) {
+  if (!stats.isFile()) return false
+  if (stats.size === 0) return true
+  if (stats.size > MAX_CACHE_TOMBSTONE_BYTES) return false
+  try {
+    const buf = Buffer.allocUnsafe(stats.size)
+    const bytesRead = fs.readSync(fd, buf, 0, stats.size, 0)
+    const lock = parseLockContent(buf.toString('utf8', 0, bytesRead))
+    return lock?.purpose === PRUNE_LOCK_PURPOSE
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Truncates an expired cache file to 0 bytes in place (or claims an existing stale tombstone)
+ * without allocating new inodes or data blocks. Works on both POSIX and Windows so full
+ * volumes can reclaim data blocks and then acquire normal prune locks.
  *
  * @param {string} filePath
  * @returns {{ dev: number, ino: number, reclaimedBlocks: boolean } | undefined}
  */
-function tryClaimExpiredCacheFile (filePath) {
-  if (process.platform === 'win32') return
+function truncateExpiredCacheFile (filePath) {
   let fd
   try {
     const lstats = fs.lstatSync(filePath)
-    const maxAgeMs = lstats.size === 0 ? TAKEOVER_LOCK_TIMEOUT_MS : MAX_CACHE_FILE_AGE_MS
+    const maxAgeMs = isCacheTombstoneFile(filePath, lstats) ? TAKEOVER_LOCK_TIMEOUT_MS : MAX_CACHE_FILE_AGE_MS
     if (!lstats.isFile() || Date.now() - lstats.mtimeMs <= maxAgeMs) {
       return
     }
     const flags = fs.constants.O_RDWR | (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0)
     fd = fs.openSync(filePath, flags)
     const fstats = fs.fstatSync(fd)
-    const fdMaxAgeMs = fstats.size === 0 ? TAKEOVER_LOCK_TIMEOUT_MS : MAX_CACHE_FILE_AGE_MS
+    const fdMaxAgeMs = isCacheTombstoneFd(fd, fstats)
+      ? TAKEOVER_LOCK_TIMEOUT_MS
+      : MAX_CACHE_FILE_AGE_MS
     if (!fstats.isFile() || Date.now() - fstats.mtimeMs <= fdMaxAgeMs) {
       return
     }
@@ -1794,42 +1835,75 @@ function tryClaimExpiredCacheFile (filePath) {
 }
 
 /**
- * Removes a claimed 0-byte `.json` cache tombstone without acquiring a prune lock during
- * disk-full recovery when inode exhaustion prevents creating even a prune lock file.
- * Serialized with cache publication because publishers advance generation upon observing a
- * 0-byte tombstone after acquiring the key lock, while any publisher that acquired the lock
- * earlier either still holds the lock or replaced the inode.
+ * Acquires the exclusive prune lock for `filePath` without allocating a new inode by writing
+ * the prune-lock payload into the already-claimed 0-byte tombstone and atomically hardlinking
+ * it to `lockPath`. Competing reclaimers and publishers fail with `EEXIST` on `lockPath`,
+ * preventing concurrent reclamation from ever deleting a fresh cache entry.
  *
  * @param {string} dir
- * @param {string} lockPath
  * @param {string} filePath
+ * @param {string} lockPath
+ * @param {string} pruneToken
  * @param {{ dev: number, ino: number }} claimed
- * @param {number} pruneDeadline
  */
-function unlinkClaimedEmptyCacheFile (dir, lockPath, filePath, claimed, pruneDeadline) {
+function acquirePruneLockViaHardlink (dir, filePath, lockPath, pruneToken, claimed) {
   if (
     inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS).state !== 'missing' ||
     inspectTakeoverMarkers(dir, lockPath).state !== 'missing'
   ) {
     return false
   }
+  const flags = fs.constants.O_RDWR | (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0)
+  const payload = serializeLock(pruneToken, PRUNE_LOCK_PURPOSE)
+  let fd
   try {
-    const stats = fs.lstatSync(filePath)
+    fd = fs.openSync(filePath, flags)
+    const fstats = fs.fstatSync(fd)
     if (
-      !stats.isFile() ||
-      stats.size !== 0 ||
-      stats.dev !== claimed.dev ||
-      stats.ino !== claimed.ino ||
-      inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS).state !== 'missing' ||
-      monotonicNowMs() >= pruneDeadline
+      !fstats.isFile() ||
+      fstats.size !== 0 ||
+      (process.platform !== 'win32' && (fstats.dev !== claimed.dev || fstats.ino !== claimed.ino))
     ) {
       return false
     }
-    fs.unlinkSync(filePath)
-    return true
+    try {
+      writeAllSync(fd, payload)
+    } catch {
+      try { fs.ftruncateSync(fd, 0) } catch { /* ignore */ }
+      return false
+    }
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+
+  if (inspectOwnedLock(filePath, pruneToken, TAKEOVER_LOCK_TIMEOUT_MS).state !== 'owned') {
+    return false
+  }
+  try {
+    fs.linkSync(filePath, lockPath)
   } catch {
     return false
   }
+
+  const ownership = inspectOwnedLock(lockPath, pruneToken, TAKEOVER_LOCK_TIMEOUT_MS)
+  if (ownership.state !== 'owned' || ownership.nearExpiry) {
+    return false
+  }
+  if (process.platform !== 'win32') {
+    try {
+      const lockStats = fs.lstatSync(lockPath)
+      if (!lockStats.isFile() || lockStats.dev !== claimed.dev || lockStats.ino !== claimed.ino) {
+        return false
+      }
+    } catch {
+      return false
+    }
+  }
+  return true
 }
 
 /**
@@ -1854,6 +1928,7 @@ function pruneExpiredCacheFile (dir, name, filePath, { isRecovery = false, onSpa
     lockErrorCode = err.code
   }
   let claimed
+  let isHardlinkLock = false
   let acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE, CACHE_LOCK_TIMEOUT_MS, recordLockError)
   if ((acquired === undefined && DISK_FULL_CODES.has(lockErrorCode)) || (acquired === false && isRecovery)) {
     const { state: lockState } = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
@@ -1863,7 +1938,7 @@ function pruneExpiredCacheFile (dir, name, filePath, { isRecovery = false, onSpa
     if (lockState === 'missing' && acquired === false) {
       return false
     }
-    claimed = tryClaimExpiredCacheFile(filePath)
+    claimed = truncateExpiredCacheFile(filePath)
     if (!claimed) {
       return false
     }
@@ -1877,13 +1952,32 @@ function pruneExpiredCacheFile (dir, name, filePath, { isRecovery = false, onSpa
       lockErrorCode = undefined
       acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE, CACHE_LOCK_TIMEOUT_MS, recordLockError)
     }
-    if (
-      acquired === undefined &&
-      isRecovery &&
-      DISK_FULL_CODES.has(lockErrorCode) &&
-      unlinkClaimedEmptyCacheFile(dir, lockPath, filePath, claimed, pruneDeadline)
-    ) {
-      return true
+    if (acquired === undefined && isRecovery && DISK_FULL_CODES.has(lockErrorCode)) {
+      if (acquirePruneLockViaHardlink(dir, filePath, lockPath, pruneToken, claimed)) {
+        acquired = true
+        isHardlinkLock = true
+      } else {
+        // On non-hardlink filesystems, retired generations strictly below activeGen can still
+        // be unlinked directly because no publisher can ever write to that generation again.
+        const epoch = resolveKeyEpoch(dir, key)
+        if (
+          epoch &&
+          gen < epoch.activeGen &&
+          gen !== epoch.fallbackGen &&
+          inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS).state === 'missing' &&
+          inspectTakeoverMarkers(dir, lockPath).state === 'missing'
+        ) {
+          try {
+            const stats = fs.lstatSync(filePath)
+            if (stats.isFile() && isCacheTombstoneFile(filePath, stats)) {
+              fs.unlinkSync(filePath)
+              return true
+            }
+          } catch {
+            // Fall through
+          }
+        }
+      }
     }
     if (claimed.reclaimedBlocks && onSpaceReclaimed) {
       onSpaceReclaimed()
@@ -1894,14 +1988,15 @@ function pruneExpiredCacheFile (dir, name, filePath, { isRecovery = false, onSpa
   let removed = false
   try {
     const stats = fs.lstatSync(filePath)
-    const isClaimedEmpty = (
+    const sameClaimedInode = (
       claimed !== undefined &&
-      stats.size === 0 &&
-      stats.dev === claimed.dev &&
-      stats.ino === claimed.ino
+      (process.platform === 'win32' || (stats.dev === claimed.dev && stats.ino === claimed.ino))
     )
-    const maxAgeMs = stats.size === 0 ? TAKEOVER_LOCK_TIMEOUT_MS : MAX_CACHE_FILE_AGE_MS
-    if (!stats.isFile() || (!isClaimedEmpty && Date.now() - stats.mtimeMs <= maxAgeMs)) {
+    const isClaimedTarget = isHardlinkLock
+      ? (sameClaimedInode && inspectOwnedLock(filePath, pruneToken, TAKEOVER_LOCK_TIMEOUT_MS).state === 'owned')
+      : (sameClaimedInode && stats.size === 0)
+    const maxAgeMs = isCacheTombstoneFile(filePath, stats) ? TAKEOVER_LOCK_TIMEOUT_MS : MAX_CACHE_FILE_AGE_MS
+    if (!stats.isFile() || (!isClaimedTarget && Date.now() - stats.mtimeMs <= maxAgeMs)) {
       return false
     }
     const ownership = inspectOwnedLock(lockPath, pruneToken, TAKEOVER_LOCK_TIMEOUT_MS)
@@ -1919,13 +2014,138 @@ function pruneExpiredCacheFile (dir, name, filePath, { isRecovery = false, onSpa
 }
 
 /**
+ * Exclusively reclaims an abandoned fetch lock under inode exhaustion without allocating any
+ * new inodes by atomically hardlinking `lockPath` to the next generation-numbered takeover
+ * marker, verifying the linked inode still matches the exact abandoned fetch lock, overwriting
+ * the shared inode with an owned prune-lock payload, and unlinking `lockPath` then the marker.
+ *
+ * @param {string} dir
+ * @param {string} lockPath
+ * @param {{ key: string, gen: number }} parsed
+ * @param {string} expectedStaleId
+ */
+function reclaimAbandonedLockViaHardlink (dir, lockPath, parsed, expectedStaleId) {
+  let origStats
+  try {
+    origStats = fs.lstatSync(lockPath)
+    if (!origStats.isFile()) return false
+  } catch {
+    return false
+  }
+
+  const prefix = `${path.basename(lockPath)}.takeover.${expectedStaleId}.`
+  let entries
+  try {
+    entries = fs.readdirSync(dir)
+  } catch {
+    return false
+  }
+
+  let highestStaleGen = -1
+  const staleMarkerPaths = []
+  for (const name of entries) {
+    if (!name.startsWith(prefix)) continue
+    const genStr = name.slice(prefix.length)
+    if (!/^(?:0|[1-9]\d*)$/.test(genStr)) continue
+    const gen = Number(genStr)
+    if (!Number.isSafeInteger(gen)) continue
+
+    const markerPath = path.join(dir, name)
+    const { state } = inspectLockFile(markerPath, TAKEOVER_LOCK_TIMEOUT_MS)
+    if (state === 'active' || state === 'unreadable') {
+      return false
+    }
+    if (state === 'stale') {
+      if (gen > highestStaleGen) highestStaleGen = gen
+      staleMarkerPaths.push({ gen, markerPath })
+    }
+  }
+
+  const nextGen = highestStaleGen + 1
+  if (nextGen > Number.MAX_SAFE_INTEGER) return false
+
+  const takeoverPath = getTakeoverMarkerPath(lockPath, expectedStaleId, nextGen)
+  try {
+    fs.linkSync(lockPath, takeoverPath)
+  } catch {
+    return false
+  }
+
+  const cleanupTakeoverLink = () => {
+    try { fs.unlinkSync(takeoverPath) } catch { /* ignore */ }
+  }
+
+  // Verify the hardlink points to the exact abandoned fetch lock we inspected (never a live
+  // replacement lock created if we paused before linkSync) and no fresh cache hit appeared.
+  let linkedStats
+  try {
+    linkedStats = fs.lstatSync(takeoverPath)
+  } catch {
+    cleanupTakeoverLink()
+    return false
+  }
+  const linkedLock = inspectLockFile(takeoverPath, CACHE_LOCK_TIMEOUT_MS)
+  if (
+    !linkedStats.isFile() ||
+    (process.platform !== 'win32' && (linkedStats.dev !== origStats.dev || linkedStats.ino !== origStats.ino)) ||
+    linkedLock.state !== 'stale' ||
+    linkedLock.staleId !== expectedStaleId ||
+    linkedLock.purpose !== undefined ||
+    readCacheFile(dir, parsed.key, parsed.gen, CACHE_TTL_MS).state === 'hit'
+  ) {
+    cleanupTakeoverLink()
+    return false
+  }
+
+  const reclaimToken = randomUUID()
+  const reclaimPayload = serializeLock(reclaimToken, PRUNE_LOCK_PURPOSE)
+  const reclaimDeadline = monotonicNowMs() + TAKEOVER_WRITE_WINDOW_MS
+  const openFlags = fs.constants.O_RDWR | (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0)
+  let fd
+  try {
+    fd = fs.openSync(takeoverPath, openFlags)
+    writeAllSync(fd, reclaimPayload)
+    fs.ftruncateSync(fd, Buffer.byteLength(reclaimPayload, 'utf8'))
+  } catch {
+    cleanupTakeoverLink()
+    return false
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+
+  let removed = false
+  try {
+    const ownership = inspectOwnedLock(lockPath, reclaimToken, TAKEOVER_LOCK_TIMEOUT_MS)
+    if (ownership.state === 'owned' && !ownership.nearExpiry && monotonicNowMs() < reclaimDeadline) {
+      fs.unlinkSync(lockPath)
+      removed = true
+    }
+  } catch {
+    // Ignore concurrent removals or stat errors
+  } finally {
+    releaseOwnedLock(takeoverPath, reclaimToken, TAKEOVER_LOCK_TIMEOUT_MS)
+    if (removed) {
+      for (const { gen, markerPath } of staleMarkerPaths) {
+        if (gen < nextGen && inspectLockFile(markerPath, TAKEOVER_LOCK_TIMEOUT_MS).state === 'stale') {
+          try { fs.unlinkSync(markerPath) } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+  return removed
+}
+
+/**
  * Removes a long-stale `.lock` file behind the serialized takeover protocol so pruning
  * cannot unlink a live replacement lock acquired by a concurrent worker, while preserving
  * valid cache entries published by a worker that exited before releasing its lock.
  *
  * @param {string} lockPath
+ * @param {{ isRecovery?: boolean, allowRecentStale?: boolean }} [options]
  */
-function pruneStaleLockFile (lockPath) {
+function pruneStaleLockFile (lockPath, { isRecovery = false, allowRecentStale = false } = {}) {
   const parsed = parseLockFilename(path.basename(lockPath))
   if (!parsed) return false
 
@@ -1934,56 +2154,102 @@ function pruneStaleLockFile (lockPath) {
 
   const dir = path.dirname(lockPath)
   const initialEpoch = resolveKeyEpoch(dir, parsed.key)
-  if (!initialEpoch) return false
+  if (!initialEpoch && !isRecovery) return false
   if (
-    (initialEpoch.activeGen === parsed.gen || initialEpoch.fallbackGen === parsed.gen) &&
+    (!initialEpoch || initialEpoch.activeGen === parsed.gen || initialEpoch.fallbackGen === parsed.gen) &&
     readCacheFile(dir, parsed.key, parsed.gen, CACHE_TTL_MS).state === 'hit'
   ) {
     return false
   }
 
-  return withTakeoverLock(lockPath, inspected.staleId, (takeoverDeadline, markRemoved) => {
-    const current = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
+  let takeoverErrorCode
+  const recordTakeoverError = err => {
+    takeoverErrorCode = err.code
+  }
+
+  if (initialEpoch) {
+    const takeoverResult = withTakeoverLock(lockPath, inspected.staleId, (takeoverDeadline, markRemoved) => {
+      const current = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
+      if (
+        current.state !== 'stale' ||
+        current.staleId !== inspected.staleId ||
+        monotonicNowMs() >= takeoverDeadline
+      ) {
+        return false
+      }
+      if (!allowRecentStale) {
+        try {
+          const stats = fs.lstatSync(lockPath)
+          if (!stats.isFile() || Date.now() - stats.mtimeMs <= CACHE_LOCK_TIMEOUT_MS * 2) {
+            return false
+          }
+        } catch {
+          return false
+        }
+      }
+      const epoch = resolveKeyEpoch(dir, parsed.key)
+      if (!epoch) return false
+      if (epoch.activeGen === parsed.gen || epoch.fallbackGen === parsed.gen) {
+        // A worker can publish a fresh response and exit before releasing its lock.
+        if (
+          readCacheFile(dir, parsed.key, parsed.gen, CACHE_TTL_MS).state === 'hit' ||
+          monotonicNowMs() >= takeoverDeadline
+        ) {
+          return false
+        }
+        const diskFullBeforeAdvance = diskFullErrorCount
+        if (advanceCacheGen(dir, parsed.key, parsed.gen) === undefined) {
+          return diskFullErrorCount > diskFullBeforeAdvance ? 'disk-full' : false
+        }
+      }
+      if (monotonicNowMs() >= takeoverDeadline) {
+        return false
+      }
+      try {
+        fs.unlinkSync(lockPath)
+        markRemoved()
+        return true
+      } catch {
+        // Ignore concurrent removals or stat errors
+        return false
+      }
+    }, recordTakeoverError)
+
+    if (takeoverResult === true) return true
     if (
-      current.state !== 'stale' ||
-      current.staleId !== inspected.staleId ||
-      monotonicNowMs() >= takeoverDeadline
+      !isRecovery ||
+      takeoverResult === 'contended' ||
+      takeoverResult === false ||
+      (takeoverResult === 'bypass' && !DISK_FULL_CODES.has(takeoverErrorCode))
     ) {
       return false
     }
+  }
+
+  // Disk-full / inode-exhaustion recovery fallback:
+  // 1. Retired generation locks strictly below activeGen can never be acquired again.
+  if (
+    initialEpoch &&
+    parsed.gen < initialEpoch.activeGen &&
+    parsed.gen !== initialEpoch.fallbackGen
+  ) {
     try {
       const stats = fs.lstatSync(lockPath)
-      if (!stats.isFile() || Date.now() - stats.mtimeMs <= CACHE_LOCK_TIMEOUT_MS * 2) {
-        return false
+      if (stats.isFile()) {
+        fs.unlinkSync(lockPath)
+        return true
       }
     } catch {
       return false
     }
-    const epoch = resolveKeyEpoch(dir, parsed.key)
-    if (!epoch) return false
-    if (
-      (epoch.activeGen === parsed.gen || epoch.fallbackGen === parsed.gen) &&
-      (
-        // A worker can publish a fresh response and exit before releasing its lock.
-        readCacheFile(dir, parsed.key, parsed.gen, CACHE_TTL_MS).state === 'hit' ||
-        monotonicNowMs() >= takeoverDeadline ||
-        advanceCacheGen(dir, parsed.key, parsed.gen) === undefined
-      )
-    ) {
-      return false
-    }
-    if (monotonicNowMs() >= takeoverDeadline) {
-      return false
-    }
-    try {
-      fs.unlinkSync(lockPath)
-      markRemoved()
-      return true
-    } catch {
-      // Ignore concurrent removals or stat errors
-      return false
-    }
-  }) === true
+  }
+
+  // 2. Active-generation (or unknown-epoch during pending-step ENOSPC) abandoned fetch locks:
+  //    reclaim exclusively via zero-inode hardlink takeover so live locks are never touched.
+  if (inspected.purpose !== undefined) {
+    return false
+  }
+  return reclaimAbandonedLockViaHardlink(dir, lockPath, parsed, inspected.staleId)
 }
 
 /**
@@ -2462,34 +2728,42 @@ function pruneCacheDir (dir, { isRecovery = false } = {}) {
       }
     }
 
-    for (const { name, kind, maxAgeMs } of [...locklessBatch, ...jsonBatch, ...lockBatch]) {
-      const filePath = path.join(dir, name)
-      try {
-        const stats = fs.lstatSync(filePath)
-        const effectiveMaxAgeMs = kind === 'json' && stats.size === 0 ? TAKEOVER_LOCK_TIMEOUT_MS : maxAgeMs
-        if (!stats.isFile() || now - stats.mtimeMs <= effectiveMaxAgeMs) continue
-        if (kind === 'tmp') {
-          fs.unlinkSync(filePath)
-          removedNames.add(name)
-          reclaimed = true
-        } else if (kind === 'json') {
-          if (pruneExpiredCacheFile(dir, name, filePath, { isRecovery, onSpaceReclaimed: markReclaimed })) {
+    const runPruneBatch = (batch, reclaimAllStaleLocks) => {
+      for (const { name, kind, maxAgeMs } of batch) {
+        const filePath = path.join(dir, name)
+        try {
+          const stats = fs.lstatSync(filePath)
+          if (!stats.isFile()) continue
+          const effectiveMaxAgeMs = kind === 'json' && isCacheTombstoneFile(filePath, stats)
+            ? TAKEOVER_LOCK_TIMEOUT_MS
+            : maxAgeMs
+          if (!(kind === 'lock' && reclaimAllStaleLocks) && now - stats.mtimeMs <= effectiveMaxAgeMs) continue
+          if (kind === 'tmp') {
+            fs.unlinkSync(filePath)
+            removedNames.add(name)
+            reclaimed = true
+          } else if (kind === 'json') {
+            if (pruneExpiredCacheFile(dir, name, filePath, { isRecovery, onSpaceReclaimed: markReclaimed })) {
+              removedNames.add(name)
+              reclaimed = true
+            }
+          } else if (kind === 'lock') {
+            if (pruneStaleLockFile(filePath, { isRecovery, allowRecentStale: reclaimAllStaleLocks })) {
+              removedNames.add(name)
+              reclaimed = true
+            }
+          } else if (pruneStaleTakeoverMarker(dir, name, filePath)) {
             removedNames.add(name)
             reclaimed = true
           }
-        } else if (kind === 'lock') {
-          if (pruneStaleLockFile(filePath)) {
-            removedNames.add(name)
-            reclaimed = true
-          }
-        } else if (pruneStaleTakeoverMarker(dir, name, filePath)) {
-          removedNames.add(name)
-          reclaimed = true
+        } catch {
+          // Ignore concurrent removals or stat errors
         }
-      } catch {
-        // Ignore concurrent removals or stat errors
       }
     }
+
+    runPruneBatch([...locklessBatch, ...jsonBatch], false)
+    runPruneBatch(lockBatch, isRecovery && !reclaimed)
     if (!isRecovery) {
       const rotationResult = retireObsoleteEpochMarkers(dir, entries, removedNames, now)
       if ((rotationResult === 'noop' || rotationResult === 'failed') &&
@@ -2632,7 +2906,7 @@ function resolveActiveLeaseWriteGen (dir, cacheKey, lease) {
     lease.leaseLost = true
     return
   }
-  if (isEmptyCacheTombstone(dir, cacheKey, lease.gen)) {
+  if (isCacheReclamationTombstone(dir, cacheKey, lease.gen)) {
     lease.leaseLost = true
     return
   }
@@ -2673,7 +2947,7 @@ function writeToCache (cacheKey, data) {
     const epoch = resolveKeyEpoch(dir, cacheKey)
     if (!epoch) return
     targetGen = epoch.activeGen
-    if (isEmptyCacheTombstone(dir, cacheKey, targetGen)) {
+    if (isCacheReclamationTombstone(dir, cacheKey, targetGen)) {
       const advancedGen = advanceCacheGen(dir, cacheKey, targetGen)
       if (advancedGen === undefined) return
       targetGen = advancedGen
@@ -3164,9 +3438,10 @@ function inspectTakeoverMarkers (dir, lockPath) {
  * @param {string} lockPath
  * @param {string} staleId
  * @param {(takeoverDeadline: number, markDone: () => void) => T} fn
+ * @param {(err: Error & { code?: string }) => void} [onError]
  * @returns {T | 'contended' | 'bypass'}
  */
-function withTakeoverLock (lockPath, staleId, fn) {
+function withTakeoverLock (lockPath, staleId, fn, onError) {
   const dir = path.dirname(lockPath)
   const prefix = `${path.basename(lockPath)}.takeover.${staleId}.`
   let entries
@@ -3204,7 +3479,7 @@ function withTakeoverLock (lockPath, staleId, fn) {
   const takeoverPath = getTakeoverMarkerPath(lockPath, staleId, nextGen)
   const takeoverToken = randomUUID()
   const takeoverDeadline = monotonicNowMs() + TAKEOVER_WRITE_WINDOW_MS
-  const acquired = acquireLockFile(takeoverPath, takeoverToken, undefined, TAKEOVER_LOCK_TIMEOUT_MS)
+  const acquired = acquireLockFile(takeoverPath, takeoverToken, undefined, TAKEOVER_LOCK_TIMEOUT_MS, onError)
 
   if (acquired === undefined) return 'bypass'
   if (!acquired) return 'contended'
@@ -3513,7 +3788,7 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
             releaseOwnedLock(lockPath, token)
             return scheduleNextPoll()
           }
-          if (isEmptyCacheTombstone(dir, cacheKey, activeGen)) {
+          if (isCacheReclamationTombstone(dir, cacheKey, activeGen)) {
             advanceCacheGen(dir, cacheKey, activeGen)
             releaseOwnedLock(lockPath, token)
             return scheduleNextPoll()
@@ -3696,7 +3971,7 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
 
     const postEpoch = resolveKeyEpoch(dir, cacheKey)
     if (postEpoch && postEpoch.activeGen === gen) {
-      if (isEmptyCacheTombstone(dir, cacheKey, gen)) {
+      if (isCacheReclamationTombstone(dir, cacheKey, gen)) {
         const advancedGen = advanceCacheGen(dir, cacheKey, gen)
         releaseOwnedLock(lockPath, token)
         if (advancedGen === undefined) {
