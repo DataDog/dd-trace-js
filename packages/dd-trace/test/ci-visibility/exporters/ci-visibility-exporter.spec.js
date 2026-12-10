@@ -39,7 +39,7 @@ const {
 
 const sketchesJsPath = require.resolve('../../../../../vendor/dist/@datadog/sketches-js')
 const DEFAULT_AGENT_URL = new URL(
-  `http://${defaults.hostname}:${defaults.port}`
+  `http://${defaults['agent.DD_AGENT_HOST']}:${defaults['agent.DD_TRACE_AGENT_PORT']}`
 )
 
 let sendGitMetadataRequest = actualSendGitMetadataRequest

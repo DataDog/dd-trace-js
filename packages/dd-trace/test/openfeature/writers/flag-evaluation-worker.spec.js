@@ -55,6 +55,7 @@ describe('flag evaluation worker producer', () => {
     })
     writer = new Writer({
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+      logging: {},
       serviceIdentity: { DD_SERVICE: 'test' },
     })
   })
@@ -87,7 +88,7 @@ describe('flag evaluation worker producer', () => {
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       serviceIdentity: { DD_SERVICE: 'test' },
       debug: true,
-      logLevel: 'error',
+      logging: { DD_TRACE_LOG_LEVEL: 'error' },
       logger: { debug () {}, error () {} },
     })
     writer.setEnabled(true)
@@ -125,6 +126,7 @@ describe('flag evaluation worker producer', () => {
     })
     const hook = new Hook({
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+      logging: {},
       serviceIdentity: { DD_SERVICE: 'test' },
     })
     try {
@@ -317,6 +319,7 @@ describe('flag evaluation worker producer', () => {
     writer.destroy()
     writer = new Writer({
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+      logging: {},
       serviceIdentity: {},
     })
     writer.setEnabled(true, { url: new URL('http://localhost:8126'), basePath: '', agent: {} })

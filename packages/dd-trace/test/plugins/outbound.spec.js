@@ -217,9 +217,24 @@ describe('OuboundPlugin', () => {
 
     describe('disabled', () => {
       const configs = [
-        { codeOriginForSpans: { enabled: false, experimental: { exit_spans: { enabled: false } } } },
-        { codeOriginForSpans: { enabled: false, experimental: { exit_spans: { enabled: true } } } },
-        { codeOriginForSpans: { enabled: true, experimental: { exit_spans: { enabled: false } } } },
+        {
+          codeOriginForSpans: {
+            DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+            DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
+          },
+        },
+        {
+          codeOriginForSpans: {
+            DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+            DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: true,
+          },
+        },
+        {
+          codeOriginForSpans: {
+            DD_CODE_ORIGIN_FOR_SPANS_ENABLED: true,
+            DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
+          },
+        },
       ]
 
       for (const config of configs) {
@@ -232,7 +247,12 @@ describe('OuboundPlugin', () => {
     })
 
     describe('enabled', () => {
-      const config = { codeOriginForSpans: { enabled: true, experimental: { exit_spans: { enabled: true } } } }
+      const config = {
+        codeOriginForSpans: {
+          DD_CODE_ORIGIN_FOR_SPANS_ENABLED: true,
+          DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: true,
+        },
+      }
 
       it(`should add exit tags to span if ${JSON.stringify(config)}`, () => {
         sinon.stub(instance, '_tracerConfig').value(config)

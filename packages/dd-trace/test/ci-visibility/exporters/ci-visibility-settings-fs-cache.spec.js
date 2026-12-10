@@ -11,7 +11,9 @@ const sinon = require('sinon')
 
 require('../../../../dd-trace/test/setup/core')
 const getConfig = require('../../../src/config')
-const { defaults: { hostname, port } } = require('../../../src/config/defaults')
+const {
+  defaults: { 'agent.DD_AGENT_HOST': hostname, 'agent.DD_TRACE_AGENT_PORT': port },
+} = require('../../../src/config/defaults')
 const { parseLibraryConfigurationResponse } =
   require('../../../src/ci-visibility/requests/get-library-configuration')
 const { buildCacheKey, getCachePath, getLockPath, withCache } =

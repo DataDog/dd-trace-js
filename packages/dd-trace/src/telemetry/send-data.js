@@ -129,8 +129,7 @@ function getPayload (payload) {
  */
 function sendData (config, application, host, reqType, payload = {}, cb = () => {}) {
   const {
-    hostname,
-    port,
+    agent: { DD_AGENT_HOST: hostname, DD_TRACE_AGENT_PORT: port },
     isCiVisibility,
     testOptimization,
   } = config

@@ -203,12 +203,12 @@ describe('test agent helper', () => {
     it('rebuilds the tracer when tracerConfig differs between consecutive loads', async () => {
       await agent.load([], {}, { service: 'first', codeOriginForSpans: { enabled: false } })
       const firstConfig = global._ddtrace._tracer._config
-      assert.strictEqual(firstConfig.codeOriginForSpans.enabled, false)
+      assert.strictEqual(firstConfig.codeOriginForSpans.DD_CODE_ORIGIN_FOR_SPANS_ENABLED, false)
 
       await agent.load([], {}, { service: 'second', codeOriginForSpans: { enabled: true } })
       const secondConfig = global._ddtrace._tracer._config
       assert.notStrictEqual(secondConfig, firstConfig)
-      assert.strictEqual(secondConfig.codeOriginForSpans.enabled, true)
+      assert.strictEqual(secondConfig.codeOriginForSpans.DD_CODE_ORIGIN_FOR_SPANS_ENABLED, true)
       assert.strictEqual(secondConfig.serviceIdentity.DD_SERVICE, 'second')
     })
 

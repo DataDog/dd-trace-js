@@ -201,6 +201,7 @@
       {
         "implementation": "E",
         "type": "string",
+        "namespace": "agent",
         "configurationNames": [
           "hostname"
         ],
@@ -409,6 +410,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "configurationNames": [
           "apmTracingEnabled"
         ],
@@ -871,6 +873,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "codeOriginForSpans",
         "configurationNames": [
           "codeOriginForSpans.enabled"
         ],
@@ -881,6 +884,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "codeOriginForSpans",
         "default": "false",
         "configurationNames": [
           "codeOriginForSpans.experimental.exit_spans.enabled"
@@ -1724,6 +1728,7 @@
       {
         "implementation": "C",
         "type": "string",
+        "namespace": "logging",
         "default": "debug",
         "configurationNames": [
           "logLevel"
@@ -1988,6 +1993,7 @@
       {
         "implementation": "A",
         "type": "decimal",
+        "namespace": "remoteConfig",
         "configurationNames": [
           "remoteConfig.pollInterval"
         ],
@@ -2317,6 +2323,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "namespace": "agent",
         "configurationNames": [
           "port"
         ],
@@ -2841,6 +2848,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "clientIp",
         "configurationNames": [
           "clientIpEnabled"
         ],
@@ -2851,6 +2859,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "namespace": "clientIp",
         "configurationNames": [
           "clientIpHeader"
         ],
@@ -2862,6 +2871,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "namespace": "cloudPayloadTagging",
         "configurationNames": [
           "cloudPayloadTagging.maxDepth"
         ],
@@ -2873,6 +2883,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "namespace": "cloudPayloadTagging",
         "configurationNames": [
           "cloudPayloadTagging.request"
         ],
@@ -2884,6 +2895,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "namespace": "cloudPayloadTagging",
         "configurationNames": [
           "cloudPayloadTagging.response"
         ],
@@ -3371,6 +3383,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "default": "false",
         "configurationNames": [
           "inferredProxyServicesEnabled"
@@ -4312,6 +4325,7 @@
       {
         "implementation": "C",
         "type": "boolean",
+        "namespace": "logging",
         "configurationNames": [
           "startupLogs"
         ],

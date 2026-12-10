@@ -189,8 +189,7 @@ module.exports = class PluginManager {
       DD_DATA_STREAMS_HTTP_ENABLED,
       DD_TRACE_HTTP_CLIENT_ERROR_STATUSES,
       DD_TRACE_HTTP_SERVER_ERROR_STATUSES,
-      clientIpEnabled,
-      clientIpHeader,
+      clientIp,
       DD_TRACE_MEMCACHED_COMMAND_ENABLED,
       DD_TRACE_OTEL_SEMANTICS_ENABLED,
       DD_TRACE_GRAPHQL_COLLAPSE,
@@ -218,7 +217,9 @@ module.exports = class PluginManager {
     } = tracing
 
     const sharedConfig = {
-      codeOriginForSpans,
+      codeOriginForSpans: {
+        enabled: codeOriginForSpans.DD_CODE_ORIGIN_FOR_SPANS_ENABLED,
+      },
       dbmPropagationMode: dbm.DD_DBM_PROPAGATION_MODE,
       dsmEnabled: dataStreams.DD_DATA_STREAMS_ENABLED,
       DD_DATA_STREAMS_HTTP_ENABLED,
@@ -229,7 +230,7 @@ module.exports = class PluginManager {
       headers: headerTags || [],
       DD_TRACE_HTTP_CLIENT_ERROR_STATUSES,
       DD_TRACE_HTTP_SERVER_ERROR_STATUSES,
-      clientIpHeader,
+      clientIpHeader: clientIp.DD_TRACE_CLIENT_IP_HEADER,
       DD_TEST_SESSION_NAME,
       DD_AGENTLESS_LOG_SUBMISSION_ENABLED,
       isTestDynamicInstrumentationEnabled: testOptimization.DD_TEST_FAILED_TEST_REPLAY_ENABLED,
@@ -253,8 +254,8 @@ module.exports = class PluginManager {
       sharedConfig.service = serviceMapping[name]
     }
 
-    if (clientIpEnabled !== undefined) {
-      sharedConfig.clientIpEnabled = clientIpEnabled
+    if (clientIp.DD_TRACE_CLIENT_IP_ENABLED !== undefined) {
+      sharedConfig.clientIpEnabled = clientIp.DD_TRACE_CLIENT_IP_ENABLED
     }
 
     if (middlewareTracingEnabled !== undefined) {

@@ -39,6 +39,7 @@ describe('FlaggingProvider', () => {
     mockConfig = {
       serviceIdentity: { DD_SERVICE: 'test-service', DD_VERSION: '1.0.0', DD_ENV: 'test' },
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+      logging: {},
       debug: true,
       DD_METRICS_OTEL_ENABLED: true,
       featureFlags: {

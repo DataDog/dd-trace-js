@@ -15,6 +15,7 @@ const telemetryMetrics = require('../../../src/telemetry/metrics')
 
 const endpoint = '/api/v2/flagevaluation'
 const config = {
+  logging: {},
   agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
   serviceIdentity: {
     DD_SERVICE: 'checkout-service',

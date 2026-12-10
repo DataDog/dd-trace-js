@@ -34,6 +34,7 @@ const config = {
     DD_TRACE_PROPAGATION_STYLE_EXTRACT: styles,
     DD_TRACE_PROPAGATION_STYLE_INJECT: styles,
   },
+  tracing: { DD_APM_TRACING_ENABLED: true },
   baggage: {
     DD_TRACE_BAGGAGE_MAX_BYTES: 8192,
     DD_TRACE_BAGGAGE_MAX_ITEMS: 64,

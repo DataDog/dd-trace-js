@@ -8,7 +8,9 @@ const sinon = require('sinon')
 
 require('../setup/core')
 const { fetchAgentInfo, clearCache } = require('../../src/agent/info')
-const { defaults: { hostname, port } } = require('../../src/config/defaults')
+const {
+  defaults: { 'agent.DD_AGENT_HOST': hostname, 'agent.DD_TRACE_AGENT_PORT': port },
+} = require('../../src/config/defaults')
 
 describe('agent/info', () => {
   const url = `http://${hostname}:${port}`
