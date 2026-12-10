@@ -217,6 +217,7 @@ class DataStreamsProcessor {
     dataStreams,
     hostname,
     port,
+    agent: { DD_TRACE_AGENT_URL: url } = {},
     serviceIdentity: {
       DD_ENV: env,
       DD_TAGS: tags,

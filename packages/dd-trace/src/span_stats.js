@@ -429,7 +429,9 @@ class SpanStatsProcessor {
         DD_TRACE_STATS_COMPUTATION_ENABLED: enabled = false,
         interval = 10,
       } = {},
-      agent: { DD_TRACE_AGENT_URL: url }, hostname, port,
+      hostname,
+      port,
+      agent: { DD_TRACE_AGENT_URL: url },
       serviceIdentity: {
         DD_ENV: env,
         DD_TAGS: tags,

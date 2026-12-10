@@ -864,6 +864,7 @@ describe('SpanStatsProcessor', () => {
   it('should export on interval with default version', () => {
     const versionlessConfig = {
       ...config,
+      serviceIdentity: { ...config.serviceIdentity },
     }
     delete versionlessConfig.serviceIdentity.DD_VERSION
     const processor = new SpanStatsProcessor(versionlessConfig)
