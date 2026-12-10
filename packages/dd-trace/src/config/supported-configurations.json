@@ -874,7 +874,8 @@
         "configurationNames": [
           "codeOriginForSpans.enabled"
         ],
-        "default": "true"
+        "default": "true",
+        "remote": true
       }
     ],
     "DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED": [
@@ -995,7 +996,8 @@
         "configurationNames": [
           "dynamicInstrumentation.enabled"
         ],
-        "default": "false"
+        "default": "false",
+        "remote": true
       }
     ],
     "DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS": [
@@ -1695,7 +1697,8 @@
         "configurationNames": [
           "logInjection"
         ],
-        "default": "true"
+        "default": "true",
+        "remote": true
       }
     ],
     "DD_LOGS_OTEL_ENABLED": [
@@ -1852,6 +1855,7 @@
         "allowed": "false|true|auto|1|0",
         "transform": "normalizeProfilingEnabled",
         "default": "false",
+        "remote": true,
         "__TODO__": "The alias is deprecated and should log. This needs an re-implementation.",
         "aliases": [
           "DD_EXPERIMENTAL_PROFILING_ENABLED"
@@ -1948,7 +1952,8 @@
       {
         "implementation": "B",
         "type": "int",
-        "default": "65"
+        "default": "65",
+        "remote": true
       }
     ],
     "DD_PROFILING_UPLOAD_TIMEOUT": [
@@ -2126,6 +2131,7 @@
         "implementation": "A",
         "type": "map",
         "default": "",
+        "remote": true,
         "configurationNames": [
           "tags"
         ]
@@ -3029,7 +3035,8 @@
       {
         "implementation": "A",
         "type": "boolean",
-        "default": "true"
+        "default": "true",
+        "remote": true
       }
     ],
     "DD_TRACE_ENCODING_DEBUG": [
@@ -3310,6 +3317,7 @@
         "type": "array",
         "namespace": "tracing",
         "default": "",
+        "remote": true,
         "configurationNames": [
           "headerTags"
         ],
@@ -4217,6 +4225,7 @@
           "sampleRate"
         ],
         "default": null,
+        "remote": true,
         "transform": "sampleRate"
       }
     ],
@@ -4229,6 +4238,7 @@
           "samplingRules"
         ],
         "default": "[]",
+        "remote": true,
         "transform": "toCamelCase"
       }
     ],
