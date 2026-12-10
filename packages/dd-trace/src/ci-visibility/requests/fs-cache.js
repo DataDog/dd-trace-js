@@ -62,9 +62,12 @@ let exitCleanupRegistered = false
 let lastPruneTimeMs
 let lastDiskFullRecoveryMs
 let lastAbandonedStepSealMs
+let lastFloorSealFailureMs
 let pendingDiskFullRecovery = false
 let diskFullErrorCount = 0
 let pendingAbandonedStepSeal = false
+let isSealingAbandonedFloor = false
+let resolvedFloorSealCount = 0
 let isPruning = false
 let pruneCursor
 let recoveryPriorityCursor
@@ -655,6 +658,9 @@ function ensureEpochStepFloorMarker (dir, step, currFloor, prevFloor, rotatedAt)
 /**
  * Atomically records a verified contiguous range `[low..high]` of permanently abandoned
  * floor steps so subsequent bounded passes (including across fresh workers) skip them.
+ * Prefers hardlinking an existing abandoned step file in `[low..high]` so skip markers
+ * consume zero new inodes on hardlink-capable filesystems, falling back to `O_CREAT|O_EXCL`
+ * only when hard links are unsupported or no regular step file exists in the range.
  *
  * @param {string} dir
  * @param {number} high
@@ -665,6 +671,41 @@ function ensureEpochStepSkipMarker (dir, high, low) {
   const epochDir = getEpochDir(dir)
   if (!ensurePrivateSubdir(epochDir)) return false
   const skipPath = path.join(epochDir, `${EPOCH_STEP_PREFIX}${high}.skip.${low}`)
+  try {
+    return fs.lstatSync(skipPath).isFile()
+  } catch (err) {
+    if (err.code !== 'ENOENT') return false
+  }
+
+  let fallbackToCreate = true
+  for (let step = high; step >= low; step--) {
+    const sourcePath = getEpochStepPath(dir, step)
+    try {
+      if (!fs.lstatSync(sourcePath).isFile()) continue
+    } catch {
+      continue
+    }
+    try {
+      fs.linkSync(sourcePath, skipPath)
+      return true
+    } catch (err) {
+      if (err.code === 'EEXIST') {
+        try {
+          return fs.lstatSync(skipPath).isFile()
+        } catch {
+          return false
+        }
+      }
+      if (HARDLINK_UNSUPPORTED_CODES.has(err.code)) {
+        break
+      }
+      recordDiskFullError(err)
+      fallbackToCreate = false
+      break
+    }
+  }
+  if (!fallbackToCreate) return false
+
   try {
     const fd = fs.openSync(skipPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600)
     try { fs.closeSync(fd) } catch { /* ignore */ }
@@ -1269,6 +1310,9 @@ function readDirFloor (dir) {
       if (headNeedsUpdate) {
         writeEpochHead(dir, floor)
       }
+      if (skipRanges.length > 0 && floor.nextStep > floor.step + 1) {
+        return trySealResolvedFloor(dir, floor)
+      }
       return floor
     }
     if (entry.state === 'abandoned') {
@@ -1293,7 +1337,11 @@ function readDirFloor (dir) {
     persistAbandonedSkipRuns(dir, verifiedRuns)
   }
 
-  return { step: 0, nextStep: latestStep + 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
+  const floor0 = { step: 0, nextStep: latestStep + 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
+  if (skipRanges.length > 0 && floor0.nextStep > 1) {
+    return trySealResolvedFloor(dir, floor0)
+  }
+  return floor0
 }
 
 /**
@@ -1438,23 +1486,84 @@ function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
 }
 
 /**
- * Permanently shadows any confirmed abandoned or recovered damaged tail step by exclusively
- * committing the next step carrying forward the active committed floor. Runs at most
- * `maxPasses` bounded scans (`MAX_ABANDONED_STEP_SCAN` steps each) so progress is retained on
- * disk via `.skip.` markers without ever performing an unbounded synchronous scan.
+ * Seals and prunes an unsealed abandoned tail as soon as a lookup resolves the active floor
+ * through `.skip.` progress markers so subsequent cache hits do not keep enumerating the
+ * accumulated abandoned history. Throttles retries after failure so unwritable directories
+ * remain cheap while still returning the resolved floor.
  *
  * @param {string} dir
- * @param {{ maxPasses?: number }} [options]
+ * @param {{
+ *   step: number,
+ *   nextStep: number,
+ *   currFloor: number,
+ *   prevFloor: number,
+ *   rotatedAt: number,
+ *   needsSeal?: boolean,
+ * }} floor
+ * @returns {{
+ *   step: number,
+ *   nextStep: number,
+ *   currFloor: number,
+ *   prevFloor: number,
+ *   rotatedAt: number,
+ *   needsSeal?: boolean,
+ * }}
+ */
+function trySealResolvedFloor (dir, floor) {
+  if (isSealingAbandonedFloor || isPruning || floor.nextStep > Number.MAX_SAFE_INTEGER) {
+    return floor
+  }
+  const nowMono = monotonicNowMs()
+  if (
+    lastFloorSealFailureMs !== undefined &&
+    nowMono >= lastFloorSealFailureMs &&
+    nowMono - lastFloorSealFailureMs < DISK_FULL_RECOVERY_INTERVAL_MS
+  ) {
+    return floor
+  }
+  isSealingAbandonedFloor = true
+  try {
+    const sealed = commitDirFloorStep(dir, floor.nextStep, floor.currFloor, floor.prevFloor, floor.rotatedAt)
+    if (sealed) {
+      pendingAbandonedStepSeal = false
+      lastFloorSealFailureMs = undefined
+      resolvedFloorSealCount++
+      pruneOldEpochArtifacts(dir)
+      return sealed
+    }
+    lastFloorSealFailureMs = nowMono
+    pendingAbandonedStepSeal = true
+    return floor
+  } finally {
+    isSealingAbandonedFloor = false
+  }
+}
+
+const MAX_ABANDONED_SEAL_PASSES = 2
+
+/**
+ * Permanently shadows any confirmed abandoned or recovered damaged tail step by exclusively
+ * committing the next step carrying forward the active committed floor. Runs at most
+ * `MAX_ABANDONED_SEAL_PASSES` bounded scans (`MAX_ABANDONED_STEP_SCAN` steps each) so progress
+ * is retained on disk via `.skip.` markers without ever performing an unbounded synchronous scan.
+ *
+ * @param {string} dir
  * @returns {'sealed' | 'clean' | 'incomplete'}
  */
-function sealAbandonedEpochStep (dir, { maxPasses = 1 } = {}) {
+function sealAbandonedEpochStep (dir) {
   let floor
-  for (let pass = 0; pass < maxPasses; pass++) {
-    pendingAbandonedStepSeal = false
-    floor = readDirFloor(dir)
-    if (floor || !pendingAbandonedStepSeal) {
-      break
+  const prevSealing = isSealingAbandonedFloor
+  isSealingAbandonedFloor = true
+  try {
+    for (let pass = 0; pass < MAX_ABANDONED_SEAL_PASSES; pass++) {
+      pendingAbandonedStepSeal = false
+      floor = readDirFloor(dir)
+      if (floor || !pendingAbandonedStepSeal) {
+        break
+      }
     }
+  } finally {
+    isSealingAbandonedFloor = prevSealing
   }
   if (!floor) return 'incomplete'
   if (!floor.needsSeal && floor.nextStep <= floor.step + 1) {
@@ -1467,8 +1576,10 @@ function sealAbandonedEpochStep (dir, { maxPasses = 1 } = {}) {
   const sealed = Boolean(commitDirFloorStep(dir, floor.nextStep, floor.currFloor, floor.prevFloor, floor.rotatedAt))
   if (sealed) {
     pendingAbandonedStepSeal = false
+    lastFloorSealFailureMs = undefined
     return 'sealed'
   }
+  pendingAbandonedStepSeal = true
   return 'incomplete'
 }
 
@@ -2767,7 +2878,7 @@ function pruneCacheDir (dir, { isRecovery = false } = {}) {
     if (!isRecovery) {
       const rotationResult = retireObsoleteEpochMarkers(dir, entries, removedNames, now)
       if ((rotationResult === 'noop' || rotationResult === 'failed') &&
-        sealAbandonedEpochStep(dir, { maxPasses: 2 }) === 'sealed') {
+        sealAbandonedEpochStep(dir) === 'sealed') {
         reclaimed = true
       }
     }
@@ -3919,7 +4030,14 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
     return runBypassFetch(fetchFn, finish)
   }
 
+  const sealCountBefore = resolvedFloorSealCount
   let initialEpoch = resolveKeyEpoch(dir, cacheKey)
+  if (initialEpoch && resolvedFloorSealCount > sealCountBefore) {
+    const cachedAfterSeal = readFromCache(cacheKey, cacheTtlMs, validate)
+    if (cachedAfterSeal) {
+      return finish(null, cachedAfterSeal.data)
+    }
+  }
   if (!initialEpoch) {
     // Reclaim expired files or seal an unsealed abandoned tail when disk exhaustion or
     // > MAX_ABANDONED_STEP_SCAN abandoned floor steps prevent resolving the active epoch.

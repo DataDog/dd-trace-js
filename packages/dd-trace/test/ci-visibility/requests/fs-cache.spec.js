@@ -2749,6 +2749,13 @@ describe('ci-visibility/requests/fs-cache', () => {
               }
               return realFs.openSync(target, flags, mode)
             },
+            linkSync: (src, dst) => {
+              if (typeof dst === 'string' && dst.includes(`${path.sep}dd-epoch${path.sep}`)) {
+                allocFailures++
+                throw enospc()
+              }
+              return realFs.linkSync(src, dst)
+            },
           },
         })
         assert.strictEqual(workerCache.readFromCache(key), undefined)
@@ -2756,13 +2763,13 @@ describe('ci-visibility/requests/fs-cache', () => {
         assert.ok(allocFailures >= 1)
       }
 
-      // Case 2: healthy filesystem -> each fresh worker performs at most 2 bounded 64-step passes
-      // (<= 128 step reads), persists `.skip.` range markers to retain progress across processes,
-      // and converges to seal step 1002 and serve the cached hit
+      // Case 2: healthy filesystem -> each fresh worker performs at most 3 bounded 64-step passes
+      // (<= 192 step reads), persists `.skip.` range markers to retain progress across processes,
+      // and converges to seal step 1002 and collapse dd-epoch/ back to the retained window
       let hit
       let sawPersistedSkipMarker = false
       let workerCount = 0
-      while (!hit && workerCount < 12) {
+      while (!hit && workerCount < 10) {
         workerCount++
         let stepReads = 0
         const workerCache = loadFsCache({
@@ -2776,7 +2783,7 @@ describe('ci-visibility/requests/fs-cache', () => {
           },
         })
         hit = workerCache.readFromCache(key)
-        assert.ok(stepReads <= 128, `worker ${workerCount} read ${stepReads} step payloads (expected <= 128)`)
+        assert.ok(stepReads <= 192, `worker ${workerCount} read ${stepReads} step payloads (expected <= 192)`)
         if (!hit) {
           const skipFiles = realFs.readdirSync(path.join(cacheDir, 'dd-epoch'))
             .filter(name => name.includes('.skip.'))
@@ -2791,6 +2798,156 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.1002')), true)
       assert.strictEqual(JSON.parse(realFs.readFileSync(epochPath(cacheDir, 'step.1002'), 'utf8')).currFloor, 2)
       assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.1')), false)
+      assert.ok(realFs.readdirSync(path.join(cacheDir, 'dd-epoch')).length <= 10)
+      assert.deepStrictEqual(
+        realFs.readdirSync(path.join(cacheDir, 'dd-epoch')).filter(name => name.includes('.skip.')),
+        []
+      )
+
+      // Case 3: 130 abandoned steps above floor 0 on a hardlink-capable FS with 0 free inodes and
+      // only 1 reclaimable orphan -> zero-inode hardlink skip markers never spend the reclaimed
+      // inode, so the 1 reclaimed inode seals step 131 and serves the hit on the first request
+      realFs.rmSync(path.join(cacheDir, 'dd-epoch'), { recursive: true, force: true })
+      for (let step = 1; step <= 130; step++) {
+        writeEpochFile(
+          cacheDir,
+          `step.${step}`,
+          JSON.stringify({ step, currFloor: 1, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+          staleStepSec
+        )
+        realFs.mkdirSync(epochPath(cacheDir, `step.${step}.decision`), { mode: 0o700 })
+      }
+      const floor0Key = 'bounded-130-inode-exhausted'
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${floor0Key}.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { floor: 0, inodeSafe: true } }),
+        'utf8'
+      )
+      const orphanTmp = path.join(cacheDir, 'dd-only-orphan.json.tmp.999.a')
+      const oldTmpSec = (Date.now() - 10 * 60 * 1000) / 1000
+      realFs.writeFileSync(orphanTmp, 'reclaimable', 'utf8')
+      realFs.utimesSync(orphanTmp, oldTmpSec, oldTmpSec)
+
+      let freeInodes = 0
+      const inodeLimitedCache = loadFsCache({
+        fs: {
+          mkdirSync: (target, opts) => {
+            if (typeof target === 'string' && target.startsWith(cacheDir) && !realFs.existsSync(target)) {
+              if (freeInodes <= 0) throw enospc()
+              freeInodes--
+            }
+            return realFs.mkdirSync(target, opts)
+          },
+          openSync: (target, flags, mode) => {
+            const isCreate = (
+              (typeof flags === 'number' && (flags & realFs.constants.O_CREAT) !== 0) ||
+              (typeof flags === 'string' && (flags.includes('w') || flags.includes('x')))
+            )
+            if (isCreate && typeof target === 'string' && target.startsWith(cacheDir)) {
+              const existed = realFs.existsSync(target)
+              if (!existed && freeInodes <= 0) throw enospc()
+              const fd = realFs.openSync(target, flags, mode)
+              if (!existed) freeInodes--
+              return fd
+            }
+            return realFs.openSync(target, flags, mode)
+          },
+          writeFileSync: (target, data, opts) => {
+            if (typeof target === 'string' && target.startsWith(cacheDir)) {
+              const existed = realFs.existsSync(target)
+              if (!existed && freeInodes <= 0) throw enospc()
+              const res = realFs.writeFileSync(target, data, opts)
+              if (!existed) freeInodes--
+              return res
+            }
+            return realFs.writeFileSync(target, data, opts)
+          },
+          unlinkSync: (target) => {
+            let freesInode = false
+            if (typeof target === 'string' && target.startsWith(cacheDir)) {
+              try {
+                freesInode = realFs.lstatSync(target).nlink <= 1
+              } catch {
+                freesInode = false
+              }
+            }
+            const res = realFs.unlinkSync(target)
+            if (freesInode) freeInodes++
+            return res
+          },
+          rmdirSync: (target, opts) => {
+            const res = realFs.rmdirSync(target, opts)
+            if (typeof target === 'string' && target.startsWith(cacheDir)) {
+              freeInodes++
+            }
+            return res
+          },
+        },
+      })
+      const fetch130 = sinon.spy()
+      const done130 = sinon.spy()
+      inodeLimitedCache.withCache(floor0Key, fetch130, done130)
+
+      sinon.assert.notCalled(fetch130)
+      sinon.assert.calledOnceWithExactly(done130, null, { floor: 0, inodeSafe: true })
+      assert.strictEqual(realFs.existsSync(orphanTmp), false)
+      assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.131')), true)
+      assert.ok(realFs.readdirSync(path.join(cacheDir, 'dd-epoch')).length <= 10)
+
+      // Case 4: 128 abandoned steps above a committed floor -> withCache serves the first request
+      // from cache and seals/prunes dd-epoch/ so subsequent hits enumerate <= 10 entries; and when
+      // a larger 256-step tail resumes via skip markers, the hit immediately seals and prunes it
+      realFs.rmSync(path.join(cacheDir, 'dd-epoch'), { recursive: true, force: true })
+      writeEpochFile(cacheDir, 'step.1', JSON.stringify({
+        step: 1,
+        currFloor: 2,
+        prevFloor: 0,
+        rotatedAt,
+      }))
+      for (let step = 2; step <= 129; step++) {
+        writeEpochFile(
+          cacheDir,
+          `step.${step}`,
+          JSON.stringify({ step, currFloor: 3, prevFloor: 2, rotatedAt: Date.now(), pending: true }),
+          staleStepSec
+        )
+        realFs.mkdirSync(epochPath(cacheDir, `step.${step}.decision`), { mode: 0o700 })
+      }
+      const cache128 = loadFsCache()
+      const fetch128 = sinon.spy()
+      const done128 = sinon.spy()
+      cache128.withCache(key, fetch128, done128)
+
+      sinon.assert.notCalled(fetch128)
+      sinon.assert.calledOnceWithExactly(done128, null, { floor: 2, recovered: true })
+      assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.130')), true)
+      assert.ok(realFs.readdirSync(path.join(cacheDir, 'dd-epoch')).length <= 10)
+
+      // Larger 256-step tail: pre-seeded skip markers let the lookup resolve step 1 directly ->
+      // readDirFloor seals step 258 and prunes dd-epoch/ immediately when hits resume
+      realFs.rmSync(path.join(cacheDir, 'dd-epoch'), { recursive: true, force: true })
+      writeEpochFile(cacheDir, 'step.1', JSON.stringify({
+        step: 1,
+        currFloor: 2,
+        prevFloor: 0,
+        rotatedAt,
+      }))
+      for (let step = 2; step <= 257; step++) {
+        writeEpochFile(
+          cacheDir,
+          `step.${step}`,
+          JSON.stringify({ step, currFloor: 3, prevFloor: 2, rotatedAt: Date.now(), pending: true }),
+          staleStepSec
+        )
+        realFs.mkdirSync(epochPath(cacheDir, `step.${step}.decision`), { mode: 0o700 })
+      }
+      realFs.linkSync(epochPath(cacheDir, 'step.257'), epochPath(cacheDir, 'step.257.skip.130'))
+      realFs.linkSync(epochPath(cacheDir, 'step.129'), epochPath(cacheDir, 'step.129.skip.2'))
+
+      const cache256 = loadFsCache()
+      assert.deepStrictEqual(cache256.readFromCache(key), { data: { floor: 2, recovered: true } })
+      assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.258')), true)
+      assert.ok(realFs.readdirSync(path.join(cacheDir, 'dd-epoch')).length <= 10)
       assert.deepStrictEqual(
         realFs.readdirSync(path.join(cacheDir, 'dd-epoch')).filter(name => name.includes('.skip.')),
         []
