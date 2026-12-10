@@ -372,10 +372,10 @@ jobs:
       - uses: ./.github/actions/node
         with:
           version: ${{ matrix.version }}
-      - uses: ./.github/actions/install
       - name: Simulate the v5 release line for Jest 25 compatibility
         if: matrix.jest-version == '25.5.1'
         run: npm pkg set version=5.0.0
+      - uses: ./.github/actions/install
       - run: npm run test:integration:jest:coverage -- --grep "$JEST_TEST_PATTERN"
         env:
           NODE_OPTIONS: "-r ./ci/init"

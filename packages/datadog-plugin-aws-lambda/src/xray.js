@@ -3,9 +3,13 @@
 const crypto = require('node:crypto')
 const dgram = require('node:dgram')
 
+const { storage } = require('../../datadog-core')
+
 const { getEnvironmentVariable } = require('../../dd-trace/src/config/helper')
 const log = require('../../dd-trace/src/log')
 const { getAWSTraceHeader, parseAWSTraceHeader } = require('./context/xray')
+
+const legacyStorage = storage('legacy')
 
 /** @param {Record<string, unknown>} metadata Extracted Datadog trace context. */
 function addMetadata (metadata) {
@@ -53,36 +57,37 @@ function add (key, metadata) {
   const port = parseInt(parts[1], 10)
   const address = parts[0]
   const message = Buffer.from(`{"format": "json", "version": 1}\n${segment}`)
-  let socket
-  let closed = false
-  const close = () => {
-    if (!socket || closed) return
-    closed = true
-    socket.removeListener('error', onError)
-    try {
-      socket.close()
-    } catch (error) {
-      log.debug('Unable to close Lambda X-Ray socket: %s', error)
+  // DNS resolution during UDP bind/send is tracer traffic, outside the invocation trace.
+  legacyStorage.run({ noop: true }, () => {
+    let socket
+    let closed = false
+    const close = () => {
+      if (!socket || closed) return
+      closed = true
+      socket.removeListener('error', onError)
+      try {
+        socket.close()
+      } catch (error) {
+        log.debug('Unable to close Lambda X-Ray socket: %s', error)
+      }
     }
-  }
-  const onError = error => {
-    close()
-    log.debug('Unable to send Lambda X-Ray metadata: %s', error)
-  }
-  try {
-    socket = dgram.createSocket('udp4')
-    // Bind errors are emitted asynchronously and cannot reach the send try/catch.
-    socket.once('error', onError)
-    socket.send(message, 0, message.length, port, address, (error, bytes) => {
+    const onError = error => {
       close()
-      log.debug('Xray daemon received metadata payload: %j', { error, bytes })
-    })
-  } catch (error) {
-    if (error instanceof Error) {
+      log.debug('Unable to send Lambda X-Ray metadata: %s', error)
+    }
+    try {
+      socket = dgram.createSocket('udp4')
+      // Bind errors are emitted asynchronously and cannot reach the send try/catch.
+      socket.once('error', onError)
+      socket.send(message, 0, message.length, port, address, (error, bytes) => {
+        close()
+        log.debug('Xray daemon received metadata payload: %j', { error, bytes })
+      })
+    } catch (error) {
       close()
       log.debug('Error occurred submitting to Xray daemon: %s', error)
     }
-  }
+  })
 }
 
 module.exports = { addMetadata, addStepFunctionContext, addLambdaTriggerTags }

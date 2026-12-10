@@ -6,16 +6,35 @@ const { channel } = require('./instrument')
 const routerMountPaths = new WeakMap() // to track mount paths for router instances
 const layerMeta = new WeakMap() // per-layer middleware dispatch metadata (resolved name + route matchers)
 const appMountedRouters = new WeakSet() // to track routers mounted via app.use()
+const legacyMatchKey = 'datadog:router:legacyMatch'
+
+/** @typedef {{ sensitive?: boolean, end: boolean, trailing: boolean }} RouteOptions */
+/** @typedef {RegExp | { test: (path: string) => object | boolean }} CompiledRoute */
+/** @typedef {(pattern: string, options: RouteOptions) => CompiledRoute} CompileRoute */
+
+/**
+ * @typedef {object} RouteMatcher
+ * @property {string} [path]
+ * @property {CompiledRoute} [regex]
+ * @property {CompiledRoute} [rematch]
+ */
+
+/**
+ * @typedef {Array<RouteMatcher> & {
+ *   nativeRouteMatch?: boolean,
+ *   legacyRouteMatch?: boolean,
+ *   groups?: Array<string | RouteMatcher[] | undefined>,
+ *   hasStarPath?: boolean,
+ *   hasSlashPath?: boolean
+ * }} LayerMatchers
+ */
 
 /**
  * @typedef {object} LayerMeta
  * @property {string} [name]
  * @property {string} [captureRoute]
  * @property {boolean} [needMultiMatch]
- * @property {Array<{ path?: string, regex?: RegExp }> & {
- *   hasStarPath?: boolean,
- *   hasSlashPath?: boolean
- * }} [matchers]
+ * @property {LayerMatchers} [matchers]
  */
 
 const METHODS = [...require('http').METHODS.map(v => v.toLowerCase()), 'all']
@@ -251,6 +270,7 @@ function wrapRouteMethodsAndPublish (route, paths, publish) {
 }
 
 module.exports = {
+  legacyMatchKey,
   setRouterMountPath,
   getRouterMountPaths,
   joinPath,

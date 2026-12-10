@@ -29,18 +29,16 @@ class TraceContextExtractor {
   #tracer
   #config
   #stepFunction
-  #xrayMetadata
+  #xrayStepFunction
 
   /**
    * One extractor per invocation keeps source first-use Step Functions caching invocation-local.
    * @param {import('../../../dd-trace/src/opentracing/tracer')} tracer Core tracer.
    * @param {import('./types').ExtractorConfig} config Lambda configuration.
-   * @param {{ stepFunctionContext?: import('./step-functions').StepFunctionContext }} [xrayMetadata] Wrapper state.
    */
-  constructor (tracer, config, xrayMetadata = {}) {
+  constructor (tracer, config) {
     this.#tracer = tracer
     this.#config = config
-    this.#xrayMetadata = xrayMetadata
   }
 
   /**
@@ -87,7 +85,7 @@ class TraceContextExtractor {
     let spanContext = this.#extractEvent(event)
     if (spanContext === null) {
       spanContext = this.#extractStepFunction(event)
-      this.#xrayMetadata.stepFunctionContext = this.#stepFunction?.context
+      this.#xrayStepFunction = this.#stepFunction?.context
     }
     if (spanContext === null && context && typeof context === 'object') {
       const custom = context.clientContext?.custom
@@ -103,13 +101,13 @@ class TraceContextExtractor {
   }
 
   /**
-   * The source extractor retains its last outer-fallback context across invocations until that
-   * branch runs again. Message extraction updates invocation state, not this metadata selection.
+   * Only this invocation's outer Step Functions fallback selects root metadata. Step Functions
+   * extracted from message carriers keep the trace metadata protocol.
    * @param {import('../../../dd-trace/src/opentracing/span_context')} spanContext Extracted parent.
    */
   #addTraceContextToXray (spanContext) {
     try {
-      const stepFunctionContext = this.#xrayMetadata.stepFunctionContext
+      const stepFunctionContext = this.#xrayStepFunction
       if (stepFunctionContext === undefined) {
         const priority = spanContext._sampling?.priority ?? AUTO_KEEP
         addMetadata({

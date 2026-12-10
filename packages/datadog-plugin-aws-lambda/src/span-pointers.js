@@ -29,10 +29,16 @@ function processS3Event (event) {
     for (const record of event.Records) {
       if (!record.eventName || !record.eventName.startsWith('ObjectCreated')) continue
       const bucket = record.s3?.bucket?.name
-      const key = record.s3?.object?.key
+      let key = record.s3?.object?.key
       let eTag = record.s3?.object?.eTag
       if (!bucket || !key || !eTag) {
         log.debug('Unable to calculate Lambda S3 span pointer hash because of missing parameters.')
+        continue
+      }
+      try {
+        key = decodeURIComponent(key.replaceAll('+', ' '))
+      } catch (error) {
+        log.debug('Unable to decode Lambda S3 notification key', error)
         continue
       }
       if (eTag.startsWith('"') && eTag.endsWith('"')) eTag = eTag.slice(1, -1)

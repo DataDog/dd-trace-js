@@ -44,7 +44,7 @@ function makeTopLevelSpan (overrides = {}) {
 function makeBucket (spans, includeTraceRoot) {
   const bucket = new SpanBuckets(includeTraceRoot)
   for (const span of spans) {
-    bucket.forSpan(span).record(span)
+    bucket.forSpan(span).record(span, Boolean(span.metrics[TOP_LEVEL_KEY]))
   }
   return bucket
 }

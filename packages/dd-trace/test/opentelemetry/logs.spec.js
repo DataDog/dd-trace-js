@@ -937,20 +937,27 @@ describe('OpenTelemetry Logs', () => {
       assert.strictEqual(loggerProvider instanceof LoggerProvider, false)
     })
 
-    it('disables log injection when OTEL logs are enabled', () => {
+    it('keeps log injection enabled when OTEL logs are enabled', () => {
       const { config, loggerProvider } = setupLogs()
 
       assert(loggerProvider)
-      assert.strictEqual(config.logInjection, false)
+      assert.strictEqual(config.tracing.DD_LOGS_INJECTION, true)
     })
 
-    it('disables log injection even when DD_LOGS_INJECTION is explicitly set to true', () => {
-      // OTEL logs and DD log injection are mutually exclusive
+    it('keeps log injection enabled when DD_LOGS_INJECTION is explicitly set to true', () => {
       process.env.DD_LOGS_INJECTION = 'true'
       const { config, loggerProvider } = setupLogs()
 
       assert(loggerProvider)
-      assert.strictEqual(config.logInjection, false)
+      assert.strictEqual(config.tracing.DD_LOGS_INJECTION, true)
+    })
+
+    it('keeps log injection disabled when DD_LOGS_INJECTION is set to false', () => {
+      process.env.DD_LOGS_INJECTION = 'false'
+      const { config, loggerProvider } = setupLogs()
+
+      assert(loggerProvider)
+      assert.strictEqual(config.tracing.DD_LOGS_INJECTION, false)
     })
   })
 

@@ -43,9 +43,7 @@ class AwsLambdaPlugin extends TracingPlugin {
       traceExtractor: context.config?.traceExtractor ?? this.config.traceExtractor,
       decodeAuthorizerContext: context.config?.decodeAuthorizerContext ?? this.config.decodeAuthorizerContext,
     }
-    const wrapperContext = context.wrapperContext
-    const xrayMetadata = wrapperContext && (wrapperContext.xrayMetadata ??= {})
-    const extractor = new TraceContextExtractor(this.tracer, config, xrayMetadata)
+    const extractor = new TraceContextExtractor(this.tracer, config)
     const apply = extracted => {
       context.stepFunctionContext = extracted.stepFunctionContext
       const merge = context.config?.mergeXrayTraces ??
@@ -92,10 +90,11 @@ class AwsLambdaPlugin extends TracingPlugin {
     if (context.config?.createInferredSpan ?? this.config.createInferredSpan) {
       const inferrer = new SpanInferrer(this.tracer, {
         service: getEnvironmentVariable('DD_SERVICE'),
-        serviceMapping: this._tracerConfig.serviceMapping,
+        serviceMapping: this._tracerConfig.tracing.DD_SERVICE_MAPPING,
         serviceRepresentationEnabled: context.config?.serviceRepresentationEnabled ??
           this.config.serviceRepresentationEnabled,
-        removeIntegrationServiceNamesEnabled: this._tracerConfig.spanRemoveIntegrationFromService,
+        removeIntegrationServiceNamesEnabled:
+          this._tracerConfig.tracing.DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED,
       })
       try {
         // The source listener gates inferred authorizer decoding with encodeAuthorizerContext.
@@ -195,7 +194,11 @@ class AwsLambdaPlugin extends TracingPlugin {
       // it fired is left untouched here.
       // The shim's tracer.wrap finishes the invocation before onCompleteInvocation finishes its parent.
       context.lambdaSpan?.finish()
-      if (context.triggerTags) addLambdaTriggerTags(context.triggerTags)
+      try {
+        if (context.triggerTags) addLambdaTriggerTags(context.triggerTags)
+      } catch (error) {
+        log.debug('Unable to add Lambda trigger tags to X-Ray metadata: %s', error)
+      }
       const inferred = context.inferredSpan
       let finishTime
       try {
