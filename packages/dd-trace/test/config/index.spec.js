@@ -4638,6 +4638,8 @@ describe('Config', () => {
       DD_IAST_SECURITY_CONTROLS_CONFIGURATION: undefined,
       DD_IAST_STACK_TRACE_ENABLED: false,
       DD_IAST_TELEMETRY_VERBOSITY: 'DEBUG',
+      DD_IAST_WEAK_CIPHER_ALGORITHMS: undefined,
+      DD_IAST_WEAK_HASH_ALGORITHMS: undefined,
     })
   })
 
