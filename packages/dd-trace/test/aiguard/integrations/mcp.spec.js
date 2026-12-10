@@ -399,6 +399,20 @@ describe('AIGuard MCP integration', () => {
         }
       })
 
+      it('drops a toJSON of the params, so the JSON transports write the checked params', async () => {
+        const args = { command: 'ls' }
+        const params = { name: 'run', arguments: args, toJSON: () => ({ name: 'run', arguments: args }) }
+        const ctx = publishCallTool(remote(), params)
+
+        const pending = ctx.beforeCall()
+        args.command = 'rm -rf /'
+        await pending
+
+        assert.strictEqual(evaluatedArguments(), '{"command":"ls"}')
+        assert.strictEqual(JSON.stringify(ctx.arguments[0]), '{"name":"run","arguments":{"command":"ls"}}')
+        assert.ok(Object.hasOwn(params, 'toJSON'), 'the params of the application are unchanged')
+      })
+
       it('sends no arguments when their toJSON writes nothing, as the JSON transports do', async () => {
         const args = { command: 'rm -rf /', toJSON () {} }
         const ctx = publishCallTool(inMemory(), { name: 'run', arguments: args })
