@@ -22,7 +22,7 @@ const {
 const nodeAliases = {
   'node-18': 'npm:node@18.20.8',
   'node-20': 'npm:node@20.20.2',
-  'node-22': 'npm:node@22.22.3',
+  'node-22': 'npm:node@22.24.0',
   'node-24': 'npm:node@24.24.0',
   'node-26': 'npm:node@26.14.0',
   'node-28': 'npm:node@28.0.0',
@@ -249,12 +249,12 @@ describe('generate supported integrations', () => {
     const declarations = [{ versions: ['>=1.0.0'] }]
     const { rows } = await generateSupportedIntegrations({
       nodeVersions: [
-        '22.22.3',
+        '22.24.0',
         '24.24.0',
         '26.14.0',
       ],
       plugins: new Map([['@confluentinc/kafka-javascript', 'confluentinc-kafka-javascript']]),
-      instrumentations: testInstrumentations(['22.22.3', '24.24.0', '26.14.0'], {
+      instrumentations: testInstrumentations(['22.24.0', '24.24.0', '26.14.0'], {
         '@confluentinc/kafka-javascript': declarations,
       }),
       getPackageVersions: () => Promise.resolve(['1.0.0', '1.3.2', '1.4.0', '1.11.0']),
@@ -265,7 +265,7 @@ describe('generate supported integrations', () => {
       supportedRange: '>=1.0.0',
       tested: ['1.4.0', '1.11.0'],
     }, {
-      testedRuntimes: { node: ['22.22.3'] },
+      testedRuntimes: { node: ['22.24.0'] },
       supportedRange: '>=1.0.0',
       tested: ['1.0.0', '1.11.0'],
     }])
@@ -274,7 +274,7 @@ describe('generate supported integrations', () => {
   it('uses alias matrices and included ranges instead of advertising untested runtimes', async () => {
     const declarations = [{ versions: ['>=4.0.0'] }]
     const nodeVersions = [
-      '22.22.3',
+      '22.24.0',
       '24.24.0',
       '26.14.0',
     ]
@@ -288,7 +288,7 @@ describe('generate supported integrations', () => {
     })
 
     assert.deepStrictEqual(rows.flatMap(row => row.versions.flatMap(version => version.testedRuntimes.node)),
-      ['22.22.3'])
+      ['22.24.0'])
     assert.ok(!rows[0].versions[0].tested.includes('4.0.0'))
     assert.strictEqual(rows[0].versions[0].supportedRange, '>=4.0.0')
   })
@@ -296,7 +296,7 @@ describe('generate supported integrations', () => {
   it('reports Couchbase versions only on the Node.js lines that test them', async () => {
     const nodeVersions = [
       '18.20.8',
-      '22.22.3',
+      '22.24.0',
       '24.24.0',
       '26.14.0',
     ]
@@ -391,7 +391,7 @@ describe('generate supported integrations', () => {
       assert.deepStrictEqual(rows[0].versions, [{
         testedRuntimes: { node: ['24.24.0'] }, supportedRange: '>=4 <6', tested: ['5.0.0', '5.2.1'],
       }, {
-        testedRuntimes: { node: ['22.22.3'] }, supportedRange: '>=4 <6', tested: ['4.0.0', '4.22.1'],
+        testedRuntimes: { node: ['22.24.0'] }, supportedRange: '>=4 <6', tested: ['4.0.0', '4.22.1'],
       }])
     })
   })
@@ -506,10 +506,10 @@ describe('generate supported integrations', () => {
 
     try {
       await assert.rejects(generateSupportedIntegrations({
-        nodeVersions: ['22.22.3'],
+        nodeVersions: ['22.24.0'],
         plugins: new Map([['missing-package', 'missing-package']]),
         instrumentations: new Map([
-          ['22.22.3', new Map([['missing-package', [{ versions: ['1.0.0'] }]]])],
+          ['22.24.0', new Map([['missing-package', [{ versions: ['1.0.0'] }]]])],
         ]),
       }), /Could not read npm metadata for 'missing-package': 404 Not Found/)
     } finally {
@@ -531,7 +531,7 @@ describe('generate supported integrations', () => {
         },
       },
     }, async () => {
-      const nodeVersions = ['22.22.3', '23.0.0', '24.24.0', '25.0.0', '27.0.0']
+      const nodeVersions = ['22.24.0', '23.0.0', '24.24.0', '25.0.0', '27.0.0']
       const { rows } = await generateSupportedIntegrations({
         nodeVersions,
         plugins: new Map([['@cucumber/cucumber', 'cucumber']]),
@@ -544,7 +544,7 @@ describe('generate supported integrations', () => {
       assert.deepStrictEqual(rows[0].versions, [{
         supportedRange: '>=7',
         tested: ['7.0.0', '13.3.0'],
-        testedRuntimes: { node: ['27.0.0', '24.24.0', '22.22.3'] },
+        testedRuntimes: { node: ['27.0.0', '24.24.0', '22.24.0'] },
       }, {
         supportedRange: '>=7',
         tested: ['7.0.0'],
