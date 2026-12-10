@@ -36,7 +36,7 @@ curl -sSL https://install.python-poetry.org | POETRY_HOME=/etc/poetry python3 - 
 # Bootstrap bp-install at BP_TOOLS_REF; the Dockerfile passes the same ref to
 # bp-install so the packages come from that commit too. The bump campaign rewrites
 # this line; keep it a literal 40-hex sha on one line.
-BP_TOOLS_REF=4668d50450d6b1d3a14a314892af3187d528fbdd
+BP_TOOLS_REF=c3644f5ef6e622d2778310c05f0bc450a3c8db60
 if [ ! -d "/tmp/benchmarking-platform-tools" ]; then
   if [ -n "$CI_JOB_TOKEN" ]; then
     git clone https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.ddbuild.io/DataDog/benchmarking-platform-tools /tmp/benchmarking-platform-tools
