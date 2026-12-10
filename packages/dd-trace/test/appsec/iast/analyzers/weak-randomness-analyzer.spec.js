@@ -5,7 +5,8 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
-const { afterEach, beforeEach, describe, it } = require('mocha')
+const { channel } = require('dc-polyfill')
+const { after, afterEach, before, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
@@ -14,11 +15,11 @@ const { clearCache } = require('../../../../src/appsec/iast/vulnerability-report
 const { prepareTestServerForIast } = require('../utils')
 
 describe('weak-randomness-analyzer', () => {
-  weakRandomnessAnalyzer.configure(true)
+  before(() => weakRandomnessAnalyzer.configure(true))
+  after(() => weakRandomnessAnalyzer.configure(false))
 
   it('should subscribe to Math random call channel', () => {
-    assert.strictEqual(weakRandomnessAnalyzer._subscriptions.length, 1)
-    assert.strictEqual(weakRandomnessAnalyzer._subscriptions[0]._channel.name, 'datadog:random:call')
+    assert.strictEqual(channel('datadog:random:call').hasSubscribers, true)
   })
 
   it('should detect Math.random as vulnerable', () => {

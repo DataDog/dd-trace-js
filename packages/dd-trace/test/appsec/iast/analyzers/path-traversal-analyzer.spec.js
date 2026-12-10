@@ -6,6 +6,7 @@ const path = require('path')
 
 const fs = require('fs')
 const { inspect } = require('node:util')
+const { channel } = require('dc-polyfill')
 const sinon = require('sinon')
 const proxyquire = require('proxyquire')
 const { storage } = require('../../../../../datadog-core')
@@ -77,12 +78,8 @@ describe('path-traversal-analyzer', () => {
   })
 
   it('Analyzer should be subscribed to proper channel', () => {
-    assert.strictEqual(pathTraversalAnalyzer._subscriptions.length, 2)
-    assert.strictEqual(pathTraversalAnalyzer._subscriptions[0]._channel.name, 'apm:fs:operation:start')
-    assert.strictEqual(
-      pathTraversalAnalyzer._subscriptions[1]._channel.name,
-      'tracing:datadog:express:response:render:start'
-    )
+    assert.strictEqual(channel('apm:fs:operation:start').hasSubscribers, true)
+    assert.strictEqual(channel('tracing:datadog:express:response:render:start').hasSubscribers, true)
   })
 
   it('If no context it should not report vulnerability', () => {

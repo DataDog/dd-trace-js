@@ -77,9 +77,8 @@ describe('IAST Taint tracking plugin', () => {
       'datadog:url:parse:finish',
       'datadog:url:getter:finish',
     ]
-    assert.strictEqual(taintTrackingPlugin._subscriptions.length, expectedChannels.length)
-    for (let i = 0; i < expectedChannels.length; i++) {
-      assert.strictEqual(taintTrackingPlugin._subscriptions[i]._channel.name, expectedChannels[i])
+    for (const name of expectedChannels) {
+      assert.strictEqual(dc.channel(name).hasSubscribers, true, name)
     }
   })
 

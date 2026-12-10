@@ -1,7 +1,9 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { afterEach, beforeEach, describe, it } = require('mocha')
+
+const { channel } = require('dc-polyfill')
+const { after, afterEach, before, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
@@ -97,15 +99,12 @@ describe('unvalidated-redirect-analyzer', () => {
       '../taint-tracking/operations': TaintTrackingMock,
     })
 
-  unvalidatedRedirectAnalyzer.configure(true)
+  before(() => unvalidatedRedirectAnalyzer.configure(true))
+  after(() => unvalidatedRedirectAnalyzer.configure(false))
 
   it('should subscribe to set-header:finish channel', () => {
-    assert.strictEqual(unvalidatedRedirectAnalyzer._subscriptions.length, 2)
-    assert.strictEqual(
-      unvalidatedRedirectAnalyzer._subscriptions[0]._channel.name,
-      'datadog:http:server:response:set-header:finish'
-    )
-    assert.strictEqual(unvalidatedRedirectAnalyzer._subscriptions[1]._channel.name, 'datadog:fastify:set-header:finish')
+    assert.strictEqual(channel('datadog:http:server:response:set-header:finish').hasSubscribers, true)
+    assert.strictEqual(channel('datadog:fastify:set-header:finish').hasSubscribers, true)
   })
 
   it('should not report headers other than Location', () => {

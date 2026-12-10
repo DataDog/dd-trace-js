@@ -2,7 +2,8 @@
 
 const assert = require('node:assert/strict')
 
-const { describe, it } = require('mocha')
+const { channel } = require('dc-polyfill')
+const { after, before, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
@@ -37,11 +38,12 @@ describe('ldap-injection-analyzer', () => {
     './injection-analyzer': InjectionAnalyzer,
   })
 
-  ldapInjectionAnalyzer.configure(true)
+  const searchChannel = channel('datadog:ldapjs:client:search')
+  before(() => ldapInjectionAnalyzer.configure(true))
+  after(() => ldapInjectionAnalyzer.configure(false))
 
   it('should subscribe to ldapjs client search channel', () => {
-    assert.strictEqual(ldapInjectionAnalyzer._subscriptions.length, 1)
-    assert.strictEqual(ldapInjectionAnalyzer._subscriptions[0]._channel.name, 'datadog:ldapjs:client:search')
+    assert.strictEqual(searchChannel.hasSubscribers, true)
   })
 
   it('should not detect vulnerability when no query', () => {
@@ -126,9 +128,7 @@ describe('ldap-injection-analyzer', () => {
     const analyzeAll = sinon.stub(ldapInjectionAnalyzer, 'analyzeAll')
     ldapInjectionAnalyzer.configure(true)
 
-    const onLdapClientSearch = ldapInjectionAnalyzer._subscriptions[0]._handler
-
-    onLdapClientSearch({ base: 'base', filter: 'filter', name: 'datadog:ldapjs:client:search' })
+    searchChannel.publish({ base: 'base', filter: 'filter' })
 
     sinon.assert.calledWith(analyzeAll.firstCall, 'base', 'filter')
   })

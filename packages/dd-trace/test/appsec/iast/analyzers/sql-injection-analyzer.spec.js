@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict')
 
 const dc = require('dc-polyfill')
-const { afterEach, beforeEach, describe, it } = require('mocha')
+const { after, afterEach, before, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
@@ -65,17 +65,22 @@ describe('sql-injection-analyzer', () => {
     sinon.restore()
   })
 
-  sqlInjectionAnalyzer.configure(true)
+  before(() => sqlInjectionAnalyzer.configure(true))
+  after(() => sqlInjectionAnalyzer.configure(false))
 
   it('should subscribe to mysql, mysql2 and pg start query channel', () => {
-    assert.strictEqual(sqlInjectionAnalyzer._subscriptions.length, 7)
-    assert.strictEqual(sqlInjectionAnalyzer._subscriptions[0]._channel.name, 'apm:mysql:query:start')
-    assert.strictEqual(sqlInjectionAnalyzer._subscriptions[1]._channel.name, 'datadog:mysql2:outerquery:start')
-    assert.strictEqual(sqlInjectionAnalyzer._subscriptions[2]._channel.name, 'apm:pg:query:start')
-    assert.strictEqual(sqlInjectionAnalyzer._subscriptions[3]._channel.name, 'datadog:sequelize:query:finish')
-    assert.strictEqual(sqlInjectionAnalyzer._subscriptions[4]._channel.name, 'datadog:pg:pool:query:finish')
-    assert.strictEqual(sqlInjectionAnalyzer._subscriptions[5]._channel.name, 'datadog:mysql:pool:query:start')
-    assert.strictEqual(sqlInjectionAnalyzer._subscriptions[6]._channel.name, 'datadog:mysql:pool:query:finish')
+    const subscriptionChannels = [
+      'apm:mysql:query:start',
+      'datadog:mysql2:outerquery:start',
+      'apm:pg:query:start',
+      'datadog:sequelize:query:finish',
+      'datadog:pg:pool:query:finish',
+      'datadog:mysql:pool:query:start',
+      'datadog:mysql:pool:query:finish',
+    ]
+    for (const name of subscriptionChannels) {
+      assert.strictEqual(dc.channel(name).hasSubscribers, true, name)
+    }
 
     assert.strictEqual(sqlInjectionAnalyzer._bindings.length, 5)
     assert.strictEqual(sqlInjectionAnalyzer._bindings[0]._channel.name, 'datadog:sequelize:query:start')
@@ -209,25 +214,19 @@ describe('sql-injection-analyzer', () => {
     afterEach(sinon.restore)
 
     it('should call analyze on apm:mysql:query:start', () => {
-      const onMysqlQueryStart = sqlInjectionAnalyzer._subscriptions[0]._handler
-
-      onMysqlQueryStart({ sql: 'SELECT 1' })
+      dc.channel('apm:mysql:query:start').publish({ sql: 'SELECT 1' })
 
       sinon.assert.calledOnceWithMatch(analyze, 'SELECT 1')
     })
 
-    it('should call analyze on apm:mysql2:query:start', () => {
-      const onMysql2QueryStart = sqlInjectionAnalyzer._subscriptions[1]._handler
-
-      onMysql2QueryStart({ sql: 'SELECT 1' })
+    it('should call analyze on datadog:mysql2:outerquery:start', () => {
+      dc.channel('datadog:mysql2:outerquery:start').publish({ sql: 'SELECT 1' })
 
       sinon.assert.calledOnceWithMatch(analyze, 'SELECT 1')
     })
 
     it('should call analyze on apm:pg:query:start', () => {
-      const onPgQueryStart = sqlInjectionAnalyzer._subscriptions[2]._handler
-
-      onPgQueryStart({ originalText: 'SELECT 1', query: { text: 'modified-query SELECT 1' } })
+      dc.channel('apm:pg:query:start').publish({ originalText: 'SELECT 1', query: { text: 'modified-query SELECT 1' } })
 
       sinon.assert.calledOnceWithMatch(analyze, 'SELECT 1')
     })
