@@ -3289,7 +3289,18 @@ declare namespace tracer {
      * This plugin automatically instruments the
      * [koa](https://koajs.com/) module.
      */
-    interface koa extends HttpServer {}
+    interface koa extends HttpServer {
+      /**
+       * Hooks to run before spans are finished.
+       */
+      hooks?: {
+        /**
+         * Hook to execute just before the request span finishes. The fourth
+         * argument is the Koa context of the request.
+         */
+        request?: (span?: Span, req?: IncomingMessage, res?: ServerResponse, ctx?: any) => any;
+      };
+    }
 
     /**
      * This plugin automatically instruments the
