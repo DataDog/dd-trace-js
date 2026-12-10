@@ -61,12 +61,26 @@ const activeFetches = new Map()
 let exitCleanupRegistered = false
 let lastPruneTimeMs
 let lastDiskFullRecoveryMs
+let lastAbandonedStepSealMs
 let pendingDiskFullRecovery = false
+let pendingAbandonedStepSeal = false
 let isPruning = false
 let pruneCursor
 let recoveryPriorityCursor
 let recoveryOtherCursor
 let markerPruneCursor
+
+/**
+ * Records a disk-space or inode exhaustion error so the next recovery opportunity reclaims
+ * expired cache artifacts.
+ *
+ * @param {unknown} err
+ */
+function recordDiskFullError (err) {
+  if (err && DISK_FULL_CODES.has(err.code)) {
+    pendingDiskFullRecovery = true
+  }
+}
 
 /**
  * Returns the Linux kernel boot UUID so PID liveness checks never cross distinct Linux hosts
@@ -467,9 +481,7 @@ function ensurePrivateSubdir (dirPath) {
     return true
   } catch (err) {
     if (err.code !== 'EEXIST') {
-      if (DISK_FULL_CODES.has(err.code)) {
-        pendingDiskFullRecovery = true
-      }
+      recordDiskFullError(err)
       return false
     }
     try {
@@ -617,6 +629,7 @@ function ensureEpochStepFloorMarker (dir, step, currFloor, prevFloor, rotatedAt)
         return false
       }
     }
+    recordDiskFullError(err)
     return false
   }
 }
@@ -806,7 +819,8 @@ function writeEpochHead (dir, floor) {
     tmpFd = undefined
     if (hasEpochStepArtifact(dir, floor.step + 1) !== false) return
     renameAtomic(tmpPath, headPath)
-  } catch {
+  } catch (err) {
+    recordDiskFullError(err)
     // Best-effort checkpoint; immutable step and floor-marker files remain authoritative.
   } finally {
     if (tmpFd !== undefined) {
@@ -1056,9 +1070,7 @@ function readEpochStepFile (dir, step, entries, head) {
     return { state: 'abandoned' }
   } catch (err) {
     if (err.code !== 'EEXIST') {
-      if (DISK_FULL_CODES.has(err.code)) {
-        pendingDiskFullRecovery = true
-      }
+      recordDiskFullError(err)
       return { state: 'unreadable' }
     }
   }
@@ -1079,6 +1091,7 @@ function readEpochStepFile (dir, step, entries, head) {
  * O(1) even in large cache directories, and recover across missing/stale checkpoints and step gaps.
  *
  * @param {string} dir
+ * @param {{ maxAbandonedScan?: number }} [options]
  * @returns {{
  *   step: number,
  *   nextStep: number,
@@ -1088,7 +1101,7 @@ function readEpochStepFile (dir, step, entries, head) {
  *   needsSeal?: boolean,
  * } | undefined}
  */
-function readDirFloor (dir) {
+function readDirFloor (dir, { maxAbandonedScan = MAX_ABANDONED_STEP_SCAN } = {}) {
   const entries = readPrivateSubdirEntries(getEpochDir(dir))
   if (!entries) return
 
@@ -1144,7 +1157,8 @@ function readDirFloor (dir) {
     }
     if (entry.state === 'abandoned') {
       abandonedCount++
-      if (abandonedCount >= MAX_ABANDONED_STEP_SCAN) {
+      if (abandonedCount >= maxAbandonedScan) {
+        pendingAbandonedStepSeal = true
         return
       }
       continue
@@ -1211,9 +1225,7 @@ function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
       return committed
     }
     if (!HARDLINK_UNSUPPORTED_CODES.has(err.code)) {
-      if (DISK_FULL_CODES.has(err.code)) {
-        pendingDiskFullRecovery = true
-      }
+      recordDiskFullError(err)
       log.debug('%s epoch step cannot be created: %s', stepPath, err.message)
       return
     }
@@ -1280,9 +1292,7 @@ function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
       }
       return committed
     }
-    if (DISK_FULL_CODES.has(err.code)) {
-      pendingDiskFullRecovery = true
-    }
+    recordDiskFullError(err)
     log.debug('%s epoch step cannot be created: %s', stepPath, err.message)
   } finally {
     if (fd !== undefined) {
@@ -1302,20 +1312,50 @@ function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
 
 /**
  * Permanently shadows any confirmed abandoned or recovered damaged tail step by exclusively
- * committing the next step carrying forward the active committed floor.
+ * committing the next step carrying forward the active committed floor. Scans past the
+ * ordinary lookup bound so maintenance can still seal directories with 64+ abandoned steps.
  *
  * @param {string} dir
  */
 function sealAbandonedEpochStep (dir) {
-  const floor = readDirFloor(dir)
+  const floor = readDirFloor(dir, { maxAbandonedScan: Infinity })
+  if (!floor) return false
+  if (!floor.needsSeal && floor.nextStep <= floor.step + 1) {
+    pendingAbandonedStepSeal = false
+    return false
+  }
+  if (floor.nextStep > Number.MAX_SAFE_INTEGER) {
+    return false
+  }
+  const sealed = Boolean(commitDirFloorStep(dir, floor.nextStep, floor.currFloor, floor.prevFloor, floor.rotatedAt))
+  if (sealed) {
+    pendingAbandonedStepSeal = false
+  }
+  return sealed
+}
+
+/**
+ * Throttled maintenance recovery for directories whose unsealed abandoned tail exceeds
+ * `MAX_ABANDONED_STEP_SCAN`.
+ *
+ * @param {string} dir
+ */
+function trySealAbandonedEpochSteps (dir) {
+  if (isPruning) return false
+  const nowMono = monotonicNowMs()
   if (
-    !floor ||
-    (!floor.needsSeal && floor.nextStep <= floor.step + 1) ||
-    floor.nextStep > Number.MAX_SAFE_INTEGER
+    lastAbandonedStepSealMs !== undefined &&
+    nowMono >= lastAbandonedStepSealMs &&
+    nowMono - lastAbandonedStepSealMs < DISK_FULL_RECOVERY_INTERVAL_MS
   ) {
     return false
   }
-  return Boolean(commitDirFloorStep(dir, floor.nextStep, floor.currFloor, floor.prevFloor, floor.rotatedAt))
+  lastAbandonedStepSealMs = nowMono
+  if (sealAbandonedEpochStep(dir)) {
+    pruneOldEpochArtifacts(dir)
+    return true
+  }
+  return !pendingAbandonedStepSeal
 }
 
 /**
@@ -1398,9 +1438,7 @@ function ensureKeyEpochMarker (dir, cacheKey, gen) {
         }
       }
       if (err.code === 'ENOENT' && attempt === 0) continue
-      if (DISK_FULL_CODES.has(err.code)) {
-        pendingDiskFullRecovery = true
-      }
+      recordDiskFullError(err)
       return false
     }
   }
@@ -2319,6 +2357,32 @@ function readCacheFile (dir, cacheKey, gen, cacheTtlMs = CACHE_TTL_MS, validate)
 }
 
 /**
+ * Attempts throttled recovery when `resolveKeyEpoch` fails due to disk exhaustion or an
+ * unsealed abandoned tail exceeding `MAX_ABANDONED_STEP_SCAN`, then re-resolves the epoch.
+ *
+ * @param {string} dir
+ * @param {string} cacheKey
+ * @returns {{ activeGen: number, fallbackGen?: number, currFloor: number } | undefined}
+ */
+function recoverKeyEpoch (dir, cacheKey) {
+  let recovered = false
+  if (pendingDiskFullRecovery && pruneCacheDir(dir, { isRecovery: true })) {
+    recovered = true
+    const epoch = resolveKeyEpoch(dir, cacheKey)
+    if (epoch) return epoch
+  }
+  if (pendingAbandonedStepSeal && trySealAbandonedEpochSteps(dir)) {
+    return resolveKeyEpoch(dir, cacheKey)
+  }
+  if (!recovered && pendingDiskFullRecovery && pruneCacheDir(dir, { isRecovery: true })) {
+    if (pendingAbandonedStepSeal && sealAbandonedEpochStep(dir)) {
+      pruneOldEpochArtifacts(dir)
+    }
+    return resolveKeyEpoch(dir, cacheKey)
+  }
+}
+
+/**
  * Attempts to read cached data from the filesystem.
  *
  * @param {string} cacheKey
@@ -2330,10 +2394,7 @@ function readFromCache (cacheKey, cacheTtlMs = CACHE_TTL_MS, validate) {
   const dir = ensureCacheDir()
   if (!dir) return
 
-  let epoch = resolveKeyEpoch(dir, cacheKey)
-  if (!epoch && pendingDiskFullRecovery && pruneCacheDir(dir, { isRecovery: true })) {
-    epoch = resolveKeyEpoch(dir, cacheKey)
-  }
+  const epoch = resolveKeyEpoch(dir, cacheKey) || recoverKeyEpoch(dir, cacheKey)
   if (!epoch) return
   const primary = readCacheFile(dir, cacheKey, epoch.activeGen, cacheTtlMs, validate)
   if (primary.state === 'hit') return { data: primary.data }
@@ -2426,9 +2487,7 @@ function writeToCache (cacheKey, data) {
     renameAtomic(tmpPath, cachePath)
     log.debug('Cache written: %s', cachePath)
   } catch (err) {
-    if (DISK_FULL_CODES.has(err.code)) {
-      pendingDiskFullRecovery = true
-    }
+    recordDiskFullError(err)
     log.debug('Failed to write cache %s: %s', cacheKey, err.message)
     try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
   }
@@ -2545,9 +2604,7 @@ function createExclusiveFile (filePath, payload, onError) {
   } catch (err) {
     if (err.code === 'EEXIST') return false
     if (!HARDLINK_UNSUPPORTED_CODES.has(err.code)) {
-      if (DISK_FULL_CODES.has(err.code)) {
-        pendingDiskFullRecovery = true
-      }
+      recordDiskFullError(err)
       if (onError) onError(err)
       log.debug('%s exclusive file cannot be created: %s', filePath, err.message)
       return
@@ -2572,9 +2629,7 @@ function createExclusiveFile (filePath, payload, onError) {
     return true
   } catch (err) {
     if (err.code === 'EEXIST') return false
-    if (DISK_FULL_CODES.has(err.code)) {
-      pendingDiskFullRecovery = true
-    }
+    recordDiskFullError(err)
     if (onError) onError(err)
     log.debug('%s exclusive file cannot be created: %s', filePath, err.message)
   } finally {
@@ -2716,7 +2771,8 @@ function touchOwnedLock (lockPath, token) {
     }
     renameAtomic(tmpPath, lockPath)
     return true
-  } catch {
+  } catch (err) {
+    recordDiskFullError(err)
     try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
     return true
   }
@@ -3121,7 +3177,7 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
   let lockRetryCount = 0
 
   const syncEpoch = () => {
-    const epoch = resolveKeyEpoch(dir, cacheKey)
+    const epoch = resolveKeyEpoch(dir, cacheKey) || recoverKeyEpoch(dir, cacheKey)
     if (!epoch) return false
     if (epoch.activeGen > activeGen && epoch.fallbackGen !== activeGen) {
       activeGen = epoch.activeGen
@@ -3143,11 +3199,31 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
   }
 
   const attemptTakeover = (staleId) => {
-    const takeover = tryTakeoverStaleLock(dir, cacheKey, activeGen, lockPath, staleId, cacheTtlMs, validate)
-    if (takeover === 'bypass') {
-      if (pendingDiskFullRecovery) {
-        pruneCacheDir(dir, { isRecovery: true })
+    let takeover = tryTakeoverStaleLock(dir, cacheKey, activeGen, lockPath, staleId, cacheTtlMs, validate)
+    if (takeover === 'bypass' && pendingDiskFullRecovery && pruneCacheDir(dir, { isRecovery: true })) {
+      const cachedAfterRecovery = readFromCache(cacheKey, cacheTtlMs, validate)
+      if (cachedAfterRecovery) {
+        return done(null, cachedAfterRecovery.data)
       }
+      if (!syncEpoch()) {
+        return runBypassFetch(fetchFn, done)
+      }
+      const refreshedLock = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
+      if (refreshedLock.state === 'stale' && refreshedLock.staleId) {
+        takeover = tryTakeoverStaleLock(
+          dir,
+          cacheKey,
+          activeGen,
+          lockPath,
+          refreshedLock.staleId,
+          cacheTtlMs,
+          validate
+        )
+      } else {
+        return scheduleNextPoll()
+      }
+    }
+    if (takeover === 'bypass') {
       return runBypassFetch(fetchFn, done)
     }
     if (takeover === 'contended') {
@@ -3167,7 +3243,7 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
   }
 
   const poll = () => {
-    if (!syncEpoch() && (!pendingDiskFullRecovery || !pruneCacheDir(dir, { isRecovery: true }) || !syncEpoch())) {
+    if (!syncEpoch()) {
       return runBypassFetch(fetchFn, done)
     }
     const cached = readFromCache(cacheKey, cacheTtlMs, validate)
@@ -3181,11 +3257,8 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
 
     const inspected = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
     if (inspected.state === 'missing') {
-      const epoch = resolveKeyEpoch(dir, cacheKey)
+      const epoch = resolveKeyEpoch(dir, cacheKey) || recoverKeyEpoch(dir, cacheKey)
       if (!epoch) {
-        if (pendingDiskFullRecovery) {
-          pruneCacheDir(dir, { isRecovery: true })
-        }
         return runBypassFetch(fetchFn, done)
       }
       const cachedAfterRelease = readFromCache(cacheKey, cacheTtlMs, validate)
@@ -3359,16 +3432,15 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
 
   let initialEpoch = resolveKeyEpoch(dir, cacheKey)
   if (!initialEpoch) {
-    // Reclaim expired files when disk exhaustion (ENOSPC/EDQUOT) prevents resolving the
-    // active epoch (e.g. creating an abandonment marker for an expired pending floor step).
-    if (pendingDiskFullRecovery && pruneCacheDir(dir, { isRecovery: true })) {
-      const cachedAfterPrune = readFromCache(cacheKey, cacheTtlMs, validate)
-      if (cachedAfterPrune) {
-        return finish(null, cachedAfterPrune.data)
+    // Reclaim expired files or seal an unsealed abandoned tail when disk exhaustion or
+    // > MAX_ABANDONED_STEP_SCAN abandoned floor steps prevent resolving the active epoch.
+    initialEpoch = recoverKeyEpoch(dir, cacheKey)
+    if (initialEpoch) {
+      const cachedAfterRecovery = readFromCache(cacheKey, cacheTtlMs, validate)
+      if (cachedAfterRecovery) {
+        return finish(null, cachedAfterRecovery.data)
       }
-      initialEpoch = resolveKeyEpoch(dir, cacheKey)
-    }
-    if (!initialEpoch) {
+    } else {
       return runBypassFetch(fetchFn, finish)
     }
   }
@@ -3394,7 +3466,7 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
         if (cachedAfterPrune) {
           return finish(null, cachedAfterPrune.data)
         }
-        const retryEpoch = resolveKeyEpoch(dir, cacheKey)
+        const retryEpoch = resolveKeyEpoch(dir, cacheKey) || recoverKeyEpoch(dir, cacheKey)
         if (retryEpoch && attempt + 1 < MAX_PRUNE_LOCK_RETRIES) {
           gen = retryEpoch.activeGen
           continue
@@ -3416,9 +3488,7 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
 
     releaseOwnedLock(lockPath, token)
     if (!postEpoch) {
-      if (pendingDiskFullRecovery) {
-        pruneCacheDir(dir, { isRecovery: true })
-      }
+      recoverKeyEpoch(dir, cacheKey)
       return runBypassFetch(fetchFn, finish)
     }
     const cachedAfterRollover = readFromCache(cacheKey, cacheTtlMs, validate)

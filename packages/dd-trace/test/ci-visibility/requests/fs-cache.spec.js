@@ -2001,6 +2001,207 @@ describe('ci-visibility/requests/fs-cache', () => {
       }
     })
 
+    it('triggers disk-space recovery when stale-lock takeover hits ENOSPC allocating generation state', () => {
+      useFakeClock()
+      const enospc = () => Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+
+      // Case 1: ENOSPC on mkdirSync when creating dd-gen/<key> during stale-lock takeover
+      let failGenDirAlloc = true
+      const fsCacheDir = loadFsCache({
+        fs: {
+          mkdirSync: (target, opts) => {
+            if (failGenDirAlloc && typeof target === 'string' && target.includes(`${path.sep}dd-gen`)) {
+              throw enospc()
+            }
+            return realFs.mkdirSync(target, opts)
+          },
+          unlinkSync: (target) => {
+            const res = realFs.unlinkSync(target)
+            if (typeof target === 'string' && target.includes('.tmp.')) {
+              failGenDirAlloc = false
+            }
+            return res
+          },
+        },
+      })
+      const cacheDir = fsCacheDir.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      const key1 = 'takeover-enospc-gen-dir'
+      const staleTs = Date.now() - 180_000
+      const staleLock1 = path.join(cacheDir, `dd-${key1}.lock`)
+      realFs.writeFileSync(staleLock1, JSON.stringify({
+        token: 'stale-owner-1',
+        pid: process.pid,
+        host: 'other-host',
+        timestamp: staleTs,
+      }), 'utf8')
+      const orphanTmp1 = path.join(cacheDir, 'dd-orphan-dir-alloc.json.tmp.999.a')
+      const oldTmpSec = (Date.now() - 10 * 60 * 1000) / 1000
+      realFs.writeFileSync(orphanTmp1, 'reclaimable', 'utf8')
+      realFs.utimesSync(orphanTmp1, oldTmpSec, oldTmpSec)
+
+      const fetch1 = sinon.spy((cacheKey, done) => {
+        assert.strictEqual(cacheKey, key1)
+        fsCacheDir.writeToCache(cacheKey, { recovered: 'gen-dir' })
+        done(null, { recovered: 'gen-dir' })
+      })
+      const done1 = sinon.spy()
+      fsCacheDir.withCache(key1, fetch1, done1)
+
+      sinon.assert.calledOnce(fetch1)
+      sinon.assert.calledOnceWithExactly(done1, null, { recovered: 'gen-dir' })
+      assert.strictEqual(realFs.existsSync(orphanTmp1), false)
+      assert.strictEqual(realFs.existsSync(staleLock1), false)
+      assert.strictEqual(realFs.existsSync(keyGenPath(cacheDir, key1, 1)), true)
+      assert.deepStrictEqual(fsCacheDir.readFromCache(key1), { data: { recovered: 'gen-dir' } })
+
+      // Case 2: ENOSPC on openSync when creating dd-gen/<key>/<gen> marker during stale-lock takeover
+      let failGenMarkerAlloc = true
+      const key2 = 'takeover-enospc-gen-marker'
+      const fsCacheMarker = loadFsCache({
+        fs: {
+          openSync: (target, flags, mode) => {
+            if (
+              failGenMarkerAlloc &&
+              typeof target === 'string' &&
+              target.includes(`${path.sep}dd-gen${path.sep}${key2}${path.sep}`)
+            ) {
+              throw enospc()
+            }
+            return realFs.openSync(target, flags, mode)
+          },
+          unlinkSync: (target) => {
+            const res = realFs.unlinkSync(target)
+            if (typeof target === 'string' && target.includes('.tmp.')) {
+              failGenMarkerAlloc = false
+            }
+            return res
+          },
+        },
+      })
+
+      const staleLock2 = path.join(cacheDir, `dd-${key2}.lock`)
+      realFs.writeFileSync(staleLock2, JSON.stringify({
+        token: 'stale-owner-2',
+        pid: process.pid,
+        host: 'other-host',
+        timestamp: staleTs,
+      }), 'utf8')
+      const orphanTmp2 = path.join(cacheDir, 'dd-orphan-marker-alloc.json.tmp.999.b')
+      realFs.writeFileSync(orphanTmp2, 'reclaimable', 'utf8')
+      realFs.utimesSync(orphanTmp2, oldTmpSec, oldTmpSec)
+
+      const fetch2 = sinon.spy((cacheKey, done) => {
+        assert.strictEqual(cacheKey, key2)
+        fsCacheMarker.writeToCache(cacheKey, { recovered: 'gen-marker' })
+        done(null, { recovered: 'gen-marker' })
+      })
+      const done2 = sinon.spy()
+      fsCacheMarker.withCache(key2, fetch2, done2)
+
+      sinon.assert.calledOnce(fetch2)
+      sinon.assert.calledOnceWithExactly(done2, null, { recovered: 'gen-marker' })
+      assert.strictEqual(realFs.existsSync(orphanTmp2), false)
+      assert.strictEqual(realFs.existsSync(staleLock2), false)
+      assert.strictEqual(realFs.existsSync(keyGenPath(cacheDir, key2, 1)), true)
+      assert.deepStrictEqual(fsCacheMarker.readFromCache(key2), { data: { recovered: 'gen-marker' } })
+    })
+
+    it('recovers and seals committed floor after 64+ abandoned O_EXCL floor rotations', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+      const cacheDir = fsCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      // Case 1: valid step 1 (floor 2) followed by 64 abandoned steps (step.2..step.65) ->
+      // lookup triggers maintenance sealing step 66 at floor 2, trims old steps, and serves hit
+      const rotatedAt = Date.now() - 2 * 60 * 60 * 1000
+      writeEpochFile(cacheDir, 'step.1', JSON.stringify({
+        step: 1,
+        currFloor: 2,
+        prevFloor: 0,
+        rotatedAt,
+      }))
+      const staleStepSec = (Date.now() - 20_000) / 1000
+      for (let step = 2; step <= 65; step++) {
+        writeEpochFile(
+          cacheDir,
+          `step.${step}`,
+          JSON.stringify({ step, currFloor: 3, prevFloor: 2, rotatedAt: Date.now(), pending: true }),
+          staleStepSec
+        )
+        realFs.mkdirSync(epochPath(cacheDir, `step.${step}.decision`), { mode: 0o700 })
+      }
+      const key = 'survives-64-abandoned-steps'
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${key}.g2.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { floor: 2, ok: true } }),
+        'utf8'
+      )
+
+      const fetch1 = sinon.spy()
+      const done1 = sinon.spy()
+      fsCache.withCache(key, fetch1, done1)
+
+      sinon.assert.notCalled(fetch1)
+      sinon.assert.calledOnceWithExactly(done1, null, { floor: 2, ok: true })
+      assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.66')), true)
+      assert.strictEqual(JSON.parse(realFs.readFileSync(epochPath(cacheDir, 'step.66'), 'utf8')).currFloor, 2)
+      assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.1')), false)
+      assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.62')), false)
+
+      // Case 2: 64 abandoned steps starting from floor 0 (no prior committed step) ->
+      // writeToCache maintenance seals step 65 at floor 0 and restores hits
+      realFs.rmSync(path.join(cacheDir, 'dd-epoch'), { recursive: true, force: true })
+      for (let step = 1; step <= 64; step++) {
+        writeEpochFile(
+          cacheDir,
+          `step.${step}`,
+          JSON.stringify({ step, currFloor: 1, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+          staleStepSec
+        )
+        realFs.mkdirSync(epochPath(cacheDir, `step.${step}.decision`), { mode: 0o700 })
+      }
+      const floor0Key = 'floor0-after-64-abandoned'
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${floor0Key}.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { floor: 0 } }),
+        'utf8'
+      )
+
+      const fsCache2 = loadFsCache()
+      fsCache2.writeToCache('maintenance-seal-64', { sealed: true })
+      assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.65')), true)
+      assert.strictEqual(JSON.parse(realFs.readFileSync(epochPath(cacheDir, 'step.65'), 'utf8')).currFloor, 0)
+      assert.deepStrictEqual(fsCache2.readFromCache(floor0Key), { data: { floor: 0 } })
+      assert.deepStrictEqual(fsCache2.readFromCache('maintenance-seal-64'), { data: { sealed: true } })
+
+      // Case 3: fail-closed when the step beneath 64 abandoned steps is still initializing ->
+      // maintenance must NOT roll back to floor 0 or seal over the initializing step
+      realFs.rmSync(path.join(cacheDir, 'dd-epoch'), { recursive: true, force: true })
+      const freshStepSec = Date.now() / 1000
+      writeEpochFile(
+        cacheDir,
+        'step.1',
+        JSON.stringify({ step: 1, currFloor: 5, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+        freshStepSec
+      )
+      for (let step = 2; step <= 65; step++) {
+        writeEpochFile(
+          cacheDir,
+          `step.${step}`,
+          JSON.stringify({ step, currFloor: 6, prevFloor: 5, rotatedAt: Date.now(), pending: true }),
+          staleStepSec
+        )
+        realFs.mkdirSync(epochPath(cacheDir, `step.${step}.decision`), { mode: 0o700 })
+      }
+
+      const fsCache3 = loadFsCache()
+      assert.strictEqual(fsCache3.readFromCache(floor0Key), undefined)
+      assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.66')), false)
+    })
+
     it('makes O_EXCL floor step completion and abandonment mutually exclusive to prevent floor rollbacks', () => {
       useFakeClock()
       const recoveryCache = loadFsCache()
