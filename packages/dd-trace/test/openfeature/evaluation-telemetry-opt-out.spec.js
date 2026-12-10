@@ -114,7 +114,6 @@ describe('evaluation telemetry opt-out', () => {
     const config = {
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       serviceIdentity: { DD_SERVICE: 'telemetry-opt-out' },
-      logging: {},
       DD_METRICS_OTEL_ENABLED: true,
       featureFlags: {
         [option]: enabled,
@@ -478,6 +477,7 @@ describe('evaluation telemetry opt-out', () => {
     try {
       const provider = new Provider({ scope: () => ({ active: () => span }) }, {
         agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+        serviceIdentity: {},
         debug: true,
         featureFlags: {
           [option]: true,

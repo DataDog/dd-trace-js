@@ -22,7 +22,6 @@ describe('direct EVP route', () => {
     const route = createDirectEVPRoute({
       agent: { DD_SITE: 'datadoghq.com' },
       DD_API_KEY: 'test-api-key',
-      site: 'datadoghq.com',
     }, 'event-platform-intake')
 
     assert.deepStrictEqual(route, {
@@ -38,7 +37,6 @@ describe('direct EVP route', () => {
     const route = createDirectEVPRoute({
       agent: { DD_SITE: 'DATADOGHQ.EU' },
       DD_API_KEY: 'test-api-key',
-      site: 'DATADOGHQ.EU',
     }, 'event-platform-intake')
 
     assert.deepStrictEqual(route, {
@@ -71,6 +69,7 @@ describe('direct EVP route', () => {
   it('uses the default site when it is omitted', () => {
     const route = createDirectEVPRoute({
       DD_API_KEY: 'test-api-key',
+      agent: {},
     }, 'event-platform-intake')
 
     assert.strictEqual(route.url.href, 'https://event-platform-intake.datadoghq.com/')
@@ -80,7 +79,6 @@ describe('direct EVP route', () => {
     assert.strictEqual(createDirectEVPRoute({
       agent: { DD_SITE: 'not a host' },
       DD_API_KEY: 'test-api-key',
-      site: 'not a host',
     }, 'event-platform-intake'), undefined)
 
     sinon.assert.calledOnceWithExactly(

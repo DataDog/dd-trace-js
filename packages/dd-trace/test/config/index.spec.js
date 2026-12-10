@@ -508,7 +508,7 @@ describe('Config', () => {
 
     assertObjectContains(config, {
       debug: false,
-      service: 'service',
+      serviceIdentity: { DD_SERVICE: 'service' },
       logLevel: 'error',
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
       runtimeMetrics: {
@@ -522,12 +522,6 @@ describe('Config', () => {
         DD_TRACE_PROPAGATION_STYLE_INJECT: ['b3', 'tracecontext'],
         DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['b3', 'tracecontext'],
       },
-      serviceIdentity: { DD_SERVICE: 'service' },
-      tags: {
-        foo: 'bar',
-        baz: 'qux',
-      },
-      logLevel: 'error',
     })
 
     const indexFile = require('../../src/index')
@@ -691,7 +685,7 @@ describe('Config', () => {
 
     assertObjectContains(config, {
       debug: true,
-      service: 'otel_service',
+      serviceIdentity: { DD_SERVICE: 'otel_service' },
       logLevel: 'debug',
       sampling: { DD_TRACE_SAMPLE_RATE: 0.1 },
       runtimeMetrics: {
@@ -705,12 +699,6 @@ describe('Config', () => {
         DD_TRACE_PROPAGATION_STYLE_INJECT: ['b3', 'datadog'],
         DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['b3', 'datadog'],
       },
-      serviceIdentity: { DD_SERVICE: 'otel_service' },
-      tags: {
-        foo: 'bar1',
-        baz: 'qux1',
-      },
-      logLevel: 'debug',
     })
 
     delete require.cache[require.resolve('../../src/index')]
@@ -1646,8 +1634,8 @@ describe('Config', () => {
       const config = getConfig()
 
       assertObjectContains(config, {
-        serviceIdentity: { DD_SERVICE: 'test2' },
         env: 'legacy',
+        serviceIdentity: { DD_SERVICE: 'test2' },
         version: '5',
         tags: {
           foo: 'bar1',
@@ -1665,8 +1653,8 @@ describe('Config', () => {
       const config = getConfig()
 
       assertObjectContains(config, {
-        serviceIdentity: { DD_SERVICE: 'test2' },
         env: 'stable',
+        serviceIdentity: { DD_SERVICE: 'test2' },
         version: '5',
         tags: {
           foo: 'bar1',
@@ -1685,8 +1673,8 @@ describe('Config', () => {
       const config = getConfig()
 
       assertObjectContains(config, {
-        serviceIdentity: { DD_SERVICE: 'test2' },
         env: 'stable',
+        serviceIdentity: { DD_SERVICE: 'test2' },
         version: '5',
         tags: {
           foo: 'bar1',
@@ -1705,8 +1693,8 @@ describe('Config', () => {
       const config = getConfig()
 
       assertObjectContains(config, {
-        serviceIdentity: { DD_SERVICE: 'test2' },
         env: 'stable',
+        serviceIdentity: { DD_SERVICE: 'test2' },
         version: '5',
         tags: {
           foo: 'bar1',
@@ -2446,32 +2434,12 @@ describe('Config', () => {
       },
       sampling: { DD_TRACE_SAMPLE_RATE: undefined },
       DD_TRACE_SCOPE: undefined,
-      service: 'node',
+      serviceIdentity: { DD_SERVICE: 'node' },
       traceId: {
         DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
       },
       DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT: 'continue',
-      tracing: {
-        DD_TRACE_EXPERIMENTAL_EXPORTER: '',
-        DD_TRACE_MIDDLEWARE_TRACING_ENABLED: true,
-        DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0',
-        DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: false,
-        DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: false,
-      },
-      apmTracingEnabled: true,
-      reportHostname: false,
-      clientIpEnabled: false,
-      clientIpHeader: undefined,
-      serviceIdentity: { DD_SERVICE: 'node' },
-      env: undefined,
-      tags: {
-        service: 'node',
-      },
-      logLevel: 'debug',
-      agent: {
-        DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
-      },
     })
     assert.deepStrictEqual(config.dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_REDACTED_IDENTIFIERS, [])
     assert.deepStrictEqual(
@@ -2964,25 +2932,7 @@ describe('Config', () => {
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: true,
       },
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
-      traceId: {
-        DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
-        DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
-      },
-      DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT: 'restart',
-      DD_TRACE_ENABLED: true,
-      tracing: {
-        DD_TRACE_EXPERIMENTAL_EXPORTER: 'log',
-        DD_TRACE_MIDDLEWARE_TRACING_ENABLED: false,
-        DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v1',
-        DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: true,
-        DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: true,
-      },
-      apmTracingEnabled: false,
-      reportHostname: true,
-      clientIpEnabled: true,
-      clientIpHeader: 'x-true-client-ip',
       serviceIdentity: { DD_SERVICE: 'service' },
-      env: 'test',
       tags: {
         foo: 'bar',
         baz: 'qux',
@@ -3145,7 +3095,9 @@ describe('Config', () => {
     let config = getConfig()
 
     assertObjectContains(config, {
-      serviceIdentity: { DD_SERVICE: 'node' }, env: '', version: '',
+      serviceIdentity: { DD_SERVICE: 'node' },
+      env: '',
+      version: '',
     })
 
     process.env.DD_TAGS = 'service: env: version:'
@@ -3153,7 +3105,9 @@ describe('Config', () => {
     config = getConfig()
 
     assertObjectContains(config, {
-      serviceIdentity: { DD_SERVICE: 'node' }, env: '', version: '',
+      serviceIdentity: { DD_SERVICE: 'node' },
+      env: '',
+      version: '',
     })
   })
 
@@ -3423,10 +3377,7 @@ describe('Config', () => {
 
     assert.strictEqual(config.startupLogs, defaults.startupLogs)
     assert.strictEqual(config.flush.DD_TRACE_FLUSH_INTERVAL, defaults['flush.DD_TRACE_FLUSH_INTERVAL'])
-    assert.strictEqual(
-      config.remoteConfig.pollInterval,
-      defaults['remoteConfig.pollInterval']
-    )
+    assert.strictEqual(config.remoteConfig.pollInterval, defaults['remoteConfig.pollInterval'])
     assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'node')
     assert.deepStrictEqual(
       config.baggage.DD_TRACE_BAGGAGE_TAG_KEYS,
@@ -3462,10 +3413,7 @@ describe('Config', () => {
 
     assert.strictEqual(config.startupLogs, defaults.startupLogs)
     assert.strictEqual(config.flush.DD_TRACE_FLUSH_INTERVAL, defaults['flush.DD_TRACE_FLUSH_INTERVAL'])
-    assert.strictEqual(
-      config.remoteConfig.pollInterval,
-      defaults['remoteConfig.pollInterval']
-    )
+    assert.strictEqual(config.remoteConfig.pollInterval, defaults['remoteConfig.pollInterval'])
     assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'node')
   })
 
@@ -3748,7 +3696,7 @@ describe('Config', () => {
       logger,
       plugins: false,
       port: 6218,
-      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4' },
+      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4', DD_SITE: 'datadoghq.eu' },
       remoteConfig: {
         pollInterval: 42,
       },
@@ -3760,31 +3708,16 @@ describe('Config', () => {
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: true,
       },
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
-      traceId: {
-        DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
-        DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
-      },
-      clientIpEnabled: true,
-      clientIpHeader: 'x-true-client-ip',
       serviceIdentity: { DD_SERVICE: 'service' },
-      env: 'test',
       tags: {
         env: 'test',
         foo: 'bar',
         service: 'service',
         version: '0.1.0',
       },
-      version: '0.1.0',
-      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4', DD_SITE: 'datadoghq.eu' },
-      hostname: 'agent',
-      port: 6218,
-      logLevel,
-      tracing: {
-        DD_TRACE_EXPERIMENTAL_EXPORTER: 'log',
-        DD_TRACE_MIDDLEWARE_TRACING_ENABLED: false,
-        DD_TRACE_PEER_SERVICE_MAPPING: { d: 'dd' },
-        DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: true,
-        DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: true,
+      traceId: {
+        DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
+        DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
       },
       version: '0.1.0',
     })
@@ -3967,14 +3900,12 @@ describe('Config', () => {
     assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent2:7777/')
 
     assertObjectContains(config, {
-      sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
       agent: {
         DD_SITE: 'datadoghq.eu',
       },
       serviceIdentity: { DD_SERVICE: 'service' },
       env: 'test',
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
-      agent: {},
     })
     assert.strictEqual(config.logger, logger)
     assert.strictEqual(config.tags.foo, 'bar')
@@ -4512,7 +4443,10 @@ describe('Config', () => {
         DD_LLMOBS_AGENTLESS_ENABLED: false,
         DD_LLMOBS_ML_APP: 'myOtherMlApp',
       },
-      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4' },
+      agent: {
+        DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
+        DD_SITE: 'datadoghq.com',
+      },
       remoteConfig: {
         pollInterval: 42,
       },
@@ -4521,31 +4455,11 @@ describe('Config', () => {
         DD_RUNTIME_METRICS_ENABLED: false,
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: false,
       },
-      service: 'test',
-      site: 'datadoghq.com',
+      serviceIdentity: { DD_SERVICE: 'test' },
       traceId: {
         DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: false,
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: false,
       },
-      propagation: {
-        DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['abc'],
-        DD_TRACE_PROPAGATION_STYLE_INJECT: ['abc'],
-      },
-      tracing: {
-        DD_TRACE_EXPERIMENTAL_EXPORTER: 'agent',
-        DD_TRACE_MIDDLEWARE_TRACING_ENABLED: true,
-        DD_TRACE_PEER_SERVICE_MAPPING: { d: 'dd' },
-        DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v1',
-        DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: true,
-        DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: true,
-        DD_SERVICE_MAPPING: { b: 'bb' },
-      },
-      apmTracingEnabled: true,
-      reportHostname: false,
-      clientIpEnabled: true,
-      clientIpHeader: 'x-true-client-ip',
-      serviceIdentity: { DD_SERVICE: 'test' },
-      env: 'development',
       version: '1.0.0',
       tags: {
         foo: 'foo',
@@ -4553,9 +4467,9 @@ describe('Config', () => {
         version: '1.0.0',
         env: 'development',
       },
-      agent: {
-        DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
-        DD_SITE: 'datadoghq.com',
+      propagation: {
+        DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['abc'],
+        DD_TRACE_PROPAGATION_STYLE_INJECT: ['abc'],
       },
     })
     assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent2:6218/')
@@ -4773,7 +4687,8 @@ describe('Config', () => {
     assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent3:7778/')
 
     assertObjectContains(config, {
-      serviceIdentity: { DD_SERVICE: 'test' }, env: 'development',
+      serviceIdentity: { DD_SERVICE: 'test' },
+      env: 'development',
     })
   })
 
@@ -4819,7 +4734,9 @@ describe('Config', () => {
     })
 
     assertObjectContains(config, {
-      serviceIdentity: { DD_SERVICE: 'service' }, version: '0.1.0', env: 'test',
+      serviceIdentity: { DD_SERVICE: 'service' },
+      version: '0.1.0',
+      env: 'test',
     })
   })
 

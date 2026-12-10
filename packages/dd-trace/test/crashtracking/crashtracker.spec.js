@@ -36,7 +36,6 @@ describeNotWindows('crashtracker', () => {
         DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:7357'),
       },
       DD_AGENTLESS_ENABLED: false,
-      serviceIdentity: {},
       tags: {
         foo: 'bar',
       },

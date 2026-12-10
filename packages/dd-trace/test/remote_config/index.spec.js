@@ -1252,10 +1252,7 @@ describe('RemoteConfig', () => {
       const rcConfig = {
         agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
         serviceIdentity: { DD_SERVICE: 'serviceName' },
-        tags: {
-          'runtime-id': 'runtimeId',
-          '_dd.rc.client_id': 'old-client-id',
-        },
+        tags: { 'runtime-id': 'runtimeId', '_dd.rc.client_id': 'old-client-id' },
         env: 'serviceEnv',
         version: 'appVersion',
         remoteConfig: { pollInterval: 5 },
@@ -1281,10 +1278,7 @@ describe('RemoteConfig', () => {
       const rcConfig = {
         agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
         serviceIdentity: { DD_SERVICE: 'serviceName' },
-        tags: {
-          'runtime-id': 'runtimeId',
-          '_dd.rc.client_id': 'old',
-        },
+        tags: { 'runtime-id': 'runtimeId', '_dd.rc.client_id': 'old' },
         env: 'serviceEnv',
         version: 'appVersion',
         remoteConfig: { pollInterval: 5 },

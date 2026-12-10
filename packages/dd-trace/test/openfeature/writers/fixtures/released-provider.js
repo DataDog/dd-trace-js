@@ -67,7 +67,6 @@ async function main () {
   const provider = new Provider({}, /** @type {import('../../../../src/config/config-base')} */ ({
     agent: { DD_TRACE_AGENT_URL: url },
     serviceIdentity: { DD_SERVICE: 'released-provider-test' },
-    logging: {},
     featureFlags: {
       DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true,
       DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 1000,
