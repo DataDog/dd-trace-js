@@ -2227,6 +2227,102 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.existsSync(subFloorMarker), false)
       assert.deepStrictEqual(fsCache.readFromCache(key), { data: { ok: true } })
     })
+
+    it('bounds per-key directory reads during marker retirement while preserving higher generations', () => {
+      useFakeClock()
+      const randomStub = sinon.stub(Math, 'random').returns(0)
+      try {
+        const readdirSpy = sinon.spy((target, ...args) => {
+          const result = realFs.readdirSync(target, ...args)
+          return target === genRootDir ? result.sort() : result
+        })
+        const fsCache = loadFsCache({
+          fs: {
+            readdirSync: readdirSpy,
+          },
+        })
+        const cacheDir = fsCache.getCacheDir()
+        const genRootDir = path.join(cacheDir, 'dd-gen')
+        realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+        const oldSec = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+        // 1,000 obsolete gen-1 keys plus two higher-generation keys outside the first 200-key window
+        for (let i = 0; i < 1000; i++) {
+          writeKeyGenMarker(cacheDir, `bulk-obsolete-${String(i).padStart(4, '0')}`, 1, oldSec)
+        }
+        const highGenKey = 'zzz-high-gen-survives-bounded-pass'
+        const highGenMarker = writeKeyGenMarker(cacheDir, highGenKey, 9, oldSec)
+
+        // A key that explicitly retired gen 0 -> gen 2 must not resurrect a stale gen-0 cache entry
+        // if the bounded pass lands currFloor on 2
+        const exactFloorKey = 'zzz-exact-floor-no-fallback'
+        const exactFloorMarker = writeKeyGenMarker(cacheDir, exactFloorKey, 2, oldSec)
+        realFs.writeFileSync(
+          path.join(cacheDir, `dd-${exactFloorKey}.json`),
+          JSON.stringify({ timestamp: Date.now(), data: { staleGen0: true } }),
+          'utf8'
+        )
+
+        readdirSpy.resetHistory()
+        fsCache.writeToCache('bounded-retirement-trigger', { ok: true })
+
+        const perKeyReads = readdirSpy.getCalls().filter(
+          call => typeof call.args[0] === 'string' && call.args[0].startsWith(`${genRootDir}${path.sep}`)
+        )
+        assert.ok(perKeyReads.length <= 405, `expected bounded per-key reads, got ${perKeyReads.length}`)
+
+        const remainingBulk = realFs.readdirSync(genRootDir).filter(name => name.startsWith('bulk-obsolete-'))
+        assert.strictEqual(remainingBulk.length, 800)
+        assert.strictEqual(realFs.existsSync(highGenMarker), true)
+        assert.strictEqual(path.basename(fsCache.getLockPath(highGenKey)), `dd-${highGenKey}.g9.lock`)
+        assert.strictEqual(realFs.existsSync(exactFloorMarker), true)
+        assert.strictEqual(fsCache.readFromCache(exactFloorKey), undefined)
+      } finally {
+        randomStub.restore()
+      }
+    })
+
+    it('skips stray regular files under dd-gen while keeping unreadable directories fail-closed', () => {
+      useFakeClock()
+      let blockedDir = ''
+      let genRootDir = ''
+      const fsCache = loadFsCache({
+        fs: {
+          readdirSync: (target, ...args) => {
+            if (blockedDir && target === blockedDir) {
+              throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
+            }
+            const result = realFs.readdirSync(target, ...args)
+            return genRootDir && target === genRootDir ? result.sort() : result
+          },
+        },
+      })
+      const cacheDir = fsCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      // Case 1: stray regular file (e.g. .DS_Store) inside dd-gen must not block reclaiming markers
+      genRootDir = path.join(cacheDir, 'dd-gen')
+      realFs.mkdirSync(genRootDir, { recursive: true, mode: 0o700 })
+      const strayFilePath = path.join(genRootDir, '.DS_Store')
+      realFs.writeFileSync(strayFilePath, 'finder-metadata', 'utf8')
+      const oldSec = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      const reclaimableMarker = writeKeyGenMarker(cacheDir, 'reclaimable-after-stray-file', 1, oldSec)
+
+      fsCache.writeToCache('trigger-stray-file-skip', { ok: true })
+      assert.strictEqual(realFs.existsSync(reclaimableMarker), false)
+      assert.strictEqual(realFs.existsSync(strayFilePath), true)
+
+      // Case 2: an unreadable key directory still fails closed and aborts retirement for that pass
+      clock.tick(65 * 60 * 1000)
+      const oldSec2 = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      const blockedKey = 'aaa-unreadable-key-dir'
+      writeKeyGenMarker(cacheDir, blockedKey, 3, oldSec2)
+      blockedDir = path.join(genRootDir, blockedKey)
+      const preservedMarker = writeKeyGenMarker(cacheDir, 'zzz-preserved-when-dir-unreadable', 2, oldSec2)
+
+      fsCache.writeToCache('trigger-unreadable-dir-guard', { ok: true })
+      assert.strictEqual(realFs.existsSync(preservedMarker), true)
+    })
   })
 
   describe('atomic locks, token ownership, and crash recovery', () => {

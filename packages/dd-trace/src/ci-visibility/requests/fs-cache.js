@@ -59,6 +59,7 @@ const activeFetches = new Map()
 let exitCleanupRegistered = false
 let lastPruneTimeMs
 let pruneCursor
+let markerPruneCursor
 
 /**
  * Returns the Linux kernel boot UUID so PID liveness checks never cross distinct Linux hosts
@@ -1399,10 +1400,12 @@ function resolveKeyEpoch (dir, cacheKey) {
   if (!keyGens) return
 
   let currBandGen = floor.currFloor
+  let hasCurrOrAboveMarker = false
   for (const gen of keyGens) {
+    if (gen >= floor.currFloor) hasCurrOrAboveMarker = true
     if (gen > currBandGen) currBandGen = gen
   }
-  if (currBandGen > floor.currFloor) {
+  if (hasCurrOrAboveMarker) {
     return { activeGen: currBandGen, currFloor: floor.currFloor }
   }
 
@@ -1693,29 +1696,6 @@ function retireObsoleteEpochMarkers (dir, entries, removedNames, now) {
   const markersByKey = new Map()
   let hasActiveSubFloorLock = false
 
-  for (const key of keyDirNames) {
-    if (!isValidCacheKeyName(key)) continue
-    const keyDir = getKeyEpochDir(dir, key)
-    const markerNames = readPrivateSubdirEntries(keyDir)
-    if (!markerNames) return 'noop'
-    if (markerNames.length === 0) {
-      try { fs.rmdirSync(keyDir) } catch { /* ignore */ }
-      continue
-    }
-    const list = []
-    for (const markerName of markerNames) {
-      const gen = parseKeyEpochMarkerName(markerName)
-      if (gen === undefined) continue
-      if (gen > maxDirGen) maxDirGen = gen
-      list.push({ gen, filePath: path.join(keyDir, markerName) })
-    }
-    if (list.length > 0) {
-      markersByKey.set(key, list)
-    }
-  }
-
-  if (markersByKey.size === 0) return 'noop'
-
   for (const name of entries) {
     if (
       !name.startsWith('dd-') ||
@@ -1739,6 +1719,53 @@ function retireObsoleteEpochMarkers (dir, entries, removedNames, now) {
 
   const prevGraceClosed = floor.rotatedAt === 0 || now - floor.rotatedAt > MAX_CACHE_FILE_AGE_MS + MAX_CLOCK_SKEW_MS
   const canBumpFloor = prevGraceClosed && !hasActiveSubFloorLock
+  const candidateKeys = keyDirNames.filter(
+    key => (
+      isValidCacheKeyName(key) &&
+      !(allActiveKeys.has(key) && (floor.currFloor === 0 || subFloorActiveKeys.has(key) || !prevGraceClosed))
+    )
+  )
+  if (candidateKeys.length === 0) return 'noop'
+
+  const limit = Math.min(candidateKeys.length, MAX_PRUNE_ENTRIES)
+  let start = 0
+  if (candidateKeys.length > limit) {
+    start = markerPruneCursor === undefined
+      ? Math.floor(Math.random() * candidateKeys.length)
+      : markerPruneCursor % candidateKeys.length
+    markerPruneCursor = (start + limit) % candidateKeys.length
+  }
+
+  for (let i = 0; i < limit; i++) {
+    const key = candidateKeys[(start + i) % candidateKeys.length]
+    const keyDir = getKeyEpochDir(dir, key)
+    const markerNames = readPrivateSubdirEntries(keyDir)
+    if (!markerNames) {
+      try {
+        if (fs.lstatSync(keyDir).isFile()) continue
+      } catch {
+        // Keep fail-closed guard when the path cannot be inspected.
+      }
+      return 'noop'
+    }
+    if (markerNames.length === 0) {
+      try { fs.rmdirSync(keyDir) } catch { /* ignore */ }
+      continue
+    }
+    const list = []
+    for (const markerName of markerNames) {
+      const gen = parseKeyEpochMarkerName(markerName)
+      if (gen === undefined) continue
+      if (gen > maxDirGen) maxDirGen = gen
+      list.push({ gen, filePath: path.join(keyDir, markerName) })
+    }
+    if (list.length > 0) {
+      markersByKey.set(key, list)
+    }
+  }
+
+  if (markersByKey.size === 0) return 'noop'
+
   const immediate = []
   const needsBump = []
 
