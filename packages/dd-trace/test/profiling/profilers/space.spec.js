@@ -200,7 +200,12 @@ describe('profilers/native/space', () => {
       maxHeapExtensionCount: 2,
       exportStrategies: ['process', 'async'],
       tags: { service: 'test-service' },
-      exporters: [new AgentExporter({ url, DD_PROFILING_UPLOAD_TIMEOUT: 60_000 })],
+      exporters: [new AgentExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        DD_PROFILING_UPLOAD_TIMEOUT: 60_000,
+        tracing: {},
+        reportHostname: false,
+      })],
     })
 
     profiler.start()
@@ -272,7 +277,12 @@ describe('profilers/native/space', () => {
       oomMonitoringEnabled: true,
       exportStrategies: ['process'],
       tags,
-      exporters: [new AgentExporter({ url, DD_PROFILING_UPLOAD_TIMEOUT: 60_000 })],
+      exporters: [new AgentExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        DD_PROFILING_UPLOAD_TIMEOUT: 60_000,
+        tracing: {},
+        reportHostname: false,
+      })],
     })
 
     profiler.start()

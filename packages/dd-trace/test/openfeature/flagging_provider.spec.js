@@ -40,6 +40,7 @@ describe('FlaggingProvider', () => {
       service: 'test-service',
       version: '1.0.0',
       env: 'test',
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       debug: true,
       DD_METRICS_OTEL_ENABLED: true,
       featureFlags: {

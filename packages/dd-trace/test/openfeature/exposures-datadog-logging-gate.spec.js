@@ -53,7 +53,7 @@ describe('Datadog exposure logging switch', () => {
   function enableModule (exposuresDatadogLoggingEnabled) {
     const config = {
       service: 'gate-service',
-      url: new URL('http://localhost:8126'),
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       debug: false,
       DD_METRICS_OTEL_ENABLED: false,
       featureFlags: {
@@ -67,7 +67,7 @@ describe('Datadog exposure logging switch', () => {
     if (exposuresDatadogLoggingEnabled) {
       const [moduleConfig, setWriterEnabled] = setEventDeliveryStrategy.firstCall.args
       setWriterEnabled(true, {
-        url: moduleConfig.url,
+        url: moduleConfig.agent.DD_TRACE_AGENT_URL,
         basePath: '/evp_proxy/v2',
         headers: {},
       })

@@ -2413,7 +2413,9 @@ describe('Config', () => {
       },
       logLevel: 'debug',
       plugins: true,
-      protocolVersion: '0.4',
+      agent: {
+        DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
+      },
       DD_TRACE_ENABLED: true,
       tags: {
         service: 'node',
@@ -2914,7 +2916,7 @@ describe('Config', () => {
         DD_LLMOBS_AGENTLESS_ENABLED: true,
         DD_LLMOBS_ML_APP: 'myMlApp',
       },
-      protocolVersion: '0.4',
+      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4' },
       DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP: '.*',
       remoteConfig: {
         DD_REMOTE_CONFIGURATION_ENABLED: false,
@@ -3425,17 +3427,25 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.url.toString(), 'https://agent2:7777/')
+    assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent2:7777/')
 
     assertObjectContains(config, {
       DD_TRACE_ENABLED: false,
       dogstatsd: {
         DD_DOGSTATSD_HOST: 'agent',
       },
+      agent: {},
       site: 'datadoghq.eu',
       service: 'service',
       env: 'test',
     })
+  })
+
+  it('uses the configured Agent URL host for DogStatsD when no hostname is set', () => {
+    const config = getConfig({ hostname: '', url: 'http://custom-agent.example:8126' })
+
+    assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.hostname, 'custom-agent.example')
+    assert.strictEqual(config.dogstatsd.DD_DOGSTATSD_HOST, 'custom-agent.example')
   })
 
   it('should initialize from environment variables with inject/extract taking precedence', () => {
@@ -3684,7 +3694,7 @@ describe('Config', () => {
       logger,
       plugins: false,
       port: 6218,
-      protocolVersion: '0.4',
+      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4' },
       remoteConfig: {
         pollInterval: 42,
       },
@@ -3886,13 +3896,14 @@ describe('Config', () => {
       plugins: false,
     })
 
-    assert.strictEqual(config.url.toString(), 'https://agent2:7777/')
+    assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent2:7777/')
 
     assertObjectContains(config, {
       site: 'datadoghq.eu',
       service: 'service',
       env: 'test',
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
+      agent: {},
     })
     assert.strictEqual(config.logger, logger)
     assert.strictEqual(config.tags.foo, 'bar')
@@ -4430,7 +4441,7 @@ describe('Config', () => {
         DD_LLMOBS_AGENTLESS_ENABLED: false,
         DD_LLMOBS_ML_APP: 'myOtherMlApp',
       },
-      protocolVersion: '0.4',
+      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4' },
       remoteConfig: {
         pollInterval: 42,
       },
@@ -4457,7 +4468,7 @@ describe('Config', () => {
         DD_TRACE_PROPAGATION_STYLE_INJECT: ['abc'],
       },
     })
-    assert.strictEqual(config.url.toString(), 'https://agent2:6218/')
+    assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent2:6218/')
   })
 
   ;(DD_MAJOR < 6 ? it : it.skip)('should give priority to non-experimental options', () => {
@@ -4669,7 +4680,7 @@ describe('Config', () => {
       env: 'development',
     })
 
-    assert.strictEqual(config.url.toString(), 'https://agent3:7778/')
+    assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent3:7778/')
 
     assertObjectContains(config, {
       service: 'test',
@@ -5349,14 +5360,14 @@ describe('Config', () => {
       it('should fall back to an HTTP URL built from hostname and port', () => {
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'http://127.0.0.1:8126/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://127.0.0.1:8126/')
       })
 
       it('should bracket an IPv6 hostname when building the HTTP URL', () => {
         const config = getConfig({ hostname: '::1' })
 
-        assert.strictEqual(config.url.toString(), 'http://[::1]:8126/')
-        assert.strictEqual(config.url.hostname, '[::1]')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://[::1]:8126/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.hostname, '[::1]')
       })
 
       it('should build an HTTP URL in CI Visibility agentless mode', () => {
@@ -5364,7 +5375,7 @@ describe('Config', () => {
 
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'http://127.0.0.1:8126/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://127.0.0.1:8126/')
         assert.strictEqual(config.testOptimization.DD_CIVISIBILITY_AGENTLESS_URL, undefined)
       })
 
@@ -5374,7 +5385,7 @@ describe('Config', () => {
 
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'http://127.0.0.1:8126/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://127.0.0.1:8126/')
         assert.strictEqual(config.testOptimization.DD_CIVISIBILITY_AGENTLESS_URL.toString(), 'https://my-intake.example/')
       })
     })
@@ -5389,10 +5400,10 @@ describe('Config', () => {
 
         if (os.type() === 'Windows_NT') {
           assert.strictEqual(existsSyncParam, undefined)
-          assert.strictEqual(config.url.toString(), 'http://127.0.0.1:8126/')
+          assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://127.0.0.1:8126/')
         } else {
           assert.strictEqual(existsSyncParam, '/var/run/datadog/apm.socket')
-          assert.strictEqual(config.url.toString(), 'unix:///var/run/datadog/apm.socket')
+          assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'unix:///var/run/datadog/apm.socket')
         }
       })
 
@@ -5401,7 +5412,7 @@ describe('Config', () => {
 
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'https://example.com/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://example.com/')
       })
 
       it('should not be used when DD_TRACE_URL provided', () => {
@@ -5409,13 +5420,13 @@ describe('Config', () => {
 
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'https://example.com/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://example.com/')
       })
 
       it('should not be used when options.url provided', () => {
         const config = getConfig({ url: 'https://example.com/' })
 
-        assert.strictEqual(config.url.toString(), 'https://example.com/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://example.com/')
       })
 
       it('should not be used when DD_TRACE_AGENT_PORT provided', () => {
@@ -5423,13 +5434,13 @@ describe('Config', () => {
 
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'http://127.0.0.1:12345/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://127.0.0.1:12345/')
       })
 
       it('should not be used when options.port provided', () => {
         const config = getConfig({ port: 12345 })
 
-        assert.strictEqual(config.url.toString(), 'http://127.0.0.1:12345/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://127.0.0.1:12345/')
       })
 
       it('should not be used when DD_TRACE_AGENT_HOSTNAME provided', () => {
@@ -5437,7 +5448,7 @@ describe('Config', () => {
 
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'http://example.com:8126/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://example.com:8126/')
       })
 
       it('should not be used when DD_AGENT_HOST provided', () => {
@@ -5445,13 +5456,13 @@ describe('Config', () => {
 
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'http://example.com:8126/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://example.com:8126/')
       })
 
       it('should not be used when options.hostname provided', () => {
         const config = getConfig({ hostname: 'example.com' })
 
-        assert.strictEqual(config.url.toString(), 'http://example.com:8126/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://example.com:8126/')
       })
 
       it('should resolve to the agent socket in CI Visibility agentless mode', () => {
@@ -5460,9 +5471,9 @@ describe('Config', () => {
         const config = getConfig()
 
         if (os.type() === 'Windows_NT') {
-          assert.strictEqual(config.url.toString(), 'http://127.0.0.1:8126/')
+          assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://127.0.0.1:8126/')
         } else {
-          assert.strictEqual(config.url.toString(), 'unix:///var/run/datadog/apm.socket')
+          assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'unix:///var/run/datadog/apm.socket')
         }
         assert.strictEqual(config.testOptimization.DD_CIVISIBILITY_AGENTLESS_URL, undefined)
       })
@@ -7312,7 +7323,7 @@ rules:
 
       assert.strictEqual(config.DD_AGENTLESS_ENABLED, false)
       assert.strictEqual(config.tracing.DD_TRACE_EXPERIMENTAL_EXPORTER, '')
-      assert.strictEqual(config.protocolVersion, '0.4')
+      assert.strictEqual(config.agent.DD_TRACE_AGENT_PROTOCOL_VERSION, '0.4')
     })
 
     it('should preserve the default exporter configuration when LLMObs is enabled', () => {
@@ -7370,7 +7381,7 @@ rules:
 
       const config = getConfig()
 
-      assert.strictEqual(config.protocolVersion, '0.4')
+      assert.strictEqual(config.agent.DD_TRACE_AGENT_PROTOCOL_VERSION, '0.4')
     })
 
     it('should configure all supported features for agentless mode', () => {

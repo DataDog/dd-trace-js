@@ -265,7 +265,7 @@ class BaseLLMObsWriter {
 
     const overrideOriginEnv = getEnvironmentVariable('_DD_LLMOBS_OVERRIDE_ORIGIN')
     const overrideOriginUrl = overrideOriginEnv && new URL(overrideOriginEnv)
-    const base = overrideOriginUrl ?? this._config.url
+    const base = overrideOriginUrl ?? this._config.agent.DD_TRACE_AGENT_URL
 
     return {
       url: base,

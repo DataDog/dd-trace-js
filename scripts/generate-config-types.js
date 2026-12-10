@@ -38,7 +38,9 @@ const PROPERTY_TYPE_OVERRIDES = {
   port: 'string | number',
   'sampling.DD_SPAN_SAMPLING_RULES': "import('../../../../index').SpanSamplingRule[]",
   'sampling.DD_TRACE_SAMPLING_RULES': "import('../../../../index').SamplingRule[]",
-  url: 'string | URL',
+}
+const CONFIG_PROPERTY_TYPE_OVERRIDES = {
+  'agent.DD_TRACE_AGENT_URL': 'URL',
 }
 const TRANSFORM_TYPE_OVERRIDES = {
   normalizeProfilingEnabled: "'true' | 'false' | 'auto'",
@@ -179,7 +181,8 @@ function getBaseType (propertyName, entry) {
 }
 
 function getTypeForEntry (propertyName, entry) {
-  return withUndefined(getBaseType(propertyName, entry), entry, propertyName)
+  const type = CONFIG_PROPERTY_TYPE_OVERRIDES[propertyName] ?? getBaseType(propertyName, entry)
+  return withUndefined(type, entry, propertyName)
 }
 
 /**
