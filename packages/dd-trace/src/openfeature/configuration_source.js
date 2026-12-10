@@ -6,6 +6,7 @@ const log = require('../log')
 const { warnRemoteConfigFlagSelection, withFlagSelection } = require('./flag-selection')
 
 const DEFAULT_AGENTLESS_PATH = '/api/v2/feature-flagging/config/rules-based/server'
+const DEPENDENT_FLAGS_CAPABILITY = 'cap_dependent-flags-variant-key'
 const MAX_POLL_INTERVAL_SECONDS = 60 * 60
 const AGENTLESS_START_MESSAGE = 'Feature Flags: starting agentless configuration source at %s ' +
   '(%s endpoint, poll interval %ds, request timeout %ds, DD-API-KEY header %s)'
@@ -59,6 +60,7 @@ function create (config, applyConfiguration) {
 
   const AgentlessConfigurationSource = require('./agentless_configuration_source')
   const resolvedEndpoint = endpoint(config, baseUrl)
+  setQueryParameterPreservingRawQuery(resolvedEndpoint, DEPENDENT_FLAGS_CAPABILITY, 'v1')
   const selectedEndpoint = withFlagSelection(resolvedEndpoint, flagSelection)
   const effectivePollIntervalSeconds = Math.min(pollIntervalSeconds, MAX_POLL_INTERVAL_SECONDS)
   log.debug(
@@ -78,6 +80,29 @@ function create (config, applyConfiguration) {
     env: config.env,
     service: usageService(config.service),
   }, applyConfiguration)
+}
+
+/**
+ * Sets an SDK-owned query parameter without reserializing unrelated custom
+ * endpoint parameters, which may contain byte-sensitive proxy signatures.
+ *
+ * @param {URL} url
+ * @param {string} name
+ * @param {string} value
+ */
+function setQueryParameterPreservingRawQuery (url, name, value) {
+  const rawQuery = url.search.startsWith('?') ? url.search.slice(1) : url.search
+  const querySegments = rawQuery === '' ? [] : rawQuery.split('&')
+  const retainedSegments = querySegments.filter((segment) => {
+    const rawName = segment.split('=', 1)[0]
+    try {
+      return decodeURIComponent(rawName.replaceAll('+', ' ')) !== name
+    } catch {
+      return true
+    }
+  })
+  retainedSegments.push(`${encodeURIComponent(name)}=${encodeURIComponent(value)}`)
+  url.search = `?${retainedSegments.join('&')}`
 }
 
 /**

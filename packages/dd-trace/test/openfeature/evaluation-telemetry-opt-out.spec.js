@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict')
 
-const { ComparisonStrategy, MultiProvider, OpenFeature, ProviderEvents } = require('@openfeature/server-sdk')
+const { ComparisonStrategy, ErrorCode, MultiProvider, OpenFeature, ProviderEvents } = require('@openfeature/server-sdk')
 const { channel } = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
@@ -34,6 +34,35 @@ function configuration (consent = false) {
           key: 'experiment',
           doLog: true,
           splits: [{ variationKey: 'on', shards: [], serialId: 42 }],
+        }],
+      },
+      prerequisite: {
+        key: 'prerequisite',
+        enabled: true,
+        variationType: 'BOOLEAN',
+        variations: { on: { key: 'on', value: true } },
+        allocations: [{
+          key: 'prerequisite-experiment',
+          doLog: true,
+          splits: [{ variationKey: 'on', shards: [] }],
+        }],
+      },
+      dependent: {
+        key: 'dependent',
+        enabled: true,
+        variationType: 'BOOLEAN',
+        variations: { on: { key: 'on', value: true } },
+        allocations: [{
+          key: 'dependent-experiment',
+          doLog: true,
+          rules: [{
+            conditions: [{
+              flagEvaluation: { key: 'prerequisite' },
+              operator: 'ONE_OF',
+              value: ['on'],
+            }],
+          }],
+          splits: [{ variationKey: 'on', shards: [] }],
         }],
       },
     },
@@ -79,7 +108,7 @@ describe('evaluation telemetry opt-out', () => {
       getUnavailableReason () { return this.hasCapacity() ? undefined : 'unavailable' }
     }
     Object.assign(Writer, { '@noCallThru': true })
-    const EVPHook = proxyquire('../../src/openfeature/writers/flag-eval-evp-hook', {
+    const DatadogTelemetryHook = proxyquire('../../src/openfeature/writers/datadog-telemetry-hook', {
       './flag-evaluations': Writer,
       './util': {
         setExposureDeliveryStrategy: (config, onRoute) => {
@@ -92,7 +121,7 @@ describe('evaluation telemetry opt-out', () => {
     })
     Provider = proxyquire('../../src/openfeature/flagging_provider', {
       './configuration_source': { create: () => undefined },
-      './writers/flag-eval-evp-hook': EVPHook,
+      './writers/datadog-telemetry-hook': DatadogTelemetryHook,
       './eval-metrics-hook': MetricsHook,
     })
   })
@@ -110,14 +139,20 @@ describe('evaluation telemetry opt-out', () => {
     sinon.restore()
   })
 
-  async function register (enabled, consent = false, name = 'telemetry-opt-out', ready = true) {
+  async function register (
+    enabled,
+    consent = false,
+    name = 'telemetry-opt-out',
+    ready = true,
+    evaluationCountsEnabled = true
+  ) {
     const config = {
       url: new URL('http://localhost:8126'),
       service: 'telemetry-opt-out',
       DD_METRICS_OTEL_ENABLED: true,
       featureFlags: {
         [option]: enabled,
-        DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true,
+        DD_FLAGGING_EVALUATION_COUNTS_ENABLED: evaluationCountsEnabled,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 1000,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_SPAN_ENRICHMENT_ENABLED: true,
       },
@@ -156,6 +191,43 @@ describe('evaluation telemetry opt-out', () => {
     })
     assert.deepStrictEqual(signals(), { evaluations: 0, metrics: 1, spanTags: 0, exposures: 1, customerHooks: 1 })
     assert.deepStrictEqual(exposures[0].subject.attributes, { [parameter]: true })
+  })
+
+  it('suppresses prerequisite and root EVP telemetry but counts both in OTel', async () => {
+    const { client } = await register(true, true)
+    const details = await client.getBooleanDetails('dependent', false, {
+      targetingKey: 'opted-out',
+      [parameter]: true,
+    })
+
+    assert.strictEqual(details.value, true)
+    assert.deepStrictEqual(signals(), { evaluations: 0, metrics: 2, spanTags: 0, exposures: 2, customerHooks: 1 })
+  })
+
+  it('counts prerequisites immediately and the root in its terminal hook for an allowed subject', async () => {
+    const { client } = await register(true, true)
+    const details = await client.getBooleanDetails('dependent', false, {
+      targetingKey: 'allowed',
+      [parameter]: false,
+    })
+
+    assert.strictEqual(details.value, true)
+    assert.deepStrictEqual(counter.add.args.map(([, attributes]) => attributes['feature_flag.key']), [
+      'prerequisite',
+      'dependent',
+    ])
+    assert.deepStrictEqual(signals(), { evaluations: 2, metrics: 2, spanTags: 0, exposures: 2, customerHooks: 1 })
+  })
+
+  it('counts prerequisites when EVP evaluation telemetry is disabled', async () => {
+    const { client } = await register(false, false, 'metrics-only', true, false)
+
+    assert.strictEqual(await client.getBooleanValue('dependent', false, { targetingKey: 'allowed' }), true)
+    assert.deepStrictEqual(counter.add.args.map(([, attributes]) => attributes['feature_flag.key']), [
+      'prerequisite',
+      'dependent',
+    ])
+    assert.deepStrictEqual(signals(), { evaluations: 0, metrics: 2, spanTags: 0, exposures: 2, customerHooks: 1 })
   })
 
   for (const enabled of [false, true]) {
@@ -429,6 +501,50 @@ describe('evaluation telemetry opt-out', () => {
     assert.deepStrictEqual(signals(), { evaluations: 2, metrics: 4, spanTags: 2, exposures: 4, customerHooks: 4 })
   })
 
+  it('isolates dependent evaluation batches across overlapping opt-out and hook failure', async () => {
+    const { client } = await register(true, true)
+    let arrivals = 0
+    let release
+    const barrier = new Promise(resolve => { release = resolve })
+    client.addHooks({
+      after ({ context }) {
+        if (++arrivals === 2) release()
+        return barrier.then(() => {
+          if (context.targetingKey === 'failing') throw new Error('application hook failed')
+        })
+      },
+    })
+
+    const [optedOut, failing] = await Promise.all([
+      client.getBooleanDetails('dependent', false, { targetingKey: 'opted-out', [parameter]: true }),
+      client.getBooleanDetails('dependent', false, { targetingKey: 'failing', [parameter]: false }),
+    ])
+
+    assert.strictEqual(optedOut.value, true)
+    assert.strictEqual(failing.value, false)
+    assert.strictEqual(failing.reason, 'ERROR')
+    assert.strictEqual(failing.errorCode, ErrorCode.GENERAL)
+    const counts = signals()
+    assert.strictEqual(counts.evaluations, 1)
+    assert.strictEqual(counts.metrics, 3)
+
+    const rows = requests.flatMap(request => request.body.flagEvaluations)
+    assert.deepStrictEqual(rows.map(row => ({
+      flagKey: row.flag.key,
+      targetingKey: row.targeting_key,
+      count: row.evaluation_count,
+      error: row.error,
+    })), [
+      {
+        flagKey: 'dependent',
+        targetingKey: 'sha256_' + hashTargetingKey('failing'),
+        count: 1,
+        error: { message: 'GENERAL' },
+      },
+    ])
+    assert.strictEqual(exposures.length, 2)
+  })
+
   it('keeps independent activation settings inside a concurrent MultiProvider', async () => {
     const enabled = await register(true, false, 'enabled')
     const disabled = await register(false, false, 'disabled')
@@ -513,15 +629,40 @@ describe('evaluation telemetry opt-out', () => {
     assert.deepStrictEqual(signals(), { evaluations: 1, metrics: 1, spanTags: 2, exposures: 1, customerHooks: 1 })
   })
 
-  it('wraps only hooks that implement finally alone', () => {
+  it('wraps only the stages implemented by owned telemetry hooks', () => {
     for (const Hook of [
       require('../../src/openfeature/span-enrichment-hook'),
-      require('../../src/openfeature/writers/flag-eval-evp-hook'),
     ]) {
       for (const stage of ['before', 'after', 'error']) {
-        // The wrapper forwards only finally, so another stage would run only with activation disabled.
         assert.strictEqual(Hook.prototype[stage], undefined, `${Hook.name}.${stage} would be skipped by the wrapper`)
       }
     }
+
+    const DatadogTelemetryHook = require('../../src/openfeature/writers/datadog-telemetry-hook')
+    for (const stage of ['before', 'after', 'error']) {
+      assert.strictEqual(DatadogTelemetryHook.prototype[stage], undefined)
+    }
+  })
+
+  it('discards an opted-out dependency batch without invoking terminal telemetry', () => {
+    const Wrapper = require('../../src/openfeature/evaluation-telemetry-opt-out-hook')
+    const delegate = {
+      finally: sinon.spy(),
+      discardDependencyEvaluations: sinon.spy(),
+    }
+    const hook = new Wrapper(delegate)
+    const hookContext = { context: { [parameter]: true }, hookData: new Map() }
+    const evaluationDetails = { flagMetadata: {} }
+
+    hook.before(hookContext)
+    hook.finally(hookContext, evaluationDetails)
+
+    sinon.assert.calledOnceWithExactly(
+      delegate.discardDependencyEvaluations,
+      hookContext,
+      evaluationDetails,
+      undefined
+    )
+    sinon.assert.notCalled(delegate.finally)
   })
 })

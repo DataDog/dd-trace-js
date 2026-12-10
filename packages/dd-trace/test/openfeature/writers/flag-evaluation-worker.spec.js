@@ -114,7 +114,7 @@ describe('flag evaluation worker producer', () => {
 
   it('retains hook evaluations until initial route discovery completes', () => {
     let onRoute
-    const Hook = proxyquire('../../../src/openfeature/writers/flag-eval-evp-hook', {
+    const Hook = proxyquire('../../../src/openfeature/writers/datadog-telemetry-hook', {
       './flag-evaluations': Writer,
       './util': {
         setExposureDeliveryStrategy: (config, callback) => { onRoute = callback },

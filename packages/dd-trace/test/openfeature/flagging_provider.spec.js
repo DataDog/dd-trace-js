@@ -2,10 +2,14 @@
 
 const assert = require('node:assert/strict')
 
-const { DatadogNodeServerProvider } = require('@datadog/openfeature-node-server')
 const { describe, it, beforeEach } = require('mocha')
 const sinon = require('sinon')
 const proxyquire = require('proxyquire')
+
+const {
+  DatadogNodeServerProvider,
+  DependencyTelemetrySidecar,
+} = require('../../../../vendor/dist/@datadog/openfeature-node-server')
 
 require('../setup/core')
 
@@ -28,8 +32,9 @@ describe('FlaggingProvider', () => {
   let mockSpanEnrichmentHook
   let mockSpanEnrichmentHookClass
   let debugChannel
-  let mockEVPHook
-  let mockEVPHookClass
+  let mockDatadogTelemetryHook
+  let mockDatadogTelemetryHookClass
+  let dependencyTelemetrySidecarArguments
 
   beforeEach(() => {
     mockTracer = {
@@ -80,9 +85,15 @@ describe('FlaggingProvider', () => {
       destroy: sinon.spy(),
     }
     mockSpanEnrichmentHookClass = sinon.stub().returns(mockSpanEnrichmentHook)
-    mockEVPHook = { destroy: sinon.spy() }
-    mockEVPHookClass = sinon.stub().returns(mockEVPHook)
-
+    mockDatadogTelemetryHook = { destroy: sinon.spy() }
+    mockDatadogTelemetryHookClass = sinon.stub().returns(mockDatadogTelemetryHook)
+    dependencyTelemetrySidecarArguments = []
+    class MockDependencyTelemetrySidecar extends DependencyTelemetrySidecar {
+      constructor (...args) {
+        super(...args)
+        dependencyTelemetrySidecarArguments.push(args)
+      }
+    }
     debugChannel = { hasSubscribers: true }
 
     FlaggingProvider = proxyquire('../../src/openfeature/flagging_provider', {
@@ -95,8 +106,11 @@ describe('FlaggingProvider', () => {
       './eval-metrics-hook': mockEvalMetricsHookClass,
       './debug-logging-hook': mockDebugLoggingHookClass,
       './span-enrichment-hook': mockSpanEnrichmentHookClass,
-      './writers/flag-eval-evp-hook': mockEVPHookClass,
-      '../../../../vendor/dist/@datadog/openfeature-node-server': { DatadogNodeServerProvider },
+      './writers/datadog-telemetry-hook': mockDatadogTelemetryHookClass,
+      '../../../../vendor/dist/@datadog/openfeature-node-server': {
+        DatadogNodeServerProvider,
+        DependencyTelemetrySidecar: MockDependencyTelemetrySidecar,
+      },
     })
   })
 
@@ -148,37 +162,59 @@ describe('FlaggingProvider', () => {
   })
 
   describe('hooks', () => {
-    it('creates the owned EVP hook only when evaluation counts are enabled', () => {
-      const provider = new FlaggingProvider(mockTracer, mockConfig)
-      sinon.assert.calledOnceWithExactly(mockEVPHookClass, mockConfig)
-      assert.ok(provider.hooks.includes(mockEVPHook))
-      provider.onClose()
-      provider.onClose()
-      sinon.assert.calledOnce(mockEVPHook.destroy)
+    const assertTracerHooks = (provider, expected) => {
+      assert.strictEqual(provider.hooks[0].constructor.name, 'ExposureLoggingHook')
+      const tracerHooks = new Set([
+        mockEvalMetricsHook,
+        mockDebugLoggingHook,
+        mockSpanEnrichmentHook,
+        mockDatadogTelemetryHook,
+      ])
 
-      mockEVPHookClass.resetHistory()
+      assert.deepStrictEqual(provider.hooks.filter(hook => tracerHooks.has(hook)), expected)
+    }
+
+    it('creates the Datadog telemetry hook when EVP or OTel evaluation counts are enabled', () => {
+      const provider = new FlaggingProvider(mockTracer, mockConfig)
+      sinon.assert.calledOnce(mockDatadogTelemetryHookClass)
+      assert.strictEqual(mockDatadogTelemetryHookClass.firstCall.args[0], mockConfig)
+      assert.strictEqual(typeof mockDatadogTelemetryHookClass.firstCall.args[1].takeDependencyEvaluations, 'function')
+      assert.strictEqual(mockDatadogTelemetryHookClass.firstCall.args[2], mockEvalMetricsHook)
+      assert.deepStrictEqual(dependencyTelemetrySidecarArguments, [[true]])
+      assert.ok(provider.hooks.includes(mockDatadogTelemetryHook))
+      provider.onClose()
+      provider.onClose()
+      sinon.assert.calledOnce(mockDatadogTelemetryHook.destroy)
+
+      mockDatadogTelemetryHookClass.resetHistory()
       mockConfig.featureFlags.DD_FLAGGING_EVALUATION_COUNTS_ENABLED = false
       const disabled = new FlaggingProvider(mockTracer, mockConfig)
-      assert.strictEqual(disabled.hooks[0].constructor.name, 'ExposureLoggingHook')
-      assert.deepStrictEqual(disabled.hooks.slice(1), [
-        mockEvalMetricsHook, mockDebugLoggingHook, mockSpanEnrichmentHook,
+      assertTracerHooks(disabled, [
+        mockEvalMetricsHook,
+        mockDebugLoggingHook,
+        mockSpanEnrichmentHook,
+        mockDatadogTelemetryHook,
       ])
-      sinon.assert.notCalled(mockEVPHookClass)
+      sinon.assert.calledOnce(mockDatadogTelemetryHookClass)
+      assert.strictEqual(mockDatadogTelemetryHookClass.firstCall.args[2], mockEvalMetricsHook)
+      assert.deepStrictEqual(dependencyTelemetrySidecarArguments, [[true], [true]])
       disabled.onClose()
     })
 
     it('creates exactly one EvalMetricsHook when OTel metrics are enabled', () => {
       new FlaggingProvider(mockTracer, mockConfig) // eslint-disable-line no-new
 
-      sinon.assert.calledOnceWithExactly(mockEvalMetricsHookClass, mockConfig, false)
+      sinon.assert.calledOnceWithExactly(mockEvalMetricsHookClass, mockConfig)
+      assert.strictEqual(mockDatadogTelemetryHookClass.firstCall.args[2], mockEvalMetricsHook)
     })
 
-    it('enables per-subject opt-out handling in EvalMetricsHook when configured', () => {
+    it('keeps EvalMetricsHook independent of per-subject telemetry opt-out', () => {
       mockConfig.featureFlags.DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED = true
 
       new FlaggingProvider(mockTracer, mockConfig) // eslint-disable-line no-new
 
-      sinon.assert.calledOnceWithExactly(mockEvalMetricsHookClass, mockConfig, true)
+      sinon.assert.calledOnceWithExactly(mockEvalMetricsHookClass, mockConfig)
+      assert.strictEqual(mockDatadogTelemetryHookClass.firstCall.args[2], mockEvalMetricsHook)
     })
 
     it('does not create or register EvalMetricsHook unless OTel metrics are strictly enabled', () => {
@@ -187,6 +223,7 @@ describe('FlaggingProvider', () => {
         const provider = new FlaggingProvider(mockTracer, mockConfig)
 
         assert.ok(!provider.hooks.includes(mockEvalMetricsHook))
+        assert.strictEqual(mockDatadogTelemetryHookClass.lastCall.args[2], undefined)
       }
 
       sinon.assert.notCalled(mockEvalMetricsHookClass)
@@ -203,14 +240,15 @@ describe('FlaggingProvider', () => {
       )
     })
 
-    it('keeps independently enabled span and EVP hooks when OTel metrics are disabled', () => {
+    it('keeps independently enabled span and Datadog telemetry hooks when OTel metrics are disabled', () => {
       mockConfig.DD_METRICS_OTEL_ENABLED = false
       const provider = new FlaggingProvider(mockTracer, mockConfig)
 
-      assert.strictEqual(provider.hooks[0].constructor.name, 'ExposureLoggingHook')
-      assert.deepStrictEqual(provider.hooks.slice(1), [mockDebugLoggingHook, mockSpanEnrichmentHook, mockEVPHook])
+      assertTracerHooks(provider, [mockDebugLoggingHook, mockSpanEnrichmentHook, mockDatadogTelemetryHook])
       sinon.assert.calledOnceWithExactly(mockSpanEnrichmentHookClass, mockTracer)
-      sinon.assert.calledOnceWithExactly(mockEVPHookClass, mockConfig)
+      sinon.assert.calledOnce(mockDatadogTelemetryHookClass)
+      assert.strictEqual(mockDatadogTelemetryHookClass.firstCall.args[0], mockConfig)
+      assert.strictEqual(typeof mockDatadogTelemetryHookClass.firstCall.args[1].takeDependencyEvaluations, 'function')
     })
 
     it('should create SpanEnrichmentHook with tracer when span enrichment is enabled', () => {
@@ -233,12 +271,14 @@ describe('FlaggingProvider', () => {
       sinon.assert.notCalled(mockSpanEnrichmentHookClass)
     })
 
-    it('should register EvalMetricsHook, DebugLoggingHook, SpanEnrichmentHook, and the EVP hook when enabled', () => {
+    it('registers the metrics, debug, span enrichment, and Datadog telemetry hooks when enabled', () => {
       const provider = new FlaggingProvider(mockTracer, mockConfig)
 
-      assert.strictEqual(provider.hooks[0].constructor.name, 'ExposureLoggingHook')
-      assert.deepStrictEqual(provider.hooks.slice(1), [
-        mockEvalMetricsHook, mockDebugLoggingHook, mockSpanEnrichmentHook, mockEVPHook,
+      assertTracerHooks(provider, [
+        mockEvalMetricsHook,
+        mockDebugLoggingHook,
+        mockSpanEnrichmentHook,
+        mockDatadogTelemetryHook,
       ])
     })
 
@@ -246,8 +286,7 @@ describe('FlaggingProvider', () => {
       mockConfig.featureFlags.DD_EXPERIMENTAL_FLAGGING_PROVIDER_SPAN_ENRICHMENT_ENABLED = false
       const provider = new FlaggingProvider(mockTracer, mockConfig)
 
-      assert.strictEqual(provider.hooks[0].constructor.name, 'ExposureLoggingHook')
-      assert.deepStrictEqual(provider.hooks.slice(1), [mockEvalMetricsHook, mockDebugLoggingHook, mockEVPHook])
+      assertTracerHooks(provider, [mockEvalMetricsHook, mockDebugLoggingHook, mockDatadogTelemetryHook])
     })
 
     it('should register DebugLoggingHook when debug logging is enabled', () => {
@@ -261,8 +300,7 @@ describe('FlaggingProvider', () => {
       const provider = new FlaggingProvider(mockTracer, mockConfig)
 
       sinon.assert.notCalled(mockDebugLoggingHookClass)
-      assert.strictEqual(provider.hooks[0].constructor.name, 'ExposureLoggingHook')
-      assert.deepStrictEqual(provider.hooks.slice(1), [mockEvalMetricsHook, mockSpanEnrichmentHook, mockEVPHook])
+      assertTracerHooks(provider, [mockEvalMetricsHook, mockSpanEnrichmentHook, mockDatadogTelemetryHook])
     })
 
     it('should not register DebugLoggingHook when the debug channel has no subscribers', () => {
@@ -270,8 +308,7 @@ describe('FlaggingProvider', () => {
       const provider = new FlaggingProvider(mockTracer, mockConfig)
 
       sinon.assert.notCalled(mockDebugLoggingHookClass)
-      assert.strictEqual(provider.hooks[0].constructor.name, 'ExposureLoggingHook')
-      assert.deepStrictEqual(provider.hooks.slice(1), [mockEvalMetricsHook, mockSpanEnrichmentHook, mockEVPHook])
+      assertTracerHooks(provider, [mockEvalMetricsHook, mockSpanEnrichmentHook, mockDatadogTelemetryHook])
     })
 
     it('warns once that debug logs include raw evaluation data when the DebugLoggingHook is registered', async () => {
