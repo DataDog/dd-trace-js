@@ -645,7 +645,7 @@ async function withTestWorkflow (workflow, check) {
 function workflowOptions () {
   const declarations = [{ versions: ['>=4 <6'] }]
   return {
-    nodeVersions: ['22.22.3', '24.24.0'],
+    nodeVersions: ['22.24.0', '24.24.0'],
     plugins: new Map([['express', 'express']]),
     instrumentations: testInstrumentations(['22.24.0', '24.24.0'], { express: declarations }),
     getPackageVersions: () => Promise.resolve(['4.0.0', '4.22.1', '5.0.0', '5.2.1']),
