@@ -17,8 +17,18 @@ const INSECURE_CIPHERS = new Set([
 ].map(algorithm => algorithm.toLowerCase()))
 
 class WeakCipherAnalyzer extends Analyzer {
+  #ciphers = INSECURE_CIPHERS
+
   constructor () {
     super(WEAK_CIPHER)
+  }
+
+  configure (config) {
+    if (config?.tracerConfig) {
+      const ciphers = config.tracerConfig.iast.DD_IAST_WEAK_CIPHER_ALGORITHMS
+      this.#ciphers = ciphers?.length ? new Set(ciphers) : INSECURE_CIPHERS
+    }
+    super.configure(config)
   }
 
   onConfigure () {
@@ -27,7 +37,7 @@ class WeakCipherAnalyzer extends Analyzer {
 
   _isVulnerable (algorithm) {
     if (algorithm && typeof algorithm === 'string') {
-      return INSECURE_CIPHERS.has(algorithm.toLowerCase())
+      return this.#ciphers.has(algorithm.toLowerCase())
     }
     return false
   }

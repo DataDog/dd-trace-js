@@ -472,6 +472,8 @@ export interface GeneratedConfig {
     DD_IAST_SECURITY_CONTROLS_CONFIGURATION: string | undefined;
     DD_IAST_STACK_TRACE_ENABLED: boolean;
     DD_IAST_TELEMETRY_VERBOSITY: string;
+    DD_IAST_WEAK_CIPHER_ALGORITHMS: string[] | undefined;
+    DD_IAST_WEAK_HASH_ALGORITHMS: string[] | undefined;
   };
   inferredProxyServicesEnabled: boolean;
   lambda: {
@@ -822,6 +824,8 @@ export interface GeneratedEnvVarConfig {
   DD_IAST_SECURITY_CONTROLS_CONFIGURATION: string | undefined;
   DD_IAST_STACK_TRACE_ENABLED: boolean;
   DD_IAST_TELEMETRY_VERBOSITY: string;
+  DD_IAST_WEAK_CIPHER_ALGORITHMS: string[] | undefined;
+  DD_IAST_WEAK_HASH_ALGORITHMS: string[] | undefined;
   DD_INJECT_FORCE: boolean;
   DD_INJECTION_ENABLED: string | undefined;
   DD_INSTRUMENTATION_CONFIG_ID: string | undefined;

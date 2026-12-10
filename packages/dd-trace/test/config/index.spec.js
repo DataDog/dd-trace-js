@@ -1545,6 +1545,37 @@ describe('Config', () => {
     }
   })
 
+  for (const name of ['DD_IAST_WEAK_HASH_ALGORITHMS', 'DD_IAST_WEAK_CIPHER_ALGORITHMS']) {
+    describe(name, () => {
+      it('defaults to undefined and reports default telemetry', () => {
+        const config = getConfig()
+
+        assert.strictEqual(config.iast[name], undefined)
+        assertConfigUpdateContains(updateConfig.lastCall.args[0], [
+          { name, value: null, origin: 'default' },
+        ])
+      })
+
+      for (const [value, expected] of [
+        ['', []],
+        [' , , ', []],
+        ['md5', ['md5']],
+        [' SHA256, ,Des-CBC ', ['sha256', 'des-cbc']],
+      ]) {
+        it(`parses ${JSON.stringify(value)} and reports environment telemetry`, () => {
+          process.env[name] = value
+
+          const config = getConfig()
+
+          assert.deepStrictEqual(config.iast[name], expected)
+          assertConfigUpdateContains(updateConfig.lastCall.args[0], [
+            { name, value, origin: 'env_var' },
+          ])
+        })
+      }
+    })
+  }
+
   describe('DD_APPSEC_AGENTIC_ONBOARDING', () => {
     // RFC-1113: reported verbatim in configuration telemetry, always emitted
     // (empty value with origin=default when unset). No effect on tracer behavior.
