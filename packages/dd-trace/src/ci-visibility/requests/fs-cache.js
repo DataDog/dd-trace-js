@@ -24,6 +24,7 @@ const TAKEOVER_WRITE_WINDOW_MS = 2500
 const TAKEOVER_LOCK_TIMEOUT_MS = TAKEOVER_WRITE_WINDOW_MS + MAX_CLOCK_SKEW_MS + 2500
 const MAX_ABANDONED_STEP_SCAN = 64
 const TAKEOVER_MARKER_INFIX = '.lock.takeover.'
+const EPOCH_HEAD_FILENAME = 'dd-epoch.head'
 const EPOCH_STEP_PREFIX = 'dd-epoch.step.'
 const PRUNE_LOCK_PURPOSE = 'prune'
 const MAX_PRUNE_LOCK_RETRIES = 3
@@ -346,37 +347,64 @@ function parseEpochMarkerFilename (name) {
   return { key: match[1], gen }
 }
 
+const EPOCH_STEP_FILENAME_RE = /^dd-epoch\.step\.([1-9]\d*)(?:\.decision|(\.floor\..+))?$/
+
 /**
  * Parses a directory-wide epoch floor step filename `dd-epoch.step.<S>` or its
- * decision/floor artifacts (`dd-epoch.step.<S>.decision`, `dd-epoch.step.<S>.floor.<F>`).
+ * decision/floor artifacts (`dd-epoch.step.<S>.decision`,
+ * `dd-epoch.step.<S>.floor.<currFloor>.<prevFloor>.<rotatedAt>`).
  *
  * @param {string} name
  * @returns {number | undefined}
  */
 function parseEpochStepFilename (name) {
-  const match = /^dd-epoch\.step\.([1-9]\d*)(?:\.decision|\.floor\.[1-9]\d*)?$/.exec(name)
+  const match = EPOCH_STEP_FILENAME_RE.exec(name)
   if (!match) return
   const step = Number(match[1])
   if (!Number.isSafeInteger(step)) return
+  if (match[2] && !parseEpochStepFloorMarkerFilename(name, step)) return
   return step
 }
 
 /**
- * Parses a create-only committed floor marker filename `dd-epoch.step.<step>.floor.<F>`
- * for a specific step, returning its positive floor generation.
+ * Parses a create-only committed floor marker filename
+ * `dd-epoch.step.<step>.floor.<currFloor>.<prevFloor>.<rotatedAt>` (or legacy
+ * `dd-epoch.step.<step>.floor.<currFloor>`), validating floor and grace-window invariants.
  *
  * @param {string} name
  * @param {number} expectedStep
- * @returns {number | undefined}
+ * @returns {{ currFloor: number, prevFloor: number, rotatedAt: number } | undefined}
  */
 function parseEpochStepFloorMarkerFilename (name, expectedStep) {
   const prefix = `${EPOCH_STEP_PREFIX}${expectedStep}.floor.`
   if (!name.startsWith(prefix)) return
-  const floorStr = name.slice(prefix.length)
-  if (!/^[1-9]\d*$/.test(floorStr)) return
-  const floor = Number(floorStr)
-  if (!Number.isSafeInteger(floor)) return
-  return floor
+  const parts = name.slice(prefix.length).split('.')
+  if (parts.length === 1) {
+    if (!/^[1-9]\d*$/.test(parts[0])) return
+    const currFloor = Number(parts[0])
+    if (!Number.isSafeInteger(currFloor)) return
+    return { currFloor, prevFloor: currFloor, rotatedAt: 0 }
+  }
+  if (
+    parts.length !== 3 ||
+    !/^[1-9]\d*$/.test(parts[0]) ||
+    !/^(?:0|[1-9]\d*)$/.test(parts[1]) ||
+    !/^(?:0|[1-9]\d*)$/.test(parts[2])
+  ) {
+    return
+  }
+  const currFloor = Number(parts[0])
+  const prevFloor = Number(parts[1])
+  const rotatedAt = Number(parts[2])
+  const isFloorSeal = Number.isSafeInteger(currFloor) && prevFloor === currFloor && rotatedAt === 0
+  const isValidRotation = (
+    Number.isSafeInteger(currFloor) &&
+    Number.isSafeInteger(prevFloor) && prevFloor < currFloor &&
+    Number.isSafeInteger(rotatedAt)
+  )
+  if (isFloorSeal || isValidRotation) {
+    return { currFloor, prevFloor, rotatedAt }
+  }
 }
 
 /**
@@ -387,7 +415,7 @@ function parseEpochStepFloorMarkerFilename (name, expectedStep) {
  * @returns {{ key: string, gen: number } | undefined}
  */
 function parseCacheEntryName (name) {
-  if (!name.startsWith('dd-') || parseEpochStepFilename(name) !== undefined) return
+  if (!name.startsWith('dd-') || name === EPOCH_HEAD_FILENAME || parseEpochStepFilename(name) !== undefined) return
   let base = name
   const tmpIndex = base.indexOf('.tmp.')
   if (tmpIndex > 0) {
@@ -430,6 +458,17 @@ function hasCacheEpochMarker (dir, cacheKey, gen) {
 }
 
 /**
+ * Path of the committed directory-wide epoch floor checkpoint `dd-epoch.head` used to
+ * locate the active step in O(1) without directory scans and preserve the committed floor
+ * across historical step gaps.
+ *
+ * @param {string} dir
+ */
+function getEpochHeadPath (dir) {
+  return path.join(dir, EPOCH_HEAD_FILENAME)
+}
+
+/**
  * @param {string} dir
  * @param {number} step
  */
@@ -449,28 +488,34 @@ function getEpochStepDecisionPath (dir, step) {
 }
 
 /**
- * Path of the create-only 0-byte floor marker `dd-epoch.step.<step>.floor.<currFloor>` that
- * preserves a committed step's floor independently of payload files.
+ * Path of the create-only 0-byte floor marker
+ * `dd-epoch.step.<step>.floor.<currFloor>.<prevFloor>.<rotatedAt>` that preserves a committed
+ * step's floor and grace period independently of payload files.
  *
  * @param {string} dir
  * @param {number} step
  * @param {number} currFloor
+ * @param {number} prevFloor
+ * @param {number} rotatedAt
  */
-function getEpochStepFloorPath (dir, step, currFloor) {
-  return path.join(dir, `${EPOCH_STEP_PREFIX}${step}.floor.${currFloor}`)
+function getEpochStepFloorPath (dir, step, currFloor, prevFloor, rotatedAt) {
+  return path.join(dir, `${EPOCH_STEP_PREFIX}${step}.floor.${currFloor}.${prevFloor}.${rotatedAt}`)
 }
 
 /**
- * Ensures the create-only 0-byte floor marker `dd-epoch.step.<step>.floor.<currFloor>`
- * exists on disk so a committed floor cannot be rolled back if the step payload is damaged.
+ * Ensures the create-only 0-byte floor marker
+ * `dd-epoch.step.<step>.floor.<currFloor>.<prevFloor>.<rotatedAt>` exists on disk so a
+ * committed floor and its grace window cannot be lost if the step payload is damaged.
  *
  * @param {string} dir
  * @param {number} step
  * @param {number} currFloor
+ * @param {number} prevFloor
+ * @param {number} rotatedAt
  */
-function ensureEpochStepFloorMarker (dir, step, currFloor) {
+function ensureEpochStepFloorMarker (dir, step, currFloor, prevFloor, rotatedAt) {
   if (currFloor <= 0) return true
-  const floorPath = getEpochStepFloorPath(dir, step, currFloor)
+  const floorPath = getEpochStepFloorPath(dir, step, currFloor, prevFloor, rotatedAt)
   try {
     return fs.lstatSync(floorPath).isFile()
   } catch (err) {
@@ -509,48 +554,103 @@ function readEpochDirEntries (dir) {
 
 /**
  * Scans directory entries for a create-only committed floor marker
- * `dd-epoch.step.<step>.floor.<F>`, returning the highest floor recorded for `step`,
- * `0` when none exist, or `undefined` on I/O error.
+ * `dd-epoch.step.<step>.floor.<currFloor>.<prevFloor>.<rotatedAt>` (or legacy `.floor.<F>`).
  *
  * @param {string} dir
  * @param {number} step
  * @param {string[]} [entries]
- * @returns {number | undefined}
+ * @returns {
+ *   { state: 'found', currFloor: number, prevFloor: number, rotatedAt: number } |
+ *   { state: 'missing' | 'unreadable' }
+ * }
  */
 function readEpochStepFloorMarker (dir, step, entries) {
   const names = entries || readEpochDirEntries(dir)
-  if (!names) return
-  let maxFloor = 0
+  if (!names) return { state: 'unreadable' }
+  let best
   for (const name of names) {
-    const floor = parseEpochStepFloorMarkerFilename(name, step)
-    if (floor === undefined || floor <= maxFloor) continue
+    const marker = parseEpochStepFloorMarkerFilename(name, step)
+    if (!marker) continue
+    if (
+      best &&
+      (
+        marker.currFloor < best.currFloor ||
+        (
+          marker.currFloor === best.currFloor &&
+          !(marker.prevFloor < marker.currFloor && best.prevFloor === best.currFloor)
+        )
+      )
+    ) {
+      continue
+    }
     try {
       if (fs.lstatSync(path.join(dir, name)).isFile()) {
-        maxFloor = floor
+        best = marker
       }
+    } catch (err) {
+      if (err.code !== 'ENOENT') return { state: 'unreadable' }
+    }
+  }
+  return best
+    ? { state: 'found', currFloor: best.currFloor, prevFloor: best.prevFloor, rotatedAt: best.rotatedAt }
+    : { state: 'missing' }
+}
+
+/**
+ * Checks whether an epoch floor step artifact (`dd-epoch.step.<S>` or `.decision`) exists
+ * in O(1) without enumerating the directory. Returns `undefined` on I/O error.
+ *
+ * @param {string} dir
+ * @param {number} step
+ * @returns {boolean | undefined}
+ */
+function hasEpochStepArtifact (dir, step) {
+  for (const filePath of [getEpochStepPath(dir, step), getEpochStepDecisionPath(dir, step)]) {
+    try {
+      fs.lstatSync(filePath)
+      return true
     } catch (err) {
       if (err.code !== 'ENOENT') return
     }
   }
-  return maxFloor
+  return false
 }
 
 /**
- * Discovers the highest directory-wide epoch floor step number present across
- * `dd-epoch.step.<S>`, `.decision`, and `.floor.<F>` artifacts so deleting older historical
- * step files never resets floor discovery back to generation zero.
+ * Probes contiguous epoch floor steps starting at `startStep` in O(log delta) `lstatSync`
+ * calls without enumerating the directory, returning the highest contiguous step `>= startStep`
+ * (or `startStep - 1` when `startStep` is absent), or `undefined` on I/O error.
  *
- * @param {string[]} entries
+ * @param {string} dir
+ * @param {number} startStep
+ * @returns {number | undefined}
  */
-function findLatestEpochStep (entries) {
-  let latestStep = 0
-  for (const name of entries) {
-    const step = parseEpochStepFilename(name)
-    if (step !== undefined && step > latestStep) {
-      latestStep = step
-    }
+function probeEpochStepsFrom (dir, startStep) {
+  if (startStep > Number.MAX_SAFE_INTEGER) return startStep - 1
+  const hasFirst = hasEpochStepArtifact(dir, startStep)
+  if (hasFirst === undefined) return
+  if (!hasFirst) return startStep - 1
+
+  let low = startStep
+  let step = 1
+  let high = Math.min(startStep + step, Number.MAX_SAFE_INTEGER)
+  while (high < Number.MAX_SAFE_INTEGER) {
+    const exists = hasEpochStepArtifact(dir, high)
+    if (exists === undefined) return
+    if (!exists) break
+    low = high
+    step *= 2
+    high = Math.min(startStep + step, Number.MAX_SAFE_INTEGER)
   }
-  return latestStep
+
+  while (low + 1 < high) {
+    const mid = low + Math.floor((high - low) / 2)
+    const exists = hasEpochStepArtifact(dir, mid)
+    if (exists === undefined) return
+    if (exists) low = mid
+    else high = mid
+  }
+  return low
 }
 
 /**
@@ -558,7 +658,7 @@ function findLatestEpochStep (entries) {
  * `O_EXCL` fallback steps that require an atomic decision file before taking effect.
  *
  * @param {string} raw
- * @param {number} expectedStep
+ * @param {number} [expectedStep]
  * @returns {{ step: number, currFloor: number, prevFloor: number, rotatedAt: number, pending: boolean } | undefined}
  */
 function parseEpochStepRecord (raw, expectedStep) {
@@ -566,6 +666,9 @@ function parseEpochStepRecord (raw, expectedStep) {
     const parsed = JSON.parse(raw)
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
     const { step: parsedStep, currFloor, prevFloor, rotatedAt, pending } = parsed
+    const validStep = expectedStep === undefined
+      ? Number.isSafeInteger(parsedStep) && parsedStep > 0
+      : parsedStep === expectedStep
     const isFloorSeal = (
       Number.isSafeInteger(currFloor) && currFloor >= 0 &&
       prevFloor === currFloor &&
@@ -576,7 +679,7 @@ function parseEpochStepRecord (raw, expectedStep) {
       Number.isSafeInteger(prevFloor) && prevFloor >= 0 && prevFloor < currFloor &&
       Number.isSafeInteger(rotatedAt) && rotatedAt >= 0
     )
-    if (parsedStep === expectedStep && (isFloorSeal || isValidRotation)) {
+    if (validStep && (isFloorSeal || isValidRotation)) {
       return {
         step: parsedStep,
         currFloor,
@@ -588,6 +691,142 @@ function parseEpochStepRecord (raw, expectedStep) {
   } catch {
     // Empty or truncated JSON from an interrupted O_EXCL fallback write
   }
+}
+
+/**
+ * Reads the committed directory-wide epoch checkpoint `dd-epoch.head`.
+ *
+ * @param {string} dir
+ * @returns {
+ *   { state: 'found', step: number, currFloor: number, prevFloor: number, rotatedAt: number } |
+ *   { state: 'missing' | 'damaged' | 'unreadable' }
+ * }
+ */
+function readEpochHead (dir) {
+  const headPath = getEpochHeadPath(dir)
+  let raw
+  try {
+    raw = fs.readFileSync(headPath, 'utf8')
+  } catch (err) {
+    if (err.code === 'ENOENT') return { state: 'missing' }
+    if (err.code === 'EISDIR') return { state: 'damaged' }
+    return { state: 'unreadable' }
+  }
+  const record = parseEpochStepRecord(raw)
+  if (!record || record.pending) {
+    return { state: 'damaged' }
+  }
+  return {
+    state: 'found',
+    step: record.step,
+    currFloor: record.currFloor,
+    prevFloor: record.prevFloor,
+    rotatedAt: record.rotatedAt,
+  }
+}
+
+/**
+ * Best-effort atomically advances the committed directory-wide epoch checkpoint `dd-epoch.head`
+ * so ordinary lookups locate the active floor in O(1) and recovery can bridge historical gaps.
+ *
+ * @param {string} dir
+ * @param {{ step: number, currFloor: number, prevFloor: number, rotatedAt: number }} floor
+ */
+function writeEpochHead (dir, floor) {
+  if (floor.step <= 0) return
+  const existing = readEpochHead(dir)
+  if (existing.state === 'unreadable') return
+  if (
+    existing.state === 'found' &&
+    (
+      existing.step > floor.step ||
+      (
+        existing.step === floor.step &&
+        (
+          existing.currFloor > floor.currFloor ||
+          (
+            existing.currFloor === floor.currFloor &&
+            !(floor.prevFloor < floor.currFloor && existing.prevFloor === existing.currFloor)
+          )
+        )
+      )
+    )
+  ) {
+    return
+  }
+  if (hasEpochStepArtifact(dir, floor.step + 1) !== false) return
+
+  const headPath = getEpochHeadPath(dir)
+  const tmpPath = `${headPath}.tmp.${process.pid}.${randomUUID()}`
+  let tmpFd
+  try {
+    const payload = JSON.stringify({
+      step: floor.step,
+      currFloor: floor.currFloor,
+      prevFloor: floor.prevFloor,
+      rotatedAt: floor.rotatedAt,
+    })
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 })
+    tmpFd = fs.openSync(tmpPath, 'r+')
+    fs.fsyncSync(tmpFd)
+    fs.closeSync(tmpFd)
+    tmpFd = undefined
+    if (hasEpochStepArtifact(dir, floor.step + 1) !== false) return
+    renameAtomic(tmpPath, headPath)
+  } catch {
+    // Best-effort checkpoint; immutable step and floor-marker files remain authoritative.
+  } finally {
+    if (tmpFd !== undefined) {
+      try { fs.closeSync(tmpFd) } catch { /* ignore */ }
+    }
+    try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
+  }
+}
+
+/**
+ * Recovers a committed floor step's metadata from its create-only floor marker or matching
+ * committed `dd-epoch.head` checkpoint when the numbered step payload is missing or damaged.
+ *
+ * @param {string} dir
+ * @param {number} step
+ * @param {string[] | undefined} entries
+ * @param {{ state: string, step?: number, currFloor?: number, prevFloor?: number, rotatedAt?: number }} [head]
+ * @returns {
+ *   { state: 'recovered', step: number, currFloor: number, prevFloor: number, rotatedAt: number } |
+ *   { state: 'missing' | 'unreadable' }
+ * }
+ */
+function recoverCommittedStepMetadata (dir, step, entries, head) {
+  const floorMarker = readEpochStepFloorMarker(dir, step, entries)
+  if (floorMarker.state === 'unreadable') {
+    return { state: 'unreadable' }
+  }
+  const matchingHead = head?.state === 'found' && head.step === step ? head : undefined
+  if (floorMarker.state === 'found') {
+    const useHeadGrace = (
+      matchingHead !== undefined &&
+      matchingHead.currFloor === floorMarker.currFloor &&
+      floorMarker.prevFloor === floorMarker.currFloor &&
+      matchingHead.prevFloor < matchingHead.currFloor
+    )
+    return {
+      state: 'recovered',
+      step,
+      currFloor: floorMarker.currFloor,
+      prevFloor: useHeadGrace ? matchingHead.prevFloor : floorMarker.prevFloor,
+      rotatedAt: useHeadGrace ? matchingHead.rotatedAt : floorMarker.rotatedAt,
+    }
+  }
+  if (matchingHead) {
+    return {
+      state: 'recovered',
+      step,
+      currFloor: matchingHead.currFloor,
+      prevFloor: matchingHead.prevFloor,
+      rotatedAt: matchingHead.rotatedAt,
+    }
+  }
+  return { state: 'missing' }
 }
 
 /**
@@ -611,20 +850,21 @@ function inspectEpochStepDecision (decisionPath) {
 
 /**
  * Re-reads a committed fallback step file, falling back to the backup payload in
- * `decisionPath` and then the payload-independent create-only floor marker so a damaged
- * or removed payload can never roll back a committed floor.
+ * `decisionPath`, the payload-independent create-only floor marker, and the committed
+ * checkpoint so a damaged or removed payload can never roll back a committed floor.
  *
  * @param {string} dir
  * @param {string} stepPath
  * @param {string} decisionPath
  * @param {number} step
  * @param {string[]} [entries]
+ * @param {{ state: string, step?: number, currFloor?: number, prevFloor?: number, rotatedAt?: number }} [head]
  * @returns {
  *   { state: 'valid' | 'recovered', step: number, currFloor: number, prevFloor: number, rotatedAt: number } |
  *   { state: 'initializing' | 'abandoned' | 'unreadable' }
  * }
  */
-function readCommittedPendingStep (dir, stepPath, decisionPath, step, entries) {
+function readCommittedPendingStep (dir, stepPath, decisionPath, step, entries, head) {
   let raw
   try {
     raw = fs.readFileSync(stepPath, 'utf8')
@@ -660,18 +900,12 @@ function readCommittedPendingStep (dir, stepPath, decisionPath, step, entries) {
   } catch {
     return { state: 'unreadable' }
   }
-  const floorMarker = readEpochStepFloorMarker(dir, step, entries)
-  if (floorMarker === undefined) {
+  const recovered = recoverCommittedStepMetadata(dir, step, entries, head)
+  if (recovered.state === 'unreadable') {
     return { state: 'unreadable' }
   }
-  if (floorMarker > 0) {
-    return {
-      state: 'recovered',
-      step,
-      currFloor: floorMarker,
-      prevFloor: floorMarker,
-      rotatedAt: 0,
-    }
+  if (recovered.state === 'recovered') {
+    return recovered
   }
   if (raw === undefined) {
     return { state: 'unreadable' }
@@ -692,6 +926,46 @@ function readCommittedPendingStep (dir, stepPath, decisionPath, step, entries) {
 }
 
 /**
+ * Fast O(1) validation of a single committed floor step file without directory enumeration.
+ * Falls back to full recovery scanning on any missing, damaged, or uncommitted step.
+ *
+ * @param {string} dir
+ * @param {number} step
+ * @returns {
+ *   { state: 'valid', step: number, currFloor: number, prevFloor: number, rotatedAt: number } |
+ *   { state: 'needs_recovery' }
+ * }
+ */
+function readEpochStepFileFast (dir, step) {
+  let raw
+  try {
+    raw = fs.readFileSync(getEpochStepPath(dir, step), 'utf8')
+  } catch {
+    return { state: 'needs_recovery' }
+  }
+  const record = parseEpochStepRecord(raw, step)
+  if (record && !record.pending) {
+    return {
+      state: 'valid',
+      step: record.step,
+      currFloor: record.currFloor,
+      prevFloor: record.prevFloor,
+      rotatedAt: record.rotatedAt,
+    }
+  }
+  if (record && record.pending && inspectEpochStepDecision(getEpochStepDecisionPath(dir, step)) === 'committed') {
+    return {
+      state: 'valid',
+      step: record.step,
+      currFloor: record.currFloor,
+      prevFloor: record.prevFloor,
+      rotatedAt: record.rotatedAt,
+    }
+  }
+  return { state: 'needs_recovery' }
+}
+
+/**
  * Reads and strictly validates an exclusively committed floor step file, distinguishing a
  * valid or recovered committed step from a transiently unreadable file, an in-progress
  * `O_EXCL` fallback write (`initializing`), and an atomically abandoned fallback file (`abandoned`).
@@ -703,12 +977,13 @@ function readCommittedPendingStep (dir, stepPath, decisionPath, step, entries) {
  * @param {string} dir
  * @param {number} step
  * @param {string[]} [entries]
+ * @param {{ state: string, step?: number, currFloor?: number, prevFloor?: number, rotatedAt?: number }} [head]
  * @returns {
  *   { state: 'valid' | 'recovered', step: number, currFloor: number, prevFloor: number, rotatedAt: number } |
  *   { state: 'initializing' | 'abandoned' | 'unreadable' }
  * }
  */
-function readEpochStepFile (dir, step, entries) {
+function readEpochStepFile (dir, step, entries, head) {
   const stepPath = getEpochStepPath(dir, step)
   let raw
   let stepMissing = false
@@ -743,27 +1018,21 @@ function readEpochStepFile (dir, step, entries) {
           prevFloor: record.prevFloor,
           rotatedAt: record.rotatedAt,
         }
-      : readCommittedPendingStep(dir, stepPath, decisionPath, step, entries)
+      : readCommittedPendingStep(dir, stepPath, decisionPath, step, entries, head)
   }
   if (decision === 'unreadable') {
     return { state: 'unreadable' }
   }
 
   // Before classifying a damaged or removed step as initializing or abandoned, check for its
-  // create-only floor marker so a committed step (hardlink or fallback) never rolls back.
+  // create-only floor marker or matching committed checkpoint so a committed step never rolls back.
   if (!record) {
-    const floorMarker = readEpochStepFloorMarker(dir, step, entries)
-    if (floorMarker === undefined) {
+    const recovered = recoverCommittedStepMetadata(dir, step, entries, head)
+    if (recovered.state === 'unreadable') {
       return { state: 'unreadable' }
     }
-    if (floorMarker > 0) {
-      return {
-        state: 'recovered',
-        step,
-        currFloor: floorMarker,
-        prevFloor: floorMarker,
-        rotatedAt: 0,
-      }
+    if (recovered.state === 'recovered') {
+      return recovered
     }
   }
 
@@ -803,77 +1072,90 @@ function readEpochStepFile (dir, step, entries) {
     return { state: 'abandoned' }
   }
   if (resolvedDecision === 'committed') {
-    return readCommittedPendingStep(dir, stepPath, decisionPath, step, entries)
+    return readCommittedPendingStep(dir, stepPath, decisionPath, step, entries, head)
   }
   return { state: 'unreadable' }
 }
 
 /**
- * Reads the latest valid exclusively committed directory-wide monotonic epoch floor step
- * along with the directory entry snapshot used to discover it.
+ * Full-directory recovery and maintenance reader for the latest committed epoch floor step.
+ * Discovers all surviving step artifacts plus any committed `dd-epoch.head` checkpoint,
+ * bridging historical gaps above valid steps and recovering damaged or deleted steps without
+ * rolling back committed floors.
  *
  * @param {string} dir
+ * @param {string[]} [preReadEntries]
  * @returns {{
- *   floor: {
- *     step: number,
- *     nextStep: number,
- *     currFloor: number,
- *     prevFloor: number,
- *     rotatedAt: number,
- *     needsSeal?: boolean,
- *   },
- *   entries: string[],
+ *   step: number,
+ *   nextStep: number,
+ *   currFloor: number,
+ *   prevFloor: number,
+ *   rotatedAt: number,
+ *   needsSeal?: boolean,
  * } | undefined}
  */
-function readDirFloorWithEntries (dir) {
-  const entries = readEpochDirEntries(dir)
+function readDirFloorFromScan (dir, preReadEntries) {
+  const entries = preReadEntries || readEpochDirEntries(dir)
   if (!entries) return
 
-  const latestStep = findLatestEpochStep(entries)
-  if (latestStep === 0) {
-    return {
-      floor: { step: 0, nextStep: 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 },
-      entries,
+  const head = readEpochHead(dir)
+  if (head.state === 'unreadable') return
+
+  const stepSet = new Set()
+  for (const name of entries) {
+    const step = parseEpochStepFilename(name)
+    if (step !== undefined) {
+      stepSet.add(step)
     }
   }
+  if (head.state === 'found') {
+    stepSet.add(head.step)
+  }
 
-  const minScanStep = Math.max(1, latestStep - MAX_ABANDONED_STEP_SCAN + 1)
-  for (let step = latestStep; step >= minScanStep; step--) {
-    const entry = readEpochStepFile(dir, step, entries)
+  if (stepSet.size === 0) {
+    return { step: 0, nextStep: 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
+  }
+
+  const candidateSteps = [...stepSet].sort((a, b) => b - a)
+  const latestStep = candidateSteps[0]
+  let abandonedCount = 0
+
+  for (const step of candidateSteps) {
+    const entry = readEpochStepFile(dir, step, entries, head)
     if (entry.state === 'valid' || entry.state === 'recovered') {
-      if (entry.currFloor > 0 && !ensureEpochStepFloorMarker(dir, entry.step, entry.currFloor)) {
+      const floor = {
+        step: entry.step,
+        nextStep: latestStep + 1,
+        currFloor: entry.currFloor,
+        prevFloor: entry.prevFloor,
+        rotatedAt: entry.rotatedAt,
+        needsSeal: entry.state === 'recovered',
+      }
+      if (floor.currFloor > 0) {
+        // Best-effort ensure the floor marker exists; never block reading an already valid
+        // floor when marker allocation fails (e.g. ENOSPC or read-only directory).
+        ensureEpochStepFloorMarker(dir, floor.step, floor.currFloor, floor.prevFloor, floor.rotatedAt)
+      }
+      writeEpochHead(dir, floor)
+      return floor
+    }
+    if (entry.state === 'abandoned') {
+      abandonedCount++
+      if (abandonedCount >= MAX_ABANDONED_STEP_SCAN) {
         return
       }
-      return {
-        floor: {
-          step: entry.step,
-          nextStep: latestStep + 1,
-          currFloor: entry.currFloor,
-          prevFloor: entry.prevFloor,
-          rotatedAt: entry.rotatedAt,
-          needsSeal: entry.state === 'recovered',
-        },
-        entries,
-      }
+      continue
     }
-    if (entry.state !== 'abandoned') {
-      return
-    }
+    return
   }
 
-  if (minScanStep === 1) {
-    return {
-      floor: { step: 0, nextStep: latestStep + 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 },
-      entries,
-    }
-  }
+  return { step: 0, nextStep: latestStep + 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
 }
 
 /**
- * Reads the latest valid exclusively committed directory-wide monotonic epoch floor step.
- * Recovers damaged or removed committed steps from their backup decision payload or
- * create-only floor marker, tolerates deleted historical steps below the active step, and
- * skips confirmed abandoned tail steps without rolling back committed floors.
+ * Reads the latest valid exclusively committed directory-wide monotonic epoch floor step
+ * in O(1) without directory enumeration on ordinary lookups, falling back to full recovery
+ * scanning only when `dd-epoch.head` or the latest step is missing, damaged, or uncommitted.
  *
  * @param {string} dir
  * @returns {{
@@ -886,14 +1168,56 @@ function readDirFloorWithEntries (dir) {
  * } | undefined}
  */
 function readDirFloor (dir) {
-  return readDirFloorWithEntries(dir)?.floor
+  const head = readEpochHead(dir)
+  if (head.state === 'unreadable') return
+  if (head.state === 'damaged') {
+    return readDirFloorFromScan(dir)
+  }
+
+  const probeStart = head.state === 'found' ? head.step + 1 : 1
+  const latestContiguous = probeEpochStepsFrom(dir, probeStart)
+  if (latestContiguous === undefined) return
+
+  if (head.state === 'missing' && latestContiguous === 0) {
+    return { step: 0, nextStep: 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
+  }
+
+  const entry = readEpochStepFileFast(dir, latestContiguous)
+  if (entry.state === 'valid') {
+    const floor = {
+      step: entry.step,
+      nextStep: latestContiguous + 1,
+      currFloor: entry.currFloor,
+      prevFloor: entry.prevFloor,
+      rotatedAt: entry.rotatedAt,
+      needsSeal: false,
+    }
+    if (floor.currFloor > 0) {
+      // Best-effort ensure the floor marker exists; never block reading an already valid
+      // floor when marker allocation fails (e.g. ENOSPC or read-only directory).
+      ensureEpochStepFloorMarker(dir, floor.step, floor.currFloor, floor.prevFloor, floor.rotatedAt)
+    }
+    const headNeedsUpdate = (
+      head.state !== 'found' ||
+      head.step !== floor.step ||
+      head.currFloor !== floor.currFloor ||
+      head.prevFloor !== floor.prevFloor ||
+      head.rotatedAt !== floor.rotatedAt
+    )
+    if (headNeedsUpdate) {
+      writeEpochHead(dir, floor)
+    }
+    return floor
+  }
+
+  return readDirFloorFromScan(dir)
 }
 
 /**
  * Commits a directory epoch floor rotation step exclusively via atomic hardlink creation
  * (falling back to a two-phase `O_CREAT|O_EXCL` payload + decision file), recording a
- * payload-independent create-only floor marker so concurrent workers on NFS or local
- * filesystems can never overwrite, fork, or roll back a committed floor.
+ * payload-independent create-only floor marker and committed checkpoint so concurrent
+ * workers on NFS or local filesystems can never overwrite, fork, or roll back a floor.
  *
  * @param {string} dir
  * @param {number} step
@@ -915,14 +1239,32 @@ function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
     fs.closeSync(tmpFd)
     tmpFd = undefined
     fs.linkSync(tmpPath, stepPath)
-    if (currFloor > 0 && !ensureEpochStepFloorMarker(dir, step, currFloor)) {
+    if (currFloor > 0 && !ensureEpochStepFloorMarker(dir, step, currFloor, prevFloor, rotatedAt)) {
       return
     }
-    return { step, nextStep: step + 1, currFloor, prevFloor, rotatedAt }
+    const committed = { step, nextStep: step + 1, currFloor, prevFloor, rotatedAt }
+    writeEpochHead(dir, committed)
+    return committed
   } catch (err) {
     if (err.code === 'EEXIST') {
-      const committed = readDirFloor(dir)
-      return committed && committed.step >= step ? committed : undefined
+      const committed = readDirFloorFromScan(dir)
+      if (
+        !committed ||
+        committed.step < step ||
+        (
+          committed.currFloor > 0 &&
+          !ensureEpochStepFloorMarker(
+            dir,
+            committed.step,
+            committed.currFloor,
+            committed.prevFloor,
+            committed.rotatedAt
+          )
+        )
+      ) {
+        return
+      }
+      return committed
     }
     if (!HARDLINK_UNSUPPORTED_CODES.has(err.code)) {
       log.debug('%s epoch step cannot be created: %s', stepPath, err.message)
@@ -961,17 +1303,35 @@ function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
     fs.fsyncSync(decisionFd)
     fs.closeSync(decisionFd)
     decisionFd = undefined
-    if (currFloor > 0 && !ensureEpochStepFloorMarker(dir, step, currFloor)) {
+    if (currFloor > 0 && !ensureEpochStepFloorMarker(dir, step, currFloor, prevFloor, rotatedAt)) {
       return
     }
+    const committed = { step, nextStep: step + 1, currFloor, prevFloor, rotatedAt }
+    writeEpochHead(dir, committed)
     if (monotonicNowMs() >= writeDeadline) {
       return
     }
-    return { step, nextStep: step + 1, currFloor, prevFloor, rotatedAt }
+    return committed
   } catch (err) {
     if (!stepClaimed && err.code === 'EEXIST') {
-      const committed = readDirFloor(dir)
-      return committed && committed.step >= step ? committed : undefined
+      const committed = readDirFloorFromScan(dir)
+      if (
+        !committed ||
+        committed.step < step ||
+        (
+          committed.currFloor > 0 &&
+          !ensureEpochStepFloorMarker(
+            dir,
+            committed.step,
+            committed.currFloor,
+            committed.prevFloor,
+            committed.rotatedAt
+          )
+        )
+      ) {
+        return
+      }
+      return committed
     }
     log.debug('%s epoch step cannot be created: %s', stepPath, err.message)
   } finally {
@@ -981,8 +1341,11 @@ function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
     if (decisionFd !== undefined) {
       try { fs.closeSync(decisionFd) } catch { /* ignore */ }
     }
-    if (decisionCommitted && currFloor > 0) {
-      ensureEpochStepFloorMarker(dir, step, currFloor)
+    if (decisionCommitted) {
+      if (currFloor > 0) {
+        ensureEpochStepFloorMarker(dir, step, currFloor, prevFloor, rotatedAt)
+      }
+      writeEpochHead(dir, { step, currFloor, prevFloor, rotatedAt })
     }
   }
 }
@@ -992,9 +1355,10 @@ function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
  * committing the next step carrying forward the active committed floor.
  *
  * @param {string} dir
+ * @param {string[]} [preReadEntries]
  */
-function sealAbandonedEpochStep (dir) {
-  const floor = readDirFloor(dir)
+function sealAbandonedEpochStep (dir, preReadEntries) {
+  const floor = readDirFloorFromScan(dir, preReadEntries)
   if (
     !floor ||
     (!floor.needsSeal && floor.nextStep <= floor.step + 1) ||
@@ -1020,28 +1384,45 @@ function isPrevFloorActive (floor, now) {
 }
 
 /**
- * Finds the highest per-key monotonic epoch marker `dd-<cacheKey>.gen.<N>` in `entries`
- * within `(minExclusive, maxExclusive)`, returning `minExclusive` when none exist.
+ * Probes contiguous create-only per-key epoch markers starting at `base + 1` (bounded below
+ * `maxExclusive` when provided) in O(log G) `lstatSync` calls without directory scans,
+ * returning the highest generation present in that band (or `base`), or `undefined` on error.
  *
- * @param {string[]} entries
+ * @param {string} dir
  * @param {string} cacheKey
- * @param {number} minExclusive
+ * @param {number} base
  * @param {number} [maxExclusive]
+ * @returns {number | undefined}
  */
-function findMaxEpochMarker (entries, cacheKey, minExclusive, maxExclusive) {
-  const prefix = `dd-${cacheKey}.gen.`
-  let maxGen = minExclusive
-  for (const name of entries) {
-    if (!name.startsWith(prefix)) continue
-    const genStr = name.slice(prefix.length)
-    if (!/^[1-9]\d*$/.test(genStr)) continue
-    const gen = Number(genStr)
-    if (!Number.isSafeInteger(gen)) continue
-    if (gen > maxGen && (maxExclusive === undefined || gen < maxExclusive)) {
-      maxGen = gen
-    }
+function probeEpochMarkers (dir, cacheKey, base, maxExclusive) {
+  if (base >= Number.MAX_SAFE_INTEGER) return base
+  const first = base + 1
+  if (maxExclusive !== undefined && first >= maxExclusive) return base
+  const hasFirst = hasCacheEpochMarker(dir, cacheKey, first)
+  if (hasFirst === undefined) return
+  if (!hasFirst) return base
+
+  const upperBound = maxExclusive === undefined ? Number.MAX_SAFE_INTEGER : maxExclusive
+  let low = first
+  let step = 1
+  let high = Math.min(first + step, upperBound)
+  while (high < upperBound) {
+    const exists = hasCacheEpochMarker(dir, cacheKey, high)
+    if (exists === undefined) return
+    if (!exists) break
+    low = high
+    step *= 2
+    high = Math.min(first + step, upperBound)
   }
-  return maxGen
+
+  while (low + 1 < high) {
+    const mid = low + Math.floor((high - low) / 2)
+    const exists = hasCacheEpochMarker(dir, cacheKey, mid)
+    if (exists === undefined) return
+    if (exists) low = mid
+    else high = mid
+  }
+  return low
 }
 
 /**
@@ -1054,17 +1435,18 @@ function findMaxEpochMarker (entries, cacheKey, minExclusive, maxExclusive) {
  * @returns {{ activeGen: number, fallbackGen?: number, currFloor: number } | undefined}
  */
 function resolveKeyEpoch (dir, cacheKey) {
-  const floorSnapshot = readDirFloorWithEntries(dir)
-  if (!floorSnapshot) return
+  const floor = readDirFloor(dir)
+  if (!floor) return
 
-  const { floor, entries } = floorSnapshot
-  const currBandGen = findMaxEpochMarker(entries, cacheKey, floor.currFloor)
+  const currBandGen = probeEpochMarkers(dir, cacheKey, floor.currFloor)
+  if (currBandGen === undefined) return
   if (currBandGen > floor.currFloor) {
     return { activeGen: currBandGen, currFloor: floor.currFloor }
   }
 
   if (isPrevFloorActive(floor, Date.now())) {
-    const prevBandGen = findMaxEpochMarker(entries, cacheKey, floor.prevFloor, floor.currFloor)
+    const prevBandGen = probeEpochMarkers(dir, cacheKey, floor.prevFloor, floor.currFloor)
+    if (prevBandGen === undefined) return
     return {
       activeGen: floor.currFloor,
       fallbackGen: prevBandGen,
@@ -1337,7 +1719,7 @@ function pruneStaleTakeoverMarker (dir, name, filePath) {
  */
 function retireObsoleteEpochMarkers (dir, entries, removedNames, now) {
   if (!entries.some(name => !removedNames.has(name) && parseEpochMarkerFilename(name) !== undefined)) {
-    return
+    return 'noop'
   }
 
   const allActiveKeys = new Set()
@@ -1345,12 +1727,17 @@ function retireObsoleteEpochMarkers (dir, entries, removedNames, now) {
   const markersByKey = new Map()
   let hasActiveSubFloorLock = false
 
-  const floor = readDirFloor(dir)
-  if (!floor) return
+  const floor = readDirFloorFromScan(dir, entries)
+  if (!floor) return 'noop'
   let maxDirGen = floor.currFloor
 
   for (const name of entries) {
-    if (!name.startsWith('dd-') || parseEpochStepFilename(name) !== undefined || removedNames.has(name)) {
+    if (
+      !name.startsWith('dd-') ||
+      name === EPOCH_HEAD_FILENAME ||
+      parseEpochStepFilename(name) !== undefined ||
+      removedNames.has(name)
+    ) {
       continue
     }
     const marker = parseEpochMarkerFilename(name)
@@ -1376,7 +1763,7 @@ function retireObsoleteEpochMarkers (dir, entries, removedNames, now) {
     }
   }
 
-  if (markersByKey.size === 0) return
+  if (markersByKey.size === 0) return 'noop'
 
   const prevGraceClosed = floor.rotatedAt === 0 || now - floor.rotatedAt > MAX_CACHE_FILE_AGE_MS + MAX_CLOCK_SKEW_MS
   const canBumpFloor = prevGraceClosed && !hasActiveSubFloorLock
@@ -1461,8 +1848,16 @@ function retireObsoleteEpochMarkers (dir, entries, removedNames, now) {
     }
   }
 
-  for (const entry of immediate) {
-    unlinkObsoleteMarkers(entry, floor.currFloor)
+  if (
+    immediate.length > 0 &&
+    (
+      floor.currFloor <= 0 ||
+      ensureEpochStepFloorMarker(dir, floor.step, floor.currFloor, floor.prevFloor, floor.rotatedAt)
+    )
+  ) {
+    for (const entry of immediate) {
+      unlinkObsoleteMarkers(entry, floor.currFloor)
+    }
   }
 
   if (
@@ -1471,18 +1866,19 @@ function retireObsoleteEpochMarkers (dir, entries, removedNames, now) {
     floor.nextStep > Number.MAX_SAFE_INTEGER ||
     maxDirGen >= Number.MAX_SAFE_INTEGER
   ) {
-    return
+    return 'noop'
   }
 
   const newCurrFloor = maxDirGen + 1
   const committed = commitDirFloorStep(dir, floor.nextStep, newCurrFloor, floor.currFloor, now)
-  if (!committed) return
+  if (!committed) return 'failed'
 
   for (const entry of needsBump) {
     if (entry.maxGen < committed.currFloor) {
       unlinkObsoleteMarkers(entry, committed.currFloor)
     }
   }
+  return 'committed'
 }
 
 /**
@@ -1504,6 +1900,7 @@ function pruneCacheDir (dir) {
     const prunableEntries = entries.filter(
       name => (
         name.startsWith('dd-') &&
+        name !== EPOCH_HEAD_FILENAME &&
         parseEpochStepFilename(name) === undefined &&
         !parseEpochMarkerFilename(name)
       )
@@ -1556,8 +1953,12 @@ function pruneCacheDir (dir) {
         // Ignore concurrent removals or stat errors
       }
     }
-    retireObsoleteEpochMarkers(dir, entries, removedNames, now)
-    sealAbandonedEpochStep(dir)
+    const rotationResult = retireObsoleteEpochMarkers(dir, entries, removedNames, now)
+    if (rotationResult === 'noop') {
+      sealAbandonedEpochStep(dir, entries)
+    } else if (rotationResult === 'failed') {
+      sealAbandonedEpochStep(dir)
+    }
   } catch {
     // Best-effort cleanup
   }
