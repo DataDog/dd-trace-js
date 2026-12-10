@@ -129,7 +129,10 @@ function evaluateToolCall (ctx) {
   if (isObject) sent = text === undefined ? undefined : JSON.parse(text)
   text ??= ''
   if (sent !== null && typeof sent === 'object' && ctx.transportInfo.type === 'in_process') restoreDates(sent, args)
-  ctx.arguments[0] = { ...params, arguments: sent }
+  const checked = { ...params, arguments: sent }
+  // A toJSON of the params would make the JSON transports write other params than the checked ones.
+  if (Object.hasOwn(checked, 'toJSON')) delete checked.toJSON
+  ctx.arguments[0] = checked
 
   // No model call ID exists for a direct call, so the call gets a local ID.
   /** @type {{ id: string, function: { name: string, arguments: string }, mcp?: { server_id: string } }} */
