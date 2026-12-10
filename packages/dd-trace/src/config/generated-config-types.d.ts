@@ -7,7 +7,9 @@ export interface GeneratedConfig {
   _DD_TEST_PARALLELIZATION_METADATA_FILE: string | undefined;
   _DD_TRACE_METRICS_OTEL_FLUSH_INTERVAL: number;
   agent: {
+    DD_AGENT_HOST: string;
     DD_SITE: string;
+    DD_TRACE_AGENT_PORT: string | number;
     DD_TRACE_AGENT_PROTOCOL_VERSION: string;
     DD_TRACE_AGENT_URL: URL;
   };
@@ -23,7 +25,6 @@ export interface GeneratedConfig {
     DD_AI_GUARD_REDACTION_ENABLED: boolean;
     DD_AI_GUARD_TIMEOUT: number;
   };
-  apmTracingEnabled: boolean;
   appsec: {
     DD_API_SECURITY_DOWNSTREAM_BODY_ANALYSIS_SAMPLE_RATE: number;
     DD_API_SECURITY_ENABLED: boolean;
@@ -60,20 +61,18 @@ export interface GeneratedConfig {
     DD_TRACE_BAGGAGE_TAG_KEYS: string[];
     DD_TRACE_LEGACY_BAGGAGE_ENABLED: boolean;
   };
-  clientIpEnabled: boolean;
-  clientIpHeader: string | undefined;
+  clientIp: {
+    DD_TRACE_CLIENT_IP_ENABLED: boolean;
+    DD_TRACE_CLIENT_IP_HEADER: string | undefined;
+  };
   cloudPayloadTagging: {
-    maxDepth: number;
-    request: string[] | undefined;
-    response: string[] | undefined;
+    DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH: number;
+    DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING: string[] | undefined;
+    DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING: string[] | undefined;
   };
   codeOriginForSpans: {
-    enabled: boolean;
-    experimental: {
-      exit_spans: {
-        enabled: boolean;
-      };
-    };
+    DD_CODE_ORIGIN_FOR_SPANS_ENABLED: boolean;
+    DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: boolean;
   };
   dataStreams: {
     DD_DATA_STREAMS_ENABLED: boolean;
@@ -461,7 +460,6 @@ export interface GeneratedConfig {
     DD_TRACE_FLUSH_INTERVAL: number;
     DD_TRACE_PARTIAL_FLUSH_MIN_SPANS: number;
   };
-  hostname: string;
   iast: {
     DD_IAST_DB_ROWS_TO_TAINT: number;
     DD_IAST_DEDUPLICATION_ENABLED: boolean;
@@ -476,7 +474,6 @@ export interface GeneratedConfig {
     DD_IAST_STACK_TRACE_ENABLED: boolean;
     DD_IAST_TELEMETRY_VERBOSITY: string;
   };
-  inferredProxyServicesEnabled: boolean;
   lambda: {
     DD_API_KEY_SECRET_ARN: string | undefined;
     DD_CAPTURE_LAMBDA_PAYLOAD: boolean;
@@ -506,7 +503,10 @@ export interface GeneratedConfig {
     DD_LLMOBS_PROJECT_NAME: string | undefined;
     DD_LLMOBS_SAMPLE_RATE: number;
   };
-  logLevel: "debug" | "info" | "warn" | "error";
+  logging: {
+    DD_TRACE_LOG_LEVEL: "debug" | "info" | "warn" | "error";
+    DD_TRACE_STARTUP_LOGS: boolean;
+  };
   mcp: {
     DD_MCP_CAPTURE_INTENT: boolean | undefined;
     DD_MCP_DISTRIBUTED_TRACING: boolean;
@@ -554,7 +554,6 @@ export interface GeneratedConfig {
   OTEL_TRACES_SAMPLER: "always_on" | "always_off" | "traceidratio" | "parentbased_always_on" | "parentbased_always_off" | "parentbased_traceidratio";
   OTEL_TRACES_SAMPLER_ARG: number | undefined;
   OTEL_TRACES_SPAN_METRICS_ENABLED: boolean | undefined;
-  port: string | number;
   profiling: {
     DD_PROFILING_ENABLED: 'true' | 'false' | 'auto';
   };
@@ -564,8 +563,8 @@ export interface GeneratedConfig {
     DD_TRACE_PROPAGATION_STYLE_INJECT: string[];
   };
   remoteConfig: {
+    DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: number;
     DD_REMOTE_CONFIGURATION_ENABLED: boolean;
-    pollInterval: number;
   };
   rum: {
     DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: boolean;
@@ -589,7 +588,6 @@ export interface GeneratedConfig {
     DD_TAGS: Record<string, string>;
     DD_VERSION: string | undefined;
   };
-  startupLogs: boolean;
   stats: {
     DD_TRACE_STATS_COMPUTATION_ENABLED: boolean;
   };
@@ -640,10 +638,12 @@ export interface GeneratedConfig {
     DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: boolean;
   };
   tracing: {
+    DD_APM_TRACING_ENABLED: boolean;
     DD_LOGS_INJECTION: boolean;
     DD_SERVICE_MAPPING: Record<string, string>;
     DD_TRACE_EXPERIMENTAL_EXPORTER: string;
     DD_TRACE_HEADER_TAGS: string[];
+    DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED: boolean;
     DD_TRACE_MIDDLEWARE_TRACING_ENABLED: boolean;
     DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: boolean;
     DD_TRACE_PEER_SERVICE_MAPPING: Record<string, string>;

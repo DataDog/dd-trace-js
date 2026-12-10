@@ -616,7 +616,7 @@ describe('TextMapPropagator', () => {
       const spanContext = createContext({
         tracestate: TraceState.fromString('other=value,dd=s:1'),
       })
-      config.apmTracingEnabled = false
+      config.tracing.DD_APM_TRACING_ENABLED = false
       config.propagation.DD_TRACE_PROPAGATION_STYLE_INJECT = ['tracecontext']
 
       propagator.inject(spanContext, carrier)

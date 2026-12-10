@@ -105,7 +105,9 @@ describe('RemoteConfig', () => {
         DD_ENV: 'serviceEnv',
         DD_VERSION: 'appVersion',
       },
-      remoteConfig: { pollInterval: 5 },
+      remoteConfig: {
+        DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: 5,
+      },
     }
 
     rc = new RemoteConfig(config)
@@ -1257,7 +1259,7 @@ describe('RemoteConfig', () => {
           DD_ENV: 'serviceEnv',
           DD_VERSION: 'appVersion',
         },
-        remoteConfig: { pollInterval: 5 },
+        remoteConfig: { DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: 5 },
       }
       const rcInstance = new RemoteConfigWithId(rcConfig)
       assert.deepStrictEqual(rcInstance.state.client.client_tracer.tags, [
@@ -1285,7 +1287,7 @@ describe('RemoteConfig', () => {
           DD_ENV: 'serviceEnv',
           DD_VERSION: 'appVersion',
         },
-        remoteConfig: { pollInterval: 5 },
+        remoteConfig: { DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: 5 },
       }
       const rcInstance = new RemoteConfigWithId(rcConfig)
       assert.strictEqual(rcInstance.state.client.id, '1234-5678')
@@ -1304,7 +1306,7 @@ describe('RemoteConfig', () => {
           DD_ENV: 'serviceEnv',
           DD_VERSION: 'appVersion',
         },
-        remoteConfig: { pollInterval: 5 },
+        remoteConfig: { DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: 5 },
       }
       refreshIdentity(rcConfig)
 

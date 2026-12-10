@@ -88,7 +88,7 @@ describe('flag evaluation worker producer', () => {
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       serviceIdentity: { DD_SERVICE: 'test' },
       debug: true,
-      logLevel: 'error',
+      logging: { DD_TRACE_LOG_LEVEL: 'error' },
       logger: { debug () {}, error () {} },
     })
     writer.setEnabled(true)

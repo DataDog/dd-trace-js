@@ -54,6 +54,23 @@ describe('API Security Sampler', () => {
     clock.restore()
   })
 
+  /**
+   * @param {object} [options]
+   * @param {number} [options.delay]
+   * @param {boolean} [options.apmTracingEnabled]
+   */
+  function configureSampler ({ delay = 30, apmTracingEnabled = true } = {}) {
+    apiSecuritySampler.configure({
+      appsec: {
+        DD_API_SECURITY_ENABLED: true,
+        DD_API_SECURITY_SAMPLE_DELAY: delay,
+      },
+      tracing: {
+        DD_APM_TRACING_ENABLED: apmTracingEnabled,
+      },
+    })
+  }
+
   it('should return SKIP if not enabled', () => {
     apiSecuritySampler.disable()
     assert.strictEqual(apiSecuritySampler.sampleRequest({}, {}), SamplingDecision.SKIP)
@@ -81,7 +98,7 @@ describe('API Security Sampler', () => {
 
   describe('with TTLCache', () => {
     beforeEach(() => {
-      apiSecuritySampler.configure({ appsec: { DD_API_SECURITY_ENABLED: true, DD_API_SECURITY_SAMPLE_DELAY: 30 } })
+      configureSampler()
     })
 
     it('should not sample before 30 seconds', () => {
@@ -157,7 +174,7 @@ describe('API Security Sampler', () => {
 
   describe('with NoopTTLCache', () => {
     beforeEach(() => {
-      apiSecuritySampler.configure({ appsec: { DD_API_SECURITY_ENABLED: true, DD_API_SECURITY_SAMPLE_DELAY: 0 } })
+      configureSampler({ delay: 0 })
     })
 
     it('should always return SAMPLE for sampleRequest', () => {
@@ -205,7 +222,7 @@ describe('API Security Sampler', () => {
 
   describe('MISSING_ROUTE decision', () => {
     beforeEach(() => {
-      apiSecuritySampler.configure({ appsec: { DD_API_SECURITY_ENABLED: true, DD_API_SECURITY_SAMPLE_DELAY: 30 } })
+      configureSampler()
     })
 
     it('returns MISSING_ROUTE when there is no route and status is not 404 and response is not blocked', () => {
@@ -258,13 +275,7 @@ describe('API Security Sampler', () => {
         },
       })
       SamplingDecision = apiSecuritySampler.SamplingDecision
-      apiSecuritySampler.configure({
-        appsec: {
-          DD_API_SECURITY_ENABLED: true,
-          DD_API_SECURITY_SAMPLE_DELAY: 30,
-        },
-        apmTracingEnabled: false,
-      })
+      configureSampler({ apmTracingEnabled: false })
     })
 
     it('should keep trace with ASM product when in standalone mode', () => {
@@ -283,7 +294,7 @@ describe('API Security Sampler', () => {
 
   describe('http.endpoint fallback', () => {
     beforeEach(() => {
-      apiSecuritySampler.configure({ appsec: { DD_API_SECURITY_ENABLED: true, DD_API_SECURITY_SAMPLE_DELAY: 30 } })
+      configureSampler()
     })
 
     function makeSpan (tags) {
@@ -379,7 +390,7 @@ describe('API Security Sampler', () => {
 
   describe('sampleRequest fast paths', () => {
     beforeEach(() => {
-      apiSecuritySampler.configure({ appsec: { DD_API_SECURITY_ENABLED: true, DD_API_SECURITY_SAMPLE_DELAY: 30 } })
+      configureSampler()
     })
 
     it('does not resolve the route nor the blocked flag on a rejected trace', () => {
@@ -421,7 +432,7 @@ describe('API Security Sampler', () => {
     const request = { method: 'GET', statusCode: 200, route: '/users/:id' }
 
     beforeEach(() => {
-      apiSecuritySampler.configure({ appsec: { DD_API_SECURITY_ENABLED: true, DD_API_SECURITY_SAMPLE_DELAY: 30 } })
+      configureSampler()
     })
 
     it('does not touch the Node HTTP transport', () => {
@@ -609,10 +620,7 @@ describe('API Security Sampler', () => {
           '../../standalone/product': { ASM: 'asm' },
         })
         SamplingDecision = apiSecuritySampler.SamplingDecision
-        apiSecuritySampler.configure({
-          appsec: { DD_API_SECURITY_ENABLED: true, DD_API_SECURITY_SAMPLE_DELAY: 30 },
-          apmTracingEnabled: false,
-        })
+        configureSampler({ apmTracingEnabled: false })
       })
 
       it('keeps the trace and ignores a rejected priority', () => {

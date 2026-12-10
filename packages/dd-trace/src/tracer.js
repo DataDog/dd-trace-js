@@ -41,7 +41,7 @@ class DatadogTracer extends Tracer {
     // Curated frameworks (e.g. Next.js) silently no-op when loaded first and their users enable
     // no logging (#5430 / #5432), so surface those unconditionally.
     flushFrameworkWarnings(logDiagnostic)
-    if (config.startupLogs) {
+    if (config.logging.DD_TRACE_STARTUP_LOGS) {
       flushLoadOrderWarnings(logDiagnostic)
     }
 

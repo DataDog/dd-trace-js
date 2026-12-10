@@ -13,7 +13,7 @@ const extractCh = channel('dd-trace:span:extract')
 function configure (config) {
   if (extractCh.hasSubscribers) extractCh.unsubscribe(onSpanExtract)
 
-  if (config.apmTracingEnabled !== false) return
+  if (config.tracing.DD_APM_TRACING_ENABLED !== false) return
 
   extractCh.subscribe(onSpanExtract)
 

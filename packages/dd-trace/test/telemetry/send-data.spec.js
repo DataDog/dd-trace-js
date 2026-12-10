@@ -30,9 +30,10 @@ describe('sendData', () => {
 
   it('sends telemetry to the agent using hostname and port', () => {
     sendDataModule.sendData({
-      agent: {},
-      hostname: '',
-      port: '12345',
+      agent: {
+        DD_AGENT_HOST: '',
+        DD_TRACE_AGENT_PORT: '12345',
+      },
       serviceIdentity: { DD_TAGS: { 'runtime-id': '123' } },
       tracing,
     }, application, host, 'req-type')

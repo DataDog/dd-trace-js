@@ -415,16 +415,16 @@ class Config extends ConfigBase {
 
     if (this.agent.DD_TRACE_AGENT_URL ||
         os.type() !== 'Windows_NT' &&
-        !trackedConfigOrigins.has('hostname') &&
-        !trackedConfigOrigins.has('port') &&
+        !trackedConfigOrigins.has('agent.DD_AGENT_HOST') &&
+        !trackedConfigOrigins.has('agent.DD_TRACE_AGENT_PORT') &&
         fs.existsSync('/var/run/datadog/apm.socket')) {
       setAndTrack(this, 'agent.DD_TRACE_AGENT_URL',
         new URL(this.agent.DD_TRACE_AGENT_URL || 'unix:///var/run/datadog/apm.socket'))
     } else {
       setAndTrack(this, 'agent.DD_TRACE_AGENT_URL', new URL(format({
         protocol: 'http:',
-        hostname: this.hostname,
-        port: this.port,
+        hostname: this.agent.DD_AGENT_HOST,
+        port: this.agent.DD_TRACE_AGENT_PORT,
       })))
     }
 
@@ -433,7 +433,7 @@ class Config extends ConfigBase {
       this.serviceIdentity.DD_TAGS[ORIGIN_KEY] = 'ciapp-test'
     }
     // Compute OTLP logs and metrics URLs to send payloads to the active Datadog Agent
-    const agentHostname = this.hostname || this.agent.DD_TRACE_AGENT_URL.hostname
+    const agentHostname = this.agent.DD_AGENT_HOST || this.agent.DD_TRACE_AGENT_URL.hostname
 
     if (!trackedConfigOrigins.has('dogstatsd.DD_DOGSTATSD_HOST')) {
       setAndTrack(this, 'dogstatsd.DD_DOGSTATSD_HOST', agentHostname)
@@ -485,7 +485,7 @@ class Config extends ConfigBase {
       setAndTrack(this, 'DD_TRACE_OTEL_CTX_ENABLED', true)
     }
 
-    if (!this.apmTracingEnabled) {
+    if (!this.tracing.DD_APM_TRACING_ENABLED) {
       setAndTrack(this, 'stats.DD_TRACE_STATS_COMPUTATION_ENABLED', false)
     } else if (!trackedConfigOrigins.has('stats.DD_TRACE_STATS_COMPUTATION_ENABLED')) {
       setAndTrack(this, 'stats.DD_TRACE_STATS_COMPUTATION_ENABLED', getIsGCPFunction() || getIsAzureFunction())
@@ -520,15 +520,16 @@ class Config extends ConfigBase {
       setAndTrack(this, 'lambda.DD_LAMBDA_FIPS_MODE', true)
     }
 
-    if (!trackedConfigOrigins.has('apmTracingEnabled') &&
+    if (!trackedConfigOrigins.has('tracing.DD_APM_TRACING_ENABLED') &&
         trackedConfigOrigins.has('appsec.DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED')) {
-      setAndTrack(this, 'apmTracingEnabled', !this.appsec.DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED)
+      setAndTrack(this, 'tracing.DD_APM_TRACING_ENABLED', !this.appsec.DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED)
     }
 
-    if (this.cloudPayloadTagging?.request || this.cloudPayloadTagging?.response) {
+    if (this.cloudPayloadTagging?.DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING ||
+        this.cloudPayloadTagging?.DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING) {
       setAndTrack(this, 'cloudPayloadTagging.rules', appendRules(
-        this.cloudPayloadTagging.request,
-        this.cloudPayloadTagging.response
+        this.cloudPayloadTagging.DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING,
+        this.cloudPayloadTagging.DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING
       ))
     }
 
@@ -956,7 +957,8 @@ class Config extends ConfigBase {
     const current = get(this, name)
     if (!current || current === value) return
 
-    if (this.startupLogs && trackedConfigOrigins.has(name) && !this.#explainedDeactivations.has(name)) {
+    if (this.logging.DD_TRACE_STARTUP_LOGS &&
+        trackedConfigOrigins.has(name) && !this.#explainedDeactivations.has(name)) {
       this.#explainedDeactivations.add(name)
       // `log.warn` only prints with debug logging enabled, so write the diagnostic like the startup logs do
       warn(`DATADOG TRACER DIAGNOSTIC - ${reason}`)
@@ -1025,7 +1027,7 @@ function warnWrongOtelSettings () {
   // differs from the variable name. The first equivalent tags `otel.env.invalid`.
   for (const [otelEnvVar, ddEnvVars, key = otelEnvVar] of /** @type {Array<[string, string[], string?]>} */ ([
     // eslint-disable-next-line eslint-rules/eslint-env-aliases
-    ['OTEL_LOG_LEVEL', ['DD_TRACE_LOG_LEVEL'], 'logLevel'],
+    ['OTEL_LOG_LEVEL', ['DD_TRACE_LOG_LEVEL'], 'logging.DD_TRACE_LOG_LEVEL'],
     ['OTEL_PROPAGATORS', ['DD_TRACE_PROPAGATION_STYLE']],
     // eslint-disable-next-line eslint-rules/eslint-env-aliases
     ['OTEL_SERVICE_NAME', ['DD_SERVICE'], 'serviceIdentity.DD_SERVICE'],
