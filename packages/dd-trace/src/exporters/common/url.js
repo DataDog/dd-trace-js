@@ -90,7 +90,7 @@ function normalizeSite (site) {
  * A Windows named pipe (`unix://./pipe/<name>`) parses the `.` as the URL
  * authority, dropping it from the path. Fold it back so the socket path stays
  * `//./pipe/<name>`; otherwise it collapses to `/pipe/<name>` and misses the
- * pipe. Exporters receive `config.url` as a URL object, so this must run for
+ * pipe. Exporters receive the Agent URL as a URL object, so this must run for
  * both string and object input.
  *
  * @param {string|URL|object} urlObjOrString

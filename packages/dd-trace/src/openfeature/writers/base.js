@@ -14,9 +14,8 @@ const EVP_ORIGIN_HEADERS = {
  * @typedef {object} BaseFFEWriterOptions
  * @property {number} [interval] - Flush interval in milliseconds
  * @property {number} [timeout] - Request timeout in milliseconds
- * @property {object} config - Tracer configuration object
  * @property {string} endpoint - API endpoint path
- * @property {URL} [agentUrl] - Initial delivery URL
+ * @property {URL} agentUrl - Initial delivery URL
  * @property {number} [payloadSizeLimit] - Maximum payload size in bytes
  * @property {number} [eventSizeLimit] - Maximum individual event size in bytes
  * @property {object} [headers] - Additional HTTP headers
@@ -86,7 +85,7 @@ class BaseFFEWriter {
    * @param {BaseFFEWriterOptions} options - Writer configuration options
    */
   constructor ({
-    interval, timeout, config, endpoint, agentUrl, payloadSizeLimit, eventSizeLimit, headers, formatError,
+    interval, timeout, endpoint, agentUrl, payloadSizeLimit, eventSizeLimit, headers, formatError,
   }) {
     this.#formatError = formatError
     this._interval = interval ?? 1000
@@ -96,9 +95,8 @@ class BaseFFEWriter {
     this._bufferLimit = 1000
     this._bufferSize = 0
 
-    this._config = config
     this._endpoint = endpoint
-    this._baseUrl = agentUrl ?? config.url
+    this._baseUrl = agentUrl
     this._payloadSizeLimit = payloadSizeLimit
     this._eventSizeLimit = eventSizeLimit
     this._headers = headers || {}

@@ -3,6 +3,7 @@
 const { createServer } = require('node:http')
 
 globalThis[Symbol.for('dd-trace')] = { beforeExitHandlers: new Set() }
+const getConfig = require('dd-trace/packages/dd-trace/src/config')
 const Writer = require('dd-trace/packages/dd-trace/src/openfeature/writers/flag-evaluations')
 let writer
 const server = createServer((req, res) => {
@@ -18,7 +19,7 @@ const server = createServer((req, res) => {
 })
 server.listen(0, '127.0.0.1', () => {
   const url = new URL('http://127.0.0.1:' + server.address().port)
-  writer = new Writer({ url, service: 'pnp-worker-test' })
+  writer = new Writer(getConfig({ url: url.href, service: 'pnp-worker-test' }))
   writer.setEnabled(true, { url, basePath: '' })
   writer.enqueue({ flagKey: 'flag', timestamp: 100, targetingKey: 'private-pnp-target' })
   writer.flush()

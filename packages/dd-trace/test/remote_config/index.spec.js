@@ -93,8 +93,7 @@ describe('RemoteConfig', () => {
     config = {
       DD_AGENTLESS_ENABLED: false,
       DD_API_KEY: 'api-key',
-      url: new URL('http://127.0.0.1:1337'),
-      hostname: 'host',
+      agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
       site: 'datadoghq.com',
       tags: {
         'runtime-id': 'runtimeId',
@@ -1249,7 +1248,7 @@ describe('RemoteConfig', () => {
 
     it('should rebuild client_tracer.tags to reflect the refreshed _dd.rc.client_id', () => {
       const rcConfig = {
-        url: new URL('http://127.0.0.1:1337'),
+        agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
         tags: { 'runtime-id': 'runtimeId', '_dd.rc.client_id': 'old-client-id' },
         service: 'serviceName',
         env: 'serviceEnv',
@@ -1275,7 +1274,7 @@ describe('RemoteConfig', () => {
 
     it('should set clientId to the value returned by uuid after a client exists', () => {
       const rcConfig = {
-        url: new URL('http://127.0.0.1:1337'),
+        agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
         tags: { 'runtime-id': 'runtimeId', '_dd.rc.client_id': 'old' },
         service: 'serviceName',
         env: 'serviceEnv',
@@ -1290,9 +1289,9 @@ describe('RemoteConfig', () => {
       assert.strictEqual(rcConfig.tags['_dd.rc.client_id'], 'new-client-id-uuid')
     })
 
-    it('should not add config.tags[_dd.rc.client_id] before a client exists', () => {
+    it('should not add DD_TAGS[_dd.rc.client_id] before a client exists', () => {
       const rcConfig = {
-        url: new URL('http://127.0.0.1:1337'),
+        agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
         tags: { 'runtime-id': 'runtimeId' },
         service: 'serviceName',
         env: 'serviceEnv',

@@ -342,7 +342,7 @@ function detectDebuggerEndpoint (config, cb) {
 
   log.debug('[debugger] Detecting available debugger endpoints...')
 
-  fetchAgentInfo(/** @type {URL} */ (config.url), (err, agentInfo) => {
+  fetchAgentInfo(/** @type {URL} */ (config.agent.DD_TRACE_AGENT_URL), (err, agentInfo) => {
     if (err) {
       log.warn('[debugger] Failed to query agent %s endpoint, falling back to %s',
         DEBUGGER_INPUT_V2,
