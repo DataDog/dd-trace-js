@@ -161,7 +161,7 @@ class Span extends BridgeSpanBase {
         // defaults, mirroring the native path in opentracing/tracer.js. The
         // explicit service/resource/span.kind below take precedence, and any
         // user-set OTel attributes applied via setAttributes() still win.
-        ..._tracer._config.tags,
+        ..._tracer._config.serviceIdentity.DD_TAGS,
         [SERVICE_NAME]: _tracer._service,
         [RESOURCE_NAME]: spanName,
         [SPAN_KIND]: spanKindNames[kind],

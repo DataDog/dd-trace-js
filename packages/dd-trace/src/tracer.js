@@ -59,7 +59,7 @@ class DatadogTracer extends Tracer {
   }
 
   configure (config) {
-    this._prioritySampler.configure(config.env, config.sampling, config)
+    this._prioritySampler.configure(config.serviceIdentity.DD_ENV, config.sampling, config)
     this.#configureDataStreams(config.dataStreams.DD_DATA_STREAMS_ENABLED)
   }
 

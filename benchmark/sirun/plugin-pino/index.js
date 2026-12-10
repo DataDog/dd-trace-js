@@ -21,7 +21,7 @@ const config = {
   service,
   version,
   env,
-  serviceIdentity: { DD_SERVICE: service },
+  serviceIdentity: { DD_SERVICE: service, DD_VERSION: version, DD_ENV: env },
   traceId: {
     DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
     DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,

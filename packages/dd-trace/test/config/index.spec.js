@@ -508,15 +508,17 @@ describe('Config', () => {
 
     assertObjectContains(config, {
       debug: false,
-      serviceIdentity: { DD_SERVICE: 'service' },
+      serviceIdentity: {
+        DD_SERVICE: 'service',
+        DD_TAGS: {
+          foo: 'bar',
+          baz: 'qux',
+        },
+      },
       logLevel: 'error',
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: true,
-      },
-      tags: {
-        foo: 'bar',
-        baz: 'qux',
       },
       propagation: {
         DD_TRACE_PROPAGATION_STYLE_INJECT: ['b3', 'tracecontext'],
@@ -685,15 +687,17 @@ describe('Config', () => {
 
     assertObjectContains(config, {
       debug: true,
-      serviceIdentity: { DD_SERVICE: 'otel_service' },
+      serviceIdentity: {
+        DD_SERVICE: 'otel_service',
+        DD_TAGS: {
+          foo: 'bar1',
+          baz: 'qux1',
+        },
+      },
       logLevel: 'debug',
       sampling: { DD_TRACE_SAMPLE_RATE: 0.1 },
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: false,
-      },
-      tags: {
-        foo: 'bar1',
-        baz: 'qux1',
       },
       propagation: {
         DD_TRACE_PROPAGATION_STYLE_INJECT: ['b3', 'datadog'],
@@ -1634,16 +1638,18 @@ describe('Config', () => {
       const config = getConfig()
 
       assertObjectContains(config, {
-        env: 'legacy',
-        serviceIdentity: { DD_SERVICE: 'test2' },
-        version: '5',
-        tags: {
-          foo: 'bar1',
-          baz: 'qux1',
+        serviceIdentity: {
+          DD_ENV: 'legacy',
+          DD_SERVICE: 'test2',
+          DD_VERSION: '5',
+          DD_TAGS: {
+            foo: 'bar1',
+            baz: 'qux1',
+          },
         },
       })
-      assert.ok(!Object.hasOwn(config.tags, 'deployment.environment'))
-      assert.ok(!Object.hasOwn(config.tags, 'deployment.environment.name'))
+      assert.ok(!Object.hasOwn(config.serviceIdentity.DD_TAGS, 'deployment.environment'))
+      assert.ok(!Object.hasOwn(config.serviceIdentity.DD_TAGS, 'deployment.environment.name'))
     })
 
     it('maps deployment.environment.name', () => {
@@ -1653,16 +1659,18 @@ describe('Config', () => {
       const config = getConfig()
 
       assertObjectContains(config, {
-        env: 'stable',
-        serviceIdentity: { DD_SERVICE: 'test2' },
-        version: '5',
-        tags: {
-          foo: 'bar1',
-          baz: 'qux1',
+        serviceIdentity: {
+          DD_ENV: 'stable',
+          DD_SERVICE: 'test2',
+          DD_VERSION: '5',
+          DD_TAGS: {
+            foo: 'bar1',
+            baz: 'qux1',
+          },
         },
       })
-      assert.ok(!Object.hasOwn(config.tags, 'deployment.environment'))
-      assert.ok(!Object.hasOwn(config.tags, 'deployment.environment.name'))
+      assert.ok(!Object.hasOwn(config.serviceIdentity.DD_TAGS, 'deployment.environment'))
+      assert.ok(!Object.hasOwn(config.serviceIdentity.DD_TAGS, 'deployment.environment.name'))
     })
 
     it('prefers deployment.environment.name when it precedes deployment.environment', () => {
@@ -1673,16 +1681,18 @@ describe('Config', () => {
       const config = getConfig()
 
       assertObjectContains(config, {
-        env: 'stable',
-        serviceIdentity: { DD_SERVICE: 'test2' },
-        version: '5',
-        tags: {
-          foo: 'bar1',
-          baz: 'qux1',
+        serviceIdentity: {
+          DD_ENV: 'stable',
+          DD_SERVICE: 'test2',
+          DD_VERSION: '5',
+          DD_TAGS: {
+            foo: 'bar1',
+            baz: 'qux1',
+          },
         },
       })
-      assert.ok(!Object.hasOwn(config.tags, 'deployment.environment'))
-      assert.ok(!Object.hasOwn(config.tags, 'deployment.environment.name'))
+      assert.ok(!Object.hasOwn(config.serviceIdentity.DD_TAGS, 'deployment.environment'))
+      assert.ok(!Object.hasOwn(config.serviceIdentity.DD_TAGS, 'deployment.environment.name'))
     })
 
     it('prefers deployment.environment.name when it follows deployment.environment', () => {
@@ -1693,16 +1703,18 @@ describe('Config', () => {
       const config = getConfig()
 
       assertObjectContains(config, {
-        env: 'stable',
-        serviceIdentity: { DD_SERVICE: 'test2' },
-        version: '5',
-        tags: {
-          foo: 'bar1',
-          baz: 'qux1',
+        serviceIdentity: {
+          DD_ENV: 'stable',
+          DD_SERVICE: 'test2',
+          DD_VERSION: '5',
+          DD_TAGS: {
+            foo: 'bar1',
+            baz: 'qux1',
+          },
         },
       })
-      assert.ok(!Object.hasOwn(config.tags, 'deployment.environment'))
-      assert.ok(!Object.hasOwn(config.tags, 'deployment.environment.name'))
+      assert.ok(!Object.hasOwn(config.serviceIdentity.DD_TAGS, 'deployment.environment'))
+      assert.ok(!Object.hasOwn(config.serviceIdentity.DD_TAGS, 'deployment.environment.name'))
     })
 
     it('percent-decodes resource attribute keys and values', () => {
@@ -1711,10 +1723,12 @@ describe('Config', () => {
       const config = getConfig()
 
       assertObjectContains(config, {
-        serviceIdentity: { DD_SERVICE: 'my service' },
-        tags: {
-          'team.name': 'a=b,c',
-          emoji: '\u{1F680}',
+        serviceIdentity: {
+          DD_SERVICE: 'my service',
+          DD_TAGS: {
+            'team.name': 'a=b,c',
+            emoji: '\u{1F680}',
+          },
         },
       })
     })
@@ -1724,8 +1738,8 @@ describe('Config', () => {
 
       const config = getConfig()
 
-      assert.strictEqual(config.tags['team.name'], 'last')
-      assert.strictEqual(config.tags.value, 'a%2Cb')
+      assert.strictEqual(config.serviceIdentity.DD_TAGS['team.name'], 'last')
+      assert.strictEqual(config.serviceIdentity.DD_TAGS.value, 'a%2Cb')
     })
 
     it('rejects resource attributes when a malformed entry is overwritten', () => {
@@ -1733,7 +1747,7 @@ describe('Config', () => {
 
       const config = getConfig()
 
-      assert.strictEqual(config.tags.team, undefined)
+      assert.strictEqual(config.serviceIdentity.DD_TAGS.team, undefined)
       assert.notStrictEqual(config.serviceIdentity.DD_SERVICE, 'otel-service')
       assert.ok(log.warn.calledWithMatch('Invalid MAP input:'))
     })
@@ -1743,8 +1757,8 @@ describe('Config', () => {
 
       const config = getConfig()
 
-      assert.strictEqual(config.tags.team, '100%')
-      assert.strictEqual(config.tags.value, 'a%2Cb')
+      assert.strictEqual(config.serviceIdentity.DD_TAGS.team, '100%')
+      assert.strictEqual(config.serviceIdentity.DD_TAGS.value, 'a%2Cb')
     })
 
     it('keeps DD_ENV precedence over deployment environment resource attributes', () => {
@@ -1755,14 +1769,15 @@ describe('Config', () => {
       const config = getConfig()
 
       assertObjectContains(config, {
-        serviceIdentity: {},
-        env: 'datadog',
-        tags: {
-          foo: 'bar1',
+        serviceIdentity: {
+          DD_ENV: 'datadog',
+          DD_TAGS: {
+            foo: 'bar1',
+          },
         },
       })
-      assert.ok(!Object.hasOwn(config.tags, 'deployment.environment'))
-      assert.ok(!Object.hasOwn(config.tags, 'deployment.environment.name'))
+      assert.ok(!Object.hasOwn(config.serviceIdentity.DD_TAGS, 'deployment.environment'))
+      assert.ok(!Object.hasOwn(config.serviceIdentity.DD_TAGS, 'deployment.environment.name'))
     })
   })
 
@@ -2361,7 +2376,13 @@ describe('Config', () => {
         DD_DYNAMIC_INSTRUMENTATION_PROBE_FILE: undefined,
         DD_DYNAMIC_INSTRUMENTATION_UPLOAD_INTERVAL_SECONDS: 1,
       },
-      env: undefined,
+      serviceIdentity: {
+        DD_ENV: undefined,
+        DD_TAGS: {
+          service: 'node',
+        },
+        DD_SERVICE: 'node',
+      },
       aiguard: {
         DD_AI_GUARD_BLOCK: true,
         DD_AI_GUARD_ENABLED: false,
@@ -2374,6 +2395,7 @@ describe('Config', () => {
       },
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: false },
       tracing: {
+        DD_TRACE_REPORT_HOSTNAME: false,
         DD_TRACE_EXPERIMENTAL_EXPORTER: '',
         DD_TRACE_MIDDLEWARE_TRACING_ENABLED: true,
         DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0',
@@ -2418,14 +2440,10 @@ describe('Config', () => {
         DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
       },
       DD_TRACE_ENABLED: true,
-      tags: {
-        service: 'node',
-      },
       remoteConfig: {
         DD_REMOTE_CONFIGURATION_ENABLED: true,
         pollInterval: 5,
       },
-      reportHostname: false,
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: false,
         DD_RUNTIME_METRICS_EVENT_LOOP_ENABLED: true,
@@ -2434,7 +2452,6 @@ describe('Config', () => {
       },
       sampling: { DD_TRACE_SAMPLE_RATE: undefined },
       DD_TRACE_SCOPE: undefined,
-      serviceIdentity: { DD_SERVICE: 'node' },
       traceId: {
         DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
@@ -2659,7 +2676,7 @@ describe('Config', () => {
     const config = getConfig()
 
     assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'test')
-    assert.strictEqual(config.tags.service, 'test')
+    assert.strictEqual(config.serviceIdentity.DD_TAGS.service, 'test')
   })
 
   it('should normalize the inferred service name from package.json', () => {
@@ -2668,7 +2685,7 @@ describe('Config', () => {
     const config = getConfig()
 
     assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'scope/my-service')
-    assert.strictEqual(config.tags.service, 'scope/my-service')
+    assert.strictEqual(config.serviceIdentity.DD_TAGS.service, 'scope/my-service')
   })
 
   it('should fall back to "node" when the inferred service name normalizes to empty', () => {
@@ -2677,7 +2694,7 @@ describe('Config', () => {
     const config = getConfig()
 
     assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'node')
-    assert.strictEqual(config.tags.service, 'node')
+    assert.strictEqual(config.serviceIdentity.DD_TAGS.service, 'node')
   })
 
   it('should initialize from the default version', () => {
@@ -2685,8 +2702,8 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.version, '1.2.3')
-    assert.strictEqual(config.tags.version, '1.2.3')
+    assert.strictEqual(config.serviceIdentity.DD_VERSION, '1.2.3')
+    assert.strictEqual(config.serviceIdentity.DD_TAGS.version, '1.2.3')
   })
 
   it('should initialize from environment variables', () => {
@@ -2875,7 +2892,18 @@ describe('Config', () => {
         DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: ['a', 'b', 'c'],
         DD_DYNAMIC_INSTRUMENTATION_UPLOAD_INTERVAL_SECONDS: 0.1,
       },
-      env: 'test',
+      serviceIdentity: {
+        DD_ENV: 'test',
+        DD_SERVICE: 'service',
+        DD_TAGS: {
+          foo: 'bar',
+          baz: 'qux',
+          service: 'service',
+          version: '1.0.0',
+          env: 'test',
+        },
+        DD_VERSION: '1.0.0',
+      },
       aiguard: {
         DD_AI_GUARD_BLOCK: true,
         DD_AI_GUARD_ENABLED: true,
@@ -2888,6 +2916,7 @@ describe('Config', () => {
       },
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: true },
       tracing: {
+        DD_TRACE_REPORT_HOSTNAME: true,
         DD_TRACE_EXPERIMENTAL_EXPORTER: 'log',
         DD_TRACE_MIDDLEWARE_TRACING_ENABLED: false,
         DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v1',
@@ -2923,7 +2952,6 @@ describe('Config', () => {
         DD_REMOTE_CONFIGURATION_ENABLED: false,
         pollInterval: 42,
       },
-      reportHostname: true,
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: true,
         DD_RUNTIME_METRICS_EVENT_LOOP_ENABLED: false,
@@ -2932,21 +2960,12 @@ describe('Config', () => {
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: true,
       },
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
-      serviceIdentity: { DD_SERVICE: 'service' },
-      tags: {
-        foo: 'bar',
-        baz: 'qux',
-        service: 'service',
-        version: '1.0.0',
-        env: 'test',
-      },
       traceId: {
         DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
       },
       DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT: 'restart',
       DD_TRACE_ENABLED: true,
-      version: '1.0.0',
     })
     assert.deepStrictEqual(config.DD_GRPC_CLIENT_ERROR_STATUSES, [3, 13, 400, 401, 402, 403])
     assert.deepStrictEqual(config.DD_GRPC_SERVER_ERROR_STATUSES, [3, 13, 400, 401, 402, 403])
@@ -3095,9 +3114,11 @@ describe('Config', () => {
     let config = getConfig()
 
     assertObjectContains(config, {
-      serviceIdentity: { DD_SERVICE: 'node' },
-      env: '',
-      version: '',
+      serviceIdentity: {
+        DD_SERVICE: 'node',
+        DD_ENV: '',
+        DD_VERSION: '',
+      },
     })
 
     process.env.DD_TAGS = 'service: env: version:'
@@ -3105,9 +3126,11 @@ describe('Config', () => {
     config = getConfig()
 
     assertObjectContains(config, {
-      serviceIdentity: { DD_SERVICE: 'node' },
-      env: '',
-      version: '',
+      serviceIdentity: {
+        DD_SERVICE: 'node',
+        DD_ENV: '',
+        DD_VERSION: '',
+      },
     })
   })
 
@@ -3116,13 +3139,13 @@ describe('Config', () => {
 
     let config = getConfig()
 
-    assertObjectContains(config.tags, { key1: 'value1', key2: 'value2' })
+    assertObjectContains(config.serviceIdentity.DD_TAGS, { key1: 'value1', key2: 'value2' })
 
     process.env.DD_TAGS = 'env:test aKey:aVal bKey:bVal cKey:'
 
     config = getConfig()
 
-    assertObjectContains(config.tags, {
+    assertObjectContains(config.serviceIdentity.DD_TAGS, {
       env: 'test',
       aKey: 'aVal',
       bKey: 'bVal',
@@ -3133,7 +3156,7 @@ describe('Config', () => {
 
     config = getConfig()
 
-    assertObjectContains(config.tags, {
+    assertObjectContains(config.serviceIdentity.DD_TAGS, {
       env: 'test',
       aKey: 'aVal bKey:bVal cKey:',
     })
@@ -3142,13 +3165,13 @@ describe('Config', () => {
 
     config = getConfig()
 
-    assert.strictEqual(config.tags.a, 'b:c:d')
+    assert.strictEqual(config.serviceIdentity.DD_TAGS.a, 'b:c:d')
 
     process.env.DD_TAGS = 'a,1'
 
     config = getConfig()
 
-    assertObjectContains(config.tags, {
+    assertObjectContains(config.serviceIdentity.DD_TAGS, {
       a: '',
       1: '',
     })
@@ -3353,7 +3376,7 @@ describe('Config', () => {
 
     const config = getConfig({ tags: process.env.DD_TRACE_GLOBAL_TAGS })
 
-    assertObjectContains(config.tags, { team: 'checkout', tier: 'backend' })
+    assertObjectContains(config.serviceIdentity.DD_TAGS, { team: 'checkout', tier: 'backend' })
     sinon.assert.calledWithExactly(
       log.warn,
       "Invalid MAP input: 'team:checkout,tier:backend' for tags (source: code), picked default",
@@ -3438,8 +3461,10 @@ describe('Config', () => {
       agent: {
         DD_SITE: 'datadoghq.eu',
       },
-      serviceIdentity: { DD_SERVICE: 'service' },
-      env: 'test',
+      serviceIdentity: {
+        DD_SERVICE: 'service',
+        DD_ENV: 'test',
+      },
     })
   })
 
@@ -3651,7 +3676,17 @@ describe('Config', () => {
         DD_DYNAMIC_INSTRUMENTATION_PROBE_FILE: 'probes.json',
         DD_DYNAMIC_INSTRUMENTATION_UPLOAD_INTERVAL_SECONDS: 0.1,
       },
-      env: 'test',
+      serviceIdentity: {
+        DD_ENV: 'test',
+        DD_SERVICE: 'service',
+        DD_TAGS: {
+          env: 'test',
+          foo: 'bar',
+          service: 'service',
+          version: '0.1.0',
+        },
+        DD_VERSION: '0.1.0',
+      },
       aiguard: {
         DD_AI_GUARD_BLOCK: true,
         DD_AI_GUARD_ENABLED: true,
@@ -3664,6 +3699,7 @@ describe('Config', () => {
       },
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: true },
       tracing: {
+        DD_TRACE_REPORT_HOSTNAME: true,
         DD_TRACE_EXPERIMENTAL_EXPORTER: 'log',
         DD_TRACE_MIDDLEWARE_TRACING_ENABLED: false,
         DD_TRACE_PEER_SERVICE_MAPPING: { d: 'dd' },
@@ -3700,7 +3736,6 @@ describe('Config', () => {
       remoteConfig: {
         pollInterval: 42,
       },
-      reportHostname: true,
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: true,
         DD_RUNTIME_METRICS_EVENT_LOOP_ENABLED: false,
@@ -3708,18 +3743,10 @@ describe('Config', () => {
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: true,
       },
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
-      serviceIdentity: { DD_SERVICE: 'service' },
-      tags: {
-        env: 'test',
-        foo: 'bar',
-        service: 'service',
-        version: '0.1.0',
-      },
       traceId: {
         DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
       },
-      version: '0.1.0',
     })
     assert.deepStrictEqual(
       config.dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_REDACTED_IDENTIFIERS,
@@ -3759,8 +3786,11 @@ describe('Config', () => {
       ],
     })
     assert.deepStrictEqual(config.tracing.DD_SERVICE_MAPPING, { a: 'aa', b: 'bb' })
-    assert.ok(Object.hasOwn(config.tags, 'runtime-id'), `Available keys: ${inspect(Object.keys(config.tags))}`)
-    assert.match(config.tags['runtime-id'], /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
+    assert.ok(
+      Object.hasOwn(config.serviceIdentity.DD_TAGS, 'runtime-id'),
+      `Available keys: ${inspect(Object.keys(config.serviceIdentity.DD_TAGS))}`
+    )
+    assert.match(config.serviceIdentity.DD_TAGS['runtime-id'], /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
     if (DD_MAJOR < 6) {
       assert.deepStrictEqual(
         config.propagation.DD_TRACE_PROPAGATION_STYLE_EXTRACT,
@@ -3903,12 +3933,14 @@ describe('Config', () => {
       agent: {
         DD_SITE: 'datadoghq.eu',
       },
-      serviceIdentity: { DD_SERVICE: 'service' },
-      env: 'test',
+      serviceIdentity: {
+        DD_SERVICE: 'service',
+        DD_ENV: 'test',
+      },
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
     })
     assert.strictEqual(config.logger, logger)
-    assert.strictEqual(config.tags.foo, 'bar')
+    assert.strictEqual(config.serviceIdentity.DD_TAGS.foo, 'bar')
     assertObjectContains(config, {
       flush: {
         DD_TRACE_FLUSH_INTERVAL: 5000,
@@ -4149,7 +4181,7 @@ describe('Config', () => {
     const config = getConfig()
 
     assert.strictEqual(config.hostname, 'agent')
-    assertObjectContains(config.tags, { foo: 'foo', baz: 'qux' })
+    assertObjectContains(config.serviceIdentity.DD_TAGS, { foo: 'foo', baz: 'qux' })
   })
 
   it('should give priority to the options', () => {
@@ -4400,7 +4432,17 @@ describe('Config', () => {
         DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: ['a2', 'b2'],
         DD_DYNAMIC_INSTRUMENTATION_UPLOAD_INTERVAL_SECONDS: 0.2,
       },
-      env: 'development',
+      serviceIdentity: {
+        DD_ENV: 'development',
+        DD_SERVICE: 'test',
+        DD_VERSION: '1.0.0',
+        DD_TAGS: {
+          foo: 'foo',
+          service: 'test',
+          version: '1.0.0',
+          env: 'development',
+        },
+      },
       aiguard: {
         DD_AI_GUARD_BLOCK: true,
         DD_AI_GUARD_ENABLED: true,
@@ -4413,6 +4455,7 @@ describe('Config', () => {
       },
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: false },
       tracing: {
+        DD_TRACE_REPORT_HOSTNAME: false,
         DD_TRACE_EXPERIMENTAL_EXPORTER: 'agent',
         DD_TRACE_MIDDLEWARE_TRACING_ENABLED: true,
         DD_TRACE_PEER_SERVICE_MAPPING: { d: 'dd' },
@@ -4450,22 +4493,13 @@ describe('Config', () => {
       remoteConfig: {
         pollInterval: 42,
       },
-      reportHostname: false,
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: false,
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: false,
       },
-      serviceIdentity: { DD_SERVICE: 'test' },
       traceId: {
         DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: false,
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: false,
-      },
-      version: '1.0.0',
-      tags: {
-        foo: 'foo',
-        service: 'test',
-        version: '1.0.0',
-        env: 'development',
       },
       propagation: {
         DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['abc'],
@@ -4687,8 +4721,10 @@ describe('Config', () => {
     assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent3:7778/')
 
     assertObjectContains(config, {
-      serviceIdentity: { DD_SERVICE: 'test' },
-      env: 'development',
+      serviceIdentity: {
+        DD_SERVICE: 'test',
+        DD_ENV: 'development',
+      },
     })
   })
 
@@ -4701,7 +4737,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assertObjectContains(config.tags, {
+    assertObjectContains(config.serviceIdentity.DD_TAGS, {
       service: 'test',
       env: 'dev',
       version: '1.0.0',
@@ -4719,7 +4755,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assertObjectContains(config.tags, {
+    assertObjectContains(config.serviceIdentity.DD_TAGS, {
       service: 'node',
     })
   })
@@ -4734,9 +4770,11 @@ describe('Config', () => {
     })
 
     assertObjectContains(config, {
-      serviceIdentity: { DD_SERVICE: 'service' },
-      version: '0.1.0',
-      env: 'test',
+      serviceIdentity: {
+        DD_SERVICE: 'service',
+        DD_VERSION: '0.1.0',
+        DD_ENV: 'test',
+      },
     })
   })
 
@@ -4745,7 +4783,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assertObjectContains(config.tags, { foo: 'bar', baz: 'qux' })
+    assertObjectContains(config.serviceIdentity.DD_TAGS, { foo: 'bar', baz: 'qux' })
   })
 
   it('should not transform the lookup parameter', () => {
@@ -6675,9 +6713,11 @@ rules:
 
     it('should remain false when appsec is enabled on Vercel', () => {
       process.env.VERCEL = '1'
+      process.env.VERCEL_PROJECT_ID = 'project-id'
       process.env.DD_APPSEC_ENABLED = 'true'
       const config = getConfig()
       assert.strictEqual(config.DD_TRACE_OTEL_CTX_ENABLED, false)
+      assert.strictEqual(config.serviceIdentity.DD_TAGS['vercel.project_id'], 'project-id')
     })
 
     it('should be enabled on Vercel when DD_TRACE_OTEL_CTX_ENABLED is true', () => {
@@ -7118,7 +7158,7 @@ rules:
     it('should resolve a map env-var-keyed config', () => {
       const config = getConfig({ tags: { foo: 'bar' } })
       config.setRemoteConfig({ DD_TAGS: 'team:backend,region:us' })
-      assertObjectContains(config.tags, {
+      assertObjectContains(config.serviceIdentity.DD_TAGS, {
         // TODO: There's an unrelated bug in the tracer resulting in tags not being merged.
         // foo: 'bar',
         team: 'backend',
@@ -7128,9 +7168,9 @@ rules:
 
     it('should keep runtime-id stable after remote configuration updates tags', () => {
       const config = getConfig()
-      const runtimeId = config.tags['runtime-id']
+      const runtimeId = config.serviceIdentity.DD_TAGS['runtime-id']
       config.setRemoteConfig({ DD_TAGS: 'team:backend' })
-      assert.strictEqual(config.tags['runtime-id'], runtimeId)
+      assert.strictEqual(config.serviceIdentity.DD_TAGS['runtime-id'], runtimeId)
     })
 
     it('should clear RC fields when called with null', () => {
@@ -7630,7 +7670,7 @@ rules:
     it('should enable hostname reporting when agentless is enabled', () => {
       process.env._DD_APM_TRACING_AGENTLESS_ENABLED = 'true'
       const config = getConfig()
-      assert.strictEqual(config.reportHostname, true)
+      assert.strictEqual(config.tracing.DD_TRACE_REPORT_HOSTNAME, true)
     })
 
     it('should preserve the trace sample rate and clear sampling rules when agentless is enabled', () => {
@@ -8547,17 +8587,17 @@ rules:
       sinon.assert.calledOnce(uuid)
     })
 
-    it('should update config.tags[runtime-id] to a new UUID', () => {
+    it('should update config.serviceIdentity.DD_TAGS[runtime-id] to a new UUID', () => {
       const configModule = loadConfigModule()
       const config = configModule()
-      const originalId = config.tags['runtime-id']
+      const originalId = config.serviceIdentity.DD_TAGS['runtime-id']
 
       channel('datadog:identity:update').publish(config)
 
-      assert.ok(config.tags['runtime-id'])
-      assert.strictEqual(typeof config.tags['runtime-id'], 'string')
+      assert.ok(config.serviceIdentity.DD_TAGS['runtime-id'])
+      assert.strictEqual(typeof config.serviceIdentity.DD_TAGS['runtime-id'], 'string')
       // runtime-id should have been set
-      assert.notStrictEqual(config.tags['runtime-id'], originalId)
+      assert.notStrictEqual(config.serviceIdentity.DD_TAGS['runtime-id'], originalId)
     })
 
     it('should call uuid again to regenerate the runtime id', () => {
@@ -8581,10 +8621,10 @@ rules:
       const config = configModule()
 
       channel('datadog:identity:update').publish(config)
-      const firstRefresh = config.tags['runtime-id']
+      const firstRefresh = config.serviceIdentity.DD_TAGS['runtime-id']
 
       channel('datadog:identity:update').publish(config)
-      const secondRefresh = config.tags['runtime-id']
+      const secondRefresh = config.serviceIdentity.DD_TAGS['runtime-id']
 
       assert.notStrictEqual(firstRefresh, secondRefresh)
     })

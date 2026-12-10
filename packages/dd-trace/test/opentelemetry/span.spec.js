@@ -49,9 +49,9 @@ describe('OTel Span', () => {
   })
 
   it('should apply global config tags (DD_TAGS / OTEL_RESOURCE_ATTRIBUTES) to bridged spans', () => {
-    // OTEL_RESOURCE_ATTRIBUTES and DD_TAGS are parsed into config.tags; the OTel
+    // OTEL_RESOURCE_ATTRIBUTES and DD_TAGS are parsed into serviceIdentity.DD_TAGS; the OTel
     // bridge must apply them to bridged spans just like the native path does.
-    const { tags } = tracer._tracer._config
+    const tags = tracer._tracer._config.serviceIdentity.DD_TAGS
     tags.dd_llmobs_enabled = 'false'
     try {
       const span = makeSpan('name')
@@ -62,7 +62,7 @@ describe('OTel Span', () => {
   })
 
   it('should let explicit span attributes take precedence over global config tags', () => {
-    const { tags } = tracer._tracer._config
+    const tags = tracer._tracer._config.serviceIdentity.DD_TAGS
     tags.custom_tag = 'from-config'
     try {
       const span = makeSpan('name', { attributes: { custom_tag: 'from-span' } })
@@ -74,10 +74,10 @@ describe('OTel Span', () => {
 
   it('should keep explicit service/resource/span.kind over colliding global config tags', () => {
     // OTEL_RESOURCE_ATTRIBUTES commonly carries service.name (the reserved
-    // SERVICE_NAME key), so it lands in config.tags and collides with the value
+    // SERVICE_NAME key), so it lands in serviceIdentity.DD_TAGS and collides with the value
     // the bridge sets deliberately. The reserved value must win regardless of
     // ordering, so the span's service/resource/span.kind stay correct.
-    const { tags } = tracer._tracer._config
+    const tags = tracer._tracer._config.serviceIdentity.DD_TAGS
     tags[SERVICE_NAME] = 'from-config-tags'
     tags[RESOURCE_NAME] = 'from-config-tags'
     tags[SPAN_KIND] = 'from-config-tags'

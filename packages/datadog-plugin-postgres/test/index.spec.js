@@ -715,7 +715,7 @@ describe('Plugin', () => {
 
         const resource = 'SELECT current_query() AS query'
         global._ddtrace._tracer.configure({
-          env: 'tester',
+          serviceIdentity: { DD_ENV: 'tester' },
           dataStreams: global._ddtrace._tracer._config.dataStreams,
           sampling: {
             DD_TRACE_SAMPLE_RATE: 1,
@@ -745,7 +745,7 @@ describe('Plugin', () => {
           assert.strictEqual(span.meta['_dd.dbm_trace_injected'], 'true')
         } finally {
           global._ddtrace._tracer.configure({
-            env: 'tester',
+            serviceIdentity: { DD_ENV: 'tester' },
             sampling: { DD_TRACE_SAMPLE_RATE: 1 },
             dataStreams: global._ddtrace._tracer._config.dataStreams,
           })

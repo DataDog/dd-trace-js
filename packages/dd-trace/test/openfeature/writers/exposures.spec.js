@@ -37,9 +37,11 @@ describe('OpenFeature Exposures Writer', () => {
 
     config = {
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
-      serviceIdentity: { DD_SERVICE: 'test-service' },
-      version: '1.0.0',
-      env: 'test',
+      serviceIdentity: {
+        DD_SERVICE: 'test-service',
+        DD_VERSION: '1.0.0',
+        DD_ENV: 'test',
+      },
     }
 
     log = {
@@ -565,8 +567,11 @@ describe('OpenFeature Exposures Writer', () => {
     it('should handle optional config values', () => {
       const writerWithoutOptionals = new ExposuresWriter({
         ...config,
-        version: undefined,
-        env: undefined,
+        serviceIdentity: {
+          ...config.serviceIdentity,
+          DD_VERSION: undefined,
+          DD_ENV: undefined,
+        },
       })
 
       const events = [exposureEvent]

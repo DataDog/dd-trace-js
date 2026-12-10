@@ -17,9 +17,8 @@ require('../setup/core')
  */
 /**
  * @typedef {{
- *   telemetry?: { enabled?: boolean },
- *   DD_ROOT_JS_SESSION_ID?: string,
- *   tags?: { 'runtime-id'?: string }
+ *   telemetry?: { DD_INSTRUMENTATION_TELEMETRY_ENABLED?: boolean },
+ *   DD_ROOT_JS_SESSION_ID?: string
  * }} SessionPropagationConfigOverrides
  */
 /**
@@ -42,13 +41,13 @@ describe('session-propagation', () => {
      * @type {{
      *   telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: boolean },
      *   DD_ROOT_JS_SESSION_ID: string | undefined,
-     *   tags: { 'runtime-id': string }
+     *   serviceIdentity: { DD_TAGS: { 'runtime-id': string } }
      * }}
      */
     const config = {
       telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true, ...overrides.telemetry },
       DD_ROOT_JS_SESSION_ID: undefined,
-      tags: { 'runtime-id': 'current-id', ...overrides.tags },
+      serviceIdentity: { DD_TAGS: { 'runtime-id': 'current-id' } },
     }
 
     if (overrides.DD_ROOT_JS_SESSION_ID) {
@@ -232,7 +231,7 @@ describe('session-propagation', () => {
       const config = createConfig()
       sessionPropagation.start(config)
 
-      config.tags['runtime-id'] = 'refreshed-id'
+      config.serviceIdentity.DD_TAGS['runtime-id'] = 'refreshed-id'
 
       const context = publishStart({ callArgs: ['node', ['test.js'], {}], shell: false })
 

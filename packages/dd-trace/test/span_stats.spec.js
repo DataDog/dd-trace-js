@@ -697,9 +697,11 @@ describe('SpanStatsProcessor', () => {
       DD_TRACE_STATS_COMPUTATION_ENABLED: true,
       interval: 10,
     },
-    env: 'test',
-    tags: { tag: 'some tag' },
-    version: '1.0.0',
+    serviceIdentity: {
+      DD_ENV: 'test',
+      DD_TAGS: { tag: 'some tag' },
+      DD_VERSION: '1.0.0',
+    },
   }
 
   it('should construct', () => {
@@ -710,14 +712,14 @@ describe('SpanStatsProcessor', () => {
       hostname: config.hostname,
       port: config.port,
       url: config.agent.DD_TRACE_AGENT_URL,
-      tags: config.tags,
+      tags: config.serviceIdentity.DD_TAGS,
     })
     assert.strictEqual(processor.interval, config.stats.interval)
     assert.ok(processor.buckets instanceof TimeBuckets)
     assert.strictEqual(processor.hostname, '')
     assert.strictEqual(processor.enabled, config.stats.DD_TRACE_STATS_COMPUTATION_ENABLED)
-    assert.strictEqual(processor.env, config.env)
-    assert.strictEqual(processor.version, config.version)
+    assert.strictEqual(processor.env, config.serviceIdentity.DD_ENV)
+    assert.strictEqual(processor.version, config.serviceIdentity.DD_VERSION)
   })
 
   it('should construct a disabled instance', () => {
@@ -806,8 +808,8 @@ describe('SpanStatsProcessor', () => {
 
     assert.deepStrictEqual(exporter.export.lastCall.args[0], {
       Hostname: '',
-      Env: config.env,
-      Version: config.version,
+      Env: config.serviceIdentity.DD_ENV,
+      Version: config.serviceIdentity.DD_VERSION,
       Stats: [{
         Start: 12340000000000,
         Duration: 10000000000,
@@ -834,7 +836,7 @@ describe('SpanStatsProcessor', () => {
       }],
       Lang: 'javascript',
       TracerVersion: pkg.version,
-      RuntimeID: config.tags['runtime-id'],
+      RuntimeID: config.serviceIdentity.DD_TAGS['runtime-id'],
       Sequence: processor.sequence,
       ProcessTags: processTags.serialized,
     })
@@ -844,37 +846,38 @@ describe('SpanStatsProcessor', () => {
     const config = getConfigFresh({ stats: true })
     const processor = new SpanStatsProcessor(config)
     clearTimeout(processor.timer)
-    const originalTags = config.tags
+    const originalTags = config.serviceIdentity.DD_TAGS
     const originalRuntimeId = originalTags['runtime-id']
 
     processor.onInterval()
     assert.strictEqual(exporter.export.lastCall.args[0].RuntimeID, originalRuntimeId)
 
     config.setRemoteConfig({ DD_TAGS: 'team:backend' })
-    assert.notStrictEqual(config.tags, originalTags)
+    assert.notStrictEqual(config.serviceIdentity.DD_TAGS, originalTags)
     channel('datadog:identity:update').publish(config)
     processor.onInterval()
 
-    assert.notStrictEqual(config.tags['runtime-id'], originalRuntimeId)
-    assert.strictEqual(exporter.export.lastCall.args[0].RuntimeID, config.tags['runtime-id'])
+    assert.notStrictEqual(config.serviceIdentity.DD_TAGS['runtime-id'], originalRuntimeId)
+    assert.strictEqual(exporter.export.lastCall.args[0].RuntimeID, config.serviceIdentity.DD_TAGS['runtime-id'])
   })
 
   it('should export on interval with default version', () => {
     const versionlessConfig = {
       ...config,
+      serviceIdentity: { ...config.serviceIdentity },
     }
-    delete versionlessConfig.version
+    delete versionlessConfig.serviceIdentity.DD_VERSION
     const processor = new SpanStatsProcessor(versionlessConfig)
     processor.onInterval()
 
     assert.deepStrictEqual(exporter.export.lastCall.args[0], {
       Hostname: '',
-      Env: config.env,
+      Env: config.serviceIdentity.DD_ENV,
       Version: version,
       Stats: [],
       Lang: 'javascript',
       TracerVersion: pkg.version,
-      RuntimeID: versionlessConfig.tags['runtime-id'],
+      RuntimeID: versionlessConfig.serviceIdentity.DD_TAGS['runtime-id'],
       Sequence: processor.sequence,
       ProcessTags: processTags.serialized,
     })
@@ -882,7 +885,7 @@ describe('SpanStatsProcessor', () => {
 
   it('should export an empty hostname when reportHostname is disabled', () => {
     const config = getConfigFresh({ stats: true })
-    assert.strictEqual(config.reportHostname, false)
+    assert.strictEqual(config.tracing.DD_TRACE_REPORT_HOSTNAME, false)
     const processor = new SpanStatsProcessor(config)
     clearTimeout(processor.timer)
     processor.onInterval()
@@ -1062,8 +1065,10 @@ describe('SpanStatsProcessor', () => {
       hostname: '127.0.0.1',
       port: 8126,
       stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false, interval: 10 },
-      env: 'test',
-      tags: {},
+      serviceIdentity: {
+        DD_ENV: 'test',
+        DD_TAGS: {},
+      },
     }, otlpExporter)
     clearTimeout(p.timer)
 

@@ -39,7 +39,7 @@ class AgentProxyCiVisibilityExporter extends CiVisibilityExporter {
     super(config)
 
     const {
-      tags,
+      serviceIdentity: { DD_TAGS: tags },
       lookup,
       agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: protocolVersion },
       headers,
