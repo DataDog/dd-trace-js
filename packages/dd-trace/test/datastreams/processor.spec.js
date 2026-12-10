@@ -225,11 +225,11 @@ describe('DataStreamsProcessor', () => {
   let payloadSize
 
   const config = {
-    flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
-    dataStreams: { DD_DATA_STREAMS_ENABLED: true },
+    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
     hostname: '127.0.0.1',
     port: 8126,
-    url: new URL('http://127.0.0.1:8126'),
+    flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
+    dataStreams: { DD_DATA_STREAMS_ENABLED: true },
     env: 'test',
     version: 'v1',
     service: 'service1',
@@ -252,7 +252,7 @@ describe('DataStreamsProcessor', () => {
     sinon.assert.calledWith(DataStreamsWriter, {
       hostname: config.hostname,
       port: config.port,
-      url: config.url,
+      url: config.agent.DD_TRACE_AGENT_URL,
     })
     assert.ok(processor.buckets instanceof TimeBuckets)
     assert.strictEqual(processor.hostname, hostname())
@@ -596,7 +596,12 @@ describe('DataStreamsProcessor', () => {
         '../process-tags': processTags,
         '../propagation-hash': ownPropagationHash,
       })
-      const withProcessTags = new Processor({ ...config, service: 'service-b', env: 'test' })
+      const withProcessTags = new Processor({
+        ...config,
+        serviceIdentity: { ...config.serviceIdentity },
+        service: 'service-b',
+        env: 'test',
+      })
       clearTimeout(withProcessTags.timer)
       return { tracer: { _dataStreamsProcessor: withProcessTags }, ownPropagationHash }
     }
@@ -688,9 +693,9 @@ describe('DataStreamsProcessor#setCheckpoint payload size', () => {
   const config = {
     flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
     dataStreams: { DD_DATA_STREAMS_ENABLED: true },
+    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
     hostname: '127.0.0.1',
     port: 8126,
-    url: new URL('http://127.0.0.1:8126'),
     env: 'test',
     version: 'v1',
     service: 'service1',
@@ -794,9 +799,9 @@ describe('DataStreamsProcessor.trackTransaction', () => {
   const config = {
     flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
     dataStreams: { DD_DATA_STREAMS_ENABLED: true },
+    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
     hostname: '127.0.0.1',
     port: 8126,
-    url: new URL('http://127.0.0.1:8126'),
     env: 'test',
     version: 'v1',
     service: 'service1',
@@ -904,9 +909,9 @@ describe('_serializeBuckets with transactions', () => {
   const config = {
     flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
     dataStreams: { DD_DATA_STREAMS_ENABLED: true },
+    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
     hostname: '127.0.0.1',
     port: 8126,
-    url: new URL('http://127.0.0.1:8126'),
     env: 'test',
     version: 'v1',
     service: 'service1',

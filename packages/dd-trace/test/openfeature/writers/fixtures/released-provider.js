@@ -10,7 +10,7 @@ globalThis[Symbol.for('dd-trace')] = { beforeExitHandlers: new Set() }
 const Hook = proxyquire('../../../../src/openfeature/writers/flag-eval-evp-hook', {
   './util': {
     setExposureDeliveryStrategy: (config, onRoute) => {
-      onRoute(true, { url: config.url, basePath: '/evp_proxy/v2' })
+      onRoute(true, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' })
     },
   },
 })
@@ -65,8 +65,9 @@ async function main () {
   await new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(undefined)))
   const url = new URL('http://127.0.0.1:' + /** @type {import('node:net').AddressInfo} */ (server.address()).port)
   const provider = new Provider({}, /** @type {import('../../../../src/config/config-base')} */ ({
-    url,
+    agent: { DD_TRACE_AGENT_URL: url },
     service: 'released-provider-test',
+    logging: {},
     featureFlags: {
       DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true,
       DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 1000,

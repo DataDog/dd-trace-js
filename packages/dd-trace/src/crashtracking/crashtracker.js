@@ -119,7 +119,7 @@ class Crashtracker {
   #getConfig (config) {
     let endpoint = null
     if (!config.DD_AGENTLESS_ENABLED) {
-      const url = config.url
+      const url = config.agent.DD_TRACE_AGENT_URL
       endpoint = {
         // TODO: Use the string directly when deserialization is fixed.
         url: {

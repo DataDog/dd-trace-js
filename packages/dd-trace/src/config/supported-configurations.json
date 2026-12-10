@@ -2324,6 +2324,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "namespace": "agent",
         "configurationNames": [
           "protocolVersion"
         ],
@@ -2334,6 +2335,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "namespace": "agent",
         "configurationNames": [
           "url"
         ],
