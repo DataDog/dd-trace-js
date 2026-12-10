@@ -554,7 +554,7 @@ describe('module', () => {
       })
 
       it('writes to stderr when startup logs are disabled', () => {
-        const consoleError = sinon.stub(console, 'error')
+        const consoleError = DD_MAJOR < 6 ? startupLogStub : sinon.stub(console, 'error')
 
         enable({
           llmobs: {
