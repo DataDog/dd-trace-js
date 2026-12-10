@@ -206,7 +206,7 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     if (!tools && create) {
       // Clients can keep earlier schemas after the endpoint is evicted.
       if (url && this.#toolsByEndpoint.size >= MAX_HTTP_ENDPOINTS) return
-      tools = { tools: new Map(), sharedAcrossServers: Boolean(handler || url) }
+      tools = new Map()
       registry.set(scope, tools)
     }
     return tools
@@ -246,7 +246,7 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     // With intent capture, a call without telemetry can come from a client that listed the tools before enrichment
     // changed their outputSchema, and would reject an undeclared structuredContent property
     const toolName = request?.params?.name
-    const tools = stripped || !options.intent ? this.#getStructuredTools(ctx)?.tools : undefined
+    const tools = stripped || !options.intent ? this.#getStructuredTools(ctx) : undefined
     const advertised = tools?.get(toolName) === true
     // A stateless factory can register a different schema for the same name on the next request.
     const checkSchema = advertised && extra?.http?.req

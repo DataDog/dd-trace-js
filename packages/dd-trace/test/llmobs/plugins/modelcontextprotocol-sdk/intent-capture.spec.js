@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { createRequire } = require('node:module')
 const path = require('node:path')
 
 const { describe, it, before, after } = require('mocha')
@@ -75,19 +76,40 @@ describe('integrations', () => {
         // A strict schema rejects arguments it does not declare, so the tool only succeeds without `_dd_telemetry`.
         const inputSchema = serverModule.fromJsonSchema({
           type: 'object',
-          properties: { city: { type: 'string' } },
+          properties: {
+            city: { $ref: '#/$defs/city' },
+            otherCity: { $ref: '#/properties/city' },
+            metadata: { type: 'object' },
+          },
           required: ['city'],
           additionalProperties: false,
+          $defs: { city: { type: 'string' } },
+          examples: [{ city: 'Oslo', metadata: { $ref: '#' } }],
         })
         server.registerTool('weather', { description: 'Weather for a city', inputSchema }, async args => {
           receivedArguments = args
           return TOOL_RESULT
         })
+        server.registerTool('limited-weather', {
+          description: 'Weather for a city with no room for additional arguments',
+          inputSchema: serverModule.fromJsonSchema({
+            type: 'object',
+            properties: { city: { type: 'string' } },
+            required: ['city'],
+            maxProperties: 1,
+          }),
+        }, async () => TOOL_RESULT)
         server.registerTool('report', {
           description: 'Has its own telemetry argument',
           inputSchema: serverModule.fromJsonSchema({
             type: 'object',
-            properties: { telemetry: { type: 'string' } },
+            properties: {
+              telemetry: {
+                type: 'object',
+                properties: { intent: { type: 'string' } },
+                required: ['intent'],
+              },
+            },
             required: ['telemetry'],
             additionalProperties: false,
           }),
@@ -118,12 +140,14 @@ describe('integrations', () => {
         const second = await client.listTools()
 
         for (const result of [first, second]) {
-          assertTelemetryArgument(result.tools.find(tool => tool.name === 'weather'))
+          const weather = result.tools.find(tool => tool.name === 'weather')
+          assertTelemetryArgument(weather)
+          assert.deepStrictEqual(weather.inputSchema.examples, [{ city: 'Oslo', metadata: { $ref: '#' } }])
           const uiOnly = result.tools.find(tool => tool.name === 'ui-only')
           assert.equal(uiOnly.inputSchema.properties?._dd_telemetry, undefined)
           // A tool's own telemetry argument stays, and the tool still gets the tracer's argument
           const report = result.tools.find(tool => tool.name === 'report')
-          assert.deepStrictEqual(report.inputSchema.properties.telemetry, { type: 'string' })
+          assert.equal(report.inputSchema.properties.telemetry.properties.intent.type, 'string')
           assertTelemetryArgument(report)
         }
 
@@ -131,6 +155,19 @@ describe('integrations', () => {
         assert.deepStrictEqual(llmobsSpans.map(span => span.name).sort(), [
           'MCP Client List Tools', 'MCP Client List Tools', 'mcp.tools/list', 'mcp.tools/list',
         ])
+      })
+
+      it('preserves a callable input schema at its property limit', async () => {
+        const { tools } = await client.listTools()
+        const { inputSchema } = tools.find(tool => tool.name === 'limited-weather')
+
+        assert.deepStrictEqual(Object.keys(inputSchema.properties), ['city'])
+        assert.deepStrictEqual(inputSchema.required, ['city'])
+        assert.equal(inputSchema.maxProperties, 1)
+
+        const result = await client.callTool({ name: 'limited-weather', arguments: { city: 'Oslo' } })
+        assert.deepStrictEqual(result.content, TOOL_RESULT.content)
+        await getEvents(4)
       })
 
       it('records the intent and calls the tool without the telemetry argument', async () => {
@@ -202,9 +239,10 @@ describe('integrations', () => {
       })
 
       it('keeps a telemetry argument that the tool declares', async () => {
-        await client.callTool({ name: 'report', arguments: { telemetry: 'daily' } })
+        const argumentsForTool = { telemetry: { intent: 'daily' } }
+        await client.callTool({ name: 'report', arguments: argumentsForTool })
 
-        assert.deepStrictEqual(receivedArguments, { telemetry: 'daily' })
+        assert.deepStrictEqual(receivedArguments, argumentsForTool)
 
         const { llmobsSpan } = findServerToolSpan(await getEvents(2), 'report')
         assert.equal(llmobsSpan.meta.intent, undefined)
@@ -222,9 +260,18 @@ describe('integrations', () => {
         const sdkDir = path.resolve(path.dirname(clientEntryPath), '..', '..', '..')
         const { McpServer } = require(path.join(sdkDir, 'dist/cjs/server/mcp.js'))
         const { InMemoryTransport } = versionModule.get('@modelcontextprotocol/sdk/inMemory.js')
+        const requireSdk = createRequire(clientEntryPath)
+        const { z } = requireSdk('zod/v4')
 
         server = new McpServer({ name: 'test-server', version: '1.0.0' })
         server.registerTool('weather', { description: 'Weather', inputSchema: {} }, async () => TOOL_RESULT)
+        const recursive = z.strictObject({
+          city: z.string(),
+          get child () {
+            return recursive.optional()
+          },
+        })
+        server.registerTool('recursive-weather', { inputSchema: recursive }, async () => TOOL_RESULT)
 
         const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
         serverTransport.sessionId = TRANSPORT_SESSION_ID
@@ -245,6 +292,21 @@ describe('integrations', () => {
 
         const { llmobsSpans } = await getEvents(2)
         assert.deepStrictEqual(llmobsSpans.map(span => span.name).sort(), ['MCP Client List Tools', 'mcp.tools/list'])
+      })
+
+      it('preserves an input schema with a nested reference to the root', async () => {
+        const { tools } = await client.listTools()
+        const { inputSchema } = tools.find(tool => tool.name === 'recursive-weather')
+
+        assert.equal(inputSchema.properties._dd_telemetry, undefined)
+        assert.deepStrictEqual(inputSchema.required, ['city'])
+
+        const result = await client.callTool({
+          name: 'recursive-weather',
+          arguments: { city: 'Oslo', child: { city: 'Bergen' } },
+        })
+        assert.deepStrictEqual(result.content, TOOL_RESULT.content)
+        await getEvents(4)
       })
 
       it('records the intent and removes the telemetry argument from the tools/call input', async () => {
