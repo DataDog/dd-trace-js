@@ -362,7 +362,8 @@ result gets a `_dd_telemetry` argument if the tracer can safely extend its input
 schema. The argument carries a required `intent` and an optional
 `conversation_id`. The tracer removes the argument before the tool runs and
 records the intent on the tool span. Tools that declare their own `_dd_telemetry`
-argument are not changed.
+argument are not changed. The tracer serves input schemas that reference
+their own root as written so nested arguments keep their original requirements.
 
 The tool span gets a session ID from the first of these sources:
 
@@ -376,13 +377,14 @@ The tool span gets a session ID from the first of these sources:
 4. Otherwise, such as over stdio or with the stateless protocol, the
     `conversation_id` that the agent sends back (`echoed`), or a new ID
     (`generated`). The tool
-    result gives a new ID to the agent as JSON data: in one extra text block
-    and in `structuredContent` when a compatible tool list for that server or
-    stateless endpoint advertises the field. If a stateless endpoint serves an
-    output schema without the field, the tracer uses only text for new IDs for
-    that tool. The tracer tracks up to 1,024 stateless HTTP URLs. Additional URLs
-    use only text for new IDs. Clients that do not send the ID back, such as
-    scripts, get a new ID on every result.
+    result gives a new ID to the agent as JSON data in one extra text block.
+    For an object output schema, it can also include the ID in `structuredContent`
+    if a tool list for that server or stateless endpoint advertises the field.
+    Once a server or endpoint serves an output schema without the field, the
+    tracer uses text for new IDs for that tool. The tracer tracks up to 1,024
+    stateless HTTP URLs and up to 1,024 tools per server or endpoint. New IDs
+    for additional URLs and tools use text. Clients that do not send the ID
+    back, such as scripts, get a new ID on every result.
 
 The `mcp_session_source` tag names the source.
 

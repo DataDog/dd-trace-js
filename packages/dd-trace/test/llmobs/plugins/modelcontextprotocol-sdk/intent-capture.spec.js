@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { createRequire } = require('node:module')
 const path = require('node:path')
 
 const { describe, it, before, after } = require('mocha')
@@ -75,10 +76,15 @@ describe('integrations', () => {
         // A strict schema rejects arguments it does not declare, so the tool only succeeds without `_dd_telemetry`.
         const inputSchema = serverModule.fromJsonSchema({
           type: 'object',
-          properties: { city: { type: 'string' } },
+          properties: {
+            city: { $ref: '#/$defs/city' },
+            otherCity: { $ref: '#/properties/city' },
+            metadata: { type: 'object' },
+          },
           required: ['city'],
           additionalProperties: false,
-          examples: [{ city: 'Oslo' }],
+          $defs: { city: { type: 'string' } },
+          examples: [{ city: 'Oslo', metadata: { $ref: '#' } }],
         })
         server.registerTool('weather', { description: 'Weather for a city', inputSchema }, async args => {
           receivedArguments = args
@@ -136,7 +142,7 @@ describe('integrations', () => {
         for (const result of [first, second]) {
           const weather = result.tools.find(tool => tool.name === 'weather')
           assertTelemetryArgument(weather)
-          assert.deepStrictEqual(weather.inputSchema.examples, [{ city: 'Oslo' }])
+          assert.deepStrictEqual(weather.inputSchema.examples, [{ city: 'Oslo', metadata: { $ref: '#' } }])
           const uiOnly = result.tools.find(tool => tool.name === 'ui-only')
           assert.equal(uiOnly.inputSchema.properties?._dd_telemetry, undefined)
           // A tool's own telemetry argument stays, and the tool still gets the tracer's argument
@@ -254,9 +260,18 @@ describe('integrations', () => {
         const sdkDir = path.resolve(path.dirname(clientEntryPath), '..', '..', '..')
         const { McpServer } = require(path.join(sdkDir, 'dist/cjs/server/mcp.js'))
         const { InMemoryTransport } = versionModule.get('@modelcontextprotocol/sdk/inMemory.js')
+        const requireSdk = createRequire(clientEntryPath)
+        const { z } = requireSdk('zod/v4')
 
         server = new McpServer({ name: 'test-server', version: '1.0.0' })
         server.registerTool('weather', { description: 'Weather', inputSchema: {} }, async () => TOOL_RESULT)
+        const recursive = z.strictObject({
+          city: z.string(),
+          get child () {
+            return recursive.optional()
+          },
+        })
+        server.registerTool('recursive-weather', { inputSchema: recursive }, async () => TOOL_RESULT)
 
         const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
         serverTransport.sessionId = TRANSPORT_SESSION_ID
@@ -277,6 +292,21 @@ describe('integrations', () => {
 
         const { llmobsSpans } = await getEvents(2)
         assert.deepStrictEqual(llmobsSpans.map(span => span.name).sort(), ['MCP Client List Tools', 'mcp.tools/list'])
+      })
+
+      it('preserves an input schema with a nested reference to the root', async () => {
+        const { tools } = await client.listTools()
+        const { inputSchema } = tools.find(tool => tool.name === 'recursive-weather')
+
+        assert.equal(inputSchema.properties._dd_telemetry, undefined)
+        assert.deepStrictEqual(inputSchema.required, ['city'])
+
+        const result = await client.callTool({
+          name: 'recursive-weather',
+          arguments: { city: 'Oslo', child: { city: 'Bergen' } },
+        })
+        assert.deepStrictEqual(result.content, TOOL_RESULT.content)
+        await getEvents(4)
       })
 
       it('records the intent and removes the telemetry argument from the tools/call input', async () => {

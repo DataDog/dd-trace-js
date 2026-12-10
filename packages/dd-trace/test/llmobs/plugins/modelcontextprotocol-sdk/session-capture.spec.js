@@ -183,6 +183,54 @@ describe('integrations', () => {
         }
       })
 
+      for (const [description, initialType, scalarSchema] of [
+        ['listing a scalar', 'string', { type: 'string' }],
+        ['switching from object to scalar output', 'object', { type: 'string' }],
+        ['listing a scalar with an example', 'string', { type: 'string', examples: ['sunny'] }],
+      ]) {
+        it(`preserves scalar output in legacy mode when ${description}`, async () => {
+          let outputSchema = initialType === 'string'
+            ? scalarSchema
+            : { type: 'object', properties: { result: { type: 'string' } }, required: ['result'] }
+          const handler = serverModule.createMcpHandler(() => {
+            const server = new serverModule.McpServer({ name: 'test-server', version: '1.0.0' })
+            const structuredContent = outputSchema.type === 'string' ? 'sunny' : { result: 'sunny' }
+            server.registerTool('forecast', {
+              inputSchema: {},
+              outputSchema: serverModule.fromJsonSchema(outputSchema),
+            }, async () => ({ ...TOOL_RESULT, structuredContent }))
+            return server
+          })
+          const { client, transport } = createStatelessClient(handler, 'legacy', `/scalar-${initialType}-${version}`)
+
+          try {
+            await client.connect(transport)
+            const { tools } = await client.listTools()
+            await getEvents(2)
+
+            const { properties } = tools[0].outputSchema
+            if (initialType === 'string') {
+              assert.deepStrictEqual(properties, { result: scalarSchema })
+            } else {
+              assert.ok(properties._dd_telemetry)
+            }
+
+            outputSchema = scalarSchema
+            const args = initialType === 'string' ? {} : { _dd_telemetry: { conversation_id: ECHOED_ID } }
+            const result = await client.callTool({ name: 'forecast', arguments: args })
+            await getEvents(2)
+
+            assert.deepStrictEqual(result.structuredContent, { result: 'sunny' })
+            if (initialType === 'string') {
+              assert.ok(getInstructedConversationId(result))
+            }
+          } finally {
+            await client.close()
+            await handler.close()
+          }
+        })
+      }
+
       it('checks the current schema and advertised schemas across stateless HTTP requests', async () => {
         const strictConstraints = { additionalProperties: false, maxProperties: 1 }
         let constraints
@@ -407,7 +455,7 @@ describe('integrations', () => {
           await getEvents(2)
         })
 
-        it('stops adding structured metadata when a tool can no longer accept telemetry', async () => {
+        it('keeps cached output schemas valid when a tool stops and resumes accepting telemetry', async () => {
           const inputSchema = {
             type: 'object',
             properties: { city: { type: 'string' } },
@@ -436,14 +484,20 @@ describe('integrations', () => {
             assert.equal(tool.outputSchema.properties._dd_telemetry, undefined)
             await getEvents(2)
 
-            const result = await client.callTool({ name: 'limited-forecast', arguments: { city: 'Oslo' } })
+            const call = { name: 'limited-forecast', arguments: { city: 'Oslo' } }
+            const result = await client.callTool(call)
             assert.deepStrictEqual(result.structuredContent, { high: 20 })
             await getEvents(2)
 
             forecast.update({ paramsSchema: serverModule.fromJsonSchema(inputSchema) })
             const restored = await client.listTools()
             const restoredTool = restored.tools.find(tool => tool.name === 'limited-forecast')
-            assert.ok(restoredTool.outputSchema.properties._dd_telemetry)
+            await getEvents(2)
+
+            const cachedResult = await client.callTool(call, { toolDefinition: tool })
+            assert.deepStrictEqual(cachedResult.structuredContent, { high: 20 })
+            assert.ok(restoredTool.inputSchema.properties._dd_telemetry)
+            assert.equal(restoredTool.outputSchema.properties._dd_telemetry, undefined)
             await getEvents(2)
           } finally {
             forecast.remove()
