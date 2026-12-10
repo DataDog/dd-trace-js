@@ -66,7 +66,7 @@ describe('AgentlessExporter', () => {
     })
 
     it('should default to datadoghq.com site', () => {
-      exporter = new Exporter({})
+      exporter = new Exporter({ agent: {} })
 
       sinon.assert.match(exporter._url.hostname, 'public-trace-http-intake.logs.datadoghq.com')
     })
@@ -78,7 +78,7 @@ describe('AgentlessExporter', () => {
     })
 
     it('should register beforeExit handler', () => {
-      exporter = new Exporter({})
+      exporter = new Exporter({ agent: {} })
 
       // Should have added one handler
       sinon.assert.match(
@@ -305,7 +305,7 @@ describe('AgentlessExporter', () => {
         '../../log': log,
       })
 
-      exporter = new Exporter({})
+      exporter = new Exporter({ agent: {} })
     })
 
     it('should update URL on exporter and writer', () => {

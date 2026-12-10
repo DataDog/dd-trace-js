@@ -22,10 +22,7 @@ const configWithStartupLogs = {
   },
   serviceIdentity: { DD_SERVICE: 'test' },
   env: 'production',
-  tags: {
-    version: '1.2.3',
-    invalid_but_listed_due_to_mocking: 42n,
-  },
+  tags: { version: '1.2.3', invalid_but_listed_due_to_mocking: 42n },
   tracing: { DD_LOGS_INJECTION: true },
   runtimeMetrics: true,
   appsec: { DD_APPSEC_ENABLED: true },

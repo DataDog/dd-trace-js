@@ -88,13 +88,10 @@ describe('AIGuard SDK', () => {
   let AIGuard
 
   beforeEach(async () => {
-    const { agent: agentConfig, ...options } = config
+    const { serviceIdentity, ...options } = config
     tracer = await agent.load(null, [], {
       ...options,
-      protocolVersion: agentConfig.DD_TRACE_AGENT_PROTOCOL_VERSION,
       service: serviceIdentity.DD_SERVICE,
-      env: config.env,
-      version: config.version,
     })
 
     request = sinon.stub()
@@ -1822,7 +1819,7 @@ describe('AIGuard SDK', () => {
       const { DD_AI_GUARD_ENDPOINT: _discardedEndpoint, ...aiguard } = config.aiguard
       const newConfig = {
         ...config,
-        agent: { ...config.agent, DD_SITE: site },
+        agent: { DD_SITE: site },
         aiguard,
       }
       const client = new AIGuard(tracer, newConfig)

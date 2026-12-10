@@ -697,7 +697,6 @@ describe('SpanStatsProcessor', () => {
       DD_TRACE_STATS_COMPUTATION_ENABLED: true,
       interval: 10,
     },
-    serviceIdentity: {},
     env: 'test',
     tags: { tag: 'some tag' },
     version: '1.0.0',
@@ -1063,7 +1062,6 @@ describe('SpanStatsProcessor', () => {
       hostname: '127.0.0.1',
       port: 8126,
       stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false, interval: 10 },
-      serviceIdentity: {},
       env: 'test',
       tags: {},
     }, otlpExporter)
