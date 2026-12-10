@@ -41,8 +41,6 @@ const delayedOutcomes = []
  */
 function describeValue (value) {
   if (value instanceof Date) return 'Date'
-  if (typeof value === 'bigint') return 'BigInt'
-  if (value !== null && typeof value === 'object' && value.self === value) return 'cycle'
   return JSON.stringify(value)
 }
 
@@ -238,6 +236,10 @@ function createArguments (kind, text) {
       args.value = value
       break
     }
+    case 'deep':
+      // Deeper than JSON.stringify can write.
+      args.value = JSON.parse(`${'['.repeat(20_000)}${']'.repeat(20_000)}`)
+      break
     default:
       throw new Error(`Unknown value ${kind}`)
   }
@@ -347,10 +349,6 @@ const CHANGES = {
   error: () => {
     const value = new TypeError('boom')
     return [value, () => { value.message = 'changed' }]
-  },
-  bigint: () => {
-    const value = { count: 7n }
-    return [value, () => { value.count = 8n }]
   },
   function: () => {
     const value = { a: 1, run () {} }

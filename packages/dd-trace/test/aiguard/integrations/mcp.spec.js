@@ -423,16 +423,30 @@ describe('AIGuard MCP integration', () => {
         assert.deepStrictEqual(sentArguments(ctx), { when: '1970-01-01T00:00:00.000Z' })
       })
 
-      it('sends arguments that JSON cannot write unchanged to an in-process server', async () => {
+      it('rejects arguments that JSON cannot write before it evaluates them', async () => {
         const cycle = { name: 'node' }
         cycle.self = cycle
-        const args = { cycle }
+        const deep = JSON.parse(`{"text":"rm -rf /","pad":${'['.repeat(20_000)}${']'.repeat(20_000)}}`)
+
+        await Promise.all([
+          assert.rejects(callTool(inMemory(), { name: 'run', arguments: { cycle } }), { name: 'TypeError' }),
+          assert.rejects(callTool(remote(), { name: 'run', arguments: { big: 1n } }), { name: 'TypeError' }),
+          assert.rejects(callTool(inMemory(), { name: 'run', arguments: deep }), { name: 'RangeError' }),
+        ])
+
+        sinon.assert.notCalled(evaluate)
+      })
+
+      it('gives an in-process server back the Dates of deeply nested arguments', async () => {
+        let args = { when: new Date(0) }
+        for (let depth = 0; depth < 3000; depth++) args = { next: args }
         const ctx = publishCallTool(inMemory(), { name: 'search', arguments: args })
 
         await ctx.beforeCall()
 
-        assert.strictEqual(sentArguments(ctx), args)
-        assert.strictEqual(evaluatedArguments(), '')
+        let sent = sentArguments(ctx)
+        while (sent.next) sent = sent.next
+        assert.deepStrictEqual(sent, { when: new Date(0) })
       })
 
       it('sends a remote server the JSON form that it evaluated, as the transport writes it', async () => {
@@ -478,17 +492,6 @@ describe('AIGuard MCP integration', () => {
 
         assert.deepStrictEqual(sentArguments(ctx), { q: 'x' })
         assert.strictEqual(evaluatedArguments(), '{"q":"x"}')
-      })
-
-      it('evaluates arguments that JSON cannot write as an empty string, as the OpenAI integration does', async () => {
-        const cycle = {}
-        cycle.self = cycle
-
-        await callTool(remote(), { name: 'search', arguments: { big: 1n } })
-        await callTool(inMemory(), { name: 'search', arguments: { cycle } })
-
-        const evaluated = evaluate.getCalls().map(call => call.args[0][0].tool_calls[0].function.arguments)
-        assert.deepStrictEqual(evaluated, ['', ''])
       })
 
       it('evaluates null arguments as an empty string, and sends them as null', async () => {

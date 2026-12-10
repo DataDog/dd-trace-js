@@ -125,16 +125,25 @@ function evaluateToolCall (ctx) {
   // The SDK cannot call a tool without a string name, so the call needs no evaluation.
   if (typeof name !== 'string') return
 
-  const text = stringifyOrEmpty(args)
+  const isObject = args !== null && typeof args === 'object'
+  let text
+  if (isObject) {
+    try {
+      text = JSON.stringify(args) ?? ''
+    } catch (error) {
+      // MCP sends the arguments as JSON, so no JSON transport can send these. The call fails with the
+      // JSON error before it starts, also on an in-process server, which would get them unchecked.
+      return Promise.reject(error)
+    }
+  } else {
+    text = stringifyOrEmpty(args)
+  }
   // Every transport gets the JSON form that AI Guard evaluates, as the JSON transports write it, so
-  // a change to the arguments after the check cannot reach the server. When JSON cannot write the
-  // arguments, they go unchanged, and the JSON transports fail the call with their own error.
-  const sent = text && args !== null && typeof args === 'object' ? JSON.parse(text) : args
+  // a change to the arguments after the check cannot reach the server.
+  const sent = text && isObject ? JSON.parse(text) : args
   // The marks hold the JSON form of the model arguments, so the match uses it before Dates come back.
   const isChecked = consumeMark(activeTrace(), ctx.transport, name, sent)
-  if (sent !== args && sent !== null && typeof sent === 'object' && ctx.transportInfo.type === 'in_process') {
-    restoreDates(sent, args)
-  }
+  if (sent !== args && ctx.transportInfo.type === 'in_process') restoreDates(sent, args)
   ctx.arguments[0] = { ...params, arguments: sent }
   if (isChecked) return
 
@@ -165,18 +174,24 @@ function evaluateToolCall (ctx) {
  * @param {object} args The arguments of the application.
  */
 function restoreDates (sent, args) {
-  for (const key of Object.keys(sent)) {
-    const value = sent[key]
-    const source = args[key]
-    if (typeof value === 'string') {
-      const time = getDateTime(source)
-      if (time !== undefined && value === new Date(time).toISOString()) sent[key] = new Date(time)
-    } else if (
-      value !== null && typeof value === 'object' &&
-      source !== null && typeof source === 'object' && typeof source.toJSON !== 'function'
-    ) {
-      // A value with toJSON has another JSON form, so its fields do not match the sent ones.
-      restoreDates(value, source)
+  // A stack instead of recursion, because the nesting depth of the arguments has no limit.
+  const pending = [sent, args]
+  while (pending.length > 0) {
+    const source = pending.pop()
+    const target = pending.pop()
+    for (const key of Object.keys(target)) {
+      const value = target[key]
+      const original = source[key]
+      if (typeof value === 'string') {
+        const time = getDateTime(original)
+        if (time !== undefined && value === new Date(time).toISOString()) target[key] = new Date(time)
+      } else if (
+        value !== null && typeof value === 'object' &&
+        original !== null && typeof original === 'object' && typeof original.toJSON !== 'function'
+      ) {
+        // A value with toJSON has another JSON form, so its fields do not match the sent ones.
+        pending.push(value, original)
+      }
     }
   }
 }
