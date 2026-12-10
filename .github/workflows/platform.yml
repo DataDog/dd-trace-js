@@ -60,7 +60,9 @@ jobs:
           prepare-tracer-config: 'false'
       - run: FILENAME=$(npm pack --silent --pack-destination /tmp) && mv "/tmp/$FILENAME" /tmp/dd-trace.tgz
       - run: mkdir -p /tmp/app
-      - run: npm i -g pnpm
+      - run: |
+          PNPM_VERSION=$(node -p "require('./packages/dd-trace/test/plugins/versions/package.json').dependencies.pnpm")
+          npm i -g "pnpm@$PNPM_VERSION"
         if: matrix.manager.name == 'pnpm'
       - name: Install packed package
         shell: bash
