@@ -108,14 +108,19 @@ function updateRetryData (error, retryObj) {
     retryData = null
     return
   }
+  // A failed request that carried an outdated profiler state isn't retried, so it doesn't displace a
+  // retry pending since.
   if (retryObj.reqType !== 'message-batch') {
-    retryData = retryObj
+    if (!isOutdatedProfilerChange(retryObj.reqType, retryObj.payload)) retryData = retryObj
     return
   }
 
-  retryData = {
-    payload: retryObj.payload[0].payload,
-    reqType: retryObj.payload[0].request_type,
+  const [failed] = retryObj.payload
+  if (!isOutdatedProfilerChange(failed.request_type, failed.payload)) {
+    retryData = {
+      payload: failed.payload,
+      reqType: failed.request_type,
+    }
   }
 
   // Since this payload failed twice it now gets save in to the extended heartbeat
@@ -291,6 +296,7 @@ function createBatchPayload (payload) {
  * }}
  */
 function createPayload (currReqType, currPayload = {}) {
+  if (retryData && isOutdatedProfilerChange(retryData.reqType, retryData.payload)) retryData = null
   if (getRetryData()) {
     const payload = { reqType: currReqType, payload: currPayload }
     const batchPayload = createBatchPayload([payload, retryData])
@@ -413,6 +419,19 @@ let profilerEnabled
 let sentProfilerEnabled
 
 /**
+ * Whether a request is an app-product-change whose profiler state is outdated: a different state
+ * was sent after it, so retrying it would leave the intake with the outdated state.
+ *
+ * @param {string} reqType
+ * @param {TelemetryPayloadObject} payload
+ */
+function isOutdatedProfilerChange (reqType, payload) {
+  if (reqType !== 'app-product-change') return false
+  const { products } = /** @type {{ products: { profiler: { enabled: boolean } } }} */ (payload)
+  return products.profiler.enabled !== sentProfilerEnabled
+}
+
+/**
  * Reports whether the profiler runs, sending app-product-change when that differs from the last
  * state sent. Before app-started, the state is only recorded, as app-started includes it.
  *
@@ -427,9 +446,6 @@ function updateProfilerEnabled (enabled) {
   ) return
 
   sentProfilerEnabled = enabled
-  // A product change waiting to be retried would be batched after this one, so the intake would end
-  // up with its outdated state. This one carries the whole profiler state, so it supersedes that.
-  if (retryData?.reqType === 'app-product-change') retryData = null
   const { reqType, payload } = createPayload('app-product-change', {
     products: { profiler: { version: tracerVersion, enabled } },
   })
