@@ -73,7 +73,7 @@ function incomingHttpStartTranslator ({ req, res, abortController }) {
   const rootSpan = web.root(req)
   if (!rootSpan) return
 
-  const clientIp = extractIp(config, req)
+  const clientIp = extractIp(config.clientIp.DD_TRACE_CLIENT_IP_HEADER, req)
 
   rootSpan.addTags({
     '_dd.appsec.enabled': 1,
@@ -81,7 +81,7 @@ function incomingHttpStartTranslator ({ req, res, abortController }) {
     [HTTP_CLIENT_IP]: clientIp,
   })
 
-  if (config.inferredProxyServicesEnabled) {
+  if (config.tracing.DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED) {
     const context = web.getContext(req)
     if (context?.inferredProxySpan) {
       context.inferredProxySpan.setTag('_dd.appsec.enabled', 1)

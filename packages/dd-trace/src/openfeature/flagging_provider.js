@@ -100,7 +100,7 @@ class FlaggingProvider extends DatadogNodeServerProvider {
       log.error('Unable to configure Feature Flagging configuration source', error)
       // log.error prints only with debug logging enabled, so write the diagnostic like the startup logs do.
       // Only an explicit startupLogs=false (option or DD_TRACE_STARTUP_LOGS) hides it: v5 defaults it to false.
-      if (config.startupLogs || config.getOrigin('startupLogs') === 'default') {
+      if (config.logging.DD_TRACE_STARTUP_LOGS || config.getOrigin('logging.DD_TRACE_STARTUP_LOGS') === 'default') {
         warn(`DATADOG TRACER DIAGNOSTIC - Feature Flags: ${error.message}. ${SOURCE_UNAVAILABLE_CONSEQUENCE}`)
       }
     }

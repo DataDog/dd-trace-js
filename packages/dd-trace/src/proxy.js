@@ -428,7 +428,7 @@ class Tracer extends NoopProxy {
         this._modules.llmobs.enable(config)
       }
       if (!this._tracingInitialized) {
-        const prioritySampler = config.apmTracingEnabled === false
+        const prioritySampler = config.tracing.DD_APM_TRACING_ENABLED === false
           ? require('./standalone').configure(config)
           : undefined
         this._tracer = new DatadogTracer(config, prioritySampler)

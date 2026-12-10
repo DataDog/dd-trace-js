@@ -68,8 +68,7 @@ describe('Tracer', () => {
         try {
           const options = {
             ...config,
-            tracing: { ...config.tracing },
-            apmTracingEnabled: false,
+            tracing: { ...config.tracing, DD_APM_TRACING_ENABLED: false },
             appsec: { DD_APPSEC_ENABLED: appsec },
             iast: { DD_IAST_ENABLED: iast },
           }

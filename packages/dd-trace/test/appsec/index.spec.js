@@ -78,10 +78,11 @@ describe('AppSec Index', function () {
 
   beforeEach(() => {
     config = {
-      inferredProxyServicesEnabled: false,
       tracing: {
         DD_APM_TRACING_ENABLED: true,
+        DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED: false,
       },
+      clientIp: {},
       appsec: {
         DD_APPSEC_ENABLED: true,
         DD_APPSEC_RULES: './path/rules.json',
@@ -209,7 +210,11 @@ describe('AppSec Index', function () {
 
       sinon.assert.calledOnceWithExactly(blocking.setTemplates, config)
       sinon.assert.calledOnceWithExactly(RuleManager.loadRules, config.appsec)
-      sinon.assert.calledOnceWithExactly(Reporter.init, config.appsec, config.inferredProxyServicesEnabled)
+      sinon.assert.calledOnceWithExactly(
+        Reporter.init,
+        config.appsec,
+        config.tracing.DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED
+      )
       sinon.assert.calledOnceWithExactly(UserTracking.setCollectionMode, 'anon', false)
       sinon.assert.calledOnceWithExactly(incomingHttpRequestStart.subscribe, AppSec.incomingHttpStartTranslator)
       sinon.assert.calledOnceWithExactly(incomingHttpRequestEnd.subscribe, AppSec.incomingHttpEndTranslator)
@@ -413,10 +418,26 @@ describe('AppSec Index', function () {
       }, req)
     })
 
+    it('uses the configured client IP header before forwarded headers', () => {
+      config.clientIp.DD_TRACE_CLIENT_IP_HEADER = 'x-client-ip'
+      const rootSpan = { addTags: sinon.stub() }
+      web.root.returns(rootSpan)
+
+      const req = {
+        url: '/path',
+        method: 'GET',
+        headers: { 'x-client-ip': '5.6.7.9', 'x-forwarded-for': '1.2.3.4' },
+      }
+      AppSec.incomingHttpStartTranslator({ req, res: {} })
+
+      sinon.assert.calledOnceWithMatch(rootSpan.addTags, { 'http.client_ip': '5.6.7.9' })
+      sinon.assert.calledOnceWithMatch(waf.run, { 'http.client_ip': '5.6.7.9' }, req)
+    })
+
     describe('inferred proxy spans', () => {
       it('should add _dd.appsec.enabled to inferred proxy span when present', () => {
         AppSec.disable()
-        config.inferredProxyServicesEnabled = true
+        config.tracing.DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED = true
         AppSec.enable(config)
 
         const rootSpan = {
@@ -451,7 +472,7 @@ describe('AppSec Index', function () {
 
       it('should not fail when inferred proxy span is not present', () => {
         AppSec.disable()
-        config.inferredProxyServicesEnabled = true
+        config.tracing.DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED = true
         AppSec.enable(config)
 
         const rootSpan = {

@@ -15,7 +15,7 @@ app.get('/hello', (req, res) => {
 app.get('/config', (req, res) => {
   const config = tracer._tracer._config
   res.json({
-    codeOriginEnabled: config.codeOriginForSpans.enabled,
+    codeOriginEnabled: config.codeOriginForSpans.DD_CODE_ORIGIN_FOR_SPANS_ENABLED,
     remoteConfigEnabled: config.remoteConfig.DD_REMOTE_CONFIGURATION_ENABLED,
   })
 })

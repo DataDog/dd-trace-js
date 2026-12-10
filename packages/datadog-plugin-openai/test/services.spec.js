@@ -51,6 +51,14 @@ describe('Plugin', () => {
       })
       sinon.assert.notCalled(NoopDogStatsDClient)
       sinon.assert.calledOnceWithMatch(ExternalLogger, { service: 'bar' })
+      sinon.assert.calledOnceWithExactly(ExternalLogger, {
+        apiKey: 'api-key',
+        ddsource: 'openai',
+        hostname: 'foo',
+        interval: 10_000,
+        service: 'bar',
+      })
+      sinon.assert.notCalled(NoopExternalLogger)
 
       proxiedServices.shutdown()
     })
