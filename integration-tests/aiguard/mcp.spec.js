@@ -208,31 +208,29 @@ describe('AIGuard MCP client tool calls', () => {
         assert.deepStrictEqual(attributes().map(toolArguments), ['{"value":"1970-01-01T00:00:00.000Z"}'])
       })
 
-      for (const [value, received] of [['bigint', 'BigInt'], ['cycle', 'cycle']]) {
-        it(`evaluates a ${value} that JSON cannot write as an empty string for an in-process server (${sdk})`,
-          async () => {
-            const response = await callValue('in_memory', value, 'bad [deny]')
+      // MCP sends the arguments as JSON, so arguments that JSON cannot write fail before the check, also on an
+      // in-process server, which would get them unchecked.
+      for (const [value, label, error] of [
+        ['bigint', 'a BigInt', /serialize a BigInt/],
+        ['cycle', 'a cycle', /circular structure/],
+        ['deep', 'deeply nested arguments', /Maximum call stack size exceeded/],
+      ]) {
+        for (const transport of ['in_memory', 'stdio']) {
+          it(`rejects ${label} that JSON cannot write before it evaluates it (${transport}, ${sdk})`, async () => {
+            const response = await callValue(transport, value, 'rm -rf /')
 
-            assert.strictEqual(response.status, 200)
-            assert.strictEqual(response.body.result, received)
-            assert.deepStrictEqual((await state()).inProcess, [`in_memory:record:${received}`])
-            assert.deepStrictEqual(attributes().map(toolArguments), [''])
+            assert.strictEqual(response.status, 500)
+            assert.match(response.body, error)
+            const current = await state()
+            assert.deepStrictEqual(current.inProcess, [])
+            assert.deepStrictEqual(current.stdio, [])
+            assert.strictEqual(mcpEvaluations().length, 0)
           })
+        }
       }
 
-      it(`evaluates a BigInt over stdio as an empty string, and the SDK still rejects the call (${sdk})`, async () => {
-        const response = await callValue('stdio', 'bigint')
-
-        assert.strictEqual(response.status, 500)
-        assert.match(response.body, /serialize a BigInt/)
-        assert.deepStrictEqual((await state()).stdio, [])
-        assert.deepStrictEqual(mcpEvaluations().map(toolArguments), [''])
-      })
-
       it(`sends the checked snapshot when the application changes a value in the check (${sdk})`, async () => {
-        // The server gets the JSON form that AI Guard evaluated, with each exact Date back as a Date. JSON cannot
-        // write a BigInt, so the arguments go unchanged, and the change reaches an in-process server. A JSON
-        // transport fails the call.
+        // The server gets the JSON form that AI Guard evaluated, with each exact Date back as a Date.
         for (const [kind, evaluated] of [
           ['date', '{"value":"1970-01-01T00:00:00.000Z"}'],
           ['buffer', '{"value":{"type":"Buffer","data":[97,98,99]}}'],
@@ -243,15 +241,12 @@ describe('AIGuard MCP client tool calls', () => {
           ['nested', '{"value":{"inner":{"list":[1]}}}'],
           ['regexp', '{"value":{}}'],
           ['error', '{"value":{}}'],
-          ['bigint', ''],
           ['instance', '{"value":{"x":1}}'],
           ['datesub', '{"value":"1970-01-01T00:00:00.000Z"}'],
           ['mapsub', '{"value":{}}'],
         ]) {
           const response = await get(`/mcp/change?sdk=${sdk}&kind=${kind}`)
-          const checked = kind === 'date'
-            ? inspect(new Date(0))
-            : (evaluated ? inspect(JSON.parse(evaluated).value) : inspect({ count: 8n }))
+          const checked = kind === 'date' ? inspect(new Date(0)) : inspect(JSON.parse(evaluated).value)
 
           assert.strictEqual(response.status, 200, kind)
           // The server shows the type and the content that it got.
