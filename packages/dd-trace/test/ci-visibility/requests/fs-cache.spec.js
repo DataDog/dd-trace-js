@@ -2219,26 +2219,30 @@ describe('ci-visibility/requests/fs-cache', () => {
       const enospc = () => Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
 
       // Case 1: ENOSPC on mkdirSync when creating dd-gen/<key> during stale-lock takeover
+      const cacheDir = loadFsCache().getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+      const orphanTmp1 = path.join(cacheDir, 'dd-orphan-dir-alloc.json.tmp.999.a')
       let failGenDirAlloc = true
+      let genDirEnospcCount = 0
       const fsCacheDir = loadFsCache({
         fs: {
           mkdirSync: (target, opts) => {
             if (failGenDirAlloc && typeof target === 'string' && target.includes(`${path.sep}dd-gen`)) {
+              genDirEnospcCount++
               throw enospc()
             }
             return realFs.mkdirSync(target, opts)
           },
           unlinkSync: (target) => {
             const res = realFs.unlinkSync(target)
-            if (typeof target === 'string' && target.includes('.tmp.')) {
+            if (target === orphanTmp1) {
+              assert.ok(genDirEnospcCount >= 1)
               failGenDirAlloc = false
             }
             return res
           },
         },
       })
-      const cacheDir = fsCacheDir.getCacheDir()
-      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
 
       const key1 = 'takeover-enospc-gen-dir'
       const staleTs = Date.now() - 180_000
@@ -2249,7 +2253,6 @@ describe('ci-visibility/requests/fs-cache', () => {
         host: 'other-host',
         timestamp: staleTs,
       }), 'utf8')
-      const orphanTmp1 = path.join(cacheDir, 'dd-orphan-dir-alloc.json.tmp.999.a')
       const oldTmpSec = (Date.now() - 10 * 60 * 1000) / 1000
       realFs.writeFileSync(orphanTmp1, 'reclaimable', 'utf8')
       realFs.utimesSync(orphanTmp1, oldTmpSec, oldTmpSec)
@@ -2262,6 +2265,7 @@ describe('ci-visibility/requests/fs-cache', () => {
       const done1 = sinon.spy()
       fsCacheDir.withCache(key1, fetch1, done1)
 
+      assert.ok(genDirEnospcCount >= 1)
       sinon.assert.calledOnce(fetch1)
       sinon.assert.calledOnceWithExactly(done1, null, { recovered: 'gen-dir' })
       assert.strictEqual(realFs.existsSync(orphanTmp1), false)
@@ -2271,7 +2275,9 @@ describe('ci-visibility/requests/fs-cache', () => {
 
       // Case 2: ENOSPC on openSync when creating dd-gen/<key>/<gen> marker during stale-lock takeover
       let failGenMarkerAlloc = true
+      let genMarkerEnospcCount = 0
       const key2 = 'takeover-enospc-gen-marker'
+      const orphanTmp2 = path.join(cacheDir, 'dd-orphan-marker-alloc.json.tmp.999.b')
       const fsCacheMarker = loadFsCache({
         fs: {
           openSync: (target, flags, mode) => {
@@ -2280,13 +2286,15 @@ describe('ci-visibility/requests/fs-cache', () => {
               typeof target === 'string' &&
               target.includes(`${path.sep}dd-gen${path.sep}${key2}${path.sep}`)
             ) {
+              genMarkerEnospcCount++
               throw enospc()
             }
             return realFs.openSync(target, flags, mode)
           },
           unlinkSync: (target) => {
             const res = realFs.unlinkSync(target)
-            if (typeof target === 'string' && target.includes('.tmp.')) {
+            if (target === orphanTmp2) {
+              assert.ok(genMarkerEnospcCount >= 1)
               failGenMarkerAlloc = false
             }
             return res
@@ -2301,7 +2309,6 @@ describe('ci-visibility/requests/fs-cache', () => {
         host: 'other-host',
         timestamp: staleTs,
       }), 'utf8')
-      const orphanTmp2 = path.join(cacheDir, 'dd-orphan-marker-alloc.json.tmp.999.b')
       realFs.writeFileSync(orphanTmp2, 'reclaimable', 'utf8')
       realFs.utimesSync(orphanTmp2, oldTmpSec, oldTmpSec)
 
@@ -2313,6 +2320,7 @@ describe('ci-visibility/requests/fs-cache', () => {
       const done2 = sinon.spy()
       fsCacheMarker.withCache(key2, fetch2, done2)
 
+      assert.ok(genMarkerEnospcCount >= 1)
       sinon.assert.calledOnce(fetch2)
       sinon.assert.calledOnceWithExactly(done2, null, { recovered: 'gen-marker' })
       assert.strictEqual(realFs.existsSync(orphanTmp2), false)
@@ -2363,6 +2371,10 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(JSON.parse(realFs.readFileSync(epochPath(cacheDir, 'step.66'), 'utf8')).currFloor, 2)
       assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.1')), false)
       assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.62')), false)
+      assert.deepStrictEqual(
+        realFs.readdirSync(path.join(cacheDir, 'dd-epoch')).filter(name => name.includes('.skip.')),
+        []
+      )
 
       // Case 2: 64 abandoned steps starting from floor 0 (no prior committed step) ->
       // writeToCache maintenance seals step 65 at floor 0 and restores hits
@@ -2413,6 +2425,107 @@ describe('ci-visibility/requests/fs-cache', () => {
       const fsCache3 = loadFsCache()
       assert.strictEqual(fsCache3.readFromCache(floor0Key), undefined)
       assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.66')), false)
+    })
+
+    it('bounds abandoned-step recovery scans and retains progress across fresh workers', () => {
+      useFakeClock()
+      const setupCache = loadFsCache()
+      const cacheDir = setupCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      const rotatedAt = Date.now() - 2 * 60 * 60 * 1000
+      writeEpochFile(cacheDir, 'step.1', JSON.stringify({
+        step: 1,
+        currFloor: 2,
+        prevFloor: 0,
+        rotatedAt,
+      }))
+      const staleStepSec = (Date.now() - 20_000) / 1000
+      for (let step = 2; step <= 1001; step++) {
+        writeEpochFile(
+          cacheDir,
+          `step.${step}`,
+          JSON.stringify({ step, currFloor: 3, prevFloor: 2, rotatedAt: Date.now(), pending: true }),
+          staleStepSec
+        )
+        realFs.mkdirSync(epochPath(cacheDir, `step.${step}.decision`), { mode: 0o700 })
+      }
+      const key = 'bounded-1000-abandoned-steps'
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${key}.g2.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { floor: 2, recovered: true } }),
+        'utf8'
+      )
+
+      const stepFileRe = /[\\/]dd-epoch[\\/]step\.\d+$/
+
+      // Case 1: simulated allocation failure (ENOSPC) prevents persisting skip progress ->
+      // each fresh worker stops strictly at 64 step payload reads and misses cleanly
+      const enospc = () => Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+      for (let workerIdx = 0; workerIdx < 2; workerIdx++) {
+        let stepReads = 0
+        let allocFailures = 0
+        const workerCache = loadFsCache({
+          fs: {
+            readFileSync: (target, options) => {
+              if (typeof target === 'string' && stepFileRe.test(target)) {
+                stepReads++
+              }
+              return realFs.readFileSync(target, options)
+            },
+            openSync: (target, flags, mode) => {
+              if (typeof target === 'string' && target.includes(`${path.sep}dd-epoch${path.sep}`)) {
+                allocFailures++
+                throw enospc()
+              }
+              return realFs.openSync(target, flags, mode)
+            },
+          },
+        })
+        assert.strictEqual(workerCache.readFromCache(key), undefined)
+        assert.strictEqual(stepReads, 64)
+        assert.ok(allocFailures >= 1)
+      }
+
+      // Case 2: healthy filesystem -> each fresh worker performs at most 2 bounded 64-step passes
+      // (<= 128 step reads), persists `.skip.` range markers to retain progress across processes,
+      // and converges to seal step 1002 and serve the cached hit
+      let hit
+      let sawPersistedSkipMarker = false
+      let workerCount = 0
+      while (!hit && workerCount < 12) {
+        workerCount++
+        let stepReads = 0
+        const workerCache = loadFsCache({
+          fs: {
+            readFileSync: (target, options) => {
+              if (typeof target === 'string' && stepFileRe.test(target)) {
+                stepReads++
+              }
+              return realFs.readFileSync(target, options)
+            },
+          },
+        })
+        hit = workerCache.readFromCache(key)
+        assert.ok(stepReads <= 128, `worker ${workerCount} read ${stepReads} step payloads (expected <= 128)`)
+        if (!hit) {
+          const skipFiles = realFs.readdirSync(path.join(cacheDir, 'dd-epoch'))
+            .filter(name => name.includes('.skip.'))
+          if (skipFiles.length > 0) {
+            sawPersistedSkipMarker = true
+          }
+        }
+      }
+
+      assert.strictEqual(sawPersistedSkipMarker, true)
+      assert.deepStrictEqual(hit, { data: { floor: 2, recovered: true } })
+      assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.1002')), true)
+      assert.strictEqual(JSON.parse(realFs.readFileSync(epochPath(cacheDir, 'step.1002'), 'utf8')).currFloor, 2)
+      assert.strictEqual(realFs.existsSync(epochPath(cacheDir, 'step.1')), false)
+      assert.deepStrictEqual(
+        realFs.readdirSync(path.join(cacheDir, 'dd-epoch')).filter(name => name.includes('.skip.')),
+        []
+      )
     })
 
     it('makes O_EXCL floor step completion and abandonment mutually exclusive to prevent floor rollbacks', () => {

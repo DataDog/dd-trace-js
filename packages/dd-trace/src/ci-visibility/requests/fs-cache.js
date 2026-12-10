@@ -387,6 +387,7 @@ function parseKeyEpochMarkerName (name) {
 }
 
 const EPOCH_STEP_FILENAME_RE = /^step\.([1-9]\d*)(?:\.decision|(\.floor\..+))?$/
+const EPOCH_STEP_SKIP_RE = /^step\.([1-9]\d*)\.skip\.([1-9]\d*)$/
 
 /**
  * Parses a directory-wide epoch floor step filename `step.<S>` or its decision/floor
@@ -403,6 +404,21 @@ function parseEpochStepFilename (name) {
   if (!Number.isSafeInteger(step)) return
   if (match[2] && !parseEpochStepFloorMarkerFilename(name, step)) return
   return step
+}
+
+/**
+ * Parses a create-only verified-abandoned step range marker `step.<high>.skip.<low>`.
+ *
+ * @param {string} name
+ * @returns {{ high: number, low: number } | undefined}
+ */
+function parseEpochStepSkipFilename (name) {
+  const match = EPOCH_STEP_SKIP_RE.exec(name)
+  if (!match) return
+  const high = Number(match[1])
+  const low = Number(match[2])
+  if (!Number.isSafeInteger(high) || !Number.isSafeInteger(low) || low > high) return
+  return { high, low }
 }
 
 /**
@@ -632,6 +648,53 @@ function ensureEpochStepFloorMarker (dir, step, currFloor, prevFloor, rotatedAt)
     recordDiskFullError(err)
     return false
   }
+}
+
+/**
+ * Atomically records a verified contiguous range `[low..high]` of permanently abandoned
+ * floor steps so subsequent bounded passes (including across fresh workers) skip them.
+ *
+ * @param {string} dir
+ * @param {number} high
+ * @param {number} low
+ */
+function ensureEpochStepSkipMarker (dir, high, low) {
+  if (!Number.isSafeInteger(high) || !Number.isSafeInteger(low) || low > high) return false
+  const epochDir = getEpochDir(dir)
+  if (!ensurePrivateSubdir(epochDir)) return false
+  const skipPath = path.join(epochDir, `${EPOCH_STEP_PREFIX}${high}.skip.${low}`)
+  try {
+    const fd = fs.openSync(skipPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600)
+    try { fs.closeSync(fd) } catch { /* ignore */ }
+    return true
+  } catch (err) {
+    if (err.code === 'EEXIST') {
+      try {
+        return fs.lstatSync(skipPath).isFile()
+      } catch {
+        return false
+      }
+    }
+    recordDiskFullError(err)
+    return false
+  }
+}
+
+/**
+ * Persists one or more contiguous verified-abandoned step ranges discovered during a bounded
+ * floor scan, returning `true` only when at least one range marker was persisted on disk.
+ *
+ * @param {string} dir
+ * @param {Array<{ high: number, low: number }>} runs
+ */
+function persistAbandonedSkipRuns (dir, runs) {
+  let persisted = false
+  for (const run of runs) {
+    if (ensureEpochStepSkipMarker(dir, run.high, run.low)) {
+      persisted = true
+    }
+  }
+  return persisted
 }
 
 /**
@@ -1090,8 +1153,11 @@ function readEpochStepFile (dir, step, entries, head) {
  * the isolated `dd-epoch/` subdirectory so lookups never scan unrelated cache entries, remain
  * O(1) even in large cache directories, and recover across missing/stale checkpoints and step gaps.
  *
+ * Each call inspects at most `MAX_ABANDONED_STEP_SCAN` unskipped abandoned steps and persists
+ * verified contiguous abandoned ranges as `step.<high>.skip.<low>` markers so multi-pass
+ * recovery retains progress across workers without unbounded synchronous scans.
+ *
  * @param {string} dir
- * @param {{ maxAbandonedScan?: number }} [options]
  * @returns {{
  *   step: number,
  *   nextStep: number,
@@ -1101,15 +1167,28 @@ function readEpochStepFile (dir, step, entries, head) {
  *   needsSeal?: boolean,
  * } | undefined}
  */
-function readDirFloor (dir, { maxAbandonedScan = MAX_ABANDONED_STEP_SCAN } = {}) {
-  const entries = readPrivateSubdirEntries(getEpochDir(dir))
+function readDirFloor (dir) {
+  const epochDir = getEpochDir(dir)
+  const entries = readPrivateSubdirEntries(epochDir)
   if (!entries) return
 
   const head = entries.length > 0 ? readEpochHead(dir) : { state: 'missing' }
   if (head.state === 'unreadable') return
 
   const stepSet = new Set()
+  const skipRanges = []
   for (const name of entries) {
+    const skipRange = parseEpochStepSkipFilename(name)
+    if (skipRange) {
+      try {
+        if (fs.lstatSync(path.join(epochDir, name)).isFile()) {
+          skipRanges.push(skipRange)
+        }
+      } catch {
+        // Ignore concurrent removals or stat errors
+      }
+      continue
+    }
     const step = parseEpochStepFilename(name)
     if (step !== undefined) {
       stepSet.add(step)
@@ -1123,11 +1202,46 @@ function readDirFloor (dir, { maxAbandonedScan = MAX_ABANDONED_STEP_SCAN } = {})
     return { step: 0, nextStep: 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
   }
 
+  if (skipRanges.length > 1) {
+    skipRanges.sort((a, b) => (b.high - a.high) || (a.low - b.low))
+  }
+  let skipIdx = 0
+  const isStepSkipped = (step) => {
+    while (skipIdx < skipRanges.length && skipRanges[skipIdx].low > step) {
+      skipIdx++
+    }
+    for (let i = skipIdx; i < skipRanges.length && skipRanges[i].high >= step; i++) {
+      if (skipRanges[i].low <= step) return true
+    }
+    return false
+  }
+
   const candidateSteps = [...stepSet].sort((a, b) => b - a)
   const latestStep = candidateSteps[0]
   let abandonedCount = 0
+  const verifiedRuns = []
+  let runHigh
+  let runLow
+  const pushCurrentRun = () => {
+    if (runHigh !== undefined) {
+      verifiedRuns.push({ high: runHigh, low: runLow })
+      runHigh = undefined
+      runLow = undefined
+    }
+  }
 
   for (const step of candidateSteps) {
+    if (isStepSkipped(step)) {
+      pushCurrentRun()
+      continue
+    }
+    if (abandonedCount >= MAX_ABANDONED_STEP_SCAN) {
+      pushCurrentRun()
+      if (persistAbandonedSkipRuns(dir, verifiedRuns)) {
+        pendingAbandonedStepSeal = true
+      }
+      return
+    }
     const entry = readEpochStepFile(dir, step, entries, head)
     if (entry.state === 'valid' || entry.state === 'recovered') {
       const floor = {
@@ -1156,14 +1270,25 @@ function readDirFloor (dir, { maxAbandonedScan = MAX_ABANDONED_STEP_SCAN } = {})
       return floor
     }
     if (entry.state === 'abandoned') {
-      abandonedCount++
-      if (abandonedCount >= maxAbandonedScan) {
-        pendingAbandonedStepSeal = true
-        return
+      if (runHigh === undefined) {
+        runHigh = step
+        runLow = step
+      } else if (step === runLow - 1) {
+        runLow = step
+      } else {
+        pushCurrentRun()
+        runHigh = step
+        runLow = step
       }
+      abandonedCount++
       continue
     }
     return
+  }
+
+  if (abandonedCount >= MAX_ABANDONED_STEP_SCAN) {
+    pushCurrentRun()
+    persistAbandonedSkipRuns(dir, verifiedRuns)
   }
 
   return { step: 0, nextStep: latestStep + 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
@@ -1312,26 +1437,37 @@ function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
 
 /**
  * Permanently shadows any confirmed abandoned or recovered damaged tail step by exclusively
- * committing the next step carrying forward the active committed floor. Scans past the
- * ordinary lookup bound so maintenance can still seal directories with 64+ abandoned steps.
+ * committing the next step carrying forward the active committed floor. Runs at most
+ * `maxPasses` bounded scans (`MAX_ABANDONED_STEP_SCAN` steps each) so progress is retained on
+ * disk via `.skip.` markers without ever performing an unbounded synchronous scan.
  *
  * @param {string} dir
+ * @param {{ maxPasses?: number }} [options]
+ * @returns {'sealed' | 'clean' | 'incomplete'}
  */
-function sealAbandonedEpochStep (dir) {
-  const floor = readDirFloor(dir, { maxAbandonedScan: Infinity })
-  if (!floor) return false
+function sealAbandonedEpochStep (dir, { maxPasses = 1 } = {}) {
+  let floor
+  for (let pass = 0; pass < maxPasses; pass++) {
+    pendingAbandonedStepSeal = false
+    floor = readDirFloor(dir)
+    if (floor || !pendingAbandonedStepSeal) {
+      break
+    }
+  }
+  if (!floor) return 'incomplete'
   if (!floor.needsSeal && floor.nextStep <= floor.step + 1) {
     pendingAbandonedStepSeal = false
-    return false
+    return 'clean'
   }
   if (floor.nextStep > Number.MAX_SAFE_INTEGER) {
-    return false
+    return 'incomplete'
   }
   const sealed = Boolean(commitDirFloorStep(dir, floor.nextStep, floor.currFloor, floor.prevFloor, floor.rotatedAt))
   if (sealed) {
     pendingAbandonedStepSeal = false
+    return 'sealed'
   }
-  return sealed
+  return 'incomplete'
 }
 
 /**
@@ -1351,11 +1487,12 @@ function trySealAbandonedEpochSteps (dir) {
     return false
   }
   lastAbandonedStepSealMs = nowMono
-  if (sealAbandonedEpochStep(dir)) {
+  const result = sealAbandonedEpochStep(dir)
+  if (result === 'sealed') {
     pruneOldEpochArtifacts(dir)
     return true
   }
-  return !pendingAbandonedStepSeal
+  return result === 'clean'
 }
 
 /**
@@ -2142,28 +2279,34 @@ function pruneOldEpochArtifacts (dir) {
 
   let minStep = Infinity
   let maxStep = 0
+  let hasSkipMarker = false
   for (const name of entries) {
+    if (parseEpochStepSkipFilename(name)) {
+      hasSkipMarker = true
+      continue
+    }
     const step = parseEpochStepFilename(name)
     if (step !== undefined) {
       if (step < minStep) minStep = step
       if (step > maxStep) maxStep = step
     }
   }
-  if (maxStep <= MAX_RETAINED_EPOCH_STEPS || minStep >= maxStep - MAX_RETAINED_EPOCH_STEPS + 1) {
+  if (!hasSkipMarker && (maxStep <= MAX_RETAINED_EPOCH_STEPS || minStep >= maxStep - MAX_RETAINED_EPOCH_STEPS + 1)) {
+    return false
+  }
+  if (maxStep > 0 && inspectEpochStepDecision(getEpochStepDecisionPath(dir, maxStep)) === 'abandoned') {
     return false
   }
 
   const floor = readDirFloor(dir)
-  if (
-    !floor ||
-    floor.step <= MAX_RETAINED_EPOCH_STEPS ||
-    floor.needsSeal ||
-    floor.nextStep !== floor.step + 1
-  ) {
+  if (!floor || floor.needsSeal || floor.nextStep !== floor.step + 1) {
     return false
   }
   const minRetainedStep = floor.step - MAX_RETAINED_EPOCH_STEPS + 1
   const oldEntries = entries.filter(name => {
+    const skipRange = parseEpochStepSkipFilename(name)
+    if (skipRange) return skipRange.high < floor.step
+    if (floor.step <= MAX_RETAINED_EPOCH_STEPS) return false
     const step = parseEpochStepFilename(name)
     return step !== undefined && step < minRetainedStep
   })
@@ -2349,7 +2492,8 @@ function pruneCacheDir (dir, { isRecovery = false } = {}) {
     }
     if (!isRecovery) {
       const rotationResult = retireObsoleteEpochMarkers(dir, entries, removedNames, now)
-      if ((rotationResult === 'noop' || rotationResult === 'failed') && sealAbandonedEpochStep(dir)) {
+      if ((rotationResult === 'noop' || rotationResult === 'failed') &&
+        sealAbandonedEpochStep(dir, { maxPasses: 2 }) === 'sealed') {
         reclaimed = true
       }
     }
@@ -2431,7 +2575,7 @@ function recoverKeyEpoch (dir, cacheKey) {
     return resolveKeyEpoch(dir, cacheKey)
   }
   if (!recovered && pendingDiskFullRecovery && pruneCacheDir(dir, { isRecovery: true })) {
-    if (pendingAbandonedStepSeal && sealAbandonedEpochStep(dir)) {
+    if (pendingAbandonedStepSeal && sealAbandonedEpochStep(dir) === 'sealed') {
       pruneOldEpochArtifacts(dir)
     }
     return resolveKeyEpoch(dir, cacheKey)
