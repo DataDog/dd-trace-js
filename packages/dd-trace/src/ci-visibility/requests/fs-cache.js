@@ -421,6 +421,17 @@ function getEpochStepPath (dir, step) {
 }
 
 /**
+ * Path of the atomic commit/abandon decision artifact for an `O_EXCL` fallback floor step:
+ * a regular file (`O_CREAT|O_EXCL`) means committed; a directory (`mkdirSync`) means abandoned.
+ *
+ * @param {string} dir
+ * @param {number} step
+ */
+function getEpochStepDecisionPath (dir, step) {
+  return path.join(dir, `${EPOCH_STEP_PREFIX}${step}.decision`)
+}
+
+/**
  * Checks whether the exclusively committed directory floor step file `dd-epoch.step.<S>` exists.
  * Returns `undefined` when existence cannot be determined safely.
  *
@@ -472,9 +483,93 @@ function probeEpochSteps (dir) {
 }
 
 /**
+ * Parses and validates a floor step JSON payload, returning `pending: true` for two-phase
+ * `O_EXCL` fallback steps that require an atomic decision file before taking effect.
+ *
+ * @param {string} raw
+ * @param {number} expectedStep
+ * @returns {{ step: number, currFloor: number, prevFloor: number, rotatedAt: number, pending: boolean } | undefined}
+ */
+function parseEpochStepRecord (raw, expectedStep) {
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    const { step: parsedStep, currFloor, prevFloor, rotatedAt, pending } = parsed
+    const isZeroSeal = currFloor === 0 && prevFloor === 0 && rotatedAt === 0
+    const isValidRotation = (
+      Number.isSafeInteger(currFloor) && currFloor > 0 &&
+      Number.isSafeInteger(prevFloor) && prevFloor >= 0 && prevFloor < currFloor &&
+      Number.isSafeInteger(rotatedAt) && rotatedAt >= 0
+    )
+    if (parsedStep === expectedStep && (isZeroSeal || isValidRotation)) {
+      return {
+        step: parsedStep,
+        currFloor,
+        prevFloor,
+        rotatedAt,
+        pending: pending === true,
+      }
+    }
+  } catch {
+    // Empty or truncated JSON from an interrupted O_EXCL fallback write
+  }
+}
+
+/**
+ * Inspects the mutually exclusive decision artifact for a fallback floor step.
+ * Regular file = committed, directory = abandoned, missing = undecided.
+ *
+ * @param {string} decisionPath
+ * @returns {'committed' | 'abandoned' | 'undecided' | 'unreadable'}
+ */
+function inspectEpochStepDecision (decisionPath) {
+  try {
+    const stats = fs.lstatSync(decisionPath)
+    if (stats.isFile()) return 'committed'
+    if (stats.isDirectory()) return 'abandoned'
+    return 'unreadable'
+  } catch (err) {
+    if (err.code === 'ENOENT') return 'undecided'
+    return 'unreadable'
+  }
+}
+
+/**
+ * Re-reads a fallback step file after observing its regular-file commit decision.
+ *
+ * @param {string} stepPath
+ * @param {number} step
+ * @returns {
+ *   { state: 'valid', step: number, currFloor: number, prevFloor: number, rotatedAt: number } |
+ *   { state: 'unreadable' }
+ * }
+ */
+function readCommittedPendingStep (stepPath, step) {
+  let raw
+  try {
+    raw = fs.readFileSync(stepPath, 'utf8')
+  } catch {
+    return { state: 'unreadable' }
+  }
+  const record = parseEpochStepRecord(raw, step)
+  if (!record) return { state: 'unreadable' }
+  return {
+    state: 'valid',
+    step: record.step,
+    currFloor: record.currFloor,
+    prevFloor: record.prevFloor,
+    rotatedAt: record.rotatedAt,
+  }
+}
+
+/**
  * Reads and strictly validates an exclusively committed floor step file, distinguishing a
  * valid step from a transiently unreadable file, an in-progress `O_EXCL` fallback write
- * (`initializing`), and a confirmed abandoned/truncated fallback file (`abandoned`).
+ * (`initializing`), and an atomically abandoned fallback file (`abandoned`).
+ *
+ * Completion (creating `decisionPath` as a regular file via `O_CREAT|O_EXCL`) and abandonment
+ * (creating `decisionPath` as a directory via `mkdirSync`) are mutually exclusive so a late
+ * fallback writer can never complete a step after abandonment and cause a floor rollback.
  *
  * @param {string} dir
  * @param {number} step
@@ -491,22 +586,36 @@ function readEpochStepFile (dir, step) {
   } catch {
     return { state: 'unreadable' }
   }
-  try {
-    const parsed = JSON.parse(raw)
-    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const { step: parsedStep, currFloor, prevFloor, rotatedAt } = parsed
-      const isZeroSeal = currFloor === 0 && prevFloor === 0 && rotatedAt === 0
-      const isValidRotation = (
-        Number.isSafeInteger(currFloor) && currFloor > 0 &&
-        Number.isSafeInteger(prevFloor) && prevFloor >= 0 && prevFloor < currFloor &&
-        Number.isSafeInteger(rotatedAt) && rotatedAt >= 0
-      )
-      if (parsedStep === step && (isZeroSeal || isValidRotation)) {
-        return { state: 'valid', step: parsedStep, currFloor, prevFloor, rotatedAt }
-      }
+
+  const record = parseEpochStepRecord(raw, step)
+  if (record && !record.pending) {
+    return {
+      state: 'valid',
+      step: record.step,
+      currFloor: record.currFloor,
+      prevFloor: record.prevFloor,
+      rotatedAt: record.rotatedAt,
     }
-  } catch {
-    // Empty or truncated JSON from an interrupted O_EXCL fallback write
+  }
+
+  const decisionPath = getEpochStepDecisionPath(dir, step)
+  const decision = inspectEpochStepDecision(decisionPath)
+  if (decision === 'committed') {
+    return record
+      ? {
+          state: 'valid',
+          step: record.step,
+          currFloor: record.currFloor,
+          prevFloor: record.prevFloor,
+          rotatedAt: record.rotatedAt,
+        }
+      : readCommittedPendingStep(stepPath, step)
+  }
+  if (decision === 'abandoned') {
+    return { state: 'abandoned' }
+  }
+  if (decision === 'unreadable') {
+    return { state: 'unreadable' }
   }
 
   try {
@@ -518,10 +627,29 @@ function readEpochStepFile (dir, step) {
     if (stats.mtimeMs <= now + MAX_CLOCK_SKEW_MS && now - stats.mtimeMs < TAKEOVER_LOCK_TIMEOUT_MS) {
       return { state: 'initializing' }
     }
-    return { state: 'abandoned' }
   } catch {
     return { state: 'unreadable' }
   }
+
+  // Atomically claim abandonment by creating decisionPath as a directory so any late fallback
+  // writer attempting O_CREAT|O_EXCL on decisionPath loses deterministically.
+  try {
+    fs.mkdirSync(decisionPath, 0o700)
+    return { state: 'abandoned' }
+  } catch (err) {
+    if (err.code !== 'EEXIST') {
+      return { state: 'unreadable' }
+    }
+  }
+
+  const resolvedDecision = inspectEpochStepDecision(decisionPath)
+  if (resolvedDecision === 'abandoned') {
+    return { state: 'abandoned' }
+  }
+  if (resolvedDecision === 'committed') {
+    return readCommittedPendingStep(stepPath, step)
+  }
+  return { state: 'unreadable' }
 }
 
 /**
@@ -564,8 +692,8 @@ function readDirFloor (dir) {
 
 /**
  * Commits a directory epoch floor rotation step exclusively via atomic hardlink creation
- * (falling back to `O_CREAT|O_EXCL`), so concurrent workers on NFS or local filesystems
- * can never overwrite or fork a committed step.
+ * (falling back to a two-phase `O_CREAT|O_EXCL` payload + decision file), so concurrent
+ * workers on NFS or local filesystems can never overwrite, fork, or roll back a committed step.
  *
  * @param {string} dir
  * @param {number} step
@@ -575,14 +703,65 @@ function readDirFloor (dir) {
  * @returns {{ step: number, nextStep: number, currFloor: number, prevFloor: number, rotatedAt: number } | undefined}
  */
 function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
+  const stepPath = getEpochStepPath(dir, step)
   const payload = JSON.stringify({ step, currFloor, prevFloor, rotatedAt })
-  const created = createExclusiveFile(getEpochStepPath(dir, step), payload, false)
-  if (created === true) {
+  const tmpPath = `${stepPath}.tmp.${process.pid}.${randomUUID()}`
+
+  try {
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 })
+    fs.linkSync(tmpPath, stepPath)
     return { step, nextStep: step + 1, currFloor, prevFloor, rotatedAt }
+  } catch (err) {
+    if (err.code === 'EEXIST') {
+      const committed = readDirFloor(dir)
+      return committed && committed.step >= step ? committed : undefined
+    }
+    if (!HARDLINK_UNSUPPORTED_CODES.has(err.code)) {
+      log.debug('%s epoch step cannot be created: %s', stepPath, err.message)
+      return
+    }
+  } finally {
+    try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
   }
-  if (created === false) {
-    const committed = readDirFloor(dir)
-    return committed && committed.step >= step ? committed : undefined
+
+  const pendingPayload = JSON.stringify({ step, currFloor, prevFloor, rotatedAt, pending: true })
+  const decisionPath = getEpochStepDecisionPath(dir, step)
+  const writeDeadline = monotonicNowMs() + TAKEOVER_WRITE_WINDOW_MS
+  let fd
+  let decisionFd
+  let stepClaimed = false
+  try {
+    fd = fs.openSync(stepPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600)
+    stepClaimed = true
+    if (monotonicNowMs() >= writeDeadline) {
+      return
+    }
+    writeAllSync(fd, pendingPayload)
+    fs.closeSync(fd)
+    fd = undefined
+    if (monotonicNowMs() >= writeDeadline) {
+      return
+    }
+    decisionFd = fs.openSync(decisionPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600)
+    fs.closeSync(decisionFd)
+    decisionFd = undefined
+    if (monotonicNowMs() >= writeDeadline) {
+      return
+    }
+    return { step, nextStep: step + 1, currFloor, prevFloor, rotatedAt }
+  } catch (err) {
+    if (!stepClaimed && err.code === 'EEXIST') {
+      const committed = readDirFloor(dir)
+      return committed && committed.step >= step ? committed : undefined
+    }
+    log.debug('%s epoch step cannot be created: %s', stepPath, err.message)
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch { /* ignore */ }
+    }
+    if (decisionFd !== undefined) {
+      try { fs.closeSync(decisionFd) } catch { /* ignore */ }
+    }
   }
 }
 
@@ -1427,10 +1606,9 @@ function writeAllSync (fd, content) {
  *
  * @param {string} filePath
  * @param {string} payload
- * @param {boolean} [allowUnlinkOnFailure]
  * @returns {boolean | undefined}
  */
-function createExclusiveFile (filePath, payload, allowUnlinkOnFailure = true) {
+function createExclusiveFile (filePath, payload) {
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`
 
   try {
@@ -1467,7 +1645,7 @@ function createExclusiveFile (filePath, payload, allowUnlinkOnFailure = true) {
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd) } catch { /* ignore */ }
-      if (allowUnlinkOnFailure && !written && monotonicNowMs() < writeDeadline) {
+      if (!written && monotonicNowMs() < writeDeadline) {
         try { fs.unlinkSync(filePath) } catch { /* ignore */ }
       }
     }
@@ -1477,15 +1655,20 @@ function createExclusiveFile (filePath, payload, allowUnlinkOnFailure = true) {
 /**
  * Acquires an exclusive lock file atomically with its payload already populated so readers
  * never observe a 0-byte lock file. Falls back to `O_CREAT|O_EXCL` on filesystems that do
- * not support hard links.
+ * not support hard links, releasing any populated lock left behind by a slow fallback write.
  *
  * @param {string} lockPath
  * @param {string} token
  * @param {string} [purpose]
+ * @param {number} [timeoutMs]
  * @returns {boolean | undefined}
  */
-function acquireLockFile (lockPath, token, purpose) {
-  return createExclusiveFile(lockPath, serializeLock(token, purpose))
+function acquireLockFile (lockPath, token, purpose, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
+  const acquired = createExclusiveFile(lockPath, serializeLock(token, purpose))
+  if (acquired === undefined) {
+    releaseOwnedLock(lockPath, token, timeoutMs)
+  }
+  return acquired
 }
 
 /**
@@ -1803,7 +1986,7 @@ function withTakeoverLock (lockPath, staleId, fn) {
   const takeoverPath = getTakeoverMarkerPath(lockPath, staleId, nextGen)
   const takeoverToken = randomUUID()
   const takeoverDeadline = monotonicNowMs() + TAKEOVER_WRITE_WINDOW_MS
-  const acquired = acquireLockFile(takeoverPath, takeoverToken)
+  const acquired = acquireLockFile(takeoverPath, takeoverToken, undefined, TAKEOVER_LOCK_TIMEOUT_MS)
 
   if (acquired === undefined) return 'bypass'
   if (!acquired) return 'contended'

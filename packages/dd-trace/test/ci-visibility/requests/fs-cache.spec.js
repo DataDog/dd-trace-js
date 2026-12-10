@@ -1445,10 +1445,16 @@ describe('ci-visibility/requests/fs-cache', () => {
       shortWriteCache.writeToCache('short-write-trigger', { ok: true })
       assert.ok(writeCallsForStep6 > 1)
       assert.strictEqual(realFs.existsSync(step6Path), true)
+      assert.strictEqual(realFs.lstatSync(`${step6Path}.decision`).isFile(), true)
       const step6Record = JSON.parse(realFs.readFileSync(step6Path, 'utf8'))
       assert.strictEqual(step6Record.step, 6)
       assert.strictEqual(step6Record.currFloor, 7)
       assert.strictEqual(step6Record.prevFloor, 5)
+      assert.strictEqual(step6Record.pending, true)
+      assert.strictEqual(
+        path.basename(shortWriteCache.getCachePath('short-write-trigger')),
+        'dd-short-write-trigger.g7.json'
+      )
 
       // Case 4: failed O_EXCL step write leaves the step file in place (no numbering hole)
       const step7Path = path.join(cacheDir, 'dd-epoch.step.7')
@@ -1476,6 +1482,122 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.readFileSync(step7Path, 'utf8'), '')
       // Failed step did not retire markers belonging to the uncommitted floor
       assert.strictEqual(realFs.existsSync(obsoleteMarker2), true)
+    })
+
+    it('makes O_EXCL floor step completion and abandonment mutually exclusive to prevent floor rollbacks', () => {
+      useFakeClock()
+      const recoveryCache = loadFsCache()
+      const cacheDir = recoveryCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      // Case 1: abandonment wins the decision race -> stalled fallback writer finishes writing
+      // step 1 AFTER step 1 was classified as abandoned, yet readers never see floor 2 and no
+      // rollback can occur when recovery seals step 2 at floor 0
+      const oldSec = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      const marker1 = path.join(cacheDir, 'dd-race-abandoned.gen.1')
+      realFs.writeFileSync(marker1, '', 'utf8')
+      realFs.utimesSync(marker1, oldSec, oldSec)
+
+      const step1Path = path.join(cacheDir, 'dd-epoch.step.1')
+      const step1DecisionPath = `${step1Path}.decision`
+      const step2Path = path.join(cacheDir, 'dd-epoch.step.2')
+
+      let abandonedDuringWrite = false
+      const slowWriterCache = loadFsCache({
+        fs: {
+          linkSync: () => {
+            throw Object.assign(new Error('hard links unsupported'), { code: 'ENOTSUP' })
+          },
+          openSync: (filePath, flags, mode) => {
+            const fd = realFs.openSync(filePath, flags, mode)
+            if (filePath === step1Path) {
+              // Pin mtime to fake clock so abandonment age matches fake clock
+              const createdSec = Date.now() / 1000
+              realFs.utimesSync(step1Path, createdSec, createdSec)
+            }
+            return fd
+          },
+          writeSync: (fd, buf, offset, length, position) => {
+            if (!abandonedDuringWrite && Buffer.isBuffer(buf) && buf.toString('utf8').includes('"step":1')) {
+              abandonedDuringWrite = true
+              // Simulate writer stalling past TAKEOVER_LOCK_TIMEOUT_MS while another worker abandons step 1
+              clock.tick(10_000)
+              // Peer reads floor -> atomically creates step1DecisionPath as a directory (abandoned)
+              assert.strictEqual(path.basename(recoveryCache.getCachePath('peer-check')), 'dd-peer-check.json')
+              assert.strictEqual(realFs.lstatSync(step1DecisionPath).isDirectory(), true)
+            }
+            return realFs.writeSync(fd, buf, offset, length, position)
+          },
+        },
+      })
+
+      slowWriterCache.writeToCache('slow-writer-trigger', { ok: true })
+      assert.strictEqual(abandonedDuringWrite, true)
+      assert.strictEqual(realFs.lstatSync(step1DecisionPath).isDirectory(), true)
+      // Late writer wrote pending JSON into step 1, yet floor remains 0 (step 2 sealed at floor 0)
+      assert.strictEqual(JSON.parse(realFs.readFileSync(step1Path, 'utf8')).currFloor, 2)
+      assert.strictEqual(realFs.existsSync(step2Path), true)
+      assert.strictEqual(JSON.parse(realFs.readFileSync(step2Path, 'utf8')).currFloor, 0)
+      assert.strictEqual(path.basename(recoveryCache.getCachePath('post-abandon-key')), 'dd-post-abandon-key.json')
+      // Obsolete marker was not retired because step 1 failed to commit
+      assert.strictEqual(realFs.existsSync(marker1), true)
+
+      // Case 2: commit wins the decision race right before recovery calls mkdirSync ->
+      // recovery sees EEXIST with regular-file decisionPath, honors the committed floor,
+      // and never rolls back floor 4 to floor 0
+      const step3Path = path.join(cacheDir, 'dd-epoch.step.3')
+      const step3DecisionPath = `${step3Path}.decision`
+      const step4Path = path.join(cacheDir, 'dd-epoch.step.4')
+      const step3RotatedAt = Date.now()
+      realFs.writeFileSync(step3Path, JSON.stringify({
+        step: 3,
+        currFloor: 4,
+        prevFloor: 0,
+        rotatedAt: step3RotatedAt,
+        pending: true,
+      }), 'utf8')
+      const step3CreatedSec = Date.now() / 1000
+      realFs.utimesSync(step3Path, step3CreatedSec, step3CreatedSec)
+
+      // Advance past abandonment timeout so racingReader tries to abandon step 3 via mkdirSync
+      clock.tick(10_000)
+      let committedBeforeMkdir = false
+      const racingReaderCache = loadFsCache({
+        fs: {
+          mkdirSync: (dirPath, opts) => {
+            if (!committedBeforeMkdir && dirPath === step3DecisionPath) {
+              committedBeforeMkdir = true
+              // Fallback writer commits step 3 right before mkdirSync executes
+              const fd = realFs.openSync(
+                step3DecisionPath,
+                realFs.constants.O_CREAT | realFs.constants.O_EXCL | realFs.constants.O_WRONLY,
+                0o600
+              )
+              realFs.closeSync(fd)
+            }
+            return realFs.mkdirSync(dirPath, opts)
+          },
+        },
+      })
+
+      // Entry written at floor 4 must remain reachable and recovery must NOT create a rollback step 4
+      const floor4Key = 'commit-wins-floor4'
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${floor4Key}.g4.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { floor4: true } }),
+        'utf8'
+      )
+      assert.deepStrictEqual(racingReaderCache.readFromCache(floor4Key), { data: { floor4: true } })
+      assert.strictEqual(committedBeforeMkdir, true)
+      assert.strictEqual(realFs.lstatSync(step3DecisionPath).isFile(), true)
+      // Trigger prune — must not seal step 4 with an older floor
+      racingReaderCache.writeToCache('after-commit-wins', { ok: true })
+      assert.strictEqual(realFs.existsSync(step4Path), false)
+      assert.strictEqual(
+        path.basename(racingReaderCache.getCachePath('after-commit-wins')),
+        'dd-after-commit-wins.g4.json'
+      )
+      assert.deepStrictEqual(racingReaderCache.readFromCache(floor4Key), { data: { floor4: true } })
     })
   })
 
@@ -1692,6 +1814,100 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.existsSync(ownedLockPath), false)
       assert.strictEqual(realFs.existsSync(stolenLockPath), true)
       assert.strictEqual(realFs.readFileSync(stolenLockPath, 'utf8'), otherLock)
+    })
+
+    it('releases populated fetch locks left behind by slow O_EXCL fallback writes after verifying token', () => {
+      useFakeClock()
+
+      // Case 1: O_EXCL fallback write takes 3_000ms (> 2_500ms write window) -> caller bypasses
+      // and releases its populated lock so another worker acquires immediately without waiting 2m
+      const key = 'slow-fallback-lock-cleanup'
+      let slowedWrite = false
+      const slowCache = loadFsCache({
+        fs: {
+          linkSync: () => {
+            throw Object.assign(new Error('hard links unsupported'), { code: 'ENOTSUP' })
+          },
+          writeSync: (fd, buf, offset, length, position) => {
+            const bytes = realFs.writeSync(fd, buf, offset, length, position)
+            if (!slowedWrite && Buffer.isBuffer(buf) && buf.toString('utf8').includes('"token"')) {
+              slowedWrite = true
+              clock.tick(3_000)
+            }
+            return bytes
+          },
+        },
+      })
+      const lockPath = slowCache.getLockPath(key)
+      const slowDone = sinon.spy()
+      slowCache.withCache(
+        key,
+        (cacheKey, done) => {
+          // Exceeding writeDeadline caused acquireLockFile to return undefined and bypass cache
+          assert.strictEqual(cacheKey, null)
+          // Populated lock must already have been released by acquireLockFile
+          assert.strictEqual(realFs.existsSync(lockPath), false)
+          done(null, { bypassed: true })
+        },
+        slowDone
+      )
+      assert.strictEqual(slowedWrite, true)
+      sinon.assert.calledOnceWithExactly(slowDone, null, { bypassed: true })
+
+      // A second worker can immediately acquire the lock and populate the cache
+      const peerCache = loadFsCache()
+      const peerDone = sinon.spy()
+      peerCache.withCache(
+        key,
+        (cacheKey, done) => {
+          assert.strictEqual(cacheKey, key)
+          peerCache.writeToCache(cacheKey, { cachedByPeer: true })
+          done(null, { cachedByPeer: true })
+        },
+        peerDone
+      )
+      sinon.assert.calledOnceWithExactly(peerDone, null, { cachedByPeer: true })
+      assert.deepStrictEqual(peerCache.readFromCache(key), { data: { cachedByPeer: true } })
+
+      // Case 2: slow fallback write whose lock was already replaced by another owner's token
+      // must NOT delete the other owner's lock during cleanup
+      const stolenKey = 'slow-fallback-lock-replaced'
+      const stolenLockPath = slowCache.getLockPath(stolenKey)
+      const foreignLock = JSON.stringify({
+        token: 'foreign-owner-token',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now() + 10_000,
+      })
+      let replacedDuringWrite = false
+      const slowStolenCache = loadFsCache({
+        fs: {
+          linkSync: () => {
+            throw Object.assign(new Error('hard links unsupported'), { code: 'ENOTSUP' })
+          },
+          writeSync: (fd, buf, offset, length, position) => {
+            const bytes = realFs.writeSync(fd, buf, offset, length, position)
+            if (!replacedDuringWrite && Buffer.isBuffer(buf) && buf.toString('utf8').includes('"token"')) {
+              replacedDuringWrite = true
+              clock.tick(3_000)
+              realFs.writeFileSync(stolenLockPath, foreignLock, 'utf8')
+            }
+            return bytes
+          },
+        },
+      })
+      const stolenDone = sinon.spy()
+      slowStolenCache.withCache(
+        stolenKey,
+        (cacheKey, done) => {
+          assert.strictEqual(cacheKey, null)
+          done(null, { bypassed: true })
+        },
+        stolenDone
+      )
+      assert.strictEqual(replacedDuringWrite, true)
+      assert.strictEqual(realFs.existsSync(stolenLockPath), true)
+      assert.strictEqual(realFs.readFileSync(stolenLockPath, 'utf8'), foreignLock)
     })
   })
 
