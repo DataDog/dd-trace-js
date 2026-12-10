@@ -55,6 +55,32 @@ describe('Plugin', () => {
     throw new Error(`Invalid type: ${type}`)
   }
 
+  // OpenAI retired every legacy completions model, so the `llm` tests run against a canned completions response
+  // instead of a cassette.
+  function getLangChainOpenAiLlm (options = {}) {
+    const fetch = async (url, init) => {
+      const { prompt, n = 1 } = JSON.parse(init.body)
+      const prompts = Array.isArray(prompt) ? prompt : [prompt]
+      const choices = prompts.flatMap((_, promptIndex) => Array.from({ length: n }, (_, choice) => ({
+        text: `4 (${promptIndex}.${choice})`,
+        index: promptIndex * n + choice,
+        logprobs: null,
+        finish_reason: 'stop',
+      })))
+
+      return new Response(JSON.stringify({
+        id: 'cmpl-test',
+        object: 'text_completion',
+        created: 1,
+        model: options.model,
+        choices,
+        usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 },
+      }), { headers: { 'content-type': 'application/json' } })
+    }
+
+    return new langchainOpenai.OpenAI({ ...options, configuration: { fetch } })
+  }
+
   function getLangChainAnthropicClient (type = 'chat', options = {}) {
     Object.assign(options, {
       clientOptions: {
@@ -203,7 +229,7 @@ describe('Plugin', () => {
         })
 
         it('instruments a langchain llm call for a single prompt', async () => {
-          const llm = getLangChainOpenAiClient('llm', { model: 'gpt-3.5-turbo-instruct' })
+          const llm = getLangChainOpenAiLlm({ model: 'gpt-3.5-turbo-instruct' })
           const checkTraces = agent
             .assertSomeTraces(traces => {
               assert.strictEqual(traces[0].length, 1)
@@ -238,7 +264,7 @@ describe('Plugin', () => {
               })
             })
 
-          const llm = getLangChainOpenAiClient('llm', { model: 'gpt-3.5-turbo-instruct' })
+          const llm = getLangChainOpenAiLlm({ model: 'gpt-3.5-turbo-instruct' })
           const result = await llm.generate(['what is 2 + 2?', 'what is the circumference of the earth?'])
 
           assert.ok(result.generations[0][0].text)
@@ -259,7 +285,7 @@ describe('Plugin', () => {
               })
             })
 
-          const llm = getLangChainOpenAiClient('llm', { model: 'gpt-3.5-turbo-instruct', n: 2 })
+          const llm = getLangChainOpenAiLlm({ model: 'gpt-3.5-turbo-instruct', n: 2 })
           const result = await llm.generate(['what is 2 + 2?'])
 
           assert.ok(result.generations[0][0].text)
@@ -305,13 +331,13 @@ describe('Plugin', () => {
                 resource: 'langchain.chat_models.openai.ChatOpenAI',
                 meta: {
                   'langchain.request.provider': 'openai',
-                  'langchain.request.model': 'gpt-4',
+                  'langchain.request.model': 'gpt-4.1',
                   'langchain.request.type': 'chat_model',
                 },
               })
             })
 
-          const chatModel = getLangChainOpenAiClient('chat', { model: 'gpt-4' })
+          const chatModel = getLangChainOpenAiClient('chat', { model: 'gpt-4.1' })
           const result = await chatModel.invoke('Hello!')
 
           assert.ok(result.content)
@@ -327,11 +353,11 @@ describe('Plugin', () => {
 
               assertObjectContains(span.meta, {
                 'langchain.request.provider': 'openai',
-                'langchain.request.model': 'gpt-4',
+                'langchain.request.model': 'gpt-4.1',
               })
             })
 
-          const chatModel = getLangChainOpenAiClient('chat', { model: 'gpt-4' })
+          const chatModel = getLangChainOpenAiClient('chat', { model: 'gpt-4.1' })
           const messages = [
             { role: 'system', content: 'You only respond with one word answers' },
             { role: 'human', content: 'Hello!' },
@@ -351,11 +377,11 @@ describe('Plugin', () => {
 
               assertObjectContains(span.meta, {
                 'langchain.request.provider': 'openai',
-                'langchain.request.model': 'gpt-4',
+                'langchain.request.model': 'gpt-4.1',
               })
             })
 
-          const chatModel = getLangChainOpenAiClient('chat', { model: 'gpt-4' })
+          const chatModel = getLangChainOpenAiClient('chat', { model: 'gpt-4.1' })
           const messages = [
             new langchainMessages.SystemMessage('You only respond with one word answers'),
             new langchainMessages.HumanMessage('Hello!'),
@@ -375,7 +401,7 @@ describe('Plugin', () => {
 
               assertObjectContains(span.meta, {
                 'langchain.request.provider': 'openai',
-                'langchain.request.model': 'gpt-4',
+                'langchain.request.model': 'gpt-4.1',
               })
             })
 
@@ -396,7 +422,7 @@ describe('Plugin', () => {
             },
           ]
 
-          const model = getLangChainOpenAiClient('chat', { model: 'gpt-4' })
+          const model = getLangChainOpenAiClient('chat', { model: 'gpt-4.1' })
 
           const modelWithTools = model.bindTools(tools)
 
@@ -499,7 +525,7 @@ describe('Plugin', () => {
               })
             })
 
-          const model = getLangChainOpenAiClient('chat', { model: 'gpt-4' })
+          const model = getLangChainOpenAiClient('chat', { model: 'gpt-4.1' })
           const parser = new langchainOutputParsers.StringOutputParser()
 
           const chain = model.pipe(parser)
@@ -519,7 +545,7 @@ describe('Plugin', () => {
             'Tell me a short joke about {topic} in the style of {style}'
           )
 
-          const model = getLangChainOpenAiClient('chat', { model: 'gpt-4' })
+          const model = getLangChainOpenAiClient('chat', { model: 'gpt-4.1' })
 
           const parser = new langchainOutputParsers.StringOutputParser()
 
@@ -559,7 +585,7 @@ describe('Plugin', () => {
             'Tell me a joke about {topic}'
           )
           const parser = new langchainOutputParsers.StringOutputParser()
-          const model = getLangChainOpenAiClient('chat', { model: 'gpt-4' })
+          const model = getLangChainOpenAiClient('chat', { model: 'gpt-4.1' })
 
           const chain = langchainRunnables.RunnableSequence.from([
             {
@@ -607,7 +633,7 @@ describe('Plugin', () => {
             })
 
           const parser = new langchainOutputParsers.JsonOutputParser()
-          const model = getLangChainOpenAiClient('chat', { model: 'gpt-3.5-turbo' })
+          const model = getLangChainOpenAiClient('chat', { model: 'gpt-4.1' })
 
           // @langchain/core 1.4 rejects messages built by the older core the OpenAI package is pinned to,
           // so hand the parser text, which it accepts from any core.

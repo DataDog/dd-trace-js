@@ -1,0 +1,36 @@
+{
+  "request": {
+    "method": "POST",
+    "url": "https://api.openai.com/v1/chat/completions",
+    "headers": {
+      "Content-Length": "815",
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "User-Agent": "OpenAI/JS 4.104.0",
+      "x-stainless-lang": "js",
+      "x-stainless-package-version": "4.104.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "arm64",
+      "x-stainless-runtime": "node",
+      "x-stainless-runtime-version": "v22.23.5",
+      "x-stainless-retry-count": "0",
+      "x-stainless-timeout": "600",
+      "Accept-Encoding": "gzip,deflate",
+      "Connection": "keep-alive"
+    },
+    "body": "{\n  \"model\": \"gpt-4.1\",\n  \"temperature\": 1,\n  \"top_p\": 1,\n  \"frequency_penalty\": 0,\n  \"presence_penalty\": 0,\n  \"n\": 1,\n  \"stream\": false,\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"extract_fictional_info\",\n        \"description\": \"Get the fictional information from the body of the input text\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"name\": {\n              \"type\": \"string\",\n              \"description\": \"Name of the character\"\n            },\n            \"origin\": {\n              \"type\": \"string\",\n              \"description\": \"Where they live\"\n            }\n          }\n        }\n      }\n    }\n  ],\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"My name is SpongeBob and I live in Bikini Bottom.\"\n    }\n  ]\n}"
+  },
+  "response": {
+    "status": {
+      "code": 200,
+      "message": "OK"
+    },
+    "headers": {
+      "Date": "Mon, 07 Dec 2026 18:35:37 GMT",
+      "Content-Type": "application/json",
+      "Connection": "keep-alive",
+      "openai-version": "2020-10-01"
+    },
+    "body": "{\"id\":\"chatcmpl-EsXqkE2JzVg8BQyMtX6QnOFtJfAzc\",\"object\":\"chat.completion\",\"created\":1796668538,\"model\":\"gpt-4.1-2025-04-14\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_a7Tdy6ODlLMq7aeL3gnTbcSe\",\"type\":\"function\",\"function\":{\"name\":\"extract_fictional_info\",\"arguments\":\"{\\\"name\\\":\\\"SpongeBob\\\",\\\"origin\\\":\\\"Bikini Bottom\\\"}\"}}],\"refusal\":null,\"annotations\":[]},\"logprobs\":null,\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":78,\"completion_tokens\":26,\"total_tokens\":104,\"prompt_tokens_details\":{\"cached_tokens\":0,\"audio_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":0,\"audio_tokens\":0,\"accepted_prediction_tokens\":0,\"rejected_prediction_tokens\":0}},\"service_tier\":\"default\",\"system_fingerprint\":\"fp_2143164288\"}"
+  }
+}
