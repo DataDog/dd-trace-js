@@ -109,7 +109,7 @@ function enableMetadata () {
  *   dropped.
  */
 function setDependencyMetadata (name, version, metadata) {
-  if (!config?.telemetry.DD_TELEMETRY_DEPENDENCY_COLLECTION_ENABLED) {
+  if (!metadataEnabled || !config?.telemetry.DD_TELEMETRY_DEPENDENCY_COLLECTION_ENABLED) {
     return
   }
   const dependency = `${name} ${version}`

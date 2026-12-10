@@ -1332,6 +1332,7 @@ describe('Telemetry dependency metadata', () => {
     // force first publish to load cached requires
     moduleLoadStartChannel.publish({})
     requirePackageJson.returns({ version: '1.0.0' })
+    dependencies.enableMetadata()
   })
 
   afterEach(() => {
@@ -1400,7 +1401,7 @@ describe('Telemetry dependency metadata', () => {
 
     const extendedHeartbeat = requests.find(({ reqType }) => reqType === 'app-extended-heartbeat')
     assert.deepStrictEqual(extendedHeartbeat.payload.dependencies, [
-      { name: 'plain-module', version: '1.0.0' },
+      { name: 'plain-module', version: '1.0.0', metadata: [] },
       { name: 'custom-module', version: '1.0.0', metadata: [reached] },
       { name: 'other-module', version: '2.0.0', metadata: [registered] },
     ])

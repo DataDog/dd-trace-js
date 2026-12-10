@@ -634,6 +634,7 @@ describe('dependencies', () => {
 
     it('should send a dependency once when it is detected and updated in the same tick', async () => {
       global.setImmediate = originalSetImmediate
+      dependencies.enableMetadata()
       start()
       loadModule('custom-module')
       dependencies.setDependencyMetadata('custom-module', '1.0.0', [registered])
@@ -646,6 +647,7 @@ describe('dependencies', () => {
 
     it('should send at most 100 metadata entries per dependency', () => {
       const metadata = Array.from({ length: 101 }, (_, index) => ({ type: 'reachability', value: String(index) }))
+      dependencies.enableMetadata()
       start()
       dependencies.setDependencyMetadata('custom-module', '1.0.0', metadata.slice(0, 100))
       dependencies.setDependencyMetadata('custom-module', '1.0.0', metadata)
@@ -666,8 +668,17 @@ describe('dependencies', () => {
     })
 
     it('should ignore metadata set before start', () => {
+      dependencies.enableMetadata()
       dependencies.setDependencyMetadata('custom-module', '1.0.0', [registered])
       start()
+      loadModule('custom-module')
+
+      assert.deepStrictEqual(sentDependencies(), [[{ name: 'custom-module', version: '1.0.0', metadata: [] }]])
+    })
+
+    it('should ignore metadata while it is not enabled', () => {
+      start()
+      dependencies.setDependencyMetadata('custom-module', '1.0.0', [registered])
       loadModule('custom-module')
 
       assert.deepStrictEqual(sentDependencies(), [[{ name: 'custom-module', version: '1.0.0' }]])
