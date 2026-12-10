@@ -1838,6 +1838,60 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.existsSync(path.join(cacheDir, 'dd-epoch.step.4.floor.5')), true)
       assert.deepStrictEqual(fallbackCache.readFromCache(floor5Key), { data: { floor: 5 } })
     })
+
+    it('preserves the cache floor when older epoch step records are removed', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+      const cacheDir = fsCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      // Commit step 1 (floor 2) and step 2 (floor 5)
+      const oldSec1 = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      const marker1 = path.join(cacheDir, 'dd-aged-step1.gen.1')
+      realFs.writeFileSync(marker1, '', 'utf8')
+      realFs.utimesSync(marker1, oldSec1, oldSec1)
+      fsCache.writeToCache('trigger-step1', { s: 1 })
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, 'dd-epoch.step.1')), true)
+
+      clock.tick(65 * 60 * 1000)
+      const oldSec2 = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      const marker2 = path.join(cacheDir, 'dd-aged-step2.gen.4')
+      realFs.writeFileSync(marker2, '', 'utf8')
+      realFs.utimesSync(marker2, oldSec2, oldSec2)
+      const floor5Key = 'survives-step1-deletion'
+      fsCache.writeToCache(floor5Key, { floor: 5 })
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, 'dd-epoch.step.2')), true)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${floor5Key}.g5.json`)), true)
+
+      // Simulate tmp cleaner deleting the oldest step record (step 1 and its floor marker)
+      realFs.unlinkSync(path.join(cacheDir, 'dd-epoch.step.1'))
+      realFs.unlinkSync(path.join(cacheDir, 'dd-epoch.step.1.floor.2'))
+
+      // Floor 5 entry remains readable, locks stay in generation 5 (never gen 0)
+      assert.deepStrictEqual(fsCache.readFromCache(floor5Key), { data: { floor: 5 } })
+      assert.strictEqual(path.basename(fsCache.getLockPath('lock-after-step1-del')), 'dd-lock-after-step1-del.g5.lock')
+
+      // Even if step 2's payload file is also removed while dd-epoch.step.2.floor.5 remains,
+      // recovery preserves floor 5 and seals step 3 at floor 5 without recreating step 1
+      realFs.unlinkSync(path.join(cacheDir, 'dd-epoch.step.2'))
+      assert.deepStrictEqual(fsCache.readFromCache(floor5Key), { data: { floor: 5 } })
+      clock.tick(5 * 60 * 1000 + 1)
+      fsCache.writeToCache('seal-after-step2-del', { ok: true })
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, 'dd-epoch.step.1')), false)
+      const step3Path = path.join(cacheDir, 'dd-epoch.step.3')
+      assert.strictEqual(realFs.existsSync(step3Path), true)
+      assert.strictEqual(JSON.parse(realFs.readFileSync(step3Path, 'utf8')).currFloor, 5)
+
+      // Missing lower per-key epoch marker (.gen.6 removed while .gen.7 exists) still resolves gen 7
+      const gapKey = 'per-key-marker-gap'
+      realFs.writeFileSync(path.join(cacheDir, `dd-${gapKey}.gen.7`), '', 'utf8')
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${gapKey}.g7.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { gen: 7 } }),
+        'utf8'
+      )
+      assert.deepStrictEqual(fsCache.readFromCache(gapKey), { data: { gen: 7 } })
+    })
   })
 
   describe('atomic locks, token ownership, and crash recovery', () => {
@@ -1891,30 +1945,91 @@ describe('ci-visibility/requests/fs-cache', () => {
       sinon.assert.calledOnce(openSpy)
     })
 
-    it('honors the 2-second grace window for empty fallback locks before treating them as stale', () => {
+    it('honors a skew-aware grace window for empty and partial fallback locks before treating them as stale', () => {
       useFakeClock()
       const fsCache = loadFsCache()
-      const key = 'empty-grace'
-      const lockPath = fsCache.getLockPath(key)
-      const nowSec = Date.now() / 1000
 
-      // Fresh 0-byte lock: must be treated as active, not immediately stolen
-      realFs.writeFileSync(lockPath, '', 'utf8')
-      realFs.utimesSync(lockPath, nowSec, nowSec)
+      // Case 1: empty fallback lock stays active with 3s of clock skew (ahead or behind) and
+      // only expires after TAKEOVER_LOCK_TIMEOUT_MS (10s)
+      const emptyKey = 'empty-grace-skew'
+      const emptyLockPath = fsCache.getLockPath(emptyKey)
+      const skewedBehindSec = (Date.now() - 3_000) / 1000
+      realFs.writeFileSync(emptyLockPath, '', 'utf8')
+      realFs.utimesSync(emptyLockPath, skewedBehindSec, skewedBehindSec)
 
-      const fetchFn = sinon.spy((cacheKey, done) => {
-        fsCache.writeToCache(cacheKey, { stolen: true })
-        done(null, { stolen: true })
+      const emptyFetch = sinon.spy((cacheKey, done) => {
+        fsCache.writeToCache(cacheKey, { stolen: 'empty' })
+        done(null, { stolen: 'empty' })
       })
-      const onDone = sinon.spy()
+      const onEmptyDone = sinon.spy()
 
-      fsCache.withCache(key, fetchFn, onDone)
-      sinon.assert.notCalled(fetchFn)
+      fsCache.withCache(emptyKey, emptyFetch, onEmptyDone)
+      // At 3s skew + 6s elapsed (9s < 10s), empty lock is still initializing
+      clock.tick(6_000)
+      sinon.assert.notCalled(emptyFetch)
 
-      // After 2_000ms elapses while lock stays 0-byte, waiter treats it as stale and takes over
-      clock.tick(2_500)
-      sinon.assert.calledOnce(fetchFn)
-      sinon.assert.calledWithExactly(onDone, null, { stolen: true })
+      // Past 10s total age, waiter treats it as stale and takes over
+      clock.tick(1_500)
+      sinon.assert.calledOnce(emptyFetch)
+      sinon.assert.calledWithExactly(onEmptyDone, null, { stolen: 'empty' })
+
+      // Case 2: empty fallback lock with +3s forward clock skew (within 5s MAX_CLOCK_SKEW_MS) stays active
+      const emptyFutureKey = 'empty-grace-future-skew'
+      const emptyFutureLockPath = fsCache.getLockPath(emptyFutureKey)
+      const skewedAheadSec = (Date.now() + 3_000) / 1000
+      realFs.writeFileSync(emptyFutureLockPath, '', 'utf8')
+      realFs.utimesSync(emptyFutureLockPath, skewedAheadSec, skewedAheadSec)
+
+      const emptyFutureFetch = sinon.spy((cacheKey, done) => {
+        fsCache.writeToCache(cacheKey, { stolen: 'empty-future' })
+        done(null, { stolen: 'empty-future' })
+      })
+      const onEmptyFutureDone = sinon.spy()
+
+      fsCache.withCache(emptyFutureKey, emptyFutureFetch, onEmptyFutureDone)
+      clock.tick(12_000)
+      sinon.assert.notCalled(emptyFutureFetch)
+      clock.tick(1_500)
+      sinon.assert.calledOnce(emptyFutureFetch)
+      sinon.assert.calledWithExactly(onEmptyFutureDone, null, { stolen: 'empty-future' })
+
+      // Case 3: partial JSON payload written by O_CREAT|O_EXCL fallback also stays active across
+      // the skew-aware grace period and is only taken over once expired
+      const partialKey = 'partial-json-grace'
+      const partialLockPath = fsCache.getLockPath(partialKey)
+      const partialCreatedSec = (Date.now() - 3_000) / 1000
+      realFs.writeFileSync(partialLockPath, '{"token":"in-progress', 'utf8')
+      realFs.utimesSync(partialLockPath, partialCreatedSec, partialCreatedSec)
+
+      const partialFetch = sinon.spy((cacheKey, done) => {
+        fsCache.writeToCache(cacheKey, { stolen: 'partial' })
+        done(null, { stolen: 'partial' })
+      })
+      const onPartialDone = sinon.spy()
+
+      fsCache.withCache(partialKey, partialFetch, onPartialDone)
+      clock.tick(6_000)
+      sinon.assert.notCalled(partialFetch)
+
+      clock.tick(1_500)
+      sinon.assert.calledOnce(partialFetch)
+      sinon.assert.calledWithExactly(onPartialDone, null, { stolen: 'partial' })
+
+      // Case 4: partial JSON lock whose mtime exceeds +MAX_CLOCK_SKEW_MS is immediately stale
+      const farFutureKey = 'partial-far-future'
+      const farFutureLockPath = fsCache.getLockPath(farFutureKey)
+      const farFutureSec = (Date.now() + 60_000) / 1000
+      realFs.writeFileSync(farFutureLockPath, '{"token":"future', 'utf8')
+      realFs.utimesSync(farFutureLockPath, farFutureSec, farFutureSec)
+
+      const farFutureFetch = sinon.spy((cacheKey, done) => {
+        fsCache.writeToCache(cacheKey, { stolen: 'far-future' })
+        done(null, { stolen: 'far-future' })
+      })
+      const onFarFutureDone = sinon.spy()
+      fsCache.withCache(farFutureKey, farFutureFetch, onFarFutureDone)
+      sinon.assert.calledOnce(farFutureFetch)
+      sinon.assert.calledWithExactly(onFarFutureDone, null, { stolen: 'far-future' })
     })
 
     it('does not allow heartbeat or completion to clobber or delete a lock taken over by another owner', () => {
@@ -2548,6 +2663,96 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.existsSync(gen0Path), false)
       assert.strictEqual(realFs.existsSync(gen1Path), false)
       assert.strictEqual(realFs.existsSync(gen2Path), false)
+    })
+
+    it('recovers cache keys and prunes stale locks after all eight takeover slots expire', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+      const cacheDir = fsCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      // Case 1 (request path): stale lock + 8 expired takeover markers (0..7) recovers cleanly,
+      // advances the key generation, caches the replacement, and removes the stale lock & markers
+      const key1 = 'exhausted-takeover-request'
+      const lockPath1 = fsCache.getLockPath(key1)
+      const staleContent1 = JSON.stringify({
+        token: 'crashed-owner-1',
+        pid: process.pid,
+        host: 'other-host',
+        timestamp: Date.now() - 300_000,
+      })
+      const staleId1 = staleLockId(staleContent1)
+      realFs.writeFileSync(lockPath1, staleContent1, 'utf8')
+      const expiredTakeoverTs = Date.now() - 300_000
+      const markerPaths1 = []
+      for (let gen = 0; gen < 8; gen++) {
+        const markerPath = `${lockPath1}.takeover.${staleId1}.${gen}`
+        realFs.writeFileSync(markerPath, JSON.stringify({
+          token: `expired-takeover-${gen}`,
+          pid: process.pid,
+          host: 'other-host',
+          timestamp: expiredTakeoverTs,
+        }), 'utf8')
+        markerPaths1.push(markerPath)
+      }
+
+      const fetch1 = sinon.spy((cacheKey, done) => {
+        assert.strictEqual(cacheKey, key1)
+        fsCache.writeToCache(cacheKey, { recovered: true })
+        done(null, { recovered: true })
+      })
+      const onDone1 = sinon.spy()
+      fsCache.withCache(key1, fetch1, onDone1)
+      sinon.assert.calledOnce(fetch1)
+      sinon.assert.calledOnceWithExactly(onDone1, null, { recovered: true })
+
+      // Generation advanced to 1, stale lock & all 8 markers cleaned up, new cache entry hit
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${key1}.gen.1`)), true)
+      assert.strictEqual(realFs.existsSync(lockPath1), false)
+      for (const markerPath of markerPaths1) {
+        assert.strictEqual(realFs.existsSync(markerPath), false)
+      }
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${key1}.g1.json`)), true)
+      const secondFetch1 = sinon.spy()
+      const onSecondDone1 = sinon.spy()
+      fsCache.withCache(key1, secondFetch1, onSecondDone1)
+      sinon.assert.notCalled(secondFetch1)
+      sinon.assert.calledOnceWithExactly(onSecondDone1, null, { recovered: true })
+
+      // Case 2 (pruning path): long-stale lock + 8 expired takeover markers (0..7) is pruned
+      // behind generation fencing and all 8 stale markers are cleaned up
+      const key2 = 'exhausted-takeover-prune'
+      const lockPath2 = fsCache.getLockPath(key2)
+      const oldSec = (Date.now() - 300_000) / 1000
+      const staleContent2 = JSON.stringify({
+        token: 'crashed-owner-2',
+        pid: process.pid,
+        host: 'other-host',
+        timestamp: Date.now() - 300_000,
+      })
+      const staleId2 = staleLockId(staleContent2)
+      realFs.writeFileSync(lockPath2, staleContent2, 'utf8')
+      realFs.utimesSync(lockPath2, oldSec, oldSec)
+      const markerPaths2 = []
+      for (let gen = 0; gen < 8; gen++) {
+        const markerPath = `${lockPath2}.takeover.${staleId2}.${gen}`
+        realFs.writeFileSync(markerPath, JSON.stringify({
+          token: `expired-prune-takeover-${gen}`,
+          pid: process.pid,
+          host: 'other-host',
+          timestamp: Date.now() - 300_000,
+        }), 'utf8')
+        realFs.utimesSync(markerPath, oldSec, oldSec)
+        markerPaths2.push(markerPath)
+      }
+
+      clock.tick(5 * 60 * 1000 + 1)
+      fsCache.writeToCache('prune-exhausted-trigger', { ok: true })
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${key2}.gen.1`)), true)
+      assert.strictEqual(realFs.existsSync(lockPath2), false)
+      for (const markerPath of markerPaths2) {
+        assert.strictEqual(realFs.existsSync(markerPath), false)
+      }
     })
 
     it('bypasses cache immediately when lock disappears without cache, unless .takeover is active', () => {

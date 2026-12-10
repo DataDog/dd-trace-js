@@ -22,13 +22,11 @@ const TAKEOVER_WRITE_WINDOW_MS = 2500
 // Must exceed TAKEOVER_WRITE_WINDOW_MS + MAX_CLOCK_SKEW_MS so a host whose clock is ahead
 // by up to MAX_CLOCK_SKEW_MS never expires another host's takeover marker mid-write-window.
 const TAKEOVER_LOCK_TIMEOUT_MS = TAKEOVER_WRITE_WINDOW_MS + MAX_CLOCK_SKEW_MS + 2500
-const MAX_TAKEOVER_GENERATIONS = 8
 const MAX_ABANDONED_STEP_SCAN = 64
 const TAKEOVER_MARKER_INFIX = '.lock.takeover.'
 const EPOCH_STEP_PREFIX = 'dd-epoch.step.'
 const PRUNE_LOCK_PURPOSE = 'prune'
 const MAX_PRUNE_LOCK_RETRIES = 3
-const EMPTY_LOCK_GRACE_MS = 2000
 const PRUNE_INTERVAL_MS = 5 * 60 * 1000
 const MAX_CACHE_FILE_AGE_MS = 2 * CACHE_TTL_MS
 const MAX_TMP_FILE_AGE_MS = 5 * 60 * 1000
@@ -495,23 +493,35 @@ function ensureEpochStepFloorMarker (dir, step, currFloor) {
 }
 
 /**
- * Scans the cache directory for a create-only committed floor marker
+ * Reads the directory entries for epoch floor and marker discovery, returning an empty list
+ * when `dir` does not exist yet or `undefined` on I/O error.
+ *
+ * @param {string} dir
+ * @returns {string[] | undefined}
+ */
+function readEpochDirEntries (dir) {
+  try {
+    return fs.readdirSync(dir)
+  } catch (err) {
+    if (err.code === 'ENOENT') return []
+  }
+}
+
+/**
+ * Scans directory entries for a create-only committed floor marker
  * `dd-epoch.step.<step>.floor.<F>`, returning the highest floor recorded for `step`,
  * `0` when none exist, or `undefined` on I/O error.
  *
  * @param {string} dir
  * @param {number} step
+ * @param {string[]} [entries]
  * @returns {number | undefined}
  */
-function readEpochStepFloorMarker (dir, step) {
-  let entries
-  try {
-    entries = fs.readdirSync(dir)
-  } catch {
-    return
-  }
+function readEpochStepFloorMarker (dir, step, entries) {
+  const names = entries || readEpochDirEntries(dir)
+  if (!names) return
   let maxFloor = 0
-  for (const name of entries) {
+  for (const name of names) {
     const floor = parseEpochStepFloorMarkerFilename(name, step)
     if (floor === undefined || floor <= maxFloor) continue
     try {
@@ -526,54 +536,21 @@ function readEpochStepFloorMarker (dir, step) {
 }
 
 /**
- * Checks whether the exclusively committed directory floor step file `dd-epoch.step.<S>` exists.
- * Returns `undefined` when existence cannot be determined safely.
+ * Discovers the highest directory-wide epoch floor step number present across
+ * `dd-epoch.step.<S>`, `.decision`, and `.floor.<F>` artifacts so deleting older historical
+ * step files never resets floor discovery back to generation zero.
  *
- * @param {string} dir
- * @param {number} step
- * @returns {boolean | undefined}
+ * @param {string[]} entries
  */
-function hasEpochStepFile (dir, step) {
-  try {
-    fs.lstatSync(getEpochStepPath(dir, step))
-    return true
-  } catch (err) {
-    if (err.code === 'ENOENT') return false
+function findLatestEpochStep (entries) {
+  let latestStep = 0
+  for (const name of entries) {
+    const step = parseEpochStepFilename(name)
+    if (step !== undefined && step > latestStep) {
+      latestStep = step
+    }
   }
-}
-
-/**
- * Probes contiguous exclusively committed directory floor step files starting at step 1,
- * returning the highest committed step (or `0` when none exist), or `undefined` on I/O error.
- *
- * @param {string} dir
- * @returns {number | undefined}
- */
-function probeEpochSteps (dir) {
-  const hasFirst = hasEpochStepFile(dir, 1)
-  if (hasFirst === undefined) return
-  if (!hasFirst) return 0
-
-  let low = 1
-  let step = 1
-  let high = 1 + step
-  while (high < Number.MAX_SAFE_INTEGER) {
-    const exists = hasEpochStepFile(dir, high)
-    if (exists === undefined) return
-    if (!exists) break
-    low = high
-    step *= 2
-    high = Math.min(1 + step, Number.MAX_SAFE_INTEGER)
-  }
-
-  while (low + 1 < high) {
-    const mid = low + Math.floor((high - low) / 2)
-    const exists = hasEpochStepFile(dir, mid)
-    if (exists === undefined) return
-    if (exists) low = mid
-    else high = mid
-  }
-  return low
+  return latestStep
 }
 
 /**
@@ -635,32 +612,37 @@ function inspectEpochStepDecision (decisionPath) {
 /**
  * Re-reads a committed fallback step file, falling back to the backup payload in
  * `decisionPath` and then the payload-independent create-only floor marker so a damaged
- * payload can never roll back a committed floor.
+ * or removed payload can never roll back a committed floor.
  *
  * @param {string} dir
  * @param {string} stepPath
  * @param {string} decisionPath
  * @param {number} step
+ * @param {string[]} [entries]
  * @returns {
  *   { state: 'valid' | 'recovered', step: number, currFloor: number, prevFloor: number, rotatedAt: number } |
  *   { state: 'initializing' | 'abandoned' | 'unreadable' }
  * }
  */
-function readCommittedPendingStep (dir, stepPath, decisionPath, step) {
+function readCommittedPendingStep (dir, stepPath, decisionPath, step, entries) {
   let raw
   try {
     raw = fs.readFileSync(stepPath, 'utf8')
-  } catch {
-    return { state: 'unreadable' }
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      return { state: 'unreadable' }
+    }
   }
-  const record = parseEpochStepRecord(raw, step)
-  if (record) {
-    return {
-      state: 'valid',
-      step: record.step,
-      currFloor: record.currFloor,
-      prevFloor: record.prevFloor,
-      rotatedAt: record.rotatedAt,
+  if (raw !== undefined) {
+    const record = parseEpochStepRecord(raw, step)
+    if (record) {
+      return {
+        state: 'valid',
+        step: record.step,
+        currFloor: record.currFloor,
+        prevFloor: record.prevFloor,
+        rotatedAt: record.rotatedAt,
+      }
     }
   }
   try {
@@ -678,7 +660,7 @@ function readCommittedPendingStep (dir, stepPath, decisionPath, step) {
   } catch {
     return { state: 'unreadable' }
   }
-  const floorMarker = readEpochStepFloorMarker(dir, step)
+  const floorMarker = readEpochStepFloorMarker(dir, step, entries)
   if (floorMarker === undefined) {
     return { state: 'unreadable' }
   }
@@ -690,6 +672,9 @@ function readCommittedPendingStep (dir, stepPath, decisionPath, step) {
       prevFloor: floorMarker,
       rotatedAt: 0,
     }
+  }
+  if (raw === undefined) {
+    return { state: 'unreadable' }
   }
   // Neither payload nor floor marker was ever persisted; no generation markers could have been
   // retired at this step's floor, so a stale empty commit can safely be treated as abandoned.
@@ -717,21 +702,26 @@ function readCommittedPendingStep (dir, stepPath, decisionPath, step) {
  *
  * @param {string} dir
  * @param {number} step
+ * @param {string[]} [entries]
  * @returns {
  *   { state: 'valid' | 'recovered', step: number, currFloor: number, prevFloor: number, rotatedAt: number } |
  *   { state: 'initializing' | 'abandoned' | 'unreadable' }
  * }
  */
-function readEpochStepFile (dir, step) {
+function readEpochStepFile (dir, step, entries) {
   const stepPath = getEpochStepPath(dir, step)
   let raw
+  let stepMissing = false
   try {
     raw = fs.readFileSync(stepPath, 'utf8')
-  } catch {
-    return { state: 'unreadable' }
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      return { state: 'unreadable' }
+    }
+    stepMissing = true
   }
 
-  const record = parseEpochStepRecord(raw, step)
+  const record = raw === undefined ? undefined : parseEpochStepRecord(raw, step)
   if (record && !record.pending) {
     return {
       state: 'valid',
@@ -753,16 +743,16 @@ function readEpochStepFile (dir, step) {
           prevFloor: record.prevFloor,
           rotatedAt: record.rotatedAt,
         }
-      : readCommittedPendingStep(dir, stepPath, decisionPath, step)
+      : readCommittedPendingStep(dir, stepPath, decisionPath, step, entries)
   }
   if (decision === 'unreadable') {
     return { state: 'unreadable' }
   }
 
-  // Before classifying a damaged step as initializing or abandoned, check for its create-only
-  // floor marker so a damaged committed step (hardlink or fallback) never rolls back its floor.
+  // Before classifying a damaged or removed step as initializing or abandoned, check for its
+  // create-only floor marker so a committed step (hardlink or fallback) never rolls back.
   if (!record) {
-    const floorMarker = readEpochStepFloorMarker(dir, step)
+    const floorMarker = readEpochStepFloorMarker(dir, step, entries)
     if (floorMarker === undefined) {
       return { state: 'unreadable' }
     }
@@ -779,6 +769,9 @@ function readEpochStepFile (dir, step) {
 
   if (decision === 'abandoned') {
     return { state: 'abandoned' }
+  }
+  if (stepMissing) {
+    return { state: 'unreadable' }
   }
 
   try {
@@ -810,16 +803,77 @@ function readEpochStepFile (dir, step) {
     return { state: 'abandoned' }
   }
   if (resolvedDecision === 'committed') {
-    return readCommittedPendingStep(dir, stepPath, decisionPath, step)
+    return readCommittedPendingStep(dir, stepPath, decisionPath, step, entries)
   }
   return { state: 'unreadable' }
 }
 
 /**
+ * Reads the latest valid exclusively committed directory-wide monotonic epoch floor step
+ * along with the directory entry snapshot used to discover it.
+ *
+ * @param {string} dir
+ * @returns {{
+ *   floor: {
+ *     step: number,
+ *     nextStep: number,
+ *     currFloor: number,
+ *     prevFloor: number,
+ *     rotatedAt: number,
+ *     needsSeal?: boolean,
+ *   },
+ *   entries: string[],
+ * } | undefined}
+ */
+function readDirFloorWithEntries (dir) {
+  const entries = readEpochDirEntries(dir)
+  if (!entries) return
+
+  const latestStep = findLatestEpochStep(entries)
+  if (latestStep === 0) {
+    return {
+      floor: { step: 0, nextStep: 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 },
+      entries,
+    }
+  }
+
+  const minScanStep = Math.max(1, latestStep - MAX_ABANDONED_STEP_SCAN + 1)
+  for (let step = latestStep; step >= minScanStep; step--) {
+    const entry = readEpochStepFile(dir, step, entries)
+    if (entry.state === 'valid' || entry.state === 'recovered') {
+      if (entry.currFloor > 0 && !ensureEpochStepFloorMarker(dir, entry.step, entry.currFloor)) {
+        return
+      }
+      return {
+        floor: {
+          step: entry.step,
+          nextStep: latestStep + 1,
+          currFloor: entry.currFloor,
+          prevFloor: entry.prevFloor,
+          rotatedAt: entry.rotatedAt,
+          needsSeal: entry.state === 'recovered',
+        },
+        entries,
+      }
+    }
+    if (entry.state !== 'abandoned') {
+      return
+    }
+  }
+
+  if (minScanStep === 1) {
+    return {
+      floor: { step: 0, nextStep: latestStep + 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 },
+      entries,
+    }
+  }
+}
+
+/**
  * Reads the latest valid exclusively committed directory-wide monotonic epoch floor step.
- * Recovers damaged committed steps from their backup decision payload or create-only floor
- * marker, and skips confirmed abandoned tail steps left by interrupted `O_EXCL` fallback
- * writes without rolling back committed floors.
+ * Recovers damaged or removed committed steps from their backup decision payload or
+ * create-only floor marker, tolerates deleted historical steps below the active step, and
+ * skips confirmed abandoned tail steps without rolling back committed floors.
  *
  * @param {string} dir
  * @returns {{
@@ -832,36 +886,7 @@ function readEpochStepFile (dir, step) {
  * } | undefined}
  */
 function readDirFloor (dir) {
-  const latestStep = probeEpochSteps(dir)
-  if (latestStep === undefined) return
-  if (latestStep === 0) {
-    return { step: 0, nextStep: 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
-  }
-
-  const minScanStep = Math.max(1, latestStep - MAX_ABANDONED_STEP_SCAN + 1)
-  for (let step = latestStep; step >= minScanStep; step--) {
-    const entry = readEpochStepFile(dir, step)
-    if (entry.state === 'valid' || entry.state === 'recovered') {
-      if (entry.currFloor > 0 && !ensureEpochStepFloorMarker(dir, entry.step, entry.currFloor)) {
-        return
-      }
-      return {
-        step: entry.step,
-        nextStep: latestStep + 1,
-        currFloor: entry.currFloor,
-        prevFloor: entry.prevFloor,
-        rotatedAt: entry.rotatedAt,
-        needsSeal: entry.state === 'recovered',
-      }
-    }
-    if (entry.state !== 'abandoned') {
-      return
-    }
-  }
-
-  if (minScanStep === 1) {
-    return { step: 0, nextStep: latestStep + 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
-  }
+  return readDirFloorWithEntries(dir)?.floor
 }
 
 /**
@@ -995,40 +1020,28 @@ function isPrevFloorActive (floor, now) {
 }
 
 /**
- * Probes contiguous create-only epoch markers starting at `base + 1`, returning the highest
- * generation present in that band (or `base` when none exist), or `undefined` on I/O error.
+ * Finds the highest per-key monotonic epoch marker `dd-<cacheKey>.gen.<N>` in `entries`
+ * within `(minExclusive, maxExclusive)`, returning `minExclusive` when none exist.
  *
- * @param {string} dir
+ * @param {string[]} entries
  * @param {string} cacheKey
- * @param {number} base
- * @returns {number | undefined}
+ * @param {number} minExclusive
+ * @param {number} [maxExclusive]
  */
-function probeEpochMarkers (dir, cacheKey, base) {
-  const first = base + 1
-  const hasFirst = hasCacheEpochMarker(dir, cacheKey, first)
-  if (hasFirst === undefined) return
-  if (!hasFirst) return base
-
-  let low = first
-  let step = 1
-  let high = first + step
-  while (high < Number.MAX_SAFE_INTEGER) {
-    const exists = hasCacheEpochMarker(dir, cacheKey, high)
-    if (exists === undefined) return
-    if (!exists) break
-    low = high
-    step *= 2
-    high = Math.min(first + step, Number.MAX_SAFE_INTEGER)
+function findMaxEpochMarker (entries, cacheKey, minExclusive, maxExclusive) {
+  const prefix = `dd-${cacheKey}.gen.`
+  let maxGen = minExclusive
+  for (const name of entries) {
+    if (!name.startsWith(prefix)) continue
+    const genStr = name.slice(prefix.length)
+    if (!/^[1-9]\d*$/.test(genStr)) continue
+    const gen = Number(genStr)
+    if (!Number.isSafeInteger(gen)) continue
+    if (gen > maxGen && (maxExclusive === undefined || gen < maxExclusive)) {
+      maxGen = gen
+    }
   }
-
-  while (low + 1 < high) {
-    const mid = low + Math.floor((high - low) / 2)
-    const exists = hasCacheEpochMarker(dir, cacheKey, mid)
-    if (exists === undefined) return
-    if (exists) low = mid
-    else high = mid
-  }
-  return low
+  return maxGen
 }
 
 /**
@@ -1041,24 +1054,21 @@ function probeEpochMarkers (dir, cacheKey, base) {
  * @returns {{ activeGen: number, fallbackGen?: number, currFloor: number } | undefined}
  */
 function resolveKeyEpoch (dir, cacheKey) {
-  const floor = readDirFloor(dir)
-  if (!floor) return
+  const floorSnapshot = readDirFloorWithEntries(dir)
+  if (!floorSnapshot) return
 
-  const currBandGen = probeEpochMarkers(dir, cacheKey, floor.currFloor)
-  if (currBandGen === undefined) return
+  const { floor, entries } = floorSnapshot
+  const currBandGen = findMaxEpochMarker(entries, cacheKey, floor.currFloor)
   if (currBandGen > floor.currFloor) {
     return { activeGen: currBandGen, currFloor: floor.currFloor }
   }
 
   if (isPrevFloorActive(floor, Date.now())) {
-    const prevBandGen = probeEpochMarkers(dir, cacheKey, floor.prevFloor)
-    if (prevBandGen === undefined) return
-    if (prevBandGen < floor.currFloor) {
-      return {
-        activeGen: floor.currFloor,
-        fallbackGen: prevBandGen,
-        currFloor: floor.currFloor,
-      }
+    const prevBandGen = findMaxEpochMarker(entries, cacheKey, floor.prevFloor, floor.currFloor)
+    return {
+      activeGen: floor.currFloor,
+      fallbackGen: prevBandGen,
+      currFloor: floor.currFloor,
     }
   }
 
@@ -2057,24 +2067,24 @@ function inspectLockFile (lockPath, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
   }
 
   const now = Date.now()
-  if (content === '') {
-    // Defense in depth for filesystems using the O_CREAT|O_EXCL fallback before writeSync completes.
-    try {
-      const stats = fs.statSync(lockPath)
-      const isActive = timeoutMs === TAKEOVER_LOCK_TIMEOUT_MS
-        ? stats.mtimeMs <= now + MAX_CLOCK_SKEW_MS && now - stats.mtimeMs < timeoutMs
-        : Math.abs(now - stats.mtimeMs) < EMPTY_LOCK_GRACE_MS
-      if (isActive) {
-        return { state: 'active', purpose: 'initializing' }
-      }
-    } catch (err) {
-      if (err.code === 'ENOENT') return { state: 'missing' }
-    }
-    return { state: 'stale', staleId: getStaleLockId(content) }
-  }
-
   const lock = parseLockContent(content)
   if (!lock) {
+    // Defense in depth for filesystems using the O_CREAT|O_EXCL fallback: both empty and
+    // partially written JSON payloads can be observed during TAKEOVER_WRITE_WINDOW_MS and
+    // need a skew-aware grace period so peers within MAX_CLOCK_SKEW_MS never expire an
+    // initializing lock prematurely.
+    if (content === '' || content.startsWith('{')) {
+      try {
+        const stats = fs.statSync(lockPath)
+        const initGraceMs = Math.min(timeoutMs, TAKEOVER_LOCK_TIMEOUT_MS)
+        if (stats.mtimeMs <= now + MAX_CLOCK_SKEW_MS && now - stats.mtimeMs < initGraceMs) {
+          return { state: 'active', purpose: 'initializing' }
+        }
+      } catch (err) {
+        if (err.code === 'ENOENT') return { state: 'missing' }
+        if (TRANSIENT_LOCK_READ_CODES.has(err.code)) return { state: 'unreadable' }
+      }
+    }
     return { state: 'stale', staleId: getStaleLockId(content) }
   }
 
@@ -2168,20 +2178,37 @@ function inspectTakeoverMarkers (dir, lockPath) {
  * @returns {T | 'contended' | 'bypass'}
  */
 function withTakeoverLock (lockPath, staleId, fn) {
+  const dir = path.dirname(lockPath)
+  const prefix = `${path.basename(lockPath)}.takeover.${staleId}.`
+  let entries
+  try {
+    entries = fs.readdirSync(dir)
+  } catch {
+    return 'bypass'
+  }
+
   let highestStaleGen = -1
-  for (let gen = 0; gen < MAX_TAKEOVER_GENERATIONS; gen++) {
-    const markerPath = getTakeoverMarkerPath(lockPath, staleId, gen)
+  const staleMarkerPaths = []
+  for (const name of entries) {
+    if (!name.startsWith(prefix)) continue
+    const genStr = name.slice(prefix.length)
+    if (!/^(?:0|[1-9]\d*)$/.test(genStr)) continue
+    const gen = Number(genStr)
+    if (!Number.isSafeInteger(gen)) continue
+
+    const markerPath = path.join(dir, name)
     const { state } = inspectLockFile(markerPath, TAKEOVER_LOCK_TIMEOUT_MS)
     if (state === 'active' || state === 'unreadable') {
       return 'contended'
     }
     if (state === 'stale') {
-      highestStaleGen = gen
+      if (gen > highestStaleGen) highestStaleGen = gen
+      staleMarkerPaths.push({ gen, markerPath })
     }
   }
 
   const nextGen = highestStaleGen + 1
-  if (nextGen >= MAX_TAKEOVER_GENERATIONS) {
+  if (nextGen > Number.MAX_SAFE_INTEGER) {
     return 'bypass'
   }
 
@@ -2202,10 +2229,9 @@ function withTakeoverLock (lockPath, staleId, fn) {
     releaseOwnedLock(takeoverPath, takeoverToken, TAKEOVER_LOCK_TIMEOUT_MS)
     if (completed) {
       // Safe to remove dead prior generations only after `lockPath` no longer matches `staleId`.
-      for (let gen = 0; gen < nextGen; gen++) {
-        const oldPath = getTakeoverMarkerPath(lockPath, staleId, gen)
-        if (inspectLockFile(oldPath, TAKEOVER_LOCK_TIMEOUT_MS).state === 'stale') {
-          try { fs.unlinkSync(oldPath) } catch { /* ignore */ }
+      for (const { gen, markerPath } of staleMarkerPaths) {
+        if (gen < nextGen && inspectLockFile(markerPath, TAKEOVER_LOCK_TIMEOUT_MS).state === 'stale') {
+          try { fs.unlinkSync(markerPath) } catch { /* ignore */ }
         }
       }
     }
