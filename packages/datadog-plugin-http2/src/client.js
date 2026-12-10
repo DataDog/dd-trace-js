@@ -1,8 +1,7 @@
 'use strict'
 
-const { Buffer } = require('node:buffer')
 const { URL } = require('node:url')
-const { TextDecoder, types: { isProxy, isUint8Array } } = require('node:util')
+const { types: { isProxy } } = require('node:util')
 
 const { storage } = require('../../datadog-core')
 const ClientPlugin = require('../../dd-trace/src/plugins/client')
@@ -30,13 +29,9 @@ const CLIENT = kinds.CLIENT
 
 const HTTP2_HEADER_METHOD = ':method'
 const HTTP2_HEADER_PATH = ':path'
-const HTTP2_HEADER_PROTOCOL = ':protocol'
 const HTTP2_HEADER_STATUS = ':status'
 const HTTP2_METHOD_GET = 'GET'
 const UNOBSERVABLE_HEADER = Symbol('unobservable HTTP/2 header')
-const bufferToString = Object.getOwnPropertyDescriptor(Buffer.prototype, 'toString')?.value
-const bufferUtf8Slice = Object.getOwnPropertyDescriptor(Buffer.prototype, 'utf8Slice')?.value
-let bufferHeaderDecoder
 
 class Http2ClientPlugin extends ClientPlugin {
   static id = 'http2'
@@ -45,49 +40,27 @@ class Http2ClientPlugin extends ClientPlugin {
   bindStart (message) {
     const { authority, options, headers = {} } = message
     const otelSemantics = this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED
-    const quantize = !otelSemantics && this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE && !isProxy(headers)
-    const readRaw = quantize && Array.isArray(headers)
-    const requestHeaders = readRaw ? getRequestPseudoHeaders(headers) : headers
     const sessionDetails = extractSessionDetails(authority, options, otelSemantics)
+    const requestHeaders = Array.isArray(headers) ? undefined : headers
     const requestPath = requestHeaders?.[HTTP2_HEADER_PATH]
-    const observedPath = getPseudoHeaderValue(requestPath)
+    const observedPath = getHeaderText(requestPath)
     const path = observedPath || '/'
     const pathname = stripQueryAndFragment(path)
-    const requestMethod = requestHeaders?.[HTTP2_HEADER_METHOD]
-    let resourceMethod
-    let resourceTarget
-    if (quantize && requestHeaders) {
-      const methodHeader = readRaw ? requestMethod : getHeaderData(requestHeaders, HTTP2_HEADER_METHOD)
-      const pathHeader = readRaw ? requestPath : getHeaderData(requestHeaders, HTTP2_HEADER_PATH)
-      resourceMethod = methodHeader === undefined ? HTTP2_METHOD_GET : getPseudoHeaderValue(methodHeader)
-
-      if (pathHeader === undefined && methodHeader === 'CONNECT') {
-        const protocol = getHeaderData(requestHeaders, HTTP2_HEADER_PROTOCOL)
-        if (protocol !== undefined && protocol !== UNOBSERVABLE_HEADER) {
-          resourceTarget = '/'
-        }
-      } else if (pathHeader === undefined) {
-        resourceTarget = '/'
-      } else if (pathHeader === requestPath && observedPath !== undefined) {
-        resourceTarget = pathname
-      }
-    }
-    const method = (readRaw ? resourceMethod : requestMethod) || HTTP2_METHOD_GET
+    const method = requestHeaders?.[HTTP2_HEADER_METHOD] || HTTP2_METHOD_GET
     const base = `${sessionDetails.protocol}//${sessionDetails.host}:${sessionDetails.port}`
-    const filterPath = readRaw ? '/' : pathname
-    const filterUri = `${base}${filterPath}`
+    const filterUri = `${base}${pathname}`
     const allowed = this.config.filter(filterUri)
     const urlPath = path === '*' ? '/' : pathname
-    const uri = filterPath === urlPath ? filterUri : `${base}${urlPath}`
+    const uri = path === '*' ? `${base}/` : filterUri
     const otelBase = sessionDetails.hasAuth
       ? `${sessionDetails.protocol}//REDACTED:REDACTED@${sessionDetails.host}:${sessionDetails.port}`
       : base
     const otelUri = sessionDetails.hasAuth ? `${otelBase}${urlPath}` : uri
-    let resource = resourceMethod ?? method
+    let resource = method
     if (otelSemantics) {
       resource = otelHttpResourceName(method)
-    } else if (resourceMethod !== undefined && resourceTarget !== undefined) {
-      resource = clientResourceName(resourceMethod, resourceTarget, true)
+    } else if (this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE && headers && !isProxy(headers)) {
+      resource = getQuantizedResourceName(headers, method, path, pathname)
     }
 
     const store = storage('legacy').getStore()
@@ -122,7 +95,8 @@ class Http2ClientPlugin extends ClientPlugin {
 
     addHeaderTags(span, headers, HTTP_REQUEST_HEADERS, this.config)
 
-    if (!hasAmazonSignature(headers, readRaw ? '/' : path)) {
+    // An opaque target could carry a signature in its query.
+    if ((requestPath === undefined || observedPath !== undefined) && !hasAmazonSignature(headers, path)) {
       this.tracer.inject(span, HTTP_HEADERS, headers)
     }
 
@@ -183,27 +157,38 @@ class Http2ClientPlugin extends ClientPlugin {
 }
 
 /**
- * @param {(import('node:http').OutgoingHttpHeader | undefined)[]} headers flat request header names and values
+ * @param {import('node:http2').OutgoingHttpHeaders | (import('node:http').OutgoingHttpHeader | undefined)[]} headers
+ * @param {import('node:http').OutgoingHttpHeader} fallbackMethod
+ * @param {string} path
+ * @param {string} pathname
  */
-function getRequestPseudoHeaders (headers) {
-  const pseudoHeaders = { __proto__: null }
-  for (let i = 0; i < headers.length; i += 2) {
-    const key = getHeaderData(headers, i)
-    if (typeof key !== 'string') {
-      return
-    }
-    if (key[0] !== ':') {
-      continue
-    }
+function getQuantizedResourceName (headers, fallbackMethod, path, pathname) {
+  const fallback = typeof fallbackMethod === 'string' ? fallbackMethod : HTTP2_METHOD_GET
+  let methodHeader
+  let pathHeader
+  if (Array.isArray(headers)) {
+    for (let i = 0; i < headers.length; i += 2) {
+      const key = getHeaderData(headers, i)
+      if (typeof key !== 'string') return fallback
+      if (key[0] !== ':') continue
 
-    const name = key.toLowerCase()
-    if (name !== HTTP2_HEADER_METHOD && name !== HTTP2_HEADER_PATH && name !== HTTP2_HEADER_PROTOCOL) {
-      continue
+      const name = key.toLowerCase()
+      if (name === HTTP2_HEADER_METHOD) {
+        methodHeader = getHeaderData(headers, i + 1)
+      } else if (name === HTTP2_HEADER_PATH) {
+        pathHeader = getHeaderData(headers, i + 1)
+      }
     }
-
-    pseudoHeaders[name] = getHeaderData(headers, i + 1)
+  } else {
+    methodHeader = getHeaderData(headers, HTTP2_HEADER_METHOD)
+    pathHeader = getHeaderData(headers, HTTP2_HEADER_PATH)
   }
-  return pseudoHeaders
+
+  const method = methodHeader === undefined ? HTTP2_METHOD_GET : getHeaderText(methodHeader)
+  if (method === undefined) return fallback
+  const target = pathHeader === undefined && method !== 'CONNECT' ? '/' : getHeaderText(pathHeader)
+  if (!target) return method
+  return clientResourceName(method, target === path ? pathname : stripQueryAndFragment(target), true)
 }
 
 /**
@@ -211,43 +196,22 @@ function getRequestPseudoHeaders (headers) {
  * @param {string | number} key
  */
 function getHeaderData (headers, key) {
-  // Node reads raw array slots directly and copies enumerable properties from header objects.
   const descriptor = Object.getOwnPropertyDescriptor(headers, key)
-  if (descriptor) {
-    if (typeof key === 'number' || descriptor.enumerable) {
-      return Object.hasOwn(descriptor, 'value') ? descriptor.value : UNOBSERVABLE_HEADER
-    }
-  } else if (typeof key === 'number' && (Object.getPrototypeOf(headers) !== Array.prototype ||
-    Object.getPrototypeOf(Array.prototype) !== Object.prototype || key in headers)) {
-    return UNOBSERVABLE_HEADER
-  }
+  if (typeof key === 'string' && !descriptor?.enumerable) return
+  // Missing raw slots can inherit values that Node will read.
+  return descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : UNOBSERVABLE_HEADER
 }
 
 /**
- * @param {import('node:http').OutgoingHttpHeader | Buffer | undefined} headerValue
+ * @param {import('node:http').OutgoingHttpHeader | typeof UNOBSERVABLE_HEADER | undefined} headerValue
  */
-function getPseudoHeaderValue (headerValue) {
-  if (typeof headerValue === 'string' || headerValue === undefined) {
-    return headerValue
+function getHeaderText (headerValue) {
+  if (typeof headerValue === 'string') return headerValue
+  if (!isProxy(headerValue) && Array.isArray(headerValue) && headerValue.length === 1) {
+    headerValue = getHeaderData(headerValue, 0)
   }
-  if (isProxy(headerValue)) {
-    return
-  }
-
-  const value = Array.isArray(headerValue) && headerValue.length === 1 ? getHeaderData(headerValue, 0) : headerValue
-  if (typeof value === 'string' || typeof value === 'number') {
-    return String(value)
-  }
-
-  // Leave custom conversions to Node's serializer.
-  if (isUint8Array(value) && Object.getPrototypeOf(value) === Buffer.prototype &&
-    !Object.hasOwn(value, Symbol.toPrimitive) && !Object.hasOwn(value, 'toString') &&
-    !Object.hasOwn(value, 'utf8Slice') && !Object.hasOwn(value, 'length') &&
-    !Object.hasOwn(Buffer.prototype, Symbol.toPrimitive) && !Object.hasOwn(Buffer.prototype, 'length') &&
-    Object.getOwnPropertyDescriptor(Buffer.prototype, 'toString')?.value === bufferToString &&
-    Object.getOwnPropertyDescriptor(Buffer.prototype, 'utf8Slice')?.value === bufferUtf8Slice) {
-    bufferHeaderDecoder ??= new TextDecoder('utf-8', { ignoreBOM: true })
-    return bufferHeaderDecoder.decode(value)
+  if (typeof headerValue === 'string' || typeof headerValue === 'number') {
+    return String(headerValue)
   }
 }
 
