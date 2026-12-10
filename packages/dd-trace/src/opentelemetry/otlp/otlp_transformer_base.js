@@ -77,7 +77,7 @@ class OtlpTransformerBase {
   }
 
   /**
-   * Recomputes the cached OTLP resource attributes (e.g. after `config.tags` changes post-
+   * Recomputes the cached OTLP resource attributes (e.g. after `config.serviceIdentity.DD_TAGS` changes post-
    * construction, such as a MicroVM clone resume regenerating its runtime-id). Leaves the
    * reader/exporter/protocol otherwise untouched.
    * @param {Attributes} resourceAttributes - Resource attributes

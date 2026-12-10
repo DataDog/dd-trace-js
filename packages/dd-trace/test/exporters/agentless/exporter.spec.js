@@ -115,9 +115,10 @@ describe('AgentlessExporter', () => {
 
       exporter = new Exporter({
         agent: { DD_SITE: 'datadoghq.com' },
-        serviceIdentity: {},
-        env: 'production',
-        tags: { 'runtime-id': 'test-uuid' },
+        serviceIdentity: {
+          DD_ENV: 'production',
+          DD_TAGS: { 'runtime-id': 'test-uuid' },
+        },
       })
 
       assert.ok(writerOptions.metadata)
@@ -146,8 +147,7 @@ describe('AgentlessExporter', () => {
 
       exporter = new Exporter({
         agent: { DD_SITE: 'datadoghq.com' },
-        serviceIdentity: {},
-        tags: { 'runtime-id': 'test-uuid' },
+        serviceIdentity: { DD_TAGS: { 'runtime-id': 'test-uuid' } },
       })
 
       assert.strictEqual(Object.hasOwn(writerOptions.metadata, 'containerID'), false)
@@ -166,14 +166,15 @@ describe('AgentlessExporter', () => {
 
       const config = {
         agent: { DD_SITE: 'datadoghq.com' },
-        serviceIdentity: {},
-        env: 'production',
-        tags: { 'runtime-id': 'test-uuid' },
+        serviceIdentity: {
+          DD_ENV: 'production',
+          DD_TAGS: { 'runtime-id': 'test-uuid' },
+        },
       }
 
       exporter = new Exporter(config)
 
-      config.tags['runtime-id'] = 'new-uuid'
+      config.serviceIdentity.DD_TAGS['runtime-id'] = 'new-uuid'
 
       assert.strictEqual(writerOptions.metadata.runtimeID, 'new-uuid')
     })
@@ -191,14 +192,15 @@ describe('AgentlessExporter', () => {
 
       const config = {
         agent: { DD_SITE: 'datadoghq.com' },
-        serviceIdentity: {},
-        env: 'production',
-        tags: { 'runtime-id': 'test-uuid' },
+        serviceIdentity: {
+          DD_ENV: 'production',
+          DD_TAGS: { 'runtime-id': 'test-uuid' },
+        },
       }
 
       exporter = new Exporter(config)
 
-      config.env = 'staging'
+      config.serviceIdentity.DD_ENV = 'staging'
 
       assert.strictEqual(writerOptions.metadata.env, 'staging')
     })
@@ -206,7 +208,7 @@ describe('AgentlessExporter', () => {
 
   describe('export', () => {
     it('should append spans to writer and schedule flush', () => {
-      exporter = new Exporter({ agent: {}, serviceIdentity: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
+      exporter = new Exporter({ agent: {}, serviceIdentity: { DD_TAGS: {} }, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
       const spans = [{ name: 'test' }]
 
       exporter.export(spans)
@@ -220,7 +222,7 @@ describe('AgentlessExporter', () => {
     })
 
     it('should batch multiple exports into one flush', () => {
-      exporter = new Exporter({ agent: {}, serviceIdentity: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
+      exporter = new Exporter({ agent: {}, serviceIdentity: { DD_TAGS: {} }, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
       const spans = [{ name: 'test' }]
 
       exporter.export(spans)
@@ -236,7 +238,7 @@ describe('AgentlessExporter', () => {
     })
 
     it('should re-arm timer after flush for subsequent exports', () => {
-      exporter = new Exporter({ agent: {}, serviceIdentity: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
+      exporter = new Exporter({ agent: {}, serviceIdentity: { DD_TAGS: {} }, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
       const spans = [{ name: 'test' }]
 
       // First cycle
@@ -253,7 +255,7 @@ describe('AgentlessExporter', () => {
     })
 
     it('should flush immediately when flushInterval is 0', () => {
-      exporter = new Exporter({ agent: {}, serviceIdentity: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 0 } })
+      exporter = new Exporter({ agent: {}, serviceIdentity: { DD_TAGS: {} }, flush: { DD_TRACE_FLUSH_INTERVAL: 0 } })
       const spans = [{ name: 'test' }]
 
       exporter.export(spans)
@@ -265,7 +267,7 @@ describe('AgentlessExporter', () => {
 
   describe('flush', () => {
     beforeEach(() => {
-      exporter = new Exporter({ agent: {}, serviceIdentity: {}, tags: {}, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
+      exporter = new Exporter({ agent: {}, serviceIdentity: { DD_TAGS: {} }, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
     })
 
     it('should flush writer immediately', () => {

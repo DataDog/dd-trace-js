@@ -33,8 +33,8 @@ class DatadogTracer {
     this._service = service
     // Lowercased once for span_format's per-span base-service comparison.
     this.serviceLower = typeof service === 'string' ? service.toLowerCase() : ''
-    this._version = config.version
-    this._env = config.env
+    this._version = config.serviceIdentity.DD_VERSION
+    this._env = config.serviceIdentity.DD_ENV
     this._debug = config.debug
     this._prioritySampler = prioritySampler ?? new PrioritySampler(this._env, config.sampling)
 
@@ -83,7 +83,7 @@ class DatadogTracer {
       traces,
       spanMetrics: this._processor.getSpanMetricsStartupConfig(),
     }
-    if (config.reportHostname) {
+    if (config.tracing.DD_TRACE_REPORT_HOSTNAME) {
       this._hostname = os.hostname()
     }
   }
@@ -125,7 +125,7 @@ class DatadogTracer {
       ctx.setTag('service.name', this._service)
     }
 
-    span.addTags(this._config.tags)
+    span.addTags(this._config.serviceIdentity.DD_TAGS)
     span.addTags(options.tags)
 
     return span

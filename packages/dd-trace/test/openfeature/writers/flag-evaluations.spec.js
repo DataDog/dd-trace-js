@@ -16,16 +16,18 @@ const telemetryMetrics = require('../../../src/telemetry/metrics')
 const endpoint = '/api/v2/flagevaluation'
 const config = {
   agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
-  serviceIdentity: { DD_SERVICE: 'checkout-service' },
-  env: 'test',
-  version: '1.2.3',
+  serviceIdentity: {
+    DD_SERVICE: 'checkout-service',
+    DD_ENV: 'test',
+    DD_VERSION: '1.2.3',
+  },
 }
 const route = { url: config.agent.DD_TRACE_AGENT_URL, basePath: '', headers: {} }
 const consumerConfig = {
   url: route.url,
   service: config.serviceIdentity.DD_SERVICE,
-  env: config.env,
-  version: config.version,
+  env: config.serviceIdentity.DD_ENV,
+  version: config.serviceIdentity.DD_VERSION,
 }
 
 function loadWriter (overrides = {}) {

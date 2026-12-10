@@ -72,7 +72,7 @@ class NativeSpaceProfiler {
       if (strategies.includes(oomExportStrategies.PROCESS)) {
         this.#identityRefreshListener = () => {
           try {
-            Object.assign(this.#tags, config.tags)
+            Object.assign(this.#tags, config.serviceIdentity.DD_TAGS)
             monitorOutOfMemory()
           } catch (error) {
             log.error(error)

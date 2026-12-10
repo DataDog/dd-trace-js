@@ -23,7 +23,7 @@ const processor = new DataStreamsProcessor({
   // The comparison baseline still reads service identity from the top level.
   service,
   env,
-  serviceIdentity: { DD_SERVICE: service },
+  serviceIdentity: { DD_SERVICE: service, DD_ENV: env },
   flush: { DD_TRACE_FLUSH_INTERVAL: 2_147_483_647 },
 })
 processor.writer.flush = () => {}

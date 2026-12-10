@@ -1601,10 +1601,10 @@ describe('OpenTelemetry Traces', () => {
       })
       const config = getConfigFresh()
       const exporter = createOtlpTraceExporter(config)
-      const initialRuntimeId = config.tags['runtime-id']
+      const initialRuntimeId = config.serviceIdentity.DD_TAGS['runtime-id']
       const startupResource = exporter.getStartupResourceAttributes()
 
-      config.tags['runtime-id'] = 'refreshed-id'
+      config.serviceIdentity.DD_TAGS['runtime-id'] = 'refreshed-id'
       identityRefreshChannel.publish(config)
       exporter.export([createMockSpan()])
 
@@ -1622,15 +1622,15 @@ describe('OpenTelemetry Traces', () => {
         runtimeIds.push(runtimeId.value.stringValue)
       })
       const firstConfig = getConfigFresh()
-      firstConfig.tags['runtime-id'] = 'first-initial-id'
+      firstConfig.serviceIdentity.DD_TAGS['runtime-id'] = 'first-initial-id'
       const firstExporter = createOtlpTraceExporter(firstConfig)
 
       const secondConfig = getConfigFresh()
-      secondConfig.tags['runtime-id'] = 'second-initial-id'
+      secondConfig.serviceIdentity.DD_TAGS['runtime-id'] = 'second-initial-id'
       const secondExporter = createOtlpTraceExporter(secondConfig)
 
-      firstConfig.tags['runtime-id'] = 'stale-first-id'
-      secondConfig.tags['runtime-id'] = 'second-refreshed-id'
+      firstConfig.serviceIdentity.DD_TAGS['runtime-id'] = 'stale-first-id'
+      secondConfig.serviceIdentity.DD_TAGS['runtime-id'] = 'second-refreshed-id'
       identityRefreshChannel.publish(secondConfig)
       firstExporter.export([createMockSpan()])
       secondExporter.export([createMockSpan()])
@@ -1660,19 +1660,21 @@ describe('OpenTelemetry Traces', () => {
       })
 
       const traceConfig = getConfigFresh()
-      traceConfig.tags['runtime-id'] = 'initial-trace-id'
+      traceConfig.serviceIdentity.DD_TAGS['runtime-id'] = 'initial-trace-id'
       const traceExporter = createOtlpTraceExporter(traceConfig)
       const statsConfig = {
         OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'http://localhost:4318/v1/metrics',
-        serviceIdentity: { DD_SERVICE: 'svc' },
-        tags: { 'runtime-id': 'initial-stats-id' },
+        serviceIdentity: {
+          DD_SERVICE: 'svc',
+          DD_TAGS: { 'runtime-id': 'initial-stats-id' },
+        },
         tracing: {},
       }
       processTags.initialize(statsConfig)
       const statsExporter = createOtlpSpanStatsExporter(statsConfig)
 
-      traceConfig.tags['runtime-id'] = 'refreshed-trace-id'
-      statsConfig.tags['runtime-id'] = 'refreshed-stats-id'
+      traceConfig.serviceIdentity.DD_TAGS['runtime-id'] = 'refreshed-trace-id'
+      statsConfig.serviceIdentity.DD_TAGS['runtime-id'] = 'refreshed-stats-id'
       identityRefreshChannel.publish(traceConfig)
       traceExporter.export([createMockSpan()])
       statsExporter.export(createSpanStatsDrain(), 10 * 1e9)

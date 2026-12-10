@@ -990,7 +990,7 @@ describe('OpenTelemetry Logs', () => {
       })
       const { config, logs } = setupLogs()
 
-      config.tags['runtime-id'] = 'refreshed-id'
+      config.serviceIdentity.DD_TAGS['runtime-id'] = 'refreshed-id'
       identityRefreshChannel.publish(config)
       logs.getLogger('test-logger').emit({ body: 'test' })
 

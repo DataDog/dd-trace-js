@@ -117,11 +117,11 @@ function buildResourceAttributes (tags, { reportHostname, service, env, serviceV
 function createOtlpSpanStatsExporter (config) {
   const { OtlpStatsExporter } = require('./otlp_span_stats_exporter')
   const protocol = config.OTEL_EXPORTER_OTLP_METRICS_PROTOCOL || 'http/json'
-  const buildSpanStatsResourceAttributes = () => buildResourceAttributes(config.tags, {
-    reportHostname: config.reportHostname,
+  const buildSpanStatsResourceAttributes = () => buildResourceAttributes(config.serviceIdentity.DD_TAGS, {
+    reportHostname: config.tracing.DD_TRACE_REPORT_HOSTNAME,
     service: config.serviceIdentity.DD_SERVICE,
-    env: config.env,
-    serviceVersion: config.version,
+    env: config.serviceIdentity.DD_ENV,
+    serviceVersion: config.serviceIdentity.DD_VERSION,
   })
   const exporter = new OtlpStatsExporter(
     config.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,

@@ -22,8 +22,9 @@ class AgentlessExporter {
    * @param {object} config.agent
    * @param {string} [config.agent.DD_SITE] - The Datadog site. Defaults to 'datadoghq.com'.
    * @param {{ DD_TRACE_FLUSH_INTERVAL: number }} config.flush - Batch flush interval in ms
-   * @param {string} [config.env] - Environment name
-   * @param {object} config.tags - Tags including runtime-id
+   * @param {object} config.serviceIdentity
+   * @param {string} [config.serviceIdentity.DD_ENV] - Environment name
+   * @param {object} config.serviceIdentity.DD_TAGS - Tags including runtime-id
    */
   constructor (config) {
     this.#config = config
@@ -42,8 +43,8 @@ class AgentlessExporter {
       hostname: os.hostname(),
       // Read live off `config` (instead of copying the value) so a later change
       // (e.g. a MicroVM clone resume) is picked up by the next data-pipeline export.
-      get env () { return config.env },
-      get runtimeID () { return config.tags['runtime-id'] },
+      get env () { return config.serviceIdentity.DD_ENV },
+      get runtimeID () { return config.serviceIdentity.DD_TAGS['runtime-id'] },
     }
     if (containerId) metadata.containerId = containerId
 

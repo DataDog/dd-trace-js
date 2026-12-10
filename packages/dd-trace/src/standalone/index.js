@@ -17,7 +17,7 @@ function configure (config) {
 
   extractCh.subscribe(onSpanExtract)
 
-  return new TraceSourcePrioritySampler(config.env)
+  return new TraceSourcePrioritySampler(config.serviceIdentity.DD_ENV)
 }
 
 function onSpanExtract ({ spanContext = {} }) {
