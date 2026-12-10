@@ -59,16 +59,15 @@ class Http2ClientPlugin extends ClientPlugin {
     if (quantize && requestHeaders) {
       const methodHeader = readRaw ? requestMethod : getHeaderData(requestHeaders, HTTP2_HEADER_METHOD)
       const pathHeader = readRaw ? requestPath : getHeaderData(requestHeaders, HTTP2_HEADER_PATH)
-      resourceMethod = getPseudoHeaderValue(methodHeader === undefined ? HTTP2_METHOD_GET : methodHeader)
+      resourceMethod = methodHeader === undefined ? HTTP2_METHOD_GET : getPseudoHeaderValue(methodHeader)
 
-      if (pathHeader === undefined) {
-        resourceTarget = '/'
-        if (methodHeader === 'CONNECT') {
-          const protocol = getHeaderData(requestHeaders, HTTP2_HEADER_PROTOCOL)
-          if (protocol === undefined || protocol === UNOBSERVABLE_HEADER) {
-            resourceTarget = ''
-          }
+      if (pathHeader === undefined && methodHeader === 'CONNECT') {
+        const protocol = getHeaderData(requestHeaders, HTTP2_HEADER_PROTOCOL)
+        if (protocol !== undefined && protocol !== UNOBSERVABLE_HEADER) {
+          resourceTarget = '/'
         }
+      } else if (pathHeader === undefined) {
+        resourceTarget = '/'
       } else if (pathHeader === requestPath && observedPath !== undefined) {
         resourceTarget = pathname
       }
@@ -214,18 +213,14 @@ function getRequestPseudoHeaders (headers) {
 function getHeaderData (headers, key) {
   // Node reads raw array slots directly and copies enumerable properties from header objects.
   const descriptor = Object.getOwnPropertyDescriptor(headers, key)
-  if (!descriptor) {
-    if (typeof key === 'number' && (Object.getPrototypeOf(headers) !== Array.prototype ||
-      Object.getPrototypeOf(Array.prototype) !== Object.prototype || Object.hasOwn(Array.prototype, key) ||
-      Object.hasOwn(Object.prototype, key))) {
-      return UNOBSERVABLE_HEADER
+  if (descriptor) {
+    if (typeof key === 'number' || descriptor.enumerable) {
+      return Object.hasOwn(descriptor, 'value') ? descriptor.value : UNOBSERVABLE_HEADER
     }
-    return
+  } else if (typeof key === 'number' && (Object.getPrototypeOf(headers) !== Array.prototype ||
+    Object.getPrototypeOf(Array.prototype) !== Object.prototype || key in headers)) {
+    return UNOBSERVABLE_HEADER
   }
-  if (typeof key === 'string' && !descriptor.enumerable) {
-    return
-  }
-  return Object.hasOwn(descriptor, 'value') ? descriptor.value : UNOBSERVABLE_HEADER
 }
 
 /**
