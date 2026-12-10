@@ -927,8 +927,9 @@ declare namespace tracer {
         redactionEnabled?: boolean,
         /**
          * Whether AI Guard identifies the MCP server of the MCP tool calls it evaluates, and checks the
-         * tool calls that MCP SDK clients make with `Client.callTool` before they run. When `false`, MCP
-         * tool calls are evaluated as ordinary tool calls and `Client.callTool` calls are not checked.
+         * tool calls that `@modelcontextprotocol/sdk` 1.27.1 or later clients make with `Client.callTool`
+         * before they run. When `false`, MCP tool calls are evaluated as ordinary tool calls and
+         * `Client.callTool` calls are not checked.
          * Listing `mcp` in `DD_AI_GUARD_DISABLED_INTEGRATIONS` also turns the `Client.callTool` check off.
          * @default true
          * @env DD_AI_GUARD_MCP_ENABLED
