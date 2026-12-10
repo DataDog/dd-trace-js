@@ -351,6 +351,18 @@ describe('findScriptFromPartialPath', function () {
       assert.strictEqual(state.findScriptFromPartialPath('/app/ΟΣ/index.mjs')?.scriptId, 'script-id')
     })
 
+    it('should match a letter outside the Basic Multilingual Plane case-insensitively', function () {
+      // `𐐀` lowercases to `𐐨`, but each of them spans two UTF-16 code units
+      const state = createState([
+        // A `sourceURL` comment can give a script a literal file URL
+        { scriptId: 'literal', url: 'file:///app/literal/𐐨.mjs' },
+        { scriptId: 'encoded', url: 'file:///app/encoded/%F0%90%90%A8.mjs' },
+      ])
+
+      assert.strictEqual(state.findScriptFromPartialPath('literal/𐐀.mjs')?.scriptId, 'literal')
+      assert.strictEqual(state.findScriptFromPartialPath('encoded/𐐀.mjs')?.scriptId, 'encoded')
+    })
+
     it('should match a script by the host of its UNC file URL', function () {
       const state = createState([
         { scriptId: 'server-a', url: 'file://server-a/share/index.js' },
@@ -375,6 +387,17 @@ describe('findScriptFromPartialPath', function () {
         sourceMapURL: 'chunk.js.map',
         source,
       })
+    })
+
+    it('should match a probe given as a file URL to a source with a query', function () {
+      const state = createState([
+        { scriptId: 'script-id', url: 'file:///app/dist/index.js', sourceMapURL: 'index.js.map' },
+      ], ['../src/test%20file.ts?variant=%61'])
+
+      assert.strictEqual(
+        state.findScriptFromPartialPath('file:///app/src/test%20file.ts?variant=%61')?.scriptId,
+        'script-id'
+      )
     })
 
     it('should match a source that might be percent-encoded by its literal and decoded path', function () {

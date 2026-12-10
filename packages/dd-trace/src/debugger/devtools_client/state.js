@@ -52,8 +52,12 @@ module.exports = {
   findScriptFromPartialPath (path) {
     if (!path) return null // This shouldn't happen, but better safe than sorry
 
-    // Script file paths are decoded, so a probe given as a file URL has to be decoded too
+    // Script file paths are decoded and lowercased, so a probe given as a file URL has to be decoded too, and every
+    // probe lowercased. Lowercase whole paths, not one character at a time, because how a letter lowercases can depend
+    // on the letters around it, such as a `Σ` that ends a word, and a letter outside the Basic Multilingual Plane spans
+    // two characters.
     if (FILE_URL_REGEX.test(path)) path = decodeFileUrl(path)
+    path = path.toLowerCase()
 
     const bestMatch = { url: null, scriptId: null, sourceMapURL: null, source: null }
     let maxMatchLength = -1
@@ -69,10 +73,8 @@ module.exports = {
 
       // Compare characters from the end
       while (i >= 0 && j >= 0) {
-        // Lowercase both paths one character at a time, because lowercasing a whole string depends on the surrounding
-        // characters, which turns a `Σ` that ends a word into `ς` instead of `σ`
-        const fileChar = filePath[i].toLowerCase()
-        const pathChar = path[j].toLowerCase()
+        const fileChar = filePath[i]
+        const pathChar = path[j]
 
         // Check if both characters is a path boundary
         const isBoundary = (fileChar === '/' || fileChar === '\\') && (pathChar === '/' || pathChar === '\\' ||
@@ -224,7 +226,8 @@ session.on('Debugger.scriptParsed', ({ params }) => {
       for (const source of sources) {
         // TODO: Take source map `sourceRoot` into account?
         const script = {
-          filePath: `file://${resolveSource(dir, source)}`,
+          // Lowercase file paths once here, rather than on every probe lookup
+          filePath: `file://${resolveSource(dir, source)}`.toLowerCase(),
           decoded: false,
           url,
           scriptId,
@@ -240,15 +243,19 @@ session.on('Debugger.scriptParsed', ({ params }) => {
         loadedScripts.push(script)
         // Some bundlers, such as Turbopack, percent-encode sources. Others, such as webpack, write them as is. Match
         // both, but prefer the literal path when the two tie.
-        const decodedSource = decodePath(source)
+        const decodedSource = decodeFileUrl(source)
         if (decodedSource !== source) {
-          loadedScripts.push({ ...script, filePath: `file://${resolveSource(dir, decodedSource)}`, decoded: true })
+          loadedScripts.push({
+            ...script,
+            filePath: `file://${resolveSource(dir, decodedSource)}`.toLowerCase(),
+            decoded: true,
+          })
         }
       }
     } else {
       const { url, scriptId, sourceMapURL } = params
       loadedScripts.push({
-        filePath: decodeFileUrl(url),
+        filePath: decodeFileUrl(url).toLowerCase(),
         decoded: false,
         url,
         scriptId,

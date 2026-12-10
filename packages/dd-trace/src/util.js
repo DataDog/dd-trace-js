@@ -217,7 +217,7 @@ function decodePath (path) {
  * Decode the percent-encoding in the path of a file URL, but keep its query and fragment as they are, because URLs
  * whose queries only differ in their encoding load distinct ES modules.
  *
- * @param {string} url - The file URL, or the part of it that follows `file://`
+ * @param {string} url - The file URL, the part of it that follows `file://`, or a URL relative to a file URL
  */
 function decodeFileUrl (url) {
   const path = stripQueryAndFragment(url)
