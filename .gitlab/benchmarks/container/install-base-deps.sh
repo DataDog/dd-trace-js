@@ -45,6 +45,10 @@ if [ ! -d "/tmp/benchmarking-platform-tools" ]; then
     git clone git@github.com:DataDog/benchmarking-platform-tools /tmp/benchmarking-platform-tools
   fi
 fi
+git -C /tmp/benchmarking-platform-tools merge-base --is-ancestor "$BP_TOOLS_REF" origin/main || {
+  echo "BP_TOOLS_REF $BP_TOOLS_REF is not on benchmarking-platform-tools main" >&2
+  exit 1
+}
 git -C /tmp/benchmarking-platform-tools checkout --detach "$BP_TOOLS_REF"
 
 mkdir -p /app
