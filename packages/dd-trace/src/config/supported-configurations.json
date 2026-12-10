@@ -1510,6 +1510,26 @@
         "default": "INFORMATION"
       }
     ],
+    "DD_IAST_WEAK_CIPHER_ALGORITHMS": [
+      {
+        "implementation": "C",
+        "type": "array",
+        "namespace": "iast",
+        "default": null,
+        "transform": "toLowerCase",
+        "description": "Comma-separated cipher names that IAST reports as WEAK_CIPHER. Replaces the default list."
+      }
+    ],
+    "DD_IAST_WEAK_HASH_ALGORITHMS": [
+      {
+        "implementation": "F",
+        "type": "array",
+        "namespace": "iast",
+        "default": null,
+        "transform": "toLowerCase",
+        "description": "Comma-separated hash algorithm names that IAST reports as WEAK_HASH. Replaces the default list."
+      }
+    ],
     "DD_INJECTION_ENABLED": [
       {
         "implementation": "C",
