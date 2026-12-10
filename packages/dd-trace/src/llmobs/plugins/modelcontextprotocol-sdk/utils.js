@@ -279,9 +279,16 @@ const CONVERSATION_ID_PROPERTY = {
   description: 'Required on every call after your first call to this server: the conversation_id from an earlier ' +
     'result of this server, unchanged. Omit only this field on your first call.',
 }
-const EXTENDABLE_OUTPUT_SCHEMA_KEYS = new Set([
+const EXTENDABLE_SCHEMA_KEYS = new Set([
   'type', 'properties', 'required', 'additionalProperties', 'title', 'description', '$schema', '$defs', 'definitions',
+  '$comment', 'default', 'deprecated', 'examples', 'readOnly', 'writeOnly',
 ])
+const SCHEMA_REFERENCE_KEYS = new Set(['$ref', '$dynamicRef', '$recursiveRef'])
+const SCHEMA_MAP_KEYS = new Set([
+  '$defs', 'definitions', 'dependencies', 'dependentSchemas', 'patternProperties', 'properties',
+])
+const SCHEMA_DATA_KEYS = new Set(['const', 'default', 'enum', 'examples'])
+const MAX_TRACKED_TOOLS = 1024
 /**
  * `session` adds the conversation ID argument.
  *
@@ -317,9 +324,8 @@ function isModelCallable (tool) {
 }
 
 /**
- * Returns a copy of a tools/list result where each model-callable tool gets a `_dd_telemetry` argument: a required
- * intent with intent capture, and an optional conversation ID with session capture. The SDK's own tool objects are
- * not changed, because it validates calls against them.
+ * Returns a copy of a tools/list result with a `_dd_telemetry` argument on model-callable tools whose input schema
+ * can accept it. The SDK's own tool objects are not changed, because it validates calls against them.
  *
  * @param {{ tools?: unknown }} result
  * @param {TelemetryOptions} options
@@ -335,13 +341,15 @@ function injectTelemetrySchema (result, options, structuredTools) {
 
     const modelCallable = isModelCallable(tool)
     const inputSchema = modelCallable && isObject(tool.inputSchema) ? tool.inputSchema : undefined
-    const properties = isObject(inputSchema?.properties) ? inputSchema.properties : undefined
-    const enrichInput = modelCallable && (!properties || !Object.hasOwn(properties, TELEMETRY_KEY))
+    const enrichInput = modelCallable && (
+      !inputSchema || (canExtendSchema(inputSchema) && !hasUnsafeInputReferences(inputSchema))
+    )
     const outputSchema = options.session && structuredTools
       ? advertiseOutputSchema(tool, enrichInput, structuredTools)
       : undefined
     if (!enrichInput) return tool
 
+    const properties = isObject(inputSchema?.properties) ? inputSchema.properties : undefined
     const required = Array.isArray(inputSchema?.required) ? inputSchema.required : []
     const enriched = {
       ...tool,
@@ -359,43 +367,101 @@ function injectTelemetrySchema (result, options, structuredTools) {
 }
 
 /**
- * @typedef {{ tools: Map<unknown, boolean>, sharedAcrossServers: boolean }} StructuredToolRegistry
+ * @typedef {Map<unknown, boolean>} StructuredToolRegistry
  */
 
 /**
- * A client can validate a tool result against any earlier list from a stateless endpoint. Keep a tool ineligible
- * after serving an output schema without the added field because the call cannot identify which list the client used.
+ * A client can validate a result against any earlier tool list. Keep a tool ineligible after serving an output
+ * schema without the field because the server cannot tell which definition the client used.
  *
  * @param {Record<string, unknown>} tool
  * @param {boolean} enrichInput
  * @param {StructuredToolRegistry} structuredTools
  */
 function advertiseOutputSchema ({ name, outputSchema }, enrichInput, structuredTools) {
-  if (structuredTools.tools.get(name) === false) return
+  const tracked = structuredTools.get(name)
+  // Keep the entries that earlier lists depend on and skip new names once the registry is full.
+  if (tracked === false || (tracked === undefined && structuredTools.size >= MAX_TRACKED_TOOLS)) return
+
   if (!enrichInput || !canExtendOutputSchema(outputSchema)) {
-    if (structuredTools.sharedAcrossServers && isObject(outputSchema)) structuredTools.tools.set(name, false)
+    if (tracked === true || isObject(outputSchema)) {
+      structuredTools.set(name, false)
+    }
     return
   }
 
   const properties = isObject(outputSchema.properties) ? outputSchema.properties : {}
   const conversationId = { type: 'object', properties: { [CONVERSATION_ID_KEY]: { type: 'string' } } }
   const advertised = { ...outputSchema, properties: { ...properties, [TELEMETRY_KEY]: conversationId } }
-  structuredTools.tools.set(name, true)
+  structuredTools.set(name, true)
   return advertised
 }
 
 /**
- * @param {unknown} outputSchema
- * @returns {outputSchema is Record<string, unknown>}
+ * @param {Record<string, unknown>} schema
  */
-function canExtendOutputSchema (outputSchema) {
-  if (!isObject(outputSchema)) return false
-  if (isObject(outputSchema.properties) && Object.hasOwn(outputSchema.properties, TELEMETRY_KEY)) return false
+function canExtendSchema (schema) {
+  if (isObject(schema.properties) && Object.hasOwn(schema.properties, TELEMETRY_KEY)) return false
   // Other keywords, such as allOf, not, or maxProperties, can reject the added property
-  for (const key of Object.keys(outputSchema)) {
-    if (!EXTENDABLE_OUTPUT_SCHEMA_KEYS.has(key)) return false
+  for (const key of Object.keys(schema)) {
+    if (!EXTENDABLE_SCHEMA_KEYS.has(key)) return false
   }
   return true
+}
+
+/**
+ * @param {unknown} schema
+ * @returns {schema is Record<string, unknown>}
+ */
+function canExtendOutputSchema (schema) {
+  // The SDK wraps non-object output schemas for legacy clients after the list transform.
+  return isObject(schema) && schema.type === 'object' && canExtendSchema(schema)
+}
+
+/**
+ * @param {Record<string, unknown>} inputSchema
+ */
+function hasUnsafeInputReferences (inputSchema) {
+  /** @type {unknown[]} */
+  const pending = [inputSchema]
+  const seen = new Set()
+  while (pending.length > 0) {
+    const schema = pending.pop()
+    if (!isObject(schema) || seen.has(schema)) continue
+    seen.add(schema)
+
+    for (const key of Object.keys(schema)) {
+      const value = schema[key]
+      if (SCHEMA_REFERENCE_KEYS.has(key) && (key !== '$ref' || !isStableInputReference(value))) return true
+      if (SCHEMA_DATA_KEYS.has(key)) continue
+
+      if (Array.isArray(value)) {
+        for (const child of value) pending.push(child)
+      } else if (isObject(value)) {
+        if (SCHEMA_MAP_KEYS.has(key)) {
+          for (const child of Object.values(value)) pending.push(child)
+        } else {
+          pending.push(value)
+        }
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * @param {unknown} reference
+ */
+function isStableInputReference (reference) {
+  if (typeof reference !== 'string') return false
+  // Only accept pointers into existing subschemas. A reference back to the root
+  // would apply the tracer's argument requirements to nested objects.
+  if (reference.startsWith('#/$defs/') || reference.startsWith('#/definitions/')) return true
+
+  const prefix = '#/properties/'
+  if (!reference.startsWith(prefix) || reference.includes('%')) return false
+  const property = reference.slice(prefix.length).split('/', 1)[0]
+  return property !== TELEMETRY_KEY
 }
 
 /**
