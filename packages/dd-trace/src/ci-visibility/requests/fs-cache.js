@@ -24,6 +24,7 @@ const TAKEOVER_WRITE_WINDOW_MS = 2500
 const TAKEOVER_LOCK_TIMEOUT_MS = TAKEOVER_WRITE_WINDOW_MS + MAX_CLOCK_SKEW_MS + 2500
 const MAX_TAKEOVER_GENERATIONS = 8
 const TAKEOVER_MARKER_INFIX = '.lock.takeover.'
+const EPOCH_FLOOR_FILENAME = 'dd-epoch.floor'
 const PRUNE_LOCK_PURPOSE = 'prune'
 const MAX_PRUNE_LOCK_RETRIES = 3
 const EMPTY_LOCK_GRACE_MS = 2000
@@ -331,6 +332,43 @@ function parseLockFilename (name) {
 }
 
 /**
+ * Parses a per-key monotonic epoch marker filename `dd-<key>.gen.<N>`.
+ *
+ * @param {string} name
+ * @returns {{ key: string, gen: number } | undefined}
+ */
+function parseEpochMarkerFilename (name) {
+  const match = /^dd-(.+)\.gen\.([1-9]\d*)$/.exec(name)
+  if (!match) return
+  const gen = Number(match[2])
+  if (!Number.isSafeInteger(gen)) return
+  return { key: match[1], gen }
+}
+
+/**
+ * Extracts the cache key and generation from any non-epoch-marker cache entry filename
+ * (`.json`, `.lock`, `.takeover`, or `.tmp.`), returning `undefined` for unrelated filenames.
+ *
+ * @param {string} name
+ * @returns {{ key: string, gen: number } | undefined}
+ */
+function parseCacheEntryName (name) {
+  if (!name.startsWith('dd-') || name === EPOCH_FLOOR_FILENAME) return
+  let base = name
+  const tmpIndex = base.indexOf('.tmp.')
+  if (tmpIndex > 0) {
+    base = base.slice(0, tmpIndex)
+  }
+  const infixIndex = base.indexOf(TAKEOVER_MARKER_INFIX)
+  if (infixIndex > 0) {
+    base = `${base.slice(0, infixIndex)}.lock`
+  } else if (base.endsWith('.takeover')) {
+    base = base.slice(0, -'.takeover'.length)
+  }
+  return parseCacheFilename(base) || parseLockFilename(base)
+}
+
+/**
  * @param {string} dir
  * @param {string} cacheKey
  * @param {number} gen
@@ -358,26 +396,119 @@ function hasCacheEpochMarker (dir, cacheKey, gen) {
 }
 
 /**
- * Reads the active monotonic epoch generation for `cacheKey`. Returns `0` when no epoch
- * markers exist, or `undefined` when epoch state cannot be read safely.
+ * Reads the directory-wide append-only monotonic epoch floor log written when obsolete
+ * per-key epoch markers are retired. Each step is first-writer-wins so concurrent or
+ * stalled writers can never fork or roll back the committed floor chain.
+ *
+ * @param {string} dir
+ * @returns {{ step: number, currFloor: number, prevFloor: number, rotatedAt: number } | undefined}
+ */
+function readDirFloor (dir) {
+  try {
+    const raw = fs.readFileSync(path.join(dir, EPOCH_FLOOR_FILENAME), 'utf8')
+    if (raw === '') {
+      return { step: 0, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
+    }
+    const lines = raw.split('\n')
+    // Ignore any trailing unterminated fragment from a concurrent or crashed partial append.
+    lines.pop()
+    let best = { step: 0, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
+    let sawNonEmptyLine = false
+    for (const line of lines) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      sawNonEmptyLine = true
+      const parts = trimmed.split(',')
+      if (parts.length !== 4) continue
+      const step = Number(parts[0])
+      const currFloor = Number(parts[1])
+      const prevFloor = Number(parts[2])
+      const rotatedAt = Number(parts[3])
+      if (
+        !Number.isSafeInteger(step) || step <= 0 ||
+        !Number.isSafeInteger(currFloor) || currFloor <= 0 ||
+        !Number.isSafeInteger(prevFloor) || prevFloor < 0 ||
+        !Number.isSafeInteger(rotatedAt) || rotatedAt < 0
+      ) {
+        continue
+      }
+      if (
+        step === best.step + 1 &&
+        prevFloor === best.currFloor &&
+        currFloor > best.currFloor
+      ) {
+        best = { step, currFloor, prevFloor, rotatedAt }
+      }
+    }
+    if (sawNonEmptyLine && best.step === 0) return
+    return best
+  } catch (err) {
+    if (err.code === 'ENOENT') return { step: 0, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
+  }
+}
+
+/**
+ * Appends a monotonic directory epoch floor step via `O_APPEND`. Leading and trailing
+ * newlines isolate each record from any partial line left by a crashed writer.
+ *
+ * @param {string} dir
+ * @param {number} step
+ * @param {number} currFloor
+ * @param {number} prevFloor
+ * @param {number} rotatedAt
+ */
+function appendDirFloor (dir, step, currFloor, prevFloor, rotatedAt) {
+  try {
+    fs.appendFileSync(
+      path.join(dir, EPOCH_FLOOR_FILENAME),
+      `\n${step},${currFloor},${prevFloor},${rotatedAt}\n`,
+      { encoding: 'utf8', mode: 0o600 }
+    )
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Checks whether the previous directory floor is still within its post-rotation grace window.
+ *
+ * @param {{ currFloor: number, prevFloor: number, rotatedAt: number }} floor
+ * @param {number} now
+ */
+function isPrevFloorActive (floor, now) {
+  return (
+    floor.prevFloor !== floor.currFloor &&
+    now >= floor.rotatedAt - MAX_CLOCK_SKEW_MS &&
+    now - floor.rotatedAt <= MAX_CACHE_FILE_AGE_MS
+  )
+}
+
+/**
+ * Probes contiguous create-only epoch markers starting at `base + 1`, returning the highest
+ * generation present in that band (or `base` when none exist), or `undefined` on I/O error.
  *
  * @param {string} dir
  * @param {string} cacheKey
+ * @param {number} base
  * @returns {number | undefined}
  */
-function readCacheGen (dir, cacheKey) {
-  const hasFirst = hasCacheEpochMarker(dir, cacheKey, 1)
+function probeEpochMarkers (dir, cacheKey, base) {
+  const first = base + 1
+  const hasFirst = hasCacheEpochMarker(dir, cacheKey, first)
   if (hasFirst === undefined) return
-  if (!hasFirst) return 0
+  if (!hasFirst) return base
 
-  let low = 1
-  let high = 2
+  let low = first
+  let step = 1
+  let high = first + step
   while (high < Number.MAX_SAFE_INTEGER) {
     const exists = hasCacheEpochMarker(dir, cacheKey, high)
     if (exists === undefined) return
     if (!exists) break
     low = high
-    high = Math.min(high * 2, Number.MAX_SAFE_INTEGER)
+    step *= 2
+    high = Math.min(first + step, Number.MAX_SAFE_INTEGER)
   }
 
   while (low + 1 < high) {
@@ -391,6 +522,40 @@ function readCacheGen (dir, cacheKey) {
 }
 
 /**
+ * Resolves the active monotonic epoch generation for `cacheKey` together with any still-active
+ * previous directory floor fallback so in-flight keys survive floor rotation without misses
+ * while all new acquisitions and writes migrate immediately to `currFloor`.
+ *
+ * @param {string} dir
+ * @param {string} cacheKey
+ * @returns {{ activeGen: number, fallbackGen?: number, currFloor: number } | undefined}
+ */
+function resolveKeyEpoch (dir, cacheKey) {
+  const floor = readDirFloor(dir)
+  if (!floor) return
+
+  const currBandGen = probeEpochMarkers(dir, cacheKey, floor.currFloor)
+  if (currBandGen === undefined) return
+  if (currBandGen > floor.currFloor) {
+    return { activeGen: currBandGen, currFloor: floor.currFloor }
+  }
+
+  if (isPrevFloorActive(floor, Date.now())) {
+    const prevBandGen = probeEpochMarkers(dir, cacheKey, floor.prevFloor)
+    if (prevBandGen === undefined) return
+    if (prevBandGen < floor.currFloor) {
+      return {
+        activeGen: floor.currFloor,
+        fallbackGen: prevBandGen,
+        currFloor: floor.currFloor,
+      }
+    }
+  }
+
+  return { activeGen: floor.currFloor, currFloor: floor.currFloor }
+}
+
+/**
  * Advances the active monotonic epoch past `expectedGen` using create-only `O_CREAT|O_EXCL`
  * markers so a resumed pruner or expired takeover holder from an earlier epoch can never
  * unlink a newer epoch's lock or cache file, and a stalled advancement can never roll back.
@@ -401,19 +566,21 @@ function readCacheGen (dir, cacheKey) {
  * @returns {number | undefined}
  */
 function advanceCacheGen (dir, cacheKey, expectedGen) {
-  const currentGen = readCacheGen(dir, cacheKey)
-  if (currentGen === undefined) return
-  if (currentGen > expectedGen) return currentGen
-  if (currentGen < expectedGen) return
+  const epoch = resolveKeyEpoch(dir, cacheKey)
+  if (!epoch) return
+  if (epoch.activeGen > expectedGen) return epoch.activeGen
+  if (epoch.activeGen < expectedGen) return
 
-  const epochPath = getCacheEpochPath(dir, cacheKey, expectedGen + 1)
+  const nextGen = expectedGen + 1
+  const epochPath = getCacheEpochPath(dir, cacheKey, nextGen)
   try {
     const fd = fs.openSync(epochPath, 'wx', 0o600)
     try { fs.closeSync(fd) } catch { /* ignore */ }
   } catch (err) {
     if (err.code !== 'EEXIST') return
   }
-  return readCacheGen(dir, cacheKey)
+  const updated = resolveKeyEpoch(dir, cacheKey)
+  return updated && updated.activeGen >= nextGen ? updated.activeGen : undefined
 }
 
 /**
@@ -421,8 +588,8 @@ function advanceCacheGen (dir, cacheKey, expectedGen) {
  */
 function getCachePath (cacheKey) {
   const dir = ensureCacheDir() || getCacheDir()
-  const gen = readCacheGen(dir, cacheKey) ?? 0
-  return path.join(dir, getCacheFilename(cacheKey, gen))
+  const epoch = resolveKeyEpoch(dir, cacheKey)
+  return path.join(dir, getCacheFilename(cacheKey, epoch ? epoch.activeGen : 0))
 }
 
 /**
@@ -430,8 +597,8 @@ function getCachePath (cacheKey) {
  */
 function getLockPath (cacheKey) {
   const dir = ensureCacheDir() || getCacheDir()
-  const gen = readCacheGen(dir, cacheKey) ?? 0
-  return path.join(dir, getLockFilename(cacheKey, gen))
+  const epoch = resolveKeyEpoch(dir, cacheKey)
+  return path.join(dir, getLockFilename(cacheKey, epoch ? epoch.activeGen : 0))
 }
 
 /**
@@ -501,78 +668,101 @@ function renameAtomic (src, dest) {
  */
 function pruneExpiredCacheFile (dir, name, filePath) {
   const parsed = parseCacheFilename(name)
-  if (!parsed) return
+  if (!parsed) return false
 
   const { key, gen } = parsed
   const lockPath = path.join(dir, getLockFilename(key, gen))
   const pruneToken = randomUUID()
   const pruneDeadline = monotonicNowMs() + TAKEOVER_WRITE_WINDOW_MS
   const acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE)
-  if (acquired !== true) return
+  if (acquired !== true) return false
 
+  let removed = false
   try {
     const stats = fs.lstatSync(filePath)
     if (!stats.isFile() || Date.now() - stats.mtimeMs <= MAX_CACHE_FILE_AGE_MS) {
-      return
+      return false
     }
     const ownership = inspectOwnedLock(lockPath, pruneToken, TAKEOVER_LOCK_TIMEOUT_MS)
     if (ownership.state !== 'owned' || ownership.nearExpiry || monotonicNowMs() >= pruneDeadline) {
-      return
+      return false
     }
     fs.unlinkSync(filePath)
+    removed = true
   } catch {
     // Ignore concurrent removals or stat errors
   } finally {
     releaseOwnedLock(lockPath, pruneToken, TAKEOVER_LOCK_TIMEOUT_MS)
   }
+  return removed
 }
 
 /**
  * Removes a long-stale `.lock` file behind the serialized takeover protocol so pruning
- * cannot unlink a live replacement lock acquired by a concurrent worker.
+ * cannot unlink a live replacement lock acquired by a concurrent worker, while preserving
+ * valid cache entries published by a worker that exited before releasing its lock.
  *
  * @param {string} lockPath
  */
 function pruneStaleLockFile (lockPath) {
   const parsed = parseLockFilename(path.basename(lockPath))
-  if (!parsed) return
+  if (!parsed) return false
 
   const inspected = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
-  if (inspected.state !== 'stale' || !inspected.staleId) return
+  if (inspected.state !== 'stale' || !inspected.staleId) return false
 
-  withTakeoverLock(lockPath, inspected.staleId, (takeoverDeadline, markRemoved) => {
+  const dir = path.dirname(lockPath)
+  const initialEpoch = resolveKeyEpoch(dir, parsed.key)
+  if (!initialEpoch) return false
+  if (
+    initialEpoch.activeGen === parsed.gen &&
+    readCacheFile(dir, parsed.key, parsed.gen, CACHE_TTL_MS).state === 'hit'
+  ) {
+    return false
+  }
+
+  return withTakeoverLock(lockPath, inspected.staleId, (takeoverDeadline, markRemoved) => {
     const current = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
     if (
       current.state !== 'stale' ||
       current.staleId !== inspected.staleId ||
       monotonicNowMs() >= takeoverDeadline
     ) {
-      return
+      return false
     }
     try {
       const stats = fs.lstatSync(lockPath)
       if (!stats.isFile() || Date.now() - stats.mtimeMs <= CACHE_LOCK_TIMEOUT_MS * 2) {
-        return
+        return false
       }
     } catch {
-      return
+      return false
     }
-    const dir = path.dirname(lockPath)
-    const activeGen = readCacheGen(dir, parsed.key)
-    if (activeGen === undefined) return
-    if (activeGen === parsed.gen && advanceCacheGen(dir, parsed.key, parsed.gen) === undefined) {
-      return
+    const epoch = resolveKeyEpoch(dir, parsed.key)
+    if (!epoch) return false
+    if (
+      epoch.activeGen === parsed.gen &&
+      (
+        // A worker can publish a fresh response and exit before releasing its lock.
+        readCacheFile(dir, parsed.key, parsed.gen, CACHE_TTL_MS).state === 'hit' ||
+        monotonicNowMs() >= takeoverDeadline ||
+        advanceCacheGen(dir, parsed.key, parsed.gen) === undefined
+      )
+    ) {
+      return false
     }
     if (monotonicNowMs() >= takeoverDeadline) {
-      return
+      return false
     }
     try {
       fs.unlinkSync(lockPath)
       markRemoved()
+      return true
     } catch {
       // Ignore concurrent removals or stat errors
+      return false
     }
-  })
+  }) === true
 }
 
 /**
@@ -585,7 +775,7 @@ function pruneStaleLockFile (lockPath) {
  */
 function pruneStaleTakeoverMarker (dir, name, filePath) {
   if (inspectLockFile(filePath, TAKEOVER_LOCK_TIMEOUT_MS).state !== 'stale') {
-    return
+    return false
   }
 
   const infixIndex = name.indexOf(TAKEOVER_MARKER_INFIX)
@@ -597,7 +787,7 @@ function pruneStaleTakeoverMarker (dir, name, filePath) {
     if (markerStaleId) {
       const mainLock = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
       if (mainLock.state === 'stale' && mainLock.staleId === markerStaleId) {
-        return
+        return false
       }
     }
   }
@@ -606,9 +796,167 @@ function pruneStaleTakeoverMarker (dir, name, filePath) {
     const stats = fs.lstatSync(filePath)
     if (stats.isFile() && Date.now() - stats.mtimeMs > CACHE_LOCK_TIMEOUT_MS * 2) {
       fs.unlinkSync(filePath)
+      return true
     }
   } catch {
     // Ignore concurrent removals or stat errors
+  }
+  return false
+}
+
+/**
+ * Retires obsolete per-key `.gen.<N>` markers once all cache, lock, takeover, and temp files
+ * for that key have been removed and the marker has aged past `MAX_CACHE_FILE_AGE_MS`.
+ * Advances `dd-epoch.floor` before deleting markers at or above the current floor so no key
+ * can ever reuse a retired generation.
+ *
+ * @param {string} dir
+ * @param {string[]} entries
+ * @param {Set<string>} removedNames
+ * @param {number} now
+ */
+function retireObsoleteEpochMarkers (dir, entries, removedNames, now) {
+  if (!entries.some(name => !removedNames.has(name) && parseEpochMarkerFilename(name) !== undefined)) {
+    return
+  }
+
+  const allActiveKeys = new Set()
+  const subFloorActiveKeys = new Set()
+  const markersByKey = new Map()
+  let hasActiveSubFloorLock = false
+
+  const floor = readDirFloor(dir)
+  if (!floor) return
+  let maxDirGen = floor.currFloor
+
+  for (const name of entries) {
+    if (!name.startsWith('dd-') || name === EPOCH_FLOOR_FILENAME || removedNames.has(name)) {
+      continue
+    }
+    const marker = parseEpochMarkerFilename(name)
+    if (marker) {
+      if (marker.gen > maxDirGen) maxDirGen = marker.gen
+      let list = markersByKey.get(marker.key)
+      if (!list) {
+        list = []
+        markersByKey.set(marker.key, list)
+      }
+      list.push({ gen: marker.gen, filePath: path.join(dir, name) })
+      continue
+    }
+    const parsed = parseCacheEntryName(name)
+    if (!parsed) continue
+    if (parsed.gen > maxDirGen) maxDirGen = parsed.gen
+    allActiveKeys.add(parsed.key)
+    if (parsed.gen < floor.currFloor) {
+      subFloorActiveKeys.add(parsed.key)
+      if (name.endsWith('.lock')) {
+        hasActiveSubFloorLock = true
+      }
+    }
+  }
+
+  if (markersByKey.size === 0) return
+
+  const prevGraceClosed = floor.rotatedAt === 0 || now - floor.rotatedAt > MAX_CACHE_FILE_AGE_MS + MAX_CLOCK_SKEW_MS
+  const canBumpFloor = prevGraceClosed && !hasActiveSubFloorLock
+  const immediate = []
+  const needsBump = []
+
+  for (const [key, markers] of markersByKey) {
+    if (immediate.length + needsBump.length >= MAX_PRUNE_ENTRIES) break
+    markers.sort((a, b) => a.gen - b.gen)
+
+    const subFloorMarkers = []
+    const currOrAboveMarkers = []
+    for (const marker of markers) {
+      if (marker.gen < floor.currFloor) subFloorMarkers.push(marker)
+      else currOrAboveMarkers.push(marker)
+    }
+
+    if (currOrAboveMarkers.length > 0) {
+      if (canBumpFloor && !allActiveKeys.has(key)) {
+        const highest = currOrAboveMarkers.at(-1)
+        try {
+          const stats = fs.lstatSync(highest.filePath)
+          if (stats.isFile() && now - stats.mtimeMs > MAX_CACHE_FILE_AGE_MS) {
+            needsBump.push({ key, markers, maxGen: highest.gen })
+          }
+        } catch {
+          // Ignore concurrent removals or stat errors
+        }
+      }
+      continue
+    }
+
+    if (subFloorMarkers.length > 0 && !subFloorActiveKeys.has(key)) {
+      const highestSub = subFloorMarkers.at(-1)
+      let eligible = prevGraceClosed
+      if (!eligible && !allActiveKeys.has(key)) {
+        try {
+          const stats = fs.lstatSync(highestSub.filePath)
+          eligible = stats.isFile() && now - stats.mtimeMs > MAX_CACHE_FILE_AGE_MS
+        } catch {
+          eligible = false
+        }
+      }
+      if (eligible) {
+        immediate.push({ key, markers: subFloorMarkers, maxGen: highestSub.gen })
+      }
+    }
+  }
+
+  const unlinkObsoleteMarkers = ({ key, markers, maxGen }, effectiveCurrFloor) => {
+    const lockPath = path.join(dir, getLockFilename(key, maxGen))
+    const pruneToken = randomUUID()
+    const pruneDeadline = monotonicNowMs() + TAKEOVER_WRITE_WINDOW_MS
+    const acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE)
+    if (acquired !== true) return
+    try {
+      const cachePath = path.join(dir, getCacheFilename(key, maxGen))
+      try {
+        fs.lstatSync(cachePath)
+        return
+      } catch (err) {
+        if (err.code !== 'ENOENT') return
+      }
+      if (hasCacheEpochMarker(dir, key, maxGen + 1) !== false) return
+      const ownership = inspectOwnedLock(lockPath, pruneToken, TAKEOVER_LOCK_TIMEOUT_MS)
+      if (ownership.state !== 'owned' || ownership.nearExpiry || monotonicNowMs() >= pruneDeadline) {
+        return
+      }
+      // Remove markers in ascending generation order so a partial crash never exposes an older epoch.
+      for (const marker of markers) {
+        if (marker.gen >= effectiveCurrFloor) break
+        try {
+          fs.unlinkSync(marker.filePath)
+        } catch (err) {
+          if (err.code !== 'ENOENT') return
+        }
+      }
+    } catch {
+      // Ignore concurrent removals or stat errors
+    } finally {
+      releaseOwnedLock(lockPath, pruneToken, TAKEOVER_LOCK_TIMEOUT_MS)
+    }
+  }
+
+  for (const entry of immediate) {
+    unlinkObsoleteMarkers(entry, floor.currFloor)
+  }
+
+  if (needsBump.length === 0 || !canBumpFloor || maxDirGen >= Number.MAX_SAFE_INTEGER) return
+
+  const newCurrFloor = maxDirGen + 1
+  if (!appendDirFloor(dir, floor.step + 1, newCurrFloor, floor.currFloor, now)) return
+
+  const committed = readDirFloor(dir)
+  if (!committed || committed.step < floor.step + 1) return
+
+  for (const entry of needsBump) {
+    if (entry.maxGen < committed.currFloor) {
+      unlinkObsoleteMarkers(entry, committed.currFloor)
+    }
   }
 }
 
@@ -617,9 +965,8 @@ function pruneStaleTakeoverMarker (dir, name, filePath) {
  * inside the private cache directory so long-lived runners do not accumulate files forever.
  *
  * @param {string} dir
- * @param {string} [excludeBasename]
  */
-function pruneCacheDir (dir, excludeBasename) {
+function pruneCacheDir (dir) {
   const nowMono = monotonicNowMs()
   if (lastPruneTimeMs !== undefined && nowMono >= lastPruneTimeMs && nowMono - lastPruneTimeMs < PRUNE_INTERVAL_MS) {
     return
@@ -629,17 +976,24 @@ function pruneCacheDir (dir, excludeBasename) {
   try {
     const entries = fs.readdirSync(dir)
     const now = Date.now()
-    const limit = Math.min(entries.length, MAX_PRUNE_ENTRIES)
+    const prunableEntries = entries.filter(
+      name => (
+        name.startsWith('dd-') &&
+        name !== EPOCH_FLOOR_FILENAME &&
+        !parseEpochMarkerFilename(name)
+      )
+    )
+    const removedNames = new Set()
+    const limit = Math.min(prunableEntries.length, MAX_PRUNE_ENTRIES)
     let start = 0
-    if (entries.length > limit) {
+    if (prunableEntries.length > limit) {
       start = pruneCursor === undefined
-        ? Math.floor(Math.random() * entries.length)
-        : pruneCursor % entries.length
-      pruneCursor = (start + limit) % entries.length
+        ? Math.floor(Math.random() * prunableEntries.length)
+        : pruneCursor % prunableEntries.length
+      pruneCursor = (start + limit) % prunableEntries.length
     }
     for (let i = 0; i < limit; i++) {
-      const name = entries[(start + i) % entries.length]
-      if (!name.startsWith('dd-') || name === excludeBasename) continue
+      const name = prunableEntries[(start + i) % prunableEntries.length]
 
       let kind
       let maxAgeMs
@@ -665,19 +1019,68 @@ function pruneCacheDir (dir, excludeBasename) {
         if (!stats.isFile() || now - stats.mtimeMs <= maxAgeMs) continue
         if (kind === 'tmp') {
           fs.unlinkSync(filePath)
+          removedNames.add(name)
         } else if (kind === 'json') {
-          pruneExpiredCacheFile(dir, name, filePath)
+          if (pruneExpiredCacheFile(dir, name, filePath)) removedNames.add(name)
         } else if (kind === 'lock') {
-          pruneStaleLockFile(filePath)
-        } else {
-          pruneStaleTakeoverMarker(dir, name, filePath)
+          if (pruneStaleLockFile(filePath)) removedNames.add(name)
+        } else if (pruneStaleTakeoverMarker(dir, name, filePath)) {
+          removedNames.add(name)
         }
       } catch {
         // Ignore concurrent removals or stat errors
       }
     }
+    retireObsoleteEpochMarkers(dir, entries, removedNames, now)
   } catch {
     // Best-effort cleanup
+  }
+}
+
+/**
+ * Reads and validates a single epoch's cache file on disk, distinguishing a missing file
+ * (`ENOENT`) from an existing expired, corrupt, or invalid entry.
+ *
+ * @param {string} dir
+ * @param {string} cacheKey
+ * @param {number} gen
+ * @param {number} [cacheTtlMs] - Maximum cache age in milliseconds.
+ * @param {(data: unknown) => boolean} [validate] - Optional cached payload validator.
+ * @returns {{ state: 'hit', data: unknown } | { state: 'missing' | 'invalid' }}
+ */
+function readCacheFile (dir, cacheKey, gen, cacheTtlMs = CACHE_TTL_MS, validate) {
+  const cachePath = path.join(dir, getCacheFilename(cacheKey, gen))
+  let raw
+  try {
+    raw = fs.readFileSync(cachePath, 'utf8')
+  } catch (err) {
+    return { state: err.code === 'ENOENT' ? 'missing' : 'invalid' }
+  }
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed === null || typeof parsed !== 'object' || !Object.hasOwn(parsed, 'data')) {
+      log.debug('%s cache file has no data field, ignoring', cacheKey)
+      return { state: 'invalid' }
+    }
+    const { timestamp, data } = parsed
+    const now = Date.now()
+    if (!isValidTimestamp(timestamp, now)) {
+      log.debug('%s cache file has an invalid timestamp, ignoring', cacheKey)
+      return { state: 'invalid' }
+    }
+    const age = now - timestamp
+    if (age > cacheTtlMs) {
+      log.debug('%s cache expired (age: %d ms)', cacheKey, age)
+      return { state: 'invalid' }
+    }
+    if (validate && !validate(data)) {
+      log.debug('%s cache file has invalid data, ignoring', cacheKey)
+      return { state: 'invalid' }
+    }
+    log.debug('%s cache hit', cacheKey)
+    return { state: 'hit', data }
+  } catch {
+    return { state: 'invalid' }
   }
 }
 
@@ -693,35 +1096,13 @@ function readFromCache (cacheKey, cacheTtlMs = CACHE_TTL_MS, validate) {
   const dir = ensureCacheDir()
   if (!dir) return
 
-  const gen = readCacheGen(dir, cacheKey)
-  if (gen === undefined) return
-  const cachePath = path.join(dir, getCacheFilename(cacheKey, gen))
-  try {
-    const raw = fs.readFileSync(cachePath, 'utf8')
-    const parsed = JSON.parse(raw)
-    if (parsed === null || typeof parsed !== 'object' || !Object.hasOwn(parsed, 'data')) {
-      log.debug('%s cache file has no data field, ignoring', cacheKey)
-      return
-    }
-    const { timestamp, data } = parsed
-    const now = Date.now()
-    if (!isValidTimestamp(timestamp, now)) {
-      log.debug('%s cache file has an invalid timestamp, ignoring', cacheKey)
-      return
-    }
-    const age = now - timestamp
-    if (age > cacheTtlMs) {
-      log.debug('%s cache expired (age: %d ms)', cacheKey, age)
-      return
-    }
-    if (validate && !validate(data)) {
-      log.debug('%s cache file has invalid data, ignoring', cacheKey)
-      return
-    }
-    log.debug('%s cache hit', cacheKey)
-    return { data }
-  } catch {
-    // Cache file missing, corrupt, or unreadable — treat as cache miss
+  const epoch = resolveKeyEpoch(dir, cacheKey)
+  if (!epoch) return
+  const primary = readCacheFile(dir, cacheKey, epoch.activeGen, cacheTtlMs, validate)
+  if (primary.state === 'hit') return { data: primary.data }
+  if (primary.state === 'missing' && epoch.fallbackGen !== undefined) {
+    const fallback = readCacheFile(dir, cacheKey, epoch.fallbackGen, cacheTtlMs, validate)
+    if (fallback.state === 'hit') return { data: fallback.data }
   }
 }
 
@@ -736,9 +1117,12 @@ function writeToCache (cacheKey, data) {
   const dir = ensureCacheDir()
   if (!dir) return
 
-  const gen = readCacheGen(dir, cacheKey)
-  if (gen === undefined) return
-  const cacheBasename = getCacheFilename(cacheKey, gen)
+  // Prune before resolving the active epoch so any floor rotation takes effect before the write.
+  pruneCacheDir(dir)
+
+  const epoch = resolveKeyEpoch(dir, cacheKey)
+  if (!epoch) return
+  const cacheBasename = getCacheFilename(cacheKey, epoch.activeGen)
   const cachePath = path.join(dir, cacheBasename)
   const tmpPath = `${cachePath}.tmp.${process.pid}.${randomUUID()}`
   try {
@@ -748,7 +1132,6 @@ function writeToCache (cacheKey, data) {
     })
     renameAtomic(tmpPath, cachePath)
     log.debug('Cache written: %s', cachePath)
-    pruneCacheDir(dir, cacheBasename)
   } catch (err) {
     log.debug('Failed to write cache %s: %s', cacheKey, err.message)
     try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
@@ -1218,11 +1601,14 @@ function withTakeoverLock (lockPath, staleId, fn) {
  * @param {number} gen
  * @param {string} lockPath
  * @param {string} staleId
- * @returns {{ lockPath: string, token: string } | 'contended' | 'bypass'}
+ * @param {number} [cacheTtlMs]
+ * @param {(data: unknown) => boolean} [validate]
+ * @returns {{ lockPath: string, token: string } | { cached: { data: unknown } } | 'contended' | 'bypass'}
  */
-function tryTakeoverStaleLock (dir, cacheKey, gen, lockPath, staleId) {
+function tryTakeoverStaleLock (dir, cacheKey, gen, lockPath, staleId, cacheTtlMs, validate) {
   return withTakeoverLock(lockPath, staleId, (takeoverDeadline, markReplaced) => {
-    if (readCacheGen(dir, cacheKey) !== gen) {
+    const epoch = resolveKeyEpoch(dir, cacheKey)
+    if (!epoch || (epoch.activeGen !== gen && epoch.fallbackGen !== gen)) {
       return 'contended'
     }
     const current = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
@@ -1235,6 +1621,12 @@ function tryTakeoverStaleLock (dir, cacheKey, gen, lockPath, staleId) {
       }
     } else if (monotonicNowMs() >= takeoverDeadline) {
       return 'contended'
+    }
+
+    // Preserve a valid cache entry published right before the previous lock expired.
+    const existingCache = readCacheFile(dir, cacheKey, gen, cacheTtlMs, validate)
+    if (existingCache.state === 'hit') {
+      return { cached: { data: existingCache.data } }
     }
 
     const nextGen = advanceCacheGen(dir, cacheKey, gen)
@@ -1259,7 +1651,8 @@ function tryTakeoverStaleLock (dir, cacheKey, gen, lockPath, staleId) {
     const acquired = acquireLockFile(nextLockPath, token)
     if (acquired === undefined) return 'bypass'
     if (!acquired) return 'contended'
-    if (readCacheGen(dir, cacheKey) !== nextGen) {
+    const postEpoch = resolveKeyEpoch(dir, cacheKey)
+    if (!postEpoch || postEpoch.activeGen !== nextGen) {
       releaseOwnedLock(nextLockPath, token)
       return 'contended'
     }
@@ -1350,10 +1743,10 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
   let lockRetryCount = 0
 
   const syncEpoch = () => {
-    const currentGen = readCacheGen(dir, cacheKey)
-    if (currentGen === undefined) return false
-    if (currentGen > activeGen) {
-      activeGen = currentGen
+    const epoch = resolveKeyEpoch(dir, cacheKey)
+    if (!epoch) return false
+    if (epoch.activeGen > activeGen && epoch.fallbackGen !== activeGen) {
+      activeGen = epoch.activeGen
       lockPath = path.join(dir, getLockFilename(cacheKey, activeGen))
       sawFetchLock = false
       lockRetryCount = 0
@@ -1372,12 +1765,15 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
   }
 
   const attemptTakeover = (staleId) => {
-    const takeover = tryTakeoverStaleLock(dir, cacheKey, activeGen, lockPath, staleId)
+    const takeover = tryTakeoverStaleLock(dir, cacheKey, activeGen, lockPath, staleId, cacheTtlMs, validate)
     if (takeover === 'bypass') {
       return runBypassFetch(fetchFn, done)
     }
     if (takeover === 'contended') {
       return scheduleNextPoll()
+    }
+    if ('cached' in takeover) {
+      return done(null, takeover.cached.data)
     }
 
     const cachedAfterTakeover = readFromCache(cacheKey, cacheTtlMs, validate)
@@ -1404,16 +1800,28 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
 
     const inspected = inspectLockFile(lockPath, CACHE_LOCK_TIMEOUT_MS)
     if (inspected.state === 'missing') {
-      const observedGen = activeGen
-      if (!syncEpoch()) {
+      const epoch = resolveKeyEpoch(dir, cacheKey)
+      if (!epoch) {
         return runBypassFetch(fetchFn, done)
-      }
-      if (activeGen !== observedGen) {
-        return scheduleNextPoll()
       }
       const cachedAfterRelease = readFromCache(cacheKey, cacheTtlMs, validate)
       if (cachedAfterRelease) {
         return done(null, cachedAfterRelease.data)
+      }
+      if (epoch.activeGen !== activeGen) {
+        const activeLockPath = path.join(dir, getLockFilename(cacheKey, epoch.activeGen))
+        const shouldFollowEpoch = (
+          epoch.fallbackGen !== activeGen ||
+          !sawFetchLock ||
+          inspectLockFile(activeLockPath, CACHE_LOCK_TIMEOUT_MS).state !== 'missing'
+        )
+        if (shouldFollowEpoch) {
+          activeGen = epoch.activeGen
+          lockPath = activeLockPath
+          sawFetchLock = false
+          lockRetryCount = 0
+          return scheduleNextPoll()
+        }
       }
       const takeoverMarker = inspectTakeoverMarkers(dir, lockPath)
       if (takeoverMarker.state === 'active') {
@@ -1431,7 +1839,8 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
           return runBypassFetch(fetchFn, done)
         }
         if (acquired) {
-          if (readCacheGen(dir, cacheKey) !== activeGen) {
+          const postEpoch = resolveKeyEpoch(dir, cacheKey)
+          if (!postEpoch || postEpoch.activeGen !== activeGen) {
             releaseOwnedLock(lockPath, token)
             return scheduleNextPoll()
           }
@@ -1524,11 +1933,21 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
     return runBypassFetch(fetchFn, finish)
   }
 
-  let gen = readCacheGen(dir, cacheKey)
-  if (gen === undefined) {
+  const initialEpoch = resolveKeyEpoch(dir, cacheKey)
+  if (!initialEpoch) {
     return runBypassFetch(fetchFn, finish)
   }
 
+  if (initialEpoch.fallbackGen !== undefined) {
+    const fallbackLockPath = path.join(dir, getLockFilename(cacheKey, initialEpoch.fallbackGen))
+    const fallbackLock = inspectLockFile(fallbackLockPath, CACHE_LOCK_TIMEOUT_MS)
+    if (fallbackLock.state !== 'missing' && fallbackLock.purpose !== PRUNE_LOCK_PURPOSE) {
+      log.debug('%s previous-floor lock still present, waiting for cache', cacheKey)
+      return waitForCache(cacheKey, dir, initialEpoch.fallbackGen, fetchFn, finish, cacheTtlMs, validate)
+    }
+  }
+
+  let gen = initialEpoch.activeGen
   for (let attempt = 0; attempt < MAX_PRUNE_LOCK_RETRIES; attempt++) {
     const lockPath = path.join(dir, getLockFilename(cacheKey, gen))
     const token = randomUUID()
@@ -1543,21 +1962,21 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
       return waitForCache(cacheKey, dir, gen, fetchFn, finish, cacheTtlMs, validate)
     }
 
-    const currentGen = readCacheGen(dir, cacheKey)
-    if (currentGen === gen) {
+    const postEpoch = resolveKeyEpoch(dir, cacheKey)
+    if (postEpoch && postEpoch.activeGen === gen) {
       // This process owns the active generation's lock — start heartbeat and fetch
       return runFetchWithLock(cacheKey, { lockPath, token }, fetchFn, finish)
     }
 
     releaseOwnedLock(lockPath, token)
-    if (currentGen === undefined) {
+    if (!postEpoch) {
       return runBypassFetch(fetchFn, finish)
     }
     const cachedAfterRollover = readFromCache(cacheKey, cacheTtlMs, validate)
     if (cachedAfterRollover) {
       return finish(null, cachedAfterRollover.data)
     }
-    gen = currentGen
+    gen = postEpoch.activeGen
   }
 
   waitForCache(cacheKey, dir, gen, fetchFn, finish, cacheTtlMs, validate)

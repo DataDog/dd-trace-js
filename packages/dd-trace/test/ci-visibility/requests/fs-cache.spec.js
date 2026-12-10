@@ -1045,6 +1045,249 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(worker2FetchCalls, 0)
       sinon.assert.calledOnceWithExactly(worker2Done, null, { fromWorker1: true })
     })
+
+    it('preserves valid cache entries when pruning abandoned stale locks and during takeover', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+      const cacheDir = fsCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      // Case 1: worker published a fresh cache entry and exited before releasing its lock
+      const abandonedKey = 'abandoned-lock-fresh-cache'
+      const abandonedJsonPath = fsCache.getCachePath(abandonedKey)
+      const abandonedLockPath = fsCache.getLockPath(abandonedKey)
+      const fiveMinutesAgoMs = Date.now() - 5 * 60 * 1000
+      const fiveMinutesAgoSec = Math.floor(fiveMinutesAgoMs / 1000)
+
+      realFs.writeFileSync(abandonedJsonPath, JSON.stringify({
+        timestamp: fiveMinutesAgoMs,
+        data: { preserved: true },
+      }), 'utf8')
+      realFs.utimesSync(abandonedJsonPath, fiveMinutesAgoSec, fiveMinutesAgoSec)
+      realFs.writeFileSync(abandonedLockPath, JSON.stringify({
+        token: 'crashed-after-write',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: fiveMinutesAgoMs,
+      }), 'utf8')
+      realFs.utimesSync(abandonedLockPath, fiveMinutesAgoSec, fiveMinutesAgoSec)
+
+      // Background pruning must NOT advance the epoch or invalidate the still-fresh cache entry
+      fsCache.writeToCache('trigger-preserve-cache-1', { ok: true })
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${abandonedKey}.gen.1`)), false)
+      assert.strictEqual(realFs.existsSync(abandonedLockPath), true)
+      assert.deepStrictEqual(fsCache.readFromCache(abandonedKey), { data: { preserved: true } })
+
+      const hitFetch = sinon.spy()
+      const hitDone = sinon.spy()
+      fsCache.withCache(abandonedKey, hitFetch, hitDone)
+      sinon.assert.notCalled(hitFetch)
+      sinon.assert.calledOnceWithExactly(hitDone, null, { preserved: true })
+
+      // A caller with a shorter TTL (e.g. 5m settings) still takes over when its own TTL expired
+      const shortTtlKey = 'abandoned-lock-short-ttl'
+      const shortTtlJsonPath = fsCache.getCachePath(shortTtlKey)
+      const shortTtlLockPath = fsCache.getLockPath(shortTtlKey)
+      const sixMinutesAgoMs = Date.now() - 6 * 60 * 1000
+      const sixMinutesAgoSec = Math.floor(sixMinutesAgoMs / 1000)
+      realFs.writeFileSync(shortTtlJsonPath, JSON.stringify({
+        timestamp: sixMinutesAgoMs,
+        data: { staleForShortTtl: true },
+      }), 'utf8')
+      realFs.utimesSync(shortTtlJsonPath, sixMinutesAgoSec, sixMinutesAgoSec)
+      realFs.writeFileSync(shortTtlLockPath, JSON.stringify({
+        token: 'crashed-after-short-ttl-write',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: sixMinutesAgoMs,
+      }), 'utf8')
+      realFs.utimesSync(shortTtlLockPath, sixMinutesAgoSec, sixMinutesAgoSec)
+
+      const shortTtlFetch = sinon.spy((cacheKey, done) => {
+        fsCache.writeToCache(cacheKey, { refreshed: true })
+        done(null, { refreshed: true })
+      })
+      const shortTtlDone = sinon.spy()
+      fsCache.withCache(shortTtlKey, shortTtlFetch, shortTtlDone, 5 * 60 * 1000)
+      sinon.assert.calledOnce(shortTtlFetch)
+      sinon.assert.calledOnceWithExactly(shortTtlDone, null, { refreshed: true })
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${shortTtlKey}.gen.1`)), true)
+
+      // Once the 30-minute default TTL expires, background pruning cleans up the abandoned lock
+      clock.tick(26 * 60 * 1000)
+      fsCache.writeToCache('trigger-preserve-cache-2', { ok: true })
+      assert.strictEqual(realFs.existsSync(abandonedLockPath), false)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${abandonedKey}.gen.1`)), true)
+
+      // Case 2: cache entry published right as a waiter enters stale-lock takeover is returned without
+      // advancing the epoch or starting a duplicate fetch
+      const raceKey = 'takeover-race-published-cache'
+      let publishedDuringTakeover = false
+      const raceCache = loadFsCache({
+        fs: {
+          linkSync: (src, dest) => {
+            const res = realFs.linkSync(src, dest)
+            if (!publishedDuringTakeover && dest.includes(`dd-${raceKey}.lock.takeover.`)) {
+              publishedDuringTakeover = true
+              realFs.writeFileSync(path.join(cacheDir, `dd-${raceKey}.json`), JSON.stringify({
+                timestamp: Date.now(),
+                data: { publishedBeforeTakeover: true },
+              }), 'utf8')
+            }
+            return res
+          },
+        },
+      })
+      const raceLockPath = raceCache.getLockPath(raceKey)
+      realFs.writeFileSync(raceLockPath, JSON.stringify({
+        token: 'expiring-owner',
+        pid: process.pid,
+        host: os.hostname(),
+        timestamp: Date.now() - 180_000,
+      }), 'utf8')
+
+      const raceFetch = sinon.spy()
+      const raceDone = sinon.spy()
+      raceCache.withCache(raceKey, raceFetch, raceDone)
+      assert.strictEqual(publishedDuringTakeover, true)
+      sinon.assert.notCalled(raceFetch)
+      sinon.assert.calledOnceWithExactly(raceDone, null, { publishedBeforeTakeover: true })
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${raceKey}.gen.1`)), false)
+      assert.deepStrictEqual(raceCache.readFromCache(raceKey), { data: { publishedBeforeTakeover: true } })
+    })
+
+    it('retires obsolete epoch markers via directory floor rotation without reusing generations', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+      const cacheDir = fsCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      const nowMs = Date.now()
+      const twoHoursAgoSec = Math.floor((nowMs - 2 * 60 * 60 * 1000) / 1000)
+      const fiveMinutesAgoMs = nowMs - 5 * 60 * 1000
+      const fiveMinutesAgoSec = Math.floor(fiveMinutesAgoMs / 1000)
+
+      // Populate 210 obsolete .gen.1 markers (> MAX_PRUNE_ENTRIES) alongside an expired cache file
+      for (let i = 0; i < 210; i++) {
+        const markerPath = path.join(cacheDir, `dd-obsolete-${String(i).padStart(3, '0')}.gen.1`)
+        realFs.writeFileSync(markerPath, '', 'utf8')
+        realFs.utimesSync(markerPath, twoHoursAgoSec, twoHoursAgoSec)
+      }
+      const expiredCachePath = path.join(cacheDir, 'dd-expired-alongside-markers.json')
+      realFs.writeFileSync(expiredCachePath, JSON.stringify({
+        timestamp: nowMs - 2 * 60 * 60 * 1000,
+        data: { expired: true },
+      }), 'utf8')
+      realFs.utimesSync(expiredCachePath, twoHoursAgoSec, twoHoursAgoSec)
+
+      // Also place unrelated active keys across gen 0, gen 1, and an in-flight gen-0 fetch lock
+      const activeGen0Key = 'active-gen0-survives-rotation'
+      const activeGen0Path = path.join(cacheDir, `dd-${activeGen0Key}.json`)
+      realFs.writeFileSync(activeGen0Path, JSON.stringify({
+        timestamp: fiveMinutesAgoMs,
+        data: { gen0: true },
+      }), 'utf8')
+      realFs.utimesSync(activeGen0Path, fiveMinutesAgoSec, fiveMinutesAgoSec)
+
+      const activeGen1Key = 'active-gen1-survives-rotation'
+      const activeGen1MarkerPath = path.join(cacheDir, `dd-${activeGen1Key}.gen.1`)
+      const activeGen1Path = path.join(cacheDir, `dd-${activeGen1Key}.g1.json`)
+      realFs.writeFileSync(activeGen1MarkerPath, '', 'utf8')
+      realFs.utimesSync(activeGen1MarkerPath, fiveMinutesAgoSec, fiveMinutesAgoSec)
+      realFs.writeFileSync(activeGen1Path, JSON.stringify({
+        timestamp: fiveMinutesAgoMs,
+        data: { gen1: true },
+      }), 'utf8')
+      realFs.utimesSync(activeGen1Path, fiveMinutesAgoSec, fiveMinutesAgoSec)
+
+      const inFlightKey = 'in-flight-gen0-survives-rotation'
+      let finishInFlightFetch
+      const inFlightOwnerCache = loadFsCache()
+      const inFlightOwnerDone = sinon.spy()
+      inFlightOwnerCache.withCache(inFlightKey, (activeKey, done) => {
+        finishInFlightFetch = () => {
+          inFlightOwnerCache.writeToCache(activeKey, { inFlight: true })
+          done(null, { inFlight: true })
+        }
+      }, inFlightOwnerDone)
+
+      // Pass 1: expired .json is NOT starved behind the 210 .gen.1 markers, floor rotates to 2,
+      // the trigger write itself lands at the post-rotation activeGen, and 200 obsolete markers retire
+      fsCache.writeToCache('trigger-retire-1', { ok: true })
+      assert.strictEqual(realFs.existsSync(fsCache.getCachePath('trigger-retire-1')), true)
+      assert.strictEqual(path.basename(fsCache.getCachePath('trigger-retire-1')), 'dd-trigger-retire-1.g2.json')
+      assert.strictEqual(realFs.existsSync(expiredCachePath), false)
+      const floorPath = path.join(cacheDir, 'dd-epoch.floor')
+      assert.strictEqual(realFs.existsSync(floorPath), true)
+      if (process.platform !== 'win32') {
+        assert.strictEqual(realFs.statSync(floorPath).mode & 0o777, 0o600)
+      }
+
+      const remainingObsoleteAfterPass1 = realFs.readdirSync(cacheDir)
+        .filter(name => /^dd-obsolete-\d+\.gen\.1$/.test(name))
+      assert.strictEqual(remainingObsoleteAfterPass1.length, 10)
+
+      // Unrelated active keys survive floor rotation without cache misses or duplicate fetches
+      assert.deepStrictEqual(fsCache.readFromCache(activeGen0Key), { data: { gen0: true } })
+      assert.deepStrictEqual(fsCache.readFromCache(activeGen1Key), { data: { gen1: true } })
+
+      // Once an activeGen file exists on disk (even if invalid/expired), readFromCache must NOT
+      // fall back to an older fallbackGen file
+      const activeGen0NewPath = fsCache.getCachePath(activeGen0Key)
+      realFs.writeFileSync(activeGen0NewPath, JSON.stringify({ timestamp: Date.now(), data: null }), 'utf8')
+      assert.strictEqual(
+        fsCache.readFromCache(activeGen0Key, undefined, data => data !== null),
+        undefined
+      )
+      realFs.unlinkSync(activeGen0NewPath)
+      assert.deepStrictEqual(fsCache.readFromCache(activeGen0Key), { data: { gen0: true } })
+
+      const inFlightWaiterCache = loadFsCache()
+      const inFlightWaiterFetch = sinon.spy()
+      const inFlightWaiterDone = sinon.spy()
+      inFlightWaiterCache.withCache(inFlightKey, inFlightWaiterFetch, inFlightWaiterDone)
+      clock.tick(200)
+      sinon.assert.notCalled(inFlightWaiterFetch)
+      finishInFlightFetch()
+      clock.tick(600)
+      sinon.assert.notCalled(inFlightWaiterFetch)
+      sinon.assert.calledOnceWithExactly(inFlightWaiterDone, null, { inFlight: true })
+
+      // A retired key never reuses generation 0 or 1; it moves straight to the new floor (gen 2)
+      const reusedKey = 'obsolete-000'
+      const reusedFetch = sinon.spy((activeKey, done) => {
+        fsCache.writeToCache(activeKey, { reusedSafe: true })
+        done(null, { reusedSafe: true })
+      })
+      const reusedDone = sinon.spy()
+      fsCache.withCache(reusedKey, reusedFetch, reusedDone)
+      sinon.assert.calledOnce(reusedFetch)
+      sinon.assert.calledOnceWithExactly(reusedDone, null, { reusedSafe: true })
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${reusedKey}.g2.json`)), true)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${reusedKey}.json`)), false)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${reusedKey}.g1.json`)), false)
+
+      // A competing stalled step-1 append to dd-epoch.floor cannot fork or override the committed step-1 floor
+      realFs.appendFileSync(floorPath, `\n1,99,0,${Date.now()}\n`, 'utf8')
+      assert.strictEqual(path.basename(fsCache.getCachePath('floor-cas-check')), 'dd-floor-cas-check.g2.json')
+
+      // Pass 2 (5 minutes later): remaining 10 sub-floor obsolete markers retire immediately without a second bump
+      const floorSnapshotBeforePass2 = realFs.readFileSync(floorPath, 'utf8')
+      clock.tick(5 * 60 * 1000 + 1)
+      fsCache.writeToCache('trigger-retire-2', { ok: true })
+      const remainingObsoleteAfterPass2 = realFs.readdirSync(cacheDir)
+        .filter(name => /^dd-obsolete-\d+\.gen\.1$/.test(name))
+      assert.strictEqual(remainingObsoleteAfterPass2.length, 0)
+      assert.strictEqual(realFs.readFileSync(floorPath, 'utf8'), floorSnapshotBeforePass2)
+
+      // Once activeGen1 migrates to floor 2 and its old g1 cache expires after the 1h grace window,
+      // its sub-floor .gen.1 marker is also retired without disturbing the live g2 entry
+      clock.tick(65 * 60 * 1000)
+      fsCache.writeToCache(activeGen1Key, { migratedToGen2: true })
+      assert.strictEqual(realFs.existsSync(activeGen1Path), false)
+      assert.strictEqual(realFs.existsSync(activeGen1MarkerPath), false)
+      assert.deepStrictEqual(fsCache.readFromCache(activeGen1Key), { data: { migratedToGen2: true } })
+    })
   })
 
   describe('atomic locks, token ownership, and crash recovery', () => {
