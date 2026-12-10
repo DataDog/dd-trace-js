@@ -46,7 +46,7 @@ describe('generate supported integrations', () => {
   })
 
   it('lists hookless umbrella package aliases next to their instrumented subpackages', async () => {
-    const nodeVersion = '24.16.0'
+    const nodeVersion = '24.24.0'
     const dependencies = [
       '@supabase/auth-js',
       '@supabase/functions-js',
@@ -70,7 +70,7 @@ describe('generate supported integrations', () => {
   it('includes explicitly exercised AI SDK versions and excludes known-broken versions', async () => {
     for (let attempt = 0; attempt < 2; attempt++) {
       const { rows } = await generateSupportedIntegrations({
-        nodeVersions: ['24.16.0', '26.14.0'],
+        nodeVersions: ['24.24.0', '26.14.0'],
         plugins: new Map([['ai', 'ai']]),
         getPackageVersions: async () => ['1.0.0', '2.0.0', '3.0.0', '4.0.0', '4.0.2', '4.3.19',
           '5.0.0', '6.0.0', '7.0.0', latestVersions.ai],
@@ -196,7 +196,7 @@ describe('generate supported integrations', () => {
       const versions = [{
         supportedRange: '>=9.0.0',
         tested: [latestVersions['@wdio/local-runner']],
-        testedRuntimes: { node: ['22.23.4'] },
+        testedRuntimes: { node: ['22.24.0'] },
       }]
       if (nodeRange === '>=18') {
         versions.push({
