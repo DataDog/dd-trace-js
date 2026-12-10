@@ -80,6 +80,10 @@ describe('debugger/index', () => {
     })
 
     config = {
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+      hostname: 'test-host',
+      site: 'datadoghq.com',
+      port: 8126,
       DD_AGENTLESS_ENABLED: false,
       DD_API_KEY: undefined,
       debug: false,
@@ -89,17 +93,13 @@ describe('debugger/index', () => {
         DD_DYNAMIC_INSTRUMENTATION_REDACTED_IDENTIFIERS: ['foo'],
         DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: ['password'],
       },
-      hostname: 'test-host',
       logLevel: 'info',
-      port: 8126,
+      env: 'test-env',
       service: 'test-service',
-      site: 'datadoghq.com',
       tags: {
         'runtime-id': 'test-runtime-id',
       },
       version: '1.2.3',
-      env: 'test-env',
-      url: new URL('http://localhost:8126'),
     }
 
     rc = {

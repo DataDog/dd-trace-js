@@ -13,7 +13,6 @@ const sinon = require('sinon')
 const nock = require('nock')
 const proxyquire = require('proxyquire')
 
-const { defaults } = require('../../../src/config/defaults')
 const { assertObjectContains } = require('../../../../../integration-tests/helpers')
 const { version: tracerVersion } = require('../../../../../package.json')
 require('../../../../dd-trace/test/setup/core')
@@ -24,7 +23,7 @@ const {
   FINAL_FLUSH_TIMEOUT,
 } = require('../../../src/ci-visibility/final-flush')
 const getConfig = require('../../../src/config')
-const { defaults: { hostname, port } } = require('../../../src/config/defaults')
+const { defaults } = require('../../../src/config/defaults')
 const ciVisibilityLog = require('../../../src/log')
 const telemetry = require('../../../src/telemetry')
 const { incrementCountMetric: actualIncrementCountMetric } = require('../../../src/ci-visibility/telemetry')
@@ -39,6 +38,9 @@ const {
 } = require('../../../src/ci-visibility/requests/upload-test-screenshot')
 
 const sketchesJsPath = require.resolve('../../../../../vendor/dist/@datadog/sketches-js')
+const DEFAULT_AGENT_URL = new URL(
+  `http://${defaults.hostname}:${defaults.port}`
+)
 
 let sendGitMetadataRequest = actualSendGitMetadataRequest
 let uploadCoverageReportRequest = actualUploadCoverageReportRequest
@@ -82,17 +84,21 @@ const CiVisibilityExporterBase = proxyquire('../../../src/ci-visibility/exporter
 // The real tracer Config always carries a `testOptimization` namespace object.
 // Default it here so the partial config stand-ins below mirror that guarantee.
 class CiVisibilityExporter extends CiVisibilityExporterBase {
+  /** @param {object} config */
   constructor (config) {
+    const { url = DEFAULT_AGENT_URL, ...tracerConfig } = config
     super({
+      agent: { DD_TRACE_AGENT_URL: url },
+      tags: {},
       testOptimization: {},
       flush: { DD_TRACE_FLUSH_INTERVAL: defaults['flush.DD_TRACE_FLUSH_INTERVAL'] },
-      ...config,
+      ...tracerConfig,
     })
   }
 }
 
 describe('CI Visibility Exporter', () => {
-  const url = new URL(`http://${hostname}:${port}`)
+  const url = DEFAULT_AGENT_URL
   let originalApiKey
 
   beforeEach(() => {
@@ -2006,9 +2012,9 @@ describe('CI Visibility Exporter', () => {
         const ciVisibilityExporter = new CiVisibilityExporter({
           env: 'ci',
           version: '1.0.0',
+          service: 'my-service',
           url,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
-          service: 'my-service',
         })
         ciVisibilityExporter._isInitialized = true
         ciVisibilityExporter._logsWriter = writer

@@ -19,10 +19,13 @@ const DynamicInstrumentationLogsWriter = require('../../../../src/ci-visibility/
 // Default it here so the partial config stand-ins below mirror that guarantee.
 class AgentlessCiVisibilityExporter extends AgentlessCiVisibilityExporterBase {
   constructor (config) {
+    const { site = 'datadoghq.com', url, ...tracerConfig } = config
     super({
+      agent: { DD_TRACE_AGENT_URL: url },
+      site,
       testOptimization: {},
       flush: { DD_TRACE_FLUSH_INTERVAL: defaults['flush.DD_TRACE_FLUSH_INTERVAL'] },
-      ...config,
+      ...tracerConfig,
     })
   }
 }
@@ -148,6 +151,8 @@ describe('CI Visibility Agentless Exporter', () => {
           },
         }))
       const agentlessExporter = new AgentlessCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        site: 'datadoghq.com',
         testOptimization: {
           DD_CIVISIBILITY_AGENTLESS_URL: url,
           DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
@@ -207,6 +212,8 @@ describe('CI Visibility Agentless Exporter', () => {
         }))
 
       const agentlessExporter = new AgentlessCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        site: 'datadoghq.com',
         testOptimization: {
           DD_CIVISIBILITY_AGENTLESS_URL: url,
           DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,

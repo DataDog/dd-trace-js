@@ -54,8 +54,10 @@ describe('AgentlessExporter', () => {
       sinon.assert.match(exporter._url.href, expectedUrl.href)
     })
 
-    it('should send to the https intake and ignore the agent URL (config.url)', () => {
-      exporter = new Exporter({ url: 'http://127.0.0.1:8126', site: 'datadoghq.com' })
+    it('should send to the https intake and ignore the agent URL', () => {
+      exporter = new Exporter({
+        agent: { DD_TRACE_AGENT_URL: 'http://127.0.0.1:8126' }, site: 'datadoghq.com',
+      })
 
       assert.strictEqual(exporter._url.href, 'https://public-trace-http-intake.logs.datadoghq.com/')
     })
