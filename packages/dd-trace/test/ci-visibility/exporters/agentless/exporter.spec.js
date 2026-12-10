@@ -73,8 +73,7 @@ describe('CI Visibility Agentless Exporter', () => {
   it('can use CI Vis protocol right away', () => {
     const agentlessExporter = new AgentlessCiVisibilityExporter({
       testOptimization: { DD_CIVISIBILITY_AGENTLESS_URL: url, DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true },
-      resource: {},
-      tags: {},
+      resource: { DD_TAGS: {} },
     })
     assert.strictEqual(agentlessExporter.canReportSessionTraces(), true)
   })
@@ -98,8 +97,7 @@ describe('CI Visibility Agentless Exporter', () => {
           DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
           DD_CIVISIBILITY_ITR_ENABLED: true,
         },
-        resource: {},
-        tags: {},
+        resource: { DD_TAGS: {} },
       })
       agentlessExporter.getLibraryConfiguration({}, () => {
         assert.strictEqual(scope.isDone(), true)
@@ -132,8 +130,7 @@ describe('CI Visibility Agentless Exporter', () => {
           DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
           DD_CIVISIBILITY_ITR_ENABLED: true,
         },
-        resource: {},
-        tags: {},
+        resource: { DD_TAGS: {} },
       })
       agentlessExporter._resolveGit()
       agentlessExporter.getLibraryConfiguration({}, () => {
@@ -166,8 +163,7 @@ describe('CI Visibility Agentless Exporter', () => {
           DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
           DD_CIVISIBILITY_ITR_ENABLED: true,
         },
-        resource: {},
-        tags: {},
+        resource: { DD_TAGS: {} },
       })
       agentlessExporter.getLibraryConfiguration({}, () => {
         assert.strictEqual(scope.isDone(), true)
@@ -195,8 +191,7 @@ describe('CI Visibility Agentless Exporter', () => {
           DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
           DD_CIVISIBILITY_ITR_ENABLED: true,
         },
-        resource: {},
-        tags: {},
+        resource: { DD_TAGS: {} },
       })
       agentlessExporter.getLibraryConfiguration({}, () => {
         assert.strictEqual(scope.isDone(), true)
@@ -231,8 +226,7 @@ describe('CI Visibility Agentless Exporter', () => {
           DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
           DD_CIVISIBILITY_ITR_ENABLED: true,
         },
-        resource: {},
-        tags: {},
+        resource: { DD_TAGS: {} },
       })
       agentlessExporter.sendGitMetadata = () => {
         return /** @type {Promise<void>} */ (new Promise(resolve => {
@@ -256,8 +250,7 @@ describe('CI Visibility Agentless Exporter', () => {
   context('if isTestDynamicInstrumentationEnabled is set', () => {
     it('should initialise DynamicInstrumentationLogsWriter', async () => {
       const agentProxyCiVisibilityExporter = new AgentlessCiVisibilityExporter({
-        resource: {},
-        tags: {},
+        resource: { DD_TAGS: {} },
         testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
       })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
@@ -270,8 +263,7 @@ describe('CI Visibility Agentless Exporter', () => {
         flush: sinon.spy(),
       }
       const agentProxyCiVisibilityExporter = new AgentlessCiVisibilityExporter({
-        resource: {},
-        tags: {},
+        resource: { DD_TAGS: {} },
         testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
       })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
@@ -285,14 +277,14 @@ describe('CI Visibility Agentless Exporter', () => {
   describe('url', () => {
     it('sets the default if URL param is not specified', () => {
       const site = 'd4tad0g.com'
-      const agentlessExporter = new AgentlessCiVisibilityExporter({ site, resource: {}, tags: {} })
+      const agentlessExporter = new AgentlessCiVisibilityExporter({ site, resource: { DD_TAGS: {} } })
       assert.strictEqual(agentlessExporter._url.href, `https://citestcycle-intake.${site}/`)
       assert.strictEqual(agentlessExporter._coverageUrl.href, `https://citestcov-intake.${site}/`)
     })
 
     it('uses DD_CIVISIBILITY_AGENTLESS_URL as the intake override for every endpoint', () => {
       const agentlessExporter = new AgentlessCiVisibilityExporter({
-        testOptimization: { DD_CIVISIBILITY_AGENTLESS_URL: url }, site: 'd4tad0g.com', resource: {}, tags: {},
+        testOptimization: { DD_CIVISIBILITY_AGENTLESS_URL: url }, site: 'd4tad0g.com', resource: { DD_TAGS: {} },
       })
       assert.strictEqual(agentlessExporter._url.href, 'http://www.example.com/')
       assert.strictEqual(agentlessExporter._coverageUrl.href, 'http://www.example.com/')

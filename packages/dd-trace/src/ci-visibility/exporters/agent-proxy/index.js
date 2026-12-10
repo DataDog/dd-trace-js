@@ -45,6 +45,8 @@ class AgentProxyCiVisibilityExporter extends CiVisibilityExporter {
       headers,
       testOptimization,
     } = config
+    const { DD_TRACE_AGENT_PROTOCOL_VERSION: protocolVersion } = config.agent
+    const tags = config.resource.DD_TAGS
 
     const initializationController = new AbortController()
     const initializationOptions = {

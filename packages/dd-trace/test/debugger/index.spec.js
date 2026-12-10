@@ -96,12 +96,14 @@ describe('debugger/index', () => {
         DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: ['password'],
       },
       logLevel: 'info',
-      resource: { DD_SERVICE: 'test-service' },
-      env: 'test-env',
-      tags: {
-        'runtime-id': 'test-runtime-id',
+      resource: {
+        DD_ENV: 'test-env',
+        DD_SERVICE: 'test-service',
+        DD_TAGS: {
+          'runtime-id': 'test-runtime-id',
+        },
+        DD_VERSION: '1.2.3',
       },
-      version: '1.2.3',
     }
 
     rc = {

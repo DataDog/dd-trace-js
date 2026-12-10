@@ -141,7 +141,7 @@ class DogStatsDClient {
   }
 
   /**
-   * Recomputes the cached tags and tag-prefix (mirrors the constructor) after a `config.tags`
+   * Recomputes the cached tags and tag-prefix (mirrors the constructor) after a `config.resource.DD_TAGS`
    * change, e.g. a MicroVM clone resume.
    *
    * Buffered lines have the old prefix baked in, and on a clone resume they were produced during
@@ -529,8 +529,8 @@ class DogStatsDClient {
   static generateClientConfig (config) {
     const tags = []
 
-    if (config.tags) {
-      for (const [key, value] of Object.entries(config.tags)) {
+    if (config.resource.DD_TAGS) {
+      for (const [key, value] of Object.entries(config.resource.DD_TAGS)) {
         // Skip runtime-id unless enabled as cardinality may be too high
         if (typeof value === 'string' &&
             (key !== 'runtime-id' || config.runtimeMetrics.DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED)) {
