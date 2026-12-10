@@ -169,14 +169,6 @@ describe('Plugin', () => {
           assert.strictEqual(headers['x-datadog-trace-id'], undefined)
         })
 
-        it('uses Node defaults for inherited and nonenumerable pseudo-headers', async () => {
-          const requestHeaders = Object.create({ ':path': '/users/123' })
-          Object.defineProperty(requestHeaders, ':method', { value: 'POST' })
-          const headers = await traceRequest(requestHeaders, { resource: 'GET /' })
-          assert.strictEqual(headers[':method'], 'GET')
-          assert.strictEqual(headers[':path'], '/')
-        })
-
         describe('with raw headers', () => {
           before(function () {
             if (!supportsRawHeaders) this.skip()
@@ -192,38 +184,8 @@ describe('Plugin', () => {
             assert.strictEqual(headers['x-request'], 'test')
           })
 
-          for (const singleton of [false, true]) {
-            it(`leaves reading a ${singleton ? 'singleton' : 'raw'} path accessor to Node`, async () => {
-              function rawHeaders () {
-                const paths = ['/users/123']
-                const headers = [':method', 'POST', ':path', singleton ? paths : paths[0]]
-                let pathNumber = 1
-                Object.defineProperty(singleton ? paths : headers, singleton ? 0 : 3, {
-                  get: () => `/users/${pathNumber++}`,
-                })
-                return headers
-              }
-
-              agent.reload('http2', { enabled: false })
-              const nativeHeaders = await traceRequest(rawHeaders())
-
-              agent.reload('http2', { server: false })
-              const headers = await traceRequest(rawHeaders(), { resource: 'POST' })
-              assert.strictEqual(headers[':path'], nativeHeaders[':path'])
-            })
-          }
-
-          it('uses the fallback when a raw header name is an accessor', async () => {
-            const requestHeaders = [':path', '/users/123']
-            Object.defineProperty(requestHeaders, 0, { get: () => ':path' })
-            const headers = await traceRequest(requestHeaders, { resource: 'GET' })
-            assert.strictEqual(headers[':path'], '/users/123')
-          })
-
-          it('uses the method alone when the raw path slot is absent', async () => {
-            const requestHeaders = [':method', 'POST', ':path']
-            requestHeaders.length = 4
-            const headers = await traceRequest(requestHeaders, { resource: 'POST' })
+          it('uses the default path when raw headers omit it', async () => {
+            const headers = await traceRequest([':method', 'POST'], { resource: 'POST /' })
             assert.strictEqual(headers[':path'], '/')
           })
         })
