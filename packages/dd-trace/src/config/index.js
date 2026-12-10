@@ -758,12 +758,6 @@ class Config extends ConfigBase {
       }
     }
 
-    // Disable log injection when OTEL logs are enabled
-    // OTEL logs and DD log injection are mutually exclusive
-    if (this.DD_LOGS_OTEL_ENABLED) {
-      setAndTrack(this, 'tracing.DD_LOGS_INJECTION', false)
-    }
-
     // OTEL_PROPAGATORS is not an alias, as its values differ: an empty value is unset and `none` disables
     // propagation on its own. A set DD_TRACE_PROPAGATION_STYLE takes precedence, even when its value is invalid
     // and its own default applies. Runs before the fallbacks so the inject and extract styles inherit it.
