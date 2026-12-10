@@ -29,25 +29,17 @@ const WITH_TRACE_TAG_REPLACEMENTS = VARIANT === 'inject-replacements'
  */
 
 const styles = ['datadog', 'tracecontext', 'baggage']
-const baggage = {
-  DD_TRACE_BAGGAGE_MAX_BYTES: 8192,
-  DD_TRACE_BAGGAGE_MAX_ITEMS: 64,
-  DD_TRACE_BAGGAGE_TAG_KEYS: ['user.id', 'session.id', 'account.id'],
-  DD_TRACE_LEGACY_BAGGAGE_ENABLED: true,
-}
-
-// Benchmark CI runs this fixture on both revisions without loading the full Config.
 const config = {
   propagation: {
     DD_TRACE_PROPAGATION_STYLE_EXTRACT: styles,
     DD_TRACE_PROPAGATION_STYLE_INJECT: styles,
   },
-  baggage,
-  tracePropagationStyle: { extract: styles, inject: styles },
-  baggageMaxBytes: baggage.DD_TRACE_BAGGAGE_MAX_BYTES,
-  baggageMaxItems: baggage.DD_TRACE_BAGGAGE_MAX_ITEMS,
-  baggageTagKeys: baggage.DD_TRACE_BAGGAGE_TAG_KEYS,
-  legacyBaggageEnabled: baggage.DD_TRACE_LEGACY_BAGGAGE_ENABLED,
+  baggage: {
+    DD_TRACE_BAGGAGE_MAX_BYTES: 8192,
+    DD_TRACE_BAGGAGE_MAX_ITEMS: 64,
+    DD_TRACE_BAGGAGE_TAG_KEYS: ['user.id', 'session.id', 'account.id'],
+    DD_TRACE_LEGACY_BAGGAGE_ENABLED: true,
+  },
   DD_TRACE_X_DATADOG_TAGS_MAX_LENGTH: 512,
   DD_TRACE_PROPAGATION_EXTRACT_FIRST: false,
   DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT: 'continue',
