@@ -26,6 +26,7 @@ server.listen(0, '127.0.0.1', () => {
   const url = new URL('http://127.0.0.1:' + /** @type {import('node:net').AddressInfo} */ (server.address()).port)
   const writer = new Writer(/** @type {import('../../../../src/config/config-base')} */ ({
     agent: { DD_TRACE_AGENT_URL: url },
+    logging: {},
     serviceIdentity: {},
   }))
   writer.setEnabled(true, { url, basePath: '' })

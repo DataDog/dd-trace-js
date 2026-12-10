@@ -128,8 +128,11 @@ function getPayload (payload) {
  * @param {SendDataCallback} [cb]
  */
 function sendData (config, application, host, reqType, payload = {}, cb = () => {}) {
-  const { DD_AGENT_HOST: hostname, DD_TRACE_AGENT_PORT: port } = config.agent
-  const { isCiVisibility, testOptimization } = config
+  const {
+    agent: { DD_AGENT_HOST: hostname, DD_TRACE_AGENT_PORT: port },
+    isCiVisibility,
+    testOptimization,
+  } = config
 
   let url = config.agent.DD_TRACE_AGENT_URL
 

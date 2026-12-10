@@ -12,7 +12,7 @@ class AgentExporter {
   constructor (config, prioritySampler) {
     this.#serverlessDeliveryTracker = createServerlessDeliveryTracker()
     this._config = config
-    const { lookup, stats = {}, apmTracingEnabled } = config
+    const { lookup, stats = {} } = config
     const { DD_TRACE_AGENT_PROTOCOL_VERSION: protocolVersion, DD_TRACE_AGENT_URL } = config.agent
     const { DD_TRACE_FLUSH_INTERVAL: flushInterval } = config.flush
     this._url = DD_TRACE_AGENT_URL

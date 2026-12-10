@@ -36,6 +36,7 @@ const {
 
 describe('AIGuard SDK', () => {
   const config = {
+    clientIp: {},
     flushInterval: 0,
     serviceIdentity: {
       DD_SERVICE: 'ai_guard_demo',

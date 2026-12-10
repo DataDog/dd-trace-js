@@ -53,6 +53,7 @@ describe('Datadog exposure logging switch', () => {
   function enableModule (exposuresDatadogLoggingEnabled) {
     const config = {
       serviceIdentity: { DD_SERVICE: 'gate-service' },
+      logging: {},
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       debug: false,
       DD_METRICS_OTEL_ENABLED: false,

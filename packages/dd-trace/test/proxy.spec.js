@@ -171,6 +171,7 @@ describe('TracerProxy', () => {
       DD_TRACE_ENABLED: true,
       agent: {},
       testOptimization: {},
+      clientIp: {},
       dataStreams: {},
       dbm: {},
       featureFlags: {
@@ -188,6 +189,7 @@ describe('TracerProxy', () => {
       },
       DD_INJECTION_ENABLED: undefined,
       logger: 'logger',
+      logging: {},
       profiling: {},
       tracing: {
         DD_APM_TRACING_ENABLED: false,

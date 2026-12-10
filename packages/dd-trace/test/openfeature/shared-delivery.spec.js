@@ -24,6 +24,7 @@ describe('Feature Flags shared event delivery', () => {
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126/prefix/'), DD_SITE: 'datadoghq.com' },
       DD_API_KEY: 'direct-only-key',
       serviceIdentity: { DD_SERVICE: 'checkout' },
+      logging: {},
       featureFlags: {
         DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless',
         DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true,

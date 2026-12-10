@@ -21,6 +21,7 @@ const Provider = proxyquire(path.join(root, 'packages/dd-trace/src/openfeature/f
   './configuration_source': { create () {}, '@noCallThru': true },
 })
 const config = {
+  logging: {},
   serviceIdentity: {},
   featureFlags: {
     DD_FLAGGING_EVALUATION_COUNTS_ENABLED: false,
