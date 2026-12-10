@@ -147,7 +147,10 @@ function evaluateToolCall (ctx) {
   // The marks hold the JSON form of the model arguments, so the match uses it before Dates come back.
   const isChecked = consumeMark(activeTrace(), ctx.transport, name, sent)
   if (sent !== null && typeof sent === 'object' && ctx.transportInfo.type === 'in_process') restoreDates(sent, args)
-  ctx.arguments[0] = { ...params, arguments: sent }
+  const checked = { ...params, arguments: sent }
+  // A toJSON of the params would make the JSON transports write other params than the checked ones.
+  if (Object.hasOwn(checked, 'toJSON')) delete checked.toJSON
+  ctx.arguments[0] = checked
   if (isChecked) return
 
   // No model call ID exists for a direct call, so the call gets a local ID.
