@@ -264,7 +264,6 @@ describeNotWindows('crashtracker', () => {
 
       const refreshedConfig = {
         ...config,
-        serviceIdentity: { ...config.serviceIdentity },
         tags: { foo: 'baz' },
       }
       identityRefreshChannel.subscribe.firstCall.args[0](refreshedConfig)

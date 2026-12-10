@@ -70,8 +70,7 @@ describe('CI Visibility Agentless Exporter', () => {
 
   it('can use CI Vis protocol right away', () => {
     const agentlessExporter = new AgentlessCiVisibilityExporter({
-      testOptimization: { DD_CIVISIBILITY_AGENTLESS_URL: url, DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true },
-      tags: {},
+      testOptimization: { DD_CIVISIBILITY_AGENTLESS_URL: url, DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true }, tags: {},
     })
     assert.strictEqual(agentlessExporter.canReportSessionTraces(), true)
   })

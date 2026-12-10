@@ -36,14 +36,13 @@ const {
 
 describe('AIGuard SDK', () => {
   const config = {
-    clientIp: {},
     flushInterval: 0,
     service: 'ai_guard_demo',
     env: 'test',
     version: '1.0.0',
     DD_API_KEY: 'API_KEY',
     DD_APP_KEY: 'APP_KEY',
-    agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4' },
+    protocolVersion: '0.4',
     aiguard: {
       DD_AI_GUARD_ENABLED: true,
       DD_AI_GUARD_ENDPOINT: 'https://aiguard.com',
@@ -89,14 +88,7 @@ describe('AIGuard SDK', () => {
   let AIGuard
 
   beforeEach(async () => {
-    const { agent: agentConfig, serviceIdentity, ...options } = config
-    tracer = await agent.load(null, [], {
-      ...options,
-      protocolVersion: agentConfig.DD_TRACE_AGENT_PROTOCOL_VERSION,
-      service: config.service,
-      env: config.env,
-      version: config.version,
-    })
+    tracer = await agent.load(null, [], config)
 
     request = sinon.stub()
     const Client = proxyquire('../../src/aiguard/client', { '../exporters/common/request': request })
@@ -140,17 +132,7 @@ describe('AIGuard SDK', () => {
 
   const assertRequest = (messages, url) => {
     const postData = JSON.stringify(
-      {
-        data: {
-          attributes: {
-            messages,
-            meta: {
-              service: config.service,
-              env: config.env,
-            },
-          },
-        },
-      }
+      { data: { attributes: { messages, meta: { service: config.service, env: config.env } } } }
     )
     sinon.assert.calledOnceWithExactly(request,
       postData,
@@ -1821,12 +1803,7 @@ describe('AIGuard SDK', () => {
   for (const { site, endpoint } of sites) {
     it(`test endpoint discovery: ${site}`, async () => {
       const { DD_AI_GUARD_ENDPOINT: _discardedEndpoint, ...aiguard } = config.aiguard
-      const newConfig = {
-        ...config,
-        agent: { ...config.agent },
-        site,
-        aiguard,
-      }
+      const newConfig = { ...config, site, aiguard }
       const client = new AIGuard(tracer, newConfig)
       mockRequest({
         body: { data: { attributes: { action: 'ALLOW', reason: 'OK', is_blocking_enabled: false } } },

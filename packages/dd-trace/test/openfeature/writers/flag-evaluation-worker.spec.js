@@ -55,7 +55,6 @@ describe('flag evaluation worker producer', () => {
     })
     writer = new Writer({
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
-      logging: {},
       service: 'test',
     })
   })
@@ -126,7 +125,6 @@ describe('flag evaluation worker producer', () => {
     })
     const hook = new Hook({
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
-      logging: {},
       service: 'test',
     })
     try {
@@ -319,8 +317,6 @@ describe('flag evaluation worker producer', () => {
     writer.destroy()
     writer = new Writer({
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
-      logging: {},
-      serviceIdentity: {},
     })
     writer.setEnabled(true, { url: new URL('http://localhost:8126'), basePath: '', agent: {} })
     assert.strictEqual(writer.getUnavailableReason(), 'worker_failure')

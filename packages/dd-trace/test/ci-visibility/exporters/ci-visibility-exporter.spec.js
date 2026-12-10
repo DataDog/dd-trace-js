@@ -2058,7 +2058,6 @@ describe('CI Visibility Exporter', () => {
           setUrl: sinon.spy(),
         }
         const ciVisibilityExporter = new CiVisibilityExporter({
-          serviceIdentity: {},
           url,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })

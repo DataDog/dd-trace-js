@@ -30,11 +30,9 @@ server.listen(0, '127.0.0.1', () => {
   const config = /** @type {import('../../../../src/config/config-base')} */ ({
     agent: { DD_TRACE_AGENT_URL: url },
     debug: mode !== 'disabled',
-    logging: {},
-    serviceIdentity: {},
   })
   if (mode === 'legacy') {
-    const writer = new BaseWriter({ config, endpoint: '/legacy', agentUrl: url })
+    const writer = new BaseWriter({ endpoint: '/legacy', agentUrl: url })
     writer.append({ targetingKey: 'targeting-key-canary' })
     writer.destroy()
     return

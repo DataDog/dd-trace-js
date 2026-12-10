@@ -101,7 +101,9 @@ describe('RemoteConfig', () => {
       service: 'serviceName',
       env: 'serviceEnv',
       version: 'appVersion',
-      remoteConfig: { pollInterval: 5 },
+      remoteConfig: {
+        pollInterval: 5,
+      },
     }
 
     rc = new RemoteConfig(config)
@@ -1247,10 +1249,7 @@ describe('RemoteConfig', () => {
     it('should rebuild client_tracer.tags to reflect the refreshed _dd.rc.client_id', () => {
       const rcConfig = {
         agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
-        tags: {
-          'runtime-id': 'runtimeId',
-          '_dd.rc.client_id': 'old-client-id',
-        },
+        tags: { 'runtime-id': 'runtimeId', '_dd.rc.client_id': 'old-client-id' },
         service: 'serviceName',
         env: 'serviceEnv',
         version: 'appVersion',
@@ -1276,10 +1275,7 @@ describe('RemoteConfig', () => {
     it('should set clientId to the value returned by uuid after a client exists', () => {
       const rcConfig = {
         agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
-        tags: {
-          'runtime-id': 'runtimeId',
-          '_dd.rc.client_id': 'old',
-        },
+        tags: { 'runtime-id': 'runtimeId', '_dd.rc.client_id': 'old' },
         service: 'serviceName',
         env: 'serviceEnv',
         version: 'appVersion',
