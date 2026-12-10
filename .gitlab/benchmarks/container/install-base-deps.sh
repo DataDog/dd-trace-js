@@ -33,10 +33,10 @@ pip3 install awscli==1.44.87 virtualenv==21.4.2 setuptools==82.0.1
 # Poetry 2.3+ also requires Python >=3.10; 2.2.1 is the last 3.9-compatible release.
 curl -sSL https://install.python-poetry.org | POETRY_HOME=/etc/poetry python3 - --version 2.2.1
 
-# Check out benchmarking-platform-tools at BP_TOOLS_REF; the Dockerfile runs its
-# per-package install scripts from this checkout. The bump campaign rewrites this
-# line; keep it a literal 40-hex sha on one line.
-BP_TOOLS_REF=96b25bf7f293b82cdc7c094aebbff13c388bc59a
+# Bootstrap bp-install at BP_TOOLS_REF; the Dockerfile passes the same ref to
+# bp-install so the packages come from that commit too. The bump campaign rewrites
+# this line; keep it a literal 40-hex sha on one line.
+BP_TOOLS_REF=4668d50450d6b1d3a14a314892af3187d528fbdd
 if [ ! -d "/tmp/benchmarking-platform-tools" ]; then
   if [ -n "$CI_JOB_TOKEN" ]; then
     git clone https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.ddbuild.io/DataDog/benchmarking-platform-tools /tmp/benchmarking-platform-tools
@@ -46,3 +46,8 @@ if [ ! -d "/tmp/benchmarking-platform-tools" ]; then
   fi
 fi
 git -C /tmp/benchmarking-platform-tools checkout --detach "$BP_TOOLS_REF"
+
+mkdir -p /app
+cp -r /tmp/benchmarking-platform-tools/images/templates/linux/bp-install /app/bp-install
+echo "$BP_TOOLS_REF" > /etc/bp-tools-ref
+rm -rf /tmp/benchmarking-platform-tools

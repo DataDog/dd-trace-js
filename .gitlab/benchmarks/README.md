@@ -53,7 +53,8 @@ missing; otherwise it reuses the image. Either way it tags the image
 a new image in its own pipeline.
 
 The Benchmarking Platform tools (bp-runner, benchmark-analyzer, github-tools) are
-installed from the commit in `BP_TOOLS_REF` (`container/install-base-deps.sh`). Bumps
+installed from the commit in `BP_TOOLS_REF` (`container/install-base-deps.sh`). It must
+include benchmarking-platform-tools #453: older `bp-install` ignores the pin. Bumps
 arrive as a PR from the `campaigner/bump-benchmarking-platform-tools` branch, opened
 when benchmarking-platform-tools merges to main; a later merge updates the same PR.
 Review and merge it like any other PR once its benchmarks pass. To make a fix, push to
