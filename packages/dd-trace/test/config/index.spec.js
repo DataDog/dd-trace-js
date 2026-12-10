@@ -508,7 +508,7 @@ describe('Config', () => {
 
     assertObjectContains(config, {
       debug: false,
-      service: 'service',
+      serviceIdentity: { DD_SERVICE: 'service' },
       logLevel: 'error',
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
       runtimeMetrics: {
@@ -685,7 +685,7 @@ describe('Config', () => {
 
     assertObjectContains(config, {
       debug: true,
-      service: 'otel_service',
+      serviceIdentity: { DD_SERVICE: 'otel_service' },
       logLevel: 'debug',
       sampling: { DD_TRACE_SAMPLE_RATE: 0.1 },
       runtimeMetrics: {
@@ -1378,8 +1378,8 @@ describe('Config', () => {
   it('should normalize site from environment and programmatic configuration', () => {
     process.env.DD_SITE = 'US3.DATADOGHQ.COM'
 
-    assert.strictEqual(getConfig().site, 'us3.datadoghq.com')
-    assert.strictEqual(getConfig({ site: 'DATADOGHQ.EU' }).site, 'datadoghq.eu')
+    assert.strictEqual(getConfig().agent.DD_SITE, 'us3.datadoghq.com')
+    assert.strictEqual(getConfig({ site: 'DATADOGHQ.EU' }).agent.DD_SITE, 'datadoghq.eu')
   })
 
   it('should keep standard gRPC protocols inert when OTLP exporters are inactive', () => {
@@ -1635,7 +1635,7 @@ describe('Config', () => {
 
       assertObjectContains(config, {
         env: 'legacy',
-        service: 'test2',
+        serviceIdentity: { DD_SERVICE: 'test2' },
         version: '5',
         tags: {
           foo: 'bar1',
@@ -1654,7 +1654,7 @@ describe('Config', () => {
 
       assertObjectContains(config, {
         env: 'stable',
-        service: 'test2',
+        serviceIdentity: { DD_SERVICE: 'test2' },
         version: '5',
         tags: {
           foo: 'bar1',
@@ -1674,7 +1674,7 @@ describe('Config', () => {
 
       assertObjectContains(config, {
         env: 'stable',
-        service: 'test2',
+        serviceIdentity: { DD_SERVICE: 'test2' },
         version: '5',
         tags: {
           foo: 'bar1',
@@ -1694,7 +1694,7 @@ describe('Config', () => {
 
       assertObjectContains(config, {
         env: 'stable',
-        service: 'test2',
+        serviceIdentity: { DD_SERVICE: 'test2' },
         version: '5',
         tags: {
           foo: 'bar1',
@@ -1711,7 +1711,7 @@ describe('Config', () => {
       const config = getConfig()
 
       assertObjectContains(config, {
-        service: 'my service',
+        serviceIdentity: { DD_SERVICE: 'my service' },
         tags: {
           'team.name': 'a=b,c',
           emoji: '\u{1F680}',
@@ -1734,7 +1734,7 @@ describe('Config', () => {
       const config = getConfig()
 
       assert.strictEqual(config.tags.team, undefined)
-      assert.notStrictEqual(config.service, 'otel-service')
+      assert.notStrictEqual(config.serviceIdentity.DD_SERVICE, 'otel-service')
       assert.ok(log.warn.calledWithMatch('Invalid MAP input:'))
     })
 
@@ -1755,6 +1755,7 @@ describe('Config', () => {
       const config = getConfig()
 
       assertObjectContains(config, {
+        serviceIdentity: {},
         env: 'datadog',
         tags: {
           foo: 'bar1',
@@ -2433,7 +2434,7 @@ describe('Config', () => {
       },
       sampling: { DD_TRACE_SAMPLE_RATE: undefined },
       DD_TRACE_SCOPE: undefined,
-      service: 'node',
+      serviceIdentity: { DD_SERVICE: 'node' },
       traceId: {
         DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
@@ -2657,7 +2658,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.service, 'test')
+    assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'test')
     assert.strictEqual(config.tags.service, 'test')
   })
 
@@ -2666,7 +2667,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.service, 'scope/my-service')
+    assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'scope/my-service')
     assert.strictEqual(config.tags.service, 'scope/my-service')
   })
 
@@ -2675,7 +2676,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.service, 'node')
+    assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'node')
     assert.strictEqual(config.tags.service, 'node')
   })
 
@@ -2931,7 +2932,7 @@ describe('Config', () => {
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: true,
       },
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
-      service: 'service',
+      serviceIdentity: { DD_SERVICE: 'service' },
       tags: {
         foo: 'bar',
         baz: 'qux',
@@ -3094,7 +3095,7 @@ describe('Config', () => {
     let config = getConfig()
 
     assertObjectContains(config, {
-      service: 'node',
+      serviceIdentity: { DD_SERVICE: 'node' },
       env: '',
       version: '',
     })
@@ -3104,7 +3105,7 @@ describe('Config', () => {
     config = getConfig()
 
     assertObjectContains(config, {
-      service: 'node',
+      serviceIdentity: { DD_SERVICE: 'node' },
       env: '',
       version: '',
     })
@@ -3289,7 +3290,7 @@ describe('Config', () => {
     assert.strictEqual(config.flush.DD_TRACE_FLUSH_INTERVAL, 1234)
     assert.strictEqual(config.remoteConfig.pollInterval, 2.5)
     assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'true')
-    assert.strictEqual(config.service, '1234')
+    assert.strictEqual(config.serviceIdentity.DD_SERVICE, '1234')
     assert.deepStrictEqual(config.baggage.DD_TRACE_BAGGAGE_TAG_KEYS, ['valid', 1, true])
   })
 
@@ -3377,7 +3378,7 @@ describe('Config', () => {
     assert.strictEqual(config.startupLogs, defaults.startupLogs)
     assert.strictEqual(config.flush.DD_TRACE_FLUSH_INTERVAL, defaults['flush.DD_TRACE_FLUSH_INTERVAL'])
     assert.strictEqual(config.remoteConfig.pollInterval, defaults['remoteConfig.pollInterval'])
-    assert.strictEqual(config.service, 'node')
+    assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'node')
     assert.deepStrictEqual(
       config.baggage.DD_TRACE_BAGGAGE_TAG_KEYS,
       defaults['baggage.DD_TRACE_BAGGAGE_TAG_KEYS']
@@ -3413,7 +3414,7 @@ describe('Config', () => {
     assert.strictEqual(config.startupLogs, defaults.startupLogs)
     assert.strictEqual(config.flush.DD_TRACE_FLUSH_INTERVAL, defaults['flush.DD_TRACE_FLUSH_INTERVAL'])
     assert.strictEqual(config.remoteConfig.pollInterval, defaults['remoteConfig.pollInterval'])
-    assert.strictEqual(config.service, 'node')
+    assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'node')
   })
 
   it('should initialize from environment variables with url taking precedence', () => {
@@ -3434,9 +3435,10 @@ describe('Config', () => {
       dogstatsd: {
         DD_DOGSTATSD_HOST: 'agent',
       },
-      agent: {},
-      site: 'datadoghq.eu',
-      service: 'service',
+      agent: {
+        DD_SITE: 'datadoghq.eu',
+      },
+      serviceIdentity: { DD_SERVICE: 'service' },
       env: 'test',
     })
   })
@@ -3694,7 +3696,7 @@ describe('Config', () => {
       logger,
       plugins: false,
       port: 6218,
-      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4' },
+      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4', DD_SITE: 'datadoghq.eu' },
       remoteConfig: {
         pollInterval: 42,
       },
@@ -3706,8 +3708,7 @@ describe('Config', () => {
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: true,
       },
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
-      service: 'service',
-      site: 'datadoghq.eu',
+      serviceIdentity: { DD_SERVICE: 'service' },
       tags: {
         env: 'test',
         foo: 'bar',
@@ -3899,11 +3900,12 @@ describe('Config', () => {
     assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent2:7777/')
 
     assertObjectContains(config, {
-      site: 'datadoghq.eu',
-      service: 'service',
+      agent: {
+        DD_SITE: 'datadoghq.eu',
+      },
+      serviceIdentity: { DD_SERVICE: 'service' },
       env: 'test',
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
-      agent: {},
     })
     assert.strictEqual(config.logger, logger)
     assert.strictEqual(config.tags.foo, 'bar')
@@ -4441,7 +4443,10 @@ describe('Config', () => {
         DD_LLMOBS_AGENTLESS_ENABLED: false,
         DD_LLMOBS_ML_APP: 'myOtherMlApp',
       },
-      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4' },
+      agent: {
+        DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
+        DD_SITE: 'datadoghq.com',
+      },
       remoteConfig: {
         pollInterval: 42,
       },
@@ -4450,8 +4455,7 @@ describe('Config', () => {
         DD_RUNTIME_METRICS_ENABLED: false,
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: false,
       },
-      service: 'test',
-      site: 'datadoghq.com',
+      serviceIdentity: { DD_SERVICE: 'test' },
       traceId: {
         DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: false,
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: false,
@@ -4683,7 +4687,7 @@ describe('Config', () => {
     assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent3:7778/')
 
     assertObjectContains(config, {
-      service: 'test',
+      serviceIdentity: { DD_SERVICE: 'test' },
       env: 'development',
     })
   })
@@ -4730,7 +4734,7 @@ describe('Config', () => {
     })
 
     assertObjectContains(config, {
-      service: 'service',
+      serviceIdentity: { DD_SERVICE: 'service' },
       version: '0.1.0',
       env: 'test',
     })
@@ -6239,7 +6243,7 @@ apm_configuration_default:
   OTEL_EXPORTER_OTLP_METRICS_PROTOCOL: HTTP/JSON
 `)
       const config = getConfig()
-      assert.strictEqual(config.site, 'us3.datadoghq.com')
+      assert.strictEqual(config.agent.DD_SITE, 'us3.datadoghq.com')
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_METRICS_PROTOCOL, 'http/json')
     })
 
@@ -6257,13 +6261,13 @@ rules:
       DD_SERVICE: my-service
 `)
       const config = getConfig()
-      assert.strictEqual(config.service, 'my-service')
+      assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'my-service')
     })
 
     it('should respect the priority sources', () => {
       // 1. Default
       const config1 = getConfig()
-      assert.strictEqual(config1.service, 'node')
+      assert.strictEqual(config1.serviceIdentity.DD_SERVICE, 'node')
 
       // 2. Local stable > Default
       fs.writeFileSync(
@@ -6279,12 +6283,12 @@ rules:
       DD_SERVICE: service_local_stable
 `)
       const config2 = getConfig()
-      assert.strictEqual(config2.service, 'service_local_stable')
+      assert.strictEqual(config2.serviceIdentity.DD_SERVICE, 'service_local_stable')
 
       // 3. Env > Local stable > Default
       process.env.DD_SERVICE = 'service_env'
       const config3 = getConfig()
-      assert.strictEqual(config3.service, 'service_env')
+      assert.strictEqual(config3.serviceIdentity.DD_SERVICE, 'service_env')
 
       // 4. Fleet Stable > Env > Local stable > Default
       fs.writeFileSync(
@@ -6300,11 +6304,11 @@ rules:
       DD_SERVICE: service_fleet_stable
 `)
       const config4 = getConfig()
-      assert.strictEqual(config4.service, 'service_fleet_stable')
+      assert.strictEqual(config4.serviceIdentity.DD_SERVICE, 'service_fleet_stable')
 
       // 5. Code > Fleet Stable > Env > Local stable > Default
       const config5 = getConfig({ service: 'service_code' })
-      assert.strictEqual(config5.service, 'service_code')
+      assert.strictEqual(config5.serviceIdentity.DD_SERVICE, 'service_code')
     })
 
     it('should ignore unknown keys', () => {
@@ -6694,7 +6698,7 @@ rules:
 
         const config = getConfig()
 
-        assert.strictEqual(config.service, 'my-nx-project')
+        assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'my-nx-project')
       }
     })
 
@@ -6705,7 +6709,7 @@ rules:
 
       const config = getConfig()
 
-      assert.strictEqual(config.service, 'explicit-service')
+      assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'explicit-service')
     })
 
     it('should use NX_TASK_TARGET_PROJECT by default in v6', () => {
@@ -6723,7 +6727,7 @@ rules:
 
         const config = getConfig(undefined, { ddMajor: 6 })
 
-        assert.strictEqual(config.service, 'my-nx-project')
+        assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'my-nx-project')
       }
     })
 
@@ -6742,8 +6746,8 @@ rules:
 
         const config = getConfig(undefined, { ddMajor: 5 })
 
-        assert.strictEqual(config.service, 'default-service')
-        assert.notStrictEqual(config.service, 'my-nx-project')
+        assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'default-service')
+        assert.notStrictEqual(config.serviceIdentity.DD_SERVICE, 'my-nx-project')
       }
     })
 
@@ -6763,7 +6767,7 @@ rules:
 
         const config = getConfig()
 
-        assert.strictEqual(config.service, 'default-service')
+        assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'default-service')
       }
     })
 
@@ -6774,7 +6778,7 @@ rules:
 
       const config = getConfig()
 
-      assert.strictEqual(config.service, 'node')
+      assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'node')
     })
 
     it('should warn about v6 behavior change in v5 when NX_TASK_TARGET_PROJECT is set without explicit config', () => {
@@ -6800,7 +6804,7 @@ rules:
 
       const config = getConfig(undefined, { ddMajor: 6 })
 
-      assert.strictEqual(config.service, 'my-nx-project')
+      assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'my-nx-project')
       assert.strictEqual(log.warn.called, false)
     })
 
@@ -8463,32 +8467,32 @@ rules:
       process.env.DD_SERVICE = 'test-service'
       const config = getConfig()
       assert.strictEqual(config.isServiceNameInferred, false)
-      assert.strictEqual(config.service, 'test-service')
+      assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'test-service')
     })
 
     it('should set isServiceNameInferred to false when options.service is defined', () => {
       const config = getConfig({ service: 'test-service-option' })
       assert.strictEqual(config.isServiceNameInferred, false)
-      assert.strictEqual(config.service, 'test-service-option')
+      assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'test-service-option')
     })
 
     it('should set isServiceNameInferred to false when OTEL_SERVICE_NAME is defined', () => {
       process.env.OTEL_SERVICE_NAME = 'test-service-otel'
       const config = getConfig()
       assert.strictEqual(config.isServiceNameInferred, false)
-      assert.strictEqual(config.service, 'test-service-otel')
+      assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'test-service-otel')
     })
 
     it('should set isServiceNameInferred to false when tags.service is defined', () => {
       const config = getConfig({ tags: { service: 'test-service-tags' } })
       assert.strictEqual(config.isServiceNameInferred, false)
-      assert.strictEqual(config.service, 'test-service-tags')
+      assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'test-service-tags')
     })
 
     it('should set isServiceNameInfered to true when no name is given', () => {
       const config = getConfig()
       assert.strictEqual(config.isServiceNameInferred, true)
-      assert.strictEqual(config.service, 'node')
+      assert.strictEqual(config.serviceIdentity.DD_SERVICE, 'node')
     })
   })
 

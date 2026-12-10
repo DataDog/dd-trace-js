@@ -37,7 +37,7 @@ class Experiments {
 
   constructor (config, llmobs) {
     this.#config = config
-    this.#llmobs = config.llmobs?.DD_LLMOBS_ML_APP || config.service ? llmobs : undefined
+    this.#llmobs = config.llmobs?.DD_LLMOBS_ML_APP || config.serviceIdentity.DD_SERVICE ? llmobs : undefined
     this.#projectName = config.llmobs?.DD_LLMOBS_PROJECT_NAME || DEFAULT_PROJECT_NAME
     this.#client = this.#clientForProject(this.#projectName)
   }
@@ -82,7 +82,7 @@ class Experiments {
     return new ExperimentsClient({
       apiKey: this.#config.DD_API_KEY,
       appKey: this.#config.DD_APP_KEY,
-      site: this.#config.site,
+      site: this.#config.agent.DD_SITE,
       projectName,
     })
   }

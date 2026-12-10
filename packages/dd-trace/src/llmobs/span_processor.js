@@ -585,7 +585,7 @@ class LLMObsSpanProcessor {
       ...this.#config.parsedDdTags,
       version: this.#config.version,
       env: this.#config.env,
-      service: this.#config.service,
+      service: this.#config.serviceIdentity.DD_SERVICE,
       source: 'integration',
       ml_app: mlApp,
       'ddtrace.version': tracerVersion,

@@ -27,6 +27,9 @@ globalThis[Symbol.for('dd-trace')] ??= { beforeExitHandlers: new Set() }
 
 const { VARIANT } = process.env
 const OPERATIONS = Number(process.env.OPERATIONS)
+const service = 'llmobs-bench'
+const env = 'bench'
+const version = '1.0.0'
 
 // Every finished LLMObs span runs through LLMObsSpanProcessor.format(): it reads
 // the tagger's per-span tag map and the APM span tags, then builds the LLMObs
@@ -36,9 +39,11 @@ const processor = new LLMObsSpanProcessor({
   llmobs: {
     DD_LLMOBS_ENABLED: true,
   },
-  version: '1.0.0',
-  env: 'bench',
-  service: 'llmobs-bench',
+  // The comparison baseline reads these tags from the top level.
+  version,
+  env,
+  service,
+  serviceIdentity: { DD_SERVICE: service, DD_ENV: env, DD_VERSION: version },
   parsedDdTags: {},
 })
 
@@ -118,7 +123,9 @@ LLMObsTagger.tagMap.set(span, mlObsTags)
 // Preflight: confirm format produced an event with the right kind and meta.
 const sample = processor.format(span)
 assert.equal(sample.meta['span.kind'], mlObsTags[SPAN_KIND], 'format did not set the span kind')
-assert.ok(sample.tags.length > 0, 'format did not build the tag array')
+assert.ok(sample.tags.includes(`service:${service}`), 'format did not tag the service')
+assert.ok(sample.tags.includes(`env:${env}`), 'format did not tag the environment')
+assert.ok(sample.tags.includes(`version:${version}`), 'format did not tag the version')
 
 guard.loopStart()
 let sink = 0

@@ -182,6 +182,9 @@ describe('profiler', function () {
       exporters,
       url: 'http://127.0.0.1:8126',
       DD_PROFILING_UPLOAD_PERIOD: flushInterval / 1000,
+      serviceIdentity: {},
+      tags: {},
+      tracing: {},
       ...overrides,
     }
   }
@@ -591,7 +594,7 @@ describe('profiler', function () {
       wallProfiler.capture.returns({ visit: sinon.stub().throws(new Error('wall visit failed')) })
       wallProfiler.getInfo.returns({ wall: true })
       spaceProfiler.getInfo.returns({ space: true })
-      await profiler.start(makeStartOptions({ tags: { service: 'otlp-service' } }))
+      await profiler.start(makeStartOptions({ serviceIdentity: {}, tags: { service: 'otlp-service' } }))
 
       await profiler._collect('periodic')
 
@@ -735,7 +738,7 @@ describe('profiler', function () {
       process.env.WEBSITE_SITE_NAME = 'website_name'
       process.env.WEBSITE_OWNER_NAME = 'subscription_id+resource_group-regionwebspace'
       try {
-        await profiler.start(makeStartOptions({ service: 'otlp-service', tags }))
+        await profiler.start(makeStartOptions({ serviceIdentity: { DD_SERVICE: 'otlp-service' }, tags }))
         clock.tick(interval)
         for (let i = 0; i < 100 && exporter.export.notCalled; i++) {
           await new Promise(resolve => setImmediate(resolve))
@@ -798,7 +801,9 @@ describe('profiler', function () {
 
       process.env.AWS_LAMBDA_FUNCTION_NAME = 'otlp-function'
       try {
-        await profiler.start(makeStartOptions({ service: 'otlp-service', tags: { service: 'otlp-service' } }))
+        await profiler.start(makeStartOptions({
+          serviceIdentity: { DD_SERVICE: 'otlp-service' }, tags: { service: 'otlp-service' },
+        }))
         clock.tick(interval)
         // Encoding the request yields to the event loop
         for (let i = 0; i < 100 && exporter.export.notCalled; i++) {
@@ -960,7 +965,7 @@ describe('profiler', function () {
       process.env = {
         DD_PROFILING_DEBUG_UPLOAD_COMPRESSION: compression,
       }
-      await profiler.start(makeStartOptions({ tags: { foo: 'foo' } }))
+      await profiler.start(makeStartOptions({ serviceIdentity: {}, tags: { foo: 'foo' } }))
       process.env = env
 
       clock.tick(interval)
@@ -1308,7 +1313,7 @@ describe('profiler', function () {
         exportSpecs.push(exportSpec)
         return Promise.resolve()
       })
-      const startOptions = makeStartOptions({ tags: { 'runtime-id': 'initial-id' } })
+      const startOptions = makeStartOptions({ serviceIdentity: {}, tags: { 'runtime-id': 'initial-id' } })
       await profiler.start(startOptions)
 
       startOptions.tags['runtime-id'] = 'refreshed-id'
@@ -1331,7 +1336,7 @@ describe('profiler', function () {
           return Promise.resolve()
         }
       })
-      const startOptions = makeStartOptions({ tags: { 'runtime-id': 'initial-id' } })
+      const startOptions = makeStartOptions({ serviceIdentity: {}, tags: { 'runtime-id': 'initial-id' } })
       await profiler.start(startOptions)
 
       startOptions.tags['runtime-id'] = 'refreshed-id'

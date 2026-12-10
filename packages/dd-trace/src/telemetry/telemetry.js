@@ -224,7 +224,7 @@ function flush () {
 function createAppObject (config) {
   /** @type {TelemetryApplication} */
   const appObject = {
-    service_name: config.service,
+    service_name: config.serviceIdentity.DD_SERVICE,
     env: config.env,
     service_version: config.version,
     tracer_version: tracerVersion,

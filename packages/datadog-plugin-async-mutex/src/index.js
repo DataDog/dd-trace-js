@@ -21,7 +21,7 @@ class AsyncMutexPlugin extends TracingPlugin {
     }
 
     this.startSpan('async-mutex.acquire', {
-      service: this.config.service || this._tracerConfig.service,
+      service: this.config.service || this._tracerConfig.serviceIdentity.DD_SERVICE,
       resource: 'acquire',
       meta: {
         component: 'async-mutex',

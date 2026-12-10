@@ -221,7 +221,7 @@ class DataStreamsProcessor {
     env,
     tags,
     version,
-    service,
+    serviceIdentity: { DD_SERVICE: service },
     flush: { DD_TRACE_FLUSH_INTERVAL: flushInterval },
   } = {}) {
     this.writer = new DataStreamsWriter({

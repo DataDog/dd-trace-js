@@ -254,6 +254,7 @@ NATIVE_METRICS_VARIANTS.forEach((nativeMetrics) => {
             DD_RUNTIME_METRICS_EVENT_LOOP_ENABLED: true,
             DD_RUNTIME_METRICS_GC_ENABLED: true,
           },
+          serviceIdentity: {},
           tags: {
             str: 'bar',
             obj: {},
@@ -1075,6 +1076,7 @@ describeSamplePerIteration('runtimeMetrics event loop delay via samplePerIterati
         DD_RUNTIME_METRICS_GC_ENABLED: true,
         DD_RUNTIME_METRICS_NATIVE: true,
       },
+      serviceIdentity: {},
       tags: {},
       DD_RUNTIME_METRICS_FLUSH_INTERVAL: 10000,
       getOrigin: () => 'default',
@@ -1672,6 +1674,7 @@ describe('OTLP runtime metrics — pipeline flow', () => {
         DD_RUNTIME_METRICS_GC_ENABLED: false,
       },
       dogstatsd: { DD_DOGSTATSD_HOST: '127.0.0.1', DD_DOGSTATSD_PORT: 8125 },
+      serviceIdentity: {},
       tags: {},
     })
     reader.forceFlush()

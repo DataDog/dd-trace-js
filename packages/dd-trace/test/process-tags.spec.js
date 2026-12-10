@@ -137,14 +137,14 @@ describe('process-tags', () => {
       })
 
       it('should set svc.user tag to true based on config', () => {
-        processTags.initialize({ isServiceNameInferred: false, service: 'test' })
+        processTags.initialize({ isServiceNameInferred: false, serviceIdentity: { DD_SERVICE: 'test' } })
         const [serviceNameTag, value] = processTags.tags[5]
         assert.strictEqual(serviceNameTag, 'svc.user')
         assert.strictEqual(value, true)
       })
 
       it('should set svc.auto based on config', () => {
-        processTags.initialize({ isServiceNameInferred: true, service: 'test' })
+        processTags.initialize({ isServiceNameInferred: true, serviceIdentity: { DD_SERVICE: 'test' } })
         const [serviceNameTag, value] = processTags.tags[5]
         assert.strictEqual(serviceNameTag, 'svc.auto')
         assert.strictEqual(value, 'test')
