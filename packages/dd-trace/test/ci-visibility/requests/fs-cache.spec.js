@@ -1252,9 +1252,11 @@ describe('ci-visibility/requests/fs-cache', () => {
       realFs.unlinkSync(activeGen0NewPath)
       assert.deepStrictEqual(fsCache.readFromCache(activeGen0Key), { data: { gen0: true } })
 
-      // A truncated/interrupted step file must be rejected rather than parsed with a shortened timestamp
+      // A fresh truncated/interrupted step file must fail closed while an O_EXCL fallback write may be in progress
       const step2Path = path.join(cacheDir, 'dd-epoch.step.2')
+      const freshStepSec = Date.now() / 1000
       realFs.writeFileSync(step2Path, '{"step":2,"currFloor":5,"prevFloor":2,"rotatedAt":1796', 'utf8')
+      realFs.utimesSync(step2Path, freshStepSec, freshStepSec)
       assert.strictEqual(fsCache.readFromCache(activeGen0Key), undefined)
       realFs.unlinkSync(step2Path)
       assert.deepStrictEqual(fsCache.readFromCache(activeGen0Key), { data: { gen0: true } })
@@ -1334,6 +1336,146 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(JSON.parse(realFs.readFileSync(step2Path, 'utf8')).currFloor, 4)
       assert.strictEqual(realFs.existsSync(lowMarkerPath), false)
       assert.strictEqual(realFs.existsSync(highMarkerPath), true)
+    })
+
+    it('recovers from and seals an abandoned O_EXCL floor step and retries short writes', () => {
+      useFakeClock()
+      const fsCache = loadFsCache()
+      const cacheDir = fsCache.getCacheDir()
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      // Case 1: abandoned empty dd-epoch.step.1 (no prior step) fails closed while fresh,
+      // recovers to floor 0 once past takeover timeout, and seals at dd-epoch.step.2 on prune
+      const floor0Key = 'abandoned-step1-key'
+      const floor0Path = path.join(cacheDir, `dd-${floor0Key}.json`)
+      realFs.writeFileSync(floor0Path, JSON.stringify({ timestamp: Date.now(), data: { floor0: true } }), 'utf8')
+
+      const step1Path = path.join(cacheDir, 'dd-epoch.step.1')
+      const step1CreatedSec = Date.now() / 1000
+      realFs.writeFileSync(step1Path, '', 'utf8')
+      realFs.utimesSync(step1Path, step1CreatedSec, step1CreatedSec)
+
+      // Fresh empty step (9_999ms old) fails closed while O_EXCL write may still be in flight
+      clock.tick(9_999)
+      assert.strictEqual(fsCache.readFromCache(floor0Key), undefined)
+
+      // At 10_000ms (TAKEOVER_LOCK_TIMEOUT_MS), step 1 is abandoned -> recovers to floor 0
+      clock.tick(1)
+      assert.deepStrictEqual(fsCache.readFromCache(floor0Key), { data: { floor0: true } })
+
+      // Pruning seals step 2 carrying forward floor 0 without unlinking step 1
+      fsCache.writeToCache('seal-step1-trigger', { ok: true })
+      const step2Path = path.join(cacheDir, 'dd-epoch.step.2')
+      assert.strictEqual(realFs.existsSync(step1Path), true)
+      assert.strictEqual(realFs.existsSync(step2Path), true)
+      assert.deepStrictEqual(JSON.parse(realFs.readFileSync(step2Path, 'utf8')), {
+        step: 2,
+        currFloor: 0,
+        prevFloor: 0,
+        rotatedAt: 0,
+      })
+
+      // Case 2: abandoned truncated step after a valid rotation recovers to the committed floor
+      // without rolling it back and seals at the next step
+      const rotatedAt = Date.now()
+      const step3Path = path.join(cacheDir, 'dd-epoch.step.3')
+      realFs.writeFileSync(step3Path, JSON.stringify({
+        step: 3,
+        currFloor: 5,
+        prevFloor: 0,
+        rotatedAt,
+      }), 'utf8')
+      const floor5Key = 'abandoned-step4-key'
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${floor5Key}.g5.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { floor5: true } }),
+        'utf8'
+      )
+
+      const step4Path = path.join(cacheDir, 'dd-epoch.step.4')
+      const step4CreatedSec = Date.now() / 1000
+      realFs.writeFileSync(step4Path, '{"step":4,"currFloor":9', 'utf8')
+      realFs.utimesSync(step4Path, step4CreatedSec, step4CreatedSec)
+
+      clock.tick(9_999)
+      assert.strictEqual(fsCache.readFromCache(floor5Key), undefined)
+
+      clock.tick(1)
+      assert.deepStrictEqual(fsCache.readFromCache(floor5Key), { data: { floor5: true } })
+
+      // Wait past prune throttle (5m) and trigger prune -> step 5 seals step 3's floor
+      clock.tick(5 * 60 * 1000 + 1)
+      fsCache.writeToCache('seal-step4-trigger', { ok: true })
+      const step5Path = path.join(cacheDir, 'dd-epoch.step.5')
+      assert.strictEqual(realFs.existsSync(step4Path), true)
+      assert.strictEqual(realFs.existsSync(step5Path), true)
+      assert.deepStrictEqual(JSON.parse(realFs.readFileSync(step5Path, 'utf8')), {
+        step: 5,
+        currFloor: 5,
+        prevFloor: 0,
+        rotatedAt,
+      })
+      assert.strictEqual(path.basename(fsCache.getCachePath('seal-step4-trigger')), 'dd-seal-step4-trigger.g5.json')
+
+      // Case 3: O_CREAT|O_EXCL fallback retries short writes in writeAllSync until the full payload lands
+      let writeCallsForStep6 = 0
+      const step6Path = path.join(cacheDir, 'dd-epoch.step.6')
+      const shortWriteCache = loadFsCache({
+        fs: {
+          linkSync: () => {
+            throw Object.assign(new Error('hard links unsupported'), { code: 'ENOTSUP' })
+          },
+          writeSync: (fd, buf, offset, length, position) => {
+            if (Buffer.isBuffer(buf) && buf.toString('utf8').includes('"step":6')) {
+              writeCallsForStep6++
+              const chunkLen = Math.min(length, 7)
+              return realFs.writeSync(fd, buf, offset, chunkLen, position)
+            }
+            return realFs.writeSync(fd, buf, offset, length, position)
+          },
+        },
+      })
+      // Advance past floor 5's grace window and add an expired obsolete marker so step 6 commits a rotation
+      clock.tick(65 * 60 * 1000)
+      const oldSec = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      const obsoleteMarker = path.join(cacheDir, 'dd-short-write-retired.gen.6')
+      realFs.writeFileSync(obsoleteMarker, '', 'utf8')
+      realFs.utimesSync(obsoleteMarker, oldSec, oldSec)
+
+      shortWriteCache.writeToCache('short-write-trigger', { ok: true })
+      assert.ok(writeCallsForStep6 > 1)
+      assert.strictEqual(realFs.existsSync(step6Path), true)
+      const step6Record = JSON.parse(realFs.readFileSync(step6Path, 'utf8'))
+      assert.strictEqual(step6Record.step, 6)
+      assert.strictEqual(step6Record.currFloor, 7)
+      assert.strictEqual(step6Record.prevFloor, 5)
+
+      // Case 4: failed O_EXCL step write leaves the step file in place (no numbering hole)
+      const step7Path = path.join(cacheDir, 'dd-epoch.step.7')
+      const failingStepCache = loadFsCache({
+        fs: {
+          linkSync: () => {
+            throw Object.assign(new Error('hard links unsupported'), { code: 'ENOTSUP' })
+          },
+          writeSync: (fd, buf, offset, length, position) => {
+            if (Buffer.isBuffer(buf) && buf.toString('utf8').includes('"step":7')) {
+              throw Object.assign(new Error('no space left'), { code: 'ENOSPC' })
+            }
+            return realFs.writeSync(fd, buf, offset, length, position)
+          },
+        },
+      })
+      clock.tick(65 * 60 * 1000)
+      const oldSec2 = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+      const obsoleteMarker2 = path.join(cacheDir, 'dd-enospc-retired.gen.8')
+      realFs.writeFileSync(obsoleteMarker2, '', 'utf8')
+      realFs.utimesSync(obsoleteMarker2, oldSec2, oldSec2)
+
+      failingStepCache.writeToCache('enospc-trigger', { ok: true })
+      assert.strictEqual(realFs.existsSync(step7Path), true)
+      assert.strictEqual(realFs.readFileSync(step7Path, 'utf8'), '')
+      // Failed step did not retire markers belonging to the uncommitted floor
+      assert.strictEqual(realFs.existsSync(obsoleteMarker2), true)
     })
   })
 
@@ -2167,6 +2309,158 @@ describe('ci-visibility/requests/fs-cache', () => {
       clock.tick(30_500)
       sinon.assert.calledOnce(skewFetch)
       sinon.assert.calledOnceWithExactly(skewDone, null, { timedOut: true, cacheKey: null })
+    })
+
+    it('prevents a stalled lock owner from overwriting a replacement process cache entry', () => {
+      useFakeClock()
+
+      // Case 1: stalled owner's lock expires, another process takes over and caches gen 1,
+      // and stalled owner completes later — writeToCache must NOT overwrite gen 1's entry
+      const key = 'stalled-owner-no-clobber'
+      const workerA = loadFsCache()
+      const workerB = loadFsCache()
+      const cacheDir = workerA.getCacheDir()
+
+      let finishWorkerA
+      const doneA = sinon.spy()
+      workerA.withCache(key, (cacheKey, done) => {
+        finishWorkerA = () => {
+          workerA.writeToCache(cacheKey, { from: 'stalled-worker-A' })
+          done(null, { from: 'stalled-worker-A' })
+        }
+      }, doneA)
+
+      // Simulate worker A freezing (lock ages past 120s without heartbeat refreshing it)
+      const gen0LockPath = path.join(cacheDir, `dd-${key}.lock`)
+      const originalLock = JSON.parse(realFs.readFileSync(gen0LockPath, 'utf8'))
+      realFs.writeFileSync(gen0LockPath, JSON.stringify({
+        ...originalLock,
+        timestamp: Date.now() - 180_000,
+      }), 'utf8')
+
+      // Worker B observes the stale lock, advances to gen 1, and caches fresh data
+      const doneB = sinon.spy()
+      workerB.withCache(key, (cacheKey, done) => {
+        workerB.writeToCache(cacheKey, { from: 'replacement-worker-B' })
+        done(null, { from: 'replacement-worker-B' })
+      }, doneB)
+      sinon.assert.calledOnceWithExactly(doneB, null, { from: 'replacement-worker-B' })
+
+      const gen1CachePath = path.join(cacheDir, `dd-${key}.g1.json`)
+      const cachedByB = JSON.parse(realFs.readFileSync(gen1CachePath, 'utf8'))
+      assert.deepStrictEqual(cachedByB.data, { from: 'replacement-worker-B' })
+
+      // Advance time slightly so an overwrite would also change the timestamp, then let stalled A finish
+      // BEFORE A's heartbeat interval fires
+      clock.tick(1_000)
+      finishWorkerA()
+      sinon.assert.calledOnceWithExactly(doneA, null, { from: 'stalled-worker-A' })
+
+      // Gen 1 cache entry and its timestamp must remain untouched
+      assert.deepStrictEqual(JSON.parse(realFs.readFileSync(gen1CachePath, 'utf8')), cachedByB)
+      assert.deepStrictEqual(workerB.readFromCache(key), { data: { from: 'replacement-worker-B' } })
+
+      // Case 2: stalled owner whose heartbeat already observed lease loss also skips writeToCache
+      const key2 = 'stalled-owner-after-heartbeat-loss'
+      let finishWorkerA2
+      const doneA2 = sinon.spy()
+      workerA.withCache(key2, (cacheKey, done) => {
+        finishWorkerA2 = () => {
+          workerA.writeToCache(cacheKey, { from: 'stalled-A2' })
+          done(null, { from: 'stalled-A2' })
+        }
+      }, doneA2)
+
+      const gen0Lock2 = path.join(cacheDir, `dd-${key2}.lock`)
+      const originalLock2 = JSON.parse(realFs.readFileSync(gen0Lock2, 'utf8'))
+      realFs.writeFileSync(gen0Lock2, JSON.stringify({
+        ...originalLock2,
+        timestamp: Date.now() - 180_000,
+      }), 'utf8')
+
+      // Heartbeat fires at 30s, sees lease expired, stops heartbeat and marks leaseLost
+      clock.tick(30_000)
+
+      const doneB2 = sinon.spy()
+      workerB.withCache(key2, (cacheKey, done) => {
+        workerB.writeToCache(cacheKey, { from: 'replacement-B2' })
+        done(null, { from: 'replacement-B2' })
+      }, doneB2)
+      sinon.assert.calledOnceWithExactly(doneB2, null, { from: 'replacement-B2' })
+
+      const gen1CachePath2 = path.join(cacheDir, `dd-${key2}.g1.json`)
+      const cachedByB2 = JSON.parse(realFs.readFileSync(gen1CachePath2, 'utf8'))
+      clock.tick(1_000)
+      finishWorkerA2()
+      assert.deepStrictEqual(JSON.parse(realFs.readFileSync(gen1CachePath2, 'utf8')), cachedByB2)
+
+      // Case 3: lease lost between temp-file write and renameAtomic aborts publish and unlinks tmp file
+      const key3 = 'stalled-owner-pre-rename-race'
+      let injectedTakeover = false
+      const workerA3 = loadFsCache({
+        fs: {
+          writeFileSync: (filePath, data, opts) => {
+            realFs.writeFileSync(filePath, data, opts)
+            if (!injectedTakeover && typeof filePath === 'string' && filePath.includes(`dd-${key3}.json.tmp.`)) {
+              injectedTakeover = true
+              const lockPath3 = path.join(cacheDir, `dd-${key3}.lock`)
+              const lock3 = JSON.parse(realFs.readFileSync(lockPath3, 'utf8'))
+              realFs.writeFileSync(lockPath3, JSON.stringify({
+                ...lock3,
+                timestamp: Date.now() - 180_000,
+              }), 'utf8')
+              workerB.withCache(key3, (cacheKey, done) => {
+                workerB.writeToCache(cacheKey, { from: 'race-winner-B3' })
+                done(null, { from: 'race-winner-B3' })
+              }, () => {})
+            }
+          },
+        },
+      })
+      const doneA3 = sinon.spy()
+      workerA3.withCache(key3, (cacheKey, done) => {
+        workerA3.writeToCache(cacheKey, { from: 'race-loser-A3' })
+        done(null, { from: 'race-loser-A3' })
+      }, doneA3)
+      assert.strictEqual(injectedTakeover, true)
+      assert.strictEqual(realFs.existsSync(path.join(cacheDir, `dd-${key3}.json`)), false)
+      assert.deepStrictEqual(workerB.readFromCache(key3), { data: { from: 'race-winner-B3' } })
+      const leftoverTmps = realFs.readdirSync(cacheDir).filter(name => name.includes(`dd-${key3}.json.tmp.`))
+      assert.deepStrictEqual(leftoverTmps, [])
+
+      // Case 4: owner whose fetch outlives a floor rotation's grace window skips clobbering the new floor
+      const key4 = 'stalled-owner-past-floor-grace'
+      let finishWorkerA4
+      workerA.withCache(key4, (cacheKey, done) => {
+        finishWorkerA4 = () => {
+          workerA.writeToCache(cacheKey, { from: 'old-floor-A4' })
+          done(null, { from: 'old-floor-A4' })
+        }
+      }, () => {})
+
+      // Rotate directory floor to 3 and advance past the 1-hour floor grace window (while A4's heartbeat
+      // keeps A4's gen 0 lock alive)
+      realFs.writeFileSync(path.join(cacheDir, 'dd-epoch.step.1'), JSON.stringify({
+        step: 1,
+        currFloor: 3,
+        prevFloor: 0,
+        rotatedAt: Date.now(),
+      }), 'utf8')
+      clock.tick(65 * 60 * 1000)
+
+      // Worker B4 populates gen 3 after the grace window closed
+      const doneB4 = sinon.spy()
+      workerB.withCache(key4, (cacheKey, done) => {
+        workerB.writeToCache(cacheKey, { from: 'new-floor-B4' })
+        done(null, { from: 'new-floor-B4' })
+      }, doneB4)
+      sinon.assert.calledOnceWithExactly(doneB4, null, { from: 'new-floor-B4' })
+
+      const gen3CachePath4 = path.join(cacheDir, `dd-${key4}.g3.json`)
+      const cachedByB4 = JSON.parse(realFs.readFileSync(gen3CachePath4, 'utf8'))
+      clock.tick(1_000)
+      finishWorkerA4()
+      assert.deepStrictEqual(JSON.parse(realFs.readFileSync(gen3CachePath4, 'utf8')), cachedByB4)
     })
   })
 

@@ -23,6 +23,7 @@ const TAKEOVER_WRITE_WINDOW_MS = 2500
 // by up to MAX_CLOCK_SKEW_MS never expires another host's takeover marker mid-write-window.
 const TAKEOVER_LOCK_TIMEOUT_MS = TAKEOVER_WRITE_WINDOW_MS + MAX_CLOCK_SKEW_MS + 2500
 const MAX_TAKEOVER_GENERATIONS = 8
+const MAX_ABANDONED_STEP_SCAN = 64
 const TAKEOVER_MARKER_INFIX = '.lock.takeover.'
 const EPOCH_STEP_PREFIX = 'dd-epoch.step.'
 const PRUNE_LOCK_PURPOSE = 'prune'
@@ -51,6 +52,8 @@ const sleepArray = typeof SharedArrayBuffer === 'function'
 const inFlightRequests = new Map()
 /** @type {Map<string, { lockPath: string, token: string }>} */
 const activeLocks = new Map()
+/** @type {Map<string, { lockPath: string, token: string, gen: number, leaseLost: boolean }>} */
+const activeFetches = new Map()
 let exitCleanupRegistered = false
 let lastPruneTimeMs
 let pruneCursor
@@ -469,48 +472,94 @@ function probeEpochSteps (dir) {
 }
 
 /**
- * Reads and strictly validates an exclusively committed floor step file. Because records are
- * JSON objects, any interrupted or truncated write fails parsing instead of accepting a
- * shortened timestamp.
+ * Reads and strictly validates an exclusively committed floor step file, distinguishing a
+ * valid step from a transiently unreadable file, an in-progress `O_EXCL` fallback write
+ * (`initializing`), and a confirmed abandoned/truncated fallback file (`abandoned`).
  *
  * @param {string} dir
  * @param {number} step
- * @returns {{ step: number, currFloor: number, prevFloor: number, rotatedAt: number } | undefined}
+ * @returns {
+ *   { state: 'valid', step: number, currFloor: number, prevFloor: number, rotatedAt: number } |
+ *   { state: 'initializing' | 'abandoned' | 'unreadable' }
+ * }
  */
 function readEpochStepFile (dir, step) {
+  const stepPath = getEpochStepPath(dir, step)
+  let raw
   try {
-    const raw = fs.readFileSync(getEpochStepPath(dir, step), 'utf8')
-    const parsed = JSON.parse(raw)
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
-    const { step: parsedStep, currFloor, prevFloor, rotatedAt } = parsed
-    if (
-      parsedStep !== step ||
-      !Number.isSafeInteger(currFloor) || currFloor <= 0 ||
-      !Number.isSafeInteger(prevFloor) || prevFloor < 0 || prevFloor >= currFloor ||
-      !Number.isSafeInteger(rotatedAt) || rotatedAt < 0
-    ) {
-      return
-    }
-    return { step: parsedStep, currFloor, prevFloor, rotatedAt }
+    raw = fs.readFileSync(stepPath, 'utf8')
   } catch {
-    // Missing, unreadable, or truncated step file — fail safe
+    return { state: 'unreadable' }
+  }
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const { step: parsedStep, currFloor, prevFloor, rotatedAt } = parsed
+      const isZeroSeal = currFloor === 0 && prevFloor === 0 && rotatedAt === 0
+      const isValidRotation = (
+        Number.isSafeInteger(currFloor) && currFloor > 0 &&
+        Number.isSafeInteger(prevFloor) && prevFloor >= 0 && prevFloor < currFloor &&
+        Number.isSafeInteger(rotatedAt) && rotatedAt >= 0
+      )
+      if (parsedStep === step && (isZeroSeal || isValidRotation)) {
+        return { state: 'valid', step: parsedStep, currFloor, prevFloor, rotatedAt }
+      }
+    }
+  } catch {
+    // Empty or truncated JSON from an interrupted O_EXCL fallback write
+  }
+
+  try {
+    const stats = fs.lstatSync(stepPath)
+    if (!stats.isFile()) {
+      return { state: 'unreadable' }
+    }
+    const now = Date.now()
+    if (stats.mtimeMs <= now + MAX_CLOCK_SKEW_MS && now - stats.mtimeMs < TAKEOVER_LOCK_TIMEOUT_MS) {
+      return { state: 'initializing' }
+    }
+    return { state: 'abandoned' }
+  } catch {
+    return { state: 'unreadable' }
   }
 }
 
 /**
- * Reads the latest exclusively committed directory-wide monotonic epoch floor step.
- * Returns step 0 when no rotation has occurred, or `undefined` if state cannot be read safely.
+ * Reads the latest valid exclusively committed directory-wide monotonic epoch floor step.
+ * Skips any confirmed abandoned/truncated tail step left by an interrupted `O_EXCL` fallback
+ * write without rolling back committed steps, returning `nextStep = latestStep + 1` so future
+ * commits and sealing advance past the abandoned slot.
  *
  * @param {string} dir
- * @returns {{ step: number, currFloor: number, prevFloor: number, rotatedAt: number } | undefined}
+ * @returns {{ step: number, nextStep: number, currFloor: number, prevFloor: number, rotatedAt: number } | undefined}
  */
 function readDirFloor (dir) {
   const latestStep = probeEpochSteps(dir)
   if (latestStep === undefined) return
   if (latestStep === 0) {
-    return { step: 0, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
+    return { step: 0, nextStep: 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
   }
-  return readEpochStepFile(dir, latestStep)
+
+  const minScanStep = Math.max(1, latestStep - MAX_ABANDONED_STEP_SCAN + 1)
+  for (let step = latestStep; step >= minScanStep; step--) {
+    const entry = readEpochStepFile(dir, step)
+    if (entry.state === 'valid') {
+      return {
+        step: entry.step,
+        nextStep: latestStep + 1,
+        currFloor: entry.currFloor,
+        prevFloor: entry.prevFloor,
+        rotatedAt: entry.rotatedAt,
+      }
+    }
+    if (entry.state !== 'abandoned') {
+      return
+    }
+  }
+
+  if (minScanStep === 1) {
+    return { step: 0, nextStep: latestStep + 1, currFloor: 0, prevFloor: 0, rotatedAt: 0 }
+  }
 }
 
 /**
@@ -523,18 +572,32 @@ function readDirFloor (dir) {
  * @param {number} currFloor
  * @param {number} prevFloor
  * @param {number} rotatedAt
- * @returns {{ step: number, currFloor: number, prevFloor: number, rotatedAt: number } | undefined}
+ * @returns {{ step: number, nextStep: number, currFloor: number, prevFloor: number, rotatedAt: number } | undefined}
  */
 function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
   const payload = JSON.stringify({ step, currFloor, prevFloor, rotatedAt })
-  const created = createExclusiveFile(getEpochStepPath(dir, step), payload)
+  const created = createExclusiveFile(getEpochStepPath(dir, step), payload, false)
   if (created === true) {
-    return { step, currFloor, prevFloor, rotatedAt }
+    return { step, nextStep: step + 1, currFloor, prevFloor, rotatedAt }
   }
   if (created === false) {
     const committed = readDirFloor(dir)
     return committed && committed.step >= step ? committed : undefined
   }
+}
+
+/**
+ * Permanently shadows any confirmed abandoned tail step left by an interrupted `O_EXCL`
+ * fallback write by exclusively committing the next step carrying forward the last valid floor.
+ *
+ * @param {string} dir
+ */
+function sealAbandonedEpochStep (dir) {
+  const floor = readDirFloor(dir)
+  if (!floor || floor.nextStep <= floor.step + 1 || floor.nextStep > Number.MAX_SAFE_INTEGER) {
+    return
+  }
+  commitDirFloorStep(dir, floor.nextStep, floor.currFloor, floor.prevFloor, floor.rotatedAt)
 }
 
 /**
@@ -1015,14 +1078,14 @@ function retireObsoleteEpochMarkers (dir, entries, removedNames, now) {
   if (
     needsBump.length === 0 ||
     !canBumpFloor ||
-    floor.step >= Number.MAX_SAFE_INTEGER ||
+    floor.nextStep > Number.MAX_SAFE_INTEGER ||
     maxDirGen >= Number.MAX_SAFE_INTEGER
   ) {
     return
   }
 
   const newCurrFloor = maxDirGen + 1
-  const committed = commitDirFloorStep(dir, floor.step + 1, newCurrFloor, floor.currFloor, now)
+  const committed = commitDirFloorStep(dir, floor.nextStep, newCurrFloor, floor.currFloor, now)
   if (!committed) return
 
   for (const entry of needsBump) {
@@ -1104,6 +1167,7 @@ function pruneCacheDir (dir) {
       }
     }
     retireObsoleteEpochMarkers(dir, entries, removedNames, now)
+    sealAbandonedEpochStep(dir)
   } catch {
     // Best-effort cleanup
   }
@@ -1179,7 +1243,40 @@ function readFromCache (cacheKey, cacheTtlMs = CACHE_TTL_MS, validate) {
 }
 
 /**
- * Writes data to the filesystem cache atomically.
+ * Validates that an active locked fetch still owns its non-expiring lease and has not been
+ * superseded by another worker's generation advancement (allowing a directory floor rotation
+ * while the lease itself remains valid).
+ *
+ * @param {string} dir
+ * @param {string} cacheKey
+ * @param {{ lockPath: string, token: string, gen: number, leaseLost: boolean }} lease
+ * @returns {number | undefined}
+ */
+function resolveActiveLeaseWriteGen (dir, cacheKey, lease) {
+  if (lease.leaseLost) {
+    return
+  }
+  const ownership = inspectOwnedLock(lease.lockPath, lease.token)
+  if (ownership.state === 'unreadable') {
+    return
+  }
+  if (ownership.state !== 'owned' || ownership.nearExpiry) {
+    lease.leaseLost = true
+    return
+  }
+  const epoch = resolveKeyEpoch(dir, cacheKey)
+  if (!epoch) return
+  if (epoch.activeGen !== lease.gen && epoch.fallbackGen !== lease.gen) {
+    lease.leaseLost = true
+    return
+  }
+  return epoch.activeGen
+}
+
+/**
+ * Writes data to the filesystem cache atomically. When invoked from an active `withCache`
+ * fetch, binds publication to the acquired lock lease and skips writing if that lease was
+ * lost or superseded by another process.
  *
  * @param {string} cacheKey
  * @param {unknown} data
@@ -1189,12 +1286,29 @@ function writeToCache (cacheKey, data) {
   const dir = ensureCacheDir()
   if (!dir) return
 
+  const activeLease = activeFetches.get(cacheKey)
+  if (activeLease && resolveActiveLeaseWriteGen(dir, cacheKey, activeLease) === undefined) {
+    log.debug('Skipping cache write for %s: lock lease was lost or superseded', cacheKey)
+    return
+  }
+
   // Prune before resolving the active epoch so any floor rotation takes effect before the write.
   pruneCacheDir(dir)
 
-  const epoch = resolveKeyEpoch(dir, cacheKey)
-  if (!epoch) return
-  const cacheBasename = getCacheFilename(cacheKey, epoch.activeGen)
+  let targetGen
+  if (activeLease) {
+    targetGen = resolveActiveLeaseWriteGen(dir, cacheKey, activeLease)
+    if (targetGen === undefined) {
+      log.debug('Skipping cache write for %s: lock lease was lost before write', cacheKey)
+      return
+    }
+  } else {
+    const epoch = resolveKeyEpoch(dir, cacheKey)
+    if (!epoch) return
+    targetGen = epoch.activeGen
+  }
+
+  const cacheBasename = getCacheFilename(cacheKey, targetGen)
   const cachePath = path.join(dir, cacheBasename)
   const tmpPath = `${cachePath}.tmp.${process.pid}.${randomUUID()}`
   try {
@@ -1202,6 +1316,11 @@ function writeToCache (cacheKey, data) {
       encoding: 'utf8',
       mode: 0o600,
     })
+    if (activeLease && resolveActiveLeaseWriteGen(dir, cacheKey, activeLease) !== targetGen) {
+      log.debug('Skipping cache publish for %s: lock lease changed before rename', cacheKey)
+      try { fs.unlinkSync(tmpPath) } catch { /* ignore */ }
+      return
+    }
     renameAtomic(tmpPath, cachePath)
     log.debug('Cache written: %s', cachePath)
   } catch (err) {
@@ -1284,15 +1403,34 @@ function isProcessAlive (pid) {
 }
 
 /**
+ * Writes the full UTF-8 byte sequence of `content` to `fd`, retrying short writes.
+ *
+ * @param {number} fd
+ * @param {string} content
+ */
+function writeAllSync (fd, content) {
+  const buffer = Buffer.from(content, 'utf8')
+  let offset = 0
+  while (offset < buffer.length) {
+    const bytesWritten = fs.writeSync(fd, buffer, offset, buffer.length - offset)
+    if (!(bytesWritten > 0)) {
+      throw new Error('Short write while creating exclusive file')
+    }
+    offset += bytesWritten
+  }
+}
+
+/**
  * Creates a new file exclusively with its full payload already populated via atomic hardlink
  * (falling back to `O_CREAT|O_EXCL` on filesystems that do not support hard links).
  * Returns `true` when created, `false` when the path already exists, or `undefined` on error.
  *
  * @param {string} filePath
  * @param {string} payload
+ * @param {boolean} [allowUnlinkOnFailure]
  * @returns {boolean | undefined}
  */
-function createExclusiveFile (filePath, payload) {
+function createExclusiveFile (filePath, payload, allowUnlinkOnFailure = true) {
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`
 
   try {
@@ -1311,10 +1449,17 @@ function createExclusiveFile (filePath, payload) {
 
   let fd
   let written = false
+  const writeDeadline = monotonicNowMs() + TAKEOVER_WRITE_WINDOW_MS
   try {
     fd = fs.openSync(filePath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600)
-    fs.writeSync(fd, payload)
+    if (monotonicNowMs() >= writeDeadline) {
+      return
+    }
+    writeAllSync(fd, payload)
     written = true
+    if (monotonicNowMs() >= writeDeadline) {
+      return
+    }
     return true
   } catch (err) {
     if (err.code === 'EEXIST') return false
@@ -1322,7 +1467,7 @@ function createExclusiveFile (filePath, payload) {
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd) } catch { /* ignore */ }
-      if (!written) {
+      if (allowUnlinkOnFailure && !written && monotonicNowMs() < writeDeadline) {
         try { fs.unlinkSync(filePath) } catch { /* ignore */ }
       }
     }
@@ -1475,9 +1620,10 @@ function cleanupActiveLocks () {
  * @param {string} cacheKey
  * @param {string} lockPath
  * @param {string} token
+ * @param {() => void} [onLeaseLost]
  * @returns {() => void}
  */
-function startLockHeartbeat (cacheKey, lockPath, token) {
+function startLockHeartbeat (cacheKey, lockPath, token, onLeaseLost) {
   if (!exitCleanupRegistered) {
     exitCleanupRegistered = true
     process.once('exit', cleanupActiveLocks)
@@ -1488,6 +1634,7 @@ function startLockHeartbeat (cacheKey, lockPath, token) {
     if (!touchOwnedLock(lockPath, token)) {
       clearInterval(interval)
       activeLocks.delete(cacheKey)
+      onLeaseLost?.()
     }
   }, CACHE_LOCK_HEARTBEAT_MS)
   interval.unref?.()
@@ -1692,7 +1839,7 @@ function withTakeoverLock (lockPath, staleId, fn) {
  * @param {string} staleId
  * @param {number} [cacheTtlMs]
  * @param {(data: unknown) => boolean} [validate]
- * @returns {{ lockPath: string, token: string } | { cached: { data: unknown } } | 'contended' | 'bypass'}
+ * @returns {{ lockPath: string, token: string, gen: number } | { cached: { data: unknown } } | 'contended' | 'bypass'}
  */
 function tryTakeoverStaleLock (dir, cacheKey, gen, lockPath, staleId, cacheTtlMs, validate) {
   return withTakeoverLock(lockPath, staleId, (takeoverDeadline, markReplaced) => {
@@ -1745,7 +1892,7 @@ function tryTakeoverStaleLock (dir, cacheKey, gen, lockPath, staleId, cacheTtlMs
       releaseOwnedLock(nextLockPath, token)
       return 'contended'
     }
-    return { lockPath: nextLockPath, token }
+    return { lockPath: nextLockPath, token, gen: nextGen }
   })
 }
 
@@ -1768,16 +1915,23 @@ function getNextPollDelayMs (attempt, remainingMs) {
  * `fetchFn` throws synchronously.
  *
  * @param {string} cacheKey
- * @param {{ lockPath: string, token: string }} lock
+ * @param {{ lockPath: string, token: string, gen: number }} lock
  * @param {Function} fetchFn
  * @param {Function} done
  */
-function runFetchWithLock (cacheKey, { lockPath, token }, fetchFn, done) {
-  const stopHeartbeat = startLockHeartbeat(cacheKey, lockPath, token)
+function runFetchWithLock (cacheKey, { lockPath, token, gen }, fetchFn, done) {
+  const lease = { lockPath, token, gen, leaseLost: false }
+  activeFetches.set(cacheKey, lease)
+  const stopHeartbeat = startLockHeartbeat(cacheKey, lockPath, token, () => {
+    lease.leaseLost = true
+  })
   let completed = false
   const onDone = (err, ...results) => {
     if (completed) return
     completed = true
+    if (activeFetches.get(cacheKey) === lease) {
+      activeFetches.delete(cacheKey)
+    }
     stopHeartbeat()
     done(err, ...results)
   }
@@ -1938,7 +2092,7 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
             releaseOwnedLock(lockPath, token)
             return done(null, cachedAfterAcquire.data)
           }
-          return runFetchWithLock(cacheKey, { lockPath, token }, fetchFn, done)
+          return runFetchWithLock(cacheKey, { lockPath, token, gen: activeGen }, fetchFn, done)
         }
         const cachedAfterContention = readFromCache(cacheKey, cacheTtlMs, validate)
         if (cachedAfterContention) {
@@ -2078,7 +2232,7 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
     const postEpoch = resolveKeyEpoch(dir, cacheKey)
     if (postEpoch && postEpoch.activeGen === gen) {
       // This process owns the active generation's lock — start heartbeat and fetch
-      return runFetchWithLock(cacheKey, { lockPath, token }, fetchFn, finish)
+      return runFetchWithLock(cacheKey, { lockPath, token, gen }, fetchFn, finish)
     }
 
     releaseOwnedLock(lockPath, token)
