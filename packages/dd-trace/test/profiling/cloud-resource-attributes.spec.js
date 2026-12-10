@@ -5,6 +5,7 @@ const assert = require('node:assert/strict')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 
 require('../setup/core')
+const { getConfigFresh } = require('../helpers/config')
 const { getCloudResourceAttributes } = require('../../src/profiling/cloud-resource-attributes')
 
 describe('profiling cloud resource attributes', () => {
@@ -13,6 +14,8 @@ describe('profiling cloud resource attributes', () => {
     'CLOUD_RUN_JOB',
     'CLOUD_RUN_TASK_INDEX',
     'CONTAINER_APP_NAME',
+    'DD_AZURE_RESOURCE_GROUP',
+    'DD_AZURE_SUBSCRIPTION_ID',
     'FUNCTION_TARGET',
     'FUNCTIONS_EXTENSION_VERSION',
     'FUNCTIONS_WORKER_RUNTIME',
@@ -75,6 +78,16 @@ describe('profiling cloud resource attributes', () => {
         '/subscriptions/subscription/resourcegroups/group/providers/microsoft.app/containerapps/my-app',
       'cloud.account.id': 'subscription',
     })
+  })
+
+  it('has the resource ID of an Azure container app from the configured subscription and resource group', () => {
+    process.env.CONTAINER_APP_NAME = 'my-app'
+    process.env.DD_AZURE_SUBSCRIPTION_ID = 'subscription'
+    process.env.DD_AZURE_RESOURCE_GROUP = 'group'
+    assert.strictEqual(
+      getCloudResourceAttributes(getConfigFresh())['cloud.resource_id'],
+      '/subscriptions/subscription/resourcegroups/group/providers/microsoft.app/containerapps/my-app'
+    )
   })
 
   it('has no resource ID of an Azure container app without its subscription and resource group', () => {
