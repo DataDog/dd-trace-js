@@ -1494,6 +1494,153 @@ describe('ci-visibility/requests/fs-cache', () => {
       assert.strictEqual(realFs.existsSync(obsoleteMarker2), true)
     })
 
+    it('reclaims expired cache artifacts under ENOSPC to abandon an expired pending step and recover hits', () => {
+      useFakeClock()
+      let diskFull = true
+      const enospc = () => Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+      const cacheDirHolder = { dir: '' }
+      const makeQuotaFs = () => ({
+        linkSync: () => {
+          throw Object.assign(new Error('hard links unsupported'), { code: 'ENOTSUP' })
+        },
+        mkdirSync: (target, opts) => {
+          if (diskFull && typeof target === 'string' && target.includes('.decision')) {
+            throw enospc()
+          }
+          return realFs.mkdirSync(target, opts)
+        },
+        openSync: (target, flags, mode) => {
+          const isCreate = (
+            (typeof flags === 'number' && (flags & realFs.constants.O_CREAT) !== 0) ||
+            (typeof flags === 'string' && (flags.includes('w') || flags.includes('x')))
+          )
+          if (diskFull && isCreate) {
+            throw enospc()
+          }
+          return realFs.openSync(target, flags, mode)
+        },
+        writeFileSync: (target, data, opts) => {
+          if (diskFull) throw enospc()
+          return realFs.writeFileSync(target, data, opts)
+        },
+        unlinkSync: (target) => {
+          const res = realFs.unlinkSync(target)
+          if (typeof target === 'string' && target.startsWith(cacheDirHolder.dir)) {
+            diskFull = false
+          }
+          return res
+        },
+        ftruncateSync: (fd, len) => {
+          const res = realFs.ftruncateSync(fd, len)
+          diskFull = false
+          return res
+        },
+      })
+
+      // Case 1: expired orphaned .tmp.* file frees space so step.1 is atomically abandoned and intact hits return
+      const fsCache1 = loadFsCache({ fs: makeQuotaFs() })
+      const cacheDir = fsCache1.getCacheDir()
+      cacheDirHolder.dir = cacheDir
+      realFs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+
+      const intactKey = 'intact-survives-enospc'
+      realFs.writeFileSync(
+        path.join(cacheDir, `dd-${intactKey}.json`),
+        JSON.stringify({ timestamp: Date.now(), data: { intact: 'v1' } }),
+        'utf8'
+      )
+      const expiredStepSec = (Date.now() - 20_000) / 1000
+      const step1Path = writeEpochFile(
+        cacheDir,
+        'step.1',
+        JSON.stringify({ step: 1, currFloor: 2, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+        expiredStepSec
+      )
+      const oldTmpPath = path.join(cacheDir, 'dd-orphan.json.tmp.999.abc')
+      const oldTmpSec = (Date.now() - 10 * 60 * 1000) / 1000
+      realFs.writeFileSync(oldTmpPath, 'x'.repeat(1024), 'utf8')
+      realFs.utimesSync(oldTmpPath, oldTmpSec, oldTmpSec)
+
+      const fetch1 = sinon.spy()
+      const done1 = sinon.spy()
+      fsCache1.withCache(intactKey, fetch1, done1)
+
+      sinon.assert.notCalled(fetch1)
+      sinon.assert.calledOnceWithExactly(done1, null, { intact: 'v1' })
+      assert.strictEqual(realFs.existsSync(oldTmpPath), false)
+      // Atomic decision marker (directory) created while step.1 itself was preserved (no numbering hole)
+      assert.strictEqual(realFs.existsSync(step1Path), true)
+      assert.strictEqual(realFs.lstatSync(epochPath(cacheDir, 'step.1.decision')).isDirectory(), true)
+
+      // Case 2: only an expired .json cache file exists (no .tmp.* files); safe inode-bound block
+      // truncation frees space under ENOSPC, unlinks the expired entry under lock, and recovers intact hits
+      if (process.platform !== 'win32') {
+        diskFull = true
+        const fsCache2 = loadFsCache({ fs: makeQuotaFs() })
+        const step3Path = writeEpochFile(
+          cacheDir,
+          'step.3',
+          JSON.stringify({ step: 3, currFloor: 4, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+          (Date.now() - 20_000) / 1000
+        )
+        const expiredJsonPath = path.join(cacheDir, 'dd-expired-reclaimable.json')
+        const expiredJsonSec = (Date.now() - 2 * 60 * 60 * 1000) / 1000
+        realFs.writeFileSync(
+          expiredJsonPath,
+          JSON.stringify({ timestamp: Date.now() - 2 * 60 * 60 * 1000, data: { old: 'x'.repeat(512) } }),
+          'utf8'
+        )
+        realFs.utimesSync(expiredJsonPath, expiredJsonSec, expiredJsonSec)
+
+        const fetch2 = sinon.spy()
+        const done2 = sinon.spy()
+        fsCache2.withCache(intactKey, fetch2, done2)
+
+        sinon.assert.notCalled(fetch2)
+        sinon.assert.calledOnceWithExactly(done2, null, { intact: 'v1' })
+        assert.strictEqual(realFs.existsSync(expiredJsonPath), false)
+        assert.strictEqual(realFs.existsSync(step3Path), true)
+        assert.strictEqual(realFs.lstatSync(epochPath(cacheDir, 'step.3.decision')).isDirectory(), true)
+      }
+
+      // Case 3: initially nothing is old enough to reclaim -> request bypasses, then after aging
+      // past MAX_TMP_FILE_AGE_MS a subsequent normal withCache request reclaims space and recovers
+      diskFull = true
+      const fsCache3 = loadFsCache({ fs: makeQuotaFs() })
+      const step5Path = writeEpochFile(
+        cacheDir,
+        'step.5',
+        JSON.stringify({ step: 5, currFloor: 6, prevFloor: 0, rotatedAt: Date.now(), pending: true }),
+        (Date.now() - 20_000) / 1000
+      )
+      const youngTmpPath = path.join(cacheDir, 'dd-young-orphan.json.tmp.888.def')
+      realFs.writeFileSync(youngTmpPath, 'y'.repeat(512), 'utf8')
+      const nowSec = Date.now() / 1000
+      realFs.utimesSync(youngTmpPath, nowSec, nowSec)
+
+      const fetchBypass = sinon.spy((cacheKey, done) => {
+        assert.strictEqual(cacheKey, null)
+        fsCache3.writeToCache(cacheKey, { from: 'bypass' })
+        done(null, { from: 'bypass' })
+      })
+      const doneBypass = sinon.spy()
+      fsCache3.withCache(intactKey, fetchBypass, doneBypass)
+      sinon.assert.calledOnce(fetchBypass)
+      sinon.assert.calledOnceWithExactly(doneBypass, null, { from: 'bypass' })
+      assert.strictEqual(realFs.existsSync(youngTmpPath), true)
+
+      clock.tick(6 * 60 * 1000)
+      const fetchRecovered = sinon.spy()
+      const doneRecovered = sinon.spy()
+      fsCache3.withCache(intactKey, fetchRecovered, doneRecovered)
+
+      sinon.assert.notCalled(fetchRecovered)
+      sinon.assert.calledOnceWithExactly(doneRecovered, null, { intact: 'v1' })
+      assert.strictEqual(realFs.existsSync(youngTmpPath), false)
+      assert.strictEqual(realFs.existsSync(step5Path), true)
+      assert.strictEqual(realFs.lstatSync(epochPath(cacheDir, 'step.5.decision')).isDirectory(), true)
+    })
+
     it('makes O_EXCL floor step completion and abandonment mutually exclusive to prevent floor rollbacks', () => {
       useFakeClock()
       const recoveryCache = loadFsCache()
@@ -3809,6 +3956,38 @@ describe('ci-visibility/requests/fs-cache', () => {
       finishMidFetch()
       sinon.assert.calledOnceWithExactly(doneMidFetch, null, { fresh: 'survived-peer-prune' })
       assert.deepStrictEqual(workerB.readFromCache(peerPruneKey), { data: { fresh: 'survived-peer-prune' } })
+
+      // Case 3: fresh gen-2 entry populated via withCache while a stale gen-0 prune lock remains on disk
+      // must remain a cache hit after a later pruning pass reclaims the stale gen-0 prune lock
+      const populatedKey = 'fresh-gen2-survives-later-prev-lock-prune'
+      const populatedPrevLockPath = path.join(cacheDir, `dd-${populatedKey}.lock`)
+      realFs.writeFileSync(populatedPrevLockPath, JSON.stringify({
+        token: 'abandoned-populated-prune-owner',
+        purpose: 'prune',
+        pid: process.pid,
+        host: 'other-host',
+        timestamp: staleTs,
+      }), 'utf8')
+      realFs.utimesSync(populatedPrevLockPath, staleSec, staleSec)
+
+      const donePopulated = sinon.spy()
+      workerA.withCache(
+        populatedKey,
+        (cacheKey, done) => {
+          workerA.writeToCache(cacheKey, { fresh: 'cached-before-later-prune' })
+          done(null, { fresh: 'cached-before-later-prune' })
+        },
+        donePopulated
+      )
+      sinon.assert.calledOnceWithExactly(donePopulated, null, { fresh: 'cached-before-later-prune' })
+      assert.strictEqual(realFs.existsSync(populatedPrevLockPath), true)
+
+      clock.tick(5 * 60 * 1000 + 1)
+      workerB.writeToCache('trigger-later-prev-prune', { ok: true })
+      assert.strictEqual(realFs.existsSync(populatedPrevLockPath), false)
+      assert.strictEqual(realFs.existsSync(keyGenPath(cacheDir, populatedKey, 2)), true)
+      assert.strictEqual(realFs.existsSync(keyGenPath(cacheDir, populatedKey, 3)), false)
+      assert.deepStrictEqual(workerB.readFromCache(populatedKey), { data: { fresh: 'cached-before-later-prune' } })
     })
 
     it('honors current-generation cache validation during fallback-generation takeover', () => {
@@ -4067,6 +4246,61 @@ describe('ci-visibility/requests/fs-cache', () => {
       clock.tick(130_000)
       sinon.assert.notCalled(fastWaiterFetch)
       sinon.assert.calledOnceWithExactly(fastWaiterDone, null, { fast: true })
+    })
+
+    it('serves coalesced waiters from cache when a stalled leader fails after a peer caches a valid response', () => {
+      useFakeClock()
+      const leaderCache = loadFsCache()
+      const peerCache = loadFsCache()
+
+      // Case 1: peer publishes a valid replacement entry before the stalled leader errors ->
+      // joined waiter receives the cached response instead of the leader's error
+      const key = 'coalesce-error-fallback-to-cache'
+      let failLeader
+      const leaderDone = sinon.spy()
+      const waiterDone = sinon.spy()
+      const leaderErr = new Error('stalled leader request failed')
+      const validate = data => Boolean(data && data.valid)
+
+      leaderCache.withCache(
+        key,
+        (cacheKey, done) => {
+          failLeader = () => done(leaderErr)
+        },
+        leaderDone,
+        60_000,
+        validate
+      )
+      leaderCache.withCache(key, sinon.spy(), waiterDone, 60_000, validate)
+
+      peerCache.writeToCache(key, { from: 'peer', valid: true })
+      failLeader()
+
+      sinon.assert.calledOnceWithExactly(leaderDone, leaderErr)
+      sinon.assert.calledOnceWithExactly(waiterDone, null, { from: 'peer', valid: true })
+
+      // Case 2: cached entry fails the waiter's validator -> joined waiter still receives the leader's error
+      const invalidKey = 'coalesce-error-invalid-cache'
+      let failInvalidLeader
+      const invalidLeaderDone = sinon.spy()
+      const invalidWaiterDone = sinon.spy()
+
+      leaderCache.withCache(
+        invalidKey,
+        (cacheKey, done) => {
+          failInvalidLeader = () => done(leaderErr)
+        },
+        invalidLeaderDone,
+        60_000,
+        validate
+      )
+      leaderCache.withCache(invalidKey, sinon.spy(), invalidWaiterDone, 60_000, validate)
+
+      peerCache.writeToCache(invalidKey, { from: 'peer', valid: false })
+      failInvalidLeader()
+
+      sinon.assert.calledOnceWithExactly(invalidLeaderDone, leaderErr)
+      sinon.assert.calledOnceWithExactly(invalidWaiterDone, leaderErr)
     })
 
     it('propagates exceptions thrown by synchronously invoked callbacks on locked and bypass paths', () => {

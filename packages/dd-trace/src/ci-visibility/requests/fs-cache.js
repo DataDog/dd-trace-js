@@ -32,6 +32,7 @@ const MAX_RETAINED_EPOCH_STEPS = 4
 const PRUNE_LOCK_PURPOSE = 'prune'
 const MAX_PRUNE_LOCK_RETRIES = 3
 const PRUNE_INTERVAL_MS = 5 * 60 * 1000
+const DISK_FULL_RECOVERY_INTERVAL_MS = TAKEOVER_LOCK_TIMEOUT_MS
 const MAX_CACHE_FILE_AGE_MS = 2 * CACHE_TTL_MS
 const MAX_TMP_FILE_AGE_MS = 5 * 60 * 1000
 const MAX_PRUNE_ENTRIES = 200
@@ -39,6 +40,7 @@ const WINDOWS_RENAME_MAX_RETRIES = 5
 const WINDOWS_RENAME_RETRY_DELAY_MS = 10
 
 const HARDLINK_UNSUPPORTED_CODES = new Set(['EPERM', 'EXDEV', 'ENOTSUP', 'EINVAL', 'EOPNOTSUPP'])
+const DISK_FULL_CODES = new Set(['ENOSPC', 'EDQUOT'])
 const TRANSIENT_LOCK_READ_CODES = new Set(['EACCES', 'EPERM', 'EBUSY'])
 const TRANSIENT_WINDOWS_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
 const UNDEFINED_SENTINEL = Object.freeze(['__dd_fs_cache_undefined__'])
@@ -58,6 +60,9 @@ const activeLocks = new Map()
 const activeFetches = new Map()
 let exitCleanupRegistered = false
 let lastPruneTimeMs
+let lastDiskFullRecoveryMs
+let pendingDiskFullRecovery = false
+let isPruning = false
 let pruneCursor
 let markerPruneCursor
 
@@ -1044,6 +1049,9 @@ function readEpochStepFile (dir, step, entries, head) {
     return { state: 'abandoned' }
   } catch (err) {
     if (err.code !== 'EEXIST') {
+      if (DISK_FULL_CODES.has(err.code)) {
+        pendingDiskFullRecovery = true
+      }
       return { state: 'unreadable' }
     }
   }
@@ -1196,6 +1204,9 @@ function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
       return committed
     }
     if (!HARDLINK_UNSUPPORTED_CODES.has(err.code)) {
+      if (DISK_FULL_CODES.has(err.code)) {
+        pendingDiskFullRecovery = true
+      }
       log.debug('%s epoch step cannot be created: %s', stepPath, err.message)
       return
     }
@@ -1262,6 +1273,9 @@ function commitDirFloorStep (dir, step, currFloor, prevFloor, rotatedAt) {
       }
       return committed
     }
+    if (DISK_FULL_CODES.has(err.code)) {
+      pendingDiskFullRecovery = true
+    }
     log.debug('%s epoch step cannot be created: %s', stepPath, err.message)
   } finally {
     if (fd !== undefined) {
@@ -1292,9 +1306,9 @@ function sealAbandonedEpochStep (dir) {
     (!floor.needsSeal && floor.nextStep <= floor.step + 1) ||
     floor.nextStep > Number.MAX_SAFE_INTEGER
   ) {
-    return
+    return false
   }
-  commitDirFloorStep(dir, floor.nextStep, floor.currFloor, floor.prevFloor, floor.rotatedAt)
+  return Boolean(commitDirFloorStep(dir, floor.nextStep, floor.currFloor, floor.prevFloor, floor.rotatedAt))
 }
 
 /**
@@ -1529,14 +1543,53 @@ function renameAtomic (src, dest) {
 }
 
 /**
+ * Reclaims data blocks from an expired cache file in place when disk exhaustion prevents
+ * creating a prune lock. Because cache writes always publish new inodes via `renameAtomic`,
+ * truncating an opened and verified-expired file descriptor can never affect a concurrently
+ * published replacement entry.
+ *
+ * @param {string} filePath
+ */
+function tryReclaimExpiredCacheBlocks (filePath) {
+  if (process.platform === 'win32') return false
+  let fd
+  try {
+    const lstats = fs.lstatSync(filePath)
+    if (!lstats.isFile() || lstats.size === 0 || Date.now() - lstats.mtimeMs <= MAX_CACHE_FILE_AGE_MS) {
+      return false
+    }
+    const flags = fs.constants.O_RDWR | (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0)
+    fd = fs.openSync(filePath, flags)
+    const fstats = fs.fstatSync(fd)
+    if (!fstats.isFile() || fstats.size === 0 || Date.now() - fstats.mtimeMs <= MAX_CACHE_FILE_AGE_MS) {
+      return false
+    }
+    fs.ftruncateSync(fd, 0)
+    try {
+      fs.futimesSync(fd, fstats.atime, fstats.mtime)
+    } catch {
+      // Preserve expired mtime on a best-effort basis so the locked unlink sees it immediately
+    }
+    return true
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
  * Removes an expired `.json` cache file while holding its corresponding lock so pruning
  * cannot delete a fresh entry written by a concurrent worker.
  *
  * @param {string} dir
  * @param {string} name
  * @param {string} filePath
+ * @param {() => void} [onSpaceReclaimed]
  */
-function pruneExpiredCacheFile (dir, name, filePath) {
+function pruneExpiredCacheFile (dir, name, filePath, onSpaceReclaimed) {
   const parsed = parseCacheFilename(name)
   if (!parsed) return false
 
@@ -1544,7 +1597,15 @@ function pruneExpiredCacheFile (dir, name, filePath) {
   const lockPath = path.join(dir, getLockFilename(key, gen))
   const pruneToken = randomUUID()
   const pruneDeadline = monotonicNowMs() + TAKEOVER_WRITE_WINDOW_MS
-  const acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE)
+  let lockErrorCode
+  const recordLockError = err => {
+    lockErrorCode = err.code
+  }
+  let acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE, CACHE_LOCK_TIMEOUT_MS, recordLockError)
+  if (acquired === undefined && DISK_FULL_CODES.has(lockErrorCode) && tryReclaimExpiredCacheBlocks(filePath)) {
+    if (onSpaceReclaimed) onSpaceReclaimed()
+    acquired = acquireLockFile(lockPath, pruneToken, PRUNE_LOCK_PURPOSE)
+  }
   if (acquired !== true) return false
 
   let removed = false
@@ -1887,18 +1948,17 @@ function retireObsoleteEpochMarkers (dir, entries, removedNames, now) {
 }
 
 /**
- * Keeps `dd-epoch/` strictly bounded on long-lived shared runners by removing orphaned temp
- * files and historical step artifacts strictly older than the latest retained committed floor
- * window once the active step is valid and backed by its create-only floor marker.
+ * Unlinks expired orphaned temp files inside `dd-epoch/` without allocating disk space.
  *
  * @param {string} dir
  * @param {number} now
  */
-function pruneOldEpochArtifacts (dir, now) {
+function pruneOldEpochTmpFiles (dir, now) {
   const epochDir = getEpochDir(dir)
   const entries = readPrivateSubdirEntries(epochDir)
-  if (!entries || entries.length === 0) return
+  if (!entries || entries.length === 0) return false
 
+  let reclaimed = false
   for (const name of entries) {
     if (!name.includes('.tmp.')) continue
     const filePath = path.join(epochDir, name)
@@ -1906,11 +1966,26 @@ function pruneOldEpochArtifacts (dir, now) {
       const stats = fs.lstatSync(filePath)
       if (stats.isFile() && now - stats.mtimeMs > MAX_TMP_FILE_AGE_MS) {
         fs.unlinkSync(filePath)
+        reclaimed = true
       }
     } catch {
       // Ignore concurrent removals or stat errors
     }
   }
+  return reclaimed
+}
+
+/**
+ * Keeps `dd-epoch/` strictly bounded on long-lived shared runners by removing historical
+ * step artifacts strictly older than the latest retained committed floor window once the
+ * active step is valid and backed by its create-only floor marker.
+ *
+ * @param {string} dir
+ */
+function pruneOldEpochArtifacts (dir) {
+  const epochDir = getEpochDir(dir)
+  const entries = readPrivateSubdirEntries(epochDir)
+  if (!entries || entries.length === 0) return false
 
   const floor = readDirFloor(dir)
   if (
@@ -1919,15 +1994,16 @@ function pruneOldEpochArtifacts (dir, now) {
     floor.needsSeal ||
     floor.nextStep !== floor.step + 1
   ) {
-    return
+    return false
   }
   if (
     floor.currFloor > 0 &&
     !ensureEpochStepFloorMarker(dir, floor.step, floor.currFloor, floor.prevFloor, floor.rotatedAt)
   ) {
-    return
+    return false
   }
 
+  let reclaimed = false
   const minRetainedStep = floor.step - MAX_RETAINED_EPOCH_STEPS + 1
   for (const name of entries) {
     const step = parseEpochStepFilename(name)
@@ -1937,13 +2013,16 @@ function pruneOldEpochArtifacts (dir, now) {
       const stats = fs.lstatSync(filePath)
       if (stats.isDirectory()) {
         fs.rmdirSync(filePath)
+        reclaimed = true
       } else if (stats.isFile()) {
         fs.unlinkSync(filePath)
+        reclaimed = true
       }
     } catch {
       // Ignore concurrent removals or stat errors
     }
   }
+  return reclaimed
 }
 
 /**
@@ -1951,50 +2030,100 @@ function pruneOldEpochArtifacts (dir, now) {
  * inside the private cache directory so long-lived runners do not accumulate files forever.
  *
  * @param {string} dir
+ * @param {{ isRecovery?: boolean }} [options]
  */
-function pruneCacheDir (dir) {
+function pruneCacheDir (dir, { isRecovery = false } = {}) {
+  if (isPruning) return false
   const nowMono = monotonicNowMs()
-  if (lastPruneTimeMs !== undefined && nowMono >= lastPruneTimeMs && nowMono - lastPruneTimeMs < PRUNE_INTERVAL_MS) {
-    return
+  if (isRecovery) {
+    if (
+      lastDiskFullRecoveryMs !== undefined &&
+      nowMono >= lastDiskFullRecoveryMs &&
+      nowMono - lastDiskFullRecoveryMs < DISK_FULL_RECOVERY_INTERVAL_MS
+    ) {
+      return false
+    }
+    lastDiskFullRecoveryMs = nowMono
+    pendingDiskFullRecovery = false
+  } else if (
+    lastPruneTimeMs !== undefined &&
+    nowMono >= lastPruneTimeMs &&
+    nowMono - lastPruneTimeMs < PRUNE_INTERVAL_MS
+  ) {
+    return false
   }
   lastPruneTimeMs = nowMono
+  isPruning = true
 
   try {
-    const entries = fs.readdirSync(dir)
     const now = Date.now()
+    // Reclaim zero-allocation epoch temp files first so disk-full recovery frees space
+    // before lock acquisition or abandonment marker creation.
+    let reclaimed = pruneOldEpochTmpFiles(dir, now)
+    const markReclaimed = () => {
+      reclaimed = true
+    }
+
+    const entries = fs.readdirSync(dir)
     const prunableEntries = entries.filter(
       name => name.startsWith('dd-') && name !== EPOCH_DIRNAME && name !== EPOCH_GEN_DIRNAME
     )
     const removedNames = new Set()
     const limit = Math.min(prunableEntries.length, MAX_PRUNE_ENTRIES)
-    let start = 0
-    if (prunableEntries.length > limit) {
-      start = pruneCursor === undefined
-        ? Math.floor(Math.random() * prunableEntries.length)
-        : pruneCursor % prunableEntries.length
-      pruneCursor = (start + limit) % prunableEntries.length
-    }
-    for (let i = 0; i < limit; i++) {
-      const name = prunableEntries[(start + i) % prunableEntries.length]
-
-      let kind
-      let maxAgeMs
-      if (name.includes('.tmp.')) {
-        kind = 'tmp'
-        maxAgeMs = MAX_TMP_FILE_AGE_MS
-      } else if (name.includes(TAKEOVER_MARKER_INFIX) || name.endsWith('.takeover')) {
-        kind = 'takeover'
-        maxAgeMs = CACHE_LOCK_TIMEOUT_MS * 2
-      } else if (name.endsWith('.lock')) {
-        kind = 'lock'
-        maxAgeMs = CACHE_LOCK_TIMEOUT_MS * 2
-      } else if (name.endsWith('.json')) {
-        kind = 'json'
-        maxAgeMs = MAX_CACHE_FILE_AGE_MS
-      } else {
-        continue
+    const selectedNames = []
+    if (isRecovery && prunableEntries.length > limit) {
+      for (const name of prunableEntries) {
+        if (name.includes('.tmp.') || name.includes(TAKEOVER_MARKER_INFIX) || name.endsWith('.takeover')) {
+          selectedNames.push(name)
+          if (selectedNames.length >= limit) break
+        }
       }
+      if (selectedNames.length < limit) {
+        const remainingEntries = prunableEntries.filter(
+          name => !name.includes('.tmp.') && !name.includes(TAKEOVER_MARKER_INFIX) && !name.endsWith('.takeover')
+        )
+        const remainingLimit = Math.min(remainingEntries.length, limit - selectedNames.length)
+        let start = 0
+        if (remainingEntries.length > remainingLimit) {
+          start = pruneCursor === undefined
+            ? Math.floor(Math.random() * remainingEntries.length)
+            : pruneCursor % remainingEntries.length
+          pruneCursor = (start + remainingLimit) % remainingEntries.length
+        }
+        for (let i = 0; i < remainingLimit; i++) {
+          selectedNames.push(remainingEntries[(start + i) % remainingEntries.length])
+        }
+      }
+    } else {
+      let start = 0
+      if (prunableEntries.length > limit) {
+        start = pruneCursor === undefined
+          ? Math.floor(Math.random() * prunableEntries.length)
+          : pruneCursor % prunableEntries.length
+        pruneCursor = (start + limit) % prunableEntries.length
+      }
+      for (let i = 0; i < limit; i++) {
+        selectedNames.push(prunableEntries[(start + i) % prunableEntries.length])
+      }
+    }
 
+    // Reclaim lockless temp/takeover artifacts before lock-requiring json/lock files.
+    const locklessBatch = []
+    const jsonBatch = []
+    const lockBatch = []
+    for (const name of selectedNames) {
+      if (name.includes('.tmp.')) {
+        locklessBatch.push({ name, kind: 'tmp', maxAgeMs: MAX_TMP_FILE_AGE_MS })
+      } else if (name.includes(TAKEOVER_MARKER_INFIX) || name.endsWith('.takeover')) {
+        locklessBatch.push({ name, kind: 'takeover', maxAgeMs: CACHE_LOCK_TIMEOUT_MS * 2 })
+      } else if (name.endsWith('.json')) {
+        jsonBatch.push({ name, kind: 'json', maxAgeMs: MAX_CACHE_FILE_AGE_MS })
+      } else if (name.endsWith('.lock')) {
+        lockBatch.push({ name, kind: 'lock', maxAgeMs: CACHE_LOCK_TIMEOUT_MS * 2 })
+      }
+    }
+
+    for (const { name, kind, maxAgeMs } of [...locklessBatch, ...jsonBatch, ...lockBatch]) {
       const filePath = path.join(dir, name)
       try {
         const stats = fs.lstatSync(filePath)
@@ -2002,24 +2131,38 @@ function pruneCacheDir (dir) {
         if (kind === 'tmp') {
           fs.unlinkSync(filePath)
           removedNames.add(name)
+          reclaimed = true
         } else if (kind === 'json') {
-          if (pruneExpiredCacheFile(dir, name, filePath)) removedNames.add(name)
+          if (pruneExpiredCacheFile(dir, name, filePath, markReclaimed)) {
+            removedNames.add(name)
+            reclaimed = true
+          }
         } else if (kind === 'lock') {
-          if (pruneStaleLockFile(filePath)) removedNames.add(name)
+          if (pruneStaleLockFile(filePath)) {
+            removedNames.add(name)
+            reclaimed = true
+          }
         } else if (pruneStaleTakeoverMarker(dir, name, filePath)) {
           removedNames.add(name)
+          reclaimed = true
         }
       } catch {
         // Ignore concurrent removals or stat errors
       }
     }
     const rotationResult = retireObsoleteEpochMarkers(dir, entries, removedNames, now)
-    if (rotationResult === 'noop' || rotationResult === 'failed') {
-      sealAbandonedEpochStep(dir)
+    if ((rotationResult === 'noop' || rotationResult === 'failed') && sealAbandonedEpochStep(dir)) {
+      reclaimed = true
     }
-    pruneOldEpochArtifacts(dir, now)
+    if (pruneOldEpochArtifacts(dir)) {
+      reclaimed = true
+    }
+    return reclaimed
   } catch {
     // Best-effort cleanup
+    return false
+  } finally {
+    isPruning = false
   }
 }
 
@@ -2082,7 +2225,10 @@ function readFromCache (cacheKey, cacheTtlMs = CACHE_TTL_MS, validate) {
   const dir = ensureCacheDir()
   if (!dir) return
 
-  const epoch = resolveKeyEpoch(dir, cacheKey)
+  let epoch = resolveKeyEpoch(dir, cacheKey)
+  if (!epoch && pendingDiskFullRecovery && pruneCacheDir(dir, { isRecovery: true })) {
+    epoch = resolveKeyEpoch(dir, cacheKey)
+  }
   if (!epoch) return
   const primary = readCacheFile(dir, cacheKey, epoch.activeGen, cacheTtlMs, validate)
   if (primary.state === 'hit') return { data: primary.data }
@@ -2278,9 +2424,10 @@ function writeAllSync (fd, content) {
  *
  * @param {string} filePath
  * @param {string} payload
+ * @param {(err: Error & { code?: string }) => void} [onError]
  * @returns {boolean | undefined}
  */
-function createExclusiveFile (filePath, payload) {
+function createExclusiveFile (filePath, payload, onError) {
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`
 
   try {
@@ -2290,6 +2437,10 @@ function createExclusiveFile (filePath, payload) {
   } catch (err) {
     if (err.code === 'EEXIST') return false
     if (!HARDLINK_UNSUPPORTED_CODES.has(err.code)) {
+      if (DISK_FULL_CODES.has(err.code)) {
+        pendingDiskFullRecovery = true
+      }
+      if (onError) onError(err)
       log.debug('%s exclusive file cannot be created: %s', filePath, err.message)
       return
     }
@@ -2313,6 +2464,10 @@ function createExclusiveFile (filePath, payload) {
     return true
   } catch (err) {
     if (err.code === 'EEXIST') return false
+    if (DISK_FULL_CODES.has(err.code)) {
+      pendingDiskFullRecovery = true
+    }
+    if (onError) onError(err)
     log.debug('%s exclusive file cannot be created: %s', filePath, err.message)
   } finally {
     if (fd !== undefined) {
@@ -2333,10 +2488,11 @@ function createExclusiveFile (filePath, payload) {
  * @param {string} token
  * @param {string} [purpose]
  * @param {number} [timeoutMs]
+ * @param {(err: Error & { code?: string }) => void} [onError]
  * @returns {boolean | undefined}
  */
-function acquireLockFile (lockPath, token, purpose, timeoutMs = CACHE_LOCK_TIMEOUT_MS) {
-  const acquired = createExclusiveFile(lockPath, serializeLock(token, purpose))
+function acquireLockFile (lockPath, token, purpose, timeoutMs = CACHE_LOCK_TIMEOUT_MS, onError) {
+  const acquired = createExclusiveFile(lockPath, serializeLock(token, purpose), onError)
   if (acquired === undefined) {
     releaseOwnedLock(lockPath, token, timeoutMs)
   }
@@ -2881,6 +3037,9 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
   const attemptTakeover = (staleId) => {
     const takeover = tryTakeoverStaleLock(dir, cacheKey, activeGen, lockPath, staleId, cacheTtlMs, validate)
     if (takeover === 'bypass') {
+      if (pendingDiskFullRecovery) {
+        pruneCacheDir(dir, { isRecovery: true })
+      }
       return runBypassFetch(fetchFn, done)
     }
     if (takeover === 'contended') {
@@ -2900,7 +3059,7 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
   }
 
   const poll = () => {
-    if (!syncEpoch()) {
+    if (!syncEpoch() && (!pendingDiskFullRecovery || !pruneCacheDir(dir, { isRecovery: true }) || !syncEpoch())) {
       return runBypassFetch(fetchFn, done)
     }
     const cached = readFromCache(cacheKey, cacheTtlMs, validate)
@@ -2916,6 +3075,9 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
     if (inspected.state === 'missing') {
       const epoch = resolveKeyEpoch(dir, cacheKey)
       if (!epoch) {
+        if (pendingDiskFullRecovery) {
+          pruneCacheDir(dir, { isRecovery: true })
+        }
         return runBypassFetch(fetchFn, done)
       }
       const cachedAfterRelease = readFromCache(cacheKey, cacheTtlMs, validate)
@@ -2950,6 +3112,9 @@ function waitForCache (cacheKey, dir, initialGen, fetchFn, done, cacheTtlMs, val
         const token = randomUUID()
         const acquired = acquireLockFile(lockPath, token)
         if (acquired === undefined) {
+          if (pendingDiskFullRecovery) {
+            pruneCacheDir(dir, { isRecovery: true })
+          }
           return runBypassFetch(fetchFn, done)
         }
         if (acquired) {
@@ -3024,6 +3189,12 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
       if (waiterSettled) return
       waiterSettled = true
       clearTimeout(timeout)
+      if (err) {
+        const cachedAfterError = readFromCache(cacheKey, cacheTtlMs, validate)
+        if (cachedAfterError) {
+          return done(null, cachedAfterError.data)
+        }
+      }
       done(err, ...results)
     }
     const timeout = setTimeout(() => {
@@ -3078,9 +3249,20 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
     return runBypassFetch(fetchFn, finish)
   }
 
-  const initialEpoch = resolveKeyEpoch(dir, cacheKey)
+  let initialEpoch = resolveKeyEpoch(dir, cacheKey)
   if (!initialEpoch) {
-    return runBypassFetch(fetchFn, finish)
+    // Reclaim expired files when disk exhaustion (ENOSPC/EDQUOT) prevents resolving the
+    // active epoch (e.g. creating an abandonment marker for an expired pending floor step).
+    if (pendingDiskFullRecovery && pruneCacheDir(dir, { isRecovery: true })) {
+      const cachedAfterPrune = readFromCache(cacheKey, cacheTtlMs, validate)
+      if (cachedAfterPrune) {
+        return finish(null, cachedAfterPrune.data)
+      }
+      initialEpoch = resolveKeyEpoch(dir, cacheKey)
+    }
+    if (!initialEpoch) {
+      return runBypassFetch(fetchFn, finish)
+    }
   }
 
   if (initialEpoch.fallbackGen !== undefined) {
@@ -3099,6 +3281,17 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
     const acquired = acquireLockFile(lockPath, token)
 
     if (acquired === undefined) {
+      if (pendingDiskFullRecovery && pruneCacheDir(dir, { isRecovery: true })) {
+        const cachedAfterPrune = readFromCache(cacheKey, cacheTtlMs, validate)
+        if (cachedAfterPrune) {
+          return finish(null, cachedAfterPrune.data)
+        }
+        const retryEpoch = resolveKeyEpoch(dir, cacheKey)
+        if (retryEpoch && attempt + 1 < MAX_PRUNE_LOCK_RETRIES) {
+          gen = retryEpoch.activeGen
+          continue
+        }
+      }
       return runBypassFetch(fetchFn, finish)
     }
 
@@ -3115,6 +3308,9 @@ function withCache (cacheKey, fetchFn, done, cacheTtlMs = CACHE_TTL_MS, validate
 
     releaseOwnedLock(lockPath, token)
     if (!postEpoch) {
+      if (pendingDiskFullRecovery) {
+        pruneCacheDir(dir, { isRecovery: true })
+      }
       return runBypassFetch(fetchFn, finish)
     }
     const cachedAfterRollover = readFromCache(cacheKey, cacheTtlMs, validate)
