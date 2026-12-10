@@ -17,10 +17,10 @@ const { VARIANT } = process.env
 const OPERATIONS = Number(process.env.OPERATIONS)
 
 const processor = new DataStreamsProcessor({
-  dsmEnabled: true,
+  dataStreams: { DD_DATA_STREAMS_ENABLED: true },
   service: 'bench-svc',
   env: 'bench-env',
-  flushInterval: 2_147_483_647,
+  flush: { DD_TRACE_FLUSH_INTERVAL: 2_147_483_647 },
 })
 processor.writer.flush = () => {}
 clearInterval(processor.timer)

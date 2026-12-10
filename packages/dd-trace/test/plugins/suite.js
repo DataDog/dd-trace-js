@@ -9,6 +9,8 @@ const util = require('util')
 const os = require('os')
 const path = require('path')
 const { once } = require('events')
+
+const { BUN, BUN_CONFIG, withBun } = require('../../../../integration-tests/helpers/bun')
 const latests = require('../plugins/versions/package.json').dependencies
 
 process.env.DD_INSTRUMENTATION_TELEMETRY_ENABLED = 'false'
@@ -73,10 +75,14 @@ async function setup (modName, repoName, commitish) {
   }
 
   try {
-    await execOrError('npm install --legacy-peer-deps', { cwd })
+    await execOrError(`"${BUN}" install --config="${BUN_CONFIG}" --linker=hoisted --trust`, {
+      cwd, env: withBun(),
+    })
   } catch (e) {
     console.error(e)
-    await execOrError('npm install --legacy-peer-deps', { cwd })
+    await execOrError(`"${BUN}" install --config="${BUN_CONFIG}" --linker=hoisted --trust`, {
+      cwd, env: withBun(),
+    })
   }
 }
 

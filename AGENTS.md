@@ -9,6 +9,8 @@ precedence within their scope.
 
 - Use a Node.js version satisfying `package.json#engines`; service-backed tests require Docker with Docker Compose.
 - Use Bun (pinned in `package.json`) for dependency installs and npm to run `npm run services`.
+- Apply the root `bunfig.toml` release-age policy to all floating installs, including tool downloads.
+  Exact version pins and frozen lockfiles may bypass it.
 - Use npm for scripts, tests, linting, builds, and all other commands: `npm run <script>`.
 - Never run the root `npm test`; it is intentionally disabled. Use a targeted `test:<area>` script or spec below.
 
@@ -140,7 +142,9 @@ Other settings update only their owning surfaces:
     the registry cannot express; ordinary options do not need a separate telemetry name mapping.
 3. Run `npm run generate:config:types` and commit the generated configuration types. Update both supported public
     TypeScript surfaces when applicable.
-4. Document non-internal, non-experimental options in `docs/API.md` when it owns the public surface.
+4. Datadog generates the
+    [environment variable reference](https://docs.datadoghq.com/tracing/trace_collection/library_config/nodejs/).
+    Use `docs/API.md` only for public, non-experimental programmatic options that it documents.
 5. Test the option in `packages/dd-trace/test/config/index.spec.js`. Add telemetry tests when adding or changing
     a configuration source.
 

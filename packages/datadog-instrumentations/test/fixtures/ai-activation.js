@@ -38,8 +38,10 @@ function checkActivation (publication) {
 
   return count => {
     const expectedRewrite = publication === 'dd-trace:bundler:load' ? true : 'rewritten'
-    assert.deepStrictEqual(rewrites, Array(count).fill(expectedRewrite))
-    assert.deepStrictEqual(activations, Array(count).fill([1, 1, 1, 1]))
+    // Newer v7 builds rewrite more than one file (entry point and shared chunk) per load.
+    assert.ok(rewrites.length >= count && rewrites.every(rewrite => rewrite === expectedRewrite), String(rewrites))
+    assert.ok(activations.length >= count)
+    for (const activation of activations) assert.deepStrictEqual(activation, [1, 1, 1, 1])
     assert.deepStrictEqual(subscriptions, [1, 1, 1, 1])
   }
 }

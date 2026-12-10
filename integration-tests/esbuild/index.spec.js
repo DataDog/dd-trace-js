@@ -1,32 +1,22 @@
 #!/usr/bin/env node
 
-/* eslint-disable no-console */
-
 'use strict'
 
 const assert = require('node:assert/strict')
 const chproc = require('node:child_process')
+const fs = require('node:fs')
+const { createRequire } = require('node:module')
 const os = require('node:os')
 const pathModule = require('node:path')
-const fs = require('node:fs')
 
-const { describe, before, it } = require('mocha')
+const { describe, it } = require('mocha')
 const semver = require('semver')
 
-// sub process must be executed inside TEST_DIR
-const TEST_DIR = pathModule.join(__dirname, '.')
-const execSync = (command, options) => {
-  console.log(command)
-  chproc.execSync(command, { ...(options ?? {}), cwd: TEST_DIR })
-}
-const rmSync = (path, options) => fs.rmSync(pathModule.join(TEST_DIR, path), options)
-const readFileSync = (path, options) => fs.readFileSync(pathModule.join(TEST_DIR, path), options)
-const originalDir = process.cwd()
-
 const versionsPackageJson = require('../../packages/dd-trace/test/plugins/versions/package.json')
+const useBundlerFixture = require('../helpers/bundler-fixture')
+
 const maximumEsbuildVersion = versionsPackageJson.dependencies.esbuild
 
-// This should switch to our withVersion helper. The order here currently matters.
 const { ESBUILD_VERSION } = process.env
 const esbuildVersions = ESBUILD_VERSION ? [ESBUILD_VERSION] : ['0.16.12', maximumEsbuildVersion]
 const timeout = 1000 * 45
@@ -35,22 +25,9 @@ esbuildVersions.forEach((version) => {
   describe(`esbuild ${version}`, function () {
     this.timeout(timeout)
 
-    before(() => {
-      process.chdir(TEST_DIR)
-      execSync('npm install', {
-        timeout,
-      })
-      execSync(`npm install esbuild@${version}`, {
-        timeout,
-      })
-    })
-
-    after(() => {
-      process.chdir(originalDir)
-      execSync('npm remove esbuild', {
-        timeout,
-      })
-    })
+    const { resolve, execSync } = useBundlerFixture(__dirname, `esbuild@${version}`, timeout)
+    const rmSync = (path, options) => fs.rmSync(resolve(path), options)
+    const readFileSync = (path, options) => fs.readFileSync(resolve(path), options)
 
     it('works', () => {
       execSync('npm run build')
@@ -59,9 +36,6 @@ esbuildVersions.forEach((version) => {
         execSync('npm run built', {
           timeout,
         })
-      } catch (err) {
-        console.error(err)
-        process.exit(1)
       } finally {
         rmSync('./out.js', { force: true })
       }
@@ -74,15 +48,15 @@ esbuildVersions.forEach((version) => {
     })
 
     it('initializes OpenTelemetry logs and metrics with bundled APIs', async () => {
-      delete require.cache[require.resolve('esbuild')]
-      const esbuild = require('esbuild')
+      const fixtureRequire = createRequire(resolve('package.json'))
+      const esbuild = fixtureRequire('esbuild')
       const external = Object.keys(require('../../package.json').optionalDependencies)
         .filter(name => name !== '@opentelemetry/api' && name !== '@opentelemetry/api-logs')
       const directory = fs.mkdtempSync(pathModule.join(os.tmpdir(), 'dd-trace-otel-bundle-'))
       const outfile = pathModule.join(directory, 'otel.cjs')
 
       try {
-        const schemas = pathModule.resolve(TEST_DIR, '../../packages/dd-trace/src/opentelemetry/otlp')
+        const schemas = resolve('../../packages/dd-trace/src/opentelemetry/otlp')
         for (const file of fs.readdirSync(schemas)) {
           if (file.endsWith('.proto')) {
             fs.copyFileSync(pathModule.join(schemas, file), pathModule.join(directory, file))
@@ -98,7 +72,7 @@ esbuildVersions.forEach((version) => {
               assert.strictEqual(logs.getLoggerProvider().constructor.name, 'LoggerProvider')
               assert.strictEqual(metrics.getMeterProvider().constructor.name, 'MeterProvider')
             `,
-            resolveDir: TEST_DIR,
+            resolveDir: resolve(),
           },
           bundle: true,
           external,
@@ -163,7 +137,7 @@ esbuildVersions.forEach((version) => {
 
     for (const format of ['cjs', 'esm']) {
       it(`instruments Orchestrion integrations in ${format} bundles`, function () {
-        const { engines } = require(pathModule.join(TEST_DIR, 'node_modules/@langchain/core/package.json'))
+        const { engines } = require(resolve('node_modules/@langchain/core/package.json'))
         if (!semver.satisfies(process.versions.node, engines.node)) this.skip()
 
         execSync(`node ./build-and-test-orchestrion.js ${format}`, { timeout })
@@ -171,7 +145,7 @@ esbuildVersions.forEach((version) => {
     }
 
     it('activates the bundled AI SDK before its first streaming call', function () {
-      const { engines } = require(pathModule.join(TEST_DIR, 'node_modules/ai/package.json'))
+      const { engines } = require(resolve('node_modules/ai/package.json'))
       if (!semver.satisfies(process.versions.node, engines.node)) this.skip()
 
       execSync('node ./build-and-test-ai.js', { timeout })
@@ -192,17 +166,15 @@ esbuildVersions.forEach((version) => {
       })
 
       it('bundles instrumented Node.js subpaths', async () => {
-        delete require.cache[require.resolve('esbuild')]
-        const esbuild = require('esbuild')
+        const fixtureRequire = createRequire(resolve('package.json'))
+        const esbuild = fixtureRequire('esbuild')
         const ddPlugin = require('../../esbuild')
-        const { version: installedVersion } = JSON.parse(
-          fs.readFileSync(require.resolve('esbuild/package.json'), 'utf8')
-        )
+        const { version: installedVersion } = fixtureRequire('esbuild/package.json')
 
         assert.strictEqual(esbuild.version, installedVersion)
 
         const result = await esbuild.build({
-          absWorkingDir: pathModule.dirname(process.cwd()),
+          absWorkingDir: pathModule.dirname(__dirname),
           stdin: {
             contents: `
               import dns from 'node:dns/promises'
@@ -210,7 +182,7 @@ esbuildVersions.forEach((version) => {
               console.log(typeof dns.lookup, typeof http.createServer)
             `,
             loader: 'js',
-            resolveDir: process.cwd(),
+            resolveDir: resolve(),
             sourcefile: 'builtin-subpath.mjs',
           },
           bundle: true,

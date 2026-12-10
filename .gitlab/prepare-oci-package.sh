@@ -12,7 +12,9 @@ mkdir -p packaging/sources
 printf '{}\n' > packaging/sources/package.json
 
 # Bun enforces the release-age policy. Load the repository config explicitly because --cwd changes its lookup.
-npm exec --yes --package=bun -- bun --config="$PWD/bunfig.toml" add --cwd ./packaging/sources/ "$PWD/$archive"
+BUN_VERSION=$(node -p "require('./package.json').devDependencies.bun")
+npm exec --yes --package="bun@$BUN_VERSION" -- \
+  bun --config="$PWD/bunfig.toml" add --cwd ./packaging/sources/ "$PWD/$archive"
 rm packaging/sources/*.json packaging/sources/bun.lock
 
 if [ -n "$CI_COMMIT_TAG" ] && [ -z "$JS_PACKAGE_VERSION" ]; then

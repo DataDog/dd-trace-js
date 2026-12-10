@@ -31,6 +31,7 @@ const {
   DEFAULT_SPAN_NAME,
   DEFAULT_SERVICE_NAME,
 } = require('../src/encode/tags-processors')
+const id = require('../src/id')
 const processTags = require('../src/process-tags')
 const Tracer = require('../src/tracer')
 const { getConfigFresh } = require('./helpers/config')
@@ -40,6 +41,7 @@ const { getConfigFresh } = require('./helpers/config')
 // span. The formatter never emits `startTime`, so reading that field bucketed
 // every span under a single NaN time key.
 const basicSpan = {
+  span_id: id('1'),
   start: 12345 * 1e9,
   duration: 1234,
   error: 0,
@@ -724,6 +726,9 @@ describe('SpanStatsProcessor', () => {
 
     assert.strictEqual(processor.enabled, false)
     assert.strictEqual(processor.timer, undefined)
+
+    processor.onSpanFinished(topLevelSpan)
+    assert.strictEqual(processor.buckets.values().next().done, true)
   })
 
   it('should track span stats', () => {

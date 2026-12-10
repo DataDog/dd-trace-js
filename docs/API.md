@@ -185,8 +185,12 @@ const enabled = await OpenFeature.getClient().getBooleanValue('checkout', false,
 ```
 
 The option defaults to `false`. The provider captures it at construction.
-Only boolean `true` in the merged `dd_evaluation_telemetry_opt_out` context attribute suppresses new evaluation EVP events,
-OpenTelemetry evaluation metrics, and automatic flag span tags. Strings, numbers, null, missing attributes, and false keep existing behavior.
+Only boolean `true` in the merged `dd_evaluation_telemetry_opt_out` context attribute suppresses new evaluation EVP events
+and automatic flag span tags. When OpenTelemetry metrics are enabled (`DD_METRICS_OTEL_ENABLED`), the aggregate
+`feature_flag.evaluations` metric still counts opted-out evaluations. The hook passes flag and result attributes to the
+counter, not the subject's evaluation context. For opted-out evaluations, it passes the root OpenTelemetry context
+(`ROOT_CONTEXT`); otherwise, it omits the context argument.
+Strings, numbers, null, missing attributes, and false keep existing behavior.
 You can also enable per-subject opt-out with `DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED=true`.
 Explicit configuration takes precedence over this environment variable, including `false`.
 This enables the context parameter; it does not disable evaluation telemetry globally.
@@ -372,8 +376,12 @@ The tool span gets a session ID from the first of these sources:
     `conversation_id` that the agent sends back (`echoed`), or a new ID
     (`generated`). The tool
     result gives a new ID to the agent as JSON data: in one extra text block
-    and, for tools with an `outputSchema`, in `structuredContent`. Clients that
-    do not send the ID back, such as scripts, get this block on every result.
+    and in `structuredContent` when a compatible tool list for that server or
+    stateless endpoint advertises the field. If a stateless endpoint serves an
+    output schema without the field, the tracer uses only text for new IDs for
+    that tool. The tracer tracks up to 1,024 stateless HTTP URLs. Additional URLs
+    use only text for new IDs. Clients that do not send the ID back, such as
+    scripts, get a new ID on every result.
 
 The `mcp_session_source` tag names the source.
 
