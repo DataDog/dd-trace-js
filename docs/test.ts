@@ -233,7 +233,9 @@ tracer.init({
     redactionEnabled: true,
     redactionNamePattern: 'password',
     redactionValuePattern: 'bearer',
-    telemetryVerbosity: 'OFF'
+    telemetryVerbosity: 'OFF',
+    weakHashAlgorithms: ['md5', 'sha1'],
+    weakCipherAlgorithms: ['des-cbc', 'rc4']
   }
 })
 

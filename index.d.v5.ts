@@ -4162,6 +4162,22 @@ declare namespace tracer {
     telemetryVerbosity?: string,
 
     /**
+     * Hash algorithm names that IAST reports as WEAK_HASH, compared case-insensitively with the name passed
+     * to `node:crypto` (for example `['md5', 'sha1']`). A non-empty list replaces the built-in list.
+     * @env DD_IAST_WEAK_HASH_ALGORITHMS
+     * Programmatic configuration takes precedence over the environment variables listed above.
+     */
+    weakHashAlgorithms?: string[],
+
+    /**
+     * Cipher names that IAST reports as WEAK_CIPHER, compared case-insensitively with the name passed
+     * to `node:crypto` (for example `['des-cbc', 'rc4']`). A non-empty list replaces the built-in list.
+     * @env DD_IAST_WEAK_CIPHER_ALGORITHMS
+     * Programmatic configuration takes precedence over the environment variables listed above.
+     */
+    weakCipherAlgorithms?: string[],
+
+    /**
      * Configuration for stack trace reporting
      */
     stackTrace?: {
