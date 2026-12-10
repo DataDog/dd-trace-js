@@ -23,6 +23,43 @@ GitLab CI configuration for the benchmarks that run on the
   `.gitlab-ci.yml` from
   [apm-sdks-benchmarks](https://github.com/DataDog/apm-sdks-benchmarks/tree/main/.gitlab).
     - Change them there.
+- `speedlab-*` jobs in the `benchmarks` stage: Speedlab macrobenchmarks included in the root
+  `.gitlab-ci.yml`. See [Macrobenchmarks: Speedlab](#macrobenchmarks-speedlab).
+
+## Macrobenchmarks: Speedlab
+
+The root `.gitlab-ci.yml` includes the Speedlab macrobenchmark jobs from
+[`DataDog/apm-reliability/speedlab`](https://gitlab.ddbuild.io/DataDog/apm-reliability/speedlab)
+in the `benchmarks` stage, next to the `node-express-realworld-parallel` and
+`node-hapi-redis-parallel` suites. They measure this pipeline's commit: each benchmark job
+builds the workload against `CI_COMMIT_SHA` on its own EC2 host, and its convert job turns the
+results into Benchmarking Platform format.
+
+| Include | Workload |
+| --- | --- |
+| `ci-sdk-node-express-realworld.yml` | Express RealWorld app backed by Postgres, against a no-tracer baseline |
+| `ci-sdk-node-hapi-redis.yml` | Hapi app backed by Redis, against a no-tracer baseline, runtime metrics on and off |
+
+The jobs are allowed to fail. Setting `SPEEDLAB_RUN=true` on a pipeline starts them;
+`SPEEDLAB_RUN_JOBS`, a job-name regex, limits that to matching jobs and leaves the others
+manual. The `workflow:rules` in `.gitlab-ci.yml` set these variables per pipeline:
+
+| Pipeline | Benchmark jobs started |
+| --- | --- |
+| `master`, daily schedule (02:30 UTC) | all |
+| `vX.Y.Z-proposal` branches | all |
+| `master`, any other pipeline (e.g. push) | `speedlab-node-express-realworld` |
+| PRs and other branches, merge queue, `v*.x`, tags | none (manual) |
+
+Convert jobs run after their benchmark job succeeds. Speedlab commits no thresholds for these
+suites, so there is no check job.
+
+To start them on another pipeline, run it with the pipeline variable `SPEEDLAB_RUN=true`,
+optionally with `SPEEDLAB_RUN_JOBS=/regex/` to start only the matching jobs. Pipeline variables
+take precedence over the `workflow:rules` ones; on `master`, such a pipeline still gets the
+`SPEEDLAB_RUN_JOBS` subset above unless it also sets `SPEEDLAB_RUN_JOBS=/.*/`.
+
+Suites and conditions are maintained in Speedlab; see its `docs/sdk-ci.md`.
 
 ## Merge queue
 
