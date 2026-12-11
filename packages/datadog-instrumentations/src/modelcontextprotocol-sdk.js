@@ -12,8 +12,23 @@ const serverRequestCh = tracingChannel('apm:mcp:server:request')
 const clientRequestInjectCh = channel('apm:mcp:client:request:inject')
 const serverToolRegisteredCh = channel('apm:mcp:server:tool:registered')
 
+// Published when Client.listTools resolves, before the caller gets the tools.
+const listToolsResultCh = channel('dd-trace:mcp:listTools:result')
+
 const DISTRIBUTED_TRACE_META_KEY = '_dd_trace_context'
 const TRACED_METHOD_PREFIX = /^(?:tools|resources|prompts)\//
+const SDK_VERSIONS = ['>=1.27.1']
+
+// The client transport classes, with the transport type that subscribers get.
+const TRANSPORT_EXPORTS = [
+  ['client/stdio.js', 'StdioClientTransport', 'stdio'],
+  ['client/sse.js', 'SSEClientTransport', 'sse'],
+  ['client/streamableHttp.js', 'StreamableHTTPClientTransport', 'streamable_http'],
+  ['client/websocket.js', 'WebSocketClientTransport', 'websocket'],
+]
+
+// The CommonJS and ESM builds load different classes, so each build adds its own entries.
+const transportClasses = new Map()
 
 // Maps Protocol instance → Map<requestId, ctx>. Shares the ctx object between
 // _onrequest (span start, in the correct HTTP async context), the SDK request
@@ -245,40 +260,105 @@ function wrapMcpServer (McpServer) {
   return McpServer
 }
 
-addHook({
-  name: '@modelcontextprotocol/sdk',
-  versions: ['>=1.27.1'],
-  file: 'dist/cjs/shared/protocol.js',
-}, exports => {
-  wrapProtocol(exports.Protocol)
-  return exports
-})
+/**
+ * Reads the raw values that identify the server of a client transport: the stdio command and
+ * arguments, or the URL of a remote transport, which can hold user information that subscribers
+ * must drop. It never reads headers, request options, environment or working directory.
+ *
+ * @param {object} transport
+ * @returns {{ type: string, command?: unknown, args?: unknown, url?: unknown }}
+ */
+function describeTransport (transport) {
+  for (const [Transport, type] of transportClasses) {
+    if (!(transport instanceof Transport)) continue
 
-addHook({
-  name: '@modelcontextprotocol/sdk',
-  versions: ['>=1.27.1'],
-  file: 'dist/esm/shared/protocol.js',
-}, exports => {
-  wrapProtocol(exports.Protocol)
-  return exports
-})
+    if (type === 'stdio') {
+      const params = transport._serverParams
+      return { type, command: params?.command, args: params?.args }
+    }
+    return { type, url: transport._url }
+  }
+  return { type: 'unknown' }
+}
 
-addHook({
-  name: '@modelcontextprotocol/sdk',
-  versions: ['>=1.27.1'],
-  file: 'dist/cjs/server/mcp.js',
-}, exports => {
-  wrapMcpServer(exports.McpServer)
-  return exports
-})
+// Shimmer, not Orchestrion: the transport values must come from this file. To read them on the
+// Orchestrion channel of Client_listTools, this file must subscribe to that channel itself. That
+// subscriber keeps the channel active in every process, also when no subscriber listens to
+// listToolsResultCh. With no subscriber, this wrapper only checks hasSubscribers.
+/**
+ * @param {Function} listTools
+ */
+function wrapListTools (listTools) {
+  return function listToolsWithResult () {
+    const transport = this.transport
+    // Without a transport, the SDK rejects the call, and no later call can use the tools.
+    if (!listToolsResultCh.hasSubscribers || !transport) return listTools.apply(this, arguments)
 
-addHook({
-  name: '@modelcontextprotocol/sdk',
-  versions: ['>=1.27.1'],
-  file: 'dist/esm/server/mcp.js',
-}, exports => {
-  wrapMcpServer(exports.McpServer)
-  return exports
-})
+    const result = listTools.apply(this, arguments)
+    if (typeof result?.then !== 'function') return result
+
+    // The caller gets the tools after the subscribers, so a model request built from them can link to this client.
+    return result.then(listed => {
+      if (listToolsResultCh.hasSubscribers) {
+        listToolsResultCh.publish({
+          transport,
+          transportInfo: describeTransport(transport),
+          tools: listed.tools,
+        })
+      }
+      return listed
+    })
+  }
+}
+
+/**
+ * @param {Function|undefined} Client
+ */
+function wrapClient (Client) {
+  const prototype = Client?.prototype
+  if (typeof prototype?.listTools === 'function') shimmer.wrap(prototype, 'listTools', wrapListTools)
+  return Client
+}
+
+/**
+ * @param {unknown} Transport
+ * @param {string} type
+ */
+function captureTransport (Transport, type) {
+  if (typeof Transport === 'function') transportClasses.set(Transport, type)
+}
+
+/**
+ * @param {string} file
+ * @param {(exports: Record<string, unknown>) => unknown} hook
+ */
+function addSdkHook (file, hook) {
+  addHook({ name: '@modelcontextprotocol/sdk', versions: SDK_VERSIONS, file }, hook)
+}
+
+// The CommonJS and ESM builds have the same files, and each build loads its own classes.
+for (const build of ['cjs', 'esm']) {
+  addSdkHook(`dist/${build}/shared/protocol.js`, exports => {
+    wrapProtocol(exports.Protocol)
+    return exports
+  })
+
+  addSdkHook(`dist/${build}/server/mcp.js`, exports => {
+    wrapMcpServer(exports.McpServer)
+    return exports
+  })
+
+  addSdkHook(`dist/${build}/client/index.js`, exports => {
+    wrapClient(/** @type {Function|undefined} */ (exports.Client))
+    return exports
+  })
+
+  for (const [file, exportName, type] of TRANSPORT_EXPORTS) {
+    addSdkHook(`dist/${build}/${file}`, exports => {
+      captureTransport(exports[exportName], type)
+      return exports
+    })
+  }
+}
 
 module.exports = { addTraceContextToRequest, callRequestHandler }
