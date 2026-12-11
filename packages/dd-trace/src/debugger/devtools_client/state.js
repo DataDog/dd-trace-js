@@ -205,60 +205,62 @@ session.on('Debugger.scriptParsed', ({ params }) => {
         sourceMapURL: params.sourceMapURL,
       })
       const dir = safeDecodeURIComponent(posix.dirname(new URL(params.url).pathname))
-      let maps
+      const { url, scriptId, sourceMapURL } = params
+      // Register the sources only once all of them resolve, as the `source-map` dependency rejects the whole map
+      // otherwise, such as for a root it can't resolve sources against
+      const scripts = []
       try {
-        const map = loadSourceMapSync(params.url, params.sourceMapURL)
+        const map = loadSourceMapSync(url, sourceMapURL)
         // An index map, such as the ones Turbopack writes, has no sources of its own. Each of its sections holds a
         // regular map, and the `source-map` dependency looks up a source in each of these maps in turn.
-        maps = map.sections == null ? [map] : map.sections.map((section) => section?.map)
+        const maps = map.sections == null ? [map] : map.sections.map((section) => section?.map)
         if (!maps.every((regularMap) => Array.isArray(regularMap?.sources))) {
           throw new TypeError('Source map has neither sources nor sections that each have a map with sources')
         }
+        for (const { sources, sourceRoot } of maps) {
+          // ECMA-426 prefixes each source with the root of its map, followed by a `/` if the root has none. Like the
+          // `source-map` dependency, ignore an empty root, which the TypeScript compiler writes by default.
+          let prefix = sourceRoot || ''
+          if (prefix !== '' && !prefix.endsWith('/')) prefix += '/'
+          for (const source of sources) {
+            // A source is `null` when it's unknown, such as for code a bundler generated
+            if (typeof source !== 'string') continue
+            const rootedSource = prefix + source
+            const script = {
+              // Lowercase file paths once here, rather than on every probe lookup
+              filePath: `file://${resolveSource(dir, rootedSource)}`.toLowerCase(),
+              decoded: false,
+              url,
+              scriptId,
+              sourceMapURL,
+              // The `source-map` dependency finds a source by comparing it to the sources of each map, which it
+              // prefixes with the map's root and normalizes with internal functions. Pass it a source prepared the
+              // same way, so it can tell apart sources that only differ in the roots of their sections.
+              // TODO: Consider swapping out the `source-map` dependency for something better so we don't need this.
+              source: computeSourceURL(sourceRoot, source),
+            }
+            scripts.push(script)
+            // Some bundlers, such as Turbopack, percent-encode sources. Others, such as webpack, write them as is.
+            // Match both, but prefer the literal path when the two tie.
+            const decodedSource = decodeFileUrl(rootedSource)
+            if (decodedSource !== rootedSource) {
+              scripts.push({
+                ...script,
+                filePath: `file://${resolveSource(dir, decodedSource)}`.toLowerCase(),
+                decoded: true,
+              })
+            }
+          }
+        }
       } catch (err) {
-        if (typeof params.sourceMapURL === 'string' && params.sourceMapURL.startsWith('data:')) {
-          log.error('[debugger:devtools_client] could not load inline source map for "%s"', params.url, err)
+        if (typeof sourceMapURL === 'string' && sourceMapURL.startsWith('data:')) {
+          log.error('[debugger:devtools_client] could not load inline source map for "%s"', url, err)
         } else {
-          log.error('[debugger:devtools_client] could not load source map "%s" for "%s"',
-            params.sourceMapURL, params.url, err)
+          log.error('[debugger:devtools_client] could not load source map "%s" for "%s"', sourceMapURL, url, err)
         }
         return
       }
-      const { url, scriptId, sourceMapURL } = params
-      for (const { sources, sourceRoot } of maps) {
-        // ECMA-426 prefixes each source with the root of its map, followed by a `/` if the root has none. Like the
-        // `source-map` dependency, ignore an empty root, which the TypeScript compiler writes by default.
-        let prefix = sourceRoot || ''
-        if (prefix !== '' && !prefix.endsWith('/')) prefix += '/'
-        for (const source of sources) {
-          // A source is `null` when it's unknown, such as for code a bundler generated
-          if (typeof source !== 'string') continue
-          const rootedSource = prefix + source
-          const script = {
-            // Lowercase file paths once here, rather than on every probe lookup
-            filePath: `file://${resolveSource(dir, rootedSource)}`.toLowerCase(),
-            decoded: false,
-            url,
-            scriptId,
-            sourceMapURL,
-            // The `source-map` dependency finds a source by comparing it to the sources of each map, which it prefixes
-            // with the map's root and normalizes with internal functions. Pass it a source prepared the same way, so
-            // it can tell apart sources that only differ in the roots of their sections.
-            // TODO: Consider swapping out the `source-map` dependency for something better so we don't have to do this.
-            source: computeSourceURL(sourceRoot, source),
-          }
-          loadedScripts.push(script)
-          // Some bundlers, such as Turbopack, percent-encode sources. Others, such as webpack, write them as is. Match
-          // both, but prefer the literal path when the two tie.
-          const decodedSource = decodeFileUrl(rootedSource)
-          if (decodedSource !== rootedSource) {
-            loadedScripts.push({
-              ...script,
-              filePath: `file://${resolveSource(dir, decodedSource)}`.toLowerCase(),
-              decoded: true,
-            })
-          }
-        }
-      }
+      for (const script of scripts) loadedScripts.push(script)
     } else {
       const { url, scriptId, sourceMapURL } = params
       loadedScripts.push({

@@ -592,6 +592,22 @@ describe('findScriptFromPartialPath', function () {
         sinon.assert.calledOnceWithExactly(error, message, url, invalidSourceMapError)
         assert.strictEqual(state.findScriptFromPartialPath('a.ts'), null)
       })
+
+      it('should log an error and match no sources for a section with an invalid root', function () {
+        const error = sinon.spy()
+        const url = 'file:///app/chunk.js'
+        // The `source-map` dependency reads `C:` as a URL scheme, so it can't resolve sources against this root
+        const sourceMapURL = inlineSourceMap({
+          version: 3,
+          sections: [section(['a.ts'], 0), section(['b.ts'], 2, { sourceRoot: 'C:\\src' })],
+        })
+        const state = createState([{ scriptId: 'script-id', url, sourceMapURL }], error)
+
+        sinon.assert.calledOnceWithExactly(error, message, url, sinon.match.instanceOf(TypeError).and(
+          sinon.match.has('code', 'ERR_INVALID_URL')
+        ))
+        assert.strictEqual(state.findScriptFromPartialPath('a.ts'), null)
+      })
     })
   })
 
