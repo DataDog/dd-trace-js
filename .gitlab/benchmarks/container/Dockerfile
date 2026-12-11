@@ -69,7 +69,7 @@ RUN . $NVM_DIR/nvm.sh \
 
 WORKDIR /app
 
-# Benchmarking Platform tooling (bp-runner, analyzer, github-tools).
+# Benchmarking Platform tooling (bp-runner, analyzer, github-tools) at BP_TOOLS_REF.
 ENV PATH="/etc/poetry/bin:$PATH"
-RUN --mount=type=ssh bp-install bp-runner benchmark-analyzer github-tools
+RUN --mount=type=ssh BP_TOOLS_REF=$(cat /etc/bp-tools-ref) bp-install bp-runner benchmark-analyzer github-tools
 RUN python3 -m pip check

@@ -59,7 +59,7 @@ class RemoteConfig {
     const pollInterval = Math.floor(config.remoteConfig.pollInterval * 1000)
 
     this.#agentless = config.DD_AGENTLESS_ENABLED
-    this.url = config.url
+    this.url = config.agent.DD_TRACE_AGENT_URL
 
     tagger.add(config.tags, {
       '_dd.rc.client_id': clientId,

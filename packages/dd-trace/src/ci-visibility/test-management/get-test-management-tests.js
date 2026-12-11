@@ -85,11 +85,12 @@ function getTestManagementTests ({
   commitHeadSha,
   commitHeadMessage,
   branch,
+  testManagementModule,
 }, done) {
   const effectiveSha = commitHeadSha || sha
-  const cacheKey = buildCacheKey('test-mgmt', [
-    effectiveSha, repositoryUrl, branch,
-  ])
+  const cacheKeyParts = [effectiveSha, repositoryUrl, branch]
+  if (testManagementModule !== undefined) cacheKeyParts.push(testManagementModule)
+  const cacheKey = buildCacheKey('test-mgmt', cacheKeyParts)
 
   withCache(cacheKey, (activeCacheKey, cb) => {
     fetchFromApi({
@@ -103,6 +104,7 @@ function getTestManagementTests ({
       commitHeadSha,
       commitHeadMessage,
       branch,
+      testManagementModule,
       cacheKey: activeCacheKey,
     }, cb)
   }, done, undefined, isValidCachedTestManagementTests)
@@ -122,6 +124,7 @@ function getTestManagementTests ({
  * @param {string} [params.commitHeadSha]
  * @param {string} [params.commitHeadMessage]
  * @param {string} [params.branch]
+ * @param {string} [params.testManagementModule]
  * @param {string | null} params.cacheKey
  * @param {Function} done
  */
@@ -136,6 +139,7 @@ function fetchFromApi ({
   commitHeadSha,
   commitHeadMessage,
   branch,
+  testManagementModule,
   cacheKey,
 }, done) {
   const path = '/api/v2/test/libraries/test-management/tests'
@@ -167,6 +171,7 @@ function fetchFromApi ({
         commit_message: commitHeadMessage || commitMessage,
         sha: commitHeadSha || sha,
         branch,
+        module: testManagementModule,
       },
     },
   })
