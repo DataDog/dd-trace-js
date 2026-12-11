@@ -110,6 +110,7 @@ function describeCucumberVersion (cucumberVersion, dependencies) {
       expectSessionCoverage = true,
       expectCoveragePayloads = true,
       command = CUCUMBER_COMMAND,
+      env = {},
     } = {}) {
       const receiver = await new FakeCiVisIntake().start()
       receiver.setSettings(settings)
@@ -178,7 +179,10 @@ function describeCucumberVersion (cucumberVersion, dependencies) {
         command,
         {
           cwd,
-          env: getCiVisAgentlessConfig(receiver.port),
+          env: {
+            ...getCiVisAgentlessConfig(receiver.port),
+            ...env,
+          },
         }
       )
       childProcess.stdout?.on('data', chunk => {
@@ -344,6 +348,33 @@ function describeCucumberVersion (cucumberVersion, dependencies) {
         settings: {
           itr_enabled: true,
           code_coverage: false,
+          coverage_report_upload_enabled: false,
+          tests_skipping: true,
+        },
+        expectCoveragePayloads: false,
+      })
+
+      assert.strictEqual(result.isTiaSkipped, 'true')
+      assert.strictEqual(result.skippedSuites.length, 1)
+      assert.strictEqual(result.skippedSuites[0].meta[TEST_STATUS], 'skip')
+      assert.strictEqual(result.codeCoverageLinesPct, undefined)
+      assert.ok(result.stdoutCodeCoverageLinesPct > 0)
+    })
+
+    // DD_CIVISIBILITY_CODE_COVERAGE_ENABLED=false turns TIA code coverage off even when the backend enables it:
+    // TIA still skips, but no suite coverage payload is sent.
+    it('does not upload citestcov payloads when DD_CIVISIBILITY_CODE_COVERAGE_ENABLED is false', async () => {
+      const result = await runCucumber({
+        env: { DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: 'false' },
+        suitesToSkip: [{
+          type: 'suite',
+          attributes: {
+            suite: SKIPPED_SUITE,
+          },
+        }],
+        settings: {
+          itr_enabled: true,
+          code_coverage: true,
           coverage_report_upload_enabled: false,
           tests_skipping: true,
         },

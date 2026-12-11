@@ -586,6 +586,7 @@ class CiVisibilityExporter extends BufferingExporter {
   filterConfiguration (remoteConfiguration = EMPTY_SETTINGS) {
     const { testOptimization } = this._config
     const {
+      DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: isCodeCoverageAllowed = true,
       DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED: isEarlyFlakeDetectionAllowed,
       DD_CIVISIBILITY_FLAKY_RETRY_COUNT: flakyTestRetriesCount = 0,
       DD_CIVISIBILITY_FLAKY_RETRY_ENABLED: isFlakyTestRetriesAllowed,
@@ -622,7 +623,7 @@ class CiVisibilityExporter extends BufferingExporter {
     }
 
     return Object.freeze({
-      isCodeCoverageEnabled: remoteConfiguration.isCodeCoverageEnabled === true,
+      isCodeCoverageEnabled: remoteConfiguration.isCodeCoverageEnabled === true && isCodeCoverageAllowed === true,
       isSuitesSkippingEnabled: remoteConfiguration.isSuitesSkippingEnabled === true,
       isItrEnabled: remoteConfiguration.isItrEnabled === true,
       requireGit: remoteConfiguration.requireGit === true,

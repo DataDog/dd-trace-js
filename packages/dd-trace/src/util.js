@@ -198,6 +198,32 @@ function truncateString (value, maxLength, suffix = '') {
   return (' ' + value.slice(0, maxLength - suffix.length)).slice(1) + suffix
 }
 
+/**
+ * Decode percent-encoding like `decodeURIComponent`, but return the value as is if a `%` doesn't start an escape
+ * sequence, as in a file named `100%.ts`.
+ *
+ * @param {string} value - The value to decode
+ */
+function safeDecodeURIComponent (value) {
+  if (!value.includes('%')) return value
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+/**
+ * Decode the percent-encoding in the path of a file URL, but keep its query and fragment as they are, because URLs
+ * whose queries only differ in their encoding load distinct ES modules.
+ *
+ * @param {string} url - The file URL, the part of it that follows `file://`, or a URL relative to a file URL
+ */
+function decodeFileUrl (url) {
+  const path = stripQueryAndFragment(url)
+  return path === url ? safeDecodeURIComponent(url) : safeDecodeURIComponent(path) + url.slice(path.length)
+}
+
 module.exports = {
   isEmpty,
   isTrue,
@@ -206,6 +232,8 @@ module.exports = {
   globMatch,
   getSegment,
   stripQueryAndFragment,
+  safeDecodeURIComponent,
+  decodeFileUrl,
   ddBasePath: globalThis.__DD_ESBUILD_BASEPATH ||
     calculateDDBasePath(typeof __dirname === 'string' ? __dirname : undefined),
   normalizePluginEnvName,
