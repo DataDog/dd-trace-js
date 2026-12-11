@@ -201,7 +201,7 @@
   "optionalDependencies": {
     "@datadog/libdatadog": "^0.21.0",
     "@datadog/libdatadog-extras": "^0.21.0",
-    "@datadog/native-appsec": "12.0.1",
+    "@datadog/native-appsec": "12.0.2",
     "@datadog/native-iast-taint-tracking": "4.2.2",
     "@datadog/native-metrics": "4.0.0",
     "@datadog/pprof": "5.21.0",

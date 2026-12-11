@@ -75,7 +75,7 @@
       "optionalDependencies": {
         "@datadog/libdatadog": "^0.21.0",
         "@datadog/libdatadog-extras": "^0.21.0",
-        "@datadog/native-appsec": "12.0.1",
+        "@datadog/native-appsec": "12.0.2",
         "@datadog/native-iast-taint-tracking": "4.2.2",
         "@datadog/native-metrics": "4.0.0",
         "@datadog/pprof": "5.21.0",
@@ -149,8 +149,6 @@
     "@datadog/libdatadog-extras": ["@datadog/libdatadog-extras@0.21.0", "", {}, "sha512-VgAlNdNtilutWsEoDy6cAtn1iRLVQuj84lppjGlrwfvMwoCJ40B4pIttrZr0R7n01a6H83zv2SNt7SiH3smJRg=="],
 
     "@datadog/libdatadog-wasm": ["@datadog/libdatadog-wasm@0.21.0", "", {}, "sha512-2wg5naOV+X7wyCNBJ/mRxE56fK22iz4ZwehzA/dSzuBO4/daNaVM6UgudRjkgXA9Pp0zEYcxmv4e1tNApQAEng=="],
-
-    "@datadog/native-appsec": ["@datadog/native-appsec@12.0.1", "", { "dependencies": { "node-gyp-build": "^3.9.0" } }, "sha512-CSCCAZsCMjylkEKjOohBlORsOJLsTIrwl7BdlnkAK4CXOspsGaoekhRsTk/Swyi1MGJRdzrpBd1W7Hig5ttNaQ=="],
 
     "@datadog/native-iast-taint-tracking": ["@datadog/native-iast-taint-tracking@4.2.2", "", { "dependencies": { "node-gyp-build": "^3.9.0" } }, "sha512-8IQYS8y/OGDG5facHkBwDezGD1MoOdj7YmL1b3Wvhya11T8qrDPmLcptiBGv14OJfhPn4OqW2Q/0m01eZaErjQ=="],
 
@@ -1303,8 +1301,6 @@
     "@babel/traverse/@babel/template": ["@babel/template@7.29.7", "", { "dependencies": { "@babel/code-frame": "^7.29.7", "@babel/parser": "^7.29.7", "@babel/types": "^7.29.7" } }, "sha512-puq+Gf35oI24FeN11LkoUQFqv9uwNeWpxXZi/Ji3rRIoKAzKnxRaZ+Gkj0vKS9ZCiTESfng1N9LyOyXvo+m+Gg=="],
 
     "@babel/traverse/@babel/types": ["@babel/types@7.29.7", "", { "dependencies": { "@babel/helper-string-parser": "^7.29.7", "@babel/helper-validator-identifier": "^7.29.7" } }, "sha512-4zBIxpPzowiZpusoFkyGVwakdRJUyuH5PxQ/PrqghfdFWWasvnCdPfQXHrenDai+gyLARulZjZowCOj6fjT4pA=="],
-
-    "@datadog/native-appsec/node-gyp-build": ["node-gyp-build@3.9.0", "", { "bin": { "node-gyp-build": "./bin.js", "node-gyp-build-test": "./build-test.js", "node-gyp-build-optional": "./optional.js" } }, "sha512-zLcTg6P4AbcHPq465ZMFNXx7XpKKJh+7kkN699NiQWisR2uWYOWNWqRHAmbnmKiL4e9aLSlmy5U7rEMUXV59+A=="],
 
     "@datadog/native-iast-taint-tracking/node-gyp-build": ["node-gyp-build@3.9.0", "", { "bin": { "node-gyp-build": "./bin.js", "node-gyp-build-test": "./build-test.js", "node-gyp-build-optional": "./optional.js" } }, "sha512-zLcTg6P4AbcHPq465ZMFNXx7XpKKJh+7kkN699NiQWisR2uWYOWNWqRHAmbnmKiL4e9aLSlmy5U7rEMUXV59+A=="],
 
