@@ -134,6 +134,7 @@ describe('CI Visibility Exporter', () => {
 
   describe('filterConfiguration', () => {
     const testOptimization = {
+      DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: true,
       DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED: true,
       DD_CIVISIBILITY_FLAKY_RETRY_COUNT: 5,
       DD_CIVISIBILITY_FLAKY_RETRY_ENABLED: true,
@@ -192,6 +193,33 @@ describe('CI Visibility Exporter', () => {
       })
       assert.strictEqual(Object.isFrozen(policy), true)
       assert.strictEqual(Object.isFrozen(policy.earlyFlakeDetectionRetryPolicy), true)
+    })
+
+    it('disables code coverage, but not test skipping or report upload, when the local setting is false', () => {
+      const ciVisibilityExporter = new CiVisibilityExporter({
+        testOptimization: { ...testOptimization, DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: false },
+      })
+      const policy = ciVisibilityExporter.filterConfiguration({
+        isCodeCoverageEnabled: true,
+        isSuitesSkippingEnabled: true,
+        isItrEnabled: true,
+        isCoverageReportUploadEnabled: true,
+      })
+
+      assertObjectContains(policy, {
+        isCodeCoverageEnabled: false,
+        isSuitesSkippingEnabled: true,
+        isItrEnabled: true,
+        isCoverageReportUploadEnabled: true,
+      })
+    })
+
+    it('keeps code coverage disabled when the backend disables it and the local setting is true', () => {
+      const ciVisibilityExporter = new CiVisibilityExporter({ testOptimization })
+
+      const policy = ciVisibilityExporter.filterConfiguration({ isCodeCoverageEnabled: false, isItrEnabled: true })
+
+      assert.strictEqual(policy.isCodeCoverageEnabled, false)
     })
 
     it('enables dynamic ATR only when backend ATR is enabled and caches accepted buckets', () => {
@@ -653,6 +681,38 @@ describe('CI Visibility Exporter', () => {
 
         ciVisibilityExporter.getLibraryConfiguration({}, () => {
           assert.strictEqual(ciVisibilityExporter.shouldRequestSkippableSuites(), true)
+          done()
+        })
+        ciVisibilityExporter._resolveCanUseCiVisProtocol(true)
+      })
+      it('should keep test skipping but disable code coverage when the local setting is false', (done) => {
+        const scope = nock(url)
+          .post('/api/v2/libraries/tests/services/setting')
+          .reply(200, JSON.stringify({
+            data: {
+              attributes: {
+                itr_enabled: true,
+                require_git: false,
+                code_coverage: true,
+                tests_skipping: true,
+              },
+            },
+          }))
+
+        const ciVisibilityExporter = new CiVisibilityExporter({
+          url,
+          testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true, DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: false },
+        })
+
+        ciVisibilityExporter.getLibraryConfiguration({}, (err, libraryConfig) => {
+          assert.strictEqual(err, null)
+          assertObjectContains(libraryConfig, {
+            isCodeCoverageEnabled: false,
+            isItrEnabled: true,
+            isSuitesSkippingEnabled: true,
+          })
+          assert.strictEqual(ciVisibilityExporter.shouldRequestSkippableSuites(), true)
+          assert.strictEqual(scope.isDone(), true)
           done()
         })
         ciVisibilityExporter._resolveCanUseCiVisProtocol(true)
