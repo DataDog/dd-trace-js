@@ -169,6 +169,11 @@ in our installs. The Datadog-owned packages listed in `minimumReleaseAgeExcludes
 the wait because our publishing pipeline is their trust boundary. An exact `name@version` entry
 bypasses the wait only for that reviewed release.
 
+All floating installs must use this policy, including temporary fixtures and tool downloads.
+Load the root `bunfig.toml` explicitly when installing in another directory. `bun x` does not accept
+`--config`; pass `--minimum-release-age` read from the root config instead. Exact version pins and
+frozen lockfiles may bypass the age check.
+
 `trustedDependencies` in `package.json` is a separate, intentionally smaller boundary. It permits
 lifecycle scripts only for Bun and the native packages that need to build during install; it does not
 inherit the broader list of internal packages whose release age is trusted.
@@ -620,6 +625,7 @@ Load order in `config/index.js`:
 ```json
 "DD_RUNTIME_METRICS_ENABLED": [{
   "type": "boolean",
+  "namespace": "runtimeMetrics",
   "configurationNames": ["runtimeMetrics.enabled", "runtimeMetrics"],
   "default": "false"
 }]
@@ -642,7 +648,7 @@ tracer.init({
 Result:
 
 ```js
-config.runtimeMetrics.enabled === true
+config.runtimeMetrics.DD_RUNTIME_METRICS_ENABLED === true
 ```
 
 ### Decimal with transform
@@ -664,6 +670,7 @@ The `sampleRate` transform validates and clamps the value to the supported `0..1
 ```json
 "DD_TRACE_HEADER_TAGS": [{
   "type": "array",
+  "namespace": "tracing",
   "configurationNames": ["headerTags"],
   "default": "",
   "transform": "stripColonWhitespace"
@@ -685,7 +692,7 @@ tracer.init({
 Both become:
 
 ```js
-config.headerTags
+config.tracing.DD_TRACE_HEADER_TAGS
 // ['x-user-id:user.id', 'x-team:team']
 ```
 

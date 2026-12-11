@@ -122,7 +122,10 @@ if (mode === 'nested' && isMainThread) {
     }))
   })
   if (mode === 'idle' || mode === 'startup-failure') {
-    writer = new Writer(/** @type {Config} */ ({ url: new URL('http://127.0.0.1:9'), service: 'worker-test' }))
+    writer = new Writer(/** @type {Config} */ ({
+      agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:9') },
+      service: 'worker-test',
+    }))
     const invalidRoute = /** @type {Route} */ ({ url: { href: 'invalid' }, basePath: '' })
     writer.setEnabled(true, mode === 'startup-failure' ? invalidRoute : undefined)
     if (mode === 'startup-failure') {
@@ -197,7 +200,11 @@ if (mode === 'nested' && isMainThread) {
       const url = mode === 'unix'
         ? new URL('unix://' + listen)
         : new URL('http://127.0.0.1:' + /** @type {import('node:net').AddressInfo} */ (server.address()).port)
-      writer = new Writer(/** @type {Config} */ ({ url, service: 'worker-test', env: 'test' }))
+      writer = new Writer(/** @type {Config} */ ({
+        agent: { DD_TRACE_AGENT_URL: url },
+        service: 'worker-test',
+        env: 'test',
+      }))
       const directRoute = { url, basePath: '', headers: { 'DD-API-KEY': 'test-key' } }
       writer.setEnabled(true, mode === 'fallback'
         ? {

@@ -217,12 +217,12 @@ class DataStreamsProcessor {
     dataStreams,
     hostname,
     port,
-    url,
+    agent: { DD_TRACE_AGENT_URL: url } = {},
     env,
     tags,
     version,
     service,
-    flushInterval,
+    flush: { DD_TRACE_FLUSH_INTERVAL: flushInterval },
   } = {}) {
     this.writer = new DataStreamsWriter({
       hostname,

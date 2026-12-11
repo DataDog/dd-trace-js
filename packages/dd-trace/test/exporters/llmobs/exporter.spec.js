@@ -52,7 +52,7 @@ describe('LLMObsExporter', () => {
     return {
       tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: undefined },
       llmobs: { DD_LLMOBS_AGENTLESS_ENABLED: undefined },
-      url: new URL('http://agent:8126'),
+      agent: { DD_TRACE_AGENT_URL: new URL('http://agent:8126') },
     }
   }
 
@@ -65,7 +65,8 @@ describe('LLMObsExporter', () => {
     assert.strictEqual(exporter.export(trace), true)
     sinon.assert.notCalled(AgentExporter)
     sinon.assert.calledOnceWithExactly(getValueFromEnvSources, 'DD_AGENTLESS_ENABLED', true)
-    sinon.assert.calledOnceWithExactly(fetchAgentInfo, config.url, sinon.match.func, { keepProcessAlive: true })
+    sinon.assert.calledOnceWithExactly(
+      fetchAgentInfo, config.agent.DD_TRACE_AGENT_URL, sinon.match.func, { keepProcessAlive: true })
 
     fetchAgentInfo.yield(null, { endpoints: [] })
 

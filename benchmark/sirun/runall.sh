@@ -5,6 +5,10 @@ set -e
 DIRS=($(ls -d */ | sed 's:/$::')) # Array of subdirectories
 CWD=$(pwd)
 
+# The baseline run reuses a copy of the candidate's benchmark/sirun directory,
+# so drop any results.ndjson left over from the candidate run before appending.
+rm -f "${CWD}/results.ndjson"
+
 # Background subshells can't share a bash variable, so failed variants
 # write their dir/variant name here and the parent counts lines after `wait`.
 FAILURES_FILE=$(mktemp)
@@ -64,7 +68,7 @@ fi
     bun install --frozen-lockfile || (sleep 60 && bun install --frozen-lockfile)
     PLUGINS="bluebird|q|graphql|express" npm run services
   else
-    yarn install --ignore-engines || (sleep 60 && yarn install --ignore-engines)
+    yarn install --frozen-lockfile --ignore-engines || (sleep 60 && yarn install --frozen-lockfile --ignore-engines)
     PLUGINS="bluebird|q|graphql|express" yarn services
   fi
 )

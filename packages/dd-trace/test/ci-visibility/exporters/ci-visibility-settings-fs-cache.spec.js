@@ -109,7 +109,7 @@ function cleanup (exporter, testConfiguration) {
 
 function makeExporter (testOptimization, exporterUrl = url) {
   return new CiVisibilityExporter({
-    url: exporterUrl,
+    agent: { DD_TRACE_AGENT_URL: exporterUrl },
     env: 'test',
     service: 'dd-trace-js',
     testOptimization,
@@ -1035,7 +1035,7 @@ describe('ci-visibility settings filesystem cache', () => {
       },
     })
     const exporter = new MockedExporter({
-      url,
+      agent: { DD_TRACE_AGENT_URL: url },
       env: 'test',
       service: 'dd-trace-js',
       testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true },
@@ -1102,7 +1102,7 @@ describe('ci-visibility settings filesystem cache', () => {
       },
     })
     const exporter = new MockedExporter({
-      url,
+      agent: { DD_TRACE_AGENT_URL: url },
       env: 'test',
       service: 'dd-trace-js',
       testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true },
@@ -1170,7 +1170,7 @@ describe('ci-visibility settings filesystem cache', () => {
     })
 
     const exporter1 = new MockedExporter({
-      url,
+      agent: { DD_TRACE_AGENT_URL: url },
       env: 'test',
       service: 'dd-trace-js',
       testOptimization: {
@@ -1217,7 +1217,7 @@ describe('ci-visibility settings filesystem cache', () => {
       // Cross-exporter coalescing onto another exporter's live fetch must not emit duplicate telemetry
       cleanup(exporter1, TEST_CONFIGURATION)
       const exporter2 = new MockedExporter({
-        url,
+        agent: { DD_TRACE_AGENT_URL: url },
         env: 'test',
         service: 'dd-trace-js',
         testOptimization: {
@@ -1226,7 +1226,7 @@ describe('ci-visibility settings filesystem cache', () => {
         },
       })
       const exporter3 = new MockedExporter({
-        url,
+        agent: { DD_TRACE_AGENT_URL: url },
         env: 'test',
         service: 'dd-trace-js',
         testOptimization: {
