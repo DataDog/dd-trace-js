@@ -136,8 +136,8 @@ class FlagEvaluationsWriter {
     this.#logging = { enabled: config.debug === true, level: config.logLevel }
     this.#context = {
       service: typeof config.resource.DD_SERVICE === 'string' ? config.resource.DD_SERVICE : '',
-      env: typeof config.env === 'string' ? config.env : undefined,
-      version: typeof config.version === 'string' ? config.version : undefined,
+      env: typeof config.resource.DD_ENV === 'string' ? config.resource.DD_ENV : undefined,
+      version: typeof config.resource.DD_VERSION === 'string' ? config.resource.DD_VERSION : undefined,
     }
     this.#destroyer = () => this.destroy()
     // Telemetry registers its shutdown sender before providers. Collect existing worker metrics before that send.

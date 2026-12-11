@@ -1469,7 +1469,7 @@ describe('OpenTelemetry Meter Provider', () => {
       })
 
       const { config } = setupMetrics()
-      const initialRuntimeId = config.tags['runtime-id']
+      const initialRuntimeId = config.resource.DD_TAGS['runtime-id']
       const meter = metrics.getMeter('app')
       let value = 20
       meter.createObservableCounter('obs').addCallback((result) => result.observe(value))
@@ -1477,7 +1477,7 @@ describe('OpenTelemetry Meter Provider', () => {
       clock.tick(exportInterval)
 
       // Refresh happens after the first export already established a baseline of 20.
-      config.tags['runtime-id'] = 'refreshed-id'
+      config.resource.DD_TAGS['runtime-id'] = 'refreshed-id'
       identityRefreshChannel.publish(config)
       value = 25
 

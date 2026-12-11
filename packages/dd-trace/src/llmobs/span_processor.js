@@ -583,8 +583,8 @@ class LLMObsSpanProcessor {
   #getTags (span, mlApp, sessionId, error) {
     let tags = {
       ...this.#config.parsedDdTags,
-      version: this.#config.version,
-      env: this.#config.env,
+      version: this.#config.resource.DD_VERSION,
+      env: this.#config.resource.DD_ENV,
       service: this.#config.resource.DD_SERVICE,
       source: 'integration',
       ml_app: mlApp,

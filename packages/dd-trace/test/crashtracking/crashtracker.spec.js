@@ -36,8 +36,10 @@ describeNotWindows('crashtracker', () => {
         DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:7357'),
       },
       DD_AGENTLESS_ENABLED: false,
-      tags: {
-        foo: 'bar',
+      resource: {
+        DD_TAGS: {
+          foo: 'bar',
+        },
       },
     }
 
@@ -266,7 +268,10 @@ describeNotWindows('crashtracker', () => {
 
       const refreshedConfig = {
         ...config,
-        tags: { foo: 'baz' },
+        resource: {
+          ...config.resource,
+          DD_TAGS: { foo: 'baz' },
+        },
       }
       identityRefreshChannel.subscribe.firstCall.args[0](refreshedConfig)
 

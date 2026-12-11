@@ -225,8 +225,8 @@ function createAppObject (config) {
   /** @type {TelemetryApplication} */
   const appObject = {
     service_name: config.resource.DD_SERVICE,
-    env: config.env,
-    service_version: config.version,
+    env: config.resource.DD_ENV,
+    service_version: config.resource.DD_VERSION,
     tracer_version: tracerVersion,
     language_name: 'nodejs',
     language_version: process.versions.node,

@@ -1329,7 +1329,7 @@ describe('Plugin', () => {
           beforeEach(async () => {
             await connect({ dbmPropagationMode: 'full', service: 'post' })
             global._ddtrace._tracer.configure({
-              env: 'tester',
+              resource: { DD_ENV: 'tester' },
               sampling: { DD_TRACE_SAMPLE_RATE: 1 },
               dataStreams: global._ddtrace._tracer._config.dataStreams,
             })

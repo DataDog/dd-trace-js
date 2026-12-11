@@ -132,8 +132,10 @@ describe('createOtlpSpanStatsExporter', () => {
   it('returns an OtlpStatsExporter configured from config', () => {
     const exporter = createOtlpSpanStatsExporter({
       OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'http://localhost:4318/v1/metrics',
-      resource: { DD_SERVICE: 'svc' },
-      tags: {},
+      resource: {
+        DD_SERVICE: 'svc',
+        DD_TAGS: {},
+      },
       tracing: {},
     })
     assert.ok(exporter instanceof OtlpStatsExporter)
@@ -142,15 +144,17 @@ describe('createOtlpSpanStatsExporter', () => {
   it('exports resource attributes rebuilt after identity refresh', () => {
     const config = {
       OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'http://localhost:4318/v1/metrics',
-      resource: { DD_SERVICE: 'svc' },
-      version: '1.0.0',
-      env: 'prod',
-      tags: { 'runtime-id': 'initial-id' },
+      resource: {
+        DD_SERVICE: 'svc',
+        DD_VERSION: '1.0.0',
+        DD_ENV: 'prod',
+        DD_TAGS: { 'runtime-id': 'initial-id' },
+      },
       tracing: {},
     }
     const exporter = createOtlpSpanStatsExporter(config)
 
-    config.tags['runtime-id'] = 'refreshed-id'
+    config.resource.DD_TAGS['runtime-id'] = 'refreshed-id'
     identityRefreshChannel.publish(config)
     exporter.export(makeDrained([makeSpan()]), BUCKET_SIZE_NS)
 

@@ -54,6 +54,11 @@ describe('flag evaluation real worker processes', () => {
       const expected = mode === 'progress' ? 12000 : 16
       assert.strictEqual(result.accepted, expected)
       assert.strictEqual(result.delivered, expected + 1)
+      assert.deepStrictEqual(result.bodies[0].body.context, {
+        service: 'worker-test',
+        env: 'test',
+        version: '1.2.3',
+      })
       const rows = result.bodies.flatMap(({ body }) => body.flagEvaluations)
       const protectedRow = rows.find(row => row.flag.key === 'protected')
       assert.strictEqual(protectedRow.evaluation_count, expected / 2)

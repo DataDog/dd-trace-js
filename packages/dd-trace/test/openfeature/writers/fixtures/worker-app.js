@@ -202,8 +202,7 @@ if (mode === 'nested' && isMainThread) {
         : new URL('http://127.0.0.1:' + /** @type {import('node:net').AddressInfo} */ (server.address()).port)
       writer = new Writer(/** @type {Config} */ ({
         agent: { DD_TRACE_AGENT_URL: url },
-        resource: { DD_SERVICE: 'worker-test' },
-        env: 'test',
+        resource: { DD_SERVICE: 'worker-test', DD_ENV: 'test', DD_VERSION: '1.2.3' },
       }))
       const directRoute = { url, basePath: '', headers: { 'DD-API-KEY': 'test-key' } }
       writer.setEnabled(true, mode === 'fallback'

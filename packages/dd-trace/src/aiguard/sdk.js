@@ -24,7 +24,7 @@ class AIGuard extends NoopAIGuard {
     this.#client = new AIGuardClient(config)
     this.#reporter = new EvaluationReporter(config)
     this.#redactionEnabled = config.aiguard.DD_AI_GUARD_REDACTION_ENABLED
-    this.#meta = { service: config.resource.DD_SERVICE, env: config.env }
+    this.#meta = { service: config.resource.DD_SERVICE, env: config.resource.DD_ENV }
   }
 
   evaluate (messages, opts) {

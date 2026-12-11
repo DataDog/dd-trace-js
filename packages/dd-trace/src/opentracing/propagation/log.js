@@ -31,12 +31,12 @@ class LogPropagator {
       dd.service = this._config.resource.DD_SERVICE
       hasField = true
     }
-    if (this._config.version) {
-      dd.version = this._config.version
+    if (this._config.resource.DD_VERSION) {
+      dd.version = this._config.resource.DD_VERSION
       hasField = true
     }
-    if (this._config.env) {
-      dd.env = this._config.env
+    if (this._config.resource.DD_ENV) {
+      dd.env = this._config.resource.DD_ENV
       hasField = true
     }
 
