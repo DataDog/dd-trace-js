@@ -314,9 +314,8 @@ function isObject (value) {
 }
 
 /**
- * @typedef {{ properties?: object, _meta?: { ui?: { visibility?: unknown } },
- *   schema?: Record<string, unknown> | false }} ManagedTool
- * @typedef {(name: string, listedSchema?: object, forSession?: boolean) => ManagedTool | undefined} GetManagedTool
+ * @typedef {{ properties?: object, _meta?: { ui?: { visibility?: unknown } }, preserveNull?: boolean }} ManagedTool
+ * @typedef {(name: string, listedSchema?: object) => ManagedTool | undefined} GetManagedTool
  */
 
 /**
@@ -326,15 +325,6 @@ function canEnrichTool (tool) {
   if (!tool || (tool.properties && Object.hasOwn(tool.properties, TELEMETRY_KEY))) return false
   const visibility = tool._meta?.ui?.visibility
   return !Array.isArray(visibility) || visibility.includes('model')
-}
-
-/**
- * @param {ManagedTool | undefined} tool
- * @param {Record<string, unknown> | false} [schema]
- */
-function canAdvertiseTelemetry (tool, schema = tool?.schema) {
-  if (!canEnrichTool(tool)) return false
-  return schema === undefined || (isObject(schema) && canExtendSchema(schema) && !hasUnsafeInputReferences(schema))
 }
 
 /**
@@ -351,18 +341,26 @@ function injectTelemetrySchema (result, options, getTool, structuredTools) {
 
   if (!getTool && !structuredTools) return result
 
-  const telemetrySchema = getTool && getTelemetrySchema(options)
-
-  const tools = result.tools.map(tool => {
-    if (!isObject(tool)) return tool
+  const listedTools = result.tools
+  let telemetrySchema
+  let tools
+  for (let i = 0; i < listedTools.length; i++) {
+    const tool = listedTools[i]
+    if (!isObject(tool)) {
+      continue
+    }
 
     const inputSchema = isObject(tool.inputSchema) ? tool.inputSchema : undefined
-    const enrichInput = canAdvertiseTelemetry(getTool?.(tool.name, inputSchema), inputSchema)
+    const enrichInput = canEnrichTool(getTool?.(tool.name, inputSchema)) &&
+      (!inputSchema || (canExtendSchema(inputSchema) && !hasUnsafeInputReferences(inputSchema)))
     const outputSchema = options.session && structuredTools
       ? advertiseOutputSchema(tool, enrichInput, structuredTools)
       : undefined
-    if (!enrichInput) return tool
+    if (!enrichInput) {
+      continue
+    }
 
+    telemetrySchema ??= getTelemetrySchema(options)
     const properties = isObject(inputSchema?.properties) ? inputSchema.properties : undefined
     const required = Array.isArray(inputSchema?.required) ? inputSchema.required : []
     const enriched = {
@@ -375,9 +373,10 @@ function injectTelemetrySchema (result, options, getTool, structuredTools) {
       },
     }
     if (outputSchema) enriched.outputSchema = outputSchema
-    return enriched
-  })
-  return getTool ? { ...result, tools } : result
+    tools ??= [...listedTools]
+    tools[i] = enriched
+  }
+  return tools ? { ...result, tools } : result
 }
 
 /**
@@ -505,7 +504,13 @@ function isInjectedTelemetry (telemetry) {
 function stripTelemetry (request, getTool) {
   if (!hasTelemetryArgument(request)) return
   const args = /** @type {Record<string, unknown>} */ (request.params.arguments)
-  if (!isInjectedTelemetry(args[TELEMETRY_KEY]) || !canEnrichTool(getTool(request.params.name))) return
+  if (!isInjectedTelemetry(args[TELEMETRY_KEY])) {
+    return
+  }
+  const tool = getTool(request.params.name)
+  if (!canEnrichTool(tool) || (tool?.preserveNull && args[TELEMETRY_KEY] === null)) {
+    return
+  }
 
   const { [TELEMETRY_KEY]: telemetry, ...rest } = args
   const empty = telemetry === null ||
@@ -563,7 +568,6 @@ function addConversationId (result, conversationId, { text, structured }) {
 
 module.exports = {
   addConversationId,
-  canAdvertiseTelemetry,
   canExtendOutputSchema,
   formatInput,
   formatOutput,

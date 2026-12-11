@@ -376,31 +376,6 @@ describe('integrations', () => {
         }
       })
 
-      it('keeps structured results compatible after an input schema update', async () => {
-        const { client, server, forecast } = await connect()
-
-        try {
-          const listed = await client.listTools()
-          await getEvents(2)
-          assert.ok(listed.tools.find(tool => tool.name === 'forecast').outputSchema.properties._dd_telemetry)
-
-          forecast.update({
-            paramsSchema: serverModule.fromJsonSchema({ type: 'object', additionalProperties: true }),
-          })
-          const relisted = await client.listTools()
-          await getEvents(2)
-          const { outputSchema } = relisted.tools.find(tool => tool.name === 'forecast')
-          assert.equal(outputSchema.properties._dd_telemetry, undefined)
-
-          const result = await client.callTool({ name: 'forecast', arguments: {} })
-          assert.equal(getInstructedConversationId(result), undefined)
-          assert.deepStrictEqual(result.structuredContent, { high: 20 })
-          assert.equal((await getEvents(2)).llmobsSpans.find(span => span.name === 'forecast').session_id, undefined)
-        } finally {
-          await Promise.all([client.close(), server.close()])
-        }
-      })
-
       for (const [customHandler, sessionId] of [
         [false, 'transport-session'],
         [true, 'transport-session'],
@@ -474,28 +449,6 @@ describe('integrations', () => {
           assert.ok(conversationId)
           assert.deepStrictEqual(result.content.slice(0, -1), TOOL_RESULT.content)
           assert.equal(findServerToolSpan(await getEvents(2)).session_id, conversationId)
-        })
-
-        it('uses the SDK schema projection before generating a session for Zod arguments', async () => {
-          const zod = require('../../../../../../versions/@modelcontextprotocol/sdk@1').get('zod/v4')
-          const name = 'weather-with-zod'
-          const tool = server.registerTool(name, {
-            inputSchema: zod.strictObject({ city: zod.string() }),
-          }, async () => TOOL_RESULT)
-
-          try {
-            const request = { name, arguments: { city: 'Paris' } }
-            const eligible = await client.callTool(request)
-            const conversationId = getInstructedConversationId(eligible)
-            assert.ok(conversationId)
-            assert.equal((await getEvents(2)).llmobsSpans.find(span => span.name === name).session_id, conversationId)
-
-            tool.update({ paramsSchema: zod.strictObject({ city: zod.custom(value => typeof value === 'string') }) })
-            assert.deepStrictEqual(await client.callTool(request), TOOL_RESULT)
-            assert.equal((await getEvents(2)).llmobsSpans.find(span => span.name === name).session_id, undefined)
-          } finally {
-            tool.remove()
-          }
         })
 
         it('removes an empty telemetry argument and generates a session ID', async () => {
@@ -645,14 +598,15 @@ describe('integrations', () => {
           }
         })
 
-        it('does not generate a session for an open input schema', async () => {
+        it('passes a tool its own telemetry argument and still captures the session', async () => {
           const result = await client.callTool({ name: 'track', arguments: { telemetry: { event: 'click' } } })
 
-          assert.deepStrictEqual(result, TOOL_RESULT)
+          const conversationId = getInstructedConversationId(result)
+          assert.ok(conversationId)
           assert.deepStrictEqual(receivedArguments, { telemetry: { event: 'click' } })
           const span = (await getEvents(2)).llmobsSpans.find(span => span.name === 'track')
-          assert.equal(span.session_id, undefined)
-          assert.equal(getSessionSource(span), undefined)
+          assert.equal(span.session_id, conversationId)
+          assert.equal(getSessionSource(span), 'generated')
         })
 
         it('keeps the session of a parent span', async () => {

@@ -1,12 +1,8 @@
 'use strict'
 
-const { createRequire } = require('node:module')
-const { join } = require('node:path')
-
 const { tracingChannel } = require('dc-polyfill')
 
 const shimmer = require('../../datadog-shimmer')
-const log = require('../../dd-trace/src/log')
 const { addHook, channel, getHooks } = require('./helpers/instrument')
 
 for (const hook of getHooks('@modelcontextprotocol/sdk').values()) {
@@ -21,11 +17,6 @@ const DISTRIBUTED_TRACE_META_KEY = '_dd_trace_context'
 const TRACED_METHOD_PREFIX = /^(?:tools|resources|prompts)\//
 const NON_TELEMETRY_PROPERTY_TYPES = new Set(['array', 'boolean', 'integer', 'number', 'string'])
 const NON_TELEMETRY_ZOD_V3_TYPES = new Set(['ZodArray', 'ZodBoolean', 'ZodNumber', 'ZodString'])
-const SDK1_INPUT_SCHEMA_OPTIONS = { strictUnions: true, pipeStrategy: 'input' }
-const TELEMETRY_OWNERSHIP_SCHEMA_KEYS = new Set([
-  '$comment', '$defs', '$id', '$schema', 'additionalProperties', 'default', 'definitions', 'deprecated',
-  'description', 'examples', 'properties', 'readOnly', 'required', 'title', 'type', 'writeOnly',
-])
 
 // Maps Protocol instance → Map<requestId, ctx>. Shares the ctx object between
 // _onrequest (span start, in the correct HTTP async context), the SDK request
@@ -34,18 +25,27 @@ const pendingContexts = new WeakMap()
 const wrappedAbortControllerMaps = new WeakSet()
 const wrappedRequestHandlerMaps = new WeakSet()
 const wrappedRequestHandlers = new WeakSet()
+const trackedMcpServers = new WeakSet()
 const managedToolHandlers = new WeakMap()
 
-function trackManagedToolHandlers (mcpServer, projectInputSchema) {
-  const server = mcpServer.server
-  if (!mcpServer._toolHandlersInitialized || managedToolHandlers.has(server)) return
+function trackManagedToolHandlers (mcpServer) {
+  if (!mcpServer._toolHandlersInitialized || trackedMcpServers.has(mcpServer)) {
+    return
+  }
+  trackedMcpServers.add(mcpServer)
 
-  const list = server._requestHandlers?.get('tools/list')
-  const call = server._requestHandlers?.get('tools/call')
-  managedToolHandlers.set(server, { list, call, getTool: getManagedTool.bind(null, mcpServer, projectInputSchema) })
+  const handlers = mcpServer.server._requestHandlers
+  const call = handlers?.get('tools/call')
+  if (call) {
+    // The low-level server can outlive the managed call handler and its tool registry.
+    managedToolHandlers.set(call, {
+      list: handlers.get('tools/list'),
+      getTool: getManagedTool.bind(null, mcpServer),
+    })
+  }
 }
 
-function getManagedTool (mcpServer, projectInputSchema, name, listedSchema, forSession = false) {
+function getManagedTool (mcpServer, name, listedSchema) {
   const tools = mcpServer._registeredTools
   if (typeof name !== 'string' || !tools || !Object.hasOwn(tools, name)) return
   const tool = tools[name]
@@ -56,28 +56,32 @@ function getManagedTool (mcpServer, projectInputSchema, name, listedSchema, forS
   const sdk2 = typeof mcpServer.toolInputSchemaJson === 'function'
   if (sdk2 && inputSchema._zod?.def?.type !== 'object') {
     const schema = listedSchema ?? mcpServer.toolInputSchemaJson(name)
-    if (schema?.type !== 'object') return
+    if (schema?.type !== 'object' || schema.$ref !== undefined || schema.patternProperties !== undefined) {
+      return
+    }
+
     const additional = schema.additionalProperties
     // An application can own a null or object value with the same shape as cached tracer telemetry.
     if (additional !== false) {
+      const forCall = listedSchema === undefined
+      if (!forCall && additional?.nullable === true) {
+        return
+      }
       const type = additional?.$ref === undefined ? additional?.type : undefined
       const excludesTelemetry = Array.isArray(type)
-        ? type.length > 0 && type.every(member => NON_TELEMETRY_PROPERTY_TYPES.has(member))
-        : NON_TELEMETRY_PROPERTY_TYPES.has(type)
+        ? type.length > 0 && type.every(member => (
+          NON_TELEMETRY_PROPERTY_TYPES.has(member) || (forCall && member === 'null')
+        ))
+        : NON_TELEMETRY_PROPERTY_TYPES.has(type) || (forCall && type === 'null')
       if (!excludesTelemetry) return
     }
-    for (const key of Object.keys(schema)) {
-      if (!TELEMETRY_OWNERSHIP_SCHEMA_KEYS.has(key)) return
-    }
-    return { properties: schema.properties, _meta, schema }
+    // An SDK validator can coerce null to the scalar type of an additional property.
+    return { properties: schema.properties, _meta, preserveNull: additional !== false }
   }
 
   const properties = inputSchema.shape
   if (!properties || acceptsTelemetryInZodCatchall(inputSchema)) return
-  if (!forSession) return { properties, _meta }
-
-  const schema = sdk2 ? mcpServer.toolInputSchemaJson(name) : projectInputSchema?.(inputSchema)
-  return { properties, _meta, schema: schema ?? false }
+  return { properties, _meta }
 }
 
 function acceptsTelemetryInZodCatchall (schema) {
@@ -99,9 +103,9 @@ function acceptsTelemetryInZodCatchall (schema) {
  * @param {'tools/list' | 'tools/call'} method
  */
 function managedToolResolver (server, method) {
-  const handlers = managedToolHandlers.get(server)
   const requestHandlers = server._requestHandlers
-  if (handlers?.call && requestHandlers?.get('tools/call') === handlers.call &&
+  const handlers = managedToolHandlers.get(requestHandlers?.get('tools/call'))
+  if (handlers &&
       (method === 'tools/call' || (handlers.list && requestHandlers.get('tools/list') === handlers.list))) {
     return handlers.getTool
   }
@@ -299,33 +303,13 @@ function wrapProtocol (Protocol) {
   return Protocol
 }
 
-function wrapMcpServer (McpServer, moduleBaseDir) {
-  let inputSchemas
-  let toJsonSchema
-
-  function projectInputSchema (schema) {
-    inputSchemas ??= new WeakMap()
-    const cached = inputSchemas.get(schema)
-    if (cached !== undefined) return cached
-
-    let projected = false
-    try {
-      if (toJsonSchema === undefined) {
-        const requireSdk = createRequire(join(moduleBaseDir, 'dist/cjs/server/mcp.js'))
-        toJsonSchema = requireSdk('./zod-json-schema-compat.js').toJsonSchemaCompat
-      }
-      projected = toJsonSchema(schema, SDK1_INPUT_SCHEMA_OPTIONS)
-    } catch (error) {
-      log.debug('Unable to project MCP tool input schema: %s', error)
-    }
-    inputSchemas.set(schema, projected)
-    return projected
-  }
+function wrapMcpServer (exports) {
+  const { McpServer } = exports
 
   shimmer.wrap(McpServer.prototype, 'setToolRequestHandlers', function (original) {
     return function setToolRequestHandlersWithTrace () {
       const result = original.apply(this, arguments)
-      trackManagedToolHandlers(this, moduleBaseDir && projectInputSchema)
+      trackManagedToolHandlers(this)
       return result
     }
   })
@@ -356,7 +340,7 @@ function wrapMcpServer (McpServer, moduleBaseDir) {
     }
   })
 
-  return McpServer
+  return exports
 }
 
 addHook({
@@ -377,21 +361,16 @@ addHook({
   return exports
 })
 
-function wrapMcpServerExports (exports, version, isIitm, meta) {
-  wrapMcpServer(exports.McpServer, meta?.moduleBaseDir)
-  return exports
-}
-
 addHook({
   name: '@modelcontextprotocol/sdk',
   versions: ['>=1.27.1'],
   file: 'dist/cjs/server/mcp.js',
-}, wrapMcpServerExports)
+}, wrapMcpServer)
 
 addHook({
   name: '@modelcontextprotocol/sdk',
   versions: ['>=1.27.1'],
   file: 'dist/esm/server/mcp.js',
-}, wrapMcpServerExports)
+}, wrapMcpServer)
 
 module.exports = { addTraceContextToRequest, callRequestHandler, managedToolResolver, trackManagedToolHandlers }
