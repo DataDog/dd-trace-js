@@ -232,13 +232,13 @@ function checkLiveStore () {
     legacy.run(store, () => {
       tracer.trace('raw child', span => {
         assert.strictEqual(scope.active(), span)
+        const captured = tracer.startSpan('captured from raw child')
+        captured.finish()
         const childStore = legacy.getStore()
         assert.ok(childStore)
 
-        const captured = tracer.startSpan('captured from raw child')
-        captured.finish()
-
         childStore[key] = initial
+        assert.deepStrictEqual(Reflect.ownKeys(childStore), [key, 'span'])
         assert.strictEqual(scope.activate(captured, () => legacy.getStore()?.[key]), initial)
         assert.strictEqual(legacy.getStore(), childStore)
         assert.strictEqual(Object.hasOwn(store, key), false)

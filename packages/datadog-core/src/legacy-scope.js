@@ -110,7 +110,25 @@ class MetadataScope {
 
   /** @param {Record<string | symbol, unknown>} metadata */
   ownKeys (metadata) {
-    return Object.hasOwn(this, 'span') ? [...Reflect.ownKeys(metadata), 'span'] : Reflect.ownKeys(metadata)
+    const keys = Reflect.ownKeys(metadata)
+    const lastIndex = keys.length - 1
+    const spanIndex = keys.indexOf('span')
+
+    if (spanIndex !== -1) {
+      // Move the slot from the flat copy to the end, where the view exposes the active span.
+      for (let index = spanIndex; index < lastIndex; index++) {
+        keys[index] = keys[index + 1]
+      }
+      if (Object.hasOwn(this, 'span')) {
+        keys[lastIndex] = 'span'
+      } else {
+        keys.pop()
+      }
+    } else if (Object.hasOwn(this, 'span')) {
+      keys.push('span')
+    }
+
+    return keys
   }
 
   /**
@@ -136,8 +154,8 @@ function createLegacyScope (source, span) {
     return new MetadataScope(span, { ...parentScope.getMetadata() })
   }
 
-  const { span: _span, ...metadata } = /** @type {Exclude<typeof source, Capture>} */ (source)
-  return new MetadataScope(span, metadata)
+  // Clear the previous span as part of the spread. The flat view exposes the current span.
+  return new MetadataScope(span, { ...source, span: undefined })
 }
 
 /** @param {unknown} store */
