@@ -199,17 +199,17 @@ function truncateString (value, maxLength, suffix = '') {
 }
 
 /**
- * Decode the percent-encoding in a path or URL, keeping it as is when a `%` doesn't start an escape sequence.
+ * Decode percent-encoding like `decodeURIComponent`, but return the value as is if a `%` doesn't start an escape
+ * sequence, as in a file named `100%.ts`.
  *
- * @param {string} path - The path or URL to decode
+ * @param {string} value - The value to decode
  */
-function decodePath (path) {
-  if (!path.includes('%')) return path
+function safeDecodeURIComponent (value) {
+  if (!value.includes('%')) return value
   try {
-    return decodeURIComponent(path)
+    return decodeURIComponent(value)
   } catch {
-    // A `%` that doesn't start an escape sequence is part of the file name
-    return path
+    return value
   }
 }
 
@@ -221,7 +221,7 @@ function decodePath (path) {
  */
 function decodeFileUrl (url) {
   const path = stripQueryAndFragment(url)
-  return path === url ? decodePath(url) : decodePath(path) + url.slice(path.length)
+  return path === url ? safeDecodeURIComponent(url) : safeDecodeURIComponent(path) + url.slice(path.length)
 }
 
 module.exports = {
@@ -232,7 +232,7 @@ module.exports = {
   globMatch,
   getSegment,
   stripQueryAndFragment,
-  decodePath,
+  safeDecodeURIComponent,
   decodeFileUrl,
   ddBasePath: globalThis.__DD_ESBUILD_BASEPATH ||
     calculateDDBasePath(typeof __dirname === 'string' ? __dirname : undefined),

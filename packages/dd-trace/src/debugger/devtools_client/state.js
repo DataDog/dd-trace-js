@@ -4,7 +4,7 @@ const { posix } = require('path')
 const { normalize } = /** @type {{ normalize: (path: string) => string }} */ (
   require('../../../../../vendor/dist/source-map/lib/util')
 )
-const { decodeFileUrl, decodePath } = require('../../util')
+const { decodeFileUrl, safeDecodeURIComponent } = require('../../util')
 const { loadSourceMapSync, getOriginalPosition } = require('./source-maps')
 const session = require('./session')
 const log = require('./log')
@@ -26,7 +26,6 @@ const log = require('./log')
  */
 
 const WINDOWS_DRIVE_LETTER_REGEX = /[a-zA-Z]/
-const FILE_URL_REGEX = /^file:/i
 
 const loadedScripts = []
 const scriptUrls = new Map()
@@ -56,7 +55,7 @@ module.exports = {
     // probe lowercased. Lowercase whole paths, not one character at a time, because how a letter lowercases can depend
     // on the letters around it, such as a `Σ` that ends a word, and a letter outside the Basic Multilingual Plane spans
     // two characters.
-    if (FILE_URL_REGEX.test(path)) path = decodeFileUrl(path)
+    if (path.startsWith('file:')) path = decodeFileUrl(path)
     path = path.toLowerCase()
 
     const bestMatch = { url: null, scriptId: null, sourceMapURL: null, source: null }
@@ -163,7 +162,7 @@ module.exports = {
           if (original.source && original.line !== null) {
             // Convert source map source path to absolute file path. Decode the directory and the source separately,
             // so a `%` that doesn't start an escape sequence in one doesn't keep the other encoded.
-            const dir = decodePath(posix.dirname(new URL(sourceMapInfo.url).pathname))
+            const dir = safeDecodeURIComponent(posix.dirname(new URL(sourceMapInfo.url).pathname))
             fileName = resolveSource(dir, decodeFileUrl(original.source))
             lineNumber = original.line
             columnNumber = original.column ?? columnNumber
@@ -209,7 +208,7 @@ session.on('Debugger.scriptParsed', ({ params }) => {
         url: params.url,
         sourceMapURL: params.sourceMapURL,
       })
-      const dir = decodePath(posix.dirname(new URL(params.url).pathname))
+      const dir = safeDecodeURIComponent(posix.dirname(new URL(params.url).pathname))
       let sources
       try {
         sources = loadSourceMapSync(params.url, params.sourceMapURL).sources

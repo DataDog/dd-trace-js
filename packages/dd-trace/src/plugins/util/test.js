@@ -2162,7 +2162,7 @@ function parseStackFrameLocation (frame, expectedPath) {
   }
   // ESM frames show percent-encoded file URLs, but CommonJS frames and debugger snapshots show literal file paths. A
   // Windows repository root, such as `C:/repo`, follows the third slash of `file:///`.
-  const isFileUrl = frame.startsWith('file://', pathStart - 7) || frame.startsWith('file:///', pathStart - 8)
+  const isFileUrl = frame.endsWith('file://', pathStart) || frame.endsWith('file:///', pathStart)
   const scope = frame.slice(pathStart)
   let end = scope.length
   if (scope.charCodeAt(end - 1) === 0x29 /* ) */) end--

@@ -5,7 +5,7 @@ const { readFileSync } = require('fs')
 const { readFile } = require('fs/promises')
 const { fileURLToPath } = require('node:url')
 const { SourceMapConsumer } = require('../../../../../vendor/dist/source-map')
-const { decodePath } = require('../../util')
+const { safeDecodeURIComponent } = require('../../util')
 
 // Distinct references can resolve to the same literal path and have different decoded fallbacks.
 const cache = new Map()
@@ -97,9 +97,7 @@ function getSourceMapFallbackPath (dir, sourceMapURL, path, error) {
   if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR' && error.code !== 'ENAMETOOLONG') {
     throw error
   }
-  // Compilers percent-encode some characters in the source map URL, such as spaces, but leave others, such as `#`, as
-  // is. Parsing it as a URL would cut the file name short at such a character, so decode it as a path instead.
-  const decoded = decodePath(sourceMapURL)
+  const decoded = safeDecodeURIComponent(sourceMapURL)
   if (decoded === sourceMapURL) {
     throw error
   }

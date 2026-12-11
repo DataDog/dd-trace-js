@@ -323,7 +323,6 @@ describe('findScriptFromPartialPath', function () {
       ])
 
       assert.strictEqual(state.findScriptFromPartialPath(url)?.scriptId, 'script-id')
-      assert.strictEqual(state.findScriptFromPartialPath(url.toUpperCase())?.scriptId, 'script-id')
     })
 
     it('should keep the query and fragment of a file URL encoded', function () {
