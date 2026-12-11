@@ -93,4 +93,31 @@ describe('global-agent HTTP proxy compatibility', () => {
       'POST http://datadog-agent.example:8126/evp_proxy/v4/api/v2/citestcycle host=datadog-agent.example:8126',
     ])
   })
+
+  it('sends Agent mode settings requests through the global-agent HTTP proxy', async () => {
+    await runApp({
+      GLOBAL_AGENT_HTTP_PROXY: `http://127.0.0.1:${proxy.address().port}`,
+      TEST_AGENT_MODE: 'true',
+      TEST_TRANSPORT: 'api',
+    })
+
+    assert.deepStrictEqual(forwarded, [
+      'POST http://datadog-agent.example:8126/evp_proxy/v4/api/v2/libraries/tests/services/setting ' +
+        'host=datadog-agent.example:8126',
+    ])
+  })
+
+  for (const transport of ['exporter', 'api']) {
+    it(`connects ${transport} requests directly to an Agent that global-agent's NO_PROXY excludes`, async () => {
+      await runApp({
+        GLOBAL_AGENT_HTTP_PROXY: `http://127.0.0.1:${proxy.address().port}`,
+        GLOBAL_AGENT_NO_PROXY: '127.0.0.1,datadog-agent.example',
+        TEST_AGENT_MODE: 'true',
+        TEST_EXPECT_DIRECT: 'true',
+        TEST_TRANSPORT: transport,
+      })
+
+      assert.deepStrictEqual(forwarded, [])
+    })
+  }
 })
