@@ -51,10 +51,7 @@ module.exports = {
   findScriptFromPartialPath (path) {
     if (!path) return null // This shouldn't happen, but better safe than sorry
 
-    // Script file paths are decoded and lowercased, so a probe given as a file URL has to be decoded too, and every
-    // probe lowercased. Lowercase whole paths, not one character at a time, because how a letter lowercases can depend
-    // on the letters around it, such as a `Σ` that ends a word, and a letter outside the Basic Multilingual Plane spans
-    // two characters.
+    // Script file paths are decoded, so a probe given as a file URL has to be decoded too
     if (path.startsWith('file:')) path = decodeFileUrl(path)
     path = path.toLowerCase()
 
