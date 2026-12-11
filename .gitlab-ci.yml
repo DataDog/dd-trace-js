@@ -135,6 +135,8 @@ llm validation definitions:
 "llm validation (setup smoke)":
   variables:
     LLMVAL_SETUP_PRESET: "setup-calibration"
+    # TESTING ONLY: force-enable the setup smoke on this branch's PR. Do not merge.
+    LLMVAL_SETUP_ENABLED: "true"
 
 configure_system_tests:
   variables:
