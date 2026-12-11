@@ -60,6 +60,7 @@ const SRC_FILES = [
 const PROCESS_ENV_DISABLE_ALLOW_FILES = [
   '.mochamultireporterrc.js',
   'ci/init.js',
+  'ci/vitest-no-worker-init-node-setup.mjs',
   'ci/vitest-no-worker-init-setup.mjs',
   'nyc.config.js',
   'packages/datadog-esbuild/index.js',
