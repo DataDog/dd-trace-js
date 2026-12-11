@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { once } = require('node:events')
 const { inspect } = require('node:util')
 
 const { context, ROOT_CONTEXT, trace } = require('@opentelemetry/api')
@@ -156,9 +157,12 @@ function checkHttp2ClientRetention (hasMetadata) {
     stream.end('ok')
   })
 
-  server.listen(0, '127.0.0.1', () => {
+  server.listen(0, '127.0.0.1', async () => {
     const address = /** @type {import('node:net').AddressInfo} */ (server.address())
     const session = http2.connect('http://127.0.0.1:' + address.port)
+    // Pending requests on Node.js 18 inherit the session's connection context.
+    await once(session, 'connect')
+
     const sampled = new Map()
     let ticks = 0
 
