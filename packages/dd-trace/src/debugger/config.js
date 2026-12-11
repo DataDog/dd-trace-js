@@ -10,7 +10,7 @@ const getGitMetadata = require('../git_metadata')
 module.exports = function getDebuggerConfig (config, inputPath) {
   const { commitSHA, repositoryUrl } = getGitMetadata(config)
   const agentless = config.DD_AGENTLESS_ENABLED
-  const agentlessUrl = agentless ? createSiteUrl(config.site, 'debugger-intake') : undefined
+  const agentlessUrl = agentless ? createSiteUrl(config.agent.DD_SITE, 'debugger-intake') : undefined
   if (agentless && agentlessUrl === undefined) return
 
   return {
@@ -26,7 +26,7 @@ module.exports = function getDebuggerConfig (config, inputPath) {
     propagateProcessTags: { enabled: config.DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED },
     repositoryUrl,
     runtimeId: config.tags['runtime-id'],
-    service: config.service,
+    service: config.resource.DD_SERVICE,
     url: agentlessUrl === undefined ? config.agent.DD_TRACE_AGENT_URL.toString() : agentlessUrl.origin,
     version: config.version,
     inputPath,

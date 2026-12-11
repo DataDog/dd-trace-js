@@ -73,7 +73,7 @@ describe('bundled flagging provider smoke tests', () => {
   beforeEach(() => {
     clock = sinon.useFakeTimers({ now: 1_790_150_400_000 })
     provider = new FlaggingProvider({}, {
-      service: 'provider-compatibility',
+      resource: { DD_SERVICE: 'provider-compatibility' },
       featureFlags: {
         // These tests exercise the evaluator, not EVP route discovery or delivery.
         DD_FLAGGING_EVALUATION_COUNTS_ENABLED: false,

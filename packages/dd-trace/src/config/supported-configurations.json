@@ -2103,6 +2103,7 @@
       {
         "implementation": "D",
         "type": "string",
+        "namespace": "resource",
         "configurationNames": [
           "service"
         ],
@@ -2129,6 +2130,7 @@
       {
         "implementation": "C",
         "type": "string",
+        "namespace": "agent",
         "default": "datadoghq.com",
         "transform": "toLowerCase",
         "configurationNames": [

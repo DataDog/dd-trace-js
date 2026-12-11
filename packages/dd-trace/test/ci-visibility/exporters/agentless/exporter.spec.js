@@ -21,8 +21,10 @@ class AgentlessCiVisibilityExporter extends AgentlessCiVisibilityExporterBase {
   constructor (config) {
     const { site = 'datadoghq.com', url, ...tracerConfig } = config
     super({
-      agent: { DD_TRACE_AGENT_URL: url },
-      site,
+      agent: {
+        DD_SITE: site,
+        DD_TRACE_AGENT_URL: url,
+      },
       testOptimization: {},
       flush: { DD_TRACE_FLUSH_INTERVAL: defaults['flush.DD_TRACE_FLUSH_INTERVAL'] },
       ...tracerConfig,
@@ -70,7 +72,9 @@ describe('CI Visibility Agentless Exporter', () => {
 
   it('can use CI Vis protocol right away', () => {
     const agentlessExporter = new AgentlessCiVisibilityExporter({
-      testOptimization: { DD_CIVISIBILITY_AGENTLESS_URL: url, DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true }, tags: {},
+      testOptimization: { DD_CIVISIBILITY_AGENTLESS_URL: url, DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true },
+      resource: {},
+      tags: {},
     })
     assert.strictEqual(agentlessExporter.canReportSessionTraces(), true)
   })
@@ -94,6 +98,7 @@ describe('CI Visibility Agentless Exporter', () => {
           DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
           DD_CIVISIBILITY_ITR_ENABLED: true,
         },
+        resource: {},
         tags: {},
       })
       agentlessExporter.getLibraryConfiguration({}, () => {
@@ -127,6 +132,7 @@ describe('CI Visibility Agentless Exporter', () => {
           DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
           DD_CIVISIBILITY_ITR_ENABLED: true,
         },
+        resource: {},
         tags: {},
       })
       agentlessExporter._resolveGit()
@@ -151,13 +157,16 @@ describe('CI Visibility Agentless Exporter', () => {
           },
         }))
       const agentlessExporter = new AgentlessCiVisibilityExporter({
-        agent: { DD_TRACE_AGENT_URL: url },
-        site: 'datadoghq.com',
+        agent: {
+          DD_SITE: 'datadoghq.com',
+          DD_TRACE_AGENT_URL: url,
+        },
         testOptimization: {
           DD_CIVISIBILITY_AGENTLESS_URL: url,
           DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
           DD_CIVISIBILITY_ITR_ENABLED: true,
         },
+        resource: {},
         tags: {},
       })
       agentlessExporter.getLibraryConfiguration({}, () => {
@@ -186,6 +195,7 @@ describe('CI Visibility Agentless Exporter', () => {
           DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
           DD_CIVISIBILITY_ITR_ENABLED: true,
         },
+        resource: {},
         tags: {},
       })
       agentlessExporter.getLibraryConfiguration({}, () => {
@@ -212,13 +222,16 @@ describe('CI Visibility Agentless Exporter', () => {
         }))
 
       const agentlessExporter = new AgentlessCiVisibilityExporter({
-        agent: { DD_TRACE_AGENT_URL: url },
-        site: 'datadoghq.com',
+        agent: {
+          DD_SITE: 'datadoghq.com',
+          DD_TRACE_AGENT_URL: url,
+        },
         testOptimization: {
           DD_CIVISIBILITY_AGENTLESS_URL: url,
           DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
           DD_CIVISIBILITY_ITR_ENABLED: true,
         },
+        resource: {},
         tags: {},
       })
       agentlessExporter.sendGitMetadata = () => {
@@ -243,6 +256,7 @@ describe('CI Visibility Agentless Exporter', () => {
   context('if isTestDynamicInstrumentationEnabled is set', () => {
     it('should initialise DynamicInstrumentationLogsWriter', async () => {
       const agentProxyCiVisibilityExporter = new AgentlessCiVisibilityExporter({
+        resource: {},
         tags: {},
         testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
       })
@@ -256,6 +270,7 @@ describe('CI Visibility Agentless Exporter', () => {
         flush: sinon.spy(),
       }
       const agentProxyCiVisibilityExporter = new AgentlessCiVisibilityExporter({
+        resource: {},
         tags: {},
         testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
       })
@@ -270,14 +285,14 @@ describe('CI Visibility Agentless Exporter', () => {
   describe('url', () => {
     it('sets the default if URL param is not specified', () => {
       const site = 'd4tad0g.com'
-      const agentlessExporter = new AgentlessCiVisibilityExporter({ site, tags: {} })
+      const agentlessExporter = new AgentlessCiVisibilityExporter({ site, resource: {}, tags: {} })
       assert.strictEqual(agentlessExporter._url.href, `https://citestcycle-intake.${site}/`)
       assert.strictEqual(agentlessExporter._coverageUrl.href, `https://citestcov-intake.${site}/`)
     })
 
     it('uses DD_CIVISIBILITY_AGENTLESS_URL as the intake override for every endpoint', () => {
       const agentlessExporter = new AgentlessCiVisibilityExporter({
-        testOptimization: { DD_CIVISIBILITY_AGENTLESS_URL: url }, site: 'd4tad0g.com', tags: {},
+        testOptimization: { DD_CIVISIBILITY_AGENTLESS_URL: url }, site: 'd4tad0g.com', resource: {}, tags: {},
       })
       assert.strictEqual(agentlessExporter._url.href, 'http://www.example.com/')
       assert.strictEqual(agentlessExporter._coverageUrl.href, 'http://www.example.com/')

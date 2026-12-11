@@ -165,7 +165,7 @@ function enable (rc, config, onConfigUpdated) {
   // This tracer supports receiving the full SDK_CONFIGURATION settings map, env-var-keyed.
   rc.updateCapabilities(RemoteConfigCapabilities.SDK_CONFIGURATION, true)
 
-  const sdkConfigManager = new RCClientManager(config.service, config.env)
+  const sdkConfigManager = new RCClientManager(config.resource.DD_SERVICE, config.env)
 
   // SDK_CONFIGURATION is delivered as a flat sdk_config map under the APM_TRACING product.
   rc.subscribeProducts('APM_TRACING')

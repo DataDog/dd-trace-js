@@ -182,7 +182,6 @@ module.exports = class PluginManager {
     const {
       lambda,
       DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP,
-      site,
       agent,
       codeOriginForSpans,
       dbm,
@@ -226,7 +225,7 @@ module.exports = class PluginManager {
       DD_DATA_STREAMS_HTTP_ENABLED,
       DD_TRACE_MEMCACHED_COMMAND_ENABLED,
       DD_TRACE_OTEL_SEMANTICS_ENABLED,
-      site,
+      site: agent.DD_SITE,
       url: agent.DD_TRACE_AGENT_URL,
       headers: headerTags || [],
       DD_TRACE_HTTP_CLIENT_ERROR_STATUSES,

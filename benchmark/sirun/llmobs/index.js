@@ -27,9 +27,11 @@ const {
 
 const OPERATIONS = Number(process.env.OPERATIONS)
 
+const site = 'datadoghq.com'
 const writer = new LLMObsSpanWriter({
-  apiKey: 'placeholder-api-key',
-  site: 'datadoghq.com',
+  // The comparison baseline reads the site from the top level.
+  site,
+  agent: { DD_SITE: site },
 })
 writer.setAgentless(true)
 clearInterval(writer._periodic)
