@@ -111,7 +111,7 @@ const config = {
 }
 
 // We'll preserve the original coverage here
-const originalCoverageMap = createCoverageMap()
+let originalCoverageMap = createCoverageMap()
 let untestedCoverage
 
 // test channels
@@ -188,6 +188,27 @@ function startRootSuite (test) {
 }
 
 /**
+ * @param {string} suiteFile
+ * @param {object} [runner] Defers coverage reset until this runner's suite-end reporters finish.
+ */
+function collectSuiteCodeCoverage (suiteFile, runner) {
+  if (!config.isCodeCoverageEnabled || !global.__coverage__) {
+    return
+  }
+
+  const coverageFiles = getCoveredFilesFromCoverage(global.__coverage__)
+  testSuiteCodeCoverageCh.publish({
+    coverageFiles,
+    suiteFile,
+  })
+  // We need to reset coverage to get a code coverage per suite
+  // Before that, we preserve the original coverage
+  mergeCoverage(global.__coverage__, originalCoverageMap)
+  if (runner) runnersWithPendingCoverageReset.add(runner)
+  else resetCoverage(global.__coverage__)
+}
+
+/**
  * @param {string} file
  * @param {'pass' | 'fail' | 'skip'} status
  * @param {object} [runner] Defers coverage reset until this runner's suite-end reporters finish.
@@ -199,13 +220,7 @@ function finishRootSuite (file, status, runner) {
     return
   }
 
-  if (global.__coverage__) {
-    const coverageFiles = getCoveredFilesFromCoverage(global.__coverage__)
-    testSuiteCodeCoverageCh.publish({ coverageFiles, suiteFile: file })
-    mergeCoverage(global.__coverage__, originalCoverageMap)
-    if (runner) runnersWithPendingCoverageReset.add(runner)
-    else resetCoverage(global.__coverage__)
-  }
+  collectSuiteCodeCoverage(file, runner)
 
   testSuiteFinishCh.publish({ status, ...ctx.currentStore }, () => {})
 }
@@ -297,6 +312,10 @@ function resetSuiteSkippingRunState () {
   skippableSuitesCoverage = undefined
   skippedSuitesCoverage = {}
   untestedCoverage = undefined
+  originalCoverageMap = createCoverageMap()
+  config.isItrEnabled = false
+  config.isCodeCoverageEnabled = false
+  config.isCoverageReportUploadEnabled = false
   config.repositoryRoot = undefined
   config.codeOwnersEntries = undefined
   writeCoverageBackfillToCache({})
@@ -380,27 +399,49 @@ function getOnEndHandler (isParallel, onDone) {
     let testCodeCoverageLinesTotal
     let testSessionCoverageFiles
     if (global.__coverage__ || untestedCoverage) {
-      try {
-        let hasBackfilledCoverage = false
-        if (untestedCoverage) {
-          originalCoverageMap.merge(fromCoverageMapToCoverage(untestedCoverage))
+      const needsSessionCoverageMap = Boolean(
+        config.isCodeCoverageEnabled ||
+        untestedCoverage ||
+        isTiaCoverageBackfillEnabled() ||
+        !isSuitesSkipped
+      )
+      if (needsSessionCoverageMap) {
+        let shouldRestoreCoverage = Boolean(config.isCodeCoverageEnabled)
+        try {
+          let hasGlobalCoverageMerged = !global.__coverage__
+          if (global.__coverage__ && !config.isCodeCoverageEnabled) {
+            mergeCoverage(global.__coverage__, originalCoverageMap)
+            hasGlobalCoverageMerged = true
+          }
+          let hasBackfilledCoverage = false
+          if (untestedCoverage) {
+            originalCoverageMap.merge(fromCoverageMapToCoverage(untestedCoverage))
+            if (hasGlobalCoverageMerged) {
+              shouldRestoreCoverage = true
+            }
+          }
+          hasBackfilledCoverage = applySkippedCoverageToMochaCoverageMap()
+          if (hasBackfilledCoverage && hasGlobalCoverageMerged) {
+            shouldRestoreCoverage = true
+          }
+          if (shouldReportCodeCoverageLinesPct(hasBackfilledCoverage)) {
+            testCodeCoverageLinesTotal = getTestCoverageLinesPercentage(
+              originalCoverageMap,
+              undefined,
+              getCoverageRootDir()
+            )
+          }
+          if (isTiaCoverageBackfillEnabled()) {
+            testSessionCoverageFiles = getMochaTestSessionCoverageFiles()
+          }
+        } catch {
+          // ignore errors
         }
-        hasBackfilledCoverage = applySkippedCoverageToMochaCoverageMap()
-        if (shouldReportCodeCoverageLinesPct(hasBackfilledCoverage)) {
-          testCodeCoverageLinesTotal = getTestCoverageLinesPercentage(
-            originalCoverageMap,
-            undefined,
-            getCoverageRootDir()
-          )
+        // restore the original coverage when per-suite resets or session additions updated it
+        if (shouldRestoreCoverage) {
+          global.__coverage__ = fromCoverageMapToCoverage(originalCoverageMap)
         }
-        if (isTiaCoverageBackfillEnabled()) {
-          testSessionCoverageFiles = getMochaTestSessionCoverageFiles()
-        }
-      } catch {
-        // ignore errors
       }
-      // restore the original coverage
-      global.__coverage__ = fromCoverageMapToCoverage(originalCoverageMap)
     }
 
     publishWithCompletion(testSessionFinishCh, {
@@ -1644,18 +1685,7 @@ addHook({
         }
       }
 
-      if (global.__coverage__) {
-        const coverageFiles = getCoveredFilesFromCoverage(global.__coverage__)
-
-        testSuiteCodeCoverageCh.publish({
-          coverageFiles,
-          suiteFile: suite.file,
-        })
-        // We need to reset coverage to get a code coverage per suite
-        // Before that, we preserve the original coverage
-        mergeCoverage(global.__coverage__, originalCoverageMap)
-        runnersWithPendingCoverageReset.add(this)
-      }
+      collectSuiteCodeCoverage(suite.file, this)
 
       const ctx = testFileToSuiteCtx.get(suite.file)
       if (ctx) {

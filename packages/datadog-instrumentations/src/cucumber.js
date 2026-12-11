@@ -90,7 +90,7 @@ const isMarkedAsUnskippable = (pickle) => {
 }
 
 // We'll preserve the original coverage here
-const originalCoverageMap = createCoverageMap()
+let originalCoverageMap = createCoverageMap()
 
 // TODO: remove in a later major version
 const patched = new WeakSet()
@@ -124,6 +124,7 @@ let itrCorrelationId = ''
 let isForcedToRun = false
 let isUnskippable = false
 let isItrEnabled = false
+let isCodeCoverageEnabled = false
 let isSuitesSkippingEnabled = false
 let isCoverageReportUploadEnabled = false
 let isEarlyFlakeDetectionEnabled = false
@@ -194,6 +195,11 @@ function resetSuiteSkippingRunState () {
   skippedSuites = []
   isSuitesSkipped = false
   areAllSuitesSkipped = false
+  isItrEnabled = false
+  isCodeCoverageEnabled = false
+  isSuitesSkippingEnabled = false
+  isCoverageReportUploadEnabled = false
+  originalCoverageMap = createCoverageMap()
   repositoryRoot = undefined
   codeOwnersEntries = undefined
   writeCoverageBackfillToCache({})
@@ -1268,6 +1274,7 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
     repositoryRoot = configurationResponse.repositoryRoot
     codeOwnersEntries = configurationResponse.codeOwnersEntries
     isItrEnabled = configurationResponse.libraryConfig?.isItrEnabled
+    isCodeCoverageEnabled = configurationResponse.libraryConfig?.isCodeCoverageEnabled === true
     isEarlyFlakeDetectionEnabled = configurationResponse.libraryConfig?.isEarlyFlakeDetectionEnabled
     earlyFlakeDetectionRetryPolicy = configurationResponse.libraryConfig?.earlyFlakeDetectionRetryPolicy ??
       EMPTY_EFD_RETRY_POLICY
@@ -1454,27 +1461,49 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
     let testSessionCoverageFiles
 
     if (global.__coverage__ || untestedCoverage) {
-      try {
-        let hasBackfilledCoverage = false
-        if (untestedCoverage) {
-          originalCoverageMap.merge(fromCoverageMapToCoverage(untestedCoverage))
+      const needsSessionCoverageMap = Boolean(
+        isCodeCoverageEnabled ||
+        untestedCoverage ||
+        isTiaCoverageBackfillEnabled() ||
+        !isSuitesSkipped
+      )
+      if (needsSessionCoverageMap) {
+        let shouldRestoreCoverage = Boolean(isCodeCoverageEnabled)
+        try {
+          let hasGlobalCoverageMerged = !global.__coverage__
+          if (global.__coverage__ && !isCodeCoverageEnabled) {
+            mergeCoverage(global.__coverage__, originalCoverageMap)
+            hasGlobalCoverageMerged = true
+          }
+          let hasBackfilledCoverage = false
+          if (untestedCoverage) {
+            originalCoverageMap.merge(fromCoverageMapToCoverage(untestedCoverage))
+            if (hasGlobalCoverageMerged) {
+              shouldRestoreCoverage = true
+            }
+          }
+          hasBackfilledCoverage = applySkippedCoverageToCucumberCoverageMap()
+          if (hasBackfilledCoverage && hasGlobalCoverageMerged) {
+            shouldRestoreCoverage = true
+          }
+          if (shouldReportCodeCoverageLinesPct(hasBackfilledCoverage)) {
+            testCodeCoverageLinesTotal = getTestCoverageLinesPercentage(
+              originalCoverageMap,
+              undefined,
+              getCoverageRootDir()
+            )
+          }
+          if (isTiaCoverageBackfillEnabled()) {
+            testSessionCoverageFiles = getCucumberTestSessionCoverageFiles()
+          }
+        } catch {
+          // ignore errors
         }
-        hasBackfilledCoverage = applySkippedCoverageToCucumberCoverageMap()
-        if (shouldReportCodeCoverageLinesPct(hasBackfilledCoverage)) {
-          testCodeCoverageLinesTotal = getTestCoverageLinesPercentage(
-            originalCoverageMap,
-            undefined,
-            getCoverageRootDir()
-          )
+        // restore the original coverage when per-suite resets or session additions updated it
+        if (shouldRestoreCoverage) {
+          global.__coverage__ = fromCoverageMapToCoverage(originalCoverageMap)
         }
-        if (isTiaCoverageBackfillEnabled()) {
-          testSessionCoverageFiles = getCucumberTestSessionCoverageFiles()
-        }
-      } catch {
-        // ignore errors
       }
-      // restore the original coverage
-      global.__coverage__ = fromCoverageMapToCoverage(originalCoverageMap)
     }
 
     const testCaseAttempts = (this.eventDataCollector || eventDataCollector).getTestCaseAttempts()
@@ -1721,7 +1750,7 @@ function getWrappedRunTestCase (runTestCaseFunction, isNewerCucumberVersion = fa
     if (!isWorker && pickleResultByFile[testFileAbsolutePath].length === pickleByFile[testFileAbsolutePath].length) {
       // last test in suite
       const testSuiteStatus = getSuiteStatusFromTestStatuses(pickleResultByFile[testFileAbsolutePath])
-      if (global.__coverage__) {
+      if (isCodeCoverageEnabled && global.__coverage__) {
         const coverageFiles = getCoveredFilesFromCoverage(global.__coverage__)
 
         testSuiteCodeCoverageCh.publish({
