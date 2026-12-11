@@ -7,6 +7,8 @@ const path = require('node:path')
 
 const { channel } = require('dc-polyfill')
 
+const aiguardMcp = require('../../dd-trace/src/aiguard/integrations/mcp')
+const { linkMcpTools } = require('../../dd-trace/src/aiguard/mcp')
 const { createIntegrationTestSuite } = require('../../dd-trace/test/setup/helpers/plugin-test-helpers')
 
 const listToolsResultCh = channel('dd-trace:mcp:listTools:result')
@@ -132,6 +134,45 @@ for (const suite of SUITES) {
         assert.deepStrictEqual(published[0].transportInfo, { type: 'unknown' })
         assert.strictEqual(published[0].tools, result.tools)
         assert.strictEqual(published[0].tools[0].inputSchema, result.tools[0].inputSchema)
+      })
+    })
+
+    describe('AI Guard', () => {
+      let client
+
+      beforeEach(() => {
+        aiguardMcp.enable()
+      })
+
+      afterEach(async () => {
+        aiguardMcp.disable()
+        await client?.close()
+        client = undefined
+      })
+
+      it('records the listed tools with the server of their stdio transport', async () => {
+        client = new sdk.Client({ name: 'test-client', version: '1.0.0' })
+        await client.connect(new sdk.StdioClientTransport({
+          command: process.execPath,
+          args: [path.join(__dirname, 'stdio-server.js'), '--token', 'raw'],
+          env: { MCP_SDK_DIR: sdk.sdkDir },
+        }))
+
+        const { tools } = await client.listTools()
+
+        const link = linkMcpTools(
+          [{ type: 'function', function: { name: 'srv__echo', parameters: tools[0].inputSchema } }],
+          tool => tool.function
+        )
+        // A script path or a token in the arguments of a node command is never sent.
+        assert.deepStrictEqual(link?.get('srv__echo'), {
+          server: {
+            managed_by: 'client',
+            transport: 'stdio',
+            command: path.basename(process.execPath).toLowerCase().replace(/\.exe$/, ''),
+          },
+          originalName: 'echo',
+        })
       })
     })
 

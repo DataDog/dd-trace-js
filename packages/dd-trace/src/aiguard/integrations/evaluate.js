@@ -6,8 +6,6 @@ const log = require('../../log')
  * @typedef {object} ConversationMcp The MCP data of one conversation.
  * @property {import('../../../../../index').aiguard.McpServer[]} [mcpServers] The MCP servers that the
  *   tool calls of the conversation reference.
- * @property {() => void} [onEvaluated] Runs when the evaluation of the conversation completes and no
- *   evaluation blocks, also for a verdict that does not block in monitor mode.
  */
 
 /**
@@ -30,27 +28,18 @@ function evaluate (interceptCtx, aiguard, conversations, opts, mcp) {
   const parentSpan = interceptCtx?.tracingContext?.currentStore?.span
   const evaluateOpts = parentSpan ? { ...opts, childOf: parentSpan } : opts
   const evaluations = []
-  let evaluatedCallbacks
 
   for (let i = 0; i < conversations.length; i++) {
     const messages = conversations[i]
     if (!messages?.length) continue
 
-    const conversationMcp = mcp?.[i]
-    if (conversationMcp?.onEvaluated) {
-      evaluatedCallbacks ??= []
-      evaluatedCallbacks[evaluations.length] = conversationMcp.onEvaluated
-    }
-    const mcpServers = conversationMcp?.mcpServers
+    const mcpServers = mcp?.[i]?.mcpServers
     evaluations.push(evaluateOne(aiguard, messages, mcpServers ? { ...evaluateOpts, mcpServers } : evaluateOpts))
   }
 
   if (evaluations.length === 0) return
 
-  return Promise.allSettled(evaluations).then(results => {
-    throwFirstBlock(results)
-    if (evaluatedCallbacks) runEvaluatedCallbacks(results, evaluatedCallbacks)
-  })
+  return Promise.allSettled(evaluations).then(throwFirstBlock)
 }
 
 /**
@@ -87,18 +76,6 @@ function throwFirstBlock (results) {
   }
 
   if (block) throw block
-}
-
-/**
- * Runs the callback of each evaluation that completed. It runs only when no evaluation blocked.
- *
- * @param {Array<{ status: string }>} results
- * @param {Array<(() => void)|undefined>} callbacks
- */
-function runEvaluatedCallbacks (results, callbacks) {
-  for (let i = 0; i < results.length; i++) {
-    if (results[i].status === 'fulfilled') callbacks[i]?.()
-  }
 }
 
 module.exports = { evaluate }

@@ -1,7 +1,6 @@
 'use strict'
 
-// Run with --expose-gc. It fails with a message when the AI Guard MCP records keep a client or a
-// transport alive.
+// Run with --expose-gc. It fails with a message when the AI Guard MCP records keep a transport alive.
 const assert = require('node:assert/strict')
 const { setImmediate } = require('node:timers/promises')
 
@@ -14,29 +13,22 @@ const { getChatCompletionsOutputEvaluations } = require('../../../src/aiguard/me
 const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
 
 /**
- * Lists a tool for a client, links a model request to it, and marks an evaluated model tool call.
- * The application keeps the schema and the trace, and drops the client and its transport.
+ * Lists a tool over a transport, and builds the evaluation of a model tool call linked to it. The
+ * application keeps the schema, and drops the transport.
  *
  * @param {{ type: string }} schema
- * @param {{ started: object[] }} trace
  */
-function useClient (schema, trace) {
-  const client = { name: 'closed client', buffer: Buffer.alloc(1024) }
+function useTransport (schema) {
   const transport = { name: 'closed transport', buffer: Buffer.alloc(1024) }
   listToolsResultChannel.publish({
-    client,
     transport,
     transportInfo: { type: 'streamable_http', url: 'https://mcp.example.com/mcp' },
     tools: [{ name: 'search', inputSchema: schema }],
   })
 
-  const root = { context: () => ({ _trace: trace }) }
-  const requestSpan = { context: () => ({ _trace: trace }) }
-  trace.started.push(root, requestSpan)
   const link = linkMcpTools(
     [{ type: 'function', function: { name: 'search', parameters: schema } }],
-    tool => tool.function,
-    { tracingContext: { currentStore: { span: requestSpan } } }
+    tool => tool.function
   )
   assert.ok(link, 'the request must link to the listed tool')
 
@@ -48,26 +40,23 @@ function useClient (schema, trace) {
       },
     }],
   }, link)
-  assert.ok(evaluation.onEvaluated, 'the evaluated output must get a mark')
-  evaluation.onEvaluated()
+  assert.ok(evaluation.mcpServers, 'the evaluated output must reference the listed server')
 
-  return { client: new WeakRef(client), transport: new WeakRef(transport) }
+  return new WeakRef(transport)
 }
 
 async function main () {
-  mcpIntegration.enable({ evaluate: () => Promise.resolve() }, true)
+  mcpIntegration.enable()
   const schema = { type: 'object' }
-  const trace = { started: [] }
-  const refs = useClient(schema, trace)
+  const transportRef = useTransport(schema)
 
   // Leave the job that created the WeakRef before the garbage collection.
   await setImmediate()
   assert.ok(global.gc, 'run the fixture with --expose-gc')
   global.gc()
 
-  assert.strictEqual(refs.client.deref(), undefined, 'the schema record and the mark must not keep the client')
-  assert.strictEqual(refs.transport.deref(), undefined, 'the schema record and the mark must not keep the transport')
-  assert.ok(schema && trace)
+  assert.strictEqual(transportRef.deref(), undefined, 'the schema record must not keep the transport')
+  assert.ok(schema)
   mcpIntegration.disable()
 }
 
