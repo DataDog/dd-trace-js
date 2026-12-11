@@ -1,17 +1,17 @@
 'use strict'
 
-const fs = require('node:fs')
 const { hostname: getHostname } = require('node:os')
 const URL = require('url').URL
 
 const { version: tracerVersion } = require('../../../../../package.json')
+const getConfig = require('../../config')
 const { EMPTY_EFD_RETRY_POLICY, createEfdRetryPolicy } = require('../efd-retry-policy')
 const {
   getDynamicAtrBuckets,
   isDynamicAtrEnabled,
 } = require('../dynamic-atr-retries')
 const { getLibraryConfiguration: getLibraryConfigurationRequest } = require('../requests/get-library-configuration')
-const { getCachePath, withCache, writeToCache } = require('../requests/fs-cache')
+const { withCache, writeToCache } = require('../requests/fs-cache')
 const { getSkippableSuites: getSkippableSuitesRequest } = require('../intelligent-test-runner/get-skippable-suites')
 const { getKnownTests: getKnownTestsRequest } = require('../early-flake-detection/get-known-tests')
 const { getTestManagementTests: getTestManagementTestsRequest } =
@@ -35,7 +35,12 @@ const {
   FINAL_FLUSH_FALLBACK_DELAY,
   FINAL_FLUSH_TIMEOUT,
 } = require('../final-flush')
-const { incrementCountMetric, recordDynamicAtrRetries, TELEMETRY_ENDPOINT_PAYLOAD_DROPPED } = require('../telemetry')
+const {
+  incrementCountMetric,
+  recordDynamicAtrRetries,
+  TELEMETRY_ENDPOINT_PAYLOAD_DROPPED,
+  TELEMETRY_GIT_REQUESTS_SETTINGS_RESPONSE,
+} = require('../telemetry')
 const { sendGitMetadata: sendGitMetadataRequest } = require('./git/git_metadata')
 const buildSettingsCacheKey = require('./settings-cache-key')
 
@@ -209,6 +214,7 @@ class CiVisibilityExporter extends BufferingExporter {
   #pendingMediaUploads = new Set()
   #mediaFlushWaiters = new Set()
   #deferredTestSuiteSpans = new Map()
+  #inFlightSettingsRecovery = new Map()
   #gitUploadTimeoutId
   #gitHistoryReadyPromise
   #resolveGitHistoryReady
@@ -398,54 +404,94 @@ class CiVisibilityExporter extends BufferingExporter {
       //   - Filesystem cache hit: no upload was started in this process, so `_applyCachedSettings`
       //     resolves the git promise locally (starting an upload only if the cached config still
       //     requires git and we lack valid cached skippable suites).
-      let liveFetchStarted = false
       const fsCacheKey = buildSettingsCacheKey(configuration)
       const fetchSettings = (activeCacheKey, done) => {
-        liveFetchStarted = true
         this._fetchLibraryConfigurationFromBackend(configuration, repositoryUrl, activeCacheKey, done)
       }
-      let corruptCacheRetries = 0
-      const applySettings = (err, libraryConfig) => {
+      const applySettings = (err, libraryConfig, liveFetchOwner) => {
         /**
          * **Important**: this._libraryConfig remains empty in testing frameworks
          * where the tests run in a subprocess, like Jest,
          * because `getLibraryConfiguration` is called only once in the main process.
          */
         if (err) {
+          if (libraryConfig?.requireGit && liveFetchOwner && liveFetchOwner !== this) {
+            return this.#recoverSettingsAfterRemoteGitFailure(fsCacheKey, fetchSettings, applySettings)
+          }
           return callback(err, {})
         }
-        if (liveFetchStarted) {
-          // Live fetch: the git upload was already started and resolves
-          // `_gitUploadPromise` itself. Do not call `_resolveGit()`.
+        if (liveFetchOwner === this) {
+          // Live fetch (including coalesced calls on this exporter): the git upload was already
+          // started and resolves `_gitUploadPromise` itself. Do not call `_resolveGit()`.
           writeSettingsToCache(libraryConfig)
           this._libraryConfig = this.filterConfiguration(libraryConfig)
           this._recordDynamicAtrTelemetry()
           return callback(null, this._libraryConfig)
         }
-        // Filesystem cache hit: no git upload was started in this process.
+        // Filesystem cache hit (or coalesced onto another exporter's live fetch):
+        // no git upload was started on this exporter yet.
         if (!isValidCachedSettings(libraryConfig)) {
-          // A syntactically valid cache file with an invalid settings payload is corrupt.
-          // Settings never writes such a value, so this is external corruption. Remove the
-          // file and fall back to the backend so we never serve a garbage config that would
-          // crash filterConfiguration or silently disable every feature.
-          try {
-            fs.unlinkSync(getCachePath(fsCacheKey))
-          } catch (err) {
-            if (err.code !== 'ENOENT') {
-              return fetchSettings(null, applySettings)
-            }
-          }
-          if (corruptCacheRetries >= 1) {
-            return fetchSettings(null, applySettings)
-          }
-          corruptCacheRetries++
-          liveFetchStarted = false
-          return withCache(fsCacheKey, fetchSettings, applySettings, SETTINGS_CACHE_TTL_MS)
+          return fetchSettings(null, applySettings)
         }
-        this._applyCachedSettings(libraryConfig, configuration, repositoryUrl, true, callback)
+        const shouldRecordSettingsTelemetry = liveFetchOwner === undefined
+        this._applyCachedSettings(
+          libraryConfig,
+          configuration,
+          repositoryUrl,
+          true,
+          callback,
+          shouldRecordSettingsTelemetry
+        )
       }
-      withCache(fsCacheKey, fetchSettings, applySettings, SETTINGS_CACHE_TTL_MS)
+      if (!configuration.isEvpProxy && getConfig().DD_API_KEY === undefined) {
+        return fetchSettings(null, applySettings)
+      }
+      const existingRecovery = this.#inFlightSettingsRecovery.get(fsCacheKey)
+      if (existingRecovery) {
+        existingRecovery.push(applySettings)
+        return
+      }
+      withCache(fsCacheKey, fetchSettings, applySettings, SETTINGS_CACHE_TTL_MS, isValidCachedSettings)
     })
+  }
+
+  /**
+   * Coalesces same-exporter recovery fetches when another exporter's shared `require_git`
+   * settings fetch fails at the Git upload step, avoiding duplicate Git uploads on `this`.
+   *
+   * @param {string} fsCacheKey
+   * @param {(cacheKey: string | null, done: Function) => void} fetchSettings
+   * @param {Function} applySettings
+   */
+  #recoverSettingsAfterRemoteGitFailure (fsCacheKey, fetchSettings, applySettings) {
+    const existingWaiters = this.#inFlightSettingsRecovery.get(fsCacheKey)
+    if (existingWaiters) {
+      existingWaiters.push(applySettings)
+      return
+    }
+    const waiters = [applySettings]
+    this.#inFlightSettingsRecovery.set(fsCacheKey, waiters)
+    let settled = false
+    const onRecoveryDone = (err, libraryConfig, liveFetchOwner) => {
+      if (settled) return
+      settled = true
+      this.#inFlightSettingsRecovery.delete(fsCacheKey)
+      let firstError
+      for (const waiter of waiters) {
+        try {
+          waiter(err, libraryConfig, liveFetchOwner)
+        } catch (waiterErr) {
+          if (firstError === undefined) firstError = waiterErr
+        }
+      }
+      if (firstError !== undefined) throw firstError
+    }
+    try {
+      fetchSettings(null, onRecoveryDone)
+    } catch (syncErr) {
+      if (settled) throw syncErr
+      onRecoveryDone(syncErr, undefined, this)
+    }
   }
 
   /**
@@ -458,8 +504,23 @@ class CiVisibilityExporter extends BufferingExporter {
    * @param {string} repositoryUrl - Repository URL for git metadata upload.
    * @param {boolean} isFilesystemCache - Whether settings came from the cross-process cache.
    * @param {Function} callback - Completion callback.
+   * @param {boolean} [shouldRecordSettingsTelemetry] - Whether to record settings-response telemetry.
    */
-  _applyCachedSettings (settings, configuration, repositoryUrl, isFilesystemCache, callback) {
+  _applyCachedSettings (
+    settings,
+    configuration,
+    repositoryUrl,
+    isFilesystemCache,
+    callback,
+    shouldRecordSettingsTelemetry = isFilesystemCache
+  ) {
+    if (shouldRecordSettingsTelemetry) {
+      try {
+        incrementCountMetric(TELEMETRY_GIT_REQUESTS_SETTINGS_RESPONSE, settings)
+      } catch (err) {
+        log.debug('Failed to record cached settings telemetry: %s', err?.message || err)
+      }
+    }
     writeSettingsToCache(settings)
     this._libraryConfig = this.filterConfiguration(settings)
     this._recordDynamicAtrTelemetry()
@@ -494,13 +555,13 @@ class CiVisibilityExporter extends BufferingExporter {
       // skippable path's `_gitUploadPromise` await behave identically to the uncached flow.
       this._libraryConfig = this.filterConfiguration(libraryConfig)
       if (err) {
-        return done(err, libraryConfig)
+        return done(err, libraryConfig, this)
       }
       if (libraryConfig?.requireGit) {
         // If the backend requires git, wait for the upload to finish and request settings again
         this._gitUploadPromise.then(gitUploadError => {
           if (gitUploadError) {
-            return done(gitUploadError, libraryConfig)
+            return done(gitUploadError, libraryConfig, this)
           }
           getLibraryConfigurationRequest(configuration, (finalErr, finalLibraryConfig) => {
             if (finalErr) {
@@ -508,15 +569,15 @@ class CiVisibilityExporter extends BufferingExporter {
               // (failed) response so stale phase-1 feature flags don't stay installed.
               // On error `finalLibraryConfig` is undefined, so this resolves to empty settings.
               this._libraryConfig = this.filterConfiguration(finalLibraryConfig)
-              return done(finalErr, finalLibraryConfig)
+              return done(finalErr, finalLibraryConfig, this)
             }
             writeToCache(cacheKey, finalLibraryConfig)
-            done(null, finalLibraryConfig)
+            done(null, finalLibraryConfig, this)
           })
         })
       } else {
         writeToCache(cacheKey, libraryConfig)
-        done(null, libraryConfig)
+        done(null, libraryConfig, this)
       }
     })
   }
