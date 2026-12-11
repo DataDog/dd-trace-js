@@ -21,8 +21,6 @@ let enabled
  * @returns {import('./targets').RewriteTarget|undefined}
  */
 function getScaRewriteTarget (filename) {
-  if (targets.size === 0) return
-
   const nodeModulesIndex = filename.lastIndexOf(NODE_MODULES)
   if (nodeModulesIndex === -1) return
 
