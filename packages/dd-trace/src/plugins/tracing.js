@@ -20,7 +20,7 @@ class TracingPlugin extends Plugin {
   }
 
   get activeSpan () {
-    const store = /** @type {{ span?: import('../../../..').Span }} */ (legacyStorage.getStore())
+    const store = /** @type {{ span?: import('../../../..').Span }} */ (legacyStorage.getActivation())
 
     return store?.span
   }
