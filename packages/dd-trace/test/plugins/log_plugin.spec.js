@@ -63,18 +63,17 @@ describe('LogPlugin', () => {
   })
 
   it('should include trace_id and span_id when a span is active', () => {
-    const span = tracer.startSpan('test')
+    storage('legacy').run({ dataStreamsContext: { hash: 1n } }, () => {
+      const span = tracer.startSpan('test')
+      tracer.scope().activate(span, () => {
+        const data = { message: {} }
+        testLogChannel.publish(data)
+        const { message } = data
 
-    storage('legacy').run({ span }, () => {
-      const data = { message: {} }
-      testLogChannel.publish(data)
-      const { message } = data
-
-      assertObjectContains(message.dd, config)
-
-      // Should have trace/span data when a span is active
-      assert.strictEqual(message.dd.trace_id, span.context().toTraceId(true))
-      assert.strictEqual(message.dd.span_id, span.context().toSpanId())
+        assertObjectContains(message.dd, config)
+        assert.strictEqual(message.dd.trace_id, span.context().toTraceId(true))
+        assert.strictEqual(message.dd.span_id, span.context().toSpanId())
+      })
     })
   })
 
