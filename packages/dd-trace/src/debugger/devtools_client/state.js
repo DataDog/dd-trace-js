@@ -1,7 +1,7 @@
 'use strict'
 
 const { posix } = require('path')
-const { normalize } = /** @type {{ normalize: (path: string) => string }} */ (
+const { computeSourceURL } = /** @type {{ computeSourceURL: (root: unknown, source: string) => string }} */ (
   require('../../../../../vendor/dist/source-map/lib/util')
 )
 const { decodeFileUrl, safeDecodeURIComponent } = require('../../util')
@@ -205,16 +205,15 @@ session.on('Debugger.scriptParsed', ({ params }) => {
         sourceMapURL: params.sourceMapURL,
       })
       const dir = safeDecodeURIComponent(posix.dirname(new URL(params.url).pathname))
-      let sources
+      let maps
       try {
         const map = loadSourceMapSync(params.url, params.sourceMapURL)
         // An index map, such as the ones Turbopack writes, has no sources of its own. Each of its sections holds a
         // regular map, and the `source-map` dependency looks up a source in each of these maps in turn.
-        const sourceLists = map.sections == null ? [map.sources] : map.sections.map((section) => section?.map?.sources)
-        if (!sourceLists.every(Array.isArray)) {
+        maps = map.sections == null ? [map] : map.sections.map((section) => section?.map)
+        if (!maps.every((regularMap) => Array.isArray(regularMap?.sources))) {
           throw new TypeError('Source map has neither sources nor sections that each have a map with sources')
         }
-        sources = sourceLists.flat()
       } catch (err) {
         if (typeof params.sourceMapURL === 'string' && params.sourceMapURL.startsWith('data:')) {
           log.error('[debugger:devtools_client] could not load inline source map for "%s"', params.url, err)
@@ -225,35 +224,39 @@ session.on('Debugger.scriptParsed', ({ params }) => {
         return
       }
       const { url, scriptId, sourceMapURL } = params
-      for (const source of sources) {
-        // A source is `null` when it's unknown, such as for code a bundler generated
-        if (typeof source !== 'string') continue
-        // TODO: Take source map `sourceRoot` into account?
-        const script = {
-          // Lowercase file paths once here, rather than on every probe lookup
-          filePath: `file://${resolveSource(dir, source)}`.toLowerCase(),
-          decoded: false,
-          url,
-          scriptId,
-          sourceMapURL,
-          // The source url provided by V8 unfortunately doesn't always match the source url used internally in the
-          // `source-map` dependency. Both read the same source maps, but the `source-map` dependency iterates over all
-          // the `sources` and normalize them using an internal `normalize` function. If these two strings don't match,
-          // the `source-map` dependency will not be able to find the generated position. Below we use the same
-          // internal `normalize` function, to ensure compatibility.
-          // TODO: Consider swapping out the `source-map` dependency for something better so we don't have to do this.
-          source: normalize(source),
-        }
-        loadedScripts.push(script)
-        // Some bundlers, such as Turbopack, percent-encode sources. Others, such as webpack, write them as is. Match
-        // both, but prefer the literal path when the two tie.
-        const decodedSource = decodeFileUrl(source)
-        if (decodedSource !== source) {
-          loadedScripts.push({
-            ...script,
-            filePath: `file://${resolveSource(dir, decodedSource)}`.toLowerCase(),
-            decoded: true,
-          })
+      for (const { sources, sourceRoot } of maps) {
+        // ECMA-426 prefixes each source with the root of its map, followed by a `/` if the root has none. Like the
+        // `source-map` dependency, ignore an empty root, which the TypeScript compiler writes by default.
+        let prefix = sourceRoot || ''
+        if (prefix !== '' && !prefix.endsWith('/')) prefix += '/'
+        for (const source of sources) {
+          // A source is `null` when it's unknown, such as for code a bundler generated
+          if (typeof source !== 'string') continue
+          const rootedSource = prefix + source
+          const script = {
+            // Lowercase file paths once here, rather than on every probe lookup
+            filePath: `file://${resolveSource(dir, rootedSource)}`.toLowerCase(),
+            decoded: false,
+            url,
+            scriptId,
+            sourceMapURL,
+            // The `source-map` dependency finds a source by comparing it to the sources of each map, which it prefixes
+            // with the map's root and normalizes with internal functions. Pass it a source prepared the same way, so
+            // it can tell apart sources that only differ in the roots of their sections.
+            // TODO: Consider swapping out the `source-map` dependency for something better so we don't have to do this.
+            source: computeSourceURL(sourceRoot, source),
+          }
+          loadedScripts.push(script)
+          // Some bundlers, such as Turbopack, percent-encode sources. Others, such as webpack, write them as is. Match
+          // both, but prefer the literal path when the two tie.
+          const decodedSource = decodeFileUrl(rootedSource)
+          if (decodedSource !== rootedSource) {
+            loadedScripts.push({
+              ...script,
+              filePath: `file://${resolveSource(dir, decodedSource)}`.toLowerCase(),
+              decoded: true,
+            })
+          }
         }
       }
     } else {

@@ -595,6 +595,91 @@ describe('findScriptFromPartialPath', function () {
     })
   })
 
+  describe('source roots', function () {
+    /**
+     * Create a state instance that has loaded the given scripts and reads their source maps.
+     *
+     * @param {object[]} scripts - The `Debugger.scriptParsed` event parameters of each script
+     * @returns {object} - The state module
+     */
+    function createState (scripts) {
+      return proxyquire('../../../src/debugger/devtools_client/state', {
+        './session': {
+          '@noCallThru': true,
+          on (event, listener) {
+            if (event === 'Debugger.scriptParsed') {
+              for (const params of scripts) listener({ params })
+            }
+          },
+          emit () {},
+        },
+      })
+    }
+
+    it('should match a source by its path under the root of its map', function () {
+      const url = 'file:///app/dist/index.js'
+      const sourceMapURL = inlineSourceMap({
+        version: 3,
+        sourceRoot: '../src',
+        sources: ['index.ts'],
+        names: [],
+        mappings: 'AAAA',
+      })
+      const state = createState([
+        { scriptId: 'script-id', url, sourceMapURL },
+        // Without the root, this script would match more of the path than the source does
+        { scriptId: 'decoy', url: 'file:///app/node_modules/x/src/index.ts' },
+      ])
+
+      assert.deepStrictEqual(state.findScriptFromPartialPath('app/src/index.ts'), {
+        url,
+        scriptId: 'script-id',
+        sourceMapURL,
+        source: '../src/index.ts',
+      })
+    })
+
+    it('should match a source under a percent-encoded root by its decoded path', function () {
+      const sourceMapURL = inlineSourceMap({
+        version: 3,
+        sourceRoot: '../src/app/%5Bid%5D/',
+        sources: ['page.tsx'],
+        names: [],
+        mappings: 'AAAA',
+      })
+      const state = createState([
+        { scriptId: 'script-id', url: 'file:///app/dist/chunk.js', sourceMapURL },
+        { scriptId: 'decoy', url: 'file:///page.tsx' },
+      ])
+
+      assert.strictEqual(state.findScriptFromPartialPath('src/app/[id]/page.tsx')?.scriptId, 'script-id')
+    })
+
+    it('should tell apart sources that only differ in the roots of their sections', async function () {
+      const url = 'file:///app/chunk.js'
+      const sourceMapURL = inlineSourceMap({
+        version: 3,
+        sections: [
+          section(['index.ts'], 0, { sourceRoot: 'first' }),
+          section(['index.ts'], 10, { sourceRoot: 'second/' }),
+        ],
+      })
+      const state = createState([{ scriptId: 'script-id', url, sourceMapURL }])
+      const paths = ['first/index.ts', 'second/index.ts']
+      const sources = paths.map((path) => state.findScriptFromPartialPath(path).source)
+
+      assert.deepStrictEqual(sources, paths)
+      // Line 2 of each source is on line 2 of its section
+      const positions = await Promise.all(sources.map((source) => {
+        return sourceMaps.getGeneratedPosition(url, source, 2, sourceMapURL)
+      }))
+      assert.deepStrictEqual(positions, [
+        { line: 2, column: 0, lastColumn: null },
+        { line: 12, column: 0, lastColumn: null },
+      ])
+    })
+  })
+
   describe('should abort if the path is', function () {
     it('unknown', testPathNoMatch('this/path/does/not/exist.js'))
 
