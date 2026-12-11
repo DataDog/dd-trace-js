@@ -4887,6 +4887,12 @@ declare namespace tracer {
       expectedOutput?: JSONType
 
       /**
+       * The intent that the agent gave for an MCP server tool call.
+       * Change it to redact it, or delete it or set it to `undefined` to omit it.
+       */
+      intent?: string
+
+      /**
        * Get a tag from the span.
        * @param key The key of the tag to get.
        * @returns The value of the tag, or `undefined` if the tag does not exist.
