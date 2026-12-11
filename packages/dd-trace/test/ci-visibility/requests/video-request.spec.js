@@ -217,8 +217,7 @@ describe('ci-visibility/requests/video-request', () => {
     sinon.assert.calledOnceWithExactly(
       getHttpsProxyAgent,
       requestOptions,
-      directAgent,
-      true
+      directAgent
     )
     assert.strictEqual(requestOptions.agent, proxyAgent)
     req.emit('error', new Error('stop'))

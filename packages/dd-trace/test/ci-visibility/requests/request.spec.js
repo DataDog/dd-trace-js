@@ -52,7 +52,7 @@ describe('ci-visibility/requests/request', () => {
       sinon.assert.calledOnceWithExactly(getHttpsProxyAgent, sinon.match({
         ...options,
         headers: sinon.match.object,
-      }), httpsAgent, true)
+      }), httpsAgent)
       done(error)
     })
   })

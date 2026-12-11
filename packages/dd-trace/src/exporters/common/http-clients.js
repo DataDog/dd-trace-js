@@ -20,12 +20,15 @@ function captureHttpClients () {
 
 /**
  * Returns the client Test Optimization sends with for the given protocol: the captured one once Test Optimization
- * starts, and the live module before that.
+ * starts, and the live module before that or while global-agent runs.
  *
  * @param {string | undefined} protocol
  * @returns {{ request: typeof http.request }}
  */
 function getHttpClient (protocol) {
+  // global-agent routes egress through a proxy by patching these functions, and no marker tells its patch apart from
+  // a mock's, so requests keep going through the patched functions while it runs.
+  if (globalThis.GLOBAL_AGENT) return protocol === 'https:' ? https : http
   return protocol === 'https:' ? httpsClient ?? https : httpClient ?? http
 }
 

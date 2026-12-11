@@ -6,7 +6,7 @@ const { storage } = require('../../../../datadog-core')
 const log = require('../../log')
 const { getHttpClient } = require('../../exporters/common/http-clients')
 const { markEndpointReached } = require('../../exporters/common/retry')
-const { applyGlobalAgentHttpProxy, getHttpsProxyAgent } = require('../../exporters/common/proxy')
+const { getHttpsProxyAgent } = require('../../exporters/common/proxy')
 const { isLoopbackHost, parseUrl } = require('../../exporters/common/url')
 
 const legacyStorage = storage('legacy')
@@ -130,9 +130,7 @@ function getRequestOptions (options) {
     delete requestOptions.headers['DD-API-KEY']
   }
   if (hasApiKey && requestOptions.protocol === 'https:') {
-    requestOptions.agent = getHttpsProxyAgent(requestOptions, requestOptions.agent, true)
-  } else if (requestOptions.protocol !== 'https:') {
-    applyGlobalAgentHttpProxy(requestOptions)
+    requestOptions.agent = getHttpsProxyAgent(requestOptions, requestOptions.agent)
   }
 
   delete requestOptions.deadline
