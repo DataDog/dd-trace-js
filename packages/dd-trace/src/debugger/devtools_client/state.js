@@ -51,7 +51,6 @@ module.exports = {
   findScriptFromPartialPath (path) {
     if (!path) return null // This shouldn't happen, but better safe than sorry
 
-    // Script file paths are decoded, so a probe given as a file URL has to be decoded too
     if (path.startsWith('file:')) path = decodeFileUrl(path)
     path = path.toLowerCase()
 
