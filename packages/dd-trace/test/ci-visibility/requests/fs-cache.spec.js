@@ -550,6 +550,94 @@ describe('ci-visibility requests fs-cache', () => {
       sinon.assert.calledOnceWithMatch(fetchFn, null)
     })
 
+    it('enforces the wait deadline via native monotonic clock even when performance.now is frozen', async () => {
+      const clock = sinon.useFakeTimers({ now: 6_500_000, toFake: ['setTimeout', 'Date'] })
+      sinon.stub(performance, 'now').returns(1000)
+
+      let monoMs = 10_000
+      const isolated = loadFreshFsCache({
+        '../telemetry': { monotonicNow: () => monoMs },
+      })
+      const key = uniqueKey('frozen-perf')
+      const lockPath = isolated.getLockPath(key)
+      fs.writeFileSync(lockPath, JSON.stringify({ token: 'peer', timestamp: Date.now() }), 'utf8')
+
+      const fetchFn = sinon.spy((activeKey, done) => done(null, 'native-timeout'))
+      const resultPromise = new Promise((resolve, reject) => {
+        isolated.withCache(key, fetchFn, (err, res) => (err ? reject(err) : resolve(res)))
+      })
+
+      // Last accepted before deadline (119_999ms elapsed on native clock while performance.now is frozen)
+      monoMs += 119_999
+      fs.writeFileSync(lockPath, JSON.stringify({ token: 'peer', timestamp: Date.now() }), 'utf8')
+      await clock.tickAsync(25)
+      assert.strictEqual(fetchFn.callCount, 0)
+
+      // First rejected at deadline (120_000ms elapsed on native clock)
+      monoMs += 1
+      await clock.tickAsync(1)
+      assert.strictEqual(await resultPromise, 'native-timeout')
+      sinon.assert.calledOnceWithMatch(fetchFn, null)
+    })
+
+    it('retries transient unreadable lock errors up to the bound and fails open without unlinking', async () => {
+      const clock = sinon.useFakeTimers({ now: 6_800_000 })
+      const realReadFileSync = fs.readFileSync
+
+      // Transient case: 3 consecutive EACCES polls recover when cache appears on poll 4
+      const transientKey = uniqueKey('unreadable-transient')
+      const transientLockPath = getLockPath(transientKey)
+      fs.writeFileSync(transientLockPath, JSON.stringify({ token: 'peer', timestamp: Date.now() }), 'utf8')
+
+      let transientReadErrors = 0
+      const transientReadStub = sinon.stub(fs, 'readFileSync').callsFake((filePath, ...args) => {
+        if (filePath === transientLockPath && transientReadErrors < 3) {
+          transientReadErrors++
+          throw Object.assign(new Error('sharing violation'), { code: 'EACCES' })
+        }
+        return realReadFileSync(filePath, ...args)
+      })
+
+      const transientFetch = sinon.spy((activeKey, done) => done(null, 'should-not-bypass'))
+      const transientPromise = new Promise((resolve, reject) => {
+        withCache(transientKey, transientFetch, (err, res) => (err ? reject(err) : resolve(res)))
+      })
+
+      // Advance past the 3 transient unreadable polls (~25 + 50 + 100ms)
+      await clock.tickAsync(175)
+      assert.strictEqual(transientReadErrors, 3)
+      assert.strictEqual(transientFetch.callCount, 0)
+
+      writeToCache(transientKey, 'recovered-after-transient')
+      await clock.tickAsync(250)
+      assert.strictEqual(await transientPromise, 'recovered-after-transient')
+      assert.strictEqual(transientFetch.callCount, 0)
+      transientReadStub.restore()
+
+      // Persistent case: 4th consecutive EACCES fails open promptly without unlinking the lock
+      const persistentKey = uniqueKey('unreadable-persistent')
+      const persistentLockPath = getLockPath(persistentKey)
+      fs.writeFileSync(persistentLockPath, JSON.stringify({ token: 'peer', timestamp: Date.now() }), 'utf8')
+
+      const persistentReadStub = sinon.stub(fs, 'readFileSync').callsFake((filePath, ...args) => {
+        if (filePath === persistentLockPath) {
+          throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
+        }
+        return realReadFileSync(filePath, ...args)
+      })
+
+      const persistentFetch = sinon.spy((activeKey, done) => done(null, 'failed-open'))
+      const persistentPromise = new Promise((resolve, reject) => {
+        withCache(persistentKey, persistentFetch, (err, res) => (err ? reject(err) : resolve(res)))
+      })
+
+      await clock.tickAsync(250)
+      assert.strictEqual(await persistentPromise, 'failed-open')
+      sinon.assert.calledOnceWithMatch(persistentFetch, null)
+      assert.strictEqual(fs.existsSync(persistentLockPath), true)
+      persistentReadStub.restore()
+    })
+
     it('cleans up locks on synchronous fetchFn throws while propagating throws from done', () => {
       const key = uniqueKey('sync-throw')
       const lockPath = getLockPath(key)

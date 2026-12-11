@@ -10,6 +10,7 @@ const { version: tracerVersion } = require('../../../../../package.json')
 const getConfig = require('../../config')
 const { getEnvironmentVariable } = require('../../config/helper')
 const log = require('../../log')
+const { monotonicNow } = require('../telemetry')
 
 const CACHE_DIR_PREFIX = 'dd-trace-test-opt-cache'
 const CACHE_TTL_MS = 30 * 60 * 1000 // 30 minutes
@@ -18,6 +19,7 @@ const CACHE_LOCK_TIMEOUT_MS = 120_000 // 2 minutes
 const CACHE_LOCK_HEARTBEAT_MS = 30_000 // 30 seconds
 const CACHE_WAIT_TIMEOUT_MS = CACHE_LOCK_TIMEOUT_MS
 const MAX_CLOCK_SKEW_MS = 5000
+const MAX_UNREADABLE_LOCK_RETRIES = 3
 const PRUNE_INTERVAL_MS = 5 * 60 * 1000
 const MAX_CACHE_FILE_AGE_MS = 2 * CACHE_TTL_MS
 const MAX_TMP_FILE_AGE_MS = 5 * 60 * 1000
@@ -36,10 +38,25 @@ const inFlightRequests = new Map()
 /** @type {Map<string, { lockPath: string, token: string }>} */
 const activeLocks = new Map()
 let exitCleanupRegistered = false
-let lastPruneTimeMs
+let lastPrunePerfMs
+let lastPruneMonoMs
 
 function isCacheEnabled () {
   return getConfig().DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE
+}
+
+/**
+ * Returns elapsed monotonic milliseconds since `(startPerfMs, startMonoMs)`.
+ * Combines `performance.now()` (for fake-timer tests) with native `monotonicNow()`
+ * so deadlines still expire if customer fake timers freeze `performance.now()`.
+ *
+ * @param {number} startPerfMs
+ * @param {number} startMonoMs
+ */
+function getMonotonicElapsedMs (startPerfMs, startMonoMs) {
+  const perfElapsed = performance.now() - startPerfMs
+  const monoElapsed = monotonicNow() - startMonoMs
+  return Math.max(0, Number.isFinite(perfElapsed) ? perfElapsed : 0, monoElapsed)
 }
 
 /**
@@ -235,11 +252,11 @@ function renameAtomic (src, dest) {
  * @param {string} [excludeBasename]
  */
 function pruneCacheDir (dir, excludeBasename) {
-  const nowMono = performance.now()
-  if (lastPruneTimeMs !== undefined && nowMono >= lastPruneTimeMs && nowMono - lastPruneTimeMs < PRUNE_INTERVAL_MS) {
+  if (lastPrunePerfMs !== undefined && getMonotonicElapsedMs(lastPrunePerfMs, lastPruneMonoMs) < PRUNE_INTERVAL_MS) {
     return
   }
-  lastPruneTimeMs = nowMono
+  lastPrunePerfMs = performance.now()
+  lastPruneMonoMs = monotonicNow()
 
   try {
     const entries = fs.readdirSync(dir)
@@ -481,7 +498,7 @@ function startLockHeartbeat (cacheKey, lockPath, token) {
 
 /**
  * @param {string} lockPath
- * @returns {'missing' | 'active' | 'stale'}
+ * @returns {'missing' | 'active' | 'unreadable' | 'stale'}
  */
 function inspectLockFile (lockPath) {
   let content
@@ -489,7 +506,7 @@ function inspectLockFile (lockPath) {
     content = fs.readFileSync(lockPath, 'utf8')
   } catch (err) {
     if (err.code === 'ENOENT') return 'missing'
-    return TRANSIENT_FS_CODES.has(err.code) ? 'active' : 'stale'
+    return TRANSIENT_FS_CODES.has(err.code) ? 'unreadable' : 'stale'
   }
 
   const now = Date.now()
@@ -502,7 +519,7 @@ function inspectLockFile (lockPath) {
         if (stats.mtimeMs <= now + MAX_CLOCK_SKEW_MS && now - stats.mtimeMs < MAX_CLOCK_SKEW_MS) return 'active'
       } catch (err) {
         if (err.code === 'ENOENT') return 'missing'
-        if (TRANSIENT_FS_CODES.has(err.code)) return 'active'
+        if (TRANSIENT_FS_CODES.has(err.code)) return 'unreadable'
       }
     }
     return 'stale'
@@ -558,11 +575,13 @@ function runFetch (cacheKey, fetchFn, done, onSettled) {
  * @param {(data: unknown) => boolean} [validate]
  */
 function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) {
-  const waitDeadline = performance.now() + CACHE_WAIT_TIMEOUT_MS
+  const startPerfMs = performance.now()
+  const startMonoMs = monotonicNow()
   let attempt = 0
+  let unreadableCount = 0
 
   const scheduleNextPoll = () => {
-    const remainingMs = waitDeadline - performance.now()
+    const remainingMs = CACHE_WAIT_TIMEOUT_MS - getMonotonicElapsedMs(startPerfMs, startMonoMs)
     if (remainingMs <= 0) {
       log.debug('%s cache wait timed out after %d ms, bypassing cache', cacheKey, CACHE_WAIT_TIMEOUT_MS)
       return runFetch(null, fetchFn, done)
@@ -573,12 +592,21 @@ function waitForCache (cacheKey, lockPath, fetchFn, done, cacheTtlMs, validate) 
   const poll = () => {
     const cached = readFromCache(cacheKey, cacheTtlMs, validate)
     if (cached) return done(null, cached.data)
-    if (performance.now() >= waitDeadline) {
+    if (getMonotonicElapsedMs(startPerfMs, startMonoMs) >= CACHE_WAIT_TIMEOUT_MS) {
       log.debug('%s cache wait timed out after %d ms, bypassing cache', cacheKey, CACHE_WAIT_TIMEOUT_MS)
       return runFetch(null, fetchFn, done)
     }
 
     const lockState = inspectLockFile(lockPath)
+    if (lockState === 'unreadable') {
+      if (++unreadableCount > MAX_UNREADABLE_LOCK_RETRIES) {
+        log.debug('%s lock remained unreadable, bypassing cache', cacheKey)
+        return runFetch(null, fetchFn, done)
+      }
+      return scheduleNextPoll()
+    }
+    unreadableCount = 0
+
     if (lockState === 'missing') {
       const cachedAfterRelease = readFromCache(cacheKey, cacheTtlMs, validate)
       if (cachedAfterRelease) return done(null, cachedAfterRelease.data)
