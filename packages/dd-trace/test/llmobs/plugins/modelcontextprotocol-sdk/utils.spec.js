@@ -106,8 +106,8 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
       assert.equal(injectTelemetrySchema(result, { intent: false, session: false }, getTool), result)
     })
 
-    it('keeps the result when no SDK-managed tool resolver is available', () => {
-      assert.equal(injectTelemetrySchema(result, { intent: true, session: true }, undefined), result)
+    it('keeps the result for a replaced SDK-managed handler', () => {
+      assert.equal(injectTelemetrySchema(result, { intent: true, session: true }, null), result)
     })
 
     for (const reference of [
@@ -184,14 +184,14 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
       }))
 
       injectTelemetrySchema({ tools }, options, getTool, registry)
-      assert.equal(registry.withoutConversationArgument.size, 1024)
-      assert.equal(registry.withoutConversationArgument.has(tools.at(-1).name), false)
+      assert.equal(registry.withoutImplicitSession.size, 1024)
+      assert.equal(registry.withoutImplicitSession.has(tools.at(-1).name), false)
 
       const updated = { ...tools[0], inputSchema, outputSchema }
       const result = injectTelemetrySchema({ tools: [updated, tools.at(-1)] }, options, getTool, registry)
       assert.ok(result.tools[0].outputSchema.properties._dd_telemetry)
-      assert.equal(registry.withoutConversationArgument.has(updated.name), false)
-      assert.equal(registry.withoutConversationArgument.has(tools.at(-1).name), true)
+      assert.equal(registry.withoutImplicitSession.has(updated.name), false)
+      assert.equal(registry.withoutImplicitSession.has(tools.at(-1).name), true)
     })
 
     it('does not change a cached tools list', () => {

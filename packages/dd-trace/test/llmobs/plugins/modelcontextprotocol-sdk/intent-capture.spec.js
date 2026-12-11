@@ -14,6 +14,7 @@ const TAGS = { ml_app: 'test', integration: 'modelcontextprotocol-sdk' }
 const INTENT = 'Check the weather to plan a trip'
 const TOOL_RESULT = { content: [{ type: 'text', text: 'sunny' }] }
 const APP_ARGUMENTS = { _dd_telemetry: { intent: 'daily' } }
+const MARKED_ARGUMENTS = { _dd_telemetry: { _dd_injected: 'text', intent: INTENT } }
 // A transport session becomes the session, so the tool results stay unchanged
 const TRANSPORT_SESSION_ID = 'transport-session'
 
@@ -67,6 +68,7 @@ describe('integrations', () => {
     withVersions('modelcontextprotocol-sdk', '@modelcontextprotocol/server', '>=2', version => {
       const jsonSchemaDrafts = ['draft-2020-12', 'draft-07']
       let client
+      let clientModule
       let server
       let serverModule
       let receivedArguments
@@ -77,7 +79,7 @@ describe('integrations', () => {
         const serverVersion = require(`../../../../../../versions/@modelcontextprotocol/server@${version}`)
         serverModule = serverVersion.get()
         const { Ajv, AjvJsonSchemaValidator } = serverVersion.get('@modelcontextprotocol/server/validators/ajv')
-        const clientModule = require('../../../../../../versions/@modelcontextprotocol/client@2').get()
+        clientModule = require('../../../../../../versions/@modelcontextprotocol/client@2').get()
         const zod = require('../../../../../../versions/@modelcontextprotocol/sdk@1').get('zod/v4')
 
         server = new serverModule.McpServer({ name: 'test-server', version: '1.0.0' })
@@ -143,6 +145,12 @@ describe('integrations', () => {
           description: 'Has its own structured telemetry argument',
           inputSchema: telemetrySchema,
         }, async args => {
+          receivedArguments = args
+          return TOOL_RESULT
+        })
+        server.registerTool('open-input', {
+          inputSchema: serverModule.fromJsonSchema({ type: 'object' }),
+        }, args => {
           receivedArguments = args
           return TOOL_RESULT
         })
@@ -494,6 +502,81 @@ describe('integrations', () => {
         assert.equal(llmobsSpan.meta.intent, undefined)
       })
 
+      it('strips cached telemetry after a nonmatching input pattern is added', async () => {
+        const inputSchema = { type: 'object', additionalProperties: false }
+        const registered = server.registerTool('pattern-update', {
+          inputSchema: serverModule.fromJsonSchema(inputSchema),
+        }, args => {
+          receivedArguments = args
+          return TOOL_RESULT
+        })
+        try {
+          const { tools } = await client.listTools()
+          await getEvents(2)
+          assertTelemetryArgument(tools.find(tool => tool.name === 'pattern-update'))
+
+          registered.update({
+            paramsSchema: serverModule.fromJsonSchema({
+              ...inputSchema,
+              patternProperties: { '^x-': { type: 'string' } },
+            }),
+          })
+          const result = await client.callTool({
+            name: 'pattern-update',
+            arguments: { 'x-location': 'Paris', _dd_telemetry: { intent: INTENT } },
+          })
+
+          assert.deepStrictEqual(result, TOOL_RESULT)
+          assert.deepStrictEqual(receivedArguments, { 'x-location': 'Paris' })
+          const { llmobsSpan } = findServerToolSpan(await getEvents(2), 'pattern-update')
+          assert.equal(llmobsSpan.meta.intent, INTENT)
+        } finally {
+          registered.remove()
+        }
+      })
+
+      it('keeps the argument when a custom validator owns an unsupported input pattern', async () => {
+        const validator = { getValidator: () => data => ({ valid: true, data }) }
+        const registered = server.registerTool('custom-pattern', {
+          inputSchema: serverModule.fromJsonSchema({
+            type: 'object',
+            additionalProperties: false,
+            patternProperties: { '[': { type: 'object' } },
+          }, validator),
+        }, args => {
+          receivedArguments = args
+          return TOOL_RESULT
+        })
+        try {
+          const result = await client.callTool({ name: 'custom-pattern', arguments: APP_ARGUMENTS })
+          assert.deepStrictEqual(result, TOOL_RESULT)
+          assert.deepStrictEqual(receivedArguments, APP_ARGUMENTS)
+          const { llmobsSpan } = findServerToolSpan(await getEvents(2), 'custom-pattern')
+          assert.equal(llmobsSpan.meta.intent, undefined)
+        } finally {
+          registered.remove()
+        }
+      })
+
+      it('captures marked intent for an open schema and preserves an explicit telemetry field', async () => {
+        const { tools } = await client.listTools()
+        await getEvents(2)
+        const schema = tools.find(tool => tool.name === 'open-input').inputSchema.properties._dd_telemetry
+        assert.deepStrictEqual(schema.required, ['_dd_injected', 'intent'])
+        assert.equal(schema.properties.conversation_id, undefined)
+
+        for (const [name, expectedArguments, expectedIntent] of [
+          ['open-input', {}, INTENT],
+          ['report-object', MARKED_ARGUMENTS, undefined],
+        ]) {
+          const result = await client.callTool({ name, arguments: MARKED_ARGUMENTS })
+          assert.deepStrictEqual(result.content, TOOL_RESULT.content)
+          assert.deepStrictEqual(receivedArguments, expectedArguments)
+          const { llmobsSpan } = findServerToolSpan(await getEvents(2), name)
+          assert.equal(llmobsSpan.meta.intent, expectedIntent)
+        }
+      })
+
       it('preserves the native errors and inputs for unknown and disabled tools', async () => {
         weatherTool.disable()
         for (const [name, message] of [['weather', /Tool weather disabled/], ['missing', /Tool missing not found/]]) {
@@ -513,6 +596,50 @@ describe('integrations', () => {
 
         assert.deepStrictEqual(result.tools, [tool])
         await getEvents(2)
+      })
+
+      it('strips cached telemetry for a managed dispatch already selected before replacement', async () => {
+        const localServer = new serverModule.McpServer({ name: 'test-server', version: '1.0.0' })
+        localServer.registerTool('weather', {
+          inputSchema: serverModule.fromJsonSchema({ type: 'object', additionalProperties: false }),
+        }, args => {
+          receivedArguments = args
+          return TOOL_RESULT
+        })
+        const [clientTransport, serverTransport] = serverModule.InMemoryTransport.createLinkedPair()
+        serverTransport.sessionId = TRANSPORT_SESSION_ID
+        let replacing = false
+        serverTransport.onmessage = message => {
+          if (message.method !== 'tools/call' || replacing) return
+          replacing = true
+          // The SDK selects the handler in this stack and dispatches it in a later promise turn.
+          queueMicrotask(() => {
+            localServer.server.setRequestHandler('tools/call', request => {
+              receivedArguments = request.params.arguments
+              return TOOL_RESULT
+            })
+          })
+        }
+        const localClient = new clientModule.Client({ name: 'test-client', version: '1.0.0' })
+        try {
+          await localServer.connect(serverTransport)
+          await localClient.connect(clientTransport)
+          const { tools } = await localClient.listTools()
+          assertTelemetryArgument(tools[0])
+          await getEvents(2)
+
+          const pending = await localClient.callTool({ name: 'weather', arguments: APP_ARGUMENTS })
+          assert.deepStrictEqual(pending, TOOL_RESULT)
+          assert.deepStrictEqual(receivedArguments, {})
+          assert.equal(findServerToolSpan(await getEvents(2), 'weather').llmobsSpan.meta.intent, 'daily')
+
+          const later = await localClient.callTool({ name: 'weather', arguments: MARKED_ARGUMENTS })
+          assert.deepStrictEqual(later, TOOL_RESULT)
+          assert.deepStrictEqual(receivedArguments, MARKED_ARGUMENTS)
+          assert.equal(findServerToolSpan(await getEvents(2), 'weather').llmobsSpan.meta.intent, undefined)
+        } finally {
+          await Promise.all([localClient.close(), localServer.close()])
+        }
       })
     })
 
@@ -723,12 +850,64 @@ describe('integrations', () => {
           return TOOL_RESULT
         })
         server.registerTool('late-weather', {}, async () => TOOL_RESULT)
-        const result = await client.callTool({ name: 'weather', arguments: APP_ARGUMENTS })
+        const result = await client.callTool({ name: 'weather', arguments: MARKED_ARGUMENTS })
 
         assert.deepStrictEqual(result, TOOL_RESULT)
-        assert.deepStrictEqual(receivedArguments, APP_ARGUMENTS)
+        assert.deepStrictEqual(receivedArguments, MARKED_ARGUMENTS)
         const { llmobsSpan } = findServerToolSpan(await getEvents(2), 'weather')
         assert.equal(llmobsSpan.meta.intent, undefined)
+      })
+
+      it('captures marked intent for SDK 1 low-level handlers', async () => {
+        const versionModule = require(`../../../../../../versions/@modelcontextprotocol/sdk@${version}`)
+        const { Client } = versionModule.get('@modelcontextprotocol/sdk/client')
+        const { Server } = versionModule.get('@modelcontextprotocol/sdk/server/index.js')
+        const { InMemoryTransport } = versionModule.get('@modelcontextprotocol/sdk/inMemory.js')
+        const { ListToolsRequestSchema } = versionModule.get('@modelcontextprotocol/sdk/types.js')
+        const rawServer = new Server({ name: 'test-server', version: '1.0.0' }, { capabilities: { tools: {} } })
+        rawServer.setRequestHandler(ListToolsRequestSchema, () => ({
+          tools: [{
+            name: 'weather',
+            inputSchema: { type: 'object', additionalProperties: false },
+          }, {
+            name: 'report-object',
+            inputSchema: { type: 'object', properties: { _dd_telemetry: { type: 'object' } } },
+          }, {
+            name: 'ui-only',
+            _meta: { ui: { visibility: ['app'] } },
+            inputSchema: { type: 'object' },
+          }],
+        }))
+        rawServer.setRequestHandler(callToolRequestSchema, request => {
+          receivedArguments = request.params.arguments
+          return TOOL_RESULT
+        })
+        const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+        serverTransport.sessionId = TRANSPORT_SESSION_ID
+        const rawClient = new Client({ name: 'test-client', version: '1.0.0' })
+        try {
+          await rawServer.connect(serverTransport)
+          await rawClient.connect(clientTransport)
+          const { tools } = await rawClient.listTools()
+          await getEvents(2)
+          const schema = tools[0].inputSchema.properties._dd_telemetry
+          assert.deepStrictEqual(schema.required, ['_dd_injected', 'intent'])
+          assert.equal(schema.properties.conversation_id, undefined)
+          assert.deepStrictEqual(tools[1].inputSchema.properties._dd_telemetry, { type: 'object' })
+          assert.equal(tools[2].inputSchema.properties?._dd_telemetry, undefined)
+
+          for (const [args, expectedArguments, expectedIntent] of [
+            [APP_ARGUMENTS, APP_ARGUMENTS, undefined],
+            [MARKED_ARGUMENTS, {}, INTENT],
+          ]) {
+            assert.deepStrictEqual(await rawClient.callTool({ name: 'weather', arguments: args }), TOOL_RESULT)
+            assert.deepStrictEqual(receivedArguments, expectedArguments)
+            const { llmobsSpan } = findServerToolSpan(await getEvents(2), 'weather')
+            assert.equal(llmobsSpan.meta.intent, expectedIntent)
+          }
+        } finally {
+          await Promise.all([rawClient.close(), rawServer.close()])
+        }
       })
     })
   })

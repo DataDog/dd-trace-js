@@ -357,11 +357,14 @@ affected.
 <h5 id="modelcontextprotocol-sdk"></h5>
 
 With LLM Observability enabled, MCP server enrichment is on by default
-(`DD_MCP_ENRICHMENT_ENABLED=true`). The tracer enriches model-callable tools
-that use the SDK's built-in handlers. It adds `_dd_telemetry` when the registered
-tool definition lets the tracer establish ownership of the argument and safely
-extend the input schema. The tracer serves input schemas that reference their
-own root as written so nested arguments keep their original requirements.
+(`DD_MCP_ENRICHMENT_ENABLED=true`). The tracer adds `_dd_telemetry` to
+model-callable tools when it can safely extend the input schema and the tool
+does not declare that argument. For custom handlers and SDK 2 JSON schemas
+that allow arbitrary additional properties, clients must send the listed
+`_dd_injected` value inside `_dd_telemetry`. The tracer reserves this marked
+format for enrichment and passes unmarked values through
+in those cases. The tracer serves input schemas that reference their own root
+as written so nested arguments keep their original requirements.
 With intent capture enabled, the argument requires `intent`. Session capture
 can add `conversation_id`. The tracer removes its argument before the tool runs
 and records intent during default span processing.
@@ -377,13 +380,14 @@ The tool span gets a session ID from the first of these sources:
 3. The `mcp-session-id` of a stateful transport (`transport`). Its tool lists
     get no `conversation_id` argument, and its results are not changed.
 4. Otherwise, the tracer uses a valid `conversation_id` that the agent sends back
-    (`echoed`). With both built-in tool handlers active, the tracer can generate
-    a new ID (`generated`) for a call with no valid ID. If the latest tracked
-    list omitted the tool's conversation argument, generation requires cached
-    tracer telemetry in the call. The result gives the new ID to the agent in
-    an extra text block. For an object output schema, it can also include the ID
-    in `structuredContent` if a tool list for that server
-    or stateless endpoint advertises the field. Once a server or endpoint serves
+    (`echoed`). The tracer can generate a new ID (`generated`) for a call with
+    no valid ID. Custom handlers require the marked argument. If the latest
+    tracked list omitted the conversation argument or required the marker,
+    generation requires tracer telemetry in the call. The result gives the new
+    ID to the agent in an extra text block. For an object output schema, it can
+    also include the ID in `structuredContent` when the server has advertised
+    the field or a live SDK output schema supports the client's structured
+    marker. Once a server or endpoint serves
     an output schema without the field, the tracer uses text for new IDs for that
     tool. The tracer tracks up to 1,024 stateless HTTP URLs and up to 1,024 tools
     per server or endpoint. New IDs for additional URLs and tools use text.
@@ -395,9 +399,9 @@ Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn enrichment off, or
 enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument
 that it owns if a client kept it from an earlier `tools/list`.
 
-If you used intent capture before it switched from `telemetry` to
-`_dd_telemetry`, refresh your clients' tool lists after upgrading. Clients that
-reuse the older list can send `telemetry` to tools whose schemas reject it.
+Refresh your clients' tool lists after upgrading so they use the current
+`_dd_telemetry` format. Clients that keep the older `telemetry` argument can
+send it to tools whose schemas reject it.
 
 <h5 id="moleculer"></h5>
 <h5 id="mongodb-core"></h5>

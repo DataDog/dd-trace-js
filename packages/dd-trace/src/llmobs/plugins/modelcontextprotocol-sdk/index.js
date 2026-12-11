@@ -6,6 +6,7 @@ const { createHash, randomUUID } = require('node:crypto')
 const shimmer = require('../../../../../datadog-shimmer')
 const LLMObsPlugin = require('../base')
 const {
+  TELEMETRY_KEY,
   addConversationId,
   canExtendOutputSchema,
   formatInput,
@@ -143,11 +144,11 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     super.start(ctx)
     const method = ctx.request?.method
     if (method !== 'tools/list' && method !== 'tools/call') return
-    const getTool = ctx.managedToolResolver(ctx.server, method)
+    const getTool = ctx.managedToolResolver(ctx.server, method, ctx.requestHandler)
 
     if (!ctx.llmobs) {
       // LLM Observability can be turned off while clients keep a tools/list listed with it on
-      const stripped = method === 'tools/call' && getTool ? stripTelemetry(ctx.request, getTool) : undefined
+      const stripped = method === 'tools/call' ? stripTelemetry(ctx.request, getTool) : undefined
       if (stripped && !stripped.empty) ctx.request = stripped.request
       return
     }
@@ -162,17 +163,17 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
       // Clients that send their own ID on every call, and stateful transports, need no conversation_id.
       const sendsOwnId = recognizeClient(getUserAgent(ctx.extra), getClientName(ctx))?.sendsOnEveryCall
       const listOptions = { ...options, session: enrichment && !sendsOwnId && !getTransportSessionId(ctx) }
-      if (!getTool && !listOptions.session) return
+      if (getTool === null && !listOptions.session) return
       ctx.transformResult = result => injectTelemetrySchema(
         result, listOptions, getTool, listOptions.session ? this.#getListedTools(ctx, true) : undefined
       )
     } else {
-      const stripped = getTool && stripTelemetry(ctx.request, getTool)
+      const stripped = stripTelemetry(ctx.request, getTool)
       // Clients can keep a schema from before enrichment was turned off, including its telemetry argument.
       if (stripped && (enrichment || !stripped.empty)) ctx.request = stripped.request
       if (!enrichment) return
       if (options.intent) ctx.llmobs.intent = stripped?.intent
-      this.#captureSession(ctx, options, Boolean(getTool), stripped)
+      this.#captureSession(ctx, options, getTool, stripped)
     }
   }
 
@@ -216,10 +217,10 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
    *
    * @param {object} ctx
    * @param {{ intent?: boolean }} options
-   * @param {boolean} sdkManaged
-   * @param {{ conversationId?: string }} [stripped] The telemetry argument of the call, if it had one
+   * @param {import('./utils').GetManagedTool | null | undefined} getTool
+   * @param {ReturnType<typeof stripTelemetry>} [stripped]
    */
-  #captureSession (ctx, options, sdkManaged, stripped) {
+  #captureSession (ctx, options, getTool, stripped) {
     let conversationId = stripped?.conversationId
     const span = ctx.currentStore?.span
     if (!span || this._tagger.getSessionId(span)) return
@@ -239,26 +240,34 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
       this._tagger.tagSessionId(span, String(transportSessionId))
       return
     }
-    if (row?.sendsOnEveryCall || !sdkManaged || (!stripped && hasTelemetryArgument(request))) return
+    let marker = stripped?.marker
+    if (row?.sendsOnEveryCall || (!getTool && !marker) || (!stripped && hasTelemetryArgument(request))) return
 
     // With intent capture, a call without telemetry can come from a client that listed the tools before enrichment
     // changed their outputSchema, and would reject an undeclared structuredContent property
     const toolName = request?.params?.name
     const echoed = Boolean(conversationId && CONVERSATION_ID_PATTERN.test(conversationId))
-    const listed = this.#getListedTools(ctx)
-    if (!stripped && listed?.withoutConversationArgument?.has(toolName)) {
+    const listed = marker === 'text' ? undefined : this.#getListedTools(ctx)
+    if (!stripped && listed?.withoutImplicitSession?.has(toolName)) {
       return
     }
     const tools = listed?.structured
-    const wasAdvertised = (stripped || !options.intent) && tools?.get(toolName) === true
-    const managedList = (!echoed || wasAdvertised) && Boolean(ctx.managedToolResolver(ctx.server, 'tools/list'))
-    if (!echoed && !managedList) {
+    const tracked = tools?.get(toolName)
+    const wasAdvertised = (stripped || !options.intent) && tracked === true
+    const managedList = !marker && (!echoed || wasAdvertised) && ctx.managedToolResolver(ctx.server, 'tools/list')
+    if (!echoed && !managedList && !marker) {
       return
     }
+    if (!stripped) {
+      const tool = getTool?.(toolName, undefined, TELEMETRY_KEY)
+      if (!tool) return
+      if (tool.marked) marker = 'text'
+    }
 
-    const advertised = wasAdvertised && managedList
-    // A stateless factory can register a different schema for the same name on the next request.
-    const checkSchema = advertised && extra?.http?.req
+    // The marker carries the listed output format when another server handles the call.
+    const advertised = marker ? marker === 'structured' && tracked !== false : wasAdvertised && Boolean(managedList)
+    // The tool can use a different output schema from the one the client listed.
+    const checkSchema = advertised && (marker === 'structured' || extra?.http?.req)
     if (checkSchema) {
       ctx.llmobs.captureOutputSchema = true
       this.#scopedRequests.set(span, ctx)
@@ -268,13 +277,17 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     ctx.llmobs.sessionSource = echoed ? 'echoed' : 'generated'
     if (advertised || !echoed) {
       const id = conversationId
-      ctx.transformResult = result => addConversationId(result, id, {
-        text: !echoed,
-        // A list can serve a stricter schema while the tool handler is in flight.
-        structured: advertised && tools.get(toolName) === true && (
-          !Object.hasOwn(ctx.llmobs, 'outputSchema') || canExtendOutputSchema(ctx.llmobs.outputSchema)
-        ),
-      })
+      ctx.transformResult = result => {
+        let structured = false
+        if (advertised) {
+          // A list can publish the first output schema while the tool handler is in flight.
+          const tracked = (tools ?? this.#getListedTools(ctx)?.structured)?.get(toolName)
+          structured = tracked !== false && (Object.hasOwn(ctx.llmobs, 'outputSchema')
+            ? canExtendOutputSchema(ctx.llmobs.outputSchema)
+            : tracked === true)
+        }
+        return addConversationId(result, id, { text: !echoed, marker, structured })
+      }
     }
     this._tagger.tagSessionId(span, conversationId)
   }

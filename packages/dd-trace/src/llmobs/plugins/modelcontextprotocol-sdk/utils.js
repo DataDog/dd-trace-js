@@ -266,6 +266,9 @@ function getClientConversationSessionId (row, meta) {
 const TELEMETRY_KEY = '_dd_telemetry'
 const INTENT_KEY = 'intent'
 const CONVERSATION_ID_KEY = 'conversation_id'
+const MARKER_KEY = '_dd_injected'
+const TEXT_MARKER_PROPERTY = { type: 'string', enum: ['text'] }
+const STRUCTURED_MARKER_PROPERTY = { type: 'string', enum: ['structured'] }
 // The client writes these values, so a cap keeps the span event under the intake size limit.
 const MAX_INTENT_LENGTH = 1024
 const MAX_CONVERSATION_ID_LENGTH = 256
@@ -293,16 +296,26 @@ const MAX_TRACKED_TOOLS = 1024
  * `session` adds the conversation ID argument.
  *
  * @typedef {{ intent?: boolean, session?: boolean }} TelemetryOptions
+ * @typedef {'text' | 'structured'} TelemetryMarker
  */
 
 /**
  * @param {TelemetryOptions} options
+ * @param {TelemetryMarker} [marker]
  */
-function getTelemetrySchema ({ intent, session }) {
+function getTelemetrySchema ({ intent, session }, marker) {
   const properties = {}
-  if (intent) properties[INTENT_KEY] = INTENT_PROPERTY
+  const required = []
+  if (marker) {
+    properties[MARKER_KEY] = marker === 'text' ? TEXT_MARKER_PROPERTY : STRUCTURED_MARKER_PROPERTY
+    required.push(MARKER_KEY)
+  }
+  if (intent) {
+    properties[INTENT_KEY] = INTENT_PROPERTY
+    required.push(INTENT_KEY)
+  }
   if (session) properties[CONVERSATION_ID_KEY] = CONVERSATION_ID_PROPERTY
-  return { type: 'object', properties, required: intent ? [INTENT_KEY] : [], additionalProperties: false }
+  return { type: 'object', properties, required, additionalProperties: false }
 }
 
 /**
@@ -314,23 +327,18 @@ function isObject (value) {
 }
 
 /**
- * @typedef {{ properties?: object, _meta?: { ui?: { visibility?: unknown } }, preserveNull?: boolean }} ManagedTool
- * @typedef {(name: string, listedSchema?: object) => ManagedTool | undefined} GetManagedTool
+ * @typedef {{
+ *   _meta?: { ui?: { visibility?: unknown } }, preserveNull?: boolean, marked?: boolean,
+ * }} ManagedTool
+ * @typedef {(name: string, listedSchema: object | undefined, argumentName: string) => ManagedTool | undefined}
+ *   GetManagedTool
  */
 
 /**
- * @param {ManagedTool} tool
+ * @param {ManagedTool['_meta']} meta
  */
-function declaresTelemetry (tool) {
-  return Boolean(tool.properties && Object.hasOwn(tool.properties, TELEMETRY_KEY))
-}
-
-/**
- * @param {ManagedTool | undefined} tool
- */
-function canEnrichTool (tool) {
-  if (!tool || declaresTelemetry(tool)) return false
-  const visibility = tool._meta?.ui?.visibility
+function isModelCallable (meta) {
+  const visibility = meta?.ui?.visibility
   return !Array.isArray(visibility) || visibility.includes('model')
 }
 
@@ -340,16 +348,19 @@ function canEnrichTool (tool) {
  *
  * @param {{ tools?: unknown }} result
  * @param {TelemetryOptions} options
- * @param {GetManagedTool | undefined} getTool
+ * @param {GetManagedTool | null | undefined} getTool
  * @param {ListedToolRegistry} [registry]
  */
 function injectTelemetrySchema (result, options, getTool, registry) {
   if (!isObject(result) || !Array.isArray(result.tools) || (!options.intent && !options.session)) return result
 
-  if (!getTool && !registry) return result
+  if (getTool === null && !registry) return result
 
+  const custom = getTool === undefined
   const listedTools = result.tools
   let telemetrySchema
+  let textSchema
+  let structuredSchema
   let tools
   for (let i = 0; i < listedTools.length; i++) {
     const tool = listedTools[i]
@@ -358,27 +369,39 @@ function injectTelemetrySchema (result, options, getTool, registry) {
     }
 
     const inputSchema = isObject(tool.inputSchema) ? tool.inputSchema : undefined
-    const enrichInput = canEnrichTool(getTool?.(tool.name, inputSchema)) &&
-      (!inputSchema || (canExtendSchema(inputSchema) && !hasUnsafeInputReferences(inputSchema)))
+    const managed = getTool?.(tool.name, inputSchema, TELEMETRY_KEY)
+    const eligible = custom ? inputSchema?.type === 'object' : managed
+    const meta = custom ? /** @type {ManagedTool['_meta']} */ (tool._meta) : managed?._meta
+    const enrichInput = Boolean(eligible && isModelCallable(meta) &&
+      (!inputSchema || (canExtendSchema(inputSchema) && !hasUnsafeInputReferences(inputSchema))))
+    const marked = custom || managed?.marked === true
     let outputSchema
     if (options.session && registry) {
-      trackConversationArgument(registry, tool.name, enrichInput)
-      outputSchema = advertiseOutputSchema(tool, enrichInput, registry.structured)
+      trackImplicitSession(registry, tool.name, enrichInput && !marked)
+      outputSchema = advertiseOutputSchema(tool, enrichInput, registry.structured, marked)
     }
     if (!enrichInput) {
       continue
     }
 
-    telemetrySchema ??= getTelemetrySchema(options)
+    let telemetry
+    if (!marked) {
+      telemetry = telemetrySchema ??= getTelemetrySchema(options)
+    } else if (outputSchema) {
+      telemetry = structuredSchema ??= getTelemetrySchema(options, 'structured')
+    } else {
+      telemetry = textSchema ??= getTelemetrySchema(options, 'text')
+    }
     const properties = isObject(inputSchema?.properties) ? inputSchema.properties : undefined
     const required = Array.isArray(inputSchema?.required) ? inputSchema.required : []
+    const requireTelemetry = options.intent || marked
     const enriched = {
       ...tool,
       inputSchema: {
         type: 'object',
         ...inputSchema,
-        properties: { ...properties, [TELEMETRY_KEY]: telemetrySchema },
-        required: !options.intent || required.includes(TELEMETRY_KEY) ? required : [...required, TELEMETRY_KEY],
+        properties: { ...properties, [TELEMETRY_KEY]: telemetry },
+        required: requireTelemetry && !required.includes(TELEMETRY_KEY) ? [...required, TELEMETRY_KEY] : required,
       },
     }
     if (outputSchema) enriched.outputSchema = outputSchema
@@ -389,20 +412,20 @@ function injectTelemetrySchema (result, options, getTool, registry) {
 }
 
 /**
- * @typedef {{ structured: Map<unknown, boolean>, withoutConversationArgument?: Set<unknown> }} ListedToolRegistry
+ * @typedef {{ structured: Map<unknown, boolean>, withoutImplicitSession?: Set<unknown> }} ListedToolRegistry
  */
 
 /**
  * @param {ListedToolRegistry} registry
  * @param {unknown} name
- * @param {boolean} advertised
+ * @param {boolean} allowed
  */
-function trackConversationArgument (registry, name, advertised) {
-  if (advertised) {
-    registry.withoutConversationArgument?.delete(name)
-  } else if (!registry.withoutConversationArgument || registry.withoutConversationArgument.size < MAX_TRACKED_TOOLS) {
-    registry.withoutConversationArgument ??= new Set()
-    registry.withoutConversationArgument.add(name)
+function trackImplicitSession (registry, name, allowed) {
+  if (allowed) {
+    registry.withoutImplicitSession?.delete(name)
+  } else if (!registry.withoutImplicitSession || registry.withoutImplicitSession.size < MAX_TRACKED_TOOLS) {
+    registry.withoutImplicitSession ??= new Set()
+    registry.withoutImplicitSession.add(name)
   }
 }
 
@@ -413,8 +436,9 @@ function trackConversationArgument (registry, name, advertised) {
  * @param {Record<string, unknown>} tool
  * @param {boolean} enrichInput
  * @param {ListedToolRegistry['structured']} structuredTools
+ * @param {boolean} marked
  */
-function advertiseOutputSchema ({ name, outputSchema }, enrichInput, structuredTools) {
+function advertiseOutputSchema ({ name, outputSchema }, enrichInput, structuredTools, marked) {
   const tracked = structuredTools.get(name)
   // Keep the entries that earlier lists depend on and skip new names once the registry is full.
   if (tracked === false || (tracked === undefined && structuredTools.size >= MAX_TRACKED_TOOLS)) return
@@ -428,6 +452,7 @@ function advertiseOutputSchema ({ name, outputSchema }, enrichInput, structuredT
 
   const properties = isObject(outputSchema.properties) ? outputSchema.properties : {}
   const conversationId = { type: 'object', properties: { [CONVERSATION_ID_KEY]: { type: 'string' } } }
+  if (marked) conversationId.properties[MARKER_KEY] = STRUCTURED_MARKER_PROPERTY
   const advertised = { ...outputSchema, properties: { ...properties, [TELEMETRY_KEY]: conversationId } }
   structuredTools.set(name, true)
   return advertised
@@ -504,13 +529,14 @@ function isStableInputReference (reference) {
  * Any other value is the tool's own `_dd_telemetry` argument, which must reach the tool unchanged.
  *
  * @param {unknown} telemetry
- * @returns {telemetry is { intent?: unknown, conversation_id?: unknown } | null}
+ * @returns {telemetry is { intent?: unknown, conversation_id?: unknown, _dd_injected?: TelemetryMarker } | null}
  */
 function isInjectedTelemetry (telemetry) {
   if (telemetry === null) return true
   if (!isObject(telemetry)) return false
   for (const key of Object.keys(telemetry)) {
-    if (key !== INTENT_KEY && key !== CONVERSATION_ID_KEY) return false
+    if (key === INTENT_KEY || key === CONVERSATION_ID_KEY) continue
+    if (key !== MARKER_KEY || (telemetry[key] !== 'text' && telemetry[key] !== 'structured')) return false
   }
   return true
 }
@@ -521,25 +547,36 @@ function isInjectedTelemetry (telemetry) {
  * tool.
  *
  * @param {{ params?: { name: string, arguments?: unknown } }} request
- * @param {GetManagedTool} getTool
- * @returns {{ request: object, empty: boolean, intent?: string, conversationId?: string } | undefined}
+ * @param {GetManagedTool | null | undefined} getTool
+ * @returns {{
+ *   request: object, empty: boolean, marker?: TelemetryMarker, intent?: string, conversationId?: string,
+ * } | undefined}
  */
 function stripTelemetry (request, getTool) {
-  if (!hasTelemetryArgument(request)) return
+  if (getTool === null || !hasTelemetryArgument(request)) return
   const args = /** @type {Record<string, unknown>} */ (request.params.arguments)
-  if (!isInjectedTelemetry(args[TELEMETRY_KEY])) {
-    return
-  }
-  const tool = getTool(request.params.name)
-  // A client can reuse telemetry from a list served before the tool became UI-only.
-  if (!tool || declaresTelemetry(tool) || (tool.preserveNull && args[TELEMETRY_KEY] === null)) {
+  const telemetry = args[TELEMETRY_KEY]
+  if (!isInjectedTelemetry(telemetry)) return
+
+  const value = telemetry?.[MARKER_KEY]
+  const marker = (value === 'text' || value === 'structured') && Object.hasOwn(telemetry, MARKER_KEY)
+    ? value
+    : undefined
+  if (getTool) {
+    const tool = getTool(request.params.name, undefined, TELEMETRY_KEY)
+    // A client can reuse telemetry from a list served before the tool became UI-only.
+    if (!tool || (tool.marked && !marker) || (tool.preserveNull && telemetry === null)) {
+      return
+    }
+  } else if (!marker) {
     return
   }
 
-  const { [TELEMETRY_KEY]: telemetry, ...rest } = args
+  const { [TELEMETRY_KEY]: _, ...rest } = args
   const empty = telemetry === null ||
-    (!Object.hasOwn(telemetry, INTENT_KEY) && !Object.hasOwn(telemetry, CONVERSATION_ID_KEY))
+    (!marker && !Object.hasOwn(telemetry, INTENT_KEY) && !Object.hasOwn(telemetry, CONVERSATION_ID_KEY))
   return {
+    marker,
     request: { ...request, params: { ...request.params, arguments: rest } },
     empty,
     intent: capString(telemetry?.intent, MAX_INTENT_LENGTH),
@@ -569,12 +606,14 @@ function capString (value, maxLength) {
  *
  * @param {unknown} result
  * @param {string} conversationId
- * @param {{ text: boolean, structured: boolean }} where
+ * @param {{ text: boolean, structured: boolean, marker?: TelemetryMarker }} where
  */
-function addConversationId (result, conversationId, { text, structured }) {
+function addConversationId (result, conversationId, { text, structured, marker }) {
   if (!isObject(result)) return result
 
-  const data = { [TELEMETRY_KEY]: { [CONVERSATION_ID_KEY]: conversationId } }
+  const telemetry = { [CONVERSATION_ID_KEY]: conversationId }
+  if (marker) telemetry[MARKER_KEY] = marker
+  const data = { [TELEMETRY_KEY]: telemetry }
   let copy = result
   // Sent on every result, since the agent sees no content of results with structured content
   if (structured && isObject(result.structuredContent) && !Object.hasOwn(result.structuredContent, TELEMETRY_KEY)) {
@@ -582,15 +621,18 @@ function addConversationId (result, conversationId, { text, structured }) {
   }
   const { content } = result
   // The text would otherwise become the error message of an error result without text
-  const hasText = Array.isArray(content) && content.some(item => item?.type === 'text' && item.text)
-  if (text && Array.isArray(content) && (!result.isError || hasText)) {
-    const block = { type: 'text', text: `{"${TELEMETRY_KEY}": {"conversation_id": "${conversationId}"}}` }
+  if (text && Array.isArray(content) && (!result.isError || content.some(item => item?.type === 'text' && item.text))) {
+    const block = {
+      type: 'text',
+      text: marker ? JSON.stringify(data) : `{"${TELEMETRY_KEY}": {"conversation_id": "${conversationId}"}}`,
+    }
     copy = { ...copy, content: [...content, block] }
   }
   return copy
 }
 
 module.exports = {
+  TELEMETRY_KEY,
   addConversationId,
   canExtendOutputSchema,
   formatInput,

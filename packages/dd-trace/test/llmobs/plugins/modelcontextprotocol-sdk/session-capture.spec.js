@@ -113,6 +113,7 @@ describe('integrations', () => {
         }, async () => ({ content: [{ type: 'text', text: '{"high":20}' }], structuredContent: { high: 20 } }))
         server.registerTool('track', {
           description: 'Has its own telemetry argument',
+          _meta: { ui: { visibility: ['app'] } },
           inputSchema: serverModule.fromJsonSchema({ type: 'object', properties: { telemetry: { type: 'object' } } }),
         }, async args => {
           receivedArguments = args
@@ -157,6 +158,105 @@ describe('integrations', () => {
           { versionNegotiation: { mode } }
         )
         return { client, handler, transport }
+      }
+
+      for (const [kind, custom, structured, additional, opaque] of [
+        ['custom text handler', true, false],
+        ['custom structured handler', true, true],
+        ['custom opaque structured handler', true, true, undefined, true],
+        ['omitted additionalProperties', false, true],
+        ['additionalProperties: true', false, true, true],
+        ['empty additionalProperties schema', false, true, {}],
+      ]) {
+        it(`groups stateless calls with advertised telemetry for ${kind}`, async () => {
+          const inputSchema = { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] }
+          if (additional !== undefined) inputSchema.additionalProperties = additional
+          const outputSchema = structured
+            ? { type: 'object', properties: { high: { type: 'number' } }, additionalProperties: false }
+            : undefined
+          const structuredContent = structured ? { high: 20 } : undefined
+          const toolResult = { ...TOOL_RESULT, structuredContent }
+
+          const createHandler = () => serverModule.createMcpHandler(() => {
+            if (custom) {
+              const server = new serverModule.Server({ name: 'test-server', version: '1.0.0' }, {
+                capabilities: { tools: {} },
+              })
+              server.setRequestHandler('tools/list', () => ({
+                tools: [{ name: 'weather', inputSchema, outputSchema }],
+              }))
+              server.setRequestHandler('tools/call', request => {
+                receivedArguments = request.params.arguments
+                return structured && !opaque ? server.projectCallToolResult(toolResult, outputSchema) : toolResult
+              })
+              return server
+            }
+
+            const server = new serverModule.McpServer({ name: 'test-server', version: '1.0.0' })
+            server.registerTool('weather', {
+              inputSchema: serverModule.fromJsonSchema(inputSchema),
+              outputSchema: serverModule.fromJsonSchema(outputSchema),
+            }, args => {
+              receivedArguments = args
+              return toolResult
+            })
+            return server.server
+          })
+          let handler = createHandler()
+          const { client, transport } = createStatelessClient({ fetch: request => handler.fetch(request) })
+          const city = { city: 'Paris' }
+          try {
+            await client.connect(transport)
+            const { tools: [tool] } = await client.listTools()
+            await getEvents(2)
+            assert.ok(tool.inputSchema.required.includes('_dd_telemetry'))
+            const telemetrySchema = tool.inputSchema.properties._dd_telemetry
+            assert.deepStrictEqual(telemetrySchema.required, ['_dd_injected'])
+            const marker = structured ? 'structured' : 'text'
+            assert.deepStrictEqual(telemetrySchema.properties._dd_injected.enum, [marker])
+            assert.equal(tool.outputSchema?.properties._dd_telemetry?.properties._dd_injected.enum[0], structured
+              ? marker
+              : undefined)
+
+            for (const telemetry of [
+              undefined, null, { conversation_id: ECHOED_ID }, { _dd_injected: false },
+              { _dd_injected: marker, application: true },
+            ]) {
+              const args = telemetry === undefined ? city : { ...city, _dd_telemetry: telemetry }
+              const result = await client.callTool({ name: 'weather', arguments: args })
+              assert.deepStrictEqual(result.content, TOOL_RESULT.content)
+              assert.deepStrictEqual(result.structuredContent, structuredContent)
+              assert.deepStrictEqual(receivedArguments, args)
+              assert.equal(findServerToolSpan(await getEvents(2)).session_id, undefined)
+            }
+
+            // A separate stateless handler has not served the tool list.
+            handler = createHandler()
+            const initial = await client.callTool({
+              name: 'weather',
+              arguments: { ...city, _dd_telemetry: { _dd_injected: marker } },
+            })
+            const { _dd_telemetry: telemetry } = JSON.parse(initial.content.at(-1).text)
+            assert.equal(telemetry._dd_injected, marker)
+            assert.match(telemetry.conversation_id, /^[0-9a-f]{32}$/)
+            assert.deepStrictEqual(initial.structuredContent, structured && !opaque
+              ? { ...structuredContent, _dd_telemetry: telemetry }
+              : structuredContent)
+            assert.deepStrictEqual(receivedArguments, city)
+            assert.equal(findServerToolSpan(await getEvents(2)).session_id, telemetry.conversation_id)
+
+            const repeated = await client.callTool({
+              name: 'weather',
+              arguments: { ...city, _dd_telemetry: telemetry },
+            })
+            assert.deepStrictEqual(repeated.content, TOOL_RESULT.content)
+            assert.deepStrictEqual(repeated.structuredContent, initial.structuredContent)
+            assert.deepStrictEqual(receivedArguments, city)
+            assert.equal(findServerToolSpan(await getEvents(2)).session_id, telemetry.conversation_id)
+          } finally {
+            await client.close()
+          }
+        })
       }
 
       it('preserves structured metadata through the SDK 2 standalone stateless HTTP fallback', async () => {
@@ -308,7 +408,7 @@ describe('integrations', () => {
           server.setRequestHandler('tools/list', () => ({
             tools: [{
               name: 'forecast',
-              inputSchema: { type: 'object' },
+              inputSchema: { type: 'object', maxProperties: 0 },
               outputSchema: {
                 type: 'object',
                 properties: { high: { type: 'number' } },
@@ -358,6 +458,59 @@ describe('integrations', () => {
           await handler.close()
         }
       })
+
+      for (const listInFlight of [false, true]) {
+        const source = listInFlight ? 'the first list served during a call' : 'the low-level result projection'
+        it(`honors stricter output from ${source}`, async () => {
+          let notifyStarted
+          let releaseResult
+          const started = new Promise(resolve => { notifyStarted = resolve })
+          const ready = new Promise(resolve => { releaseResult = resolve })
+          const output = {
+            type: 'object',
+            properties: { high: { type: 'number' } },
+            additionalProperties: false,
+          }
+          const strict = { ...output, maxProperties: 1 }
+          const handler = serverModule.createMcpHandler(() => {
+            const server = new serverModule.Server({ name: 'test-server', version: '1.0.0' }, {
+              capabilities: { tools: {} },
+            })
+            server.setRequestHandler('tools/list', () => ({
+              tools: [{ name: 'forecast', inputSchema: { type: 'object' }, outputSchema: strict }],
+            }))
+            server.setRequestHandler('tools/call', async () => {
+              if (listInFlight) {
+                notifyStarted()
+                await ready
+              }
+              const result = { content: [{ type: 'text', text: '{"high":20}' }], structuredContent: { high: 20 } }
+              return server.projectCallToolResult(result, listInFlight ? output : strict)
+            })
+            return server
+          })
+          const { client, transport } = createStatelessClient(handler, 'legacy')
+          try {
+            await client.connect(transport)
+            const pending = client.callTool({
+              name: 'forecast',
+              arguments: { _dd_telemetry: { _dd_injected: 'structured', conversation_id: ECHOED_ID } },
+            })
+            const list = listInFlight && started.then(async () => {
+              const { tools: [tool] } = await client.listTools()
+              assert.equal(tool.outputSchema.properties._dd_telemetry, undefined)
+              releaseResult()
+            })
+            const [result] = await Promise.all([pending, list])
+            assert.deepStrictEqual(result.structuredContent, { high: 20 })
+            await getEvents(listInFlight ? 4 : 2)
+          } finally {
+            releaseResult()
+            await client.close()
+            await handler.close()
+          }
+        })
+      }
 
       it('keeps cached tracer telemetry compatible after replacing the list handler', async () => {
         const { client, server } = await connect()
@@ -582,6 +735,46 @@ describe('integrations', () => {
           }
         })
 
+        it('honors stricter output schemas with a cached structured marker', async () => {
+          const { client: otherClient, server: otherServer, forecast } = await connect()
+          const outputSchema = {
+            type: 'object',
+            properties: { high: { type: 'number' } },
+            additionalProperties: false,
+          }
+          forecast.update({ paramsSchema: serverModule.fromJsonSchema({ type: 'object' }) })
+          try {
+            const { tools } = await otherClient.listTools()
+            await getEvents(2)
+            const definition = tools.find(tool => tool.name === 'forecast')
+            const [marker] = definition.inputSchema.properties._dd_telemetry.properties._dd_injected.enum
+            const initial = await otherClient.callTool({
+              name: 'forecast',
+              arguments: { _dd_telemetry: { _dd_injected: marker } },
+            })
+            await getEvents(2)
+            const telemetry = initial.structuredContent._dd_telemetry
+            const cached = { name: 'forecast', arguments: { _dd_telemetry: telemetry } }
+
+            forecast.update({ outputSchema: serverModule.fromJsonSchema({ ...outputSchema, maxProperties: 1 }) })
+            const beforeRelisting = await otherClient.callTool(cached)
+            assert.deepStrictEqual(beforeRelisting.structuredContent, { high: 20 })
+            await getEvents(2)
+
+            const refreshed = await otherClient.listTools()
+            await getEvents(2)
+            assert.equal(refreshed.tools.find(tool => tool.name === 'forecast')
+              .outputSchema.properties._dd_telemetry, undefined)
+
+            forecast.update({ outputSchema: serverModule.fromJsonSchema(outputSchema) })
+            const afterRelisting = await otherClient.callTool(cached)
+            assert.deepStrictEqual(afterRelisting.structuredContent, { high: 20 })
+            await getEvents(2)
+          } finally {
+            await Promise.all([otherClient.close(), otherServer.close()])
+          }
+        })
+
         it('keeps structured session metadata scoped to the server that advertised it', async () => {
           const other = await connect(undefined, undefined, { additionalProperties: false, maxProperties: 1 })
           try {
@@ -607,15 +800,49 @@ describe('integrations', () => {
           }
         })
 
+        it('returns echoable telemetry for direct calls to tools with open inputs', async () => {
+          const { client: otherClient, server: otherServer, weather } = await connect()
+          const args = { city: 'Paris' }
+          const request = { name: 'weather', arguments: args }
+          try {
+            weather.update({ paramsSchema: serverModule.fromJsonSchema({ type: 'object' }) })
+            const direct = await otherClient.callTool(request)
+            const { _dd_telemetry: telemetry } = JSON.parse(direct.content.at(-1).text)
+            assert.equal(telemetry._dd_injected, 'text')
+            assert.match(telemetry.conversation_id, /^[0-9a-f]{32}$/)
+            assert.equal(findServerToolSpan(await getEvents(2)).session_id, telemetry.conversation_id)
+
+            const repeated = await otherClient.callTool({
+              ...request,
+              arguments: { ...args, _dd_telemetry: telemetry },
+            })
+            assert.deepStrictEqual(repeated, TOOL_RESULT)
+            assert.deepStrictEqual(receivedArguments, args)
+            assert.equal(findServerToolSpan(await getEvents(2)).session_id, telemetry.conversation_id)
+
+            weather.update({
+              paramsSchema: serverModule.fromJsonSchema({
+                type: 'object',
+                properties: { _dd_telemetry: { type: 'string' } },
+              }),
+            })
+            assert.deepStrictEqual(await otherClient.callTool(request), TOOL_RESULT)
+            assert.equal(findServerToolSpan(await getEvents(2)).session_id, undefined)
+          } finally {
+            await Promise.all([otherClient.close(), otherServer.close()])
+          }
+        })
+
         it('keeps direct-call fallback until the tool is listed without a conversation argument', async () => {
           const { client, server } = await connect()
           const args = { telemetry: { event: 'click' } }
           const request = { name: 'track', arguments: args }
           try {
             const direct = await client.callTool(request)
-            const id = getInstructedConversationId(direct)
-            assert.ok(id)
-            assert.equal((await getEvents(2)).llmobsSpans.find(span => span.name === 'track').session_id, id)
+            const { _dd_telemetry: telemetry } = JSON.parse(direct.content.at(-1).text)
+            assert.equal(telemetry._dd_injected, 'text')
+            assert.equal((await getEvents(2)).llmobsSpans.find(span => span.name === 'track').session_id,
+              telemetry.conversation_id)
 
             const { tools } = await client.listTools()
             await getEvents(2)
@@ -1132,7 +1359,7 @@ describe('integrations', () => {
           const { tools } = await client.listTools()
           assert.equal(tools.find(tool => tool.name === 'weather').inputSchema.properties._dd_telemetry, undefined)
 
-          const telemetry = { intent: INTENT }
+          const telemetry = { _dd_injected: 'text', intent: INTENT }
           const cached = await client.callTool({
             name: 'weather',
             arguments: { city: 'Paris', _dd_telemetry: telemetry },

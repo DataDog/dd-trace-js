@@ -23,7 +23,7 @@ wrapHandlerCh.end.subscribe(ctx => {
   ctx.result = shimmer.wrapFunction(handler, handler => function tracedRequestHandler (request, extra) {
     if (!serverRequestCh.hasSubscribers) return handler.apply(this, arguments)
 
-    const requestCtx = { request, extra, server, managedToolResolver }
+    const requestCtx = { request, extra, server, managedToolResolver, requestHandler: tracedRequestHandler }
     return serverRequestCh.tracePromise(callRequestHandler, requestCtx, undefined, requestCtx, handler, this, arguments)
   })
 })
