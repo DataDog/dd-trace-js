@@ -12,7 +12,7 @@ const sinon = require('sinon')
 
 const { storage } = require('../../../datadog-core')
 const aiguardAutoInstrumentation = require('../../src/aiguard')
-const { RequestServers, createClientServer, linkMcpTools, recordListedTools } = require('../../src/aiguard/mcp')
+const { RequestServers, createClientServer, linkMcpTools, recordListedTools } = require('../../src/aiguard/mcp-servers')
 const { getChatCompletionsOutputEvaluations } = require('../../src/aiguard/messages/openai')
 const NoopAIGuard = require('../../src/aiguard/noop')
 const { withRequest } = require('../../src/appsec/store')

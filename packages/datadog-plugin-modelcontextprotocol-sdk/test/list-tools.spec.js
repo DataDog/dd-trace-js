@@ -8,7 +8,7 @@ const path = require('node:path')
 const { channel } = require('dc-polyfill')
 
 const aiguardMcp = require('../../dd-trace/src/aiguard/integrations/mcp')
-const { linkMcpTools } = require('../../dd-trace/src/aiguard/mcp')
+const { linkMcpTools } = require('../../dd-trace/src/aiguard/mcp-servers')
 const { createIntegrationTestSuite } = require('../../dd-trace/test/setup/helpers/plugin-test-helpers')
 
 const listToolsResultCh = channel('dd-trace:mcp:listTools:result')
