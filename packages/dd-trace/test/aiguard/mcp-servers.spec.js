@@ -7,10 +7,10 @@ const { promisify } = require('node:util')
 
 const { describe, it } = require('mocha')
 
-const { RequestServers, createClientServer, linkMcpTools, recordListedTools } = require('../../src/aiguard/mcp')
+const { RequestServers, createClientServer, linkMcpTools, recordListedTools } = require('../../src/aiguard/mcp-servers')
 
-/** @typedef {import('../../src/aiguard/mcp').ClientServer} ClientServer */
-/** @typedef {import('../../src/aiguard/mcp').TransportInfo} TransportInfo */
+/** @typedef {import('../../src/aiguard/mcp-servers').ClientServer} ClientServer */
+/** @typedef {import('../../src/aiguard/mcp-servers').TransportInfo} TransportInfo */
 
 const exec = promisify(execFile)
 
@@ -350,7 +350,7 @@ describe('AI Guard MCP helpers', () => {
       servers.reference(remote, 'search', 'search')
       servers.reference(remote, '__proto__', '__proto__')
 
-      const [entry] = /** @type {import('../../src/aiguard/mcp').McpServer[]} */ (servers.list())
+      const [entry] = /** @type {import('../../src/aiguard/mcp-servers').McpServer[]} */ (servers.list())
       assert.ok(Object.hasOwn(entry.tools, '__proto__'))
       assert.strictEqual(JSON.stringify(entry.tools), '{"search":"search","__proto__":"__proto__"}')
     })

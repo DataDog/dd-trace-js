@@ -3,10 +3,10 @@
 const { channel, tracingChannel } = require('dc-polyfill')
 
 const log = require('../../log')
-const { createClientServer, recordListedTools, recordToolSchema } = require('../mcp')
+const { createClientServer, recordListedTools, recordToolSchema } = require('../mcp-servers')
 
-/** @typedef {import('../mcp').ClientServer} ClientServer */
-/** @typedef {import('../mcp').TransportInfo} TransportInfo */
+/** @typedef {import('../mcp-servers').ClientServer} ClientServer */
+/** @typedef {import('../mcp-servers').TransportInfo} TransportInfo */
 
 /**
  * @typedef {object} AgentsServerOptions The options of an MCP server class of `@openai/agents`.

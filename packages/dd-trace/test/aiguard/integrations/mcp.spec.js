@@ -8,7 +8,7 @@ const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 const { AIGuardAbortError } = require('../../../src/aiguard/errors')
-const realMcp = require('../../../src/aiguard/mcp')
+const realMcp = require('../../../src/aiguard/mcp-servers')
 const { SOURCE_AUTO } = require('../../../src/aiguard/tags')
 
 const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
@@ -135,7 +135,7 @@ describe('AIGuard MCP integration', () => {
     const recordListedTools = sinon.stub().throws(new Error('unable to record'))
     mcp = proxyquire('../../../src/aiguard/integrations/mcp', {
       '../../log': log,
-      '../mcp': { ...require('../../../src/aiguard/mcp'), recordListedTools },
+      '../mcp-servers': { ...require('../../../src/aiguard/mcp-servers'), recordListedTools },
     })
     mcp.enable()
 
@@ -738,7 +738,7 @@ describe('AIGuard MCP integration', () => {
         mcp.disable()
         mcp = proxyquire('../../../src/aiguard/integrations/mcp', {
           '../../log': log,
-          '../mcp': { ...realMcp, [functionName]: sinon.stub().throws(new Error(`${functionName} failed`)) },
+          '../mcp-servers': { ...realMcp, [functionName]: sinon.stub().throws(new Error(`${functionName} failed`)) },
         })
         mcp.enable()
       }
