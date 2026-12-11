@@ -45,6 +45,10 @@ class MetadataScope {
     this.#metadata = metadata
   }
 
+  get [activation] () {
+    return this
+  }
+
   get [capture] () {
     this.#capture ??= new Capture(this.#metadata)
     return this.#capture
@@ -127,9 +131,9 @@ function createLegacyScope (source, span) {
     return new SpanOnlyScope(span)
   }
 
-  const parentCapture = source instanceof Capture ? source : source[capture]
-  if (parentCapture) {
-    return new MetadataScope(span, { ...parentCapture.getMetadata() })
+  const parentScope = source instanceof Capture ? source : source[activation]
+  if (parentScope) {
+    return new MetadataScope(span, { ...parentScope.getMetadata() })
   }
 
   const { span: _span, ...metadata } = /** @type {Exclude<typeof source, Capture>} */ (source)
