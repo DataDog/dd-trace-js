@@ -1382,6 +1382,20 @@ describe('Config', () => {
     assert.strictEqual(getConfig({ site: 'DATADOGHQ.EU' }).site, 'datadoghq.eu')
   })
 
+  it('should read the Azure subscription and resource group from the environment', () => {
+    let config = getConfig()
+
+    assert.strictEqual(config.DD_AZURE_SUBSCRIPTION_ID, undefined)
+    assert.strictEqual(config.DD_AZURE_RESOURCE_GROUP, undefined)
+
+    process.env.DD_AZURE_SUBSCRIPTION_ID = 'subscription'
+    process.env.DD_AZURE_RESOURCE_GROUP = 'group'
+    config = getConfig()
+
+    assert.strictEqual(config.DD_AZURE_SUBSCRIPTION_ID, 'subscription')
+    assert.strictEqual(config.DD_AZURE_RESOURCE_GROUP, 'group')
+  })
+
   it('should keep standard gRPC protocols inert when OTLP exporters are inactive', () => {
     process.env.OTEL_TRACES_EXPORTER = 'none'
     process.env.OTEL_LOGS_EXPORTER = 'none'
