@@ -2,15 +2,23 @@
 
 const assert = require('node:assert/strict')
 
-const { channel } = require('dc-polyfill')
+const { channel, tracingChannel } = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 const { AIGuardAbortError } = require('../../../src/aiguard/errors')
+const realMcp = require('../../../src/aiguard/mcp-servers')
 const { SOURCE_AUTO } = require('../../../src/aiguard/tags')
 
 const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
+// The channels that the rewriter adds to @openai/agents-core.
+const agentsServerConstructorChannels = {
+  MCPServerStdio: tracingChannel('orchestrion:@openai/agents-core:MCPServerStdio_constructor'),
+  MCPServerStreamableHttp: tracingChannel('orchestrion:@openai/agents-core:MCPServerStreamableHttp_constructor'),
+  MCPServerSSE: tracingChannel('orchestrion:@openai/agents-core:MCPServerSSE_constructor'),
+}
+const mcpToFunctionToolChannel = tracingChannel('orchestrion:@openai/agents-core:mcpToFunctionTool')
 const chatCompletionsInterceptChannel = channel('dd-trace:openai:chat.completions:intercept')
 const responsesInterceptChannel = channel('dd-trace:openai:responses:intercept')
 
@@ -61,6 +69,36 @@ function listTools (mcpClient, names) {
   return tools
 }
 
+/**
+ * Creates an MCP server object of `@openai/agents`, as its rewritten constructor does.
+ *
+ * @param {keyof typeof agentsServerConstructorChannels} className
+ * @param {object} options
+ */
+function createAgentsServer (className, options) {
+  const ctx = { arguments: [options] }
+  return agentsServerConstructorChannels[className].traceSync(() => {
+    ctx.self = { options }
+    return ctx.self
+  }, ctx)
+}
+
+/**
+ * Converts a listed tool as the rewritten mcpToFunctionTool of `@openai/agents` does: the function tool
+ * gets a copy of the listed schema.
+ *
+ * @param {{ name: string, inputSchema: object }} mcpTool
+ * @param {object} agentsServer
+ * @param {string} [name] The model-visible name.
+ */
+function convertAgentsTool (mcpTool, agentsServer, name = mcpTool.name) {
+  return mcpToFunctionToolChannel.traceSync(() => ({
+    type: 'function',
+    name,
+    parameters: { ...mcpTool.inputSchema, required: [], additionalProperties: true },
+  }), { arguments: [mcpTool, agentsServer, false, {}] })
+}
+
 describe('AIGuard MCP integration', () => {
   let evaluate
   let log
@@ -83,9 +121,13 @@ describe('AIGuard MCP integration', () => {
   })
 
   it('unsubscribes when the integration is disabled', () => {
+    const agentsChannels = [...Object.values(agentsServerConstructorChannels), mcpToFunctionToolChannel]
+    assert.ok(agentsChannels.every(({ end }) => end.hasSubscribers))
+
     mcp.disable()
 
     assert.strictEqual(listToolsResultChannel.hasSubscribers, false)
+    assert.ok(agentsChannels.every(({ end }) => !end.hasSubscribers))
   })
 
   it('logs and contains a failure to record the listed tools', () => {
@@ -566,6 +608,170 @@ describe('AIGuard MCP integration', () => {
 
       assert.ok(!Object.hasOwn(evaluate.firstCall.args[0][1].tool_calls[0], 'mcp'))
       assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1], 'mcpServers'), false)
+    })
+
+    describe('of the MCP servers of @openai/agents', () => {
+      const stdioOptions = { name: 'local-files', command: 'npx', args: ['-y', 'pkg', '--token', 'secret'] }
+
+      /**
+       * Converts the listed tool of an agents server, and evaluates a model response that calls it.
+       *
+       * @param {object} agentsServer
+       * @param {string} [name] The model-visible name.
+       */
+      async function callAgentsTool (agentsServer, name) {
+        const mcpTool = { name: 'search', inputSchema: { type: 'object', properties: { q: { type: 'string' } } } }
+        const functionTool = convertAgentsTool(mcpTool, agentsServer, name)
+        const ctx = interceptChat({
+          messages: [{ role: 'user', content: 'Find x' }],
+          tools: [chatTool(functionTool.name, functionTool.parameters)],
+        })
+        await ctx.onResult(chatBody(functionTool.name, '{"q":"x"}'))
+      }
+
+      for (const [className, options, server] of [
+        ['MCPServerStdio', stdioOptions, { transport: 'stdio', command: 'npx', args: ['pkg'] }],
+        [
+          'MCPServerStreamableHttp',
+          { name: 'local-files', url: REMOTE_URL },
+          { transport: 'streamable_http', url: REMOTE_SERVER_URL },
+        ],
+        ['MCPServerSSE', { name: 'local-files', url: REMOTE_URL }, { transport: 'sse', url: REMOTE_SERVER_URL }],
+      ]) {
+        it(`links the function tool to the ${className} server, with its configured name`, async () => {
+          await callAgentsTool(createAgentsServer(className, options))
+
+          sinon.assert.calledOnce(evaluate)
+          assert.deepStrictEqual(evaluate.firstCall.args[0][1].tool_calls[0].mcp, { server_id: 'mcp_1' })
+          assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{
+            id: 'mcp_1',
+            managed_by: 'client',
+            name: 'local-files',
+            ...server,
+            tools: { search: 'search' },
+          }])
+        })
+      }
+
+      it('splits the full command of a stdio server', async () => {
+        await callAgentsTool(createAgentsServer('MCPServerStdio', { fullCommand: 'npx -y pkg --token secret' }))
+
+        assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{
+          id: 'mcp_1',
+          managed_by: 'client',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['pkg'],
+          tools: { search: 'search' },
+        }])
+      })
+
+      it('maps the model-visible name of the function tool to the original tool', async () => {
+        await callAgentsTool(createAgentsServer('MCPServerStdio', stdioOptions), 'mcp_local_files__search')
+
+        assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers[0].tools, { mcp_local_files__search: 'search' })
+      })
+
+      for (const name of [undefined, '']) {
+        it(`sends no name for the name ${JSON.stringify(name)}, for which @openai/agents makes one`, async () => {
+          await callAgentsTool(createAgentsServer('MCPServerStdio', { ...stdioOptions, name }))
+
+          const [server] = evaluate.firstCall.args[1].mcpServers
+          assert.strictEqual(server.command, 'npx')
+          assert.ok(!Object.hasOwn(server, 'name'))
+        })
+      }
+
+      it('links a server that only its configured name identifies', async () => {
+        const options = { name: 'atlassian', url: 'http://bücher.example/mcp' }
+
+        await callAgentsTool(createAgentsServer('MCPServerStreamableHttp', options))
+
+        assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{
+          id: 'mcp_1',
+          managed_by: 'client',
+          transport: 'streamable_http',
+          name: 'atlassian',
+          tools: { search: 'search' },
+        }])
+      })
+
+      it('does not link the function tool of a server that nothing identifies', async () => {
+        await callAgentsTool(createAgentsServer('MCPServerStreamableHttp', { url: 'http://bücher.example/mcp' }))
+
+        assert.ok(!Object.hasOwn(evaluate.firstCall.args[0][1].tool_calls[0], 'mcp'))
+        assert.ok(!Object.hasOwn(evaluate.firstCall.args[1], 'mcpServers'))
+      })
+
+      it('does not link the function tool of a server object that it did not see constructed', async () => {
+        await callAgentsTool({ name: 'local-files' })
+
+        assert.ok(!Object.hasOwn(evaluate.firstCall.args[0][1].tool_calls[0], 'mcp'))
+        assert.ok(!Object.hasOwn(evaluate.firstCall.args[1], 'mcpServers'))
+      })
+
+      it('keeps the error of a failed constructor', () => {
+        const failure = new Error('Invalid fullCommand')
+
+        assert.throws(() => agentsServerConstructorChannels.MCPServerStdio.traceSync(() => { throw failure }, {
+          arguments: [{ fullCommand: '' }],
+        }), error => error === failure)
+        sinon.assert.notCalled(log.debug)
+      })
+
+      it('keeps the error of a failed conversion', () => {
+        const agentsServer = createAgentsServer('MCPServerStdio', stdioOptions)
+        const failure = new Error('conversion failed')
+
+        assert.throws(() => mcpToFunctionToolChannel.traceSync(() => { throw failure }, {
+          arguments: [{ name: 'search', inputSchema: {} }, agentsServer, false, {}],
+        }), error => error === failure)
+        sinon.assert.notCalled(log.debug)
+      })
+
+      /**
+       * Enables an integration whose AI Guard MCP helper throws in one function.
+       *
+       * @param {string} functionName
+       */
+      function enableWithFailingHelper (functionName) {
+        mcp.disable()
+        mcp = proxyquire('../../../src/aiguard/integrations/mcp', {
+          '../../log': log,
+          '../mcp-servers': { ...realMcp, [functionName]: sinon.stub().throws(new Error(`${functionName} failed`)) },
+        })
+        mcp.enable()
+      }
+
+      it('logs and contains a failure to build the server of a new server object', () => {
+        enableWithFailingHelper('createClientServer')
+
+        const agentsServer = createAgentsServer('MCPServerStdio', stdioOptions)
+
+        assert.deepStrictEqual(agentsServer, { options: stdioOptions })
+        sinon.assert.calledOnceWithExactly(
+          log.debug,
+          'AIGuard: unable to read the MCP server of @openai/agents: %s',
+          'createClientServer failed'
+        )
+      })
+
+      it('logs and contains a failure to record the function tool', () => {
+        enableWithFailingHelper('recordToolSchema')
+        const agentsServer = createAgentsServer('MCPServerStdio', stdioOptions)
+        const functionTool = { type: 'function', name: 'search', parameters: {} }
+
+        const result = mcpToFunctionToolChannel.traceSync(() => functionTool, {
+          arguments: [{ name: 'search', inputSchema: {} }, agentsServer, false, {}],
+        })
+
+        assert.strictEqual(result, functionTool)
+        sinon.assert.calledOnceWithExactly(
+          log.debug,
+          'AIGuard: unable to record the MCP tool of @openai/agents: %s',
+          'recordToolSchema failed'
+        )
+      })
     })
   })
 })

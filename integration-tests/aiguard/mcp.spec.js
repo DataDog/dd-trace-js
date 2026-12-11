@@ -7,7 +7,7 @@ const path = require('node:path')
 const { after, before, beforeEach, describe, it } = require('mocha')
 
 const { spawnProcAndExpectExit } = require('../helpers')
-const { LOCAL_URLS, expectedServer, useMcpApp } = require('./mcp-helpers')
+const { LOCAL_URLS, expectedServer, itLinksAgentsMcpTools, useMcpApp } = require('./mcp-helpers')
 
 const SDKS = ['v1', 'v2']
 
@@ -25,6 +25,7 @@ describe('AIGuard MCP client tool calls', () => {
     '@modelcontextprotocol/sdk@1.32.2',
     '@modelcontextprotocol/client@2.4.0',
     'openai@6',
+    '@openai/agents@0.14.3',
     'zod',
   ])
   const { attributes, assertNoSecrets, effects, get, mcpEvaluations, state } = harness
@@ -160,6 +161,10 @@ describe('AIGuard MCP client tool calls', () => {
         assert.ok(!sent.includes('xn--') && !sent.includes('bücher'))
       })
     }
+
+    describe('of @openai/agents 0.14.3, which uses MCP v1', () => {
+      itLinksAgentsMcpTools(harness)
+    })
 
     describe('with stream analysis on', () => {
       before(() => {

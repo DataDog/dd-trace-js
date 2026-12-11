@@ -52,7 +52,7 @@ const PYTHON_MODULE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/
 
 /** @type {WeakMap<object, ListedTool>} */
 const toolsBySchema = new WeakMap()
-let hasListedTools = false
+let hasRecordedTools = false
 
 /**
  * Returns the URL of a remote server that is safe to send: the scheme, the host, the port when it
@@ -310,6 +310,21 @@ class RequestServers {
 }
 
 /**
+ * Records the schema object of one MCP tool, so that a model request can link a function tool with
+ * this parameters object to the MCP server.
+ *
+ * @param {ClientServer|undefined} server
+ * @param {unknown} schema
+ * @param {unknown} originalName The original MCP tool name.
+ */
+function recordToolSchema (server, schema, originalName) {
+  if (!server || schema === null || typeof schema !== 'object' || typeof originalName !== 'string') return
+
+  toolsBySchema.set(schema, { server, originalName })
+  hasRecordedTools = true
+}
+
+/**
  * Records the input schema of each listed tool, so that a model request can link a function tool
  * to its MCP server by schema identity.
  *
@@ -319,25 +334,20 @@ class RequestServers {
 function recordListedTools (server, tools) {
   if (!server || !Array.isArray(tools)) return
 
-  for (const tool of tools) {
-    const schema = tool?.inputSchema
-    if (schema === null || typeof schema !== 'object' || typeof tool.name !== 'string') continue
-
-    toolsBySchema.set(schema, { server, originalName: tool.name })
-    hasListedTools = true
-  }
+  for (const tool of tools) recordToolSchema(server, tool?.inputSchema, tool?.name)
 }
 
 /**
- * Links the function tools of one model request to the MCP tools that a client listed. A function
- * tool links only when its parameters object is the listed input schema, never by its name alone.
+ * Links the function tools of one model request to recorded MCP tools. A function tool links only when
+ * its parameters object is a recorded tool schema, never by its name alone: the input schema that a client
+ * listed, or the schema that `@openai/agents` built from it.
  *
  * @param {unknown} requestTools
  * @param {(tool: object) => { name?: unknown, parameters?: unknown }|undefined} getFunction
  * @returns {McpToolLink|undefined} undefined when no tool links.
  */
 function linkMcpTools (requestTools, getFunction) {
-  if (!hasListedTools || !Array.isArray(requestTools)) return
+  if (!hasRecordedTools || !Array.isArray(requestTools)) return
 
   /** @type {McpToolLink|undefined} */
   let tools
@@ -358,4 +368,5 @@ module.exports = {
   createProviderServer,
   linkMcpTools,
   recordListedTools,
+  recordToolSchema,
 }

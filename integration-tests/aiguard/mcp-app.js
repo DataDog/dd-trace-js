@@ -15,6 +15,14 @@ const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js')
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js')
 const { SSEServerTransport } = require('@modelcontextprotocol/sdk/server/sse.js')
 const { StreamableHTTPServerTransport } = require('@modelcontextprotocol/sdk/server/streamableHttp.js')
+const {
+  Agent,
+  MCPServerStdio,
+  MCPServerStreamableHttp,
+  OpenAIChatCompletionsModel,
+  run,
+  setDefaultOpenAIClient,
+} = require('@openai/agents')
 const express = require('express')
 const OpenAI = require('openai')
 const { z } = require('zod')
@@ -32,6 +40,8 @@ fs.writeFileSync(path.join(npxDir, 'npx'), `#!/usr/bin/env node\nrequire(${JSON.
 fs.chmodSync(path.join(npxDir, 'npx'), 0o755)
 
 const openai = new OpenAI({ apiKey: 'test-key', baseURL: process.env.OPENAI_BASE_URL })
+// The default model of @openai/agents uses the Responses API with this client.
+setDefaultOpenAIClient(openai)
 const inProcessEffects = []
 
 /**
@@ -272,6 +282,53 @@ app.get('/mcp/runtools', async (req, res) => {
     res.json({ blocked: false, content, calls })
   } catch (error) {
     sendError(res, error)
+  }
+})
+
+/**
+ * Returns the MCP server object of `@openai/agents` for the transport kind.
+ *
+ * @param {string} kind
+ * @param {string|undefined} name Without a name, `@openai/agents` makes one from the command or the URL.
+ */
+function createAgentsServer (kind, name) {
+  if (kind === 'streamable_http') {
+    return new MCPServerStreamableHttp({
+      name,
+      url: streamableHttpUrl().href,
+      requestInit: { headers: { Authorization: `Bearer ${SECRET}` } },
+    })
+  }
+  return new MCPServerStdio({
+    name,
+    command: process.execPath,
+    args: [STDIO_SERVER, '--api-key', SECRET],
+    env: { MCP_SIDE_EFFECT_FILE: SIDE_EFFECT_FILE, SECRET_ENV: SECRET },
+  })
+}
+
+// An agent with an MCP server of @openai/agents. The agent gives the model a function tool with a copy of
+// the listed schema, runs the tool call of the model through the server and calls the model again. With
+// api=responses, the agent uses its default Responses model and prefixes the tool names with the server name.
+app.get('/mcp/agents', async (req, res) => {
+  const transport = String(req.query.transport ?? 'stdio')
+  const server = createAgentsServer(transport, req.query.named === 'false' ? undefined : 'local-files')
+  try {
+    await server.connect()
+    const agent = new Agent({
+      name: 'writer',
+      instructions: 'Write the line with the tool.',
+      mcpServers: [server],
+      ...(req.query.api === 'responses'
+        ? { mcpConfig: { includeServerInToolNames: true } }
+        : { model: new OpenAIChatCompletionsModel(openai, 'gpt-4o-mini') }),
+    })
+    const result = await run(agent, `CALL ${JSON.stringify({ text: String(req.query.text) })}`)
+    res.json({ blocked: false, output: result.finalOutput })
+  } catch (error) {
+    sendError(res, error)
+  } finally {
+    await server.close()
   }
 })
 
