@@ -1,20 +1,23 @@
 'use strict'
 
-const assert = require('assert/strict')
+const assert = require('node:assert/strict')
+const { once } = require('node:events')
 
 const dc = require('dc-polyfill')
 const { describe, it, beforeEach, before, after } = require('mocha')
+const { major } = require('semver')
 const sinon = require('sinon')
 
 const agent = require('../../dd-trace/test/plugins/agent')
-const { withVersions } = require('../../dd-trace/test/setup/mocha')
 const httpRequest = require('../../dd-trace/test/setup/helpers/http-client')
+const loadHono = require('../../dd-trace/test/setup/helpers/load-hono')
+const { withVersions } = require('../../dd-trace/test/setup/mocha')
 
-withVersions('hono', 'hono', version => {
+withVersions('hono', 'hono', (versionKey, _moduleName, version) => {
   describe('hono instrumentation', () => {
     let routeChannelCb, handleChannelCb, errorChannelCb, nextChannelCb
     let enterChannelCb, exitChannelCb, finishChannelCb
-    let port, server, middlewareCalled
+    let hono, port, server, middlewareCalled
 
     const routeChannel = dc.channel('apm:hono:request:route')
     const handleChannel = dc.channel('apm:hono:request:handle')
@@ -28,10 +31,10 @@ withVersions('hono', 'hono', version => {
       return agent.load('hono', { client: false })
     })
 
-    before((done) => {
-      const { Hono } = require(`../../../versions/hono@${version}`).get()
+    before(async () => {
+      hono = await loadHono(versionKey, version)
       const { serve } = require('../../../versions/@hono/node-server').get()
-      const app = new Hono()
+      const app = new hono.Hono()
 
       // Add a middleware
       app.use(async function named (_c, next) {
@@ -49,10 +52,9 @@ withVersions('hono', 'hono', version => {
         throw new Error('test error')
       })
 
-      server = serve({ port: 0, fetch: app.fetch }, (info) => {
-        port = info.port
-        done()
-      })
+      server = serve({ port: 0, fetch: app.fetch })
+      await once(server, 'listening')
+      port = server.address().port
     })
 
     beforeEach(() => {
@@ -85,15 +87,29 @@ withVersions('hono', 'hono', version => {
     })
 
     after(() => {
-      server.close()
+      server?.close()
       return agent.close()
     })
+
+    if (major(version) >= 5) {
+      it('shares the instrumented constructor between import and require', function () {
+        // eslint-disable-next-line n/no-unsupported-features/node-builtins -- require(ESM) can be disabled.
+        if (!process.features.require_module) this.skip()
+
+        const { Hono } = require(`../../../versions/hono@${versionKey}`).get()
+        assert.strictEqual(Hono, hono.Hono)
+        class SubApp extends Hono {}
+        assert.ok(new Hono() instanceof Hono)
+        assert.ok(new SubApp() instanceof SubApp)
+        assert.ok(!(new Hono() instanceof SubApp))
+      })
+    }
 
     it('should publish to handleChannel on request', async () => {
       const res = await httpRequest.get(`http://localhost:${port}/test`)
 
       assert.strictEqual(res.data, 'OK')
-      sinon.assert.called(handleChannelCb)
+      sinon.assert.calledOnce(handleChannelCb)
     })
 
     it('should publish to middleware channels', async () => {
@@ -148,9 +164,8 @@ withVersions('hono', 'hono', version => {
       let localMiddlewareCalled
 
       beforeEach(() => {
-        const { Hono } = require(`../../../versions/hono@${version}`).get()
         localMiddlewareCalled = sinon.stub()
-        localApp = new Hono()
+        localApp = new hono.Hono()
         localApp.use(async function localNamed (_c, next) {
           localMiddlewareCalled()
           await next()
