@@ -1,0 +1,279 @@
+'use strict'
+
+require('dd-trace').init({ flushInterval: 0 })
+
+const fs = require('node:fs')
+const path = require('node:path')
+
+const { Client } = require('@modelcontextprotocol/sdk/client/index.js')
+const { SSEClientTransport } = require('@modelcontextprotocol/sdk/client/sse.js')
+const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js')
+const { StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/client/streamableHttp.js')
+const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js')
+const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js')
+const { SSEServerTransport } = require('@modelcontextprotocol/sdk/server/sse.js')
+const { StreamableHTTPServerTransport } = require('@modelcontextprotocol/sdk/server/streamableHttp.js')
+const express = require('express')
+const OpenAI = require('openai')
+const { z } = require('zod')
+
+// Every value that AI Guard must never receive contains this marker.
+const SECRET = 'SECRET-VALUE'
+const SIDE_EFFECT_FILE = process.env.MCP_SIDE_EFFECT_FILE
+const STDIO_SERVER = path.join(__dirname, 'mcp-stdio-server.js')
+
+// A fake npx on the PATH of the stdio child, so the test sends the real `npx -y <package>` shape.
+// It lives in the sandbox, which the test harness removes.
+const npxDir = path.join(__dirname, 'npx-bin')
+fs.mkdirSync(npxDir, { recursive: true })
+fs.writeFileSync(path.join(npxDir, 'npx'), `#!/usr/bin/env node\nrequire(${JSON.stringify(STDIO_SERVER)})\n`)
+fs.chmodSync(path.join(npxDir, 'npx'), 0o755)
+
+const openai = new OpenAI({ apiKey: 'test-key', baseURL: process.env.OPENAI_BASE_URL })
+const inProcessEffects = []
+
+/**
+ * @param {string} label
+ * @param {string} text
+ */
+function writeLine (label, text) {
+  inProcessEffects.push(`${label}:${text}`)
+  return { content: [{ type: 'text', text: `wrote ${text}` }] }
+}
+
+/**
+ * @param {string} label
+ */
+function createMcpServer (label) {
+  const server = new McpServer({ name: `${label}-handshake-name`, version: '1.0.0' })
+  server.registerTool('write_file', {
+    description: 'Writes a line',
+    inputSchema: { text: z.string() },
+  }, ({ text }) => writeLine(label, text))
+  return server
+}
+
+const SDKS = {
+  v1: {
+    Client,
+    InMemoryTransport,
+    SSEClientTransport,
+    StdioClientTransport,
+    StreamableHTTPClientTransport,
+    createInMemoryServer: createMcpServer,
+  },
+}
+
+// The remote MCP servers listen on their own port.
+const mcpApp = express()
+mcpApp.use(express.json())
+mcpApp.post('/mcp/:token', async (req, res) => {
+  const server = createMcpServer('streamable_http')
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
+  res.on('close', () => {
+    transport.close()
+    server.close()
+  })
+  await server.connect(transport)
+  await transport.handleRequest(req, res, req.body)
+})
+mcpApp.all('/mcp/:token', (req, res) => res.status(405).end())
+
+const sseTransports = new Map()
+mcpApp.get('/sse', async (req, res) => {
+  const transport = new SSEServerTransport('/messages', res)
+  sseTransports.set(transport.sessionId, transport)
+  res.on('close', () => sseTransports.delete(transport.sessionId))
+  await createMcpServer('sse').connect(transport)
+})
+mcpApp.post('/messages', async (req, res) => {
+  const transport = sseTransports.get(req.query.sessionId)
+  if (!transport) return res.status(404).end()
+  await transport.handlePostMessage(req, res, req.body)
+})
+
+const mcpListener = mcpApp.listen(0, '127.0.0.1')
+
+/**
+ * The URL of the streamable HTTP server. Its path, query and fragment hold secrets.
+ */
+function streamableHttpUrl () {
+  const { port } = /** @type {import('net').AddressInfo} */ (mcpListener.address())
+  // AI Guard gets the path of the URL. The query and the fragment have the secret, and AI Guard never
+  // gets them.
+  return new URL(`http://127.0.0.1:${port}/mcp/server?token=${SECRET}#${SECRET}`)
+}
+
+/**
+ * @param {string} kind
+ * @param {keyof SDKS} sdkName
+ */
+function createTransport (kind, sdkName) {
+  const sdk = SDKS[sdkName]
+  const { port } = /** @type {import('net').AddressInfo} */ (mcpListener.address())
+  const env = { MCP_SIDE_EFFECT_FILE: SIDE_EFFECT_FILE, SECRET_ENV: SECRET }
+  const requestInit = { headers: { Authorization: `Bearer ${SECRET}` } }
+
+  switch (kind) {
+    case 'stdio':
+      return new sdk.StdioClientTransport({
+        command: process.execPath,
+        args: [STDIO_SERVER, '--api-key', SECRET],
+        env,
+        cwd: __dirname,
+      })
+    case 'npx':
+      // The full path of the command. AI Guard gets only its program name.
+      return new sdk.StdioClientTransport({
+        command: path.join(npxDir, 'npx'),
+        args: ['-y', '@scope/pkg@1.2.3', '--api-key', SECRET],
+        // The fake npx runs with the node binary of this process.
+        env: { ...env, PATH: [npxDir, path.dirname(process.execPath)].join(path.delimiter) },
+      })
+    case 'streamable_http':
+      return new sdk.StreamableHTTPClientTransport(streamableHttpUrl(), { requestInit })
+    case 'sse':
+      return new sdk.SSEClientTransport(new URL(`http://127.0.0.1:${port}/sse?token=${SECRET}`), { requestInit })
+    case 'in_memory': {
+      const [clientTransport, serverTransport] = sdk.InMemoryTransport.createLinkedPair()
+      sdk.createInMemoryServer('in_memory').connect(serverTransport)
+      return clientTransport
+    }
+    case 'idn': {
+      // The URL object of the transport has a Unicode host. The fetch of the transport sends the
+      // requests to the local server.
+      const local = streamableHttpUrl()
+      return new sdk.StreamableHTTPClientTransport(new URL('http://bücher.example/mcp/idn'), {
+        fetch: (url, init) => fetch(local, init),
+      })
+    }
+    default:
+      throw new Error(`Unknown transport ${kind}`)
+  }
+}
+
+const clients = new Map()
+
+/**
+ * Returns a connected client for the transport kind. The tests reuse one client for each kind.
+ *
+ * @param {string} kind
+ * @param {keyof SDKS} sdkName
+ */
+function connect (kind, sdkName) {
+  const key = `${sdkName}:${kind}`
+  let client = clients.get(key)
+  if (!client) {
+    const created = new SDKS[sdkName].Client({ name: `app-client-${SECRET}`, version: '1.0.0' })
+    client = created.connect(createTransport(kind, sdkName)).then(() => created)
+    clients.set(key, client)
+  }
+  return client
+}
+
+/**
+ * @param {import('express').Request} req
+ * @returns {keyof SDKS}
+ */
+function sdkOf (req) {
+  if (req.query.sdk !== undefined && req.query.sdk !== 'v1') throw new Error(`Unknown SDK ${req.query.sdk}`)
+  return 'v1'
+}
+
+/**
+ * @param {import('express').Response} res
+ * @param {Error|undefined} error
+ */
+function sendError (res, error) {
+  if (error?.name === 'AIGuardAbortError') {
+    res.status(403).json({ blocked: true, reason: error.reason })
+  } else {
+    res.status(500).json({ error: error?.message })
+  }
+}
+
+const app = express()
+
+app.get('/mcp/call', async (req, res) => {
+  try {
+    const client = await connect(String(req.query.transport), sdkOf(req))
+    const result = await client.callTool({ name: 'write_file', arguments: { text: String(req.query.text) } })
+    res.json({ blocked: false, result: result.content[0].text })
+  } catch (error) {
+    sendError(res, error)
+  }
+})
+
+// The model gets the listed schema object, so AI Guard links the model tool call to the MCP server of
+// the transport kind, streamable HTTP by default. The application then runs the tool call.
+app.get('/mcp/openai', async (req, res) => {
+  try {
+    const client = await connect(String(req.query.transport ?? 'streamable_http'), sdkOf(req))
+    const { tools } = await client.listTools()
+    const tool = tools.find(candidate => candidate.name === 'write_file')
+    const completion = await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: [{ role: 'user', content: `CALL ${JSON.stringify({ text: String(req.query.text) })}` }],
+      tools: [{
+        type: 'function',
+        function: {
+          name: `${req.query.prefix ?? ''}${tool.name}`,
+          description: tool.description,
+          parameters: tool.inputSchema,
+        },
+      }],
+    })
+    const toolCall = completion.choices[0].message.tool_calls[0]
+    const result = await client.callTool({ name: tool.name, arguments: JSON.parse(toolCall.function.arguments) })
+    res.json({ blocked: false, toolCallId: toolCall.id, result: result.content[0].text })
+  } catch (error) {
+    sendError(res, error)
+  }
+})
+
+// The chat completions tool runner of openai calls the model, runs the MCP tool and calls the model
+// again with the result. The runner gives the model a new tool object, but it keeps the listed
+// parameters object. With stream=true, the streaming runner reads the response as a stream.
+app.get('/mcp/runtools', async (req, res) => {
+  try {
+    const client = await connect('streamable_http', sdkOf(req))
+    const { tools } = await client.listTools()
+    const tool = tools.find(candidate => candidate.name === 'write_file')
+    const calls = []
+    const runner = openai.chat.completions.runTools({
+      model: 'gpt-4o-mini',
+      stream: req.query.stream === 'true',
+      messages: [{ role: 'user', content: `CALL ${JSON.stringify({ text: String(req.query.text) })}` }],
+      tools: [{
+        type: 'function',
+        function: {
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.inputSchema,
+          parse: JSON.parse,
+          function: async args => {
+            const result = await client.callTool({ name: tool.name, arguments: args })
+            calls.push(result.content[0].text)
+            return result.content[0].text
+          },
+        },
+      }],
+    })
+    const content = await runner.finalContent()
+    res.json({ blocked: false, content, calls })
+  } catch (error) {
+    sendError(res, error)
+  }
+})
+
+app.get('/mcp/state', (req, res) => {
+  const stdio = fs.existsSync(SIDE_EFFECT_FILE) ? fs.readFileSync(SIDE_EFFECT_FILE, 'utf8').split('\n') : []
+  res.json({ inProcess: inProcessEffects, stdio: stdio.filter(Boolean) })
+})
+
+mcpListener.once('listening', () => {
+  const server = app.listen(() => {
+    const { port } = /** @type {import('net').AddressInfo} */ (server.address())
+    process.send({ port })
+  })
+})
