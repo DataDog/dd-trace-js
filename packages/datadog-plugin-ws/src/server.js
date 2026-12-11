@@ -12,6 +12,7 @@ const {
 } = require('../../dd-trace/src/plugins/util/http-otel-semantics')
 const {
   createWebSocketSpanContext,
+  getQueryTraceCarrier,
   hasTraceHeaders,
   initWebSocketMessageCounters,
 } = require('./util')
@@ -64,8 +65,13 @@ class WSServerPlugin extends TracingPlugin {
 
     ctx.args = { options }
 
-    // Extract distributed tracing context from request headers
-    const childOf = this.tracer.extract(HTTP_HEADERS, req.headers)
+    // Headers take precedence; the query string is a fallback when clients cannot set them,
+    // like browsers with WebSockets.
+    const headersHaveTraceContext = hasTraceHeaders(req.headers)
+    const queryCarrier = headersHaveTraceContext ? undefined : getQueryTraceCarrier(url)
+    // Merge into one carrier because each extraction resets baggage taken from the headers.
+    const carrier = { ...req.headers, ...queryCarrier }
+    const childOf = this.tracer.extract(HTTP_HEADERS, carrier)
 
     const service = this.serviceName({ pluginConfig: this.config })
     const meta = {
@@ -99,7 +105,7 @@ class WSServerPlugin extends TracingPlugin {
       'service.name': span.context().getTag('service.name'),
     }
     ctx.socket.spanContext = createWebSocketSpanContext(ctx.span._spanContext)
-    ctx.socket.hasTraceHeaders = hasTraceHeaders(req.headers)
+    ctx.socket.hasTraceHeaders = hasTraceHeaders(carrier)
 
     // Initialize message counters for span pointers
     initWebSocketMessageCounters(ctx.socket)
