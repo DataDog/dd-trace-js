@@ -183,6 +183,8 @@ describe('scope retention', () => {
     metadata: 'releases finished spans when their scopes carry metadata',
     rebind: 'releases finished spans when Data Streams replaces scope metadata',
     otel: 'releases finished OpenTelemetry spans in a timer chain',
+    http: 'releases finished spans in an HTTP polling chain',
+    'http-metadata': 'releases finished spans when an HTTP polling chain carries metadata',
     capture: 'preserves missing and empty creation scopes',
     live: 'preserves live metadata across scope reactivation',
     transitions: 'publishes scope entry and restoration for callbacks and errors',
@@ -199,6 +201,7 @@ describe('scope retention', () => {
           ...process.env,
           DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false',
           DD_REMOTE_CONFIGURATION_ENABLED: 'false',
+          DD_DATA_STREAMS_HTTP_ENABLED: 'false',
         },
       })
     })

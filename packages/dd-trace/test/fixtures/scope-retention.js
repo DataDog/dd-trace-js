@@ -33,6 +33,8 @@ if (scenario === 'capture') {
   checkTransitions()
 } else if (scenario === 'mixed') {
   checkMixedScope()
+} else if (scenario === 'http' || scenario === 'http-metadata') {
+  checkHttpClientRetention(scenario === 'http-metadata')
 } else {
   const hasMetadata = scenario === 'metadata' || scenario === 'rebind'
   if (hasMetadata) setDataStreamsContext(pathway)
@@ -83,6 +85,58 @@ if (scenario === 'capture') {
   }
 
   poll()
+}
+
+/** @param {boolean} hasMetadata */
+function checkHttpClientRetention (hasMetadata) {
+  tracer.use('http', { server: false })
+
+  const http = require('node:http')
+  const server = http.createServer((_req, res) => res.end('ok'))
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
+  const sampled = new Map()
+  let ticks = 0
+
+  server.listen(0, '127.0.0.1', () => {
+    const address = /** @type {import('node:net').AddressInfo} */ (server.address())
+    const url = `http://127.0.0.1:${address.port}/`
+
+    tracer.trace('poller', seed => {
+      const traceId = seed.context().toTraceId()
+      const seedId = seed.context().toSpanId()
+      if (hasMetadata) setDataStreamsContext(pathway)
+      poll()
+
+      function poll () {
+        http.get(url, { agent }).once('response', res => {
+          assert.strictEqual(res.statusCode, 200)
+          res.once('end', () => {
+            const active = scope.active()
+            assert.ok(active)
+            assert.strictEqual(active.context().toTraceId(), traceId)
+            assert.notStrictEqual(active.context().toSpanId(), seedId)
+            assert.strictEqual(getDataStreamsContext(), hasMetadata ? pathway : null)
+
+            if (++ticks === 3 || ticks === 15 || ticks === 30) sampled.set(ticks, new WeakRef(active))
+            setImmediate(ticks === 40 ? checkRetainedSpans : poll)
+          })
+          res.resume()
+        })
+      }
+    })
+  })
+
+  function checkRetainedSpans () {
+    try {
+      const collectGarbage = /** @type {() => void} */ (global.gc)
+      collectGarbage()
+      const retained = [...sampled].filter(([, span]) => span.deref()).map(([tick]) => tick)
+      assert.deepStrictEqual(retained, [])
+    } finally {
+      agent.destroy()
+      server.close()
+    }
+  }
 }
 
 /**
