@@ -71,6 +71,17 @@ describe('profiling cloud resource attributes', () => {
     })
   })
 
+  it('treats empty Cloud Run job variables as unset, but keeps the first task index', () => {
+    process.env.CLOUD_RUN_JOB = 'my-job'
+    process.env.CLOUD_RUN_EXECUTION = ''
+    process.env.CLOUD_RUN_TASK_INDEX = '0'
+    assert.deepStrictEqual(getCloudResourceAttributes(config), {
+      'cloud.provider': 'gcp',
+      'cloud.platform': 'gcp_cloud_run',
+      'gcp.cloud_run.job.task_index': 0,
+    })
+  })
+
   it('has the platform and resource ID of an Azure container app, as serverless-init makes it', () => {
     process.env.CONTAINER_APP_NAME = 'My-App'
     assert.deepStrictEqual(getCloudResourceAttributes(config), {
@@ -89,6 +100,14 @@ describe('profiling cloud resource attributes', () => {
     assert.strictEqual(
       getCloudResourceAttributes(getConfigFresh())['cloud.resource_id'],
       '/subscriptions/subscription/resourcegroups/group/providers/microsoft.app/containerapps/my-app'
+    )
+  })
+
+  it('treats an empty Azure configuration of a container app as unset', () => {
+    process.env.CONTAINER_APP_NAME = 'my-app'
+    assert.deepStrictEqual(
+      getCloudResourceAttributes({ DD_AZURE_SUBSCRIPTION_ID: '', DD_AZURE_RESOURCE_GROUP: '' }),
+      { 'cloud.provider': 'azure', 'cloud.platform': 'azure.container_apps' }
     )
   })
 

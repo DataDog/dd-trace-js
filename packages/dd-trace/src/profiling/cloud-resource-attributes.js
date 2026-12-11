@@ -80,6 +80,8 @@ function warnOfMissingContainerAppConfig () {
 }
 
 /**
+ * The attributes without unset ones: undefined, or an empty string, as from an empty environment variable.
+ *
  * @template T
  * @param {Record<string, T | undefined>} attributes
  * @returns {Record<string, T>}
@@ -88,7 +90,7 @@ function withoutUnset (attributes) {
   /** @type {Record<string, T>} */
   const result = {}
   for (const [key, value] of Object.entries(attributes)) {
-    if (value !== undefined) {
+    if (value !== undefined && value !== '') {
       result[key] = value
     }
   }
