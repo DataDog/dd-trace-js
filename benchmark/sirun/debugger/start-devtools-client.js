@@ -75,6 +75,7 @@ const breakpoint = { sourceFile, line }
 const captureTimeoutMs = Number(process.env.DD_DYNAMIC_INSTRUMENTATION_CAPTURE_TIMEOUT_MS || '1000')
 const evaluationTimeoutMs = Number(process.env.DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS || '50')
 const url = new URL('http://127.0.0.1:8126')
+const service = 'debugger-benchmark'
 const config = {
   DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED: false,
   DD_TRACE_GIT_METADATA_ENABLED: false,
@@ -92,7 +93,8 @@ const config = {
   hostname: 'debugger-benchmark',
   logLevel: 'error',
   port: 8126,
-  service: 'debugger-benchmark',
+  service,
+  resource: { DD_SERVICE: service },
   tags: { 'runtime-id': 'debugger-benchmark' },
   agent: { DD_TRACE_AGENT_URL: url },
   url,

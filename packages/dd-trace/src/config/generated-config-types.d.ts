@@ -7,6 +7,7 @@ export interface GeneratedConfig {
   _DD_TEST_PARALLELIZATION_METADATA_FILE: string | undefined;
   _DD_TRACE_METRICS_OTEL_FLUSH_INTERVAL: number;
   agent: {
+    DD_SITE: string;
     DD_TRACE_AGENT_PROTOCOL_VERSION: string;
     DD_TRACE_AGENT_URL: URL;
   };
@@ -572,6 +573,9 @@ export interface GeneratedConfig {
     pollInterval: number;
   };
   reportHostname: boolean;
+  resource: {
+    DD_SERVICE: string;
+  };
   rum: {
     DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: boolean;
   };
@@ -588,8 +592,6 @@ export interface GeneratedConfig {
     DD_TRACE_SAMPLE_RATE: number | undefined;
     DD_TRACE_SAMPLING_RULES: import('../../../../index').SamplingRule[];
   };
-  service: string;
-  site: string;
   startupLogs: boolean;
   stats: {
     DD_TRACE_STATS_COMPUTATION_ENABLED: boolean;

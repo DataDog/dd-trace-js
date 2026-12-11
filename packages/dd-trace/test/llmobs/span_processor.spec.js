@@ -44,7 +44,10 @@ describe('span processor', () => {
       '../config/helper': { getEnvironmentVariable },
     })
 
-    processor = new LLMObsSpanProcessor({ llmobs: { DD_LLMOBS_ENABLED: true } })
+    processor = new LLMObsSpanProcessor({
+      llmobs: { DD_LLMOBS_ENABLED: true },
+      resource: {},
+    })
     processor.setWriter(writer)
   })
 

@@ -230,9 +230,9 @@ describe('DataStreamsProcessor', () => {
     port: 8126,
     flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
     dataStreams: { DD_DATA_STREAMS_ENABLED: true },
+    resource: { DD_SERVICE: 'service1' },
     env: 'test',
     version: 'v1',
-    service: 'service1',
     tags: { foo: 'foovalue', bar: 'barvalue' },
   }
 
@@ -598,7 +598,7 @@ describe('DataStreamsProcessor', () => {
       })
       const withProcessTags = new Processor({
         ...config,
-        service: 'service-b',
+        resource: { ...config.resource, DD_SERVICE: 'service-b' },
         env: 'test',
       })
       clearTimeout(withProcessTags.timer)
@@ -660,7 +660,7 @@ describe('DataStreamsProcessor with forged parent contexts', () => {
       dataStreams: { DD_DATA_STREAMS_ENABLED: true },
       flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
       env: 'test',
-      service: 'service1',
+      resource: { DD_SERVICE: 'service1' },
     })
     clearTimeout(processor.timer)
     clock = sinon.useFakeTimers({ now: DEFAULT_TIMESTAMP, toFake: ['Date'] })
@@ -695,9 +695,9 @@ describe('DataStreamsProcessor#setCheckpoint payload size', () => {
     agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
     hostname: '127.0.0.1',
     port: 8126,
+    resource: { DD_SERVICE: 'service1' },
     env: 'test',
     version: 'v1',
-    service: 'service1',
     tags: {},
   }
 
@@ -801,9 +801,9 @@ describe('DataStreamsProcessor.trackTransaction', () => {
     agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
     hostname: '127.0.0.1',
     port: 8126,
+    resource: { DD_SERVICE: 'service1' },
     env: 'test',
     version: 'v1',
-    service: 'service1',
     tags: {},
   }
 
@@ -911,9 +911,9 @@ describe('_serializeBuckets with transactions', () => {
     agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
     hostname: '127.0.0.1',
     port: 8126,
+    resource: { DD_SERVICE: 'service1' },
     env: 'test',
     version: 'v1',
-    service: 'service1',
     tags: {},
   }
 

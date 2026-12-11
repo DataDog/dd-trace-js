@@ -147,8 +147,8 @@ describe('OpenFeature discovery retry policy', () => {
 
   function start (source, url = 'http://localhost:8126', apiKey = 'test-api-key') {
     const config = {
-      agent: { DD_TRACE_AGENT_URL: new URL(url) },
-      site: 'datadoghq.com',
+      agent: { DD_TRACE_AGENT_URL: new URL(url), DD_SITE: 'datadoghq.com' },
+      resource: {},
       DD_API_KEY: apiKey,
       featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: source },
     }
