@@ -439,10 +439,11 @@ describe('ci-visibility requests fs-cache', () => {
 
       let fetchCalls = 0
       const realOpenSync = fs.openSync
-      let openCount = 0
-      sinon.stub(fs, 'openSync').callsFake((filePath, ...args) => {
-        const fd = realOpenSync(filePath, ...args)
-        if (filePath === lockPath && ++openCount === 1) {
+      let takeoverAcquires = 0
+      sinon.stub(fs, 'openSync').callsFake((filePath, flags, ...rest) => {
+        const fd = realOpenSync(filePath, flags, ...rest)
+        const isCreate = typeof flags === 'number' && (flags & fs.constants.O_CREAT) !== 0
+        if (filePath === lockPath && isCreate && ++takeoverAcquires === 1) {
           // Simulate cache appearing right as takeover acquires the lock
           writeToCache(key, 'appeared-during-takeover')
         }
@@ -460,8 +461,10 @@ describe('ci-visibility requests fs-cache', () => {
       })
 
       assert.strictEqual(fetchCalls, 0)
+      assert.strictEqual(takeoverAcquires, 0)
       await clock.tickAsync(50)
       assert.strictEqual(await resultPromise, 'appeared-during-takeover')
+      assert.strictEqual(takeoverAcquires, 1)
       assert.strictEqual(fetchCalls, 0)
       assert.strictEqual(fs.existsSync(lockPath), false)
     })
