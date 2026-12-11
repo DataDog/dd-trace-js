@@ -17,7 +17,7 @@ function setAgentStrategy (config, setWritersAgentlessValue) {
     return
   }
 
-  fetchAgentInfo(config.url, (err, agentInfo) => {
+  fetchAgentInfo(config.agent.DD_TRACE_AGENT_URL, (err, agentInfo) => {
     if (err) {
       setWritersAgentlessValue(true, false)
       return

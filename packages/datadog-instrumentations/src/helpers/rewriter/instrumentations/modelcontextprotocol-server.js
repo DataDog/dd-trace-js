@@ -17,7 +17,13 @@ function entry (className, methodName, kind) {
 }
 
 module.exports = [
+  {
+    module: { name: '@modelcontextprotocol/server', versionRange: '>=2', filePath: /^dist\/index\.[cm]js$/ },
+    functionQuery: { functionName: 'createMcpHandler', kind: 'Sync' },
+    channelName: 'createMcpHandler',
+  },
   entry('Server', '_wrapHandler', 'Sync'),
+  entry('Server', 'projectCallToolResult', 'Sync'),
   entry('McpServer', 'registerTool', 'Sync'),
   entry('McpServer', 'executeToolHandler', 'Async'),
 ]

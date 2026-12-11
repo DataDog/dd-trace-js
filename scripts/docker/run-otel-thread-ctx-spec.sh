@@ -59,8 +59,10 @@ exec docker run --rm \
         stage /dd-source /tmp/work
 
         cd /tmp/work
-        npm install --no-audit --no-fund
+        BUN_VERSION=$(node -p "require(\"./package.json\").devDependencies.bun")
+        npm install --global --no-audit --no-fund "bun@$BUN_VERSION"
+        bun install --frozen-lockfile
 
         echo "==> running mocha"
-        npx mocha --timeout 60000 packages/dd-trace/test/otel-thread-ctx.spec.js
+        ./node_modules/.bin/mocha --timeout 60000 packages/dd-trace/test/otel-thread-ctx.spec.js
     '

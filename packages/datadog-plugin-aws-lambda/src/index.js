@@ -14,6 +14,8 @@ const { patchConsole, unpatchConsole } = require('./console-patcher')
 const { extractDurableFunctionContext, extractDurableExecutionStatus } = require('./context/durable-function')
 const { getInvocationTags } = require('./invocation-metadata')
 const { tagObject } = require('./payload')
+const { getSpanPointerAttributes } = require('./span-pointers')
+const { addLambdaTriggerTags } = require('./xray')
 const { parseEventSource, extractTriggerTags, extractHTTPStatusCodeTag } = require('./trigger')
 
 const legacyStorage = storage('legacy')
@@ -85,10 +87,11 @@ class AwsLambdaPlugin extends TracingPlugin {
     if (context.config?.createInferredSpan ?? this.config.createInferredSpan) {
       const inferrer = new SpanInferrer(this.tracer, {
         service: getEnvironmentVariable('DD_SERVICE'),
-        serviceMapping: this._tracerConfig.serviceMapping,
+        serviceMapping: this._tracerConfig.tracing.DD_SERVICE_MAPPING,
         serviceRepresentationEnabled: context.config?.serviceRepresentationEnabled ??
           this.config.serviceRepresentationEnabled,
-        removeIntegrationServiceNamesEnabled: this._tracerConfig.spanRemoveIntegrationFromService,
+        removeIntegrationServiceNamesEnabled:
+          this._tracerConfig.tracing.DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED,
       })
       try {
         // The source listener gates inferred authorizer decoding with encodeAuthorizerContext.
@@ -102,9 +105,15 @@ class AwsLambdaPlugin extends TracingPlugin {
     let meta = {}
     try {
       meta = getInvocationTags(context.context, context.stepFunctionContext, context.config?.datadogLambdaVersion)
-      context.triggerTags = extractTriggerTags(context.event, context.context, parseEventSource(context.event))
+      const eventSource = parseEventSource(context.event)
+      context.triggerTags = extractTriggerTags(context.event, context.context, eventSource)
       Object.assign(meta, context.triggerTags)
       context.durableFunctionContext = extractDurableFunctionContext(context.event)
+      const addSpanPointers = context.config?.addSpanPointers
+      // The shim falls back only for undefined; an explicit null stays disabled.
+      if (addSpanPointers === undefined ? this.config.addSpanPointers : addSpanPointers) {
+        context.spanPointers = getSpanPointerAttributes(eventSource, context.event)
+      }
     } catch (error) {
       log.debug('Unable to prepare Lambda invocation metadata: %s', error)
     }
@@ -172,6 +181,11 @@ class AwsLambdaPlugin extends TracingPlugin {
       // it fired is left untouched here.
       // The shim's tracer.wrap finishes the invocation before onCompleteInvocation finishes its parent.
       context.lambdaSpan?.finish()
+      try {
+        if (context.triggerTags) addLambdaTriggerTags(context.triggerTags)
+      } catch (error) {
+        log.debug('Unable to add Lambda trigger tags to X-Ray metadata: %s', error)
+      }
       const inferred = context.inferredSpan
       let finishTime
       try {
@@ -193,6 +207,10 @@ class AwsLambdaPlugin extends TracingPlugin {
           log.debug('Unable to inject Lambda authorizer context: %s', error)
         }
       }
+    } catch (error) {
+      // The shim catches onCompleteInvocation failures outside the listener and retries next invocation.
+      // Keep that boundary here so an escaping listener error cannot disable the native plugin.
+      if (error instanceof Error) log.debug('Failed to complete Lambda listener: %s', error)
     } finally {
       if (context.lambdaLogContext) context.lambdaLogContext.active = false
     }
@@ -225,6 +243,16 @@ class AwsLambdaPlugin extends TracingPlugin {
       if (context.durableFunctionContext) context.lambdaSpan.addTags(context.durableFunctionContext)
       const executionStatus = extractDurableExecutionStatus(context.event, context.result)
       if (executionStatus !== undefined) context.lambdaSpan.setTag('aws.durable.execution_status', executionStatus)
+      if (context.spanPointers) {
+        const root = context.inferredSpan?.span || context.lambdaSpan
+        for (const pointer of context.spanPointers) {
+          try {
+            root.addSpanPointer(pointer.kind, pointer.direction, pointer.hash)
+          } catch (error) {
+            log.debug('Unable to add Lambda span pointer: %s', error)
+          }
+        }
+      }
     } catch (error) {
       log.debug('Unable to tag completed Lambda invocation: %s', error)
     }

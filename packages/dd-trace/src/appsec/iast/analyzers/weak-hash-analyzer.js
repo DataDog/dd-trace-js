@@ -10,6 +10,7 @@ const INSECURE_HASH_ALGORITHMS = new Set([
   'md4', 'md4WithRSAEncryption', 'RSA-MD4',
   'RSA-MD5', 'md5', 'md5-sha1', 'ssl3-md5', 'md5WithRSAEncryption',
   'RSA-SHA1', 'RSA-SHA1-2', 'sha1', 'md5-sha1', 'sha1WithRSAEncryption', 'ssl3-sha1',
+  'sha-1', '1.3.14.3.2.26', '1.2.840.113549.2.5', '1.2.840.113549.2.4',
 ].map(algorithm => algorithm.toLowerCase()))
 
 const EXCLUDED_LOCATIONS = getNodeModulesPaths(
@@ -33,8 +34,18 @@ const EXCLUDED_PATHS_FROM_STACK = [
   path.join('node_modules', 'keygrip', path.sep),
 ]
 class WeakHashAnalyzer extends Analyzer {
+  #algorithms = INSECURE_HASH_ALGORITHMS
+
   constructor () {
     super(WEAK_HASH)
+  }
+
+  configure (config) {
+    if (config.tracerConfig) {
+      const algorithms = config.tracerConfig.iast.DD_IAST_WEAK_HASH_ALGORITHMS
+      this.#algorithms = algorithms?.length ? new Set(algorithms) : INSECURE_HASH_ALGORITHMS
+    }
+    super.configure(config)
   }
 
   onConfigure () {
@@ -43,7 +54,7 @@ class WeakHashAnalyzer extends Analyzer {
 
   _isVulnerable (algorithm) {
     if (typeof algorithm === 'string') {
-      return INSECURE_HASH_ALGORITHMS.has(algorithm.toLowerCase())
+      return this.#algorithms.has(algorithm.toLowerCase())
     }
     return false
   }

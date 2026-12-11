@@ -142,6 +142,15 @@ const cipherCh = channel('datadog:crypto:cipher:start')
         sinon.assert.calledOnceWithMatch(hashing, { algorithm: 'sha256' })
       })
 
+      it('publishes datadog:crypto:hashing:start for hash', function () {
+        if (typeof crypto.hash !== 'function') this.skip()
+
+        const digest = crypto.hash('sha256', 'x')
+
+        assert.equal(digest, '2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881')
+        sinon.assert.calledOnceWithMatch(hashing, { algorithm: 'sha256' })
+      })
+
       it('publishes datadog:crypto:cipher:start for createCipheriv', () => {
         const key = crypto.randomBytes(32)
         const iv = crypto.randomBytes(16)

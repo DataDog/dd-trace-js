@@ -23,7 +23,7 @@ const {
   FINAL_FLUSH_TIMEOUT,
 } = require('../../../src/ci-visibility/final-flush')
 const getConfig = require('../../../src/config')
-const { defaults: { hostname, port } } = require('../../../src/config/defaults')
+const { defaults } = require('../../../src/config/defaults')
 const ciVisibilityLog = require('../../../src/log')
 const telemetry = require('../../../src/telemetry')
 const { incrementCountMetric: actualIncrementCountMetric } = require('../../../src/ci-visibility/telemetry')
@@ -38,6 +38,9 @@ const {
 } = require('../../../src/ci-visibility/requests/upload-test-screenshot')
 
 const sketchesJsPath = require.resolve('../../../../../vendor/dist/@datadog/sketches-js')
+const DEFAULT_AGENT_URL = new URL(
+  `http://${defaults.hostname}:${defaults.port}`
+)
 
 let sendGitMetadataRequest = actualSendGitMetadataRequest
 let uploadCoverageReportRequest = actualUploadCoverageReportRequest
@@ -81,13 +84,21 @@ const CiVisibilityExporterBase = proxyquire('../../../src/ci-visibility/exporter
 // The real tracer Config always carries a `testOptimization` namespace object.
 // Default it here so the partial config stand-ins below mirror that guarantee.
 class CiVisibilityExporter extends CiVisibilityExporterBase {
+  /** @param {object} config */
   constructor (config) {
-    super({ testOptimization: {}, ...config })
+    const { url = DEFAULT_AGENT_URL, ...tracerConfig } = config
+    super({
+      agent: { DD_TRACE_AGENT_URL: url },
+      tags: {},
+      testOptimization: {},
+      flush: { DD_TRACE_FLUSH_INTERVAL: defaults['flush.DD_TRACE_FLUSH_INTERVAL'] },
+      ...tracerConfig,
+    })
   }
 }
 
 describe('CI Visibility Exporter', () => {
-  const url = new URL(`http://${hostname}:${port}`)
+  const url = DEFAULT_AGENT_URL
   let originalApiKey
 
   beforeEach(() => {
@@ -1305,7 +1316,7 @@ describe('CI Visibility Exporter', () => {
           flush: sinon.spy((done) => done?.()),
           setUrl: sinon.spy(),
         }
-        const ciVisibilityExporter = new CiVisibilityExporter({ url, flushInterval: 0 })
+        const ciVisibilityExporter = new CiVisibilityExporter({ url, flush: { DD_TRACE_FLUSH_INTERVAL: 0 } })
         ciVisibilityExporter._isInitialized = true
         ciVisibilityExporter._writer = writer
         ciVisibilityExporter._canUseCiVisProtocol = true
@@ -1324,7 +1335,7 @@ describe('CI Visibility Exporter', () => {
           flush: sinon.spy(done => done?.()),
           setUrl: sinon.spy(),
         }
-        const ciVisibilityExporter = new CiVisibilityExporter({ url, flushInterval: 0 })
+        const ciVisibilityExporter = new CiVisibilityExporter({ url, flush: { DD_TRACE_FLUSH_INTERVAL: 0 } })
         ciVisibilityExporter._isInitialized = true
         ciVisibilityExporter._writer = writer
         ciVisibilityExporter._canUseCiVisProtocol = true
@@ -1395,7 +1406,7 @@ describe('CI Visibility Exporter', () => {
         flush: sinon.spy((done) => done?.()),
         setUrl: sinon.spy(),
       }
-      const ciVisibilityExporter = new CiVisibilityExporter({ url, flushInterval: 0 })
+      const ciVisibilityExporter = new CiVisibilityExporter({ url, flush: { DD_TRACE_FLUSH_INTERVAL: 0 } })
       ciVisibilityExporter._isInitialized = true
       ciVisibilityExporter._canUseCiVisProtocol = true
       ciVisibilityExporter._writer = writer
@@ -1414,7 +1425,7 @@ describe('CI Visibility Exporter', () => {
         flush: sinon.spy(done => flushCallbacks.push(done)),
         setUrl: sinon.spy(),
       }
-      const ciVisibilityExporter = new CiVisibilityExporter({ url, flushInterval: 0 })
+      const ciVisibilityExporter = new CiVisibilityExporter({ url, flush: { DD_TRACE_FLUSH_INTERVAL: 0 } })
       ciVisibilityExporter._isInitialized = true
       ciVisibilityExporter._canUseCiVisProtocol = true
       ciVisibilityExporter._writer = writer
@@ -1442,7 +1453,7 @@ describe('CI Visibility Exporter', () => {
         flush: sinon.spy(done => { flushWriter = done }),
         setUrl: sinon.spy(),
       }
-      const ciVisibilityExporter = new CiVisibilityExporter({ url, flushInterval: 0 })
+      const ciVisibilityExporter = new CiVisibilityExporter({ url, flush: { DD_TRACE_FLUSH_INTERVAL: 0 } })
       ciVisibilityExporter._isInitialized = true
       ciVisibilityExporter._canUseCiVisProtocol = true
       ciVisibilityExporter._writer = writer
@@ -2001,9 +2012,9 @@ describe('CI Visibility Exporter', () => {
         const ciVisibilityExporter = new CiVisibilityExporter({
           env: 'ci',
           version: '1.0.0',
+          service: 'my-service',
           url,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
-          service: 'my-service',
         })
         ciVisibilityExporter._isInitialized = true
         ciVisibilityExporter._logsWriter = writer
@@ -2074,7 +2085,7 @@ describe('CI Visibility Exporter', () => {
           flush: sinon.spy(),
         }
         const ciVisibilityExporter = new CiVisibilityExporter({
-          flushInterval: 0,
+          flush: { DD_TRACE_FLUSH_INTERVAL: 0 },
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })
         ciVisibilityExporter._isInitialized = true

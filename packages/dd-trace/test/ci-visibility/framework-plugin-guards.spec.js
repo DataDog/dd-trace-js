@@ -7,7 +7,17 @@ const proxyquire = require('proxyquire').noPreserveCache()
 const sinon = require('sinon')
 
 const { channel } = require('../../../datadog-instrumentations/src/helpers/instrument')
-const { TEST_STATUS } = require('../../src/plugins/util/test')
+const {
+  DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS,
+  TEST_CODE_OWNERS,
+  TEST_MODULE_ID,
+  TEST_NAME,
+  TEST_SESSION_ID,
+  TEST_SOURCE_FILE,
+  TEST_STATUS,
+  TEST_SUITE,
+  TEST_SUITE_ID,
+} = require('../../src/plugins/util/test')
 
 require('../setup/core')
 
@@ -201,6 +211,109 @@ describe('Test Optimization framework plugin safety guards', () => {
         { isInit: true, appClosingCalled: false },
         { isInit: false, appClosingCalled: true },
       ])
+    })
+  })
+
+  describe('PlaywrightPlugin', () => {
+    it('enriches worker reports, caches relative paths per root, and clears path caches when roots change', () => {
+      const PlaywrightPlugin = proxyquire('../../../datadog-plugin-playwright/src', {})
+      const exportedTraces = []
+      const exportTelemetry = sinon.spy()
+      const plugin = new PlaywrightPlugin({
+        _exporter: {
+          export: trace => exportedTraces.push(trace),
+          exportTelemetry,
+        },
+        _config: { testOptimization: {} },
+      })
+      plugin.configure({ enabled: true, tracing: {} }, false)
+      plugin.testEnvironmentMetadata = { 'git.commit.sha': 'abc123' }
+      plugin.frameworkVersion = '1.50.0'
+      plugin.rootDir = '/repo'
+      plugin.repositoryRoot = '/repo'
+      plugin.codeOwnersEntries = [{ pattern: 'tests/**', owners: ['@qa'] }]
+      plugin.testSessionSpan = {
+        context: () => ({
+          toTraceId: () => 'session-1',
+          getTags: () => ({ [DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS]: 'true' }),
+        }),
+      }
+      plugin.testModuleSpan = {
+        context: () => ({ toSpanId: () => 'module-1' }),
+      }
+      plugin._testSuiteSpansByTestSuiteAbsolutePath.set('/repo/tests/auth.spec.ts', {
+        context: () => ({ toSpanId: () => 'suite-1' }),
+      })
+
+      try {
+        channel('ci:playwright:worker:report').publish({
+          traces: [
+            [{
+              name: 'playwright.test',
+              span_id: '10',
+              trace_id: '20',
+              parent_id: '0',
+              meta: {
+                [TEST_NAME]: 'first test',
+                test_suite_absolute_path: '/repo/tests/auth.spec.ts',
+              },
+            }],
+            [{
+              name: 'playwright.test',
+              span_id: '11',
+              trace_id: '21',
+              parent_id: '0',
+              meta: {
+                [TEST_NAME]: 'second test',
+                test_suite_absolute_path: '/repo/tests/auth.spec.ts',
+                test_source_absolute_path: '/repo/tests/shared/helper.ts',
+              },
+            }],
+          ],
+          takeFailureMedia: () => undefined,
+        })
+
+        assert.strictEqual(exportedTraces.length, 2)
+        const firstSpan = exportedTraces[0][0]
+        assert.strictEqual(firstSpan.meta[TEST_SESSION_ID], 'session-1')
+        assert.strictEqual(firstSpan.meta[TEST_MODULE_ID], 'module-1')
+        assert.strictEqual(firstSpan.meta[TEST_SUITE_ID], 'suite-1')
+        assert.strictEqual(firstSpan.meta[DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS], 'true')
+        assert.strictEqual(firstSpan.meta[TEST_SUITE], 'tests/auth.spec.ts')
+        assert.strictEqual(firstSpan.meta[TEST_SOURCE_FILE], 'tests/auth.spec.ts')
+        assert.strictEqual(firstSpan.meta[TEST_CODE_OWNERS], '["@qa"]')
+        assert.strictEqual(firstSpan.resource, 'tests/auth.spec.ts.first test')
+        assert.strictEqual(Object.hasOwn(firstSpan.meta, 'test_suite_absolute_path'), false)
+        assert.strictEqual(Object.hasOwn(firstSpan.meta, 'test_source_absolute_path'), false)
+
+        const secondSpan = exportedTraces[1][0]
+        assert.strictEqual(secondSpan.meta[TEST_SUITE], 'tests/auth.spec.ts')
+        assert.strictEqual(secondSpan.meta[TEST_SOURCE_FILE], 'tests/shared/helper.ts')
+        assert.strictEqual(Object.hasOwn(secondSpan.meta, 'test_source_absolute_path'), false)
+
+        // Changing roots invalidates cached relative paths.
+        plugin.rootDir = '/repo/tests'
+        plugin.repositoryRoot = '/repo'
+        channel('ci:playwright:worker:report').publish({
+          traces: [[{
+            name: 'playwright.test',
+            span_id: '12',
+            trace_id: '22',
+            parent_id: '0',
+            meta: {
+              [TEST_NAME]: 're-rooted test',
+              test_suite_absolute_path: '/repo/tests/auth.spec.ts',
+            },
+          }]],
+          takeFailureMedia: () => undefined,
+        })
+
+        const rerootedSpan = exportedTraces[2][0]
+        assert.strictEqual(rerootedSpan.meta[TEST_SUITE], 'auth.spec.ts')
+        assert.strictEqual(rerootedSpan.meta[TEST_SOURCE_FILE], 'tests/auth.spec.ts')
+      } finally {
+        plugin.configure({ enabled: false, tracing: {} }, false)
+      }
     })
   })
 })

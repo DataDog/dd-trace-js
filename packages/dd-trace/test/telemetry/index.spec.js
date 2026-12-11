@@ -158,7 +158,14 @@ describe('telemetry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: DEFAULT_HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: '' },
+      tracing: {
+        DD_TRACE_EXPERIMENTAL_EXPORTER: '',
+        DD_TRACE_PEER_SERVICE_MAPPING: {
+          service_1: 'remapped_service_1',
+          service_2: 'remapped_service_2',
+        },
+      },
+      agent: {},
       hostname: 'localhost',
       port: traceAgent.address().port,
       service: 'test service',
@@ -171,10 +178,6 @@ describe('telemetry', () => {
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: 'true' },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: true },
-      peerServiceMapping: {
-        service_1: 'remapped_service_1',
-        service_2: 'remapped_service_2',
-      },
       DD_INSTRUMENTATION_INSTALL_ID: '68e75c48-57ca-4a12-adfc-575c4b05fcbe',
       DD_INSTRUMENTATION_INSTALL_TYPE: 'k8s_single_step',
       DD_INSTRUMENTATION_INSTALL_TIME: '1703188212',
@@ -329,6 +332,7 @@ describe('telemetry', () => {
           DD_TELEMETRY_HEARTBEAT_INTERVAL: 60000,
           DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
         },
+        agent: {},
         hostname: 'localhost',
         port: (/** @type {import('net').AddressInfo} */ (server.address())).port,
         appsec: { DD_APPSEC_SCA_ENABLED: false },
@@ -408,6 +412,7 @@ describe('telemetry app-heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
       service: 'test service',
@@ -472,6 +477,7 @@ describe('Telemetry profiler product', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: DEFAULT_HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
       service: 'test service',
@@ -630,6 +636,7 @@ describe('Telemetry extended heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
       service: 'test service',
@@ -676,6 +683,7 @@ describe('Telemetry extended heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
       service: 'test service',
@@ -784,6 +792,7 @@ describe('Telemetry extended heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
       service: 'test service',
@@ -881,6 +890,7 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
       service: 'test service',
@@ -975,6 +985,7 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
       service: 'test service',
@@ -1051,6 +1062,7 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
       service: 'test service',
@@ -1118,6 +1130,7 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
       service: 'test service',
@@ -1207,6 +1220,7 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
       service: 'test service',
@@ -1308,6 +1322,7 @@ describe('AVM OSS', () => {
               DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
             },
             tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: '' },
+            agent: {},
             hostname: 'localhost',
             port: traceAgent.address().port,
             service: 'test service',
@@ -1386,6 +1401,81 @@ describe('AVM OSS', () => {
   })
 })
 
+describe('Telemetry runtime detection', () => {
+  let clock
+  let versionsStub
+
+  beforeEach(() => {
+    clock = sinon.useFakeTimers({
+      toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    })
+  })
+
+  afterEach(() => {
+    versionsStub?.restore()
+    versionsStub = undefined
+    clock.restore()
+  })
+
+  function captureApplication () {
+    let capturedApplication
+    const telemetry = proxyquire('../../src/telemetry/telemetry', {
+      '../exporters/common/docker': {
+        id () {
+          return 'test docker id'
+        },
+      },
+      './send-data': {
+        sendData (config, application, host, reqType) {
+          if (reqType === 'app-started') {
+            capturedApplication = application
+          }
+        },
+      },
+    })
+
+    telemetry.start({
+      telemetry: {
+        DD_INSTRUMENTATION_TELEMETRY_ENABLED: true,
+        DD_TELEMETRY_HEARTBEAT_INTERVAL: DEFAULT_HEARTBEAT_INTERVAL,
+        DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
+      },
+      agent: {},
+      hostname: 'localhost',
+      port: 0,
+      service: 'test service',
+      version: '1.2.3-beta4',
+      appsec: { DD_APPSEC_ENABLED: false, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
+      profiling: { DD_PROFILING_ENABLED: 'false' },
+      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
+      env: 'preprod',
+      tags: { 'runtime-id': '1a2b3c' },
+    }, { _pluginsByName: {} })
+
+    return capturedApplication
+  }
+
+  it('reports nodejs runtime by default', () => {
+    const application = captureApplication()
+
+    assert.strictEqual(application.language_name, 'nodejs')
+    assert.strictEqual(application.language_version, process.versions.node)
+    assert.strictEqual(application.runtime_name, 'nodejs')
+    assert.strictEqual(application.runtime_version, process.versions.node)
+  })
+
+  it('reports bun runtime when process.versions.bun is set', () => {
+    versionsStub = sinon.stub(process, 'versions').value({ ...process.versions, bun: '1.4.4' })
+
+    const application = captureApplication()
+
+    assert.strictEqual(application.language_name, 'nodejs')
+    assert.strictEqual(application.language_version, process.versions.node)
+    assert.strictEqual(application.runtime_name, 'bun')
+    assert.strictEqual(application.runtime_version, '1.4.4')
+  })
+})
+
 async function testSeq (seqId, reqType, validatePayload) {
   while (traceAgent.reqs.length < seqId) {
     await once(traceAgent, 'handled-req')
@@ -1435,6 +1525,8 @@ async function testSeq (seqId, reqType, validatePayload) {
       tracer_version: tracerVersion,
       language_name: 'nodejs',
       language_version: process.versions.node,
+      runtime_name: 'nodejs',
+      runtime_version: process.versions.node,
     },
     host,
   })

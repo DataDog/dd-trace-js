@@ -23,7 +23,7 @@ describe('LLMObsEvalMetricsWriter', () => {
 
   it('constructs the url with the correct values', () => {
     writer = new LLMObsEvalMetricsWriter({
-      site: 'datadoghq.com',
+      agent: {}, site: 'datadoghq.com',
     })
     writer.setAgentless(true)
 
@@ -35,7 +35,7 @@ describe('LLMObsEvalMetricsWriter', () => {
 
   it('constructs the writer with the correct agent proxy values', () => {
     writer = new LLMObsEvalMetricsWriter({
-      url: new URL('http://localhost:8126'),
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
     })
     writer.setAgentless(false)
     assert.strictEqual(writer.url, 'http://localhost:8126/evp_proxy/v2/api/intake/llm-obs/v2/eval-metric')
@@ -44,6 +44,7 @@ describe('LLMObsEvalMetricsWriter', () => {
 
   it('builds the payload correctly', () => {
     writer = new LLMObsEvalMetricsWriter({
+      agent: {},
       site: 'datadoghq.com',
       DD_API_KEY: 'test',
     })

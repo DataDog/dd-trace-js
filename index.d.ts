@@ -833,7 +833,8 @@ declare namespace tracer {
      */
     featureFlags?: {
       /**
-       * Allow boolean true in dd_evaluation_telemetry_opt_out to suppress evaluation events, metrics, and span tags.
+       * Allow boolean true in dd_evaluation_telemetry_opt_out to suppress evaluation events and span tags.
+       * With OpenTelemetry metrics enabled, feature_flag.evaluations still counts opted-out evaluations (root context).
        * The attribute remains available to targeting rules and exposure reporting.
        * Enabling this option does not change exposure events or flag evaluation results.
        * Captured when the provider is constructed.
@@ -3055,8 +3056,9 @@ declare namespace tracer {
      */
     interface ioredis extends Instrumentation {
       /**
-       * List of commands that should be instrumented. Commands must be in
-       * lowercase for example 'xread'.
+       * List of commands that should be instrumented. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
        *
        * @default /^.*$/
        */
@@ -3064,8 +3066,9 @@ declare namespace tracer {
 
       /**
        * List of commands that should not be instrumented. Takes precedence over
-       * allowlist if a command matches an entry in both. Commands must be in
-       * lowercase for example 'xread'.
+       * allowlist if a command matches an entry in both. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
        *
        * @default []
        */
@@ -3076,7 +3079,7 @@ declare namespace tracer {
        * When provided, this takes precedence over allowlist/blocklist configuration.
        * If not provided, allowlist/blocklist logic will be used instead.
        *
-       * @param command - The Redis command name to filter
+       * @param command - The upper-case Redis command name to filter, for example 'XREAD'
        * @returns true to instrument the command, false to skip it
        */
       filter?: (command: string) => boolean;
@@ -3096,8 +3099,9 @@ declare namespace tracer {
      */
     interface iovalkey extends Instrumentation {
       /**
-       * List of commands that should be instrumented. Commands must be in
-       * lowercase for example 'xread'.
+       * List of commands that should be instrumented. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
        *
        * @default /^.*$/
        */
@@ -3105,8 +3109,9 @@ declare namespace tracer {
 
       /**
        * List of commands that should not be instrumented. Takes precedence over
-       * allowlist if a command matches an entry in both. Commands must be in
-       * lowercase for example 'xread'.
+       * allowlist if a command matches an entry in both. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
        *
        * @default []
        */
@@ -3117,7 +3122,7 @@ declare namespace tracer {
        * When provided, this takes precedence over allowlist/blocklist configuration.
        * If not provided, allowlist/blocklist logic will be used instead.
        *
-       * @param command - The Valkey command name to filter
+       * @param command - The upper-case Valkey command name to filter, for example 'XREAD'
        * @returns true to instrument the command, false to skip it
        */
       filter?: (command: string) => boolean;
@@ -3435,7 +3440,9 @@ declare namespace tracer {
      */
     interface redis extends Instrumentation {
       /**
-       * List of commands that should be instrumented.
+       * List of commands that should be instrumented. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
        *
        * @default /^.*$/
        */
@@ -3443,7 +3450,9 @@ declare namespace tracer {
 
       /**
        * List of commands that should not be instrumented. Takes precedence over
-       * allowlist if a command matches an entry in both.
+       * allowlist if a command matches an entry in both. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
        *
        * @default []
        */
@@ -3454,7 +3463,7 @@ declare namespace tracer {
        * When provided, this takes precedence over allowlist/blocklist configuration.
        * If not provided, allowlist/blocklist logic will be used instead.
        *
-       * @param command - The Redis command name to filter
+       * @param command - The upper-case Redis command name to filter, for example 'XREAD'
        * @returns true to instrument the command, false to skip it
        */
       filter?: (command: string) => boolean;

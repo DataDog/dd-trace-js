@@ -64,22 +64,69 @@ class FakeCiVisIntake extends FakeAgent {
   #knownTestsPageIndex = 0
   #testManagementResponse = DEFAULT_TEST_MANAGEMENT_TESTS
   #testManagementResponses = []
+  #testManagementRequestModules = []
   #testManagementResponseStatusCode = DEFAULT_TEST_MANAGEMENT_TESTS_RESPONSE_STATUS
   #skippableSuitesResponseStatusCode = 200
   #stopped = false
   #pendingWaits = new Set()
   #responseTimers = new Set()
+  /** @type {Set<import('net').Socket>} */
+  #sockets = new Set()
+  #pendingRequests = 0
+  /** @type {Set<() => void>} */
+  #drainListeners = new Set()
 
   /**
    * @param {number} delayMs
    * @param {() => void} fn
    */
   #scheduleResponse (delayMs, fn) {
+    // A delayed response is still emitted after the client disconnects,
+    // so it stays pending until then.
+    this.#pendingRequests++
     const timerId = setTimeout(() => {
       this.#responseTimers.delete(timerId)
       if (!this.#stopped) fn()
+      this.#settleRequest()
     }, delayMs)
     this.#responseTimers.add(timerId)
+  }
+
+  #settleRequest () {
+    this.#pendingRequests--
+    this.#notifyDrain()
+  }
+
+  #notifyDrain () {
+    for (const listener of this.#drainListeners) listener()
+  }
+
+  /**
+   * Waits until every connection is closed and every request has been answered or aborted.
+   *
+   * @param {number} timeoutMs - Upper bound for connections that outlive the exited child.
+   * @returns {Promise<void>}
+   */
+  #waitForDrain (timeoutMs) {
+    return this.#createCancellableWait(({ resolve, onCleanup, setTimer }) => {
+      let immediate
+      const check = () => {
+        if (this.#sockets.size === 0 && this.#pendingRequests <= 0) resolve()
+      }
+      onCleanup(() => {
+        clearImmediate(immediate)
+        this.#drainListeners.delete(check)
+      })
+      setTimer(resolve, timeoutMs)
+      // An exited child's loopback connections are already queued, so let
+      // one poll phase accept them before checking.
+      setTimer(() => {
+        immediate = setImmediate(() => {
+          this.#drainListeners.add(check)
+          check()
+        })
+      }, 0)
+    })
   }
 
   /**
@@ -260,6 +307,10 @@ class FakeCiVisIntake extends FakeAgent {
     this.#waitingTime = newWaitingTime
   }
 
+  getTestManagementRequestModules () {
+    return this.#testManagementRequestModules.slice()
+  }
+
   setTestManagementTests (newTestManagementTests) {
     this.#testManagementResponse = newTestManagementTests
   }
@@ -283,7 +334,14 @@ class FakeCiVisIntake extends FakeAgent {
 
   async start () {
     this.#stopped = false
+    // A previous run's delayed responses may have been cleared by stop().
+    this.#pendingRequests = 0
     const app = express()
+    app.use((req, res, next) => {
+      this.#pendingRequests++
+      res.once('close', () => this.#settleRequest())
+      next()
+    })
     app.use(bodyParser.raw({ limit: Infinity, type: 'application/msgpack' }))
 
     const handleV04Traces = (req, res) => {
@@ -539,7 +597,7 @@ class FakeCiVisIntake extends FakeAgent {
     app.post([
       '/api/v2/test/libraries/test-management/tests',
       '/evp_proxy/:version/api/v2/test/libraries/test-management/tests',
-    ], (req, res) => {
+    ], express.json(), (req, res) => {
       res.setHeader('content-type', 'application/json')
       const testManagementResponse = this.#testManagementResponses.length
         ? this.#testManagementResponses.shift()
@@ -551,9 +609,11 @@ class FakeCiVisIntake extends FakeAgent {
           },
         },
       })
+      this.#testManagementRequestModules.push(req.body?.data?.attributes?.module)
       res.status(this.#testManagementResponseStatusCode).send(data)
       this.emit('message', {
         headers: req.headers,
+        payload: req.body,
         url: req.url,
       })
     })
@@ -574,6 +634,13 @@ class FakeCiVisIntake extends FakeAgent {
       }, 10000)
       this.server = http.createServer(app)
       this.server.on('error', reject)
+      this.server.on('connection', (socket) => {
+        this.#sockets.add(socket)
+        socket.once('close', () => {
+          this.#sockets.delete(socket)
+          this.#notifyDrain()
+        })
+      })
       this.server.listen(this.port, () => {
         this.port = (/** @type {import('net').AddressInfo} */ (this.server.address())).port
         clearTimeout(timeoutObj)
@@ -616,9 +683,10 @@ class FakeCiVisIntake extends FakeAgent {
   }
 
   // Gather payloads while childProcess runs, then run onPayload once on the
-  // accumulated buffer after the child emits `'exit'` plus `gracePeriod` ms of HTTP
-  // drain. `hardTimeout` is a backstop for a genuinely hung child — bump it per-call
-  // only when a workload's child runtime is provably above the default.
+  // accumulated buffer after the child emits `'exit'` and the intake has drained its
+  // connections, waiting at most `gracePeriod` ms for that drain. `hardTimeout`
+  // is a backstop for a genuinely hung child — bump it per-call only when a
+  // workload's child runtime is provably above the default.
   /**
    * @param {import('child_process').ChildProcess | import('node:events').EventEmitter} childProcess
    *   Source of the `'exit'` event. `exitCode` / `signalCode` are read synchronously
@@ -648,12 +716,12 @@ class FakeCiVisIntake extends FakeAgent {
         // wrong "child still running" message instead of running the
         // assertion.
         clearTimeout(hardTimer)
-        setTimer(() => {
+        this.#waitForDrain(gracePeriod).then(() => {
           if (isSettled()) return
           if (payloads.length === 0) {
             reject(new Error(
               'gatherPayloadsUntilChildExit: child exited with no matching payloads ' +
-              `(after ${gracePeriod}ms grace period)`
+              `(after draining the intake for at most ${gracePeriod}ms)`
             ))
             return
           }
@@ -663,7 +731,7 @@ class FakeCiVisIntake extends FakeAgent {
           } catch (error) {
             reject(error)
           }
-        }, gracePeriod)
+        }, reject)
       }
 
       const hardTimer = setTimer(() => {

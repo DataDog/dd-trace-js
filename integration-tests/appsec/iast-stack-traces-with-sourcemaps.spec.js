@@ -16,7 +16,7 @@ describe('IAST stack traces and vulnerabilities with sourcemaps', () => {
 
     appDir = path.join(cwd, 'appsec', 'iast-stack-traces-ts-with-sourcemaps')
 
-    childProcess.execSync('npx tsc', {
+    childProcess.execSync('npm exec --no -- tsc', {
       cwd: appDir,
     })
 

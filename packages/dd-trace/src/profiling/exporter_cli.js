@@ -25,7 +25,7 @@ function exporterFromURL (url) {
     ? 'auto'
     : ['true', '1'].includes(profilingEnabled) ? 'true' : 'false'
   return new AgentExporter({
-    url,
+    agent: { DD_TRACE_AGENT_URL: url },
     DD_PROFILING_UPLOAD_TIMEOUT: timeoutMs,
     DD_INJECTION_ENABLED: getValueFromEnvSources('DD_INJECTION_ENABLED'),
     profiling: { DD_PROFILING_ENABLED: enabled },
