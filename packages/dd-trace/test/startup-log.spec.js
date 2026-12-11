@@ -12,22 +12,22 @@ const tracerVersion = require('../../../package.json').version
 const { getConfigFresh } = require('./helpers/config')
 
 const configWithStartupLogs = {
-  env: 'production',
   enabled: true,
   scope: 'async_hooks',
-  service: 'test',
-  url: new URL('http://example.com:4321/'),
+  agent: { DD_TRACE_AGENT_URL: new URL('http://example.com:4321/') },
   debug: true,
-  sampler: {
-    sampleRate: 1,
-  },
-  tags: { version: '1.2.3', invalid_but_listed_due_to_mocking: 42n },
-  logInjection: true,
-  runtimeMetrics: true,
   startupLogs: true,
+  sampling: {
+    DD_TRACE_SAMPLE_RATE: 1,
+  },
+  env: 'production',
+  service: 'test',
+  tags: { version: '1.2.3', invalid_but_listed_due_to_mocking: 42n },
+  tracing: { DD_LOGS_INJECTION: true },
+  runtimeMetrics: true,
   appsec: { DD_APPSEC_ENABLED: true },
   profiling: { DD_PROFILING_ENABLED: false },
-  dsmEnabled: true,
+  dataStreams: { DD_DATA_STREAMS_ENABLED: true },
 }
 
 const testSamplingRules = [
@@ -227,12 +227,18 @@ describe('startup log guards', () => {
       startupLog,
       logIntegrations,
       logAgentError,
+      logGenericError,
     } = require('../src/startup-log')
-    setStartupLogConfig({ ...configWithStartupLogs, startupLogs: false })
+    setStartupLogConfig({
+      ...configWithStartupLogs,
+      logging: { ...configWithStartupLogs.logging },
+      startupLogs: false,
+    })
     setStartupLogPluginManager({ _pluginsByName: { http: {} } })
     startupLog()
     logIntegrations()
     logAgentError({ status: 500, message: 'err' })
+    logGenericError('generic error')
     /* eslint-disable-next-line no-console */
     const warnStub = /** @type {sinon.SinonStub} */ (console.warn)
     assert.strictEqual(warnStub.callCount, 0)

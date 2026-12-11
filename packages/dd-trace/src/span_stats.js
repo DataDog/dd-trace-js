@@ -94,7 +94,39 @@ const { SpanStatsExporter } = require('./exporters/span-stats')
 const {
   DEFAULT_SPAN_NAME,
   DEFAULT_SERVICE_NAME,
+  formatServiceName,
 } = require('./encode/tags-processors')
+
+const serviceBySpanId = Symbol('span metrics service')
+const serviceEntry = Symbol('span metrics service entry')
+
+/** @param {import('./opentracing/span_context')} context */
+function readService (context) {
+  const service = context.getTag('service.name')
+  return typeof service === 'string' && service !== '' ? formatServiceName(service) : DEFAULT_SERVICE_NAME
+}
+
+const spanMetricsLifecycle = {
+  /** @param {import('./opentracing/span_context')} context */
+  start (context) {
+    context._spanId[serviceBySpanId] = context
+  },
+
+  /** @param {import('./opentracing/span_context')} context */
+  finish (context) {
+    const { _spanId: spanId, _parentId: parentId } = context
+    const service = readService(context)
+    if (parentId) {
+      // The child holds the same ID object as its parent, even after a partial flush.
+      const parent = parentId[serviceBySpanId]
+      const parentService = typeof parent === 'string' ? parent : parent && readService(parent)
+      if (service !== parentService) {
+        spanId[serviceEntry] = true
+      }
+    }
+    spanId[serviceBySpanId] = service
+  },
+}
 
 class SpanAggStats {
   constructor (aggKey) {
@@ -107,10 +139,13 @@ class SpanAggStats {
     this.nonTopLevelErrorDistribution = new LogCollapsingLowestDenseDDSketch()
   }
 
-  record (span) {
+  /**
+   * @param {import('./span_format').FormattedSpan} span
+   * @param {boolean} isTopLevel
+   */
+  record (span, isTopLevel) {
     const durationNs = span.duration
     this.hits++
-    const isTopLevel = Boolean(span.metrics[TOP_LEVEL_KEY])
     if (isTopLevel) this.topLevelHits++
     if (span.error) {
       if (isTopLevel) this.topLevelErrorDistribution.accept(durationNs)
@@ -396,7 +431,7 @@ class SpanStatsProcessor {
       } = {},
       hostname,
       port,
-      url,
+      agent: { DD_TRACE_AGENT_URL: url },
       env,
       tags,
       version: appVersion,
@@ -438,7 +473,7 @@ class SpanStatsProcessor {
    * computed before the first answer carry no peer tags; while the Agent does not answer, the last answer applies.
    */
   #refreshPeerTagKeys () {
-    const { url } = this.#config
+    const url = this.#config.agent.DD_TRACE_AGENT_URL
     // Without an Agent URL, as in partial configurations built by benchmarks, there is no `/info` to read.
     if (!this.enabled || this.otlpExporter || this.#fetchingAgentInfo || !url) return
 
@@ -509,16 +544,23 @@ class SpanStatsProcessor {
     } else done?.()
   }
 
+  /** @param {import('./span_format').FormattedSpan} span */
   onSpanFinished (span) {
-    if (!this.enabled && !this.otlpExporter) return
-    if (!span.metrics[TOP_LEVEL_KEY] && !span.metrics[MEASURED]) return
+    if (!this.enabled && !this.otlpExporter) {
+      return
+    }
+
+    const isTopLevel = Boolean(span.metrics[TOP_LEVEL_KEY] || span.span_id[serviceEntry])
+    if (!isTopLevel && !span.metrics[MEASURED]) {
+      return
+    }
 
     const spanEndNs = span.start + span.duration
     const bucketTime = spanEndNs - (spanEndNs % this.bucketSizeNs)
 
     this.buckets.forTime(bucketTime)
       .forSpan(span, this.#peerTagKeys)
-      .record(span)
+      .record(span, isTopLevel)
   }
 
   #drainBuckets () {
@@ -546,4 +588,5 @@ module.exports = {
   SpanBuckets,
   TimeBuckets,
   SpanStatsProcessor,
+  spanMetricsLifecycle,
 }

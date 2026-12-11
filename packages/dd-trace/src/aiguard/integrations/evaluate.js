@@ -3,6 +3,12 @@
 const log = require('../../log')
 
 /**
+ * @typedef {object} ConversationMcp The MCP data of one conversation.
+ * @property {import('../../../../../index').aiguard.McpServer[]} [mcpServers] The MCP servers that the
+ *   tool calls of the conversation reference.
+ */
+
+/**
  * Runs one evaluation per conversation and rejects if any of them says block.
  *
  * Evaluations run concurrently and all of them are awaited, so a slow one cannot hide a block
@@ -13,17 +19,22 @@ const log = require('../../log')
  * @param {object} aiguard
  * @param {Array<Array<object>>} conversations One complete message list per evaluation.
  * @param {object} opts
+ * @param {Array<ConversationMcp|undefined>} [mcp] The MCP data of each conversation, by index.
  * @returns {Promise<void>|undefined} `undefined` when there is nothing to evaluate.
  */
-function evaluate (interceptCtx, aiguard, conversations, opts) {
+function evaluate (interceptCtx, aiguard, conversations, opts, mcp) {
   if (!conversations?.length) return
 
   const parentSpan = interceptCtx?.tracingContext?.currentStore?.span
   const evaluateOpts = parentSpan ? { ...opts, childOf: parentSpan } : opts
   const evaluations = []
 
-  for (const messages of conversations) {
-    if (messages?.length) evaluations.push(evaluateOne(aiguard, messages, evaluateOpts))
+  for (let i = 0; i < conversations.length; i++) {
+    const messages = conversations[i]
+    if (!messages?.length) continue
+
+    const mcpServers = mcp?.[i]?.mcpServers
+    evaluations.push(evaluateOne(aiguard, messages, mcpServers ? { ...evaluateOpts, mcpServers } : evaluateOpts))
   }
 
   if (evaluations.length === 0) return

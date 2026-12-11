@@ -12,7 +12,8 @@ const sinon = require('sinon')
 
 const { storage } = require('../../../datadog-core')
 const aiguardAutoInstrumentation = require('../../src/aiguard')
-const { RequestServers, createClientServer } = require('../../src/aiguard/mcp')
+const { RequestServers, createClientServer, linkMcpTools, recordListedTools } = require('../../src/aiguard/mcp')
+const { getChatCompletionsOutputEvaluations } = require('../../src/aiguard/messages/openai')
 const NoopAIGuard = require('../../src/aiguard/noop')
 const { withRequest } = require('../../src/appsec/store')
 const agent = require('../plugins/agent')
@@ -1675,6 +1676,42 @@ describe('AIGuard SDK', () => {
       )
     })
 
+    it('reports the sent list of a linked request with two servers, and each reference resolves', async () => {
+      mockRequest(allow)
+      const search = { name: 'search', inputSchema: { type: 'object' } }
+      const read = { name: 'read', inputSchema: { type: 'object' } }
+      recordListedTools(createClientServer({ type: 'sse', url: 'https://one.example.com/sse' }), [search])
+      recordListedTools(createClientServer({ type: 'stdio', command: '/usr/bin/uvx', args: ['pkg'] }), [read])
+      const link = linkMcpTools([
+        { type: 'function', function: { name: 'one_search', parameters: search.inputSchema } },
+        { type: 'function', function: { name: 'two_read', parameters: read.inputSchema } },
+      ], tool => tool.function)
+      assert.ok(link)
+      const [linked] = getChatCompletionsOutputEvaluations([{ role: 'user', content: 'Find x' }], {
+        choices: [{
+          message: {
+            role: 'assistant',
+            tool_calls: [
+              { id: 'call_1', function: { name: 'two_read', arguments: '{}' } },
+              { id: 'call_2', function: { name: 'one_search', arguments: '{"q":"x"}' } },
+            ],
+          },
+        }],
+      }, link)
+      assert.ok(linked.mcpServers)
+
+      await aiguard.evaluate(linked.messages, { mcpServers: linked.mcpServers })
+
+      const sent = JSON.parse(request.firstCall.args[0]).data.attributes
+      assert.deepStrictEqual(sent.mcp_servers.map(server => server.id), ['mcp_1', 'mcp_2'])
+      await assertAIGuardSpan(
+        { 'ai_guard.action': 'ALLOW' },
+        { messages: sent.messages, mcp_servers: sent.mcp_servers }
+      )
+      const references = sent.messages.flatMap(message => message.tool_calls ?? []).map(call => call.mcp.server_id)
+      assert.deepStrictEqual(references, ['mcp_1', 'mcp_2'])
+    })
+
     it('keeps a tool named __proto__ in the request and in the meta-struct', async () => {
       mockRequest(allow)
       const servers = new RequestServers()
@@ -1852,7 +1889,7 @@ describe('AIGuard SDK', () => {
 
     it('keeps trace even when auto-sampling would drop it', async () => {
       // Configure sampler to drop all traces (0% sample rate)
-      tracer._tracer._prioritySampler.configure('test', { sampleRate: 0 })
+      tracer._tracer._prioritySampler.configure('test', { DD_TRACE_SAMPLE_RATE: 0 })
 
       try {
         mockRequest({

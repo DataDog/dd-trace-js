@@ -1081,6 +1081,7 @@ versions.forEach((version) => {
 
             childProcess.on('exit', (exitCode) => {
               testAssertionsPromise.then(() => {
+                assert.deepStrictEqual(receiver.getTestManagementRequestModules(), isDisabling ? ['vitest'] : [])
                 if (isDisabling) {
                   assert.doesNotMatch(stdout, /I am running/)
                   assert.match(stdout, /Disabled: \d+ tests? skipped\./)

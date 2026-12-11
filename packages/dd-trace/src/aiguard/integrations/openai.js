@@ -3,13 +3,15 @@
 const { channel } = require('dc-polyfill')
 
 const log = require('../../log')
+const { linkMcpTools } = require('../mcp')
 const {
   captureResponsesRequest,
+  getChatCompletionsInputEvaluation,
   getChatCompletionsInputMessages,
-  getChatCompletionsOutputMessages,
+  getChatCompletionsOutputEvaluations,
   getResponsesInputEvaluation,
   getResponsesOutputEvaluation,
-  getStreamedChatCompletionsOutputMessages,
+  getStreamedChatCompletionsOutputEvaluations,
   getStreamedResponsesOutputEvaluation,
 } = require('../messages/openai')
 const { decode } = require('../messages/utils')
@@ -34,7 +36,8 @@ let mcpEnabled
  * @param {object} aiguardInstance
  * @param {boolean} block
  * @param {boolean} analyzeStreams
- * @param {boolean} [mcp] Whether to identify the MCP servers of MCP tool calls.
+ * @param {boolean} [mcp] Whether to identify the MCP servers of MCP tool calls, and to link function
+ *   tools to the MCP tools that a client listed.
  */
 function enable (aiguardInstance, block, analyzeStreams, mcp) {
   if (isEnabled) return
@@ -83,14 +86,54 @@ function getEffectiveRequest ([params, options]) {
   }
 }
 
+/**
+ * @param {{ type?: unknown, function?: { name?: unknown, parameters?: unknown } }} tool
+ */
+function getChatCompletionsFunction (tool) {
+  return tool.type === 'function' ? tool.function : undefined
+}
+
+/**
+ * @param {{ type?: unknown, name?: unknown, parameters?: unknown }} tool
+ */
+function getResponsesFunction (tool) {
+  return tool.type === 'function' ? tool : undefined
+}
+
+/**
+ * Returns the MCP tools that a client listed and that the function tools of a request use.
+ *
+ * @param {object|undefined} request The request body that the SDK sends, undefined when unknown.
+ * @param {(tool: object) => { name?: unknown, parameters?: unknown }|undefined} getFunction
+ * @returns {import('../mcp').McpToolLink|undefined}
+ */
+function getMcpLink (request, getFunction) {
+  return mcpEnabled ? linkMcpTools(request?.tools, getFunction) : undefined
+}
+
+/**
+ * Runs one evaluation for each conversation, with the MCP data of each one.
+ *
+ * @param {object} ctx
+ * @param {import('../messages/openai').Evaluation[]} evaluations
+ * @returns {Promise<void>|undefined}
+ */
+function evaluateEach (ctx, evaluations) {
+  return evaluate(ctx, aiguard, evaluations.map(({ messages }) => messages), opts, evaluations)
+}
+
 function onChatCompletions (ctx) {
-  const inputMessages = getChatCompletionsInputMessages(getEffectiveRequest(ctx.arguments))
-  if (!inputMessages?.length) return
+  const request = getEffectiveRequest(ctx.arguments)
+  const inputMessages = getChatCompletionsInputMessages(request)
+  if (!inputMessages) return
+
+  const link = getMcpLink(request, getChatCompletionsFunction)
+  const input = getChatCompletionsInputEvaluation(inputMessages, link)
 
   let inputEvaluation
   ctx.beforeResult = () => {
     if (!isEnabled) return
-    inputEvaluation ??= evaluate(ctx, aiguard, [inputMessages], opts)
+    inputEvaluation ??= evaluateEach(ctx, [input])
     return inputEvaluation
   }
 
@@ -104,41 +147,33 @@ function onChatCompletions (ctx) {
     if (isStream) {
       outputEvaluation ??= interceptStream(body, chunks => {
         if (!isEnabled) return
-        const conversations = decode(
-          () => getStreamedChatCompletionsOutputMessages(chunks)
-            .map(message => [...inputMessages, message]),
+        const outputs = decode(
+          () => getStreamedChatCompletionsOutputEvaluations(inputMessages, chunks, link),
           null,
           'AIGuard: unable to decode the streamed OpenAI response: %s'
         )
-        if (!conversations?.length) return
-        return evaluate(ctx, aiguard, conversations, opts)
+        if (!outputs?.length) return
+        return evaluateEach(ctx, outputs)
       })
       return outputEvaluation
     }
 
-    const conversations = decode(
-      () => getChatCompletionsOutputMessages(body).map(message => [...inputMessages, message]),
+    const outputs = decode(
+      () => getChatCompletionsOutputEvaluations(inputMessages, body, link),
       null,
       'AIGuard: unable to decode OpenAI response body: %s'
     )
-    if (!conversations?.length) return body
+    if (!outputs?.length) return body
 
-    outputEvaluation ??= evaluate(ctx, aiguard, conversations, opts)
+    outputEvaluation ??= evaluateEach(ctx, outputs)
     return outputEvaluation.then(() => body)
   }
 }
 
-/**
- * Adds the MCP servers that the tool calls of an evaluation reference to the evaluation options.
- *
- * @param {import('../../../../../index').aiguard.McpServer[]|undefined} mcpServers
- */
-function getEvaluateOptions (mcpServers) {
-  return mcpServers ? { ...opts, mcpServers } : opts
-}
-
 function onResponses (ctx) {
-  const request = captureResponsesRequest(getEffectiveRequest(ctx.arguments), mcpEnabled)
+  const effectiveRequest = getEffectiveRequest(ctx.arguments)
+  const link = getMcpLink(effectiveRequest, getResponsesFunction)
+  const request = captureResponsesRequest(effectiveRequest, mcpEnabled, link)
 
   const input = getResponsesInputEvaluation(request)
   if (!input) return
@@ -146,7 +181,7 @@ function onResponses (ctx) {
   let inputEvaluation
   ctx.beforeResult = () => {
     if (!isEnabled) return
-    inputEvaluation ??= evaluate(ctx, aiguard, [input.messages], getEvaluateOptions(input.mcpServers))
+    inputEvaluation ??= evaluateEach(ctx, [input])
     return inputEvaluation
   }
 
@@ -167,7 +202,7 @@ function onResponses (ctx) {
           'AIGuard: unable to decode the streamed OpenAI response: %s'
         )
         if (!output) return
-        return evaluate(ctx, aiguard, [output.messages], getEvaluateOptions(output.mcpServers))
+        return evaluateEach(ctx, [output])
       })
       return outputEvaluation
     }
@@ -179,7 +214,7 @@ function onResponses (ctx) {
     )
     if (!output) return body
 
-    outputEvaluation ??= evaluate(ctx, aiguard, [output.messages], getEvaluateOptions(output.mcpServers))
+    outputEvaluation ??= evaluateEach(ctx, [output])
     return outputEvaluation.then(() => body)
   }
 }

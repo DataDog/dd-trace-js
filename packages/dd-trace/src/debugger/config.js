@@ -27,7 +27,7 @@ module.exports = function getDebuggerConfig (config, inputPath) {
     repositoryUrl,
     runtimeId: config.tags['runtime-id'],
     service: config.service,
-    url: agentlessUrl === undefined ? config.url.toString() : agentlessUrl.origin,
+    url: agentlessUrl === undefined ? config.agent.DD_TRACE_AGENT_URL.toString() : agentlessUrl.origin,
     version: config.version,
     inputPath,
   }

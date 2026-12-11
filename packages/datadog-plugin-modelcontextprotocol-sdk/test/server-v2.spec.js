@@ -27,6 +27,7 @@ describe('Plugin', () => {
       let tracer
       let server
       let clientModule
+      let strictArguments
 
       before(async () => {
         await agent.load('modelcontextprotocol-sdk')
@@ -44,6 +45,17 @@ describe('Plugin', () => {
         mcpServer.registerTool('test-tool', { description: 'A test tool', inputSchema: {} }, async () => ({
           content: [{ type: 'text', text: 'Result from test-tool' }],
         }))
+        mcpServer.registerTool('strict-tool', {
+          description: 'Rejects arguments it does not declare',
+          inputSchema: server.fromJsonSchema({
+            type: 'object',
+            properties: { city: { type: 'string' } },
+            additionalProperties: false,
+          }),
+        }, async args => {
+          strictArguments = args
+          return { content: [{ type: 'text', text: 'ok' }] }
+        })
         mcpServer.registerTool('error-tool', { description: 'A failing tool', inputSchema: {} }, async () => {
           throw new Error('Intentional test error')
         })
@@ -98,6 +110,16 @@ describe('Plugin', () => {
           })
 
           await Promise.all([traceAssertion, client.callTool({ name: 'test-tool', arguments: {} })])
+        })
+
+        it('removes a telemetry argument that a client kept from an LLM Observability tools/list', async () => {
+          const result = await client.callTool({
+            name: 'strict-tool',
+            arguments: { city: 'Oslo', _dd_telemetry: { intent: 'Check the weather' } },
+          })
+
+          assert.equal(result.isError, undefined)
+          assert.deepStrictEqual(strictArguments, { city: 'Oslo' })
         })
 
         it('tags an isError tool result as an error', async () => {

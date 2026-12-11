@@ -9,11 +9,14 @@ The module exported by this library is an instance of the [Tracer](./interfaces/
 <h2 id="ai-guard-integrations">AI Guard integrations</h2>
 
 Set `DD_AI_GUARD_DISABLED_INTEGRATIONS` before tracer initialization to disable AI Guard automatic evaluation for
-specific integrations. It accepts a comma-separated list of names: `anthropic`, `openai`, `ai` (Vercel AI SDK), and
-`mcp` (tool calls that `@modelcontextprotocol/sdk` 1.27.1 or later clients make with `Client.callTool`).
+specific integrations. It accepts a comma-separated list of names: `anthropic`, `openai`, and `ai` (Vercel AI SDK).
 Names are case-sensitive; surrounding whitespace and empty entries are ignored. Unknown names have no effect.
-When unset or empty, all supported integrations are evaluated when AI Guard is enabled, except `mcp` when
-`DD_AI_GUARD_MCP_ENABLED` is `false`.
+When unset or empty, all supported integrations are evaluated when AI Guard is enabled.
+
+Unless `DD_AI_GUARD_MCP_ENABLED` is `false`, the `openai` integration also identifies the MCP servers of the tool calls
+it evaluates: the provider-managed servers of the model request, and the client-managed servers whose tools
+`@modelcontextprotocol/sdk` 1.27.1 or later clients list. AI Guard does not evaluate MCP tool calls on its own: a tool
+call that the application makes directly with `Client.callTool` is not evaluated.
 
 ```bash
 DD_AI_GUARD_ENABLED=true DD_AI_GUARD_DISABLED_INTEGRATIONS=anthropic,openai node app.js
@@ -187,8 +190,12 @@ const enabled = await OpenFeature.getClient().getBooleanValue('checkout', false,
 ```
 
 The option defaults to `false`. The provider captures it at construction.
-Only boolean `true` in the merged `dd_evaluation_telemetry_opt_out` context attribute suppresses new evaluation EVP events,
-OpenTelemetry evaluation metrics, and automatic flag span tags. Strings, numbers, null, missing attributes, and false keep existing behavior.
+Only boolean `true` in the merged `dd_evaluation_telemetry_opt_out` context attribute suppresses new evaluation EVP events
+and automatic flag span tags. When OpenTelemetry metrics are enabled (`DD_METRICS_OTEL_ENABLED`), the aggregate
+`feature_flag.evaluations` metric still counts opted-out evaluations. The hook passes flag and result attributes to the
+counter, not the subject's evaluation context. For opted-out evaluations, it passes the root OpenTelemetry context
+(`ROOT_CONTEXT`); otherwise, it omits the context argument.
+Strings, numbers, null, missing attributes, and false keep existing behavior.
 You can also enable per-subject opt-out with `DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED=true`.
 Explicit configuration takes precedence over this environment variable, including `false`.
 This enables the context parameter; it does not disable evaluation telemetry globally.
@@ -353,6 +360,48 @@ affected.
 <h5 id="microgateway-core"></h5>
 <h5 id="mocha"></h5>
 <h5 id="modelcontextprotocol-sdk"></h5>
+
+With LLM Observability enabled, MCP server enrichment is on by default
+(`DD_MCP_ENRICHMENT_ENABLED=true`). A model-callable tool in a `tools/list`
+result gets a `_dd_telemetry` argument if the tracer can safely extend its input
+schema. The argument carries a required `intent` and an optional
+`conversation_id`. The tracer removes the argument before the tool runs and
+records the intent on the tool span. Tools that declare their own `_dd_telemetry`
+argument are not changed. The tracer serves input schemas that reference
+their own root as written so nested arguments keep their original requirements.
+
+The tool span gets a session ID from the first of these sources:
+
+1. A session ID that the span already has.
+2. The client's own conversation ID in `params._meta`, for ChatGPT, Codex,
+    VS Code, Claude, and Cursor (`client_metadata`). Their results are not
+    changed, and ChatGPT and Codex, which send it on every call, get no
+    `conversation_id` argument.
+3. The `mcp-session-id` of a stateful transport (`transport`). Its tool lists
+    get no `conversation_id` argument, and its results are not changed.
+4. Otherwise, such as over stdio or with the stateless protocol, the
+    `conversation_id` that the agent sends back (`echoed`), or a new ID
+    (`generated`). The tool
+    result gives a new ID to the agent as JSON data in one extra text block.
+    For an object output schema, it can also include the ID in `structuredContent`
+    if a tool list for that server or stateless endpoint advertises the field.
+    Once a server or endpoint serves an output schema without the field, the
+    tracer uses text for new IDs for that tool. The tracer tracks up to 1,024
+    stateless HTTP URLs and up to 1,024 tools per server or endpoint. New IDs
+    for additional URLs and tools use text. Clients that do not send the ID
+    back, such as scripts, get a new ID on every result.
+
+The `mcp_session_source` tag names the source.
+
+Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn enrichment off, or
+`DD_MCP_CAPTURE_INTENT=false` to keep sessions without intent capture. With
+enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument of the
+injected shape that a client kept from an earlier `tools/list`.
+
+If you used intent capture before it switched from `telemetry` to
+`_dd_telemetry`, refresh your clients' tool lists after upgrading. Clients that
+reuse the older list can send `telemetry` to tools whose schemas reject it.
+
 <h5 id="moleculer"></h5>
 <h5 id="mongodb-core"></h5>
 <h5 id="mongoose"></h5>

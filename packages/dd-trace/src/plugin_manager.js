@@ -180,16 +180,13 @@ module.exports = class PluginManager {
   // TODO: figure out a better way to handle this
   #getSharedConfig (name) {
     const {
-      logInjection,
       lambda,
-      serviceMapping,
       DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP,
       site,
-      url,
-      headerTags,
+      agent,
       codeOriginForSpans,
-      dbmPropagationMode,
-      dsmEnabled,
+      dbm,
+      dataStreams,
       DD_DATA_STREAMS_HTTP_ENABLED,
       DD_TRACE_HTTP_CLIENT_ERROR_STATUSES,
       DD_TRACE_HTTP_SERVER_ERROR_STATUSES,
@@ -205,26 +202,31 @@ module.exports = class PluginManager {
       DD_AGENTLESS_LOG_SUBMISSION_ENABLED,
       testOptimization,
       isServiceUserProvided,
-      middlewareTracingEnabled,
-      traceWebsocketMessagesEnabled,
-      traceWebsocketMessagesInheritSampling,
-      traceWebsocketMessagesSeparateTraces,
       tracing,
       DD_TRACE_RESOURCE_RENAMING_ENABLED,
       DD_APM_FLUSH_DEADLINE_MILLISECONDS,
       DD_API_KEY,
       DD_TRACE_AWS_ADD_SPAN_POINTERS,
     } = /** @type {import('./config/config-base')} */ (this._tracerConfig)
+    const {
+      DD_LOGS_INJECTION: logInjection,
+      DD_SERVICE_MAPPING: serviceMapping,
+      DD_TRACE_HEADER_TAGS: headerTags,
+      DD_TRACE_MIDDLEWARE_TRACING_ENABLED: middlewareTracingEnabled,
+      DD_TRACE_WEBSOCKET_MESSAGES_ENABLED: traceWebsocketMessagesEnabled,
+      DD_TRACE_WEBSOCKET_MESSAGES_INHERIT_SAMPLING: traceWebsocketMessagesInheritSampling,
+      DD_TRACE_WEBSOCKET_MESSAGES_SEPARATE_TRACES: traceWebsocketMessagesSeparateTraces,
+    } = tracing
 
     const sharedConfig = {
       codeOriginForSpans,
-      dbmPropagationMode,
-      dsmEnabled,
+      dbmPropagationMode: dbm.DD_DBM_PROPAGATION_MODE,
+      dsmEnabled: dataStreams.DD_DATA_STREAMS_ENABLED,
       DD_DATA_STREAMS_HTTP_ENABLED,
       DD_TRACE_MEMCACHED_COMMAND_ENABLED,
       DD_TRACE_OTEL_SEMANTICS_ENABLED,
       site,
-      url,
+      url: agent.DD_TRACE_AGENT_URL,
       headers: headerTags || [],
       DD_TRACE_HTTP_CLIENT_ERROR_STATUSES,
       DD_TRACE_HTTP_SERVER_ERROR_STATUSES,
@@ -256,9 +258,6 @@ module.exports = class PluginManager {
       sharedConfig.clientIpEnabled = clientIpEnabled
     }
 
-    // For the global setting, we use the name `middlewareTracingEnabled`, but
-    // for the plugin-specific setting, we use `middleware`. They mean the same
-    // to an individual plugin, so we normalize them here.
     if (middlewareTracingEnabled !== undefined) {
       sharedConfig.middleware = middlewareTracingEnabled
     }
@@ -285,7 +284,7 @@ module.exports = class PluginManager {
         coldStartTraceSkipLib: lambda?.DD_COLD_START_TRACE_SKIP_LIB,
         coldStartTracing: lambda?.DD_COLD_START_TRACING,
         createInferredSpan: lambda?.DD_TRACE_MANAGED_SERVICES,
-        dataStreamsEnabled: dsmEnabled,
+        dataStreamsEnabled: dataStreams.DD_DATA_STREAMS_ENABLED,
         decodeAuthorizerContext: lambda?.DD_DECODE_AUTHORIZER_CONTEXT,
         encodeAuthorizerContext: lambda?.DD_ENCODE_AUTHORIZER_CONTEXT,
         enhancedMetrics: lambda?.DD_ENHANCED_METRICS,

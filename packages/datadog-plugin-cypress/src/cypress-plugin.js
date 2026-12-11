@@ -355,7 +355,8 @@ function getTestManagementTests (tracer, testConfiguration) {
     if (!tracer._tracer._exporter?.getTestManagementTests) {
       return resolve({ err: new Error('Test Optimization was not initialized correctly') })
     }
-    tracer._tracer._exporter.getTestManagementTests(testConfiguration, (err, testManagementTests) => {
+    const configuration = { ...testConfiguration, testManagementModule: TEST_FRAMEWORK_NAME }
+    tracer._tracer._exporter.getTestManagementTests(configuration, (err, testManagementTests) => {
       resolve({
         err,
         testManagementTests,

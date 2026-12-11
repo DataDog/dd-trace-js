@@ -55,7 +55,7 @@ function makeSpan (overrides = {}) {
 function makeDrained (spans) {
   const bucket = new SpanBuckets()
   for (const span of spans) {
-    bucket.forSpan(span).record(span)
+    bucket.forSpan(span).record(span, false)
   }
   return [{ timeNs: 12340000000000, bucket }]
 }

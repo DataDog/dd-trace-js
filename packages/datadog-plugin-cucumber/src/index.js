@@ -55,6 +55,7 @@ const isCucumberWorker = !!getEnvironmentVariable('CUCUMBER_WORKER_ID')
 
 class CucumberPlugin extends CiPlugin {
   static id = 'cucumber'
+  static testManagementModule = 'cucumber'
 
   constructor (...args) {
     super(...args)

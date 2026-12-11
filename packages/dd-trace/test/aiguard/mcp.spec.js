@@ -1,13 +1,36 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { execFile } = require('node:child_process')
+const path = require('node:path')
+const { promisify } = require('node:util')
 
 const { describe, it } = require('mocha')
 
-const { RequestServers, createClientServer } = require('../../src/aiguard/mcp')
+const { RequestServers, createClientServer, linkMcpTools, recordListedTools } = require('../../src/aiguard/mcp')
 
 /** @typedef {import('../../src/aiguard/mcp').ClientServer} ClientServer */
 /** @typedef {import('../../src/aiguard/mcp').TransportInfo} TransportInfo */
+
+const exec = promisify(execFile)
+
+/**
+ * @param {{ type?: string, function?: object }} tool
+ */
+function chatFunction (tool) {
+  return tool.type === 'function' ? tool.function : undefined
+}
+
+/**
+ * Links the request tools and fails the test when no tool links.
+ *
+ * @param {Parameters<typeof linkMcpTools>} args
+ */
+function mustLink (...args) {
+  const link = linkMcpTools(...args)
+  assert.ok(link)
+  return link
+}
 
 describe('AI Guard MCP helpers', () => {
   describe('URL of a remote server', () => {
@@ -334,6 +357,61 @@ describe('AI Guard MCP helpers', () => {
 
     it('has no list without a reference', () => {
       assert.strictEqual(new RequestServers().list(), undefined)
+    })
+  })
+
+  describe('model request links', () => {
+    const server = /** @type {ClientServer} */ (
+      createClientServer({ type: 'streamable_http', url: 'https://mcp.example.com/mcp' })
+    )
+
+    /**
+     * @param {string} name
+     */
+    function listTool (name) {
+      const tool = { name, inputSchema: { type: 'object', properties: { q: { type: 'string' } } } }
+      recordListedTools(server, [tool])
+      return tool
+    }
+
+    it('links a function tool by the identity of its parameters only', () => {
+      const listed = listTool('search')
+
+      const byName = linkMcpTools([
+        { type: 'function', function: { name: 'search', parameters: { ...listed.inputSchema } } },
+      ], chatFunction)
+      const bySchema = mustLink([
+        { type: 'function', function: { name: 'srv__search', parameters: listed.inputSchema } },
+      ], chatFunction)
+
+      assert.strictEqual(byName, undefined)
+      assert.strictEqual(bySchema.get('srv__search')?.server, server)
+      assert.strictEqual(bySchema.get('srv__search')?.originalName, 'search')
+      assert.strictEqual(bySchema.get('search'), undefined)
+    })
+
+    it('ignores listed tools without a server, a name or a schema', () => {
+      const schema = { type: 'object' }
+      recordListedTools(undefined, [{ name: 'search', inputSchema: schema }])
+      recordListedTools(server, [{ name: 'search' }, { inputSchema: schema }, null])
+
+      const link = linkMcpTools([
+        { type: 'function', function: { name: 'search', parameters: schema } },
+        null,
+        'not a tool',
+      ], chatFunction)
+
+      assert.strictEqual(link, undefined)
+    })
+
+    it('keeps no transport alive through the listed schemas', async function () {
+      this.timeout(10000)
+      const fixture = path.join(__dirname, 'fixtures/mcp-client-retention.js')
+
+      const { stdout, stderr } = await exec(process.execPath, ['--expose-gc', fixture], { timeout: 7000 })
+
+      assert.strictEqual(stdout, '')
+      assert.strictEqual(stderr, '')
     })
   })
 })
