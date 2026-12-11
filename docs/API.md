@@ -18,8 +18,10 @@ it evaluates: the provider-managed servers of the model request, and the client-
 `@modelcontextprotocol/sdk` 1.27.1 or later and `@modelcontextprotocol/client` 2 or later clients list. It also
 identifies the MCP servers of `@openai/agents` 0.7.0 or later (`MCPServerStdio`, `MCPServerStreamableHttp`,
 `MCPServerSSE`), with the server name that the application configured; the name that `@openai/agents` generates from
-the command or URL is not sent. AI Guard does not evaluate MCP tool calls on its own: a tool call that the application
-makes directly with `Client.callTool` is not evaluated.
+the command or URL is not sent. The `anthropic` integration identifies the client-managed servers of the tool calls of
+custom tools that have the input schema that such a client listed, or that the `@anthropic-ai/sdk` 0.72.0 or later
+`mcpTool` and `mcpTools` helpers made from it. AI Guard does not evaluate MCP tool calls on its own: a tool call that
+the application makes directly with `Client.callTool` is not evaluated.
 
 ```bash
 DD_AI_GUARD_ENABLED=true DD_AI_GUARD_DISABLED_INTEGRATIONS=anthropic,openai node app.js

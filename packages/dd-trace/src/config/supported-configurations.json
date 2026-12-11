@@ -292,7 +292,7 @@
           "experimental.aiguard.mcpEnabled"
         ],
         "default": "true",
-        "description": "Identify the provider-managed MCP servers, and the client-managed MCP servers listed through @modelcontextprotocol/sdk 1.27.1 or later and @modelcontextprotocol/client 2 or later, of the tool calls that the AI Guard OpenAI integration evaluates, and add them to those evaluations."
+        "description": "Identify the client-managed MCP servers listed through @modelcontextprotocol/sdk 1.27.1 or later and @modelcontextprotocol/client 2 or later, and for OpenAI the provider-managed MCP servers, of the tool calls that the AI Guard OpenAI and Anthropic integrations evaluate, and add them to those evaluations."
       }
     ],
     "DD_AI_GUARD_REDACTION_ENABLED": [

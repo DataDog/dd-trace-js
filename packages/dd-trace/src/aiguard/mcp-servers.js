@@ -325,6 +325,19 @@ function recordToolSchema (server, schema, originalName) {
 }
 
 /**
+ * Records a copy of a listed tool schema, so that a model request with the copy links to the same tool.
+ *
+ * @param {unknown} schema The recorded schema of the listed tool.
+ * @param {unknown} copy The schema that a helper built from it.
+ */
+function recordSchemaCopy (schema, copy) {
+  if (schema === null || typeof schema !== 'object' || copy === null || typeof copy !== 'object') return
+
+  const listed = toolsBySchema.get(schema)
+  if (listed) toolsBySchema.set(copy, listed)
+}
+
+/**
  * Records the input schema of each listed tool, so that a model request can link a function tool
  * to its MCP server by schema identity.
  *
@@ -368,5 +381,6 @@ module.exports = {
   createProviderServer,
   linkMcpTools,
   recordListedTools,
+  recordSchemaCopy,
   recordToolSchema,
 }

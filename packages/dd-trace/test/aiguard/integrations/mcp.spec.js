@@ -19,10 +19,14 @@ const agentsServerConstructorChannels = {
   MCPServerSSE: tracingChannel('orchestrion:@openai/agents-core:MCPServerSSE_constructor'),
 }
 const mcpToFunctionToolChannel = tracingChannel('orchestrion:@openai/agents-core:mcpToFunctionTool')
+// The channel that the rewriter adds to the mcpTool helper of @anthropic-ai/sdk.
+const anthropicMcpToolChannel = tracingChannel('orchestrion:@anthropic-ai/sdk:mcpTool')
+const anthropicInterceptChannel = channel('dd-trace:anthropic:messages:intercept')
 const chatCompletionsInterceptChannel = channel('dd-trace:openai:chat.completions:intercept')
 const responsesInterceptChannel = channel('dd-trace:openai:responses:intercept')
 
 const OPENAI_OPTS = { block: true, source: SOURCE_AUTO, integration: 'openai' }
+const ANTHROPIC_OPTS = { block: true, source: SOURCE_AUTO, integration: 'anthropic' }
 const REMOTE_URL = 'https://user:secret@mcp.example.com/api/mcp?token=abc#frag'
 // The sent URL: the path stays, and the user information, the query and the fragment go.
 const REMOTE_SERVER_URL = 'https://mcp.example.com/api/mcp'
@@ -99,11 +103,25 @@ function convertAgentsTool (mcpTool, agentsServer, name = mcpTool.name) {
   }), { arguments: [mcpTool, agentsServer, false, {}] })
 }
 
+/**
+ * Converts a listed tool as the rewritten mcpTool helper of `@anthropic-ai/sdk` does: the tool gets a
+ * copy of the listed schema.
+ *
+ * @param {{ name: string, inputSchema: object }} mcpTool
+ */
+function convertAnthropicTool (mcpTool) {
+  return anthropicMcpToolChannel.traceSync(() => ({
+    name: mcpTool.name,
+    input_schema: { ...mcpTool.inputSchema, type: 'object', required: null },
+  }), { arguments: [mcpTool, {}] })
+}
+
 describe('AIGuard MCP integration', () => {
   let evaluate
   let log
   let mcp
   let openai
+  let anthropic
 
   beforeEach(() => {
     evaluate = sinon.stub().resolves({ action: 'ALLOW' })
@@ -111,23 +129,29 @@ describe('AIGuard MCP integration', () => {
     const evaluateModule = proxyquire('../../../src/aiguard/integrations/evaluate', { '../../log': log })
     mcp = proxyquire('../../../src/aiguard/integrations/mcp', { '../../log': log })
     openai = proxyquire('../../../src/aiguard/integrations/openai', { './evaluate': evaluateModule })
+    anthropic = proxyquire('../../../src/aiguard/integrations/anthropic', { './evaluate': evaluateModule })
     mcp.enable()
   })
 
   afterEach(() => {
     mcp.disable()
     openai.disable()
+    anthropic.disable()
     sinon.restore()
   })
 
   it('unsubscribes when the integration is disabled', () => {
-    const agentsChannels = [...Object.values(agentsServerConstructorChannels), mcpToFunctionToolChannel]
-    assert.ok(agentsChannels.every(({ end }) => end.hasSubscribers))
+    const toolChannels = [
+      ...Object.values(agentsServerConstructorChannels),
+      mcpToFunctionToolChannel,
+      anthropicMcpToolChannel,
+    ]
+    assert.ok(toolChannels.every(({ end }) => end.hasSubscribers))
 
     mcp.disable()
 
     assert.strictEqual(listToolsResultChannel.hasSubscribers, false)
-    assert.ok(agentsChannels.every(({ end }) => !end.hasSubscribers))
+    assert.ok(toolChannels.every(({ end }) => !end.hasSubscribers))
   })
 
   it('logs and contains a failure to record the listed tools', () => {
@@ -770,6 +794,177 @@ describe('AIGuard MCP integration', () => {
           log.debug,
           'AIGuard: unable to record the MCP tool of @openai/agents: %s',
           'recordToolSchema failed'
+        )
+      })
+    })
+
+    describe('of Anthropic requests', () => {
+      const anthropicSpan = { name: 'anthropic.request' }
+      const anthropicOpts = { ...ANTHROPIC_OPTS, childOf: anthropicSpan }
+
+      beforeEach(() => {
+        anthropic.enable({ evaluate }, true, true, true)
+      })
+
+      /**
+       * Publishes an Anthropic messages intercept, with the span of the model request.
+       *
+       * @param {object} params
+       */
+      function interceptMessages (params) {
+        const ctx = { arguments: [params], tracingContext: { currentStore: { span: anthropicSpan } } }
+        anthropicInterceptChannel.publish(ctx)
+        return ctx
+      }
+
+      /**
+       * @param {string} name
+       * @param {object} input
+       */
+      function toolUseBody (name, input) {
+        return { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name, input }] }
+      }
+
+      const toolCall = {
+        role: 'assistant',
+        tool_calls: [{
+          id: 'toolu_1',
+          function: { name: 'search', arguments: '{"q":"x"}' },
+          mcp: { server_id: REMOTE_SERVER_ID },
+        }],
+      }
+
+      it('attaches the server to the tool call of a custom tool with the listed schema', async () => {
+        const [tool] = listTools(remote, ['search'])
+        const body = toolUseBody('search', { q: 'x' })
+        const ctx = interceptMessages({
+          messages: [{ role: 'user', content: 'Find x' }],
+          tools: [{ name: 'search', input_schema: tool.inputSchema }],
+        })
+
+        assert.strictEqual(await ctx.onResult(body), body)
+
+        sinon.assert.calledOnceWithExactly(evaluate, [{ role: 'user', content: 'Find x' }, toolCall], {
+          ...anthropicOpts,
+          mcpServers: [{ ...mcpServer, tools: { search: 'search' } }],
+        })
+      })
+
+      it('attaches the server to the tool call of a tool that the mcpTool helper made', async () => {
+        const [listed] = listTools(remote, ['search'])
+        const ctx = interceptMessages({
+          messages: [{ role: 'user', content: 'Find x' }],
+          tools: [convertAnthropicTool(listed)],
+        })
+
+        await ctx.onResult(toolUseBody('search', { q: 'x' }))
+
+        assert.deepStrictEqual(evaluate.firstCall.args[0][1], toolCall)
+        assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{ ...mcpServer, tools: { search: 'search' } }])
+      })
+
+      it('attaches the server to the tool calls of the input history', async () => {
+        const [tool] = listTools(remote, ['search'])
+        const ctx = interceptMessages({
+          messages: [
+            { role: 'user', content: 'Find x' },
+            toolUseBody('search', { q: 'x' }),
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'found' }] },
+          ],
+          tools: [{ type: 'custom', name: 'search', input_schema: tool.inputSchema }],
+        })
+
+        await ctx.beforeResult()
+
+        assert.deepStrictEqual(evaluate.firstCall.args[0][1], toolCall)
+        assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{ ...mcpServer, tools: { search: 'search' } }])
+      })
+
+      it('links a custom tool with a null type', async () => {
+        const [tool] = listTools(remote, ['search'])
+        const ctx = interceptMessages({
+          messages: [{ role: 'user', content: 'Find x' }],
+          tools: [{ type: null, name: 'search', input_schema: tool.inputSchema }],
+        })
+
+        await ctx.onResult(toolUseBody('search', { q: 'x' }))
+
+        assert.deepStrictEqual(evaluate.firstCall.args[0][1], toolCall)
+      })
+
+      it('links the tool call of a streamed response that it analyzes', async () => {
+        const [tool] = listTools(remote, ['search'])
+        const ctx = interceptMessages({
+          messages: [{ role: 'user', content: 'Find x' }],
+          tools: [{ name: 'search', input_schema: tool.inputSchema }],
+          stream: true,
+        })
+        const stream = await ctx.onResult(new FakeStream([
+          { type: 'message_start', message: { role: 'assistant', content: [] } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'search' } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"q":"x"}' } },
+        ]))
+
+        assert.ok(stream instanceof FakeStream)
+        sinon.assert.calledOnceWithExactly(evaluate, [{ role: 'user', content: 'Find x' }, toolCall], {
+          ...anthropicOpts,
+          mcpServers: [{ ...mcpServer, tools: { search: 'search' } }],
+        })
+      })
+
+      it('links only custom tools', async () => {
+        const [tool] = listTools(remote, ['search'])
+        const ctx = interceptMessages({
+          messages: [{ role: 'user', content: 'Find x' }],
+          tools: [{ type: 'web_search_20250305', name: 'search', input_schema: tool.inputSchema }],
+        })
+
+        await ctx.onResult(toolUseBody('search', { q: 'x' }))
+
+        assert.ok(!Object.hasOwn(evaluate.firstCall.args[0][1].tool_calls[0], 'mcp'))
+        assert.deepStrictEqual(evaluate.firstCall.args[1], anthropicOpts)
+      })
+
+      it('links no tool when the MCP kill switch is off', async () => {
+        anthropic.disable()
+        anthropic.enable({ evaluate }, true, true, false)
+        const [tool] = listTools(remote, ['search'])
+        const ctx = interceptMessages({
+          messages: [{ role: 'user', content: 'Find x' }],
+          tools: [{ name: 'search', input_schema: tool.inputSchema }],
+        })
+
+        await ctx.onResult(toolUseBody('search', { q: 'x' }))
+
+        assert.ok(!Object.hasOwn(evaluate.firstCall.args[0][1].tool_calls[0], 'mcp'))
+        assert.deepStrictEqual(evaluate.firstCall.args[1], anthropicOpts)
+      })
+
+      it('keeps the error of a failed mcpTool call', () => {
+        const failure = new TypeError('inputSchema is undefined')
+
+        assert.throws(() => anthropicMcpToolChannel.traceSync(() => { throw failure }, {
+          arguments: [{ name: 'search' }, {}],
+        }), error => error === failure)
+        sinon.assert.notCalled(log.debug)
+      })
+
+      it('logs and contains a failure to record the tool that the mcpTool helper made', () => {
+        mcp.disable()
+        mcp = proxyquire('../../../src/aiguard/integrations/mcp', {
+          '../../log': log,
+          '../mcp-servers': { ...realMcp, recordSchemaCopy: sinon.stub().throws(new Error('recordSchemaCopy failed')) },
+        })
+        mcp.enable()
+        const [listed] = listTools(remote, ['search'])
+
+        const tool = convertAnthropicTool(listed)
+
+        assert.strictEqual(tool.name, 'search')
+        sinon.assert.calledOnceWithExactly(
+          log.debug,
+          'AIGuard: unable to record the MCP tool of @anthropic-ai/sdk: %s',
+          'recordSchemaCopy failed'
         )
       })
     })

@@ -9,7 +9,7 @@ const {
   captureResponsesRequest,
   convertOpenAIResponseItemsToMessages,
   convertOpenAIResponsePromptToMessages,
-  getChatCompletionsInputEvaluation,
+  getChatEvaluation,
   getChatCompletionsInputMessages,
   getChatCompletionsOutputEvaluations,
   getResponsesInputMessages,
@@ -40,7 +40,7 @@ function listTool (name, server) {
  * @param {import('../../../src/aiguard/mcp-servers').McpToolLink} link
  */
 function evaluateChatInput (request, link) {
-  return getChatCompletionsInputEvaluation(getChatCompletionsInputMessages(request) ?? [], link)
+  return getChatEvaluation(getChatCompletionsInputMessages(request) ?? [], link)
 }
 
 /**
@@ -715,7 +715,7 @@ describe('aiguard/messages/openai', () => {
         const link = mustLink([{ type: 'function', function: { name: 'search', parameters: listed.inputSchema } }])
         const messages = [{ role: 'assistant', tool_calls: [toolCall] }]
 
-        assert.deepStrictEqual(getChatCompletionsInputEvaluation(messages, link), { messages })
+        assert.deepStrictEqual(getChatEvaluation(messages, link), { messages })
       })
     }
 
