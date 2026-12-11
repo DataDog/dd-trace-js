@@ -75,6 +75,8 @@ const SUPPORTED_VERSIONS = NODE_MAJOR <= 18 ? ['3.2.6'] : ['3.2.6', 'latest']
 const UNSUPPORTED_VERSION = '1.6.0'
 const UNSUPPORTED_VERSION_WARNING =
   'DD_EXPERIMENTAL_TEST_OPT_VITEST_NO_WORKER_INIT is only supported for vitest >=3.2.6'
+const UNSUPPORTED_VM_POOL_VERSION_WARNING =
+  'Vitest vmForks and vmThreads pools are only supported for vitest >=4.0.0'
 const DISABLED_ISOLATE_WARNING =
   'DD_EXPERIMENTAL_TEST_OPT_VITEST_NO_WORKER_INIT is ignored because Vitest isolate is disabled'
 
@@ -2861,6 +2863,7 @@ describe('impacted test', () => {
           const [exitCode] = await Promise.all([runPromise, payloadsPromise])
           assert.strictEqual(exitCode, 0, testOutput)
           assert.doesNotMatch(testOutput, new RegExp(DISABLED_ISOLATE_WARNING), testOutput)
+          assert.doesNotMatch(testOutput, new RegExp(UNSUPPORTED_VM_POOL_VERSION_WARNING), testOutput)
         })
       }
 

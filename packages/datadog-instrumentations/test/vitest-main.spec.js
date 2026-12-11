@@ -750,6 +750,7 @@ describe('vitest main instrumentation', () => {
         libraryConfig = {},
         shouldUseNoWorkerInit = false,
         useRealNoWorkerInit = false,
+        useRealShouldUse = false,
       } = options
       const hooks = []
       const configureCalls = []
@@ -758,9 +759,16 @@ describe('vitest main instrumentation', () => {
       const testSessionFinishPayloads = []
       const testSuiteStartPayloads = []
       const testSuiteFinishPayloads = []
+      const warnCalls = []
       const providedContexts = new WeakMap()
-      const realNoWorkerInit = require('../src/vitest-main-no-worker-init')
+      const realLog = require('../../dd-trace/src/log')
       const realVitestUtil = require('../src/vitest-util')
+      const logMock = {
+        ...realLog,
+        warn (...args) {
+          warnCalls.push(args)
+        },
+      }
       const noopChannel = { hasSubscribers: false, publish () {}, runStores () {} }
       const createChannel = (records, buildResponse) => ({
         hasSubscribers,
@@ -816,15 +824,17 @@ describe('vitest main instrumentation', () => {
         testSuiteFinishCh: createChannel(testSuiteFinishPayloads),
         testSuiteStartCh: createChannel(testSuiteStartPayloads),
       }
-      const noWorkerInitTarget = useRealNoWorkerInit
-        ? proxyquire('../src/vitest-main-no-worker-init', { './vitest-util': vitestUtilMock })
-        : realNoWorkerInit
+      const noWorkerInitTarget = proxyquire('../src/vitest-main-no-worker-init', {
+        '../../dd-trace/src/log': logMock,
+        './vitest-util': vitestUtilMock,
+      })
+      const shouldUse = useRealShouldUse
+        ? noWorkerInitTarget.shouldUse
+        : (typeof shouldUseNoWorkerInit === 'function' ? shouldUseNoWorkerInit : () => shouldUseNoWorkerInit)
       const noWorkerInitMock = useRealNoWorkerInit
         ? {
             ...noWorkerInitTarget,
-            shouldUse: typeof shouldUseNoWorkerInit === 'function'
-              ? shouldUseNoWorkerInit
-              : () => shouldUseNoWorkerInit,
+            shouldUse,
           }
         : {
             ...noWorkerInitTarget,
@@ -834,9 +844,7 @@ describe('vitest main instrumentation', () => {
             deactivate (ctx) {
               deactivateCalls.push(ctx)
             },
-            shouldUse: typeof shouldUseNoWorkerInit === 'function'
-              ? shouldUseNoWorkerInit
-              : () => shouldUseNoWorkerInit,
+            shouldUse,
           }
 
       proxyquire('../src/vitest-main', {
@@ -882,12 +890,14 @@ describe('vitest main instrumentation', () => {
         createVitestContext,
         deactivateCalls,
         libraryConfigurationRequests,
+        noWorkerInit: noWorkerInitTarget,
         providedContexts,
         testSessionFinishPayloads,
         testSuiteFinishPayloads,
         testSuiteStartPayloads,
         tinyPoolHook,
         typecheckerHook,
+        warnCalls,
       }
     }
 
@@ -911,10 +921,19 @@ describe('vitest main instrumentation', () => {
       const vmSpec = { moduleId: '/repo/vm.test.mjs', project: vmProject, taskId: 'vm-task-1' }
       const forksSpec = { moduleId: '/repo/node.test.mjs', project: forksProject, taskId: 'node-task-1' }
 
+      const oldForksCtx = harness.createVitestContext({ pool: 'forks' })
+      await VitestOld.prototype.runFiles.call(oldForksCtx, [forksSpec])
+      assert.strictEqual(harness.warnCalls.length, 0)
+
       const oldCtx = harness.createVitestContext({ pool: 'vmForks' })
       await VitestOld.prototype.runFiles.call(oldCtx, [vmSpec])
+      await VitestOld.prototype.runFiles.call(oldCtx, [vmSpec])
       assert.strictEqual(harness.configureCalls.length, 0)
-      assert.strictEqual(harness.libraryConfigurationRequests[0].isVitestNoWorkerInitActive, false)
+      assert.strictEqual(harness.libraryConfigurationRequests[1].isVitestNoWorkerInitActive, false)
+      assert.strictEqual(harness.warnCalls.length, 1)
+      assert.match(harness.warnCalls[0][0], /Vitest vmForks and vmThreads pools are only supported for vitest >=%s/)
+      assert.strictEqual(harness.warnCalls[0][1], '4.0.0')
+      assert.strictEqual(harness.warnCalls[0][2], '3.9.9')
 
       const newCtx = harness.createVitestContext({
         env: { NODE_OPTIONS: '--require dd-trace/ci/init --no-warnings' },
@@ -922,7 +941,8 @@ describe('vitest main instrumentation', () => {
       })
       await VitestNew.prototype.runFiles.call(newCtx, [forksSpec, vmSpec])
       assert.strictEqual(harness.configureCalls.length, 1)
-      assert.strictEqual(harness.libraryConfigurationRequests[1].isVitestNoWorkerInitActive, true)
+      assert.strictEqual(harness.libraryConfigurationRequests[2].isVitestNoWorkerInitActive, true)
+      assert.strictEqual(harness.warnCalls.length, 1)
       assert.deepStrictEqual(harness.configureCalls[0].testSpecifications, [vmSpec])
       assert.strictEqual(newCtx.config.env.NODE_OPTIONS, '--require dd-trace/ci/init --no-warnings')
       assert.ok(!('DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE' in newCtx.config.env))
@@ -938,6 +958,63 @@ describe('vitest main instrumentation', () => {
         shouldReport({ moduleId: '/repo/vm.test.mjs', projectName: 'vm', meta: { typecheck: true } }),
         false
       )
+    })
+
+    it('warns once when rejecting VM pools on vitest <4.0.0 in no-worker-init mode', async () => {
+      const previousEnv = process.env.DD_EXPERIMENTAL_TEST_OPT_VITEST_NO_WORKER_INIT
+      process.env.DD_EXPERIMENTAL_TEST_OPT_VITEST_NO_WORKER_INIT = 'true'
+
+      try {
+        const harness = createVitestMainHarness({ useRealShouldUse: true })
+        class Vitest {
+          async runFiles (specs) {
+            return specs
+          }
+        }
+        harness.cliApiHook({ async startVitest () {}, Vitest }, '3.2.6')
+
+        const vmProject = { config: { name: 'vm', pool: 'vmForks' }, name: 'vm' }
+        const vmSpec = { moduleId: '/repo/vm.test.mjs', project: vmProject, taskId: 'vm-task-1' }
+        const ctx = harness.createVitestContext({ pool: 'vmForks' })
+
+        await Vitest.prototype.runFiles.call(ctx, [vmSpec])
+        assert.strictEqual(harness.configureCalls.length, 0)
+        assert.strictEqual(harness.libraryConfigurationRequests[0].isVitestNoWorkerInitActive, false)
+        assert.strictEqual(harness.warnCalls.length, 1)
+        assert.match(harness.warnCalls[0][0], /Vitest vmForks and vmThreads pools are only supported for vitest >=%s/)
+        assert.strictEqual(harness.warnCalls[0][1], '4.0.0')
+        assert.strictEqual(harness.warnCalls[0][2], '3.2.6')
+
+        const rootConfigHarness = createVitestMainHarness({ useRealShouldUse: true })
+        const isVitestWorkerPool = pool => ['forks', 'threads', 'vmForks', 'vmThreads'].includes(pool)
+        assert.strictEqual(
+          rootConfigHarness.noWorkerInit.shouldUse(
+            { config: { pool: 'vmThreads' } },
+            '3.2.6',
+            undefined,
+            { isVitestWorkerPool }
+          ),
+          false
+        )
+        assert.strictEqual(rootConfigHarness.warnCalls.length, 1)
+        assert.strictEqual(rootConfigHarness.warnCalls[0][1], '4.0.0')
+        assert.strictEqual(rootConfigHarness.warnCalls[0][2], '3.2.6')
+
+        const vitest4Harness = createVitestMainHarness({ useRealShouldUse: true })
+        assert.strictEqual(
+          vitest4Harness.noWorkerInit.shouldUse(
+            { config: { isolate: false, pool: 'vmForks' } },
+            '4.0.0',
+            undefined,
+            { isVitestWorkerPool }
+          ),
+          true
+        )
+        assert.strictEqual(vitest4Harness.warnCalls.length, 0)
+      } finally {
+        if (previousEnv === undefined) delete process.env.DD_EXPERIMENTAL_TEST_OPT_VITEST_NO_WORKER_INIT
+        else process.env.DD_EXPERIMENTAL_TEST_OPT_VITEST_NO_WORKER_INIT = previousEnv
+      }
     })
 
     it('strips Datadog preloads per VM pool worker on >=4.0.0 and preserves forks, threads, and <4.0.0', async () => {

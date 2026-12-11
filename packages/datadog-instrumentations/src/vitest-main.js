@@ -1133,16 +1133,22 @@ function shouldUseBrowserReporter (frameworkVersion, testSpecifications) {
  * @param {unknown} testSpecifications
  */
 function shouldUseVmReporter (ctx, frameworkVersion, testSpecifications) {
-  if (
-    !testSessionFinishCh.hasSubscribers ||
-    !noWorkerInit.isVmPoolSupportedVersion(frameworkVersion) ||
-    !Array.isArray(testSpecifications)
-  ) {
+  if (!testSessionFinishCh.hasSubscribers || !Array.isArray(testSpecifications)) {
     return false
   }
 
   const defaultPool = safeConfig(ctx)?.pool
-  return testSpecifications.some(testSpecification => isVmTestSpecification(testSpecification, defaultPool))
+  if (!testSpecifications.some(testSpecification => isVmTestSpecification(testSpecification, defaultPool))) {
+    return false
+  }
+
+  // VM pools are explicitly unsupported on Vitest <4.0.0.
+  if (!noWorkerInit.isVmPoolSupportedVersion(frameworkVersion)) {
+    noWorkerInit.warnUnsupportedVmPoolVersion(frameworkVersion)
+    return false
+  }
+
+  return true
 }
 
 function configureFlakyTestRetries (ctx, testSpecifications, frameworkVersion) {
@@ -2355,6 +2361,7 @@ function getStartVitestWrapper (cliApiPackage, frameworkVersion) {
  * @param {string} frameworkVersion
  */
 function configurePoolWorkerStartup (poolWorker, frameworkVersion) {
+  // VM pool support is gated to Vitest >=4.0.0; Vitest 3 VM pools are explicitly unsupported.
   const shouldSkipWorkerInit = isVitestNoWorkerInitActive ||
     (testSessionFinishCh.hasSubscribers &&
       noWorkerInit.isVmPoolSupportedVersion(frameworkVersion) &&

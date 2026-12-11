@@ -123,11 +123,15 @@ const VITEST_BROWSER_SETUP_FILE_PLUGIN = {
 const VITEST_NO_WORKER_INIT_ISOLATE_WARNING =
   `${VITEST_NO_WORKER_INIT_REQUEST_ENV} is ignored because Vitest isolate is disabled. ` +
   'The lighter Vitest worker path only works when each test file runs in an isolated worker.'
+const VITEST_VM_POOL_UNSUPPORTED_VERSION_WARNING =
+  'Vitest vmForks and vmThreads pools are only supported for vitest >=%s. ' +
+  'Falling back to normal Vitest worker instrumentation for vitest %s.'
 const NODE_OPTIONS_QUOTE_RE = /[\s"\\]/
 const VITEST_BROWSER_STACK_LOCATION_RE = /:\d+:\d+$/
 const VITEST_BROWSER_URL_RE = /https?:\/\/[^\s)"'>\]]+/g
 let hasWarnedDisabledIsolate = false
 let hasWarnedUnsupportedVersion = false
+let hasWarnedUnsupportedVmPoolVersion = false
 const DEFAULT_NODE_OPTIONS_SCOPE = {}
 const nodeOptionsBeforeNoWorkerInitByScope = new WeakMap()
 let reserveEarlyFlakeDetectionSuite
@@ -342,6 +346,22 @@ function warnUnsupportedVersion (frameworkVersion) {
   )
 }
 
+/**
+ * Warns once when Vitest VM pools are used on an unsupported Vitest version.
+ *
+ * @param {string|undefined} frameworkVersion
+ */
+function warnUnsupportedVmPoolVersion (frameworkVersion) {
+  if (hasWarnedUnsupportedVmPoolVersion) return
+
+  hasWarnedUnsupportedVmPoolVersion = true
+  log.warn(
+    VITEST_VM_POOL_UNSUPPORTED_VERSION_WARNING,
+    VITEST_VM_POOL_MINIMUM_VERSION,
+    frameworkVersion || 'unknown'
+  )
+}
+
 function warnDisabledIsolate () {
   if (hasWarnedDisabledIsolate) return
 
@@ -374,7 +394,9 @@ function shouldUseForTestSpecifications (config, frameworkVersion, testSpecifica
 }
 
 function isNoWorkerInitPool (pool, isVitestWorkerPool, frameworkVersion) {
+  // VM pools are explicitly unsupported on Vitest <4.0.0 in both default and no-worker-init modes.
   if (isVmPool(pool) && !isVmPoolSupportedVersion(frameworkVersion)) {
+    warnUnsupportedVmPoolVersion(frameworkVersion)
     return false
   }
 
@@ -2155,4 +2177,5 @@ module.exports = {
   isVmPool,
   isVmPoolSupportedVersion,
   shouldUse,
+  warnUnsupportedVmPoolVersion,
 }
