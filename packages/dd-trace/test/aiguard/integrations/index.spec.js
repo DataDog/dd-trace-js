@@ -177,7 +177,7 @@ describe('AIGuard integration wiring', () => {
     integrations.enable(aiguard, true, true, [], true)
     integrations.disable()
 
-    sinon.assert.calledOnceWithExactly(anthropic.enable, aiguard, true, true)
+    sinon.assert.calledOnceWithExactly(anthropic.enable, aiguard, true, true, true)
     sinon.assert.calledOnceWithExactly(openai.enable, aiguard, true, true, true)
     sinon.assert.calledOnceWithExactly(vercelAi.enable, aiguard, true, true)
     sinon.assert.calledOnceWithExactly(mcp.enable)
@@ -198,22 +198,36 @@ describe('AIGuard integration wiring', () => {
   })
 
   it('does not enable the MCP integration when the MCP kill switch is off', () => {
-    const { integrations, mcp, openai } = stubIntegrations()
+    const { integrations, anthropic, mcp, openai } = stubIntegrations()
     const aiguard = { evaluate }
 
     integrations.enable(aiguard, true, true, [], false)
 
     sinon.assert.notCalled(mcp.enable)
     sinon.assert.calledOnceWithExactly(openai.enable, aiguard, true, true, false)
+    sinon.assert.calledOnceWithExactly(anthropic.enable, aiguard, true, true, false)
   })
 
-  it('does not enable the MCP integration when openai is a disabled integration', () => {
-    const { integrations, mcp, openai } = stubIntegrations()
-    const aiguard = { evaluate }
+  for (const [enabled, disabled] of [['anthropic', 'openai'], ['openai', 'anthropic']]) {
+    it(`enables the MCP integration when ${disabled} is a disabled integration and ${enabled} is not`, () => {
+      const stubs = stubIntegrations()
+      const aiguard = { evaluate }
 
-    integrations.enable(aiguard, true, true, ['openai'], true)
+      stubs.integrations.enable(aiguard, true, true, [disabled], true)
+
+      sinon.assert.notCalled(stubs[disabled].enable)
+      sinon.assert.calledOnceWithExactly(stubs[enabled].enable, aiguard, true, true, true)
+      sinon.assert.calledOnceWithExactly(stubs.mcp.enable)
+    })
+  }
+
+  it('does not enable the MCP integration when openai and anthropic are disabled integrations', () => {
+    const { integrations, anthropic, mcp, openai } = stubIntegrations()
+
+    integrations.enable({ evaluate }, true, true, ['openai', 'anthropic'], true)
 
     sinon.assert.notCalled(openai.enable)
+    sinon.assert.notCalled(anthropic.enable)
     sinon.assert.notCalled(mcp.enable)
   })
 

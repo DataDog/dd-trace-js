@@ -7,7 +7,13 @@ const { promisify } = require('node:util')
 
 const { describe, it } = require('mocha')
 
-const { RequestServers, createClientServer, linkMcpTools, recordListedTools } = require('../../src/aiguard/mcp-servers')
+const {
+  RequestServers,
+  createClientServer,
+  linkMcpTools,
+  recordListedTools,
+  recordSchemaCopy,
+} = require('../../src/aiguard/mcp-servers')
 
 /** @typedef {import('../../src/aiguard/mcp-servers').ClientServer} ClientServer */
 /** @typedef {import('../../src/aiguard/mcp-servers').TransportInfo} TransportInfo */
@@ -402,6 +408,30 @@ describe('AI Guard MCP helpers', () => {
       ], chatFunction)
 
       assert.strictEqual(link, undefined)
+    })
+
+    it('links a copy of a listed schema to the listed tool', () => {
+      const listed = listTool('search')
+      const copy = { ...listed.inputSchema, required: null }
+
+      recordSchemaCopy(listed.inputSchema, copy)
+
+      const link = mustLink([{ type: 'function', function: { name: 'search', parameters: copy } }], chatFunction)
+      assert.strictEqual(link.get('search')?.server, server)
+      assert.strictEqual(link.get('search')?.originalName, 'search')
+    })
+
+    it('does not link a copy of a schema that no client listed', () => {
+      const schema = { type: 'object' }
+      const copy = { ...schema }
+
+      recordSchemaCopy(schema, copy)
+      recordSchemaCopy(undefined, copy)
+      recordSchemaCopy(listTool('search').inputSchema, null)
+
+      assert.strictEqual(linkMcpTools([
+        { type: 'function', function: { name: 'search', parameters: copy } },
+      ], chatFunction), undefined)
     })
 
     it('keeps no transport alive through the listed schemas', async function () {

@@ -332,6 +332,40 @@ app.get('/mcp/agents', async (req, res) => {
   }
 })
 
+// An Anthropic model with the listed MCP tools. By default, the model gets custom tools with the listed schema
+// objects, and the application runs the tool call. With helper=mcpTools, the mcpTools helper of
+// @anthropic-ai/sdk makes the tools, with copies of the listed schemas, and the tool runner runs the tool call
+// and calls the model again. Only these routes load @anthropic-ai/sdk, which only some sandboxes install.
+app.get('/mcp/anthropic', async (req, res) => {
+  try {
+    const { default: Anthropic } = require('@anthropic-ai/sdk')
+    const anthropic = new Anthropic({ apiKey: 'test-key', baseURL: process.env.ANTHROPIC_BASE_URL })
+    const client = await connect(String(req.query.transport ?? 'stdio'), sdkOf(req))
+    const { tools } = await client.listTools()
+    const params = {
+      model: 'claude-sonnet-5-5',
+      max_tokens: 64,
+      messages: [{ role: 'user', content: `CALL ${JSON.stringify({ text: String(req.query.text) })}` }],
+    }
+
+    if (req.query.helper === 'mcpTools') {
+      const { mcpTools } = require('@anthropic-ai/sdk/helpers/beta/mcp')
+      const final = await anthropic.beta.messages.toolRunner({ ...params, tools: mcpTools(tools, client) })
+      return res.json({ blocked: false, result: final.content[0].text })
+    }
+
+    const message = await anthropic.messages.create({
+      ...params,
+      tools: tools.map(tool => ({ name: tool.name, description: tool.description, input_schema: tool.inputSchema })),
+    })
+    const toolUse = message.content.find(block => block.type === 'tool_use')
+    const result = await client.callTool({ name: toolUse.name, arguments: toolUse.input })
+    res.json({ blocked: false, result: result.content[0].text })
+  } catch (error) {
+    sendError(res, error)
+  }
+})
+
 app.get('/mcp/state', (req, res) => {
   const stdio = fs.existsSync(SIDE_EFFECT_FILE) ? fs.readFileSync(SIDE_EFFECT_FILE, 'utf8').split('\n') : []
   res.json({ inProcess: inProcessEffects, stdio: stdio.filter(Boolean) })

@@ -7,7 +7,13 @@ const path = require('node:path')
 const { after, before, beforeEach, describe, it } = require('mocha')
 
 const { spawnProcAndExpectExit } = require('../helpers')
-const { LOCAL_URLS, expectedServer, itLinksAgentsMcpTools, useMcpApp } = require('./mcp-helpers')
+const {
+  LOCAL_URLS,
+  expectedServer,
+  itLinksAgentsMcpTools,
+  itLinksAnthropicMcpTools,
+  useMcpApp,
+} = require('./mcp-helpers')
 
 const SDKS = ['v1', 'v2']
 
@@ -26,6 +32,7 @@ describe('AIGuard MCP client tool calls', () => {
     '@modelcontextprotocol/client@2.4.0',
     'openai@6',
     '@openai/agents@0.14.3',
+    '@anthropic-ai/sdk@0.72.0',
     'zod',
   ])
   const { attributes, assertNoSecrets, effects, get, mcpEvaluations, state } = harness
@@ -164,6 +171,11 @@ describe('AIGuard MCP client tool calls', () => {
 
     describe('of @openai/agents 0.14.3, which uses MCP v1', () => {
       itLinksAgentsMcpTools(harness)
+    })
+
+    // The first version with the mcpTools helper.
+    describe('of @anthropic-ai/sdk 0.72.0', () => {
+      itLinksAnthropicMcpTools(harness)
     })
 
     describe('with stream analysis on', () => {

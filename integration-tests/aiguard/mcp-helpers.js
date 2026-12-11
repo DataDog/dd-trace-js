@@ -117,6 +117,36 @@ function startModelMock () {
       },
     })
   })
+  // The Anthropic messages model, with the same behavior. A tool runner continuation that only sends the
+  // tool result, without the tools, gets the answer.
+  app.post('/v1/messages', (req, res) => {
+    const { messages = [], tools = [], model } = req.body
+    const last = messages.at(-1)
+    const hasToolResult = Array.isArray(last?.content) && last.content.some(block => block.type === 'tool_result')
+    let content
+    if (hasToolResult || tools.length === 0) {
+      content = [{ type: 'text', text: 'done' }]
+    } else {
+      const user = messages.findLast(message => message.role === 'user')
+      const text = typeof user?.content === 'string' ? user.content : ''
+      content = [{
+        type: 'tool_use',
+        id: 'toolu_mcp_1',
+        name: tools[0].name,
+        input: JSON.parse(text.startsWith('CALL ') ? text.slice(5) : '{}'),
+      }]
+    }
+    res.json({
+      id: 'msg_mcp',
+      type: 'message',
+      role: 'assistant',
+      model,
+      content,
+      stop_reason: content[0].type === 'tool_use' ? 'tool_use' : 'end_turn',
+      stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
+  })
   return new Promise(resolve => {
     const server = app.listen(0, '127.0.0.1', () => resolve(server))
   })
@@ -154,6 +184,7 @@ function useMcpApp (dependencies) {
         DD_API_KEY: 'DD_API_KEY',
         DD_APP_KEY: 'DD_APP_KEY',
         OPENAI_BASE_URL: `http://127.0.0.1:${modelApi.address().port}/v1`,
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${modelApi.address().port}`,
         // @openai/agents would export its traces to OpenAI.
         OPENAI_AGENTS_DISABLE_TRACING: '1',
         MCP_SIDE_EFFECT_FILE: harness.sideEffectFile,
@@ -347,11 +378,77 @@ function itLinksAgentsMcpTools (harness, { prefixedToolNames = true } = {}) {
   }
 }
 
+/**
+ * Declares the tests of the MCP tools that an Anthropic model gets: custom tools with the listed schema, and
+ * the tools that the mcpTools helper of `@anthropic-ai/sdk` makes, which the tool runner runs.
+ *
+ * @param {ReturnType<typeof useMcpApp>} harness
+ */
+function itLinksAnthropicMcpTools (harness) {
+  for (const transport of ['stdio', 'streamable_http']) {
+    it(`links the tool call of a custom tool with the listed schema to its server (${transport})`, async () => {
+      const response = await harness.get(`/mcp/anthropic?transport=${transport}&text=claude`)
+
+      assert.strictEqual(response.status, 200)
+      assert.deepStrictEqual(response.body, { blocked: false, result: 'wrote claude' })
+      assert.deepStrictEqual(await harness.effects(transport), [`${transport}:claude`])
+
+      // The input, then the response with the MCP metadata. The callTool that follows makes no evaluation.
+      const evaluations = harness.attributes()
+      assert.strictEqual(evaluations.length, 2)
+      assert.deepStrictEqual(harness.mcpEvaluations(), [evaluations[1]])
+      assert.deepStrictEqual(evaluations[1].messages.at(-1).tool_calls, [{
+        id: 'toolu_mcp_1',
+        function: { name: 'write_file', arguments: '{"text":"claude"}' },
+        mcp: { server_id: 'mcp_1' },
+      }])
+      const [server] = evaluations[1].mcp_servers
+      assert.deepStrictEqual(evaluations[1].mcp_servers, [{
+        ...expectedServer(transport, server),
+        tools: { write_file: 'write_file' },
+      }])
+      harness.assertNoSecrets()
+    })
+  }
+
+  it('links the tool call of the tool runner to the server of the mcpTools tool', async () => {
+    const response = await harness.get('/mcp/anthropic?transport=stdio&helper=mcpTools&text=runner')
+
+    assert.strictEqual(response.status, 200)
+    assert.deepStrictEqual(response.body, { blocked: false, result: 'done' })
+    assert.deepStrictEqual(await harness.effects('stdio'), ['stdio:runner'])
+
+    // Two model calls make four evaluations. Only the response of the first model call ends with the tool
+    // call, so AI Guard evaluates the tool call once, and the runner runs it without another evaluation.
+    const evaluations = harness.attributes()
+    assert.strictEqual(evaluations.length, 4)
+    const toolCallEvaluations = evaluations.filter(evaluation => evaluation.messages.at(-1).tool_calls)
+    assert.deepStrictEqual(toolCallEvaluations, [evaluations[1]])
+    assert.deepStrictEqual(evaluations[1].messages.at(-1).tool_calls[0].mcp, { server_id: 'mcp_1' })
+    const [server] = evaluations[1].mcp_servers
+    assert.deepStrictEqual(evaluations[1].mcp_servers, [{
+      ...expectedServer('stdio', server),
+      tools: { write_file: 'write_file' },
+    }])
+    harness.assertNoSecrets()
+  })
+
+  it('blocks the tool call of the tool runner before it runs', async () => {
+    const response = await harness.get(`/mcp/anthropic?helper=mcpTools&text=${encodeURIComponent('bad [deny-mcp]')}`)
+
+    assert.strictEqual(response.status, 403)
+    assert.deepStrictEqual(await harness.effects('stdio'), [])
+    assert.strictEqual(harness.attributes().length, 2)
+    assert.strictEqual(harness.mcpEvaluations().length, 1)
+  })
+}
+
 module.exports = {
   LOCAL_URLS,
   SECRET,
   expectedServer,
   itLinksAgentsMcpTools,
+  itLinksAnthropicMcpTools,
   startModelMock,
   useMcpApp,
 }

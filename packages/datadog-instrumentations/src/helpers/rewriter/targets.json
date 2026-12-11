@@ -1,5 +1,7 @@
 {
   "@anthropic-ai/claude-agent-sdk/sdk.mjs": "@anthropic-ai/claude-agent-sdk",
+  "@anthropic-ai/sdk/helpers/beta/mcp.js": "@anthropic-ai/sdk",
+  "@anthropic-ai/sdk/helpers/beta/mcp.mjs": "@anthropic-ai/sdk",
   "@aws/durable-execution-sdk-js/dist-cjs/index.js": "@aws/durable-execution-sdk-js",
   "@aws/durable-execution-sdk-js/dist/index.mjs": "@aws/durable-execution-sdk-js",
   "@azure/cosmos/dist/browser/plugins/Plugin.js": "@azure/cosmos",
