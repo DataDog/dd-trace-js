@@ -161,15 +161,16 @@ function getLegacyMetadata (store) {
  * @param {MetadataScope | Record<string | symbol, unknown> | undefined} store
  * @param {string | symbol} key
  * @param {unknown} value
+ * @param {object | null} [span]
  */
-function forkLegacyMetadata (store, key, value) {
-  if (!(store instanceof MetadataScope) && !store?.span) {
+function forkLegacyMetadata (store, key, value, span = store?.span) {
+  if (!(store instanceof MetadataScope) && !span) {
     return { ...store, [key]: value }
   }
 
-  const { span: _span, ...metadata } = getLegacyMetadata(store)
+  const { span: _span, ...metadata } = getLegacyMetadata(store) ?? empty.getMetadata()
   metadata[key] = value
-  return new MetadataScope(store.span, metadata)
+  return new MetadataScope(span, metadata)
 }
 
 /** @param {LegacyStore | undefined} store */

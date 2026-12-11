@@ -232,7 +232,7 @@ class TracingPlugin extends Plugin {
       serviceSource = service ? 'opt.plugin' : undefined
     }
 
-    const store = legacyStorage.getStore()
+    const store = childOf !== undefined && enterOrCtx === false ? undefined : legacyStorage.getStore()
     if (store && childOf === undefined) {
       childOf = /** @type {import('../opentracing/span') | undefined} */ (store.span)
     }
