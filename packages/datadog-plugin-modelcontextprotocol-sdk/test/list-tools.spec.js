@@ -40,6 +40,8 @@ const SUITES = [
   {
     packageName: '@modelcontextprotocol/sdk',
     subModule: '@modelcontextprotocol/sdk/client',
+    // Only MCP v1 has a WebSocket transport.
+    v1: true,
     load (meta) {
       const sdkDir = sdkRoot(meta.versionMod.getPath('@modelcontextprotocol/sdk/client'))
       const load = file => require(path.join(sdkDir, 'dist/cjs', file))
@@ -51,6 +53,24 @@ const SUITES = [
         StdioClientTransport: load('client/stdio.js').StdioClientTransport,
         StreamableHTTPClientTransport: load('client/streamableHttp.js').StreamableHTTPClientTransport,
         WebSocketClientTransport: load('client/websocket.js').WebSocketClientTransport,
+      }
+    },
+  },
+  {
+    packageName: '@modelcontextprotocol/client',
+    subModule: '@modelcontextprotocol/client',
+    v1: false,
+    // The MCP v2 client talks to the latest MCP v1 servers with the same protocol. The instrumentation
+    // under test is only on the client side.
+    load (meta) {
+      const v1 = require('../../../versions/@modelcontextprotocol/sdk')
+      return {
+        ...loadV1Servers(sdkRoot(v1.getPath('@modelcontextprotocol/sdk/client'))),
+        Client: meta.mod.Client,
+        InMemoryTransport: meta.mod.InMemoryTransport,
+        SSEClientTransport: meta.mod.SSEClientTransport,
+        StdioClientTransport: meta.versionMod.get('@modelcontextprotocol/client/stdio').StdioClientTransport,
+        StreamableHTTPClientTransport: meta.mod.StreamableHTTPClientTransport,
       }
     },
   },
@@ -308,16 +328,18 @@ for (const suite of SUITES) {
         assert.deepStrictEqual(Object.keys(info), ['type', 'url'])
       })
 
-      it('reads the URL of a WebSocket transport', async () => {
-        const InMemoryWebSocketTransport = extendWithInMemoryConnection(sdk.WebSocketClientTransport)
-        const url = new URL('wss://mcp.example.com/mcp?token=raw')
+      if (suite.v1) {
+        it('reads the URL of a WebSocket transport', async () => {
+          const InMemoryWebSocketTransport = extendWithInMemoryConnection(sdk.WebSocketClientTransport)
+          const url = new URL('wss://mcp.example.com/mcp?token=raw')
 
-        const info = await publishedTransportInfo(new InMemoryWebSocketTransport(url))
+          const info = await publishedTransportInfo(new InMemoryWebSocketTransport(url))
 
-        assert.strictEqual(info.type, 'websocket')
-        assert.strictEqual(info.url?.href, url.href)
-        assert.deepStrictEqual(Object.keys(info), ['type', 'url'])
-      })
+          assert.strictEqual(info.type, 'websocket')
+          assert.strictEqual(info.url?.href, url.href)
+          assert.deepStrictEqual(Object.keys(info), ['type', 'url'])
+        })
+      }
 
       it('reports a custom transport as unknown', async () => {
         const CustomTransport = extendWithInMemoryConnection(class {})

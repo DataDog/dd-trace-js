@@ -2,9 +2,13 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 // The ESM build of the SDK. The model calls the listed tool twice, and AI Guard blocks the second
-// response because of its MCP server.
-const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
-const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js')
+// response because of its MCP server. MCP_SDK=v2 selects the ESM build of the MCP v2 client.
+const { Client, StdioClientTransport } = process.env.MCP_SDK === 'v2'
+  ? { ...await import('@modelcontextprotocol/client'), ...await import('@modelcontextprotocol/client/stdio') }
+  : {
+      ...await import('@modelcontextprotocol/sdk/client/index.js'),
+      ...await import('@modelcontextprotocol/sdk/client/stdio.js'),
+    }
 const { default: OpenAI } = await import('openai')
 
 const dirname = path.dirname(fileURLToPath(import.meta.url))

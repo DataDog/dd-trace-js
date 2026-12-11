@@ -5,6 +5,8 @@ require('dd-trace').init({ flushInterval: 0 })
 const fs = require('node:fs')
 const path = require('node:path')
 
+const v2 = require('@modelcontextprotocol/client')
+const { StdioClientTransport: StdioClientTransportV2 } = require('@modelcontextprotocol/client/stdio')
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js')
 const { SSEClientTransport } = require('@modelcontextprotocol/sdk/client/sse.js')
 const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js')
@@ -53,6 +55,8 @@ function createMcpServer (label) {
   return server
 }
 
+// The MCP v2 clients talk to the same MCP v1 servers over stdio, streamable HTTP and SSE, because the
+// protocol is the same and the instrumentation is only on the client side.
 const SDKS = {
   v1: {
     Client,
@@ -61,6 +65,12 @@ const SDKS = {
     StdioClientTransport,
     StreamableHTTPClientTransport,
     createInMemoryServer: createMcpServer,
+  },
+  v2: {
+    Client: v2.Client,
+    SSEClientTransport: v2.SSEClientTransport,
+    StdioClientTransport: StdioClientTransportV2,
+    StreamableHTTPClientTransport: v2.StreamableHTTPClientTransport,
   },
 }
 
@@ -176,8 +186,7 @@ function connect (kind, sdkName) {
  * @returns {keyof SDKS}
  */
 function sdkOf (req) {
-  if (req.query.sdk !== undefined && req.query.sdk !== 'v1') throw new Error(`Unknown SDK ${req.query.sdk}`)
-  return 'v1'
+  return req.query.sdk === 'v2' ? 'v2' : 'v1'
 }
 
 /**

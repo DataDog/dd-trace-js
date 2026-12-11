@@ -361,4 +361,4 @@ for (const build of ['cjs', 'esm']) {
   }
 }
 
-module.exports = { addTraceContextToRequest, callRequestHandler }
+module.exports = { addTraceContextToRequest, callRequestHandler, captureTransport, wrapClient }

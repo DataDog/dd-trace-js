@@ -15,8 +15,9 @@ When unset or empty, all supported integrations are evaluated when AI Guard is e
 
 Unless `DD_AI_GUARD_MCP_ENABLED` is `false`, the `openai` integration also identifies the MCP servers of the tool calls
 it evaluates: the provider-managed servers of the model request, and the client-managed servers whose tools
-`@modelcontextprotocol/sdk` 1.27.1 or later clients list. AI Guard does not evaluate MCP tool calls on its own: a tool
-call that the application makes directly with `Client.callTool` is not evaluated.
+`@modelcontextprotocol/sdk` 1.27.1 or later and `@modelcontextprotocol/client` 2 or later clients list. AI Guard does
+not evaluate MCP tool calls on its own: a tool call that the application makes directly with `Client.callTool` is not
+evaluated.
 
 ```bash
 DD_AI_GUARD_ENABLED=true DD_AI_GUARD_DISABLED_INTEGRATIONS=anthropic,openai node app.js

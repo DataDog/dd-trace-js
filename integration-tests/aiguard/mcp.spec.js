@@ -9,7 +9,7 @@ const { after, before, beforeEach, describe, it } = require('mocha')
 const { spawnProcAndExpectExit } = require('../helpers')
 const { LOCAL_URLS, expectedServer, useMcpApp } = require('./mcp-helpers')
 
-const SDKS = ['v1']
+const SDKS = ['v1', 'v2']
 
 /**
  * @param {object} evaluation
@@ -19,9 +19,11 @@ function lastToolCall (evaluation) {
 }
 
 describe('AIGuard MCP client tool calls', () => {
+  // The MCP v2 client talks to the MCP v1 servers of mcp-app.js.
   const harness = useMcpApp([
     'express',
     '@modelcontextprotocol/sdk@1.32.2',
+    '@modelcontextprotocol/client@2.4.0',
     'openai@6',
     'zod',
   ])
@@ -132,7 +134,7 @@ describe('AIGuard MCP client tool calls', () => {
 
     it('keeps the server of each client when two clients expose the same tool', async () => {
       await get('/mcp/openai?transport=stdio&text=one')
-      await get('/mcp/openai?transport=sse&text=two')
+      await get('/mcp/openai?sdk=v2&transport=sse&text=two')
 
       const [first, second] = mcpEvaluations()
       assert.strictEqual(JSON.parse(lastToolCall(first).function.arguments).text, 'one')
@@ -244,7 +246,7 @@ describe('AIGuard MCP client tool calls', () => {
         let output = ''
         await spawnProcAndExpectExit(path.join(harness.cwd, 'aiguard/mcp-esm.mjs'), {
           cwd: harness.cwd,
-          env: harness.env(),
+          env: { ...harness.env(), MCP_SDK: sdk },
           execArgv: ['--import', 'dd-trace/initialize.mjs'],
         }, data => { output += data })
 
