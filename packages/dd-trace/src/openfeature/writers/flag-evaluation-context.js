@@ -69,6 +69,7 @@ function validateContextSnapshot (value) {
  * @returns {ContextScalar | typeof OMIT_CONTEXT_VALUE}
  */
 function validatedContextValue (snapshot, key) {
+  if (key === 'dd_assignment_token' || key.startsWith('dd_assignment_token.')) return OMIT_CONTEXT_VALUE
   const descriptor = Object.getOwnPropertyDescriptor(snapshot, key)
   if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value')) return OMIT_CONTEXT_VALUE
   const item = descriptor.value
@@ -135,10 +136,11 @@ function createFrame (container, prefix, depth, reasons) {
   } else {
     const allKeys = Object.keys(container)
     if (depth === -1) {
-      const excluded = Object.getOwnPropertyDescriptor(container, 'targetingKey')?.enumerable === true
-      if (allKeys.length - Number(excluded) > MAX_STRUCTURE_PROPERTIES) reasons.add('max_context_fields')
-      keys = allKeys.slice(0, MAX_STRUCTURE_PROPERTIES + 1)
-        .filter(key => key !== 'targetingKey').slice(0, MAX_STRUCTURE_PROPERTIES)
+      const excluded = Number(Object.getOwnPropertyDescriptor(container, 'targetingKey')?.enumerable === true) +
+        Number(Object.getOwnPropertyDescriptor(container, 'dd_assignment_token')?.enumerable === true)
+      if (allKeys.length - excluded > MAX_STRUCTURE_PROPERTIES) reasons.add('max_context_fields')
+      keys = allKeys.slice(0, MAX_STRUCTURE_PROPERTIES + 2)
+        .filter(key => key !== 'targetingKey' && key !== 'dd_assignment_token').slice(0, MAX_STRUCTURE_PROPERTIES)
     } else {
       if (allKeys.length > MAX_STRUCTURE_PROPERTIES) reasons.add('max_structure_properties')
       keys = allKeys.slice(0, MAX_STRUCTURE_PROPERTIES)
@@ -189,6 +191,7 @@ function snapshotEvaluationContext (context) {
     visited++
     const key = frame.keys ? frame.keys[frame.index++] : String(frame.index++)
     const prefix = frame.depth === -1 ? key : frame.prefix + '.' + key
+    if (prefix === 'dd_assignment_token' || prefix.startsWith('dd_assignment_token.')) continue
     if (prefix.length > MAX_KEY_LENGTH) {
       reasons.add('max_key_length')
       continue

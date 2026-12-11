@@ -90,6 +90,10 @@ module.exports = {
     new CopyRspackPlugin({
       patterns: [
         {
+          from: '@datadog/openfeature-node-server/index.d.ts',
+          to: '@datadog/openfeature-node-server/index.d.ts',
+        },
+        {
           from: '@datadog/openfeature-node-server/rules-based.d.ts',
           to: '@datadog/openfeature-node-server/rules-based/index.d.ts',
         },
