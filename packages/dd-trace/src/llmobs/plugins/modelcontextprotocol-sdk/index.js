@@ -7,7 +7,7 @@ const shimmer = require('../../../../../datadog-shimmer')
 const LLMObsPlugin = require('../base')
 const {
   addConversationId,
-  canEnrichTool,
+  canAdvertiseTelemetry,
   canExtendOutputSchema,
   formatInput,
   formatOutput,
@@ -249,7 +249,7 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     const tools = stripped || !options.intent ? this.#getStructuredTools(ctx) : undefined
     const wasAdvertised = tools?.get(toolName) === true
     const getListedTool = (!echoed || wasAdvertised) && ctx.managedToolResolver(ctx.server, 'tools/list')
-    if (!echoed && (!getListedTool || (!stripped && !canEnrichTool(getListedTool(toolName))))) return
+    if (!echoed && !canAdvertiseTelemetry(getListedTool?.(toolName, undefined, true))) return
 
     const advertised = Boolean(wasAdvertised && getListedTool)
     // A stateless factory can register a different schema for the same name on the next request.

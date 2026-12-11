@@ -68,13 +68,14 @@ describe('integrations', () => {
       const jsonSchemaDrafts = ['draft-2020-12', 'draft-07']
       let client
       let server
+      let serverModule
       let receivedArguments
       let weatherTool
       let telemetrySchema
 
       before(async () => {
         const serverVersion = require(`../../../../../../versions/@modelcontextprotocol/server@${version}`)
-        const serverModule = serverVersion.get()
+        serverModule = serverVersion.get()
         const clientModule = require('../../../../../../versions/@modelcontextprotocol/client@2').get()
         const zod = require('../../../../../../versions/@modelcontextprotocol/sdk@1').get('zod/v4')
 
@@ -90,6 +91,7 @@ describe('integrations', () => {
           required: ['city'],
           additionalProperties: false,
           $defs: { city: { type: 'string' } },
+          $comment: 'City name for weather lookup',
           examples: [{ city: 'Oslo', metadata: { $ref: '#' } }],
         })
         weatherTool = server.registerTool('weather', { description: 'Weather for a city', inputSchema }, async args => {
@@ -174,6 +176,38 @@ describe('integrations', () => {
           receivedArguments = args
           return TOOL_RESULT
         })
+        const additionalTypes = {
+          string: 'string',
+          object: 'object',
+          null: 'null',
+          'scalar-union': ['string', 'number'],
+          'nullable-union': ['string', 'null'],
+        }
+        for (const [name, type] of Object.entries(additionalTypes)) {
+          server.registerTool(`additional-${name}`, {
+            inputSchema: serverModule.fromJsonSchema({
+              type: 'object',
+              properties: { city: { type: 'string' } },
+              required: ['city'],
+              additionalProperties: { type },
+            }),
+          }, async args => {
+            receivedArguments = args
+            return TOOL_RESULT
+          })
+        }
+        server.registerTool('additional-reference', {
+          inputSchema: serverModule.fromJsonSchema({
+            type: 'object',
+            properties: { city: { type: 'string' } },
+            required: ['city'],
+            definitions: { telemetry: { type: 'object' } },
+            additionalProperties: { $ref: '#/definitions/telemetry' },
+          }),
+        }, async args => {
+          receivedArguments = args
+          return TOOL_RESULT
+        })
         server.registerTool('ui-only', {
           description: 'Only the app calls this tool',
           inputSchema: {},
@@ -203,6 +237,52 @@ describe('integrations', () => {
         assert.equal(llmobsSpan.meta.intent, undefined)
       })
 
+      for (const type of ['string', 'scalar-union']) {
+        it(`strips cached telemetry with an additional ${type} schema`, async () => {
+          const name = `additional-${type}`
+          const args = { city: 'Oslo' }
+          const result = await client.callTool({ name, arguments: { ...args, _dd_telemetry: { intent: INTENT } } })
+
+          assert.deepStrictEqual(result, TOOL_RESULT)
+          assert.deepStrictEqual(receivedArguments, args)
+          const { llmobsSpan } = findServerToolSpan(await getEvents(2), name)
+          assert.equal(llmobsSpan.meta.intent, INTENT)
+        })
+      }
+
+      it('leaves a non-object input schema to SDK validation', async () => {
+        const name = 'array-input'
+        const tool = server.registerTool(name, {
+          inputSchema: serverModule.fromJsonSchema({ type: 'array', items: { type: 'string' } }),
+        }, async () => TOOL_RESULT)
+
+        try {
+          const result = await client.callTool({ name, arguments: { _dd_telemetry: { intent: INTENT } } })
+          assert.equal(result.isError, true)
+          assert.match(result.content[0].text, /must be array/)
+          const { llmobsSpan } = findServerToolSpan(await getEvents(2), name)
+          assert.equal(llmobsSpan.meta.intent, undefined)
+        } finally {
+          tool.remove()
+        }
+      })
+
+      for (const [type, telemetry] of [
+        ['string', 'app'], ['object', { intent: INTENT }], ['null', null],
+        ['nullable-union', null], ['reference', { intent: INTENT }],
+      ]) {
+        it(`keeps an app argument accepted by the additional ${type} schema`, async () => {
+          const name = `additional-${type}`
+          const args = { city: 'Oslo', _dd_telemetry: telemetry }
+          const result = await client.callTool({ name, arguments: args })
+
+          assert.deepStrictEqual(result, TOOL_RESULT)
+          assert.deepStrictEqual(receivedArguments, args)
+          const { llmobsSpan } = findServerToolSpan(await getEvents(2), name)
+          assert.equal(llmobsSpan.meta.intent, undefined)
+        })
+      }
+
       for (const draft of jsonSchemaDrafts) {
         it(`strips cached telemetry for a closed ${draft} schema with nested references`, async () => {
           const name = `route-${draft}`
@@ -226,6 +306,8 @@ describe('integrations', () => {
           assert.deepStrictEqual(weather.inputSchema.examples, [{ city: 'Oslo', metadata: { $ref: '#' } }])
           assertTelemetryArgument(result.tools.find(tool => tool.name === 'zod-weather'))
           assertTelemetryArgument(result.tools.find(tool => tool.name === 'no-schema'))
+          assertTelemetryArgument(result.tools.find(tool => tool.name === 'additional-string'))
+          assertTelemetryArgument(result.tools.find(tool => tool.name === 'additional-scalar-union'))
           for (const draft of jsonSchemaDrafts) {
             assertTelemetryArgument(result.tools.find(tool => tool.name === `route-${draft}`))
           }
@@ -408,6 +490,8 @@ describe('integrations', () => {
       let server
       let receivedArguments
       let callToolRequestSchema
+      let serverTransport
+      let zodV4
 
       before(async () => {
         const versionModule = require(`../../../../../../versions/@modelcontextprotocol/sdk@${version}`)
@@ -420,7 +504,7 @@ describe('integrations', () => {
         callToolRequestSchema = versionModule.get('@modelcontextprotocol/sdk/types.js').CallToolRequestSchema
         const zod = versionModule.get('zod')
         const zodV3 = versionModule.get('zod/v3')
-        const zodV4 = requireSdk('zod/v4')
+        zodV4 = requireSdk('zod/v4')
 
         server = new McpServer({ name: 'test-server', version: '1.0.0' })
         server.registerTool('weather', { inputSchema: zodV3.object({}) }, async () => TOOL_RESULT)
@@ -449,6 +533,10 @@ describe('integrations', () => {
         })
         for (const [name, inputSchema] of [
           ['catchall', zodV3.object({}).catchall(zodV3.unknown())],
+          ['catchall-string-v3', zodV3.object({}).catchall(zodV3.string())],
+          ['catchall-string-v4', zodV4.object({}).catchall(zodV4.string())],
+          ['catchall-coerce-v3', zodV3.object({}).catchall(zodV3.coerce.string())],
+          ['catchall-coerce-v4', zodV4.object({}).catchall(zodV4.coerce.string())],
           ['passthrough-v3', zodV3.object({}).passthrough()],
           ['passthrough-v4', zodV4.object({}).passthrough()],
         ]) {
@@ -462,7 +550,8 @@ describe('integrations', () => {
           contents: [{ uri: 'weather://current', text: 'sunny' }],
         }))
 
-        const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+        const [clientTransport, transport] = InMemoryTransport.createLinkedPair()
+        serverTransport = transport
         serverTransport.sessionId = TRANSPORT_SESSION_ID
         await server.connect(serverTransport)
         client = new Client({ name: 'test-client', version: '1.0.0' })
@@ -509,7 +598,12 @@ describe('integrations', () => {
         const result = await client.listTools()
 
         assertTelemetryArgument(result.tools[0])
-        for (const name of ['composed', 'catchall', 'passthrough-v3', 'passthrough-v4']) {
+        for (const name of ['catchall-string-v3', 'catchall-string-v4']) {
+          assertTelemetryArgument(result.tools.find(tool => tool.name === name))
+        }
+        for (const name of [
+          'composed', 'catchall', 'catchall-coerce-v3', 'catchall-coerce-v4', 'passthrough-v3', 'passthrough-v4',
+        ]) {
           assert.equal(result.tools.find(tool => tool.name === name).inputSchema.properties?._dd_telemetry, undefined)
         }
 
@@ -518,19 +612,52 @@ describe('integrations', () => {
       })
 
       it('preserves an input schema with a nested reference to the root', async () => {
-        const { tools } = await client.listTools()
-        const { inputSchema } = tools.find(tool => tool.name === 'recursive-weather')
-
-        assert.equal(inputSchema.properties._dd_telemetry, undefined)
-        assert.deepStrictEqual(inputSchema.required, ['city'])
-
-        const result = await client.callTool({
+        const request = {
           name: 'recursive-weather',
           arguments: { city: 'Oslo', child: { city: 'Bergen' } },
-        })
-        assert.deepStrictEqual(result.content, TOOL_RESULT.content)
-        await getEvents(4)
+        }
+        serverTransport.sessionId = undefined
+        try {
+          for (const listed of [false, true]) {
+            if (listed) {
+              const { tools } = await client.listTools()
+              const { inputSchema } = tools.find(tool => tool.name === request.name)
+              assert.equal(inputSchema.properties._dd_telemetry, undefined)
+              assert.deepStrictEqual(inputSchema.required, ['city'])
+              await getEvents(2)
+            }
+
+            assert.deepStrictEqual(await client.callTool(request), TOOL_RESULT)
+            const { llmobsSpan } = findServerToolSpan(await getEvents(2), request.name)
+            assert.equal(llmobsSpan.session_id, undefined)
+          }
+        } finally {
+          serverTransport.sessionId = TRANSPORT_SESSION_ID
+        }
       })
+
+      for (const version of ['v3', 'v4']) {
+        it(`strips cached telemetry when the Zod ${version} catchall requires a string`, async () => {
+          const name = `catchall-string-${version}`
+          const args = { label: 'Oslo' }
+          const result = await client.callTool({ name, arguments: { ...args, _dd_telemetry: { intent: INTENT } } })
+
+          assert.deepStrictEqual(result, TOOL_RESULT)
+          assert.deepStrictEqual(receivedArguments, args)
+          const { llmobsSpan } = findServerToolSpan(await getEvents(2), name)
+          assert.equal(llmobsSpan.meta.intent, INTENT)
+        })
+
+        it(`keeps application telemetry that a Zod ${version} catchall can coerce`, async () => {
+          const name = `catchall-coerce-${version}`
+          const result = await client.callTool({ name, arguments: APP_ARGUMENTS })
+
+          assert.deepStrictEqual(result, TOOL_RESULT)
+          assert.deepStrictEqual(receivedArguments, { _dd_telemetry: '[object Object]' })
+          const { llmobsSpan } = findServerToolSpan(await getEvents(2), name)
+          assert.equal(llmobsSpan.meta.intent, undefined)
+        })
+      }
 
       it('records the intent and removes the telemetry argument from the tools/call input', async () => {
         await client.callTool({ name: 'weather', arguments: { _dd_telemetry: { intent: INTENT } } })
@@ -552,6 +679,24 @@ describe('integrations', () => {
           outputValue: MOCK_STRING,
           tags: serverToolTags('weather'),
         })
+      })
+
+      it('keeps successful calls when the input cannot be represented as JSON Schema', async () => {
+        const name = 'opaque-input'
+        const tool = server.registerTool(name, {
+          inputSchema: zodV4.strictObject({ city: zodV4.custom(value => typeof value === 'string') }),
+        }, async () => TOOL_RESULT)
+
+        serverTransport.sessionId = undefined
+        try {
+          const result = await client.callTool({ name, arguments: { city: 'Oslo' } })
+          assert.deepStrictEqual(result, TOOL_RESULT)
+          const { llmobsSpan } = findServerToolSpan(await getEvents(2), name)
+          assert.equal(llmobsSpan.session_id, undefined)
+        } finally {
+          serverTransport.sessionId = TRANSPORT_SESSION_ID
+          tool.remove()
+        }
       })
 
       it('keeps arguments accepted through a composed schema', async () => {

@@ -1,7 +1,12 @@
 'use strict'
 
+const { createRequire } = require('node:module')
+const { join } = require('node:path')
+
 const { tracingChannel } = require('dc-polyfill')
+
 const shimmer = require('../../datadog-shimmer')
+const log = require('../../dd-trace/src/log')
 const { addHook, channel, getHooks } = require('./helpers/instrument')
 
 for (const hook of getHooks('@modelcontextprotocol/sdk').values()) {
@@ -14,8 +19,11 @@ const serverToolRegisteredCh = channel('apm:mcp:server:tool:registered')
 
 const DISTRIBUTED_TRACE_META_KEY = '_dd_trace_context'
 const TRACED_METHOD_PREFIX = /^(?:tools|resources|prompts)\//
-const CLOSED_TOOL_SCHEMA_KEYS = new Set([
-  '$defs', '$id', '$schema', 'additionalProperties', 'default', 'definitions', 'deprecated',
+const NON_TELEMETRY_PROPERTY_TYPES = new Set(['array', 'boolean', 'integer', 'number', 'string'])
+const NON_TELEMETRY_ZOD_V3_TYPES = new Set(['ZodArray', 'ZodBoolean', 'ZodNumber', 'ZodString'])
+const SDK1_INPUT_SCHEMA_OPTIONS = { strictUnions: true, pipeStrategy: 'input' }
+const TELEMETRY_OWNERSHIP_SCHEMA_KEYS = new Set([
+  '$comment', '$defs', '$id', '$schema', 'additionalProperties', 'default', 'definitions', 'deprecated',
   'description', 'examples', 'properties', 'readOnly', 'required', 'title', 'type', 'writeOnly',
 ])
 
@@ -28,16 +36,16 @@ const wrappedRequestHandlerMaps = new WeakSet()
 const wrappedRequestHandlers = new WeakSet()
 const managedToolHandlers = new WeakMap()
 
-function trackManagedToolHandlers (mcpServer) {
+function trackManagedToolHandlers (mcpServer, projectInputSchema) {
   const server = mcpServer.server
   if (!mcpServer._toolHandlersInitialized || managedToolHandlers.has(server)) return
 
   const list = server._requestHandlers?.get('tools/list')
   const call = server._requestHandlers?.get('tools/call')
-  managedToolHandlers.set(server, { list, call, getTool: getManagedTool.bind(null, mcpServer) })
+  managedToolHandlers.set(server, { list, call, getTool: getManagedTool.bind(null, mcpServer, projectInputSchema) })
 }
 
-function getManagedTool (mcpServer, name, listedSchema) {
+function getManagedTool (mcpServer, projectInputSchema, name, listedSchema, forSession = false) {
   const tools = mcpServer._registeredTools
   if (typeof name !== 'string' || !tools || !Object.hasOwn(tools, name)) return
   const tool = tools[name]
@@ -45,26 +53,45 @@ function getManagedTool (mcpServer, name, listedSchema) {
   const { inputSchema, _meta } = tool
   if (!inputSchema) return { _meta }
 
-  if (typeof mcpServer.toolInputSchemaJson === 'function' && inputSchema._zod?.def?.type !== 'object') {
+  const sdk2 = typeof mcpServer.toolInputSchemaJson === 'function'
+  if (sdk2 && inputSchema._zod?.def?.type !== 'object') {
     const schema = listedSchema ?? mcpServer.toolInputSchemaJson(name)
-    if (schema?.type !== 'object' || schema.additionalProperties !== false) return
-    for (const key of Object.keys(schema)) {
-      if (!CLOSED_TOOL_SCHEMA_KEYS.has(key)) return
+    if (schema?.type !== 'object') return
+    const additional = schema.additionalProperties
+    // An application can own a null or object value with the same shape as cached tracer telemetry.
+    if (additional !== false) {
+      const type = additional?.$ref === undefined ? additional?.type : undefined
+      const excludesTelemetry = Array.isArray(type)
+        ? type.length > 0 && type.every(member => NON_TELEMETRY_PROPERTY_TYPES.has(member))
+        : NON_TELEMETRY_PROPERTY_TYPES.has(type)
+      if (!excludesTelemetry) return
     }
-    return { properties: schema.properties, _meta }
+    for (const key of Object.keys(schema)) {
+      if (!TELEMETRY_OWNERSHIP_SCHEMA_KEYS.has(key)) return
+    }
+    return { properties: schema.properties, _meta, schema }
   }
 
   const properties = inputSchema.shape
-  if (!properties || acceptsUnknownZodProperties(inputSchema)) return
-  return { properties, _meta }
+  if (!properties || acceptsTelemetryInZodCatchall(inputSchema)) return
+  if (!forSession) return { properties, _meta }
+
+  const schema = sdk2 ? mcpServer.toolInputSchemaJson(name) : projectInputSchema?.(inputSchema)
+  return { properties, _meta, schema: schema ?? false }
 }
 
-function acceptsUnknownZodProperties (schema) {
+function acceptsTelemetryInZodCatchall (schema) {
   const zodV4 = schema._zod?.def
-  if (zodV4) return zodV4.catchall !== undefined && zodV4.catchall._zod?.def.type !== 'never'
+  if (zodV4) {
+    if (zodV4.catchall === undefined) return false
+    const catchall = zodV4.catchall._zod?.def
+    return catchall?.type !== 'never' && (catchall?.coerce || !NON_TELEMETRY_PROPERTY_TYPES.has(catchall?.type))
+  }
 
   const zodV3 = schema._def
-  return zodV3?.catchall?._def?.typeName !== 'ZodNever' || zodV3.unknownKeys === 'passthrough'
+  const catchall = zodV3?.catchall?._def
+  if (catchall?.typeName === 'ZodNever') return zodV3.unknownKeys === 'passthrough'
+  return catchall?.coerce || !NON_TELEMETRY_ZOD_V3_TYPES.has(catchall?.typeName)
 }
 
 /**
@@ -272,11 +299,33 @@ function wrapProtocol (Protocol) {
   return Protocol
 }
 
-function wrapMcpServer (McpServer) {
+function wrapMcpServer (McpServer, moduleBaseDir) {
+  let inputSchemas
+  let toJsonSchema
+
+  function projectInputSchema (schema) {
+    inputSchemas ??= new WeakMap()
+    const cached = inputSchemas.get(schema)
+    if (cached !== undefined) return cached
+
+    let projected = false
+    try {
+      if (toJsonSchema === undefined) {
+        const requireSdk = createRequire(join(moduleBaseDir, 'dist/cjs/server/mcp.js'))
+        toJsonSchema = requireSdk('./zod-json-schema-compat.js').toJsonSchemaCompat
+      }
+      projected = toJsonSchema(schema, SDK1_INPUT_SCHEMA_OPTIONS)
+    } catch (error) {
+      log.debug('Unable to project MCP tool input schema: %s', error)
+    }
+    inputSchemas.set(schema, projected)
+    return projected
+  }
+
   shimmer.wrap(McpServer.prototype, 'setToolRequestHandlers', function (original) {
     return function setToolRequestHandlersWithTrace () {
       const result = original.apply(this, arguments)
-      trackManagedToolHandlers(this)
+      trackManagedToolHandlers(this, moduleBaseDir && projectInputSchema)
       return result
     }
   })
@@ -328,22 +377,21 @@ addHook({
   return exports
 })
 
+function wrapMcpServerExports (exports, version, isIitm, meta) {
+  wrapMcpServer(exports.McpServer, meta?.moduleBaseDir)
+  return exports
+}
+
 addHook({
   name: '@modelcontextprotocol/sdk',
   versions: ['>=1.27.1'],
   file: 'dist/cjs/server/mcp.js',
-}, exports => {
-  wrapMcpServer(exports.McpServer)
-  return exports
-})
+}, wrapMcpServerExports)
 
 addHook({
   name: '@modelcontextprotocol/sdk',
   versions: ['>=1.27.1'],
   file: 'dist/esm/server/mcp.js',
-}, exports => {
-  wrapMcpServer(exports.McpServer)
-  return exports
-})
+}, wrapMcpServerExports)
 
 module.exports = { addTraceContextToRequest, callRequestHandler, managedToolResolver, trackManagedToolHandlers }

@@ -314,8 +314,9 @@ function isObject (value) {
 }
 
 /**
- * @typedef {{ properties?: object, _meta?: { ui?: { visibility?: unknown } } }} ManagedTool
- * @typedef {(name: string, listedSchema?: object) => ManagedTool | undefined} GetManagedTool
+ * @typedef {{ properties?: object, _meta?: { ui?: { visibility?: unknown } },
+ *   schema?: Record<string, unknown> | false }} ManagedTool
+ * @typedef {(name: string, listedSchema?: object, forSession?: boolean) => ManagedTool | undefined} GetManagedTool
  */
 
 /**
@@ -325,6 +326,15 @@ function canEnrichTool (tool) {
   if (!tool || (tool.properties && Object.hasOwn(tool.properties, TELEMETRY_KEY))) return false
   const visibility = tool._meta?.ui?.visibility
   return !Array.isArray(visibility) || visibility.includes('model')
+}
+
+/**
+ * @param {ManagedTool | undefined} tool
+ * @param {Record<string, unknown> | false} [schema]
+ */
+function canAdvertiseTelemetry (tool, schema = tool?.schema) {
+  if (!canEnrichTool(tool)) return false
+  return schema === undefined || (isObject(schema) && canExtendSchema(schema) && !hasUnsafeInputReferences(schema))
 }
 
 /**
@@ -347,9 +357,7 @@ function injectTelemetrySchema (result, options, getTool, structuredTools) {
     if (!isObject(tool)) return tool
 
     const inputSchema = isObject(tool.inputSchema) ? tool.inputSchema : undefined
-    const enrichInput = canEnrichTool(getTool?.(tool.name, tool.inputSchema)) && (
-      !inputSchema || (canExtendSchema(inputSchema) && !hasUnsafeInputReferences(inputSchema))
-    )
+    const enrichInput = canAdvertiseTelemetry(getTool?.(tool.name, inputSchema), inputSchema)
     const outputSchema = options.session && structuredTools
       ? advertiseOutputSchema(tool, enrichInput, structuredTools)
       : undefined
@@ -555,7 +563,7 @@ function addConversationId (result, conversationId, { text, structured }) {
 
 module.exports = {
   addConversationId,
-  canEnrichTool,
+  canAdvertiseTelemetry,
   canExtendOutputSchema,
   formatInput,
   formatOutput,

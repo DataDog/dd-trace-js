@@ -476,6 +476,28 @@ describe('integrations', () => {
           assert.equal(findServerToolSpan(await getEvents(2)).session_id, conversationId)
         })
 
+        it('uses the SDK schema projection before generating a session for Zod arguments', async () => {
+          const zod = require('../../../../../../versions/@modelcontextprotocol/sdk@1').get('zod/v4')
+          const name = 'weather-with-zod'
+          const tool = server.registerTool(name, {
+            inputSchema: zod.strictObject({ city: zod.string() }),
+          }, async () => TOOL_RESULT)
+
+          try {
+            const request = { name, arguments: { city: 'Paris' } }
+            const eligible = await client.callTool(request)
+            const conversationId = getInstructedConversationId(eligible)
+            assert.ok(conversationId)
+            assert.equal((await getEvents(2)).llmobsSpans.find(span => span.name === name).session_id, conversationId)
+
+            tool.update({ paramsSchema: zod.strictObject({ city: zod.custom(value => typeof value === 'string') }) })
+            assert.deepStrictEqual(await client.callTool(request), TOOL_RESULT)
+            assert.equal((await getEvents(2)).llmobsSpans.find(span => span.name === name).session_id, undefined)
+          } finally {
+            tool.remove()
+          }
+        })
+
         it('removes an empty telemetry argument and generates a session ID', async () => {
           const result = await client.callTool({ name: 'weather', arguments: { city: 'Lima', _dd_telemetry: {} } })
 
