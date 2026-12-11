@@ -82,6 +82,7 @@ export function setup () {
       suite ||= arguments[0]
       const efdSuiteCandidate = getEarlyFlakeDetectionSuiteCandidate(suite)
       const isEfdSuiteAdmissionAllowed = !efdSuiteCandidate || !isEfdSuiteAdmissionEnabled ||
+        typeof importVitestBrowserContext !== 'function' ||
         await requestBrowserEfdSuiteAdmission(efdSuiteCandidate.testSuite, efdSuiteCandidate.hasNewTest)
       applyExecutionChanges(suite, isEfdSuiteAdmissionAllowed)
     })
@@ -244,6 +245,7 @@ export function setup () {
     // A per-origin cookie cannot identify overlapping attempts without racing.
     if (
       !isRumCorrelationEnabled || isConcurrentTask(task) ||
+      typeof importVitestBrowserContext !== 'function' ||
       typeof window === 'undefined' ||
       typeof document === 'undefined' ||
       typeof rumTestExecutionIdCookieName !== 'string'
