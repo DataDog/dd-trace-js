@@ -1151,7 +1151,10 @@ describe('Test Optimization request with the common transport', () => {
     sandbox.stub(Math, 'random').returns(0)
     httpRequest = sandbox.stub(http, 'request').callsFake(createUnavailableRequest)
     const retry = proxyquire('../../../src/exporters/common/retry', {})
-    const transport = proxyquire('../../../src/exporters/common/request', { './retry': retry })
+    const transport = proxyquire('../../../src/exporters/common/request', {
+      './http-clients': { getHttpClient: () => http },
+      './retry': retry,
+    })
     request = proxyquire('../../../src/ci-visibility/exporters/request', {
       '../../exporters/common/request': transport,
       '../../exporters/common/retry': retry,

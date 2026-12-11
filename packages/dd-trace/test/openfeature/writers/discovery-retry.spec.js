@@ -37,8 +37,7 @@ describe('OpenFeature discovery retry policy', () => {
     // the HTTP boundary and time are faked; retry state is fresh for each test.
     const retry = proxyquire('../../../src/exporters/common/retry', {})
     const request = proxyquire('../../../src/exporters/common/request', {
-      http: { request: makeRequest },
-      https: { request: makeRequest },
+      './http-clients': { getHttpClient: () => ({ request: makeRequest }) },
       './retry': retry,
     })
     const info = proxyquire('../../../src/agent/info', { '../exporters/common/request': request })

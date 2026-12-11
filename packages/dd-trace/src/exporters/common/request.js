@@ -5,7 +5,6 @@
 
 const { Readable } = require('stream')
 const http = require('http')
-const https = require('https')
 const { URL } = require('url')
 const zlib = require('zlib')
 
@@ -14,6 +13,7 @@ const log = require('../../log')
 const { canSendApiKey, parseUrl } = require('./url')
 const docker = require('./docker')
 const { httpAgent, httpsAgent } = require('./agents')
+const { getHttpClient } = require('./http-clients')
 const { getHttpsProxyAgent } = require('./proxy')
 const {
   getMaxAttempts,
@@ -135,7 +135,7 @@ function request (data, options, callback) {
     callback(error)
     return
   }
-  const client = connectionOptions.protocol === 'https:' ? https : http
+  const client = getHttpClient(connectionOptions.protocol)
 
   /**
    * @param {import('node:http').IncomingMessage} res

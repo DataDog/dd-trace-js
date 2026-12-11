@@ -1,12 +1,12 @@
 'use strict'
 
 const http = require('http')
-const https = require('https')
 const zlib = require('zlib')
 
 const { storage } = require('../../../../datadog-core')
 const log = require('../../log')
 const { httpAgent, httpsAgent } = require('../../exporters/common/agents')
+const { getHttpClient } = require('../../exporters/common/http-clients')
 const {
   RATE_LIMIT_MAX_WAIT_MS,
   isRetriableNetworkError,
@@ -53,7 +53,7 @@ function request (data, options, callback) {
 
   const timeout = opts.timeout || 2000
   const isSecure = opts.protocol === 'https:'
-  const client = isSecure ? https : http
+  const client = getHttpClient(opts.protocol)
 
   if (!opts.socketPath) {
     opts.agent = isSecure ? httpsAgent : httpAgent

@@ -13,6 +13,9 @@ require('../../setup/core')
 
 const { httpsAgent } = require('../../../src/exporters/common/agents')
 
+// The tests spy on and stub `http.request` after the transport loads, so they resolve it on each request.
+const liveHttpClients = { getHttpClient: (protocol) => protocol === 'https:' ? https : http }
+
 describe('ci-visibility/requests/request', () => {
   let clock
   let getHttpsProxyAgent
@@ -22,6 +25,7 @@ describe('ci-visibility/requests/request', () => {
   beforeEach(() => {
     getHttpsProxyAgent = sinon.stub().callsFake((url, agent) => agent)
     request = proxyquire('../../../src/ci-visibility/requests/request', {
+      '../../exporters/common/http-clients': liveHttpClients,
       '../../exporters/common/proxy': { getHttpsProxyAgent },
     })
     clock = sinon.useFakeTimers({ now: 1_700_000_000_000, toFake: ['Date'] })
@@ -317,7 +321,7 @@ describe('ci-visibility/requests/request', () => {
       }),
     }
     const stubbedRequest = proxyquire('../../../src/ci-visibility/requests/request', {
-      http: fakeHttp,
+      '../../exporters/common/http-clients': { getHttpClient: () => fakeHttp },
       '../../exporters/common/proxy': { getHttpsProxyAgent },
     })
 
@@ -373,7 +377,7 @@ describe('ci-visibility/requests/request', () => {
       }),
     }
     const stubbedRequest = proxyquire('../../../src/ci-visibility/requests/request', {
-      http: fakeHttp,
+      '../../exporters/common/http-clients': { getHttpClient: () => fakeHttp },
       '../../exporters/common/proxy': { getHttpsProxyAgent },
     })
 
