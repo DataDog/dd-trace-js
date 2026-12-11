@@ -131,15 +131,21 @@ describe('AIGuard MCP integration', () => {
   })
 
   it('logs and contains a failure to record the listed tools', () => {
-    const ctx = createClient({ type: 'streamable_http', url: new URL(REMOTE_URL) })
-    Object.defineProperty(ctx, 'tools', { get () { throw new Error('unreadable tools') } })
+    mcp.disable()
+    const recordListedTools = sinon.stub().throws(new Error('unable to record'))
+    mcp = proxyquire('../../../src/aiguard/integrations/mcp', {
+      '../../log': log,
+      '../mcp': { ...require('../../../src/aiguard/mcp'), recordListedTools },
+    })
+    mcp.enable()
 
-    listToolsResultChannel.publish(ctx)
+    listTools(createClient({ type: 'streamable_http', url: new URL(REMOTE_URL) }), ['search'])
 
+    sinon.assert.calledOnce(recordListedTools)
     sinon.assert.calledOnceWithExactly(
       log.debug,
       'AIGuard: unable to record the listed MCP tools: %s',
-      'unreadable tools'
+      'unable to record'
     )
   })
 

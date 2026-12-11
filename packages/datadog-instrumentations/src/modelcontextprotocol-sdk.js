@@ -328,58 +328,37 @@ function captureTransport (Transport, type) {
   if (typeof Transport === 'function') transportClasses.set(Transport, type)
 }
 
+/**
+ * @param {string} file
+ * @param {(exports: Record<string, unknown>) => unknown} hook
+ */
+function addSdkHook (file, hook) {
+  addHook({ name: '@modelcontextprotocol/sdk', versions: SDK_VERSIONS, file }, hook)
+}
+
+// The CommonJS and ESM builds have the same files, and each build loads its own classes.
 for (const build of ['cjs', 'esm']) {
-  addHook({
-    name: '@modelcontextprotocol/sdk',
-    versions: SDK_VERSIONS,
-    file: `dist/${build}/client/index.js`,
-  }, exports => {
-    wrapClient(/** @type {{ Client?: Function }} */ (exports).Client)
+  addSdkHook(`dist/${build}/shared/protocol.js`, exports => {
+    wrapProtocol(exports.Protocol)
+    return exports
+  })
+
+  addSdkHook(`dist/${build}/server/mcp.js`, exports => {
+    wrapMcpServer(exports.McpServer)
+    return exports
+  })
+
+  addSdkHook(`dist/${build}/client/index.js`, exports => {
+    wrapClient(/** @type {Function|undefined} */ (exports.Client))
     return exports
   })
 
   for (const [file, exportName, type] of TRANSPORT_EXPORTS) {
-    addHook({ name: '@modelcontextprotocol/sdk', versions: SDK_VERSIONS, file: `dist/${build}/${file}` }, exports => {
-      captureTransport(/** @type {Record<string, unknown>} */ (exports)[exportName], type)
+    addSdkHook(`dist/${build}/${file}`, exports => {
+      captureTransport(exports[exportName], type)
       return exports
     })
   }
 }
-
-addHook({
-  name: '@modelcontextprotocol/sdk',
-  versions: SDK_VERSIONS,
-  file: 'dist/cjs/shared/protocol.js',
-}, exports => {
-  wrapProtocol(exports.Protocol)
-  return exports
-})
-
-addHook({
-  name: '@modelcontextprotocol/sdk',
-  versions: SDK_VERSIONS,
-  file: 'dist/esm/shared/protocol.js',
-}, exports => {
-  wrapProtocol(exports.Protocol)
-  return exports
-})
-
-addHook({
-  name: '@modelcontextprotocol/sdk',
-  versions: SDK_VERSIONS,
-  file: 'dist/cjs/server/mcp.js',
-}, exports => {
-  wrapMcpServer(exports.McpServer)
-  return exports
-})
-
-addHook({
-  name: '@modelcontextprotocol/sdk',
-  versions: SDK_VERSIONS,
-  file: 'dist/esm/server/mcp.js',
-}, exports => {
-  wrapMcpServer(exports.McpServer)
-  return exports
-})
 
 module.exports = { addTraceContextToRequest, callRequestHandler, captureTransport, wrapClient }
