@@ -25,7 +25,6 @@ const processTags = require('../../../src/process-tags')
 
 const RUNTIME_ID = 'a1b2c3d4-a1b2-a1b2-a1b2-a1b2c3d4e5f6'
 const ENV = 'test-env'
-const HOST = 'test-host'
 const SERVICE = 'test-service'
 const APP_VERSION = '1.2.3'
 
@@ -211,12 +210,12 @@ describe('exporters/agent', function () {
 
   function newAgentExporter ({ url, uploadTimeout = 100 }) {
     return new AgentExporter({
-      url,
+      agent: { DD_TRACE_AGENT_URL: url },
       DD_PROFILING_UPLOAD_TIMEOUT: uploadTimeout,
       env: ENV,
       service: SERVICE,
       version: APP_VERSION,
-      hostname: HOST,
+      tracing: {},
       reportHostname: true,
     })
   }
@@ -392,12 +391,12 @@ describe('exporters/agent', function () {
         { '../../exporters/common/docker': docker, http, '../../log': logStub }
       )
       const exporter = new AgentExporterStubbed({
-        url,
+        agent: { DD_TRACE_AGENT_URL: url },
         DD_PROFILING_UPLOAD_TIMEOUT: 100,
         env: ENV,
         service: SERVICE,
         version: APP_VERSION,
-        hostname: HOST,
+        tracing: {},
         reportHostname: true,
       })
       const start = new Date()

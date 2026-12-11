@@ -21,9 +21,9 @@ describe('OpenTelemetry consistent probability sampling propagation', () => {
 
   beforeEach(() => {
     config = getConfig()
-    config.tracePropagationStyle = {
-      extract: ['tracecontext'],
-      inject: ['tracecontext'],
+    config.propagation = {
+      DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['tracecontext'],
+      DD_TRACE_PROPAGATION_STYLE_INJECT: ['tracecontext'],
     }
     config.DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT = 'continue'
     propagator = new TextMapPropagator(config)
@@ -338,8 +338,10 @@ describe('OpenTelemetry consistent probability sampling propagation', () => {
    * @returns {{ span: Span, prioritySampler: PrioritySampler }}
    */
   function startSpan ({ traceId = '1', sampleRate, rateLimit = -1, parent } = {}) {
-    const samplingConfig = { rateLimit }
-    if (sampleRate !== undefined) samplingConfig.sampleRate = sampleRate
+    const samplingConfig = { DD_TRACE_RATE_LIMIT: rateLimit }
+    if (sampleRate !== undefined) {
+      samplingConfig.DD_TRACE_SAMPLE_RATE = sampleRate
+    }
     const prioritySampler = new PrioritySampler('test', samplingConfig)
     parent ??= new SpanContext({
       traceId: id(traceId, 10),

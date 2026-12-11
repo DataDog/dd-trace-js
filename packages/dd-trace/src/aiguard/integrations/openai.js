@@ -103,13 +103,12 @@ function getResponsesFunction (tool) {
 /**
  * Returns the MCP tools that a client listed and that the function tools of a request use.
  *
- * @param {object} ctx
  * @param {object|undefined} request The request body that the SDK sends, undefined when unknown.
  * @param {(tool: object) => { name?: unknown, parameters?: unknown }|undefined} getFunction
  * @returns {import('../mcp').McpToolLink|undefined}
  */
-function getMcpLink (ctx, request, getFunction) {
-  return mcpEnabled ? linkMcpTools(request?.tools, getFunction, ctx) : undefined
+function getMcpLink (request, getFunction) {
+  return mcpEnabled ? linkMcpTools(request?.tools, getFunction) : undefined
 }
 
 /**
@@ -128,7 +127,7 @@ function onChatCompletions (ctx) {
   const inputMessages = getChatCompletionsInputMessages(request)
   if (!inputMessages) return
 
-  const link = getMcpLink(ctx, request, getChatCompletionsFunction)
+  const link = getMcpLink(request, getChatCompletionsFunction)
   const input = getChatCompletionsInputEvaluation(inputMessages, link)
 
   let inputEvaluation
@@ -173,7 +172,7 @@ function onChatCompletions (ctx) {
 
 function onResponses (ctx) {
   const effectiveRequest = getEffectiveRequest(ctx.arguments)
-  const link = getMcpLink(ctx, effectiveRequest, getResponsesFunction)
+  const link = getMcpLink(effectiveRequest, getResponsesFunction)
   const request = captureResponsesRequest(effectiveRequest, mcpEnabled, link)
 
   const input = getResponsesInputEvaluation(request)

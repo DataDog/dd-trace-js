@@ -1,7 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { cp } = require('node:fs/promises')
+const { cp, readFile, rename, writeFile } = require('node:fs/promises')
 const { join } = require('node:path')
 
 const { sandboxCwd } = require('../helpers')
@@ -67,8 +67,7 @@ describe('Dynamic Instrumentation', function () {
       })
     })
 
-    // The file URL of the deployed script encodes the space in its directory name as `%20`
-    describe('Script in a directory with a space', function () {
+    describe('Literal percent escape in a map filename under a directory with a space', function () {
       const t = setup({
         // The probe targets the source file by its path in the repository, which only shares a suffix with the
         // deployed path
@@ -79,9 +78,13 @@ describe('Dynamic Instrumentation', function () {
       before(async function () {
         // Create the directory in the sandbox only, as a space in a committed path is a hazard for tooling
         const targetApp = join(sandboxCwd(), 'debugger', 'target-app')
-        await cp(join(targetApp, 'source-map-support'), join(targetApp, 'with space', 'source-map-support'), {
-          recursive: true,
-        })
+        const deployed = join(targetApp, 'with space', 'source-map-support')
+        await cp(join(targetApp, 'source-map-support'), deployed, { recursive: true })
+        await rename(join(deployed, 'typescript.js.map'), join(deployed, 'typescript%20v1.js.map'))
+        const scriptPath = join(deployed, 'typescript.js')
+        const script = await readFile(scriptPath, 'utf8')
+        await writeFile(scriptPath, script.replace('sourceMappingURL=typescript.js.map',
+          'sourceMappingURL=typescript%20v1.js.map'))
       })
 
       beforeEach(() => { t.triggerBreakpoint() })

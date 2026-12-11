@@ -9,25 +9,25 @@ const functionQuery = {
 }
 const channelName = 'OpenAIChatCompletionsModel_constructor'
 
-// The public MCP server classes of @openai/agents-core run their tool calls in the stores that
-// subscribers bind on these start channels. The classes define callToolResult from 0.11.7. For a
-// class without the method, the rewriter adds a wrapper to each instance, so older versions get
-// no callToolResult entry.
+// AI Guard links the MCP tools of @openai/agents to their server: the constructors of the public MCP server
+// classes get the transport options and the server name, and mcpToFunctionTool makes the function tool that
+// the model gets.
+const MCP_FILE_PATHS = ['dist/mcp.js', 'dist/mcp.mjs']
 const MCP_SERVER_CLASSES = ['MCPServerStdio', 'MCPServerStreamableHttp', 'MCPServerSSE']
-const MCP_SERVER_METHODS = [['callTool', '>=0.7.0'], ['callToolResult', '>=0.11.7']]
+const mcpModule = { name: '@openai/agents-core', versionRange }
 
-/**
- * @param {string} className
- * @param {string} methodName
- * @param {string} methodVersionRange
- */
-function mcpServerEntries (className, methodName, methodVersionRange) {
-  return ['dist/mcp.js', 'dist/mcp.mjs'].map(filePath => ({
-    module: { name: '@openai/agents-core', versionRange: methodVersionRange, filePath },
-    functionQuery: { methodName, className, kind: 'Async' },
-    channelName: `${className}_${methodName}`,
-  }))
-}
+const mcpEntries = MCP_FILE_PATHS.flatMap(filePath => [
+  ...MCP_SERVER_CLASSES.map(className => ({
+    module: { ...mcpModule, filePath },
+    functionQuery: { methodName: 'constructor', className, kind: 'Sync' },
+    channelName: `${className}_constructor`,
+  })),
+  {
+    module: { ...mcpModule, filePath },
+    functionQuery: { functionName: 'mcpToFunctionTool', kind: 'Sync' },
+    channelName: 'mcpToFunctionTool',
+  },
+])
 
 module.exports = [
   {
@@ -48,7 +48,5 @@ module.exports = [
     functionQuery,
     channelName,
   },
-  ...MCP_SERVER_CLASSES.flatMap(className => {
-    return MCP_SERVER_METHODS.flatMap(([methodName, range]) => mcpServerEntries(className, methodName, range))
-  }),
+  ...mcpEntries,
 ]

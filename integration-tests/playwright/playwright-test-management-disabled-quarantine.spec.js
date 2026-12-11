@@ -241,6 +241,7 @@ describePlaywrightTestManagement(({ contextNewVersions, it, latest, runtime, ver
         receiver.setTestManagementTests(DISABLED_MANAGEMENT_TESTS)
         receiver.setSettings({ test_management: { enabled: true } })
         await runDisableTest(receiver, true)
+        assert.deepStrictEqual(receiver.getTestManagementRequestModules(), ['playwright'])
       })
 
       it('can disable tests in fullyParallel mode', async (receiver) => {

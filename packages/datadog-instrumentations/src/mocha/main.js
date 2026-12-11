@@ -1114,7 +1114,10 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
       isSuitesSkippingEnabled: config.isSuitesSkippingEnabled,
       isImpactedTestsEnabled: config.isImpactedTestsEnabled,
       getKnownTests: () => getRunStoresPromise(knownTestsCh, ctx),
-      getTestManagementTests: () => getRunStoresPromise(testManagementTestsCh, ctx),
+      getTestManagementTests: () => getRunStoresPromise(testManagementTestsCh, {
+        ...ctx,
+        testManagementModule: 'mocha',
+      }),
       getSkippableSuites: () => getRunStoresPromise(skippableSuitesCh, ctx),
       getModifiedFiles: () => getRunStoresPromise(modifiedFilesCh, ctx),
     }).then(requestResults => {

@@ -12,7 +12,7 @@ const telemetryErrors = []
 const logger = Object.fromEntries(['debug', 'info', 'warn', 'error'].map(level => [
   level, message => logs.push({ level, message: message instanceof Error ? message.stack : String(message) }),
 ]))
-const config = getConfig({ logger, logLevel: process.argv[2] })
+const config = getConfig({ logger, logLevel: process.argv[2], service: 'worker-logging-test' })
 errorRecordChannel.subscribe(record => {
   if (record.sendViaTelemetry) telemetryErrors.push(record.message)
 })
@@ -39,7 +39,7 @@ const server = createServer((req, res) => {
 })
 server.listen(0, '127.0.0.1', () => {
   const url = new URL('http://127.0.0.1:' + server.address().port)
-  writer = new Writer({ ...config, url, service: 'worker-logging-test' })
+  writer = new Writer(config)
   writer.setEnabled(true, {
     url,
     basePath: '',

@@ -12,7 +12,6 @@ const { executeRequest } = require('./util')
 
 // Every value that AI Guard must never receive contains this marker. mcp-app.js uses the same value.
 const SECRET = 'SECRET-VALUE'
-const LOCAL_ID = /^dd_mcp_[0-9a-f]{32}$/
 // The URLs of the remote servers of mcp-app.js, without their query and fragment.
 const LOCAL_URLS = {
   sse: /^http:\/\/127\.0\.0\.1:\d+\/sse$/,
@@ -20,9 +19,9 @@ const LOCAL_URLS = {
 }
 
 /**
- * A chat completions model that calls the first tool with the JSON after "CALL " in the last
- * user message, and answers "done" once it gets the tool result. A streamed request gets the same
- * message in one chunk.
+ * A chat completions and Responses API model that calls the first tool with the JSON after "CALL " in
+ * the last user message, and answers "done" once it gets the tool result. A streamed chat completions
+ * request gets the same message in one chunk.
  *
  * @returns {Promise<import('node:http').Server>}
  */
@@ -74,6 +73,50 @@ function startModelMock () {
       choices: [{ index: 0, message, finish_reason: finishReason }],
     })
   })
+  // The Responses API model of @openai/agents, with the same behavior.
+  app.post('/v1/responses', (req, res) => {
+    const { input = [], tools = [], model } = req.body
+    const items = typeof input === 'string' ? [{ role: 'user', content: input }] : input
+    let output
+    if (items.at(-1)?.type === 'function_call_output' || tools.length === 0) {
+      output = [{
+        type: 'message',
+        id: 'msg_mcp_1',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'done', annotations: [] }],
+      }]
+    } else {
+      const user = items.findLast(item => item.role === 'user')
+      const content = typeof user?.content === 'string'
+        ? user.content
+        : (user?.content ?? []).map(part => part.text ?? '').join('')
+      const args = content.startsWith('CALL ') ? content.slice(5) : '{}'
+      output = [{
+        type: 'function_call',
+        id: 'fc_mcp_1',
+        call_id: 'call_mcp_1',
+        name: tools[0].name,
+        arguments: args,
+        status: 'completed',
+      }]
+    }
+    res.json({
+      id: 'resp_mcp',
+      object: 'response',
+      created_at: 0,
+      model,
+      status: 'completed',
+      output,
+      usage: {
+        input_tokens: 1,
+        output_tokens: 1,
+        total_tokens: 2,
+        input_tokens_details: { cached_tokens: 0 },
+        output_tokens_details: { reasoning_tokens: 0 },
+      },
+    })
+  })
   return new Promise(resolve => {
     const server = app.listen(0, '127.0.0.1', () => resolve(server))
   })
@@ -111,6 +154,7 @@ function useMcpApp (dependencies) {
         DD_API_KEY: 'DD_API_KEY',
         DD_APP_KEY: 'DD_APP_KEY',
         OPENAI_BASE_URL: `http://127.0.0.1:${modelApi.address().port}/v1`,
+        // @openai/agents would export its traces to OpenAI.
         OPENAI_AGENTS_DISABLE_TRACING: '1',
         MCP_SIDE_EFFECT_FILE: harness.sideEffectFile,
         ...harness.envOverrides,
@@ -158,40 +202,11 @@ function useMcpApp (dependencies) {
       return harness.attributes().filter(evaluation => evaluation.mcp_servers)
     },
 
-    directCalls () {
-      return harness.attributes().filter(evaluation => evaluation.messages.some(message => {
-        return message.tool_calls?.some(toolCall => LOCAL_ID.test(toolCall.id))
-      }))
-    },
-
     assertNoSecrets () {
       const sent = JSON.stringify(api.requests)
       assert.ok(!sent.includes(SECRET), 'an evaluate request contains a secret')
       assert.ok(!sent.includes('handshake'), 'an evaluate request contains the initialize handshake name')
       assert.ok(!sent.includes('app-client'), 'an evaluate request contains the client name')
-    },
-
-    /**
-     * Asserts one direct callTool evaluation and returns its server entry.
-     *
-     * @param {object} evaluation
-     * @param {string} text
-     */
-    assertDirectCall (evaluation, text) {
-      const [message] = evaluation.messages
-      const toolCall = message.tool_calls[0]
-      assert.strictEqual(evaluation.messages.length, 1)
-      assert.match(toolCall.id, LOCAL_ID)
-      assert.deepStrictEqual(message, {
-        role: 'assistant',
-        tool_calls: [{
-          id: toolCall.id,
-          function: { name: 'write_file', arguments: JSON.stringify({ text }) },
-          mcp: { server_id: evaluation.mcp_servers[0].id },
-        }],
-      })
-      assert.strictEqual(evaluation.mcp_servers.length, 1)
-      return evaluation.mcp_servers[0]
     },
   }
 
@@ -224,12 +239,12 @@ function useMcpApp (dependencies) {
 }
 
 /**
- * Returns the server entry that a call of the mcp-app.js server of a transport kind must send. A
+ * Returns the server entry that a tool call of the mcp-app.js server of a transport kind must send. A
  * request with one server gives it the ID mcp_1.
  *
  * @param {string} transport
  * @param {{ url?: string }} sent The sent entry. It gives the local port of a remote server.
- * @param {string} [name]
+ * @param {string} [name] The configured server name.
  */
 function expectedServer (transport, sent, name) {
   // The stdio server runs with the Node.js executable. Only its program name is sent, and the
@@ -242,105 +257,101 @@ function expectedServer (transport, sent, name) {
 }
 
 /**
- * Defines the tests of the configured server name of the MCP tool calls that OpenAI Agents makes.
- * The name comes from the MCP server object of OpenAI Agents, through the rewriter targets of the
- * MCP server classes.
+ * Defines the tests of an agent of `@openai/agents` with an MCP server. The agent copies the listed schema
+ * for the model, and AI Guard links the function tool of the copy to the server.
  *
  * @param {ReturnType<typeof useMcpApp>} harness
+ * @param {{ prefixedToolNames?: boolean }} [options] Whether the version can prefix the tool names with the
+ *   server name, from 0.11.6.
  */
-function itReportsAgentsMcpServerName (harness) {
-  for (const transport of ['stdio', 'streamable_http']) {
-    it(`checks each MCP tool call once, with the configured server name (${transport})`, async () => {
-      const response = await harness.get(`/mcp/agents?transport=${transport}&text=agent`)
+function itLinksAgentsMcpTools (harness, { prefixedToolNames = true } = {}) {
+  if (prefixedToolNames) {
+    it('maps the prefixed tool name of the default Responses model to its server and tool', async () => {
+      const response = await harness.get('/mcp/agents?transport=stdio&api=responses&text=agent')
 
       assert.strictEqual(response.status, 200)
-      assert.strictEqual(response.body.output, 'done')
-      assert.ok(JSON.stringify(response.body.toolOutputs).includes('wrote agent'))
-      assert.deepStrictEqual(await harness.effects(transport), [`${transport}:agent`])
-      // Agents copies the MCP schema, so its model calls get generic input and output evaluations.
-      // Two model calls make four, and the callTool check makes the fifth.
-      assert.strictEqual(harness.attributes().length, 5)
-      const evaluations = harness.mcpEvaluations()
-      assert.strictEqual(evaluations.length, 1)
-      assert.strictEqual(harness.directCalls().length, 1)
-      const server = harness.assertDirectCall(evaluations[0], 'agent')
-      assert.deepStrictEqual(server, expectedServer(transport, server, 'local-files'))
+      assert.deepStrictEqual(response.body, { blocked: false, output: 'done' })
+      assert.deepStrictEqual(await harness.effects('stdio'), ['stdio:agent'])
+
+      const evaluations = harness.attributes()
+      assert.strictEqual(evaluations.length, 4)
+      const toolCallEvaluations = evaluations.filter(evaluation => evaluation.messages.at(-1).tool_calls)
+      assert.deepStrictEqual(toolCallEvaluations, [evaluations[1]])
+      const [toolCall] = evaluations[1].messages.at(-1).tool_calls
+      const { name } = toolCall.function
+      assert.notStrictEqual(name, 'write_file')
+      assert.match(name, /local_files/)
+      assert.deepStrictEqual(toolCall.mcp, { server_id: 'mcp_1' })
+      const [server] = evaluations[1].mcp_servers
+      assert.deepStrictEqual(evaluations[1].mcp_servers, [{
+        ...expectedServer('stdio', server, 'local-files'),
+        tools: { [name]: 'write_file' },
+      }])
       harness.assertNoSecrets()
     })
   }
-}
-
-/**
- * Defines the tests of the MCP tool calls that OpenAI Agents makes through the MCP SDK. The
- * versions differ only in the tool result that the agent gets for a blocked call.
- *
- * @param {ReturnType<typeof useMcpApp>} harness
- * @param {Record<string, string|RegExp>} blockedToolOutputs The tool result of a blocked call, for each
- *   transport kind.
- */
-function itChecksAgentsMcpToolCalls (harness, blockedToolOutputs) {
-  itReportsAgentsMcpServerName(harness)
 
   for (const transport of ['stdio', 'streamable_http']) {
-    it(`drops the server name that @openai/agents makes from the command or the URL (${transport})`, async () => {
-      const response = await harness.get(`/mcp/agents?transport=${transport}&named=false&text=agent`)
+    it(`links the MCP tool call of the agent to its server, with the configured name (${transport})`, async () => {
+      const response = await harness.get(`/mcp/agents?transport=${transport}&text=agent`)
 
       assert.strictEqual(response.status, 200)
-      assert.strictEqual(harness.attributes().length, 5)
-      const evaluations = harness.mcpEvaluations()
-      assert.strictEqual(evaluations.length, 1)
-      const server = harness.assertDirectCall(evaluations[0], 'agent')
-      assert.deepStrictEqual(server, expectedServer(transport, server))
+      assert.deepStrictEqual(response.body, { blocked: false, output: 'done' })
+      assert.deepStrictEqual(await harness.effects(transport), [`${transport}:agent`])
+
+      // Two model calls make four evaluations. Only the response of the first model call ends with the tool
+      // call, so AI Guard evaluates the tool call once, and the server runs it without another evaluation.
+      const evaluations = harness.attributes()
+      assert.strictEqual(evaluations.length, 4)
+      const toolCallEvaluations = evaluations.filter(evaluation => evaluation.messages.at(-1).tool_calls)
+      assert.deepStrictEqual(toolCallEvaluations, [evaluations[1]])
+      const [server] = evaluations[1].mcp_servers
+      assert.deepStrictEqual(evaluations[1].mcp_servers, [expectedServer(transport, server, 'local-files')])
+      assert.deepStrictEqual(evaluations[1].messages.at(-1).tool_calls, [{
+        id: 'call_mcp_1',
+        type: 'function',
+        function: { name: 'write_file', arguments: '{"text":"agent"}' },
+        mcp: { server_id: 'mcp_1' },
+      }])
+      // The second model call has the tool call in its history.
+      assert.deepStrictEqual(harness.mcpEvaluations(), evaluations.slice(1))
+      for (const evaluation of evaluations.slice(2)) {
+        assert.deepStrictEqual(evaluation.mcp_servers, [expectedServer(transport, server, 'local-files')])
+      }
       harness.assertNoSecrets()
     })
 
-    it(`keeps the configured server name out of a later direct call (${transport})`, async () => {
-      const response = await harness.get(`/mcp/agents?transport=${transport}&text=agent&direct=true`)
+    it(`does not send the server name that @openai/agents makes (${transport})`, async () => {
+      const response = await harness.get(`/mcp/agents?transport=${transport}&named=false&text=agent`)
 
       assert.strictEqual(response.status, 200)
-      assert.deepStrictEqual(await harness.effects(transport), [`${transport}:agent`, `${transport}:direct`])
-      const evaluations = harness.mcpEvaluations()
-      assert.strictEqual(evaluations.length, 2)
-      const agentServer = harness.assertDirectCall(evaluations[0], 'agent')
-      const directServer = harness.assertDirectCall(evaluations[1], 'direct')
-      assert.deepStrictEqual(agentServer, expectedServer(transport, agentServer, 'local-files'))
-      assert.deepStrictEqual(directServer, expectedServer(transport, directServer))
+      const evaluations = harness.attributes()
+      assert.strictEqual(evaluations.length, 4)
+      const [server] = evaluations[1].mcp_servers
+      assert.deepStrictEqual(evaluations[1].mcp_servers, [expectedServer(transport, server)])
+      // The made name holds the command or the URL, with its secrets.
+      harness.assertNoSecrets()
     })
 
-    it(`blocks an MCP tool call before it runs, and the agent gets the block as a tool result (${transport})`,
-      async () => {
-        // Only the callTool evaluation carries MCP metadata, so only it gets the MCP policy.
-        const text = encodeURIComponent('agent [deny-mcp]')
-        const response = await harness.get(`/mcp/agents?transport=${transport}&text=${text}`)
+    it(`blocks the MCP tool call in the response before the server runs it (${transport})`, async () => {
+      // The MCP policy applies to the response, which carries the MCP metadata, and not to the prompt.
+      const response = await harness.get(`/mcp/agents?transport=${transport}&text=${encodeURIComponent('[deny-mcp]')}`)
 
-        // Agents turns the tool error into a tool result for the model, and the run completes.
-        assert.strictEqual(response.status, 200)
-        assert.strictEqual(response.body.output, 'done')
-        assert.strictEqual(response.body.toolOutputs.length, 1)
-        const expected = blockedToolOutputs[transport]
-        if (typeof expected === 'string') {
-          assert.strictEqual(response.body.toolOutputs[0], expected)
-        } else {
-          assert.match(response.body.toolOutputs[0], expected)
-        }
-        assert.deepStrictEqual(await harness.effects(transport), [])
-        assert.strictEqual(harness.attributes().length, 5)
-        const evaluations = harness.mcpEvaluations()
-        assert.strictEqual(evaluations.length, 1)
-        assert.strictEqual(harness.directCalls().length, 1)
-        const server = harness.assertDirectCall(evaluations[0], 'agent [deny-mcp]')
-        assert.deepStrictEqual(server, expectedServer(transport, server, 'local-files'))
-      })
+      assert.strictEqual(response.status, 403)
+      assert.deepStrictEqual(await harness.effects(transport), [])
+      assert.strictEqual(harness.attributes().length, 2)
+      const [evaluation] = harness.mcpEvaluations()
+      const [server] = evaluation.mcp_servers
+      assert.deepStrictEqual(evaluation.mcp_servers, [expectedServer(transport, server, 'local-files')])
+    })
   }
 }
 
 module.exports = {
-  LOCAL_ID,
   LOCAL_URLS,
   SECRET,
   expectedServer,
-  itChecksAgentsMcpToolCalls,
-  itReportsAgentsMcpServerName,
+  itLinksAgentsMcpTools,
   startModelMock,
   useMcpApp,
 }

@@ -39,16 +39,16 @@ describe('OpenFeature event delivery strategy', () => {
 
   it('checks Remote Configuration capability once and keeps the fixed EVP v2 route', () => {
     const config = {
-      url: new URL('http://localhost:8126/agent-prefix/'),
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126/agent-prefix/') },
       DD_API_KEY: 'test-api-key',
       featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'remote_config' },
     }
-    const localRoute = { url: config.url, basePath: '/agent-prefix/evp_proxy/v2' }
+    const localRoute = { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/agent-prefix/evp_proxy/v2' }
     discoverEVPProxy.yields(null, localRoute)
 
     const stop = setEventDeliveryStrategy(config, setWriterEnabledValue)
 
-    sinon.assert.calledOnceWithExactly(discoverEVPProxy, config.url, {
+    sinon.assert.calledOnceWithExactly(discoverEVPProxy, config.agent.DD_TRACE_AGENT_URL, {
       supportedPaths: ['/evp_proxy/v2'],
     }, sinon.match.func)
     sinon.assert.calledOnceWithExactly(setWriterEnabledValue, true, localRoute)
@@ -57,11 +57,11 @@ describe('OpenFeature event delivery strategy', () => {
   })
 
   it('waits for the Agent capability result before enabling the default delivery strategy', () => {
-    const config = { url: new URL('http://localhost:8126') }
+    const config = { agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') } }
     const stop = setEventDeliveryStrategy(config, setWriterEnabledValue)
 
     sinon.assert.notCalled(setWriterEnabledValue)
-    const localRoute = { url: config.url, basePath: '/evp_proxy/v2' }
+    const localRoute = { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' }
     discoverEVPProxy.firstCall.args[2](null, localRoute)
 
     sinon.assert.calledOnceWithExactly(setWriterEnabledValue, true, localRoute)
@@ -72,7 +72,7 @@ describe('OpenFeature event delivery strategy', () => {
   for (const error of [null, new Error('Agent unavailable')]) {
     it(`disables Remote Configuration delivery on ${error ? 'discovery error' : 'missing EVP v2'}`, async () => {
       const config = {
-        url: new URL('http://localhost:8126'),
+        agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
         DD_API_KEY: 'test-api-key',
         featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'remote_config' },
       }
@@ -93,7 +93,7 @@ describe('OpenFeature event delivery strategy', () => {
     const config = agentlessConfig()
     const directRoute = directEVPRoute()
     const localRoute = {
-      url: config.url,
+      url: config.agent.DD_TRACE_AGENT_URL,
       basePath: '/evp_proxy/v4',
     }
     createDirectEVPRoute.returns(directRoute)
@@ -101,7 +101,7 @@ describe('OpenFeature event delivery strategy', () => {
 
     const stop = setEventDeliveryStrategy(config, setWriterEnabledValue)
 
-    sinon.assert.calledOnceWithExactly(discoverEVPProxy, config.url, {
+    sinon.assert.calledOnceWithExactly(discoverEVPProxy, config.agent.DD_TRACE_AGENT_URL, {
       requiredHeaders: ['DD-EVP-ORIGIN', 'DD-EVP-ORIGIN-VERSION'],
       supportedPaths: ['/evp_proxy/v4', '/evp_proxy/v2'],
       retry: false,
@@ -122,7 +122,7 @@ describe('OpenFeature event delivery strategy', () => {
     const directRoute = directEVPRoute()
     createDirectEVPRoute.returns(directRoute)
     discoverEVPProxy.yields(null, {
-      url: config.url,
+      url: config.agent.DD_TRACE_AGENT_URL,
       basePath: '/evp_proxy/v4',
     })
 
@@ -155,7 +155,7 @@ describe('OpenFeature event delivery strategy', () => {
   it('recovers a local-only unavailable route after one bounded cooldown', async () => {
     const config = agentlessConfig()
     const localRoute = {
-      url: config.url,
+      url: config.agent.DD_TRACE_AGENT_URL,
       basePath: '/evp_proxy/v2',
     }
     discoverEVPProxy.onFirstCall().yields(new Error('Agent starting'))
@@ -179,7 +179,7 @@ describe('OpenFeature event delivery strategy', () => {
   it('schedules at most one unavailable-state recovery and cancels it on shutdown', async () => {
     const config = agentlessConfig()
     discoverEVPProxy.onFirstCall().yields(null, {
-      url: config.url,
+      url: config.agent.DD_TRACE_AGENT_URL,
       basePath: '/evp_proxy/v4',
     })
 
@@ -214,7 +214,7 @@ describe('OpenFeature event delivery strategy', () => {
     const stop = setEventDeliveryStrategy(config, setWriterEnabledValue)
     const stopOther = setEventDeliveryStrategy(config, otherWriter)
     sinon.assert.calledOnce(discoverEVPProxy)
-    discoverEVPProxy.firstCall.args[2](null, { url: config.url, basePath: '/evp_proxy/v4' })
+    discoverEVPProxy.firstCall.args[2](null, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v4' })
 
     const localRoute = setWriterEnabledValue.firstCall.args[1]
     assert.strictEqual(otherWriter.firstCall.args[1], localRoute)
@@ -243,7 +243,7 @@ describe('OpenFeature event delivery strategy', () => {
 
     stop()
     stop()
-    discoverEVPProxy.onSecondCall().yields(null, { url: config.url, basePath: '/evp_proxy/v4' })
+    discoverEVPProxy.onSecondCall().yields(null, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v4' })
     await clock.tickAsync(60_000)
     sinon.assert.calledTwice(discoverEVPProxy)
     sinon.assert.calledOnce(setWriterEnabledValue)
@@ -270,11 +270,11 @@ describe('OpenFeature event delivery strategy', () => {
       const newWriter = sinon.spy()
       const stopNew = setEventDeliveryStrategy(config, newWriter)
       sinon.assert.calledTwice(discoverEVPProxy)
-      discoverEVPProxy.firstCall.args[2](null, { url: config.url, basePath: '/evp_proxy/v2' })
+      discoverEVPProxy.firstCall.args[2](null, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' })
       sinon.assert.notCalled(setWriterEnabledValue)
       sinon.assert.notCalled(otherWriter)
       sinon.assert.notCalled(newWriter)
-      discoverEVPProxy.secondCall.args[2](null, { url: config.url, basePath: '/evp_proxy/v2' })
+      discoverEVPProxy.secondCall.args[2](null, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' })
       sinon.assert.calledOnce(newWriter)
       stopNew()
     })
@@ -303,7 +303,7 @@ describe('OpenFeature event delivery strategy', () => {
  */
 function agentlessConfig () {
   return {
-    url: new URL('http://serverless-init:8126'),
+    agent: { DD_TRACE_AGENT_URL: new URL('http://serverless-init:8126') },
     featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless' },
   }
 }

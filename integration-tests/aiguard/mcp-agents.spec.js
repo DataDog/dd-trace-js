@@ -2,37 +2,49 @@
 
 const { beforeEach, describe } = require('mocha')
 
-const { itChecksAgentsMcpToolCalls, itReportsAgentsMcpServerName, useMcpApp } = require('./mcp-helpers')
+const { itLinksAgentsMcpTools, useMcpApp } = require('./mcp-helpers')
 
-// A separate sandbox, because @openai/agents 0.21.0 uses the MCP v2 client and openai 7.
-describe('AIGuard MCP tool calls of @openai/agents 0.21.0, which uses MCP v2', () => {
+// The lowest supported version, on MCP v1 and openai 6. It cannot prefix the tool names with the server name.
+describe('AIGuard MCP tools of @openai/agents 0.7.0, which uses MCP v1', () => {
   const harness = useMcpApp([
     'express',
     '@modelcontextprotocol/sdk@1.32.2',
     '@modelcontextprotocol/client@2.4.0',
-    '@modelcontextprotocol/server@2.4.0',
-    'openai@7',
-    '@openai/agents@0.21.0',
+    'openai@6',
+    '@openai/agents@0.7.0',
     'zod',
   ])
 
   beforeEach(harness.startApp)
 
-  // This version gives the model a fixed text for a tool error, without the error.
-  const blockedToolOutput = 'An error occurred while running the tool. Please try again.'
-  itChecksAgentsMcpToolCalls(harness, { stdio: blockedToolOutput, streamable_http: blockedToolOutput })
+  itLinksAgentsMcpTools(harness, { prefixedToolNames: false })
 })
 
-// The rewriter targets of the MCP server classes have no upper version bound. Without a version, the
-// sandbox installs the latest version of packages/dd-trace/test/plugins/versions/package.json, and
-// Dependabot updates that version. Thus a release that moves or renames dist/mcp.js or the methods
-// fails this test in the pull request of the update.
-describe('AIGuard MCP tool calls of the latest @openai/agents', () => {
+// The first version on the MCP v2 client, which needs openai 7.
+describe('AIGuard MCP tools of @openai/agents 0.15.0, which uses MCP v2', () => {
   const harness = useMcpApp([
     'express',
     '@modelcontextprotocol/sdk@1.32.2',
     '@modelcontextprotocol/client@2.4.0',
-    '@modelcontextprotocol/server@2.4.0',
+    'openai@7',
+    '@openai/agents@0.15.0',
+    'zod',
+  ])
+
+  beforeEach(harness.startApp)
+
+  itLinksAgentsMcpTools(harness)
+})
+
+// The rewriter targets of @openai/agents-core have no upper version bound. Without a version, the sandbox
+// installs the version of packages/dd-trace/test/plugins/versions/package.json, and Dependabot updates that
+// version. Thus a release that moves or renames dist/mcp.js, its server classes or mcpToFunctionTool fails
+// this test in the pull request of the update.
+describe('AIGuard MCP tools of the latest @openai/agents', () => {
+  const harness = useMcpApp([
+    'express',
+    '@modelcontextprotocol/sdk@1.32.2',
+    '@modelcontextprotocol/client@2.4.0',
     'openai',
     '@openai/agents',
     'zod',
@@ -40,5 +52,5 @@ describe('AIGuard MCP tool calls of the latest @openai/agents', () => {
 
   beforeEach(harness.startApp)
 
-  itReportsAgentsMcpServerName(harness)
+  itLinksAgentsMcpTools(harness)
 })

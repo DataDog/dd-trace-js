@@ -258,13 +258,13 @@ jobs:
           - node-version: oldest
             webdriverio-version: oldest
             spec: webdriverio
-          - node-version: '22.23.4'
+          - node-version: '22.24.0'
             webdriverio-version: latest
             spec: webdriverio
           - node-version: oldest
             webdriverio-version: oldest
             spec: webdriverio.failure-videos
-          - node-version: '22.23.4'
+          - node-version: '22.24.0'
             webdriverio-version: latest
             spec: webdriverio.failure-videos
           - node-version: oldest
@@ -275,11 +275,11 @@ jobs:
             webdriverio-version: oldest
             spec: webdriverio.test-optimization
             adapter: jasmine
-          - node-version: '22.23.4'
+          - node-version: '22.24.0'
             webdriverio-version: latest
             spec: webdriverio.test-optimization
             adapter: mocha
-          - node-version: '22.23.4'
+          - node-version: '22.24.0'
             webdriverio-version: latest
             spec: webdriverio.test-optimization
             adapter: jasmine
@@ -372,10 +372,10 @@ jobs:
       - uses: ./.github/actions/node
         with:
           version: ${{ matrix.version }}
-      - uses: ./.github/actions/install
       - name: Simulate the v5 release line for Jest 25 compatibility
         if: matrix.jest-version == '25.5.1'
         run: npm pkg set version=5.0.0
+      - uses: ./.github/actions/install
       - run: npm run test:integration:jest:coverage -- --grep "$JEST_TEST_PATTERN"
         env:
           NODE_OPTIONS: "-r ./ci/init"
@@ -673,7 +673,7 @@ jobs:
             browser-provider: playwright
             container-image: ${{ fromJson(needs.playwright-image.outputs.images).latest.latest }}
           # Use the same WebdriverIO-compatible runtime as integration-webdriverio above.
-          - version: '22.23.4'
+          - version: '22.24.0'
             browser-provider: webdriverio
             container-image: ${{ needs.browser-tools.outputs.image }}
             browser-binary: /usr/bin/google-chrome

@@ -36,13 +36,7 @@ describe('OpenFeature Exposures Writer', () => {
     request = sinon.stub().yieldsAsync(null, 'OK', 200)
 
     config = {
-      site: 'datadoghq.com',
-      hostname: 'localhost',
-      port: 8126,
-      url: new URL('http://localhost:8126'),
-      apiKey: 'test-api-key',
-      ffeFlushInterval: 1000,
-      ffeTimeout: 5000,
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       service: 'test-service',
       version: '1.0.0',
       env: 'test',
@@ -330,7 +324,11 @@ describe('OpenFeature Exposures Writer', () => {
 
     it('pauses accepted batches while unavailable and resumes on the replacement route', async () => {
       request.resetBehavior()
-      const route = { url: config.url, basePath: '/old', onUnavailable: () => writer.setEnabled(false) }
+      const route = {
+        url: config.agent.DD_TRACE_AGENT_URL,
+        basePath: '/old',
+        onUnavailable: () => writer.setEnabled(false),
+      }
       writer.setEnabled(true, route)
       writer.append(event('first'))
       writer.flush()
@@ -340,7 +338,7 @@ describe('OpenFeature Exposures Writer', () => {
       await clock.tickAsync(5)
       sinon.assert.calledOnce(request)
       writer.append(event('disabled'))
-      writer.setEnabled(true, { url: config.url, basePath: '/new' })
+      writer.setEnabled(true, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/new' })
       request.callsFake((payload, options, callback) => callback(null, '', 200))
       writer.flush()
       await clock.tickAsync(5)
@@ -436,7 +434,10 @@ describe('OpenFeature Exposures Writer', () => {
 
     it('settles queued batches when an in-flight request discovers unavailability during shutdown', async () => {
       request.resetBehavior()
-      writer.setEnabled(true, { url: config.url, basePath: '/old', onUnavailable: () => writer.setEnabled(false) })
+      writer.setEnabled(
+        true,
+        { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/old', onUnavailable: () => writer.setEnabled(false) }
+      )
       writer.append(event('first'))
       writer.flush()
       writer.append(event('queued'))
@@ -976,13 +977,13 @@ describe('OpenFeature Exposures Writer', () => {
   it('does not invalidate a replacement route when an old request fails', () => {
     request.resetBehavior()
     const onUnavailable = sinon.spy()
-    writer.setEnabled(true, { url: config.url, basePath: '/old', onUnavailable })
+    writer.setEnabled(true, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/old', onUnavailable })
     writer.append(exposureEvent)
     writer.flush()
     sinon.assert.calledOnce(request)
     assert.strictEqual(request.firstCall.args[1].path, '/old/api/v2/exposures')
 
-    writer.setEnabled(true, { url: config.url, basePath: '/new', onUnavailable })
+    writer.setEnabled(true, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/new', onUnavailable })
     const error = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
     request.firstCall.args[2](error)
     sinon.assert.notCalled(onUnavailable)
