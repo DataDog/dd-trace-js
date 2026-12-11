@@ -100,6 +100,22 @@ describe('Lambda AppSec lifecycle', () => {
     })
   }
 
+  it('publishes request data during invocation start while customer code remains deferred', async () => {
+    const handler = sinon.spy(() => { order.push('handler'); return 42 })
+    const wrapped = facade.wrap(handler, { appsecEnabled: true, injectLogContext: false })
+    const invocation = wrapped(httpEvent(), { ...context })
+
+    assert.deepStrictEqual(order, ['appsec:start'])
+    sinon.assert.notCalled(handler)
+    assert.strictEqual(requests[0].active, requests[0].data.span)
+    assert.strictEqual(tracer.scope().active(), null)
+
+    assert.strictEqual(await invocation, 42)
+    assert.deepStrictEqual(order, ['appsec:start', 'handler', 'appsec:end'])
+    sinon.assert.calledOnce(handler)
+    assertExactlyOneLambdaSpan(traces)
+  })
+
   it('runs AppSec after an awaited extractor with current upstream and customer child IDs', async () => {
     const parents = [{ traceId: '1234', parentId: '5678' }, { traceId: '4321', parentId: '8765' }]
     let call = 0

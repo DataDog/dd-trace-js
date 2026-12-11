@@ -50,15 +50,15 @@ function wrapHandler (handler, config, monitor) {
     // Resolve parent context before the invocation span starts. Diagnostic-channel publishing is synchronous,
     // so the plugin supplies `preparation` when extraction must be awaited.
     if (prepareChannel.hasSubscribers) prepareChannel.publish(invocationContext)
-    // Source onRequestStart runs with the invocation span active, before the handler adapter.
-    const invokeHandler = () => Promise.resolve().then(() => {
-      invocationContext.onRequestStart?.()
-      return Reflect.apply(invoke, this, args)
-    })
     if (invocationContext.preparation) {
-      return invocationContext.preparation.then(() => invocationChannel.tracePromise(invokeHandler, invocationContext))
+      return invocationContext.preparation.then(() => invocationChannel.tracePromise(
+        () => Promise.resolve().then(() => Reflect.apply(invoke, this, args)), invocationContext
+      ))
     }
-    return invocationChannel.tracePromise(invokeHandler, invocationContext)
+    return invocationChannel.tracePromise(
+      () => Promise.resolve().then(() => Reflect.apply(invoke, this, args)),
+      invocationContext
+    )
   }
 
   // Frozen customer handlers cannot carry markers; share their identity through the tracer registry.

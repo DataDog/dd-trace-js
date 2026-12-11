@@ -150,12 +150,15 @@ class AwsLambdaPlugin extends TracingPlugin {
     const appsecEnabled = context.config?.appsecEnabled
     if (appsecEnabled === undefined ? this.#appsecEnabled : appsecEnabled) {
       context.appsecEnabled = true
-      // The invocation span must be active before the AppSec request is published.
-      context.onRequestStart = () => processAppsecRequest(context.event, context.lambdaSpan)
     }
     invocationStartChannel.publish(context)
 
     return context.currentStore
+  }
+
+  /** @param {{ appsecEnabled?: boolean, event: unknown, lambdaSpan?: object }} context Invocation channel context. */
+  start (context) {
+    if (context.appsecEnabled) processAppsecRequest(context.event, context.lambdaSpan)
   }
 
   /**
