@@ -3,7 +3,7 @@
 const { HTTP_CLIENT_IP } = require('../../../../ext/tags')
 
 const log = require('../log')
-const { isEmpty } = require('../util')
+const { exceedsUtf8ByteLimit, isEmpty } = require('../util')
 const addresses = require('./addresses')
 const apiSecurity = require('./api_security')
 const Reporter = require('./reporter')
@@ -201,17 +201,14 @@ function isJsonContentType (contentType) {
 }
 
 /**
- * Tells whether a raw body exceeds the size cap, without decoding or measuring it when avoidable
+ * Tells whether a raw body meets or exceeds the size cap, without decoding it
  *
  * @param {string} rawBody
  * @param {boolean | undefined} isBase64Encoded
  */
 function isOverSizeCap (rawBody, isBase64Encoded) {
   if (isBase64Encoded) return Math.floor(rawBody.length * 3 / 4) >= MAX_RESPONSE_BODY_SIZE
-  if (rawBody.length >= MAX_RESPONSE_BODY_SIZE) return true
-  if (rawBody.length * 3 < MAX_RESPONSE_BODY_SIZE) return false
-
-  return Buffer.byteLength(rawBody, 'utf8') >= MAX_RESPONSE_BODY_SIZE
+  return exceedsUtf8ByteLimit(rawBody, MAX_RESPONSE_BODY_SIZE - 1)
 }
 
 module.exports = {

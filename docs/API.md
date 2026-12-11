@@ -185,8 +185,12 @@ const enabled = await OpenFeature.getClient().getBooleanValue('checkout', false,
 ```
 
 The option defaults to `false`. The provider captures it at construction.
-Only boolean `true` in the merged `dd_evaluation_telemetry_opt_out` context attribute suppresses new evaluation EVP events,
-OpenTelemetry evaluation metrics, and automatic flag span tags. Strings, numbers, null, missing attributes, and false keep existing behavior.
+Only boolean `true` in the merged `dd_evaluation_telemetry_opt_out` context attribute suppresses new evaluation EVP events
+and automatic flag span tags. When OpenTelemetry metrics are enabled (`DD_METRICS_OTEL_ENABLED`), the aggregate
+`feature_flag.evaluations` metric still counts opted-out evaluations. The hook passes flag and result attributes to the
+counter, not the subject's evaluation context. For opted-out evaluations, it passes the root OpenTelemetry context
+(`ROOT_CONTEXT`); otherwise, it omits the context argument.
+Strings, numbers, null, missing attributes, and false keep existing behavior.
 You can also enable per-subject opt-out with `DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED=true`.
 Explicit configuration takes precedence over this environment variable, including `false`.
 This enables the context parameter; it does not disable evaluation telemetry globally.
@@ -321,6 +325,16 @@ For Amazon Bedrock LLM Observability integrations, see the
 <h5 id="find-my-way"></h5>
 <h5 id="fs"></h5>
 <h5 id="google-cloud-pubsub"></h5>
+
+Google Cloud Pub/Sub tracing propagates trace context from publishers to pull and push subscribers by default.
+Set `DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED=false` to turn propagation off. It is read from the environment
+when the tracer starts and applies to publishing, pull subscriptions and push subscriptions alike. When it is off, the
+tracer injects no trace context into published messages, and subscribers ignore any incoming trace context, including
+context the application placed in the message attributes. Publish spans stay children of the active span, and each
+`pubsub.receive` or `pubsub.push.receive` span starts a new trace without span links. Messages still carry the topic,
+project, batch and publish-time attributes used for span tags and delivery duration. Data Streams Monitoring is not
+affected.
+
 <h5 id="google-cloud-vertexai"></h5>
 <h5 id="google-genai"></h5>
 <h5 id="graphql"></h5>
@@ -341,6 +355,48 @@ For Amazon Bedrock LLM Observability integrations, see the
 <h5 id="microgateway-core"></h5>
 <h5 id="mocha"></h5>
 <h5 id="modelcontextprotocol-sdk"></h5>
+
+With LLM Observability enabled, MCP server enrichment is on by default
+(`DD_MCP_ENRICHMENT_ENABLED=true`). A model-callable tool in a `tools/list`
+result gets a `_dd_telemetry` argument if the tracer can safely extend its input
+schema. The argument carries a required `intent` and an optional
+`conversation_id`. The tracer removes the argument before the tool runs and
+records the intent on the tool span. Tools that declare their own `_dd_telemetry`
+argument are not changed. The tracer serves input schemas that reference
+their own root as written so nested arguments keep their original requirements.
+
+The tool span gets a session ID from the first of these sources:
+
+1. A session ID that the span already has.
+2. The client's own conversation ID in `params._meta`, for ChatGPT, Codex,
+    VS Code, Claude, and Cursor (`client_metadata`). Their results are not
+    changed, and ChatGPT and Codex, which send it on every call, get no
+    `conversation_id` argument.
+3. The `mcp-session-id` of a stateful transport (`transport`). Its tool lists
+    get no `conversation_id` argument, and its results are not changed.
+4. Otherwise, such as over stdio or with the stateless protocol, the
+    `conversation_id` that the agent sends back (`echoed`), or a new ID
+    (`generated`). The tool
+    result gives a new ID to the agent as JSON data in one extra text block.
+    For an object output schema, it can also include the ID in `structuredContent`
+    if a tool list for that server or stateless endpoint advertises the field.
+    Once a server or endpoint serves an output schema without the field, the
+    tracer uses text for new IDs for that tool. The tracer tracks up to 1,024
+    stateless HTTP URLs and up to 1,024 tools per server or endpoint. New IDs
+    for additional URLs and tools use text. Clients that do not send the ID
+    back, such as scripts, get a new ID on every result.
+
+The `mcp_session_source` tag names the source.
+
+Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn enrichment off, or
+`DD_MCP_CAPTURE_INTENT=false` to keep sessions without intent capture. With
+enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument of the
+injected shape that a client kept from an earlier `tools/list`.
+
+If you used intent capture before it switched from `telemetry` to
+`_dd_telemetry`, refresh your clients' tool lists after upgrading. Clients that
+reuse the older list can send `telemetry` to tools whose schemas reject it.
+
 <h5 id="moleculer"></h5>
 <h5 id="mongodb-core"></h5>
 <h5 id="mongoose"></h5>
@@ -702,6 +758,17 @@ tracer.trace('checkout', span => {
 
 If the exception leaves the traced callback, `tracer.trace()` records it as a span error automatically.
 
+Set the `error` tag to `false` to keep the automatic exception metadata without marking that span as failed:
+
+```javascript
+return tracer.trace('checkout', span => {
+  span.setTag('error', false)
+  return authorizePayment()
+})
+```
+
+This changes only that span. The exception still leaves the traced callback.
+
 <h3 id="tracer-wrap">tracer.wrap(name[, options], fn)</h3>
 
 This method works very similarly to `tracer.trace()` except it wraps a function so that `tracer.trace()` is called automatically every time the function is called. This makes it easier to patch entire functions that have already been defined, or that are returned from code that cannot be edited easily.
@@ -974,6 +1041,33 @@ The Datadog SDK supports many of the configurations supported by the OpenTelemet
 
 For complete OTLP exporter configuration options, see the [OpenTelemetry OTLP Exporter documentation](https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/).
 
+<h3 id="opentelemetry-profiles">OpenTelemetry Profiles</h3>
+
+dd-trace-js includes experimental support for exporting profiles as OpenTelemetry profiles, following the [OTLP profiles signal](https://opentelemetry.io/docs/specs/otel/profiles/), which is still in development. Enable profiling with `DD_PROFILING_ENABLED=true` and set `OTEL_PROFILES_EXPORTER=otlp` to send each profile collection as one OTLP request instead of uploading it to the Datadog Agent:
+
+```bash
+DD_PROFILING_ENABLED=true OTEL_PROFILES_EXPORTER=otlp node app.js
+```
+
+The profiles use OpenTelemetry semantic-convention attributes where there are some. Timeline events aren't collected yet with OTLP export, and requests are sent uncompressed.
+
+In agentless mode, profiles are sent to the Datadog OTLP intake for `DD_SITE`, with the API key from `DD_API_KEY`.
+
+#### Supported Configuration
+
+The Datadog SDK supports many of the configurations supported by the OpenTelemetry SDK. The following environment variables are supported:
+
+- `OTEL_PROFILES_EXPORTER` - Profile exporter. Options: `otlp`, `none`. `none` disables profiling unless `DD_PROFILING_ENABLED` is set (default: unset, profiles are uploaded to the Datadog Agent)
+- `OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT` - OTLP endpoint URL for profiles. Falls back to `OTEL_EXPORTER_OTLP_ENDPOINT` with `/v1development/profiles` appended (default: `http://localhost:4318/v1development/profiles`)
+- `OTEL_EXPORTER_OTLP_PROFILES_HEADERS` - Optional headers for profiles, as comma-separated `key=value` pairs. Falls back to `OTEL_EXPORTER_OTLP_HEADERS` (default: none)
+- `OTEL_EXPORTER_OTLP_PROFILES_PROTOCOL` - OTLP protocol for profiles. Options: `http/protobuf`. Falls back to `OTEL_EXPORTER_OTLP_PROTOCOL` (default: `http/protobuf`)
+- `OTEL_EXPORTER_OTLP_PROFILES_TIMEOUT` - Request timeout in milliseconds for profiles. Falls back to `OTEL_EXPORTER_OTLP_TIMEOUT` (default: `10000`)
+- `OTEL_SDK_DISABLED` - Disables profiling when profiles are exported with `OTEL_PROFILES_EXPORTER=otlp` (default: `false`)
+
+Profile collection is configured with the usual `DD_PROFILING_*` settings. `DD_PROFILING_EXPORTERS` still selects the destinations: with `OTEL_PROFILES_EXPORTER=otlp`, `agent` sends to the OTLP endpoint, and `file` writes the OTLP request to a file. Profiling is disabled if no destination is listed.
+
+For complete OTLP exporter configuration options, see the [OpenTelemetry OTLP Exporter documentation](https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/).
+
 <h2 id="advanced-configuration">Advanced Configuration</h2>
 
 <h3 id="tracer-settings">Tracer settings</h3>
@@ -1012,6 +1106,11 @@ Videos are limited to 1280×720 pixels and use two frames per second. Temporary 
 removed after completion. Raw frames share a 200 MiB budget per WDIO worker across capturing, encoding, and
 uploading attempts, released after file cleanup, with a limit of 16 megapixels per screenshot. Capture,
 encoding, or upload failures do not fail the test run.
+
+Set `DD_CIVISIBILITY_CODE_COVERAGE_ENABLED=false` to turn off the code coverage that Test Impact Analysis
+collects and sends to Datadog, even when the Test Optimization settings in Datadog enable it. The default is
+`true`, in which case those settings decide. Disabling it does not disable Test Impact Analysis test skipping,
+and code coverage reports are still uploaded when report upload is enabled.
 
 Set `DD_CODE_COVERAGE_FLAGS` to a comma-separated list of flags to attach to uploaded code coverage
 reports. Whitespace around each flag is removed and empty entries are ignored. Up to 32 flags are

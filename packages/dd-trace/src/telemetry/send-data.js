@@ -15,6 +15,7 @@ const getAgentlessTelemetryUrl = require('./agentless-url')
  *   | 'app-heartbeat'
  *   | 'app-extended-heartbeat'
  *   | 'app-client-configuration-change'
+ *   | 'app-product-change'
  *   | 'app-closing'
  *   | 'app-dependencies-loaded'
  *   | 'app-endpoints'
@@ -134,7 +135,7 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
     testOptimization,
   } = config
 
-  let url = config.url
+  let url = config.agent.DD_TRACE_AGENT_URL
 
   const isCiVisibilityAgentlessMode = isCiVisibility && testOptimization.DD_CIVISIBILITY_AGENTLESS_ENABLED
   const isApmTracingAgentlessMode =
@@ -169,7 +170,7 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
 
   const data = JSON.stringify({
     api_version: 'v2',
-    naming_schema_version: config.spanAttributeSchema ?? '',
+    naming_schema_version: config.tracing.DD_TRACE_SPAN_ATTRIBUTE_SCHEMA ?? '',
     request_type: reqType,
     tracer_time: Math.floor(Date.now() / 1000),
     runtime_id: config.tags['runtime-id'],

@@ -28,8 +28,11 @@ const {
   getTestCoverageLinesData,
   getTestCoverageLinesPercentage,
   applySkippedCoverageToCoverage,
+  detachPriorSessionCoverage,
+  finalizeSessionGlobalCoverage,
   mergeCoverage,
   resetCoverage,
+  restoreCoverage,
   removeInvalidMetadata,
   parseAnnotations,
   getIsFaultyEarlyFlakeDetection,
@@ -1482,6 +1485,60 @@ describe('getCodeOwnersForFilename', () => {
 
     assert.strictEqual(codeOwnersForWindowsPath, JSON.stringify(['@datadog-ci-app-libraries']))
   })
+
+  it('preserves first-match precedence across indexed literal, suffix, and wildcard rules', () => {
+    const entries = [
+      { pattern: '/a/b/c/d.js', owners: ['@exact-highest'] },
+      { pattern: '/a/*/c/d.js', owners: ['@wildcard-mid'] },
+      { pattern: '/a/b/', owners: ['@dir-mid'] },
+      { pattern: '*.js', owners: ['@ext-low'] },
+      { pattern: '/a/b/c/', owners: ['@dir-lower'] },
+      { pattern: '/a/b/', owners: ['@dir-duplicate-lower'] },
+      { pattern: '/a/', owners: ['@top-dir'] },
+      { pattern: '/*', owners: ['@root-wild'] },
+      { pattern: 'apps/', owners: ['@unanchored-dir'] },
+      { pattern: '!ignored/', owners: ['@negated'] },
+      { pattern: '', owners: ['@empty'] },
+    ]
+
+    assert.strictEqual(getCodeOwnersForFilename('a/b/c/d.js', entries), JSON.stringify(['@exact-highest']))
+    assert.strictEqual(getCodeOwnersForFilename('/a/b/c/d.js', entries), JSON.stringify(['@exact-highest']))
+    assert.strictEqual(getCodeOwnersForFilename('a/x/c/d.js', entries), JSON.stringify(['@wildcard-mid']))
+    assert.strictEqual(getCodeOwnersForFilename('a/b/c/e.ts', entries), JSON.stringify(['@dir-mid']))
+    assert.strictEqual(getCodeOwnersForFilename('a/b/c/e.js', entries), JSON.stringify(['@dir-mid']))
+    assert.strictEqual(getCodeOwnersForFilename('a/other.js', entries), JSON.stringify(['@ext-low']))
+    assert.strictEqual(getCodeOwnersForFilename('a/other.ts', entries), JSON.stringify(['@top-dir']))
+    assert.strictEqual(getCodeOwnersForFilename('root.ts', entries), JSON.stringify(['@root-wild']))
+    assert.strictEqual(getCodeOwnersForFilename('root.js', entries), JSON.stringify(['@ext-low']))
+    assert.strictEqual(getCodeOwnersForFilename('packages/apps/api.ts', entries), JSON.stringify(['@unanchored-dir']))
+    assert.strictEqual(
+      getCodeOwnersForFilename('applications/apps/api.ts', entries),
+      JSON.stringify(['@unanchored-dir'])
+    )
+    assert.strictEqual(getCodeOwnersForFilename('applications/api.ts', entries), null)
+    assert.strictEqual(getCodeOwnersForFilename('ignored/file.ts', entries), null)
+    assert.strictEqual(getCodeOwnersForFilename('', entries), null)
+    assert.strictEqual(getCodeOwnersForFilename(null, entries), null)
+    assert.deepStrictEqual(Object.keys(entries[0]), ['pattern', 'owners'])
+  })
+
+  it('stops matching cleanly when an indexed entry list contains an invalid entry', () => {
+    const entries = [
+      { pattern: '/first/', owners: ['@first'] },
+      { pattern: '/second/', owners: ['@second'] },
+      { pattern: '/third/', owners: ['@third'] },
+      null,
+      { pattern: '/after-broken/', owners: ['@after'] },
+      { pattern: '/p5/', owners: ['@p5'] },
+      { pattern: '/p6/', owners: ['@p6'] },
+      { pattern: '/p7/', owners: ['@p7'] },
+      { pattern: '/p8/', owners: ['@p8'] },
+    ]
+
+    assert.strictEqual(getCodeOwnersForFilename('first/a.js', entries), JSON.stringify(['@first']))
+    assert.strictEqual(getCodeOwnersForFilename('after-broken/a.js', entries), null)
+    assert.strictEqual(getCodeOwnersForFilename('other/a.js', entries), null)
+  })
 })
 
 describe('coverage utils', () => {
@@ -1717,6 +1774,136 @@ describe('coverage utils', () => {
 
       // The copied coverage remains the same after the original reset
       assert.strictEqual(copiedCoverageJson, JSON.stringify(newCoverageMap.toJSON()))
+    })
+  })
+
+  describe('restoreCoverage and in-process session separation', () => {
+    it('restores hits in place while preserving live file, counter, and branch references', () => {
+      const liveFile = {
+        path: '/repo/src/live.js',
+        statementMap: {
+          10: { start: { line: 5, column: 0 }, end: { line: 5, column: 10 } },
+          2: { start: { line: 1, column: 0 }, end: { line: 1, column: 10 } },
+        },
+        fnMap: {
+          5: {
+            name: 'fn',
+            decl: { start: { line: 1, column: 0 }, end: { line: 1, column: 5 } },
+            loc: { start: { line: 1, column: 0 }, end: { line: 3, column: 1 } },
+          },
+        },
+        branchMap: {
+          3: {
+            type: 'if',
+            loc: { start: { line: 2, column: 0 }, end: { line: 2, column: 5 } },
+            locations: [
+              { start: { line: 2, column: 0 }, end: { line: 2, column: 5 } },
+              { start: { line: 2, column: 6 }, end: { line: 2, column: 10 } },
+            ],
+          },
+        },
+        s: { 10: 3, 2: 1 },
+        f: { 5: 2 },
+        b: { 3: [1, 4] },
+      }
+      const liveGlobal = { '/repo/src/live.js': liveFile }
+      const originalS = liveFile.s
+      const originalF = liveFile.f
+      const originalB = liveFile.b
+      const originalBranchArray = liveFile.b[3]
+
+      const sessionMap = istanbul.createCoverageMap()
+      mergeCoverage(liveGlobal, sessionMap)
+      resetCoverage(liveGlobal)
+      assert.deepStrictEqual(liveFile.s, { 10: 0, 2: 0 })
+      assert.deepStrictEqual(liveFile.f, { 5: 0 })
+      assert.deepStrictEqual(liveFile.b[3], [0, 0])
+
+      const restored = restoreCoverage(liveGlobal, sessionMap)
+      assert.strictEqual(restored, liveGlobal)
+      assert.strictEqual(restored['/repo/src/live.js'], liveFile)
+      assert.strictEqual(liveFile.s, originalS)
+      assert.strictEqual(liveFile.f, originalF)
+      assert.strictEqual(liveFile.b, originalB)
+      assert.strictEqual(liveFile.b[3], originalBranchArray)
+      assert.deepStrictEqual(liveFile.s, { 10: 3, 2: 1 })
+      assert.deepStrictEqual(liveFile.f, { 5: 2 })
+      assert.deepStrictEqual(liveFile.b[3], [1, 4])
+    })
+
+    it('separates prior session totals before a rerun and accumulates totals across sessions', () => {
+      const liveFile = {
+        path: '/repo/src/math.js',
+        statementMap: {
+          0: { start: { line: 1, column: 0 }, end: { line: 1, column: 10 } },
+          1: { start: { line: 2, column: 0 }, end: { line: 2, column: 10 } },
+        },
+        fnMap: {},
+        branchMap: {},
+        s: { 0: 2, 1: 0 },
+        f: {},
+        b: {},
+      }
+      const liveGlobal = { '/repo/src/math.js': liveFile }
+
+      // Session 1 collects line 1 and resets live counters
+      const session1Map = istanbul.createCoverageMap()
+      mergeCoverage(liveGlobal, session1Map)
+      resetCoverage(liveGlobal)
+      const afterSession1 = finalizeSessionGlobalCoverage(liveGlobal, session1Map, {
+        hasSessionCoverage: true,
+        shouldRestoreCoverage: true,
+      })
+      assert.strictEqual(afterSession1, liveGlobal)
+      assert.strictEqual(liveGlobal['/repo/src/math.js'], liveFile)
+      assert.deepStrictEqual(liveFile.s, { 0: 2, 1: 0 })
+
+      // Session 2 detaches Session 1 totals, executes line 2 on the same live object
+      const detached = detachPriorSessionCoverage(liveGlobal)
+      assert.ok(detached)
+      assert.deepStrictEqual(liveFile.s, { 0: 0, 1: 0 })
+
+      liveFile.s[1]++
+      const session2Map = istanbul.createCoverageMap()
+      mergeCoverage(liveGlobal, session2Map)
+      resetCoverage(liveGlobal)
+
+      const afterSession2 = finalizeSessionGlobalCoverage(liveGlobal, session2Map, {
+        hasSessionCoverage: true,
+        shouldRestoreCoverage: true,
+        detachedPriorEntry: detached,
+      })
+      assert.strictEqual(afterSession2, liveGlobal)
+      assert.strictEqual(liveGlobal['/repo/src/math.js'], liveFile)
+      assert.deepStrictEqual(liveFile.s, { 0: 2, 1: 1 })
+    })
+
+    it('detaches backfilled hits on nyc --all placeholders before a rerun', () => {
+      const liveGlobal = {}
+      const session1Map = istanbul.createCoverageMap({
+        '/repo/src/skipped.js': {
+          path: '/repo/src/skipped.js',
+          all: true,
+          statementMap: {
+            0: { start: { line: 1, column: 0 }, end: { line: 1, column: 10 } },
+          },
+          fnMap: {},
+          branchMap: {},
+          s: { 0: 1 },
+          f: {},
+          b: {},
+        },
+      })
+
+      finalizeSessionGlobalCoverage(liveGlobal, session1Map, {
+        hasSessionCoverage: true,
+        shouldRestoreCoverage: true,
+      })
+      assert.strictEqual(liveGlobal['/repo/src/skipped.js'].s[0], 1)
+
+      const detached = detachPriorSessionCoverage(liveGlobal)
+      assert.ok(detached)
+      assert.strictEqual(liveGlobal['/repo/src/skipped.js'].s[0], 0)
     })
   })
 })
@@ -2453,6 +2640,52 @@ describe('getModifiedFilesForCheckout', () => {
       sinon.assert.callCount(getGitDiffAsyncStub, 4)
     })
 
+  it('passes a validator to fs-cache that rejects corrupt cached modified-files payloads', async () => {
+    const getGitDiffAsyncStub = sinon.stub().resolves('test/fresh.spec.js\n')
+    const hasWorkingTreeChangesAsyncStub = sinon.stub().resolves(false)
+    const getRevParseAsyncStub = sinon.stub().resolves('5'.repeat(40))
+    let capturedValidate
+
+    const { getModifiedFilesForCheckout } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        getGitDiffAsync: getGitDiffAsyncStub,
+        hasWorkingTreeChangesAsync: hasWorkingTreeChangesAsyncStub,
+        getRevParseAsync: getRevParseAsyncStub,
+      },
+      '../../ci-visibility/requests/fs-cache': {
+        isCacheEnabled: () => true,
+        buildCacheKey: (prefix, parts) => `${prefix}:${JSON.stringify(parts)}`,
+        writeToCache: () => {},
+        withCache: (key, fetchFn, done, _cacheTtlMs, validate) => {
+          capturedValidate = validate
+          fetchFn(key, done)
+        },
+      },
+    })
+
+    const result = await getModifiedFilesForCheckout({
+      testEnvironmentMetadata: {
+        'git.commit.sha': '5'.repeat(40),
+        'git.pull_request.base_branch_sha': '6'.repeat(40),
+      },
+      gitRoot: '/repo',
+      testFramework: 'vitest',
+      getUserProvidedGitMetadata: () => ({}),
+    })
+
+    assert.deepStrictEqual(result, { 'test/fresh.spec.js': [1] })
+    assert.strictEqual(typeof capturedValidate, 'function')
+    assert.strictEqual(capturedValidate({ 'a.js': [1, 42], 'b.js': [] }), true)
+    assert.strictEqual(capturedValidate({}), true)
+    assert.strictEqual(capturedValidate(null), false)
+    assert.strictEqual(capturedValidate([]), false)
+    assert.strictEqual(capturedValidate('bad'), false)
+    assert.strictEqual(capturedValidate({ 'a.js': 'not-an-array' }), false)
+    assert.strictEqual(capturedValidate({ 'a.js': [-1] }), false)
+    assert.strictEqual(capturedValidate({ 'a.js': [1.5] }), false)
+    assert.strictEqual(capturedValidate({ 'a.js': ['1'] }), false)
+  })
+
   it('bypasses fs-cache when base SHA is unpinned so moved base refs are never served stale', async () => {
     const cacheStore = new Map()
     const headSha = '5'.repeat(40)
@@ -2940,6 +3173,77 @@ describe('checkShaDiscrepancies', () => {
 
     sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_SHA_MATCH, { matched: true })
   })
+
+  it('accepts pre-extracted git metadata without invoking getGitInformationDiscrepancy', () => {
+    incrementCountMetricStub.resetHistory()
+    const getGitInformationDiscrepancyStub = sinon.stub()
+    const { checkShaDiscrepancies } = proxyquire('../../../src/plugins/util/test', {
+      './git': {
+        getGitInformationDiscrepancy: getGitInformationDiscrepancyStub,
+      },
+      '../../ci-visibility/telemetry': {
+        incrementCountMetric: incrementCountMetricStub,
+      },
+    })
+
+    checkShaDiscrepancies(
+      {
+        [GIT_COMMIT_SHA]: 'abcd',
+        [GIT_REPOSITORY_URL]: 'https://github.com/datadog/dd-trace-js.git',
+      },
+      {},
+      {
+        gitCommitSHA: 'efgh',
+        gitRepositoryUrl: 'https://github.com/datadog/dd-trace-js.git',
+      }
+    )
+
+    sinon.assert.notCalled(getGitInformationDiscrepancyStub)
+    sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_COMMIT_SHA_DISCREPANCY, {
+      type: 'commit_discrepancy',
+      expected_provider: 'git_client',
+      discrepant_provider: 'ci_provider',
+    })
+    sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_SHA_MATCH, { matched: false })
+  })
+
+  it('reuses getGitMetadata in getTestEnvironmentMetadata without calling getGitInformationDiscrepancy', () => {
+    incrementCountMetricStub.resetHistory()
+    const getGitInformationDiscrepancyStub = sinon.stub()
+    const getGitMetadataStub = sinon.stub().returns({
+      [GIT_COMMIT_SHA]: '1111111111111111111111111111111111111111',
+      [GIT_REPOSITORY_URL]: 'https://github.com/datadog/dd-trace-js.git',
+    })
+    const { getTestEnvironmentMetadata } = proxyquire('../../../src/plugins/util/test', {
+      './ci': {
+        getCIMetadata: sinon.stub().returns({
+          [GIT_COMMIT_SHA]: '2222222222222222222222222222222222222222',
+          [GIT_REPOSITORY_URL]: 'https://github.com/datadog/dd-trace-js.git',
+        }),
+      },
+      './user-provided-git': {
+        getUserProviderGitMetadata: sinon.stub().returns({}),
+      },
+      './git': {
+        getGitMetadata: getGitMetadataStub,
+        getGitInformationDiscrepancy: getGitInformationDiscrepancyStub,
+      },
+      '../../ci-visibility/telemetry': {
+        incrementCountMetric: incrementCountMetricStub,
+      },
+    })
+
+    getTestEnvironmentMetadata('jest', {}, false)
+
+    sinon.assert.calledOnce(getGitMetadataStub)
+    sinon.assert.notCalled(getGitInformationDiscrepancyStub)
+    sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_COMMIT_SHA_DISCREPANCY, {
+      type: 'commit_discrepancy',
+      expected_provider: 'git_client',
+      discrepant_provider: 'ci_provider',
+    })
+    sinon.assert.calledWith(incrementCountMetricStub, TELEMETRY_GIT_SHA_MATCH, { matched: false })
+  })
 })
 
 describe('getTestLineStart', () => {
@@ -3066,6 +3370,37 @@ describe('getFileAndLineNumberFromError', () => {
     assert.deepStrictEqual(getFileAndLineNumberFromError(error, '/repo'), ['/repo/src/run.js', 42, 0])
   })
 
+  it('decodes the file paths of file URLs, but not of plain file paths', () => {
+    // ESM frames show file URLs, which percent-encode characters such as spaces and brackets
+    const fileUrlError = { stack: 'Error\n    at file:///repo/test%20dir/%5Bid%5D.spec.mjs:3:7' }
+    const fileUrlWithoutColumnError = { stack: 'Error\n    at handler (file:///repo/test%20dir/a.spec.mjs:3)' }
+    const evalError = { stack: 'Error\n    at eval (eval at run (file:///repo/test%20dir/a.mjs:42:13), <anonymous>:1:3)' }
+    const filePathError = { stack: 'Error\n    at /repo/test%20dir/a.spec.js:3:7' }
+    const queryError = { stack: 'Error\n    at file:///repo/test%20dir/a.spec.mjs?variant=%61#%78:3:7' }
+    // On Windows, the repository root starts with the drive letter
+    const windowsFileUrlError = { stack: 'Error\n    at file:///C:/repo/test%20dir/a.spec.mjs:3:7' }
+
+    assert.deepStrictEqual(
+      getFileAndLineNumberFromError(fileUrlError, '/repo'),
+      ['/repo/test dir/[id].spec.mjs', 3, 0]
+    )
+    assert.deepStrictEqual(
+      getFileAndLineNumberFromError(fileUrlWithoutColumnError, '/repo'),
+      ['/repo/test dir/a.spec.mjs', 3, 0]
+    )
+    assert.deepStrictEqual(getFileAndLineNumberFromError(evalError, '/repo'), ['/repo/test dir/a.mjs', 42, 0])
+    assert.deepStrictEqual(getFileAndLineNumberFromError(filePathError, '/repo'), ['/repo/test%20dir/a.spec.js', 3, 0])
+    // Only the path of a file URL is decoded, as each query loads a distinct ES module
+    assert.deepStrictEqual(
+      getFileAndLineNumberFromError(queryError, '/repo'),
+      ['/repo/test dir/a.spec.mjs?variant=%61#%78', 3, 0]
+    )
+    assert.deepStrictEqual(
+      getFileAndLineNumberFromError(windowsFileUrlError, 'C:/repo'),
+      ['C:/repo/test dir/a.spec.mjs', 3, 0]
+    )
+  })
+
   it('returns an empty array when only dependency frames match', () => {
     const error = { stack: 'Error\n    at dep (/repo/node_modules/x.js:1:1)' }
     assert.deepStrictEqual(getFileAndLineNumberFromError(error, '/repo'), [])
@@ -3091,6 +3426,14 @@ describe('getNonDependencyStackFramesFromError', () => {
     assert.deepStrictEqual(getNonDependencyStackFramesFromError(error, '/repo'), [
       { file: '/repo/src/server.js', line: 128 },
       { file: '/repo/test/server.spec.js', line: 7 },
+    ])
+  })
+
+  it('decodes the file paths of file URLs', () => {
+    const error = { stack: 'Error: boom\n    at handler (file:///repo/src%20dir/server.mjs:128:20)' }
+
+    assert.deepStrictEqual(getNonDependencyStackFramesFromError(error, '/repo'), [
+      { file: '/repo/src dir/server.mjs', line: 128 },
     ])
   })
 

@@ -15,8 +15,16 @@ const {
 } = require('../../ci-visibility/telemetry')
 const request = require('../requests/request')
 const { createApiRequestRoute } = require('../requests/route')
-const { buildCacheKey, writeToCache, withCache } = require('../requests/fs-cache')
+const {
+  buildCacheKey,
+  getApiRequestCacheScope,
+  isCacheEnabled,
+  writeToCache,
+  withCache,
+} = require('../requests/fs-cache')
 const { validateSkippableTestsResponse } = require('../test-optimization-http-cache-schema')
+
+const SKIPPABLE_SUITES_PATH = '/api/v2/ci/tests/skippable'
 
 function parseJsonResponse (rawJson) {
   return typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson
@@ -111,36 +119,131 @@ function logSkippableSuitesResponse (result, testLevel, shouldConsiderLineCovera
   }
 }
 
-function getSkippableSuites ({
-  url,
-  isEvpProxy,
-  evpProxyPrefix,
-  isGzipCompatible,
-  env,
-  service,
-  repositoryUrl,
-  sha,
-  osVersion,
-  osPlatform,
-  osArchitecture,
-  runtimeName,
-  runtimeVersion,
-  custom,
-  testLevel = 'suite',
-  isCoverageReportUploadEnabled = false,
-  isLineCoverageSupported = true,
-}, done) {
-  const shouldConsiderLineCoverage = isCoverageReportUploadEnabled && isLineCoverageSupported
-  const cacheKey = buildCacheKey('skippable', [
-    sha, service, env, repositoryUrl, osPlatform, osVersion, osArchitecture,
-    runtimeName, runtimeVersion, testLevel, custom, shouldConsiderLineCoverage,
+/**
+ * Validates that a filesystem-cached skippable suites payload has the expected shape.
+ *
+ * @param {unknown} data
+ * @param {'suite'|'test'} testLevel
+ */
+function isValidCachedSkippableSuites (data, testLevel) {
+  if (
+    data === null ||
+    typeof data !== 'object' ||
+    Array.isArray(data) ||
+    !Array.isArray(data.skippableSuites)
+  ) {
+    return false
+  }
+  for (const item of data.skippableSuites) {
+    if (testLevel === 'suite') {
+      if (typeof item !== 'string') return false
+    } else if (
+      item === null ||
+      typeof item !== 'object' ||
+      Array.isArray(item) ||
+      typeof item.suite !== 'string' ||
+      typeof item.name !== 'string'
+    ) {
+      return false
+    }
+  }
+  if (data.correlationId !== undefined && typeof data.correlationId !== 'string') return false
+  if (data.coverage !== undefined) {
+    if (data.coverage === null || typeof data.coverage !== 'object' || Array.isArray(data.coverage)) {
+      return false
+    }
+    for (const bitmap of Object.values(data.coverage)) {
+      if (typeof bitmap !== 'string') return false
+    }
+  }
+  if (
+    data.numReceivedSkippableItems !== undefined &&
+    (!Number.isSafeInteger(data.numReceivedSkippableItems) || data.numReceivedSkippableItems < 0)
+  ) {
+    return false
+  }
+  if (
+    data.numExcludedByMissingLineCoverage !== undefined &&
+    (!Number.isSafeInteger(data.numExcludedByMissingLineCoverage) || data.numExcludedByMissingLineCoverage < 0)
+  ) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Builds the cross-process filesystem cache key for the skippable suites request.
+ *
+ * @param {object} params
+ */
+function buildSkippableSuitesCacheKey (params) {
+  const {
+    url,
+    isEvpProxy,
+    evpProxyPrefix,
+    env,
+    service,
+    repositoryUrl,
+    sha,
+    osVersion,
+    osPlatform,
+    osArchitecture,
+    runtimeName,
+    runtimeVersion,
+    custom,
+    testLevel = 'suite',
+    isCoverageReportUploadEnabled = false,
+    isLineCoverageSupported = true,
+  } = params
+  const shouldConsiderLineCoverage = Boolean(isCoverageReportUploadEnabled && isLineCoverageSupported)
+  return buildCacheKey('skippable', [
+    ...getApiRequestCacheScope({ url, isEvpProxy, evpProxyPrefix }),
+    sha,
+    service,
+    env,
+    repositoryUrl,
+    osPlatform,
+    osVersion,
+    osArchitecture,
+    runtimeName,
+    runtimeVersion,
+    testLevel,
+    custom,
+    shouldConsiderLineCoverage,
   ])
+}
+
+function getSkippableSuites (params, done) {
+  const {
+    url,
+    isEvpProxy,
+    evpProxyPrefix,
+    isGzipCompatible,
+    env,
+    service,
+    repositoryUrl,
+    sha,
+    osVersion,
+    osPlatform,
+    osArchitecture,
+    runtimeName,
+    runtimeVersion,
+    custom,
+    testLevel = 'suite',
+    isCoverageReportUploadEnabled = false,
+    isLineCoverageSupported = true,
+  } = params
+  const route = createApiRequestRoute(getConfig(), { url, path: SKIPPABLE_SUITES_PATH, isEvpProxy, evpProxyPrefix })
+  if (!route) {
+    return done(new Error('Skippable suites were not fetched because Datadog API key is not defined.'))
+  }
+
+  const shouldConsiderLineCoverage = Boolean(isCoverageReportUploadEnabled && isLineCoverageSupported)
+  const cacheKey = isCacheEnabled() ? buildSkippableSuitesCacheKey(params) : null
 
   withCache(cacheKey, (activeCacheKey, cb) => {
     fetchFromApi({
-      url,
-      isEvpProxy,
-      evpProxyPrefix,
+      route,
       isGzipCompatible,
       env,
       service,
@@ -165,16 +268,14 @@ function getSkippableSuites ({
       shouldConsiderLineCoverage
     )
     done(null, data.skippableSuites, data.correlationId, data.coverage)
-  })
+  }, undefined, data => isValidCachedSkippableSuites(data, testLevel))
 }
 
 /**
  * Fetches skippable suites from the API and writes the result to cache on success.
  *
  * @param {object} params
- * @param {string} params.url
- * @param {boolean} params.isEvpProxy
- * @param {string} params.evpProxyPrefix
+ * @param {import('../requests/route').ApiRequestRoute} params.route
  * @param {boolean} params.isGzipCompatible
  * @param {string} params.env
  * @param {string} params.service
@@ -193,9 +294,7 @@ function getSkippableSuites ({
  * @param {Function} done
  */
 function fetchFromApi ({
-  url,
-  isEvpProxy,
-  evpProxyPrefix,
+  route,
   isGzipCompatible,
   env,
   service,
@@ -212,12 +311,6 @@ function fetchFromApi ({
   isLineCoverageSupported,
   cacheKey,
 }, done) {
-  const path = '/api/v2/ci/tests/skippable'
-  const route = createApiRequestRoute(getConfig(), { url, path, isEvpProxy, evpProxyPrefix })
-  if (!route) {
-    return done(new Error('Skippable suites were not fetched because Datadog API key is not defined.'))
-  }
-
   const options = {
     ...route,
     method: 'POST',
@@ -290,4 +383,8 @@ function fetchFromApi ({
   })
 }
 
-module.exports = { getSkippableSuites, logSkippableSuitesResponse, parseSkippableSuitesResponse }
+module.exports = {
+  getSkippableSuites,
+  logSkippableSuitesResponse,
+  parseSkippableSuitesResponse,
+}

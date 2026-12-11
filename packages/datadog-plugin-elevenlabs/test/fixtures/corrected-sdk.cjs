@@ -7,13 +7,16 @@ const { dirname, join } = require('node:path')
 
 const sinon = require('sinon')
 
-// Simulate the proposed upstream correction in this child process and skip the SDK's unused HTTP client.
+const stubHttpClient = require('./stub-http-client.cjs')
+
+stubHttpClient(process.env.SDK_CONVERSATION_PATH)
+
+// Simulate the proposed upstream one-character correction only in this child process. Nothing
+// modifies the installed SDK, and the production tracer never changes the provider's filter.
 const target = join(dirname(process.env.SDK_CONVERSATION_PATH), 'Conversation.js')
-const clientPath = join(dirname(target), '../../../../Client.js')
 const originalCompile = Module.prototype._compile
 let corrected = false
 Module.prototype._compile = function (source, filename) {
-  if (filename === clientPath) return
   if (filename === target) {
     const before = 'parseInt(audioEvent.event_id) <= this.lastInterruptId'
     assert.equal(source.split(before).length, 2, 'expected the published SDK interruption check exactly once')

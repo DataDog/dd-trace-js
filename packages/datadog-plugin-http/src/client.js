@@ -22,6 +22,8 @@ const { CLIENT_PORT_KEY, COMPONENT, ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = r
 const HTTP_STATUS_CODE = tags.HTTP_STATUS_CODE
 const HTTP_REQUEST_HEADERS = tags.HTTP_REQUEST_HEADERS
 const HTTP_RESPONSE_HEADERS = tags.HTTP_RESPONSE_HEADERS
+// RFC 9110 `token`, the same header-name check Node.js and undici apply.
+const httpHeaderNameExpr = /^[0-9A-Za-z!#$%&'*+\-.^_`|~]+$/
 
 class HttpClientPlugin extends ClientPlugin {
   static id = 'http'
@@ -172,12 +174,8 @@ class HttpClientPlugin extends ClientPlugin {
 function addResponseHeaders (res, span, config) {
   if (!res.headers) return
 
-  const headers = typeof res.headers.entries === 'function'
-    ? Object.fromEntries(res.headers.entries())
-    : res.headers
-
   for (const [key, tag] of config.headers) {
-    const value = headers[key]
+    const value = getHeaderValue(res.headers, key)
 
     if (value) {
       span.setTag(tag || `${HTTP_RESPONSE_HEADERS}.${key}`, value)
@@ -186,17 +184,35 @@ function addResponseHeaders (res, span, config) {
 }
 
 function addRequestHeaders (req, span, config) {
-  const headers = req.headers && typeof req.headers.entries === 'function'
-    ? Object.fromEntries(req.headers.entries())
-    : req.headers || req.getHeaders()
+  const headers = req.headers || req.getHeaders()
 
   for (const [key, tag] of config.headers) {
-    const value = Array.isArray(headers[key]) ? headers[key].toString() : headers[key]
+    const value = getHeaderValue(headers, key)
 
     if (value) {
       span.setTag(tag || `${HTTP_REQUEST_HEADERS}.${key}`, value)
     }
   }
+}
+
+/**
+ * Reads a header from a plain object or a Fetch `Headers` instance, joining repeated values with a comma.
+ *
+ * @param {Record<string, string | string[] | undefined> | Headers} headers
+ * @param {string} key
+ * @returns {string | undefined}
+ */
+function getHeaderValue (headers, key) {
+  if (typeof headers.get === 'function') {
+    // `Headers.get()` merges `set-cookie` with ", ", so read each value on its own.
+    if (key === 'set-cookie' && typeof headers.getSetCookie === 'function') {
+      return headers.getSetCookie().join(',') || undefined
+    }
+    return headers.get(key) ?? undefined
+  }
+
+  const value = headers[key]
+  return Array.isArray(value) ? value.join(',') : value
 }
 
 function normalizeClientConfig (config) {
@@ -228,16 +244,15 @@ function getHeaders (config) {
 
   const result = []
   for (const header of config.headers) {
-    if (typeof header === 'string') {
-      const separatorIndex = header.indexOf(':')
-      result.push(separatorIndex === -1
-        ? [header.toLowerCase(), undefined]
-        : [
-            header.slice(0, separatorIndex).toLowerCase(),
-            header.slice(separatorIndex + 1),
-          ]
-      )
-    }
+    if (typeof header !== 'string') continue
+
+    const separatorIndex = header.indexOf(':')
+    const name = (separatorIndex === -1 ? header : header.slice(0, separatorIndex)).toLowerCase()
+
+    // Fetch `Headers.get()` throws on names that are not HTTP tokens, and no request or response can carry one.
+    if (!httpHeaderNameExpr.test(name)) continue
+
+    result.push([name, separatorIndex === -1 ? undefined : header.slice(separatorIndex + 1)])
   }
   return result
 }

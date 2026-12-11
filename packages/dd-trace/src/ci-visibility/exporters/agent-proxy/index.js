@@ -15,11 +15,11 @@ const AGENT_EVP_PROXY_PATH_PREFIX = '/evp_proxy/v'
 const AGENT_EVP_PROXY_PATH_REGEX = /\/evp_proxy\/v(\d+)\/?/
 
 function getLatestEvpProxyVersion (err, agentInfo) {
-  if (err) {
+  if (err || !Array.isArray(agentInfo?.endpoints)) {
     return 0
   }
   return agentInfo.endpoints.reduce((acc, endpoint) => {
-    if (endpoint.includes(AGENT_EVP_PROXY_PATH_PREFIX)) {
+    if (typeof endpoint === 'string' && endpoint.includes(AGENT_EVP_PROXY_PATH_PREFIX)) {
       const version = Number(endpoint.replace(AGENT_EVP_PROXY_PATH_REGEX, '$1'))
       if (Number.isNaN(version)) {
         return acc
@@ -31,7 +31,7 @@ function getLatestEvpProxyVersion (err, agentInfo) {
 }
 
 function getCanForwardDebuggerLogs (err, agentInfo) {
-  return !err && agentInfo.endpoints.includes(DEBUGGER_INPUT_V1)
+  return !err && Array.isArray(agentInfo?.endpoints) && agentInfo.endpoints.includes(DEBUGGER_INPUT_V1)
 }
 
 class AgentProxyCiVisibilityExporter extends CiVisibilityExporter {
@@ -41,7 +41,7 @@ class AgentProxyCiVisibilityExporter extends CiVisibilityExporter {
     const {
       tags,
       lookup,
-      protocolVersion,
+      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: protocolVersion },
       headers,
       testOptimization,
     } = config

@@ -31,7 +31,8 @@ describeNotWindows('crashtracker', () => {
     binding = libdatadogExtras.load('crashtracker')
 
     config = {
-      url: new URL('http://127.0.0.1:7357'),
+      agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:7357') },
+      site: 'datadoghq.com',
       DD_AGENTLESS_ENABLED: false,
       tags: {
         foo: 'bar',
@@ -112,7 +113,7 @@ describeNotWindows('crashtracker', () => {
     })
 
     it('should handle unix sockets', () => {
-      config.url = new URL('unix:///var/datadog/apm/test.socket')
+      config.agent.DD_TRACE_AGENT_URL = new URL('unix:///var/datadog/apm/test.socket')
 
       crashtracker.start(config)
 
@@ -261,7 +262,10 @@ describeNotWindows('crashtracker', () => {
     it('should reconfigure the binding with refreshed tags when the identity-refresh channel fires', () => {
       crashtracker.start(config)
 
-      const refreshedConfig = { ...config, tags: { foo: 'baz' } }
+      const refreshedConfig = {
+        ...config,
+        tags: { foo: 'baz' },
+      }
       identityRefreshChannel.subscribe.firstCall.args[0](refreshedConfig)
 
       sinon.assert.called(binding.updateMetadata)

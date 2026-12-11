@@ -22,6 +22,7 @@ const cachedExecStub = sinon.stub().returns('')
 const {
   GIT_COMMIT_SHA,
   GIT_CHECKOUT_ROOT,
+  GIT_CHECKOUT_IS_CUSTOM,
   GIT_BRANCH,
   GIT_TAG,
   GIT_REPOSITORY_URL,
@@ -99,7 +100,9 @@ describe('git', () => {
     assert.notStrictEqual(metadata[GIT_REPOSITORY_URL], 'ciRepositoryUrl')
     sinon.assert.calledWith(cachedExecStub, 'git', ['remote', 'get-url', 'origin'])
     sinon.assert.calledWith(cachedExecStub, 'git',
-      ['show', '-s', '--no-show-signature', '--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI'])
+      ['show', '-s', '--no-show-signature', '--format=%H%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI'])
+    sinon.assert.neverCalledWith(cachedExecStub, 'git',
+      ['show', '-s', '--no-show-signature', '--format=%H%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B'])
     sinon.assert.neverCalledWith(cachedExecStub, 'git', ['show', '-s', '--no-show-signature', '--format=%B'])
     sinon.assert.neverCalledWith(cachedExecStub, 'git', ['rev-parse', 'HEAD'])
     sinon.assert.neverCalledWith(cachedExecStub, 'git', ['rev-parse', '--abbrev-ref', 'HEAD'])
@@ -164,14 +167,13 @@ describe('git', () => {
     cachedExecStub
       .onCall(0).returns('ciWorkspacePath')
       .onCall(1).returns(
-        ['git author', 'git.author@email.com', '2022-02-14T16:22:03-05:00',
-          'git committer', 'git.committer@email.com', '2022-02-14T16:23:03-05:00'].join('\0')
+        ['gitCommitSHA', 'git author', 'git.author@email.com', '2022-02-14T16:22:03-05:00',
+          'git committer', 'git.committer@email.com', '2022-02-14T16:23:03-05:00',
+          commitMessage].join('\0')
       )
-      .onCall(2).returns(commitMessage)
-      .onCall(3).returns('gitBranch')
-      .onCall(4).returns('gitCommitSHA')
-      .onCall(5).returns(false)
-      .onCall(6).returns(
+      .onCall(2).returns('gitBranch')
+      .onCall(3).returns(false)
+      .onCall(4).returns(
         ['headCommitSha', '2022-02-14T16:22:03-05:00', 'git head author', 'git.head.author@email.com',
           '2022-02-14T16:23:03-05:00', 'git head committer', 'git.head.committer@email.com',
           headCommitMessage].join('\0')
@@ -206,10 +208,10 @@ describe('git', () => {
       [GIT_CHECKOUT_ROOT]: 'ciWorkspacePath',
     })
 
-    sinon.assert.calledWith(cachedExecStub, 'git', ['show', '-s', '--no-show-signature', '--format=%B'])
     sinon.assert.calledWith(cachedExecStub, 'git',
-      ['show', '-s', '--no-show-signature', '--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI'])
-    sinon.assert.calledWith(cachedExecStub, 'git', ['rev-parse', 'HEAD'])
+      ['show', '-s', '--no-show-signature', '--format=%H%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B'])
+    sinon.assert.neverCalledWith(cachedExecStub, 'git', ['show', '-s', '--no-show-signature', '--format=%B'])
+    sinon.assert.neverCalledWith(cachedExecStub, 'git', ['rev-parse', 'HEAD'])
     sinon.assert.calledWith(cachedExecStub, 'git', ['rev-parse', '--abbrev-ref', 'HEAD'])
     sinon.assert.calledWith(cachedExecStub, 'git', ['rev-parse', '--show-toplevel'])
     sinon.assert.calledWith(cachedExecStub, 'git', ['remote', 'get-url', 'origin'])
@@ -347,7 +349,6 @@ describe('generatePackFilesForCommits', () => {
   const fakeDirectory = getFakeDirectory()
 
   beforeEach(() => {
-    sinon.stub(Math, 'random').returns('0.1234')
     tmpdirStub = sinon.stub(os, 'tmpdir').returns(fakeDirectory)
     sinon.stub(process, 'cwd').returns('cwd')
     const realStatSync = fs.statSync
@@ -362,32 +363,48 @@ describe('generatePackFilesForCommits', () => {
     sinon.restore()
   })
 
-  it('creates pack files in temporary path', () => {
-    const execFileSyncSpy = sinon.stub().returns(['commitSHA'])
+  it('creates pack files in temporary path without using git cache', () => {
+    const execFileSyncSpy = sinon.stub().returns(Buffer.from('commitSHA\n'))
+    const cachedExecSpy = sinon.stub()
+    const randomUUID = sinon.stub().returns('11111111-2222-4333-8444-555555555555')
 
     const { generatePackFilesForCommits } = proxyquire('../../../src/plugins/util/git',
       {
+        'node:child_process': {
+          execFileSync: execFileSyncSpy,
+        },
+        'node:crypto': {
+          randomUUID,
+        },
         './git-cache': {
-          cachedExec: execFileSyncSpy,
+          cachedExec: cachedExecSpy,
         },
       }
     )
 
-    const temporaryPath = path.join(fakeDirectory, '1234')
+    const temporaryPath = path.join(fakeDirectory, '11111111222243338444555555555555')
     const packFilesToUpload = generatePackFilesForCommits(['commitSHA'])
     assert.deepStrictEqual(packFilesToUpload, [`${temporaryPath}-commitSHA.pack`])
+    sinon.assert.calledOnce(execFileSyncSpy)
+    sinon.assert.notCalled(cachedExecSpy)
   })
 
-  it('creates pack files in cwd if the temporary path fails', () => {
-    const execFileSyncSpy = sinon.stub().onCall(0).throws().onCall(1).returns(['commitSHA'])
+  it('creates pack files in cwd with an exclusive prefix if the temporary path fails', () => {
+    const execFileSyncSpy = sinon.stub().onCall(0).throws().onCall(1).returns(Buffer.from('commitSHA\n'))
     const logError = sinon.spy()
+    const randomUUID = sinon.stub()
+      .onCall(0).returns('11111111-2222-4333-8444-555555555555')
+      .onCall(1).returns('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee')
 
-    const cwdPath = path.join('cwd', '1234')
+    const cwdPath = path.join('cwd', 'aaaaaaaabbbb4ccc8dddeeeeeeeeeeee')
 
     const { generatePackFilesForCommits } = proxyquire('../../../src/plugins/util/git',
       {
-        './git-cache': {
-          cachedExec: execFileSyncSpy,
+        'node:child_process': {
+          execFileSync: execFileSyncSpy,
+        },
+        'node:crypto': {
+          randomUUID,
         },
         '../../log': { error: logError },
       }
@@ -398,11 +415,29 @@ describe('generatePackFilesForCommits', () => {
     sinon.assert.notCalled(logError)
   })
 
+  it('generates distinct hyphen-free packfile prefixes for concurrent invocations', () => {
+    sinon.stub(Math, 'random').returns(0.1234)
+    const execFileSyncSpy = sinon.stub().returns(Buffer.from('commitSHA\n'))
+
+    const { generatePackFilesForCommits } = proxyquire('../../../src/plugins/util/git', {
+      'node:child_process': { execFileSync: execFileSyncSpy },
+    })
+
+    const first = generatePackFilesForCommits(['commitSHA'])
+    const second = generatePackFilesForCommits(['commitSHA'])
+
+    assert.strictEqual(first.length, 1)
+    assert.strictEqual(second.length, 1)
+    assert.notStrictEqual(first[0], second[0])
+    assert.strictEqual(path.basename(first[0]).split('-')[1], 'commitSHA.pack')
+    assert.strictEqual(path.basename(second[0]).split('-')[1], 'commitSHA.pack')
+  })
+
   it('reports an error when both packfile locations fail', () => {
     const error = new Error('Packfile creation failed')
     const logError = sinon.spy()
     const { generatePackFilesForCommits } = proxyquire('../../../src/plugins/util/git', {
-      './git-cache': { cachedExec: sinon.stub().throws(error) },
+      'node:child_process': { execFileSync: sinon.stub().throws(error) },
       '../../log': { error: logError },
     })
 
@@ -414,12 +449,12 @@ describe('generatePackFilesForCommits', () => {
     tmpdirStub.restore()
     statSyncStub.restore()
     sinon.stub(os, 'tmpdir').returns('; echo hey')
-    const execFileSyncSpy = sinon.stub().onCall(0).throws().onCall(1).returns(['commitSHA'])
+    const execFileSyncSpy = sinon.stub().onCall(0).throws().onCall(1).returns(Buffer.from('commitSHA\n'))
 
     const { generatePackFilesForCommits } = proxyquire('../../../src/plugins/util/git',
       {
-        './git-cache': {
-          cachedExec: execFileSyncSpy,
+        'node:child_process': {
+          execFileSync: execFileSyncSpy,
         },
       }
     )
@@ -804,6 +839,7 @@ describe('getGitRemoteName', () => {
       .onCall(0).returns('upstream\norigin')
       .onCall(1).throws()
       .onCall(2).throws()
+      .onCall(3).throws()
 
     const { getGitRemoteName } = proxyquire('../../../src/plugins/util/git',
       {
@@ -864,7 +900,7 @@ describe('getGitRemoteName', () => {
     })
   }
 
-  it('reports an error when the remote-list fallback also fails', () => {
+  it('reports an error when the remote-list lookup fails', () => {
     const error = new Error('Git is unavailable')
     const logError = sinon.spy()
     cachedExecStub.throws(error)
@@ -878,21 +914,24 @@ describe('getGitRemoteName', () => {
     sinon.assert.calledOnceWithExactly(logError, 'Git plugin error executing command', error)
   })
 
-  it('returns origin when no remotes are available', () => {
-    cachedExecStub.onCall(0).returns('')
+  for (const emptyRemotes of ['', '\n']) {
+    it(`returns origin when no remotes are available (${JSON.stringify(emptyRemotes)})`, () => {
+      cachedExecStub.onCall(0).returns(emptyRemotes)
 
-    const { getGitRemoteName } = proxyquire('../../../src/plugins/util/git',
-      {
-        'node:child_process': { execFileSync: cachedExecStub },
-        './git-cache': {
-          cachedExec: cachedExecStub,
-        },
-      }
-    )
+      const { getGitRemoteName } = proxyquire('../../../src/plugins/util/git',
+        {
+          'node:child_process': { execFileSync: cachedExecStub },
+          './git-cache': {
+            cachedExec: cachedExecStub,
+          },
+        }
+      )
 
-    const remoteName = getGitRemoteName()
-    assert.strictEqual(remoteName, 'origin')
-  })
+      const remoteName = getGitRemoteName()
+      assert.strictEqual(remoteName, 'origin')
+      sinon.assert.calledOnce(cachedExecStub)
+    })
+  }
 })
 
 describe('getSourceBranch', () => {
@@ -2431,7 +2470,13 @@ current
         const before = listGitObjects()
         assert.ok(!before.includes(baseTree + ' tree'))
         const gitUtils = getGitUtils(false)
+        let verifiedPack
         const requests = sinon.stub().callsFake((data, options, callback) => {
+          if (options.path.endsWith('/packfile')) {
+            const index = fs.readdirSync(directory).find(name => name.endsWith('.idx'))
+            assert.ok(index)
+            verifiedPack = git(checkout, ['verify-pack', '-v', path.join(directory, index)])
+          }
           callback(null, options.path.endsWith('/search_commits') ? JSON.stringify({ data: [] }) : '', 200)
         })
         const { sendGitMetadata } = proxyquire('../../../src/ci-visibility/exporters/git/git_metadata', {
@@ -2452,16 +2497,18 @@ current
         if (recoveryEnabled) {
           assert.strictEqual(error, null)
           sinon.assert.calledTwice(requests)
-          const index = fs.readdirSync(directory).find(name => name.endsWith('.idx'))
-          assert.ok(index)
-          const pack = git(checkout, ['verify-pack', '-v', path.join(directory, index)])
-          assert.match(pack, new RegExp('^' + selected + ' commit', 'm'))
-          assert.match(pack, new RegExp('^' + headTree + ' tree', 'm'))
+          assert.ok(verifiedPack)
+          assert.match(verifiedPack, new RegExp('^' + selected + ' commit', 'm'))
+          assert.match(verifiedPack, new RegExp('^' + headTree + ' tree', 'm'))
           if (recent) {
-            assert.match(pack, new RegExp('^' + parent + ' commit', 'm'))
-            assert.match(pack, new RegExp('^' + baseTree + ' tree', 'm'))
+            assert.match(verifiedPack, new RegExp('^' + parent + ' commit', 'm'))
+            assert.match(verifiedPack, new RegExp('^' + baseTree + ' tree', 'm'))
           }
-          assert.doesNotMatch(pack, /^[0-9a-f]+ blob /m)
+          assert.doesNotMatch(verifiedPack, /^[0-9a-f]+ blob /m)
+          assert.strictEqual(
+            fs.readdirSync(directory).some(name => name.endsWith('.idx') || name.endsWith('.pack')),
+            false
+          )
           const hydration = cachedExecSpy.getCalls().filter(call =>
             call.args[1][0] === 'rev-list' && call.args[1].includes('--objects') &&
             call.args[2]?.env?.GIT_ALLOW_PROTOCOL !== '')
@@ -3083,4 +3130,184 @@ hello
       }
     })
   }
+
+  it('preserves checkout identity metadata when HEAD commit message overflows execFileSync maxBuffer', () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dd-trace-git-large-msg-')))
+    const originalCwd = process.cwd()
+    const logError = sinon.spy()
+
+    try {
+      const workspacePath = path.join(directory, 'workspace')
+      const repoPath = path.join(directory, 'custom-checkout')
+      fs.mkdirSync(workspacePath, { recursive: true })
+      execFileSync('git', ['init', '-b', 'main', repoPath], { stdio: 'pipe' })
+      execFileSync('git', ['remote', 'add', 'origin', 'https://example.com/org/repo.git'], {
+        cwd: repoPath,
+        stdio: 'pipe',
+      })
+      const largeMessage = `oversized commit\n\n${'x'.repeat(2 * 1024 * 1024)}`
+      execFileSync('git', ['fast-import', '--quiet'], {
+        cwd: repoPath,
+        stdio: 'pipe',
+        input: `commit refs/heads/main
+mark :1
+author Repo Author <author@example.com> 1700000000 +0000
+committer Repo Committer <committer@example.com> 1700000001 +0000
+data ${Buffer.byteLength(largeMessage)}
+${largeMessage}
+M 100644 inline README.md
+data 5
+hello
+`,
+      })
+      execFileSync('git', ['reset', '--hard', '--quiet', 'HEAD'], { cwd: repoPath, stdio: 'pipe' })
+      const commitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoPath, stdio: 'pipe' }).toString().trim()
+      const expectedAuthorDate = execFileSync('git', ['show', '-s', '--format=%aI', 'HEAD'], {
+        cwd: repoPath,
+        stdio: 'pipe',
+      }).toString().trim()
+      const expectedCommitterDate = execFileSync('git', ['show', '-s', '--format=%cI', 'HEAD'], {
+        cwd: repoPath,
+        stdio: 'pipe',
+      }).toString().trim()
+      const expectedRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+        cwd: repoPath,
+        stdio: 'pipe',
+      }).toString().trim()
+
+      process.chdir(repoPath)
+
+      const realGitUtils = proxyquire('../../../src/plugins/util/git', {
+        '../../log': { error: logError, debug: sinon.spy(), warn: sinon.spy() },
+      })
+
+      const localMetadata = realGitUtils.getGitMetadata({})
+      assert.strictEqual(localMetadata[GIT_COMMIT_SHA], commitSha)
+      assert.strictEqual(localMetadata[GIT_BRANCH], 'main')
+      assert.strictEqual(localMetadata[GIT_COMMIT_MESSAGE], '')
+      assert.strictEqual(localMetadata[GIT_COMMIT_AUTHOR_NAME], 'Repo Author')
+      assert.strictEqual(localMetadata[GIT_COMMIT_AUTHOR_EMAIL], 'author@example.com')
+      assert.strictEqual(localMetadata[GIT_COMMIT_AUTHOR_DATE], expectedAuthorDate)
+      assert.strictEqual(localMetadata[GIT_COMMIT_COMMITTER_NAME], 'Repo Committer')
+      assert.strictEqual(localMetadata[GIT_COMMIT_COMMITTER_EMAIL], 'committer@example.com')
+      assert.strictEqual(localMetadata[GIT_COMMIT_COMMITTER_DATE], expectedCommitterDate)
+      assert.strictEqual(localMetadata[GIT_REPOSITORY_URL], 'https://example.com/org/repo.git')
+      assert.strictEqual(localMetadata[GIT_CHECKOUT_ROOT], expectedRoot)
+      sinon.assert.calledOnce(logError)
+      assert.strictEqual(logError.firstCall.args[1].code, 'ENOBUFS')
+
+      logError.resetHistory()
+      const withCiMessage = realGitUtils.getGitMetadata({ commitMessage: 'ci message' })
+      assert.strictEqual(withCiMessage[GIT_COMMIT_SHA], commitSha)
+      assert.strictEqual(withCiMessage[GIT_COMMIT_MESSAGE], 'ci message')
+      assert.strictEqual(withCiMessage[GIT_COMMIT_AUTHOR_NAME], 'Repo Author')
+      assert.strictEqual(withCiMessage[GIT_COMMIT_COMMITTER_DATE], expectedCommitterDate)
+      sinon.assert.notCalled(logError)
+
+      const providerSha = 'a'.repeat(40)
+      assert.notStrictEqual(providerSha, commitSha)
+      const { getTestEnvironmentMetadata } = proxyquire('../../../src/plugins/util/test', {
+        './ci': proxyquire('../../../src/plugins/util/ci', {
+          '../../config/helper': {
+            getEnvironmentVariables: () => ({
+              GITHUB_ACTIONS: 'true',
+              GITHUB_SHA: providerSha,
+              GITHUB_REF: 'refs/heads/provider-branch',
+              GITHUB_REPOSITORY: 'example/provider',
+              GITHUB_SERVER_URL: 'https://github.com',
+              GITHUB_WORKSPACE: workspacePath,
+            }),
+          },
+        }),
+        './git': realGitUtils,
+        './user-provided-git': { getUserProviderGitMetadata: () => ({}) },
+      })
+      const envMetadata = getTestEnvironmentMetadata('mocha')
+      assert.strictEqual(envMetadata[GIT_COMMIT_SHA], commitSha)
+      assert.strictEqual(envMetadata[GIT_CHECKOUT_IS_CUSTOM], 'true')
+      assert.strictEqual(envMetadata[GIT_COMMIT_AUTHOR_NAME], 'Repo Author')
+      assert.strictEqual(envMetadata[GIT_COMMIT_COMMITTER_DATE], expectedCommitterDate)
+    } finally {
+      process.chdir(originalCwd)
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves PR head identity metadata without fetching when headCommitSha message overflows maxBuffer', () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dd-trace-git-large-pr-head-')))
+    const originalCwd = process.cwd()
+    const logError = sinon.spy()
+
+    try {
+      const repoPath = path.join(directory, 'repo')
+      execFileSync('git', ['init', '-b', 'main', repoPath], { stdio: 'pipe' })
+      execFileSync('git', ['remote', 'add', 'origin', 'https://example.com/org/repo.git'], {
+        cwd: repoPath,
+        stdio: 'pipe',
+      })
+      const largeHeadMessage = `oversized PR head\n\n${'y'.repeat(2 * 1024 * 1024)}`
+      execFileSync('git', ['fast-import', '--quiet'], {
+        cwd: repoPath,
+        stdio: 'pipe',
+        input: `commit refs/heads/main
+mark :1
+author Base Author <base@example.com> 1700000000 +0000
+committer Base Committer <base-committer@example.com> 1700000001 +0000
+data 12
+base commit
+M 100644 inline README.md
+data 5
+base
+
+commit refs/heads/pr-head
+mark :2
+author PR Author <pr-author@example.com> 1700000100 +0000
+committer PR Committer <pr-committer@example.com> 1700000101 +0000
+data ${Buffer.byteLength(largeHeadMessage)}
+${largeHeadMessage}
+from :1
+M 100644 inline README.md
+data 8
+pr-head
+`,
+      })
+      execFileSync('git', ['reset', '--hard', '--quiet', 'main'], { cwd: repoPath, stdio: 'pipe' })
+      const prHeadSha = execFileSync('git', ['rev-parse', 'pr-head'], { cwd: repoPath, stdio: 'pipe' })
+        .toString()
+        .trim()
+      const expectedAuthorDate = execFileSync('git', ['show', '-s', '--format=%aI', prHeadSha], {
+        cwd: repoPath,
+        stdio: 'pipe',
+      }).toString().trim()
+      const expectedCommitterDate = execFileSync('git', ['show', '-s', '--format=%cI', prHeadSha], {
+        cwd: repoPath,
+        stdio: 'pipe',
+      }).toString().trim()
+
+      process.chdir(repoPath)
+
+      const execSpy = sinon.spy(execFileSync)
+      const realGitUtils = proxyquire('../../../src/plugins/util/git', {
+        'node:child_process': { execFileSync: execSpy },
+        '../../log': { error: logError, debug: sinon.spy(), warn: sinon.spy() },
+      })
+
+      const metadata = realGitUtils.getGitMetadata({ headCommitSha: prHeadSha })
+      assert.strictEqual(metadata[GIT_COMMIT_HEAD_AUTHOR_NAME], 'PR Author')
+      assert.strictEqual(metadata[GIT_COMMIT_HEAD_AUTHOR_EMAIL], 'pr-author@example.com')
+      assert.strictEqual(metadata[GIT_COMMIT_HEAD_AUTHOR_DATE], expectedAuthorDate)
+      assert.strictEqual(metadata[GIT_COMMIT_HEAD_COMMITTER_NAME], 'PR Committer')
+      assert.strictEqual(metadata[GIT_COMMIT_HEAD_COMMITTER_EMAIL], 'pr-committer@example.com')
+      assert.strictEqual(metadata[GIT_COMMIT_HEAD_COMMITTER_DATE], expectedCommitterDate)
+      assert.strictEqual(metadata[GIT_COMMIT_HEAD_MESSAGE], '')
+
+      const fetchCalls = execSpy.getCalls().filter(call => call.args[1]?.[0] === 'fetch')
+      assert.strictEqual(fetchCalls.length, 0)
+      sinon.assert.calledOnce(logError)
+      assert.strictEqual(logError.firstCall.args[1].code, 'ENOBUFS')
+    } finally {
+      process.chdir(originalCwd)
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
 })

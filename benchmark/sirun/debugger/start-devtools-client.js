@@ -74,25 +74,18 @@ const breakpoint = { sourceFile, line }
 // WARNING: Keep this fixture aligned with dd-trace's default config, apart from benchmark-specific overrides.
 const captureTimeoutMs = Number(process.env.DD_DYNAMIC_INSTRUMENTATION_CAPTURE_TIMEOUT_MS || '1000')
 const evaluationTimeoutMs = Number(process.env.DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS || '50')
-const redactedIdentifiers = []
-const redactionExcludedIdentifiers = []
+const url = new URL('http://127.0.0.1:8126')
 const config = {
   DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED: false,
   DD_TRACE_GIT_METADATA_ENABLED: false,
   debug: false,
   dynamicInstrumentation: {
-    captureTimeoutMs,
     DD_DYNAMIC_INSTRUMENTATION_CAPTURE_TIMEOUT_MS: captureTimeoutMs,
-    enabled: true,
     DD_DYNAMIC_INSTRUMENTATION_ENABLED: true,
     DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS: evaluationTimeoutMs,
-    probeFile: undefined,
     DD_DYNAMIC_INSTRUMENTATION_PROBE_FILE: undefined,
-    redactedIdentifiers,
-    DD_DYNAMIC_INSTRUMENTATION_REDACTED_IDENTIFIERS: redactedIdentifiers,
-    redactionExcludedIdentifiers,
-    DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: redactionExcludedIdentifiers,
-    uploadIntervalSeconds: 1,
+    DD_DYNAMIC_INSTRUMENTATION_REDACTED_IDENTIFIERS: [],
+    DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: [],
     DD_DYNAMIC_INSTRUMENTATION_UPLOAD_INTERVAL_SECONDS: 1,
   },
   env: undefined,
@@ -101,7 +94,8 @@ const config = {
   port: 8126,
   service: 'debugger-benchmark',
   tags: { 'runtime-id': 'debugger-benchmark' },
-  url: new URL('http://127.0.0.1:8126'),
+  agent: { DD_TRACE_AGENT_URL: url },
+  url,
   version: undefined,
 }
 

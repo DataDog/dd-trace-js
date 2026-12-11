@@ -23,6 +23,8 @@ const id = require('../id')
 const { OS_VERSION, OS_PLATFORM, OS_ARCHITECTURE, RUNTIME_NAME, RUNTIME_VERSION } = require('./util/env')
 const {
   CI_PROVIDER_NAME,
+  CI_JOB_ID,
+  CI_JOB_URL,
   GIT_REPOSITORY_URL,
   GIT_CHECKOUT_ROOT,
   GIT_CHECKOUT_IS_CUSTOM,
@@ -58,7 +60,7 @@ const {
   getTestSessionName,
   getCodeOwnersFileEntries,
   getTestParentSpan,
-  getTestCommonTags,
+  assignTestCommonTags,
   getCodeOwnersForFilename,
   TEST_CODE_OWNERS,
   CI_APP_ORIGIN,
@@ -93,6 +95,7 @@ const {
   DI_DEBUG_ERROR_LINE_SUFFIX,
   getLibraryCapabilitiesTags: getDefaultLibraryCapabilitiesTags,
   getModifiedFilesForCheckout,
+  assignSessionRequestErrorTags,
   getSessionRequestErrorTags,
   DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS,
   DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS,
@@ -148,6 +151,7 @@ const TEST_FRAMEWORKS_TO_SKIP_GIT_METADATA_EXTRACTION = new Set([
   'jest',
   'mocha',
   'cucumber',
+  'playwright',
 ])
 
 function withTimeout (promise, timeoutMs) {
@@ -176,21 +180,6 @@ function setItrSkippingEnabledTagFromLibraryConfig (plugin, frameworkVersion) {
   const skippingEnabled = plugin.libraryConfig.isSuitesSkippingEnabled ? 'true' : 'false'
   plugin.testSessionSpan.setTag(TEST_ITR_SKIPPING_ENABLED, skippingEnabled)
   plugin.testModuleSpan.setTag(TEST_ITR_SKIPPING_ENABLED, skippingEnabled)
-}
-
-function getTestSuiteLevelVisibilityTags (testSuiteSpan, testFramework) {
-  const testSuiteSpanContext = testSuiteSpan.context()
-
-  const suiteTags = {
-    [TEST_SUITE_ID]: testSuiteSpanContext.toSpanId(),
-    [TEST_SESSION_ID]: testSuiteSpanContext.toTraceId(),
-    [TEST_MODULE]: testFramework,
-  }
-
-  if (testSuiteSpanContext._parentId) {
-    suiteTags[TEST_MODULE_ID] = testSuiteSpanContext._parentId.toString(10)
-  }
-  return suiteTags
 }
 
 /**
@@ -235,6 +224,12 @@ function getNonDependencySnapshotStackFrames (snapshot, repositoryRoot) {
 }
 
 module.exports = class CiPlugin extends Plugin {
+  #telemetryCache
+  #cachedPluginId
+  #pluginSpanPrefix
+  #testSpanName
+  #testSuiteSpanName
+
   constructor (...args) {
     super(...args)
 
@@ -291,6 +286,7 @@ module.exports = class CiPlugin extends Plugin {
         }
         this.tracer._exporter.addMetadataTags(metadataTags)
         onDone({
+          codeOwnersEntries: this.codeOwnersEntries,
           err,
           isTestDynamicInstrumentationEnabled: this.config.isTestDynamicInstrumentationEnabled,
           libraryConfig: effectiveLibraryConfig,
@@ -449,11 +445,18 @@ module.exports = class CiPlugin extends Plugin {
       return ctx.currentStore
     })
 
-    this.addSub(`ci:${this.constructor.id}:test-management-tests`, ({ onDone }) => {
+    this.addSub(`ci:${this.constructor.id}:test-management-tests`, ({
+      onDone,
+      testManagementModule = this.constructor.testManagementModule,
+    }) => {
       if (!this.tracer._exporter?.getTestManagementTests) {
         return onDone({ err: new Error('Test optimization was not initialized correctly') })
       }
-      this.tracer._exporter.getTestManagementTests(this.testConfiguration, (err, testManagementTests) => {
+      const testConfiguration = {
+        ...this.testConfiguration,
+        testManagementModule,
+      }
+      this.tracer._exporter.getTestManagementTests(testConfiguration, (err, testManagementTests) => {
         if (err) {
           log.error('Test management tests could not be fetched', err)
           this._addRequestErrorTag(DD_CI_LIBRARY_CONFIGURATION_ERROR_TEST_MANAGEMENT_TESTS, err)
@@ -528,35 +531,56 @@ module.exports = class CiPlugin extends Plugin {
     })
   }
 
+  #ensureSpanNames () {
+    const pluginId = this.constructor.id
+    if (this.#cachedPluginId !== pluginId) {
+      this.#cachedPluginId = pluginId
+      this.#pluginSpanPrefix = `${pluginId}.`
+      this.#testSpanName = `${pluginId}.test`
+      this.#testSuiteSpanName = `${pluginId}.test_suite`
+    }
+  }
+
   get telemetry () {
     const testFramework = this.testFramework || this.constructor.id
     const exporter = this.tracer?._exporter
-    const isSupportedWorker = exporter && typeof exporter.exportTelemetry === 'function'
-    const ciProviderName = this.ciProviderName
+    const workerExporter = exporter && typeof exporter.exportTelemetry === 'function' ? exporter : undefined
+    const isUnsupportedCIProvider = !this.ciProviderName
 
-    if (isSupportedWorker) {
+    const cache = this.#telemetryCache
+    if (
+      cache &&
+      cache.testFramework === testFramework &&
+      cache.workerExporter === workerExporter &&
+      cache.isUnsupportedCIProvider === isUnsupportedCIProvider
+    ) {
+      return cache.facade
+    }
+
+    let facade
+    if (workerExporter) {
       // In supported worker: send telemetry events to main process
-      return {
-        ciVisEvent: function (name, testLevel, tags = {}) {
-          exporter.exportTelemetry({
+      facade = {
+        ciVisEvent (name, testLevel, tags = {}) {
+          workerExporter.exportTelemetry({
             type: 'ciVisEvent',
             name,
             testLevel,
             testFramework,
-            isUnsupportedCIProvider: !ciProviderName,
+            isUnsupportedCIProvider,
             tags,
           })
         },
-        count: function (name, tags, value = 1) {
-          exporter.exportTelemetry({
+        count (name, tags, value = 1) {
+          workerExporter.exportTelemetry({
             type: 'count',
             name,
             tags,
             value,
           })
         },
-        distribution: function (name, tags, measure) {
-          exporter.exportTelemetry({
+        distribution (name, tags, measure) {
+          workerExporter.exportTelemetry({
             type: 'distribution',
             name,
             tags,
@@ -564,25 +588,33 @@ module.exports = class CiPlugin extends Plugin {
           })
         },
       }
+    } else {
+      // In main process or unsupported worker: execute telemetry directly
+      facade = {
+        ciVisEvent (name, testLevel, tags = {}) {
+          incrementCountMetric(name, {
+            testLevel,
+            testFramework,
+            isUnsupportedCIProvider,
+            ...tags,
+          })
+        },
+        count (name, tags, value = 1) {
+          incrementCountMetric(name, tags, value)
+        },
+        distribution (name, tags, measure) {
+          distributionMetric(name, tags, measure)
+        },
+      }
     }
 
-    // In main process or unsupported worker: execute telemetry directly
-    return {
-      ciVisEvent: function (name, testLevel, tags = {}) {
-        incrementCountMetric(name, {
-          testLevel,
-          testFramework,
-          isUnsupportedCIProvider: !ciProviderName,
-          ...tags,
-        })
-      },
-      count: function (name, tags, value = 1) {
-        incrementCountMetric(name, tags, value)
-      },
-      distribution: function (name, tags, measure) {
-        distributionMetric(name, tags, measure)
-      },
+    this.#telemetryCache = {
+      facade,
+      testFramework,
+      workerExporter,
+      isUnsupportedCIProvider,
     }
+    return facade
   }
 
   /**
@@ -674,39 +706,79 @@ module.exports = class CiPlugin extends Plugin {
   }
 
   /**
+   * Replaces worker repository and CI checkout metadata with the coordinator's values.
+   *
+   * @param {Record<string, unknown>} meta - Encoded worker span meta map.
+   * @param {string[]} [envMetadataKeys] - Precomputed keys of `this.testEnvironmentMetadata`.
+   */
+  _applyCoordinatorRepositoryMetadata (meta, envMetadataKeys) {
+    const envMetadata = this.testEnvironmentMetadata
+    // Replace worker repository metadata, including fields omitted by the coordinator,
+    // without unconditionally deleting keys (which forces `meta` into V8 dictionary mode).
+    for (let i = 0; i < REPOSITORY_METADATA_KEYS.length; i++) {
+      const key = REPOSITORY_METADATA_KEYS[i]
+      if (Object.hasOwn(meta, key) && !Object.hasOwn(envMetadata, key)) {
+        delete meta[key]
+      }
+    }
+    const keys = envMetadataKeys ?? Object.keys(envMetadata)
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]
+      // CAREFUL: this bypasses the metadata/metrics distinction
+      // Be careful not to pass numbers in `meta`
+      if (
+        key.startsWith('git.') ||
+        key === CI_WORKSPACE_PATH ||
+        key === CI_GIT_MERGE_COMMIT_SHA ||
+        key === CI_JOB_ID ||
+        key === CI_JOB_URL
+      ) {
+        meta[key] = envMetadata[key]
+      }
+    }
+  }
+
+  /**
    * Normalizes worker trace identifiers and adds process-level metadata before exporting or buffering.
    *
    * @param {object[]} trace - Worker trace spans decoded from the worker payload.
    */
   _prepareWorkerTrace (trace) {
-    for (const span of trace) {
+    this.#ensureSpanNames()
+    const pluginPrefix = this.#pluginSpanPrefix
+    const testSpanName = this.#testSpanName
+    const testSuiteSpanName = this.#testSuiteSpanName
+    const sessionTags = this.testSessionSpan?.context()?.getTags?.()
+    const hasSessionTags = Boolean(sessionTags && typeof sessionTags === 'object')
+    const itrSkippingEnabled = hasSessionTags ? sessionTags[TEST_ITR_SKIPPING_ENABLED] : undefined
+    const envMetadata = this.testEnvironmentMetadata
+    let envMetadataKeys
+
+    for (let i = 0; i < trace.length; i++) {
+      const span = trace[i]
       span.span_id = id(span.span_id)
       span.trace_id = id(span.trace_id)
       span.parent_id = id(span.parent_id)
 
-      if (span.name?.startsWith(`${this.constructor.id}.`)) {
-        span.meta[TEST_IS_TEST_FRAMEWORK_WORKER] = 'true'
-        if (span.name === `${this.constructor.id}.test` || span.name === `${this.constructor.id}.test_suite`) {
-          Object.assign(span.meta, getSessionItrSkippingEnabledTags(this.testSessionSpan))
+      const spanName = span.name
+      const meta = span.meta
+
+      if (spanName?.startsWith(pluginPrefix)) {
+        meta[TEST_IS_TEST_FRAMEWORK_WORKER] = 'true'
+        if (itrSkippingEnabled !== undefined && (spanName === testSpanName || spanName === testSuiteSpanName)) {
+          meta[TEST_ITR_SKIPPING_ENABLED] = itrSkippingEnabled
         }
-        // Replace worker repository metadata, including fields omitted by the coordinator.
-        for (const key of REPOSITORY_METADATA_KEYS) {
-          delete span.meta[key]
-        }
-        for (const key of Object.keys(this.testEnvironmentMetadata)) {
-          // CAREFUL: this bypasses the metadata/metrics distinction
-          // Be careful not to pass numbers in `meta`
-          if (key.startsWith('git.') || key === CI_WORKSPACE_PATH || key === CI_GIT_MERGE_COMMIT_SHA) {
-            span.meta[key] = this.testEnvironmentMetadata[key]
-          }
-        }
+        envMetadataKeys ??= Object.keys(envMetadata)
+        this._applyCoordinatorRepositoryMetadata(meta, envMetadataKeys)
       }
 
       // Jest and Vitest worker test spans are serialized in the worker and may not include
       // request error tags; add them from the session span in the main process.
-      if ((span.name === 'jest.test' || span.name === 'vitest.test' || span.name === 'vitest.test_suite') &&
-          this.testSessionSpan) {
-        Object.assign(span.meta, getSessionRequestErrorTags(this.testSessionSpan))
+      if (
+        hasSessionTags &&
+        (spanName === 'jest.test' || spanName === 'vitest.test' || spanName === 'vitest.test_suite')
+      ) {
+        assignSessionRequestErrorTags(meta, sessionTags)
       }
     }
   }
@@ -718,37 +790,47 @@ module.exports = class CiPlugin extends Plugin {
    * @returns {string|undefined} Missing test suite name, if the trace cannot be exported yet.
    */
   _addSuiteTagsToWorkerTrace (trace) {
-    for (const span of trace) {
+    let sessionTags
+    let hasLoadedSessionTags = false
+
+    for (let i = 0; i < trace.length; i++) {
+      const span = trace[i]
       // Only test hooks run in Cucumber and Mocha workers, so the test events do not have the
       // test session, test module and test suite ids. We have to update them in the main process.
       if (span.name !== 'cucumber.test' && span.name !== 'mocha.test') continue
 
       const testFramework = this.testFramework || this.constructor.id
-      span.meta[TEST_FRAMEWORK] = testFramework
-      span.meta[TEST_MODULE] = testFramework
+      const meta = span.meta
+      meta[TEST_FRAMEWORK] = testFramework
+      meta[TEST_MODULE] = testFramework
       const testType = this.testSessionSpan?.context().getTag(TEST_TYPE)
       if (testType) {
-        span.meta[TEST_TYPE] = testType
+        meta[TEST_TYPE] = testType
       }
       if (this.frameworkVersion) {
-        span.meta[TEST_FRAMEWORK_VERSION] = this.frameworkVersion
+        meta[TEST_FRAMEWORK_VERSION] = this.frameworkVersion
       }
       if (this.testFrameworkAdapter) {
-        span.meta[TEST_FRAMEWORK_ADAPTER] = this.testFrameworkAdapter
+        meta[TEST_FRAMEWORK_ADAPTER] = this.testFrameworkAdapter
       }
 
-      const testSuite = span.meta[TEST_SUITE]
+      const testSuite = meta[TEST_SUITE]
       const testSuiteExecutionId = this._workerTraceExecutionIds.get(trace)
       const testSuiteKey = getTestSuiteExecutionKey(testSuite, testSuiteExecutionId)
       const testSuiteSpan = this._testSuiteSpansByTestSuite.get(testSuiteKey)
       if (!testSuiteSpan) return testSuiteKey
 
-      const testSuiteTags = getTestSuiteLevelVisibilityTags(testSuiteSpan, testFramework)
-      span.meta = {
-        ...span.meta,
-        ...testSuiteTags,
-        ...getSessionRequestErrorTags(this.testSessionSpan),
+      const testSuiteSpanContext = testSuiteSpan.context()
+      meta[TEST_SUITE_ID] = testSuiteSpanContext.toSpanId()
+      meta[TEST_SESSION_ID] = testSuiteSpanContext.toTraceId()
+      if (testSuiteSpanContext._parentId) {
+        meta[TEST_MODULE_ID] = testSuiteSpanContext._parentId.toString(10)
       }
+      if (!hasLoadedSessionTags) {
+        sessionTags = this.testSessionSpan?.context()?.getTags?.()
+        hasLoadedSessionTags = true
+      }
+      assignSessionRequestErrorTags(meta, sessionTags)
     }
     this._workerTraceExecutionIds.delete(trace)
   }
@@ -844,8 +926,8 @@ module.exports = class CiPlugin extends Plugin {
     const workerTestFramework = WORKER_EXPORTER_TO_TEST_FRAMEWORK[exporter]
     this.shouldSkipGitMetadataExtraction = workerTestFramework &&
       TEST_FRAMEWORKS_TO_SKIP_GIT_METADATA_EXTRACTION.has(workerTestFramework)
-    const shouldDeferCodeOwnersEntries = workerTestFramework === 'vitest'
-    const shouldDeferRepositoryRoot = workerTestFramework === 'vitest'
+    const shouldDeferCodeOwnersEntries = Boolean(workerTestFramework)
+    const shouldDeferRepositoryRoot = Boolean(workerTestFramework)
 
     this.testEnvironmentMetadata = getTestEnvironmentMetadata(
       this.constructor.id,
@@ -915,64 +997,67 @@ module.exports = class CiPlugin extends Plugin {
     return codeOwners
   }
 
-  startTestSpan (testName, testSuite, testSuiteSpan, extraTags = {}, testExecutionId, startTime) {
+  startTestSpan (
+    testName,
+    testSuite,
+    testSuiteSpan,
+    extraTags,
+    testExecutionId,
+    startTime,
+    { skipCreatedTelemetry = false } = {}
+  ) {
+    this.#ensureSpanNames()
     const childOf = getTestParentSpan(this.tracer, testExecutionId)
+    const pluginId = this.constructor.id
+    const testFramework = this.testFramework || pluginId
 
-    let testTags = {
-      ...getTestCommonTags(
-        testName,
-        testSuite,
-        this.frameworkVersion,
-        this.testFramework || this.constructor.id
-      ),
-      [COMPONENT]: this.constructor.id,
-      ...extraTags,
+    const tags = { ...this.testEnvironmentMetadata }
+    assignTestCommonTags(tags, testName, testSuite, this.frameworkVersion, testFramework)
+    tags[COMPONENT] = pluginId
+    if (extraTags) {
+      Object.assign(tags, extraTags)
     }
     if (this.testFrameworkAdapter) {
-      testTags[TEST_FRAMEWORK_ADAPTER] = this.testFrameworkAdapter
+      tags[TEST_FRAMEWORK_ADAPTER] = this.testFrameworkAdapter
     }
 
-    const codeOwners = this.getCodeOwners(testTags)
+    const codeOwners = this.getCodeOwners(tags)
     if (codeOwners) {
-      testTags[TEST_CODE_OWNERS] = codeOwners
+      tags[TEST_CODE_OWNERS] = codeOwners
     }
 
+    const sessionTags = this.testSessionSpan?.context()?.getTags?.()
     if (testSuiteSpan) {
+      const suiteContext = testSuiteSpan.context()
       // This is a hack to get good time resolution on test events, while keeping
       // the test event as the root span of its trace.
-      childOf._trace.startTime = testSuiteSpan.context()._trace.startTime
-      childOf._trace.ticks = testSuiteSpan.context()._trace.ticks
+      childOf._trace.startTime = suiteContext._trace.startTime
+      childOf._trace.ticks = suiteContext._trace.ticks
 
-      const suiteTags = {
-        [TEST_SUITE_ID]: testSuiteSpan.context().toSpanId(),
-        [TEST_SESSION_ID]: testSuiteSpan.context().toTraceId(),
-        [TEST_COMMAND]: testSuiteSpan.context().getTag(TEST_COMMAND),
-        [TEST_MODULE]: this.testFramework || this.constructor.id,
-        ...getSessionRequestErrorTags(this.testSessionSpan),
-      }
-      if (testSuiteSpan.context()._parentId) {
-        suiteTags[TEST_MODULE_ID] = testSuiteSpan.context()._parentId.toString(10)
-      }
-
-      testTags = {
-        ...testTags,
-        ...suiteTags,
+      tags[TEST_SUITE_ID] = suiteContext.toSpanId()
+      tags[TEST_SESSION_ID] = suiteContext.toTraceId()
+      tags[TEST_COMMAND] = suiteContext.getTag(TEST_COMMAND)
+      tags[TEST_MODULE] = testFramework
+      assignSessionRequestErrorTags(tags, sessionTags)
+      if (suiteContext._parentId) {
+        tags[TEST_MODULE_ID] = suiteContext._parentId.toString(10)
       }
     }
 
-    Object.assign(testTags, getSessionItrSkippingEnabledTags(this.testSessionSpan))
+    if (sessionTags && typeof sessionTags === 'object' && sessionTags[TEST_ITR_SKIPPING_ENABLED] !== undefined) {
+      tags[TEST_ITR_SKIPPING_ENABLED] = sessionTags[TEST_ITR_SKIPPING_ENABLED]
+    }
 
-    this.telemetry.ciVisEvent(TELEMETRY_EVENT_CREATED, 'test', { hasCodeOwners: !!codeOwners })
+    if (!skipCreatedTelemetry) {
+      this.telemetry.ciVisEvent(TELEMETRY_EVENT_CREATED, 'test', { hasCodeOwners: !!codeOwners })
+    }
 
     const testSpan = this.tracer
-      .startSpan(`${this.constructor.id}.test`, {
+      .startSpan(this.#testSpanName, {
         childOf,
         startTime,
-        tags: {
-          ...this.testEnvironmentMetadata,
-          ...testTags,
-        },
-        integrationName: this.constructor.id,
+        tags,
+        integrationName: pluginId,
       })
 
     testSpan.context()._trace.origin = CI_APP_ORIGIN

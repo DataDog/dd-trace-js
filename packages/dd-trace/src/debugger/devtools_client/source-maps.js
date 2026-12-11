@@ -1,46 +1,111 @@
 'use strict'
 
-const { join, dirname } = require('path')
+const { dirname, resolve } = require('path')
 const { readFileSync } = require('fs')
 const { readFile } = require('fs/promises')
+const { fileURLToPath } = require('node:url')
 const { SourceMapConsumer } = require('../../../../../vendor/dist/source-map')
+const { safeDecodeURIComponent } = require('../../util')
 
+// Distinct references can resolve to the same literal path and have different decoded fallbacks.
 const cache = new Map()
 let cacheTimer = null
 let cacheTime = null
 
 const self = module.exports = {
-  async loadSourceMap (dir, url) {
-    if (url.startsWith('data:')) return loadInlineSourceMap(url)
-    const path = join(dir, url)
-    if (cache.has(path)) return cache.get(path)
-    return cacheIt(path, JSON.parse(await readFile(path, 'utf8')))
+  async loadSourceMap (url, sourceMapURL) {
+    if (sourceMapURL.startsWith('data:')) {
+      return loadInlineSourceMap(sourceMapURL)
+    }
+    // The pathname of a file URL isn't a file path: it keeps percent-encoding, and on Windows it starts with `/C:/`
+    const dir = dirname(fileURLToPath(url))
+    const path = resolve(dir, sourceMapURL)
+    if (cache.has(path)) {
+      return cache.get(path)
+    }
+    // Key the fallback by reference, not literal path: `a%2Fb/../x.map` and `x.map` resolve to the same literal
+    // path but decode to different files.
+    const fallbackKey = `${dir}\0${sourceMapURL}`
+    if (cache.has(fallbackKey)) {
+      return cache.get(fallbackKey)
+    }
+    let data
+    try {
+      data = await readFile(path, 'utf8')
+    } catch (error) {
+      const fallback = getSourceMapFallbackPath(dir, sourceMapURL, path, error)
+      const map = cache.has(fallback)
+        ? cache.get(fallback)
+        : cacheIt(fallback, JSON.parse(await readFile(fallback, 'utf8')))
+      cache.set(fallbackKey, map)
+      return map
+    }
+    return cacheIt(path, JSON.parse(data))
   },
 
-  loadSourceMapSync (dir, url) {
-    if (url.startsWith('data:')) return loadInlineSourceMap(url)
-    const path = join(dir, url)
-    if (cache.has(path)) return cache.get(path)
-    return cacheIt(path, JSON.parse(readFileSync(path, 'utf8')))
+  loadSourceMapSync (url, sourceMapURL) {
+    if (sourceMapURL.startsWith('data:')) {
+      return loadInlineSourceMap(sourceMapURL)
+    }
+    const dir = dirname(fileURLToPath(url))
+    const path = resolve(dir, sourceMapURL)
+    if (cache.has(path)) {
+      return cache.get(path)
+    }
+    const fallbackKey = `${dir}\0${sourceMapURL}`
+    if (cache.has(fallbackKey)) {
+      return cache.get(fallbackKey)
+    }
+    let data
+    try {
+      data = readFileSync(path, 'utf8')
+    } catch (error) {
+      const fallback = getSourceMapFallbackPath(dir, sourceMapURL, path, error)
+      const map = cache.has(fallback)
+        ? cache.get(fallback)
+        : cacheIt(fallback, JSON.parse(readFileSync(fallback, 'utf8')))
+      cache.set(fallbackKey, map)
+      return map
+    }
+    return cacheIt(path, JSON.parse(data))
   },
 
   async getGeneratedPosition (url, source, line, sourceMapURL) {
-    const dir = dirname(new URL(url).pathname)
     return SourceMapConsumer.with(
-      await self.loadSourceMap(dir, sourceMapURL),
+      await self.loadSourceMap(url, sourceMapURL),
       null,
       (consumer) => consumer.generatedPositionFor({ source, line, column: 0 })
     )
   },
 
   async getOriginalPosition (url, line, column, sourceMapURL) {
-    const dir = dirname(new URL(url).pathname)
     return SourceMapConsumer.with(
-      await self.loadSourceMap(dir, sourceMapURL),
+      await self.loadSourceMap(url, sourceMapURL),
       null,
       (consumer) => consumer.originalPositionFor({ line, column })
     )
   },
+}
+
+/**
+ * @param {string} dir - The directory containing the script
+ * @param {string} sourceMapURL - The original source map reference
+ * @param {string} path - The resolved literal path
+ * @param {Error & { code?: string }} error - The error from reading the literal path
+ */
+function getSourceMapFallbackPath (dir, sourceMapURL, path, error) {
+  if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR' && error.code !== 'ENAMETOOLONG') {
+    throw error
+  }
+  const decoded = safeDecodeURIComponent(sourceMapURL)
+  if (decoded === sourceMapURL) {
+    throw error
+  }
+  const fallback = resolve(dir, decoded)
+  if (fallback === path) {
+    throw error
+  }
+  return fallback
 }
 
 function cacheIt (key, value) {

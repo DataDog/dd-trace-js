@@ -14,12 +14,13 @@ const {
   getKnownTests,
   parseKnownTestsResponse,
 } = require('../../../src/ci-visibility/early-flake-detection/get-known-tests')
-const getConfig = require('../../../src/config')
 const {
   buildCacheKey,
+  getApiRequestCacheScope,
   getCachePath,
   getLockPath,
 } = require('../../../src/ci-visibility/requests/fs-cache')
+const getConfig = require('../../../src/config')
 
 const BASE_URL = 'http://localhost:8126'
 
@@ -63,6 +64,11 @@ const EMPTY_KNOWN_TESTS_RESPONSE = {
 
 function cacheKeyForParams (params) {
   return buildCacheKey('known-tests', [
+    ...getApiRequestCacheScope({
+      url: params.url,
+      isEvpProxy: params.isEvpProxy,
+      evpProxyPrefix: params.evpProxyPrefix,
+    }),
     params.sha, params.service, params.env, params.repositoryUrl,
     params.osPlatform, params.osVersion, params.osArchitecture,
     params.runtimeName, params.runtimeVersion, params.custom,
@@ -220,6 +226,50 @@ describe('get-known-tests', () => {
         assert.ok(scope2.isDone(), 'API should be called for a different SHA')
         cleanup(otherParams)
         done()
+      })
+    })
+  })
+
+  it('isolates cached known tests by backend URL, API key, and rejects missing API key even when cached', (done) => {
+    const scope1 = nock(BASE_URL)
+      .post('/api/v2/ci/libraries/tests')
+      .reply(200, JSON.stringify(KNOWN_TESTS_RESPONSE))
+
+    getKnownTests(DEFAULT_PARAMS, (err) => {
+      assert.strictEqual(err, null)
+      assert.ok(scope1.isDone())
+
+      const otherUrlParams = { ...DEFAULT_PARAMS, url: 'http://127.0.0.1:9126' }
+      const urlScope = nock(otherUrlParams.url)
+        .post('/api/v2/ci/libraries/tests')
+        .reply(200, JSON.stringify(EMPTY_KNOWN_TESTS_RESPONSE))
+
+      getKnownTests(otherUrlParams, (err, otherUrlTests) => {
+        assert.strictEqual(err, null)
+        assert.strictEqual(otherUrlTests, null)
+        assert.ok(urlScope.isDone(), 'different backend URL should not hit existing cache')
+        cleanup(otherUrlParams)
+
+        getConfig().DD_API_KEY = 'other-api-key'
+        const otherKeyScope = nock(BASE_URL)
+          .post('/api/v2/ci/libraries/tests')
+          .reply(200, JSON.stringify(EMPTY_KNOWN_TESTS_RESPONSE))
+
+        getKnownTests(DEFAULT_PARAMS, (err, otherKeyTests) => {
+          assert.strictEqual(err, null)
+          assert.strictEqual(otherKeyTests, null)
+          assert.ok(otherKeyScope.isDone(), 'different API key should not hit existing cache')
+          cleanup(DEFAULT_PARAMS)
+
+          getConfig().DD_API_KEY = undefined
+          getKnownTests(DEFAULT_PARAMS, (missingKeyErr) => {
+            assert.strictEqual(
+              missingKeyErr.message,
+              'Known tests were not fetched because Datadog API key is not defined.'
+            )
+            done()
+          })
+        })
       })
     })
   })
@@ -512,6 +562,7 @@ describe('known-tests pagination telemetry', () => {
   it('does not report a fetched page for a cache hit', (done) => {
     const cachedTests = { jest: { suite: ['cached'] } }
     const cachedFetch = proxyquire('../../../src/ci-visibility/early-flake-detection/get-known-tests', {
+      '../../config': () => ({ DD_API_KEY: 'test-api-key' }),
       '../../ci-visibility/telemetry': { distributionMetric },
       '../requests/request': request,
       '../requests/fs-cache': { withCache: (key, fetch, callback) => callback(null, cachedTests) },
@@ -524,4 +575,82 @@ describe('known-tests pagination telemetry', () => {
       done()
     })
   })
+
+  it('merges modules and suites named after Object.prototype properties without crashing', (done) => {
+    request.onFirstCall().callsFake((data, options, callback) => {
+      callback(null, JSON.stringify({
+        data: {
+          attributes: {
+            tests: {
+              toString: { constructor: ['test1'] },
+              jest: { valueOf: ['test2'] },
+            },
+            page_info: { has_next: true, cursor: 'page-2' },
+          },
+        },
+      }), 200)
+    })
+    request.onSecondCall().callsFake((data, options, callback) => {
+      callback(null, JSON.stringify({
+        data: {
+          attributes: {
+            tests: {
+              toString: { constructor: ['test3'] },
+              constructor: { toString: ['test4'] },
+            },
+            page_info: { has_next: false },
+          },
+        },
+      }), 200)
+    })
+
+    fetchKnownTests(DEFAULT_PARAMS, (err, tests) => {
+      assert.strictEqual(err, null)
+      assert.deepStrictEqual(tests, {
+        toString: { constructor: ['test1', 'test3'] },
+        jest: { valueOf: ['test2'] },
+        constructor: { toString: ['test4'] },
+      })
+      done()
+    })
+  })
+
+  for (const [label, invalidData] of [
+    ['a primitive', 'corrupt'],
+    ['an array', ['test1']],
+    ['non-array suite tests', { jest: { 'suite1.spec.js': 'not-an-array' } }],
+    ['non-string test names', { jest: { 'suite1.spec.js': [123] } }],
+  ]) {
+    it(`treats invalid cached known tests (${label}) as a miss and falls back to the API`, (done) => {
+      process.env.DD_API_KEY = 'test-api-key'
+      getConfig().DD_API_KEY = 'test-api-key'
+      process.env.DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE = 'true'
+      getConfig().DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE = true
+      cleanup(DEFAULT_PARAMS)
+
+      const key = cacheKeyForParams(DEFAULT_PARAMS)
+      fs.writeFileSync(getCachePath(key), JSON.stringify({ timestamp: Date.now(), data: invalidData }), 'utf8')
+
+      const scope = nock(BASE_URL)
+        .post('/api/v2/ci/libraries/tests')
+        .reply(200, JSON.stringify(KNOWN_TESTS_RESPONSE))
+
+      getKnownTests(DEFAULT_PARAMS, (err, tests) => {
+        delete process.env.DD_API_KEY
+        getConfig().DD_API_KEY = undefined
+        delete process.env.DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE
+        getConfig().DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE = false
+        cleanup(DEFAULT_PARAMS)
+        nock.cleanAll()
+        try {
+          assert.strictEqual(err, null)
+          assert.deepStrictEqual(tests, KNOWN_TESTS_RESPONSE.data.attributes.tests)
+          assert.strictEqual(scope.isDone(), true)
+          done()
+        } catch (assertErr) {
+          done(assertErr)
+        }
+      })
+    })
+  }
 })

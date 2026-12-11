@@ -133,10 +133,27 @@
     ],
     "DD_MCP_CAPTURE_INTENT": [
       {
+        "implementation": "B",
+        "type": "boolean",
+        "default": null,
+        "namespace": "mcp"
+      }
+    ],
+    "DD_MCP_ENRICHMENT_ENABLED": [
+      {
         "implementation": "A",
         "type": "boolean",
-        "default": "false",
+        "default": "true",
         "namespace": "mcp"
+      }
+    ],
+    "DD_MCP_DISTRIBUTED_TRACING": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "true",
+        "namespace": "mcp",
+        "description": "Propagate trace context through metadata on instrumented MCP requests."
       }
     ],
     "DD_MIN_COLD_START_DURATION": [
@@ -266,6 +283,18 @@
         "default": "16"
       }
     ],
+    "DD_AI_GUARD_MCP_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "namespace": "aiguard",
+        "configurationNames": [
+          "experimental.aiguard.mcpEnabled"
+        ],
+        "default": "true",
+        "description": "Identify the MCP server of the MCP tool calls that AI Guard evaluates."
+      }
+    ],
     "DD_AI_GUARD_REDACTION_ENABLED": [
       {
         "implementation": "A",
@@ -306,8 +335,7 @@
         "type": "boolean",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.apiSecurity.enabled",
-          "experimental.appsec.apiSecurity.enabled"
+          "appsec.apiSecurity.enabled"
         ],
         "default": "true",
         "aliases": [
@@ -321,8 +349,7 @@
         "type": "boolean",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.apiSecurity.endpointCollectionEnabled",
-          "experimental.appsec.apiSecurity.endpointCollectionEnabled"
+          "appsec.apiSecurity.endpointCollectionEnabled"
         ],
         "default": "true"
       }
@@ -333,8 +360,7 @@
         "type": "int",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.apiSecurity.endpointCollectionMessageLimit",
-          "experimental.appsec.apiSecurity.endpointCollectionMessageLimit"
+          "appsec.apiSecurity.endpointCollectionMessageLimit"
         ],
         "default": "300"
       }
@@ -407,8 +433,7 @@
         "type": "string",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.eventTracking.mode",
-          "experimental.appsec.eventTracking.mode"
+          "appsec.eventTracking.mode"
         ],
         "default": "identification",
         "aliases": [
@@ -422,8 +447,7 @@
         "type": "boolean",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.extendedHeadersCollection.enabled",
-          "experimental.appsec.extendedHeadersCollection.enabled"
+          "appsec.extendedHeadersCollection.enabled"
         ],
         "default": "false",
         "deprecated": true
@@ -436,9 +460,7 @@
         "namespace": "appsec",
         "configurationNames": [
           "appsec.enabled",
-          "appsec",
-          "experimental.appsec.enabled",
-          "experimental.appsec"
+          "appsec"
         ],
         "default": null
       }
@@ -449,8 +471,7 @@
         "type": "string",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.blockedTemplateGraphql",
-          "experimental.appsec.blockedTemplateGraphql"
+          "appsec.blockedTemplateGraphql"
         ],
         "default": null,
         "transform": "readFilePath"
@@ -462,8 +483,7 @@
         "type": "boolean",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.extendedHeadersCollection.redaction",
-          "experimental.appsec.extendedHeadersCollection.redaction"
+          "appsec.extendedHeadersCollection.redaction"
         ],
         "default": "true",
         "deprecated": true
@@ -475,8 +495,7 @@
         "type": "string",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.blockedTemplateHtml",
-          "experimental.appsec.blockedTemplateHtml"
+          "appsec.blockedTemplateHtml"
         ],
         "default": null,
         "transform": "readFilePath"
@@ -488,8 +507,7 @@
         "type": "string",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.blockedTemplateJson",
-          "experimental.appsec.blockedTemplateJson"
+          "appsec.blockedTemplateJson"
         ],
         "default": null,
         "transform": "readFilePath"
@@ -501,8 +519,7 @@
         "type": "int",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.extendedHeadersCollection.maxHeaders",
-          "experimental.appsec.extendedHeadersCollection.maxHeaders"
+          "appsec.extendedHeadersCollection.maxHeaders"
         ],
         "default": "50",
         "deprecated": true
@@ -514,8 +531,7 @@
         "type": "int",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.stackTrace.maxStackTraces",
-          "experimental.appsec.stackTrace.maxStackTraces"
+          "appsec.stackTrace.maxStackTraces"
         ],
         "aliases": [
           "DD_APPSEC_MAX_STACKTRACES"
@@ -529,8 +545,7 @@
         "type": "int",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.stackTrace.maxDepth",
-          "experimental.appsec.stackTrace.maxDepth"
+          "appsec.stackTrace.maxDepth"
         ],
         "aliases": [
           "DD_APPSEC_MAX_STACKTRACE_DEPTH"
@@ -544,8 +559,7 @@
         "type": "string",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.obfuscatorKeyRegex",
-          "experimental.appsec.obfuscatorKeyRegex"
+          "appsec.obfuscatorKeyRegex"
         ],
         "default": "(?i)pass|pw(?:or)?d|secret|(?:api|private|public|access)[_-]?key|token|consumer[_-]?(?:id|key|secret)|sign(?:ed|ature)|bearer|authorization|jsessionid|phpsessid|asp\\.net[_-]sessionid|sid|jwt"
       }
@@ -556,8 +570,7 @@
         "type": "string",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.obfuscatorValueRegex",
-          "experimental.appsec.obfuscatorValueRegex"
+          "appsec.obfuscatorValueRegex"
         ],
         "default": "(?i)(?:p(?:ass)?w(?:or)?d|pass(?:[_-]?phrase)?|secret(?:[_-]?key)?|(?:(?:api|private|public|access)[_-]?)key(?:[_-]?id)?|(?:(?:auth|access|id|refresh)[_-]?)?token|consumer[_-]?(?:id|key|secret)|sign(?:ed|ature)?|auth(?:entication|orization)?|jsessionid|phpsessid|asp\\.net(?:[_-]|-)sessionid|sid|jwt)(?:\\s*=([^;&]+)|\"\\s*:\\s*(\"[^\"]+\"|\\d+))|bearer\\s+([a-z0-9\\._\\-]+)|token\\s*:\\s*([a-z0-9]{13})|gh[opsu]_([0-9a-zA-Z]{36})|ey[I-L][\\w=-]+\\.(ey[I-L][\\w=-]+(?:\\.[\\w.+\\/=-]+)?)|[\\-]{5}BEGIN[a-z\\s]+PRIVATE\\sKEY[\\-]{5}([^\\-]+)[\\-]{5}END[a-z\\s]+PRIVATE\\sKEY|ssh-rsa\\s*([a-z0-9\\/\\.+]{100,})"
       }
@@ -568,8 +581,7 @@
         "type": "boolean",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.rasp.bodyCollection",
-          "experimental.appsec.rasp.bodyCollection"
+          "appsec.rasp.bodyCollection"
         ],
         "default": "false",
         "deprecated": true
@@ -581,8 +593,7 @@
         "type": "boolean",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.rasp.enabled",
-          "experimental.appsec.rasp.enabled"
+          "appsec.rasp.enabled"
         ],
         "default": "true"
       }
@@ -593,8 +604,7 @@
         "type": "string",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.rules",
-          "experimental.appsec.rules"
+          "appsec.rules"
         ],
         "default": null
       }
@@ -613,8 +623,7 @@
         "type": "boolean",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.stackTrace.enabled",
-          "experimental.appsec.stackTrace.enabled"
+          "appsec.stackTrace.enabled"
         ],
         "default": "true"
       }
@@ -625,8 +634,7 @@
         "type": "int",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.rateLimit",
-          "experimental.appsec.rateLimit"
+          "appsec.rateLimit"
         ],
         "default": "100"
       }
@@ -637,8 +645,7 @@
         "type": "int",
         "namespace": "appsec",
         "configurationNames": [
-          "appsec.wafTimeout",
-          "experimental.appsec.wafTimeout"
+          "appsec.wafTimeout"
         ],
         "default": "5000"
       }
@@ -653,6 +660,13 @@
       }
     ],
     "DD_AZURE_RESOURCE_GROUP": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
+    "DD_AZURE_SUBSCRIPTION_ID": [
       {
         "implementation": "A",
         "type": "string",
@@ -689,6 +703,14 @@
         "implementation": "A",
         "type": "string",
         "default": null,
+        "namespace": "testOptimization"
+      }
+    ],
+    "DD_CIVISIBILITY_CODE_COVERAGE_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "true",
         "namespace": "testOptimization"
       }
     ],
@@ -854,8 +876,8 @@
     ],
     "DD_CODE_COVERAGE_FLAGS": [
       {
-        "implementation": "A",
-        "type": "string",
+        "implementation": "B",
+        "type": "array",
         "default": null,
         "namespace": "testOptimization"
       }
@@ -905,6 +927,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "dataStreams",
         "default": "false",
         "configurationNames": [
           "dsmEnabled"
@@ -922,6 +945,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "dbm",
         "configurationNames": [
           "dbm.injectSqlBaseHash"
         ],
@@ -932,6 +956,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "namespace": "dbm",
         "configurationNames": [
           "dbmPropagationMode"
         ],
@@ -944,6 +969,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "namespace": "dogstatsd",
         "configurationNames": [
           "dogstatsd.hostname"
         ],
@@ -957,6 +983,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "namespace": "dogstatsd",
         "configurationNames": [
           "dogstatsd.port"
         ],
@@ -1057,17 +1084,6 @@
           "env"
         ],
         "default": null
-      }
-    ],
-    "DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED": [
-      {
-        "implementation": "B",
-        "type": "boolean",
-        "namespace": "appsec",
-        "default": "false",
-        "configurationNames": [
-          "experimental.appsec.standalone.enabled"
-        ]
       }
     ],
     "DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS": [
@@ -1384,8 +1400,7 @@
         "type": "int",
         "namespace": "iast",
         "configurationNames": [
-          "iast.dbRowsToTaint",
-          "experimental.iast.dbRowsToTaint"
+          "iast.dbRowsToTaint"
         ],
         "default": "1"
       }
@@ -1396,8 +1411,7 @@
         "type": "boolean",
         "namespace": "iast",
         "configurationNames": [
-          "iast.deduplicationEnabled",
-          "experimental.iast.deduplicationEnabled"
+          "iast.deduplicationEnabled"
         ],
         "default": "true"
       }
@@ -1409,9 +1423,7 @@
         "namespace": "iast",
         "configurationNames": [
           "iast.enabled",
-          "iast",
-          "experimental.iast.enabled",
-          "experimental.iast"
+          "iast"
         ],
         "default": "false"
       }
@@ -1422,8 +1434,7 @@
         "type": "int",
         "namespace": "iast",
         "configurationNames": [
-          "iast.maxConcurrentRequests",
-          "experimental.iast.maxConcurrentRequests"
+          "iast.maxConcurrentRequests"
         ],
         "default": "2"
       }
@@ -1434,8 +1445,7 @@
         "type": "int",
         "namespace": "iast",
         "configurationNames": [
-          "iast.maxContextOperations",
-          "experimental.iast.maxContextOperations"
+          "iast.maxContextOperations"
         ],
         "default": "2"
       }
@@ -1446,8 +1456,7 @@
         "type": "boolean",
         "namespace": "iast",
         "configurationNames": [
-          "iast.redactionEnabled",
-          "experimental.iast.redactionEnabled"
+          "iast.redactionEnabled"
         ],
         "default": "true"
       }
@@ -1458,8 +1467,7 @@
         "type": "string",
         "namespace": "iast",
         "configurationNames": [
-          "iast.redactionNamePattern",
-          "experimental.iast.redactionNamePattern"
+          "iast.redactionNamePattern"
         ],
         "default": "(?:p(?:ass)?w(?:or)?d|pass(?:_?phrase)?|secret|(?:api_?|private_?|public_?|access_?|secret_?)key(?:_?id)?|token|consumer_?(?:id|key|secret)|sign(?:ed|ature)?|auth(?:entication|orization)?|(?:sur|last)name|user(?:name)?|address|e?mail)"
       }
@@ -1470,8 +1478,7 @@
         "type": "string",
         "namespace": "iast",
         "configurationNames": [
-          "iast.redactionValuePattern",
-          "experimental.iast.redactionValuePattern"
+          "iast.redactionValuePattern"
         ],
         "default": "(?:bearer\\s+[a-z0-9\\._\\-]+|glpat-[\\w\\-]{20}|gh[opsu]_[0-9a-zA-Z]{36}|ey[I-L](?:(?!ey[I-L][\\w=\\-])[\\w=\\-])+\\.ey[I-L][\\w=\\-]+(?:\\.[\\w.+/=\\-]+)?|(?:[\\-]{5}BEGIN[a-z\\s]+PRIVATE\\sKEY[\\-]{5}[^\\-]+[\\-]{5}END[a-z\\s]+PRIVATE\\sKEY[\\-]{5}|ssh-rsa\\s*[a-z0-9/\\.+]{100,})|(?<![\\w\\.-])[\\w\\.-]+@[a-zA-Z\\d\\.-]+\\.[a-zA-Z]{2,})"
       }
@@ -1482,12 +1489,10 @@
         "type": "int",
         "namespace": "iast",
         "configurationNames": [
-          "iast.requestSampling",
-          "experimental.iast.requestSampling"
+          "iast.requestSampling"
         ],
         "default": "30",
-        "allowed": "100|[1-9]?\\d",
-        "transform": "iastRequestSampling"
+        "allowed": "100|[1-9]?\\d"
       }
     ],
     "DD_IAST_SECURITY_CONTROLS_CONFIGURATION": [
@@ -1504,8 +1509,7 @@
         "type": "boolean",
         "namespace": "iast",
         "configurationNames": [
-          "iast.stackTrace.enabled",
-          "experimental.iast.stackTrace.enabled"
+          "iast.stackTrace.enabled"
         ],
         "default": "true"
       }
@@ -1516,10 +1520,29 @@
         "type": "string",
         "namespace": "iast",
         "configurationNames": [
-          "iast.telemetryVerbosity",
-          "experimental.iast.telemetryVerbosity"
+          "iast.telemetryVerbosity"
         ],
         "default": "INFORMATION"
+      }
+    ],
+    "DD_IAST_WEAK_CIPHER_ALGORITHMS": [
+      {
+        "implementation": "C",
+        "type": "array",
+        "namespace": "iast",
+        "default": null,
+        "transform": "toLowerCase",
+        "description": "Comma-separated cipher names that IAST reports as WEAK_CIPHER. Replaces the default list."
+      }
+    ],
+    "DD_IAST_WEAK_HASH_ALGORITHMS": [
+      {
+        "implementation": "F",
+        "type": "array",
+        "namespace": "iast",
+        "default": null,
+        "transform": "toLowerCase",
+        "description": "Comma-separated hash algorithm names that IAST reports as WEAK_HASH. Replaces the default list."
       }
     ],
     "DD_INJECTION_ENABLED": [
@@ -1703,6 +1726,7 @@
       {
         "implementation": "B",
         "type": "boolean",
+        "namespace": "tracing",
         "configurationNames": [
           "logInjection"
         ],
@@ -1826,42 +1850,14 @@
       {
         "implementation": "A",
         "type": "boolean",
-        "default": "true",
-        "aliases": [
-          "DD_PROFILING_EXPERIMENTAL_CODEHOTSPOTS_ENABLED"
-        ]
-      }
-    ],
-    "DD_PROFILING_EXPERIMENTAL_CODEHOTSPOTS_ENABLED": [
-      {
-        "implementation": "A",
-        "type": "boolean",
-        "default": "true",
-        "aliases": [
-          "DD_PROFILING_CODEHOTSPOTS_ENABLED"
-        ],
-        "deprecated": true
+        "default": "true"
       }
     ],
     "DD_PROFILING_CPU_ENABLED": [
       {
         "implementation": "A",
         "type": "boolean",
-        "default": "true",
-        "aliases": [
-          "DD_PROFILING_EXPERIMENTAL_CPU_ENABLED"
-        ]
-      }
-    ],
-    "DD_PROFILING_EXPERIMENTAL_CPU_ENABLED": [
-      {
-        "implementation": "A",
-        "type": "boolean",
-        "default": "true",
-        "aliases": [
-          "DD_PROFILING_CPU_ENABLED"
-        ],
-        "deprecated": true
+        "default": "true"
       }
     ],
     "DD_PROFILING_DEBUG_SOURCE_MAPS": [
@@ -1901,21 +1897,7 @@
       {
         "implementation": "A",
         "type": "boolean",
-        "default": "true",
-        "aliases": [
-          "DD_PROFILING_EXPERIMENTAL_ENDPOINT_COLLECTION_ENABLED"
-        ]
-      }
-    ],
-    "DD_PROFILING_EXPERIMENTAL_ENDPOINT_COLLECTION_ENABLED": [
-      {
-        "implementation": "A",
-        "type": "boolean",
-        "default": "true",
-        "aliases": [
-          "DD_PROFILING_ENDPOINT_COLLECTION_ENABLED"
-        ],
-        "deprecated": true
+        "default": "true"
       }
     ],
     "DD_PROFILING_EXPERIMENTAL_OOM_EXPORT_STRATEGIES": [
@@ -1994,21 +1976,7 @@
       {
         "implementation": "A",
         "type": "boolean",
-        "default": "true",
-        "aliases": [
-          "DD_PROFILING_EXPERIMENTAL_TIMELINE_ENABLED"
-        ]
-      }
-    ],
-    "DD_PROFILING_EXPERIMENTAL_TIMELINE_ENABLED": [
-      {
-        "implementation": "A",
-        "type": "boolean",
-        "default": "true",
-        "aliases": [
-          "DD_PROFILING_TIMELINE_ENABLED"
-        ],
-        "deprecated": true
+        "default": "true"
       }
     ],
     "DD_PROFILING_UPLOAD_PERIOD": [
@@ -2068,7 +2036,8 @@
           "runtimeMetrics.enabled",
           "runtimeMetrics"
         ],
-        "default": "false"
+        "default": "false",
+        "namespace": "runtimeMetrics"
       }
     ],
     "DD_RUNTIME_METRICS_EVENT_LOOP_ENABLED": [
@@ -2078,7 +2047,8 @@
         "configurationNames": [
           "runtimeMetrics.eventLoop"
         ],
-        "default": "true"
+        "default": "true",
+        "namespace": "runtimeMetrics"
       }
     ],
     "DD_RUNTIME_METRICS_FLUSH_INTERVAL": [
@@ -2095,7 +2065,8 @@
         "configurationNames": [
           "runtimeMetrics.native"
         ],
-        "default": "true"
+        "default": "true",
+        "namespace": "runtimeMetrics"
       }
     ],
     "DD_RUNTIME_METRICS_GC_ENABLED": [
@@ -2105,7 +2076,8 @@
         "configurationNames": [
           "runtimeMetrics.gc"
         ],
-        "default": "true"
+        "default": "true",
+        "namespace": "runtimeMetrics"
       }
     ],
     "DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED": [
@@ -2116,9 +2088,7 @@
           "runtimeMetricsRuntimeId"
         ],
         "default": "false",
-        "aliases": [
-          "DD_TRACE_EXPERIMENTAL_RUNTIME_ID_ENABLED"
-        ]
+        "namespace": "runtimeMetrics"
       }
     ],
     "DD_ROOT_JS_SESSION_ID": [
@@ -2127,17 +2097,6 @@
         "type": "string",
         "default": null,
         "internal": true
-      }
-    ],
-    "DD_TRACE_EXPERIMENTAL_RUNTIME_ID_ENABLED": [
-      {
-        "implementation": "B",
-        "type": "boolean",
-        "default": "false",
-        "aliases": [
-          "DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED"
-        ],
-        "deprecated": true
       }
     ],
     "DD_SERVICE": [
@@ -2159,6 +2118,7 @@
       {
         "implementation": "C",
         "type": "map",
+        "namespace": "tracing",
         "configurationNames": [
           "serviceMapping"
         ],
@@ -2180,6 +2140,7 @@
       {
         "implementation": "D",
         "type": "json",
+        "namespace": "sampling",
         "configurationNames": [
           "spanSamplingRules"
         ],
@@ -2361,7 +2322,8 @@
         "default": "true",
         "configurationNames": [
           "traceId128BitGenerationEnabled"
-        ]
+        ],
+        "namespace": "traceId"
       }
     ],
     "DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED": [
@@ -2371,7 +2333,8 @@
         "default": "true",
         "configurationNames": [
           "traceId128BitLoggingEnabled"
-        ]
+        ],
+        "namespace": "traceId"
       }
     ],
     "DD_TRACE_AEROSPIKE_ENABLED": [
@@ -2396,6 +2359,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "namespace": "agent",
         "configurationNames": [
           "protocolVersion"
         ],
@@ -2406,6 +2370,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "namespace": "agent",
         "configurationNames": [
           "url"
         ],
@@ -2811,6 +2776,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "namespace": "baggage",
         "default": "8192",
         "configurationNames": [
           "baggageMaxBytes"
@@ -2821,6 +2787,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "namespace": "baggage",
         "default": "64",
         "configurationNames": [
           "baggageMaxItems"
@@ -2831,6 +2798,7 @@
       {
         "implementation": "A",
         "type": "array",
+        "namespace": "baggage",
         "default": "user.id, session.id, account.id",
         "configurationNames": [
           "baggageTagKeys"
@@ -3108,16 +3076,6 @@
         "default": "false"
       }
     ],
-    "DD_TRACE_EXPERIMENTAL_B3_ENABLED": [
-      {
-        "implementation": "A",
-        "type": "boolean",
-        "configurationNames": [
-          "experimental.b3"
-        ],
-        "default": "false"
-      }
-    ],
     "DD_TRACE_EXPERIMENTAL_EXPORTER": [
       {
         "implementation": "A",
@@ -3200,6 +3158,7 @@
       {
         "implementation": "B",
         "type": "int",
+        "namespace": "flush",
         "configurationNames": [
           "flushInterval"
         ],
@@ -3235,6 +3194,13 @@
       }
     ],
     "DD_TRACE_GOOGLE_CLOUD_PUBSUB_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "true"
+      }
+    ],
+    "DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED": [
       {
         "implementation": "A",
         "type": "boolean",
@@ -3379,6 +3345,7 @@
       {
         "implementation": "A",
         "type": "array",
+        "namespace": "tracing",
         "default": "",
         "configurationNames": [
           "headerTags"
@@ -3648,6 +3615,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "baggage",
         "default": "true",
         "configurationNames": [
           "legacyBaggageEnabled"
@@ -3722,6 +3690,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "default": "true",
         "configurationNames": [
           "middlewareTracingEnabled"
@@ -3951,6 +3920,7 @@
       {
         "implementation": "B",
         "type": "int",
+        "namespace": "flush",
         "configurationNames": [
           "flushMinSpans"
         ],
@@ -3982,6 +3952,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "configurationNames": [
           "spanComputePeerService"
         ],
@@ -3992,6 +3963,7 @@
       {
         "implementation": "A",
         "type": "map",
+        "namespace": "tracing",
         "configurationNames": [
           "peerServiceMapping"
         ],
@@ -4124,6 +4096,7 @@
       {
         "implementation": "B",
         "type": "array",
+        "namespace": "propagation",
         "configurationNames": [
           "tracePropagationStyle.extract"
         ],
@@ -4138,6 +4111,7 @@
       {
         "implementation": "B",
         "type": "array",
+        "namespace": "propagation",
         "configurationNames": [
           "tracePropagationStyle.inject"
         ],
@@ -4173,9 +4147,9 @@
       {
         "implementation": "A",
         "type": "int",
+        "namespace": "sampling",
         "configurationNames": [
-          "rateLimit",
-          "ingestion.rateLimit"
+          "rateLimit"
         ],
         "default": "100"
       }
@@ -4219,6 +4193,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "default": "false",
         "configurationNames": [
           "spanRemoveIntegrationFromService"
@@ -4274,9 +4249,9 @@
       {
         "implementation": "B",
         "type": "decimal",
+        "namespace": "sampling",
         "configurationNames": [
-          "sampleRate",
-          "ingestion.sampleRate"
+          "sampleRate"
         ],
         "default": null,
         "transform": "sampleRate"
@@ -4286,6 +4261,7 @@
       {
         "implementation": "E",
         "type": "json",
+        "namespace": "sampling",
         "configurationNames": [
           "samplingRules"
         ],
@@ -4339,6 +4315,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "namespace": "tracing",
         "allowed": "v0|v1",
         "transform": "toLowerCase",
         "configurationNames": [
@@ -4466,6 +4443,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "default": "true",
         "configurationNames": [
           "traceWebsocketMessagesEnabled"
@@ -4476,6 +4454,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "default": "true",
         "configurationNames": [
           "traceWebsocketMessagesInheritSampling"
@@ -4486,6 +4465,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "default": "true",
         "configurationNames": [
           "traceWebsocketMessagesSeparateTraces"
@@ -4734,6 +4714,48 @@
         ]
       }
     ],
+    "OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "transform": "validateHttpUrl",
+        "default": null
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_PROFILES_HEADERS": [
+      {
+        "implementation": "B",
+        "type": "map",
+        "default": null,
+        "aliases": [
+          "OTEL_EXPORTER_OTLP_HEADERS"
+        ],
+        "sensitive": true
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_PROFILES_PROTOCOL": [
+      {
+        "implementation": "B",
+        "type": "string",
+        "default": "http/protobuf",
+        "allowed": "http/protobuf",
+        "transform": "toLowerCase",
+        "aliases": [
+          "OTEL_EXPORTER_OTLP_PROTOCOL"
+        ]
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_PROFILES_TIMEOUT": [
+      {
+        "implementation": "B",
+        "type": "int",
+        "default": "10000",
+        "allowed": "[1-9]\\d*",
+        "aliases": [
+          "OTEL_EXPORTER_OTLP_TIMEOUT"
+        ]
+      }
+    ],
     "OTEL_EXPORTER_OTLP_PROTOCOL": [
       {
         "implementation": "A",
@@ -4763,6 +4785,15 @@
     "OTEL_METRICS_EXPORTER": [
       {
         "implementation": "C",
+        "type": "string",
+        "default": null,
+        "allowed": "none|otlp",
+        "transform": "toLowerCase"
+      }
+    ],
+    "OTEL_PROFILES_EXPORTER": [
+      {
+        "implementation": "A",
         "type": "string",
         "default": null,
         "allowed": "none|otlp",

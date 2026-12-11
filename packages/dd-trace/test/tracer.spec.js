@@ -11,9 +11,11 @@ const { assertObjectContains } = require('../../../integration-tests/helpers')
 require('./setup/core')
 const Tracer = require('../src/tracer')
 const Span = require('../src/opentracing/span')
+const TraceSourcePrioritySampler = require('../src/standalone/tracesource_priority_sampler')
 const getConfig = require('../src/config')
+const { AUTO_KEEP, AUTO_REJECT } = require('../../../ext/priority')
 const tags = require('../../../ext/tags')
-const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = require('../../dd-trace/src/constants')
+const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK, SAMPLING_PRIORITY_KEY } = require('../../dd-trace/src/constants')
 
 const SPAN_TYPE = tags.SPAN_TYPE
 const RESOURCE_NAME = tags.RESOURCE_NAME
@@ -37,11 +39,39 @@ describe('Tracer', () => {
   describe('configure', () => {
     it('should pass the sampling options to the priority sampler', () => {
       const env = 'test'
-      const sampler = { sampleRate: 0.5 }
-      const options = { env, sampler }
+      const sampling = { DD_TRACE_SAMPLE_RATE: 0.5 }
+      const options = { env, sampling, dataStreams: config.dataStreams }
       tracer.configure(options)
-      sinon.assert.calledWith(tracer._prioritySampler.configure, env, sampler)
+      sinon.assert.calledOnceWithExactly(tracer._prioritySampler.configure, env, sampling, options)
     })
+
+    for (const [appsec, iast, firstPriority] of [
+      [true, false, AUTO_KEEP],
+      [false, true, AUTO_KEEP],
+      [false, false, AUTO_REJECT],
+    ]) {
+      it(`should preserve standalone sampling with AppSec=${appsec} and IAST=${iast}`, () => {
+        const clock = sinon.useFakeTimers()
+        try {
+          const options = {
+            ...config,
+            apmTracingEnabled: false,
+            appsec: { DD_APPSEC_ENABLED: appsec },
+            iast: { DD_IAST_ENABLED: iast },
+          }
+          const standaloneTracer = new Tracer(options, new TraceSourcePrioritySampler(options.env))
+          const exportSpans = sinon.stub(standaloneTracer._exporter, 'export')
+          standaloneTracer.configure(options)
+          standaloneTracer.startSpan('first').finish()
+          standaloneTracer.startSpan('second').finish()
+
+          const priorities = exportSpans.args.map(([spans]) => spans[0].metrics[SAMPLING_PRIORITY_KEY])
+          assert.deepStrictEqual(priorities, [firstPriority, AUTO_REJECT])
+        } finally {
+          clock.restore()
+        }
+      })
+    }
   })
 
   describe('setUrl', () => {
@@ -419,6 +449,24 @@ describe('Tracer', () => {
             done()
           })
           .catch(done)
+      })
+
+      it('should preserve a false error tag on rejected promises', async () => {
+        const error = new Error('boom')
+
+        await assert.rejects(
+          () => tracer.trace('name', {}, span => {
+            span.setTag('error', false)
+            return Promise.reject(error)
+          }),
+          { message: error.message }
+        )
+
+        const trace = tracer._exporter.export.getCall(0).args[0][0]
+        assert.strictEqual(trace.error, 0)
+        assert.strictEqual(trace.meta[ERROR_TYPE], error.name)
+        assert.strictEqual(trace.meta[ERROR_MESSAGE], error.message)
+        assert.strictEqual(trace.meta[ERROR_STACK], error.stack)
       })
 
       it('should not treat rejections as handled', done => {
@@ -807,6 +855,85 @@ describe('Tracer', () => {
       new PatchedTracer(getConfig({ service: 'service' }))
 
       sinon.assert.notCalled(storeConfig)
+    })
+  })
+
+  describe('Test Optimization service discovery metadata', () => {
+    let originalOtelCtx
+
+    beforeEach(() => {
+      originalOtelCtx = process.env.DD_TRACE_OTEL_CTX_ENABLED
+      delete process.env.DD_TRACE_OTEL_CTX_ENABLED
+    })
+
+    afterEach(() => {
+      if (originalOtelCtx === undefined) delete process.env.DD_TRACE_OTEL_CTX_ENABLED
+      else process.env.DD_TRACE_OTEL_CTX_ENABLED = originalOtelCtx
+    })
+
+    it('should skip storing service discovery metadata when Test Optimization is enabled', () => {
+      process.env.DD_TRACE_OTEL_CTX_ENABLED = 'false'
+
+      const storeConfig = sinon.stub()
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({
+        isCiVisibility: true,
+        experimental: { exporter: 'playwright_worker' },
+      }))
+
+      sinon.assert.notCalled(storeConfig)
+    })
+
+    it('should store service discovery metadata when thread context is enabled under Test Optimization', () => {
+      const storeConfig = sinon.stub().returns({})
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      process.env.DD_TRACE_OTEL_CTX_ENABLED = 'true'
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({
+        isCiVisibility: true,
+        experimental: { exporter: 'playwright_worker' },
+      }))
+
+      sinon.assert.calledOnce(storeConfig)
+    })
+
+    it('should store service discovery metadata for Agent-backed Test Optimization coordinators', () => {
+      const storeConfig = sinon.stub().returns({})
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({
+        isCiVisibility: true,
+        experimental: { exporter: 'agent_proxy' },
+      }))
+
+      sinon.assert.calledOnce(storeConfig)
+    })
+
+    it('should store service discovery metadata for regular APM tracer instances', () => {
+      const storeConfig = sinon.stub().returns({})
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({ service: 'service' }))
+
+      sinon.assert.calledOnce(storeConfig)
     })
   })
 })

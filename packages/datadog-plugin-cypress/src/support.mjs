@@ -740,6 +740,7 @@ export default function initializeBrowserSupport () {
     let isModifiedTest = false
     let isTestIsolationEnabled = false
     let isDynamicAtrEnabled = false
+    let shouldCollectCoverage = false
     let hasWarnedMissingBeforeEachTaskResult = false
     let hasWarnedMissingBeforeEachRetryResult = false
     // Array of test names that have been retried and the reason
@@ -1176,6 +1177,7 @@ export default function initializeBrowserSupport () {
           isModifiedTest = suiteConfig.isModifiedTest
           isTestIsolationEnabled = suiteConfig.isTestIsolationEnabled
           isDynamicAtrEnabled = suiteConfig.isDynamicAtrEnabled
+          shouldCollectCoverage = Boolean(suiteConfig.shouldCollectCoverage)
           isTextTerminal = suiteConfig.isTextTerminal
           if (isTextTerminal) {
             // The first test event can precede this task, and an earlier user hook can skip our beforeEach.
@@ -1277,10 +1279,12 @@ export default function initializeBrowserSupport () {
         }
       }
       let coverage
-      try {
-        coverage = originalWindow.__coverage__
-      } catch {
-        // ignore error and continue
+      if (shouldCollectCoverage) {
+        try {
+          coverage = originalWindow.__coverage__
+        } catch {
+          // ignore error and continue
+        }
       }
 
       // Clean up the suppressed error tracking.

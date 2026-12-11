@@ -105,19 +105,34 @@ function removeEmptyCaptureProperties (value) {
   }
 }
 
-session.on('Debugger.paused', async ({ params: { hitBreakpoints: [hitBreakpoint], callFrames } }) => {
-  const probe = breakpointIdToProbe.get(hitBreakpoint)
+session.on('Debugger.paused', async (event) => {
+  const hitBreakpoints = event?.params?.hitBreakpoints
+  const callFrames = event?.params?.callFrames
+  const hitBreakpoint = Array.isArray(hitBreakpoints) ? hitBreakpoints[0] : undefined
+  const probe = hitBreakpoint === undefined ? undefined : breakpointIdToProbe.get(hitBreakpoint)
   if (!probe) {
     log.warn('No probe found for breakpoint', hitBreakpoint)
-    return session.post('Debugger.resume')
+    try {
+      await session.post('Debugger.resume')
+    } catch (err) {
+      log.error('Error resuming debugger after unmatched breakpoint', err)
+    }
+    return
   }
 
   inFlightBreakpointHits++
+  let resumed = false
   try {
+    if (!Array.isArray(callFrames) || callFrames.length === 0) {
+      log.warn('No call frames received for breakpoint', hitBreakpoint)
+      return
+    }
+
     const stack = await getStackFromCallFrames(callFrames)
 
     const { processLocalState } = await getLocalStateForCallFrame(callFrames[0], limits)
 
+    resumed = true
     await session.post('Debugger.resume')
 
     const snapshot = {
@@ -142,7 +157,16 @@ session.on('Debugger.paused', async ({ params: { hitBreakpoints: [hitBreakpoint]
     }
 
     breakpointHitChannel.postMessage({ snapshot })
+  } catch (err) {
+    log.error('Error handling breakpoint hit', err)
   } finally {
+    if (!resumed) {
+      try {
+        await session.post('Debugger.resume')
+      } catch (err) {
+        log.error('Error resuming debugger after breakpoint error', err)
+      }
+    }
     inFlightBreakpointHits--
     scheduleBreakpointHitDrain()
   }

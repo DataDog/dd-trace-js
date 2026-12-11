@@ -17,6 +17,12 @@ const ExposuresWriter = proxyquire('../packages/dd-trace/src/openfeature/writers
 })
 
 const config = getConfig({ service: 'benchmark', version: '1.0.0', env: 'test' })
+const consumerConfig = {
+  url: config.agent.DD_TRACE_AGENT_URL,
+  service: config.service,
+  env: config.env,
+  version: config.version,
+}
 const suite = benchmark('openfeature')
 
 let writer
@@ -131,7 +137,7 @@ for (const consent of [false, true]) {
       onStart () {
         calls = 0
         payloadCount = 0
-        queueWriter = new FlagEvaluationConsumer(config)
+        queueWriter = new FlagEvaluationConsumer(consumerConfig)
         queueWriter.setEnabled(true)
       },
       fn () {
@@ -154,7 +160,7 @@ for (const consent of [false, true]) {
   }
   suite.add(`EVP consumer-only queue-full rejection (${mode})`, {
     onStart () {
-      queueWriter = new FlagEvaluationConsumer(config)
+      queueWriter = new FlagEvaluationConsumer(consumerConfig)
       queueWriter.setEnabled(true)
       for (let i = 0; i < 4096; i++) assert.strictEqual(queueWriter.enqueue(event), true)
     },

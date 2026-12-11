@@ -20,7 +20,7 @@ class AgentlessExporter {
   /**
    * @param {object} config - Configuration object
    * @param {string} [config.site] - The Datadog site. Defaults to 'datadoghq.com'.
-   * @param {number} [config.flushInterval] - Batch flush interval in ms
+   * @param {{ DD_TRACE_FLUSH_INTERVAL: number }} config.flush - Batch flush interval in ms
    * @param {string} [config.env] - Environment name
    * @param {object} config.tags - Tags including runtime-id
    */
@@ -30,7 +30,7 @@ class AgentlessExporter {
 
     try {
       // Agentless traffic carries the Datadog API key, so the intake is always an https endpoint
-      // derived from the site; never config.url (the agent's cleartext http) or the key leaks.
+      // derived from the site. The Agent URL can use cleartext HTTP.
       this._url = new URL(computeIntakeUrl(site))
     } catch (err) {
       log.error('Invalid site for agentless exporter. site=%s. Error: %s', site, err.message)
@@ -88,7 +88,7 @@ class AgentlessExporter {
   export (spans) {
     const appended = this._writer.append(spans)
 
-    const { flushInterval } = this.#config
+    const { DD_TRACE_FLUSH_INTERVAL: flushInterval } = this.#config.flush
 
     if (flushInterval === 0) {
       try {

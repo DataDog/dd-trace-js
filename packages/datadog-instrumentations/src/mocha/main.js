@@ -28,6 +28,8 @@ const {
   getCoveredFilesFromCoverage,
   getExecutableFilesFromCoverage,
   applySkippedCoverageToCoverage,
+  detachPriorSessionCoverage,
+  finalizeSessionGlobalCoverage,
   mergeCoverage,
   resetCoverage,
   getIsFaultyEarlyFlakeDetection,
@@ -77,6 +79,25 @@ const MINIMUM_MOCHA_VERSION = DD_MAJOR >= 6 ? '>=8.0.0' : '>=5.2.0'
  *   pendingTests: Map<object, { hadPending: boolean, pending: unknown }>,
  *   tests: Set<object>
  * }} RunnerRecoveryState
+ * @typedef {{
+ *   originalCoverageMap: object,
+ *   hasCollectedSuiteCoverage: boolean,
+ *   detachedPriorCoverageEntry: object | undefined,
+ *   untestedCoverage: object | undefined,
+ *   isItrEnabled: boolean,
+ *   isCodeCoverageEnabled: boolean,
+ *   isCoverageReportUploadEnabled: boolean,
+ *   isSuitesSkippingEnabled: boolean,
+ *   suitesToSkip: string[],
+ *   isSuitesSkipped: boolean,
+ *   areAllSuitesSkipped: boolean,
+ *   skippedSuites: string[],
+ *   skippableSuitesCoverage: object | undefined,
+ *   skippedSuitesCoverage: object,
+ *   itrCorrelationId: string,
+ *   isForcedToRun: boolean,
+ *   repositoryRoot: string | undefined,
+ * }} RunnerRunState
  */
 
 const patched = new WeakSet()
@@ -89,6 +110,7 @@ const runnerStarted = new WeakSet()
 const readyRunners = new WeakSet()
 const pendingRunnerStarts = new WeakMap()
 const runnerRecoveryStates = new WeakMap()
+const runnerRunStates = new WeakMap()
 const runnersWithPendingCoverageReset = new WeakSet()
 const parallelRunners = new WeakSet()
 const wrappedRunnerEmitPrototypes = new WeakSet()
@@ -98,21 +120,9 @@ const ROOT_SUITE_ARRAY_NAMES = ['tests', 'suites', '_onlyTests', '_onlySuites', 
 let hasWarnedDeprecatedMochaVersion = false
 
 const unskippableSuites = []
-let suitesToSkip = []
-let isSuitesSkipped = false
-let areAllSuitesSkipped = false
-let skippedSuites = []
-let skippableSuitesCoverage
-let skippedSuitesCoverage = {}
-let itrCorrelationId = ''
-let isForcedToRun = false
 const config = {
   earlyFlakeDetectionRetryPolicy: EMPTY_EFD_RETRY_POLICY,
 }
-
-// We'll preserve the original coverage here
-const originalCoverageMap = createCoverageMap()
-let untestedCoverage
 
 // test channels
 const testFinishCh = channel('ci:mocha:test:finish')
@@ -188,24 +198,82 @@ function startRootSuite (test) {
 }
 
 /**
+ * @returns {RunnerRunState}
+ */
+function createRunnerRunState () {
+  return {
+    // We'll preserve the original coverage here
+    originalCoverageMap: createCoverageMap(),
+    hasCollectedSuiteCoverage: false,
+    detachedPriorCoverageEntry: undefined,
+    untestedCoverage: undefined,
+    isItrEnabled: false,
+    isCodeCoverageEnabled: false,
+    isCoverageReportUploadEnabled: false,
+    isSuitesSkippingEnabled: false,
+    suitesToSkip: [],
+    isSuitesSkipped: false,
+    areAllSuitesSkipped: false,
+    skippedSuites: [],
+    skippableSuitesCoverage: undefined,
+    skippedSuitesCoverage: {},
+    itrCorrelationId: '',
+    isForcedToRun: false,
+    repositoryRoot: undefined,
+  }
+}
+
+/**
+ * @param {object} runner
+ * @returns {RunnerRunState}
+ */
+function getOrCreateRunnerRunState (runner) {
+  let state = runnerRunStates.get(runner)
+  if (!state) {
+    state = createRunnerRunState()
+    runnerRunStates.set(runner, state)
+  }
+  return state
+}
+
+/**
+ * @param {string} suiteFile
+ * @param {object} [runner]
+ * @param {boolean} [deferReset] Defers coverage reset until this runner's suite-end reporters finish.
+ */
+function collectSuiteCodeCoverage (suiteFile, runner, deferReset = false) {
+  const runState = runner && runnerRunStates.get(runner)
+  if (!runState?.isCodeCoverageEnabled || !global.__coverage__) {
+    return
+  }
+
+  const coverageFiles = getCoveredFilesFromCoverage(global.__coverage__)
+  testSuiteCodeCoverageCh.publish({
+    coverageFiles,
+    suiteFile,
+  })
+  // We need to reset coverage to get a code coverage per suite
+  // Before that, we preserve the original coverage
+  mergeCoverage(global.__coverage__, runState.originalCoverageMap)
+  runState.hasCollectedSuiteCoverage = true
+  if (deferReset && runner) runnersWithPendingCoverageReset.add(runner)
+  else resetCoverage(global.__coverage__)
+}
+
+/**
  * @param {string} file
  * @param {'pass' | 'fail' | 'skip'} status
- * @param {object} [runner] Defers coverage reset until this runner's suite-end reporters finish.
+ * @param {object} [runner]
+ * @param {boolean} [deferReset] Defers coverage reset until this runner's suite-end reporters finish.
  */
-function finishRootSuite (file, status, runner) {
+function finishRootSuite (file, status, runner, deferReset = false) {
   const ctx = testFileToSuiteCtx.get(file)
   if (!ctx) {
     log.warn('No ctx found for suite', file)
     return
   }
 
-  if (global.__coverage__) {
-    const coverageFiles = getCoveredFilesFromCoverage(global.__coverage__)
-    testSuiteCodeCoverageCh.publish({ coverageFiles, suiteFile: file })
-    mergeCoverage(global.__coverage__, originalCoverageMap)
-    if (runner) runnersWithPendingCoverageReset.add(runner)
-    else resetCoverage(global.__coverage__)
-  }
+  collectSuiteCodeCoverage(file, runner, deferReset)
 
   testSuiteFinishCh.publish({ status, ...ctx.currentStore }, () => {})
 }
@@ -214,11 +282,11 @@ function getSuitePath (suite) {
   return getTestSuitePath(suite.file, process.cwd())
 }
 
-function getSuitesToSkip (originalSuites) {
-  return getSuitesToSkipFromPaths(originalSuites.map(getSuitePath))
+function getSuitesToSkip (originalSuites, suitesToSkip) {
+  return getSuitesToSkipFromPaths(originalSuites.map(getSuitePath), suitesToSkip)
 }
 
-function getSuitesToSkipFromPaths (localSuites) {
+function getSuitesToSkipFromPaths (localSuites, suitesToSkip) {
   const localSuitesSet = new Set(localSuites)
   const suitesToSkipForRun = []
 
@@ -231,8 +299,8 @@ function getSuitesToSkipFromPaths (localSuites) {
   return suitesToSkipForRun
 }
 
-function getFilteredSuites (originalSuites) {
-  const suitesToSkipForRun = getSuitesToSkip(originalSuites)
+function getFilteredSuites (originalSuites, suitesToSkip) {
+  const suitesToSkipForRun = getSuitesToSkip(originalSuites, suitesToSkip)
 
   return originalSuites.reduce((acc, suite) => {
     const testPath = getSuitePath(suite)
@@ -247,12 +315,18 @@ function getFilteredSuites (originalSuites) {
   }, { suitesToRun: [], skippedSuites: new Set(), suitesToSkipForRun })
 }
 
-function isTiaCoverageBackfillEnabled () {
-  return config.isItrEnabled && config.isCoverageReportUploadEnabled
+/**
+ * @param {RunnerRunState} runState
+ */
+function isTiaCoverageBackfillEnabled (runState) {
+  return Boolean(runState.isItrEnabled && runState.isCoverageReportUploadEnabled)
 }
 
-function getCoverageRootDir () {
-  return config.repositoryRoot || process.cwd()
+/**
+ * @param {RunnerRunState} [runState]
+ */
+function getCoverageRootDir (runState) {
+  return runState?.repositoryRoot || config.repositoryRoot || process.cwd()
 }
 
 /**
@@ -271,33 +345,55 @@ function isModifiedTestSuite (testSuiteAbsolutePath) {
   return isModifiedTest(testPath, null, null, config.modifiedFiles, 'mocha')
 }
 
-function shouldReportCodeCoverageLinesPct (hasBackfilledCoverage) {
-  return !isSuitesSkipped || hasBackfilledCoverage
+function shouldReportCodeCoverageLinesPct (runState, hasBackfilledCoverage) {
+  return !runState.isSuitesSkipped || hasBackfilledCoverage
 }
 
-function getSkippedSuitesCoverageForRun () {
-  return isSuitesSkipped && isTiaCoverageBackfillEnabled() && skippableSuitesCoverage !== undefined
-    ? skippableSuitesCoverage
+function getSkippedSuitesCoverageForRun (runState) {
+  return runState.isSuitesSkipped &&
+    isTiaCoverageBackfillEnabled(runState) &&
+    runState.skippableSuitesCoverage !== undefined
+    ? runState.skippableSuitesCoverage
     : {}
 }
 
-function applySkippedCoverageToMochaCoverageMap () {
-  if (!isTiaCoverageBackfillEnabled()) return false
-  return applySkippedCoverageToCoverage(originalCoverageMap, skippedSuitesCoverage, getCoverageRootDir())
+function applySkippedCoverageToMochaCoverageMap (runState) {
+  if (!isTiaCoverageBackfillEnabled(runState)) return false
+  return applySkippedCoverageToCoverage(
+    runState.originalCoverageMap,
+    runState.skippedSuitesCoverage,
+    getCoverageRootDir(runState)
+  )
 }
 
-function getMochaTestSessionCoverageFiles () {
-  return getRelativeCoverageFiles(getExecutableFilesFromCoverage(originalCoverageMap), getCoverageRootDir())
+function getMochaTestSessionCoverageFiles (runState) {
+  return getRelativeCoverageFiles(
+    getExecutableFilesFromCoverage(runState.originalCoverageMap),
+    getCoverageRootDir(runState)
+  )
 }
 
-function resetSuiteSkippingRunState () {
-  isSuitesSkipped = false
-  areAllSuitesSkipped = false
-  skippedSuites = []
-  skippableSuitesCoverage = undefined
-  skippedSuitesCoverage = {}
-  untestedCoverage = undefined
-  config.repositoryRoot = undefined
+/**
+ * @param {RunnerRunState} runState
+ */
+function resetSuiteSkippingRunState (runState) {
+  runState.suitesToSkip = []
+  runState.isSuitesSkipped = false
+  runState.areAllSuitesSkipped = false
+  runState.skippedSuites = []
+  runState.skippableSuitesCoverage = undefined
+  runState.skippedSuitesCoverage = {}
+  runState.itrCorrelationId = ''
+  runState.isForcedToRun = false
+  runState.untestedCoverage = undefined
+  runState.originalCoverageMap = createCoverageMap()
+  runState.hasCollectedSuiteCoverage = false
+  runState.detachedPriorCoverageEntry = undefined
+  runState.isItrEnabled = false
+  runState.isCodeCoverageEnabled = false
+  runState.isCoverageReportUploadEnabled = false
+  runState.isSuitesSkippingEnabled = false
+  runState.repositoryRoot = undefined
   writeCoverageBackfillToCache({})
 }
 
@@ -338,9 +434,22 @@ function getRunCompletionCallbacks (callback) {
 
 function getOnStartHandler (frameworkVersion) {
   return function () {
+    const runState = runnerRunStates.get(this)
+    if (runState) {
+      const shouldSeparatePriorCoverage = Boolean(
+        runState.isCodeCoverageEnabled ||
+        runState.untestedCoverage ||
+        isTiaCoverageBackfillEnabled(runState) ||
+        !runState.isSuitesSkipped
+      )
+      if (shouldSeparatePriorCoverage) {
+        runState.detachedPriorCoverageEntry = detachPriorSessionCoverage(global.__coverage__)
+      }
+    }
     const processArgv = process.argv.slice(2).join(' ')
     const command = `mocha ${processArgv}`
     testSessionStartCh.publish({ command, frameworkVersion })
+    const skippedSuites = runState?.skippedSuites || []
     if (skippedSuites.length) {
       itrSkippedSuitesCh.publish({ skippedSuites, frameworkVersion })
     }
@@ -354,6 +463,9 @@ function getOnStartHandler (frameworkVersion) {
  */
 function getOnEndHandler (isParallel, onDone) {
   return function (frameworkError, onFrameworkErrorDone) {
+    const runState = runnerRunStates.get(this) || createRunnerRunState()
+    runnerRunStates.delete(this)
+
     let status = 'pass'
     let error = frameworkError
     if (this.stats) {
@@ -371,44 +483,87 @@ function getOnEndHandler (isParallel, onDone) {
       error = new Error(`Failed tests: ${this.failures}.`)
     }
     const testSessionEmptyReason = status === 'skip'
-      ? (this.stats.pending > 0 || skippedSuites.length > 0 ? 'all_tests_skipped' : 'zero_tests')
+      ? (this.stats.pending > 0 || runState.skippedSuites.length > 0 ? 'all_tests_skipped' : 'zero_tests')
       : undefined
 
     testFileToSuiteCtx.clear()
 
     let testCodeCoverageLinesTotal
     let testSessionCoverageFiles
-    if (global.__coverage__ || untestedCoverage) {
-      try {
-        let hasBackfilledCoverage = false
-        if (untestedCoverage) {
-          originalCoverageMap.merge(fromCoverageMapToCoverage(untestedCoverage))
+    const {
+      originalCoverageMap,
+      hasCollectedSuiteCoverage,
+      untestedCoverage,
+      detachedPriorCoverageEntry,
+    } = runState
+    if (global.__coverage__ || untestedCoverage || detachedPriorCoverageEntry) {
+      const needsSessionCoverageMap = Boolean(
+        hasCollectedSuiteCoverage ||
+        untestedCoverage ||
+        isTiaCoverageBackfillEnabled(runState) ||
+        !runState.isSuitesSkipped
+      )
+      if (needsSessionCoverageMap) {
+        let shouldRestoreCoverage = hasCollectedSuiteCoverage || Boolean(detachedPriorCoverageEntry)
+        let hasGlobalCoverageMerged = !global.__coverage__
+        try {
+          if (global.__coverage__ && !hasCollectedSuiteCoverage) {
+            mergeCoverage(global.__coverage__, originalCoverageMap)
+            hasGlobalCoverageMerged = true
+          }
+          let hasBackfilledCoverage = false
+          if (untestedCoverage) {
+            originalCoverageMap.merge(fromCoverageMapToCoverage(untestedCoverage))
+            if (hasGlobalCoverageMerged) {
+              shouldRestoreCoverage = true
+            }
+          }
+          hasBackfilledCoverage = applySkippedCoverageToMochaCoverageMap(runState)
+          if (hasBackfilledCoverage && hasGlobalCoverageMerged) {
+            shouldRestoreCoverage = true
+          }
+          if (shouldReportCodeCoverageLinesPct(runState, hasBackfilledCoverage)) {
+            testCodeCoverageLinesTotal = getTestCoverageLinesPercentage(
+              originalCoverageMap,
+              undefined,
+              getCoverageRootDir(runState)
+            )
+          }
+          if (isTiaCoverageBackfillEnabled(runState)) {
+            testSessionCoverageFiles = getMochaTestSessionCoverageFiles(runState)
+          }
+        } catch {
+          // ignore errors
         }
-        hasBackfilledCoverage = applySkippedCoverageToMochaCoverageMap()
-        if (shouldReportCodeCoverageLinesPct(hasBackfilledCoverage)) {
-          testCodeCoverageLinesTotal = getTestCoverageLinesPercentage(
-            originalCoverageMap,
-            undefined,
-            getCoverageRootDir()
-          )
+        if (hasGlobalCoverageMerged || hasCollectedSuiteCoverage || detachedPriorCoverageEntry) {
+          const updatedCoverage = finalizeSessionGlobalCoverage(global.__coverage__, originalCoverageMap, {
+            hasSessionCoverage: hasGlobalCoverageMerged || hasCollectedSuiteCoverage,
+            shouldRestoreCoverage,
+            detachedPriorEntry: detachedPriorCoverageEntry,
+          })
+          if (updatedCoverage !== undefined) {
+            global.__coverage__ = updatedCoverage
+          }
         }
-        if (isTiaCoverageBackfillEnabled()) {
-          testSessionCoverageFiles = getMochaTestSessionCoverageFiles()
+      } else if (detachedPriorCoverageEntry) {
+        const updatedCoverage = finalizeSessionGlobalCoverage(global.__coverage__, undefined, {
+          hasSessionCoverage: false,
+          shouldRestoreCoverage: true,
+          detachedPriorEntry: detachedPriorCoverageEntry,
+        })
+        if (updatedCoverage !== undefined) {
+          global.__coverage__ = updatedCoverage
         }
-      } catch {
-        // ignore errors
       }
-      // restore the original coverage
-      global.__coverage__ = fromCoverageMapToCoverage(originalCoverageMap)
     }
 
     publishWithCompletion(testSessionFinishCh, {
       status,
-      isSuitesSkipped,
+      isSuitesSkipped: runState.isSuitesSkipped,
       testCodeCoverageLinesTotal,
       testSessionCoverageFiles,
-      numSkippedSuites: skippedSuites.length,
-      hasForcedToRunSuites: isForcedToRun,
+      numSkippedSuites: runState.skippedSuites.length,
+      hasForcedToRunSuites: runState.isForcedToRun,
       hasUnskippableSuites: !!unskippableSuites.length,
       error,
       isEarlyFlakeDetectionEnabled: config.isEarlyFlakeDetectionEnabled,
@@ -428,7 +583,7 @@ function getOnEndHandler (isParallel, onDone) {
     logTestOptimizationSummary({
       attemptToFixExecutions,
       newTestsWithDynamicNames,
-      extraSections: areAllSuitesSkipped ? [TEST_IMPACT_ANALYSIS_ALL_TESTS_SKIPPED_MESSAGE] : [],
+      extraSections: runState.areAllSuitesSkipped ? [TEST_IMPACT_ANALYSIS_ALL_TESTS_SKIPPED_MESSAGE] : [],
     })
     loggedAttemptToFixTests.clear()
   }
@@ -959,8 +1114,9 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
     isParallel,
     frameworkVersion,
   }
+  const runState = getOrCreateRunnerRunState(runner)
   let skippableSuitesResponse
-  resetSuiteSkippingRunState()
+  resetSuiteSkippingRunState(runState)
 
   const onReceivedSkippableSuites = (response) => {
     const {
@@ -970,15 +1126,15 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
       skippableSuitesCoverage: responseSkippableSuitesCoverage,
     } = response || {}
     if (!response || err) {
-      suitesToSkip = []
-      skippableSuitesCoverage = undefined
+      runState.suitesToSkip = []
+      runState.skippableSuitesCoverage = undefined
     } else {
-      suitesToSkip = skippableSuites
-      itrCorrelationId = responseItrCorrelationId
-      skippableSuitesCoverage = responseSkippableSuitesCoverage
+      runState.suitesToSkip = skippableSuites
+      runState.itrCorrelationId = responseItrCorrelationId
+      runState.skippableSuitesCoverage = responseSkippableSuitesCoverage
     }
     if (localSuites) {
-      suitesToSkip = getSuitesToSkipFromPaths(localSuites)
+      runState.suitesToSkip = getSuitesToSkipFromPaths(localSuites, runState.suitesToSkip)
       mochaGlobalRunCh.runStores(ctx, () => {
         onFinishRequest()
       })
@@ -999,7 +1155,7 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
     // Root hooks must be selected before .only() removes other files from the test tree.
     for (const name of ROOT_HOOK_NAMES) {
       runner.suite[name] = runner.suite[name].filter(hook => !hook.file ||
-        !suitesToSkip.includes(getSuitePath(hook)) || unskippableSuites.includes(hook.file))
+        !runState.suitesToSkip.includes(getSuitePath(hook)) || unskippableSuites.includes(hook.file))
     }
 
     // We remove the suites that we skip through ITR
@@ -1010,12 +1166,12 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
       filterOnly(runner.suite)
     }
     const numTestsToRun = runner.grepTotal(runner.suite)
-    const filteredSuites = getFilteredSuites(runner.suite.suites)
+    const filteredSuites = getFilteredSuites(runner.suite.suites, runState.suitesToSkip)
     // Root tests share a Mocha suite across files, but TIA still selects them by file.
-    const filteredRootTests = getFilteredSuites(runner.suite.tests)
+    const filteredRootTests = getFilteredSuites(runner.suite.tests, runState.suitesToSkip)
     const { suitesToRun, suitesToSkipForRun } = filteredSuites
 
-    isSuitesSkipped = suitesToRun.length !== runner.suite.suites.length ||
+    runState.isSuitesSkipped = suitesToRun.length !== runner.suite.suites.length ||
       filteredRootTests.suitesToRun.length !== runner.suite.tests.length
 
     log.debug('%d out of %d suites are going to run.', suitesToRun.length, runner.suite.suites.length)
@@ -1029,12 +1185,12 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
     if (runner.suite._onlySuites.length) {
       runner.suite._onlySuites = runner.suite._onlySuites.filter(suite => suitesToRun.includes(suite))
     }
-    areAllSuitesSkipped = isSuitesSkipped && numTestsToRun > 0 && runner.grepTotal(runner.suite) === 0
+    runState.areAllSuitesSkipped = runState.isSuitesSkipped && numTestsToRun > 0 && runner.grepTotal(runner.suite) === 0
 
-    skippedSuites = [...new Set([...filteredSuites.skippedSuites, ...filteredRootTests.skippedSuites])]
-    suitesToSkip = [...new Set([...suitesToSkipForRun, ...filteredRootTests.suitesToSkipForRun])]
-    skippedSuitesCoverage = getSkippedSuitesCoverageForRun()
-    writeCoverageBackfillToCache(skippedSuitesCoverage, getCoverageRootDir())
+    runState.skippedSuites = [...new Set([...filteredSuites.skippedSuites, ...filteredRootTests.skippedSuites])]
+    runState.suitesToSkip = [...new Set([...suitesToSkipForRun, ...filteredRootTests.suitesToSkipForRun])]
+    runState.skippedSuitesCoverage = getSkippedSuitesCoverageForRun(runState)
+    writeCoverageBackfillToCache(runState.skippedSuitesCoverage, getCoverageRootDir(runState))
 
     mochaGlobalRunCh.runStores(ctx, () => {
       onFinishRequest()
@@ -1052,7 +1208,7 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
 
   const onReceivedImpactedTests = (response) => {
     applyModifiedFilesResponse(response)
-    if (config.isSuitesSkippingEnabled) {
+    if (runState.isSuitesSkippingEnabled) {
       requestSkippableSuites()
     } else {
       mochaGlobalRunCh.runStores(ctx, () => {
@@ -1064,7 +1220,7 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
   const continueAfterTestRequests = (hasModifiedFilesResponse = false) => {
     if (config.isImpactedTestsEnabled && !hasModifiedFilesResponse) {
       runStoresWithCompletion(modifiedFilesCh, ctx, onReceivedImpactedTests)
-    } else if (config.isSuitesSkippingEnabled) {
+    } else if (runState.isSuitesSkippingEnabled) {
       requestSkippableSuites()
     } else {
       mochaGlobalRunCh.runStores(ctx, () => {
@@ -1075,17 +1231,20 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
 
   const onReceivedConfiguration = (response) => {
     const {
+      codeOwnersEntries,
       err,
       isTestDynamicInstrumentationEnabled,
       libraryConfig,
       repositoryRoot,
     } = response || {}
+    config.repositoryRoot = repositoryRoot
+    config.codeOwnersEntries = codeOwnersEntries
+    runState.repositoryRoot = repositoryRoot
     if (!response || err || !skippableSuitesCh.hasSubscribers || !knownTestsCh.hasSubscribers) {
       return mochaGlobalRunCh.runStores(ctx, () => {
         onFinishRequest()
       })
     }
-    config.repositoryRoot = repositoryRoot
     config.isEarlyFlakeDetectionEnabled = libraryConfig.isEarlyFlakeDetectionEnabled
     config.earlyFlakeDetectionRetryPolicy =
       libraryConfig.earlyFlakeDetectionRetryPolicy ?? EMPTY_EFD_RETRY_POLICY
@@ -1098,6 +1257,10 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
     config.isCodeCoverageEnabled = libraryConfig.isCodeCoverageEnabled
     config.isCoverageReportUploadEnabled = libraryConfig.isCoverageReportUploadEnabled
     config.isSuitesSkippingEnabled = config.isItrEnabled && libraryConfig.isSuitesSkippingEnabled
+    runState.isItrEnabled = libraryConfig.isItrEnabled === true
+    runState.isCodeCoverageEnabled = libraryConfig.isCodeCoverageEnabled === true
+    runState.isCoverageReportUploadEnabled = libraryConfig.isCoverageReportUploadEnabled === true
+    runState.isSuitesSkippingEnabled = runState.isItrEnabled && libraryConfig.isSuitesSkippingEnabled === true
     config.isFlakyTestRetriesEnabled = libraryConfig.isFlakyTestRetriesEnabled
     config.flakyTestRetriesCount = libraryConfig.flakyTestRetriesCount
     config.isDynamicAtrEnabled = libraryConfig.isDynamicAtrEnabled && satisfies(frameworkVersion, '>=8.0.0')
@@ -1108,10 +1271,13 @@ function getExecutionConfiguration (runner, isParallel, frameworkVersion, onFini
     getTestOptimizationRequestResults({
       isKnownTestsEnabled: config.isKnownTestsEnabled,
       isTestManagementTestsEnabled: config.isTestManagementTestsEnabled,
-      isSuitesSkippingEnabled: config.isSuitesSkippingEnabled,
+      isSuitesSkippingEnabled: runState.isSuitesSkippingEnabled,
       isImpactedTestsEnabled: config.isImpactedTestsEnabled,
       getKnownTests: () => getRunStoresPromise(knownTestsCh, ctx),
-      getTestManagementTests: () => getRunStoresPromise(testManagementTestsCh, ctx),
+      getTestManagementTests: () => getRunStoresPromise(testManagementTestsCh, {
+        ...ctx,
+        testManagementModule: 'mocha',
+      }),
       getSkippableSuites: () => getRunStoresPromise(skippableSuitesCh, ctx),
       getModifiedFiles: () => getRunStoresPromise(modifiedFilesCh, ctx),
     }).then(requestResults => {
@@ -1269,7 +1435,7 @@ function wrapMochaRun (Mocha, frameworkVersion, hookMeta) {
       if (getCodeCoverageCh.hasSubscribers) {
         getCodeCoverageCh.publish({
           onDone: (receivedCodeCoverage) => {
-            untestedCoverage = receivedCodeCoverage
+            getOrCreateRunnerRunState(runner).untestedCoverage = receivedCodeCoverage
             startMochaRunner(runner)
           },
         })
@@ -1336,6 +1502,9 @@ addHook({
       return runMochaRunner(run, this, args)
     }
 
+    const runner = this
+    const runState = createRunnerRunState()
+    runnerRunStates.set(this, runState)
     const { onRunDone, onFlushDone } = getRunCompletionCallbacks(args[0])
     resetRunState(this.suite)
     workerTestAnnotations.clear()
@@ -1428,17 +1597,17 @@ addHook({
       rootPendingCountByFile.delete(file)
 
       const rootTests = rootTestsByFile.get(file) || []
-      finishRootSuite(file, getRootSuiteStatus(rootTests))
+      finishRootSuite(file, getRootSuiteStatus(rootTests), runner, false)
     }
 
-    function finishRootSuiteFallbackForFile (file, runner) {
+    function finishRootSuiteFallbackForFile (file, deferReset = false) {
       const ctx = testFileToSuiteCtx.get(file)
       if (!ctx || !rootPendingCountByFile.has(file)) return
 
       const rootTests = rootTestsByFile.get(file) || []
       const status = haveRootTestsFinished(rootTests) ? getRootSuiteStatus(rootTests) : 'fail'
       rootPendingCountByFile.delete(file)
-      finishRootSuite(file, status, runner)
+      finishRootSuite(file, status, runner, deferReset)
     }
 
     function finishRootSuiteAfterFinalAttempt (test) {
@@ -1544,12 +1713,14 @@ addHook({
             }
             if (testFileToSuiteCtx.get(file)) continue
             const isUnskippable = unskippableSuites.includes(file)
-            isForcedToRun = isUnskippable && suitesToSkip.includes(getTestSuitePath(file, process.cwd()))
+            const isForcedToRun = isUnskippable &&
+              runState.suitesToSkip.includes(getTestSuitePath(file, process.cwd()))
+            if (isForcedToRun) runState.isForcedToRun = true
             const ctx = {
               testSuiteAbsolutePath: file,
               isUnskippable,
               isForcedToRun,
-              itrCorrelationId,
+              itrCorrelationId: runState.itrCorrelationId,
               _pendingRootStart: true, // Now the suite start fires lazily on the first test event for this file
             }
             testFileToSuiteCtx.set(file, ctx)
@@ -1560,12 +1731,14 @@ addHook({
       let ctx = testFileToSuiteCtx.get(suite.file)
       if (!ctx) {
         const isUnskippable = unskippableSuites.includes(suite.file)
-        isForcedToRun = isUnskippable && suitesToSkip.includes(getTestSuitePath(suite.file, process.cwd()))
+        const isForcedToRun = isUnskippable &&
+          runState.suitesToSkip.includes(getTestSuitePath(suite.file, process.cwd()))
+        if (isForcedToRun) runState.isForcedToRun = true
         ctx = {
           testSuiteAbsolutePath: suite.file,
           isUnskippable,
           isForcedToRun,
-          itrCorrelationId,
+          itrCorrelationId: runState.itrCorrelationId,
         }
         testFileToSuiteCtx.set(suite.file, ctx)
         testSuiteStartCh.runStores(ctx, () => {})
@@ -1606,7 +1779,7 @@ addHook({
               continue
             }
 
-            finishRootSuiteFallbackForFile(test.file, this)
+            finishRootSuiteFallbackForFile(test.file, true)
           }
         }
         return
@@ -1638,18 +1811,7 @@ addHook({
         }
       }
 
-      if (global.__coverage__) {
-        const coverageFiles = getCoveredFilesFromCoverage(global.__coverage__)
-
-        testSuiteCodeCoverageCh.publish({
-          coverageFiles,
-          suiteFile: suite.file,
-        })
-        // We need to reset coverage to get a code coverage per suite
-        // Before that, we preserve the original coverage
-        mergeCoverage(global.__coverage__, originalCoverageMap)
-        runnersWithPendingCoverageReset.add(this)
-      }
+      collectSuiteCodeCoverage(suite.file, this, true)
 
       const ctx = testFileToSuiteCtx.get(suite.file)
       if (ctx) {
@@ -1754,6 +1916,8 @@ addHook({
       return run.apply(this, arguments)
     }
 
+    const runState = createRunnerRunState()
+    runnerRunStates.set(this, runState)
     const { onRunDone, onFlushDone } = getRunCompletionCallbacks(cb)
     runnerFailuresAdjusted.delete(this)
     runnerFrameworkErrors.delete(this)
@@ -1790,12 +1954,12 @@ addHook({
           config.isEarlyFlakeDetectionFaulty = true
         }
       }
-      if (config.isSuitesSkippingEnabled && suitesToSkip.length) {
+      if (runState.isSuitesSkippingEnabled && runState.suitesToSkip.length) {
         const filteredFiles = []
         const skippedFiles = []
         for (const file of files) {
           const testPath = getTestSuitePath(file, process.cwd())
-          const shouldSkip = suitesToSkip.includes(testPath)
+          const shouldSkip = runState.suitesToSkip.includes(testPath)
           const isUnskippable = unskippableSuites.includes(file)
           if (shouldSkip && !isUnskippable) {
             skippedFiles.push(testPath)
@@ -1803,11 +1967,11 @@ addHook({
             filteredFiles.push(file)
           }
         }
-        isSuitesSkipped = skippedFiles.length > 0
-        areAllSuitesSkipped = options.grep === undefined && files.length > 0 && filteredFiles.length === 0
-        skippedSuites = skippedFiles
-        skippedSuitesCoverage = getSkippedSuitesCoverageForRun()
-        writeCoverageBackfillToCache(skippedSuitesCoverage, getCoverageRootDir())
+        runState.isSuitesSkipped = skippedFiles.length > 0
+        runState.areAllSuitesSkipped = options.grep === undefined && files.length > 0 && filteredFiles.length === 0
+        runState.skippedSuites = skippedFiles
+        runState.skippedSuitesCoverage = getSkippedSuitesCoverageForRun(runState)
+        writeCoverageBackfillToCache(runState.skippedSuitesCoverage, getCoverageRootDir(runState))
         run.apply(this, [onRunDone, { files: filteredFiles, options }])
       } else {
         run.apply(this, arguments)
@@ -1856,10 +2020,13 @@ addHook({
   }
 
   shimmer.wrap(BufferedWorkerPool.prototype, 'run', run => async function (testSuiteAbsolutePath, workerArgs) {
+    const hasWorkerRepositoryMetadata = config.repositoryRoot !== undefined || config.codeOwnersEntries !== undefined
+    const shouldProcessWorkerTestResults = config.isKnownTestsEnabled ||
+      config.isTestManagementTestsEnabled ||
+      config.isImpactedTestsEnabled
     if (!testFinishCh.hasSubscribers ||
-        (!config.isKnownTestsEnabled &&
-        !config.isTestManagementTestsEnabled &&
-        !config.isImpactedTestsEnabled &&
+        (!hasWorkerRepositoryMetadata &&
+        !shouldProcessWorkerTestResults &&
         !config.isFlakyTestRetriesEnabled &&
         !isFailedTestReplayEnabled())) {
       return run.apply(this, arguments)
@@ -1868,6 +2035,13 @@ addHook({
     const testPath = getTestSuitePath(testSuiteAbsolutePath, process.cwd())
 
     const newWorkerArgs = { ...workerArgs }
+
+    if (config.repositoryRoot !== undefined) {
+      newWorkerArgs._ddRepositoryRoot = config.repositoryRoot
+    }
+    if (config.codeOwnersEntries !== undefined) {
+      newWorkerArgs._ddCodeOwnersEntries = config.codeOwnersEntries
+    }
 
     if (config.isKnownTestsEnabled) {
       if (config.knownTests?.mocha) {
@@ -1925,6 +2099,10 @@ addHook({
         newWorkerArgs,
       ]
     )
+
+    if (!shouldProcessWorkerTestResults) {
+      return testFileResult
+    }
 
     const tests = testFileResult
       .events

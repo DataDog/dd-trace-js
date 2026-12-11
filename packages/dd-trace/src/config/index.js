@@ -413,14 +413,19 @@ class Config extends ConfigBase {
       setAndTrack(this, 'featureFlags.DD_FEATURE_FLAGS_ENABLED', false)
     }
 
-    if (this.url ||
+    if (this.agent.DD_TRACE_AGENT_URL ||
         os.type() !== 'Windows_NT' &&
         !trackedConfigOrigins.has('hostname') &&
         !trackedConfigOrigins.has('port') &&
         fs.existsSync('/var/run/datadog/apm.socket')) {
-      setAndTrack(this, 'url', new URL(this.url || 'unix:///var/run/datadog/apm.socket'))
+      setAndTrack(this, 'agent.DD_TRACE_AGENT_URL',
+        new URL(this.agent.DD_TRACE_AGENT_URL || 'unix:///var/run/datadog/apm.socket'))
     } else {
-      setAndTrack(this, 'url', new URL(format({ protocol: 'http:', hostname: this.hostname, port: this.port })))
+      setAndTrack(this, 'agent.DD_TRACE_AGENT_URL', new URL(format({
+        protocol: 'http:',
+        hostname: this.hostname,
+        port: this.port,
+      })))
     }
 
     if (this.isCiVisibility) {
@@ -428,10 +433,10 @@ class Config extends ConfigBase {
       this.tags[ORIGIN_KEY] = 'ciapp-test'
     }
     // Compute OTLP logs and metrics URLs to send payloads to the active Datadog Agent
-    const agentHostname = this.hostname || /** @type {URL} */ (this.url).hostname
+    const agentHostname = this.hostname || this.agent.DD_TRACE_AGENT_URL.hostname
 
-    if (!trackedConfigOrigins.has('dogstatsd.hostname')) {
-      setAndTrack(this, 'dogstatsd.hostname', agentHostname)
+    if (!trackedConfigOrigins.has('dogstatsd.DD_DOGSTATSD_HOST')) {
+      setAndTrack(this, 'dogstatsd.DD_DOGSTATSD_HOST', agentHostname)
     }
     if (this.DD_METRICS_OTEL_ENABLED &&
         trackedConfigOrigins.has('OTEL_METRICS_EXPORTER') &&
@@ -487,25 +492,27 @@ class Config extends ConfigBase {
     }
 
     // TODO: Remove the experimental env vars as a major or deprecate the option?
-    if (this.experimental?.b3) {
-      if (!this.tracePropagationStyle.inject.includes('b3')) {
-        this.tracePropagationStyle.inject.push('b3')
+    if (this.propagation.DD_TRACE_EXPERIMENTAL_B3_ENABLED) {
+      const extract = this.propagation.DD_TRACE_PROPAGATION_STYLE_EXTRACT
+      const inject = this.propagation.DD_TRACE_PROPAGATION_STYLE_INJECT
+      if (!inject.includes('b3')) {
+        inject.push('b3')
       }
-      if (!this.tracePropagationStyle.extract.includes('b3')) {
-        this.tracePropagationStyle.extract.push('b3')
+      if (!extract.includes('b3')) {
+        extract.push('b3')
       }
-      if (!this.tracePropagationStyle.inject.includes('b3 single header')) {
-        this.tracePropagationStyle.inject.push('b3 single header')
+      if (!inject.includes('b3 single header')) {
+        inject.push('b3 single header')
       }
-      if (!this.tracePropagationStyle.extract.includes('b3 single header')) {
-        this.tracePropagationStyle.extract.push('b3 single header')
+      if (!extract.includes('b3 single header')) {
+        extract.push('b3 single header')
       }
-      setAndTrack(this, 'tracePropagationStyle.inject', this.tracePropagationStyle.inject)
-      setAndTrack(this, 'tracePropagationStyle.extract', this.tracePropagationStyle.extract)
+      setAndTrack(this, 'propagation.DD_TRACE_PROPAGATION_STYLE_INJECT', inject)
+      setAndTrack(this, 'propagation.DD_TRACE_PROPAGATION_STYLE_EXTRACT', extract)
     }
 
     if (IS_AWS_LAMBDA && !fs.existsSync(DATADOG_MINI_AGENT_PATH)) {
-      setAndTrack(this, 'flushInterval', 0)
+      setAndTrack(this, 'flush.DD_TRACE_FLUSH_INTERVAL', 0)
     }
 
     if (!trackedConfigOrigins.has('lambda.DD_LAMBDA_FIPS_MODE') &&
@@ -529,14 +536,16 @@ class Config extends ConfigBase {
       setAndTrack(this, 'instrumentationSource', 'ssi')
     }
 
-    if (!trackedConfigOrigins.has('runtimeMetrics.enabled') && this.OTEL_METRICS_EXPORTER === 'none') {
-      setAndTrack(this, 'runtimeMetrics.enabled', false)
+    if (!trackedConfigOrigins.has('runtimeMetrics.DD_RUNTIME_METRICS_ENABLED') &&
+        this.OTEL_METRICS_EXPORTER === 'none') {
+      setAndTrack(this, 'runtimeMetrics.DD_RUNTIME_METRICS_ENABLED', false)
     }
 
     if (this.DD_SPAN_SAMPLING_RULES_FILE) {
       try {
         // TODO: Should we log a warning in case this is defined next to spanSamplingRules?
-        setAndTrack(this, 'spanSamplingRules', transformers.toCamelCase(JSON.parse(this.DD_SPAN_SAMPLING_RULES_FILE)))
+        setAndTrack(this, 'sampling.DD_SPAN_SAMPLING_RULES',
+          transformers.toCamelCase(JSON.parse(this.DD_SPAN_SAMPLING_RULES_FILE)))
       } catch (error) {
         log.warn('Error reading span sampling rules file %s; %o', this.DD_SPAN_SAMPLING_RULES_FILE, error)
       }
@@ -554,10 +563,11 @@ class Config extends ConfigBase {
 
     if (this.llmobs.DD_LLMOBS_ENABLED) {
       // LLMObs payloads use APM structured metadata, which is only supported by protocol v0.4.
-      if (this.protocolVersion !== '0.4') {
-        log.warn('LLM Observability requires protocol version 0.4 - overriding choice of %s', this.protocolVersion)
+      if (this.agent.DD_TRACE_AGENT_PROTOCOL_VERSION !== '0.4') {
+        log.warn('LLM Observability requires protocol version 0.4 - overriding choice of %s',
+          this.agent.DD_TRACE_AGENT_PROTOCOL_VERSION)
       }
-      setAndTrack(this, 'protocolVersion', '0.4')
+      setAndTrack(this, 'agent.DD_TRACE_AGENT_PROTOCOL_VERSION', '0.4')
     }
 
     if (this.OTEL_RESOURCE_ATTRIBUTES) {
@@ -664,13 +674,16 @@ class Config extends ConfigBase {
     if (this.isCiVisibility) {
       // Test Optimization reports its metrics through instrumentation telemetry, not DogStatsD.
       set(this, 'dogstatsd', undefined)
-      setAndTrack(this, 'runtimeMetrics.enabled', false)
+      setAndTrack(this, 'runtimeMetrics.DD_RUNTIME_METRICS_ENABLED', false)
     }
 
     const isTestOptimizationWorker = this.isCiVisibility &&
       TEST_OPTIMIZATION_WORKER_EXPORTERS.has(this.tracing.DD_TRACE_EXPERIMENTAL_EXPORTER)
     if (isTestOptimizationWorker) {
       setAndTrack(this, 'telemetry.DD_INSTRUMENTATION_TELEMETRY_ENABLED', false)
+      if (!trackedConfigOrigins.has('DD_CRASHTRACKING_ENABLED')) {
+        setAndTrack(this, 'DD_CRASHTRACKING_ENABLED', false)
+      }
     }
 
     if (this.DD_AGENTLESS_ENABLED) {
@@ -683,13 +696,40 @@ class Config extends ConfigBase {
       if (this.DD_API_KEY === undefined) {
         setAndTrack(this, 'dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_ENABLED', false)
       }
-      setAndTrack(this, 'runtimeMetrics.enabled', false)
-      setAndTrack(this, 'dsmEnabled', false)
-      const profilingExporters = this.DD_PROFILING_EXPORTERS.filter(exporter => exporter !== 'agent')
-      setAndTrack(this, 'DD_PROFILING_EXPORTERS', profilingExporters)
-      if (profilingExporters.length === 0) {
-        setAndTrack(this, 'profiling.DD_PROFILING_ENABLED', 'false')
+      setAndTrack(this, 'runtimeMetrics.DD_RUNTIME_METRICS_ENABLED', false)
+      setAndTrack(this, 'dataStreams.DD_DATA_STREAMS_ENABLED', false)
+      // Without an agent, there's no agent destination for pprof profiles. With OTLP, the agent destination stands
+      // for the OTLP profiles endpoint, which agentless mode has.
+      if (this.OTEL_PROFILES_EXPORTER !== 'otlp') {
+        const profilingExporters = this.DD_PROFILING_EXPORTERS.filter(exporter => exporter !== 'agent')
+        setAndTrack(this, 'DD_PROFILING_EXPORTERS', profilingExporters)
       }
+    }
+
+    if (this.OTEL_PROFILES_EXPORTER === 'none' && !trackedConfigOrigins.has('profiling.DD_PROFILING_ENABLED')) {
+      setAndTrack(this, 'profiling.DD_PROFILING_ENABLED', 'false')
+    }
+    // OTLP profiles are an OpenTelemetry signal too: like the others, OTEL_SDK_DISABLED disables them, even over an
+    // explicit Datadog opt-in. With OTLP export, that disables profiling.
+    if (this.OTEL_SDK_DISABLED && this.OTEL_PROFILES_EXPORTER === 'otlp') {
+      this.#deactivate(
+        'profiling.DD_PROFILING_ENABLED',
+        'Profiling is disabled, because OTEL_SDK_DISABLED=true disables the OpenTelemetry SDK, which exports ' +
+          'profiles with OTEL_PROFILES_EXPORTER=otlp.',
+        'false'
+      )
+    }
+
+    // Without a destination, the profiler would collect profiles only to discard them, whichever their format
+    if (this.DD_PROFILING_EXPORTERS.length === 0) {
+      this.#deactivate(
+        'profiling.DD_PROFILING_ENABLED',
+        this.DD_AGENTLESS_ENABLED && this.OTEL_PROFILES_EXPORTER !== 'otlp'
+          ? 'Profiling is disabled, because agentless mode has no agent to send profiles to, and ' +
+            'DD_PROFILING_EXPORTERS lists no other destination.'
+          : 'Profiling is disabled, because DD_PROFILING_EXPORTERS lists no destination for profiles.',
+        'false'
+      )
     }
 
     if (this.DD_AGENTLESS_LOG_SUBMISSION_ENABLED && this.DD_LOGS_OTEL_ENABLED) {
@@ -703,8 +743,8 @@ class Config extends ConfigBase {
       // Enable hostname reporting
       setAndTrack(this, 'reportHostname', true)
       // Agentless intake only accepts 64-bit trace IDs; disable 128-bit generation
-      if (!trackedConfigOrigins.has('traceId128BitGenerationEnabled')) {
-        setAndTrack(this, 'traceId128BitGenerationEnabled', false)
+      if (!trackedConfigOrigins.has('traceId.DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED')) {
+        setAndTrack(this, 'traceId.DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED', false)
       }
     }
 
@@ -722,12 +762,6 @@ class Config extends ConfigBase {
       } catch {
         this.#deactivate('DD_LOGS_OTEL_ENABLED', 'DD_LOGS_OTEL_ENABLED requires the @opentelemetry/api-logs package.')
       }
-    }
-
-    // Disable log injection when OTEL logs are enabled
-    // OTEL logs and DD log injection are mutually exclusive
-    if (this.DD_LOGS_OTEL_ENABLED) {
-      setAndTrack(this, 'logInjection', false)
     }
 
     // OTEL_PROPAGATORS is not an alias, as its values differ: an empty value is unset and `none` disables
@@ -769,7 +803,8 @@ class Config extends ConfigBase {
       }
     }
 
-    if (this.OTEL_TRACES_EXPORTER === 'otlp' && trackedConfigOrigins.has('protocolVersion')) {
+    if (this.OTEL_TRACES_EXPORTER === 'otlp' &&
+        trackedConfigOrigins.has('agent.DD_TRACE_AGENT_PROTOCOL_VERSION')) {
       log.warn('DD_TRACE_AGENT_PROTOCOL_VERSION is set, disabling OTLP traces export')
       setAndTrack(this, 'OTEL_TRACES_EXPORTER', 'none')
       if (this.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
@@ -778,40 +813,33 @@ class Config extends ConfigBase {
     }
 
     if (this.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
-      if (this.spanAttributeSchema !== 'v0') {
+      if (this.tracing.DD_TRACE_SPAN_ATTRIBUTE_SCHEMA !== 'v0') {
         log.warn('DD_TRACE_OTEL_SEMANTICS_ENABLED requires DD_TRACE_SPAN_ATTRIBUTE_SCHEMA to be "v0". Resetting')
       }
-      if (this.spanComputePeerService) {
+      if (this.tracing.DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED) {
         log.warn(
           'DD_TRACE_OTEL_SEMANTICS_ENABLED requires DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED to be false. Resetting'
         )
       }
-      setAndTrack(this, 'spanAttributeSchema', 'v0')
-      setAndTrack(this, 'spanComputePeerService', false)
-    } else if (!trackedConfigOrigins.has('spanComputePeerService') && this.spanAttributeSchema !== 'v0') {
-      setAndTrack(this, 'spanComputePeerService', true)
+      setAndTrack(this, 'tracing.DD_TRACE_SPAN_ATTRIBUTE_SCHEMA', 'v0')
+      setAndTrack(this, 'tracing.DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED', false)
+    } else if (!trackedConfigOrigins.has('tracing.DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED') &&
+      this.tracing.DD_TRACE_SPAN_ATTRIBUTE_SCHEMA !== 'v0') {
+      setAndTrack(this, 'tracing.DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED', true)
     }
 
     // An explicit OTel sampler also applies to native trace exporters.
-    if (!trackedConfigOrigins.has('sampleRate') &&
+    if (!trackedConfigOrigins.has('sampling.DD_TRACE_SAMPLE_RATE') &&
         (trackedConfigOrigins.has('OTEL_TRACES_SAMPLER') || usesOtlpTraceExporter(this))) {
-      setAndTrack(this, 'sampleRate',
+      setAndTrack(this, 'sampling.DD_TRACE_SAMPLE_RATE',
         getFromOtelSamplerMap(this.OTEL_TRACES_SAMPLER, this.OTEL_TRACES_SAMPLER_ARG))
-    }
-
-    // All sampler options are tracked as individual values. No need to track the sampler object as a whole.
-    this.sampler = {
-      rules: this.samplingRules,
-      rateLimit: this.rateLimit,
-      sampleRate: this.sampleRate,
-      spanSamplingRules: this.spanSamplingRules,
     }
 
     if (agentlessTracingEnabled && !this.isCiVisibility) {
       // Disable rate limiting - server-side sampling will be used
-      setAndTrack(this, 'sampler.rateLimit', -1)
+      setAndTrack(this, 'sampling.DD_TRACE_RATE_LIMIT', -1)
       // Clear sampling rules - server-side sampling handles this
-      setAndTrack(this, 'sampler.rules', [])
+      setAndTrack(this, 'sampling.DD_TRACE_SAMPLING_RULES', [])
     }
 
     // TODO: This could likely be moved to the base class and allow easier GRPC handling
@@ -844,6 +872,11 @@ class Config extends ConfigBase {
       setAndTrack(this, 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT', `${defaultOtlpBase}/v1/traces`)
       assignOtlpHeaderApiKey('OTEL_EXPORTER_OTLP_TRACES_HEADERS')
     }
+    if (this.OTEL_PROFILES_EXPORTER === 'otlp' && !this.OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT) {
+      // The OTLP specification's path for the profiles signal while it is in development
+      setAndTrack(this, 'OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT', `${defaultOtlpBase}/v1development/profiles`)
+      assignOtlpHeaderApiKey('OTEL_EXPORTER_OTLP_PROFILES_HEADERS')
+    }
 
     setAndTrack(this, 'OTEL_TRACES_SPAN_METRICS_ENABLED', this.OTEL_TRACES_SPAN_METRICS_ENABLED ?? false)
 
@@ -870,7 +903,7 @@ class Config extends ConfigBase {
     if (unsupportedRuntime !== undefined) {
       if (unsupportedRuntime === 'Bun') {
         this.#deactivate(
-          'runtimeMetrics.native',
+          'runtimeMetrics.DD_RUNTIME_METRICS_NATIVE',
           'Native runtime metrics are disabled, because they do not work on Bun.'
         )
         this.#deactivate(
@@ -916,16 +949,18 @@ class Config extends ConfigBase {
    *
    * @param {ConfigPath} name
    * @param {string} reason
+   * @param {false | 'false'} [value] - The option's value when it's off: false, or 'false' for string options
    */
-  #deactivate (name, reason) {
-    if (!get(this, name)) return
+  #deactivate (name, reason, value = false) {
+    const current = get(this, name)
+    if (!current || current === value) return
 
     if (this.startupLogs && trackedConfigOrigins.has(name) && !this.#explainedDeactivations.has(name)) {
       this.#explainedDeactivations.add(name)
       // `log.warn` only prints with debug logging enabled, so write the diagnostic like the startup logs do
       warn(`DATADOG TRACER DIAGNOSTIC - ${reason}`)
     }
-    setAndTrack(this, name, false)
+    setAndTrack(this, name, value)
   }
 }
 

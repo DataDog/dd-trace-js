@@ -11,6 +11,7 @@ const getConfig = require('../../config')
 
 let isGitEnabled
 let gitCacheDir
+let isCacheDirReady = false
 
 function ensureCacheDir () {
   if (isGitEnabled === undefined) {
@@ -23,20 +24,29 @@ function ensureCacheDir () {
   }
 
   if (!isGitEnabled) return false
+  if (isCacheDirReady) return true
 
   try {
-    if (fs.existsSync(gitCacheDir)) {
-      const stats = fs.statSync(gitCacheDir)
+    let stats
+    try {
+      stats = fs.statSync(gitCacheDir)
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err
+    }
+
+    if (stats) {
       if (!stats.isDirectory()) {
         throw new Error(`Cache directory path exists but is not a directory: ${gitCacheDir}`)
       }
     } else {
       fs.mkdirSync(gitCacheDir, { recursive: true })
     }
+    isCacheDirReady = true
     return true
   } catch (err) {
     log.error('Failed to create git cache directory, disabling cache', err)
     isGitEnabled = false
+    isCacheDirReady = false
     return false
   }
 }
@@ -53,27 +63,47 @@ function getCacheFilePath (cacheKey) {
 }
 
 function getCache (cacheKey) {
-  if (!ensureCacheDir()) return null
+  if (!ensureCacheDir()) return
 
   try {
-    const cacheFilePath = getCacheFilePath(cacheKey)
-    if (!fs.existsSync(cacheFilePath)) {
-      return
-    }
-
-    return fs.readFileSync(cacheFilePath, 'utf8')
+    return fs.readFileSync(path.join(gitCacheDir, `${cacheKey}.cache`), 'utf8')
   } catch (err) {
-    log.error('Failed to read git cache', err)
+    if (err.code !== 'ENOENT') {
+      log.error('Failed to read git cache', err)
+    }
   }
 }
 
 function setCache (cacheKey, result) {
   if (!ensureCacheDir()) return
 
+  const cacheFilePath = path.join(gitCacheDir, `${cacheKey}.cache`)
+  const writeAtomically = () => {
+    const tempFilePath = `${cacheFilePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
+    try {
+      fs.writeFileSync(tempFilePath, result, 'utf8')
+      fs.renameSync(tempFilePath, cacheFilePath)
+    } catch (err) {
+      try { fs.unlinkSync(tempFilePath) } catch { /* ignore */ }
+      throw err
+    }
+  }
+
   try {
-    const cacheFilePath = getCacheFilePath(cacheKey)
-    fs.writeFileSync(cacheFilePath, result, 'utf8')
+    writeAtomically()
   } catch (err) {
+    if (err.code === 'ENOENT') {
+      isCacheDirReady = false
+      if (ensureCacheDir()) {
+        try {
+          writeAtomically()
+          return
+        } catch (retryErr) {
+          log.error('Failed to write git cache', retryErr)
+          return
+        }
+      }
+    }
     log.error('Failed to write git cache', err)
   }
 }
@@ -140,7 +170,7 @@ function cachedExec (cmd, flags, options) {
   }
   const cacheKey = getCacheKey(cmd, flags, options.cwd)
   const cachedResult = getCache(cacheKey)
-  if (cachedResult !== undefined) {
+  if (typeof cachedResult === 'string') {
     if (cachedResult.startsWith(GIT_COMMAND_FAILED_PREFIX)) {
       throw deserializeCachedError(cachedResult)
     }
@@ -169,7 +199,7 @@ async function cachedExecAsync (cmd, flags, options) {
   }
   const cacheKey = getCacheKey(cmd, flags, execOptions.cwd)
   const cachedResult = getCache(cacheKey)
-  if (cachedResult !== undefined) {
+  if (typeof cachedResult === 'string') {
     if (cachedResult.startsWith(GIT_COMMAND_FAILED_PREFIX)) {
       throw deserializeCachedError(cachedResult)
     }

@@ -209,6 +209,27 @@ function uploadPackFile ({ url, isEvpProxy, evpProxyPrefix, packFileToUpload, re
   })
 }
 
+/**
+ * Removes temporary packfiles and their companion index files after upload completes or fails.
+ *
+ * @param {string[]} packFiles
+ */
+function cleanupPackFiles (packFiles) {
+  for (const packFile of new Set(packFiles)) {
+    const filesToRemove = packFile.endsWith('.pack')
+      ? [packFile, `${packFile.slice(0, -5)}.idx`]
+      : [packFile]
+
+    for (const filePath of filesToRemove) {
+      try {
+        fs.rmSync(filePath, { force: true })
+      } catch (err) {
+        log.debug('Failed to clean up temporary packfile %s: %s', filePath, err.message)
+      }
+    }
+  }
+}
+
 function generateAndUploadPackFiles ({
   url,
   isEvpProxy,
@@ -236,6 +257,7 @@ function generateAndUploadPackFiles ({
     totalUploadedBytes += byteLength
     if (err || packFileIndex === packFilesToUpload.length) {
       distributionMetric(TELEMETRY_GIT_REQUESTS_OBJECT_PACKFILES_BYTES, {}, totalUploadedBytes)
+      cleanupPackFiles(packFilesToUpload)
       return callback(err)
     }
     return uploadPackFile(
@@ -338,8 +360,12 @@ function sendGitMetadata (url, { isEvpProxy, evpProxyPrefix }, configRepositoryU
       return done(null)
     }
 
-    // If it has already unshallowed or the clone is not shallow, we move on
-    if (hasCheckedShallow || !isShallowRepository(false, gitRoot)) {
+    // If it has already unshallowed, unshallowing is disabled, or the clone is not shallow, we move on
+    if (
+      hasCheckedShallow ||
+      !getConfig().testOptimization.DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED ||
+      !isShallowRepository(false, gitRoot)
+    ) {
       notifyHistoryReady()
       const headCommit = configCommitSha || latestCommits[0]
       return generateAndUploadPackFiles({
@@ -354,9 +380,7 @@ function sendGitMetadata (url, { isEvpProxy, evpProxyPrefix }, configRepositoryU
     }
     // Otherwise we unshallow and get commits to upload again
     log.debug('It is shallow clone, unshallowing...')
-    if (getConfig().testOptimization.DD_CIVISIBILITY_GIT_UNSHALLOW_ENABLED) {
-      unshallowRepository(false, configCommitSha, gitRoot)
-    }
+    unshallowRepository(false, configCommitSha, gitRoot)
     notifyHistoryReady()
 
     // The latest commits change after unshallowing

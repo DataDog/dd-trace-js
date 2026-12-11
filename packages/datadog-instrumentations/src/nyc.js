@@ -78,11 +78,24 @@ addHook({
     if (reportPromise && typeof reportPromise.then === 'function') {
       // Return a new promise that waits for both the report AND the coverage upload
       return reportPromise.then(() => {
+        if (!codeCoverageReportCh.hasSubscribers) {
+          return
+        }
         return new Promise((resolve) => {
-          codeCoverageReportCh.publish({
-            rootDir: nycInstance.cwd,
-            onDone: resolve,
-          })
+          let settled = false
+          const onDone = () => {
+            if (settled) return
+            settled = true
+            resolve()
+          }
+          try {
+            codeCoverageReportCh.publish({
+              rootDir: nycInstance.cwd,
+              onDone,
+            })
+          } catch {
+            onDone()
+          }
         })
       })
     }

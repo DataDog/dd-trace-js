@@ -44,6 +44,8 @@ const runnerToFiles = new WeakMap()
 const runnerToFailedHooks = new WeakMap()
 const isWebdriverioWorker = !!getEnvironmentVariable(WEBDRIVERIO_WORKER_ENV)
 let configurationRequestId = 0
+let hasPublishedWorkerRepositoryMetadata = false
+let publishedWorkerRepositoryRoot
 
 /**
  * Sends a message to the WebdriverIO launcher without surfacing closed IPC channels.
@@ -67,6 +69,25 @@ function sendWebdriverioMessage (message, onError, onDone) {
  * @param {object} options
  */
 function applyMochaOptions (options) {
+  if ('_ddRepositoryRoot' in options || '_ddCodeOwnersEntries' in options) {
+    const repositoryRoot = options._ddRepositoryRoot
+    const codeOwnersEntries = options._ddCodeOwnersEntries
+    delete options._ddRepositoryRoot
+    delete options._ddCodeOwnersEntries
+    if (
+      (repositoryRoot !== undefined || codeOwnersEntries !== undefined) &&
+      (!hasPublishedWorkerRepositoryMetadata || publishedWorkerRepositoryRoot !== repositoryRoot)
+    ) {
+      hasPublishedWorkerRepositoryMetadata = true
+      publishedWorkerRepositoryRoot = repositoryRoot
+      config.repositoryRoot = repositoryRoot
+      config.codeOwnersEntries = codeOwnersEntries
+      workerConfigurationCh.publish({
+        codeOwnersEntries,
+        repositoryRoot,
+      })
+    }
+  }
   if (options._ddIsKnownTestsEnabled) {
     config.isKnownTestsEnabled = true
     config.isEarlyFlakeDetectionEnabled = options._ddIsEfdEnabled
@@ -410,6 +431,7 @@ function wrapMochaRun (Mocha, frameworkVersion) {
       if (configuration) {
         Object.assign(config, configuration)
         workerConfigurationCh.publish({
+          codeOwnersEntries: config.codeOwnersEntries,
           libraryConfig: config,
           repositoryRoot: config.repositoryRoot,
           testFramework: config.testFramework,

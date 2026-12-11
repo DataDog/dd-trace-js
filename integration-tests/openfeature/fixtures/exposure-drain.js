@@ -1,10 +1,11 @@
 'use strict'
 
 require('../../..')
+const getConfig = require('../../../packages/dd-trace/src/config')
 const ExposuresWriter = require('../../../packages/dd-trace/src/openfeature/writers/exposures')
 
 const [url, count, applicationMs] = process.argv.slice(2)
-const writer = new ExposuresWriter({ url: new URL(url), service: 'shutdown-test' })
+const writer = new ExposuresWriter(getConfig({ url, service: 'shutdown-test' }))
 writer.setEnabled(true)
 const start = Date.now()
 let beforeExitMs

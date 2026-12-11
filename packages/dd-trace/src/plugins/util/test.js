@@ -8,7 +8,7 @@ const { getLageTestSessionName } = require('../../ci-visibility/lage')
 const resolveRunfilePath = require('../../ci-visibility/resolve-runfile-path')
 const log = require('../../log')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../config/helper')
-const { getSegment } = require('../../util')
+const { decodeFileUrl, getSegment } = require('../../util')
 const { parse } = require('../../../../../vendor/dist/jest-docblock')
 const satisfies = require('../../../../../vendor/dist/semifies')
 
@@ -366,26 +366,34 @@ const POSSIBLE_BASE_BRANCHES = ['main', 'master', 'preprod', 'prod', 'dev', 'dev
 const BASE_LIKE_BRANCH_FILTER = /^(main|master|preprod|prod|dev|development|trunk|release\/.*|hotfix\/.*)$/
 
 /**
+ * Copies request error tags from a test session's tag map directly onto a target object.
+ * @param {Record<string, unknown>} target
+ * @param {Record<string, unknown> | undefined} sessionTags
+ */
+function assignSessionRequestErrorTags (target, sessionTags) {
+  if (!sessionTags || typeof sessionTags !== 'object') return
+  if (sessionTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS] === 'true') {
+    target[DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS] = 'true'
+  }
+  if (sessionTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS] === 'true') {
+    target[DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS] = 'true'
+  }
+  if (sessionTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS] === 'true') {
+    target[DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS] = 'true'
+  }
+  if (sessionTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_TEST_MANAGEMENT_TESTS] === 'true') {
+    target[DD_CI_LIBRARY_CONFIGURATION_ERROR_TEST_MANAGEMENT_TESTS] = 'true'
+  }
+}
+
+/**
  * Returns request error tags from a test session span for propagation to child events.
- * @param {{ context: () => { getTag?: (key: string) => string } } | undefined} sessionSpan
+ * @param {{ context: () => { getTags?: () => Record<string, string> } } | undefined} sessionSpan
  * @returns {Record<string, string>}
  */
 function getSessionRequestErrorTags (sessionSpan) {
-  const tags = sessionSpan?.context()?.getTags?.()
   const sessionRequestErrorTags = {}
-  if (!tags || typeof tags !== 'object') return {}
-  if (tags[DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS] === 'true') {
-    sessionRequestErrorTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS] = 'true'
-  }
-  if (tags[DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS] === 'true') {
-    sessionRequestErrorTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS] = 'true'
-  }
-  if (tags[DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS] === 'true') {
-    sessionRequestErrorTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_KNOWN_TESTS] = 'true'
-  }
-  if (tags[DD_CI_LIBRARY_CONFIGURATION_ERROR_TEST_MANAGEMENT_TESTS] === 'true') {
-    sessionRequestErrorTags[DD_CI_LIBRARY_CONFIGURATION_ERROR_TEST_MANAGEMENT_TESTS] = 'true'
-  }
+  assignSessionRequestErrorTags(sessionRequestErrorTags, sessionSpan?.context()?.getTags?.())
   return sessionRequestErrorTags
 }
 
@@ -575,6 +583,7 @@ module.exports = {
   getTestSuitePath,
   getCodeOwnersFileEntries,
   getCodeOwnersForFilename,
+  assignTestCommonTags,
   getTestCommonTags,
   getTestLevelsMetadataTags,
   getTestSessionCommonTags,
@@ -608,6 +617,9 @@ module.exports = {
   resetCoverage,
   mergeCoverage,
   fromCoverageMapToCoverage,
+  restoreCoverage,
+  detachPriorSessionCoverage,
+  finalizeSessionGlobalCoverage,
   getTestLineStart,
   getTestEndLine,
   removeInvalidMetadata,
@@ -648,6 +660,7 @@ module.exports = {
   TEST_MANAGEMENT_ENABLED,
   TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED,
   getLibraryCapabilitiesTags,
+  assignSessionRequestErrorTags,
   getSessionRequestErrorTags,
   DD_CI_LIBRARY_CONFIGURATION_ERROR_SETTINGS,
   DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS,
@@ -723,7 +736,16 @@ function removeInvalidMetadata (metadata) {
   }, {})
 }
 
-function checkShaDiscrepancies (ciMetadata, userProvidedGitMetadata) {
+/**
+ * @param {Record<string, string | undefined>} ciMetadata
+ * @param {Record<string, string | undefined>} userProvidedGitMetadata
+ * @param {{ gitRepositoryUrl?: string, gitCommitSHA?: string }} [gitInfo]
+ */
+function checkShaDiscrepancies (
+  ciMetadata,
+  userProvidedGitMetadata,
+  gitInfo = getGitInformationDiscrepancy()
+) {
   const {
     [GIT_COMMIT_SHA]: ciCommitSHA,
     [GIT_REPOSITORY_URL]: ciRepositoryUrl,
@@ -732,7 +754,7 @@ function checkShaDiscrepancies (ciMetadata, userProvidedGitMetadata) {
     [GIT_COMMIT_SHA]: userProvidedCommitSHA,
     [GIT_REPOSITORY_URL]: userProvidedRepositoryUrl,
   } = userProvidedGitMetadata
-  const { gitRepositoryUrl, gitCommitSHA } = getGitInformationDiscrepancy()
+  const { gitRepositoryUrl, gitCommitSHA } = gitInfo
 
   const checkDiscrepancyAndSendMetrics = (
     valueExpected,
@@ -827,7 +849,7 @@ function checkShaDiscrepancies (ciMetadata, userProvidedGitMetadata) {
  * @returns {TestEnvironmentMetadata}
  */
 function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadataExtraction = false) {
-  const ciMetadata = getCIMetadata()
+  const ciMetadata = getCIMetadata({ skipFilesystemReads: shouldSkipGitMetadataExtraction })
   const userProvidedGitMetadata = getUserProviderGitMetadata()
 
   let gitMetadata = {}
@@ -835,13 +857,16 @@ function getTestEnvironmentMetadata (testFramework, config, shouldSkipGitMetadat
   // We don't execute git in test framework workers since the information is in the parent process
   // and git metadata does not affect the execution of the tests
   if (!shouldSkipGitMetadataExtraction) {
-    checkShaDiscrepancies(ciMetadata, userProvidedGitMetadata)
-
     gitMetadata = getGitMetadata({
       ciWorkspacePath: ciMetadata[CI_WORKSPACE_PATH],
       headCommitSha: ciMetadata[GIT_COMMIT_HEAD_SHA],
       pullRequestBaseBranchSha: userProvidedGitMetadata[GIT_PULL_REQUEST_BASE_BRANCH_SHA] ||
         ciMetadata[GIT_PULL_REQUEST_BASE_BRANCH_SHA],
+    })
+
+    checkShaDiscrepancies(ciMetadata, userProvidedGitMetadata, {
+      gitRepositoryUrl: gitMetadata[GIT_REPOSITORY_URL],
+      gitCommitSHA: gitMetadata[GIT_COMMIT_SHA],
     })
   }
 
@@ -1068,19 +1093,32 @@ function getTestParentSpan (tracer, testExecutionId) {
   return tracer.extract('text_map', carrier)
 }
 
+/**
+ * Assigns common test-level tags directly onto an existing span tags object.
+ *
+ * @param {Record<string, unknown>} target
+ * @param {string} name
+ * @param {string} suite
+ * @param {string | undefined} version
+ * @param {string} testFramework
+ */
+function assignTestCommonTags (target, name, suite, version, testFramework) {
+  target[SPAN_TYPE] = 'test'
+  target[TEST_TYPE] = getTestTypeFromFramework(testFramework)
+  target[TEST_FRAMEWORK] = testFramework
+  target[SAMPLING_RULE_DECISION] = 1
+  target[SAMPLING_PRIORITY] = AUTO_KEEP
+  target[TEST_NAME] = name
+  target[TEST_SUITE] = suite
+  target[RESOURCE_NAME] = `${suite}.${name}`
+  target[TEST_FRAMEWORK_VERSION] = version
+  target[LIBRARY_VERSION] = ddTraceVersion
+}
+
 function getTestCommonTags (name, suite, version, testFramework) {
-  return {
-    [SPAN_TYPE]: 'test',
-    [TEST_TYPE]: getTestTypeFromFramework(testFramework),
-    [TEST_FRAMEWORK]: testFramework,
-    [SAMPLING_RULE_DECISION]: 1,
-    [SAMPLING_PRIORITY]: AUTO_KEEP,
-    [TEST_NAME]: name,
-    [TEST_SUITE]: suite,
-    [RESOURCE_NAME]: `${suite}.${name}`,
-    [TEST_FRAMEWORK_VERSION]: version,
-    [LIBRARY_VERSION]: ddTraceVersion,
-  }
+  const tags = {}
+  assignTestCommonTags(tags, name, suite, version, testFramework)
+  return tags
 }
 
 /**
@@ -1175,6 +1213,18 @@ function readCodeOwners (rootDir) {
   return ''
 }
 
+const kCodeOwnersMatcher = Symbol('codeOwnersMatcher')
+const CODEOWNERS_TRIE_THRESHOLD = 8
+
+const MATCHER_NONE = 0
+const MATCHER_ANCHORED_LITERAL = 1
+const MATCHER_UNANCHORED_LITERAL = 2
+const MATCHER_SUFFIX = 3
+const MATCHER_ROOT_WILDCARD = 4
+const MATCHER_REGEX = 5
+
+const WILDCARD_OR_ESCAPE_REGEX = /[*?\\]/
+
 function getCodeOwnersFileEntries (rootDir) {
   let codeOwnersContent
   let usedRootDir = rootDir
@@ -1205,7 +1255,9 @@ function getCodeOwnersFileEntries (rootDir) {
     const trimmed = getSegment(line, '#', 0).trim()
     if (trimmed === '') continue
     const [pattern, ...owners] = trimmed.split(/\s+/)
-    entries.push(setCodeOwnersPatternRegex({ pattern, owners }))
+    const entry = { pattern, owners }
+    setCodeOwnersMatcher(entry)
+    entries.push(entry)
   }
   // Reverse because rules defined last take precedence
   return entries.reverse()
@@ -1269,12 +1321,62 @@ function codeOwnersPatternToRegexSource (pattern) {
 }
 
 /**
- * @param {string} pattern
- * @returns {RegExp|null}
+ * @typedef {{
+ *   kind: number,
+ *   literal: string,
+ *   prefix: string,
+ *   segments: string[] | undefined,
+ *   regex: RegExp | null,
+ *   serializedOwners: string | undefined,
+ *   hasSerializedOwners: boolean,
+ * }} CodeOwnersMatcher
  */
-function getCodeOwnersPatternRegex (pattern) {
+
+/**
+ * @typedef {{
+ *   pattern: string,
+ *   owners: string[],
+ *   regex?: RegExp | null,
+ * }} CodeOwnersEntry
+ */
+
+/**
+ * @typedef {{
+ *   index: number,
+ *   matcher: CodeOwnersMatcher,
+ * }} CodeOwnersWildcard
+ */
+
+/**
+ * @typedef {{
+ *   literalIndex: number,
+ *   children: Map<string, CodeOwnersTrieNode> | undefined,
+ *   wildcards: CodeOwnersWildcard[] | undefined,
+ * }} CodeOwnersTrieNode
+ */
+
+/**
+ * Compile a CODEOWNERS pattern into a matcher descriptor.
+ * See GitHub's CODEOWNERS pattern rules:
+ * https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+ *
+ * @param {string} pattern
+ * @returns {CodeOwnersMatcher}
+ */
+function compileCodeOwnersPattern (pattern) {
+  /** @type {CodeOwnersMatcher} */
+  const matcher = {
+    kind: MATCHER_NONE,
+    literal: '',
+    prefix: '',
+    segments: undefined,
+    regex: null,
+    serializedOwners: undefined,
+    hasSerializedOwners: false,
+  }
+
   if (!pattern || pattern[0] === '!') {
-    return null
+    return matcher
   }
 
   const directoryOnly = pattern.endsWith('/')
@@ -1285,7 +1387,37 @@ function getCodeOwnersPatternRegex (pattern) {
   const anchored = pattern.startsWith('/') || normalizedPattern.includes('/')
 
   if (!normalizedPattern) {
-    return null
+    return matcher
+  }
+
+  const wildcardMatch = WILDCARD_OR_ESCAPE_REGEX.exec(normalizedPattern)
+
+  if (wildcardMatch === null) {
+    if (anchored) {
+      matcher.kind = MATCHER_ANCHORED_LITERAL
+      matcher.literal = normalizedPattern
+      matcher.segments = normalizedPattern.split('/')
+    } else {
+      matcher.kind = MATCHER_UNANCHORED_LITERAL
+      matcher.literal = normalizedPattern
+    }
+    return matcher
+  }
+
+  if (!directoryOnly) {
+    if (anchored && normalizedPattern === '*') {
+      matcher.kind = MATCHER_ROOT_WILDCARD
+      return matcher
+    }
+
+    if (!anchored && normalizedPattern[0] === '*') {
+      const suffix = normalizedPattern.slice(1)
+      if (!WILDCARD_OR_ESCAPE_REGEX.test(suffix)) {
+        matcher.kind = MATCHER_SUFFIX
+        matcher.literal = suffix
+        return matcher
+      }
+    }
   }
 
   const lastSlashIndex = normalizedPattern.lastIndexOf('/')
@@ -1296,63 +1428,315 @@ function getCodeOwnersPatternRegex (pattern) {
     ? `^${patternSource}${descendantSuffix}$`
     : `(?:^|/)${patternSource}${descendantSuffix}$`
 
-  return new RegExp(regexSource)
-}
+  matcher.kind = MATCHER_REGEX
+  matcher.regex = new RegExp(regexSource)
 
-function setCodeOwnersPatternRegex (entry) {
-  Object.defineProperty(entry, 'regex', {
-    configurable: true,
-    value: getCodeOwnersPatternRegex(entry.pattern),
-    writable: true,
-  })
-  return entry
+  if (anchored && wildcardMatch.index > 0) {
+    const literalPrefix = normalizedPattern.slice(0, wildcardMatch.index)
+    matcher.prefix = literalPrefix
+    const prefixSlashIndex = literalPrefix.lastIndexOf('/')
+    if (prefixSlashIndex > 0) {
+      matcher.segments = literalPrefix.slice(0, prefixSlashIndex).split('/')
+    }
+  }
+
+  return matcher
 }
 
 /**
- * Match a repository-relative filename against a CODEOWNERS pattern.
- * See GitHub's CODEOWNERS pattern rules:
- * https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
- *
- * @param {RegExp|null} regex
- * @param {string} filename
+ * @param {CodeOwnersEntry} entry
+ * @returns {CodeOwnersMatcher}
  */
-function isCodeOwnersPatternMatch (regex, filename) {
-  if (!regex || !filename) {
-    return false
+function setCodeOwnersMatcher (entry) {
+  let matcher
+  if (entry.regex === undefined) {
+    matcher = compileCodeOwnersPattern(entry.pattern)
+  } else {
+    matcher = {
+      kind: entry.regex ? MATCHER_REGEX : MATCHER_NONE,
+      literal: '',
+      prefix: '',
+      segments: undefined,
+      regex: entry.regex || null,
+      serializedOwners: undefined,
+      hasSerializedOwners: false,
+    }
   }
 
-  const normalizedFilename = filename.replaceAll('\\', '/').replace(/^\/+/, '')
-  return regex.test(normalizedFilename)
+  Object.defineProperty(entry, kCodeOwnersMatcher, {
+    configurable: true,
+    value: matcher,
+    writable: true,
+  })
+  return matcher
+}
+
+/**
+ * @param {string} filename
+ */
+function normalizeCodeOwnersFilename (filename) {
+  let normalized = filename.includes('\\') ? filename.replaceAll('\\', '/') : filename
+  if (normalized.charCodeAt(0) === 47) {
+    let start = 1
+    while (start < normalized.length && normalized.charCodeAt(start) === 47) {
+      start++
+    }
+    normalized = normalized.slice(start)
+  }
+  return normalized
+}
+
+/**
+ * @param {CodeOwnersMatcher} matcher
+ * @param {string} normalizedFilename
+ */
+function isCodeOwnersMatcherMatch (matcher, normalizedFilename) {
+  switch (matcher.kind) {
+    case MATCHER_NONE:
+      return false
+    case MATCHER_ANCHORED_LITERAL: {
+      const { literal } = matcher
+      return normalizedFilename === literal ||
+        (normalizedFilename.startsWith(literal) && normalizedFilename.charCodeAt(literal.length) === 47)
+    }
+    case MATCHER_UNANCHORED_LITERAL: {
+      const { literal } = matcher
+      const literalLength = literal.length
+      const filenameLength = normalizedFilename.length
+      let index = normalizedFilename.indexOf(literal)
+      while (index !== -1) {
+        const validStart = index === 0 || normalizedFilename.charCodeAt(index - 1) === 47
+        const end = index + literalLength
+        const validEnd = end === filenameLength || normalizedFilename.charCodeAt(end) === 47
+        if (validStart && validEnd) {
+          return true
+        }
+        index = normalizedFilename.indexOf(literal, index + 1)
+      }
+      return false
+    }
+    case MATCHER_SUFFIX:
+      return normalizedFilename.endsWith(matcher.literal)
+    case MATCHER_ROOT_WILDCARD:
+      return !normalizedFilename.includes('/')
+    case MATCHER_REGEX: {
+      const { prefix, regex } = matcher
+      if (prefix.length > 0 && !normalizedFilename.startsWith(prefix)) {
+        return false
+      }
+      return regex.test(normalizedFilename)
+    }
+    default:
+      return false
+  }
+}
+
+/**
+ * @param {CodeOwnersEntry} entry
+ * @param {CodeOwnersMatcher} matcher
+ */
+function getSerializedOwners (entry, matcher) {
+  if (!matcher.hasSerializedOwners) {
+    matcher.serializedOwners = JSON.stringify(entry.owners)
+    matcher.hasSerializedOwners = true
+  }
+  return matcher.serializedOwners
+}
+
+/**
+ * @returns {CodeOwnersTrieNode}
+ */
+function createCodeOwnersTrieNode () {
+  return {
+    literalIndex: Infinity,
+    children: undefined,
+    wildcards: undefined,
+  }
+}
+
+/**
+ * Build a path-segment trie over reversed CODEOWNERS entries so anchored rules
+ * resolve in O(path depth) while preserving exact first-match precedence.
+ *
+ * @param {CodeOwnersEntry[]} entries
+ * @returns {CodeOwnersTrieNode}
+ */
+function buildCodeOwnersIndex (entries) {
+  const root = createCodeOwnersTrieNode()
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]
+    let matcher
+    try {
+      matcher = entry[kCodeOwnersMatcher]
+      if (matcher === undefined) {
+        matcher = setCodeOwnersMatcher(entry)
+      }
+    } catch {
+      // Match original loop semantics: an invalid entry terminates the scan with null.
+      break
+    }
+
+    if (matcher.kind === MATCHER_NONE) {
+      continue
+    }
+
+    let node = root
+    const { segments } = matcher
+    if (segments !== undefined) {
+      for (let s = 0; s < segments.length; s++) {
+        const segment = segments[s]
+        if (node.children === undefined) {
+          node.children = new Map()
+        }
+        let child = node.children.get(segment)
+        if (child === undefined) {
+          child = createCodeOwnersTrieNode()
+          node.children.set(segment, child)
+        }
+        node = child
+      }
+    }
+
+    if (matcher.kind === MATCHER_ANCHORED_LITERAL) {
+      if (i < node.literalIndex) {
+        node.literalIndex = i
+      }
+    } else {
+      if (node.wildcards === undefined) {
+        node.wildcards = []
+      }
+      node.wildcards.push({ index: i, matcher })
+    }
+  }
+
+  return root
+}
+
+/**
+ * @param {CodeOwnersWildcard[]} wildcards
+ * @param {string} normalizedFilename
+ * @param {number} bestIndex
+ */
+function matchNodeWildcards (wildcards, normalizedFilename, bestIndex) {
+  for (let i = 0; i < wildcards.length; i++) {
+    const wildcard = wildcards[i]
+    if (wildcard.index >= bestIndex) {
+      break
+    }
+    if (isCodeOwnersMatcherMatch(wildcard.matcher, normalizedFilename)) {
+      return wildcard.index
+    }
+  }
+  return bestIndex
+}
+
+/**
+ * @param {CodeOwnersTrieNode} root
+ * @param {string} normalizedFilename
+ * @param {number} entriesLength
+ */
+function findMatchingCodeOwnersIndex (root, normalizedFilename, entriesLength) {
+  let node = root
+  let bestIndex = entriesLength
+
+  if (node.wildcards !== undefined) {
+    bestIndex = matchNodeWildcards(node.wildcards, normalizedFilename, bestIndex)
+    if (bestIndex === 0) {
+      return 0
+    }
+  }
+
+  if (node.children !== undefined && normalizedFilename.length > 0) {
+    let start = 0
+    const len = normalizedFilename.length
+    while (start <= len) {
+      const slashIndex = normalizedFilename.indexOf('/', start)
+      const segment = slashIndex === -1
+        ? (start === 0 ? normalizedFilename : normalizedFilename.slice(start))
+        : normalizedFilename.slice(start, slashIndex)
+
+      node = node.children.get(segment)
+      if (node === undefined) {
+        break
+      }
+
+      if (node.literalIndex < bestIndex) {
+        bestIndex = node.literalIndex
+      }
+
+      if (node.wildcards !== undefined) {
+        bestIndex = matchNodeWildcards(node.wildcards, normalizedFilename, bestIndex)
+      }
+
+      if (bestIndex === 0 || node.children === undefined || slashIndex === -1) {
+        break
+      }
+
+      start = slashIndex + 1
+    }
+  }
+
+  return bestIndex < entriesLength ? bestIndex : -1
 }
 
 function getCodeOwnersForFilename (filename, entries) {
   if (!entries) {
     return null
   }
-  let codeOwnersPerFileName = codeOwnersPerEntries.get(entries)
+  let state = codeOwnersPerEntries.get(entries)
 
-  if (!codeOwnersPerFileName) {
-    codeOwnersPerFileName = new Map()
-    codeOwnersPerEntries.set(entries, codeOwnersPerFileName)
-  } else if (codeOwnersPerFileName.has(filename)) {
-    return codeOwnersPerFileName.get(filename)
+  if (!state) {
+    state = { cache: new Map(), trieRoot: undefined }
+    codeOwnersPerEntries.set(entries, state)
+  } else if (state.cache.has(filename)) {
+    return state.cache.get(filename)
   }
 
-  for (const entry of entries) {
+  if (!filename || typeof filename !== 'string') {
+    state.cache.set(filename, null)
+    return null
+  }
+
+  const normalizedFilename = normalizeCodeOwnersFilename(filename)
+
+  if (entries.length >= CODEOWNERS_TRIE_THRESHOLD) {
+    if (state.trieRoot === undefined) {
+      state.trieRoot = buildCodeOwnersIndex(entries)
+    }
+
     try {
-      const regex = entry.regex === undefined ? setCodeOwnersPatternRegex(entry).regex : entry.regex
-      const isResponsible = isCodeOwnersPatternMatch(regex, filename)
-      if (isResponsible) {
-        const codeOwners = JSON.stringify(entry.owners)
-        codeOwnersPerFileName.set(filename, codeOwners)
+      const matchIndex = findMatchingCodeOwnersIndex(state.trieRoot, normalizedFilename, entries.length)
+      if (matchIndex !== -1) {
+        const entry = entries[matchIndex]
+        const codeOwners = getSerializedOwners(entry, entry[kCodeOwnersMatcher])
+        state.cache.set(filename, codeOwners)
         return codeOwners
       }
     } catch {
-      codeOwnersPerFileName.set(filename, null)
+      state.cache.set(filename, null)
+      return null
+    }
+
+    state.cache.set(filename, null)
+    return null
+  }
+
+  for (let i = 0; i < entries.length; i++) {
+    try {
+      const entry = entries[i]
+      const matcher = entry[kCodeOwnersMatcher] ?? setCodeOwnersMatcher(entry)
+      if (isCodeOwnersMatcherMatch(matcher, normalizedFilename)) {
+        const codeOwners = getSerializedOwners(entry, matcher)
+        state.cache.set(filename, codeOwners)
+        return codeOwners
+      }
+    } catch {
+      state.cache.set(filename, null)
       return null
     }
   }
-  codeOwnersPerFileName.set(filename, null)
+  state.cache.set(filename, null)
   return null
 }
 
@@ -1755,6 +2139,342 @@ function fromCoverageMapToCoverage (coverageMap) {
 }
 
 /**
+ * @typedef {{ line: number, column: number }} CoveragePosition
+ * @typedef {{ start: CoveragePosition, end: CoveragePosition }} CoverageLocation
+ * @typedef {{
+ *   path: string,
+ *   statementMap: Record<string, CoverageLocation>,
+ *   fnMap: Record<string, { loc?: CoverageLocation }>,
+ *   branchMap: Record<string, { locations?: CoverageLocation[] }>,
+ *   s: Record<string, number>,
+ *   f: Record<string, number>,
+ *   b: Record<string, number[]>,
+ *   bT?: Record<string, number[]>,
+ *   all?: boolean,
+ * }} FileCoverageData
+ * @typedef {{ priorCoverageMap: object, appliedToGlobal: boolean }} PriorSessionCoverageEntry
+ */
+
+// Tracks cumulative totals from completed in-process sessions per live global coverage object
+// so reruns can start from clean per-suite counters without detaching live Istanbul objects.
+const priorSessionCoverageByGlobal = new WeakMap()
+
+/**
+ * @param {FileCoverageData} data
+ * @returns {FileCoverageData}
+ */
+function cloneFileCoverageData (data) {
+  const cloned = {
+    ...data,
+    s: data.s ? { ...data.s } : {},
+    f: data.f ? { ...data.f } : {},
+    b: {},
+  }
+  if (data.b) {
+    for (const [key, branches] of Object.entries(data.b)) {
+      cloned.b[key] = Array.isArray(branches) ? [...branches] : branches
+    }
+  }
+  if (data.bT) {
+    cloned.bT = {}
+    for (const [key, branches] of Object.entries(data.bT)) {
+      cloned.bT[key] = Array.isArray(branches) ? [...branches] : branches
+    }
+  }
+  return cloned
+}
+
+/**
+ * @param {object} sourceCoverageMap
+ * @param {object} targetCoverageMap
+ */
+function mergeCoverageMaps (sourceCoverageMap, targetCoverageMap) {
+  for (const filename of sourceCoverageMap.files()) {
+    const sourceData = sourceCoverageMap.fileCoverageFor(filename).data
+    const existing = targetCoverageMap.data[filename]
+    if (!existing) {
+      targetCoverageMap.addFileCoverage(cloneFileCoverageData(sourceData))
+    } else if (existing.data.all === true && sourceData.all !== true) {
+      targetCoverageMap.data[filename] = istanbul.createFileCoverage(cloneFileCoverageData(sourceData))
+    } else {
+      targetCoverageMap.addFileCoverage(cloneFileCoverageData(sourceData))
+    }
+  }
+}
+
+/**
+ * @param {CoverageLocation | undefined} aLoc
+ * @param {CoverageLocation | undefined} bLoc
+ */
+function hasSameCoverageLoc (aLoc, bLoc) {
+  if (!aLoc?.start || !aLoc?.end || !bLoc?.start || !bLoc?.end) return false
+  return aLoc.start.line === bLoc.start.line &&
+    aLoc.start.column === bLoc.start.column &&
+    aLoc.end.line === bLoc.end.line &&
+    aLoc.end.column === bLoc.end.column
+}
+
+/**
+ * @param {CoverageLocation | undefined} loc
+ */
+function getCoverageLocKey (loc) {
+  if (!loc?.start || !loc?.end) return
+  return `${loc.start.line}|${loc.start.column}|${loc.end.line}|${loc.end.column}`
+}
+
+/**
+ * @param {CoverageLocation | undefined} statementMeta
+ * @returns {CoverageLocation | undefined}
+ */
+function getStatementMetaLoc (statementMeta) {
+  return statementMeta
+}
+
+/**
+ * @param {{ loc?: CoverageLocation } | undefined} fnMeta
+ * @returns {CoverageLocation | undefined}
+ */
+function getFnMetaLoc (fnMeta) {
+  return fnMeta?.loc
+}
+
+/**
+ * @param {{ locations?: CoverageLocation[] } | undefined} branchMeta
+ * @returns {CoverageLocation | undefined}
+ */
+function getBranchMetaLoc (branchMeta) {
+  return branchMeta?.locations?.[0]
+}
+
+/**
+ * @param {Record<string, number> | undefined} targetHits
+ * @param {Record<string, unknown> | undefined} targetMap
+ * @param {Record<string, number> | undefined} sourceHits
+ * @param {Record<string, unknown> | undefined} sourceMap
+ * @param {(meta: unknown) => CoverageLocation | undefined} getMetaLoc
+ * @param {'set' | 'add' | 'subtract'} mode
+ */
+function applyScalarCountersInPlace (targetHits, targetMap, sourceHits, sourceMap, getMetaLoc, mode) {
+  if (!targetHits || !sourceHits) return
+
+  let sourceByLoc
+  for (const key of Object.keys(targetHits)) {
+    let sourceValue
+    const targetLoc = getMetaLoc(targetMap?.[key])
+    const directSourceLoc = getMetaLoc(sourceMap?.[key])
+    if (Object.hasOwn(sourceHits, key) && (!targetLoc || hasSameCoverageLoc(targetLoc, directSourceLoc))) {
+      sourceValue = sourceHits[key]
+    } else if (targetLoc) {
+      if (!sourceByLoc) {
+        sourceByLoc = new Map()
+        for (const [sourceKey, value] of Object.entries(sourceHits)) {
+          const locKey = getCoverageLocKey(getMetaLoc(sourceMap?.[sourceKey]))
+          if (locKey !== undefined) sourceByLoc.set(locKey, value)
+        }
+      }
+      sourceValue = sourceByLoc.get(getCoverageLocKey(targetLoc))
+    }
+
+    if (typeof sourceValue !== 'number') continue
+    if (mode === 'subtract') {
+      targetHits[key] = Math.max(0, targetHits[key] - sourceValue)
+    } else if (mode === 'add') {
+      targetHits[key] += sourceValue
+    } else {
+      targetHits[key] = sourceValue
+    }
+  }
+}
+
+/**
+ * @param {Record<string, number[]> | undefined} targetBranches
+ * @param {Record<string, { locations?: CoverageLocation[] }> | undefined} targetMap
+ * @param {Record<string, number[]> | undefined} sourceBranches
+ * @param {Record<string, { locations?: CoverageLocation[] }> | undefined} sourceMap
+ * @param {'set' | 'add' | 'subtract'} mode
+ */
+function applyBranchCountersInPlace (targetBranches, targetMap, sourceBranches, sourceMap, mode) {
+  if (!targetBranches || !sourceBranches) return
+
+  let sourceByLoc
+  for (const key of Object.keys(targetBranches)) {
+    const targetCounts = targetBranches[key]
+    if (!Array.isArray(targetCounts)) continue
+
+    let sourceCounts
+    const targetLoc = getBranchMetaLoc(targetMap?.[key])
+    const directSourceLoc = getBranchMetaLoc(sourceMap?.[key])
+    if (Object.hasOwn(sourceBranches, key) && (!targetLoc || hasSameCoverageLoc(targetLoc, directSourceLoc))) {
+      sourceCounts = sourceBranches[key]
+    } else if (targetLoc) {
+      if (!sourceByLoc) {
+        sourceByLoc = new Map()
+        for (const [sourceKey, value] of Object.entries(sourceBranches)) {
+          const locKey = getCoverageLocKey(getBranchMetaLoc(sourceMap?.[sourceKey]))
+          if (locKey !== undefined) sourceByLoc.set(locKey, value)
+        }
+      }
+      sourceCounts = sourceByLoc.get(getCoverageLocKey(targetLoc))
+    }
+
+    if (!Array.isArray(sourceCounts)) continue
+    for (let i = 0; i < targetCounts.length; i++) {
+      const sourceValue = sourceCounts[i]
+      if (typeof sourceValue !== 'number') continue
+      if (mode === 'subtract') {
+        targetCounts[i] = Math.max(0, targetCounts[i] - sourceValue)
+      } else if (mode === 'add') {
+        targetCounts[i] += sourceValue
+      } else {
+        targetCounts[i] = sourceValue
+      }
+    }
+  }
+}
+
+/**
+ * @param {Record<string, FileCoverageData> | undefined} targetCoverage
+ * @param {object} sourceCoverageMap
+ * @param {'set' | 'add' | 'subtract'} mode
+ * @returns {Record<string, FileCoverageData> | undefined}
+ */
+function applyCoverageMapToTargetInPlace (targetCoverage, sourceCoverageMap, mode) {
+  if (!targetCoverage || typeof targetCoverage !== 'object') {
+    if (mode !== 'set') return targetCoverage
+    const restored = {}
+    for (const filename of sourceCoverageMap.files()) {
+      restored[filename] = cloneFileCoverageData(sourceCoverageMap.fileCoverageFor(filename).data)
+    }
+    return restored
+  }
+
+  for (const filename of sourceCoverageMap.files()) {
+    const sourceData = sourceCoverageMap.fileCoverageFor(filename).data
+    const liveData = targetCoverage[filename]
+    if (!liveData) {
+      if (mode === 'set' || mode === 'add') {
+        targetCoverage[filename] = cloneFileCoverageData(sourceData)
+      }
+      continue
+    }
+    if (liveData.all === true && sourceData.all !== true) {
+      if (mode === 'set' || mode === 'add') {
+        targetCoverage[filename] = cloneFileCoverageData(sourceData)
+      }
+      continue
+    }
+    if (mode === 'set' && sourceData.all === true && liveData.all !== true) continue
+
+    applyScalarCountersInPlace(
+      liveData.s,
+      liveData.statementMap,
+      sourceData.s,
+      sourceData.statementMap,
+      getStatementMetaLoc,
+      mode
+    )
+    applyScalarCountersInPlace(
+      liveData.f,
+      liveData.fnMap,
+      sourceData.f,
+      sourceData.fnMap,
+      getFnMetaLoc,
+      mode
+    )
+    applyBranchCountersInPlace(liveData.b, liveData.branchMap, sourceData.b, sourceData.branchMap, mode)
+    if (liveData.bT && sourceData.bT) {
+      applyBranchCountersInPlace(liveData.bT, liveData.branchMap, sourceData.bT, sourceData.branchMap, mode)
+    }
+  }
+
+  return targetCoverage
+}
+
+/**
+ * Restores hit counts from a CoverageMap into the live global coverage object in place,
+ * preserving existing file coverage and counter references used by Istanbul-instrumented modules.
+ *
+ * @param {Record<string, FileCoverageData> | undefined} targetCoverage
+ * @param {object} sourceCoverageMap
+ * @returns {Record<string, FileCoverageData>}
+ */
+function restoreCoverage (targetCoverage, sourceCoverageMap) {
+  return applyCoverageMapToTargetInPlace(targetCoverage, sourceCoverageMap, 'set')
+}
+
+/**
+ * Separates previously finalized session totals from live global coverage counters
+ * before a new in-process test run starts.
+ *
+ * @param {Record<string, FileCoverageData> | undefined} globalCoverage
+ * @returns {PriorSessionCoverageEntry | undefined}
+ */
+function detachPriorSessionCoverage (globalCoverage) {
+  if (!globalCoverage || typeof globalCoverage !== 'object') return
+
+  const entry = priorSessionCoverageByGlobal.get(globalCoverage)
+  if (!entry || !entry.appliedToGlobal) return
+
+  applyCoverageMapToTargetInPlace(globalCoverage, entry.priorCoverageMap, 'subtract')
+  entry.appliedToGlobal = false
+  return entry
+}
+
+/**
+ * Updates cumulative in-process coverage totals and restores live global coverage counters in place.
+ *
+ * @param {Record<string, FileCoverageData> | undefined} globalCoverage
+ * @param {object | undefined} sessionCoverageMap
+ * @param {{
+ *   hasSessionCoverage?: boolean,
+ *   shouldRestoreCoverage?: boolean,
+ *   detachedPriorEntry?: PriorSessionCoverageEntry,
+ * }} [options]
+ * @returns {Record<string, FileCoverageData> | undefined}
+ */
+function finalizeSessionGlobalCoverage (globalCoverage, sessionCoverageMap, {
+  hasSessionCoverage = false,
+  shouldRestoreCoverage = false,
+  detachedPriorEntry,
+} = {}) {
+  const existingEntry = globalCoverage && typeof globalCoverage === 'object'
+    ? priorSessionCoverageByGlobal.get(globalCoverage)
+    : undefined
+  const entry = detachedPriorEntry || existingEntry || {
+    priorCoverageMap: istanbul.createCoverageMap(),
+    appliedToGlobal: false,
+  }
+
+  let updatedCoverage = globalCoverage
+  if (hasSessionCoverage && sessionCoverageMap) {
+    mergeCoverageMaps(sessionCoverageMap, entry.priorCoverageMap)
+    if (shouldRestoreCoverage || detachedPriorEntry || existingEntry) {
+      updatedCoverage = restoreCoverage(globalCoverage, entry.priorCoverageMap)
+    }
+    entry.appliedToGlobal = true
+  } else if (detachedPriorEntry) {
+    if (globalCoverage && typeof globalCoverage === 'object') {
+      try {
+        mergeCoverage(globalCoverage, entry.priorCoverageMap)
+        updatedCoverage = restoreCoverage(globalCoverage, entry.priorCoverageMap)
+      } catch {
+        // If merging current coverage fails, still add back detached prior totals in place.
+        updatedCoverage = applyCoverageMapToTargetInPlace(globalCoverage, entry.priorCoverageMap, 'add')
+      }
+    } else {
+      updatedCoverage = restoreCoverage(globalCoverage, entry.priorCoverageMap)
+    }
+    entry.appliedToGlobal = true
+  }
+
+  if (updatedCoverage && typeof updatedCoverage === 'object') {
+    priorSessionCoverageByGlobal.set(updatedCoverage, entry)
+  }
+
+  return updatedCoverage
+}
+
+/**
  * @param {number} code
  */
 function isAsciiDigit (code) {
@@ -1779,6 +2499,9 @@ function parseStackFrameLocation (frame, expectedPath) {
     if (previousPathStart === -1) break
     pathStart = previousPathStart
   }
+  // ESM frames show percent-encoded file URLs, but CommonJS frames and debugger snapshots show literal file paths. A
+  // Windows repository root, such as `C:/repo`, follows the third slash of `file:///`.
+  const isFileUrl = frame.endsWith('file://', pathStart) || frame.endsWith('file:///', pathStart)
   const scope = frame.slice(pathStart)
   let end = scope.length
   if (scope.charCodeAt(end - 1) === 0x29 /* ) */) end--
@@ -1808,9 +2531,11 @@ function parseStackFrameLocation (frame, expectedPath) {
         while (scope.charCodeAt(end - 1) === 0x29 /* ) */) end--
         continue
       }
-      return { file: scope.slice(0, fileEnd), line: Number(scope.slice(lineStart, colonBeforeLast)) }
+      const file = scope.slice(0, fileEnd)
+      return { file: isFileUrl ? decodeFileUrl(file) : file, line: Number(scope.slice(lineStart, colonBeforeLast)) }
     }
-    return { file: scope.slice(0, colonBeforeLast), line: Number(scope.slice(lastNumberStart, end)) }
+    const file = scope.slice(0, colonBeforeLast)
+    return { file: isFileUrl ? decodeFileUrl(file) : file, line: Number(scope.slice(lastNumberStart, end)) }
   }
 }
 
@@ -2450,6 +3175,22 @@ function buildFileLevelModifiedFiles (changedFiles) {
 }
 
 /**
+ * Validates that a filesystem-cached modified-files payload maps filenames to line-number arrays.
+ *
+ * @param {unknown} data
+ */
+function isValidCachedModifiedFiles (data) {
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return false
+  for (const lines of Object.values(data)) {
+    if (!Array.isArray(lines)) return false
+    for (const line of lines) {
+      if (!Number.isSafeInteger(line) || line < 0) return false
+    }
+  }
+  return true
+}
+
+/**
  * Resolves modified files for impacted tests detection using async Git commands,
  * shortcut paths for merge commits and default-branch tips, granularity-aware diffs,
  * and optional cross-process filesystem caching.
@@ -2747,7 +3488,7 @@ async function getModifiedFilesForCheckout ({
     }, (err, modifiedFiles) => {
       if (err) return reject(err)
       resolve(modifiedFiles)
-    })
+    }, undefined, isValidCachedModifiedFiles)
   })
 }
 

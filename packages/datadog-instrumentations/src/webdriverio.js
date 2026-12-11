@@ -1030,6 +1030,7 @@ function createWorkerConfiguration () {
     isSuitesSkippingEnabled: false,
     isTestDynamicInstrumentationEnabled: false,
     isTestManagementTestsEnabled: false,
+    codeOwnersEntries: undefined,
     knownTests: {},
     modifiedFiles: [],
     repositoryRoot: undefined,
@@ -1092,6 +1093,7 @@ function initializeFrameworkWorker (adapter, context, testFrameworkAdapter) {
       process.off('message', onMessage)
       process.off('disconnect', finish)
       workerConfigurationCh.publish({
+        codeOwnersEntries: configuration.codeOwnersEntries,
         libraryConfig: configuration,
         repositoryRoot: configuration.repositoryRoot,
         specs,
@@ -1327,6 +1329,7 @@ function setEarlyFlakeDetectionFaulty (configuration) {
 function configureCoordinator (state, response) {
   const { configuration } = state
   const {
+    codeOwnersEntries,
     err,
     isTestDynamicInstrumentationEnabled,
     libraryConfig,
@@ -1340,6 +1343,7 @@ function configureCoordinator (state, response) {
   videoCapabilitiesCh.publish(videoCapabilities)
   configuration.isTestFailureVideosEnabled = videoCapabilities.enabled === true
 
+  configuration.codeOwnersEntries = codeOwnersEntries
   configuration.repositoryRoot = repositoryRoot
   if (err || !libraryConfig) {
     completeCoordinatorInitialization(state)
@@ -1393,6 +1397,7 @@ function configureCoordinator (state, response) {
 
   if (configuration.isTestManagementTestsEnabled) {
     pendingRequests++
+    // Retrieve WebdriverIO and legacy Mocha policies in one request before worker startup times out.
     requestCoordinatorData(state, testManagementTestsCh, ({ err, testManagementTests } = {}) => {
       if (err) {
         configuration.isTestManagementTestsEnabled = false

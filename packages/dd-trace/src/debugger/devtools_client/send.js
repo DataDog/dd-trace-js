@@ -123,28 +123,33 @@ function send (message, logger, dd, snapshot, processTags, eventType, incomplete
 function onFlush (payload, done) {
   log.debug('[debugger:devtools_client] Flushing probe payload buffer')
 
+  const sentInputPath = config.inputPath
   request(payload, buildRequestOptions(), (err, res, statusCode) => {
-    if (handleV2FallbackIfNeeded(statusCode, payload, done)) return
+    if (handleV2FallbackIfNeeded(sentInputPath, statusCode, payload, done)) return
     done()
     if (err) log.error('[debugger:devtools_client] Error sending probe payload', err)
   })
 }
 
 /**
+ * @param {string} sentInputPath - The debugger input path the payload was sent to
  * @param {number | undefined} statusCode - The status code of the response, if one was received
  * @param {string} payload - The payload to send
  * @param {() => void} done - Releases the payload from the upload queue
  */
-function handleV2FallbackIfNeeded (statusCode, payload, done) {
-  if (statusCode !== 404 || config.inputPath !== DEBUGGER_INPUT_V2) {
+function handleV2FallbackIfNeeded (sentInputPath, statusCode, payload, done) {
+  if (statusCode !== 404 || sentInputPath !== DEBUGGER_INPUT_V2) {
     return false
   }
 
-  log.warn('[debugger:devtools_client] Received 404 from %s, falling back to %s',
-    DEBUGGER_INPUT_V2,
-    DEBUGGER_DIAGNOSTICS_V1)
+  // Several payloads can be in flight to v2 when the first 404 arrives. Switch endpoints once, but resend each of them.
+  if (config.inputPath === DEBUGGER_INPUT_V2) {
+    log.warn('[debugger:devtools_client] Received 404 from %s, falling back to %s',
+      DEBUGGER_INPUT_V2,
+      DEBUGGER_DIAGNOSTICS_V1)
 
-  setInputPath(DEBUGGER_DIAGNOSTICS_V1)
+    setInputPath(DEBUGGER_DIAGNOSTICS_V1)
+  }
 
   request(payload, buildRequestOptions(), (err) => {
     done()

@@ -21,14 +21,25 @@ const CoverageWriter = require('../../../../src/ci-visibility/exporters/agentles
 const AgentWriter = require('../../../../src/exporters/agent/writer')
 const { clearCache } = require('../../../../src/agent/info')
 const id = require('../../../../src/id')
-const { defaults: { hostname, port } } = require('../../../../src/config/defaults')
+const { defaults } = require('../../../../src/config/defaults')
 const log = require('../../../../src/log')
+
+const defaultFlushInterval = defaults['flush.DD_TRACE_FLUSH_INTERVAL']
 
 // The real tracer Config always carries a `testOptimization` namespace object.
 // Default it here so the partial config stand-ins below mirror that guarantee.
 class AgentProxyCiVisibilityExporter extends AgentProxyCiVisibilityExporterBase {
   constructor (config, prioritySampler) {
-    super({ testOptimization: {}, ...config }, prioritySampler)
+    const { protocolVersion, url, ...tracerConfig } = config
+    super({
+      agent: {
+        DD_TRACE_AGENT_PROTOCOL_VERSION: protocolVersion,
+        DD_TRACE_AGENT_URL: url,
+      },
+      testOptimization: {},
+      flush: { DD_TRACE_FLUSH_INTERVAL: defaultFlushInterval },
+      ...tracerConfig,
+    }, prioritySampler)
   }
 }
 
@@ -40,6 +51,8 @@ describe('AgentProxyCiVisibilityExporter', () => {
   })
 
   const flushInterval = 50
+  const hostname = defaults.hostname
+  const port = defaults.port
   const url = new URL(`http://${hostname}:${port}`)
   const queryDelay = 50
   const agentInfoTimeoutMs = 5000
@@ -71,11 +84,11 @@ describe('AgentProxyCiVisibilityExporter', () => {
     })
     class ControlledExporter extends ControlledExporterBase {
       constructor (config) {
-        super({ testOptimization: {}, ...config })
+        super({ testOptimization: {}, flush: { DD_TRACE_FLUSH_INTERVAL: defaultFlushInterval }, ...config })
       }
     }
 
-    const exporter = new ControlledExporter({ url, tags })
+    const exporter = new ControlledExporter({ agent: { DD_TRACE_AGENT_URL: url }, tags })
     return {
       exporter,
       finishAgentInfo (...args) {
@@ -95,7 +108,10 @@ describe('AgentProxyCiVisibilityExporter', () => {
         endpoints: ['/evp_proxy/v2'],
       }))
 
-    const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, tags })
+    const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+      agent: { DD_TRACE_AGENT_URL: url },
+      tags,
+    })
 
     assert.notStrictEqual(agentProxyCiVisibilityExporter, null)
     await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
@@ -270,7 +286,10 @@ describe('AgentProxyCiVisibilityExporter', () => {
       .reply(200, JSON.stringify({
         endpoints: ['/evp_proxy/v2/'],
       }))
-    const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, tags })
+    const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+      agent: { DD_TRACE_AGENT_URL: url },
+      tags,
+    })
 
     const trace = [{ span_id: '1234' }]
     const coverage = {
@@ -314,7 +333,10 @@ describe('AgentProxyCiVisibilityExporter', () => {
     })
 
     it('should initialise AgentlessWriter and CoverageWriter', async () => {
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        tags,
+      })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
       assert.ok(agentProxyCiVisibilityExporter._writer instanceof AgentlessWriter)
       assert.ok(agentProxyCiVisibilityExporter._coverageWriter instanceof CoverageWriter)
@@ -325,7 +347,10 @@ describe('AgentProxyCiVisibilityExporter', () => {
         append: sinon.spy(),
         flush: sinon.spy(),
       }
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        tags,
+      })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
       agentProxyCiVisibilityExporter._writer = mockWriter
       const testSuiteTrace = [{ type: 'test_suite_end' }]
@@ -341,7 +366,10 @@ describe('AgentProxyCiVisibilityExporter', () => {
         append: sinon.spy(),
         flush: sinon.spy(),
       }
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        tags,
+      })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
       agentProxyCiVisibilityExporter._coverageWriter = mockWriter
       const coverage = {
@@ -357,7 +385,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
     context('if isTestDynamicInstrumentationEnabled is set', () => {
       it('should initialise DynamicInstrumentationLogsWriter', async () => {
         const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
-          url,
+          agent: { DD_TRACE_AGENT_URL: url },
           tags,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })
@@ -371,7 +399,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
           flush: sinon.spy(),
         }
         const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
-          url,
+          agent: { DD_TRACE_AGENT_URL: url },
           tags,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })
@@ -395,7 +423,10 @@ describe('AgentProxyCiVisibilityExporter', () => {
     })
 
     it('should initialise AgentWriter', async () => {
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        tags,
+      })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
       assert.ok(agentProxyCiVisibilityExporter._writer instanceof AgentWriter)
       assert.strictEqual(agentProxyCiVisibilityExporter._coverageWriter, undefined)
@@ -411,7 +442,13 @@ describe('AgentProxyCiVisibilityExporter', () => {
 
       try {
         const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter(
-          { url, tags, protocolVersion: '0.4' },
+          {
+            agent: {
+              DD_TRACE_AGENT_URL: url,
+              DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
+            },
+            tags,
+          },
           prioritySampler
         )
         await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
@@ -449,7 +486,10 @@ describe('AgentProxyCiVisibilityExporter', () => {
         append: sinon.spy(),
         flush: sinon.spy(),
       }
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        tags,
+      })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
       agentProxyCiVisibilityExporter._writer = mockWriter
       const testSuiteTrace = [{ type: 'test_suite_end' }]
@@ -464,7 +504,10 @@ describe('AgentProxyCiVisibilityExporter', () => {
         append: sinon.spy(),
         flush: sinon.spy(),
       }
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        tags,
+      })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
       agentProxyCiVisibilityExporter._writer = mockWriter
       agentProxyCiVisibilityExporter._coverageWriter = mockWriter
@@ -483,7 +526,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
     context('if isTestDynamicInstrumentationEnabled is set', () => {
       it('should not initialise DynamicInstrumentationLogsWriter', async () => {
         const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
-          url,
+          agent: { DD_TRACE_AGENT_URL: url },
           tags,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })
@@ -497,7 +540,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
           flush: sinon.spy(),
         }
         const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
-          url,
+          agent: { DD_TRACE_AGENT_URL: url },
           tags,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })
@@ -523,7 +566,11 @@ describe('AgentProxyCiVisibilityExporter', () => {
         .reply(200, JSON.stringify({
           endpoints: ['/evp_proxy/v2/'],
         }))
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, flushInterval, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        flush: { DD_TRACE_FLUSH_INTERVAL: flushInterval },
+        tags,
+      })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
 
       agentProxyCiVisibilityExporter._writer = mockWriter
@@ -548,7 +595,11 @@ describe('AgentProxyCiVisibilityExporter', () => {
           endpoints: ['/evp_proxy/v2/'],
         }))
 
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, flushInterval, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        flush: { DD_TRACE_FLUSH_INTERVAL: flushInterval },
+        tags,
+      })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
 
       agentProxyCiVisibilityExporter._writer = mockWriter
@@ -580,7 +631,10 @@ describe('AgentProxyCiVisibilityExporter', () => {
         .reply(200, JSON.stringify({
           endpoints: ['/evp_proxy/v2/'],
         }))
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        tags,
+      })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
       agentProxyCiVisibilityExporter._writer = mockWriter
       agentProxyCiVisibilityExporter._coverageWriter = mockCoverageWriter
@@ -606,7 +660,10 @@ describe('AgentProxyCiVisibilityExporter', () => {
           endpoints: ['/evp_proxy/v2', '/evp_proxy/v3', '/evp_proxy/v4/', '/evp_proxy/v5'],
         }))
 
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        tags,
+      })
 
       assert.notStrictEqual(agentProxyCiVisibilityExporter, null)
 
@@ -623,7 +680,10 @@ describe('AgentProxyCiVisibilityExporter', () => {
           endpoints: ['/evp_proxy/v2', '/evp_proxy/v3'],
         }))
 
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        tags,
+      })
 
       assert.notStrictEqual(agentProxyCiVisibilityExporter, null)
 
@@ -653,7 +713,10 @@ describe('AgentProxyCiVisibilityExporter', () => {
           intakeRequest = { body, headers: this.req.headers }
           return [202, '{}']
         })
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        tags,
+      })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
 
       const writer = agentProxyCiVisibilityExporter._writer
@@ -704,7 +767,10 @@ describe('AgentProxyCiVisibilityExporter', () => {
           endpoints: ['/evp_proxy/v2', '/evp_proxy/v3'],
         }))
 
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        tags,
+      })
 
       assert.notStrictEqual(agentProxyCiVisibilityExporter, null)
 
@@ -721,13 +787,60 @@ describe('AgentProxyCiVisibilityExporter', () => {
           endpoints: ['/evp_proxy/v2', '/evp_proxy/v3', '/evp_proxy/v4/'],
         }))
 
-      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({ url, tags })
+      const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        tags,
+      })
 
       assert.notStrictEqual(agentProxyCiVisibilityExporter, null)
 
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
 
       assert.strictEqual(agentProxyCiVisibilityExporter.evpProxyPrefix, '/evp_proxy/v4')
+      assert.strictEqual(scope.isDone(), true)
+    })
+
+    for (const [label, body] of [
+      ['an empty object', JSON.stringify({})],
+      ['null', JSON.stringify(null)],
+      ['non-array endpoints', JSON.stringify({ endpoints: null })],
+    ]) {
+      it(`falls back to AgentWriter without throwing when /info returns ${label}`, async () => {
+        const scope = nock(url)
+          .get('/info')
+          .reply(200, body)
+
+        const exporter = new AgentProxyCiVisibilityExporter({
+          agent: { DD_TRACE_AGENT_URL: url },
+          tags,
+          testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
+        })
+
+        const canUseCiVisProtocol = await exporter._canUseCiVisProtocolPromise
+
+        assert.strictEqual(canUseCiVisProtocol, false)
+        assert.ok(exporter._writer instanceof AgentWriter)
+        assert.strictEqual(exporter._logsWriter, undefined)
+        assert.strictEqual(scope.isDone(), true)
+      })
+    }
+
+    it('ignores non-string entries in /info endpoints', async () => {
+      const scope = nock(url)
+        .get('/info')
+        .reply(200, JSON.stringify({
+          endpoints: [null, 42, {}, '/evp_proxy/v2'],
+        }))
+
+      const exporter = new AgentProxyCiVisibilityExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        tags,
+      })
+
+      const canUseCiVisProtocol = await exporter._canUseCiVisProtocolPromise
+
+      assert.strictEqual(canUseCiVisProtocol, true)
+      assert.strictEqual(exporter.evpProxyPrefix, '/evp_proxy/v2')
       assert.strictEqual(scope.isDone(), true)
     })
   })

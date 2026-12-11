@@ -4,6 +4,7 @@ const os = require('os')
 const path = require('path')
 const fs = require('fs')
 const { execFile, execFileSync } = require('node:child_process')
+const { randomUUID } = require('node:crypto')
 
 const getConfig = require('../../config')
 const log = require('../../log')
@@ -1182,9 +1183,9 @@ function generatePackFilesForCommits (commitsToUpload, cwd) {
     return []
   }
 
-  const randomPrefix = String(Math.floor(Math.random() * 10_000))
-  const temporaryPath = path.join(tmpFolder, randomPrefix)
-  const cwdPath = path.join(cwd || process.cwd(), randomPrefix)
+  // Use a hyphen-free UUID prefix so concurrent runs never share pack/idx paths in tmpdir or cwd
+  // while keeping `<prefix>-<hash>.pack` compatible with uploadPackFile's filename stripping.
+  const temporaryPath = path.join(tmpFolder, randomUUID().replaceAll('-', ''))
 
   incrementCountMetric(TELEMETRY_GIT_COMMAND, { command: 'pack_objects' })
   const startTime = monotonicNow()
@@ -1194,7 +1195,7 @@ function generatePackFilesForCommits (commitsToUpload, cwd) {
     /** @type {import('node:child_process').ExecFileSyncOptionsWithBufferEncoding} */
     const options = { stdio: 'pipe', input: commitsToUpload.join('\n'), env: getGitEnvironment() }
     if (cwd) options.cwd = cwd
-    return cachedExec(
+    return legacyStorage.run({ noop: true }, () => execFileSync(
       'git',
       [
         'pack-objects',
@@ -1203,7 +1204,7 @@ function generatePackFilesForCommits (commitsToUpload, cwd) {
         targetPath,
       ],
       options
-    ).toString().split('\n').filter(Boolean).map(commit => `${targetPath}-${commit}.pack`)
+    )).toString().split('\n').filter(Boolean).map(commit => `${targetPath}-${commit}.pack`)
   }
 
   try {
@@ -1223,6 +1224,7 @@ function generatePackFilesForCommits (commitsToUpload, cwd) {
      * TODO: fix issue and remove workaround.
      */
     try {
+      const cwdPath = path.join(cwd || process.cwd(), randomUUID().replaceAll('-', ''))
       result = execGitPackObjects(cwdPath)
     } catch (err) {
       log.error('Git plugin error executing fallback git pack-objects command', err)
@@ -1336,22 +1338,27 @@ function getGitMetadata (ciMetadata) {
 
   // With stdio: 'pipe', errors in this command will not be output to the parent process,
   // so if `git` is not present in the env, we won't show a warning to the user.
+  const headIdentityFormat = '--format=%H%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI'
+  const headShowFlags = ['show', '-s', '--no-show-signature']
+  const rawHeadMetadata = commitMessage
+    ? readCheckout([...headShowFlags, headIdentityFormat], true, gitRoot)
+    : (readCheckout([...headShowFlags, `${headIdentityFormat}%x00%B`], false, gitRoot) ||
+      readCheckout([...headShowFlags, headIdentityFormat], true, gitRoot))
   const [
-    authorName,
-    authorEmail,
-    authorDate,
-    committerName,
-    committerEmail,
-    committerDate,
-  ] = readCheckout([
-    'show', '-s', '--no-show-signature', '--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI',
-  ], true, gitRoot).split('\0')
+    gitCommitSha = '',
+    authorName = '',
+    authorEmail = '',
+    authorDate = '',
+    committerName = '',
+    committerEmail = '',
+    committerDate = '',
+    ...commitMessageParts
+  ] = rawHeadMetadata.split('\0')
 
   const tags = {
-    [GIT_COMMIT_MESSAGE]:
-      commitMessage || readCheckout(['show', '-s', '--no-show-signature', '--format=%B'], false, gitRoot),
+    [GIT_COMMIT_MESSAGE]: commitMessage || commitMessageParts.join('\0'),
     [GIT_BRANCH]: branch || readCheckout(['rev-parse', '--abbrev-ref', 'HEAD'], true, gitRoot),
-    [GIT_COMMIT_SHA]: commitSHA || readCheckout(['rev-parse', 'HEAD'], true, gitRoot),
+    [GIT_COMMIT_SHA]: commitSHA || gitCommitSha.trim(),
     [CI_WORKSPACE_PATH]: ciWorkspacePath || gitRoot,
   }
 
@@ -1391,6 +1398,13 @@ function getGitMetadata (ciMetadata) {
     const shallow = isShallowRepository(true, gitRoot)
     const fetchedAtDepthOne = shallow &&
       fetchHeadCommitSha(headCommitSha, true, gitRoot, { remoteName: resolveRemoteName() })
+    const headIdentityFlags = [
+      'show',
+      '-s',
+      '--no-show-signature',
+      '--format=%H%x00%aI%x00%an%x00%ae%x00%cI%x00%cn%x00%ce',
+      headCommitSha,
+    ]
     const headFlags = [
       'show',
       '-s',
@@ -1400,10 +1414,20 @@ function getGitMetadata (ciMetadata) {
     ]
     // Only explicit, bounded fetches may contact the remote during head metadata recovery.
     const headOptions = { uncached: true, localOnly: true, cwd: gitRoot }
-    let headInfo = sanitizedExec(headFlags, null, null, null, false, headOptions)
+    const readHeadInfo = () => {
+      try {
+        return sanitizedExec(headFlags, null, null, null, false, { ...headOptions, throwOnError: true })
+      } catch (err) {
+        if (err?.code === 'ENOBUFS') {
+          return sanitizedExec(headIdentityFlags, null, null, null, true, headOptions)
+        }
+        return ''
+      }
+    }
+    let headInfo = readHeadInfo()
     if (!headInfo && (fetchedAtDepthOne || !shallow)) {
       fetchHeadCommitSha(headCommitSha, false, gitRoot, { remoteName: resolveRemoteName() })
-      headInfo = sanitizedExec(headFlags, null, null, null, false, headOptions)
+      headInfo = readHeadInfo()
     }
 
     // Prepare a known diff base while the remote is available, unless impacted tests detection is disabled.
@@ -1429,7 +1453,7 @@ function getGitMetadata (ciMetadata) {
       headCommitterDate,
       headCommitterName,
       headCommitterEmail,
-      headCommitMessage,
+      ...headCommitMessageParts
     ] = headInfo.split('\0')
 
     if (gitHeadCommitSha) {
@@ -1439,7 +1463,7 @@ function getGitMetadata (ciMetadata) {
       tags[GIT_COMMIT_HEAD_COMMITTER_DATE] = headCommitterDate
       tags[GIT_COMMIT_HEAD_COMMITTER_EMAIL] = headCommitterEmail
       tags[GIT_COMMIT_HEAD_COMMITTER_NAME] = headCommitterName
-      tags[GIT_COMMIT_HEAD_MESSAGE] = headCommitMessage
+      tags[GIT_COMMIT_HEAD_MESSAGE] = headCommitMessageParts.join('\0')
     }
   }
 
