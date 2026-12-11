@@ -1,6 +1,7 @@
 'use strict'
 
 const path = require('node:path')
+const { fileURLToPath } = require('node:url')
 
 const satisfies = require('../../../vendor/dist/semifies')
 
@@ -21,6 +22,7 @@ const {
   getTypeTasks,
   getWorkspaceProject,
   isFlakyTestRetriesEnabledForTask,
+  realpath,
   setProvidedContext,
   testErrorCh,
   testFinishTimeCh,
@@ -38,15 +40,42 @@ const {
 const mainProcessReporterStates = new WeakMap()
 const loggedAttemptToFixTests = new Set()
 
-const DATADOG_TEST_OPTIMIZATION_BOOTSTRAPS = new Set([
-  'dd-trace/register.js',
-  'dd-trace/ci/init',
-  'dd-trace/ci/init.js',
+const DD_TRACE_ROOT = path.resolve(__dirname, '..', '..', '..')
+const DD_TRACE_REAL_ROOT = realpath(DD_TRACE_ROOT)
+const DATADOG_TEST_OPTIMIZATION_BOOTSTRAP_RELATIVE_PATHS = [
+  'register',
+  'register.js',
+  'register.mjs',
+  'loader-hook.mjs',
+  'initialize.mjs',
+  'init',
+  'init.js',
+  'ci/init',
+  'ci/init.js',
+]
+const DATADOG_TEST_OPTIMIZATION_BOOTSTRAPS = new Set(
+  DATADOG_TEST_OPTIMIZATION_BOOTSTRAP_RELATIVE_PATHS.map(relativePath => `dd-trace/${relativePath}`)
+)
+const DATADOG_TEST_OPTIMIZATION_BOOTSTRAP_PATHS = new Set()
+for (const root of new Set([DD_TRACE_ROOT, DD_TRACE_REAL_ROOT])) {
+  for (const relativePath of DATADOG_TEST_OPTIMIZATION_BOOTSTRAP_RELATIVE_PATHS) {
+    DATADOG_TEST_OPTIMIZATION_BOOTSTRAP_PATHS.add(
+      normalizeBootstrapFilePath(path.resolve(root, relativePath))
+    )
+  }
+}
+const DATADOG_TEST_OPTIMIZATION_NODE_OPTION_FLAGS = new Set([
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '--experimental_loader',
+  '--require',
+  '-r',
 ])
-const DATADOG_TEST_OPTIMIZATION_NODE_OPTION_FLAGS = new Set(['--import', '--require', '-r'])
 const VITEST_NO_WORKER_INIT_ACTIVE_ENV = 'DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE'
 const VITEST_NO_WORKER_INIT_REQUEST_ENV = 'DD_EXPERIMENTAL_TEST_OPT_VITEST_NO_WORKER_INIT'
 const VITEST_NO_WORKER_INIT_MINIMUM_VERSION = '3.2.6'
+const VITEST_VM_POOL_MINIMUM_VERSION = '4.0.0'
 const VITEST_DEFAULT_POOL = 'forks'
 const VITEST_BROWSER_EFD_SUITE_ADMISSION_COMMAND = '__dd_vitest_efd_suite_admission'
 const VITEST_NO_WORKER_INIT_SETUP_FILE = path.join(
@@ -99,7 +128,8 @@ const VITEST_BROWSER_STACK_LOCATION_RE = /:\d+:\d+$/
 const VITEST_BROWSER_URL_RE = /https?:\/\/[^\s)"'>\]]+/g
 let hasWarnedDisabledIsolate = false
 let hasWarnedUnsupportedVersion = false
-let nodeOptionsBeforeNoWorkerInit
+const DEFAULT_NODE_OPTIONS_SCOPE = {}
+const nodeOptionsBeforeNoWorkerInitByScope = new WeakMap()
 let reserveEarlyFlakeDetectionSuite
 
 function noop () {}
@@ -274,11 +304,11 @@ function shouldUse (ctx, frameworkVersion, testSpecifications, options) {
 
   const { isVitestWorkerPool } = options
   if (Array.isArray(testSpecifications)) {
-    return shouldUseForTestSpecifications(config, testSpecifications, isVitestWorkerPool)
+    return shouldUseForTestSpecifications(config, frameworkVersion, testSpecifications, isVitestWorkerPool)
   }
 
   const pool = getEffectiveConfigPool(config)
-  if (!isNoWorkerInitPool(pool, isVitestWorkerPool)) return false
+  if (!isNoWorkerInitPool(pool, isVitestWorkerPool, frameworkVersion)) return false
   if (getEffectiveConfigIsolate(config, pool) === false) {
     warnDisabledIsolate()
     return false
@@ -289,6 +319,15 @@ function shouldUse (ctx, frameworkVersion, testSpecifications, options) {
 
 function isSupportedVersion (frameworkVersion) {
   return !!frameworkVersion && satisfies(frameworkVersion, `>=${VITEST_NO_WORKER_INIT_MINIMUM_VERSION}`)
+}
+
+/**
+ * Returns whether the Vitest version supports Datadog VM pool (`vmForks`/`vmThreads`) reporting.
+ *
+ * @param {string|undefined} frameworkVersion
+ */
+function isVmPoolSupportedVersion (frameworkVersion) {
+  return !!frameworkVersion && satisfies(frameworkVersion, `>=${VITEST_VM_POOL_MINIMUM_VERSION}`)
 }
 
 function warnUnsupportedVersion (frameworkVersion) {
@@ -310,14 +349,14 @@ function warnDisabledIsolate () {
   log.warn(VITEST_NO_WORKER_INIT_ISOLATE_WARNING)
 }
 
-function shouldUseForTestSpecifications (config, testSpecifications, isVitestWorkerPool) {
+function shouldUseForTestSpecifications (config, frameworkVersion, testSpecifications, isVitestWorkerPool) {
   const defaultPool = getEffectiveConfigPool(config)
   let hasNoWorkerInitSpecification = false
   let hasNonWorkerSpecification = false
 
   for (const testSpecification of testSpecifications) {
     const pool = getEffectiveTestSpecificationPool(testSpecification, defaultPool)
-    if (!isNoWorkerInitPool(pool, isVitestWorkerPool)) {
+    if (!isNoWorkerInitPool(pool, isVitestWorkerPool, frameworkVersion)) {
       hasNonWorkerSpecification = true
       continue
     }
@@ -334,7 +373,11 @@ function shouldUseForTestSpecifications (config, testSpecifications, isVitestWor
   return hasNoWorkerInitSpecification && !hasNonWorkerSpecification
 }
 
-function isNoWorkerInitPool (pool, isVitestWorkerPool) {
+function isNoWorkerInitPool (pool, isVitestWorkerPool, frameworkVersion) {
+  if (isVmPool(pool) && !isVmPoolSupportedVersion(frameworkVersion)) {
+    return false
+  }
+
   return pool === undefined || isVitestWorkerPool(pool)
 }
 
@@ -417,31 +460,44 @@ function deactivate (ctx) {
   }, 'Could not deactivate Vitest main-process execution changes.')
 }
 
-function configureWorkerEnv (workerEnv, shouldSkipWorkerInit = false) {
+/**
+ * Configures worker environment variables for normal or skipped `dd-trace` worker initialization.
+ *
+ * @param {object} workerEnv
+ * @param {boolean} [shouldSkipWorkerInit]
+ * @param {object} [scope]
+ */
+function configureWorkerEnv (workerEnv, shouldSkipWorkerInit = false, scope = DEFAULT_NODE_OPTIONS_SCOPE) {
   if (!shouldSkipWorkerInit) {
     delete workerEnv[VITEST_NO_WORKER_INIT_ACTIVE_ENV]
-    restoreDatadogTestOptimizationNodeOptions(workerEnv)
+    restoreDatadogTestOptimizationNodeOptions(workerEnv, scope)
     return workerEnv
   }
 
   workerEnv[VITEST_NO_WORKER_INIT_ACTIVE_ENV] = '1'
   // Pool env objects omit inherited variables; retain the parent's non-Datadog options.
   const inheritedNodeOptions = workerEnv.NODE_OPTIONS ?? getEnvironmentVariable('NODE_OPTIONS')
-  rememberDatadogTestOptimizationNodeOptions(inheritedNodeOptions)
+  rememberDatadogTestOptimizationNodeOptions(inheritedNodeOptions, scope)
 
   const nodeOptions = removeDatadogTestOptimizationNodeOptions(inheritedNodeOptions)
   if (nodeOptions !== undefined) workerEnv.NODE_OPTIONS = nodeOptions
   return workerEnv
 }
 
-function rememberDatadogTestOptimizationNodeOptions (nodeOptions) {
-  if (hasDatadogTestOptimizationNodeOptions(nodeOptions)) {
-    nodeOptionsBeforeNoWorkerInit = nodeOptions
+function rememberDatadogTestOptimizationNodeOptions (nodeOptions, scope) {
+  if (scope && typeof scope === 'object' && hasDatadogTestOptimizationNodeOptions(nodeOptions)) {
+    nodeOptionsBeforeNoWorkerInitByScope.set(scope, nodeOptions)
   }
 }
 
-function restoreDatadogTestOptimizationNodeOptions (workerEnv) {
-  if (!nodeOptionsBeforeNoWorkerInit || hasDatadogTestOptimizationNodeOptions(workerEnv.NODE_OPTIONS)) return
+function restoreDatadogTestOptimizationNodeOptions (workerEnv, scope) {
+  if (!scope || typeof scope !== 'object') return
+
+  const nodeOptionsBeforeNoWorkerInit = nodeOptionsBeforeNoWorkerInitByScope.get(scope)
+  if (!nodeOptionsBeforeNoWorkerInit) return
+
+  nodeOptionsBeforeNoWorkerInitByScope.delete(scope)
+  if (hasDatadogTestOptimizationNodeOptions(workerEnv.NODE_OPTIONS)) return
 
   const strippedNodeOptions = removeDatadogTestOptimizationNodeOptions(nodeOptionsBeforeNoWorkerInit)
   if (workerEnv.NODE_OPTIONS === strippedNodeOptions || (!workerEnv.NODE_OPTIONS && !strippedNodeOptions)) {
@@ -652,11 +708,43 @@ function installMainProcessReporter (
   const installedReporterState = mainProcessReporterStates.get(ctx)
   if (installedReporterState) {
     Object.assign(installedReporterState, reporterState)
+    if (!ctx.reporters.includes(installedReporterState.reporter)) {
+      installedReporterState.reporter = createMainProcessReporter(installedReporterState)
+      ctx.reporters.push(installedReporterState.reporter)
+    }
     return
   }
 
+  reporterState.reporter = createMainProcessReporter(reporterState)
   mainProcessReporterStates.set(ctx, reporterState)
-  ctx.reporters.push(createMainProcessReporter(reporterState))
+  ctx.reporters.push(reporterState.reporter)
+}
+
+/**
+ * Returns whether an installed main-process setup needs to be reapplied after Vitest reloads reporters or configs.
+ *
+ * @param {{ reporters?: unknown[] }|undefined} ctx
+ * @param {unknown} testSpecifications
+ */
+function isMainProcessSetupInvalidated (ctx, testSpecifications) {
+  const installedReporterState = mainProcessReporterStates.get(ctx)
+  if (!installedReporterState) {
+    return false
+  }
+
+  if (Array.isArray(ctx?.reporters) && !ctx.reporters.includes(installedReporterState.reporter)) {
+    return true
+  }
+
+  const configs = getNoWorkerInitVitestConfigs(ctx, testSpecifications)
+  for (const config of configs.keys()) {
+    if (!Array.isArray(config.setupFiles) ||
+      !config.setupFiles.some(setupFile => VITEST_NO_WORKER_INIT_ENTRYPOINTS.has(setupFile))) {
+      return true
+    }
+  }
+
+  return false
 }
 
 function createMainProcessReporter (reporterState) {
@@ -669,6 +757,7 @@ function createMainProcessReporter (reporterState) {
     onTestModuleStart (testModule) {
       if (!shouldReport(testModule)) return
 
+      finishedTestModules.delete(getTestModuleId(testModule))
       startTestSuite(testModule)
     },
 
@@ -768,6 +857,8 @@ function createMainProcessReporter (reporterState) {
 
     for (const task of testTasks) {
       const testReport = getTestReport(task, testSuiteCtx.currentStore, testSuiteCtx.browserEnvironment)
+      taskAttemptStatuses.delete(task.id)
+      tasksWithRecordedFinalAttempt.delete(task.id)
       testReports.push(testReport)
 
       for (const attempt of testReport.nonFinalAttempts) {
@@ -1551,13 +1642,14 @@ function recomputeTaskState (task) {
   return status
 }
 
-function removeDatadogTestOptimizationNodeOptions (nodeOptions) {
-  if (!nodeOptions) return nodeOptions
-
-  const tokens = splitNodeOptions(nodeOptions)
+function filterDatadogTestOptimizationTokens (tokens) {
   const filteredTokens = []
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index]
+    if (typeof token !== 'string') {
+      filteredTokens.push(token)
+      continue
+    }
     const valueSeparator = token.indexOf('=')
     if (valueSeparator !== -1) {
       const flag = token.slice(0, valueSeparator)
@@ -1573,6 +1665,7 @@ function removeDatadogTestOptimizationNodeOptions (nodeOptions) {
 
     if (
       DATADOG_TEST_OPTIMIZATION_NODE_OPTION_FLAGS.has(token) &&
+      typeof tokens[index + 1] === 'string' &&
       isDatadogTestOptimizationBootstrap(tokens[index + 1])
     ) {
       index++
@@ -1582,7 +1675,24 @@ function removeDatadogTestOptimizationNodeOptions (nodeOptions) {
     filteredTokens.push(token)
   }
 
-  return serializeNodeOptions(filteredTokens)
+  return filteredTokens
+}
+
+function removeDatadogTestOptimizationNodeOptions (nodeOptions) {
+  if (!nodeOptions) return nodeOptions
+
+  return serializeNodeOptions(filterDatadogTestOptimizationTokens(splitNodeOptions(nodeOptions)))
+}
+
+/**
+ * Removes Datadog Test Optimization preload flags from a worker `execArgv` array.
+ *
+ * @param {string[]|undefined} execArgv
+ */
+function filterWorkerExecArgv (execArgv) {
+  if (!Array.isArray(execArgv)) return execArgv
+
+  return filterDatadogTestOptimizationTokens(execArgv)
 }
 
 function hasDatadogTestOptimizationNodeOptions (nodeOptions) {
@@ -1619,6 +1729,85 @@ function shouldRemoveNodeOption (flag, value) {
     isDatadogTestOptimizationBootstrap(value)
 }
 
+/**
+ * Normalizes a resolved filesystem path for exact bootstrap path comparison.
+ *
+ * @param {string} filepath
+ */
+function normalizeBootstrapFilePath (filepath) {
+  return process.platform === 'win32' ? filepath.toLowerCase() : filepath
+}
+
+/**
+ * Resolves an explicit file path or `file:` URL option value to an absolute filesystem path.
+ *
+ * @param {string} value
+ */
+function resolveExplicitBootstrapPath (value) {
+  if (value.startsWith('file:')) {
+    try {
+      return fileURLToPath(value)
+    } catch {
+      return
+    }
+  }
+
+  if (
+    !path.isAbsolute(value) &&
+    !value.startsWith('./') &&
+    !value.startsWith('../') &&
+    !value.startsWith('.\\') &&
+    !value.startsWith('..\\')
+  ) {
+    return
+  }
+
+  const lastSeparatorIndex = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'))
+  const queryIndex = value.indexOf('?', lastSeparatorIndex + 1)
+  const hashIndex = value.indexOf('#', lastSeparatorIndex + 1)
+  const suffixIndex = queryIndex === -1
+    ? hashIndex
+    : (hashIndex === -1 ? queryIndex : Math.min(queryIndex, hashIndex))
+  const filepath = suffixIndex === -1 ? value : value.slice(0, suffixIndex)
+  return path.resolve(filepath)
+}
+
+/**
+ * Returns whether an explicit path or `file:` URL points to a Datadog Test Optimization bootstrap file.
+ *
+ * @param {string} value
+ */
+function isOwnDatadogTestOptimizationBootstrapPath (value) {
+  const resolvedPath = resolveExplicitBootstrapPath(value)
+  if (!resolvedPath) return false
+
+  if (DATADOG_TEST_OPTIMIZATION_BOOTSTRAP_PATHS.has(normalizeBootstrapFilePath(resolvedPath))) {
+    return true
+  }
+
+  const normalizedResolvedPath = resolvedPath.replaceAll('\\', '/')
+  for (const bootstrap of DATADOG_TEST_OPTIMIZATION_BOOTSTRAPS) {
+    if (normalizedResolvedPath.endsWith(`/node_modules/${bootstrap}`)) return true
+  }
+
+  const realResolvedPath = realpath(resolvedPath)
+  if (
+    realResolvedPath !== resolvedPath &&
+    DATADOG_TEST_OPTIMIZATION_BOOTSTRAP_PATHS.has(normalizeBootstrapFilePath(realResolvedPath))
+  ) {
+    return true
+  }
+
+  const resolvedDir = path.dirname(resolvedPath)
+  const realResolvedDir = realpath(resolvedDir)
+  if (realResolvedDir !== resolvedDir) {
+    const realParentJoinedPath = path.join(realResolvedDir, path.basename(resolvedPath))
+    return DATADOG_TEST_OPTIMIZATION_BOOTSTRAP_PATHS.has(normalizeBootstrapFilePath(realParentJoinedPath))
+  }
+
+  return false
+}
+
 function isDatadogTestOptimizationBootstrap (value) {
   if (!value) return false
 
@@ -1628,7 +1817,8 @@ function isDatadogTestOptimizationBootstrap (value) {
   for (const bootstrap of DATADOG_TEST_OPTIMIZATION_BOOTSTRAPS) {
     if (normalizedValue.endsWith(`/node_modules/${bootstrap}`)) return true
   }
-  return false
+
+  return isOwnDatadogTestOptimizationBootstrapPath(value)
 }
 
 function splitNodeOptions (nodeOptions) {
@@ -1746,7 +1936,18 @@ function getPoolOptionsIsolate (config, pool) {
   return config?.poolOptions?.[pool]?.isolate
 }
 
+/**
+ * Returns whether a Vitest pool isolates each test file in its own VM context.
+ *
+ * @param {string|undefined} pool
+ */
+function isVmPool (pool) {
+  return pool === 'vmForks' || pool === 'vmThreads'
+}
+
 function getEffectiveConfigIsolate (config, pool) {
+  if (isVmPool(pool)) return true
+
   return getPoolOptionsIsolate(config, pool) ?? config?.isolate
 }
 
@@ -1770,6 +1971,8 @@ function getTestSpecificationIsolate (testSpecification, pool) {
 }
 
 function getEffectiveTestSpecificationIsolate (testSpecification, pool, defaultIsolate) {
+  if (isVmPool(pool)) return true
+
   const isolate = getTestSpecificationIsolate(testSpecification, pool)
   return isolate === undefined ? defaultIsolate : isolate
 }
@@ -1907,6 +2110,10 @@ module.exports = {
   configure,
   deactivate,
   configureWorkerEnv,
+  filterWorkerExecArgv,
+  isMainProcessSetupInvalidated,
   isSupportedVersion,
+  isVmPool,
+  isVmPoolSupportedVersion,
   shouldUse,
 }

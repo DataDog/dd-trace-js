@@ -2,10 +2,12 @@
 
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const Module = require('node:module')
 const { exec, execFile, execFileSync, execSync } = require('node:child_process')
 const { once } = require('node:events')
+const { pathToFileURL } = require('node:url')
 const { inspect } = require('node:util')
 
 const {
@@ -187,6 +189,80 @@ describe('vitest no-worker init instrumentation selection', () => {
         assert.strictEqual(noWorkerInit.shouldUse({ config: { pool } }, '3.2.6', undefined, options), true)
       })
     }
+
+    for (const pool of ['vmForks', 'vmThreads']) {
+      it(`accepts ${pool} runs on vitest >=4.0.0 even when isolate is false and rejects <4.0.0`, () => {
+        assert.strictEqual(
+          noWorkerInit.shouldUse({ config: { isolate: false, pool } }, '3.9.9', undefined, options),
+          false
+        )
+        assert.strictEqual(
+          noWorkerInit.shouldUse({ config: { isolate: false, pool } }, '4.0.0', undefined, options),
+          true
+        )
+        assert.strictEqual(
+          noWorkerInit.shouldUse({
+            config: {
+              isolate: false,
+              pool,
+              poolOptions: {
+                [pool]: {
+                  isolate: false,
+                },
+              },
+            },
+          }, '4.0.0', undefined, options),
+          true
+        )
+        const project = {
+          config: {
+            isolate: false,
+            pool,
+          },
+        }
+        assert.strictEqual(
+          noWorkerInit.shouldUse({ config: { isolate: false, pool } }, '3.9.9', [[project, { pool }]], options),
+          false
+        )
+        assert.strictEqual(
+          noWorkerInit.shouldUse({ config: { isolate: false, pool } }, '4.0.0', [[project, { pool }]], options),
+          true
+        )
+      })
+    }
+
+    it('accepts mixed isolated forks and VM pool specifications on vitest >=4.0.0 and rejects <4.0.0', () => {
+      const forksProject = { config: { isolate: true, pool: 'forks' } }
+      const vmProject = { config: { isolate: false, pool: 'vmForks' } }
+
+      assert.strictEqual(
+        noWorkerInit.shouldUse({ config: { pool: 'forks' } }, '3.9.9', [
+          [forksProject, { pool: 'forks' }],
+          [vmProject, { pool: 'vmForks' }],
+        ], options),
+        false
+      )
+      assert.strictEqual(
+        noWorkerInit.shouldUse({ config: { pool: 'forks' } }, '4.0.0', [
+          [forksProject, { pool: 'forks' }],
+          [vmProject, { pool: 'vmForks' }],
+        ], options),
+        true
+      )
+    })
+
+    it('rejects mixed non-isolated forks and VM pool specifications', () => {
+      const forksProject = { config: { isolate: false, pool: 'forks' } }
+      const vmProject = { config: { isolate: false, pool: 'vmForks' } }
+
+      assert.strictEqual(
+        noWorkerInit.shouldUse({ config: { pool: 'forks' } }, '4.0.0', [
+          [forksProject, { pool: 'forks' }],
+          [vmProject, { pool: 'vmForks' }],
+        ], options),
+        false
+      )
+    })
 
     it('accepts isolated workers without module.register', () => {
       const descriptor = Object.getOwnPropertyDescriptor(Module, 'register')
@@ -1042,6 +1118,216 @@ describe('vitest no-worker init instrumentation selection', () => {
       assert.strictEqual(workerEnv.NODE_OPTIONS, DEFAULT_NODE_OPTIONS)
       assert.ok(!('DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE' in workerEnv))
     })
+
+    it('strips Datadog ESM loader flags while preserving unrelated loaders and restores on fallback', () => {
+      const originalOptions = [
+        '--no-warnings',
+        '-r dd-trace/ci/init',
+        '-r dd-trace/register',
+        '--require dd-trace/register',
+        '--require=/repo/node_modules/dd-trace/register',
+        '-rdd-trace/register',
+        '--loader=dd-trace/loader-hook.mjs',
+        '--loader dd-trace/loader-hook.mjs',
+        '--experimental-loader=dd-trace/loader-hook.mjs',
+        '--experimental_loader=dd-trace/loader-hook.mjs',
+        '--experimental_loader dd-trace/initialize.mjs',
+        '--experimental-loader /repo/node_modules/dd-trace/loader-hook.mjs',
+        '--loader=file:///repo/node_modules/dd-trace/initialize.mjs',
+        '--import dd-trace/register.mjs',
+        '-r dd-trace/init',
+        '--require=dd-trace/init.js',
+        '-rdd-trace/init',
+        '--require /repo/node_modules/dd-trace/init.js',
+        '--loader=custom-loader.mjs',
+        '--experimental-loader ./other-loader.mjs',
+        '--experimental_loader=other-underscore-loader.mjs',
+      ].join(' ')
+
+      const strippedEnv = noWorkerInit.configureWorkerEnv({
+        NODE_OPTIONS: originalOptions,
+      }, true)
+
+      assert.strictEqual(
+        strippedEnv.NODE_OPTIONS,
+        '--no-warnings --loader=custom-loader.mjs --experimental-loader ./other-loader.mjs ' +
+          '--experimental_loader=other-underscore-loader.mjs'
+      )
+      assert.strictEqual(strippedEnv.DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE, '1')
+
+      const restoredEnv = noWorkerInit.configureWorkerEnv({
+        NODE_OPTIONS: strippedEnv.NODE_OPTIONS,
+      })
+
+      assert.strictEqual(restoredEnv.NODE_OPTIONS, originalOptions)
+      assert.ok(!('DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE' in restoredEnv))
+    })
+
+    it('keeps NODE_OPTIONS restoration scoped to the stripped environment', () => {
+      const vmScope = {}
+      const forksScope = {}
+      const vmOptions = '--no-warnings --import dd-trace/register.js'
+
+      const vmEnv = noWorkerInit.configureWorkerEnv({ NODE_OPTIONS: vmOptions }, true, vmScope)
+      assert.strictEqual(vmEnv.NODE_OPTIONS, '--no-warnings')
+      assert.strictEqual(vmEnv.DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE, '1')
+
+      const forksEnv = noWorkerInit.configureWorkerEnv({ NODE_OPTIONS: '--no-warnings' }, false, forksScope)
+      assert.strictEqual(forksEnv.NODE_OPTIONS, '--no-warnings')
+      assert.ok(!('DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE' in forksEnv))
+
+      const restoredVmEnv = noWorkerInit.configureWorkerEnv(vmEnv, false, vmScope)
+      assert.strictEqual(restoredVmEnv.NODE_OPTIONS, vmOptions)
+      assert.ok(!('DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE' in restoredVmEnv))
+    })
+
+    it('strips Datadog preloads from worker execArgv while preserving other flags', () => {
+      const originalExecArgv = [
+        '--experimental-vm-modules',
+        '--import=dd-trace/register.js',
+        '--import',
+        'dd-trace/register.mjs',
+        '--require',
+        'dd-trace/register',
+        '--require=/repo/node_modules/dd-trace/register',
+        '-r',
+        'dd-trace/register',
+        '-rdd-trace/register',
+        '--loader=dd-trace/loader-hook.mjs',
+        '--experimental-loader',
+        '/repo/node_modules/dd-trace/initialize.mjs',
+        '--experimental_loader=dd-trace/loader-hook.mjs',
+        '--experimental_loader',
+        'dd-trace/initialize.mjs',
+        '-rdd-trace/init',
+        '-r',
+        'dd-trace/init',
+        '--require=dd-trace/init.js',
+        '-rdd-trace/ci/init',
+        '-r',
+        'dd-trace/ci/init.js',
+        '--require',
+        '/repo/node_modules/vitest/suppress-warnings.cjs',
+        '--loader=custom-loader.mjs',
+        '--experimental_loader=other-underscore-loader.mjs',
+      ]
+
+      assert.deepStrictEqual(noWorkerInit.filterWorkerExecArgv(originalExecArgv), [
+        '--experimental-vm-modules',
+        '--require',
+        '/repo/node_modules/vitest/suppress-warnings.cjs',
+        '--loader=custom-loader.mjs',
+        '--experimental_loader=other-underscore-loader.mjs',
+      ])
+    })
+
+    it('strips checkout-relative, absolute, symlinked, and file URL Datadog bootstraps without touching other loaders',
+      () => {
+        const repoRoot = path.resolve(__dirname, '../..')
+        const originalCwd = process.cwd()
+        const symlinkParentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-vitest-checkout-link-'))
+        const symlinkRepoDir = path.join(symlinkParentDir, 'dd-trace-link')
+        const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-vitest-outside-'))
+        const loaderAbsolutePath = path.join(repoRoot, 'loader-hook.mjs')
+        const loaderFileUrl = pathToFileURL(loaderAbsolutePath).href
+        const initFileUrl = pathToFileURL(path.join(repoRoot, 'initialize.mjs')).href
+
+        fs.symlinkSync(repoRoot, symlinkRepoDir, 'dir')
+
+        try {
+          process.chdir(repoRoot)
+          const checkoutScope = {}
+          const checkoutNodeOptions = [
+            '--no-warnings',
+            '--loader=./loader-hook.mjs',
+            '--loader ./loader-hook.mjs',
+            '--experimental-loader=./loader-hook.mjs?initialize',
+            '--experimental_loader=./loader-hook.mjs',
+            '--experimental_loader ./initialize.mjs',
+            `--loader=${loaderAbsolutePath}`,
+            `--loader=${loaderFileUrl}`,
+            `--experimental-loader ${initFileUrl}?initialize`,
+            '--import=./register.mjs',
+            '--import ./register.js',
+            '--require=./register',
+            '-r ./init',
+            '--require=./init.js',
+            '-r ./ci/init',
+            '-r./ci/init.js',
+            '--loader=./other-loader.mjs',
+            '--loader=custom-loader.mjs',
+            '-r register',
+          ].join(' ')
+
+          const strippedCheckoutEnv = noWorkerInit.configureWorkerEnv({
+            NODE_OPTIONS: checkoutNodeOptions,
+          }, true, checkoutScope)
+          assert.strictEqual(
+            strippedCheckoutEnv.NODE_OPTIONS,
+            '--no-warnings --loader=./other-loader.mjs --loader=custom-loader.mjs -r register'
+          )
+          assert.strictEqual(strippedCheckoutEnv.DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE, '1')
+
+          const restoredCheckoutEnv = noWorkerInit.configureWorkerEnv(strippedCheckoutEnv, false, checkoutScope)
+          assert.strictEqual(restoredCheckoutEnv.NODE_OPTIONS, checkoutNodeOptions)
+          assert.ok(!('DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE' in restoredCheckoutEnv))
+
+          assert.deepStrictEqual(noWorkerInit.filterWorkerExecArgv([
+            '--experimental-vm-modules',
+            '--loader=./loader-hook.mjs',
+            '--loader',
+            './loader-hook.mjs',
+            '--experimental-loader',
+            './initialize.mjs',
+            `--loader=${loaderAbsolutePath}`,
+            `--loader=${loaderFileUrl}`,
+            '--import=./register.mjs',
+            '-r',
+            './ci/init',
+            '-r./ci/init',
+            '--loader=./other-loader.mjs',
+            '-r',
+            'register',
+          ]), [
+            '--experimental-vm-modules',
+            '--loader=./other-loader.mjs',
+            '-r',
+            'register',
+          ])
+
+          // Subdirectory relative paths inside the tracer checkout are also stripped.
+          process.chdir(path.join(repoRoot, 'ci'))
+          const subdirEnv = noWorkerInit.configureWorkerEnv({
+            NODE_OPTIONS: '--no-warnings --loader=../loader-hook.mjs -r ./init --loader=./other-loader.mjs',
+          }, true, {})
+          assert.strictEqual(subdirEnv.NODE_OPTIONS, '--no-warnings --loader=./other-loader.mjs')
+          assert.deepStrictEqual(
+            noWorkerInit.filterWorkerExecArgv(['--loader=../loader-hook.mjs', '-r', './init', '--loader=./other.mjs']),
+            ['--loader=./other.mjs']
+          )
+
+          // Symlinked checkout paths (including extensionless -r ./ci/init) resolve to the tracer's files.
+          process.chdir(symlinkRepoDir)
+          const symlinkEnv = noWorkerInit.configureWorkerEnv({
+            NODE_OPTIONS: '--no-warnings --loader=./loader-hook.mjs -r ./ci/init --loader=./other-loader.mjs',
+          }, true, {})
+          assert.strictEqual(symlinkEnv.NODE_OPTIONS, '--no-warnings --loader=./other-loader.mjs')
+
+          // Relative paths with the same filenames outside the tracer checkout are preserved.
+          process.chdir(outsideDir)
+          const outsideOptions = '--no-warnings --loader=./loader-hook.mjs -r ./ci/init'
+          const outsideEnv = noWorkerInit.configureWorkerEnv({ NODE_OPTIONS: outsideOptions }, true, {})
+          assert.strictEqual(outsideEnv.NODE_OPTIONS, outsideOptions)
+          assert.deepStrictEqual(
+            noWorkerInit.filterWorkerExecArgv(['--loader=./loader-hook.mjs', '-r', './ci/init']),
+            ['--loader=./loader-hook.mjs', '-r', './ci/init']
+          )
+        } finally {
+          process.chdir(originalCwd)
+          fs.rmSync(symlinkParentDir, { force: true, recursive: true })
+          fs.rmSync(outsideDir, { force: true, recursive: true })
+        }
+      })
   })
 })
 
@@ -1053,6 +1339,7 @@ SUPPORTED_VERSIONS.forEach((version) => {
     useSandbox([
       `vitest@${version}`,
       ...(NODE_MAJOR <= 18 ? ['vite@6.4.1'] : []),
+      'jsdom@26.1.0',
       'tinypool',
     ], true)
 
@@ -2442,6 +2729,304 @@ describe('impacted test', () => {
       ]).then(([exitCode]) => exitCode)
 
       assert.strictEqual(exitCode, 1, testOutput)
+    })
+
+    for (const poolConfig of ['vmForks', 'vmThreads']) {
+      for (const noWorkerInitRequested of [false, true]) {
+        const mode = noWorkerInitRequested ? 'no-worker mode' : 'default mode'
+        latestVitestIt(`runs and reports tests in ${poolConfig} in ${mode}`, async () => {
+          receiver.setSettings({
+            di_enabled: true,
+            itr_enabled: true,
+            code_coverage: true,
+            coverage_report_upload_enabled: false,
+            tests_skipping: true,
+          })
+
+          const runPromise = runVitest({
+            [VITEST_NO_WORKER_INIT_REQUEST_ENV]: noWorkerInitRequested ? 'true' : undefined,
+            TEST_DIR: 'ci-visibility/vitest-tests/vitest-worker-env.mjs',
+            POOL_CONFIG: poolConfig,
+            DD_TRACE_DEBUG: 'true',
+            DD_TRACE_LOG_LEVEL: 'warn',
+            EXPECT_DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE: '1',
+            EXPECT_DD_NODE_OPTIONS_PRESERVED: '--no-warnings',
+            EXPECT_DD_NODE_OPTIONS_STRIPPED: '1',
+            EXPECT_NO_DD_TRACE_INIT: '1',
+          })
+          const payloadsPromise = receiver.gatherPayloadsUntilChildExit(
+            childProcess,
+            ({ url }) =>
+              url === '/api/v2/citestcycle' ||
+              url === '/api/v2/citestcov' ||
+              url === '/api/v2/ci/tests/skippable',
+            payloads => {
+              assert.strictEqual(payloads.some(({ url }) => url === '/api/v2/citestcov'), false)
+              assert.strictEqual(payloads.some(({ url }) => url === '/api/v2/ci/tests/skippable'), false)
+
+              const cyclePayloads = payloads.filter(({ url }) => url === '/api/v2/citestcycle')
+              const metadataDicts = cyclePayloads.flatMap(({ payload }) => payload.metadata)
+              assert.ok(metadataDicts.length > 0, `Expected ${metadataDicts.length} > 0`)
+              metadataDicts.forEach(metadata => {
+                assert.ok(!Object.hasOwn(metadata.test, DD_CAPABILITIES_FAILED_TEST_REPLAY))
+                assert.ok(!Object.hasOwn(metadata.test, DD_CAPABILITIES_TEST_IMPACT_ANALYSIS))
+              })
+
+              const events = getEvents(cyclePayloads)
+              assertEventCounts(events, {
+                test_session_end: 1,
+                test_module_end: 1,
+                test_suite_end: 1,
+                test: 1,
+              })
+              const [test] = getEventContents(events, 'test')
+              assert.strictEqual(test.meta[TEST_NAME], 'vitest worker env sets DD_VITEST_WORKER')
+              assert.strictEqual(test.meta[TEST_STATUS], 'pass')
+              assert.strictEqual(test.meta[TEST_IS_TEST_FRAMEWORK_WORKER], 'true')
+            },
+            { hardTimeout: 60_000 }
+          )
+
+          const [exitCode] = await Promise.all([runPromise, payloadsPromise])
+          assert.strictEqual(exitCode, 0, testOutput)
+          assert.doesNotMatch(testOutput, new RegExp(DISABLED_ISOLATE_WARNING), testOutput)
+        })
+      }
+
+      latestVitestIt(`reports jsdom tests in ${poolConfig} without leaking Datadog RUM cookies`, async () => {
+        const payloadsPromise = gatherCitestcyclePayloads(receiver, events => {
+          assertEventCounts(events, {
+            test_session_end: 1,
+            test_module_end: 1,
+            test_suite_end: 1,
+            test: 1,
+          })
+
+          const [test] = getEventContents(events, 'test')
+          assert.strictEqual(
+            test.meta[TEST_NAME],
+            'vitest vm jsdom runs in jsdom without leaking Datadog RUM cookies'
+          )
+          assert.strictEqual(test.meta[TEST_STATUS], 'pass')
+        })
+
+        const [exitCode] = await Promise.all([
+          runVitest({
+            [VITEST_NO_WORKER_INIT_REQUEST_ENV]: undefined,
+            TEST_DIR: 'ci-visibility/vitest-tests/vm-jsdom.mjs',
+            POOL_CONFIG: poolConfig,
+            DD_TRACE_DEBUG: 'true',
+            DD_TRACE_LOG_LEVEL: 'warn',
+          }, './node_modules/.bin/vitest run --environment jsdom'),
+          payloadsPromise,
+        ])
+
+        assert.strictEqual(exitCode, 0, testOutput)
+        assert.doesNotMatch(testOutput, new RegExp(DISABLED_ISOLATE_WARNING), testOutput)
+      })
+    }
+
+    latestVitestIt('runs and reports tests in vmForks in default mode with legacy --loader', async () => {
+      const payloadsPromise = gatherCitestcyclePayloads(receiver, events => {
+        assertEventCounts(events, {
+          test_session_end: 1,
+          test_module_end: 1,
+          test_suite_end: 1,
+          test: 1,
+        })
+        const [test] = getEventContents(events, 'test')
+        assert.strictEqual(test.meta[TEST_NAME], 'vitest worker env sets DD_VITEST_WORKER')
+        assert.strictEqual(test.meta[TEST_STATUS], 'pass')
+      })
+
+      const [exitCode] = await Promise.all([
+        runVitest({
+          [VITEST_NO_WORKER_INIT_REQUEST_ENV]: undefined,
+          NODE_OPTIONS: '--no-warnings -r dd-trace/ci/init --loader=dd-trace/loader-hook.mjs',
+          TEST_DIR: 'ci-visibility/vitest-tests/vitest-worker-env.mjs',
+          POOL_CONFIG: 'vmForks',
+          EXPECT_DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE: '1',
+          EXPECT_DD_NODE_OPTIONS_PRESERVED: '--no-warnings',
+          EXPECT_DD_NODE_OPTIONS_STRIPPED: '1',
+          EXPECT_NO_DD_TRACE_INIT: '1',
+        }),
+        payloadsPromise,
+      ])
+
+      assert.strictEqual(exitCode, 0, testOutput)
+    })
+
+    latestVitestIt('applies ATR, Test Management, and exclusions in vmForks in default mode', async () => {
+      const testSuite = 'ci-visibility/vitest-tests/test-exclusions.mjs'
+      receiver.setSettings({
+        flaky_test_retries_enabled: true,
+        test_management: { enabled: true },
+      })
+      receiver.setTestManagementTests({
+        vitest: {
+          suites: {
+            [testSuite]: {
+              tests: {
+                'protected disabled': { properties: { disabled: true } },
+                'protected quarantine': { properties: { quarantined: true } },
+                'ordinary disabled': { properties: { disabled: true } },
+                'ordinary quarantine': { properties: { quarantined: true } },
+              },
+            },
+          },
+        },
+      })
+
+      const payloadsPromise = gatherCitestcyclePayloads(receiver, events => {
+        const tests = getEventContents(events, 'test')
+        assert.strictEqual(getTestByName(tests, 'ordinary disabled').meta[TEST_STATUS], 'skip')
+        assert.strictEqual(getTestByName(tests, 'ordinary disabled').meta[TEST_MANAGEMENT_IS_DISABLED], 'true')
+
+        const protectedDisabled = getTestsByName(tests, 'protected disabled')
+        assert.strictEqual(protectedDisabled.length, 2)
+        assert.strictEqual(protectedDisabled[0].meta[TEST_STATUS], 'fail')
+        assert.strictEqual(protectedDisabled[1].meta[TEST_IS_RETRY], 'true')
+        assert.strictEqual(protectedDisabled[1].meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atr)
+        assert.strictEqual(protectedDisabled[1].meta[TEST_FINAL_STATUS], 'fail')
+
+        const ordinaryQuarantine = getTestsByName(tests, 'ordinary quarantine')
+        assert.strictEqual(ordinaryQuarantine.length, 1)
+        assert.strictEqual(ordinaryQuarantine[0].meta[TEST_STATUS], 'fail')
+        assert.strictEqual(ordinaryQuarantine[0].meta[TEST_FINAL_STATUS], 'skip')
+        assert.strictEqual(ordinaryQuarantine[0].meta[TEST_MANAGEMENT_IS_QUARANTINED], 'true')
+
+        const protectedQuarantine = getTestsByName(tests, 'protected quarantine')
+        assert.strictEqual(protectedQuarantine.length, 2)
+        assert.strictEqual(protectedQuarantine[1].meta[TEST_FINAL_STATUS], 'fail')
+      })
+
+      const [exitCode] = await Promise.all([
+        runVitest({
+          [VITEST_NO_WORKER_INIT_REQUEST_ENV]: undefined,
+          DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '1',
+          EXCLUSIONS_MODE: 'policy',
+          POOL_CONFIG: 'vmForks',
+          TEST_DIR: testSuite,
+        }),
+        payloadsPromise,
+      ])
+
+      assert.strictEqual(exitCode, 1, testOutput)
+    })
+
+    for (const [nodePool, vmPool] of [['forks', 'vmForks'], ['threads', 'vmThreads']]) {
+      latestVitestIt(`reports mixed ${nodePool} and ${vmPool} projects without duplicates`, async () => {
+        const payloadsPromise = gatherCitestcyclePayloads(receiver, events => {
+          assertEventCounts(events, {
+            test_session_end: 1,
+            test_module_end: 1,
+            test_suite_end: 2,
+            test: 2,
+          })
+
+          const tests = getEventContents(events, 'test')
+          assert.deepStrictEqual(
+            sortStrings(tests.map(test => test.meta[TEST_NAME])),
+            [
+              'no-worker suite context fast reports the fast suite test',
+              'vitest worker env sets DD_VITEST_WORKER',
+            ]
+          )
+          for (const test of tests) {
+            assert.strictEqual(test.meta[TEST_STATUS], 'pass')
+          }
+        })
+
+        const [exitCode] = await Promise.all([
+          runVitest({
+            [VITEST_NO_WORKER_INIT_REQUEST_ENV]: undefined,
+            PROJECT_POOL_CONFIG: nodePool,
+            TEST_DIR: 'ci-visibility/vitest-tests/vitest-worker-env.mjs',
+            EXPECT_DD_TEST_OPT_VITEST_NO_WORKER_INIT_INACTIVE: '1',
+            EXPECT_DD_TRACE_INIT: '1',
+            SECOND_PROJECT_POOL_CONFIG: vmPool,
+            SECOND_PROJECT_TEST_DIR: 'ci-visibility/vitest-tests/no-worker-suite-context-b-fast.mjs',
+          }),
+          payloadsPromise,
+        ])
+
+        assert.strictEqual(exitCode, 0, testOutput)
+      })
+    }
+
+    latestVitestIt('reports mixed isolated forks and vmForks projects in no-worker mode without warning', async () => {
+      const payloadsPromise = gatherCitestcyclePayloads(receiver, events => {
+        assertEventCounts(events, {
+          test_session_end: 1,
+          test_module_end: 1,
+          test_suite_end: 2,
+          test: 2,
+        })
+
+        const tests = getEventContents(events, 'test')
+        assert.deepStrictEqual(
+          sortStrings(tests.map(test => test.meta[TEST_NAME])),
+          [
+            'no-worker suite context fast reports the fast suite test',
+            'vitest worker env sets DD_VITEST_WORKER',
+          ]
+        )
+      })
+
+      const [exitCode] = await Promise.all([
+        runVitest({
+          DD_TRACE_DEBUG: 'true',
+          DD_TRACE_LOG_LEVEL: 'warn',
+          PROJECT_POOL_CONFIG: 'forks',
+          TEST_DIR: 'ci-visibility/vitest-tests/vitest-worker-env.mjs',
+          EXPECT_DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE: '1',
+          EXPECT_NO_DD_TRACE_INIT: '1',
+          SECOND_PROJECT_POOL_CONFIG: 'vmForks',
+          SECOND_PROJECT_TEST_DIR: 'ci-visibility/vitest-tests/no-worker-suite-context-b-fast.mjs',
+        }),
+        payloadsPromise,
+      ])
+
+      assert.strictEqual(exitCode, 0, testOutput)
+      assert.doesNotMatch(testOutput, new RegExp(DISABLED_ISOLATE_WARNING), testOutput)
+    })
+
+    latestVitestIt('falls back for non-isolated forks while reporting vmForks in mixed no-worker runs', async () => {
+      const payloadsPromise = gatherCitestcyclePayloads(receiver, events => {
+        assertEventCounts(events, {
+          test_session_end: 1,
+          test_module_end: 1,
+          test_suite_end: 2,
+          test: 2,
+        })
+
+        const tests = getEventContents(events, 'test')
+        assert.deepStrictEqual(
+          sortStrings(tests.map(test => test.meta[TEST_NAME])),
+          [
+            'no-worker suite context fast reports the fast suite test',
+            'vitest worker env sets DD_VITEST_WORKER',
+          ]
+        )
+      })
+
+      const [exitCode] = await Promise.all([
+        runVitest({
+          DD_TRACE_DEBUG: 'true',
+          DD_TRACE_LOG_LEVEL: 'warn',
+          PROJECT_NO_ISOLATE: '1',
+          PROJECT_POOL_CONFIG: 'forks',
+          TEST_DIR: 'ci-visibility/vitest-tests/vitest-worker-env.mjs',
+          EXPECT_DD_TEST_OPT_VITEST_NO_WORKER_INIT_INACTIVE: '1',
+          EXPECT_DD_TRACE_INIT: '1',
+          SECOND_PROJECT_POOL_CONFIG: 'vmForks',
+          SECOND_PROJECT_TEST_DIR: 'ci-visibility/vitest-tests/no-worker-suite-context-b-fast.mjs',
+        }),
+        payloadsPromise,
+      ])
+
+      assert.strictEqual(exitCode, 0, testOutput)
+      assert.match(testOutput, new RegExp(DISABLED_ISOLATE_WARNING), testOutput)
     })
   })
 })

@@ -729,7 +729,7 @@ describe('vitest main instrumentation', () => {
 
     assert.deepStrictEqual(
       libraryConfigurationRequests.map(request => request.isVitestNoWorkerInitActive),
-      [true, true, true, true, true, true, true]
+      [true, true, false, true, true, true, true]
     )
     const efdAdmissionContexts = providedContexts.filter(context => '_ddIsEfdSuiteAdmissionEnabled' in context)
     assert.ok(efdAdmissionContexts.some(context => context._ddIsEfdSuiteAdmissionEnabled === true))
@@ -741,5 +741,464 @@ describe('vitest main instrumentation', () => {
     assert.strictEqual(testSessionFinishPayloads[0].status, 'fail')
     assert.strictEqual(testSessionFinishPayloads[0].testSessionEmptyReason, undefined)
     assert.match(testSessionFinishPayloads[0].error.message, /No test files were found/)
+  })
+
+  describe('VM pool support (>=4.0.0)', () => {
+    function createVitestMainHarness (options = {}) {
+      const {
+        hasSubscribers = true,
+        libraryConfig = {},
+        shouldUseNoWorkerInit = false,
+        useRealNoWorkerInit = false,
+      } = options
+      const hooks = []
+      const configureCalls = []
+      const deactivateCalls = []
+      const libraryConfigurationRequests = []
+      const testSessionFinishPayloads = []
+      const testSuiteStartPayloads = []
+      const testSuiteFinishPayloads = []
+      const providedContexts = new WeakMap()
+      const realNoWorkerInit = require('../src/vitest-main-no-worker-init')
+      const realVitestUtil = require('../src/vitest-util')
+      const noopChannel = { hasSubscribers: false, publish () {}, runStores () {} }
+      const createChannel = (records, buildResponse) => ({
+        hasSubscribers,
+        publish (payload) {
+          records?.push(payload)
+          if (payload.onDone) payload.onDone(buildResponse ? buildResponse(payload) : {})
+        },
+        runStores (payload, fn) {
+          records?.push(payload)
+          payload.currentStore = {}
+          return fn()
+        },
+      })
+
+      const vitestUtilMock = {
+        ...realVitestUtil,
+        codeCoverageReportCh: noopChannel,
+        findExportByName (vitestPackage, exportName) {
+          for (const [key, value] of Object.entries(vitestPackage)) {
+            if (value?.name === exportName) return { key, value }
+          }
+        },
+        getWorkspaceProject (ctx) {
+          return {
+            config: ctx?.config,
+            getProvidedContext () {
+              return providedContexts.get(ctx) || {}
+            },
+          }
+        },
+        knownTestsCh: noopChannel,
+        libraryConfigurationCh: createChannel(libraryConfigurationRequests, () => ({
+          libraryConfig: typeof libraryConfig === 'function' ? libraryConfig() : libraryConfig,
+          requestErrorTags: {},
+        })),
+        modifiedFilesCh: noopChannel,
+        setProvidedContext (ctx, values) {
+          providedContexts.set(ctx, { ...(providedContexts.get(ctx) || {}), ...values })
+        },
+        testErrorCh: noopChannel,
+        testManagementTestsCh: noopChannel,
+        testPassCh: noopChannel,
+        testSessionConfigurationCh: createChannel(undefined, () => ({
+          repositoryRoot: '/repo',
+          testCommand: 'vitest',
+          testModuleId: 'module-id',
+          testSessionId: 'session-id',
+        })),
+        testSessionFinishCh: createChannel(testSessionFinishPayloads),
+        testSkipCh: noopChannel,
+        testStartCh: noopChannel,
+        testSuiteErrorCh: noopChannel,
+        testSuiteFinishCh: createChannel(testSuiteFinishPayloads),
+        testSuiteStartCh: createChannel(testSuiteStartPayloads),
+      }
+      const noWorkerInitTarget = useRealNoWorkerInit
+        ? proxyquire('../src/vitest-main-no-worker-init', { './vitest-util': vitestUtilMock })
+        : realNoWorkerInit
+      const noWorkerInitMock = useRealNoWorkerInit
+        ? {
+            ...noWorkerInitTarget,
+            shouldUse: typeof shouldUseNoWorkerInit === 'function'
+              ? shouldUseNoWorkerInit
+              : () => shouldUseNoWorkerInit,
+          }
+        : {
+            ...noWorkerInitTarget,
+            configure (ctx, frameworkVersion, testSpecifications, setupData, configureOptions) {
+              configureCalls.push({ ctx, frameworkVersion, testSpecifications, setupData, options: configureOptions })
+            },
+            deactivate (ctx) {
+              deactivateCalls.push(ctx)
+            },
+            shouldUse: typeof shouldUseNoWorkerInit === 'function'
+              ? shouldUseNoWorkerInit
+              : () => shouldUseNoWorkerInit,
+          }
+
+      proxyquire('../src/vitest-main', {
+        './helpers/instrument': {
+          addHook (target, hook) {
+            hooks.push({ target, hook })
+          },
+          channel () {
+            return noopChannel
+          },
+        },
+        './vitest-main-no-worker-init': noWorkerInitMock,
+        './vitest-util': vitestUtilMock,
+      })
+
+      const cliApiHook = hooks.find(({ target }) => target.filePattern === 'dist/chunks/cli-api.*').hook
+      const typecheckerHook = hooks.find(({ target }) => target.versions[0] === '>=4.0.0').hook
+      const tinyPoolHook = hooks.find(({ target }) => target.name === 'tinypool').hook
+
+      function createVitestContext (config = {}, overrides = {}) {
+        return {
+          close () {},
+          config: { passWithNoTests: true, ...config },
+          exit () {},
+          getTestFilepaths () {
+            return []
+          },
+          reporters: [],
+          state: {
+            getCountOfFailedTests: () => 0,
+            getFailedFilepaths: () => [],
+            getFiles: () => [],
+            getUnhandledErrors: () => [],
+            pathsSet: new Set(['/repo/test.mjs']),
+          },
+          ...overrides,
+        }
+      }
+
+      return {
+        cliApiHook,
+        configureCalls,
+        createVitestContext,
+        deactivateCalls,
+        libraryConfigurationRequests,
+        providedContexts,
+        testSessionFinishPayloads,
+        testSuiteFinishPayloads,
+        testSuiteStartPayloads,
+        tinyPoolHook,
+        typecheckerHook,
+      }
+    }
+
+    it('routes VM pools to main-process reporting on vitest >=4.0.0 and ignores <4.0.0', async () => {
+      const harness = createVitestMainHarness()
+      const VitestOld = class Vitest {
+        async runFiles (specs) {
+          return specs
+        }
+      }
+      const VitestNew = class Vitest {
+        async runFiles (specs) {
+          return specs
+        }
+      }
+      harness.cliApiHook({ async startVitest () {}, Vitest: VitestOld }, '3.9.9')
+      harness.cliApiHook({ async startVitest () {}, Vitest: VitestNew }, '4.0.0')
+
+      const vmProject = { config: { name: 'vm', pool: 'vmForks' }, name: 'vm' }
+      const forksProject = { config: { name: 'node', pool: 'forks' }, name: 'node' }
+      const vmSpec = { moduleId: '/repo/vm.test.mjs', project: vmProject, taskId: 'vm-task-1' }
+      const forksSpec = { moduleId: '/repo/node.test.mjs', project: forksProject, taskId: 'node-task-1' }
+
+      const oldCtx = harness.createVitestContext({ pool: 'vmForks' })
+      await VitestOld.prototype.runFiles.call(oldCtx, [vmSpec])
+      assert.strictEqual(harness.configureCalls.length, 0)
+      assert.strictEqual(harness.libraryConfigurationRequests[0].isVitestNoWorkerInitActive, false)
+
+      const newCtx = harness.createVitestContext({
+        env: { NODE_OPTIONS: '--require dd-trace/ci/init --no-warnings' },
+        pool: 'forks',
+      })
+      await VitestNew.prototype.runFiles.call(newCtx, [forksSpec, vmSpec])
+      assert.strictEqual(harness.configureCalls.length, 1)
+      assert.strictEqual(harness.libraryConfigurationRequests[1].isVitestNoWorkerInitActive, true)
+      assert.deepStrictEqual(harness.configureCalls[0].testSpecifications, [vmSpec])
+      assert.strictEqual(newCtx.config.env.NODE_OPTIONS, '--require dd-trace/ci/init --no-warnings')
+      assert.ok(!('DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE' in newCtx.config.env))
+
+      const shouldReport = harness.configureCalls[0].options.shouldReportTestModule
+      assert.strictEqual(shouldReport({ id: 'vm-task-1', moduleId: '/repo/other.mjs' }), true)
+      assert.strictEqual(shouldReport({ moduleId: '/repo/vm.test.mjs', projectName: 'vm' }), true)
+      assert.strictEqual(shouldReport({ moduleId: '/repo/dynamic.mjs', pool: 'vmThreads' }), true)
+      assert.strictEqual(shouldReport({ moduleId: '/repo/browser.mjs', pool: 'browser' }), true)
+      assert.strictEqual(shouldReport({ moduleId: '/repo/node.test.mjs', projectName: 'node', pool: 'forks' }), false)
+      assert.strictEqual(shouldReport({ moduleId: '/repo/vm.test.mjs', projectName: 'vm', pool: 'typescript' }), false)
+      assert.strictEqual(
+        shouldReport({ moduleId: '/repo/vm.test.mjs', projectName: 'vm', meta: { typecheck: true } }),
+        false
+      )
+    })
+
+    it('strips Datadog preloads per VM pool worker on >=4.0.0 and preserves forks, threads, and <4.0.0', async () => {
+      const harness = createVitestMainHarness()
+      const makeWorkerClass = () => class PoolWorker {
+        constructor (name) {
+          this.name = name
+          this.env = {
+            NODE_OPTIONS: '--no-warnings --import dd-trace/register.js --loader=dd-trace/loader-hook.mjs',
+            VITEST: 'true',
+          }
+          this.execArgv = [
+            '--experimental-vm-modules',
+            '--import=dd-trace/register.js',
+            '--loader',
+            'dd-trace/loader-hook.mjs',
+            '--loader=custom-loader.mjs',
+          ]
+        }
+
+        start () {
+          return this
+        }
+
+        on () {}
+      }
+
+      const ForksPoolWorker = makeWorkerClass()
+      Object.defineProperty(ForksPoolWorker, 'name', { value: 'ForksPoolWorker' })
+      const ThreadsPoolWorker = makeWorkerClass()
+      Object.defineProperty(ThreadsPoolWorker, 'name', { value: 'ThreadsPoolWorker' })
+      const OldForksPoolWorker = makeWorkerClass()
+      Object.defineProperty(OldForksPoolWorker, 'name', { value: 'ForksPoolWorker' })
+
+      harness.cliApiHook({ async startVitest () {}, ForksPoolWorker, ThreadsPoolWorker }, '4.0.0')
+      harness.cliApiHook({ async startVitest () {}, ForksPoolWorker: OldForksPoolWorker }, '3.9.9')
+
+      const vmForksWorker = new ForksPoolWorker('vmForks').start()
+      assert.strictEqual(vmForksWorker.env.NODE_OPTIONS, '--no-warnings')
+      assert.strictEqual(vmForksWorker.env.DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE, '1')
+      assert.strictEqual(vmForksWorker.env.DD_VITEST_WORKER, '1')
+      assert.deepStrictEqual(vmForksWorker.execArgv, ['--experimental-vm-modules', '--loader=custom-loader.mjs'])
+
+      const vmThreadsWorker = new ThreadsPoolWorker('vmThreads').start()
+      assert.strictEqual(vmThreadsWorker.env.NODE_OPTIONS, '--no-warnings')
+      assert.strictEqual(vmThreadsWorker.env.DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE, '1')
+      assert.deepStrictEqual(vmThreadsWorker.execArgv, ['--experimental-vm-modules', '--loader=custom-loader.mjs'])
+
+      const forksWorker = new ForksPoolWorker('forks').start()
+      assert.match(forksWorker.env.NODE_OPTIONS, /dd-trace\/register\.js/)
+      assert.ok(!('DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE' in forksWorker.env))
+      assert.ok(forksWorker.execArgv.includes('--import=dd-trace/register.js'))
+
+      const threadsWorker = new ThreadsPoolWorker('threads').start()
+      assert.match(threadsWorker.env.NODE_OPTIONS, /dd-trace\/register\.js/)
+      assert.ok(!('DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE' in threadsWorker.env))
+
+      const oldVmForksWorker = new OldForksPoolWorker('vmForks').start()
+      assert.match(oldVmForksWorker.env.NODE_OPTIONS, /dd-trace\/register\.js/)
+      assert.ok(!('DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE' in oldVmForksWorker.env))
+
+      const unsubscribedHarness = createVitestMainHarness({ hasSubscribers: false })
+      const UnsubscribedForksWorker = makeWorkerClass()
+      Object.defineProperty(UnsubscribedForksWorker, 'name', { value: 'ForksPoolWorker' })
+      unsubscribedHarness.cliApiHook({ async startVitest () {}, ForksPoolWorker: UnsubscribedForksWorker }, '4.0.0')
+      const unsubscribedWorker = new UnsubscribedForksWorker('vmForks').start()
+      assert.match(unsubscribedWorker.env.NODE_OPTIONS, /dd-trace\/register\.js/)
+      assert.ok(!('DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE' in unsubscribedWorker.env))
+    })
+
+    it('restores config env on no-worker fallback and strips Tinypool execArgv when no-worker is active', async () => {
+      let useNoWorker = true
+      const harness = createVitestMainHarness({ shouldUseNoWorkerInit: () => useNoWorker })
+      class Vitest {
+        async runFiles (specs) {
+          return specs
+        }
+      }
+      class TinyPool {
+        constructor (options) {
+          this.options = options
+        }
+      }
+      harness.cliApiHook({ async startVitest () {}, Vitest }, '4.0.0')
+      const DatadogTinyPool = harness.tinyPoolHook(TinyPool)
+
+      const originalNodeOptions = '--no-warnings --import dd-trace/register.js'
+      const ctx = harness.createVitestContext({
+        env: { NODE_OPTIONS: originalNodeOptions },
+        pool: 'forks',
+      })
+      const spec = { moduleId: '/repo/test.mjs', project: { config: { pool: 'forks' } } }
+
+      await Vitest.prototype.runFiles.call(ctx, [spec])
+      assert.strictEqual(ctx.config.env.NODE_OPTIONS, '--no-warnings')
+      assert.strictEqual(ctx.config.env.DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE, '1')
+
+      const pool = new DatadogTinyPool({
+        env: { NODE_OPTIONS: originalNodeOptions, VITEST: 'true' },
+        execArgv: ['--import=dd-trace/register.js', '--conditions=test'],
+        filename: '/repo/node_modules/vitest/dist/worker.js',
+      })
+      assert.strictEqual(pool.options.env.NODE_OPTIONS, '--no-warnings')
+      assert.deepStrictEqual(pool.options.execArgv, ['--conditions=test'])
+
+      useNoWorker = false
+      await Vitest.prototype.runFiles.call(ctx, [spec])
+      assert.strictEqual(harness.deactivateCalls.length, 1)
+      assert.strictEqual(ctx.config.env.NODE_OPTIONS, originalNodeOptions)
+      assert.ok(!('DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE' in ctx.config.env))
+    })
+
+    it('scopes main-process reporter and TIA-disabled state per Vitest context', async () => {
+      const harness = createVitestMainHarness()
+      class Vitest {
+        async runFiles (specs) {
+          return specs
+        }
+      }
+      class Typechecker {
+        async prepareResults () {
+          return { files: [{ filepath: '/repo/types.test-d.ts', result: { state: 'pass' }, tasks: [] }] }
+        }
+      }
+      harness.cliApiHook({ async startVitest () {}, Vitest }, '4.0.0')
+      harness.typecheckerHook({ Typechecker }, '4.0.0')
+
+      const vmCtx = harness.createVitestContext({ pool: 'vmForks' })
+      const forksCtx = harness.createVitestContext({ pool: 'forks' })
+      await Vitest.prototype.runFiles.call(vmCtx, [
+        { moduleId: '/repo/vm.test.mjs', project: { config: { pool: 'vmForks' } } },
+      ])
+      await Vitest.prototype.runFiles.call(forksCtx, [
+        { moduleId: '/repo/node.test.mjs', project: { config: { pool: 'forks' } } },
+      ])
+
+      const typechecker = new Typechecker()
+      typechecker.ctx = forksCtx
+      await typechecker.prepareResults()
+      assert.strictEqual(harness.testSuiteStartPayloads[0].disableTestImpactAnalysis, false)
+
+      await vmCtx.close()
+      await forksCtx.close()
+      assert.strictEqual(harness.testSessionFinishPayloads[0].isVitestNoWorkerInitActive, true)
+      assert.strictEqual(harness.testSessionFinishPayloads[1].isVitestNoWorkerInitActive, false)
+    })
+
+    it('preserves mixed-pool setup state when typecheck reports mid-run', async () => {
+      const harness = createVitestMainHarness()
+      class Typechecker {
+        async prepareResults () {
+          return { files: [{ filepath: '/repo/types.test-d.ts', result: { state: 'pass' }, tasks: [] }] }
+        }
+      }
+      const typechecker = new Typechecker()
+      class Vitest {
+        async runFiles (specs) {
+          typechecker.ctx = this
+          await typechecker.prepareResults()
+          return specs
+        }
+      }
+      harness.cliApiHook({ async startVitest () {}, Vitest }, '4.0.0')
+      harness.typecheckerHook({ Typechecker }, '4.0.0')
+
+      const ctx = harness.createVitestContext({ pool: 'forks' })
+      await Vitest.prototype.runFiles.call(ctx, [
+        { moduleId: '/repo/node.test.mjs', project: { config: { pool: 'forks' } } },
+        { moduleId: '/repo/vm.test.mjs', project: { config: { pool: 'vmForks' } } },
+      ])
+
+      assert.strictEqual(harness.configureCalls.length, 1)
+      assert.strictEqual(harness.libraryConfigurationRequests.length, 1)
+      assert.strictEqual(harness.testSuiteFinishPayloads.length, 1)
+    })
+
+    it('reapplies VM setup after Vitest replaces reporters or reloads project configs and resets rerun state',
+      async () => {
+        const harness = createVitestMainHarness({ useRealNoWorkerInit: true })
+        class Vitest {
+          async runFiles (specs) {
+            return specs
+          }
+        }
+        harness.cliApiHook({ async startVitest () {}, Vitest }, '4.1.0')
+
+        const vmProject = { config: { name: 'vm', pool: 'vmForks', setupFiles: [] }, name: 'vm' }
+        const vmSpec = { moduleId: '/repo/vm.test.mjs', project: vmProject }
+        const ctx = harness.createVitestContext({ pool: 'vmForks' }, { projects: [vmProject] })
+
+        await Vitest.prototype.runFiles.call(ctx, [vmSpec])
+        assert.strictEqual(ctx.reporters.length, 1)
+        assert.strictEqual(vmProject.config.setupFiles.length, 1)
+
+        const reporter = ctx.reporters[0]
+        const testModule = {
+          id: 'vm-module-1',
+          moduleId: '/repo/vm.test.mjs',
+          projectName: 'vm',
+          task: {
+            filepath: '/repo/vm.test.mjs',
+            id: 'vm-module-1',
+            projectName: 'vm',
+            result: { state: 'pass' },
+            tasks: [],
+          },
+        }
+        reporter.onTestModuleStart(testModule)
+        reporter.onTestModuleEnd(testModule)
+        reporter.onTestModuleStart(testModule)
+        reporter.onFinished([testModule.task])
+        assert.strictEqual(harness.testSuiteFinishPayloads.length, 2)
+
+        ctx.reporters = []
+        vmProject.config.setupFiles = []
+        await Vitest.prototype.runFiles.call(ctx, [vmSpec])
+        assert.strictEqual(ctx.reporters.length, 1)
+        assert.strictEqual(vmProject.config.setupFiles.length, 1)
+      })
+
+    it('preserves flaky retry metadata across Vitest 4.0.x setup refreshes while respecting user overrides',
+      async () => {
+        const harness = createVitestMainHarness({
+          libraryConfig: {
+            flakyTestRetriesCount: 2,
+            isFlakyTestRetriesEnabled: true,
+          },
+        })
+        class Vitest {
+          async runFiles (specs) {
+            return specs
+          }
+        }
+        harness.cliApiHook({ async startVitest () {}, Vitest }, '4.0.1')
+
+        const vmProject = { config: { name: 'vm', pool: 'vmForks' }, name: 'vm' }
+        const vmSpec = { moduleId: '/repo/vm.test.mjs', project: vmProject }
+        const ctx = harness.createVitestContext({ pool: 'vmForks' }, { projects: [vmProject] })
+
+        await Vitest.prototype.runFiles.call(ctx, [vmSpec])
+        assert.strictEqual(vmProject.config.retry, 2)
+        assert.deepStrictEqual(harness.configureCalls[0].setupData.flakyTestRetriesConfiguration, {
+          includesUnnamedProject: false,
+          projectNames: ['vm'],
+          usesRetryMarker: false,
+        })
+
+        ctx.reporters = []
+        await Vitest.prototype.runFiles.call(ctx, [vmSpec])
+        assert.strictEqual(vmProject.config.retry, 2)
+        assert.deepStrictEqual(harness.configureCalls[1].setupData.flakyTestRetriesConfiguration, {
+          includesUnnamedProject: false,
+          projectNames: ['vm'],
+          usesRetryMarker: false,
+        })
+
+        vmProject.config.retry = 5
+        ctx.reporters = []
+        await Vitest.prototype.runFiles.call(ctx, [vmSpec])
+        assert.strictEqual(vmProject.config.retry, 5)
+        assert.strictEqual(harness.configureCalls[2].setupData.flakyTestRetriesConfiguration, undefined)
+      })
   })
 })
