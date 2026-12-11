@@ -18,7 +18,7 @@ remove any credential before passing them.</p>
 </div></section>
 <div class="tsd-signature"><span class="tsd-signature-keyword">interface</span> <span class="tsd-kind-interface">McpServer</span> <span class="tsd-signature-symbol">{</span><br/>    <a class="tsd-kind-property" href="#args">args</a><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">string</span><span class="tsd-signature-symbol">[]</span><span class="tsd-signature-symbol">;</span><br/>    <a class="tsd-kind-property" href="#command">command</a><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">string</span><span class="tsd-signature-symbol">;</span><br/>    <a class="tsd-kind-property" href="#id">id</a><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">string</span><span class="tsd-signature-symbol">;</span><br/>    <a class="tsd-kind-property" href="#managed_by">managed_by</a><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">&quot;client&quot;</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">&quot;provider&quot;</span><span class="tsd-signature-symbol">;</span><br/>    <a class="tsd-kind-property" href="#name">name</a><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">string</span><span class="tsd-signature-symbol">;</span><br/>    <a class="tsd-kind-property" href="#tools">tools</a><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-symbol">{</span> <span class="tsd-signature-symbol">[</span><span class="tsd-kind-index-signature">functionName</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">string</span><span class="tsd-signature-symbol">]:</span> <span class="tsd-signature-type">string</span> <span class="tsd-signature-symbol">}</span><span class="tsd-signature-symbol">;</span><br/>    <a class="tsd-kind-property" href="#transport">transport</a><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">&quot;unknown&quot;</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">&quot;streamable_http&quot;</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">&quot;sse&quot;</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">&quot;stdio&quot;</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">&quot;in_process&quot;</span><span class="tsd-signature-symbol">;</span><br/>    <a class="tsd-kind-property" href="#url">url</a><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">string</span><span class="tsd-signature-symbol">;</span><br/><span class="tsd-signature-symbol">}</span></div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/2ddeacc257f3b069917731ee5321897819ac1355/index.d.ts#L1865">index.d.ts:1865</a></li></ul></aside>
+<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/79e70bfb060ce4ddbe580374586f0ed131c18056/index.d.ts#L1877">index.d.ts:1877</a></li></ul></aside>
 <section class="tsd-panel-group tsd-index-group">
 <section class="tsd-panel tsd-index-panel">
 <details class="tsd-index-content tsd-accordion" open><summary class="tsd-accordion-summary tsd-index-summary"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><use href="../assets/icons.svg#icon-chevronDown"></use></svg>
@@ -41,62 +41,71 @@ remove any credential before passing them.</p>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="args"><code class="tsd-tag">Optional</code><span>args</span><a href="#args" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <div class="tsd-signature"><span class="tsd-kind-property">args</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">string</span><span class="tsd-signature-symbol">[]</span></div>
-<div class="tsd-comment tsd-typography"><p>Package or module that a stdio server runs. Leave out other arguments, which can contain paths, tokens or
-secrets.</p>
+<div class="tsd-comment tsd-typography"><p>Package or module that a stdio server runs, for example <code>@acme/docs</code> for <code>npx -y @acme/docs</code>. Leave out
+other arguments, credentials and environment values, which can contain paths, tokens or secrets.</p>
 </div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/2ddeacc257f3b069917731ee5321897819ac1355/index.d.ts#L1896">index.d.ts:1896</a></li></ul></aside></section>
+<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/79e70bfb060ce4ddbe580374586f0ed131c18056/index.d.ts#L1916">index.d.ts:1916</a></li></ul></aside></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="command"><code class="tsd-tag">Optional</code><span>command</span><a href="#command" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <div class="tsd-signature"><span class="tsd-kind-property">command</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">string</span></div>
-<div class="tsd-comment tsd-typography"><p>Program name of a stdio server command. Pass the program name, not the full path, which can contain the
+<div class="tsd-comment tsd-typography"><p>Program name of a stdio server command: the last path segment of the configured executable, in lowercase and
+without a <code>.exe</code> or <code>.cmd</code> suffix. For example, <code>/Users/alice/.nvm/versions/node/v22.1.0/bin/npx</code> and
+<code>C:\Program Files\nodejs\npx.cmd</code> are passed as <code>npx</code>. Never pass the full path, which can contain the
 user name.</p>
 </div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/2ddeacc257f3b069917731ee5321897819ac1355/index.d.ts#L1891">index.d.ts:1891</a></li></ul></aside></section>
+<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/79e70bfb060ce4ddbe580374586f0ed131c18056/index.d.ts#L1911">index.d.ts:1911</a></li></ul></aside></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="id"><span>id</span><a href="#id" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <div class="tsd-signature"><span class="tsd-kind-property">id</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">string</span></div>
-<div class="tsd-comment tsd-typography"><p>Server ID that the tool calls reference with <code>mcp.server_id</code>.</p>
+<div class="tsd-comment tsd-typography"><p>Server ID that the tool calls of the same request reference with <code>mcp.server_id</code>. Any ID that is unique in
+the request works, for example <code>mcp_1</code> or a hash: the ID only joins the tool calls of one request to their
+entry and does not identify the server across requests. Policies identify the server from its <code>url</code>,
+<code>command</code> or <code>name</code>.</p>
 </div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/2ddeacc257f3b069917731ee5321897819ac1355/index.d.ts#L1869">index.d.ts:1869</a></li></ul></aside></section>
+<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/79e70bfb060ce4ddbe580374586f0ed131c18056/index.d.ts#L1884">index.d.ts:1884</a></li></ul></aside></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="managed_by"><span>managed_<wbr/>by</span><a href="#managed_by" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <div class="tsd-signature"><span class="tsd-kind-property">managed_by</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">&quot;client&quot;</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">&quot;provider&quot;</span></div>
 <div class="tsd-comment tsd-typography"><p>Who runs the MCP client: <code>client</code> when the application runs it, <code>provider</code> when the model provider runs it.</p>
 </div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/2ddeacc257f3b069917731ee5321897819ac1355/index.d.ts#L1873">index.d.ts:1873</a></li></ul></aside></section>
+<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/79e70bfb060ce4ddbe580374586f0ed131c18056/index.d.ts#L1888">index.d.ts:1888</a></li></ul></aside></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="name"><code class="tsd-tag">Optional</code><span>name</span><a href="#name" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <div class="tsd-signature"><span class="tsd-kind-property">name</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">string</span></div>
-<div class="tsd-comment tsd-typography"><p>Configured name of the server.</p>
+<div class="tsd-comment tsd-typography"><p>Configured name or alias of the server.</p>
 </div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/2ddeacc257f3b069917731ee5321897819ac1355/index.d.ts#L1881">index.d.ts:1881</a></li></ul></aside></section>
+<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/79e70bfb060ce4ddbe580374586f0ed131c18056/index.d.ts#L1896">index.d.ts:1896</a></li></ul></aside></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="tools"><span>tools</span><a href="#tools" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <div class="tsd-signature"><span class="tsd-kind-property">tools</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-symbol">{</span> <span class="tsd-signature-symbol">[</span><span class="tsd-kind-index-signature">functionName</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">string</span><span class="tsd-signature-symbol">]:</span> <span class="tsd-signature-type">string</span> <span class="tsd-signature-symbol">}</span></div>
-<div class="tsd-comment tsd-typography"><p>Original MCP tool name of each function name that the model uses.</p>
+<div class="tsd-comment tsd-typography"><p>The tools that the tool calls of the request call: the function name that the model uses, mapped to the
+original MCP tool name.</p>
 </div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/2ddeacc257f3b069917731ee5321897819ac1355/index.d.ts#L1900">index.d.ts:1900</a></li></ul></aside></section>
+<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/79e70bfb060ce4ddbe580374586f0ed131c18056/index.d.ts#L1921">index.d.ts:1921</a></li></ul></aside></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="transport"><span>transport</span><a href="#transport" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <div class="tsd-signature"><span class="tsd-kind-property">transport</span><span class="tsd-signature-symbol">:</span> <span class="tsd-signature-type">&quot;unknown&quot;</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">&quot;streamable_http&quot;</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">&quot;sse&quot;</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">&quot;stdio&quot;</span> <span class="tsd-signature-symbol">|</span> <span class="tsd-signature-type">&quot;in_process&quot;</span></div>
 <div class="tsd-comment tsd-typography"><p>Transport of the server.</p>
 </div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/2ddeacc257f3b069917731ee5321897819ac1355/index.d.ts#L1877">index.d.ts:1877</a></li></ul></aside></section>
+<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/79e70bfb060ce4ddbe580374586f0ed131c18056/index.d.ts#L1892">index.d.ts:1892</a></li></ul></aside></section>
 <section class="tsd-panel tsd-member">
 <h3 class="tsd-anchor-link" id="url"><code class="tsd-tag">Optional</code><span>url</span><a href="#url" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="../assets/icons.svg#icon-anchor"></use></svg></a></h3>
 <div class="tsd-signature"><span class="tsd-kind-property">url</span><span class="tsd-signature-symbol">?:</span> <span class="tsd-signature-type">string</span></div>
-<div class="tsd-comment tsd-typography"><p>Origin of the server URL: scheme, host and port only. Remove userinfo, path, query and fragment before
-passing it: many MCP providers put the API key there.</p>
+<div class="tsd-comment tsd-typography"><p>Server URL, serialized with the WHATWG URL Standard: scheme, host, port and path. Never pass the user
+information, query or fragment: many MCP providers put the API key there. For example,
+<code>https://u:p@mcp.example.com/mcp?token=t#f</code> is passed as <code>https://mcp.example.com/mcp</code>. Some providers also
+put the key in the path, as in <code>https://mcp.example.com/s/&lt;key&gt;/mcp</code>: then leave out <code>url</code> and identify the
+server by its <code>name</code>.</p>
 </div><aside class="tsd-sources">
 <ul>
-<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/2ddeacc257f3b069917731ee5321897819ac1355/index.d.ts#L1886">index.d.ts:1886</a></li></ul></aside></section></section></details></div>
+<li>Defined in <a href="https://github.com/DataDog/dd-trace-js/blob/79e70bfb060ce4ddbe580374586f0ed131c18056/index.d.ts#L1904">index.d.ts:1904</a></li></ul></aside></section></section></details></div>
 <div class="col-sidebar">
 <div class="page-menu">
 <div class="tsd-navigation settings">

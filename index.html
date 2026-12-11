@@ -123,8 +123,12 @@ is loaded with <code>--import</code>, kept external, or split into a shared chun
 </code><button type="button">Copy</button></pre>
 
 <p>The option defaults to <code>false</code>. The provider captures it at construction.
-Only boolean <code>true</code> in the merged <code>dd_evaluation_telemetry_opt_out</code> context attribute suppresses new evaluation EVP events,
-OpenTelemetry evaluation metrics, and automatic flag span tags. Strings, numbers, null, missing attributes, and false keep existing behavior.
+Only boolean <code>true</code> in the merged <code>dd_evaluation_telemetry_opt_out</code> context attribute suppresses new evaluation EVP events
+and automatic flag span tags. When OpenTelemetry metrics are enabled (<code>DD_METRICS_OTEL_ENABLED</code>), the aggregate
+<code>feature_flag.evaluations</code> metric still counts opted-out evaluations. The hook passes flag and result attributes to the
+counter, not the subject's evaluation context. For opted-out evaluations, it passes the root OpenTelemetry context
+(<code>ROOT_CONTEXT</code>); otherwise, it omits the context argument.
+Strings, numbers, null, missing attributes, and false keep existing behavior.
 You can also enable per-subject opt-out with <code>DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED=true</code>.
 Explicit configuration takes precedence over this environment variable, including <code>false</code>.
 This enables the context parameter; it does not disable evaluation telemetry globally.</p>
@@ -215,6 +219,14 @@ configuration source), the provider logs a warning and loads every flag.</p>
 <h5 id="find-my-way"></h5>
 <h5 id="fs"></h5>
 <h5 id="google-cloud-pubsub"></h5>
+<p>Google Cloud Pub/Sub tracing propagates trace context from publishers to pull and push subscribers by default.
+Set <code>DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED=false</code> to turn propagation off. It is read from the environment
+when the tracer starts and applies to publishing, pull subscriptions and push subscriptions alike. When it is off, the
+tracer injects no trace context into published messages, and subscribers ignore any incoming trace context, including
+context the application placed in the message attributes. Publish spans stay children of the active span, and each
+<code>pubsub.receive</code> or <code>pubsub.push.receive</code> span starts a new trace without span links. Messages still carry the topic,
+project, batch and publish-time attributes used for span tags and delivery duration. Data Streams Monitoring is not
+affected.</p>
 <h5 id="google-cloud-vertexai"></h5>
 <h5 id="google-genai"></h5>
 <h5 id="graphql"></h5>
@@ -235,6 +247,43 @@ configuration source), the provider logs a warning and loads every flag.</p>
 <h5 id="microgateway-core"></h5>
 <h5 id="mocha"></h5>
 <h5 id="modelcontextprotocol-sdk"></h5>
+<p>With LLM Observability enabled, MCP server enrichment is on by default
+(<code>DD_MCP_ENRICHMENT_ENABLED=true</code>). A model-callable tool in a <code>tools/list</code>
+result gets a <code>_dd_telemetry</code> argument if the tracer can safely extend its input
+schema. The argument carries a required <code>intent</code> and an optional
+<code>conversation_id</code>. The tracer removes the argument before the tool runs and
+records the intent on the tool span. Tools that declare their own <code>_dd_telemetry</code>
+argument are not changed. The tracer serves input schemas that reference
+their own root as written so nested arguments keep their original requirements.</p>
+<p>The tool span gets a session ID from the first of these sources:</p>
+<ol>
+<li>A session ID that the span already has.</li>
+<li>The client's own conversation ID in <code>params._meta</code>, for ChatGPT, Codex,
+VS Code, Claude, and Cursor (<code>client_metadata</code>). Their results are not
+changed, and ChatGPT and Codex, which send it on every call, get no
+<code>conversation_id</code> argument.</li>
+<li>The <code>mcp-session-id</code> of a stateful transport (<code>transport</code>). Its tool lists
+get no <code>conversation_id</code> argument, and its results are not changed.</li>
+<li>Otherwise, such as over stdio or with the stateless protocol, the
+<code>conversation_id</code> that the agent sends back (<code>echoed</code>), or a new ID
+(<code>generated</code>). The tool
+result gives a new ID to the agent as JSON data in one extra text block.
+For an object output schema, it can also include the ID in <code>structuredContent</code>
+if a tool list for that server or stateless endpoint advertises the field.
+Once a server or endpoint serves an output schema without the field, the
+tracer uses text for new IDs for that tool. The tracer tracks up to 1,024
+stateless HTTP URLs and up to 1,024 tools per server or endpoint. New IDs
+for additional URLs and tools use text. Clients that do not send the ID
+back, such as scripts, get a new ID on every result.</li>
+</ol>
+<p>The <code>mcp_session_source</code> tag names the source.</p>
+<p>Set <code>DD_MCP_ENRICHMENT_ENABLED=false</code> to turn enrichment off, or
+<code>DD_MCP_CAPTURE_INTENT=false</code> to keep sessions without intent capture. With
+enrichment off, the tracer still removes a non-empty <code>_dd_telemetry</code> argument of the
+injected shape that a client kept from an earlier <code>tools/list</code>.</p>
+<p>If you used intent capture before it switched from <code>telemetry</code> to
+<code>_dd_telemetry</code>, refresh your clients' tool lists after upgrading. Clients that
+reuse the older list can send <code>telemetry</code> to tools whose schemas reject it.</p>
 <h5 id="moleculer"></h5>
 <h5 id="mongodb-core"></h5>
 <h5 id="mongoose"></h5>
@@ -472,23 +521,30 @@ instrumented.</li>
 <h3 id="tracer-trace">tracer.trace(name[, options], callback)</h3>
 <p>This method allows you to trace a specific operation at the moment it is executed. It supports synchronous and asynchronous operations depending on how it's called.</p>
 <h4 id="sync">Synchronous</h4>
-<p>To trace synchronously, simply call <code>tracer.trace()</code> without passing a function to the callback.</p>
+<p>For synchronous operations, use a callback with at most one declared parameter. The span finishes when the callback returns.</p>
 <pre><code class="javascript"><span class="hl-5">function</span><span class="hl-1"> </span><span class="hl-3">handle</span><span class="hl-1"> (</span><span class="hl-0">err</span><span class="hl-1">) {</span><br/><span class="hl-1">  </span><span class="hl-0">tracer</span><span class="hl-1">.</span><span class="hl-3">trace</span><span class="hl-1">(</span><span class="hl-2">&#39;web.request&#39;</span><span class="hl-1">, </span><span class="hl-0">span</span><span class="hl-1"> </span><span class="hl-5">=&gt;</span><span class="hl-1"> {</span><br/><span class="hl-1">    </span><span class="hl-7">// some code</span><br/><span class="hl-1">  })</span><br/><span class="hl-1">}</span>
 </code><button type="button">Copy</button></pre>
 
 <p>If an error is thrown in the callback, it will be automatically added to the span.</p>
 <h4 id="callback">Callback</h4>
-<p>The most basic approach to trace asynchronous operations is to pass a function to the callback provided to the method.</p>
+<p>Declare a second parameter to receive the completion callback. Call it when the operation ends, including error paths.</p>
 <pre><code class="javascript"><span class="hl-5">function</span><span class="hl-1"> </span><span class="hl-3">handle</span><span class="hl-1"> (</span><span class="hl-0">err</span><span class="hl-1">) {</span><br/><span class="hl-1">  </span><span class="hl-0">tracer</span><span class="hl-1">.</span><span class="hl-3">trace</span><span class="hl-1">(</span><span class="hl-2">&#39;web.request&#39;</span><span class="hl-1">, (</span><span class="hl-0">span</span><span class="hl-1">, </span><span class="hl-0">cb</span><span class="hl-1">) </span><span class="hl-5">=&gt;</span><span class="hl-1"> {</span><br/><span class="hl-1">    </span><span class="hl-7">// some code</span><br/><span class="hl-1">    </span><span class="hl-3">cb</span><span class="hl-1">(</span><span class="hl-0">err</span><span class="hl-1">)</span><br/><span class="hl-1">  })</span><br/><span class="hl-1">}</span>
 </code><button type="button">Copy</button></pre>
 
 <p>Errors passed to the callback will automatically be added to the span.</p>
+<p>This mode takes precedence over a returned promise or thenable. The return value passes through unchanged, and the span waits for the completion callback. A default or rest parameter does not contribute to JavaScript's <code>Function.length</code>, which selects this mode.</p>
 <h4 id="promise">Promise</h4>
 <p>For promises, the span will be finished after the promise has been either resolved or rejected.</p>
 <pre><code class="javascript"><span class="hl-5">function</span><span class="hl-1"> </span><span class="hl-3">handle</span><span class="hl-1"> () {</span><br/><span class="hl-1">  </span><span class="hl-4">return</span><span class="hl-1"> </span><span class="hl-0">tracer</span><span class="hl-1">.</span><span class="hl-3">trace</span><span class="hl-1">(</span><span class="hl-2">&#39;web.request&#39;</span><span class="hl-1">, () </span><span class="hl-5">=&gt;</span><span class="hl-1"> {</span><br/><span class="hl-1">    </span><span class="hl-4">return</span><span class="hl-1"> </span><span class="hl-5">new</span><span class="hl-1"> </span><span class="hl-8">Promise</span><span class="hl-1">((</span><span class="hl-0">resolve</span><span class="hl-1">, </span><span class="hl-0">reject</span><span class="hl-1">) </span><span class="hl-5">=&gt;</span><span class="hl-1"> {</span><br/><span class="hl-1">      </span><span class="hl-7">// some code</span><br/><span class="hl-1">    })</span><br/><span class="hl-1">  })</span><br/><span class="hl-1">}</span>
 </code><button type="button">Copy</button></pre>
 
 <p>Any error from rejected promises will automatically be added to the span.</p>
+<p>In this mode, <code>tracer.trace()</code> returns the result of calling the returned value's <code>.then()</code> method. A custom thenable can therefore lose methods or change type, as with <code>neverthrow.ResultAsync</code>.</p>
+<p>To preserve a custom thenable, use explicit completion and return the original value:</p>
+<pre><code class="javascript"><span class="hl-5">function</span><span class="hl-1"> </span><span class="hl-3">handleWithTrace</span><span class="hl-1"> (...</span><span class="hl-0">args</span><span class="hl-1">) {</span><br/><span class="hl-1">  </span><span class="hl-4">return</span><span class="hl-1"> </span><span class="hl-0">tracer</span><span class="hl-1">.</span><span class="hl-3">trace</span><span class="hl-1">(</span><span class="hl-2">&#39;web.request&#39;</span><span class="hl-1">, (</span><span class="hl-0">span</span><span class="hl-1">, </span><span class="hl-0">done</span><span class="hl-1">) </span><span class="hl-5">=&gt;</span><span class="hl-1"> {</span><br/><span class="hl-1">    </span><span class="hl-5">const</span><span class="hl-1"> </span><span class="hl-6">result</span><span class="hl-1"> = </span><span class="hl-0">handle</span><span class="hl-1">.</span><span class="hl-3">apply</span><span class="hl-1">(</span><span class="hl-5">this</span><span class="hl-1">, </span><span class="hl-0">args</span><span class="hl-1">)</span><br/><span class="hl-1">    </span><span class="hl-0">result</span><span class="hl-1">.</span><span class="hl-3">then</span><span class="hl-1">(() </span><span class="hl-5">=&gt;</span><span class="hl-1"> </span><span class="hl-3">done</span><span class="hl-1">(), </span><span class="hl-0">error</span><span class="hl-1"> </span><span class="hl-5">=&gt;</span><span class="hl-1"> </span><span class="hl-3">done</span><span class="hl-1">(</span><span class="hl-0">error</span><span class="hl-1">))</span><br/><span class="hl-1">    </span><span class="hl-4">return</span><span class="hl-1"> </span><span class="hl-0">result</span><br/><span class="hl-1">  })</span><br/><span class="hl-1">}</span>
+</code><button type="button">Copy</button></pre>
+
+<p>This adapter handles rejections to record the span error. Callers still receive the original thenable, but an ignored rejection can now count as handled.</p>
 <h4 id="async-await">Async/await</h4>
 <p>For promises, the span lifecycle will be according to the returned promise.</p>
 <pre><code class="javascript"><span class="hl-5">async</span><span class="hl-1"> </span><span class="hl-5">function</span><span class="hl-1"> </span><span class="hl-3">handle</span><span class="hl-1"> () {</span><br/><span class="hl-1">  </span><span class="hl-4">return</span><span class="hl-1"> </span><span class="hl-4">await</span><span class="hl-1"> </span><span class="hl-0">tracer</span><span class="hl-1">.</span><span class="hl-3">trace</span><span class="hl-1">(</span><span class="hl-2">&#39;web.request&#39;</span><span class="hl-1">, </span><span class="hl-5">async</span><span class="hl-1"> () </span><span class="hl-5">=&gt;</span><span class="hl-1"> {</span><br/><span class="hl-1">    </span><span class="hl-7">// some code</span><br/><span class="hl-1">  })</span><br/><span class="hl-1">}</span>
@@ -501,16 +557,30 @@ instrumented.</li>
 </code><button type="button">Copy</button></pre>
 
 <p>If the exception leaves the traced callback, <code>tracer.trace()</code> records it as a span error automatically.</p>
+<p>Set the <code>error</code> tag to <code>false</code> to keep the automatic exception metadata without marking that span as failed:</p>
+<pre><code class="javascript"><span class="hl-4">return</span><span class="hl-1"> </span><span class="hl-0">tracer</span><span class="hl-1">.</span><span class="hl-3">trace</span><span class="hl-1">(</span><span class="hl-2">&#39;checkout&#39;</span><span class="hl-1">, </span><span class="hl-0">span</span><span class="hl-1"> </span><span class="hl-5">=&gt;</span><span class="hl-1"> {</span><br/><span class="hl-1">  </span><span class="hl-0">span</span><span class="hl-1">.</span><span class="hl-3">setTag</span><span class="hl-1">(</span><span class="hl-2">&#39;error&#39;</span><span class="hl-1">, </span><span class="hl-5">false</span><span class="hl-1">)</span><br/><span class="hl-1">  </span><span class="hl-4">return</span><span class="hl-1"> </span><span class="hl-3">authorizePayment</span><span class="hl-1">()</span><br/><span class="hl-1">})</span>
+</code><button type="button">Copy</button></pre>
+
+<p>This changes only that span. The exception still leaves the traced callback.</p>
 <h3 id="tracer-wrap">tracer.wrap(name[, options], fn)</h3>
 <p>This method works very similarly to <code>tracer.trace()</code> except it wraps a function so that <code>tracer.trace()</code> is called automatically every time the function is called. This makes it easier to patch entire functions that have already been defined, or that are returned from code that cannot be edited easily.</p>
 <pre><code class="javascript"><span class="hl-5">function</span><span class="hl-1"> </span><span class="hl-3">handle</span><span class="hl-1"> () {</span><br/><span class="hl-1">  </span><span class="hl-7">// some code</span><br/><span class="hl-1">}</span><br/><br/><span class="hl-5">const</span><span class="hl-1"> </span><span class="hl-6">handleWithTrace</span><span class="hl-1"> = </span><span class="hl-0">tracer</span><span class="hl-1">.</span><span class="hl-3">wrap</span><span class="hl-1">(</span><span class="hl-2">&#39;web.request&#39;</span><span class="hl-1">, </span><span class="hl-0">handle</span><span class="hl-1">)</span>
 </code><button type="button">Copy</button></pre>
 
-<p>Similar to <code>tracer.trace()</code>, it handles synchronous calls, callbacks, promises and async/await. The only difference being that if the last argument of the wrapped function is a callback, the span will only be finished when that callback is called.</p>
+<p>Similar to <code>tracer.trace()</code>, it handles synchronous calls, callbacks, promises and async/await. If the final argument at a call site is a function, <code>tracer.wrap()</code> replaces it with a completion callback. The span finishes when that callback runs, even if the wrapped function also returns a promise. The first callback argument supplies the span error.</p>
 <p>For example:</p>
 <pre><code class="javascript"><span class="hl-5">function</span><span class="hl-1"> </span><span class="hl-3">handle</span><span class="hl-1"> (</span><span class="hl-0">a</span><span class="hl-1">, </span><span class="hl-0">b</span><span class="hl-1">, </span><span class="hl-0">c</span><span class="hl-1">, </span><span class="hl-0">callback</span><span class="hl-1">) {</span><br/><span class="hl-1">  </span><span class="hl-7">// some code</span><br/><span class="hl-1">  </span><span class="hl-3">callback</span><span class="hl-1">()</span><br/><span class="hl-1">}</span><br/><br/><span class="hl-5">const</span><span class="hl-1"> </span><span class="hl-6">handleWithTrace</span><span class="hl-1"> = </span><span class="hl-0">tracer</span><span class="hl-1">.</span><span class="hl-3">wrap</span><span class="hl-1">(</span><span class="hl-2">&#39;web.request&#39;</span><span class="hl-1">, </span><span class="hl-0">handle</span><span class="hl-1">)</span>
 </code><button type="button">Copy</button></pre>
 
+<p>When a final function argument is data, such as a class constructor, use <code>tracer.trace()</code> inside an adapter. This preserves the receiver and arguments of a synchronous or promise-returning function:</p>
+<pre><code class="javascript"><span class="hl-5">function</span><span class="hl-1"> </span><span class="hl-3">handleWithTrace</span><span class="hl-1"> (...</span><span class="hl-0">args</span><span class="hl-1">) {</span><br/><span class="hl-1">  </span><span class="hl-4">return</span><span class="hl-1"> </span><span class="hl-0">tracer</span><span class="hl-1">.</span><span class="hl-3">trace</span><span class="hl-1">(</span><span class="hl-2">&#39;web.request&#39;</span><span class="hl-1">, () </span><span class="hl-5">=&gt;</span><span class="hl-1"> </span><span class="hl-0">handle</span><span class="hl-1">.</span><span class="hl-3">apply</span><span class="hl-1">(</span><span class="hl-5">this</span><span class="hl-1">, </span><span class="hl-0">args</span><span class="hl-1">))</span><br/><span class="hl-1">}</span>
+</code><button type="button">Copy</button></pre>
+
+<p>Middleware that ends a response without calling <code>next()</code> needs an explicit span completion point. For a synchronous terminal error handler, trace the work inside the handler:</p>
+<pre><code class="javascript"><span class="hl-5">function</span><span class="hl-1"> </span><span class="hl-3">errorHandler</span><span class="hl-1"> (</span><span class="hl-0">error</span><span class="hl-1">, </span><span class="hl-0">request</span><span class="hl-1">, </span><span class="hl-0">response</span><span class="hl-1">, </span><span class="hl-0">next</span><span class="hl-1">) {</span><br/><span class="hl-1">  </span><span class="hl-4">return</span><span class="hl-1"> </span><span class="hl-0">tracer</span><span class="hl-1">.</span><span class="hl-3">trace</span><span class="hl-1">(</span><span class="hl-2">&#39;error.middleware&#39;</span><span class="hl-1">, () </span><span class="hl-5">=&gt;</span><span class="hl-1"> {</span><br/><span class="hl-1">    </span><span class="hl-0">response</span><span class="hl-1">.</span><span class="hl-3">status</span><span class="hl-1">(</span><span class="hl-9">500</span><span class="hl-1">).</span><span class="hl-3">send</span><span class="hl-1">(</span><span class="hl-0">error</span><span class="hl-1">.</span><span class="hl-0">message</span><span class="hl-1">)</span><br/><span class="hl-1">  })</span><br/><span class="hl-1">}</span>
+</code><button type="button">Copy</button></pre>
+
+<p>This span ends when the traced callback returns. It does not wait for the response to finish sending. For asynchronous or streaming work, use the completion callback from <code>tracer.trace()</code> and call it from the application's completion path. <code>tracer.wrap()</code> does not infer completion from HTTP response events.</p>
 <h3 id="scope-manager">tracer.scope()</h3>
 <p>In order to provide context propagation, this library includes a scope manager available with <code>tracer.scope()</code>. A scope is basically a wrapper around a span that can cross both synchronous and asynchronous contexts.</p>
 <p>In most cases, it's not necessary to interact with the scope manager since <code>tracer.trace()</code> activates the span on its scope, and uses the  active span on the current scope if available as its parent. This should only be used directly for edge cases, like an internal queue of functions that are executed on a timer for example in which case the scope is lost.</p>
@@ -601,6 +671,25 @@ OpenTelemetry Metrics API. In TypeScript, intersect the provider type with
 <li><code>OTEL_METRIC_EXPORT_TIMEOUT</code> - [NOT YET SUPPORTED] Time to export metrics including retries</li>
 </ul>
 <p>For complete OTLP exporter configuration options, see the <a href="https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/">OpenTelemetry OTLP Exporter documentation</a>.</p>
+<h3 id="opentelemetry-profiles">OpenTelemetry Profiles</h3>
+<p>dd-trace-js includes experimental support for exporting profiles as OpenTelemetry profiles, following the <a href="https://opentelemetry.io/docs/specs/otel/profiles/">OTLP profiles signal</a>, which is still in development. Enable profiling with <code>DD_PROFILING_ENABLED=true</code> and set <code>OTEL_PROFILES_EXPORTER=otlp</code> to send each profile collection as one OTLP request instead of uploading it to the Datadog Agent:</p>
+<pre><code class="bash"><span class="hl-0">DD_PROFILING_ENABLED</span><span class="hl-1">=</span><span class="hl-2">true</span><span class="hl-1"> </span><span class="hl-0">OTEL_PROFILES_EXPORTER</span><span class="hl-1">=</span><span class="hl-2">otlp</span><span class="hl-1"> </span><span class="hl-3">node</span><span class="hl-1"> </span><span class="hl-2">app.js</span>
+</code><button type="button">Copy</button></pre>
+
+<p>The profiles use OpenTelemetry semantic-convention attributes where there are some. Timeline events aren't collected yet with OTLP export, and requests are sent uncompressed.</p>
+<p>In agentless mode, profiles are sent to the Datadog OTLP intake for <code>DD_SITE</code>, with the API key from <code>DD_API_KEY</code>.</p>
+<h4 id="supported-configuration-2" class="tsd-anchor-link">Supported Configuration<a href="#supported-configuration-2" aria-label="Permalink" class="tsd-anchor-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="assets/icons.svg#icon-anchor"></use></svg></a></h4>
+<p>The Datadog SDK supports many of the configurations supported by the OpenTelemetry SDK. The following environment variables are supported:</p>
+<ul>
+<li><code>OTEL_PROFILES_EXPORTER</code> - Profile exporter. Options: <code>otlp</code>, <code>none</code>. <code>none</code> disables profiling unless <code>DD_PROFILING_ENABLED</code> is set (default: unset, profiles are uploaded to the Datadog Agent)</li>
+<li><code>OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT</code> - OTLP endpoint URL for profiles. Falls back to <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> with <code>/v1development/profiles</code> appended (default: <code>http://localhost:4318/v1development/profiles</code>)</li>
+<li><code>OTEL_EXPORTER_OTLP_PROFILES_HEADERS</code> - Optional headers for profiles, as comma-separated <code>key=value</code> pairs. Falls back to <code>OTEL_EXPORTER_OTLP_HEADERS</code> (default: none)</li>
+<li><code>OTEL_EXPORTER_OTLP_PROFILES_PROTOCOL</code> - OTLP protocol for profiles. Options: <code>http/protobuf</code>. Falls back to <code>OTEL_EXPORTER_OTLP_PROTOCOL</code> (default: <code>http/protobuf</code>)</li>
+<li><code>OTEL_EXPORTER_OTLP_PROFILES_TIMEOUT</code> - Request timeout in milliseconds for profiles. Falls back to <code>OTEL_EXPORTER_OTLP_TIMEOUT</code> (default: <code>10000</code>)</li>
+<li><code>OTEL_SDK_DISABLED</code> - Disables profiling when profiles are exported with <code>OTEL_PROFILES_EXPORTER=otlp</code> (default: <code>false</code>)</li>
+</ul>
+<p>Profile collection is configured with the usual <code>DD_PROFILING_*</code> settings. <code>DD_PROFILING_EXPORTERS</code> still selects the destinations: with <code>OTEL_PROFILES_EXPORTER=otlp</code>, <code>agent</code> sends to the OTLP endpoint, and <code>file</code> writes the OTLP request to a file. Profiling is disabled if no destination is listed.</p>
+<p>For complete OTLP exporter configuration options, see the <a href="https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/">OpenTelemetry OTLP Exporter documentation</a>.</p>
 <h2 id="advanced-configuration">Advanced Configuration</h2>
 <h3 id="tracer-settings">Tracer settings</h3>
 <p>Options can be configured as a parameter to the <a href="./interfaces/Tracer.html#init">init()</a> method or as environment variables. These are documented over on <a href="https://docs.datadoghq.com/tracing/trace_collection/library_config/nodejs">Configuring the Node.js Tracing Library</a>.</p>
@@ -651,6 +740,11 @@ overriding the five duration-based Auto Test Retries budgets (for the 5s, 10s, 3
 respectively). When unset, empty, or invalid, the Early Flake Detection retry settings from the backend are
 used with a minimum of one ATR retry. Local EFD retry-count overrides do not affect dynamic ATR.
 Only takes effect when <code>DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED</code> is enabled.</p>
+<p>Set <code>DD_TEST_OPTIMIZATION_RUNTIME_TAGS</code> to a JSON object to override the detected operating system and runtime tags,
+for example <code>{&quot;os.version&quot;:&quot;6.12.0&quot;}</code>. Supported keys are <code>os.platform</code>, <code>os.architecture</code>, <code>os.version</code>,
+<code>runtime.name</code>, and <code>runtime.version</code>. Values are trimmed, and other keys and non-string or blank values are ignored.
+The overridden values are reported on test events and in the configurations sent to Datadog, so Test Impact Analysis
+keeps using earlier coverage when a detected value such as the kernel version changes. An invalid value is ignored.</p>
 <p>Set <code>DD_TEST_MANAGEMENT_REPORT_ENABLED=false</code> to hide the end-of-session Test Management report from CI logs.
 The report is enabled by default. Disabling the report does not disable Test Management or change whether tests
 are disabled, quarantined, or run in Attempt to Fix mode.</p>
@@ -774,7 +868,8 @@ property tags retain backend assignments even when their execution policy is ove
 <ul>
 <li><a href="#elevenlabs"><span>Eleven<wbr/>Labs</span></a></li>
 <li><a href="#supported-configuration"><span>Supported <wbr/>Configuration</span></a></li>
-<li><a href="#supported-configuration-1"><span>Supported <wbr/>Configuration</span></a></li></ul></li></ul><a href="#mocha-test-automation-exclusions"><span>Mocha test automation exclusions</span></a><a href="#cucumber-test-automation-exclusions"><span>Cucumber test automation exclusions</span></a><a href="#playwright-test-automation-exclusions"><span>Playwright test automation exclusions</span></a><a href="#jest-test-automation-exclusions"><span>Jest test automation exclusions</span></a><a href="#vitest-test-automation-exclusions"><span>Vitest test automation exclusions</span></a><a href="#cypress-test-automation-exclusions"><span>Cypress test automation exclusions</span></a><a href="#webdriverio-test-automation-exclusions"><span>Webdriver<wbr/>IO test automation exclusions</span></a></div></details></div>
+<li><a href="#supported-configuration-1"><span>Supported <wbr/>Configuration</span></a></li>
+<li><a href="#supported-configuration-2"><span>Supported <wbr/>Configuration</span></a></li></ul></li></ul><a href="#mocha-test-automation-exclusions"><span>Mocha test automation exclusions</span></a><a href="#cucumber-test-automation-exclusions"><span>Cucumber test automation exclusions</span></a><a href="#playwright-test-automation-exclusions"><span>Playwright test automation exclusions</span></a><a href="#jest-test-automation-exclusions"><span>Jest test automation exclusions</span></a><a href="#vitest-test-automation-exclusions"><span>Vitest test automation exclusions</span></a><a href="#cypress-test-automation-exclusions"><span>Cypress test automation exclusions</span></a><a href="#webdriverio-test-automation-exclusions"><span>Webdriver<wbr/>IO test automation exclusions</span></a></div></details></div>
 <div class="site-menu">
 <nav class="tsd-navigation"><a href="modules.html">dd-trace</a>
 <ul class="tsd-small-nested-navigation" id="tsd-nav-container">
