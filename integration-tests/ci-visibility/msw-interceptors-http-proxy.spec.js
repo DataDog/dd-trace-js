@@ -44,6 +44,9 @@ describe('@mswjs/interceptors HTTP proxy compatibility', () => {
       cwd,
       env: {
         ...process.env,
+        // Start Test Optimization before the fixture installs the interceptor, as a test framework run does.
+        NODE_OPTIONS: '-r dd-trace/ci/init',
+        DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false',
         ALL_PROXY: '',
         HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}`,
         NO_PROXY: '',

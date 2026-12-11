@@ -3,6 +3,8 @@
 const assert = require('node:assert/strict')
 const cp = require('node:child_process')
 const fs = require('node:fs')
+const http = require('node:http')
+const https = require('node:https')
 const { hostname: getHostname } = require('node:os')
 const zlib = require('node:zlib')
 const { inspect } = require('node:util')
@@ -23,6 +25,7 @@ const {
   FINAL_FLUSH_TIMEOUT,
 } = require('../../../src/ci-visibility/final-flush')
 const getConfig = require('../../../src/config')
+const { getHttpClient } = require('../../../src/exporters/common/http-clients')
 const { defaults } = require('../../../src/config/defaults')
 const ciVisibilityLog = require('../../../src/log')
 const telemetry = require('../../../src/telemetry')
@@ -130,6 +133,15 @@ describe('CI Visibility Exporter', () => {
   afterEach(() => {
     getConfig().DD_API_KEY = originalApiKey
     sinon.restore()
+  })
+
+  describe('HTTP mocks', () => {
+    it('captures the HTTP clients for its requests when it starts', () => {
+      assert.ok(new CiVisibilityExporter({ url }))
+
+      assert.notStrictEqual(getHttpClient('http:'), http)
+      assert.notStrictEqual(getHttpClient('https:'), https)
+    })
   })
 
   describe('filterConfiguration', () => {

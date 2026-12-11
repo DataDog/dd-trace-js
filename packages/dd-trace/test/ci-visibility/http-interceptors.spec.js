@@ -7,11 +7,11 @@ const { once } = require('node:events')
 const { PassThrough, Readable } = require('node:stream')
 
 const { after, afterEach, before, beforeEach, describe, it } = require('mocha')
+const proxyquire = require('proxyquire').noPreserveCache()
 const sinon = require('sinon')
 
 require('../setup/core')
-const originalHttpsRequest = https.request
-const { getHttpClient } = require('../../src/exporters/common/http-clients')
+const { captureHttpClients } = require('../../src/exporters/common/http-clients')
 const request = require('../../src/exporters/common/request')
 const exporterRequest = require('../../src/ci-visibility/exporters/request')
 const testOptimizationRequest = require('../../src/ci-visibility/requests/request')
@@ -23,6 +23,8 @@ describe('Test Optimization requests and HTTP interceptors', () => {
   let intercepted
 
   before(async () => {
+    // The Test Optimization exporter captures these when the tracer starts, before test code runs.
+    captureHttpClients()
     server = http.createServer((req, res) => {
       req.resume()
       req.once('end', () => res.end('ok'))
@@ -84,22 +86,25 @@ describe('Test Optimization requests and HTTP interceptors', () => {
     })
   })
 
-  it('sends Test Optimization exporter payloads past HTTP exports replaced after the tracer loads', (done) => {
+  it('sends Test Optimization exporter payloads past HTTP exports replaced after Test Optimization starts', (done) => {
     const options = { url, path: '/api/v2/citestcycle', method: 'POST', retry: false }
     exporterRequest(Buffer.from('payload'), options, expectDelivered(done))
   })
 
-  it('sends Test Optimization API requests past HTTP exports replaced after the tracer loads', (done) => {
+  it('sends Test Optimization API requests past HTTP exports replaced after Test Optimization starts', (done) => {
     const options = { url, path: '/api/v2/libraries/tests/services/setting', method: 'POST' }
     testOptimizationRequest('{}', options, expectDelivered(done))
   })
 
-  it('sends Test Optimization video uploads past HTTP exports replaced after the tracer loads', (done) => {
+  it('sends Test Optimization video uploads past HTTP exports replaced after Test Optimization starts', (done) => {
     const options = { url, path: '/upload', method: 'POST', headers: { 'Content-Type': 'video/webm' } }
     videoRequest(Readable.from('video-content'), options, expectDelivered(done))
   })
 
-  it('uses the HTTPS request function captured when the tracer loads', () => {
-    assert.strictEqual(getHttpClient('https:').request, originalHttpsRequest)
+  it('uses the live HTTP modules until Test Optimization starts', () => {
+    const freshClients = proxyquire('../../src/exporters/common/http-clients', {})
+
+    assert.strictEqual(freshClients.getHttpClient('http:'), http)
+    assert.strictEqual(freshClients.getHttpClient('https:'), https)
   })
 })
