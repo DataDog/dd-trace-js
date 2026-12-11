@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict')
 const { once } = require('node:events')
 
-const { afterEach, before, beforeEach, describe, it } = require('mocha')
+const { afterEach, beforeEach, describe, it } = require('mocha')
 const { satisfies } = require('semver')
 
 const agent = require('../../dd-trace/test/plugins/agent')
@@ -69,7 +69,7 @@ describe('Plugin', () => {
 
       for (const { mode, quantize, otel, objectResource, rawResource } of [
         { mode: 'disabled', quantize: false, otel: false, objectResource: 'OPTIONS', rawResource: 'GET' },
-        { mode: 'enabled', quantize: true, otel: false, objectResource: 'OPTIONS *', rawResource: 'OPTIONS *' },
+        { mode: 'enabled', quantize: true, otel: false, objectResource: 'OPTIONS *', rawResource: 'GET /' },
         { mode: 'OTel', quantize: true, otel: true, objectResource: 'OPTIONS', rawResource: 'GET' },
       ]) {
         for (const raw of [false, true]) {
@@ -90,6 +90,7 @@ describe('Plugin', () => {
               const requestHeaders = raw ? [':method', 'OPTIONS', ':path', '*'] : { ':method': 'OPTIONS', ':path': '*' }
               const wire = await traceRequest(requestHeaders, span => {
                 assert.strictEqual(span.resource, raw ? rawResource : objectResource)
+                assert.strictEqual(span.meta[otel ? 'http.request.method' : 'http.method'], raw ? 'GET' : 'OPTIONS')
                 spanUrl = span.meta[otel ? 'url.full' : 'http.url']
               }, undefined, otel ? 'user:secret@' : '')
               assert.strictEqual(wire[':method'], 'OPTIONS')
@@ -99,29 +100,32 @@ describe('Plugin', () => {
               assert.strictEqual(spanUrl, otel ? origin.replace('://', '://REDACTED:REDACTED@') + '/' : `${origin}/`)
             })
         }
+
+        it(`uses the serialized method for singleton pseudo-headers in ${mode} mode`, async () => {
+          await loadPlugin(quantize, otel)
+          const headers = await traceRequest({ ':method': ['POST'], ':path': ['/users/123'] }, {
+            resource: quantize && !otel ? 'POST /users/*' : 'POST',
+            meta: { [otel ? 'http.request.method' : 'http.method']: 'POST' },
+          })
+          assert.strictEqual(headers[':method'], 'POST')
+          assert.strictEqual(headers[':path'], '/users/123')
+        })
       }
 
       describe('with quantization enabled', () => {
         beforeEach(() => loadPlugin(true))
 
-        for (const method of [undefined, 123]) {
+        for (const method of [undefined, 0, 123]) {
           const expectedMethod = String(method ?? 'GET')
           it(`quantizes the path and omits the query for ${expectedMethod}`, async () => {
             const headers = await traceRequest({ ':method': method, ':path': '/users/123?token=secret' }, {
               resource: `${expectedMethod} /users/*`,
+              meta: { 'http.method': expectedMethod },
             })
             assert.strictEqual(headers[':method'], expectedMethod)
             assert.strictEqual(headers[':path'], '/users/123?token=secret')
           })
         }
-
-        it('uses string singleton pseudo-headers', async () => {
-          const headers = await traceRequest({ ':method': ['POST'], ':path': ['/users/123'] }, {
-            resource: 'POST /users/*',
-          })
-          assert.strictEqual(headers[':method'], 'POST')
-          assert.strictEqual(headers[':path'], '/users/123')
-        })
 
         it('uses Node defaults and injects context with an empty authorization header', async () => {
           const headers = await traceRequest({ authorization: '' }, { resource: 'GET /' })
@@ -139,11 +143,18 @@ describe('Plugin', () => {
           assert.strictEqual(headers[':path'], undefined)
         })
 
-        for (const path of [undefined, '/socket/123']) {
-          it(`uses the ${path === undefined ? 'method' : 'supplied path'} for an extended CONNECT`, async () => {
-            const headers = await traceRequest({ ':method': 'CONNECT', ':protocol': 'websocket', ':path': path }, {
-              resource: path === undefined ? 'CONNECT' : 'CONNECT /socket/*',
-            }, { settings: { enableConnectProtocol: true } })
+        for (const { target, resource } of [
+          { target: {}, resource: 'CONNECT /' },
+          { target: { ':path': '/' }, resource: 'CONNECT /' },
+          { target: { ':path': '/socket/123' }, resource: 'CONNECT /socket/*' },
+        ]) {
+          const path = target[':path']
+          it(`uses ${path ?? 'the default path'} for an extended CONNECT`, async () => {
+            const headers = await traceRequest(
+              { ':method': 'CONNECT', ':protocol': 'websocket', ...target },
+              { resource },
+              { settings: { enableConnectProtocol: true } }
+            )
             assert.strictEqual(headers[':protocol'], 'websocket')
             assert.strictEqual(headers[':path'], path ?? '/')
           })
@@ -167,27 +178,6 @@ describe('Plugin', () => {
           const headers = await traceRequest({ ':path': Buffer.from(path) }, { resource: 'GET' })
           assert.strictEqual(headers[':path'], path)
           assert.strictEqual(headers['x-datadog-trace-id'], undefined)
-        })
-
-        describe('with raw headers', () => {
-          before(function () {
-            if (!supportsRawHeaders) this.skip()
-          })
-
-          it('uses raw pseudo-headers for the resource', async () => {
-            const headers = await traceRequest(
-              [':Method', 'POST', ':Path', '/users/123?view=compact', 'x-request', 'test'],
-              { resource: 'POST /users/*' }
-            )
-            assert.strictEqual(headers[':method'], 'POST')
-            assert.strictEqual(headers[':path'], '/users/123?view=compact')
-            assert.strictEqual(headers['x-request'], 'test')
-          })
-
-          it('uses the default path when raw headers omit it', async () => {
-            const headers = await traceRequest([':method', 'POST'], { resource: 'POST /' })
-            assert.strictEqual(headers[':path'], '/')
-          })
         })
       })
     })

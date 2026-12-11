@@ -28,7 +28,9 @@ const CLIENT = kinds.CLIENT
 
 const HTTP2_HEADER_METHOD = ':method'
 const HTTP2_HEADER_PATH = ':path'
+const HTTP2_HEADER_PROTOCOL = ':protocol'
 const HTTP2_HEADER_STATUS = ':status'
+const HTTP2_METHOD_CONNECT = 'CONNECT'
 const HTTP2_METHOD_GET = 'GET'
 
 class Http2ClientPlugin extends ClientPlugin {
@@ -39,14 +41,14 @@ class Http2ClientPlugin extends ClientPlugin {
     const { authority, options, headers = {} } = message
     const otelSemantics = this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED
     const sessionDetails = extractSessionDetails(authority, options, otelSemantics)
-    const hasRawHeaders = Array.isArray(headers)
-    const requestHeaders = hasRawHeaders ? undefined : headers
+    const requestHeaders = Array.isArray(headers) ? undefined : headers
     const requestPath = requestHeaders?.[HTTP2_HEADER_PATH]
     const observedPath = getHeaderText(requestPath)
     const path = observedPath || '/'
     const pathname = stripQueryAndFragment(path)
     const requestMethod = requestHeaders?.[HTTP2_HEADER_METHOD]
-    const method = requestMethod || HTTP2_METHOD_GET
+    const observedMethod = requestMethod === undefined ? HTTP2_METHOD_GET : getHeaderText(requestMethod)
+    const method = observedMethod ?? HTTP2_METHOD_GET
     const base = `${sessionDetails.protocol}//${sessionDetails.host}:${sessionDetails.port}`
     const filterUri = `${base}${pathname}`
     const allowed = this.config.filter(filterUri)
@@ -59,10 +61,12 @@ class Http2ClientPlugin extends ClientPlugin {
     let resource = method
     if (otelSemantics) {
       resource = otelHttpResourceName(method)
-    } else if (this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE) {
-      resource = hasRawHeaders
-        ? getRawResourceName(headers)
-        : getQuantizedResourceName(requestMethod, observedPath ? pathname : undefined, requestPath === undefined)
+    } else if (this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE && observedMethod !== undefined) {
+      const useDefaultPath = requestPath === undefined &&
+        (requestMethod !== HTTP2_METHOD_CONNECT || requestHeaders?.[HTTP2_HEADER_PROTOCOL] !== undefined)
+      if (observedPath || useDefaultPath) {
+        resource = clientResourceName(method, pathname, true)
+      }
     }
 
     const store = storage('legacy').getStore()
@@ -156,45 +160,6 @@ class Http2ClientPlugin extends ClientPlugin {
   _onClose (ctx) {
     super.finish(ctx)
   }
-}
-
-/**
- * @param {(import('node:http').OutgoingHttpHeader | undefined)[]} headers
- */
-function getRawResourceName (headers) {
-  let methodHeader
-  let pathHeader
-  for (let i = 0; i < headers.length; i += 2) {
-    const key = headers[i]
-    if (typeof key !== 'string' || key[0] !== ':') {
-      continue
-    }
-
-    const name = key.toLowerCase()
-    if (name === HTTP2_HEADER_METHOD) {
-      methodHeader = headers[i + 1]
-    } else if (name === HTTP2_HEADER_PATH) {
-      pathHeader = headers[i + 1]
-    }
-  }
-
-  const path = getHeaderText(pathHeader)
-  const pathname = path ? stripQueryAndFragment(path) : undefined
-  return getQuantizedResourceName(methodHeader, pathname, pathHeader === undefined)
-}
-
-/**
- * @param {import('node:http').OutgoingHttpHeader | undefined} methodHeader
- * @param {string | undefined} pathname
- * @param {boolean} pathMissing
- */
-function getQuantizedResourceName (methodHeader, pathname, pathMissing) {
-  const method = methodHeader === undefined ? HTTP2_METHOD_GET : getHeaderText(methodHeader)
-  if (method === undefined) {
-    return HTTP2_METHOD_GET
-  }
-  const target = pathMissing && method !== 'CONNECT' ? '/' : pathname
-  return target === undefined ? method : clientResourceName(method, target, true)
 }
 
 /**
