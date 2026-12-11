@@ -11,14 +11,15 @@ let logger = null
 let interval = null
 
 module.exports.init = function (tracerConfig) {
+  const tags = tracerConfig?.tags
   metrics = tracerConfig && tracerConfig.dogstatsd
     ? new DogStatsDClient({
       host: tracerConfig.dogstatsd.DD_DOGSTATSD_HOST,
       port: tracerConfig.dogstatsd.DD_DOGSTATSD_PORT,
       tags: [
-        `service:${tracerConfig.tags.service}`,
-        `env:${tracerConfig.tags.env}`,
-        `version:${tracerConfig.tags.version}`,
+        `service:${tags.service}`,
+        `env:${tags.env}`,
+        `version:${tags.version}`,
       ],
       lookup: tracerConfig.lookup,
     })
@@ -28,7 +29,7 @@ module.exports.init = function (tracerConfig) {
     ? new ExternalLogger({
       ddsource: 'openai',
       hostname: tracerConfig.hostname,
-      service: tracerConfig.service,
+      service: tracerConfig.resource.DD_SERVICE,
       apiKey: tracerConfig.DD_API_KEY,
       interval: FLUSH_INTERVAL,
     })
