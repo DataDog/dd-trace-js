@@ -302,6 +302,8 @@ class LogSubmissionPlugin extends Plugin {
       },
       url: this.#logSubmissionUrl,
     }
+    // Test Optimization submits logs from test processes, where HTTP mocks can intercept them.
+    if (config.isCiVisibility) options.bypassInterceptors = true
 
     try {
       this.#requestTracker.send(request, data, options, error => {

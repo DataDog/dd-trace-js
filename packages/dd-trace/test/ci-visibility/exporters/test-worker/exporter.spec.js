@@ -1,6 +1,8 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const http = require('node:http')
+const https = require('node:https')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
 const context = describe
@@ -8,6 +10,7 @@ const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 require('../../../../../dd-trace/test/setup/core')
+const { getHttpClient } = require('../../../../src/exporters/common/http-clients')
 const id = require('../../../../src/id')
 const TestWorkerCiVisibilityExporter = proxyquire('../../../../src/ci-visibility/exporters/test-worker', {
   '../../../config': () => {
@@ -68,6 +71,13 @@ describe('CI Visibility Test Worker Exporter', () => {
     })
     afterEach(() => {
       delete process.env.JEST_WORKER_ID
+    })
+
+    it('captures the HTTP clients for the requests test workers send when it starts', () => {
+      assert.ok(new TestWorkerCiVisibilityExporter())
+
+      assert.notStrictEqual(getHttpClient('http:'), http)
+      assert.notStrictEqual(getHttpClient('https:'), https)
     })
 
     it('batches traces with exact string identifiers until flush', () => {

@@ -6,6 +6,7 @@ const https = require('node:https')
 const { once } = require('node:events')
 const { PassThrough, Readable } = require('node:stream')
 
+const { channel } = require('dc-polyfill')
 const { after, afterEach, before, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire').noPreserveCache()
 const sinon = require('sinon')
@@ -16,6 +17,10 @@ const request = require('../../src/exporters/common/request')
 const exporterRequest = require('../../src/ci-visibility/exporters/request')
 const testOptimizationRequest = require('../../src/ci-visibility/requests/request')
 const videoRequest = require('../../src/ci-visibility/requests/video-request')
+const LogSubmissionPlugin = require('../../src/log-submission/log-submission-plugin')
+const { sendData } = require('../../src/telemetry/send-data')
+
+const logSubmissionCh = channel('ci:log-submission:log')
 
 describe('Test Optimization requests and HTTP interceptors', () => {
   let server
@@ -140,6 +145,53 @@ describe('Test Optimization requests and HTTP interceptors', () => {
       const options = { url, path: '/upload', method: 'POST', headers: { 'Content-Type': 'video/webm' }, retry: false }
       videoRequest(Readable.from('video-content'), options, expectPatchedFunctionsUsed(done))
     })
+  })
+
+  it('sends Test Optimization telemetry past HTTP exports replaced after Test Optimization starts', (done) => {
+    const received = once(server, 'request')
+    const config = {
+      agent: { DD_TRACE_AGENT_URL: url },
+      isCiVisibility: true,
+      tags: { 'runtime-id': '1' },
+      testOptimization: { DD_CIVISIBILITY_AGENTLESS_ENABLED: false },
+      tracing: { DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0' },
+    }
+    const application = { language_name: 'nodejs', tracer_version: '0.0.0' }
+    sendData(config, application, { hostname: 'test-host' }, 'app-heartbeat', {}, (error) => {
+      received.then(([req]) => {
+        assert.ifError(error)
+        assert.strictEqual(req.url, '/telemetry/proxy/api/v2/apmtelemetry')
+        sinon.assert.notCalled(intercepted)
+        done()
+      }).catch(done)
+    })
+  })
+
+  it('submits Test Optimization logs past HTTP exports replaced after Test Optimization starts', async () => {
+    const beforeExitHandlers = globalThis[Symbol.for('dd-trace')].beforeExitHandlers
+    const previousHandlers = new Set(beforeExitHandlers)
+    const plugin = new LogSubmissionPlugin({ inject () {} }, {})
+    plugin.configure({
+      enabled: true,
+      isCiVisibility: true,
+      DD_AGENTLESS_LOG_SUBMISSION_ENABLED: true,
+      DD_AGENTLESS_LOG_SUBMISSION_URL: url.href,
+      DD_API_KEY: 'test-api-key',
+      service: 'test-service',
+      site: 'datadoghq.com',
+    })
+    try {
+      const received = once(server, 'request')
+      logSubmissionCh.publish({ source: 'bunyan', message: '{"msg":"hello"}\n' })
+      const flush = [...beforeExitHandlers].find(handler => !previousHandlers.has(handler))
+      flush()
+
+      const [req] = await received
+      assert.strictEqual(new URL(req.url, url).pathname, '/api/v2/logs')
+      sinon.assert.notCalled(intercepted)
+    } finally {
+      plugin.configure(false)
+    }
   })
 
   it('uses the live HTTP modules until Test Optimization starts', () => {

@@ -19,6 +19,7 @@ const {
 } = require('../../../plugins/util/test')
 const getConfig = require('../../../config')
 const { getEnvironmentVariable } = require('../../../config/helper')
+const { captureHttpClients } = require('../../../exporters/common/http-clients')
 const encodeTrace = require('../../encode/trace-object-encoder')
 const Writer = require('./writer')
 
@@ -91,6 +92,8 @@ function getInterprocessTelemetryCode () {
  */
 class TestWorkerCiVisibilityExporter {
   constructor () {
+    // Test workers send logs and telemetry from the processes that run test code and its HTTP mocks.
+    captureHttpClients()
     const interprocessTraceCode = getInterprocessTraceCode()
     const interprocessCoverageCode = getInterprocessCoverageCode()
     const interprocessLogsCode = getInterprocessLogsCode()
