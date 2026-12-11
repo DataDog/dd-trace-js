@@ -112,6 +112,7 @@ const config = {
 
 // We'll preserve the original coverage here
 let originalCoverageMap = createCoverageMap()
+let hasCollectedSuiteCoverage = false
 let untestedCoverage
 
 // test channels
@@ -204,6 +205,7 @@ function collectSuiteCodeCoverage (suiteFile, runner) {
   // We need to reset coverage to get a code coverage per suite
   // Before that, we preserve the original coverage
   mergeCoverage(global.__coverage__, originalCoverageMap)
+  hasCollectedSuiteCoverage = true
   if (runner) runnersWithPendingCoverageReset.add(runner)
   else resetCoverage(global.__coverage__)
 }
@@ -313,6 +315,7 @@ function resetSuiteSkippingRunState () {
   skippedSuitesCoverage = {}
   untestedCoverage = undefined
   originalCoverageMap = createCoverageMap()
+  hasCollectedSuiteCoverage = false
   config.isItrEnabled = false
   config.isCodeCoverageEnabled = false
   config.isCoverageReportUploadEnabled = false
@@ -400,16 +403,16 @@ function getOnEndHandler (isParallel, onDone) {
     let testSessionCoverageFiles
     if (global.__coverage__ || untestedCoverage) {
       const needsSessionCoverageMap = Boolean(
-        config.isCodeCoverageEnabled ||
+        hasCollectedSuiteCoverage ||
         untestedCoverage ||
         isTiaCoverageBackfillEnabled() ||
         !isSuitesSkipped
       )
       if (needsSessionCoverageMap) {
-        let shouldRestoreCoverage = Boolean(config.isCodeCoverageEnabled)
+        let shouldRestoreCoverage = hasCollectedSuiteCoverage
         try {
           let hasGlobalCoverageMerged = !global.__coverage__
-          if (global.__coverage__ && !config.isCodeCoverageEnabled) {
+          if (global.__coverage__ && !hasCollectedSuiteCoverage) {
             mergeCoverage(global.__coverage__, originalCoverageMap)
             hasGlobalCoverageMerged = true
           }

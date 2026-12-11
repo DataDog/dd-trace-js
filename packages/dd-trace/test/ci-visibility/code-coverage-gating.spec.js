@@ -62,7 +62,7 @@ function createSkippableSuitesResponder (skippableSuites, skippableSuitesCoverag
   }
 }
 
-function runInMochaInstrumentation ({
+async function runInMochaInstrumentation ({
   isItrEnabled = true,
   isCodeCoverageEnabled = false,
   isCoverageReportUploadEnabled = false,
@@ -72,6 +72,8 @@ function runInMochaInstrumentation ({
   useRootTest = false,
   untestedCoverage,
   mergeCoverageError,
+  initialLine1Hits = 0,
+  runCount = 1,
 }) {
   const hooks = []
   const spies = {
@@ -112,7 +114,7 @@ function runInMochaInstrumentation ({
   const suiteAFile = join(repoRoot, 'test/a.spec.js')
   const suiteBFile = join(repoRoot, 'test/b.spec.js')
   const originalCoverage = global.__coverage__
-  global.__coverage__ = createIstanbulCoverage(sourceFile, { line1Hits: 1, line2Hits: 0 })
+  global.__coverage__ = createIstanbulCoverage(sourceFile, { line1Hits: initialLine1Hits, line2Hits: 0 })
 
   const suiteCoverageEvents = []
   let sessionFinishEvent
@@ -160,46 +162,45 @@ function runInMochaInstrumentation ({
     getCodeCoverageCh.subscribe(onGetCoverage)
   }
 
-  return new Promise((resolve, reject) => {
-    try {
-      class FakeRunner extends EventEmitter {
-        constructor (suite) {
-          super()
-          this.suite = suite
-          this._grep = /.*/
-          this._invert = false
-          this.failures = 0
-          this.stats = { failures: 0, tests: 1, pending: 0 }
-        }
-
-        run (callback) {
-          this._done = callback
-          return this
-        }
-
-        grepTotal (suite) {
-          return suite.tests.length + suite.suites.reduce((sum, s) => sum + s.tests.length, 0)
-        }
-
-        runTests () {}
+  try {
+    class FakeRunner extends EventEmitter {
+      constructor (suite) {
+        super()
+        this.suite = suite
+        this._grep = /.*/
+        this._invert = false
+        this.failures = 0
+        this.stats = { failures: 0, tests: 1, pending: 0 }
       }
-      runnerHook.hook(FakeRunner, '10.8.0')
 
-      const createFakeTest = (file, title) => ({
-        file,
-        title,
-        fn: () => {},
-        state: 'passed',
-        timedOut: false,
-        fullTitle: () => title,
-        isPending: () => false,
-        currentRetry: () => 0,
-        retries: () => 0,
-      })
+      run (callback) {
+        this._done = callback
+        return this
+      }
 
+      grepTotal (suite) {
+        return suite.tests.length + suite.suites.reduce((sum, s) => sum + s.tests.length, 0)
+      }
+
+      runTests () {}
+    }
+    runnerHook.hook(FakeRunner, '10.8.0')
+
+    const createFakeTest = (file, title) => ({
+      file,
+      title,
+      fn: () => {},
+      state: 'passed',
+      timedOut: false,
+      fullTitle: () => title,
+      isPending: () => false,
+      currentRetry: () => 0,
+      retries: () => 0,
+    })
+
+    const createRootSuite = () => {
       const testA = createFakeTest(suiteAFile, 'passes a')
       const testB = createFakeTest(suiteBFile, 'passes b')
-
       const rootSuite = {
         root: true,
         file: undefined,
@@ -217,6 +218,7 @@ function runInMochaInstrumentation ({
           runner.emit('suite', rootSuite)
           if (useRootTest) {
             for (const test of rootSuite.tests) {
+              global.__coverage__[sourceFile].s[0]++
               runner.emit('test', test)
               runner.emit('pass', test)
               runner.emit('test end', test)
@@ -225,6 +227,7 @@ function runInMochaInstrumentation ({
             for (const childSuite of rootSuite.suites) {
               runner.emit('suite', childSuite)
               for (const test of childSuite.tests) {
+                global.__coverage__[sourceFile].s[0]++
                 runner.emit('test', test)
                 runner.emit('pass', test)
                 runner.emit('test end', test)
@@ -261,37 +264,52 @@ function runInMochaInstrumentation ({
         ]
       }
 
-      let runner
-      class FakeMocha {
-        constructor () {
-          this.options = { delay: false }
-          this.files = useRootTest ? [suiteAFile] : [suiteAFile, suiteBFile]
-          this.suite = rootSuite
-        }
+      return rootSuite
+    }
 
-        ui () {}
-
-        run (callback) {
-          runner = new FakeRunner(this.suite)
-          return runner.run(callback)
-        }
+    let runner
+    class FakeMocha {
+      constructor () {
+        this.options = { delay: false }
+        this.files = useRootTest ? [suiteAFile] : [suiteAFile, suiteBFile]
+        this.suite = createRootSuite()
       }
-      mochaHook.hook(FakeMocha, '10.8.0')
 
+      ui () {}
+
+      run (callback) {
+        runner = new FakeRunner(this.suite)
+        return runner.run(callback)
+      }
+    }
+    mochaHook.hook(FakeMocha, '10.8.0')
+
+    const runOnce = () => new Promise((resolve) => {
+      const startCoverageEventIndex = suiteCoverageEvents.length
+      sessionFinishEvent = undefined
       new FakeMocha().run(() => {
-        const finalCoverage = global.__coverage__
         resolve({
-          sourceFile,
-          spies,
-          suiteCoverageEvents,
+          suiteCoverageEvents: suiteCoverageEvents.slice(startCoverageEventIndex),
           sessionFinishEvent,
-          finalCoverage,
+          finalCoverage: structuredClone(global.__coverage__),
         })
       })
-    } catch (error) {
-      reject(error)
+    })
+
+    const runResults = []
+    for (let i = 0; i < runCount; i++) {
+      runResults.push(await runOnce())
     }
-  }).finally(() => {
+    const lastRun = runResults.at(-1)
+    return {
+      sourceFile,
+      spies,
+      suiteCoverageEvents: lastRun.suiteCoverageEvents,
+      sessionFinishEvent: lastRun.sessionFinishEvent,
+      finalCoverage: lastRun.finalCoverage,
+      runResults,
+    }
+  } finally {
     if (originalCoverage === undefined) delete global.__coverage__
     else global.__coverage__ = originalCoverage
     libraryConfigCh.unsubscribe(onLibraryConfig)
@@ -306,7 +324,7 @@ function runInMochaInstrumentation ({
     if (untestedCoverage !== undefined) {
       getCodeCoverageCh.unsubscribe(onGetCoverage)
     }
-  })
+  }
 }
 
 async function runInCucumberInstrumentation ({
@@ -318,6 +336,8 @@ async function runInCucumberInstrumentation ({
   skippableSuitesCoverage,
   untestedCoverage,
   mergeCoverageError,
+  initialLine1Hits = 0,
+  runCount = 1,
 }) {
   const hooks = []
   const spies = {
@@ -352,7 +372,7 @@ async function runInCucumberInstrumentation ({
   const featureA = join(repoRoot, 'features/a.feature')
   const featureB = join(repoRoot, 'features/b.feature')
   const originalCoverage = global.__coverage__
-  global.__coverage__ = createIstanbulCoverage(sourceFile, { line1Hits: 1, line2Hits: 0 })
+  global.__coverage__ = createIstanbulCoverage(sourceFile, { line1Hits: initialLine1Hits, line2Hits: 0 })
 
   const suiteCoverageEvents = []
   let sessionFinishEvent
@@ -442,6 +462,7 @@ async function runInCucumberInstrumentation ({
       }
 
       async runTestCase ({ pickle }) {
+        global.__coverage__[sourceFile].s[0]++
         const runner = new FakeTestCaseRunner(pickle)
         await runner.run()
         return true
@@ -473,14 +494,27 @@ async function runInCucumberInstrumentation ({
     }
     coordinatorHook.hook({ Coordinator: FakeCoordinator }, '11.2.0')
 
-    await new FakeCoordinator().run()
+    const runResults = []
+    for (let i = 0; i < runCount; i++) {
+      const startCoverageEventIndex = suiteCoverageEvents.length
+      sessionFinishEvent = undefined
+      new FakeEventDataCollector().parseEnvelope({})
+      await new FakeCoordinator().run()
+      runResults.push({
+        suiteCoverageEvents: suiteCoverageEvents.slice(startCoverageEventIndex),
+        sessionFinishEvent,
+        finalCoverage: structuredClone(global.__coverage__),
+      })
+    }
 
+    const lastRun = runResults.at(-1)
     return {
       sourceFile,
       spies,
-      suiteCoverageEvents,
-      sessionFinishEvent,
-      finalCoverage: global.__coverage__,
+      suiteCoverageEvents: lastRun.suiteCoverageEvents,
+      sessionFinishEvent: lastRun.sessionFinishEvent,
+      finalCoverage: lastRun.finalCoverage,
+      runResults,
     }
   } finally {
     if (originalCoverage === undefined) delete global.__coverage__
@@ -616,7 +650,7 @@ describe('TIA code coverage gating before collection', () => {
       assert.strictEqual(result.suiteCoverageEvents.length, 0)
       assert.strictEqual(result.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
       assert.strictEqual(result.sessionFinishEvent.testSessionCoverageFiles, undefined)
-      assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 1)
+      assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 2)
     })
 
     it('skips per-suite and session coverage work when disabled with TIA skips and no report upload', async () => {
@@ -680,7 +714,7 @@ describe('TIA code coverage gating before collection', () => {
       sinon.assert.calledTwice(result.spies.resetCoverage)
       assert.strictEqual(result.suiteCoverageEvents.length, 2)
       assert.strictEqual(result.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
-      assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 1)
+      assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 2)
     })
 
     it('merges untested nyc --all coverage while keeping executed hits when disabled', async () => {
@@ -693,7 +727,7 @@ describe('TIA code coverage gating before collection', () => {
 
       sinon.assert.notCalled(result.spies.getCoveredFilesFromCoverage)
       assert.strictEqual(result.sessionFinishEvent.testCodeCoverageLinesTotal, 25)
-      assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 1)
+      assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 2)
       assert.strictEqual(result.finalCoverage[unusedFile].s[0], 0)
     })
 
@@ -705,6 +739,35 @@ describe('TIA code coverage gating before collection', () => {
       })
 
       assert.strictEqual(result.sessionFinishEvent.testCodeCoverageLinesTotal, undefined)
+      assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 2)
+    })
+
+    it('preserves coverage across serial in-process reruns when isCodeCoverageEnabled is true', async () => {
+      const result = await runInMochaInstrumentation({
+        isCodeCoverageEnabled: true,
+        isCoverageReportUploadEnabled: true,
+        runCount: 2,
+      })
+
+      assert.strictEqual(result.runResults.length, 2)
+      for (const run of result.runResults) {
+        assert.strictEqual(run.suiteCoverageEvents.length, 2)
+        assert.strictEqual(run.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
+        assert.ok(run.sessionFinishEvent.testSessionCoverageFiles.some(file => file.filename === 'src/math.js'))
+        assert.ok(run.finalCoverage[result.sourceFile].s[0] >= 1)
+      }
+    })
+
+    it('does not erase global.__coverage__ when TIA coverage is enabled and all suites are skipped', async () => {
+      const result = await runInMochaInstrumentation({
+        isCodeCoverageEnabled: true,
+        isCoverageReportUploadEnabled: false,
+        isSuitesSkippingEnabled: true,
+        skippableSuites: ['test/a.spec.js', 'test/b.spec.js'],
+        initialLine1Hits: 1,
+      })
+
+      assert.strictEqual(result.suiteCoverageEvents.length, 0)
       assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 1)
     })
   })
@@ -723,7 +786,7 @@ describe('TIA code coverage gating before collection', () => {
       assert.strictEqual(result.suiteCoverageEvents.length, 0)
       assert.strictEqual(result.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
       assert.strictEqual(result.sessionFinishEvent.testSessionCoverageFiles, undefined)
-      assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 1)
+      assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 2)
     })
 
     it('skips per-suite and session coverage work when disabled with TIA skips and no report upload', async () => {
@@ -773,7 +836,7 @@ describe('TIA code coverage gating before collection', () => {
       sinon.assert.calledTwice(result.spies.resetCoverage)
       assert.strictEqual(result.suiteCoverageEvents.length, 2)
       assert.strictEqual(result.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
-      assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 1)
+      assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 2)
     })
 
     it('merges untested nyc --all coverage while keeping executed hits when disabled', async () => {
@@ -786,7 +849,7 @@ describe('TIA code coverage gating before collection', () => {
 
       sinon.assert.notCalled(result.spies.getCoveredFilesFromCoverage)
       assert.strictEqual(result.sessionFinishEvent.testCodeCoverageLinesTotal, 25)
-      assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 1)
+      assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 2)
       assert.strictEqual(result.finalCoverage[unusedFile].s[0], 0)
     })
 
@@ -798,6 +861,35 @@ describe('TIA code coverage gating before collection', () => {
       })
 
       assert.strictEqual(result.sessionFinishEvent.testCodeCoverageLinesTotal, undefined)
+      assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 2)
+    })
+
+    it('preserves coverage across serial in-process reruns when isCodeCoverageEnabled is true', async () => {
+      const result = await runInCucumberInstrumentation({
+        isCodeCoverageEnabled: true,
+        isCoverageReportUploadEnabled: true,
+        runCount: 2,
+      })
+
+      assert.strictEqual(result.runResults.length, 2)
+      for (const run of result.runResults) {
+        assert.strictEqual(run.suiteCoverageEvents.length, 2)
+        assert.strictEqual(run.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
+        assert.ok(run.sessionFinishEvent.testSessionCoverageFiles.some(file => file.filename === 'src/math.js'))
+        assert.ok(run.finalCoverage[result.sourceFile].s[0] >= 1)
+      }
+    })
+
+    it('does not erase global.__coverage__ when TIA coverage is enabled and all suites are skipped', async () => {
+      const result = await runInCucumberInstrumentation({
+        isCodeCoverageEnabled: true,
+        isCoverageReportUploadEnabled: false,
+        isSuitesSkippingEnabled: true,
+        skippableSuites: ['features/a.feature', 'features/b.feature'],
+        initialLine1Hits: 1,
+      })
+
+      assert.strictEqual(result.suiteCoverageEvents.length, 0)
       assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 1)
     })
   })

@@ -91,6 +91,7 @@ const isMarkedAsUnskippable = (pickle) => {
 
 // We'll preserve the original coverage here
 let originalCoverageMap = createCoverageMap()
+let hasCollectedSuiteCoverage = false
 
 // TODO: remove in a later major version
 const patched = new WeakSet()
@@ -115,7 +116,7 @@ const loggedAttemptToFixTests = new Set()
 
 let eventDataCollector = null
 let pickleByFile = {}
-const pickleResultByFile = {}
+let pickleResultByFile = {}
 
 let skippableSuites = []
 let skippableSuitesCoverage
@@ -199,7 +200,10 @@ function resetSuiteSkippingRunState () {
   isCodeCoverageEnabled = false
   isSuitesSkippingEnabled = false
   isCoverageReportUploadEnabled = false
+  pickleByFile = {}
+  pickleResultByFile = {}
   originalCoverageMap = createCoverageMap()
+  hasCollectedSuiteCoverage = false
   repositoryRoot = undefined
   codeOwnersEntries = undefined
   writeCoverageBackfillToCache({})
@@ -1462,16 +1466,16 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
 
     if (global.__coverage__ || untestedCoverage) {
       const needsSessionCoverageMap = Boolean(
-        isCodeCoverageEnabled ||
+        hasCollectedSuiteCoverage ||
         untestedCoverage ||
         isTiaCoverageBackfillEnabled() ||
         !isSuitesSkipped
       )
       if (needsSessionCoverageMap) {
-        let shouldRestoreCoverage = Boolean(isCodeCoverageEnabled)
+        let shouldRestoreCoverage = hasCollectedSuiteCoverage
         try {
           let hasGlobalCoverageMerged = !global.__coverage__
-          if (global.__coverage__ && !isCodeCoverageEnabled) {
+          if (global.__coverage__ && !hasCollectedSuiteCoverage) {
             mergeCoverage(global.__coverage__, originalCoverageMap)
             hasGlobalCoverageMerged = true
           }
@@ -1761,6 +1765,7 @@ function getWrappedRunTestCase (runTestCaseFunction, isNewerCucumberVersion = fa
         // We need to reset coverage to get a code coverage per suite
         // Before that, we preserve the original coverage
         mergeCoverage(global.__coverage__, originalCoverageMap)
+        hasCollectedSuiteCoverage = true
         resetCoverage(global.__coverage__)
       }
 
