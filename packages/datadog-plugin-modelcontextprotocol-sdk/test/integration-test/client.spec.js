@@ -61,29 +61,20 @@ describe('esm', () => {
       await res
     }).timeout(20000)
 
-    it('publishes the callTool intercept of the ESM build', async () => {
+    it('publishes the listTools result of the ESM build', async () => {
       let stdout = ''
 
-      proc = await spawnPluginIntegrationTestProcAndExpectExit(sandboxCwd(), 'client-intercept.mjs', agent.port, {
+      proc = await spawnPluginIntegrationTestProcAndExpectExit(sandboxCwd(), 'client-list-tools.mjs', agent.port, {
         NODE_OPTIONS: nodeOptions,
       }, undefined, data => {
         stdout += data.toString()
       })
 
-      const marker = stdout.match(/MCP_INTERCEPT_RESULT:(.+)/)
-      assert.ok(marker, `Expected the MCP_INTERCEPT_RESULT output marker, got: ${stdout}`)
+      const marker = stdout.match(/MCP_LIST_TOOLS_RESULT:(.+)/)
+      assert.ok(marker, `Expected the MCP_LIST_TOOLS_RESULT output marker, got: ${stdout}`)
       assert.deepStrictEqual(JSON.parse(marker[1]), {
-        intercepted: [
-          { text: 'allowed', transport: 'in_process' },
-          { text: 'blocked', transport: 'in_process' },
-          { text: 'closed', transport: 'in_process' },
-        ],
-        calls: ['allowed'],
-        outcomes: {
-          allowed: 'allowed',
-          blocked: 'blocked by the subscriber',
-          closed: { name: 'McpError', code: -32_000, message: 'MCP error -32000: Connection closed' },
-        },
+        published: [{ transport: 'unknown', tools: ['echo'] }],
+        listed: ['echo'],
       })
     }).timeout(20000)
   })

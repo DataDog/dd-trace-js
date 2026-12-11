@@ -292,7 +292,7 @@
           "experimental.aiguard.mcpEnabled"
         ],
         "default": "true",
-        "description": "Identify the MCP server of the MCP tool calls that AI Guard evaluates, and check the tool calls that @modelcontextprotocol/sdk 1.27.1 or later clients make with Client.callTool before they run."
+        "description": "Identify the MCP server of the MCP tool calls that AI Guard evaluates."
       }
     ],
     "DD_AI_GUARD_REDACTION_ENABLED": [
