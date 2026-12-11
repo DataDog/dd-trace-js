@@ -9,6 +9,7 @@ const {
 } = require('../../dd-trace/src/constants')
 const { withVersions } = require('../../dd-trace/test/setup/mocha')
 const httpRequest = require('../../dd-trace/test/setup/helpers/http-client')
+const loadHono = require('../../dd-trace/test/setup/helpers/load-hono')
 
 describe('Plugin', () => {
   let tracer
@@ -18,10 +19,10 @@ describe('Plugin', () => {
   let hono
 
   describe('hono', () => {
-    withVersions('hono', 'hono', version => {
+    withVersions('hono', 'hono', (versionKey, _moduleName, version) => {
       before(async () => {
         await agent.load(['hono', 'http'], [{}, { client: false }])
-        hono = require(`../../../versions/hono@${version}`).get()
+        hono = await loadHono(versionKey, version)
       })
 
       after(() => {

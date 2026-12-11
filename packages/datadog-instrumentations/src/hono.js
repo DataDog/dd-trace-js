@@ -155,44 +155,72 @@ function wrapMiddleware (middleware, route) {
   )
 }
 
+/** @typedef {new (...args: Array<object | undefined>) => object} HonoConstructor */
+
+// The package entry point re-exports the constructor from the internal module.
+/** @type {WeakMap<HonoConstructor, HonoConstructor>} */
+const instrumentedConstructors = new WeakMap()
+
+/**
+ * @param {{ Hono: HonoConstructor }} hono
+ * @param {string} _version
+ * @param {boolean} [isIitm]
+ */
+function wrapHono (hono, _version, isIitm) {
+  const OriginalHono = hono.Hono
+  let Hono = instrumentedConstructors.get(OriginalHono)
+  if (Hono === OriginalHono) {
+    return hono
+  }
+
+  if (!Hono) {
+    Hono = class Hono extends OriginalHono {
+      /** @param {unknown} instance */
+      static [Symbol.hasInstance] (instance) {
+        return this === Hono ? instance instanceof OriginalHono : super[Symbol.hasInstance](instance)
+      }
+
+      /** @param {...(object | undefined)} args */
+      constructor (...args) {
+        super(...args)
+        instrumentHonoInstance(this)
+      }
+    }
+    instrumentedConstructors.set(OriginalHono, Hono)
+    instrumentedConstructors.set(Hono, Hono)
+  }
+
+  if (isIitm) {
+    hono.Hono = Hono
+    return hono
+  }
+
+  return Object.create(Object.getPrototypeOf(hono), {
+    ...Object.getOwnPropertyDescriptors(hono),
+    Hono: {
+      value: Hono,
+      enumerable: true,
+    },
+  })
+}
+
 addHook({
   name: 'hono',
   versions: ['>=4'],
   file: 'dist/hono.js',
-}, hono => {
-  class Hono extends hono.Hono {
-    constructor (...args) {
-      super(...args)
-      instrumentHonoInstance(this)
-    }
-  }
-
-  hono.Hono = Hono
-
-  return hono
-})
+}, wrapHono)
 
 addHook({
   name: 'hono',
   versions: ['>=4'],
   file: 'dist/cjs/hono.js',
-}, hono => {
-  class Hono extends hono.Hono {
-    constructor (...args) {
-      super(...args)
-      instrumentHonoInstance(this)
-    }
-  }
+}, wrapHono)
 
-  return Object.create(hono, {
-    Hono: {
-      get () {
-        return Hono
-      },
-      enumerable: true,
-    },
-  })
-})
+// require() of Hono 5's ESM entry point only exposes the package exports to the require hook.
+addHook({
+  name: 'hono',
+  versions: ['>=5'],
+}, wrapHono)
 
 addHook({
   name: 'hono',
