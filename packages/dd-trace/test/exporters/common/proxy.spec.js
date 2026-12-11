@@ -198,4 +198,82 @@ describe('HTTPS proxy agent selection', () => {
       { code: 'ERR_INVALID_URL' }
     )
   })
+
+  describe('with global-agent running', () => {
+    const target = { protocol: 'https:', hostname: 'intake.example', port: '' }
+    let directAgent
+
+    beforeEach(() => {
+      directAgent = new https.Agent()
+      globalThis.GLOBAL_AGENT = { HTTP_PROXY: null, HTTPS_PROXY: null, NO_PROXY: null }
+    })
+
+    afterEach(() => {
+      directAgent.destroy()
+      delete globalThis.GLOBAL_AGENT
+    })
+
+    /**
+     * @param {import('node:http').Agent|false|undefined} agent
+     * @returns {string|undefined}
+     */
+    function getProxyHref (agent) {
+      return agent === directAgent ? undefined : agent.proxy.href
+    }
+
+    it('routes requests that bypass interceptors through its HTTPS proxy', () => {
+      globalThis.GLOBAL_AGENT.HTTP_PROXY = 'http://http-proxy.example:8201'
+      globalThis.GLOBAL_AGENT.HTTPS_PROXY = 'http://https-proxy.example:8202'
+
+      assert.strictEqual(getProxyHref(getHttpsProxyAgent(target, directAgent, true)), 'http://https-proxy.example:8202/')
+    })
+
+    it('falls back to its HTTP proxy for HTTPS targets', () => {
+      globalThis.GLOBAL_AGENT.HTTP_PROXY = 'http://http-proxy.example:8201'
+
+      assert.strictEqual(getProxyHref(getHttpsProxyAgent(target, directAgent, true)), 'http://http-proxy.example:8201/')
+    })
+
+    it('takes precedence over HTTPS_PROXY, as its patched functions do', () => {
+      process.env.HTTPS_PROXY = 'http://env-proxy.example:8203'
+      globalThis.GLOBAL_AGENT.HTTP_PROXY = 'http://http-proxy.example:8201'
+
+      assert.strictEqual(getProxyHref(getHttpsProxyAgent(target, directAgent, true)), 'http://http-proxy.example:8201/')
+    })
+
+    it('leaves requests that go through its patched functions to global-agent', () => {
+      globalThis.GLOBAL_AGENT.HTTP_PROXY = 'http://http-proxy.example:8201'
+
+      assert.strictEqual(getHttpsProxyAgent(target, directAgent), directAgent)
+    })
+
+    it('uses the standard proxy when it has no proxy configured', () => {
+      process.env.HTTPS_PROXY = 'http://env-proxy.example:8203'
+
+      assert.strictEqual(getProxyHref(getHttpsProxyAgent(target, directAgent, true)), 'http://env-proxy.example:8203/')
+    })
+
+    for (const [noProxy, url, proxied] of [
+      ['intake.example', 'https://intake.example/path', false],
+      ['INTAKE.example', 'https://intake.example/path', false],
+      ['other.example, intake.example', 'https://intake.example/path', false],
+      ['*.example', 'https://intake.example/path', false],
+      ['.example', 'https://intake.example/path', false],
+      ['.example', 'https://example/path', false],
+      ['.example', 'https://example.org/path', true],
+      ['intake.example:8443', 'https://intake.example:8443/path', false],
+      ['intake.example:8443', 'https://intake.example:8444/path', true],
+      ['intake.example:8443', 'https://intake.example/path', true],
+      ['intake.example.org', 'https://intake.example/path', true],
+    ]) {
+      it(`${proxied ? 'proxies' : 'connects directly to'} ${url} with NO_PROXY ${noProxy}`, () => {
+        globalThis.GLOBAL_AGENT.HTTP_PROXY = 'http://http-proxy.example:8201'
+        globalThis.GLOBAL_AGENT.NO_PROXY = noProxy
+
+        const { hostname, port } = new URL(url)
+        const agent = getHttpsProxyAgent({ protocol: 'https:', hostname, port }, directAgent, true)
+        assert.strictEqual(getProxyHref(agent), proxied ? 'http://http-proxy.example:8201/' : undefined)
+      })
+    }
+  })
 })

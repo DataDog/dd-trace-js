@@ -1,0 +1,80 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const { once } = require('node:events')
+const http = require('node:http')
+const path = require('node:path')
+
+const { sandboxCwd, spawnProcAndExpectExit, useSandbox } = require('../helpers')
+
+describe('global-agent HTTP proxy compatibility', () => {
+  let cwd
+  let proxy
+  let tunnels
+
+  useSandbox(
+    ['global-agent@4.1.8'],
+    false,
+    ['./integration-tests/ci-visibility/global-agent-http-proxy']
+  )
+
+  before(async () => {
+    cwd = sandboxCwd()
+    proxy = http.createServer((req, res) => res.writeHead(405).end())
+    proxy.on('connect', (req, socket) => {
+      tunnels.push(req.url)
+      socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+    })
+    proxy.listen(0, '127.0.0.1')
+    await once(proxy, 'listening')
+  })
+
+  beforeEach(() => {
+    tunnels = []
+  })
+
+  after(() => {
+    proxy.close()
+  })
+
+  /**
+   * @param {Record<string, string>} env
+   */
+  function runApp (env) {
+    return spawnProcAndExpectExit(path.join(cwd, 'global-agent-http-proxy', 'app.js'), {
+      cwd,
+      env: {
+        ...process.env,
+        // Start Test Optimization before the fixture bootstraps global-agent, as a test framework run does.
+        NODE_OPTIONS: '-r dd-trace/ci/init',
+        DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false',
+        ALL_PROXY: '',
+        HTTPS_PROXY: '',
+        HTTP_PROXY: '',
+        NO_PROXY: '',
+        all_proxy: '',
+        http_proxy: '',
+        https_proxy: '',
+        no_proxy: '',
+        npm_config_https_proxy: '',
+        npm_config_proxy: '',
+        ...env,
+      },
+    })
+  }
+
+  it('sends authenticated HTTPS exporter requests through the global-agent proxy', async () => {
+    await runApp({ GLOBAL_AGENT_HTTP_PROXY: `http://127.0.0.1:${proxy.address().port}` })
+
+    assert.deepStrictEqual(tunnels, ['intake.example:443'])
+  })
+
+  it('sends authenticated HTTPS exporter requests through a namespaced global-agent proxy', async () => {
+    await runApp({
+      GLOBAL_AGENT_ENVIRONMENT_VARIABLE_NAMESPACE: 'CORP_',
+      CORP_HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}`,
+    })
+
+    assert.deepStrictEqual(tunnels, ['intake.example:443'])
+  })
+})

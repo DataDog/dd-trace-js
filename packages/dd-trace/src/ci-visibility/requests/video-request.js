@@ -130,7 +130,7 @@ function getRequestOptions (options) {
     delete requestOptions.headers['DD-API-KEY']
   }
   if (hasApiKey && requestOptions.protocol === 'https:') {
-    requestOptions.agent = getHttpsProxyAgent(requestOptions, requestOptions.agent)
+    requestOptions.agent = getHttpsProxyAgent(requestOptions, requestOptions.agent, true)
   }
 
   delete requestOptions.deadline

@@ -96,7 +96,7 @@ function prepareRequestOptions (options, contentLength) {
 
   const directAgent = options.agent ?? (isSecure ? httpsAgent : httpAgent)
   connectionOptions.agent = hasApiKey && isSecure
-    ? getHttpsProxyAgent(connectionOptions, directAgent)
+    ? getHttpsProxyAgent(connectionOptions, directAgent, connectionOptions.bypassInterceptors)
     : directAgent
 
   return connectionOptions

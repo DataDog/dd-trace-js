@@ -62,7 +62,7 @@ function request (data, options, callback) {
   const hasApiKey = headers['dd-api-key'] !== undefined || headers['DD-API-KEY'] !== undefined
   if (hasApiKey && isSecure) {
     try {
-      opts.agent = getHttpsProxyAgent(opts, opts.agent)
+      opts.agent = getHttpsProxyAgent(opts, opts.agent, true)
     } catch (error) {
       callback(error)
       return
