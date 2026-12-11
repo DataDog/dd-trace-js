@@ -17,6 +17,17 @@
  * @property {unknown} [url]
  */
 
+/**
+ * @typedef {object} ListedTool
+ * @property {ClientServer} server The server of the client, without ID and tools.
+ * @property {string} originalName
+ */
+
+/**
+ * @typedef {Map<string, ListedTool>} McpToolLink The client-managed MCP tools of one model request, by
+ *   model-visible name.
+ */
+
 // The WHATWG URL Standard parses the host of these schemes as a domain or an IP address.
 const SPECIAL_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:'])
 // A host label that starts with xn-- is the punycode form of an IDN label.
@@ -38,6 +49,10 @@ const RUNNER_FLAGS = new Set(['-y', '--yes', '-q', '--quiet'])
 const PACKAGE_ID = /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(@[a-z0-9][a-z0-9._+-]*)?$/i
 const PYTHON = /^python(\d+(\.\d+)?)?$/
 const PYTHON_MODULE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/
+
+/** @type {WeakMap<object, ListedTool>} */
+const toolsBySchema = new WeakMap()
+let hasListedTools = false
 
 /**
  * Returns the URL of a remote server that is safe to send: the scheme, the host, the port when it
@@ -294,8 +309,53 @@ class RequestServers {
   }
 }
 
+/**
+ * Records the input schema of each listed tool, so that a model request can link a function tool
+ * to its MCP server by schema identity.
+ *
+ * @param {ClientServer|undefined} server
+ * @param {unknown} tools
+ */
+function recordListedTools (server, tools) {
+  if (!server || !Array.isArray(tools)) return
+
+  for (const tool of tools) {
+    const schema = tool?.inputSchema
+    if (schema === null || typeof schema !== 'object' || typeof tool.name !== 'string') continue
+
+    toolsBySchema.set(schema, { server, originalName: tool.name })
+    hasListedTools = true
+  }
+}
+
+/**
+ * Links the function tools of one model request to the MCP tools that a client listed. A function
+ * tool links only when its parameters object is the listed input schema, never by its name alone.
+ *
+ * @param {unknown} requestTools
+ * @param {(tool: object) => { name?: unknown, parameters?: unknown }|undefined} getFunction
+ * @returns {McpToolLink|undefined} undefined when no tool links.
+ */
+function linkMcpTools (requestTools, getFunction) {
+  if (!hasListedTools || !Array.isArray(requestTools)) return
+
+  /** @type {McpToolLink|undefined} */
+  let tools
+  for (const requestTool of requestTools) {
+    const fn = requestTool && getFunction(requestTool)
+    const listed = fn && toolsBySchema.get(/** @type {object} */ (fn.parameters))
+    if (listed && typeof fn.name === 'string') {
+      tools ??= new Map()
+      tools.set(fn.name, listed)
+    }
+  }
+  return tools
+}
+
 module.exports = {
   RequestServers,
   createClientServer,
   createProviderServer,
+  linkMcpTools,
+  recordListedTools,
 }

@@ -3,16 +3,56 @@
 const assert = require('node:assert/strict')
 const { describe, it } = require('mocha')
 
+const { createClientServer, linkMcpTools, recordListedTools } = require('../../../src/aiguard/mcp-servers')
 const {
   normalizeOpenAIChatMessages,
   captureResponsesRequest,
   convertOpenAIResponseItemsToMessages,
   convertOpenAIResponsePromptToMessages,
+  getChatCompletionsInputEvaluation,
+  getChatCompletionsInputMessages,
+  getChatCompletionsOutputEvaluations,
   getResponsesInputMessages,
+  getResponsesOutputEvaluation,
   getStreamedChatCompletionsOutputMessages,
   getStreamedResponsesOutputEvaluation,
   openAIResponseContentToMessageContent,
 } = require('../../../src/aiguard/messages/openai')
+
+/** @typedef {import('../../../src/aiguard/mcp-servers').ClientServer} ClientServer */
+
+/**
+ * Lists one MCP tool of a server.
+ *
+ * @param {string} name
+ * @param {ClientServer} server
+ */
+function listTool (name, server) {
+  const tool = { name, inputSchema: { type: 'object' } }
+  recordListedTools(server, [tool])
+  return tool
+}
+
+/**
+ * Builds the input evaluation of a chat completions request, as the integration does.
+ *
+ * @param {object} request
+ * @param {import('../../../src/aiguard/mcp-servers').McpToolLink} link
+ */
+function evaluateChatInput (request, link) {
+  return getChatCompletionsInputEvaluation(getChatCompletionsInputMessages(request) ?? [], link)
+}
+
+/**
+ * Links the function tools of a request, and fails the test when no tool links.
+ *
+ * @param {Array<object>} tools
+ */
+function mustLink (tools) {
+  const link = linkMcpTools(tools, tool => tool.type === 'function' ? tool.function ?? tool : undefined)
+  assert.ok(link)
+  return link
+}
 
 describe('aiguard/messages/openai', () => {
   describe('normalizeOpenAIChatMessages', () => {
@@ -515,6 +555,213 @@ describe('aiguard/messages/openai', () => {
       assert.deepStrictEqual(getStreamedResponsesOutputEvaluation(captureResponsesRequest({}, false), chunks), {
         messages: [{ role: 'assistant', content: 'Hello' }],
       })
+    })
+  })
+
+  describe('client-managed MCP servers', () => {
+    const server = /** @type {ClientServer} */ (
+      createClientServer({ type: 'streamable_http', url: 'https://mcp.example.com/mcp' })
+    )
+    const other = /** @type {ClientServer} */ (
+      createClientServer({ type: 'streamable_http', url: 'https://mcp.example.com/other' })
+    )
+
+    it('references the server with copy-on-write', () => {
+      const listed = listTool('search', server)
+      const link = mustLink([{ type: 'function', function: { name: 'search', parameters: listed.inputSchema } }])
+      const user = { role: 'user', content: 'Find it' }
+      const toolCall = { id: 'call_1', type: 'function', function: { name: 'search', arguments: '{"q":"x"}' } }
+      const unlinked = { id: 'call_2', type: 'function', function: { name: 'other', arguments: '{}' } }
+      const assistant = { role: 'assistant', tool_calls: [toolCall, unlinked] }
+      const request = Object.freeze({ messages: Object.freeze([user, assistant]) })
+      const snapshot = structuredClone(request)
+
+      const evaluation = evaluateChatInput(request, link)
+
+      assert.deepStrictEqual(request, snapshot)
+      assert.ok(evaluation)
+      assert.strictEqual(evaluation.messages[0], user)
+      assert.strictEqual(evaluation.messages[1].tool_calls[1], unlinked)
+      assert.deepStrictEqual(evaluation, {
+        messages: [user, { role: 'assistant', tool_calls: [{ ...toolCall, mcp: { server_id: 'mcp_1' } }, unlinked] }],
+        mcpServers: [{ id: 'mcp_1', ...server, tools: { search: 'search' } }],
+      })
+      assert.deepStrictEqual(evaluateChatInput({ messages: [user] }, link), { messages: [user] })
+    })
+
+    it('sends the unlinked tool calls of a linked request without an mcp key', () => {
+      const listed = listTool('search', server)
+      const link = mustLink([{ type: 'function', function: { name: 'search', parameters: listed.inputSchema } }])
+      // Replayed history can have an mcp reference of an earlier request.
+      const stale = { id: 'call_old', function: { name: 'other', arguments: '{}' }, mcp: { server_id: 'mcp_1' } }
+      const staleMessage = { role: 'assistant', tool_calls: [stale] }
+      const request = {
+        messages: [
+          staleMessage,
+          { role: 'tool', tool_call_id: 'call_old', content: 'x' },
+          { role: 'assistant', tool_calls: [{ id: 'call_new', function: { name: 'search', arguments: '{}' } }] },
+        ],
+      }
+      const snapshot = structuredClone(request)
+
+      const evaluation = evaluateChatInput(request, link)
+
+      assert.ok(evaluation)
+      assert.deepStrictEqual(request, snapshot)
+      assert.strictEqual(staleMessage.tool_calls[0], stale)
+      assert.deepStrictEqual(evaluation.messages[0].tool_calls, [{ id: 'call_old', function: stale.function }])
+      assert.deepStrictEqual(evaluation.messages[2].tool_calls[0].mcp, { server_id: 'mcp_1' })
+      const references = evaluation.messages.flatMap(message => message.tool_calls ?? []).filter(call => call.mcp)
+      assert.strictEqual(references.length, 1)
+    })
+
+    it('references only the chat completions tool calls of function tools', () => {
+      const listed = listTool('search', server)
+      const link = mustLink([{ type: 'function', function: { name: 'search', parameters: listed.inputSchema } }])
+      const untyped = { id: 'call_untyped', function: { name: 'search', arguments: '{}' } }
+      const custom = { id: 'call_custom', type: 'custom', custom: { name: 'search', input: '{}' } }
+
+      const evaluation = evaluateChatInput({
+        messages: [{ role: 'assistant', tool_calls: [untyped, custom] }],
+      }, link)
+
+      assert.deepStrictEqual(evaluation?.messages[0].tool_calls, [
+        { ...untyped, mcp: { server_id: 'mcp_1' } },
+        custom,
+      ])
+    })
+
+    it('sends one entry for two connections to the same server', () => {
+      const first = listTool('search', server)
+      const sameServer = /** @type {ClientServer} */ (
+        createClientServer({ type: 'streamable_http', url: 'https://MCP.example.com/mcp?t=1' })
+      )
+      const second = listTool('fetch', sameServer)
+      const link = mustLink([
+        { type: 'function', function: { name: 'a_search', parameters: first.inputSchema } },
+        { type: 'function', function: { name: 'b_fetch', parameters: second.inputSchema } },
+      ])
+
+      const evaluation = evaluateChatInput({
+        messages: [{
+          role: 'assistant',
+          tool_calls: [
+            { id: 'call_1', function: { name: 'a_search', arguments: '{}' } },
+            { id: 'call_2', function: { name: 'b_fetch', arguments: '{}' } },
+          ],
+        }],
+      }, link)
+
+      assert.notStrictEqual(sameServer, server)
+      assert.deepStrictEqual(evaluation?.mcpServers, [
+        { id: 'mcp_1', ...server, tools: { a_search: 'search', b_fetch: 'fetch' } },
+      ])
+      assert.deepStrictEqual(evaluation.messages[0].tool_calls.map(toolCall => toolCall.mcp), [
+        { server_id: 'mcp_1' },
+        { server_id: 'mcp_1' },
+      ])
+    })
+
+    it('numbers the servers of each evaluation from mcp_1, in the order of the conversation', () => {
+      const search = listTool('search', server)
+      const read = listTool('read', other)
+      const link = mustLink([
+        { type: 'function', function: { name: 'search', parameters: search.inputSchema } },
+        { type: 'function', function: { name: 'read', parameters: read.inputSchema } },
+      ])
+      const request = {
+        messages: [
+          { role: 'user', content: 'Find x' },
+          { role: 'assistant', tool_calls: [{ id: 'call_r', function: { name: 'read', arguments: '{}' } }] },
+          { role: 'tool', tool_call_id: 'call_r', content: 'x' },
+        ],
+      }
+      const body = {
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              tool_calls: [
+                { id: 'call_s', function: { name: 'search', arguments: '{}' } },
+                { id: 'call_r2', function: { name: 'read', arguments: '{}' } },
+              ],
+            },
+          },
+          { message: { role: 'assistant', content: 'Nothing to call' } },
+        ],
+      }
+
+      const input = evaluateChatInput(request, link)
+      const [first, second] = getChatCompletionsOutputEvaluations(getChatCompletionsInputMessages(request), body, link)
+
+      assert.deepStrictEqual(input?.mcpServers, [{ id: 'mcp_1', ...other, tools: { read: 'read' } }])
+      assert.deepStrictEqual(first.mcpServers, [
+        { id: 'mcp_1', ...other, tools: { read: 'read' } },
+        { id: 'mcp_2', ...server, tools: { search: 'search' } },
+      ])
+      const ids = first.messages.flatMap(message => message.tool_calls ?? []).map(call => call.mcp?.server_id)
+      assert.deepStrictEqual(ids, ['mcp_1', 'mcp_2', 'mcp_1'])
+      // Each choice is its own evaluation, with the servers of its own conversation only.
+      assert.deepStrictEqual(second.mcpServers, [{ id: 'mcp_1', ...other, tools: { read: 'read' } }])
+    })
+
+    for (const toolCall of [
+      { id: 'call_typed', type: 'function' },
+      { id: 'call_null', type: 'function', function: null },
+      { id: 'call_untyped_null', function: null },
+    ]) {
+      it(`evaluates a linked request with the history tool call ${JSON.stringify(toolCall)}`, () => {
+        const listed = listTool('search', server)
+        const link = mustLink([{ type: 'function', function: { name: 'search', parameters: listed.inputSchema } }])
+        const messages = [{ role: 'assistant', tool_calls: [toolCall] }]
+
+        assert.deepStrictEqual(getChatCompletionsInputEvaluation(messages, link), { messages })
+      })
+    }
+
+    it('numbers the hosted and the client-managed servers of one evaluation together', () => {
+      const search = listTool('search', server)
+      const link = mustLink([
+        { type: 'function', name: 'search', parameters: search.inputSchema },
+        { type: 'mcp', server_label: 'hosted', server_url: 'https://hosted.example.com/mcp' },
+      ])
+      const request = {
+        input: [
+          { role: 'user', content: 'Find x' },
+          { type: 'function_call', call_id: 'call_old', name: 'search', arguments: '{"q":"old"}' },
+          { type: 'function_call_output', call_id: 'call_old', output: 'x' },
+        ],
+        tools: [
+          { type: 'function', name: 'search', parameters: search.inputSchema },
+          { type: 'mcp', server_label: 'hosted', server_url: 'https://hosted.example.com/mcp' },
+        ],
+      }
+      const response = {
+        output: [
+          { type: 'mcp_call', id: 'mcp_call_1', name: 'search', server_label: 'hosted', arguments: '{"q":"hosted"}' },
+          { type: 'function_call', call_id: 'call_new', name: 'search', arguments: '{"q":"local"}' },
+        ],
+      }
+
+      const evaluation = getResponsesOutputEvaluation(captureResponsesRequest(request, true, link), response)
+
+      const toolCalls = evaluation?.messages.flatMap(message => message.tool_calls ?? [])
+      assert.deepStrictEqual(toolCalls?.map(toolCall => [toolCall.id, toolCall.mcp?.server_id]), [
+        ['call_old', 'mcp_1'],
+        ['mcp_call_1', 'mcp_2'],
+        ['call_new', 'mcp_1'],
+      ])
+      assert.deepStrictEqual(evaluation.mcpServers, [
+        { id: 'mcp_1', ...server, tools: { search: 'search' } },
+        {
+          id: 'mcp_2',
+          managed_by: 'provider',
+          transport: 'unknown',
+          name: 'hosted',
+          url: 'https://hosted.example.com/mcp',
+          tools: { search: 'search' },
+        },
+      ])
     })
   })
 })

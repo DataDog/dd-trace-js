@@ -1,16 +1,17 @@
 'use strict'
 
-const { RequestServers, createProviderServer } = require('../mcp')
+const { RequestServers, createProviderServer } = require('../mcp-servers')
 const { FILE_FALLBACK, IMAGE_FALLBACK, stringifyOrEmpty } = require('./utils')
 
 /**
- * @typedef {import('../mcp').ClientServer} ClientServer
+ * @typedef {import('../mcp-servers').ClientServer} ClientServer
+ * @typedef {import('../mcp-servers').McpToolLink} McpToolLink
  * @typedef {import('../../../../../index').aiguard.McpServer} McpServer
  * @typedef {{ messages: Array<object>, mcpServers?: McpServer[] }} Evaluation The messages of one
  *   evaluation, with the MCP servers that their tool calls reference.
  * @typedef {object} ResponsesRequest What the evaluations of a `responses.create` call read from its request.
  * @property {Array<object>} messages The input messages.
- * @property {HostedServers} [servers] The servers of the input MCP tool calls, when MCP is enabled.
+ * @property {EvaluationServers} [servers] The servers of the input MCP tool calls, when MCP is enabled.
  */
 
 const OPENAI_RESPONSE_TOOL_CALL_TYPES = new Set([
@@ -37,21 +38,30 @@ const OPENAI_RESPONSE_TOOL_OUTPUT_TYPES = new Set([
 ])
 
 /**
- * The MCP servers that OpenAI runs for one Responses API call, from the mcp tools of the request.
- * Each mcp_call item references its server by label.
+ * The MCP servers that the tool calls of one evaluation reference: the servers that OpenAI runs for
+ * a Responses API call, from the mcp tools of the request, and the client-managed servers of the
+ * function tools that the request links to listed MCP tools. Each mcp_call item references its
+ * server by label.
  */
-class HostedServers {
-  /** @type {Map<string, ClientServer>} */
+class EvaluationServers {
+  /** @type {Map<string, ClientServer>|undefined} */
   #serversByLabel
+  #link
   #requestServers = new RequestServers()
-  /** @type {Array<[string, string]>} The label and the tool name of each MCP tool call, in order. */
-  #calls = []
+  /**
+   * @type {Array<['hosted', string, string]|['client', string]>} Each reference, in order: the
+   *   server label and the tool name of an MCP tool call, or the function name of a linked tool call.
+   */
+  #references = []
 
   /**
-   * @param {Map<string, ClientServer>} serversByLabel
+   * @param {Map<string, ClientServer>} [serversByLabel] The hosted servers of the request, by label,
+   *   undefined for an API without hosted servers.
+   * @param {McpToolLink} [link] The listed MCP tools that the function tools of the request link to.
    */
-  constructor (serversByLabel) {
+  constructor (serversByLabel, link) {
     this.#serversByLabel = serversByLabel
+    this.#link = link
   }
 
   /**
@@ -61,25 +71,57 @@ class HostedServers {
    * @param {string} name The tool name of the call.
    * @returns {string|undefined} undefined when the label is not a name.
    */
-  reference (label, name) {
-    this.#calls.push([label, name])
+  referenceHosted (label, name) {
+    this.#references.push(['hosted', label, name])
 
     // A continuation that does not resend the tools identifies the server by its label alone.
-    const server = this.#serversByLabel.get(label) ?? createProviderServer(label)
+    const server = this.#serversByLabel?.get(label) ?? createProviderServer(label)
     if (!server) return
     // OpenAI exposes hosted MCP tools to the model under their original name.
     return this.#requestServers.reference(server, name, name)
   }
 
   /**
+   * Returns a copy of a function tool call with the reference of its client-managed server.
+   *
+   * @param {{ function: { name: string } }} toolCall
+   * @returns {object|undefined} undefined when the request links no listed MCP tool to the function.
+   */
+  referenceClient (toolCall) {
+    const serverId = this.#referenceClientServer(toolCall.function.name)
+    if (serverId === undefined) return
+
+    return { ...toolCall, mcp: { server_id: serverId } }
+  }
+
+  /**
+   * @param {string} name The function name of the tool call.
+   * @returns {string|undefined} undefined when the request links no listed MCP tool to the function.
+   */
+  #referenceClientServer (name) {
+    const listed = this.#link?.get(name)
+    if (!listed) return
+
+    this.#references.push(['client', name])
+    return this.#requestServers.reference(listed.server, name, listed.originalName)
+  }
+
+  /**
    * Returns servers that have referenced the same tool calls, so that the next calls of another
    * evaluation get the IDs that follow.
    *
-   * @returns {HostedServers}
+   * @param {Map<string, ClientServer>} [serversByLabel] The hosted servers to use instead of these.
+   * @returns {EvaluationServers}
    */
-  fork () {
-    const servers = new HostedServers(this.#serversByLabel)
-    for (const [label, name] of this.#calls) servers.reference(label, name)
+  fork (serversByLabel = this.#serversByLabel) {
+    const servers = new EvaluationServers(serversByLabel, this.#link)
+    for (const reference of this.#references) {
+      if (reference[0] === 'hosted') {
+        servers.referenceHosted(reference[1], reference[2])
+      } else {
+        servers.#referenceClientServer(reference[1])
+      }
+    }
     return servers
   }
 
@@ -169,6 +211,58 @@ function normalizeOpenAIChatMessage (message) {
 }
 
 /**
+ * Selects the chat completions tool calls of function tools. Some compatible providers, and history
+ * that an application builds, leave out the type of a function tool call.
+ *
+ * @param {{ type?: unknown, function?: unknown }} toolCall
+ */
+function isChatCompletionsFunctionCall (toolCall) {
+  const isFunctionType = toolCall.type === undefined || toolCall.type === 'function'
+  return isFunctionType && toolCall.function !== null && typeof toolCall.function === 'object'
+}
+
+/**
+ * Returns the messages with the reference of its client-managed server on each function tool call
+ * of a linked tool. It copies the changed messages and tool calls, and keeps the objects of the
+ * application unchanged.
+ *
+ * @param {Array<object>} messages Normalized chat-completions messages.
+ * @param {EvaluationServers} servers
+ * @returns {Array<object>} The same array when no tool call changes.
+ */
+function referenceChatMessages (messages, servers) {
+  let referenced
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]
+    const toolCalls = message.tool_calls
+    if (!Array.isArray(toolCalls)) continue
+
+    let referencedCalls
+    for (let j = 0; j < toolCalls.length; j++) {
+      const toolCall = toolCalls[j]
+      if (toolCall === null || typeof toolCall !== 'object') continue
+
+      let copy = isChatCompletionsFunctionCall(toolCall) ? servers.referenceClient(toolCall) : undefined
+      if (!copy && Object.hasOwn(toolCall, 'mcp')) {
+        // An mcp reference that the request did not make, for example in replayed history, can
+        // reference another server of this evaluation. The copy goes without it.
+        const { mcp, ...unreferenced } = toolCall
+        copy = unreferenced
+      }
+      if (!copy) continue
+
+      referencedCalls ??= [...toolCalls]
+      referencedCalls[j] = copy
+    }
+    if (!referencedCalls) continue
+
+    referenced ??= [...messages]
+    referenced[i] = { ...message, tool_calls: referencedCalls }
+  }
+  return referenced ?? messages
+}
+
+/**
  * Extracts OpenAI input messages from a `chat.completions.create` call.
  *
  * @param {object} callArgs - First argument passed to the wrapped method
@@ -202,11 +296,68 @@ function getChatCompletionsOutputMessages (body) {
 }
 
 /**
+ * Builds the evaluation of the input of a `chat.completions.create` call.
+ *
+ * @param {Array<object>} messages The input messages, see getChatCompletionsInputMessages.
+ * @param {McpToolLink} [link] The listed MCP tools that the function tools of the request link to.
+ * @returns {Evaluation}
+ */
+function getChatCompletionsInputEvaluation (messages, link) {
+  if (!link) return { messages }
+
+  const servers = new EvaluationServers(undefined, link)
+  return createEvaluation(referenceChatMessages(messages, servers), servers)
+}
+
+/**
+ * Builds one evaluation for each choice of a `chat.completions.create` response: the input, then
+ * the message of the choice.
+ *
+ * @param {Array<object>} input The input messages, see getChatCompletionsInputMessages.
+ * @param {object} body The parsed response body.
+ * @param {McpToolLink} [link] The listed MCP tools that the function tools of the request link to.
+ * @returns {Evaluation[]}
+ */
+function getChatCompletionsOutputEvaluations (input, body, link) {
+  return createChatCompletionsOutputEvaluations(input, getChatCompletionsOutputMessages(body), link)
+}
+
+/**
+ * Builds one evaluation for each choice of a streamed `chat.completions.create` response.
+ *
+ * @param {Array<object>} input The input messages, see getChatCompletionsInputMessages.
+ * @param {Array<object>} chunks
+ * @param {McpToolLink} [link] The listed MCP tools that the function tools of the request link to.
+ * @returns {Evaluation[]}
+ */
+function getStreamedChatCompletionsOutputEvaluations (input, chunks, link) {
+  return createChatCompletionsOutputEvaluations(input, getStreamedChatCompletionsOutputMessages(chunks), link)
+}
+
+/**
+ * @param {Array<object>} input
+ * @param {Array<object>} outputMessages One output message for each choice.
+ * @param {McpToolLink} [link]
+ * @returns {Evaluation[]}
+ */
+function createChatCompletionsOutputEvaluations (input, outputMessages, link) {
+  return outputMessages.map(message => {
+    if (!link) return { messages: [...input, message] }
+
+    const servers = new EvaluationServers(undefined, link)
+    // The input first, so that the servers are numbered in the order of the conversation.
+    const referencedInput = referenceChatMessages(input, servers)
+    const output = referenceChatMessages([message], servers)
+    return createEvaluation([...referencedInput, ...output], servers)
+  })
+}
+
+/**
  * Converts OpenAI Responses API input/output items to OpenAI chat-style messages.
  *
  * @param {string|Array<object>|undefined} items
  * @param {string} defaultRole
- * @param {HostedServers} [servers] The servers that MCP tool calls reference, when MCP is enabled.
+ * @param {EvaluationServers} [servers] The servers that MCP tool calls reference, when MCP is enabled.
  * @returns {Array<object>}
  */
 function convertOpenAIResponseItemsToMessages (items, defaultRole, servers) {
@@ -247,7 +398,7 @@ function convertOpenAIResponsePromptToMessages (prompt) {
  * Extracts OpenAI input messages from a `responses.create` call.
  *
  * @param {object} callArgs - First argument passed to the wrapped method
- * @param {HostedServers} [servers] The servers that MCP tool calls reference, when MCP is enabled.
+ * @param {EvaluationServers} [servers] The servers that MCP tool calls reference, when MCP is enabled.
  * @returns {Array<object>|undefined}
  */
 function getResponsesInputMessages (callArgs, servers) {
@@ -286,7 +437,7 @@ function mergeInstructionsWithContent (instructions, content) {
  * Extracts OpenAI output messages from a `responses.create` parsed body.
  *
  * @param {object} body - Parsed response body
- * @param {HostedServers} [servers] The servers that MCP tool calls reference, when MCP is enabled.
+ * @param {EvaluationServers} [servers] The servers that MCP tool calls reference, when MCP is enabled.
  * @returns {Array<object>}
  */
 function getResponsesOutputMessages (body, servers) {
@@ -351,10 +502,11 @@ function getStreamedChatCompletionsOutputMessages (chunks) {
  *
  * @param {object|undefined} request The request body that the SDK sends, undefined when unknown.
  * @param {boolean} mcpEnabled Whether to identify the MCP servers of MCP tool calls.
+ * @param {McpToolLink} [link] The listed MCP tools that the function tools of the request link to.
  * @returns {ResponsesRequest}
  */
-function captureResponsesRequest (request, mcpEnabled) {
-  const servers = mcpEnabled ? new HostedServers(collectHostedServers(request?.tools)) : undefined
+function captureResponsesRequest (request, mcpEnabled, link) {
+  const servers = mcpEnabled ? new EvaluationServers(collectHostedServers(request?.tools), link) : undefined
   const messages = getResponsesInputMessages(request, servers) ?? []
   return { messages, servers }
 }
@@ -396,7 +548,7 @@ function getStreamedResponsesOutputEvaluation (request, chunks) {
 
 /**
  * @param {Array<object>} messages
- * @param {HostedServers|undefined} servers
+ * @param {EvaluationServers|undefined} servers
  * @returns {Evaluation}
  */
 function createEvaluation (messages, servers) {
@@ -430,7 +582,7 @@ function openAIResponsePromptVariableToMessageContent (value) {
  *
  * @param {object} item
  * @param {string} defaultRole
- * @param {HostedServers} [servers]
+ * @param {EvaluationServers} [servers]
  * @returns {object|Array<object>|undefined}
  */
 function openAIResponseItemToMessage (item, defaultRole, servers) {
@@ -451,12 +603,12 @@ function openAIResponseItemToMessage (item, defaultRole, servers) {
  * Converts a Responses API tool-call item to one or more chat-style messages.
  *
  * @param {object} item
- * @param {HostedServers} [servers]
+ * @param {EvaluationServers} [servers]
  * @returns {object|Array<object>}
  */
 function openAIResponseToolCallToMessages (item, servers) {
   const toolCallId = item.call_id ?? item.id ?? item.name ?? item.type
-  const toolCall = {
+  let toolCall = {
     id: toolCallId,
     function: {
       name: item.name ?? item.server_label ?? item.type,
@@ -464,8 +616,10 @@ function openAIResponseToolCallToMessages (item, servers) {
     },
   }
   if (servers && item.type === 'mcp_call') {
-    const serverId = servers.reference(item.server_label, item.name)
+    const serverId = servers.referenceHosted(item.server_label, item.name)
     if (serverId) toolCall.mcp = { server_id: serverId }
+  } else if (servers && item.type === 'function_call') {
+    toolCall = servers.referenceClient(toolCall) ?? toolCall
   }
   const message = { role: 'assistant', tool_calls: [toolCall] }
 
@@ -571,7 +725,9 @@ function openAIResponseFileContentPart (part) {
 
 module.exports = {
   normalizeOpenAIChatMessages,
+  getChatCompletionsInputEvaluation,
   getChatCompletionsInputMessages,
+  getChatCompletionsOutputEvaluations,
   getChatCompletionsOutputMessages,
   convertOpenAIResponseItemsToMessages,
   convertOpenAIResponsePromptToMessages,
@@ -580,6 +736,7 @@ module.exports = {
   getResponsesInputMessages,
   getResponsesOutputEvaluation,
   getResponsesOutputMessages,
+  getStreamedChatCompletionsOutputEvaluations,
   getStreamedChatCompletionsOutputMessages,
   getStreamedResponsesOutputEvaluation,
   openAIResponseContentToMessageContent,
