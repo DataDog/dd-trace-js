@@ -75,7 +75,7 @@
       "optionalDependencies": {
         "@datadog/libdatadog": "^0.21.0",
         "@datadog/libdatadog-extras": "^0.21.0",
-        "@datadog/native-appsec": "12.0.0",
+        "@datadog/native-appsec": "12.0.2",
         "@datadog/native-iast-taint-tracking": "4.2.2",
         "@datadog/native-metrics": "4.0.0",
         "@datadog/pprof": "5.21.0",
@@ -150,7 +150,7 @@
 
     "@datadog/libdatadog-wasm": ["@datadog/libdatadog-wasm@0.21.0", "", {}, "sha512-2wg5naOV+X7wyCNBJ/mRxE56fK22iz4ZwehzA/dSzuBO4/daNaVM6UgudRjkgXA9Pp0zEYcxmv4e1tNApQAEng=="],
 
-    "@datadog/native-appsec": ["@datadog/native-appsec@12.0.0", "", { "dependencies": { "node-gyp-build": "^3.9.0" } }, "sha512-VEu5sMZhJCBBEZ+DRJhQJLy5+iUX406/MjoskQ7eo1odAD0PR4b/CiHlWUyi+zoQwRJe4+2oy/7+Cobf9iM65Q=="],
+    "@datadog/native-appsec": ["@datadog/native-appsec@12.0.2", "", { "dependencies": { "node-gyp-build": "^3.9.0" } }, "sha512-UdM/8bs7ar3JDkJ/La/QVeMvHynjb+cVgTNc1DWDrw0GBF34pPEZ64743F+JXpW0kr8uEVrHHEANLi0xoLvx8g=="],
 
     "@datadog/native-iast-taint-tracking": ["@datadog/native-iast-taint-tracking@4.2.2", "", { "dependencies": { "node-gyp-build": "^3.9.0" } }, "sha512-8IQYS8y/OGDG5facHkBwDezGD1MoOdj7YmL1b3Wvhya11T8qrDPmLcptiBGv14OJfhPn4OqW2Q/0m01eZaErjQ=="],
 
