@@ -145,7 +145,7 @@ module.exports = class Plugin {
    * @param {unknown} error Error object or sentinel value.
    */
   addError (error) {
-    const store = legacyStorage.getStore()
+    const store = legacyStorage.getActivation()
 
     if (!store || !store.span) return
 

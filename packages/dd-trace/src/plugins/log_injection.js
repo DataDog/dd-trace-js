@@ -15,7 +15,7 @@ const legacyStorage = storage('legacy')
  */
 function buildLogHolder (tracer) {
   const logHolder = {}
-  tracer.inject(legacyStorage.getStore()?.span, LOG, logHolder)
+  tracer.inject(legacyStorage.getActivation()?.span, LOG, logHolder)
   return logHolder.dd ? logHolder : undefined
 }
 
