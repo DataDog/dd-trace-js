@@ -2319,6 +2319,7 @@ class CypressPlugin {
           repositoryRoot: this.repositoryRoot,
           isTestIsolationEnabled: this.isTestIsolationEnabled,
           isDynamicAtrEnabled: this.isDynamicAtrEnabled,
+          shouldCollectCoverage: this.isCodeCoverageEnabled || this.isCoverageReportUploadEnabled,
           isTextTerminal,
           rumFlushWaitMillis: this.rumFlushWaitMillis,
           rumTestExecutionIdCookieName: RUM_TEST_EXECUTION_ID_COOKIE_NAME,

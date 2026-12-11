@@ -666,6 +666,13 @@
         "default": null
       }
     ],
+    "DD_AZURE_SUBSCRIPTION_ID": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
     "DD_BUNDLER_INJECT_GIT_METADATA": [
       {
         "implementation": "A",
@@ -696,6 +703,14 @@
         "implementation": "A",
         "type": "string",
         "default": null,
+        "namespace": "testOptimization"
+      }
+    ],
+    "DD_CIVISIBILITY_CODE_COVERAGE_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "true",
         "namespace": "testOptimization"
       }
     ],
