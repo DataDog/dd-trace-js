@@ -19,9 +19,16 @@ const {
 const { getNumFromKnownTests } = require('../../plugins/util/test')
 const request = require('../requests/request')
 const { createApiRequestRoute } = require('../requests/route')
-const { buildCacheKey, writeToCache, withCache } = require('../requests/fs-cache')
+const {
+  buildCacheKey,
+  getApiRequestCacheScope,
+  isCacheEnabled,
+  writeToCache,
+  withCache,
+} = require('../requests/fs-cache')
 const { validateKnownTestsResponse } = require('../test-optimization-http-cache-schema')
 
+const KNOWN_TESTS_PATH = '/api/v2/ci/libraries/tests'
 const MAX_KNOWN_TESTS_PAGES = 10_000
 
 /**
@@ -96,32 +103,69 @@ function parseKnownTestsResponse (rawJson, options = {}) {
   return tests
 }
 
-function getKnownTests ({
-  url,
-  isEvpProxy,
-  evpProxyPrefix,
-  isGzipCompatible,
-  env,
-  service,
-  repositoryUrl,
-  sha,
-  osVersion,
-  osPlatform,
-  osArchitecture,
-  runtimeName,
-  runtimeVersion,
-  custom,
-}, done) {
-  const cacheKey = buildCacheKey('known-tests', [
-    sha, service, env, repositoryUrl, osPlatform, osVersion, osArchitecture,
-    runtimeName, runtimeVersion, custom,
+/**
+ * Builds the cross-process filesystem cache key for the known tests request.
+ *
+ * @param {object} params
+ */
+function buildKnownTestsCacheKey (params) {
+  const {
+    url,
+    isEvpProxy,
+    evpProxyPrefix,
+    env,
+    service,
+    repositoryUrl,
+    sha,
+    osVersion,
+    osPlatform,
+    osArchitecture,
+    runtimeName,
+    runtimeVersion,
+    custom,
+  } = params
+  return buildCacheKey('known-tests', [
+    ...getApiRequestCacheScope({ url, isEvpProxy, evpProxyPrefix }),
+    sha,
+    service,
+    env,
+    repositoryUrl,
+    osPlatform,
+    osVersion,
+    osArchitecture,
+    runtimeName,
+    runtimeVersion,
+    custom,
   ])
+}
+
+function getKnownTests (params, done) {
+  const {
+    url,
+    isEvpProxy,
+    evpProxyPrefix,
+    isGzipCompatible,
+    env,
+    service,
+    repositoryUrl,
+    sha,
+    osVersion,
+    osPlatform,
+    osArchitecture,
+    runtimeName,
+    runtimeVersion,
+    custom,
+  } = params
+  const route = createApiRequestRoute(getConfig(), { url, path: KNOWN_TESTS_PATH, isEvpProxy, evpProxyPrefix })
+  if (!route) {
+    return done(new Error('Known tests were not fetched because Datadog API key is not defined.'))
+  }
+
+  const cacheKey = isCacheEnabled() ? buildKnownTestsCacheKey(params) : null
 
   withCache(cacheKey, (activeCacheKey, cb) => {
     fetchFromApi({
-      url,
-      isEvpProxy,
-      evpProxyPrefix,
+      route,
       isGzipCompatible,
       env,
       service,
@@ -143,9 +187,7 @@ function getKnownTests ({
  * result to cache on success.
  *
  * @param {object} params
- * @param {string} params.url
- * @param {boolean} params.isEvpProxy
- * @param {string} params.evpProxyPrefix
+ * @param {import('../requests/route').ApiRequestRoute} params.route
  * @param {boolean} params.isGzipCompatible
  * @param {string} params.env
  * @param {string} params.service
@@ -161,9 +203,7 @@ function getKnownTests ({
  * @param {Function} done
  */
 function fetchFromApi ({
-  url,
-  isEvpProxy,
-  evpProxyPrefix,
+  route,
   isGzipCompatible,
   env,
   service,
@@ -177,12 +217,6 @@ function fetchFromApi ({
   custom,
   cacheKey,
 }, done) {
-  const path = '/api/v2/ci/libraries/tests'
-  const route = createApiRequestRoute(getConfig(), { url, path, isEvpProxy, evpProxyPrefix })
-  if (!route) {
-    return done(new Error('Known tests were not fetched because Datadog API key is not defined.'))
-  }
-
   const options = {
     ...route,
     method: 'POST',
@@ -297,4 +331,4 @@ function fetchFromApi ({
   fetchPage(null)
 }
 
-module.exports = { getKnownTests, parseKnownTestsResponse }
+module.exports = { buildKnownTestsCacheKey, getKnownTests, parseKnownTestsResponse }

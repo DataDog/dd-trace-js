@@ -2831,6 +2831,22 @@ function buildFileLevelModifiedFiles (changedFiles) {
 }
 
 /**
+ * Validates that a filesystem-cached modified-files payload maps filenames to line-number arrays.
+ *
+ * @param {unknown} data
+ */
+function isValidCachedModifiedFiles (data) {
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return false
+  for (const lines of Object.values(data)) {
+    if (!Array.isArray(lines)) return false
+    for (const line of lines) {
+      if (!Number.isSafeInteger(line) || line < 0) return false
+    }
+  }
+  return true
+}
+
+/**
  * Resolves modified files for impacted tests detection using async Git commands,
  * shortcut paths for merge commits and default-branch tips, granularity-aware diffs,
  * and optional cross-process filesystem caching.
@@ -3128,7 +3144,7 @@ async function getModifiedFilesForCheckout ({
     }, (err, modifiedFiles) => {
       if (err) return reject(err)
       resolve(modifiedFiles)
-    })
+    }, undefined, isValidCachedModifiedFiles)
   })
 }
 

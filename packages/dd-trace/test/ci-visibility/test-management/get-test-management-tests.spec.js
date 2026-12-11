@@ -10,12 +10,12 @@ const nock = require('nock')
 require('../../setup/core')
 
 const {
+  buildTestManagementCacheKey,
   getTestManagementTests,
   parseTestManagementTestsResponse,
 } = require('../../../src/ci-visibility/test-management/get-test-management-tests')
 const getConfig = require('../../../src/config')
 const {
-  buildCacheKey,
   getCachePath,
   getLockPath,
 } = require('../../../src/ci-visibility/requests/fs-cache')
@@ -54,10 +54,7 @@ const TEST_MGMT_RESPONSE = {
 }
 
 function cacheKeyForParams (params) {
-  const effectiveSha = params.commitHeadSha || params.sha
-  const parts = [effectiveSha, params.repositoryUrl, params.branch]
-  if (params.testManagementModule !== undefined) parts.push(params.testManagementModule)
-  return buildCacheKey('test-mgmt', parts)
+  return buildTestManagementCacheKey(params)
 }
 
 function cleanup (params) {
@@ -178,6 +175,10 @@ describe('get-test-management-tests', () => {
     ['an array', []],
     ['non-object module', { jest: 'invalid' }],
     ['non-object suites', { jest: { suites: [] } }],
+    ['null test entry', { jest: { suites: { 'suite1.spec.js': { tests: { 'test one': null } } } } }],
+    ['non-object test properties', {
+      jest: { suites: { 'suite1.spec.js': { tests: { 'test one': { properties: null } } } } },
+    }],
   ]) {
     it(`treats invalid cached test management tests (${label}) as a miss and falls back to the API`, (done) => {
       const key = cacheKeyForParams(DEFAULT_PARAMS)
@@ -199,6 +200,62 @@ describe('get-test-management-tests', () => {
       })
     })
   }
+
+  it('isolates cached test management tests by URL, API key, commit message, and rejects missing API key', (done) => {
+    const scope1 = nock(BASE_URL)
+      .post('/api/v2/test/libraries/test-management/tests')
+      .reply(200, JSON.stringify(TEST_MGMT_RESPONSE))
+
+    getTestManagementTests(DEFAULT_PARAMS, (err) => {
+      assert.strictEqual(err, null)
+      assert.ok(scope1.isDone())
+
+      const otherMsgParams = { ...DEFAULT_PARAMS, commitMessage: 'different commit message' }
+      const msgScope = nock(BASE_URL)
+        .post('/api/v2/test/libraries/test-management/tests')
+        .reply(200, JSON.stringify({ data: { attributes: { modules: {} } } }))
+
+      getTestManagementTests(otherMsgParams, (err, msgTests) => {
+        assert.strictEqual(err, null)
+        assert.deepStrictEqual(msgTests, {})
+        assert.ok(msgScope.isDone())
+        cleanup(otherMsgParams)
+
+        const otherUrlParams = { ...DEFAULT_PARAMS, url: 'http://127.0.0.1:9126' }
+        const urlScope = nock(otherUrlParams.url)
+          .post('/api/v2/test/libraries/test-management/tests')
+          .reply(200, JSON.stringify({ data: { attributes: { modules: {} } } }))
+
+        getTestManagementTests(otherUrlParams, (err, urlTests) => {
+          assert.strictEqual(err, null)
+          assert.deepStrictEqual(urlTests, {})
+          assert.ok(urlScope.isDone())
+          cleanup(otherUrlParams)
+
+          getConfig().DD_API_KEY = 'other-api-key'
+          const otherKeyScope = nock(BASE_URL)
+            .post('/api/v2/test/libraries/test-management/tests')
+            .reply(200, JSON.stringify({ data: { attributes: { modules: {} } } }))
+
+          getTestManagementTests(DEFAULT_PARAMS, (err, keyTests) => {
+            assert.strictEqual(err, null)
+            assert.deepStrictEqual(keyTests, {})
+            assert.ok(otherKeyScope.isDone())
+            cleanup(DEFAULT_PARAMS)
+
+            getConfig().DD_API_KEY = undefined
+            getTestManagementTests(DEFAULT_PARAMS, (missingKeyErr) => {
+              assert.strictEqual(
+                missingKeyErr.message,
+                'Test management tests were not fetched because Datadog API key is not defined.'
+              )
+              done()
+            })
+          })
+        })
+      })
+    })
+  })
 })
 
 describe('parseTestManagementTestsResponse', () => {
