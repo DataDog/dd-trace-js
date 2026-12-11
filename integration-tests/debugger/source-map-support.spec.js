@@ -107,6 +107,43 @@ describe('Dynamic Instrumentation', function () {
       })
     })
 
+    describe('Percent-encoded source paths', function () {
+      const t = setup({
+        testApp: 'target-app/build/source-map-support/typescript.js',
+        testAppSource: 'target-app/source-map-support/typescript.ts',
+      })
+      const sourceFile = 'target-app/(group)/[id].ts'
+
+      before(async function () {
+        // Encode the source path the way Turbopack does for Next.js route groups and dynamic segments
+        const targetApp = join(sandboxCwd(), 'debugger', 'target-app')
+        const deployed = join(targetApp, 'build', 'source-map-support')
+        await cp(join(targetApp, 'source-map-support'), deployed, { recursive: true })
+        const sourceMapPath = join(deployed, 'typescript.js.map')
+        const sourceMap = JSON.parse(await readFile(sourceMapPath, 'utf8'))
+        sourceMap.sources = ['../../%28group%29/%5Bid%5D.ts']
+        await writeFile(sourceMapPath, JSON.stringify(sourceMap))
+      })
+
+      beforeEach(() => { t.triggerBreakpoint() })
+
+      it('should support source maps', function (done) {
+        const lines = [String(t.breakpoint.line)]
+
+        t.agent.on('debugger-input', ({ payload: [{ debugger: { snapshot: { probe: { location }, stack } } }] }) => {
+          assert.deepStrictEqual(location, { file: sourceFile, lines })
+
+          const topFrame = stack[0]
+          assert.match(topFrame.fileName, /\/target-app\/\(group\)\/\[id\]\.ts$/)
+          assert.strictEqual(topFrame.lineNumber, t.breakpoint.line)
+
+          done()
+        })
+
+        t.agent.addRemoteConfig(t.generateRemoteConfig({ where: { sourceFile, lines } }))
+      })
+    })
+
     // The source map for the bundled application contains a relative path in its `sources` array, which will fail this
     // test if not properly handled
     describe('Relative source paths', function () {
