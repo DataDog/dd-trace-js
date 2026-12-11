@@ -384,7 +384,6 @@ function fetchFromApi ({
 }
 
 module.exports = {
-  buildSkippableSuitesCacheKey,
   getSkippableSuites,
   logSkippableSuitesResponse,
   parseSkippableSuitesResponse,

@@ -253,7 +253,6 @@ function fetchFromApi ({
 }
 
 module.exports = {
-  buildTestManagementCacheKey,
   getNumFromTestManagementTests, // Exported for later use in the cache
   getTestManagementTests,
   parseTestManagementTestsResponse,

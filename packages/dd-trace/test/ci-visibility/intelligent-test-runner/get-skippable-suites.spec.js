@@ -10,15 +10,16 @@ const sinon = require('sinon')
 require('../../setup/core')
 
 const {
-  buildSkippableSuitesCacheKey,
   getSkippableSuites,
   parseSkippableSuitesResponse,
 } = require('../../../src/ci-visibility/intelligent-test-runner/get-skippable-suites')
-const getConfig = require('../../../src/config')
 const {
+  buildCacheKey,
+  getApiRequestCacheScope,
   getCachePath,
   getLockPath,
 } = require('../../../src/ci-visibility/requests/fs-cache')
+const getConfig = require('../../../src/config')
 const log = require('../../../src/log')
 
 const BASE_URL = 'http://localhost:8126'
@@ -118,7 +119,17 @@ const SKIPPABLE_RESPONSE_WITH_ALL_MISSING_LINE_COVERAGE = {
 }
 
 function cacheKeyForParams (params) {
-  return buildSkippableSuitesCacheKey(params)
+  return buildCacheKey('skippable', [
+    ...getApiRequestCacheScope({
+      url: params.url,
+      isEvpProxy: params.isEvpProxy,
+      evpProxyPrefix: params.evpProxyPrefix,
+    }),
+    params.sha, params.service, params.env, params.repositoryUrl,
+    params.osPlatform, params.osVersion, params.osArchitecture,
+    params.runtimeName, params.runtimeVersion, params.testLevel ?? 'suite', params.custom,
+    Boolean(params.isCoverageReportUploadEnabled && params.isLineCoverageSupported !== false),
+  ])
 }
 
 function cleanup (params) {
@@ -418,11 +429,22 @@ describe('get-skippable-suites', () => {
     })
   }
 
-  it('normalizes undefined and false coverage upload flags to the same cache key', () => {
-    assert.strictEqual(
-      buildSkippableSuitesCacheKey({ ...DEFAULT_PARAMS, isCoverageReportUploadEnabled: undefined }),
-      buildSkippableSuitesCacheKey({ ...DEFAULT_PARAMS, isCoverageReportUploadEnabled: false })
-    )
+  it('normalizes undefined and false coverage upload flags to the same cache entry', (done) => {
+    const scope = nock(BASE_URL)
+      .post('/api/v2/ci/tests/skippable')
+      .reply(200, JSON.stringify(SKIPPABLE_RESPONSE))
+
+    getSkippableSuites({ ...DEFAULT_PARAMS, isCoverageReportUploadEnabled: undefined }, (err, firstSuites) => {
+      assert.strictEqual(err, null)
+      assert.deepStrictEqual(firstSuites, ['suite1.spec.js', 'suite2.spec.js'])
+      assert.strictEqual(scope.isDone(), true)
+
+      getSkippableSuites({ ...DEFAULT_PARAMS, isCoverageReportUploadEnabled: false }, (secondErr, secondSuites) => {
+        assert.strictEqual(secondErr, null)
+        assert.deepStrictEqual(secondSuites, ['suite1.spec.js', 'suite2.spec.js'])
+        done()
+      })
+    })
   })
 
   it('isolates cached skippable suites by backend URL, API key, and rejects missing API key', (done) => {

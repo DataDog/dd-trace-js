@@ -11,15 +11,16 @@ const sinon = require('sinon')
 require('../../setup/core')
 
 const {
-  buildKnownTestsCacheKey,
   getKnownTests,
   parseKnownTestsResponse,
 } = require('../../../src/ci-visibility/early-flake-detection/get-known-tests')
-const getConfig = require('../../../src/config')
 const {
+  buildCacheKey,
+  getApiRequestCacheScope,
   getCachePath,
   getLockPath,
 } = require('../../../src/ci-visibility/requests/fs-cache')
+const getConfig = require('../../../src/config')
 
 const BASE_URL = 'http://localhost:8126'
 
@@ -62,7 +63,16 @@ const EMPTY_KNOWN_TESTS_RESPONSE = {
 }
 
 function cacheKeyForParams (params) {
-  return buildKnownTestsCacheKey(params)
+  return buildCacheKey('known-tests', [
+    ...getApiRequestCacheScope({
+      url: params.url,
+      isEvpProxy: params.isEvpProxy,
+      evpProxyPrefix: params.evpProxyPrefix,
+    }),
+    params.sha, params.service, params.env, params.repositoryUrl,
+    params.osPlatform, params.osVersion, params.osArchitecture,
+    params.runtimeName, params.runtimeVersion, params.custom,
+  ])
 }
 
 function cleanup (params) {

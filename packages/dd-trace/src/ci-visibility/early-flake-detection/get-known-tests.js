@@ -331,4 +331,4 @@ function fetchFromApi ({
   fetchPage(null)
 }
 
-module.exports = { buildKnownTestsCacheKey, getKnownTests, parseKnownTestsResponse }
+module.exports = { getKnownTests, parseKnownTestsResponse }

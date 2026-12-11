@@ -10,15 +10,16 @@ const nock = require('nock')
 require('../../setup/core')
 
 const {
-  buildTestManagementCacheKey,
+  buildCacheKey,
+  getApiRequestCacheScope,
+  getCachePath,
+  getLockPath,
+} = require('../../../src/ci-visibility/requests/fs-cache')
+const {
   getTestManagementTests,
   parseTestManagementTestsResponse,
 } = require('../../../src/ci-visibility/test-management/get-test-management-tests')
 const getConfig = require('../../../src/config')
-const {
-  getCachePath,
-  getLockPath,
-} = require('../../../src/ci-visibility/requests/fs-cache')
 
 const BASE_URL = 'http://localhost:8126'
 
@@ -54,7 +55,18 @@ const TEST_MGMT_RESPONSE = {
 }
 
 function cacheKeyForParams (params) {
-  return buildTestManagementCacheKey(params)
+  const effectiveSha = params.commitHeadSha || params.sha
+  const effectiveCommitMessage = params.commitHeadMessage || params.commitMessage
+  const parts = [
+    ...getApiRequestCacheScope({
+      url: params.url,
+      isEvpProxy: params.isEvpProxy,
+      evpProxyPrefix: params.evpProxyPrefix,
+    }),
+    effectiveSha, params.repositoryUrl, params.branch, effectiveCommitMessage,
+  ]
+  if (params.testManagementModule !== undefined) parts.push(params.testManagementModule)
+  return buildCacheKey('test-mgmt', parts)
 }
 
 function cleanup (params) {
