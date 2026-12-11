@@ -4,6 +4,7 @@ const { URL } = require('url')
 
 const ClientPlugin = require('../../dd-trace/src/plugins/client')
 const { storage } = require('../../datadog-core')
+const { createLegacyScope, forkLegacyMetadata, getLegacyMetadata } = require('../../datadog-core/src/legacy-scope')
 const tags = require('../../../ext/tags')
 const formats = require('../../../ext/formats')
 const HTTP_HEADERS = formats.HTTP_HEADERS
@@ -22,6 +23,7 @@ const { CLIENT_PORT_KEY, COMPONENT, ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = r
 const HTTP_STATUS_CODE = tags.HTTP_STATUS_CODE
 const HTTP_REQUEST_HEADERS = tags.HTTP_REQUEST_HEADERS
 const HTTP_RESPONSE_HEADERS = tags.HTTP_RESPONSE_HEADERS
+const legacyStorage = storage('legacy')
 // RFC 9110 `token`, the same header-name check Node.js and undici apply.
 const httpHeaderNameExpr = /^[0-9A-Za-z!#$%&'*+\-.^_`|~]+$/
 
@@ -31,7 +33,9 @@ class HttpClientPlugin extends ClientPlugin {
 
   bindStart (message) {
     const { args, http = {} } = message
-    const store = storage('legacy').getStore()
+    // Fetch and Undici write metadata directly to the returned store.
+    const managed = this.constructor === HttpClientPlugin
+    const store = managed ? legacyStorage.getActivation() : legacyStorage.getStore()
     const options = args.options
     const agent = options.agent || options._defaultAgent || http.globalAgent || {}
     const protocol = options.protocol || agent.protocol || 'http:'
@@ -103,14 +107,21 @@ class HttpClientPlugin extends ClientPlugin {
         allowed &&
         !isAwsSdkRequest(store?.span, options.headers['amz-sdk-invocation-id'])
       ) {
-        dataStreamsContext = setHttpClientCheckpoint(this.tracer, span, store?.dataStreamsContext, options.headers)
+        const metadata = managed ? getLegacyMetadata(store) : store
+        dataStreamsContext = setHttpClientCheckpoint(this.tracer, span, metadata?.dataStreamsContext, options.headers)
       }
     }
 
     message.span = span
     message.parentStore = store
-    message.currentStore = { ...store, span }
-    if (dataStreamsContext) message.currentStore.dataStreamsContext = dataStreamsContext
+    if (managed) {
+      message.currentStore = dataStreamsContext
+        ? forkLegacyMetadata(store, 'dataStreamsContext', dataStreamsContext, span)
+        : createLegacyScope(store, span)
+    } else {
+      message.currentStore = { ...store, span }
+      if (dataStreamsContext) message.currentStore.dataStreamsContext = dataStreamsContext
+    }
 
     return message.currentStore
   }
