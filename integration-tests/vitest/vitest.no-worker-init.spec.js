@@ -1022,6 +1022,72 @@ describe('vitest no-worker init instrumentation selection', () => {
       assert.strictEqual(testSuiteFinishes[0].status, 'skip')
       assert.strictEqual(testSuiteFinishes[1].status, 'pass')
     })
+
+    it('isolates retry history across programmatic runs and nested executions', () => {
+      const ctx = getNoWorkerReporterContext()
+      const testAttemptRetries = []
+      const onTestStart = context => testAttemptRetries.push(context.isRetry)
+      testStartCh.subscribe(onTestStart)
+
+      try {
+        configureNoWorkerReporter(ctx)
+        const reporter = ctx.reporters[0]
+        const toTestModule = file => ({ id: file.id, moduleId: file.filepath, task: file })
+
+        // Run 1: onTestModuleEnd runs before onTaskUpdate with two retry events in the same batch.
+        const firstRun = createReporterTestFile(2, [new Error('attempt 1'), new Error('attempt 2')])
+        const firstModule = toTestModule(firstRun.file)
+        reporter.onTestRunStart()
+        reporter.onTestModuleStart(firstModule)
+        reporter.onTestCaseResult({ task: firstRun.task })
+        reporter.onTestModuleEnd(firstModule)
+        reporter.onTaskUpdate(
+          [[firstRun.task.id, firstRun.task.result, firstRun.task.meta]],
+          [[firstRun.task.id, 'test-retried'], [firstRun.task.id, 'test-retried']]
+        )
+        reporter.onTestRunEnd()
+
+        // Run 2: same spec passes on its first attempt without onWatcherRerun.
+        const secondRun = createReporterTestFile()
+        const secondModule = toTestModule(secondRun.file)
+        reporter.onTestRunStart()
+        reporter.onTestModuleStart(secondModule)
+        reporter.onTestCaseResult({ task: secondRun.task })
+        reporter.onTestModuleEnd(secondModule)
+        reporter.onTestRunEnd()
+
+        // Nested run inside an outer run with active retry state.
+        const outerRun = createReporterTestFile(1, [new Error('outer attempt 1')])
+        const outerModule = toTestModule(outerRun.file)
+        const innerRun = createReporterTestFile()
+        const innerModule = toTestModule(innerRun.file)
+        reporter.onTestRunStart()
+        reporter.onTestModuleStart(outerModule)
+        reporter.onTaskUpdate(
+          [[outerRun.task.id, outerRun.task.result, outerRun.task.meta]],
+          [[outerRun.task.id, 'test-retried']]
+        )
+
+        reporter.onTestRunStart()
+        reporter.onTestModuleStart(innerModule)
+        reporter.onTestCaseResult({ task: innerRun.task })
+        reporter.onTestModuleEnd(innerModule)
+        reporter.onTestRunEnd()
+
+        reporter.onTestCaseResult({ task: outerRun.task })
+        reporter.onTestModuleEnd(outerModule)
+        reporter.onTestRunEnd()
+      } finally {
+        testStartCh.unsubscribe(onTestStart)
+      }
+
+      assert.deepStrictEqual(testAttemptRetries, [
+        false, true, true, // Run 1 (2 retries)
+        false, // Run 2 (no leaked retries)
+        false, // Nested inner run (isolated from outer)
+        false, true, // Outer run (preserved retry)
+      ])
+    })
   })
 
   describe('browser declaration plugin', () => {
@@ -1046,12 +1112,16 @@ describe('vitest no-worker init instrumentation selection', () => {
     for (const nodeOptions of [
       "--import=data:text/javascript,globalThis.annotationOption='ok'",
       '  --import "data:text/javascript,globalThis.annotationOption=\'ok\'"  ',
+      "--import=data:text/javascript,/*\t*/globalThis.annotationOption='ok'",
     ]) {
       it(`preserves ordinary worker NODE_OPTIONS verbatim: ${nodeOptions}`, () => {
         assert.strictEqual(runWithNodeOptions(nodeOptions), 'ok')
         const env = noWorkerInit.configureWorkerEnv({ NODE_OPTIONS: nodeOptions })
         assert.strictEqual(runWithNodeOptions(env.NODE_OPTIONS), 'ok')
         assert.strictEqual(env.NODE_OPTIONS, nodeOptions)
+        const noWorkerEnv = noWorkerInit.configureWorkerEnv({ NODE_OPTIONS: nodeOptions }, true)
+        assert.strictEqual(runWithNodeOptions(noWorkerEnv.NODE_OPTIONS), 'ok')
+        assert.strictEqual(noWorkerEnv.NODE_OPTIONS, nodeOptions)
       })
     }
 
@@ -1063,6 +1133,7 @@ describe('vitest no-worker init instrumentation selection', () => {
       ['quoted backslashes', `--import=${JSON.stringify(regexpImport)}`, 'ok'],
       ['UNC separators', `--import=${JSON.stringify(uncImport)}`, uncPath],
       ['quoted whitespace', "--import=\"data:text/javascript,globalThis.annotationOption=\n'ok'\"", 'ok'],
+      ['unquoted literal tab', "--import=data:text/javascript,/*\t*/globalThis.annotationOption='ok'", 'ok'],
     ]) {
       it(`preserves ${name} when stripping and restoring Datadog worker bootstraps`, () => {
         assert.strictEqual(runWithNodeOptions(userOptions), expected)

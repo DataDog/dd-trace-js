@@ -747,17 +747,49 @@ function isMainProcessSetupInvalidated (ctx, testSpecifications) {
   return false
 }
 
+function createMainProcessReporterRunState () {
+  return {
+    testSuiteContexts: new Map(),
+    finishedTestModules: new Set(),
+    finishedTaskIds: new Set(),
+    taskAttemptStatuses: new Map(),
+    tasksWithRecordedFinalAttempt: new Set(),
+  }
+}
+
 function createMainProcessReporter (reporterState) {
-  const testSuiteContexts = new Map()
-  const finishedTestModules = new Set()
-  const taskAttemptStatuses = new Map()
-  const tasksWithRecordedFinalAttempt = new Set()
+  let runState = createMainProcessReporterRunState()
+  const runStateStack = []
 
   return {
+    onTestRunStart () {
+      if (!isReporterActive()) return
+
+      runState = createMainProcessReporterRunState()
+      runStateStack.push(runState)
+    },
+
+    onTestRunEnd () {
+      if (runStateStack.length === 0) return
+
+      runStateStack.pop()
+      if (runStateStack.length > 0) {
+        runState = runStateStack.at(-1)
+      }
+    },
+
     onTestModuleStart (testModule) {
       if (!shouldReport(testModule)) return
 
-      finishedTestModules.delete(getTestModuleId(testModule))
+      runState.finishedTestModules.delete(getTestModuleId(testModule))
+      const testModuleTask = getTestModuleTask(testModule)
+      if (testModuleTask?.tasks) {
+        for (const task of getTypeTasks(testModuleTask.tasks)) {
+          runState.finishedTaskIds.delete(task.id)
+          runState.taskAttemptStatuses.delete(task.id)
+          runState.tasksWithRecordedFinalAttempt.delete(task.id)
+        }
+      }
       startTestSuite(testModule)
     },
 
@@ -778,14 +810,14 @@ function createMainProcessReporter (reporterState) {
       if (!isReporterActive() || !events) return
 
       for (const event of events) {
-        if (event[1] === 'test-retried') {
+        if (event[1] === 'test-retried' && !runState.finishedTaskIds.has(event[0])) {
           recordTaskAttemptStatus(event[0], 'fail', getTaskUpdateAttemptCount(event[0], packs))
         }
       }
     },
 
     onWatcherRerun () {
-      for (const testSuiteCtx of testSuiteContexts.values()) {
+      for (const testSuiteCtx of runState.testSuiteContexts.values()) {
         testSuiteFinishCh.publish({
           status: 'skip',
           deferFlush: true,
@@ -793,10 +825,11 @@ function createMainProcessReporter (reporterState) {
           ...testSuiteCtx.currentStore,
         })
       }
-      testSuiteContexts.clear()
-      finishedTestModules.clear()
-      taskAttemptStatuses.clear()
-      tasksWithRecordedFinalAttempt.clear()
+      runState.testSuiteContexts.clear()
+      runState.finishedTestModules.clear()
+      runState.finishedTaskIds.clear()
+      runState.taskAttemptStatuses.clear()
+      runState.tasksWithRecordedFinalAttempt.clear()
     },
 
     onFinished (files) {
@@ -804,7 +837,7 @@ function createMainProcessReporter (reporterState) {
 
       for (const file of files) {
         const testModule = createTestModuleFromFile(file)
-        if (shouldReport(testModule) && !finishedTestModules.has(file.id)) {
+        if (shouldReport(testModule) && !runState.finishedTestModules.has(file.id)) {
           reportTestModule(testModule)
         }
       }
@@ -821,14 +854,14 @@ function createMainProcessReporter (reporterState) {
   }
 
   function recordTaskAttemptStatus (taskId, status, attemptCount) {
-    let statuses = taskAttemptStatuses.get(taskId)
+    let statuses = runState.taskAttemptStatuses.get(taskId)
     if (!statuses) {
       statuses = []
-      taskAttemptStatuses.set(taskId, statuses)
+      runState.taskAttemptStatuses.set(taskId, statuses)
     }
     if (attemptCount !== undefined && statuses.length >= attemptCount) return
 
-    if (tasksWithRecordedFinalAttempt.has(taskId)) {
+    if (runState.tasksWithRecordedFinalAttempt.has(taskId)) {
       statuses.splice(-1, 0, status)
       return
     }
@@ -836,29 +869,30 @@ function createMainProcessReporter (reporterState) {
   }
 
   function recordFinalTaskAttemptResult (task) {
-    const statuses = taskAttemptStatuses.get(task.id)
+    const statuses = runState.taskAttemptStatuses.get(task.id)
     if (!statuses) return
 
     const attemptCount = getRepeatedAttemptCount(task, statuses)
     if (statuses.length < attemptCount) {
       statuses.push(getFinalRepeatedTaskStatus(task))
-      tasksWithRecordedFinalAttempt.add(task.id)
+      runState.tasksWithRecordedFinalAttempt.add(task.id)
     }
   }
 
   function reportTestModule (testModule) {
     const testModuleId = getTestModuleId(testModule)
     const testModuleTask = getTestModuleTask(testModule)
-    finishedTestModules.add(testModuleId)
-    const testSuiteCtx = testSuiteContexts.get(testModuleId) || startTestSuite(testModule)
+    runState.finishedTestModules.add(testModuleId)
+    const testSuiteCtx = runState.testSuiteContexts.get(testModuleId) || startTestSuite(testModule)
     const testTasks = getTypeTasks(testModuleTask.tasks)
     const testReports = []
     let testSuiteError
 
     for (const task of testTasks) {
       const testReport = getTestReport(task, testSuiteCtx.currentStore, testSuiteCtx.browserEnvironment)
-      taskAttemptStatuses.delete(task.id)
-      tasksWithRecordedFinalAttempt.delete(task.id)
+      runState.finishedTaskIds.add(task.id)
+      runState.taskAttemptStatuses.delete(task.id)
+      runState.tasksWithRecordedFinalAttempt.delete(task.id)
       testReports.push(testReport)
 
       for (const attempt of testReport.nonFinalAttempts) {
@@ -893,7 +927,7 @@ function createMainProcessReporter (reporterState) {
       onDone: noop,
       ...testSuiteCtx.currentStore,
     })
-    testSuiteContexts.delete(testModuleId)
+    runState.testSuiteContexts.delete(testModuleId)
   }
 
   function startTestSuite (testModule) {
@@ -918,7 +952,7 @@ function createMainProcessReporter (reporterState) {
       isVitestNoWorkerInitActive: true,
     }
     testSuiteStartCh.runStores(testSuiteCtx, () => {})
-    testSuiteContexts.set(testModuleId, testSuiteCtx)
+    runState.testSuiteContexts.set(testModuleId, testSuiteCtx)
     return testSuiteCtx
   }
 
@@ -970,7 +1004,7 @@ function createMainProcessReporter (reporterState) {
       })
     }
 
-    const attemptStatuses = taskAttemptStatuses.get(task.id)
+    const attemptStatuses = runState.taskAttemptStatuses.get(task.id)
     const retryCount = task.result?.retryCount || 0
     if (
       !testProperties.isAttemptToFix &&
@@ -1681,7 +1715,11 @@ function filterDatadogTestOptimizationTokens (tokens) {
 function removeDatadogTestOptimizationNodeOptions (nodeOptions) {
   if (!nodeOptions) return nodeOptions
 
-  return serializeNodeOptions(filterDatadogTestOptimizationTokens(splitNodeOptions(nodeOptions)))
+  const tokens = splitNodeOptions(nodeOptions)
+  const filteredTokens = filterDatadogTestOptimizationTokens(tokens)
+  if (filteredTokens.length === tokens.length) return nodeOptions
+
+  return serializeNodeOptions(filteredTokens)
 }
 
 /**
@@ -1850,7 +1888,8 @@ function splitNodeOptions (nodeOptions) {
       continue
     }
 
-    if (char === ' ' || char === '\n' || char === '\t') {
+    // Node's ParseNodeOptionsEnvVar splits unquoted arguments on ASCII space only.
+    if (char === ' ') {
       if (token) {
         tokens.push(token)
         token = ''
