@@ -378,9 +378,11 @@ The tool span gets a session ID from the first of these sources:
     get no `conversation_id` argument, and its results are not changed.
 4. Otherwise, the tracer uses a valid `conversation_id` that the agent sends back
     (`echoed`). With both built-in tool handlers active, the tracer can generate
-    a new ID (`generated`) for a call with no valid ID. The result gives the new
-    ID to the agent in an extra text block. For an object output schema, it
-    can also include the ID in `structuredContent` if a tool list for that server
+    a new ID (`generated`) for a call with no valid ID. If the latest tracked
+    list omitted the tool's conversation argument, generation requires cached
+    tracer telemetry in the call. The result gives the new ID to the agent in
+    an extra text block. For an object output schema, it can also include the ID
+    in `structuredContent` if a tool list for that server
     or stateless endpoint advertises the field. Once a server or endpoint serves
     an output schema without the field, the tracer uses text for new IDs for that
     tool. The tracer tracks up to 1,024 stateless HTTP URLs and up to 1,024 tools

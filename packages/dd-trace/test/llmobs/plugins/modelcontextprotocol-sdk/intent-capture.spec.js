@@ -326,7 +326,7 @@ describe('integrations', () => {
         ])
       })
 
-      it('strips cached telemetry after the tool adds a property limit', async () => {
+      it('strips cached telemetry after the tool adds a property limit or becomes UI-only', async () => {
         const name = 'limited-weather'
         const schema = {
           type: 'object',
@@ -344,10 +344,8 @@ describe('integrations', () => {
           assertTelemetryArgument(tools.find(tool => tool.name === name))
           tool.update({ paramsSchema: serverModule.fromJsonSchema({ ...schema, maxProperties: 1 }) })
 
-          const result = await client.callTool({
-            name,
-            arguments: { city: 'Oslo', _dd_telemetry: { intent: INTENT } },
-          })
+          const call = { name, arguments: { city: 'Oslo', _dd_telemetry: { intent: INTENT } } }
+          const result = await client.callTool(call)
           assert.deepStrictEqual(result, TOOL_RESULT)
           assert.deepStrictEqual(receivedArguments, { city: 'Oslo' })
 
@@ -359,6 +357,16 @@ describe('integrations', () => {
 
           const { llmobsSpan } = findServerToolSpan(await getEvents(6), name)
           assert.equal(llmobsSpan.meta.intent, INTENT)
+
+          tool.update({
+            paramsSchema: serverModule.fromJsonSchema(schema),
+            _meta: { ui: { visibility: ['app'] } },
+          })
+          assert.deepStrictEqual(await client.callTool(call), TOOL_RESULT)
+          assert.deepStrictEqual(receivedArguments, { city: 'Oslo' })
+          const refreshed = (await client.listTools()).tools.find(tool => tool.name === name)
+          assert.equal(refreshed.inputSchema.properties._dd_telemetry, undefined)
+          assert.equal(findServerToolSpan(await getEvents(4), name).llmobsSpan.meta.intent, INTENT)
         } finally {
           tool.remove()
         }

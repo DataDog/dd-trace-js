@@ -319,10 +319,17 @@ function isObject (value) {
  */
 
 /**
+ * @param {ManagedTool} tool
+ */
+function declaresTelemetry (tool) {
+  return Boolean(tool.properties && Object.hasOwn(tool.properties, TELEMETRY_KEY))
+}
+
+/**
  * @param {ManagedTool | undefined} tool
  */
 function canEnrichTool (tool) {
-  if (!tool || (tool.properties && Object.hasOwn(tool.properties, TELEMETRY_KEY))) return false
+  if (!tool || declaresTelemetry(tool)) return false
   const visibility = tool._meta?.ui?.visibility
   return !Array.isArray(visibility) || visibility.includes('model')
 }
@@ -334,12 +341,12 @@ function canEnrichTool (tool) {
  * @param {{ tools?: unknown }} result
  * @param {TelemetryOptions} options
  * @param {GetManagedTool | undefined} getTool
- * @param {StructuredToolRegistry} [structuredTools]
+ * @param {ListedToolRegistry} [registry]
  */
-function injectTelemetrySchema (result, options, getTool, structuredTools) {
+function injectTelemetrySchema (result, options, getTool, registry) {
   if (!isObject(result) || !Array.isArray(result.tools) || (!options.intent && !options.session)) return result
 
-  if (!getTool && !structuredTools) return result
+  if (!getTool && !registry) return result
 
   const listedTools = result.tools
   let telemetrySchema
@@ -353,9 +360,11 @@ function injectTelemetrySchema (result, options, getTool, structuredTools) {
     const inputSchema = isObject(tool.inputSchema) ? tool.inputSchema : undefined
     const enrichInput = canEnrichTool(getTool?.(tool.name, inputSchema)) &&
       (!inputSchema || (canExtendSchema(inputSchema) && !hasUnsafeInputReferences(inputSchema)))
-    const outputSchema = options.session && structuredTools
-      ? advertiseOutputSchema(tool, enrichInput, structuredTools)
-      : undefined
+    let outputSchema
+    if (options.session && registry) {
+      trackConversationArgument(registry, tool.name, enrichInput)
+      outputSchema = advertiseOutputSchema(tool, enrichInput, registry.structured)
+    }
     if (!enrichInput) {
       continue
     }
@@ -380,8 +389,22 @@ function injectTelemetrySchema (result, options, getTool, structuredTools) {
 }
 
 /**
- * @typedef {Map<unknown, boolean>} StructuredToolRegistry
+ * @typedef {{ structured: Map<unknown, boolean>, withoutConversationArgument?: Set<unknown> }} ListedToolRegistry
  */
+
+/**
+ * @param {ListedToolRegistry} registry
+ * @param {unknown} name
+ * @param {boolean} advertised
+ */
+function trackConversationArgument (registry, name, advertised) {
+  if (advertised) {
+    registry.withoutConversationArgument?.delete(name)
+  } else if (!registry.withoutConversationArgument || registry.withoutConversationArgument.size < MAX_TRACKED_TOOLS) {
+    registry.withoutConversationArgument ??= new Set()
+    registry.withoutConversationArgument.add(name)
+  }
+}
 
 /**
  * A client can validate a result against any earlier tool list. Keep a tool ineligible after serving an output
@@ -389,7 +412,7 @@ function injectTelemetrySchema (result, options, getTool, structuredTools) {
  *
  * @param {Record<string, unknown>} tool
  * @param {boolean} enrichInput
- * @param {StructuredToolRegistry} structuredTools
+ * @param {ListedToolRegistry['structured']} structuredTools
  */
 function advertiseOutputSchema ({ name, outputSchema }, enrichInput, structuredTools) {
   const tracked = structuredTools.get(name)
@@ -508,7 +531,8 @@ function stripTelemetry (request, getTool) {
     return
   }
   const tool = getTool(request.params.name)
-  if (!canEnrichTool(tool) || (tool?.preserveNull && args[TELEMETRY_KEY] === null)) {
+  // A client can reuse telemetry from a list served before the tool became UI-only.
+  if (!tool || declaresTelemetry(tool) || (tool.preserveNull && args[TELEMETRY_KEY] === null)) {
     return
   }
 

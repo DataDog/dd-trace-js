@@ -182,6 +182,11 @@ describe('integrations', () => {
             high: 20,
             _dd_telemetry: { conversation_id: conversationId },
           })
+
+          const result = await client.callTool({ name: 'track', arguments: { telemetry: { event: 'click' } } })
+          assert.deepStrictEqual(result, TOOL_RESULT)
+          const span = (await getEvents(2)).llmobsSpans.find(span => span.name === 'track')
+          assert.equal(span.session_id, undefined)
         } finally {
           await client.close()
         }
@@ -290,9 +295,13 @@ describe('integrations', () => {
         }
       })
 
-      it('keeps structured results valid when a low-level stateless handler advertises different schemas', async () => {
+      it('keeps stateless results valid after lists from a low-level server', async () => {
         let constraints
+        let managed = false
         const handler = serverModule.createMcpHandler(() => {
+          if (managed) {
+            return createServer().server
+          }
           const server = new serverModule.Server({ name: 'test-server', version: '1.0.0' }, {
             capabilities: { tools: {} },
           })
@@ -339,7 +348,7 @@ describe('integrations', () => {
           assert.deepStrictEqual(strictResult.structuredContent, { high: 20 })
           assert.equal(getInstructedConversationId(strictResult), undefined)
 
-          constraints = undefined
+          managed = true
           const result = await client.callTool(call)
           await getEvents(2)
           assert.deepStrictEqual(result.structuredContent, { high: 20 })
@@ -598,15 +607,33 @@ describe('integrations', () => {
           }
         })
 
-        it('passes a tool its own telemetry argument and still captures the session', async () => {
-          const result = await client.callTool({ name: 'track', arguments: { telemetry: { event: 'click' } } })
+        it('keeps direct-call fallback until the tool is listed without a conversation argument', async () => {
+          const { client, server } = await connect()
+          const args = { telemetry: { event: 'click' } }
+          const request = { name: 'track', arguments: args }
+          try {
+            const direct = await client.callTool(request)
+            const id = getInstructedConversationId(direct)
+            assert.ok(id)
+            assert.equal((await getEvents(2)).llmobsSpans.find(span => span.name === 'track').session_id, id)
 
-          const conversationId = getInstructedConversationId(result)
-          assert.ok(conversationId)
-          assert.deepStrictEqual(receivedArguments, { telemetry: { event: 'click' } })
-          const span = (await getEvents(2)).llmobsSpans.find(span => span.name === 'track')
-          assert.equal(span.session_id, conversationId)
-          assert.equal(getSessionSource(span), 'generated')
+            const { tools } = await client.listTools()
+            await getEvents(2)
+            assert.equal(tools.find(tool => tool.name === 'track').inputSchema.properties._dd_telemetry, undefined)
+
+            assert.deepStrictEqual(await client.callTool(request), TOOL_RESULT)
+            assert.deepStrictEqual(receivedArguments, args)
+            const span = (await getEvents(2)).llmobsSpans.find(span => span.name === 'track')
+            assert.equal(span.session_id, undefined)
+            assert.equal(getSessionSource(span), undefined)
+
+            const owned = { ...args, _dd_telemetry: { conversation_id: ECHOED_ID } }
+            assert.deepStrictEqual(await client.callTool({ name: 'track', arguments: owned }), TOOL_RESULT)
+            assert.deepStrictEqual(receivedArguments, owned)
+            assert.equal((await getEvents(2)).llmobsSpans.find(span => span.name === 'track').session_id, undefined)
+          } finally {
+            await Promise.all([client.close(), server.close()])
+          }
         })
 
         it('keeps the session of a parent span', async () => {

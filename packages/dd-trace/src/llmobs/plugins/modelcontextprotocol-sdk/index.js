@@ -164,7 +164,7 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
       const listOptions = { ...options, session: enrichment && !sendsOwnId && !getTransportSessionId(ctx) }
       if (!getTool && !listOptions.session) return
       ctx.transformResult = result => injectTelemetrySchema(
-        result, listOptions, getTool, listOptions.session ? this.#getStructuredTools(ctx, true) : undefined
+        result, listOptions, getTool, listOptions.session ? this.#getListedTools(ctx, true) : undefined
       )
     } else {
       const stripped = getTool && stripTelemetry(ctx.request, getTool)
@@ -181,7 +181,7 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
    *   requestInfo?: { url?: URL } } }} ctx
    * @param {boolean} [create]
    */
-  #getStructuredTools ({ extra, server }, create = false) {
+  #getListedTools ({ extra, server }, create = false) {
     const request = extra?.http?.req ?? extra?.request
     const handler = request && this.#httpHandlers.getStore()
     const url = handler ? undefined : extra?.requestInfo?.url?.href ?? request?.url
@@ -203,7 +203,7 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     if (!tools && create) {
       // Clients can keep earlier schemas after the endpoint is evicted.
       if (url && this.#toolsByEndpoint.size >= MAX_HTTP_ENDPOINTS) return
-      tools = new Map()
+      tools = { structured: new Map() }
       registry.set(scope, tools)
     }
     return tools
@@ -245,8 +245,12 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     // changed their outputSchema, and would reject an undeclared structuredContent property
     const toolName = request?.params?.name
     const echoed = Boolean(conversationId && CONVERSATION_ID_PATTERN.test(conversationId))
-    const tools = stripped || !options.intent ? this.#getStructuredTools(ctx) : undefined
-    const wasAdvertised = tools?.get(toolName) === true
+    const listed = this.#getListedTools(ctx)
+    if (!stripped && listed?.withoutConversationArgument?.has(toolName)) {
+      return
+    }
+    const tools = listed?.structured
+    const wasAdvertised = (stripped || !options.intent) && tools?.get(toolName) === true
     const managedList = (!echoed || wasAdvertised) && Boolean(ctx.managedToolResolver(ctx.server, 'tools/list'))
     if (!echoed && !managedList) {
       return
