@@ -3,12 +3,12 @@
 const { channel } = require('dc-polyfill')
 
 const log = require('../../log')
-const { createClientServer, recordListedTools } = require('../mcp')
+const { createClientServer, recordListedTools } = require('../mcp-servers')
 
 const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
 
-/** @typedef {import('../mcp').ClientServer} ClientServer */
-/** @typedef {import('../mcp').TransportInfo} TransportInfo */
+/** @typedef {import('../mcp-servers').ClientServer} ClientServer */
+/** @typedef {import('../mcp-servers').TransportInfo} TransportInfo */
 
 /** @type {WeakMap<object, ClientServer|undefined>} */
 const serversByTransport = new WeakMap()

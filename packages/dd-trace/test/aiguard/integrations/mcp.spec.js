@@ -93,7 +93,7 @@ describe('AIGuard MCP integration', () => {
     const recordListedTools = sinon.stub().throws(new Error('unable to record'))
     mcp = proxyquire('../../../src/aiguard/integrations/mcp', {
       '../../log': log,
-      '../mcp': { ...require('../../../src/aiguard/mcp'), recordListedTools },
+      '../mcp-servers': { ...require('../../../src/aiguard/mcp-servers'), recordListedTools },
     })
     mcp.enable()
 
