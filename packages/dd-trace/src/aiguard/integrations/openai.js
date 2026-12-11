@@ -3,7 +3,7 @@
 const { channel } = require('dc-polyfill')
 
 const log = require('../../log')
-const { linkMcpTools } = require('../mcp')
+const { linkMcpTools } = require('../mcp-servers')
 const {
   captureResponsesRequest,
   getChatCompletionsInputEvaluation,
@@ -105,7 +105,7 @@ function getResponsesFunction (tool) {
  *
  * @param {object|undefined} request The request body that the SDK sends, undefined when unknown.
  * @param {(tool: object) => { name?: unknown, parameters?: unknown }|undefined} getFunction
- * @returns {import('../mcp').McpToolLink|undefined}
+ * @returns {import('../mcp-servers').McpToolLink|undefined}
  */
 function getMcpLink (request, getFunction) {
   return mcpEnabled ? linkMcpTools(request?.tools, getFunction) : undefined

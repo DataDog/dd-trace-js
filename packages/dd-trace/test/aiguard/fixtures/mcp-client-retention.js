@@ -7,7 +7,7 @@ const { setImmediate } = require('node:timers/promises')
 const { channel } = require('dc-polyfill')
 
 const mcpIntegration = require('../../../src/aiguard/integrations/mcp')
-const { linkMcpTools } = require('../../../src/aiguard/mcp')
+const { linkMcpTools } = require('../../../src/aiguard/mcp-servers')
 const { getChatCompletionsOutputEvaluations } = require('../../../src/aiguard/messages/openai')
 
 const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
