@@ -12,7 +12,6 @@ const { executeRequest } = require('./util')
 
 // Every value that AI Guard must never receive contains this marker. mcp-app.js uses the same value.
 const SECRET = 'SECRET-VALUE'
-const LOCAL_ID = /^dd_mcp_[0-9a-f]{32}$/
 // The URLs of the remote servers of mcp-app.js, without their query and fragment.
 const LOCAL_URLS = {
   sse: /^http:\/\/127\.0\.0\.1:\d+\/sse$/,
@@ -157,40 +156,11 @@ function useMcpApp (dependencies) {
       return harness.attributes().filter(evaluation => evaluation.mcp_servers)
     },
 
-    directCalls () {
-      return harness.attributes().filter(evaluation => evaluation.messages.some(message => {
-        return message.tool_calls?.some(toolCall => LOCAL_ID.test(toolCall.id))
-      }))
-    },
-
     assertNoSecrets () {
       const sent = JSON.stringify(api.requests)
       assert.ok(!sent.includes(SECRET), 'an evaluate request contains a secret')
       assert.ok(!sent.includes('handshake'), 'an evaluate request contains the initialize handshake name')
       assert.ok(!sent.includes('app-client'), 'an evaluate request contains the client name')
-    },
-
-    /**
-     * Asserts one direct callTool evaluation and returns its server entry.
-     *
-     * @param {object} evaluation
-     * @param {string} text
-     */
-    assertDirectCall (evaluation, text) {
-      const [message] = evaluation.messages
-      const toolCall = message.tool_calls[0]
-      assert.strictEqual(evaluation.messages.length, 1)
-      assert.match(toolCall.id, LOCAL_ID)
-      assert.deepStrictEqual(message, {
-        role: 'assistant',
-        tool_calls: [{
-          id: toolCall.id,
-          function: { name: 'write_file', arguments: JSON.stringify({ text }) },
-          mcp: { server_id: evaluation.mcp_servers[0].id },
-        }],
-      })
-      assert.strictEqual(evaluation.mcp_servers.length, 1)
-      return evaluation.mcp_servers[0]
     },
   }
 
@@ -223,7 +193,7 @@ function useMcpApp (dependencies) {
 }
 
 /**
- * Returns the server entry that a call of the mcp-app.js server of a transport kind must send. A
+ * Returns the server entry that a tool call of the mcp-app.js server of a transport kind must send. A
  * request with one server gives it the ID mcp_1.
  *
  * @param {string} transport
@@ -240,7 +210,6 @@ function expectedServer (transport, sent) {
 }
 
 module.exports = {
-  LOCAL_ID,
   LOCAL_URLS,
   SECRET,
   expectedServer,

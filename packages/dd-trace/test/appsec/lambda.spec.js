@@ -693,8 +693,16 @@ describe('AppSec Lambda handler', () => {
         assert.equal(requestData[addresses.HTTP_INCOMING_RESPONSE_BODY], undefined)
       })
 
-      it('should ignore a body over the 16MB cap', () => {
-        const responseBody = `{"payload":"${'a'.repeat(16 * 1024 * 1024)}"}`
+      it('should parse a body one byte under the 16 MiB cap', () => {
+        const payload = 'a'.repeat(16 * 1024 * 1024 - '{"payload":""}'.length - 1)
+        const requestData = invokeWithBody({ responseBody: JSON.stringify({ payload }) })
+
+        assert.deepStrictEqual(requestData[addresses.HTTP_INCOMING_RESPONSE_BODY], { payload })
+      })
+
+      it('should ignore a body exactly at the 16 MiB cap', () => {
+        const payload = 'a'.repeat(16 * 1024 * 1024 - '{"payload":""}'.length)
+        const responseBody = JSON.stringify({ payload })
 
         const requestData = invokeWithBody({ responseBody })
 

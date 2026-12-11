@@ -7,9 +7,8 @@ const { FILE_FALLBACK, IMAGE_FALLBACK, stringifyOrEmpty } = require('./utils')
  * @typedef {import('../mcp').ClientServer} ClientServer
  * @typedef {import('../mcp').McpToolLink} McpToolLink
  * @typedef {import('../../../../../index').aiguard.McpServer} McpServer
- * @typedef {{ messages: Array<object>, mcpServers?: McpServer[], onEvaluated?: () => void }} Evaluation
- *   The messages of one evaluation, with the MCP servers that their tool calls reference, and the
- *   marks to make when the evaluation completes without a block.
+ * @typedef {{ messages: Array<object>, mcpServers?: McpServer[] }} Evaluation The messages of one
+ *   evaluation, with the MCP servers that their tool calls reference.
  * @typedef {object} ResponsesRequest What the evaluations of a `responses.create` call read from its request.
  * @property {Array<object>} messages The input messages.
  * @property {EvaluationServers} [servers] The servers of the input MCP tool calls, when MCP is enabled.
@@ -54,8 +53,6 @@ class EvaluationServers {
    *   server label and the tool name of an MCP tool call, or the function name of a linked tool call.
    */
   #references = []
-  /** @type {Set<object>|undefined} The tool calls that reference a client-managed server. */
-  #clientCalls
 
   /**
    * @param {Map<string, ClientServer>} [serversByLabel] The hosted servers of the request, by label,
@@ -94,10 +91,7 @@ class EvaluationServers {
     const serverId = this.#referenceClientServer(toolCall.function.name)
     if (serverId === undefined) return
 
-    const referenced = { ...toolCall, mcp: { server_id: serverId } }
-    this.#clientCalls ??= new Set()
-    this.#clientCalls.add(referenced)
-    return referenced
+    return { ...toolCall, mcp: { server_id: serverId } }
   }
 
   /**
@@ -129,30 +123,6 @@ class EvaluationServers {
       }
     }
     return servers
-  }
-
-  /**
-   * Returns the callback that marks the client-managed MCP tool calls of an output, for an
-   * evaluation that completes without a block.
-   *
-   * @param {Array<object>} output The output messages of the evaluation.
-   * @returns {(() => void)|undefined} undefined when the output calls no client-managed server.
-   */
-  getOnEvaluated (output) {
-    const clientCalls = this.#clientCalls
-    if (!clientCalls) return
-
-    // Only referenceClient adds client calls, and it needs the link.
-    const link = /** @type {McpToolLink} */ (this.#link)
-
-    const toolCalls = []
-    for (const message of output) {
-      if (!Array.isArray(message.tool_calls)) continue
-      for (const toolCall of message.tool_calls) {
-        if (clientCalls.has(toolCall)) toolCalls.push(toolCall)
-      }
-    }
-    return toolCalls.length ? () => link.mark(toolCalls) : undefined
   }
 
   /**
@@ -378,7 +348,7 @@ function createChatCompletionsOutputEvaluations (input, outputMessages, link) {
     // The input first, so that the servers are numbered in the order of the conversation.
     const referencedInput = referenceChatMessages(input, servers)
     const output = referenceChatMessages([message], servers)
-    return createEvaluation([...referencedInput, ...output], servers, output)
+    return createEvaluation([...referencedInput, ...output], servers)
   })
 }
 
@@ -562,7 +532,7 @@ function getResponsesOutputEvaluation ({ messages, servers }, response) {
   // The input calls first, so that the servers are numbered in the order of the conversation.
   const outputServers = servers?.fork()
   const output = getResponsesOutputMessages(response, outputServers)
-  return output.length ? createEvaluation([...messages, ...output], outputServers, output) : undefined
+  return output.length ? createEvaluation([...messages, ...output], outputServers) : undefined
 }
 
 /**
@@ -579,16 +549,11 @@ function getStreamedResponsesOutputEvaluation (request, chunks) {
 /**
  * @param {Array<object>} messages
  * @param {EvaluationServers|undefined} servers
- * @param {Array<object>} [output] The output messages, whose client-managed MCP tool calls get marks
- *   when the evaluation completes without a block.
  * @returns {Evaluation}
  */
-function createEvaluation (messages, servers, output) {
+function createEvaluation (messages, servers) {
   const mcpServers = servers?.list()
-  if (!mcpServers) return { messages }
-
-  const onEvaluated = output && /** @type {EvaluationServers} */ (servers).getOnEvaluated(output)
-  return onEvaluated ? { messages, mcpServers, onEvaluated } : { messages, mcpServers }
+  return mcpServers ? { messages, mcpServers } : { messages }
 }
 
 /**

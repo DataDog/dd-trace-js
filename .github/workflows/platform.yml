@@ -56,9 +56,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/node/active-lts
       - uses: ./.github/actions/install
+        with:
+          prepare-tracer-config: 'false'
       - run: FILENAME=$(npm pack --silent --pack-destination /tmp) && mv "/tmp/$FILENAME" /tmp/dd-trace.tgz
       - run: mkdir -p /tmp/app
-      - run: npm i -g pnpm
+      - run: |
+          PNPM_VERSION=$(node -p "require('./packages/dd-trace/test/plugins/versions/package.json').dependencies.pnpm")
+          npm i -g "pnpm@$PNPM_VERSION"
         if: matrix.manager.name == 'pnpm'
       - name: Install packed package
         shell: bash
@@ -77,6 +81,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/node/active-lts
       - uses: ./.github/actions/install
+        with:
+          prepare-tracer-config: 'false'
       - run: mkdir npm bun
       - run: FILENAME=$(npm pack --silent) && tar -zxf "$FILENAME" -C npm
       - run: ./node_modules/.bin/bun pm pack --gzip-level 0 --filename bun.tgz && tar -zxf bun.tgz -C bun

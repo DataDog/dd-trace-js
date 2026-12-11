@@ -1,9 +1,5 @@
 'use strict'
 
-const { isDeepStrictEqual } = require('node:util')
-
-const { storage } = require('../../../datadog-core')
-
 /**
  * @typedef {import('../../../../index').aiguard.McpServer} McpServer
  */
@@ -23,20 +19,13 @@ const { storage } = require('../../../datadog-core')
 
 /**
  * @typedef {object} ListedTool
- * @property {number} connectionId The ID of the client connection that listed the tool.
  * @property {ClientServer} server The server of the client, without ID and tools.
  * @property {string} originalName
  */
 
 /**
- * @typedef {object} Mark
- * @property {number} connectionId The ID of the client connection of the listed tool.
- * @property {string} name The original MCP tool name.
- * @property {unknown} args The parsed JSON arguments of the model tool call.
- */
-
-/**
- * @typedef {{ context: () => { _trace: { started: unknown[] } } }} TraceSpan
+ * @typedef {Map<string, ListedTool>} McpToolLink The client-managed MCP tools of one model request, by
+ *   model-visible name.
  */
 
 // The WHATWG URL Standard parses the host of these schemes as a domain or an IP address.
@@ -61,25 +50,9 @@ const PACKAGE_ID = /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(@[a-z0-9][a-
 const PYTHON = /^python(\d+(\.\d+)?)?$/
 const PYTHON_MODULE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/
 
-// A trace keeps a small number of marks. When the limit is reached, the oldest mark goes first and
-// its tool call gets its own check.
-const MAX_MARKS_PER_TRACE = 64
-
 /** @type {WeakMap<object, ListedTool>} */
 const toolsBySchema = new WeakMap()
 let hasListedTools = false
-
-/** @type {WeakMap<object, Mark[]>} */
-const marksByTrace = new WeakMap()
-
-// A transport is one connection to one server. A client can close its connection and connect to
-// another server, so a mark of one transport must not skip the check of another transport.
-// Records keep a small ID of the transport and not the transport itself. An application can keep
-// listed schemas or traces for a long time, and a closed connection must not stay in memory because
-// of them.
-/** @type {WeakMap<object, number>} */
-const connectionIds = new WeakMap()
-let lastConnectionId = 0
 
 /**
  * Returns the URL of a remote server that is safe to send: the scheme, the host, the port when it
@@ -337,63 +310,22 @@ class RequestServers {
 }
 
 /**
- * Returns the connection ID of a transport, and makes one for a new transport.
- *
- * @param {object} transport
- */
-function getConnectionId (transport) {
-  let id = connectionIds.get(transport)
-  if (id === undefined) {
-    id = ++lastConnectionId
-    connectionIds.set(transport, id)
-  }
-  return id
-}
-
-/**
  * Records the input schema of each listed tool, so that a model request can link a function tool
  * to its MCP server by schema identity.
  *
- * @param {object} transport The transport of the connection that listed the tools.
  * @param {ClientServer|undefined} server
  * @param {unknown} tools
  */
-function recordListedTools (transport, server, tools) {
+function recordListedTools (server, tools) {
   if (!server || !Array.isArray(tools)) return
 
-  const connectionId = getConnectionId(transport)
   for (const tool of tools) {
     const schema = tool?.inputSchema
     if (schema === null || typeof schema !== 'object' || typeof tool.name !== 'string') continue
 
-    toolsBySchema.set(schema, { connectionId, server, originalName: tool.name })
+    toolsBySchema.set(schema, { server, originalName: tool.name })
     hasListedTools = true
   }
-}
-
-/**
- * Returns the local trace of the active span.
- *
- * @returns {object|undefined}
- */
-function activeTrace () {
-  const span = /** @type {TraceSpan|undefined} */ (storage('legacy').getStore()?.span)
-  return span?.context()._trace
-}
-
-/**
- * Returns the local trace that a later callTool of a model request shares, or undefined when there
- * is no outer operation. A model request span at the root of its trace has no outer operation.
- *
- * @param {{ tracingContext?: { currentStore?: { span?: TraceSpan } } }} interceptCtx
- * @returns {object|undefined}
- */
-function getRequestTrace (interceptCtx) {
-  const requestSpan = interceptCtx?.tracingContext?.currentStore?.span
-  if (!requestSpan) return activeTrace()
-
-  const trace = requestSpan.context()._trace
-  return trace.started[0] === requestSpan ? undefined : trace
 }
 
 /**
@@ -402,12 +334,12 @@ function getRequestTrace (interceptCtx) {
  *
  * @param {unknown} requestTools
  * @param {(tool: object) => { name?: unknown, parameters?: unknown }|undefined} getFunction
- * @param {object} interceptCtx
- * @returns {McpToolLink|undefined} undefined when no tool links, or when no outer trace exists.
+ * @returns {McpToolLink|undefined} undefined when no tool links.
  */
-function linkMcpTools (requestTools, getFunction, interceptCtx) {
+function linkMcpTools (requestTools, getFunction) {
   if (!hasListedTools || !Array.isArray(requestTools)) return
 
+  /** @type {McpToolLink|undefined} */
   let tools
   for (const requestTool of requestTools) {
     const fn = requestTool && getFunction(requestTool)
@@ -417,103 +349,11 @@ function linkMcpTools (requestTools, getFunction, interceptCtx) {
       tools.set(fn.name, listed)
     }
   }
-  if (!tools) return
-
-  const trace = getRequestTrace(interceptCtx)
-  return trace ? new McpToolLink(tools, trace) : undefined
-}
-
-/**
- * @param {object} trace
- * @param {Mark} mark
- */
-function addMark (trace, mark) {
-  let marks = marksByTrace.get(trace)
-  if (!marks) {
-    marks = []
-    marksByTrace.set(trace, marks)
-  }
-  if (marks.length >= MAX_MARKS_PER_TRACE) marks.shift()
-  marks.push(mark)
-}
-
-/**
- * Removes the mark of a tool call that a model response evaluation already checked. It returns
- * true when a mark matched. A mark matches only a call on the connection that listed the tool, with
- * deeply equal arguments. Validation can change the key order of the arguments before callTool, and
- * deep equality does not depend on it.
- *
- * @param {object|undefined} trace The local trace of the active span.
- * @param {object} transport The transport of the call.
- * @param {string} name The original MCP tool name.
- * @param {unknown} args The arguments that the evaluation of the call checks.
- */
-function consumeMark (trace, transport, name, args) {
-  const marks = trace && marksByTrace.get(trace)
-  if (!marks) return false
-  const connectionId = connectionIds.get(transport)
-
-  for (let i = 0; i < marks.length; i++) {
-    const mark = marks[i]
-    if (mark.connectionId === connectionId && mark.name === name && isDeepStrictEqual(mark.args, args)) {
-      marks.splice(i, 1)
-      return true
-    }
-  }
-  return false
-}
-
-/**
- * The client-managed MCP tools of one model request, by model-visible name.
- */
-class McpToolLink {
-  #tools
-  #trace
-
-  /**
-   * @param {Map<string, ListedTool>} tools
-   * @param {object} trace The local trace that keeps the marks of the request.
-   */
-  constructor (tools, trace) {
-    this.#tools = tools
-    this.#trace = trace
-  }
-
-  /**
-   * @param {unknown} functionName The name of the function that the model calls.
-   * @returns {ListedTool|undefined} undefined when the function is not a listed MCP tool.
-   */
-  get (functionName) {
-    return this.#tools.get(/** @type {string} */ (functionName))
-  }
-
-  /**
-   * Marks the MCP tool calls of a model output that an evaluation checked. A later callTool on the
-   * same connection, with the same tool and arguments in the same trace, then skips its own check.
-   *
-   * @param {Array<{ function: { name: string, arguments: string } }>} toolCalls The tool calls of
-   *   linked tools.
-   */
-  mark (toolCalls) {
-    for (const toolCall of toolCalls) {
-      const listed = /** @type {ListedTool} */ (this.#tools.get(toolCall.function.name))
-      let args
-      try {
-        args = JSON.parse(toolCall.function.arguments)
-      } catch {
-        // A call with arguments that are not JSON gets its own check.
-        continue
-      }
-      addMark(this.#trace, { connectionId: listed.connectionId, name: listed.originalName, args })
-    }
-  }
+  return tools
 }
 
 module.exports = {
-  McpToolLink,
   RequestServers,
-  activeTrace,
-  consumeMark,
   createClientServer,
   createProviderServer,
   linkMcpTools,

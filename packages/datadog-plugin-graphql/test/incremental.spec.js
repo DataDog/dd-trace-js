@@ -18,27 +18,29 @@ const { expectedSchema } = require('./naming')
 
 const execFileAsync = promisify(execFile)
 
-for (const format of ['cjs', 'esm']) {
-  it(`checks GraphQL.js 17 native execution in a fresh ${format} process`, async () => {
-    const args = format === 'esm' ? ['--import', join(__dirname, '../../../register.mjs')] : []
-    args.push(
-      join(__dirname, '../../../scripts/mocha-run-file.js'),
-      join(__dirname, 'fixtures/native-execution.js')
-    )
-    try {
-      await execFileAsync(process.execPath, args, {
-        env: {
-          ...process.env,
-          DD_TRACE_STARTUP_LOGS: 'false',
-          GRAPHQL_NATIVE_TEST_FORMAT: format,
-          MOCHA_RUN_FILE_CONFIG: JSON.stringify({ reporter: 'dot' }),
-        },
-      })
-    } catch (error) {
-      throw new Error(error.stdout || error.message, { cause: error })
-    }
-  })
-}
+describe('GraphQL.js native execution', () => {
+  for (const format of ['cjs', 'esm']) {
+    it(`checks GraphQL.js 17 native execution in a fresh ${format} process`, async () => {
+      const args = format === 'esm' ? ['--import', join(__dirname, '../../../register.mjs')] : []
+      args.push(
+        join(__dirname, '../../../scripts/mocha-run-file.js'),
+        join(__dirname, 'fixtures/native-execution.js')
+      )
+      try {
+        await execFileAsync(process.execPath, args, {
+          env: {
+            ...process.env,
+            DD_TRACE_STARTUP_LOGS: 'false',
+            GRAPHQL_NATIVE_TEST_FORMAT: format,
+            MOCHA_RUN_FILE_CONFIG: JSON.stringify({ reporter: 'dot' }),
+          },
+        })
+      } catch (error) {
+        throw new Error(error.stdout || error.message, { cause: error })
+      }
+    })
+  }
+})
 
 describe('GraphQL incremental execution', () => {
   withVersions('graphql', '@graphql-tools/executor', '>=0.0.14', version => {

@@ -175,6 +175,18 @@ function formatKnuthRate (rate) {
 }
 
 /**
+ * @param {string} value
+ * @param {number} maxBytes The largest allowed UTF-8 byte length.
+ */
+function exceedsUtf8ByteLimit (value, maxBytes) {
+  // UTF-8 uses one to three bytes per UTF-16 code unit.
+  const length = value.length
+  if (length * 3 <= maxBytes) return false
+
+  return length > maxBytes || Buffer.byteLength(value, 'utf8') > maxBytes
+}
+
+/**
  * Truncates an oversized string without retaining its original backing store.
  *
  * @param {string} value
@@ -198,6 +210,7 @@ module.exports = {
     calculateDDBasePath(typeof __dirname === 'string' ? __dirname : undefined),
   normalizePluginEnvName,
   formatKnuthRate,
+  exceedsUtf8ByteLimit,
   truncateString,
   typedArrayLength,
 }

@@ -14,7 +14,7 @@ let isEnabled = false
  * @param {boolean} block
  * @param {boolean} analyzeStreamResponses
  * @param {string[]} [disabledIntegrations] The integration names that have no automatic evaluation.
- * @param {boolean} [mcpEnabled] Whether to identify the MCP servers of MCP tool calls and check MCP SDK tool calls.
+ * @param {boolean} [mcpEnabled] Whether to identify the MCP servers of the tool calls that the integrations evaluate.
  */
 function enable (aiguard, block, analyzeStreamResponses, disabledIntegrations = [], mcpEnabled) {
   if (isEnabled) return
@@ -22,7 +22,8 @@ function enable (aiguard, block, analyzeStreamResponses, disabledIntegrations = 
   if (!disabledIntegrations.includes('anthropic')) anthropic.enable(aiguard, block, analyzeStreamResponses)
   if (!disabledIntegrations.includes('openai')) openai.enable(aiguard, block, analyzeStreamResponses, mcpEnabled)
   if (!disabledIntegrations.includes('ai')) vercelAi.enable(aiguard, block, analyzeStreamResponses)
-  if (mcpEnabled && !disabledIntegrations.includes('mcp')) mcp.enable(aiguard, block)
+  // OpenAI is the only integration that links the listed tools for now.
+  if (mcpEnabled && !disabledIntegrations.includes('openai')) mcp.enable()
 
   isEnabled = true
 }

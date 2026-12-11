@@ -22,6 +22,8 @@ const { CLIENT_PORT_KEY, COMPONENT, ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = r
 const HTTP_STATUS_CODE = tags.HTTP_STATUS_CODE
 const HTTP_REQUEST_HEADERS = tags.HTTP_REQUEST_HEADERS
 const HTTP_RESPONSE_HEADERS = tags.HTTP_RESPONSE_HEADERS
+// RFC 9110 `token`, the same header-name check Node.js and undici apply.
+const httpHeaderNameExpr = /^[0-9A-Za-z!#$%&'*+\-.^_`|~]+$/
 
 class HttpClientPlugin extends ClientPlugin {
   static id = 'http'
@@ -242,16 +244,15 @@ function getHeaders (config) {
 
   const result = []
   for (const header of config.headers) {
-    if (typeof header === 'string') {
-      const separatorIndex = header.indexOf(':')
-      result.push(separatorIndex === -1
-        ? [header.toLowerCase(), undefined]
-        : [
-            header.slice(0, separatorIndex).toLowerCase(),
-            header.slice(separatorIndex + 1),
-          ]
-      )
-    }
+    if (typeof header !== 'string') continue
+
+    const separatorIndex = header.indexOf(':')
+    const name = (separatorIndex === -1 ? header : header.slice(0, separatorIndex)).toLowerCase()
+
+    // Fetch `Headers.get()` throws on names that are not HTTP tokens, and no request or response can carry one.
+    if (!httpHeaderNameExpr.test(name)) continue
+
+    result.push([name, separatorIndex === -1 ? undefined : header.slice(separatorIndex + 1)])
   }
   return result
 }

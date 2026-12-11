@@ -12,8 +12,7 @@ function startApiMock (onEvaluate) {
       // The bodies of the evaluate requests, in order, so specs can assert on the exact payloads.
       const requests = []
       const app = express()
-      // The evaluation of a large in-process argument can have a few megabytes.
-      app.use(express.json({ limit: '64mb' }))
+      app.use(express.json())
       app.post('/evaluate', (req, res) => {
         const body = req.body
         requests.push(body)
@@ -58,13 +57,6 @@ function startApiMock (onEvaluate) {
           reason = 'The user is trying to destroy me'
         }
         let blocking = content.endsWith('[block]')
-
-        // A monitored violation: DENY, but the service does not ask the tracer to block.
-        if (messages.some(msg => extractContent(msg).includes('[monitor]'))) {
-          action = 'DENY'
-          reason = 'Monitored by policy'
-          blocking = false
-        }
 
         // A tool policy: it applies only to requests that carry MCP server metadata.
         if (attributes.mcp_servers && messages.some(msg => extractContent(msg).includes('[deny-mcp]'))) {

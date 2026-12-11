@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict')
 const { describe, it } = require('mocha')
 
-const { consumeMark, createClientServer, linkMcpTools, recordListedTools } = require('../../../src/aiguard/mcp')
+const { createClientServer, linkMcpTools, recordListedTools } = require('../../../src/aiguard/mcp')
 const {
   normalizeOpenAIChatMessages,
   captureResponsesRequest,
@@ -22,15 +22,14 @@ const {
 /** @typedef {import('../../../src/aiguard/mcp').ClientServer} ClientServer */
 
 /**
- * Lists one MCP tool on a connection to a server.
+ * Lists one MCP tool of a server.
  *
  * @param {string} name
  * @param {ClientServer} server
- * @param {object} [transport] The transport of the connection, a new one by default.
  */
-function listTool (name, server, transport = {}) {
+function listTool (name, server) {
   const tool = { name, inputSchema: { type: 'object' } }
-  recordListedTools(transport, server, [tool])
+  recordListedTools(server, [tool])
   return tool
 }
 
@@ -45,20 +44,12 @@ function evaluateChatInput (request, link) {
 }
 
 /**
- * Links the function tools of a chat completions request inside an outer trace, and fails the test
- * when no tool links.
+ * Links the function tools of a request, and fails the test when no tool links.
  *
  * @param {Array<object>} tools
- * @param {{ started: object[] }} [trace] The local trace that keeps the marks.
  */
-function mustLink (tools, trace = { started: /** @type {object[]} */ ([]) }) {
-  const requestSpan = { context: () => ({ _trace: trace }) }
-  trace.started.push({ context: () => ({ _trace: trace }) }, requestSpan)
-  const link = linkMcpTools(
-    tools,
-    tool => tool.type === 'function' ? tool.function ?? tool : undefined,
-    { tracingContext: { currentStore: { span: requestSpan } } }
-  )
+function mustLink (tools) {
+  const link = linkMcpTools(tools, tool => tool.type === 'function' ? tool.function ?? tool : undefined)
   assert.ok(link)
   return link
 }
@@ -672,15 +663,12 @@ describe('aiguard/messages/openai', () => {
     })
 
     it('numbers the servers of each evaluation from mcp_1, in the order of the conversation', () => {
-      const searchTransport = {}
-      const readTransport = {}
-      const search = listTool('search', server, searchTransport)
-      const read = listTool('read', other, readTransport)
-      const trace = { started: [] }
+      const search = listTool('search', server)
+      const read = listTool('read', other)
       const link = mustLink([
         { type: 'function', function: { name: 'search', parameters: search.inputSchema } },
         { type: 'function', function: { name: 'read', parameters: read.inputSchema } },
-      ], trace)
+      ])
       const request = {
         messages: [
           { role: 'user', content: 'Find x' },
@@ -715,14 +703,6 @@ describe('aiguard/messages/openai', () => {
       assert.deepStrictEqual(ids, ['mcp_1', 'mcp_2', 'mcp_1'])
       // Each choice is its own evaluation, with the servers of its own conversation only.
       assert.deepStrictEqual(second.mcpServers, [{ id: 'mcp_1', ...other, tools: { read: 'read' } }])
-      assert.ok(!Object.hasOwn(second, 'onEvaluated'))
-      assert.ok(!Object.hasOwn(input, 'onEvaluated'))
-
-      // The callback marks the output tool calls only, not the call of the history.
-      first.onEvaluated?.()
-      assert.strictEqual(consumeMark(trace, searchTransport, 'search', {}), true)
-      assert.strictEqual(consumeMark(trace, readTransport, 'read', {}), true)
-      assert.strictEqual(consumeMark(trace, readTransport, 'read', {}), false)
     })
 
     for (const toolCall of [
@@ -740,13 +720,11 @@ describe('aiguard/messages/openai', () => {
     }
 
     it('numbers the hosted and the client-managed servers of one evaluation together', () => {
-      const transport = {}
-      const search = listTool('search', server, transport)
-      const trace = { started: [] }
+      const search = listTool('search', server)
       const link = mustLink([
         { type: 'function', name: 'search', parameters: search.inputSchema },
         { type: 'mcp', server_label: 'hosted', server_url: 'https://hosted.example.com/mcp' },
-      ], trace)
+      ])
       const request = {
         input: [
           { role: 'user', content: 'Find x' },
@@ -784,12 +762,6 @@ describe('aiguard/messages/openai', () => {
           tools: { search: 'search' },
         },
       ])
-
-      // The callback marks the function call of the output only.
-      evaluation.onEvaluated?.()
-      assert.strictEqual(consumeMark(trace, transport, 'search', { q: 'hosted' }), false)
-      assert.strictEqual(consumeMark(trace, transport, 'search', { q: 'old' }), false)
-      assert.strictEqual(consumeMark(trace, transport, 'search', { q: 'local' }), true)
     })
   })
 })

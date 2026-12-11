@@ -1680,15 +1680,12 @@ describe('AIGuard SDK', () => {
       mockRequest(allow)
       const search = { name: 'search', inputSchema: { type: 'object' } }
       const read = { name: 'read', inputSchema: { type: 'object' } }
-      recordListedTools({}, createClientServer({ type: 'sse', url: 'https://one.example.com/sse' }), [search])
-      recordListedTools({}, createClientServer({ type: 'stdio', command: '/usr/bin/uvx', args: ['pkg'] }), [read])
-      const trace = { started: [] }
-      const requestSpan = { context: () => ({ _trace: trace }) }
-      trace.started.push({ context: () => ({ _trace: trace }) }, requestSpan)
+      recordListedTools(createClientServer({ type: 'sse', url: 'https://one.example.com/sse' }), [search])
+      recordListedTools(createClientServer({ type: 'stdio', command: '/usr/bin/uvx', args: ['pkg'] }), [read])
       const link = linkMcpTools([
         { type: 'function', function: { name: 'one_search', parameters: search.inputSchema } },
         { type: 'function', function: { name: 'two_read', parameters: read.inputSchema } },
-      ], tool => tool.function, { tracingContext: { currentStore: { span: requestSpan } } })
+      ], tool => tool.function)
       assert.ok(link)
       const [linked] = getChatCompletionsOutputEvaluations([{ role: 'user', content: 'Find x' }], {
         choices: [{
@@ -1892,7 +1889,7 @@ describe('AIGuard SDK', () => {
 
     it('keeps trace even when auto-sampling would drop it', async () => {
       // Configure sampler to drop all traces (0% sample rate)
-      tracer._tracer._prioritySampler.configure('test', { sampleRate: 0 })
+      tracer._tracer._prioritySampler.configure('test', { DD_TRACE_SAMPLE_RATE: 0 })
 
       try {
         mockRequest({
