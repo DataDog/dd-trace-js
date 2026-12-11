@@ -58,21 +58,36 @@ const { setGenAiApmTags } = require('./gen-ai-tags')
 const telemetry = require('./telemetry')
 const LLMObsTagger = require('./tagger')
 
+// Spans whose user processor assigned `intent`. Existing processors cannot redact a field they do not know about.
+const assignedIntents = new WeakSet()
+
 class LLMObservabilitySpan {
+  /** @type {string | undefined} */
+  #intent
+
   /**
    * @param {string} kind span kind
+   * @param {string} [intent]
    */
-  constructor (kind) {
+  constructor (kind, intent) {
     this.input = []
     this.output = []
 
     /** @type {string} */
     this.kind = kind
 
-    /** @type {string | undefined} */
-    this.intent = undefined
+    this.#intent = intent
 
     this._tags = {}
+  }
+
+  get intent () {
+    return this.#intent
+  }
+
+  set intent (value) {
+    this.#intent = value
+    assignedIntents.add(this)
   }
 
   getTag (key) {
@@ -268,8 +283,7 @@ class LLMObsSpanProcessor {
       }
     }
 
-    const llmObsSpan = new LLMObservabilitySpan(spanKind)
-    if (mlObsTags[INTENT]) llmObsSpan.intent = mlObsTags[INTENT]
+    const llmObsSpan = new LLMObservabilitySpan(spanKind, mlObsTags[INTENT] || undefined)
     const isExperiment = spanKind === 'experiment'
     const hasExperimentInput = isExperiment && Object.hasOwn(mlObsTags, EXPERIMENT_INPUT)
     const hasExperimentOutput = isExperiment && Object.hasOwn(mlObsTags, EXPERIMENT_OUTPUT)
@@ -324,7 +338,10 @@ class LLMObsSpanProcessor {
     const processedSpan = this.#runProcessor(llmObsSpan)
     if (processedSpan === undefined) return null
 
-    if (typeof processedSpan.intent === 'string' && processedSpan.intent) meta.intent = processedSpan.intent
+    const { intent } = processedSpan
+    if (typeof intent === 'string' && intent && (!this.#userSpanProcessor || assignedIntents.has(processedSpan))) {
+      meta.intent = intent
+    }
 
     if (isExperiment) {
       const [processedInput] = processedSpan.input

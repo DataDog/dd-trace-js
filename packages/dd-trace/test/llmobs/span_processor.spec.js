@@ -473,44 +473,34 @@ describe('span processor', () => {
       assert.strictEqual(payload.meta.intent, 'Check the weather')
     })
 
-    it('passes the intent to a user processor and keeps it when unchanged', () => {
+    it('omits the intent when a user processor does not assign it', () => {
       let received
       processor.setUserSpanProcessor(span => {
         received = span.intent
+        span.input[0].content = '[redacted]'
         return span
       })
 
       const { meta } = processToolIntent()
       assert.strictEqual(received, 'Check the weather')
-      assert.strictEqual(meta.intent, 'Check the weather')
-    })
-
-    it('sends the intent that a user processor redacts', () => {
-      processor.setUserSpanProcessor(span => {
-        span.input[0].content = '[redacted]'
-        span.output[0].content = '[redacted]'
-        span.intent = '[redacted]'
-        return span
-      })
-
-      const { meta } = processToolIntent()
       assert.strictEqual(meta.input.value, '[redacted]')
-      assert.strictEqual(meta.output.value, '[redacted]')
-      assert.strictEqual(meta.intent, '[redacted]')
+      assert.strictEqual(Object.hasOwn(meta, 'intent'), false)
     })
 
-    for (const [how, remove] of [
-      ['deletes', span => { delete span.intent }],
-      ['sets to undefined', span => { span.intent = undefined }],
+    for (const [how, assign, expected] of [
+      ['keeps', span => { const { intent } = span; span.intent = intent }, 'Check the weather'],
+      ['redacts', span => { span.intent = '[redacted]' }, '[redacted]'],
+      ['sets to undefined', span => { span.intent = undefined }, undefined],
     ]) {
-      it(`omits the intent that a user processor ${how}`, () => {
+      it(`sends the intent that a user processor ${how}`, () => {
         processor.setUserSpanProcessor(span => {
-          remove(span)
+          assign(span)
           return span
         })
 
         const { meta } = processToolIntent()
-        assert.strictEqual(Object.hasOwn(meta, 'intent'), false)
+        assert.strictEqual(meta.intent, expected)
+        assert.strictEqual(Object.hasOwn(meta, 'intent'), expected !== undefined)
       })
     }
 
