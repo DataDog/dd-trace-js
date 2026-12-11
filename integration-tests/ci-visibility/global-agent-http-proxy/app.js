@@ -12,15 +12,22 @@ process.once('exit', () => {
   assert.strictEqual(completed, true, 'The exporter request did not complete')
 })
 
+const agentMode = process.env.TEST_AGENT_MODE === 'true'
+
 request(Buffer.from(''), {
-  url: new URL('https://intake.example/path'),
+  // Agentless requests go to the HTTPS intake with an API key; Agent mode requests go to the Agent over HTTP.
+  url: new URL(agentMode ? 'http://datadog-agent.example:8126' : 'https://intake.example'),
+  path: agentMode ? '/evp_proxy/v4/api/v2/citestcycle' : '/path',
   method: 'POST',
-  headers: {
-    'DD-API-KEY': 'test-api-key',
-  },
+  headers: agentMode ? {} : { 'DD-API-KEY': 'test-api-key' },
   retry: false,
-}, (error) => {
+}, (error, result, statusCode) => {
   completed = true
-  // The test proxy refuses the tunnel, so its status proves the request followed global-agent's route.
-  assert.strictEqual(error?.status, 502)
+  // The test proxy refuses tunnels and answers forwarded requests, so either outcome proves global-agent's route.
+  if (agentMode) {
+    assert.ifError(error)
+    assert.strictEqual(statusCode, 200)
+  } else {
+    assert.strictEqual(error?.status, 502)
+  }
 })

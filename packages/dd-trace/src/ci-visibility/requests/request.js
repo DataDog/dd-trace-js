@@ -13,7 +13,7 @@ const {
   singleJitteredDelay,
 } = require('../../exporters/common/retry')
 const { parseUrl } = require('../../exporters/common/url')
-const { getHttpsProxyAgent } = require('../../exporters/common/proxy')
+const { applyGlobalAgentHttpProxy, getHttpsProxyAgent } = require('../../exporters/common/proxy')
 const { getRateLimitResetDelay } = require('./rate-limit')
 
 const legacyStorage = storage('legacy')
@@ -60,13 +60,15 @@ function request (data, options, callback) {
   }
 
   const hasApiKey = headers['dd-api-key'] !== undefined || headers['DD-API-KEY'] !== undefined
-  if (hasApiKey && isSecure) {
-    try {
+  try {
+    if (hasApiKey && isSecure) {
       opts.agent = getHttpsProxyAgent(opts, opts.agent, true)
-    } catch (error) {
-      callback(error)
-      return
+    } else if (!isSecure) {
+      applyGlobalAgentHttpProxy(opts)
     }
+  } catch (error) {
+    callback(error)
+    return
   }
 
   let hasRetried = false

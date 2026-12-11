@@ -15,7 +15,7 @@ const { canSendApiKey, parseUrl } = require('./url')
 const docker = require('./docker')
 const { httpAgent, httpsAgent } = require('./agents')
 const { getHttpClient } = require('./http-clients')
-const { getHttpsProxyAgent } = require('./proxy')
+const { applyGlobalAgentHttpProxy, getHttpsProxyAgent } = require('./proxy')
 const {
   getMaxAttempts,
   getRetryDelay,
@@ -98,6 +98,7 @@ function prepareRequestOptions (options, contentLength) {
   connectionOptions.agent = hasApiKey && isSecure
     ? getHttpsProxyAgent(connectionOptions, directAgent, connectionOptions.bypassInterceptors)
     : directAgent
+  if (connectionOptions.bypassInterceptors && !isSecure) applyGlobalAgentHttpProxy(connectionOptions)
 
   return connectionOptions
 }

@@ -29,6 +29,19 @@ function getNoProxyRules (noProxy) {
 }
 
 /**
+ * @param {unknown} noProxy global-agent's NO_PROXY value
+ * @param {string} hostname
+ * @param {string} port
+ */
+function isExcludedByNoProxy (noProxy, hostname, port) {
+  if (!noProxy || typeof noProxy !== 'string') return false
+  for (const rule of getNoProxyRules(noProxy)) {
+    if ((rule.port === undefined || rule.port === port) && rule.hostname.test(hostname)) return true
+  }
+  return false
+}
+
+/**
  * Returns the proxy that global-agent routes an HTTPS target through, when global-agent is running.
  *
  * @param {string|URL|object} url
@@ -39,16 +52,44 @@ function getGlobalAgentProxyUrl (url) {
   const proxyUrl = controller?.HTTPS_PROXY ?? controller?.HTTP_PROXY
   if (!proxyUrl || typeof proxyUrl !== 'string') return
 
-  const noProxy = controller.NO_PROXY
-  if (noProxy && typeof noProxy === 'string') {
+  if (controller.NO_PROXY) {
     const target = typeof url === 'string' ? new URL(url) : url
     const hostname = target.hostname ?? target.host?.replace(/:\d*$/, '')
     const port = target.port === undefined ? '' : String(target.port)
-    for (const rule of getNoProxyRules(noProxy)) {
-      if ((rule.port === undefined || rule.port === port) && rule.hostname.test(hostname)) return
-    }
+    if (isExcludedByNoProxy(controller.NO_PROXY, hostname, port)) return
   }
   return proxyUrl
+}
+
+/**
+ * Routes a plain HTTP request through global-agent's HTTP proxy, as its patched functions do, when global-agent is
+ * running and its NO_PROXY rules do not exclude the target. The request then asks the proxy for the absolute URL.
+ *
+ * @param {{ protocol?: string, hostname?: string, host?: string, port?: string|number, path?: string,
+ *   socketPath?: string, headers: Record<string, unknown> }} options Request options, updated in place.
+ */
+function applyGlobalAgentHttpProxy (options) {
+  if (options.socketPath || options.protocol === 'https:') return
+
+  const controller = globalThis.GLOBAL_AGENT
+  const proxyUrl = controller?.HTTP_PROXY
+  if (!proxyUrl || typeof proxyUrl !== 'string') return
+
+  const hostname = options.hostname ?? options.host?.replace(/:\d*$/, '') ?? 'localhost'
+  const port = options.port === undefined || options.port === null ? '' : String(options.port)
+  if (isExcludedByNoProxy(controller.NO_PROXY, hostname, port)) return
+
+  const proxy = new URL(proxyUrl)
+  const authority = port ? `${hostname}:${port}` : hostname
+  options.path = `http://${authority}${options.path ?? '/'}`
+  options.headers.Host ??= authority
+  if (proxy.username) {
+    const credentials = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`
+    options.headers['Proxy-Authorization'] = `Basic ${Buffer.from(credentials).toString('base64')}`
+  }
+  options.hostname = proxy.hostname
+  options.port = proxy.port || '80'
+  delete options.host
 }
 
 /**
@@ -103,4 +144,4 @@ function getHttpsProxyAgent (url, directAgent, bypassInterceptors = false) {
   return agent
 }
 
-module.exports = { getHttpsProxyAgent }
+module.exports = { applyGlobalAgentHttpProxy, getHttpsProxyAgent }

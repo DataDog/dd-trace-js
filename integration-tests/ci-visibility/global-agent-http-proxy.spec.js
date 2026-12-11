@@ -11,6 +11,7 @@ describe('global-agent HTTP proxy compatibility', () => {
   let cwd
   let proxy
   let tunnels
+  let forwarded
 
   useSandbox(
     ['global-agent@4.1.8'],
@@ -20,7 +21,11 @@ describe('global-agent HTTP proxy compatibility', () => {
 
   before(async () => {
     cwd = sandboxCwd()
-    proxy = http.createServer((req, res) => res.writeHead(405).end())
+    proxy = http.createServer((req, res) => {
+      forwarded.push(`${req.method} ${req.url} host=${req.headers.host}`)
+      req.resume()
+      req.once('end', () => res.end('ok'))
+    })
     proxy.on('connect', (req, socket) => {
       tunnels.push(req.url)
       socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
@@ -31,6 +36,7 @@ describe('global-agent HTTP proxy compatibility', () => {
 
   beforeEach(() => {
     tunnels = []
+    forwarded = []
   })
 
   after(() => {
@@ -76,5 +82,13 @@ describe('global-agent HTTP proxy compatibility', () => {
     })
 
     assert.deepStrictEqual(tunnels, ['intake.example:443'])
+  })
+
+  it('sends Agent mode exporter requests through the global-agent HTTP proxy', async () => {
+    await runApp({ GLOBAL_AGENT_HTTP_PROXY: `http://127.0.0.1:${proxy.address().port}`, TEST_AGENT_MODE: 'true' })
+
+    assert.deepStrictEqual(forwarded, [
+      'POST http://datadog-agent.example:8126/evp_proxy/v4/api/v2/citestcycle host=datadog-agent.example:8126',
+    ])
   })
 })

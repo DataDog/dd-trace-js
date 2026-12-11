@@ -10,7 +10,7 @@ const sinon = require('sinon')
 
 require('../../setup/core')
 
-const { getHttpsProxyAgent } = require('../../../src/exporters/common/proxy')
+const { applyGlobalAgentHttpProxy, getHttpsProxyAgent } = require('../../../src/exporters/common/proxy')
 
 const httpsRequest = https.request
 const proxyEnvironmentNames = [
@@ -275,5 +275,90 @@ describe('HTTPS proxy agent selection', () => {
         assert.strictEqual(getProxyHref(agent), proxied ? 'http://http-proxy.example:8201/' : undefined)
       })
     }
+  })
+})
+
+describe('global-agent HTTP proxy routing', () => {
+  /**
+   * @param {object} [overrides]
+   * @returns {{ protocol?: string, hostname?: string, port?: string|number, path?: string, socketPath?: string,
+   *   headers: Record<string, unknown> }}
+   */
+  function getAgentOptions (overrides) {
+    return {
+      protocol: 'http:',
+      hostname: 'datadog-agent',
+      port: 8126,
+      path: '/evp_proxy/v4/api',
+      headers: {},
+      ...overrides,
+    }
+  }
+
+  beforeEach(() => {
+    globalThis.GLOBAL_AGENT = { HTTP_PROXY: 'http://proxy.example:8201', HTTPS_PROXY: null, NO_PROXY: null }
+  })
+
+  afterEach(() => {
+    delete globalThis.GLOBAL_AGENT
+  })
+
+  it('asks the HTTP proxy for the absolute URL of the target', () => {
+    const options = getAgentOptions()
+
+    applyGlobalAgentHttpProxy(options)
+
+    assert.deepStrictEqual(options, {
+      protocol: 'http:',
+      hostname: 'proxy.example',
+      port: '8201',
+      path: 'http://datadog-agent:8126/evp_proxy/v4/api',
+      headers: { Host: 'datadog-agent:8126' },
+    })
+  })
+
+  it('authenticates with the proxy credentials', () => {
+    globalThis.GLOBAL_AGENT.HTTP_PROXY = 'http://user:p%40ss@proxy.example'
+    const options = getAgentOptions()
+
+    applyGlobalAgentHttpProxy(options)
+
+    assert.strictEqual(options.port, '80')
+    assert.strictEqual(options.headers['Proxy-Authorization'], `Basic ${Buffer.from('user:p@ss').toString('base64')}`)
+  })
+
+  it('ignores the HTTPS proxy for HTTP targets, as global-agent does', () => {
+    globalThis.GLOBAL_AGENT = { HTTP_PROXY: null, HTTPS_PROXY: 'http://proxy.example:8202', NO_PROXY: null }
+    const options = getAgentOptions()
+
+    applyGlobalAgentHttpProxy(options)
+
+    assert.deepStrictEqual(options, getAgentOptions())
+  })
+
+  for (const [name, overrides, controller] of [
+    ['global-agent is not running', {}, null],
+    ['NO_PROXY excludes the target', {}, { HTTP_PROXY: 'http://proxy.example:8201', NO_PROXY: 'datadog-agent:8126' }],
+    ['the target is HTTPS', { protocol: 'https:' }, undefined],
+    ['the target is a Unix socket', { socketPath: '/var/run/datadog/apm.socket' }, undefined],
+  ]) {
+    it(`connects directly when ${name}`, () => {
+      if (controller === null) delete globalThis.GLOBAL_AGENT
+      else if (controller) globalThis.GLOBAL_AGENT = controller
+      const options = getAgentOptions(overrides)
+
+      applyGlobalAgentHttpProxy(options)
+
+      assert.deepStrictEqual(options, getAgentOptions(overrides))
+    })
+  }
+
+  it('proxies a target on a port that NO_PROXY does not exclude', () => {
+    globalThis.GLOBAL_AGENT.NO_PROXY = 'datadog-agent:8125'
+    const options = getAgentOptions()
+
+    applyGlobalAgentHttpProxy(options)
+
+    assert.strictEqual(options.hostname, 'proxy.example')
   })
 })
