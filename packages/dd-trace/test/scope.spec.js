@@ -185,6 +185,8 @@ describe('scope retention', () => {
     otel: 'releases finished OpenTelemetry spans in a timer chain',
     http: 'releases finished spans in an HTTP polling chain',
     'http-metadata': 'releases finished spans when an HTTP polling chain carries metadata',
+    http2: 'releases finished spans in an HTTP/2 polling chain',
+    'http2-metadata': 'releases finished spans when an HTTP/2 polling chain carries metadata',
     capture: 'preserves missing and empty creation scopes',
     live: 'preserves live metadata across scope reactivation',
     transitions: 'publishes scope entry and restoration for callbacks and errors',

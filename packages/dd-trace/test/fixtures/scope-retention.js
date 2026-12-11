@@ -35,6 +35,8 @@ if (scenario === 'capture') {
   checkMixedScope()
 } else if (scenario === 'http' || scenario === 'http-metadata') {
   checkHttpClientRetention(scenario === 'http-metadata')
+} else if (scenario === 'http2' || scenario === 'http2-metadata') {
+  checkHttp2ClientRetention(scenario === 'http2-metadata')
 } else {
   const hasMetadata = scenario === 'metadata' || scenario === 'rebind'
   if (hasMetadata) setDataStreamsContext(pathway)
@@ -65,10 +67,7 @@ if (scenario === 'capture') {
     } else {
       setImmediate(() => {
         assert.strictEqual(scope.active(), active)
-        const collectGarbage = /** @type {() => void} */ (global.gc)
-        collectGarbage()
-        const retained = [...sampled].filter(([, span]) => span.deref()).map(([tick]) => tick)
-        assert.deepStrictEqual(retained, [])
+        assertCollectedSpans(sampled)
       })
     }
   }
@@ -128,15 +127,78 @@ function checkHttpClientRetention (hasMetadata) {
 
   function checkRetainedSpans () {
     try {
-      const collectGarbage = /** @type {() => void} */ (global.gc)
-      collectGarbage()
-      const retained = [...sampled].filter(([, span]) => span.deref()).map(([tick]) => tick)
-      assert.deepStrictEqual(retained, [])
+      assertCollectedSpans(sampled)
     } finally {
       agent.destroy()
       server.close()
     }
   }
+}
+
+/**
+ * @param {Map<number, WeakRef<import('../../../../index').Span>>} sampled
+ */
+function assertCollectedSpans (sampled) {
+  const collectGarbage = /** @type {() => void} */ (global.gc)
+  collectGarbage()
+  const retained = [...sampled].filter(([, span]) => span.deref()).map(([tick]) => tick)
+  assert.deepStrictEqual(retained, [])
+}
+
+/** @param {boolean} hasMetadata */
+function checkHttp2ClientRetention (hasMetadata) {
+  tracer.use('http2', { server: false })
+
+  const http2 = require('node:http2')
+  const server = http2.createServer()
+  server.on('stream', stream => {
+    stream.respond({ ':status': 200 })
+    stream.end('ok')
+  })
+
+  server.listen(0, '127.0.0.1', () => {
+    const address = /** @type {import('node:net').AddressInfo} */ (server.address())
+    const session = http2.connect('http://127.0.0.1:' + address.port)
+    const sampled = new Map()
+    let ticks = 0
+
+    tracer.trace('poller', seed => {
+      const traceId = seed.context().toTraceId()
+      let previousId = seed.context().toSpanId()
+      if (hasMetadata) setDataStreamsContext(pathway)
+      poll()
+
+      function poll () {
+        const stream = session.request({ ':path': '/' })
+        stream.once('response', headers => {
+          assert.strictEqual(headers[':status'], 200)
+        })
+        stream.once('end', () => {
+          const active = scope.active()
+          assert.ok(active)
+          const context = active.context()
+          assert.strictEqual(context.toTraceId(), traceId)
+          assert.notStrictEqual(context.toSpanId(), previousId)
+          assert.strictEqual(getDataStreamsContext(), hasMetadata ? pathway : null)
+          previousId = context.toSpanId()
+
+          if (++ticks === 3 || ticks === 15 || ticks === 30) sampled.set(ticks, new WeakRef(active))
+          setImmediate(ticks === 40 ? checkRetainedSpans : poll)
+        })
+        stream.resume()
+        stream.end()
+      }
+    })
+
+    function checkRetainedSpans () {
+      try {
+        assertCollectedSpans(sampled)
+      } finally {
+        session.destroy()
+        server.close()
+      }
+    }
+  })
 }
 
 /**

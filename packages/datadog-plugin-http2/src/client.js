@@ -3,6 +3,7 @@
 const URL = require('url').URL
 
 const { storage } = require('../../datadog-core')
+const { createLegacyScope } = require('../../datadog-core/src/legacy-scope')
 const ClientPlugin = require('../../dd-trace/src/plugins/client')
 const tags = require('../../../ext/tags')
 const kinds = require('../../../ext/kinds')
@@ -48,7 +49,7 @@ class Http2ClientPlugin extends ClientPlugin {
       : base
     const otelUri = sessionDetails.hasAuth ? `${otelBase}${pathname}` : uri
 
-    const store = storage('legacy').getStore()
+    const store = storage('legacy').getActivation()
     const childOf = store && allowed ? store.span : null
     const meta = {
       [COMPONENT]: this.constructor.id,
@@ -87,7 +88,7 @@ class Http2ClientPlugin extends ClientPlugin {
     }
 
     message.parentStore = store
-    message.currentStore = { ...store, span }
+    message.currentStore = createLegacyScope(store, span)
 
     return message.currentStore
   }
