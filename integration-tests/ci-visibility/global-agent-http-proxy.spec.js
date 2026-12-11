@@ -64,6 +64,8 @@ describe('global-agent HTTP proxy compatibility', () => {
         no_proxy: '',
         npm_config_https_proxy: '',
         npm_config_proxy: '',
+        // Keep the tracer's own requests to the local Agent direct, so only the fixture's request reaches the proxy.
+        GLOBAL_AGENT_NO_PROXY: '127.0.0.1',
         ...env,
       },
     })
