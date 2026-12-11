@@ -90,7 +90,9 @@ describe('plugins/util/path-quantization', () => {
   describe('percent-decoding', () => {
     it('keeps a segment that is unremarkable once decoded', () => {
       assert.strictEqual(quantizePath('/%68ello/123'), '/hello/*')
+      assert.strictEqual(quantizePath('/user%2dsettings/123'), '/user-settings/*')
       assert.strictEqual(quantizePath('/v1/%41BC'), '/v1/ABC')
+      assert.strictEqual(quantizePath('/static/v2/%75sers/%76%31/photos//123/'), '/static/v2/users/v1/photos//*/')
     })
 
     // Decoding the whole path first would turn this into `/files/a/b`, inventing
@@ -104,12 +106,18 @@ describe('plugins/util/path-quantization', () => {
     it('replaces a segment that is still special once decoded', () => {
       assert.strictEqual(quantizePath('/search/hello%20world'), '/search/*')
       assert.strictEqual(quantizePath('/articles/caf%C3%A9'), '/articles/*')
+      assert.strictEqual(quantizePath('/users/%31%32%33'), '/users/*')
     })
 
-    it('emits invalid escapes verbatim instead of throwing', () => {
+    it('decodes later escapes after replacing a segment with an invalid prefix', () => {
+      assert.strictEqual(quantizePath('/api/v12x%41/%76%32/%68ealth'), '/api/*/v2/health')
+    })
+
+    it('replaces segments containing invalid escapes', () => {
       assert.strictEqual(quantizePath('/a%ZZb/users'), '/*/users')
       assert.strictEqual(quantizePath('/users/%'), '/users/*')
       assert.strictEqual(quantizePath('/users/%4'), '/users/*')
+      assert.strictEqual(quantizePath('/users/%2G/%41BC'), '/users/*/ABC')
     })
   })
 
@@ -131,6 +139,17 @@ describe('plugins/util/path-quantization', () => {
     it('uses the raw path from an absolute-form request target', () => {
       assert.strictEqual(clientResourceName('GET', 'HTTPS://[::1]:8443/files/a%2Fb', true), 'GET /files/*')
       assert.strictEqual(clientResourceName('GET', 'http://example.test', true), 'GET /')
+    })
+
+    it('omits IP authorities and replaces IP address segments', () => {
+      assert.strictEqual(clientResourceName('GET', 'http://192.0.2.1/ip/198.51.100.1', true), 'GET /ip/*')
+      assert.strictEqual(clientResourceName('GET', 'http://[2001:db8::1]/ip/2001:db8::2', true), 'GET /ip/*')
+      assert.strictEqual(clientResourceName('GET', '/ip/%5B2001%3Adb8%3A%3A2%5D', true), 'GET /ip/*')
+      assert.strictEqual(clientResourceName('CONNECT', '[2001:db8::1]:443', true), 'CONNECT')
+    })
+
+    it('quantizes the path of an extended CONNECT request', () => {
+      assert.strictEqual(clientResourceName('CONNECT', '/tunnel/123', true), 'CONNECT /tunnel/*')
     })
   })
 })

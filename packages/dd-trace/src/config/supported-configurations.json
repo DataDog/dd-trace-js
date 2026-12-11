@@ -3335,7 +3335,7 @@
         "implementation": "A",
         "type": "boolean",
         "default": "false",
-        "description": "Append a quantized request path to HTTP client span resource names, eg. `GET /users/*`."
+        "description": "Append a quantized request path to HTTP client span resource names, for example `GET /users/*`. OpenTelemetry HTTP semantics take precedence when active."
       }
     ],
     "DD_TRACE_HTTP_ENABLED": [

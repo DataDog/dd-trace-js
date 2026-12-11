@@ -1,6 +1,6 @@
 'use strict'
 
-const URL = require('url').URL
+const { URL } = require('node:url')
 
 const { storage } = require('../../datadog-core')
 const ClientPlugin = require('../../dd-trace/src/plugins/client')
@@ -17,6 +17,7 @@ const {
 const { getClientStatusValidator } = require('../../dd-trace/src/plugins/util/status-validator')
 const { buildClientHttpUrl, getQsObfuscator } = require('../../dd-trace/src/plugins/util/url')
 const { clientResourceName } = require('../../dd-trace/src/plugins/util/path-quantization')
+const { stripQueryAndFragment } = require('../../dd-trace/src/util')
 
 const HTTP_HEADERS = formats.HTTP_HEADERS
 const HTTP_STATUS_CODE = tags.HTTP_STATUS_CODE
@@ -27,7 +28,9 @@ const CLIENT = kinds.CLIENT
 
 const HTTP2_HEADER_METHOD = ':method'
 const HTTP2_HEADER_PATH = ':path'
+const HTTP2_HEADER_PROTOCOL = ':protocol'
 const HTTP2_HEADER_STATUS = ':status'
+const HTTP2_METHOD_CONNECT = 'CONNECT'
 const HTTP2_METHOD_GET = 'GET'
 
 class Http2ClientPlugin extends ClientPlugin {
@@ -38,19 +41,33 @@ class Http2ClientPlugin extends ClientPlugin {
     const { authority, options, headers = {} } = message
     const otelSemantics = this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED
     const sessionDetails = extractSessionDetails(authority, options, otelSemantics)
-    const path = headers[HTTP2_HEADER_PATH] || '/'
-    const pathname = path.split(/[?#]/, 1)[0]
-    const method = headers[HTTP2_HEADER_METHOD] || HTTP2_METHOD_GET
+    const requestHeaders = Array.isArray(headers) ? undefined : headers
+    const requestPath = requestHeaders?.[HTTP2_HEADER_PATH]
+    const observedPath = getHeaderText(requestPath)
+    const path = observedPath || '/'
+    const pathname = stripQueryAndFragment(path)
+    const requestMethod = requestHeaders?.[HTTP2_HEADER_METHOD]
+    const observedMethod = requestMethod === undefined ? HTTP2_METHOD_GET : getHeaderText(requestMethod)
+    const method = observedMethod ?? HTTP2_METHOD_GET
     const base = `${sessionDetails.protocol}//${sessionDetails.host}:${sessionDetails.port}`
-    const uri = `${base}${pathname}`
-    const allowed = this.config.filter(uri)
+    const filterUri = `${base}${pathname}`
+    const allowed = this.config.filter(filterUri)
+    const urlPath = path === '*' ? '/' : pathname
+    const uri = path === '*' ? `${base}/` : filterUri
     const otelBase = sessionDetails.hasAuth
       ? `${sessionDetails.protocol}//REDACTED:REDACTED@${sessionDetails.host}:${sessionDetails.port}`
       : base
-    const otelUri = sessionDetails.hasAuth ? `${otelBase}${pathname}` : uri
-    const resource = otelSemantics
-      ? otelHttpResourceName(method)
-      : clientResourceName(method, pathname, this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE)
+    const otelUri = sessionDetails.hasAuth ? `${otelBase}${urlPath}` : uri
+    let resource = method
+    if (otelSemantics) {
+      resource = otelHttpResourceName(method)
+    } else if (this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE && observedMethod !== undefined) {
+      const useDefaultPath = requestPath === undefined &&
+        (requestMethod !== HTTP2_METHOD_CONNECT || requestHeaders?.[HTTP2_HEADER_PROTOCOL] !== undefined)
+      if (observedPath || useDefaultPath) {
+        resource = clientResourceName(method, pathname, true)
+      }
+    }
 
     const store = storage('legacy').getStore()
     const childOf = store && allowed ? store.span : null
@@ -84,7 +101,8 @@ class Http2ClientPlugin extends ClientPlugin {
 
     addHeaderTags(span, headers, HTTP_REQUEST_HEADERS, this.config)
 
-    if (!hasAmazonSignature(headers, path)) {
+    // An opaque target could carry a signature in its query.
+    if ((requestPath === undefined || observedPath !== undefined) && !hasAmazonSignature(headers, path)) {
       this.tracer.inject(span, HTTP_HEADERS, headers)
     }
 
@@ -145,6 +163,21 @@ class Http2ClientPlugin extends ClientPlugin {
 }
 
 /**
+ * @param {import('node:http').OutgoingHttpHeader | undefined} headerValue
+ */
+function getHeaderText (headerValue) {
+  if (typeof headerValue === 'string') {
+    return headerValue
+  }
+  if (Array.isArray(headerValue) && headerValue.length === 1) {
+    headerValue = headerValue[0]
+  }
+  if (typeof headerValue === 'string' || typeof headerValue === 'number') {
+    return String(headerValue)
+  }
+}
+
+/**
  * @param {string | URL | import('node:http2').ClientSessionOptions} authority
  * @param {import('node:http2').SecureClientSessionOptions} options
  * @param {boolean} otelSemantics
@@ -175,12 +208,16 @@ function hasAmazonSignature (headers, path) {
   }
 
   if (headers) {
-    for (const [key, value] of Object.entries(headers)) {
+    for (const key of Object.keys(headers)) {
       const lowerCaseKey = key.toLowerCase()
-      if (lowerCaseKey === 'x-amz-signature' && value) {
+      if (lowerCaseKey === 'x-amz-signature' && headers[key]) {
         return true
       }
-      if (lowerCaseKey === 'authorization' && value) {
+      if (lowerCaseKey === 'authorization') {
+        const value = headers[key]
+        if (!value) {
+          continue
+        }
         const authorization = Array.isArray(value) ? value : [value]
         if (authorization.some((val) => val.startsWith('AWS4-HMAC-SHA256'))) {
           return true

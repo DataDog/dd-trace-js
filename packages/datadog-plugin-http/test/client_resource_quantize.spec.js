@@ -65,6 +65,19 @@ describe('Plugin', () => {
           })
         })
 
+        it('keeps server-wide OPTIONS distinct from a quantized path', async () => {
+          const port = await new Promise(resolve => {
+            appListener = server(resolve)
+          })
+
+          for (const [path, resource] of [['*', 'OPTIONS *'], ['/123', 'OPTIONS /*']]) {
+            const trace = agent.assertFirstTraceSpan({ resource })
+            const request = http.request({ hostname: 'localhost', port, method: 'OPTIONS', path }, res => res.resume())
+            request.end()
+            await Promise.all([trace, once(request, 'response')])
+          }
+        })
+
         it('quantizes the destination path of an absolute-form request target', async () => {
           const port = await new Promise(resolve => {
             appListener = server(resolve)

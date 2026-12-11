@@ -79,9 +79,14 @@ class UndiciPlugin extends HttpClientPlugin {
 
     const allowed = this.config.filter(uri)
     const otelSemantics = this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED
-    const resource = otelSemantics
-      ? otelHttpResourceName(method)
-      : clientResourceName(method, pathname, this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE)
+    let resource = method
+    if (otelSemantics) {
+      resource = otelHttpResourceName(method)
+    } else if (this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE &&
+      (method !== 'CONNECT' || request.method !== 'CONNECT' || request.upgrade === 'websocket')) {
+      // Undici matches CONNECT case-sensitively. In HTTP/2, only the 'websocket' upgrade uses extended CONNECT.
+      resource = clientResourceName(method, pathname, true)
+    }
     const childOf = store && allowed ? store.span : null
 
     const meta = {
