@@ -15,9 +15,6 @@ const proxyquire = require('proxyquire')
 require('../../setup/core')
 const FormData = require('../../../src/exporters/common/form-data')
 
-// The tests spy on and stub `http.request` after the transport loads, so they resolve it on each request.
-const liveHttpClients = { getHttpClient: (protocol) => protocol === 'https:' ? https : http }
-
 const initHTTPServer = () => {
   return new Promise(resolve => {
     const sockets = []
@@ -74,7 +71,6 @@ describe('request', function () {
     }
     runInNoopContext = sinon.spy((_store, callback) => callback())
     request = proxyquire('../../../src/exporters/common/request', {
-      './http-clients': liveHttpClients,
       '../../../../datadog-core': {
         storage: () => ({ run: runInNoopContext }),
       },
@@ -275,7 +271,7 @@ describe('request', function () {
       '../../../../datadog-core': {
         storage: () => ({ run: runInNoopContext }),
       },
-      './http-clients': { getHttpClient: () => ({ request: createRequest }) },
+      http: { ...http, request: createRequest },
       './docker': docker,
       '../../log': log,
       './retry': {
@@ -459,7 +455,7 @@ describe('request', function () {
       '../../../../datadog-core': {
         storage: () => ({ run: runInNoopContext }),
       },
-      './http-clients': { getHttpClient: () => ({ request: createRequest }) },
+      http: { ...http, request: createRequest },
       './docker': docker,
       '../../log': log,
       './retry': {
@@ -516,7 +512,7 @@ describe('request', function () {
       '../../../../datadog-core': {
         storage: () => ({ run: runInNoopContext }),
       },
-      './http-clients': { getHttpClient: () => ({ request: createRequest }) },
+      http: { ...http, request: createRequest },
       './docker': docker,
       '../../log': log,
       './retry': {
@@ -712,7 +708,7 @@ describe('request', function () {
         '../../../../datadog-core': {
           storage: () => ({ run: runInNoopContext }),
         },
-        './http-clients': { getHttpClient: () => ({ request: createRequest }) },
+        http: { ...http, request: createRequest },
         './docker': docker,
         '../../log': log,
         './retry': {
@@ -1123,7 +1119,7 @@ describe('request', function () {
       '../../../../datadog-core': {
         storage: () => ({ run: runInNoopContext }),
       },
-      './http-clients': { getHttpClient: () => ({ request: createRequest }) },
+      http: { ...http, request: createRequest },
       './docker': docker,
       '../../log': log,
       './retry': {

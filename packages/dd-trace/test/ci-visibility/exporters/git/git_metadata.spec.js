@@ -132,6 +132,19 @@ describe('git_metadata', () => {
     })
   })
 
+  it('sends commit and packfile uploads past HTTP mocks installed by test code', (done) => {
+    requestStub.onCall(0).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
+    requestStub.onCall(1).callsArgWith(2, null, '', 204)
+
+    gitMetadata.sendGitMetadata(new URL('https://api.test.com'), { isEvpProxy: false }, '', (err) => {
+      assert.strictEqual(err, null)
+      sinon.assert.calledTwice(requestStub)
+      assert.strictEqual(requestStub.firstCall.args[1].bypassInterceptors, true)
+      assert.strictEqual(requestStub.secondCall.args[1].bypassInterceptors, true)
+      done()
+    })
+  })
+
   it('should unshallow if the repo is shallow and not every commit is in the backend', (done) => {
     requestStub.onCall(0).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)
     requestStub.onCall(1).callsArgWith(2, null, JSON.stringify({ data: [] }), 200)

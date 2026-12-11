@@ -6,7 +6,7 @@ const {
   ClientRequestInterceptor,
 } = require('@mswjs/interceptors/lib/interceptors/ClientRequest')
 
-const request = require('dd-trace/packages/dd-trace/src/exporters/common/request')
+const request = require('dd-trace/packages/dd-trace/src/ci-visibility/exporters/request')
 
 const interceptor = new ClientRequestInterceptor()
 let intercepted = false

@@ -5,6 +5,7 @@
 
 const { Readable } = require('stream')
 const http = require('http')
+const https = require('https')
 const { URL } = require('url')
 const zlib = require('zlib')
 
@@ -35,7 +36,8 @@ let activeBufferSize = 0
  *   retry?: boolean,
  *   deferTimeoutAbort?: boolean,
  *   keepProcessAlive?: boolean,
- *   includeErrorResponseBody?: boolean
+ *   includeErrorResponseBody?: boolean,
+ *   bypassInterceptors?: boolean
  * }} RequestOptions
  */
 
@@ -135,7 +137,10 @@ function request (data, options, callback) {
     callback(error)
     return
   }
-  const client = getHttpClient(connectionOptions.protocol)
+  // Test Optimization opts out of HTTP mocks that test code installs after the tracer loads.
+  const client = connectionOptions.bypassInterceptors
+    ? getHttpClient(connectionOptions.protocol)
+    : (connectionOptions.protocol === 'https:' ? https : http)
 
   /**
    * @param {import('node:http').IncomingMessage} res

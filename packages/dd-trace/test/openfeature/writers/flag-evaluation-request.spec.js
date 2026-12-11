@@ -19,20 +19,18 @@ describe('flag evaluation concurrent requests', () => {
     requests = []
     // Keep the real request helper; replace only the socket boundary.
     const request = proxyquire('../../../src/exporters/common/request', {
-      './http-clients': {
-        getHttpClient: () => ({
-          request (options, onResponse) {
-            const req = new EventEmitter()
-            const attempt = { headers: options.headers, body: '', req, onResponse }
-            Object.assign(req, {
-              setTimeout () {},
-              write (chunk) { attempt.body += chunk },
-              end () {},
-            })
-            requests.push(attempt)
-            return req
-          },
-        }),
+      http: {
+        request (options, onResponse) {
+          const req = new EventEmitter()
+          const attempt = { headers: options.headers, body: '', req, onResponse }
+          Object.assign(req, {
+            setTimeout () {},
+            write (chunk) { attempt.body += chunk },
+            end () {},
+          })
+          requests.push(attempt)
+          return req
+        },
       },
       './retry': { getMaxAttempts: () => 2, getRetryDelay: () => 10 },
     })
