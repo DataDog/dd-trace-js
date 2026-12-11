@@ -144,36 +144,29 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     super.start(ctx)
     const method = ctx.request?.method
     if (method !== 'tools/list' && method !== 'tools/call') return
-    const getTool = ctx.managedToolResolver(ctx.server, method, ctx.requestHandler)
 
-    if (!ctx.llmobs) {
-      // LLM Observability can be turned off while clients keep a tools/list listed with it on
-      const stripped = method === 'tools/call' ? stripTelemetry(ctx.request, getTool) : undefined
-      if (stripped && !stripped.empty) ctx.request = stripped.request
-      return
-    }
-
-    const mcpConfig = this._tracerConfig.mcp
+    const mcpConfig = ctx.llmobs && this._tracerConfig.mcp
     const enrichment = mcpConfig?.DD_MCP_ENRICHMENT_ENABLED
-    const options = { intent: enrichment && (mcpConfig?.DD_MCP_CAPTURE_INTENT ?? true), session: enrichment }
+    if (!enrichment && (method === 'tools/list' || !hasTelemetryArgument(ctx.request))) return
+    const getTool = ctx.managedToolResolver(ctx.server, method, ctx.requestHandler)
+    const intent = mcpConfig?.DD_MCP_CAPTURE_INTENT ?? true
 
     if (method === 'tools/list') {
-      if (!enrichment) return
       // stdio has no User-Agent, so the client name from the handshake can be the only way to recognize the client.
       // Clients that send their own ID on every call, and stateful transports, need no conversation_id.
       const sendsOwnId = recognizeClient(getUserAgent(ctx.extra), getClientName(ctx))?.sendsOnEveryCall
-      const listOptions = { ...options, session: enrichment && !sendsOwnId && !getTransportSessionId(ctx) }
+      const listOptions = { intent, session: !sendsOwnId && !getTransportSessionId(ctx) }
       if (getTool === null && !listOptions.session) return
       ctx.transformResult = result => injectTelemetrySchema(
         result, listOptions, getTool, listOptions.session ? this.#getListedTools(ctx, true) : undefined
       )
     } else {
       const stripped = stripTelemetry(ctx.request, getTool)
-      // Clients can keep a schema from before enrichment was turned off, including its telemetry argument.
+      // Clients can keep a schema from before enrichment or LLM Observability was turned off.
       if (stripped && (enrichment || !stripped.empty)) ctx.request = stripped.request
       if (!enrichment) return
-      if (options.intent) ctx.llmobs.intent = stripped?.intent
-      this.#captureSession(ctx, options, getTool, stripped)
+      if (intent) ctx.llmobs.intent = stripped?.intent
+      this.#captureSession(ctx, intent, getTool, stripped)
     }
   }
 
@@ -216,11 +209,11 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
    * call without an echoed conversation ID gets a new one, and its result gives it to the agent.
    *
    * @param {object} ctx
-   * @param {{ intent?: boolean }} options
+   * @param {boolean} intent
    * @param {import('./utils').GetManagedTool | null | undefined} getTool
    * @param {ReturnType<typeof stripTelemetry>} [stripped]
    */
-  #captureSession (ctx, options, getTool, stripped) {
+  #captureSession (ctx, intent, getTool, stripped) {
     let conversationId = stripped?.conversationId
     const span = ctx.currentStore?.span
     if (!span || this._tagger.getSessionId(span)) return
@@ -253,7 +246,7 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     }
     const tools = listed?.structured
     const tracked = tools?.get(toolName)
-    const wasAdvertised = (stripped || !options.intent) && tracked === true
+    const wasAdvertised = (stripped || !intent) && tracked === true
     const managedList = !marker && (!echoed || wasAdvertised) && ctx.managedToolResolver(ctx.server, 'tools/list')
     if (!echoed && !managedList && !marker) {
       return

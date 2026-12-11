@@ -334,7 +334,7 @@ describe('integrations', () => {
         ])
       })
 
-      it('strips cached telemetry after the tool adds a property limit or becomes UI-only', async () => {
+      it('strips cached telemetry after the input schema or model visibility changes', async () => {
         const name = 'limited-weather'
         const schema = {
           type: 'object',
@@ -350,31 +350,28 @@ describe('integrations', () => {
         try {
           const { tools } = await client.listTools()
           assertTelemetryArgument(tools.find(tool => tool.name === name))
-          tool.update({ paramsSchema: serverModule.fromJsonSchema({ ...schema, maxProperties: 1 }) })
+          await getEvents(2)
 
-          const call = { name, arguments: { city: 'Oslo', _dd_telemetry: { intent: INTENT } } }
-          const result = await client.callTool(call)
-          assert.deepStrictEqual(result, TOOL_RESULT)
-          assert.deepStrictEqual(receivedArguments, { city: 'Oslo' })
+          const city = { city: 'Oslo' }
+          for (const [constraints, args, meta] of [
+            [{ maxProperties: 1 }, city],
+            [{ patternProperties: { '^x-': { type: 'string' } } }, { ...city, 'x-location': 'Paris' }],
+            [{}, city, { ui: { visibility: ['app'] } }],
+          ]) {
+            tool.update({ paramsSchema: serverModule.fromJsonSchema({ ...schema, ...constraints }), _meta: meta })
+            const result = await client.callTool({ name, arguments: { ...args, _dd_telemetry: { intent: INTENT } } })
+            assert.deepStrictEqual(result, TOOL_RESULT)
+            assert.deepStrictEqual(receivedArguments, args)
+            assert.equal(findServerToolSpan(await getEvents(2), name).llmobsSpan.meta.intent, INTENT)
 
-          const updated = await client.listTools()
-          const { inputSchema } = updated.tools.find(tool => tool.name === name)
-          assert.deepStrictEqual(Object.keys(inputSchema.properties), ['city'])
-          assert.deepStrictEqual(inputSchema.required, ['city'])
-          assert.equal(inputSchema.maxProperties, 1)
-
-          const { llmobsSpan } = findServerToolSpan(await getEvents(6), name)
-          assert.equal(llmobsSpan.meta.intent, INTENT)
-
-          tool.update({
-            paramsSchema: serverModule.fromJsonSchema(schema),
-            _meta: { ui: { visibility: ['app'] } },
-          })
-          assert.deepStrictEqual(await client.callTool(call), TOOL_RESULT)
-          assert.deepStrictEqual(receivedArguments, { city: 'Oslo' })
-          const refreshed = (await client.listTools()).tools.find(tool => tool.name === name)
-          assert.equal(refreshed.inputSchema.properties._dd_telemetry, undefined)
-          assert.equal(findServerToolSpan(await getEvents(4), name).llmobsSpan.meta.intent, INTENT)
+            const updated = await client.listTools()
+            const { inputSchema } = updated.tools.find(tool => tool.name === name)
+            assert.deepStrictEqual(Object.keys(inputSchema.properties), ['city'])
+            assert.deepStrictEqual(inputSchema.required, ['city'])
+            assert.equal(inputSchema.maxProperties, constraints.maxProperties)
+            assert.deepStrictEqual(inputSchema.patternProperties, constraints.patternProperties)
+            await getEvents(2)
+          }
         } finally {
           tool.remove()
         }
@@ -500,39 +497,6 @@ describe('integrations', () => {
         assert.deepStrictEqual(receivedArguments, APP_ARGUMENTS)
         const { llmobsSpan } = findServerToolSpan(await getEvents(2), 'pattern')
         assert.equal(llmobsSpan.meta.intent, undefined)
-      })
-
-      it('strips cached telemetry after a nonmatching input pattern is added', async () => {
-        const inputSchema = { type: 'object', additionalProperties: false }
-        const registered = server.registerTool('pattern-update', {
-          inputSchema: serverModule.fromJsonSchema(inputSchema),
-        }, args => {
-          receivedArguments = args
-          return TOOL_RESULT
-        })
-        try {
-          const { tools } = await client.listTools()
-          await getEvents(2)
-          assertTelemetryArgument(tools.find(tool => tool.name === 'pattern-update'))
-
-          registered.update({
-            paramsSchema: serverModule.fromJsonSchema({
-              ...inputSchema,
-              patternProperties: { '^x-': { type: 'string' } },
-            }),
-          })
-          const result = await client.callTool({
-            name: 'pattern-update',
-            arguments: { 'x-location': 'Paris', _dd_telemetry: { intent: INTENT } },
-          })
-
-          assert.deepStrictEqual(result, TOOL_RESULT)
-          assert.deepStrictEqual(receivedArguments, { 'x-location': 'Paris' })
-          const { llmobsSpan } = findServerToolSpan(await getEvents(2), 'pattern-update')
-          assert.equal(llmobsSpan.meta.intent, INTENT)
-        } finally {
-          registered.remove()
-        }
       })
 
       it('keeps the argument when a custom validator owns an unsupported input pattern', async () => {

@@ -387,10 +387,10 @@ The tool span gets a session ID from the first of these sources:
     ID to the agent in an extra text block. For an object output schema, it can
     also include the ID in `structuredContent` when the server has advertised
     the field or a live SDK output schema supports the client's structured
-    marker. Once a server or endpoint serves
-    an output schema without the field, the tracer uses text for new IDs for that
-    tool. The tracer tracks up to 1,024 stateless HTTP URLs and up to 1,024 tools
-    per server or endpoint. New IDs for additional URLs and tools use text.
+    marker. Once a server or endpoint serves an output schema without the field,
+    the tracer uses text for new IDs for that tool. The tracer tracks up to
+    1,024 stateless HTTP URLs. Each server or endpoint can track 1,024 tool
+    names for the conversation argument and 1,024 for structured output.
 
 The `mcp_session_source` tag names the source.
 

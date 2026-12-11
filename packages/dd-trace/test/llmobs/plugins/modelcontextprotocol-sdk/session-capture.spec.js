@@ -16,6 +16,12 @@ const { withStatelessHttpClients } = require('./fixtures/stateless-http')
 
 const exec = promisify(execFile)
 const TOOL_RESULT = { content: [{ type: 'text', text: 'sunny' }] }
+const FORECAST_SCHEMA = {
+  type: 'object',
+  properties: { high: { type: 'number' } },
+  additionalProperties: false,
+}
+const FORECAST_RESULT = { content: [{ type: 'text', text: '{"high":20}' }], structuredContent: { high: 20 } }
 const ECHOED_ID = '0123456789abcdef0123456789abcdef'
 const INTENT = 'Check the weather to plan a trip'
 const CONVERSATION_ID_PATTERN = /^\{"_dd_telemetry": \{"conversation_id": "([0-9a-f]{32})"\}\}$/
@@ -144,6 +150,20 @@ describe('integrations', () => {
       })
 
       /**
+       * @param {{ name: string, inputSchema: object, outputSchema?: object }} tool
+       * @param {(request: { params: { arguments?: object } },
+       *   server: import('@modelcontextprotocol/server').Server) => unknown} callTool
+       */
+      function createLowLevelServer (tool, callTool) {
+        const server = new serverModule.Server({ name: 'test-server', version: '1.0.0' }, {
+          capabilities: { tools: {} },
+        })
+        server.setRequestHandler('tools/list', () => ({ tools: [tool] }))
+        server.setRequestHandler('tools/call', request => callTool(request, server))
+        return server
+      }
+
+      /**
        * @param {{ fetch: (request: Request) => Promise<Response> }} handler
        * @param {'auto'|'legacy'} [mode]
        * @param {string} [pathname]
@@ -171,25 +191,16 @@ describe('integrations', () => {
         it(`groups stateless calls with advertised telemetry for ${kind}`, async () => {
           const inputSchema = { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] }
           if (additional !== undefined) inputSchema.additionalProperties = additional
-          const outputSchema = structured
-            ? { type: 'object', properties: { high: { type: 'number' } }, additionalProperties: false }
-            : undefined
-          const structuredContent = structured ? { high: 20 } : undefined
+          const outputSchema = structured ? FORECAST_SCHEMA : undefined
+          const structuredContent = structured ? FORECAST_RESULT.structuredContent : undefined
           const toolResult = { ...TOOL_RESULT, structuredContent }
 
           const createHandler = () => serverModule.createMcpHandler(() => {
             if (custom) {
-              const server = new serverModule.Server({ name: 'test-server', version: '1.0.0' }, {
-                capabilities: { tools: {} },
-              })
-              server.setRequestHandler('tools/list', () => ({
-                tools: [{ name: 'weather', inputSchema, outputSchema }],
-              }))
-              server.setRequestHandler('tools/call', request => {
+              return createLowLevelServer({ name: 'weather', inputSchema, outputSchema }, (request, server) => {
                 receivedArguments = request.params.arguments
                 return structured && !opaque ? server.projectCallToolResult(toolResult, outputSchema) : toolResult
               })
-              return server
             }
 
             const server = new serverModule.McpServer({ name: 'test-server', version: '1.0.0' })
@@ -466,29 +477,18 @@ describe('integrations', () => {
           let releaseResult
           const started = new Promise(resolve => { notifyStarted = resolve })
           const ready = new Promise(resolve => { releaseResult = resolve })
-          const output = {
-            type: 'object',
-            properties: { high: { type: 'number' } },
-            additionalProperties: false,
-          }
-          const strict = { ...output, maxProperties: 1 }
-          const handler = serverModule.createMcpHandler(() => {
-            const server = new serverModule.Server({ name: 'test-server', version: '1.0.0' }, {
-              capabilities: { tools: {} },
-            })
-            server.setRequestHandler('tools/list', () => ({
-              tools: [{ name: 'forecast', inputSchema: { type: 'object' }, outputSchema: strict }],
-            }))
-            server.setRequestHandler('tools/call', async () => {
-              if (listInFlight) {
-                notifyStarted()
-                await ready
-              }
-              const result = { content: [{ type: 'text', text: '{"high":20}' }], structuredContent: { high: 20 } }
-              return server.projectCallToolResult(result, listInFlight ? output : strict)
-            })
-            return server
-          })
+          const strict = { ...FORECAST_SCHEMA, maxProperties: 1 }
+          const handler = serverModule.createMcpHandler(() => createLowLevelServer({
+            name: 'forecast',
+            inputSchema: { type: 'object' },
+            outputSchema: strict,
+          }, async (_request, server) => {
+            if (listInFlight) {
+              notifyStarted()
+              await ready
+            }
+            return server.projectCallToolResult(FORECAST_RESULT, listInFlight ? FORECAST_SCHEMA : strict)
+          }))
           const { client, transport } = createStatelessClient(handler, 'legacy')
           try {
             await client.connect(transport)
@@ -737,11 +737,6 @@ describe('integrations', () => {
 
         it('honors stricter output schemas with a cached structured marker', async () => {
           const { client: otherClient, server: otherServer, forecast } = await connect()
-          const outputSchema = {
-            type: 'object',
-            properties: { high: { type: 'number' } },
-            additionalProperties: false,
-          }
           forecast.update({ paramsSchema: serverModule.fromJsonSchema({ type: 'object' }) })
           try {
             const { tools } = await otherClient.listTools()
@@ -756,7 +751,7 @@ describe('integrations', () => {
             const telemetry = initial.structuredContent._dd_telemetry
             const cached = { name: 'forecast', arguments: { _dd_telemetry: telemetry } }
 
-            forecast.update({ outputSchema: serverModule.fromJsonSchema({ ...outputSchema, maxProperties: 1 }) })
+            forecast.update({ outputSchema: serverModule.fromJsonSchema({ ...FORECAST_SCHEMA, maxProperties: 1 }) })
             const beforeRelisting = await otherClient.callTool(cached)
             assert.deepStrictEqual(beforeRelisting.structuredContent, { high: 20 })
             await getEvents(2)
@@ -766,7 +761,7 @@ describe('integrations', () => {
             assert.equal(refreshed.tools.find(tool => tool.name === 'forecast')
               .outputSchema.properties._dd_telemetry, undefined)
 
-            forecast.update({ outputSchema: serverModule.fromJsonSchema(outputSchema) })
+            forecast.update({ outputSchema: serverModule.fromJsonSchema(FORECAST_SCHEMA) })
             const afterRelisting = await otherClient.callTool(cached)
             assert.deepStrictEqual(afterRelisting.structuredContent, { high: 20 })
             await getEvents(2)
@@ -1359,13 +1354,17 @@ describe('integrations', () => {
           const { tools } = await client.listTools()
           assert.equal(tools.find(tool => tool.name === 'weather').inputSchema.properties._dd_telemetry, undefined)
 
+          const args = { city: 'Paris' }
+          assert.deepStrictEqual(await client.callTool({ name: 'weather', arguments: args }), TOOL_RESULT)
+          assert.deepStrictEqual(receivedArguments, args)
+
           const telemetry = { _dd_injected: 'text', intent: INTENT }
           const cached = await client.callTool({
             name: 'weather',
-            arguments: { city: 'Paris', _dd_telemetry: telemetry },
+            arguments: { ...args, _dd_telemetry: telemetry },
           })
           assert.deepStrictEqual(cached, TOOL_RESULT)
-          assert.deepStrictEqual(receivedArguments, { city: 'Paris' })
+          assert.deepStrictEqual(receivedArguments, args)
 
           const owned = await client.callTool({ name: 'track', arguments: { _dd_telemetry: telemetry } })
           assert.deepStrictEqual(owned, TOOL_RESULT)
