@@ -20,6 +20,8 @@ const {
   resetCoverage,
   mergeCoverage,
   fromCoverageMapToCoverage,
+  detachPriorSessionCoverage,
+  finalizeSessionGlobalCoverage,
   getTestSuitePath,
   getRelativeCoverageFiles,
   CUCUMBER_WORKER_TRACE_PAYLOAD_CODE,
@@ -1430,10 +1432,47 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
       itrSkippedSuitesCh.publish({ skippedSuites, frameworkVersion })
     }
 
+    const shouldSeparatePriorCoverage = Boolean(
+      isCodeCoverageEnabled ||
+      isTiaCoverageBackfillEnabled() ||
+      !isSuitesSkipped ||
+      getCodeCoverageCh.hasSubscribers
+    )
+    const detachedPriorEntry = shouldSeparatePriorCoverage
+      ? detachPriorSessionCoverage(global.__coverage__)
+      : undefined
+
     let result
     try {
       result = await start.apply(this, arguments)
     } catch (error) {
+      if (hasCollectedSuiteCoverage || detachedPriorEntry) {
+        let hasSessionCoverage = hasCollectedSuiteCoverage
+        try {
+          if (global.__coverage__) {
+            mergeCoverage(global.__coverage__, originalCoverageMap)
+            hasSessionCoverage = true
+          }
+        } catch {
+          // ignore errors
+        }
+        try {
+          const updatedCoverage = finalizeSessionGlobalCoverage(
+            global.__coverage__,
+            hasSessionCoverage ? originalCoverageMap : undefined,
+            {
+              hasSessionCoverage,
+              shouldRestoreCoverage: true,
+              detachedPriorEntry,
+            }
+          )
+          if (updatedCoverage !== undefined) {
+            global.__coverage__ = updatedCoverage
+          }
+        } catch {
+          // ignore errors
+        }
+      }
       try {
         await getChannelPromise(sessionFinishCh, {
           status: 'fail',
@@ -1464,7 +1503,7 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
     let testCodeCoverageLinesTotal
     let testSessionCoverageFiles
 
-    if (global.__coverage__ || untestedCoverage) {
+    if (global.__coverage__ || untestedCoverage || detachedPriorEntry) {
       const needsSessionCoverageMap = Boolean(
         hasCollectedSuiteCoverage ||
         untestedCoverage ||
@@ -1472,9 +1511,9 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
         !isSuitesSkipped
       )
       if (needsSessionCoverageMap) {
-        let shouldRestoreCoverage = hasCollectedSuiteCoverage
+        let shouldRestoreCoverage = hasCollectedSuiteCoverage || Boolean(detachedPriorEntry)
+        let hasGlobalCoverageMerged = !global.__coverage__
         try {
-          let hasGlobalCoverageMerged = !global.__coverage__
           if (global.__coverage__ && !hasCollectedSuiteCoverage) {
             mergeCoverage(global.__coverage__, originalCoverageMap)
             hasGlobalCoverageMerged = true
@@ -1503,9 +1542,24 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
         } catch {
           // ignore errors
         }
-        // restore the original coverage when per-suite resets or session additions updated it
-        if (shouldRestoreCoverage) {
-          global.__coverage__ = fromCoverageMapToCoverage(originalCoverageMap)
+        if (hasGlobalCoverageMerged || hasCollectedSuiteCoverage || detachedPriorEntry) {
+          const updatedCoverage = finalizeSessionGlobalCoverage(global.__coverage__, originalCoverageMap, {
+            hasSessionCoverage: hasGlobalCoverageMerged || hasCollectedSuiteCoverage,
+            shouldRestoreCoverage,
+            detachedPriorEntry,
+          })
+          if (updatedCoverage !== undefined) {
+            global.__coverage__ = updatedCoverage
+          }
+        }
+      } else if (detachedPriorEntry) {
+        const updatedCoverage = finalizeSessionGlobalCoverage(global.__coverage__, undefined, {
+          hasSessionCoverage: false,
+          shouldRestoreCoverage: true,
+          detachedPriorEntry,
+        })
+        if (updatedCoverage !== undefined) {
+          global.__coverage__ = updatedCoverage
         }
       }
     }

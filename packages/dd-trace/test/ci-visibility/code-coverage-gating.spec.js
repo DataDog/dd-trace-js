@@ -44,19 +44,26 @@ function getLinesBitmapBase64 (lines) {
   return getLineCoverageBitmap(lineCoverage, true).toString('base64')
 }
 
-function createLibraryConfigResponder (repositoryRoot, libraryConfig) {
+function bitmapHasLine (bitmap, line) {
+  const byteIndex = line >> 3
+  return byteIndex < bitmap.length && Boolean(bitmap[byteIndex] & (1 << (line % 8)))
+}
+
+function createLibraryConfigResponder (repositoryRoot, getLibraryConfig, { async = false } = {}) {
   return ({ onDone }) => {
-    onDone({
+    const response = {
       repositoryRoot,
-      libraryConfig,
-    })
+      libraryConfig: typeof getLibraryConfig === 'function' ? getLibraryConfig() : getLibraryConfig,
+    }
+    if (async) setImmediate(() => onDone(response))
+    else onDone(response)
   }
 }
 
-function createSkippableSuitesResponder (skippableSuites, skippableSuitesCoverage) {
+function createSkippableSuitesResponder (getSkippableSuites, skippableSuitesCoverage) {
   return ({ onDone }) => {
     onDone({
-      skippableSuites,
+      skippableSuites: typeof getSkippableSuites === 'function' ? getSkippableSuites() : getSkippableSuites,
       skippableSuitesCoverage,
     })
   }
@@ -68,12 +75,16 @@ async function runInMochaInstrumentation ({
   isCoverageReportUploadEnabled = false,
   isSuitesSkippingEnabled = false,
   skippableSuites = [],
+  skippableSuitesByRun,
   skippableSuitesCoverage,
   useRootTest = false,
   untestedCoverage,
   mergeCoverageError,
   initialLine1Hits = 0,
   runCount = 1,
+  statementByRun = [],
+  startSecondRunInEndListener = false,
+  asyncLibraryConfig = false,
 }) {
   const hooks = []
   const spies = {
@@ -115,9 +126,13 @@ async function runInMochaInstrumentation ({
   const suiteBFile = join(repoRoot, 'test/b.spec.js')
   const originalCoverage = global.__coverage__
   global.__coverage__ = createIstanbulCoverage(sourceFile, { line1Hits: initialLine1Hits, line2Hits: 0 })
+  // Simulate Istanbul's memoized module coverage reference (`cov_xxx()`).
+  const liveFileCoverage = global.__coverage__[sourceFile]
 
   const suiteCoverageEvents = []
-  let sessionFinishEvent
+  const sessionFinishEvents = []
+  let configRequestCount = 0
+  let skippableRequestCount = 0
 
   const libraryConfigCh = channel('ci:mocha:library-configuration')
   const knownTestsCh = channel('ci:mocha:known-tests')
@@ -130,15 +145,22 @@ async function runInMochaInstrumentation ({
   const testSessionFinishCh = channel('ci:mocha:session:finish')
   const getCodeCoverageCh = channel('ci:nyc:get-coverage')
 
-  const onLibraryConfig = createLibraryConfigResponder(repoRoot, {
-    isItrEnabled,
-    isCodeCoverageEnabled,
-    isCoverageReportUploadEnabled,
-    isSuitesSkippingEnabled,
-  })
-  const onSkippableSuites = createSkippableSuitesResponder(skippableSuites, skippableSuitesCoverage)
+  const onLibraryConfig = createLibraryConfigResponder(repoRoot, () => {
+    const runIndex = configRequestCount++
+    const runSkippable = skippableSuitesByRun?.[runIndex]
+    return {
+      isItrEnabled,
+      isCodeCoverageEnabled,
+      isCoverageReportUploadEnabled,
+      isSuitesSkippingEnabled: runSkippable ? true : isSuitesSkippingEnabled,
+    }
+  }, { async: asyncLibraryConfig })
+  const onSkippableSuites = createSkippableSuitesResponder(() => {
+    const runIndex = skippableRequestCount++
+    return skippableSuitesByRun?.[runIndex] ?? skippableSuites
+  }, skippableSuitesCoverage)
   const onSessionFinish = (payload) => {
-    sessionFinishEvent = payload
+    sessionFinishEvents.push(payload)
     payload.onDone?.()
   }
   const onSuiteCoverage = (payload) => {
@@ -198,7 +220,8 @@ async function runInMochaInstrumentation ({
       retries: () => 0,
     })
 
-    const createRootSuite = () => {
+    const createRootSuite = (runIndex) => {
+      const statementIndex = statementByRun[runIndex] ?? 0
       const testA = createFakeTest(suiteAFile, 'passes a')
       const testB = createFakeTest(suiteBFile, 'passes b')
       const rootSuite = {
@@ -214,30 +237,31 @@ async function runInMochaInstrumentation ({
         _onlySuites: [],
         hasOnly () { return false },
         run () {
-          runner.emit('start')
-          runner.emit('suite', rootSuite)
+          const mochaRunner = rootSuite._runner
+          mochaRunner.emit('start')
+          mochaRunner.emit('suite', rootSuite)
           if (useRootTest) {
             for (const test of rootSuite.tests) {
-              global.__coverage__[sourceFile].s[0]++
-              runner.emit('test', test)
-              runner.emit('pass', test)
-              runner.emit('test end', test)
+              liveFileCoverage.s[statementIndex]++
+              mochaRunner.emit('test', test)
+              mochaRunner.emit('pass', test)
+              mochaRunner.emit('test end', test)
             }
           } else {
             for (const childSuite of rootSuite.suites) {
-              runner.emit('suite', childSuite)
+              mochaRunner.emit('suite', childSuite)
               for (const test of childSuite.tests) {
-                global.__coverage__[sourceFile].s[0]++
-                runner.emit('test', test)
-                runner.emit('pass', test)
-                runner.emit('test end', test)
+                liveFileCoverage.s[statementIndex]++
+                mochaRunner.emit('test', test)
+                mochaRunner.emit('pass', test)
+                mochaRunner.emit('test end', test)
               }
-              runner.emit('suite end', childSuite)
+              mochaRunner.emit('suite end', childSuite)
             }
           }
-          runner.emit('suite end', rootSuite)
-          runner.emit('end')
-          runner._done?.(0)
+          mochaRunner.emit('suite end', rootSuite)
+          mochaRunner.emit('end')
+          mochaRunner._done?.(0)
         },
       }
 
@@ -267,39 +291,56 @@ async function runInMochaInstrumentation ({
       return rootSuite
     }
 
-    let runner
     class FakeMocha {
-      constructor () {
+      constructor (runIndex) {
         this.options = { delay: false }
         this.files = useRootTest ? [suiteAFile] : [suiteAFile, suiteBFile]
-        this.suite = createRootSuite()
+        this.suite = createRootSuite(runIndex)
       }
 
       ui () {}
 
       run (callback) {
-        runner = new FakeRunner(this.suite)
-        return runner.run(callback)
+        const mochaRunner = new FakeRunner(this.suite)
+        this.suite._runner = mochaRunner
+        return mochaRunner.run(callback)
       }
     }
     mochaHook.hook(FakeMocha, '10.8.0')
 
-    const runOnce = () => new Promise((resolve) => {
+    const startRun = (runIndex, onRunnerCreated) => {
       const startCoverageEventIndex = suiteCoverageEvents.length
-      sessionFinishEvent = undefined
-      new FakeMocha().run(() => {
-        resolve({
+      let resolveRun
+      const promise = new Promise((resolve) => { resolveRun = resolve })
+      const mochaRunner = new FakeMocha(runIndex).run(() => {
+        resolveRun({
           suiteCoverageEvents: suiteCoverageEvents.slice(startCoverageEventIndex),
-          sessionFinishEvent,
+          sessionFinishEvent: sessionFinishEvents[runIndex],
           finalCoverage: structuredClone(global.__coverage__),
+          preservedLiveCoverageRef: global.__coverage__[sourceFile] === liveFileCoverage,
         })
       })
-    })
+      onRunnerCreated?.(mochaRunner)
+      return promise
+    }
 
     const runResults = []
-    for (let i = 0; i < runCount; i++) {
-      runResults.push(await runOnce())
+    if (startSecondRunInEndListener) {
+      let secondRunPromise
+      const firstRunPromise = startRun(0, (firstRunner) => {
+        firstRunner.on('end', () => {
+          secondRunPromise = startRun(1)
+        })
+      })
+      runResults.push(await firstRunPromise)
+      assert.ok(secondRunPromise, 'second run should have started from first runner end listener')
+      runResults.push(await secondRunPromise)
+    } else {
+      for (let i = 0; i < runCount; i++) {
+        runResults.push(await startRun(i))
+      }
     }
+
     const lastRun = runResults.at(-1)
     return {
       sourceFile,
@@ -333,11 +374,14 @@ async function runInCucumberInstrumentation ({
   isCoverageReportUploadEnabled = false,
   isSuitesSkippingEnabled = false,
   skippableSuites = [],
+  skippableSuitesByRun,
   skippableSuitesCoverage,
   untestedCoverage,
   mergeCoverageError,
   initialLine1Hits = 0,
   runCount = 1,
+  statementByRun = [],
+  throwOnRunIndex,
 }) {
   const hooks = []
   const spies = {
@@ -373,9 +417,14 @@ async function runInCucumberInstrumentation ({
   const featureB = join(repoRoot, 'features/b.feature')
   const originalCoverage = global.__coverage__
   global.__coverage__ = createIstanbulCoverage(sourceFile, { line1Hits: initialLine1Hits, line2Hits: 0 })
+  // Simulate Istanbul's memoized module coverage reference (`cov_xxx()`).
+  const liveFileCoverage = global.__coverage__[sourceFile]
 
   const suiteCoverageEvents = []
   let sessionFinishEvent
+  let currentRunIndex = 0
+  let configRequestCount = 0
+  let skippableRequestCount = 0
 
   const libraryConfigCh = channel('ci:cucumber:library-configuration')
   const skippableSuitesCh = channel('ci:cucumber:test-suite:skippable')
@@ -388,13 +437,20 @@ async function runInCucumberInstrumentation ({
   const testFinishCh = channel('ci:cucumber:test:finish')
   const getCodeCoverageCh = channel('ci:nyc:get-coverage')
 
-  const onLibraryConfig = createLibraryConfigResponder(repoRoot, {
-    isItrEnabled,
-    isCodeCoverageEnabled,
-    isCoverageReportUploadEnabled,
-    isSuitesSkippingEnabled,
+  const onLibraryConfig = createLibraryConfigResponder(repoRoot, () => {
+    const runIndex = configRequestCount++
+    const runSkippable = skippableSuitesByRun?.[runIndex]
+    return {
+      isItrEnabled,
+      isCodeCoverageEnabled,
+      isCoverageReportUploadEnabled,
+      isSuitesSkippingEnabled: runSkippable ? true : isSuitesSkippingEnabled,
+    }
   })
-  const onSkippableSuites = createSkippableSuitesResponder(skippableSuites, skippableSuitesCoverage)
+  const onSkippableSuites = createSkippableSuitesResponder(() => {
+    const runIndex = skippableRequestCount++
+    return skippableSuitesByRun?.[runIndex] ?? skippableSuites
+  }, skippableSuitesCoverage)
   const onSessionFinish = (payload) => {
     sessionFinishEvent = payload
     payload.onDone?.()
@@ -462,7 +518,8 @@ async function runInCucumberInstrumentation ({
       }
 
       async runTestCase ({ pickle }) {
-        global.__coverage__[sourceFile].s[0]++
+        const statementIndex = statementByRun[currentRunIndex] ?? 0
+        liveFileCoverage.s[statementIndex]++
         const runner = new FakeTestCaseRunner(pickle)
         await runner.run()
         return true
@@ -485,6 +542,9 @@ async function runInCucumberInstrumentation ({
       }
 
       async run () {
+        if (throwOnRunIndex === currentRunIndex) {
+          throw new Error('cucumber start failed')
+        }
         const worker = new FakeWorker()
         for (const sourcedPickle of this.sourcedPickles) {
           await worker.runTestCase(sourcedPickle)
@@ -496,14 +556,22 @@ async function runInCucumberInstrumentation ({
 
     const runResults = []
     for (let i = 0; i < runCount; i++) {
+      currentRunIndex = i
       const startCoverageEventIndex = suiteCoverageEvents.length
       sessionFinishEvent = undefined
       new FakeEventDataCollector().parseEnvelope({})
-      await new FakeCoordinator().run()
+      let error
+      try {
+        await new FakeCoordinator().run()
+      } catch (err) {
+        error = err
+      }
       runResults.push({
+        error,
         suiteCoverageEvents: suiteCoverageEvents.slice(startCoverageEventIndex),
         sessionFinishEvent,
         finalCoverage: structuredClone(global.__coverage__),
+        preservedLiveCoverageRef: global.__coverage__[sourceFile] === liveFileCoverage,
       })
     }
 
@@ -742,20 +810,87 @@ describe('TIA code coverage gating before collection', () => {
       assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 2)
     })
 
-    it('preserves coverage across serial in-process reruns when isCodeCoverageEnabled is true', async () => {
+    it('preserves live Istanbul counters and separates suite coverage across serial in-process reruns', async () => {
       const result = await runInMochaInstrumentation({
         isCodeCoverageEnabled: true,
         isCoverageReportUploadEnabled: true,
         runCount: 2,
+        statementByRun: [0, 1],
       })
 
       assert.strictEqual(result.runResults.length, 2)
-      for (const run of result.runResults) {
-        assert.strictEqual(run.suiteCoverageEvents.length, 2)
-        assert.strictEqual(run.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
-        assert.ok(run.sessionFinishEvent.testSessionCoverageFiles.some(file => file.filename === 'src/math.js'))
-        assert.ok(run.finalCoverage[result.sourceFile].s[0] >= 1)
+      const [run1, run2] = result.runResults
+
+      assert.strictEqual(run1.preservedLiveCoverageRef, true)
+      assert.strictEqual(run1.suiteCoverageEvents.length, 2)
+      for (const event of run1.suiteCoverageEvents) {
+        const file = event.coverageFiles.find(entry => entry.filename === result.sourceFile)
+        assert.ok(file)
+        assert.strictEqual(bitmapHasLine(file.bitmap, 1), true)
+        assert.strictEqual(bitmapHasLine(file.bitmap, 2), false)
       }
+      assert.strictEqual(run1.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
+      assert.ok(run1.sessionFinishEvent.testSessionCoverageFiles.some(file => file.filename === 'src/math.js'))
+      assert.deepStrictEqual(run1.finalCoverage[result.sourceFile].s, { 0: 2, 1: 0 })
+
+      assert.strictEqual(run2.preservedLiveCoverageRef, true)
+      assert.strictEqual(run2.suiteCoverageEvents.length, 2)
+      for (const event of run2.suiteCoverageEvents) {
+        const file = event.coverageFiles.find(entry => entry.filename === result.sourceFile)
+        assert.ok(file)
+        assert.strictEqual(bitmapHasLine(file.bitmap, 1), false)
+        assert.strictEqual(bitmapHasLine(file.bitmap, 2), true)
+      }
+      assert.strictEqual(run2.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
+      assert.ok(run2.sessionFinishEvent.testSessionCoverageFiles.some(file => file.filename === 'src/math.js'))
+      assert.deepStrictEqual(run2.finalCoverage[result.sourceFile].s, { 0: 2, 1: 2 })
+    })
+
+    for (const asyncLibraryConfig of [false, true]) {
+      it(`keeps runner coverage when end listener starts a rerun (async=${asyncLibraryConfig})`, async () => {
+        const result = await runInMochaInstrumentation({
+          isCodeCoverageEnabled: true,
+          isCoverageReportUploadEnabled: true,
+          statementByRun: [0, 1],
+          startSecondRunInEndListener: true,
+          asyncLibraryConfig,
+        })
+
+        assert.strictEqual(result.runResults.length, 2)
+        const [run1, run2] = result.runResults
+
+        assert.strictEqual(run1.preservedLiveCoverageRef, true)
+        assert.strictEqual(run1.suiteCoverageEvents.length, 2)
+        assert.strictEqual(run1.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
+        assert.ok(run1.sessionFinishEvent.testSessionCoverageFiles.some(file => file.filename === 'src/math.js'))
+
+        assert.strictEqual(run2.preservedLiveCoverageRef, true)
+        assert.strictEqual(run2.suiteCoverageEvents.length, 2)
+        for (const event of run2.suiteCoverageEvents) {
+          const file = event.coverageFiles.find(entry => entry.filename === result.sourceFile)
+          assert.ok(file)
+          assert.strictEqual(bitmapHasLine(file.bitmap, 1), false)
+          assert.strictEqual(bitmapHasLine(file.bitmap, 2), true)
+        }
+        assert.strictEqual(run2.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
+        assert.ok(run2.sessionFinishEvent.testSessionCoverageFiles.some(file => file.filename === 'src/math.js'))
+        assert.deepStrictEqual(run2.finalCoverage[result.sourceFile].s, { 0: 2, 1: 2 })
+      })
+    }
+
+    it('preserves prior session totals when a second Mocha run skips all suites', async () => {
+      const result = await runInMochaInstrumentation({
+        isCodeCoverageEnabled: true,
+        isCoverageReportUploadEnabled: false,
+        runCount: 2,
+        skippableSuitesByRun: [[], ['test/a.spec.js', 'test/b.spec.js']],
+      })
+
+      assert.strictEqual(result.runResults[0].sessionFinishEvent.testCodeCoverageLinesTotal, 50)
+      assert.strictEqual(result.runResults[1].suiteCoverageEvents.length, 0)
+      assert.strictEqual(result.runResults[1].sessionFinishEvent.testCodeCoverageLinesTotal, undefined)
+      assert.strictEqual(result.runResults[1].preservedLiveCoverageRef, true)
+      assert.deepStrictEqual(result.runResults[1].finalCoverage[result.sourceFile].s, { 0: 2, 1: 0 })
     })
 
     it('does not erase global.__coverage__ when TIA coverage is enabled and all suites are skipped', async () => {
@@ -864,20 +999,69 @@ describe('TIA code coverage gating before collection', () => {
       assert.strictEqual(result.finalCoverage[result.sourceFile].s[0], 2)
     })
 
-    it('preserves coverage across serial in-process reruns when isCodeCoverageEnabled is true', async () => {
+    it('preserves live Istanbul counters and separates suite coverage across serial in-process reruns', async () => {
       const result = await runInCucumberInstrumentation({
         isCodeCoverageEnabled: true,
         isCoverageReportUploadEnabled: true,
         runCount: 2,
+        statementByRun: [0, 1],
       })
 
       assert.strictEqual(result.runResults.length, 2)
-      for (const run of result.runResults) {
-        assert.strictEqual(run.suiteCoverageEvents.length, 2)
-        assert.strictEqual(run.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
-        assert.ok(run.sessionFinishEvent.testSessionCoverageFiles.some(file => file.filename === 'src/math.js'))
-        assert.ok(run.finalCoverage[result.sourceFile].s[0] >= 1)
+      const [run1, run2] = result.runResults
+
+      assert.strictEqual(run1.preservedLiveCoverageRef, true)
+      assert.strictEqual(run1.suiteCoverageEvents.length, 2)
+      for (const event of run1.suiteCoverageEvents) {
+        const file = event.coverageFiles.find(entry => entry.filename === result.sourceFile)
+        assert.ok(file)
+        assert.strictEqual(bitmapHasLine(file.bitmap, 1), true)
+        assert.strictEqual(bitmapHasLine(file.bitmap, 2), false)
       }
+      assert.strictEqual(run1.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
+      assert.ok(run1.sessionFinishEvent.testSessionCoverageFiles.some(file => file.filename === 'src/math.js'))
+      assert.deepStrictEqual(run1.finalCoverage[result.sourceFile].s, { 0: 2, 1: 0 })
+
+      assert.strictEqual(run2.preservedLiveCoverageRef, true)
+      assert.strictEqual(run2.suiteCoverageEvents.length, 2)
+      for (const event of run2.suiteCoverageEvents) {
+        const file = event.coverageFiles.find(entry => entry.filename === result.sourceFile)
+        assert.ok(file)
+        assert.strictEqual(bitmapHasLine(file.bitmap, 1), false)
+        assert.strictEqual(bitmapHasLine(file.bitmap, 2), true)
+      }
+      assert.strictEqual(run2.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
+      assert.ok(run2.sessionFinishEvent.testSessionCoverageFiles.some(file => file.filename === 'src/math.js'))
+      assert.deepStrictEqual(run2.finalCoverage[result.sourceFile].s, { 0: 2, 1: 2 })
+    })
+
+    it('preserves prior session totals when a second Cucumber run throws during execution', async () => {
+      const result = await runInCucumberInstrumentation({
+        isCodeCoverageEnabled: true,
+        isCoverageReportUploadEnabled: false,
+        runCount: 2,
+        throwOnRunIndex: 1,
+      })
+
+      assert.strictEqual(result.runResults[0].sessionFinishEvent.testCodeCoverageLinesTotal, 50)
+      assert.strictEqual(result.runResults[1].error?.message, 'cucumber start failed')
+      assert.strictEqual(result.runResults[1].preservedLiveCoverageRef, true)
+      assert.deepStrictEqual(result.runResults[1].finalCoverage[result.sourceFile].s, { 0: 2, 1: 0 })
+    })
+
+    it('preserves prior session totals when a second Cucumber run skips all suites', async () => {
+      const result = await runInCucumberInstrumentation({
+        isCodeCoverageEnabled: true,
+        isCoverageReportUploadEnabled: false,
+        runCount: 2,
+        skippableSuitesByRun: [[], ['features/a.feature', 'features/b.feature']],
+      })
+
+      assert.strictEqual(result.runResults[0].sessionFinishEvent.testCodeCoverageLinesTotal, 50)
+      assert.strictEqual(result.runResults[1].suiteCoverageEvents.length, 0)
+      assert.strictEqual(result.runResults[1].sessionFinishEvent.testCodeCoverageLinesTotal, undefined)
+      assert.strictEqual(result.runResults[1].preservedLiveCoverageRef, true)
+      assert.deepStrictEqual(result.runResults[1].finalCoverage[result.sourceFile].s, { 0: 2, 1: 0 })
     })
 
     it('does not erase global.__coverage__ when TIA coverage is enabled and all suites are skipped', async () => {
