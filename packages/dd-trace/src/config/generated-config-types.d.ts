@@ -511,6 +511,9 @@ export interface GeneratedConfig {
     DD_LLMOBS_PROJECT_NAME: string | undefined;
     DD_LLMOBS_SAMPLE_RATE: number;
   };
+  logging: {
+    DD_TRACE_STARTUP_LOGS_OUTPUT: "stderr" | "stdout" | "stderr-json";
+  };
   logLevel: "debug" | "info" | "warn" | "error";
   mcp: {
     DD_MCP_CAPTURE_INTENT: boolean | undefined;
@@ -1216,6 +1219,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_SPAN_LEAK_DEBUG: number;
   DD_TRACE_SQLITE3_ENABLED: boolean;
   DD_TRACE_STARTUP_LOGS: boolean;
+  DD_TRACE_STARTUP_LOGS_OUTPUT: "stderr" | "stdout" | "stderr-json";
   DD_TRACE_STATS_COMPUTATION_ENABLED: boolean;
   DD_TRACE_SUFFIXPLUGIN_ENABLED: boolean;
   DD_TRACE_SUPABASE_ENABLED: boolean;
