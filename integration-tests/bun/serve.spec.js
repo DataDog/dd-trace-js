@@ -1,11 +1,15 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { execFile } = require('node:child_process')
 const http = require('node:http')
 const { join } = require('node:path')
+const { promisify } = require('node:util')
 
 const { BUN } = require('../helpers/bun')
 const { FakeAgent, useSandbox, sandboxCwd, spawnProc, spawnProcAndExpectExit, stopProc } = require('../helpers')
+
+const execFileAsync = promisify(execFile)
 
 /**
  * @param {string} url
@@ -503,6 +507,28 @@ describe('Bun.serve', function () {
       assert.strictEqual(response.body, '42')
     })
   }
+
+  it('preserves Hono named exports and instance checks through require', () => {
+    return execFileAsync(BUN, ['--eval', `
+      const assert = require('node:assert/strict')
+      require('dd-trace').init({ startupLogs: false })
+      const { Hono, Context } = { ...require('hono') }
+      const { Hono: ImportedHono } = await import('hono')
+      class SubApp extends Hono {}
+      const app = new Hono()
+      assert.ok(new ImportedHono() instanceof Hono)
+      assert.ok(new SubApp() instanceof SubApp)
+      assert.ok(!(app instanceof SubApp))
+      app.get('/', context => context.text(String(context instanceof Context)))
+      const response = await app.request('/')
+      assert.strictEqual(response.status, 200)
+      assert.strictEqual(await response.text(), 'true')
+    `], {
+      cwd: sandboxCwd(),
+      env: { ...process.env, DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false' },
+      timeout: 10_000,
+    })
+  })
 
   it('traces Elysia native routes after its automatic server.reload', async () => {
     const url = await start('', 'elysia.mjs')
