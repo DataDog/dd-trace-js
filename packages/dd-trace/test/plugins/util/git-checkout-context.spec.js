@@ -1182,7 +1182,7 @@ describe('selected checkout context', () => {
       try {
         process.env.DD_EXPERIMENTAL_TEST_REQUESTS_FS_CACHE = 'true'
         clearModules()
-        const { buildCacheKey } = require('../../../src/ci-visibility/requests/fs-cache')
+        const { buildCacheKey, getCachePath } = require('../../../src/ci-visibility/requests/fs-cache')
         const { getModifiedFilesForCheckout } = require('../../../src/plugins/util/test')
         const expectedKey = buildCacheKey('modified-files', [
           path.resolve(repo),
@@ -1198,7 +1198,7 @@ describe('selected checkout context', () => {
           'file',
           null,
         ])
-        cacheFilePaths.push(path.join(os.tmpdir(), `dd-${expectedKey}.json`))
+        cacheFilePaths.push(getCachePath(expectedKey))
 
         const callOptions = {
           testEnvironmentMetadata: {
@@ -1245,7 +1245,7 @@ describe('selected checkout context', () => {
           'file',
           null,
         ])
-        cacheFilePaths.push(path.join(os.tmpdir(), `dd-${newExpectedKey}.json`))
+        cacheFilePaths.push(getCachePath(newExpectedKey))
         assert.deepStrictEqual(await getModifiedFilesForCheckout(callOptions), { 'committed.spec.js': [1] })
         assert.strictEqual(fs.existsSync(cacheFilePaths[1]), true)
       } finally {

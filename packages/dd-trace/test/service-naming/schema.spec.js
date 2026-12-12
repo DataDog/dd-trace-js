@@ -54,7 +54,10 @@ describe('Service naming', () => {
       beforeEach(() => {
         versions = { v0: { getOpName: sinon.spy(), getServiceName: sinon.spy() } }
         singleton = require('../../src/service-naming')
-        singleton.configure({ tracing: { DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0' }, service: 'test-service' })
+        singleton.configure({
+          tracing: { DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0' },
+          resource: { DD_SERVICE: 'test-service' },
+        })
         singleton.schemas = versions
       })
 

@@ -88,7 +88,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
       }
     }
 
-    const exporter = new ControlledExporter({ agent: { DD_TRACE_AGENT_URL: url }, tags })
+    const exporter = new ControlledExporter({ agent: { DD_TRACE_AGENT_URL: url }, resource: {}, tags })
     return {
       exporter,
       finishAgentInfo (...args) {
@@ -110,6 +110,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
 
     const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
       agent: { DD_TRACE_AGENT_URL: url },
+      resource: {},
       tags,
     })
 
@@ -288,6 +289,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
       }))
     const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
       agent: { DD_TRACE_AGENT_URL: url },
+      resource: {},
       tags,
     })
 
@@ -335,6 +337,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
     it('should initialise AgentlessWriter and CoverageWriter', async () => {
       const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
+        resource: {},
         tags,
       })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
@@ -349,6 +352,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
       }
       const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
+        resource: {},
         tags,
       })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
@@ -368,6 +372,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
       }
       const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
+        resource: {},
         tags,
       })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
@@ -386,6 +391,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
       it('should initialise DynamicInstrumentationLogsWriter', async () => {
         const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
           agent: { DD_TRACE_AGENT_URL: url },
+          resource: {},
           tags,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })
@@ -400,6 +406,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
         }
         const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
           agent: { DD_TRACE_AGENT_URL: url },
+          resource: {},
           tags,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })
@@ -425,6 +432,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
     it('should initialise AgentWriter', async () => {
       const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
+        resource: {},
         tags,
       })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
@@ -447,6 +455,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
               DD_TRACE_AGENT_URL: url,
               DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
             },
+            resource: {},
             tags,
           },
           prioritySampler
@@ -488,6 +497,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
       }
       const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
+        resource: {},
         tags,
       })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
@@ -506,6 +516,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
       }
       const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
+        resource: {},
         tags,
       })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
@@ -527,6 +538,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
       it('should not initialise DynamicInstrumentationLogsWriter', async () => {
         const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
           agent: { DD_TRACE_AGENT_URL: url },
+          resource: {},
           tags,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })
@@ -541,6 +553,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
         }
         const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
           agent: { DD_TRACE_AGENT_URL: url },
+          resource: {},
           tags,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })
@@ -569,6 +582,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
       const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
         flush: { DD_TRACE_FLUSH_INTERVAL: flushInterval },
+        resource: {},
         tags,
       })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
@@ -598,6 +612,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
       const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
         flush: { DD_TRACE_FLUSH_INTERVAL: flushInterval },
+        resource: {},
         tags,
       })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
@@ -633,6 +648,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
         }))
       const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
+        resource: {},
         tags,
       })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
@@ -662,6 +678,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
 
       const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
+        resource: {},
         tags,
       })
 
@@ -682,6 +699,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
 
       const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
+        resource: {},
         tags,
       })
 
@@ -715,6 +733,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
         })
       const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
+        resource: {},
         tags,
       })
       await agentProxyCiVisibilityExporter._canUseCiVisProtocolPromise
@@ -769,6 +788,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
 
       const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
+        resource: {},
         tags,
       })
 
@@ -789,6 +809,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
 
       const agentProxyCiVisibilityExporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
+        resource: {},
         tags,
       })
 
@@ -812,6 +833,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
 
         const exporter = new AgentProxyCiVisibilityExporter({
           agent: { DD_TRACE_AGENT_URL: url },
+          resource: {},
           tags,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })
@@ -834,6 +856,7 @@ describe('AgentProxyCiVisibilityExporter', () => {
 
       const exporter = new AgentProxyCiVisibilityExporter({
         agent: { DD_TRACE_AGENT_URL: url },
+        resource: {},
         tags,
       })
 

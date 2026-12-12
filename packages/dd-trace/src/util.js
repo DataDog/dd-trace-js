@@ -131,16 +131,18 @@ function getSegment (string, separator, index, fallback) {
 
 /**
  * Return the path portion of a request target, dropping any query string and fragment.
- * The two scans avoid the array and substring a `split(/[?#]/)` allocates per call.
  *
  * @param {string} target
  */
 function stripQueryAndFragment (target) {
-  let cut = target.indexOf('?')
-  const fragment = target.indexOf('#')
-  if (cut === -1 || (fragment !== -1 && fragment < cut)) {
-    cut = fragment
+  let query = target.indexOf('?')
+  // For a long query, the fragment search only needs the prefix before it.
+  if (query !== -1 && target.length - query >= 64) {
+    target = target.slice(0, query)
+    query = -1
   }
+  const fragment = target.indexOf('#')
+  const cut = query === -1 || (fragment !== -1 && fragment < query) ? fragment : query
   return cut === -1 ? target : target.slice(0, cut)
 }
 
@@ -198,6 +200,32 @@ function truncateString (value, maxLength, suffix = '') {
   return (' ' + value.slice(0, maxLength - suffix.length)).slice(1) + suffix
 }
 
+/**
+ * Decode percent-encoding like `decodeURIComponent`, but return the value as is if a `%` doesn't start an escape
+ * sequence, as in a file named `100%.ts`.
+ *
+ * @param {string} value - The value to decode
+ */
+function safeDecodeURIComponent (value) {
+  if (!value.includes('%')) return value
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+/**
+ * Decode the percent-encoding in the path of a file URL, but keep its query and fragment as they are, because URLs
+ * whose queries only differ in their encoding load distinct ES modules.
+ *
+ * @param {string} url - The file URL, the part of it that follows `file://`, or a URL relative to a file URL
+ */
+function decodeFileUrl (url) {
+  const path = stripQueryAndFragment(url)
+  return path === url ? safeDecodeURIComponent(url) : safeDecodeURIComponent(path) + url.slice(path.length)
+}
+
 module.exports = {
   isEmpty,
   isTrue,
@@ -206,6 +234,8 @@ module.exports = {
   globMatch,
   getSegment,
   stripQueryAndFragment,
+  safeDecodeURIComponent,
+  decodeFileUrl,
   ddBasePath: globalThis.__DD_ESBUILD_BASEPATH ||
     calculateDDBasePath(typeof __dirname === 'string' ? __dirname : undefined),
   normalizePluginEnvName,

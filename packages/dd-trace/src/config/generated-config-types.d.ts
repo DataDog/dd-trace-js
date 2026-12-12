@@ -7,6 +7,7 @@ export interface GeneratedConfig {
   _DD_TEST_PARALLELIZATION_METADATA_FILE: string | undefined;
   _DD_TRACE_METRICS_OTEL_FLUSH_INTERVAL: number;
   agent: {
+    DD_SITE: string;
     DD_TRACE_AGENT_PROTOCOL_VERSION: string;
     DD_TRACE_AGENT_URL: URL;
   };
@@ -89,6 +90,7 @@ export interface GeneratedConfig {
   DD_APM_FLUSH_DEADLINE_MILLISECONDS: number;
   DD_APP_KEY: string | undefined;
   DD_AZURE_RESOURCE_GROUP: string | undefined;
+  DD_AZURE_SUBSCRIPTION_ID: string | undefined;
   DD_BUNDLER_INJECT_GIT_METADATA: boolean;
   DD_CRASHTRACKING_ENABLED: boolean;
   DD_CUSTOM_PARENT_ID: string | undefined;
@@ -300,6 +302,7 @@ export interface GeneratedConfig {
   DD_TRACE_HAPI_HAPI_ENABLED: boolean;
   DD_TRACE_HONO_ENABLED: boolean;
   DD_TRACE_HTTP_CLIENT_ERROR_STATUSES: string | undefined;
+  DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE: boolean;
   DD_TRACE_HTTP_ENABLED: boolean;
   DD_TRACE_HTTP_SERVER_ERROR_STATUSES: string;
   DD_TRACE_HTTP2_ENABLED: boolean;
@@ -570,6 +573,9 @@ export interface GeneratedConfig {
     pollInterval: number;
   };
   reportHostname: boolean;
+  resource: {
+    DD_SERVICE: string;
+  };
   rum: {
     DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: boolean;
   };
@@ -586,8 +592,6 @@ export interface GeneratedConfig {
     DD_TRACE_SAMPLE_RATE: number | undefined;
     DD_TRACE_SAMPLING_RULES: import('../../../../index').SamplingRule[];
   };
-  service: string;
-  site: string;
   startupLogs: boolean;
   stats: {
     DD_TRACE_STATS_COMPUTATION_ENABLED: boolean;
@@ -606,6 +610,7 @@ export interface GeneratedConfig {
     DD_CIVISIBILITY_AGENTLESS_ENABLED: boolean;
     DD_CIVISIBILITY_AGENTLESS_URL: URL | undefined;
     DD_CIVISIBILITY_AUTO_INSTRUMENTATION_PROVIDER: string | undefined;
+    DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: boolean;
     DD_CIVISIBILITY_CODE_COVERAGE_REPORT_UPLOAD_ENABLED: boolean;
     DD_CIVISIBILITY_DANGEROUSLY_FORCE_COVERAGE: boolean;
     DD_CIVISIBILITY_DANGEROUSLY_FORCE_TEST_SKIPPING: boolean;
@@ -717,12 +722,14 @@ export interface GeneratedEnvVarConfig {
   DD_APPSEC_TRACE_RATE_LIMIT: number;
   DD_APPSEC_WAF_TIMEOUT: number;
   DD_AZURE_RESOURCE_GROUP: string | undefined;
+  DD_AZURE_SUBSCRIPTION_ID: string | undefined;
   DD_BUNDLER_INJECT_GIT_METADATA: boolean;
   DD_CAPTURE_LAMBDA_PAYLOAD: boolean;
   DD_CAPTURE_LAMBDA_PAYLOAD_MAX_DEPTH: number;
   DD_CIVISIBILITY_AGENTLESS_ENABLED: boolean;
   DD_CIVISIBILITY_AGENTLESS_URL: URL | undefined;
   DD_CIVISIBILITY_AUTO_INSTRUMENTATION_PROVIDER: string | undefined;
+  DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: boolean;
   DD_CIVISIBILITY_CODE_COVERAGE_REPORT_UPLOAD_ENABLED: boolean;
   DD_CIVISIBILITY_DANGEROUSLY_FORCE_COVERAGE: boolean;
   DD_CIVISIBILITY_DANGEROUSLY_FORCE_TEST_SKIPPING: boolean;
@@ -1078,6 +1085,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_HEADER_TAGS: string[];
   DD_TRACE_HONO_ENABLED: boolean;
   DD_TRACE_HTTP_CLIENT_ERROR_STATUSES: string | undefined;
+  DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE: boolean;
   DD_TRACE_HTTP_ENABLED: boolean;
   DD_TRACE_HTTP_SERVER_ERROR_STATUSES: string;
   DD_TRACE_HTTP2_ENABLED: boolean;

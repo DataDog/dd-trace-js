@@ -23,7 +23,7 @@ describe('LLMObsEvalMetricsWriter', () => {
 
   it('constructs the url with the correct values', () => {
     writer = new LLMObsEvalMetricsWriter({
-      agent: {}, site: 'datadoghq.com',
+      agent: { DD_SITE: 'datadoghq.com' },
     })
     writer.setAgentless(true)
 
@@ -44,8 +44,7 @@ describe('LLMObsEvalMetricsWriter', () => {
 
   it('builds the payload correctly', () => {
     writer = new LLMObsEvalMetricsWriter({
-      agent: {},
-      site: 'datadoghq.com',
+      agent: { DD_SITE: 'datadoghq.com' },
       DD_API_KEY: 'test',
     })
     writer.setAgentless(true)

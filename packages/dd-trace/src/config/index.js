@@ -429,7 +429,7 @@ class Config extends ConfigBase {
     }
 
     if (this.isCiVisibility) {
-      setAndTrack(this, 'isServiceUserProvided', trackedConfigOrigins.has('service'))
+      setAndTrack(this, 'isServiceUserProvided', trackedConfigOrigins.has('resource.DD_SERVICE'))
       this.tags[ORIGIN_KEY] = 'ciapp-test'
     }
     // Compute OTLP logs and metrics URLs to send payloads to the active Datadog Agent
@@ -607,14 +607,14 @@ class Config extends ConfigBase {
     }
 
     let isServiceNameInferred = false
-    if (!trackedConfigOrigins.has('service')) {
+    if (!trackedConfigOrigins.has('resource.DD_SERVICE')) {
       if (this.tags.service) {
-        setAndTrack(this, 'service', this.tags.service)
+        setAndTrack(this, 'resource.DD_SERVICE', this.tags.service)
       } else {
         const NX_TASK_TARGET_PROJECT = getEnvironmentVariable('NX_TASK_TARGET_PROJECT')
         if (NX_TASK_TARGET_PROJECT) {
           if (DD_MAJOR >= 6 || this.DD_ENABLE_NX_SERVICE_NAME) {
-            setAndTrack(this, 'service', normalizeService(NX_TASK_TARGET_PROJECT) || 'node')
+            setAndTrack(this, 'resource.DD_SERVICE', normalizeService(NX_TASK_TARGET_PROJECT) || 'node')
             isServiceNameInferred = true
           } else if (DD_MAJOR < 6) {
             log.warn(
@@ -627,7 +627,7 @@ class Config extends ConfigBase {
         }
       }
 
-      if (!this.service) {
+      if (!this.resource.DD_SERVICE) {
         const serverlessName = IS_SERVERLESS
           ? (
               getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME') ||
@@ -637,8 +637,9 @@ class Config extends ConfigBase {
             )
           : undefined
 
-        setAndTrack(this, 'service', normalizeService(serverlessName) || normalizeService(pkg.name) || 'node')
-        this.tags.service ??= /** @type {string} */ (this.service)
+        setAndTrack(this, 'resource.DD_SERVICE',
+          normalizeService(serverlessName) || normalizeService(pkg.name) || 'node')
+        this.tags.service ??= /** @type {string} */ (this.resource.DD_SERVICE)
         isServiceNameInferred = true
       }
     }
@@ -648,8 +649,8 @@ class Config extends ConfigBase {
     set(this, 'isServiceNameInferred', isServiceNameInferred)
 
     // Add missing tags, in case they are defined otherwise.
-    if (this.service) {
-      this.tags.service = this.service
+    if (this.resource.DD_SERVICE) {
+      this.tags.service = this.resource.DD_SERVICE
     }
     if (this.env) {
       this.tags.env = this.env
@@ -847,7 +848,7 @@ class Config extends ConfigBase {
     // agent (DD_AGENT_HOST / DD_TRACE_AGENT_URL) also reach OTLP on that host. In agentless mode
     // there is no agent to relay through, so OTLP goes straight to the per-site intake instead.
     const otlpAgentlessOrigin = agentlessTracingEnabled && !this.OTEL_EXPORTER_OTLP_ENDPOINT
-      ? createSiteUrl(this.site, 'otlp')?.origin
+      ? createSiteUrl(this.agent.DD_SITE, 'otlp')?.origin
       : undefined
     const defaultOtlpBase = otlpAgentlessOrigin ??
       this.OTEL_EXPORTER_OTLP_ENDPOINT?.replace(/\/$/, '') ?? `http://${agentHostname}:4318`
@@ -1027,7 +1028,7 @@ function warnWrongOtelSettings () {
     ['OTEL_LOG_LEVEL', ['DD_TRACE_LOG_LEVEL'], 'logLevel'],
     ['OTEL_PROPAGATORS', ['DD_TRACE_PROPAGATION_STYLE']],
     // eslint-disable-next-line eslint-rules/eslint-env-aliases
-    ['OTEL_SERVICE_NAME', ['DD_SERVICE'], 'service'],
+    ['OTEL_SERVICE_NAME', ['DD_SERVICE'], 'resource.DD_SERVICE'],
     ['OTEL_TRACES_SAMPLER', ['DD_TRACE_SAMPLE_RATE']],
     ['OTEL_TRACES_SAMPLER_ARG', ['DD_TRACE_SAMPLE_RATE']],
     ['OTEL_TRACES_EXPORTER', ['DD_TRACE_ENABLED']],

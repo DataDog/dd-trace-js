@@ -25,5 +25,6 @@ module.exports = [
   entry('Server', '_wrapHandler', 'Sync'),
   entry('Server', 'projectCallToolResult', 'Sync'),
   entry('McpServer', 'registerTool', 'Sync'),
+  entry('McpServer', 'setToolRequestHandlers', 'Sync'),
   entry('McpServer', 'executeToolHandler', 'Async'),
 ]

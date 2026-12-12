@@ -159,6 +159,7 @@ moduleTypes.forEach(({
       expectCoveragePayloads = true,
       specPattern = SPEC_PATTERN,
       assertEvents,
+      env = {},
     } = {}) {
       const receiver = await new FakeCiVisIntake().start()
       receiver.setSettings(settings)
@@ -183,6 +184,7 @@ moduleTypes.forEach(({
             ...getCiVisAgentlessConfig(receiver.port),
             CYPRESS_BASE_URL: webAppBaseUrl,
             SPEC_PATTERN: specPattern,
+            ...env,
           },
         }
       )
@@ -363,6 +365,27 @@ moduleTypes.forEach(({
         settings: {
           itr_enabled: true,
           code_coverage: false,
+          coverage_report_upload_enabled: false,
+          tests_skipping: true,
+        },
+        expectCoveragePayloads: false,
+      })
+
+      assert.strictEqual(result.isTiaSkipped, 'true')
+      assert.strictEqual(result.skippedTests.length, 1)
+      assert.strictEqual(result.skippedTests[0].meta[TEST_STATUS], 'skip')
+      assert.strictEqual(result.codeCoverageLinesPct, undefined)
+    })
+
+    // DD_CIVISIBILITY_CODE_COVERAGE_ENABLED=false turns TIA code coverage off even when the backend enables it:
+    // TIA still skips, but no test coverage payload is sent.
+    it('does not upload citestcov payloads when DD_CIVISIBILITY_CODE_COVERAGE_ENABLED is false', async () => {
+      const result = await runCypress({
+        env: { DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: 'false' },
+        testsToSkip: [SKIPPED_TEST],
+        settings: {
+          itr_enabled: true,
+          code_coverage: true,
           coverage_report_upload_enabled: false,
           tests_skipping: true,
         },

@@ -94,12 +94,12 @@ describe('Tracer', () => {
 
     config = {
       traceId: {},
-      service: 'service',
+      resource: { DD_SERVICE: 'service' },
+      tags: {},
       url: 'http://test:7777',
       flush: { DD_TRACE_FLUSH_INTERVAL: 2000 },
       sampleRate: 0.5,
       logger: 'logger',
-      tags: {},
       debug: true,
       experimental: {},
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: false },

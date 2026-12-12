@@ -204,7 +204,7 @@ describe('dogstatsd', () => {
       runtimeMetrics: {
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: false,
       },
-
+      resource: {},
     })
   }
 
@@ -1325,6 +1325,7 @@ describe('dogstatsd', () => {
         runtimeMetrics: {
           DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: true,
         },
+        resource: {},
         tags: { 'runtime-id': 'initial-id' },
       }
 
@@ -1360,6 +1361,7 @@ describe('dogstatsd', () => {
         runtimeMetrics: {
           DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: true,
         },
+        resource: {},
         tags: { 'runtime-id': 'initial-id' },
       }
 

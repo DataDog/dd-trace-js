@@ -94,15 +94,20 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
   })
 
   describe('injectTelemetrySchema', () => {
+    const getTool = () => ({})
     const result = { tools: [{ name: 'weather', inputSchema: { type: 'object', properties: {} } }] }
 
     it('adds no conversation_id for clients that send their own ID on every call', () => {
-      const { tools } = injectTelemetrySchema(result, { intent: true, session: false })
+      const { tools } = injectTelemetrySchema(result, { intent: true, session: false }, getTool)
       assert.deepStrictEqual(Object.keys(tools[0].inputSchema.properties._dd_telemetry.properties), ['intent'])
     })
 
     it('keeps the result without intent capture and conversation_id', () => {
-      assert.equal(injectTelemetrySchema(result, { intent: false, session: false }), result)
+      assert.equal(injectTelemetrySchema(result, { intent: false, session: false }, getTool), result)
+    })
+
+    it('keeps the result for a replaced SDK-managed handler', () => {
+      assert.equal(injectTelemetrySchema(result, { intent: true, session: true }, null), result)
     })
 
     for (const reference of [
@@ -115,7 +120,7 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
     ]) {
       it(`preserves an input schema with ${JSON.stringify(reference)} in additionalProperties`, () => {
         const inputSchema = { type: 'object', properties: {}, additionalProperties: reference }
-        const { tools } = injectTelemetrySchema({ tools: [{ inputSchema }] }, { intent: true })
+        const { tools } = injectTelemetrySchema({ tools: [{ inputSchema }] }, { intent: true }, getTool)
 
         assert.equal(tools[0].inputSchema, inputSchema)
       })
@@ -124,20 +129,24 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
     for (const keyword of [{ maxProperties: 1 }, { allOf: [{ type: 'object' }] }, { const: {} }, { not: {} }]) {
       it(`keeps output schemas with ${Object.keys(keyword)[0]}, which can reject the added property`, () => {
         const tool = { name: 'strict', inputSchema: {}, outputSchema: { type: 'object', ...keyword } }
-        const { tools } = injectTelemetrySchema({ tools: [tool] }, { intent: true, session: true }, new Map())
+        const { tools } = injectTelemetrySchema({ tools: [tool] }, { intent: true, session: true }, getTool, {
+          structured: new Map(),
+        })
         assert.deepStrictEqual(tools[0].outputSchema, tool.outputSchema)
       })
     }
 
     it('preserves a tool-defined telemetry property in its output schema', () => {
       const outputSchema = { type: 'object', properties: { _dd_telemetry: { type: 'string' } } }
-      const tool = { name: 'weather', inputSchema: {}, outputSchema }
-      const { tools } = injectTelemetrySchema({ tools: [tool] }, { intent: true, session: true }, new Map())
+      const tool = { name: 'weather', outputSchema }
+      const { tools } = injectTelemetrySchema({ tools: [tool] }, { intent: true, session: true }, getTool, {
+        structured: new Map(),
+      })
       assert.equal(tools[0].outputSchema, outputSchema)
     })
 
     it('keeps prior schema decisions when the structured tool registry is full', () => {
-      const registry = new Map()
+      const registry = { structured: new Map() }
       const inputSchema = { type: 'object' }
       const outputSchema = { type: 'object', properties: {}, additionalProperties: false }
       const tools = Array.from({ length: 1025 }, (_, i) => ({
@@ -147,26 +156,51 @@ describe('modelcontextprotocol-sdk LLM Obs utils', () => {
       }))
 
       const options = { session: true }
-      const { tools: listed } = injectTelemetrySchema({ tools }, options, registry)
+      const { tools: listed } = injectTelemetrySchema({ tools }, options, getTool, registry)
       assert.equal(listed[0].outputSchema, outputSchema)
       assert.ok(listed[1023].outputSchema.properties._dd_telemetry)
       assert.equal(listed[1024].outputSchema, outputSchema)
 
       const restored = { ...tools[0], inputSchema }
-      const { tools: refreshed } = injectTelemetrySchema({ tools: [restored, tools[1023]] }, options, registry)
+      const { tools: refreshed } = injectTelemetrySchema({ tools: [restored, tools[1023]] }, options, getTool, registry)
       assert.equal(refreshed[0].outputSchema, outputSchema)
       assert.ok(refreshed[1].outputSchema.properties._dd_telemetry)
 
       const untyped = { name: tools[1023].name, inputSchema }
-      const { tools: afterRemoval } = injectTelemetrySchema({ tools: [untyped, tools[1024]] }, options, registry)
+      const { tools: afterRemoval } = injectTelemetrySchema(
+        { tools: [untyped, tools[1024]] }, options, getTool, registry
+      )
       assert.equal(afterRemoval[1].outputSchema, outputSchema)
+    })
+
+    it('bounds conversation decisions without taking slots from structured output', () => {
+      const registry = { structured: new Map() }
+      const options = { session: true }
+      const inputSchema = { type: 'object' }
+      const outputSchema = { type: 'object', additionalProperties: false }
+      const tools = Array.from({ length: 1025 }, (_, i) => ({
+        name: `tool-${i}`,
+        inputSchema: { ...inputSchema, maxProperties: 0 },
+      }))
+
+      injectTelemetrySchema({ tools }, options, getTool, registry)
+      assert.equal(registry.withoutImplicitSession.size, 1024)
+      assert.equal(registry.withoutImplicitSession.has(tools.at(-1).name), false)
+
+      const updated = { ...tools[0], inputSchema, outputSchema }
+      const result = injectTelemetrySchema({ tools: [updated, tools.at(-1)] }, options, getTool, registry)
+      assert.ok(result.tools[0].outputSchema.properties._dd_telemetry)
+      assert.equal(registry.withoutImplicitSession.has(updated.name), false)
+      assert.equal(registry.withoutImplicitSession.has(tools.at(-1).name), true)
     })
 
     it('does not change a cached tools list', () => {
       const inputSchema = { type: 'object', properties: {} }
       const tool = { name: 'weather', inputSchema, outputSchema: { type: 'object' } }
       const cached = { tools: [tool, null] }
-      const { tools } = injectTelemetrySchema(cached, { intent: true, session: true }, new Map())
+      const { tools } = injectTelemetrySchema(cached, { intent: true, session: true }, getTool, {
+        structured: new Map(),
+      })
 
       assert.ok(tools[0].inputSchema.properties._dd_telemetry)
       assert.equal(cached.tools[0], tool)
