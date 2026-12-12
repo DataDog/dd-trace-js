@@ -12,38 +12,14 @@ inputs:
 runs:
   using: composite
   steps:
-    # Resolve the version from the input alias. Exact patch versions come from
-    # packages/dd-trace/test/plugins/versions/package.json, kept up-to-date by
-    # Renovate. Falls back to the bare major when the file is absent
-    # (e.g. sparse checkouts that only include .github/).
-    - name: Resolve Node.js version
+    # JavaScript actions use the runner's Node.js even in images without Node on PATH.
+    - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       id: node-version
       env:
         VERSION: ${{ inputs.version }}
         LATEST_VERSION: ${{ env.LATEST_VERSION }}
-      shell: bash
-      run: |
-        node_version() {
-          local file="packages/dd-trace/test/plugins/versions/package.json"
-          [ -f "$file" ] && node -p \
-            "require('./${file}').dependencies['node-${1}'].replace('npm:node@','')" \
-            || echo "${1}"
-        }
-        case "$VERSION" in
-          eol)         version=16 ;;
-          # Pinned to 18 rather than derived from package.json engines.node: CI keeps testing the
-          # oldest version we still exercise (18) even though the shipped engines floor is now >=22.
-          # See the Widen engines.node for CI step below, which restores >=18 on the 18/20 legs.
-          oldest)      version=$(node_version 18) ;;
-          maintenance) version=$(node_version 20) ;;
-          active)      version=$(node_version 24) ;;
-          latest)      version=${LATEST_VERSION:-$(node_version 26)}
-                      # When a custom/nightly version is requested via latest,
-                      # force tracer init past the engines upper-bound guard.
-                      [ -n "$LATEST_VERSION" ] && echo "DD_INJECT_FORCE=true" >> "$GITHUB_ENV" || true ;;
-          *)           version=$VERSION ;;
-        esac
-        echo "version=$version" >> "$GITHUB_OUTPUT"
+      with:
+        script: require('./.github/actions/node/resolve-version').writeNodeVersion()
 
     # registry-url is left empty for jobs that don't publish: setup-node only writes an
     # .npmrc auth placeholder when it's set, and since v7.0.0 no longer backstops that

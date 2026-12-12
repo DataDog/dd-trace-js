@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -12,6 +12,7 @@ import YAML from 'yaml'
 
 const require = createRequire(import.meta.url)
 const { getWebdriverioVersions } = require('../integration-tests/webdriverio/versions')
+const { dependencies } = require('../packages/dd-trace/test/plugins/versions/package.json')
 const repositoryDirectory = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const generatorPath = path.join(repositoryDirectory, 'scripts/generate-supported-integrations.js')
 const {
@@ -20,13 +21,12 @@ const {
 } = require('./generate-supported-integrations')
 
 const nodeAliases = {
-  'node-18': 'npm:node@18.20.8',
-  'node-20': 'npm:node@20.20.2',
-  'node-22': 'npm:node@22.24.0',
-  'node-24': 'npm:node@24.24.0',
-  'node-26': 'npm:node@26.14.0',
+  ...dependencies,
   'node-28': 'npm:node@28.0.0',
 }
+const [node18, node20, node22, node24, node26] = [18, 20, 22, 24, 26].map(major =>
+  dependencies[`node-${major}`].replace('npm:node@', '')
+)
 
 const mariadbPackageVersions = ['2.5.6', '3.0.0', '3.1.0', '3.4.0', '3.4.5', '3.5.1', '3.5.2', '3.5.3', '3.5.4']
 
@@ -54,7 +54,7 @@ describe('generate supported integrations', () => {
       autoInstrumented: true,
       versions: [{
         testedRuntimes: {
-          node: ['26.14.0'],
+          node: [node26],
         },
         supportedRange: '*',
         tested: [],
@@ -71,19 +71,19 @@ describe('generate supported integrations', () => {
       getPackageVersions: () => Promise.reject(new Error('Node.js built-ins do not use npm metadata')),
     })
 
-    assert.deepStrictEqual(rows[0].versions[0].testedRuntimes.node, ['26.14.0'])
+    assert.deepStrictEqual(rows[0].versions[0].testedRuntimes.node, [node26])
   })
 
   it('uses the tested package versions active on each Node.js line', async () => {
     const { rows } = await generateSupportedIntegrations({
       nodeVersions: [
-        '18.20.8',
-        '26.14.0',
+        node18,
+        node26,
       ],
       plugins: new Map([['express', 'express']]),
       instrumentations: new Map([
-        ['18.20.8', new Map([['express', [{ versions: ['>=4 <5'] }]]])],
-        ['26.14.0', new Map([['express', [{ versions: ['>=4 <6'], node: '>=26' }]]])],
+        [node18, new Map([['express', [{ versions: ['>=4 <5'] }]]])],
+        [node26, new Map([['express', [{ versions: ['>=4 <6'], node: '>=26' }]]])],
       ]),
       getPackageVersions: dependency => {
         assert.strictEqual(dependency, 'express')
@@ -97,13 +97,13 @@ describe('generate supported integrations', () => {
       autoInstrumented: true,
       versions: [{
         testedRuntimes: {
-          node: ['26.14.0'],
+          node: [node26],
         },
         supportedRange: '>=4 <6',
         tested: ['4.0.0', '4.22.1', '5.2.1'],
       }, {
         testedRuntimes: {
-          node: ['18.20.8'],
+          node: [node18],
         },
         supportedRange: '>=4 <5',
         tested: ['4.0.0', '4.22.1'],
@@ -113,9 +113,9 @@ describe('generate supported integrations', () => {
 
   it('includes versioned integration tests without capping declared support', async () => {
     const nodeVersions = [
-      '20.20.2',
-      '24.24.0',
-      '26.14.0',
+      node20,
+      node24,
+      node26,
     ]
     const plugins = new Map([
       ['@azure/event-hubs', 'azure-event-hubs'],
@@ -138,7 +138,7 @@ describe('generate supported integrations', () => {
     for (const row of rows) {
       const major = row.integrationName === 'azure-service-bus' ? 7 : 6
       assert.deepStrictEqual(row.versions, [{
-        testedRuntimes: { node: ['26.14.0', '24.24.0'] },
+        testedRuntimes: { node: [node26, node24] },
         supportedRange: `>=${major}.0.0`,
         tested: [`${major}.0.0`, `${major}.0.4`],
       }])
@@ -147,10 +147,10 @@ describe('generate supported integrations', () => {
 
   it('removes ranges covered by another active declaration', async () => {
     const { rows } = await generateSupportedIntegrations({
-      nodeVersions: ['26.14.0'],
+      nodeVersions: [node26],
       plugins: new Map([['express', 'express']]),
       instrumentations: new Map([
-        ['26.14.0', new Map([['express', [
+        [node26, new Map([['express', [
           { versions: ['>=4'] },
           { versions: ['4'] },
           { versions: ['>=4.0.0 <4.3.0'] },
@@ -166,10 +166,10 @@ describe('generate supported integrations', () => {
 
   it('keeps the first of two equivalent active ranges', async () => {
     const { rows } = await generateSupportedIntegrations({
-      nodeVersions: ['26.14.0'],
+      nodeVersions: [node26],
       plugins: new Map([['express', 'express']]),
       instrumentations: new Map([
-        ['26.14.0', new Map([['express', [
+        [node26, new Map([['express', [
           { versions: ['4'] },
           { versions: ['>=4 <5'] },
         ]]])],
@@ -182,7 +182,7 @@ describe('generate supported integrations', () => {
 
   it('omits dependencies without instrumentation on a tested runtime', async () => {
     const { rows } = await generateSupportedIntegrations({
-      nodeVersions: ['26.14.0'],
+      nodeVersions: [node26],
       plugins: new Map([['express', 'express']]),
       instrumentations: new Map(),
       getPackageVersions: () => Promise.reject(new Error('Dependencies without hooks do not use npm metadata')),
@@ -195,15 +195,15 @@ describe('generate supported integrations', () => {
     const declarations = [{ versions: ['>=4 <5'], node: '>=26' }]
     const { rows } = await generateSupportedIntegrations({
       nodeVersions: [
-        '18.20.8',
-        '26.14.0',
+        node18,
+        node26,
       ],
       plugins: new Map([['express', 'express']]),
-      instrumentations: testInstrumentations(['18.20.8', '26.14.0'], { express: declarations }),
+      instrumentations: testInstrumentations([node18, node26], { express: declarations }),
       getPackageVersions: () => Promise.resolve(['4.0.0', '4.22.1']),
     })
 
-    assert.deepStrictEqual(rows[0].versions[0].testedRuntimes.node, ['26.14.0'])
+    assert.deepStrictEqual(rows[0].versions[0].testedRuntimes.node, [node26])
   })
 
   it('applies runtime-specific test exclusions to each simulated Node.js version', async () => {
@@ -217,7 +217,7 @@ describe('generate supported integrations', () => {
         },
       },
     }, async () => {
-      const nodeVersions = ['24.24.0', '25.0.0']
+      const nodeVersions = [node24, '25.0.0']
       const { rows } = await generateSupportedIntegrations({
         nodeVersions,
         plugins: new Map([['avsc', 'avsc'], ['@grpc/grpc-js', 'grpc']]),
@@ -232,12 +232,12 @@ describe('generate supported integrations', () => {
 
       assert.deepStrictEqual(rows[0].versions, [
         { testedRuntimes: { node: ['25.0.0'] }, supportedRange: '>=5.0.0', tested: ['5.7.9'] },
-        { testedRuntimes: { node: ['24.24.0'] }, supportedRange: '>=5.0.0', tested: ['5.0.0', '5.7.9'] },
+        { testedRuntimes: { node: [node24] }, supportedRange: '>=5.0.0', tested: ['5.0.0', '5.7.9'] },
       ])
       assert.deepStrictEqual(rows[1].versions, [
         { testedRuntimes: { node: ['25.0.0'] }, supportedRange: '>=1.0.3', tested: ['1.14.7'] },
         {
-          testedRuntimes: { node: ['24.24.0'] },
+          testedRuntimes: { node: [node24] },
           supportedRange: '>=1.0.3',
           tested: ['1.0.3', '1.14.7'],
         },
@@ -249,23 +249,23 @@ describe('generate supported integrations', () => {
     const declarations = [{ versions: ['>=1.0.0'] }]
     const { rows } = await generateSupportedIntegrations({
       nodeVersions: [
-        '22.24.0',
-        '24.24.0',
-        '26.14.0',
+        node22,
+        node24,
+        node26,
       ],
       plugins: new Map([['@confluentinc/kafka-javascript', 'confluentinc-kafka-javascript']]),
-      instrumentations: testInstrumentations(['22.24.0', '24.24.0', '26.14.0'], {
+      instrumentations: testInstrumentations([node22, node24, node26], {
         '@confluentinc/kafka-javascript': declarations,
       }),
       getPackageVersions: () => Promise.resolve(['1.0.0', '1.3.2', '1.4.0', '1.11.0']),
     })
 
     assert.deepStrictEqual(rows[0].versions, [{
-      testedRuntimes: { node: ['24.24.0'] },
+      testedRuntimes: { node: [node24] },
       supportedRange: '>=1.0.0',
       tested: ['1.4.0', '1.11.0'],
     }, {
-      testedRuntimes: { node: ['22.24.0'] },
+      testedRuntimes: { node: [node22] },
       supportedRange: '>=1.0.0',
       tested: ['1.0.0', '1.11.0'],
     }])
@@ -274,9 +274,9 @@ describe('generate supported integrations', () => {
   it('uses alias matrices and included ranges instead of advertising untested runtimes', async () => {
     const declarations = [{ versions: ['>=4.0.0'] }]
     const nodeVersions = [
-      '22.24.0',
-      '24.24.0',
-      '26.14.0',
+      node22,
+      node24,
+      node26,
     ]
     const { rows } = await generateSupportedIntegrations({
       nodeVersions,
@@ -288,17 +288,17 @@ describe('generate supported integrations', () => {
     })
 
     assert.deepStrictEqual(rows.flatMap(row => row.versions.flatMap(version => version.testedRuntimes.node)),
-      ['22.24.0'])
+      [node22])
     assert.ok(!rows[0].versions[0].tested.includes('4.0.0'))
     assert.strictEqual(rows[0].versions[0].supportedRange, '>=4.0.0')
   })
 
   it('reports Couchbase versions only on the Node.js lines that test them', async () => {
     const nodeVersions = [
-      '18.20.8',
-      '22.24.0',
-      '24.24.0',
-      '26.14.0',
+      node18,
+      node22,
+      node24,
+      node26,
     ]
     const { rows } = await generateSupportedIntegrations({
       nodeVersions,
@@ -312,11 +312,11 @@ describe('generate supported integrations', () => {
       integrationName: 'couchbase',
       autoInstrumented: true,
       versions: [{
-        testedRuntimes: { node: ['24.24.0'] },
+        testedRuntimes: { node: [node24] },
         supportedRange: '>=4.2.0',
         tested: ['4.8.0'],
       }, {
-        testedRuntimes: { node: ['18.20.8'] },
+        testedRuntimes: { node: [node18] },
         supportedRange: '>=4.2.0',
         tested: ['4.2.0', '4.7.2'],
       }],
@@ -325,10 +325,10 @@ describe('generate supported integrations', () => {
 
   it('uses include-only matrices and resolves composite action inputs', async () => {
     const nodeVersions = [
-      '18.20.8',
-      '20.20.2',
-      '24.24.0',
-      '26.14.0',
+      node18,
+      node20,
+      node24,
+      node26,
     ]
     const plugins = new Map([['@prisma/client', 'prisma'], ['mariadb', 'mariadb'], ['pino', 'pino']])
     const { rows } = await generateSupportedIntegrations({
@@ -347,9 +347,9 @@ describe('generate supported integrations', () => {
     const runtimes = name => rows.find(row => row.integrationName === name).versions.flatMap(version =>
       version.testedRuntimes.node
     )
-    assert.deepStrictEqual(runtimes('prisma'), ['26.14.0', '18.20.8'])
-    assert.deepStrictEqual(runtimes('mariadb'), ['26.14.0', '18.20.8'])
-    assert.deepStrictEqual(runtimes('pino'), ['26.14.0', '20.20.2'])
+    assert.deepStrictEqual(runtimes('prisma'), [node26, node18])
+    assert.deepStrictEqual(runtimes('mariadb'), [node26, node18])
+    assert.deepStrictEqual(runtimes('pino'), [node26, node20])
   })
 
   it('applies matrix exclusions, re-inclusions, step conditions, and package filters', async () => {
@@ -389,9 +389,43 @@ describe('generate supported integrations', () => {
     }, async () => {
       const { rows } = await generateSupportedIntegrations(workflowOptions())
       assert.deepStrictEqual(rows[0].versions, [{
-        testedRuntimes: { node: ['24.24.0'] }, supportedRange: '>=4 <6', tested: ['5.0.0', '5.2.1'],
+        testedRuntimes: { node: [node24] }, supportedRange: '>=4 <6', tested: ['5.0.0', '5.2.1'],
       }, {
-        testedRuntimes: { node: ['22.24.0'] }, supportedRange: '>=4 <6', tested: ['4.0.0', '4.22.1'],
+        testedRuntimes: { node: [node22] }, supportedRange: '>=4 <6', tested: ['4.0.0', '4.22.1'],
+      }])
+    })
+  })
+
+  it('uses the default Vitest browser pin and honors the legacy override', async () => {
+    await withTestWorkflow({
+      jobs: {
+        browser: {
+          strategy: {
+            matrix: {
+              include: [
+                { version: 'maintenance', legacy: '1' },
+                { version: 'active', legacy: '0' },
+              ],
+            },
+          },
+          steps: [{ uses: './.github/actions/node', with: { version: workflowExpression('matrix.version') } }, {
+            run: 'npm run test:integration:vitest:coverage',
+            env: { SPEC: 'vitest.browser', VITEST_BROWSER_LEGACY: workflowExpression('matrix.legacy') },
+          }],
+        },
+      },
+    }, async () => {
+      const nodeVersions = [node20, node24]
+      const { rows } = await generateSupportedIntegrations({
+        nodeVersions,
+        plugins: new Map([['vitest', 'vitest']]),
+        instrumentations: testInstrumentations(nodeVersions, { vitest: [{ versions: ['>=1.6.0'] }] }),
+        getPackageVersions: () => Promise.resolve(['3.2.6', dependencies.vitest]),
+      })
+      assert.deepStrictEqual(rows[0].versions, [{
+        testedRuntimes: { node: [node24] }, supportedRange: '>=1.6.0', tested: [dependencies.vitest],
+      }, {
+        testedRuntimes: { node: [node20] }, supportedRange: '>=1.6.0', tested: ['3.2.6'],
       }])
     })
   })
@@ -418,45 +452,83 @@ describe('generate supported integrations', () => {
     })
   }
 
-  it('uses the CI alias resolver with pinned versions, sparse checkouts, and custom latest versions', () => {
+  it('resolves CI aliases from manifest dependencies before Node.js is on PATH', () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'dd-node-alias-'))
-    const action = YAML.parse(readFileSync(path.join(repositoryDirectory,
+    const setup = YAML.parse(readFileSync(path.join(repositoryDirectory,
       '.github/actions/node/setup/action.yml'), 'utf8'))
-    const command = action.runs.steps.find(step => step.id === 'node-version').run
+    const script = setup.runs.steps.find(step => step.id === 'node-version').with.script
     const output = path.join(directory, 'output')
     const envOutput = path.join(directory, 'env')
-    try {
-      for (const [alias, expected] of Object.entries({
-        eol: '16', oldest: '18.20.8', maintenance: '20.20.2', active: '24.24.0', latest: '26.14.0', 22: '22',
-      })) {
-        const result = spawnSync('bash', ['-c', command], {
-          cwd: repositoryDirectory,
-          env: { ...process.env, VERSION: alias, LATEST_VERSION: '', GITHUB_OUTPUT: output },
-        })
-        assert.strictEqual(result.status, 0, String(result.stderr))
-        assert.ok(readFileSync(output, 'utf8').endsWith(`version=${expected}\n`))
-      }
-      rmSync(output)
-      const sparse = spawnSync('bash', ['-c', command], {
-        cwd: directory, env: { ...process.env, VERSION: 'maintenance', GITHUB_OUTPUT: output }, encoding: 'utf8',
-      })
-      assert.strictEqual(sparse.status, 0)
-      assert.strictEqual(readFileSync(output, 'utf8'), 'version=20\n')
-      rmSync(output)
-      const custom = spawnSync('bash', ['-c', command], {
+    const resolve = (alias, workspace, latestVersion = '') => {
+      rmSync(output, { force: true })
+      return spawnSync(process.execPath, ['-e', script], {
         cwd: repositoryDirectory,
         env: {
           ...process.env,
-          VERSION: 'latest',
-          LATEST_VERSION: '27.0.0-nightly',
-          GITHUB_ENV: envOutput,
+          PATH: directory,
+          VERSION: alias,
+          LATEST_VERSION: latestVersion,
+          GITHUB_WORKSPACE: workspace,
           GITHUB_OUTPUT: output,
+          GITHUB_ENV: envOutput,
         },
         encoding: 'utf8',
       })
-      assert.strictEqual(custom.status, 0)
+    }
+    try {
+      for (const [alias, expected] of Object.entries({
+        '22-pinned': node22,
+        eol: '16',
+        oldest: node18,
+        maintenance: node20,
+        active: node24,
+        latest: node26,
+        22: '22',
+      })) {
+        const result = resolve(alias, repositoryDirectory)
+        assert.strictEqual(result.status, 0, result.stderr)
+        assert.strictEqual(readFileSync(output, 'utf8'), `version=${expected}\n`, alias)
+      }
+      const sparse = resolve('maintenance', directory)
+      assert.strictEqual(sparse.status, 0, sparse.stderr)
+      assert.strictEqual(readFileSync(output, 'utf8'), 'version=20\n')
+
+      const pinned = resolve('22-pinned', repositoryDirectory, '27.0.0-nightly')
+      assert.strictEqual(pinned.status, 0, pinned.stderr)
+      assert.strictEqual(readFileSync(output, 'utf8'), `version=${node22}\n`)
+      assert.strictEqual(existsSync(envOutput), false)
+      const custom = resolve('latest', directory, '27.0.0-nightly')
+      assert.strictEqual(custom.status, 0, custom.stderr)
       assert.strictEqual(readFileSync(output, 'utf8'), 'version=27.0.0-nightly\n')
       assert.strictEqual(readFileSync(envOutput, 'utf8'), 'DD_INJECT_FORCE=true\n')
+
+      const manifest = path.join(directory, 'packages/dd-trace/test/plugins/versions/package.json')
+      mkdirSync(path.dirname(manifest), { recursive: true })
+      const pins = { 'node-22': dependencies['node-22'] }
+      const devDependencies = { 'node-22': 'npm:node@22.0.0' }
+      for (const data of [
+        JSON.stringify({ dependencies: pins }),
+        JSON.stringify({ devDependencies, dependencies: pins }, undefined, 2),
+      ]) {
+        writeFileSync(manifest, data)
+        const result = resolve('22-pinned', directory)
+        assert.strictEqual(result.status, 0, result.stderr)
+        assert.strictEqual(readFileSync(output, 'utf8'), `version=${node22}\n`)
+      }
+      for (const dependencies of [{}, { 'node-22': 'npm:node@22' }]) {
+        writeFileSync(manifest, JSON.stringify({ devDependencies, dependencies }))
+        const invalid = resolve('22-pinned', directory)
+        assert.strictEqual(existsSync(output), false)
+        assert.strictEqual(invalid.status, 1)
+        assert.match(invalid.stderr, /Missing or invalid node-22 pin/)
+      }
+
+      rmSync(manifest)
+      mkdirSync(manifest)
+      const unreadable = resolve('22-pinned', directory)
+      assert.strictEqual(existsSync(output), false)
+      assert.strictEqual(unreadable.status, 1)
+      assert.match(unreadable.stderr, /EISDIR/)
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
@@ -466,20 +538,20 @@ describe('generate supported integrations', () => {
     const declarations = [{ versions: ['>=3.0.0'] }]
     const { rows } = await generateSupportedIntegrations({
       nodeVersions: [
-        '18.20.8',
-        '26.14.0',
+        node18,
+        node26,
       ],
       plugins: new Map([['mariadb', 'mariadb']]),
-      instrumentations: testInstrumentations(['18.20.8', '26.14.0'], { mariadb: declarations }),
+      instrumentations: testInstrumentations([node18, node26], { mariadb: declarations }),
       getPackageVersions: () => Promise.resolve(mariadbPackageVersions),
     })
 
     assert.deepStrictEqual(rows[0].versions, [{
-      testedRuntimes: { node: ['26.14.0'] },
+      testedRuntimes: { node: [node26] },
       supportedRange: '>=3.0.0',
       tested: ['2.5.6', '3.0.0', '3.1.0', '3.4.0', '3.4.5', '3.5.1', '3.5.2', '3.5.3', '3.5.4'],
     }, {
-      testedRuntimes: { node: ['18.20.8'] },
+      testedRuntimes: { node: [node18] },
       supportedRange: '>=3.0.0',
       tested: ['2.5.6', '3.0.0', '3.1.0', '3.4.0', '3.4.5', '3.5.1', '3.5.2', '3.5.4'],
     }])
@@ -488,9 +560,9 @@ describe('generate supported integrations', () => {
   it('does not let test externals enable an inactive instrumentation declaration', async () => {
     const declarations = [{ versions: ['>=3.0.0'], node: '>=20' }]
     const { rows } = await generateSupportedIntegrations({
-      nodeVersions: ['18.20.8'],
+      nodeVersions: [node18],
       plugins: new Map([['mariadb', 'mariadb']]),
-      instrumentations: testInstrumentations(['18.20.8'], { mariadb: declarations }),
+      instrumentations: testInstrumentations([node18], { mariadb: declarations }),
       getPackageVersions: () => Promise.resolve(mariadbPackageVersions),
     })
 
@@ -506,10 +578,10 @@ describe('generate supported integrations', () => {
 
     try {
       await assert.rejects(generateSupportedIntegrations({
-        nodeVersions: ['22.24.0'],
+        nodeVersions: [node22],
         plugins: new Map([['missing-package', 'missing-package']]),
         instrumentations: new Map([
-          ['22.24.0', new Map([['missing-package', [{ versions: ['1.0.0'] }]]])],
+          [node22, new Map([['missing-package', [{ versions: ['1.0.0'] }]]])],
         ]),
       }), /Could not read npm metadata for 'missing-package': 404 Not Found/)
     } finally {
@@ -531,7 +603,7 @@ describe('generate supported integrations', () => {
         },
       },
     }, async () => {
-      const nodeVersions = ['22.24.0', '23.0.0', '24.24.0', '25.0.0', '27.0.0']
+      const nodeVersions = [node22, '23.0.0', node24, '25.0.0', '27.0.0']
       const { rows } = await generateSupportedIntegrations({
         nodeVersions,
         plugins: new Map([['@cucumber/cucumber', 'cucumber']]),
@@ -544,7 +616,7 @@ describe('generate supported integrations', () => {
       assert.deepStrictEqual(rows[0].versions, [{
         supportedRange: '>=7',
         tested: ['7.0.0', '13.3.0'],
-        testedRuntimes: { node: ['27.0.0', '24.24.0', '22.24.0'] },
+        testedRuntimes: { node: ['27.0.0', node24, node22] },
       }, {
         supportedRange: '>=7',
         tested: ['7.0.0'],
@@ -561,10 +633,10 @@ describe('generate supported integrations', () => {
 
     try {
       await assert.rejects(generateSupportedIntegrations({
-        nodeVersions: ['26.14.0'],
+        nodeVersions: [node26],
         plugins: new Map([['express', 'express']]),
         instrumentations: new Map([
-          ['26.14.0', new Map([['express', [{ versions: ['1.0.0'] }]]])],
+          [node26, new Map([['express', [{ versions: ['1.0.0'] }]]])],
         ]),
       }), /Could not resolve 'express@1\.0\.0' from npm metadata/)
     } finally {
@@ -601,7 +673,7 @@ describe('generate supported integrations', () => {
     const directory = mkdtempSync(path.join(tmpdir(), 'dd-supported-versions-'))
     const outputPath = path.join(directory, 'supported_versions.json')
     const options = {
-      nodeVersions: ['26.14.0'],
+      nodeVersions: [node26],
       plugins: new Map([['fs', 'fs']]),
       instrumentations: new Map(),
       getPackageVersions: () => Promise.reject(new Error('Node.js built-ins do not use npm metadata')),
@@ -645,9 +717,9 @@ async function withTestWorkflow (workflow, check) {
 function workflowOptions () {
   const declarations = [{ versions: ['>=4 <6'] }]
   return {
-    nodeVersions: ['22.24.0', '24.24.0'],
+    nodeVersions: [node22, node24],
     plugins: new Map([['express', 'express']]),
-    instrumentations: testInstrumentations(['22.24.0', '24.24.0'], { express: declarations }),
+    instrumentations: testInstrumentations([node22, node24], { express: declarations }),
     getPackageVersions: () => Promise.resolve(['4.0.0', '4.22.1', '5.0.0', '5.2.1']),
   }
 }
