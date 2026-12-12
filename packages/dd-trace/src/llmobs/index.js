@@ -39,6 +39,7 @@ const traceSampledCh = channel('dd-trace:trace:sampled')
 const evalMetricAppendCh = channel('llmobs:eval-metric:append')
 const flushCh = channel('llmobs:writers:flush')
 const injectCh = channel('dd-trace:span:inject')
+const incomingHttpRequestStartCh = channel('dd-trace:incomingHttpRequestStart')
 const registerUserSpanProcessorCh = channel('llmobs:register-processor')
 
 /**
@@ -111,6 +112,10 @@ function enable (config) {
   // distributed tracing for llmobs
   if (!isReinitializing) injectCh.subscribe(handleLLMObsInjection)
 
+  // Subscribing makes the HTTP server plugin keep the inbound request on the store, so the client IP can be
+  // resolved when an LLMObs span finishes (same mechanism as AI Guard).
+  if (!isReinitializing) incomingHttpRequestStartCh.subscribe(noop)
+
   setAgentStrategy(config, useAgentless => {
     if (useAgentless && !(config.DD_API_KEY && config.agent.DD_SITE)) {
       if (DD_MAJOR < 6 || !config?.startupLogs) {
@@ -131,12 +136,15 @@ function enable (config) {
   })
 }
 
+function noop () {}
+
 function disable () {
   if (evalMetricAppendCh.hasSubscribers) evalMetricAppendCh.unsubscribe(handleEvalMetricAppend)
   if (flushCh.hasSubscribers) flushCh.unsubscribe(handleFlush)
   if (spanFinishCh.hasSubscribers) spanFinishCh.unsubscribe(handleSpanProcess)
   if (traceSampledCh.hasSubscribers) traceSampledCh.unsubscribe(handleTraceSampled)
   if (injectCh.hasSubscribers) injectCh.unsubscribe(handleLLMObsInjection)
+  if (incomingHttpRequestStartCh.hasSubscribers) incomingHttpRequestStartCh.unsubscribe(noop)
   if (registerUserSpanProcessorCh.hasSubscribers) registerUserSpanProcessorCh.unsubscribe(handleRegisterProcessor)
 
   const retiredSpanWriter = spanWriter

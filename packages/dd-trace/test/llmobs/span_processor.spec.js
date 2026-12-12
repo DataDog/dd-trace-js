@@ -18,6 +18,7 @@ describe('span processor', () => {
   let LLMObsExporter
   let log
   let getEnvironmentVariable
+  let getActiveRequest
 
   beforeEach(() => {
     writer = {
@@ -37,11 +38,13 @@ describe('span processor', () => {
     }
 
     getEnvironmentVariable = sinon.stub()
+    getActiveRequest = sinon.stub()
     LLMObsSpanProcessor = proxyquire('../../src/llmobs/span_processor', {
       '../../../../package.json': { version: 'x.y.z' },
       '../exporters/llmobs': LLMObsExporter,
       '../log': log,
       '../config/helper': { getEnvironmentVariable },
+      '../appsec/store': { getActiveRequest },
     })
 
     processor = new LLMObsSpanProcessor({
@@ -299,6 +302,63 @@ describe('span processor', () => {
         _dd: {
           cost_tags: ['team', 'feature'],
         },
+      })
+    })
+
+    describe('client ip tags', () => {
+      function processSpan (rootTags) {
+        const tags = {}
+        const span = {
+          _name: 'test',
+          _startTime: 0,
+          _duration: 1,
+          context: () => ({
+            _tags: tags,
+            _trace: rootTags && { started: [{ context: () => ({ getTags: () => rootTags }) }] },
+            getTags: () => tags,
+            getTag: key => tags[key],
+            toTraceId: () => '123',
+            toSpanId: () => '456',
+          }),
+        }
+        LLMObsTagger.tagMap.set(span, { '_ml_obs.meta.span.kind': 'workflow', '_ml_obs.trace_id': 'mlob123' })
+        return processor.format(span).tags
+      }
+
+      it('uses the ip tags already set on the local root span', () => {
+        const tags = processSpan({ 'http.client_ip': '8.8.8.8', 'network.client.ip': '10.0.0.1' })
+
+        assertObjectContains(tags, ['http.client_ip:8.8.8.8', 'network.client.ip:10.0.0.1'])
+        sinon.assert.notCalled(getActiveRequest)
+      })
+
+      it('resolves http.client_ip from forwarding headers of the inbound request', () => {
+        getActiveRequest.returns({ headers: { 'x-forwarded-for': '8.8.8.8' }, socket: { remoteAddress: '10.0.0.1' } })
+
+        const tags = processSpan({})
+
+        assertObjectContains(tags, ['http.client_ip:8.8.8.8', 'network.client.ip:10.0.0.1'])
+      })
+
+      it('falls back to the peer ip when there are no forwarding headers', () => {
+        getActiveRequest.returns({ headers: {}, socket: { remoteAddress: '1.2.3.4' } })
+
+        const tags = processSpan({})
+
+        assertObjectContains(tags, ['http.client_ip:1.2.3.4', 'network.client.ip:1.2.3.4'])
+      })
+
+      it('adds no tags without a root span or inbound request', () => {
+        const tags = processSpan()
+
+        assert.ok(!tags.some(tag => tag.startsWith('http.client_ip:') || tag.startsWith('network.client.ip:')))
+      })
+
+      it('does not tag spans of an outbound client request', () => {
+        // outbound client spans have no inbound request on the store and their own span has no ip tags
+        const tags = processSpan({ 'span.kind': 'client' })
+
+        assert.ok(!tags.some(tag => tag.startsWith('http.client_ip:') || tag.startsWith('network.client.ip:')))
       })
     })
 

@@ -28,6 +28,7 @@ const traceSampledCh = channel('dd-trace:trace:sampled')
 const evalMetricAppendCh = channel('llmobs:eval-metric:append')
 const flushCh = channel('llmobs:writers:flush')
 const injectCh = channel('dd-trace:span:inject')
+const incomingHttpRequestStartCh = channel('dd-trace:incomingHttpRequestStart')
 
 describe('module', () => {
   let llmobsModule
@@ -149,6 +150,18 @@ describe('module', () => {
   after(() => {
     // get rid of mock stubs for writers
     delete require.cache[require.resolve('../../../dd-trace/src/llmobs')]
+  })
+
+  describe('inbound request tracking', () => {
+    it('subscribes to incoming http requests only while enabled', () => {
+      const before = incomingHttpRequestStartCh.hasSubscribers
+
+      llmobsModule.enable({ llmobs: { DD_LLMOBS_ML_APP: 'test', DD_LLMOBS_AGENTLESS_ENABLED: false } })
+      assert.strictEqual(incomingHttpRequestStartCh.hasSubscribers, true)
+
+      llmobsModule.disable()
+      assert.strictEqual(incomingHttpRequestStartCh.hasSubscribers, before)
+    })
   })
 
   describe('handle llmobs info injection', () => {
