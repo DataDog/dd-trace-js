@@ -155,15 +155,10 @@ describe('Lambda AppSec lifecycle', () => {
     assert.strictEqual(responses[0].finished, false)
   })
 
-  for (const [env, override, expected] of [
-    ['false', true, true], ['true', false, false], ['true', null, false], ['true', 0, false],
-    ['true', undefined, true], ['1', undefined, true], ['TrUe', undefined, true],
-    ['false', undefined, false], ['0', undefined, false], ['', undefined, false],
-    ['false', 'false', true],
+  for (const [override, expected] of [
+    [true, true], [false, false], [null, false], [0, false], [undefined, true], ['false', true], ['', false],
   ]) {
-    it(`preserves source AppSec flag fallback: env=${env}, override=${override}`, async () => {
-      process.env.DD_APPSEC_ENABLED = env
-      tracer.use('aws-lambda', {})
+    it(`honors explicit Lambda AppSec overrides with subscribers: ${override}`, async () => {
       const wrapped = facade.wrap(() => ({ statusCode: 200 }), {
         appsecEnabled: override, injectLogContext: false,
       })

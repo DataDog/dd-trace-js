@@ -23,10 +23,9 @@ const legacyStorage = storage('legacy')
 
 const invocationStartChannel = dc.channel('datadog:aws-lambda:invocation:start')
 const invocationEndChannel = dc.channel('datadog:aws-lambda:invocation:end')
+const appsecStartChannel = dc.channel('datadog:lambda:start-invocation')
 
 class AwsLambdaPlugin extends TracingPlugin {
-  #appsecEnabled = false
-
   /** @param {...object} args Plugin constructor arguments. */
   constructor (...args) {
     super(...args)
@@ -147,8 +146,11 @@ class AwsLambdaPlugin extends TracingPlugin {
         log.debug('Unable to patch Lambda console: %s', error)
       }
     }
-    const appsecEnabled = context.config?.appsecEnabled
-    if (appsecEnabled === undefined ? this.#appsecEnabled : appsecEnabled) {
+    const appsecEnabled = context.config?.appsecEnabled === undefined
+      ? this.config.appsecEnabled
+      : context.config.appsecEnabled
+    // Core AppSec owns activation; explicit Lambda overrides retain their legacy precedence.
+    if (appsecEnabled === undefined ? appsecStartChannel.hasSubscribers : appsecEnabled) {
       context.appsecEnabled = true
     }
     invocationStartChannel.publish(context)
@@ -285,9 +287,6 @@ class AwsLambdaPlugin extends TracingPlugin {
 
   /** @param {object} config Plugin configuration. */
   configure (config) {
-    const appsecEnabled = config.appsecEnabled
-    const env = getEnvironmentVariable('DD_APPSEC_ENABLED')?.toLowerCase()
-    this.#appsecEnabled = appsecEnabled === undefined ? env === 'true' || env === '1' : appsecEnabled
     if (config === false || config.enabled === false) unpatchConsole(console)
     return super.configure(config)
   }
