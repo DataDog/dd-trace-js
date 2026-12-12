@@ -3,8 +3,10 @@
 // TODO: move anything related to tracing to TracingPlugin instead
 
 const dc = require('dc-polyfill')
-const logger = require('../log')
+
 const { storage } = require('../../../datadog-core')
+const { getLegacyMetadata } = require('../../../datadog-core/src/legacy-scope')
+const logger = require('../log')
 
 const legacyStorage = storage('legacy')
 
@@ -55,7 +57,7 @@ class StoreBinding {
 
       return !handle?.noop || (data && Object.hasOwn(data, 'currentStore'))
         ? transform(data)
-        : legacyStorage.getStore()
+        : legacyStorage.getActivation(handle)
     }
   }
 
@@ -99,11 +101,11 @@ module.exports = class Plugin {
    * Enter a context with the provided span bound in storage.
    *
    * @param {object} span The span to bind as current.
-   * @param {object=} store Optional existing store to extend; if omitted, uses current store.
+   * @param {object=} store Existing store or activation to extend. Defaults to the current activation.
    */
   enter (span, store) {
-    store ||= legacyStorage.getStore()
-    legacyStorage.enterWith({ ...store, span })
+    store ||= legacyStorage.getActivation()
+    legacyStorage.enterWith({ ...getLegacyMetadata(store), span })
   }
 
   /**
@@ -143,7 +145,7 @@ module.exports = class Plugin {
    * @param {unknown} error Error object or sentinel value.
    */
   addError (error) {
-    const store = legacyStorage.getStore()
+    const store = legacyStorage.getActivation()
 
     if (!store || !store.span) return
 

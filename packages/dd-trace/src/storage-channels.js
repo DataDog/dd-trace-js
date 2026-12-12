@@ -22,7 +22,7 @@ const spanFinishCh = dc.channel('dd-trace:span:finish')
 const tagsUpdateCh = dc.channel('dd-trace:span:tags:update')
 
 function getActiveSpan () {
-  const store = storage('legacy').getStore()
+  const store = storage('legacy').getActivation()
   return store && store.span
 }
 
@@ -45,7 +45,7 @@ let beforeHook
 // restored exactly.
 const installedWrappers = new Map()
 
-function wrapEnterWith (original) {
+function wrapStoreTransition (original) {
   return function (store) {
     const retVal = original.call(this, store)
     if (!inRun && refCount !== 0) enterCh.publish()
@@ -106,12 +106,13 @@ function acquireChannels (needsBeforeHook) {
     // We need to instrument enterWith() on the legacy storage — that's the storage
     // carrying span data and the only one consumers of these channels care about.
     const legacyStorage = storage('legacy')
-    installWrapper(legacyStorage, 'enterWith', wrapEnterWith)
+    installWrapper(legacyStorage, 'enterWith', wrapStoreTransition)
     // In ACF-based implementation run() delegates to enterWith() so it doesn't
     // need to be separately instrumented. In non-ACF implementation run()
     // doesn't delegate to enterWith(), so separate instrumentation is necessary.
     if (!isACFActive) {
       installWrapper(legacyStorage, 'run', wrapRun)
+      installWrapper(legacyStorage, 'restoreHandle', wrapStoreTransition)
     }
   }
 

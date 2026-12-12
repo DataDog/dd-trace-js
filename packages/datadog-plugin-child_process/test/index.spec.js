@@ -27,6 +27,7 @@ function normalizeArgs (methodName, command, options) {
 
 describe('Child process plugin', () => {
   describe('unit tests', () => {
+    const legacyStorage = storage('legacy')
     let tracerStub, configStub, spanStub
 
     beforeEach(() => {
@@ -232,40 +233,36 @@ describe('Child process plugin', () => {
 
     describe('end', () => {
       it('should not call setTag if neither error nor result is passed', () => {
-        sinon.stub(storage('legacy'), 'getStore').returns({ span: spanStub })
         const shellPlugin = new ChildProcessPlugin(tracerStub, configStub)
 
-        shellPlugin.end({})
+        legacyStorage.run({ span: spanStub }, () => shellPlugin.end({}))
 
         sinon.assert.notCalled(spanStub.setTag)
         sinon.assert.notCalled(spanStub.finish)
       })
 
       it('should call setTag with proper code when result is a buffer', () => {
-        sinon.stub(storage('legacy'), 'getStore').returns({ span: spanStub })
         const shellPlugin = new ChildProcessPlugin(tracerStub, configStub)
 
-        shellPlugin.end({ result: Buffer.from('test') })
+        legacyStorage.run({ span: spanStub }, () => shellPlugin.end({ result: Buffer.from('test') }))
 
         sinon.assert.calledOnceWithExactly(spanStub.setTag, 'cmd.exit_code', '0')
         sinon.assert.calledOnceWithExactly(spanStub.finish)
       })
 
       it('should call setTag with proper code when result is a string', () => {
-        sinon.stub(storage('legacy'), 'getStore').returns({ span: spanStub })
         const shellPlugin = new ChildProcessPlugin(tracerStub, configStub)
 
-        shellPlugin.end({ result: 'test' })
+        legacyStorage.run({ span: spanStub }, () => shellPlugin.end({ result: 'test' }))
 
         sinon.assert.calledOnceWithExactly(spanStub.setTag, 'cmd.exit_code', '0')
         sinon.assert.calledOnceWithExactly(spanStub.finish)
       })
 
       it('should call setTag with proper code when an error is thrown', () => {
-        sinon.stub(storage('legacy'), 'getStore').returns({ span: spanStub })
         const shellPlugin = new ChildProcessPlugin(tracerStub, configStub)
 
-        shellPlugin.end({ error: { status: -1 } })
+        legacyStorage.run({ span: spanStub }, () => shellPlugin.end({ error: { status: -1 } }))
 
         sinon.assert.calledOnceWithExactly(spanStub.setTag, 'cmd.exit_code', '-1')
         sinon.assert.calledOnceWithExactly(spanStub.finish)
@@ -274,60 +271,54 @@ describe('Child process plugin', () => {
 
     describe('asyncEnd', () => {
       it('should call setTag with undefined code if neither error nor result is passed', () => {
-        sinon.stub(storage('legacy'), 'getStore').returns({ span: spanStub })
         const shellPlugin = new ChildProcessPlugin(tracerStub, configStub)
 
-        shellPlugin.asyncEnd({})
+        legacyStorage.run({ span: spanStub }, () => shellPlugin.asyncEnd({}))
 
         sinon.assert.calledOnceWithExactly(spanStub.setTag, 'cmd.exit_code', 'undefined')
         sinon.assert.calledOnce(spanStub.finish)
       })
 
       it('should call setTag with proper code when a proper code is returned', () => {
-        sinon.stub(storage('legacy'), 'getStore').returns({ span: spanStub })
         const shellPlugin = new ChildProcessPlugin(tracerStub, configStub)
 
-        shellPlugin.asyncEnd({ result: 0 })
+        legacyStorage.run({ span: spanStub }, () => shellPlugin.asyncEnd({ result: 0 }))
 
         sinon.assert.calledOnceWithExactly(spanStub.setTag, 'cmd.exit_code', '0')
         sinon.assert.calledOnceWithExactly(spanStub.finish)
       })
 
       it('should call setTag with zero when a promisified method returns an output object', () => {
-        sinon.stub(storage('legacy'), 'getStore').returns({ span: spanStub })
         const shellPlugin = new ChildProcessPlugin(tracerStub, configStub)
 
-        shellPlugin.asyncEnd({ result: { stdout: 'test\n', stderr: '' } })
+        legacyStorage.run({ span: spanStub }, () => shellPlugin.asyncEnd({ result: { stdout: 'test\n', stderr: '' } }))
 
         sinon.assert.calledOnceWithExactly(spanStub.setTag, 'cmd.exit_code', '0')
         sinon.assert.calledOnceWithExactly(spanStub.finish)
       })
 
       it('should call setTag with error status when a promisified method rejects', () => {
-        sinon.stub(storage('legacy'), 'getStore').returns({ span: spanStub })
         const shellPlugin = new ChildProcessPlugin(tracerStub, configStub)
 
-        shellPlugin.asyncEnd({ error: { status: 9 } })
+        legacyStorage.run({ span: spanStub }, () => shellPlugin.asyncEnd({ error: { status: 9 } }))
 
         sinon.assert.calledOnceWithExactly(spanStub.setTag, 'cmd.exit_code', '9')
         sinon.assert.calledOnceWithExactly(spanStub.finish)
       })
 
       it('should call setTag with error code when a promisified method rejects without status', () => {
-        sinon.stub(storage('legacy'), 'getStore').returns({ span: spanStub })
         const shellPlugin = new ChildProcessPlugin(tracerStub, configStub)
 
-        shellPlugin.asyncEnd({ error: { code: 'ENOENT' } })
+        legacyStorage.run({ span: spanStub }, () => shellPlugin.asyncEnd({ error: { code: 'ENOENT' } }))
 
         sinon.assert.calledOnceWithExactly(spanStub.setTag, 'cmd.exit_code', 'ENOENT')
         sinon.assert.calledOnceWithExactly(spanStub.finish)
       })
 
       it('should call setTag with zero when a promisified method rejects without an exit code', () => {
-        sinon.stub(storage('legacy'), 'getStore').returns({ span: spanStub })
         const shellPlugin = new ChildProcessPlugin(tracerStub, configStub)
 
-        shellPlugin.asyncEnd({ error: {} })
+        legacyStorage.run({ span: spanStub }, () => shellPlugin.asyncEnd({ error: {} }))
 
         sinon.assert.calledOnceWithExactly(spanStub.setTag, 'cmd.exit_code', '0')
         sinon.assert.calledOnceWithExactly(spanStub.finish)

@@ -38,7 +38,9 @@ class TrpcRequestPlugin extends Plugin {
         const { req } = ctx.arguments[0]
         const carrier = { req }
         this.#carriers.set(req, carrier)
-        return { ...legacyStorage.getStore(), trpcCarrier: carrier }
+        const store = legacyStorage.copyStore()
+        store.trpcCarrier = carrier
+        return store
       })
     this.addSub('tracing:orchestrion:@trpc/server:requestInfo:asyncEnd', this.#setRequestInfo)
     this.addSub('tracing:orchestrion:@trpc/server:procedure:asyncEnd', this.#nameRoute)
