@@ -437,6 +437,9 @@ describe('Telemetry profiler product', () => {
   let clock
   let requests
   let failNextRequest
+  let holdNextRequest
+  /** @type {Array<(error?: Error) => void>} */
+  let heldCallbacks
   let telemetry
 
   beforeEach(() => {
@@ -445,6 +448,8 @@ describe('Telemetry profiler product', () => {
     })
     requests = []
     failNextRequest = false
+    holdNextRequest = false
+    heldCallbacks = []
     telemetry = proxyquire('../../src/telemetry/telemetry', {
       '../exporters/common/docker': {
         id () {
@@ -454,6 +459,12 @@ describe('Telemetry profiler product', () => {
       './send-data': {
         sendData (config, application, host, reqType, payload, cb) {
           requests.push({ reqType, payload })
+          if (holdNextRequest) {
+            // Completes later, when the test calls the held callback.
+            holdNextRequest = false
+            heldCallbacks.push(error => cb?.(error, { reqType, payload }))
+            return
+          }
           const error = failNextRequest ? new Error('agent unavailable') : undefined
           failNextRequest = false
           cb?.(error, { reqType, payload })
@@ -557,6 +568,58 @@ describe('Telemetry profiler product', () => {
     telemetry.updateProfilerEnabled(false)
 
     assert.deepStrictEqual(requests.at(-1), { reqType: 'app-product-change', payload: productChange(false) })
+  })
+
+  it('retries a profiler change that failed to send', () => {
+    start('auto')
+    failNextRequest = true
+    telemetry.updateProfilerEnabled(true)
+
+    clock.tick(DEFAULT_HEARTBEAT_INTERVAL)
+
+    assert.deepStrictEqual(requests.at(-1), {
+      reqType: 'message-batch',
+      payload: [
+        { request_type: 'app-heartbeat', payload: {} },
+        { request_type: 'app-product-change', payload: productChange(true) },
+      ],
+    })
+  })
+
+  it('does not retry a profiler change that fails after a later one was sent', () => {
+    start('auto')
+    holdNextRequest = true
+    telemetry.updateProfilerEnabled(true)
+    telemetry.updateProfilerEnabled(false)
+
+    heldCallbacks[0](new Error('agent unavailable'))
+    clock.tick(DEFAULT_HEARTBEAT_INTERVAL)
+
+    assert.deepStrictEqual(requests.at(-1), { reqType: 'app-heartbeat', payload: {} })
+  })
+
+  it('keeps a pending retry of another request when an outdated profiler change fails', () => {
+    start('auto')
+    holdNextRequest = true
+    telemetry.updateProfilerEnabled(true)
+    telemetry.updateProfilerEnabled(false)
+    const configuration = [{ name: 'DD_TRACE_SAMPLE_RATE', value: 0.5, origin: 'remote_config', seq_id: 1 }]
+    const config = { telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
+    // The first update only records the configuration; the second one sends it, and fails.
+    telemetry.updateConfig(configuration, config)
+    failNextRequest = true
+    telemetry.updateConfig(configuration, config)
+
+    heldCallbacks[0](new Error('agent unavailable'))
+    clock.tick(DEFAULT_HEARTBEAT_INTERVAL)
+
+    assert.deepStrictEqual(requests.at(-1), {
+      reqType: 'message-batch',
+      payload: [
+        { request_type: 'app-heartbeat', payload: {} },
+        { request_type: 'app-client-configuration-change', payload: { configuration } },
+      ],
+    })
   })
 
   it('still batches a pending retry of another request with a profiler change', () => {

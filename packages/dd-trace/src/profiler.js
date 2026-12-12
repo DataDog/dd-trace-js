@@ -115,6 +115,10 @@ function start (config) {
       error
     )
     return false
+  } finally {
+    // A start that fails before the profiler runs (e.g. its native binding doesn't load) announces
+    // no change, yet telemetry may still assume the profiler runs because DD_PROFILING_ENABLED=true.
+    scheduleRunningStateReport()
   }
 }
 
