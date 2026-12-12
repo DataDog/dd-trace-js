@@ -22,10 +22,10 @@ const baseConfig = {
   dataStreams: { DD_DATA_STREAMS_ENABLED: true },
   hostname: '127.0.0.1',
   port: 8126,
-  url: new URL('http://127.0.0.1:8126'),
+  agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
   env: 'test',
   version: 'v1',
-  service: 'service1',
+  resource: { DD_SERVICE: 'service1' },
   tags: { foo: 'foovalue', bar: 'barvalue' },
 }
 

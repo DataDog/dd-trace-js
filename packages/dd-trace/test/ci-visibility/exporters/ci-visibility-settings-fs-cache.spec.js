@@ -101,9 +101,9 @@ function cleanup (exporter, testConfiguration) {
 
 function makeExporter (testOptimization, exporterUrl = url) {
   return new CiVisibilityExporter({
-    url: exporterUrl,
+    agent: { DD_TRACE_AGENT_URL: exporterUrl },
     env: 'test',
-    service: 'dd-trace-js',
+    resource: { DD_SERVICE: 'dd-trace-js' },
     testOptimization,
   })
 }
@@ -971,23 +971,24 @@ describe('ci-visibility settings filesystem cache', () => {
     }
   })
 
-  it('bounds retries when the filesystem cache repeatedly returns invalid settings', async () => {
+  it('passes settings validator to withCache and falls back directly if cache returns invalid settings', async () => {
     const proxyquire = require('proxyquire')
     let withCacheCalls = 0
+    let receivedValidator
     const MockedExporter = proxyquire('../../../src/ci-visibility/exporters/ci-visibility-exporter', {
       '../requests/fs-cache': {
-        getCachePath,
         writeToCache: sinon.stub(),
-        withCache: (key, fetchFn, done) => {
+        withCache: (key, fetchFn, done, ttlMs, validate) => {
           withCacheCalls++
+          receivedValidator = validate
           done(null, { invalid: true })
         },
       },
     })
     const exporter = new MockedExporter({
-      url,
+      agent: { DD_TRACE_AGENT_URL: url },
       env: 'test',
-      service: 'dd-trace-js',
+      resource: { DD_SERVICE: 'dd-trace-js' },
       testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true },
     })
     exporter._resolveCanUseCiVisProtocol(true)
@@ -998,7 +999,276 @@ describe('ci-visibility settings filesystem cache', () => {
 
     const libraryConfig = await requestLibraryConfiguration(exporter)
     assert.strictEqual(libraryConfig.requireGit, false)
-    assert.strictEqual(withCacheCalls, 2)
+    assert.strictEqual(typeof receivedValidator, 'function')
+    assert.strictEqual(receivedValidator({ invalid: true }), false)
+    assert.strictEqual(withCacheCalls, 1)
     assert.strictEqual(scope.isDone(), true)
+  })
+
+  it('isolates filesystem settings by API key and does not serve cache when API key is missing', async () => {
+    const exporter = makeExporter({ DD_CIVISIBILITY_ITR_ENABLED: true })
+    exporter._resolveCanUseCiVisProtocol(true)
+    cleanup(exporter, TEST_CONFIGURATION)
+
+    const firstKey = cacheKeyForConfiguration(exporter, TEST_CONFIGURATION)
+    let secondKey
+    try {
+      nock(url)
+        .post('/api/v2/libraries/tests/services/setting')
+        .reply(200, JSON.stringify(SETTINGS_NO_GIT))
+      const firstConfig = await requestLibraryConfiguration(exporter)
+      assert.strictEqual(firstConfig.isSuitesSkippingEnabled, true)
+
+      getConfig().DD_API_KEY = '2'
+      secondKey = cacheKeyForConfiguration(exporter, TEST_CONFIGURATION)
+      assert.notStrictEqual(secondKey, firstKey)
+
+      const secondScope = nock(url)
+        .post('/api/v2/libraries/tests/services/setting')
+        .reply(200, JSON.stringify(SETTINGS_NO_SKIPPING))
+      const secondConfig = await requestLibraryConfiguration(exporter)
+      assert.strictEqual(secondScope.isDone(), true)
+      assert.strictEqual(secondConfig.isSuitesSkippingEnabled, false)
+
+      getConfig().DD_API_KEY = undefined
+      await assert.rejects(
+        requestLibraryConfiguration(exporter),
+        /Request to settings endpoint was not done because Datadog API key is not defined\./
+      )
+    } finally {
+      try { fs.unlinkSync(getCachePath(firstKey)) } catch { /* ignore */ }
+      if (secondKey) try { fs.unlinkSync(getCachePath(secondKey)) } catch { /* ignore */ }
+    }
+  })
+
+  it('emits settings response telemetry on filesystem cache hits', async () => {
+    const proxyquire = require('proxyquire')
+    const incrementCountMetric = sinon.spy()
+    const MockedExporter = proxyquire('../../../src/ci-visibility/exporters/ci-visibility-exporter', {
+      '../telemetry': {
+        incrementCountMetric,
+        recordDynamicAtrRetries: sinon.stub(),
+        TELEMETRY_ENDPOINT_PAYLOAD_DROPPED: 'endpoint_payload.dropped',
+        TELEMETRY_GIT_REQUESTS_SETTINGS_RESPONSE: 'git_requests.settings_response',
+      },
+    })
+    const exporter = new MockedExporter({
+      agent: { DD_TRACE_AGENT_URL: url },
+      env: 'test',
+      service: 'dd-trace-js',
+      testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true },
+    })
+    exporter._resolveCanUseCiVisProtocol(true)
+    cleanup(exporter, TEST_CONFIGURATION)
+
+    const key = cacheKeyForConfiguration(exporter, TEST_CONFIGURATION)
+    const cachedSettings = parseLibraryConfigurationResponse(SETTINGS_NO_GIT)
+    fs.writeFileSync(
+      getCachePath(key),
+      JSON.stringify({ timestamp: Date.now(), data: cachedSettings }),
+      'utf8'
+    )
+
+    try {
+      await requestLibraryConfiguration(exporter)
+      sinon.assert.calledOnce(incrementCountMetric)
+      assert.deepStrictEqual(
+        incrementCountMetric.firstCall.args,
+        ['git_requests.settings_response', JSON.parse(JSON.stringify(cachedSettings))]
+      )
+    } finally {
+      cleanup(exporter, TEST_CONFIGURATION)
+    }
+  })
+
+  it('does not fail settings startup when cached settings telemetry formatting throws', async () => {
+    const exporter = makeExporter({ DD_CIVISIBILITY_ITR_ENABLED: true })
+    exporter._resolveCanUseCiVisProtocol(true)
+    cleanup(exporter, TEST_CONFIGURATION)
+
+    const key = cacheKeyForConfiguration(exporter, TEST_CONFIGURATION)
+    const cachedSettings = {
+      ...parseLibraryConfigurationResponse(SETTINGS_NO_GIT),
+      // Valid JSON object whose string coercion throws TypeError in telemetry tag formatting
+      extraUnformattable: { toString: null },
+    }
+    fs.writeFileSync(
+      getCachePath(key),
+      JSON.stringify({ timestamp: Date.now(), data: cachedSettings }),
+      'utf8'
+    )
+
+    try {
+      const resolved = await requestLibraryConfiguration(exporter)
+      assert.strictEqual(resolved.isCodeCoverageEnabled, true)
+      assert.strictEqual(resolved.isSuitesSkippingEnabled, true)
+      assert.strictEqual(resolved.isItrEnabled, true)
+    } finally {
+      cleanup(exporter, TEST_CONFIGURATION)
+    }
+  })
+
+  it('does not treat coalesced live settings fetches as filesystem cache hits', async () => {
+    const proxyquire = require('proxyquire')
+    const incrementCountMetric = sinon.spy()
+    const MockedExporter = proxyquire('../../../src/ci-visibility/exporters/ci-visibility-exporter', {
+      '../telemetry': {
+        incrementCountMetric,
+        recordDynamicAtrRetries: sinon.stub(),
+        TELEMETRY_ENDPOINT_PAYLOAD_DROPPED: 'endpoint_payload.dropped',
+        TELEMETRY_GIT_REQUESTS_SETTINGS_RESPONSE: 'git_requests.settings_response',
+      },
+    })
+
+    const exporter1 = new MockedExporter({
+      agent: { DD_TRACE_AGENT_URL: url },
+      env: 'test',
+      service: 'dd-trace-js',
+      testOptimization: {
+        DD_CIVISIBILITY_ITR_ENABLED: true,
+        DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+      },
+    })
+    exporter1._resolveCanUseCiVisProtocol(true)
+    cleanup(exporter1, TEST_CONFIGURATION)
+
+    let gitUploadCalls1 = 0
+    let finishGitUpload1
+    exporter1.sendGitMetadata = function () {
+      gitUploadCalls1++
+      finishGitUpload1 = () => this._resolveGit()
+    }
+
+    const scope1 = nock(url)
+      .post('/api/v2/libraries/tests/services/setting')
+      .reply(200, JSON.stringify(SETTINGS_NO_GIT))
+
+    try {
+      // Two concurrent calls on the same exporter coalesce onto a single live fetch
+      const [config1, config2] = await Promise.all([
+        requestLibraryConfiguration(exporter1),
+        requestLibraryConfiguration(exporter1),
+      ])
+
+      assert.strictEqual(scope1.isDone(), true)
+      assert.strictEqual(config1.isSuitesSkippingEnabled, true)
+      assert.strictEqual(config2.isSuitesSkippingEnabled, true)
+      assert.strictEqual(gitUploadCalls1, 1, 'coalesced same-exporter call must not start a second git upload')
+      sinon.assert.notCalled(incrementCountMetric)
+
+      // Coalesced call must not prematurely resolve `_gitUploadPromise` while the live upload is in flight
+      let gitSettled = false
+      exporter1._gitUploadPromise.then(() => { gitSettled = true })
+      await new Promise(resolve => setImmediate(resolve))
+      assert.strictEqual(gitSettled, false)
+      finishGitUpload1()
+      await exporter1._gitUploadPromise
+      assert.strictEqual(gitSettled, true)
+
+      // Cross-exporter coalescing onto another exporter's live fetch must not emit duplicate telemetry
+      cleanup(exporter1, TEST_CONFIGURATION)
+      const exporter2 = new MockedExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        env: 'test',
+        service: 'dd-trace-js',
+        testOptimization: {
+          DD_CIVISIBILITY_ITR_ENABLED: true,
+          DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+        },
+      })
+      const exporter3 = new MockedExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        env: 'test',
+        service: 'dd-trace-js',
+        testOptimization: {
+          DD_CIVISIBILITY_ITR_ENABLED: true,
+          DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+        },
+      })
+      exporter2._resolveCanUseCiVisProtocol(true)
+      exporter3._resolveCanUseCiVisProtocol(true)
+
+      exporter2.sendGitMetadata = function () { this._resolveGit() }
+      exporter3.sendGitMetadata = function () { this._resolveGit() }
+
+      const scope2 = nock(url)
+        .post('/api/v2/libraries/tests/services/setting')
+        .reply(200, JSON.stringify(SETTINGS_NO_GIT))
+
+      const [crossConfig2, crossConfig3] = await Promise.all([
+        requestLibraryConfiguration(exporter2),
+        requestLibraryConfiguration(exporter3),
+      ])
+
+      assert.strictEqual(scope2.isDone(), true)
+      assert.strictEqual(crossConfig2.isSuitesSkippingEnabled, true)
+      assert.strictEqual(crossConfig3.isSuitesSkippingEnabled, true)
+      sinon.assert.notCalled(incrementCountMetric)
+      assert.strictEqual(await exporter2._gitUploadPromise, undefined)
+      assert.strictEqual(await exporter3._gitUploadPromise, undefined)
+    } finally {
+      cleanup(exporter1, TEST_CONFIGURATION)
+    }
+  })
+
+  it('lets another exporter recover when a coalesced require_git fetch fails git upload', async () => {
+    const exporter1 = makeExporter({
+      DD_CIVISIBILITY_ITR_ENABLED: true,
+      DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+    })
+    const exporter2 = makeExporter({
+      DD_CIVISIBILITY_ITR_ENABLED: true,
+      DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
+    })
+    exporter1._resolveCanUseCiVisProtocol(true)
+    exporter2._resolveCanUseCiVisProtocol(true)
+    cleanup(exporter1, TEST_CONFIGURATION)
+
+    const gitError = new Error('missing commit in exporter1 checkout')
+    let gitCalls1 = 0
+    let gitCalls2 = 0
+    exporter1.sendGitMetadata = function () {
+      gitCalls1++
+      this._resolveGit(gitError)
+    }
+    exporter2.sendGitMetadata = function () {
+      gitCalls2++
+      this._resolveGit()
+    }
+
+    const scope = nock(url)
+      .post('/api/v2/libraries/tests/services/setting')
+      .reply(200, JSON.stringify(SETTINGS_REQUIRE_GIT))
+      .post('/api/v2/libraries/tests/services/setting')
+      .reply(200, JSON.stringify(SETTINGS_REQUIRE_GIT))
+      .post('/api/v2/libraries/tests/services/setting')
+      .reply(200, JSON.stringify(SETTINGS_FINAL_AFTER_GIT))
+
+    try {
+      // Two calls on exporter1 (failing checkout) plus two calls on exporter2 (healthy checkout):
+      // exporter2 must coalesce its recovery into a single backend fetch and single git upload.
+      const [result1a, result1b, result2a, result2b] = await Promise.allSettled([
+        requestLibraryConfiguration(exporter1),
+        requestLibraryConfiguration(exporter1),
+        requestLibraryConfiguration(exporter2),
+        requestLibraryConfiguration(exporter2),
+      ])
+
+      assert.strictEqual(scope.isDone(), true)
+      assert.strictEqual(result1a.status, 'rejected')
+      assert.strictEqual(result1a.reason, gitError)
+      assert.strictEqual(result1b.status, 'rejected')
+      assert.strictEqual(result1b.reason, gitError)
+      assert.strictEqual(result2a.status, 'fulfilled')
+      assert.strictEqual(result2a.value.requireGit, false)
+      assert.strictEqual(result2a.value.isCoverageReportUploadEnabled, true)
+      assert.strictEqual(result2b.status, 'fulfilled')
+      assert.strictEqual(result2b.value.requireGit, false)
+      assert.strictEqual(result2b.value.isCoverageReportUploadEnabled, true)
+      assert.strictEqual(gitCalls1, 1)
+      assert.strictEqual(gitCalls2, 1)
+    } finally {
+      cleanup(exporter1, TEST_CONFIGURATION)
+    }
   })
 })

@@ -80,6 +80,12 @@ describe('debugger/index', () => {
     })
 
     config = {
+      agent: {
+        DD_SITE: 'datadoghq.com',
+        DD_TRACE_AGENT_URL: new URL('http://localhost:8126'),
+      },
+      hostname: 'test-host',
+      port: 8126,
       DD_AGENTLESS_ENABLED: false,
       DD_API_KEY: undefined,
       debug: false,
@@ -89,17 +95,13 @@ describe('debugger/index', () => {
         DD_DYNAMIC_INSTRUMENTATION_REDACTED_IDENTIFIERS: ['foo'],
         DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: ['password'],
       },
-      hostname: 'test-host',
       logLevel: 'info',
-      port: 8126,
-      service: 'test-service',
-      site: 'datadoghq.com',
+      resource: { DD_SERVICE: 'test-service' },
+      env: 'test-env',
       tags: {
         'runtime-id': 'test-runtime-id',
       },
       version: '1.2.3',
-      env: 'test-env',
-      url: new URL('http://localhost:8126'),
     }
 
     rc = {
@@ -318,7 +320,7 @@ describe('debugger/index', () => {
     it('should use the direct debugger intake in agentless mode', () => {
       config.DD_AGENTLESS_ENABLED = true
       config.DD_API_KEY = 'test-api-key'
-      config.site = 'us3.datadoghq.com'
+      config.agent.DD_SITE = 'us3.datadoghq.com'
 
       DynamicInstrumentation.start(config, rc)
 
@@ -333,7 +335,7 @@ describe('debugger/index', () => {
     it('should not start agentless Dynamic Instrumentation for an invalid site', () => {
       config.DD_AGENTLESS_ENABLED = true
       config.DD_API_KEY = 'test-api-key'
-      config.site = 'datadoghq.com@evil.example'
+      config.agent.DD_SITE = 'datadoghq.com@evil.example'
 
       DynamicInstrumentation.start(config, rc)
 
@@ -615,7 +617,7 @@ describe('debugger/index', () => {
       configPort.postMessage.resetHistory()
       config.DD_AGENTLESS_ENABLED = true
       config.DD_API_KEY = 'test-api-key'
-      config.site = 'datadoghq.com@evil.example'
+      config.agent.DD_SITE = 'datadoghq.com@evil.example'
 
       DynamicInstrumentation.configure(config)
 

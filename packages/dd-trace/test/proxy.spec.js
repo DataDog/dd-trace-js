@@ -169,10 +169,10 @@ describe('TracerProxy', () => {
       DD_API_KEY: 'api-key',
       DD_APP_KEY: 'app-key',
       DD_TRACE_ENABLED: true,
+      agent: {},
       testOptimization: {},
-      tracing: {},
-      dataStreams: { DD_DATA_STREAMS_ENABLED: false },
-      dbm: { DD_DBM_PROPAGATION_MODE: 'disabled' },
+      dataStreams: {},
+      dbm: {},
       featureFlags: {
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_ENABLED: false,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 30_000,
@@ -189,6 +189,7 @@ describe('TracerProxy', () => {
       DD_INJECTION_ENABLED: undefined,
       logger: 'logger',
       profiling: {},
+      tracing: {},
       apmTracingEnabled: false,
       appsec: {},
       iast: {},
@@ -200,6 +201,10 @@ describe('TracerProxy', () => {
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: false,
       },
+      codeOriginForSpans: {},
+      resource: {},
+      tags: {},
+      websocket: {},
       setRemoteConfig: sinon.stub(),
       llmobs: {},
     }
@@ -2138,8 +2143,8 @@ describe('TracerProxy', () => {
         capturedConfig.lookup = dns.lookup
         capturedConfig.runtimeMetrics.DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED = true
         // Force the UDP send path so this test can observe the outgoing packet directly,
-        // instead of going through the HTTP-proxy-to-agent path config.url otherwise selects.
-        capturedConfig.url = undefined
+        // instead of going through the HTTP-proxy-to-agent path config.agent.DD_TRACE_AGENT_URL otherwise selects.
+        capturedConfig.agent.DD_TRACE_AGENT_URL = undefined
         return capturedConfig
       }
 

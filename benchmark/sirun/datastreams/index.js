@@ -15,12 +15,19 @@ const { getMessageSize } = require('../../../packages/dd-trace/src/datastreams/s
 const { VARIANT } = process.env
 
 const OPERATIONS = Number(process.env.OPERATIONS)
+const dsmEnabled = true
+const flushInterval = 2_147_483_647
+const service = 'bench-svc'
 
 const processor = new DataStreamsProcessor({
-  dataStreams: { DD_DATA_STREAMS_ENABLED: true },
-  service: 'bench-svc',
+  // Benchmark CI runs this fixture against the baseline implementation too.
+  dsmEnabled,
+  dataStreams: { DD_DATA_STREAMS_ENABLED: dsmEnabled },
+  service,
+  resource: { DD_SERVICE: service },
   env: 'bench-env',
-  flush: { DD_TRACE_FLUSH_INTERVAL: 2_147_483_647 },
+  flushInterval,
+  flush: { DD_TRACE_FLUSH_INTERVAL: flushInterval },
 })
 processor.writer.flush = () => {}
 clearInterval(processor.timer)

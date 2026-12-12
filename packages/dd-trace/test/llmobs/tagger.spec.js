@@ -400,7 +400,10 @@ describe('tagger', () => {
         })
 
         it('uses the service name if no mlApp is provided and no propagated mlApp is provided', () => {
-          tagger = new Tagger({ llmobs: { DD_LLMOBS_ENABLED: true }, service: 'my-service' })
+          tagger = new Tagger({
+            llmobs: { DD_LLMOBS_ENABLED: true },
+            resource: { DD_SERVICE: 'my-service' },
+          })
           tagger.registerLLMObsSpan(span, { kind: 'llm' })
 
           const tags = Tagger.tagMap.get(span)

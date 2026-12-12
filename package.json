@@ -195,13 +195,13 @@
   ],
   "dependencies": {
     "dc-polyfill": "^0.1.11",
-    "import-in-the-middle": "3.7.0",
+    "import-in-the-middle": "3.7.2",
     "opentracing": ">=0.14.7"
   },
   "optionalDependencies": {
     "@datadog/libdatadog": "^0.21.0",
     "@datadog/libdatadog-extras": "^0.21.0",
-    "@datadog/native-appsec": "12.0.0",
+    "@datadog/native-appsec": "12.0.2",
     "@datadog/native-iast-taint-tracking": "4.2.2",
     "@datadog/native-metrics": "4.0.0",
     "@datadog/pprof": "5.21.0",

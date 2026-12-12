@@ -93,13 +93,14 @@ describe('RemoteConfig', () => {
     config = {
       DD_AGENTLESS_ENABLED: false,
       DD_API_KEY: 'api-key',
-      url: new URL('http://127.0.0.1:1337'),
-      hostname: 'host',
-      site: 'datadoghq.com',
+      agent: {
+        DD_SITE: 'datadoghq.com',
+        DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337'),
+      },
+      resource: { DD_SERVICE: 'serviceName' },
       tags: {
         'runtime-id': 'runtimeId',
       },
-      service: 'serviceName',
       env: 'serviceEnv',
       version: 'appVersion',
       remoteConfig: {
@@ -150,7 +151,7 @@ describe('RemoteConfig', () => {
           runtime_id: config.tags['runtime-id'],
           language: 'node',
           tracer_version: '3.0.0',
-          service: config.service,
+          service: config.resource.DD_SERVICE,
           env: config.env,
           app_version: config.version,
           extra_services: [],
@@ -410,7 +411,7 @@ describe('RemoteConfig', () => {
     })
 
     it('should stop when the site is invalid', () => {
-      config.site = 'datadoghq.com@evil.example'
+      config.agent.DD_SITE = 'datadoghq.com@evil.example'
       RemoteConfigFetcher.resetHistory()
       setStorage.resetHistory()
       scheduler.start.resetHistory()
@@ -425,7 +426,7 @@ describe('RemoteConfig', () => {
       sinon.assert.calledOnceWithExactly(
         log.error,
         '[RC] Invalid DD_SITE for agentless Remote Config: %s; Remote Config is disabled',
-        config.site
+        config.agent.DD_SITE
       )
     })
 
@@ -1249,9 +1250,9 @@ describe('RemoteConfig', () => {
 
     it('should rebuild client_tracer.tags to reflect the refreshed _dd.rc.client_id', () => {
       const rcConfig = {
-        url: new URL('http://127.0.0.1:1337'),
+        agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
+        resource: { DD_SERVICE: 'serviceName' },
         tags: { 'runtime-id': 'runtimeId', '_dd.rc.client_id': 'old-client-id' },
-        service: 'serviceName',
         env: 'serviceEnv',
         version: 'appVersion',
         remoteConfig: { pollInterval: 5 },
@@ -1275,9 +1276,9 @@ describe('RemoteConfig', () => {
 
     it('should set clientId to the value returned by uuid after a client exists', () => {
       const rcConfig = {
-        url: new URL('http://127.0.0.1:1337'),
+        agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
+        resource: { DD_SERVICE: 'serviceName' },
         tags: { 'runtime-id': 'runtimeId', '_dd.rc.client_id': 'old' },
-        service: 'serviceName',
         env: 'serviceEnv',
         version: 'appVersion',
         remoteConfig: { pollInterval: 5 },
@@ -1290,11 +1291,11 @@ describe('RemoteConfig', () => {
       assert.strictEqual(rcConfig.tags['_dd.rc.client_id'], 'new-client-id-uuid')
     })
 
-    it('should not add config.tags[_dd.rc.client_id] before a client exists', () => {
+    it('should not add DD_TAGS[_dd.rc.client_id] before a client exists', () => {
       const rcConfig = {
-        url: new URL('http://127.0.0.1:1337'),
+        agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
+        resource: { DD_SERVICE: 'serviceName' },
         tags: { 'runtime-id': 'runtimeId' },
-        service: 'serviceName',
         env: 'serviceEnv',
         version: 'appVersion',
         remoteConfig: { pollInterval: 5 },

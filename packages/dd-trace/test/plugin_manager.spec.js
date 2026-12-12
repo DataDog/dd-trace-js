@@ -42,9 +42,17 @@ describe('Plugin Manager', () => {
   function makeTracerConfig (overrides = {}) {
     return {
       plugins: true,
+      agent: {
+        DD_SITE: 'datadoghq.com',
+        DD_TRACE_AGENT_URL: new URL('http://localhost:8126'),
+      },
+      resource: {
+        DD_SERVICE_MAPPING: undefined,
+      },
       // The real tracer Config always carries the testOptimization namespace;
       // #getSharedConfig reads it, so the stand-in must provide it too.
       testOptimization: {},
+      codeOriginForSpans: { enabled: true },
       dbm: {
         DD_DBM_INJECT_SQL_BASEHASH: false,
         DD_DBM_PROPAGATION_MODE: 'disabled',
@@ -52,6 +60,8 @@ describe('Plugin Manager', () => {
       dataStreams: {
         DD_DATA_STREAMS_ENABLED: false,
       },
+      clientIpEnabled: false,
+      clientIpHeader: undefined,
       ...overrides,
       tracing: {
         DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0',
@@ -467,7 +477,7 @@ describe('Plugin Manager', () => {
             DD_TRACE_MANAGED_SERVICES: false,
           },
           tracing: { DD_LOGS_INJECTION: false },
-          site: 'datadoghq.eu',
+          agent: { DD_SITE: 'datadoghq.eu' },
         }))
 
         sinon.assert.calledWithMatch(AwsLambda.prototype.configure, {
@@ -845,6 +855,7 @@ describe('Plugin Manager', () => {
       pm.configure(makeTracerConfig({
         DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP: '.*',
         clientIpEnabled: true,
+        clientIpHeader: 'x-client-ip',
         tracing,
       }))
       loadChannel.publish({ name: 'two' })
@@ -861,6 +872,7 @@ describe('Plugin Manager', () => {
         traceWebsocketMessagesInheritSampling: false,
         traceWebsocketMessagesSeparateTraces: true,
         tracing,
+        clientIpHeader: 'x-client-ip',
       })
       sinon.assert.calledWithMatch(Four.prototype.configure, {
         enabled: true,

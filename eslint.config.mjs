@@ -60,6 +60,7 @@ const SRC_FILES = [
 const PROCESS_ENV_DISABLE_ALLOW_FILES = [
   '.mochamultireporterrc.js',
   'ci/init.js',
+  'ci/vitest-no-worker-init-node-setup.mjs',
   'ci/vitest-no-worker-init-setup.mjs',
   'nyc.config.js',
   'packages/datadog-esbuild/index.js',
@@ -1254,8 +1255,11 @@ export default [
     },
   },
   {
-    name: 'dd-trace/bundler-esm-exports/cyclic-star-fixtures',
-    files: ['packages/datadog-instrumentations/test/helpers/bundler-esm-exports/export-cycle-*.mjs'],
+    name: 'dd-trace/bundler-esm-exports/star-fixtures',
+    files: [
+      'packages/datadog-instrumentations/test/helpers/bundler-esm-exports/export-cycle-*.mjs',
+      'packages/datadog-instrumentations/test/helpers/bundler-esm-exports/export-shared-star.mjs',
+    ],
     rules: {
       'import/export': 'off',
       'import/no-cycle': 'off',

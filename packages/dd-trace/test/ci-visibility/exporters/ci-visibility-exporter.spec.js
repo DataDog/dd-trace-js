@@ -13,7 +13,6 @@ const sinon = require('sinon')
 const nock = require('nock')
 const proxyquire = require('proxyquire')
 
-const { defaults } = require('../../../src/config/defaults')
 const { assertObjectContains } = require('../../../../../integration-tests/helpers')
 const { version: tracerVersion } = require('../../../../../package.json')
 require('../../../../dd-trace/test/setup/core')
@@ -24,7 +23,7 @@ const {
   FINAL_FLUSH_TIMEOUT,
 } = require('../../../src/ci-visibility/final-flush')
 const getConfig = require('../../../src/config')
-const { defaults: { hostname, port } } = require('../../../src/config/defaults')
+const { defaults } = require('../../../src/config/defaults')
 const ciVisibilityLog = require('../../../src/log')
 const telemetry = require('../../../src/telemetry')
 const { incrementCountMetric: actualIncrementCountMetric } = require('../../../src/ci-visibility/telemetry')
@@ -39,6 +38,9 @@ const {
 } = require('../../../src/ci-visibility/requests/upload-test-screenshot')
 
 const sketchesJsPath = require.resolve('../../../../../vendor/dist/@datadog/sketches-js')
+const DEFAULT_AGENT_URL = new URL(
+  `http://${defaults.hostname}:${defaults.port}`
+)
 
 let sendGitMetadataRequest = actualSendGitMetadataRequest
 let uploadCoverageReportRequest = actualUploadCoverageReportRequest
@@ -82,17 +84,22 @@ const CiVisibilityExporterBase = proxyquire('../../../src/ci-visibility/exporter
 // The real tracer Config always carries a `testOptimization` namespace object.
 // Default it here so the partial config stand-ins below mirror that guarantee.
 class CiVisibilityExporter extends CiVisibilityExporterBase {
+  /** @param {object} config */
   constructor (config) {
+    const { url = DEFAULT_AGENT_URL, ...tracerConfig } = config
     super({
+      agent: { DD_TRACE_AGENT_URL: url },
+      resource: {},
+      tags: {},
       testOptimization: {},
       flush: { DD_TRACE_FLUSH_INTERVAL: defaults['flush.DD_TRACE_FLUSH_INTERVAL'] },
-      ...config,
+      ...tracerConfig,
     })
   }
 }
 
 describe('CI Visibility Exporter', () => {
-  const url = new URL(`http://${hostname}:${port}`)
+  const url = DEFAULT_AGENT_URL
   let originalApiKey
 
   beforeEach(() => {
@@ -128,6 +135,7 @@ describe('CI Visibility Exporter', () => {
 
   describe('filterConfiguration', () => {
     const testOptimization = {
+      DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: true,
       DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED: true,
       DD_CIVISIBILITY_FLAKY_RETRY_COUNT: 5,
       DD_CIVISIBILITY_FLAKY_RETRY_ENABLED: true,
@@ -186,6 +194,33 @@ describe('CI Visibility Exporter', () => {
       })
       assert.strictEqual(Object.isFrozen(policy), true)
       assert.strictEqual(Object.isFrozen(policy.earlyFlakeDetectionRetryPolicy), true)
+    })
+
+    it('disables code coverage, but not test skipping or report upload, when the local setting is false', () => {
+      const ciVisibilityExporter = new CiVisibilityExporter({
+        testOptimization: { ...testOptimization, DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: false },
+      })
+      const policy = ciVisibilityExporter.filterConfiguration({
+        isCodeCoverageEnabled: true,
+        isSuitesSkippingEnabled: true,
+        isItrEnabled: true,
+        isCoverageReportUploadEnabled: true,
+      })
+
+      assertObjectContains(policy, {
+        isCodeCoverageEnabled: false,
+        isSuitesSkippingEnabled: true,
+        isItrEnabled: true,
+        isCoverageReportUploadEnabled: true,
+      })
+    })
+
+    it('keeps code coverage disabled when the backend disables it and the local setting is true', () => {
+      const ciVisibilityExporter = new CiVisibilityExporter({ testOptimization })
+
+      const policy = ciVisibilityExporter.filterConfiguration({ isCodeCoverageEnabled: false, isItrEnabled: true })
+
+      assert.strictEqual(policy.isCodeCoverageEnabled, false)
     })
 
     it('enables dynamic ATR only when backend ATR is enabled and caches accepted buckets', () => {
@@ -539,6 +574,7 @@ describe('CI Visibility Exporter', () => {
         const ciVisibilityExporter = new CiVisibilityExporter({
           url,
           testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true },
+          resource: {},
           tags: {
             'test.configuration.my_custom_config': 'my_custom_config_value',
           },
@@ -647,6 +683,38 @@ describe('CI Visibility Exporter', () => {
 
         ciVisibilityExporter.getLibraryConfiguration({}, () => {
           assert.strictEqual(ciVisibilityExporter.shouldRequestSkippableSuites(), true)
+          done()
+        })
+        ciVisibilityExporter._resolveCanUseCiVisProtocol(true)
+      })
+      it('should keep test skipping but disable code coverage when the local setting is false', (done) => {
+        const scope = nock(url)
+          .post('/api/v2/libraries/tests/services/setting')
+          .reply(200, JSON.stringify({
+            data: {
+              attributes: {
+                itr_enabled: true,
+                require_git: false,
+                code_coverage: true,
+                tests_skipping: true,
+              },
+            },
+          }))
+
+        const ciVisibilityExporter = new CiVisibilityExporter({
+          url,
+          testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true, DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: false },
+        })
+
+        ciVisibilityExporter.getLibraryConfiguration({}, (err, libraryConfig) => {
+          assert.strictEqual(err, null)
+          assertObjectContains(libraryConfig, {
+            isCodeCoverageEnabled: false,
+            isItrEnabled: true,
+            isSuitesSkippingEnabled: true,
+          })
+          assert.strictEqual(ciVisibilityExporter.shouldRequestSkippableSuites(), true)
+          assert.strictEqual(scope.isDone(), true)
           done()
         })
         ciVisibilityExporter._resolveCanUseCiVisProtocol(true)
@@ -1026,6 +1094,7 @@ describe('CI Visibility Exporter', () => {
             DD_CIVISIBILITY_ITR_ENABLED: true,
             DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
           },
+          resource: {},
           tags: {
             'test.configuration.my_custom_config_2': 'my_custom_config_value_2',
           },
@@ -2004,11 +2073,11 @@ describe('CI Visibility Exporter', () => {
           },
         }
         const ciVisibilityExporter = new CiVisibilityExporter({
+          resource: { DD_SERVICE: 'my-service' },
           env: 'ci',
           version: '1.0.0',
           url,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
-          service: 'my-service',
         })
         ciVisibilityExporter._isInitialized = true
         ciVisibilityExporter._logsWriter = writer
@@ -2052,6 +2121,7 @@ describe('CI Visibility Exporter', () => {
           setUrl: sinon.spy(),
         }
         const ciVisibilityExporter = new CiVisibilityExporter({
+          resource: {},
           url,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })

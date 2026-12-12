@@ -69,6 +69,7 @@ jobs:
         with:
           scope: DataDog/dd-trace-js
           policy: custom-node-version-dispatch
+          pool_name: dd-octo-sts
       - name: Trigger ${{matrix.workflow }} workflow
         if: ${{ inputs[matrix.workflow] }}
         run: gh workflow run ${{matrix.workflow}}.yml --repo ${{ github.repository }} --ref ${{ env.BRANCH_NAME }} -f latest-version=${{ inputs.node-version }}

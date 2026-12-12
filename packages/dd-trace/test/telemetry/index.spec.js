@@ -54,7 +54,7 @@ describe('telemetry (proxy)', () => {
   })
 
   it('should proxy when enabled', () => {
-    const config = { telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
+    const config = { resource: {}, telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
 
     proxy.start(config)
     proxy.updateIntegrations()
@@ -75,7 +75,7 @@ describe('telemetry (proxy)', () => {
   })
 
   it('should proxy the profiler state once telemetry is started', () => {
-    const config = { telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
+    const config = { resource: {}, telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
 
     proxy.start(config)
     proxy.updateProfilerEnabled(true)
@@ -84,7 +84,7 @@ describe('telemetry (proxy)', () => {
   })
 
   it('should proxy when enabled from updateConfig', () => {
-    const config = { telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
+    const config = { resource: {}, telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
 
     proxy.updateConfig([], config)
     proxy.updateIntegrations()
@@ -165,9 +165,10 @@ describe('telemetry', () => {
           service_2: 'remapped_service_2',
         },
       },
+      agent: {},
       hostname: 'localhost',
       port: traceAgent.address().port,
-      service: 'test service',
+      resource: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       env: 'preprod',
       tags: {
@@ -331,6 +332,7 @@ describe('telemetry', () => {
           DD_TELEMETRY_HEARTBEAT_INTERVAL: 60000,
           DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
         },
+        agent: {},
         hostname: 'localhost',
         port: (/** @type {import('net').AddressInfo} */ (server.address())).port,
         appsec: { DD_APPSEC_SCA_ENABLED: false },
@@ -410,9 +412,10 @@ describe('telemetry app-heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      resource: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
@@ -474,9 +477,10 @@ describe('Telemetry profiler product', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: DEFAULT_HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      resource: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: false, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: profilingEnabled },
@@ -558,7 +562,7 @@ describe('Telemetry profiler product', () => {
   it('still batches a pending retry of another request with a profiler change', () => {
     start('auto')
     const configuration = [{ name: 'DD_TRACE_SAMPLE_RATE', value: 0.5, origin: 'remote_config', seq_id: 1 }]
-    const config = { telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
+    const config = { resource: {}, telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
     telemetry.updateConfig(configuration, config)
     failNextRequest = true
     telemetry.updateConfig(configuration, config)
@@ -632,9 +636,10 @@ describe('Telemetry extended heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      resource: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
@@ -678,9 +683,10 @@ describe('Telemetry extended heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      resource: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
@@ -786,9 +792,10 @@ describe('Telemetry extended heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      resource: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
@@ -883,9 +890,10 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      resource: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
@@ -977,9 +985,10 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      resource: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
@@ -1053,9 +1062,10 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      resource: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
@@ -1120,9 +1130,10 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      resource: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
@@ -1209,9 +1220,10 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      resource: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
@@ -1310,9 +1322,10 @@ describe('AVM OSS', () => {
               DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
             },
             tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: '' },
+            agent: {},
             hostname: 'localhost',
             port: traceAgent.address().port,
-            service: 'test service',
+            resource: { DD_SERVICE: 'test service' },
             version: '1.2.3-beta4',
             env: 'preprod',
             tags: {
@@ -1427,9 +1440,10 @@ describe('Telemetry runtime detection', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: DEFAULT_HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
+      agent: {},
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      resource: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: false, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: 'false' },

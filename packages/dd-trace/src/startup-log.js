@@ -77,7 +77,7 @@ function logGenericError (message) {
  * @returns {Record<string, unknown>}
  */
 function configInfo () {
-  const url = config.url
+  const url = config.agent.DD_TRACE_AGENT_URL
   const profilingEnabled = config.profiling.DD_PROFILING_ENABLED
 
   const startupLog = {
@@ -98,7 +98,7 @@ function configInfo () {
     lang_version: process.versions.node,
     env: config.env,
     enabled: config.enabled,
-    service: config.service,
+    service: config.resource.DD_SERVICE,
     agent_url: url,
     debug: !!config.debug,
     sample_rate: config.sampling.DD_TRACE_SAMPLE_RATE,

@@ -30,8 +30,10 @@ describe('sendData', () => {
 
   it('sends telemetry to the agent using hostname and port', () => {
     sendDataModule.sendData({
+      agent: {},
       hostname: '',
       port: '12345',
+      resource: {},
       tags: { 'runtime-id': '123' },
       tracing,
     }, application, host, 'req-type')
@@ -59,7 +61,8 @@ describe('sendData', () => {
 
   it('sends telemetry to the configured socket url', () => {
     sendDataModule.sendData({
-      url: 'unix:/foo/bar/baz',
+      agent: { DD_TRACE_AGENT_URL: 'unix:/foo/bar/baz' },
+      resource: {},
       tags: { 'runtime-id': '123' },
       tracing,
     }, application, host, 'req-type')
@@ -87,7 +90,8 @@ describe('sendData', () => {
   it('does not send the API key to the Agent', () => {
     sendDataModule.sendData({
       DD_API_KEY: 'secret-key',
-      url: new URL('https://agent.example:8126'),
+      agent: { DD_TRACE_AGENT_URL: new URL('https://agent.example:8126') },
+      resource: {},
       tags: { 'runtime-id': '123' },
       tracing,
     }, application, host, 'req-type')
@@ -100,7 +104,8 @@ describe('sendData', () => {
 
   it('adds the debug header when telemetry debug mode is enabled', () => {
     sendDataModule.sendData({
-      url: '/test',
+      agent: { DD_TRACE_AGENT_URL: '/test' },
+      resource: {},
       tags: { 'runtime-id': '123' },
       telemetry: { DD_TELEMETRY_DEBUG: true },
       tracing,
@@ -114,7 +119,8 @@ describe('sendData', () => {
 
   it('includes both child and root session ids when provided', () => {
     sendDataModule.sendData({
-      url: '/test',
+      agent: { DD_TRACE_AGENT_URL: '/test' },
+      resource: {},
       tags: { 'runtime-id': 'child-runtime-id' },
       DD_ROOT_JS_SESSION_ID: 'root-runtime-id',
       tracing,
@@ -134,7 +140,13 @@ describe('sendData', () => {
       tags: {},
       serviceMapping: {},
     }
-    sendDataModule.sendData({ tags: { 'runtime-id': '123' }, tracing }, application, host, 'req-type', payload)
+    sendDataModule.sendData(
+      { agent: {}, resource: {}, tags: { 'runtime-id': '123' }, tracing },
+      application,
+      host,
+      'req-type',
+      payload
+    )
 
     sinon.assert.calledOnce(request)
     const data = JSON.parse(request.getCall(0).args[0])
@@ -145,6 +157,8 @@ describe('sendData', () => {
 
   it('sends the configured span naming schema in the telemetry envelope', () => {
     const config = {
+      agent: {},
+      resource: {},
       tags: { 'runtime-id': '123' },
       tracing: { ...tracing, DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v1' },
     }
@@ -168,7 +182,7 @@ describe('sendData', () => {
 
     }, retryObjData]
 
-    sendDataModule.sendData({ tags: { 'runtime-id': '123' }, tracing },
+    sendDataModule.sendData({ agent: {}, resource: {}, tags: { 'runtime-id': '123' }, tracing },
       application, host, 'message-batch', payload)
 
     sinon.assert.calledOnce(request)
@@ -196,9 +210,10 @@ describe('sendData', () => {
         DD_API_KEY: 'secret-key',
         isCiVisibility: true,
         testOptimization: { DD_CIVISIBILITY_AGENTLESS_ENABLED: true },
+        resource: {},
         tags: { 'runtime-id': '123' },
         tracing,
-        site: 'datadoghq.eu',
+        agent: { DD_SITE: 'datadoghq.eu' },
       },
       application,
       host,
@@ -225,9 +240,10 @@ describe('sendData', () => {
           DD_CIVISIBILITY_AGENTLESS_ENABLED: true,
           DD_CIVISIBILITY_AGENTLESS_URL: new URL('https://my-intake.example/'),
         },
+        resource: {},
         tags: { 'runtime-id': '123' },
         tracing,
-        site: 'datadoghq.eu',
+        agent: { DD_SITE: 'datadoghq.eu' },
       },
       application,
       host,
@@ -247,9 +263,10 @@ describe('sendData', () => {
       {
         isCiVisibility: true,
         testOptimization: { DD_CIVISIBILITY_AGENTLESS_ENABLED: false },
+        resource: {},
         tags: { 'runtime-id': '123' },
         tracing,
-        url,
+        agent: { DD_TRACE_AGENT_URL: url },
       },
       application,
       host,
@@ -271,11 +288,14 @@ describe('sendData', () => {
       {
         DD_API_KEY: 'secret-key',
         isCiVisibility: true,
-        site: 'datadoghq.eu',
+        agent: {
+          DD_SITE: 'datadoghq.eu',
+          DD_TRACE_AGENT_URL: url,
+        },
+        resource: {},
         tags: { 'runtime-id': '123' },
         testOptimization: { DD_CIVISIBILITY_AGENTLESS_ENABLED: false },
         tracing,
-        url,
       },
       application,
       host,
@@ -293,8 +313,9 @@ describe('sendData', () => {
       {
         DD_API_KEY: 'secret-key',
         tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: 'agentless' },
+        resource: {},
         tags: { 'runtime-id': '123' },
-        site: 'datadoghq.eu',
+        agent: { DD_SITE: 'datadoghq.eu' },
       },
       application,
       host,
@@ -313,8 +334,9 @@ describe('sendData', () => {
       {
         DD_API_KEY: 'secret-key',
         tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: 'agentless' },
+        resource: {},
         tags: { 'runtime-id': '123' },
-        site: 'datad0g.com',
+        agent: { DD_SITE: 'datad0g.com' },
       },
       application,
       host,
@@ -331,8 +353,9 @@ describe('sendData', () => {
       {
         DD_API_KEY: 'secret-key',
         tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: 'agentless' },
+        resource: {},
         tags: { 'runtime-id': '123' },
-        site: 'datadoghq.com@evil.example',
+        agent: { DD_SITE: 'datadoghq.com@evil.example' },
       },
       application,
       host,
@@ -349,8 +372,9 @@ describe('sendData', () => {
       {
         DD_API_KEY: 'secret-key',
         tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: 'agentless' },
+        resource: {},
         tags: { 'runtime-id': '123' },
-        site: 'datadoghq.eu',
+        agent: { DD_SITE: 'datadoghq.eu' },
       },
       application,
       host,
@@ -366,7 +390,8 @@ describe('sendData', () => {
     sendDataModule.sendData(
       {
         DD_API_KEY: 'secret-key',
-        site: 'datadoghq.eu',
+        agent: { DD_SITE: 'datadoghq.eu' },
+        resource: {},
         tags: { 'runtime-id': '123' },
         tracing,
       },
@@ -394,7 +419,8 @@ describe('sendData', () => {
     })
     const config = {
       DD_API_KEY: 'secret-key',
-      site: 'datadoghq.eu',
+      agent: { DD_SITE: 'datadoghq.eu' },
+      resource: {},
       tags: { 'runtime-id': '123' },
       tracing,
     }
@@ -412,7 +438,8 @@ describe('sendData', () => {
     sendDataModule.sendData(
       {
         DD_API_KEY: 'secret-key',
-        site: 'x:notaport',
+        agent: { DD_SITE: 'x:notaport' },
+        resource: {},
         tags: { 'runtime-id': '123' },
         tracing,
       },

@@ -13,7 +13,7 @@ class BufferingExporter {
 
   constructor (tracerConfig) {
     this._config = tracerConfig
-    this._url = tracerConfig.url
+    this._url = tracerConfig.agent.DD_TRACE_AGENT_URL
   }
 
   export (trace) {

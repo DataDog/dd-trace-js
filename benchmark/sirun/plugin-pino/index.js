@@ -13,14 +13,20 @@ const legacyStorage = storage('legacy')
 const OPERATIONS = Number(process.env.OPERATIONS)
 
 // Typical production config: 128-bit trace ids on, service/version/env set.
+const service = 'web-api'
+const traceId = {
+  DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
+  DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
+}
 const config = {
-  service: 'web-api',
+  // Benchmark CI runs this fixture against the baseline propagator too.
+  service,
+  resource: { DD_SERVICE: service },
   version: '1.2.3',
   env: 'production',
-  traceId: {
-    DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
-    DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
-  },
+  traceId,
+  traceId128BitGenerationEnabled: traceId.DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED,
+  traceId128BitLoggingEnabled: traceId.DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED,
 }
 const propagator = new LogPropagator(config)
 
@@ -50,7 +56,7 @@ class BenchedPinoPlugin extends PinoPlugin {
   addSub () {}
 }
 const plugin = new BenchedPinoPlugin(tracer, { logInjection: true })
-plugin.configure({ enabled: true, logInjection: true, service: 'web-api' })
+plugin.configure({ enabled: true, logInjection: true, service })
 
 // A representative pino JSON line: handleJsonLine splices into this per record.
 const baseLine = JSON.stringify({

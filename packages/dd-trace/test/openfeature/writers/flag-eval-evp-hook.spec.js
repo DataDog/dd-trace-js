@@ -12,11 +12,11 @@ const { snapshotEvaluationContext } = require('../../../src/openfeature/writers/
 const telemetryMetrics = require('../../../src/telemetry/metrics')
 
 const config = {
-  url: new URL('http://localhost:8126'),
-  service: 'checkout',
+  agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+  resource: { DD_SERVICE: 'checkout' },
   featureFlags: { DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true },
 }
-const route = { url: config.url, basePath: '/evp_proxy/v2' }
+const route = { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' }
 const now = 1_759_276_800_000
 
 function details (consent = true, extra = {}) {

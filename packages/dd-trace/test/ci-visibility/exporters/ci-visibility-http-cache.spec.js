@@ -35,7 +35,8 @@ const TEST_MANAGEMENT_FEATURE_GATE_ENABLED = {
 function withTestOptimizationDefaults (Exporter) {
   return class CiVisibilityExporter extends Exporter {
     constructor (config = {}) {
-      super({ testOptimization: {}, ...config })
+      const { url, ...options } = config
+      super({ agent: { DD_TRACE_AGENT_URL: url }, resource: {}, testOptimization: {}, ...options })
     }
   }
 }

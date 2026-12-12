@@ -85,7 +85,7 @@ function recordLLMObsEnabled (startTime, config, value = 1) {
   const tags = {
     error: 0,
     agentless: Number(config.llmobs.DD_LLMOBS_AGENTLESS_ENABLED),
-    site: config.site,
+    site: config.agent.DD_SITE,
     auto: Number(autoEnabled),
     ml_app: config.llmobs.DD_LLMOBS_ML_APP,
     sample_rate: config.llmobs.DD_LLMOBS_SAMPLE_RATE,

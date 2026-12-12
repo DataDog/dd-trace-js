@@ -53,7 +53,10 @@ describe('flag evaluation worker producer', () => {
     Writer = proxyquire('../../../src/openfeature/writers/flag-evaluations', {
       'node:worker_threads': { Worker }, '../../log': log,
     })
-    writer = new Writer({ url: new URL('http://localhost:8126'), service: 'test' })
+    writer = new Writer({
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+      resource: { DD_SERVICE: 'test' },
+    })
   })
 
   afterEach(() => {
@@ -81,8 +84,8 @@ describe('flag evaluation worker producer', () => {
   it('passes effective logging settings without cloning the custom logger', () => {
     writer.destroy()
     writer = new Writer({
-      url: new URL('http://localhost:8126'),
-      service: 'test',
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+      resource: { DD_SERVICE: 'test' },
       debug: true,
       logLevel: 'error',
       logger: { debug () {}, error () {} },
@@ -120,7 +123,10 @@ describe('flag evaluation worker producer', () => {
         setExposureDeliveryStrategy: (config, callback) => { onRoute = callback },
       },
     })
-    const hook = new Hook({ url: new URL('http://localhost:8126'), service: 'test' })
+    const hook = new Hook({
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+      resource: { DD_SERVICE: 'test' },
+    })
     try {
       hook.finally({ flagKey: 'before-route', context: { targetingKey: 'customer' } }, {
         flagKey: 'before-route', value: true, variant: 'on', flagMetadata: {},
@@ -309,7 +315,10 @@ describe('flag evaluation worker producer', () => {
     writer.setEnabled(true)
     assert.strictEqual(workers.length, 0)
     writer.destroy()
-    writer = new Writer({ url: new URL('http://localhost:8126') })
+    writer = new Writer({
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+      resource: {},
+    })
     writer.setEnabled(true, { url: new URL('http://localhost:8126'), basePath: '', agent: {} })
     assert.strictEqual(writer.getUnavailableReason(), 'worker_failure')
     assert.strictEqual(workers.length, 0)

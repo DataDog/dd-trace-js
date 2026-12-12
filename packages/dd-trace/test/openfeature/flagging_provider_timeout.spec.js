@@ -29,9 +29,10 @@ describe('FlaggingProvider Initialization Timeout', () => {
     }
 
     mockConfig = {
-      service: 'test-service',
+      resource: { DD_SERVICE: 'test-service' },
       version: '1.0.0',
       env: 'test',
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       featureFlags: {
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_ENABLED: true,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 30_000, // Default timeout

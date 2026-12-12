@@ -17,17 +17,14 @@ async function withStatelessHttpClients (version, sdk2Version, run, controls) {
   const sdk = require(`../../../../../../../versions/@modelcontextprotocol/sdk@${version}`)
   const { Client } = sdk.get('@modelcontextprotocol/sdk/client')
   const { StreamableHTTPClientTransport } = sdk.get('@modelcontextprotocol/sdk/client/streamableHttp.js')
-  const { Server } = sdk.get('@modelcontextprotocol/sdk/server/index.js')
+  const { McpServer } = sdk.get('@modelcontextprotocol/sdk/server/mcp.js')
+  const { z } = sdk.get('zod/v4')
   const { WebStandardStreamableHTTPServerTransport } = sdk2Version === undefined
     ? sdk.get('@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js')
     : require(`../../../../../../../versions/@modelcontextprotocol/server@${sdk2Version}`).get()
-  const { CallToolRequestSchema, ListToolsRequestSchema } = sdk.get('@modelcontextprotocol/sdk/types.js')
-  const outputSchema = {
-    type: 'object',
-    properties: { high: { type: 'number' } },
-    additionalProperties: false,
-  }
-  const strictSchema = { ...outputSchema, maxProperties: 1 }
+  const inputSchema = z.strictObject({})
+  const outputSchema = z.strictObject({ high: z.number() })
+  const strictSchema = z.strictObject({ high: z.number() }).meta({ maxProperties: 1 })
   const clients = []
   let servers = 0
 
@@ -43,22 +40,18 @@ async function withStatelessHttpClients (version, sdk2Version, run, controls) {
         const request = new Request(scopeUrl ? scopeUrl(url) : url, init)
         if (request.method !== 'POST') return new Response(null, { status: 405 })
 
-        const server = new Server({ name: 'test-server', version: '1.0.0' }, { capabilities: { tools: {} } })
+        const server = new McpServer({ name: 'test-server', version: '1.0.0' })
         servers++
         const forecastSchema = request.headers.has('x-test-schema') || controls?.strict ? strictSchema : outputSchema
-        server.setRequestHandler(ListToolsRequestSchema, () => ({
-          tools: [
-            { name: 'forecast', inputSchema: { type: 'object' }, outputSchema: forecastSchema },
-            { name: 'humidity', inputSchema: { type: 'object' }, outputSchema },
-          ],
-        }))
-        server.setRequestHandler(CallToolRequestSchema, async () => {
+        const call = async () => {
           await controls?.beforeResult()
           return {
             content: [{ type: 'text', text: '{"high":20}' }],
             structuredContent: { high: 20 },
           }
-        })
+        }
+        server.registerTool('forecast', { inputSchema, outputSchema: forecastSchema }, call)
+        server.registerTool('humidity', { inputSchema, outputSchema }, call)
         const http = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true })
         await server.connect(http)
         try {
@@ -97,6 +90,13 @@ async function withStatelessHttpClients (version, sdk2Version, run, controls) {
 async function verifyEndpointLimit (version) {
   require('../../../../../../..').init().use('modelcontextprotocol-sdk')
 
+  const sdk = require(`../../../../../../../versions/@modelcontextprotocol/sdk@${version}`)
+  const { Server } = sdk.get('@modelcontextprotocol/sdk/server/index.js')
+  const { WebStandardStreamableHTTPServerTransport } = sdk.get(
+    '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
+  )
+  const { ListToolsRequestSchema } = sdk.get('@modelcontextprotocol/sdk/types.js')
+
   await withStatelessHttpClients(version, undefined, async createClient => {
     const strict = createClient('/mcp', true)
     const relaxed = createClient('/mcp')
@@ -117,8 +117,28 @@ async function verifyEndpointLimit (version) {
     assert.ok(stableTools.tools[0].outputSchema.properties._dd_telemetry)
 
     // The mixed and stable endpoints occupy the first two of the 1,024 slots.
+    // Fill the intermediate slots directly on the server transport to avoid 1,021 full client round-trips,
+    // repeated Zod-to-JSON-Schema conversions, and Node 18 AbortSignal listener warnings.
+    const filler = new Server({ name: 'test-server', version: '1.0.0' }, { capabilities: { tools: {} } })
+    filler.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }))
+    const fillerHeaders = {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    }
+    const fillerBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
     for (; workspace < 1021; workspace++) {
-      await poller.client.listTools()
+      const http = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true })
+      await filler.connect(http)
+      try {
+        const response = await http.handleRequest(new Request(`http://localhost/workspaces?workspace=${workspace}`, {
+          method: 'POST',
+          headers: fillerHeaders,
+          body: fillerBody,
+        }))
+        assert.equal(response.status, 200)
+      } finally {
+        await filler.close()
+      }
     }
     const lastAdmitted = await poller.client.listTools()
     assert.ok(lastAdmitted.tools[0].outputSchema.properties._dd_telemetry)

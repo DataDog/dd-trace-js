@@ -18,7 +18,7 @@ describe('Multi-Tenant Routing', () => {
   let writer
 
   const config = {
-    site: 'default-site.com',
+    agent: { DD_SITE: 'default-site.com' },
     hostname: 'localhost',
     port: 8126,
     DD_API_KEY: 'default-key',
@@ -47,17 +47,19 @@ describe('Multi-Tenant Routing', () => {
   it('routes events to correct endpoints with correct API keys', () => {
     writer.append({ id: 1 }, { apiKey: 'key-a', site: 'site-a.com' })
     writer.append({ id: 2 }, { apiKey: 'key-b', site: 'site-b.com' })
-    writer.append({ id: 3 }) // default routing
+    writer.append({ id: 3 }, { apiKey: 'key-c' })
+    writer.append({ id: 4 }) // default routing
 
     writer.flush()
 
-    assert.strictEqual(request.callCount, 3)
+    assert.strictEqual(request.callCount, 4)
 
     const calls = request.getCalls()
     const byKey = (key) => calls.find(c => c.args[1].headers['DD-API-KEY'] === key).args[1].url.href
 
     assert.strictEqual(byKey('key-a'), 'https://intake.site-a.com/')
     assert.strictEqual(byKey('key-b'), 'https://intake.site-b.com/')
+    assert.strictEqual(byKey('key-c'), 'https://intake.default-site.com/')
     assert.strictEqual(byKey('default-key'), 'https://intake.default-site.com/')
   })
 
