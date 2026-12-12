@@ -1,5 +1,7 @@
 'use strict'
 
+const azureFunctionsCoreTools = [{ name: 'azure-functions-core-tools', version: '4', integrationOnly: true }]
+
 module.exports = {
   '@aws/durable-execution-sdk-js': [
     {
@@ -105,6 +107,8 @@ module.exports = {
       versions: ['>=3.422.0', '>=3.785.0'],
     },
   ],
+  'azure-durable-functions': azureFunctionsCoreTools,
+  'azure-functions': azureFunctionsCoreTools,
   bullmq: [
     {
       name: 'ioredis',
