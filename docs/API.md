@@ -158,9 +158,9 @@ file does not automatically include the worker; the Datadog esbuild plugin does 
 external to the bundle with its installed package available. If the worker cannot load, `flagevaluation` track EVP events
 are disabled for that provider and a bounded warning is logged; flag evaluations and existing exposure events continue.
 
-By default, the Datadog esbuild, [Vite](#vite) and webpack plugins inject `DD_GIT_COMMIT_SHA` and `DD_GIT_REPOSITORY_URL` into
-the bundle for Source Code Integration. Set `DD_BUNDLER_INJECT_GIT_METADATA=false` to skip that injection when you need
-stable artifact hashes across commits (for example, content-addressed Lambda deployments).
+By default, the Datadog esbuild, [Rolldown](#rolldown), [Vite](#vite) and webpack plugins inject `DD_GIT_COMMIT_SHA`
+and `DD_GIT_REPOSITORY_URL` for Source Code Integration. Set `DD_BUNDLER_INJECT_GIT_METADATA=false` to skip injection
+when you need stable artifact hashes across commits (for example, content-addressed Lambda deployments).
 The tracer reads these variables when it initializes, so it only sees them when it is bundled and initialized by an
 entry chunk: CommonJS output, or ESM output with `dd-trace` bundled into that entry chunk. Otherwise, such as when it
 is loaded with `--import`, kept external, or split into a shared chunk, set `DD_GIT_COMMIT_SHA` and
@@ -655,6 +655,39 @@ load before a bundled tracer starts and miss instrumentation.
 * Node.js builds using a client environment, such as library mode, should produce CommonJS output.
 * Vite 6.0.0 cannot bundle Node.js built-ins with `ssr.noExternal: true` unless they are listed in
   `build.rollupOptions.external`.
+
+<h2 id="rolldown">Rolldown</h2>
+
+Use the Datadog Rolldown plugin to instrument dependencies in Node.js bundles. CommonJS output requires Rolldown 1.0
+or newer; ESM output requires Rolldown 1.3.2 or newer.
+
+```javascript
+// rolldown.config.mjs
+import { defineConfig } from 'rolldown'
+import { datadogRolldown } from 'dd-trace/rolldown.js'
+
+export default defineConfig({
+  input: 'src/server.js',
+  plugins: [datadogRolldown()],
+  output: { dir: 'dist', format: 'esm' }
+})
+```
+
+Initialize `dd-trace` with `tracer.init()` before loading other application modules. The plugin defaults to
+`platform: 'node'` and does not support other targets. By default, minification preserves function and class names.
+
+External packages are not instrumented by the plugin. To instrument them, preload `--import dd-trace/initialize.mjs`
+for ESM or `--require dd-trace/init` for CommonJS. External packages may load before a bundled tracer starts and miss
+instrumentation.
+
+<h3 id="rolldown-limitations">Limitations</h3>
+
+* Optional native dependencies stay external; deploy them separately when needed. Features using worker threads
+  require an external tracer with its installed package available.
+* Instrumented ES modules may retain unused exports. Keep their `package.json` files accessible at the same paths used
+  during the build, and use a single copy of `import-in-the-middle` for the bundle and tracer.
+* Packages outside `node_modules`, such as linked workspace packages, and Yarn Plug'n'Play installations are not
+  instrumented.
 
 <h2 id="manual-instrumentation">Manual Instrumentation</h2>
 
