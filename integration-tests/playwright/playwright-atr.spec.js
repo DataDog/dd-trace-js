@@ -802,6 +802,9 @@ versions.forEach((version) => {
             const nonMatching = tests.filter(
               test => test.meta[TEST_NAME] === 'conditional retries does not retry non-matching error'
             )
+            const stickyMatching = tests.filter(
+              test => test.meta[TEST_NAME] === 'sticky conditional retries retries sticky matching error'
+            )
 
             assert.strictEqual(matching.length, 3)
             assert.strictEqual(matching[0].meta[TEST_RETRY_REASON], undefined)
@@ -814,6 +817,14 @@ versions.forEach((version) => {
             assert.strictEqual(nonMatching[0].meta[TEST_RETRY_REASON], undefined)
             assert.strictEqual(nonMatching[0].meta[TEST_FINAL_STATUS], 'fail')
             assert.strictEqual(nonMatching[0].meta[TEST_HAS_FAILED_ALL_RETRIES], undefined)
+
+            // A sticky regex matches on attempt 0 (advancing lastIndex inside Playwright) and fails on attempt 1.
+            assert.strictEqual(stickyMatching.length, 2)
+            assert.strictEqual(stickyMatching[0].meta[TEST_RETRY_REASON], undefined)
+            assert.strictEqual(stickyMatching[1].meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.ext)
+            assert.strictEqual(stickyMatching.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined).length, 1)
+            assert.strictEqual(stickyMatching.at(-1).meta[TEST_FINAL_STATUS], 'fail')
+            assert.strictEqual(stickyMatching.at(-1).meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
           }, collectionOptions)
         const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
         assert.strictEqual(exitCode, 1)

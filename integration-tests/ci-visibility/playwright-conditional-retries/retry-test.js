@@ -13,3 +13,11 @@ test.describe('conditional retries', () => {
     throw new Error('fatal failure')
   })
 })
+
+test.describe('sticky conditional retries', () => {
+  test.describe.configure({ retries: [{ count: 2, condition: /^Error: retryable/y }] })
+
+  test('retries sticky matching error', () => {
+    throw new Error('retryable failure')
+  })
+})
