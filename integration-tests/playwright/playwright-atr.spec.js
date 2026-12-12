@@ -29,7 +29,7 @@ const {
 
 const { PLAYWRIGHT_VERSION, TEST_OPTIMIZATION_NODE_SHARD } = process.env
 
-const { getLatestPlaywrightSpecifier, oldest } = require('./versions')
+const { getLatestPlaywrightSpecifier, latest: latestPlaywrightVersion, oldest } = require('./versions')
 const latest = getLatestPlaywrightSpecifier()
 const versions = [oldest, latest]
 
@@ -441,20 +441,40 @@ versions.forEach((version) => {
         }
       }
 
-      for (const [scenario, counts, finalStatuses, args] of [
-        ['different-budgets', [2, 4], ['pass', 'fail'], ''],
-        ['earlier-fails-on-retry', [2, 3], ['fail', 'fail'], ''],
+      const resolvedVersion = version === 'latest' ? latestPlaywrightVersion : version
+      // Playwright 1.66+ syncs every test in a failing serial suite to the failing test's retry limit.
+      const syncsSerialRetries = satisfies(resolvedVersion, '>=1.66.0')
+      const serialScenarios = [
+        ['different-budgets', syncsSerialRetries ? [4, 4] : [2, 4], ['pass', 'fail'], ''],
+        ['earlier-fails-on-retry', syncsSerialRetries ? [2, 1] : [2, 3], ['fail', 'fail'], ''],
         ['later-recovers', [2, 2], ['pass', 'pass'], ''],
         ['all-pass', [1, 1], ['pass', 'pass'], ''],
         // Playwright 1.38 counts failed attempts before retries when enforcing maxFailures.
-        ['fail-fast', version === oldest ? [1, 1] : [2, 4], ['pass', 'fail'], '--max-failures=1'],
+        [
+          'fail-fast',
+          version === oldest ? [1, 1] : syncsSerialRetries ? [4, 4] : [2, 4],
+          ['pass', 'fail'],
+          '--max-failures=1',
+        ],
         ['native-retries', [2, 2], ['pass', 'fail'], '--retries=1'],
-        ['two-projects', [2, 4], ['pass', 'fail'], ''],
-        ['screenshots', [2, 4], ['pass', 'fail'], ''],
-      ]) {
+        ['two-projects', syncsSerialRetries ? [4, 4] : [2, 4], ['pass', 'fail'], ''],
+        ['screenshots', syncsSerialRetries ? [4, 4] : [2, 4], ['pass', 'fail'], ''],
+      ]
+      if (syncsSerialRetries) {
+        serialScenarios.push(['zero-earlier-budget', [3, 3], ['pass', 'fail'], ''])
+      }
+      for (const [scenario, counts, finalStatuses, args] of serialScenarios) {
         modernRetryTest(`finalizes serial ATR executions once for ${scenario}`, async (receiver, run) => {
           if (scenario === 'screenshots') receiver.setMediaResponseDelay(1500)
-          receiver.setSettings({ flaky_test_retries_enabled: true })
+          receiver.setSettings({
+            flaky_test_retries_enabled: true,
+            ...(scenario === 'zero-earlier-budget' && {
+              early_flake_detection: {
+                enabled: false,
+                slow_test_retries: { '5s': 0, '10s': 2, '30s': 2, '5m': 2 },
+              },
+            }),
+          })
           let output = ''
           const proc = run(`./node_modules/.bin/playwright test -c playwright.config.js ${args}`, {
             cwd,
@@ -462,7 +482,7 @@ versions.forEach((version) => {
               ...getCiVisAgentlessConfig(receiver.port),
               TEST_DIR: './ci-visibility/playwright-dynamic-atr-serial',
               DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
-              DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,3,3,3,3',
+              ...(scenario !== 'zero-earlier-budget' && { DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,3,3,3,3' }),
               PLAYWRIGHT_SERIAL_SCENARIO: scenario,
               PLAYWRIGHT_OUTPUT_DIR: `./test-results-serial-atr-${scenario}`,
               ADD_DUPLICATE_PLAYWRIGHT_PROJECT: scenario === 'two-projects' ? '1' : '',
@@ -759,6 +779,56 @@ versions.forEach((version) => {
           assert.strictEqual(exitCode, outcome === 'fails' ? 0 : 1)
         })
       }
+
+      // Playwright added conditional retry entries in 1.66.
+      const resolvedRetryVersion = version === 'latest' ? latestPlaywrightVersion : version
+      const conditionalRetryTest = satisfies(resolvedRetryVersion, '>=1.66.0') ? it : global.it.skip
+      conditionalRetryTest('respects conditional suite retries without ATR interference', async (receiver, run) => {
+        receiver.setSettings({ flaky_test_retries_enabled: true })
+        const proc = run('./node_modules/.bin/playwright test -c playwright.config.js', {
+          cwd,
+          env: {
+            ...getCiVisAgentlessConfig(receiver.port),
+            TEST_DIR: './ci-visibility/playwright-conditional-retries',
+            DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '2',
+            PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+          },
+        })
+        const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+          proc, ({ url }) => url === '/api/v2/citestcycle', payloads => {
+            const tests = payloads.flatMap(({ payload }) => payload.events)
+              .filter(event => event.type === 'test').map(event => event.content)
+            const matching = tests.filter(test => test.meta[TEST_NAME] === 'conditional retries retries matching error')
+            const nonMatching = tests.filter(
+              test => test.meta[TEST_NAME] === 'conditional retries does not retry non-matching error'
+            )
+            const stickyMatching = tests.filter(
+              test => test.meta[TEST_NAME] === 'sticky conditional retries retries sticky matching error'
+            )
+
+            assert.strictEqual(matching.length, 3)
+            assert.strictEqual(matching[0].meta[TEST_RETRY_REASON], undefined)
+            assert.ok(matching.slice(1).every(test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.ext))
+            assert.strictEqual(matching.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined).length, 1)
+            assert.strictEqual(matching.at(-1).meta[TEST_FINAL_STATUS], 'fail')
+            assert.strictEqual(matching.at(-1).meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
+
+            assert.strictEqual(nonMatching.length, 1)
+            assert.strictEqual(nonMatching[0].meta[TEST_RETRY_REASON], undefined)
+            assert.strictEqual(nonMatching[0].meta[TEST_FINAL_STATUS], 'fail')
+            assert.strictEqual(nonMatching[0].meta[TEST_HAS_FAILED_ALL_RETRIES], undefined)
+
+            // A sticky regex matches on attempt 0 (advancing lastIndex inside Playwright) and fails on attempt 1.
+            assert.strictEqual(stickyMatching.length, 2)
+            assert.strictEqual(stickyMatching[0].meta[TEST_RETRY_REASON], undefined)
+            assert.strictEqual(stickyMatching[1].meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.ext)
+            assert.strictEqual(stickyMatching.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined).length, 1)
+            assert.strictEqual(stickyMatching.at(-1).meta[TEST_FINAL_STATUS], 'fail')
+            assert.strictEqual(stickyMatching.at(-1).meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
+          }, collectionOptions)
+        const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
+        assert.strictEqual(exitCode, 1)
+      })
 
       // Playwright added the non-retriable snapshot marker in 1.43.
       const snapshotTest = satisfies(version, '>=1.43.0') || version === 'latest' ? it : global.it.skip

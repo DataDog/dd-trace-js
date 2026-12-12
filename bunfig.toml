@@ -21,4 +21,9 @@ minimumReleaseAgeExcludes = [
   "@datadog/wasm-js-rewriter",
 
   "import-in-the-middle@3.7.2",
+
+  # Reviewed release used by the Test Optimization latest-version monitor.
+  "@playwright/test@1.66.0",
+  "playwright@1.66.0",
+  "playwright-core@1.66.0",
 ]
