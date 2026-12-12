@@ -6,7 +6,7 @@ module.exports = {
   maxWorkers: 2,
   setupFiles: [require.resolve('./msw-setup.js')],
   testEnvironment: 'node',
-  testMatch: ['**/ci-visibility/msw-test-optimization/*.test.js'],
+  testMatch: ['**/ci-visibility/msw-test-optimization/*-test.js'],
   testPathIgnorePatterns: ['/node_modules/'],
   testRunner: 'jest-circus/runner',
 }
