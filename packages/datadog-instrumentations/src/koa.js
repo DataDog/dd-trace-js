@@ -95,8 +95,9 @@ function wrapMiddleware (fn, layer) {
     const path = layer && layer.path
     const route = typeof path === 'string' && !path.endsWith('(.*)') && !path.endsWith('([^/]*)') &&
       !path.includes('(?:') && path
+    const routeContext = typeof route === 'string' && layer.methods?.length > 0 ? ctx : undefined
 
-    enterChannel.publish({ req, name, route })
+    enterChannel.publish({ req, name, route, routeContext, readRoute: readKoaRoute })
 
     if (typeof next === 'function') {
       arguments[1] = wrapNext(req, next)
@@ -126,6 +127,18 @@ function wrapMiddleware (fn, layer) {
       exitChannel.publish({ req })
     }
   })
+}
+
+/**
+ * @param {object} ctx
+ * @param {string} route
+ */
+function readKoaRoute (ctx, route) {
+  if (!('routePath' in ctx)) return route
+
+  // koa-route sets its own value before running the handler.
+  const path = Object.getOwnPropertyDescriptor(ctx, 'routePath')?.value
+  return typeof path === 'string' ? path : undefined
 }
 
 function fulfill (ctx, error) {
