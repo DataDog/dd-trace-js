@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'mocha'
 import sinon from 'sinon'
 
-import { getCheckRuns, getFailedJobIds, getRestJobs } from './workflow-jobs.mjs'
+import { getCheckRuns, getFailedJobs, getRestJobs } from './workflow-jobs.mjs'
 
-const run = { id: 42, node_id: 'workflow-42', run_attempt: 1 }
+const run = { id: 42, node_id: 'workflow-42', name: 'Platform', run_attempt: 1 }
 
 /**
  * @param {object[]} nodes
@@ -52,6 +52,8 @@ describe('workflow jobs', () => {
         id: run.node_id,
         after: undefined,
         failedOnly: false,
+        includeRecoveries: false,
+        recoveryCheckName: undefined,
         filter: { checkType: 'LATEST', conclusions: undefined },
       })
       assert.strictEqual(graphql.secondCall.args[1].after, 'next')
@@ -64,18 +66,21 @@ describe('workflow jobs', () => {
       }))
       graphql.onSecondCall().resolves(checksResponse([{ databaseId: 2 }], { runAttempt: 3 }))
 
-      const ids = await getFailedJobIds({ graphql }, { ...run, run_attempt: 3 })
+      const result = await getFailedJobs({ graphql }, { ...run, run_attempt: 3 })
 
-      assert.deepStrictEqual(ids, [1, 2])
+      assert.deepStrictEqual(result, { jobIds: [1, 2], evidence: [] })
       assert.deepStrictEqual(graphql.firstCall.args[1].filter, { checkType: 'ALL', conclusions: ['FAILURE'] })
       assert.strictEqual(graphql.firstCall.args[1].failedOnly, true)
+      assert.strictEqual(graphql.firstCall.args[1].includeRecoveries, true)
+      assert.strictEqual(graphql.firstCall.args[1].recoveryCheckName, 'Platform / Test recoveries / Record')
+      assert.strictEqual(graphql.secondCall.args[1].includeRecoveries, false)
       assert.match(graphql.firstCall.args[0], /startedAt @skip\(if: \$failedOnly\)/)
     })
 
     it('rejects failed checks without an ID for attempt verification', async () => {
       const graphql = sinon.stub().resolves(checksResponse([{}]))
 
-      await assert.rejects(getFailedJobIds({ graphql }, run), {
+      await assert.rejects(getFailedJobs({ graphql }, run), {
         name: 'TypeError', message: 'Missing failed job ID for workflow run 42.',
       })
     })

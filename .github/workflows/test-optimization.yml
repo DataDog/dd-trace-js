@@ -720,3 +720,11 @@ jobs:
       - uses: ./.github/actions/coverage
         with:
           flags: test-optimization-vitest-browser-${{ matrix.version }}
+
+  test-recoveries:
+    name: ${{ github.workflow }} / Test recoveries
+    needs: [integration, integration-webdriverio, integration-vitest-browser]
+    if: "!cancelled() && github.run_attempt != '1'"
+    permissions:
+      contents: read
+    uses: ./.github/workflows/record-test-recoveries.yml

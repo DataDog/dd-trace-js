@@ -1567,3 +1567,97 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/plugins/test
+
+  test-recoveries:
+    name: ${{ github.workflow }} / Test recoveries
+    needs:
+      - aerospike
+      - amqp10
+      - amqplib
+      - apollo
+      - async-mutex
+      - avsc
+      - aws-lambda
+      - axios
+      - body-parser
+      - browser-bunyan
+      - bullmq
+      - bunyan
+      - cassandra
+      - child_process
+      - crypto
+      - confluentinc-kafka-javascript
+      - cookie-parser
+      - cookie
+      - couchbase
+      - connect
+      - dns
+      - elasticsearch
+      - electron
+      - express
+      - express-mongo-sanitize
+      - express-session
+      - fastify
+      - fetch
+      - fs
+      - generic-pool
+      - graphql
+      - grpc
+      - handlebars
+      - hapi
+      - hono
+      - http
+      - http2
+      - kafkajs
+      - knex
+      - koa
+      - ldapjs
+      - light-my-request
+      - limitd-client
+      - lodash
+      - mariadb
+      - memcached
+      - mercurius
+      - microgateway-core
+      - moleculer
+      - mongodb
+      - mongodb-core
+      - mongoose
+      - multer
+      - mysql
+      - mysql2
+      - nats
+      - net
+      - next
+      - node-serialize
+      - opensearch
+      - oracledb
+      - pino
+      - passport-http
+      - postgres
+      - postgres-js
+      - prisma
+      - process
+      - protobufjs
+      - pug
+      - react-router
+      - redis
+      - ioredis
+      - valkey
+      - restify
+      - rhea
+      - router
+      - sequelize
+      - sharedb
+      - supabase
+      - tedious
+      - trpc
+      - undici
+      - url
+      - vm
+      - winston
+      - ws
+    if: "!cancelled() && github.run_attempt != '1'"
+    permissions:
+      contents: read
+    uses: ./.github/workflows/record-test-recoveries.yml

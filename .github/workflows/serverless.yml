@@ -369,3 +369,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/plugins/test
+
+  test-recoveries:
+    name: ${{ github.workflow }} / Test recoveries
+    needs:
+      - lambda
+      - aws-sdk
+      - aws-durable-execution-sdk-js
+      - azure-event-hubs
+      - azure-functions-unit
+      - azure-functions
+      - azure-service-bus
+      - azure-durable-functions
+      - azure-cosmos
+      - google-cloud-pubsub
+    if: "!cancelled() && github.run_attempt != '1'"
+    permissions:
+      contents: read
+    uses: ./.github/workflows/record-test-recoveries.yml

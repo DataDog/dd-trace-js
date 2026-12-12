@@ -39,6 +39,34 @@ jobs:
         with:
           id: ${{ github.job }}
 
+  test-recoveries:
+    name: ${{ github.workflow }} / Test recoveries
+    needs:
+      - macos
+      - ubuntu
+      - windows
+      - ldapjs
+      - postgres
+      - mysql
+      - express
+      - fastify
+      - graphql
+      - mongodb-core
+      - mongoose
+      - sourcing
+      - next
+      - lodash
+      - integration
+      - passport
+      - template
+      - node-serialize
+      - kafka
+      - stripe
+    if: "!cancelled() && github.run_attempt != '1'"
+    permissions:
+      contents: read
+    uses: ./.github/workflows/record-test-recoveries.yml
+
   ubuntu:
     strategy:
       fail-fast: false
