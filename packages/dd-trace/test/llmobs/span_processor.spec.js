@@ -476,18 +476,36 @@ describe('span processor', () => {
       assert.strictEqual(payload.meta.intent, 'Check the weather')
     })
 
-    it('omits intent when a user processor redacts inputs and outputs', () => {
+    it('omits the intent when a user processor does not assign it', () => {
+      let received
       processor.setUserSpanProcessor(span => {
+        received = span.intent
         span.input[0].content = '[redacted]'
-        span.output[0].content = '[redacted]'
         return span
       })
 
       const { meta } = processToolIntent()
+      assert.strictEqual(received, 'Check the weather')
       assert.strictEqual(meta.input.value, '[redacted]')
-      assert.strictEqual(meta.output.value, '[redacted]')
       assert.strictEqual(Object.hasOwn(meta, 'intent'), false)
     })
+
+    for (const [how, assign, expected] of [
+      ['keeps', span => { const { intent } = span; span.intent = intent }, 'Check the weather'],
+      ['redacts', span => { span.intent = '[redacted]' }, '[redacted]'],
+      ['sets to undefined', span => { span.intent = undefined }, undefined],
+    ]) {
+      it(`sends the intent that a user processor ${how}`, () => {
+        processor.setUserSpanProcessor(span => {
+          assign(span)
+          return span
+        })
+
+        const { meta } = processToolIntent()
+        assert.strictEqual(meta.intent, expected)
+        assert.strictEqual(Object.hasOwn(meta, 'intent'), expected !== undefined)
+      })
+    }
 
     it('preserves existing span event metadata _dd fields when setting cost tags', () => {
       span = {

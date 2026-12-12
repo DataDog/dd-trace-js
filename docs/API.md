@@ -368,7 +368,8 @@ as written so nested arguments keep their original requirements.
 With intent capture enabled, the argument requires `intent`. Session capture
 can add `conversation_id`. The tracer removes its argument before the tool runs
 and records intent during default span processing.
-The tracer omits the intent field when you register a user span processor.
+With a user span processor, the tracer sends the intent only if the processor
+assigns `span.intent`: a redacted value, or the value it read to keep it.
 
 The tool span gets a session ID from the first of these sources:
 

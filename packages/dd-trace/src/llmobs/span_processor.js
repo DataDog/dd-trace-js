@@ -58,18 +58,36 @@ const { setGenAiApmTags } = require('./gen-ai-tags')
 const telemetry = require('./telemetry')
 const LLMObsTagger = require('./tagger')
 
+// Spans whose user processor assigned `intent`. Existing processors cannot redact a field they do not know about.
+const assignedIntents = new WeakSet()
+
 class LLMObservabilitySpan {
+  /** @type {string | undefined} */
+  #intent
+
   /**
    * @param {string} kind span kind
+   * @param {string} [intent]
    */
-  constructor (kind) {
+  constructor (kind, intent) {
     this.input = []
     this.output = []
 
     /** @type {string} */
     this.kind = kind
 
+    this.#intent = intent
+
     this._tags = {}
+  }
+
+  get intent () {
+    return this.#intent
+  }
+
+  set intent (value) {
+    this.#intent = value
+    assignedIntents.add(this)
   }
 
   getTag (key) {
@@ -251,8 +269,6 @@ class LLMObsSpanProcessor {
       this.#addObject(mlObsTags[TOOL_DEFINITIONS], meta.tool_definitions)
     }
 
-    if (!this.#userSpanProcessor && mlObsTags[INTENT]) meta.intent = mlObsTags[INTENT]
-
     // Surface the agent attribution resolved at registration, but only on spans that actually
     // have an agent ancestor. The id is always present in that case; the name may be missing when
     // it arrived id-only over distributed propagation (older/unsafe upstream). Emit the name as
@@ -267,7 +283,7 @@ class LLMObsSpanProcessor {
       }
     }
 
-    const llmObsSpan = new LLMObservabilitySpan(spanKind)
+    const llmObsSpan = new LLMObservabilitySpan(spanKind, mlObsTags[INTENT] || undefined)
     const isExperiment = spanKind === 'experiment'
     const hasExperimentInput = isExperiment && Object.hasOwn(mlObsTags, EXPERIMENT_INPUT)
     const hasExperimentOutput = isExperiment && Object.hasOwn(mlObsTags, EXPERIMENT_OUTPUT)
@@ -321,6 +337,11 @@ class LLMObsSpanProcessor {
 
     const processedSpan = this.#runProcessor(llmObsSpan)
     if (processedSpan === undefined) return null
+
+    const { intent } = processedSpan
+    if (typeof intent === 'string' && intent && (!this.#userSpanProcessor || assignedIntents.has(processedSpan))) {
+      meta.intent = intent
+    }
 
     if (isExperiment) {
       const [processedInput] = processedSpan.input
