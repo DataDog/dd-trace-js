@@ -6,6 +6,7 @@ const { AsyncLocalStorage, executionAsyncResource } = require('async_hooks')
 const { describe, it, beforeEach, afterEach } = require('mocha')
 
 require('../../dd-trace/test/setup/core')
+const { createLegacyScope, forkLegacyMetadata } = require('../src/legacy-scope')
 const { storage, isACFActive } = require('../src/storage')
 
 describe('storage', () => {
@@ -102,5 +103,54 @@ describe('storage', () => {
 
     testStorage._propagate({}, undefined, 'PROMISE')
     nativeStorage._propagate({}, undefined, 'PROMISE')
+  })
+})
+
+describe('legacy store copies', () => {
+  const legacyStorage = storage('legacy')
+
+  it('copies an empty or flat store', () => {
+    assert.deepStrictEqual(legacyStorage.copyStore(), {})
+
+    const span = {}
+    const store = { span }
+    legacyStorage.run(store, () => {
+      const copy = legacyStorage.copyStore()
+      assert.notStrictEqual(copy, store)
+      assert.strictEqual(copy.span, span)
+    })
+  })
+
+  it('copies the active span and enumerable metadata in their visible order', () => {
+    const key = Symbol('metadata')
+    const span = {}
+    const activation = createLegacyScope({ span: {}, request: true, [key]: true }, span)
+
+    legacyStorage.run(activation, () => {
+      const copy = legacyStorage.copyStore()
+      assert.deepStrictEqual(Reflect.ownKeys(copy), ['request', 'span', key])
+      assert.deepStrictEqual(copy, { request: true, span, [key]: true })
+      assert.strictEqual(copy.span, span)
+      copy.request = false
+      assert.strictEqual(legacyStorage.getStore().request, true)
+    })
+  })
+
+  it('preserves an own undefined span and omits a deleted span', () => {
+    const scope = createLegacyScope({ request: true }, undefined)
+    const activation = forkLegacyMetadata(scope, 'request', true)
+
+    legacyStorage.run(activation, () => {
+      const view = legacyStorage.getStore()
+
+      legacyStorage.run(view, () => {
+        const copy = legacyStorage.copyStore()
+        assert.deepStrictEqual(copy, { request: true, span: undefined })
+        assert.deepStrictEqual(copy, { ...view })
+
+        delete view.span
+        assert.deepStrictEqual(legacyStorage.copyStore(), { request: true })
+      })
+    })
   })
 })

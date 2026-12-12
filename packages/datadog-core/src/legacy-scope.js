@@ -171,6 +171,24 @@ function getStoreView (store) {
   return store instanceof MetadataScope ? store.getStore() : store
 }
 
+/** @param {LegacyStore | undefined} store */
+function copyLegacyStore (store) {
+  if (!store) {
+    return {}
+  }
+
+  const scope = /** @type {MetadataScope | undefined} */ (store[activation])
+  if (!scope) {
+    return { ...store }
+  }
+
+  const { span: _span, ...copy } = scope.getMetadata()
+  if (Object.hasOwn(scope, 'span')) {
+    copy.span = scope.span
+  }
+  return copy
+}
+
 /** @param {MetadataScope | Record<string | symbol, unknown> | undefined} store */
 function getLegacyMetadata (store) {
   const scope = store instanceof MetadataScope
@@ -202,6 +220,7 @@ function unwrapLegacyScope (store) {
 
 module.exports = {
   Capture,
+  copyLegacyStore,
   createLegacyScope: /** @type {LegacyStoreFactory<Parameters<typeof createLegacyScope>>} */ (
     /** @type {unknown} */ (createLegacyScope)
   ),
