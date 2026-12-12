@@ -3,6 +3,7 @@
 const { workerData: { probePort } } = require('node:worker_threads')
 const { WORKER_ERROR_REASON } = require('../constants')
 const { addBreakpoint, removeBreakpoint, modifyBreakpoint } = require('./breakpoints')
+const { parseBudget } = require('./budget')
 const { ackReceived, ackInstalled, ackError } = require('./status')
 const WorkerError = require('./worker-error')
 const log = require('./log')
@@ -93,6 +94,9 @@ async function processMsg (action, probe) {
       WORKER_ERROR_REASON.CONFLICTING_CAPTURE_OPTIONS
     )
   }
+  // Like the other properties, the budget is validated before anything changes, so an invalid new version of a probe
+  // leaves the current one installed
+  if (action !== 'unapply') probe.budget = parseBudget(probe)
 
   switch (action) {
     case 'unapply':

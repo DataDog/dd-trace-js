@@ -6,6 +6,7 @@ const { storage } = require('../../../datadog-core')
 const { MAX_SNAPSHOTS_PER_SECOND_GLOBALLY } = require('./devtools_client/defaults')
 const { MAX_MESSAGE_LENGTH } = require('./constants')
 const { EVENT_TYPE, SKIPPED_REASON } = require('./guardrail-metrics')
+const { createProbeBudget } = require('./probe-budget')
 const {
   CONDITION_ERROR_FLAG,
   CONDITION_ERROR_THROTTLE_NS,
@@ -31,6 +32,10 @@ const ddTraceGlobal = /** @type {Record<symbol, SharedArrayBuffer | object | und
 /**
  * @typedef {object} ProbeSamplerConfig
  * @property {{ DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS: number }} dynamicInstrumentation
+ */
+
+/**
+ * @typedef {import('./probe-budget').ProbeBudget} ProbeBudget
  */
 
 /**
@@ -70,14 +75,29 @@ function configureProbeSampler (config) {
  *
  * @param {import('./guardrail-metrics').GuardrailMetrics} guardrailMetrics - Counters for skipped probe hits.
  * @param {ProbeSamplerConfig} config - The tracer configuration.
+ * @param {(probeIndex: number, exhausted: boolean) => void} onBudgetChange - Called when the event budget of a probe
+ *   becomes exhausted, and when the probe emits again afterwards.
  * @returns {SharedArrayBuffer} The shared sampler buffer to pass to the debugger worker.
  */
-function installProbeSampler (guardrailMetrics, config) {
+function installProbeSampler (guardrailMetrics, config, onBudgetChange) {
   configureProbeSampler(config)
 
   const buffer = createProbeSamplerBuffer()
 
   const lastCaptureNsByProbeId = new Map()
+  /**
+   * The event budget of each probe, by sampling index. A new probe version gets a new sampling index, and so a new
+   * budget.
+   *
+   * @type {Map<number, ProbeBudget>}
+   */
+  const budgetByProbeIndex = new Map()
+  /**
+   * The sampling indexes of the probes whose budget was reported as exhausted and which haven't emitted since.
+   *
+   * @type {Set<number>}
+   */
+  const exhaustedProbeIndexes = new Set()
   /**
    * The coordinated sampling decision of each trace in which a snapshot-producing probe was hit: `false` if the trace
    * was dropped, otherwise the sampling indexes of the probes that already emitted a snapshot in it. Keyed weakly, so
@@ -120,23 +140,31 @@ function installProbeSampler (guardrailMetrics, config) {
      * @param {string} probeId - The probe id.
      * @param {bigint} nsBetweenSampling - Minimum nanoseconds between samples for this probe.
      * @param {boolean} isSnapshotProducingProbe - Whether this probe counts toward the global snapshot sample limit.
+     * @param {number} budgetLimit - The most events the probe may emit per event budget window.
+     * @param {number} budgetWindowNs - The event budget window in nanoseconds, or `0` for the life of the probe.
      */
-    makeSampleDecision (probeIndex, probeId, nsBetweenSampling, isSnapshotProducingProbe) {
+    makeSampleDecision (probeIndex, probeId, nsBetweenSampling, isSnapshotProducingProbe, budgetLimit, budgetWindowNs) {
       const now = process.hrtime.bigint()
       if (isThrottled(probeId, now, isSnapshotProducingProbe)) return false
-      return sample(probeIndex, probeId, now, nsBetweenSampling, isSnapshotProducingProbe)
+      if (isBudgetExhausted(probeIndex, now)) return budgetExceeded(probeIndex, isSnapshotProducingProbe)
+      return sample(
+        probeIndex, probeId, now, nsBetweenSampling, isSnapshotProducingProbe, budgetLimit, budgetWindowNs
+      )
     },
 
     /**
-     * Decide if a probe's condition should be evaluated, or skipped because a recent evaluation error throttled it. If
-     * it should be evaluated, this starts timing the evaluation against the evaluation time budget.
+     * Decide if a probe's condition should be evaluated, or skipped because a recent evaluation error throttled it or
+     * its event budget is exhausted. If it should be evaluated, this starts timing the evaluation against the
+     * evaluation time budget.
      *
+     * @param {number} probeIndex - The worker-side probe sampling index.
      * @param {string} probeId - The probe id.
      * @param {boolean} isSnapshotProducingProbe - Whether this probe produces snapshots.
      */
-    shouldEvaluateCondition (probeId, isSnapshotProducingProbe) {
+    shouldEvaluateCondition (probeIndex, probeId, isSnapshotProducingProbe) {
       const now = process.hrtime.bigint()
       if (isThrottled(probeId, now, isSnapshotProducingProbe)) return false
+      if (isBudgetExhausted(probeIndex, now)) return budgetExceeded(probeIndex, isSnapshotProducingProbe)
       conditionStartNs = now
       return true
     },
@@ -150,14 +178,23 @@ function installProbeSampler (guardrailMetrics, config) {
      * @param {boolean} matched - Whether the condition evaluated to `true`.
      * @param {bigint} nsBetweenSampling - Minimum nanoseconds between samples for this probe.
      * @param {boolean} isSnapshotProducingProbe - Whether this probe counts toward the global snapshot sample limit.
+     * @param {number} budgetLimit - The most events the probe may emit per budget window.
+     * @param {number} budgetWindowNs - The budget window in nanoseconds, or `0` for the life of the probe.
      */
-    conditionEvaluated (probeIndex, probeId, matched, nsBetweenSampling, isSnapshotProducingProbe) {
+    conditionEvaluated (
+      probeIndex, probeId, matched, nsBetweenSampling, isSnapshotProducingProbe, budgetLimit, budgetWindowNs
+    ) {
       const now = process.hrtime.bigint()
       const elapsedNs = now - conditionStartNs
       if (elapsedNs > evaluationTimeoutNs) {
-        return recordConditionError(probeIndex, probeId, now, describeTimeout(elapsedNs), true)
+        return recordConditionError(
+          probeIndex, probeId, now, describeTimeout(elapsedNs), true, isSnapshotProducingProbe, budgetLimit,
+          budgetWindowNs
+        )
       }
-      return matched && sample(probeIndex, probeId, now, nsBetweenSampling, isSnapshotProducingProbe)
+      return matched && sample(
+        probeIndex, probeId, now, nsBetweenSampling, isSnapshotProducingProbe, budgetLimit, budgetWindowNs
+      )
     },
 
     /**
@@ -171,14 +208,22 @@ function installProbeSampler (guardrailMetrics, config) {
      * @param {number} probeIndex - The worker-side probe sampling index.
      * @param {string} probeId - The probe id.
      * @param {unknown} error - The value thrown by the condition.
+     * @param {boolean} isSnapshotProducingProbe - Whether this probe produces snapshots.
+     * @param {number} budgetLimit - The most events the probe may emit per budget window.
+     * @param {number} budgetWindowNs - The budget window in nanoseconds, or `0` for the life of the probe.
      */
-    conditionError (probeIndex, probeId, error) {
+    conditionError (probeIndex, probeId, error, isSnapshotProducingProbe, budgetLimit, budgetWindowNs) {
       const now = process.hrtime.bigint()
       const elapsedNs = now - conditionStartNs
       if (elapsedNs > evaluationTimeoutNs) {
-        return recordConditionError(probeIndex, probeId, now, describeTimeout(elapsedNs), true)
+        return recordConditionError(
+          probeIndex, probeId, now, describeTimeout(elapsedNs), true, isSnapshotProducingProbe, budgetLimit,
+          budgetWindowNs
+        )
       }
-      return recordConditionError(probeIndex, probeId, now, describeError(error), false)
+      return recordConditionError(
+        probeIndex, probeId, now, describeError(error), false, isSnapshotProducingProbe, budgetLimit, budgetWindowNs
+      )
     },
 
     /**
@@ -214,11 +259,84 @@ function installProbeSampler (guardrailMetrics, config) {
      * Remove cached sampling state for a probe.
      *
      * @param {string} probeId - The probe id.
+     * @param {number} probeIndex - The worker-side probe sampling index.
      */
-    remove (probeId) {
+    remove (probeId, probeIndex) {
       lastCaptureNsByProbeId.delete(probeId)
       throttleByProbeId.delete(probeId)
+      budgetByProbeIndex.delete(probeIndex)
+      exhaustedProbeIndexes.delete(probeIndex)
     },
+  }
+
+  /**
+   * Get the event budget of a probe, creating it when the first hit of the probe tries to use it.
+   *
+   * @param {number} probeIndex - The worker-side probe sampling index.
+   * @param {number} limit - The most events the probe may emit per budget window.
+   * @param {number} windowNs - The budget window in nanoseconds, or `0` for the life of the probe.
+   */
+  function getBudget (probeIndex, limit, windowNs) {
+    let budget = budgetByProbeIndex.get(probeIndex)
+    if (budget === undefined) {
+      budget = createProbeBudget(limit, windowNs)
+      budgetByProbeIndex.set(probeIndex, budget)
+    }
+    return budget
+  }
+
+  /**
+   * Check, without consuming it, whether the event budget of a probe is known to be exhausted, so a hit that can't be
+   * emitted can skip its evaluation. Only a budget that a hit already found exhausted is checked, which keeps the cost
+   * of other probe hits down.
+   *
+   * @param {number} probeIndex - The worker-side probe sampling index.
+   * @param {bigint} now - The current time.
+   */
+  function isBudgetExhausted (probeIndex, now) {
+    if (!exhaustedProbeIndexes.has(probeIndex)) return false
+    return /** @type {ProbeBudget} */ (budgetByProbeIndex.get(probeIndex)).isExhausted(Number(now))
+  }
+
+  /**
+   * Record a probe hit dropped because the event budget of the probe is exhausted, and report the exhaustion if it's
+   * new.
+   *
+   * @param {number} probeIndex - The worker-side probe sampling index.
+   * @param {boolean} isSnapshotProducingProbe - Whether this probe produces snapshots.
+   */
+  function budgetExceeded (probeIndex, isSnapshotProducingProbe) {
+    guardrailMetrics.eventSkipped(
+      SKIPPED_REASON.BUDGET_EXCEEDED,
+      isSnapshotProducingProbe ? EVENT_TYPE.SNAPSHOT : EVENT_TYPE.LOG
+    )
+    if (!exhaustedProbeIndexes.has(probeIndex)) {
+      exhaustedProbeIndexes.add(probeIndex)
+      onBudgetChange(probeIndex, true)
+    }
+    return false
+  }
+
+  /**
+   * Hand a probe hit over to the worker if its event budget allows it, and count it against that budget. The event
+   * budget is the last gate before the hit becomes an event, so only hits that passed the condition and sampling use
+   * it.
+   *
+   * @param {number} probeIndex - The worker-side probe sampling index.
+   * @param {number} value - The value to hand over: the probe sampling index, possibly with flags set.
+   * @param {bigint} now - The current time.
+   * @param {boolean} isSnapshotProducingProbe - Whether this probe produces snapshots.
+   * @param {number} budgetLimit - The most events the probe may emit per event budget window.
+   * @param {number} budgetWindowNs - The event budget window in nanoseconds, or `0` for the life of the probe.
+   */
+  function admit (probeIndex, value, now, isSnapshotProducingProbe, budgetLimit, budgetWindowNs) {
+    const budget = getBudget(probeIndex, budgetLimit, budgetWindowNs)
+    const nowNs = Number(now)
+    if (!budget.hasCapacity(nowNs)) return budgetExceeded(probeIndex, isSnapshotProducingProbe)
+    if (!storeSampledProbeIndex(value)) return false
+    budget.consume(nowNs)
+    if (exhaustedProbeIndexes.delete(probeIndex)) onBudgetChange(probeIndex, false)
+    return true
   }
 
   /**
@@ -257,8 +375,12 @@ function installProbeSampler (guardrailMetrics, config) {
    * @param {bigint} now - The current time.
    * @param {bigint} nsBetweenSampling - Minimum nanoseconds between samples for this probe.
    * @param {boolean} isSnapshotProducingProbe - Whether this probe counts toward the global snapshot sample limit.
+   * @param {number} budgetLimit - The most events the probe may emit per event budget window.
+   * @param {number} budgetWindowNs - The event budget window in nanoseconds, or `0` for the life of the probe.
    */
-  function sample (probeIndex, probeId, now, nsBetweenSampling, isSnapshotProducingProbe) {
+  function sample (
+    probeIndex, probeId, now, nsBetweenSampling, isSnapshotProducingProbe, budgetLimit, budgetWindowNs
+  ) {
     if (isSnapshotProducingProbe) {
       const span = /** @type {ActiveSpan | null | undefined} */ (legacyStorage.getStore()?.span)
       const trace = span?.context()._trace
@@ -267,12 +389,12 @@ function installProbeSampler (guardrailMetrics, config) {
       // has since ended. Coordinating that hit would let a decision made for the old request silence the probe, or
       // limit it to a single snapshot, for as long as the context lives, so it's sampled independently instead.
       if (trace !== undefined && trace.started.length !== 0) {
-        return sampleInTrace(trace, probeIndex, probeId, now, nsBetweenSampling)
+        return sampleInTrace(trace, probeIndex, probeId, now, nsBetweenSampling, budgetLimit, budgetWindowNs)
       }
     }
 
     if (isRateLimited(probeId, now, nsBetweenSampling, isSnapshotProducingProbe)) return false
-    return commitSample(probeIndex, probeId, now, isSnapshotProducingProbe)
+    return commitSample(probeIndex, probeId, now, isSnapshotProducingProbe, budgetLimit, budgetWindowNs)
   }
 
   /**
@@ -288,8 +410,10 @@ function installProbeSampler (guardrailMetrics, config) {
    * @param {string} probeId - The probe id.
    * @param {bigint} now - The current time.
    * @param {bigint} nsBetweenSampling - Minimum nanoseconds between samples for this probe.
+   * @param {number} budgetLimit - The most events the probe may emit per event budget window.
+   * @param {number} budgetWindowNs - The event budget window in nanoseconds, or `0` for the life of the probe.
    */
-  function sampleInTrace (trace, probeIndex, probeId, now, nsBetweenSampling) {
+  function sampleInTrace (trace, probeIndex, probeId, now, nsBetweenSampling, budgetLimit, budgetWindowNs) {
     const emittedProbes = emittedProbesByTrace.get(trace)
 
     if (emittedProbes === undefined) {
@@ -297,8 +421,9 @@ function installProbeSampler (guardrailMetrics, config) {
         emittedProbesByTrace.set(trace, false)
         return false
       }
-      // If the sampled probe can't be handed over, no decision is made, so the next probe hit in the trace makes it
-      if (!commitSample(probeIndex, probeId, now, true)) return false
+      // If the sampled probe can't be handed over, or its event budget is exhausted, no decision is made, so the next
+      // probe hit in the trace makes it
+      if (!commitSample(probeIndex, probeId, now, true, budgetLimit, budgetWindowNs)) return false
       emittedProbesByTrace.set(trace, new Set([probeIndex]))
       return true
     }
@@ -308,7 +433,7 @@ function installProbeSampler (guardrailMetrics, config) {
       return false
     }
 
-    if (!commitSample(probeIndex, probeId, now, true)) return false
+    if (!commitSample(probeIndex, probeId, now, true, budgetLimit, budgetWindowNs)) return false
     emittedProbes.add(probeIndex)
     return true
   }
@@ -361,15 +486,18 @@ function installProbeSampler (guardrailMetrics, config) {
   }
 
   /**
-   * Store the sampled probe index for the debugger worker and count the sample toward the rate limits.
+   * Store the sampled probe index for the debugger worker and count the sample toward the rate limits and the event
+   * budget of the probe. The event budget is the last gate: a sample that would exceed it is dropped.
    *
    * @param {number} probeIndex - The worker-side probe sampling index.
    * @param {string} probeId - The probe id.
    * @param {bigint} now - The current time.
    * @param {boolean} isSnapshotProducingProbe - Whether this probe counts toward the global snapshot sample limit.
+   * @param {number} budgetLimit - The most events the probe may emit per event budget window.
+   * @param {number} budgetWindowNs - The event budget window in nanoseconds, or `0` for the life of the probe.
    */
-  function commitSample (probeIndex, probeId, now, isSnapshotProducingProbe) {
-    if (!storeSampledProbeIndex(probeIndex)) return false
+  function commitSample (probeIndex, probeId, now, isSnapshotProducingProbe, budgetLimit, budgetWindowNs) {
+    if (!admit(probeIndex, probeIndex, now, isSnapshotProducingProbe, budgetLimit, budgetWindowNs)) return false
 
     if (isSnapshotProducingProbe) {
       advanceGlobalSnapshotWindow(now)
@@ -383,16 +511,23 @@ function installProbeSampler (guardrailMetrics, config) {
   /**
    * Throttle a probe whose condition failed and request a pause so the error can be reported. Error results bypass the
    * per-probe and global rate limits: they are rate limited by the throttle instead, which allows one error result per
-   * probe per window.
+   * probe per window. They are events like any other though, so they use the event budget of the probe.
    *
    * @param {number} probeIndex - The worker-side probe sampling index.
    * @param {string} probeId - The probe id.
    * @param {bigint} now - The current time.
    * @param {string} error - The error description.
    * @param {boolean} timedOut - Whether the error is an exceeded time budget.
+   * @param {boolean} isSnapshotProducingProbe - Whether this probe produces snapshots.
+   * @param {number} budgetLimit - The most events the probe may emit per event budget window.
+   * @param {number} budgetWindowNs - The event budget window in nanoseconds, or `0` for the life of the probe.
    */
-  function recordConditionError (probeIndex, probeId, now, error, timedOut) {
-    const stored = storeSampledProbeIndex(probeIndex | CONDITION_ERROR_FLAG)
+  function recordConditionError (
+    probeIndex, probeId, now, error, timedOut, isSnapshotProducingProbe, budgetLimit, budgetWindowNs
+  ) {
+    const stored = admit(
+      probeIndex, probeIndex | CONDITION_ERROR_FLAG, now, isSnapshotProducingProbe, budgetLimit, budgetWindowNs
+    )
     throttleByProbeId.set(probeId, {
       untilNs: now + CONDITION_ERROR_THROTTLE_NS,
       timedOut,

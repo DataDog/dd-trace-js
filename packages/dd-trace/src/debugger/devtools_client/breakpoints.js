@@ -67,11 +67,16 @@ module.exports = {
   refreshBreakpoints: lock(refreshBreakpoints),
 }
 
-async function addBreakpoint (probe) {
+/**
+ * @param {object} probe - The probe to add.
+ * @param {number} [samplingIndex] - The sampling index of a probe re-added for a better matching script, which keeps
+ *   its sampler state, such as what it used of its budget. Any other probe gets a new one, and so a new state.
+ */
+async function addBreakpoint (probe, samplingIndex = nextSamplingIndex++) {
   if (!sessionStarted) await start()
 
   probes.set(probe.id, probe)
-  probe.samplingIndex = nextSamplingIndex++
+  probe.samplingIndex = samplingIndex
   samplingIndexToProbe.set(probe.samplingIndex, probe)
 
   const file = probe.where.sourceFile
@@ -213,7 +218,12 @@ async function addBreakpoint (probe) {
   }
 }
 
-async function removeBreakpoint ({ id }) {
+/**
+ * @param {{ id: string }} probe - The probe to remove.
+ * @param {boolean} [rebinding] - Whether the probe is about to be re-added for a better matching script, in which
+ *   case it keeps its sampler state.
+ */
+async function removeBreakpoint ({ id }, rebinding = false) {
   if (!sessionStarted) {
     // We should not get in this state, but abort if we do, so the code doesn't fail unexpected
     throw new SafeError(`Cannot remove probe ${id}: Debugger not started`)
@@ -223,32 +233,36 @@ async function removeBreakpoint ({ id }) {
   }
 
   probes.delete(id)
-  await removeProbeFromSampler(id)
 
   const locationKey = probeToLocation.get(id)
   const breakpoint = locationToBreakpoint.get(locationKey)
   const probesAtLocation = breakpointToProbes.get(breakpoint.id)
   const probe = probesAtLocation.get(id)
 
-  samplingIndexToProbe.delete(probe.samplingIndex)
+  if (!rebinding) samplingIndexToProbe.delete(probe.samplingIndex)
   probesAtLocation.delete(id)
   probeToLocation.delete(id)
 
-  if (probesAtLocation.size === 0) {
-    locationToBreakpoint.delete(locationKey)
-    breakpointToProbes.delete(breakpoint.id)
-    // TODO: If anything below in this if-block throws, the state is out of sync.
-    if (breakpointToProbes.size === 0) {
-      await stop() // This will also remove the breakpoint
-    } else {
-      try {
-        await session.post('Debugger.removeBreakpoint', { breakpointId: breakpoint.id })
-      } catch (err) {
-        throw new Error(`Error removing breakpoint for probe ${id}`, { cause: err })
+  try {
+    if (probesAtLocation.size === 0) {
+      locationToBreakpoint.delete(locationKey)
+      breakpointToProbes.delete(breakpoint.id)
+      // TODO: If anything below in this if-block throws, the state is out of sync.
+      if (breakpointToProbes.size === 0) {
+        await stop() // This will also remove the breakpoint
+      } else {
+        try {
+          await session.post('Debugger.removeBreakpoint', { breakpointId: breakpoint.id })
+        } catch (err) {
+          throw new Error(`Error removing breakpoint for probe ${id}`, { cause: err })
+        }
       }
+    } else {
+      await updateBreakpointInternal(breakpoint)
     }
-  } else {
-    await updateBreakpointInternal(breakpoint)
+  } finally {
+    // Only once the breakpoint condition no longer samples the probe, as a hit would otherwise recreate the state
+    if (!rebinding) await removeProbeFromSampler(probe)
   }
 }
 
@@ -350,12 +364,20 @@ async function reEvaluateProbe (probe) {
 
   if (probe.scriptId !== script?.scriptId) {
     log.debug('[debugger:devtools_client] Better match found for probe %s, re-evaluating', probe.id)
-    if (probeToLocation.has(probe.id)) {
-      await removeBreakpoint(probe)
+    const wasInstalled = probeToLocation.has(probe.id)
+    try {
+      if (wasInstalled) await removeBreakpoint(probe, true)
+      // TODO: Revisit diagnostic status handling for probes that recover during re-evaluation. A probe can initially
+      // report ERROR because no script matched, then attach successfully here without reporting INSTALLED.
+      await addBreakpoint(probe, probe.samplingIndex)
+    } catch (err) {
+      if (wasInstalled) {
+        // The probe is no longer attached anywhere, and nothing else would remove the state it kept to be re-added
+        samplingIndexToProbe.delete(probe.samplingIndex)
+        await removeProbeFromSampler(probe)
+      }
+      throw err
     }
-    // TODO: Revisit diagnostic status handling for probes that recover during re-evaluation. A probe can initially
-    // report ERROR because no script matched, then attach successfully here without reporting INSTALLED.
-    await addBreakpoint(probe)
   }
 }
 
@@ -393,16 +415,16 @@ function lock (fn) {
 /**
  * Remove cached sampling state for a probe from the runtime sampler.
  *
- * @param {string} id - The probe id.
+ * @param {{ id: string, samplingIndex: number }} probe - The probe to remove.
  * @returns {Promise<void>}
  */
-async function removeProbeFromSampler (id) {
+async function removeProbeFromSampler (probe) {
   try {
     await session.post('Runtime.evaluate', {
-      expression: getRemoveProbeExpression(id),
+      expression: getRemoveProbeExpression(probe),
     })
   } catch (err) {
-    log.error('[debugger:devtools_client] Error removing probe %s from sampler', id, err)
+    log.error('[debugger:devtools_client] Error removing probe %s from sampler', probe.id, err)
   }
 }
 
