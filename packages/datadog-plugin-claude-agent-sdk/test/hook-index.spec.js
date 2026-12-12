@@ -1,8 +1,9 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { describe, it } = require('mocha')
+const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
+const sinon = require('sinon')
 
 function createFakeDc () {
   const channels = new Map()
@@ -544,5 +545,273 @@ describe('claude-agent-sdk hook index instrumentation', () => {
       event.channelName === 'apm:claude-agent-sdk:llm' &&
       event.point === 'start'
     ).length, 1)
+  })
+
+  describe('parallel subagents', () => {
+    let clock
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ now: 1000, toFake: ['Date'] })
+    })
+
+    afterEach(() => {
+      clock.restore()
+    })
+
+    // chunk i is emitted at 1000 + 10 * (i + 1)
+    function makeTimedStream (chunks) {
+      return {
+        [Symbol.asyncIterator] () {
+          let idx = 0
+          return {
+            next () {
+              if (idx >= chunks.length) return Promise.resolve({ done: true })
+
+              clock.tick(10)
+              return Promise.resolve({ done: false, value: chunks[idx++] })
+            },
+          }
+        },
+      }
+    }
+
+    function assistant (id, content, parentToolUseId = null) {
+      return {
+        type: 'assistant',
+        parent_tool_use_id: parentToolUseId,
+        message: { id, model: 'claude-sonnet-4-6', usage: { input_tokens: 1, output_tokens: 1 }, content: [content] },
+      }
+    }
+
+    function agentCall (messageId, toolUseId, prompt) {
+      return assistant(messageId, { type: 'tool_use', id: toolUseId, name: 'Agent', input: { prompt } })
+    }
+
+    function taskStarted (toolUseId, isBackgrounded) {
+      return {
+        type: 'system',
+        subtype: 'task_started',
+        task_id: `task-${toolUseId}`,
+        tool_use_id: toolUseId,
+        is_backgrounded: isBackgrounded,
+      }
+    }
+
+    function taskNotification (toolUseId, status = 'completed') {
+      return {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: `task-${toolUseId}`,
+        tool_use_id: toolUseId,
+        status,
+        summary: `Task ${status}`,
+      }
+    }
+
+    function toolResult (toolUseId, content) {
+      return {
+        type: 'user',
+        parent_tool_use_id: null,
+        message: { content: [{ type: 'tool_result', tool_use_id: toolUseId, content }] },
+      }
+    }
+
+    function subagentPrompt (toolUseId, text) {
+      return { type: 'user', parent_tool_use_id: toolUseId, message: { content: [{ type: 'text', text }] } }
+    }
+
+    async function trace (chunks, hooks) {
+      const { channels, events } = loadActiveInstrumentation()
+      const queryChannel = channels.get('orchestrion:@anthropic-ai/claude-agent-sdk:query')
+      const ctx = { arguments: [{ prompt: 'delegate', options: {} }], result: makeTimedStream(chunks) }
+
+      queryChannel.start.publish(ctx)
+      await hooks?.(ctx.arguments[0].options.hooks)
+      queryChannel.end.publish(ctx)
+      for await (const message of ctx.result) assert.ok(message.type)
+
+      const indexOf = (channel, point, match) =>
+        events.findIndex(event => event.channelName === channel && event.point === point && match(event.ctx))
+      const toolStarts = events
+        .filter(event => event.channelName === 'apm:claude-agent-sdk:tool' && event.point === 'start')
+        .map(event => event.ctx)
+      const llmParents = events
+        .filter(event => event.channelName === 'apm:claude-agent-sdk:llm' && event.point === 'start')
+        .map(event => event.ctx.parentToolUseId)
+
+      // every llm span of a subagent is published while its Agent tool span is open
+      for (const { id, name } of toolStarts) {
+        if (name !== 'Agent') continue
+        const toolStart = indexOf('apm:claude-agent-sdk:tool', 'start', toolCtx => toolCtx.id === id)
+        const toolEnd = indexOf('apm:claude-agent-sdk:tool', 'end', toolCtx => toolCtx.id === id)
+        const llmStart = indexOf('apm:claude-agent-sdk:llm', 'start', llmCtx => llmCtx.parentToolUseId === id)
+        assert.ok(toolStart < llmStart && llmStart < toolEnd, `llm span of ${id} is nested in its tool span`)
+      }
+
+      const toolErrors = events
+        .filter(event => event.channelName === 'apm:claude-agent-sdk:tool' && event.point === 'error')
+        .map(event => [event.ctx.id, event.ctx.error?.message])
+
+      return { toolStarts, llmParents, toolErrors }
+    }
+
+    it('traces every subagent when task chunks arrive between the parallel Agent calls', async () => {
+      const { toolStarts, llmParents } = await trace([
+        { type: 'system', subtype: 'init', session_id: 'stream-session' },
+        agentCall('main-1', 'agent-a', 'Reply ALPHA'),
+        taskStarted('agent-a'),
+        subagentPrompt('agent-a', 'Reply ALPHA'),
+        agentCall('main-1', 'agent-b', 'Reply BETA'),
+        taskStarted('agent-b', false),
+        subagentPrompt('agent-b', 'Reply BETA'),
+        assistant('sub-a-1', { type: 'text', text: 'ALPHA' }, 'agent-a'),
+        taskNotification('agent-a'),
+        toolResult('agent-a', 'ALPHA'),
+        assistant('sub-b-1', { type: 'text', text: 'BETA' }, 'agent-b'),
+        taskNotification('agent-b'),
+        toolResult('agent-b', 'BETA'),
+        assistant('main-2', { type: 'text', text: 'DONE' }),
+        { type: 'result', result: 'DONE' },
+      ])
+
+      assert.deepEqual(toolStarts.map(tool => tool.id), ['agent-a', 'agent-b'])
+      assert.deepEqual(llmParents, [null, 'agent-a', 'agent-b', null])
+      assert.deepEqual(toolStarts.map(tool => [tool.startTime, tool.finishTime]), [[1030, 1100], [1060, 1130]])
+    })
+
+    it('nests background subagents under their Agent tool span until their task_notification', async () => {
+      const { toolStarts, llmParents } = await trace([
+        { type: 'system', subtype: 'init', session_id: 'stream-session' },
+        agentCall('main-1', 'agent-a', 'Reply ALPHA'),
+        taskStarted('agent-a', true),
+        toolResult('agent-a', 'Async agent launched successfully.'),
+        agentCall('main-1', 'agent-b', 'Reply BETA'),
+        taskStarted('agent-b', true),
+        toolResult('agent-b', 'Async agent launched successfully.'),
+        assistant('sub-a-1', { type: 'text', text: 'ALPHA' }, 'agent-a'),
+        taskNotification('agent-a'),
+        assistant('sub-b-1', { type: 'text', text: 'BETA' }, 'agent-b'),
+        taskNotification('agent-b'),
+        assistant('main-2', { type: 'text', text: 'DONE' }),
+        { type: 'result', result: 'DONE' },
+      ], async hooks => {
+        // PostToolUse fires at launch, long before a background subagent finishes
+        await runHooks(hooks, 'PostToolUse', { tool_use_id: 'agent-a', tool_response: 'launched' })
+      })
+
+      assert.deepEqual(toolStarts.map(tool => tool.id), ['agent-a', 'agent-b'])
+      assert.deepEqual(llmParents, [null, 'agent-a', 'agent-b', null])
+      assert.deepEqual(toolStarts.map(tool => [tool.startTime, tool.finishTime]), [[1030, 1090], [1060, 1110]])
+      assert.deepEqual(toolStarts[0].output, [{
+        type: 'tool_result',
+        tool_use_id: 'agent-a',
+        content: 'Async agent launched successfully.',
+      }])
+    })
+
+    it('nests a subagent moved to the background after it started', async () => {
+      const { toolStarts, llmParents } = await trace([
+        { type: 'system', subtype: 'init', session_id: 'stream-session' },
+        agentCall('main-1', 'agent-a', 'Reply ALPHA'),
+        taskStarted('agent-a', false),
+        { type: 'system', subtype: 'task_updated', task_id: 'task-agent-a', patch: { is_backgrounded: true } },
+        toolResult('agent-a', 'Async agent launched successfully.'),
+        assistant('main-2', { type: 'text', text: 'waiting' }),
+        assistant('sub-a-1', { type: 'text', text: 'ALPHA' }, 'agent-a'),
+        taskNotification('agent-a'),
+        { type: 'result', result: 'waiting' },
+      ])
+
+      assert.deepEqual(toolStarts.map(tool => tool.id), ['agent-a'])
+      assert.deepEqual(llmParents, [null, 'agent-a', null])
+      assert.deepEqual(toolStarts.map(tool => [tool.startTime, tool.finishTime]), [[1030, 1080]])
+    })
+
+    it('correlates legacy background completion by task id after the launch result', async () => {
+      const { toolStarts, llmParents } = await trace([
+        { type: 'system', subtype: 'init', session_id: 'stream-session' },
+        agentCall('main-1', 'agent-a', 'Reply ALPHA'),
+        taskStarted('agent-a'),
+        toolResult('agent-a', 'Async agent launched successfully.'),
+        assistant('sub-a-1', { type: 'text', text: 'ALPHA' }, 'agent-a'),
+        assistant('main-2', { type: 'text', text: 'waiting' }),
+        { type: 'result', result: 'waiting' },
+        { ...taskNotification('agent-a'), tool_use_id: undefined },
+      ])
+
+      assert.deepEqual(llmParents, [null, 'agent-a', null])
+      assert.deepEqual(toolStarts.map(tool => [tool.startTime, tool.finishTime]), [[1030, 1080]])
+    })
+
+    it('traces the next main-agent turn after a background completion', async () => {
+      const { toolStarts, llmParents } = await trace([
+        { type: 'system', subtype: 'init', session_id: 'stream-session' },
+        agentCall('main-1', 'agent-a', 'Reply ALPHA'),
+        taskStarted('agent-a', true),
+        toolResult('agent-a', 'Async agent launched successfully.'),
+        assistant('sub-a-1', { type: 'text', text: 'ALPHA' }, 'agent-a'),
+        assistant('main-2', { type: 'text', text: 'waiting' }),
+        { type: 'result', result: 'waiting' },
+        taskNotification('agent-a'),
+        assistant('main-3', { type: 'text', text: 'Agent finished' }),
+        { type: 'result', result: 'Agent finished' },
+      ])
+
+      assert.deepEqual(llmParents, [null, 'agent-a', null, null])
+      assert.equal(toolStarts[0].finishTime, 1080)
+    })
+
+    for (const status of ['failed', 'stopped']) {
+      it(`reports a background task that ${status}`, async () => {
+        const { toolStarts, toolErrors } = await trace([
+          { type: 'system', subtype: 'init', session_id: 'stream-session' },
+          agentCall('main-1', 'agent-a', 'Reply ALPHA'),
+          taskStarted('agent-a', true),
+          toolResult('agent-a', 'Async agent launched successfully.'),
+          assistant('sub-a-1', { type: 'text', text: 'working' }, 'agent-a'),
+          taskNotification('agent-a', status),
+          { type: 'result', result: 'waiting' },
+        ])
+
+        assert.equal(toolStarts[0].finishTime, 1060)
+        assert.deepEqual(toolErrors, status === 'failed' ? [['agent-a', 'Task failed']] : [])
+      })
+    }
+
+    it('attributes a failure only to the background task that reported it', async () => {
+      const { toolStarts, toolErrors } = await trace([
+        { type: 'system', subtype: 'init', session_id: 'stream-session' },
+        agentCall('main-1', 'agent-a', 'Reply ALPHA'),
+        taskStarted('agent-a', true),
+        toolResult('agent-a', 'Async agent launched successfully.'),
+        agentCall('main-1', 'agent-b', 'Reply BETA'),
+        taskStarted('agent-b', true),
+        toolResult('agent-b', 'Async agent launched successfully.'),
+        assistant('sub-a-1', { type: 'text', text: 'working' }, 'agent-a'),
+        assistant('sub-b-1', { type: 'text', text: 'working' }, 'agent-b'),
+        { type: 'result', result: 'waiting' },
+        taskNotification('agent-b', 'failed'),
+      ])
+
+      assert.equal(toolStarts[0].error, undefined)
+      assert.deepEqual(toolErrors, [['agent-b', 'Task failed']])
+    })
+
+    it('ends ordinary tools at their result and background Bash tasks at their notification', async () => {
+      const { toolStarts } = await trace([
+        { type: 'system', subtype: 'init', session_id: 'stream-session' },
+        assistant('main-1', { type: 'tool_use', id: 'read', name: 'Read', input: {} }),
+        { type: 'tool_progress', tool_use_id: 'read', parent_tool_use_id: null },
+        { type: 'user', parent_tool_use_id: null, message: { content: 'Keep going.' } },
+        toolResult('read', 'file contents'),
+        assistant('main-2', { type: 'tool_use', id: 'bash', name: 'Bash', input: {} }),
+        taskStarted('bash', true),
+        toolResult('bash', 'launched'),
+        taskNotification('bash'),
+        { type: 'result', result: 'waiting' },
+      ])
+
+      assert.deepEqual(toolStarts.map(tool => [tool.id, tool.finishTime]), [['read', 1050], ['bash', 1090]])
+    })
   })
 })
