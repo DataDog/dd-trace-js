@@ -2361,6 +2361,8 @@ declare namespace tracer {
        * outbound URL (`https://example.org/api/foo`) but when used as a
        * server the entry represents an inbound path (`/api/foo`).
        *
+       * The tracer ignores the `g` and `y` flags.
+       *
        * @default /^.*$/
        */
       allowlist?: string | RegExp | ((urlOrPath: string) => boolean) | (string | RegExp | ((urlOrPath: string) => boolean))[];
@@ -2380,6 +2382,8 @@ declare namespace tracer {
        * Note that when used for an http client the entry represents a full
        * outbound URL (`https://example.org/api/foo`) but when used as a
        * server the entry represents an inbound path (`/api/foo`).
+       *
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default []
        */
@@ -2501,7 +2505,8 @@ declare namespace tracer {
       };
 
       /**
-       * List of urls to which propagation headers should not be injected
+       * List of URLs to which propagation headers should not be injected.
+       * The tracer ignores the `g` and `y` flags.
        */
       propagationBlocklist?: string | RegExp | ((url: string) => boolean) | (string | RegExp | ((url: string) => boolean))[];
     }
@@ -3184,8 +3189,10 @@ declare namespace tracer {
      */
     interface ioredis extends Instrumentation {
       /**
-       * List of commands that should be instrumented. Commands must be in
-       * lowercase for example 'xread'.
+       * List of commands that should be instrumented. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default /^.*$/
        */
@@ -3201,8 +3208,10 @@ declare namespace tracer {
 
       /**
        * List of commands that should not be instrumented. Takes precedence over
-       * allowlist if a command matches an entry in both. Commands must be in
-       * lowercase for example 'xread'.
+       * allowlist if a command matches an entry in both. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default []
        */
@@ -3241,8 +3250,10 @@ declare namespace tracer {
      */
     interface iovalkey extends Instrumentation {
       /**
-       * List of commands that should be instrumented. Commands must be in
-       * lowercase for example 'xread'.
+       * List of commands that should be instrumented. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default /^.*$/
        */
@@ -3258,8 +3269,10 @@ declare namespace tracer {
 
       /**
        * List of commands that should not be instrumented. Takes precedence over
-       * allowlist if a command matches an entry in both. Commands must be in
-       * lowercase for example 'xread'.
+       * allowlist if a command matches an entry in both. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default []
        */
@@ -3602,7 +3615,10 @@ declare namespace tracer {
      */
     interface redis extends Instrumentation {
       /**
-       * List of commands that should be instrumented.
+       * List of commands that should be instrumented. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default /^.*$/
        */
@@ -3618,7 +3634,10 @@ declare namespace tracer {
 
       /**
        * List of commands that should not be instrumented. Takes precedence over
-       * allowlist if a command matches an entry in both.
+       * allowlist if a command matches an entry in both. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
+       * The tracer ignores the `g` and `y` flags.
        *
        * @default []
        */

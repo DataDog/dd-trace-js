@@ -229,6 +229,15 @@ describe('RedisPlugin command filters', () => {
     assert.strictEqual(traces('set'), false)
   })
 
+  it('consistently matches command strings and sticky regexes in a blocklist', () => {
+    const traces = configure({ blocklist: ['get', /set/iy] })
+
+    assert.strictEqual(traces('get'), false)
+    assert.strictEqual(traces('set'), false)
+    assert.strictEqual(traces('set'), false)
+    assert.strictEqual(traces('ping'), true)
+  })
+
   it('passes the upper-case command to functions in a blocklist array', () => {
     const traces = configure({ blocklist: [command => command === 'SET'] })
 
