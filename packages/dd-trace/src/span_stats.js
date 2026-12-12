@@ -1,5 +1,6 @@
 'use strict'
 
+const { isIP } = require('node:net')
 const os = require('node:os')
 const pkg = require('../../../package.json')
 
@@ -16,6 +17,7 @@ const {
 } = require('../../../ext/tags')
 const { fetchAgentInfo } = require('./agent/info')
 const { createAgents } = require('./exporters/common/agents')
+const { parseUrl } = require('./exporters/common/url')
 const { ORIGIN_KEY, TOP_LEVEL_KEY, SVC_SRC_KEY, GRPC_STATUS_NAMES } = require('./constants')
 const id = require('./id')
 const log = require('./log')
@@ -51,16 +53,11 @@ let agentInfoAgents
  * @returns {T}
  */
 function unrefSockets (agent) {
-  const { createConnection, reuseSocket } = agent
+  const { createConnection } = agent
   agent.createConnection = function (...args) {
     const socket = /** @type {import('node:net').Socket | undefined} */ (createConnection.apply(this, args))
     socket?.unref?.()
     return socket
-  }
-  agent.reuseSocket = function (socket, request) {
-    reuseSocket.call(this, socket, request)
-    const reused = /** @type {import('node:net').Socket} */ (socket)
-    reused.unref?.()
   }
   return agent
 }
@@ -89,7 +86,7 @@ const ZERO_ID = id('0')
 const { version } = require('./pkg')
 const processTags = require('./process-tags')
 
-const { SpanStatsExporter } = require('./exporters/span-stats')
+const { SpanStatsExporter, PEER_TAG_STATS_PATH } = require('./exporters/span-stats')
 
 const {
   DEFAULT_SPAN_NAME,
@@ -156,7 +153,7 @@ class SpanAggStats {
     }
   }
 
-  toJSON () {
+  toJSON (includePeerTags = true) {
     const {
       name, service, resource, type, statusCode, synthetics, method, endpoint, srvSrc,
       spanKind, rpcStatusCode, peerTags,
@@ -173,7 +170,7 @@ class SpanAggStats {
       srv_src: srvSrc,
       SpanKind: spanKind,
       GRPCStatusCode: rpcStatusCode,
-      PeerTags: peerTags,
+      PeerTags: includePeerTags ? (peerTags.length > 1 ? peerTags.sort() : peerTags) : NO_PEER_TAGS,
     }
     const rows = []
     if (this.topLevelHits > 0) {
@@ -230,12 +227,12 @@ function httpStatusCode (span) {
 }
 
 /**
- * The `key:value` peer tags a span is aggregated on, sorted, mirroring the Agent's own stats computation: the
+ * The `key:value` peer tags a span is aggregated on, mirroring the Agent's own stats computation: the
  * configured keys for client, producer and consumer spans, and only the base service for internal spans of a
  * service override.
  *
  * @param {import('./span_format').FormattedSpan} span
- * @param {string[]} peerTagKeys Keys the Agent advertises in `peer_tags`.
+ * @param {string[]} peerTagKeys Sorted keys the Agent advertises in `peer_tags`.
  * @returns {string[]}
  */
 function getPeerTags (span, peerTagKeys) {
@@ -261,7 +258,7 @@ function getPeerTags (span, peerTagKeys) {
       peerTags.push(`${key}:${quantizePeerTagValue(value)}`)
     }
   }
-  return peerTags?.sort() ?? NO_PEER_TAGS
+  return peerTags ?? NO_PEER_TAGS
 }
 
 class SpanAggKey {
@@ -415,6 +412,11 @@ class TimeBuckets extends Map {
 
 class SpanStatsProcessor {
   #config
+  #usesAgentHostname = false
+  /** @type {string | undefined} */
+  #agentAddress
+  /** @type {import('node:net').LookupFunction | undefined} */
+  #agentLookup
   /** @type {string[]} Peer tag keys from the Agent's `/info`; none until it answered. */
   #peerTagKeys = NO_PEER_TAGS
   #fetchingAgentInfo = false
@@ -439,7 +441,14 @@ class SpanStatsProcessor {
       _DD_TRACE_METRICS_OTEL_FLUSH_INTERVAL: flushIntervalMs,
     } = config
     if (!otlpExporter) {
-      this.exporter = new SpanStatsExporter({ hostname, port, tags, url })
+      const exporterConfig = { hostname, port, tags, url }
+      if (enabled && url) {
+        const { protocol, hostname } = parseUrl(url)
+        this.#usesAgentHostname = protocol !== 'unix:' && Boolean(hostname) && !isIP(hostname)
+      }
+      this.exporter = new SpanStatsExporter(this.#usesAgentHostname
+        ? { ...exporterConfig, onResponseAddress: address => this.#setAgentAddress(address) }
+        : exporterConfig)
     }
     const intervalMs = otlpExporter ? (flushIntervalMs ?? 10_000) : interval * 1e3
     this.interval = intervalMs / 1e3
@@ -469,13 +478,34 @@ class SpanStatsProcessor {
   }
 
   /**
+   * Reuse the address resolved by a stats upload, preserving the Agent URL for HTTP routing and TLS.
+   * DNS requests keep Node alive even on an unreferenced socket.
+   *
+   * @param {string | undefined} address
+   */
+  #setAgentAddress (address) {
+    if (!address || this.#agentAddress === address) return
+
+    this.#agentAddress = address
+    const family = isIP(address)
+    this.#agentLookup = (hostname, options, callback) => {
+      if (options.all) callback(null, [{ address, family }])
+      else callback(null, address, family)
+    }
+    this.#peerTagKeys = NO_PEER_TAGS
+    this.#refreshPeerTagKeys()
+  }
+
+  /**
    * Read the peer tag keys the Agent aggregates on from its `/info`, which the Agent information client caches. Stats
-   * computed before the first answer carry no peer tags; while the Agent does not answer, the last answer applies.
+   * carry peer tags only after the receiver advertises that it can apply tag replacement rules to client stats.
    */
   #refreshPeerTagKeys () {
     const url = this.#config.agent.DD_TRACE_AGENT_URL
     // Without an Agent URL, as in partial configurations built by benchmarks, there is no `/info` to read.
     if (!this.enabled || this.otlpExporter || this.#fetchingAgentInfo || !url) return
+    const lookup = this.#agentLookup
+    if (this.#usesAgentHostname && lookup === undefined) return
 
     this.#fetchingAgentInfo = true
     const agentUrl = /** @type {URL} */ (url)
@@ -483,13 +513,27 @@ class SpanStatsProcessor {
     const agent = agentUrl.protocol === 'https:' ? httpsAgent : httpAgent
     fetchAgentInfo(agentUrl, (error, agentInfo) => {
       this.#fetchingAgentInfo = false
+      if (lookup !== this.#agentLookup) {
+        this.#refreshPeerTagKeys()
+        return
+      }
       if (error) {
         log.debug('Could not read the peer tags from the Agent /info: %s', error.message)
+        this.#peerTagKeys = NO_PEER_TAGS
         return
       }
       const peerTags = agentInfo?.peer_tags
-      this.#peerTagKeys = Array.isArray(peerTags) ? peerTags.filter(key => typeof key === 'string') : NO_PEER_TAGS
-    }, { agent, retry: false })
+      const endpoints = agentInfo?.endpoints
+      this.#peerTagKeys = Array.isArray(endpoints) && endpoints.includes(PEER_TAG_STATS_PATH) && Array.isArray(peerTags)
+        ? peerTags.filter(key => typeof key === 'string' && key !== '' && !key.includes(':')).sort()
+        : NO_PEER_TAGS
+    }, {
+      agent,
+      retry: false,
+      lookup,
+      // A pooled socket could still be connected to the previous address for this URL.
+      headers: { connection: 'close' },
+    })
   }
 
   /**
@@ -574,10 +618,11 @@ class SpanStatsProcessor {
 
   #toV06Payload (drained) {
     const { bucketSizeNs } = this
+    const includePeerTags = this.#peerTagKeys.length > 0
     return drained.map(({ timeNs, bucket }) => ({
       Start: timeNs,
       Duration: bucketSizeNs,
-      Stats: [...bucket.values()].flatMap(stats => stats.toJSON()),
+      Stats: [...bucket.values()].flatMap(stats => stats.toJSON(includePeerTags)),
     }))
   }
 }

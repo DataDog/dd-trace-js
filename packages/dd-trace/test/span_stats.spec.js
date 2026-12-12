@@ -4,6 +4,7 @@ const assert = require('node:assert/strict')
 const http = require('node:http')
 const { hostname } = require('os')
 
+const { decode } = require('@msgpack/msgpack')
 const { channel } = require('dc-polyfill')
 const { beforeEach, describe, it } = require('mocha')
 const sinon = require('sinon')
@@ -1114,9 +1115,110 @@ describe('SpanStatsProcessor', () => {
       meta: { ...basicSpan.meta, [SPAN_KIND]: 'client', 'peer.service': 'billing' },
       metrics: { [MEASURED]: 1 },
     }
+    const agentInfo = { peer_tags: ['peer.service'], endpoints: ['/v0.6/stats/peer-tags'] }
 
     beforeEach(() => {
       fetchAgentInfo.reset()
+    })
+
+    it('should only use peer keys when the Agent can redact client stats', () => {
+      fetchAgentInfo.callsFake((url, callback) => callback(null, { peer_tags: ['peer.service'] }))
+
+      const processor = new SpanStatsProcessor(config)
+      clearTimeout(processor.timer)
+      processor.onSpanFinished(clientSpan)
+
+      assert.deepStrictEqual(exportedPeerTags(processor), [[]])
+    })
+
+    it('sends peer tags only to the protected stats route', async () => {
+      const request = sinon.stub().yieldsAsync(null, 'OK', 200)
+      const { Writer } = proxyquire('../src/exporters/span-stats/writer', { '../common/request': request })
+      const { SpanStatsExporter } = proxyquire('../src/exporters/span-stats', { './writer': { Writer } })
+      const { SpanStatsProcessor } = proxyquire('../src/span_stats', {
+        './agent/info': { fetchAgentInfo },
+        './exporters/span-stats': { SpanStatsExporter },
+      })
+      fetchAgentInfo.onFirstCall().callsFake((url, callback) => callback(null, agentInfo))
+      fetchAgentInfo.onSecondCall().callsFake((url, callback) => callback(null, { peer_tags: ['peer.service'] }))
+
+      for (let i = 0; i < 2; i++) {
+        const processor = new SpanStatsProcessor(config)
+        clearInterval(processor.timer)
+        processor.onSpanFinished(clientSpan)
+        await new Promise(resolve => processor.forceFlush(resolve))
+      }
+
+      assert.deepStrictEqual(request.args.map(([data, { path }]) => [path, decode(data).Stats[0].Stats[0].PeerTags]), [
+        ['/v0.6/stats/peer-tags', ['peer.service:billing']],
+        ['/v0.6/stats', []],
+      ])
+    })
+
+    it('should wait for a stats response address before discovering a hostname-based Agent', () => {
+      const url = new URL('http://stats-agent.test:8126')
+      const processor = new SpanStatsProcessor({ ...config, url })
+      clearTimeout(processor.timer)
+
+      sinon.assert.notCalled(fetchAgentInfo)
+      processor.onInterval()
+      sinon.assert.notCalled(fetchAgentInfo)
+
+      const { onResponseAddress } = SpanStatsExporter.lastCall.args[0]
+      onResponseAddress(undefined)
+      sinon.assert.notCalled(fetchAgentInfo)
+      onResponseAddress('127.0.0.1')
+      sinon.assert.calledOnce(fetchAgentInfo)
+      assert.strictEqual(fetchAgentInfo.firstCall.args[0], url)
+
+      const { lookup } = fetchAgentInfo.firstCall.args[2]
+      const callback = sinon.spy()
+      lookup(url.hostname, { all: true }, callback)
+      lookup(url.hostname, { all: false }, callback)
+      assert.deepStrictEqual(callback.args, [[null, [{ address: '127.0.0.1', family: 4 }]], [null, '127.0.0.1', 4]])
+    })
+
+    it('should discard discovery from the previous address when the Agent moves during the request', () => {
+      const processor = new SpanStatsProcessor({ ...config, url: new URL('https://stats-agent.test:8126') })
+      clearTimeout(processor.timer)
+      const { onResponseAddress } = SpanStatsExporter.lastCall.args[0]
+
+      onResponseAddress('127.0.0.1')
+      onResponseAddress('2001:db8::1')
+      sinon.assert.calledOnce(fetchAgentInfo)
+
+      fetchAgentInfo.firstCall.args[1](null, agentInfo)
+      sinon.assert.calledTwice(fetchAgentInfo)
+      processor.onSpanFinished(clientSpan)
+      assert.deepStrictEqual(exportedPeerTags(processor), [[]])
+
+      fetchAgentInfo.secondCall.args[1](null, agentInfo)
+      processor.onSpanFinished(clientSpan)
+      assert.deepStrictEqual(exportedPeerTags(processor), [['peer.service:billing']])
+    })
+
+    it('should group across key reordering and preserve wire order for keys with a shared prefix', () => {
+      fetchAgentInfo.onFirstCall().callsFake((url, callback) => {
+        callback(null, { ...agentInfo, peer_tags: ['server.address', 'server'] })
+      })
+      fetchAgentInfo.onSecondCall().callsFake((url, callback) => {
+        callback(null, { ...agentInfo, peer_tags: ['server', 'server.address'] })
+      })
+      const processor = new SpanStatsProcessor({ ...config, url: new URL('http://stats-agent.test:8126') })
+      clearTimeout(processor.timer)
+      const { onResponseAddress } = SpanStatsExporter.lastCall.args[0]
+      const span = { ...clientSpan, meta: { ...clientSpan.meta, server: 'server', 'server.address': 'address' } }
+
+      onResponseAddress('127.0.0.1')
+      processor.onSpanFinished(span)
+      onResponseAddress('127.0.0.2')
+      processor.onSpanFinished(span)
+      processor.forceFlush()
+
+      const rows = exporter.export.lastCall.args[0].Stats[0].Stats
+      assert.deepStrictEqual(rows.map(row => [row.Hits, row.PeerTags]), [
+        [2, ['server.address:address', 'server:server']],
+      ])
     })
 
     /**
@@ -1128,13 +1230,15 @@ describe('SpanStatsProcessor', () => {
     }
 
     it('should read the peer tag keys from the Agent /info', () => {
-      fetchAgentInfo.callsFake((url, callback) => callback(null, { peer_tags: ['peer.service'] }))
+      fetchAgentInfo.callsFake((url, callback) => callback(null, agentInfo))
 
       const p = new SpanStatsProcessor(config)
       clearTimeout(p.timer)
       sinon.assert.calledOnceWithExactly(fetchAgentInfo, config.agent.DD_TRACE_AGENT_URL, sinon.match.func, {
         agent: sinon.match.instanceOf(http.Agent),
         retry: false,
+        lookup: undefined,
+        headers: { connection: 'close' },
       })
 
       p.onSpanFinished(clientSpan)
@@ -1145,10 +1249,22 @@ describe('SpanStatsProcessor', () => {
       const p = new SpanStatsProcessor(config)
       clearTimeout(p.timer)
       p.onSpanFinished(clientSpan)
-      fetchAgentInfo.lastCall.args[1](null, { peer_tags: ['peer.service'] })
+      fetchAgentInfo.lastCall.args[1](null, agentInfo)
       p.onSpanFinished(clientSpan)
 
       assert.deepStrictEqual(exportedPeerTags(p), [[], ['peer.service:billing']])
+    })
+
+    it('drops queued peer tags if the receiver no longer advertises stats tag redaction', () => {
+      fetchAgentInfo.onFirstCall().callsFake((url, callback) => callback(null, agentInfo))
+      fetchAgentInfo.onSecondCall().callsFake((url, callback) => callback(null, { peer_tags: ['peer.service'] }))
+      fetchAgentInfo.onThirdCall().callsFake((url, callback) => callback(new Error('unreachable')))
+
+      const processor = new SpanStatsProcessor(config)
+      clearTimeout(processor.timer)
+      processor.onSpanFinished(clientSpan)
+      assert.deepStrictEqual(exportedPeerTags(processor), [[]])
+      processor.onInterval()
     })
 
     it('should start one /info request at a time', () => {
@@ -1164,7 +1280,7 @@ describe('SpanStatsProcessor', () => {
 
     it('should retry reading /info on the next interval after a failure', () => {
       fetchAgentInfo.onFirstCall().callsFake((url, callback) => callback(new Error('unreachable')))
-      fetchAgentInfo.onSecondCall().callsFake((url, callback) => callback(null, { peer_tags: ['peer.service'] }))
+      fetchAgentInfo.onSecondCall().callsFake((url, callback) => callback(null, agentInfo))
 
       const p = new SpanStatsProcessor(config)
       clearTimeout(p.timer)
@@ -1178,7 +1294,7 @@ describe('SpanStatsProcessor', () => {
     })
 
     it('should ignore a malformed peer_tags field', () => {
-      fetchAgentInfo.callsFake((url, callback) => callback(null, { peer_tags: 'peer.service' }))
+      fetchAgentInfo.callsFake((url, callback) => callback(null, { ...agentInfo, peer_tags: 'peer.service' }))
 
       const p = new SpanStatsProcessor(config)
       clearTimeout(p.timer)
@@ -1204,20 +1320,19 @@ describe('SpanStatsProcessor', () => {
 
       const socket = { unref: sinon.spy() }
       const createConnection = sinon.stub(http.Agent.prototype, 'createConnection').returns(socket)
-      const reuseSocket = sinon.stub(http.Agent.prototype, 'reuseSocket')
       try {
         assert.strictEqual(agent.createConnection({}), socket)
-        agent.reuseSocket(socket, {})
       } finally {
         createConnection.restore()
-        reuseSocket.restore()
       }
 
-      sinon.assert.calledTwice(socket.unref)
+      sinon.assert.calledOnce(socket.unref)
     })
 
     it('should skip peer tag keys such as constructor that the span does not carry', () => {
-      fetchAgentInfo.callsFake((url, callback) => callback(null, { peer_tags: ['constructor', 'peer.service'] }))
+      fetchAgentInfo.callsFake((url, callback) => {
+        callback(null, { ...agentInfo, peer_tags: ['constructor', 'peer.service', null, '', 'peer:other'] })
+      })
 
       const p = new SpanStatsProcessor(config)
       clearTimeout(p.timer)
@@ -1227,7 +1342,7 @@ describe('SpanStatsProcessor', () => {
     })
 
     it('should collapse peer tags beyond 512 combinations per bucket', () => {
-      fetchAgentInfo.callsFake((url, callback) => callback(null, { peer_tags: ['peer.service'] }))
+      fetchAgentInfo.callsFake((url, callback) => callback(null, agentInfo))
 
       const p = new SpanStatsProcessor(config)
       clearTimeout(p.timer)
@@ -1238,6 +1353,31 @@ describe('SpanStatsProcessor', () => {
       const peerTags = exportedPeerTags(p)
       assert.strictEqual(peerTags.length, 513)
       assert.deepStrictEqual(peerTags.filter(tags => tags[0] === 'tracer_blocked_value'), [['tracer_blocked_value']])
+    })
+
+    it('clears the quantized value cache when a new value exceeds the entry limit', () => {
+      fetchAgentInfo.callsFake((url, callback) => callback(null, agentInfo))
+      const quantize = sinon.stub().callsFake(value => value)
+      const { SpanStatsProcessor } = proxyquire('../src/span_stats', {
+        './agent/info': { fetchAgentInfo },
+        './exporters/span-stats': { SpanStatsExporter },
+        './quantize-peer-ip-addresses': { quantizePeerIpAddresses: quantize },
+      })
+      const processor = new SpanStatsProcessor(config)
+      clearInterval(processor.timer)
+      const record = value => processor.onSpanFinished({
+        ...clientSpan,
+        meta: { ...clientSpan.meta, 'peer.service': value },
+      })
+
+      for (let i = 0; i < 1000; i++) record(`peer-${i}`)
+      record('peer-0')
+      sinon.assert.callCount(quantize, 1000)
+
+      record('peer-1000')
+      record('peer-0')
+      assert.deepStrictEqual(quantize.args.slice(-2), [['peer-1000'], ['peer-0']])
+      sinon.assert.callCount(quantize, 1002)
     })
 
     it('should not read /info without an Agent URL', () => {
