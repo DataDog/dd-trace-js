@@ -177,8 +177,8 @@ describe('Test Optimization requests and HTTP interceptors', () => {
       DD_AGENTLESS_LOG_SUBMISSION_ENABLED: true,
       DD_AGENTLESS_LOG_SUBMISSION_URL: url.href,
       DD_API_KEY: 'test-api-key',
-      service: 'test-service',
-      site: 'datadoghq.com',
+      resource: { DD_SERVICE: 'test-service' },
+      agent: { DD_SITE: 'datadoghq.com' },
     })
     try {
       const received = once(server, 'request')
