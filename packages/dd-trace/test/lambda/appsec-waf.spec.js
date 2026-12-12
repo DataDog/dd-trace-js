@@ -230,6 +230,42 @@ describe('Lambda AppSec real WAF and API Security', () => {
     sinon.assert.calledOnce(warn)
   })
 
+  for (const failure of ['getter', 'conversion']) {
+    it(`disposes and reports the real WAF request after status ${failure} fails`, async () => {
+      const broken = failure === 'getter'
+        ? { get statusCode () { throw new Error('unreadable status') } }
+        : { statusCode: { toString () { throw new Error('unreadable status') } } }
+      let result = broken
+      const wrapped = facade.wrap(() => result, { injectLogContext: false, createInferredSpan: true })
+
+      assert.strictEqual(await wrapped(event(), { ...context }), broken)
+      const first = assertExactlyOneLambdaSpan(traces)
+      const request = run.firstCall.args[1]
+      sinon.assert.calledOnceWithExactly(dispose, request)
+      sinon.assert.calledOnceWithExactly(finishRequest, request, null, {}, undefined, rawSpans[0])
+      assert.strictEqual(first.meta['appsec.event'], 'true')
+      assert.strictEqual(typeof first.metrics['_dd.appsec.waf.duration'], 'number')
+      assert.strictEqual(first.meta['http.status_code'], undefined)
+
+      result = { statusCode: 200 }
+      traces.length = 0
+      assert.strictEqual(await wrapped(event('v1', false), { ...context }), result)
+      const second = assertExactlyOneLambdaSpan(traces)
+      assert.strictEqual(second.meta['appsec.event'], undefined)
+      assert.strictEqual(typeof second.metrics['_dd.appsec.waf.duration'], 'number')
+      assert.strictEqual(dispose.callCount, 2)
+      assert.strictEqual(finishRequest.callCount, 2)
+      assert.notStrictEqual(dispose.firstCall.args[0], dispose.secondCall.args[0])
+      assert.strictEqual(finishRequest.secondCall.args[4], rawSpans[1])
+
+      traces.length = 0
+      assert.strictEqual(await wrapped(event(), { ...context }), result)
+      assert.strictEqual(assertExactlyOneLambdaSpan(traces).meta['appsec.event'], 'true')
+      assert.strictEqual(dispose.callCount, 3)
+      assert.strictEqual(finishRequest.callCount, 3)
+    })
+  }
+
   it('preserves customer outcomes when the actual AppSec subscriber catches a WAF failure', async () => {
     run.restore()
     sinon.stub(waf, 'run').throws(new Error('WAF failure'))

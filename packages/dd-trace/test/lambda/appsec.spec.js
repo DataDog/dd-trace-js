@@ -257,6 +257,70 @@ describe('Lambda AppSec lifecycle', () => {
     })
   }
 
+  for (const failure of ['getter', 'conversion']) {
+    for (const outcome of ['sync', 'promise', 'callback']) {
+      for (const createInferredSpan of [false, true]) {
+        it(`ends AppSec after status ${failure} fails for ${outcome}, inferred=${createInferredSpan}`, async () => {
+          const error = failure === 'getter' ? new Error('unreadable status') : 'unreadable status'
+          const broken = failure === 'getter'
+            ? { get statusCode () { throw error } }
+            : { statusCode: { toString () { throw error } } }
+          const healthy = { statusCode: 201 }
+          let result = broken
+          const handler = outcome === 'callback'
+            ? (event, ctx, callback) => { order.push('handler'); callback(null, result) }
+            : () => { order.push('handler'); return outcome === 'promise' ? Promise.resolve(result) : result }
+          const wrapped = facade.wrap(handler, { appsecEnabled: true, injectLogContext: false, createInferredSpan })
+
+          assert.strictEqual(await wrapped(httpEvent(), { ...context }), broken)
+          assertExactlyOneLambdaSpan(traces)
+          assert.deepStrictEqual(order, ['appsec:start', 'handler', 'appsec:end'])
+          assert.strictEqual(requests.length, 1)
+          assert.strictEqual(responses.length, 1)
+          assert.deepStrictEqual(responses[0].data, {
+            span: requests[0].data.span,
+            statusCode: undefined,
+            responseHeaders: undefined,
+            responseBody: undefined,
+            isBase64Encoded: false,
+          })
+          assert.strictEqual(responses[0].active, requests[0].data.span)
+          assert.strictEqual(responses[0].finished, false)
+
+          result = healthy
+          traces.length = 0
+          assert.strictEqual(await wrapped(httpEvent(), { ...context }), healthy)
+          assertExactlyOneLambdaSpan(traces)
+          assert.strictEqual(requests.length, 2)
+          assert.strictEqual(responses.length, 2)
+          assert.strictEqual(responses[1].data.statusCode, '201')
+          assert.notStrictEqual(requests[0].data.span, requests[1].data.span)
+          assert.strictEqual(responses[1].active, requests[1].data.span)
+        })
+      }
+    }
+  }
+
+  it('retains the extracted AppSec status when invocation status tagging fails', async () => {
+    const failTag = ({ span }) => {
+      sinon.stub(span, 'setTag').callThrough().withArgs('http.status_code').throws(new Error('tag failed'))
+    }
+    start.subscribe(failTag)
+    const result = { statusCode: 202 }
+    try {
+      const wrapped = facade.wrap(() => result, { appsecEnabled: true, injectLogContext: false })
+      assert.strictEqual(await wrapped(httpEvent(), { ...context }), result)
+    } finally {
+      start.unsubscribe(failTag)
+    }
+    assertExactlyOneLambdaSpan(traces)
+    assert.strictEqual(requests.length, 1)
+    assert.strictEqual(responses.length, 1)
+    assert.strictEqual(responses[0].data.statusCode, '202')
+    assert.strictEqual(responses[0].active, requests[0].data.span)
+    assert.strictEqual(responses[0].finished, false)
+  })
+
   it('degrades a source-supported throwing response body getter to status alone', async () => {
     const result = { statusCode: 200, get body () { throw new Error('unreadable body') } }
     const wrapped = facade.wrap(() => result, { appsecEnabled: true, injectLogContext: false })

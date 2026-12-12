@@ -240,20 +240,25 @@ class AwsLambdaPlugin extends TracingPlugin {
       log.debug('Unable to capture Lambda payload: %s', error)
     }
     try {
-      const status = extractHTTPStatusCodeTag(context.triggerTags, context.result, context.isResponseStream)
-      if (context.triggerTags) {
-        context.triggerTags['http.status_code'] = status
-        context.lambdaSpan.setTag('http.status_code', status)
-        context.inferredSpan?.span.setTag('http.status_code', status)
-      }
-      if (context.appsecEnabled) {
-        processAppsecResponse({
-          span: context.lambdaSpan,
-          event: context.event,
-          result: context.result,
-          statusCode: status,
-          responseStream: context.isResponseStream,
-        })
+      let status
+      try {
+        status = extractHTTPStatusCodeTag(context.triggerTags, context.result, context.isResponseStream)
+        if (context.triggerTags) {
+          context.triggerTags['http.status_code'] = status
+          context.lambdaSpan.setTag('http.status_code', status)
+          context.inferredSpan?.span.setTag('http.status_code', status)
+        }
+      } finally {
+        // A failed status read or tag must still release the request's WAF context and report its metrics.
+        if (context.appsecEnabled) {
+          processAppsecResponse({
+            span: context.lambdaSpan,
+            event: context.event,
+            result: context.result,
+            statusCode: status,
+            responseStream: context.isResponseStream,
+          })
+        }
       }
       // Preserve the source's inferred-span guard and its early return before Durable tagging.
       if (context.inferredSpan && status?.length === 3 && status.startsWith('5')) {
