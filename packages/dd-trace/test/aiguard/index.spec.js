@@ -1726,6 +1726,41 @@ describe('AIGuard SDK', () => {
       await assertAIGuardSpan({ 'ai_guard.action': 'ALLOW' }, { messages: mcpToolCall })
     })
 
+    it('reports a failed evaluation without mcp_servers when the list has a circular reference', async () => {
+      const server = { ...mcpServers[0] }
+      server.self = server
+      const servers = /** @type {import('../../../../index').aiguard.McpServer[]} */ ([server])
+
+      await rejects(() => aiguard.evaluate(mcpToolCall, { mcpServers: servers }), { name: 'AIGuardClientError' })
+
+      await assertAIGuardSpan(
+        { 'ai_guard.target': 'tool', 'error.type': 'AIGuardClientError' },
+        { messages: mcpToolCall }
+      )
+    })
+
+    it('preserves shared non-cyclic tool maps across mcp_servers in the meta-struct', async () => {
+      mockRequest(allow)
+      const sharedTools = { search: 'search_docs' }
+      const servers = [
+        { ...mcpServers[0], id: 'mcp_1', tools: sharedTools },
+        { ...mcpServers[0], id: 'mcp_2', tools: sharedTools },
+      ]
+
+      await aiguard.evaluate(mcpToolCall, { mcpServers: servers })
+
+      await assertAIGuardSpan(
+        { 'ai_guard.action': 'ALLOW' },
+        {
+          messages: mcpToolCall,
+          mcp_servers: [
+            { ...mcpServers[0], id: 'mcp_1', tools: { search: 'search_docs' } },
+            { ...mcpServers[0], id: 'mcp_2', tools: { search: 'search_docs' } },
+          ],
+        }
+      )
+    })
+
     it('reports a failed evaluation when the list cannot be sent', async () => {
       // A throwing toJSON makes the request fail before it is sent.
       const servers = [{ ...mcpServers[0], toJSON () { throw new Error('not serializable') } }]
