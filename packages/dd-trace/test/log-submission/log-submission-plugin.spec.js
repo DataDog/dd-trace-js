@@ -94,6 +94,16 @@ describe('LogSubmissionPlugin', () => {
       'DD-API-KEY': 'secret',
       'Content-Type': 'application/json',
     })
+    assert.strictEqual(options.bypassInterceptors, true)
+  })
+
+  it('leaves log submission outside Test Optimization to the live HTTP functions', () => {
+    plugin.configure({ ...pluginConfig, isCiVisibility: false })
+    publishLog('{"msg":"hello"}\n')
+    clock.tick(1000)
+
+    sinon.assert.calledOnce(request)
+    assert.strictEqual(request.firstCall.args[1].bypassInterceptors, undefined)
   })
 
   it('batches Winston-formatted logs through the shared sender', () => {

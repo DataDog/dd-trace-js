@@ -14,6 +14,7 @@ const log = require('../../log')
 const { canSendApiKey, parseUrl } = require('./url')
 const docker = require('./docker')
 const { httpAgent, httpsAgent } = require('./agents')
+const { getHttpClient } = require('./http-clients')
 const { getHttpsProxyAgent } = require('./proxy')
 const {
   getMaxAttempts,
@@ -35,7 +36,8 @@ let activeBufferSize = 0
  *   retry?: boolean,
  *   deferTimeoutAbort?: boolean,
  *   keepProcessAlive?: boolean,
- *   includeErrorResponseBody?: boolean
+ *   includeErrorResponseBody?: boolean,
+ *   bypassInterceptors?: boolean
  * }} RequestOptions
  */
 
@@ -135,8 +137,6 @@ function request (data, options, callback) {
     callback(error)
     return
   }
-  const client = connectionOptions.protocol === 'https:' ? https : http
-
   /**
    * @param {import('node:http').IncomingMessage} res
    * @param {(error: Error|null, result?: string|null, statusCode?: number,
@@ -266,6 +266,11 @@ function request (data, options, callback) {
         }
       }
 
+      // Test Optimization opts out of HTTP mocks that test code installs after the tracer loads. Its client is
+      // resolved per attempt so a retry picks up a proxy that global-agent installed after the first attempt.
+      const client = connectionOptions.bypassInterceptors
+        ? getHttpClient(connectionOptions.protocol)
+        : (connectionOptions.protocol === 'https:' ? https : http)
       const req = client.request(connectionOptions, (res) => onResponse(res, complete, handleError))
 
       req.once('close', finalize)

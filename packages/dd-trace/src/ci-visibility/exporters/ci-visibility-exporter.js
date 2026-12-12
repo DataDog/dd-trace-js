@@ -29,6 +29,7 @@ const log = require('../../log')
 const telemetry = require('../../telemetry')
 const { getSegment } = require('../../util')
 const BufferingExporter = require('../../exporters/common/buffering-exporter')
+const { captureHttpClients } = require('../../exporters/common/http-clients')
 const { GIT_REPOSITORY_URL, GIT_COMMIT_SHA } = require('../../plugins/util/tags')
 const {
   createFinalFlushTimeoutError,
@@ -221,6 +222,7 @@ class CiVisibilityExporter extends BufferingExporter {
 
   constructor (config) {
     super(config)
+    captureHttpClients()
     this._timer = undefined
     this._coverageTimer = undefined
     this._logsTimer = undefined
