@@ -31,8 +31,12 @@ describe('Test Optimization requests and HTTP interceptors', () => {
     // The Test Optimization exporter captures these when the tracer starts, before test code runs.
     captureHttpClients()
     server = http.createServer((req, res) => {
+      if (req.url === '/reset') return req.socket.destroy()
       req.resume()
-      req.once('end', () => res.end('ok'))
+      req.once('end', () => {
+        if (req.url === '/unavailable') res.statusCode = 503
+        res.end('ok')
+      })
     })
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
@@ -58,6 +62,26 @@ describe('Test Optimization requests and HTTP interceptors', () => {
 
   afterEach(() => {
     sinon.restore()
+  })
+
+  let restoreGlobalAgents
+
+  // global-agent's createGlobalProxyAgent(), which bootstrap() also calls, replaces the global agents along with the
+  // request functions. Only bootstrap() sets globalThis.GLOBAL_AGENT.
+  function installGlobalProxyAgents () {
+    const { globalAgent: httpAgent } = http
+    const { globalAgent: httpsAgent } = https
+    http.globalAgent = new http.Agent()
+    https.globalAgent = new https.Agent()
+    restoreGlobalAgents = () => {
+      http.globalAgent = httpAgent
+      https.globalAgent = httpsAgent
+    }
+  }
+
+  afterEach(() => {
+    restoreGlobalAgents?.()
+    restoreGlobalAgents = undefined
   })
 
   /**
@@ -107,13 +131,7 @@ describe('Test Optimization requests and HTTP interceptors', () => {
   })
 
   describe('while global-agent routes HTTP through a proxy', () => {
-    beforeEach(() => {
-      globalThis.GLOBAL_AGENT = { HTTP_PROXY: 'http://proxy.example:8201', HTTPS_PROXY: null, NO_PROXY: null }
-    })
-
-    afterEach(() => {
-      delete globalThis.GLOBAL_AGENT
-    })
+    beforeEach(installGlobalProxyAgents)
 
     /**
      * @param {(error: Error|null) => void} done
@@ -192,6 +210,45 @@ describe('Test Optimization requests and HTTP interceptors', () => {
     } finally {
       plugin.configure(false)
     }
+  })
+
+  describe('when global-agent installs a proxy between request attempts', () => {
+    let clock
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      server.once('request', installGlobalProxyAgents)
+    })
+
+    /**
+     * Runs the retry delay after the first attempt reaches the server, until the retry goes out.
+     */
+    async function runRetryDelay () {
+      for (let i = 0; i < 100 && intercepted.notCalled; i++) {
+        await new Promise(resolve => setImmediate(resolve))
+        await clock.tickAsync(1000)
+      }
+    }
+
+    it('sends the shared transport retry through the patched HTTP exports', async () => {
+      const options = { url, path: '/reset', method: 'POST', bypassInterceptors: true }
+      const completed = new Promise(resolve => request(Buffer.from('payload'), options, resolve))
+      await runRetryDelay()
+      const error = await completed
+
+      assert.strictEqual(error?.message, 'Network error')
+      sinon.assert.calledOnce(intercepted)
+    })
+
+    it('sends the Test Optimization API request retry through the patched HTTP exports', async () => {
+      const options = { url, path: '/unavailable', method: 'POST' }
+      const completed = new Promise(resolve => testOptimizationRequest('{}', options, resolve))
+      await runRetryDelay()
+      const error = await completed
+
+      assert.strictEqual(error?.message, 'Network error')
+      sinon.assert.calledOnce(intercepted)
+    })
   })
 
   it('uses the live HTTP modules until Test Optimization starts', () => {

@@ -9,27 +9,35 @@ const https = require('https')
 // failed by the mocks.
 let httpClient
 let httpsClient
+let httpGlobalAgent
+let httpsGlobalAgent
 
 /**
  * Captures the HTTP and HTTPS request functions for Test Optimization requests. Later calls keep the first capture.
  */
 function captureHttpClients () {
-  httpClient ??= { request: http.request }
-  httpsClient ??= { request: https.request }
+  if (httpClient) return
+  httpClient = { request: http.request }
+  httpsClient = { request: https.request }
+  httpGlobalAgent = http.globalAgent
+  httpsGlobalAgent = https.globalAgent
 }
 
 /**
  * Returns the client Test Optimization sends with for the given protocol: the captured one once Test Optimization
- * starts, and the live module before that or while global-agent runs.
+ * starts, and the live module before that or once global-agent installs a proxy.
  *
  * @param {string | undefined} protocol
  * @returns {{ request: typeof http.request }}
  */
 function getHttpClient (protocol) {
-  // global-agent routes egress through a proxy by patching these functions, and no marker tells its patch apart from
-  // a mock's, so requests keep going through the patched functions while it runs.
-  if (globalThis.GLOBAL_AGENT) return protocol === 'https:' ? https : http
-  return protocol === 'https:' ? httpsClient ?? https : httpClient ?? http
+  // global-agent routes egress through a proxy by patching these functions, and its patch looks like a mock's. Both
+  // bootstrap() and createGlobalProxyAgent() also replace the global agents, which mocks leave alone, so a replaced
+  // global agent means requests keep going through the patched functions.
+  if (protocol === 'https:') {
+    return httpsClient && https.globalAgent === httpsGlobalAgent ? httpsClient : https
+  }
+  return httpClient && http.globalAgent === httpGlobalAgent ? httpClient : http
 }
 
 module.exports = { captureHttpClients, getHttpClient }

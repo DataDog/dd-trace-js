@@ -7,8 +7,14 @@ const request = process.env.TEST_TRANSPORT === 'api'
   ? require('dd-trace/packages/dd-trace/src/ci-visibility/requests/request')
   : require('dd-trace/packages/dd-trace/src/ci-visibility/exporters/request')
 
-// Test code commonly bootstraps global-agent after Test Optimization starts, for example from a setup file.
-require('global-agent').bootstrap()
+// Test code commonly sets up global-agent after Test Optimization starts, for example from a setup file. Only
+// bootstrap() sets globalThis.GLOBAL_AGENT; createGlobalProxyAgent() returns its proxy controller instead.
+const globalAgent = require('global-agent')
+if (process.env.TEST_GLOBAL_AGENT_SETUP === 'factory') {
+  globalAgent.createGlobalProxyAgent()
+} else {
+  globalAgent.bootstrap()
+}
 
 let completed = false
 process.once('exit', () => {

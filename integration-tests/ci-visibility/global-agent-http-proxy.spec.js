@@ -107,6 +107,27 @@ describe('global-agent HTTP proxy compatibility', () => {
     ])
   })
 
+  it('sends Agent mode requests through a proxy agent that createGlobalProxyAgent() installs', async () => {
+    await runApp({
+      GLOBAL_AGENT_HTTP_PROXY: `http://127.0.0.1:${proxy.address().port}`,
+      TEST_AGENT_MODE: 'true',
+      TEST_GLOBAL_AGENT_SETUP: 'factory',
+    })
+
+    assert.deepStrictEqual(forwarded, [
+      'POST http://datadog-agent.example:8126/evp_proxy/v4/api/v2/citestcycle host=datadog-agent.example:8126',
+    ])
+  })
+
+  it('sends authenticated HTTPS requests through a proxy agent that createGlobalProxyAgent() installs', async () => {
+    await runApp({
+      GLOBAL_AGENT_HTTP_PROXY: `http://127.0.0.1:${proxy.address().port}`,
+      TEST_GLOBAL_AGENT_SETUP: 'factory',
+    })
+
+    assert.deepStrictEqual(tunnels, ['intake.example:443'])
+  })
+
   for (const transport of ['exporter', 'api']) {
     it(`connects ${transport} requests directly to an Agent that global-agent's NO_PROXY excludes`, async () => {
       await runApp({

@@ -53,7 +53,6 @@ function request (data, options, callback) {
 
   const timeout = opts.timeout || 2000
   const isSecure = opts.protocol === 'https:'
-  const client = getHttpClient(opts.protocol)
 
   if (!opts.socketPath) {
     opts.agent = isSecure ? httpsAgent : httpAgent
@@ -84,7 +83,8 @@ function request (data, options, callback) {
     legacyStorage.run({ noop: true }, () => {
       let attemptSettled = false
 
-      const req = client.request(opts, (res) => {
+      // Resolved per attempt so a retry picks up a proxy that global-agent installed after the first attempt.
+      const req = getHttpClient(opts.protocol).request(opts, (res) => {
         // Capture non-2xx status code as soon as we see it so telemetry preserves it if the retry
         // fails with a network error (no HTTP response) before 'end' fires
         if (res.statusCode >= 400 && firstStatusCode === null) {

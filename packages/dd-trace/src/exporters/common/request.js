@@ -137,11 +137,6 @@ function request (data, options, callback) {
     callback(error)
     return
   }
-  // Test Optimization opts out of HTTP mocks that test code installs after the tracer loads.
-  const client = connectionOptions.bypassInterceptors
-    ? getHttpClient(connectionOptions.protocol)
-    : (connectionOptions.protocol === 'https:' ? https : http)
-
   /**
    * @param {import('node:http').IncomingMessage} res
    * @param {(error: Error|null, result?: string|null, statusCode?: number,
@@ -271,6 +266,11 @@ function request (data, options, callback) {
         }
       }
 
+      // Test Optimization opts out of HTTP mocks that test code installs after the tracer loads. Its client is
+      // resolved per attempt so a retry picks up a proxy that global-agent installed after the first attempt.
+      const client = connectionOptions.bypassInterceptors
+        ? getHttpClient(connectionOptions.protocol)
+        : (connectionOptions.protocol === 'https:' ? https : http)
       const req = client.request(connectionOptions, (res) => onResponse(res, complete, handleError))
 
       req.once('close', finalize)
