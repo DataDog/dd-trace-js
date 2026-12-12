@@ -124,10 +124,9 @@ class AwsLambdaPlugin extends TracingPlugin {
       this.config.injectLogContext ?? this.config.logInjection
     context.lambdaLogContext = injectLogs ? { active: true } : undefined
     // Reactivating a span restores its creation store, so include the shared marker before creating it.
-    const span = legacyStorage.run({
-      ...legacyStorage.getStore(),
-      lambdaLogContext: context.lambdaLogContext,
-    }, () => this.startSpan('aws.lambda', {
+    const store = legacyStorage.copyStore()
+    store.lambdaLogContext = context.lambdaLogContext
+    const span = legacyStorage.run(store, () => this.startSpan('aws.lambda', {
       childOf: context.inferredSpan?.span || context.parent || null,
       meta,
       kind: 'server',

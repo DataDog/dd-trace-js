@@ -117,7 +117,7 @@ class Http2ClientPlugin extends ClientPlugin {
     const { eventName, eventData, currentStore, parentStore } = ctx
 
     // Plugin wasn't enabled when the request started.
-    if (!currentStore) return storage('legacy').getStore()
+    if (!currentStore) return storage('legacy').getActivation()
 
     switch (eventName) {
       case 'response':
@@ -131,7 +131,7 @@ class Http2ClientPlugin extends ClientPlugin {
         return parentStore
     }
 
-    return storage('legacy').getStore()
+    return storage('legacy').getActivation()
   }
 
   configure (config) {

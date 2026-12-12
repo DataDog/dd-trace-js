@@ -2,7 +2,7 @@
 
 const { AsyncLocalStorage } = require('async_hooks')
 
-const { Capture, getCapture, getStoreView, unwrapLegacyScope } = require('./legacy-scope')
+const { Capture, copyLegacyStore, getCapture, getStoreView, unwrapLegacyScope } = require('./legacy-scope')
 
 /**
  * `AsyncLocalStorage` with a handle for reading a store from an earlier scope.
@@ -156,6 +156,10 @@ class LegacyStorage extends DatadogStorage {
   /** @param {Store<unknown>} [handle] */
   getStore (handle) {
     return getStoreView(super.getStore(handle))
+  }
+
+  copyStore () {
+    return copyLegacyStore(super.getStore())
   }
 }
 

@@ -57,7 +57,7 @@ class StoreBinding {
 
       return !handle?.noop || (data && Object.hasOwn(data, 'currentStore'))
         ? transform(data)
-        : legacyStorage.getStore()
+        : legacyStorage.getActivation(handle)
     }
   }
 
