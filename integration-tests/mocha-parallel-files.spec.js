@@ -94,6 +94,8 @@ describe('mocha-parallel-files script', function () {
       const { code } = await runParallel(['--', fixture], {
         env: {
           CI: 'true',
+          DD_GITHUB_JOB_NAME: 'trace-core ("smoke" & node-22)',
+          GITHUB_ACTIONS: 'true',
           GITHUB_JOB: 'trace-core',
           GITHUB_REPOSITORY: 'DataDog/dd-trace-js',
           GITHUB_RUN_ATTEMPT: '2',
@@ -101,6 +103,7 @@ describe('mocha-parallel-files script', function () {
           GITHUB_RUN_NUMBER: '456',
           GITHUB_SERVER_URL: 'https://github.com',
           GITHUB_WORKFLOW: 'Core & "smoke"',
+          JOB_CHECK_RUN_ID: '987654321',
         },
       })
 
@@ -116,24 +119,33 @@ describe('mocha-parallel-files script', function () {
       )
       assert.match(xml, /<property name="ci\.job\.name" value="trace-core"\/>/)
       assert.match(xml, /<property name="GITHUB_RUN_ATTEMPT" value="2"\/>/)
+      assert.match(xml, /<property name="JOB_CHECK_RUN_ID" value="987654321"\/>/)
+      assert.match(
+        xml,
+        /<property name="DD_GITHUB_JOB_NAME" value="trace-core \(&quot;smoke&quot; &amp; node-22\)"\/>/
+      )
     } finally {
       fs.rmSync(junitFile, { force: true })
       fs.rmSync(path.join(repoRoot, '.junit-tmp'), { force: true, recursive: true })
     }
   })
 
-  it('omits the run attempt from the merged xunit report when GITHUB_RUN_ATTEMPT is unset', async () => {
+  it('omits the run attempt and job id from the merged xunit report when unset', async () => {
     const fixture = path.join(fixturesDir, 'extra-ipc-message.js')
     try {
       const { code } = await runParallel(['--', fixture], {
         env: {
           CI: 'true',
+          DD_GITHUB_JOB_NAME: '',
+          GITHUB_ACTION: '',
+          GITHUB_ACTIONS: '',
           GITHUB_JOB: 'trace-core',
           GITHUB_REPOSITORY: 'DataDog/dd-trace-js',
           GITHUB_RUN_ATTEMPT: undefined,
           GITHUB_RUN_ID: '123',
           GITHUB_SERVER_URL: 'https://github.com',
           GITHUB_WORKFLOW: 'Core',
+          JOB_CHECK_RUN_ID: '',
         },
       })
 
@@ -141,6 +153,8 @@ describe('mocha-parallel-files script', function () {
       const xml = fs.readFileSync(junitFile, 'utf8')
       assert.match(xml, /<property name="ci\.pipeline\.url" value="https:\/\/github\.com\/DataDog\/dd-trace-js\/actions\/runs\/123"\/>/)
       assert.doesNotMatch(xml, /GITHUB_RUN_ATTEMPT/)
+      assert.doesNotMatch(xml, /JOB_CHECK_RUN_ID/)
+      assert.doesNotMatch(xml, /DD_GITHUB_JOB_NAME/)
     } finally {
       fs.rmSync(junitFile, { force: true })
       fs.rmSync(path.join(repoRoot, '.junit-tmp'), { force: true, recursive: true })
