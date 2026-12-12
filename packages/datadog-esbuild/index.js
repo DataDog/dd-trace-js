@@ -52,10 +52,13 @@ function addModuleOfInterest (name, file) {
 }
 
 const modulesOfInterest = new Set()
+// Packages with a hooked file. All their entry points must resolve like that file (see the onResolve handler).
+const packagesWithHookedFile = new Set()
 
 for (const [name, instrumentation] of Object.entries(instrumentations)) {
   for (const entry of instrumentation) {
     addModuleOfInterest(name, entry.file)
+    if (entry.file) packagesWithHookedFile.add(name)
   }
 }
 
@@ -97,6 +100,9 @@ module.exports.setup = function (build) {
   const isSourceMapEnabled = !!build.initialOptions.sourcemap ||
     ['internal', 'both'].includes(build.initialOptions.sourcemap)
   const externalModules = new Set(build.initialOptions.external || [])
+  const externalPaths = getExternalPaths(externalModules, build.initialOptions.absWorkingDir)
+  const allPackagesExternal = build.initialOptions.packages === 'external'
+  const aliases = Object.keys(build.initialOptions.alias || {})
   build.initialOptions.banner ??= {}
   build.initialOptions.banner.js ??= ''
   if (DD_IAST_ENABLED) {
@@ -191,6 +197,29 @@ ${build.initialOptions.banner.js}`
     // leaving some bindings uninstrumented. Routing a self-import to the wrapper would create a wrapper -> original ->
     // wrapper cycle that can hit the wrapper's exports in their temporal dead zone.
     const isInterceptedImporter = args.importer.endsWith(ESM_INTERCEPTED_SUFFIX) || args.importer === fullPathToModule
+
+    // Hooked files are resolved with Node.js semantics, but esbuild also enables the `module` export condition. A
+    // package that publishes both a `module` and a `node`/`require` variant (e.g. `@smithy/core` with `dist-es` and
+    // `dist-cjs`) would be bundled twice: the hooked file from one variant and every other entry point from the other,
+    // with both copies importing each other. Resolve the whole package the way the hooked file is resolved.
+    if (
+      args.namespace === 'file' &&
+      !isModuleOfInterest &&
+      target === undefined &&
+      !internal &&
+      packagesWithHookedFile.has(extracted?.pkg) &&
+      !args.path.startsWith('.') &&
+      !path.isAbsolute(args.path) &&
+      !allPackagesExternal &&
+      !isExternalSpecifier(args.path, externalModules) &&
+      !isExternalPath(fullPathToModule, externalPaths) &&
+      !aliases.some(alias => args.path === alias || args.path.startsWith(`${alias}/`))
+    ) {
+      // A plugin result bypasses esbuild's own resolution, so keep the metadata that lets it drop unused imports.
+      return hasNoSideEffects(extracted.pkgJson)
+        ? { path: fullPathToModule, sideEffects: false }
+        : { path: fullPathToModule }
+    }
 
     if (args.namespace === 'file' && (isModuleOfInterest || target !== undefined)) {
       // Internal module like http/fs is imported and the build output is ESM
@@ -409,6 +438,63 @@ ${fileCode}
       }
     }
   })
+}
+
+function hasNoSideEffects (pkgJsonPath) {
+  try {
+    return JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')).sideEffects === false
+  } catch {
+    return false
+  }
+}
+
+// Mirrors esbuild's `external` matching: an entry also excludes the subpaths of a package, and `*` is a wildcard.
+function isExternalSpecifier (specifier, externals) {
+  for (const external of externals) {
+    if (external.includes('*')) {
+      const pattern = external.replaceAll(/[$()+.?[\\\]^{|}]/g, String.raw`\$&`).replaceAll('*', '.*')
+      if (new RegExp(`^${pattern}$`).test(specifier)) return true
+    } else if (specifier === external || specifier.startsWith(`${external}/`)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * esbuild matches `external` entries that are paths, rather than package names, against the resolved absolute path,
+ * with relative entries taken from the working directory. A path entry may hold one `*` wildcard.
+ *
+ * @param {Iterable<string>} externals
+ * @param {string} [workingDir]
+ * @returns {Array<{ prefix: string, suffix?: string }>}
+ */
+function getExternalPaths (externals, workingDir = process.cwd()) {
+  const externalPaths = []
+  for (const external of externals) {
+    if (!path.isAbsolute(external) && !/^\.\.?(?:[/\\]|$)/.test(external)) continue
+    const absolute = path.resolve(workingDir, external)
+    const index = absolute.indexOf('*')
+    externalPaths.push(index === -1
+      ? { prefix: absolute }
+      : { prefix: absolute.slice(0, index), suffix: absolute.slice(index + 1) })
+  }
+  return externalPaths
+}
+
+/**
+ * @param {string} fullPath
+ * @param {Array<{ prefix: string, suffix?: string }>} externalPaths
+ */
+function isExternalPath (fullPath, externalPaths) {
+  for (const { prefix, suffix } of externalPaths) {
+    if (suffix === undefined
+      ? fullPath === prefix
+      : fullPath.length >= prefix.length + suffix.length && fullPath.startsWith(prefix) && fullPath.endsWith(suffix)) {
+      return true
+    }
+  }
+  return false
 }
 
 // @see https://github.com/nodejs/node/issues/47000
