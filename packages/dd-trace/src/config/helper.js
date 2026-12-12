@@ -16,6 +16,7 @@
  * @property {string} [description]
  * @property {string|boolean} [deprecated]
  * @property {boolean} [sensitive] Excludes the configuration value from configuration telemetry.
+ * @property {boolean} [remote] Configurable through Remote Configuration.
  */
 
 /**
