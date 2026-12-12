@@ -116,6 +116,94 @@ describe('extractHTTPDataFromEvent', () => {
       assert.deepStrictEqual(result.query, { foo: ['bar', 'baz'], single: 'one' })
     })
   })
+  for (const kind of ['API Gateway v1', 'ALB']) {
+    describe(`${kind} multi-value inputs`, () => {
+      const baseEvent = {
+        httpMethod: 'GET',
+        resource: '/input',
+        path: '/input',
+        requestContext: kind === 'ALB' ? { elb: { targetGroupArn: 'arn' } } : { stage: 'prod' },
+      }
+
+      for (const name of ['Cookie', 'cookie', 'cOoKiE']) {
+        it(`preserves cookie boundaries for ${name} and multi-value precedence`, () => {
+          const result = extractHTTPDataFromEvent({
+            ...baseEvent,
+            headers: { cookie: 'ignored=single', 'x-option': 'ignored' },
+            multiValueHeaders: { [name]: ['session=abc; theme=dark', 'lang=en'], 'X-Option': ['a', 'b'] },
+          })
+          assert.deepStrictEqual(result.cookies, { session: 'abc', theme: 'dark', lang: 'en' })
+          assert.deepStrictEqual(result.headers, { 'x-option': 'a, b' })
+        })
+      }
+
+      it('preserves a single multi-value cookie and falls back for an empty cookie array', () => {
+        for (const [values, expected] of [[['session=multi'], 'multi'], [[], 'single']]) {
+          const result = extractHTTPDataFromEvent({
+            ...baseEvent,
+            headers: { Cookie: 'session=single' },
+            multiValueHeaders: { Cookie: values },
+          })
+          assert.deepStrictEqual(result.cookies, { session: expected })
+          assert.strictEqual(result.headers.cookie, undefined)
+        }
+      })
+
+      for (const [mode, value] of [['single', 'probe'], ['one', ['probe']], ['many', ['probe', 'second']]]) {
+        for (const sibling of [false, true]) {
+          it(`preserves an own __proto__ query key from ${mode} values with sibling=${sibling}`, () => {
+            const query = JSON.parse('{"__proto__":' + JSON.stringify(value) + '}')
+            if (sibling) query.safe = mode === 'single' ? 'yes' : ['yes']
+            const input = {
+              ...baseEvent,
+              [mode === 'single' ? 'queryStringParameters' : 'multiValueQueryStringParameters']: query,
+            }
+            const result = extractHTTPDataFromEvent(input)
+            assert.strictEqual(Object.getPrototypeOf(result.query), Object.prototype)
+            assert.deepStrictEqual(Object.getOwnPropertyDescriptor(result.query, '__proto__'), {
+              value: mode === 'one' ? 'probe' : value,
+              enumerable: true,
+              configurable: true,
+              writable: true,
+            })
+            assert.strictEqual(result.query.safe, sibling ? 'yes' : undefined)
+            assert.strictEqual(Object.keys(result.query).length, sibling ? 2 : 1)
+            if (mode === 'many') {
+              assert.strictEqual(Object.getOwnPropertyDescriptor(result.query, '__proto__').value,
+                Object.getOwnPropertyDescriptor(query, '__proto__').value)
+            }
+          })
+        }
+      }
+
+      it('keeps full-map multi-value precedence and special ordinary query keys', () => {
+        const multi = JSON.parse('{"__proto__":["multi"],"constructor":["ctor"],"toString":["text"]}')
+        const result = extractHTTPDataFromEvent({
+          ...baseEvent,
+          queryStringParameters: JSON.parse('{"__proto__":"single","onlySingle":"ignored"}'),
+          multiValueQueryStringParameters: multi,
+        })
+        assert.deepStrictEqual(result.query, JSON.parse('{"__proto__":"multi","constructor":"ctor","toString":"text"}'))
+        assert.strictEqual(Object.getPrototypeOf(result.query), Object.prototype)
+      })
+
+      it('keeps empty multi-value maps authoritative and filters absent query values', () => {
+        for (const multi of [{}, JSON.parse('{"__proto__":[],"empty":[],"missing":null}')]) {
+          const result = extractHTTPDataFromEvent({
+            ...baseEvent,
+            queryStringParameters: { safe: 'ignored' },
+            multiValueQueryStringParameters: multi,
+          })
+          assert.strictEqual(result.query, undefined)
+        }
+        const result = extractHTTPDataFromEvent({
+          ...baseEvent,
+          queryStringParameters: { ...JSON.parse('{"__proto__":null}'), absent: undefined, safe: 'yes' },
+        })
+        assert.deepStrictEqual(result.query, { safe: 'yes' })
+      })
+    })
+  }
   describe('API Gateway v2', () => {
     const baseEvent = {
       version: '2.0',

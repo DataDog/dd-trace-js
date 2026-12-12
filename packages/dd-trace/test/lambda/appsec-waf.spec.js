@@ -132,6 +132,81 @@ describe('Lambda AppSec real WAF and API Security', () => {
     })
   }
 
+  for (const kind of ['v1', 'alb', 'v2', 'url']) {
+    const modes = kind === 'v1' || kind === 'alb' ? ['single', 'one', 'many'] : ['single']
+    for (const mode of modes) {
+      it(`detects an own __proto__ query key through ${kind} ${mode} values`, async () => {
+        const input = event(kind, false)
+        const multi = mode !== 'single'
+        const value = mode === 'single' ? 'probe' : mode === 'one' ? ['probe'] : ['probe', 'second']
+        const query = JSON.parse('{"__proto__":' + JSON.stringify(value) + '}')
+        input[multi ? 'multiValueQueryStringParameters' : 'queryStringParameters'] = query
+        const result = { statusCode: 200 }
+        const handler = sinon.stub().returns(result)
+        const wrapped = facade.wrap(handler, { injectLogContext: false })
+        assert.strictEqual(await wrapped(input, { ...context }), result)
+        sinon.assert.calledOnce(handler)
+        const invocation = assertExactlyOneLambdaSpan(traces)
+        const report = JSON.parse(invocation.meta['_dd.appsec.json'])
+        const trigger = report.triggers.find(trigger => trigger.rule.id === 'dog-000-005')
+        assert.ok(trigger)
+        assert.ok(trigger.rule_matches.some(match => match.parameters.some(parameter =>
+          parameter.address === 'server.request.query' && parameter.key_path.includes('__proto__'))))
+        const inspected = run.firstCall.args[0]['server.request.query']
+        assert.strictEqual(Object.hasOwn(inspected, '__proto__'), true)
+        assert.strictEqual(Object.getPrototypeOf(inspected), Object.prototype)
+        sinon.assert.calledOnce(dispose)
+        sinon.assert.calledOnce(finishRequest)
+
+        traces.length = 0
+        assert.strictEqual(await wrapped(event(kind, false), { ...context }), result)
+        assert.strictEqual(assertExactlyOneLambdaSpan(traces).meta['appsec.event'], undefined)
+        assert.strictEqual(dispose.callCount, 2)
+        assert.strictEqual(finishRequest.callCount, 2)
+      })
+    }
+  }
+
+  for (const kind of ['v1', 'alb']) {
+    it(`inspects the second multi-value cookie by name through ${kind}`, async () => {
+      waf.updateConfig('ASM', 'lambda-cookie', 'lambda-cookie-regression', {
+        custom_rules: [{
+          id: 'lambda-lang-cookie',
+          name: 'Inspect a named Lambda cookie',
+          tags: { type: 'test', category: 'attack_attempt' },
+          conditions: [{
+            operator: 'exact_match',
+            parameters: { inputs: [{ address: 'server.request.cookies', key_path: ['lang'] }], list: ['en'] },
+          }],
+        }],
+      })
+      const input = event(kind, false)
+      input.multiValueHeaders = { Cookie: ['session=abc', 'lang=en'] }
+      const result = { statusCode: 200 }
+      const handler = sinon.stub().returns(result)
+      const wrapped = facade.wrap(handler, { injectLogContext: false })
+      assert.strictEqual(await wrapped(input, { ...context }), result)
+      sinon.assert.calledOnce(handler)
+      const invocation = assertExactlyOneLambdaSpan(traces)
+      const report = JSON.parse(invocation.meta['_dd.appsec.json'])
+      const trigger = report.triggers.find(trigger => trigger.rule.id === 'lambda-lang-cookie')
+      assert.ok(trigger)
+      assert.ok(trigger.rule_matches.some(match => match.parameters.some(parameter =>
+        parameter.address === 'server.request.cookies' &&
+        parameter.key_path.includes('lang') && parameter.value === 'en')))
+      assert.deepStrictEqual(run.firstCall.args[0]['server.request.cookies'], { session: 'abc', lang: 'en' })
+      assert.strictEqual(run.firstCall.args[0]['server.request.headers.no_cookies'].cookie, undefined)
+      sinon.assert.calledOnce(dispose)
+      sinon.assert.calledOnce(finishRequest)
+
+      traces.length = 0
+      assert.strictEqual(await wrapped(event(kind, false), { ...context }), result)
+      assert.strictEqual(assertExactlyOneLambdaSpan(traces).meta['appsec.event'], undefined)
+      assert.strictEqual(dispose.callCount, 2)
+      assert.strictEqual(finishRequest.callCount, 2)
+    })
+  }
+
   it('extracts an inferred HTTP response body schema', async () => {
     const result = { inferredPayload: [{ value: 1 }] }
     const wrapped = facade.wrap(() => result, { injectLogContext: false })

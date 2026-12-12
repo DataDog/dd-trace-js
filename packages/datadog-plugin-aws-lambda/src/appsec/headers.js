@@ -2,8 +2,8 @@
 
 /**
  * Normalizes header names to lowercase and collapses multi-value headers into a single
- * comma-separated value, which is the shape the WAF expects. When a name appears in both maps the
- * multi-value one wins.
+ * value for the WAF. Cookie values use semicolons to preserve cookie boundaries; other values use
+ * commas. When a name appears in both maps the multi-value one wins.
  *
  * API Gateway v1 and application load balancer payloads carry `headers` and `multiValueHeaders`,
  * both on the request event and on the handler result.
@@ -18,7 +18,8 @@ function normalizeHeaders (headers, multiValueHeaders) {
   if (multiValueHeaders) {
     for (const [key, values] of Object.entries(multiValueHeaders)) {
       if (Array.isArray(values) && values.length > 0) {
-        result[key.toLowerCase()] = values.join(', ')
+        const lowerKey = key.toLowerCase()
+        result[lowerKey] = values.join(lowerKey === 'cookie' ? '; ' : ', ')
       }
     }
   }

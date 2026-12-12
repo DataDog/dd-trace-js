@@ -178,21 +178,27 @@ function parseCookieArray (cookies) {
  */
 function mergeQueryParams (single, multi) {
   if (!single && !multi) { return }
+  // Define own properties so query keys such as __proto__ remain data for the WAF.
   const result = {}
   if (multi) {
     for (const [key, values] of Object.entries(multi)) {
       if (values && values.length > 0) {
-        result[key] = values.length === 1 ? values[0] : values
+        Object.defineProperty(result, key, {
+          value: values.length === 1 ? values[0] : values,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        })
       }
     }
   } else if (single) {
     for (const [key, value] of Object.entries(single)) {
       if (value !== undefined && value !== null) {
-        result[key] = value
+        Object.defineProperty(result, key, { value, enumerable: true, configurable: true, writable: true })
       }
     }
   }
-  // eslint-disable-next-line no-restricted-syntax -- Preserve source own-key emptiness and prototype-key behavior.
+  // eslint-disable-next-line no-restricted-syntax -- Preserve own-key emptiness and the plain-object result.
   return Object.keys(result).length > 0 ? result : undefined
 }
 /**
