@@ -67,6 +67,7 @@ const CHILD_MESSAGE_END = 2
 
 class JestPlugin extends CiPlugin {
   static id = 'jest'
+  static testManagementModule = 'jest'
 
   // The lists are the same for every test suite, so we can cache them
   getUnskippableSuites (unskippableSuitesList) {

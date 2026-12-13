@@ -52,13 +52,13 @@ function getLogSubmissionUrl (config) {
     return
   }
 
-  const hostname = `http-intake.logs.${config.site}`.toLowerCase()
+  const hostname = `http-intake.logs.${config.agent.DD_SITE}`.toLowerCase()
   try {
     const url = new URL(`https://${hostname}`)
     if (url.hostname === hostname) return url
   } catch {}
 
-  log.error('Could not parse automatic log submission site: %s', config.site)
+  log.error('Could not parse automatic log submission site: %s', config.agent.DD_SITE)
 }
 
 /**
@@ -74,7 +74,7 @@ function asTracerConfig (config) {
  * @param {string} source
  */
 function getLogSubmissionPath (config, source) {
-  return `/api/v2/logs?${new URLSearchParams({ ddsource: source, service: config.service })}`
+  return `/api/v2/logs?${new URLSearchParams({ ddsource: source, service: config.resource.DD_SERVICE })}`
 }
 
 /**

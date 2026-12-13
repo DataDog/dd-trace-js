@@ -135,7 +135,7 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
     testOptimization,
   } = config
 
-  let url = config.url
+  let url = config.agent.DD_TRACE_AGENT_URL
 
   const isCiVisibilityAgentlessMode = isCiVisibility && testOptimization.DD_CIVISIBILITY_AGENTLESS_ENABLED
   const isApmTracingAgentlessMode =
@@ -149,8 +149,8 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
   if (isAgentlessMode) {
     try {
       url = isCiVisibilityAgentlessMode
-        ? testOptimization.DD_CIVISIBILITY_AGENTLESS_URL ?? getAgentlessTelemetryUrl(config.site)
-        : getAgentlessTelemetryUrl(config.site)
+        ? testOptimization.DD_CIVISIBILITY_AGENTLESS_URL ?? getAgentlessTelemetryUrl(config.agent.DD_SITE)
+        : getAgentlessTelemetryUrl(config.agent.DD_SITE)
     } catch (err) {
       log.error('Telemetry endpoint url is invalid', err)
       // No point to do the request if the URL is invalid
@@ -170,7 +170,7 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
 
   const data = JSON.stringify({
     api_version: 'v2',
-    naming_schema_version: config.spanAttributeSchema ?? '',
+    naming_schema_version: config.tracing.DD_TRACE_SPAN_ATTRIBUTE_SCHEMA ?? '',
     request_type: reqType,
     tracer_time: Math.floor(Date.now() / 1000),
     runtime_id: config.tags['runtime-id'],
@@ -181,7 +181,7 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
   })
 
   request(data, options, (error) => {
-    if (!isAgentlessMode && error && config.DD_API_KEY && config.site) {
+    if (!isAgentlessMode && error && config.DD_API_KEY && config.agent.DD_SITE) {
       if (agentTelemetry) {
         log.warn('Agent telemetry failed, started agentless telemetry')
         agentTelemetry = false
@@ -189,7 +189,7 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
       // figure out which data center to send to
       let backendUrl
       try {
-        backendUrl = getAgentlessTelemetryUrl(config.site)
+        backendUrl = getAgentlessTelemetryUrl(config.agent.DD_SITE)
       } catch {
         log.error('Invalid Telemetry URL')
         return

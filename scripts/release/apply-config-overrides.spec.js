@@ -86,7 +86,9 @@ function assertVersionedSchema (data, major) {
   const [electron] = schema.DD_TRACE_ELECTRON_ENABLED
   assert.strictEqual(electron.implementation, major < 7 ? 'A' : 'B')
   assert.strictEqual(electron.default, String(major < 7))
-  assert.strictEqual(schema.DD_TRACE_STARTUP_LOGS[0].default, String(major >= 6))
+  const [startupLogs] = schema.DD_TRACE_STARTUP_LOGS
+  assert.strictEqual(startupLogs.implementation, major === 5 ? 'D' : 'C')
+  assert.strictEqual(startupLogs.default, String(major >= 6))
   assert.strictEqual(Object.hasOwn(schema, 'DD_TRACE_EXPERIMENTAL_B3_ENABLED'), major === 5)
   assert.strictEqual(Object.hasOwn(schema, legacyCpuAlias), major === 5)
 

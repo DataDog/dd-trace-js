@@ -857,4 +857,83 @@ describe('Tracer', () => {
       sinon.assert.notCalled(storeConfig)
     })
   })
+
+  describe('Test Optimization service discovery metadata', () => {
+    let originalOtelCtx
+
+    beforeEach(() => {
+      originalOtelCtx = process.env.DD_TRACE_OTEL_CTX_ENABLED
+      delete process.env.DD_TRACE_OTEL_CTX_ENABLED
+    })
+
+    afterEach(() => {
+      if (originalOtelCtx === undefined) delete process.env.DD_TRACE_OTEL_CTX_ENABLED
+      else process.env.DD_TRACE_OTEL_CTX_ENABLED = originalOtelCtx
+    })
+
+    it('should skip storing service discovery metadata when Test Optimization is enabled', () => {
+      process.env.DD_TRACE_OTEL_CTX_ENABLED = 'false'
+
+      const storeConfig = sinon.stub()
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({
+        isCiVisibility: true,
+        experimental: { exporter: 'playwright_worker' },
+      }))
+
+      sinon.assert.notCalled(storeConfig)
+    })
+
+    it('should store service discovery metadata when thread context is enabled under Test Optimization', () => {
+      const storeConfig = sinon.stub().returns({})
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      process.env.DD_TRACE_OTEL_CTX_ENABLED = 'true'
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({
+        isCiVisibility: true,
+        experimental: { exporter: 'playwright_worker' },
+      }))
+
+      sinon.assert.calledOnce(storeConfig)
+    })
+
+    it('should store service discovery metadata for Agent-backed Test Optimization coordinators', () => {
+      const storeConfig = sinon.stub().returns({})
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({
+        isCiVisibility: true,
+        experimental: { exporter: 'agent_proxy' },
+      }))
+
+      sinon.assert.calledOnce(storeConfig)
+    })
+
+    it('should store service discovery metadata for regular APM tracer instances', () => {
+      const storeConfig = sinon.stub().returns({})
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({ service: 'service' }))
+
+      sinon.assert.calledOnce(storeConfig)
+    })
+  })
 })

@@ -10,7 +10,7 @@
     "built": "DD_TRACE_DEBUG=true node ./out.js",
     "built:esm": "DD_TRACE_DEBUG=true node ./out.mjs",
     "raw": "DD_TRACE_DEBUG=true node ./app.js",
-    "link": "pushd ../.. && npm link && popd && npm link dd-trace",
+    "link": "pushd ../.. && bun link && popd && bun link --config=../../bunfig.toml dd-trace",
     "request": "curl http://localhost:3000 | jq"
   },
   "keywords": [

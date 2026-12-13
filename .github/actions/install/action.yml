@@ -1,5 +1,10 @@
 name: Install dependencies
 description: Install dependencies
+inputs:
+  prepare-tracer-config:
+    description: Apply the configuration schema for the tracer major in this checkout
+    required: false
+    default: 'true'
 runs:
   using: composite
   steps:
@@ -36,3 +41,11 @@ runs:
       continue-on-error: true
       run: bun pm cache pack "$RUNNER_TEMP/dd-trace-bun-cache.pack"
       shell: bash
+    - name: Prepare tracer configuration
+      if: inputs.prepare-tracer-config == 'true' && env.DD_TEST_BASE_CONFIG_SCHEMA == ''
+      shell: bash
+      run: |
+        base_schema="$RUNNER_TEMP/dd-trace-base-config.json"
+        cp packages/dd-trace/src/config/supported-configurations.json "$base_schema"
+        node scripts/release/apply-config-overrides.js
+        echo "DD_TEST_BASE_CONFIG_SCHEMA=$base_schema" >> "$GITHUB_ENV"

@@ -64,6 +64,7 @@ class FakeCiVisIntake extends FakeAgent {
   #knownTestsPageIndex = 0
   #testManagementResponse = DEFAULT_TEST_MANAGEMENT_TESTS
   #testManagementResponses = []
+  #testManagementRequestModules = []
   #testManagementResponseStatusCode = DEFAULT_TEST_MANAGEMENT_TESTS_RESPONSE_STATUS
   #skippableSuitesResponseStatusCode = 200
   #stopped = false
@@ -304,6 +305,10 @@ class FakeCiVisIntake extends FakeAgent {
 
   setWaitingTime (newWaitingTime) {
     this.#waitingTime = newWaitingTime
+  }
+
+  getTestManagementRequestModules () {
+    return this.#testManagementRequestModules.slice()
   }
 
   setTestManagementTests (newTestManagementTests) {
@@ -592,7 +597,7 @@ class FakeCiVisIntake extends FakeAgent {
     app.post([
       '/api/v2/test/libraries/test-management/tests',
       '/evp_proxy/:version/api/v2/test/libraries/test-management/tests',
-    ], (req, res) => {
+    ], express.json(), (req, res) => {
       res.setHeader('content-type', 'application/json')
       const testManagementResponse = this.#testManagementResponses.length
         ? this.#testManagementResponses.shift()
@@ -604,9 +609,11 @@ class FakeCiVisIntake extends FakeAgent {
           },
         },
       })
+      this.#testManagementRequestModules.push(req.body?.data?.attributes?.module)
       res.status(this.#testManagementResponseStatusCode).send(data)
       this.emit('message', {
         headers: req.headers,
+        payload: req.body,
         url: req.url,
       })
     })

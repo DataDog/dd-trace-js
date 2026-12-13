@@ -80,7 +80,7 @@ function isStarted () {
 function start (config, rcInstance) {
   if (worker !== null) return
   if (config.DD_AGENTLESS_ENABLED && getDebuggerConfig(config) === undefined) {
-    log.error('[debugger] Invalid DD_SITE for agentless Dynamic Instrumentation: %s', config.site)
+    log.error('[debugger] Invalid DD_SITE for agentless Dynamic Instrumentation: %s', config.agent.DD_SITE)
     return
   }
 
@@ -240,7 +240,7 @@ function configure (config) {
   if (configChannel === null) return
   const debuggerConfig = getDebuggerConfig(config, inputPath)
   if (debuggerConfig === undefined) {
-    log.error('[debugger] Invalid DD_SITE for agentless Dynamic Instrumentation: %s', config.site)
+    log.error('[debugger] Invalid DD_SITE for agentless Dynamic Instrumentation: %s', config.agent.DD_SITE)
     return
   }
   configureProbeSampler(config)
@@ -342,7 +342,7 @@ function detectDebuggerEndpoint (config, cb) {
 
   log.debug('[debugger] Detecting available debugger endpoints...')
 
-  fetchAgentInfo(/** @type {URL} */ (config.url), (err, agentInfo) => {
+  fetchAgentInfo(/** @type {URL} */ (config.agent.DD_TRACE_AGENT_URL), (err, agentInfo) => {
     if (err) {
       log.warn('[debugger] Failed to query agent %s endpoint, falling back to %s',
         DEBUGGER_INPUT_V2,
