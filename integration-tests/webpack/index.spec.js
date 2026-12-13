@@ -1,24 +1,13 @@
 #!/usr/bin/env node
 
-/* eslint-disable no-console */
-
 'use strict'
 
-const chproc = require('node:child_process')
-const pathModule = require('node:path')
 const fs = require('node:fs')
 
-const { describe, before, after, it } = require('mocha')
+const { describe, it } = require('mocha')
 const semver = require('semver')
 
-// sub process must be executed inside TEST_DIR
-const TEST_DIR = pathModule.join(__dirname, '.')
-const execSync = (command, options) => {
-  console.log(command)
-  chproc.execSync(command, { ...(options ?? {}), cwd: TEST_DIR })
-}
-const rmSync = (filePath, options) => fs.rmSync(pathModule.join(TEST_DIR, filePath), options)
-const originalDir = process.cwd()
+const useBundlerFixture = require('../helpers/bundler-fixture')
 
 // Test with two webpack 5 versions: an older one and the latest
 // Note: webpack 5.0.0 hardcodes "md4" in FileSystemInfo, incompatible with
@@ -31,27 +20,15 @@ webpackVersions.forEach((version) => {
   describe(`webpack ${version}`, function () {
     this.timeout(timeout)
 
-    before(() => {
-      process.chdir(TEST_DIR)
-      execSync('npm install', { timeout })
-      execSync(`npm install webpack@${version}`, { timeout })
-    })
-
-    after(() => {
-      process.chdir(originalDir)
-      execSync('npm remove webpack', { timeout })
-    })
+    const { resolve, execSync } = useBundlerFixture(__dirname, `webpack@${version}`, timeout)
 
     it('works', () => {
       execSync('npm run build', { timeout })
 
       try {
         execSync('npm run built', { timeout })
-      } catch (err) {
-        console.error(err)
-        process.exit(1)
       } finally {
-        rmSync('./out.js', { force: true })
+        fs.rmSync(resolve('out.js'), { force: true })
       }
     })
 
@@ -69,7 +46,7 @@ webpackVersions.forEach((version) => {
 
     it('instruments orchestrion-based integrations', function () {
       // The @langchain/langgraph fixture depends on @langchain/core, which relies on the global `crypto`.
-      const { engines } = require(pathModule.join(TEST_DIR, 'node_modules/@langchain/core/package.json'))
+      const { engines } = require(resolve('node_modules/@langchain/core/package.json'))
       if (!semver.satisfies(process.versions.node, engines.node)) this.skip()
 
       execSync('node ./build-and-test-orchestrion.js', { timeout })

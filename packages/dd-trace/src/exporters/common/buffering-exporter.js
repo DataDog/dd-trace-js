@@ -13,7 +13,7 @@ class BufferingExporter {
 
   constructor (tracerConfig) {
     this._config = tracerConfig
-    this._url = tracerConfig.url
+    this._url = tracerConfig.agent.DD_TRACE_AGENT_URL
   }
 
   export (trace) {
@@ -30,7 +30,7 @@ class BufferingExporter {
       incrementCountMetric(TELEMETRY_EVENTS_ENQUEUED_FOR_SERIALIZATION, {}, payload.length)
     }
 
-    const { flushInterval } = this._config
+    const { DD_TRACE_FLUSH_INTERVAL: flushInterval } = this._config.flush
 
     if (flushInterval === 0 && !deferImmediateFlush) {
       writer.flush()

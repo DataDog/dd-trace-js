@@ -29,14 +29,14 @@ class DatadogTracer {
 
   constructor (config, prioritySampler) {
     this._config = config
-    this._service = config.service
+    const service = config.resource.DD_SERVICE
+    this._service = service
     // Lowercased once for span_format's per-span base-service comparison.
-    this.serviceLower = typeof config.service === 'string' ? config.service.toLowerCase() : ''
+    this.serviceLower = typeof service === 'string' ? service.toLowerCase() : ''
     this._version = config.version
     this._env = config.env
-    this._logInjection = config.logInjection
     this._debug = config.debug
-    this._prioritySampler = prioritySampler ?? new PrioritySampler(config.env, config.sampling)
+    this._prioritySampler = prioritySampler ?? new PrioritySampler(this._env, config.sampling)
 
     const exportOtlpTraces = getExporter.usesOtlpTraceExporter(config)
     let traces
@@ -70,7 +70,7 @@ class DatadogTracer {
     )
     this._url = this._exporter._url
     this._enableGetRumData = config.rum.DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED
-    this._traceId128BitGenerationEnabled = config.traceId128BitGenerationEnabled
+    this._traceId128BitGenerationEnabled = config.traceId.DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED
     this._propagators = {
       [formats.TEXT_MAP]: new TextMapPropagator(config),
       [formats.HTTP_HEADERS]: new HttpPropagator(config),

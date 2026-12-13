@@ -92,6 +92,7 @@ function setBrowserTags (tags, browserEnvironment, includeParameters) {
 
 class VitestPlugin extends CiPlugin {
   static id = 'vitest'
+  static testManagementModule = 'vitest'
 
   constructor (...args) {
     super(...args)

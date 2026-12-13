@@ -39,10 +39,12 @@ describe('OpenFeature Exposures Writer transport', () => {
   ]) {
     it(`gates Remote Configuration exposure sends on Agent capability: ${name}`, async () => {
       const config = {
-        url: new URL('http://localhost:8126/agent-prefix/'),
-        site: 'datadoghq.com',
+        agent: {
+          DD_TRACE_AGENT_URL: new URL('http://localhost:8126/agent-prefix/'),
+          DD_SITE: 'datadoghq.com',
+        },
         DD_API_KEY: 'test-api-key',
-        service: 'test-service',
+        resource: { DD_SERVICE: 'test-service' },
         featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'remote_config' },
       }
       const infoRequest = nock('http://localhost:8126').get('/agent-prefix/info').reply(status, info)
@@ -99,10 +101,12 @@ describe('OpenFeature Exposures Writer transport', () => {
 
   it('should use local EVP when allowed headers omit the Agent-consumed routing header', async () => {
     const config = {
-      url: new URL('http://localhost:8126'),
-      site: 'datadoghq.com',
+      agent: {
+        DD_SITE: 'datadoghq.com',
+        DD_TRACE_AGENT_URL: new URL('http://localhost:8126'),
+      },
       DD_API_KEY: 'test-api-key',
-      service: 'test-service',
+      resource: { DD_SERVICE: 'test-service' },
       featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless' },
     }
     const infoRequest = nock('http://localhost:8126')
@@ -165,10 +169,12 @@ describe('OpenFeature Exposures Writer transport', () => {
 
   it('should retry direct after a local EVP 405 response', async () => {
     const config = {
-      url: new URL('http://localhost:8126'),
-      site: 'datadoghq.com',
+      agent: {
+        DD_SITE: 'datadoghq.com',
+        DD_TRACE_AGENT_URL: new URL('http://localhost:8126'),
+      },
       DD_API_KEY: 'test-api-key',
-      service: 'test-service',
+      resource: { DD_SERVICE: 'test-service' },
       featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless' },
     }
     const infoRequest = nock('http://localhost:8126')
@@ -232,10 +238,12 @@ describe('OpenFeature Exposures Writer transport', () => {
 
   it('should send direct when no local receiver is listening', async () => {
     const config = {
-      url: new URL('http://127.0.0.1:9'),
-      site: 'datadoghq.com',
+      agent: {
+        DD_SITE: 'datadoghq.com',
+        DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:9'),
+      },
       DD_API_KEY: 'test-api-key',
-      service: 'test-service',
+      resource: { DD_SERVICE: 'test-service' },
       featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless' },
     }
     const infoRequest = nock('http://127.0.0.1:9')
@@ -293,14 +301,16 @@ describe('OpenFeature Exposures Writer transport', () => {
 
   it('discovers the prefixed Agent despite cached root info, without leaking the API key locally', async () => {
     const config = {
-      url: new URL('http://localhost:8126/agent-prefix/'),
-      site: 'datadoghq.com',
+      agent: {
+        DD_TRACE_AGENT_URL: new URL('http://localhost:8126/agent-prefix/'),
+        DD_SITE: 'datadoghq.com',
+      },
       DD_API_KEY: 'test-api-key',
-      service: 'test-service',
+      resource: { DD_SERVICE: 'test-service' },
       featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless' },
     }
     const rootInfo = nock('http://localhost:8126').get('/info').reply(200, { endpoints: [] })
-    await fetchInfo(config.url)
+    await fetchInfo(config.agent.DD_TRACE_AGENT_URL)
     rootInfo.done()
     const infoRequest = nock('http://localhost:8126')
       .get('/agent-prefix/info')
@@ -349,10 +359,12 @@ describe('OpenFeature Exposures Writer transport', () => {
   for (const hasCredentials of [true, false]) {
     it(`keeps local delivery after the real request buffer fills (credentials=${hasCredentials})`, async () => {
       const config = {
-        url: new URL('http://localhost:8126'),
-        site: 'datadoghq.com',
+        agent: {
+          DD_TRACE_AGENT_URL: new URL('http://localhost:8126'),
+          DD_SITE: 'datadoghq.com',
+        },
         DD_API_KEY: hasCredentials ? 'test-api-key' : undefined,
-        service: 'test-service',
+        resource: { DD_SERVICE: 'test-service' },
         featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless' },
       }
       const infoRequest = nock('http://localhost:8126').get('/info').reply(200, {
@@ -383,7 +395,7 @@ describe('OpenFeature Exposures Writer transport', () => {
       const busy = nock('http://localhost:8126').post('/busy').reply(202)
       // Reserve the real sender's entire shared budget before any HTTP response can release it.
       const drained = sendRequest(Buffer.alloc(64 * 1024 * 1024), {
-        url: config.url,
+        url: config.agent.DD_TRACE_AGENT_URL,
         path: '/busy',
         method: 'POST',
         retry: false,
@@ -421,10 +433,12 @@ describe('OpenFeature Exposures Writer transport', () => {
 
   it('does not follow a direct-intake redirect or forward credentials to its target', async () => {
     const config = {
-      url: new URL('http://127.0.0.1:9'),
-      site: 'datadoghq.com',
+      agent: {
+        DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:9'),
+        DD_SITE: 'datadoghq.com',
+      },
       DD_API_KEY: 'test-api-key',
-      service: 'test-service',
+      resource: { DD_SERVICE: 'test-service' },
       featureFlags: { DD_FEATURE_FLAGS_CONFIGURATION_SOURCE: 'agentless' },
     }
     const infoRequest = nock('http://127.0.0.1:9')
