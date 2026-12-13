@@ -94,10 +94,14 @@ function load ({ path }) {
     if (original === undefined) reportPackage(filename, details.basedir)
 
     const { name } = details
-    const normalized = filename.replaceAll('\\', '/')
-    const target = rewriteTargets.has(name) ? getRewriteTarget(normalized) : undefined
+    const canRewrite = rewriteTargets.has(name)
+    const canHook = original === undefined && hookedPackages.has(name)
+    if (!canRewrite && !canHook) return
+
+    const normalized = process.platform === 'win32' ? filename.replaceAll('\\', '/') : filename
+    const target = canRewrite ? getRewriteTarget(normalized) : undefined
     // The original of a facade only needs rewriting; the facade connects its hooks.
-    const hooked = original === undefined && hookedPackages.has(name) ? getHookedPackage(filename, details) : undefined
+    const hooked = canHook ? getHookedPackage(filename, details) : undefined
     const instrumented = hooked !== undefined && isInstrumented(hooked)
     if (!target && !instrumented) return
 
@@ -112,8 +116,10 @@ function load ({ path }) {
         const contents = target ? rewrite(source, filename, format, target) : source
         return { contents: commonjs.wrap(/** @type {string} */ (contents), { package: name, path, version, baseDir }) }
       }
-      // import-in-the-middle only applies a hook to an internal file of a package with `esmFirst`.
-      if ((entry || hooks[name].esmFirst === true) && !iitmExclusionRegExp.test(normalized)) {
+      // Match the package and file, never a parent directory such as "middleware-service".
+      // The hook path for an entry point omits its filename, which can itself be excluded.
+      const modulePath = entry ? `${name}/${details.path.replaceAll('\\', '/')}` : path
+      if ((entry || hooks[name].esmFirst === true) && !iitmExclusionRegExp.test(modulePath)) {
         // The original loads separately and is rewritten then.
         const facade = createFacade(filename, source, name, entry)
         if (facade) return { contents: facade }
