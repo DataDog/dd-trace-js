@@ -106,6 +106,11 @@ instrumentation hooks:
 
 Hooks for files outside `node_modules`, such as the AWS Lambda handler, are not applied on these Bun releases.
 
+**Using multiple Bun plugins:** If two `onLoad` plugins transform the same file, Bun uses the first one
+that returns source code and skips the rest for that file. To let another plugin handle a dependency,
+exclude it from Datadog instrumentation (for example, `DD_TRACE_DISABLED_INSTRUMENTATIONS=pino`).
+Disabling tracing alone does not prevent `dd-trace` from transforming the file.
+
 With `dd-trace/bun/register`, initialize the tracer before those dependencies load. If your entry point imports
 them statically, prefer `bun --preload dd-trace/bun`. Put it before other preloads that import Node.js builtins:
 Bun does not update named ESM exports on builtin modules that have already been imported.
