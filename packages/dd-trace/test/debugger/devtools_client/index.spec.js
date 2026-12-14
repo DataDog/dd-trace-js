@@ -49,7 +49,7 @@ describe('onPause', function () {
    */
   /** @type {MockSession} */
   let session
-  /** @type {sinon.SinonStub} */
+  /** @type {sinon.SinonStub & { drain: sinon.SinonStub }} */
   let send
   /** @type {Function} */
   let onPaused
@@ -109,7 +109,7 @@ describe('onPause', function () {
       '@noCallThru': true,
     }
 
-    send = sinon.stub()
+    send = Object.assign(sinon.stub(), { drain: sinon.stub().resolves() })
     send['@noCallThru'] = true
     sampledProbeIndexes = new Int32Array(installProbeSampler(
       new GuardrailMetrics(GuardrailMetrics.createBuffer()),
@@ -131,7 +131,6 @@ describe('onPause', function () {
       './collector': collector,
       './processor': processor,
     })
-    send.drain = sinon.stub().resolves()
     proxyquire('../../../src/debugger/devtools_client', {
       worker_threads: {
         ...workerThreads,
@@ -155,21 +154,21 @@ describe('onPause', function () {
   })
 
   it('finishes pending captures and uploads before acknowledging shutdown', async () => {
-    let resume
-    let uploaded
-    session.post.withArgs('Debugger.resume').returns(new Promise(resolve => { resume = resolve }))
-    send.drain.returns(new Promise(resolve => { uploaded = resolve }))
+    const resumed = sinon.promise()
+    const uploaded = sinon.promise()
+    session.post.withArgs('Debugger.resume').returns(resumed)
+    send.drain.returns(uploaded)
     const capture = onPaused(event)
     const drain = parentPort.once.firstCall.args[1]()
     sinon.assert.notCalled(send.drain)
-    resume()
+    resumed.resolve({})
     await capture
     await Promise.resolve()
     sinon.assert.calledOnce(send.drain)
     sinon.assert.calledOnce(drainStatuses)
     sinon.assert.notCalled(parentPort.postMessage)
 
-    uploaded()
+    uploaded.resolve(undefined)
     await drain
     sinon.assert.calledOnceWithExactly(parentPort.postMessage, 'drained')
   })

@@ -29,6 +29,11 @@ const log = require('./log')
 require('./remote_config')
 
 /** @typedef {import('node:inspector').Debugger.EvaluateOnCallFrameReturnType} EvaluateOnCallFrameResult */
+/**
+ * V8 reports the hit breakpoints with every pause, even though the protocol marks them as optional.
+ *
+ * @typedef {import('node:inspector').Debugger.PausedEventDataType & { hitBreakpoints: string[] }} PausedEventData
+ */
 
 const templateExpressionSetupCode = 'const $dd_inspectSegment = ' +
   `globalThis[Symbol.for('dd-trace')][${JSON.stringify(INSPECT_SEGMENT_GLOBAL_PROPERTY)}];`
@@ -46,11 +51,12 @@ const threadName = config.parentThreadId === 0 ? 'MainThread' : `WorkerThread:${
 const sampledProbeIndexes = new Int32Array(probeSamplerBuffer)
 const pauseDurations = new PauseDurationHistogram(pauseDurationBuffer)
 const pendingCaptures = new Set()
+const mainThreadPort = /** @type {import('node:worker_threads').MessagePort} */ (parentPort)
 
-parentPort?.once('message', async () => {
+mainThreadPort.once('message', async () => {
   await Promise.all(pendingCaptures)
   await Promise.all([send.drain(), drainStatuses()])
-  parentPort.postMessage('drained')
+  mainThreadPort.postMessage('drained')
 })
 
 session.on('Debugger.paused', async (event) => {
@@ -64,7 +70,7 @@ session.on('Debugger.paused', async (event) => {
 })
 
 // WARNING: The code above the line `await session.post('Debugger.resume')` is highly optimized. Please edit with care!
-/** @param {{ params: import('node:inspector').Debugger.PausedEventDataType }} event - The pause notification. */
+/** @param {{ params: PausedEventData }} event - The pause notification. */
 async function captureSnapshot ({ params }) {
   const start = process.hrtime.bigint()
 
