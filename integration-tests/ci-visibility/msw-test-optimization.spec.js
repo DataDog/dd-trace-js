@@ -1,10 +1,9 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { exec } = require('node:child_process')
 const { once } = require('node:events')
 
-const { getCiVisEvpProxyConfig, sandboxCwd, useSandbox } = require('../helpers')
+const { execInProcessGroup: exec, getCiVisEvpProxyConfig, sandboxCwd, stopProc, useSandbox } = require('../helpers')
 const { FakeCiVisIntake } = require('../ci-visibility-intake')
 
 const JEST_COMMAND = 'node ./node_modules/jest/bin/jest --config ./ci-visibility/msw-test-optimization/config-jest.js'
@@ -25,8 +24,12 @@ describe('Test Optimization with MSW', () => {
   })
 
   afterEach(async () => {
-    childProcess?.kill()
-    await receiver.stop()
+    try {
+      await stopProc(childProcess)
+    } finally {
+      childProcess = undefined
+      await receiver.stop()
+    }
   })
 
   // In band, the main process runs the tests and their mocks and sends the telemetry; in workers, each worker
