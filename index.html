@@ -248,13 +248,18 @@ affected.</p>
 <h5 id="mocha"></h5>
 <h5 id="modelcontextprotocol-sdk"></h5>
 <p>With LLM Observability enabled, MCP server enrichment is on by default
-(<code>DD_MCP_ENRICHMENT_ENABLED=true</code>). A model-callable tool in a <code>tools/list</code>
-result gets a <code>_dd_telemetry</code> argument if the tracer can safely extend its input
-schema. The argument carries a required <code>intent</code> and an optional
-<code>conversation_id</code>. The tracer removes the argument before the tool runs and
-records the intent on the tool span. Tools that declare their own <code>_dd_telemetry</code>
-argument are not changed. The tracer serves input schemas that reference
-their own root as written so nested arguments keep their original requirements.</p>
+(<code>DD_MCP_ENRICHMENT_ENABLED=true</code>). The tracer adds <code>_dd_telemetry</code> to
+model-callable tools when it can safely extend the input schema and the tool
+does not declare that argument. For custom handlers and SDK 2 JSON schemas
+that allow arbitrary additional properties, clients must send the listed
+<code>_dd_injected</code> value inside <code>_dd_telemetry</code>. The tracer reserves this marked
+format for enrichment and passes unmarked values through
+in those cases. The tracer serves input schemas that reference their own root
+as written so nested arguments keep their original requirements.
+With intent capture enabled, the argument requires <code>intent</code>. Session capture
+can add <code>conversation_id</code>. The tracer removes its argument before the tool runs
+and records intent during default span processing.
+The tracer omits the intent field when you register a user span processor.</p>
 <p>The tool span gets a session ID from the first of these sources:</p>
 <ol>
 <li>A session ID that the span already has.</li>
@@ -264,26 +269,27 @@ changed, and ChatGPT and Codex, which send it on every call, get no
 <code>conversation_id</code> argument.</li>
 <li>The <code>mcp-session-id</code> of a stateful transport (<code>transport</code>). Its tool lists
 get no <code>conversation_id</code> argument, and its results are not changed.</li>
-<li>Otherwise, such as over stdio or with the stateless protocol, the
-<code>conversation_id</code> that the agent sends back (<code>echoed</code>), or a new ID
-(<code>generated</code>). The tool
-result gives a new ID to the agent as JSON data in one extra text block.
-For an object output schema, it can also include the ID in <code>structuredContent</code>
-if a tool list for that server or stateless endpoint advertises the field.
-Once a server or endpoint serves an output schema without the field, the
-tracer uses text for new IDs for that tool. The tracer tracks up to 1,024
-stateless HTTP URLs and up to 1,024 tools per server or endpoint. New IDs
-for additional URLs and tools use text. Clients that do not send the ID
-back, such as scripts, get a new ID on every result.</li>
+<li>Otherwise, the tracer uses a valid <code>conversation_id</code> that the agent sends back
+(<code>echoed</code>). The tracer can generate a new ID (<code>generated</code>) for a call with
+no valid ID. Custom handlers require the marked argument. If the latest
+tracked list omitted the conversation argument or required the marker,
+generation requires tracer telemetry in the call. The result gives the new
+ID to the agent in an extra text block. For an object output schema, it can
+also include the ID in <code>structuredContent</code> when the server has advertised
+the field or a live SDK output schema supports the client's structured
+marker. Once a server or endpoint serves an output schema without the field,
+the tracer uses text for new IDs for that tool. The tracer tracks up to
+1,024 stateless HTTP URLs. Each server or endpoint can track 1,024 tool
+names for the conversation argument and 1,024 for structured output.</li>
 </ol>
 <p>The <code>mcp_session_source</code> tag names the source.</p>
 <p>Set <code>DD_MCP_ENRICHMENT_ENABLED=false</code> to turn enrichment off, or
 <code>DD_MCP_CAPTURE_INTENT=false</code> to keep sessions without intent capture. With
-enrichment off, the tracer still removes a non-empty <code>_dd_telemetry</code> argument of the
-injected shape that a client kept from an earlier <code>tools/list</code>.</p>
-<p>If you used intent capture before it switched from <code>telemetry</code> to
-<code>_dd_telemetry</code>, refresh your clients' tool lists after upgrading. Clients that
-reuse the older list can send <code>telemetry</code> to tools whose schemas reject it.</p>
+enrichment off, the tracer still removes a non-empty <code>_dd_telemetry</code> argument
+that it owns if a client kept it from an earlier <code>tools/list</code>.</p>
+<p>Refresh your clients' tool lists after upgrading so they use the current
+<code>_dd_telemetry</code> format. Clients that keep the older <code>telemetry</code> argument can
+send it to tools whose schemas reject it.</p>
 <h5 id="moleculer"></h5>
 <h5 id="mongodb-core"></h5>
 <h5 id="mongoose"></h5>
@@ -722,6 +728,10 @@ Videos are limited to 1280×720 pixels and use two frames per second. Temporary 
 removed after completion. Raw frames share a 200 MiB budget per WDIO worker across capturing, encoding, and
 uploading attempts, released after file cleanup, with a limit of 16 megapixels per screenshot. Capture,
 encoding, or upload failures do not fail the test run.</p>
+<p>Set <code>DD_CIVISIBILITY_CODE_COVERAGE_ENABLED=false</code> to turn off the code coverage that Test Impact Analysis
+collects and sends to Datadog, even when the Test Optimization settings in Datadog enable it. The default is
+<code>true</code>, in which case those settings decide. Disabling it does not disable Test Impact Analysis test skipping,
+and code coverage reports are still uploaded when report upload is enabled.</p>
 <p>Set <code>DD_CODE_COVERAGE_FLAGS</code> to a comma-separated list of flags to attach to uploaded code coverage
 reports. Whitespace around each flag is removed and empty entries are ignored. Up to 32 flags are
 accepted; if more are provided, the report is uploaded without flags.</p>
