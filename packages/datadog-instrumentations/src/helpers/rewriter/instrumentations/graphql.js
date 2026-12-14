@@ -256,7 +256,7 @@ for (const instrumentation of instrumentations) {
 const toolsExecutionFiles = ['cjs/execution/execute.js', 'esm/execution/execute.js']
 const buildExecutionContext = 'FunctionDeclaration[id.name="buildExecutionContext"]'
 for (const [name, files, versionRange] of [
-  ['graphql', graphqlExecutionFiles, '>=0.10'],
+  ['graphql', graphqlExecutionFiles, '>=0.10 <17'],
   ['@graphql-tools/executor', toolsExecutionFiles, '>=0.0.14'],
 ]) {
   for (const filePath of files) {

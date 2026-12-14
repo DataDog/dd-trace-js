@@ -287,8 +287,10 @@ class GraphQLExecutePlugin extends TracingPlugin {
     const nativeArgs = ctx.ddNativeArgs
     if (nativeArgs && activeRootCtx && ctx.ddSubscription === undefined) {
       const preparedResolver = activeRootCtx.preparedArgs?.fieldResolver
-      if (typeof preparedResolver === 'function' && nativeArgs.fieldResolver === preparedResolver &&
-          activeRootCtx.executionKey === undefined) {
+      // GraphQL 17's own execute channel has already traced the operation the rewritten executor now runs.
+      const tracedNatively = activeRootCtx.native === true && activeRootCtx.operation === nativeArgs.operation
+      if (((typeof preparedResolver === 'function' && nativeArgs.fieldResolver === preparedResolver) ||
+          tracedNatively) && activeRootCtx.executionKey === undefined) {
         registerExecutionContext(activeRootCtx, requestStore, ctx.ddExecutionKey)
         ctx.ddSkipped = true
         ctx.currentStore = requestStore

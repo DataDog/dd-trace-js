@@ -76,6 +76,9 @@ class GraphQLNativeExecutePlugin extends GraphQLExecutePlugin {
     resolvePlugin?.enableIfNeeded(schema)
     const rootCtx = ctx.ddRootCtx
     if (rootCtx) {
+      // The channel context never carries the argument object nested executions compare against, and a pending
+      // result runs end() before the operation settles, so keeping it would retain the variables until then.
+      rootCtx.preparedArgs = undefined
       rootCtx.native = true
       rootCtx.resolveChannel = resolvePlugin?._enabled === true
       rootCtx.document = document
