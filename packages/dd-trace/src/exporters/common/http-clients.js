@@ -31,13 +31,22 @@ function captureHttpClients () {
  * @returns {{ request: typeof http.request }}
  */
 function getHttpClient (protocol) {
-  // global-agent routes egress through a proxy by patching these functions, and its patch looks like a mock's. Both
-  // bootstrap() and createGlobalProxyAgent() also replace the global agents, which mocks leave alone, so a replaced
-  // global agent means requests keep going through the patched functions.
   if (protocol === 'https:') {
-    return httpsClient && https.globalAgent === httpsGlobalAgent ? httpsClient : https
+    return httpsClient && !isProxyAgent(https.globalAgent, httpsGlobalAgent) ? httpsClient : https
   }
-  return httpClient && http.globalAgent === httpGlobalAgent ? httpClient : http
+  return httpClient && !isProxyAgent(http.globalAgent, httpGlobalAgent) ? httpClient : http
+}
+
+/**
+ * global-agent routes egress through a proxy by patching the request functions, and its patch looks like a mock's.
+ * Both bootstrap() and createGlobalProxyAgent() also replace the global agents with proxy agents that, unlike the
+ * ordinary agents test setups install, do not extend http.Agent. Mocks leave the global agents alone.
+ *
+ * @param {unknown} agent
+ * @param {unknown} capturedAgent
+ */
+function isProxyAgent (agent, capturedAgent) {
+  return agent !== capturedAgent && !(agent instanceof http.Agent)
 }
 
 module.exports = { captureHttpClients, getHttpClient }

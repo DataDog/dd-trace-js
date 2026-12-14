@@ -68,17 +68,26 @@ describe('Test Optimization requests and HTTP interceptors', () => {
 
   let restoreGlobalAgents
 
-  // global-agent's createGlobalProxyAgent(), which bootstrap() also calls, replaces the global agents along with the
-  // request functions. Only bootstrap() sets globalThis.GLOBAL_AGENT.
-  function installGlobalProxyAgents () {
-    const { globalAgent: httpAgent } = http
-    const { globalAgent: httpsAgent } = https
-    http.globalAgent = new http.Agent()
-    https.globalAgent = new https.Agent()
+  /**
+   * @param {object} httpAgent
+   * @param {object} httpsAgent
+   */
+  function replaceGlobalAgents (httpAgent, httpsAgent) {
+    const { globalAgent: previousHttpAgent } = http
+    const { globalAgent: previousHttpsAgent } = https
+    http.globalAgent = httpAgent
+    https.globalAgent = httpsAgent
     restoreGlobalAgents = () => {
-      http.globalAgent = httpAgent
-      https.globalAgent = httpsAgent
+      http.globalAgent = previousHttpAgent
+      https.globalAgent = previousHttpsAgent
     }
+  }
+
+  // global-agent's createGlobalProxyAgent(), which bootstrap() also calls, replaces the global agents along with the
+  // request functions. Its proxy agents do not extend http.Agent, and only bootstrap() sets globalThis.GLOBAL_AGENT.
+  function installGlobalProxyAgents () {
+    class ProxyAgent {}
+    replaceGlobalAgents(new ProxyAgent(), new ProxyAgent())
   }
 
   afterEach(() => {
@@ -130,6 +139,32 @@ describe('Test Optimization requests and HTTP interceptors', () => {
   it('sends Test Optimization video uploads past HTTP exports replaced after Test Optimization starts', (done) => {
     const options = { url, path: '/upload', method: 'POST', headers: { 'Content-Type': 'video/webm' } }
     videoRequest(Readable.from('video-content'), options, expectDelivered(done))
+  })
+
+  describe('after test setup replaces the global agents with ordinary agents', () => {
+    beforeEach(() => {
+      replaceGlobalAgents(new http.Agent(), new https.Agent())
+    })
+
+    it('sends Test Optimization HTTP requests past HTTP exports replaced after Test Optimization starts', (done) => {
+      const options = { url, path: '/api/v2/citestcycle', method: 'POST', retry: false }
+      exporterRequest(Buffer.from('payload'), options, expectDelivered(done))
+    })
+
+    it('sends Test Optimization HTTPS requests past HTTP exports replaced after Test Optimization starts', (done) => {
+      // The test server only speaks HTTP, so the captured HTTPS client fails the TLS handshake instead of the mock.
+      const options = { url: `https://127.0.0.1:${url.port}`, path: '/api/v2/citestcycle', method: 'POST', retry: false }
+      exporterRequest(Buffer.from('payload'), options, (error) => {
+        try {
+          assert.ok(error)
+          assert.notStrictEqual(error.message, 'Network error')
+          sinon.assert.notCalled(intercepted)
+          done()
+        } catch (assertionError) {
+          done(assertionError)
+        }
+      })
+    })
   })
 
   describe('while global-agent routes HTTP through a proxy', () => {
