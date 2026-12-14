@@ -6,24 +6,17 @@ const path = require('node:path')
 
 const { getValueFromEnvSources } = require('../../../dd-trace/src/config/helper')
 const { createEsmResolver, createEsmWrapper } = require('./bundler-esm-exports')
-const {
-  classify,
-  instrument,
-  packagePathPattern,
-} = require('./bundler-transform')
+const { classify, instrument, packagePathPattern } = require('./bundler-transform')
 const { getGitMetadataBanner } = require('./bundler-utils')
 
-// Relative, absolute and package `imports` specifiers may resolve to an instrumented file, bare specifiers only when
-// they name an instrumented package.
+// Relative paths and package imports can reach a target without naming its package.
 const RESOLVE_ID_PATTERN = new RegExp(String.raw`^(?:[./#]|[A-Za-z]:[/\\])|${packagePathPattern.source}`)
 const NODE_MODULES = '/node_modules/'
 const TRACER_DIRECTORY = `${fs.realpathSync(path.join(__dirname, '..', '..', '..', '..')).replaceAll('\\', '/')}/`
-// Optional dependencies of the tracer, required lazily. They must stay out of the bundle: some are native addons and
-// any of them may be missing at runtime.
+// Keep native addons and missing optional dependencies external so the tracer can load them lazily.
 const OPTIONAL_DEPENDENCY_PATTERN =
   /^(@datadog\/(?:libdatadog(?:-extras)?|native-appsec|native-iast-taint-tracking|native-metrics|pprof|wasm-js-rewriter)|@opentelemetry\/api(?:-logs)?|oxc-parser)(?:\/|$)/
-// Pure JavaScript optional dependencies the application may import too. When installed, they are bundled, so the
-// tracer and the application share one copy that does not need to be deployed next to the bundle.
+// Bundle installed OpenTelemetry APIs so the application and tracer share one copy.
 const BUNDLED_WHEN_INSTALLED = ['@opentelemetry/api', '@opentelemetry/api-logs']
 const mergedFunctions = new WeakSet()
 
@@ -42,23 +35,18 @@ const mergedFunctions = new WeakSet()
  */
 
 /**
- * Creates the hooks instrumenting bundled dependencies that Rollup-compatible bundlers share: Vite on Rollup or
- * Rolldown, and Rolldown on its own.
- *
- * @param {string} name The bundler name, which also reserves the ids of the generated wrappers.
+ * @param {'vite' | 'rolldown'} name
  * @param {BundlerLog} log
  */
 function createRollupHooks (name, log) {
   const injectGitMetadata = getValueFromEnvSources('DD_BUNDLER_INJECT_GIT_METADATA') !== false
   const installed = getInstalledDependencies(log)
-  // Ids starting with this prefix are reserved for the wrappers generated to intercept the exports of ES modules,
-  // followed by the id of the wrapped module.
   const prefix = `\0dd-trace-${name}:`
-  const loadIdPattern = new RegExp(`^\0dd-trace-${name}:`)
+  // Vite can share a plugin across environments. Standalone Rolldown has no environment object.
   /** @type {WeakMap<object, EsmInterception>} */
   const interceptions = new WeakMap()
   const defaultEnvironment = {}
-  /** @type {string|undefined} */
+  /** @type {string | undefined} */
   let gitIntro
 
   if (!injectGitMetadata) log.debug('Skipping git metadata injection (DD_BUNDLER_INJECT_GIT_METADATA=false)')
@@ -91,7 +79,7 @@ function createRollupHooks (name, log) {
     },
 
     load: {
-      filter: { id: loadIdPattern },
+      filter: { id: new RegExp(`^${prefix}`) },
       /**
        * @this {ResolveContext}
        * @param {string} id
@@ -109,7 +97,7 @@ function createRollupHooks (name, log) {
     },
 
     transform: {
-      // Vite versions without hook filters call the handler for every module, which checks the id again.
+      // Older Vite versions ignore filters, so the handler also checks the id.
       filter: { id: packagePathPattern },
       /**
        * @this {TransformContext}
@@ -117,9 +105,8 @@ function createRollupHooks (name, log) {
        * @param {string} id
        */
       handler (code, id) {
-        const result = isInstrumentable(id)
-          ? instrument({ source: code, resourcePath: id, warn: warning => this.warn(warning.message) })
-          : undefined
+        if (!isInstrumentable(id)) return
+        const result = instrument({ source: code, resourcePath: id, warn: warning => this.warn(warning.message) })
         return result && result.code !== code ? { code: result.code, map: result.map ?? null } : undefined
       },
     },
@@ -150,9 +137,8 @@ function isInstrumentable (id) {
 }
 
 /**
- * ES module namespaces are read-only, so hooks cannot replace the exports of ES modules. Importers of ES modules that
- * hooks instrument are redirected to a wrapper module re-exporting them through bindings the hooks can replace.
- * Orchestrion targets are rewritten in place instead. State is kept per environment.
+ * ES module namespaces are read-only. Redirect imports to wrappers that expose replaceable bindings to IITM.
+ * Orchestrion targets are rewritten in place instead.
  */
 class EsmInterception {
   /**
@@ -236,7 +222,7 @@ class EsmInterception {
       warn: warning => context.warn(warning.message),
     })
     if (kind !== 'esm-intercept') return resolved
-    // The wrapper reports the specifier of the first import of the build resolving to the module.
+    // IITM reports the first specifier that resolved to this module in the current build.
     if (!this.#wrappers.has(id)) this.#specifiers.set(id, source)
     return this.#getWrapper(context, id).then(code => {
       if (code === undefined) return resolved
@@ -268,8 +254,6 @@ class EsmInterception {
 }
 
 /**
- * Relative specifiers can only resolve to an instrumented file when imported from an instrumented package.
- *
  * @param {string} source
  * @param {string} importer
  */
@@ -277,7 +261,7 @@ function mayResolveToTarget (source, importer) {
   if (source.charCodeAt(0) === 0 || source.includes('?')) return false
   return source[0] === '.' || source[0] === '#'
     ? isInstrumentable(importer)
-    : packagePathPattern.test(source.replaceAll('\\', '/'))
+    : packagePathPattern.test(source)
 }
 
 /**
@@ -288,7 +272,7 @@ function isBareSpecifier (source) {
 }
 
 /**
- * Resolves the optional dependencies that are bundled when installed the way the bundled tracer would.
+ * Resolve from the tracer's installation, not the build's working directory.
  *
  * @param {BundlerLog} log
  * @returns {Set<string>}
@@ -317,12 +301,10 @@ function isOptionalDependency (id, installed) {
 }
 
 /**
- * @param {string | undefined} id
+ * @param {string} id Module id with forward slashes.
  */
 function isTracerModule (id) {
-  if (id === undefined) return false
-  const normalized = id.replaceAll('\\', '/')
-  return normalized.startsWith(TRACER_DIRECTORY) || normalized.includes('/node_modules/dd-trace/')
+  return id.startsWith(TRACER_DIRECTORY) || id.includes('/node_modules/dd-trace/')
 }
 
 /**
@@ -336,8 +318,10 @@ function mergeExternal (external, installed) {
   if (typeof external === 'function' && mergedFunctions.has(external)) return external
   const user = external === undefined || external === null ? undefined : matchAny(external)
   /** @type {ExternalFunction} */
-  const merged = (id, parentId, isResolved) =>
-    (isOptionalDependency(id, installed) && isTracerModule(parentId)) || Boolean(user?.(id, parentId, isResolved))
+  const merged = (id, parentId, isResolved) => {
+    if (parentId && isOptionalDependency(id, installed) && isTracerModule(parentId.replaceAll('\\', '/'))) return true
+    return Boolean(user?.(id, parentId, isResolved))
+  }
   mergedFunctions.add(merged)
   return merged
 }
@@ -376,4 +360,4 @@ function mergeIgnore (ignore, installed) {
   return merged
 }
 
-module.exports = { EsmInterception, createRollupHooks, isInstrumentable, mergeExternal, mergeIgnore }
+module.exports = { createRollupHooks, mergeExternal, mergeIgnore }

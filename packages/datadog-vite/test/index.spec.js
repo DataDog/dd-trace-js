@@ -764,8 +764,6 @@ describe('datadogVite', () => {
 })
 
 /**
- * Loads the plugin with stubs for the modules required by the shared Rollup-compatible hooks.
- *
  * @param {Record<string, object>} stubs
  * @returns {{ datadogVite: typeof datadogVite }}
  */

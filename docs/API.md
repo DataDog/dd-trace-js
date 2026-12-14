@@ -158,14 +158,6 @@ file does not automatically include the worker; the Datadog esbuild plugin does 
 external to the bundle with its installed package available. If the worker cannot load, `flagevaluation` track EVP events
 are disabled for that provider and a bounded warning is logged; flag evaluations and existing exposure events continue.
 
-By default, the Datadog esbuild, [Rolldown](#rolldown), [Vite](#vite) and webpack plugins inject `DD_GIT_COMMIT_SHA`
-and `DD_GIT_REPOSITORY_URL` for Source Code Integration. Set `DD_BUNDLER_INJECT_GIT_METADATA=false` to skip injection
-when you need stable artifact hashes across commits (for example, content-addressed Lambda deployments).
-The tracer reads these variables when it initializes, so it only sees them when it is bundled and initialized by an
-entry chunk: CommonJS output, or ESM output with `dd-trace` bundled into that entry chunk. Otherwise, such as when it
-is loaded with `--import`, kept external, or split into a shared chunk, set `DD_GIT_COMMIT_SHA` and
-`DD_GIT_REPOSITORY_URL` in the runtime environment instead.
-
 <h3 id="feature-flag-evaluation-telemetry-opt-out">Per-subject Evaluation Telemetry Opt-out</h3>
 
 Enable the context parameter before you first access `tracer.openfeature`:
@@ -623,6 +615,20 @@ also cover the assumed corrected comparison, without changing the SDK's behavior
 
 Configure the integration with `tracer.use('elevenlabs', { llmobs: false })` to disable LLM Observability for it.
 
+<h2 id="bundling">Bundling</h2>
+
+Datadog bundler plugins instrument only the dependencies included in the bundle. External packages can load before
+a bundled tracer starts and miss instrumentation. To instrument them, preload the tracer with
+`--import dd-trace/initialize.mjs` for ESM or `--require dd-trace/init` for CommonJS.
+
+By default, the Datadog esbuild, [Rolldown](#rolldown), [Vite](#vite) and webpack plugins inject `DD_GIT_COMMIT_SHA`
+and `DD_GIT_REPOSITORY_URL` for Source Code Integration. Set `DD_BUNDLER_INJECT_GIT_METADATA=false` to skip injection
+when you need stable artifact hashes across commits (for example, content-addressed Lambda deployments).
+The tracer reads these variables when it initializes, so it only sees them when it is bundled and initialized by an
+entry chunk: CommonJS output, or ESM output with `dd-trace` bundled into that entry chunk. Otherwise, such as when it
+is loaded with `--import`, kept external, or split into a shared chunk, set `DD_GIT_COMMIT_SHA` and
+`DD_GIT_REPOSITORY_URL` in the runtime environment instead.
+
 <h2 id="vite">Vite</h2>
 
 Use the Datadog Vite plugin to instrument CommonJS and ES module dependencies bundled into Node.js SSR or library
@@ -642,9 +648,8 @@ export default defineConfig({
 The plugin does not load the tracer. Import a module that initializes `dd-trace` with `tracer.init()` before other
 application modules.
 
-SSR dependencies stay external by default (`ssr.noExternal` controls bundling). To instrument external packages,
-preload `--import dd-trace/initialize.mjs` for ESM or `--require dd-trace/init` for CommonJS. External packages may
-load before a bundled tracer starts and miss instrumentation.
+Vite keeps SSR dependencies external by default. Use `ssr.noExternal` to bundle them or
+[preload the tracer](#bundling) to instrument them at runtime.
 
 <h3 id="vite-limitations">Limitations</h3>
 
@@ -679,9 +684,7 @@ export default defineConfig({
 Initialize `dd-trace` with `tracer.init()` before loading other application modules. The plugin defaults to
 `platform: 'node'` and does not support other targets. By default, minification preserves function and class names.
 
-External packages are not instrumented by the plugin. To instrument them, preload `--import dd-trace/initialize.mjs`
-for ESM or `--require dd-trace/init` for CommonJS. External packages may load before a bundled tracer starts and miss
-instrumentation.
+If you mark dependencies as `external`, [preload the tracer](#bundling) to instrument them at runtime.
 
 <h3 id="rolldown-limitations">Limitations</h3>
 

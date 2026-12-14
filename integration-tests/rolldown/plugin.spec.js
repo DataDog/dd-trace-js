@@ -17,7 +17,7 @@ describe(`Rolldown plugin with Rolldown ${rolldownVersion}`, function () {
 
   before(function () {
     if (!supportsNode(['rolldown'])) {
-      // Older Node.js release lines may not meet Rolldown's engine requirements.
+      // Older release lines also run this suite on Node.js versions Rolldown does not support.
       this.skip()
     }
   })

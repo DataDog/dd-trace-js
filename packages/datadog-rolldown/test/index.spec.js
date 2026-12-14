@@ -71,6 +71,9 @@ describe('datadogRolldown', () => {
     const { transform } = loadPlugin({ './bundler-transform': { instrument } }).datadogRolldown()
     const context = { warn: sinon.spy() }
 
+    assert.match(appModule, transform.filter.id)
+    assert.match(String.raw`C:\app\node_modules\@apollo\server\dist\index.js`, transform.filter.id)
+    assert.doesNotMatch(String.raw`C:\app\node_modules\express-extra\index.js`, transform.filter.id)
     assert.deepStrictEqual(transform.handler.call(context, source, appModule), rewritten)
     assert.equal(transform.handler.call(context, source, tracerModule), undefined)
     sinon.assert.calledOnceWithMatch(instrument, { resourcePath: appModule })
@@ -97,8 +100,6 @@ describe('datadogRolldown', () => {
 })
 
 /**
- * Loads the plugin with stubs for the modules required by the shared Rollup-compatible hooks.
- *
  * @param {Record<string, object>} stubs
  * @returns {{ datadogRolldown: typeof datadogRolldown }}
  */

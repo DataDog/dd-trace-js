@@ -546,12 +546,13 @@ import ddTraceBundlerDc from ${JSON.stringify(dcModule)}
  */
 function createPackagePathPattern () {
   const builtins = new Set(Module.builtinModules)
+  const separator = String.raw`[/\\]`
   const names = []
   for (const name of targetPackages) {
-    if (!name.startsWith('.') && !builtins.has(name)) names.push(escapeRegExp(name))
+    if (!name.startsWith('.') && !builtins.has(name)) names.push(escapeRegExp(name).replaceAll('/', separator))
   }
   names.sort()
-  return new RegExp(`(?:^|/)(?:${names.join('|')})(?:/|$)`)
+  return new RegExp(`(?:^|${separator})(?:${names.join('|')})(?:${separator}|$)`)
 }
 
 /**
