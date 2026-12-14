@@ -63,6 +63,10 @@ const newTestsWithDynamicNames = new Set()
 const attemptToFixExecutions = new Map()
 const workerProcesses = new WeakSet()
 const mainProcessSetupStates = new WeakMap()
+const mainProcessReporterContexts = new WeakSet()
+const noWorkerInitContexts = new WeakSet()
+const testImpactAnalysisDisabledByContext = new WeakMap()
+const datadogConfiguredRetryByConfig = new WeakMap()
 const coverageWrappedProviders = new WeakSet()
 const finishWrappedContexts = new WeakSet()
 const finishedSessionContexts = new WeakSet()
@@ -95,7 +99,6 @@ let requestErrorTags = {}
 let isSessionStarted = false
 let isTestImpactAnalysisDisabled = false
 let isVitestNoWorkerInitActive = false
-let isVitestBrowserModeActive = false
 let vitestPool = null
 let isMessagePortWrapped = false
 let skippableSuites = []
@@ -717,6 +720,7 @@ async function runMainProcessSetup (
   testSpecifications,
   shouldInstallNoWorkerInit,
   shouldInstallBrowserReporter,
+  shouldInstallVmReporter,
   disableTestImpactAnalysis
 ) {
   if (!testSessionFinishCh.hasSubscribers) {
@@ -725,9 +729,18 @@ async function runMainProcessSetup (
 
   resetSuiteSkippingRunState()
   resetEfdSuiteTracker()
-  isVitestBrowserModeActive ||= shouldInstallBrowserReporter
+  if (shouldInstallNoWorkerInit) {
+    noWorkerInitContexts.add(ctx)
+  } else {
+    noWorkerInitContexts.delete(ctx)
+  }
+  if (shouldInstallBrowserReporter || shouldInstallVmReporter) {
+    mainProcessReporterContexts.add(ctx)
+  }
+  const isMainProcessReporterActive = mainProcessReporterContexts.has(ctx)
   isTestImpactAnalysisDisabled =
-    disableTestImpactAnalysis || shouldInstallNoWorkerInit || isVitestBrowserModeActive
+    disableTestImpactAnalysis || shouldInstallNoWorkerInit || isMainProcessReporterActive
+  testImpactAnalysisDisabledByContext.set(ctx, isTestImpactAnalysisDisabled)
   let repositoryRoot = process.cwd()
   let testSessionConfiguration
   let testFilepaths
@@ -754,7 +767,7 @@ async function runMainProcessSetup (
     } = await getChannelPromise(libraryConfigurationCh, {
       frameworkVersion,
       disableTestImpactAnalysis: isTestImpactAnalysisDisabled,
-      isVitestNoWorkerInitActive: shouldInstallNoWorkerInit || isVitestBrowserModeActive,
+      isVitestNoWorkerInitActive: shouldInstallNoWorkerInit || isMainProcessReporterActive,
     })
     requestErrorTags = receivedRequestErrorTags
     if (err) {
@@ -940,10 +953,16 @@ async function runMainProcessSetup (
     }
   }
 
-  if (shouldInstallNoWorkerInit || shouldInstallBrowserReporter) {
+  if (shouldInstallNoWorkerInit || shouldInstallBrowserReporter || shouldInstallVmReporter) {
+    const defaultPool = safeConfig(ctx)?.pool
     const reporterTestSpecifications = shouldInstallNoWorkerInit
       ? testSpecifications
-      : getBrowserTestSpecifications(testSpecifications)
+      : getMainProcessReporterTestSpecifications(testSpecifications, defaultPool, shouldInstallVmReporter)
+    const shouldReportTestModule = shouldInstallNoWorkerInit
+      ? undefined
+      : (shouldInstallVmReporter
+          ? createMainProcessReporterModuleFilter(reporterTestSpecifications, defaultPool)
+          : isBrowserTestModule)
     activeNoWorkerInitState = getNoWorkerInitState()
     noWorkerInit.configure(ctx, frameworkVersion, reporterTestSpecifications, {
       knownTests,
@@ -957,7 +976,7 @@ async function runMainProcessSetup (
       testSessionConfiguration,
     }, {
       reserveEarlyFlakeDetectionSuite,
-      shouldReportTestModule: shouldInstallBrowserReporter ? isBrowserTestModule : undefined,
+      shouldReportTestModule,
       state: activeNoWorkerInitState,
     })
   }
@@ -984,6 +1003,41 @@ function getNoWorkerInitState () {
   }
 }
 
+/**
+ * Captures the Vitest context object identities whose replacement requires reapplying main-process setup.
+ *
+ * @param {object} ctx
+ * @returns {unknown[]}
+ */
+function getMainProcessSetupRefs (ctx) {
+  return [
+    ctx?.reporters,
+    safeConfig(ctx),
+    ctx?.projects,
+    safeConfig(safeWorkspaceProject(ctx)),
+  ]
+}
+
+/**
+ * Returns whether two main-process setup reference snapshots contain the same object identities.
+ *
+ * @param {unknown[]|undefined} previousRefs
+ * @param {unknown[]} nextRefs
+ */
+function haveSameMainProcessSetupRefs (previousRefs, nextRefs) {
+  if (!Array.isArray(previousRefs) || previousRefs.length !== nextRefs.length) {
+    return false
+  }
+
+  for (let index = 0; index < previousRefs.length; index++) {
+    if (previousRefs[index] !== nextRefs[index]) {
+      return false
+    }
+  }
+
+  return true
+}
+
 function ensureMainProcessSetup (
   ctx,
   frameworkVersion,
@@ -993,22 +1047,47 @@ function ensureMainProcessSetup (
 ) {
   const shouldInstallNoWorkerInit = shouldUseNoWorkerInit(ctx, frameworkVersion, testSpecifications)
   const shouldInstallBrowserReporter = shouldUseBrowserReporter(frameworkVersion, testSpecifications)
-  const shouldInstallMainReporter = shouldInstallNoWorkerInit || shouldInstallBrowserReporter
+  const shouldInstallVmReporter = shouldUseVmReporter(ctx, frameworkVersion, testSpecifications)
+  const shouldInstallMainReporter =
+    shouldInstallNoWorkerInit || shouldInstallBrowserReporter || shouldInstallVmReporter
   const disableTestImpactAnalysis =
     forceDisableTestImpactAnalysis ||
     safeConfig(ctx)?.watch === true ||
     hasOnlyTypecheckTestSpecifications(testSpecifications)
   const specificationsKey = getTestSpecificationsKey(testSpecifications)
+  const setupRefs = getMainProcessSetupRefs(ctx)
   let setupState = mainProcessSetupStates.get(ctx)
+  if (
+    !shouldDeactivateOnFallback &&
+    activeRunFilesContexts.has(ctx) &&
+    setupState?.shouldInstallMainReporter &&
+    !setupState.shouldInstallNoWorkerInit
+  ) {
+    return setupState.setupPromise
+  }
   if (shouldDeactivateOnFallback && setupState?.shouldInstallMainReporter && !shouldInstallMainReporter) {
     noWorkerInit.deactivate(ctx)
   }
+  const isSetupInvalidated = shouldInstallMainReporter &&
+    Boolean(noWorkerInit.isMainProcessSetupInvalidated?.(
+      ctx,
+      shouldInstallNoWorkerInit
+        ? testSpecifications
+        : getMainProcessReporterTestSpecifications(
+          testSpecifications,
+          safeConfig(ctx)?.pool,
+          shouldInstallVmReporter
+        )
+    ))
   if (
     !setupState ||
     setupState.specificationsKey !== specificationsKey ||
     setupState.shouldInstallNoWorkerInit !== shouldInstallNoWorkerInit ||
     setupState.shouldInstallBrowserReporter !== shouldInstallBrowserReporter ||
-    setupState.disableTestImpactAnalysis !== disableTestImpactAnalysis
+    setupState.shouldInstallVmReporter !== shouldInstallVmReporter ||
+    setupState.disableTestImpactAnalysis !== disableTestImpactAnalysis ||
+    !haveSameMainProcessSetupRefs(setupState.setupRefs, setupRefs) ||
+    isSetupInvalidated
   ) {
     setupState = {
       setupPromise: runMainProcessSetup(
@@ -1017,12 +1096,15 @@ function ensureMainProcessSetup (
         testSpecifications,
         shouldInstallNoWorkerInit,
         shouldInstallBrowserReporter,
+        shouldInstallVmReporter,
         disableTestImpactAnalysis
       ),
       disableTestImpactAnalysis,
+      setupRefs,
       shouldInstallBrowserReporter,
       shouldInstallMainReporter,
       shouldInstallNoWorkerInit,
+      shouldInstallVmReporter,
       specificationsKey,
     }
     mainProcessSetupStates.set(ctx, setupState)
@@ -1043,6 +1125,32 @@ function shouldUseBrowserReporter (frameworkVersion, testSpecifications) {
     testSpecifications.some(isBrowserTestSpecification)
 }
 
+/**
+ * Returns whether Vitest selected VM pool specifications that require main-process reporting.
+ *
+ * @param {object} ctx
+ * @param {string} frameworkVersion
+ * @param {unknown} testSpecifications
+ */
+function shouldUseVmReporter (ctx, frameworkVersion, testSpecifications) {
+  if (!testSessionFinishCh.hasSubscribers || !Array.isArray(testSpecifications)) {
+    return false
+  }
+
+  const defaultPool = safeConfig(ctx)?.pool
+  if (!testSpecifications.some(testSpecification => isVmTestSpecification(testSpecification, defaultPool))) {
+    return false
+  }
+
+  // VM pools are explicitly unsupported on Vitest <4.0.0.
+  if (!noWorkerInit.isVmPoolSupportedVersion(frameworkVersion)) {
+    noWorkerInit.warnUnsupportedVmPoolVersion(frameworkVersion)
+    return false
+  }
+
+  return true
+}
+
 function configureFlakyTestRetries (ctx, testSpecifications, frameworkVersion) {
   if (!isFlakyTestRetriesEnabled || (!isDynamicAtrEnabled && flakyTestRetriesCount <= 0)) return
 
@@ -1057,7 +1165,9 @@ function configureFlakyTestRetries (ctx, testSpecifications, frameworkVersion) {
   let includesUnnamedProject = false
   const projectNames = []
   for (const { config, projectName } of getVitestProjectConfigs(ctx, testSpecifications)) {
-    if (!config.retry || config.retry.__ddTestOptAtr) {
+    const isDatadogConfiguredRetry = Boolean(config.retry?.__ddTestOptAtr) ||
+      (datadogConfiguredRetryByConfig.has(config) && datadogConfiguredRetryByConfig.get(config) === config.retry)
+    if (!config.retry || isDatadogConfiguredRetry) {
       // Tag retries are resolved during declaration, after the callback's own options were captured.
       if (config.tags) {
         config.tags = config.tags.map(tag => tag.retry === undefined
@@ -1067,8 +1177,13 @@ function configureFlakyTestRetries (ctx, testSpecifications, frameworkVersion) {
               meta: { ...tag.meta, __ddTestOptHasFrameworkRetry: true },
             })
       }
-      // The serializable marker survives task inheritance and setup refreshes, unlike numeric retry counts.
+      // The serializable marker survives task inheritance across workers; track numeric retry counts locally.
       config.retry = usesRetryMarker ? { count: retryCount, __ddTestOptAtr: true } : retryCount
+      if (usesRetryMarker) {
+        datadogConfiguredRetryByConfig.delete(config)
+      } else {
+        datadogConfiguredRetryByConfig.set(config, config.retry)
+      }
       configured = true
       if (projectName) {
         projectNames.push(projectName)
@@ -1275,7 +1390,7 @@ function getFinishWrapper (exitOrClose) {
       hasForcedToRunSuites,
       requestErrorTags,
       vitestPool,
-      isVitestNoWorkerInitActive: isVitestNoWorkerInitActive || isVitestBrowserModeActive,
+      isVitestNoWorkerInitActive: noWorkerInitContexts.has(this) || mainProcessReporterContexts.has(this),
     })
 
     const shouldLogAllTestsSkippedMessage = areAllSuitesSkipped && !hasLoggedAllTestsSkippedMessage
@@ -1357,7 +1472,7 @@ function getTestSpecificationPool (testSpecification) {
   const options = getTestSpecificationOptions(testSpecification)
   const project = getTestSpecificationProject(testSpecification)
   const filePool = Array.isArray(testSpecification) ? testSpecification[1]?.pool : undefined
-  return options?.pool || filePool || project?.config?.pool || project?.serializedConfig?.pool ||
+  return options?.pool || filePool || safeConfig(project)?.pool || project?.serializedConfig?.pool ||
     project?.pool || testSpecification?.pool
 }
 
@@ -1380,16 +1495,117 @@ function isBrowserTestSpecification (testSpecification) {
     isBrowserProject(getTestSpecificationProject(testSpecification))
 }
 
-function getBrowserTestSpecifications (testSpecifications) {
+/**
+ * Returns whether a Vitest specification executes in a VM pool (`vmForks` or `vmThreads`).
+ *
+ * @param {object} testSpecification
+ * @param {string|undefined} defaultPool
+ */
+function isVmTestSpecification (testSpecification, defaultPool) {
+  if (isBrowserTestSpecification(testSpecification) || testSpecification?.meta?.typecheck === true) {
+    return false
+  }
+
+  return noWorkerInit.isVmPool(getTestSpecificationPool(testSpecification) || defaultPool)
+}
+
+/**
+ * Filters Vitest specifications to those that must be reported by the main-process reporter.
+ *
+ * @param {object[]|undefined} testSpecifications
+ * @param {string|undefined} defaultPool
+ * @param {boolean} includeVmSpecs
+ */
+function getMainProcessReporterTestSpecifications (testSpecifications, defaultPool, includeVmSpecs = true) {
   if (!Array.isArray(testSpecifications)) return testSpecifications
 
-  return testSpecifications.filter(isBrowserTestSpecification)
+  return testSpecifications.filter(testSpecification =>
+    isBrowserTestSpecification(testSpecification) ||
+    (includeVmSpecs && isVmTestSpecification(testSpecification, defaultPool))
+  )
 }
 
 function isBrowserTestModule (testModule) {
   return testModule?.task?.pool === 'browser' ||
     testModule?.pool === 'browser' ||
     isBrowserProject(testModule?.project)
+}
+
+/**
+ * Builds the module key used to match VM test specifications against reported test modules.
+ *
+ * @param {object} testSpecification
+ */
+function getVmSpecificationModuleKey (testSpecification) {
+  const testFile = Array.isArray(testSpecification) ? testSpecification[1] : testSpecification
+  const filepath = testFile?.moduleId || testFile?.filepath || testFile
+  if (typeof filepath !== 'string') return
+
+  const projectName = getProjectName(getTestSpecificationProject(testSpecification)) || ''
+  return `${projectName}\0${filepath.replaceAll('\\', '/')}`
+}
+
+/**
+ * Builds the module key used to match a reported test module against VM specifications.
+ *
+ * @param {object|undefined} testModule
+ */
+function getTestModuleKey (testModule) {
+  const filepath = testModule?.moduleId || testModule?.task?.filepath || testModule?.filepath
+  if (typeof filepath !== 'string') return
+
+  const projectName = normalizeProjectName(
+    testModule?.projectName ||
+    getProjectName(testModule?.project) ||
+    testModule?.task?.projectName ||
+    testModule?.task?.file?.projectName
+  ) || ''
+  return `${projectName}\0${filepath.replaceAll('\\', '/')}`
+}
+
+/**
+ * Builds the module filter used when the main-process reporter handles only browser and VM specs.
+ *
+ * @param {object[]|undefined} reporterTestSpecifications
+ * @param {string|undefined} defaultPool
+ */
+function createMainProcessReporterModuleFilter (reporterTestSpecifications, defaultPool) {
+  const vmSpecTaskIds = new Set()
+  const vmSpecKeys = new Set()
+  if (Array.isArray(reporterTestSpecifications)) {
+    for (const testSpecification of reporterTestSpecifications) {
+      if (!isVmTestSpecification(testSpecification, defaultPool)) continue
+
+      if (testSpecification?.taskId) {
+        vmSpecTaskIds.add(testSpecification.taskId)
+      }
+      const key = getVmSpecificationModuleKey(testSpecification)
+      if (key) {
+        vmSpecKeys.add(key)
+      }
+    }
+  }
+
+  return function shouldReportMainProcessTestModule (testModule) {
+    if (isBrowserTestModule(testModule)) return true
+    if (
+      testModule?.task?.pool === 'typescript' ||
+      testModule?.pool === 'typescript' ||
+      testModule?.task?.meta?.typecheck === true ||
+      testModule?.meta?.typecheck === true
+    ) {
+      return false
+    }
+    if (noWorkerInit.isVmPool(testModule?.task?.pool) || noWorkerInit.isVmPool(testModule?.pool)) {
+      return true
+    }
+
+    const taskId = testModule?.id || testModule?.task?.id
+    if (taskId && vmSpecTaskIds.has(taskId)) return true
+
+    const moduleKey = getTestModuleKey(testModule)
+    return !!moduleKey && vmSpecKeys.has(moduleKey)
+  }
 }
 
 function hasVitestWorkerPoolTestSpecification (testSpecifications) {
@@ -1418,10 +1634,14 @@ function shouldMarkVitestWorkerEnv (pool, testSpecifications, shouldSkipWorkerIn
 function markVitestWorkerEnv (ctx, testSpecifications, shouldSkipWorkerInit = false) {
   const config = ctx?.config
   isVitestNoWorkerInitActive = shouldSkipWorkerInit
-  if (!config || !shouldMarkVitestWorkerEnv(config.pool, testSpecifications, shouldSkipWorkerInit)) {
+  if (!config) return
+
+  const shouldRestoreWorkerEnv = !shouldSkipWorkerInit &&
+    config.env?.DD_TEST_OPT_VITEST_NO_WORKER_INIT_ACTIVE === '1'
+  if (!shouldRestoreWorkerEnv && !shouldMarkVitestWorkerEnv(config.pool, testSpecifications, shouldSkipWorkerInit)) {
     return
   }
-  config.env = getVitestWorkerEnv(config.env, shouldSkipWorkerInit)
+  config.env = getVitestWorkerEnv(config.env, shouldSkipWorkerInit, config)
 }
 
 /**
@@ -1750,7 +1970,13 @@ function reportTypecheckTest (task, testSuiteAbsolutePath, providedContext) {
   updateTypecheckTaskResultForTestManagement(task, status, { isAttemptToFix, isDisabled, isQuarantined })
 }
 
-async function reportTypecheckFile (file, sessionConfiguration, frameworkVersion, providedContext) {
+async function reportTypecheckFile (
+  file,
+  sessionConfiguration,
+  frameworkVersion,
+  providedContext,
+  disableTestImpactAnalysis = isTestImpactAnalysisDisabled
+) {
   const testSuiteAbsolutePath = file.filepath
   const testSuiteCtx = {
     testSuiteAbsolutePath,
@@ -1760,7 +1986,7 @@ async function reportTypecheckFile (file, sessionConfiguration, frameworkVersion
     testCommand: sessionConfiguration.testCommand,
     repositoryRoot: sessionConfiguration.repositoryRoot,
     codeOwnersEntries: sessionConfiguration.codeOwnersEntries,
-    disableTestImpactAnalysis: isTestImpactAnalysisDisabled,
+    disableTestImpactAnalysis,
   }
   testSuiteStartCh.runStores(testSuiteCtx, () => {})
 
@@ -1804,11 +2030,15 @@ async function reportTypecheckResults (result, frameworkVersion, ctx, typechecke
     ? await getChannelPromise(testSessionConfigurationCh, { frameworkVersion }) || {}
     : {}
 
+  const disableTestImpactAnalysis = testImpactAnalysisDisabledByContext.has(ctx)
+    ? testImpactAnalysisDisabledByContext.get(ctx)
+    : isTestImpactAnalysisDisabled
   await Promise.all(files.map(file => reportTypecheckFile(
     file,
     sessionConfiguration,
     frameworkVersion,
-    providedContext
+    providedContext,
+    disableTestImpactAnalysis
   )))
   if (updateTypecheckResult(result)) {
     clearTypecheckerExitCode(typechecker)
@@ -1940,14 +2170,17 @@ function isVitestTinypoolOptions (options) {
 function markVitestTinypoolOptions (options) {
   if (!isVitestTinypoolOptions(options)) return
 
-  options.env = getVitestWorkerEnv(options.env, isVitestNoWorkerInitActive)
+  options.env = getVitestWorkerEnv(options.env, isVitestNoWorkerInitActive, options)
+  if (isVitestNoWorkerInitActive && Array.isArray(options.execArgv)) {
+    options.execArgv = noWorkerInit.filterWorkerExecArgv(options.execArgv)
+  }
 }
 
-function getVitestWorkerEnv (env = {}, shouldSkipWorkerInit = false) {
+function getVitestWorkerEnv (env = {}, shouldSkipWorkerInit = false, scope) {
   return noWorkerInit.configureWorkerEnv({
     ...env,
     DD_VITEST_WORKER: '1',
-  }, shouldSkipWorkerInit)
+  }, shouldSkipWorkerInit, scope)
 }
 
 function wrapTinyPoolRun (TinyPool) {
@@ -2121,6 +2354,24 @@ function getStartVitestWrapper (cliApiPackage, frameworkVersion) {
   return cliApiPackage
 }
 
+/**
+ * Configures worker environment and execArgv before Vitest starts a forks or threads pool worker.
+ *
+ * @param {{ env?: Record<string, string>, execArgv?: string[], name?: string }} poolWorker
+ * @param {string} frameworkVersion
+ */
+function configurePoolWorkerStartup (poolWorker, frameworkVersion) {
+  // VM pool support is gated to Vitest >=4.0.0; Vitest 3 VM pools are explicitly unsupported.
+  const shouldSkipWorkerInit = isVitestNoWorkerInitActive ||
+    (testSessionFinishCh.hasSubscribers &&
+      noWorkerInit.isVmPoolSupportedVersion(frameworkVersion) &&
+      noWorkerInit.isVmPool(poolWorker?.name))
+  poolWorker.env = getVitestWorkerEnv(poolWorker.env, shouldSkipWorkerInit, poolWorker)
+  if (shouldSkipWorkerInit && Array.isArray(poolWorker.execArgv)) {
+    poolWorker.execArgv = noWorkerInit.filterWorkerExecArgv(poolWorker.execArgv)
+  }
+}
+
 function wrapVitestInternals (vitestPackage, frameworkVersion) {
   const vitest = getVitestExport(vitestPackage)
   if (vitest) {
@@ -2132,7 +2383,7 @@ function wrapVitestInternals (vitestPackage, frameworkVersion) {
     // function is async
     shimmer.wrap(forksPoolWorker.value.prototype, 'start', start => function (...args) {
       vitestPool = 'child_process'
-      this.env = getVitestWorkerEnv(this.env, isVitestNoWorkerInitActive)
+      configurePoolWorkerStartup(this, frameworkVersion)
 
       return start.apply(this, args)
     })
@@ -2144,7 +2395,7 @@ function wrapVitestInternals (vitestPackage, frameworkVersion) {
     // function is async
     shimmer.wrap(threadsPoolWorker.value.prototype, 'start', start => function (...args) {
       vitestPool = 'worker_threads'
-      this.env = getVitestWorkerEnv(this.env, isVitestNoWorkerInitActive)
+      configurePoolWorkerStartup(this, frameworkVersion)
       return start.apply(this, args)
     })
     shimmer.wrap(threadsPoolWorker.value.prototype, 'on', getWrappedOn)

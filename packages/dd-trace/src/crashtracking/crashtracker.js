@@ -37,7 +37,7 @@ function getAgentlessReceiverEnvironment (config) {
     throw new Error('DD_API_KEY is required for agentless crash tracking')
   }
 
-  const site = config.site.toLowerCase()
+  const site = config.agent.DD_SITE.toLowerCase()
   const telemetryUrl = getAgentlessTelemetryUrl(site).origin
 
   const environment = /** @type {Array<[string, string]>} */ ([

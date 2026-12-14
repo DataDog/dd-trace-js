@@ -1,0 +1,37 @@
+{
+  "request": {
+    "method": "POST",
+    "url": "https://api.openai.com/v1/chat/completions",
+    "headers": {
+      "Connection": "keep-alive",
+      "Accept": "application/json",
+      "User-Agent": "OpenAI/JS 5.12.2",
+      "X-Stainless-Retry-Count": "0",
+      "X-Stainless-Lang": "js",
+      "X-Stainless-Package-Version": "5.12.2",
+      "X-Stainless-OS": "Linux",
+      "X-Stainless-Arch": "arm64",
+      "X-Stainless-Runtime": "node",
+      "X-Stainless-Runtime-Version": "v22.23.5",
+      "Content-Type": "application/json",
+      "Accept-Language": "*",
+      "sec-fetch-mode": "cors",
+      "Accept-Encoding": "gzip, deflate",
+      "Content-Length": "414"
+    },
+    "body": "{\"model\":\"gpt-4.1\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"what country is the city Abraham Lincoln was born near **Hodgenville, Kentucky**, but he is most closely associated with **Springfield, Illinois**. Springfield was where he lived for many years, practiced law, began his political career, and from where he departed to become the 16th President of the United States. in? respond in Spanish\"}]}"
+  },
+  "response": {
+    "status": {
+      "code": 200,
+      "message": "OK"
+    },
+    "headers": {
+      "Date": "Mon, 07 Dec 2026 18:36:12 GMT",
+      "Content-Type": "application/json",
+      "Connection": "keep-alive",
+      "openai-version": "2020-10-01"
+    },
+    "body": "{\"id\":\"chatcmpl-EsXrJLAJgE0go1fpOTrqEvK0O9CsY\",\"object\":\"chat.completion\",\"created\":1796668573,\"model\":\"gpt-4.1-2025-04-14\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"La ciudad de Springfield, donde Abraham Lincoln vivi\u00f3 y desarroll\u00f3 su carrera pol\u00edtica, est\u00e1 en el pa\u00eds de Estados Unidos.\",\"refusal\":null,\"annotations\":[]},\"logprobs\":null,\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":78,\"completion_tokens\":25,\"total_tokens\":103,\"prompt_tokens_details\":{\"cached_tokens\":0,\"audio_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":0,\"audio_tokens\":0,\"accepted_prediction_tokens\":0,\"rejected_prediction_tokens\":0}},\"service_tier\":\"default\",\"system_fingerprint\":\"fp_17fa00e329\"}"
+  }
+}
