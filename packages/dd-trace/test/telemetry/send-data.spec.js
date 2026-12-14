@@ -57,6 +57,7 @@ describe('sendData', () => {
       port: '12345',
     })
     assert.strictEqual(options.agent, undefined)
+    assert.strictEqual(options.bypassInterceptors, undefined)
   })
 
   it('sends telemetry to the configured socket url', () => {
@@ -277,6 +278,7 @@ describe('sendData', () => {
     const options = request.firstCall.args[1]
     assert.strictEqual(options.path, '/telemetry/proxy/api/v2/apmtelemetry')
     assert.strictEqual(options.agent, getAgent(url))
+    assert.strictEqual(options.bypassInterceptors, true)
   })
 
   it('selects the HTTPS Test Optimization agent when falling back to the agentless backend', () => {
@@ -306,6 +308,8 @@ describe('sendData', () => {
     assert.strictEqual(request.firstCall.args[1].agent, getAgent(url))
     const fallbackUrl = new URL('https://instrumentation-telemetry-intake.datadoghq.eu')
     assert.strictEqual(request.secondCall.args[1].agent, getAgent(fallbackUrl))
+    assert.strictEqual(request.firstCall.args[1].bypassInterceptors, true)
+    assert.strictEqual(request.secondCall.args[1].bypassInterceptors, true)
   })
 
   it('uses the direct telemetry intake for APM agentless mode without contacting the Agent', () => {
@@ -404,6 +408,8 @@ describe('sendData', () => {
     const backendOptions = request.getCall(1).args[1]
     assert.deepStrictEqual(backendOptions.url, new URL('https://instrumentation-telemetry-intake.datadoghq.eu'))
     assert.strictEqual(backendOptions.headers['DD-API-KEY'], 'secret-key')
+    assert.strictEqual(request.getCall(0).args[1].bypassInterceptors, undefined)
+    assert.strictEqual(backendOptions.bypassInterceptors, undefined)
   })
 
   it('restores Agent telemetry mode after the Agent recovers', () => {

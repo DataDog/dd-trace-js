@@ -166,7 +166,11 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
     path: isAgentlessMode ? '/api/v2/apmtelemetry' : '/telemetry/proxy/api/v2/apmtelemetry',
     headers: getHeaders(config, application, reqType, isAgentlessMode ? config.DD_API_KEY : undefined),
   }
-  if (isCiVisibility) options.agent = getTestOptimizationAgent(url)
+  if (isCiVisibility) {
+    options.agent = getTestOptimizationAgent(url)
+    // Test Optimization runs inside test processes, where HTTP mocks can intercept its telemetry.
+    options.bypassInterceptors = true
+  }
 
   const data = JSON.stringify({
     api_version: 'v2',
