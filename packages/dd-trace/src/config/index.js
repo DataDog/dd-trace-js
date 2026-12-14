@@ -413,22 +413,27 @@ class Config extends ConfigBase {
       setAndTrack(this, 'featureFlags.DD_FEATURE_FLAGS_ENABLED', false)
     }
 
-    if (this.url ||
+    if (this.agent.DD_TRACE_AGENT_URL ||
         os.type() !== 'Windows_NT' &&
         !trackedConfigOrigins.has('hostname') &&
         !trackedConfigOrigins.has('port') &&
         fs.existsSync('/var/run/datadog/apm.socket')) {
-      setAndTrack(this, 'url', new URL(this.url || 'unix:///var/run/datadog/apm.socket'))
+      setAndTrack(this, 'agent.DD_TRACE_AGENT_URL',
+        new URL(this.agent.DD_TRACE_AGENT_URL || 'unix:///var/run/datadog/apm.socket'))
     } else {
-      setAndTrack(this, 'url', new URL(format({ protocol: 'http:', hostname: this.hostname, port: this.port })))
+      setAndTrack(this, 'agent.DD_TRACE_AGENT_URL', new URL(format({
+        protocol: 'http:',
+        hostname: this.hostname,
+        port: this.port,
+      })))
     }
 
     if (this.isCiVisibility) {
-      setAndTrack(this, 'isServiceUserProvided', trackedConfigOrigins.has('service'))
+      setAndTrack(this, 'isServiceUserProvided', trackedConfigOrigins.has('resource.DD_SERVICE'))
       this.tags[ORIGIN_KEY] = 'ciapp-test'
     }
     // Compute OTLP logs and metrics URLs to send payloads to the active Datadog Agent
-    const agentHostname = this.hostname || /** @type {URL} */ (this.url).hostname
+    const agentHostname = this.hostname || this.agent.DD_TRACE_AGENT_URL.hostname
 
     if (!trackedConfigOrigins.has('dogstatsd.DD_DOGSTATSD_HOST')) {
       setAndTrack(this, 'dogstatsd.DD_DOGSTATSD_HOST', agentHostname)
@@ -558,10 +563,11 @@ class Config extends ConfigBase {
 
     if (this.llmobs.DD_LLMOBS_ENABLED) {
       // LLMObs payloads use APM structured metadata, which is only supported by protocol v0.4.
-      if (this.protocolVersion !== '0.4') {
-        log.warn('LLM Observability requires protocol version 0.4 - overriding choice of %s', this.protocolVersion)
+      if (this.agent.DD_TRACE_AGENT_PROTOCOL_VERSION !== '0.4') {
+        log.warn('LLM Observability requires protocol version 0.4 - overriding choice of %s',
+          this.agent.DD_TRACE_AGENT_PROTOCOL_VERSION)
       }
-      setAndTrack(this, 'protocolVersion', '0.4')
+      setAndTrack(this, 'agent.DD_TRACE_AGENT_PROTOCOL_VERSION', '0.4')
     }
 
     if (this.OTEL_RESOURCE_ATTRIBUTES) {
@@ -601,14 +607,14 @@ class Config extends ConfigBase {
     }
 
     let isServiceNameInferred = false
-    if (!trackedConfigOrigins.has('service')) {
+    if (!trackedConfigOrigins.has('resource.DD_SERVICE')) {
       if (this.tags.service) {
-        setAndTrack(this, 'service', this.tags.service)
+        setAndTrack(this, 'resource.DD_SERVICE', this.tags.service)
       } else {
         const NX_TASK_TARGET_PROJECT = getEnvironmentVariable('NX_TASK_TARGET_PROJECT')
         if (NX_TASK_TARGET_PROJECT) {
           if (DD_MAJOR >= 6 || this.DD_ENABLE_NX_SERVICE_NAME) {
-            setAndTrack(this, 'service', normalizeService(NX_TASK_TARGET_PROJECT) || 'node')
+            setAndTrack(this, 'resource.DD_SERVICE', normalizeService(NX_TASK_TARGET_PROJECT) || 'node')
             isServiceNameInferred = true
           } else if (DD_MAJOR < 6) {
             log.warn(
@@ -621,7 +627,7 @@ class Config extends ConfigBase {
         }
       }
 
-      if (!this.service) {
+      if (!this.resource.DD_SERVICE) {
         const serverlessName = IS_SERVERLESS
           ? (
               getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME') ||
@@ -631,8 +637,9 @@ class Config extends ConfigBase {
             )
           : undefined
 
-        setAndTrack(this, 'service', normalizeService(serverlessName) || normalizeService(pkg.name) || 'node')
-        this.tags.service ??= /** @type {string} */ (this.service)
+        setAndTrack(this, 'resource.DD_SERVICE',
+          normalizeService(serverlessName) || normalizeService(pkg.name) || 'node')
+        this.tags.service ??= /** @type {string} */ (this.resource.DD_SERVICE)
         isServiceNameInferred = true
       }
     }
@@ -642,8 +649,8 @@ class Config extends ConfigBase {
     set(this, 'isServiceNameInferred', isServiceNameInferred)
 
     // Add missing tags, in case they are defined otherwise.
-    if (this.service) {
-      this.tags.service = this.service
+    if (this.resource.DD_SERVICE) {
+      this.tags.service = this.resource.DD_SERVICE
     }
     if (this.env) {
       this.tags.env = this.env
@@ -797,7 +804,8 @@ class Config extends ConfigBase {
       }
     }
 
-    if (this.OTEL_TRACES_EXPORTER === 'otlp' && trackedConfigOrigins.has('protocolVersion')) {
+    if (this.OTEL_TRACES_EXPORTER === 'otlp' &&
+        trackedConfigOrigins.has('agent.DD_TRACE_AGENT_PROTOCOL_VERSION')) {
       log.warn('DD_TRACE_AGENT_PROTOCOL_VERSION is set, disabling OTLP traces export')
       setAndTrack(this, 'OTEL_TRACES_EXPORTER', 'none')
       if (this.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
@@ -840,7 +848,7 @@ class Config extends ConfigBase {
     // agent (DD_AGENT_HOST / DD_TRACE_AGENT_URL) also reach OTLP on that host. In agentless mode
     // there is no agent to relay through, so OTLP goes straight to the per-site intake instead.
     const otlpAgentlessOrigin = agentlessTracingEnabled && !this.OTEL_EXPORTER_OTLP_ENDPOINT
-      ? createSiteUrl(this.site, 'otlp')?.origin
+      ? createSiteUrl(this.agent.DD_SITE, 'otlp')?.origin
       : undefined
     const defaultOtlpBase = otlpAgentlessOrigin ??
       this.OTEL_EXPORTER_OTLP_ENDPOINT?.replace(/\/$/, '') ?? `http://${agentHostname}:4318`
@@ -1020,7 +1028,7 @@ function warnWrongOtelSettings () {
     ['OTEL_LOG_LEVEL', ['DD_TRACE_LOG_LEVEL'], 'logLevel'],
     ['OTEL_PROPAGATORS', ['DD_TRACE_PROPAGATION_STYLE']],
     // eslint-disable-next-line eslint-rules/eslint-env-aliases
-    ['OTEL_SERVICE_NAME', ['DD_SERVICE'], 'service'],
+    ['OTEL_SERVICE_NAME', ['DD_SERVICE'], 'resource.DD_SERVICE'],
     ['OTEL_TRACES_SAMPLER', ['DD_TRACE_SAMPLE_RATE']],
     ['OTEL_TRACES_SAMPLER_ARG', ['DD_TRACE_SAMPLE_RATE']],
     ['OTEL_TRACES_EXPORTER', ['DD_TRACE_ENABLED']],

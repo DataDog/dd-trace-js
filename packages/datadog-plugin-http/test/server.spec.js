@@ -17,6 +17,8 @@ const { withNamingSchema } = require('../../dd-trace/test/setup/mocha')
 const httpRequest = require('../../dd-trace/test/setup/helpers/http-client')
 const { rawExpectedSchema } = require('./naming')
 
+const closeRunsInResponseEndContext = semver.satisfies(process.version, '^24.22.0 || >=26.9.0')
+
 describe('Plugin', () => {
   let http
   let listener
@@ -261,13 +263,21 @@ describe('Plugin', () => {
 
         it('should run the request\'s close event in the correct context', done => {
           app = (req, res) => {
-            const span = tracer.scope().active()
+            // Since nodejs/node#65732, an unread request schedules its 'close' when the response ends, so it runs in
+            // the context that called res.end(): here, the request span.
+            const expected = closeRunsInResponseEndContext ? tracer.scope().active() : null
 
             req.on('close', () => {
-              // Node.js 26.9.0 and later keep the request's context for 'close'; older versions run it without one.
-              const expected = semver.gte(process.versions.node, '26.9.0') ? span : null
-              assert.strictEqual(tracer.scope().active(), expected)
-              done()
+              try {
+                // Compare span ids: a failing strictEqual on spans would render the whole span and tracer graph.
+                assert.strictEqual(
+                  tracer.scope().active()?.context().toSpanId(),
+                  expected?.context().toSpanId()
+                )
+                done()
+              } catch (error) {
+                done(error)
+              }
             })
           }
 

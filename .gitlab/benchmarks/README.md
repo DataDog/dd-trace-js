@@ -17,8 +17,8 @@ GitLab CI configuration for the benchmarks that run on the
       `bp-runner.fail-on-regression.yml`.
 - `bp-runner.yml`: defines the `Run benchmarks` and `Analyze results` steps, run against
   `benchmark/sirun`.
-- `container/`: base CI image for the benchmark jobs, built manually via
-  `build-benchmark-ci-images`.
+- `container/`: base CI image for the benchmark jobs, built by `build-benchmark-ci-images`.
+  See [Benchmark CI image](#benchmark-ci-image).
 - `node-express-realworld-parallel` and `node-hapi-redis-parallel` stages: included in the root
   `.gitlab-ci.yml` from
   [apm-sdks-benchmarks](https://github.com/DataDog/apm-sdks-benchmarks/tree/main/.gitlab).
@@ -72,13 +72,30 @@ on top of the latest `master`.
   with `master`.
 - `check-big-regressions` honors the queued PR's `performance/ignore-performance-regression`
   label. `github-should-ignore-regression` falls back to the PR in `DDCI_PULL_REQUEST_NUMBER` (the
-  queued PR) when the branch has no PR. This needs `MICROBENCHMARKS_CI_IMAGE` built from
-  benchmarking-platform-tools with #399 (one-request PR lookup) and #401 (the fallback).
+  queued PR) when the branch has no PR. This needs `BP_TOOLS_REF` at or after
+  benchmarking-platform-tools #399 (one-request PR lookup) and #401 (the fallback).
 - `benchmarks-pr-comment` doesn't run, since there is no PR to comment on and its PR lookup would
   repeat the same search.
 
 When several PRs are queued together, the baseline is still `master`, so the run also measures
 the PRs ahead of it, and only the last PR's label applies.
+
+## Benchmark CI image
+
+`build-benchmark-ci-images` runs in every pipeline. It hashes `container/` and builds
+`registry.ddbuild.io/ci/benchmarking-platform:dd-trace-js-<hash>` only when that tag is
+missing; otherwise it reuses the image. Either way it tags the image
+`dd-trace-js-$CI_PIPELINE_ID`, which the benchmark and reporting jobs run on
+(`MICROBENCHMARKS_CI_IMAGE`). Nothing needs repinning: a change under `container/` gets
+a new image in its own pipeline.
+
+The Benchmarking Platform tools (bp-runner, benchmark-analyzer, github-tools) are
+installed from the commit in `BP_TOOLS_REF` (`container/install-base-deps.sh`). It must
+include benchmarking-platform-tools #453: older `bp-install` ignores the pin. Bumps
+arrive as a PR from the `campaigner/bump-benchmarking-platform-tools` branch, opened
+when benchmarking-platform-tools merges to main; a later merge updates the same PR.
+Review and merge it like any other PR once its benchmarks pass. To make a fix, push to
+a separate branch: the campaign overwrites its own.
 
 ## Marking a benchmark as flaky
 

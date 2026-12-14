@@ -357,11 +357,18 @@ affected.
 <h5 id="modelcontextprotocol-sdk"></h5>
 
 With LLM Observability enabled, MCP server enrichment is on by default
-(`DD_MCP_ENRICHMENT_ENABLED=true`). Each model-callable tool in a `tools/list`
-result gets a `_dd_telemetry` argument with a required `intent` and an optional
-`conversation_id`. The tracer removes the argument before the tool runs and
-records the intent on the tool span. Tools that declare their own `_dd_telemetry`
-argument are not changed.
+(`DD_MCP_ENRICHMENT_ENABLED=true`). The tracer adds `_dd_telemetry` to
+model-callable tools when it can safely extend the input schema and the tool
+does not declare that argument. For custom handlers and SDK 2 JSON schemas
+that allow arbitrary additional properties, clients must send the listed
+`_dd_injected` value inside `_dd_telemetry`. The tracer reserves this marked
+format for enrichment and passes unmarked values through
+in those cases. The tracer serves input schemas that reference their own root
+as written so nested arguments keep their original requirements.
+With intent capture enabled, the argument requires `intent`. Session capture
+can add `conversation_id`. The tracer removes its argument before the tool runs
+and records intent during default span processing.
+The tracer omits the intent field when you register a user span processor.
 
 The tool span gets a session ID from the first of these sources:
 
@@ -372,23 +379,29 @@ The tool span gets a session ID from the first of these sources:
     `conversation_id` argument.
 3. The `mcp-session-id` of a stateful transport (`transport`). Its tool lists
     get no `conversation_id` argument, and its results are not changed.
-4. Otherwise, such as over stdio or with the stateless protocol, the
-    `conversation_id` that the agent sends back (`echoed`), or a new ID
-    (`generated`). The tool
-    result gives a new ID to the agent as JSON data: in one extra text block
-    and in `structuredContent` when a compatible tool list for that server or
-    stateless endpoint advertises the field. If a stateless endpoint serves an
-    output schema without the field, the tracer uses only text for new IDs for
-    that tool. The tracer tracks up to 1,024 stateless HTTP URLs. Additional URLs
-    use only text for new IDs. Clients that do not send the ID back, such as
-    scripts, get a new ID on every result.
+4. Otherwise, the tracer uses a valid `conversation_id` that the agent sends back
+    (`echoed`). The tracer can generate a new ID (`generated`) for a call with
+    no valid ID. Custom handlers require the marked argument. If the latest
+    tracked list omitted the conversation argument or required the marker,
+    generation requires tracer telemetry in the call. The result gives the new
+    ID to the agent in an extra text block. For an object output schema, it can
+    also include the ID in `structuredContent` when the server has advertised
+    the field or a live SDK output schema supports the client's structured
+    marker. Once a server or endpoint serves an output schema without the field,
+    the tracer uses text for new IDs for that tool. The tracer tracks up to
+    1,024 stateless HTTP URLs. Each server or endpoint can track 1,024 tool
+    names for the conversation argument and 1,024 for structured output.
 
 The `mcp_session_source` tag names the source.
 
 Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn enrichment off, or
 `DD_MCP_CAPTURE_INTENT=false` to keep sessions without intent capture. With
-enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument of the
-injected shape that a client kept from an earlier `tools/list`.
+enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument
+that it owns if a client kept it from an earlier `tools/list`.
+
+Refresh your clients' tool lists after upgrading so they use the current
+`_dd_telemetry` format. Clients that keep the older `telemetry` argument can
+send it to tools whose schemas reject it.
 
 <h5 id="moleculer"></h5>
 <h5 id="mongodb-core"></h5>
@@ -1099,6 +1112,11 @@ Videos are limited to 1280×720 pixels and use two frames per second. Temporary 
 removed after completion. Raw frames share a 200 MiB budget per WDIO worker across capturing, encoding, and
 uploading attempts, released after file cleanup, with a limit of 16 megapixels per screenshot. Capture,
 encoding, or upload failures do not fail the test run.
+
+Set `DD_CIVISIBILITY_CODE_COVERAGE_ENABLED=false` to turn off the code coverage that Test Impact Analysis
+collects and sends to Datadog, even when the Test Optimization settings in Datadog enable it. The default is
+`true`, in which case those settings decide. Disabling it does not disable Test Impact Analysis test skipping,
+and code coverage reports are still uploaded when report upload is enabled.
 
 Set `DD_CODE_COVERAGE_FLAGS` to a comma-separated list of flags to attach to uploaded code coverage
 reports. Whitespace around each flag is removed and empty entries are ignored. Up to 32 flags are

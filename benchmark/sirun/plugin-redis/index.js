@@ -28,6 +28,7 @@ const tracer = {
   _nomenclature: { config: {}, opName: () => 'redis.command' },
 }
 const tracerConfig = {
+  spanComputePeerService: false,
   tracing: { DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: false },
 }
 const plugin = new BenchedRedisPlugin(tracer, tracerConfig)

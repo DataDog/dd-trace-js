@@ -549,8 +549,8 @@ class DogStatsDClient {
       lookup: config.lookup,
     }
 
-    if (config.url) {
-      clientConfig.metricsProxyUrl = config.url
+    if (config.agent.DD_TRACE_AGENT_URL) {
+      clientConfig.metricsProxyUrl = config.agent.DD_TRACE_AGENT_URL
     }
 
     return clientConfig

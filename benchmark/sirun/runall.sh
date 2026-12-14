@@ -5,6 +5,10 @@ set -e
 DIRS=($(ls -d */ | sed 's:/$::')) # Array of subdirectories
 CWD=$(pwd)
 
+# The baseline run reuses a copy of the candidate's benchmark/sirun directory,
+# so drop any results.ndjson left over from the candidate run before appending.
+rm -f "${CWD}/results.ndjson"
+
 # Background subshells can't share a bash variable, so failed variants
 # write their dir/variant name here and the parent counts lines after `wait`.
 FAILURES_FILE=$(mktemp)
@@ -95,11 +99,9 @@ echo "  cpuset: $(cat /proc/self/status 2>/dev/null | grep Cpus_allowed_list || 
 
 # MAJOR_VERSION is provided by each benchmark stage. The exact patch is pinned once
 # in the plugin versions manifest (node-<major>); read it so a Node bump there is the
-# single change that moves the benchmark runtime. The baseline also reads the candidate's
-# pin, so both sides of a Node bump run the same runtime.
-PIN_ROOT=/app/candidate; [[ -d ${PIN_ROOT} ]] || PIN_ROOT="${CWD}/../.."
+# single change that moves the benchmark runtime.
 NODE_VERSION=$(sed -n "s/.*\"node-${MAJOR_VERSION}\": *\"npm:node@\([0-9.]*\)\".*/\1/p" \
-  "${PIN_ROOT}/packages/dd-trace/test/plugins/versions/package.json")
+  "${CWD}/../../packages/dd-trace/test/plugins/versions/package.json")
 if [[ -z "${NODE_VERSION}" ]]; then
   echo "No node-${MAJOR_VERSION} pin in packages/dd-trace/test/plugins/versions/package.json" >&2
   exit 1

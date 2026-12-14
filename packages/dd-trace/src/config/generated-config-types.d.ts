@@ -6,6 +6,11 @@ export interface GeneratedConfig {
   _DD_TEST_PARALLELIZATION_ENABLED: boolean | undefined;
   _DD_TEST_PARALLELIZATION_METADATA_FILE: string | undefined;
   _DD_TRACE_METRICS_OTEL_FLUSH_INTERVAL: number;
+  agent: {
+    DD_SITE: string;
+    DD_TRACE_AGENT_PROTOCOL_VERSION: string;
+    DD_TRACE_AGENT_URL: URL;
+  };
   aiguard: {
     DD_AI_GUARD_ANALYZE_STREAM_RESPONSES_ENABLED: boolean;
     DD_AI_GUARD_BLOCK: boolean;
@@ -85,6 +90,7 @@ export interface GeneratedConfig {
   DD_APM_FLUSH_DEADLINE_MILLISECONDS: number;
   DD_APP_KEY: string | undefined;
   DD_AZURE_RESOURCE_GROUP: string | undefined;
+  DD_AZURE_SUBSCRIPTION_ID: string | undefined;
   DD_BUNDLER_INJECT_GIT_METADATA: boolean;
   DD_CRASHTRACKING_ENABLED: boolean;
   DD_CUSTOM_PARENT_ID: string | undefined;
@@ -296,6 +302,7 @@ export interface GeneratedConfig {
   DD_TRACE_HAPI_HAPI_ENABLED: boolean;
   DD_TRACE_HONO_ENABLED: boolean;
   DD_TRACE_HTTP_CLIENT_ERROR_STATUSES: string | undefined;
+  DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE: boolean;
   DD_TRACE_HTTP_ENABLED: boolean;
   DD_TRACE_HTTP_SERVER_ERROR_STATUSES: string;
   DD_TRACE_HTTP2_ENABLED: boolean;
@@ -471,6 +478,8 @@ export interface GeneratedConfig {
     DD_IAST_SECURITY_CONTROLS_CONFIGURATION: string | undefined;
     DD_IAST_STACK_TRACE_ENABLED: boolean;
     DD_IAST_TELEMETRY_VERBOSITY: string;
+    DD_IAST_WEAK_CIPHER_ALGORITHMS: string[] | undefined;
+    DD_IAST_WEAK_HASH_ALGORITHMS: string[] | undefined;
   };
   inferredProxyServicesEnabled: boolean;
   lambda: {
@@ -559,12 +568,14 @@ export interface GeneratedConfig {
     DD_TRACE_PROPAGATION_STYLE_EXTRACT: string[];
     DD_TRACE_PROPAGATION_STYLE_INJECT: string[];
   };
-  protocolVersion: string;
   remoteConfig: {
     DD_REMOTE_CONFIGURATION_ENABLED: boolean;
     pollInterval: number;
   };
   reportHostname: boolean;
+  resource: {
+    DD_SERVICE: string;
+  };
   rum: {
     DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: boolean;
   };
@@ -581,8 +592,6 @@ export interface GeneratedConfig {
     DD_TRACE_SAMPLE_RATE: number | undefined;
     DD_TRACE_SAMPLING_RULES: import('../../../../index').SamplingRule[];
   };
-  service: string;
-  site: string;
   startupLogs: boolean;
   stats: {
     DD_TRACE_STATS_COMPUTATION_ENABLED: boolean;
@@ -601,6 +610,7 @@ export interface GeneratedConfig {
     DD_CIVISIBILITY_AGENTLESS_ENABLED: boolean;
     DD_CIVISIBILITY_AGENTLESS_URL: URL | undefined;
     DD_CIVISIBILITY_AUTO_INSTRUMENTATION_PROVIDER: string | undefined;
+    DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: boolean;
     DD_CIVISIBILITY_CODE_COVERAGE_REPORT_UPLOAD_ENABLED: boolean;
     DD_CIVISIBILITY_DANGEROUSLY_FORCE_COVERAGE: boolean;
     DD_CIVISIBILITY_DANGEROUSLY_FORCE_TEST_SKIPPING: boolean;
@@ -648,7 +658,6 @@ export interface GeneratedConfig {
     DD_TRACE_WEBSOCKET_MESSAGES_INHERIT_SAMPLING: boolean;
     DD_TRACE_WEBSOCKET_MESSAGES_SEPARATE_TRACES: boolean;
   };
-  url: string | URL;
   version: string | undefined;
   vertexai: {
     DD_VERTEXAI_SPAN_CHAR_LIMIT: number;
@@ -713,12 +722,14 @@ export interface GeneratedEnvVarConfig {
   DD_APPSEC_TRACE_RATE_LIMIT: number;
   DD_APPSEC_WAF_TIMEOUT: number;
   DD_AZURE_RESOURCE_GROUP: string | undefined;
+  DD_AZURE_SUBSCRIPTION_ID: string | undefined;
   DD_BUNDLER_INJECT_GIT_METADATA: boolean;
   DD_CAPTURE_LAMBDA_PAYLOAD: boolean;
   DD_CAPTURE_LAMBDA_PAYLOAD_MAX_DEPTH: number;
   DD_CIVISIBILITY_AGENTLESS_ENABLED: boolean;
   DD_CIVISIBILITY_AGENTLESS_URL: URL | undefined;
   DD_CIVISIBILITY_AUTO_INSTRUMENTATION_PROVIDER: string | undefined;
+  DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: boolean;
   DD_CIVISIBILITY_CODE_COVERAGE_REPORT_UPLOAD_ENABLED: boolean;
   DD_CIVISIBILITY_DANGEROUSLY_FORCE_COVERAGE: boolean;
   DD_CIVISIBILITY_DANGEROUSLY_FORCE_TEST_SKIPPING: boolean;
@@ -822,6 +833,8 @@ export interface GeneratedEnvVarConfig {
   DD_IAST_SECURITY_CONTROLS_CONFIGURATION: string | undefined;
   DD_IAST_STACK_TRACE_ENABLED: boolean;
   DD_IAST_TELEMETRY_VERBOSITY: string;
+  DD_IAST_WEAK_CIPHER_ALGORITHMS: string[] | undefined;
+  DD_IAST_WEAK_HASH_ALGORITHMS: string[] | undefined;
   DD_INJECT_FORCE: boolean;
   DD_INJECTION_ENABLED: string | undefined;
   DD_INSTRUMENTATION_CONFIG_ID: string | undefined;
@@ -931,7 +944,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_AGENT_HOSTNAME: string;
   DD_TRACE_AGENT_PORT: string | number;
   DD_TRACE_AGENT_PROTOCOL_VERSION: string;
-  DD_TRACE_AGENT_URL: string | URL;
+  DD_TRACE_AGENT_URL: string;
   DD_TRACE_AI_ENABLED: boolean;
   DD_TRACE_AMQP10_ENABLED: boolean;
   DD_TRACE_AMQPLIB_ENABLED: boolean;
@@ -1072,6 +1085,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_HEADER_TAGS: string[];
   DD_TRACE_HONO_ENABLED: boolean;
   DD_TRACE_HTTP_CLIENT_ERROR_STATUSES: string | undefined;
+  DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE: boolean;
   DD_TRACE_HTTP_ENABLED: boolean;
   DD_TRACE_HTTP_SERVER_ERROR_STATUSES: string;
   DD_TRACE_HTTP2_ENABLED: boolean;
@@ -1211,7 +1225,7 @@ export interface GeneratedEnvVarConfig {
   DD_TRACE_TRPC_ENABLED: boolean;
   DD_TRACE_TYPESAFE_ENABLED: boolean;
   DD_TRACE_UNDICI_ENABLED: boolean;
-  DD_TRACE_URL: string | URL;
+  DD_TRACE_URL: string;
   DD_TRACE_URL_ENABLED: boolean;
   DD_TRACE_VITEST_ENABLED: boolean;
   DD_TRACE_VITEST_RUNNER_ENABLED: boolean;

@@ -508,7 +508,7 @@ describe('Config', () => {
 
     assertObjectContains(config, {
       debug: false,
-      service: 'service',
+      resource: { DD_SERVICE: 'service' },
       logLevel: 'error',
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
       runtimeMetrics: {
@@ -685,7 +685,7 @@ describe('Config', () => {
 
     assertObjectContains(config, {
       debug: true,
-      service: 'otel_service',
+      resource: { DD_SERVICE: 'otel_service' },
       logLevel: 'debug',
       sampling: { DD_TRACE_SAMPLE_RATE: 0.1 },
       runtimeMetrics: {
@@ -1378,8 +1378,22 @@ describe('Config', () => {
   it('should normalize site from environment and programmatic configuration', () => {
     process.env.DD_SITE = 'US3.DATADOGHQ.COM'
 
-    assert.strictEqual(getConfig().site, 'us3.datadoghq.com')
-    assert.strictEqual(getConfig({ site: 'DATADOGHQ.EU' }).site, 'datadoghq.eu')
+    assert.strictEqual(getConfig().agent.DD_SITE, 'us3.datadoghq.com')
+    assert.strictEqual(getConfig({ site: 'DATADOGHQ.EU' }).agent.DD_SITE, 'datadoghq.eu')
+  })
+
+  it('should read the Azure subscription and resource group from the environment', () => {
+    let config = getConfig()
+
+    assert.strictEqual(config.DD_AZURE_SUBSCRIPTION_ID, undefined)
+    assert.strictEqual(config.DD_AZURE_RESOURCE_GROUP, undefined)
+
+    process.env.DD_AZURE_SUBSCRIPTION_ID = 'subscription'
+    process.env.DD_AZURE_RESOURCE_GROUP = 'group'
+    config = getConfig()
+
+    assert.strictEqual(config.DD_AZURE_SUBSCRIPTION_ID, 'subscription')
+    assert.strictEqual(config.DD_AZURE_RESOURCE_GROUP, 'group')
   })
 
   it('should keep standard gRPC protocols inert when OTLP exporters are inactive', () => {
@@ -1545,6 +1559,37 @@ describe('Config', () => {
     }
   })
 
+  for (const name of ['DD_IAST_WEAK_HASH_ALGORITHMS', 'DD_IAST_WEAK_CIPHER_ALGORITHMS']) {
+    describe(name, () => {
+      it('defaults to undefined and reports default telemetry', () => {
+        const config = getConfig()
+
+        assert.strictEqual(config.iast[name], undefined)
+        assertConfigUpdateContains(updateConfig.lastCall.args[0], [
+          { name, value: null, origin: 'default' },
+        ])
+      })
+
+      for (const [value, expected] of [
+        ['', []],
+        [' , , ', []],
+        ['md5', ['md5']],
+        [' SHA256, ,Des-CBC ', ['sha256', 'des-cbc']],
+      ]) {
+        it(`parses ${JSON.stringify(value)} and reports environment telemetry`, () => {
+          process.env[name] = value
+
+          const config = getConfig()
+
+          assert.deepStrictEqual(config.iast[name], expected)
+          assertConfigUpdateContains(updateConfig.lastCall.args[0], [
+            { name, value, origin: 'env_var' },
+          ])
+        })
+      }
+    })
+  }
+
   describe('DD_APPSEC_AGENTIC_ONBOARDING', () => {
     // RFC-1113: reported verbatim in configuration telemetry, always emitted
     // (empty value with origin=default when unset). No effect on tracer behavior.
@@ -1635,7 +1680,7 @@ describe('Config', () => {
 
       assertObjectContains(config, {
         env: 'legacy',
-        service: 'test2',
+        resource: { DD_SERVICE: 'test2' },
         version: '5',
         tags: {
           foo: 'bar1',
@@ -1654,7 +1699,7 @@ describe('Config', () => {
 
       assertObjectContains(config, {
         env: 'stable',
-        service: 'test2',
+        resource: { DD_SERVICE: 'test2' },
         version: '5',
         tags: {
           foo: 'bar1',
@@ -1674,7 +1719,7 @@ describe('Config', () => {
 
       assertObjectContains(config, {
         env: 'stable',
-        service: 'test2',
+        resource: { DD_SERVICE: 'test2' },
         version: '5',
         tags: {
           foo: 'bar1',
@@ -1694,7 +1739,7 @@ describe('Config', () => {
 
       assertObjectContains(config, {
         env: 'stable',
-        service: 'test2',
+        resource: { DD_SERVICE: 'test2' },
         version: '5',
         tags: {
           foo: 'bar1',
@@ -1711,7 +1756,7 @@ describe('Config', () => {
       const config = getConfig()
 
       assertObjectContains(config, {
-        service: 'my service',
+        resource: { DD_SERVICE: 'my service' },
         tags: {
           'team.name': 'a=b,c',
           emoji: '\u{1F680}',
@@ -1734,7 +1779,7 @@ describe('Config', () => {
       const config = getConfig()
 
       assert.strictEqual(config.tags.team, undefined)
-      assert.notStrictEqual(config.service, 'otel-service')
+      assert.notStrictEqual(config.resource.DD_SERVICE, 'otel-service')
       assert.ok(log.warn.calledWithMatch('Invalid MAP input:'))
     })
 
@@ -1755,6 +1800,7 @@ describe('Config', () => {
       const config = getConfig()
 
       assertObjectContains(config, {
+        resource: {},
         env: 'datadog',
         tags: {
           foo: 'bar1',
@@ -2306,6 +2352,25 @@ describe('Config', () => {
     })
   })
 
+  describe('HTTP client resource name quantization', () => {
+    it('should default to false', () => {
+      const config = getConfig()
+
+      assert.strictEqual(config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE, false)
+    })
+
+    it('should initialize from DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE', () => {
+      process.env.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE = 'true'
+
+      const config = getConfig()
+
+      assert.strictEqual(config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE, true)
+      assertConfigUpdateContains(updateConfig.firstCall.args[0], [
+        { name: 'DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE', value: true, origin: 'env_var' },
+      ])
+    })
+  })
+
   it('should initialize with the correct defaults', () => {
     const config = getConfig()
 
@@ -2413,7 +2478,9 @@ describe('Config', () => {
       },
       logLevel: 'debug',
       plugins: true,
-      protocolVersion: '0.4',
+      agent: {
+        DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
+      },
       DD_TRACE_ENABLED: true,
       tags: {
         service: 'node',
@@ -2431,7 +2498,7 @@ describe('Config', () => {
       },
       sampling: { DD_TRACE_SAMPLE_RATE: undefined },
       DD_TRACE_SCOPE: undefined,
-      service: 'node',
+      resource: { DD_SERVICE: 'node' },
       traceId: {
         DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: true,
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
@@ -2655,7 +2722,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.service, 'test')
+    assert.strictEqual(config.resource.DD_SERVICE, 'test')
     assert.strictEqual(config.tags.service, 'test')
   })
 
@@ -2664,7 +2731,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.service, 'scope/my-service')
+    assert.strictEqual(config.resource.DD_SERVICE, 'scope/my-service')
     assert.strictEqual(config.tags.service, 'scope/my-service')
   })
 
@@ -2673,7 +2740,7 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.service, 'node')
+    assert.strictEqual(config.resource.DD_SERVICE, 'node')
     assert.strictEqual(config.tags.service, 'node')
   })
 
@@ -2914,7 +2981,7 @@ describe('Config', () => {
         DD_LLMOBS_AGENTLESS_ENABLED: true,
         DD_LLMOBS_ML_APP: 'myMlApp',
       },
-      protocolVersion: '0.4',
+      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4' },
       DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP: '.*',
       remoteConfig: {
         DD_REMOTE_CONFIGURATION_ENABLED: false,
@@ -2929,7 +2996,7 @@ describe('Config', () => {
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: true,
       },
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
-      service: 'service',
+      resource: { DD_SERVICE: 'service' },
       tags: {
         foo: 'bar',
         baz: 'qux',
@@ -3092,7 +3159,7 @@ describe('Config', () => {
     let config = getConfig()
 
     assertObjectContains(config, {
-      service: 'node',
+      resource: { DD_SERVICE: 'node' },
       env: '',
       version: '',
     })
@@ -3102,7 +3169,7 @@ describe('Config', () => {
     config = getConfig()
 
     assertObjectContains(config, {
-      service: 'node',
+      resource: { DD_SERVICE: 'node' },
       env: '',
       version: '',
     })
@@ -3287,7 +3354,7 @@ describe('Config', () => {
     assert.strictEqual(config.flush.DD_TRACE_FLUSH_INTERVAL, 1234)
     assert.strictEqual(config.remoteConfig.pollInterval, 2.5)
     assert.strictEqual(config.profiling.DD_PROFILING_ENABLED, 'true')
-    assert.strictEqual(config.service, '1234')
+    assert.strictEqual(config.resource.DD_SERVICE, '1234')
     assert.deepStrictEqual(config.baggage.DD_TRACE_BAGGAGE_TAG_KEYS, ['valid', 1, true])
   })
 
@@ -3375,7 +3442,7 @@ describe('Config', () => {
     assert.strictEqual(config.startupLogs, defaults.startupLogs)
     assert.strictEqual(config.flush.DD_TRACE_FLUSH_INTERVAL, defaults['flush.DD_TRACE_FLUSH_INTERVAL'])
     assert.strictEqual(config.remoteConfig.pollInterval, defaults['remoteConfig.pollInterval'])
-    assert.strictEqual(config.service, 'node')
+    assert.strictEqual(config.resource.DD_SERVICE, 'node')
     assert.deepStrictEqual(
       config.baggage.DD_TRACE_BAGGAGE_TAG_KEYS,
       defaults['baggage.DD_TRACE_BAGGAGE_TAG_KEYS']
@@ -3411,7 +3478,7 @@ describe('Config', () => {
     assert.strictEqual(config.startupLogs, defaults.startupLogs)
     assert.strictEqual(config.flush.DD_TRACE_FLUSH_INTERVAL, defaults['flush.DD_TRACE_FLUSH_INTERVAL'])
     assert.strictEqual(config.remoteConfig.pollInterval, defaults['remoteConfig.pollInterval'])
-    assert.strictEqual(config.service, 'node')
+    assert.strictEqual(config.resource.DD_SERVICE, 'node')
   })
 
   it('should initialize from environment variables with url taking precedence', () => {
@@ -3425,17 +3492,26 @@ describe('Config', () => {
 
     const config = getConfig()
 
-    assert.strictEqual(config.url.toString(), 'https://agent2:7777/')
+    assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent2:7777/')
 
     assertObjectContains(config, {
       DD_TRACE_ENABLED: false,
       dogstatsd: {
         DD_DOGSTATSD_HOST: 'agent',
       },
-      site: 'datadoghq.eu',
-      service: 'service',
+      agent: {
+        DD_SITE: 'datadoghq.eu',
+      },
+      resource: { DD_SERVICE: 'service' },
       env: 'test',
     })
+  })
+
+  it('uses the configured Agent URL host for DogStatsD when no hostname is set', () => {
+    const config = getConfig({ hostname: '', url: 'http://custom-agent.example:8126' })
+
+    assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.hostname, 'custom-agent.example')
+    assert.strictEqual(config.dogstatsd.DD_DOGSTATSD_HOST, 'custom-agent.example')
   })
 
   it('should initialize from environment variables with inject/extract taking precedence', () => {
@@ -3684,7 +3760,7 @@ describe('Config', () => {
       logger,
       plugins: false,
       port: 6218,
-      protocolVersion: '0.4',
+      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4', DD_SITE: 'datadoghq.eu' },
       remoteConfig: {
         pollInterval: 42,
       },
@@ -3696,8 +3772,7 @@ describe('Config', () => {
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: true,
       },
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
-      service: 'service',
-      site: 'datadoghq.eu',
+      resource: { DD_SERVICE: 'service' },
       tags: {
         env: 'test',
         foo: 'bar',
@@ -3886,11 +3961,13 @@ describe('Config', () => {
       plugins: false,
     })
 
-    assert.strictEqual(config.url.toString(), 'https://agent2:7777/')
+    assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent2:7777/')
 
     assertObjectContains(config, {
-      site: 'datadoghq.eu',
-      service: 'service',
+      agent: {
+        DD_SITE: 'datadoghq.eu',
+      },
+      resource: { DD_SERVICE: 'service' },
       env: 'test',
       sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
     })
@@ -4430,7 +4507,10 @@ describe('Config', () => {
         DD_LLMOBS_AGENTLESS_ENABLED: false,
         DD_LLMOBS_ML_APP: 'myOtherMlApp',
       },
-      protocolVersion: '0.4',
+      agent: {
+        DD_TRACE_AGENT_PROTOCOL_VERSION: '0.4',
+        DD_SITE: 'datadoghq.com',
+      },
       remoteConfig: {
         pollInterval: 42,
       },
@@ -4439,8 +4519,7 @@ describe('Config', () => {
         DD_RUNTIME_METRICS_ENABLED: false,
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: false,
       },
-      service: 'test',
-      site: 'datadoghq.com',
+      resource: { DD_SERVICE: 'test' },
       traceId: {
         DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED: false,
         DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: false,
@@ -4457,7 +4536,7 @@ describe('Config', () => {
         DD_TRACE_PROPAGATION_STYLE_INJECT: ['abc'],
       },
     })
-    assert.strictEqual(config.url.toString(), 'https://agent2:6218/')
+    assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent2:6218/')
   })
 
   ;(DD_MAJOR < 6 ? it : it.skip)('should give priority to non-experimental options', () => {
@@ -4596,6 +4675,8 @@ describe('Config', () => {
       DD_IAST_SECURITY_CONTROLS_CONFIGURATION: undefined,
       DD_IAST_STACK_TRACE_ENABLED: false,
       DD_IAST_TELEMETRY_VERBOSITY: 'DEBUG',
+      DD_IAST_WEAK_CIPHER_ALGORITHMS: undefined,
+      DD_IAST_WEAK_HASH_ALGORITHMS: undefined,
     })
   })
 
@@ -4669,10 +4750,10 @@ describe('Config', () => {
       env: 'development',
     })
 
-    assert.strictEqual(config.url.toString(), 'https://agent3:7778/')
+    assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://agent3:7778/')
 
     assertObjectContains(config, {
-      service: 'test',
+      resource: { DD_SERVICE: 'test' },
       env: 'development',
     })
   })
@@ -4719,7 +4800,7 @@ describe('Config', () => {
     })
 
     assertObjectContains(config, {
-      service: 'service',
+      resource: { DD_SERVICE: 'service' },
       version: '0.1.0',
       env: 'test',
     })
@@ -5349,14 +5430,14 @@ describe('Config', () => {
       it('should fall back to an HTTP URL built from hostname and port', () => {
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'http://127.0.0.1:8126/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://127.0.0.1:8126/')
       })
 
       it('should bracket an IPv6 hostname when building the HTTP URL', () => {
         const config = getConfig({ hostname: '::1' })
 
-        assert.strictEqual(config.url.toString(), 'http://[::1]:8126/')
-        assert.strictEqual(config.url.hostname, '[::1]')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://[::1]:8126/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.hostname, '[::1]')
       })
 
       it('should build an HTTP URL in CI Visibility agentless mode', () => {
@@ -5364,7 +5445,7 @@ describe('Config', () => {
 
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'http://127.0.0.1:8126/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://127.0.0.1:8126/')
         assert.strictEqual(config.testOptimization.DD_CIVISIBILITY_AGENTLESS_URL, undefined)
       })
 
@@ -5374,7 +5455,7 @@ describe('Config', () => {
 
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'http://127.0.0.1:8126/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://127.0.0.1:8126/')
         assert.strictEqual(config.testOptimization.DD_CIVISIBILITY_AGENTLESS_URL.toString(), 'https://my-intake.example/')
       })
     })
@@ -5389,10 +5470,10 @@ describe('Config', () => {
 
         if (os.type() === 'Windows_NT') {
           assert.strictEqual(existsSyncParam, undefined)
-          assert.strictEqual(config.url.toString(), 'http://127.0.0.1:8126/')
+          assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://127.0.0.1:8126/')
         } else {
           assert.strictEqual(existsSyncParam, '/var/run/datadog/apm.socket')
-          assert.strictEqual(config.url.toString(), 'unix:///var/run/datadog/apm.socket')
+          assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'unix:///var/run/datadog/apm.socket')
         }
       })
 
@@ -5401,7 +5482,7 @@ describe('Config', () => {
 
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'https://example.com/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://example.com/')
       })
 
       it('should not be used when DD_TRACE_URL provided', () => {
@@ -5409,13 +5490,13 @@ describe('Config', () => {
 
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'https://example.com/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://example.com/')
       })
 
       it('should not be used when options.url provided', () => {
         const config = getConfig({ url: 'https://example.com/' })
 
-        assert.strictEqual(config.url.toString(), 'https://example.com/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'https://example.com/')
       })
 
       it('should not be used when DD_TRACE_AGENT_PORT provided', () => {
@@ -5423,13 +5504,13 @@ describe('Config', () => {
 
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'http://127.0.0.1:12345/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://127.0.0.1:12345/')
       })
 
       it('should not be used when options.port provided', () => {
         const config = getConfig({ port: 12345 })
 
-        assert.strictEqual(config.url.toString(), 'http://127.0.0.1:12345/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://127.0.0.1:12345/')
       })
 
       it('should not be used when DD_TRACE_AGENT_HOSTNAME provided', () => {
@@ -5437,7 +5518,7 @@ describe('Config', () => {
 
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'http://example.com:8126/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://example.com:8126/')
       })
 
       it('should not be used when DD_AGENT_HOST provided', () => {
@@ -5445,13 +5526,13 @@ describe('Config', () => {
 
         const config = getConfig()
 
-        assert.strictEqual(config.url.toString(), 'http://example.com:8126/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://example.com:8126/')
       })
 
       it('should not be used when options.hostname provided', () => {
         const config = getConfig({ hostname: 'example.com' })
 
-        assert.strictEqual(config.url.toString(), 'http://example.com:8126/')
+        assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://example.com:8126/')
       })
 
       it('should resolve to the agent socket in CI Visibility agentless mode', () => {
@@ -5460,9 +5541,9 @@ describe('Config', () => {
         const config = getConfig()
 
         if (os.type() === 'Windows_NT') {
-          assert.strictEqual(config.url.toString(), 'http://127.0.0.1:8126/')
+          assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'http://127.0.0.1:8126/')
         } else {
-          assert.strictEqual(config.url.toString(), 'unix:///var/run/datadog/apm.socket')
+          assert.strictEqual(config.agent.DD_TRACE_AGENT_URL.toString(), 'unix:///var/run/datadog/apm.socket')
         }
         assert.strictEqual(config.testOptimization.DD_CIVISIBILITY_AGENTLESS_URL, undefined)
       })
@@ -5472,6 +5553,7 @@ describe('Config', () => {
   context('ci visibility config', () => {
     let options = {}
     beforeEach(() => {
+      delete process.env.DD_CIVISIBILITY_CODE_COVERAGE_ENABLED
       delete process.env.DD_CIVISIBILITY_CODE_COVERAGE_REPORT_UPLOAD_ENABLED
       delete process.env.DD_CODE_COVERAGE_FLAGS
       delete process.env.DD_CIVISIBILITY_ITR_ENABLED
@@ -5502,6 +5584,15 @@ describe('Config', () => {
         process.env.DD_CIVISIBILITY_GIT_UPLOAD_ENABLED = 'false'
         const config = getConfig(options)
         assert.strictEqual(config.testOptimization.DD_CIVISIBILITY_GIT_UPLOAD_ENABLED, false)
+      })
+      it('should allow Test Impact Analysis code coverage by default', () => {
+        const config = getConfig(options)
+        assert.strictEqual(config.testOptimization.DD_CIVISIBILITY_CODE_COVERAGE_ENABLED, true)
+      })
+      it('should disallow Test Impact Analysis code coverage from the environment', () => {
+        process.env.DD_CIVISIBILITY_CODE_COVERAGE_ENABLED = 'false'
+        const config = getConfig(options)
+        assert.strictEqual(config.testOptimization.DD_CIVISIBILITY_CODE_COVERAGE_ENABLED, false)
       })
       it('should enable code coverage report upload by default', () => {
         const config = getConfig(options)
@@ -6228,7 +6319,7 @@ apm_configuration_default:
   OTEL_EXPORTER_OTLP_METRICS_PROTOCOL: HTTP/JSON
 `)
       const config = getConfig()
-      assert.strictEqual(config.site, 'us3.datadoghq.com')
+      assert.strictEqual(config.agent.DD_SITE, 'us3.datadoghq.com')
       assert.strictEqual(config.OTEL_EXPORTER_OTLP_METRICS_PROTOCOL, 'http/json')
     })
 
@@ -6246,13 +6337,13 @@ rules:
       DD_SERVICE: my-service
 `)
       const config = getConfig()
-      assert.strictEqual(config.service, 'my-service')
+      assert.strictEqual(config.resource.DD_SERVICE, 'my-service')
     })
 
     it('should respect the priority sources', () => {
       // 1. Default
       const config1 = getConfig()
-      assert.strictEqual(config1.service, 'node')
+      assert.strictEqual(config1.resource.DD_SERVICE, 'node')
 
       // 2. Local stable > Default
       fs.writeFileSync(
@@ -6268,12 +6359,12 @@ rules:
       DD_SERVICE: service_local_stable
 `)
       const config2 = getConfig()
-      assert.strictEqual(config2.service, 'service_local_stable')
+      assert.strictEqual(config2.resource.DD_SERVICE, 'service_local_stable')
 
       // 3. Env > Local stable > Default
       process.env.DD_SERVICE = 'service_env'
       const config3 = getConfig()
-      assert.strictEqual(config3.service, 'service_env')
+      assert.strictEqual(config3.resource.DD_SERVICE, 'service_env')
 
       // 4. Fleet Stable > Env > Local stable > Default
       fs.writeFileSync(
@@ -6289,11 +6380,11 @@ rules:
       DD_SERVICE: service_fleet_stable
 `)
       const config4 = getConfig()
-      assert.strictEqual(config4.service, 'service_fleet_stable')
+      assert.strictEqual(config4.resource.DD_SERVICE, 'service_fleet_stable')
 
       // 5. Code > Fleet Stable > Env > Local stable > Default
       const config5 = getConfig({ service: 'service_code' })
-      assert.strictEqual(config5.service, 'service_code')
+      assert.strictEqual(config5.resource.DD_SERVICE, 'service_code')
     })
 
     it('should ignore unknown keys', () => {
@@ -6683,7 +6774,7 @@ rules:
 
         const config = getConfig()
 
-        assert.strictEqual(config.service, 'my-nx-project')
+        assert.strictEqual(config.resource.DD_SERVICE, 'my-nx-project')
       }
     })
 
@@ -6694,7 +6785,7 @@ rules:
 
       const config = getConfig()
 
-      assert.strictEqual(config.service, 'explicit-service')
+      assert.strictEqual(config.resource.DD_SERVICE, 'explicit-service')
     })
 
     it('should use NX_TASK_TARGET_PROJECT by default in v6', () => {
@@ -6712,7 +6803,7 @@ rules:
 
         const config = getConfig(undefined, { ddMajor: 6 })
 
-        assert.strictEqual(config.service, 'my-nx-project')
+        assert.strictEqual(config.resource.DD_SERVICE, 'my-nx-project')
       }
     })
 
@@ -6731,8 +6822,8 @@ rules:
 
         const config = getConfig(undefined, { ddMajor: 5 })
 
-        assert.strictEqual(config.service, 'default-service')
-        assert.notStrictEqual(config.service, 'my-nx-project')
+        assert.strictEqual(config.resource.DD_SERVICE, 'default-service')
+        assert.notStrictEqual(config.resource.DD_SERVICE, 'my-nx-project')
       }
     })
 
@@ -6752,7 +6843,7 @@ rules:
 
         const config = getConfig()
 
-        assert.strictEqual(config.service, 'default-service')
+        assert.strictEqual(config.resource.DD_SERVICE, 'default-service')
       }
     })
 
@@ -6763,7 +6854,7 @@ rules:
 
       const config = getConfig()
 
-      assert.strictEqual(config.service, 'node')
+      assert.strictEqual(config.resource.DD_SERVICE, 'node')
     })
 
     it('should warn about v6 behavior change in v5 when NX_TASK_TARGET_PROJECT is set without explicit config', () => {
@@ -6789,7 +6880,7 @@ rules:
 
       const config = getConfig(undefined, { ddMajor: 6 })
 
-      assert.strictEqual(config.service, 'my-nx-project')
+      assert.strictEqual(config.resource.DD_SERVICE, 'my-nx-project')
       assert.strictEqual(log.warn.called, false)
     })
 
@@ -7312,7 +7403,7 @@ rules:
 
       assert.strictEqual(config.DD_AGENTLESS_ENABLED, false)
       assert.strictEqual(config.tracing.DD_TRACE_EXPERIMENTAL_EXPORTER, '')
-      assert.strictEqual(config.protocolVersion, '0.4')
+      assert.strictEqual(config.agent.DD_TRACE_AGENT_PROTOCOL_VERSION, '0.4')
     })
 
     it('should preserve the default exporter configuration when LLMObs is enabled', () => {
@@ -7370,7 +7461,7 @@ rules:
 
       const config = getConfig()
 
-      assert.strictEqual(config.protocolVersion, '0.4')
+      assert.strictEqual(config.agent.DD_TRACE_AGENT_PROTOCOL_VERSION, '0.4')
     })
 
     it('should configure all supported features for agentless mode', () => {
@@ -8452,32 +8543,32 @@ rules:
       process.env.DD_SERVICE = 'test-service'
       const config = getConfig()
       assert.strictEqual(config.isServiceNameInferred, false)
-      assert.strictEqual(config.service, 'test-service')
+      assert.strictEqual(config.resource.DD_SERVICE, 'test-service')
     })
 
     it('should set isServiceNameInferred to false when options.service is defined', () => {
       const config = getConfig({ service: 'test-service-option' })
       assert.strictEqual(config.isServiceNameInferred, false)
-      assert.strictEqual(config.service, 'test-service-option')
+      assert.strictEqual(config.resource.DD_SERVICE, 'test-service-option')
     })
 
     it('should set isServiceNameInferred to false when OTEL_SERVICE_NAME is defined', () => {
       process.env.OTEL_SERVICE_NAME = 'test-service-otel'
       const config = getConfig()
       assert.strictEqual(config.isServiceNameInferred, false)
-      assert.strictEqual(config.service, 'test-service-otel')
+      assert.strictEqual(config.resource.DD_SERVICE, 'test-service-otel')
     })
 
     it('should set isServiceNameInferred to false when tags.service is defined', () => {
       const config = getConfig({ tags: { service: 'test-service-tags' } })
       assert.strictEqual(config.isServiceNameInferred, false)
-      assert.strictEqual(config.service, 'test-service-tags')
+      assert.strictEqual(config.resource.DD_SERVICE, 'test-service-tags')
     })
 
     it('should set isServiceNameInfered to true when no name is given', () => {
       const config = getConfig()
       assert.strictEqual(config.isServiceNameInferred, true)
-      assert.strictEqual(config.service, 'node')
+      assert.strictEqual(config.resource.DD_SERVICE, 'node')
     })
   })
 

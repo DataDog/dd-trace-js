@@ -83,7 +83,7 @@ describe('evaluation telemetry opt-out', () => {
       './flag-evaluations': Writer,
       './util': {
         setExposureDeliveryStrategy: (config, onRoute) => {
-          onRoute(true, { url: config.url, basePath: '/evp_proxy/v2' })
+          onRoute(true, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' })
         },
       },
     })
@@ -112,8 +112,8 @@ describe('evaluation telemetry opt-out', () => {
 
   async function register (enabled, consent = false, name = 'telemetry-opt-out', ready = true) {
     const config = {
-      url: new URL('http://localhost:8126'),
-      service: 'telemetry-opt-out',
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+      resource: { DD_SERVICE: 'telemetry-opt-out' },
       DD_METRICS_OTEL_ENABLED: true,
       featureFlags: {
         [option]: enabled,
@@ -476,7 +476,8 @@ describe('evaluation telemetry opt-out', () => {
     debugChannel.subscribe(onDebug)
     try {
       const provider = new Provider({ scope: () => ({ active: () => span }) }, {
-        url: new URL('http://localhost:8126'),
+        agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+        resource: {},
         debug: true,
         featureFlags: {
           [option]: true,
