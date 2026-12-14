@@ -613,7 +613,8 @@ describe('Plugin', function () {
 
       beforeEach(() => {
         config = {
-          headers: ['x-baz', 'x-foo'],
+          // `Headers.get()` throws for the last two names, which are not HTTP tokens.
+          headers: ['x-baz', 'x-foo', 'set-cookie', 'bad header', ':empty.name'],
         }
 
         return agent.load('fetch', config)
@@ -628,6 +629,7 @@ describe('Plugin', function () {
 
         app.get('/user', (req, res) => {
           res.setHeader('x-foo', 'bar')
+          res.setHeader('set-cookie', ['a=1', 'b=2'])
           res.status(200).send()
         })
 
@@ -638,6 +640,7 @@ describe('Plugin', function () {
 
               assert.strictEqual(meta[`${HTTP_REQUEST_HEADERS}.x-baz`], 'qux')
               assert.strictEqual(meta[`${HTTP_RESPONSE_HEADERS}.x-foo`], 'bar')
+              assert.strictEqual(meta[`${HTTP_RESPONSE_HEADERS}.set-cookie`], 'a=1,b=2')
             })
             .then(done)
             .catch(done)
@@ -648,6 +651,32 @@ describe('Plugin', function () {
             },
           }).catch(() => {})
         })
+      })
+
+      it('should keep tracing requests when configured header names are not HTTP tokens', async () => {
+        const app = express()
+
+        app.get('/user', (req, res) => {
+          res.setHeader('x-foo', 'bar')
+          res.status(200).send()
+        })
+
+        const port = await new Promise(resolve => {
+          appListener = server(app, resolve)
+        })
+
+        // A throw while tagging would leave the first span open and disable the plugin for the second request.
+        for (let i = 0; i < 2; i++) {
+          await Promise.all([
+            fetch(`http://localhost:${port}/user`),
+            agent.assertFirstTraceSpan({
+              meta: {
+                component: 'fetch',
+                [`${HTTP_RESPONSE_HEADERS}.x-foo`]: 'bar',
+              },
+            }),
+          ])
+        }
       })
     })
 

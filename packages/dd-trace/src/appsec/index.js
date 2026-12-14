@@ -10,6 +10,7 @@ const {
   multerParser,
   fastifyBodyParser,
   fastifyCookieParser,
+  fastifyRequestHandle,
   incomingHttpRequestStart,
   incomingHttpRequestEnd,
   lambdaStartInvocation,
@@ -30,6 +31,7 @@ const {
   responseSetHeader,
   informationalResponse,
   routerParam,
+  routerRouteCreate,
   fastifyResponseChannel,
   fastifyPathParams,
   stripeCheckoutSessionCreate,
@@ -39,11 +41,13 @@ const {
 const Reporter = require('./reporter')
 const appsecTelemetry = require('./telemetry')
 const apiSecurity = require('./api_security')
+const { onRequest: onFastifyRequest } = require('./api_security/normalized-route/fastify')
 const { setTemplates } = require('./blocking')
 const UserTracking = require('./user_tracking')
 const graphql = require('./graphql')
 const lambda = require('./lambda')
 const rasp = require('./rasp')
+const { onRouteCreate } = require('./api_security/normalized-route')
 const httpRequest = require('./handlers/http-request')
 const httpResponse = require('./handlers/http-response')
 const auth = require('./handlers/auth')
@@ -51,8 +55,7 @@ const payments = require('./handlers/payments')
 
 let isEnabled = false
 
-// Single source of truth for what enable() subscribes and disable() unsubscribes,
-// so the two can't drift apart.
+// Shared lifecycle for unconditional AppSec subscriptions.
 const channelHandlers = [
   [bodyParser, httpRequest.onRequestBodyParsed],
   [multerParser, httpRequest.onRequestBodyParsed],
@@ -74,6 +77,7 @@ const channelHandlers = [
   [fastifyCookieParser, httpRequest.onRequestCookieParser],
   [fastifyPathParams, httpRequest.onRequestProcessParams],
   [routerParam, httpRequest.onRequestProcessParams],
+  [routerRouteCreate, onRouteCreate],
   [responseBody, httpResponse.onResponseBody],
   [fastifyResponseChannel, httpResponse.onResponseBody],
   [responseWriteHead, httpResponse.onResponseWriteHead],
@@ -111,6 +115,10 @@ function enable (_config) {
 
     httpRequest.setConfig(_config)
 
+    if (_config.appsec.DD_API_SECURITY_ENABLED) {
+      fastifyRequestHandle.subscribe(onFastifyRequest)
+    }
+
     for (const [channel, handler] of channelHandlers) {
       channel.subscribe(handler)
     }
@@ -143,6 +151,8 @@ function disable () {
   httpRequest.setConfig(undefined)
 
   // Channel#unsubscribe() is undefined for non active channels
+  if (fastifyRequestHandle.hasSubscribers) fastifyRequestHandle.unsubscribe(onFastifyRequest)
+
   for (const [channel, handler] of channelHandlers) {
     if (channel.hasSubscribers) channel.unsubscribe(handler)
   }

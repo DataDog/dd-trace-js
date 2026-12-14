@@ -55,6 +55,13 @@ class McpPropagationPlugin extends Plugin {
     this.addSub('apm:mcp:client:request:inject', this.injectTraceContext.bind(this))
   }
 
+  /**
+   * @param {Parameters<Plugin['configure']>[0]} config
+   */
+  configure (config) {
+    super.configure(this._tracerConfig.mcp.DD_MCP_DISTRIBUTED_TRACING ? config : false)
+  }
+
   injectTraceContext (ctx) {
     const span = this.tracer.scope().active()
     if (!span) return
@@ -121,12 +128,20 @@ class McpServerRequestPlugin extends McpPlugin {
   static kind = 'server'
   getResource (ctx) { return getServerRequestResource(ctx.request) }
   getChildOf (ctx) {
+    if (!this._tracerConfig.mcp.DD_MCP_DISTRIBUTED_TRACING) {
+      return
+    }
+
     const traceContext = ctx.request?.params?._meta?.[DISTRIBUTED_TRACE_META_KEY]
-    if (!traceContext || typeof traceContext !== 'object') return
+    if (!traceContext || typeof traceContext !== 'object') {
+      return
+    }
 
     const childOf = this.tracer.extract('text_map', traceContext)
     const activeSpan = this.activeSpan
-    if (!childOf || activeSpan?.context().toTraceId() === childOf.toTraceId()) return
+    if (!childOf || activeSpan?.context().toTraceId() === childOf.toTraceId()) {
+      return
+    }
 
     return childOf
   }
@@ -172,14 +187,27 @@ class McpServerV2ToolCallPlugin extends McpServerToolCallPlugin {
   static prefix = 'tracing:orchestrion:@modelcontextprotocol/server:McpServer_executeToolHandler'
 }
 
-module.exports = [
-  McpPropagationPlugin,
+const clientPlugins = [
   McpToolCallPlugin,
   McpListToolsPlugin,
   McpListResourcesPlugin,
   McpReadResourcePlugin,
   McpListPromptsPlugin,
   McpGetPromptPlugin,
+]
+
+// SDK 2.x clients publish on the `@modelcontextprotocol/client` channels. The copies keep the 1.x component, so spans
+// do not depend on the SDK major version.
+const clientV2Plugins = clientPlugins.map(Plugin => class extends Plugin {
+  static id = `${Plugin.id}_v2`
+  static component = Plugin.id
+  static prefix = Plugin.prefix.replace('@modelcontextprotocol/sdk', '@modelcontextprotocol/client')
+})
+
+module.exports = [
+  McpPropagationPlugin,
+  ...clientPlugins,
+  ...clientV2Plugins,
   McpServerRequestPlugin,
   McpServerToolCallPlugin,
   McpServerV2ToolCallPlugin,

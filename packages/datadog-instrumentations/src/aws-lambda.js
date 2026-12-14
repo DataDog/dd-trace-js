@@ -14,6 +14,7 @@ const {
 // same marker. The value is the wrapper itself, so a second wrap of the same handler returns the
 // instrumented function rather than the raw one.
 const WRAPPED = Symbol.for('dd-trace.lambda.wrapped')
+const prepareChannel = dc.channel('datadog:aws-lambda:invocation:prepare')
 const invocationChannel = dc.tracingChannel('datadog:aws-lambda:invoke')
 
 /**
@@ -46,10 +47,16 @@ function wrapHandler (handler, config, monitor) {
 
     // The shim awaits its startup listeners before calling the adapter. Preserve that boundary so
     // legacy RIC captures native context completion methods before the adapter replaces them.
-    return invocationChannel.tracePromise(
+    // Resolve parent context before the invocation span starts. Diagnostic-channel publishing is synchronous,
+    // so the plugin supplies `preparation` when extraction must be awaited.
+    if (prepareChannel.hasSubscribers) prepareChannel.publish(invocationContext)
+    const invokeHandler = () => invocationChannel.tracePromise(
       () => Promise.resolve().then(() => Reflect.apply(invoke, this, args)),
       invocationContext
     )
+    return invocationContext.preparation
+      ? invocationContext.preparation.then(invokeHandler)
+      : invokeHandler()
   }
 
   // Frozen customer handlers cannot carry markers; share their identity through the tracer registry.

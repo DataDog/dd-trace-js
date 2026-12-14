@@ -47,7 +47,7 @@ function buildProcessTags (config) {
 
   // If config dependent tags keep growing, we should consider moving this into a function
   if (config?.isServiceNameInferred) {
-    tags.push(['svc.auto', config.service])
+    tags.push(['svc.auto', config.resource.DD_SERVICE])
   } else if (config) {
     tags.push(['svc.user', true])
   }
@@ -72,7 +72,7 @@ function buildProcessTags (config) {
 // Singleton with constant defaults so pre-init reads don't blow up
 const processTags = module.exports = {
   /**
-   * @param {import('../config/config-base')} config
+   * @param {import('../config/config-base')} [config]
    */
   initialize (config) {
     // check if one of the properties added during build exist and if so return

@@ -1,5 +1,9 @@
 'use strict'
 
+// Capture real timers at module load time, before any test can install fake timers.
+const realClearTimeout = clearTimeout
+const realSetTimeout = setTimeout
+
 const fs = require('node:fs')
 const path = require('node:path')
 const { performance } = require('node:perf_hooks')
@@ -423,7 +427,7 @@ function finishEfdSuiteAdmissionRequest (requestId, allowed) {
   const request = pendingEfdSuiteAdmissionRequests.get(requestId)
   if (!request) return
 
-  clearTimeout(request.timeout)
+  realClearTimeout(request.timeout)
   pendingEfdSuiteAdmissionRequests.delete(requestId)
   request.resolve(allowed)
 }
@@ -453,7 +457,7 @@ function handleEfdSuiteAdmissionResponse (message) {
 /**
  * Returns the child-process or worker-thread sender used by the current Vitest worker.
  *
- * @returns {((message: unknown) => void)|undefined}
+ * @returns {((message: unknown, onError: () => void) => void)|undefined}
  */
 function getEfdSuiteAdmissionSender () {
   if (didInitializeEfdSuiteAdmissionTransport) return sendEfdSuiteAdmissionMessage
@@ -461,10 +465,14 @@ function getEfdSuiteAdmissionSender () {
 
   if (typeof process.send === 'function') {
     process.on('message', handleEfdSuiteAdmissionResponse)
-    sendEfdSuiteAdmissionMessage = process.send.bind(process)
+    sendEfdSuiteAdmissionMessage = (message, onError) => {
+      process.send(message, (error) => {
+        if (error) onError()
+      })
+    }
   } else if (!isMainThread && parentPort) {
     parentPort.on('message', handleEfdSuiteAdmissionResponse)
-    sendEfdSuiteAdmissionMessage = parentPort.postMessage.bind(parentPort)
+    sendEfdSuiteAdmissionMessage = message => parentPort.postMessage(message)
   }
   return sendEfdSuiteAdmissionMessage
 }
@@ -482,7 +490,7 @@ function requestEfdSuiteAdmission (testSuite, hasNewTest) {
 
   const requestId = ++nextEfdSuiteAdmissionRequestId
   return new Promise(resolve => {
-    const timeout = setTimeout(
+    const timeout = realSetTimeout(
       () => finishEfdSuiteAdmissionRequest(requestId, false),
       EFD_SUITE_ADMISSION_TIMEOUT_MS
     )
@@ -490,7 +498,10 @@ function requestEfdSuiteAdmission (testSuite, hasNewTest) {
     pendingEfdSuiteAdmissionRequests.set(requestId, { resolve, timeout })
 
     try {
-      sendMessage([VITEST_WORKER_EFD_SUITE_ADMISSION_REQUEST_CODE, { hasNewTest, requestId, testSuite }])
+      sendMessage(
+        [VITEST_WORKER_EFD_SUITE_ADMISSION_REQUEST_CODE, { hasNewTest, requestId, testSuite }],
+        () => finishEfdSuiteAdmissionRequest(requestId, false)
+      )
     } catch {
       finishEfdSuiteAdmissionRequest(requestId, false)
     }

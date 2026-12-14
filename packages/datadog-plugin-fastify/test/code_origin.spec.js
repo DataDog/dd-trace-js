@@ -27,7 +27,9 @@ describe('Plugin', () => {
           app = fastify()
 
           if (semver.intersects(version, '>=3')) {
-            await app.register(require('../../../versions/middie').get())
+            // Only plugin test setup installs `versions/`, so the type check cannot resolve this module.
+            const middiePath = '../../../versions/middie'
+            await app.register(require(middiePath).get())
           }
         })
 
@@ -59,7 +61,7 @@ describe('Plugin', () => {
         })
 
         describe('code origin for spans enabled', () => {
-          if (semver.satisfies(specificVersion, '<4')) return // TODO: Why doesn't it work on older versions?
+          if (semver.satisfies(specificVersion, '<4.10')) return // Public request.routeOptions is required.
 
           const configs = [{}, { codeOriginForSpans: { enabled: true } }]
 

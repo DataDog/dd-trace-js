@@ -36,7 +36,7 @@ class BenchmarkWorker extends OriginalWorker {
 }
 
 const agentInfoPath = require.resolve('../../../packages/dd-trace/src/agent/info')
-require.cache[agentInfoPath] = { exports: { fetchAgentInfo } }
+require.cache[agentInfoPath] = /** @type {import('node:module').Module} */ ({ exports: { fetchAgentInfo } })
 
 // The benchmark has no active trace, so provide the production no-op tracer for
 // the paused-frame expression without loading the debugger before its worker is replaced.
@@ -74,34 +74,30 @@ const breakpoint = { sourceFile, line }
 // WARNING: Keep this fixture aligned with dd-trace's default config, apart from benchmark-specific overrides.
 const captureTimeoutMs = Number(process.env.DD_DYNAMIC_INSTRUMENTATION_CAPTURE_TIMEOUT_MS || '1000')
 const evaluationTimeoutMs = Number(process.env.DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS || '50')
-const redactedIdentifiers = []
-const redactionExcludedIdentifiers = []
+const url = new URL('http://127.0.0.1:8126')
+const service = 'debugger-benchmark'
 const config = {
   DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED: false,
   DD_TRACE_GIT_METADATA_ENABLED: false,
   debug: false,
   dynamicInstrumentation: {
-    captureTimeoutMs,
     DD_DYNAMIC_INSTRUMENTATION_CAPTURE_TIMEOUT_MS: captureTimeoutMs,
-    enabled: true,
     DD_DYNAMIC_INSTRUMENTATION_ENABLED: true,
     DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS: evaluationTimeoutMs,
-    probeFile: undefined,
     DD_DYNAMIC_INSTRUMENTATION_PROBE_FILE: undefined,
-    redactedIdentifiers,
-    DD_DYNAMIC_INSTRUMENTATION_REDACTED_IDENTIFIERS: redactedIdentifiers,
-    redactionExcludedIdentifiers,
-    DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: redactionExcludedIdentifiers,
-    uploadIntervalSeconds: 1,
+    DD_DYNAMIC_INSTRUMENTATION_REDACTED_IDENTIFIERS: [],
+    DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: [],
     DD_DYNAMIC_INSTRUMENTATION_UPLOAD_INTERVAL_SECONDS: 1,
   },
   env: undefined,
   hostname: 'debugger-benchmark',
   logLevel: 'error',
   port: 8126,
-  service: 'debugger-benchmark',
+  service,
+  resource: { DD_SERVICE: service },
   tags: { 'runtime-id': 'debugger-benchmark' },
-  url: new URL('http://127.0.0.1:8126'),
+  agent: { DD_TRACE_AGENT_URL: url },
+  url,
   version: undefined,
 }
 
@@ -172,7 +168,11 @@ function startDebugger (onProbeInstalled) {
     removeProductHandler () {},
   }
 
-  start(config, rc)
+  // The benchmark provides only the configuration fields and Remote Config methods the debugger uses.
+  start(
+    /** @type {Parameters<typeof start>[0]} */ (/** @type {unknown} */ (config)),
+    /** @type {Parameters<typeof start>[1]} */ (/** @type {unknown} */ (rc))
+  )
 
   assert.ok(globalThis[Symbol.for('dd-trace')].utilTypes, 'debugger.start did not populate utilTypes')
 }

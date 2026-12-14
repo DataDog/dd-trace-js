@@ -28,6 +28,7 @@ jobs:
         with:
           scope: DataDog/test-environment
           policy: dd-trace-js
+          pool_name: dd-octo-sts
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           token: ${{ steps.octo-sts.outputs.token }}
@@ -185,8 +186,10 @@ jobs:
       TEST_OPTIMIZATION_NODE_SHARD: ${{ matrix.node-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/dd-sts-api-key
-        id: dd-sts
+      - uses: ./.github/actions/dd-wif
+        id: dd-wif
+        with:
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
         continue-on-error: true
       - uses: ./.github/actions/node
         with:
@@ -199,7 +202,7 @@ jobs:
       - run: npm run test:integration:playwright:coverage
         env:
           NODE_OPTIONS: "-r ./ci/init"
-          DD_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
+          DD_API_KEY: ${{ steps.dd-wif.outputs.api_key }}
           SPEC: ${{ matrix.spec }}
       - uses: ./.github/actions/coverage
         with:
@@ -224,8 +227,10 @@ jobs:
       DD_CIVISIBILITY_AGENTLESS_ENABLED: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/dd-sts-api-key
-        id: dd-sts
+      - uses: ./.github/actions/dd-wif
+        id: dd-wif
+        with:
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
         continue-on-error: true
       - uses: ./.github/actions/node
         with:
@@ -236,7 +241,7 @@ jobs:
           NODE_OPTIONS: "-r ./ci/init"
           MOCHA_VERSION: ${{ matrix.mocha-version }}
           SPEC: ${{ matrix.spec }}
-          DD_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
+          DD_API_KEY: ${{ steps.dd-wif.outputs.api_key }}
       - uses: ./.github/actions/coverage
         with:
           flags: test-optimization-mocha-${{ matrix.version }}-${{ matrix.mocha-version }}-${{ matrix.spec }}
@@ -254,13 +259,13 @@ jobs:
           - node-version: oldest
             webdriverio-version: oldest
             spec: webdriverio
-          - node-version: '22.23.4'
+          - node-version: '22.24.0'
             webdriverio-version: latest
             spec: webdriverio
           - node-version: oldest
             webdriverio-version: oldest
             spec: webdriverio.failure-videos
-          - node-version: '22.23.4'
+          - node-version: '22.24.0'
             webdriverio-version: latest
             spec: webdriverio.failure-videos
           - node-version: oldest
@@ -271,11 +276,11 @@ jobs:
             webdriverio-version: oldest
             spec: webdriverio.test-optimization
             adapter: jasmine
-          - node-version: '22.23.4'
+          - node-version: '22.24.0'
             webdriverio-version: latest
             spec: webdriverio.test-optimization
             adapter: mocha
-          - node-version: '22.23.4'
+          - node-version: '22.24.0'
             webdriverio-version: latest
             spec: webdriverio.test-optimization
             adapter: jasmine
@@ -360,23 +365,25 @@ jobs:
       DD_CIVISIBILITY_AGENTLESS_ENABLED: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/dd-sts-api-key
-        id: dd-sts
+      - uses: ./.github/actions/dd-wif
+        id: dd-wif
+        with:
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
         continue-on-error: true
       - uses: ./.github/actions/node
         with:
           version: ${{ matrix.version }}
-      - uses: ./.github/actions/install
       - name: Simulate the v5 release line for Jest 25 compatibility
         if: matrix.jest-version == '25.5.1'
         run: npm pkg set version=5.0.0
+      - uses: ./.github/actions/install
       - run: npm run test:integration:jest:coverage -- --grep "$JEST_TEST_PATTERN"
         env:
           NODE_OPTIONS: "-r ./ci/init"
           JEST_VERSION: ${{ matrix.jest-version }}
           JEST_TEST_PATTERN: ${{ matrix.test-pattern }}
           SPEC: ${{ matrix.spec }}
-          DD_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
+          DD_API_KEY: ${{ steps.dd-wif.outputs.api_key }}
       - uses: ./.github/actions/coverage
         with:
           flags: test-optimization-jest-${{ matrix.version }}-${{ matrix.jest-version }}
@@ -407,8 +414,10 @@ jobs:
       DD_CIVISIBILITY_AGENTLESS_ENABLED: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/dd-sts-api-key
-        id: dd-sts
+      - uses: ./.github/actions/dd-wif
+        id: dd-wif
+        with:
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
         continue-on-error: true
       - uses: ./.github/actions/node
         with:
@@ -419,7 +428,7 @@ jobs:
           NODE_OPTIONS: "-r ./ci/init"
           CUCUMBER_VERSION: ${{ matrix.cucumber-version }}
           SPEC: ${{ matrix.spec }}
-          DD_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
+          DD_API_KEY: ${{ steps.dd-wif.outputs.api_key }}
       - uses: ./.github/actions/coverage
         with:
           flags: test-optimization-cucumber-${{ matrix.version }}-${{ matrix.cucumber-version }}-${{ matrix.spec }}
@@ -477,8 +486,10 @@ jobs:
       OPTIONS_OVERRIDE: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/dd-sts-api-key
-        id: dd-sts
+      - uses: ./.github/actions/dd-wif
+        id: dd-wif
+        with:
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
         continue-on-error: true
       - uses: ./.github/actions/node
         with:
@@ -491,7 +502,7 @@ jobs:
       - run: npm run test:integration:selenium:coverage
         env:
           NODE_OPTIONS: "-r ./ci/init"
-          DD_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
+          DD_API_KEY: ${{ steps.dd-wif.outputs.api_key }}
       - uses: ./.github/actions/coverage
         with:
           flags: test-optimization-selenium-${{ matrix.version }}
@@ -545,8 +556,10 @@ jobs:
       DD_CIVISIBILITY_AGENTLESS_ENABLED: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/dd-sts-api-key
-        id: dd-sts
+      - uses: ./.github/actions/dd-wif
+        id: dd-wif
+        with:
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
         continue-on-error: true
       - uses: ./.github/actions/node
         with:
@@ -573,7 +586,7 @@ jobs:
           CYPRESS_MODULE_TYPE: ${{ matrix.module-type }}
           OPTIONS_OVERRIDE: 1
           SPEC: ${{ matrix.spec }}
-          DD_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
+          DD_API_KEY: ${{ steps.dd-wif.outputs.api_key }}
       - uses: ./.github/actions/coverage
         with:
           flags: test-optimization-cypress-${{ matrix.version }}-${{ matrix.cypress-version }}-${{ matrix.module-type }}
@@ -623,8 +636,10 @@ jobs:
       OPTIONS_OVERRIDE: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/dd-sts-api-key
-        id: dd-sts
+      - uses: ./.github/actions/dd-wif
+        id: dd-wif
+        with:
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
         continue-on-error: true
       - uses: ./.github/actions/node
         with:
@@ -638,7 +653,7 @@ jobs:
             ${{ (matrix.spec == 'vitest.core' || matrix.spec == 'vitest.retries') && matrix.vitest-version == 'all'
             && 'oldest,latest' || '' }}
           VITEST_VERSION: ${{ matrix.vitest-version }}
-          DD_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
+          DD_API_KEY: ${{ steps.dd-wif.outputs.api_key }}
       - uses: ./.github/actions/coverage
         with:
           flags: test-optimization-vitest-${{ matrix.version }}
@@ -659,7 +674,7 @@ jobs:
             browser-provider: playwright
             container-image: ${{ fromJson(needs.playwright-image.outputs.images).latest.latest }}
           # Use the same WebdriverIO-compatible runtime as integration-webdriverio above.
-          - version: '22.23.4'
+          - version: '22.24.0'
             browser-provider: webdriverio
             container-image: ${{ needs.browser-tools.outputs.image }}
             browser-binary: /usr/bin/google-chrome
@@ -676,8 +691,10 @@ jobs:
       OPTIONS_OVERRIDE: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/dd-sts-api-key
-        id: dd-sts
+      - uses: ./.github/actions/dd-wif
+        id: dd-wif
+        with:
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
         continue-on-error: true
       - uses: ./.github/actions/node
         with:
@@ -695,7 +712,7 @@ jobs:
       - run: npm run test:integration:vitest:coverage
         env:
           NODE_OPTIONS: "-r ./ci/init"
-          DD_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
+          DD_API_KEY: ${{ steps.dd-wif.outputs.api_key }}
           SPEC: vitest.browser
           VITEST_BROWSER_PROVIDER: ${{ matrix.browser-provider }}
           VITEST_BROWSER_BINARY: ${{ matrix.browser-binary }}

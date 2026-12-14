@@ -35,7 +35,9 @@ describe('vitest worker env', () => {
     }
 
     if (process.env.EXPECT_DD_NODE_OPTIONS_STRIPPED) {
-      expect(process.env.NODE_OPTIONS || '').not.toMatch(/dd-trace\/(?:register\.js|ci\/init(?:\.js)?)/)
+      expect(process.env.NODE_OPTIONS || '').not.toMatch(
+        /dd-trace\/(?:register\.[cm]?js|loader-hook\.mjs|initialize\.mjs|ci\/init(?:\.js)?)/
+      )
     }
 
     if (process.env.EXPECT_DD_NODE_OPTIONS_PRESERVED) {

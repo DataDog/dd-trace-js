@@ -70,7 +70,7 @@ function createInferredProxySpan (headers, childOf, tracer, reqCtx, traceCtx, co
   log.debug('Successfully extracted inferred span info %s for proxy:', proxyContext, proxyContext.proxySystemName)
 
   const meta = {
-    service: proxyContext.domainName || tracer._config.service,
+    service: proxyContext.domainName || tracer._config.resource.DD_SERVICE,
     component: proxySpanInfo.component,
     [SPAN_TYPE]: 'web',
     [SPAN_KIND]: 'server',
@@ -143,16 +143,14 @@ function extractInferredProxyContext (headers) {
     return null
   }
 
+  const requestPath = headers[PROXY_HEADER_PATH]
+
   return {
     requestTime: headers[PROXY_HEADER_START_TIME_MS]
       ? Number.parseInt(headers[PROXY_HEADER_START_TIME_MS], 10)
       : Date.now(),
     method: headers[PROXY_HEADER_HTTPMETHOD],
-    path: headers[PROXY_HEADER_PATH]
-      ? (headers[PROXY_HEADER_PATH].startsWith('/')
-          ? headers[PROXY_HEADER_PATH]
-          : '/' + headers[PROXY_HEADER_PATH])
-      : headers[PROXY_HEADER_PATH],
+    path: requestPath && !requestPath.startsWith('/') ? '/' + requestPath : requestPath,
     stage: headers[PROXY_HEADER_STAGE],
     domainName: headers[PROXY_HEADER_DOMAIN],
     proxySystemName: headers[PROXY_HEADER_SYSTEM],

@@ -25,6 +25,7 @@ const {
   AGENT_VERSION,
   METRICS,
   TOOL_DEFINITIONS,
+  INTENT,
   PARENT_ID_KEY,
   INPUT_MESSAGES,
   OUTPUT_MESSAGES,
@@ -133,7 +134,7 @@ class LLMObsTagger {
       registry.get(parent)?.[ML_APP] ||
       span.context()._trace.tags[PROPAGATED_ML_APP_KEY] ||
       this.#config.llmobs.DD_LLMOBS_ML_APP ||
-      this.#config.service // this should always have a default
+      this.#config.resource.DD_SERVICE // this should always have a default
 
     if (!spanMlApp) {
       throw new Error(
@@ -377,6 +378,30 @@ class LLMObsTagger {
     } else {
       this.#handleFailure('Tool definitions must be a non-empty array.', 'invalid_tool_definitions')
     }
+  }
+
+  /**
+   * @param {import('../opentracing/span')} span
+   * @param {string} intent
+   */
+  tagIntent (span, intent) {
+    this._setTag(span, INTENT, intent)
+  }
+
+  /**
+   * @param {import('../opentracing/span')} span
+   * @returns {string | undefined}
+   */
+  getSessionId (span) {
+    return registry.get(span)?.[SESSION_ID]
+  }
+
+  /**
+   * @param {import('../opentracing/span')} span
+   * @param {string} sessionId
+   */
+  tagSessionId (span, sessionId) {
+    this._setTag(span, SESSION_ID, sessionId)
   }
 
   tagMetadata (span, metadata) {

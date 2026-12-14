@@ -31,7 +31,7 @@
   "ignorePaths": [
     "**/node_modules/**"
   ],
-  "timezone": "UTC",
+  "timezone": "America/New_York",
   "dependencyDashboard": true,
   "automergeType": "pr",
   "automergeStrategy": "squash",
@@ -44,7 +44,7 @@
   "lockFileMaintenance": {
     "enabled": true,
     "schedule": [
-      "* 0-4 * * 0"
+      "* 3-7 * * 0"
     ]
   },
   "packageRules": [
@@ -66,6 +66,27 @@
         "replacement"
       ],
       "enabled": false
+    },
+    {
+      "description": "Update Node.js test aliases within their major versions",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchFileNames": [
+        "packages/dd-trace/test/plugins/versions/package.json"
+      ],
+      "matchDepNames": [
+        "/^node-[0-9]+$/"
+      ],
+      "matchPackageNames": [
+        "node"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "minimumReleaseAge": "3 days",
+      "enabled": true
     },
     {
       "description": "Automerge Sunday lockfile maintenance",

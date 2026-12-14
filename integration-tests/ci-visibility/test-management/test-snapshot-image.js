@@ -22,10 +22,15 @@ describe('snapshot', () => {
     const b64Wrong = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC'
     const wrongImage = Buffer.from(b64Wrong, 'base64') // Different 1x1 image
 
+    const snapshotOptions = {}
+    if (process.env.IMAGE_SNAPSHOT_DIFF_DIR) {
+      snapshotOptions.customDiffDir = process.env.IMAGE_SNAPSHOT_DIFF_DIR
+    }
+
     if (++retryCounter > 2) {
-      expect(img).toMatchImageSnapshot()
+      expect(img).toMatchImageSnapshot(snapshotOptions)
     } else {
-      expect(wrongImage).toMatchImageSnapshot()
+      expect(wrongImage).toMatchImageSnapshot(snapshotOptions)
     }
   })
 })

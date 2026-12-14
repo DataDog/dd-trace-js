@@ -4,6 +4,7 @@ const { getHeadersSize, getSizeOrZero } = require('../../dd-trace/src/datastream
 const ConsumerPlugin = require('../../dd-trace/src/plugins/consumer')
 const { storage } = require('../../datadog-core')
 const reconstructPubSubRequestContext = require('./pubsub-request-context')
+const { getSubscriptionName, getTopicName } = require('./resource-names')
 
 /**
  * PULL SUBSCRIPTION: Service explicitly pulls messages from Pub/Sub and processes them.
@@ -93,8 +94,9 @@ class GoogleCloudPubsubConsumerPlugin extends ConsumerPlugin {
     const subscription = message._subscriber._subscription
     const topic = subscription?.metadata?.topic || message.attributes?.['pubsub.topic']
 
-    const batchRequestTraceId = message.attributes?.['_dd.pubsub_request.trace_id']
-    const batchRequestSpanId = message.attributes?.['_dd.pubsub_request.span_id']
+    const propagationEnabled = this._tracerConfig.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED
+    const batchRequestTraceId = propagationEnabled ? message.attributes?.['_dd.pubsub_request.trace_id'] : undefined
+    const batchRequestSpanId = propagationEnabled ? message.attributes?.['_dd.pubsub_request.span_id'] : undefined
 
     // Parse batch metadata once upfront for reuse
     const batchSizeStr = message.attributes?.['_dd.batch.size']
@@ -102,7 +104,8 @@ class GoogleCloudPubsubConsumerPlugin extends ConsumerPlugin {
     const batchSize = batchSizeStr ? Number(batchSizeStr) : undefined
     const batchIndex = batchIndexStr ? Number(batchIndexStr) : undefined
 
-    let childOf = this.tracer.extract('text_map', message.attributes)
+    // `null` rather than `undefined`: startSpan would otherwise fall back to the active span as the parent.
+    let childOf = propagationEnabled ? this.tracer.extract('text_map', message.attributes) : null
 
     let pubsubRequestContext
     const isFirstMessage = batchIndex === 0
@@ -127,6 +130,15 @@ class GoogleCloudPubsubConsumerPlugin extends ConsumerPlugin {
       'pubsub.subscription_type': 'pull',
       'messaging.operation': 'receive',
     }
+
+    // The topic is only known from cached subscription metadata or the name the producer propagated.
+    const topicFullName = getTopicName(topic)
+    if (topicFullName) meta['gcp.pubsub.topic.name'] = topicFullName
+    // Before 4.0 a subscription created with an auto-detected project keeps `{{projectId}}` in its name; the
+    // subscriber resolved it to open the stream that delivered this message.
+    const subscriptionFullName = getSubscriptionName(subscription.name) ??
+      getSubscriptionName(message._subscriber?.name)
+    if (subscriptionFullName) meta['gcp.pubsub.subscription.name'] = subscriptionFullName
 
     let batchContext
     if (batchRequestTraceId && batchRequestSpanId) {

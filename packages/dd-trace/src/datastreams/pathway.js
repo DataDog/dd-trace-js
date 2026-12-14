@@ -18,11 +18,25 @@ const { writeFnv64LE } = require('./fnv')
 
 const cache = new LRUCache({ max: 500 })
 const seeds = new LRUCache({ max: 100 })
+const ENTRY_PARENT_HASH = Buffer.alloc(8)
 let nextSeedId = 0
-/** @type {{ id: number, state: Buffer } | undefined} */
+/** @typedef {{ id: number, state: Buffer }} HashSeed */
+/** @type {HashSeed | undefined} */
 let lastSeed
 /** @type {unknown[]} */
 let lastSeedInputs = []
+
+/**
+ * @callback FixedPathwayHasher
+ * @param {string} service
+ * @param {string | undefined} env
+ * @param {Buffer} parentHash
+ * @param {string | undefined} processTags
+ * @param {string | null | undefined} containerTagsHash
+ * @returns {Buffer}
+ */
+/** @type {WeakMap<string[], FixedPathwayHasher>} */
+const fixedEdgeTags = new WeakMap()
 
 // dd-trace-java hashes these tag keys in this order, not alphabetically. Keys it does not know are
 // hashed after them, alphabetically.
@@ -48,10 +62,14 @@ const UNHASHED_TAG_KEYS = new Set([
   'has_routing_key',
 ])
 
+// dd-trace-java aggregates stats per pathway hash and these tags (DataStreamsTags aggregation tags), so
+// has_routing_key and partition variants of one pathway share a stats point.
+const AGGREGATION_TAG_PREFIXES = ['ds.name:', 'ds.namespace:', 'manual_checkpoint:', 'group:', 'consumer_group:']
+/** @type {WeakMap<Buffer, string>} */
+const statsPointKeys = new WeakMap()
+
 const PATHWAY_CONTEXT_BYTES = 20
 
-// Reused across `encodePathwayContext` calls; the buffer is fully rewritten before each
-// `Buffer.from(...)` copy-out so callers never observe mutation between checkpoints.
 const pathwayScratch = Buffer.allocUnsafe(PATHWAY_CONTEXT_BYTES)
 
 /**
@@ -70,7 +88,7 @@ function tagRank (tag) {
 }
 
 /**
- * @param {string[]} sortedEdgeTags
+ * @param {readonly string[]} sortedEdgeTags
  */
 function hashedEdgeTags (sortedEdgeTags) {
   return sortedEdgeTags
@@ -88,7 +106,7 @@ function hashedEdgeTags (sortedEdgeTags) {
  * @param {string | undefined} env
  * @param {string | undefined} processTags
  * @param {string | null | undefined} containerTagsHash
- * @returns {{ id: number, state: Buffer }}
+ * @returns {HashSeed}
  */
 function nodeHashSeed (service, env, processTags, containerTagsHash) {
   if (
@@ -117,11 +135,7 @@ function nodeHashSeed (service, env, processTags, containerTagsHash) {
 }
 
 /**
- * Sorts `edgeTags` in place.
- *
- * Returns one Buffer instance per distinct set of arguments while it stays cached: StatsBucket keys
- * stats points by that instance, which keeps tags left out of the hash, such as `group`, in separate
- * stats points.
+ * Sorts `edgeTags` in place unless the tags have already been prepared.
  *
  * @param {string} service
  * @param {string | undefined} env
@@ -132,38 +146,97 @@ function nodeHashSeed (service, env, processTags, containerTagsHash) {
  * @returns {Buffer} Pathway hash as uint64 little-endian.
  */
 function computeHash (service, env, edgeTags, parentHash, processTags, containerTagsHash) {
-  edgeTags.sort()
-  const seed = nodeHashSeed(service, env, processTags, containerTagsHash)
-  const key = `${seed.id}\0${edgeTags.join('\0')}\0${parentHash.toString('hex')}`
+  const fixed = fixedEdgeTags.get(edgeTags)
+  if (fixed !== undefined) return fixed(service, env, parentHash, processTags, containerTagsHash)
 
-  let value = cache.get(key)
-  if (value) {
-    return value
+  for (let index = 1; index < edgeTags.length; index++) {
+    if (edgeTags[index] < edgeTags[index - 1]) {
+      edgeTags.sort()
+      break
+    }
   }
+  const seed = nodeHashSeed(service, env, processTags, containerTagsHash)
+  const key = pathwayCachePrefix(seed, edgeTags.join('\0')) + parentHash.toString('hex')
+  return cache.get(key) ?? cachePathwayHash(key, seed, Buffer.from(hashedEdgeTags(edgeTags), 'utf8'), parentHash)
+}
 
+/**
+ * @param {HashSeed} seed
+ * @param {string} edgeKey
+ */
+function pathwayCachePrefix (seed, edgeKey) {
+  return `${seed.id}\0${edgeKey}\0`
+}
+
+/**
+ * @param {string} key
+ * @param {HashSeed} seed
+ * @param {Buffer} tagBytes
+ * @param {Buffer} parentHash
+ */
+function cachePathwayHash (key, seed, tagBytes, parentHash) {
   const pathwayInput = Buffer.alloc(16)
-  writeFnv64LE(Buffer.from(hashedEdgeTags(edgeTags), 'utf8'), pathwayInput, 0, seed.state)
+  writeFnv64LE(tagBytes, pathwayInput, 0, seed.state)
   parentHash.copy(pathwayInput, 8)
-  value = Buffer.allocUnsafe(8)
+  const value = Buffer.allocUnsafe(8)
   writeFnv64LE(pathwayInput, value, 0)
   cache.set(key, value)
   return value
 }
 
 /**
- * @param {object} dataStreamsContext
- * @param {Buffer} dataStreamsContext.hash
- * @param {number} dataStreamsContext.pathwayStartNs
- * @param {number} dataStreamsContext.edgeStartNs
- * @returns {Buffer}
+ * @param {'direction:in' | 'direction:out'} direction
  */
-function encodePathwayContext (dataStreamsContext) {
-  let offset = dataStreamsContext.hash.copy(pathwayScratch, 0)
-  offset = encodeVarintInto(pathwayScratch, offset, Math.round(dataStreamsContext.pathwayStartNs / 1e6))
-  offset = encodeVarintInto(pathwayScratch, offset, Math.round(dataStreamsContext.edgeStartNs / 1e6))
-  // No-op when offset >= PATHWAY_CONTEXT_BYTES; otherwise pads stale bytes from a previous call.
-  pathwayScratch.fill(0, offset, PATHWAY_CONTEXT_BYTES)
-  return Buffer.from(pathwayScratch.subarray(0, PATHWAY_CONTEXT_BYTES))
+function prepareHttpEdgeTags (direction) {
+  const edgeTags = [direction, 'type:http']
+  const edgeKey = edgeTags.join('\0')
+  const tagBytes = Buffer.from(edgeTags.join(''), 'utf8')
+  let fixedSeed
+  let keyPrefix
+  let rootHash
+
+  fixedEdgeTags.set(edgeTags, (service, env, parentHash, processTags, containerTagsHash) => {
+    const seed = nodeHashSeed(service, env, processTags, containerTagsHash)
+    if (seed !== fixedSeed) {
+      fixedSeed = seed
+      keyPrefix = pathwayCachePrefix(seed, edgeKey)
+      rootHash = undefined
+    }
+    const isRoot = parentHash === ENTRY_PARENT_HASH
+    if (isRoot && rootHash !== undefined) return rootHash
+
+    const key = keyPrefix + parentHash.toString('hex')
+    const hash = cache.get(key) ?? cachePathwayHash(key, seed, tagBytes, parentHash)
+    if (isRoot) rootHash = hash
+    return hash
+  })
+  return edgeTags
+}
+
+/**
+ * Key of the stats point a checkpoint aggregates into, as dd-trace-java's aggregation hash.
+ *
+ * A hash Buffer from computeHash always stands for one tag set, because its cache key holds every tag, so the key
+ * is built once per Buffer.
+ *
+ * @param {Buffer} hash Pathway hash as uint64 little-endian.
+ * @param {readonly string[]} edgeTags
+ */
+function statsPointKey (hash, edgeTags) {
+  let key = statsPointKeys.get(hash)
+  if (key !== undefined) return key
+
+  key = hash.toString('latin1')
+  for (const tag of edgeTags) {
+    for (const prefix of AGGREGATION_TAG_PREFIXES) {
+      if (tag.startsWith(prefix)) {
+        key += `\0${tag}`
+        break
+      }
+    }
+  }
+  statsPointKeys.set(hash, key)
+  return key
 }
 
 /**
@@ -173,8 +246,12 @@ function encodePathwayContext (dataStreamsContext) {
  * @param {number} dataStreamsContext.edgeStartNs
  */
 function encodePathwayContextBase64 (dataStreamsContext) {
-  const encodedPathway = encodePathwayContext(dataStreamsContext)
-  return encodedPathway.toString('base64')
+  let offset = dataStreamsContext.hash.copy(pathwayScratch, 0)
+  offset = encodeVarintInto(pathwayScratch, offset, Math.round(dataStreamsContext.pathwayStartNs / 1e6))
+  offset = encodeVarintInto(pathwayScratch, offset, Math.round(dataStreamsContext.edgeStartNs / 1e6))
+  // No-op when offset >= PATHWAY_CONTEXT_BYTES; otherwise pads stale bytes from a previous call.
+  pathwayScratch.fill(0, offset, PATHWAY_CONTEXT_BYTES)
+  return pathwayScratch.toString('base64')
 }
 
 /**
@@ -185,18 +262,15 @@ function decodePathwayContext (pathwayContext) {
   if (pathwayContext == null || pathwayContext.length < 8) {
     return null
   }
-  // hash and parent hash are in LE
-  const pathwayHash = pathwayContext.subarray(0, 8)
-  const encodedTimestamps = pathwayContext.subarray(8)
-  const [pathwayStartMs, encodedTimeSincePrev] = decodeVarint(encodedTimestamps)
+  const [pathwayStartMs, edgeOffset] = decodeVarint(pathwayContext, 8)
   if (pathwayStartMs === undefined) {
     return null
   }
-  const [edgeStartMs] = decodeVarint(encodedTimeSincePrev)
+  const [edgeStartMs] = decodeVarint(pathwayContext, edgeOffset)
   if (edgeStartMs === undefined) {
     return null
   }
-  return { hash: pathwayHash, pathwayStartNs: pathwayStartMs * 1e6, edgeStartNs: edgeStartMs * 1e6 }
+  return { hash: pathwayContext.subarray(0, 8), pathwayStartNs: pathwayStartMs * 1e6, edgeStartNs: edgeStartMs * 1e6 }
 }
 
 /**
@@ -269,9 +343,8 @@ const DsmPathwayCodec = {
 
 module.exports = {
   computePathwayHash: computeHash,
-  encodePathwayContext,
-  decodePathwayContext,
-  encodePathwayContextBase64,
-  decodePathwayContextBase64,
+  prepareHttpEdgeTags,
+  ENTRY_PARENT_HASH,
   DsmPathwayCodec,
+  statsPointKey,
 }

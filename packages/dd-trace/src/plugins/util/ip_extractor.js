@@ -31,6 +31,9 @@ const privateCIDRs = [
   'fd00::/8',
 ]
 
+// Node reports IPv4 peers of dual-stack sockets as "::ffff:a.b.c.d".
+const IPV4_MAPPED_REGEX = /^(?:::ffff:([\d.]{7,15})|\[::ffff:([\d.]{7,15})\](?::\d+)?)$/i
+
 const privateIPMatcher = new net.BlockList()
 
 for (const cidr of privateCIDRs) {
@@ -119,6 +122,12 @@ function findFirstIp (str, isForwardedHeader) {
 function cleanIp (input) {
   const colonIndex = input.indexOf(':')
   if (colonIndex !== -1 && input.includes('.')) {
+    // The bare and bracketed mapped forms start with "::" and "[::", respectively.
+    if (colonIndex < 2) {
+      const mapped = IPV4_MAPPED_REGEX.exec(input)
+      if (mapped) return mapped[1] ?? mapped[2]
+    }
+
     // treat it as ipv4 with port
     return input.slice(0, colonIndex).trim()
   }

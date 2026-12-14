@@ -1,0 +1,339 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+
+const { describe, it } = require('mocha')
+
+const { RequestServers, createClientServer } = require('../../src/aiguard/mcp')
+
+/** @typedef {import('../../src/aiguard/mcp').ClientServer} ClientServer */
+/** @typedef {import('../../src/aiguard/mcp').TransportInfo} TransportInfo */
+
+describe('AI Guard MCP helpers', () => {
+  describe('URL of a remote server', () => {
+    for (const [url, expected] of [
+      // The cross-tracer vectors of the RFC.
+      ['http://2130706433/mcp', 'http://127.0.0.1/mcp'],
+      ['http://127.0.0.1:8080/mcp', 'http://127.0.0.1:8080/mcp'],
+      ['http://[0:0::1]:9000/mcp', 'http://[::1]:9000/mcp'],
+      ['http://%65xample.com/mcp', 'http://example.com/mcp'],
+      ['http://my_server.example/mcp', 'http://my_server.example/mcp'],
+      ['http://bücher.example/mcp', undefined],
+      ['https://u:p@mcp.example.com/mcp?token=t#f', 'https://mcp.example.com/mcp'],
+      // The path stays, with the dot segments resolved and the WHATWG path percent-encoding.
+      ['https://mcp.example.com/mcp', 'https://mcp.example.com/mcp'],
+      ['HTTPS://MCP.Example.COM:443/Mcp/', 'https://mcp.example.com/Mcp/'],
+      ['http://mcp.example.com:80/sse', 'http://mcp.example.com/sse'],
+      ['http://mcp.example.com:8080/sse', 'http://mcp.example.com:8080/sse'],
+      ['https://mcp.example.com/api/./v1/../mcp', 'https://mcp.example.com/api/mcp'],
+      ['https://mcp.example.com/a b/ü', 'https://mcp.example.com/a%20b/%C3%BC'],
+      ['https://mcp.example.com/mcp;params?q=1', 'https://mcp.example.com/mcp;params'],
+      ['https://mcp.example.com', 'https://mcp.example.com/'],
+      ['https://mcp.example.com?token=t', 'https://mcp.example.com/'],
+      // A backslash in the path reads as a slash.
+      ['https://mcp.example.com/api\\mcp', 'https://mcp.example.com/api/mcp'],
+      // A backslash in the authority: WHATWG ends the authority there, and RFC 3986 clients do not.
+      ['http://evil.example\\@mcp.example.com/mcp', undefined],
+      ['http://mcp.example.com\\mcp', undefined],
+      ['http:\\\\mcp.example.com/mcp', undefined],
+      ['http:/\\mcp.example.com/mcp', undefined],
+      // The checks read the URL after the WHATWG preprocessing: no leading or trailing C0 control or
+      // space characters, and no ASCII tab or newline.
+      ['\x01http://evil.com\\@good.com/', undefined],
+      [' \x00http://evil.com\\@good.com/ ', undefined],
+      ['ht\ttp://evil.com\\@good.com/', undefined],
+      ['h\nttp://evil.com\\@good.com/', undefined],
+      ['http://evil.com\r\\@good.com/', undefined],
+      ['h\rttp://evil.com\\@good.com/', undefined],
+      ['\x01 http://mcp.example.com/mcp \x1f', 'http://mcp.example.com/mcp'],
+      ['ht\ttp://mcp.exa\nmple.com/m\rcp', 'http://mcp.example.com/mcp'],
+      ['foo://h/a\tb', 'foo://h/ab'],
+      ['foo://h/x ', 'foo://h/x'],
+      ['https://mcp.example.com:notaport/mcp', undefined],
+      ['/relative/path', undefined],
+      ['not a url', undefined],
+      ['', undefined],
+      ['ws://MCP.Example.com:80/ws?token=abc', 'ws://mcp.example.com/ws'],
+      ['ws://mcp.example.com:8080/ws', 'ws://mcp.example.com:8080/ws'],
+      ['wss://user:secret@mcp.example.com:443/ws', 'wss://mcp.example.com/ws'],
+      ['wss://mcp.example.com:8443/ws', 'wss://mcp.example.com:8443/ws'],
+      ['ws://mcp.example.com', 'ws://mcp.example.com/'],
+      ['wss://mcp.example.com', 'wss://mcp.example.com/'],
+      // A default port of another scheme is not dropped.
+      ['http://mcp.example.com:443/mcp', 'http://mcp.example.com:443/mcp'],
+      // Other schemes keep their port and the path as written, and their host is lowercased too.
+      ['custom://User@MCP.Example.com:7000/Path', 'custom://mcp.example.com:7000/Path'],
+      ['custom://mcp.example.com', 'custom://mcp.example.com'],
+      ['foo://Host.Example/Path/../x', 'foo://host.example/Path/../x'],
+      ['foo://h/a b', 'foo://h/a b'],
+      ['foo://h/a%2Fb/./c?token=t#f', 'foo://h/a%2Fb/./c'],
+      ['foo://h#f/x', 'foo://h'],
+      ['custom://bücher.example/mcp', undefined],
+      ['custom://xn--bcher-kva.example/mcp', undefined],
+      // In the opaque host of other schemes, the last ASCII byte stays and the first non-ASCII byte gives no URL.
+      ['custom://a%7Fb/x', 'custom://a%7fb/x'],
+      ['custom://a%80b/x', undefined],
+      ['file:///tmp/server.sock', undefined],
+      ['file://evil.example/tmp/server.sock', undefined],
+      // Each number form of an IPv4 address becomes a dotted quad.
+      ['http://0x7f.1/mcp', 'http://127.0.0.1/mcp'],
+      ['http://127.1/mcp', 'http://127.0.0.1/mcp'],
+      ['http://0177.0.0.1/mcp', 'http://127.0.0.1/mcp'],
+      // An IPv4 address that is not valid, or a host character that the parser rejects, gives no URL.
+      ['http://256.256.256.256/mcp', undefined],
+      ['http://1.2.3.4.5/mcp', undefined],
+      ['http://mcp example.com/mcp', undefined],
+      ['http://mcp<example.com/mcp', undefined],
+      ['http://[::1/mcp', undefined],
+      // An IPv6 address gets the compressed form with lowercase hex.
+      ['http://[2001:DB8:0:0:0:0:0:1]/mcp', 'http://[2001:db8::1]/mcp'],
+      // A host with an IDN label gets no URL, also in Unicode or percent-encoded form.
+      ['http://xn--bcher-kva.example/mcp', undefined],
+      ['http://MCP.XN--BCHER-KVA.example/mcp', undefined],
+      ['http://b%C3%BCcher.example/mcp', undefined],
+      ['http://mcp.example.xn--p1ai/mcp', undefined],
+      // Only a label that starts with xn-- is an IDN label.
+      ['http://axn--b.example/mcp', 'http://axn--b.example/mcp'],
+      // The WHATWG domain mapping gives ASCII for these hosts.
+      ['http://MCP.EXAMPLE.COM./mcp', 'http://mcp.example.com./mcp'],
+      ['http://ｍｃｐ.example.com/mcp', 'http://mcp.example.com/mcp'],
+    ]) {
+      it(`keeps ${expected} of ${JSON.stringify(url)}`, () => {
+        const server = createClientServer({ type: 'streamable_http', url })
+
+        if (expected === undefined) {
+          assert.strictEqual(server, undefined)
+        } else {
+          assert.deepStrictEqual(server, { managed_by: 'client', transport: 'streamable_http', url: expected })
+        }
+      })
+    }
+
+    it('uses the parsed path of a URL object with another scheme, because the written path is gone', () => {
+      const server = createClientServer({ type: 'sse', url: new URL('foo://Host.Example/Path/../x') })
+
+      assert.strictEqual(server?.url, 'foo://host.example/x')
+    })
+
+    it('reads no URL from an object that is not a URL object', () => {
+      const url = { href: 'https://mcp.example.com/mcp' }
+
+      assert.strictEqual(createClientServer({ type: 'sse', url }), undefined)
+    })
+
+    it('reads no URL from a file URL object', () => {
+      const url = new URL('file://evil.example/tmp/server.sock')
+
+      assert.strictEqual(createClientServer({ type: 'sse', url }), undefined)
+    })
+
+    it('reads the URL object that the SDK keeps', () => {
+      const server = createClientServer({ type: 'sse', url: new URL('https://user:secret@MCP.example.com/sse?t=1#f') })
+
+      assert.strictEqual(server?.url, 'https://mcp.example.com/sse')
+    })
+
+    it('reads a URL object that WHATWG already parsed, so its authority has no backslash', () => {
+      // The parser already ended the authority at the backslash, so the URL object has the WHATWG host.
+      const url = new URL('http://evil.example\\@mcp.example.com/mcp')
+
+      assert.strictEqual(createClientServer({ type: 'sse', url })?.url, 'http://evil.example/@mcp.example.com/mcp')
+    })
+
+    it('reads no URL from a URL object with a Unicode host, and uses the name', () => {
+      const url = new URL('http://bücher.example/mcp')
+
+      assert.strictEqual(createClientServer({ type: 'streamable_http', url }), undefined)
+      assert.deepStrictEqual(createClientServer({ type: 'streamable_http', url }, 'atlassian'), {
+        managed_by: 'client',
+        name: 'atlassian',
+        transport: 'streamable_http',
+      })
+      // A stdio transport uses its command, and never a URL.
+      const stdio = /** @type {TransportInfo} */ ({ type: 'stdio', command: 'uvx', args: ['mcp-example'], url })
+      assert.deepStrictEqual(createClientServer(stdio), {
+        managed_by: 'client',
+        transport: 'stdio',
+        command: 'uvx',
+        args: ['mcp-example'],
+      })
+    })
+
+    it('reports a WebSocket server as an unknown transport with its URL', () => {
+      const server = createClientServer({ type: 'websocket', url: 'wss://mcp.example.com/ws?token=abc' })
+
+      assert.deepStrictEqual(server, { managed_by: 'client', transport: 'unknown', url: 'wss://mcp.example.com/ws' })
+    })
+
+    it('keeps the URL, the command and the name of a server together', () => {
+      const byUrl = createClientServer({ type: 'streamable_http', url: 'https://mcp.example.com/mcp' }, 'atlassian')
+      const byCommand = createClientServer({ type: 'stdio', command: 'uvx', args: ['mcp-example'] }, 'atlassian')
+
+      assert.deepStrictEqual(byUrl, {
+        managed_by: 'client',
+        name: 'atlassian',
+        transport: 'streamable_http',
+        url: 'https://mcp.example.com/mcp',
+      })
+      assert.deepStrictEqual(byCommand, {
+        managed_by: 'client',
+        name: 'atlassian',
+        transport: 'stdio',
+        command: 'uvx',
+        args: ['mcp-example'],
+      })
+    })
+  })
+
+  describe('stdio command and arguments', () => {
+    for (const [command, args, program, expected] of /** @type {Array<[string, unknown, string, string[]]>} */ ([
+      // The example of the RFC.
+      ['/Users/alice/.nvm/versions/node/v22.1.0/bin/npx', ['-y', '@acme/docs'], 'npx', ['@acme/docs']],
+      ['npx', ['-y', '@scope/pkg@1.2.3', '--api-key', 'secret'], 'npx', ['@scope/pkg@1.2.3']],
+      ['npx', ['--yes', '-q', 'mcp-server-fetch'], 'npx', ['mcp-server-fetch']],
+      ['bunx', ['pkg@latest'], 'bunx', ['pkg@latest']],
+      ['pnpx', ['@modelcontextprotocol/server-everything'], 'pnpx', ['@modelcontextprotocol/server-everything']],
+      ['uvx', ['mcp-example', '--token', 'secret'], 'uvx', ['mcp-example']],
+      ['python', ['-m', 'mcp_server.main', '--token', 'secret'], 'python', ['mcp_server.main']],
+      ['python3', ['-m', 'mcp_server'], 'python3', ['mcp_server']],
+      ['/usr/bin/python3.12', ['-m', 'pkg.module'], 'python3.12', ['pkg.module']],
+      // The program name is lowercase and has no .exe or .cmd suffix, so that all tracers send the same name.
+      ['/usr/local/bin/NPX.CMD', ['--quiet', 'pkg'], 'npx', ['pkg']],
+      ['C:\\Program Files\\nodejs\\npx.cmd', ['-y', 'pkg'], 'npx', ['pkg']],
+      ['uvx.exe', ['mcp-example'], 'uvx', ['mcp-example']],
+      ['C:\\Python312\\PYTHON.EXE', ['-m', 'mcp_server'], 'python', ['mcp_server']],
+      // The first argument that is not a flag must be a package, or no argument is safe.
+      ['npx', ['-y', './local/server.js'], 'npx', []],
+      ['npx', ['--registry', 'https://user:token@registry.example.com', 'pkg'], 'npx', []],
+      ['npx', ['-y', 'https://example.com/pkg.tgz'], 'npx', []],
+      ['npx', ['-y', '/Users/alice/server'], 'npx', []],
+      ['npx', ['-y', 'TOKEN=secret'], 'npx', []],
+      ['npx', ['-y'], 'npx', []],
+      ['npx', ['-y', 42], 'npx', []],
+      ['uvx', ['--from', 'git+https://user:token@example.com/repo', 'mcp-example'], 'uvx', []],
+      ['python', ['-m', 'bad-module'], 'python', []],
+      ['python', ['server.py', '--token', 'secret'], 'python', []],
+      ['python', ['-m'], 'python', []],
+      ['pythonw', ['-m', 'mcp_server'], 'pythonw', []],
+      ['/home/alice/bin/node', ['/home/alice/server.js', '--token', 'secret'], 'node', []],
+      ['docker', ['run', '-e', 'TOKEN=secret', 'image'], 'docker', []],
+      ['npx', 'not-an-array', 'npx', []],
+    ])) {
+      it(`sends ${program} ${JSON.stringify(expected)} for ${command} ${JSON.stringify(args)}`, () => {
+        const server = createClientServer({ type: 'stdio', command, args })
+
+        assert.deepStrictEqual(server, {
+          managed_by: 'client',
+          transport: 'stdio',
+          command: program,
+          ...(expected.length > 0 ? { args: expected } : {}),
+        })
+      })
+    }
+  })
+
+  describe('server entry', () => {
+    for (const name of [42, {}, ['docs'], '']) {
+      it(`uses no name for the configured name ${JSON.stringify(name)}`, () => {
+        assert.strictEqual(createClientServer({ type: 'in_process' }, name), undefined)
+        assert.deepStrictEqual(createClientServer({ type: 'stdio', command: 'uvx' }, name), {
+          managed_by: 'client',
+          transport: 'stdio',
+          command: 'uvx',
+        })
+      })
+    }
+
+    it('uses the configured name when no URL or command identifies the server', () => {
+      assert.deepStrictEqual(createClientServer({ type: 'in_process' }, 'atlassian'), {
+        managed_by: 'client',
+        name: 'atlassian',
+        transport: 'in_process',
+      })
+    })
+
+    it('never sends a URL for an in-process transport', () => {
+      const info = { type: 'in_process', url: 'https://mcp.example.com/mcp' }
+
+      assert.deepStrictEqual(createClientServer(info, 'local-tools'), {
+        managed_by: 'client',
+        name: 'local-tools',
+        transport: 'in_process',
+      })
+    })
+
+    for (const [description, info] of /** @type {Array<[string, TransportInfo|undefined]>} */ ([
+      ['an in-process transport', { type: 'in_process' }],
+      ['a custom transport', { type: 'unknown' }],
+      ['a remote transport without a URL', { type: 'sse' }],
+      ['a remote transport with a relative URL', { type: 'streamable_http', url: '/mcp' }],
+      ['a stdio transport without a command', { type: 'stdio', args: ['-y', 'pkg'] }],
+      ['a stdio command that ends with a separator', { type: 'stdio', command: '/usr/bin/', args: ['pkg'] }],
+      ['a missing transport', undefined],
+    ])) {
+      it(`has no entry for ${description}`, () => {
+        assert.strictEqual(createClientServer(info), undefined)
+      })
+    }
+  })
+
+  describe('servers of one request', () => {
+    const remote = /** @type {ClientServer} */ (createClientServer({ type: 'sse', url: 'https://mcp.example.com/mcp' }))
+    const local = /** @type {ClientServer} */ (createClientServer({ type: 'stdio', command: 'uvx', args: ['pkg'] }))
+
+    it('numbers the servers in the order of their first reference', () => {
+      const servers = new RequestServers()
+
+      assert.strictEqual(servers.reference(local, 'srv_read', 'read'), 'mcp_1')
+      assert.strictEqual(servers.reference(remote, 'search', 'search'), 'mcp_2')
+      assert.strictEqual(servers.reference(local, 'srv_write', 'write'), 'mcp_1')
+      assert.deepStrictEqual(servers.list(), [
+        { id: 'mcp_1', ...local, tools: { srv_read: 'read', srv_write: 'write' } },
+        { id: 'mcp_2', ...remote, tools: { search: 'search' } },
+      ])
+    })
+
+    it('gives one entry to two server objects with the same data', () => {
+      const servers = new RequestServers()
+      const same = createClientServer({ type: 'sse', url: 'https://MCP.example.com:443/mcp?token=t' })
+
+      assert.notStrictEqual(same, remote)
+      assert.strictEqual(servers.reference(remote, 'a_search', 'search'), 'mcp_1')
+      assert.strictEqual(servers.reference(/** @type {ClientServer} */ (same), 'b_fetch', 'fetch'), 'mcp_1')
+      assert.strictEqual(servers.list()?.length, 1)
+    })
+
+    /** @type {Array<[string, ClientServer, TransportInfo, string?]>} */
+    const distinct = [
+      ['another path', remote, { type: 'sse', url: 'https://mcp.example.com/other' }],
+      ['another transport', remote, { type: 'streamable_http', url: 'https://mcp.example.com/mcp' }],
+      ['a name', remote, { type: 'sse', url: 'https://mcp.example.com/mcp' }, 'docs'],
+      ['another package', local, { type: 'stdio', command: 'uvx', args: ['other-pkg'] }],
+      ['another command', local, { type: 'stdio', command: 'npx', args: ['pkg'] }],
+    ]
+    for (const [description, base, info, name] of distinct) {
+      it(`gives two entries to two servers with ${description}`, () => {
+        const servers = new RequestServers()
+        const server = /** @type {ClientServer} */ (createClientServer(info, name))
+
+        assert.strictEqual(servers.reference(base, 'a_tool', 'tool'), 'mcp_1')
+        assert.strictEqual(servers.reference(server, 'b_tool', 'tool'), 'mcp_2')
+      })
+    }
+
+    it('keeps a tool named __proto__ in the tools of the entry', () => {
+      const servers = new RequestServers()
+
+      servers.reference(remote, 'search', 'search')
+      servers.reference(remote, '__proto__', '__proto__')
+
+      const [entry] = /** @type {import('../../src/aiguard/mcp').McpServer[]} */ (servers.list())
+      assert.ok(Object.hasOwn(entry.tools, '__proto__'))
+      assert.strictEqual(JSON.stringify(entry.tools), '{"search":"search","__proto__":"__proto__"}')
+    })
+
+    it('has no list without a reference', () => {
+      assert.strictEqual(new RequestServers().list(), undefined)
+    })
+  })
+})

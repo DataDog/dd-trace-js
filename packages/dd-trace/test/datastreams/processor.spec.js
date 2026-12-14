@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { randomBytes } = require('node:crypto')
 const { hostname } = require('node:os')
 const { inspect } = require('node:util')
 
@@ -9,10 +10,12 @@ const sinon = require('sinon')
 const proxyquire = require('proxyquire')
 
 require('../setup/core')
+const { setHttpServerCheckpoint } = require('../../src/datastreams/http')
 const { DsmPathwayCodec } = require('../../src/datastreams/pathway')
 const { PATHWAY_FIELD_BYTES } = require('../../src/datastreams/size')
 const { LogCollapsingLowestDenseDDSketch } = require('../../../../vendor/dist/@datadog/sketches-js')
 const propagationHash = require('../../src/propagation-hash')
+const telemetryMetrics = require('../../src/telemetry/metrics')
 
 const HIGH_ACCURACY_DISTRIBUTION = 0.0075
 
@@ -98,9 +101,9 @@ describe('StatsBucket', () => {
       const checkpoints = buckets.checkpoints
       assert.ok(bucket instanceof StatsPoint)
       assert.strictEqual(checkpoints.size, 1)
-      const [key, value] = Array.from(checkpoints.entries())[0]
-      assert.strictEqual(key.toString(), mockCheckpoint.hash.toString())
+      const [value] = checkpoints.values()
       assert.ok(value instanceof StatsPoint)
+      assert.strictEqual(value.hash, mockCheckpoint.hash.readBigUInt64LE())
     })
 
     it('should not add a new entry if matching key is found', () => {
@@ -113,6 +116,23 @@ describe('StatsBucket', () => {
       buckets.forCheckpoint(mockCheckpoint)
       buckets.forCheckpoint(anotherMockCheckpoint)
       assert.strictEqual(buckets.checkpoints.size, 2)
+    })
+
+    it('stops adding entries at 2000 checkpoints but keeps aggregating existing ones', () => {
+      const checkpointFor = index => {
+        const hash = Buffer.alloc(8)
+        hash.writeUInt32LE(index)
+        return { ...mockCheckpoint, hash }
+      }
+      const first = checkpointFor(0)
+      const firstPoint = buckets.forCheckpoint(first)
+      for (let index = 1; index < 2000; index++) {
+        assert.ok(buckets.forCheckpoint(checkpointFor(index)) instanceof StatsPoint)
+      }
+
+      assert.strictEqual(buckets.forCheckpoint(checkpointFor(2000)), undefined)
+      assert.strictEqual(buckets.forCheckpoint(first), firstPoint)
+      assert.strictEqual(buckets.checkpoints.size, 2000)
     })
   })
 
@@ -205,13 +225,14 @@ describe('DataStreamsProcessor', () => {
   let payloadSize
 
   const config = {
-    dsmEnabled: true,
+    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
     hostname: '127.0.0.1',
     port: 8126,
-    url: new URL('http://127.0.0.1:8126'),
+    flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
+    dataStreams: { DD_DATA_STREAMS_ENABLED: true },
+    resource: { DD_SERVICE: 'service1' },
     env: 'test',
     version: 'v1',
-    service: 'service1',
     tags: { foo: 'foovalue', bar: 'barvalue' },
   }
 
@@ -231,11 +252,11 @@ describe('DataStreamsProcessor', () => {
     sinon.assert.calledWith(DataStreamsWriter, {
       hostname: config.hostname,
       port: config.port,
-      url: config.url,
+      url: config.agent.DD_TRACE_AGENT_URL,
     })
     assert.ok(processor.buckets instanceof TimeBuckets)
     assert.strictEqual(processor.hostname, hostname())
-    assert.strictEqual(processor.enabled, config.dsmEnabled)
+    assert.strictEqual(processor.enabled, config.dataStreams.DD_DATA_STREAMS_ENABLED)
     assert.strictEqual(processor.env, config.env)
     assert.deepStrictEqual(processor.tags, config.tags)
   })
@@ -486,6 +507,78 @@ describe('DataStreamsProcessor', () => {
     ])
   })
 
+  describe('stats points', () => {
+    let clock
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ now: DEFAULT_TIMESTAMP, toFake: ['Date'] })
+    })
+
+    afterEach(() => {
+      clock.restore()
+    })
+
+    function bucketPoints () {
+      return [...processor.bucketFromTimestamp(DEFAULT_TIMESTAMP * 1e6).checkpoints.values()]
+    }
+
+    it('keeps one point per pathway and consumer group when more pathways repeat than the hash cache holds', () => {
+      const parents = Array.from({ length: 300 }, (_, index) => {
+        const hash = Buffer.alloc(8)
+        hash.writeUInt32LE(index + 1)
+        return { hash, pathwayStartNs: DEFAULT_TIMESTAMP * 1e6, edgeStartNs: DEFAULT_TIMESTAMP * 1e6 }
+      })
+
+      for (let round = 0; round < 4; round++) {
+        for (const parent of parents) {
+          processor.setCheckpoint(['direction:in', 'group:g1', 'topic:t', 'type:kafka'], null, parent)
+          processor.setCheckpoint(['direction:in', 'group:g2', 'topic:t', 'type:kafka'], null, parent)
+        }
+      }
+
+      const points = bucketPoints()
+      assert.strictEqual(points.length, 600)
+      assert.strictEqual(new Set(points.map(point => point.hash)).size, 300)
+      for (const point of points) {
+        assert.strictEqual(point.edgeLatency.count, 4)
+      }
+    })
+
+    for (const [name, tags] of [
+      ['has_routing_key', ['has_routing_key:true', 'has_routing_key:false']],
+      ['partition', ['partition:1', 'partition:2']],
+    ]) {
+      it(`aggregates checkpoints that differ only in ${name} into one point`, () => {
+        for (const tag of tags) {
+          processor.setCheckpoint(['direction:out', 'exchange:e', tag, 'type:rabbitmq'], null, null)
+        }
+
+        const points = bucketPoints()
+        assert.strictEqual(points.length, 1)
+        assert.strictEqual(points[0].edgeLatency.count, 2)
+      })
+    }
+
+    for (const [name, tags] of [
+      ['consumer_group', ['consumer_group:a', 'consumer_group:b']],
+      ['ds.name', ['ds.name:a', 'ds.name:b']],
+      ['ds.namespace', ['ds.namespace:a', 'ds.namespace:b']],
+      ['group', ['group:a', 'group:b']],
+      ['manual_checkpoint', ['manual_checkpoint:false', 'manual_checkpoint:true']],
+    ]) {
+      it(`keeps checkpoints that differ only in ${name} as separate points under one hash`, () => {
+        for (const tag of tags) {
+          processor.setCheckpoint(['direction:in', tag, 'topic:t', 'type:kafka'], null, null)
+        }
+
+        const points = bucketPoints()
+        assert.strictEqual(points.length, 2)
+        assert.strictEqual(points[0].hash, points[1].hash)
+        assert.deepStrictEqual(points.map(point => point.edgeLatency.count), [1, 1])
+      })
+    }
+  })
+
   describe('process tags', () => {
     const serializedProcessTags = 'entrypoint.basedir:src,entrypoint.name:server,entrypoint.type:script,' +
       'entrypoint.workdir:orders,package.json.name:orders-api,svc.user:true'
@@ -493,7 +586,7 @@ describe('DataStreamsProcessor', () => {
     /**
      * @param {boolean} enabled
      */
-    function processorWithProcessTags (enabled) {
+    function tracerWithProcessTags (enabled) {
       const processTags = { serialized: serializedProcessTags }
       const ownPropagationHash = proxyquire('../../src/propagation-hash', { '../process-tags': processTags })
       ownPropagationHash.configure({ DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED: enabled })
@@ -503,36 +596,108 @@ describe('DataStreamsProcessor', () => {
         '../process-tags': processTags,
         '../propagation-hash': ownPropagationHash,
       })
-      const withProcessTags = new Processor({ ...config, service: 'service-b', env: 'test' })
+      const withProcessTags = new Processor({
+        ...config,
+        resource: { ...config.resource, DD_SERVICE: 'service-b' },
+        env: 'test',
+      })
       clearTimeout(withProcessTags.timer)
-      return withProcessTags
+      return { tracer: { _dataStreamsProcessor: withProcessTags }, ownPropagationHash }
     }
 
     it('folds process tags and the container tags hash into the pathway hash when enabled', () => {
-      const ctx = processorWithProcessTags(true).setCheckpoint(['direction:in', 'type:http'], null, null)
+      const { tracer } = tracerWithProcessTags(true)
+      const ctx = setHttpServerCheckpoint(tracer, null, {})
 
       // Expected hash comes from dd-trace-java's FNV64Hash, BaseHash and DataStreamsTags with these process tags.
       assert.strictEqual(ctx.hash.readBigUInt64LE(), 14083664075716441722n)
     })
 
     it('leaves process tags and the container tags hash out when disabled', () => {
-      const ctx = processorWithProcessTags(false).setCheckpoint(['direction:in', 'type:http'], null, null)
+      const { tracer } = tracerWithProcessTags(false)
+      const ctx = setHttpServerCheckpoint(tracer, null, {})
 
       // Expected hash comes from dd-trace-java's FNV64Hash with process tags off.
       assert.strictEqual(ctx.hash.readBigUInt64LE(), 11375375775841093325n)
     })
+
+    it('uses the inbound parent after recording a root HTTP checkpoint', () => {
+      const { tracer } = tracerWithProcessTags(false)
+      const headers = { 'dd-pathway-ctx-base64': 'H4OEGOxLc6SA5MeIumj058eIumg=' }
+
+      const root = setHttpServerCheckpoint(tracer, null, {})
+      const child = setHttpServerCheckpoint(tracer, null, headers)
+      const nextRoot = setHttpServerCheckpoint(tracer, null, {})
+
+      assert.strictEqual(root.hash.readBigUInt64LE(), 11375375775841093325n)
+      assert.strictEqual(child.hash.readBigUInt64LE(), 11291553564431990061n)
+      assert.deepStrictEqual(nextRoot.hash, root.hash)
+    })
+
+    it('uses the current container tags hash for repeated HTTP checkpoints', () => {
+      const { tracer, ownPropagationHash } = tracerWithProcessTags(true)
+      const original = setHttpServerCheckpoint(tracer, null, {}).hash
+      assert.deepStrictEqual(setHttpServerCheckpoint(tracer, null, {}).hash, original)
+
+      ownPropagationHash.updateContainerTagsHash('1234567890abcdef')
+      const changed = setHttpServerCheckpoint(tracer, null, {}).hash
+      assert.notDeepStrictEqual(changed, original)
+      assert.deepStrictEqual(setHttpServerCheckpoint(tracer, null, {}).hash, changed)
+
+      ownPropagationHash.updateContainerTagsHash('c0ffee1234567890')
+      assert.deepStrictEqual(setHttpServerCheckpoint(tracer, null, {}).hash, original)
+    })
+  })
+})
+
+describe('DataStreamsProcessor with forged parent contexts', () => {
+  let processor
+  let clock
+  let dropped
+
+  beforeEach(() => {
+    processor = new DataStreamsProcessor({
+      dataStreams: { DD_DATA_STREAMS_ENABLED: true },
+      flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
+      env: 'test',
+      resource: { DD_SERVICE: 'service1' },
+    })
+    clearTimeout(processor.timer)
+    clock = sinon.useFakeTimers({ now: DEFAULT_TIMESTAMP, toFake: ['Date'] })
+    dropped = sinon.spy(
+      telemetryMetrics.manager.namespace('tracers').count('data_streams.checkpoints_dropped', ['reason:bucket_full']),
+      'inc'
+    )
+  })
+
+  afterEach(() => {
+    dropped.restore()
+    clock.restore()
+  })
+
+  it('bounds the checkpoints a bucket holds and counts the dropped ones', () => {
+    for (let index = 0; index < 5000; index++) {
+      const header = Buffer.concat([randomBytes(8), Buffer.alloc(12)]).toString('base64')
+      const parent = DsmPathwayCodec.decode({ 'dd-pathway-ctx-base64': header })
+      processor.setCheckpoint(['direction:in', 'type:http'], null, parent, 0, 0)
+    }
+
+    const bucket = processor.bucketFromTimestamp(DEFAULT_TIMESTAMP * 1e6)
+    assert.strictEqual(bucket.checkpoints.size, 2000)
+    assert.strictEqual(dropped.callCount, 3000)
   })
 })
 
 describe('DataStreamsProcessor#setCheckpoint payload size', () => {
   const config = {
-    dsmEnabled: true,
+    flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
+    dataStreams: { DD_DATA_STREAMS_ENABLED: true },
+    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
     hostname: '127.0.0.1',
     port: 8126,
-    url: new URL('http://127.0.0.1:8126'),
+    resource: { DD_SERVICE: 'service1' },
     env: 'test',
     version: 'v1',
-    service: 'service1',
     tags: {},
   }
 
@@ -631,13 +796,14 @@ describe('CheckpointRegistry', () => {
 
 describe('DataStreamsProcessor.trackTransaction', () => {
   const config = {
-    dsmEnabled: true,
+    flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
+    dataStreams: { DD_DATA_STREAMS_ENABLED: true },
+    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
     hostname: '127.0.0.1',
     port: 8126,
-    url: new URL('http://127.0.0.1:8126'),
+    resource: { DD_SERVICE: 'service1' },
     env: 'test',
     version: 'v1',
-    service: 'service1',
     tags: {},
   }
 
@@ -660,7 +826,10 @@ describe('DataStreamsProcessor.trackTransaction', () => {
       './writer': { DataStreamsWriter },
       '../log': { warn: warnStub },
     })
-    const disabledProcessor = new PatchedProcessor({ ...config, dsmEnabled: false })
+    const disabledProcessor = new PatchedProcessor({
+      ...config,
+      dataStreams: { DD_DATA_STREAMS_ENABLED: false },
+    })
     clearTimeout(disabledProcessor.timer)
     disabledProcessor.trackTransaction('tx-001', 'ingested')
     assert.strictEqual(disabledProcessor.buckets.size, 0)
@@ -737,13 +906,14 @@ describe('DataStreamsProcessor.trackTransaction', () => {
 
 describe('_serializeBuckets with transactions', () => {
   const config = {
-    dsmEnabled: true,
+    flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
+    dataStreams: { DD_DATA_STREAMS_ENABLED: true },
+    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
     hostname: '127.0.0.1',
     port: 8126,
-    url: new URL('http://127.0.0.1:8126'),
+    resource: { DD_SERVICE: 'service1' },
     env: 'test',
     version: 'v1',
-    service: 'service1',
     tags: {},
   }
 

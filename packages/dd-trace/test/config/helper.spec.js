@@ -1,6 +1,8 @@
 'use strict'
 
-const assert = require('assert')
+const assert = require('node:assert/strict')
+const { execFileSync } = require('node:child_process')
+
 const sinon = require('sinon')
 const { it, describe, beforeEach, afterEach } = require('mocha')
 const proxyquire = require('proxyquire')
@@ -239,6 +241,54 @@ describe('config-helper env resolution', () => {
     assert.strictEqual(getValueFromEnvSources('DD_TRACE_LOG_LEVEL'), 'debug')
   })
 
+  it('compiles a configured validator on first use', () => {
+    const helperPath = require.resolve('../../src/config/helper')
+    const schemaPath = require.resolve('../../src/config/supported-configurations.json')
+    const source = `
+      process.env = { AWS_LAMBDA_FUNCTION_NAME: 'config-test' }
+      const name = 'DD_DBM_PROPAGATION_MODE'
+      const { supportedConfigurations } = require(${JSON.stringify(schemaPath)})
+      const pattern = '^(' + supportedConfigurations[name][0].allowed + ')$'
+      let constructions = 0
+      globalThis.RegExp = new Proxy(RegExp, {
+        construct (target, args, newTarget) {
+          if (args[0] === pattern) constructions++
+          return Reflect.construct(target, args, newTarget)
+        },
+      })
+      const { getValueFromEnvSources } = require(${JSON.stringify(helperPath)})
+      const read = () => [getValueFromEnvSources(name), constructions]
+      const initial = read()
+      process.env[name] = 'SERVICE'
+      console.log(JSON.stringify([initial, read(), read()]))
+    `
+    const output = execFileSync(process.execPath, ['-e', source], {
+      encoding: 'utf8',
+      env: { ...process.env, NODE_OPTIONS: '' },
+    })
+
+    assert.deepStrictEqual(JSON.parse(output), [['disabled', 0], ['service', 1], ['service', 1]])
+  })
+
+  it('accepts registered defaults for options with an allowed pattern', () => {
+    const { supportedConfigurations } = /** @type {import('../../src/config/helper').SupportedConfigurationsJson} */ (
+      require('../../src/config/supported-configurations.json')
+    )
+    process.env = {}
+
+    for (const [name, [entry]] of Object.entries(supportedConfigurations)) {
+      if (!entry.allowed || entry.default === null) continue
+
+      const defaultValue = getValueFromEnvSources(name)
+      process.env[name] = String(entry.default)
+      const configured = getValueFromEnvSources(name, true)
+
+      assert.notStrictEqual(configured, undefined, name)
+      assert.deepStrictEqual(configured, defaultValue, name)
+      delete process.env[name]
+    }
+  })
+
   describe('with stable config and env vars', () => {
     beforeEach(() => {
       // Re-load module with stable config enabled (non-serverless)
@@ -324,7 +374,7 @@ describe('config-helper env resolution', () => {
     })
 
     it('returns the env name from the highest-priority valid source', () => {
-      process.env.OTEL_PROPAGATORS = 'b3'
+      process.env.OTEL_LOG_LEVEL = 'debug'
       const log = require('../../src/log')
       sinon.spy(log, 'warn')
 
@@ -332,7 +382,7 @@ describe('config-helper env resolution', () => {
       StableConfigStub.callsFake(function () {
         this.localEntries = {}
         this.fleetEntries = {
-          DD_TRACE_PROPAGATION_STYLE: 'invalid',
+          DD_TRACE_LOG_LEVEL: 'invalid',
         }
         this.warnings = []
       })
@@ -344,7 +394,7 @@ describe('config-helper env resolution', () => {
         './stable': StableConfigStub,
       })
 
-      assert.strictEqual(mod.getValidatedConfiguredEnvName('DD_TRACE_PROPAGATION_STYLE'), 'OTEL_PROPAGATORS')
+      assert.strictEqual(mod.getValidatedConfiguredEnvName('DD_TRACE_LOG_LEVEL'), 'OTEL_LOG_LEVEL')
       sinon.assert.notCalled(log.warn)
     })
 

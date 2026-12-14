@@ -23,6 +23,7 @@ const {
   AGENT_VERSION,
   AGENT_VERSION_TAG_KEY,
   TOOL_DEFINITIONS,
+  INTENT,
   EXPERIMENT_INPUT,
   EXPERIMENT_OUTPUT,
   INPUT_MESSAGES,
@@ -249,6 +250,8 @@ class LLMObsSpanProcessor {
       meta.tool_definitions = []
       this.#addObject(mlObsTags[TOOL_DEFINITIONS], meta.tool_definitions)
     }
+
+    if (!this.#userSpanProcessor && mlObsTags[INTENT]) meta.intent = mlObsTags[INTENT]
 
     // Surface the agent attribution resolved at registration, but only on spans that actually
     // have an agent ancestor. The id is always present in that case; the name may be missing when
@@ -582,7 +585,7 @@ class LLMObsSpanProcessor {
       ...this.#config.parsedDdTags,
       version: this.#config.version,
       env: this.#config.env,
-      service: this.#config.service,
+      service: this.#config.resource.DD_SERVICE,
       source: 'integration',
       ml_app: mlApp,
       'ddtrace.version': tracerVersion,

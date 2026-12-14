@@ -400,7 +400,10 @@ describe('tagger', () => {
         })
 
         it('uses the service name if no mlApp is provided and no propagated mlApp is provided', () => {
-          tagger = new Tagger({ llmobs: { DD_LLMOBS_ENABLED: true }, service: 'my-service' })
+          tagger = new Tagger({
+            llmobs: { DD_LLMOBS_ENABLED: true },
+            resource: { DD_SERVICE: 'my-service' },
+          })
           tagger.registerLLMObsSpan(span, { kind: 'llm' })
 
           const tags = Tagger.tagMap.get(span)
@@ -614,6 +617,16 @@ describe('tagger', () => {
         tagger.tagMetrics(span, { b: 2 })
         assertObjectContains(Tagger.tagMap.get(span), {
           '_ml_obs.metrics': { a: 1, b: 2 },
+        })
+      })
+    })
+
+    describe('tagIntent', () => {
+      it('tags a span with an intent', () => {
+        tagger._register(span)
+        tagger.tagIntent(span, 'Check the weather')
+        assertObjectContains(Tagger.tagMap.get(span), {
+          '_ml_obs.meta.intent': 'Check the weather',
         })
       })
     })

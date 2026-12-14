@@ -565,18 +565,25 @@ describe('profiler', () => {
 
     it('fs timeline events work', async () => {
       const fsEvents = await gatherFilesystemTimelineEvents(cwd, 'profiler/fstest.js', agent.port)
-      assert.strictEqual(fsEvents.length, 6)
-      const path = fsEvents[0].path
-      const fd = fsEvents[1].fd
+      const path = fsEvents.at(-1).path
       assert(path.endsWith('tempfile.txt'))
-      assertObjectContains(fsEvents, [
-        { flag: 'w', mode: '', operation: 'open', path },
-        { fd, operation: 'write' },
-        { fd, operation: 'close' },
+      const expectedEvents = [
         { file: path, operation: 'writeFile' },
         { operation: 'readFile', path },
         { operation: 'unlink', path },
-      ])
+      ]
+      // Older Node.js versions implement fs.writeFile through the exported fs.open, fs.write, and fs.close, so
+      // those are observed as well. Newer versions (e.g. 26.14) call the internal implementations directly.
+      if (fsEvents.length === 6) {
+        const fd = fsEvents[1].fd
+        expectedEvents.unshift(
+          { flag: 'w', mode: '', operation: 'open', path },
+          { fd, operation: 'write' },
+          { fd, operation: 'close' }
+        )
+      }
+      assert.strictEqual(fsEvents.length, expectedEvents.length)
+      assertObjectContains(fsEvents, expectedEvents)
     })
 
     it('dns timeline events work', async () => {

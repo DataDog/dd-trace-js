@@ -28,14 +28,14 @@ describe('Kinesis', function () {
   this.timeout(10000)
   setup()
 
-  withAwsSdkVersions((version, moduleName, resolvedVersion) => {
+  withAwsSdkVersions('@aws-sdk/client-kinesis', (version, moduleName, resolvedVersion) => {
     let AWS
     let kinesis
     let tracer
 
-    const kinesisClientName = moduleName === '@aws-sdk/smithy-client' ? '@aws-sdk/client-kinesis' : 'aws-sdk'
+    const kinesisClientName = moduleName !== 'aws-sdk' ? '@aws-sdk/client-kinesis' : 'aws-sdk'
     // AWS SDK v2 added `.promise()` in 2.3.0; older v2 releases have no promise API to exercise.
-    const promisesSupported = moduleName === '@aws-sdk/smithy-client' || semver.gte(resolvedVersion, '2.3.0')
+    const promisesSupported = moduleName !== 'aws-sdk' || semver.gte(resolvedVersion, '2.3.0')
 
     /**
      * @param {string} endpoint
@@ -46,7 +46,7 @@ describe('Kinesis', function () {
         region: 'us-east-1',
       }
 
-      if (moduleName === '@aws-sdk/smithy-client') {
+      if (moduleName !== 'aws-sdk') {
         const { NodeHttpHandler } = require(`../../../versions/@aws-sdk/node-http-handler@${version}`).get()
 
         params.requestHandler = new NodeHttpHandler()
@@ -76,6 +76,7 @@ describe('Kinesis', function () {
     describe('DSM Context Propagation', () => {
       let expectedProducerHash
       let expectedConsumerHash
+      let consumerHash
       let nowStub
       let streamNameDSM
 
@@ -101,14 +102,15 @@ describe('Kinesis', function () {
         )
 
         expectedProducerHash = producerHash.readBigUInt64LE(0).toString()
-        expectedConsumerHash = computePathwayHash(
+        consumerHash = computePathwayHash(
           'test',
           'tester',
           ['direction:in', 'topic:' + streamNameDSM, 'type:kinesis'],
           producerHash,
           processTagsForHash,
           containerTagsHash
-        ).readBigUInt64LE(0).toString()
+        )
+        expectedConsumerHash = consumerHash.readBigUInt64LE(0).toString()
 
         createResources(streamNameDSM, done)
       })
@@ -153,6 +155,37 @@ describe('Kinesis', function () {
         })
       })
 
+      it('continues the pathway inside a getRecords callback', async () => {
+        const forwardHash = computePathwayHash(
+          'test',
+          'tester',
+          ['direction:out', 'topic:' + streamNameDSM, 'type:kinesis'],
+          consumerHash,
+          propagationHash.isEnabled() ? processTags.serialized : undefined,
+          propagationHash.getContainerTagsHash()
+        ).readBigUInt64LE(0).toString()
+
+        const traces = agent.assertSomeTraces(traces => {
+          const forwarded = traces.flat().find(span =>
+            span.resource.startsWith('putRecord ') && span.meta['pathway.hash'] === forwardHash
+          )
+          assert.ok(forwarded)
+        }, { timeoutMs: 10000 })
+        const handled = new Promise((resolve, reject) => {
+          helpers.putTestRecord(kinesis, streamNameDSM, helpers.dataBuffer, (error, record) => {
+            if (error) return reject(error)
+            helpers.getTestRecord(kinesis, streamNameDSM, record, (error, result) => {
+              if (error) return reject(error)
+              helpers.putTestRecord(kinesis, streamNameDSM, result.Records[0].Data, error => {
+                if (error) return reject(error)
+                resolve()
+              })
+            })
+          })
+        })
+        await Promise.all([traces, handled])
+      })
+
       if (promisesSupported) {
         // Two Limit:1 polls: the first consumer span gets its topic from the stored iterator,
         // the second from the re-keyed NextShardIterator. A broken re-key drops below two.
@@ -194,6 +227,60 @@ describe('Kinesis', function () {
           })()
 
           await Promise.all([tracePromise, actions])
+        })
+      }
+
+      if (helpers.sendsStreamArn(kinesisClientName, version)) {
+        describe('when the consumer addresses the stream by ARN', () => {
+          let streamArn
+          let record
+
+          beforeEach(async () => {
+            const { StreamDescription } = await callViaPromise(kinesis, 'describeStream', { StreamName: streamNameDSM })
+            streamArn = StreamDescription.StreamARN
+            record = await callViaPromise(kinesis, 'putRecord', {
+              PartitionKey: id().toString(),
+              Data: helpers.dataBuffer,
+              StreamName: streamNameDSM,
+            })
+          })
+
+          function expectConsumerPathwayHash () {
+            return agent.assertSomeTraces(traces => {
+              const span = traces.flat().find(span => span.name === 'aws.response')
+              assert.ok(span)
+              assert.strictEqual(span.meta['pathway.hash'], expectedConsumerHash)
+            }, { timeoutMs: 10000 })
+          }
+
+          it('sets the DSM topic of promise-based getRecords polls', async () => {
+            const tracePromise = expectConsumerPathwayHash()
+
+            const { ShardIterator } = await callViaPromise(kinesis, 'getShardIterator', {
+              ShardId: record.ShardId,
+              ShardIteratorType: 'AT_SEQUENCE_NUMBER',
+              StartingSequenceNumber: record.SequenceNumber,
+              StreamARN: streamArn,
+            })
+            await Promise.all([
+              tracePromise,
+              callViaPromise(kinesis, 'getRecords', { ShardIterator, Limit: 1 }),
+            ])
+          })
+
+          it('sets the DSM topic of callback-based getRecords polls', done => {
+            expectConsumerPathwayHash().then(done, done)
+
+            kinesis.getShardIterator({
+              ShardId: record.ShardId,
+              ShardIteratorType: 'AT_SEQUENCE_NUMBER',
+              StartingSequenceNumber: record.SequenceNumber,
+              StreamARN: streamArn,
+            }, (err, data) => {
+              if (err) return done(err)
+              kinesis.getRecords({ ShardIterator: data.ShardIterator, Limit: 1 }, () => {})
+            })
+          })
         })
       }
 

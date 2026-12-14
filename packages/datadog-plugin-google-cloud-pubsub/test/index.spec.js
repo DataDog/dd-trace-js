@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 
+const dc = require('dc-polyfill')
 const { after, afterEach, before, beforeEach, describe, it } = require('mocha')
 const semver = require('semver')
 
@@ -240,6 +241,7 @@ describe('Plugin', () => {
               service: expectedSchema.send.serviceName,
               meta: {
                 'pubsub.topic': resource,
+                'gcp.pubsub.topic.name': resource,
                 'pubsub.method': 'publish',
                 'span.kind': 'producer',
                 component: 'google-cloud-pubsub',
@@ -286,6 +288,8 @@ describe('Plugin', () => {
                 'pubsub.topic': resource,
                 'pubsub.subscription': subscriptionName,
                 'pubsub.subscription_type': 'pull',
+                'gcp.pubsub.topic.name': resource,
+                'gcp.pubsub.subscription.name': `projects/${project}/subscriptions/foo`,
               },
               metrics: {
                 'pubsub.ack': 1,
@@ -295,6 +299,102 @@ describe('Plugin', () => {
             sub.on('message', msg => msg.ack())
             await publish(topic, { data: Buffer.from('hello') })
             return expectedSpanPromise
+          })
+
+          it('should name a subscription and its topic of another project separately', async () => {
+            const lib = require(`../../../versions/@google-cloud/pubsub@${version}`).get()
+            const subscriberProject = getProjectId()
+            const subscriber = new lib.PubSub({ projectId: subscriberProject })
+            const [topic] = await pubsub.createTopic(topicName)
+            const [sub] = await subscriber.createSubscription(resource, 'warehouse-orders')
+
+            const expectedSpanPromise = expectSpanWithDefaults({
+              name: expectedSchema.receive.opName,
+              service: expectedSchema.receive.serviceName,
+              type: 'worker',
+              meta: {
+                'span.kind': 'consumer',
+                'gcloud.project_id': subscriberProject,
+                'pubsub.topic': resource,
+                'pubsub.subscription': `projects/${subscriberProject}/subscriptions/warehouse-orders`,
+                'gcp.pubsub.topic.name': resource,
+                'gcp.pubsub.subscription.name': `projects/${subscriberProject}/subscriptions/warehouse-orders`,
+              },
+            })
+
+            sub.on('message', msg => msg.ack())
+            await publish(topic, { data: Buffer.from('hello') })
+            return expectedSpanPromise
+          })
+
+          it('should name only the subscription when no topic is known', async () => {
+            const [topic] = await pubsub.createTopic(topicName)
+            const [created] = await topic.createSubscription('foo')
+            // A fresh handle has no cached metadata, and a producer without this tracer propagates no topic.
+            const sub = pubsub.subscription(created.name)
+            const requestStart = dc.channel('apm:google-cloud-pubsub:request:start')
+            const requestedApis = []
+            const dropPropagatedTopic = ({ api, request }) => {
+              requestedApis.push(api)
+              if (api !== 'publish') return
+              for (const message of request.messages) delete message.attributes['pubsub.topic']
+            }
+            requestStart.subscribe(dropPropagatedTopic)
+
+            const spanPromise = agent.assertSomeTraces(traces => {
+              const span = traces.flat().find(span => span.name === expectedSchema.receive.opName)
+              assert.ok(span)
+              assert.strictEqual(span.meta['gcp.pubsub.subscription.name'], created.name)
+              assert.ok(!('gcp.pubsub.topic.name' in span.meta))
+              assert.ok(!('pubsub.topic' in span.meta))
+              assert.strictEqual(span.resource, 'Message from foo')
+            }, { timeoutMs: TIMEOUT })
+
+            try {
+              sub.on('message', msg => msg.ack())
+              await publish(topic, { data: Buffer.from('hello') })
+              await spanPromise
+            } finally {
+              requestStart.unsubscribe(dropPropagatedTopic)
+              await sub.close()
+            }
+
+            // Naming the resources must not look up the subscription or topic metadata.
+            assert.ok(!requestedApis.includes('getSubscription'), `Requested: ${requestedApis}`)
+            assert.ok(!requestedApis.includes('getTopic'), `Requested: ${requestedApis}`)
+          })
+
+          it('should name the subscription of a client with an auto-detected project', async () => {
+            const lib = require(`../../../versions/@google-cloud/pubsub@${version}`).get()
+            const [topic] = await pubsub.createTopic(topicName)
+            await topic.createSubscription('foo')
+
+            const previousProject = process.env.GOOGLE_CLOUD_PROJECT
+            process.env.GOOGLE_CLOUD_PROJECT = project
+            // Before 4.0 the subscription name keeps `{{projectId}}` until the client resolved the project.
+            const sub = new lib.PubSub().subscription('foo')
+            try {
+              const expectedSpanPromise = expectSpanWithDefaults({
+                name: expectedSchema.receive.opName,
+                service: expectedSchema.receive.serviceName,
+                type: 'worker',
+                meta: {
+                  'span.kind': 'consumer',
+                  'gcp.pubsub.subscription.name': `projects/${project}/subscriptions/foo`,
+                },
+              })
+
+              sub.on('message', msg => msg.ack())
+              await publish(topic, { data: Buffer.from('hello') })
+              await expectedSpanPromise
+            } finally {
+              await sub.close()
+              if (previousProject === undefined) {
+                delete process.env.GOOGLE_CLOUD_PROJECT
+              } else {
+                process.env.GOOGLE_CLOUD_PROJECT = previousProject
+              }
+            }
           })
 
           it('should parent the first batch message to the Pub/Sub request span', async () => {
@@ -630,6 +730,188 @@ describe('Plugin', () => {
           sub.on('message', msg => msg.ack())
           await publish(topic, { data: Buffer.from('hello') })
           return expectedSpanPromise
+        })
+      })
+
+      describe('with DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED=false', () => {
+        const traceContextKeys = [
+          'x-datadog-trace-id',
+          'x-datadog-parent-id',
+          'x-datadog-sampling-priority',
+          'x-datadog-tags',
+          'traceparent',
+          'tracestate',
+          '_dd.p.tid',
+          '_dd.pubsub_request.trace_id',
+          '_dd.pubsub_request.span_id',
+          '_dd.pubsub_request.p.tid',
+        ]
+
+        before(() => {
+          process.env.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED = 'false'
+        })
+
+        after(() => {
+          delete process.env.DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED
+        })
+
+        beforeEach(async () => {
+          tracer = await agent.load('google-cloud-pubsub', { dsmEnabled: false }, { flushMinSpans: 1 })
+          const lib = require(`../../../versions/@google-cloud/pubsub@${version}`).get()
+          project = getProjectId()
+          topicName = getTopic()
+          resource = `projects/${project}/topics/${topicName}`
+          pubsub = new lib.PubSub({ projectId: project })
+        })
+
+        it('publishes without trace context and receives in a new trace', async () => {
+          const [topic] = await pubsub.createTopic(topicName)
+          const [sub] = await topic.createSubscription('foo')
+          let publisherContext
+          const delivered = new Promise(resolve => {
+            sub.once('message', msg => {
+              msg.ack()
+              resolve(msg.attributes)
+            })
+          })
+
+          const published = agent.assertSomeTraces(traces => {
+            const span = traces.flat().find(span => span.name === expectedSchema.send.opName)
+            assert.ok(span)
+            assert.strictEqual(span.parent_id.toString(), publisherContext.toSpanId())
+            assert.strictEqual(span.trace_id.toString(), publisherContext.toTraceId())
+          }, { spanResourceMatch: /^publish to Topic /, timeoutMs: TIMEOUT })
+          const received = agent.assertSomeTraces(traces => {
+            const span = traces.flat().find(span => span.name === expectedSchema.receive.opName)
+            assert.ok(span)
+            assert.strictEqual(span.parent_id.toString(), '0')
+            assert.notStrictEqual(span.trace_id.toString(), publisherContext.toTraceId())
+            assert.ok(!('_dd.span_links' in span.meta))
+            assert.ok(!('pubsub.batch.request_trace_id' in span.meta))
+            assert.strictEqual(span.meta['pubsub.topic'], resource)
+            assert.strictEqual(span.meta['pubsub.subscription'], sub.name)
+            assert.strictEqual(span.meta['messaging.operation'], 'receive')
+            assert.strictEqual(span.metrics['pubsub.batch.message_count'], 1)
+            assert.strictEqual(typeof span.metrics['pubsub.delivery_duration_ms'], 'number')
+          }, { spanResourceMatch: /^Message from /, timeoutMs: TIMEOUT })
+
+          const publishing = tracer.trace('publisher', span => {
+            publisherContext = span.context()
+            return publish(topic, { data: Buffer.from('hello') })
+          })
+          const [receivedAttributes] = await Promise.all([delivered, publishing, published, received])
+
+          for (const key of traceContextKeys) {
+            assert.ok(!(key in receivedAttributes), `unexpected attribute ${key}`)
+          }
+          assert.strictEqual(receivedAttributes['gcloud.project_id'], project)
+          assert.strictEqual(receivedAttributes['pubsub.topic'], resource)
+          assert.strictEqual(receivedAttributes['_dd.batch.size'], '1')
+          assert.strictEqual(receivedAttributes['_dd.batch.index'], '0')
+          assert.match(receivedAttributes['x-dd-publish-start-time'], /^\d+$/)
+        })
+
+        it('ignores incoming trace and batch context and the active span on receive', async () => {
+          const [topic] = await pubsub.createTopic(topicName)
+          const [sub] = await topic.createSubscription('foo')
+
+          // Publish without the plugin so the subscriber receives the attributes exactly as written here.
+          tracer.use('google-cloud-pubsub', false)
+          try {
+            await publish(topic, {
+              data: Buffer.from('hello'),
+              attributes: {
+                'x-datadog-trace-id': '42',
+                'x-datadog-parent-id': '43',
+                'x-datadog-sampling-priority': '2',
+                traceparent: '00-0000000000000000000000000000002a-000000000000002b-01',
+                '_dd.pubsub_request.trace_id': '000000000000002a',
+                '_dd.pubsub_request.span_id': '000000000000002c',
+                '_dd.batch.size': '1',
+                '_dd.batch.index': '0',
+              },
+            })
+          } finally {
+            tracer.use('google-cloud-pubsub', { dsmEnabled: false })
+          }
+
+          const ambientSpan = tracer.startSpan('subscriber')
+          const ambientContext = ambientSpan.context()
+          const received = agent.assertSomeTraces(traces => {
+            const span = traces.flat().find(span => span.name === expectedSchema.receive.opName)
+            assert.ok(span)
+            assert.strictEqual(span.parent_id.toString(), '0')
+            assert.notStrictEqual(span.trace_id.toString(), '42')
+            assert.notStrictEqual(span.trace_id.toString(), ambientContext.toTraceId())
+            assert.ok(!('_dd.span_links' in span.meta))
+            assert.ok(!('pubsub.batch.request_trace_id' in span.meta))
+            assert.strictEqual(span.metrics['pubsub.batch.message_index'], 0)
+          }, { spanResourceMatch: /^Message from /, timeoutMs: TIMEOUT })
+
+          // Opening the stream under an active span makes it the ambient span when the message is delivered.
+          const delivered = tracer.scope().activate(ambientSpan, () => new Promise(resolve => {
+            sub.once('message', msg => {
+              msg.ack()
+              resolve(msg.attributes)
+            })
+          }))
+          ambientSpan.finish()
+
+          try {
+            const [receivedAttributes] = await Promise.all([delivered, received])
+            assert.strictEqual(receivedAttributes['x-datadog-trace-id'], '42')
+            assert.strictEqual(receivedAttributes['_dd.pubsub_request.span_id'], '000000000000002c')
+          } finally {
+            await sub.close()
+          }
+        })
+
+        it('ignores Datadog context supplied in the message attributes', async () => {
+          const [topic] = await pubsub.createTopic(topicName)
+          topic.setPublishOptions({ batching: { maxMessages: 3 } })
+          const [sub] = await topic.createSubscription('foo')
+          sub.on('message', msg => msg.ack())
+          let publisherContext
+
+          const published = agent.assertSomeTraces(traces => {
+            const span = traces.flat().find(span => span.name === expectedSchema.send.opName)
+            assert.ok(span)
+            assert.strictEqual(span.parent_id.toString(), publisherContext.toSpanId())
+            assert.strictEqual(span.trace_id.toString(), publisherContext.toTraceId())
+            assert.strictEqual(span.metrics['pubsub.batch.message_count'], 3)
+            assert.ok(!('_dd.span_links' in span.meta))
+            assert.ok(!('pubsub.linked_message_count' in span.meta))
+          }, { spanResourceMatch: /^publish to Topic /, timeoutMs: TIMEOUT })
+          const receiveSpans = new Map()
+          const received = agent.assertSomeTraces(traces => {
+            for (const span of traces.flat()) {
+              if (span.name === expectedSchema.receive.opName) receiveSpans.set(span.span_id.toString(), span)
+            }
+            assert.strictEqual(receiveSpans.size, 3)
+            for (const span of receiveSpans.values()) {
+              assert.strictEqual(span.parent_id.toString(), '0')
+              assert.notStrictEqual(span.trace_id.toString(), '42')
+              assert.notStrictEqual(span.trace_id.toString(), publisherContext.toTraceId())
+              assert.ok(!('_dd.span_links' in span.meta))
+            }
+          }, { timeoutMs: TIMEOUT })
+
+          const publishing = tracer.trace('publisher', span => {
+            publisherContext = span.context()
+            return Promise.all(['43', '45', '47'].map(parentId => publish(topic, {
+              data: Buffer.from('hello'),
+              attributes: {
+                'x-datadog-trace-id': '42',
+                'x-datadog-parent-id': parentId,
+                'x-datadog-sampling-priority': '2',
+              },
+            })))
+          })
+          try {
+            await Promise.all([publishing, published, received])
+          } finally {
+            await sub.close()
+          }
         })
       })
 

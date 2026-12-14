@@ -28,6 +28,10 @@ const emptyConnectionContext = { currentStore: {} }
 const emptyOptions = {}
 const wrappedClients = new WeakSet()
 const wrappedConnections = new WeakSet()
+/** @type {WeakMap<object, { sql: unknown }>} */
+const poolCommandSql = new WeakMap()
+const wrappedPoolCommandMethods = new WeakSet()
+const poolSqlMethods = ['prepareExecute', 'batch', 'addCommand']
 const IMPORT_FILE_RESOURCE = 'IMPORT FILE'
 const noop = () => {}
 const POOL_ACQUISITION_COMPACTION_THRESHOLD = 1024
@@ -107,28 +111,40 @@ function normalizeSql (command) {
 }
 
 /**
- * @param {unknown} original
- * @param {unknown} injected
  * @param {unknown} originalSql
+ * @param {unknown} rewrittenSql
+ */
+function getRewrittenSql (originalSql, rewrittenSql) {
+  return rewrittenSql !== originalSql &&
+    typeof originalSql === 'string' && originalSql !== '' && typeof rewrittenSql === 'string'
+    ? rewrittenSql
+    : undefined
+}
+
+/**
+ * @param {unknown} original
+ * @param {string} injected
  * @param {boolean} [mirrorOptions]
  * @returns {unknown}
  */
-function withInjectedSql (original, injected, originalSql, mirrorOptions) {
-  if (typeof originalSql !== 'string' || !originalSql || typeof injected !== 'string') {
-    return original
-  }
-
+function withInjectedSql (original, injected, mirrorOptions) {
   if (typeof original === 'string') return injected
 
-  const command = { ...original, sql: injected }
+  const options = /** @type {{ values?: unknown, metaAsArray?: boolean }} */ (original)
+  const command = { ...options, sql: injected }
+  if (!Object.hasOwn(command, 'values') && 'values' in options) {
+    Object.defineProperty(command, 'values', {
+      get () { return options.values },
+    })
+  }
   if (mirrorOptions) {
-    const enumerable = Object.getOwnPropertyDescriptor(original, 'metaAsArray')?.enumerable ?? true
+    const enumerable = Object.getOwnPropertyDescriptor(options, 'metaAsArray')?.enumerable ?? true
     Object.defineProperty(command, 'metaAsArray', {
       configurable: true,
       enumerable,
-      get () { return original.metaAsArray },
+      get () { return options.metaAsArray },
       /** @param {boolean} value */
-      set (value) { original.metaAsArray = value },
+      set (value) { options.metaAsArray = value },
     })
   }
   return command
@@ -143,10 +159,49 @@ function withInjectedSql (original, injected, originalSql, mirrorOptions) {
  * @param {boolean} [mirrorOptions]
  */
 function runSqlCommand (ctx, command, args, originalSql, preparedSql, mirrorOptions) {
-  if (preparedSql === undefined && ctx.sql !== originalSql) {
-    args[0] = withInjectedSql(args[0], ctx.sql, originalSql, mirrorOptions)
+  if (preparedSql === undefined) {
+    const sql = getRewrittenSql(originalSql, ctx.sql)
+    if (sql !== undefined) {
+      args[0] = withInjectedSql(args[0], sql, mirrorOptions)
+    }
   }
   return command.apply(this, args)
+}
+
+/**
+ * @param {{ sql: unknown }} ctx
+ * @param {ArgumentsLike} args
+ */
+function bindPoolCommandSql (ctx, args) {
+  if (typeof ctx.sql !== 'string' || !ctx.sql) return
+
+  const options = typeof args[0] === 'string' ? { sql: args[0] } : { ...args[0] }
+  poolCommandSql.set(options, ctx)
+  args[0] = options
+}
+
+/** @typedef {{ sql: unknown, opts?: object }} PoolCommandParameters */
+/** @typedef {{ sql: unknown, cmdParam: PoolCommandParameters }} QueuedPoolCommand */
+
+/**
+ * @param {Function} command
+ * @param {string} method
+ */
+function wrapPoolCommandSql (command, method) {
+  const queued = method === 'addCommand'
+  /** @param {PoolCommandParameters | QueuedPoolCommand} parameter */
+  function wrappedCommand (parameter) {
+    const cmdParam = queued ? parameter.cmdParam : parameter
+    const ctx = poolCommandSql.get(cmdParam?.opts)
+    if (ctx !== undefined) {
+      poolCommandSql.delete(cmdParam.opts)
+      cmdParam.sql = ctx.sql
+      if (queued) parameter.sql = ctx.sql
+    }
+    return command.apply(this, arguments)
+  }
+  wrappedPoolCommandMethods.add(wrappedCommand)
+  return wrappedCommand
 }
 
 /**
@@ -443,8 +498,17 @@ function restorePoolAcquisitionObserver (pool, observer) {
  * @param {object} pool
  */
 function observePoolAcquisitions (pool) {
-  const observer = () => {
-    if (connectionStartCh.hasSubscribers) recordPoolAcquisition(pool)
+  /** @param {object} connection */
+  const observer = connection => {
+    if (!connectionStartCh.hasSubscribers) return
+
+    // Bundle names are minified, and addCommand is replaced at runtime, so static rewriting cannot hook this handoff.
+    for (const method of poolSqlMethods) {
+      if (!wrappedPoolCommandMethods.has(connection[method])) {
+        shimmer.wrap(connection, method, command => wrapPoolCommandSql(command, method))
+      }
+    }
+    recordPoolAcquisition(pool)
   }
   pool.prependListener('acquire', observer)
 
@@ -637,6 +701,7 @@ function createWrapPromiseCommand (
 
       let result
       try {
+        if (acquisition !== undefined && preparedSql === undefined) bindPoolCommandSql(ctx, arguments)
         result = acquisition === undefined
           ? startCh.runStores(ctx, runSqlCommand, this, ctx, command, arguments, originalSql, preparedSql)
           : runPoolAcquisition(acquisition, command, this, arguments)
@@ -717,6 +782,7 @@ function createWrapCallbackCommand (
       startCommand(owner)
 
       try {
+        if (acquisition !== undefined && preparedSql === undefined) bindPoolCommandSql(ctx, arguments)
         return acquisition === undefined
           ? startCh.runStores(
             ctx, runSqlCommand, this, ctx, command, arguments, originalSql, preparedSql, mirrorOptions
@@ -1628,4 +1694,4 @@ function wrapCallbackBundle (mariadb) {
   ])
 }
 
-module.exports = { normalizeSql, runSqlCommand, wrapCallbackBundle, wrapPromiseBundle }
+module.exports = { getRewrittenSql, normalizeSql, runSqlCommand, wrapCallbackBundle, wrapPromiseBundle }

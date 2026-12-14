@@ -6,6 +6,21 @@ This is the API documentation for the Datadog JavaScript Tracer. If you are just
 
 The module exported by this library is an instance of the [Tracer](./interfaces/Tracer.html) class.
 
+<h2 id="ai-guard-integrations">AI Guard integrations</h2>
+
+Set `DD_AI_GUARD_DISABLED_INTEGRATIONS` before tracer initialization to disable AI Guard automatic evaluation for
+specific integrations. It accepts a comma-separated list of names: `anthropic`, `openai`, and `ai` (Vercel AI SDK).
+Names are case-sensitive; surrounding whitespace and empty entries are ignored. Unknown names have no effect.
+When unset or empty, all supported integrations are evaluated when AI Guard is enabled.
+
+```bash
+DD_AI_GUARD_ENABLED=true DD_AI_GUARD_DISABLED_INTEGRATIONS=anthropic,openai node app.js
+```
+
+APM spans, LLMObs traces, other AI Guard integrations, and manual `tracer.aiguard.evaluate()` calls remain enabled.
+Setting `DD_AI_GUARD_ENABLED=false` disables AI Guard entirely, regardless of this list.
+AI Guard is disabled by default and requires its API and application keys when enabled.
+
 <h2 id="agentless-mode">Agentless mode</h2>
 
 Set `DD_AGENTLESS_ENABLED=true` to send supported telemetry directly to Datadog without a local Agent.
@@ -143,7 +158,7 @@ file does not automatically include the worker; the Datadog esbuild plugin does 
 external to the bundle with its installed package available. If the worker cannot load, `flagevaluation` track EVP events
 are disabled for that provider and a bounded warning is logged; flag evaluations and existing exposure events continue.
 
-By default, the Datadog esbuild, Vite and webpack plugins inject `DD_GIT_COMMIT_SHA` and `DD_GIT_REPOSITORY_URL` into
+By default, the Datadog esbuild, [Vite](#vite) and webpack plugins inject `DD_GIT_COMMIT_SHA` and `DD_GIT_REPOSITORY_URL` into
 the bundle for Source Code Integration. Set `DD_BUNDLER_INJECT_GIT_METADATA=false` to skip that injection when you need
 stable artifact hashes across commits (for example, content-addressed Lambda deployments).
 The tracer reads these variables when it initializes, so it only sees them when it is bundled and initialized by an
@@ -170,8 +185,12 @@ const enabled = await OpenFeature.getClient().getBooleanValue('checkout', false,
 ```
 
 The option defaults to `false`. The provider captures it at construction.
-Only boolean `true` in the merged `dd_evaluation_telemetry_opt_out` context attribute suppresses new evaluation EVP events,
-OpenTelemetry evaluation metrics, and automatic flag span tags. Strings, numbers, null, missing attributes, and false keep existing behavior.
+Only boolean `true` in the merged `dd_evaluation_telemetry_opt_out` context attribute suppresses new evaluation EVP events
+and automatic flag span tags. When OpenTelemetry metrics are enabled (`DD_METRICS_OTEL_ENABLED`), the aggregate
+`feature_flag.evaluations` metric still counts opted-out evaluations. The hook passes flag and result attributes to the
+counter, not the subject's evaluation context. For opted-out evaluations, it passes the root OpenTelemetry context
+(`ROOT_CONTEXT`); otherwise, it omits the context argument.
+Strings, numbers, null, missing attributes, and false keep existing behavior.
 You can also enable per-subject opt-out with `DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED=true`.
 Explicit configuration takes precedence over this environment variable, including `false`.
 This enables the context parameter; it does not disable evaluation telemetry globally.
@@ -306,6 +325,16 @@ For Amazon Bedrock LLM Observability integrations, see the
 <h5 id="find-my-way"></h5>
 <h5 id="fs"></h5>
 <h5 id="google-cloud-pubsub"></h5>
+
+Google Cloud Pub/Sub tracing propagates trace context from publishers to pull and push subscribers by default.
+Set `DD_TRACE_GOOGLE_CLOUD_PUBSUB_PROPAGATION_ENABLED=false` to turn propagation off. It is read from the environment
+when the tracer starts and applies to publishing, pull subscriptions and push subscriptions alike. When it is off, the
+tracer injects no trace context into published messages, and subscribers ignore any incoming trace context, including
+context the application placed in the message attributes. Publish spans stay children of the active span, and each
+`pubsub.receive` or `pubsub.push.receive` span starts a new trace without span links. Messages still carry the topic,
+project, batch and publish-time attributes used for span tags and delivery duration. Data Streams Monitoring is not
+affected.
+
 <h5 id="google-cloud-vertexai"></h5>
 <h5 id="google-genai"></h5>
 <h5 id="graphql"></h5>
@@ -326,6 +355,54 @@ For Amazon Bedrock LLM Observability integrations, see the
 <h5 id="microgateway-core"></h5>
 <h5 id="mocha"></h5>
 <h5 id="modelcontextprotocol-sdk"></h5>
+
+With LLM Observability enabled, MCP server enrichment is on by default
+(`DD_MCP_ENRICHMENT_ENABLED=true`). The tracer adds `_dd_telemetry` to
+model-callable tools when it can safely extend the input schema and the tool
+does not declare that argument. For custom handlers and SDK 2 JSON schemas
+that allow arbitrary additional properties, clients must send the listed
+`_dd_injected` value inside `_dd_telemetry`. The tracer reserves this marked
+format for enrichment and passes unmarked values through
+in those cases. The tracer serves input schemas that reference their own root
+as written so nested arguments keep their original requirements.
+With intent capture enabled, the argument requires `intent`. Session capture
+can add `conversation_id`. The tracer removes its argument before the tool runs
+and records intent during default span processing.
+The tracer omits the intent field when you register a user span processor.
+
+The tool span gets a session ID from the first of these sources:
+
+1. A session ID that the span already has.
+2. The client's own conversation ID in `params._meta`, for ChatGPT, Codex,
+    VS Code, Claude, and Cursor (`client_metadata`). Their results are not
+    changed, and ChatGPT and Codex, which send it on every call, get no
+    `conversation_id` argument.
+3. The `mcp-session-id` of a stateful transport (`transport`). Its tool lists
+    get no `conversation_id` argument, and its results are not changed.
+4. Otherwise, the tracer uses a valid `conversation_id` that the agent sends back
+    (`echoed`). The tracer can generate a new ID (`generated`) for a call with
+    no valid ID. Custom handlers require the marked argument. If the latest
+    tracked list omitted the conversation argument or required the marker,
+    generation requires tracer telemetry in the call. The result gives the new
+    ID to the agent in an extra text block. For an object output schema, it can
+    also include the ID in `structuredContent` when the server has advertised
+    the field or a live SDK output schema supports the client's structured
+    marker. Once a server or endpoint serves an output schema without the field,
+    the tracer uses text for new IDs for that tool. The tracer tracks up to
+    1,024 stateless HTTP URLs. Each server or endpoint can track 1,024 tool
+    names for the conversation argument and 1,024 for structured output.
+
+The `mcp_session_source` tag names the source.
+
+Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn enrichment off, or
+`DD_MCP_CAPTURE_INTENT=false` to keep sessions without intent capture. With
+enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument
+that it owns if a client kept it from an earlier `tools/list`.
+
+Refresh your clients' tool lists after upgrading so they use the current
+`_dd_telemetry` format. Clients that keep the older `telemetry` argument can
+send it to tools whose schemas reject it.
+
 <h5 id="moleculer"></h5>
 <h5 id="mongodb-core"></h5>
 <h5 id="mongoose"></h5>
@@ -543,6 +620,42 @@ also cover the assumed corrected comparison, without changing the SDK's behavior
 
 Configure the integration with `tracer.use('elevenlabs', { llmobs: false })` to disable LLM Observability for it.
 
+<h2 id="vite">Vite</h2>
+
+Use the Datadog Vite plugin to instrument CommonJS and ES module dependencies bundled into Node.js SSR or library
+builds with Vite 6 or newer:
+
+```javascript
+// vite.config.mjs
+import { defineConfig } from 'vite'
+import { datadogVite } from 'dd-trace/vite.js'
+
+export default defineConfig({
+  plugins: [datadogVite()],
+  build: { ssr: 'src/server.js' }
+})
+```
+
+The plugin does not load the tracer. Import a module that initializes `dd-trace` with `tracer.init()` before other
+application modules.
+
+SSR dependencies stay external by default (`ssr.noExternal` controls bundling). To instrument external packages,
+preload `--import dd-trace/initialize.mjs` for ESM or `--require dd-trace/init` for CommonJS. External packages may
+load before a bundled tracer starts and miss instrumentation.
+
+<h3 id="vite-limitations">Limitations</h3>
+
+* Only Node.js builds are instrumented, not client builds or the development server (`vite dev`).
+* Optional native dependencies stay external; deploy them separately when needed. Features using worker threads
+  require an external tracer with its installed package available.
+* Intercepted ES modules retain their unused exports. Their wrappers and the tracer must share one
+  `import-in-the-middle` runtime, and their `package.json` files must remain accessible at their build-time paths.
+* Packages outside `node_modules`, such as linked workspace packages, and Yarn Plug'n'Play installations are not
+  instrumented.
+* Node.js builds using a client environment, such as library mode, should produce CommonJS output.
+* Vite 6.0.0 cannot bundle Node.js built-ins with `ssr.noExternal: true` unless they are listed in
+  `build.rollupOptions.external`.
+
 <h2 id="manual-instrumentation">Manual Instrumentation</h2>
 
 If you aren’t using supported library instrumentation (see [Compatibility](https://docs.datadoghq.com/tracing/trace_collection/compatibility/nodejs/)), you may want to manually instrument your code.
@@ -557,7 +670,7 @@ This method allows you to trace a specific operation at the moment it is execute
 
 <h4 id="sync">Synchronous</h4>
 
-To trace synchronously, simply call `tracer.trace()` without passing a function to the callback.
+For synchronous operations, use a callback with at most one declared parameter. The span finishes when the callback returns.
 
 ```javascript
 function handle (err) {
@@ -571,7 +684,7 @@ If an error is thrown in the callback, it will be automatically added to the spa
 
 <h4 id="callback">Callback</h4>
 
-The most basic approach to trace asynchronous operations is to pass a function to the callback provided to the method.
+Declare a second parameter to receive the completion callback. Call it when the operation ends, including error paths.
 
 ```javascript
 function handle (err) {
@@ -583,6 +696,8 @@ function handle (err) {
 ```
 
 Errors passed to the callback will automatically be added to the span.
+
+This mode takes precedence over a returned promise or thenable. The return value passes through unchanged, and the span waits for the completion callback. A default or rest parameter does not contribute to JavaScript's `Function.length`, which selects this mode.
 
 <h4 id="promise">Promise</h4>
 
@@ -599,6 +714,22 @@ function handle () {
 ```
 
 Any error from rejected promises will automatically be added to the span.
+
+In this mode, `tracer.trace()` returns the result of calling the returned value's `.then()` method. A custom thenable can therefore lose methods or change type, as with `neverthrow.ResultAsync`.
+
+To preserve a custom thenable, use explicit completion and return the original value:
+
+```javascript
+function handleWithTrace (...args) {
+  return tracer.trace('web.request', (span, done) => {
+    const result = handle.apply(this, args)
+    result.then(() => done(), error => done(error))
+    return result
+  })
+}
+```
+
+This adapter handles rejections to record the span error. Callers still receive the original thenable, but an ignored rejection can now count as handled.
 
 <h4 id="async-await">Async/await</h4>
 
@@ -633,6 +764,17 @@ tracer.trace('checkout', span => {
 
 If the exception leaves the traced callback, `tracer.trace()` records it as a span error automatically.
 
+Set the `error` tag to `false` to keep the automatic exception metadata without marking that span as failed:
+
+```javascript
+return tracer.trace('checkout', span => {
+  span.setTag('error', false)
+  return authorizePayment()
+})
+```
+
+This changes only that span. The exception still leaves the traced callback.
+
 <h3 id="tracer-wrap">tracer.wrap(name[, options], fn)</h3>
 
 This method works very similarly to `tracer.trace()` except it wraps a function so that `tracer.trace()` is called automatically every time the function is called. This makes it easier to patch entire functions that have already been defined, or that are returned from code that cannot be edited easily.
@@ -645,7 +787,7 @@ function handle () {
 const handleWithTrace = tracer.wrap('web.request', handle)
 ```
 
-Similar to `tracer.trace()`, it handles synchronous calls, callbacks, promises and async/await. The only difference being that if the last argument of the wrapped function is a callback, the span will only be finished when that callback is called.
+Similar to `tracer.trace()`, it handles synchronous calls, callbacks, promises and async/await. If the final argument at a call site is a function, `tracer.wrap()` replaces it with a completion callback. The span finishes when that callback runs, even if the wrapped function also returns a promise. The first callback argument supplies the span error.
 
 For example:
 
@@ -657,6 +799,26 @@ function handle (a, b, c, callback) {
 
 const handleWithTrace = tracer.wrap('web.request', handle)
 ```
+
+When a final function argument is data, such as a class constructor, use `tracer.trace()` inside an adapter. This preserves the receiver and arguments of a synchronous or promise-returning function:
+
+```javascript
+function handleWithTrace (...args) {
+  return tracer.trace('web.request', () => handle.apply(this, args))
+}
+```
+
+Middleware that ends a response without calling `next()` needs an explicit span completion point. For a synchronous terminal error handler, trace the work inside the handler:
+
+```javascript
+function errorHandler (error, request, response, next) {
+  return tracer.trace('error.middleware', () => {
+    response.status(500).send(error.message)
+  })
+}
+```
+
+This span ends when the traced callback returns. It does not wait for the response to finish sending. For asynchronous or streaming work, use the completion callback from `tracer.trace()` and call it from the application's completion path. `tracer.wrap()` does not infer completion from HTTP response events.
 
 <h3 id="scope-manager">tracer.scope()</h3>
 
@@ -885,6 +1047,33 @@ The Datadog SDK supports many of the configurations supported by the OpenTelemet
 
 For complete OTLP exporter configuration options, see the [OpenTelemetry OTLP Exporter documentation](https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/).
 
+<h3 id="opentelemetry-profiles">OpenTelemetry Profiles</h3>
+
+dd-trace-js includes experimental support for exporting profiles as OpenTelemetry profiles, following the [OTLP profiles signal](https://opentelemetry.io/docs/specs/otel/profiles/), which is still in development. Enable profiling with `DD_PROFILING_ENABLED=true` and set `OTEL_PROFILES_EXPORTER=otlp` to send each profile collection as one OTLP request instead of uploading it to the Datadog Agent:
+
+```bash
+DD_PROFILING_ENABLED=true OTEL_PROFILES_EXPORTER=otlp node app.js
+```
+
+The profiles use OpenTelemetry semantic-convention attributes where there are some. Timeline events aren't collected yet with OTLP export, and requests are sent uncompressed.
+
+In agentless mode, profiles are sent to the Datadog OTLP intake for `DD_SITE`, with the API key from `DD_API_KEY`.
+
+#### Supported Configuration
+
+The Datadog SDK supports many of the configurations supported by the OpenTelemetry SDK. The following environment variables are supported:
+
+- `OTEL_PROFILES_EXPORTER` - Profile exporter. Options: `otlp`, `none`. `none` disables profiling unless `DD_PROFILING_ENABLED` is set (default: unset, profiles are uploaded to the Datadog Agent)
+- `OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT` - OTLP endpoint URL for profiles. Falls back to `OTEL_EXPORTER_OTLP_ENDPOINT` with `/v1development/profiles` appended (default: `http://localhost:4318/v1development/profiles`)
+- `OTEL_EXPORTER_OTLP_PROFILES_HEADERS` - Optional headers for profiles, as comma-separated `key=value` pairs. Falls back to `OTEL_EXPORTER_OTLP_HEADERS` (default: none)
+- `OTEL_EXPORTER_OTLP_PROFILES_PROTOCOL` - OTLP protocol for profiles. Options: `http/protobuf`. Falls back to `OTEL_EXPORTER_OTLP_PROTOCOL` (default: `http/protobuf`)
+- `OTEL_EXPORTER_OTLP_PROFILES_TIMEOUT` - Request timeout in milliseconds for profiles. Falls back to `OTEL_EXPORTER_OTLP_TIMEOUT` (default: `10000`)
+- `OTEL_SDK_DISABLED` - Disables profiling when profiles are exported with `OTEL_PROFILES_EXPORTER=otlp` (default: `false`)
+
+Profile collection is configured with the usual `DD_PROFILING_*` settings. `DD_PROFILING_EXPORTERS` still selects the destinations: with `OTEL_PROFILES_EXPORTER=otlp`, `agent` sends to the OTLP endpoint, and `file` writes the OTLP request to a file. Profiling is disabled if no destination is listed.
+
+For complete OTLP exporter configuration options, see the [OpenTelemetry OTLP Exporter documentation](https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/).
+
 <h2 id="advanced-configuration">Advanced Configuration</h2>
 
 <h3 id="tracer-settings">Tracer settings</h3>
@@ -924,6 +1113,11 @@ removed after completion. Raw frames share a 200 MiB budget per WDIO worker acro
 uploading attempts, released after file cleanup, with a limit of 16 megapixels per screenshot. Capture,
 encoding, or upload failures do not fail the test run.
 
+Set `DD_CIVISIBILITY_CODE_COVERAGE_ENABLED=false` to turn off the code coverage that Test Impact Analysis
+collects and sends to Datadog, even when the Test Optimization settings in Datadog enable it. The default is
+`true`, in which case those settings decide. Disabling it does not disable Test Impact Analysis test skipping,
+and code coverage reports are still uploaded when report upload is enabled.
+
 Set `DD_CODE_COVERAGE_FLAGS` to a comma-separated list of flags to attach to uploaded code coverage
 reports. Whitespace around each flag is removed and empty entries are ignored. Up to 32 flags are
 accepted; if more are provided, the report is uploaded without flags.
@@ -945,6 +1139,12 @@ overriding the five duration-based Auto Test Retries budgets (for the 5s, 10s, 3
 respectively). When unset, empty, or invalid, the Early Flake Detection retry settings from the backend are
 used with a minimum of one ATR retry. Local EFD retry-count overrides do not affect dynamic ATR.
 Only takes effect when `DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED` is enabled.
+
+Set `DD_TEST_OPTIMIZATION_RUNTIME_TAGS` to a JSON object to override the detected operating system and runtime tags,
+for example `{"os.version":"6.12.0"}`. Supported keys are `os.platform`, `os.architecture`, `os.version`,
+`runtime.name`, and `runtime.version`. Values are trimmed, and other keys and non-string or blank values are ignored.
+The overridden values are reported on test events and in the configurations sent to Datadog, so Test Impact Analysis
+keeps using earlier coverage when a detected value such as the kernel version changes. An invalid value is ignored.
 
 Set `DD_TEST_MANAGEMENT_REPORT_ENABLED=false` to hide the end-of-session Test Management report from CI logs.
 The report is enabled by default. Disabling the report does not disable Test Management or change whether tests

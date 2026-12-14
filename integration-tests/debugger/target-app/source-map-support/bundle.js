@@ -5,7 +5,11 @@ var __getOwnPropNames = Object.getOwnPropertyNames;
 var __getProtoOf = Object.getPrototypeOf;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
 var __commonJS = (cb, mod) => function __require() {
-  return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+  try {
+    return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+  } catch (e) {
+    throw mod = 0, e;
+  }
 };
 var __copyProps = (to, from, except, desc) => {
   if (from && typeof from === "object" || typeof from === "function") {
@@ -44,6 +48,6 @@ var server = (0, import_node_http.createServer)((req, res) => {
   res.end((0, import_world.sayHello)());
 });
 server.listen(process.env.APP_PORT || 0, () => {
-  process.send?.({ port: (/** @type {import('net').AddressInfo} */ (server.address())).port });
+  process.send?.({ port: server.address().port });
 });
 //# sourceMappingURL=bundle.js.map

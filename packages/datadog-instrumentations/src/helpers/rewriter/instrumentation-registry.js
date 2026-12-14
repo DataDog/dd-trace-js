@@ -22,7 +22,10 @@
 
 /** @satisfies {InstrumentationRegistryEntry[]} */
 const registry = [
-  { instrumentations: require('./instrumentations/ai') },
+  {
+    activate: { setup: () => require('../../ai') },
+    instrumentations: require('./instrumentations/ai'),
+  },
   { activate: true, instrumentations: require('./instrumentations/async-mutex') },
   { activate: true, instrumentations: require('./instrumentations/azure-cosmos') },
   { instrumentations: require('./instrumentations/azure-durable-functions') },
@@ -43,6 +46,10 @@ const registry = [
   { activate: true, instrumentations: require('./instrumentations/mercurius') },
   { instrumentations: require('./instrumentations/modelcontextprotocol-sdk') },
   {
+    activate: { setup: () => require('../../modelcontextprotocol-client') },
+    instrumentations: require('./instrumentations/modelcontextprotocol-client'),
+  },
+  {
     activate: { setup: () => require('../../modelcontextprotocol-server') },
     instrumentations: require('./instrumentations/modelcontextprotocol-server'),
   },
@@ -58,6 +65,7 @@ const registry = [
     activate: /** @type {ActivationConfig} */ ({ setup: () => require('../../react-router') }),
     instrumentations: require('./instrumentations/react-router'),
   },
+  { instrumentations: require('./instrumentations/router') },
   { instrumentations: require('./instrumentations/vitest') },
   {
     activate: {

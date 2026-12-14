@@ -209,6 +209,9 @@ class Tracer extends NoopProxy {
           this.#updateDebugger(config, rc)
         })
 
+        // Subscribe even when profiling is off so RC can enable it.
+        require('./profiling/remote-config').enable(rc, config, profiler.getRunningProfileTypes)
+
         rc.setProductHandler('AGENT_CONFIG', (action, conf) => {
           if (!conf?.name?.startsWith('flare-log-level.')) return
 
@@ -271,7 +274,7 @@ class Tracer extends NoopProxy {
         metrics = initializeOpenTelemetryMetrics(config)
       }
 
-      if (config.runtimeMetrics.enabled) {
+      if (config.runtimeMetrics.DD_RUNTIME_METRICS_ENABLED) {
         runtimeMetrics.start(config)
         // Agent trace response metrics are recorded asynchronously, so drain
         // runtime metrics after the trace export has completed.
