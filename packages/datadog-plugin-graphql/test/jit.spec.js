@@ -99,6 +99,27 @@ async function executeWithTrace (execute, spanResourceMatch, assertTraces = noop
   return result
 }
 
+/**
+ * Renders every resolver span as its chain of ancestor coordinates and its field path.
+ * @param {{ name: string, span_id: unknown, parent_id: unknown, meta: Record<string, string> }[]} trace
+ * @returns {string[]}
+ */
+function resolverLineages (trace) {
+  const spansById = new Map(trace.map(span => [span.span_id.toString(), span]))
+  const lineages = []
+  for (const span of trace) {
+    if (span.name !== 'graphql.resolve') continue
+    const coordinates = []
+    let current = span
+    while (current?.name === 'graphql.resolve') {
+      coordinates.unshift(current.meta['graphql.field.coordinates'])
+      current = spansById.get(current.parent_id.toString())
+    }
+    lineages.push(`${coordinates.join(' > ')} @ ${span.meta['graphql.field.path']}`)
+  }
+  return lineages.sort()
+}
+
 describe('Plugin', () => {
   describe('graphql-jit', () => {
     let graphql
@@ -1257,6 +1278,126 @@ void generatedResolver
         } finally {
           agent.reload('graphql', { variables: ['id', 'name'] })
         }
+      })
+
+      for (const collapse of [true, false]) {
+        it(`parents abstract fields nested in lists, unions and aliases with collapse ${collapse}`, async () => {
+          const schema = graphql.buildSchema(`
+            interface Node { tags: [Tag], links: [Link] }
+            type User implements Node { tags: [Tag], links: [Link] }
+            type Team implements Node { tags: [Tag], links: [Link] }
+            type Tag { label: String, target: Link }
+            union Link = Web | Mail
+            type Web { url: String }
+            type Mail { address: String }
+            type Query { nodes: [Node] }
+          `)
+          const web = { __typename: 'Web', url: 'url' }
+          const mail = { __typename: 'Mail', address: 'address' }
+          const nodes = [
+            { __typename: 'User', tags: [{ label: 'a', target: web }, { label: 'b', target: mail }], links: [mail] },
+            { __typename: 'Team', tags: [{ label: 'c', target: web }], links: [web, mail] },
+          ]
+          const expected = []
+          for (const alias of ['first', 'second']) {
+            expected.push(
+              `Query.nodes @ ${alias}`,
+              `Query.nodes > User.tags @ ${alias}.*.tags`,
+              `Query.nodes > User.tags > Tag.label @ ${alias}.*.tags.*.label`,
+              `Query.nodes > User.tags > Tag.target @ ${alias}.*.tags.*.target`,
+              `Query.nodes > User.tags > Tag.target > Web.url @ ${alias}.*.tags.*.target.url`,
+              `Query.nodes > User.tags > Tag.target > Mail.address @ ${alias}.*.tags.*.target.address`,
+              `Query.nodes > User.links @ ${alias}.*.links`,
+              `Query.nodes > User.links > Mail.address @ ${alias}.*.links.*.address`,
+              `Query.nodes > Team.tags @ ${alias}.*.tags`,
+              `Query.nodes > Team.tags > Tag.label @ ${alias}.*.tags.*.label`,
+              `Query.nodes > Team.tags > Tag.target @ ${alias}.*.tags.*.target`,
+              `Query.nodes > Team.tags > Tag.target > Web.url @ ${alias}.*.tags.*.target.url`,
+              `Query.nodes > Team.links @ ${alias}.*.links`,
+              `Query.nodes > Team.links > Web.url @ ${alias}.*.links.*.url`,
+              `Query.nodes > Team.links > Mail.address @ ${alias}.*.links.*.address`
+            )
+          }
+
+          agent.reload('graphql', { collapse })
+          try {
+            const { query } = compileQuery(schema, graphql.parse(`
+              query NestedAbstract {
+                first: nodes { ...NodeFields }
+                second: nodes { ...NodeFields }
+              }
+              fragment NodeFields on Node { tags { label target { ...LinkFields } } links { ...LinkFields } }
+              fragment LinkFields on Link { ... on Web { url } ... on Mail { address } }
+            `))
+
+            const result = await executeWithTrace(() => query({ nodes }, {}, {}), /NestedAbstract/, traces => {
+              const lineages = resolverLineages(traces[0])
+              // Without collapsing, each alias adds one span per field instance: 9 for the User and 7 for the Team.
+              assert.strictEqual(lineages.length, collapse ? 30 : 34)
+              assert.deepStrictEqual(
+                [...new Set(lineages.map(lineage => lineage.replaceAll(/\.\d+/g, '.*')))].sort(),
+                expected.sort()
+              )
+            })
+            assert.strictEqual(result.errors, undefined)
+          } finally {
+            agent.reload('graphql', { variables: ['id', 'name'] })
+          }
+        })
+      }
+
+      it('binds shared abstract handlers independently for concurrent executions', async () => {
+        const schema = graphql.buildSchema(`
+          interface Item { child: Item, name: String }
+          type A implements Item { child: Item, name: String }
+          type B implements Item { child: Item, name: String }
+          type Query { items(id: String): [Item] }
+        `)
+        let release = () => {}
+        const gate = new Promise(resolve => {
+          release = resolve
+        })
+        for (const type of ['A', 'B']) {
+          schema.getType(type).getFields().name.resolve = source => gate.then(() => source.name)
+        }
+        const { query } = compileQuery(
+          schema,
+          graphql.parse('query Concurrent($id: String) { items(id: $id) { name child { name } } }')
+        )
+
+        /**
+         * @param {string} id
+         * @param {string[]} expected
+         */
+        const assertExecution = (id, expected) => agent.assertSomeTraces(traces => {
+          const trace = traces.find(trace => trace.some(span => span.meta['graphql.variables.id'] === id))
+          assert.ok(trace, `expected the ${id} execution`)
+          assert.deepStrictEqual(resolverLineages(trace), expected)
+        }, { spanResourceMatch: /Concurrent/ })
+        const assertions = Promise.all([
+          assertExecution('one', [
+            'Query.items > A.child > B.name @ items.*.child.name',
+            'Query.items > A.child @ items.*.child',
+            'Query.items > A.name @ items.*.name',
+            'Query.items @ items',
+          ]),
+          assertExecution('two', [
+            'Query.items > B.child > A.name @ items.*.child.name',
+            'Query.items > B.child @ items.*.child',
+            'Query.items > B.name @ items.*.name',
+            'Query.items @ items',
+          ]),
+        ])
+
+        const a = { __typename: 'A', name: 'a', child: { __typename: 'B', name: 'b' } }
+        const b = { __typename: 'B', name: 'b', child: { __typename: 'A', name: 'a' } }
+        const one = query({ items: [a] }, {}, { id: 'one' })
+        const two = query({ items: [b] }, {}, { id: 'two' })
+        release()
+
+        assert.deepStrictEqual((await one).data, { items: [{ name: 'a', child: { name: 'b' } }] })
+        assert.deepStrictEqual((await two).data, { items: [{ name: 'b', child: { name: 'a' } }] })
+        await assertions
       })
 
       it('reuses collapsed explicit resolver fields across list items', async () => {
