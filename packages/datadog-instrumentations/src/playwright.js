@@ -857,6 +857,42 @@ function isSerialTest (test) {
 }
 
 /**
+ * Reports whether a suite has an `afterAll` hook.
+ *
+ * @param {object} suite
+ */
+function hasAfterAllHook (suite) {
+  if (!Array.isArray(suite?._hooks)) return false
+  for (const hook of suite._hooks) {
+    if (hook?.type === 'afterAll') return true
+  }
+  return false
+}
+
+/**
+ * Reports whether a statically skipped test can own suite `afterAll` teardown
+ * for an enclosing suite activated by an earlier runnable test.
+ *
+ * @param {object} test
+ * @param {object} [nextTest]
+ * @param {Set<object>} activeSuites
+ */
+function canSkippedTestOwnAfterAll (test, nextTest, activeSuites) {
+  for (let suite = test.parent; suite; suite = suite.parent) {
+    if (!activeSuites.has(suite) || !hasAfterAllHook(suite)) continue
+    let nextSharesSuite = false
+    for (let nextSuite = nextTest?.parent; nextSuite; nextSuite = nextSuite.parent) {
+      if (nextSuite === suite) {
+        nextSharesSuite = true
+        break
+      }
+    }
+    if (!nextSharesSuite) return true
+  }
+  return false
+}
+
+/**
  * Returns the maximum static retry limit and whether any test in the outermost
  * serial suite can dynamically extend retries via ATR on Playwright 1.66+.
  *
@@ -872,13 +908,25 @@ function getSerialGroupRetryInfo (test, projects) {
   if (cached) {
     return cached
   }
+  const scheduledTests = []
+  for (const sibling of outermostSerialSuite.allTests()) {
+    if (sibling._ddIsDisabled && !sibling._ddIsAttemptToFix) continue
+    scheduledTests.push(sibling)
+  }
+  const activeSuites = new Set()
   let canExtendDynamically = false
   let maxRetries = 0
-  for (const sibling of outermostSerialSuite.allTests()) {
-    if ((sibling._ddInitialExpectedStatus ?? sibling.expectedStatus) === 'skipped' ||
-        (sibling._ddIsDisabled && !sibling._ddIsAttemptToFix) ||
-        sibling._ddIsAttemptToFix ||
-        isTestEfdManaged(sibling)) {
+  for (let index = 0; index < scheduledTests.length; index++) {
+    const sibling = scheduledTests[index]
+    const isStaticallySkipped = (sibling._ddInitialExpectedStatus ?? sibling.expectedStatus) === 'skipped'
+    if (!isStaticallySkipped) {
+      for (let suite = sibling.parent; suite; suite = suite.parent) {
+        activeSuites.add(suite)
+      }
+    } else if (!canSkippedTestOwnAfterAll(sibling, scheduledTests[index + 1], activeSuites)) {
+      continue
+    }
+    if (sibling._ddIsAttemptToFix || isTestEfdManaged(sibling)) {
       continue
     }
     if (isDynamicAtrEnabled && isFlakyTestRetriesEnabled && hasAutomaticRetries(sibling, projects)) {
@@ -1263,10 +1311,20 @@ function testEndHandler ({
   if (shouldCreateTestSpan) {
     const testResult = results.at(-1)
     const testCtx = testToCtx.get(test)
-    const retryTestId = testStatus !== 'skip' && !isEfdManagedTest &&
-      !test._ddIsAttemptToFix && test.retries > 0
+    const isSerial = isSerialTest(test)
+    const {
+      canExtendDynamically: deferSerialDynamicAtr,
+      maxRetries: serialMaxRetries,
+    } = isSerial
+      ? getSerialGroupRetryInfo(test, projects)
+      : { canExtendDynamically: false, maxRetries: test.retries }
+    const canSerialSkipRerun = isSerial && !test._ddIsDisabled && (deferSerialDynamicAtr || serialMaxRetries > 0)
+    const retryTestId = (testStatus !== 'skip' || canSerialSkipRerun) && !isEfdManagedTest &&
+      !test._ddIsAttemptToFix && (deferSerialDynamicAtr || serialMaxRetries > 0)
       ? test.id ?? test._id
       : undefined
+    const deferFinalStatus = retryTestId !== undefined &&
+      (willRetry || deferSerialDynamicAtr || (isSerial && test.results.length <= serialMaxRetries))
     const isAtrRetry = testResult?.retry > 0 &&
       isFlakyTestRetriesEnabled && !test._ddIsAutomaticRetryExcluded &&
       !getTestAnnotations(test.fn).noAutoRetry && hasAutomaticRetries(test, projects) &&
@@ -1309,7 +1367,7 @@ function testEndHandler ({
         isModified: test._ddIsModified,
         finalStatus,
         retryTestId,
-        deferFinalStatus: willRetry,
+        deferFinalStatus,
         earlyFlakeAbortReason: efdSlowAbortedTests.has(testEfdKey) ? 'slow' : undefined,
         ...testCtx.currentStore,
       })

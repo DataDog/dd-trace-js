@@ -470,12 +470,14 @@ versions.forEach((version) => {
         serialScenarios.push(['zero-earlier-budget', [3, 3], ['pass', 'fail'], ''])
         serialScenarios.push(['earlier-recovers-later-extends', [3, 2], ['pass', 'fail'], ''])
         serialScenarios.push(['nested-zero-prerequisite', [2, 2], ['pass', 'fail'], ''])
+        serialScenarios.push(['skipped-prerequisite', [2, 2], ['skip', 'fail'], ''])
+        serialScenarios.push(['skipped-teardown-owner', [2, 1], ['pass', 'skip'], ''])
       }
       for (const [scenario, counts, finalStatuses, args] of serialScenarios) {
         modernRetryTest(`finalizes serial ATR executions once for ${scenario}`, async (receiver, run) => {
           if (scenario === 'screenshots') receiver.setMediaResponseDelay(1500)
           receiver.setSettings({
-            flaky_test_retries_enabled: true,
+            flaky_test_retries_enabled: scenario !== 'skipped-teardown-owner',
             ...(scenario === 'zero-earlier-budget' && {
               early_flake_detection: {
                 enabled: false,
@@ -492,7 +494,9 @@ versions.forEach((version) => {
               DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
               ...(scenario !== 'zero-earlier-budget' && {
                 DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS:
-                  scenario === 'earlier-recovers-later-extends' || scenario === 'nested-zero-prerequisite'
+                  scenario === 'earlier-recovers-later-extends' ||
+                  scenario === 'nested-zero-prerequisite' ||
+                  scenario === 'skipped-prerequisite'
                     ? '1,1,1,1,1'
                     : '1,3,3,3,3',
               }),
@@ -513,12 +517,20 @@ versions.forEach((version) => {
               assert.ok(tests.every(test => test.meta['_dd.playwright.defer_final_status'] === undefined))
               for (const project of projects) {
                 for (const [index, name] of ['earlier short test', 'later slow test'].entries()) {
-                  const testName = scenario === 'nested-zero-prerequisite' && index === 0
-                    ? `different budgets explicit zero retries ${name}`
-                    : `different budgets ${name}`
+                  let testName = `different budgets ${name}`
+                  if (index === 0 && (scenario === 'nested-zero-prerequisite' ||
+                    scenario === 'skipped-prerequisite' ||
+                    scenario === 'skipped-teardown-owner')) {
+                    testName = `different budgets explicit zero retries ${name}`
+                  } else if (index === 1 && scenario === 'skipped-teardown-owner') {
+                    testName = `different budgets retryable skipped teardown ${name}`
+                  }
                   const attempts = tests.filter(test => test.meta[TEST_NAME] === testName &&
                     test.meta[TEST_BROWSER_NAME] === project)
-                  const executions = attempts.filter(test => test.meta[TEST_STATUS] !== 'skip')
+                  const isSkippedExpected = finalStatuses[index] === 'skip'
+                  const executions = isSkippedExpected
+                    ? attempts
+                    : attempts.filter(test => test.meta[TEST_STATUS] !== 'skip')
                   assert.strictEqual(executions.length, counts[index], name)
                   const finalExecutions = attempts.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined)
                   assert.strictEqual(finalExecutions.length, 1, name)
@@ -537,7 +549,9 @@ versions.forEach((version) => {
           const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
           // Playwright 1.38 classifies a failure with a skipped retry as flaky, so this run succeeds.
           const isOldSerialFlaky = version === oldest && scenario === 'earlier-fails-on-retry'
-          assert.strictEqual(exitCode, finalStatuses.includes('fail') && !isOldSerialFlaky ? 1 : 0, output)
+          const expectedExitCode =
+            (finalStatuses.includes('fail') || scenario === 'skipped-teardown-owner') && !isOldSerialFlaky ? 1 : 0
+          assert.strictEqual(exitCode, expectedExitCode, output)
         })
       }
 
