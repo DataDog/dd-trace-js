@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
+const Module = require('node:module')
 
 const { afterEach, before, beforeEach, describe, it } = require('mocha')
 const dc = require('dc-polyfill')
@@ -9,6 +10,9 @@ const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 const configUpdateChannel = dc.channel('datadog:config:update')
+
+// Node's module loader, which gets the requests proxyquire doesn't stub.
+const loader = /** @type {typeof Module & { _load: (request: string) => unknown }} */ (Module)
 
 // Running-state reports are scheduled as microtasks; this resolves after they have run.
 function flushReports () {
@@ -529,6 +533,70 @@ describe('profiler', () => {
 
         sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, false)
       })
+    })
+  })
+
+  describe('armed', () => {
+    it('does not start the profiler', () => {
+      publishConfig('armed')
+
+      sinon.assert.notCalled(profilingModule.profiler.start)
+      assert.strictEqual(profiler.isStarted(), false)
+    })
+
+    it('loads the native binding, unlike a disabled profiler', () => {
+      const load = sinon.spy(loader, '_load')
+      try {
+        publishConfig('false')
+        sinon.assert.neverCalledWith(load, '@datadog/pprof')
+
+        publishConfig('armed')
+
+        sinon.assert.calledWith(load, '@datadog/pprof')
+      } finally {
+        load.restore()
+      }
+    })
+
+    it('stops a running profiler', () => {
+      publishConfig('true')
+
+      publishConfig('armed')
+
+      sinon.assert.calledOnce(profilingModule.profiler.stop)
+      assert.strictEqual(profiler.isStarted(), false)
+    })
+
+    it('disables the SSI heuristics', () => {
+      publishConfig('auto')
+      const heuristics = ssiHeuristics
+
+      publishConfig('armed')
+
+      sinon.assert.called(heuristics.disable)
+      assert.strictEqual(heuristics.triggeredCallback, undefined)
+    })
+
+    it('starts the profiler once a later configuration enables it', () => {
+      publishConfig('armed')
+
+      publishConfig('true')
+
+      sinon.assert.calledOnce(profilingModule.profiler.start)
+      assert.strictEqual(profiler.isStarted(), true)
+    })
+
+    it('logs a native binding that fails to load, without throwing', () => {
+      const error = new Error('No native binding')
+      const load = sinon.stub(loader, '_load').callThrough()
+      load.withArgs('@datadog/pprof').throws(error)
+      try {
+        publishConfig('armed')
+      } finally {
+        load.restore()
+      }
+
+      sinon.assert.calledWith(log.error, sinon.match.string, error)
     })
   })
 

@@ -1850,6 +1850,14 @@ describe('Config', () => {
     assert.strictEqual(getConfig().profiling.DD_PROFILING_ENABLED, 'true')
   })
 
+  it('should accept DD_PROFILING_ENABLED=armed in any case', () => {
+    process.env.DD_PROFILING_ENABLED = 'armed'
+    assert.strictEqual(getConfig().profiling.DD_PROFILING_ENABLED, 'armed')
+
+    process.env.DD_PROFILING_ENABLED = 'ARMED'
+    assert.strictEqual(getConfig().profiling.DD_PROFILING_ENABLED, 'armed')
+  })
+
   it('should treat an empty generic OTLP endpoint as unset', () => {
     process.env.OTEL_EXPORTER_OTLP_ENDPOINT = ''
     delete process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT

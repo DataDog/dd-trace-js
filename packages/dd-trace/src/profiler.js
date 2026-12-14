@@ -202,6 +202,22 @@ function applyDeferredConfig () {
 }
 
 /**
+ * Loads the profiler's code, native binding included, without starting it, so that a later remote enablement adds
+ * as little as possible to the process's memory then.
+ */
+function preload () {
+  try {
+    getProfilingModule()
+    require('@datadog/pprof')
+  } catch (error) {
+    log.error(
+      'Error loading profiler. For troubleshooting tips, see <https://dtdg.co/nodejs-profiler-troubleshooting>',
+      error
+    )
+  }
+}
+
+/**
  * @param {import('./config/config-base')} config - Tracer configuration
  * @param {boolean} [restarting] - Resume a run stopped for a settings change
  */
@@ -217,9 +233,10 @@ function applyConfig (config, restarting = false) {
     } else {
       start(config)
     }
-  } else if (enabled === 'false') {
+  } else if (enabled === 'false' || enabled === 'armed') {
     disableSSIHeuristics()
     stop()
+    if (enabled === 'armed') preload()
   } else if (enabled === 'auto') {
     // A running or restarting profiler has already passed the start decision; don't
     // re-run SSI heuristics on config updates.

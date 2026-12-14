@@ -1884,7 +1884,7 @@
         "configurationNames": [
           "profiling"
         ],
-        "allowed": "false|true|auto|1|0",
+        "allowed": "false|true|auto|armed|1|0",
         "transform": "normalizeProfilingEnabled",
         "default": "false",
         "__TODO__": "The alias is deprecated and should log. This needs an re-implementation.",
