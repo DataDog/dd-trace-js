@@ -412,6 +412,77 @@ versions.forEach((version) => {
         })
       }
 
+      const resolvedSerialVersion = version === 'latest' ? latestPlaywrightVersion : version
+      const serial166Test = satisfies(resolvedSerialVersion, '>=1.66.0') ? modernRetryTest : global.it.skip
+
+      serial166Test('exports serial tests before session end once dynamic ATR is exhausted', async (receiver, run) => {
+        receiver.setSettings({ flaky_test_retries_enabled: true })
+        receiver.setInfoResponse({ traceReceived: false })
+        const traceReceived = receiver.payloadReceived(({ url, payload }) =>
+          url === '/api/v2/citestcycle' && payload.events.some(event =>
+            event.type === 'test' &&
+            event.content.meta[TEST_NAME] === 'exhausted serial exhausted serial test' &&
+            event.content.meta[TEST_FINAL_STATUS] === 'fail'),
+        30000).then(() => receiver.setInfoResponse({ traceReceived: true }))
+        const proc = run('./node_modules/.bin/playwright test -c playwright.config.js --workers=1', {
+          cwd,
+          env: {
+            ...getCiVisAgentlessConfig(receiver.port),
+            TEST_DIR: './ci-visibility/playwright-serial-exhausted-export',
+            TRACE_RECEIVED_URL: `http://localhost:${receiver.port}/info`,
+            DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
+            DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,3,3,3,3',
+            PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+          },
+        })
+        const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+          proc, ({ url }) => url === '/api/v2/citestcycle', payloads => {
+            const tests = payloads.flatMap(({ payload }) => payload.events)
+              .filter(event => event.type === 'test').map(event => event.content)
+            const serialAttempts = tests.filter(
+              test => test.meta[TEST_NAME] === 'exhausted serial exhausted serial test'
+            )
+            assert.strictEqual(serialAttempts.length, 2)
+            assert.strictEqual(serialAttempts.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined).length, 1)
+            assert.strictEqual(serialAttempts.at(-1).meta[TEST_FINAL_STATUS], 'fail')
+          }, collectionOptions)
+        const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise, traceReceived])
+        assert.strictEqual(exitCode, 1)
+      })
+
+      serial166Test('avoids conflicting final statuses when a deferred teardown retry is canceled',
+        async (receiver, run) => {
+          receiver.setSettings({ flaky_test_retries_enabled: true })
+          const config = 'ci-visibility/playwright-serial-canceled-teardown/deferred.config.js'
+          const proc = run(
+            `./node_modules/.bin/playwright test -c ${config}`,
+            {
+              cwd,
+              env: {
+                ...getCiVisAgentlessConfig(receiver.port),
+                DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'false',
+                DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '1',
+                PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+              },
+            }
+          )
+          const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+            proc, ({ url }) => url === '/api/v2/citestcycle', payloads => {
+              const tests = payloads.flatMap(({ payload }) => payload.events)
+                .filter(event => event.type === 'test').map(event => event.content)
+              const teardownAttempts = tests.filter(
+                test => test.meta[TEST_NAME] === 'canceled teardown teardown owner'
+              )
+              const finalTeardown = teardownAttempts.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined)
+              assert.strictEqual(teardownAttempts.length, 1)
+              assert.strictEqual(finalTeardown.length, 1)
+              assert.strictEqual(finalTeardown[0].meta[TEST_STATUS], 'fail')
+              assert.strictEqual(finalTeardown[0].meta[TEST_FINAL_STATUS], 'fail')
+            }, collectionOptions)
+          const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
+          assert.strictEqual(exitCode, 1)
+        })
+
       for (const dynamic of [false, true]) {
         for (const maxFailures of [0, 1, 2]) {
           const outcome = maxFailures ? 'canceled' : 'completed'

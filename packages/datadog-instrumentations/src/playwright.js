@@ -904,46 +904,56 @@ function getSerialGroupRetryInfo (test, projects) {
   if (!outermostSerialSuite || !Array.isArray(test._retries) || typeof outermostSerialSuite.allTests !== 'function') {
     return { canExtendDynamically: false, maxRetries: test.retries }
   }
-  const cached = serialGroupRetryInfoBySuite.get(outermostSerialSuite)
-  if (cached) {
-    return cached
-  }
-  const scheduledTests = []
-  for (const sibling of outermostSerialSuite.allTests()) {
-    if (sibling._ddIsDisabled && !sibling._ddIsAttemptToFix) continue
-    scheduledTests.push(sibling)
-  }
-  const activeSuites = new Set()
-  let canExtendDynamically = false
-  let maxRetries = 0
-  for (let index = 0; index < scheduledTests.length; index++) {
-    const sibling = scheduledTests[index]
-    const isStaticallySkipped = (sibling._ddInitialExpectedStatus ?? sibling.expectedStatus) === 'skipped'
-    if (!isStaticallySkipped) {
-      for (let suite = sibling.parent; suite; suite = suite.parent) {
-        activeSuites.add(suite)
+  let cached = serialGroupRetryInfoBySuite.get(outermostSerialSuite)
+  if (!cached) {
+    const scheduledTests = []
+    for (const sibling of outermostSerialSuite.allTests()) {
+      if (sibling._ddIsDisabled && !sibling._ddIsAttemptToFix) continue
+      scheduledTests.push(sibling)
+    }
+    const activeSuites = new Set()
+    let pendingDynamicKeys
+    let maxRetries = 0
+    for (let index = 0; index < scheduledTests.length; index++) {
+      const sibling = scheduledTests[index]
+      const isStaticallySkipped = (sibling._ddInitialExpectedStatus ?? sibling.expectedStatus) === 'skipped'
+      if (!isStaticallySkipped) {
+        for (let suite = sibling.parent; suite; suite = suite.parent) {
+          activeSuites.add(suite)
+        }
+      } else if (!canSkippedTestOwnAfterAll(sibling, scheduledTests[index + 1], activeSuites)) {
+        continue
       }
-    } else if (!canSkippedTestOwnAfterAll(sibling, scheduledTests[index + 1], activeSuites)) {
-      continue
-    }
-    if (sibling._ddIsAttemptToFix || isTestEfdManaged(sibling)) {
-      continue
-    }
-    if (isDynamicAtrEnabled && isFlakyTestRetriesEnabled && hasAutomaticRetries(sibling, projects)) {
-      canExtendDynamically = true
-    }
-    if (sibling.retries > maxRetries) {
-      maxRetries = sibling.retries
-    }
-    if (Array.isArray(sibling._retries)) {
-      for (const entry of sibling._retries) {
-        if (entry.count > maxRetries) maxRetries = entry.count
+      if (sibling._ddIsAttemptToFix || isTestEfdManaged(sibling)) {
+        continue
+      }
+      const isPendingDynamicAtr = isDynamicAtrEnabled && isFlakyTestRetriesEnabled &&
+        !getTestAnnotations(sibling.fn).noAutoRetry &&
+        hasAutomaticRetries(sibling, projects) &&
+        !dynamicAtrRetryCountByTestKey.has(getTestEfdKey(sibling))
+      if (isPendingDynamicAtr) {
+        pendingDynamicKeys ??= new Set()
+        pendingDynamicKeys.add(getTestEfdKey(sibling))
+        // Do not include the un-narrowed project retry placeholder in maxRetries while pending;
+        // setTestRetries updates maxRetries once this test receives its actual dynamic budget.
+        continue
+      }
+      if (sibling.retries > maxRetries) {
+        maxRetries = sibling.retries
+      }
+      if (Array.isArray(sibling._retries)) {
+        for (const entry of sibling._retries) {
+          if (entry.count > maxRetries) maxRetries = entry.count
+        }
       }
     }
+    cached = { maxRetries, pendingDynamicKeys }
+    serialGroupRetryInfoBySuite.set(outermostSerialSuite, cached)
   }
-  const info = { canExtendDynamically, maxRetries }
-  serialGroupRetryInfoBySuite.set(outermostSerialSuite, info)
-  return info
+  return {
+    canExtendDynamically: (cached.pendingDynamicKeys?.size ?? 0) > 0,
+    maxRetries: cached.maxRetries,
+  }
 }
 
 /**
@@ -974,7 +984,9 @@ function getTestFullname (test) {
 
 function shouldFinishTestSuite (testSuiteAbsolutePath) {
   const remainingTests = remainingTestsByFile[testSuiteAbsolutePath]
-  return !remainingTests.length || remainingTests.every(test => test.expectedStatus === 'skipped')
+  return !remainingTests.length || remainingTests.every(test =>
+    test.expectedStatus === 'skipped' && !reportedTestExecutions.has(test)
+  )
 }
 
 function testBeginHandler (test, browserName, shouldCreateTestSpan) {
@@ -1072,7 +1084,7 @@ function finishTestSuiteIfDone (testSuiteAbsolutePath, projects) {
   }
 
   const skippedTests = remainingTestsByFile[testSuiteAbsolutePath]
-    .filter(test => test.expectedStatus === 'skipped')
+    .filter(test => test.expectedStatus === 'skipped' && !reportedTestExecutions.has(test))
 
   for (const test of skippedTests) {
     const browserName = getBrowserNameFromProjects(projects, test)
@@ -1234,6 +1246,9 @@ function testEndHandler ({
     dynamicAtrRetryCountByTestKey.set(dynamicAtrTestKey, retryCount)
     // Serial groups may skip this test before its first actual execution.
     setTestRetries(test, (testResult?.retry ?? 0) + retryCount)
+    const outermostSerialSuite = getOutermostSerialSuite(test)
+    const cachedSerialInfo = outermostSerialSuite && serialGroupRetryInfoBySuite.get(outermostSerialSuite)
+    cachedSerialInfo?.pendingDynamicKeys?.delete(dynamicAtrTestKey)
   }
   const hasRecordedTestOptimizationExecution = recordedTestOptimizationExecutions.has(test)
 
