@@ -1181,6 +1181,45 @@ void generatedResolver
         })
       })
 
+      it('reuses abstract handlers while parenting the same concrete child under different types', async () => {
+        const schema = graphql.buildSchema(`
+          interface Item { child: Item, name: String }
+          type A implements Item { child: Item, name: String }
+          type B implements Item { child: Item, name: String }
+          type Query { items: [Item] }
+        `)
+        const compiled = compileQuery(
+          schema,
+          graphql.parse('query SharedChildren { items { child { child { child { name } } } } }'),
+          undefined,
+          { debug: { enabled: true } }
+        )
+        const code = compiled.__DO_NOT_USE_THIS_OR_YOU_WILL_BE_FIRED_compilation
+        // Compilers that hoist handlers need one per concrete type per level, not one per ancestry.
+        const handlers = code.match(/function __resolve[AB](?:\$\d+)?\(/g)
+        if (handlers) assert.strictEqual(handlers.length, 8)
+
+        const child = { __typename: 'B', child: { __typename: 'A', child: { __typename: 'B', name: 'shared' } } }
+        const items = [{ __typename: 'A', child }, { __typename: 'B', child }]
+        const result = await executeWithTrace(() => compiled.query({ items }, {}, {}), /SharedChildren/, traces => {
+          const spans = traces[0].filter(span => span.name === 'graphql.resolve')
+          const root = spans.find(span => span.meta['graphql.field.path'] === 'items')
+          assert.strictEqual(spans.length, 9)
+          for (const type of ['A', 'B']) {
+            let parent = spans.find(span => span.parent_id.toString() === root.span_id.toString() &&
+              span.meta['graphql.field.coordinates'] === `${type}.child`)
+            for (const coordinate of ['B.child', 'A.child', 'B.name']) {
+              const next = spans.find(span => span.parent_id.toString() === parent.span_id.toString())
+              assert.strictEqual(next.meta['graphql.field.coordinates'], coordinate)
+              parent = next
+            }
+            assert.strictEqual(parent.meta['graphql.field.path'], 'items.*.child.child.child.name')
+          }
+        })
+        const expected = { child: { child: { child: { name: 'shared' } } } }
+        assert.deepStrictEqual(result.data, { items: [expected, expected] })
+      })
+
       it('keeps uncollapsed abstract fields distinct and correctly parented across aliases', async () => {
         agent.reload('graphql', { collapse: false })
         try {

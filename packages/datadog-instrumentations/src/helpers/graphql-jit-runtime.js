@@ -55,18 +55,22 @@
  * }} JitFieldDescriptor
  * @typedef {{
  *   fields: JitFieldDescriptor[],
+ *   parents?: Map<string, number>,
  *   fieldsByPath: Map<string, JitFieldDescriptor>
  * }} BuildingJitPlan
- * @typedef {{ fields: JitFieldDescriptor[] }} JitPlan
+ * @typedef {{ fields: JitFieldDescriptor[], parents?: Map<string, number> }} JitPlan
+ * @typedef {{ key: string | number, prev?: RuntimePath }} RuntimePath
+ * @typedef {{
+ *   jitPlan: JitPlan,
+ *   jitBindings?: { ids: Map<string, number>, parents: Map<string, number> }
+ * }} JitExecution
  * @typedef {Record<string, import('graphql').GraphQLFieldResolver<unknown, unknown>>} GraphQLResolverMap
  * @typedef {{
  *   ddTraceDefaultResolvers?: boolean,
- *   ddTraceAbstractPath?: {
- *     parents: unknown[],
- *     serialize: (context: JitCompilationContext, path: unknown) => string
- *   },
  *   ddTracePlan?: BuildingJitPlan,
  *   ddTraceRuntime?: GraphqlJitRuntime,
+ *   runtimePathVar?: string,
+ *   usesRuntimePath?: { value: boolean },
  *   hoistedFunctions: string[],
  *   resolvers: GraphQLResolverMap
  * }} JitCompilationContext
@@ -124,11 +128,13 @@
  *   wrapResolver: WrapResolver
  * }} GraphqlJitRuntimeOptions
  * @typedef {{
+ *   bindField: (root: JitExecution, id: number, prefix: RuntimePath, suffix: (string | number)[]) => number,
+ *   fullPath: typeof fullPath,
  *   compileResolverCall: (
  *     context: JitCompilationContext,
  *     resolverCall: string,
  *     resolverName: string,
- *     descriptorId: number | undefined
+ *     descriptorId: number | string | undefined
  *   ) => string,
  *   compileDefaultField: (
  *     context: ConfiguredJitCompilationContext,
@@ -152,7 +158,7 @@
  *     context: ConfiguredJitCompilationContext,
  *     responsePath: unknown,
  *     input: DescriptorInput
- *   ) => number | undefined,
+ *   ) => number | string | undefined,
  *   readDefaultInScope: ReadDefaultInScope,
  *   recordResolverError: RecordResolverError,
  *   resolveDefaultInvocation: ResolveDefaultInvocation,
@@ -179,9 +185,11 @@ function createGraphqlJitRuntime ({
   wrapResolver,
 }) {
   const runtime = {
+    bindField: bindField.bind(undefined, createFieldMetadata),
     compileDefaultField,
     compileResolverCall,
     finalizeCompilation,
+    fullPath,
     recordResolverError,
     registerField,
     readDefaultInScope,
@@ -208,22 +216,23 @@ function createGraphqlJitRuntime ({
    * @param {ConfiguredJitCompilationContext} context
    * @param {unknown} responsePath
    * @param {DescriptorInput} input
-   * @returns {number | undefined}
+   * @returns {number | string | undefined}
    */
   function registerField (context, responsePath, input) {
     const [fieldNode] = input.fieldNodes
-    const compilerPath = analyzeCompilerPath(responsePath, context.ddTraceAbstractPath?.parents)
+    const compilerPath = analyzeCompilerPath(responsePath)
     /* istanbul ignore next: a future graphql-jit version may change its private response-path shape. */
     if (compilerPath === undefined) return
 
-    return createDescriptor(context, compilerPath, input, fieldNode, createFieldMetadata).id
+    const descriptor = createDescriptor(context, compilerPath, input, fieldNode, createFieldMetadata)
+    return compileDescriptorId(context, descriptor.id, compilerPath.runtimePath)
   }
 
   /**
    * @param {JitCompilationContext} context
    * @param {string} resolverCall
    * @param {string} resolverName
-   * @param {number | undefined} descriptorId
+   * @param {number | string | undefined} descriptorId
    */
   function compileResolverCall (context, resolverCall, resolverName, descriptorId) {
     const openParenthesis = resolverCall.indexOf('(')
@@ -281,8 +290,7 @@ function createGraphqlJitRuntime ({
     /* istanbul ignore next: a future compiler may stop emitting the source path in its completion expression. */
     if (sourceIndex === -1) return compiledField
 
-    const abstractPath = context.ddTraceAbstractPath
-    const compilerPath = analyzeCompilerPath(responsePath, abstractPath?.parents)
+    const compilerPath = analyzeCompilerPath(responsePath)
     /* istanbul ignore next: a future graphql-jit version may change its private response-path shape. */
     if (compilerPath === undefined) return compiledField
 
@@ -296,16 +304,21 @@ function createGraphqlJitRuntime ({
     descriptor.staticArguments = args.values
     descriptor.hasArgumentVariables = args.missing.length !== 0
     const argumentFactory = compileArgumentFactory(context, descriptor, args.missing, stringifyArguments)
-    const runtimePath = abstractPath?.serialize(context, responsePath) ?? compilerPath.runtimePath
+    const id = compileDescriptorId(context, descriptor.id, compilerPath.runtimePath)
+    const runtimePath = typeof id === 'number'
+      ? compilerPath.runtimePath
+      : `__context.ddTrace.jitRuntime.fullPath(__path, ${compilerPath.runtimePath})`
+    const first = typeof id === 'number'
+      ? `__context.ddTrace.jitTraceFirst && __context.ddTrace.jitFields[${id}] === undefined`
+      : '__context.ddTrace.jitTraceFirst'
 
     const shouldTrace = '__context.ddTrace !== undefined && ' +
-      '(__context.ddTrace.jitTraceAll || ' +
-      `(__context.ddTrace.jitTraceFirst && __context.ddTrace.jitFields[${descriptor.id}] === undefined))`
+      `(__context.ddTrace.jitTraceAll || (${first}))`
     const resolveDefault = '__context.ddTrace.jitRuntime.resolveDefaultInvocation(' +
-      `__context.ddTrace, ${descriptor.id}, ${parentPath}, ` +
+      `__context.ddTrace, ${id}, ${parentPath}, ` +
       `__context.ddTrace.config.collapse ? undefined : ${runtimePath}, ${argumentFactory})`
     const readDefaultInScope = '__context.ddTrace.jitRuntime.readDefaultInScope(' +
-      `__context.ddTrace, ${descriptor.id}, ${parentPath}, ` +
+      `__context.ddTrace, ${id}, ${parentPath}, ` +
       `__context.ddTrace.config.collapse ? undefined : ${runtimePath})`
     const collapsedRead = '(__context.ddTrace !== undefined && __context.ddTrace.jitTraceFirst' +
       ` ? ${readDefaultInScope} : ${sourcePath})`
@@ -322,21 +335,96 @@ function createGraphqlJitRuntime ({
 }
 
 /**
+ * Shared abstract handlers only know the suffix of the response path at compile time.
+ * Keep their cache key intact and bind the descriptor to the caller at execution time.
+ * @param {ConfiguredJitCompilationContext} context
+ * @param {number} id
+ * @param {string} suffix
+ */
+function compileDescriptorId (context, id, suffix) {
+  if (context.runtimePathVar !== '__path' || !context.usesRuntimePath) return id
+  context.usesRuntimePath.value = true
+  return `__context.ddTrace.jitRuntime.bindField(__context.ddTrace, ${id}, __path, ${suffix})`
+}
+
+/**
+ * @param {RuntimePath | undefined} prefix
+ * @param {(string | number)[]} suffix
+ */
+function fullPath (prefix, suffix) {
+  const path = []
+  for (let node = prefix; node; node = node.prev) path.push(node.key)
+  return [...path.reverse(), ...suffix]
+}
+
+/**
+ * @param {CreateFieldMetadata} createFieldMetadata
+ * @param {JitExecution} root
+ * @param {number} id
+ * @param {RuntimePath} prefix
+ * @param {(string | number)[]} suffix
+ */
+function bindField (createFieldMetadata, root, id, prefix, suffix) {
+  // Compiled queries can execute concurrently. Only extend the execution's own copy.
+  if (!root.jitBindings) {
+    root.jitPlan = { ...root.jitPlan, fields: [...root.jitPlan.fields] }
+    root.jitBindings = { ids: new Map(), parents: new Map() }
+  }
+  const { fields, parents } = root.jitPlan
+  const bindings = root.jitBindings
+  const path = fullPath(prefix, suffix)
+  let end = path.length - 1
+  while (typeof path[end - 1] === 'number') end--
+  // List indexes identify the concrete parent even when several types share one collapsed path.
+  const parentId = bindings.parents.get(path.slice(0, end).join('.')) ??
+    parents?.get(path.slice(0, end).map(collapseIndex).join('.'))
+  const key = `${parentId}:${id}`
+  let bound = bindings.ids.get(key)
+  const template = fields[id]
+  if (bound === undefined) {
+    bound = fields.length
+    const segments = path.map(collapseIndex)
+    const collapsedPath = segments.join('.')
+    fields.push({
+      ...template,
+      ...createFieldMetadata(template.parentTypeName, template.fieldName, template.returnType, collapsedPath),
+      id: bound,
+      parentId,
+      collapsedPath,
+      collapsedPathSegments: segments,
+      pathDepth: path.length,
+      selectionDepth: segments.filter(key => key !== '*').length,
+    })
+    bindings.ids.set(key, bound)
+  }
+  if (template.fieldNode.selectionSet) bindings.parents.set(path.join('.'), bound)
+  return bound
+}
+
+/** @param {string | number} key */
+function collapseIndex (key) {
+  return typeof key === 'number' ? '*' : key
+}
+
+/**
  * @param {JitCompilationContext & { ddTracePlan: BuildingJitPlan }} context
  * @returns {JitPlan}
  */
 function finalizeCompilation (context) {
   const plan = context.ddTracePlan
 
+  if (plan.parents) {
+    for (const field of plan.fieldsByPath.values()) {
+      if (field.fieldNode.selectionSet) plan.parents.set(field.collapsedPath, field.id)
+    }
+  }
   for (const field of plan.fields) {
     if (field.parentPathKey !== undefined) {
       field.parentId = plan.fieldsByPath.get(field.parentPathKey)?.id
       field.parentPathKey = undefined
     }
   }
-  return {
-    fields: plan.fields,
-  }
+  return { fields: plan.fields, parents: plan.parents }
 }
 
 /**
@@ -379,7 +467,11 @@ function createDescriptor (context, compilerPath, input, fieldNode, createFieldM
   }
 
   plan.fields.push(descriptor)
-  plan.fieldsByPath.set(compilerPath.pathKey, descriptor)
+  if (context.runtimePathVar === '__path' && context.usesRuntimePath) {
+    plan.parents ??= new Map()
+  } else {
+    plan.fieldsByPath.set(compilerPath.pathKey, descriptor)
+  }
   return descriptor
 }
 
@@ -465,25 +557,22 @@ function quoteString (value) {
 
 /**
  * @param {unknown} path
- * @param {unknown[]} [parents]
  * @returns {CompilerPathAnalysis | undefined}
  */
-function analyzeCompilerPath (path, parents = []) {
+function analyzeCompilerPath (path) {
   const segments = []
-  for (const relativePath of [path, ...parents]) {
-    let current = relativePath
-    while (current !== undefined) {
-      /* istanbul ignore next: only a future graphql-jit path representation can exercise this fallback. */
-      if (current === null || typeof current !== 'object') return
+  let current = path
+  while (current !== undefined) {
+    /* istanbul ignore next: only a future graphql-jit path representation can exercise this fallback. */
+    if (current === null || typeof current !== 'object') return
 
-      const key = Reflect.get(current, 'key')
-      const type = Reflect.get(current, 'type')
-      /* istanbul ignore next: only a future graphql-jit path segment can exercise this fallback. */
-      if (typeof key !== 'string' || (type !== 'literal' && type !== 'meta' && type !== 'variable')) return
+    const key = Reflect.get(current, 'key')
+    const type = Reflect.get(current, 'type')
+    /* istanbul ignore next: only a future graphql-jit path segment can exercise this fallback. */
+    if (typeof key !== 'string' || (type !== 'literal' && type !== 'meta' && type !== 'variable')) return
 
-      segments.push({ key, type })
-      current = Reflect.get(current, 'prev')
-    }
+    segments.push({ key, type })
+    current = Reflect.get(current, 'prev')
   }
 
   const collapsedPathSegments = []
