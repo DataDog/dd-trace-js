@@ -34,6 +34,7 @@ server.listen(0, '127.0.0.1', async () => {
     console.error(err) // eslint-disable-line no-console
     process.exitCode = 1
   } finally {
-    server.close()
+    // Keep-alive connections would hold `server.close()` open on Node 18.
+    process.exit()
   }
 })
