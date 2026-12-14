@@ -463,6 +463,7 @@ versions.forEach((version) => {
       if (syncsSerialRetries) {
         serialScenarios.push(['zero-earlier-budget', [3, 3], ['pass', 'fail'], ''])
         serialScenarios.push(['earlier-recovers-later-extends', [3, 2], ['pass', 'fail'], ''])
+        serialScenarios.push(['nested-zero-prerequisite', [2, 2], ['pass', 'fail'], ''])
       }
       for (const [scenario, counts, finalStatuses, args] of serialScenarios) {
         modernRetryTest(`finalizes serial ATR executions once for ${scenario}`, async (receiver, run) => {
@@ -485,7 +486,9 @@ versions.forEach((version) => {
               DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
               ...(scenario !== 'zero-earlier-budget' && {
                 DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS:
-                  scenario === 'earlier-recovers-later-extends' ? '1,1,1,1,1' : '1,3,3,3,3',
+                  scenario === 'earlier-recovers-later-extends' || scenario === 'nested-zero-prerequisite'
+                    ? '1,1,1,1,1'
+                    : '1,3,3,3,3',
               }),
               PLAYWRIGHT_SERIAL_SCENARIO: scenario,
               PLAYWRIGHT_OUTPUT_DIR: `./test-results-serial-atr-${scenario}`,
@@ -504,7 +507,10 @@ versions.forEach((version) => {
               assert.ok(tests.every(test => test.meta['_dd.playwright.defer_final_status'] === undefined))
               for (const project of projects) {
                 for (const [index, name] of ['earlier short test', 'later slow test'].entries()) {
-                  const attempts = tests.filter(test => test.meta[TEST_NAME] === `different budgets ${name}` &&
+                  const testName = scenario === 'nested-zero-prerequisite' && index === 0
+                    ? `different budgets explicit zero retries ${name}`
+                    : `different budgets ${name}`
+                  const attempts = tests.filter(test => test.meta[TEST_NAME] === testName &&
                     test.meta[TEST_BROWSER_NAME] === project)
                   const executions = attempts.filter(test => test.meta[TEST_STATUS] !== 'skip')
                   assert.strictEqual(executions.length, counts[index], name)

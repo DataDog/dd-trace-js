@@ -133,6 +133,7 @@ let playwrightRunSummary
 let recordedTestOptimizationExecutions = new Set()
 let testsReportedInGenerateSummary = new Set()
 let reportedTestExecutions = new WeakMap()
+let managedTestExecutionRetry = new WeakMap()
 let hasTestsAssignedToShard = false
 let hasTestsBeforeSharding = false
 const newTestsWithDynamicNames = new Set()
@@ -828,31 +829,74 @@ function getFinalStatus ({
 }
 
 /**
+ * Returns the outermost serial suite containing `test`, matching Playwright's
+ * serial retry scope in `JobDispatcher._onDone`.
+ *
+ * @param {object} test
+ */
+function getOutermostSerialSuite (test) {
+  let outermostSerialSuite
+  for (let suite = test.parent; suite; suite = suite.parent) {
+    if (suite._parallelMode === 'serial') outermostSerialSuite = suite
+  }
+  return outermostSerialSuite
+}
+
+/**
  * Reports whether another test in the serial group can trigger this test to run again.
  * @param {object} test
  */
 function isSerialTest (test) {
-  for (let suite = test.parent; suite; suite = suite.parent) {
-    if (suite._parallelMode === 'serial') return true
+  return getOutermostSerialSuite(test) !== undefined
+}
+
+/**
+ * Returns the maximum static retry limit and whether any test in the outermost
+ * serial suite can dynamically extend retries via ATR on Playwright 1.66+.
+ *
+ * @param {object} test
+ * @param {object[]} projects
+ */
+function getSerialGroupRetryInfo (test, projects) {
+  const outermostSerialSuite = getOutermostSerialSuite(test)
+  if (!outermostSerialSuite || !Array.isArray(test._retries) || typeof outermostSerialSuite.allTests !== 'function') {
+    return { canExtendDynamically: false, maxRetries: test.retries }
   }
-  return false
+  let canExtendDynamically = false
+  let maxRetries = test.retries
+  for (const sibling of outermostSerialSuite.allTests()) {
+    if ((sibling._ddIsDisabled && !sibling._ddIsAttemptToFix) ||
+        sibling._ddIsAttemptToFix ||
+        isTestEfdManaged(sibling)) {
+      continue
+    }
+    if (isDynamicAtrEnabled && isFlakyTestRetriesEnabled && hasAutomaticRetries(sibling, projects)) {
+      canExtendDynamically = true
+    }
+    if (sibling.retries > maxRetries) {
+      maxRetries = sibling.retries
+    }
+    if (Array.isArray(sibling._retries)) {
+      for (const entry of sibling._retries) {
+        if (entry.count > maxRetries) maxRetries = entry.count
+      }
+    }
+  }
+  return { canExtendDynamically, maxRetries }
 }
 
 /**
  * Reports whether an Attempt to Fix or EFD-managed test is being re-executed as a
- * serial-suite prerequisite after it has already executed at least once.
+ * serial-suite prerequisite after another execution of the same test already entered
+ * managed attempt accounting.
  *
  * @param {object} test
  */
 function isManagedSerialPrerequisiteRerun (test) {
   if (!isSerialTest(test)) return false
   if (!getTestProperties(test).attemptToFix && !isTestEfdManaged(test)) return false
-  const { results } = test
-  if (!results || results.length < 2) return false
-  for (let index = 0; index < results.length - 1; index++) {
-    if (results[index].status !== 'skipped') return true
-  }
-  return false
+  const countedAttemptIndex = managedTestExecutionRetry.get(test)
+  return countedAttemptIndex !== undefined && countedAttemptIndex !== test.results.length - 1
 }
 
 function getTestFullname (test) {
@@ -1093,6 +1137,9 @@ function testEndHandler ({
       }
     }
     testStatuses.push(testStatus)
+    if (testProperties.attemptToFix || isEfdManagedTest) {
+      managedTestExecutionRetry.set(test, results.length - 1)
+    }
     if (testStatus === 'pass' || testStatus === 'fail') {
       reportedTestExecutions.set(test, { status: testStatus, error })
     }
@@ -1211,10 +1258,11 @@ function testEndHandler ({
       isFlakyTestRetriesEnabled && !test._ddIsAutomaticRetryExcluded &&
       !getTestAnnotations(test.fn).noAutoRetry && hasAutomaticRetries(test, projects) &&
       !test._ddIsAttemptToFix &&
-      !test._ddIsEfdRetry
+      !test._ddIsEfdRetry &&
+      !isEfdManagedTest
 
     const finalStatus = getFinalStatus({
-      isFinalExecution: retryTestId !== undefined || !willRetry,
+      isFinalExecution: !isSerialPrerequisiteRerun && (retryTestId !== undefined || !willRetry),
       isDisabled: test._ddIsDisabled,
       isQuarantined: test._ddIsQuarantined,
       isAtrRetry,
@@ -1410,7 +1458,9 @@ function onDispatcherCreateWorker (dispatcher, worker) {
     automaticFailureScreenshotsByTestId.clear()
     failureVideosByTestId.clear()
     const browser = getBrowserNameFromProjects(projects, test)
-    const shouldCreateTestSpan = test.expectedStatus === 'skipped'
+    // Snapshot initial expectedStatus before JobDispatcher._onTestEnd can mutate it on a runtime test.skip().
+    test._ddInitialExpectedStatus ??= test.expectedStatus
+    const shouldCreateTestSpan = test._ddInitialExpectedStatus === 'skipped'
     testBeginHandler(test, browser, shouldCreateTestSpan)
   })
   worker.on('attach', (attachment) => {
@@ -1437,7 +1487,8 @@ function onDispatcherCreateWorker (dispatcher, worker) {
 
     const isTimeout = status === 'timedOut'
     const testStatus = STATUS_TO_TEST_STATUS[status]
-    const shouldCreateTestSpan = test.expectedStatus === 'skipped'
+    test._ddInitialExpectedStatus ??= test.expectedStatus
+    const shouldCreateTestSpan = test._ddInitialExpectedStatus === 'skipped'
     if (shouldCreateTestSpan && !testToCtx.has(test)) {
       testBeginHandler(test, getBrowserNameFromProjects(projects, test), true)
     }
@@ -1477,11 +1528,13 @@ function onDispatcherCreateWorker (dispatcher, worker) {
         videos: isFailureVideoUploadEnabled ? failureVideosByTestId.get(testId) : undefined,
       })
     }
+    const isEfdManagedTest = isTestEfdManaged(test)
     const isAtrRetry = testResult?.retry > 0 &&
       isFlakyTestRetriesEnabled && !test._ddIsAutomaticRetryExcluded &&
       !getTestAnnotations(test.fn).noAutoRetry && hasAutomaticRetries(test, projects) &&
       !test._ddIsAttemptToFix &&
-      !test._ddIsEfdRetry
+      !test._ddIsEfdRetry &&
+      !isEfdManagedTest
 
     // EFD retries (new or modified tests) are implemented as clones with retries=0,
     // so testWillRetry always returns false for them. Instead, we track how many
@@ -1489,7 +1542,6 @@ function onDispatcherCreateWorker (dispatcher, worker) {
     // above) and mark the execution final once the count reaches the expected total.
     // This mirrors how ATF finality is detected and centralizes the decision in the
     // main process, so workers only need to act on the _ddIsFinalExecution flag.
-    const isEfdManagedTest = isTestEfdManaged(test)
     const isSerialPrerequisiteRerun = isManagedSerialPrerequisiteRerun(test)
     let isFinalExecution
     if (isSerialPrerequisiteRerun) {
@@ -1504,15 +1556,20 @@ function onDispatcherCreateWorker (dispatcher, worker) {
     }
 
     const isSerial = isSerialTest(test)
-    // A later serial sibling can add its dynamic ATR budget to its first actual retry index.
-    // Keep the candidate final status pending until another execution arrives or the run ends.
-    const deferSerialDynamicAtr = isSerial && Array.isArray(test._retries) &&
-      isDynamicAtrEnabled && isFlakyTestRetriesEnabled && hasAutomaticRetries(test, projects)
-    const retryTestId = !isEfdManagedTest && !test._ddIsAttemptToFix && (deferSerialDynamicAtr || test.retries > 0)
+    // On Playwright 1.66+, a failing serial sibling propagates its retry limit across the whole
+    // serial group and can add a dynamic ATR budget to its first actual retry index.
+    const {
+      canExtendDynamically: deferSerialDynamicAtr,
+      maxRetries: serialMaxRetries,
+    } = isSerial
+      ? getSerialGroupRetryInfo(test, projects)
+      : { canExtendDynamically: false, maxRetries: test.retries }
+    const retryTestId = !isEfdManagedTest && !test._ddIsAttemptToFix &&
+      (deferSerialDynamicAtr || serialMaxRetries > 0)
       ? test.id
       : undefined
     const deferFinalStatus = retryTestId !== undefined &&
-      (!isFinalExecution || deferSerialDynamicAtr || (isSerial && test.results.length <= test.retries))
+      (!isFinalExecution || deferSerialDynamicAtr || (isSerial && test.results.length <= serialMaxRetries))
 
     const ddProperties = {
       _ddAssignedProperties: test._ddAssignedProperties,
@@ -1618,6 +1675,7 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
 
     testsToTestStatuses.clear()
     reportedTestExecutions = new WeakMap()
+    managedTestExecutionRetry = new WeakMap()
     dynamicAtrRetryCountByTestKey.clear()
     automaticRetryProjects.clear()
     reporterError = undefined
