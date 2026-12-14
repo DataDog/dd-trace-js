@@ -1,6 +1,8 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const http = require('node:http')
+const https = require('node:https')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
 const context = describe
@@ -8,6 +10,7 @@ const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 require('../../../../../dd-trace/test/setup/core')
+const { getHttpClient } = require('../../../../src/exporters/common/http-clients')
 const id = require('../../../../src/id')
 const TestWorkerCiVisibilityExporter = proxyquire('../../../../src/ci-visibility/exporters/test-worker', {
   '../../../config': () => {
@@ -68,6 +71,13 @@ describe('CI Visibility Test Worker Exporter', () => {
     })
     afterEach(() => {
       delete process.env.JEST_WORKER_ID
+    })
+
+    it('captures the HTTP clients for the requests test workers send when it starts', () => {
+      assert.ok(new TestWorkerCiVisibilityExporter())
+
+      assert.notStrictEqual(getHttpClient('http:'), http)
+      assert.notStrictEqual(getHttpClient('https:'), https)
     })
 
     it('batches traces with exact string identifiers until flush', () => {
@@ -622,6 +632,27 @@ describe('CI Visibility Test Worker Exporter', () => {
       vitestWorkerExporter.export(trace)
       vitestWorkerExporter.flush()
       sinon.assert.notCalled(send)
+    })
+
+    it('encodes traces safely when meta or span fields contain non-string values', () => {
+      process.env.DD_VITEST_WORKER = '1'
+      const span = makeSpan()
+      span.meta = {
+        str: 'ok',
+        num: 42,
+        bool: false,
+        nil: null,
+        undef: undefined,
+        obj: { a: 1 },
+      }
+      const vitestWorkerExporter = new TestWorkerCiVisibilityExporter()
+      vitestWorkerExporter.export([span])
+      vitestWorkerExporter.flush()
+
+      sinon.assert.calledOnce(send)
+      assert.strictEqual(send.firstCall.args[0][0], VITEST_WORKER_TRACE_PAYLOAD_CODE)
+      assert.strictEqual(send.firstCall.args[0][1][0][0].meta.num, 42)
+      assert.strictEqual(send.firstCall.args[0][1][0][0].meta.bool, false)
     })
   })
 })

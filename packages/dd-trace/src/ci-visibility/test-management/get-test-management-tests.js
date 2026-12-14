@@ -15,8 +15,16 @@ const {
 } = require('../telemetry')
 const request = require('../requests/request')
 const { createApiRequestRoute } = require('../requests/route')
-const { buildCacheKey, writeToCache, withCache } = require('../requests/fs-cache')
+const {
+  buildCacheKey,
+  getApiRequestCacheScope,
+  isCacheEnabled,
+  writeToCache,
+  withCache,
+} = require('../requests/fs-cache')
 const { validateTestManagementTestsResponse } = require('../test-optimization-http-cache-schema')
+
+const TEST_MANAGEMENT_TESTS_PATH = '/api/v2/test/libraries/test-management/tests'
 
 // Calculate the number of tests from the test management tests response, which has a shape like:
 // { module: { suites: { suite: { tests: { testName: { properties: {...} } } } } } }
@@ -53,28 +61,96 @@ function parseTestManagementTestsResponse (rawJson, options = {}) {
   return testManagementTests
 }
 
-function getTestManagementTests ({
-  url,
-  isEvpProxy,
-  evpProxyPrefix,
-  isGzipCompatible,
-  repositoryUrl,
-  commitMessage,
-  sha,
-  commitHeadSha,
-  commitHeadMessage,
-  branch,
-}, done) {
+/**
+ * Validates that a filesystem-cached test management payload has the expected shape.
+ *
+ * @param {unknown} data
+ */
+function isValidCachedTestManagementTests (data) {
+  if (data === null) return true
+  if (typeof data !== 'object' || Array.isArray(data)) return false
+  for (const testModule of Object.values(data)) {
+    if (testModule === null || typeof testModule !== 'object' || Array.isArray(testModule)) return false
+    if (testModule.suites === undefined || testModule.suites === null) continue
+    if (typeof testModule.suites !== 'object' || Array.isArray(testModule.suites)) return false
+    for (const testSuite of Object.values(testModule.suites)) {
+      if (testSuite === null || typeof testSuite !== 'object' || Array.isArray(testSuite)) return false
+      if (testSuite.tests === undefined || testSuite.tests === null) continue
+      if (typeof testSuite.tests !== 'object' || Array.isArray(testSuite.tests)) return false
+      for (const test of Object.values(testSuite.tests)) {
+        if (test === null || typeof test !== 'object' || Array.isArray(test)) return false
+        if (
+          test.properties !== undefined &&
+          (test.properties === null || typeof test.properties !== 'object' || Array.isArray(test.properties))
+        ) {
+          return false
+        }
+      }
+    }
+  }
+  return true
+}
+
+/**
+ * Builds the cross-process filesystem cache key for the test management tests request.
+ *
+ * @param {object} params
+ */
+function buildTestManagementCacheKey (params) {
+  const {
+    url,
+    isEvpProxy,
+    evpProxyPrefix,
+    repositoryUrl,
+    commitMessage,
+    sha,
+    commitHeadSha,
+    commitHeadMessage,
+    branch,
+    testManagementModule,
+  } = params
   const effectiveSha = commitHeadSha || sha
-  const cacheKey = buildCacheKey('test-mgmt', [
-    effectiveSha, repositoryUrl, branch,
-  ])
+  const effectiveCommitMessage = commitHeadMessage || commitMessage
+  const cacheKeyParts = [
+    ...getApiRequestCacheScope({ url, isEvpProxy, evpProxyPrefix }),
+    effectiveSha,
+    repositoryUrl,
+    branch,
+    effectiveCommitMessage,
+  ]
+  if (testManagementModule !== undefined) cacheKeyParts.push(testManagementModule)
+  return buildCacheKey('test-mgmt', cacheKeyParts)
+}
+
+function getTestManagementTests (params, done) {
+  const {
+    url,
+    isEvpProxy,
+    evpProxyPrefix,
+    isGzipCompatible,
+    repositoryUrl,
+    commitMessage,
+    sha,
+    commitHeadSha,
+    commitHeadMessage,
+    branch,
+    testManagementModule,
+  } = params
+  const route = createApiRequestRoute(getConfig(), {
+    url,
+    path: TEST_MANAGEMENT_TESTS_PATH,
+    isEvpProxy,
+    evpProxyPrefix,
+  })
+  if (!route) {
+    return done(new Error('Test management tests were not fetched because Datadog API key is not defined.'))
+  }
+
+  const cacheKey = isCacheEnabled() ? buildTestManagementCacheKey(params) : null
 
   withCache(cacheKey, (activeCacheKey, cb) => {
     fetchFromApi({
-      url,
-      isEvpProxy,
-      evpProxyPrefix,
+      route,
       isGzipCompatible,
       repositoryUrl,
       commitMessage,
@@ -82,18 +158,17 @@ function getTestManagementTests ({
       commitHeadSha,
       commitHeadMessage,
       branch,
+      testManagementModule,
       cacheKey: activeCacheKey,
     }, cb)
-  }, done)
+  }, done, undefined, isValidCachedTestManagementTests)
 }
 
 /**
  * Fetches test management tests from the API and writes the result to cache on success.
  *
  * @param {object} params
- * @param {string} params.url
- * @param {boolean} params.isEvpProxy
- * @param {string} params.evpProxyPrefix
+ * @param {import('../requests/route').ApiRequestRoute} params.route
  * @param {boolean} params.isGzipCompatible
  * @param {string} params.repositoryUrl
  * @param {string} [params.commitMessage]
@@ -101,13 +176,12 @@ function getTestManagementTests ({
  * @param {string} [params.commitHeadSha]
  * @param {string} [params.commitHeadMessage]
  * @param {string} [params.branch]
+ * @param {string} [params.testManagementModule]
  * @param {string | null} params.cacheKey
  * @param {Function} done
  */
 function fetchFromApi ({
-  url,
-  isEvpProxy,
-  evpProxyPrefix,
+  route,
   isGzipCompatible,
   repositoryUrl,
   commitMessage,
@@ -115,14 +189,9 @@ function fetchFromApi ({
   commitHeadSha,
   commitHeadMessage,
   branch,
+  testManagementModule,
   cacheKey,
 }, done) {
-  const path = '/api/v2/test/libraries/test-management/tests'
-  const route = createApiRequestRoute(getConfig(), { url, path, isEvpProxy, evpProxyPrefix })
-  if (!route) {
-    return done(new Error('Test management tests were not fetched because Datadog API key is not defined.'))
-  }
-
   const options = {
     ...route,
     method: 'POST',
@@ -146,6 +215,7 @@ function fetchFromApi ({
         commit_message: commitHeadMessage || commitMessage,
         sha: commitHeadSha || sha,
         branch,
+        module: testManagementModule,
       },
     },
   })

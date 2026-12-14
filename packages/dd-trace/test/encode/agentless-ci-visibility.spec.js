@@ -635,5 +635,130 @@ describe('agentless-ci-visibility-encode', () => {
       assert.strictEqual(decoded.metadata.test_levels['git.commit.message'], expected)
       assert.deepStrictEqual(testEvent.content.meta, {})
     })
+
+    it('does not mutate span meta when hoisting ids or deduplicating test levels tags', () => {
+      encoder.addMetadataTags({
+        test_levels: {
+          'git.repository_url': 'https://github.com/DataDog/dd-trace-js.git',
+          'ci.provider.name': 'github',
+        },
+      })
+      const testMeta = {
+        test_session_id: '101',
+        test_module_id: '102',
+        test_suite_id: '103',
+        itr_correlation_id: 'corr-1',
+        'git.repository_url': 'https://github.com/DataDog/dd-trace-js.git',
+        'ci.provider.name': 'github',
+        'test.name': 'stays in meta',
+      }
+      const suiteMeta = {
+        itr_correlation_id: 'corr-2',
+        'git.repository_url': 'https://github.com/DataDog/dd-trace-js.git',
+        'test.suite': 'suite-a',
+      }
+      const moduleMeta = {
+        'ci.provider.name': 'github',
+        'test.module': 'mod-a',
+      }
+      const sessionMeta = {
+        'ci.provider.name': 'github',
+        'test.command': 'mocha',
+      }
+      const originalTestMeta = { ...testMeta }
+      const originalSuiteMeta = { ...suiteMeta }
+      const originalModuleMeta = { ...moduleMeta }
+      const originalSessionMeta = { ...sessionMeta }
+
+      encoder.encode([
+        { ...trace[0], type: 'test', meta: testMeta },
+        { ...trace[0], type: 'test_suite_end', meta: suiteMeta },
+        { ...trace[0], type: 'test_module_end', meta: moduleMeta },
+        { ...trace[0], type: 'test_session_end', meta: sessionMeta },
+      ])
+
+      assert.deepStrictEqual(testMeta, originalTestMeta)
+      assert.deepStrictEqual(suiteMeta, originalSuiteMeta)
+      assert.deepStrictEqual(moduleMeta, originalModuleMeta)
+      assert.deepStrictEqual(sessionMeta, originalSessionMeta)
+
+      const decoded = msgpack.decode(encoder.makePayload(), { useBigInt64: true })
+      assert.strictEqual(decoded.events[0].content.test_session_id, 101n)
+      assert.strictEqual(decoded.events[0].content.test_module_id, 102n)
+      assert.strictEqual(decoded.events[0].content.test_suite_id, 103n)
+      assert.strictEqual(decoded.events[0].content.itr_correlation_id, 'corr-1')
+      assert.deepStrictEqual(decoded.events[0].content.meta, { 'test.name': 'stays in meta' })
+
+      assert.strictEqual(decoded.events[1].content.itr_correlation_id, 'corr-2')
+      assert.deepStrictEqual(decoded.events[1].content.meta, { 'test.suite': 'suite-a' })
+
+      assert.deepStrictEqual(decoded.events[2].content.meta, { 'test.module': 'mod-a' })
+      assert.deepStrictEqual(decoded.events[3].content.meta, { 'test.command': 'mocha' })
+    })
+
+    it('keeps falsy hoisted id keys in meta without hoisting them', () => {
+      const testMeta = {
+        test_session_id: '',
+        itr_correlation_id: '',
+        'test.name': 'empty-ids',
+      }
+      encoder.encode([{ ...trace[0], type: 'test', meta: testMeta }])
+
+      const decoded = msgpack.decode(encoder.makePayload(), { useBigInt64: true })
+      assert.strictEqual(decoded.events[0].version, 1)
+      assert.ok(!('test_session_id' in decoded.events[0].content))
+      assert.ok(!('itr_correlation_id' in decoded.events[0].content))
+      assert.deepStrictEqual(decoded.events[0].content.meta, {
+        test_session_id: '',
+        itr_correlation_id: '',
+        'test.name': 'empty-ids',
+      })
+    })
+
+    it('truncates overlong meta strings, encodes numeric meta, and skips non-encodable values without mutation', () => {
+      const accepted = 'a'.repeat(MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION)
+      const overlong = 'b'.repeat(MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION + 1)
+      const expectedOverlong = `${'b'.repeat(MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION)}...`
+      const testMeta = {
+        accepted,
+        overlong,
+        numeric: 42.5,
+        ignoredUndefined: undefined,
+        ignoredNull: null,
+        ignoredBool: true,
+        ignoredObj: { nested: 1 },
+      }
+
+      encoder.encode([{ ...trace[0], type: 'test', meta: testMeta }])
+
+      assert.strictEqual(testMeta.overlong, overlong)
+      const decoded = msgpack.decode(encoder.makePayload(), { useBigInt64: true })
+      assert.deepStrictEqual(decoded.events[0].content.meta, {
+        accepted,
+        overlong: expectedOverlong,
+        numeric: 42.5,
+      })
+    })
+  })
+
+  it('does not pin previous _stringBytes buffers in the cache after a resize', () => {
+    const initialBuffer = encoder._stringBytes.buffer
+    const longSuffix = 'x'.repeat(80)
+    const dataToEncode = []
+    for (let i = 0; i < 10000; i++) {
+      dataToEncode.push({
+        ...trace[0],
+        type: 'test',
+        meta: { [`k_${i}_${longSuffix}`]: `v_${i}_${longSuffix}` },
+      })
+    }
+
+    encoder.encode(dataToEncode)
+
+    const finalBuffer = encoder._stringBytes.buffer
+    assert.notStrictEqual(initialBuffer, finalBuffer, '_stringBytes must have resized for this test to be meaningful')
+    for (const key of Object.keys(encoder._stringMap)) {
+      assert.strictEqual(encoder._stringMap[key].buffer, finalBuffer.buffer)
+    }
   })
 })

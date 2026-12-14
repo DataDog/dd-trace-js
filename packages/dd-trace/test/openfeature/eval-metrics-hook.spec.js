@@ -47,12 +47,30 @@ describe('EvalMetricsHook', () => {
   }
 
   function hookContext (flagKey = 'flag') {
-    return { flagKey }
+    return { flagKey, context: {}, hookData: new Map() }
   }
 
   function evalDetails (overrides = {}) {
     return { variant: 'on', reason: 'TARGETING_MATCH', ...overrides }
   }
+
+  describe('record()', () => {
+    it('records an explicitly keyed prerequisite', () => {
+      const metrics = new EvalMetricsHook(makeConfig(true))
+      metrics.record('prerequisite', evalDetails())
+
+      sinon.assert.calledOnce(mockCounter.add)
+      assert.strictEqual(mockCounter.add.firstCall.args[1]['feature_flag.key'], 'prerequisite')
+    })
+
+    it('uses the active context for an explicitly keyed prerequisite', () => {
+      const metrics = new EvalMetricsHook(makeConfig(true))
+      metrics.record('prerequisite', evalDetails())
+
+      sinon.assert.calledOnce(mockCounter.add)
+      assert.strictEqual(mockCounter.add.firstCall.args.length, 2)
+    })
+  })
 
   describe('finally()', () => {
     it('should be a no-op when disabled', () => {
@@ -96,6 +114,17 @@ describe('EvalMetricsHook', () => {
         'feature_flag.result.variant': 'on',
         'feature_flag.result.reason': 'targeting_match',
       })
+    })
+
+    it('should use the active context for an opted-out evaluation', () => {
+      const metrics = new EvalMetricsHook(makeConfig(true))
+      const context = hookContext('my-flag')
+      context.context = { dd_evaluation_telemetry_opt_out: true }
+
+      metrics.finally(context, evalDetails())
+
+      sinon.assert.calledOnce(mockCounter.add)
+      assert.strictEqual(mockCounter.add.firstCall.args.length, 2)
     })
 
     it('should lowercase the reason', () => {

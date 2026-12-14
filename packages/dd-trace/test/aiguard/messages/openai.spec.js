@@ -5,11 +5,12 @@ const { describe, it } = require('mocha')
 
 const {
   normalizeOpenAIChatMessages,
+  captureResponsesRequest,
   convertOpenAIResponseItemsToMessages,
   convertOpenAIResponsePromptToMessages,
   getResponsesInputMessages,
   getStreamedChatCompletionsOutputMessages,
-  getStreamedResponsesOutputMessages,
+  getStreamedResponsesOutputEvaluation,
   openAIResponseContentToMessageContent,
 } = require('../../../src/aiguard/messages/openai')
 
@@ -511,9 +512,9 @@ describe('aiguard/messages/openai', () => {
         },
       }]
 
-      assert.deepStrictEqual(getStreamedResponsesOutputMessages(chunks), [
-        { role: 'assistant', content: 'Hello' },
-      ])
+      assert.deepStrictEqual(getStreamedResponsesOutputEvaluation(captureResponsesRequest({}, false), chunks), {
+        messages: [{ role: 'assistant', content: 'Hello' }],
+      })
     })
   })
 })

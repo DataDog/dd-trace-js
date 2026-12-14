@@ -12,11 +12,11 @@ const { snapshotEvaluationContext } = require('../../../src/openfeature/writers/
 const telemetryMetrics = require('../../../src/telemetry/metrics')
 
 const config = {
-  url: new URL('http://localhost:8126'),
-  service: 'checkout',
+  agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+  resource: { DD_SERVICE: 'checkout' },
   featureFlags: { DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true },
 }
-const route = { url: config.url, basePath: '/evp_proxy/v2' }
+const route = { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' }
 const now = 1_759_276_800_000
 
 function details (consent = true, extra = {}) {
@@ -38,7 +38,7 @@ function metricValue (name, reason) {
     (!reason || metric.tags.includes('reason:' + reason)))?.points[0][1] ?? 0
 }
 
-describe('FlagEvalEVPHook', () => {
+describe('DatadogTelemetryHook', () => {
   let clock
   let hook
   let Hook
@@ -48,6 +48,7 @@ describe('FlagEvalEVPHook', () => {
   let stopDeliveryStrategy
   let snapshotContext
   let dependencyTelemetrySidecar
+  let evalMetricsHook
 
   beforeEach(() => {
     clock = sinon.useFakeTimers({ now })
@@ -63,15 +64,15 @@ describe('FlagEvalEVPHook', () => {
     selectRoute = sinon.stub().returns(stopDeliveryStrategy)
     snapshotContext = sinon.spy(snapshotEvaluationContext)
     dependencyTelemetrySidecar = {
-      associateDependencyEvaluations: sinon.stub(),
       takeDependencyEvaluations: sinon.stub().returns([]),
     }
-    Hook = proxyquire('../../../src/openfeature/writers/flag-eval-evp-hook', {
+    evalMetricsHook = { record: sinon.stub() }
+    Hook = proxyquire('../../../src/openfeature/writers/datadog-telemetry-hook', {
       './flag-evaluations': Writer,
       './flag-evaluation-context': { snapshotEvaluationContext: snapshotContext },
       './util': { setExposureDeliveryStrategy: selectRoute },
     })
-    hook = new Hook(config, dependencyTelemetrySidecar)
+    hook = new Hook(config, dependencyTelemetrySidecar, evalMetricsHook)
   })
 
   afterEach(async () => {
@@ -125,57 +126,99 @@ describe('FlagEvalEVPHook', () => {
     const context = { targetingKey: 'customer' }
     const hookContext = { flagKey: 'root', context }
     const result = details()
-    hook.after(hookContext, result)
 
     sinon.assert.notCalled(writer.enqueue)
-    sinon.assert.calledOnceWithExactly(
-      dependencyTelemetrySidecar.associateDependencyEvaluations,
-      hookContext,
-      result.flagMetadata
-    )
 
     hook.finally(hookContext, result)
 
     sinon.assert.calledTwice(writer.enqueue)
     sinon.assert.calledWithExactly(
       dependencyTelemetrySidecar.takeDependencyEvaluations,
-      result.flagMetadata,
-      hookContext
+      result.flagMetadata
     )
     assert.strictEqual(writer.enqueue.firstCall.args[0].flagKey, 'prerequisite')
     assert.strictEqual(writer.enqueue.firstCall.args[0].targetingKey, 'customer')
     assert.strictEqual(writer.enqueue.secondCall.args[0].flagKey, 'root')
+    sinon.assert.calledOnceWithExactly(evalMetricsHook.record, 'prerequisite', sinon.match({
+      flagKey: 'prerequisite',
+    }))
   })
 
-  it('recovers staged prerequisites by context when after was skipped and metadata was replaced', () => {
+  it('reports only the terminal result when an application hook replaces evaluation details', () => {
     enable()
-    const context = { targetingKey: 'customer' }
-    const hookContext = { flagKey: 'root', context }
-    const replacement = details()
-    dependencyTelemetrySidecar.takeDependencyEvaluations.onFirstCall().returns([])
-    dependencyTelemetrySidecar.takeDependencyEvaluations.onSecondCall().returns([
-      { flagKey: 'prerequisite', details: details() },
-    ])
+    const hookContext = { flagKey: 'root', context: { targetingKey: 'customer' } }
+    const replacement = details(true, {})
+    replacement.value = false
+    replacement.variant = undefined
+    replacement.reason = 'ERROR'
+    replacement.errorCode = 'GENERAL'
+    replacement.errorMessage = 'application hook failed'
+    replacement.flagMetadata = {}
 
     hook.finally(hookContext, replacement)
 
-    sinon.assert.calledWithExactly(
+    sinon.assert.calledOnceWithExactly(
       dependencyTelemetrySidecar.takeDependencyEvaluations,
-      undefined,
-      undefined,
-      context
+      replacement.flagMetadata
     )
+    sinon.assert.notCalled(evalMetricsHook.record)
+    assert.deepStrictEqual(writer.enqueue.args.map(([event]) => event.flagKey), ['root'])
+    assert.strictEqual(writer.enqueue.firstCall.args[0].errorCode, 'GENERAL')
+  })
+
+  it('keeps EVP prerequisite telemetry when immediate OTel recording fails', () => {
+    enable()
+    evalMetricsHook.record.throws(new Error('metrics unavailable'))
+    dependencyTelemetrySidecar.takeDependencyEvaluations.returns([
+      { flagKey: 'prerequisite', details: details() },
+    ])
+
+    hook.finally({ flagKey: 'root', context: { targetingKey: 'customer' } }, details())
+
     assert.deepStrictEqual(writer.enqueue.args.map(([event]) => event.flagKey), ['prerequisite', 'root'])
+  })
+
+  it('counts opted-out prerequisite evaluations without emitting EVP rows', () => {
+    const context = { targetingKey: 'customer' }
+    const hookContext = { flagKey: 'root', context }
+    const result = details()
+    dependencyTelemetrySidecar.takeDependencyEvaluations.returns([
+      { flagKey: 'prerequisite', details: details() },
+    ])
+
+    hook.discardDependencyEvaluations(hookContext, result)
+
+    sinon.assert.calledOnceWithExactly(
+      dependencyTelemetrySidecar.takeDependencyEvaluations,
+      result.flagMetadata
+    )
+    sinon.assert.calledOnceWithExactly(evalMetricsHook.record, 'prerequisite', sinon.match({
+      flagKey: 'prerequisite',
+    }))
+    sinon.assert.notCalled(writer.enqueue)
+  })
+
+  it('does not recover opted-out prerequisites from replaced evaluation details', () => {
+    const hookContext = { flagKey: 'root', context: { targetingKey: 'customer' } }
+    const replacement = details()
+    replacement.flagMetadata = {}
+
+    hook.discardDependencyEvaluations(hookContext, replacement)
+
+    sinon.assert.calledOnceWithExactly(
+      dependencyTelemetrySidecar.takeDependencyEvaluations,
+      replacement.flagMetadata
+    )
+    sinon.assert.notCalled(evalMetricsHook.record)
+    sinon.assert.notCalled(writer.enqueue)
   })
 
   it('contains sidecar failures without changing the root evaluation', () => {
     enable()
     const hookContext = { flagKey: 'root', context: { targetingKey: 'customer' } }
     const result = details()
-    dependencyTelemetrySidecar.associateDependencyEvaluations.throws(new Error('association failed'))
     dependencyTelemetrySidecar.takeDependencyEvaluations.throws(new Error('drain failed'))
 
-    hook.after(hookContext, result)
     hook.finally(hookContext, result)
 
     sinon.assert.calledOnce(writer.enqueue)
@@ -234,11 +277,13 @@ describe('FlagEvalEVPHook', () => {
   }
 
   it('counts unavailable, full and closed separately before touching context', () => {
-    selectRoute.firstCall.args[1](false)
+    hook.destroy()
+    hook = new Hook(config, dependencyTelemetrySidecar)
+    selectRoute.lastCall.args[1](false)
     const getContext = sinon.spy(() => { throw new Error('context accessed') })
     const input = { flagKey: 'flag', get context () { return getContext() } }
     hook.finally(input, details())
-    enable()
+    selectRoute.lastCall.args[1](true, route)
     writer.hasCapacity.returns(false)
     hook.finally(input, details())
     hook.destroy()
@@ -288,7 +333,7 @@ describe('FlagEvalEVPHook', () => {
       '../../evp_proxy/discovery': { discoverEVPProxy: discover },
       '../../evp_proxy/direct': { createDirectEVPRoute: () => undefined },
     })
-    const RecoveringHook = proxyquire('../../../src/openfeature/writers/flag-eval-evp-hook', {
+    const RecoveringHook = proxyquire('../../../src/openfeature/writers/datadog-telemetry-hook', {
       './flag-evaluations': Writer,
       './util': util,
     })

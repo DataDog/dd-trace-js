@@ -6,17 +6,24 @@ const {
   ClientRequestInterceptor,
 } = require('@mswjs/interceptors/lib/interceptors/ClientRequest')
 
-const request = require('dd-trace/packages/dd-trace/src/exporters/common/request')
+const request = require('dd-trace/packages/dd-trace/src/ci-visibility/exporters/request')
 
 const interceptor = new ClientRequestInterceptor()
+let intercepted = false
 
 interceptor.on('request', interceptedRequest => {
+  intercepted = true
   interceptedRequest.respondWith({
     status: 200,
     body: 'OK',
   })
 })
 interceptor.apply()
+
+let completed = false
+process.once('exit', () => {
+  assert.strictEqual(completed, true, 'The exporter request did not complete')
+})
 
 request(Buffer.from(''), {
   url: new URL('https://intake.example/path'),
@@ -25,11 +32,12 @@ request(Buffer.from(''), {
     'DD-API-KEY': 'test-api-key',
   },
   retry: false,
-}, (error, body, statusCode) => {
+}, (error) => {
+  completed = true
   try {
-    assert.ifError(error)
-    assert.strictEqual(body, 'OK')
-    assert.strictEqual(statusCode, 200)
+    // The test proxy refuses the tunnel, so reaching it proves the request bypassed the interceptor.
+    assert.strictEqual(error?.status, 502)
+    assert.strictEqual(intercepted, false)
   } finally {
     interceptor.dispose()
   }

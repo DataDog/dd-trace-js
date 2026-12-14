@@ -119,20 +119,27 @@ function truncateArg (arg) {
 }
 
 function normalizeConfig (config) {
-  if (config.allowlist) uppercaseAllEntries(config.allowlist)
-  if (config.whitelist) uppercaseAllEntries(config.whitelist)
-  if (config.blocklist) uppercaseAllEntries(config.blocklist)
-  if (config.blacklist) uppercaseAllEntries(config.blacklist)
+  const normalized = { ...config }
+  for (const key of ['allowlist', 'whitelist', 'blocklist', 'blacklist']) {
+    if (config[key]) normalized[key] = uppercaseStrings(config[key])
+  }
 
-  const filter = urlFilter.getFilter(config)
+  normalized.filter = urlFilter.getFilter(normalized)
 
-  return { ...config, filter }
+  return normalized
 }
 
-function uppercaseAllEntries (entries) {
-  for (let i = 0; i < entries.length; i++) {
-    entries[i] = String(entries[i]).toUpperCase()
-  }
+/**
+ * Redis commands are matched in upper case. Only string entries are changed, so
+ * regular expressions and functions in the list keep working.
+ *
+ * @param {unknown} entries
+ */
+function uppercaseStrings (entries) {
+  if (typeof entries === 'string') return entries.toUpperCase()
+  if (!Array.isArray(entries)) return entries
+
+  return entries.map(entry => typeof entry === 'string' ? entry.toUpperCase() : entry)
 }
 
 module.exports = RedisPlugin

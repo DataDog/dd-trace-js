@@ -23,7 +23,11 @@ const warmup = Number(process.env.WARMUP ?? 5000)
 const saturated = process.env.SATURATED === 'true'
 assert.ok(Number.isSafeInteger(operations) && operations > 0, 'OPERATIONS must be a positive safe integer')
 assert.ok(Number.isSafeInteger(warmup) && warmup >= 0, 'WARMUP must be a non-negative safe integer')
-const hasEVP = fs.existsSync(path.join(source, 'writers/flag-eval-evp-hook.js'))
+const telemetryHookModule = [
+  'writers/datadog-telemetry-hook',
+  'writers/flag-eval-evp-hook',
+].find(module => fs.existsSync(path.join(source, `${module}.js`)))
+const hasEVP = telemetryHookModule !== undefined
 const metrics = hasEVP ? require(path.join(root, 'packages/dd-trace/src/telemetry/metrics')) : undefined
 let collected = 0
 let rows = 0
@@ -63,7 +67,7 @@ if (hasEVP) {
     }
   }
   Writer['@noCallThru'] = true
-  overrides['./writers/flag-eval-evp-hook'] = proxyquire(path.join(source, 'writers/flag-eval-evp-hook'), {
+  overrides[`./${telemetryHookModule}`] = proxyquire(path.join(source, telemetryHookModule), {
     './flag-evaluations': Writer,
     './util': {
       setExposureDeliveryStrategy: (config, onRoute) => onRoute(true, {
@@ -124,15 +128,18 @@ async function main () {
       else if (message.type === 'stats') ({ collected, rows, bytes, privacyValid } = message)
     })
     await waitFor(() => collectorUrl !== undefined, 'collector startup')
+    const url = new URL(collectorUrl)
+    const service = 'openfeature-benchmark'
     const config = {
-      url: new URL(collectorUrl),
-      service: 'openfeature-benchmark',
+      // The comparison baseline still reads the Agent URL and service from the top level.
+      url,
+      service,
+      agent: { DD_TRACE_AGENT_URL: url },
+      resource: { DD_SERVICE: service },
       featureFlags: {
         DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 1000,
       },
-      // The same benchmark fixture also runs against baseline revisions with the legacy internal config shape.
-      experimental: { flaggingProvider: { initializationTimeoutMs: 1000 } },
     }
     provider = new Provider({}, config)
     provider.setConfiguration({

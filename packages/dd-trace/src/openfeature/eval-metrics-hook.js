@@ -11,8 +11,10 @@ const COUNTER_UNIT = '{evaluation}'
  * OpenFeature hook that tracks feature flag evaluation metrics using an
  * OpenTelemetry counter.
  *
- * Implements the OpenFeature `finally` hook interface so it can be pushed
- * directly onto a provider's `hooks` array. We use the `finally` stage
+ * It can be pushed directly onto a provider's `hooks` array. The `finally`
+ * stage records the counter.
+ *
+ * We use the `finally` stage
  * (not diagnostic channels inside the provider's `resolve*` methods) because
  * the OpenFeature SDK short-circuits before calling the provider when it is in
  * NOT_READY state; the `finally` hook still fires, ensuring all evaluations are
@@ -36,9 +38,7 @@ class EvalMetricsHook {
   #enabled = false
   #counter = null
 
-  /**
-   * @param {import('../config')} config - Tracer configuration object
-   */
+  /** @param {import('../config')} config - Tracer configuration object */
   constructor (config) {
     this.#enabled = config.DD_METRICS_OTEL_ENABLED === true
   }
@@ -69,18 +69,29 @@ class EvalMetricsHook {
   /**
    * Called by the OpenFeature SDK after every flag evaluation (success or error).
    *
-   * @param {{ flagKey: string }} hookContext - Hook context containing the flag key
+   * @param {import('@openfeature/core').HookContext} hookContext - Hook context containing the flag key
    * @param {{ variant?: string, reason?: string, errorCode?: string, flagMetadata?: object }} evaluationDetails
    *   - Full evaluation details
    */
   finally (hookContext, evaluationDetails) {
+    this.record(hookContext?.flagKey, evaluationDetails)
+  }
+
+  /**
+   * Records one root or prerequisite evaluation immediately.
+   *
+   * @param {string | undefined} flagKey
+   * @param {{ variant?: string, reason?: string, errorCode?: string, flagMetadata?: object }} evaluationDetails
+   *   - Full evaluation details
+   */
+  record (flagKey, evaluationDetails) {
     if (!this.#enabled) return
 
     const counter = this.#getCounter()
     if (!counter) return
 
     const attributes = {
-      'feature_flag.key': hookContext?.flagKey ?? '',
+      'feature_flag.key': flagKey ?? '',
       'feature_flag.result.variant': evaluationDetails?.variant ?? '',
       'feature_flag.result.reason': evaluationDetails?.reason?.toLowerCase() ?? 'unknown',
     }

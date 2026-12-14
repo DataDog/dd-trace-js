@@ -9,43 +9,33 @@ const {
 const FlagEvaluationsWriter = require('./flag-evaluations')
 const { setExposureDeliveryStrategy } = require('./util')
 
-/** Captures terminal SDK results; the writer owns deferred aggregation and delivery. */
-class FlagEvalEVPHook {
-  /** @type {FlagEvaluationsWriter} */
+/** Coordinates immediate OTel counts with deferred Datadog evaluation telemetry. */
+class DatadogTelemetryHook {
+  /** @type {FlagEvaluationsWriter | undefined} */
   #writer
+  /** @type {import('../eval-metrics-hook') | undefined} */
+  #evalMetricsHook
   #closed = false
   #stopDeliveryStrategy
   #dependencyTelemetrySidecar
 
   /**
-   * The provider only constructs this hook when evaluation counts are enabled.
-   *
    * @param {import('../../config/config-base')} config
    * @param {import('../../../../../vendor/dist/@datadog/openfeature-node-server').DependencyTelemetrySidecar}
    * dependencyTelemetrySidecar
+   * @param {import('../eval-metrics-hook') | undefined} evalMetricsHook
    */
-  constructor (config, dependencyTelemetrySidecar) {
-    const writer = new FlagEvaluationsWriter(config)
+  constructor (config, dependencyTelemetrySidecar, evalMetricsHook) {
+    const evaluationCountsEnabled = config.featureFlags?.DD_FLAGGING_EVALUATION_COUNTS_ENABLED !== false
+    const writer = evaluationCountsEnabled ? new FlagEvaluationsWriter(config) : undefined
     this.#writer = writer
+    this.#evalMetricsHook = evalMetricsHook
     this.#dependencyTelemetrySidecar = dependencyTelemetrySidecar
-    this.#stopDeliveryStrategy = setExposureDeliveryStrategy(config, (enabled, route) => {
-      if (this.#closed) return
-      writer.setEnabled(enabled, route)
-    })
-  }
-
-  /**
-   * Retain an invocation-local alias before a later application hook can replace
-   * the successful result and its metadata with an error result.
-   *
-   * @param {import('@openfeature/core').HookContext} hookContext
-   * @param {import('@openfeature/core').EvaluationDetails<import('@openfeature/core').FlagValue>} evaluationDetails
-   */
-  after (hookContext, evaluationDetails) {
-    try {
-      this.#dependencyTelemetrySidecar?.associateDependencyEvaluations(hookContext, evaluationDetails?.flagMetadata)
-    } catch {
-      recordHookError()
+    if (writer !== undefined) {
+      this.#stopDeliveryStrategy = setExposureDeliveryStrategy(config, (enabled, route) => {
+        if (this.#closed) return
+        writer.setEnabled(enabled, route)
+      })
     }
   }
 
@@ -62,36 +52,40 @@ class FlagEvalEVPHook {
   }
 
   /**
+   * Release prerequisite evaluation telemetry for an opted-out invocation without
+   * touching its separately staged, transactional prerequisite exposures.
+   *
+   * @param {import('@openfeature/core').HookContext} hookContext
+   * @param {import('@openfeature/core').EvaluationDetails<import('@openfeature/core').FlagValue>} evaluationDetails
+   */
+  discardDependencyEvaluations (hookContext, evaluationDetails) {
+    this.#captureDependencies(hookContext, evaluationDetails, false)
+  }
+
+  /**
    * Drain after every application after hook has run and the terminal opt-out decision permits publication.
    *
    * @param {import('@openfeature/core').HookContext} hookContext
    * @param {import('@openfeature/core').EvaluationDetails<import('@openfeature/core').FlagValue>} evaluationDetails
-   * @param {boolean} [allowContextFallback]
+   * @param {boolean} [publishEVP]
    */
-  #captureDependencies (hookContext, evaluationDetails, allowContextFallback = false) {
+  #captureDependencies (hookContext, evaluationDetails, publishEVP = true) {
     try {
-      const sidecar = this.#dependencyTelemetrySidecar
-      if (!sidecar) return
-      let dependencies = sidecar.takeDependencyEvaluations(
-        evaluationDetails?.flagMetadata,
-        hookContext
-      )
-      if (dependencies.length === 0 && allowContextFallback && !this.#closed &&
-        this.#writer.getUnavailableReason() === undefined && this.#writer.hasCapacity()) {
-        let context
-        try {
-          context = hookContext.context
-        } catch {
-          // An unreadable context cannot recover a batch whose normal aliases were replaced.
-        }
-        dependencies = sidecar.takeDependencyEvaluations(undefined, undefined, context)
-      }
+      const dependencies = this.#dependencyTelemetrySidecar?.takeDependencyEvaluations(
+        evaluationDetails?.flagMetadata
+      ) ?? []
       for (const dependency of dependencies) {
-        this.#capture(dependency.flagKey, hookContext, {
+        const details = {
           ...dependency.details,
           flagKey: dependency.flagKey,
           flagMetadata: dependency.details.flagMetadata ?? {},
-        })
+        }
+        try {
+          this.#evalMetricsHook?.record(dependency.flagKey, details)
+        } catch {
+          recordHookError()
+        }
+        if (publishEVP) this.#capture(dependency.flagKey, hookContext, details)
       }
     } catch {
       recordHookError()
@@ -107,12 +101,14 @@ class FlagEvalEVPHook {
    */
   #capture (flagKey, hookContext, evaluationDetails) {
     try {
-      const unavailableReason = this.#closed ? 'closed' : this.#writer.getUnavailableReason()
+      const writer = this.#writer
+      if (writer === undefined) return
+      const unavailableReason = this.#closed ? 'closed' : writer.getUnavailableReason()
       if (unavailableReason !== undefined) {
         recordDropped(unavailableReason)
         return
       }
-      if (!this.#writer.hasCapacity()) {
+      if (!writer.hasCapacity()) {
         recordDropped('pre_queue_overflow')
         return
       }
@@ -147,7 +143,7 @@ class FlagEvalEVPHook {
         }
       }
 
-      this.#writer.enqueue({
+      writer.enqueue({
         flagKey,
         variant: evaluationDetails.variant,
         allocationKey: typeof metadata?.__dd_allocation_key === 'string' ? metadata.__dd_allocation_key : undefined,
@@ -170,8 +166,8 @@ class FlagEvalEVPHook {
     if (this.#closed) return
     this.#closed = true
     this.#stopDeliveryStrategy?.()
-    this.#writer.destroy()
+    this.#writer?.destroy()
   }
 }
 
-module.exports = FlagEvalEVPHook
+module.exports = DatadogTelemetryHook

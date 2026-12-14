@@ -13,12 +13,13 @@ const {
   getSkippableSuites,
   parseSkippableSuitesResponse,
 } = require('../../../src/ci-visibility/intelligent-test-runner/get-skippable-suites')
-const getConfig = require('../../../src/config')
 const {
   buildCacheKey,
+  getApiRequestCacheScope,
   getCachePath,
   getLockPath,
 } = require('../../../src/ci-visibility/requests/fs-cache')
+const getConfig = require('../../../src/config')
 const log = require('../../../src/log')
 
 const BASE_URL = 'http://localhost:8126'
@@ -119,9 +120,14 @@ const SKIPPABLE_RESPONSE_WITH_ALL_MISSING_LINE_COVERAGE = {
 
 function cacheKeyForParams (params) {
   return buildCacheKey('skippable', [
+    ...getApiRequestCacheScope({
+      url: params.url,
+      isEvpProxy: params.isEvpProxy,
+      evpProxyPrefix: params.evpProxyPrefix,
+    }),
     params.sha, params.service, params.env, params.repositoryUrl,
     params.osPlatform, params.osVersion, params.osArchitecture,
-    params.runtimeName, params.runtimeVersion, params.testLevel, params.custom,
+    params.runtimeName, params.runtimeVersion, params.testLevel ?? 'suite', params.custom,
     Boolean(params.isCoverageReportUploadEnabled && params.isLineCoverageSupported !== false),
   ])
 }
@@ -386,6 +392,104 @@ describe('get-skippable-suites', () => {
       assert.ok(fs.existsSync(getCachePath(key)), 'cache file should exist')
       assert.strictEqual(fs.existsSync(getLockPath(key)), false, 'lock should be cleaned up')
       done()
+    })
+  })
+
+  for (const [label, invalidData] of [
+    ['null', null],
+    ['missing skippableSuites', {}],
+    ['non-string suite entries', { skippableSuites: [123] }],
+    ['non-object coverage', { skippableSuites: ['suite1.spec.js'], coverage: null }],
+    ['non-string coverage bitmap', { skippableSuites: ['suite1.spec.js'], coverage: { 'src/a.js': 123 } }],
+    ['invalid numReceivedSkippableItems', { skippableSuites: ['suite1.spec.js'], numReceivedSkippableItems: -1 }],
+    ['invalid numExcludedByMissingLineCoverage', {
+      skippableSuites: ['suite1.spec.js'],
+      numExcludedByMissingLineCoverage: 'bad',
+    }],
+  ]) {
+    it(`treats invalid cached skippable suites (${label}) as a miss and falls back to the API`, (done) => {
+      const key = cacheKeyForParams(DEFAULT_PARAMS)
+      fs.writeFileSync(getCachePath(key), JSON.stringify({ timestamp: Date.now(), data: invalidData }), 'utf8')
+
+      const scope = nock(BASE_URL)
+        .post('/api/v2/ci/tests/skippable')
+        .reply(200, JSON.stringify(SKIPPABLE_RESPONSE))
+
+      getSkippableSuites(DEFAULT_PARAMS, (err, skippableSuites, correlationId) => {
+        try {
+          assert.strictEqual(err, null)
+          assert.deepStrictEqual(skippableSuites, ['suite1.spec.js', 'suite2.spec.js'])
+          assert.strictEqual(correlationId, 'corr-123')
+          assert.strictEqual(scope.isDone(), true)
+          done()
+        } catch (assertErr) {
+          done(assertErr)
+        }
+      })
+    })
+  }
+
+  it('normalizes undefined and false coverage upload flags to the same cache entry', (done) => {
+    const scope = nock(BASE_URL)
+      .post('/api/v2/ci/tests/skippable')
+      .reply(200, JSON.stringify(SKIPPABLE_RESPONSE))
+
+    getSkippableSuites({ ...DEFAULT_PARAMS, isCoverageReportUploadEnabled: undefined }, (err, firstSuites) => {
+      assert.strictEqual(err, null)
+      assert.deepStrictEqual(firstSuites, ['suite1.spec.js', 'suite2.spec.js'])
+      assert.strictEqual(scope.isDone(), true)
+
+      getSkippableSuites({ ...DEFAULT_PARAMS, isCoverageReportUploadEnabled: false }, (secondErr, secondSuites) => {
+        assert.strictEqual(secondErr, null)
+        assert.deepStrictEqual(secondSuites, ['suite1.spec.js', 'suite2.spec.js'])
+        done()
+      })
+    })
+  })
+
+  it('isolates cached skippable suites by backend URL, API key, and rejects missing API key', (done) => {
+    const scope1 = nock(BASE_URL)
+      .post('/api/v2/ci/tests/skippable')
+      .reply(200, JSON.stringify(SKIPPABLE_RESPONSE))
+
+    getSkippableSuites(DEFAULT_PARAMS, (err) => {
+      assert.strictEqual(err, null)
+      assert.ok(scope1.isDone())
+
+      const otherUrlParams = { ...DEFAULT_PARAMS, url: 'http://127.0.0.1:9126' }
+      const urlScope = nock(otherUrlParams.url)
+        .post('/api/v2/ci/tests/skippable')
+        .reply(200, JSON.stringify({ data: [], meta: { correlation_id: 'corr-other-url' } }))
+
+      getSkippableSuites(otherUrlParams, (err, suites, correlationId) => {
+        assert.strictEqual(err, null)
+        assert.deepStrictEqual(suites, [])
+        assert.strictEqual(correlationId, 'corr-other-url')
+        assert.ok(urlScope.isDone())
+        cleanup(otherUrlParams)
+
+        getConfig().DD_API_KEY = 'other-api-key'
+        const otherKeyScope = nock(BASE_URL)
+          .post('/api/v2/ci/tests/skippable')
+          .reply(200, JSON.stringify({ data: [], meta: { correlation_id: 'corr-other-key' } }))
+
+        getSkippableSuites(DEFAULT_PARAMS, (err, keySuites, keyCorrId) => {
+          assert.strictEqual(err, null)
+          assert.deepStrictEqual(keySuites, [])
+          assert.strictEqual(keyCorrId, 'corr-other-key')
+          assert.ok(otherKeyScope.isDone())
+          cleanup(DEFAULT_PARAMS)
+
+          getConfig().DD_API_KEY = undefined
+          getSkippableSuites(DEFAULT_PARAMS, (missingKeyErr) => {
+            assert.strictEqual(
+              missingKeyErr.message,
+              'Skippable suites were not fetched because Datadog API key is not defined.'
+            )
+            done()
+          })
+        })
+      })
     })
   })
 })

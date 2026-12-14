@@ -3232,4 +3232,82 @@ hello
       fs.rmSync(directory, { recursive: true, force: true })
     }
   })
+
+  it('preserves PR head identity metadata without fetching when headCommitSha message overflows maxBuffer', () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dd-trace-git-large-pr-head-')))
+    const originalCwd = process.cwd()
+    const logError = sinon.spy()
+
+    try {
+      const repoPath = path.join(directory, 'repo')
+      execFileSync('git', ['init', '-b', 'main', repoPath], { stdio: 'pipe' })
+      execFileSync('git', ['remote', 'add', 'origin', 'https://example.com/org/repo.git'], {
+        cwd: repoPath,
+        stdio: 'pipe',
+      })
+      const largeHeadMessage = `oversized PR head\n\n${'y'.repeat(2 * 1024 * 1024)}`
+      execFileSync('git', ['fast-import', '--quiet'], {
+        cwd: repoPath,
+        stdio: 'pipe',
+        input: `commit refs/heads/main
+mark :1
+author Base Author <base@example.com> 1700000000 +0000
+committer Base Committer <base-committer@example.com> 1700000001 +0000
+data 12
+base commit
+M 100644 inline README.md
+data 5
+base
+
+commit refs/heads/pr-head
+mark :2
+author PR Author <pr-author@example.com> 1700000100 +0000
+committer PR Committer <pr-committer@example.com> 1700000101 +0000
+data ${Buffer.byteLength(largeHeadMessage)}
+${largeHeadMessage}
+from :1
+M 100644 inline README.md
+data 8
+pr-head
+`,
+      })
+      execFileSync('git', ['reset', '--hard', '--quiet', 'main'], { cwd: repoPath, stdio: 'pipe' })
+      const prHeadSha = execFileSync('git', ['rev-parse', 'pr-head'], { cwd: repoPath, stdio: 'pipe' })
+        .toString()
+        .trim()
+      const expectedAuthorDate = execFileSync('git', ['show', '-s', '--format=%aI', prHeadSha], {
+        cwd: repoPath,
+        stdio: 'pipe',
+      }).toString().trim()
+      const expectedCommitterDate = execFileSync('git', ['show', '-s', '--format=%cI', prHeadSha], {
+        cwd: repoPath,
+        stdio: 'pipe',
+      }).toString().trim()
+
+      process.chdir(repoPath)
+
+      const execSpy = sinon.spy(execFileSync)
+      const realGitUtils = proxyquire('../../../src/plugins/util/git', {
+        'node:child_process': { execFileSync: execSpy },
+        '../../log': { error: logError, debug: sinon.spy(), warn: sinon.spy() },
+      })
+
+      const metadata = realGitUtils.getGitMetadata({ headCommitSha: prHeadSha })
+      assert.strictEqual(metadata[GIT_COMMIT_HEAD_AUTHOR_NAME], 'PR Author')
+      assert.strictEqual(metadata[GIT_COMMIT_HEAD_AUTHOR_EMAIL], 'pr-author@example.com')
+      assert.strictEqual(metadata[GIT_COMMIT_HEAD_AUTHOR_DATE], expectedAuthorDate)
+      assert.strictEqual(metadata[GIT_COMMIT_HEAD_COMMITTER_NAME], 'PR Committer')
+      assert.strictEqual(metadata[GIT_COMMIT_HEAD_COMMITTER_EMAIL], 'pr-committer@example.com')
+      assert.strictEqual(metadata[GIT_COMMIT_HEAD_COMMITTER_DATE], expectedCommitterDate)
+      assert.strictEqual(metadata[GIT_COMMIT_HEAD_MESSAGE], '')
+
+      const fetchCalls = execSpy.getCalls().filter(call => call.args[1]?.[0] === 'fetch')
+      assert.strictEqual(fetchCalls.length, 0)
+      sinon.assert.calledOnce(logError)
+      assert.strictEqual(logError.firstCall.args[1].code, 'ENOBUFS')
+    } finally {
+      process.chdir(originalCwd)
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
 })

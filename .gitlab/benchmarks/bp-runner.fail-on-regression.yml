@@ -3,4 +3,4 @@ experiments:
     steps:
       - name: Fail on regression
         run: fail_on_regression
-        regression_threshold: 20.0 # percents
+        regression_threshold: 5.0 # percents

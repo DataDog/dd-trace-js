@@ -833,7 +833,8 @@ declare namespace tracer {
      */
     featureFlags?: {
       /**
-       * Allow boolean true in dd_evaluation_telemetry_opt_out to suppress evaluation events, metrics, and span tags.
+       * Allow boolean true in dd_evaluation_telemetry_opt_out to suppress evaluation events and span tags.
+       * With OpenTelemetry metrics enabled, feature_flag.evaluations still counts opted-out evaluations (root context).
        * The attribute remains available to targeting rules and exposure reporting.
        * Enabling this option does not change exposure events or flag evaluation results.
        * Captured when the provider is constructed.
@@ -925,6 +926,14 @@ declare namespace tracer {
          * Programmatic configuration takes precedence over the environment variables listed above.
          */
         redactionEnabled?: boolean,
+        /**
+         * Whether AI Guard identifies the MCP server of the MCP tool calls it evaluates.
+         * When `false`, MCP tool calls are evaluated as ordinary tool calls.
+         * @default true
+         * @env DD_AI_GUARD_MCP_ENABLED
+         * Programmatic configuration takes precedence over the environment variables listed above.
+         */
+        mcpEnabled?: boolean,
         /**
          * Max size of the content property set in the meta-struct
          * @env DD_AI_GUARD_MAX_CONTENT_SIZE
@@ -1849,11 +1858,12 @@ declare namespace tracer {
         arguments: string;
       };
       /**
-       * Set when the tool call runs an MCP tool: references an entry of the `mcpServers` evaluate option.
+       * Set when the tool call runs an MCP tool: references an entry of the `mcpServers` evaluate option of the
+       * same request. Ordinary tool calls omit it.
        */
       mcp?: {
         /**
-         * The `id` of the MCP server entry of the tool.
+         * The `id` of the MCP server entry of the tool, in the `mcpServers` of the same request.
          */
         server_id: string;
       };
@@ -1866,7 +1876,10 @@ declare namespace tracer {
      */
     export interface McpServer {
       /**
-       * Server ID that the tool calls reference with `mcp.server_id`.
+       * Server ID that the tool calls of the same request reference with `mcp.server_id`. Any ID that is unique in
+       * the request works, for example `mcp_1` or a hash: the ID only joins the tool calls of one request to their
+       * entry and does not identify the server across requests. Policies identify the server from its `url`,
+       * `command` or `name`.
        */
       id: string;
       /**
@@ -1878,26 +1891,32 @@ declare namespace tracer {
        */
       transport: 'streamable_http' | 'sse' | 'stdio' | 'in_process' | 'unknown';
       /**
-       * Configured name of the server.
+       * Configured name or alias of the server.
        */
       name?: string;
       /**
-       * Origin of the server URL: scheme, host and port only. Remove userinfo, path, query and fragment before
-       * passing it: many MCP providers put the API key there.
+       * Server URL, serialized with the WHATWG URL Standard: scheme, host, port and path. Never pass the user
+       * information, query or fragment: many MCP providers put the API key there. For example,
+       * `https://u:p@mcp.example.com/mcp?token=t#f` is passed as `https://mcp.example.com/mcp`. Some providers also
+       * put the key in the path, as in `https://mcp.example.com/s/<key>/mcp`: then leave out `url` and identify the
+       * server by its `name`.
        */
       url?: string;
       /**
-       * Program name of a stdio server command. Pass the program name, not the full path, which can contain the
+       * Program name of a stdio server command: the last path segment of the configured executable, in lowercase and
+       * without a `.exe` or `.cmd` suffix. For example, `/Users/alice/.nvm/versions/node/v22.1.0/bin/npx` and
+       * `C:\Program Files\nodejs\npx.cmd` are passed as `npx`. Never pass the full path, which can contain the
        * user name.
        */
       command?: string;
       /**
-       * Package or module that a stdio server runs. Leave out other arguments, which can contain paths, tokens or
-       * secrets.
+       * Package or module that a stdio server runs, for example `@acme/docs` for `npx -y @acme/docs`. Leave out
+       * other arguments, credentials and environment values, which can contain paths, tokens or secrets.
        */
       args?: string[];
       /**
-       * Original MCP tool name of each function name that the model uses.
+       * The tools that the tool calls of the request call: the function name that the model uses, mapped to the
+       * original MCP tool name.
        */
       tools: { [functionName: string]: string };
     }
@@ -3034,8 +3053,9 @@ declare namespace tracer {
      */
     interface ioredis extends Instrumentation {
       /**
-       * List of commands that should be instrumented. Commands must be in
-       * lowercase for example 'xread'.
+       * List of commands that should be instrumented. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
        *
        * @default /^.*$/
        */
@@ -3043,8 +3063,9 @@ declare namespace tracer {
 
       /**
        * List of commands that should not be instrumented. Takes precedence over
-       * allowlist if a command matches an entry in both. Commands must be in
-       * lowercase for example 'xread'.
+       * allowlist if a command matches an entry in both. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
        *
        * @default []
        */
@@ -3055,7 +3076,7 @@ declare namespace tracer {
        * When provided, this takes precedence over allowlist/blocklist configuration.
        * If not provided, allowlist/blocklist logic will be used instead.
        *
-       * @param command - The Redis command name to filter
+       * @param command - The upper-case Redis command name to filter, for example 'XREAD'
        * @returns true to instrument the command, false to skip it
        */
       filter?: (command: string) => boolean;
@@ -3075,8 +3096,9 @@ declare namespace tracer {
      */
     interface iovalkey extends Instrumentation {
       /**
-       * List of commands that should be instrumented. Commands must be in
-       * lowercase for example 'xread'.
+       * List of commands that should be instrumented. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
        *
        * @default /^.*$/
        */
@@ -3084,8 +3106,9 @@ declare namespace tracer {
 
       /**
        * List of commands that should not be instrumented. Takes precedence over
-       * allowlist if a command matches an entry in both. Commands must be in
-       * lowercase for example 'xread'.
+       * allowlist if a command matches an entry in both. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
        *
        * @default []
        */
@@ -3096,7 +3119,7 @@ declare namespace tracer {
        * When provided, this takes precedence over allowlist/blocklist configuration.
        * If not provided, allowlist/blocklist logic will be used instead.
        *
-       * @param command - The Valkey command name to filter
+       * @param command - The upper-case Valkey command name to filter, for example 'XREAD'
        * @returns true to instrument the command, false to skip it
        */
       filter?: (command: string) => boolean;
@@ -3414,7 +3437,9 @@ declare namespace tracer {
      */
     interface redis extends Instrumentation {
       /**
-       * List of commands that should be instrumented.
+       * List of commands that should be instrumented. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
        *
        * @default /^.*$/
        */
@@ -3422,7 +3447,9 @@ declare namespace tracer {
 
       /**
        * List of commands that should not be instrumented. Takes precedence over
-       * allowlist if a command matches an entry in both.
+       * allowlist if a command matches an entry in both. String entries match
+       * case-insensitively. Regular expressions and functions receive the
+       * upper-case command name, for example 'XREAD'.
        *
        * @default []
        */
@@ -3433,7 +3460,7 @@ declare namespace tracer {
        * When provided, this takes precedence over allowlist/blocklist configuration.
        * If not provided, allowlist/blocklist logic will be used instead.
        *
-       * @param command - The Redis command name to filter
+       * @param command - The upper-case Redis command name to filter, for example 'XREAD'
        * @returns true to instrument the command, false to skip it
        */
       filter?: (command: string) => boolean;

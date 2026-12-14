@@ -1,5 +1,6 @@
 'use strict'
 
+const exporters = require('../../../ext/exporters')
 const tags = require('../../../ext/tags')
 const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = require('../../dd-trace/src/constants')
 const {
@@ -26,8 +27,12 @@ const SERVICE_NAME = tags.SERVICE_NAME
 const MEASURED = tags.MEASURED
 
 class DatadogTracer extends Tracer {
+  // Last applied DSM state; lets configure() skip loading the lazy processor when nothing changed.
+  #dataStreamsEnabled
+
   constructor (config, prioritySampler) {
     super(config, prioritySampler)
+    this.#dataStreamsEnabled = config.dataStreams.DD_DATA_STREAMS_ENABLED
     this._dataStreamsProcessor = new DataStreamsProcessor(config)
     this._dataStreamsManager = new DataStreamsManager(this._dataStreamsProcessor)
     this.dataStreamsCheckpointer = new DataStreamsCheckpointer(this)
@@ -40,7 +45,11 @@ class DatadogTracer extends Tracer {
       flushLoadOrderWarnings(logDiagnostic)
     }
 
-    if (!IS_SERVERLESS) {
+    if (!IS_SERVERLESS && (
+      !config.isCiVisibility ||
+      config.DD_TRACE_OTEL_CTX_ENABLED ||
+      config.tracing.DD_TRACE_EXPERIMENTAL_EXPORTER === exporters.AGENT_PROXY
+    )) {
       const storeConfig = require('./tracer_metadata')
       const metadata = storeConfig(config)
       if (metadata === undefined) {
@@ -50,8 +59,28 @@ class DatadogTracer extends Tracer {
   }
 
   configure (config) {
-    const { env, sampler } = config
-    this._prioritySampler.configure(env, sampler, config)
+    this._prioritySampler.configure(config.env, config.sampling, config)
+    this.#configureDataStreams(config.dataStreams.DD_DATA_STREAMS_ENABLED)
+  }
+
+  /**
+   * Applies Data Streams Monitoring updates from Remote Configuration.
+   *
+   * @param {boolean|undefined} dsmEnabled
+   */
+  #configureDataStreams (dsmEnabled) {
+    const enabled = Boolean(dsmEnabled)
+    if (enabled === this.#dataStreamsEnabled) return
+    this.#dataStreamsEnabled = enabled
+    try {
+      if (enabled) {
+        this._dataStreamsProcessor.start()
+      } else {
+        this._dataStreamsProcessor.stop()
+      }
+    } catch (error) {
+      log.error('Error %s Data Streams Monitoring', enabled ? 'starting' : 'stopping', error)
+    }
   }
 
   // todo[piochelepiotr] These two methods are not related to the tracer, but to data streams monitoring.

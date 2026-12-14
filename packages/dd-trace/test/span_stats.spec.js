@@ -1,10 +1,11 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const http = require('node:http')
 const { hostname } = require('os')
 
 const { channel } = require('dc-polyfill')
-const { describe, it } = require('mocha')
+const { beforeEach, describe, it } = require('mocha')
 const sinon = require('sinon')
 const proxyquire = require('proxyquire')
 
@@ -14,6 +15,7 @@ const { LogCollapsingLowestDenseDDSketch } = require('../../../vendor/dist/@data
 const { version } = require('../src/pkg')
 const pkg = require('../../../package.json')
 const { ORIGIN_KEY, TOP_LEVEL_KEY, SVC_SRC_KEY } = require('../src/constants')
+const sharedAgents = require('../src/exporters/common/agents')
 
 const {
   MEASURED,
@@ -28,7 +30,9 @@ const {
   DEFAULT_SPAN_NAME,
   DEFAULT_SERVICE_NAME,
 } = require('../src/encode/tags-processors')
+const id = require('../src/id')
 const processTags = require('../src/process-tags')
+const Tracer = require('../src/tracer')
 const { getConfigFresh } = require('./helpers/config')
 
 // Mock spans use the post-format field name `start` (nanoseconds), matching
@@ -36,6 +40,7 @@ const { getConfigFresh } = require('./helpers/config')
 // span. The formatter never emits `startTime`, so reading that field bucketed
 // every span under a single NaN time key.
 const basicSpan = {
+  span_id: id('1'),
   start: 12345 * 1e9,
   duration: 1234,
   error: 0,
@@ -94,6 +99,8 @@ const otlpExporter = {
   flush: sinon.stub(),
 }
 
+const fetchAgentInfo = sinon.stub()
+
 const {
   SpanAggStats,
   SpanAggKey,
@@ -101,6 +108,7 @@ const {
   TimeBuckets,
   SpanStatsProcessor,
 } = proxyquire('../src/span_stats', {
+  './agent/info': { fetchAgentInfo },
   './exporters/span-stats': {
     SpanStatsExporter,
   },
@@ -331,13 +339,101 @@ describe('SpanAggKey', () => {
     const key = new SpanAggKey(span)
     assert.strictEqual(key.rpcStatusCode, '3')
   })
+
+  describe('peer tags', () => {
+    const peerTagKeys = ['db.instance', 'out.host', 'peer.service']
+
+    /**
+     * @param {Record<string, string>} meta
+     */
+    function spanWith (meta) {
+      return { ...basicSpan, meta: { ...basicSpan.meta, ...meta } }
+    }
+
+    for (const spanKind of ['client', 'producer', 'consumer', 'CLIENT']) {
+      it(`should aggregate ${spanKind} spans on the sorted configured peer tags`, () => {
+        const key = new SpanAggKey(spanWith({
+          [SPAN_KIND]: spanKind,
+          'peer.service': 'billing',
+          'out.host': 'db.local',
+          'db.system': 'postgres',
+        }), peerTagKeys)
+
+        assert.deepStrictEqual(key.peerTags, ['out.host:db.local', 'peer.service:billing'])
+        assert.strictEqual(
+          key.toString(),
+          `basic-span,service-name,resource-name,span-type,200,false,,,integration,${spanKind},,` +
+            'out.host:db.local\0peer.service:billing'
+        )
+      })
+    }
+
+    it('should split aggregations by peer tag values', () => {
+      const first = new SpanAggKey(spanWith({ [SPAN_KIND]: 'client', 'out.host': 'a' }), peerTagKeys)
+      const second = new SpanAggKey(spanWith({ [SPAN_KIND]: 'client', 'out.host': 'b' }), peerTagKeys)
+
+      assert.notStrictEqual(first.toString(), second.toString())
+    })
+
+    it('should quantize IP addresses in peer tag values', () => {
+      const key = new SpanAggKey(spanWith({
+        [SPAN_KIND]: 'client',
+        'out.host': '10.0.0.1:5432,10.0.0.2:5432,db.local',
+      }), peerTagKeys)
+
+      assert.deepStrictEqual(key.peerTags, ['out.host:blocked-ip-address:5432,db.local'])
+    })
+
+    it('should skip empty peer tag values', () => {
+      const key = new SpanAggKey(spanWith({ [SPAN_KIND]: 'client', 'out.host': '' }), peerTagKeys)
+
+      assert.deepStrictEqual(key.peerTags, [])
+    })
+
+    it('should not aggregate server spans on peer tags', () => {
+      const key = new SpanAggKey(spanWith({ [SPAN_KIND]: 'server', 'out.host': 'db.local' }), peerTagKeys)
+
+      assert.deepStrictEqual(key.peerTags, [])
+      assert.strictEqual(
+        key.toString(), 'basic-span,service-name,resource-name,span-type,200,false,,,integration,server,')
+    })
+
+    for (const spanKind of [undefined, 'internal']) {
+      it(`should only aggregate ${spanKind ?? 'kindless'} spans of a service override on the base service`, () => {
+        const meta = { '_dd.base_service': 'web', 'out.host': 'db.local' }
+        if (spanKind) meta[SPAN_KIND] = spanKind
+
+        assert.deepStrictEqual(new SpanAggKey(spanWith(meta), peerTagKeys).peerTags, ['_dd.base_service:web'])
+        assert.deepStrictEqual(new SpanAggKey(spanWith({ ...meta, '_dd.base_service': '' }), peerTagKeys).peerTags, [])
+      })
+    }
+
+    it('should skip peer tag keys that resolve to inherited properties of the span tags', () => {
+      const key = new SpanAggKey(
+        spanWith({ [SPAN_KIND]: 'client', 'peer.service': 'billing' }),
+        ['constructor', '__proto__', 'hasOwnProperty', 'peer.service', 'toString']
+      )
+
+      assert.deepStrictEqual(key.peerTags, ['peer.service:billing'])
+    })
+
+    it('should not aggregate on peer tags without configured keys', () => {
+      const key = new SpanAggKey(spanWith({ [SPAN_KIND]: 'client', 'out.host': 'db.local' }))
+
+      assert.deepStrictEqual(key.peerTags, [])
+      assert.deepStrictEqual(
+        new SpanAggKey(spanWith({ '_dd.base_service': 'web' })).peerTags,
+        []
+      )
+    })
+  })
 })
 
 describe('SpanAggStats', () => {
   it('should record a basic span', () => {
     const aggKey = new SpanAggKey(basicSpan)
     const aggStats = new SpanAggStats(aggKey)
-    aggStats.record(basicSpan)
+    aggStats.record(basicSpan, false)
 
     const okDistribution = new LogCollapsingLowestDenseDDSketch(0.00775)
     const errorDistribution = new LogCollapsingLowestDenseDDSketch(0.00775)
@@ -356,6 +452,7 @@ describe('SpanAggStats', () => {
       SpanKind: aggKey.spanKind,
 
       GRPCStatusCode: aggKey.rpcStatusCode,
+      PeerTags: aggKey.peerTags,
       Hits: 1,
       TopLevelHits: 0,
       Errors: 0,
@@ -368,7 +465,7 @@ describe('SpanAggStats', () => {
   it('should record a top-level span', () => {
     const aggKey = new SpanAggKey(topLevelSpan)
     const aggStats = new SpanAggStats(aggKey)
-    aggStats.record(topLevelSpan)
+    aggStats.record(topLevelSpan, true)
 
     const okDistribution = new LogCollapsingLowestDenseDDSketch(0.00775)
     const errorDistribution = new LogCollapsingLowestDenseDDSketch(0.00775)
@@ -387,6 +484,7 @@ describe('SpanAggStats', () => {
       SpanKind: aggKey.spanKind,
 
       GRPCStatusCode: aggKey.rpcStatusCode,
+      PeerTags: aggKey.peerTags,
       Hits: 1,
       TopLevelHits: 1,
       Errors: 0,
@@ -399,7 +497,7 @@ describe('SpanAggStats', () => {
   it('should record an error span', () => {
     const aggKey = new SpanAggKey(errorSpan)
     const aggStats = new SpanAggStats(aggKey)
-    aggStats.record(errorSpan)
+    aggStats.record(errorSpan, false)
 
     const okDistribution = new LogCollapsingLowestDenseDDSketch(0.00775)
     const errorDistribution = new LogCollapsingLowestDenseDDSketch(0.00775)
@@ -418,6 +516,7 @@ describe('SpanAggStats', () => {
       SpanKind: aggKey.spanKind,
 
       GRPCStatusCode: aggKey.rpcStatusCode,
+      PeerTags: aggKey.peerTags,
       Hits: 1,
       TopLevelHits: 0,
       Errors: 1,
@@ -456,8 +555,8 @@ describe('SpanBuckets', () => {
       metrics: { ...basicSpan.metrics, [TOP_LEVEL_KEY]: 1 },
     }
 
-    localBuckets.forSpan(basicSpan).record(basicSpan)
-    localBuckets.forSpan(topLevelBasicSpan).record(topLevelBasicSpan)
+    localBuckets.forSpan(basicSpan).record(basicSpan, false)
+    localBuckets.forSpan(topLevelBasicSpan).record(topLevelBasicSpan, true)
 
     assert.strictEqual(localBuckets.size, 1)
     const stats = localBuckets.values().next().value
@@ -505,6 +604,74 @@ describe('SpanBuckets', () => {
   })
 })
 
+describe('SpanBuckets peer tags cardinality limit', () => {
+  const peerTagKeys = ['peer.service']
+
+  /**
+   * @param {string} [peerService]
+   */
+  function clientSpan (peerService) {
+    const meta = { ...basicSpan.meta, [SPAN_KIND]: 'client' }
+    if (peerService !== undefined) meta['peer.service'] = peerService
+    return { ...basicSpan, meta }
+  }
+
+  /**
+   * @param {SpanBuckets} buckets
+   */
+  function peerTagsOf (buckets) {
+    return [...buckets.values()].map(stats => stats.aggKey.peerTags)
+  }
+
+  it('should keep the first combinations up to the limit and collapse the rest', () => {
+    const buckets = new SpanBuckets(false, 2)
+
+    for (const peerService of ['a', 'b', 'c', 'a', 'd', 'b']) {
+      const span = clientSpan(peerService)
+      buckets.forSpan(span, peerTagKeys).record(span, false)
+    }
+
+    assert.deepStrictEqual(peerTagsOf(buckets), [
+      ['peer.service:a'],
+      ['peer.service:b'],
+      ['tracer_blocked_value'],
+    ])
+    const hits = [...buckets.values()].map(stats => stats.hits)
+    assert.deepStrictEqual(hits, [2, 2, 2])
+  })
+
+  it('should not count spans without peer tags', () => {
+    const buckets = new SpanBuckets(false, 1)
+
+    buckets.forSpan(clientSpan(), peerTagKeys)
+    buckets.forSpan({ ...basicSpan, meta: { ...basicSpan.meta, [SPAN_KIND]: 'server' } }, peerTagKeys)
+    buckets.forSpan(clientSpan('a'), peerTagKeys)
+    buckets.forSpan(clientSpan('b'), peerTagKeys)
+
+    assert.deepStrictEqual(peerTagsOf(buckets), [[], [], ['peer.service:a'], ['tracer_blocked_value']])
+  })
+
+  it('should keep every combination without a limit', () => {
+    const buckets = new SpanBuckets()
+
+    buckets.forSpan(clientSpan('a'), peerTagKeys)
+    buckets.forSpan(clientSpan('b'), peerTagKeys)
+
+    assert.deepStrictEqual(peerTagsOf(buckets), [['peer.service:a'], ['peer.service:b']])
+  })
+
+  it('should apply the limit per time bucket', () => {
+    const buckets = new TimeBuckets(false, 1)
+
+    buckets.forTime(0).forSpan(clientSpan('a'), peerTagKeys)
+    buckets.forTime(0).forSpan(clientSpan('b'), peerTagKeys)
+    buckets.forTime(1).forSpan(clientSpan('b'), peerTagKeys)
+
+    assert.deepStrictEqual(peerTagsOf(buckets.forTime(0)), [['peer.service:a'], ['tracer_blocked_value']])
+    assert.deepStrictEqual(peerTagsOf(buckets.forTime(1)), [['peer.service:b']])
+  })
+})
+
 describe('TimeBuckets', () => {
   it('should acquire a span agg bucket for the given time', () => {
     const buckets = new TimeBuckets()
@@ -522,13 +689,14 @@ describe('SpanStatsProcessor', () => {
   const n = 100
 
   const config = {
+    tracing: {},
+    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
+    hostname: '127.0.0.1',
+    port: 8126,
     stats: {
       DD_TRACE_STATS_COMPUTATION_ENABLED: true,
       interval: 10,
     },
-    hostname: '127.0.0.1',
-    port: 8126,
-    url: new URL('http://127.0.0.1:8126'),
     env: 'test',
     tags: { tag: 'some tag' },
     version: '1.0.0',
@@ -541,7 +709,7 @@ describe('SpanStatsProcessor', () => {
     assert.deepStrictEqual(SpanStatsExporter.lastCall.args[0], {
       hostname: config.hostname,
       port: config.port,
-      url: config.url,
+      url: config.agent.DD_TRACE_AGENT_URL,
       tags: config.tags,
     })
     assert.strictEqual(processor.interval, config.stats.interval)
@@ -558,6 +726,9 @@ describe('SpanStatsProcessor', () => {
 
     assert.strictEqual(processor.enabled, false)
     assert.strictEqual(processor.timer, undefined)
+
+    processor.onSpanFinished(topLevelSpan)
+    assert.strictEqual(processor.buckets.values().next().done, true)
   })
 
   it('should track span stats', () => {
@@ -593,6 +764,7 @@ describe('SpanStatsProcessor', () => {
       srv_src: 'integration',
       SpanKind: '',
       GRPCStatusCode: '',
+      PeerTags: [],
       Hits: n,
       TopLevelHits: n,
       Errors: 0,
@@ -651,6 +823,7 @@ describe('SpanStatsProcessor', () => {
           srv_src: 'integration',
           SpanKind: '',
           GRPCStatusCode: '',
+          PeerTags: [],
           Hits: n,
           TopLevelHits: n,
           Errors: 0,
@@ -687,7 +860,9 @@ describe('SpanStatsProcessor', () => {
   })
 
   it('should export on interval with default version', () => {
-    const versionlessConfig = { ...config }
+    const versionlessConfig = {
+      ...config,
+    }
     delete versionlessConfig.version
     const processor = new SpanStatsProcessor(versionlessConfig)
     processor.onInterval()
@@ -882,10 +1057,11 @@ describe('SpanStatsProcessor', () => {
   it('should record spans when only OTLP is enabled', () => {
     otlpExporter.export.resetHistory()
     const p = new SpanStatsProcessor({
-      stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false, interval: 10 },
+      tracing: {},
+      agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
       hostname: '127.0.0.1',
       port: 8126,
-      url: new URL('http://127.0.0.1:8126'),
+      stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false, interval: 10 },
       env: 'test',
       tags: {},
     }, otlpExporter)
@@ -893,5 +1069,198 @@ describe('SpanStatsProcessor', () => {
 
     p.onSpanFinished(topLevelSpan)
     assert.strictEqual(p.buckets.size, 1)
+  })
+
+  it('should respect measured: false on child spans with a span kind', () => {
+    const tracerConfig = getConfigFresh({ service: 'service' })
+    tracerConfig.stats.DD_TRACE_STATS_COMPUTATION_ENABLED = true
+    tracerConfig.agent.DD_TRACE_AGENT_URL = undefined
+    const tracer = new Tracer(tracerConfig)
+    const stats = tracer._processor._stats
+    clearInterval(stats.timer)
+    sinon.stub(tracer._exporter, 'export')
+    const exportStats = sinon.stub(stats.exporter, 'export')
+    const kinds = ['client', 'consumer', 'producer', 'server']
+
+    tracer.trace('root', {}, () => {
+      for (const kind of kinds) {
+        const tags = { [SPAN_KIND]: kind }
+        tracer.trace(kind, { tags }, () => {})
+        tracer.trace(`${kind}-unmeasured`, { tags, measured: false }, () => {})
+      }
+    })
+
+    stats.onInterval()
+
+    sinon.assert.calledOnce(exportStats)
+    const { Stats: buckets } = exportStats.firstCall.args[0]
+    const names = buckets.flatMap(bucket => bucket.Stats.map(stat => stat.Name)).sort()
+    assert.deepStrictEqual(names, ['client', 'consumer', 'producer', 'root', 'server'])
+  })
+
+  it('should not record internal spans that are neither top-level nor measured', () => {
+    const p = new SpanStatsProcessor(config)
+    clearTimeout(p.timer)
+
+    p.onSpanFinished({ ...basicSpan, meta: { ...basicSpan.meta, [SPAN_KIND]: 'internal' } })
+    p.onSpanFinished(basicSpan)
+
+    assert.strictEqual(p.buckets.size, 0)
+  })
+
+  describe('peer tags', () => {
+    const clientSpan = {
+      ...basicSpan,
+      meta: { ...basicSpan.meta, [SPAN_KIND]: 'client', 'peer.service': 'billing' },
+      metrics: { [MEASURED]: 1 },
+    }
+
+    beforeEach(() => {
+      fetchAgentInfo.reset()
+    })
+
+    /**
+     * @param {SpanStatsProcessor} p
+     */
+    function exportedPeerTags (p) {
+      p.onInterval()
+      return exporter.export.lastCall.args[0].Stats[0].Stats.map(stat => stat.PeerTags)
+    }
+
+    it('should read the peer tag keys from the Agent /info', () => {
+      fetchAgentInfo.callsFake((url, callback) => callback(null, { peer_tags: ['peer.service'] }))
+
+      const p = new SpanStatsProcessor(config)
+      clearTimeout(p.timer)
+      sinon.assert.calledOnceWithExactly(fetchAgentInfo, config.agent.DD_TRACE_AGENT_URL, sinon.match.func, {
+        agent: sinon.match.instanceOf(http.Agent),
+        retry: false,
+      })
+
+      p.onSpanFinished(clientSpan)
+      assert.deepStrictEqual(exportedPeerTags(p), [['peer.service:billing']])
+    })
+
+    it('should aggregate without peer tags until the Agent /info answered', () => {
+      const p = new SpanStatsProcessor(config)
+      clearTimeout(p.timer)
+      p.onSpanFinished(clientSpan)
+      fetchAgentInfo.lastCall.args[1](null, { peer_tags: ['peer.service'] })
+      p.onSpanFinished(clientSpan)
+
+      assert.deepStrictEqual(exportedPeerTags(p), [[], ['peer.service:billing']])
+    })
+
+    it('should start one /info request at a time', () => {
+      fetchAgentInfo.callsFake(() => {})
+
+      const p = new SpanStatsProcessor(config)
+      clearTimeout(p.timer)
+      p.onInterval()
+      p.onInterval()
+
+      sinon.assert.calledOnce(fetchAgentInfo)
+    })
+
+    it('should retry reading /info on the next interval after a failure', () => {
+      fetchAgentInfo.onFirstCall().callsFake((url, callback) => callback(new Error('unreachable')))
+      fetchAgentInfo.onSecondCall().callsFake((url, callback) => callback(null, { peer_tags: ['peer.service'] }))
+
+      const p = new SpanStatsProcessor(config)
+      clearTimeout(p.timer)
+      p.onSpanFinished(clientSpan)
+
+      assert.deepStrictEqual(exportedPeerTags(p), [[]])
+      sinon.assert.calledTwice(fetchAgentInfo)
+
+      p.onSpanFinished(clientSpan)
+      assert.deepStrictEqual(exportedPeerTags(p), [['peer.service:billing']])
+    })
+
+    it('should ignore a malformed peer_tags field', () => {
+      fetchAgentInfo.callsFake((url, callback) => callback(null, { peer_tags: 'peer.service' }))
+
+      const p = new SpanStatsProcessor(config)
+      clearTimeout(p.timer)
+      p.onSpanFinished(clientSpan)
+
+      assert.deepStrictEqual(exportedPeerTags(p), [[]])
+    })
+
+    it('should read /info over its own connection, not the one shared by the exporters', () => {
+      const p = new SpanStatsProcessor(config)
+      clearTimeout(p.timer)
+
+      const { agent } = fetchAgentInfo.lastCall.args[2]
+      assert.notStrictEqual(agent, sharedAgents.httpAgent)
+      assert.notStrictEqual(agent, sharedAgents.httpsAgent)
+      assert.strictEqual(agent.maxSockets, 1)
+    })
+
+    it('should not let the /info connection keep the process alive', () => {
+      const p = new SpanStatsProcessor(config)
+      clearTimeout(p.timer)
+      const { agent } = fetchAgentInfo.lastCall.args[2]
+
+      const socket = { unref: sinon.spy() }
+      const createConnection = sinon.stub(http.Agent.prototype, 'createConnection').returns(socket)
+      const reuseSocket = sinon.stub(http.Agent.prototype, 'reuseSocket')
+      try {
+        assert.strictEqual(agent.createConnection({}), socket)
+        agent.reuseSocket(socket, {})
+      } finally {
+        createConnection.restore()
+        reuseSocket.restore()
+      }
+
+      sinon.assert.calledTwice(socket.unref)
+    })
+
+    it('should skip peer tag keys such as constructor that the span does not carry', () => {
+      fetchAgentInfo.callsFake((url, callback) => callback(null, { peer_tags: ['constructor', 'peer.service'] }))
+
+      const p = new SpanStatsProcessor(config)
+      clearTimeout(p.timer)
+      p.onSpanFinished(clientSpan)
+
+      assert.deepStrictEqual(exportedPeerTags(p), [['peer.service:billing']])
+    })
+
+    it('should collapse peer tags beyond 512 combinations per bucket', () => {
+      fetchAgentInfo.callsFake((url, callback) => callback(null, { peer_tags: ['peer.service'] }))
+
+      const p = new SpanStatsProcessor(config)
+      clearTimeout(p.timer)
+      for (let i = 0; i < 513; i++) {
+        p.onSpanFinished({ ...clientSpan, meta: { ...clientSpan.meta, 'peer.service': `peer-${i}` } })
+      }
+
+      const peerTags = exportedPeerTags(p)
+      assert.strictEqual(peerTags.length, 513)
+      assert.deepStrictEqual(peerTags.filter(tags => tags[0] === 'tracer_blocked_value'), [['tracer_blocked_value']])
+    })
+
+    it('should not read /info without an Agent URL', () => {
+      const p = new SpanStatsProcessor({ ...config, agent: { ...config.agent, DD_TRACE_AGENT_URL: undefined } })
+      clearTimeout(p.timer)
+      p.onInterval()
+      p.onSpanFinished(clientSpan)
+
+      sinon.assert.notCalled(fetchAgentInfo)
+      assert.deepStrictEqual(exportedPeerTags(p), [[]])
+    })
+
+    it('should not read /info when agent stats are disabled', () => {
+      const disabled = new SpanStatsProcessor({
+        ...config,
+        stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false, interval: 10 },
+      })
+      const otlp = new SpanStatsProcessor(config, otlpExporter)
+      clearTimeout(otlp.timer)
+      otlp.onInterval()
+
+      assert.strictEqual(disabled.timer, undefined)
+      sinon.assert.notCalled(fetchAgentInfo)
+    })
   })
 })

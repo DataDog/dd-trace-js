@@ -1,21 +1,17 @@
 # The microbenchmarks CI image is built in-repo from container/ via the shared
-# benchmarking-platform template (manual `build-benchmark-ci-images` job).
+# benchmarking-platform template (`build-benchmark-ci-images`, content-addressed).
 # @see https://github.com/DataDog/benchmarking-platform-tools/blob/main/images/templates/gitlab/build-ci-images.template.yml
 include:
   - project: 'DataDog/benchmarking-platform-tools'
     file: 'images/templates/gitlab/build-ci-images.template.yml'
 
 variables:
-  # Consumed by the benchmark jobs below. Repin after a `build-benchmark-ci-images`
-  # run to the tag it pushes; the @sha256 digest is what image-integrity verifies, so
-  # the pull can't be shifted by a tag rewrite.
-  # Built here: https://gitlab.ddbuild.io/DataDog/apm-reliability/dd-trace-js/-/jobs/2212082797
-  MICROBENCHMARKS_CI_IMAGE: registry.ddbuild.io/ci/benchmarking-platform:dd-trace-js-150182095@sha256:426babed467193f07d3439301b51c4342f78387edf6507295bfcaa77e6191608
+  # Consumed by the benchmark and reporting jobs below.
+  MICROBENCHMARKS_CI_IMAGE: registry.ddbuild.io/ci/benchmarking-platform:dd-trace-js-$CI_PIPELINE_ID
 
-  # Image build, consumed by the included build-ci-images template. The per-pipeline
-  # suffix pins each build to a unique tag so a rebuild can't shift what older
-  # pipelines pulled.
-  BASE_CI_IMAGE_SUFFIX: dd-trace-js-${CI_PIPELINE_ID}
+  # Image build, consumed by the included build-ci-images template.
+  BASE_CI_IMAGE_CONTENT_ADDRESSED: "true"
+  BASE_CI_IMAGE_NAME: dd-trace-js
   BASE_CI_IMAGE_CONTAINER_DIR: .gitlab/benchmarks/container
   # sirun and CPython are x86_64 only; the template defaults to multi-arch, which
   # would build an arm64 leg with amd64 binaries (exec format error). Pin amd64.
@@ -28,9 +24,26 @@ variables:
   UNCONFIDENCE_THRESHOLD: "2.0"
   MD_REPORT_ONLY_CHANGES: "1"
 
+build-benchmark-ci-images:
+  stage: benchmarks
+  rules:
+    - if: '$CI_COMMIT_REF_NAME =~ /^graphite-base\/.*$/'
+      when: never
+    - when: on_success
+  retry:
+    max: 2
+    when:
+      - unknown_failure
+      - runner_system_failure
+      - stuck_or_timeout_failure
+      - scheduler_failure
+      - api_failure
+
 .benchmarks:
   stage: benchmarks
-  needs: [ ]
+  needs:
+    - job: build-benchmark-ci-images
+      artifacts: false
   tags: ["runner:apm-k8s-m7i-metal"]
   image: $MICROBENCHMARKS_CI_IMAGE
   variables:
@@ -66,7 +79,11 @@ variables:
 
 benchmarks-pr-comment:
   stage: benchmarks-pr-comment
-  needs: [ benchmark, benchmark-serverless ]
+  needs:
+    - job: build-benchmark-ci-images
+      artifacts: false
+    - benchmark
+    - benchmark-serverless
   rules:
     - if: '$CI_COMMIT_REF_NAME =~ /^graphite-base\/.*$/'
       when: never
@@ -81,7 +98,11 @@ benchmarks-pr-comment:
 
 check-big-regressions:
   stage: benchmarks-pr-comment
-  needs: [ benchmark, benchmark-serverless ]
+  needs:
+    - job: build-benchmark-ci-images
+      artifacts: false
+    - benchmark
+    - benchmark-serverless
   rules:
     - if: '$CI_COMMIT_REF_NAME =~ /^graphite-base\/.*$/'
       when: never

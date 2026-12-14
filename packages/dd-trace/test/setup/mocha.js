@@ -67,9 +67,11 @@ function withNamingSchema (
         beforeEach(() => {
           fullConfig = Nomenclature.config
           Nomenclature.configure({
-            spanAttributeSchema: versionName,
-            spanRemoveIntegrationFromService: false,
-            service: fullConfig.service, // Hack: only way to retrieve the test agent configuration
+            tracing: {
+              DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: versionName,
+              DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: false,
+            },
+            resource: fullConfig.resource, // Hack: only way to retrieve the test agent configuration
           })
         })
 
@@ -100,7 +102,7 @@ function withNamingSchema (
                 assert.strictEqual(span.name, expectedOpName)
                 assert.strictEqual(span.service, expectedServiceName)
 
-                const tracerService = defaultTracerService || Nomenclature.config.service
+                const tracerService = defaultTracerService || Nomenclature.config.resource.DD_SERVICE
 
                 if (span.service !== tracerService) {
                   assert.notStrictEqual(
@@ -129,9 +131,11 @@ function withNamingSchema (
       beforeEach(() => {
         fullConfig = Nomenclature.config
         Nomenclature.configure({
-          spanAttributeSchema: 'v0',
-          service: fullConfig.service,
-          spanRemoveIntegrationFromService: true,
+          tracing: {
+            DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0',
+            DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: true,
+          },
+          resource: fullConfig.resource,
         })
       })
 
@@ -157,7 +161,7 @@ function withNamingSchema (
                 : serviceName
               assert.strictEqual(span.service, expectedServiceName)
 
-              const tracerService = defaultTracerService || Nomenclature.config.service
+              const tracerService = defaultTracerService || Nomenclature.config.resource.DD_SERVICE
               if (span.service !== tracerService) {
                 assert.notStrictEqual(
                   span.meta[SVC_SRC_KEY],
@@ -199,7 +203,8 @@ function withPeerService (tracer, pluginName, spanGenerationFn, service, service
       // Read the plugin off the live `TracerProxy`; a closure-captured
       // `tracer()` may point at a torn-down proxy after a gate-fired rebuild.
       const plugin = global._ddtrace._pluginManager._pluginsByName[pluginName]
-      computePeerServiceSpy = sinon.stub(plugin._tracerConfig, 'spanComputePeerService').value(true)
+      computePeerServiceSpy = sinon.stub(plugin._tracerConfig.tracing, 'DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED')
+        .value(true)
     })
 
     afterEach(() => {

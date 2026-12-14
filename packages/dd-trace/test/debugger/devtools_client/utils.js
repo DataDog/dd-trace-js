@@ -1,10 +1,33 @@
 'use strict'
 
 const { randomUUID } = require('node:crypto')
+const path = require('node:path')
+
+/**
+ * The `node:url` function with the `windows` option, which the Node.js 18 type definitions lack.
+ *
+ * @typedef {object} PlatformAwareUrl
+ * @property {(fileUrl: string, options: { windows: boolean }) => string} fileURLToPath
+ */
+const url = /** @type {PlatformAwareUrl} */ (require('node:url'))
+
+// Node.js added the `windows` option in v22.1.0 and v20.13.0. Older versions ignore it and convert file URLs for the
+// current platform.
+const canEmulateWindowsPaths = url.fileURLToPath('file:///C:/', { windows: true }) === 'C:\\'
+
+// proxyquire stubs that make the loaded module convert file paths and file URLs as it would on Windows
+const windowsPathStubs = {
+  path: path.win32,
+  'node:url': {
+    fileURLToPath: (/** @type {string} */ fileUrl) => url.fileURLToPath(fileUrl, { windows: true }),
+  },
+}
 
 module.exports = {
+  canEmulateWindowsPaths,
   generateProbeConfig,
   getRequestOptions,
+  windowsPathStubs,
 }
 
 /**

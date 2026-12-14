@@ -15,8 +15,10 @@ const OPERATIONS = Number(process.env.OPERATIONS)
 // the agentless msgpack event encoder: truncateSpanTestOpt, normalizeSpan, then
 // the per-event-type map encode. This is the test-event egress hot path, the
 // sibling of the `encoding` (trace) bench. Build a realistic session payload and
-// drive encode()+makePayload() over it. The encoder normalizes copies, so the
-// source trace is reused untouched across iterations.
+// drive encode()+makePayload() over it. The trace shell is reused across
+// iterations, while per-span `meta` is cloned before each encode so encoders
+// that delete hoisted IDs from `meta` in place cannot silently shrink
+// subsequent iterations.
 const SESSION_ID = '7100000000000001'
 const MODULE_ID = '7100000000000002'
 
@@ -126,25 +128,45 @@ const shape = SHAPES[VARIANT]
 assert.ok(shape, `unknown VARIANT: ${VARIANT}`)
 
 const trace = buildTrace(shape.tests, shape.suites, shape.wide)
+const metaTemplates = trace.map(span => ({ ...span.meta }))
+
+/**
+ * Restores a fresh fast-properties `meta` copy on every span before encoding.
+ *
+ * @param {object[]} spans
+ * @param {object[]} templates
+ */
+function resetTraceMeta (spans, templates) {
+  for (let i = 0; i < spans.length; i++) {
+    spans[i].meta = { ...templates[i] }
+  }
+}
+
 const encoder = new AgentlessCiVisibilityEncoder(
   { flush () {} },
   { tags: { 'runtime-id': 'a1b2c3d4-0000-0000-0000-000000000000', service: 'my-service', env: 'ci' } }
 )
 
-// Preflight: encode once and confirm the encoder buffered bytes and counted the
-// events, then a second encode to confirm the source trace survives normalization
-// (the encoder mutates only its per-encode copies).
+// Preflight: encode twice with refreshed `meta` and confirm payload length stays
+// invariant (catching silent loss of hoisted test_session_id/test_module_id/test_suite_id).
+resetTraceMeta(trace, metaTemplates)
 encoder.encode(trace)
 assert.ok(encoder._traceBytes.length > 0 && encoder._eventCount === trace.length,
   'encoder did not buffer the events')
+const firstPayloadLength = encoder.makePayload().length
+assert.equal(encoder._eventCount, 0, 'makePayload did not reset the encoder')
+
+resetTraceMeta(trace, metaTemplates)
 encoder.encode(trace)
-assert.equal(encoder._eventCount, trace.length * 2, 'second encode produced a different event count')
-encoder.makePayload()
+assert.equal(encoder._eventCount, trace.length, 'second encode produced a different event count')
+assert.equal(encoder.makePayload().length, firstPayloadLength,
+  'second encode produced a different payload length')
 assert.equal(encoder._eventCount, 0, 'makePayload did not reset the encoder')
 
 guard.loopStart()
 let sink = 0
 for (let iteration = 0; iteration < OPERATIONS; iteration++) {
+  resetTraceMeta(trace, metaTemplates)
   encoder.encode(trace)
   sink += encoder.makePayload().length
 }

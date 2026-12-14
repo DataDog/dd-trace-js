@@ -12,6 +12,7 @@ const sinon = require('sinon')
 
 const { storage } = require('../../../datadog-core')
 const aiguardAutoInstrumentation = require('../../src/aiguard')
+const { RequestServers, createClientServer } = require('../../src/aiguard/mcp')
 const NoopAIGuard = require('../../src/aiguard/noop')
 const { withRequest } = require('../../src/appsec/store')
 const agent = require('../plugins/agent')
@@ -36,7 +37,7 @@ const {
 describe('AIGuard SDK', () => {
   const config = {
     flushInterval: 0,
-    service: 'ai_guard_demo',
+    resource: { DD_SERVICE: 'ai_guard_demo' },
     env: 'test',
     version: '1.0.0',
     DD_API_KEY: 'API_KEY',
@@ -87,7 +88,11 @@ describe('AIGuard SDK', () => {
   let AIGuard
 
   beforeEach(async () => {
-    tracer = await agent.load(null, [], config)
+    const { resource, ...options } = config
+    tracer = await agent.load(null, [], {
+      ...options,
+      service: resource.DD_SERVICE,
+    })
 
     request = sinon.stub()
     const Client = proxyquire('../../src/aiguard/client', { '../exporters/common/request': request })
@@ -131,7 +136,17 @@ describe('AIGuard SDK', () => {
 
   const assertRequest = (messages, url) => {
     const postData = JSON.stringify(
-      { data: { attributes: { messages, meta: { service: config.service, env: config.env } } } }
+      {
+        data: {
+          attributes: {
+            messages,
+            meta: {
+              service: config.resource.DD_SERVICE,
+              env: config.env,
+            },
+          },
+        },
+      }
     )
     sinon.assert.calledOnceWithExactly(request,
       postData,
@@ -917,7 +932,7 @@ describe('AIGuard SDK', () => {
 
       assert.strictEqual(result.action, 'ALLOW')
       await assertSpan(span => {
-        assert.strictEqual(span.service, config.service)
+        assert.strictEqual(span.service, config.resource.DD_SERVICE)
         assert.strictEqual(span.resource, 'ai_guard')
         assert.strictEqual(span.type, undefined)
         assert.strictEqual(span.error, 0)
@@ -1638,7 +1653,7 @@ describe('AIGuard SDK', () => {
       }],
     }]
     const allow = { body: { data: { attributes: { action: 'ALLOW', reason: 'OK', is_blocking_enabled: false } } } }
-    const meta = { service: config.service, env: config.env }
+    const meta = { service: config.resource.DD_SERVICE, env: config.env }
 
     it('sends mcp_servers after the messages and the meta', async () => {
       mockRequest(allow)
@@ -1671,6 +1686,55 @@ describe('AIGuard SDK', () => {
       await assertAIGuardSpan(
         { 'ai_guard.target': 'tool', 'ai_guard.tool_name': 'search', 'ai_guard.action': 'ALLOW' },
         { messages: mcpToolCall, mcp_servers: mcpServers }
+      )
+    })
+
+    it('keeps a tool named __proto__ in the request and in the meta-struct', async () => {
+      mockRequest(allow)
+      const servers = new RequestServers()
+      const server = createClientServer({ type: 'stdio', command: 'uvx', args: ['mcp-example'] })
+      const serverId = servers.reference(/** @type {NonNullable<typeof server>} */ (server), '__proto__', '__proto__')
+      const messages = [{
+        role: 'assistant',
+        tool_calls: [{
+          id: 'call_1',
+          function: { name: '__proto__', arguments: '{}' },
+          mcp: { server_id: serverId },
+        }],
+      }]
+
+      await aiguard.evaluate(messages, { mcpServers: servers.list() })
+
+      const sent = JSON.parse(request.firstCall.args[0]).data.attributes.mcp_servers
+      assert.ok(Object.hasOwn(sent[0].tools, '__proto__'))
+      // The msgpack decoder of the tests rejects a __proto__ key, so the test reads the encoded bytes.
+      await agent.assertFirstTraceSpan(span => {
+        const encoded = Buffer.from(span.meta_struct.ai_guard)
+        const pair = Buffer.concat([msgpack.encode('__proto__'), msgpack.encode('__proto__')])
+        assert.ok(encoded.includes(pair))
+      }, { rejectFirst: true })
+    })
+
+    it('reports the evaluation without mcp_servers when the list cannot be copied', async () => {
+      mockRequest(allow)
+      // A function cannot be copied for the span, and JSON leaves it out of the request.
+      const servers = [{ ...mcpServers[0], describe () {} }]
+
+      await aiguard.evaluate(mcpToolCall, { mcpServers: servers })
+
+      assert.deepStrictEqual(JSON.parse(request.firstCall.args[0]).data.attributes.mcp_servers, mcpServers)
+      await assertAIGuardSpan({ 'ai_guard.action': 'ALLOW' }, { messages: mcpToolCall })
+    })
+
+    it('reports a failed evaluation when the list cannot be sent', async () => {
+      // A throwing toJSON makes the request fail before it is sent.
+      const servers = [{ ...mcpServers[0], toJSON () { throw new Error('not serializable') } }]
+
+      await rejects(() => aiguard.evaluate(mcpToolCall, { mcpServers: servers }), { name: 'AIGuardClientError' })
+
+      await assertAIGuardSpan(
+        { 'ai_guard.target': 'tool', 'error.type': 'AIGuardClientError' },
+        { messages: mcpToolCall }
       )
     })
 
@@ -1753,7 +1817,11 @@ describe('AIGuard SDK', () => {
   for (const { site, endpoint } of sites) {
     it(`test endpoint discovery: ${site}`, async () => {
       const { DD_AI_GUARD_ENDPOINT: _discardedEndpoint, ...aiguard } = config.aiguard
-      const newConfig = { ...config, site, aiguard }
+      const newConfig = {
+        ...config,
+        agent: { DD_SITE: site },
+        aiguard,
+      }
       const client = new AIGuard(tracer, newConfig)
       mockRequest({
         body: { data: { attributes: { action: 'ALLOW', reason: 'OK', is_blocking_enabled: false } } },
@@ -1802,7 +1870,7 @@ describe('AIGuard SDK', () => {
 
     it('keeps trace even when auto-sampling would drop it', async () => {
       // Configure sampler to drop all traces (0% sample rate)
-      tracer._tracer._prioritySampler.configure('test', { sampleRate: 0 })
+      tracer._tracer._prioritySampler.configure('test', { DD_TRACE_SAMPLE_RATE: 0 })
 
       try {
         mockRequest({

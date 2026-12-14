@@ -30,9 +30,10 @@ describe('FlaggingProvider Initialization Timeout', () => {
     }
 
     mockConfig = {
-      service: 'test-service',
+      resource: { DD_SERVICE: 'test-service' },
       version: '1.0.0',
       env: 'test',
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       featureFlags: {
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_ENABLED: true,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 30_000, // Default timeout
@@ -61,7 +62,7 @@ describe('FlaggingProvider Initialization Timeout', () => {
       './configuration_source': {
         create: sinon.stub(),
       },
-      './writers/flag-eval-evp-hook': sinon.stub().returns({ destroy: sinon.spy() }),
+      './writers/datadog-telemetry-hook': sinon.stub().returns({ destroy: sinon.spy() }),
       '../../../../vendor/dist/@datadog/openfeature-node-server': { DatadogNodeServerProvider },
     })
   })
@@ -647,7 +648,7 @@ describe('FlaggingProvider Initialization Timeout', () => {
         './configuration_source': {
           create: sinon.stub().throws(sourceError),
         },
-        './writers/flag-eval-evp-hook': sinon.stub().returns({ destroy: sinon.spy() }),
+        './writers/datadog-telemetry-hook': sinon.stub().returns({ destroy: sinon.spy() }),
         '../../../../vendor/dist/@datadog/openfeature-node-server': { DatadogNodeServerProvider },
       })
     })

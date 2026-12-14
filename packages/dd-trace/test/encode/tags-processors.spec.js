@@ -60,5 +60,28 @@ describe('tags-processors', () => {
     it('does nothing when meta is absent', () => {
       assert.deepStrictEqual(truncateSpanTestOpt({ resource: 'r' }), { resource: 'r' })
     })
+
+    it('ignores non-string resource and meta values without throwing', () => {
+      const span = {
+        resource: 12345,
+        meta: {
+          num: 42,
+          bool: true,
+          nil: null,
+          undef: undefined,
+          obj: { nested: true },
+          str: 'x'.repeat(MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION + 1),
+        },
+      }
+
+      const result = truncateSpanTestOpt(span)
+      assert.strictEqual(result.resource, 12345)
+      assert.strictEqual(result.meta.num, 42)
+      assert.strictEqual(result.meta.bool, true)
+      assert.strictEqual(result.meta.nil, null)
+      assert.strictEqual(result.meta.undef, undefined)
+      assert.deepStrictEqual(result.meta.obj, { nested: true })
+      assert.strictEqual(result.meta.str, `${'x'.repeat(MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION)}...`)
+    })
   })
 })

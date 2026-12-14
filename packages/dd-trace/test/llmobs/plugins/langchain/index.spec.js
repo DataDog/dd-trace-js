@@ -11,6 +11,7 @@ const { withVersions } = require('../../../setup/mocha')
 const {
   assertLlmObsSpanEvent,
   MOCK_NOT_NULLISH,
+  MOCK_NUMBER,
   MOCK_STRING,
   useLlmObs,
 } = require('../../util')
@@ -59,6 +60,21 @@ describe('integrations', () => {
     }
 
     throw new Error(`Invalid type: ${type}`)
+  }
+
+  // OpenAI retired every legacy completions model, so `llm` calls run against a canned completions response instead of
+  // a cassette.
+  function getLangChainOpenAiLlm (options, { text, usage }) {
+    const fetch = async () => new Response(JSON.stringify({
+      id: 'cmpl-test',
+      object: 'text_completion',
+      created: 1,
+      model: options.model,
+      choices: [{ text, index: 0, logprobs: null, finish_reason: 'stop' }],
+      usage,
+    }), { headers: { 'content-type': 'application/json' } })
+
+    return new langchainOpenai.OpenAI({ ...options, configuration: { fetch } })
   }
 
   function getLangChainAnthropicClient (type = 'chat', options = {}) {
@@ -461,21 +477,21 @@ describe('integrations', () => {
 
         describe('chat model', () => {
           it('submits an llm span for an openai chat model call', async () => {
-            const chat = getLangChainOpenAiClient('chat', { model: 'gpt-3.5-turbo' })
+            const chat = getLangChainOpenAiClient('chat', { model: 'gpt-4.1' })
 
-            await chat.invoke('What is 2 + 2?')
+            const result = await chat.invoke('What is 2 + 2?')
 
             const { apmSpans, llmobsSpans } = await getEvents()
             assertLlmObsSpanEvent(llmobsSpans[0], {
               span: apmSpans[0],
               spanKind: 'llm',
-              modelName: 'gpt-3.5-turbo',
+              modelName: 'gpt-4.1',
               modelProvider: 'openai',
               name: 'langchain.chat_models.openai.ChatOpenAI',
               inputMessages: [{ content: 'What is 2 + 2?', role: 'user' }],
-              outputMessages: [{ content: '2 + 2 = 4', role: 'assistant' }],
+              outputMessages: [{ content: result.content, role: 'assistant' }],
               metadata: MOCK_NOT_NULLISH,
-              metrics: { input_tokens: 15, output_tokens: 7, total_tokens: 22 },
+              metrics: { input_tokens: MOCK_NUMBER, output_tokens: MOCK_NUMBER, total_tokens: MOCK_NUMBER },
               tags: { ml_app: 'test', integration: 'langchain' },
             })
           })
@@ -547,7 +563,7 @@ describe('integrations', () => {
               },
             ]
 
-            const model = getLangChainOpenAiClient('chat', { model: 'gpt-4' })
+            const model = getLangChainOpenAiClient('chat', { model: 'gpt-4.1' })
             const modelWithTools = model.bindTools(tools)
 
             await modelWithTools.invoke('My name is SpongeBob and I live in Bikini Bottom.')
@@ -556,7 +572,7 @@ describe('integrations', () => {
             assertLlmObsSpanEvent(llmobsSpans[0], {
               span: apmSpans[0],
               spanKind: 'llm',
-              modelName: 'gpt-4',
+              modelName: 'gpt-4.1',
               modelProvider: 'openai',
               name: 'langchain.chat_models.openai.ChatOpenAI',
               inputMessages: [{ content: 'My name is SpongeBob and I live in Bikini Bottom.', role: 'user' }],
@@ -572,7 +588,7 @@ describe('integrations', () => {
                 }],
               }],
               metadata: MOCK_NOT_NULLISH,
-              metrics: { input_tokens: 82, output_tokens: 31, total_tokens: 113 },
+              metrics: { input_tokens: MOCK_NUMBER, output_tokens: MOCK_NUMBER, total_tokens: MOCK_NUMBER },
               tags: { ml_app: 'test', integration: 'langchain' },
             })
           })
@@ -650,7 +666,17 @@ describe('integrations', () => {
               ['user', '{input}'],
             ])
 
-            const llm = getLangChainOpenAiClient('llm', { model: 'gpt-3.5-turbo-instruct' })
+            const expectedOutput = '\n\nSystem: LangSmith is a top-of-the-line software that caters to the needs ' +
+            'of technical writers like you. It offers a user-friendly interface, advanced formatting tools, and ' +
+            'collaboration features to help you create high-quality technical documents with ease. With LangSmith, ' +
+            'you can produce professional-looking manuals, guides, and tutorials that will impress even the most ' +
+            'discerning clients. Its robust features and intuitive design make it the go-to tool for ' +
+            'technical writers all over the world.'
+
+            const llm = getLangChainOpenAiLlm(
+              { model: 'gpt-3.5-turbo-instruct' },
+              { text: expectedOutput, usage: { prompt_tokens: 21, completion_tokens: 94, total_tokens: 115 } }
+            )
 
             const chain = prompt.pipe(llm)
 
@@ -660,13 +686,6 @@ describe('integrations', () => {
 
             const workflowSpan = apmSpans[0]
             const llmSpan = apmSpans[1]
-
-            const expectedOutput = '\n\nSystem: LangSmith is a top-of-the-line software that caters to the needs ' +
-            'of technical writers like you. It offers a user-friendly interface, advanced formatting tools, and ' +
-            'collaboration features to help you create high-quality technical documents with ease. With LangSmith, ' +
-            'you can produce professional-looking manuals, guides, and tutorials that will impress even the most ' +
-            'discerning clients. Its robust features and intuitive design make it the go-to tool for ' +
-            'technical writers all over the world.'
 
             assertLlmObsSpanEvent(llmobsSpans[0], {
               span: workflowSpan,
@@ -726,7 +745,7 @@ describe('integrations', () => {
               'what country is the city {city} in? respond in {language}'
             )
 
-            const model = getLangChainOpenAiClient('chat', { model: 'gpt-3.5-turbo' })
+            const model = getLangChainOpenAiClient('chat', { model: 'gpt-4.1' })
             const parser = new langchainOutputParsers.StringOutputParser()
 
             const firstChain = firstPrompt.pipe(model).pipe(parser)
@@ -753,8 +772,10 @@ describe('integrations', () => {
             const secondSubWorkflow = apmSpans[3]
             const secondLLM = apmSpans[4]
 
-            const expectedOutput = 'Abraham Lincoln nació en Hodgenville, Kentucky. ' +
-            'Más tarde vivió en Springfield, Illinois, que se asocia frecuentemente con él como su ciudad natal.'
+            // The recorded completions differ per client version. The final text comes from the chain's return value;
+            // the intermediate text is only reachable through the first llm span.
+            const firstOutput = llmobsSpans[2].meta.output.messages[0].content
+            const expectedOutput = result
 
             assertLlmObsSpanEvent(llmobsSpans[0], {
               span: topLevelWorkflow,
@@ -771,8 +792,7 @@ describe('integrations', () => {
               spanKind: 'workflow',
               name: 'langchain_core.runnables.RunnableSequence',
               inputValue: JSON.stringify({ person: 'Abraham Lincoln', language: 'Spanish' }),
-              outputValue: 'Abraham Lincoln was born in Hodgenville, Kentucky. He later lived ' +
-              'in Springfield, Illinois, which is often associated with him as his home city.',
+              outputValue: firstOutput,
               tags: { ml_app: 'test', integration: 'langchain', foo: 'bar' },
             })
 
@@ -780,19 +800,18 @@ describe('integrations', () => {
               span: firstLLM,
               parentId: firstSubWorkflow.span_id,
               spanKind: 'llm',
-              modelName: 'gpt-3.5-turbo',
+              modelName: 'gpt-4.1',
               modelProvider: 'openai',
               name: 'langchain.chat_models.openai.ChatOpenAI',
               inputMessages: [
                 { content: 'what is the city Abraham Lincoln is from?', role: 'user' },
               ],
               outputMessages: [{
-                content: 'Abraham Lincoln was born in Hodgenville, Kentucky. He later lived ' +
-              'in Springfield, Illinois, which is often associated with him as his home city.',
+                content: firstOutput,
                 role: 'assistant',
               }],
               metadata: MOCK_NOT_NULLISH,
-              metrics: { input_tokens: 16, output_tokens: 30, total_tokens: 46 },
+              metrics: { input_tokens: MOCK_NUMBER, output_tokens: MOCK_NUMBER, total_tokens: MOCK_NUMBER },
               tags: { ml_app: 'test', integration: 'langchain', foo: 'bar' },
             })
 
@@ -803,8 +822,7 @@ describe('integrations', () => {
               name: 'langchain_core.runnables.RunnableSequence',
               inputValue: JSON.stringify({
                 language: 'Spanish',
-                city: 'Abraham Lincoln was born in Hodgenville, Kentucky. He later lived in ' +
-                'Springfield, Illinois, which is often associated with him as his home city.',
+                city: firstOutput,
               }),
               outputValue: expectedOutput,
               tags: { ml_app: 'test', integration: 'langchain', foo: 'bar' },
@@ -814,20 +832,18 @@ describe('integrations', () => {
               span: secondLLM,
               parentId: secondSubWorkflow.span_id,
               spanKind: 'llm',
-              modelName: 'gpt-3.5-turbo',
+              modelName: 'gpt-4.1',
               modelProvider: 'openai',
               name: 'langchain.chat_models.openai.ChatOpenAI',
               inputMessages: [
                 {
-                  content: 'what country is the city Abraham Lincoln was born in Hodgenville, Kentucky. ' +
-                  'He later lived in Springfield, Illinois, which is often associated with him as his home city. ' +
-                  'in? respond in Spanish',
+                  content: `what country is the city ${firstOutput} in? respond in Spanish`,
                   role: 'user',
                 },
               ],
               outputMessages: [{ content: expectedOutput, role: 'assistant' }],
               metadata: MOCK_NOT_NULLISH,
-              metrics: { input_tokens: 46, output_tokens: 37, total_tokens: 83 },
+              metrics: { input_tokens: MOCK_NUMBER, output_tokens: MOCK_NUMBER, total_tokens: MOCK_NUMBER },
               tags: { ml_app: 'test', integration: 'langchain', foo: 'bar' },
             })
           })
@@ -839,7 +855,7 @@ describe('integrations', () => {
               'Tell me a joke about {topic}'
             )
             const parser = new langchainOutputParsers.StringOutputParser()
-            const model = getLangChainOpenAiClient('chat', { model: 'gpt-4' })
+            const model = getLangChainOpenAiClient('chat', { model: 'gpt-4.1' })
 
             const chain = langchainRunnables.RunnableSequence.from([
               {
@@ -874,7 +890,7 @@ describe('integrations', () => {
               span: firstLLMSpan,
               parentId: workflowSpan.span_id,
               spanKind: 'llm',
-              modelName: 'gpt-4',
+              modelName: 'gpt-4.1',
               modelProvider: 'openai',
               name: 'langchain.chat_models.openai.ChatOpenAI',
               inputMessages: [{ content: 'Tell me a joke about chickens', role: 'user' }],
@@ -892,7 +908,7 @@ describe('integrations', () => {
               span: secondLLMSpan,
               parentId: workflowSpan.span_id,
               spanKind: 'llm',
-              modelName: 'gpt-4',
+              modelName: 'gpt-4.1',
               modelProvider: 'openai',
               name: 'langchain.chat_models.openai.ChatOpenAI',
               inputMessages: [{ content: 'Tell me a joke about dogs', role: 'user' }],
@@ -913,10 +929,10 @@ describe('integrations', () => {
               ['human', '{input}'],
             ])
 
-            const model = getLangChainOpenAiClient('chat', { model: 'gpt-3.5-turbo' })
+            const model = getLangChainOpenAiClient('chat', { model: 'gpt-4.1' })
             const chain = prompt.pipe(model)
 
-            await chain.invoke({
+            const result = await chain.invoke({
               ability: 'world capitals',
               history: [
                 new langchainMessages.HumanMessage('Can you be my science teacher instead?'),
@@ -929,6 +945,8 @@ describe('integrations', () => {
 
             const workflowSpan = apmSpans[0]
             const llmSpan = apmSpans[1]
+            // The recorded completion differs per client version, so the expected text is the chain's return value.
+            const output = result.content
 
             assertLlmObsSpanEvent(llmobsSpans[0], {
               span: workflowSpan,
@@ -950,7 +968,7 @@ describe('integrations', () => {
               }),
               // takes the form of an AIMessage struct since there is no output parser
               outputValue: JSON.stringify({
-                content: 'Mitochondria',
+                content: output,
                 role: 'assistant',
               }),
               tags: { ml_app: 'test', integration: 'langchain' },
@@ -960,7 +978,7 @@ describe('integrations', () => {
               span: llmSpan,
               parentId: workflowSpan.span_id,
               spanKind: 'llm',
-              modelName: 'gpt-3.5-turbo',
+              modelName: 'gpt-4.1',
               modelProvider: 'openai',
               name: 'langchain.chat_models.openai.ChatOpenAI',
               inputMessages: [
@@ -981,9 +999,9 @@ describe('integrations', () => {
                   role: 'user',
                 },
               ],
-              outputMessages: [{ content: 'Mitochondria', role: 'assistant' }],
+              outputMessages: [{ content: output, role: 'assistant' }],
               metadata: MOCK_NOT_NULLISH,
-              metrics: { input_tokens: 54, output_tokens: 3, total_tokens: 57 },
+              metrics: { input_tokens: MOCK_NUMBER, output_tokens: MOCK_NUMBER, total_tokens: MOCK_NUMBER },
               tags: { ml_app: 'test', integration: 'langchain' },
             })
           })

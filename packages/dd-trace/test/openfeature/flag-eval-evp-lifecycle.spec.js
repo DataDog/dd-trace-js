@@ -49,18 +49,18 @@ describe('FlaggingProvider EVP lifecycle', () => {
     Writer['@noCallThru'] = true
     selectRoute = sinon.stub()
     snapshotContext = sinon.stub().callsFake(snapshotEvaluationContext)
-    const Hook = proxyquire('../../src/openfeature/writers/flag-eval-evp-hook', {
+    const Hook = proxyquire('../../src/openfeature/writers/datadog-telemetry-hook', {
       './flag-evaluations': Writer,
       './flag-evaluation-context': { snapshotEvaluationContext: snapshotContext },
       './util': { setExposureDeliveryStrategy: selectRoute },
     })
     Provider = proxyquire('../../src/openfeature/flagging_provider', {
-      './writers/flag-eval-evp-hook': Hook,
+      './writers/datadog-telemetry-hook': Hook,
       './configuration_source': { create: sinon.stub() },
     })
     config = {
-      url: new URL('http://localhost:8126'),
-      service: 'checkout',
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+      resource: { DD_SERVICE: 'checkout' },
       featureFlags: {
         DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 1000,
@@ -89,7 +89,7 @@ describe('FlaggingProvider EVP lifecycle', () => {
   }
 
   function enable () {
-    selectRoute.firstCall.args[1](true, { url: config.url, basePath: '/evp_proxy/v2' })
+    selectRoute.firstCall.args[1](true, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' })
   }
 
   function resolve (consent, doLog) {
@@ -303,7 +303,7 @@ describe('FlaggingProvider EVP lifecycle', () => {
     for (const row of rows.slice(1)) assert.strictEqual(row.runtime_default_used, true)
   })
 
-  it('retains dependency evaluations but rolls back exposures after an application hook fails', async () => {
+  it('reports the terminal root error and rolls back exposures after an application hook fails', async () => {
     provider = new Provider({}, config)
     provider.setConfiguration(dependentConfiguration(false))
     await OpenFeature.setProviderAndWait('evp-lifecycle', provider)
@@ -319,7 +319,8 @@ describe('FlaggingProvider EVP lifecycle', () => {
 
     sinon.assert.calledOnce(request)
     const rows = JSON.parse(request.firstCall.args[0]).flagEvaluations
-    assert.deepStrictEqual(rows.map(row => row.flag.key), ['prerequisite', 'root'])
+    assert.deepStrictEqual(rows.map(row => row.flag.key), ['root'])
+    assert.deepStrictEqual(rows[0].error, { message: 'GENERAL' })
     assert.deepStrictEqual(exposures, [])
   })
 
