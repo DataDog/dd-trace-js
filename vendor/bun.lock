@@ -5,8 +5,8 @@
     "": {
       "dependencies": {
         "@apm-js-collab/code-transformer": "^0.19.0",
-        "@datadog/flagging-core": "3.6.0",
-        "@datadog/openfeature-node-server": "2.9.0",
+        "@datadog/flagging-core": "3.7.1",
+        "@datadog/openfeature-node-server": "2.10.0",
         "@datadog/sketches-js": "2.1.1",
         "@datadog/source-map": "npm:source-map@^0.6.0",
         "@isaacs/ttlcache": "^2.1.5",
@@ -46,9 +46,9 @@
 
     "@bufbuild/protobuf": ["@bufbuild/protobuf@2.16.0", "", {}, "sha512-FWa0sPlqYGJgpTs6OxBRcL/AW4JT0OIO+W1ajerluoTVh8CV0B7XM1qsNCRgnkSCkRCgOICKHRQlY17jrsm0+Q=="],
 
-    "@datadog/flagging-core": ["@datadog/flagging-core@3.6.0", "", { "dependencies": { "@bufbuild/protobuf": "^2.13.0", "@noble/ciphers": "^1.3.0", "spark-md5": "^3.0.2" } }, "sha512-EetUzLDV30Xlo5iPCTHidTtvJn1UVJnCvcJE9iyn4CuCZtICRC9ORsz/XshFlX2+93wezZ4hu4u+qMqpIo7IuA=="],
+    "@datadog/flagging-core": ["@datadog/flagging-core@3.7.1", "", { "dependencies": { "@bufbuild/protobuf": "^2.13.0", "@noble/ciphers": "^1.3.0", "lossless-json": "^4.3.4", "spark-md5": "^3.0.2" } }, "sha512-2Zv7X6zZ9w62LGBNrQjLiVUSLIiuTPymRNanEEbWW0HsSfsGg7C9oQ92QhnonQC/ve4qe9JvS2IEmIxtq/1FCQ=="],
 
-    "@datadog/openfeature-node-server": ["@datadog/openfeature-node-server@2.9.0", "", { "dependencies": { "@datadog/flagging-core": "3.6.0" } }, "sha512-sXA6cqyD+gCfyiEncks9g3XAWhHCLPnJ4zzXyLVopBVF7s7gG96UBGAXyn8MZEO6G40V5bXHaPuYXGH/1lDy6Q=="],
+    "@datadog/openfeature-node-server": ["@datadog/openfeature-node-server@2.10.0", "", { "dependencies": { "@datadog/flagging-core": "3.7.1" } }, "sha512-8qP1QuAcFRz7SmdXZgT1S5RtVQgnjqxVyDZ/YPDghu1aE0kPECje2OvSkyZlloDyD5VAvw/XwnK6jpUeoP6iFw=="],
 
     "@datadog/sketches-js": ["@datadog/sketches-js@2.1.1", "", {}, "sha512-d5RjycE+MObE/hU+8OM5Zp4VjTwiPLRa8299fj7muOmR16fb942z8byoMbCErnGh0lBevvgkGrLclQDvINbIyg=="],
 
@@ -153,6 +153,8 @@
     "lodash.sortby": ["lodash.sortby@4.7.0", "", {}, "sha512-HDWXG8isMntAyRF5vZ7xKuEvOhT4AhlRt/3czTSjvGUxjYCBVRQY48ViDHyfYz9VIoBkW4TMGQNapx+l3RUwdA=="],
 
     "long": ["long@5.3.2", "", {}, "sha512-mNAgZ1GmyNhD7AuqnTG3/VQ26o760+ZYBPKjPvugO8+nLbYfX6TVpJPseBvopbdY+qpZ/lKUnmEc1LeZYS3QAA=="],
+
+    "lossless-json": ["lossless-json@4.3.4", "", {}, "sha512-zfmBtt+IgL7aiem9qNhAmW8/kZOVzA0Y219UNj/FN7p21hQ4ZOghT4y9FzxQAm/64e4wi4jR7lBXUXy2IrjaMA=="],
 
     "lru-cache": ["lru-cache@10.4.3", "", {}, "sha512-JNAzZcXrCt42VGLuYz0zfAzDfAvJWW6AfYlDBQyDV5DClI2m5sAmK+OIO7s59XfsRsWHp02jAJrRadPRGTt6SQ=="],
 
