@@ -14,6 +14,10 @@ const COMPILE_OBJECT_TYPE = 'FunctionDeclaration[id.name="compileObjectType"]' +
   ':has(VariableDeclarator[id.name="field"])'
 const COMPILE_DEFERRED_FIELD = 'FunctionDeclaration[id.name="compileDeferredField"]' +
   '[params.0.name="context"][params.1.name="deferredField"]'
+const HOIST_ABSTRACT_HANDLER = 'FunctionDeclaration[id.name="compileAbstractType"]' +
+  '[params.0.name="context"][params.5.name="previousPath"] ' +
+  'CallExpression[callee.name="hoistAbstractConcreteHandler"]' +
+  '[arguments.0.name="context"][arguments.4.name="fieldNodesKey"]'
 
 /**
  * @typedef {{
@@ -47,6 +51,11 @@ function addInstrumentations (versionRange, filePath) {
       module: moduleDefinition,
       astQuery: COMPILE_DEFERRED_FIELD,
       transform: 'configureGraphqlJitDeferredField',
+    },
+    {
+      module: moduleDefinition,
+      astQuery: HOIST_ABSTRACT_HANDLER,
+      transform: 'configureGraphqlJitAbstractHandler',
     },
     {
       module: moduleDefinition,

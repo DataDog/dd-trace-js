@@ -61,6 +61,10 @@
  * @typedef {Record<string, import('graphql').GraphQLFieldResolver<unknown, unknown>>} GraphQLResolverMap
  * @typedef {{
  *   ddTraceDefaultResolvers?: boolean,
+ *   ddTraceAbstractPath?: {
+ *     parents: unknown[],
+ *     serialize: (context: JitCompilationContext, path: unknown) => string
+ *   },
  *   ddTracePlan?: BuildingJitPlan,
  *   ddTraceRuntime?: GraphqlJitRuntime,
  *   hoistedFunctions: string[],
@@ -208,7 +212,7 @@ function createGraphqlJitRuntime ({
    */
   function registerField (context, responsePath, input) {
     const [fieldNode] = input.fieldNodes
-    const compilerPath = analyzeCompilerPath(responsePath)
+    const compilerPath = analyzeCompilerPath(responsePath, context.ddTraceAbstractPath?.parents)
     /* istanbul ignore next: a future graphql-jit version may change its private response-path shape. */
     if (compilerPath === undefined) return
 
@@ -277,7 +281,8 @@ function createGraphqlJitRuntime ({
     /* istanbul ignore next: a future compiler may stop emitting the source path in its completion expression. */
     if (sourceIndex === -1) return compiledField
 
-    const compilerPath = analyzeCompilerPath(responsePath)
+    const abstractPath = context.ddTraceAbstractPath
+    const compilerPath = analyzeCompilerPath(responsePath, abstractPath?.parents)
     /* istanbul ignore next: a future graphql-jit version may change its private response-path shape. */
     if (compilerPath === undefined) return compiledField
 
@@ -291,16 +296,17 @@ function createGraphqlJitRuntime ({
     descriptor.staticArguments = args.values
     descriptor.hasArgumentVariables = args.missing.length !== 0
     const argumentFactory = compileArgumentFactory(context, descriptor, args.missing, stringifyArguments)
+    const runtimePath = abstractPath?.serialize(context, responsePath) ?? compilerPath.runtimePath
 
     const shouldTrace = '__context.ddTrace !== undefined && ' +
       '(__context.ddTrace.jitTraceAll || ' +
       `(__context.ddTrace.jitTraceFirst && __context.ddTrace.jitFields[${descriptor.id}] === undefined))`
     const resolveDefault = '__context.ddTrace.jitRuntime.resolveDefaultInvocation(' +
       `__context.ddTrace, ${descriptor.id}, ${parentPath}, ` +
-      `__context.ddTrace.config.collapse ? undefined : ${compilerPath.runtimePath}, ${argumentFactory})`
+      `__context.ddTrace.config.collapse ? undefined : ${runtimePath}, ${argumentFactory})`
     const readDefaultInScope = '__context.ddTrace.jitRuntime.readDefaultInScope(' +
       `__context.ddTrace, ${descriptor.id}, ${parentPath}, ` +
-      `__context.ddTrace.config.collapse ? undefined : ${compilerPath.runtimePath})`
+      `__context.ddTrace.config.collapse ? undefined : ${runtimePath})`
     const collapsedRead = '(__context.ddTrace !== undefined && __context.ddTrace.jitTraceFirst' +
       ` ? ${readDefaultInScope} : ${sourcePath})`
     const tracedRead = `(${shouldTrace} ? ${resolveDefault} : ${collapsedRead})`
@@ -459,22 +465,25 @@ function quoteString (value) {
 
 /**
  * @param {unknown} path
+ * @param {unknown[]} [parents]
  * @returns {CompilerPathAnalysis | undefined}
  */
-function analyzeCompilerPath (path) {
+function analyzeCompilerPath (path, parents = []) {
   const segments = []
-  let current = path
-  while (current !== undefined) {
-    /* istanbul ignore next: only a future graphql-jit path representation can exercise this fallback. */
-    if (current === null || typeof current !== 'object') return
+  for (const relativePath of [path, ...parents]) {
+    let current = relativePath
+    while (current !== undefined) {
+      /* istanbul ignore next: only a future graphql-jit path representation can exercise this fallback. */
+      if (current === null || typeof current !== 'object') return
 
-    const key = Reflect.get(current, 'key')
-    const type = Reflect.get(current, 'type')
-    /* istanbul ignore next: only a future graphql-jit path segment can exercise this fallback. */
-    if (typeof key !== 'string' || (type !== 'literal' && type !== 'meta' && type !== 'variable')) return
+      const key = Reflect.get(current, 'key')
+      const type = Reflect.get(current, 'type')
+      /* istanbul ignore next: only a future graphql-jit path segment can exercise this fallback. */
+      if (typeof key !== 'string' || (type !== 'literal' && type !== 'meta' && type !== 'variable')) return
 
-    segments.push({ key, type })
-    current = Reflect.get(current, 'prev')
+      segments.push({ key, type })
+      current = Reflect.get(current, 'prev')
+    }
   }
 
   const collapsedPathSegments = []
