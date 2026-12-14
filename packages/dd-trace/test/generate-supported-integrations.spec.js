@@ -7,6 +7,9 @@ const semver = require('semver')
 const { generateSupportedIntegrations } = require('../../../scripts/generate-supported-integrations')
 const { DD_MAJOR } = require('../../../version')
 const latestVersions = require('./plugins/versions/package.json').dependencies
+const [node18, node22, node24, node26] = [18, 22, 24, 26].map(major =>
+  latestVersions[`node-${major}`].replace('npm:node@', '')
+)
 
 describe('generate supported integrations', () => {
   it('derives hookless integration ranges from rewriter descriptors', async () => {
@@ -27,7 +30,7 @@ describe('generate supported integrations', () => {
     ])
 
     const { rows } = await generateSupportedIntegrations({
-      nodeVersions: ['26.14.0'],
+      nodeVersions: [node26],
       plugins,
       getPackageVersions: async dependency => packageVersions[dependency],
     })
@@ -46,7 +49,7 @@ describe('generate supported integrations', () => {
   })
 
   it('lists hookless umbrella package aliases next to their instrumented subpackages', async () => {
-    const nodeVersion = '24.24.0'
+    const nodeVersion = node24
     const dependencies = [
       '@supabase/auth-js',
       '@supabase/functions-js',
@@ -70,7 +73,7 @@ describe('generate supported integrations', () => {
   it('includes explicitly exercised AI SDK versions and excludes known-broken versions', async () => {
     for (let attempt = 0; attempt < 2; attempt++) {
       const { rows } = await generateSupportedIntegrations({
-        nodeVersions: ['24.24.0', '26.14.0'],
+        nodeVersions: [node24, node26],
         plugins: new Map([['ai', 'ai']]),
         getPackageVersions: async () => ['1.0.0', '2.0.0', '3.0.0', '4.0.0', '4.0.2', '4.3.19',
           '5.0.0', '6.0.0', '7.0.0', latestVersions.ai],
@@ -85,7 +88,7 @@ describe('generate supported integrations', () => {
 
   it('excludes runtime-specific broken versions without narrowing declared support', async () => {
     const { rows } = await generateSupportedIntegrations({
-      nodeVersions: ['26.14.0'],
+      nodeVersions: [node26],
       plugins: new Map([['avsc', 'avsc'], ['@grpc/grpc-js', 'grpc']]),
       getPackageVersions: async dependency => dependency === 'avsc'
         ? ['5.0.0', '5.7.9']
@@ -104,7 +107,7 @@ describe('generate supported integrations', () => {
       '@hapi/hapi': ['17.9.0', '18.4.1', '19.2.0', '20.3.0', latestVersions['@hapi/hapi']],
     }
     const { rows } = await generateSupportedIntegrations({
-      nodeVersions: ['26.14.0'],
+      nodeVersions: [node26],
       plugins: new Map([['hapi', 'hapi'], ['@hapi/hapi', 'hapi']]),
       getPackageVersions: async dependency => packageVersions[dependency],
     })
@@ -123,13 +126,13 @@ describe('generate supported integrations', () => {
       '@cucumber/cucumber': ['7.0.0', '8.0.0'],
       cypress: ['6.7.0', '12.0.0', '14.5.4'],
       'selenium-webdriver': ['4.11.0'],
-      vitest: ['1.6.0', '3.2.6'],
+      vitest: ['1.6.0', '3.2.6', latestVersions['@vitest/browser-webdriverio']],
     }
     for (const [dependency, versions] of Object.entries(packageVersions)) {
       versions.push(latestVersions[dependency], semver.inc(latestVersions[dependency], 'patch'))
     }
     const { rows } = await generateSupportedIntegrations({
-      nodeVersions: ['18.20.8', '22.22.3', '26.14.0'],
+      nodeVersions: [node18, node22, node26],
       plugins: new Map([
         ['@jest/core', 'jest'], ['mocha', 'mocha'],
         ['playwright', 'playwright'], ['@cucumber/cucumber', 'cucumber'],
@@ -142,40 +145,41 @@ describe('generate supported integrations', () => {
       node: version.testedRuntimes.node, tested: version.tested,
     }))]), [
       ['@cucumber/cucumber', [
-        { node: ['26.14.0'], tested: ['7.0.0', latestVersions['@cucumber/cucumber']] },
-        { node: ['18.20.8'], tested: ['7.0.0'] },
+        { node: [node26], tested: ['7.0.0', latestVersions['@cucumber/cucumber']] },
+        { node: [node18], tested: ['7.0.0'] },
       ]],
       ['cypress', [
-        { node: ['26.14.0'], tested: ['12.0.0', '14.5.4', latestVersions.cypress] },
-        { node: ['18.20.8'], tested: ['12.0.0', '14.5.4'] },
+        { node: [node26], tested: ['12.0.0', '14.5.4', latestVersions.cypress] },
+        { node: [node18], tested: ['12.0.0', '14.5.4'] },
       ]],
       ['@jest/core', DD_MAJOR >= 6
-        ? [{ node: ['26.14.0', '18.20.8'], tested: ['28.0.0', latestVersions['@jest/core']] }]
+        ? [{ node: [node26, node18], tested: ['28.0.0', latestVersions['@jest/core']] }]
         : [
-            { node: ['26.14.0'], tested: ['24.8.0', latestVersions['@jest/core']] },
-            { node: ['18.20.8'], tested: ['24.8.0', '25.5.1', latestVersions['@jest/core']] },
+            { node: [node26], tested: ['24.8.0', latestVersions['@jest/core']] },
+            { node: [node18], tested: ['24.8.0', '25.5.1', latestVersions['@jest/core']] },
           ]],
       ['mocha', [
-        { node: ['26.14.0'], tested: [DD_MAJOR >= 6 ? '8.0.0' : '5.2.0', latestVersions.mocha] },
-        { node: ['18.20.8'], tested: [DD_MAJOR >= 6 ? '8.0.0' : '5.2.0', '11.7.5'] },
+        { node: [node26], tested: [DD_MAJOR >= 6 ? '8.0.0' : '5.2.0', latestVersions.mocha] },
+        { node: [node18], tested: [DD_MAJOR >= 6 ? '8.0.0' : '5.2.0', '11.7.5'] },
       ]],
       ['playwright', [
-        { node: ['26.14.0'], tested: [DD_MAJOR >= 6 ? '1.38.0' : '1.18.0', latestVersions.playwright] },
-        { node: ['18.20.8'], tested: [DD_MAJOR >= 6 ? '1.38.0' : '1.18.0', '1.61.0'] },
+        { node: [node26], tested: [DD_MAJOR >= 6 ? '1.38.0' : '1.18.0', latestVersions.playwright] },
+        { node: [node18], tested: [DD_MAJOR >= 6 ? '1.38.0' : '1.18.0', '1.61.0'] },
       ]],
       ['selenium-webdriver', [{
-        node: ['26.14.0', '18.20.8'], tested: ['4.11.0', latestVersions['selenium-webdriver']],
+        node: [node26, node18], tested: ['4.11.0', latestVersions['selenium-webdriver']],
       }]],
       ['vitest', [
-        { node: ['26.14.0'], tested: ['1.6.0', latestVersions.vitest] },
-        { node: ['18.20.8'], tested: ['1.6.0', '3.2.6'] },
+        { node: [node26], tested: ['1.6.0', latestVersions.vitest] },
+        { node: [node22], tested: [latestVersions['@vitest/browser-webdriverio']] },
+        { node: [node18], tested: ['1.6.0', '3.2.6'] },
       ]],
     ])
   })
 
   it('reports the Pino Pretty version loaded by the Pino tests', async () => {
     const { rows } = await generateSupportedIntegrations({
-      nodeVersions: ['26.14.0'],
+      nodeVersions: [node26],
       plugins: new Map([['pino-pretty', 'pino']]),
       getPackageVersions: async () => [
         ...Array.from({ length: 13 }, (_, index) => `${index + 1}.0.0`), latestVersions['pino-pretty'],
@@ -196,13 +200,13 @@ describe('generate supported integrations', () => {
       const versions = [{
         supportedRange: '>=9.0.0',
         tested: [latestVersions['@wdio/local-runner']],
-        testedRuntimes: { node: ['22.24.0'] },
+        testedRuntimes: { node: [node22] },
       }]
       if (nodeRange === '>=18') {
         versions.push({
           supportedRange: '>=9.0.0',
           tested: ['9.0.0'],
-          testedRuntimes: { node: ['18.20.8'] },
+          testedRuntimes: { node: [node18] },
         })
       }
 
@@ -234,7 +238,7 @@ describe('generate supported integrations', () => {
  * @returns {{ libraryName: string, integrationName: string, autoInstrumented: boolean,
  *   versions: Array<{ testedRuntimes: { node: string[] }, supportedRange: string, tested: string[] }> }}
  */
-function supportedIntegration (dependency, integration, supportedRange, testedVersions, nodeVersion = '26.14.0') {
+function supportedIntegration (dependency, integration, supportedRange, testedVersions, nodeVersion = node26) {
   return {
     libraryName: dependency,
     integrationName: integration,

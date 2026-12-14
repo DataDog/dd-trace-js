@@ -1,16 +1,15 @@
 #!/usr/bin/env node
 'use strict'
 
-const { execFileSync } = require('node:child_process')
-const { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require('node:fs')
+const { readFileSync, readdirSync, writeFileSync } = require('node:fs')
 const { builtinModules } = require('node:module')
-const { tmpdir } = require('node:os')
 const path = require('node:path')
 
 // eslint-disable-next-line n/no-restricted-require
 const semver = require('semver')
 const YAML = require('yaml')
 
+const { resolveNodeVersion } = require('../.github/actions/node/resolve-version')
 const {
   brokenVersionReason,
   getCappedRange,
@@ -25,7 +24,7 @@ const {
   oldest: oldestPlaywrightVersion,
 } = require('../integration-tests/playwright/versions')
 const seleniumVersions = require('../integration-tests/selenium/versions')
-const { getVitestVersions } = require('../integration-tests/vitest/versions')
+const { getVitestBrowserConfig, getVitestVersions } = require('../integration-tests/vitest/versions')
 const { getWebdriverioVersions } = require('../integration-tests/webdriverio/versions')
 const { DD_MAJOR } = require('../version')
 
@@ -378,10 +377,6 @@ function readTestRuns () {
   const runs = []
   const actions = new Map()
   const nodeRanges = new Map()
-  const setup = YAML.parse(readFileSync(path.join(ROOT, '.github/actions/node/setup/action.yml'), 'utf8'))
-  const nodeVersionCommand = setup.runs.steps.find(step => step.id === 'node-version').run
-  const directory = mkdtempSync(path.join(tmpdir(), 'dd-supported-versions-'))
-  const output = path.join(directory, 'output')
 
   /**
    * @param {WorkflowStep[]} steps
@@ -403,13 +398,7 @@ function readTestRuns () {
       } else if (nodeAction) {
         const version = expandTestValue(step.with?.version ?? 'latest', context)
         if (!nodeRanges.has(version)) {
-          writeFileSync(output, '')
-          execFileSync('bash', ['-c', nodeVersionCommand], {
-            cwd: ROOT,
-            env: { ...process.env, VERSION: version, LATEST_VERSION: '', GITHUB_OUTPUT: output },
-            encoding: 'utf8',
-          })
-          const range = readFileSync(output, 'utf8').trim().replace(/^version=/, '')
+          const range = resolveNodeVersion(version, ROOT)
           if (!semver.validRange(range)) throw new Error(`Invalid test Node.js version: ${range}`)
           nodeRanges.set(version, range)
         }
@@ -436,29 +425,30 @@ function readTestRuns () {
           testEnv.PACKAGE_NAMES = FRAMEWORK_PACKAGES[framework]
           const selector = `${framework.toUpperCase()}_VERSION`
           testEnv[selector] = expandTestValue(env[selector] ?? 'latest', context)
+          if (framework === 'vitest') {
+            for (const name of ['SPEC', 'VITEST_BROWSER_PROVIDER', 'VITEST_BROWSER_LEGACY']) {
+              if (env[name] !== undefined) testEnv[name] = expandTestValue(env[name], context)
+            }
+          }
         }
         runs.push({ nodeRange: state.nodeRange, env: testEnv, framework })
       }
     }
   }
 
-  try {
-    for (const file of readdirSync(path.join(ROOT, '.github/workflows')).sort()) {
-      if (!file.endsWith('.yml')) continue
-      const workflow = YAML.parse(readFileSync(path.join(ROOT, '.github/workflows', file), 'utf8'))
-      for (const job of Object.values(workflow.jobs)) {
-        if (!job.env?.PLUGINS && !job.steps?.some(step =>
-          step.env?.PLUGINS || FRAMEWORK_COMMAND.test(step.run ?? '')
-        )) continue
-        for (const matrix of expandTestMatrix(job.strategy?.matrix)) {
-          collect(job.steps, { matrix, inputs: {} }, { ...workflow.env, ...job.env }, {})
-        }
+  for (const file of readdirSync(path.join(ROOT, '.github/workflows')).sort()) {
+    if (!file.endsWith('.yml')) continue
+    const workflow = YAML.parse(readFileSync(path.join(ROOT, '.github/workflows', file), 'utf8'))
+    for (const job of Object.values(workflow.jobs)) {
+      if (!job.env?.PLUGINS && !job.steps?.some(step =>
+        step.env?.PLUGINS || FRAMEWORK_COMMAND.test(step.run ?? '')
+      )) continue
+      for (const matrix of expandTestMatrix(job.strategy?.matrix)) {
+        collect(job.steps, { matrix, inputs: {} }, { ...workflow.env, ...job.env }, {})
       }
     }
-    return runs
-  } finally {
-    rmSync(directory, { recursive: true, force: true })
   }
+  return runs
 }
 
 /**
@@ -507,13 +497,16 @@ function readTestDeclarations (dependency, integration, plugins) {
 
 /**
  * @param {string} framework
- * @param {string} selector
+ * @param {typeof process.env} env
  * @param {string} nodeVersion
  */
-function readFrameworkVersions (framework, selector, nodeVersion) {
+function readFrameworkVersions (framework, env, nodeVersion) {
+  const selector = env[`${framework.toUpperCase()}_VERSION`]
   if (framework === 'selenium') return seleniumVersions
   if (framework === 'vitest') {
-    const versions = getVitestVersions(semver.major(nodeVersion))
+    const nodeMajor = semver.major(nodeVersion)
+    if (env.SPEC === 'vitest.browser') return [getVitestBrowserConfig(nodeMajor, env).version]
+    const versions = getVitestVersions(nodeMajor)
     if (selector === 'all') return versions
     if (selector === 'oldest') return [versions[0]]
     if (selector === 'latest') return [versions.at(-1)]
@@ -560,8 +553,7 @@ function resolveDependencyVersions (
 
   for (const { env, framework } of testEnvironments) {
     if (framework) {
-      const selector = env[`${framework.toUpperCase()}_VERSION`]
-      for (const range of readFrameworkVersions(framework, selector, nodeVersion)) {
+      for (const range of readFrameworkVersions(framework, env, nodeVersion)) {
         const version = semver.maxSatisfying(packageVersions, getCappedRange(dependency, range))
         if (!version) throw new Error(`Could not resolve '${dependency}@${range}' from npm metadata`)
         if (!brokenVersionReason(dependency, version, nodeVersion)) {
