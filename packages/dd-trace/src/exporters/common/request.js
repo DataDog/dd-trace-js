@@ -35,7 +35,8 @@ let activeBufferSize = 0
  *   retry?: boolean,
  *   deferTimeoutAbort?: boolean,
  *   keepProcessAlive?: boolean,
- *   includeErrorResponseBody?: boolean
+ *   includeErrorResponseBody?: boolean,
+ *   onResponseAddress?: (address?: string) => void
  * }} RequestOptions
  */
 
@@ -145,6 +146,7 @@ function request (data, options, callback) {
    */
   const onResponse = (res, complete, handleError) => {
     markEndpointReached(connectionOptions)
+    options.onResponseAddress?.(res.socket.remoteAddress)
 
     const chunks = []
 

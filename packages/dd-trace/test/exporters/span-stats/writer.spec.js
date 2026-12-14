@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 
+const { decode } = require('@msgpack/msgpack')
 const { describe, it, beforeEach } = require('mocha')
 const sinon = require('sinon')
 const proxyquire = require('proxyquire')
@@ -56,6 +57,44 @@ describe('span-stats writer', () => {
 
       sinon.assert.calledWith(encoder.encode, [span])
     })
+  })
+
+  it('retries stats on the legacy route without peer tags when a receiver rejects the peer route', async () => {
+    const request = sinon.stub().yieldsAsync(null, 'OK', 200)
+    request.onFirstCall().yieldsAsync(Object.assign(new Error('unknown endpoint'), { status: 404 }))
+    const { Writer } = proxyquire('../../../src/exporters/span-stats/writer', {
+      '../common/request': request,
+    })
+    const writer = new Writer({ url })
+    const payload = {
+      Sequence: 1,
+      Stats: [{
+        Start: 1,
+        Duration: 1,
+        Stats: [{
+          Name: 'http.request',
+          Hits: 3,
+          Errors: 0,
+          Duration: 3,
+          HTTPStatusCode: 200,
+          Synthetics: false,
+          TopLevelHits: 0,
+          OkSummary: Buffer.alloc(0),
+          ErrorSummary: Buffer.alloc(0),
+          PeerTags: ['peer.service:payments'],
+        }],
+      }],
+    }
+
+    await new Promise(resolve => writer.write(payload, resolve))
+
+    assert.deepStrictEqual(request.args.map(([data, options]) => {
+      const row = decode(data).Stats[0].Stats[0]
+      return [options.path, row.Hits, row.PeerTags]
+    }), [
+      ['/v0.6/stats/peer-tags', 3, ['peer.service:payments']],
+      ['/v0.6/stats', 3, []],
+    ])
   })
 
   describe('flush', () => {
