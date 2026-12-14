@@ -50,8 +50,10 @@ describe('BaseLLMObsWriter', () => {
       endpoint: '/endpoint',
       intake: 'intake',
       config: {
-        site: 'site.com',
-        url: new URL('http://localhost:8126'),
+        agent: {
+          DD_SITE: 'site.com',
+          DD_TRACE_AGENT_URL: new URL('http://localhost:8126'),
+        },
         DD_API_KEY: 'test',
       },
     }
@@ -95,11 +97,11 @@ describe('BaseLLMObsWriter', () => {
 
   describe('with config url', () => {
     beforeEach(() => {
-      options.config.url = new URL('http://test-agent:12345')
+      options.config.agent.DD_TRACE_AGENT_URL = new URL('http://test-agent:12345')
     })
 
     afterEach(() => {
-      delete options.config.url
+      delete options.config.agent.DD_TRACE_AGENT_URL
     })
 
     it('constructs a writer with a custom url', () => {
@@ -112,11 +114,11 @@ describe('BaseLLMObsWriter', () => {
 
   describe('with unix socket', () => {
     beforeEach(() => {
-      options.config.url = new URL('unix:///var/run/datadog/apm.socket/')
+      options.config.agent.DD_TRACE_AGENT_URL = new URL('unix:///var/run/datadog/apm.socket/')
     })
 
     afterEach(() => {
-      delete options.config.url
+      delete options.config.agent.DD_TRACE_AGENT_URL
     })
 
     it('constructs a writer with the correct url', () => {

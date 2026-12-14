@@ -34,7 +34,7 @@ class EventSerializer {
   constructor (config) {
     this.#env = config.env
     this.#host = config.reportHostname ? os.hostname() : undefined
-    this.#service = config.service
+    this.#service = config.resource.DD_SERVICE
     this.#appVersion = config.version
     this.#libraryInjected = !!config.DD_INJECTION_ENABLED
     this.#activation = getActivation(config.profiling?.DD_PROFILING_ENABLED)

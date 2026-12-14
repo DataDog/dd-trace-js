@@ -38,7 +38,7 @@ describe('Profiling Remote Config', () => {
       }),
     }
     config = {
-      service: 'my-service',
+      resource: { DD_SERVICE: 'my-service' },
       env: 'prod',
       tags: { team: 'profiling', region: 'eu' },
       setRemoteConfig: sinon.spy(),

@@ -9,6 +9,8 @@ precedence within their scope.
 
 - Use a Node.js version satisfying `package.json#engines`; service-backed tests require Docker with Docker Compose.
 - Use Bun (pinned in `package.json`) for dependency installs and npm to run `npm run services`.
+- Apply the root `bunfig.toml` release-age policy to all floating installs, including tool downloads.
+  Exact version pins and frozen lockfiles may bypass it.
 - Use npm for scripts, tests, linting, builds, and all other commands: `npm run <script>`.
 - Never run the root `npm test`; it is intentionally disabled. Use a targeted `test:<area>` script or spec below.
 
@@ -24,9 +26,9 @@ Prefer composition and explicit contracts. Avoid new public APIs unless the use 
 Do not expose internals or bend production code solely to make a test possible. Fix upstream issues upstream rather
 than maintaining a local workaround when practical.
 
-Getters and inherited properties in input options are unsupported by default. Add support only for an active user
-request, a known use case, or explicit upstream support for that use case. Incidental JavaScript property access does
-not establish support. Do not add special handling or tests for these shapes without that evidence.
+Proxies, getters, and inherited properties in input options are unsupported by default. Add support only for an
+active user request, a known use case, or explicit upstream support for that use case. Incidental JavaScript property
+access does not establish support. Do not add special handling or tests for these shapes without that evidence.
 
 ## Testing
 

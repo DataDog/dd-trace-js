@@ -59,8 +59,8 @@ describe('FlaggingProvider EVP lifecycle', () => {
       './configuration_source': { create: sinon.stub() },
     })
     config = {
-      url: new URL('http://localhost:8126'),
-      service: 'checkout',
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+      resource: { DD_SERVICE: 'checkout' },
       featureFlags: {
         DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 1000,
@@ -89,7 +89,7 @@ describe('FlaggingProvider EVP lifecycle', () => {
   }
 
   function enable () {
-    selectRoute.firstCall.args[1](true, { url: config.url, basePath: '/evp_proxy/v2' })
+    selectRoute.firstCall.args[1](true, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' })
   }
 
   function resolve (consent, doLog) {

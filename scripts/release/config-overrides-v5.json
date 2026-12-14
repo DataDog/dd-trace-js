@@ -52,9 +52,6 @@
     "DD_PROFILING_TIMELINE_ENABLED": ["DD_PROFILING_EXPERIMENTAL_TIMELINE_ENABLED"],
     "DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED": ["DD_TRACE_EXPERIMENTAL_RUNTIME_ID_ENABLED"]
   },
-  "defaults": {
-    "DD_TRACE_STARTUP_LOGS": "false"
-  },
   "entries": {
     "DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED": [
       {
@@ -126,8 +123,19 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "propagation",
         "configurationNames": [
           "experimental.b3"
+        ],
+        "default": "false"
+      }
+    ],
+    "DD_TRACE_STARTUP_LOGS": [
+      {
+        "implementation": "D",
+        "type": "boolean",
+        "configurationNames": [
+          "startupLogs"
         ],
         "default": "false"
       }

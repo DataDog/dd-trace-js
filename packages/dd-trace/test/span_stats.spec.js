@@ -30,6 +30,7 @@ const {
   DEFAULT_SPAN_NAME,
   DEFAULT_SERVICE_NAME,
 } = require('../src/encode/tags-processors')
+const id = require('../src/id')
 const processTags = require('../src/process-tags')
 const Tracer = require('../src/tracer')
 const { getConfigFresh } = require('./helpers/config')
@@ -39,6 +40,7 @@ const { getConfigFresh } = require('./helpers/config')
 // span. The formatter never emits `startTime`, so reading that field bucketed
 // every span under a single NaN time key.
 const basicSpan = {
+  span_id: id('1'),
   start: 12345 * 1e9,
   duration: 1234,
   error: 0,
@@ -687,13 +689,14 @@ describe('SpanStatsProcessor', () => {
   const n = 100
 
   const config = {
+    tracing: {},
+    agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
+    hostname: '127.0.0.1',
+    port: 8126,
     stats: {
       DD_TRACE_STATS_COMPUTATION_ENABLED: true,
       interval: 10,
     },
-    hostname: '127.0.0.1',
-    port: 8126,
-    url: new URL('http://127.0.0.1:8126'),
     env: 'test',
     tags: { tag: 'some tag' },
     version: '1.0.0',
@@ -706,7 +709,7 @@ describe('SpanStatsProcessor', () => {
     assert.deepStrictEqual(SpanStatsExporter.lastCall.args[0], {
       hostname: config.hostname,
       port: config.port,
-      url: config.url,
+      url: config.agent.DD_TRACE_AGENT_URL,
       tags: config.tags,
     })
     assert.strictEqual(processor.interval, config.stats.interval)
@@ -723,6 +726,9 @@ describe('SpanStatsProcessor', () => {
 
     assert.strictEqual(processor.enabled, false)
     assert.strictEqual(processor.timer, undefined)
+
+    processor.onSpanFinished(topLevelSpan)
+    assert.strictEqual(processor.buckets.values().next().done, true)
   })
 
   it('should track span stats', () => {
@@ -854,7 +860,9 @@ describe('SpanStatsProcessor', () => {
   })
 
   it('should export on interval with default version', () => {
-    const versionlessConfig = { ...config }
+    const versionlessConfig = {
+      ...config,
+    }
     delete versionlessConfig.version
     const processor = new SpanStatsProcessor(versionlessConfig)
     processor.onInterval()
@@ -1049,10 +1057,11 @@ describe('SpanStatsProcessor', () => {
   it('should record spans when only OTLP is enabled', () => {
     otlpExporter.export.resetHistory()
     const p = new SpanStatsProcessor({
-      stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false, interval: 10 },
+      tracing: {},
+      agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
       hostname: '127.0.0.1',
       port: 8126,
-      url: new URL('http://127.0.0.1:8126'),
+      stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false, interval: 10 },
       env: 'test',
       tags: {},
     }, otlpExporter)
@@ -1065,7 +1074,7 @@ describe('SpanStatsProcessor', () => {
   it('should respect measured: false on child spans with a span kind', () => {
     const tracerConfig = getConfigFresh({ service: 'service' })
     tracerConfig.stats.DD_TRACE_STATS_COMPUTATION_ENABLED = true
-    tracerConfig.url = undefined
+    tracerConfig.agent.DD_TRACE_AGENT_URL = undefined
     const tracer = new Tracer(tracerConfig)
     const stats = tracer._processor._stats
     clearInterval(stats.timer)
@@ -1123,7 +1132,7 @@ describe('SpanStatsProcessor', () => {
 
       const p = new SpanStatsProcessor(config)
       clearTimeout(p.timer)
-      sinon.assert.calledOnceWithExactly(fetchAgentInfo, config.url, sinon.match.func, {
+      sinon.assert.calledOnceWithExactly(fetchAgentInfo, config.agent.DD_TRACE_AGENT_URL, sinon.match.func, {
         agent: sinon.match.instanceOf(http.Agent),
         retry: false,
       })
@@ -1232,7 +1241,7 @@ describe('SpanStatsProcessor', () => {
     })
 
     it('should not read /info without an Agent URL', () => {
-      const p = new SpanStatsProcessor({ ...config, url: undefined })
+      const p = new SpanStatsProcessor({ ...config, agent: { ...config.agent, DD_TRACE_AGENT_URL: undefined } })
       clearTimeout(p.timer)
       p.onInterval()
       p.onSpanFinished(clientSpan)

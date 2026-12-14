@@ -93,6 +93,10 @@ module.exports = {
       versions: ['>=3'],
     },
     {
+      name: 'sqs-consumer',
+      versions: ['15.0.5'],
+    },
+    {
       name: '@aws-sdk/node-http-handler',
       versions: ['>=3'],
     },
@@ -476,9 +480,9 @@ module.exports = {
       dep: true,
     },
     {
-      // The recorded cassettes match the OpenAI/JS 4.x request shape. Remove when they cover newer request formats.
+      // No `version`: each langchain release keeps the @langchain/openai range it declares (~0.0.10 for 0.1, 1.x
+      // for 1.x), so every @langchain/core version is paired with a compatible @langchain/openai.
       name: '@langchain/openai',
-      version: '0.0.34',
       dep: true,
       forced: true,
     },
