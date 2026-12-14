@@ -7,6 +7,7 @@ const http = require('http')
 const path = require('path')
 
 const { useSandbox, sandboxCwd } = require('../helpers')
+const { BUN, BUN_CONFIG, withBun } = require('../helpers/bun')
 const { assertTraceReceived } = require('./helpers')
 
 describe('Electron integration', function () {
@@ -27,7 +28,7 @@ describe('Electron integration', function () {
     const appDir = path.join(sandboxFolder, 'app')
 
     // createSandbox packs dd-trace into a .tgz one level above the sandbox folder.
-    // We reference it with a file: URL so npm installs the exact local build.
+    // We reference it with a file: URL so Bun installs the exact local build.
     const ddTraceTgz = path.join(path.dirname(sandboxFolder), 'dd-trace.tgz')
 
     // Write the app's package.json with dd-trace as a bundled dependency so that
@@ -43,7 +44,12 @@ describe('Electron integration', function () {
     )
 
     // Install dd-trace and its transitive dependencies into the app directory.
-    execFileSync('npm', ['install'], { cwd: appDir, stdio: 'pipe' })
+    execFileSync(BUN, ['install', `--config=${BUN_CONFIG}`, '--linker=hoisted', '--trust'], {
+      cwd: appDir,
+      env: withBun(),
+      shell: process.platform === 'win32',
+      stdio: 'pipe',
+    })
 
     // Use the electron version already installed in the sandbox so that
     // electron-packager finds the cached binary and does not re-download it.

@@ -11,6 +11,19 @@ const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 require('../../setup/core')
+const { getHttpClient } = require('../../../src/exporters/common/http-clients')
+
+/**
+ * Replaces the client the video transport uses for one protocol.
+ *
+ * @param {string} protocol
+ * @param {Function} request
+ */
+function stubHttpClient (protocol, request) {
+  return {
+    getHttpClient: (requestProtocol) => requestProtocol === protocol ? { request } : getHttpClient(requestProtocol),
+  }
+}
 
 describe('ci-visibility/requests/video-request', () => {
   afterEach(() => {
@@ -80,10 +93,7 @@ describe('ci-visibility/requests/video-request', () => {
     const req = new PassThrough()
     req.setTimeout = sinon.stub()
     const requestVideo = proxyquire('../../../src/ci-visibility/requests/video-request', {
-      'node:http': {
-        ...http,
-        request: () => req,
-      },
+      '../../exporters/common/http-clients': stubHttpClient('http:', () => req),
     })
 
     req.once('finish', () => controller.abort())
@@ -101,13 +111,10 @@ describe('ci-visibility/requests/video-request', () => {
     req.setTimeout = sinon.stub()
     let onResponse
     const requestVideo = proxyquire('../../../src/ci-visibility/requests/video-request', {
-      'node:http': {
-        ...http,
-        request: (options, callback) => {
-          onResponse = callback
-          return req
-        },
-      },
+      '../../exporters/common/http-clients': stubHttpClient('http:', (options, callback) => {
+        onResponse = callback
+        return req
+      }),
     })
 
     requestVideo(body, getOptions(), (error, result, statusCode) => {
@@ -148,10 +155,7 @@ describe('ci-visibility/requests/video-request', () => {
   it('reports a synchronous request setup error without leaking capacity', () => {
     const requestError = new Error('invalid request options')
     const requestVideo = proxyquire('../../../src/ci-visibility/requests/video-request', {
-      'node:http': {
-        ...http,
-        request: () => { throw requestError },
-      },
+      '../../exporters/common/http-clients': stubHttpClient('http:', () => { throw requestError }),
     })
     const body = Readable.from('video-content')
     const callback = sinon.spy()
@@ -168,13 +172,10 @@ describe('ci-visibility/requests/video-request', () => {
     const req = new PassThrough()
     req.setTimeout = sinon.stub()
     const requestVideo = proxyquire('../../../src/ci-visibility/requests/video-request', {
-      'node:http': {
-        ...http,
-        request: options => {
-          requestOptions = options
-          return req
-        },
-      },
+      '../../exporters/common/http-clients': stubHttpClient('http:', options => {
+        requestOptions = options
+        return req
+      }),
     })
 
     requestVideo(Readable.from('video-content'), getOptions({
@@ -197,13 +198,10 @@ describe('ci-visibility/requests/video-request', () => {
     req.setTimeout = sinon.stub()
     let requestOptions
     const requestVideo = proxyquire('../../../src/ci-visibility/requests/video-request', {
-      'node:https': {
-        ...https,
-        request: (options) => {
-          requestOptions = options
-          return req
-        },
-      },
+      '../../exporters/common/http-clients': stubHttpClient('https:', (options) => {
+        requestOptions = options
+        return req
+      }),
       '../../exporters/common/proxy': { getHttpsProxyAgent },
     })
 
@@ -234,13 +232,10 @@ describe('ci-visibility/requests/video-request', () => {
     req.setTimeout = sinon.stub()
     let requestOptions
     const requestVideo = proxyquire('../../../src/ci-visibility/requests/video-request', {
-      'node:http': {
-        ...http,
-        request: (options) => {
-          requestOptions = options
-          return req
-        },
-      },
+      '../../exporters/common/http-clients': stubHttpClient('http:', (options) => {
+        requestOptions = options
+        return req
+      }),
       '../../exporters/common/proxy': { getHttpsProxyAgent },
     })
 
@@ -280,15 +275,12 @@ describe('ci-visibility/requests/video-request', () => {
   it('limits active video requests independently', () => {
     const requests = []
     const requestVideo = proxyquire('../../../src/ci-visibility/requests/video-request', {
-      'node:http': {
-        ...http,
-        request: (options, onResponse) => {
-          const req = new PassThrough()
-          req.setTimeout = sinon.stub()
-          requests.push({ onResponse, options, req })
-          return req
-        },
-      },
+      '../../exporters/common/http-clients': stubHttpClient('http:', (options, onResponse) => {
+        const req = new PassThrough()
+        req.setTimeout = sinon.stub()
+        requests.push({ onResponse, options, req })
+        return req
+      }),
     })
 
     for (let index = 0; index < 16; index++) {

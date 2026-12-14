@@ -431,7 +431,7 @@ class SpanStatsProcessor {
       } = {},
       hostname,
       port,
-      url,
+      agent: { DD_TRACE_AGENT_URL: url },
       env,
       tags,
       version: appVersion,
@@ -450,9 +450,6 @@ class SpanStatsProcessor {
     this.hostname = reportHostname ? os.hostname() : ''
     this.enabled = enabled
     this.otlpExporter = otlpExporter || null
-    if (otlpExporter) {
-      this.onSpanFinished = this.#onOtlpSpanFinished
-    }
     this.env = env
     this.#config = config
     this.sequence = 0
@@ -476,7 +473,7 @@ class SpanStatsProcessor {
    * computed before the first answer carry no peer tags; while the Agent does not answer, the last answer applies.
    */
   #refreshPeerTagKeys () {
-    const { url } = this.#config
+    const url = this.#config.agent.DD_TRACE_AGENT_URL
     // Without an Agent URL, as in partial configurations built by benchmarks, there is no `/info` to read.
     if (!this.enabled || this.otlpExporter || this.#fetchingAgentInfo || !url) return
 
@@ -549,21 +546,11 @@ class SpanStatsProcessor {
 
   /** @param {import('./span_format').FormattedSpan} span */
   onSpanFinished (span) {
-    if (this.enabled) {
-      this.#recordSpan(span, Boolean(span.metrics[TOP_LEVEL_KEY]))
+    if (!this.enabled && !this.otlpExporter) {
+      return
     }
-  }
 
-  /** @param {import('./span_format').FormattedSpan} span */
-  #onOtlpSpanFinished (span) {
-    this.#recordSpan(span, Boolean(span.metrics[TOP_LEVEL_KEY] || span.span_id[serviceEntry]))
-  }
-
-  /**
-   * @param {import('./span_format').FormattedSpan} span
-   * @param {boolean} isTopLevel
-   */
-  #recordSpan (span, isTopLevel) {
+    const isTopLevel = Boolean(span.metrics[TOP_LEVEL_KEY] || span.span_id[serviceEntry])
     if (!isTopLevel && !span.metrics[MEASURED]) {
       return
     }

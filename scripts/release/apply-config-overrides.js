@@ -11,7 +11,6 @@ const v7 = require('./config-overrides-v7.json')
  * @typedef {object} ConfigurationOverrides
  * @property {Record<string, string[]>} [configurationNames]
  * @property {Record<string, string[]>} [aliases]
- * @property {Record<string, ConfigurationEntry['default']>} [defaults]
  * @property {Record<string, ConfigurationEntry[]>} [entries]
  */
 
@@ -41,11 +40,6 @@ function applyConfigOverrides (supportedConfigurations, major) {
     for (const [name, additions] of Object.entries(mappings)) {
       const [entry] = supportedConfigurations[name]
       entry[field] = [...new Set([...(entry[field] ?? []), ...additions])]
-    }
-  }
-  if (overrides.defaults !== undefined) {
-    for (const [name, value] of Object.entries(overrides.defaults)) {
-      supportedConfigurations[name][0].default = value
     }
   }
   Object.assign(supportedConfigurations, overrides.entries)

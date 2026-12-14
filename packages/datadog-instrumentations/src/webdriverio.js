@@ -1397,6 +1397,7 @@ function configureCoordinator (state, response) {
 
   if (configuration.isTestManagementTestsEnabled) {
     pendingRequests++
+    // Retrieve WebdriverIO and legacy Mocha policies in one request before worker startup times out.
     requestCoordinatorData(state, testManagementTestsCh, ({ err, testManagementTests } = {}) => {
       if (err) {
         configuration.isTestManagementTestsEnabled = false

@@ -35,11 +35,12 @@ const BASE_TYPES = {
 
 const SIMPLE_ALLOWED_VALUE = /^[A-Za-z0-9 _./:-]+$/
 const PROPERTY_TYPE_OVERRIDES = {
-  'dogstatsd.port': 'string | number',
   port: 'string | number',
-  samplingRules: "import('../../../../index').SamplingRule[]",
-  spanSamplingRules: "import('../../../../index').SpanSamplingRule[]",
-  url: 'string | URL',
+  'sampling.DD_SPAN_SAMPLING_RULES': "import('../../../../index').SpanSamplingRule[]",
+  'sampling.DD_TRACE_SAMPLING_RULES': "import('../../../../index').SamplingRule[]",
+}
+const CONFIG_PROPERTY_TYPE_OVERRIDES = {
+  'agent.DD_TRACE_AGENT_URL': 'URL',
 }
 const TRANSFORM_TYPE_OVERRIDES = {
   normalizeProfilingEnabled: "'true' | 'false' | 'auto'",
@@ -180,7 +181,8 @@ function getBaseType (propertyName, entry) {
 }
 
 function getTypeForEntry (propertyName, entry) {
-  return withUndefined(getBaseType(propertyName, entry), entry, propertyName)
+  const type = CONFIG_PROPERTY_TYPE_OVERRIDES[propertyName] ?? getBaseType(propertyName, entry)
+  return withUndefined(type, entry, propertyName)
 }
 
 /**

@@ -59,7 +59,7 @@ class RemoteConfig {
     const pollInterval = Math.floor(config.remoteConfig.pollInterval * 1000)
 
     this.#agentless = config.DD_AGENTLESS_ENABLED
-    this.url = config.url
+    this.url = config.agent.DD_TRACE_AGENT_URL
 
     tagger.add(config.tags, {
       '_dd.rc.client_id': clientId,
@@ -102,7 +102,7 @@ class RemoteConfig {
           runtime_id: config.tags['runtime-id'],
           language: 'node',
           tracer_version: tracerVersion,
-          service: config.service,
+          service: config.resource.DD_SERVICE,
           env: config.env,
           app_version: config.version,
           extra_services: /** @type {string[]} */ ([]),
@@ -121,16 +121,17 @@ class RemoteConfig {
         log.error('[RC] DD_API_KEY is required for agentless Remote Config; Remote Config is disabled')
         return
       }
-      const siteUrl = createSiteUrl(config.site)
+      const siteUrl = createSiteUrl(config.agent.DD_SITE)
       if (siteUrl === undefined) {
-        log.error('[RC] Invalid DD_SITE for agentless Remote Config: %s; Remote Config is disabled', config.site)
+        log.error('[RC] Invalid DD_SITE for agentless Remote Config: %s; Remote Config is disabled',
+          config.agent.DD_SITE)
         return
       }
 
       this.#fetcher = createAgentlessFetcher({
         clientId,
         runtimeId: config.tags['runtime-id'],
-        service: config.service,
+        service: config.resource.DD_SERVICE,
         env: config.env ?? '',
         appVersion: config.version ?? '',
         tags: tracerTags,

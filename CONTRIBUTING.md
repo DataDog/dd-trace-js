@@ -169,6 +169,11 @@ in our installs. The Datadog-owned packages listed in `minimumReleaseAgeExcludes
 the wait because our publishing pipeline is their trust boundary. An exact `name@version` entry
 bypasses the wait only for that reviewed release.
 
+All floating installs must use this policy, including temporary fixtures and tool downloads.
+Load the root `bunfig.toml` explicitly when installing in another directory. `bun x` does not accept
+`--config`; pass `--minimum-release-age` read from the root config instead. Exact version pins and
+frozen lockfiles may bypass the age check.
+
 `trustedDependencies` in `package.json` is a separate, intentionally smaller boundary. It permits
 lifecycle scripts only for Bun and the native packages that need to build during install; it does not
 inherit the broader list of internal packages whose release age is trusted.
@@ -327,7 +332,8 @@ To add a new configuration option:
 3. **Add TypeScript definitions** in `index.d.ts`
 4. **Add to telemetry name mapping** (if applicable) in `packages/dd-trace/src/telemetry/telemetry.js`
 5. **Update supported configurations** in `packages/dd-trace/src/config/supported-configurations.json`
-6. **Document the option** in `docs/API.md` (for non-internal/experimental options)
+6. **Document programmatic options** as described in the
+    [configuration checklist](AGENTS.md#cross-cutting-configuration-changes)
 7. **Add tests** in `packages/dd-trace/test/config/index.spec.js`
 
 **Naming Convention:** Size/time-based config options should have unit suffixes (e.g., `timeoutMs`, `maxBytes`, `intervalSeconds`).
@@ -579,8 +585,9 @@ Important fields:
 
 - `type`: parser to use for environment variables. Common values are `string`, `boolean`, `int`, `decimal`, `array`, `map`, `json`.
 - `default`: parsed into the runtime type. `null` means `undefined` at runtime.
-- `configurationNames`: programmatic option names. The first entry becomes the main internal property path.
-- `internalPropertyName`: use this instead of `configurationNames` when the runtime property path should differ from the public option name.
+- `namespace` sets the internal path to `<namespace>.<canonical environment name>`.
+- `internalPropertyName` sets the internal path when `namespace` is absent.
+- `configurationNames` lists the programmatic options. Its first entry supplies the path when both fields are absent.
 - `transform`: extra conversion after parsing. This applies to both env vars and programmatic options.
 - `allowed`: whitelist of accepted values.
 - `aliases`: old or alternate env var names.
@@ -618,6 +625,7 @@ Load order in `config/index.js`:
 ```json
 "DD_RUNTIME_METRICS_ENABLED": [{
   "type": "boolean",
+  "namespace": "runtimeMetrics",
   "configurationNames": ["runtimeMetrics.enabled", "runtimeMetrics"],
   "default": "false"
 }]
@@ -640,7 +648,7 @@ tracer.init({
 Result:
 
 ```js
-config.runtimeMetrics.enabled === true
+config.runtimeMetrics.DD_RUNTIME_METRICS_ENABLED === true
 ```
 
 ### Decimal with transform
@@ -648,7 +656,8 @@ config.runtimeMetrics.enabled === true
 ```json
 "DD_TRACE_SAMPLE_RATE": [{
   "type": "decimal",
-  "configurationNames": ["sampleRate", "ingestion.sampleRate"],
+  "namespace": "sampling",
+  "configurationNames": ["sampleRate"],
   "default": null,
   "transform": "sampleRate"
 }]
@@ -661,6 +670,7 @@ The `sampleRate` transform validates and clamps the value to the supported `0..1
 ```json
 "DD_TRACE_HEADER_TAGS": [{
   "type": "array",
+  "namespace": "tracing",
   "configurationNames": ["headerTags"],
   "default": "",
   "transform": "stripColonWhitespace"
@@ -682,7 +692,7 @@ tracer.init({
 Both become:
 
 ```js
-config.headerTags
+config.tracing.DD_TRACE_HEADER_TAGS
 // ['x-user-id:user.id', 'x-team:team']
 ```
 
@@ -691,6 +701,7 @@ config.headerTags
 ```json
 "DD_TRACE_SAMPLING_RULES": [{
   "type": "json",
+  "namespace": "sampling",
   "configurationNames": ["samplingRules"],
   "default": "[]",
   "transform": "toCamelCase"
@@ -704,7 +715,7 @@ DD_TRACE_SAMPLING_RULES='[{"sample_rate":0.5,"service":"api"}]'
 Result:
 
 ```js
-config.samplingRules
+config.sampling.DD_TRACE_SAMPLING_RULES
 // [{ sampleRate: 0.5, service: 'api' }]
 ```
 
