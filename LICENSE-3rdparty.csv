@@ -65,6 +65,7 @@
 "limiter","https://github.com/jhurliman/node-rate-limiter","['MIT']","['John Hurliman']"
 "lodash.sortby","https://github.com/lodash/lodash","['MIT']","['John-David Dalton']"
 "long","https://github.com/dcodeIO/long.js","['Apache-2.0']","['Daniel Wirtz']"
+"lossless-json","https://github.com/josdejong/lossless-json","['MIT']","['Jos de Jong']"
 "lru-cache","https://github.com/isaacs/node-lru-cache","['ISC']","['Isaac Z. Schlueter']"
 "meriyah","https://github.com/meriyah/meriyah","['ISC']","['Kenny F.']"
 "module-details-from-path","https://github.com/watson/module-details-from-path","['MIT']","['Thomas Watson']"
