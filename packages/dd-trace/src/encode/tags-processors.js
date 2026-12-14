@@ -27,6 +27,11 @@ const MAX_SERVICE_LENGTH = 100
 // MAX_TYPE_LENGTH the maximum length a span type can have
 const MAX_TYPE_LENGTH = 100
 
+/** @param {string} value */
+function formatServiceName (value) {
+  return value.length > MAX_META_VALUE_LENGTH ? `${value.slice(0, MAX_META_VALUE_LENGTH)}...` : value
+}
+
 function truncateSpan (span) {
   if (typeof span.resource === 'string' && span.resource.length > MAX_RESOURCE_NAME_LENGTH) {
     span.resource = `${span.resource.slice(0, MAX_RESOURCE_NAME_LENGTH)}...`
@@ -79,6 +84,7 @@ function normalizeSpan (span) {
 }
 
 module.exports = {
+  formatServiceName,
   truncateSpan,
   truncateSpanTestOpt,
   normalizeSpan,

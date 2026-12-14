@@ -15,14 +15,12 @@ const FLAG_EVALUATIONS_ENDPOINT = '/api/v2/flagevaluation'
 describe('OpenFeature Base FFE Writer transport', () => {
   let FlagEvaluationWriter
   let clock
-  let config
   let log
   let request
   let writer
 
   beforeEach(() => {
     clock = sinon.useFakeTimers()
-    config = { url: new URL('http://localhost:8126') }
     log = {
       debug: sinon.spy(),
       error: sinon.spy(),
@@ -37,7 +35,7 @@ describe('OpenFeature Base FFE Writer transport', () => {
     FlagEvaluationWriter = class extends BaseFFEWriter {
       /** Creates a minimal future signal writer against the shared transport seam. */
       constructor () {
-        super({ config, endpoint: FLAG_EVALUATIONS_ENDPOINT })
+        super({ endpoint: FLAG_EVALUATIONS_ENDPOINT, agentUrl: new URL('http://localhost:8126') })
       }
 
       /**

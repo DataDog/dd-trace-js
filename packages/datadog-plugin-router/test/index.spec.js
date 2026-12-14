@@ -32,6 +32,14 @@ describe('Plugin', () => {
     })
   }
 
+  function nextServerSpan () {
+    return agent.assertSomeTraces(traces => {
+      const span = traces.flat().find(span => span.type === 'web')
+      assert.ok(span)
+      return span
+    })
+  }
+
   describe('router', () => {
     withVersions('router', 'router', (version, _, resolvedVersion) => {
       afterEach(() => {
@@ -49,6 +57,146 @@ describe('Plugin', () => {
 
         beforeEach(() => {
           Router = require(`../../../versions/router@${version}`).get()
+        })
+
+        for (const { title, method, options, paths, url, nested = true } of [
+          {
+            title: 'caseSensitive',
+            method: 'get',
+            options: { caseSensitive: true },
+            paths: ['/Items/:alternate', '/items/:id//'],
+            url: '/items/42',
+          },
+          {
+            title: 'strict',
+            method: 'get',
+            options: { strict: true },
+            paths: ['/items/:alternate', '/items/:id/'],
+            url: '/items/42/',
+          },
+          {
+            title: 'prefix matching on a strict router',
+            method: 'use',
+            options: { strict: true, caseSensitive: true },
+            paths: ['/Items/:alternate', '/items/:id//'],
+            url: '/items/42/tail',
+          },
+          {
+            title: 'the selected route beside a root alternative',
+            method: 'get',
+            paths: ['/', '/items/:id'],
+            url: '/items/42',
+            nested: false,
+          },
+          {
+            title: 'the selected route beside a nested root alternative',
+            method: 'get',
+            paths: ['/', '/items/:id'],
+            url: '/items/42',
+          },
+        ]) {
+          it('uses ' + title + ' for a grouped path', async function () {
+            if (semver.lt(resolvedVersion, '2.0.0')) this.skip()
+
+            const router = Router(options)
+            router[method](nested ? [paths, '/health'] : paths, (req, res) => res.end(req.params.id))
+            appListener = server(router).listen(0, '127.0.0.1')
+            await once(appListener, 'listening')
+            const [response, span] = await Promise.all([
+              httpRequest.get('http://127.0.0.1:' + appListener.address().port + url),
+              nextServerSpan(),
+            ])
+            assert.strictEqual(response.status, 200)
+            assert.strictEqual(String(response.data), '42')
+            assert.strictEqual(span.resource, 'GET ' + paths[1])
+            assert.strictEqual(span.meta['http.route'], paths[1])
+          })
+        }
+
+        for (const flag of ['g', 'y']) {
+          it('preserves the original RegExp state on Router 1 with the ' + flag + ' flag', async function () {
+            if (semver.gte(resolvedVersion, '2.0.0')) this.skip()
+
+            const pattern = new RegExp('^/items/([^/]+)$', flag)
+            const route = '(' + pattern + ')'
+            const router = Router()
+            router.get([pattern, '/health'], (_req, res) => res.end(String(pattern.lastIndex)))
+            pattern.lastIndex = 2
+            appListener = server(router).listen(0, '127.0.0.1')
+            await once(appListener, 'listening')
+            const url = 'http://127.0.0.1:' + appListener.address().port + '/items/42'
+
+            const [response, span] = await Promise.all([httpRequest.get(url), nextServerSpan()])
+            assert.strictEqual(String(response.data), '2')
+            assert.strictEqual(span.resource, 'GET ' + route)
+          })
+
+          it('preserves a grouped RegExp with the ' + flag + ' flag', async function () {
+            if (semver.lt(resolvedVersion, '2.0.0')) this.skip()
+
+            const pattern = new RegExp('^/items/([^/]+)$', flag)
+            const router = Router({ caseSensitive: true })
+            router.get(['/Items/:id', pattern], (_req, res) => res.end(String(pattern.lastIndex)))
+            appListener = server(router).listen(0, '127.0.0.1')
+            await once(appListener, 'listening')
+            const url = 'http://127.0.0.1:' + appListener.address().port + '/items/42'
+            const [first] = await Promise.all([
+              httpRequest.get(url),
+              agent.assertFirstTraceSpan({ resource: 'GET (' + pattern + ')' }),
+            ])
+            assert.strictEqual(String(first.data), '9')
+
+            const second = await httpRequest.get(url, { validateStatus: () => true })
+            assert.strictEqual(second.status, 404)
+          })
+
+          it('reports the string fallback after a grouped RegExp with the ' + flag + ' flag', async function () {
+            if (semver.lt(resolvedVersion, '2.0.0')) this.skip()
+
+            const pattern = new RegExp('^/items/([^/]+)$', flag)
+            const router = Router()
+            router.get([pattern, '/items/:id'], (req, res) => {
+              res.end(JSON.stringify({ params: req.params, lastIndex: pattern.lastIndex }))
+            })
+            appListener = server(router).listen(0, '127.0.0.1')
+            await once(appListener, 'listening')
+            const url = 'http://127.0.0.1:' + appListener.address().port + '/items/42'
+
+            for (const { route, params, lastIndex } of [
+              { route: '(' + pattern + ')', params: { 0: '42' }, lastIndex: 9 },
+              { route: '/items/:id', params: { id: '42' }, lastIndex: 0 },
+            ]) {
+              const [response, span] = await Promise.all([
+                httpRequest.get(url),
+                nextServerSpan(),
+              ])
+              assert.strictEqual(response.status, 200)
+              assert.deepStrictEqual(response.data, { params, lastIndex })
+              assert.strictEqual(span.resource, 'GET ' + route)
+              assert.strictEqual(span.meta['http.route'], route)
+            }
+          })
+        }
+
+        it('reports the RegExp when a grouped string only matches the consumed substring', async function () {
+          if (semver.lt(resolvedVersion, '2.0.0')) this.skip()
+
+          const pattern = /^\/items\/([^/]+)/
+          const route = '(' + pattern + ')'
+          const router = Router()
+          router.get(['/items/:id/', pattern], (req, res) => res.end(JSON.stringify(req.params)))
+          appListener = server(router).listen(0, '127.0.0.1')
+          await once(appListener, 'listening')
+          const url = 'http://127.0.0.1:' + appListener.address().port + '/items/42/tail'
+
+          const [response, span] = await Promise.all([
+            httpRequest.get(url),
+            nextServerSpan(),
+          ])
+          assert.strictEqual(response.status, 200)
+          assert.deepStrictEqual(response.data, { 0: '42' })
+          assert.strictEqual(span.resource, 'GET ' + route)
+          assert.strictEqual(span.meta['http.route'], route)
         })
 
         it('should still set the route on the request span with nested routers', done => {
@@ -93,7 +241,7 @@ describe('Plugin', () => {
       })
 
       describe('without configuration', () => {
-        const itWithRequestLocalRoutes = semver.gte(resolvedVersion, '2.3.0') ? it : it.skip
+        const itWithRequestLocalRoutes = semver.gte(resolvedVersion, '2.0.0') ? it : it.skip
 
         before(() => {
           return agent.load(['http', 'router'])
@@ -185,7 +333,9 @@ describe('Plugin', () => {
         }
 
         itWithRequestLocalRoutes('should keep matched routes local while parameter callbacks overlap', async () => {
-          const router = Router()
+          const parent = Router()
+          const router = Router({ mergeParams: true })
+          parent.use('/tenant/:tenant', router)
           const gates = new Map()
           let allEntered
           const entered = new Promise(resolve => { allEntered = resolve })
@@ -196,8 +346,8 @@ describe('Plugin', () => {
             })
             next()
           })
-          router.use(['/first/:id', '/second/:id'], (req, res) => res.end(req.params.id))
-          appListener = server(router).listen(0, 'localhost')
+          router.use(['/first/:id', '/second/:id'], (req, res) => res.end(JSON.stringify(req.params)))
+          appListener = server(parent).listen(0, 'localhost')
           await once(appListener, 'listening')
 
           const routes = new Set()
@@ -205,11 +355,11 @@ describe('Plugin', () => {
             for (const trace of batch) {
               routes.add(sort(trace)[0].resource)
             }
-            assert.deepStrictEqual(routes, new Set(['GET /first/:id', 'GET /second/:id']))
+            assert.deepStrictEqual(routes, new Set(['GET /tenant/:tenant/first/:id', 'GET /tenant/:tenant/second/:id']))
           })
           const responses = Promise.all([
-            httpRequest.get(`http://localhost:${appListener.address().port}/first/1`),
-            httpRequest.get(`http://localhost:${appListener.address().port}/second/2`),
+            httpRequest.get(`http://localhost:${appListener.address().port}/tenant/a/first/1`),
+            httpRequest.get(`http://localhost:${appListener.address().port}/tenant/b/second/2`),
           ])
           const [results] = await Promise.all([
             responses,
@@ -222,7 +372,47 @@ describe('Plugin', () => {
               }
             })(),
           ])
-          assert.deepStrictEqual(results.map(response => response.data), [1, 2])
+          assert.deepStrictEqual(results.map(response => response.data), [{ tenant: 'a', id: '1' }, {
+            tenant: 'b',
+            id: '2',
+          }])
+        })
+
+        itWithRequestLocalRoutes('should forward a matching error to the selected error handler', async () => {
+          const router = Router()
+          router.get(['/items/:id', '/health'], (_req, res) => res.end('unexpected'))
+          router.use(['/fallback', '/items'], (error, req, res, next) => {
+            res.writeHead(error.status)
+            res.end(error.message)
+          })
+          appListener = server(router).listen(0, '127.0.0.1')
+          await once(appListener, 'listening')
+          const url = 'http://127.0.0.1:' + appListener.address().port + '/items/%ZZ'
+
+          const [response, span] = await Promise.all([
+            httpRequest.get(url, { validateStatus: () => true }),
+            nextServerSpan(),
+          ])
+          assert.strictEqual(response.status, 400)
+          assert.strictEqual(response.data, "Failed to decode param '%ZZ'")
+          assert.strictEqual(span.resource, 'GET /items')
+          assert.strictEqual(span.meta['http.route'], '/items')
+        })
+
+        itWithRequestLocalRoutes('should discard matches rejected by the prefix or method check', async () => {
+          const router = Router()
+          const unexpected = (req, res) => res.end('unexpected')
+          router.use(['/other', /^\/items/], unexpected)
+          router.post(['/other', '/itemsX/:id'], unexpected)
+          router.use([['/itemsX/:id', '/health']], (req, res) => res.end(req.params.id))
+          appListener = server(router).listen(0, '127.0.0.1')
+          await once(appListener, 'listening')
+          const url = 'http://127.0.0.1:' + appListener.address().port + '/itemsX/42'
+
+          const [response, span] = await Promise.all([httpRequest.get(url), nextServerSpan()])
+          assert.strictEqual(String(response.data), '42')
+          assert.strictEqual(span.resource, 'GET /itemsX/:id')
+          assert.strictEqual(span.meta['http.route'], '/itemsX/:id')
         })
 
         itWithRequestLocalRoutes('should use the native case-sensitive pattern for error handlers', async () => {

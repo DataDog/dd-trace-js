@@ -240,7 +240,15 @@ try {
 
   // Update package.json with new version.
   run(`npm version --allow-same-version --git-tag-version=false ${newVersion}`)
-  run(`git commit -uno -m v${newVersion} package.json || exit 0`)
+  const versionFiles = ['package.json']
+  if (fs.existsSync('scripts/release/apply-config-overrides.js')) {
+    const registryPath = '.gitlab/release-supported-configurations.json'
+    run(`node scripts/release/apply-config-overrides.js --output ${registryPath}`)
+    run(`git add -- ${registryPath}`)
+    versionFiles.push(registryPath)
+  }
+  const versionPaths = versionFiles.join(' ')
+  run(`git diff --quiet HEAD -- ${versionPaths} || git commit -uno -m v${newVersion} -- ${versionPaths}`)
 
   start('Save release notes draft')
 

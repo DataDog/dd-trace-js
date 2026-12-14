@@ -23,13 +23,14 @@ const PRODUCER_HASH_HEX = 'e858292fd15a41e4'
 const PRODUCER_HASH = Buffer.from(PRODUCER_HASH_HEX, 'hex')
 const ENTRY_PARENT_HASH_HEX = ENTRY_PARENT_HASH.toString('hex')
 const config = {
-  dsmEnabled: true,
+  dataStreams: { DD_DATA_STREAMS_ENABLED: true },
+  flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
   env: 'test',
   hostname: '127.0.0.1',
   port: 8126,
-  service: 'service1',
+  resource: { DD_SERVICE: 'service1' },
   tags: {},
-  url: new URL('http://127.0.0.1:8126'),
+  agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
   version: 'v1',
 }
 

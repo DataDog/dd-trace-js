@@ -492,6 +492,34 @@ versions.forEach((version) => {
         assert.strictEqual(childProcess.exitCode, 0, testOutput)
       })
 
+      it('skips suites without reporting coverage when DD_CIVISIBILITY_CODE_COVERAGE_ENABLED is false', async () => {
+        receiver.setSettings(getTiaSettings())
+        receiver.setSuitesToSkip([{
+          type: 'suite',
+          attributes: { suite: secondSuite },
+        }])
+
+        await runTiaTests((payloads) => {
+          const { events, testSuiteEvents, coverages } = getTiaPayloads(payloads)
+          const skippedSuite = testSuiteEvents.find(({ content }) => content.meta[TEST_SUITE] === secondSuite).content
+          const testSession = events.find(event => event.type === 'test_session_end').content
+
+          assert.strictEqual(payloads.filter(({ url }) => url === skippableUrl).length, 1)
+          assert.strictEqual(coverages.length, 0)
+          assert.strictEqual(events.filter(event => event.type === 'test').length, 1)
+          assert.strictEqual(skippedSuite.meta[TEST_STATUS], 'skip')
+          assert.strictEqual(skippedSuite.meta[TEST_SKIPPED_BY_ITR], 'true')
+          assert.strictEqual(testSession.meta[TEST_ITR_TESTS_SKIPPED], 'true')
+          assert.strictEqual(testSession.meta[TEST_CODE_COVERAGE_ENABLED], 'false')
+          assert.strictEqual(testSession.metrics[TEST_ITR_SKIPPING_COUNT], 1)
+        }, {
+          env: { DD_CIVISIBILITY_CODE_COVERAGE_ENABLED: 'false' },
+          requestFilter: tiaRequestFilter,
+        })
+
+        assert.strictEqual(childProcess.exitCode, 0, testOutput)
+      })
+
       it('reports coverage without requesting or skipping suites when skipping is disabled', async () => {
         receiver.setSettings(getTiaSettings({ tests_skipping: false }))
         receiver.setSuitesToSkip([{

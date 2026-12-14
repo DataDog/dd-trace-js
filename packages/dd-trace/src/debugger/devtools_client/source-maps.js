@@ -5,24 +5,69 @@ const { readFileSync } = require('fs')
 const { readFile } = require('fs/promises')
 const { fileURLToPath } = require('node:url')
 const { SourceMapConsumer } = require('../../../../../vendor/dist/source-map')
+const { safeDecodeURIComponent } = require('../../util')
 
+// Distinct references can resolve to the same literal path and have different decoded fallbacks.
 const cache = new Map()
 let cacheTimer = null
 let cacheTime = null
 
 const self = module.exports = {
   async loadSourceMap (url, sourceMapURL) {
-    if (sourceMapURL.startsWith('data:')) return loadInlineSourceMap(sourceMapURL)
-    const path = getSourceMapPath(url, sourceMapURL)
-    if (cache.has(path)) return cache.get(path)
-    return cacheIt(path, JSON.parse(await readFile(path, 'utf8')))
+    if (sourceMapURL.startsWith('data:')) {
+      return loadInlineSourceMap(sourceMapURL)
+    }
+    // The pathname of a file URL isn't a file path: it keeps percent-encoding, and on Windows it starts with `/C:/`
+    const dir = dirname(fileURLToPath(url))
+    const path = resolve(dir, sourceMapURL)
+    if (cache.has(path)) {
+      return cache.get(path)
+    }
+    // Key the fallback by reference, not literal path: `a%2Fb/../x.map` and `x.map` resolve to the same literal
+    // path but decode to different files.
+    const fallbackKey = `${dir}\0${sourceMapURL}`
+    if (cache.has(fallbackKey)) {
+      return cache.get(fallbackKey)
+    }
+    let data
+    try {
+      data = await readFile(path, 'utf8')
+    } catch (error) {
+      const fallback = getSourceMapFallbackPath(dir, sourceMapURL, path, error)
+      const map = cache.has(fallback)
+        ? cache.get(fallback)
+        : cacheIt(fallback, JSON.parse(await readFile(fallback, 'utf8')))
+      cache.set(fallbackKey, map)
+      return map
+    }
+    return cacheIt(path, JSON.parse(data))
   },
 
   loadSourceMapSync (url, sourceMapURL) {
-    if (sourceMapURL.startsWith('data:')) return loadInlineSourceMap(sourceMapURL)
-    const path = getSourceMapPath(url, sourceMapURL)
-    if (cache.has(path)) return cache.get(path)
-    return cacheIt(path, JSON.parse(readFileSync(path, 'utf8')))
+    if (sourceMapURL.startsWith('data:')) {
+      return loadInlineSourceMap(sourceMapURL)
+    }
+    const dir = dirname(fileURLToPath(url))
+    const path = resolve(dir, sourceMapURL)
+    if (cache.has(path)) {
+      return cache.get(path)
+    }
+    const fallbackKey = `${dir}\0${sourceMapURL}`
+    if (cache.has(fallbackKey)) {
+      return cache.get(fallbackKey)
+    }
+    let data
+    try {
+      data = readFileSync(path, 'utf8')
+    } catch (error) {
+      const fallback = getSourceMapFallbackPath(dir, sourceMapURL, path, error)
+      const map = cache.has(fallback)
+        ? cache.get(fallback)
+        : cacheIt(fallback, JSON.parse(readFileSync(fallback, 'utf8')))
+      cache.set(fallbackKey, map)
+      return map
+    }
+    return cacheIt(path, JSON.parse(data))
   },
 
   async getGeneratedPosition (url, source, line, sourceMapURL) {
@@ -43,27 +88,24 @@ const self = module.exports = {
 }
 
 /**
- * @param {string} url - The file URL of the script
- * @param {string} sourceMapURL - The URL of the script's source map, relative to the script, or an absolute path
+ * @param {string} dir - The directory containing the script
+ * @param {string} sourceMapURL - The original source map reference
+ * @param {string} path - The resolved literal path
+ * @param {Error & { code?: string }} error - The error from reading the literal path
  */
-function getSourceMapPath (url, sourceMapURL) {
-  // The pathname of a file URL isn't a file path: it keeps percent-encoding, and on Windows it starts with `/C:/`
-  return resolve(dirname(fileURLToPath(url)), decodeSourceMapURL(sourceMapURL))
-}
-
-/**
- * Compilers percent-encode some characters in the source map URL, such as spaces, but leave others, such as `#`, as
- * is. Parsing it as a URL would cut the file name short at such a character, so decode it as a path instead.
- *
- * @param {string} sourceMapURL - The URL of the script's source map
- */
-function decodeSourceMapURL (sourceMapURL) {
-  try {
-    return decodeURIComponent(sourceMapURL)
-  } catch {
-    // A `%` that doesn't start an escape sequence is part of the file name
-    return sourceMapURL
+function getSourceMapFallbackPath (dir, sourceMapURL, path, error) {
+  if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR' && error.code !== 'ENAMETOOLONG') {
+    throw error
   }
+  const decoded = safeDecodeURIComponent(sourceMapURL)
+  if (decoded === sourceMapURL) {
+    throw error
+  }
+  const fallback = resolve(dir, decoded)
+  if (fallback === path) {
+    throw error
+  }
+  return fallback
 }
 
 function cacheIt (key, value) {

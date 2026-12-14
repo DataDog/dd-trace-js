@@ -780,6 +780,7 @@ moduleTypes.forEach(({
           receiver.setSettings({ test_management: { enabled: true } })
 
           await runDisableAndQuarantineTest(true)
+          assert.deepStrictEqual(receiver.getTestManagementRequestModules(), ['cypress'])
         })
 
         it('does not disable or quarantine tests if test management is not enabled', async () => {

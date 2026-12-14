@@ -1,0 +1,11 @@
+{
+  "entries": {
+    "DD_TRACE_ELECTRON_ENABLED": [
+      {
+        "implementation": "B",
+        "type": "boolean",
+        "default": "false"
+      }
+    ]
+  }
+}

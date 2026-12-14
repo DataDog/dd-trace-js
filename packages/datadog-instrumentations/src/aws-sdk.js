@@ -7,6 +7,7 @@ const sendSonic = require('./nova-sonic')
 const patchedClientConfigProtocols = new WeakSet()
 const patchedCommandPrototypes = new WeakSet()
 const patchedSmithyClients = new WeakSet()
+const sqsConsumerHandlerStart = channel('apm:aws:sqs:handler:start')
 
 // Resource identifiers that already match the channel-suffix slug. Anything
 // else falls back to `'aws'`. Hoisted out of the per-call hot path so we
@@ -343,6 +344,15 @@ function patchSmithyClient (smithy) {
 addHook({ name: '@smithy/smithy-client', versions: ['>=1.0.3'] }, patchSmithyClient)
 
 addHook({ name: '@aws-sdk/smithy-client', versions: ['>=3'] }, patchSmithyClient)
+
+addHook({ name: 'sqs-consumer', versions: ['^15.0.5'] }, sqsConsumer => {
+  shimmer.wrap(sqsConsumer.Consumer.prototype, 'executeHandler', executeHandler => function (message) {
+    if (!sqsConsumerHandlerStart.hasSubscribers) return executeHandler.call(this, message)
+
+    return sqsConsumerHandlerStart.runStores({ message }, executeHandler, this, message)
+  })
+  return sqsConsumer
+})
 
 // `@aws-sdk/client-*` >= 3.1046.0 dropped `@smithy/smithy-client` and now
 // extends from `@smithy/core/client` directly. The `Client.send` contract is
