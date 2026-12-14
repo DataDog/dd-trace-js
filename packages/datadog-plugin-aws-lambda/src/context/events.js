@@ -76,16 +76,31 @@ function getEventBridgeSQSHeaders (record) {
 }
 
 /**
+ * @param {Record<string, unknown>|undefined} record Kinesis record.
+ * @returns {Record<string, string>|null}
+ */
+function getKinesisHeaders (record) {
+  if (!record) return null
+  try {
+    const data = record.kinesis?.data
+    if (!data) return null
+    return JSON.parse(Buffer.from(data, 'base64').toString('utf8'))?._datadog ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
  * @param {Record<string, unknown>} event Kinesis event.
  * @param {Tracer} tracer Core tracer.
+ * @param {Record<string, string>|null} [headers] First record's already parsed carrier.
  * @returns {SpanContext|null}
  */
-function extractKinesis (event, tracer) {
+function extractKinesis (event, tracer, headers) {
   const data = event?.Records?.[0]?.kinesis.data
   if (data === undefined) return null
   try {
-    if (!data) return null
-    const headers = JSON.parse(Buffer.from(data, 'base64').toString('ascii'))?._datadog
+    headers ||= getKinesisHeaders(event?.Records?.[0])
     return headers ? tracer.extract('text_map', headers) : null
   } catch (error) {
     log.debug('Unable to extract trace context from Kinesis event: %s', error)
@@ -161,6 +176,7 @@ module.exports = {
   getSNSSQSHeaders,
   getSQSHeaders,
   getEventBridgeSQSHeaders,
+  getKinesisHeaders,
   extractKinesis,
   extractMSK,
   extractDurableExecution,
