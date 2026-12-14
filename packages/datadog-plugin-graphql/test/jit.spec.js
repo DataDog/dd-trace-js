@@ -205,9 +205,10 @@ describe('Plugin', () => {
     }
 
     /**
+     * @param {import('graphql').GraphQLFieldResolver<{ value: string }, unknown>} [resolvePetValue]
      * @returns {import('graphql').GraphQLSchema}
      */
-    function buildCoordinateSchema () {
+    function buildCoordinateSchema (resolvePetValue) {
       const Profile = new graphql.GraphQLInterfaceType({
         name: 'Profile',
         fields: {
@@ -233,7 +234,7 @@ describe('Plugin', () => {
         name: 'PetProfile',
         interfaces: [Profile],
         fields: {
-          value: { type: graphql.GraphQLString },
+          value: { type: graphql.GraphQLString, resolve: resolvePetValue },
         },
       })
       const Human = new graphql.GraphQLObjectType({
@@ -1162,9 +1163,13 @@ void generatedResolver
             'Query.results',
           ])
 
+          const results = spans.find(span => span.meta['graphql.field.coordinates'] === 'Query.results')
           for (const name of ['Human', 'Pet']) {
             const profile = spans.find(span => span.meta['graphql.field.coordinates'] === `${name}.profile`)
             const value = spans.find(span => span.meta['graphql.field.coordinates'] === `${name}Profile.value`)
+            assert.strictEqual(profile.meta['graphql.field.path'], 'results.*.profile')
+            assert.strictEqual(value.meta['graphql.field.path'], 'results.*.profile.value')
+            assert.strictEqual(profile.parent_id.toString(), results.span_id.toString())
             assert.strictEqual(value.parent_id.toString(), profile.span_id.toString())
           }
         })
@@ -1174,6 +1179,45 @@ void generatedResolver
             { profile: { value: 'animal' } },
           ],
         })
+      })
+
+      it('keeps uncollapsed abstract fields distinct and correctly parented across aliases', async () => {
+        agent.reload('graphql', { collapse: false })
+        try {
+          const { query } = compileQuery(
+            buildCoordinateSchema(source => source.value),
+            graphql.parse(`
+              query AbstractAliases {
+                first: results { ...Profiles }
+                second: results { ...Profiles }
+              }
+              fragment Profiles on Named { profile { value } }
+            `)
+          )
+
+          const result = await executeWithTrace(() => query({}, {}, {}), /AbstractAliases/, traces => {
+            const spans = traces[0].filter(span => span.name === 'graphql.resolve')
+            assert.strictEqual(spans.length, 10)
+            const spansByPath = new Map(spans.map(span => [span.meta['graphql.field.path'], span]))
+            for (const alias of ['first', 'second']) {
+              const results = spansByPath.get(alias)
+              assert.ok(results, `expected ${alias} span`)
+              for (const index of [0, 1]) {
+                const profilePath = `${alias}.${index}.profile`
+                const profile = spansByPath.get(profilePath)
+                const value = spansByPath.get(`${profilePath}.value`)
+                assert.ok(profile, `expected ${profilePath} span`)
+                assert.ok(value, `expected ${profilePath}.value span`)
+                assert.strictEqual(profile.parent_id.toString(), results.span_id.toString())
+                assert.strictEqual(value.parent_id.toString(), profile.span_id.toString())
+              }
+            }
+          })
+          const results = [{ profile: { value: 'person' } }, { profile: { value: 'animal' } }]
+          assert.deepStrictEqual(result.data, { first: results, second: results })
+        } finally {
+          agent.reload('graphql', { variables: ['id', 'name'] })
+        }
       })
 
       it('reuses collapsed explicit resolver fields across list items', async () => {
