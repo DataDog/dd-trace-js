@@ -319,7 +319,9 @@ class Tracer extends NoopProxy {
         getDynamicInstrumentationClient(config)
       }
 
-      require('./register-loader').registerRewriteFallback()
+      require('../../datadog-instrumentations/src/helpers/rewriter/loader.js').onFirstRequireEsm(() => {
+        require('./register-loader').registerRewriteFallback()
+      })
     } catch (e) {
       log.error('Error initializing tracer', e)
       // TODO: Should we stop everything started so far?

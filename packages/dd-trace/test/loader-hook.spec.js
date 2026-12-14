@@ -182,7 +182,7 @@ describe('loader hook', () => {
     for (const [scenario, mode] of [
       ['rewrites dependencies of a required ESM entry point', 'require-first'],
       ['rewrites direct targets once when Node also calls _compile', 'direct'],
-      ['instruments a shared module when import() runs first', 'import-first'],
+      ['instruments import() before require() with the explicit loader', 'explicit-import-first'],
       ['works with programmatic init', 'programmatic'],
       ['instruments required ESM in application workers', 'worker'],
       ['does not rewrite source already transformed on the async loader worker', 'async'],
@@ -206,16 +206,21 @@ describe('loader hook', () => {
       })
     }
 
-    it('does not install the fallback in Electron even on a supported Node version', () => {
-      assert.deepStrictEqual(runRequireEsmPipeline('electron'), {
-        loadedBeforeTarget: false,
-        compatibility: [],
-        starts: 0,
-        sameModule: true,
-        results: ['added', 'added'],
-        fallbackLoads: null,
+    for (const [scenario, mode] of [
+      ['does not install the fallback in Electron even on a supported Node version', 'electron'],
+      ['preserves the application load when hook registration throws', 'registration-error'],
+    ]) {
+      it(scenario, () => {
+        assert.deepStrictEqual(runRequireEsmPipeline(mode), {
+          loadedBeforeTarget: false,
+          compatibility: [],
+          starts: 0,
+          sameModule: true,
+          results: ['added', 'added'],
+          fallbackLoads: null,
+        })
       })
-    })
+    }
   })
 
   it('does not rewrite or activate disabled and unsupported pure modules in the asynchronous loader', () => {
@@ -394,8 +399,12 @@ describe('loader hook', () => {
       dc.tracingChannel('orchestrion:bullmq:Queue_add').subscribe({ start () { starts++ } })
 
       ;(async () => {
-        const first = mode === 'import-first' ? await import('bullmq') : require('bullmq')
-        const second = mode === 'import-first' ? require('bullmq') : await import('bullmq')
+        const assert = require('node:assert/strict')
+        if (globalThis.registrations !== undefined) assert.equal(globalThis.registrations, 0)
+        const importFirst = mode === 'explicit-import-first'
+        const first = importFirst ? await import('bullmq') : require('bullmq')
+        const second = importFirst ? require('bullmq') : await import('bullmq')
+        if (globalThis.registrations !== undefined) assert.equal(globalThis.registrations, 1)
         const results = [await new first.Queue().add(), await new second.Queue().add()]
         console.log(JSON.stringify({
           loadedBeforeTarget, compatibility, starts, results, sameModule: first === second,
@@ -408,13 +417,20 @@ describe('loader hook', () => {
     `)
 
     const args = []
-    if (mode.startsWith('explicit')) {
+    if (mode.startsWith('explicit') || mode === 'require-first' || mode === 'registration-error') {
       const observe = join(temporaryDirectory, 'observe.cjs')
       writeFileSync(observe, `
         const Module = require('node:module')
         const { registerHooks } = Module
-        globalThis.fallbackLoads = 0
+        const explicit = ${mode.startsWith('explicit')}
+        if (explicit) globalThis.fallbackLoads = 0
+        else globalThis.registrations = 0
         Module.registerHooks = hooks => {
+          if (!explicit) {
+            globalThis.registrations++
+            if (${mode === 'registration-error'}) throw new Error('registration failed')
+            return registerHooks(hooks)
+          }
           if (hooks.resolve) return registerHooks(hooks)
           return registerHooks({ load (url, context, nextLoad) {
             if (url.includes('/node_modules/bullmq/') || url.endsWith('/entry.mjs')) globalThis.fallbackLoads++
@@ -427,7 +443,11 @@ describe('loader hook', () => {
     if (mode === 'explicit-first') args.push('--require', join(repositoryRoot, 'register.js'))
     if (!programmaticInit) args.push('--require', init)
     let entry = main
-    if (mode === 'explicit') {
+    if (mode === 'explicit' || mode === 'explicit-import-first') {
+      const preload = join(temporaryDirectory, 'preload.cjs')
+      writeFileSync(preload, 'require("./warmup.mjs")\n')
+      writeFileSync(join(temporaryDirectory, 'warmup.mjs'), 'export default 1\n')
+      args.push('--require', preload)
       args.push('--import', pathToFileURL(join(repositoryRoot, 'initialize.mjs')).href)
       entry = join(temporaryDirectory, 'entry.mjs')
       writeFileSync(entry, 'import "./main.cjs"\n')
