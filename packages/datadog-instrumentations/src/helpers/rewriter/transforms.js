@@ -20,7 +20,6 @@ const identifierPattern = /^[$A-Z_a-z][$\w]*$/
 
 module.exports = {
   awaitContextCallback,
-  configureGraphqlJitAbstractHandler,
   configureGraphqlJitCompileObject,
   configureGraphqlJitDeferredField,
   configureGraphqlJitExecute,
@@ -447,31 +446,6 @@ function createAwaitedContextCallback (state, insertionTarget, ancestry) {
     callbackStatements,
     callbackVariable,
   }
-}
-
-/**
- * @param {object} _state
- * @param {import('estree').CallExpression} node
- */
-function configureGraphqlJitAbstractHandler (_state, node) {
-  // A hoisted handler compiles relative to its own root. Keep the static parent paths for tracing, and
-  // let the compiler serialize the concrete path using the handler's runtime argument and local indexes.
-  node.arguments[0] = parse(`
-    context.ddTraceRuntime === undefined ? context : {
-      ...context,
-      ddTraceAbstractPath: {
-        parents: [previousPath, ...(context.ddTraceAbstractPath?.parents ?? [])],
-        serialize: serializeResponsePathAsArray
-      }
-    }
-  `).body[0].expression
-
-  // The handler embeds descriptor IDs. Calls from different static selections need different descriptors.
-  node.arguments[4] = parse(`
-    context.ddTraceRuntime === undefined
-      ? fieldNodesKey
-      : fieldNodesKey + '|' + createResolveInfoName(context, previousPath)
-  `).body[0].expression
 }
 
 /**
