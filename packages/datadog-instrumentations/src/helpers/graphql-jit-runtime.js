@@ -376,8 +376,15 @@ function bindField (createFieldMetadata, root, id, prefix, suffix) {
   let end = path.length - 1
   while (typeof path[end - 1] === 'number') end--
   // List indexes identify the concrete parent even when several types share one collapsed path.
-  const parentId = bindings.parents.get(path.slice(0, end).join('.')) ??
-    parents?.get(path.slice(0, end).map(collapseIndex).join('.'))
+  let parentId = bindings.parents.get(path.slice(0, end).join('.'))
+  if (parentId === undefined && parents) {
+    let parentPath = ''
+    for (let i = 0; i < end; i++) {
+      if (i > 0) parentPath += '.'
+      parentPath += collapseIndex(path[i])
+    }
+    parentId = parents.get(parentPath)
+  }
   const key = `${parentId}:${id}`
   let bound = bindings.ids.get(key)
   const template = fields[id]
