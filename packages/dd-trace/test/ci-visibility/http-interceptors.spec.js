@@ -23,6 +23,7 @@ const { sendData } = require('../../src/telemetry/send-data')
 const logSubmissionCh = channel('ci:log-submission:log')
 
 describe('Test Optimization requests and HTTP interceptors', () => {
+  let sandbox
   let server
   let url
   let intercepted
@@ -50,18 +51,19 @@ describe('Test Optimization requests and HTTP interceptors', () => {
   beforeEach(() => {
     // HTTP mocking libraries such as nock and MSW replace these exports when a test sets them up, and fail requests
     // that no mock handles.
-    intercepted = sinon.stub().callsFake(() => {
+    sandbox = sinon.createSandbox()
+    intercepted = sandbox.stub().callsFake(() => {
       const req = new PassThrough()
       req.setTimeout = () => req
       process.nextTick(() => req.destroy(new TypeError('Network error')))
       return req
     })
-    sinon.replace(http, 'request', intercepted)
-    sinon.replace(https, 'request', intercepted)
+    sandbox.replace(http, 'request', intercepted)
+    sandbox.replace(https, 'request', intercepted)
   })
 
   afterEach(() => {
-    sinon.restore()
+    sandbox.restore()
   })
 
   let restoreGlobalAgents
@@ -216,7 +218,7 @@ describe('Test Optimization requests and HTTP interceptors', () => {
     let clock
 
     beforeEach(() => {
-      clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      clock = sandbox.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       server.once('request', installGlobalProxyAgents)
     })
 

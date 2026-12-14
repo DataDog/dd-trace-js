@@ -15,13 +15,15 @@ require('../../setup/core')
 const commonRetry = require('../../../src/exporters/common/retry')
 
 describe('Test Optimization exporter request', () => {
+  let sandbox
   let clock
   let commonRequest
   let pendingRequests
   let request
 
   beforeEach(() => {
-    clock = sinon.useFakeTimers({ now: 10_000 })
+    sandbox = sinon.createSandbox()
+    clock = sandbox.useFakeTimers({ now: 10_000 })
     pendingRequests = []
     commonRequest = (data, options, callback) => {
       pendingRequests.push({ data, options, callback })
@@ -38,7 +40,7 @@ describe('Test Optimization exporter request', () => {
   })
 
   afterEach(() => {
-    clock.restore()
+    sandbox.restore()
   })
 
   /**
@@ -330,7 +332,7 @@ describe('Test Optimization exporter request', () => {
     ['keeps an owned retry alive', { keepProcessAlive: true }, true],
   ]) {
     it(description, () => {
-      const setTimeoutSpy = sinon.spy(global, 'setTimeout')
+      const setTimeoutSpy = sandbox.spy(global, 'setTimeout')
       try {
         request('payload', options, sinon.spy())
 
@@ -415,11 +417,11 @@ describe('Test Optimization exporter request', () => {
   it('lets a ready transport response win at the creation-time timeout boundary', () => {
     let abortImmediate
     const immediateHandle = { unref: sinon.spy() }
-    const setImmediateStub = sinon.stub(global, 'setImmediate').callsFake(callback => {
+    const setImmediateStub = sandbox.stub(global, 'setImmediate').callsFake(callback => {
       abortImmediate = callback
       return immediateHandle
     })
-    const clearImmediateStub = sinon.stub(global, 'clearImmediate')
+    const clearImmediateStub = sandbox.stub(global, 'clearImmediate')
     const done = sinon.spy()
     try {
       request('payload', { timeout: 1000 }, done)
@@ -698,7 +700,7 @@ describe('Test Optimization exporter request', () => {
 
   it('shares one polling timer across concurrent backpressured requests', () => {
     commonRequest.writable = false
-    const setTimeoutSpy = sinon.spy(global, 'setTimeout')
+    const setTimeoutSpy = sandbox.spy(global, 'setTimeout')
     const done = [sinon.spy(), sinon.spy(), sinon.spy()]
 
     try {
@@ -724,7 +726,7 @@ describe('Test Optimization exporter request', () => {
 
   it('detaches the shared polling timer after its last owned request aborts', () => {
     commonRequest.writable = false
-    const setTimeoutSpy = sinon.spy(global, 'setTimeout')
+    const setTimeoutSpy = sandbox.spy(global, 'setTimeout')
     const backgroundDone = sinon.spy()
     const ownedDone = sinon.spy()
     const ownedController = new AbortController()
