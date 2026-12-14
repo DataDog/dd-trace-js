@@ -249,6 +249,46 @@ describe('Test Optimization requests and HTTP interceptors', () => {
     }
   })
 
+  describe('after ordinary agents replace the global agents while global-agent runs', () => {
+    afterEach(() => {
+      delete globalThis.GLOBAL_AGENT
+    })
+
+    /**
+     * @param {() => void} done
+     */
+    function expectPatchedFunctionUsedTwice (done) {
+      return (error) => {
+        try {
+          assert.strictEqual(error?.message, 'Network error')
+          sinon.assert.calledTwice(intercepted)
+          done()
+        } catch (assertionError) {
+          done(assertionError)
+        }
+      }
+    }
+
+    it('keeps sending through the patched HTTP exports that createGlobalProxyAgent() installed', (done) => {
+      const options = { url, path: '/api/v2/citestcycle', method: 'POST', retry: false }
+      installGlobalProxyAgents()
+      exporterRequest(Buffer.from('payload'), options, () => {
+        restoreGlobalAgents()
+        replaceGlobalAgents(new http.Agent(), new https.Agent())
+        exporterRequest(Buffer.from('payload'), options, expectPatchedFunctionUsedTwice(done))
+      })
+    })
+
+    it('keeps sending through the patched HTTP exports while bootstrap() has set globalThis.GLOBAL_AGENT', (done) => {
+      globalThis.GLOBAL_AGENT = {}
+      replaceGlobalAgents(new http.Agent(), new https.Agent())
+      const options = { url, path: '/api/v2/citestcycle', method: 'POST', retry: false }
+      exporterRequest(Buffer.from('payload'), options, () => {
+        exporterRequest(Buffer.from('payload'), options, expectPatchedFunctionUsedTwice(done))
+      })
+    })
+  })
+
   describe('when global-agent installs a proxy between request attempts', () => {
     let clock
 

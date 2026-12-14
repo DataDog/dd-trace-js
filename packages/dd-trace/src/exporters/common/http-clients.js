@@ -11,6 +11,8 @@ let httpClient
 let httpsClient
 let httpGlobalAgent
 let httpsGlobalAgent
+let proxiedHttpRequest
+let proxiedHttpsRequest
 
 /**
  * Captures the HTTP and HTTPS request functions for Test Optimization requests. Later calls keep the first capture.
@@ -31,16 +33,25 @@ function captureHttpClients () {
  * @returns {{ request: typeof http.request }}
  */
 function getHttpClient (protocol) {
-  if (protocol === 'https:') {
-    return httpsClient && !isProxyAgent(https.globalAgent, httpsGlobalAgent) ? httpsClient : https
+  if (!httpClient) return protocol === 'https:' ? https : http
+
+  // Remember global-agent's wrappers so a later ordinary global agent does not take its proxy away.
+  if (globalThis.GLOBAL_AGENT ||
+      isProxyAgent(http.globalAgent, httpGlobalAgent) ||
+      isProxyAgent(https.globalAgent, httpsGlobalAgent)) {
+    proxiedHttpRequest = http.request
+    proxiedHttpsRequest = https.request
   }
-  return httpClient && !isProxyAgent(http.globalAgent, httpGlobalAgent) ? httpClient : http
+
+  if (protocol === 'https:') return https.request === proxiedHttpsRequest ? https : httpsClient
+  return http.request === proxiedHttpRequest ? http : httpClient
 }
 
 /**
  * global-agent routes egress through a proxy by patching the request functions, and its patch looks like a mock's.
- * Both bootstrap() and createGlobalProxyAgent() also replace the global agents with proxy agents that, unlike the
- * ordinary agents test setups install, do not extend http.Agent. Mocks leave the global agents alone.
+ * Both bootstrap(), which also sets globalThis.GLOBAL_AGENT, and createGlobalProxyAgent() replace the global agents
+ * with proxy agents that, unlike the ordinary agents test setups install, do not extend http.Agent. Mocks leave the
+ * global agents alone.
  *
  * @param {unknown} agent
  * @param {unknown} capturedAgent
