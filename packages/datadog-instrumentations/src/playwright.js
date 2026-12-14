@@ -612,7 +612,7 @@ function setTestRetries (test, retries) {
   }
   const outermostSerialSuite = getOutermostSerialSuite(test)
   const cached = outermostSerialSuite && serialGroupRetryInfoBySuite.get(outermostSerialSuite)
-  if (cached && retries > cached.maxRetries) {
+  if (cached?.pendingDynamicKeys?.has(getTestEfdKey(test)) && retries > cached.maxRetries) {
     cached.maxRetries = retries
   }
 }
@@ -1339,7 +1339,8 @@ function testEndHandler ({
       ? test.id ?? test._id
       : undefined
     const deferFinalStatus = retryTestId !== undefined &&
-      (willRetry || deferSerialDynamicAtr || (isSerial && test.results.length <= serialMaxRetries))
+      (willRetry || (isSerial && testResultStatus === expectedStatus &&
+        (deferSerialDynamicAtr || test.results.length <= serialMaxRetries)))
     const isAtrRetry = testResult?.retry > 0 &&
       isFlakyTestRetriesEnabled && !test._ddIsAutomaticRetryExcluded &&
       !getTestAnnotations(test.fn).noAutoRetry && hasAutomaticRetries(test, projects) &&
@@ -1654,8 +1655,10 @@ function onDispatcherCreateWorker (dispatcher, worker) {
       (deferSerialDynamicAtr || serialMaxRetries > 0)
       ? test.id
       : undefined
+    const resolvedExpectedStatus = expectedStatus ?? test.expectedStatus
     const deferFinalStatus = retryTestId !== undefined &&
-      (!isFinalExecution || deferSerialDynamicAtr || (isSerial && test.results.length <= serialMaxRetries))
+      (!isFinalExecution || (isSerial && status === resolvedExpectedStatus &&
+        (deferSerialDynamicAtr || test.results.length <= serialMaxRetries)))
 
     const ddProperties = {
       _ddAssignedProperties: test._ddAssignedProperties,
