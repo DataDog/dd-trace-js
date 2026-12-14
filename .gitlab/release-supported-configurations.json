@@ -688,6 +688,13 @@
         "default": null
       }
     ],
+    "DD_AZURE_SUBSCRIPTION_ID": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
     "DD_BUNDLER_INJECT_GIT_METADATA": [
       {
         "implementation": "A",
@@ -718,6 +725,14 @@
         "implementation": "A",
         "type": "string",
         "default": null,
+        "namespace": "testOptimization"
+      }
+    ],
+    "DD_CIVISIBILITY_CODE_COVERAGE_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "true",
         "namespace": "testOptimization"
       }
     ],
@@ -2141,6 +2156,7 @@
       {
         "implementation": "D",
         "type": "string",
+        "namespace": "resource",
         "configurationNames": [
           "service"
         ],
@@ -2167,6 +2183,7 @@
       {
         "implementation": "C",
         "type": "string",
+        "namespace": "agent",
         "default": "datadoghq.com",
         "transform": "toLowerCase",
         "configurationNames": [
@@ -3417,6 +3434,14 @@
         "implementation": "D",
         "type": "string",
         "default": null
+      }
+    ],
+    "DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "false",
+        "description": "Append a quantized request path to HTTP client span resource names, for example `GET /users/*`. OpenTelemetry HTTP semantics take precedence when active."
       }
     ],
     "DD_TRACE_HTTP_ENABLED": [
