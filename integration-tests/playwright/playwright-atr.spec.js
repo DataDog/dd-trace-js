@@ -462,6 +462,7 @@ versions.forEach((version) => {
       ]
       if (syncsSerialRetries) {
         serialScenarios.push(['zero-earlier-budget', [3, 3], ['pass', 'fail'], ''])
+        serialScenarios.push(['earlier-recovers-later-extends', [3, 2], ['pass', 'fail'], ''])
       }
       for (const [scenario, counts, finalStatuses, args] of serialScenarios) {
         modernRetryTest(`finalizes serial ATR executions once for ${scenario}`, async (receiver, run) => {
@@ -482,7 +483,10 @@ versions.forEach((version) => {
               ...getCiVisAgentlessConfig(receiver.port),
               TEST_DIR: './ci-visibility/playwright-dynamic-atr-serial',
               DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
-              ...(scenario !== 'zero-earlier-budget' && { DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,3,3,3,3' }),
+              ...(scenario !== 'zero-earlier-budget' && {
+                DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS:
+                  scenario === 'earlier-recovers-later-extends' ? '1,1,1,1,1' : '1,3,3,3,3',
+              }),
               PLAYWRIGHT_SERIAL_SCENARIO: scenario,
               PLAYWRIGHT_OUTPUT_DIR: `./test-results-serial-atr-${scenario}`,
               ADD_DUPLICATE_PLAYWRIGHT_PROJECT: scenario === 'two-projects' ? '1' : '',
@@ -825,6 +829,36 @@ versions.forEach((version) => {
             assert.strictEqual(stickyMatching.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined).length, 1)
             assert.strictEqual(stickyMatching.at(-1).meta[TEST_FINAL_STATUS], 'fail')
             assert.strictEqual(stickyMatching.at(-1).meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
+          }, collectionOptions)
+        const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
+        assert.strictEqual(exitCode, 1)
+      })
+
+      conditionalRetryTest('preserves shared sticky regex state across project retry rules', async (receiver, run) => {
+        receiver.setSettings({ flaky_test_retries_enabled: true })
+        const proc = run(
+          './node_modules/.bin/playwright test -c ci-visibility/playwright-conditional-retries/shared-sticky.config.js',
+          {
+            cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '2',
+              PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+            },
+          }
+        )
+        const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+          proc, ({ url }) => url === '/api/v2/citestcycle', payloads => {
+            const tests = payloads.flatMap(({ payload }) => payload.events)
+              .filter(event => event.type === 'test').map(event => event.content)
+
+            // The first rule matches and advances the shared sticky regex, so the second rule does not match.
+            assert.strictEqual(tests.length, 2)
+            assert.strictEqual(tests[0].meta[TEST_RETRY_REASON], undefined)
+            assert.strictEqual(tests[1].meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.ext)
+            assert.strictEqual(tests.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined).length, 1)
+            assert.strictEqual(tests[1].meta[TEST_FINAL_STATUS], 'fail')
+            assert.strictEqual(tests[1].meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
           }, collectionOptions)
         const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
         assert.strictEqual(exitCode, 1)

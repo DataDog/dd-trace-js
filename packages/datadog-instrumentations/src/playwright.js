@@ -741,6 +741,7 @@ function getTestByTestId (dispatcher, testId) {
  */
 function computePlaywrightRetries (entries, errors) {
   let max = 0
+  let retryConditions
   for (const entry of entries) {
     if (!entry.condition) {
       if (entry.count > max) max = entry.count
@@ -748,8 +749,16 @@ function computePlaywrightRetries (entries, errors) {
     }
     if (errors) {
       const { condition } = entry
-      const retryCondition = condition.global || condition.sticky ? new RegExp(condition) : condition
-      if (condition.sticky) retryCondition.lastIndex = condition.lastIndex
+      let retryCondition = condition
+      if (condition.global || condition.sticky) {
+        retryConditions ??= new Map()
+        retryCondition = retryConditions.get(condition)
+        if (!retryCondition) {
+          retryCondition = new RegExp(condition)
+          retryCondition.lastIndex = condition.lastIndex
+          retryConditions.set(condition, retryCondition)
+        }
+      }
       for (const error of errors) {
         if (retryCondition.global) retryCondition.lastIndex = 0
         if (retryCondition.test(error?.message ?? '')) {
@@ -1495,17 +1504,15 @@ function onDispatcherCreateWorker (dispatcher, worker) {
     }
 
     const isSerial = isSerialTest(test)
-    // Playwright 1.66+ propagates a failing serial sibling's retry count to the whole serial suite,
-    // so a passing earlier test with a 0 dynamic ATR budget can still be re-executed by a later sibling.
-    const serialRetryLimit = isSerial && Array.isArray(test._retries) &&
+    // A later serial sibling can add its dynamic ATR budget to its first actual retry index.
+    // Keep the candidate final status pending until another execution arrives or the run ends.
+    const deferSerialDynamicAtr = isSerial && Array.isArray(test._retries) &&
       isDynamicAtrEnabled && isFlakyTestRetriesEnabled && hasAutomaticRetries(test, projects)
-      ? Math.max(test.retries, getTestProject(projects, test)?.retries ?? 0)
-      : test.retries
-    const retryTestId = !isEfdManagedTest && !test._ddIsAttemptToFix && serialRetryLimit > 0
+    const retryTestId = !isEfdManagedTest && !test._ddIsAttemptToFix && (deferSerialDynamicAtr || test.retries > 0)
       ? test.id
       : undefined
     const deferFinalStatus = retryTestId !== undefined &&
-      (!isFinalExecution || (isSerial && test.results.length <= serialRetryLimit))
+      (!isFinalExecution || deferSerialDynamicAtr || (isSerial && test.results.length <= test.retries))
 
     const ddProperties = {
       _ddAssignedProperties: test._ddAssignedProperties,
