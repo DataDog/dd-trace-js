@@ -9,7 +9,7 @@ const { createRequire } = require('node:module')
 const os = require('node:os')
 const pathModule = require('node:path')
 
-const { describe, it } = require('mocha')
+const { before, describe, it } = require('mocha')
 const semver = require('semver')
 
 const versionsPackageJson = require('../../packages/dd-trace/test/plugins/versions/package.json')
@@ -120,6 +120,32 @@ esbuildVersions.forEach((version) => {
     it('handles instrumentations where the patching function is a property of the hook', () => {
       execSync('node ./build-and-test-openai.js', {
         timeout,
+      })
+    })
+
+    describe('conditional exports from a file', () => {
+      const output = 'conditional-exports-out.mjs'
+
+      before(async () => {
+        const fixtureRequire = createRequire(resolve('package.json'))
+        const esbuild = fixtureRequire('esbuild')
+        const ddPlugin = require('../../esbuild')
+        await esbuild.build({
+          entryPoints: [resolve('conditional-exports.mjs')],
+          bundle: true,
+          format: 'esm',
+          platform: 'node',
+          plugins: [ddPlugin],
+          outfile: resolve(output),
+        })
+      })
+
+      it('shares the hooked class across static and dynamic imports', () => {
+        execSync(`node ${output} hooked`, { timeout })
+      })
+
+      it('preserves class identity for an unhooked file', () => {
+        execSync(`node ${output} unhooked`, { timeout })
       })
     })
 
