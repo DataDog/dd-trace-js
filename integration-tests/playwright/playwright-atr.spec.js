@@ -373,7 +373,7 @@ versions.forEach((version) => {
         })
       }
 
-      for (const retryMode of ['disabled', 'suite-zero', 'flat-zero']) {
+      for (const retryMode of ['disabled', 'suite-zero', 'flat-zero', 'skipped-sibling']) {
         modernRetryTest(`exports serial tests before session end with ${retryMode} retries`, async (receiver, run) => {
           receiver.setSettings({ flaky_test_retries_enabled: retryMode !== 'disabled' })
           receiver.setInfoResponse({ traceReceived: false })
@@ -387,7 +387,8 @@ versions.forEach((version) => {
               ...getCiVisAgentlessConfig(receiver.port),
               TEST_DIR: './ci-visibility/playwright-serial-no-retries',
               TRACE_RECEIVED_URL: `http://localhost:${receiver.port}/info`,
-              PLAYWRIGHT_SUITE_RETRIES: retryMode === 'suite-zero' ? '0' : '',
+              PLAYWRIGHT_SUITE_RETRIES: retryMode === 'suite-zero' || retryMode === 'skipped-sibling' ? '0' : '',
+              PLAYWRIGHT_SKIPPED_SIBLING_RETRIES: retryMode === 'skipped-sibling' ? '1' : '',
               DD_CIVISIBILITY_FLAKY_RETRY_COUNT: retryMode === 'flat-zero' ? '0' : '1',
               DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: String(retryMode !== 'flat-zero'),
               DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,1,1,1,1',
@@ -398,8 +399,13 @@ versions.forEach((version) => {
             proc, ({ url }) => url === '/api/v2/citestcycle', payloads => {
               const tests = payloads.flatMap(({ payload }) => payload.events)
                 .filter(event => event.type === 'test').map(event => event.content)
-              assert.strictEqual(tests.length, 2)
-              assert.ok(tests.every(test => test.meta[TEST_FINAL_STATUS] === 'pass'))
+              const executedTests = tests.filter(test => test.meta[TEST_STATUS] !== 'skip')
+              assert.strictEqual(executedTests.length, 2)
+              assert.ok(executedTests.every(test => test.meta[TEST_FINAL_STATUS] === 'pass'))
+              if (retryMode === 'skipped-sibling') {
+                const skippedTests = tests.filter(test => test.meta[TEST_STATUS] === 'skip')
+                assert.strictEqual(skippedTests.length, 1)
+              }
             }, collectionOptions)
           const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise, traceReceived])
           assert.strictEqual(exitCode, 0)

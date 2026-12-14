@@ -134,6 +134,7 @@ let recordedTestOptimizationExecutions = new Set()
 let testsReportedInGenerateSummary = new Set()
 let reportedTestExecutions = new WeakMap()
 let managedTestExecutionRetry = new WeakMap()
+let serialGroupRetryInfoBySuite = new WeakMap()
 let hasTestsAssignedToShard = false
 let hasTestsBeforeSharding = false
 const newTestsWithDynamicNames = new Set()
@@ -609,6 +610,11 @@ function setTestRetries (test, retries) {
   if (Array.isArray(test._retries)) {
     test._retries = [{ count: retries }]
   }
+  const outermostSerialSuite = getOutermostSerialSuite(test)
+  const cached = outermostSerialSuite && serialGroupRetryInfoBySuite.get(outermostSerialSuite)
+  if (cached && retries > cached.maxRetries) {
+    cached.maxRetries = retries
+  }
 }
 
 /**
@@ -862,10 +868,15 @@ function getSerialGroupRetryInfo (test, projects) {
   if (!outermostSerialSuite || !Array.isArray(test._retries) || typeof outermostSerialSuite.allTests !== 'function') {
     return { canExtendDynamically: false, maxRetries: test.retries }
   }
+  const cached = serialGroupRetryInfoBySuite.get(outermostSerialSuite)
+  if (cached) {
+    return cached
+  }
   let canExtendDynamically = false
-  let maxRetries = test.retries
+  let maxRetries = 0
   for (const sibling of outermostSerialSuite.allTests()) {
-    if ((sibling._ddIsDisabled && !sibling._ddIsAttemptToFix) ||
+    if ((sibling._ddInitialExpectedStatus ?? sibling.expectedStatus) === 'skipped' ||
+        (sibling._ddIsDisabled && !sibling._ddIsAttemptToFix) ||
         sibling._ddIsAttemptToFix ||
         isTestEfdManaged(sibling)) {
       continue
@@ -882,7 +893,9 @@ function getSerialGroupRetryInfo (test, projects) {
       }
     }
   }
-  return { canExtendDynamically, maxRetries }
+  const info = { canExtendDynamically, maxRetries }
+  serialGroupRetryInfoBySuite.set(outermostSerialSuite, info)
+  return info
 }
 
 /**
@@ -1676,6 +1689,7 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
     testsToTestStatuses.clear()
     reportedTestExecutions = new WeakMap()
     managedTestExecutionRetry = new WeakMap()
+    serialGroupRetryInfoBySuite = new WeakMap()
     dynamicAtrRetryCountByTestKey.clear()
     automaticRetryProjects.clear()
     reporterError = undefined
