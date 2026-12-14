@@ -41,8 +41,8 @@ for (const nextVersion of ['15.5.0', 'latest']) {
         path.join(sandboxCwd(), 'node_modules/ioredis'),
         { recursive: true }
       )
-      execSync('npm exec -- tsc --project tsconfig.json', { cwd: applicationDirectory, stdio: 'inherit' })
-      execSync('npm exec -- next build --turbopack', { cwd: applicationDirectory, stdio: 'inherit' })
+      execSync('npm exec --no -- tsc --project tsconfig.json', { cwd: applicationDirectory, stdio: 'inherit' })
+      execSync('npm exec --no -- next build --turbopack', { cwd: applicationDirectory, stdio: 'inherit' })
     })
 
     beforeEach(async () => {

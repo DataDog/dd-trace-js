@@ -1,8 +1,11 @@
 'use strict'
+const { storage } = require('../../../datadog-core')
 const { DsmPathwayCodec, getSizeOrZero, PATHWAY_FIELD_BYTES } = require('../../../dd-trace/src/datastreams')
 const log = require('../../../dd-trace/src/log')
 const { exceedsUtf8ByteLimit } = require('../../../dd-trace/src/util')
 const BaseAwsSdkPlugin = require('../base')
+
+const legacyStorage = storage('legacy')
 
 function recordDataAsString (data) {
   return Buffer.isBuffer(data) ? data.toString('utf8') : Buffer.from(data).toString('utf8')
@@ -100,7 +103,10 @@ class Kinesis extends BaseAwsSdkPlugin {
         // streamName rides the async store on the callback path; the promise path has no
         // such link, so fall back to the iterator the producer returned.
         const streamName = store?.streamName ?? this.#shardIteratorStreams.get(request.params.ShardIterator)
-        this.responseExtractDSMContext(request.operation, request.params, response, span || null, { streamName })
+        return this.responseExtractDSMContext(request.operation, request.params, response, span ?? null, {
+          streamName,
+          store,
+        })
       }
     }
 
@@ -182,10 +188,23 @@ class Kinesis extends BaseAwsSdkPlugin {
     if (!response || !response.Records || !response.Records[0]) return
 
     const record = response.Records[0]
+    if (record.Data == null) return
+
+    let decodedData
+    try {
+      const stringData = recordDataAsString(record.Data)
+      if (stringData[0] !== '{') {
+        return
+      }
+      decodedData = JSON.parse(stringData)
+    } catch {
+      // Non-JSON record: carries no injected trace context.
+      return
+    }
+
+    if (!decodedData) return
 
     try {
-      const decodedData = JSON.parse(recordDataAsString(record.Data))
-
       return {
         maybeChildOf: this.tracer.extract('text_map', decodedData._datadog),
         parsedAttributes: decodedData._datadog,
@@ -196,7 +215,7 @@ class Kinesis extends BaseAwsSdkPlugin {
   }
 
   responseExtractDSMContext (operation, params, response, span, kwargs = {}) {
-    const { streamName } = kwargs
+    const { streamName, store } = kwargs
     if (
       !this.config.dsmEnabled ||
       operation !== 'getRecords' ||
@@ -204,28 +223,33 @@ class Kinesis extends BaseAwsSdkPlugin {
       !response.Records ||
       !response.Records[0]
     ) {
-      return
+      return store
     }
 
+    const isBatch = response.Records.length > 1
     // Only attribute payloadSize to the span when there is a single record.
-    span = response.Records.length > 1 ? null : span
+    span = isBatch ? null : span
 
     const tags = streamName
       ? ['direction:in', `topic:${streamName}`, 'type:kinesis']
       : ['direction:in', 'type:kinesis']
 
-    for (const record of response.Records) {
-      let parsedAttributes
-      try {
-        parsedAttributes = JSON.parse(recordDataAsString(record.Data))
-      } catch {
-        // Non-JSON record: it carries no context, so the checkpoint below starts a new pathway.
+    return this.withResponseStore(store, () => {
+      for (const record of response.Records) {
+        let parsedAttributes
+        try {
+          parsedAttributes = JSON.parse(recordDataAsString(record.Data))
+        } catch {
+          // Non-JSON record: it carries no context, so the checkpoint below starts a new pathway.
+        }
+
+        const payloadSize = getSizeOrZero(record.Data)
+        this.tracer.decodeDataStreamsContext(parsedAttributes?._datadog)
+        this.tracer.setCheckpoint(tags, span, payloadSize)
       }
 
-      const payloadSize = getSizeOrZero(record.Data)
-      this.tracer.decodeDataStreamsContext(parsedAttributes?._datadog)
-      this.tracer.setCheckpoint(tags, span, payloadSize)
-    }
+      return isBatch ? store : legacyStorage.getStore()
+    })
   }
 
   // AWS-SDK base64-encodes kinesis payloads but also accepts an already

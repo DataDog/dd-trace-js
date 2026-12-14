@@ -10,7 +10,7 @@ describe('OTLP Log Export', () => {
   let cwd
   const timeout = 10000
 
-  useSandbox(['@opentelemetry/api-logs', '@opentelemetry/api'])
+  useSandbox(['@opentelemetry/api-logs', '@opentelemetry/api', 'winston'])
 
   before(async () => {
     cwd = sandboxCwd()
@@ -85,5 +85,44 @@ describe('OTLP Log Export', () => {
     })
 
     assert.strictEqual(payload.resourceLogs[0].scopeLogs[0].logRecords.length, 2)
+  })
+
+  it('should keep log injection in native logger output without adding dd attributes to OTLP records', async () => {
+    const received = []
+    const onExport = received.push.bind(received)
+    let stdout = ''
+    agent.on('otlp-logs', onExport)
+    try {
+      await spawnProcAndExpectExit(join(cwd, 'opentelemetry/otlp-logs-winston.js'), {
+        cwd,
+        env: {
+          DD_TRACE_AGENT_PORT: agent.port,
+          DD_LOGS_OTEL_ENABLED: 'true',
+          DD_LOGS_INJECTION: 'true',
+          OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: 'http/json',
+          OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: `http://127.0.0.1:${agent.port}/v1/logs`,
+          OTEL_BSP_MAX_EXPORT_BATCH_SIZE: '1',
+        },
+      }, data => { stdout += data }, undefined, timeout)
+    } finally {
+      agent.off('otlp-logs', onExport)
+    }
+
+    const winstonLine = stdout.split('\n').find(line => line.includes('winston message'))
+    assert.ok(winstonLine, 'Expected the winston line on stdout')
+    const { dd } = JSON.parse(winstonLine)
+    assert.match(dd.trace_id, /^[0-9a-f]{32}$/)
+    assert.match(dd.span_id, /^\d+$/)
+
+    // Native logger output is never bridged to OTLP: only the OTel Logs API record is exported,
+    // and it carries the trace context in its own fields, not as dd.* attributes.
+    const logRecords = received.flatMap(({ payload }) =>
+      payload.resourceLogs.flatMap(({ scopeLogs }) => scopeLogs.flatMap(({ logRecords }) => logRecords))
+    )
+    assert.strictEqual(logRecords.length, 1)
+    const [record] = logRecords
+    assert.deepStrictEqual(record.body, { stringValue: 'otel message' })
+    assert.strictEqual(Buffer.from(record.traceId.data).toString('hex'), dd.trace_id)
+    assert.ok(!record.attributes?.some(({ key }) => key.startsWith('dd.')), 'Expected no dd.* attributes')
   })
 })

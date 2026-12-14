@@ -69,7 +69,7 @@ describe('SpanProcessor', () => {
       sample: sinon.stub(),
     }
     config = {
-      flushMinSpans: 3,
+      flush: { DD_TRACE_PARTIAL_FLUSH_MIN_SPANS: 3 },
       stats: {
         DD_TRACE_STATS_COMPUTATION_ENABLED: false,
       },
@@ -279,12 +279,13 @@ describe('SpanProcessor', () => {
 
   it('should configure span sampler correctly', () => {
     const config = {
+      flush: { DD_TRACE_PARTIAL_FLUSH_MIN_SPANS: 3 },
       stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false },
       appsec: {},
       tracing: {},
-      sampler: {
-        sampleRate: 0,
-        spanSamplingRules: [
+      sampling: {
+        DD_TRACE_SAMPLE_RATE: 0,
+        DD_SPAN_SAMPLING_RULES: [
           {
             service: 'foo',
             name: 'bar',
@@ -298,12 +299,13 @@ describe('SpanProcessor', () => {
     const processor = new SpanProcessor(exporter, prioritySampler, config)
     processor.process(finishedSpan)
 
-    sinon.assert.calledWith(SpanSampler, config.sampler)
+    sinon.assert.calledWith(SpanSampler, config.sampling)
   })
 
   it('should erase the trace and stop execution when tracing=false', () => {
     const config = {
       DD_TRACE_ENABLED: false,
+      flush: { DD_TRACE_PARTIAL_FLUSH_MIN_SPANS: 3 },
       stats: {
         DD_TRACE_STATS_COMPUTATION_ENABLED: false,
       },
@@ -326,7 +328,7 @@ describe('SpanProcessor', () => {
   })
 
   it('should call spanFormat every time a partial flush is triggered', () => {
-    config.flushMinSpans = 1
+    config.flush.DD_TRACE_PARTIAL_FLUSH_MIN_SPANS = 1
     const processor = new SpanProcessor(exporter, prioritySampler, config)
     trace.started = [activeSpan, finishedSpan]
     trace.finished = [finishedSpan]
@@ -341,7 +343,7 @@ describe('SpanProcessor', () => {
   })
 
   it('should add span tags to first span in a chunk', () => {
-    config.flushMinSpans = 2
+    config.flush.DD_TRACE_PARTIAL_FLUSH_MIN_SPANS = 2
     config.DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED = true
     const processor = new SpanProcessor(exporter, prioritySampler, config)
     trace.started = [activeSpan, finishedSpan, finishedSpan, finishedSpan, finishedSpan]
@@ -372,7 +374,7 @@ describe('SpanProcessor', () => {
   })
 
   it('should add the native export marker to the first span of each chunk', () => {
-    config.flushMinSpans = 2
+    config.flush.DD_TRACE_PARTIAL_FLUSH_MIN_SPANS = 2
     const processor = new SpanProcessor(exporter, prioritySampler, config)
     trace.started = [activeSpan, finishedSpan, finishedSpan]
     trace.finished = [finishedSpan, finishedSpan]
@@ -390,7 +392,7 @@ describe('SpanProcessor', () => {
   })
 
   it('should not let a span tag override the native export marker', () => {
-    config.flushMinSpans = 1
+    config.flush.DD_TRACE_PARTIAL_FLUSH_MIN_SPANS = 1
     const processor = new SpanProcessor(exporter, prioritySampler, config)
     const formattedSpan = { meta: { [SDK_OTLP_EXPORT_KEY]: 'true' } }
     spanFormat.returns(formattedSpan)
@@ -402,7 +404,7 @@ describe('SpanProcessor', () => {
   })
 
   it('should not add the native export marker when traces are exported over OTLP', () => {
-    config.flushMinSpans = 1
+    config.flush.DD_TRACE_PARTIAL_FLUSH_MIN_SPANS = 1
     config.OTEL_TRACES_EXPORTER = 'otlp'
     const processor = new SpanProcessor(exporter, prioritySampler, config)
     trace.started = [finishedSpan]
@@ -414,7 +416,7 @@ describe('SpanProcessor', () => {
   })
 
   it('should add the native export marker when a native transport overrides OTLP', () => {
-    config.flushMinSpans = 1
+    config.flush.DD_TRACE_PARTIAL_FLUSH_MIN_SPANS = 1
     config.OTEL_TRACES_EXPORTER = 'otlp'
     config.tracing.DD_TRACE_EXPERIMENTAL_EXPORTER = 'electron'
     const processor = new SpanProcessor(exporter, prioritySampler, config)
@@ -480,7 +482,7 @@ describe('SpanProcessor', () => {
 
   it('should add APM disabled marker to every span in a chunk when APM tracing is disabled', () => {
     config.apmTracingEnabled = false
-    config.flushMinSpans = 2
+    config.flush.DD_TRACE_PARTIAL_FLUSH_MIN_SPANS = 2
     const processor = new SpanProcessor(exporter, prioritySampler, config)
     const firstFormatted = { meta: {}, metrics: {} }
     const secondFormatted = { meta: {}, metrics: {} }
@@ -556,7 +558,7 @@ describe('SpanProcessor', () => {
     it('applies the OTel HTTP rename to the exported span', () => {
       spanFormat.returns(formattedHttpSpan())
       const otelConfig = {
-        flushMinSpans: 3,
+        flush: { DD_TRACE_PARTIAL_FLUSH_MIN_SPANS: 3 },
         stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false },
         appsec: {},
         tracing: {},
@@ -581,7 +583,7 @@ describe('SpanProcessor', () => {
       formattedSpan.meta['_dd.otel.instrumentation_http_resource'] = 'PROPFIND /u'
       spanFormat.returns(formattedSpan)
       const otelConfig = {
-        flushMinSpans: 3,
+        flush: { DD_TRACE_PARTIAL_FLUSH_MIN_SPANS: 3 },
         stats: { DD_TRACE_STATS_COMPUTATION_ENABLED: false },
         appsec: {},
         tracing: {},
@@ -605,6 +607,56 @@ describe('SpanProcessor', () => {
       assert.deepStrictEqual(statsView, { resource: 'HTTP', method: '_OTHER', statusCode: 200, endpoint: '/u' })
     })
   })
+})
+
+describe('v0.6 stats service entries', () => {
+  before(() => require('../src/process-tags').initialize())
+
+  for (const flushMinSpans of [1, 1000]) {
+    it(`counts service entries with a partial-flush threshold of ${flushMinSpans}`, () => {
+      const config = getConfigFresh({ service: 'web', stats: true })
+      config.flushMinSpans = flushMinSpans
+      const tracer = new Tracer(config)
+      const exportTrace = sinon.stub(tracer._exporter, 'export')
+      const stats = tracer._processor._stats
+      clearInterval(stats.timer)
+      const exportStats = sinon.stub(stats.exporter, 'export')
+
+      const remoteParent = tracer.extract('http_headers', {
+        'x-datadog-trace-id': '1234',
+        'x-datadog-parent-id': '5678',
+        'x-datadog-sampling-priority': '1',
+      })
+      tracer.startSpan('remote', { childOf: remoteParent }).finish()
+      tracer.startSpan('remote-measured', { childOf: remoteParent, tags: { [MEASURED]: 1 } }).finish()
+
+      const root = tracer.startSpan('root')
+      tracer.startSpan('cross-service', { childOf: root, tags: { service: 'db' } }).finish()
+      tracer.startSpan('cross-service-measured', { childOf: root, tags: { service: 'db', [MEASURED]: 1 } }).finish()
+      tracer.startSpan('same-service', { childOf: root }).finish()
+      tracer.startSpan('same-service-measured', { childOf: root, tags: { [MEASURED]: 1 } }).finish()
+      root.finish()
+      tracer.startSpan('late-same-service', { childOf: root }).finish()
+      tracer.startSpan('late-cross-service', { childOf: root, tags: { service: 'db' } }).finish()
+
+      stats.forceFlush()
+      const rows = exportStats.firstCall.args[0].Stats.flatMap(bucket => bucket.Stats)
+      assert.deepStrictEqual(rows.map(row => [row.Name, row.Hits, row.TopLevelHits]).sort(), [
+        ['cross-service', 1, 1],
+        ['cross-service-measured', 1, 1],
+        ['late-cross-service', 1, 1],
+        ['remote', 1, 1],
+        ['remote-measured', 1, 1],
+        ['root', 1, 1],
+        ['same-service-measured', 1, 0],
+      ])
+
+      const marked = exportTrace.args.flatMap(([batch]) => batch)
+        .filter(span => span.metrics[TOP_LEVEL_KEY])
+        .map(span => span.name)
+      assert.deepStrictEqual(marked, ['root'])
+    })
+  }
 })
 
 describe('OTLP span metrics service entries', () => {
@@ -643,7 +695,7 @@ describe('OTLP span metrics service entries', () => {
 
   for (const flushMinSpans of [1, 1000]) {
     it(`takes service names at child finish with a partial-flush threshold of ${flushMinSpans}`, () => {
-      config.flushMinSpans = flushMinSpans
+      config.flush.DD_TRACE_PARTIAL_FLUSH_MIN_SPANS = flushMinSpans
       const root = tracer.startSpan('root', { tags: { service: 'initial' } })
       tracer.startSpan('early-entry', { childOf: root }).finish()
       tracer.startSpan('early-internal', { childOf: root, tags: { service: 'initial' } }).finish()
@@ -697,7 +749,7 @@ describe('OTLP span metrics service entries', () => {
 
   it('preserves the snapshot when a partial flush is requested on finish', async () => {
     const SpanProcessor = require('../src/span_processor')
-    config.flushMinSpans = 1000
+    config.flush.DD_TRACE_PARTIAL_FLUSH_MIN_SPANS = 1000
     const root = tracer.startSpan('root', { tags: { service: 'initial' } })
     const entry = tracer.startSpan('entry', { childOf: root })
     SpanProcessor.requestPartialFlushOnFinish(entry)
@@ -710,8 +762,10 @@ describe('OTLP span metrics service entries', () => {
   })
 
   it('retains the service of a discarded parent when the trace is later kept', () => {
-    config.flushMinSpans = 1
-    tracer._prioritySampler.configure(config.env, { rules: [{ sampleRate: 0, discard: true }] })
+    config.flush.DD_TRACE_PARTIAL_FLUSH_MIN_SPANS = 1
+    tracer._prioritySampler.configure(config.env, {
+      DD_TRACE_SAMPLING_RULES: [{ sampleRate: 0, discard: true }],
+    })
     const root = tracer.startSpan('root')
     const internal = tracer.startSpan('internal', { childOf: root })
     const entry = tracer.startSpan('entry', { childOf: root, tags: { service: 'db' } })

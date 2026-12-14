@@ -21,6 +21,7 @@ const {
 } = require('../../dd-trace/src/ci-visibility/test-video')
 
 const {
+  assignSessionRequestErrorTags,
   finishAllTraceSpans,
   getTestSuiteCommonTags,
   getTestSuitePath,
@@ -100,11 +101,16 @@ function isPlaywrightFailureVideo (attachment) {
 
 class PlaywrightPlugin extends CiPlugin {
   static id = 'playwright'
+  static testManagementModule = 'playwright'
 
   #isFinalizingAfterError = false
   #finishPendingTestFinishes
   #pendingTestFinishCallbacks = new Map()
   #pendingRetryTestFinishes = new Map()
+  #cachedRootDir
+  #suitePathByAbsolutePath = new Map()
+  #cachedRepositoryRoot
+  #sourcePathByAbsolutePath = new Map()
 
   constructor (...args) {
     super(...args)
@@ -258,10 +264,14 @@ class PlaywrightPlugin extends CiPlugin {
       }
 
       if (this.pendingTestFinishes > 0) {
-        this.#finishPendingTestFinishes = () => this.tracer._exporter.flush(onDone)
+        this.#finishPendingTestFinishes = () => {
+          this.#clearPathCaches()
+          this.tracer._exporter.flush(onDone)
+        }
         finishSession(noop)
       } else {
         finishSession(onDone)
+        this.#clearPathCaches()
       }
     })
 
@@ -335,74 +345,96 @@ class PlaywrightPlugin extends CiPlugin {
     })
 
     this.addSub('ci:playwright:worker:report', ({ traces, takeFailureMedia }) => {
-      const formattedTraces = []
+      const formattedTraces = new Array(traces.length)
       let formattedTestSpan
+      const pluginId = this.constructor.id
+      const frameworkVersion = this.frameworkVersion
+      const rootDir = this.rootDir
+      const repositoryRoot = this.repositoryRoot
+      let sessionId
+      let moduleId
+      let sessionTags
+      let telemetry
+      let hasLoadedSessionContext = false
 
-      for (const trace of traces) {
-        const formattedTrace = []
-        for (const span of trace) {
+      for (let t = 0; t < traces.length; t++) {
+        const trace = traces[t]
+        const formattedTrace = new Array(trace.length)
+        for (let s = 0; s < trace.length; s++) {
+          const span = trace[s]
           const formattedSpan = {
             ...span,
             span_id: id(span.span_id),
             trace_id: id(span.trace_id),
             parent_id: id(span.parent_id),
           }
-          if (span.meta[TEST_IS_NEW] === 'true' && DYNAMIC_NAME_RE.test(span.meta[TEST_NAME] || '')) {
-            formattedSpan.meta[TEST_HAS_DYNAMIC_NAME] = 'true'
+          const meta = formattedSpan.meta
+          if (meta[TEST_IS_NEW] === 'true' && DYNAMIC_NAME_RE.test(meta[TEST_NAME] || '')) {
+            meta[TEST_HAS_DYNAMIC_NAME] = 'true'
           }
           if (span.name === 'playwright.test') {
             formattedTestSpan = formattedSpan
-            this._applyCoordinatorRepositoryMetadata(formattedSpan.meta)
+            this._applyCoordinatorRepositoryMetadata(meta)
             // TODO: remove this comment
             // TODO: Let's pass rootDir, repositoryRoot, command, session id and module id as env vars
             // so we don't need this re-serialization logic. This can be passed just once, since they're unique
             // for a test session. They can be passed the same way `DD_PLAYWRIGHT_WORKER` is passed.
-            formattedSpan.meta[TEST_SESSION_ID] = this.testSessionSpan.context().toTraceId()
-            formattedSpan.meta[TEST_MODULE_ID] = this.testModuleSpan.context().toSpanId()
-            Object.assign(formattedSpan.meta, this.getSessionRequestErrorTags())
-            formattedSpan.meta[TEST_FRAMEWORK_VERSION] = this.frameworkVersion
-            formattedSpan.meta[TEST_MODULE] = this.constructor.id
+            if (!hasLoadedSessionContext) {
+              const sessionContext = this.testSessionSpan.context()
+              sessionId = sessionContext.toTraceId()
+              moduleId = this.testModuleSpan.context().toSpanId()
+              sessionTags = sessionContext.getTags?.()
+              telemetry = this.telemetry
+              hasLoadedSessionContext = true
+            }
+            meta[TEST_SESSION_ID] = sessionId
+            meta[TEST_MODULE_ID] = moduleId
+            assignSessionRequestErrorTags(meta, sessionTags)
+            meta[TEST_FRAMEWORK_VERSION] = frameworkVersion
+            meta[TEST_MODULE] = pluginId
             // MISSING _trace.startTime and _trace.ticks - because by now the suite is already serialized
-            const testSuite = this._testSuiteSpansByTestSuiteAbsolutePath.get(
-              formattedSpan.meta.test_suite_absolute_path
-            )
+            const suiteAbsolutePath = meta.test_suite_absolute_path
+            const testSuite = this._testSuiteSpansByTestSuiteAbsolutePath.get(suiteAbsolutePath)
             if (testSuite) {
-              formattedSpan.meta[TEST_SUITE_ID] = testSuite.context().toSpanId()
+              meta[TEST_SUITE_ID] = testSuite.context().toSpanId()
             }
             // test_suite_absolute_path is just a hack because in the worker we don't have rootDir and repositoryRoot
             // but if we pass those the same way we pass `DD_PLAYWRIGHT_WORKER` this is not necessary
-            const testSuitePath = getTestSuitePath(formattedSpan.meta.test_suite_absolute_path, this.rootDir)
-            const testSourceAbsolutePath = formattedSpan.meta.test_source_absolute_path ||
-              formattedSpan.meta.test_suite_absolute_path
-            const testSourceFile = getTestSuitePath(testSourceAbsolutePath, this.repositoryRoot)
+            const testSuitePath = this.#getCachedRelativePath(suiteAbsolutePath, rootDir, true)
+            const testSourceAbsolutePath = meta.test_source_absolute_path || suiteAbsolutePath
+            const testSourceFile = testSourceAbsolutePath === suiteAbsolutePath && repositoryRoot === rootDir
+              ? testSuitePath
+              : this.#getCachedRelativePath(testSourceAbsolutePath, repositoryRoot, false)
             // we need to rewrite this because this.rootDir and this.repositoryRoot are not available in the worker
-            formattedSpan.meta[TEST_SUITE] = testSuitePath
-            formattedSpan.meta[TEST_SOURCE_FILE] = testSourceFile
-            const codeOwners = this.getCodeOwners(formattedSpan.meta)
+            meta[TEST_SUITE] = testSuitePath
+            meta[TEST_SOURCE_FILE] = testSourceFile
+            const codeOwners = this.getCodeOwners(meta)
             if (codeOwners) {
-              formattedSpan.meta[TEST_CODE_OWNERS] = codeOwners
+              meta[TEST_CODE_OWNERS] = codeOwners
             }
-            formattedSpan.resource = `${testSuitePath}.${formattedSpan.meta[TEST_NAME]}`
-            delete formattedSpan.meta.test_suite_absolute_path
-            delete formattedSpan.meta.test_source_absolute_path
-            this.telemetry.ciVisEvent(TELEMETRY_EVENT_CREATED, 'test', { hasCodeOwners: !!codeOwners })
-            this.telemetry.ciVisEvent(
+            formattedSpan.resource = `${testSuitePath}.${meta[TEST_NAME]}`
+            delete meta.test_suite_absolute_path
+            if (Object.hasOwn(meta, 'test_source_absolute_path')) {
+              delete meta.test_source_absolute_path
+            }
+            telemetry.ciVisEvent(TELEMETRY_EVENT_CREATED, 'test', { hasCodeOwners: !!codeOwners })
+            telemetry.ciVisEvent(
               TELEMETRY_EVENT_FINISHED,
               'test',
               {
                 hasCodeOwners: !!codeOwners,
-                isNew: formattedSpan.meta[TEST_IS_NEW] === 'true',
-                isRum: formattedSpan.meta[TEST_IS_RUM_ACTIVE] === 'true' || undefined,
+                isNew: meta[TEST_IS_NEW] === 'true',
+                isRum: meta[TEST_IS_RUM_ACTIVE] === 'true' || undefined,
                 browserDriver: 'playwright',
-                isQuarantined: formattedSpan.meta[TEST_MANAGEMENT_IS_QUARANTINED] === 'true',
-                isDisabled: formattedSpan.meta[TEST_MANAGEMENT_IS_DISABLED] === 'true',
-                isModified: formattedSpan.meta[TEST_IS_MODIFIED] === 'true',
+                isQuarantined: meta[TEST_MANAGEMENT_IS_QUARANTINED] === 'true',
+                isDisabled: meta[TEST_MANAGEMENT_IS_DISABLED] === 'true',
+                isModified: meta[TEST_IS_MODIFIED] === 'true',
               }
             )
           }
-          formattedTrace.push(formattedSpan)
+          formattedTrace[s] = formattedSpan
         }
-        formattedTraces.push(formattedTrace)
+        formattedTraces[t] = formattedTrace
       }
 
       const retryTestId = formattedTestSpan?.meta[RETRY_TEST_ID]
@@ -883,7 +915,47 @@ class PlaywrightPlugin extends CiPlugin {
     return true
   }
 
+  #clearPathCaches () {
+    this.#cachedRootDir = undefined
+    this.#suitePathByAbsolutePath.clear()
+    this.#cachedRepositoryRoot = undefined
+    this.#sourcePathByAbsolutePath.clear()
+  }
+
   // TODO: this runs both in worker and main process (main process: skipped tests that do not go through _runTest)
+  /**
+   * @param {string | undefined} absolutePath
+   * @param {string} root
+   * @param {boolean} isSuitePath
+   */
+  #getCachedRelativePath (absolutePath, root, isSuitePath) {
+    if (!absolutePath) {
+      return getTestSuitePath(absolutePath, root)
+    }
+
+    let cache
+    if (isSuitePath) {
+      if (this.#cachedRootDir !== root) {
+        this.#cachedRootDir = root
+        this.#suitePathByAbsolutePath.clear()
+      }
+      cache = this.#suitePathByAbsolutePath
+    } else {
+      if (this.#cachedRepositoryRoot !== root) {
+        this.#cachedRepositoryRoot = root
+        this.#sourcePathByAbsolutePath.clear()
+      }
+      cache = this.#sourcePathByAbsolutePath
+    }
+
+    let relativePath = cache.get(absolutePath)
+    if (relativePath === undefined) {
+      relativePath = getTestSuitePath(absolutePath, root)
+      cache.set(absolutePath, relativePath)
+    }
+    return relativePath
+  }
+
   startTestSpan (
     testName,
     testSuiteAbsolutePath,

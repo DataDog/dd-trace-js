@@ -10,6 +10,7 @@ const { promisify, inspect } = require('util')
 const msgpack = require('@msgpack/msgpack')
 
 const { sandboxCwd, useSandbox, FakeAgent, spawnProc, stopProc } = require('../helpers')
+const { BUN, BUN_CONFIG, withBun } = require('../helpers/bun')
 
 const exec = promisify(childProcess.exec)
 const retry = async fn => {
@@ -34,9 +35,11 @@ describe('esbuild support for IAST', () => {
 
     // Craft node_modules directory to ship native modules
     fs.mkdirSync(craftedNodeModulesDir)
-    await exec('npm init -y', { cwd: craftedNodeModulesDir })
-    await retry(() => exec('npm install @datadog/wasm-js-rewriter @datadog/native-iast-taint-tracking', {
+    fs.writeFileSync(path.join(craftedNodeModulesDir, 'package.json'), '{}\n')
+    const packages = '@datadog/wasm-js-rewriter @datadog/native-iast-taint-tracking'
+    await retry(() => exec(`"${BUN}" add ${packages} --config="${BUN_CONFIG}" --linker=hoisted --trust`, {
       cwd: craftedNodeModulesDir,
+      env: withBun(),
       timeout: 60_000,
     }))
   })
@@ -76,8 +79,9 @@ describe('esbuild support for IAST', () => {
     const applicationDir = path.join(cwd, 'appsec', appDirName)
 
     // Install app deps
-    await retry(() => exec('npm install', {
+    await retry(() => exec(`"${BUN}" install --config="${BUN_CONFIG}" --linker=hoisted --trust`, {
       cwd: applicationDir,
+      env: withBun(),
       timeout: 6e3,
     }))
 

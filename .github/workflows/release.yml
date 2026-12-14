@@ -203,6 +203,8 @@ jobs:
         with:
           registry-url: https://registry.npmjs.org
       - uses: ./.github/actions/install
+        with:
+          prepare-tracer-config: 'false'
       - id: pkg
         run: |
           content=$(tr '\n' ' ' < ./package.json)
@@ -231,6 +233,8 @@ jobs:
         with:
           registry-url: https://registry.npmjs.org
       - uses: ./.github/actions/install
+        with:
+          prepare-tracer-config: 'false'
       - id: pkg
         run: |
           content=$(tr '\n' ' ' < ./package.json)

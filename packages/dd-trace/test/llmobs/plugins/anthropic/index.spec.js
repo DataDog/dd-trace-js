@@ -426,6 +426,25 @@ describe('Plugin', () => {
     describe('web search', () => {
       const tools = [{ type: 'web_search_20250305', name: 'web_search', max_uses: 1 }]
 
+      // The search the provider ran is recorded as a server tool call and its result.
+      const WEB_SEARCH_TOOL_MESSAGES = [
+        {
+          role: 'assistant',
+          content: '',
+          tool_calls: [{
+            name: 'web_search',
+            arguments: { query: MOCK_STRING },
+            tool_id: MOCK_STRING,
+            type: 'server_tool_use',
+          }],
+        },
+        {
+          role: 'assistant',
+          content: '',
+          tool_results: [{ name: '', result: MOCK_STRING, tool_id: MOCK_STRING, type: 'tool_result' }],
+        },
+      ]
+
       /**
        * @param {object[]} apmSpans
        * @param {object[]} llmobsSpans
@@ -439,7 +458,9 @@ describe('Plugin', () => {
           modelName: 'claude-haiku-4-5-20251001',
           modelProvider: 'anthropic',
           inputMessages: [{ role: 'user', content }],
-          outputMessages: [{ role: 'assistant', content: MOCK_STRING }],
+          outputMessages: webSearchCount === undefined
+            ? [{ role: 'assistant', content: MOCK_STRING }]
+            : [...WEB_SEARCH_TOOL_MESSAGES, { role: 'assistant', content: MOCK_STRING }],
           metadata: { max_tokens: 1024 },
           metrics: {
             input_tokens: MOCK_NUMBER,
@@ -489,6 +510,68 @@ describe('Plugin', () => {
           content,
           webSearchCount: 1,
           tokens: { input_tokens: 18882, output_tokens: 120, total_tokens: 19002 },
+        })
+      })
+
+      // A search that code execution runs streams its whole input in content_block_start, with no input_json_delta.
+      it('records the arguments of a search that code execution runs (streaming)', async () => {
+        const content = 'Use code execution to call web_search for the latest Node.js LTS release, ' +
+          'then answer in one sentence.'
+        const stream = await client.messages.create({
+          model: 'claude-sonnet-5-5',
+          messages: [{ role: 'user', content }],
+          max_tokens: 2048,
+          tools: [{ type: 'web_search_20260209', name: 'web_search', max_uses: 2 }],
+          stream: true,
+        })
+
+        for await (const chunk of stream) {
+          assert.ok(chunk)
+        }
+
+        const toolCall = (name, args) => ({
+          role: 'assistant',
+          content: '',
+          tool_calls: [{ name, arguments: args, tool_id: MOCK_STRING, type: 'server_tool_use' }],
+        })
+        const toolResult = {
+          role: 'assistant',
+          content: '',
+          tool_results: [{ name: '', result: MOCK_STRING, tool_id: MOCK_STRING, type: 'tool_result' }],
+        }
+
+        const { apmSpans, llmobsSpans } = await getEvents()
+        assertLlmObsSpanEvent(llmobsSpans[0], {
+          span: apmSpans[0],
+          spanKind: 'llm',
+          name: 'anthropic.request',
+          modelName: 'claude-sonnet-5-5',
+          modelProvider: 'anthropic',
+          inputMessages: [{ role: 'user', content }],
+          outputMessages: [
+            // the model's own code_execution calls stream their code as input_json_delta
+            toolCall('code_execution', { code: MOCK_STRING }),
+            // the search the code runs: its query arrives only in content_block_start
+            toolCall('web_search', { query: 'latest Node.js LTS release' }),
+            toolResult,
+            toolResult,
+            toolCall('code_execution', { code: MOCK_STRING }),
+            toolResult,
+            { role: 'reasoning', content: '' },
+            { role: 'assistant', content: MOCK_STRING },
+          ],
+          metadata: { max_tokens: 2048 },
+          metrics: {
+            input_tokens: MOCK_NUMBER,
+            output_tokens: MOCK_NUMBER,
+            total_tokens: MOCK_NUMBER,
+            cache_write_input_tokens: MOCK_NUMBER,
+            cache_read_input_tokens: MOCK_NUMBER,
+            ephemeral_5m_input_tokens: MOCK_NUMBER,
+            ephemeral_1h_input_tokens: MOCK_NUMBER,
+            web_search_count: 1,
+          },
+          tags: { ml_app: 'test', integration: 'anthropic' },
         })
       })
 

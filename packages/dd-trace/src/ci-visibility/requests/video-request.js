@@ -1,10 +1,10 @@
 'use strict'
 
 const http = require('node:http')
-const https = require('node:https')
 
 const { storage } = require('../../../../datadog-core')
 const log = require('../../log')
+const { getHttpClient } = require('../../exporters/common/http-clients')
 const { markEndpointReached } = require('../../exporters/common/retry')
 const { getHttpsProxyAgent } = require('../../exporters/common/proxy')
 const { isLoopbackHost, parseUrl } = require('../../exporters/common/url')
@@ -43,7 +43,7 @@ function requestVideo (body, options, callback) {
   activeRequests++
   legacyStorage.run({ noop: true }, () => {
     const timeout = options.timeout || 2000
-    const client = requestOptions.protocol === 'https:' ? https : http
+    const client = getHttpClient(requestOptions.protocol)
     let finished = false
     let req = null
 

@@ -3514,6 +3514,7 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
 
         childProcess.on('exit', (exitCode) => {
           testAssertionsPromise.then(() => {
+            assert.deepStrictEqual(receiver.getTestManagementRequestModules(), isDisabling ? ['mocha'] : [])
             if (isDisabling) {
               assert.doesNotMatch(stdout, /I am running/)
               assert.match(stdout, /Disabled: 1 test skipped\./)

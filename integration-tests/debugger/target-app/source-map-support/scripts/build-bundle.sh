@@ -1,6 +1,9 @@
 #!/usr/bin/env sh
 
-npx esbuild integration-tests/debugger/target-app/source-map-support/typescript.ts \
+set -e
+
+./node_modules/.bin/bun x esbuild@0.28.2 \
+  integration-tests/debugger/target-app/source-map-support/typescript.ts \
   --bundle \
   --platform=node \
   --target=node22 \
@@ -10,4 +13,6 @@ npx esbuild integration-tests/debugger/target-app/source-map-support/typescript.
   --outfile=integration-tests/debugger/target-app/source-map-support/bundle.js
 
 # For testing that relative paths in the sources array also work
-sed -i '' 's/hello\/world.ts/hello\/.\/world.ts/g' integration-tests/debugger/target-app/source-map-support/bundle.js.map
+SOURCE_MAP=integration-tests/debugger/target-app/source-map-support/bundle.js.map
+sed 's/hello\/world.ts/hello\/.\/world.ts/g' "$SOURCE_MAP" > "$SOURCE_MAP.tmp"
+mv "$SOURCE_MAP.tmp" "$SOURCE_MAP"
