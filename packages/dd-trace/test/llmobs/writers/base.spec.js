@@ -50,8 +50,10 @@ describe('BaseLLMObsWriter', () => {
       endpoint: '/endpoint',
       intake: 'intake',
       config: {
-        agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
-        site: 'site.com',
+        agent: {
+          DD_SITE: 'site.com',
+          DD_TRACE_AGENT_URL: new URL('http://localhost:8126'),
+        },
         DD_API_KEY: 'test',
       },
     }

@@ -2103,6 +2103,7 @@
       {
         "implementation": "D",
         "type": "string",
+        "namespace": "resource",
         "configurationNames": [
           "service"
         ],
@@ -2129,6 +2130,7 @@
       {
         "implementation": "C",
         "type": "string",
+        "namespace": "agent",
         "default": "datadoghq.com",
         "transform": "toLowerCase",
         "configurationNames": [
@@ -3379,6 +3381,14 @@
         "implementation": "D",
         "type": "string",
         "default": null
+      }
+    ],
+    "DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "false",
+        "description": "Append a quantized request path to HTTP client span resource names, for example `GET /users/*`. OpenTelemetry HTTP semantics take precedence when active."
       }
     ],
     "DD_TRACE_HTTP_ENABLED": [

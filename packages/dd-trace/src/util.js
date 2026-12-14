@@ -131,16 +131,18 @@ function getSegment (string, separator, index, fallback) {
 
 /**
  * Return the path portion of a request target, dropping any query string and fragment.
- * The two scans avoid the array and substring a `split(/[?#]/)` allocates per call.
  *
  * @param {string} target
  */
 function stripQueryAndFragment (target) {
-  let cut = target.indexOf('?')
-  const fragment = target.indexOf('#')
-  if (cut === -1 || (fragment !== -1 && fragment < cut)) {
-    cut = fragment
+  let query = target.indexOf('?')
+  // For a long query, the fragment search only needs the prefix before it.
+  if (query !== -1 && target.length - query >= 64) {
+    target = target.slice(0, query)
+    query = -1
   }
+  const fragment = target.indexOf('#')
+  const cut = query === -1 || (fragment !== -1 && fragment < query) ? fragment : query
   return cut === -1 ? target : target.slice(0, cut)
 }
 

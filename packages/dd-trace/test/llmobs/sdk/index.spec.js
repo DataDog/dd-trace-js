@@ -280,7 +280,7 @@ describe('sdk', () => {
       const config = getConfigFresh({})
       config.DD_API_KEY = 'api-key'
       config.DD_APP_KEY = 'app-key'
-      config.service = 'service'
+      config.resource.DD_SERVICE = 'service'
       const llmobsModule = {
         enable: sinon.stub(),
         disable () {},
@@ -360,7 +360,7 @@ describe('sdk', () => {
       })
       config.DD_API_KEY = 'api-key'
       config.DD_APP_KEY = 'app-key'
-      config.service = 'service'
+      config.resource.DD_SERVICE = 'service'
 
       const enabledLLMObs = new LLMObsSDK(tracer._tracer, llmobsModule, config)
 

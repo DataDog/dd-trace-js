@@ -3,6 +3,8 @@
 const assert = require('node:assert/strict')
 const cp = require('node:child_process')
 const fs = require('node:fs')
+const http = require('node:http')
+const https = require('node:https')
 const { hostname: getHostname } = require('node:os')
 const zlib = require('node:zlib')
 const { inspect } = require('node:util')
@@ -23,6 +25,7 @@ const {
   FINAL_FLUSH_TIMEOUT,
 } = require('../../../src/ci-visibility/final-flush')
 const getConfig = require('../../../src/config')
+const { getHttpClient } = require('../../../src/exporters/common/http-clients')
 const { defaults } = require('../../../src/config/defaults')
 const ciVisibilityLog = require('../../../src/log')
 const telemetry = require('../../../src/telemetry')
@@ -89,6 +92,7 @@ class CiVisibilityExporter extends CiVisibilityExporterBase {
     const { url = DEFAULT_AGENT_URL, ...tracerConfig } = config
     super({
       agent: { DD_TRACE_AGENT_URL: url },
+      resource: {},
       tags: {},
       testOptimization: {},
       flush: { DD_TRACE_FLUSH_INTERVAL: defaults['flush.DD_TRACE_FLUSH_INTERVAL'] },
@@ -130,6 +134,15 @@ describe('CI Visibility Exporter', () => {
   afterEach(() => {
     getConfig().DD_API_KEY = originalApiKey
     sinon.restore()
+  })
+
+  describe('HTTP mocks', () => {
+    it('captures the HTTP clients for its requests when it starts', () => {
+      assert.ok(new CiVisibilityExporter({ url }))
+
+      assert.notStrictEqual(getHttpClient('http:'), http)
+      assert.notStrictEqual(getHttpClient('https:'), https)
+    })
   })
 
   describe('filterConfiguration', () => {
@@ -573,6 +586,7 @@ describe('CI Visibility Exporter', () => {
         const ciVisibilityExporter = new CiVisibilityExporter({
           url,
           testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true },
+          resource: {},
           tags: {
             'test.configuration.my_custom_config': 'my_custom_config_value',
           },
@@ -1092,6 +1106,7 @@ describe('CI Visibility Exporter', () => {
             DD_CIVISIBILITY_ITR_ENABLED: true,
             DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
           },
+          resource: {},
           tags: {
             'test.configuration.my_custom_config_2': 'my_custom_config_value_2',
           },
@@ -2070,9 +2085,9 @@ describe('CI Visibility Exporter', () => {
           },
         }
         const ciVisibilityExporter = new CiVisibilityExporter({
+          resource: { DD_SERVICE: 'my-service' },
           env: 'ci',
           version: '1.0.0',
-          service: 'my-service',
           url,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })
@@ -2118,6 +2133,7 @@ describe('CI Visibility Exporter', () => {
           setUrl: sinon.spy(),
         }
         const ciVisibilityExporter = new CiVisibilityExporter({
+          resource: {},
           url,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })
