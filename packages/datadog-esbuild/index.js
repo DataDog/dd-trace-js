@@ -156,9 +156,10 @@ ${build.initialOptions.banner.js}`
       return
     }
 
+    const useImportConditions = args.kind === 'import-statement' || args.kind === 'dynamic-import'
     let fullPathToModule
     try {
-      fullPathToModule = dotFriendlyResolve(args.path, args.resolveDir, args.kind === 'import-statement')
+      fullPathToModule = dotFriendlyResolve(args.path, args.resolveDir, useImportConditions)
     } catch {
       log.warn('Unable to find "%s". Unless it\'s dead code this could cause a problem at runtime.', args.path)
       return
@@ -412,14 +413,14 @@ ${fileCode}
 }
 
 // @see https://github.com/nodejs/node/issues/47000
-function dotFriendlyResolve (path, directory, usesImportStatement) {
+function dotFriendlyResolve (path, directory, useImportConditions) {
   if (path === '.') {
     path = './'
   } else if (path === '..') {
     path = '../'
   }
   let conditions
-  if (usesImportStatement) {
+  if (useImportConditions) {
     conditions = new Set(['import', 'node'])
   }
 
