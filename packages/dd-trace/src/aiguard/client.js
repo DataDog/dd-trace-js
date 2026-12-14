@@ -3,12 +3,28 @@
 const tracerVersion = require('../../../../package.json').version
 const { createAgents } = require('../exporters/common/agents')
 const request = require('../exporters/common/request')
+const metrics = require('../telemetry/metrics').manager.namespace('ai_guard')
+const { getAgentRoute } = require('./agent')
 const { AIGuardClientError } = require('./errors')
 const { parseEvaluationResponse } = require('./evaluation')
 const TAGS = require('./tags')
 
+/**
+ * @typedef {import('../config/config-base')} Config
+ * @typedef {Pick<Config, 'DD_API_KEY' | 'DD_APP_KEY'> & {
+ *   agent: Pick<Config['agent'], 'DD_SITE' | 'DD_TRACE_AGENT_URL'>,
+ *   aiguard: Pick<Config['aiguard'], 'DD_AI_GUARD_ENDPOINT' | 'DD_AI_GUARD_TIMEOUT'>
+ * }} ClientConfig
+ */
+
 // Evaluations can run concurrently on the application's request path.
 const { httpAgent, httpsAgent } = createAgents(16)
+const sdkHeaders = {
+  'Content-Type': 'application/json',
+  'DD-AI-GUARD-VERSION': tracerVersion,
+  'DD-AI-GUARD-SOURCE': 'SDK',
+  'DD-AI-GUARD-LANGUAGE': 'nodejs',
+}
 
 /**
  * Resolves the AI Guard host for a Datadog site.
@@ -22,66 +38,81 @@ function aiGuardHost (site) {
 /**
  * Sends a request to the AI Guard service.
  *
- * @param {object} body
- * @param {{ url: string, headers: Record<string, string|undefined>, timeout: number }} opts
- * @returns {Promise<{ status: number, body: unknown }>}
+ * @param {string} postData
+ * @param {{ url: URL, path?: string }} target
+ * @param {number} timeout
+ * @param {Record<string, string|undefined>} headers
+ * @returns {Promise<{ status: number, text?: string|null, headers: import('node:http').IncomingHttpHeaders }>}
  */
-function executeRequest (body, opts) {
+function executeRequest (postData, target, timeout, headers) {
   return new Promise((resolve, reject) => {
-    const postData = JSON.stringify(body)
-    const url = new URL(opts.url)
     request(postData, {
-      url,
+      ...target,
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...opts.headers,
-      },
-      agent: url.protocol === 'https:' ? httpsAgent : httpAgent,
-      timeout: opts.timeout,
-      signal: AbortSignal.timeout(opts.timeout),
+      headers,
+      agent: target.url.protocol === 'https:' ? httpsAgent : httpAgent,
+      timeout,
+      signal: AbortSignal.timeout(timeout),
       retry: false,
       includeErrorResponseBody: true,
-    }, (error, result, status) => {
+    }, (error, result, status, responseHeaders = {}) => {
       if (status === undefined) {
         reject(error || new Error('AI Guard request completed without a status'))
         return
       }
 
-      let responseBody
-      try {
-        const responseText = error ? /** @type {Error & { responseBody?: string }} */ (error).responseBody : result
-        if (typeof responseText !== 'string') throw new TypeError('AI Guard response body is missing')
-        responseBody = JSON.parse(responseText)
-      } catch (cause) {
-        reject(cause)
-        return
-      }
-      resolve({ status, body: responseBody })
+      const text = error ? /** @type {Error & { responseBody?: string }} */ (error).responseBody : result
+      resolve({ status, text, headers: responseHeaders })
     })
   })
 }
 
-class AIGuardClient {
-  #headers
-  #evaluateUrl
-  #timeout
-
-  /**
-   * @param {import('../config/config-base')} config
-   */
-  constructor (config) {
-    this.#headers = {
+/** @param {ClientConfig} config */
+function createTransport (config) {
+  const timeout = config.aiguard.DD_AI_GUARD_TIMEOUT
+  if (config.DD_API_KEY && config.DD_APP_KEY) {
+    const headers = {
+      ...sdkHeaders,
       'DD-API-KEY': config.DD_API_KEY,
       'DD-APPLICATION-KEY': config.DD_APP_KEY,
-      'DD-AI-GUARD-VERSION': tracerVersion,
-      'DD-AI-GUARD-SOURCE': 'SDK',
-      'DD-AI-GUARD-LANGUAGE': 'nodejs',
     }
     const endpoint = config.aiguard.DD_AI_GUARD_ENDPOINT ||
       `https://${aiGuardHost(config.agent.DD_SITE)}/api/v2/ai-guard`
-    this.#evaluateUrl = `${endpoint}/evaluate`
-    this.#timeout = config.aiguard.DD_AI_GUARD_TIMEOUT
+    return {
+      name: 'direct',
+      /** @param {string} data */
+      send (data) {
+        return executeRequest(data, { url: new URL(`${endpoint}/evaluate`) }, timeout, headers)
+      },
+    }
+  }
+
+  const agent = getAgentRoute(config.agent.DD_TRACE_AGENT_URL)
+  return {
+    name: 'agent',
+    /** @param {string} data */
+    async send (data) {
+      const target = await agent.resolve(timeout)
+      let response
+      try {
+        response = await executeRequest(data, target, timeout, sdkHeaders)
+      } catch (error) {
+        throw agent.onError(error)
+      }
+      agent.onResponse(target, response.status, response.headers)
+      return response
+    },
+  }
+}
+
+class AIGuardClient {
+  #transport
+
+  /**
+   * @param {ClientConfig} config
+   */
+  constructor (config) {
+    this.#transport = createTransport(config)
   }
 
   /**
@@ -92,25 +123,35 @@ class AIGuardClient {
    * @param {import('../../../../index').aiguard.McpServer[]} [mcpServers] Servers that the MCP tool calls reference.
    * @returns {Promise<NonNullable<ReturnType<typeof parseEvaluationResponse>>>}
    */
-  evaluate (messages, meta, mcpServers) {
+  async evaluate (messages, meta, mcpServers) {
     // A request without MCP tool calls keeps the exact payload of earlier versions.
     const attributes = mcpServers?.length
       ? { messages, meta, mcp_servers: mcpServers }
       : { messages, meta }
     const payload = { data: { attributes } }
-    return executeRequest(
-      payload,
-      { url: this.#evaluateUrl, headers: this.#headers, timeout: this.#timeout }
-    )
-      .then(response => this.#parseResponse(response))
-      .catch(cause => {
-        if (cause instanceof AIGuardClientError) throw cause
+    metrics.count(TAGS.TELEMETRY_TRANSPORT, { transport: this.#transport.name }).inc(1)
+    try {
+      const { status, text } = await this.#transport.send(JSON.stringify(payload))
+      if (typeof text !== 'string') throw new TypeError('AI Guard response body is missing')
+      let body
+      try {
+        body = JSON.parse(text)
+      } catch (error) {
+        // An Agent or reverse proxy can send plain text. JSON.parse quotes that text in its error.
+        if (this.#transport.name === 'direct') throw error
+        if (status === 200) {
+          throw new AIGuardClientError('AI Guard returned invalid JSON', { telemetryType: TAGS.ERROR_TYPE_RESPONSE })
+        }
+      }
+      return this.#parseResponse({ status, body })
+    } catch (cause) {
+      if (cause instanceof AIGuardClientError) throw cause
 
-        throw new AIGuardClientError(`Unexpected error calling AI Guard service: ${cause.message}`, {
-          cause,
-          telemetryType: TAGS.ERROR_TYPE_CLIENT,
-        })
+      throw new AIGuardClientError(`Unexpected error calling AI Guard service: ${cause.message}`, {
+        cause,
+        telemetryType: TAGS.ERROR_TYPE_CLIENT,
       })
+    }
   }
 
   /**
@@ -129,7 +170,7 @@ class AIGuardClient {
 
     const evaluation = parseEvaluationResponse(response.body)
     if (!evaluation) {
-      throw new AIGuardClientError(`AI Guard service returned unexpected response : ${response.body}`, {
+      throw new AIGuardClientError('AI Guard service returned an unexpected response', {
         telemetryType: TAGS.ERROR_TYPE_RESPONSE,
       })
     }

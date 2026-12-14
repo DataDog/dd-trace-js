@@ -394,7 +394,7 @@ describe('TracerProxy', () => {
         ['DD_APP_KEY'],
         ['DD_API_KEY', 'DD_APP_KEY'],
       ]) {
-        it(`does not initialize AI Guard without ${missing.join(' or ')}`, () => {
+        it(`initializes AI Guard for Agent discovery without ${missing.join(' or ')}`, () => {
           for (const name of missing) {
             config[name] = undefined
           }
@@ -403,16 +403,14 @@ describe('TracerProxy', () => {
           proxy.init()
 
           sinon.assert.calledOnceWithExactly(DatadogTracer, config, undefined)
-          sinon.assert.notCalled(AIGuardSdk)
-          sinon.assert.notCalled(aiguard.enable)
-          sinon.assert.calledOnceWithExactly(
-            log.error,
-            'AIGuard: missing api and/or app keys, use env DD_API_KEY and DD_APP_KEY'
-          )
+          sinon.assert.calledOnceWithExactly(AIGuardSdk, tracer, config)
+          sinon.assert.calledOnceWithExactly(aiguard.enable, tracer, config)
+          sinon.assert.notCalled(log.error)
 
           const messages = [{ role: 'user', content: 'What day is today?' }]
           proxy.aiguard.evaluate(messages)
-          sinon.assert.calledOnceWithExactly(noopAiguardSdk.evaluate, messages)
+          sinon.assert.calledOnceWithExactly(aiguardSdk.evaluate, messages)
+          sinon.assert.notCalled(noopAiguardSdk.evaluate)
         })
       }
 
@@ -885,7 +883,7 @@ describe('TracerProxy', () => {
         sinon.assert.callOrder(config.setRemoteConfig, tracer.configure)
       })
 
-      it('logs missing AI Guard configuration once across remote config updates', () => {
+      it('keeps AI Guard enabled without an API key across remote config updates', () => {
         config.DD_API_KEY = undefined
         config.apmTracingEnabled = true
 
@@ -895,7 +893,8 @@ describe('TracerProxy', () => {
         handleApmTracing(createApmTracingTransaction('aiguard-update-1', {}))
         handleApmTracing(createApmTracingTransaction('aiguard-update-2', {}, 'modify'))
 
-        sinon.assert.calledOnce(log.error)
+        sinon.assert.notCalled(log.error)
+        sinon.assert.calledOnce(AIGuardSdk)
       })
 
       it('does not load Dynamic Instrumentation for a disabled remote config update', () => {

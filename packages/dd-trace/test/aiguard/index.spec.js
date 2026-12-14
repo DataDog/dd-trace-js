@@ -243,6 +243,7 @@ describe('AIGuard SDK', () => {
       }
 
       assertTelemetry('requests', { action, error: false, block: shouldBlock, ...sdkTags })
+      assertTelemetry('transport', { transport: 'direct' })
       assertRequest(messages)
       await assertAIGuardSpan({
         'ai_guard.target': target,
