@@ -1220,6 +1220,52 @@ void generatedResolver
         assert.deepStrictEqual(result.data, { items: [expected, expected] })
       })
 
+      it('parents deferred abstract children by alias and both list indexes', async () => {
+        const schema = graphql.buildSchema(`
+          interface Item { children: [Item], child: Item, name: String }
+          type A implements Item { children: [Item], child: Item, name: String }
+          type B implements Item { children: [Item], child: Item, name: String }
+          type Query { items: [Item] }
+        `)
+        for (const type of ['A', 'B']) {
+          schema.getType(type).getFields().child.resolve = async source => source.child
+        }
+        const { query } = compileQuery(schema, graphql.parse(`
+          query DeferredChildren { left: items { ...Tree } right: items { ...Tree } }
+          fragment Tree on Item { children { child { name } } }
+        `))
+        const items = ['A', 'B'].map(type => ({
+          __typename: type,
+          children: ['A', 'B'].map(child => ({ __typename: child, child: { __typename: 'A', name: type + child } })),
+        }))
+        const first = await executeWithTrace(() => query({ items }, {}, {}), /DeferredChildren/)
+        assert.strictEqual(first.errors, undefined)
+        // Reuse the compiled metadata with a different ordering of concrete parents.
+        items.reverse()
+        const result = await executeWithTrace(() => query({ items }, {}, {}), /DeferredChildren/, traces => {
+          const spans = traces[0].filter(span => span.name === 'graphql.resolve')
+          const byId = new Map(spans.map(span => [span.span_id.toString(), span]))
+          const leaves = spans.filter(span => span.meta['graphql.field.coordinates'] === 'A.name')
+          const ancestry = leaves.map(leaf => {
+            const child = byId.get(leaf.parent_id.toString())
+            const children = byId.get(child.parent_id.toString())
+            const root = byId.get(children.parent_id.toString())
+            const alias = root.meta['graphql.field.path']
+            assert.strictEqual(leaf.meta['graphql.field.path'], `${alias}.*.children.*.child.name`)
+            const outer = children.meta['graphql.field.coordinates']
+            return `${alias}/${outer}/${child.meta['graphql.field.coordinates']}`
+          })
+          assert.deepStrictEqual(ancestry.sort(), [
+            'left/A.children/A.child', 'left/A.children/B.child', 'left/B.children/A.child', 'left/B.children/B.child',
+            'right/A.children/A.child', 'right/A.children/B.child',
+            'right/B.children/A.child', 'right/B.children/B.child',
+          ])
+        })
+        assert.strictEqual(result.errors, undefined)
+        assert.deepStrictEqual(result.data.left, result.data.right)
+        assert.deepStrictEqual(result.data.left, [...first.data.left].reverse())
+      })
+
       it('keeps uncollapsed abstract fields distinct and correctly parented across aliases', async () => {
         agent.reload('graphql', { collapse: false })
         try {
@@ -2322,12 +2368,15 @@ void generatedResolver
           { debug: { enabled: true } }
         )
         const { query } = compiled
+        // graphql-jit 0.10.2 preserves negative zero when emitting scalar literals.
+        const preservesNegativeZero = semifies(graphqlJit.version(), '>=0.10.2')
+        const ratio = preservesNegativeZero ? -0 : 0
         await assertGeneratedArgumentFactory(
           compiled.__DO_NOT_USE_THIS_OR_YOU_WILL_BE_FIRED_compilation,
           [
             "Object.hasOwn(variableValues, 'text')",
             'const args = {',
-            '"ratio":0',
+            preservesNegativeZero ? '"ratio":-0' : '"ratio":0',
             '"kind":"FAST"',
             "args['tags']['1'] = ddTraceVariable0",
             "args['filter']['name'] = ddTraceVariable0",
@@ -2381,7 +2430,7 @@ void generatedResolver
             fixedText: "it's \\ path\nnext \"quote\"",
             kind: 'FAST',
             nullable: 'nullable-default',
-            ratio: 0,
+            ratio,
             tags: ['a', null],
             text: 'text-default',
           })
@@ -2424,7 +2473,7 @@ void generatedResolver
           fixedText: "it's \\ path\nnext \"quote\"",
           kind: 'FAST',
           nullable: null,
-          ratio: 0,
+          ratio,
           tags: ['a', ''],
           text: '',
         })

@@ -58,11 +58,27 @@
  *   parents?: Map<string, number>,
  *   fieldsByPath: Map<string, JitFieldDescriptor>
  * }} BuildingJitPlan
- * @typedef {{ fields: JitFieldDescriptor[], parents?: Map<string, number> }} JitPlan
+ * @typedef {{
+ *   descriptor: JitFieldDescriptor,
+ *   parentPath: string,
+ *   parentIndexes: number,
+ *   prefixLength: number
+ * }} FieldShape
+ * @typedef {{ fields: JitFieldDescriptor[], parents?: Map<string, number>, shapes?: FieldShape[] }} JitPlan
  * @typedef {{ key: string | number, prev?: RuntimePath }} RuntimePath
+ * @typedef {Record<string | number, number>} BindingPath
+ * @typedef {{
+ *   prefix: RuntimePath,
+ *   shape: FieldShape,
+ *   parent?: BindingPath,
+ *   parentId?: number,
+ *   path?: BindingPath,
+ *   bound?: number,
+ *   ids: Map<number | undefined, number>
+ * }} FieldBindings
  * @typedef {{
  *   jitPlan: JitPlan,
- *   jitBindings?: { ids: Map<string, number>, parents: Map<string, number> }
+ *   jitBindings?: { fields: FieldBindings[], paths: Map<string, BindingPath> }
  * }} JitExecution
  * @typedef {Record<string, import('graphql').GraphQLFieldResolver<unknown, unknown>>} GraphQLResolverMap
  * @typedef {{
@@ -128,7 +144,7 @@
  *   wrapResolver: WrapResolver
  * }} GraphqlJitRuntimeOptions
  * @typedef {{
- *   bindField: (root: JitExecution, id: number, prefix: RuntimePath, suffix: (string | number)[]) => number,
+ *   bindField: (root: JitExecution, id: number, prefix: RuntimePath, suffix?: (string | number)[]) => number,
  *   fullPath: typeof fullPath,
  *   compileResolverCall: (
  *     context: JitCompilationContext,
@@ -317,11 +333,18 @@ function createGraphqlJitRuntime ({
     const resolveDefault = '__context.ddTrace.jitRuntime.resolveDefaultInvocation(' +
       `__context.ddTrace, ${id}, ${parentPath}, ` +
       `__context.ddTrace.config.collapse ? undefined : ${runtimePath}, ${argumentFactory})`
+    // The first read binds the field. Later reads can reuse it unless a list inside
+    // this handler varies the suffix independently of the handler's prefix.
+    const binding = `__context.ddTrace.jitBindings.fields[${descriptor.id}]`
+    const readId = typeof id === 'number' || descriptor.collapsedPathSegments.includes('*')
+      ? id
+      : `${binding}.prefix === __path ? ${binding}.bound : ${id}`
     const readDefaultInScope = '__context.ddTrace.jitRuntime.readDefaultInScope(' +
-      `__context.ddTrace, ${id}, ${parentPath}, ` +
+      `__context.ddTrace, ${readId}, ${parentPath}, ` +
       `__context.ddTrace.config.collapse ? undefined : ${runtimePath})`
-    const collapsedRead = '(__context.ddTrace !== undefined && __context.ddTrace.jitTraceFirst' +
-      ` ? ${readDefaultInScope} : ${sourcePath})`
+    const collapsedRead = typeof id === 'number'
+      ? `(__context.ddTrace !== undefined && __context.ddTrace.jitTraceFirst ? ${readDefaultInScope} : ${sourcePath})`
+      : sourcePath
     const tracedRead = `(${shouldTrace} ? ${resolveDefault} : ${collapsedRead})`
     const remainingRead = '(__context.ddTrace !== undefined && ' +
       '(__context.ddTrace.jitTraceAll || __context.ddTrace.jitTraceFirst)' +
@@ -344,7 +367,8 @@ function createGraphqlJitRuntime ({
 function compileDescriptorId (context, id, suffix) {
   if (context.runtimePathVar !== '__path' || !context.usesRuntimePath) return id
   context.usesRuntimePath.value = true
-  return `__context.ddTrace.jitRuntime.bindField(__context.ddTrace, ${id}, __path, ${suffix})`
+  const dynamicSuffix = context.ddTracePlan.fields[id].collapsedPathSegments.includes('*') ? `, ${suffix}` : ''
+  return `__context.ddTrace.jitRuntime.bindField(__context.ddTrace, ${id}, __path${dynamicSuffix})`
 }
 
 /**
@@ -354,7 +378,9 @@ function compileDescriptorId (context, id, suffix) {
 function fullPath (prefix, suffix) {
   const path = []
   for (let node = prefix; node; node = node.prev) path.push(node.key)
-  return [...path.reverse(), ...suffix]
+  path.reverse()
+  for (const key of suffix) path.push(key)
+  return path
 }
 
 /**
@@ -362,50 +388,141 @@ function fullPath (prefix, suffix) {
  * @param {JitExecution} root
  * @param {number} id
  * @param {RuntimePath} prefix
- * @param {(string | number)[]} suffix
+ * @param {(string | number)[]} [suffix]
  */
 function bindField (createFieldMetadata, root, id, prefix, suffix) {
+  let binding = root.jitBindings?.fields[id]
+  if (!suffix && binding?.prefix === prefix) return binding.bound
+  let key = binding && listKey(binding.shape, prefix, suffix)
+  if (key === undefined) {
+    binding = bindPath(createFieldMetadata, root, id, prefix)
+    key = listKey(binding.shape, prefix, suffix)
+  }
+  let parentId = binding.parentId
+  if (binding.parent) {
+    // A list field owns every item. Ignore its own indexes, but preserve outer ones.
+    const { parentIndexes } = binding.shape
+    parentId = binding.parent[parentIndexes ? listKey(binding.shape, prefix, suffix, parentIndexes) : key]
+  }
+  if (binding.bound === undefined || binding.parentId !== parentId) {
+    binding.bound = descriptorForParent(root.jitPlan.fields, binding, parentId)
+    binding.parentId = parentId
+  }
+  binding.prefix = prefix
+  if (binding.path) binding.path[key] = binding.bound
+  return binding.bound
+}
+
+/**
+ * @param {JitFieldDescriptor[]} fields
+ * @param {FieldBindings} binding
+ * @param {number | undefined} parentId
+ */
+function descriptorForParent (fields, { ids, shape }, parentId) {
+  const cached = ids.get(parentId)
+  if (cached !== undefined) return cached
+  const id = fields.length
+  fields.push({ ...shape.descriptor, id, parentId })
+  ids.set(parentId, id)
+  return id
+}
+
+/**
+ * Match the caller's response names and collect indexes from inner to outer.
+ * Use a numeric key for a single list, '' for no list and undefined for a different alias.
+ * @param {FieldShape} shape
+ * @param {RuntimePath} current
+ * @param {(string | number)[]} [suffix]
+ * @param {number} [skip]
+ */
+function listKey (shape, current, suffix, skip = 0) {
+  const segments = shape.descriptor.collapsedPathSegments
+  let offset = shape.prefixLength
+  let index
+  if (suffix) {
+    for (let i = suffix.length - 1; i >= 0; i--) {
+      const key = suffix[i]
+      if (typeof key === 'number' && skip-- <= 0) index = index === undefined ? key : `${index}.${key}`
+    }
+  }
+  while (current) {
+    const { key } = current
+    if (typeof key === 'number') {
+      if (segments[--offset] !== '*') return
+      if (skip-- <= 0) index = index === undefined ? key : `${index}.${key}`
+    } else if (segments[--offset] !== key) return
+    current = current.prev
+  }
+  if (offset === 0) return index ?? ''
+}
+
+/**
+ * Only cache query metadata. Never retain the caller's linked path, concrete
+ * indexes, parent bindings or span state in the shared plan.
+ * @param {CreateFieldMetadata} createFieldMetadata
+ * @param {JitFieldDescriptor} template
+ * @param {RuntimePath} prefix
+ * @returns {FieldShape}
+ */
+function createShape (createFieldMetadata, template, prefix) {
+  const segments = fullPath(prefix, template.collapsedPathSegments).map(collapseIndex)
+  const collapsedPath = segments.join('.')
+  let parentIndexes = 0
+  while (segments[segments.length - 2 - parentIndexes] === '*') parentIndexes++
+  return {
+    descriptor: {
+      ...template,
+      ...createFieldMetadata(template.parentTypeName, template.fieldName, template.returnType, collapsedPath),
+      collapsedPath,
+      collapsedPathSegments: segments,
+      pathDepth: segments.length,
+      selectionDepth: segments.filter(key => key !== '*').length,
+    },
+    parentPath: segments.slice(0, -1 - parentIndexes).join('.'),
+    parentIndexes,
+    prefixLength: segments.length - template.pathDepth,
+  }
+}
+
+/**
+ * @param {CreateFieldMetadata} createFieldMetadata
+ * @param {JitExecution} root
+ * @param {number} id
+ * @param {RuntimePath} prefix
+ * @returns {FieldBindings}
+ */
+function bindPath (createFieldMetadata, root, id, prefix) {
   // Compiled queries can execute concurrently. Only extend the execution's own copy.
   if (!root.jitBindings) {
     root.jitPlan = { ...root.jitPlan, fields: [...root.jitPlan.fields] }
-    root.jitBindings = { ids: new Map(), parents: new Map() }
+    root.jitBindings = { fields: [], paths: new Map() }
   }
-  const { fields, parents } = root.jitPlan
+  const { fields, parents, shapes } = root.jitPlan
   const bindings = root.jitBindings
-  const path = fullPath(prefix, suffix)
-  let end = path.length - 1
-  while (typeof path[end - 1] === 'number') end--
-  // List indexes identify the concrete parent even when several types share one collapsed path.
-  let parentId = bindings.parents.get(path.slice(0, end).join('.'))
-  if (parentId === undefined && parents) {
-    let parentPath = ''
-    for (let i = 0; i < end; i++) {
-      if (i > 0) parentPath += '.'
-      parentPath += collapseIndex(path[i])
-    }
-    parentId = parents.get(parentPath)
-  }
-  const key = `${parentId}:${id}`
-  let bound = bindings.ids.get(key)
   const template = fields[id]
-  if (bound === undefined) {
-    bound = fields.length
-    const segments = path.map(collapseIndex)
-    const collapsedPath = segments.join('.')
-    fields.push({
-      ...template,
-      ...createFieldMetadata(template.parentTypeName, template.fieldName, template.returnType, collapsedPath),
-      id: bound,
-      parentId,
-      collapsedPath,
-      collapsedPathSegments: segments,
-      pathDepth: path.length,
-      selectionDepth: segments.filter(key => key !== '*').length,
-    })
-    bindings.ids.set(key, bound)
+  // Aliases may share a handler. Reuse its path records only while the response names match.
+  let shape = shapes[id]
+  if (!shape || listKey(shape, prefix) === undefined) {
+    shape = createShape(createFieldMetadata, template, prefix)
+    shapes[id] = shape
   }
-  if (template.fieldNode.selectionSet) bindings.parents.set(path.join('.'), bound)
-  return bound
+  const { parentPath, descriptor: { collapsedPath, pathDepth, selectionDepth } } = shape
+  let path
+  if (template.fieldNode.selectionSet) {
+    path = bindings.paths.get(collapsedPath) ?? (pathDepth - selectionDepth === 1 ? [] : Object.create(null))
+    bindings.paths.set(collapsedPath, path)
+  }
+  const binding = {
+    prefix,
+    shape,
+    parent: bindings.paths.get(parentPath),
+    parentId: parents?.get(parentPath),
+    path,
+    ids: bindings.fields[id]?.ids ?? new Map(),
+    bound: undefined,
+  }
+  bindings.fields[id] = binding
+  return binding
 }
 
 /** @param {string | number} key */
@@ -431,7 +548,7 @@ function finalizeCompilation (context) {
       field.parentPathKey = undefined
     }
   }
-  return { fields: plan.fields, parents: plan.parents }
+  return { fields: plan.fields, parents: plan.parents, shapes: plan.parents ? [] : undefined }
 }
 
 /**
