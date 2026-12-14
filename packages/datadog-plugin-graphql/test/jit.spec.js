@@ -3072,6 +3072,73 @@ void generatedResolver
     })
   })
 
+  describe('graphql-jit shared abstract handlers', () => {
+    // Earlier matrix versions inline these handlers and never exercise runtime path binding.
+    useSandbox(["'graphql-jit@0.10.2'", "'graphql'"], false, [], undefined, { useCheckoutTracer: true })
+
+    let query
+    const items = ['A', 'B', 'A'].map(__typename => ({
+      __typename,
+      boxes: ['one', 'two'].map(name => ({ child: { __typename: 'A', name } })),
+    }))
+
+    before(async () => {
+      await agent.load('graphql')
+      const sandboxRequire = createRequire(join(sandboxCwd(), 'package.json'))
+      const graphql = sandboxRequire('graphql')
+      const { compileQuery } = sandboxRequire('graphql-jit')
+      const schema = graphql.buildSchema(`
+        interface Item { boxes: [Box], name: String }
+        type A implements Item { boxes: [Box], name: String }
+        type B implements Item { boxes: [Box], name: String }
+        type Box { child: Item }
+        type Query { items: [Item] }
+      `)
+      schema.getType('Box').getFields().child.resolve = async box => box.child
+      const compiled = compileQuery(schema, graphql.parse('query Boxes { items { boxes { child { name } } } }'))
+      assert.ok(compiled.query, compiled.errors?.[0]?.message)
+      query = compiled.query
+    })
+
+    after(() => agent.close())
+
+    it('reuses the first parent when alternating concrete types share a child', async () => {
+      const result = await executeWithTrace(() => query({ items }, {}, {}), /Boxes/, traces => {
+        const spans = traces[0].filter(span => span.name === 'graphql.resolve')
+        assert.strictEqual(spans.length, 7)
+        const byId = new Map(spans.map(span => [span.span_id.toString(), span]))
+        const names = spans.filter(span => span.meta['graphql.field.path'] === 'items.*.boxes.*.child.name')
+        const parents = names.map(name => {
+          const child = byId.get(name.parent_id.toString())
+          assert.strictEqual(child.meta['graphql.field.coordinates'], 'Box.child')
+          return byId.get(child.parent_id.toString()).meta['graphql.field.coordinates']
+        })
+        assert.deepStrictEqual(parents.sort(), ['A.boxes', 'B.boxes'])
+      })
+      assert.strictEqual(result.errors, undefined)
+    })
+
+    it('retains the list indexes inside and outside a shared handler when not collapsing', async () => {
+      agent.reload('graphql', { collapse: false })
+      const result = await executeWithTrace(() => query({ items }, {}, {}), /Boxes/, traces => {
+        const spans = traces[0].filter(span => span.name === 'graphql.resolve')
+        assert.strictEqual(spans.length, 16)
+        const paths = new Map(spans.map(span => [span.meta['graphql.field.path'], span]))
+        for (const [i, item] of items.entries()) {
+          const boxes = paths.get(`items.${i}.boxes`)
+          assert.strictEqual(boxes.parent_id.toString(), paths.get('items').span_id.toString())
+          for (const j of item.boxes.keys()) {
+            const path = `items.${i}.boxes.${j}.child`
+            const child = paths.get(path)
+            assert.strictEqual(child.parent_id.toString(), boxes.span_id.toString())
+            assert.strictEqual(paths.get(`${path}.name`).parent_id.toString(), child.span_id.toString())
+          }
+        }
+      })
+      assert.strictEqual(result.errors, undefined)
+    })
+  })
+
   describe('repository-pinned graphql-jit and GraphQL', () => {
     let compileQuery
     let graphql
