@@ -1,0 +1,37 @@
+{
+  "request": {
+    "method": "POST",
+    "url": "https://api.openai.com/v1/chat/completions",
+    "headers": {
+      "Connection": "keep-alive",
+      "Accept": "application/json",
+      "User-Agent": "OpenAI/JS 5.12.2",
+      "X-Stainless-Retry-Count": "0",
+      "X-Stainless-Lang": "js",
+      "X-Stainless-Package-Version": "5.12.2",
+      "X-Stainless-OS": "Linux",
+      "X-Stainless-Arch": "arm64",
+      "X-Stainless-Runtime": "node",
+      "X-Stainless-Runtime-Version": "v22.23.5",
+      "Content-Type": "application/json",
+      "Accept-Language": "*",
+      "sec-fetch-mode": "cors",
+      "Accept-Encoding": "gzip, deflate",
+      "Content-Length": "97"
+    },
+    "body": "{\"model\":\"gpt-3.5-turbo-instruct\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}]}"
+  },
+  "response": {
+    "status": {
+      "code": 404,
+      "message": "Not Found"
+    },
+    "headers": {
+      "Date": "Mon, 07 Dec 2026 18:35:43 GMT",
+      "Content-Type": "application/json",
+      "Connection": "keep-alive",
+      "openai-version": "2020-10-01"
+    },
+    "body": "{\"error\":{\"message\":\"The model `gpt-3.5-turbo-instruct` has been deprecated, learn more here: https://platform.openai.com/docs/deprecations\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"model_not_found\"}}"
+  }
+}
