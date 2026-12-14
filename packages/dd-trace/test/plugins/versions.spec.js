@@ -50,6 +50,18 @@ describe('getCappedRange', () => {
   it('rejects an unpinned range', () => {
     assert.throws(() => getCappedRange('unpinned', '^1'), /Latest version for 'unpinned' needs to be defined/)
   })
+
+  it('keeps the GraphQL JIT matrix on working releases of each compiler line', () => {
+    const { getCappedRange } = require('./versions')
+    const releases = ['0.8.11', '0.8.12', '0.9.5', '0.9.6', '0.10.1']
+    for (const [range, expected] of [
+      ['>=0.7.0 <0.8.5 || >=0.8.7 <0.9.0', '0.8.11'],
+      ['>=0.9.1 <0.10.0', '0.9.5'],
+      ['>=0.10.0 <0.11.0', '0.10.1'],
+    ]) {
+      assert.equal(maxSatisfying(releases, getCappedRange('graphql-jit', range)), expected)
+    }
+  })
 })
 
 describe('getVersionList', () => {
