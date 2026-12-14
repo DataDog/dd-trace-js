@@ -3,7 +3,7 @@
 const log = require('../../../dd-trace/src/log')
 
 /** @typedef {import('../../../dd-trace/src/opentracing/span_context')} SpanContext */
-/** @typedef {import('../../../dd-trace/src/opentracing/tracer')} Tracer */
+/** @typedef {import('../../../dd-trace/src/tracer')} Tracer */
 
 /**
  * @param {Record<string, unknown>|undefined} record SNS record.

@@ -42,6 +42,7 @@ class AwsLambdaPlugin extends TracingPlugin {
     const config = {
       traceExtractor: context.config?.traceExtractor ?? this.config.traceExtractor,
       decodeAuthorizerContext: context.config?.decodeAuthorizerContext ?? this.config.decodeAuthorizerContext,
+      // The shim falls back only for undefined; an explicit null stays disabled.
       dataStreamsEnabled: context.config?.dataStreamsEnabled === undefined
         ? this.config.dataStreamsEnabled
         : context.config.dataStreamsEnabled,

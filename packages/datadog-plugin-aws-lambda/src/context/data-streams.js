@@ -18,7 +18,7 @@ function setConsumeCheckpoint (tracer, headers, type, source) {
   try {
     tracer.dataStreamsCheckpointer.setConsumeCheckpoint(type, source, headers, false)
   } catch (error) {
-    if (error instanceof Object || error instanceof Error) {
+    if (error instanceof Object) {
       log.debug('DSM: Failed to set consume checkpoint for %s %s: %s', type, source, error)
     }
   }
