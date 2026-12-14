@@ -40,12 +40,9 @@ const {
   TEST_MODULE,
   TEST_SOURCE_START,
   finishAllTraceSpans,
-  getCoveredFilesFromCoverage,
-  getExecutableFilesFromCoverage,
   getRelativeCoverageFiles,
-  getTestCoverageLinesPercentage,
+  getTestCoverageLinesData,
   applySkippedCoverageToCoverage,
-  mergeCoverage,
   getTestSuitePath,
   addIntelligentTestRunnerSpanTags,
   TEST_SKIPPED_BY_ITR,
@@ -153,6 +150,7 @@ const {
   RUNTIME_VERSION,
 } = require('../../dd-trace/src/plugins/util/env')
 const { DD_MAJOR } = require('../../../version')
+const collectCoverage = require('./coverage')
 const observeRetryConfig = require('./retry-config-observer')
 const observeSetupHandoff = require('./setup-handoff')
 const {
@@ -763,15 +761,6 @@ class CypressPlugin {
   }
 
   /**
-   * Adds a test's Istanbul coverage to the aggregated session coverage map.
-   *
-   * @param {object} coverage
-   */
-  addTestSessionCoverage (coverage) {
-    mergeCoverage(coverage, this.testSessionCoverageMap)
-  }
-
-  /**
    * Applies backend skipped-test coverage to the aggregated session coverage map.
    *
    */
@@ -788,53 +777,58 @@ class CypressPlugin {
   }
 
   /**
-   * Calculates the total session code coverage percentage when product rules allow reporting it.
-   *
-   * @param {boolean} hasBackfilledCoverage
-   * @returns {number | undefined}
+   * Compute the percentage and the optional executable-line report in a single traversal.
    */
-  getTestCodeCoverageLinesTotal (hasBackfilledCoverage) {
-    if (!this.testSessionCoverageMap.files().length || (this.isTestsSkipped && !hasBackfilledCoverage)) {
-      return
-    }
-
-    return getTestCoverageLinesPercentage(this.testSessionCoverageMap, undefined, this.getCoverageRootDir())
-  }
-
-  /**
-   * Returns repository-relative executable-line coverage files for the test session.
-   *
-   * @returns {Array<{ filename: string, bitmap: Buffer }>}
-   */
-  getTestSessionCoverageFiles () {
-    return getRelativeCoverageFiles(
-      getExecutableFilesFromCoverage(this.testSessionCoverageMap),
-      this.getCoverageRootDir()
+  getTestSessionCoverage () {
+    if (!this.testSessionCoverageMap.files().length) return {}
+    const reportTotal = !this.isTestsSkipped || this.applySkippedCoverageToTestSessionCoverage()
+    if (!reportTotal && !this.isCoverageReportUploadEnabled) return {}
+    const { percentage, executableFiles } = getTestCoverageLinesData(
+      this.testSessionCoverageMap, undefined, this.getCoverageRootDir(), this.isCoverageReportUploadEnabled
     )
+    return { percentage: reportTotal ? percentage : undefined, executableFiles }
   }
 
   /**
    * Uploads executable-line coverage for the test session when backend configuration enables it.
-   *
+   * @param {Array<{ filename: string, bitmap: Buffer }> | undefined} files
    */
-  reportTestSessionCoverage () {
+  reportTestSessionCoverage (files) {
     const exporter = this.tracer._tracer._exporter
-    if (
-      !this.testSessionSpan ||
-      !this.isCoverageReportUploadEnabled ||
-      !exporter?.exportCoverage
-    ) {
-      return
-    }
-
-    const files = this.getTestSessionCoverageFiles()
-    if (!files.length) {
-      return
-    }
+    if (!files?.length || !this.testSessionSpan || !exporter?.exportCoverage) return
 
     exporter.exportCoverage({
       sessionId: this.testSessionSpan.context()._traceId,
       files,
+    })
+  }
+
+  /**
+   * @param {string | Record<string, import('istanbul-lib-coverage').FileCoverageData>} coverage
+   * @param {string | undefined} testSuiteAbsolutePath
+   */
+  #collectTestCoverage (coverage, testSuiteAbsolutePath) {
+    const exporter = this.tracer._tracer._exporter
+    // Without backfill, a skipped test precludes reporting a session total. TIA still needs each attempt.
+    const session = this.isCoverageReportUploadEnabled || !this.isTestsSkipped
+      ? this.testSessionCoverageMap
+      : undefined
+    const files = collectCoverage(coverage, session, this.isCodeCoverageEnabled && !!exporter?.exportCoverage)
+    if (!files) return
+
+    const root = this.getCoverageRootDir()
+    const relativeFiles = getRelativeCoverageFiles(files, root)
+    if (testSuiteAbsolutePath) {
+      relativeFiles.push({ filename: getTestSuitePath(testSuiteAbsolutePath, root) })
+    }
+    if (!relativeFiles.length) incrementCountMetric(TELEMETRY_CODE_COVERAGE_EMPTY)
+    distributionMetric(TELEMETRY_CODE_COVERAGE_NUM_FILES, {}, relativeFiles.length)
+    const { _traceId, _spanId } = this.testSuiteSpan.context()
+    exporter.exportCoverage({
+      sessionId: _traceId,
+      suiteId: _spanId,
+      testId: this.activeTestSpan.context()._spanId,
+      files: relativeFiles,
     })
   }
 
@@ -1602,8 +1596,7 @@ class CypressPlugin {
       const testStatus = error ? 'fail' : getSessionStatus(suiteStats, this.testSuiteStatuses)
       const hasNoTests = suiteStats?.totalTests === 0 ||
         (suiteStats?.totalTests === undefined && !this.hasTestsReported)
-      const hasBackfilledCoverage = this.applySkippedCoverageToTestSessionCoverage()
-      const testCodeCoverageLinesTotal = this.getTestCodeCoverageLinesTotal(hasBackfilledCoverage)
+      const { percentage: testCodeCoverageLinesTotal, executableFiles } = this.getTestSessionCoverage()
 
       this.testModuleSpan.setTag(TEST_STATUS, testStatus)
       this.testSessionSpan.setTag(TEST_STATUS, testStatus)
@@ -1634,7 +1627,7 @@ class CypressPlugin {
         }
       )
 
-      this.reportTestSessionCoverage()
+      this.reportTestSessionCoverage(executableFiles)
 
       if (this.isTestManagementTestsEnabled) {
         this.testSessionSpan.setTag(TEST_MANAGEMENT_ENABLED, 'true')
@@ -2320,6 +2313,7 @@ class CypressPlugin {
           isTestIsolationEnabled: this.isTestIsolationEnabled,
           isDynamicAtrEnabled: this.isDynamicAtrEnabled,
           shouldCollectCoverage: this.isCodeCoverageEnabled || this.isCoverageReportUploadEnabled,
+          coverageFormat: 'statements',
           isTextTerminal,
           rumFlushWaitMillis: this.rumFlushWaitMillis,
           rumTestExecutionIdCookieName: RUM_TEST_EXECUTION_ID_COOKIE_NAME,
@@ -2417,29 +2411,11 @@ class CypressPlugin {
           isDisabled: isDisabledFromSupport,
         } = test
         if (coverage && (this.isCodeCoverageEnabled || this.isCoverageReportUploadEnabled)) {
-          this.addTestSessionCoverage(coverage)
-        }
-
-        if (coverage && this.isCodeCoverageEnabled && this.tracer._tracer._exporter?.exportCoverage) {
-          const coverageFiles = getCoveredFilesFromCoverage(coverage)
-          const relativeCoverageFiles = getRelativeCoverageFiles(coverageFiles, this.getCoverageRootDir())
-          if (testSuiteAbsolutePath) {
-            relativeCoverageFiles.push({
-              filename: getTestSuitePath(testSuiteAbsolutePath, this.getCoverageRootDir()),
-            })
+          try {
+            this.#collectTestCoverage(coverage, testSuiteAbsolutePath)
+          } catch (error) {
+            log.warn('Could not collect Cypress test coverage: %s', error)
           }
-          if (!relativeCoverageFiles.length) {
-            incrementCountMetric(TELEMETRY_CODE_COVERAGE_EMPTY)
-          }
-          distributionMetric(TELEMETRY_CODE_COVERAGE_NUM_FILES, {}, relativeCoverageFiles.length)
-          const { _traceId, _spanId } = this.testSuiteSpan.context()
-          const formattedCoverage = {
-            sessionId: _traceId,
-            suiteId: _spanId,
-            testId: this.activeTestSpan.context()._spanId,
-            files: relativeCoverageFiles,
-          }
-          this.tracer._tracer._exporter.exportCoverage(formattedCoverage)
         }
         const isEfdManagedTest = !annotations?.noAutoRetry && (isNew || isModified) &&
           this.isEarlyFlakeDetectionEnabled &&

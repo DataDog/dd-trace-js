@@ -252,6 +252,29 @@ moduleTypes.forEach(({
       }
     }
 
+    // Cypress 6 predates testIsolation and runs a fixed glob without per-case spec selection.
+    const withTestIsolation = version === '6.7.0' ? it.skip : it
+    withTestIsolation('reports every attempt when a shared page is loaded in before()', async () => {
+      const result = await runCypress({
+        specPattern: 'cypress/e2e/shared-window-coverage.js',
+        env: { CYPRESS_TEST_ISOLATION: 'false' },
+      })
+
+      assert.deepStrictEqual(result.tests.map(test => test.meta[TEST_STATUS]), ['pass', 'pass', 'pass'])
+      const attempts = result.coverages.filter(coverage => coverage.test_suite_id)
+      assert.strictEqual(new Set(attempts.map(coverage => coverage.span_id)).size, 3)
+      const bitmaps = attempts.map(({ files }) => {
+        const file = files.find(({ filename }) => filename === SKIPPED_SOURCE)
+        return Buffer.from(file.bitmap).toString('base64')
+      })
+      assert.deepStrictEqual(bitmaps, [
+        getLinesBitmapBase64([1, 3, 4, 7]),
+        getLinesBitmapBase64([1, 3, 4, 5, 7]),
+        getLinesBitmapBase64([1, 3, 4, 7]),
+      ])
+      assert.strictEqual(result.codeCoverageLinesPct, 100)
+    })
+
     it('keeps total code coverage stable with skipped coverage', async () => {
       const baseline = await runCypress()
 

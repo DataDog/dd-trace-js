@@ -741,6 +741,7 @@ export default function initializeBrowserSupport () {
     let isTestIsolationEnabled = false
     let isDynamicAtrEnabled = false
     let shouldCollectCoverage = false
+    let useStatementCoverage = false
     let hasWarnedMissingBeforeEachTaskResult = false
     let hasWarnedMissingBeforeEachRetryResult = false
     // Array of test names that have been retried and the reason
@@ -751,11 +752,11 @@ export default function initializeBrowserSupport () {
     // Track test errors suppressed by test management so we can still report them to Datadog.
     const suppressedTestFailures = new Map()
 
-    // Track the most recently loaded window in the AUT. Updated via the 'window:load'
-    // event so we always get the real app window (after cy.visit()), not the
-    // about:blank window that exists when beforeEach runs. If the test later navigates
-    // to a cross-origin URL, safeGetRum() handles the access error.
+    // A shared app can load once in before(), before any test-scoped cy.on listener exists.
     let originalWindow
+    Cypress.on('window:load', (win) => {
+      originalWindow = win
+    })
 
     let currentTestCommands = []
     const commandStartTimes = new Map()
@@ -1109,10 +1110,6 @@ export default function initializeBrowserSupport () {
       currentTestCommands = []
       commandStartTimes.clear()
 
-      cy.on('window:load', (win) => {
-        originalWindow = win
-      })
-
       runBeforeEachTask({
         testId: currentTest.id,
         testName,
@@ -1121,7 +1118,8 @@ export default function initializeBrowserSupport () {
         isEfdRetry: Cypress.mocha.getRunner().suite.ctx.currentTest._ddIsEfdRetry,
         efdRetryIndex: Cypress.mocha.getRunner().suite.ctx.currentTest._ddEfdRetryIndex,
       }).then(({ traceId, shouldSkip, shouldDiscard }) => {
-        if (shouldDiscard) {
+        if (shouldDiscard || shouldSkip) {
+          // No active span was opened. after:spec reports the skip without another browser round trip.
           this.currentTest._ddShouldDiscard = true
         }
         let rumCookiePromise
@@ -1178,6 +1176,7 @@ export default function initializeBrowserSupport () {
           isTestIsolationEnabled = suiteConfig.isTestIsolationEnabled
           isDynamicAtrEnabled = suiteConfig.isDynamicAtrEnabled
           shouldCollectCoverage = Boolean(suiteConfig.shouldCollectCoverage)
+          useStatementCoverage = suiteConfig.coverageFormat === 'statements'
           isTextTerminal = suiteConfig.isTextTerminal
           if (isTextTerminal) {
             // The first test event can precede this task, and an earlier user hook can skip our beforeEach.
@@ -1279,11 +1278,12 @@ export default function initializeBrowserSupport () {
         }
       }
       let coverage
-      if (shouldCollectCoverage) {
+      if (shouldCollectCoverage && originalWindow) {
         try {
-          coverage = originalWindow.__coverage__
+          const data = originalWindow.__coverage__
+          coverage = data && useStatementCoverage ? serializeCoverage(data) : data
         } catch {
-          // ignore error and continue
+          // The app can be cross-origin or expose invalid coverage. Still finish the test.
         }
       }
 
@@ -1305,6 +1305,27 @@ export default function initializeBrowserSupport () {
   const supportRoot = Cypress.mocha.getRootSuite()
   supportRoot[Symbol.for('dd-trace.cypress.install-lifecycle')] = installLifecycleHooks
   if (!supportRoot[Symbol.for('dd-trace.cypress.defer-lifecycle')]) installLifecycleHooks()
+}
+
+/**
+ * Keep the Istanbul object graph out of cy.task: Cypress scans nested objects for binary data
+ * with a linear search through all previously visited objects. Only statements feed line coverage.
+ * @param {Record<string, import('istanbul-lib-coverage').FileCoverageData & { all?: boolean }>} coverage
+ */
+function serializeCoverage (coverage) {
+  const files = []
+  for (const filename of Object.keys(coverage)) {
+    const file = coverage[filename]
+    const locations = []
+    const hits = []
+    for (const id of Object.keys(file.s)) {
+      const { start, end } = file.statementMap[id]
+      locations.push(start.line, start.column, end.line, end.column)
+      hits.push(file.s[id])
+    }
+    files.push([filename, locations, hits, file.all === true])
+  }
+  return JSON.stringify(files)
 }
 
 // If the test is using multi domain with cy.origin, trying to access
