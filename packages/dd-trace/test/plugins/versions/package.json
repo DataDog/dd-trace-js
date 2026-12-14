@@ -157,7 +157,7 @@
     "google-auth-library": "11.4.0",
     "google-gax": "6.10.0",
     "graphql": "16.14.2",
-    "graphql-jit": "0.10.1",
+    "graphql-jit": "0.10.2",
     "graphql-tag": "2.12.7",
     "graphql-tools": "10.0.10",
     "graphql-yoga": "6.1.1",
