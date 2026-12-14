@@ -20,6 +20,7 @@ const identifierPattern = /^[$A-Z_a-z][$\w]*$/
 
 module.exports = {
   awaitContextCallback,
+  compileGraphqlJitAbstractTypesInline,
   configureGraphqlJitCompileObject,
   configureGraphqlJitDeferredField,
   configureGraphqlJitExecute,
@@ -446,6 +447,25 @@ function createAwaitedContextCallback (state, insertionTarget, ancestry) {
     callbackStatements,
     callbackVariable,
   }
+}
+
+/**
+ * graphql-jit 0.8.12, 0.9.6 and 0.10.2 compile abstract-type branches into shared hoisted handlers that receive
+ * their response path at runtime. The handlers are compiled once with a path relative to the abstract field, so the
+ * compile-time path analysis would give every field below them a wrong collapsed path and parent. Keep compiling
+ * those branches inline, where each field's full path is known.
+ *
+ * @param {object} _state
+ * @param {import('estree').FunctionDeclaration} node
+ */
+function compileGraphqlJitAbstractTypesInline (_state, node) {
+  const conditions = query(node, 'IfStatement:has(CallExpression[callee.name="hasNestedAbstractType"])')
+  assert.strictEqual(
+    conditions.length,
+    1,
+    'compileGraphqlJitAbstractTypesInline: hoisted handler condition not found'
+  )
+  conditions[0].test = { type: 'Literal', value: false, raw: 'false' }
 }
 
 /**

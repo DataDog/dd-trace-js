@@ -189,6 +189,7 @@ function createMatcher (dcModule) {
   const {
     awaitContextCallback,
     configureGraphqlFastPath,
+    compileGraphqlJitAbstractTypesInline,
     configureGraphqlJitCompileObject,
     configureGraphqlJitDeferredField,
     configureGraphqlJitExecute,
@@ -218,6 +219,7 @@ function createMatcher (dcModule) {
   matcher.addTransform('awaitContextCallback', awaitContextCallback)
   matcher.addTransform('waitForAsyncEnd', waitForAsyncEnd)
   matcher.addTransform('configureGraphqlFastPath', configureGraphqlFastPath)
+  matcher.addTransform('compileGraphqlJitAbstractTypesInline', compileGraphqlJitAbstractTypesInline)
   matcher.addTransform('configureGraphqlJitCompileObject', configureGraphqlJitCompileObject)
   matcher.addTransform('configureGraphqlJitDeferredField', configureGraphqlJitDeferredField)
   matcher.addTransform('configureGraphqlJitExecute', configureGraphqlJitExecute)
