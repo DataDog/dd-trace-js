@@ -483,7 +483,7 @@ describe('Telemetry profiler product', () => {
    * @param {boolean} [telemetryEnabled]
    */
   function start (profilingEnabled, telemetryEnabled = true) {
-    telemetry.start({
+    const config = {
       telemetry: {
         DD_INSTRUMENTATION_TELEMETRY_ENABLED: telemetryEnabled,
         DD_TELEMETRY_HEARTBEAT_INTERVAL: DEFAULT_HEARTBEAT_INTERVAL,
@@ -499,7 +499,9 @@ describe('Telemetry profiler product', () => {
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
       env: 'preprod',
       tags: { 'runtime-id': '1a2b3c' },
-    }, { _pluginsByName: {} })
+    }
+    telemetry.start(config, { _pluginsByName: {} })
+    return config
   }
 
   /**
@@ -600,12 +602,11 @@ describe('Telemetry profiler product', () => {
   })
 
   it('keeps a pending retry of another request when an outdated profiler change fails', () => {
-    start('auto')
+    const config = start('auto')
     holdNextRequest = true
     telemetry.updateProfilerEnabled(true)
     telemetry.updateProfilerEnabled(false)
     const configuration = [{ name: 'DD_TRACE_SAMPLE_RATE', value: 0.5, origin: 'remote_config', seq_id: 1 }]
-    const config = { telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
     // The first update only records the configuration; the second one sends it, and fails.
     telemetry.updateConfig(configuration, config)
     failNextRequest = true
@@ -624,9 +625,8 @@ describe('Telemetry profiler product', () => {
   })
 
   it('still batches a pending retry of another request with a profiler change', () => {
-    start('auto')
+    const config = start('auto')
     const configuration = [{ name: 'DD_TRACE_SAMPLE_RATE', value: 0.5, origin: 'remote_config', seq_id: 1 }]
-    const config = { resource: {}, telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
     telemetry.updateConfig(configuration, config)
     failNextRequest = true
     telemetry.updateConfig(configuration, config)
