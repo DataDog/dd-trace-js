@@ -575,6 +575,24 @@ describe('profiler', () => {
       sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, true)
     })
 
+    it('reports a profiler that fails to start as stopped', async () => {
+      profilingModule.profiler.start.returns(false)
+
+      publishConfig('true')
+      await flushReports()
+
+      sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, false)
+    })
+
+    it('reports a profiler whose start throws as stopped', async () => {
+      profilingModule.profiler.start.throws(new Error('No native binding'))
+
+      publishConfig('true')
+      await flushReports()
+
+      sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, false)
+    })
+
     it('reports a profiler that stopped itself', async () => {
       publishConfig('true')
       await flushReports()
