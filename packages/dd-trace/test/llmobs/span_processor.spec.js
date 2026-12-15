@@ -486,6 +486,7 @@ describe('span processor', () => {
     })
 
     for (const [how, change, expected] of [
+      ['leaves alone', () => {}, 'Check the weather'],
       ['redacts', span => { span.intent = '[redacted]' }, '[redacted]'],
       ['sets to undefined', span => { span.intent = undefined }, undefined],
       ['deletes', span => { delete span.intent }, undefined],

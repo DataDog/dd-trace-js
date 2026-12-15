@@ -61,8 +61,9 @@ const LLMObsTagger = require('./tagger')
 class LLMObservabilitySpan {
   /**
    * @param {string} kind span kind
+   * @param {string} [intent]
    */
-  constructor (kind) {
+  constructor (kind, intent) {
     this.input = []
     this.output = []
 
@@ -70,7 +71,7 @@ class LLMObservabilitySpan {
     this.kind = kind
 
     /** @type {string | undefined} */
-    this.intent = undefined
+    this.intent = intent
 
     this._tags = {}
   }
@@ -268,8 +269,7 @@ class LLMObsSpanProcessor {
       }
     }
 
-    const llmObsSpan = new LLMObservabilitySpan(spanKind)
-    llmObsSpan.intent = mlObsTags[INTENT]
+    const llmObsSpan = new LLMObservabilitySpan(spanKind, mlObsTags[INTENT])
     const isExperiment = spanKind === 'experiment'
     const hasExperimentInput = isExperiment && Object.hasOwn(mlObsTags, EXPERIMENT_INPUT)
     const hasExperimentOutput = isExperiment && Object.hasOwn(mlObsTags, EXPERIMENT_OUTPUT)
