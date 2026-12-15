@@ -134,7 +134,7 @@ class LLMObsTagger {
       registry.get(parent)?.[ML_APP] ||
       span.context()._trace.tags[PROPAGATED_ML_APP_KEY] ||
       this.#config.llmobs.DD_LLMOBS_ML_APP ||
-      this.#config.service // this should always have a default
+      this.#config.resource.DD_SERVICE // this should always have a default
 
     if (!spanMlApp) {
       throw new Error(

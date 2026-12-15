@@ -5,7 +5,7 @@ const { FILE_FALLBACK, IMAGE_FALLBACK, stringifyOrEmpty } = require('./utils')
 
 /**
  * @typedef {import('../mcp-servers').ClientServer} ClientServer
- * @typedef {import('../mcp-servers').McpToolLink} McpToolLink
+ * @typedef {import('../integrations/mcp').McpToolLink} McpToolLink
  * @typedef {import('../../../../../index').aiguard.McpServer} McpServer
  * @typedef {{ messages: Array<object>, mcpServers?: McpServer[] }} Evaluation The messages of one
  *   evaluation, with the MCP servers that their tool calls reference.

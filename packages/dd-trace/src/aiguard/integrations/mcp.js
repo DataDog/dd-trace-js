@@ -3,10 +3,21 @@
 const { channel, tracingChannel } = require('dc-polyfill')
 
 const log = require('../../log')
-const { createClientServer, recordListedTools, recordToolSchema } = require('../mcp-servers')
+const { createClientServer } = require('../mcp-servers')
 
 /** @typedef {import('../mcp-servers').ClientServer} ClientServer */
 /** @typedef {import('../mcp-servers').TransportInfo} TransportInfo */
+
+/**
+ * @typedef {object} ListedTool
+ * @property {ClientServer} server The server of the client, without ID and tools.
+ * @property {string} originalName
+ */
+
+/**
+ * @typedef {Map<string, ListedTool>} McpToolLink The client-managed MCP tools of one model request, by
+ *   model-visible name.
+ */
 
 /**
  * @typedef {object} AgentsServerOptions The options of an MCP server class of `@openai/agents`.
@@ -39,8 +50,9 @@ const agentsServerConstructors = [
 // @openai/agents gives the model a function tool with a copy of the listed schema, built by mcpToFunctionTool.
 const agentsFunctionToolEndChannel = tracingChannel('orchestrion:@openai/agents-core:mcpToFunctionTool').end
 
-/** @type {WeakMap<object, ClientServer|undefined>} */
-const serversByTransport = new WeakMap()
+/** @type {WeakMap<object, ListedTool>} */
+const toolsBySchema = new WeakMap()
+let hasRecordedTools = false
 /** @type {WeakMap<object, ClientServer>} */
 const serversByAgentsServer = new WeakMap()
 
@@ -71,27 +83,11 @@ function disable () {
 }
 
 /**
- * Returns the server of a client transport. The entry stays the same for the life of the
- * transport.
- *
- * @param {object} transport
- * @param {TransportInfo|undefined} info
- * @returns {ClientServer|undefined}
- */
-function resolveServer (transport, info) {
-  if (serversByTransport.has(transport)) return serversByTransport.get(transport)
-
-  const server = createClientServer(info)
-  serversByTransport.set(transport, server)
-  return server
-}
-
-/**
- * @param {{ transport: object, transportInfo: TransportInfo|undefined, tools: unknown }} ctx
+ * @param {{ transportInfo: TransportInfo|undefined, tools: unknown }} ctx
  */
 function onListToolsResult (ctx) {
   try {
-    recordListedTools(resolveServer(ctx.transport, ctx.transportInfo), ctx.tools)
+    recordListedTools(createClientServer(ctx.transportInfo), ctx.tools)
   } catch (error) {
     log.debug('AIGuard: unable to record the listed MCP tools: %s', error?.message)
   }
@@ -151,4 +147,57 @@ function onAgentsFunctionTool (ctx) {
   }
 }
 
-module.exports = { enable, disable }
+/**
+ * Records the schema object of one MCP tool, so that a model request can link a function tool with
+ * this parameters object to the MCP server.
+ *
+ * @param {ClientServer|undefined} server
+ * @param {unknown} schema
+ * @param {unknown} originalName The original MCP tool name.
+ */
+function recordToolSchema (server, schema, originalName) {
+  if (!server || schema === null || typeof schema !== 'object' || typeof originalName !== 'string') return
+
+  toolsBySchema.set(schema, { server, originalName })
+  hasRecordedTools = true
+}
+
+/**
+ * Records the input schema of each listed tool, so that a model request can link a function tool
+ * to its MCP server by schema identity.
+ *
+ * @param {ClientServer|undefined} server
+ * @param {unknown} tools
+ */
+function recordListedTools (server, tools) {
+  if (!server || !Array.isArray(tools)) return
+
+  for (const tool of tools) recordToolSchema(server, tool?.inputSchema, tool?.name)
+}
+
+/**
+ * Links the function tools of one model request to recorded MCP tools. A function tool links only when
+ * its parameters object is a recorded tool schema, never by its name alone: the input schema that a client
+ * listed, or the schema that `@openai/agents` built from it.
+ *
+ * @param {unknown} requestTools
+ * @param {(tool: object) => { name?: unknown, parameters?: unknown }|undefined} getFunction
+ * @returns {McpToolLink|undefined} undefined when no tool links.
+ */
+function linkMcpTools (requestTools, getFunction) {
+  if (!hasRecordedTools || !Array.isArray(requestTools)) return
+
+  /** @type {McpToolLink|undefined} */
+  let tools
+  for (const requestTool of requestTools) {
+    const fn = requestTool && getFunction(requestTool)
+    const listed = fn && toolsBySchema.get(/** @type {object} */ (fn.parameters))
+    if (listed && typeof fn.name === 'string') {
+      tools ??= new Map()
+      tools.set(fn.name, listed)
+    }
+  }
+  return tools
+}
+
+module.exports = { enable, disable, linkMcpTools, recordListedTools }

@@ -133,6 +133,11 @@
 /packages/dd-trace/test/tracer_metadata.spec.js @DataDog/apm-idm-js
 /packages/dd-trace/src/tracer_metadata.js @DataDog/apm-idm-js
 
+# Lambda AppSec paths also need AppSec review; keep these after the broad plugin rules.
+/packages/datadog-plugin-aws-lambda/src/appsec/ @DataDog/apm-idm-js @DataDog/asm-js
+/packages/datadog-plugin-aws-lambda/test/appsec/ @DataDog/apm-idm-js @DataDog/asm-js
+/packages/dd-trace/test/lambda/appsec*.spec.js @DataDog/serverless-aws @DataDog/apm-serverless @DataDog/asm-js
+
 # Test Optimization
 /ci/ @DataDog/ci-app-libraries
 

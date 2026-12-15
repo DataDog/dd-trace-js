@@ -1664,8 +1664,9 @@ describe('OpenTelemetry Traces', () => {
       const traceExporter = createOtlpTraceExporter(traceConfig)
       const statsConfig = {
         OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'http://localhost:4318/v1/metrics',
-        service: 'svc',
+        resource: { DD_SERVICE: 'svc' },
         tags: { 'runtime-id': 'initial-stats-id' },
+        tracing: {},
       }
       processTags.initialize(statsConfig)
       const statsExporter = createOtlpSpanStatsExporter(statsConfig)
