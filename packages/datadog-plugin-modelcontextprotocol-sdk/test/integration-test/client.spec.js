@@ -15,6 +15,11 @@ const {
 const { withVersions } = require('../../../dd-trace/test/setup/mocha')
 
 describe('esm', () => {
+  const nodeOptions = [
+    process.env.NODE_OPTIONS,
+    '--import dd-trace/initialize.mjs',
+  ].filter(Boolean).join(' ')
+
   let agent
   let proc
 
@@ -36,11 +41,6 @@ describe('esm', () => {
     })
 
     it('is instrumented', async () => {
-      const nodeOptions = [
-        process.env.NODE_OPTIONS,
-        '--import dd-trace/initialize.mjs',
-      ].filter(Boolean).join(' ')
-
       const traces = []
       const res = agent.assertMessageReceived(({ headers, payload }) => {
         assert.strictEqual(headers.host, `127.0.0.1:${agent.port}`)
@@ -59,6 +59,23 @@ describe('esm', () => {
       })
 
       await res
+    }).timeout(20000)
+
+    it('publishes the listTools result of the ESM build', async () => {
+      let stdout = ''
+
+      proc = await spawnPluginIntegrationTestProcAndExpectExit(sandboxCwd(), 'client-list-tools.mjs', agent.port, {
+        NODE_OPTIONS: nodeOptions,
+      }, undefined, data => {
+        stdout += data.toString()
+      })
+
+      const marker = stdout.match(/MCP_LIST_TOOLS_RESULT:(.+)/)
+      assert.ok(marker, `Expected the MCP_LIST_TOOLS_RESULT output marker, got: ${stdout}`)
+      assert.deepStrictEqual(JSON.parse(marker[1]), {
+        published: [{ transport: 'unknown', tools: ['echo'] }],
+        listed: ['echo'],
+      })
     }).timeout(20000)
   })
 })
