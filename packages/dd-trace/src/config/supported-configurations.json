@@ -917,7 +917,8 @@
         "default": "false",
         "configurationNames": [
           "dsmEnabled"
-        ]
+        ],
+        "remote": "packages/dd-trace/test/config/index.spec.js::should apply and clear DD_DATA_STREAMS_ENABLED from remote config"
       }
     ],
     "DD_DATA_STREAMS_HTTP_ENABLED": [

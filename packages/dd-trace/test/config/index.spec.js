@@ -7164,6 +7164,12 @@ rules:
         )
       })
 
+      it('should apply and clear DD_DATA_STREAMS_ENABLED from remote config', () => {
+        assertAppliedAndCleared(
+          getConfig(), 'DD_DATA_STREAMS_ENABLED', 'dataStreams.DD_DATA_STREAMS_ENABLED', 'true', true, false
+        )
+      })
+
       it('should apply and clear DD_DYNAMIC_INSTRUMENTATION_ENABLED from remote config', () => {
         assertAppliedAndCleared(
           getConfig(),
