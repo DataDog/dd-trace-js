@@ -1912,34 +1912,37 @@ describe('check-require-cache', () => {
 })
 
 describe('rewriter source-map trailer', () => {
-  const rewriterPath = require.resolve('../../../src/helpers/rewriter')
+  // utils.js builds the trailer that index.js appends.
+  for (const file of ['index.js', 'utils.js']) {
+    const rewriterPath = resolve(__dirname, '../../../src/helpers/rewriter', file)
 
-  it('does not embed a sourceMappingURL comment token in its own source', () => {
-    const source = readFileSync(rewriterPath, 'utf8')
+    it(`does not embed a sourceMappingURL comment token in ${file}`, () => {
+      const source = readFileSync(rewriterPath, 'utf8')
 
-    assert.doesNotMatch(source, /\/\/[#@]\s*sourceMappingURL=/)
-  })
+      assert.doesNotMatch(source, /\/\/[#@]\s*sourceMappingURL=/)
+    })
 
-  it('does not crash source-map-support when formatting a frame in its own file', () => {
-    const sourceMapSupport = require('source-map-support')
-    const originalPrepareStackTrace = Error.prepareStackTrace
-    sourceMapSupport.install({ environment: 'node', handleUncaughtExceptions: false })
+    it(`does not crash source-map-support when formatting a frame in ${file}`, () => {
+      const sourceMapSupport = require('source-map-support')
+      const originalPrepareStackTrace = Error.prepareStackTrace
+      sourceMapSupport.install({ environment: 'node', handleUncaughtExceptions: false })
 
-    try {
-      const boom = vm.runInThisContext(
-        '(function boom () { return new Error("boom") })',
-        { filename: rewriterPath }
-      )
+      try {
+        const boom = vm.runInThisContext(
+          '(function boom () { return new Error("boom") })',
+          { filename: rewriterPath }
+        )
 
-      const { stack } = boom()
+        const { stack } = boom()
 
-      assert.match(stack, /rewriter[/\\]index\.js/)
-    } finally {
-      Error.prepareStackTrace = originalPrepareStackTrace
-      sourceMapSupport.resetRetrieveHandlers()
-      delete require.cache[require.resolve('source-map-support')]
-    }
-  })
+        assert.ok(stack.includes(rewriterPath), stack)
+      } finally {
+        Error.prepareStackTrace = originalPrepareStackTrace
+        sourceMapSupport.resetRetrieveHandlers()
+        delete require.cache[require.resolve('source-map-support')]
+      }
+    })
+  }
 })
 
 describe('rewriter initialization', () => {

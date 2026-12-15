@@ -1,7 +1,7 @@
 import * as Module from 'module'
 
 const require = Module.createRequire(import.meta.url)
-const { getScaRewriteTarget } = require('./sca-targets.js')
+const { getScaRewriteTarget } = require('./sca/targets.js')
 const { getRewriteTarget } = require('./targets.js')
 let rewriter
 

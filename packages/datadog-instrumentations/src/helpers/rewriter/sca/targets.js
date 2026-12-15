@@ -10,7 +10,7 @@ let enabled
 
 /**
  * @param {string} filename Path or `file://` URL, with forward slashes
- * @returns {import('./targets').RewriteTarget|undefined}
+ * @returns {import('../targets').RewriteTarget|undefined}
  */
 function getScaRewriteTarget (filename) {
   if (!isScaEnabled()) return
@@ -33,7 +33,7 @@ function getScaRewriteTarget (filename) {
  * @returns {Array<{ module: { name: string, versionRange: string, filePath: string }, channelName: string }>}
  */
 function getScaInstrumentations () {
-  return require('./sca-instrumentations.json')
+  return require('./instrumentations.json')
 }
 
 function getTargets () {
@@ -48,7 +48,7 @@ function getTargets () {
 
 function isScaEnabled () {
   // Read without its registered default, so a loader worker never loads the configuration defaults table.
-  enabled ??= require('../../../../dd-trace/src/config/helper')
+  enabled ??= require('../../../../../dd-trace/src/config/helper')
     .getValueFromEnvSources('DD_APPSEC_SCA_ENABLED', true) === true
   return enabled
 }

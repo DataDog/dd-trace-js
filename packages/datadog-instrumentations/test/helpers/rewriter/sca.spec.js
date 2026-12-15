@@ -12,7 +12,7 @@ const { channel } = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 
-const { getScaInstrumentations } = require('../../../src/helpers/rewriter/sca-targets')
+const { getScaInstrumentations } = require('../../../src/helpers/rewriter/sca/targets')
 const { getRewriteTarget } = require('../../../src/helpers/rewriter/targets')
 
 const packageDirectory = resolve(__dirname, 'node_modules', 'test-sca')
@@ -50,13 +50,12 @@ describe('rewriter Runtime SCA targets', () => {
 
   /**
    * @param {object[]} table
-   * @param {Record<string, object>} [stubs]
+   * @param {Record<string, object>} [scaStubs] Replacements for modules the Runtime SCA rewriter requires
    */
-  function createRewriter (table, stubs = {}) {
-    const scaTargets = proxyquire('../../../src/helpers/rewriter/sca-targets', {
-      './sca-instrumentations.json': table,
-    })
-    return proxyquire('../../../src/helpers/rewriter', { './sca-targets': scaTargets, ...stubs })
+  function createRewriter (table, scaStubs = {}) {
+    const targets = proxyquire('../../../src/helpers/rewriter/sca/targets', { './instrumentations.json': table })
+    const scaRewriter = proxyquire('../../../src/helpers/rewriter/sca', { './targets': targets, ...scaStubs })
+    return proxyquire('../../../src/helpers/rewriter', { './sca/targets': targets, './sca': scaRewriter })
   }
 
   /**
@@ -218,14 +217,14 @@ describe('rewriter Runtime SCA targets', () => {
   })
 
   it('keeps the original code when the transformer no longer declares its diagnostics channel import', () => {
-    const { publishEntry } = require('../../../src/helpers/rewriter/transforms/entry')
+    const { publishEntry } = require('../../../src/helpers/rewriter/sca/entry')
     const failures = record('dd-trace:sca:rewrite:failed')
     const rewriter = createRewriter([
       entry('declared', { functionName: 'declared' }),
       entry('arrow', { expressionName: 'arrow' }),
     ], {
       // Stands in for a code-transformer version that renames or drops the import this transform builds on.
-      './transforms/entry': {
+      './entry': {
         publishEntry: (state, ...args) =>
           publishEntry({ ...state, transforms: { ...state.transforms, tracingChannelImport () {} } }, ...args),
       },
@@ -245,7 +244,7 @@ describe('rewriter Runtime SCA targets', () => {
   })
 
   it('publishes every vulnerable function when the rewrite fails after instrumenting some of them', () => {
-    const { publishEntry } = require('../../../src/helpers/rewriter/transforms/entry')
+    const { publishEntry } = require('../../../src/helpers/rewriter/sca/entry')
     const failures = record('dd-trace:sca:rewrite:failed')
     const entries = record('orchestrion:test-sca:declared')
     const rewriter = createRewriter([
@@ -253,7 +252,7 @@ describe('rewriter Runtime SCA targets', () => {
       entry('arrow', { expressionName: 'arrow' }),
     ], {
       // `declared` is instrumented before the transform of `arrow` throws.
-      './transforms/entry': {
+      './entry': {
         publishEntry (state, ...args) {
           if (state.channelName === 'arrow') throw new Error('transform failed')
           return publishEntry(state, ...args)
@@ -327,7 +326,7 @@ describe('rewriter Runtime SCA targets', () => {
   })
 
   describe('in the ES module loader hooks', () => {
-    const tablePath = join(rewriterDirectory, 'sca-instrumentations.json')
+    const tablePath = join(rewriterDirectory, 'sca', 'instrumentations.json')
     const defaultsPath = resolve(__dirname, '../../../../dd-trace/src/config/defaults.js')
     const targetFilename = join(packageDirectory, 'index.mjs')
     const targetSource = readFileSync(targetFilename, 'utf8')
