@@ -128,9 +128,6 @@ describe('Cypress plugin run lifecycle', () => {
         },
       },
     }
-    sinon.stub(cypressPlugin, 'applySkippedCoverageToTestSessionCoverage').returns(false)
-    sinon.stub(cypressPlugin, 'getTestCodeCoverageLinesTotal').returns(undefined)
-    sinon.stub(cypressPlugin, 'reportTestSessionCoverage')
     sinon.stub(cypressPlugin, 'ciVisEvent')
 
     return { testModuleSpan, testSessionSpan, createSpan }
