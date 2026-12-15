@@ -14,6 +14,7 @@ describe('KMS peer attribution', () => {
 
     // Serverless detection is cached at startup by the tracer and its plugins.
     const args = [
+      '--dns-result-order=ipv4first',
       join(__dirname, '../../../scripts/mocha-run-file.js'),
       require.resolve('./fixtures/kms-peer-attribution'),
     ]
