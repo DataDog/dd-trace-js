@@ -12,25 +12,22 @@ const MENTIONS_ESM = /(?<![$\w])(?:import|export)(?![$\w])/
 let transpiler
 
 /**
- * Bun's onLoad only supplies a path. Its runtime can infer a format from
- * syntax even when the extension or package type suggests the opposite. For
- * example, untyped .js with CommonJS exports loads as CommonJS through either
- * require() or import(), but untyped .js with ESM exports loads as ESM.
+ * Trust explicit .mjs and .cjs extensions. For .js, Bun can infer a format
+ * from syntax regardless of the package type or how the file was loaded.
  *
- * Only handle syntax that establishes a format in both the native loader and
- * the plugin's source loader. In particular, don't change the shape of a
- * script with no exports by injecting an import or a require into it.
- *
- * Only files targeted by an instrumentation reach this function. Static ESM
- * syntax is detected with Bun's native `Bun.Transpiler.scan()`. Once static
- * ESM is ruled out, a targeted file mentioning `module` or `exports` is
+ * Leave .js files without format markers to Bun. Once static ESM is ruled
+ * out, a targeted .js file mentioning `module` or `exports` is
  * treated as CommonJS, covering UMD bundles, TypeScript barrels, and bundlers
  * such as rolldown that export through `Object.defineProperty(exports, ...)`.
  *
  * @param {string} source
+ * @param {string} filename
  * @returns {'commonjs'|'module'|undefined}
  */
-function getFormat (source) {
+function getFormat (source, filename) {
+  if (filename.endsWith('.mjs')) return 'module'
+  if (filename.endsWith('.cjs')) return 'commonjs'
+
   const mentionsCommonJs = MENTIONS_COMMONJS.test(source)
   const mentionsEsm = MENTIONS_ESM.test(source)
   if (!mentionsCommonJs && !mentionsEsm) return
