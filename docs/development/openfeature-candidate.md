@@ -1,4 +1,25 @@
-# Local OpenFeature SDK Candidate
+# OpenFeature SDK Validation
+
+## Published SDK
+
+The vendor dependencies include the released building blocks. Install the locked root dependencies, then run
+the normal vendor build with the repository's pinned Bun version:
+
+```sh
+bun install --frozen-lockfile
+cd vendor
+bun install --config=../bunfig.toml --frozen-lockfile
+cd ..
+npm run test:openfeature
+npm run test:integration:openfeature
+npm pack --pack-destination /path/to/local-artifacts
+```
+
+The vendor install runs its build automatically and removes local candidate bundles and provenance metadata.
+Use this published-dependency path for release validation. The public intake scenario below can also verify
+an independently installed tracer tarball.
+
+## Local SDK Candidate
 
 Use this development path to test unreleased building blocks through the tracer's actual vendored entrypoints.
 It does not change dependency pins or lockfiles. Do not publish an artifact built this way.
@@ -37,5 +58,4 @@ node integration-tests/openfeature/app/building-blocks.js
 That scenario uses a local HTTP receiver, no credentials, and the public provider and tracking APIs. It checks
 offline readiness, ten local evaluations, one deduplicated exposure, evaluation delivery, and token exclusion.
 
-Before release, update the vendor pins to published SDK versions containing these APIs and rebuild normally.
-A normal vendor rebuild replaces the candidate bundles. The draft integration cannot ship against the older pin.
+After candidate testing, rebuild normally from the published vendor pins before packaging a release artifact.
