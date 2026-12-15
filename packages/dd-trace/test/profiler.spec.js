@@ -607,6 +607,63 @@ describe('profiler', () => {
     })
   })
 
+  // Each test name is referenced by `remote` in supported-configurations.json and checked by CI.
+  describe('remote configuration', () => {
+    let deliver
+
+    beforeEach(() => {
+      const freshProxyquire = proxyquire.noPreserveCache()
+      const getConfig = freshProxyquire('../src/config', {})
+      const config = getConfig({ service: 'service' })
+      const { enable } = require('../src/config/remote_config')
+      let handleApmTracing
+      const rc = {
+        updateCapabilities: sinon.spy(),
+        subscribeProducts: sinon.spy(),
+        setBatchHandler: (products, handler) => { handleApmTracing = handler },
+      }
+      enable(rc, config, () => {})
+
+      deliver = (sdkConfig, action = 'toApply') => {
+        const item = {
+          id: 'profiling',
+          path: 'datadog/1/APM_TRACING/profiling',
+          file: { sdk_config: { config: sdkConfig } },
+        }
+        handleApmTracing({
+          toApply: action === 'toApply' ? [item] : [],
+          toModify: action === 'toModify' ? [item] : [],
+          toUnapply: action === 'toUnapply' ? [item] : [],
+          ack: () => {},
+          error: () => {},
+        })
+      }
+    })
+
+    it('should start and stop the profiler from remote config', () => {
+      deliver({ DD_PROFILING_ENABLED: 'true' })
+      assert.strictEqual(profiler.isStarted(), true)
+
+      deliver({ DD_PROFILING_ENABLED: 'true' }, 'toUnapply')
+      assert.strictEqual(profiler.isStarted(), false)
+    })
+
+    it('should restart the profiler with DD_PROFILING_UPLOAD_PERIOD from remote config', () => {
+      const { start, stop } = profilingModule.profiler
+      deliver({ DD_PROFILING_ENABLED: 'true' })
+      assert.strictEqual(start.lastCall.args[0].DD_PROFILING_UPLOAD_PERIOD, 65)
+
+      deliver({ DD_PROFILING_ENABLED: 'true', DD_PROFILING_UPLOAD_PERIOD: '15' }, 'toModify')
+      sinon.assert.calledOnce(stop)
+      assert.strictEqual(start.lastCall.args[0].DD_PROFILING_UPLOAD_PERIOD, 15)
+
+      deliver({ DD_PROFILING_ENABLED: 'true' }, 'toModify')
+      sinon.assert.calledTwice(stop)
+      sinon.assert.calledThrice(start)
+      assert.strictEqual(start.lastCall.args[0].DD_PROFILING_UPLOAD_PERIOD, 65)
+    })
+  })
+
   describe('start/stop/label passthroughs', () => {
     it('start attempts a profiler start and returns its result', () => {
       const config = { profiling: { DD_PROFILING_ENABLED: 'true' } }

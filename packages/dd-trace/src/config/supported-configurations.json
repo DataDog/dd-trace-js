@@ -875,7 +875,7 @@
           "codeOriginForSpans.enabled"
         ],
         "default": "true",
-        "remote": "packages/dd-trace/test/config/index.spec.js::should apply and clear DD_CODE_ORIGIN_FOR_SPANS_ENABLED from remote config"
+        "remote": "integration-tests/code-origin-remote-config.spec.js::should disable code origin tags at runtime via remote config"
       }
     ],
     "DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED": [
@@ -918,7 +918,7 @@
         "configurationNames": [
           "dsmEnabled"
         ],
-        "remote": "packages/dd-trace/test/config/index.spec.js::should apply and clear DD_DATA_STREAMS_ENABLED from remote config"
+        "remote": "packages/dd-trace/test/datastreams/runtime_toggle.spec.js::toggles the processor from a delivered APM_TRACING sdk_config payload"
       }
     ],
     "DD_DATA_STREAMS_HTTP_ENABLED": [
@@ -998,7 +998,7 @@
           "dynamicInstrumentation.enabled"
         ],
         "default": "false",
-        "remote": "packages/dd-trace/test/config/index.spec.js::should apply and clear DD_DYNAMIC_INSTRUMENTATION_ENABLED from remote config"
+        "remote": "packages/dd-trace/test/proxy.spec.js::should start and stop Dynamic Instrumentation from remote config"
       }
     ],
     "DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS": [
@@ -1699,7 +1699,7 @@
           "logInjection"
         ],
         "default": "true",
-        "remote": "packages/dd-trace/test/config/index.spec.js::should apply and clear DD_LOGS_INJECTION from remote config"
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_LOGS_INJECTION from remote config"
       }
     ],
     "DD_LOGS_OTEL_ENABLED": [
@@ -1856,7 +1856,7 @@
         "allowed": "false|true|auto|1|0",
         "transform": "normalizeProfilingEnabled",
         "default": "false",
-        "remote": "packages/dd-trace/test/config/index.spec.js::should apply and clear DD_PROFILING_ENABLED from remote config",
+        "remote": "packages/dd-trace/test/profiler.spec.js::should start and stop the profiler from remote config",
         "__TODO__": "The alias is deprecated and should log. This needs an re-implementation.",
         "aliases": [
           "DD_EXPERIMENTAL_PROFILING_ENABLED"
@@ -1954,7 +1954,7 @@
         "implementation": "B",
         "type": "int",
         "default": "65",
-        "remote": "packages/dd-trace/test/config/index.spec.js::should apply and clear DD_PROFILING_UPLOAD_PERIOD from remote config"
+        "remote": "packages/dd-trace/test/profiler.spec.js::should restart the profiler with DD_PROFILING_UPLOAD_PERIOD from remote config"
       }
     ],
     "DD_PROFILING_UPLOAD_TIMEOUT": [
@@ -2132,7 +2132,7 @@
         "implementation": "A",
         "type": "map",
         "default": "",
-        "remote": "packages/dd-trace/test/config/index.spec.js::should apply and clear DD_TAGS from remote config",
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_TAGS from remote config",
         "configurationNames": [
           "tags"
         ]
@@ -3027,9 +3027,9 @@
     ],
     "DD_TRACE_ELECTRON_ENABLED": [
       {
-        "implementation": "A",
+        "implementation": "B",
         "type": "boolean",
-        "default": "true"
+        "default": "false"
       }
     ],
     "DD_TRACE_ENABLED": [
@@ -3037,7 +3037,7 @@
         "implementation": "A",
         "type": "boolean",
         "default": "true",
-        "remote": "packages/dd-trace/test/config/index.spec.js::should apply and clear DD_TRACE_ENABLED from remote config"
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_TRACE_ENABLED from remote config"
       }
     ],
     "DD_TRACE_ENCODING_DEBUG": [
@@ -3318,7 +3318,7 @@
         "type": "array",
         "namespace": "tracing",
         "default": "",
-        "remote": "packages/dd-trace/test/config/index.spec.js::should apply and clear DD_TRACE_HEADER_TAGS from remote config",
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_TRACE_HEADER_TAGS from remote config",
         "configurationNames": [
           "headerTags"
         ],
@@ -4226,7 +4226,7 @@
           "sampleRate"
         ],
         "default": null,
-        "remote": "packages/dd-trace/test/config/index.spec.js::should apply and clear DD_TRACE_SAMPLE_RATE from remote config",
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_TRACE_SAMPLE_RATE from remote config",
         "transform": "sampleRate"
       }
     ],
@@ -4239,7 +4239,7 @@
           "samplingRules"
         ],
         "default": "[]",
-        "remote": "packages/dd-trace/test/config/index.spec.js::should apply and clear DD_TRACE_SAMPLING_RULES from remote config",
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_TRACE_SAMPLING_RULES from remote config",
         "transform": "toCamelCase"
       }
     ],
