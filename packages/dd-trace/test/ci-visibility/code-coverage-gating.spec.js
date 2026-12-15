@@ -723,6 +723,32 @@ describe('TIA code coverage gating before collection', () => {
     sinon.restore()
   })
 
+  for (const [framework, run, suite] of [
+    ['Mocha', runInMochaInstrumentation, 'test/b.spec.js'],
+    ['Cucumber', runInCucumberInstrumentation, 'features/b.feature'],
+  ]) {
+    it(`${framework} counts only local skips and clears the selection on an empty response`, async () => {
+      const { runResults: [partial, complete] } = await run({
+        isCodeCoverageEnabled: true,
+        isCoverageReportUploadEnabled: true,
+        skippableSuitesByRun: [[suite, suite, 'outside-this-run'], []],
+        runCount: 2,
+      })
+
+      assert.strictEqual(partial.sessionFinishEvent.numSkippedSuites, 1)
+      assert.strictEqual(partial.suiteCoverageEvents.length, 1)
+      // Without backfill the percentage is unknown, but executable lines must still be reported.
+      assert.strictEqual(partial.sessionFinishEvent.testCodeCoverageLinesTotal, undefined)
+      const files = [{ filename: 'src/math.js', bitmap: Buffer.from([6]) }]
+      assert.deepStrictEqual(partial.sessionFinishEvent.testSessionCoverageFiles, files)
+
+      assert.strictEqual(complete.sessionFinishEvent.numSkippedSuites, 0)
+      assert.strictEqual(complete.suiteCoverageEvents.length, 2)
+      assert.strictEqual(complete.sessionFinishEvent.testCodeCoverageLinesTotal, 50)
+      assert.deepStrictEqual(complete.sessionFinishEvent.testSessionCoverageFiles, files)
+    })
+  }
+
   describe('Mocha', () => {
     it('skips per-suite bitmap extraction and resets when isCodeCoverageEnabled is false without skips', async () => {
       const result = await runInMochaInstrumentation({

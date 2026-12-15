@@ -334,6 +334,25 @@ function getSkippableTests (tracer, testConfiguration) {
   })
 }
 
+/**
+ * @param {{ suite: string, name: string }[] | undefined} tests
+ * @returns {Map<string, Set<string>> | undefined}
+ */
+function indexSkippableTests (tests) {
+  if (!tests?.length) return
+
+  const bySuite = new Map()
+  for (const { suite, name } of tests) {
+    let names = bySuite.get(suite)
+    if (!names) {
+      names = new Set()
+      bySuite.set(suite, names)
+    }
+    names.add(name)
+  }
+  return bySuite
+}
+
 function getKnownTests (tracer, testConfiguration) {
   return new Promise(resolve => {
     if (!tracer._tracer._exporter?.getKnownTests) {
@@ -530,14 +549,14 @@ class CypressPlugin {
   efdRetryCountByTest = {}
   efdSlowAbortedTests = {}
   earlyFlakeDetectionFaultyThreshold = 0
-  testsToSkip = []
+  #skippableTestsBySuite
   skippedTests = []
   skippedTestIds = new Set()
   skippableTestsCoverage
   testSessionCoverageMap = createCoverageMap()
   hasForcedToRunSuites = false
   hasUnskippableSuites = false
-  unskippableSuites = []
+  #unskippableSuites = new Set()
   testAnnotationsBySuite = new Map()
   knownTests = []
   isTestManagementTestsEnabled = false
@@ -634,14 +653,14 @@ class CypressPlugin {
     this.efdRetryCountByTest = {}
     this.efdSlowAbortedTests = {}
     this.earlyFlakeDetectionFaultyThreshold = 0
-    this.testsToSkip = []
+    this.#skippableTestsBySuite = undefined
     this.skippedTests = []
     this.skippedTestIds = new Set()
     this.skippableTestsCoverage = undefined
     this.testSessionCoverageMap = createCoverageMap()
     this.hasForcedToRunSuites = false
     this.hasUnskippableSuites = false
-    this.unskippableSuites = []
+    this.#unskippableSuites.clear()
     this.knownTests = []
     this.knownTestsByTestSuite = undefined
     this.isTestManagementTestsEnabled = false
@@ -1422,10 +1441,10 @@ class CypressPlugin {
         this._pendingRequestErrorTags.push({ tag: DD_CI_LIBRARY_CONFIGURATION_ERROR_SKIPPABLE_TESTS, value: 'true' })
       } else {
         const { skippableTests, correlationId, skippableTestsCoverage } = skippableTestsResponse
-        this.testsToSkip = skippableTests || []
+        this.#skippableTestsBySuite = indexSkippableTests(skippableTests)
         this.skippableTestsCoverage = skippableTestsCoverage
         this.itrCorrelationId = correlationId
-        incrementCountMetric(TELEMETRY_ITR_SKIPPED, { testLevel: 'test' }, this.testsToSkip.length)
+        incrementCountMetric(TELEMETRY_ITR_SKIPPED, { testLevel: 'test' }, skippableTests?.length ?? 0)
       }
     }
 
@@ -1459,7 +1478,7 @@ class CypressPlugin {
       for (const { absolute, relative } of details.specs) {
         const isUnskippableSuite = isMarkedAsUnskippable({ path: absolute })
         if (isUnskippableSuite) {
-          this.unskippableSuites.push(relative)
+          this.#unskippableSuites.add(relative)
         }
       }
     }
@@ -1747,6 +1766,7 @@ class CypressPlugin {
 
     // Get tests that didn't go through `dd:afterEach`
     // and create a skipped test span for each of them
+    const skippableNames = this.#skippableTestsBySuite?.get(spec.relative)
     const annotationOffsets = new Map()
     const matchedCypressTests = new Set()
     for (const cypressTest of cypressTests) {
@@ -1763,9 +1783,6 @@ class CypressPlugin {
       }
       matchedCypressTests.add(cypressTest)
 
-      const isSkippedByItr = this.testsToSkip.some(test =>
-        cypressTestName === test.name && spec.relative === test.suite
-      )
       const testSourceFile = spec.absolute && this.repositoryRoot
         ? getTestSuitePath(spec.absolute, this.repositoryRoot)
         : spec.relative
@@ -1777,7 +1794,7 @@ class CypressPlugin {
       skippedTestSpan.setTag(TEST_FINAL_STATUS, 'skip')
 
       skippedTestSpan.setTag(TEST_STATUS, 'skip')
-      if (isSkippedByItr) {
+      if (skippableNames?.has(cypressTestName)) {
         skippedTestSpan.setTag(TEST_SKIPPED_BY_ITR, 'true')
       }
       if (this.itrCorrelationId) {
@@ -2329,10 +2346,8 @@ class CypressPlugin {
         if (isEfdRetry && this.shouldSkipEfdRetry(testSuite, testName, efdRetryIndex)) {
           return { shouldSkip: true, shouldDiscard: true }
         }
-        const shouldSkip = this.testsToSkip.some(test => {
-          return testName === test.name && testSuite === test.suite
-        })
-        const isUnskippable = this.unskippableSuites.includes(testSuite)
+        const shouldSkip = this.#skippableTestsBySuite?.get(testSuite)?.has(testName) ?? false
+        const isUnskippable = this.#unskippableSuites.has(testSuite)
         const isForcedToRun = shouldSkip && isUnskippable
         const { isAttemptToFix, isDisabled, isQuarantined } = this.getTestProperties(testSuite, testName)
         // skip test

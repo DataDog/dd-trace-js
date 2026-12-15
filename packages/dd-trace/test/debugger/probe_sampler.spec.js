@@ -43,6 +43,10 @@ const EVALUATION_TIMEOUT_MS = 10
 const samplerConfig = {
   dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS: EVALUATION_TIMEOUT_MS },
 }
+const HOUR_NS = 3_600_000_000_000
+// The default budget: 10,000 events per hour
+const budget = { limit: 10_000, windowNs: HOUR_NS }
+const budgetArgs = /** @type {const} */ ([budget.limit, budget.windowNs])
 
 /** @type {GuardrailMetrics} */
 let guardrailMetrics
@@ -69,7 +73,7 @@ describe('probe sampler', function () {
 
   describe('shared buffer', function () {
     it('should create a shared buffer with the expected layout', function () {
-      const buffer = installProbeSampler(guardrailMetrics, samplerConfig)
+      const buffer = installProbeSampler(guardrailMetrics, samplerConfig, () => {})
       const sampledProbeIndexes = new Int32Array(buffer)
 
       assert(buffer instanceof SharedArrayBuffer)
@@ -77,7 +81,7 @@ describe('probe sampler', function () {
     })
 
     it('should initialize the shared buffer', function () {
-      const installedBuffer = installProbeSampler(guardrailMetrics, samplerConfig)
+      const installedBuffer = installProbeSampler(guardrailMetrics, samplerConfig, () => {})
       const installedSampledProbeIndexes = new Int32Array(installedBuffer)
 
       assert.strictEqual(Atomics.load(installedSampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 0)
@@ -95,14 +99,14 @@ describe('probe sampler', function () {
   describe('generated expressions', function () {
     it('should compile a breakpoint condition for probes without conditions', function () {
       assert.strictEqual(compileBreakpointCondition([
-        { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 200000n },
-        { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n },
+        { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 200000n, budget },
+        { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 200000n, budget: { limit: 5, windowNs: 0 } },
       ]), `(() => {
     const $dd_sampler = globalThis[Symbol.for("dd-trace")]?.[Symbol.for("dd-trace.debugger.probeSampler")]
     if ($dd_sampler === undefined) return false
     let $dd_sampled = false
-    $dd_sampled = $dd_sampler.makeSampleDecision(0, "probe-1", 200000n, false) || $dd_sampled
-    $dd_sampled = $dd_sampler.makeSampleDecision(1, "probe-2", 200000n, false) || $dd_sampled
+    $dd_sampled = $dd_sampler.makeSampleDecision(0, "probe-1", 200000n, false, 10000, 3600000000000) || $dd_sampled
+    $dd_sampled = $dd_sampler.makeSampleDecision(1, "probe-2", 200000n, false, 5, 0) || $dd_sampled
     return $dd_sampled
   })()`)
     })
@@ -115,17 +119,18 @@ describe('probe sampler', function () {
           nsBetweenSampling: 200000n,
           condition: '(foo) === (42)',
           captureSnapshot: true,
+          budget: { limit: 500, windowNs: 86_400_000_000_000 },
         },
       ]), `(() => {
     const $dd_sampler = globalThis[Symbol.for("dd-trace")]?.[Symbol.for("dd-trace.debugger.probeSampler")]
     if ($dd_sampler === undefined) return false
     let $dd_sampled = false
-    if ($dd_sampler.shouldEvaluateCondition("probe-1", true)) {
+    if ($dd_sampler.shouldEvaluateCondition(0, "probe-1", true)) {
       try {
         $dd_sampled = $dd_sampler.conditionEvaluated(0, "probe-1", ((foo) === (42)) === true,
-          200000n, true) || $dd_sampled
+          200000n, true, 500, 86400000000000) || $dd_sampled
       } catch ($dd_error) {
-        $dd_sampled = $dd_sampler.conditionError(0, "probe-1", $dd_error) || $dd_sampled
+        $dd_sampled = $dd_sampler.conditionError(0, "probe-1", $dd_error, true, 500, 86400000000000) || $dd_sampled
       }
     }
     return $dd_sampled
@@ -133,8 +138,8 @@ describe('probe sampler', function () {
     })
 
     it('should compile an expression that removes probe sampler state', function () {
-      assert.strictEqual(getRemoveProbeExpression('probe-1'),
-        'globalThis[Symbol.for("dd-trace")]?.[Symbol.for("dd-trace.debugger.probeSampler")]?.remove("probe-1")')
+      assert.strictEqual(getRemoveProbeExpression({ id: 'probe-1', samplingIndex: 3 }),
+        'globalThis[Symbol.for("dd-trace")]?.[Symbol.for("dd-trace.debugger.probeSampler")]?.remove("probe-1", 3)')
     })
 
     it('should compile an expression that takes the recorded condition error of a probe', function () {
@@ -146,7 +151,7 @@ describe('probe sampler', function () {
     it('should pause for a condition error and skip the condition until the throttle window has passed', function () {
       installSampler()
       const sampler = getSampler()
-      const probes = [{ id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 0n, condition: 'foo.bar' }]
+      const probes = [{ id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 0n, condition: 'foo.bar', budget }]
       const breakpointCondition = compileBreakpointCondition(probes)
       const evaluate = () => {
         // eslint-disable-next-line no-new-func
@@ -167,7 +172,7 @@ describe('probe sampler', function () {
     it('should pause for a condition that exceeds the evaluation time budget and skip it afterwards', function () {
       installSampler()
       const sampler = getSampler()
-      const probes = [{ id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 0n, condition: 'slow()' }]
+      const probes = [{ id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 0n, condition: 'slow()', budget }]
       const breakpointCondition = compileBreakpointCondition(probes)
       const evaluate = (elapsedNs) => {
         // eslint-disable-next-line no-new-func
@@ -194,7 +199,7 @@ describe('probe sampler', function () {
     it('should report a condition that exceeds the evaluation time budget before throwing as a timeout', function () {
       installSampler()
       const sampler = getSampler()
-      const probes = [{ id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 0n, condition: 'slow().bar' }]
+      const probes = [{ id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 0n, condition: 'slow().bar', budget }]
       const breakpointCondition = compileBreakpointCondition(probes)
       const evaluate = (elapsedNs) => {
         // eslint-disable-next-line no-new-func
@@ -227,8 +232,8 @@ describe('probe sampler', function () {
       const sampledProbeIndexes = installSampler()
       const sampler = getSampler()
       const probes = [
-        { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 0n, condition: 'slow()' },
-        { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 0n, condition: 'slow()' },
+        { id: 'probe-1', samplingIndex: 0, nsBetweenSampling: 0n, condition: 'slow()', budget },
+        { id: 'probe-2', samplingIndex: 1, nsBetweenSampling: 0n, condition: 'slow()', budget },
       ]
       const breakpointCondition = compileBreakpointCondition(probes)
 
@@ -260,7 +265,7 @@ describe('probe sampler', function () {
 
       const secondSampledProbeIndexes = installSampler()
 
-      assert.strictEqual(getSampler().makeSampleDecision(7, 'probe-1', 200000n, false), true)
+      assert.strictEqual(getSampler().makeSampleDecision(7, 'probe-1', 200000n, false, ...budgetArgs), true)
       assert.strictEqual(Atomics.load(firstSampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 0)
       assert.strictEqual(Atomics.load(secondSampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 1)
       assert.strictEqual(Atomics.load(secondSampledProbeIndexes, SAMPLED_PROBE_INDEXES_START), 7)
@@ -272,7 +277,7 @@ describe('probe sampler', function () {
       assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 0)
       assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_INDEXES_START), 0)
 
-      const sampled = getSampler().makeSampleDecision(7, 'probe-1', 200000n, false)
+      const sampled = getSampler().makeSampleDecision(7, 'probe-1', 200000n, false, ...budgetArgs)
 
       assert.strictEqual(sampled, true)
       assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 1)
@@ -284,12 +289,12 @@ describe('probe sampler', function () {
       const sampler = getSampler()
       assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 0)
 
-      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, false), true)
+      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, false, ...budgetArgs), true)
       assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 1)
 
       now += 199999n
 
-      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, false), false)
+      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, false, ...budgetArgs), false)
       assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 1)
       assert.deepStrictEqual(drainGuardrailMetrics(), [
         ['events.skipped', ['event_type:log', 'reason:rateLimitProbe'], 1],
@@ -297,10 +302,10 @@ describe('probe sampler', function () {
 
       now += 1n
 
-      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, false), true)
+      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, false, ...budgetArgs), true)
       assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 2)
 
-      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, false), false)
+      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, false, ...budgetArgs), false)
       assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 2)
       assert.deepStrictEqual(drainGuardrailMetrics(), [
         ['events.skipped', ['event_type:log', 'reason:rateLimitProbe'], 1],
@@ -311,9 +316,9 @@ describe('probe sampler', function () {
       installSampler()
       const sampler = getSampler()
 
-      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, true), true)
-      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, true), false)
-      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, true), false)
+      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, true, ...budgetArgs), true)
+      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, true, ...budgetArgs), false)
+      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, true, ...budgetArgs), false)
 
       assert.deepStrictEqual(drainGuardrailMetrics(), [
         ['events.skipped', ['event_type:snapshot', 'reason:rateLimitProbe'], 2],
@@ -325,12 +330,12 @@ describe('probe sampler', function () {
       const sampler = getSampler()
       assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 0)
 
-      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, false), true)
+      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, false, ...budgetArgs), true)
       assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 1)
 
-      sampler.remove('probe-1')
+      sampler.remove('probe-1', 7)
 
-      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, false), true)
+      assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 200000n, false, ...budgetArgs), true)
       assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 2)
     })
 
@@ -340,11 +345,11 @@ describe('probe sampler', function () {
       assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 0)
 
       for (let i = 0; i < MAX_SNAPSHOTS_PER_SECOND_GLOBALLY; i++) {
-        assert.strictEqual(sampler.makeSampleDecision(i, `snapshot-${i}`, 0n, true), true)
+        assert.strictEqual(sampler.makeSampleDecision(i, `snapshot-${i}`, 0n, true, ...budgetArgs), true)
       }
 
-      assert.strictEqual(sampler.makeSampleDecision(99, 'snapshot-over-limit', 0n, true), false)
-      assert.strictEqual(sampler.makeSampleDecision(100, 'non-snapshot', 0n, false), true)
+      assert.strictEqual(sampler.makeSampleDecision(99, 'snapshot-over-limit', 0n, true, ...budgetArgs), false)
+      assert.strictEqual(sampler.makeSampleDecision(100, 'non-snapshot', 0n, false, ...budgetArgs), true)
       assert.strictEqual(
         Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX),
         MAX_SNAPSHOTS_PER_SECOND_GLOBALLY + 1
@@ -359,14 +364,14 @@ describe('probe sampler', function () {
       const sampler = getSampler()
 
       for (let i = 0; i < MAX_SNAPSHOTS_PER_SECOND_GLOBALLY; i++) {
-        assert.strictEqual(sampler.makeSampleDecision(i, `snapshot-${i}`, 0n, true), true)
+        assert.strictEqual(sampler.makeSampleDecision(i, `snapshot-${i}`, 0n, true, ...budgetArgs), true)
       }
       assert.strictEqual(
         Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX),
         MAX_SNAPSHOTS_PER_SECOND_GLOBALLY
       )
 
-      assert.strictEqual(sampler.makeSampleDecision(99, 'snapshot-over-limit', 0n, true), false)
+      assert.strictEqual(sampler.makeSampleDecision(99, 'snapshot-over-limit', 0n, true, ...budgetArgs), false)
       assert.strictEqual(
         Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX),
         MAX_SNAPSHOTS_PER_SECOND_GLOBALLY
@@ -378,11 +383,11 @@ describe('probe sampler', function () {
       const sampler = getSampler()
 
       for (let i = 0; i < MAX_SNAPSHOTS_PER_SECOND_GLOBALLY; i++) {
-        assert.strictEqual(sampler.makeSampleDecision(i, `snapshot-${i}`, 0n, true), true)
+        assert.strictEqual(sampler.makeSampleDecision(i, `snapshot-${i}`, 0n, true, ...budgetArgs), true)
       }
 
       now += 1_000_000_001n
-      assert.strictEqual(sampler.makeSampleDecision(99, 'snapshot-next-window', 0n, true), true)
+      assert.strictEqual(sampler.makeSampleDecision(99, 'snapshot-next-window', 0n, true, ...budgetArgs), true)
       assert.deepStrictEqual(drainGuardrailMetrics(), [])
     })
 
@@ -393,11 +398,11 @@ describe('probe sampler', function () {
         const sampledProbeIndexes = installSampler()
         const sampler = getSampler()
         // Probe 2 just emitted, so it would be rate limited on its own
-        assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true), true)
+        assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true, ...budgetArgs), true)
 
         inTrace(createTrace(), () => {
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), true)
-          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), true)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true, ...budgetArgs), true)
         })
 
         assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 3)
@@ -409,12 +414,12 @@ describe('probe sampler', function () {
       it('should drop the probes of the whole trace if the first probe hit in it is rate limited', function () {
         const sampledProbeIndexes = installSampler()
         const sampler = getSampler()
-        assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), true)
+        assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), true)
 
         inTrace(createTrace(), () => {
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), false)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), false)
           // Probe 2 has never emitted, so it would be sampled on its own
-          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true), false)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true, ...budgetArgs), false)
         })
 
         assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 1)
@@ -427,16 +432,16 @@ describe('probe sampler', function () {
         installSampler()
         const sampler = getSampler()
         for (let i = 0; i < MAX_SNAPSHOTS_PER_SECOND_GLOBALLY; i++) {
-          assert.strictEqual(sampler.makeSampleDecision(i, `snapshot-${i}`, 0n, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(i, `snapshot-${i}`, 0n, true, ...budgetArgs), true)
         }
 
         const trace = createTrace()
         inTrace(trace, () => {
-          assert.strictEqual(sampler.makeSampleDecision(100, 'probe-1', 0n, true), false)
+          assert.strictEqual(sampler.makeSampleDecision(100, 'probe-1', 0n, true, ...budgetArgs), false)
         })
         now += oneSecondNs + 1n
         inTrace(trace, () => {
-          assert.strictEqual(sampler.makeSampleDecision(101, 'probe-2', 0n, true), false)
+          assert.strictEqual(sampler.makeSampleDecision(101, 'probe-2', 0n, true, ...budgetArgs), false)
         })
 
         assert.deepStrictEqual(drainGuardrailMetrics(), [
@@ -450,11 +455,11 @@ describe('probe sampler', function () {
         const sampler = getSampler()
 
         inTrace(createTrace(), () => {
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', 0n, true), true)
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', 0n, true), false)
-          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', 0n, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', 0n, true, ...budgetArgs), true)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', 0n, true, ...budgetArgs), false)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', 0n, true, ...budgetArgs), true)
           now += oneSecondNs * 60n
-          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', 0n, true), false)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', 0n, true, ...budgetArgs), false)
         })
 
         assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 2)
@@ -468,10 +473,10 @@ describe('probe sampler', function () {
         const sampler = getSampler()
 
         inTrace(createTrace(), () => {
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', 0n, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', 0n, true, ...budgetArgs), true)
           // A modified probe is re-added with a new sampling index
-          sampler.remove('probe-1')
-          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-1', 0n, true), true)
+          sampler.remove('probe-1', 1)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-1', 0n, true, ...budgetArgs), true)
         })
       })
 
@@ -482,18 +487,18 @@ describe('probe sampler', function () {
         const trace2 = createTrace()
 
         inTrace(trace1, () => {
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), true)
         })
         inTrace(trace2, () => {
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), false)
-          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true), false)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), false)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true, ...budgetArgs), false)
         })
         inTrace(trace1, () => {
-          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true, ...budgetArgs), true)
         })
         now += oneSecondNs
         inTrace(createTrace(), () => {
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), true)
         })
       })
 
@@ -503,12 +508,12 @@ describe('probe sampler', function () {
         const trace = createTrace()
 
         inTrace(trace, () => {
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', 0n, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', 0n, true, ...budgetArgs), true)
         })
         // A different span of the same trace, e.g. a child span
         legacyStorage.run({ span: createSpan(trace) }, () => {
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', 0n, true), false)
-          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', 0n, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', 0n, true, ...budgetArgs), false)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', 0n, true, ...budgetArgs), true)
         })
       })
 
@@ -517,19 +522,19 @@ describe('probe sampler', function () {
           const sampledProbeIndexes = installSampler()
           const sampler = getSampler()
           for (let i = 0; i < MAX_SNAPSHOTS_PER_SECOND_GLOBALLY - 2; i++) {
-            assert.strictEqual(sampler.makeSampleDecision(i, `snapshot-${i}`, 0n, true), true)
+            assert.strictEqual(sampler.makeSampleDecision(i, `snapshot-${i}`, 0n, true, ...budgetArgs), true)
           }
 
           inTrace(createTrace(), () => {
-            assert.strictEqual(sampler.makeSampleDecision(100, 'probe-1', 0n, true), true)
-            assert.strictEqual(sampler.makeSampleDecision(101, 'probe-2', 0n, true), true)
+            assert.strictEqual(sampler.makeSampleDecision(100, 'probe-1', 0n, true, ...budgetArgs), true)
+            assert.strictEqual(sampler.makeSampleDecision(101, 'probe-2', 0n, true, ...budgetArgs), true)
             // The global rate limit is reached, but the trace was sampled before it was
-            assert.strictEqual(sampler.makeSampleDecision(102, 'probe-3', 0n, true), true)
+            assert.strictEqual(sampler.makeSampleDecision(102, 'probe-3', 0n, true, ...budgetArgs), true)
           })
           inTrace(createTrace(), () => {
-            assert.strictEqual(sampler.makeSampleDecision(103, 'probe-4', 0n, true), false)
+            assert.strictEqual(sampler.makeSampleDecision(103, 'probe-4', 0n, true, ...budgetArgs), false)
           })
-          assert.strictEqual(sampler.makeSampleDecision(104, 'probe-5', 0n, true), false)
+          assert.strictEqual(sampler.makeSampleDecision(104, 'probe-5', 0n, true, ...budgetArgs), false)
 
           assert.strictEqual(
             Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX),
@@ -542,9 +547,9 @@ describe('probe sampler', function () {
           // The snapshot over the limit is carried over, which leaves room for one snapshot less in the next window
           now += oneSecondNs + 1n
           for (let i = 0; i < MAX_SNAPSHOTS_PER_SECOND_GLOBALLY - 1; i++) {
-            assert.strictEqual(sampler.makeSampleDecision(200 + i, `next-window-${i}`, 0n, true), true)
+            assert.strictEqual(sampler.makeSampleDecision(200 + i, `next-window-${i}`, 0n, true, ...budgetArgs), true)
           }
-          assert.strictEqual(sampler.makeSampleDecision(299, 'next-window-over-limit', 0n, true), false)
+          assert.strictEqual(sampler.makeSampleDecision(299, 'next-window-over-limit', 0n, true, ...budgetArgs), false)
         }
       )
 
@@ -555,7 +560,7 @@ describe('probe sampler', function () {
         const emitInSampledTrace = (count) => {
           inTrace(createTrace(), () => {
             for (let i = 0; i < count; i++) {
-              assert.strictEqual(sampler.makeSampleDecision(i, `probe-${i}`, 0n, true), true)
+              assert.strictEqual(sampler.makeSampleDecision(i, `probe-${i}`, 0n, true, ...budgetArgs), true)
             }
           })
           Atomics.store(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX, 0)
@@ -565,15 +570,15 @@ describe('probe sampler', function () {
         emitInSampledTrace(3 * MAX_SNAPSHOTS_PER_SECOND_GLOBALLY)
         for (let window = 0; window < 2; window++) {
           now += oneSecondNs + 1n
-          assert.strictEqual(sampler.makeSampleDecision(100, 'later-window', 0n, true), false)
+          assert.strictEqual(sampler.makeSampleDecision(100, 'later-window', 0n, true, ...budgetArgs), false)
         }
         now += oneSecondNs + 1n
-        assert.strictEqual(sampler.makeSampleDecision(100, 'later-window', 0n, true), true)
+        assert.strictEqual(sampler.makeSampleDecision(100, 'later-window', 0n, true, ...budgetArgs), true)
 
         // Windows without any snapshots make up for the excess too
         emitInSampledTrace(3 * MAX_SNAPSHOTS_PER_SECOND_GLOBALLY - 1)
         now += 3n * oneSecondNs + 1n
-        assert.strictEqual(sampler.makeSampleDecision(100, 'later-window', 0n, true), true)
+        assert.strictEqual(sampler.makeSampleDecision(100, 'later-window', 0n, true, ...budgetArgs), true)
 
         assert.deepStrictEqual(drainGuardrailMetrics(), [
           ['events.skipped', ['event_type:snapshot', 'reason:rateLimitGlobal'], 2],
@@ -598,7 +603,7 @@ describe('probe sampler', function () {
          */
         const hit = (trace, index, id) => {
           inTrace(trace, () => {
-            if (!sampler.makeSampleDecision(index, id, oneSecondNs, true)) return
+            if (!sampler.makeSampleDecision(index, id, oneSecondNs, true, ...budgetArgs)) return
             snapshots++
             snapshotsByTrace.set(trace, (snapshotsByTrace.get(trace) ?? 0) + 1)
           })
@@ -644,7 +649,9 @@ describe('probe sampler', function () {
            * @param {{ index: number, id: string }} probe - The probe that is hit.
            */
           const hit = (snapshots, { index, id }) => {
-            if (sampler.makeSampleDecision(index, id, oneSecondNs, true)) snapshots[id] = (snapshots[id] ?? 0) + 1
+            if (sampler.makeSampleDecision(index, id, oneSecondNs, true, ...budgetArgs)) {
+              snapshots[id] = (snapshots[id] ?? 0) + 1
+            }
           }
 
           for (let i = 0; i < requestsPerSecond * seconds; i++) {
@@ -674,33 +681,33 @@ describe('probe sampler', function () {
         const sampler = getSampler()
 
         inTrace(createTrace(), () => {
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), true)
-          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), true)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true, ...budgetArgs), true)
         })
         now += oneSecondNs - 1n
         inTrace(createTrace(), () => {
-          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true), false)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true, ...budgetArgs), false)
         })
         now += 1n
         inTrace(createTrace(), () => {
-          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true, ...budgetArgs), true)
         })
       })
 
       it('should sample probes that do not produce snapshots independently of the trace', function () {
         installSampler()
         const sampler = getSampler()
-        assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), true)
+        assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), true)
 
         inTrace(createTrace(), () => {
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), false)
-          assert.strictEqual(sampler.makeSampleDecision(2, 'log-probe', 0n, false), true)
-          assert.strictEqual(sampler.makeSampleDecision(2, 'log-probe', 0n, false), true)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), false)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'log-probe', 0n, false, ...budgetArgs), true)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'log-probe', 0n, false, ...budgetArgs), true)
         })
         inTrace(createTrace(), () => {
-          assert.strictEqual(sampler.makeSampleDecision(3, 'log-probe-2', 0n, false), true)
+          assert.strictEqual(sampler.makeSampleDecision(3, 'log-probe-2', 0n, false, ...budgetArgs), true)
           // The log probe didn't make a decision for the trace
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), false)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), false)
         })
       })
 
@@ -711,9 +718,9 @@ describe('probe sampler', function () {
         for (const store of [undefined, { noop: true }, { span: null }, { span: undefined }]) {
           legacyStorage.run(/** @type {Record<string, unknown>} */ (store), () => {
             now += oneSecondNs
-            assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), true)
-            assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), false)
-            assert.strictEqual(sampler.makeSampleDecision(2, `probe-2-${now}`, oneSecondNs, true), true)
+            assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), true)
+            assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), false)
+            assert.strictEqual(sampler.makeSampleDecision(2, `probe-2-${now}`, oneSecondNs, true, ...budgetArgs), true)
           })
         }
       })
@@ -724,13 +731,13 @@ describe('probe sampler', function () {
           const sampler = getSampler()
           const sampledTrace = createTrace()
           const droppedTrace = createTrace()
-          assert.strictEqual(sampler.makeSampleDecision(3, 'probe-3', oneSecondNs, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(3, 'probe-3', oneSecondNs, true, ...budgetArgs), true)
 
           inTrace(sampledTrace, () => {
-            assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), true)
+            assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), true)
           })
           inTrace(droppedTrace, () => {
-            assert.strictEqual(sampler.makeSampleDecision(3, 'probe-3', oneSecondNs, true), false)
+            assert.strictEqual(sampler.makeSampleDecision(3, 'probe-3', oneSecondNs, true, ...budgetArgs), false)
           })
 
           // The span processor empties `started` when it flushes a trace whose spans have all finished
@@ -739,10 +746,10 @@ describe('probe sampler', function () {
           now += oneSecondNs
 
           inTrace(sampledTrace, () => {
-            assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), true)
+            assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), true)
           })
           inTrace(droppedTrace, () => {
-            assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true), true)
+            assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true, ...budgetArgs), true)
           })
         }
       )
@@ -752,26 +759,26 @@ describe('probe sampler', function () {
         const sampler = getSampler()
 
         inTrace(createTrace(), () => {
-          assert.strictEqual(sampler.shouldEvaluateCondition('probe-1', true), true)
-          assert.strictEqual(sampler.conditionEvaluated(1, 'probe-1', false, oneSecondNs, true), false)
-          assert.strictEqual(sampler.shouldEvaluateCondition('probe-2', true), true)
-          assert.strictEqual(sampler.conditionEvaluated(2, 'probe-2', true, oneSecondNs, true), true)
-          assert.strictEqual(sampler.shouldEvaluateCondition('probe-1', true), true)
-          assert.strictEqual(sampler.conditionEvaluated(1, 'probe-1', true, oneSecondNs, true), true)
-          assert.strictEqual(sampler.shouldEvaluateCondition('probe-2', true), true)
-          assert.strictEqual(sampler.conditionEvaluated(2, 'probe-2', true, oneSecondNs, true), false)
+          assert.strictEqual(sampler.shouldEvaluateCondition(1, 'probe-1', true), true)
+          assert.strictEqual(sampler.conditionEvaluated(1, 'probe-1', false, oneSecondNs, true, ...budgetArgs), false)
+          assert.strictEqual(sampler.shouldEvaluateCondition(2, 'probe-2', true), true)
+          assert.strictEqual(sampler.conditionEvaluated(2, 'probe-2', true, oneSecondNs, true, ...budgetArgs), true)
+          assert.strictEqual(sampler.shouldEvaluateCondition(1, 'probe-1', true), true)
+          assert.strictEqual(sampler.conditionEvaluated(1, 'probe-1', true, oneSecondNs, true, ...budgetArgs), true)
+          assert.strictEqual(sampler.shouldEvaluateCondition(2, 'probe-2', true), true)
+          assert.strictEqual(sampler.conditionEvaluated(2, 'probe-2', true, oneSecondNs, true, ...budgetArgs), false)
         })
       })
 
       it('should not let a condition error make the trace decision', function () {
         const sampledProbeIndexes = installSampler()
         const sampler = getSampler()
-        assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true), true)
+        assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true, ...budgetArgs), true)
 
         inTrace(createTrace(), () => {
-          assert.strictEqual(sampler.shouldEvaluateCondition('probe-1', true), true)
-          assert.strictEqual(sampler.conditionError(1, 'probe-1', new Error('boom')), true)
-          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true), false)
+          assert.strictEqual(sampler.shouldEvaluateCondition(1, 'probe-1', true), true)
+          assert.strictEqual(sampler.conditionError(1, 'probe-1', new Error('boom'), false, ...budgetArgs), true)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true, ...budgetArgs), false)
         })
 
         assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_INDEXES_START + 1), 1 | CONDITION_ERROR_FLAG)
@@ -784,16 +791,16 @@ describe('probe sampler', function () {
 
         inTrace(createTrace(), () => {
           Atomics.store(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX, MAX_SAMPLED_PROBES_PER_PAUSE)
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), false)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), false)
 
           Atomics.store(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX, 0)
-          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true), true)
-          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true, ...budgetArgs), true)
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', oneSecondNs, true, ...budgetArgs), true)
 
           Atomics.store(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX, MAX_SAMPLED_PROBES_PER_PAUSE)
-          assert.strictEqual(sampler.makeSampleDecision(3, 'probe-3', oneSecondNs, true), false)
+          assert.strictEqual(sampler.makeSampleDecision(3, 'probe-3', oneSecondNs, true, ...budgetArgs), false)
           Atomics.store(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX, 0)
-          assert.strictEqual(sampler.makeSampleDecision(3, 'probe-3', oneSecondNs, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(3, 'probe-3', oneSecondNs, true, ...budgetArgs), true)
         })
         assert.deepStrictEqual(drainGuardrailMetrics(), [])
       })
@@ -807,26 +814,27 @@ describe('probe sampler', function () {
        * condition returns or throws.
        *
        * @param {RuntimeSampler} sampler - The installed runtime sampler.
+       * @param {number} probeIndex - The probe sampling index.
        * @param {string} probeId - The probe id.
        * @param {bigint} [elapsedNs] - How long evaluating the condition takes.
        */
-      function startCondition (sampler, probeId, elapsedNs = 0n) {
-        assert.strictEqual(sampler.shouldEvaluateCondition(probeId), true)
+      function startCondition (sampler, probeIndex, probeId, elapsedNs = 0n) {
+        assert.strictEqual(sampler.shouldEvaluateCondition(probeIndex, probeId), true)
         now += elapsedNs
       }
 
       it('should evaluate conditions of probes without a recorded error', function () {
         installSampler()
 
-        assert.strictEqual(getSampler().shouldEvaluateCondition('probe-1'), true)
+        assert.strictEqual(getSampler().shouldEvaluateCondition(7, 'probe-1'), true)
       })
 
       it('should request a pause flagged as a condition error', function () {
         const sampledProbeIndexes = installSampler()
         const sampler = getSampler()
 
-        startCondition(sampler, 'probe-1')
-        assert.strictEqual(sampler.conditionError(7, 'probe-1', new TypeError('boom')), true)
+        startCondition(sampler, 7, 'probe-1')
+        assert.strictEqual(sampler.conditionError(7, 'probe-1', new TypeError('boom'), false, ...budgetArgs), true)
         assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 1)
         assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_INDEXES_START), 7 | CONDITION_ERROR_FLAG)
       })
@@ -835,8 +843,8 @@ describe('probe sampler', function () {
         installSampler()
         const sampler = getSampler()
 
-        startCondition(sampler, 'probe-1')
-        sampler.conditionError(7, 'probe-1', new TypeError('boom'))
+        startCondition(sampler, 7, 'probe-1')
+        sampler.conditionError(7, 'probe-1', new TypeError('boom'), false, ...budgetArgs)
 
         assert.strictEqual(sampler.takeConditionError('probe-1'), 'TypeError: boom')
         assert.strictEqual(sampler.takeConditionError('probe-1'), undefined)
@@ -847,16 +855,16 @@ describe('probe sampler', function () {
         installSampler()
         const sampler = getSampler()
 
-        startCondition(sampler, 'string')
-        sampler.conditionError(7, 'string', 'a string')
+        startCondition(sampler, 7, 'string')
+        sampler.conditionError(7, 'string', 'a string', false, ...budgetArgs)
         assert.strictEqual(sampler.takeConditionError('string'), 'a string')
 
-        startCondition(sampler, 'object')
-        sampler.conditionError(7, 'object', { not: 'an error' })
+        startCondition(sampler, 7, 'object')
+        sampler.conditionError(7, 'object', { not: 'an error' }, false, ...budgetArgs)
         assert.strictEqual(sampler.takeConditionError('object'), 'Unknown evaluation error')
 
-        startCondition(sampler, 'error-like')
-        sampler.conditionError(7, 'error-like', { name: 'CustomError', message: 'boom' })
+        startCondition(sampler, 7, 'error-like')
+        sampler.conditionError(7, 'error-like', { name: 'CustomError', message: 'boom' }, false, ...budgetArgs)
         assert.strictEqual(sampler.takeConditionError('error-like'), 'CustomError: boom')
       })
 
@@ -870,8 +878,8 @@ describe('probe sampler', function () {
             get () { throw new Error(`${property} getter invoked`) },
           })
 
-          startCondition(sampler, `accessor-${property}`)
-          assert.strictEqual(sampler.conditionError(7, `accessor-${property}`, error), true)
+          startCondition(sampler, 7, `accessor-${property}`)
+          assert.strictEqual(sampler.conditionError(7, `accessor-${property}`, error, false, ...budgetArgs), true)
           assert.strictEqual(sampler.takeConditionError(`accessor-${property}`), property === 'name' ? 'boom' : 'Error')
         }
 
@@ -879,8 +887,8 @@ describe('probe sampler', function () {
           get () { throw new Error('get trap invoked') },
           getPrototypeOf () { throw new Error('getPrototypeOf trap invoked') },
         })
-        startCondition(sampler, 'proxy')
-        assert.strictEqual(sampler.conditionError(7, 'proxy', proxy), true)
+        startCondition(sampler, 7, 'proxy')
+        assert.strictEqual(sampler.conditionError(7, 'proxy', proxy, false, ...budgetArgs), true)
         assert.strictEqual(sampler.takeConditionError('proxy'), 'Unknown evaluation error')
       })
 
@@ -889,8 +897,8 @@ describe('probe sampler', function () {
         const sampler = getSampler()
         const error = 'x'.repeat(MAX_MESSAGE_LENGTH)
 
-        startCondition(sampler, 'probe-1')
-        sampler.conditionError(7, 'probe-1', error)
+        startCondition(sampler, 7, 'probe-1')
+        sampler.conditionError(7, 'probe-1', error, false, ...budgetArgs)
 
         assert.strictEqual(sampler.takeConditionError('probe-1'), error)
       })
@@ -900,8 +908,8 @@ describe('probe sampler', function () {
         const sampler = getSampler()
         const error = 'x'.repeat(MAX_MESSAGE_LENGTH + 1)
 
-        startCondition(sampler, 'probe-1')
-        sampler.conditionError(7, 'probe-1', error)
+        startCondition(sampler, 7, 'probe-1')
+        sampler.conditionError(7, 'probe-1', error, false, ...budgetArgs)
 
         assert.strictEqual(sampler.takeConditionError('probe-1'), `${error.slice(0, MAX_MESSAGE_LENGTH)}…`)
       })
@@ -911,8 +919,8 @@ describe('probe sampler', function () {
         const sampler = getSampler()
         const message = 'x'.repeat(MAX_MESSAGE_LENGTH)
 
-        startCondition(sampler, 'probe-1')
-        sampler.conditionError(7, 'probe-1', new Error(message))
+        startCondition(sampler, 7, 'probe-1')
+        sampler.conditionError(7, 'probe-1', new Error(message), false, ...budgetArgs)
 
         assert.strictEqual(
           sampler.takeConditionError('probe-1'),
@@ -924,15 +932,15 @@ describe('probe sampler', function () {
         installSampler()
         const sampler = getSampler()
 
-        startCondition(sampler, 'probe-1')
-        sampler.conditionError(7, 'probe-1', new TypeError('boom'))
+        startCondition(sampler, 7, 'probe-1')
+        sampler.conditionError(7, 'probe-1', new TypeError('boom'), false, ...budgetArgs)
 
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1'), false)
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-2'), true, 'should not affect other probes')
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1'), false)
+        assert.strictEqual(sampler.shouldEvaluateCondition(8, 'probe-2'), true, 'should not affect other probes')
         now += CONDITION_ERROR_THROTTLE_NS - 1n
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1'), false)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1'), false)
         now += 1n
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1'), true)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1'), true)
       })
 
       it('should not apply the per-probe or global rate limits to condition errors', function () {
@@ -940,12 +948,12 @@ describe('probe sampler', function () {
         const sampler = getSampler()
 
         for (let i = 0; i < MAX_SNAPSHOTS_PER_SECOND_GLOBALLY; i++) {
-          assert.strictEqual(sampler.makeSampleDecision(i, `snapshot-${i}`, 0n, true), true)
+          assert.strictEqual(sampler.makeSampleDecision(i, `snapshot-${i}`, 0n, true, ...budgetArgs), true)
         }
-        assert.strictEqual(sampler.makeSampleDecision(99, 'probe-1', 1_000_000_000n, true), false)
+        assert.strictEqual(sampler.makeSampleDecision(99, 'probe-1', 1_000_000_000n, true, ...budgetArgs), false)
 
-        startCondition(sampler, 'probe-1')
-        assert.strictEqual(sampler.conditionError(99, 'probe-1', new Error('boom')), true)
+        startCondition(sampler, 99, 'probe-1')
+        assert.strictEqual(sampler.conditionError(99, 'probe-1', new Error('boom'), false, ...budgetArgs), true)
         assert.strictEqual(
           Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX),
           MAX_SNAPSHOTS_PER_SECOND_GLOBALLY + 1
@@ -957,26 +965,26 @@ describe('probe sampler', function () {
         const sampler = getSampler()
         Atomics.store(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX, MAX_SAMPLED_PROBES_PER_PAUSE)
 
-        startCondition(sampler, 'probe-1')
-        assert.strictEqual(sampler.conditionError(7, 'probe-1', new Error('boom')), false)
+        startCondition(sampler, 7, 'probe-1')
+        assert.strictEqual(sampler.conditionError(7, 'probe-1', new Error('boom'), false, ...budgetArgs), false)
         assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_OVERFLOW_INDEX), 1)
         assert.strictEqual(sampler.takeConditionError('probe-1'), undefined)
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1'), false)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1'), false)
         now += CONDITION_ERROR_THROTTLE_NS - 1n
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1'), false)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1'), false)
         now += 1n
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1'), true)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1'), true)
       })
 
       it('should sample a matching condition evaluated within the time budget', function () {
         const sampledProbeIndexes = installSampler()
         const sampler = getSampler()
 
-        startCondition(sampler, 'probe-1', budgetNs)
-        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', true, 0n, false), true)
+        startCondition(sampler, 7, 'probe-1', budgetNs)
+        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', true, 0n, false, ...budgetArgs), true)
         assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_INDEXES_START), 7)
-        startCondition(sampler, 'probe-2', budgetNs)
-        assert.strictEqual(sampler.conditionEvaluated(8, 'probe-2', false, 0n, false), false)
+        startCondition(sampler, 8, 'probe-2', budgetNs)
+        assert.strictEqual(sampler.conditionEvaluated(8, 'probe-2', false, 0n, false, ...budgetArgs), false)
         assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 1)
         assert.deepStrictEqual(drainGuardrailMetrics(), [])
       })
@@ -985,10 +993,10 @@ describe('probe sampler', function () {
         installSampler()
         const sampler = getSampler()
 
-        startCondition(sampler, 'probe-1')
-        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', true, 200000n, false), true)
-        startCondition(sampler, 'probe-1')
-        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', true, 200000n, false), false)
+        startCondition(sampler, 7, 'probe-1')
+        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', true, 200000n, false, ...budgetArgs), true)
+        startCondition(sampler, 7, 'probe-1')
+        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', true, 200000n, false, ...budgetArgs), false)
         assert.deepStrictEqual(drainGuardrailMetrics(), [
           ['events.skipped', ['event_type:log', 'reason:rateLimitProbe'], 1],
         ])
@@ -998,8 +1006,8 @@ describe('probe sampler', function () {
         const sampledProbeIndexes = installSampler()
         const sampler = getSampler()
 
-        startCondition(sampler, 'probe-1', budgetNs + 500_000n)
-        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', true, 0n, true), true)
+        startCondition(sampler, 7, 'probe-1', budgetNs + 500_000n)
+        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', true, 0n, true, ...budgetArgs), true)
         assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_INDEXES_START), 7 | CONDITION_ERROR_FLAG)
         assert.strictEqual(
           sampler.takeConditionError('probe-1'),
@@ -1011,19 +1019,19 @@ describe('probe sampler', function () {
         installSampler()
         const sampler = getSampler()
 
-        startCondition(sampler, 'probe-1', budgetNs + 1n)
-        sampler.conditionEvaluated(7, 'probe-1', false, 0n, true)
+        startCondition(sampler, 7, 'probe-1', budgetNs + 1n)
+        sampler.conditionEvaluated(7, 'probe-1', false, 0n, true, ...budgetArgs)
         assert.deepStrictEqual(drainGuardrailMetrics(), [], 'the error result itself is not a skip')
 
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1', true), false)
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1', true), false)
-        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, true), false)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', true), false)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', true), false)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, true, ...budgetArgs), false)
         assert.deepStrictEqual(drainGuardrailMetrics(), [
           ['events.skipped', ['event_type:snapshot', 'reason:evaluationTimeout'], 3],
         ])
 
         now += CONDITION_ERROR_THROTTLE_NS
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1', true), true)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', true), true)
         assert.deepStrictEqual(drainGuardrailMetrics(), [])
       })
 
@@ -1031,10 +1039,10 @@ describe('probe sampler', function () {
         installSampler()
         const sampler = getSampler()
 
-        startCondition(sampler, 'probe-1')
-        sampler.conditionError(7, 'probe-1', new Error('boom'))
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1', true), false)
-        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, true), false)
+        startCondition(sampler, 7, 'probe-1')
+        sampler.conditionError(7, 'probe-1', new Error('boom'), false, ...budgetArgs)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', true), false)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, true, ...budgetArgs), false)
 
         assert.deepStrictEqual(drainGuardrailMetrics(), [])
       })
@@ -1043,10 +1051,10 @@ describe('probe sampler', function () {
         installSampler()
         const sampler = getSampler()
 
-        startCondition(sampler, 'probe-1', budgetNs)
-        assert.strictEqual(sampler.conditionError(7, 'probe-1', new TypeError('boom')), true)
+        startCondition(sampler, 7, 'probe-1', budgetNs)
+        assert.strictEqual(sampler.conditionError(7, 'probe-1', new TypeError('boom'), false, ...budgetArgs), true)
         assert.strictEqual(sampler.takeConditionError('probe-1'), 'TypeError: boom')
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1', true), false)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', true), false)
         assert.deepStrictEqual(drainGuardrailMetrics(), [])
       })
 
@@ -1054,14 +1062,14 @@ describe('probe sampler', function () {
         const sampledProbeIndexes = installSampler()
         const sampler = getSampler()
 
-        startCondition(sampler, 'probe-1', budgetNs + 1n)
-        assert.strictEqual(sampler.conditionError(7, 'probe-1', new TypeError('boom')), true)
+        startCondition(sampler, 7, 'probe-1', budgetNs + 1n)
+        assert.strictEqual(sampler.conditionError(7, 'probe-1', new TypeError('boom'), false, ...budgetArgs), true)
         assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_INDEXES_START), 7 | CONDITION_ERROR_FLAG)
         assert.strictEqual(
           sampler.takeConditionError('probe-1'),
           'Condition evaluation exceeded its time budget of 10ms (took 10.0ms)'
         )
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1', true), false)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', true), false)
         assert.deepStrictEqual(drainGuardrailMetrics(), [
           ['events.skipped', ['event_type:snapshot', 'reason:evaluationTimeout'], 1],
         ])
@@ -1073,25 +1081,25 @@ describe('probe sampler', function () {
 
         sampler.evaluationTimedOut('probe-1')
 
-        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false), false)
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1', false), false)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, ...budgetArgs), false)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', false), false)
         assert.strictEqual(sampler.takeConditionError('probe-1'), undefined, 'the worker already reported the error')
         assert.deepStrictEqual(drainGuardrailMetrics(), [
           ['events.skipped', ['event_type:log', 'reason:evaluationTimeout'], 2],
         ])
 
         now += CONDITION_ERROR_THROTTLE_NS
-        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false), true)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, ...budgetArgs), true)
       })
 
       it('should keep a condition error recorded by a hit that raced the worker throttling the probe', function () {
         installSampler()
         const sampler = getSampler()
 
-        startCondition(sampler, 'probe-1')
-        sampler.conditionError(7, 'probe-1', new TypeError('boom'))
-        startCondition(sampler, 'probe-2', budgetNs + 1n)
-        sampler.conditionError(8, 'probe-2', new TypeError('boom'))
+        startCondition(sampler, 7, 'probe-1')
+        sampler.conditionError(7, 'probe-1', new TypeError('boom'), false, ...budgetArgs)
+        startCondition(sampler, 8, 'probe-2', budgetNs + 1n)
+        sampler.conditionError(8, 'probe-2', new TypeError('boom'), false, ...budgetArgs)
         sampler.evaluationTimedOut('probe-1')
         sampler.evaluationTimedOut('probe-2')
 
@@ -1100,7 +1108,7 @@ describe('probe sampler', function () {
           sampler.takeConditionError('probe-2'),
           'Condition evaluation exceeded its time budget of 10ms (took 10.0ms)'
         )
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1', false), false)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', false), false)
         assert.deepStrictEqual(drainGuardrailMetrics(), [
           ['events.skipped', ['event_type:log', 'reason:evaluationTimeout'], 1],
         ])
@@ -1110,12 +1118,261 @@ describe('probe sampler', function () {
         installSampler()
         const sampler = getSampler()
 
-        startCondition(sampler, 'probe-1')
-        sampler.conditionError(7, 'probe-1', new Error('boom'))
-        sampler.remove('probe-1')
+        startCondition(sampler, 7, 'probe-1')
+        sampler.conditionError(7, 'probe-1', new Error('boom'), false, ...budgetArgs)
+        sampler.remove('probe-1', 7)
 
-        assert.strictEqual(sampler.shouldEvaluateCondition('probe-1'), true)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1'), true)
         assert.strictEqual(sampler.takeConditionError('probe-1'), undefined)
+      })
+    })
+
+    describe('budget', function () {
+      const oneSecondNs = 1_000_000_000n
+
+      /** @type {Array<[number, boolean]>} */
+      let budgetChanges
+
+      /**
+       * Install the runtime sampler, recording the budget changes it reports.
+       */
+      function installBudgetSampler () {
+        budgetChanges = []
+        return installSampler((probeIndex, exhausted) => budgetChanges.push([probeIndex, exhausted]))
+      }
+
+      it('should drop the hits of a probe once its total budget is spent and report it once', function () {
+        const sampledProbeIndexes = installBudgetSampler()
+        const sampler = getSampler()
+
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 2, 0), true)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 2, 0), true)
+        assert.deepStrictEqual(budgetChanges, [])
+
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 2, 0), false)
+        now += 7n * 24n * BigInt(HOUR_NS)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 2, 0), false)
+
+        assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 2)
+        assert.deepStrictEqual(budgetChanges, [[7, true]])
+        assert.deepStrictEqual(drainGuardrailMetrics(), [
+          ['events.skipped', ['event_type:log', 'reason:budgetExceeded'], 2],
+        ])
+      })
+
+      it('should give capacity back as events leave the window and report when the probe emits again', function () {
+        installBudgetSampler()
+        const sampler = getSampler()
+        const start = now
+
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 2, HOUR_NS), true)
+        now += oneSecondNs
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 2, HOUR_NS), true)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 2, HOUR_NS), false)
+        assert.deepStrictEqual(budgetChanges, [[7, true]])
+
+        now = start + BigInt(HOUR_NS) - 1n
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 2, HOUR_NS), false)
+        now = start + BigInt(HOUR_NS)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 2, HOUR_NS), true)
+        assert.deepStrictEqual(budgetChanges, [[7, true], [7, false]])
+
+        // The event emitted a second after the first one is still in the window
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 2, HOUR_NS), false)
+        assert.deepStrictEqual(budgetChanges, [[7, true], [7, false], [7, true]])
+      })
+
+      it('should not use the budget for hits dropped by the per-probe rate limit', function () {
+        installBudgetSampler()
+        const sampler = getSampler()
+
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', oneSecondNs, false, 2, 0), true)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', oneSecondNs, false, 2, 0), false)
+        now += oneSecondNs
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', oneSecondNs, false, 2, 0), true)
+        now += oneSecondNs
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', oneSecondNs, false, 2, 0), false)
+
+        assert.deepStrictEqual(drainGuardrailMetrics(), [
+          ['events.skipped', ['event_type:log', 'reason:rateLimitProbe'], 1],
+          ['events.skipped', ['event_type:log', 'reason:budgetExceeded'], 1],
+        ])
+      })
+
+      it('should not use the budget for hits whose condition did not match', function () {
+        installBudgetSampler()
+        const sampler = getSampler()
+
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', false), true)
+        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', false, 0n, false, 1, 0), false)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', false), true)
+        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', true, 0n, false, 1, 0), true)
+        assert.deepStrictEqual(budgetChanges, [])
+      })
+
+      it('should skip the condition of a probe once a hit found its total budget spent', function () {
+        installBudgetSampler()
+        let evaluations = 0
+        const breakpointCondition = compileBreakpointCondition([{
+          id: 'probe-1',
+          samplingIndex: 0,
+          nsBetweenSampling: 0n,
+          condition: 'check()',
+          captureSnapshot: true,
+          budget: { limit: 1, windowNs: 0 },
+        }])
+        // eslint-disable-next-line no-new-func
+        const evaluate = new Function('check', `return ${breakpointCondition}`).bind(null, () => {
+          evaluations++
+          return true
+        })
+
+        assert.strictEqual(evaluate(), true)
+        assert.strictEqual(evaluate(), false)
+        assert.strictEqual(evaluations, 2)
+        assert.strictEqual(evaluate(), false)
+        assert.strictEqual(evaluate(), false)
+
+        assert.strictEqual(evaluations, 2)
+        assert.deepStrictEqual(budgetChanges, [[0, true]])
+        assert.deepStrictEqual(drainGuardrailMetrics(), [
+          ['events.skipped', ['event_type:snapshot', 'reason:budgetExceeded'], 3],
+        ])
+      })
+
+      it('should skip the condition of a probe once a hit found its rolling budget exhausted', function () {
+        installBudgetSampler()
+        const sampler = getSampler()
+
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', false), true)
+        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', true, 0n, false, 1, HOUR_NS), true)
+        // Whether a budget is exhausted is only known once a hit tries to use it
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', false), true)
+        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', true, 0n, false, 1, HOUR_NS), false)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', false), false)
+
+        now += BigInt(HOUR_NS)
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', false), true)
+        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', true, 0n, false, 1, HOUR_NS), true)
+        assert.deepStrictEqual(budgetChanges, [[7, true], [7, false]])
+      })
+
+      it('should use the budget for condition errors', function () {
+        const sampledProbeIndexes = installBudgetSampler()
+        const sampler = getSampler()
+
+        assert.strictEqual(sampler.conditionError(7, 'probe-1', new Error('boom'), false, 1, 0), true)
+        now += CONDITION_ERROR_THROTTLE_NS
+        assert.strictEqual(sampler.conditionError(7, 'probe-1', new Error('boom'), false, 1, 0), false)
+
+        assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX), 1)
+        assert.strictEqual(sampler.takeConditionError('probe-1'), undefined, 'should drop the error over budget')
+        assert.deepStrictEqual(budgetChanges, [[7, true]])
+        assert.deepStrictEqual(drainGuardrailMetrics(), [
+          ['events.skipped', ['event_type:log', 'reason:budgetExceeded'], 1],
+        ])
+      })
+
+      it('should use the budget for conditions that exceed the evaluation time budget', function () {
+        installBudgetSampler()
+        const sampler = getSampler()
+
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', false), true)
+        now += BigInt(EVALUATION_TIMEOUT_MS) * 1_000_000n + 1n
+        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', true, 0n, false, 1, 0), true)
+        assert.match(String(sampler.takeConditionError('probe-1')), /^Condition evaluation exceeded its time budget/)
+
+        now += CONDITION_ERROR_THROTTLE_NS
+        assert.strictEqual(sampler.shouldEvaluateCondition(7, 'probe-1', false), true)
+        assert.strictEqual(sampler.conditionEvaluated(7, 'probe-1', true, 0n, false, 1, 0), false)
+        assert.deepStrictEqual(budgetChanges, [[7, true]])
+      })
+
+      it('should count snapshot-producing probes dropped by the budget as snapshots', function () {
+        installBudgetSampler()
+        const sampler = getSampler()
+
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, true, 1, 0), true)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, true, 1, 0), false)
+
+        assert.deepStrictEqual(drainGuardrailMetrics(), [
+          ['events.skipped', ['event_type:snapshot', 'reason:budgetExceeded'], 1],
+        ])
+      })
+
+      it('should keep the budget of each probe separate', function () {
+        installBudgetSampler()
+        const sampler = getSampler()
+
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 1, 0), true)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 1, 0), false)
+        assert.strictEqual(sampler.makeSampleDecision(8, 'probe-2', 0n, false, 1, 0), true)
+        assert.deepStrictEqual(budgetChanges, [[7, true]])
+      })
+
+      it('should give a new version of a probe a new budget', function () {
+        installBudgetSampler()
+        const sampler = getSampler()
+
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 1, 0), true)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 1, 0), false)
+
+        // A modified probe is removed, then re-added with a new sampling index
+        sampler.remove('probe-1', 7)
+        assert.strictEqual(sampler.makeSampleDecision(8, 'probe-1', 0n, false, 1, 0), true)
+        assert.strictEqual(sampler.makeSampleDecision(8, 'probe-1', 0n, false, 1, 0), false)
+        assert.deepStrictEqual(budgetChanges, [[7, true], [8, true]])
+      })
+
+      it('should forget the budget of a removed probe', function () {
+        installBudgetSampler()
+        const sampler = getSampler()
+
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 1, 0), true)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 1, 0), false)
+        sampler.remove('probe-1', 7)
+
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 1, 0), true)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 1, 0), false)
+        assert.deepStrictEqual(budgetChanges, [[7, true], [7, true]])
+      })
+
+      it('should not use the budget for a hit that does not fit in the shared buffer', function () {
+        const sampledProbeIndexes = installBudgetSampler()
+        const sampler = getSampler()
+
+        Atomics.store(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX, MAX_SAMPLED_PROBES_PER_PAUSE)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 1, 0), false)
+        Atomics.store(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX, 0)
+        assert.strictEqual(sampler.makeSampleDecision(7, 'probe-1', 0n, false, 1, 0), true)
+        assert.deepStrictEqual(budgetChanges, [])
+      })
+
+      it('should not let a probe whose budget is spent make the trace decision', function () {
+        installBudgetSampler()
+        const sampler = getSampler()
+        assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', 0n, true, 1, 0), true)
+
+        inTrace(createTrace(), () => {
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', 0n, true, 1, 0), false)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', oneSecondNs, true, ...budgetArgs), true)
+          assert.strictEqual(sampler.makeSampleDecision(3, 'probe-3', oneSecondNs, true, ...budgetArgs), true)
+        })
+      })
+
+      it('should drop a probe whose budget is spent from a sampled trace', function () {
+        installBudgetSampler()
+        const sampler = getSampler()
+
+        inTrace(createTrace(), () => {
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', 0n, true, ...budgetArgs), true)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', 0n, true, 1, HOUR_NS), true)
+        })
+        inTrace(createTrace(), () => {
+          assert.strictEqual(sampler.makeSampleDecision(1, 'probe-1', 0n, true, ...budgetArgs), true)
+          assert.strictEqual(sampler.makeSampleDecision(2, 'probe-2', 0n, true, 1, HOUR_NS), false)
+        })
+        assert.deepStrictEqual(budgetChanges, [[2, true]])
       })
     })
 
@@ -1126,7 +1383,7 @@ describe('probe sampler', function () {
       Atomics.store(sampledProbeIndexes, SAMPLED_PROBE_COUNT_INDEX, MAX_SAMPLED_PROBES_PER_PAUSE)
 
       assert.strictEqual(
-        getSampler().makeSampleDecision(7, 'probe-1', 200000n, false),
+        getSampler().makeSampleDecision(7, 'probe-1', 200000n, false, ...budgetArgs),
         false
       )
       assert.strictEqual(Atomics.load(sampledProbeIndexes, SAMPLED_PROBE_OVERFLOW_INDEX), 1)
@@ -1138,9 +1395,11 @@ describe('probe sampler', function () {
 
 /**
  * Install the runtime sampler for tests.
+ *
+ * @param {(probeIndex: number, exhausted: boolean) => void} [onBudgetChange] - Called when a budget changes.
  */
-function installSampler () {
-  return new Int32Array(installProbeSampler(guardrailMetrics, samplerConfig))
+function installSampler (onBudgetChange = () => {}) {
+  return new Int32Array(installProbeSampler(guardrailMetrics, samplerConfig, onBudgetChange))
 }
 
 /**
