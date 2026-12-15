@@ -243,7 +243,10 @@ describe('AIGuard SDK', () => {
       }
 
       assertTelemetry('requests', { action, error: false, block: shouldBlock, ...sdkTags })
-      assertTelemetry('transport', { transport: 'direct' })
+      const transport = aiguardMetrics.metrics.toJSON()?.series.find(s => s.metric === 'transport')
+      assert.equal(transport?.type, 'gauge')
+      assert.deepEqual(transport.tags, ['transport:direct'])
+      assert.deepEqual(transport.points.map(point => point[1]), [1])
       assertRequest(messages)
       await assertAIGuardSpan({
         'ai_guard.target': target,

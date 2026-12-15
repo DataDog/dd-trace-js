@@ -39,6 +39,7 @@ describe('AI Guard Agent transport', () => {
 
   beforeEach(async () => {
     requests = []
+    metrics.reset()
     count = sinon.spy(metrics, 'count')
     info = res => res.end(JSON.stringify({ endpoints: ['ai_guard/proxy/'] }))
     evaluate = res => res.end(allow)
@@ -60,6 +61,7 @@ describe('AI Guard Agent transport', () => {
 
   afterEach(async () => {
     sinon.restore()
+    metrics.reset()
     clearCache()
     server.closeAllConnections()
     await new Promise(resolve => server.close(resolve))
@@ -81,11 +83,31 @@ describe('AI Guard Agent transport', () => {
         assert.equal(headers['dd-ai-guard-source'], 'SDK')
       }
     }
-    sinon.assert.calledThrice(count.withArgs('transport', { transport: 'agent' }))
+    const series = metrics.metrics.toJSON()?.series
+    assert.ok(series)
+    const transport = series.find(s => s.metric === 'transport')
+    assert.equal(transport.type, 'gauge')
+    assert.deepEqual(transport.tags, ['transport:agent'])
+    assert.deepEqual(transport.points.map(point => point[1]), [1])
+    const attempts = series.find(s => s.metric === 'agent.requests')
+    assert.equal(attempts.type, 'count')
+    assert.deepEqual(attempts.points.map(point => point[1]), [3])
     sinon.assert.calledThrice(count.withArgs('agent.requests', {
       status_code: '200', error_type: 'none', agent_error: 'none',
     }))
   })
+
+  for (const invalid of ['null', 'false', '[]', '"not an object"']) {
+    it(`retries discovery immediately after /info returns ${invalid}`, async () => {
+      const c = client()
+      const available = info
+      info = res => res.end(invalid)
+      await assert.rejects(c.evaluate(messages, meta), { name: 'AIGuardClientError' })
+      info = available
+      assert.equal((await c.evaluate(messages, meta)).action, 'ALLOW')
+      assert.deepEqual(requests.map(r => r.url), ['/prefix/info', '/prefix/info', path])
+    })
+  }
 
   for (const status of [200, 404]) {
     it(`backs off for one minute when /info returns ${status} without a route`, async () => {

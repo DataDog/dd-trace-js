@@ -129,7 +129,9 @@ class AIGuardClient {
       ? { messages, meta, mcp_servers: mcpServers }
       : { messages, meta }
     const payload = { data: { attributes } }
-    metrics.count(TAGS.TELEMETRY_TRANSPORT, { transport: this.#transport.name }).inc(1)
+    // Gauges append samples until the next telemetry flush. One point identifies the transport.
+    const transport = metrics.gauge(TAGS.TELEMETRY_TRANSPORT, { transport: this.#transport.name })
+    if (!transport.hasPoints()) transport.mark(1)
     try {
       const { status, text } = await this.#transport.send(JSON.stringify(payload))
       if (typeof text !== 'string') throw new TypeError('AI Guard response body is missing')
