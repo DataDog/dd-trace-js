@@ -1575,6 +1575,272 @@ describe('Cypress plugin run lifecycle', () => {
     assert.doesNotMatch(test.stack, /captureTestDeclaration/)
   })
 
+  describe('root afterEach hooks on Datadog beforeEach skips', () => {
+    function createSkipHookHarness ({
+      registerBeforeDatadog = false,
+      deferLifecycle = false,
+      withRunnerHook = true,
+    } = {}) {
+      const executed = []
+      const taskCalls = []
+      const rootSuite = {
+        file: 'cypress/e2e/skip.cy.js',
+        _beforeAll: [],
+        _beforeEach: [],
+        _afterAll: [],
+        _afterEach: [],
+        eachTest () {},
+      }
+      const runner = {
+        suite: rootSuite,
+        test: undefined,
+        runTests () {},
+      }
+      if (withRunnerHook) {
+        runner.hook = function (name, fn) {
+          const hooks = this.suite[`_${name}`] || []
+          for (const hook of hooks) {
+            const err = hook.fn.call({ currentTest: this.test })
+            if (err instanceof Error) return fn(err)
+          }
+          return fn()
+        }
+      }
+      rootSuite.ctx = { currentTest: undefined }
+
+      function registerHook (listName, label, fn) {
+        const hook = {
+          label,
+          fn,
+        }
+        rootSuite[listName].push(hook)
+        return hook
+      }
+
+      const context = {
+        Symbol,
+        Array,
+        Object,
+        Reflect,
+        Proxy,
+        Map,
+        Set,
+        WeakMap,
+        Number,
+        Boolean,
+        Error,
+        Cypress: {
+          _: { isEqual },
+          config (name) {
+            if (name === 'retries') return 0
+            return true
+          },
+          on () {},
+          mocha: {
+            getRunner: () => runner,
+            getRootSuite: () => rootSuite,
+          },
+        },
+        cy: {
+          on () {},
+          task (name, payload) {
+            taskCalls.push({ name, payload })
+            let result = {}
+            if (name === 'dd:testSuiteStart') {
+              result = { isTextTerminal: true }
+            } else if (name === 'dd:beforeEach') {
+              result = payload.testName === 'skipped' ? { shouldSkip: true } : {}
+            }
+            return {
+              then (cb) {
+                cb(result)
+                return this
+              },
+            }
+          },
+        },
+        before (fn) { registerHook('_beforeAll', 'dd:before', fn) },
+        beforeEach (fn) { registerHook('_beforeEach', 'dd:beforeEach', fn) },
+        afterEach (fn) { registerHook('_afterEach', 'dd:afterEach', fn) },
+        after (fn) { registerHook('_afterAll', 'dd:after', fn) },
+      }
+
+      if (registerBeforeDatadog) {
+        registerHook('_beforeEach', 'early:beforeEach', () => { executed.push('early:beforeEach') })
+        registerHook('_afterEach', 'early:afterEach', () => { executed.push('early:afterEach') })
+      }
+
+      const positions = {
+        _beforeAll: rootSuite._beforeAll.length,
+        _beforeEach: rootSuite._beforeEach.length,
+        _afterAll: rootSuite._afterAll.length,
+        _afterEach: rootSuite._afterEach.length,
+      }
+      if (deferLifecycle) {
+        rootSuite[Symbol.for('dd-trace.cypress.defer-lifecycle')] = true
+      }
+
+      runInNewContext(browserSupportSource(), context)
+
+      let pairedState
+      registerHook('_beforeEach', 'late:beforeEach', () => {
+        pairedState = []
+        executed.push('late:beforeEach')
+      })
+      registerHook('_afterEach', 'late:afterEach', () => {
+        pairedState.forEach(() => {})
+        pairedState = undefined
+        executed.push('late:afterEach')
+      })
+
+      if (deferLifecycle) {
+        const phases = ['_beforeAll', '_beforeEach', '_afterAll', '_afterEach']
+        const lengths = {}
+        for (const key of phases) lengths[key] = rootSuite[key].length
+        rootSuite[Symbol.for('dd-trace.cypress.install-lifecycle')]()
+        for (const key of phases) {
+          const added = rootSuite[key].splice(lengths[key])
+          rootSuite[key].splice(positions[key], 0, ...added)
+        }
+      }
+
+      function runTest (testName) {
+        const test = { id: `t-${testName}`, title: testName, fullTitle: () => testName, state: 'passed' }
+        let skipped = false
+        runner.suite = rootSuite
+        runner.test = test
+        rootSuite.ctx.currentTest = test
+
+        for (const hook of rootSuite._beforeEach) {
+          hook.fn.call({
+            currentTest: test,
+            skip () { skipped = true },
+          })
+          if (skipped) break
+        }
+
+        let hookDone = false
+        let hookErr
+        if (withRunnerHook) {
+          runner.hook('afterEach', (err) => {
+            hookDone = true
+            hookErr = err
+          })
+        } else {
+          for (const hook of rootSuite._afterEach) {
+            if (hook.label === 'dd:afterEach') hook.fn.call({ currentTest: test })
+          }
+          hookDone = true
+        }
+        return { test, skipped, hookDone, hookErr }
+      }
+
+      return { executed, taskCalls, rootSuite, runner, runTest }
+    }
+
+    it('skips Datadog and later root afterEach hooks when Datadog skips a test in beforeEach', () => {
+      const harness = createSkipHookHarness()
+      const skippedRun = harness.runTest('skipped')
+
+      assert.strictEqual(skippedRun.skipped, true)
+      assert.strictEqual(skippedRun.hookDone, true)
+      assert.deepStrictEqual(harness.executed, [])
+      assert.strictEqual(
+        harness.taskCalls.filter(call => call.name === 'dd:afterEach').length,
+        0,
+        'should not call dd:afterEach for a skipped test'
+      )
+      assert.strictEqual(harness.rootSuite._afterEach.length, 2, 'should restore root _afterEach hooks')
+
+      const passingRun = harness.runTest('passing')
+      assert.strictEqual(passingRun.skipped, false)
+      assert.strictEqual(passingRun.hookDone, true)
+      assert.deepStrictEqual(harness.executed, ['late:beforeEach', 'late:afterEach'])
+      assert.strictEqual(
+        harness.taskCalls.filter(call => call.name === 'dd:afterEach').length,
+        1,
+        'should call dd:afterEach for a subsequent non-skipped test'
+      )
+    })
+
+    it('preserves earlier root afterEach hooks while skipping Datadog and later ones', () => {
+      const harness = createSkipHookHarness({ registerBeforeDatadog: true })
+      const skippedRun = harness.runTest('skipped')
+
+      assert.strictEqual(skippedRun.skipped, true)
+      assert.strictEqual(skippedRun.hookDone, true)
+      assert.deepStrictEqual(harness.executed, ['early:beforeEach', 'early:afterEach'])
+      assert.strictEqual(harness.rootSuite._afterEach.length, 3, 'should restore all root _afterEach hooks')
+
+      const passingRun = harness.runTest('passing')
+      assert.strictEqual(passingRun.skipped, false)
+      assert.deepStrictEqual(harness.executed, [
+        'early:beforeEach',
+        'early:afterEach',
+        'early:beforeEach',
+        'late:beforeEach',
+        'early:afterEach',
+        'late:afterEach',
+      ])
+    })
+
+    it('restores root _afterEach hooks when an earlier root afterEach throws or errors', () => {
+      const harness = createSkipHookHarness({ registerBeforeDatadog: true })
+      const syncBoom = new Error('sync afterEach boom')
+      harness.rootSuite._afterEach[0].fn = () => { throw syncBoom }
+
+      assert.throws(() => harness.runTest('skipped'), candidate => candidate === syncBoom)
+      assert.strictEqual(harness.rootSuite._afterEach.length, 3, 'should restore after synchronous throw')
+
+      const asyncErr = new Error('callback afterEach error')
+      harness.rootSuite._afterEach[0].fn = () => asyncErr
+      const result = harness.runTest('skipped')
+      assert.strictEqual(result.hookErr, asyncErr)
+      assert.strictEqual(harness.rootSuite._afterEach.length, 3, 'should restore after callback error')
+    })
+
+    it('tracks Datadog afterEach by reference after deferred lifecycle splicing', () => {
+      const harness = createSkipHookHarness({ deferLifecycle: true })
+      assert.strictEqual(harness.rootSuite._afterEach[0].label, 'dd:afterEach')
+
+      const skippedRun = harness.runTest('skipped')
+      assert.strictEqual(skippedRun.skipped, true)
+      assert.deepStrictEqual(harness.executed, [])
+      assert.strictEqual(harness.rootSuite._afterEach.length, 2)
+    })
+
+    it('falls back to skipping dd:afterEach when runner.hook is unavailable', () => {
+      const harness = createSkipHookHarness({ withRunnerHook: false })
+      const skippedRun = harness.runTest('skipped')
+
+      assert.strictEqual(skippedRun.skipped, true)
+      assert.strictEqual(
+        harness.taskCalls.filter(call => call.name === 'dd:afterEach').length,
+        0,
+        'should not call dd:afterEach when skipped in beforeEach'
+      )
+    })
+
+    it('runs all root afterEach hooks when a later user beforeEach skips a test', () => {
+      const harness = createSkipHookHarness()
+      const lateBeforeEach = harness.rootSuite._beforeEach.find(hook => hook.label === 'late:beforeEach')
+      const originalLateBeforeEach = lateBeforeEach.fn
+      lateBeforeEach.fn = function () {
+        originalLateBeforeEach.call(this)
+        this.skip()
+      }
+
+      const userSkippedRun = harness.runTest('user-skipped')
+      assert.strictEqual(userSkippedRun.skipped, true)
+      assert.deepStrictEqual(harness.executed, ['late:beforeEach', 'late:afterEach'])
+      assert.strictEqual(
+        harness.taskCalls.filter(call => call.name === 'dd:afterEach').length,
+        1,
+        'should still call dd:afterEach when a user beforeEach skips'
+      )
+    })
+  })
+
   it('preserves native data descriptors and captures fresh retry roots at handoff', () => {
     const observeRetryConfig = require('../../packages/datadog-plugin-cypress/src/retry-config-observer')
     const config = { retries: { runMode: 2, openMode: 0 } }
