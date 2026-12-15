@@ -754,8 +754,10 @@ export default function initializeBrowserSupport () {
 
     // A shared app can load once in before(), before any test-scoped cy.on listener exists.
     let originalWindow
+    let coverageSnapshot
     Cypress.on('window:load', (win) => {
       originalWindow = win
+      coverageSnapshot = undefined
     })
 
     let currentTestCommands = []
@@ -1288,9 +1290,19 @@ export default function initializeBrowserSupport () {
       function reportTest () {
         let coverage
         if (shouldCollectCoverage && originalWindow) {
+          const previous = coverageSnapshot
+          coverageSnapshot = undefined
           try {
             const data = originalWindow.__coverage__
-            coverage = data && useStatementCoverage ? serializeCoverage(data) : data
+            if (data && useStatementCoverage) {
+              // The suite can override the global isolation setting. Only a shared page needs a baseline.
+              const snapshot = Cypress.config('testIsolation') === true ? undefined : new Map()
+              const baseline = previous && previous.source === data ? previous.files : undefined
+              coverage = serializeCoverage(data, baseline, snapshot)
+              if (snapshot) coverageSnapshot = { source: data, files: snapshot }
+            } else {
+              coverage = data
+            }
           } catch {
             // The app can be cross-origin or expose invalid coverage. Still finish the test.
           }
@@ -1313,21 +1325,60 @@ export default function initializeBrowserSupport () {
 }
 
 /**
+ * @typedef {{
+ *   counters: Record<string, number>, indices: Record<string, number>, locations: number[], hits: number[]
+ * }} FileSnapshot
+ */
+
+/**
+ * Statement IDs can be sparse or reassigned when the app is rebuilt.
+ * @param {FileSnapshot} previous
+ * @param {string} id
+ * @param {import('istanbul-lib-coverage').Range} location
+ */
+function previousHits (previous, id, { start, end }) {
+  const index = previous.indices[id]
+  if (index === undefined) return 0
+  const offset = index * 4
+  const { locations } = previous
+  if (locations[offset] !== start.line || locations[offset + 1] !== start.column ||
+      locations[offset + 2] !== end.line || locations[offset + 3] !== end.column) return 0
+  return previous.hits[index]
+}
+
+/**
  * Keep the Istanbul object graph out of cy.task: Cypress scans nested objects for binary data
  * with a linear search through all previously visited objects. Only statements feed line coverage.
  * @param {Record<string, import('istanbul-lib-coverage').FileCoverageData & { all?: boolean }>} coverage
+ * @param {Map<string, FileSnapshot> | undefined} previous
+ * @param {Map<string, FileSnapshot> | undefined} snapshot
  */
-function serializeCoverage (coverage) {
+function serializeCoverage (coverage, previous, snapshot) {
   const files = []
   for (const filename of Object.keys(coverage)) {
     const file = coverage[filename]
+    const prior = previous && previous.get(filename)
+    const sameCounters = prior && prior.counters === file.s
+    const indices = snapshot && Object.create(null)
     const locations = []
     const hits = []
+    const totals = sameCounters ? [] : hits
     for (const id of Object.keys(file.s)) {
-      const { start, end } = file.statementMap[id]
+      const location = file.statementMap[id]
+      const { start, end } = location
       locations.push(start.line, start.column, end.line, end.column)
-      hits.push(file.s[id])
+      if (indices) indices[id] = hits.length
+      const count = file.s[id]
+      if (sameCounters) {
+        // Save the absolute count, not the delta. A decrease means the counter was reset.
+        totals.push(count)
+        const before = previousHits(prior, id, location)
+        hits.push(count < before ? count : count - before)
+      } else {
+        hits.push(count)
+      }
     }
+    if (snapshot) snapshot.set(filename, { counters: file.s, indices, locations, hits: totals })
     files.push([filename, locations, hits, file.all === true])
   }
   return JSON.stringify(files)

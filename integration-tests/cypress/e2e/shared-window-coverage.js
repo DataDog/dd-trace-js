@@ -1,6 +1,41 @@
 'use strict'
 
-/* global cy */
+/* global cy, expect */
+
+describe('shared page', { testIsolation: false }, () => {
+  before(() => {
+    cy.visit('/')
+    return cy.window().then(win => {
+      win.__coverage__ = {}
+      for (const path of ['src/first.js', 'src/second.js']) {
+        win.__coverage__[path] = {
+          path,
+          fnMap: {},
+          f: {},
+          branchMap: {},
+          b: {},
+          statementMap: {
+            0: { start: { line: 2, column: 0 }, end: { line: 2, column: 8 } },
+          },
+          s: { 0: 0 },
+        }
+      }
+    })
+  })
+
+  it('first only', () => {
+    return cy.window().then(win => {
+      win.__coverage__['src/first.js'].s[0]++
+    })
+  })
+
+  it('second only', () => {
+    return cy.window().then(win => {
+      expect(win.__coverage__['src/first.js'].s[0]).to.equal(1)
+      win.__coverage__['src/second.js'].s[0]++
+    })
+  })
+})
 
 describe('shared application window', () => {
   before(() => {

@@ -603,9 +603,15 @@ async function runInCucumberInstrumentation ({
   }
 }
 
-function runCypressSupportAfterEach ({
-  shouldCollectCoverage = true, coverageData, coverageFormat = 'statements', shouldSkip = false,
-}) {
+function runCypressSupportAfterEach (options) {
+  const run = createCypressSupport(options)
+  return run(options.coverageData, { skip: options.shouldSkip })
+}
+
+/** @param {{ shouldCollectCoverage?: boolean, coverageFormat?: string | null, testIsolation?: boolean }} [options] */
+function createCypressSupport ({
+  shouldCollectCoverage = true, coverageFormat = 'statements', testIsolation = false,
+} = {}) {
   const supportPath = require.resolve('../../../datadog-plugin-cypress/src/support.mjs')
   const source = fs.readFileSync(supportPath, 'utf8')
     .replace(/^export default function initializeBrowserSupport/m, 'function initializeBrowserSupport')
@@ -614,6 +620,8 @@ function runCypressSupportAfterEach ({
   const hooks = {}
   const taskCalls = []
   let coverageReads = 0
+  let coverageData
+  let shouldSkip
 
   const fakeWindow = {}
   Object.defineProperty(fakeWindow, '__coverage__', {
@@ -625,19 +633,12 @@ function runCypressSupportAfterEach ({
     },
   })
 
-  const currentTest = {
-    id: 'r2',
-    title: 'renders app',
-    state: 'passed',
-    duration: 15,
-    fullTitle: () => 'app renders app',
-  }
   const rootSuite = {
     file: 'cypress/e2e/spec.cy.js',
     eachTest () {},
   }
   const runner = {
-    suite: { ctx: { currentTest } },
+    suite: { ctx: {} },
     currentRunnable: { invocationDetails: { line: 10, stack: '' } },
   }
 
@@ -647,7 +648,7 @@ function runCypressSupportAfterEach ({
     },
     Cypress: {
       _: { isEqual: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
-      config: () => 0,
+      config: key => key === 'testIsolation' ? testIsolation : 0,
       spec: { absolute: '/repo/cypress/e2e/spec.cy.js' },
       mocha: {
         getRootSuite: () => rootSuite,
@@ -687,12 +688,29 @@ function runCypressSupportAfterEach ({
   for (const listener of cypressEvents.get('window:load') || []) {
     listener(fakeWindow)
   }
-  hooks.beforeEach.call({ currentTest, skip () {} })
-  hooks.afterEach()
 
-  return {
-    coverageReads,
-    afterEachCall: taskCalls.find(call => call.name === 'dd:afterEach'),
+  return (data, { skip = false, reload = false, id = 'r2', state = 'passed' } = {}) => {
+    taskCalls.length = 0
+    coverageReads = 0
+    coverageData = data
+    shouldSkip = skip
+    const currentTest = {
+      id,
+      title: 'renders app',
+      state,
+      duration: 15,
+      fullTitle: () => 'app renders app',
+    }
+    runner.suite.ctx.currentTest = currentTest
+    hooks.beforeEach.call({ currentTest, skip () {} })
+    if (reload) {
+      for (const listener of cypressEvents.get('window:load')) listener(fakeWindow)
+    }
+    hooks.afterEach()
+    return {
+      coverageReads,
+      afterEachCall: taskCalls.find(call => call.name === 'dd:afterEach'),
+    }
   }
 }
 
@@ -1152,6 +1170,78 @@ describe('TIA code coverage gating before collection', () => {
       assert.ok(!snapshot.includes('sourcesContent'))
       coverageData[filename].s[0] = 0
       assert.deepStrictEqual(collectCoverage(snapshot, undefined, true), [{ filename, bitmap: Buffer.from([2]) }])
+    })
+
+    it('attributes repeated hits to retries without carrying over unchanged counters or counting skips', () => {
+      const run = createCypressSupport()
+      const filename = 'src/index.js'
+      const data = createIstanbulCoverage(filename, { line1Hits: 2, line2Hits: 1 })
+      const session = createCoverageMap()
+      const first = run(data, { state: 'failed' })
+      assert.deepStrictEqual(collectCoverage(first.afterEachCall.payload.coverage, session, true), [
+        { filename, bitmap: Buffer.from([6]) },
+      ])
+      data[filename].s[0]++
+      const retry = run(data)
+      assert.deepStrictEqual(collectCoverage(retry.afterEachCall.payload.coverage, session, true), [
+        { filename, bitmap: Buffer.from([2]) },
+      ])
+
+      const skipped = run(data, { id: 'skipped', skip: true })
+      assert.strictEqual(skipped.coverageReads, 0)
+      assert.strictEqual(skipped.afterEachCall, undefined)
+      const unchanged = run(data, { id: 'next' })
+      assert.deepStrictEqual(collectCoverage(unchanged.afterEachCall.payload.coverage, session, true), [])
+      assert.deepStrictEqual(data[filename].s, { 0: 3, 1: 1 })
+      assert.deepStrictEqual(session.fileCoverageFor(filename).s, { 0: 3, 1: 1 })
+    })
+
+    it('starts fresh after navigation, coverage replacement or a counter decreasing in place', () => {
+      const run = createCypressSupport()
+      const filename = 'src/index.js'
+      const data = createIstanbulCoverage(filename, { line1Hits: 3 })
+      const expected = [{ filename, bitmap: Buffer.from([2]) }]
+      const covered = result => collectCoverage(result.afterEachCall.payload.coverage, undefined, true)
+      assert.deepStrictEqual(covered(run(data)), expected)
+      assert.deepStrictEqual(covered(run(data, { reload: true })), expected)
+      data[filename].s[0] = 1
+      assert.deepStrictEqual(covered(run(data)), expected)
+      data[filename].s = { 0: 1, 1: 0 }
+      assert.deepStrictEqual(covered(run(data)), expected)
+      assert.deepStrictEqual(covered(run({ ...data })), expected)
+    })
+
+    it('matches sparse counters by ID and range when the shared layout changes', () => {
+      const run = createCypressSupport()
+      const filename = 'src/index.js'
+      const data = createIstanbulCoverage(filename)
+      const { s, statementMap } = data[filename]
+      s[9] = 1
+      statementMap[9] = { start: { line: 7, column: 0 }, end: { line: 7, column: 4 } }
+      run(data)
+      statementMap[0].end.column++
+      statementMap[3] = { start: { line: 4, column: 0 }, end: { line: 4, column: 2 } }
+      s[3] = 1
+      const { afterEachCall } = run(data)
+      assert.deepStrictEqual(collectCoverage(afterEachCall.payload.coverage, undefined, true), [
+        { filename, bitmap: Buffer.from([18]) },
+      ])
+    })
+
+    it('keeps executable lines and session totals when collecting only a report on a shared page', () => {
+      const run = createCypressSupport()
+      const filename = 'src/index.js'
+      const data = createIstanbulCoverage(filename)
+      const session = createCoverageMap()
+      for (const hits of [0, 1, 1]) {
+        data[filename].s[1] = hits
+        const { afterEachCall } = run(data)
+        assert.strictEqual(collectCoverage(afterEachCall.payload.coverage, session, false), undefined)
+      }
+      assert.deepStrictEqual(session.fileCoverageFor(filename).s, { 0: 1, 1: 1 })
+      assert.deepStrictEqual(realTestUtils.getTestCoverageLinesData(session, undefined, undefined, true), {
+        percentage: 100, executableFiles: [{ filename, bitmap: Buffer.from([6]) }],
+      })
     })
 
     it('keeps the original task format for a legacy plugin and accepts legacy support payloads', () => {
