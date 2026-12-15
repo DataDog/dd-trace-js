@@ -52,7 +52,6 @@ const sampledProbeIndexes = new Int32Array(probeSamplerBuffer)
 const pauseDurations = new PauseDurationHistogram(pauseDurationBuffer)
 const pendingCaptures = new Set()
 
-// The main thread asks once, when the application exits, for pending events to be uploaded before it stops the worker.
 shutdownPort.once('message', async () => {
   await Promise.all(pendingCaptures)
   await Promise.all([send.drain(), drainStatuses()])

@@ -41,7 +41,6 @@ const SHUTDOWN_TIMEOUT_MS = 5000
 
 let worker = null
 let configChannel = null
-// Carries only the request to drain the worker when the application exits, and the worker's acknowledgement.
 let shutdownChannel = null
 let ackId = 0
 let rcAckCallbacks = null
@@ -211,8 +210,6 @@ function drainOnExit () {
   if (worker === null || shutdownTimer !== null) return
   uninstallProbeSampler()
   shutdownTimer = setTimeout(stop, SHUTDOWN_TIMEOUT_MS)
-  // Listening refs the port, so it also holds the process open until the worker acknowledges. The timer still bounds
-  // the wait.
   shutdownChannel.port2.once('message', stop)
   try {
     shutdownChannel.port2.postMessage(null)
