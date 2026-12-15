@@ -1354,15 +1354,21 @@ moduleTypes.forEach(({
             const failedTestDescribe = events.find(
               event => event.content.resource === 'cypress/e2e/hook-describe-error.cy.js.after will be marked as failed'
             )
+            const setupFailure = events.find(event =>
+              event.content.resource === 'cypress/e2e/hook-describe-error.cy.js.before inherits the setup failure'
+            )
             const skippedTestDescribe = events.find(
               event => event.content.resource === 'cypress/e2e/hook-describe-error.cy.js.before will be skipped'
             )
             assert.strictEqual(passedTestDescribe.content.meta[TEST_STATUS], 'pass')
             assert.strictEqual(failedTestDescribe.content.meta[TEST_STATUS], 'fail')
             assert.match(failedTestDescribe.content.meta[ERROR_MESSAGE], /error in after hook/)
+            assert.strictEqual(setupFailure.content.meta[TEST_STATUS], 'fail')
+            assert.match(setupFailure.content.meta[ERROR_MESSAGE], /error in before hook/)
             assert.strictEqual(skippedTestDescribe.content.meta[TEST_STATUS], 'skip')
+            assert.strictEqual(skippedTestDescribe.content.meta[ERROR_MESSAGE], undefined)
             assert.strictEqual(describeHookSuite.content.meta[TEST_STATUS], 'fail')
-            assert.match(describeHookSuite.content.meta[ERROR_MESSAGE], /error in after hook/)
+            assert.strictEqual(describeHookSuite.content.meta[ERROR_MESSAGE], setupFailure.content.meta[ERROR_MESSAGE])
           }, { hardTimeout: 25000 })
 
       await Promise.all([
