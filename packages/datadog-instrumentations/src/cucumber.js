@@ -28,7 +28,7 @@ const {
   CUCUMBER_WORKER_TELEMETRY_PAYLOAD_CODE,
   getIsFaultyEarlyFlakeDetection,
   applySkippedCoverageToCoverage,
-  getTestCoverageLinesPercentage,
+  getTestCoverageLinesData,
   recordTestManagementExecution,
   recordAttemptToFixExecution,
   collectTestOptimizationSummariesFromTraces,
@@ -120,7 +120,7 @@ let eventDataCollector = null
 let pickleByFile = {}
 let pickleResultByFile = {}
 
-let skippableSuites = []
+let skippableSuites
 let skippableSuitesCoverage
 let skippedSuitesCoverage = {}
 let itrCorrelationId = ''
@@ -192,7 +192,7 @@ function getCucumberTestSessionCoverageFiles () {
 }
 
 function resetSuiteSkippingRunState () {
-  skippableSuites = []
+  skippableSuites = undefined
   skippableSuitesCoverage = undefined
   skippedSuitesCoverage = {}
   skippedSuites = []
@@ -696,24 +696,25 @@ function getErrorFromCucumberResult (cucumberResult) {
   return error
 }
 
-function getShouldBeSkippedSuite (pickle, suitesToSkip) {
+/**
+ * @param {{ uri: string, tags: Array<{ name: string }> }} pickle
+ * @param {Set<string>} suitesToSkip
+ */
+function getSkippedSuitePath (pickle, suitesToSkip) {
   const testSuitePath = getTestSuitePath(pickle.uri, process.cwd())
-  const isUnskippable = isMarkedAsUnskippable(pickle)
-  const isSkipped = suitesToSkip.includes(testSuitePath)
-
-  return [isSkipped && !isUnskippable, testSuitePath]
+  if (suitesToSkip.has(testSuitePath) && !isMarkedAsUnskippable(pickle)) return testSuitePath
 }
 
 // From cucumber@>=11
 function getFilteredPicklesNew (coordinator, suitesToSkip) {
   return coordinator.sourcedPickles.reduce((acc, sourcedPickle) => {
     const { pickle } = sourcedPickle
-    const [shouldBeSkipped, testSuitePath] = getShouldBeSkippedSuite(pickle, suitesToSkip)
+    const testSuitePath = getSkippedSuitePath(pickle, suitesToSkip)
 
-    if (shouldBeSkipped) {
-      acc.skippedSuites.add(testSuitePath)
-    } else {
+    if (testSuitePath === undefined) {
       acc.picklesToRun.push(sourcedPickle)
+    } else {
+      acc.skippedSuites.add(testSuitePath)
     }
     return acc
   }, { skippedSuites: new Set(), picklesToRun: [] })
@@ -722,12 +723,12 @@ function getFilteredPicklesNew (coordinator, suitesToSkip) {
 function getFilteredPickles (runtime, suitesToSkip) {
   return runtime.pickleIds.reduce((acc, pickleId) => {
     const pickle = runtime.eventDataCollector.getPickle(pickleId)
-    const [shouldBeSkipped, testSuitePath] = getShouldBeSkippedSuite(pickle, suitesToSkip)
+    const testSuitePath = getSkippedSuitePath(pickle, suitesToSkip)
 
-    if (shouldBeSkipped) {
-      acc.skippedSuites.add(testSuitePath)
-    } else {
+    if (testSuitePath === undefined) {
       acc.picklesToRun.push(pickleId)
+    } else {
+      acc.skippedSuites.add(testSuitePath)
     }
     return acc
   }, { skippedSuites: new Set(), picklesToRun: [] })
@@ -1344,10 +1345,10 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
         { err: true }
 
       errorSkippableRequest = skippableResponse.err
-      skippableSuites = skippableResponse.skippableSuites ?? []
       skippableSuitesCoverage = skippableResponse.skippableSuitesCoverage
 
-      if (!errorSkippableRequest) {
+      if (!errorSkippableRequest && skippableResponse.skippableSuites?.length) {
+        skippableSuites = new Set(skippableResponse.skippableSuites)
         const filteredPickles = isCoordinator
           ? getFilteredPicklesNew(this, skippableSuites)
           : getFilteredPickles(this, skippableSuites)
@@ -1367,6 +1368,8 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
         }
 
         skippedSuites = [...filteredPickles.skippedSuites]
+      }
+      if (!errorSkippableRequest) {
         skippedSuitesCoverage = getSkippedSuitesCoverageForRun()
         writeCoverageBackfillToCache(skippedSuitesCoverage, getCoverageRootDir())
         itrCorrelationId = skippableResponse.itrCorrelationId
@@ -1529,14 +1532,12 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
           if (hasBackfilledCoverage && hasGlobalCoverageMerged) {
             shouldRestoreCoverage = true
           }
+          const reportFiles = isTiaCoverageBackfillEnabled()
           if (shouldReportCodeCoverageLinesPct(hasBackfilledCoverage)) {
-            testCodeCoverageLinesTotal = getTestCoverageLinesPercentage(
-              originalCoverageMap,
-              undefined,
-              getCoverageRootDir()
-            )
-          }
-          if (isTiaCoverageBackfillEnabled()) {
+            const coverage = getTestCoverageLinesData(originalCoverageMap, undefined, getCoverageRootDir(), reportFiles)
+            testCodeCoverageLinesTotal = coverage.percentage
+            testSessionCoverageFiles = coverage.executableFiles
+          } else if (reportFiles) {
             testSessionCoverageFiles = getCucumberTestSessionCoverageFiles()
           }
         } catch {
@@ -1624,7 +1625,7 @@ function getWrappedRunTestCase (runTestCaseFunction, isNewerCucumberVersion = fa
     // If it's a worker, suite events are handled in `getWrappedParseWorkerMessage`
     if (!isWorker && !pickleResultByFile[testFileAbsolutePath]) { // first test in suite
       isUnskippable = isMarkedAsUnskippable(pickle)
-      isForcedToRun = isUnskippable && skippableSuites.includes(testSuitePath)
+      isForcedToRun = isUnskippable && skippableSuites?.has(testSuitePath) === true
 
       testSuiteStartCh.publish({
         testFileAbsolutePath,

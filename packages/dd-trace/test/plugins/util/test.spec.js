@@ -1634,6 +1634,10 @@ describe('coverage utils', () => {
       assert.deepStrictEqual(getExecutableFilesFromCoverage(data), [
         { filename: 'file.js', bitmap: Buffer.from([0, 1, 2]) },
       ])
+      assert.deepStrictEqual(getTestCoverageLinesData(data, undefined, undefined, true), {
+        percentage: 50,
+        executableFiles: [{ filename: 'file.js', bitmap: Buffer.from([0, 1, 2]) }],
+      })
     })
 
     it('respects the line coverage reported by other coverage providers', () => {
@@ -1646,6 +1650,10 @@ describe('coverage utils', () => {
       assert.deepStrictEqual(getExecutableFilesFromCoverage(map), [
         { filename: 'file.js', bitmap: Buffer.from([128, 1]) },
       ])
+      assert.deepStrictEqual(getTestCoverageLinesData(map, undefined, undefined, true), {
+        percentage: 50,
+        executableFiles: [{ filename: 'file.js', bitmap: Buffer.from([128, 1]) }],
+      })
     })
 
     it('calculates total coverage using skipped-suite coverage bitmaps', () => {

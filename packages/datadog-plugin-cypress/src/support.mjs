@@ -741,6 +741,7 @@ export default function initializeBrowserSupport () {
     let isTestIsolationEnabled = false
     let isDynamicAtrEnabled = false
     let shouldCollectCoverage = false
+    let useStatementCoverage = false
     let hasWarnedMissingBeforeEachTaskResult = false
     let hasWarnedMissingBeforeEachRetryResult = false
     // Array of test names that have been retried and the reason
@@ -751,11 +752,34 @@ export default function initializeBrowserSupport () {
     // Track test errors suppressed by test management so we can still report them to Datadog.
     const suppressedTestFailures = new Map()
 
-    // Track the most recently loaded window in the AUT. Updated via the 'window:load'
-    // event so we always get the real app window (after cy.visit()), not the
-    // about:blank window that exists when beforeEach runs. If the test later navigates
-    // to a cross-origin URL, safeGetRum() handles the access error.
+    // A shared app can load once in before(), before any test-scoped cy.on listener exists.
     let originalWindow
+    let coverageSnapshot
+    Cypress.on('window:load', (win) => {
+      originalWindow = win
+      coverageSnapshot = undefined
+    })
+
+    // User beforeEach hooks can run after ours. Observe resets before the test has a
+    // chance to bring the counters back to their previous values.
+    Cypress.on('runnable:after:run:async', (attributes, runnable) => {
+      if (!coverageSnapshot || runnable.type !== 'hook' || runnable.hookName !== 'before each') return
+      const test = runnable.ctx && runnable.ctx.currentTest
+      if (!test || test._ddShouldDiscard) return
+      try {
+        for (const [filename, prior] of coverageSnapshot.files) {
+          for (const id of Object.keys(prior.indices)) {
+            if (prior.counters[id] < prior.hits[prior.indices[id]]) {
+              coverageSnapshot.files.delete(filename)
+              break
+            }
+          }
+        }
+      } catch {
+        // The previous application window may no longer be accessible.
+        coverageSnapshot = undefined
+      }
+    })
 
     let currentTestCommands = []
     const commandStartTimes = new Map()
@@ -1109,10 +1133,6 @@ export default function initializeBrowserSupport () {
       currentTestCommands = []
       commandStartTimes.clear()
 
-      cy.on('window:load', (win) => {
-        originalWindow = win
-      })
-
       runBeforeEachTask({
         testId: currentTest.id,
         testName,
@@ -1121,7 +1141,8 @@ export default function initializeBrowserSupport () {
         isEfdRetry: Cypress.mocha.getRunner().suite.ctx.currentTest._ddIsEfdRetry,
         efdRetryIndex: Cypress.mocha.getRunner().suite.ctx.currentTest._ddEfdRetryIndex,
       }).then(({ traceId, shouldSkip, shouldDiscard }) => {
-        if (shouldDiscard) {
+        if (shouldDiscard || shouldSkip) {
+          // No active span was opened. after:spec reports the skip without another browser round trip.
           this.currentTest._ddShouldDiscard = true
         }
         let rumCookiePromise
@@ -1178,6 +1199,7 @@ export default function initializeBrowserSupport () {
           isTestIsolationEnabled = suiteConfig.isTestIsolationEnabled
           isDynamicAtrEnabled = suiteConfig.isDynamicAtrEnabled
           shouldCollectCoverage = Boolean(suiteConfig.shouldCollectCoverage)
+          useStatementCoverage = suiteConfig.coverageFormat === 'statements'
           isTextTerminal = suiteConfig.isTextTerminal
           if (isTextTerminal) {
             // The first test event can precede this task, and an earlier user hook can skip our beforeEach.
@@ -1269,6 +1291,10 @@ export default function initializeBrowserSupport () {
       // Snapshot before any DD-owned Cypress commands so they are not reported as test steps.
       const commandsToReport = [...currentTestCommands]
 
+      if (isTestManagementTestThatFailed) {
+        suppressedTestFailures.delete(testName)
+      }
+
       const rum = safeGetRum(originalWindow)
       if (rum) {
         testInfo.isRUMActive = true
@@ -1276,35 +1302,109 @@ export default function initializeBrowserSupport () {
           rum.stopSession()
           // eslint-disable-next-line cypress/no-unnecessary-waiting
           cy.wait(rumFlushWaitMillis)
+          // cy.wait only queues the delay. Freeze statement hits once the flush completes.
+          if (shouldCollectCoverage) return cy.then(reportTest)
         }
       }
-      let coverage
-      if (shouldCollectCoverage) {
-        try {
-          coverage = originalWindow.__coverage__
-        } catch {
-          // ignore error and continue
-        }
-      }
+      return reportTest()
 
-      // Clean up the suppressed error tracking.
-      if (isTestManagementTestThatFailed) {
-        suppressedTestFailures.delete(testName)
-      }
-
-      cy.task('dd:afterEach', { test: testInfo, coverage, commands: commandsToReport }).then((taskResult) => {
-        // Preserve the first-attempt result until Cypress starts the retry runnable.
-        // Changing the completed test here is too late for Cypress's retry lifecycle.
-        if (taskResult && Number.isSafeInteger(taskResult.dynamicAtrRetryCount)) {
-          dynamicAtrRetryCountByTest.set(getDynamicAtrTestKey(currentTest), taskResult.dynamicAtrRetryCount)
+      function reportTest () {
+        let coverage
+        if (shouldCollectCoverage && originalWindow) {
+          const previous = coverageSnapshot
+          coverageSnapshot = undefined
+          try {
+            const data = originalWindow.__coverage__
+            if (data && useStatementCoverage) {
+              // The suite can override the global isolation setting. Only a shared page needs a baseline.
+              const snapshot = Cypress.config('testIsolation') === true ? undefined : new Map()
+              const baseline = previous && previous.source === data ? previous.files : undefined
+              coverage = serializeCoverage(data, baseline, snapshot)
+              if (snapshot) coverageSnapshot = { source: data, files: snapshot }
+            } else {
+              coverage = data
+            }
+          } catch {
+            // The app can be cross-origin or expose invalid coverage. Still finish the test.
+          }
         }
-      })
+
+        return cy.task('dd:afterEach', { test: testInfo, coverage, commands: commandsToReport }).then((taskResult) => {
+          // Preserve the first-attempt result until Cypress starts the retry runnable.
+          // Changing the completed test here is too late for Cypress's retry lifecycle.
+          if (taskResult && Number.isSafeInteger(taskResult.dynamicAtrRetryCount)) {
+            dynamicAtrRetryCountByTest.set(getDynamicAtrTestKey(currentTest), taskResult.dynamicAtrRetryCount)
+          }
+        })
+      }
     })
   }
 
   const supportRoot = Cypress.mocha.getRootSuite()
   supportRoot[Symbol.for('dd-trace.cypress.install-lifecycle')] = installLifecycleHooks
   if (!supportRoot[Symbol.for('dd-trace.cypress.defer-lifecycle')]) installLifecycleHooks()
+}
+
+/**
+ * @typedef {{
+ *   counters: Record<string, number>, indices: Record<string, number>, locations: number[], hits: number[]
+ * }} FileSnapshot
+ */
+
+/**
+ * Statement IDs can be sparse or reassigned when the app is rebuilt.
+ * @param {FileSnapshot} previous
+ * @param {string} id
+ * @param {import('istanbul-lib-coverage').Range} location
+ */
+function previousHits (previous, id, { start, end }) {
+  const index = previous.indices[id]
+  if (index === undefined) return 0
+  const offset = index * 4
+  const { locations } = previous
+  if (locations[offset] !== start.line || locations[offset + 1] !== start.column ||
+      locations[offset + 2] !== end.line || locations[offset + 3] !== end.column) return 0
+  return previous.hits[index]
+}
+
+/**
+ * Keep the Istanbul object graph out of cy.task: Cypress scans nested objects for binary data
+ * with a linear search through all previously visited objects. Only statements feed line coverage.
+ * @param {Record<string, import('istanbul-lib-coverage').FileCoverageData & { all?: boolean }>} coverage
+ * @param {Map<string, FileSnapshot> | undefined} previous
+ * @param {Map<string, FileSnapshot> | undefined} snapshot
+ */
+function serializeCoverage (coverage, previous, snapshot) {
+  const files = []
+  for (const filename of Object.keys(coverage)) {
+    const file = coverage[filename]
+    const prior = previous && previous.get(filename)
+    const sameCounters = prior && prior.counters === file.s
+    const indices = snapshot && Object.create(null)
+    const locations = []
+    const hits = []
+    const totals = sameCounters ? [] : hits
+    let reset = false
+    for (const id of Object.keys(file.s)) {
+      const location = file.statementMap[id]
+      const { start, end } = location
+      locations.push(start.line, start.column, end.line, end.column)
+      if (indices) indices[id] = hits.length
+      const count = file.s[id]
+      if (sameCounters) {
+        totals.push(count)
+        const before = previousHits(prior, id, location)
+        // A decrease reveals a file reset even if other statements already reached their previous counts.
+        if (count < before) reset = true
+        hits.push(count - before)
+      } else {
+        hits.push(count)
+      }
+    }
+    if (snapshot) snapshot.set(filename, { counters: file.s, indices, locations, hits: totals })
+    files.push([filename, locations, reset ? totals : hits, file.all === true])
+  }
+  return JSON.stringify(files)
 }
 
 // If the test is using multi domain with cy.origin, trying to access
