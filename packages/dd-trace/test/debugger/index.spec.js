@@ -72,7 +72,6 @@ describe('debugger/index', () => {
               on: sinon.stub(),
               once: sinon.stub(),
               postMessage: sinon.stub(),
-              close: sinon.stub(),
             }
             messageChannels.push(this)
           }
@@ -513,7 +512,6 @@ describe('debugger/index', () => {
       const acknowledge = shutdownPort.once.getCalls().find(call => call.args[0] === 'message').args[1]
       acknowledge()
       sinon.assert.calledOnce(worker.terminate)
-      sinon.assert.calledOnce(shutdownPort.close)
       clock.tick(5000)
       sinon.assert.calledOnce(worker.terminate)
       assert.ok(!globalThis[Symbol.for('dd-trace')].beforeExitHandlers.has(drain))
@@ -523,10 +521,8 @@ describe('debugger/index', () => {
       drain()
       clock.tick(4999)
       sinon.assert.notCalled(worker.terminate)
-      sinon.assert.notCalled(shutdownPort.close)
       clock.tick(1)
       sinon.assert.calledOnce(worker.terminate)
-      sinon.assert.calledOnce(shutdownPort.close)
       assert.strictEqual(DynamicInstrumentation.isStarted(), false)
     })
 
@@ -534,7 +530,6 @@ describe('debugger/index', () => {
       shutdownPort.postMessage.throws(new Error('port closed'))
       drain()
       sinon.assert.calledOnce(worker.terminate)
-      sinon.assert.calledOnce(shutdownPort.close)
       clock.tick(5000)
       sinon.assert.calledOnce(worker.terminate)
     })
@@ -545,15 +540,8 @@ describe('debugger/index', () => {
       onExit(1)
       assert.strictEqual(DynamicInstrumentation.isStarted(), false)
       assert.ok(!globalThis[Symbol.for('dd-trace')].beforeExitHandlers.has(drain))
-      sinon.assert.calledOnce(shutdownPort.close)
       clock.tick(5000)
       sinon.assert.notCalled(worker.terminate)
-    })
-
-    it('closes the shutdown port when stopped without draining', () => {
-      DynamicInstrumentation.stop()
-      sinon.assert.calledOnce(shutdownPort.close)
-      sinon.assert.notCalled(shutdownPort.postMessage)
     })
   })
 

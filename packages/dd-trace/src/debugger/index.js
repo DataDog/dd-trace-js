@@ -312,7 +312,6 @@ function cleanup (error) {
   }
   uninstallProbeSampler()
   configChannel = null
-  shutdownChannel?.port2.close()
   shutdownChannel = null
   inputPath = null
 
