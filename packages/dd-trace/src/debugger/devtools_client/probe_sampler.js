@@ -38,10 +38,10 @@ function getEvaluationTimedOutExpression (id) {
  * Build the expression that removes a probe from runtime sampler state. Called by the devtools worker and evaluated on
  * the debuggee.
  *
- * @param {string} id - The probe id.
+ * @param {{ id: string, samplingIndex: number }} probe - The probe to remove.
  */
-function getRemoveProbeExpression (id) {
-  return `${SAMPLER_EXPRESSION}?.remove(${JSON.stringify(id)})`
+function getRemoveProbeExpression ({ id, samplingIndex }) {
+  return `${SAMPLER_EXPRESSION}?.remove(${JSON.stringify(id)}, ${samplingIndex})`
 }
 
 /**
@@ -55,17 +55,21 @@ function getTakeConditionErrorExpression (id) {
 }
 
 /**
+ * @typedef {object} SampledProbe
+ * @property {string} id
+ * @property {number} samplingIndex
+ * @property {bigint} nsBetweenSampling
+ * @property {{ limit: number, windowNs: number }} budget
+ * @property {string} [condition]
+ * @property {boolean} [captureSnapshot]
+ * @property {object[]} [compiledCaptureExpressions]
+ */
+
+/**
  * Build a Chrome DevTools breakpoint condition that samples all matching probes at a location. Called by the devtools
  * worker.
  *
- * @param {{
- *   id: string,
- *   samplingIndex: number,
- *   nsBetweenSampling: bigint,
- *   condition?: string,
- *   captureSnapshot?: boolean,
- *   compiledCaptureExpressions?: object[]
- * }[]} probes - The probes at the breakpoint location.
+ * @param {SampledProbe[]} probes - The probes at the breakpoint location.
  */
 function compileBreakpointCondition (probes) {
   const probeConditions = probes.map(compileProbeCondition)
@@ -86,33 +90,30 @@ function compileBreakpointCondition (probes) {
 /**
  * Build the condition fragment for a single probe. Called by the devtools worker while building breakpoint conditions.
  *
- * @param {{
- *   id: string,
- *   samplingIndex: number,
- *   nsBetweenSampling: bigint,
- *   condition?: string,
- *   captureSnapshot?: boolean,
- *   compiledCaptureExpressions?: object[]
- * }} probe - The probe to sample.
+ * @param {SampledProbe} probe - The probe to sample.
  */
 function compileProbeCondition (probe) {
+  const index = probe.samplingIndex
   const id = JSON.stringify(probe.id)
   const producesSnapshot = isSnapshotProducingProbe(probe)
   const samplingArgs = `${probe.nsBetweenSampling}n, ${producesSnapshot}`
+  const budgetArgs = `${probe.budget.limit}, ${probe.budget.windowNs}`
 
   if (probe.condition === undefined) {
-    return `$dd_sampled = $dd_sampler.makeSampleDecision(${probe.samplingIndex}, ${id}, ${samplingArgs}) || $dd_sampled`
+    const decision = `$dd_sampler.makeSampleDecision(${index}, ${id}, ${samplingArgs}, ${budgetArgs})`
+    return `$dd_sampled = ${decision} || $dd_sampled`
   }
 
   // The sampler times the condition against the evaluation budget, from `shouldEvaluateCondition` until it either
   // returns or throws. A condition that throws or exceeds its budget is reported once per throttle window and skipped
-  // at probe entry in between.
-  return `if ($dd_sampler.shouldEvaluateCondition(${id}, ${producesSnapshot})) {
+  // at probe entry in between. A probe whose event budget is exhausted is skipped at probe entry too.
+  const error = `$dd_sampler.conditionError(${index}, ${id}, $dd_error, ${producesSnapshot}, ${budgetArgs})`
+  return `if ($dd_sampler.shouldEvaluateCondition(${index}, ${id}, ${producesSnapshot})) {
       try {
-        $dd_sampled = $dd_sampler.conditionEvaluated(${probe.samplingIndex}, ${id}, (${probe.condition}) === true,
-          ${samplingArgs}) || $dd_sampled
+        $dd_sampled = $dd_sampler.conditionEvaluated(${index}, ${id}, (${probe.condition}) === true,
+          ${samplingArgs}, ${budgetArgs}) || $dd_sampled
       } catch ($dd_error) {
-        $dd_sampled = $dd_sampler.conditionError(${probe.samplingIndex}, ${id}, $dd_error) || $dd_sampled
+        $dd_sampled = ${error} || $dd_sampled
       }
     }`
 }
