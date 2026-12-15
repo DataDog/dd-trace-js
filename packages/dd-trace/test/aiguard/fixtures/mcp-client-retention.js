@@ -7,7 +7,6 @@ const { setImmediate } = require('node:timers/promises')
 const { channel } = require('dc-polyfill')
 
 const mcpIntegration = require('../../../src/aiguard/integrations/mcp')
-const { linkMcpTools } = require('../../../src/aiguard/mcp-servers')
 const { getChatCompletionsOutputEvaluations } = require('../../../src/aiguard/messages/openai')
 
 const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
@@ -26,7 +25,7 @@ function useTransport (schema) {
     tools: [{ name: 'search', inputSchema: schema }],
   })
 
-  const link = linkMcpTools(
+  const link = mcpIntegration.linkMcpTools(
     [{ type: 'function', function: { name: 'search', parameters: schema } }],
     tool => tool.function
   )
