@@ -71,7 +71,7 @@ function withNamingSchema (
               DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: versionName,
               DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: false,
             },
-            service: fullConfig.service, // Hack: only way to retrieve the test agent configuration
+            resource: fullConfig.resource, // Hack: only way to retrieve the test agent configuration
           })
         })
 
@@ -102,7 +102,7 @@ function withNamingSchema (
                 assert.strictEqual(span.name, expectedOpName)
                 assert.strictEqual(span.service, expectedServiceName)
 
-                const tracerService = defaultTracerService || Nomenclature.config.service
+                const tracerService = defaultTracerService || Nomenclature.config.resource.DD_SERVICE
 
                 if (span.service !== tracerService) {
                   assert.notStrictEqual(
@@ -135,7 +135,7 @@ function withNamingSchema (
             DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0',
             DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: true,
           },
-          service: fullConfig.service,
+          resource: fullConfig.resource,
         })
       })
 
@@ -161,7 +161,7 @@ function withNamingSchema (
                 : serviceName
               assert.strictEqual(span.service, expectedServiceName)
 
-              const tracerService = defaultTracerService || Nomenclature.config.service
+              const tracerService = defaultTracerService || Nomenclature.config.resource.DD_SERVICE
               if (span.service !== tracerService) {
                 assert.notStrictEqual(
                   span.meta[SVC_SRC_KEY],

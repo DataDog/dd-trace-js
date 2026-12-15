@@ -62,6 +62,10 @@ const TRACKED_NON_PREFIX_ENV_NAMES = new Set([
   'AWS_LAMBDA_INITIALIZATION_TYPE',
   'AzureFunctionsJobHost__extensions__http__routePrefix',
   'AzureWebJobsScriptRoot',
+  // Cloud Run job detection (profiling cloud resource attributes)
+  'CLOUD_RUN_EXECUTION',
+  'CLOUD_RUN_JOB',
+  'CLOUD_RUN_TASK_INDEX',
   'FUNCTION_NAME',
   'FUNCTION_TARGET',
   'FUNCTIONS_EXTENSION_VERSION',

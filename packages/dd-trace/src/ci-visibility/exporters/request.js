@@ -535,6 +535,7 @@ function requestBuffered (data, options, callback, reservedPayloadSize) {
     if (gzipped) headers['Content-Encoding'] = 'gzip'
     const attemptOptions = {
       ...options,
+      bypassInterceptors: true,
       deferTimeoutAbort: true,
       headers,
       retry: false,

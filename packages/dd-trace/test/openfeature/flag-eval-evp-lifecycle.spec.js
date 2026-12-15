@@ -54,7 +54,7 @@ describe('FlaggingProvider EVP lifecycle', () => {
     })
     config = {
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
-      service: 'checkout',
+      resource: { DD_SERVICE: 'checkout' },
       featureFlags: {
         DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 1000,

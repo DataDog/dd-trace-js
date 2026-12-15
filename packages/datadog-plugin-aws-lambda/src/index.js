@@ -14,6 +14,7 @@ const { patchConsole, unpatchConsole } = require('./console-patcher')
 const { extractDurableFunctionContext, extractDurableExecutionStatus } = require('./context/durable-function')
 const { getInvocationTags } = require('./invocation-metadata')
 const { tagObject } = require('./payload')
+const { processAppsecRequest, processAppsecResponse } = require('./appsec')
 const { getSpanPointerAttributes } = require('./span-pointers')
 const { addLambdaTriggerTags } = require('./xray')
 const { parseEventSource, extractTriggerTags, extractHTTPStatusCodeTag } = require('./trigger')
@@ -22,6 +23,7 @@ const legacyStorage = storage('legacy')
 
 const invocationStartChannel = dc.channel('datadog:aws-lambda:invocation:start')
 const invocationEndChannel = dc.channel('datadog:aws-lambda:invocation:end')
+const appsecStartChannel = dc.channel('datadog:lambda:start-invocation')
 
 class AwsLambdaPlugin extends TracingPlugin {
   /** @param {...object} args Plugin constructor arguments. */
@@ -144,9 +146,21 @@ class AwsLambdaPlugin extends TracingPlugin {
         log.debug('Unable to patch Lambda console: %s', error)
       }
     }
+    const appsecEnabled = context.config?.appsecEnabled === undefined
+      ? this.config.appsecEnabled
+      : context.config.appsecEnabled
+    // Core AppSec owns activation; explicit Lambda overrides retain their legacy precedence.
+    if (appsecEnabled === undefined ? appsecStartChannel.hasSubscribers : appsecEnabled) {
+      context.appsecEnabled = true
+    }
     invocationStartChannel.publish(context)
 
     return context.currentStore
+  }
+
+  /** @param {{ appsecEnabled?: boolean, event: unknown, lambdaSpan?: object }} context Invocation channel context. */
+  start (context) {
+    if (context.appsecEnabled) processAppsecRequest(context.event, context.lambdaSpan)
   }
 
   /**
@@ -228,13 +242,26 @@ class AwsLambdaPlugin extends TracingPlugin {
       log.debug('Unable to capture Lambda payload: %s', error)
     }
     try {
-      const status = extractHTTPStatusCodeTag(context.triggerTags, context.result, context.isResponseStream)
-      if (context.triggerTags) {
-        context.triggerTags['http.status_code'] = status
-        context.lambdaSpan.setTag('http.status_code', status)
-        context.inferredSpan?.span.setTag('http.status_code', status)
+      let status
+      try {
+        status = extractHTTPStatusCodeTag(context.triggerTags, context.result, context.isResponseStream)
+        if (context.triggerTags) {
+          context.triggerTags['http.status_code'] = status
+          context.lambdaSpan.setTag('http.status_code', status)
+          context.inferredSpan?.span.setTag('http.status_code', status)
+        }
+      } finally {
+        // A failed status read or tag must still release the request's WAF context and report its metrics.
+        if (context.appsecEnabled) {
+          processAppsecResponse({
+            span: context.lambdaSpan,
+            event: context.event,
+            result: context.result,
+            statusCode: status,
+            responseStream: context.isResponseStream,
+          })
+        }
       }
-      // TODO: Port AppSec here: API Security needs the tagged status, and 5xx responses must reach the WAF.
       // Preserve the source's inferred-span guard and its early return before Durable tagging.
       if (context.inferredSpan && status?.length === 3 && status.startsWith('5')) {
         this.addError(context.error, context.lambdaSpan)
