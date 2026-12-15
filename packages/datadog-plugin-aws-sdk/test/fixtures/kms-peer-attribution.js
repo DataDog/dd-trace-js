@@ -1,0 +1,147 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const { once } = require('node:events')
+const http = require('node:http')
+
+const { after, before, describe, it } = require('mocha')
+const { satisfies } = require('semver')
+
+const agent = require('../../../dd-trace/test/plugins/agent')
+const { callViaCallback, callViaPromise, withAwsSdkVersions } = require('../spec_helpers')
+
+const decryptInput = { CiphertextBlob: Buffer.from('encrypted') }
+const plaintext = Buffer.from('decrypted')
+const responseBody = JSON.stringify({ Plaintext: plaintext.toString('base64') })
+const responseHeaders = { 'content-type': 'application/x-amz-json-1.1' }
+const clientConfig = {
+  region: 'us-east-1',
+  credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+}
+
+describe('Plugin', () => {
+  describe('aws-sdk KMS in Serverless', () => {
+    withAwsSdkVersions('@aws-sdk/client-kms', '>=2.3.0', (version, moduleName, resolvedVersion) => {
+      let AWS
+      let server
+      let failuresRemaining = 0
+      const clients = []
+
+      before(async () => {
+        await agent.load(['aws-sdk', 'http'], [{}, { server: false }])
+        AWS = require(`../../../../versions/${moduleName}@${version}`).get()
+
+        server = http.createServer((request, response) => {
+          request.resume()
+          if (failuresRemaining > 0) {
+            failuresRemaining--
+            response.writeHead(500, responseHeaders)
+            response.end(JSON.stringify({ __type: 'DependencyTimeoutException', message: 'retry' }))
+            return
+          }
+          response.writeHead(200, responseHeaders)
+          response.end(responseBody)
+        })
+        server.listen(0, '127.0.0.1')
+        await once(server, 'listening')
+      })
+
+      after(async () => {
+        for (const client of clients) client.destroy?.()
+        server?.closeAllConnections()
+        await Promise.all([agent.close(), server && new Promise(resolve => server.close(resolve))])
+      })
+
+      function createClient (config) {
+        const client = new AWS.KMS({ ...clientConfig, ...config })
+        clients.push(client)
+        return client
+      }
+
+      it('uses each resolved custom hostname for concurrent promise and callback calls', async () => {
+        const port = server.address().port
+        const numeric = createClient({ endpoint: `http://127.0.0.1:${port}` })
+        const named = createClient({ endpoint: `http://localhost:${port}` })
+
+        const calls = Promise.resolve().then(() => Promise.all([
+          callViaPromise(numeric, 'decrypt', decryptInput),
+          callViaCallback(named, 'decrypt', decryptInput),
+        ]))
+        const [[promiseResult, callbackResult]] = await Promise.all([
+          calls,
+          expectKmsTrace('127.0.0.1', ['200'], () => calls),
+          expectKmsTrace('localhost', ['200'], () => calls),
+        ])
+        assert.deepStrictEqual(Buffer.from(promiseResult.Plaintext), plaintext)
+        assert.deepStrictEqual(Buffer.from(callbackResult.Plaintext), plaintext)
+      })
+
+      it('uses the same peer for the SDK span and both transport attempts on retry', async () => {
+        const client = createClient({
+          endpoint: `http://127.0.0.1:${server.address().port}`,
+          maxAttempts: 2,
+          maxRetries: 1,
+        })
+        failuresRemaining = 1
+
+        const trace = expectKmsTrace('127.0.0.1', ['200', '500'])
+        await Promise.all([trace, callViaPromise(client, 'decrypt', decryptInput)])
+        assert.strictEqual(failuresRemaining, 0)
+      })
+
+      if (moduleName === '@aws-sdk/client-kms' && satisfies(resolvedVersion, '>=3.785.0')) {
+        for (const [endpointConfig, hostname] of [
+          [{ useFipsEndpoint: false, useDualstackEndpoint: false }, 'kms.us-east-1.amazonaws.com'],
+          [{ useFipsEndpoint: true }, 'kms-fips.us-east-1.amazonaws.com'],
+          [{ useDualstackEndpoint: true }, 'kms.us-east-1.api.aws'],
+        ]) {
+          it(`uses the SDK-resolved endpoint ${hostname} with cached middleware`, async () => {
+            const client = createClient({
+              ...endpointConfig,
+              cacheMiddleware: true,
+              requestHandler: {
+                handle (request) {
+                  assert.strictEqual(request.hostname, hostname)
+                  return Promise.resolve({
+                    response: { statusCode: 200, headers: responseHeaders, body: Buffer.from(responseBody) },
+                  })
+                },
+              },
+            })
+
+            for (let i = 0; i < 2; i++) {
+              await agent.assertFirstTraceSpan({
+                name: 'aws.request',
+                resource: 'decrypt',
+                meta: { 'peer.service': hostname },
+              }, { operation: () => callViaPromise(client, 'decrypt', decryptInput) })
+            }
+          })
+        }
+      }
+    })
+  })
+})
+
+function expectKmsTrace (hostname, statuses, operation) {
+  return agent.assertSomeTraces(traces => {
+    const trace = traces.find(trace => trace.some(span => {
+      return span.name === 'http.request' && span.meta['out.host'] === hostname
+    }))
+    assert.ok(trace, `missing trace to ${hostname}`)
+    const kmsSpans = trace.filter(span => span.name === 'aws.request' && span.resource === 'decrypt')
+    assert.strictEqual(kmsSpans.length, 1)
+    const [kmsSpan] = kmsSpans
+    assert.strictEqual(kmsSpan.meta['peer.service'], hostname)
+
+    const transports = trace.filter(span => span.name === 'http.request')
+    const directTransport = transports.find(span => span.parent_id === kmsSpan.span_id)
+    assert.ok(directTransport, 'missing a direct HTTP child of the KMS span')
+    assert.deepStrictEqual(transports.map(span => span.meta['http.status_code']).sort(), statuses)
+    for (const span of transports) {
+      // AWS SDK v2 retries can run under the preceding HTTP attempt's context.
+      assert.ok(span.parent_id === kmsSpan.span_id || span.parent_id === directTransport.span_id)
+      assert.strictEqual(span.meta['peer.service'], hostname)
+    }
+  }, { operation })
+}

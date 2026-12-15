@@ -129,12 +129,18 @@ class BaseAwsSdkPlugin extends ClientPlugin {
 
       const { awsRegion, awsService, currentStore, request } = ctx
       const peerServerlessStorage = storage('peerServerless')
+      const peerServerlessStore = {}
+      peerServerlessStorage.enterWith(peerServerlessStore)
+
+      if (ctx.serviceIdentifier === 'kms') {
+        // KMS gets its peer from the resolved request endpoint instead of the region.
+        ctx.kmsPeerStore = peerServerlessStore
+        return
+      }
 
       // Try to resolve the hostname immediately; if not possible, keep enough
       // information so the region callback can resolve it later.
       const hostname = getHostname({ awsParams: request.params, awsService }, awsRegion)
-      const peerServerlessStore = {}
-      peerServerlessStorage.enterWith(peerServerlessStore)
 
       if (hostname) {
         currentStore.span.setTag('peer.service', hostname)
@@ -144,6 +150,14 @@ class BaseAwsSdkPlugin extends ClientPlugin {
         currentStore.awsService = awsService
       }
     })
+
+    if (IS_SERVERLESS && this.serviceIdentifier === 'aws') {
+      this.addSub('apm:aws:kms:request:endpoint', ({ ctx, hostname }) => {
+        if (!ctx.kmsPeerStore) return
+        ctx.currentStore.span.setTag('peer.service', hostname)
+        ctx.kmsPeerStore.peerHostname = hostname
+      })
+    }
 
     this.addSub(`apm:aws:request:region:${this.serviceIdentifier}`, ({ region, currentStore }) => {
       const span = currentStore?.span
@@ -185,7 +199,7 @@ class BaseAwsSdkPlugin extends ClientPlugin {
       this.finish(ctx)
 
       if (IS_SERVERLESS) {
-        const peerStore = storage('peerServerless').getStore()
+        const peerStore = ctx.kmsPeerStore ?? storage('peerServerless').getStore()
         if (peerStore) delete peerStore.peerHostname
       }
     })

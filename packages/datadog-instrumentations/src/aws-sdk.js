@@ -1,5 +1,7 @@
 'use strict'
 
+const { AsyncLocalStorage } = require('node:async_hooks')
+
 const shimmer = require('../../datadog-shimmer')
 const { channel, addHook } = require('./helpers/instrument')
 const sendSonic = require('./nova-sonic')
@@ -7,6 +9,9 @@ const sendSonic = require('./nova-sonic')
 const patchedClientConfigProtocols = new WeakSet()
 const patchedCommandPrototypes = new WeakSet()
 const patchedSmithyClients = new WeakSet()
+const patchedKmsStacks = new WeakSet()
+const kmsRequestStorage = new AsyncLocalStorage()
+const kmsEndpointChannel = channel('apm:aws:kms:request:endpoint')
 const sqsConsumerHandlerStart = channel('apm:aws:sqs:handler:start')
 
 // Resource identifiers that already match the channel-suffix slug. Anything
@@ -129,6 +134,14 @@ function wrapRequest (send) {
       cbExists,
     }
 
+    if (serviceIdentifier === 'kms' && kmsEndpointChannel.hasSubscribers) {
+      // The SDK resolves the endpoint before signing and signs each retry before sending it.
+      this.on('sign', () => {
+        const hostname = this.httpRequest?.endpoint?.hostname
+        if (hostname) kmsEndpointChannel.publish({ ctx, hostname })
+      })
+    }
+
     // AWS SDK v2 mixes in its own `SequentialExecutor` (no `once`), so stick
     // to `on('complete')`. The event fires exactly once per Request — even
     // across retries — so we don't get duplicate publishes.
@@ -160,6 +173,18 @@ function wrapSmithySend (send) {
     const cb = args.at(-1)
     const cbExists = typeof cb === 'function'
     const serviceIdentifier = this.config.serviceId.toLowerCase()
+    const isKms = serviceIdentifier === 'kms'
+    if (isKms && !patchedKmsStacks.has(this.middlewareStack)) {
+      // Smithy can cache the resolved handler by command class. Read the context when the
+      // middleware runs so each send (including retries) updates its own span.
+      this.middlewareStack.add(next => args => {
+        const ctx = kmsRequestStorage.getStore()
+        const hostname = args.request?.hostname
+        if (ctx && hostname) kmsEndpointChannel.publish({ ctx, hostname })
+        return next(args)
+      }, { name: 'datadogKmsEndpointMiddleware', step: 'finalizeRequest', priority: 'low', override: true })
+      patchedKmsStacks.add(this.middlewareStack)
+    }
     const channelSuffix = getChannelSuffix(serviceIdentifier)
     const channels = getChannelBag(channelSuffix)
     const clientName = getClientName(this.constructor)
@@ -224,23 +249,25 @@ function wrapSmithySend (send) {
             channels.responseFinish.publish(responseCtx)
           })
         })
-      } else { // always a promise
-        return send.call(this, command, ...args)
-          .then(
-            result => {
-              addResponse(ctx, null, result)
-              handleCompletion(result, ctx, channels)
-              return result
-            },
-            error => {
-              addResponse(ctx, error)
-              handleCompletion(null, ctx, channels)
-              throw error
-            }
-          )
       }
 
-      return send.call(this, command, ...args)
+      const sendResult = isKms && kmsEndpointChannel.hasSubscribers
+        ? kmsRequestStorage.run(ctx, send.bind(this), command, ...args)
+        : send.call(this, command, ...args)
+      if (cbExists) return sendResult
+
+      return sendResult.then(
+        result => {
+          addResponse(ctx, null, result)
+          handleCompletion(result, ctx, channels)
+          return result
+        },
+        error => {
+          addResponse(ctx, error)
+          handleCompletion(null, ctx, channels)
+          throw error
+        }
+      )
     })
   }
 }

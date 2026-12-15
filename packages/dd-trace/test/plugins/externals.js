@@ -69,6 +69,10 @@ module.exports = {
       versions: ['>=3'],
     },
     {
+      name: '@aws-sdk/client-kms',
+      versions: ['>=3'],
+    },
+    {
       name: '@aws-sdk/client-s3',
       versions: ['>=3'],
     },
