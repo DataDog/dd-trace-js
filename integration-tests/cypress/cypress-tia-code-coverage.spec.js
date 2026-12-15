@@ -268,10 +268,10 @@ moduleTypes.forEach(({
       })
 
       const attempts = result.coverages.filter(coverage => coverage.test_suite_id)
-      assert.strictEqual(result.tests.length, 5)
-      assert.strictEqual(attempts.length, 5)
+      assert.strictEqual(result.tests.length, 6)
+      assert.strictEqual(attempts.length, result.tests.length)
       const bySpan = new Map(attempts.map(coverage => [coverage.span_id, coverage.files]))
-      assert.strictEqual(bySpan.size, 5)
+      assert.strictEqual(bySpan.size, result.tests.length)
       const byName = new Map()
       for (const test of result.tests) {
         assert.strictEqual(test.meta[TEST_STATUS], 'pass')
@@ -292,6 +292,8 @@ moduleTypes.forEach(({
       assert.strictEqual(result.codeCoverageLinesPct, 100)
       assert.deepStrictEqual(byName.get('shared page first only'), [first])
       assert.deepStrictEqual(byName.get('shared page second only'), [second])
+      const afterReset = byName.get('shared page with a collector hits the same statement after an in-place reset')
+      assert.deepStrictEqual(afterReset, [second])
 
       const suite = 'shared application window'
       const initial = getLinesBitmapBase64(SKIPPED_SOURCE_COVERED_LINES)

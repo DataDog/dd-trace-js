@@ -760,6 +760,27 @@ export default function initializeBrowserSupport () {
       coverageSnapshot = undefined
     })
 
+    // User beforeEach hooks can run after ours. Observe resets before the test has a
+    // chance to bring the counters back to their previous values.
+    Cypress.on('runnable:after:run:async', (attributes, runnable) => {
+      if (!coverageSnapshot || runnable.type !== 'hook' || runnable.hookName !== 'before each') return
+      const test = runnable.ctx && runnable.ctx.currentTest
+      if (!test || test._ddShouldDiscard) return
+      try {
+        for (const [filename, prior] of coverageSnapshot.files) {
+          for (const id of Object.keys(prior.indices)) {
+            if (prior.counters[id] < prior.hits[prior.indices[id]]) {
+              coverageSnapshot.files.delete(filename)
+              break
+            }
+          }
+        }
+      } catch {
+        // The previous application window may no longer be accessible.
+        coverageSnapshot = undefined
+      }
+    })
+
     let currentTestCommands = []
     const commandStartTimes = new Map()
     const INTERNAL_CYPRESS_COMMANDS = new Set(['wrap', 'then', 'noop'])
@@ -1363,6 +1384,7 @@ function serializeCoverage (coverage, previous, snapshot) {
     const locations = []
     const hits = []
     const totals = sameCounters ? [] : hits
+    let reset = false
     for (const id of Object.keys(file.s)) {
       const location = file.statementMap[id]
       const { start, end } = location
@@ -1370,16 +1392,17 @@ function serializeCoverage (coverage, previous, snapshot) {
       if (indices) indices[id] = hits.length
       const count = file.s[id]
       if (sameCounters) {
-        // Save the absolute count, not the delta. A decrease means the counter was reset.
         totals.push(count)
         const before = previousHits(prior, id, location)
-        hits.push(count < before ? count : count - before)
+        // A decrease reveals a file reset even if other statements already reached their previous counts.
+        if (count < before) reset = true
+        hits.push(count - before)
       } else {
         hits.push(count)
       }
     }
     if (snapshot) snapshot.set(filename, { counters: file.s, indices, locations, hits: totals })
-    files.push([filename, locations, hits, file.all === true])
+    files.push([filename, locations, reset ? totals : hits, file.all === true])
   }
   return JSON.stringify(files)
 }

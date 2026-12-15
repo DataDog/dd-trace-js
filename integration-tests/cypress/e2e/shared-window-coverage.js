@@ -35,6 +35,20 @@ describe('shared page', { testIsolation: false }, () => {
       win.__coverage__['src/second.js'].s[0]++
     })
   })
+
+  describe('with a collector', () => {
+    beforeEach(() => {
+      return cy.window().then(win => {
+        win.__coverage__['src/second.js'].s[0] = 0
+      })
+    })
+
+    it('hits the same statement after an in-place reset', () => {
+      return cy.window().then(win => {
+        win.__coverage__['src/second.js'].s[0]++
+      })
+    })
+  })
 })
 
 describe('shared application window', () => {

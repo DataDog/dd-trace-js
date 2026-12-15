@@ -689,7 +689,7 @@ function createCypressSupport ({
     listener(fakeWindow)
   }
 
-  return (data, { skip = false, reload = false, id = 'r2', state = 'passed' } = {}) => {
+  return (data, { skip = false, reload = false, id = 'r2', state = 'passed', execute } = {}) => {
     taskCalls.length = 0
     coverageReads = 0
     coverageData = data
@@ -703,9 +703,13 @@ function createCypressSupport ({
     }
     runner.suite.ctx.currentTest = currentTest
     hooks.beforeEach.call({ currentTest, skip () {} })
+    for (const listener of cypressEvents.get('runnable:after:run:async') || []) {
+      listener({}, { type: 'hook', hookName: 'before each', ctx: { currentTest } })
+    }
     if (reload) {
       for (const listener of cypressEvents.get('window:load')) listener(fakeWindow)
     }
+    if (!skip) execute?.()
     hooks.afterEach()
     return {
       coverageReads,
@@ -1209,6 +1213,39 @@ describe('TIA code coverage gating before collection', () => {
       data[filename].s = { 0: 1, 1: 0 }
       assert.deepStrictEqual(covered(run(data)), expected)
       assert.deepStrictEqual(covered(run({ ...data })), expected)
+    })
+
+    it('observes a reset before the test restores the same count, without losing ordinary setup hits', () => {
+      const run = createCypressSupport()
+      const data = { ...createIstanbulCoverage('reset.js'), ...createIstanbulCoverage('setup.js') }
+      run(data)
+      data['reset.js'].s[0] = 0
+      data['setup.js'].s[1]++
+      const { afterEachCall } = run(data, { execute: () => { data['reset.js'].s[0]++ } })
+
+      assert.deepStrictEqual(collectCoverage(afterEachCall.payload.coverage, undefined, true), [
+        { filename: 'reset.js', bitmap: Buffer.from([2]) },
+        { filename: 'setup.js', bitmap: Buffer.from([4]) },
+      ])
+    })
+
+    it('keeps re-executed lines when another counter in the same file reveals a reset', () => {
+      const run = createCypressSupport()
+      const filename = 'src/index.js'
+      const data = {
+        ...createIstanbulCoverage(filename, { line2Hits: 1 }),
+        ...createIstanbulCoverage('src/unchanged.js'),
+      }
+      const session = createCoverageMap()
+      const collect = execute => collectCoverage(run(data, { execute }).afterEachCall.payload.coverage, session, true)
+      collect()
+
+      // The file was reset and its first statement executed again between observations.
+      const files = collect(() => { data[filename].s[1] = 0 })
+      assert.deepStrictEqual(files, [{ filename, bitmap: Buffer.from([2]) }])
+      assert.deepStrictEqual(collect(), [])
+      assert.deepStrictEqual(session.fileCoverageFor(filename).s, { 0: 2, 1: 1 })
+      assert.deepStrictEqual(session.fileCoverageFor('src/unchanged.js').s, { 0: 1, 1: 0 })
     })
 
     it('matches sparse counters by ID and range when the shared layout changes', () => {
