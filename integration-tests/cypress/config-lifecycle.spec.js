@@ -133,25 +133,6 @@ describe('Cypress plugin run lifecycle', () => {
     return { testModuleSpan, testSessionSpan, createSpan }
   }
 
-  it('preserves the test result when the coverage task payload cannot be decoded', () => {
-    const { createSpan } = prepareRunFinalization()
-    cypressPlugin.cypressConfig = { isTextTerminal: true }
-    sinon.stub(cypressPlugin, 'isCodeCoverageEnabled').value(true)
-    sinon.stub(cypressPlugin, 'getTestSpan').callsFake(createSpan)
-    const exportCoverage = sinon.stub()
-    cypressPlugin.tracer._tracer._exporter.exportCoverage = exportCoverage
-    const tasks = cypressPlugin.getTasks()
-    const test = { testSuite: 'app.cy.js', testId: 'r1', testName: 'fails', state: 'failed', error: new Error('app') }
-    const config = tasks['dd:testSuiteStart']({ testSuite: test.testSuite })
-    assert.strictEqual(config.coverageFormat, 'statements')
-    tasks['dd:beforeEach'](test)
-    const span = cypressPlugin.activeTestSpan
-    tasks['dd:afterEach']({ test, coverage: '[' })
-    assert.strictEqual(span.tags[TEST_STATUS], 'fail')
-    assert.strictEqual(span.tags.error, test.error)
-    sinon.assert.notCalled(exportCoverage)
-  })
-
   for (const mustFail of [false, true]) {
     for (const noAutoRetry of [false, true]) {
       const description = `protected=${mustFail}, excluded=${noAutoRetry}`

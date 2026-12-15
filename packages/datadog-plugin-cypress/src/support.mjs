@@ -1268,6 +1268,10 @@ export default function initializeBrowserSupport () {
       // Snapshot before any DD-owned Cypress commands so they are not reported as test steps.
       const commandsToReport = [...currentTestCommands]
 
+      if (isTestManagementTestThatFailed) {
+        suppressedTestFailures.delete(testName)
+      }
+
       const rum = safeGetRum(originalWindow)
       if (rum) {
         testInfo.isRUMActive = true
@@ -1275,30 +1279,31 @@ export default function initializeBrowserSupport () {
           rum.stopSession()
           // eslint-disable-next-line cypress/no-unnecessary-waiting
           cy.wait(rumFlushWaitMillis)
+          // cy.wait only queues the delay. Freeze statement hits once the flush completes.
+          if (shouldCollectCoverage) return cy.then(reportTest)
         }
       }
-      let coverage
-      if (shouldCollectCoverage && originalWindow) {
-        try {
-          const data = originalWindow.__coverage__
-          coverage = data && useStatementCoverage ? serializeCoverage(data) : data
-        } catch {
-          // The app can be cross-origin or expose invalid coverage. Still finish the test.
-        }
-      }
+      return reportTest()
 
-      // Clean up the suppressed error tracking.
-      if (isTestManagementTestThatFailed) {
-        suppressedTestFailures.delete(testName)
-      }
-
-      cy.task('dd:afterEach', { test: testInfo, coverage, commands: commandsToReport }).then((taskResult) => {
-        // Preserve the first-attempt result until Cypress starts the retry runnable.
-        // Changing the completed test here is too late for Cypress's retry lifecycle.
-        if (taskResult && Number.isSafeInteger(taskResult.dynamicAtrRetryCount)) {
-          dynamicAtrRetryCountByTest.set(getDynamicAtrTestKey(currentTest), taskResult.dynamicAtrRetryCount)
+      function reportTest () {
+        let coverage
+        if (shouldCollectCoverage && originalWindow) {
+          try {
+            const data = originalWindow.__coverage__
+            coverage = data && useStatementCoverage ? serializeCoverage(data) : data
+          } catch {
+            // The app can be cross-origin or expose invalid coverage. Still finish the test.
+          }
         }
-      })
+
+        return cy.task('dd:afterEach', { test: testInfo, coverage, commands: commandsToReport }).then((taskResult) => {
+          // Preserve the first-attempt result until Cypress starts the retry runnable.
+          // Changing the completed test here is too late for Cypress's retry lifecycle.
+          if (taskResult && Number.isSafeInteger(taskResult.dynamicAtrRetryCount)) {
+            dynamicAtrRetryCountByTest.set(getDynamicAtrTestKey(currentTest), taskResult.dynamicAtrRetryCount)
+          }
+        })
+      }
     })
   }
 

@@ -11,9 +11,13 @@ describe('shared application window', () => {
     cy.get('.hello-world').should('have.text', 'Hello World')
   })
 
-  it('records additional hits without navigating', () => {
+  it('records hits during the RUM flush without navigating', () => {
     return cy.window().then(win => {
-      win.__coverage__['src/utils.tsx'].s[4]++
+      win.DD_RUM.stopSession = () => {
+        win.queueMicrotask(() => {
+          win.__coverage__['src/utils.tsx'].s[4]++
+        })
+      }
     })
   })
 

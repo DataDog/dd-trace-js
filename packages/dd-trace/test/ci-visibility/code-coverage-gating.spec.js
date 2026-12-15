@@ -1099,6 +1099,29 @@ describe('TIA code coverage gating before collection', () => {
       assert.strictEqual(tasks['dd:testSuiteStart'](args).shouldCollectCoverage, true)
     })
 
+    it('preserves the test result when the coverage task payload cannot be decoded', () => {
+      const plugin = proxyquire('../../../datadog-plugin-cypress/src/cypress-plugin', {})
+      const exportCoverage = sinon.spy()
+      const tags = {}
+      plugin.cypressConfig = { isTextTerminal: true }
+      plugin.isCodeCoverageEnabled = true
+      plugin.tracer = { _tracer: { _exporter: { exportCoverage } } }
+      plugin.getTestSuiteSpan = () => ({ context: () => ({ _traceId: '1', _spanId: '2' }) })
+      plugin.getTestSpan = () => ({
+        context: () => ({ toTraceId: () => '1', getTags: () => tags }),
+        setTag (key, value) { tags[key] = value },
+      })
+      const tasks = plugin.getTasks()
+      const test = { testSuite: 'app.cy.js', testId: 'r1', testName: 'fails', state: 'failed', error: new Error('app') }
+      const config = tasks['dd:testSuiteStart']({ testSuite: test.testSuite })
+      assert.strictEqual(config.coverageFormat, 'statements')
+      tasks['dd:beforeEach'](test)
+      tasks['dd:afterEach']({ test, coverage: '[' })
+      assert.strictEqual(tags[realTestUtils.TEST_STATUS], 'fail')
+      assert.strictEqual(tags.error, test.error)
+      sinon.assert.notCalled(exportCoverage)
+    })
+
     it('does not read or send window.__coverage__ in dd:afterEach when shouldCollectCoverage is false', () => {
       const coverageData = { '/app/src/index.js': { path: '/app/src/index.js', s: { 0: 1 } } }
       const { coverageReads, afterEachCall } = runCypressSupportAfterEach({
