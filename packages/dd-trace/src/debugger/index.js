@@ -37,9 +37,11 @@ const { configureProbeSampler, installProbeSampler, uninstallProbeSampler } = re
 const TELEMETRY_APP_CLOSING_CHANNEL = 'datadog:telemetry:app-closing'
 
 const WORKER_FILENAME = join(__dirname, 'devtools_client', 'index.js')
+const SHUTDOWN_TIMEOUT_MS = 5000
 
 let worker = null
 let configChannel = null
+let shutdownChannel = null
 let ackId = 0
 let rcAckCallbacks = null
 let rc = null
@@ -49,6 +51,7 @@ let guardrailMetrics = null
 /** @type {PauseDurationHistogram | null} */
 let pauseDurations = null
 let metricsFlushTimer = null
+let shutdownTimer = null
 
 // eslint-disable-next-line eslint-rules/eslint-process-env
 const { NODE_OPTIONS, ...env } = process.env
@@ -91,6 +94,7 @@ function start (config, rcInstance) {
   const probeChannel = new MessageChannel()
   const logChannel = new MessageChannel()
   configChannel = new MessageChannel()
+  shutdownChannel = new MessageChannel()
 
   const debuggerGlobals = globalThis[Symbol.for('dd-trace')]
   debuggerGlobals.utilTypes = types
@@ -142,6 +146,11 @@ function start (config, rcInstance) {
   })
   logChannel.port2.on('messageerror', (err) => log.error('[debugger] received "messageerror" on log port', err))
 
+  shutdownChannel.port2.on(
+    'messageerror',
+    (err) => log.error('[debugger] received "messageerror" on shutdown port', err)
+  )
+
   detectDebuggerEndpoint(config, (_inputPath) => {
     inputPath = _inputPath
 
@@ -157,11 +166,12 @@ function start (config, rcInstance) {
           probePort: probeChannel.port1,
           logPort: logChannel.port1,
           configPort: configChannel.port1,
+          shutdownPort: shutdownChannel.port1,
           probeSamplerBuffer,
           guardrailMetricsBuffer,
           pauseDurationBuffer,
         },
-        transferList: [probeChannel.port1, logChannel.port1, configChannel.port1],
+        transferList: [probeChannel.port1, logChannel.port1, configChannel.port1, shutdownChannel.port1],
       }
     )
 
@@ -190,7 +200,23 @@ function start (config, rcInstance) {
     logChannel.port2.unref?.()
     configChannel.port1.unref?.()
     configChannel.port2.unref?.()
+    shutdownChannel.port1.unref?.()
+    shutdownChannel.port2.unref?.()
+    debuggerGlobals.beforeExitHandlers.add(drainOnExit)
   })
+}
+
+function drainOnExit () {
+  if (worker === null || shutdownTimer !== null) return
+  uninstallProbeSampler()
+  shutdownTimer = setTimeout(stop, SHUTDOWN_TIMEOUT_MS)
+  shutdownChannel.port2.once('message', stop)
+  try {
+    shutdownChannel.port2.postMessage(null)
+  } catch (err) {
+    log.error('[debugger] Error requesting shutdown flush', err)
+    stop()
+  }
 }
 
 /**
@@ -273,6 +299,9 @@ function stop () {
  * @param {Error} [error] - Optional error to pass to pending ack callbacks (for unexpected exits)
  */
 function cleanup (error) {
+  globalThis[Symbol.for('dd-trace')].beforeExitHandlers.delete(drainOnExit)
+  clearTimeout(shutdownTimer)
+  shutdownTimer = null
   if (rc) {
     rc.removeProductHandler('LIVE_DEBUGGING')
     rc = null
@@ -283,6 +312,7 @@ function cleanup (error) {
   }
   uninstallProbeSampler()
   configChannel = null
+  shutdownChannel = null
   inputPath = null
 
   if (metricsFlushTimer !== null) {

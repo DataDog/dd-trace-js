@@ -49,7 +49,7 @@ describe('onPause', function () {
    */
   /** @type {MockSession} */
   let session
-  /** @type {sinon.SinonStub} */
+  /** @type {sinon.SinonStub & { drain: sinon.SinonStub }} */
   let send
   /** @type {Function} */
   let onPaused
@@ -65,8 +65,13 @@ describe('onPause', function () {
   let log
   /** @type {PauseDurationHistogram} */
   let pauseDurations
+  /** @type {{ once: sinon.SinonSpy, on: sinon.SinonSpy, postMessage: sinon.SinonSpy }} */
+  let shutdownPort
+  let drainStatuses
 
   beforeEach(async function () {
+    shutdownPort = { once: sinon.spy(), on: sinon.spy(), postMessage: sinon.spy() }
+    drainStatuses = sinon.stub().resolves()
     ackEmitting = sinon.spy()
     refreshBreakpoints = sinon.stub().resolves()
     log = {
@@ -105,7 +110,7 @@ describe('onPause', function () {
       '@noCallThru': true,
     }
 
-    send = sinon.stub()
+    send = Object.assign(sinon.stub(), { drain: sinon.stub().resolves() })
     send['@noCallThru'] = true
     sampledProbeIndexes = new Int32Array(installProbeSampler(
       new GuardrailMetrics(GuardrailMetrics.createBuffer()),
@@ -130,7 +135,7 @@ describe('onPause', function () {
     proxyquire('../../../src/debugger/devtools_client', {
       worker_threads: {
         ...workerThreads,
-        workerData: { probeSamplerBuffer: sampledProbeIndexes.buffer, pauseDurationBuffer },
+        workerData: { probeSamplerBuffer: sampledProbeIndexes.buffer, pauseDurationBuffer, shutdownPort },
       },
       './config': config,
       './session': session,
@@ -138,7 +143,7 @@ describe('onPause', function () {
       './snapshot': snapshot,
       './log': log,
       './send': send,
-      './status': { ackEmitting },
+      './status': { ackEmitting, drain: drainStatuses },
       './breakpoints': { refreshBreakpoints, '@noCallThru': true },
       './remote_config': { '@noCallThru': true },
     })
@@ -146,6 +151,27 @@ describe('onPause', function () {
     const onPausedCall = session.on.args.find(([event]) => event === 'Debugger.paused')
     assert(onPausedCall, 'onPaused call should be found')
     onPaused = onPausedCall[1]
+  })
+
+  it('finishes pending captures and uploads before acknowledging shutdown', async () => {
+    const resumed = sinon.promise()
+    const uploaded = sinon.promise()
+    session.post.withArgs('Debugger.resume').returns(resumed)
+    send.drain.returns(uploaded)
+    const capture = onPaused(event)
+    sinon.assert.calledOnceWithExactly(shutdownPort.once, 'message', sinon.match.func)
+    const drain = shutdownPort.once.firstCall.args[1]()
+    sinon.assert.notCalled(send.drain)
+    resumed.resolve({})
+    await capture
+    await Promise.resolve()
+    sinon.assert.calledOnce(send.drain)
+    sinon.assert.calledOnce(drainStatuses)
+    sinon.assert.notCalled(shutdownPort.postMessage)
+
+    uploaded.resolve(undefined)
+    await drain
+    sinon.assert.calledOnceWithExactly(shutdownPort.postMessage, null)
   })
 
   /**
