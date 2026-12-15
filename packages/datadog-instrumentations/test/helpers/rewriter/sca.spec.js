@@ -12,7 +12,7 @@ const { channel } = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 
-const { instrumentations: scaInstrumentations } = require('../../../src/helpers/rewriter/sca-targets')
+const { getScaInstrumentations } = require('../../../src/helpers/rewriter/sca-targets')
 const { getRewriteTarget } = require('../../../src/helpers/rewriter/targets')
 
 const packageDirectory = resolve(__dirname, 'node_modules', 'test-sca')
@@ -326,58 +326,81 @@ describe('rewriter Runtime SCA targets', () => {
     ])
   })
 
-  it('rewrites ES modules in the loader hooks, reading the configuration only for targets', () => {
-    const table = [{
-      module: { name: 'test-sca', versionRange: '>=1.0.0', filePath: 'index.mjs' },
-      functionQuery: { functionName: 'declared' },
-      channelName: 'declared',
-    }]
+  describe('in the ES module loader hooks', () => {
+    const tablePath = join(rewriterDirectory, 'sca-instrumentations.json')
+    const defaultsPath = resolve(__dirname, '../../../../dd-trace/src/config/defaults.js')
     const targetFilename = join(packageDirectory, 'index.mjs')
-    const helperFilename = resolve(__dirname, '../../../../dd-trace/src/config/helper.js')
-    const result = spawnSync(process.execPath, ['--input-type=module', '--eval', `
-      import assert from 'node:assert/strict'
-      import { writeFileSync } from 'node:fs'
-      import { createRequire } from 'node:module'
-      import { join } from 'node:path'
-      import { pathToFileURL } from 'node:url'
+    const targetSource = readFileSync(targetFilename, 'utf8')
 
-      const require = createRequire(import.meta.url)
-      const tablePath = ${JSON.stringify(join(rewriterDirectory, 'sca-instrumentations.json'))}
-      const helperPath = ${JSON.stringify(helperFilename)}
-      require.cache[tablePath] = { id: tablePath, filename: tablePath, loaded: true, exports: ${JSON.stringify(table)} }
+    /**
+     * Runs an ES module script in a new process, with the loader's `load` hook and the paths above in scope.
+     *
+     * @param {string} script
+     * @param {Record<string, string|undefined>} env
+     */
+    function runWithLoader (script, env) {
+      const result = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+        import assert from 'node:assert/strict'
+        import { writeFileSync } from 'node:fs'
+        import { createRequire } from 'node:module'
+        import { join } from 'node:path'
+        import { pathToFileURL } from 'node:url'
 
-      const { load } = await import(${JSON.stringify(pathToFileURL(join(rewriterDirectory, 'loader.mjs')).href)})
-      const nextLoad = source => () => ({ format: 'module', source })
+        const require = createRequire(import.meta.url)
+        const tablePath = ${JSON.stringify(tablePath)}
+        const defaultsPath = ${JSON.stringify(defaultsPath)}
+        const targetUrl = ${JSON.stringify(pathToFileURL(targetFilename).href)}
+        const targetSource = ${JSON.stringify(targetSource)}
+        const { load } = await import(${JSON.stringify(pathToFileURL(join(rewriterDirectory, 'loader.mjs')).href)})
+        const nextLoad = source => () => ({ format: 'module', source })
 
-      await load('file:///app/node_modules/example/index.mjs', { format: 'module' }, nextLoad('export {}'))
-      assert.strictEqual(require.cache[helperPath], undefined)
+        ${script}
+      `], { cwd: resolve(__dirname, '../../../../..'), encoding: 'utf8', env })
 
-      const { source } = await load(
-        ${JSON.stringify(pathToFileURL(targetFilename).href)},
-        { format: 'module' },
-        nextLoad(${JSON.stringify(readFileSync(targetFilename, 'utf8'))})
-      )
-      const rewritten = join(${JSON.stringify(mkdtempSync(join(tmpdir(), 'dd-rewriter-sca-')))}, 'index.mjs')
-      writeFileSync(rewritten, source)
+      assert.strictEqual(result.status, 0, result.stderr)
+    }
 
-      const { channel } = require('dc-polyfill')
-      let entries = 0
-      channel('orchestrion:test-sca:declared').subscribe(() => { entries++ })
-      const { declared } = await import(pathToFileURL(rewritten).href)
+    it('rewrites targets and leaves other modules untouched', () => {
+      const table = [{
+        module: { name: 'test-sca', versionRange: '>=1.0.0', filePath: 'index.mjs' },
+        functionQuery: { functionName: 'declared' },
+        channelName: 'declared',
+      }]
 
-      assert.strictEqual(declared(1), 1)
-      assert.strictEqual(entries, 1)
-    `], {
-      cwd: resolve(__dirname, '../../../../..'),
-      encoding: 'utf8',
-      env: { ...process.env, DD_APPSEC_SCA_ENABLED: 'true' },
+      runWithLoader(`
+        const exports = ${JSON.stringify(table)}
+        require.cache[tablePath] = { id: tablePath, filename: tablePath, loaded: true, exports }
+
+        const other = await load('file:///app/node_modules/example/index.mjs', { format: 'module' }, nextLoad('export {}'))
+        assert.strictEqual(other.source, 'export {}')
+
+        const { source } = await load(targetUrl, { format: 'module' }, nextLoad(targetSource))
+        const rewritten = join(${JSON.stringify(mkdtempSync(join(tmpdir(), 'dd-rewriter-sca-')))}, 'index.mjs')
+        writeFileSync(rewritten, source)
+
+        const { channel } = require('dc-polyfill')
+        let entries = 0
+        channel('orchestrion:test-sca:declared').subscribe(() => { entries++ })
+        const { declared } = await import(pathToFileURL(rewritten).href)
+
+        assert.strictEqual(declared(1), 1)
+        assert.strictEqual(entries, 1)
+      `, { ...process.env, DD_APPSEC_SCA_ENABLED: 'true' })
     })
 
-    assert.strictEqual(result.status, 0, result.stderr)
+    it('loads neither the SCA table nor the configuration defaults when Runtime SCA is disabled', () => {
+      runWithLoader(`
+        const { source } = await load(targetUrl, { format: 'module' }, nextLoad(targetSource))
+
+        assert.strictEqual(source, targetSource)
+        assert.strictEqual(tablePath in require.cache, false, 'the SCA table was loaded')
+        assert.strictEqual(defaultsPath in require.cache, false, 'the configuration defaults were loaded')
+      `, { ...process.env, DD_APPSEC_SCA_ENABLED: undefined })
+    })
   })
 
   it('lists no APM rewrite target', () => {
-    for (const { module: { name, filePath } } of scaInstrumentations) {
+    for (const { module: { name, filePath } } of getScaInstrumentations()) {
       assert.strictEqual(getRewriteTarget(`/app/node_modules/${name}/${filePath}`), undefined, `${name}/${filePath}`)
     }
   })

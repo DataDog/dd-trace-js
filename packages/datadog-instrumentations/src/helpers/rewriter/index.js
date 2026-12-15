@@ -8,7 +8,7 @@ const satisfies = require('../../../../../vendor/dist/semifies')
 const log = require('../../../../dd-trace/src/log')
 const { getDisabledInstrumentations } = require('../instrumentation-utils')
 const instrumentations = require('./instrumentations')
-const { getScaRewriteTarget, instrumentations: scaInstrumentations } = require('./sca-targets')
+const { getScaInstrumentations, getScaRewriteTarget } = require('./sca-targets')
 const { getRewriteTarget } = require('./targets')
 
 /**
@@ -141,7 +141,7 @@ function rewriteSca (content, filename, format) {
   const version = getVersion(filename, filePath)
   if (!version) return content
 
-  const configs = scaInstrumentations.filter(({ module }) =>
+  const configs = getScaInstrumentations().filter(({ module }) =>
     module.name === moduleName && module.filePath === filePath && satisfies(version, module.versionRange)
   )
   if (configs.length === 0) return content
@@ -288,7 +288,7 @@ function createScaMatcher (dcModule) {
     if (publishEntry(state, node, parent, ancestry)) instrumentedEntries.add(state.channelName)
   }
 
-  return create(scaInstrumentations.map(config => ({ ...config, transform })), dcModule)
+  return create(getScaInstrumentations().map(config => ({ ...config, transform })), dcModule)
 }
 
 /**
