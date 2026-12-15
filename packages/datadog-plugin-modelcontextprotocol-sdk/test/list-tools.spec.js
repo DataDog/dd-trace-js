@@ -8,7 +8,6 @@ const path = require('node:path')
 const { channel } = require('dc-polyfill')
 
 const aiguardMcp = require('../../dd-trace/src/aiguard/integrations/mcp')
-const { linkMcpTools } = require('../../dd-trace/src/aiguard/integrations/mcp')
 const { createIntegrationTestSuite } = require('../../dd-trace/test/setup/helpers/plugin-test-helpers')
 
 const listToolsResultCh = channel('dd-trace:mcp:listTools:result')
@@ -180,7 +179,7 @@ for (const suite of SUITES) {
 
         const { tools } = await client.listTools()
 
-        const link = linkMcpTools(
+        const link = aiguardMcp.linkMcpTools(
           [{ type: 'function', function: { name: 'srv__echo', parameters: tools[0].inputSchema } }],
           tool => tool.function
         )
