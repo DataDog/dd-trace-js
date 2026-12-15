@@ -54,6 +54,7 @@ const {
   ITR_CORRELATION_ID,
   TEST_SOURCE_FILE,
   TEST_IS_NEW,
+  TEST_IS_RUM_ACTIVE,
   TEST_IS_RETRY,
   TEST_EARLY_FLAKE_ENABLED,
   TEST_EARLY_FLAKE_ABORT_REASON,
@@ -158,6 +159,7 @@ const {
   resolveSourceLineForTest,
   shouldTrustInvocationDetailsLine,
 } = require('./source-map-utils')
+const TestLifecycle = require('./test-lifecycle')
 
 const TEST_FRAMEWORK_NAME = 'cypress'
 let hasWarnedDeprecatedCypressVersion = false
@@ -517,6 +519,8 @@ function reconcileNativeRetries (native, baseline, configured, actual) {
 
 class CypressPlugin {
   #pendingTestSuiteSpans = new Map()
+  #testsBySuite = new Map()
+  #tiaSkipCount = 0
   // Cypress 16.3.0+ runs every after:spec handler, including user handlers that forward to the
   // legacy helper after the plugin's own handler, so each spec execution is finalized once.
   #specFinalizations = new WeakMap()
@@ -527,10 +531,8 @@ class CypressPlugin {
   _isInit = false
   testEnvironmentMetadata = getTestEnvironmentMetadata(TEST_FRAMEWORK_NAME)
 
-  finishedTestsByFile = {}
   hasTestsReported = false
   testSuiteStatuses = new Set()
-  testStatuses = {}
   hasLibraryConfiguration = false
   isItrEnabled = false
   isTestsSkipped = false
@@ -550,14 +552,11 @@ class CypressPlugin {
   efdSlowAbortedTests = {}
   earlyFlakeDetectionFaultyThreshold = 0
   #skippableTestsBySuite
-  skippedTests = []
-  skippedTestIds = new Set()
   skippableTestsCoverage
   testSessionCoverageMap = createCoverageMap()
   hasForcedToRunSuites = false
   hasUnskippableSuites = false
   #unskippableSuites = new Set()
-  testAnnotationsBySuite = new Map()
   knownTests = []
   isTestManagementTestsEnabled = false
   testManagementAttemptToFixRetries = 0
@@ -629,12 +628,12 @@ class CypressPlugin {
    */
   resetRunState () {
     this.#pendingTestSuiteSpans.clear()
+    this.#testsBySuite.clear()
+    this.#tiaSkipCount = 0
     this._isInit = false
-    this.finishedTestsByFile = {}
     this.resolvedCypressRetries = undefined
     this.hasTestsReported = false
     this.testSuiteStatuses = new Set()
-    this.testStatuses = {}
     this.hasLibraryConfiguration = false
     this.isItrEnabled = false
     this.isTestsSkipped = false
@@ -654,8 +653,6 @@ class CypressPlugin {
     this.efdSlowAbortedTests = {}
     this.earlyFlakeDetectionFaultyThreshold = 0
     this.#skippableTestsBySuite = undefined
-    this.skippedTests = []
-    this.skippedTestIds = new Set()
     this.skippableTestsCoverage = undefined
     this.testSessionCoverageMap = createCoverageMap()
     this.hasForcedToRunSuites = false
@@ -666,7 +663,6 @@ class CypressPlugin {
     this.isTestManagementTestsEnabled = false
     this.testManagementAttemptToFixRetries = 0
     this.testManagementTests = undefined
-    this.testAnnotationsBySuite = new Map()
     this.isImpactedTestsEnabled = false
     this.modifiedFiles = []
     this.attemptToFixExecutions = new Map()
@@ -1640,7 +1636,7 @@ class CypressPlugin {
           isCodeCoverageEnabled: this.isCodeCoverageEnabled,
           testCodeCoverageLinesTotal,
           skippingType: 'test',
-          skippingCount: this.skippedTests.length,
+          skippingCount: this.#tiaSkipCount,
           hasForcedToRunSuites: this.hasForcedToRunSuites,
           hasUnskippableSuites: this.hasUnskippableSuites,
         }
@@ -1750,7 +1746,7 @@ class CypressPlugin {
     const cypressTests = tests || []
     if (cypressTests.length > 0 || stats?.tests > 0) this.hasTestsReported = true
     const specScreenshots = screenshots || []
-    const finishedTests = this.finishedTestsByFile[spec.relative] || []
+    const lifecycle = this.#testsFor(spec.relative)
     const screenshotUploadPromises = []
     const testSpanFinishes = []
 
@@ -1764,116 +1760,60 @@ class CypressPlugin {
       })
     }
 
-    // Get tests that didn't go through `dd:afterEach`
-    // and create a skipped test span for each of them
-    const skippableNames = this.#skippableTestsBySuite?.get(spec.relative)
-    const annotationOffsets = new Map()
-    const matchedCypressTests = new Set()
-    for (const cypressTest of cypressTests) {
-      const cypressTestName = cypressTest.title.join(' ')
-      const declarationIndex = annotationOffsets.get(cypressTestName) || 0
-      const annotations = this.testAnnotationsBySuite.get(spec.relative)?.get(cypressTestName)?.[declarationIndex]
-      annotationOffsets.set(cypressTestName, declarationIndex + 1)
-      const isTestFinished = annotations?.testId
-        ? finishedTests.some(({ testId }) => testId === annotations.testId)
-        : finishedTests.some(({ testName }) => cypressTestName === testName)
+    const testSuiteFinishTime = finishTime ?? this._now()
+    const resolvedPath = spec.absolute && (resolveOriginalSourceFile(spec.absolute) || spec.absolute)
+    const testSourceFile = resolvedPath && this.repositoryRoot
+      ? getTestSuitePath(resolvedPath, this.repositoryRoot)
+      : spec.relative
+    const codeOwners = this.getTestCodeOwners({ testSuite: spec.relative, testSourceFile })
+    let latestError
+    let hasFailedTest = false
 
-      if (isTestFinished) {
-        continue
-      }
-      matchedCypressTests.add(cypressTest)
+    for (const { test, result: cypressTest } of lifecycle.reconcile(cypressTests)) {
+      const { testName, annotations, attempts: finishedTestAttempts } = test
+      const hookFailure = isCypressHookFailure(cypressTest)
+      const state = cypressTest.state ?? cypressTest.attempts?.at(-1)?.state
+      const resultStatus = hookFailure ? 'fail' : CYPRESS_STATUS_TO_TEST_STATUS[state]
+      if (resultStatus === 'fail') hasFailedTest = true
+      const testError = cypressTest.displayError ? new Error(cypressTest.displayError) : undefined
+      if (testError) latestError = testError
 
-      const testSourceFile = spec.absolute && this.repositoryRoot
-        ? getTestSuitePath(spec.absolute, this.repositoryRoot)
-        : spec.relative
-
-      // Tests that never ran have zero duration. The span and plugin clocks can have different origins.
-      const skippedTestTime = finishTime ?? this._now()
-      const skippedTestSpan = this.getTestSpan({
-        testName: cypressTestName, testSuite: spec.relative, testSourceFile, annotations, startTime: skippedTestTime,
-      })
-      skippedTestSpan.setTag(TEST_FINAL_STATUS, 'skip')
-
-      skippedTestSpan.setTag(TEST_STATUS, 'skip')
-      if (skippableNames?.has(cypressTestName)) {
-        skippedTestSpan.setTag(TEST_SKIPPED_BY_ITR, 'true')
-      }
-      if (this.itrCorrelationId) {
-        skippedTestSpan.setTag(ITR_CORRELATION_ID, this.itrCorrelationId)
-      }
-
-      const { isAttemptToFix, isDisabled, isQuarantined } =
-        this.getTestProperties(spec.relative, cypressTestName)
-
-      if (isDisabled) {
-        skippedTestSpan.setTag(TEST_MANAGEMENT_IS_DISABLED, 'true')
-      }
-      if (isQuarantined) {
-        skippedTestSpan.setTag(TEST_MANAGEMENT_IS_QUARANTINED, 'true')
-      }
-
-      if (isAttemptToFix) skippedTestSpan.setTag(TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX, 'true')
-      recordTestManagementExecution({
-        testSuite: spec.relative,
-        testName: cypressTestName,
-        status: 'skip',
-        isAttemptToFix: isAttemptToFix && !annotations?.noAutoRetry,
-        isDisabled: isDisabled && !annotations?.mustFail,
-        isQuarantined: isQuarantined && !annotations?.mustFail,
-      })
-      if (isAttemptToFix && !annotations?.noAutoRetry) {
-        recordAttemptToFixExecution(this.attemptToFixExecutions, {
-          testSuite: spec.relative,
-          testName: cypressTestName,
-          status: 'skip',
-          isDisabled: isDisabled && !annotations?.mustFail,
-          isQuarantined: isQuarantined && !annotations?.mustFail,
+      // A setup failure can prevent either or both browser hooks from running.
+      // Only Cypress knows whether that declaration failed or was skipped.
+      if (test.active || !finishedTestAttempts.length) {
+        const properties = this.getTestProperties(spec.relative, testName)
+        const testStatus = resultStatus ?? (test.active && (error || resultError) ? 'fail' : 'skip')
+        const duration = testStatus !== 'skip' && Number.isFinite(cypressTest.duration) && cypressTest.duration > 0
+          ? cypressTest.duration
+          : 0
+        const testSpan = test.active || this.getTestSpan({
+          testName, testSuite: spec.relative, annotations, ...properties, startTime: testSuiteFinishTime - duration,
+        })
+        if (test.active && test.active === this.activeTestSpan) this.activeTestSpan = null
+        testSpan.setTag(TEST_STATUS, testStatus)
+        if (testStatus === 'fail') testSpan.setTag('error', testError || error || resultError)
+        if (test.skipReason === 'tia' && testStatus === 'skip') testSpan.setTag(TEST_SKIPPED_BY_ITR, 'true')
+        finishedTestAttempts.push({
+          testId: test.testId,
+          testSpan,
+          testStatus,
+          finishTime: testSuiteFinishTime,
+          isAttemptToFix: properties.isAttemptToFix && !annotations?.noAutoRetry,
+          mustFail: annotations?.mustFail,
+          noAutoRetry: annotations?.noAutoRetry,
+          recovered: true,
         })
       }
 
-      testSpanFinishes.push({ testSpan: skippedTestSpan, finishTime: skippedTestTime })
-    }
-
-    // Make sure that reported test statuses are the same as Cypress reports.
-    // This is not always the case, such as when an `after` hook fails:
-    // Cypress will report the last run test as failed, but we don't know that yet at `dd:afterEach`
-    let latestError
-
-    // Cypress preserves IDs across retry clones, so duplicate titles remain independent.
-    const finishedTestsByTest = new Map()
-    for (const finishedTest of finishedTests) {
-      const testIdentifier = finishedTest.testId ?? finishedTest.testName
-      let finishedTestAttempts = finishedTestsByTest.get(testIdentifier)
-      if (!finishedTestAttempts) {
-        finishedTestAttempts = []
-        finishedTestsByTest.set(testIdentifier, finishedTestAttempts)
-      }
-      finishedTestAttempts.push(finishedTest)
-    }
-
-    for (const finishedTestAttempts of finishedTestsByTest.values()) {
-      const { testName } = finishedTestAttempts[0]
-      // Cypress reports one result per original runnable, including Datadog-managed clones.
-      // Public results omit runnable IDs but retain declaration order.
-      const cypressTest = cypressTests.find(test =>
-        test.title.join(' ') === testName && !matchedCypressTests.has(test)
-      )
-      matchedCypressTests.add(cypressTest)
       for (const [attemptIndex, finishedTest] of finishedTestAttempts.entries()) {
-        // We can check if this is the last attempt regardless of the retry mechanism
         const isLastAttempt = attemptIndex === finishedTestAttempts.length - 1
         const isDatadogManagedAttempt = finishedTest.isEfdManagedTest || finishedTest.isAttemptToFix
-        if (!cypressTest) {
-          continue
-        }
-        // finishedTests can include multiple tests with the same name if they have been retried
-        // by early flake detection. Cypress is unaware of this so .attempts does not necessarily have
-        // the same length as `finishedTestAttempts`
-        let cypressTestStatus = CYPRESS_STATUS_TO_TEST_STATUS[cypressTest.state]
+        // Cypress's attempts list does not include Datadog-managed retry clones.
+        let cypressTestStatus = resultStatus ?? finishedTest.testStatus
         if (isDatadogManagedAttempt) {
-          cypressTestStatus = isLastAttempt && isCypressHookFailure(cypressTest) ? 'fail' : finishedTest.testStatus
+          cypressTestStatus = isLastAttempt && hookFailure ? 'fail' : finishedTest.testStatus
         }
-        if (!finishedTest.isEfdManagedTest && !finishedTest.isAttemptToFix &&
+        if (!finishedTest.recovered && !isDatadogManagedAttempt &&
           cypressTest.attempts && cypressTest.attempts[attemptIndex]) {
           cypressTestStatus = CYPRESS_STATUS_TO_TEST_STATUS[cypressTest.attempts[attemptIndex].state]
           const isAtrRetry = attemptIndex > 0 &&
@@ -1897,14 +1837,12 @@ class CypressPlugin {
         if (finishedTest.isEfdManagedTest && finishedTest.testStatus !== 'skip' && cypressTestStatus === 'skip') {
           cypressTestStatus = finishedTest.testStatus
         }
-        if (cypressTest.displayError) {
-          latestError = new Error(cypressTest.displayError)
-        }
-
         let failedTestTraceId
-        if (cypressTestStatus === 'fail' || finishedTest.testStatus === 'fail' || cypressTest.displayError) {
+        if (cypressTestStatus === 'fail' || finishedTest.testStatus === 'fail' || testError) {
           failedTestTraceId = finishedTest.testSpan.context().toTraceId()
-          const testScreenshots = getTestScreenshots(cypressTest, attemptIndex, specScreenshots)
+          const testScreenshots = cypressTest.title
+            ? getTestScreenshots(cypressTest, attemptIndex, specScreenshots)
+            : []
           const screenshotUploadPromise = this.uploadTestScreenshots({
             screenshots: testScreenshots,
             traceId: failedTestTraceId,
@@ -1920,34 +1858,31 @@ class CypressPlugin {
           finishedTest.testSpan?.context()?.getTag(TEST_MANAGEMENT_IS_QUARANTINED) === 'true'
         if (cypressTestStatus !== finishedTest.testStatus && (!isQuarantinedTest || finishedTest.isAttemptToFix)) {
           finishedTest.testSpan.setTag(TEST_STATUS, cypressTestStatus)
-          finishedTest.testSpan.setTag('error', latestError)
+          finishedTest.testSpan.setTag('error', testError)
           if (finishedTest.isAttemptToFix && cypressTestStatus === 'fail') {
             finishedTest.testSpan.setTag(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED, 'false')
           }
         }
         const testManagementTags = finishedTest.testSpan.context().getTags()
-        recordTestManagementExecution({
+        const execution = {
           testSuite: spec.relative,
           testName,
           status: testManagementTags[TEST_STATUS] || cypressTestStatus,
           isAttemptToFix: finishedTest.isAttemptToFix,
           isDisabled: !finishedTest.mustFail && testManagementTags[TEST_MANAGEMENT_IS_DISABLED] === 'true',
           isQuarantined: !finishedTest.mustFail && testManagementTags[TEST_MANAGEMENT_IS_QUARANTINED] === 'true',
-        })
+        }
+        if (execution.isAttemptToFix) {
+          recordAttemptToFixExecution(this.attemptToFixExecutions, execution)
+        } else {
+          recordTestManagementExecution(execution)
+        }
         if (this.itrCorrelationId) {
           finishedTest.testSpan.setTag(ITR_CORRELATION_ID, this.itrCorrelationId)
         }
-        const resolvedSpecAbsolutePath = spec.absolute
-          ? resolveOriginalSourceFile(spec.absolute) || spec.absolute
-          : spec.absolute
-        const testSourceFile = resolvedSpecAbsolutePath && this.repositoryRoot
-          ? getTestSuitePath(resolvedSpecAbsolutePath, this.repositoryRoot)
-          : spec.relative
         if (testSourceFile) {
           finishedTest.testSpan.setTag(TEST_SOURCE_FILE, testSourceFile)
         }
-        const codeOwners = this.getTestCodeOwners({ testSuite: spec.relative, testSourceFile })
-
         if (codeOwners) {
           finishedTest.testSpan.setTag(TEST_CODE_OWNERS, codeOwners)
         }
@@ -1990,7 +1925,7 @@ class CypressPlugin {
           const finalStatus = getFinalStatus({
             // Native retries use Cypress's aggregate outcome; managed attempts retain their own policy.
             status: finalRetryKind === FINAL_STATUS_RETRY_KIND.none && !isDatadogManagedAttempt
-              ? CYPRESS_STATUS_TO_TEST_STATUS[isCypressHookFailure(cypressTest) ? 'failed' : cypressTest.state]
+              ? resultStatus ?? cypressTestStatus
               : cypressTestStatus,
             retryKind: finalRetryKind,
             hasFailedAllAttempts,
@@ -2004,6 +1939,15 @@ class CypressPlugin {
           }
         }
 
+        this.ciVisEvent(TELEMETRY_EVENT_FINISHED, 'test', {
+          hasCodeOwners: !!codeOwners,
+          isNew: testManagementTags[TEST_IS_NEW] === 'true',
+          isRum: testManagementTags[TEST_IS_RUM_ACTIVE] === 'true',
+          browserDriver: 'cypress',
+          isQuarantined: testManagementTags[TEST_MANAGEMENT_IS_QUARANTINED] === 'true',
+          isModified: testManagementTags[TEST_IS_MODIFIED] === 'true',
+          isDisabled: testManagementTags[TEST_MANAGEMENT_IS_DISABLED] === 'true',
+        })
         const screenshotUploadResultPromise = failedTestTraceId
           ? this.getScreenshotUploadResultPromise(failedTestTraceId)
           : undefined
@@ -2016,12 +1960,9 @@ class CypressPlugin {
       }
     }
 
-    const testSuiteFinishTime = finishTime ?? this._now()
+    this.#testsBySuite.delete(spec.relative)
     const suiteError = error || resultError || latestError
-    const suiteStatus = suiteError ||
-      cypressTests.some(test => CYPRESS_STATUS_TO_TEST_STATUS[test.state] === 'fail')
-      ? 'fail'
-      : getSuiteStatus(stats)
+    const suiteStatus = suiteError || hasFailedTest ? 'fail' : getSuiteStatus(stats)
     this.testSuiteStatuses.add(suiteStatus)
     const testSuiteSpan = this.testSuiteSpan
     const uploadOptions = {
@@ -2276,29 +2217,26 @@ class CypressPlugin {
     if (finishPromises.length > 0) return Promise.all(finishPromises).then(() => null)
   }
 
-  /**
-   * @param {string} testSuite Suite path shared with Cypress results.
-   * @param {object[]} testAnnotations Declaration metadata from the browser.
-   */
-  recordTestDeclarations (testSuite, testAnnotations) {
-    const declarationsByName = new Map()
-    for (const annotation of testAnnotations) {
-      if (!declarationsByName.has(annotation.testName)) declarationsByName.set(annotation.testName, [])
-      declarationsByName.get(annotation.testName).push(annotation)
+  /** @param {string} testSuite */
+  #testsFor (testSuite) {
+    let tests = this.#testsBySuite.get(testSuite)
+    if (!tests) {
+      tests = new TestLifecycle()
+      this.#testsBySuite.set(testSuite, tests)
     }
-    this.testAnnotationsBySuite.set(testSuite, declarationsByName)
+    return tests
   }
 
   getTasks () {
     return {
       'dd:testDeclarations': ({ testSuite, testAnnotations }) => {
-        this.recordTestDeclarations(testSuite, testAnnotations)
+        this.#testsFor(testSuite).declare(testAnnotations)
         return null
       },
       'dd:testSuiteStart': ({
         testSuite, testSuiteAbsolutePath, isTextTerminal: browserIsTextTerminal, testAnnotations = [],
       }) => {
-        this.recordTestDeclarations(testSuite, testAnnotations)
+        this.#testsFor(testSuite).declare(testAnnotations)
         // Cypress 6 omits the execution mode from the Node plugin configuration.
         const isTextTerminal = this.cypressConfig.isTextTerminal ?? browserIsTextTerminal
         if (!isTextTerminal) {
@@ -2343,29 +2281,30 @@ class CypressPlugin {
       },
       'dd:beforeEach': (test) => {
         this.hasTestsReported = true
-        const { testId, testName, testSuite, isEfdRetry, efdRetryIndex, annotations } = test
+        const { testName, testSuite, isEfdRetry, efdRetryIndex, annotations } = test
         if (isEfdRetry && this.shouldSkipEfdRetry(testSuite, testName, efdRetryIndex)) {
           return { shouldSkip: true, shouldDiscard: true }
         }
+        const record = this.#testsFor(testSuite).getOrCreate(test)
+        // A missing task acknowledgement can cause the browser to repeat the same request.
+        if (record.skipReason) return { shouldSkip: true }
+        if (record.active) return { traceId: record.active.context().toTraceId() }
+        this.activeTestSpan = undefined
         const shouldSkip = this.#skippableTestsBySuite?.get(testSuite)?.has(testName) ?? false
         const isUnskippable = this.#unskippableSuites.has(testSuite)
         const isForcedToRun = shouldSkip && isUnskippable
         const { isAttemptToFix, isDisabled, isQuarantined } = this.getTestProperties(testSuite, testName)
-        // skip test
         if (shouldSkip && !isUnskippable) {
-          const skippedTestId = `${testSuite}:${testId || testName}`
-          if (!this.skippedTestIds.has(skippedTestId)) {
-            this.skippedTestIds.add(skippedTestId)
-            this.skippedTests.push(test)
-            const testSuiteSpan = this.#pendingTestSuiteSpans.get(testSuite)
-            if (this.isItrEnabled && testSuiteSpan) {
-              try {
-                const count = testSuiteSpan.context().getTag(TEST_ITR_SKIPPING_COUNT) || 0
-                testSuiteSpan.setTag(TEST_ITR_SKIPPING_COUNT, count + 1)
-                testSuiteSpan.setTag(TEST_ITR_TESTS_SKIPPED, 'true')
-              } catch (error) {
-                log.error('Could not report Test Impact Analysis skips for suite %s: %s', testSuite, error)
-              }
+          record.skipReason = 'tia'
+          this.#tiaSkipCount++
+          const testSuiteSpan = this.#pendingTestSuiteSpans.get(testSuite)
+          if (this.isItrEnabled && testSuiteSpan) {
+            try {
+              const count = testSuiteSpan.context().getTag(TEST_ITR_SKIPPING_COUNT) || 0
+              testSuiteSpan.setTag(TEST_ITR_SKIPPING_COUNT, count + 1)
+              testSuiteSpan.setTag(TEST_ITR_TESTS_SKIPPED, 'true')
+            } catch (error) {
+              log.error('Could not report Test Impact Analysis skips for suite %s: %s', testSuite, error)
             }
           }
           this.isTestsSkipped = true
@@ -2378,28 +2317,29 @@ class CypressPlugin {
 
         // For disabled tests (not attemptToFix), skip them
         if ((!isAttemptToFix || annotations?.noAutoRetry) && isDisabled && !annotations?.mustFail) {
+          record.skipReason = 'disabled'
           return { shouldSkip: true }
         }
         // Quarantined tests (not attemptToFix) run normally but their failures are caught
         // by Cypress.on('fail') in support.js and suppressed, so Cypress sees them as passed
 
-        if (!this.activeTestSpan) {
-          this.activeTestSpan = this.getTestSpan({
-            testName,
-            testSuite,
-            isUnskippable,
-            isForcedToRun,
-            isDisabled,
-            isQuarantined,
-            isAttemptToFix,
-            annotations,
-          })
-        }
+        record.active = this.getTestSpan({
+          testName,
+          testSuite,
+          isUnskippable,
+          isForcedToRun,
+          isDisabled,
+          isQuarantined,
+          isAttemptToFix,
+          annotations,
+        })
+        this.activeTestSpan = record.active
 
         return this.activeTestSpan ? { traceId: this.activeTestSpan.context().toTraceId() } : {}
       },
       'dd:afterEach': ({ test, coverage, commands }) => {
-        if (!this.activeTestSpan) {
+        const record = this.#testsBySuite.get(test.testSuite)?.get(test)
+        if (!record?.active || record.active !== this.activeTestSpan) {
           log.warn('There is no active test span in dd:afterEach handler')
           return null
         }
@@ -2463,15 +2403,21 @@ class CypressPlugin {
         }
         this.activeTestSpan.setTag(TEST_STATUS, testStatus)
 
-        const testIdentifier = `${testSuite}\0${testId ?? testName}`
-        let testStatuses = this.testStatuses[testIdentifier]
-        if (testStatuses) {
-          testStatuses.push(testStatus)
-        } else {
-          testStatuses = this.testStatuses[testIdentifier] = [testStatus]
+        const { attempts } = record
+        const finishedTest = {
+          testId,
+          testStatus,
+          testSpan: record.active,
+          isEfdRetry,
+          isEfdManagedTest,
+          isAttemptToFix,
+          hasNativeRetries,
+          hasNativeExperimentalRetries,
+          mustFail: annotations?.mustFail,
+          noAutoRetry: annotations?.noAutoRetry,
         }
-        const activeSpanTags = this.activeTestSpan.context().getTags()
-
+        attempts.push(finishedTest)
+        record.active = undefined
         if (error) {
           this.activeTestSpan.setTag('error', error)
         }
@@ -2508,7 +2454,7 @@ class CypressPlugin {
           }
           if (DYNAMIC_NAME_RE.test(testName)) {
             this.activeTestSpan.setTag(TEST_HAS_DYNAMIC_NAME, 'true')
-            if (testStatuses.length === 1) {
+            if (attempts.length === 1) {
               this.newTestsWithDynamicNames.add(`${testSuite} › ${testName}`)
             }
           }
@@ -2523,42 +2469,35 @@ class CypressPlugin {
         // Check if all EFD retries failed
         if (isEfdManagedTest) {
           const efdRetryCount = this.efdRetryCountByTest[testSuite]?.[testName]
-          const isLastEfdAttempt = testStatuses.length === efdRetryCount + 1
-          if (efdRetryCount > 0 && isLastEfdAttempt && testStatuses.every(status => status === 'fail')) {
+          const isLastEfdAttempt = attempts.length === efdRetryCount + 1
+          if (efdRetryCount > 0 && isLastEfdAttempt && attempts.every(attempt => attempt.testStatus === 'fail')) {
             this.activeTestSpan.setTag(TEST_HAS_FAILED_ALL_RETRIES, 'true')
           }
         }
         if (isAttemptToFix) {
           this.activeTestSpan.setTag(TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX, 'true')
-          if (testStatuses.length > 1) {
+          if (attempts.length > 1) {
             this.activeTestSpan.setTag(TEST_IS_RETRY, 'true')
             this.activeTestSpan.setTag(TEST_RETRY_REASON, TEST_RETRY_REASON_TYPES.atf)
           }
-          const isLastAttempt = testStatuses.length === this.testManagementAttemptToFixRetries + 1
+          const isLastAttempt = attempts.length === this.testManagementAttemptToFixRetries + 1
           if (isLastAttempt) {
-            if (testStatuses.includes('fail')) {
+            if (attempts.some(attempt => attempt.testStatus === 'fail')) {
               this.activeTestSpan.setTag(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED, 'false')
             }
-            if (testStatuses.every(status => status === 'fail')) {
+            if (attempts.every(attempt => attempt.testStatus === 'fail')) {
               this.activeTestSpan.setTag(TEST_HAS_FAILED_ALL_RETRIES, 'true')
-            } else if (testStatuses.every(status => status === 'pass')) {
+            } else if (attempts.every(attempt => attempt.testStatus === 'pass')) {
               this.activeTestSpan.setTag(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED, 'true')
             }
           }
-          recordAttemptToFixExecution(this.attemptToFixExecutions, {
-            testSuite,
-            testName,
-            status: testStatus,
-            isDisabled: !annotations?.mustFail && activeSpanTags[TEST_MANAGEMENT_IS_DISABLED] === 'true',
-            isQuarantined: !annotations?.mustFail && activeSpanTags[TEST_MANAGEMENT_IS_QUARANTINED] === 'true',
-          })
         }
         // ATR: set TEST_HAS_FAILED_ALL_RETRIES when all auto test retries were exhausted and every attempt failed
         const dynamicAtrRetryCount = this.getDynamicAtrRetryCountForTest(testSuite, testId)
         const atrRetryCount = this.isDynamicAtrEnabled ? dynamicAtrRetryCount : this.flakyTestRetriesCount
         if (!annotations?.noAutoRetry && this.isFlakyTestRetriesEnabled && !isAttemptToFix && !isEfdRetry &&
-          atrRetryCount > 0 && testStatuses.length === atrRetryCount + 1 &&
-          testStatuses.every(status => status === 'fail')) {
+          atrRetryCount > 0 && attempts.length === atrRetryCount + 1 &&
+          attempts.every(attempt => attempt.testStatus === 'fail')) {
           this.activeTestSpan.setTag(TEST_HAS_FAILED_ALL_RETRIES, 'true')
         }
 
@@ -2596,36 +2535,8 @@ class CypressPlugin {
           }
         }
 
-        const finishedTest = {
-          testId,
-          testName,
-          testStatus,
-          finishTime: this._now(),
-          testSpan: this.activeTestSpan,
-          isEfdRetry,
-          isEfdManagedTest,
-          isAttemptToFix,
-          hasNativeRetries,
-          hasNativeExperimentalRetries,
-          mustFail: annotations?.mustFail,
-          noAutoRetry: annotations?.noAutoRetry,
-        }
-        if (this.finishedTestsByFile[testSuite]) {
-          this.finishedTestsByFile[testSuite].push(finishedTest)
-        } else {
-          this.finishedTestsByFile[testSuite] = [finishedTest]
-        }
+        finishedTest.finishTime = this._now()
         this.lastFinishedTest = finishedTest
-        // test spans are finished at after:spec
-        this.ciVisEvent(TELEMETRY_EVENT_FINISHED, 'test', {
-          hasCodeOwners: !!activeSpanTags[TEST_CODE_OWNERS],
-          isNew,
-          isRum: isRUMActive,
-          browserDriver: 'cypress',
-          isQuarantined: activeSpanTags[TEST_MANAGEMENT_IS_QUARANTINED] === 'true',
-          isModified,
-          isDisabled: activeSpanTags[TEST_MANAGEMENT_IS_DISABLED] === 'true',
-        })
         this.activeTestSpan = null
 
         return dynamicAtrRetryCount === undefined ? null : { dynamicAtrRetryCount }
