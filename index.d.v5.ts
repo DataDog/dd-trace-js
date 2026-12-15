@@ -4888,8 +4888,7 @@ declare namespace tracer {
 
       /**
        * The intent that the agent gave for an MCP server tool call.
-       * With a processor, the intent is sent only if the processor assigns this property: a redacted value, or the
-       * value it read to keep it. Assign `undefined` to omit it.
+       * Set it to a redacted value to redact it, or to `undefined` to omit it.
        */
       intent?: string
 

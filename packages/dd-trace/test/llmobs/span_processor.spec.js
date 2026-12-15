@@ -473,28 +473,26 @@ describe('span processor', () => {
       assert.strictEqual(payload.meta.intent, 'Check the weather')
     })
 
-    it('omits the intent when a user processor does not assign it', () => {
+    it('passes the intent to a user processor and keeps it when unchanged', () => {
       let received
       processor.setUserSpanProcessor(span => {
         received = span.intent
-        span.input[0].content = '[redacted]'
         return span
       })
 
       const { meta } = processToolIntent()
       assert.strictEqual(received, 'Check the weather')
-      assert.strictEqual(meta.input.value, '[redacted]')
-      assert.strictEqual(Object.hasOwn(meta, 'intent'), false)
+      assert.strictEqual(meta.intent, 'Check the weather')
     })
 
-    for (const [how, assign, expected] of [
-      ['keeps', span => { const { intent } = span; span.intent = intent }, 'Check the weather'],
+    for (const [how, change, expected] of [
       ['redacts', span => { span.intent = '[redacted]' }, '[redacted]'],
       ['sets to undefined', span => { span.intent = undefined }, undefined],
+      ['deletes', span => { delete span.intent }, undefined],
     ]) {
       it(`sends the intent that a user processor ${how}`, () => {
         processor.setUserSpanProcessor(span => {
-          assign(span)
+          change(span)
           return span
         })
 
