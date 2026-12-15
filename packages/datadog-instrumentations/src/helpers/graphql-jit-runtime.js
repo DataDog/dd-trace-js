@@ -61,13 +61,23 @@
  * @typedef {{ fields: JitFieldDescriptor[], parents?: Map<string, number> }} JitPlan
  * @typedef {{ key: string | number, prev?: RuntimePath }} RuntimePath
  * @typedef {{
- *   owner: number | undefined,
- *   bound: Map<number, number>,
- *   fields: Map<string, number> | undefined
+ *   parentFieldId: number | undefined,
+ *   boundFields: Map<number, number>,
+ *   parentFieldsByPath: Map<string, number> | undefined
  * }} JitScope
+ * One scope per shared-handler invocation, keyed by the invocation's response path node.
+ * - `parentFieldId`: id of the parent field the handler was called from. Fields the handler reads
+ *   at its top level get it as `parentId`. `undefined` for a handler called from the query root.
+ * - `boundFields`: shared template id -> id of the descriptor bound for that parent field. It is
+ *   shared by every scope with the same `parentFieldId`.
+ * - `parentFieldsByPath`: collapsed path from the handler -> bound id, for fields read so far that
+ *   have a selection set (the only fields that can parent another field).
  * @typedef {{
  *   jitPlan: JitPlan,
- *   jitBindings?: { ids: Map<number | undefined, Map<number, number>>, scopes: Map<RuntimePath, JitScope> }
+ *   jitBindings?: {
+ *     boundFieldsByParentField: Map<number | undefined, Map<number, number>>,
+ *     scopesByHandlerPath: Map<RuntimePath, JitScope>
+ *   }
  * }} JitExecution
  * @typedef {Record<string, import('graphql').GraphQLFieldResolver<unknown, unknown>>} GraphQLResolverMap
  * @typedef {{
@@ -133,7 +143,12 @@
  *   wrapResolver: WrapResolver
  * }} GraphqlJitRuntimeOptions
  * @typedef {{
- *   bindField: (root: JitExecution, id: number, prefix: RuntimePath, suffix: (string | number)[]) => number,
+ *   bindField: (
+ *     execution: JitExecution,
+ *     id: number,
+ *     handlerPath: RuntimePath,
+ *     pathFromHandler: (string | number)[]
+ *   ) => number,
  *   fullPath: typeof fullPath,
  *   compileResolverCall: (
  *     context: JitCompilationContext,
@@ -340,120 +355,152 @@ function createGraphqlJitRuntime ({
 }
 
 /**
- * Shared abstract handlers only know the suffix of the response path at compile time.
+ * Shared abstract handlers only know the path from the handler to the field at compile time.
  * Keep their cache key intact and bind the descriptor to the caller at execution time.
  * @param {ConfiguredJitCompilationContext} context
  * @param {number} id
- * @param {string} suffix
+ * @param {string} pathFromHandler
  */
-function compileDescriptorId (context, id, suffix) {
+function compileDescriptorId (context, id, pathFromHandler) {
   if (context.runtimePathVar !== '__path' || !context.usesRuntimePath) return id
   context.usesRuntimePath.value = true
-  return `__context.ddTrace.jitRuntime.bindField(__context.ddTrace, ${id}, __path, ${suffix})`
+  return `__context.ddTrace.jitRuntime.bindField(__context.ddTrace, ${id}, __path, ${pathFromHandler})`
 }
 
 /**
- * @param {RuntimePath | undefined} prefix
- * @param {(string | number)[]} suffix
+ * @param {RuntimePath | undefined} handlerPath
+ * @param {(string | number)[]} pathFromHandler
  */
-function fullPath (prefix, suffix) {
+function fullPath (handlerPath, pathFromHandler) {
   const path = []
-  for (let node = prefix; node; node = node.prev) path.push(node.key)
-  return [...path.reverse(), ...suffix]
+  for (let node = handlerPath; node; node = node.prev) path.push(node.key)
+  return [...path.reverse(), ...pathFromHandler]
 }
 
 /**
+ * Binds a field read inside a shared handler to the descriptor for its concrete parent field.
+ *
+ * Example: `{ search { ... on Book { author { name } } } }`, where `search` returns an interface.
+ * Reading `name` inside the shared handler for `... on Book`:
+ * - `handlerPath`: this invocation's response path node, `search -> 0` (the list index).
+ * - `pathFromHandler`: `['author', 'name']`, from the handler to the field.
+ * - parent field: `author`, found in `parentFieldsByPath` under `'author'`. Its id becomes the
+ *   `parentId` of the bound `name` descriptor, so the span nests under this `author` span.
+ *   For `author` itself the parent is `search`, the scope's `parentFieldId`.
+ *
  * Runs for every field read inside a shared handler, so the common case is two lookups: the handler
- * invocation by its response path node, then the descriptor that invocation's owner already bound.
+ * invocation by its response path node, then the descriptor already bound for its parent field.
  * @param {CreateFieldMetadata} createFieldMetadata
- * @param {JitExecution} root
+ * @param {JitExecution} execution
  * @param {number} id
- * @param {RuntimePath} prefix
- * @param {(string | number)[]} suffix
+ * @param {RuntimePath} handlerPath
+ * @param {(string | number)[]} pathFromHandler
  */
-function bindField (createFieldMetadata, root, id, prefix, suffix) {
+function bindField (createFieldMetadata, execution, id, handlerPath, pathFromHandler) {
   // Compiled queries can execute concurrently. Only extend the execution's own copy.
-  if (!root.jitBindings) {
-    root.jitPlan = { ...root.jitPlan, fields: [...root.jitPlan.fields] }
-    root.jitBindings = { ids: new Map(), scopes: new Map() }
+  if (!execution.jitBindings) {
+    execution.jitPlan = { ...execution.jitPlan, fields: [...execution.jitPlan.fields] }
+    execution.jitBindings = { boundFieldsByParentField: new Map(), scopesByHandlerPath: new Map() }
   }
-  const { fields } = root.jitPlan
-  const scope = root.jitBindings.scopes.get(prefix) ?? openScope(root, prefix)
+  const { fields } = execution.jitPlan
+  const scope = execution.jitBindings.scopesByHandlerPath.get(handlerPath) ?? openScope(execution, handlerPath)
   const template = fields[id]
-  let bound = scope.bound.get(id)
+  let bound = scope.boundFields.get(id)
   if (bound === undefined) {
     bound = fields.length
-    const path = fullPath(prefix, suffix)
-    const segments = path.map(collapseIndex)
+    const path = fullPath(handlerPath, pathFromHandler)
+    const segments = path.map(collapseListIndex)
     const collapsedPath = segments.join('.')
-    let end = suffix.length - 1
-    while (typeof suffix[end - 1] === 'number') end--
+    // The parent is the field enclosing this one, so drop the field's own key and any list indexes before it.
+    const parentLength = trimTrailingListIndexes(pathFromHandler, pathFromHandler.length - 1)
+    const parentId = parentLength === 0
+      ? scope.parentFieldId // the handler's own parent field
+      : scope.parentFieldsByPath?.get(collapseListIndexes(pathFromHandler, parentLength))
     fields.push({
       ...template,
       ...createFieldMetadata(template.parentTypeName, template.fieldName, template.returnType, collapsedPath),
       id: bound,
-      parentId: end === 0 ? scope.owner : scope.fields?.get(collapsePath(suffix, end)),
+      parentId,
       collapsedPath,
       collapsedPathSegments: segments,
       pathDepth: path.length,
       selectionDepth: segments.filter(key => key !== '*').length,
     })
-    scope.bound.set(id, bound)
+    scope.boundFields.set(id, bound)
   }
   if (template.fieldNode.selectionSet) {
-    scope.fields ??= new Map()
-    scope.fields.set(collapsePath(suffix, suffix.length), bound)
+    scope.parentFieldsByPath ??= new Map()
+    scope.parentFieldsByPath.set(collapseListIndexes(pathFromHandler, pathFromHandler.length), bound)
   }
   return bound
 }
 
 /**
  * graphql-jit passes every shared handler invocation a fresh response path node that links back to
- * the invocation it was called from. The node identifies the concrete owner even when several types
- * share one collapsed path, and every invocation with the same owner binds the same descriptors.
- * @param {JitExecution} root
- * @param {RuntimePath} prefix
+ * the invocation it was called from. The node identifies the concrete parent field even when several
+ * types share one collapsed path, and every invocation with the same parent field binds the same
+ * descriptors.
+ * @param {JitExecution} execution
+ * @param {RuntimePath} handlerPath
  * @returns {JitScope}
  */
-function openScope (root, prefix) {
-  const { ids, scopes } = root.jitBindings
+function openScope (execution, handlerPath) {
+  const { boundFieldsByParentField, scopesByHandlerPath } = execution.jitBindings
+
+  // Walk up to the nearest invocation that already has a scope.
+  let enclosingNode = handlerPath
+  let enclosingScope
+  while (enclosingNode && enclosingScope === undefined) {
+    enclosingScope = scopesByHandlerPath.get(enclosingNode)
+    if (enclosingScope === undefined) enclosingNode = enclosingNode.prev
+  }
+
+  // The path from that invocation (or the query root) down to this handler's parent field.
   const path = []
-  let outer
-  for (let node = prefix; node && outer === undefined; node = node.prev) {
-    outer = scopes.get(node)
-    if (outer === undefined) path.push(node.key)
-  }
+  for (let node = handlerPath; node !== enclosingNode; node = node.prev) path.push(node.key)
   path.reverse()
-  let end = path.length
-  while (typeof path[end - 1] === 'number') end--
-  const ownerPath = collapsePath(path, end)
-  // Only a handler called from the query itself is owned by a field outside every shared handler.
-  const owner = outer ? outer.fields?.get(ownerPath) : root.jitPlan.parents?.get(ownerPath)
-  let bound = ids.get(owner)
-  if (bound === undefined) {
-    bound = new Map()
-    ids.set(owner, bound)
+  const parentPath = collapseListIndexes(path, trimTrailingListIndexes(path, path.length))
+  // Only a handler called from the query itself has a parent field outside every shared handler.
+  const parentFieldId = enclosingScope
+    ? enclosingScope.parentFieldsByPath?.get(parentPath)
+    : execution.jitPlan.parents?.get(parentPath)
+
+  let boundFields = boundFieldsByParentField.get(parentFieldId)
+  if (boundFields === undefined) {
+    boundFields = new Map()
+    boundFieldsByParentField.set(parentFieldId, boundFields)
   }
-  const scope = { owner, bound, fields: undefined }
-  scopes.set(prefix, scope)
+  const scope = { parentFieldId, boundFields, parentFieldsByPath: undefined }
+  scopesByHandlerPath.set(handlerPath, scope)
   return scope
 }
 
 /**
+ * Shortens `length` past any list indexes just before it, so it ends at a field name.
  * @param {(string | number)[]} path
- * @param {number} end
+ * @param {number} length
  */
-function collapsePath (path, end) {
+function trimTrailingListIndexes (path, length) {
+  while (typeof path[length - 1] === 'number') length--
+  return length
+}
+
+/**
+ * Joins the first `length` keys with dots, writing list indexes as `*`.
+ * @param {(string | number)[]} path
+ * @param {number} length
+ */
+function collapseListIndexes (path, length) {
   let collapsed = ''
-  for (let i = 0; i < end; i++) {
+  for (let i = 0; i < length; i++) {
     if (i > 0) collapsed += '.'
-    collapsed += collapseIndex(path[i])
+    collapsed += collapseListIndex(path[i])
   }
   return collapsed
 }
 
 /** @param {string | number} key */
-function collapseIndex (key) {
+function collapseListIndex (key) {
   return typeof key === 'number' ? '*' : key
 }
 
