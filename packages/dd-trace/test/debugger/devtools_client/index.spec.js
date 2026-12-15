@@ -65,11 +65,12 @@ describe('onPause', function () {
   let log
   /** @type {PauseDurationHistogram} */
   let pauseDurations
-  let parentPort
+  /** @type {{ once: sinon.SinonSpy, on: sinon.SinonSpy, postMessage: sinon.SinonSpy }} */
+  let shutdownPort
   let drainStatuses
 
   beforeEach(async function () {
-    parentPort = { once: sinon.spy(), postMessage: sinon.spy() }
+    shutdownPort = { once: sinon.spy(), on: sinon.spy(), postMessage: sinon.spy() }
     drainStatuses = sinon.stub().resolves()
     ackEmitting = sinon.spy()
     refreshBreakpoints = sinon.stub().resolves()
@@ -134,8 +135,7 @@ describe('onPause', function () {
     proxyquire('../../../src/debugger/devtools_client', {
       worker_threads: {
         ...workerThreads,
-        parentPort,
-        workerData: { probeSamplerBuffer: sampledProbeIndexes.buffer, pauseDurationBuffer },
+        workerData: { probeSamplerBuffer: sampledProbeIndexes.buffer, pauseDurationBuffer, shutdownPort },
       },
       './config': config,
       './session': session,
@@ -159,18 +159,19 @@ describe('onPause', function () {
     session.post.withArgs('Debugger.resume').returns(resumed)
     send.drain.returns(uploaded)
     const capture = onPaused(event)
-    const drain = parentPort.once.firstCall.args[1]()
+    sinon.assert.calledOnceWithExactly(shutdownPort.once, 'message', sinon.match.func)
+    const drain = shutdownPort.once.firstCall.args[1]()
     sinon.assert.notCalled(send.drain)
     resumed.resolve({})
     await capture
     await Promise.resolve()
     sinon.assert.calledOnce(send.drain)
     sinon.assert.calledOnce(drainStatuses)
-    sinon.assert.notCalled(parentPort.postMessage)
+    sinon.assert.notCalled(shutdownPort.postMessage)
 
     uploaded.resolve(undefined)
     await drain
-    sinon.assert.calledOnceWithExactly(parentPort.postMessage, 'drained')
+    sinon.assert.calledOnceWithExactly(shutdownPort.postMessage, null)
   })
 
   /**

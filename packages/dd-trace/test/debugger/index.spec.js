@@ -37,7 +37,6 @@ describe('debugger/index', () => {
     Worker.prototype.once = sinon.stub().returnsThis()
     Worker.prototype.unref = sinon.stub()
     Worker.prototype.terminate = sinon.stub()
-    Worker.prototype.postMessage = sinon.stub()
     Worker.prototype.removeAllListeners = sinon.stub()
 
     readFileStub = sinon.stub()
@@ -71,7 +70,9 @@ describe('debugger/index', () => {
             this.port2 = {
               unref: sinon.stub(),
               on: sinon.stub(),
+              once: sinon.stub(),
               postMessage: sinon.stub(),
+              close: sinon.stub(),
             }
             messageChannels.push(this)
           }
@@ -354,7 +355,7 @@ describe('debugger/index', () => {
       sinon.assert.calledOnce(worker.unref)
 
       // All message channel ports should be unreffed
-      assert.strictEqual(messageChannels.length, 3)
+      assert.strictEqual(messageChannels.length, 4)
 
       for (const channel of messageChannels) {
         sinon.assert.calledOnce(channel.port1.unref)
@@ -479,6 +480,7 @@ describe('debugger/index', () => {
   describe('process shutdown', () => {
     let clock
     let worker
+    let shutdownPort
     let drain
 
     beforeEach(() => {
@@ -487,6 +489,9 @@ describe('debugger/index', () => {
       const previousHandlers = new Set(handlers)
       DynamicInstrumentation.start(config, rc)
       worker = Worker.lastCall.returnValue
+      const { workerData, transferList } = Worker.lastCall.args[1]
+      assert.ok(transferList.includes(workerData.shutdownPort))
+      shutdownPort = messageChannels.find(({ port1 }) => port1 === workerData.shutdownPort).port2
       drain = [...handlers].find(handler => !previousHandlers.has(handler))
     })
 
@@ -495,14 +500,20 @@ describe('debugger/index', () => {
       clock.restore()
     })
 
-    it('waits for the worker to acknowledge the drain before terminating it', () => {
+    it('requests the drain on the shutdown port and stops only on its acknowledgement', () => {
       drain()
       drain()
-      sinon.assert.calledOnceWithExactly(worker.postMessage, 'drain')
+      sinon.assert.calledOnceWithExactly(shutdownPort.postMessage, null)
+      // Nothing listens on the worker's built-in channel, so a message there can't stop the worker.
+      for (const method of ['on', 'once']) {
+        assert.ok(!worker[method].getCalls().some(call => call.args[0] === 'message'))
+      }
       sinon.assert.notCalled(worker.terminate)
-      const acknowledge = worker.once.getCalls().find(call => call.args[0] === 'message').args[1]
-      acknowledge('drained')
+
+      const acknowledge = shutdownPort.once.getCalls().find(call => call.args[0] === 'message').args[1]
+      acknowledge()
       sinon.assert.calledOnce(worker.terminate)
+      sinon.assert.calledOnce(shutdownPort.close)
       clock.tick(5000)
       sinon.assert.calledOnce(worker.terminate)
       assert.ok(!globalThis[Symbol.for('dd-trace')].beforeExitHandlers.has(drain))
@@ -512,15 +523,18 @@ describe('debugger/index', () => {
       drain()
       clock.tick(4999)
       sinon.assert.notCalled(worker.terminate)
+      sinon.assert.notCalled(shutdownPort.close)
       clock.tick(1)
       sinon.assert.calledOnce(worker.terminate)
+      sinon.assert.calledOnce(shutdownPort.close)
       assert.strictEqual(DynamicInstrumentation.isStarted(), false)
     })
 
     it('contains failures to send the drain request', () => {
-      worker.postMessage.throws(new Error('worker unavailable'))
+      shutdownPort.postMessage.throws(new Error('port closed'))
       drain()
       sinon.assert.calledOnce(worker.terminate)
+      sinon.assert.calledOnce(shutdownPort.close)
       clock.tick(5000)
       sinon.assert.calledOnce(worker.terminate)
     })
@@ -531,8 +545,15 @@ describe('debugger/index', () => {
       onExit(1)
       assert.strictEqual(DynamicInstrumentation.isStarted(), false)
       assert.ok(!globalThis[Symbol.for('dd-trace')].beforeExitHandlers.has(drain))
+      sinon.assert.calledOnce(shutdownPort.close)
       clock.tick(5000)
       sinon.assert.notCalled(worker.terminate)
+    })
+
+    it('closes the shutdown port when stopped without draining', () => {
+      DynamicInstrumentation.stop()
+      sinon.assert.calledOnce(shutdownPort.close)
+      sinon.assert.notCalled(shutdownPort.postMessage)
     })
   })
 

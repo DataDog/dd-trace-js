@@ -1,7 +1,7 @@
 'use strict'
 
 const { randomUUID } = require('crypto')
-const { parentPort, workerData: { probeSamplerBuffer, pauseDurationBuffer } } = require('worker_threads')
+const { workerData: { probeSamplerBuffer, pauseDurationBuffer, shutdownPort } } = require('worker_threads')
 const { version } = require('../../../../../package.json')
 const processTags = require('../../process-tags')
 const { INSPECT_SEGMENT_GLOBAL_PROPERTY, WORKER_ERROR_REASON } = require('../constants')
@@ -51,13 +51,16 @@ const threadName = config.parentThreadId === 0 ? 'MainThread' : `WorkerThread:${
 const sampledProbeIndexes = new Int32Array(probeSamplerBuffer)
 const pauseDurations = new PauseDurationHistogram(pauseDurationBuffer)
 const pendingCaptures = new Set()
-const mainThreadPort = /** @type {import('node:worker_threads').MessagePort} */ (parentPort)
 
-mainThreadPort.once('message', async () => {
+// The main thread asks once, when the application exits, for pending events to be uploaded before it stops the worker.
+shutdownPort.once('message', async () => {
   await Promise.all(pendingCaptures)
   await Promise.all([send.drain(), drainStatuses()])
-  mainThreadPort.postMessage('drained')
+  shutdownPort.postMessage(null)
 })
+shutdownPort.on('messageerror', (err) =>
+  log.error('[debugger:devtools_client] received "messageerror" on shutdown port', err)
+)
 
 session.on('Debugger.paused', async (event) => {
   const capture = captureSnapshot(event)
