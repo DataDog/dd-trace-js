@@ -1,0 +1,224 @@
+diff --git a/cjs/provider-event-emitter.d.ts b/cjs/provider-event-emitter.d.ts
+index f4e2d255c7d784f6c6c70d26e0bd6eb20f6d63f4..51e413116ab930cffee486e92bfabe50c2d49491 100644
+--- a/cjs/provider-event-emitter.d.ts
++++ b/cjs/provider-event-emitter.d.ts
+@@ -3,8 +3,8 @@ import type { AnyProviderEvent, EventContext, EventHandler, Logger, ProviderEven
+  * OpenFeature-compatible event emitter that does not require an OpenFeature SDK at runtime.
+  */
+ export declare class NodeProviderEventEmitter implements ProviderEventEmitter<ServerProviderEvents> {
+-    private readonly eventEmitter;
+-    private readonly handlers;
++    private eventEmitter;
++    private handlers;
+     private logger?;
+     emit(eventType: ServerProviderEvents, context?: EventContext): void;
+     addHandler(eventType: AnyProviderEvent, handler: EventHandler): void;
+diff --git a/cjs/provider-event-emitter.d.ts.map b/cjs/provider-event-emitter.d.ts.map
+index 48d7cfc860fedf5aaf893e16123b9b19d1232d37..143a9199776f9290db0b7b6248958a6b4ddb0c7d 100644
+--- a/cjs/provider-event-emitter.d.ts.map
++++ b/cjs/provider-event-emitter.d.ts.map
+@@ -1 +1 @@
+-{"version":3,"file":"provider-event-emitter.d.ts","sourceRoot":"","sources":["../src/provider-event-emitter.ts"],"names":[],"mappings":"AACA,OAAO,KAAK,EACV,gBAAgB,EAChB,YAAY,EACZ,YAAY,EACZ,MAAM,EACN,oBAAoB,EACpB,oBAAoB,EACrB,MAAM,mBAAmB,CAAA;AAE1B;;GAEG;AACH,qBAAa,wBAAyB,YAAW,oBAAoB,CAAC,oBAAoB,CAAC;IACzF,OAAO,CAAC,QAAQ,CAAC,YAAY,CAAqB;IAClD,OAAO,CAAC,QAAQ,CAAC,QAAQ,CAAiE;IAC1F,OAAO,CAAC,MAAM,CAAC,CAAQ;IAEvB,IAAI,CAAC,SAAS,EAAE,oBAAoB,EAAE,OAAO,CAAC,EAAE,YAAY,GAAG,IAAI;IAInE,UAAU,CAAC,SAAS,EAAE,gBAAgB,EAAE,OAAO,EAAE,YAAY,GAAG,IAAI;IAiBpE,aAAa,CAAC,SAAS,EAAE,gBAAgB,EAAE,OAAO,EAAE,YAAY,GAAG,IAAI;IAgBvE,iBAAiB,CAAC,SAAS,CAAC,EAAE,gBAAgB,GAAG,IAAI;IAWrD,WAAW,CAAC,SAAS,EAAE,gBAAgB,GAAG,YAAY,EAAE;IAIxD,SAAS,CAAC,MAAM,EAAE,MAAM,GAAG,IAAI;IAK/B,OAAO,CAAC,eAAe;CAOxB"}
+\ No newline at end of file
++{"version":3,"file":"provider-event-emitter.d.ts","sourceRoot":"","sources":["../src/provider-event-emitter.ts"],"names":[],"mappings":"AACA,OAAO,KAAK,EACV,gBAAgB,EAChB,YAAY,EACZ,YAAY,EACZ,MAAM,EACN,oBAAoB,EACpB,oBAAoB,EACrB,MAAM,mBAAmB,CAAA;AAE1B;;GAEG;AACH,qBAAa,wBAAyB,YAAW,oBAAoB,CAAC,oBAAoB,CAAC;IAEzF,OAAO,CAAC,YAAY,CAAsC;IAC1D,OAAO,CAAC,QAAQ,CAAkF;IAClG,OAAO,CAAC,MAAM,CAAC,CAAQ;IAEvB,IAAI,CAAC,SAAS,EAAE,oBAAoB,EAAE,OAAO,CAAC,EAAE,YAAY,GAAG,IAAI;IAInE,UAAU,CAAC,SAAS,EAAE,gBAAgB,EAAE,OAAO,EAAE,YAAY,GAAG,IAAI;IAmBpE,aAAa,CAAC,SAAS,EAAE,gBAAgB,EAAE,OAAO,EAAE,YAAY,GAAG,IAAI;IAgBvE,iBAAiB,CAAC,SAAS,CAAC,EAAE,gBAAgB,GAAG,IAAI;IAWrD,WAAW,CAAC,SAAS,EAAE,gBAAgB,GAAG,YAAY,EAAE;IAIxD,SAAS,CAAC,MAAM,EAAE,MAAM,GAAG,IAAI;IAK/B,OAAO,CAAC,eAAe;CAOxB"}
+\ No newline at end of file
+diff --git a/cjs/provider-event-emitter.js b/cjs/provider-event-emitter.js
+index 0d565480fe2f859f951b7739d5e3386229200627..d182b44e85ece6e60b4347666267f13c930bdcee 100644
+--- a/cjs/provider-event-emitter.js
++++ b/cjs/provider-event-emitter.js
+@@ -7,14 +7,16 @@ const node_events_1 = require("node:events");
+  */
+ class NodeProviderEventEmitter {
+     constructor() {
+-        this.eventEmitter = new node_events_1.EventEmitter();
+-        this.handlers = new Map();
++        // Reserve the fields, but defer native event state until a handler subscribes.
++        this.eventEmitter = undefined;
++        this.handlers = undefined;
+     }
+     emit(eventType, context) {
+-        this.eventEmitter.emit(eventType, context);
++        var _a;
++        (_a = this.eventEmitter) === null || _a === void 0 ? void 0 : _a.emit(eventType, context);
+     }
+     addHandler(eventType, handler) {
+-        var _a, _b;
++        var _a, _b, _c, _d;
+         const asyncHandler = async (details) => {
+             try {
+                 await handler(details);
+@@ -23,38 +25,43 @@ class NodeProviderEventEmitter {
+                 this.logHandlerError(error);
+             }
+         };
+-        const handlersForEvent = (_a = this.handlers.get(eventType)) !== null && _a !== void 0 ? _a : new Map();
+-        const registeredHandlers = (_b = handlersForEvent.get(handler)) !== null && _b !== void 0 ? _b : [];
++        (_a = this.handlers) !== null && _a !== void 0 ? _a : (this.handlers = new Map());
++        (_b = this.eventEmitter) !== null && _b !== void 0 ? _b : (this.eventEmitter = new node_events_1.EventEmitter());
++        const handlersForEvent = (_c = this.handlers.get(eventType)) !== null && _c !== void 0 ? _c : new Map();
++        const registeredHandlers = (_d = handlersForEvent.get(handler)) !== null && _d !== void 0 ? _d : [];
+         registeredHandlers.push(asyncHandler);
+         handlersForEvent.set(handler, registeredHandlers);
+         this.handlers.set(eventType, handlersForEvent);
+         this.eventEmitter.on(eventType, asyncHandler);
+     }
+     removeHandler(eventType, handler) {
+-        const handlersForEvent = this.handlers.get(eventType);
++        var _a, _b, _c;
++        const handlersForEvent = (_a = this.handlers) === null || _a === void 0 ? void 0 : _a.get(eventType);
+         const registeredHandlers = handlersForEvent === null || handlersForEvent === void 0 ? void 0 : handlersForEvent.get(handler);
+         const registeredHandler = registeredHandlers === null || registeredHandlers === void 0 ? void 0 : registeredHandlers.pop();
+         if (registeredHandler) {
+-            this.eventEmitter.removeListener(eventType, registeredHandler);
++            (_b = this.eventEmitter) === null || _b === void 0 ? void 0 : _b.removeListener(eventType, registeredHandler);
+         }
+         if ((registeredHandlers === null || registeredHandlers === void 0 ? void 0 : registeredHandlers.length) === 0) {
+             handlersForEvent === null || handlersForEvent === void 0 ? void 0 : handlersForEvent.delete(handler);
+         }
+         if ((handlersForEvent === null || handlersForEvent === void 0 ? void 0 : handlersForEvent.size) === 0) {
+-            this.handlers.delete(eventType);
++            (_c = this.handlers) === null || _c === void 0 ? void 0 : _c.delete(eventType);
+         }
+     }
+     removeAllHandlers(eventType) {
++        var _a, _b, _c, _d;
+         if (eventType) {
+-            this.eventEmitter.removeAllListeners(eventType);
+-            this.handlers.delete(eventType);
++            (_a = this.eventEmitter) === null || _a === void 0 ? void 0 : _a.removeAllListeners(eventType);
++            (_b = this.handlers) === null || _b === void 0 ? void 0 : _b.delete(eventType);
+             return;
+         }
+-        this.eventEmitter.removeAllListeners();
+-        this.handlers.clear();
++        (_c = this.eventEmitter) === null || _c === void 0 ? void 0 : _c.removeAllListeners();
++        (_d = this.handlers) === null || _d === void 0 ? void 0 : _d.clear();
+     }
+     getHandlers(eventType) {
+-        return this.eventEmitter.listeners(eventType);
++        var _a, _b;
++        return ((_b = (_a = this.eventEmitter) === null || _a === void 0 ? void 0 : _a.listeners(eventType)) !== null && _b !== void 0 ? _b : []);
+     }
+     setLogger(logger) {
+         this.logger = logger;
+diff --git a/cjs/provider-event-emitter.js.map b/cjs/provider-event-emitter.js.map
+index dc8b2a4d40d3fc3cb21c2c45f9baca464efa3340..271528bd1f51aa7e6cad3074e54e55cd5a15b174 100644
+--- a/cjs/provider-event-emitter.js.map
++++ b/cjs/provider-event-emitter.js.map
+@@ -1 +1 @@
+-{"version":3,"file":"provider-event-emitter.js","sourceRoot":"","sources":["../src/provider-event-emitter.ts"],"names":[],"mappings":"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"}
+\ No newline at end of file
++{"version":3,"file":"provider-event-emitter.js","sourceRoot":"","sources":["../src/provider-event-emitter.ts"],"names":[],"mappings":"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"}
+\ No newline at end of file
+diff --git a/esm/provider-event-emitter.d.ts b/esm/provider-event-emitter.d.ts
+index f4e2d255c7d784f6c6c70d26e0bd6eb20f6d63f4..51e413116ab930cffee486e92bfabe50c2d49491 100644
+--- a/esm/provider-event-emitter.d.ts
++++ b/esm/provider-event-emitter.d.ts
+@@ -3,8 +3,8 @@ import type { AnyProviderEvent, EventContext, EventHandler, Logger, ProviderEven
+  * OpenFeature-compatible event emitter that does not require an OpenFeature SDK at runtime.
+  */
+ export declare class NodeProviderEventEmitter implements ProviderEventEmitter<ServerProviderEvents> {
+-    private readonly eventEmitter;
+-    private readonly handlers;
++    private eventEmitter;
++    private handlers;
+     private logger?;
+     emit(eventType: ServerProviderEvents, context?: EventContext): void;
+     addHandler(eventType: AnyProviderEvent, handler: EventHandler): void;
+diff --git a/esm/provider-event-emitter.d.ts.map b/esm/provider-event-emitter.d.ts.map
+index 48d7cfc860fedf5aaf893e16123b9b19d1232d37..143a9199776f9290db0b7b6248958a6b4ddb0c7d 100644
+--- a/esm/provider-event-emitter.d.ts.map
++++ b/esm/provider-event-emitter.d.ts.map
+@@ -1 +1 @@
+-{"version":3,"file":"provider-event-emitter.d.ts","sourceRoot":"","sources":["../src/provider-event-emitter.ts"],"names":[],"mappings":"AACA,OAAO,KAAK,EACV,gBAAgB,EAChB,YAAY,EACZ,YAAY,EACZ,MAAM,EACN,oBAAoB,EACpB,oBAAoB,EACrB,MAAM,mBAAmB,CAAA;AAE1B;;GAEG;AACH,qBAAa,wBAAyB,YAAW,oBAAoB,CAAC,oBAAoB,CAAC;IACzF,OAAO,CAAC,QAAQ,CAAC,YAAY,CAAqB;IAClD,OAAO,CAAC,QAAQ,CAAC,QAAQ,CAAiE;IAC1F,OAAO,CAAC,MAAM,CAAC,CAAQ;IAEvB,IAAI,CAAC,SAAS,EAAE,oBAAoB,EAAE,OAAO,CAAC,EAAE,YAAY,GAAG,IAAI;IAInE,UAAU,CAAC,SAAS,EAAE,gBAAgB,EAAE,OAAO,EAAE,YAAY,GAAG,IAAI;IAiBpE,aAAa,CAAC,SAAS,EAAE,gBAAgB,EAAE,OAAO,EAAE,YAAY,GAAG,IAAI;IAgBvE,iBAAiB,CAAC,SAAS,CAAC,EAAE,gBAAgB,GAAG,IAAI;IAWrD,WAAW,CAAC,SAAS,EAAE,gBAAgB,GAAG,YAAY,EAAE;IAIxD,SAAS,CAAC,MAAM,EAAE,MAAM,GAAG,IAAI;IAK/B,OAAO,CAAC,eAAe;CAOxB"}
+\ No newline at end of file
++{"version":3,"file":"provider-event-emitter.d.ts","sourceRoot":"","sources":["../src/provider-event-emitter.ts"],"names":[],"mappings":"AACA,OAAO,KAAK,EACV,gBAAgB,EAChB,YAAY,EACZ,YAAY,EACZ,MAAM,EACN,oBAAoB,EACpB,oBAAoB,EACrB,MAAM,mBAAmB,CAAA;AAE1B;;GAEG;AACH,qBAAa,wBAAyB,YAAW,oBAAoB,CAAC,oBAAoB,CAAC;IAEzF,OAAO,CAAC,YAAY,CAAsC;IAC1D,OAAO,CAAC,QAAQ,CAAkF;IAClG,OAAO,CAAC,MAAM,CAAC,CAAQ;IAEvB,IAAI,CAAC,SAAS,EAAE,oBAAoB,EAAE,OAAO,CAAC,EAAE,YAAY,GAAG,IAAI;IAInE,UAAU,CAAC,SAAS,EAAE,gBAAgB,EAAE,OAAO,EAAE,YAAY,GAAG,IAAI;IAmBpE,aAAa,CAAC,SAAS,EAAE,gBAAgB,EAAE,OAAO,EAAE,YAAY,GAAG,IAAI;IAgBvE,iBAAiB,CAAC,SAAS,CAAC,EAAE,gBAAgB,GAAG,IAAI;IAWrD,WAAW,CAAC,SAAS,EAAE,gBAAgB,GAAG,YAAY,EAAE;IAIxD,SAAS,CAAC,MAAM,EAAE,MAAM,GAAG,IAAI;IAK/B,OAAO,CAAC,eAAe;CAOxB"}
+\ No newline at end of file
+diff --git a/esm/provider-event-emitter.js b/esm/provider-event-emitter.js
+index a6e3af33478a8ef0cac259eaed6d59f379200e2a..2c5a6b54ca073773780d65994964c742b05d630f 100644
+--- a/esm/provider-event-emitter.js
++++ b/esm/provider-event-emitter.js
+@@ -4,14 +4,16 @@ import { EventEmitter } from 'node:events';
+  */
+ export class NodeProviderEventEmitter {
+     constructor() {
+-        this.eventEmitter = new EventEmitter();
+-        this.handlers = new Map();
++        // Reserve the fields, but defer native event state until a handler subscribes.
++        this.eventEmitter = undefined;
++        this.handlers = undefined;
+     }
+     emit(eventType, context) {
+-        this.eventEmitter.emit(eventType, context);
++        var _a;
++        (_a = this.eventEmitter) === null || _a === void 0 ? void 0 : _a.emit(eventType, context);
+     }
+     addHandler(eventType, handler) {
+-        var _a, _b;
++        var _a, _b, _c, _d;
+         const asyncHandler = async (details) => {
+             try {
+                 await handler(details);
+@@ -20,38 +22,43 @@ export class NodeProviderEventEmitter {
+                 this.logHandlerError(error);
+             }
+         };
+-        const handlersForEvent = (_a = this.handlers.get(eventType)) !== null && _a !== void 0 ? _a : new Map();
+-        const registeredHandlers = (_b = handlersForEvent.get(handler)) !== null && _b !== void 0 ? _b : [];
++        (_a = this.handlers) !== null && _a !== void 0 ? _a : (this.handlers = new Map());
++        (_b = this.eventEmitter) !== null && _b !== void 0 ? _b : (this.eventEmitter = new EventEmitter());
++        const handlersForEvent = (_c = this.handlers.get(eventType)) !== null && _c !== void 0 ? _c : new Map();
++        const registeredHandlers = (_d = handlersForEvent.get(handler)) !== null && _d !== void 0 ? _d : [];
+         registeredHandlers.push(asyncHandler);
+         handlersForEvent.set(handler, registeredHandlers);
+         this.handlers.set(eventType, handlersForEvent);
+         this.eventEmitter.on(eventType, asyncHandler);
+     }
+     removeHandler(eventType, handler) {
+-        const handlersForEvent = this.handlers.get(eventType);
++        var _a, _b, _c;
++        const handlersForEvent = (_a = this.handlers) === null || _a === void 0 ? void 0 : _a.get(eventType);
+         const registeredHandlers = handlersForEvent === null || handlersForEvent === void 0 ? void 0 : handlersForEvent.get(handler);
+         const registeredHandler = registeredHandlers === null || registeredHandlers === void 0 ? void 0 : registeredHandlers.pop();
+         if (registeredHandler) {
+-            this.eventEmitter.removeListener(eventType, registeredHandler);
++            (_b = this.eventEmitter) === null || _b === void 0 ? void 0 : _b.removeListener(eventType, registeredHandler);
+         }
+         if ((registeredHandlers === null || registeredHandlers === void 0 ? void 0 : registeredHandlers.length) === 0) {
+             handlersForEvent === null || handlersForEvent === void 0 ? void 0 : handlersForEvent.delete(handler);
+         }
+         if ((handlersForEvent === null || handlersForEvent === void 0 ? void 0 : handlersForEvent.size) === 0) {
+-            this.handlers.delete(eventType);
++            (_c = this.handlers) === null || _c === void 0 ? void 0 : _c.delete(eventType);
+         }
+     }
+     removeAllHandlers(eventType) {
++        var _a, _b, _c, _d;
+         if (eventType) {
+-            this.eventEmitter.removeAllListeners(eventType);
+-            this.handlers.delete(eventType);
++            (_a = this.eventEmitter) === null || _a === void 0 ? void 0 : _a.removeAllListeners(eventType);
++            (_b = this.handlers) === null || _b === void 0 ? void 0 : _b.delete(eventType);
+             return;
+         }
+-        this.eventEmitter.removeAllListeners();
+-        this.handlers.clear();
++        (_c = this.eventEmitter) === null || _c === void 0 ? void 0 : _c.removeAllListeners();
++        (_d = this.handlers) === null || _d === void 0 ? void 0 : _d.clear();
+     }
+     getHandlers(eventType) {
+-        return this.eventEmitter.listeners(eventType);
++        var _a, _b;
++        return ((_b = (_a = this.eventEmitter) === null || _a === void 0 ? void 0 : _a.listeners(eventType)) !== null && _b !== void 0 ? _b : []);
+     }
+     setLogger(logger) {
+         this.logger = logger;
+diff --git a/esm/provider-event-emitter.js.map b/esm/provider-event-emitter.js.map
+index 52b7ab62b19505a62add12547c5f9b29c3956081..86652098616313f2cab188f3ac46d2572f392c8d 100644
+--- a/esm/provider-event-emitter.js.map
++++ b/esm/provider-event-emitter.js.map
+@@ -1 +1 @@
+-{"version":3,"file":"provider-event-emitter.js","sourceRoot":"","sources":["../src/provider-event-emitter.ts"],"names":[],"mappings":"AAAA,OAAO,EAAE,YAAY,EAAE,MAAM,aAAa,CAAA;AAU1C;;GAEG;AACH,MAAM,OAAO,wBAAwB;IAArC;QACmB,iBAAY,GAAG,IAAI,YAAY,EAAE,CAAA;QACjC,aAAQ,GAAG,IAAI,GAAG,EAAuD,CAAA;IAmE5F,CAAC;IAhEC,IAAI,CAAC,SAA+B,EAAE,OAAsB;QAC1D,IAAI,CAAC,YAAY,CAAC,IAAI,CAAC,SAAS,EAAE,OAAO,CAAC,CAAA;IAC5C,CAAC;IAED,UAAU,CAAC,SAA2B,EAAE,OAAqB;;QAC3D,MAAM,YAAY,GAAiB,KAAK,EAAE,OAAO,EAAE,EAAE;YACnD,IAAI,CAAC;gBACH,MAAM,OAAO,CAAC,OAAO,CAAC,CAAA;YACxB,CAAC;YAAC,OAAO,KAAK,EAAE,CAAC;gBACf,IAAI,CAAC,eAAe,CAAC,KAAK,CAAC,CAAA;YAC7B,CAAC;QACH,CAAC,CAAA;QAED,MAAM,gBAAgB,GAAG,MAAA,IAAI,CAAC,QAAQ,CAAC,GAAG,CAAC,SAAS,CAAC,mCAAI,IAAI,GAAG,EAAgC,CAAA;QAChG,MAAM,kBAAkB,GAAG,MAAA,gBAAgB,CAAC,GAAG,CAAC,OAAO,CAAC,mCAAI,EAAE,CAAA;QAC9D,kBAAkB,CAAC,IAAI,CAAC,YAAY,CAAC,CAAA;QACrC,gBAAgB,CAAC,GAAG,CAAC,OAAO,EAAE,kBAAkB,CAAC,CAAA;QACjD,IAAI,CAAC,QAAQ,CAAC,GAAG,CAAC,SAAS,EAAE,gBAAgB,CAAC,CAAA;QAC9C,IAAI,CAAC,YAAY,CAAC,EAAE,CAAC,SAAS,EAAE,YAAY,CAAC,CAAA;IAC/C,CAAC;IAED,aAAa,CAAC,SAA2B,EAAE,OAAqB;QAC9D,MAAM,gBAAgB,GAAG,IAAI,CAAC,QAAQ,CAAC,GAAG,CAAC,SAAS,CAAC,CAAA;QACrD,MAAM,kBAAkB,GAAG,gBAAgB,aAAhB,gBAAgB,uBAAhB,gBAAgB,CAAE,GAAG,CAAC,OAAO,CAAC,CAAA;QACzD,MAAM,iBAAiB,GAAG,kBAAkB,aAAlB,kBAAkB,uBAAlB,kBAAkB,CAAE,GAAG,EAAE,CAAA;QAEnD,IAAI,iBAAiB,EAAE,CAAC;YACtB,IAAI,CAAC,YAAY,CAAC,cAAc,CAAC,SAAS,EAAE,iBAAiB,CAAC,CAAA;QAChE,CAAC;QACD,IAAI,CAAA,kBAAkB,aAAlB,kBAAkB,uBAAlB,kBAAkB,CAAE,MAAM,MAAK,CAAC,EAAE,CAAC;YACrC,gBAAgB,aAAhB,gBAAgB,uBAAhB,gBAAgB,CAAE,MAAM,CAAC,OAAO,CAAC,CAAA;QACnC,CAAC;QACD,IAAI,CAAA,gBAAgB,aAAhB,gBAAgB,uBAAhB,gBAAgB,CAAE,IAAI,MAAK,CAAC,EAAE,CAAC;YACjC,IAAI,CAAC,QAAQ,CAAC,MAAM,CAAC,SAAS,CAAC,CAAA;QACjC,CAAC;IACH,CAAC;IAED,iBAAiB,CAAC,SAA4B;QAC5C,IAAI,SAAS,EAAE,CAAC;YACd,IAAI,CAAC,YAAY,CAAC,kBAAkB,CAAC,SAAS,CAAC,CAAA;YAC/C,IAAI,CAAC,QAAQ,CAAC,MAAM,CAAC,SAAS,CAAC,CAAA;YAC/B,OAAM;QACR,CAAC;QAED,IAAI,CAAC,YAAY,CAAC,kBAAkB,EAAE,CAAA;QACtC,IAAI,CAAC,QAAQ,CAAC,KAAK,EAAE,CAAA;IACvB,CAAC;IAED,WAAW,CAAC,SAA2B;QACrC,OAAO,IAAI,CAAC,YAAY,CAAC,SAAS,CAAC,SAAS,CAAmB,CAAA;IACjE,CAAC;IAED,SAAS,CAAC,MAAc;QACtB,IAAI,CAAC,MAAM,GAAG,MAAM,CAAA;QACpB,OAAO,IAAI,CAAA;IACb,CAAC;IAEO,eAAe,CAAC,KAAc;;QACpC,IAAI,CAAC;YACH,MAAA,IAAI,CAAC,MAAM,0CAAE,KAAK,CAAC,8BAA8B,EAAE,KAAK,CAAC,CAAA;QAC3D,CAAC;QAAC,WAAM,CAAC;YACP,4DAA4D;QAC9D,CAAC;IACH,CAAC;CACF"}
+\ No newline at end of file
++{"version":3,"file":"provider-event-emitter.js","sourceRoot":"","sources":["../src/provider-event-emitter.ts"],"names":[],"mappings":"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"}
+\ No newline at end of file

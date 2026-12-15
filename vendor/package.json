@@ -38,5 +38,8 @@
   "devDependencies": {
     "@rspack/core": "^1.7.12",
     "license-webpack-plugin": "^4.0.2"
+  },
+  "patchedDependencies": {
+    "@datadog/openfeature-node-server@2.10.0": "patches/@datadog%2Fopenfeature-node-server@2.10.0.patch"
   }
 }
