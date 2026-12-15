@@ -137,7 +137,9 @@ Pinning a field the kind never emits asserts metadata production does not produc
   `metadata`
 - `embedding` — `modelName`, `modelProvider`, `inputDocuments`, `outputValue`, sometimes `metrics`
 - `retrieval` — `inputValue`, `outputDocuments`
-- `experiment` — `inputValue`, `outputValue`, metadata, and any experiment tags the surface emits
+- `experiment` — metadata and any experiment tags the surface emits; SDK experiment spans store structured
+  input/output directly on `meta.input` / `meta.output`, not under `.value`, so assert those fields directly
+  instead of passing `inputValue` / `outputValue` to `assertLlmObsSpanEvent`
 - `workflow` / `agent` / `task` / `step` / `tool` — kind-specific `inputValue` / `outputValue`, sometimes
   `metadata`, never
   model fields or token metrics

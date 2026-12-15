@@ -174,7 +174,7 @@ event carries. The helper rejects an input or output field that contradicts the 
 | `llm` | `modelName`, `modelProvider`, `inputMessages`, `outputMessages`, `metrics`, `metadata` |
 | `embedding` | `modelName`, `modelProvider`, `inputDocuments`, `outputValue`, sometimes `metrics` |
 | `retrieval` | `inputValue`, `outputDocuments` |
-| `experiment` | `inputValue`, `outputValue`, `metadata`, experiment tags |
+| `experiment` | `metadata`, experiment tags; assert structured `meta.input` / `meta.output` directly |
 | `workflow`, `agent`, `task`, `step`, `tool` | `inputValue`, `outputValue`, `metadata` |
 
 For a multimodal `llm` operation, put `audio_parts` or `image_parts` in the expected input/output messages and
