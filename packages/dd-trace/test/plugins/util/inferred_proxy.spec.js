@@ -373,6 +373,7 @@ Object.entries(proxyConfigs).forEach(([proxyType, config]) => {
 
         await agent.assertSomeTraces(traces => {
           assert.strictEqual(traces[0][0].service, 'aws-server')
+          assert.strictEqual(traces[0][0].meta.service, 'aws-server')
         })
       })
 

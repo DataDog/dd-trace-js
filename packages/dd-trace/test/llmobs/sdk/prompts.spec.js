@@ -69,7 +69,7 @@ describe('sdk prompts', () => {
 
   it('rejects instead of throwing when lazy manager creation fails', async () => {
     const config = getConfigFresh({})
-    config.site = 'datadoghq.com@collector.example'
+    config.agent.DD_SITE = 'datadoghq.com@collector.example'
     const llmobs = new LLMObsSDK(null, { disable () {} }, config)
     const expected = {
       name: 'PromptAuthError',

@@ -42,9 +42,11 @@ describe('Plugin Manager', () => {
   function makeTracerConfig (overrides = {}) {
     return {
       plugins: true,
-      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
-      site: 'datadoghq.com',
-      serviceIdentity: {
+      agent: {
+        DD_SITE: 'datadoghq.com',
+        DD_TRACE_AGENT_URL: new URL('http://localhost:8126'),
+      },
+      resource: {
         DD_SERVICE_MAPPING: undefined,
       },
       // The real tracer Config always carries the testOptimization namespace;
@@ -475,8 +477,7 @@ describe('Plugin Manager', () => {
             DD_TRACE_MANAGED_SERVICES: false,
           },
           tracing: { DD_LOGS_INJECTION: false },
-          agent: {},
-          site: 'datadoghq.eu',
+          agent: { DD_SITE: 'datadoghq.eu' },
         }))
 
         sinon.assert.calledWithMatch(AwsLambda.prototype.configure, {

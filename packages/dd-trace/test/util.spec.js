@@ -222,6 +222,8 @@ describe('util', () => {
       '/docs#section-3',
       '/docs#section?not-a-query',
       '/redirect?to=/other%3Fnested#frag',
+      '/graphql?query=' + 'a'.repeat(128) + '#fragment',
+      '/graphql#fragment?query=' + 'a'.repeat(128),
       '/?only-query',
       '/#only-fragment',
       '?leading-query',

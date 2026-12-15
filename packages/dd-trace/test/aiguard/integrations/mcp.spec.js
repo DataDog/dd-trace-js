@@ -1,6 +1,9 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { execFile } = require('node:child_process')
+const path = require('node:path')
+const { promisify } = require('node:util')
 
 const { channel, tracingChannel } = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
@@ -8,7 +11,8 @@ const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 const { AIGuardAbortError } = require('../../../src/aiguard/errors')
-const realMcp = require('../../../src/aiguard/mcp-servers')
+const { linkMcpTools, recordListedTools } = require('../../../src/aiguard/integrations/mcp')
+const { createClientServer } = require('../../../src/aiguard/mcp-servers')
 const { SOURCE_AUTO } = require('../../../src/aiguard/tags')
 
 const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
@@ -103,6 +107,26 @@ function convertAgentsTool (mcpTool, agentsServer, name = mcpTool.name) {
   }), { arguments: [mcpTool, agentsServer, false, {}] })
 }
 
+const exec = promisify(execFile)
+
+/**
+ * @param {{ type?: string, function?: object }} tool
+ */
+function chatFunction (tool) {
+  return tool.type === 'function' ? tool.function : undefined
+}
+
+/**
+ * Links the request tools and fails the test when no tool links.
+ *
+ * @param {Parameters<typeof linkMcpTools>} args
+ */
+function mustLink (...args) {
+  const link = linkMcpTools(...args)
+  assert.ok(link)
+  return link
+}
+
 /**
  * Converts a listed tool as the rewritten mcpTool helper of `@anthropic-ai/sdk` does: the tool gets a
  * copy of the listed schema.
@@ -128,8 +152,10 @@ describe('AIGuard MCP integration', () => {
     log = { debug: sinon.stub(), error: sinon.stub() }
     const evaluateModule = proxyquire('../../../src/aiguard/integrations/evaluate', { '../../log': log })
     mcp = proxyquire('../../../src/aiguard/integrations/mcp', { '../../log': log })
-    openai = proxyquire('../../../src/aiguard/integrations/openai', { './evaluate': evaluateModule })
-    anthropic = proxyquire('../../../src/aiguard/integrations/anthropic', { './evaluate': evaluateModule })
+    // The OpenAI and Anthropic integrations link through the registry of the integration under test.
+    const integrationStubs = { './evaluate': evaluateModule, './mcp': mcp }
+    openai = proxyquire('../../../src/aiguard/integrations/openai', integrationStubs)
+    anthropic = proxyquire('../../../src/aiguard/integrations/anthropic', integrationStubs)
     mcp.enable()
   })
 
@@ -156,16 +182,16 @@ describe('AIGuard MCP integration', () => {
 
   it('logs and contains a failure to record the listed tools', () => {
     mcp.disable()
-    const recordListedTools = sinon.stub().throws(new Error('unable to record'))
+    const failingCreateClientServer = sinon.stub().throws(new Error('unable to record'))
     mcp = proxyquire('../../../src/aiguard/integrations/mcp', {
       '../../log': log,
-      '../mcp-servers': { ...require('../../../src/aiguard/mcp-servers'), recordListedTools },
+      '../mcp-servers': { createClientServer: failingCreateClientServer },
     })
     mcp.enable()
 
     listTools(createClient({ type: 'streamable_http', url: new URL(REMOTE_URL) }), ['search'])
 
-    sinon.assert.calledOnce(recordListedTools)
+    sinon.assert.calledOnce(failingCreateClientServer)
     sinon.assert.calledOnceWithExactly(
       log.debug,
       'AIGuard: unable to record the listed MCP tools: %s',
@@ -324,20 +350,6 @@ describe('AIGuard MCP integration', () => {
 
       assert.ok(!Object.hasOwn(evaluate.firstCall.args[0][1].tool_calls[0], 'mcp'))
       assert.strictEqual(Object.hasOwn(evaluate.firstCall.args[1], 'mcpServers'), false)
-    })
-
-    it('keeps the server entry of a transport for its whole life', async () => {
-      listTools(remote, ['search'])
-      remote.transportInfo.url = new URL('https://other.example.com/mcp')
-      const [tool] = listTools(remote, ['search'])
-      const ctx = interceptChat({
-        messages: [{ role: 'user', content: 'Find x' }],
-        tools: [chatTool('search', tool.inputSchema)],
-      })
-
-      await ctx.onResult(chatBody('search', '{"q":"x"}'))
-
-      assert.deepStrictEqual(evaluate.firstCall.args[1].mcpServers, [{ ...mcpServer, tools: { search: 'search' } }])
     })
 
     it('does not link the tools of a server without a URL, a command or a name', async () => {
@@ -753,22 +765,13 @@ describe('AIGuard MCP integration', () => {
         sinon.assert.notCalled(log.debug)
       })
 
-      /**
-       * Enables an integration whose AI Guard MCP helper throws in one function.
-       *
-       * @param {string} functionName
-       */
-      function enableWithFailingHelper (functionName) {
+      it('logs and contains a failure to build the server of a new server object', () => {
         mcp.disable()
         mcp = proxyquire('../../../src/aiguard/integrations/mcp', {
           '../../log': log,
-          '../mcp-servers': { ...realMcp, [functionName]: sinon.stub().throws(new Error(`${functionName} failed`)) },
+          '../mcp-servers': { createClientServer: sinon.stub().throws(new Error('createClientServer failed')) },
         })
         mcp.enable()
-      }
-
-      it('logs and contains a failure to build the server of a new server object', () => {
-        enableWithFailingHelper('createClientServer')
 
         const agentsServer = createAgentsServer('MCPServerStdio', stdioOptions)
 
@@ -781,19 +784,16 @@ describe('AIGuard MCP integration', () => {
       })
 
       it('logs and contains a failure to record the function tool', () => {
-        enableWithFailingHelper('recordToolSchema')
-        const agentsServer = createAgentsServer('MCPServerStdio', stdioOptions)
         const functionTool = { type: 'function', name: 'search', parameters: {} }
 
-        const result = mcpToFunctionToolChannel.traceSync(() => functionTool, {
-          arguments: [{ name: 'search', inputSchema: {} }, agentsServer, false, {}],
-        })
+        // A context without arguments makes the subscriber throw while it reads them.
+        const result = mcpToFunctionToolChannel.traceSync(() => functionTool, {})
 
         assert.strictEqual(result, functionTool)
         sinon.assert.calledOnceWithExactly(
           log.debug,
           'AIGuard: unable to record the MCP tool of @openai/agents: %s',
-          'recordToolSchema failed'
+          sinon.match.string
         )
       })
     })
@@ -949,24 +949,86 @@ describe('AIGuard MCP integration', () => {
         sinon.assert.notCalled(log.debug)
       })
 
-      it('logs and contains a failure to record the tool that the mcpTool helper made', () => {
-        mcp.disable()
-        mcp = proxyquire('../../../src/aiguard/integrations/mcp', {
-          '../../log': log,
-          '../mcp-servers': { ...realMcp, recordSchemaCopy: sinon.stub().throws(new Error('recordSchemaCopy failed')) },
+      it('does not link a copy of a schema that no client listed', async () => {
+        const unlisted = { name: 'search', inputSchema: { type: 'object' } }
+        const ctx = interceptMessages({
+          messages: [{ role: 'user', content: 'Find x' }],
+          tools: [convertAnthropicTool(unlisted)],
         })
-        mcp.enable()
-        const [listed] = listTools(remote, ['search'])
 
-        const tool = convertAnthropicTool(listed)
+        await ctx.onResult(toolUseBody('search', { q: 'x' }))
 
-        assert.strictEqual(tool.name, 'search')
+        assert.deepStrictEqual(evaluate.firstCall.args[1], anthropicOpts)
+      })
+
+      it('logs and contains a failure to record the tool that the mcpTool helper made', () => {
+        const tool = { name: 'search', input_schema: {} }
+
+        // A context without arguments makes the subscriber throw while it reads them.
+        const result = anthropicMcpToolChannel.traceSync(() => tool, {})
+
+        assert.strictEqual(result, tool)
         sinon.assert.calledOnceWithExactly(
           log.debug,
           'AIGuard: unable to record the MCP tool of @anthropic-ai/sdk: %s',
-          'recordSchemaCopy failed'
+          sinon.match.string
         )
       })
+    })
+  })
+
+  describe('listed tool registry', () => {
+    const server = /** @type {import('../../../src/aiguard/mcp-servers').ClientServer} */ (
+      createClientServer({ type: 'streamable_http', url: 'https://mcp.example.com/mcp' })
+    )
+
+    /**
+     * @param {string} name
+     */
+    function listTool (name) {
+      const tool = { name, inputSchema: { type: 'object', properties: { q: { type: 'string' } } } }
+      recordListedTools(server, [tool])
+      return tool
+    }
+
+    it('links a function tool by the identity of its parameters only', () => {
+      const listed = listTool('search')
+
+      const byName = linkMcpTools([
+        { type: 'function', function: { name: 'search', parameters: { ...listed.inputSchema } } },
+      ], chatFunction)
+      const bySchema = mustLink([
+        { type: 'function', function: { name: 'srv__search', parameters: listed.inputSchema } },
+      ], chatFunction)
+
+      assert.strictEqual(byName, undefined)
+      assert.strictEqual(bySchema.get('srv__search')?.server, server)
+      assert.strictEqual(bySchema.get('srv__search')?.originalName, 'search')
+      assert.strictEqual(bySchema.get('search'), undefined)
+    })
+
+    it('ignores listed tools without a server, a name or a schema', () => {
+      const schema = { type: 'object' }
+      recordListedTools(undefined, [{ name: 'search', inputSchema: schema }])
+      recordListedTools(server, [{ name: 'search' }, { inputSchema: schema }, null])
+
+      const link = linkMcpTools([
+        { type: 'function', function: { name: 'search', parameters: schema } },
+        null,
+        'not a tool',
+      ], chatFunction)
+
+      assert.strictEqual(link, undefined)
+    })
+
+    it('keeps no transport alive through the listed schemas', async function () {
+      this.timeout(10000)
+      const fixture = path.join(__dirname, '../fixtures/mcp-client-retention.js')
+
+      const { stdout, stderr } = await exec(process.execPath, ['--expose-gc', fixture], { timeout: 7000 })
+
+      assert.strictEqual(stdout, '')
+      assert.strictEqual(stderr, '')
     })
   })
 })

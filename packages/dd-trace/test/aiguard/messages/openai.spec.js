@@ -3,7 +3,8 @@
 const assert = require('node:assert/strict')
 const { describe, it } = require('mocha')
 
-const { createClientServer, linkMcpTools, recordListedTools } = require('../../../src/aiguard/mcp-servers')
+const { linkMcpTools, recordListedTools } = require('../../../src/aiguard/integrations/mcp')
+const { createClientServer } = require('../../../src/aiguard/mcp-servers')
 const {
   normalizeOpenAIChatMessages,
   captureResponsesRequest,
@@ -37,7 +38,7 @@ function listTool (name, server) {
  * Builds the input evaluation of a chat completions request, as the integration does.
  *
  * @param {object} request
- * @param {import('../../../src/aiguard/mcp-servers').McpToolLink} link
+ * @param {import('../../../src/aiguard/integrations/mcp').McpToolLink} link
  */
 function evaluateChatInput (request, link) {
   return getChatEvaluation(getChatCompletionsInputMessages(request) ?? [], link)

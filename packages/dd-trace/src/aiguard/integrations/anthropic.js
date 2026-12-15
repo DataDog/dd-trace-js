@@ -2,7 +2,6 @@
 
 const { channel } = require('dc-polyfill')
 
-const { linkMcpTools } = require('../mcp-servers')
 const {
   getMessagesInputMessages,
   getMessagesOutputMessages,
@@ -12,6 +11,7 @@ const { getChatEvaluation } = require('../messages/openai')
 const { decode } = require('../messages/utils')
 const { SOURCE_AUTO } = require('../tags')
 const { evaluate } = require('./evaluate')
+const { linkMcpTools } = require('./mcp')
 const { interceptStream } = require('./stream')
 
 const messagesPrepareChannel = channel('dd-trace:anthropic:messages:prepare')
@@ -71,7 +71,7 @@ function getCustomToolFunction (tool) {
  *
  * @param {object} ctx
  * @param {Array<object>} messages
- * @param {import('../mcp-servers').McpToolLink} [link]
+ * @param {import('./mcp').McpToolLink} [link]
  * @returns {Promise<void>|undefined}
  */
 function evaluateConversation (ctx, messages, link) {

@@ -3,7 +3,6 @@
 const { channel } = require('dc-polyfill')
 
 const log = require('../../log')
-const { linkMcpTools } = require('../mcp-servers')
 const {
   captureResponsesRequest,
   getChatEvaluation,
@@ -17,6 +16,7 @@ const {
 const { decode } = require('../messages/utils')
 const { SOURCE_AUTO } = require('../tags')
 const { evaluate } = require('./evaluate')
+const { linkMcpTools } = require('./mcp')
 const { interceptStream } = require('./stream')
 
 const chatCompletionsInterceptChannel = channel('dd-trace:openai:chat.completions:intercept')
@@ -105,7 +105,7 @@ function getResponsesFunction (tool) {
  *
  * @param {object|undefined} request The request body that the SDK sends, undefined when unknown.
  * @param {(tool: object) => { name?: unknown, parameters?: unknown }|undefined} getFunction
- * @returns {import('../mcp-servers').McpToolLink|undefined}
+ * @returns {import('./mcp').McpToolLink|undefined}
  */
 function getMcpLink (request, getFunction) {
   return mcpEnabled ? linkMcpTools(request?.tools, getFunction) : undefined
