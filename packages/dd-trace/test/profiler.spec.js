@@ -544,20 +544,6 @@ describe('profiler', () => {
       assert.strictEqual(profiler.isStarted(), false)
     })
 
-    it('loads the native binding, unlike a disabled profiler', () => {
-      const load = sinon.spy(loader, '_load')
-      try {
-        publishConfig('false')
-        sinon.assert.neverCalledWith(load, '@datadog/pprof')
-
-        publishConfig('armed')
-
-        sinon.assert.calledWith(load, '@datadog/pprof')
-      } finally {
-        load.restore()
-      }
-    })
-
     it('stops a running profiler', () => {
       publishConfig('true')
 
@@ -585,18 +571,76 @@ describe('profiler', () => {
       sinon.assert.calledOnce(profilingModule.profiler.start)
       assert.strictEqual(profiler.isStarted(), true)
     })
+  })
 
-    it('logs a native binding that fails to load, without throwing', () => {
-      const error = new Error('No native binding')
-      const load = sinon.stub(loader, '_load').callThrough()
-      load.withArgs('@datadog/pprof').throws(error)
-      try {
-        publishConfig('armed')
-      } finally {
-        load.restore()
+  // profiler.js loads the profiler once per process, so these tests each load a profiler.js of their own, with a
+  // config channel of its own.
+  describe('armed loading', () => {
+    /** @type {Array<() => void>} */
+    let cleanups
+
+    beforeEach(() => {
+      cleanups = []
+    })
+
+    afterEach(() => {
+      for (const cleanup of cleanups) cleanup()
+    })
+
+    function loadProfiler () {
+      /** @type {(config: object) => void} */
+      let subscriber = () => {}
+      const ownLog = { debug: sinon.spy(), error: sinon.spy(), warn: sinon.spy() }
+      const own = proxyquire('../src/profiler', {
+        'dc-polyfill': { channel: () => ({ subscribe (fn) { subscriber = fn } }) },
+        './profiling': {
+          profiler: Object.assign(new EventEmitter(), { enabled: false, isStopping: () => false, stop: sinon.stub() }),
+        },
+        './log': ownLog,
+        './telemetry': { updateProfilerEnabled () {} },
+      })
+      cleanups.push(() => globalThis[Symbol.for('dd-trace')].beforeExitHandlers.delete(own.stop))
+      return {
+        log: ownLog,
+        /** @param {string} enabled */
+        publish (enabled) { subscriber({ profiling: { DD_PROFILING_ENABLED: enabled } }) },
       }
+    }
 
-      sinon.assert.calledWith(log.error, sinon.match.string, error)
+    /**
+     * Counts the loads of the native binding, and makes them throw loadError when given.
+     *
+     * @param {Error} [loadError]
+     */
+    function watchLoads (loadError) {
+      const load = sinon.stub(loader, '_load').callThrough()
+      if (loadError) load.withArgs('@datadog/pprof').throws(loadError)
+      cleanups.push(() => load.restore())
+      return () => load.getCalls().filter(call => call.args[0] === '@datadog/pprof').length
+    }
+
+    it('loads the native binding once, unlike a disabled profiler', () => {
+      const { publish } = loadProfiler()
+      const pprofLoads = watchLoads()
+
+      publish('false')
+      assert.strictEqual(pprofLoads(), 0)
+
+      publish('armed')
+      publish('armed')
+      assert.strictEqual(pprofLoads(), 1)
+    })
+
+    it('logs a native binding that fails to load once, without throwing', () => {
+      const { log: ownLog, publish } = loadProfiler()
+      const error = new Error('No native binding')
+      const pprofLoads = watchLoads(error)
+
+      publish('armed')
+      publish('armed')
+
+      assert.strictEqual(pprofLoads(), 1)
+      sinon.assert.calledOnceWithExactly(ownLog.error, sinon.match.string, error)
     })
   })
 
