@@ -9,7 +9,9 @@ const CoverageWriter = require('./coverage-writer')
 class AgentlessCiVisibilityExporter extends CiVisibilityExporter {
   constructor (config) {
     super(config)
-    const { tags, site, testOptimization } = config
+    const site = config.agent.DD_SITE
+    const { testOptimization } = config
+    const tags = config.tags
     const { DD_CIVISIBILITY_AGENTLESS_URL: url } = testOptimization
     // we don't need to request /info because we are using agentless by configuration
     this._isInitialized = true

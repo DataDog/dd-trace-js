@@ -29,13 +29,14 @@ class DatadogTracer {
 
   constructor (config, prioritySampler) {
     this._config = config
-    this._service = config.service
+    const service = config.resource.DD_SERVICE
+    this._service = service
     // Lowercased once for span_format's per-span base-service comparison.
-    this.serviceLower = typeof config.service === 'string' ? config.service.toLowerCase() : ''
+    this.serviceLower = typeof service === 'string' ? service.toLowerCase() : ''
     this._version = config.version
     this._env = config.env
     this._debug = config.debug
-    this._prioritySampler = prioritySampler ?? new PrioritySampler(config.env, config.sampling)
+    this._prioritySampler = prioritySampler ?? new PrioritySampler(this._env, config.sampling)
 
     const exportOtlpTraces = getExporter.usesOtlpTraceExporter(config)
     let traces

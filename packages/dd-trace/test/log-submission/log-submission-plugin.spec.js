@@ -38,8 +38,8 @@ const pluginConfig = {
   DD_AGENTLESS_LOG_SUBMISSION_ENABLED: true,
   DD_AGENTLESS_LOG_SUBMISSION_URL: 'http://127.0.0.1:8126',
   DD_API_KEY: 'secret',
-  service: 'my service',
-  site: 'datadoghq.com',
+  resource: { DD_SERVICE: 'my service' },
+  agent: { DD_SITE: 'datadoghq.com' },
 }
 const LogSubmissionPlugin = proxyquire('../../src/log-submission/log-submission-plugin', {
   '../exporters/common/request': request,
@@ -94,6 +94,16 @@ describe('LogSubmissionPlugin', () => {
       'DD-API-KEY': 'secret',
       'Content-Type': 'application/json',
     })
+    assert.strictEqual(options.bypassInterceptors, true)
+  })
+
+  it('leaves log submission outside Test Optimization to the live HTTP functions', () => {
+    plugin.configure({ ...pluginConfig, isCiVisibility: false })
+    publishLog('{"msg":"hello"}\n')
+    clock.tick(1000)
+
+    sinon.assert.calledOnce(request)
+    assert.strictEqual(request.firstCall.args[1].bypassInterceptors, undefined)
   })
 
   it('batches Winston-formatted logs through the shared sender', () => {
@@ -359,7 +369,7 @@ describe('LogSubmissionPlugin', () => {
     plugin.configure({
       ...pluginConfig,
       DD_AGENTLESS_LOG_SUBMISSION_URL: undefined,
-      site: 'DATADOGHQ.COM',
+      agent: { DD_SITE: 'DATADOGHQ.COM' },
     })
     publishLog('{"msg":"hello"}')
     clock.tick(1000)
@@ -371,7 +381,7 @@ describe('LogSubmissionPlugin', () => {
     plugin.configure({
       ...pluginConfig,
       DD_AGENTLESS_LOG_SUBMISSION_URL: undefined,
-      site: 'datadoghq.com@other.example',
+      agent: { DD_SITE: 'datadoghq.com@other.example' },
     })
     publishLog('{"msg":"hello"}')
     clock.tick(1000)

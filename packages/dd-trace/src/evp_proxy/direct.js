@@ -25,7 +25,7 @@ function createDirectEVPRoute (config, intake) {
   const apiKey = config.DD_API_KEY
   if (!apiKey) return
 
-  const url = createSiteUrl(config.site, intake)
+  const url = createSiteUrl(config.agent.DD_SITE, intake)
   if (url === undefined) {
     if (!invalidSiteWarningLogged) {
       invalidSiteWarningLogged = true

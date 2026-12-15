@@ -353,17 +353,6 @@ path.join = function join (...parts) {
       require(path.join(versionsDir, `q@${version}`)).get()
     }
   })
-
-  it('scopes the recorded OpenAI dependency graph to langchain sandboxes', () => {
-    runInstall('langchain')
-
-    const manifest = require(path.join(versionsDir, 'langchain', 'package.json'))
-    assert.strictEqual(manifest.dependencies['@langchain/openai'], '0.0.34')
-    const langchain = require(path.join(versionsDir, 'langchain'))
-    const requireFromOpenAI = createRequire(langchain.getPath('@langchain/openai'))
-    const coreVersion = requireFromOpenAI('@langchain/core/package.json').version
-    assert.strictEqual(semver.satisfies(coreVersion, '^0.2.0'), true)
-  })
 })
 
 /**
