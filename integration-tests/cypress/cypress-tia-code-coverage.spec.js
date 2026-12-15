@@ -19,6 +19,7 @@ const {
   TEST_CODE_COVERAGE_LINES_PCT,
   TEST_ITR_SKIPPING_COUNT,
   TEST_ITR_TESTS_SKIPPED,
+  TEST_NAME,
   TEST_SKIPPED_BY_ITR,
   TEST_STATUS,
   getLineCoverageBitmap,
@@ -251,6 +252,58 @@ moduleTypes.forEach(({
         childProcess = undefined
       }
     }
+
+    // Cypress 6 predates testIsolation and runs a fixed glob without per-case spec selection.
+    const withTestIsolation = version === '6.7.0' ? it.skip : it
+    withTestIsolation('reports every attempt when a shared page is loaded in before()', async () => {
+      const result = await runCypress({
+        specPattern: 'cypress/e2e/shared-window-coverage.js',
+        env: { CYPRESS_TEST_ISOLATION: 'false' },
+        settings: {
+          itr_enabled: true,
+          code_coverage: true,
+          coverage_report_upload_enabled: true,
+          tests_skipping: false,
+        },
+      })
+
+      const attempts = result.coverages.filter(coverage => coverage.test_suite_id)
+      assert.strictEqual(result.tests.length, 6)
+      assert.strictEqual(attempts.length, result.tests.length)
+      const bySpan = new Map(attempts.map(coverage => [coverage.span_id, coverage.files]))
+      assert.strictEqual(bySpan.size, result.tests.length)
+      const byName = new Map()
+      for (const test of result.tests) {
+        assert.strictEqual(test.meta[TEST_STATUS], 'pass')
+        const files = bySpan.get(Number(test.span_id))
+        assert.ok(files, `Missing coverage for ${test.meta[TEST_NAME]}`)
+        byName.set(test.meta[TEST_NAME], files.filter(file => file.bitmap).map(({ filename, bitmap }) => ({
+          filename, bitmap: Buffer.from(bitmap).toString('base64'),
+        })))
+      }
+
+      const first = { filename: 'src/first.js', bitmap: getLinesBitmapBase64([2]) }
+      const second = { filename: 'src/second.js', bitmap: getLinesBitmapBase64([2]) }
+      const session = result.coverages.find(coverage => !coverage.test_suite_id)
+      for (const { filename, bitmap } of [first, second]) {
+        const file = session.files.find(file => file.filename === filename)
+        assert.strictEqual(Buffer.from(file.bitmap).toString('base64'), bitmap)
+      }
+      assert.strictEqual(result.codeCoverageLinesPct, 100)
+      assert.deepStrictEqual(byName.get('shared page first only'), [first])
+      assert.deepStrictEqual(byName.get('shared page second only'), [second])
+      const afterReset = byName.get('shared page with a collector hits the same statement after an in-place reset')
+      assert.deepStrictEqual(afterReset, [second])
+
+      const suite = 'shared application window'
+      const initial = getLinesBitmapBase64(SKIPPED_SOURCE_COVERED_LINES)
+      const onLoad = byName.get(`${suite} uses the page loaded by the suite`)
+      assert.strictEqual(onLoad.find(file => file.filename === SKIPPED_SOURCE).bitmap, initial)
+      assert.deepStrictEqual(byName.get(`${suite} records hits during the RUM flush without navigating`), [
+        { filename: SKIPPED_SOURCE, bitmap: getLinesBitmapBase64([5]) },
+      ])
+      assert.deepStrictEqual(byName.get(`${suite} uses the new page after a reload`), onLoad)
+    })
 
     it('keeps total code coverage stable with skipped coverage', async () => {
       const baseline = await runCypress()

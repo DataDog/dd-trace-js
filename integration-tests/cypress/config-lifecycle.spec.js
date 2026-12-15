@@ -21,6 +21,8 @@ const {
   TEST_SESSION_EMPTY_REASON,
   formatAttemptToFixSummary,
   TEST_SKIP_REASON,
+  TEST_SKIPPED_BY_ITR,
+  TEST_ITR_SKIPPING_COUNT,
   TEST_FAILURE_SCREENSHOT_UPLOADED,
   TEST_FAILURE_SCREENSHOT_UPLOAD_ERROR,
   TEST_FAILURE_VIDEO_UPLOADED,
@@ -59,7 +61,6 @@ describe('Cypress plugin run lifecycle', () => {
     finishedTestsByFile: cypressPlugin.finishedTestsByFile,
     hasTestsReported: cypressPlugin.hasTestsReported,
     testSuiteStatuses: cypressPlugin.testSuiteStatuses,
-    testsToSkip: cypressPlugin.testsToSkip,
     testSessionSpan: cypressPlugin.testSessionSpan,
     testModuleSpan: cypressPlugin.testModuleSpan,
     testSuiteSpan: cypressPlugin.testSuiteSpan,
@@ -86,7 +87,6 @@ describe('Cypress plugin run lifecycle', () => {
     cypressPlugin.finishedTestsByFile = originalState.finishedTestsByFile
     cypressPlugin.hasTestsReported = originalState.hasTestsReported
     cypressPlugin.testSuiteStatuses = originalState.testSuiteStatuses
-    cypressPlugin.testsToSkip = originalState.testsToSkip
     cypressPlugin.testSessionSpan = originalState.testSessionSpan
     cypressPlugin.testModuleSpan = originalState.testModuleSpan
     cypressPlugin.testSuiteSpan = originalState.testSuiteSpan
@@ -128,9 +128,6 @@ describe('Cypress plugin run lifecycle', () => {
         },
       },
     }
-    sinon.stub(cypressPlugin, 'applySkippedCoverageToTestSessionCoverage').returns(false)
-    sinon.stub(cypressPlugin, 'getTestCodeCoverageLinesTotal').returns(undefined)
-    sinon.stub(cypressPlugin, 'reportTestSessionCoverage')
     sinon.stub(cypressPlugin, 'ciVisEvent')
 
     return { testModuleSpan, testSessionSpan, createSpan }
@@ -303,9 +300,46 @@ describe('Cypress plugin run lifecycle', () => {
     }
   })
 
+  /** @param {{ suite: string, name: string }[]} tests */
+  async function startRunWithSkippableTests (tests) {
+    prepareRunFinalization()
+    const { tracer } = cypressPlugin
+    const settings = { isItrEnabled: true, isSuitesSkippingEnabled: true }
+    tracer.extract = sinon.stub()
+    tracer._tracer._config = {}
+    tracer._tracer._exporter.getLibraryConfiguration = sinon.stub().yields(null, settings)
+    tracer._tracer._exporter.getSkippableSuites = sinon.stub().yields(null, tests)
+    await cypressPlugin.init(tracer, { version: '12.0.0' })
+    await cypressPlugin.beforeRun({})
+    return settings
+  }
+
+  it('matches TIA skips once per suite and title for the current run', async () => {
+    const selected = { suite: 'one.cy.js', name: 'shared' }
+    const settings = await startRunWithSkippableTests([selected, selected, { suite: 'two.cy.js', name: 'other' }])
+    const beforeTest = cypressPlugin.getTasks()['dd:beforeEach']
+    const test = { testSuite: selected.suite, testName: selected.name, testId: 'test-1' }
+    assert.deepStrictEqual(beforeTest(test), { shouldSkip: true })
+    assert.deepStrictEqual(beforeTest(test), { shouldSkip: true })
+
+    await cypressPlugin.afterSpec({ relative: selected.suite }, {
+      tests: [{ title: ['shared'], state: 'pending' }, { title: ['other'], state: 'pending' }],
+    })
+    const [skipped, pending] = cypressPlugin.tracer.startSpan.withArgs('cypress.test').returnValues
+    assert.strictEqual(skipped.tags[TEST_SKIPPED_BY_ITR], 'true')
+    assert.strictEqual(pending.tags[TEST_SKIPPED_BY_ITR], undefined)
+    assert.deepStrictEqual(beforeTest({ ...test, testSuite: 'two.cy.js' }), { traceId: '123' })
+    await cypressPlugin.afterRun()
+    assert.strictEqual(cypressPlugin.testSessionSpan.tags[TEST_ITR_SKIPPING_COUNT], 1)
+
+    settings.isSuitesSkippingEnabled = false
+    await cypressPlugin.beforeRun({})
+    assert.deepStrictEqual(beforeTest(test), { traceId: '123' })
+  })
+
   it('does not mark an interactive Cypress run as empty after receiving a test', async () => {
-    const { testModuleSpan, testSessionSpan } = prepareRunFinalization()
-    cypressPlugin.testsToSkip = [{ name: 'test name', suite: 'test suite' }]
+    await startRunWithSkippableTests([{ name: 'test name', suite: 'test suite' }])
+    const { testModuleSpan, testSessionSpan } = cypressPlugin
 
     cypressPlugin.getTasks()['dd:beforeEach']({
       testId: 'test-id',
@@ -396,7 +430,6 @@ describe('Cypress plugin run lifecycle', () => {
       }
       cypressPlugin.cypressConfig = cypressConfig
       cypressPlugin.finishedTestsByFile = {}
-      cypressPlugin.testsToSkip = []
       cypressPlugin.testSuiteSpan = testSuiteSpan
       cypressPlugin.tracer = { _tracer: { _exporter: {} } }
       sinon.stub(cypressPlugin, 'ciVisEvent')
@@ -436,7 +469,6 @@ describe('Cypress plugin run lifecycle', () => {
     }
     cypressPlugin.cypressConfig = { isTextTerminal: true }
     cypressPlugin.finishedTestsByFile = {}
-    cypressPlugin.testsToSkip = []
     cypressPlugin.pendingScreenshotUploads = []
     cypressPlugin.pendingVideoUploads = []
     cypressPlugin._isInit = true
@@ -497,7 +529,6 @@ describe('Cypress plugin run lifecycle', () => {
     }
     cypressPlugin.cypressConfig = { isTextTerminal: true }
     cypressPlugin.finishedTestsByFile = {}
-    cypressPlugin.testsToSkip = []
     cypressPlugin.pendingScreenshotUploads = []
     cypressPlugin.pendingVideoUploads = []
     cypressPlugin._isInit = true

@@ -93,12 +93,18 @@ function getCoverageDataFromCode (code, readInitialCoverage) {
   return readInitialCoverage(code)?.coverageData || extractCoverageDataObject(code)
 }
 
-function transformFileWithTransformers (absoluteFile, sourceText, transformers, readInitialCoverage) {
-  return Promise.all(transformers.map(transformer => {
-    return transformer.transformSourceAsync(absoluteFile, sourceText, TRANSFORM_OPTIONS)
-      .then(({ code }) => getCoverageDataFromCode(code, readInitialCoverage))
-      .catch(() => {})
-  })).then(coverageDataByContext => coverageDataByContext.find(Boolean))
+async function transformFileWithTransformers (absoluteFile, sourceText, transformers, readInitialCoverage) {
+  for (const transformer of transformers) {
+    try {
+      // Projects are ordered fallbacks for one file; different files still run in parallel.
+      // eslint-disable-next-line no-await-in-loop
+      const { code } = await transformer.transformSourceAsync(absoluteFile, sourceText, TRANSFORM_OPTIONS)
+      const coverageData = getCoverageDataFromCode(code, readInitialCoverage)
+      if (coverageData) return coverageData
+    } catch {
+      // Another Jest project may be able to instrument this file.
+    }
+  }
 }
 
 function getBackfillCoverageDataForFile (file, rootDir, transformers, coverageMap, readInitialCoverage) {
