@@ -93,11 +93,24 @@ async function checkFormats () {
     },
   })
 
+  // An explicit .mjs target gets a facade even when it only has side effects.
+  const sideEffect = resolve('fallthrough/node_modules/graphql/execution/execute.mjs')
+  mkdirSync(dirname(sideEffect), { recursive: true })
+  writeFileSync(sideEffect, 'globalThis.bunOrchestrionProbe++')
+  globalThis.bunOrchestrionProbe = 0
+  const url = pathToFileURL(sideEffect).href
+  const first = loadMode === 'require' ? require(sideEffect) : await import(url)
+  const second = loadMode === 'require' ? await import(url) : require(sideEffect)
+  assert.deepStrictEqual(Object.keys(first), [])
+  assert.deepStrictEqual(Object.keys(second), [])
+  assert.strictEqual(globalThis.bunOrchestrionProbe, 1)
+  assert.deepStrictEqual(fallthroughs, [])
+  delete globalThis.bunOrchestrionProbe
+
   for (const [file, source] of [
     ['unrelated/index.cjs', 'module.exports = 42'],
     // This target has no package version, so rewrite() will return the source unchanged.
     ['@supabase/postgrest-js/dist/index.mjs', 'export function getTracer () { return "tracer" }'],
-    ['graphql/execution/execute.mjs', 'globalThis.bunOrchestrionProbe = 42'],
     // Bun accepts this sloppy script, but it cannot be parsed as an ES module.
     ['graphql/execution/execute.js', 'with ({ marker: 42 }) { globalThis.bunOrchestrionProbe = marker }'],
   ]) {
