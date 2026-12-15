@@ -7143,6 +7143,97 @@ rules:
         sampling: { DD_TRACE_SAMPLE_RATE: 0.5 },
       })
     })
+
+    // Each test name is referenced by `remote` in supported-configurations.json and checked by CI.
+    describe('remote enable and disable', () => {
+      function assertAppliedAndCleared (config, setting, path, value, remote, local) {
+        const read = () => path.split('.').reduce((object, key) => object[key], config)
+
+        config.setRemoteConfig({ [setting]: value })
+        assert.deepStrictEqual(read(), remote)
+        assert.strictEqual(config.getOrigin(path), 'remote_config')
+
+        config.setRemoteConfig(null)
+        assert.deepStrictEqual(read(), local)
+        assert.notStrictEqual(config.getOrigin(path), 'remote_config')
+      }
+
+      it('should apply and clear DD_CODE_ORIGIN_FOR_SPANS_ENABLED from remote config', () => {
+        assertAppliedAndCleared(
+          getConfig(), 'DD_CODE_ORIGIN_FOR_SPANS_ENABLED', 'codeOriginForSpans.enabled', 'false', false, true
+        )
+      })
+
+      it('should apply and clear DD_DYNAMIC_INSTRUMENTATION_ENABLED from remote config', () => {
+        assertAppliedAndCleared(
+          getConfig(),
+          'DD_DYNAMIC_INSTRUMENTATION_ENABLED',
+          'dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_ENABLED',
+          'true',
+          true,
+          false
+        )
+      })
+
+      it('should apply and clear DD_LOGS_INJECTION from remote config', () => {
+        assertAppliedAndCleared(getConfig(), 'DD_LOGS_INJECTION', 'tracing.DD_LOGS_INJECTION', 'false', false, true)
+      })
+
+      it('should apply and clear DD_PROFILING_ENABLED from remote config', () => {
+        assertAppliedAndCleared(
+          getConfig(), 'DD_PROFILING_ENABLED', 'profiling.DD_PROFILING_ENABLED', 'true', 'true', 'false'
+        )
+      })
+
+      it('should apply and clear DD_PROFILING_UPLOAD_PERIOD from remote config', () => {
+        assertAppliedAndCleared(getConfig(), 'DD_PROFILING_UPLOAD_PERIOD', 'DD_PROFILING_UPLOAD_PERIOD', '30', 30, 65)
+      })
+
+      it('should apply and clear DD_TAGS from remote config', () => {
+        const config = getConfig({ tags: { foo: 'bar' } })
+
+        config.setRemoteConfig({ DD_TAGS: 'team:backend' })
+        assert.strictEqual(config.tags.team, 'backend')
+        assert.strictEqual(config.getOrigin('tags'), 'remote_config')
+
+        config.setRemoteConfig(null)
+        assert.strictEqual(config.tags.team, undefined)
+        assert.strictEqual(config.tags.foo, 'bar')
+        assert.notStrictEqual(config.getOrigin('tags'), 'remote_config')
+      })
+
+      it('should apply and clear DD_TRACE_ENABLED from remote config', () => {
+        assertAppliedAndCleared(getConfig(), 'DD_TRACE_ENABLED', 'DD_TRACE_ENABLED', 'false', false, true)
+      })
+
+      it('should apply and clear DD_TRACE_HEADER_TAGS from remote config', () => {
+        assertAppliedAndCleared(
+          getConfig({ headerTags: ['foo:bar'] }),
+          'DD_TRACE_HEADER_TAGS',
+          'tracing.DD_TRACE_HEADER_TAGS',
+          'x-custom-header:custom.tag',
+          ['x-custom-header:custom.tag'],
+          ['foo:bar']
+        )
+      })
+
+      it('should apply and clear DD_TRACE_SAMPLE_RATE from remote config', () => {
+        assertAppliedAndCleared(
+          getConfig({ sampleRate: 0.25 }), 'DD_TRACE_SAMPLE_RATE', 'sampling.DD_TRACE_SAMPLE_RATE', '0.5', 0.5, 0.25
+        )
+      })
+
+      it('should apply and clear DD_TRACE_SAMPLING_RULES from remote config', () => {
+        assertAppliedAndCleared(
+          getConfig(),
+          'DD_TRACE_SAMPLING_RULES',
+          'sampling.DD_TRACE_SAMPLING_RULES',
+          '[{"sample_rate":0.5}]',
+          [{ sampleRate: 0.5 }],
+          []
+        )
+      })
+    })
   })
 
   describe('config update channel', () => {
