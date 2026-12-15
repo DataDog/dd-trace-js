@@ -68,6 +68,27 @@
       "enabled": false
     },
     {
+      "description": "Update Node.js test aliases within their major versions",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchFileNames": [
+        "packages/dd-trace/test/plugins/versions/package.json"
+      ],
+      "matchDepNames": [
+        "/^node-[0-9]+$/"
+      ],
+      "matchPackageNames": [
+        "node"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "minimumReleaseAge": "3 days",
+      "enabled": true
+    },
+    {
       "description": "Automerge Sunday lockfile maintenance",
       "matchManagers": [
         "bun",

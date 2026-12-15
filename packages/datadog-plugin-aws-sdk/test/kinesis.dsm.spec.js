@@ -76,6 +76,7 @@ describe('Kinesis', function () {
     describe('DSM Context Propagation', () => {
       let expectedProducerHash
       let expectedConsumerHash
+      let consumerHash
       let nowStub
       let streamNameDSM
 
@@ -101,14 +102,15 @@ describe('Kinesis', function () {
         )
 
         expectedProducerHash = producerHash.readBigUInt64LE(0).toString()
-        expectedConsumerHash = computePathwayHash(
+        consumerHash = computePathwayHash(
           'test',
           'tester',
           ['direction:in', 'topic:' + streamNameDSM, 'type:kinesis'],
           producerHash,
           processTagsForHash,
           containerTagsHash
-        ).readBigUInt64LE(0).toString()
+        )
+        expectedConsumerHash = consumerHash.readBigUInt64LE(0).toString()
 
         createResources(streamNameDSM, done)
       })
@@ -151,6 +153,37 @@ describe('Kinesis', function () {
 
           helpers.getTestData(kinesis, streamNameDSM, data, () => {})
         })
+      })
+
+      it('continues the pathway inside a getRecords callback', async () => {
+        const forwardHash = computePathwayHash(
+          'test',
+          'tester',
+          ['direction:out', 'topic:' + streamNameDSM, 'type:kinesis'],
+          consumerHash,
+          propagationHash.isEnabled() ? processTags.serialized : undefined,
+          propagationHash.getContainerTagsHash()
+        ).readBigUInt64LE(0).toString()
+
+        const traces = agent.assertSomeTraces(traces => {
+          const forwarded = traces.flat().find(span =>
+            span.resource.startsWith('putRecord ') && span.meta['pathway.hash'] === forwardHash
+          )
+          assert.ok(forwarded)
+        }, { timeoutMs: 10000 })
+        const handled = new Promise((resolve, reject) => {
+          helpers.putTestRecord(kinesis, streamNameDSM, helpers.dataBuffer, (error, record) => {
+            if (error) return reject(error)
+            helpers.getTestRecord(kinesis, streamNameDSM, record, (error, result) => {
+              if (error) return reject(error)
+              helpers.putTestRecord(kinesis, streamNameDSM, result.Records[0].Data, error => {
+                if (error) return reject(error)
+                resolve()
+              })
+            })
+          })
+        })
+        await Promise.all([traces, handled])
       })
 
       if (promisesSupported) {

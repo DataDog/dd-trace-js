@@ -2255,6 +2255,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         })
 
         Promise.all([once(childProcess, 'exit'), testAssertionsPromise]).then(([[exitCode]]) => {
+          assert.deepStrictEqual(receiver.getTestManagementRequestModules(), isDisabling ? ['jest'] : [])
           if (isDisabling) {
             assert.doesNotMatch(stdout, /I am running/)
             if (isReportEnabled) {

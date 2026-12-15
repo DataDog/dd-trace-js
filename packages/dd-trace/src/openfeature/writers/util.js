@@ -50,7 +50,7 @@ function warnEventDeliveryUnavailable () {
  * @param {Function} setWriterEnabledValue - Callback to set the writer enabled state
  */
 function setAgentStrategy (config, setWriterEnabledValue) {
-  discoverEVPProxy(config.url, {
+  discoverEVPProxy(config.agent.DD_TRACE_AGENT_URL, {
     supportedPaths: [EVP_PROXY_PATH_V2],
   }, (error, route) => {
     if (error) {
@@ -142,7 +142,7 @@ function setAgentlessStrategy (config, setWriterEnabledValue) {
     if (stopped || state === 'direct' || discovering) return
     discovering = true
 
-    discoverEVPProxy(config.url, {
+    discoverEVPProxy(config.agent.DD_TRACE_AGENT_URL, {
       requiredHeaders: REQUIRED_LOCAL_HEADERS,
       supportedPaths: [EVP_PROXY_PATH_V4, EVP_PROXY_PATH_V2],
       // Agentless owns fallback and unavailable-state recovery; do not delay them with HTTP retries.

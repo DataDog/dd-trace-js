@@ -105,6 +105,20 @@ describe('Expression language', function () {
         }
       })
     }
+
+    // JSON values whose string form matches the identifier pattern, so they would pass if coerced
+    for (const [label, bad] of [['array', ['new']], ['boolean', true], ['null', null]]) {
+      it(`should reject a non-string ref (${label})`, function () {
+        assert.throws(() => compile({ ref: bad }), { name: 'SyntaxError', message: /^Illegal identifier/ })
+      })
+
+      it(`should reject a non-string instanceof operand (${label})`, function () {
+        assert.throws(() => compile({ instanceof: [{ ref: 'x' }, bad] }), {
+          name: 'SyntaxError',
+          message: /^Illegal identifier/,
+        })
+      })
+    }
   })
 
   describe('templateRequiresEvaluation', function () {

@@ -1,0 +1,7 @@
+---
+schema-version: v1
+
+comments:
+  enabled: true
+  # List changed files with their total and patch coverage in the PR comment.
+  file_breakdown: true

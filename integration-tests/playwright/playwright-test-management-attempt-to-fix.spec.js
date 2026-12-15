@@ -712,6 +712,73 @@ describePlaywrightTestManagement(({ contextNewVersions, it, runtime }) => {
           shouldIncludeFlakyTest: true,
         })
       })
+
+      it('excludes serial prerequisite reruns from attempt to fix accounting', async (receiver, run) => {
+        receiver.setTestManagementTests({
+          playwright: {
+            suites: {
+              'attempt-to-fix-serial-atr-test.js': {
+                tests: {
+                  'serial attempt to fix with atr sibling attempt to fix prerequisite': {
+                    properties: { attempt_to_fix: true },
+                  },
+                },
+              },
+            },
+          },
+        })
+        receiver.setSettings({
+          test_management: { enabled: true, attempt_to_fix_retries: ATTEMPT_TO_FIX_NUM_RETRIES },
+          flaky_test_retries_enabled: true,
+        })
+
+        const proc = run(
+          './node_modules/.bin/playwright test -c playwright.config.js attempt-to-fix-serial-atr-test.js --workers=1',
+          {
+            cwd: runtime.cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir('test-management-attempt-to-fix-serial'),
+              TEST_DIR: './ci-visibility/playwright-tests-test-management',
+              DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'false',
+              DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '2',
+            },
+          }
+        )
+
+        const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+          proc,
+          ({ url }) => url === '/api/v2/citestcycle',
+          (payloads) => {
+            const tests = payloads.flatMap(({ payload }) => payload.events)
+              .filter(event => event.type === 'test')
+              .map(event => event.content)
+
+            const atfTests = tests.filter(
+              test => test.meta[TEST_NAME] === 'serial attempt to fix with atr sibling attempt to fix prerequisite'
+            )
+            const atfRetries = atfTests.filter(
+              test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.atf
+            )
+            const serialReruns = atfTests.filter(
+              test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.ext
+            )
+            const finalAtfTests = atfTests.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined)
+
+            assert.strictEqual(atfRetries.length, ATTEMPT_TO_FIX_NUM_RETRIES)
+            assert.strictEqual(finalAtfTests.length, 1)
+            assert.strictEqual(finalAtfTests[0].meta[TEST_STATUS], 'fail')
+            assert.strictEqual(finalAtfTests[0].meta[TEST_FINAL_STATUS], 'fail')
+            assert.strictEqual(finalAtfTests[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+            assert.ok(serialReruns.every(test => test.meta[TEST_FINAL_STATUS] === undefined))
+            assert.ok(serialReruns.every(test => test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED] === undefined))
+          },
+          { hardTimeout: 120000 }
+        )
+
+        const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
+        assert.strictEqual(exitCode, 1)
+      })
     })
 
     it('does not crash if the request to get test management tests fails', async (receiver, run) => {

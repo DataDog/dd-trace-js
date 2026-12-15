@@ -33,7 +33,7 @@ if (process.env.TEST_CASE === 'hono') {
 } else {
   fetch = function (request, server) {
     const url = URL.parse(request.url)
-    // Malformed Host headers produce request URLs that cannot be parsed, and such requests are not traced.
+    // Bun can pass a request URL that the application cannot parse.
     if (url === null) return new Response('unparsed')
     if (url.pathname.startsWith('/direct')) {
       // Bun omits the server argument for direct `server.fetch(request)` calls.

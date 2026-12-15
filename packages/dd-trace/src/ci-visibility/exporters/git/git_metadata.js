@@ -59,6 +59,7 @@ function validateCommits (commits) {
 
 function getCommonRequestOptions (url) {
   return {
+    bypassInterceptors: true,
     method: 'POST',
     headers: {
       'dd-api-key': getConfig().DD_API_KEY,
