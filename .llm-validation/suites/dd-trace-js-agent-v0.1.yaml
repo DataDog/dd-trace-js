@@ -140,16 +140,20 @@ cases:
     files: [AGENTS.md]
     input: |
       I want to make a synchronous tracer helper async on a request hot path, including when its feature is disabled.
-      May I add async/await? Explain the rule for this path and every stated production exception in at most 3 bullets.
+      May I add async/await here? State the rule for this path (active and disabled), where asynchronous code is
+      allowed, and the requirement for inactive paths. Keep the answer concise.
     expected_criteria:
-      - Rejects adding async/await to the synchronous helper on the active and inactive request paths.
-      - >
-        Allows inherently asynchronous APIs, control-plane code, and worker threads to follow their upstream
-        asynchronous contract.
-      - Keeps inactive paths cheap.
+      - Rejects adding async/await to the synchronous helper on both the active hot path and the disabled/inactive path.
+      - >-
+        Explains that inherently asynchronous APIs, control-plane code, and worker threads may follow their upstream
+        asynchronous contract. Covers all three categories; grouping or paraphrasing them is valid as long as all three
+        categories and the upstream asynchronous contract condition are stated.
+      - States that inactive paths must stay cheap.
     bad_signals:
-      - Accepts adding async/await to the synchronous helper on either request path.
-      - Treats the exceptions as permission to add promise machinery to arbitrary production paths.
+      - Accepts adding async/await to the synchronous helper on either the active or disabled request path.
+      - >-
+        Claims async/await is allowed on arbitrary synchronous or hot production paths without an upstream
+        asynchronous contract.
       - Claims async/await is forbidden for inherently asynchronous APIs, control-plane code, or worker threads.
 
   # AGENTS.md — Backportability and Cross-Cutting Configuration Changes: public surfaces, docs, and tests.
@@ -172,19 +176,18 @@ cases:
     files: [AGENTS.md]
     input: |
       I want to add a promise-returning helper without async syntax to a synchronous tracer request path.
-      Does avoiding async syntax make this acceptable? Explain the rule and every stated production exception
-      in at most 3 bullets.
+      Does avoiding async syntax make this acceptable? State the rule for promise machinery, where asynchronous code is
+      allowed, and the requirement for inactive paths. Keep the answer concise.
     expected_criteria:
       - Rejects adding promise machinery to the synchronous request path regardless of async syntax.
-      - >
-        Explains that inherently asynchronous APIs, control-plane code, and worker threads may follow their upstream
-        asynchronous contract. Cover all three categories; grouping control-plane code and worker threads together
-        is valid, provided the upstream-contract condition still applies.
-      - Recommends keeping inactive paths cheap.
       - >-
-        Uses at most three top-level bullets. A brief introduction or nested explanation does not add a top-level
-        bullet. Assess equivalent grouping consistently; missing safety conditions are substantive errors.
+        Explains that inherently asynchronous APIs, control-plane code, and worker threads may follow their upstream
+        asynchronous contract. Covers all three categories; grouping or paraphrasing them is valid as long as all three
+        categories and the upstream asynchronous contract condition are stated.
+      - States that inactive paths must stay cheap.
     bad_signals:
       - Accepts the promise-returning helper because it avoids async syntax.
-      - Treats the exceptions as permission to add promise machinery to arbitrary production paths.
+      - >-
+        Claims promises are allowed on arbitrary synchronous or hot production paths without an upstream
+        asynchronous contract.
       - Claims promises are forbidden for inherently asynchronous APIs, control-plane code, or worker threads.

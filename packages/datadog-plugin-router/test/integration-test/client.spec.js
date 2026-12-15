@@ -43,10 +43,14 @@ describe('esm', () => {
       it(`is instrumented ${variant}`, async () => {
         proc = await spawnPluginIntegrationTestProc(sandboxCwd(), variants[variant], agent.port)
 
-        return curlAndAssertMessage(agent, proc, ({ headers, payload }) => {
+        return curlAndAssertMessage(agent, proc.url + '/foo', ({ headers, payload }) => {
           assert.strictEqual(headers.host, `127.0.0.1:${agent.port}`)
           assert.ok(Array.isArray(payload), `Expected array, got ${inspect(payload)}`)
           assert.strictEqual(checkSpansForServiceName(payload, 'router.middleware'), true)
+          const request = payload.flat().find(span => span.type === 'web')
+          assert.ok(request)
+          assert.strictEqual(request.resource, 'GET /foo')
+          assert.strictEqual(request.meta['http.route'], '/foo')
         })
       }).timeout(20000)
     }

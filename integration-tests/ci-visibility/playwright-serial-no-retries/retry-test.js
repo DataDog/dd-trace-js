@@ -13,3 +13,10 @@ test('waits for the completed trace', async () => {
     return (await response.json()).traceReceived
   }, { timeout: test.info().timeout }).toBe(true)
 })
+
+if (process.env.PLAYWRIGHT_SKIPPED_SIBLING_RETRIES) {
+  test.describe('skipped sibling with retries', () => {
+    test.describe.configure({ retries: 2 })
+    test.skip('statically skipped sibling', () => {})
+  })
+}

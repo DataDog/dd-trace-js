@@ -2,9 +2,8 @@
 
 const assert = require('node:assert/strict')
 
-const { before, describe, it } = require('mocha')
+const { afterEach, before, beforeEach, describe, it } = require('mocha')
 
-const getConfig = require('../../src/config')
 const {
   agentNameWireSafe,
   encodeUnicode,
@@ -19,6 +18,8 @@ const {
   spanHasError,
   writeBridgeTags,
 } = require('../../src/llmobs/util')
+const Tracer = require('../../src/opentracing/tracer')
+const { getConfigFresh } = require('../helpers/config')
 
 describe('util', () => {
   describe('LLMObs trace id propagation', () => {
@@ -281,36 +282,36 @@ describe('util', () => {
   })
 
   describe('spanHasError', () => {
-    let Span
     let tracer
-    let ps
+    let span
 
     before(() => {
-      Span = require('../../src/opentracing/span')
-      tracer = { _config: getConfig() }
-      ps = {
-        sample () {},
-      }
+      const config = getConfigFresh()
+      config.tracing.DD_TRACE_EXPERIMENTAL_EXPORTER = 'log'
+      tracer = new Tracer(config)
+      tracer._exporter.export = () => {}
     })
 
+    beforeEach(() => {
+      span = tracer.startSpan('operation')
+    })
+
+    afterEach(() => span.finish())
+
     it('returns false when there is no error', () => {
-      const span = new Span(tracer, null, ps, {})
       assert.strictEqual(spanHasError(span), false)
     })
 
     it('returns true if the span has an "error" tag', () => {
-      const span = new Span(tracer, null, ps, {})
       span.setTag('error', true)
       assert.strictEqual(spanHasError(span), true)
     })
 
     it('returns true if the span has the error properties as tags', () => {
-      const err = new Error('boom')
-      const span = new Span(tracer, null, ps, {})
-
-      span.setTag('error.type', err.name)
-      span.setTag('error.msg', err.message)
-      span.setTag('error.stack', err.stack)
+      const error = new Error('boom')
+      span.setTag('error.type', error.name)
+      span.setTag('error.msg', error.message)
+      span.setTag('error.stack', error.stack)
 
       assert.strictEqual(spanHasError(span), true)
     })

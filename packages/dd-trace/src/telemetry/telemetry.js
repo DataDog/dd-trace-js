@@ -43,7 +43,9 @@ const sessionPropagation = require('./session-propagation')
  *   service_version: string | undefined,
  *   tracer_version: string,
  *   language_name: 'nodejs',
- *   language_version: string
+ *   language_version: string,
+ *   runtime_name: 'nodejs' | 'bun',
+ *   runtime_version: string,
  *   process_tags: typeof processTags.tagsObject
  * }} TelemetryApplication
  */
@@ -94,6 +96,9 @@ let heartbeatFailedDependencies = []
 const sentIntegrations = new Set()
 
 function getRetryData () {
+  if (retryData?.reqType === 'app-dependencies-loaded') {
+    retryData.payload = dependencies.refreshPayload(retryData.payload)
+  }
   return retryData
 }
 
@@ -203,6 +208,7 @@ function appClosing () {
   }
   // Give chance to listeners to update metrics before shutting down.
   telemetryAppClosingChannel.publish()
+  dependencies.flush()
   const { reqType, payload } = createPayload('app-closing')
   sendData(config, application, host, reqType, payload)
   flush()
@@ -220,15 +226,23 @@ function flush () {
  * @returns {TelemetryApplication}
  */
 function createAppObject (config) {
-  return {
-    service_name: config.service,
+  /** @type {TelemetryApplication} */
+  const appObject = {
+    service_name: config.resource.DD_SERVICE,
     env: config.env,
     service_version: config.version,
     tracer_version: tracerVersion,
     language_name: 'nodejs',
     language_version: process.versions.node,
+    runtime_name: 'nodejs',
+    runtime_version: process.versions.node,
     process_tags: processTags.tagsObject,
   }
+  if (process.versions.bun) {
+    appObject.runtime_name = 'bun'
+    appObject.runtime_version = process.versions.bun
+  }
+  return appObject
 }
 
 /**
@@ -312,9 +326,10 @@ function extendedHeartbeat (config) {
       appPayload.integrations = heartbeatFailedIntegrations
       heartbeatFailedIntegrations = []
     }
-    if (heartbeatFailedDependencies.length > 0) {
-      appPayload.dependencies = heartbeatFailedDependencies
-      heartbeatFailedDependencies = []
+    const extendedHeartbeatDependencies = dependencies.getExtendedHeartbeatDependencies(heartbeatFailedDependencies)
+    heartbeatFailedDependencies = []
+    if (extendedHeartbeatDependencies.length > 0) {
+      appPayload.dependencies = extendedHeartbeatDependencies
     }
     sendData(config, application, host, 'app-extended-heartbeat', appPayload)
   }, config.telemetry.DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL).unref?.()

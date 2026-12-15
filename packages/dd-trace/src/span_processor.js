@@ -32,6 +32,9 @@ function serializeOtlpTraceState (context) {
 class SpanProcessor {
   #exportOtlpTraces
 
+  /** @type {typeof import('./span_stats').spanMetricsLifecycle | undefined} */
+  spanMetricsLifecycle
+
   /**
    * @readonly
    * @type {import('./opentelemetry/startup-config').InitializedExporter | undefined}
@@ -47,8 +50,9 @@ class SpanProcessor {
 
     if (config.stats?.DD_TRACE_STATS_COMPUTATION_ENABLED &&
         !config.appsec?.DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED) {
-      const { SpanStatsProcessor } = require('./span_stats')
+      const { SpanStatsProcessor, spanMetricsLifecycle } = require('./span_stats')
       this._stats = new SpanStatsProcessor(config, otlpStatsExporter)
+      this.spanMetricsLifecycle = spanMetricsLifecycle
       if (otlpStatsExporter) {
         this.#spanMetricsStartupConfig = {
           protocol: otlpStatsExporter.protocol,
@@ -57,7 +61,7 @@ class SpanProcessor {
       }
     }
 
-    this._spanSampler = new SpanSampler(config.sampler)
+    this._spanSampler = new SpanSampler(config.sampling)
     this._gitMetadataTagger = new GitMetadataTagger(config)
 
     this._processTags = config.DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED
@@ -102,7 +106,8 @@ class SpanProcessor {
     const active = []
     const formatted = []
     const trace = spanContext._trace
-    const { flushMinSpans, DD_TRACE_ENABLED } = this._config
+    const { DD_TRACE_ENABLED } = this._config
+    const { DD_TRACE_PARTIAL_FLUSH_MIN_SPANS: flushMinSpans } = this._config.flush
     const { started, finished } = trace
 
     if (trace.record === false) return

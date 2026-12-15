@@ -14,15 +14,26 @@ stages:
 # Config Registry CI jobs
 validate_supported_configurations_v2_local_file:
   extends: .validate_supported_configurations_v2_local_file
+  before_script:
+    - !reference [.validate_supported_configurations_v2_local_file, before_script]
+    - node scripts/release/apply-config-overrides.js --output "$LOCAL_JSON_PATH"
+    - |
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        git ls-files --error-unmatch -- "$LOCAL_JSON_PATH" >/dev/null &&
+          git diff --exit-code -- "$LOCAL_JSON_PATH" || exit 1
+      fi
   variables:
-    LOCAL_JSON_PATH: "packages/dd-trace/src/config/supported-configurations.json"
+    LOCAL_JSON_PATH: ".gitlab/release-supported-configurations.json"
     BACKFILLED: "true"
 
 update_central_configurations_version_range_v2:
   extends: .update_central_configurations_version_range_v2
+  needs:
+    - job: validate_supported_configurations_v2_local_file
+      artifacts: false
   variables:
     LOCAL_REPO_NAME: "dd-trace-js"
-    LOCAL_JSON_PATH: "packages/dd-trace/src/config/supported-configurations.json"
+    LOCAL_JSON_PATH: ".gitlab/release-supported-configurations.json"
     LANGUAGE_NAME: "nodejs"
     MULTIPLE_RELEASE_LINES: "true"
 
@@ -30,7 +41,7 @@ include:
   - local: ".gitlab/one-pipeline.locked.yml"
   - local: ".gitlab/benchmarks/gitlab-ci.yml"
   - project: "ddoghq/llm-validation-platform"
-    ref: &llmval_platform_sha "68250345c9e358d4345545516f4c180e0370eb76"
+    ref: &llmval_platform_sha "fefb77b8fd046dc73e64a0696860c08d63b272b0" # v0.1.8
     file: "/ci/llm-validation.gitlab-ci.yml"
   - project: "DataDog/apm-reliability/apm-sdks-benchmarks"
     file: ".gitlab/ci-node-express-realworld-parallel.yml"
@@ -38,7 +49,31 @@ include:
   - project: "DataDog/apm-reliability/apm-sdks-benchmarks"
     file: ".gitlab/ci-node-hapi-redis-parallel.yml"
     ref: "main"
+  # Speedlab macrobenchmarks measuring this pipeline's commit; allowed to fail, started per
+  # the workflow:rules below.
+  # See .gitlab/benchmarks/README.md.
+  - project: "DataDog/apm-reliability/speedlab"
+    file: ".gitlab/ci-sdk-node-express-realworld.yml"
+    ref: "a66a5d18ef5669bbd6ec100dfac7a0d2a583734b"
+    inputs:
+      stage: benchmarks
+      speedlab_ref: "a66a5d18ef5669bbd6ec100dfac7a0d2a583734b"
+  - project: "DataDog/apm-reliability/speedlab"
+    file: ".gitlab/ci-sdk-node-hapi-redis.yml"
+    ref: "a66a5d18ef5669bbd6ec100dfac7a0d2a583734b"
+    inputs:
+      stage: benchmarks
+      speedlab_ref: "a66a5d18ef5669bbd6ec100dfac7a0d2a583734b"
 
+# Every pipeline is still created: the rules after the release tag rule only set the
+# Speedlab run variables. Speedlab macrobenchmark cadence:
+# - master schedule (daily) and vX.Y.Z-proposal branches: all benchmark jobs start.
+# - other master pipelines: speedlab-node-express-realworld starts; the rest stay manual.
+# - anything else (PRs, merge queue, v*.x, tags): manual.
+# Pipeline variables override these: a pipeline run with SPEEDLAB_RUN=true starts the jobs
+# on any branch. On master it still gets the SPEEDLAB_RUN_JOBS subset below unless
+# SPEEDLAB_RUN_JOBS is also set (e.g. /.*/).
+# See .gitlab/benchmarks/README.md.
 workflow:
   auto_cancel:
     on_new_commit: interruptible
@@ -46,6 +81,16 @@ workflow:
     - if: $CI_COMMIT_TAG =~ /^v?[0-9]+\.[0-9]+\.[0-9]+$/
       variables:
         DANGEROUSLY_SKIP_SHARED_PIPELINE_TESTS: "true"
+    - if: $CI_COMMIT_BRANCH == "master" && $CI_PIPELINE_SOURCE == "schedule"
+      variables:
+        SPEEDLAB_RUN: "true"
+    - if: $CI_COMMIT_BRANCH =~ /^v[0-9]+\.[0-9]+\.[0-9]+-proposal$/
+      variables:
+        SPEEDLAB_RUN: "true"
+    - if: $CI_COMMIT_BRANCH == "master"
+      variables:
+        SPEEDLAB_RUN: "true"
+        SPEEDLAB_RUN_JOBS: /^speedlab-node-express-realworld$/
     - when: always
 
 variables:
@@ -86,6 +131,11 @@ llm validation definitions:
         - .llm-validation/config.yaml
         - .llm-validation/suites/**/*
 
+# Opt-in: run it for a pipeline or schedule with LLMVAL_SETUP_ENABLED=true.
+"llm validation (setup smoke)":
+  variables:
+    LLMVAL_SETUP_PRESET: "setup-calibration"
+
 configure_system_tests:
   variables:
     SYSTEM_TESTS_SCENARIOS_GROUPS: "simple_onboarding,simple_onboarding_profiling,simple_onboarding_appsec,docker-ssi,lib-injection"
@@ -118,4 +168,5 @@ requirements_json_test:
 generate-supported-versions:
   before_script:
     # Keep lifecycle scripts enabled to build the vendored bundle used by the generator.
-    - npm exec --yes --package=bun -- bun install --frozen-lockfile
+    - BUN_VERSION=$(node -p "require('./package.json').devDependencies.bun")
+    - npm exec --yes --package="bun@$BUN_VERSION" -- bun install --frozen-lockfile

@@ -7,6 +7,7 @@ const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire').preserveCache()
 const sinon = require('sinon')
 
+const { matchesInstrumentation } = require('../src/helpers/instrumentation-utils')
 const { createWrapRouterMethod, createLayerDispatchWrappers } = require('../src/router')
 const { assertObjectContains } = require('../../../integration-tests/helpers')
 
@@ -1307,6 +1308,8 @@ describe('createWrapRouterMethod', () => {
   })
 
   describe('router module hooks', () => {
+    const version = '2.3.0'
+
     for (const errorHandler of [false, true]) {
       for (const pattern of ['/products/:id', /^\/products\/([^/]+)/]) {
         it(`captures ${pattern} with package-local symbols for ${errorHandler ? 'error' : 'request'} dispatch`, () => {
@@ -1315,17 +1318,20 @@ describe('createWrapRouterMethod', () => {
           const { createWrapRouterMethod } = proxyquire('../src/router', {
             './helpers/instrument': { ...instrument, addHook },
           })
-          const hooks = addHook.getCalls().filter(call => {
-            return call.args[0].name === 'router' && call.args[0].versions[0] === '>=2'
+          const hooks = addHook.getCalls()
+          const [symbolsHook, layerHook] = ['router/lib/symbols.js', 'router/lib/layer.js'].map(moduleName => {
+            const call = hooks.find(({ args: [options] }) => {
+              return options.name === 'router' && matchesInstrumentation(options.name, version, moduleName, options)
+            })
+            assert.ok(call, `Missing hook for ${moduleName} on router ${version}`)
+            return call.args[1]
           })
-          const symbolsHook = hooks.find(call => call.args[0].file === 'lib/symbols.js').args[1]
-          const layerHook = hooks.find(call => call.args[0].file === 'lib/layer.js').args[1]
           const copies = ['/app/node_modules/router', '/app/node_modules/other/node_modules/router']
             .map(moduleBaseDir => ({ moduleBaseDir, matchedRoute: Symbol('matchedRoute') }))
 
           for (const { moduleBaseDir, matchedRoute } of copies) {
             const symbols = { matchedRoute }
-            assert.strictEqual(symbolsHook(symbols, '2.2.0', false, { moduleBaseDir }), symbols)
+            assert.strictEqual(symbolsHook(symbols, version, false, { moduleBaseDir }), symbols)
           }
 
           const enter = dc.channel('apm:router:middleware:enter')
@@ -1337,7 +1343,7 @@ describe('createWrapRouterMethod', () => {
             FakeLayer = makeLayerClass(original => original, original => original)
             FakeLayer.prototype.handleRequest = FakeLayer.prototype.handle_request
             FakeLayer.prototype.handleError = FakeLayer.prototype.handle_error
-            assert.strictEqual(layerHook(FakeLayer, '2.2.0', false, { moduleBaseDir }), FakeLayer)
+            assert.strictEqual(layerHook(FakeLayer, version, false, { moduleBaseDir }), FakeLayer)
 
             const router = { stack: [] }
             const wrapMethod = createWrapRouterMethod('router', compileRegex)
