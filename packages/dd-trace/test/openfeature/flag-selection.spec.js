@@ -63,7 +63,8 @@ describe('OpenFeature flag selection', () => {
         DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_POLL_INTERVAL_SECONDS: 30,
         DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_REQUEST_TIMEOUT_SECONDS: 5,
       },
-      site: 'datadoghq.com',
+      agent: { DD_SITE: 'datadoghq.com' },
+      resource: {},
       env: 'my env',
     }
     log = {

@@ -149,8 +149,8 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
   if (isAgentlessMode) {
     try {
       url = isCiVisibilityAgentlessMode
-        ? testOptimization.DD_CIVISIBILITY_AGENTLESS_URL ?? getAgentlessTelemetryUrl(config.site)
-        : getAgentlessTelemetryUrl(config.site)
+        ? testOptimization.DD_CIVISIBILITY_AGENTLESS_URL ?? getAgentlessTelemetryUrl(config.agent.DD_SITE)
+        : getAgentlessTelemetryUrl(config.agent.DD_SITE)
     } catch (err) {
       log.error('Telemetry endpoint url is invalid', err)
       // No point to do the request if the URL is invalid
@@ -166,7 +166,11 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
     path: isAgentlessMode ? '/api/v2/apmtelemetry' : '/telemetry/proxy/api/v2/apmtelemetry',
     headers: getHeaders(config, application, reqType, isAgentlessMode ? config.DD_API_KEY : undefined),
   }
-  if (isCiVisibility) options.agent = getTestOptimizationAgent(url)
+  if (isCiVisibility) {
+    options.agent = getTestOptimizationAgent(url)
+    // Test Optimization runs inside test processes, where HTTP mocks can intercept its telemetry.
+    options.bypassInterceptors = true
+  }
 
   const data = JSON.stringify({
     api_version: 'v2',
@@ -181,7 +185,7 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
   })
 
   request(data, options, (error) => {
-    if (!isAgentlessMode && error && config.DD_API_KEY && config.site) {
+    if (!isAgentlessMode && error && config.DD_API_KEY && config.agent.DD_SITE) {
       if (agentTelemetry) {
         log.warn('Agent telemetry failed, started agentless telemetry')
         agentTelemetry = false
@@ -189,7 +193,7 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
       // figure out which data center to send to
       let backendUrl
       try {
-        backendUrl = getAgentlessTelemetryUrl(config.site)
+        backendUrl = getAgentlessTelemetryUrl(config.agent.DD_SITE)
       } catch {
         log.error('Invalid Telemetry URL')
         return
