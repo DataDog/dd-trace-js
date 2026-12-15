@@ -116,7 +116,7 @@
     "aerospike": "7.0.1",
     "ai": "7.0.184",
     "amqp10": "3.6.0",
-    "amqplib": "2.4.3",
+    "amqplib": "2.4.4",
     "apollo-server-core": "3.13.0",
     "apollo-server-express": "3.13.0",
     "apollo-server-fastify": "3.13.0",
