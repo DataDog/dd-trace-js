@@ -1833,27 +1833,35 @@ function getCoverageMap (coverage) {
 }
 
 function getCoveredFilesFromCoverage (coverage) {
-  const coverageMap = getCoverageMap(coverage)
-  const coverageFiles = []
-
-  for (const filename of coverageMap.files()) {
-    const fileCoverage = coverageMap.fileCoverageFor(filename)
-    const bitmap = getLineCoverageBitmap(fileCoverage.getLineCoverage(), true)
-    if (bitmap) {
-      coverageFiles.push({ filename, bitmap })
-    }
-  }
-
-  return coverageFiles
+  return getCoverageFiles(coverage, true)
 }
 
 function getExecutableFilesFromCoverage (coverage) {
+  return getCoverageFiles(coverage, false)
+}
+
+/**
+ * For Istanbul's nonnegative counters, any hit on a line is equivalent to taking
+ * the maximum per line. Other providers may define line coverage differently.
+ * @param {import('istanbul-lib-coverage').FileCoverage} file
+ */
+function getIstanbulStatementData (file) {
+  if (file.getLineCoverage === istanbul.classes.FileCoverage.prototype.getLineCoverage) return file.data
+}
+
+/**
+ * @param {object} coverage
+ * @param {boolean} onlyCoveredLines
+ */
+function getCoverageFiles (coverage, onlyCoveredLines) {
   const coverageMap = getCoverageMap(coverage)
   const coverageFiles = []
 
   for (const filename of coverageMap.files()) {
     const fileCoverage = coverageMap.fileCoverageFor(filename)
-    const bitmap = getLineCoverageBitmap(fileCoverage.getLineCoverage())
+    const data = getIstanbulStatementData(fileCoverage)
+    const hits = data?.s ?? fileCoverage.getLineCoverage()
+    const bitmap = getLineCoverageBitmap(hits, onlyCoveredLines, data?.statementMap)
     if (bitmap) {
       coverageFiles.push({ filename, bitmap })
     }
@@ -1869,15 +1877,29 @@ function getRelativeCoverageFiles (coverageFiles, rootDir) {
   }))
 }
 
-function getLineCoverageBitmap (lineCoverage, onlyCoveredLines = false) {
+/**
+ * @param {string} id
+ * @param {FileCoverageData['statementMap']} [statementMap]
+ */
+function getCoverageLine (id, statementMap) {
+  const line = Number(statementMap ? statementMap[id]?.start?.line : id)
+  return Number.isSafeInteger(line) && line > 0 ? line : 0
+}
+
+/**
+ * @param {Record<string, number>} hits
+ * @param {boolean} [onlyCoveredLines]
+ * @param {FileCoverageData['statementMap']} [statementMap] When hits are keyed by statement ID instead of line.
+ */
+function getLineCoverageBitmap (hits, onlyCoveredLines = false, statementMap) {
   let maxLine = 0
   const lines = []
 
-  for (const [line, hits] of Object.entries(lineCoverage)) {
-    if (onlyCoveredLines && !hits) continue
+  for (const id of Object.keys(hits)) {
+    if (onlyCoveredLines && !hits[id]) continue
 
-    const lineNumber = Number(line)
-    if (!Number.isSafeInteger(lineNumber) || lineNumber <= 0) continue
+    const lineNumber = getCoverageLine(id, statementMap)
+    if (!lineNumber) continue
 
     lines.push(lineNumber)
     if (lineNumber > maxLine) {
@@ -1895,29 +1917,31 @@ function getLineCoverageBitmap (lineCoverage, onlyCoveredLines = false) {
   return bitmap
 }
 
-function getLineCoverageBitmaps (lineCoverage) {
+/** @param {import('istanbul-lib-coverage').FileCoverage} fileCoverage */
+function getLineCoverageBitmaps (fileCoverage) {
+  const data = getIstanbulStatementData(fileCoverage)
+  const hits = data?.s ?? fileCoverage.getLineCoverage()
+  const statementMap = data?.statementMap
+  const ids = Object.keys(hits)
   let maxLine = 0
-  const entries = Object.entries(lineCoverage)
 
-  for (const [line] of entries) {
-    const lineNumber = Number(line)
-    if (Number.isSafeInteger(lineNumber) && lineNumber > maxLine) {
-      maxLine = lineNumber
-    }
+  for (const id of ids) {
+    const line = getCoverageLine(id, statementMap)
+    if (line > maxLine) maxLine = line
   }
   if (maxLine === 0) return {}
 
   const length = Math.ceil((maxLine + 1) / 8)
   const coveredBitmap = Buffer.alloc(length)
   const executableBitmap = Buffer.alloc(length)
-  for (const [line, hits] of entries) {
-    const lineNumber = Number(line)
-    if (!Number.isSafeInteger(lineNumber) || lineNumber <= 0) continue
+  for (const id of ids) {
+    const lineNumber = getCoverageLine(id, statementMap)
+    if (!lineNumber) continue
 
     const byteIndex = lineNumber >> 3
     const bit = 1 << (lineNumber % 8)
     executableBitmap[byteIndex] |= bit
-    if (hits) coveredBitmap[byteIndex] |= bit
+    if (hits[id]) coveredBitmap[byteIndex] |= bit
   }
 
   return { coveredBitmap, executableBitmap }
@@ -2009,7 +2033,7 @@ function getTestCoverageLinesData (coverage, skippedCoverage, rootDir, includeEx
 
   for (const filename of coverageMap.files()) {
     const fileCoverage = coverageMap.fileCoverageFor(filename)
-    const { coveredBitmap, executableBitmap } = getLineCoverageBitmaps(fileCoverage.getLineCoverage())
+    const { coveredBitmap, executableBitmap } = getLineCoverageBitmaps(fileCoverage)
     if (!executableBitmap) continue
 
     const relativeFilename = rootDir ? getTestSuitePath(filename, rootDir) : filename
@@ -2108,6 +2132,47 @@ function resetCoverage (coverage) {
     })
 }
 
+/**
+ * Istanbul keeps the original location objects when merging but can renumber or
+ * coalesce their IDs. Only reuse IDs when every counter still maps to the same item.
+ * @param {Record<string, number | number[]>} sourceHits
+ * @param {Record<string, number | number[]>} targetHits
+ * @param {Record<string, object>} sourceMap
+ * @param {Record<string, object>} targetMap
+ */
+function getMatchingCounterIds (sourceHits, targetHits, sourceMap, targetMap) {
+  const ids = Object.keys(sourceHits)
+  if (ids.length !== Object.keys(targetHits).length) return
+  for (const id of ids) {
+    if (!Object.hasOwn(targetHits, id) || !sourceMap[id] || sourceMap[id] !== targetMap[id]) return
+  }
+  return ids
+}
+
+/**
+ * @param {FileCoverageData} source
+ * @param {FileCoverageData} target
+ */
+function tryMergeCoverageById (source, target) {
+  if (source.path !== target.path || source.all || target.all || source.bT || target.bT) return false
+
+  const statements = getMatchingCounterIds(source.s, target.s, source.statementMap, target.statementMap)
+  if (!statements) return false
+  const functions = getMatchingCounterIds(source.f, target.f, source.fnMap, target.fnMap)
+  if (!functions) return false
+  const branches = getMatchingCounterIds(source.b, target.b, source.branchMap, target.branchMap)
+  if (!branches) return false
+
+  for (const id of statements) target.s[id] += source.s[id]
+  for (const id of functions) target.f[id] += source.f[id]
+  for (const id of branches) {
+    const counts = target.b[id]
+    const hits = source.b[id]
+    for (let i = 0; i < counts.length; i++) counts[i] += hits[i] || 0
+  }
+  return true
+}
+
 function mergeCoverage (coverage, targetCoverage) {
   const coverageMap = istanbul.createCoverageMap(coverage)
   return coverageMap
@@ -2118,8 +2183,11 @@ function mergeCoverage (coverage, targetCoverage) {
       // If the fileCoverage is not there for this filename,
       // we create it to force a merge between the fileCoverages
       // instead of a reference assignment (which would not work if the coverage is reset later on)
-      if (!targetCoverage.data[filename]) {
+      const existing = targetCoverage.data[filename]
+      if (!existing) {
         targetCoverage.addFileCoverage(istanbul.createFileCoverage(filename))
+      } else if (tryMergeCoverageById(fileCoverage.data, existing.data)) {
+        return
       }
       targetCoverage.addFileCoverage(fileCoverage)
       const targetFileCoverage = targetCoverage.fileCoverageFor(filename)
