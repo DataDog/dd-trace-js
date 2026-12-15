@@ -147,7 +147,10 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
 
     const mcpConfig = ctx.llmobs && this._tracerConfig.mcp
     const enrichment = mcpConfig?.DD_MCP_ENRICHMENT_ENABLED
-    if (!enrichment && (method === 'tools/list' || !hasTelemetryArgument(ctx.request))) return
+    if (!enrichment && (method === 'tools/list' || !hasTelemetryArgument(ctx.request))) {
+      if (method === 'tools/call') this.#captureExistingSession(ctx)
+      return
+    }
     const getTool = ctx.managedToolResolver(ctx.server, method, ctx.requestHandler)
     const intent = mcpConfig?.DD_MCP_CAPTURE_INTENT ?? true
 
@@ -164,7 +167,10 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
       const stripped = stripTelemetry(ctx.request, getTool)
       // Clients can keep a schema from before enrichment or LLM Observability was turned off.
       if (stripped && (enrichment || !stripped.empty)) ctx.request = stripped.request
-      if (!enrichment) return
+      if (!enrichment) {
+        this.#captureExistingSession(ctx)
+        return
+      }
       if (intent) ctx.llmobs.intent = stripped?.intent
       this.#captureSession(ctx, intent, getTool, stripped)
     }
@@ -204,6 +210,33 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
   }
 
   /**
+   * Uses a session that the client or the transport already sent, so it runs with enrichment off: it changes nothing
+   * that the client receives. Returns true when the span needs no further session handling.
+   *
+   * @param {object} ctx
+   * @param {ReturnType<typeof recognizeClient>} [row]
+   */
+  #captureExistingSession (ctx, row = recognizeClient(getUserAgent(ctx.extra), getClientName(ctx))) {
+    const span = ctx.currentStore?.span
+    if (!ctx.llmobs || !span || this._tagger.getSessionId(span)) return true
+
+    const clientSessionId = getClientConversationSessionId(row, ctx.request?.params?._meta)
+    if (clientSessionId) {
+      ctx.llmobs.sessionSource = 'client_metadata'
+      this._tagger.tagSessionId(span, clientSessionId)
+      return true
+    }
+    // Stateful transports have a session of their own, so their tool results are not changed
+    const transportSessionId = getTransportSessionId(ctx)
+    if (transportSessionId) {
+      ctx.llmobs.sessionSource = 'transport'
+      this._tagger.tagSessionId(span, String(transportSessionId))
+      return true
+    }
+    return false
+  }
+
+  /**
    * Groups tool calls into a session. The client's own conversation ID comes first, since one connection can carry
    * several conversations, then the transport session. Otherwise, e.g. over stdio or with the stateless protocol, a
    * call without an echoed conversation ID gets a new one, and its result gives it to the agent.
@@ -216,23 +249,10 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
   #captureSession (ctx, intent, getTool, stripped) {
     let conversationId = stripped?.conversationId
     const span = ctx.currentStore?.span
-    if (!span || this._tagger.getSessionId(span)) return
-
     const { request, extra } = ctx
     const row = recognizeClient(getUserAgent(extra), getClientName(ctx))
-    const clientSessionId = getClientConversationSessionId(row, request?.params?._meta)
-    if (clientSessionId) {
-      ctx.llmobs.sessionSource = 'client_metadata'
-      this._tagger.tagSessionId(span, clientSessionId)
-      return
-    }
-    // Stateful transports have a session of their own, so their tool results are not changed
-    const transportSessionId = getTransportSessionId(ctx)
-    if (transportSessionId) {
-      ctx.llmobs.sessionSource = 'transport'
-      this._tagger.tagSessionId(span, String(transportSessionId))
-      return
-    }
+    if (this.#captureExistingSession(ctx, row)) return
+
     let marker = stripped?.marker
     if (row?.sendsOnEveryCall || (!getTool && !marker) || (!stripped && hasTelemetryArgument(request))) return
 
