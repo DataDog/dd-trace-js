@@ -13,7 +13,7 @@ const express = require('express')
 const createMulter = require('multer')
 const upload = createMulter()
 
-const { Profile } = require('../../../../../vendor/dist/pprof-format')
+const { Profile } = require('pprof-format')
 require('../../setup/core')
 const tracer = require('../../../../../init')
 const WallProfiler = require('../../../src/profiling/profilers/wall')
