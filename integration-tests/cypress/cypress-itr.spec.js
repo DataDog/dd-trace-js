@@ -140,7 +140,7 @@ moduleTypes.forEach(({
 
     context('intelligent test runner', () => {
       for (const isItrEnabled of [true, false]) {
-        it(`reports suite TIA test skip counts (TIA ${isItrEnabled ? 'enabled' : 'disabled'})`, async () => {
+        it(`reports skip counts and zero-duration skips (TIA ${isItrEnabled ? 'enabled' : 'disabled'})`, async () => {
           const expectedCount = isItrEnabled ? 2 : 0
           const suite = 'cypress/e2e/tia-skip-count.js'
           receiver.setSettings({ itr_enabled: isItrEnabled, code_coverage: false, tests_skipping: isItrEnabled })
@@ -175,8 +175,13 @@ moduleTypes.forEach(({
             }
             const tests = events.filter(event => event.type === 'test')
             assert.strictEqual(tests.length, 4)
-            const skippedTests = tests.filter(event => event.content.meta[TEST_SKIPPED_BY_ITR] === 'true')
-            assert.strictEqual(skippedTests.length, expectedCount)
+            const tiaSkips = tests.filter(event => event.content.meta[TEST_SKIPPED_BY_ITR] === 'true')
+            assert.strictEqual(tiaSkips.length, expectedCount)
+            const skippedTests = tests.filter(event => event.content.meta[TEST_STATUS] === 'skip')
+            assert.strictEqual(skippedTests.length, expectedCount + 1) // The fixture also has an it.skip.
+            for (const { content } of skippedTests) {
+              assert.strictEqual(Number(content.duration), 0, content.resource)
+            }
             const session = events.find(event => event.type === 'test_session_end').content
             assert.strictEqual(session.metrics[TEST_ITR_SKIPPING_COUNT], expectedCount)
             assert.strictEqual(session.meta[TEST_CODE_COVERAGE_ENABLED], 'false')

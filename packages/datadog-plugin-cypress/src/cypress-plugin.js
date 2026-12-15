@@ -1787,9 +1787,10 @@ class CypressPlugin {
         ? getTestSuitePath(spec.absolute, this.repositoryRoot)
         : spec.relative
 
-      // Recovered tests that never ran have no execution time; keep them at the recorded suite end.
+      // Tests that never ran have zero duration. The span and plugin clocks can have different origins.
+      const skippedTestTime = finishTime ?? this._now()
       const skippedTestSpan = this.getTestSpan({
-        testName: cypressTestName, testSuite: spec.relative, testSourceFile, annotations, startTime: finishTime,
+        testName: cypressTestName, testSuite: spec.relative, testSourceFile, annotations, startTime: skippedTestTime,
       })
       skippedTestSpan.setTag(TEST_FINAL_STATUS, 'skip')
 
@@ -1830,7 +1831,7 @@ class CypressPlugin {
         })
       }
 
-      testSpanFinishes.push({ testSpan: skippedTestSpan, finishTime: finishTime ?? this._now() })
+      testSpanFinishes.push({ testSpan: skippedTestSpan, finishTime: skippedTestTime })
     }
 
     // Make sure that reported test statuses are the same as Cypress reports.
