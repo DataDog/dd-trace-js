@@ -190,6 +190,39 @@ moduleTypes.forEach(({
         })
       }
 
+      it('does not run later root afterEach hooks when TIA skips a test in beforeEach', async () => {
+        const suite = 'cypress/e2e/tia-skip-count.js'
+        receiver.setSettings({ itr_enabled: true, code_coverage: false, tests_skipping: true })
+        receiver.setSuitesToSkip(['TIA skip one', 'TIA skip two'].map(name => ({
+          type: 'test', attributes: { suite, name: `suite ${name}` },
+        })))
+        const command = version === '6.7.0'
+          ? `./node_modules/.bin/cypress run --config-file cypress-config.json --spec "${suite}"`
+          : testCommand
+        childProcess = exec(command, {
+          cwd,
+          env: {
+            ...getCiVisAgentlessConfig(receiver.port),
+            CYPRESS_BASE_URL: webAppBaseUrl,
+            CYPRESS_PAIRED_AFTER_EACH_REQUIRES_BEFORE_EACH: '1',
+            SPEC_PATTERN: suite,
+          },
+        })
+        let output = ''
+        childProcess.stdout.on('data', chunk => { output += chunk.toString() })
+        childProcess.stderr.on('data', chunk => { output += chunk.toString() })
+        await gatherCypressPayloads(receiver, childProcess, '/api/v2/citestcycle', payloads => {
+          const events = payloads.flatMap(({ payload }) => payload.events)
+          const tests = events.filter(event => event.type === 'test')
+          assert.strictEqual(tests.length, 4, output)
+          const skippedByItr = tests.filter(event => event.content.meta[TEST_SKIPPED_BY_ITR] === 'true')
+          assert.strictEqual(skippedByItr.length, 2, output)
+          const passed = tests.filter(event => event.content.meta[TEST_STATUS] === 'pass')
+          assert.strictEqual(passed.length, 1, output)
+        })
+        assert.strictEqual(childProcess.exitCode, 0, output)
+      })
+
       it('can report git metadata', async () => {
         const searchCommitsRequestPromise = receiver.payloadReceived(
           ({ url }) => url.endsWith('/api/v2/git/repository/search_commits'),
