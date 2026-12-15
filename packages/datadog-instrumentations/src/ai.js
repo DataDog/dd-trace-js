@@ -178,6 +178,11 @@ tracingChannel('orchestrion:ai:selectTelemetryAttributes').subscribe({
 tracingChannel('orchestrion:ai:includeRuntimeContext').subscribe({
   start (ctx) {
     const options = ctx.arguments[0]
+
+    // Newer v7 builds resolve models in a shared ESM chunk that `require()` does not let us rewrite,
+    // so also wrap an instance passed by the caller here. Instances are only wrapped once.
+    if (options?.model && typeof options.model === 'object') wrapModel(options.model)
+
     const runtimeContext = options?.runtimeContext
     const telemetry = options?.telemetry ?? options?.experimental_telemetry
 

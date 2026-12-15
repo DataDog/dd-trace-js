@@ -868,7 +868,8 @@ declare namespace tracer {
      */
     featureFlags?: {
       /**
-       * Allow boolean true in dd_evaluation_telemetry_opt_out to suppress evaluation events, metrics, and span tags.
+       * Allow boolean true in dd_evaluation_telemetry_opt_out to suppress evaluation events and span tags.
+       * With OpenTelemetry metrics enabled, feature_flag.evaluations still counts opted-out evaluations (root context).
        * Enabling this option does not change exposure events or flag evaluation results.
        * Captured when the provider is constructed.
        * The attribute remains available to targeting rules and exposure reporting.
@@ -995,6 +996,14 @@ declare namespace tracer {
          * Programmatic configuration takes precedence over the environment variables listed above.
          */
         redactionEnabled?: boolean,
+        /**
+         * Whether AI Guard identifies the MCP server of the MCP tool calls it evaluates.
+         * When `false`, MCP tool calls are evaluated as ordinary tool calls.
+         * @default true
+         * @env DD_AI_GUARD_MCP_ENABLED
+         * Programmatic configuration takes precedence over the environment variables listed above.
+         */
+        mcpEnabled?: boolean,
         /**
          * Max size of the content property set in the meta-struct
          * @env DD_AI_GUARD_MAX_CONTENT_SIZE

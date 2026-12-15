@@ -93,12 +93,13 @@ describe('Tracer', () => {
     }
 
     config = {
-      service: 'service',
+      traceId: {},
+      resource: { DD_SERVICE: 'service' },
+      tags: {},
       url: 'http://test:7777',
-      flushInterval: 2000,
+      flush: { DD_TRACE_FLUSH_INTERVAL: 2000 },
       sampleRate: 0.5,
       logger: 'logger',
-      tags: {},
       debug: true,
       experimental: {},
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: false },
@@ -448,7 +449,7 @@ describe('Tracer', () => {
     })
 
     it('should start a span with the trace ID generation configuration', () => {
-      config.traceId128BitGenerationEnabled = true
+      config.traceId.DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED = true
       tracer = new Tracer(config)
       const testSpan = tracer.startSpan('name', fields)
 

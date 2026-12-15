@@ -84,7 +84,7 @@ function encodeQueryValue (value) {
 /**
  * Adds the canonical selection to the rules endpoint query, or reports why it is not sent.
  *
- * @param {URL} endpoint
+ * @param {URL} endpoint HTTP or HTTPS rules endpoint.
  * @param {unknown} option - Raw `featureFlags.flagSelection` value.
  * @returns {URL | undefined} The endpoint with the selection, or undefined when no selection is sent.
  */
@@ -113,7 +113,8 @@ function withFlagSelection (endpoint, option) {
   const query = url.search.slice(1)
   url.search = query ? `${query}&${parameters}` : parameters
 
-  if (Buffer.byteLength(url.href) > MAX_RULES_URL_BYTES) {
+  // Serialized HTTP(S) URLs are ASCII, including percent-encoded query values.
+  if (url.href.length > MAX_RULES_URL_BYTES) {
     reportDropped('too_many_values', URL_LIMIT)
     return
   }

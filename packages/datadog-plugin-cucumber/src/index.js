@@ -55,11 +55,16 @@ const isCucumberWorker = !!getEnvironmentVariable('CUCUMBER_WORKER_ID')
 
 class CucumberPlugin extends CiPlugin {
   static id = 'cucumber'
+  static testManagementModule = 'cucumber'
 
   constructor (...args) {
     super(...args)
 
     this.sourceRoot = process.cwd()
+
+    this.addSub('ci:cucumber:worker:configuration', ({ repositoryRoot, codeOwnersEntries }) => {
+      this._setRepositoryRoot(repositoryRoot, codeOwnersEntries)
+    })
 
     this.addSub('ci:cucumber:session:finish', ({
       status,

@@ -358,16 +358,23 @@ class MochaPlugin extends CiPlugin {
       ))
 
     this.addSub('ci:mocha:worker:configuration', ({
+      codeOwnersEntries,
       libraryConfig,
       repositoryRoot,
       specs,
       testFramework,
       testFrameworkAdapter,
     }) => {
-      this.libraryConfig = libraryConfig
-      this.testFramework = testFramework
-      this.testFrameworkAdapter = testFrameworkAdapter
-      this._setRepositoryRoot(repositoryRoot)
+      if (libraryConfig !== undefined) {
+        this.libraryConfig = libraryConfig
+      }
+      if (testFramework !== undefined) {
+        this.testFramework = testFramework
+      }
+      if (testFrameworkAdapter !== undefined) {
+        this.testFrameworkAdapter = testFrameworkAdapter
+      }
+      this._setRepositoryRoot(repositoryRoot, codeOwnersEntries)
       if (
         testFramework === WEBDRIVERIO_FRAMEWORK &&
         this._tracerConfig.testOptimization.DD_TEST_FAILURE_SCREENSHOTS_ENABLED &&

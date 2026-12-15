@@ -27,9 +27,13 @@ const server = createServer((request, response) => {
 })
 server.listen(0, '127.0.0.1', () => {
   const url = new URL('http://127.0.0.1:' + /** @type {import('node:net').AddressInfo} */ (server.address()).port)
-  const config = /** @type {import('../../../../src/config/config-base')} */ ({ url, debug: mode !== 'disabled' })
+  const config = /** @type {import('../../../../src/config/config-base')} */ ({
+    agent: { DD_TRACE_AGENT_URL: url },
+    debug: mode !== 'disabled',
+    resource: {},
+  })
   if (mode === 'legacy') {
-    const writer = new BaseWriter({ config, endpoint: '/legacy' })
+    const writer = new BaseWriter({ endpoint: '/legacy', agentUrl: url })
     writer.append({ targetingKey: 'targeting-key-canary' })
     writer.destroy()
     return

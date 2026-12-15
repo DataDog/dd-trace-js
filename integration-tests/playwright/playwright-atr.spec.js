@@ -29,7 +29,7 @@ const {
 
 const { PLAYWRIGHT_VERSION, TEST_OPTIMIZATION_NODE_SHARD } = process.env
 
-const { getLatestPlaywrightSpecifier, oldest } = require('./versions')
+const { getLatestPlaywrightSpecifier, latest: latestPlaywrightVersion, oldest } = require('./versions')
 const latest = getLatestPlaywrightSpecifier()
 const versions = [oldest, latest]
 
@@ -373,7 +373,7 @@ versions.forEach((version) => {
         })
       }
 
-      for (const retryMode of ['disabled', 'suite-zero', 'flat-zero']) {
+      for (const retryMode of ['disabled', 'suite-zero', 'flat-zero', 'skipped-sibling']) {
         modernRetryTest(`exports serial tests before session end with ${retryMode} retries`, async (receiver, run) => {
           receiver.setSettings({ flaky_test_retries_enabled: retryMode !== 'disabled' })
           receiver.setInfoResponse({ traceReceived: false })
@@ -387,7 +387,8 @@ versions.forEach((version) => {
               ...getCiVisAgentlessConfig(receiver.port),
               TEST_DIR: './ci-visibility/playwright-serial-no-retries',
               TRACE_RECEIVED_URL: `http://localhost:${receiver.port}/info`,
-              PLAYWRIGHT_SUITE_RETRIES: retryMode === 'suite-zero' ? '0' : '',
+              PLAYWRIGHT_SUITE_RETRIES: retryMode === 'suite-zero' || retryMode === 'skipped-sibling' ? '0' : '',
+              PLAYWRIGHT_SKIPPED_SIBLING_RETRIES: retryMode === 'skipped-sibling' ? '1' : '',
               DD_CIVISIBILITY_FLAKY_RETRY_COUNT: retryMode === 'flat-zero' ? '0' : '1',
               DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: String(retryMode !== 'flat-zero'),
               DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,1,1,1,1',
@@ -398,13 +399,89 @@ versions.forEach((version) => {
             proc, ({ url }) => url === '/api/v2/citestcycle', payloads => {
               const tests = payloads.flatMap(({ payload }) => payload.events)
                 .filter(event => event.type === 'test').map(event => event.content)
-              assert.strictEqual(tests.length, 2)
-              assert.ok(tests.every(test => test.meta[TEST_FINAL_STATUS] === 'pass'))
+              const executedTests = tests.filter(test => test.meta[TEST_STATUS] !== 'skip')
+              assert.strictEqual(executedTests.length, 2)
+              assert.ok(executedTests.every(test => test.meta[TEST_FINAL_STATUS] === 'pass'))
+              if (retryMode === 'skipped-sibling') {
+                const skippedTests = tests.filter(test => test.meta[TEST_STATUS] === 'skip')
+                assert.strictEqual(skippedTests.length, 1)
+              }
             }, collectionOptions)
           const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise, traceReceived])
           assert.strictEqual(exitCode, 0)
         })
       }
+
+      const resolvedSerialVersion = version === 'latest' ? latestPlaywrightVersion : version
+      const serial166Test = satisfies(resolvedSerialVersion, '>=1.66.0') ? modernRetryTest : global.it.skip
+
+      serial166Test('exports serial tests before session end once dynamic ATR is exhausted', async (receiver, run) => {
+        receiver.setSettings({ flaky_test_retries_enabled: true })
+        receiver.setInfoResponse({ traceReceived: false })
+        const traceReceived = receiver.payloadReceived(({ url, payload }) =>
+          url === '/api/v2/citestcycle' && payload.events.some(event =>
+            event.type === 'test' &&
+            event.content.meta[TEST_NAME] === 'exhausted serial exhausted serial test' &&
+            event.content.meta[TEST_FINAL_STATUS] === 'fail'),
+        30000).then(() => receiver.setInfoResponse({ traceReceived: true }))
+        const proc = run('./node_modules/.bin/playwright test -c playwright.config.js --workers=1', {
+          cwd,
+          env: {
+            ...getCiVisAgentlessConfig(receiver.port),
+            TEST_DIR: './ci-visibility/playwright-serial-exhausted-export',
+            TRACE_RECEIVED_URL: `http://localhost:${receiver.port}/info`,
+            DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
+            DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,3,3,3,3',
+            PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+          },
+        })
+        const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+          proc, ({ url }) => url === '/api/v2/citestcycle', payloads => {
+            const tests = payloads.flatMap(({ payload }) => payload.events)
+              .filter(event => event.type === 'test').map(event => event.content)
+            const serialAttempts = tests.filter(
+              test => test.meta[TEST_NAME] === 'exhausted serial exhausted serial test'
+            )
+            assert.strictEqual(serialAttempts.length, 2)
+            assert.strictEqual(serialAttempts.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined).length, 1)
+            assert.strictEqual(serialAttempts.at(-1).meta[TEST_FINAL_STATUS], 'fail')
+          }, collectionOptions)
+        const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise, traceReceived])
+        assert.strictEqual(exitCode, 1)
+      })
+
+      serial166Test('avoids conflicting final statuses when a deferred teardown retry is canceled',
+        async (receiver, run) => {
+          receiver.setSettings({ flaky_test_retries_enabled: true })
+          const config = 'ci-visibility/playwright-serial-canceled-teardown/deferred.config.js'
+          const proc = run(
+            `./node_modules/.bin/playwright test -c ${config}`,
+            {
+              cwd,
+              env: {
+                ...getCiVisAgentlessConfig(receiver.port),
+                DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'false',
+                DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '1',
+                PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+              },
+            }
+          )
+          const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+            proc, ({ url }) => url === '/api/v2/citestcycle', payloads => {
+              const tests = payloads.flatMap(({ payload }) => payload.events)
+                .filter(event => event.type === 'test').map(event => event.content)
+              const teardownAttempts = tests.filter(
+                test => test.meta[TEST_NAME] === 'canceled teardown teardown owner'
+              )
+              const finalTeardown = teardownAttempts.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined)
+              assert.strictEqual(teardownAttempts.length, 1)
+              assert.strictEqual(finalTeardown.length, 1)
+              assert.strictEqual(finalTeardown[0].meta[TEST_STATUS], 'fail')
+              assert.strictEqual(finalTeardown[0].meta[TEST_FINAL_STATUS], 'fail')
+            }, collectionOptions)
+          const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
+          assert.strictEqual(exitCode, 1)
+        })
 
       for (const dynamic of [false, true]) {
         for (const maxFailures of [0, 1, 2]) {
@@ -441,20 +518,44 @@ versions.forEach((version) => {
         }
       }
 
-      for (const [scenario, counts, finalStatuses, args] of [
-        ['different-budgets', [2, 4], ['pass', 'fail'], ''],
-        ['earlier-fails-on-retry', [2, 3], ['fail', 'fail'], ''],
+      const resolvedVersion = version === 'latest' ? latestPlaywrightVersion : version
+      // Playwright 1.66+ syncs every test in a failing serial suite to the failing test's retry limit.
+      const syncsSerialRetries = satisfies(resolvedVersion, '>=1.66.0')
+      const serialScenarios = [
+        ['different-budgets', syncsSerialRetries ? [4, 4] : [2, 4], ['pass', 'fail'], ''],
+        ['earlier-fails-on-retry', syncsSerialRetries ? [2, 1] : [2, 3], ['fail', 'fail'], ''],
         ['later-recovers', [2, 2], ['pass', 'pass'], ''],
         ['all-pass', [1, 1], ['pass', 'pass'], ''],
         // Playwright 1.38 counts failed attempts before retries when enforcing maxFailures.
-        ['fail-fast', version === oldest ? [1, 1] : [2, 4], ['pass', 'fail'], '--max-failures=1'],
+        [
+          'fail-fast',
+          version === oldest ? [1, 1] : syncsSerialRetries ? [4, 4] : [2, 4],
+          ['pass', 'fail'],
+          '--max-failures=1',
+        ],
         ['native-retries', [2, 2], ['pass', 'fail'], '--retries=1'],
-        ['two-projects', [2, 4], ['pass', 'fail'], ''],
-        ['screenshots', [2, 4], ['pass', 'fail'], ''],
-      ]) {
+        ['two-projects', syncsSerialRetries ? [4, 4] : [2, 4], ['pass', 'fail'], ''],
+        ['screenshots', syncsSerialRetries ? [4, 4] : [2, 4], ['pass', 'fail'], ''],
+      ]
+      if (syncsSerialRetries) {
+        serialScenarios.push(['zero-earlier-budget', [3, 3], ['pass', 'fail'], ''])
+        serialScenarios.push(['earlier-recovers-later-extends', [3, 2], ['pass', 'fail'], ''])
+        serialScenarios.push(['nested-zero-prerequisite', [2, 2], ['pass', 'fail'], ''])
+        serialScenarios.push(['skipped-prerequisite', [2, 2], ['skip', 'fail'], ''])
+        serialScenarios.push(['skipped-teardown-owner', [2, 1], ['pass', 'skip'], ''])
+      }
+      for (const [scenario, counts, finalStatuses, args] of serialScenarios) {
         modernRetryTest(`finalizes serial ATR executions once for ${scenario}`, async (receiver, run) => {
           if (scenario === 'screenshots') receiver.setMediaResponseDelay(1500)
-          receiver.setSettings({ flaky_test_retries_enabled: true })
+          receiver.setSettings({
+            flaky_test_retries_enabled: scenario !== 'skipped-teardown-owner',
+            ...(scenario === 'zero-earlier-budget' && {
+              early_flake_detection: {
+                enabled: false,
+                slow_test_retries: { '5s': 0, '10s': 2, '30s': 2, '5m': 2 },
+              },
+            }),
+          })
           let output = ''
           const proc = run(`./node_modules/.bin/playwright test -c playwright.config.js ${args}`, {
             cwd,
@@ -462,7 +563,14 @@ versions.forEach((version) => {
               ...getCiVisAgentlessConfig(receiver.port),
               TEST_DIR: './ci-visibility/playwright-dynamic-atr-serial',
               DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
-              DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,3,3,3,3',
+              ...(scenario !== 'zero-earlier-budget' && {
+                DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS:
+                  scenario === 'earlier-recovers-later-extends' ||
+                  scenario === 'nested-zero-prerequisite' ||
+                  scenario === 'skipped-prerequisite'
+                    ? '1,1,1,1,1'
+                    : '1,3,3,3,3',
+              }),
               PLAYWRIGHT_SERIAL_SCENARIO: scenario,
               PLAYWRIGHT_OUTPUT_DIR: `./test-results-serial-atr-${scenario}`,
               ADD_DUPLICATE_PLAYWRIGHT_PROJECT: scenario === 'two-projects' ? '1' : '',
@@ -480,9 +588,20 @@ versions.forEach((version) => {
               assert.ok(tests.every(test => test.meta['_dd.playwright.defer_final_status'] === undefined))
               for (const project of projects) {
                 for (const [index, name] of ['earlier short test', 'later slow test'].entries()) {
-                  const attempts = tests.filter(test => test.meta[TEST_NAME] === `different budgets ${name}` &&
+                  let testName = `different budgets ${name}`
+                  if (index === 0 && (scenario === 'nested-zero-prerequisite' ||
+                    scenario === 'skipped-prerequisite' ||
+                    scenario === 'skipped-teardown-owner')) {
+                    testName = `different budgets explicit zero retries ${name}`
+                  } else if (index === 1 && scenario === 'skipped-teardown-owner') {
+                    testName = `different budgets retryable skipped teardown ${name}`
+                  }
+                  const attempts = tests.filter(test => test.meta[TEST_NAME] === testName &&
                     test.meta[TEST_BROWSER_NAME] === project)
-                  const executions = attempts.filter(test => test.meta[TEST_STATUS] !== 'skip')
+                  const isSkippedExpected = finalStatuses[index] === 'skip'
+                  const executions = isSkippedExpected
+                    ? attempts
+                    : attempts.filter(test => test.meta[TEST_STATUS] !== 'skip')
                   assert.strictEqual(executions.length, counts[index], name)
                   const finalExecutions = attempts.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined)
                   assert.strictEqual(finalExecutions.length, 1, name)
@@ -501,7 +620,9 @@ versions.forEach((version) => {
           const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
           // Playwright 1.38 classifies a failure with a skipped retry as flaky, so this run succeeds.
           const isOldSerialFlaky = version === oldest && scenario === 'earlier-fails-on-retry'
-          assert.strictEqual(exitCode, finalStatuses.includes('fail') && !isOldSerialFlaky ? 1 : 0, output)
+          const expectedExitCode =
+            (finalStatuses.includes('fail') || scenario === 'skipped-teardown-owner') && !isOldSerialFlaky ? 1 : 0
+          assert.strictEqual(exitCode, expectedExitCode, output)
         })
       }
 
@@ -759,6 +880,86 @@ versions.forEach((version) => {
           assert.strictEqual(exitCode, outcome === 'fails' ? 0 : 1)
         })
       }
+
+      // Playwright added conditional retry entries in 1.66.
+      const resolvedRetryVersion = version === 'latest' ? latestPlaywrightVersion : version
+      const conditionalRetryTest = satisfies(resolvedRetryVersion, '>=1.66.0') ? it : global.it.skip
+      conditionalRetryTest('respects conditional suite retries without ATR interference', async (receiver, run) => {
+        receiver.setSettings({ flaky_test_retries_enabled: true })
+        const proc = run('./node_modules/.bin/playwright test -c playwright.config.js', {
+          cwd,
+          env: {
+            ...getCiVisAgentlessConfig(receiver.port),
+            TEST_DIR: './ci-visibility/playwright-conditional-retries',
+            DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '2',
+            PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+          },
+        })
+        const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+          proc, ({ url }) => url === '/api/v2/citestcycle', payloads => {
+            const tests = payloads.flatMap(({ payload }) => payload.events)
+              .filter(event => event.type === 'test').map(event => event.content)
+            const matching = tests.filter(test => test.meta[TEST_NAME] === 'conditional retries retries matching error')
+            const nonMatching = tests.filter(
+              test => test.meta[TEST_NAME] === 'conditional retries does not retry non-matching error'
+            )
+            const stickyMatching = tests.filter(
+              test => test.meta[TEST_NAME] === 'sticky conditional retries retries sticky matching error'
+            )
+
+            assert.strictEqual(matching.length, 3)
+            assert.strictEqual(matching[0].meta[TEST_RETRY_REASON], undefined)
+            assert.ok(matching.slice(1).every(test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.ext))
+            assert.strictEqual(matching.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined).length, 1)
+            assert.strictEqual(matching.at(-1).meta[TEST_FINAL_STATUS], 'fail')
+            assert.strictEqual(matching.at(-1).meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
+
+            assert.strictEqual(nonMatching.length, 1)
+            assert.strictEqual(nonMatching[0].meta[TEST_RETRY_REASON], undefined)
+            assert.strictEqual(nonMatching[0].meta[TEST_FINAL_STATUS], 'fail')
+            assert.strictEqual(nonMatching[0].meta[TEST_HAS_FAILED_ALL_RETRIES], undefined)
+
+            // A sticky regex matches on attempt 0 (advancing lastIndex inside Playwright) and fails on attempt 1.
+            assert.strictEqual(stickyMatching.length, 2)
+            assert.strictEqual(stickyMatching[0].meta[TEST_RETRY_REASON], undefined)
+            assert.strictEqual(stickyMatching[1].meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.ext)
+            assert.strictEqual(stickyMatching.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined).length, 1)
+            assert.strictEqual(stickyMatching.at(-1).meta[TEST_FINAL_STATUS], 'fail')
+            assert.strictEqual(stickyMatching.at(-1).meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
+          }, collectionOptions)
+        const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
+        assert.strictEqual(exitCode, 1)
+      })
+
+      conditionalRetryTest('preserves shared sticky regex state across project retry rules', async (receiver, run) => {
+        receiver.setSettings({ flaky_test_retries_enabled: true })
+        const proc = run(
+          './node_modules/.bin/playwright test -c ci-visibility/playwright-conditional-retries/shared-sticky.config.js',
+          {
+            cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '2',
+              PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir(),
+            },
+          }
+        )
+        const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+          proc, ({ url }) => url === '/api/v2/citestcycle', payloads => {
+            const tests = payloads.flatMap(({ payload }) => payload.events)
+              .filter(event => event.type === 'test').map(event => event.content)
+
+            // The first rule matches and advances the shared sticky regex, so the second rule does not match.
+            assert.strictEqual(tests.length, 2)
+            assert.strictEqual(tests[0].meta[TEST_RETRY_REASON], undefined)
+            assert.strictEqual(tests[1].meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.ext)
+            assert.strictEqual(tests.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined).length, 1)
+            assert.strictEqual(tests[1].meta[TEST_FINAL_STATUS], 'fail')
+            assert.strictEqual(tests[1].meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
+          }, collectionOptions)
+        const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
+        assert.strictEqual(exitCode, 1)
+      })
 
       // Playwright added the non-retriable snapshot marker in 1.43.
       const snapshotTest = satisfies(version, '>=1.43.0') || version === 'latest' ? it : global.it.skip

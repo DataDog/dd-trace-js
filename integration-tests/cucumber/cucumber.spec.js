@@ -1725,6 +1725,7 @@ describe(`cucumber@${version} commonJS`, () => {
 
         childProcess.on('exit', exitCode => {
           testAssertionsPromise.then(() => {
+            assert.deepStrictEqual(receiver.getTestManagementRequestModules(), isDisabling ? ['cucumber'] : [])
             if (isDisabling) {
               assert.doesNotMatch(stdout, /I am running/)
               assert.match(stdout, /Disabled: \d+ tests? skipped\./)

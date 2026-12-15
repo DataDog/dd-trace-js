@@ -5507,6 +5507,7 @@ describe('webdriverio instrumentation', () => {
       assert.strictEqual(request.testFramework, 'webdriverio')
       assert.strictEqual(request.disableTestImpactAnalysis, true)
       request.onDone({
+        codeOwnersEntries: [{ pattern: '*.spec.js', owners: ['@datadog-dd-trace-js'] }],
         isTestDynamicInstrumentationEnabled: true,
         libraryConfig: {
           dynamicAtrBuckets: [1, 2, 3, 4, 5],
@@ -5661,6 +5662,7 @@ describe('webdriverio instrumentation', () => {
       assert.strictEqual(secondWorker.sentMessages[0].content.configuration.isDynamicAtrEnabled, true)
       assert.deepStrictEqual(secondWorker.sentMessages[0].content.configuration.dynamicAtrBuckets, [1, 2, 3, 4, 5])
       assert.deepStrictEqual(firstWorker.sentMessages[0].content.configuration, {
+        codeOwnersEntries: [{ pattern: '*.spec.js', owners: ['@datadog-dd-trace-js'] }],
         dynamicAtrBuckets: [1, 2, 3, 4, 5],
         earlyFlakeDetectionFaultyThreshold: 30,
         earlyFlakeDetectionRetryPolicy: createEfdRetryPolicy({ '5s': 5 }),

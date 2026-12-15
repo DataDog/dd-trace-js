@@ -243,8 +243,12 @@ const enabled = await OpenFeature.getClient().getBooleanValue('checkout', false,
 ```
 
 The option defaults to `false`. The provider captures it at construction.
-Only boolean `true` in the merged `dd_evaluation_telemetry_opt_out` context attribute suppresses new evaluation EVP events,
-OpenTelemetry evaluation metrics, and automatic flag span tags. Strings, numbers, null, missing attributes, and false keep existing behavior.
+Only boolean `true` in the merged `dd_evaluation_telemetry_opt_out` context attribute suppresses new evaluation EVP events
+and automatic flag span tags. When OpenTelemetry metrics are enabled (`DD_METRICS_OTEL_ENABLED`), the aggregate
+`feature_flag.evaluations` metric still counts opted-out evaluations. The hook passes flag and result attributes to the
+counter, not the subject's evaluation context. For opted-out evaluations, it passes the root OpenTelemetry context
+(`ROOT_CONTEXT`); otherwise, it omits the context argument.
+Strings, numbers, null, missing attributes, and false keep existing behavior.
 You can also enable per-subject opt-out with `DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED=true`.
 Explicit configuration takes precedence over this environment variable, including `false`.
 This enables the context parameter; it does not disable evaluation telemetry globally.
@@ -409,6 +413,54 @@ affected.
 <h5 id="microgateway-core"></h5>
 <h5 id="mocha"></h5>
 <h5 id="modelcontextprotocol-sdk"></h5>
+
+With LLM Observability enabled, MCP server enrichment is on by default
+(`DD_MCP_ENRICHMENT_ENABLED=true`). The tracer adds `_dd_telemetry` to
+model-callable tools when it can safely extend the input schema and the tool
+does not declare that argument. For custom handlers and SDK 2 JSON schemas
+that allow arbitrary additional properties, clients must send the listed
+`_dd_injected` value inside `_dd_telemetry`. The tracer reserves this marked
+format for enrichment and passes unmarked values through
+in those cases. The tracer serves input schemas that reference their own root
+as written so nested arguments keep their original requirements.
+With intent capture enabled, the argument requires `intent`. Session capture
+can add `conversation_id`. The tracer removes its argument before the tool runs
+and records intent during default span processing.
+The tracer omits the intent field when you register a user span processor.
+
+The tool span gets a session ID from the first of these sources:
+
+1. A session ID that the span already has.
+2. The client's own conversation ID in `params._meta`, for ChatGPT, Codex,
+    VS Code, Claude, and Cursor (`client_metadata`). Their results are not
+    changed, and ChatGPT and Codex, which send it on every call, get no
+    `conversation_id` argument.
+3. The `mcp-session-id` of a stateful transport (`transport`). Its tool lists
+    get no `conversation_id` argument, and its results are not changed.
+4. Otherwise, the tracer uses a valid `conversation_id` that the agent sends back
+    (`echoed`). The tracer can generate a new ID (`generated`) for a call with
+    no valid ID. Custom handlers require the marked argument. If the latest
+    tracked list omitted the conversation argument or required the marker,
+    generation requires tracer telemetry in the call. The result gives the new
+    ID to the agent in an extra text block. For an object output schema, it can
+    also include the ID in `structuredContent` when the server has advertised
+    the field or a live SDK output schema supports the client's structured
+    marker. Once a server or endpoint serves an output schema without the field,
+    the tracer uses text for new IDs for that tool. The tracer tracks up to
+    1,024 stateless HTTP URLs. Each server or endpoint can track 1,024 tool
+    names for the conversation argument and 1,024 for structured output.
+
+The `mcp_session_source` tag names the source.
+
+Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn enrichment off, or
+`DD_MCP_CAPTURE_INTENT=false` to keep sessions without intent capture. With
+enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument
+that it owns if a client kept it from an earlier `tools/list`.
+
+Refresh your clients' tool lists after upgrading so they use the current
+`_dd_telemetry` format. Clients that keep the older `telemetry` argument can
+send it to tools whose schemas reject it.
+
 <h5 id="moleculer"></h5>
 <h5 id="mongodb-core"></h5>
 <h5 id="mongoose"></h5>
@@ -770,6 +822,17 @@ tracer.trace('checkout', span => {
 
 If the exception leaves the traced callback, `tracer.trace()` records it as a span error automatically.
 
+Set the `error` tag to `false` to keep the automatic exception metadata without marking that span as failed:
+
+```javascript
+return tracer.trace('checkout', span => {
+  span.setTag('error', false)
+  return authorizePayment()
+})
+```
+
+This changes only that span. The exception still leaves the traced callback.
+
 <h3 id="tracer-wrap">tracer.wrap(name[, options], fn)</h3>
 
 This method works very similarly to `tracer.trace()` except it wraps a function so that `tracer.trace()` is called automatically every time the function is called. This makes it easier to patch entire functions that have already been defined, or that are returned from code that cannot be edited easily.
@@ -1107,6 +1170,11 @@ Videos are limited to 1280×720 pixels and use two frames per second. Temporary 
 removed after completion. Raw frames share a 200 MiB budget per WDIO worker across capturing, encoding, and
 uploading attempts, released after file cleanup, with a limit of 16 megapixels per screenshot. Capture,
 encoding, or upload failures do not fail the test run.
+
+Set `DD_CIVISIBILITY_CODE_COVERAGE_ENABLED=false` to turn off the code coverage that Test Impact Analysis
+collects and sends to Datadog, even when the Test Optimization settings in Datadog enable it. The default is
+`true`, in which case those settings decide. Disabling it does not disable Test Impact Analysis test skipping,
+and code coverage reports are still uploaded when report upload is enabled.
 
 Set `DD_CODE_COVERAGE_FLAGS` to a comma-separated list of flags to attach to uploaded code coverage
 reports. Whitespace around each flag is removed and empty entries are ignored. Up to 32 flags are

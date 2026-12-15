@@ -2,6 +2,7 @@
 
 const { DsmPathwayCodec, PATHWAY_FIELD_BYTES } = require('../../../dd-trace/src/datastreams')
 const log = require('../../../dd-trace/src/log')
+const { exceedsUtf8ByteLimit } = require('../../../dd-trace/src/util')
 const BaseAwsSdkPlugin = require('../base')
 
 const DEFAULT_EVENT_BUS = 'default'
@@ -52,7 +53,7 @@ function dsmPayloadSize (entry) {
  *
  * @param {PutEventsRequestEntry} entry
  * @param {string} [detail] overrides `entry.Detail`, used to size the entry as
- *   it would be sent with the injected `_datadog` context
+ *   it would be sent with the injected `_datadog` context. Pass an empty string to exclude `Detail`.
  * @see https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-putevents.html
  */
 function putEventEntrySize (entry, detail) {
@@ -124,11 +125,18 @@ class EventBridge extends BaseAwsSdkPlugin {
       if (typeof entry?.Detail !== 'string') return
       const detail = injectDetail(entry.Detail, traceCarrier)
       if (detail === undefined) return
-      let requestSize = putEventEntrySize(entry, detail)
-      for (let i = 1; requestSize < MAX_PUT_EVENTS_BYTES && i < entries.length; i++) {
-        requestSize += putEventEntrySize(entries[i])
+      let tooLarge
+      if (entries.length === 1) {
+        const maxDetailBytes = MAX_PUT_EVENTS_BYTES - 1 - putEventEntrySize(entry, '')
+        tooLarge = exceedsUtf8ByteLimit(detail, maxDetailBytes)
+      } else {
+        let requestSize = putEventEntrySize(entry, detail)
+        for (let i = 1; requestSize < MAX_PUT_EVENTS_BYTES && i < entries.length; i++) {
+          requestSize += putEventEntrySize(entries[i])
+        }
+        tooLarge = requestSize >= MAX_PUT_EVENTS_BYTES
       }
-      if (requestSize >= MAX_PUT_EVENTS_BYTES) {
+      if (tooLarge) {
         log.info('Payload size too large to pass context')
         return
       }

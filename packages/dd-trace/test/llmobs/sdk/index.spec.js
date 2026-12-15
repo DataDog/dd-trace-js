@@ -280,7 +280,7 @@ describe('sdk', () => {
       const config = getConfigFresh({})
       config.DD_API_KEY = 'api-key'
       config.DD_APP_KEY = 'app-key'
-      config.service = 'service'
+      config.resource.DD_SERVICE = 'service'
       const llmobsModule = {
         enable: sinon.stub(),
         disable () {},
@@ -360,7 +360,7 @@ describe('sdk', () => {
       })
       config.DD_API_KEY = 'api-key'
       config.DD_APP_KEY = 'app-key'
-      config.service = 'service'
+      config.resource.DD_SERVICE = 'service'
 
       const enabledLLMObs = new LLMObsSDK(tracer._tracer, llmobsModule, config)
 
@@ -3415,18 +3415,32 @@ describe('sdk', () => {
       assert.ok(!tags.includes('_dd.p.llmobs_pagent_name'), tags)
     })
 
-    it('skips an unsafe agent name but still propagates the id', () => {
-      const carrier = { 'x-datadog-tags': '' }
-      let agentId
-      llmobs.trace({ kind: 'agent', name: 'Researcher, v2' }, span => {
-        agentId = span.context().toSpanId()
-        tracer.inject(span, 'text_map', carrier)
-      })
+    for (const [description, name] of [
+      ['an agent name containing a comma', 'Researcher, v2'],
+      ['a numeric agent name', 42],
+      ['a boolean agent name', true],
+      ['an object agent name', {}],
+    ]) {
+      it(`skips ${description} and still propagates the agent id`, () => {
+        const agentCarrier = { 'x-datadog-tags': '' }
+        const toolCarrier = { 'x-datadog-tags': '' }
+        let agentId
+        llmobs.trace({ kind: 'agent', name }, span => {
+          agentId = span.context().toSpanId()
+          tracer.inject(span, 'text_map', agentCarrier)
+          llmobs.trace({ kind: 'tool', name: 'my_tool' }, toolSpan => {
+            tracer.inject(toolSpan, 'text_map', toolCarrier)
+          })
+        })
 
-      const tags = carrier['x-datadog-tags']
-      assert.ok(tags.includes(`_dd.p.llmobs_pagent_span_id=${agentId}`), tags)
-      assert.ok(!tags.includes('_dd.p.llmobs_pagent_name'), tags)
-    })
+        for (const carrier of [agentCarrier, toolCarrier]) {
+          const tags = carrier['x-datadog-tags']
+          assert.ok(tags.includes(`_dd.p.llmobs_pagent_span_id=${agentId}`), tags)
+          assert.ok(tags.includes('_dd.p.llmobs_ml_app=mlApp'), tags)
+          assert.ok(!tags.includes('_dd.p.llmobs_pagent_name'), tags)
+        }
+      })
+    }
 
     it('propagates an agent name containing "=" (legal in tagset values)', () => {
       const carrier = { 'x-datadog-tags': '' }

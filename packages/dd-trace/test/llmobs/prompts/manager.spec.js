@@ -59,7 +59,7 @@ function makeConfig (overrides = {}) {
     DD_LLMOBS_PROMPTS_FILE_CACHE_ENABLED: false,
     DD_LLMOBS_PROMPTS_TIMEOUT: 5,
     env: undefined,
-    site: 'datadoghq.com',
+    agent: { DD_SITE: 'datadoghq.com' },
     ...overrides,
   }
 }
@@ -140,7 +140,10 @@ describe('PromptManager', () => {
   })
 
   it('rejects DD_SITE values containing URL authority delimiters', async () => {
-    const manager = new PromptManager(makeConfig({ site: 'datadoghq.com@collector.example' }), () => provider)
+    const manager = new PromptManager(
+      makeConfig({ agent: { DD_SITE: 'datadoghq.com@collector.example' } }),
+      () => provider
+    )
     await assert.rejects(manager.getPrompt('greeting'), {
       name: 'PromptAuthError',
       status: 0,
