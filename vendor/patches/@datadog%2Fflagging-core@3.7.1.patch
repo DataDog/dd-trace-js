@@ -1,0 +1,20 @@
+diff --git a/cjs/configuration/prepared-activation.js b/cjs/configuration/prepared-activation.js
+index 8c4d353a144b351d0223fdc7b185ce199acfab48..c6954c7450f78186b2ea52bd602f4a5ebdee714a 100644
+--- a/cjs/configuration/prepared-activation.js
++++ b/cjs/configuration/prepared-activation.js
+@@ -18,11 +18,15 @@ function prepareAllocations(allocations, activationFor) {
+     return { valid, allocations: prepared };
+ }
+ const jsonActivations = new WeakMap();
++const preparedConfigurations = new WeakSet();
+ /**
+  * Prepare a received JSON configuration. Configurations are snapshots: replace changed
+  * flags instead of mutating them after preparation. Nothing is added to the wire data.
+  */
+ function prepareUniversalFlagConfiguration(configuration) {
++    if (preparedConfigurations.has(configuration))
++        return configuration;
++    preparedConfigurations.add(configuration);
+     // Parsed UFC uses own data properties. Inspect descriptors so preparation does not
+     // execute accessors on malformed or instrumented objects before evaluation.
+     const flagsDescriptor = Object.getOwnPropertyDescriptor(configuration, 'flags');
