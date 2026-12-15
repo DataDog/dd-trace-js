@@ -1,8 +1,8 @@
 diff --git a/cjs/configuration/prepared-activation.js b/cjs/configuration/prepared-activation.js
-index 8c4d353a144b351d0223fdc7b185ce199acfab48..c6954c7450f78186b2ea52bd602f4a5ebdee714a 100644
+index 8c4d353a144b351d0223fdc7b185ce199acfab48..ad0bd4066a02ffc73cfbd4f21338e1783bb2072f 100644
 --- a/cjs/configuration/prepared-activation.js
 +++ b/cjs/configuration/prepared-activation.js
-@@ -18,11 +18,15 @@ function prepareAllocations(allocations, activationFor) {
+@@ -18,11 +18,14 @@ function prepareAllocations(allocations, activationFor) {
      return { valid, allocations: prepared };
  }
  const jsonActivations = new WeakMap();
@@ -14,7 +14,14 @@ index 8c4d353a144b351d0223fdc7b185ce199acfab48..c6954c7450f78186b2ea52bd602f4a5e
  function prepareUniversalFlagConfiguration(configuration) {
 +    if (preparedConfigurations.has(configuration))
 +        return configuration;
-+    preparedConfigurations.add(configuration);
      // Parsed UFC uses own data properties. Inspect descriptors so preparation does not
      // execute accessors on malformed or instrumented objects before evaluation.
      const flagsDescriptor = Object.getOwnPropertyDescriptor(configuration, 'flags');
+@@ -48,6 +51,7 @@ function prepareUniversalFlagConfiguration(configuration) {
+             }
+         }
+     }
++    preparedConfigurations.add(configuration);
+     return configuration;
+ }
+ /** Raw low-level callers retain one-time preparation; providers prepare eagerly on receipt. */
