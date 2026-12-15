@@ -25,7 +25,7 @@ Use this development path to test unreleased building blocks through the tracer'
 It does not change dependency pins or lockfiles. Do not publish an artifact built this way.
 
 1. Build `@datadog/flagging-core` and `@datadog/openfeature-node-server` in an `openfeature-js-client` checkout,
-   following that repository's build instructions.
+    following that repository's build instructions.
 2. Install this repository's locked root and vendor dependencies with its pinned Bun version.
 3. Build the candidate bundles:
 
