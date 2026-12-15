@@ -1330,7 +1330,7 @@ describe('Telemetry dependency metadata', () => {
       },
       hostname: 'localhost',
       port: 0,
-      service: 'test service',
+      resource: { DD_SERVICE: 'test service' },
       version: '1.2.3-beta4',
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
