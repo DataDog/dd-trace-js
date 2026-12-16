@@ -19,8 +19,9 @@ function rewriteLoadResult (result, url, context) {
   if (!target) return result
 
   rewrite ??= require('./index').rewrite
-  result.source = rewrite(result.source, url, format, target)
-  return result
+  const original = result.source
+  const source = rewrite(original, url, format, target)
+  return source === original ? result : { ...result, source }
 }
 
 module.exports = rewriteLoadResult

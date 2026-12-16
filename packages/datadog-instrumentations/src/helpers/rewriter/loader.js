@@ -14,7 +14,7 @@ exports.onFirstRequireEsm = function (register) {
 
 shimmer.wrap(Module.prototype, '_compile', compile => function (content, filename, format) {
   // The entry point is already loaded, but Node hasn't linked its ESM dependencies yet.
-  if (format === 'module' && onFirstRequireEsm) {
+  if (onFirstRequireEsm && (format === 'module' || format === 'module-typescript')) {
     const register = onFirstRequireEsm
     onFirstRequireEsm = undefined
     try {

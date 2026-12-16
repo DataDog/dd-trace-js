@@ -181,6 +181,8 @@ describe('loader hook', () => {
 
     for (const [scenario, mode] of [
       ['rewrites dependencies of a required ESM entry point', 'require-first'],
+      ['rewrites JavaScript dependencies of a required TypeScript ESM entry point', 'typescript'],
+      ['rewrites dependencies when another loader freezes the load result', 'frozen'],
       ['rewrites direct targets once when Node also calls _compile', 'direct'],
       ['instruments import() before require() with the explicit loader', 'explicit-import-first'],
       ['works with programmatic init', 'programmatic'],
@@ -376,6 +378,9 @@ describe('loader hook', () => {
     }))
     writeFileSync(join(packageDirectory, 'index.mjs'), `export { Queue } from './${target}'\n`)
     writeFileSync(fixturePath, 'export class Queue { async add () { return "added" } }\n')
+    if (mode === 'typescript') {
+      writeFileSync(join(temporaryDirectory, 'entry.mts'), 'export type ID = number\nexport { Queue } from "bullmq"\n')
+    }
 
     const main = join(temporaryDirectory, 'main.cjs')
     const init = join(repositoryRoot, 'init.js')
@@ -389,6 +394,14 @@ describe('loader hook', () => {
       if (mode === 'electron') Object.defineProperty(process.versions, 'electron', { value: '40.10.6' })
       if (${programmaticInit}) require(${JSON.stringify(repositoryRoot)}).init()
       if (mode === 'async') register(${JSON.stringify(loaderHookUrl)}, pathToFileURL(__filename))
+      if (mode === 'frozen') {
+        require('node:module').registerHooks({
+          load (url, context, nextLoad) {
+            const result = nextLoad(url, context)
+            return result.format === 'module' ? Object.freeze(result) : result
+          }
+        })
+      }
 
       const loadedBeforeTarget = require.cache[require.resolve(${JSON.stringify(transformer)})] !== undefined
       let starts = 0
@@ -402,8 +415,9 @@ describe('loader hook', () => {
         const assert = require('node:assert/strict')
         if (globalThis.registrations !== undefined) assert.equal(globalThis.registrations, 0)
         const importFirst = mode === 'explicit-import-first'
-        const first = importFirst ? await import('bullmq') : require('bullmq')
-        const second = importFirst ? require('bullmq') : await import('bullmq')
+        const specifier = mode === 'typescript' ? './entry.mts' : 'bullmq'
+        const first = importFirst ? await import(specifier) : require(specifier)
+        const second = importFirst ? require(specifier) : await import(specifier)
         if (globalThis.registrations !== undefined) assert.equal(globalThis.registrations, 1)
         const results = [await new first.Queue().add(), await new second.Queue().add()]
         console.log(JSON.stringify({
