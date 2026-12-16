@@ -763,7 +763,7 @@ describe('OTLP span metrics service entries', () => {
 
   it('retains the service of a discarded parent when the trace is later kept', () => {
     config.flush.DD_TRACE_PARTIAL_FLUSH_MIN_SPANS = 1
-    tracer._prioritySampler.configure(config.env, {
+    tracer._prioritySampler.configure(config.resource.DD_ENV, {
       DD_TRACE_SAMPLING_RULES: [{ sampleRate: 0, discard: true }],
     })
     const root = tracer.startSpan('root')

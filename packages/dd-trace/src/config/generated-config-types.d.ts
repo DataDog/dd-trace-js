@@ -446,7 +446,6 @@ export interface GeneratedConfig {
     DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: string[];
     DD_DYNAMIC_INSTRUMENTATION_UPLOAD_INTERVAL_SECONDS: number;
   };
-  env: string | undefined;
   featureFlags: {
     DD_EXPERIMENTAL_FLAGGING_PROVIDER_ENABLED: boolean;
     DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: number;
@@ -572,9 +571,11 @@ export interface GeneratedConfig {
     DD_REMOTE_CONFIGURATION_ENABLED: boolean;
     pollInterval: number;
   };
-  reportHostname: boolean;
   resource: {
+    DD_ENV: string | undefined;
     DD_SERVICE: string;
+    DD_TAGS: Record<string, string>;
+    DD_VERSION: string | undefined;
   };
   rum: {
     DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: boolean;
@@ -596,7 +597,6 @@ export interface GeneratedConfig {
   stats: {
     DD_TRACE_STATS_COMPUTATION_ENABLED: boolean;
   };
-  tags: Record<string, string>;
   telemetry: {
     DD_INSTRUMENTATION_TELEMETRY_ENABLED: boolean;
     DD_TELEMETRY_DEBUG: boolean;
@@ -653,12 +653,12 @@ export interface GeneratedConfig {
     DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: boolean;
     DD_TRACE_PEER_SERVICE_MAPPING: Record<string, string>;
     DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED: boolean;
+    DD_TRACE_REPORT_HOSTNAME: boolean;
     DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: "v0" | "v1";
     DD_TRACE_WEBSOCKET_MESSAGES_ENABLED: boolean;
     DD_TRACE_WEBSOCKET_MESSAGES_INHERIT_SAMPLING: boolean;
     DD_TRACE_WEBSOCKET_MESSAGES_SEPARATE_TRACES: boolean;
   };
-  version: string | undefined;
   vertexai: {
     DD_VERTEXAI_SPAN_CHAR_LIMIT: number;
     DD_VERTEXAI_SPAN_PROMPT_COMPLETION_SAMPLE_RATE: number;

@@ -40,6 +40,7 @@ let lastFormatted
 const exporter = { export (formatted) { exported += formatted.length; lastFormatted = formatted } }
 const prioritySampler = new PrioritySampler()
 const flushMinSpans = 100
+const tags = {}
 const config = {
   agent: {},
   // Benchmark CI runs this fixture against the baseline processor too.
@@ -50,6 +51,8 @@ const config = {
   },
   tracing: {},
   apmTracingEnabled: true,
+  tags,
+  resource: { DD_TAGS: tags },
   appsec: {},
 }
 const sp = new SpanProcessor(exporter, prioritySampler, config)
