@@ -1,7 +1,7 @@
 'use strict'
 
 const { storage } = require('../../../datadog-core')
-const { createLegacyScope } = require('../../../datadog-core/src/legacy-scope')
+const { createLegacyScope, getLegacyMetadata, getStoreView } = require('../../../datadog-core/src/legacy-scope')
 const analyticsSampler = require('../analytics_sampler')
 const { COMPONENT, SVC_SRC_KEY } = require('../constants')
 const { INTEGRATION_SERVICE } = require('../service-naming/source-resolver')
@@ -232,7 +232,7 @@ class TracingPlugin extends Plugin {
       serviceSource = service ? 'opt.plugin' : undefined
     }
 
-    const store = childOf !== undefined && enterOrCtx === false ? undefined : legacyStorage.getStore()
+    const store = childOf !== undefined && enterOrCtx === false ? undefined : legacyStorage.getActivation()
     if (store && childOf === undefined) {
       childOf = /** @type {import('../opentracing/span') | undefined} */ (store.span)
     }
@@ -269,10 +269,13 @@ class TracingPlugin extends Plugin {
 
     // TODO: Remove this after migration to TracingChannel is done.
     if (enterOrCtx === true) {
-      legacyStorage.enterWith(store === undefined ? createLegacyScope(undefined, span) : { ...store, span })
+      const currentStore = store === undefined
+        ? createLegacyScope(undefined, span)
+        : { ...getLegacyMetadata(store), span }
+      legacyStorage.enterWith(currentStore)
     } else if (enterOrCtx) {
-      enterOrCtx.parentStore = store
-      enterOrCtx.currentStore = { ...store, span }
+      enterOrCtx.parentStore = getStoreView(store)
+      enterOrCtx.currentStore = { ...getLegacyMetadata(store), span }
     }
 
     return span

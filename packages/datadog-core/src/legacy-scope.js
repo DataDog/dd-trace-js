@@ -2,6 +2,7 @@
 
 const capture = Symbol('legacy scope capture')
 const activation = Symbol('legacy scope activation')
+const metadataKey = Symbol('legacy scope metadata')
 
 /** @typedef {Record<string | symbol, unknown>} LegacyStore */
 /**
@@ -17,7 +18,7 @@ class Capture {
     this.#metadata = metadata
   }
 
-  getMetadata () {
+  get [metadataKey] () {
     return this.#metadata
   }
 }
@@ -28,6 +29,10 @@ class SpanOnlyScope {
   /** @param {object | null | undefined} span */
   constructor (span) {
     this.span = span
+  }
+
+  get [metadataKey] () {
+    return this
   }
 }
 
@@ -54,7 +59,7 @@ class MetadataScope {
     return this.#capture
   }
 
-  getMetadata () {
+  get [metadataKey] () {
     return this.#metadata
   }
 
@@ -80,6 +85,9 @@ class MetadataScope {
     if (key === activation) {
       return this
     }
+    if (key === metadataKey) {
+      return metadata
+    }
     return key === 'span' ? this.span : metadata[key]
   }
 
@@ -89,15 +97,9 @@ class MetadataScope {
    * @param {unknown} value
    */
   set (metadata, key, value) {
-    return Reflect.set(key === 'span' ? this : metadata, key, value)
-  }
-
-  /**
-   * @param {Record<string | symbol, unknown>} metadata
-   * @param {string | symbol} key
-   */
-  has (metadata, key) {
-    return key === 'span' ? Object.hasOwn(this, key) : key in metadata
+    if (key !== 'span') return Reflect.set(metadata, key, value)
+    metadata.span = undefined
+    return Reflect.set(this, key, value)
   }
 
   /**
@@ -108,35 +110,13 @@ class MetadataScope {
     return Reflect.getOwnPropertyDescriptor(key === 'span' ? this : metadata, key)
   }
 
-  /** @param {Record<string | symbol, unknown>} metadata */
-  ownKeys (metadata) {
-    const keys = Reflect.ownKeys(metadata)
-    const lastIndex = keys.length - 1
-    const spanIndex = keys.indexOf('span')
-
-    if (spanIndex !== -1) {
-      // Move the slot from the flat copy to the end, where the view exposes the active span.
-      for (let index = spanIndex; index < lastIndex; index++) {
-        keys[index] = keys[index + 1]
-      }
-      if (Object.hasOwn(this, 'span')) {
-        keys[lastIndex] = 'span'
-      } else {
-        keys.pop()
-      }
-    } else if (Object.hasOwn(this, 'span')) {
-      keys.push('span')
-    }
-
-    return keys
-  }
-
   /**
    * @param {Record<string | symbol, unknown>} metadata
    * @param {string | symbol} key
    */
   deleteProperty (metadata, key) {
-    return Reflect.deleteProperty(key === 'span' ? this : metadata, key)
+    if (key === 'span') Reflect.deleteProperty(this, key)
+    return Reflect.deleteProperty(metadata, key)
   }
 }
 
@@ -145,17 +125,12 @@ class MetadataScope {
  * @param {object | null | undefined} span
  */
 function createLegacyScope (source, span) {
-  if (!source || source === empty || source instanceof SpanOnlyScope) {
-    return new SpanOnlyScope(span)
-  }
-
-  const parentScope = source instanceof Capture ? source : source[activation]
-  if (parentScope) {
-    return new MetadataScope(span, { ...parentScope.getMetadata() })
-  }
-
-  // Clear the previous span as part of the spread. The flat view exposes the current span.
-  return new MetadataScope(span, { ...source, span: undefined })
+  if (!source) return new SpanOnlyScope(span)
+  const metadata = source[metadataKey]
+  // Reserve the flat store's span slot without retaining the previous span.
+  if (metadata === undefined) return new MetadataScope(span, { ...source, span: undefined })
+  if (source === empty || metadata === source) return new SpanOnlyScope(span)
+  return new MetadataScope(span, { ...metadata, span: undefined })
 }
 
 /** @param {unknown} store */
@@ -182,7 +157,7 @@ function copyLegacyStore (store) {
     return { ...store }
   }
 
-  const { span: _span, ...copy } = scope.getMetadata()
+  const copy = { ...scope[metadataKey] }
   if (Object.hasOwn(scope, 'span')) {
     copy.span = scope.span
   }
@@ -191,10 +166,7 @@ function copyLegacyStore (store) {
 
 /** @param {MetadataScope | Record<string | symbol, unknown> | undefined} store */
 function getLegacyMetadata (store) {
-  const scope = store instanceof MetadataScope
-    ? store
-    : /** @type {MetadataScope | undefined} */ (store?.[activation])
-  return scope?.getMetadata() ?? store
+  return /** @type {LegacyStore | undefined} */ (store?.[metadataKey] ?? store)
 }
 
 /**
@@ -208,8 +180,7 @@ function forkLegacyMetadata (store, key, value, span = store?.span) {
     return { ...store, [key]: value }
   }
 
-  const { span: _span, ...metadata } = getLegacyMetadata(store) ?? empty.getMetadata()
-  metadata[key] = value
+  const metadata = { ...getLegacyMetadata(store), span: undefined, [key]: value }
   return new MetadataScope(span, metadata)
 }
 
