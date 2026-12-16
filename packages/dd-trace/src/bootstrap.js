@@ -24,6 +24,8 @@ if (!global._ddtrace) {
     }
   })
 
+  require('./lambda/cold-start').initialize()
+
   const TracerProxy = require('.')
 
   Object.defineProperty(global, '_ddtrace', {
