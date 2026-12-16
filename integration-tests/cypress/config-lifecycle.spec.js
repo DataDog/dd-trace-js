@@ -58,7 +58,6 @@ describe('Cypress plugin run lifecycle', () => {
     nativeCypressRetriesBaseline: cypressPlugin.nativeCypressRetriesBaseline,
     retryConfigObserver: cypressPlugin.retryConfigObserver,
     tracer: cypressPlugin.tracer,
-    finishedTestsByFile: cypressPlugin.finishedTestsByFile,
     hasTestsReported: cypressPlugin.hasTestsReported,
     testSuiteStatuses: cypressPlugin.testSuiteStatuses,
     testSessionSpan: cypressPlugin.testSessionSpan,
@@ -84,7 +83,6 @@ describe('Cypress plugin run lifecycle', () => {
     cypressPlugin.resolvedCypressRetries = originalState.resolvedCypressRetries
     cypressPlugin.nativeCypressRetriesBaseline = originalState.nativeCypressRetriesBaseline
     cypressPlugin.tracer = originalState.tracer
-    cypressPlugin.finishedTestsByFile = originalState.finishedTestsByFile
     cypressPlugin.hasTestsReported = originalState.hasTestsReported
     cypressPlugin.testSuiteStatuses = originalState.testSuiteStatuses
     cypressPlugin.testSessionSpan = originalState.testSessionSpan
@@ -98,8 +96,8 @@ describe('Cypress plugin run lifecycle', () => {
   })
 
   function prepareRunFinalization () {
-    const createSpan = () => {
-      const tags = {}
+    const createSpan = (name, options) => {
+      const tags = { ...options?.tags }
       return {
         tags,
         context: () => ({
@@ -121,6 +119,7 @@ describe('Cypress plugin run lifecycle', () => {
     cypressPlugin.testSessionSpan = testSessionSpan
     cypressPlugin.testModuleSpan = testModuleSpan
     cypressPlugin.tracer = {
+      extract: sinon.stub(),
       startSpan: sinon.stub().callsFake(createSpan),
       _tracer: {
         _exporter: {
@@ -140,7 +139,7 @@ describe('Cypress plugin run lifecycle', () => {
         const { createSpan } = prepareRunFinalization()
         const testSuite = 'cypress/e2e/protected-skip.js'
         cypressPlugin.testSuiteSpan = createSpan()
-        sinon.stub(cypressPlugin, 'getTestSpan').callsFake(createSpan)
+        cypressPlugin.cypressConfig = { version: '12.0.0' }
         sinon.stub(cypressPlugin, 'getTestProperties').returns({
           isAttemptToFix: true, isDisabled: true, isQuarantined: true,
         })
@@ -169,9 +168,12 @@ describe('Cypress plugin run lifecycle', () => {
       sinon.stub(testSessionSpan, 'context').returns(context)
       const spec = { relative: 'cypress/e2e/failure.cy.js' }
       cypressPlugin.getTestSuiteSpan({ testSuite: spec.relative })
-      cypressPlugin.finishedTestsByFile[spec.relative] = [{
-        testName: 'fails', testStatus: 'fail', testSpan, finishTime: 900,
-      }]
+      sinon.stub(cypressPlugin, 'getTestSpan').returns(testSpan)
+      sinon.stub(cypressPlugin, '_now').returns(900)
+      const tasks = cypressPlugin.getTasks()
+      const test = { testSuite: spec.relative, testName: 'fails', state: 'failed' }
+      tasks['dd:beforeEach'](test)
+      tasks['dd:afterEach']({ test })
       let completeUpload
       const exporter = cypressPlugin.tracer._tracer._exporter
       exporter.canUploadTestScreenshots = () => true
@@ -305,7 +307,6 @@ describe('Cypress plugin run lifecycle', () => {
     prepareRunFinalization()
     const { tracer } = cypressPlugin
     const settings = { isItrEnabled: true, isSuitesSkippingEnabled: true }
-    tracer.extract = sinon.stub()
     tracer._tracer._config = {}
     tracer._tracer._exporter.getLibraryConfiguration = sinon.stub().yields(null, settings)
     tracer._tracer._exporter.getSkippableSuites = sinon.stub().yields(null, tests)
@@ -335,6 +336,78 @@ describe('Cypress plugin run lifecycle', () => {
     settings.isSuitesSkippingEnabled = false
     await cypressPlugin.beforeRun({})
     assert.deepStrictEqual(beforeTest(test), { traceId: '123' })
+  })
+
+  it('matches the actual TIA decision to its declaration across duplicate titles and task replays', async () => {
+    const testSuite = 'duplicates.cy.js'
+    const testName = 'same title'
+    await startRunWithSkippableTests([{ suite: testSuite, name: testName }])
+    const tasks = cypressPlugin.getTasks()
+    const pending = { testId: 'r1', testName, pending: true }
+    const selected = { testId: 'r2', testName }
+    const blocked = { testId: 'r3', testName }
+    const declarations = { testSuite, testAnnotations: [pending, selected, blocked] }
+    tasks['dd:testSuiteStart'](declarations)
+    const suite = cypressPlugin.testSuiteSpan
+    const test = { ...selected, testSuite }
+    assert.deepStrictEqual(tasks['dd:beforeEach'](test), { shouldSkip: true })
+    tasks['dd:testSuiteStart'](declarations)
+    assert.deepStrictEqual(tasks['dd:beforeEach'](test), { shouldSkip: true })
+    await cypressPlugin.afterSpec({ relative: testSuite }, {
+      tests: ['pending', 'pending', 'skipped'].map(state => ({ title: [testName], state })),
+    })
+
+    const spans = cypressPlugin.tracer.startSpan.withArgs('cypress.test').returnValues
+    assert.deepStrictEqual(spans.map(span => span.tags[TEST_SKIPPED_BY_ITR]), [undefined, 'true', undefined])
+    for (const span of spans) {
+      assert.strictEqual(span.tags[TEST_FINAL_STATUS], 'skip')
+      sinon.assert.calledOnce(span.finish)
+    }
+    assert.strictEqual(suite.tags[TEST_ITR_SKIPPING_COUNT], 1)
+    await cypressPlugin.afterRun()
+    assert.strictEqual(cypressPlugin.testSessionSpan.tags[TEST_ITR_SKIPPING_COUNT], 1)
+  })
+
+  it('closes an interrupted attempt once and keeps its hook failure separate from the next test', async () => {
+    const testSuite = 'interrupted.cy.js'
+    const first = { testSuite, testId: 'a', testName: 'first' }
+    const next = { testSuite, testId: 'b', testName: 'next' }
+    await startRunWithSkippableTests([])
+    const tasks = cypressPlugin.getTasks()
+    tasks['dd:testSuiteStart']({ testSuite, testAnnotations: [first, next] })
+    tasks['dd:beforeEach'](first)
+    tasks['dd:beforeEach'](first)
+    // The first setup aborts before dd:afterEach. The next test must get a fresh span.
+    tasks['dd:beforeEach'](next)
+    tasks['dd:afterEach']({ test: { ...next, state: 'passed' } })
+    const result = {
+      tests: [
+        { title: ['first'], state: 'failed', displayError: 'before each hook failed' },
+        { title: ['next'], state: 'passed' },
+      ],
+    }
+    await cypressPlugin.afterSpec({ relative: testSuite }, result)
+    await cypressPlugin.afterSpec({ relative: testSuite }, result)
+    const spans = cypressPlugin.tracer.startSpan.withArgs('cypress.test').returnValues
+    assert.deepStrictEqual(spans.map(span => span.tags[TEST_FINAL_STATUS]), ['fail', 'pass'])
+    assert.strictEqual(spans[0].tags.error.message, 'before each hook failed')
+    assert.strictEqual(spans[1].tags.error, undefined)
+    for (const span of spans) sinon.assert.calledOnce(span.finish)
+  })
+
+  it('finishes observed attempts without inventing skips for declarations missing from the results', async () => {
+    const testSuite = 'partial.cy.js'
+    await startRunWithSkippableTests([])
+    const tasks = cypressPlugin.getTasks()
+    const test = { testSuite, testName: 'runs', state: 'passed' }
+    tasks['dd:testSuiteStart']({ testSuite, testAnnotations: [{ testName: 'filtered' }] })
+    tasks['dd:beforeEach'](test)
+    tasks['dd:afterEach']({ test })
+    await cypressPlugin.afterSpec({ relative: testSuite }, { tests: [] })
+    const spans = cypressPlugin.tracer.startSpan.withArgs('cypress.test').returnValues
+    assert.strictEqual(spans.length, 1)
+    assert.strictEqual(spans[0].tags[TEST_FINAL_STATUS], 'pass')
+    sinon.assert.calledOnce(spans[0].finish)
   })
 
   it('does not mark an interactive Cypress run as empty after receiving a test', async () => {
@@ -429,7 +502,6 @@ describe('Cypress plugin run lifecycle', () => {
         setTag: sinon.stub(),
       }
       cypressPlugin.cypressConfig = cypressConfig
-      cypressPlugin.finishedTestsByFile = {}
       cypressPlugin.testSuiteSpan = testSuiteSpan
       cypressPlugin.tracer = { _tracer: { _exporter: {} } }
       sinon.stub(cypressPlugin, 'ciVisEvent')
@@ -468,7 +540,6 @@ describe('Cypress plugin run lifecycle', () => {
       setTag: sinon.stub(),
     }
     cypressPlugin.cypressConfig = { isTextTerminal: true }
-    cypressPlugin.finishedTestsByFile = {}
     cypressPlugin.pendingScreenshotUploads = []
     cypressPlugin.pendingVideoUploads = []
     cypressPlugin._isInit = true
@@ -528,7 +599,6 @@ describe('Cypress plugin run lifecycle', () => {
       setTag: sinon.stub(),
     }
     cypressPlugin.cypressConfig = { isTextTerminal: true }
-    cypressPlugin.finishedTestsByFile = {}
     cypressPlugin.pendingScreenshotUploads = []
     cypressPlugin.pendingVideoUploads = []
     cypressPlugin._isInit = true

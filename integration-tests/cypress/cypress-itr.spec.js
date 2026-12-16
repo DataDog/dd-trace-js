@@ -17,6 +17,7 @@ const {
 const { FakeCiVisIntake } = require('../ci-visibility-intake')
 const { startWebAppServer, stopWebAppServer } = require('../ci-visibility/web-app-server')
 const {
+  TEST_NAME,
   TEST_STATUS,
   TEST_SUITE,
   TEST_CODE_COVERAGE_ENABLED,
@@ -144,7 +145,8 @@ moduleTypes.forEach(({
           const expectedCount = isItrEnabled ? 2 : 0
           const suite = 'cypress/e2e/tia-skip-count.js'
           receiver.setSettings({ itr_enabled: isItrEnabled, code_coverage: false, tests_skipping: isItrEnabled })
-          receiver.setSuitesToSkip(['TIA skip one', 'TIA skip two'].map(name => ({
+          // Eligibility alone must not turn the fixture's it.skip into a TIA skip.
+          receiver.setSuitesToSkip(['TIA skip one', 'TIA skip two', 'framework skip'].map(name => ({
             type: 'test', attributes: { suite, name: `suite ${name}` },
           })))
           const command = version === '6.7.0'
@@ -177,6 +179,9 @@ moduleTypes.forEach(({
             assert.strictEqual(tests.length, 4)
             const tiaSkips = tests.filter(event => event.content.meta[TEST_SKIPPED_BY_ITR] === 'true')
             assert.strictEqual(tiaSkips.length, expectedCount)
+            const pending = tests.find(event => event.content.meta[TEST_NAME] === 'suite framework skip')
+            assert.strictEqual(pending.content.meta[TEST_STATUS], 'skip')
+            assert.strictEqual(pending.content.meta[TEST_SKIPPED_BY_ITR], undefined)
             const skippedTests = tests.filter(event => event.content.meta[TEST_STATUS] === 'skip')
             assert.strictEqual(skippedTests.length, expectedCount + 1) // The fixture also has an it.skip.
             for (const { content } of skippedTests) {

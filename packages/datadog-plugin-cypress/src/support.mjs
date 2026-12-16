@@ -600,6 +600,7 @@ export default function initializeBrowserSupport () {
       testAnnotations.push({
         testId: test.id,
         testName: test.fullTitle(),
+        pending: test.isPending && test.isPending() || undefined,
         mustFail: annotations.mustFail,
         noAutoRetry: annotations.noAutoRetry,
       })

@@ -1599,10 +1599,18 @@ moduleTypes.forEach(({
           assert.strictEqual(tests.length, 2)
           const [annotated] = named(tests, 'annotated setup skip')
           const [control] = named(tests, 'ordinary setup skip')
-          assert.strictEqual(annotated.meta['test.status'], 'skip')
+          assert.strictEqual(annotated.meta['test.status'], mode)
+          assert.strictEqual(annotated.meta['test.final_status'], mode)
+          if (mode === 'fail') {
+            assert.match(annotated.meta[ERROR_MESSAGE], /root setup failed before Datadog setup/)
+          } else {
+            assert.strictEqual(annotated.meta[ERROR_MESSAGE], undefined)
+          }
           assert.strictEqual(annotated.meta[protection], 'true')
           assert.strictEqual(annotated.meta[exclusion], 'true')
           assert.strictEqual(control.meta['test.status'], 'skip')
+          assert.strictEqual(control.meta['test.final_status'], 'skip')
+          assert.strictEqual(control.meta[ERROR_MESSAGE], undefined)
           assert.strictEqual(control.meta[protection], undefined)
           assert.strictEqual(control.meta[exclusion], undefined)
         }, { NODE_OPTIONS: '', CYPRESS_ROOT_SETUP_MODE: mode },
