@@ -67,7 +67,7 @@ if (hasEVP) {
     './flag-evaluations': Writer,
     './util': {
       setExposureDeliveryStrategy: (config, onRoute) => onRoute(true, {
-        url: config.url, basePath: '/evp_proxy/v2',
+        url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2',
       }),
     },
   })
@@ -127,9 +127,6 @@ async function main () {
     const url = new URL(collectorUrl)
     const service = 'openfeature-benchmark'
     const config = {
-      // The comparison baseline still reads the Agent URL and service from the top level.
-      url,
-      service,
       agent: { DD_TRACE_AGENT_URL: url },
       resource: { DD_SERVICE: service },
       logging: {},
