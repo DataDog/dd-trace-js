@@ -83,7 +83,9 @@ class FlaggingProvider extends DatadogNodeServerProvider {
 
     this.#initializationTimeoutMs = config.featureFlags.DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS
     log.debug('Feature Flags: %s created (configuration source %s, sdk env=%s, initialization timeout %dms)',
-      this.constructor.name, config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE, config.env ?? 'unset',
+      this.constructor.name,
+      config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE,
+      config.resource.DD_ENV ?? 'unset',
       this.#initializationTimeoutMs)
 
     if (config.featureFlags?.DD_FLAGGING_EVALUATION_COUNTS_ENABLED !== false) {

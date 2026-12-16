@@ -26,7 +26,7 @@ describe('sdk prompts', () => {
     const config = getConfigFresh({})
     config.DD_API_KEY = undefined
     config.DD_APP_KEY = undefined
-    config.env = 'production'
+    config.resource.DD_ENV = 'production'
     const provider = {
       resolveObjectEvaluation: sinon.stub().resolves({
         value: { prompt_id: 'greeting', version: 1, template: 'Hello' },

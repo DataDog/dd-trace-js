@@ -11,7 +11,7 @@ let logger = null
 let interval = null
 
 module.exports.init = function (tracerConfig) {
-  const tags = tracerConfig?.tags
+  const tags = tracerConfig?.resource.DD_TAGS
   metrics = tracerConfig && tracerConfig.dogstatsd
     ? new DogStatsDClient({
       host: tracerConfig.dogstatsd.DD_DOGSTATSD_HOST,
