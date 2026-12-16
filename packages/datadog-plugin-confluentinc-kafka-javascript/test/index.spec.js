@@ -3,6 +3,8 @@
 const assert = require('node:assert/strict')
 
 const { randomUUID } = require('node:crypto')
+const { promisify } = require('node:util')
+
 const dc = require('dc-polyfill')
 const { describe, it, beforeEach, afterEach } = require('mocha')
 const sinon = require('sinon')
@@ -38,6 +40,18 @@ describe('Plugin', () => {
       let messages
       let nativeApi
       let testTopic
+
+      /**
+       * @param {Record<string, string>} meta
+       * @param {string} [clusterId]
+       */
+      function assertClusterId (meta, clusterId) {
+        if (clusterId) {
+          assert.strictEqual(meta['kafka.cluster_id'], clusterId)
+        } else {
+          assert.ok(!('kafka.cluster_id' in meta))
+        }
+      }
 
       describe('without configuration', () => {
         beforeEach(async () => {
@@ -133,6 +147,49 @@ describe('Plugin', () => {
             })
           })
 
+          describe('cluster id', () => {
+            it('uses the cluster id resolved by the producer', async () => {
+              const producer = kafka.producer()
+              await producer.connect()
+              try {
+                const clusterId = await producer.clusterId?.()
+                const spanPromise = agent.assertSomeTraces(traces => {
+                  const span = traces[0].find(s => s.name === expectedSchema.send.opName)
+                  assert.ok(span)
+                  assertClusterId(span.meta, clusterId)
+                }, { timeoutMs: 10000 })
+
+                await Promise.all([producer.send({ topic: testTopic, messages }), spanPromise])
+              } finally {
+                await producer.disconnect()
+              }
+            })
+
+            it('uses the cluster id resolved by the consumer', async () => {
+              const consumer = kafka.consumer({
+                kafkaJS: { groupId, fromBeginning: true, autoCommit: false },
+              })
+              await consumer.connect()
+
+              try {
+                const clusterId = await consumer.clusterId?.()
+                await consumer.subscribe({ topic: testTopic })
+                const spanPromise = agent.assertSomeTraces(traces => {
+                  const span = traces[0].find(s => s.name === expectedSchema.receive.opName)
+                  assert.ok(span)
+                  assertClusterId(span.meta, clusterId)
+                }, { timeoutMs: 10000 })
+                const receivedPromise = /** @type {Promise<void>} */(new Promise((resolve, reject) => {
+                  consumer.run({ eachMessage: async () => resolve() }).catch(reject)
+                }))
+
+                await Promise.all([sendMessages(kafka, testTopic, messages), receivedPromise, spanPromise])
+              } finally {
+                await consumer.disconnect()
+              }
+            })
+          })
+
           describe('consumer (eachMessage)', () => {
             let consumer
 
@@ -149,6 +206,17 @@ describe('Plugin', () => {
               await consumer.disconnect()
             })
 
+            it('preserves run validation before the consumer starts', async () => {
+              await assert.rejects(consumer.run(), TypeError)
+              await assert.rejects(consumer.run(undefined), TypeError)
+
+              const options = { eachMessage: async () => {} }
+              Object.defineProperty(options, 'autoCommit', { value: false })
+              await assert.rejects(consumer.run(options), { code: ConfluentKafka.ErrorCodes.ERR__INVALID_ARG })
+
+              await consumer.run(Object.freeze({ eachMessage: async () => {} }))
+            })
+
             it('should be instrumented', async () => {
               const expectedSpanPromise = expectSpanWithDefaults({
                 name: expectedSchema.receive.opName,
@@ -157,6 +225,7 @@ describe('Plugin', () => {
                   'span.kind': 'consumer',
                   component: 'confluentinc-kafka-javascript',
                   'messaging.destination.name': testTopic,
+                  'messaging.kafka.bootstrap.servers': '127.0.0.1:9092',
                 },
                 resource: testTopic,
                 error: 0,
@@ -291,6 +360,7 @@ describe('Plugin', () => {
                   'kafka.topic': testTopic,
                   'messaging.destination.name': testTopic,
                   'messaging.system': 'kafka',
+                  'messaging.kafka.bootstrap.servers': '127.0.0.1:9092',
                 },
                 resource: testTopic,
                 error: 0,
@@ -402,6 +472,17 @@ describe('Plugin', () => {
               nativeProducer.produce(testTopic, null, message, key)
 
               return expectedSpanPromise
+            })
+
+            it('uses the cluster id resolved by the native producer', async () => {
+              const clusterId = await getNativeClusterId(nativeProducer)
+              const spanPromise = agent.assertSomeTraces(traces => {
+                const span = traces[0].find(s => s.name === expectedSchema.send.opName)
+                assert.ok(span)
+                assertClusterId(span.meta, clusterId)
+              }, { timeoutMs: 10000 })
+              nativeProducer.produce(testTopic, null, Buffer.from('cluster id message'), 'native-key')
+              await spanPromise
             })
 
             it('should include every repeated native header key in the DSM payload size', () => {
@@ -617,6 +698,7 @@ describe('Plugin', () => {
                   'span.kind': 'consumer',
                   component: 'confluentinc-kafka-javascript',
                   'messaging.destination.name': testTopic,
+                  'messaging.kafka.bootstrap.servers': '127.0.0.1:9092',
                 },
                 resource: testTopic,
                 error: 0,
@@ -632,6 +714,23 @@ describe('Plugin', () => {
               await consume(nativeConsumer, nativeProducer, testTopic, message)
 
               return expectedSpanPromise
+            })
+
+            it('uses the cluster id resolved by the native consumer', async () => {
+              const clusterId = await getNativeClusterId(nativeConsumer)
+              const spanPromise = agent.assertSomeTraces(traces => {
+                const span = traces[0].find(s => s.name === expectedSchema.receive.opName)
+                assert.ok(span)
+                assertClusterId(span.meta, clusterId)
+              }, { timeoutMs: 10000 })
+
+              nativeConsumer.setDefaultConsumeTimeout(10)
+              nativeConsumer.subscribe([testTopic])
+
+              await Promise.all([
+                consume(nativeConsumer, nativeProducer, testTopic, Buffer.from('cluster id message')),
+                spanPromise,
+              ])
             })
 
             it('should propagate context', async () => {
@@ -734,6 +833,15 @@ async function sendMessages (kafka, topic, messages) {
     messages,
   })
   await producer.disconnect()
+}
+
+/**
+ * @param {{ clusterId?: (timeout: number, callback: (error: Error | null, clusterId: string) => void) => void }} client
+ */
+function getNativeClusterId (client) {
+  if (typeof client.clusterId !== 'function') return
+  const lookup = promisify(client.clusterId)
+  return lookup.call(client, 1000)
 }
 
 /**
