@@ -11,6 +11,7 @@ const { breakThen, unbreakThen } = require('../../dd-trace/test/plugins/helpers'
 const { withNamingSchema, withPeerService, withVersions } = require('../../dd-trace/test/setup/mocha')
 const { assertObjectContains } = require('../../../integration-tests/helpers')
 const { temporaryWarningExceptions } = require('../../dd-trace/test/setup/core')
+const httpRequest = require('../../dd-trace/test/setup/helpers/http-client')
 const { expectedSchema, rawExpectedSchema } = require('./naming')
 describe('Plugin', () => {
   let elasticsearch
@@ -64,6 +65,48 @@ describe('Plugin', () => {
             index: 'logstash-2000.01.01',
             body: {},
           }, hasCallbackSupport ? () => {} : undefined)
+        })
+
+        describe('with a per-request ID in the path', () => {
+          const id = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d'
+
+          // The update API auto-creates its index, and its unassigned replica would keep the single-node test
+          // cluster yellow. Delete it without the traced client so no span leaks into later assertions.
+          after(() => httpRequest.delete('http://localhost:9200/updates', { validateStatus: null }))
+          const isLegacyClient = moduleName === 'elasticsearch'
+          // Clients built for Elasticsearch 6 and earlier require a mapping type and use typed document paths.
+          const major = Number(metaModule.version().split('.')[0])
+          const type = major < (isLegacyClient ? 16 : 7) ? '_doc' : undefined
+
+          for (const { name, resource, request, isSupported } of [
+            {
+              name: 'document ID',
+              resource: 'GET /logstash-?.?.?/_doc/?',
+              request: () => client.get({ index: 'logstash-2000.01.01', type, id }),
+            },
+            {
+              name: 'document ID on update',
+              resource: type ? 'POST /updates/_doc/?/_update' : 'POST /updates/_update/?',
+              request: () => client.update({ index: 'updates', type, id, body: { doc: {} } }),
+            },
+            {
+              name: 'task ID',
+              resource: 'GET /_tasks/?',
+              request: () => client.tasks.get(isLegacyClient ? { taskId: `${id}:1` } : { task_id: `${id}:1` }),
+              // Legacy clients before 12 have no tasks API.
+              isSupported: () => typeof client.tasks?.get === 'function',
+            },
+          ]) {
+            it(`should replace the ${name} in the resource name`, async function () {
+              if (isSupported && !isSupported()) this.skip()
+
+              await Promise.all([
+                agent.assertFirstTraceSpan({ resource }, { spanResourceMatch: /\/_(?:doc|update|tasks)\// }),
+                // The ID does not exist, so the request is expected to fail after the span is created.
+                request().catch(() => {}),
+              ])
+            })
+          }
         })
 
         withPeerService(
