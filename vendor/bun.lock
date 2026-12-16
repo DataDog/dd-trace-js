@@ -6,7 +6,7 @@
       "dependencies": {
         "@apm-js-collab/code-transformer": "^0.19.0",
         "@datadog/flagging-core": "3.7.1",
-        "@datadog/openfeature-node-server": "2.10.0",
+        "@datadog/openfeature-node-server": "2.10.1",
         "@datadog/sketches-js": "2.1.1",
         "@datadog/source-map": "npm:source-map@^0.6.0",
         "@isaacs/ttlcache": "^2.1.5",
@@ -41,9 +41,6 @@
       },
     },
   },
-  "patchedDependencies": {
-    "@datadog/openfeature-node-server@2.10.0": "patches/@datadog%2Fopenfeature-node-server@2.10.0.patch",
-  },
   "packages": {
     "@apm-js-collab/code-transformer": ["@apm-js-collab/code-transformer@0.19.0", "", { "dependencies": { "@types/estree": "^1.0.8", "astring": "^1.9.0", "esquery": "^1.7.0", "meriyah": "^6.1.4", "semifies": "^1.0.0", "source-map": "^0.6.0" }, "bin": { "code-transformer": "cli.js" } }, "sha512-KGR8dyF4L5dIbnfW2a7n3WQiUxIvR+Zs5IPVXJKNL6XVR9oWR9lm6N/AQXtnimiUDiURlwrZOIlpbGgQ3hU6yQ=="],
 
@@ -51,7 +48,7 @@
 
     "@datadog/flagging-core": ["@datadog/flagging-core@3.7.1", "", { "dependencies": { "@bufbuild/protobuf": "^2.13.0", "@noble/ciphers": "^1.3.0", "lossless-json": "^4.3.4", "spark-md5": "^3.0.2" } }, "sha512-2Zv7X6zZ9w62LGBNrQjLiVUSLIiuTPymRNanEEbWW0HsSfsGg7C9oQ92QhnonQC/ve4qe9JvS2IEmIxtq/1FCQ=="],
 
-    "@datadog/openfeature-node-server": ["@datadog/openfeature-node-server@2.10.0", "", { "dependencies": { "@datadog/flagging-core": "3.7.1" } }, "sha512-8qP1QuAcFRz7SmdXZgT1S5RtVQgnjqxVyDZ/YPDghu1aE0kPECje2OvSkyZlloDyD5VAvw/XwnK6jpUeoP6iFw=="],
+    "@datadog/openfeature-node-server": ["@datadog/openfeature-node-server@2.10.1", "", { "dependencies": { "@datadog/flagging-core": "3.7.1" } }, "sha512-+8enKOEnZ6h9pLGk5ztK7H82V2nk1/EvaL5kZd7wg36zSse6ATnFZ+xo5QQujtSZRWHqN+QEzF4bsojcv7Y2mA=="],
 
     "@datadog/sketches-js": ["@datadog/sketches-js@2.1.1", "", {}, "sha512-d5RjycE+MObE/hU+8OM5Zp4VjTwiPLRa8299fj7muOmR16fb942z8byoMbCErnGh0lBevvgkGrLclQDvINbIyg=="],
 
