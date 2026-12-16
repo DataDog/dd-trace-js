@@ -16,7 +16,7 @@ import urllib.request
 
 REPO_ID = "github.com/datadog/dd-trace-js"
 SCRIPT_DIR = Path(__file__).resolve().parent
-SCRIPT_PATH = "tooling/bits-code"
+SCRIPT_PATH = "scripts/bits-code"
 ENDPOINT = "/api/unstable/codegen/repo-config"
 
 
