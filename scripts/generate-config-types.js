@@ -43,7 +43,7 @@ const CONFIG_PROPERTY_TYPE_OVERRIDES = {
   'agent.DD_TRACE_AGENT_URL': 'URL',
 }
 const TRANSFORM_TYPE_OVERRIDES = {
-  normalizeProfilingEnabled: "'true' | 'false' | 'auto' | 'armed'",
+  normalizeProfilingEnabled: "'true' | 'false' | 'auto' | 'ready'",
   normalizeProfilingHeapLimitExtensionSize: "number | 'auto'",
   normalizeProfilingUploadCompression: '{ method: string; level: number | undefined }',
   parseOtelExporterList: '"none" | "otlp"',

@@ -536,9 +536,9 @@ describe('profiler', () => {
     })
   })
 
-  describe('armed', () => {
+  describe('ready', () => {
     it('does not start the profiler', () => {
-      publishConfig('armed')
+      publishConfig('ready')
 
       sinon.assert.notCalled(profilingModule.profiler.start)
       assert.strictEqual(profiler.isStarted(), false)
@@ -547,7 +547,7 @@ describe('profiler', () => {
     it('stops a running profiler', () => {
       publishConfig('true')
 
-      publishConfig('armed')
+      publishConfig('ready')
 
       sinon.assert.calledOnce(profilingModule.profiler.stop)
       assert.strictEqual(profiler.isStarted(), false)
@@ -557,14 +557,14 @@ describe('profiler', () => {
       publishConfig('auto')
       const heuristics = ssiHeuristics
 
-      publishConfig('armed')
+      publishConfig('ready')
 
       sinon.assert.called(heuristics.disable)
       assert.strictEqual(heuristics.triggeredCallback, undefined)
     })
 
     it('starts the profiler once a later configuration enables it', () => {
-      publishConfig('armed')
+      publishConfig('ready')
 
       publishConfig('true')
 
@@ -575,7 +575,7 @@ describe('profiler', () => {
 
   // profiler.js loads the profiler once per process, so these tests each load a profiler.js of their own, with a
   // config channel of its own.
-  describe('armed loading', () => {
+  describe('ready loading', () => {
     /** @type {Array<() => void>} */
     let cleanups
 
@@ -626,8 +626,8 @@ describe('profiler', () => {
       publish('false')
       assert.strictEqual(pprofLoads(), 0)
 
-      publish('armed')
-      publish('armed')
+      publish('ready')
+      publish('ready')
       assert.strictEqual(pprofLoads(), 1)
     })
 
@@ -636,8 +636,8 @@ describe('profiler', () => {
       const error = new Error('No native binding')
       const pprofLoads = watchLoads(error)
 
-      publish('armed')
-      publish('armed')
+      publish('ready')
+      publish('ready')
 
       assert.strictEqual(pprofLoads(), 1)
       sinon.assert.calledOnceWithExactly(ownLog.error, sinon.match.string, error)

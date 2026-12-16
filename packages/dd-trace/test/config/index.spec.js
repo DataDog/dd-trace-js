@@ -1865,12 +1865,12 @@ describe('Config', () => {
     assert.strictEqual(getConfig().profiling.DD_PROFILING_ENABLED, 'true')
   })
 
-  it('should accept DD_PROFILING_ENABLED=armed in any case', () => {
-    process.env.DD_PROFILING_ENABLED = 'armed'
-    assert.strictEqual(getConfig().profiling.DD_PROFILING_ENABLED, 'armed')
+  it('should accept DD_PROFILING_ENABLED=ready in any case', () => {
+    process.env.DD_PROFILING_ENABLED = 'ready'
+    assert.strictEqual(getConfig().profiling.DD_PROFILING_ENABLED, 'ready')
 
-    process.env.DD_PROFILING_ENABLED = 'ARMED'
-    assert.strictEqual(getConfig().profiling.DD_PROFILING_ENABLED, 'armed')
+    process.env.DD_PROFILING_ENABLED = 'READY'
+    assert.strictEqual(getConfig().profiling.DD_PROFILING_ENABLED, 'ready')
   })
 
   it('should treat an empty generic OTLP endpoint as unset', () => {

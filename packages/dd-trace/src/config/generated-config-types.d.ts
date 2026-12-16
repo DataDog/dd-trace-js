@@ -560,7 +560,7 @@ export interface GeneratedConfig {
   OTEL_TRACES_SPAN_METRICS_ENABLED: boolean | undefined;
   port: string | number;
   profiling: {
-    DD_PROFILING_ENABLED: 'true' | 'false' | 'auto' | 'armed';
+    DD_PROFILING_ENABLED: 'true' | 'false' | 'auto' | 'ready';
   };
   propagation: {
     DD_TRACE_EXPERIMENTAL_B3_ENABLED: boolean;
@@ -782,7 +782,7 @@ export interface GeneratedEnvVarConfig {
   DD_EXPERIMENTAL_FLAGGING_PROVIDER_ENABLED: boolean;
   DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: number;
   DD_EXPERIMENTAL_FLAGGING_PROVIDER_SPAN_ENRICHMENT_ENABLED: boolean;
-  DD_EXPERIMENTAL_PROFILING_ENABLED: 'true' | 'false' | 'auto' | 'armed';
+  DD_EXPERIMENTAL_PROFILING_ENABLED: 'true' | 'false' | 'auto' | 'ready';
   DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED: boolean;
   DD_EXPERIMENTAL_TEST_OPT_GIT_CACHE_DIR: string | undefined;
   DD_EXPERIMENTAL_TEST_OPT_GIT_CACHE_ENABLED: boolean;
@@ -882,7 +882,7 @@ export interface GeneratedEnvVarConfig {
   DD_PROFILING_CPU_ENABLED: boolean;
   DD_PROFILING_DEBUG_SOURCE_MAPS: boolean;
   DD_PROFILING_DEBUG_UPLOAD_COMPRESSION: { method: string; level: number | undefined };
-  DD_PROFILING_ENABLED: 'true' | 'false' | 'auto' | 'armed';
+  DD_PROFILING_ENABLED: 'true' | 'false' | 'auto' | 'ready';
   DD_PROFILING_ENDPOINT_COLLECTION_ENABLED: boolean;
   DD_PROFILING_EXPERIMENTAL_CODEHOTSPOTS_ENABLED: boolean;
   DD_PROFILING_EXPERIMENTAL_CPU_ENABLED: boolean;

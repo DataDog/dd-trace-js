@@ -212,8 +212,8 @@ function applyDeferredConfig () {
  * as little as possible to the process's memory then.
  */
 function preload () {
-  // A native binding that fails to load won't load later in the process either, so only the first armed
-  // configuration tries, and logs a failure.
+  // A native binding that fails to load won't load later in the process either, so only the first
+  // DD_PROFILING_ENABLED=ready configuration tries, and logs a failure.
   if (preloadAttempted) return
   preloadAttempted = true
   try {
@@ -243,10 +243,10 @@ function applyConfig (config, restarting = false) {
     } else {
       start(config)
     }
-  } else if (enabled === 'false' || enabled === 'armed') {
+  } else if (enabled === 'false' || enabled === 'ready') {
     disableSSIHeuristics()
     stop()
-    if (enabled === 'armed') preload()
+    if (enabled === 'ready') preload()
   } else if (enabled === 'auto') {
     // A running or restarting profiler has already passed the start decision; don't
     // re-run SSI heuristics on config updates.
