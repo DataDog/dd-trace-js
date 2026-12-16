@@ -4700,9 +4700,9 @@ declare namespace tracer {
 
       /**
        * The intent that the agent gave for an MCP server tool call.
-       * Set it to a redacted value to redact it, or to `undefined` to omit it.
+       * A processor must assign a non-empty string to send it. Assign `undefined` to omit it.
        */
-      intent?: string
+      intent?: string | undefined
 
       /**
        * Get a tag from the span.

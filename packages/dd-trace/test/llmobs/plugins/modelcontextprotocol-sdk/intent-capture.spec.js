@@ -428,6 +428,32 @@ describe('integrations', () => {
         })
       })
 
+      it('omits unassigned intent for the current span when the processor deregisters', async () => {
+        const { llmobs } = require('../../../../../..')
+        llmobs.registerProcessor(span => {
+          if (span.getTag('mcp_tool_kind') === 'server') {
+            span.output[0].content = '[redacted]'
+            llmobs.deregisterProcessor()
+          }
+          return span
+        })
+
+        const request = { name: 'weather', arguments: { city: 'Paris', _dd_telemetry: { intent: INTENT } } }
+        try {
+          const result = await client.callTool(request)
+          const { llmobsSpan } = findServerToolSpan(await getEvents(2), 'weather')
+          assert.equal(Object.hasOwn(llmobsSpan.meta, 'intent'), false)
+          assert.equal(llmobsSpan.meta.output.value, '[redacted]')
+          assert.equal(result.isError, undefined)
+
+          await client.callTool(request)
+          const { llmobsSpan: nextSpan } = findServerToolSpan(await getEvents(2), 'weather')
+          assert.equal(nextSpan.meta.intent, INTENT)
+        } finally {
+          llmobs.deregisterProcessor()
+        }
+      })
+
       it('records intent for a tool without an input schema', async () => {
         const result = await client.callTool({ name: 'no-schema', arguments: { _dd_telemetry: { intent: INTENT } } })
         assert.deepStrictEqual(result, TOOL_RESULT)
