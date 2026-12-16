@@ -1,3 +1,6 @@
+import type { Hook } from '@openfeature/server-sdk';
+import type { DatadogCoreProviderOptions } from '../vendor/dist/@datadog/openfeature-node-server/rules-based';
+
 export {
   configurationToString,
   ConfigurationFetchError,
@@ -7,6 +10,8 @@ export {
   DatadogCoreProvider,
   ConfigurationPrecomputeError,
   precomputeConfiguration,
+  fetchPrecomputedConfiguration,
+  ExperimentationOptOutMode,
 } from '../vendor/dist/@datadog/openfeature-node-server/rules-based';
 export type {
   ConfigurationFetchErrorCode,
@@ -17,28 +22,22 @@ export type {
   ConfigurationPrecomputeErrorCode,
   PrecomputeConfigurationOptions,
   PrecomputeEvaluationError,
+  PrecomputedConfigurationFetchOptions,
 } from '../vendor/dist/@datadog/openfeature-node-server/rules-based';
 export {
   getPrecomputedContext,
-  fetchPrecomputedConfiguration,
-  ExperimentationOptOutMode,
 } from '../openfeature';
 export type {
   ClientFingerprint,
   FlagSelection,
-  PrecomputedConfigurationFetchOptions,
 } from '../openfeature';
-
-type ExposureTrackingState = ReturnType<
-  typeof import('../vendor/dist/@datadog/openfeature-node-server/rules-based').createExposureTracking
->;
 
 /** Explicitly owned tracking resources. Constructing a controller starts no writer or configuration source. */
 export interface DatadogTrackingHooks {
-  readonly hooks: ReadonlyArray<ReturnType<ExposureTrackingState['createHook']>>;
+  readonly hooks: ReadonlyArray<Hook>;
   /** Spread into the provider options unchanged to share exposure deduplication and dependency state. */
-  readonly providerOptions: Partial<ExposureTrackingState['providerOptions']>;
-  /** Call after tracer.init(). Repeated calls while active have no effect. */
+  readonly providerOptions: Pick<DatadogCoreProviderOptions, 'exposureCache' | 'dependencyTelemetrySidecar'>;
+  /** Call after tracer.init(). Earlier calls stay inactive; repeated calls while active have no effect. */
   initialize(): void;
   /** Stop accepting events and request a bounded drain. This is not an upload receipt. */
   shutdown(): void;

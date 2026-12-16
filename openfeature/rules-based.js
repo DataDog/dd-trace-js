@@ -10,11 +10,11 @@ exports.configurationFromRulesBinary = rules.configurationFromRulesBinary
 exports.DatadogCoreProvider = rules.DatadogCoreProvider
 exports.ConfigurationPrecomputeError = rules.ConfigurationPrecomputeError
 exports.precomputeConfiguration = rules.precomputeConfiguration
+exports.fetchPrecomputedConfiguration = rules.fetchPrecomputedConfiguration
+exports.ExperimentationOptOutMode = rules.ExperimentationOptOutMode
 
 const helpers = require('../openfeature')
 exports.getPrecomputedContext = helpers.getPrecomputedContext
-exports.fetchPrecomputedConfiguration = helpers.fetchPrecomputedConfiguration
-exports.ExperimentationOptOutMode = helpers.ExperimentationOptOutMode
 
 /** @returns {import('./rules-based').DatadogTrackingHooks} */
 exports.createDatadogExposureLoggingHook = function createDatadogExposureLoggingHook () {

@@ -45,10 +45,11 @@ import type {
   FlagsConfiguration,
   FlagsConfigurationWire,
   RulesConfigurationFetchOptions,
+  DatadogCoreProviderOptions,
 } from '../openfeature/rules-based';
 import * as openFeatureRules from '../openfeature/rules-based';
 import * as openFeatureHelpers from '../openfeature';
-import { OpenFeature } from '@openfeature/server-sdk';
+import { OpenFeature, type Hook } from '@openfeature/server-sdk';
 
 async function testOpenFeatureConfigurationHelpers() {
   const options: RulesConfigurationFetchOptions = {
@@ -70,8 +71,11 @@ async function testOpenFeatureConfigurationHelpers() {
     createDatadogExposureLoggingHook(), createDatadogEvaluationLoggingHook()
   );
   tracking.initialize();
-  const provider = new DatadogCoreProvider({ configuration: configurationFromString(wire), ...tracking.providerOptions });
-  provider.hooks.push(...tracking.hooks);
+  const hooks: ReadonlyArray<Hook> = tracking.hooks;
+  const providerOptions: Pick<DatadogCoreProviderOptions, 'exposureCache' | 'dependencyTelemetrySidecar'> =
+    tracking.providerOptions;
+  const provider = new DatadogCoreProvider({ configuration: configurationFromString(wire), ...providerOptions });
+  provider.hooks.push(...hooks);
   OpenFeature.setProvider('offline', provider);
   const value: boolean = await OpenFeature.getClient('offline').getBooleanValue('flag', false, context);
   provider.setConfiguration(configurationFromRulesBinary(new Uint8Array()));
@@ -83,6 +87,11 @@ async function testOpenFeatureConfigurationHelpers() {
     distributionChannel: 'client', clientToken: 'token', env: 'test', context,
   });
   provider.setConfiguration(fetched);
+  const precomputedOptions: openFeatureRules.PrecomputedConfigurationFetchOptions = {
+    distributionChannel: 'client', clientToken: 'token', env: 'test', context,
+    experimentationOptOutMode: openFeatureRules.ExperimentationOptOutMode.Disabled,
+  };
+  provider.setConfiguration(await openFeatureRules.fetchPrecomputedConfiguration(precomputedOptions));
 
   // @ts-expect-error Provider construction requires explicit local configuration.
   new DatadogCoreProvider({});

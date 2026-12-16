@@ -92,18 +92,21 @@ provider.setConfiguration(nextConfiguration)
 ```
 
 The rules-based entrypoint also exports `configurationFromRulesBinary` and `precomputeConfiguration`.
-The default `dd-trace/openfeature` entrypoint exports the protobuf-free `configurationFromString`,
-`configurationToString`, `getPrecomputedContext`, and `fetchPrecomputedConfiguration` helpers.
+The default `dd-trace/openfeature` entrypoint exports precomputed-only `configurationFromString`,
+`configurationToString`, `getPrecomputedContext`, and `fetchPrecomputedConfiguration` helpers without loading protobuf.
+Use the `/rules-based` codecs to preserve rules when parsing or serializing a configuration.
 Fetch helpers use their explicit options, not tracer credentials or environment variables.
 
 ### Optional tracking
 
 The core provider installs no tracking. Initialize the tracer first, then explicitly create and initialize the
-tracking controllers you need. Controllers reuse the tracer's exposure deduplication, evaluation aggregation,
-privacy settings, and delivery routes. They do not fetch flag configuration.
+tracking controllers you need. Controllers own their writers and exposure cache. They reuse the existing exposure
+deduplication and evaluation aggregation implementations with the tracer's privacy settings and delivery routes.
+They do not fetch flag configuration. Calling `initialize()` before tracer initialization leaves tracking inactive;
+call it again after `tracer.init()`.
 
 ```javascript
-const tracer = require('dd-trace').init({ experimental: { flaggingProvider: { enabled: false } } })
+require('dd-trace').init()
 const { OpenFeature } = require('@openfeature/server-sdk')
 const {
   DatadogCoreProvider,

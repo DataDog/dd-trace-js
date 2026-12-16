@@ -6,6 +6,18 @@ const log = require('../log')
 /** @typedef {import('@openfeature/server-sdk').Hook} Hook */
 /** @typedef {{ hook: Hook, close: () => void }} ActiveTracking */
 
+function canInitializeTracking () {
+  const tracer = global._ddtrace
+  if (tracer?._initialized) return true
+  // The no-op proxy has no initialization state; the live proxy starts at false.
+  if (tracer && tracer._initialized === undefined) {
+    log.debug('Feature Flags: tracking is disabled because the tracer is disabled')
+  } else {
+    log.warn('Feature Flags: initialize the tracer before starting tracking')
+  }
+  return false
+}
+
 /**
  * Keep lifecycle ownership outside the provider and do not admit an evaluation
  * that started under another initialization generation.
@@ -46,10 +58,14 @@ function createController (start, providerOptions = {}, clear = () => {}) {
     hooks: Object.freeze([hook]),
     providerOptions: Object.freeze(providerOptions),
     initialize () {
-      if (active) return
+      if (active || !canInitializeTracking()) return
       // Resolve the existing process configuration only when tracking is explicitly started.
       const getConfig = require('../config')
       const config = /** @type {import('../config/config-base')} */ (getConfig())
+      if (config.DD_TRACE_ENABLED === false) {
+        log.debug('Feature Flags: tracking is disabled because the tracer is disabled')
+        return
+      }
       clear()
       active = start(config)
     },
@@ -58,8 +74,8 @@ function createController (start, providerOptions = {}, clear = () => {}) {
       active = undefined
       try {
         state?.close()
-      } catch {
-        log.error('Feature Flags: tracking shutdown failed')
+      } catch (error) {
+        log.error('Feature Flags: tracking shutdown failed', error)
       }
       clear()
     },
@@ -71,7 +87,14 @@ function createDatadogExposureLoggingHook () {
   const { createExposureTracking } = require('../../../../vendor/dist/@datadog/openfeature-node-server/rules-based')
   const tracking = createExposureTracking()
   return createController(config => {
-    if (config.featureFlags?.DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED === false) return
+    if (config.featureFlags?.DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED === false) {
+      log.debug('Feature Flags: exposure delivery disabled by %s',
+        'DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED')
+      return {
+        hook: tracking.createHook({ hasSubscribers: false, publish () {} }),
+        close () {},
+      }
+    }
     const ExposuresWriter = require('./writers/exposures')
     const { setEventDeliveryStrategy } = require('./writers/util')
     const writer = new ExposuresWriter(config)
@@ -81,9 +104,9 @@ function createDatadogExposureLoggingHook () {
       stop = setEventDeliveryStrategy(config, (enabled, route) => {
         if (!closed) writer.setEnabled(enabled, route)
       })
-    } catch {
+    } catch (error) {
       writer.destroy()
-      throw new Error('Feature Flags: exposure tracking could not initialize')
+      throw new Error('Feature Flags: exposure tracking could not initialize', { cause: error })
     }
     return {
       hook: tracking.createHook({
@@ -109,7 +132,10 @@ function createDatadogExposureLoggingHook () {
 /** @returns {TrackingHooks} */
 function createDatadogEvaluationLoggingHook () {
   return createController(config => {
-    if (config.featureFlags?.DD_FLAGGING_EVALUATION_COUNTS_ENABLED === false) return
+    if (config.featureFlags?.DD_FLAGGING_EVALUATION_COUNTS_ENABLED === false) {
+      log.debug('Feature Flags: evaluation logging disabled by %s', 'DD_FLAGGING_EVALUATION_COUNTS_ENABLED')
+      return
+    }
     const FlagEvalEVPHook = require('./writers/flag-eval-evp-hook')
     const EvaluationTelemetryOptOutHook = require('./evaluation-telemetry-opt-out-hook')
     const delegate = new FlagEvalEVPHook(config)
@@ -133,7 +159,7 @@ function composeDatadogTrackingHooks (...controllers) {
     hooks: Object.freeze(controllers.flatMap(controller => controller.hooks)),
     providerOptions: owners[0]?.providerOptions ?? Object.freeze({}),
     initialize () {
-      if (initialized) return
+      if (initialized || !canInitializeTracking()) return
       /** @type {TrackingHooks[]} */
       const started = []
       try {
@@ -158,8 +184,8 @@ function composeDatadogTrackingHooks (...controllers) {
 function stopController (controller) {
   try {
     controller.shutdown()
-  } catch {
-    log.error('Feature Flags: tracking shutdown failed')
+  } catch (error) {
+    log.error('Feature Flags: tracking shutdown failed', error)
   }
 }
 

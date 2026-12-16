@@ -13,6 +13,7 @@ const {
   configurationToString,
   ConfigurationFetchError,
   fetchRulesConfiguration,
+  fetchPrecomputedConfiguration,
   configurationFromString,
   DatadogCoreProvider,
   precomputeConfiguration,
@@ -126,6 +127,31 @@ describe('standalone OpenFeature configuration helpers', () => {
       fetch: async () => assert.fail('Invalid options must not make a request'),
     }), { name: 'ConfigurationFetchError', code: 'invalid_options' })
   })
+
+  for (const { name, options, code, status } of [
+    { name: 'invalid options', options: {}, code: 'invalid_options', status: undefined },
+    {
+      name: 'HTTP failure',
+      options: {
+        distributionChannel: 'client',
+        clientToken: 'test-token',
+        env: 'test',
+        context: {},
+        fetch: async () => new Response(null, { status: 403 }),
+      },
+      code: 'http',
+      status: 403,
+    },
+  ]) {
+    it(`preserves the rules-based error identity for precomputed ${name}`, async () => {
+      await assert.rejects(fetchPrecomputedConfiguration(options), error => {
+        assert.ok(error instanceof ConfigurationFetchError)
+        assert.strictEqual(error.code, code)
+        assert.strictEqual(error.status, status)
+        return true
+      })
+    })
+  }
 
   for (const format of ['commonjs', 'module']) {
     for (const entry of ['openfeature.js', 'openfeature/rules-based.js']) {
