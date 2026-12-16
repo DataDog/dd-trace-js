@@ -165,8 +165,9 @@ const instrumentedConstructors = new WeakMap()
  * @param {{ Hono: HonoConstructor }} hono
  * @param {string} _version
  * @param {boolean} [isIitm]
+ * @param {{ moduleName?: string }} [hookMeta]
  */
-function wrapHono (hono, _version, isIitm) {
+function wrapHono (hono, _version, isIitm, hookMeta) {
   const OriginalHono = hono.Hono
   let Hono = instrumentedConstructors.get(OriginalHono)
   if (Hono === OriginalHono) {
@@ -174,16 +175,26 @@ function wrapHono (hono, _version, isIitm) {
   }
 
   if (!Hono) {
-    Hono = class Hono extends OriginalHono {
-      /** @param {unknown} instance */
-      static [Symbol.hasInstance] (instance) {
-        return this === Hono ? instance instanceof OriginalHono : super[Symbol.hasInstance](instance)
+    if (!isIitm && hookMeta?.moduleName === 'hono') {
+      /**
+       * @class
+       * @param {...(object | undefined)} args
+       */
+      Hono = function Hono (...args) {
+        if (!new.target) return Reflect.apply(OriginalHono, this, args)
+        const instance = Reflect.construct(OriginalHono, args, new.target)
+        instrumentHonoInstance(instance)
+        return instance
       }
-
-      /** @param {...(object | undefined)} args */
-      constructor (...args) {
-        super(...args)
-        instrumentHonoInstance(this)
+      Object.setPrototypeOf(Hono, OriginalHono)
+      Object.defineProperty(Hono, 'prototype', { value: OriginalHono.prototype, writable: false })
+    } else {
+      Hono = class Hono extends OriginalHono {
+        /** @param {...(object | undefined)} args */
+        constructor (...args) {
+          super(...args)
+          instrumentHonoInstance(this)
+        }
       }
     }
     instrumentedConstructors.set(OriginalHono, Hono)

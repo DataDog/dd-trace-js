@@ -516,6 +516,11 @@ describe('Bun.serve', function () {
       const { Hono: ImportedHono } = await import('hono')
       class SubApp extends Hono {}
       const app = new Hono()
+      assert.strictEqual(Hono.prototype, ImportedHono.prototype)
+      assert.strictEqual(Hono[Symbol.hasInstance], Function.prototype[Symbol.hasInstance])
+      assert.strictEqual(app.constructor, ImportedHono)
+      assert.throws(() => Hono(), TypeError)
+      assert.ok(app instanceof ImportedHono)
       assert.ok(new ImportedHono() instanceof Hono)
       assert.ok(new SubApp() instanceof SubApp)
       assert.ok(!(app instanceof SubApp))
