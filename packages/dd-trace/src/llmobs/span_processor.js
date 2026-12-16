@@ -77,6 +77,14 @@ class LLMObservabilitySpan {
   }
 }
 
+/**
+ * @this {LLMObservabilitySpan}
+ * @param {string | undefined} value
+ */
+function setProcessorIntent (value) {
+  Object.defineProperty(this, 'intent', { configurable: true, enumerable: true, value, writable: true })
+}
+
 class LLMObsSpanProcessor {
   /** @type {Map<import('../opentracing/span'), object>} */
   #cachedEvents = new Map()
@@ -323,13 +331,20 @@ class LLMObsSpanProcessor {
 
     if (userProcessor) {
       if (intent) {
-        // Keep the captured value out of enumerable span data.
-        Object.defineProperty(llmObsSpan, 'capturedIntent', { value: intent })
+        const capturedIntent = intent
+        // Copying enumerable fields must not opt in to exporting captured intent.
+        Object.defineProperty(llmObsSpan, 'intent', {
+          configurable: true,
+          get () {
+            return capturedIntent
+          },
+          set: setProcessorIntent,
+        })
       }
       processedSpan = this.#runProcessor(llmObsSpan, userProcessor)
       if (processedSpan === undefined) return null
 
-      intent = Object.hasOwn(processedSpan, 'intent') ? processedSpan.intent : undefined
+      intent = Object.getOwnPropertyDescriptor(processedSpan, 'intent')?.value
     }
     if (typeof intent === 'string' && intent) meta.intent = intent
 

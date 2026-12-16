@@ -807,7 +807,7 @@ llmobs.registerProcessor((llmobsSpan) => {
     llmobsSpan.expectedOutput = { redacted: true }
   }
 
-  if (llmobsSpan.capturedIntent !== undefined) {
+  if (llmobsSpan.intent !== undefined) {
     llmobsSpan.intent = '[redacted]'
   }
 

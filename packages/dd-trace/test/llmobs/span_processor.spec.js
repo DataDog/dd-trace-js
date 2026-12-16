@@ -486,16 +486,17 @@ describe('span processor', () => {
 
       const { meta } = processToolIntent()
       assert.strictEqual(Object.hasOwn(meta, 'intent'), false)
-      assert.strictEqual(received.capturedIntent, 'Check the weather')
-      assert.strictEqual(received.intent, undefined)
-      assert.strictEqual(Object.getOwnPropertyDescriptor(received, 'capturedIntent').writable, false)
-      assert.strictEqual(Object.keys(received).includes('capturedIntent'), false)
+      assert.strictEqual(received.intent, 'Check the weather')
+      assert.strictEqual(Object.keys(received).includes('intent'), false)
       assert.strictEqual(meta.input.value, '[redacted]')
     })
 
     for (const [description, change, expected] of [
       ['omits intent when copying enumerable fields', span => { Object.assign(span, { ...span }) }, undefined],
-      ['keeps intent on explicit assignment', span => { span.intent = span.capturedIntent }, 'Check the weather'],
+      ['keeps intent on explicit assignment', span => {
+        const { intent } = span
+        span.intent = intent
+      }, 'Check the weather'],
       ['sends redacted intent', span => { span.intent = '[redacted]' }, '[redacted]'],
       ['omits an empty string', span => { span.intent = '' }, undefined],
       ['omits intent assigned undefined', span => { span.intent = undefined }, undefined],
@@ -504,6 +505,10 @@ describe('span processor', () => {
         span.intent = '[redacted]'
         delete span.intent
       }, undefined],
+      ['sends intent assigned after deletion', span => {
+        delete span.intent
+        span.intent = '[redacted]'
+      }, '[redacted]'],
     ]) {
       it(description, () => {
         processor.setUserSpanProcessor(span => {

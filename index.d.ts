@@ -4700,11 +4700,7 @@ declare namespace tracer {
 
       /**
        * The captured intent for an MCP server tool call.
-       */
-      readonly capturedIntent?: string
-
-      /**
-       * The MCP intent to send. Assign a non-empty string to send it, or `undefined` to omit it.
+       * A processor must assign a non-empty string to send it. Assign `undefined` to omit it.
        */
       intent?: string | undefined
 

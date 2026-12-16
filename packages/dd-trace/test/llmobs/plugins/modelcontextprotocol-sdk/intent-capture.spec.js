@@ -433,7 +433,7 @@ describe('integrations', () => {
         let capturedIntent
         llmobs.registerProcessor(span => {
           if (span.getTag('mcp_tool_kind') === 'server') {
-            capturedIntent = span.capturedIntent
+            capturedIntent = span.intent
             span.output[0].content = '[redacted]'
             llmobs.deregisterProcessor()
           }
