@@ -16,7 +16,9 @@ const legacyCollectorPath = /[/\\]datadog-lambda-js[/\\](?:dist[/\\])?runtime[/\
 
 function initialize () {
   // Configuration is not initialized yet; retain the shim's early, true-only environment gate.
-  if (getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME') === undefined) return
+  // Disabled instrumentation hooks no handler and loads no plugin, so nothing would drain the tree.
+  if (getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME') === undefined ||
+    require('./index').isInstrumentationDisabled()) return
   const ddGlobal = globalThis[Symbol.for('dd-trace')] ??= { beforeExitHandlers: new Set() }
   const lambda = ddGlobal.lambda ??= {}
   if (lambda.coldStart) {
@@ -67,6 +69,8 @@ function initialize () {
   const start = dc.channel('dd-trace:moduleLoadStart')
   const end = dc.channel('dd-trace:moduleLoadEnd')
   const push = data => {
+    // IITM reports an already evaluated import with its namespace and never publishes a matching end.
+    if (data.module !== undefined) return
     const now = Date.now()
     const node = { id: data.request, filename: data.filename, startTime: now, endTime: now, children: [] }
     state.stack.at(-1)?.children.push(node)

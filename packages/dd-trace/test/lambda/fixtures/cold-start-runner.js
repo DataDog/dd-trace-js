@@ -24,7 +24,7 @@ const capture = require('../../../src/lambda/cold-start')
 capture.initialize()
 capture.initialize()
 const subscribed = { start: start.hasSubscribers, end: end.hasSubscribers }
-if (config.noLambda) {
+if (config.inactive) {
   assert.deepStrictEqual(subscribed, before)
   assert.strictEqual(globalThis[Symbol.for('dd-trace')].lambda?.coldStart, undefined)
 } else {
@@ -96,6 +96,9 @@ async function main () {
     if (config.outcome === 'reject') await assert.rejects(result, error => error === failure)
     else assert.strictEqual(await result, 42)
     assert.strictEqual(capture.getTraceTree().length, 0, 'completed invocations drain all recorded roots')
+    if (!config.inactive) {
+      assert.deepStrictEqual(globalThis[Symbol.for('dd-trace')].lambda.coldStart.stack, [], 'no load stays open')
+    }
     assert.strictEqual(tracer.scope().active(), null)
   }
   process.stdout.write(JSON.stringify({ coldStartResult: { subscribed, before, invocations: invocation } }) + '\n')

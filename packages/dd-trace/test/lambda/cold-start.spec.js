@@ -2,10 +2,12 @@
 
 const assert = require('node:assert/strict')
 const { spawnSync } = require('node:child_process')
+const path = require('node:path')
 
 const { describe, it } = require('mocha')
 
-function invoke (config, env = {}) {
+/** @param {Record<string, string|undefined>} env Overrides; undefined removes a variable. */
+function getEnv (env = {}) {
   const processEnv = {
     ...process.env,
     AWS_LAMBDA_FUNCTION_NAME: 'cold-start-native',
@@ -22,9 +24,13 @@ function invoke (config, env = {}) {
     'OTEL_TRACES_EXPORTER', 'OTEL_LOGS_EXPORTER', 'OTEL_METRICS_EXPORTER']) delete processEnv[key]
   Object.assign(processEnv, env)
   for (const key of Object.keys(processEnv)) if (processEnv[key] === undefined) delete processEnv[key]
+  return processEnv
+}
+
+function invoke (config, env = {}) {
   const result = spawnSync(process.execPath, [require.resolve('./fixtures/cold-start-runner'),
     JSON.stringify({ capture: true, inferred: false, ...config })], {
-    env: processEnv, encoding: 'utf8', timeout: 5000,
+    env: getEnv(env), encoding: 'utf8', timeout: 5000,
   })
   assert.strictEqual(result.status, 0, result.stderr || result.stdout)
   const records = result.stdout.split('\n').flatMap(line => {
@@ -127,8 +133,23 @@ describe('Lambda cold-start startup and lifecycle', () => {
   }
 
   it('leaves non-Lambda startup without a collector or sandbox state', () => {
-    const spans = invoke({ noLambda: true, capture: false }, { AWS_LAMBDA_FUNCTION_NAME: undefined })
+    const spans = invoke({ inactive: true, capture: false }, { AWS_LAMBDA_FUNCTION_NAME: undefined })
     assert.strictEqual(spans.filter(s => s.name === 'aws.lambda').length, 0)
+  })
+
+  for (const name of ['aws-lambda', 'lambda']) {
+    it(`leaves startup without a collector while instrumentation ${name} is disabled`, () => {
+      const spans = invoke({ inactive: true, capture: false }, { DD_TRACE_DISABLED_INSTRUMENTATIONS: name })
+      assert.strictEqual(spans.filter(s => s.name === 'aws.lambda').length, 0)
+    })
+  }
+
+  it('completes requires that follow an import reported without a load end', () => {
+    const result = spawnSync(process.execPath, [
+      '--import', path.join(__dirname, '../../../../initialize.mjs'),
+      path.join(__dirname, 'fixtures/cold-start-esm.mjs'),
+    ], { env: getEnv({ DD_TRACE_STARTUP_LOGS: 'false' }), encoding: 'utf8', timeout: 5000 })
+    assert.strictEqual(result.status, 0, result.stderr || result.stdout)
   })
 
   it('keeps tracing-disabled handlers working without module-load accumulation', () => {

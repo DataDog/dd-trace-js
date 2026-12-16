@@ -24,7 +24,11 @@ if (!global._ddtrace) {
     }
   })
 
-  require('./lambda/cold-start').initialize()
+  // Cold start capture must subscribe before tracer modules load; elsewhere, load none of it.
+  const { getEnvironmentVariable } = require('./config/helper')
+  if (getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME') !== undefined) {
+    require('./lambda/cold-start').initialize()
+  }
 
   const TracerProxy = require('.')
 
