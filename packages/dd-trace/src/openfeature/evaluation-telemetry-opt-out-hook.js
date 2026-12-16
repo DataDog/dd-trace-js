@@ -3,11 +3,13 @@
 const PARAMETER = 'dd_evaluation_telemetry_opt_out'
 const OPT_OUT_DECISION = 'evaluationTelemetryOptedOut'
 
-/** Gates an owned finally-only telemetry hook without changing evaluation or exposure handling. */
+/** Gates an owned telemetry hook without changing evaluation or exposure handling. */
 class EvaluationTelemetryOptOutHook {
   #delegate
 
-  /** @param {import('@openfeature/server-sdk').Hook} delegate */
+  /**
+   * @param {import('@openfeature/server-sdk').Hook & { discardDependencyEvaluations?: Function }} delegate
+   */
   constructor (delegate) {
     this.#delegate = delegate
   }
@@ -32,7 +34,10 @@ class EvaluationTelemetryOptOutHook {
    */
   finally (hookContext, evaluationDetails, hints) {
     const optedOut = hookContext.hookData.get(OPT_OUT_DECISION) === true
-    if (!optedOut) return this.#delegate.finally?.(hookContext, evaluationDetails, hints)
+    if (optedOut) {
+      return this.#delegate.discardDependencyEvaluations?.(hookContext, evaluationDetails, hints)
+    }
+    return this.#delegate.finally?.(hookContext, evaluationDetails, hints)
   }
 }
 

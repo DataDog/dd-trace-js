@@ -14,7 +14,8 @@ require('../setup/core')
 
 const VECTORS_PATH = path.join(__dirname, 'ffe-system-test-data', 'flag-selection', 'selection-vectors.json')
 const DEFAULT_ENDPOINT =
-  'https://ufc-server.ff-cdn.datadoghq.com/api/v2/feature-flagging/config/rules-based/server?dd_env=my+env'
+  'https://ufc-server.ff-cdn.datadoghq.com/api/v2/feature-flagging/config/rules-based/server' +
+  '?dd_env=my+env&cap_dependent-flags-variant-key=v1'
 const NOT_SENT = 'featureFlags.flagSelection was not sent (%s: %s). Loading the full flag configuration.'
 const REMOTE_CONFIG_WARNING = 'featureFlags.flagSelection is not supported when flags are delivered through ' +
   'Remote Config. Loading the full flag configuration.'
@@ -202,7 +203,8 @@ describe('OpenFeature flag selection', () => {
 
       assert.strictEqual(
         resolved.endpoint.toString(),
-        'https://flags.example.test/custom/ufc?tenant=one&selected_flag_tags=mobile'
+        'https://flags.example.test/custom/ufc?tenant=one&cap_dependent-flags-variant-key=v1' +
+        '&selected_flag_tags=mobile'
       )
       assert.strictEqual(resolved.flagSelectionSent, true)
     })
@@ -214,7 +216,8 @@ describe('OpenFeature flag selection', () => {
 
       assert.strictEqual(
         resolved.endpoint.toString(),
-        'http://127.0.0.1:8080/api/v2/feature-flagging/config/rules-based/server?selected_flag_key_patterns=search.%2A'
+        'http://127.0.0.1:8080/api/v2/feature-flagging/config/rules-based/server' +
+        '?cap_dependent-flags-variant-key=v1&selected_flag_key_patterns=search.%2A'
       )
     })
 
@@ -254,21 +257,22 @@ describe('OpenFeature flag selection', () => {
 
     it('sends a request URL of exactly 8192 bytes and drops the selection one byte over', () => {
       const base = 'https://flags.example.test/ufc?pad='
+      const capability = '&cap_dependent-flags-variant-key=v1'
       const parameter = '&selected_flag_tags=mobile'
 
       config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL =
-        base + 'p'.repeat(8192 - base.length - parameter.length)
+        base + 'p'.repeat(8192 - base.length - capability.length - parameter.length)
       const atLimit = createSourceConfig({ tags: ['mobile'] })
 
       assert.strictEqual(atLimit.endpoint.toString().length, 8192)
       assert.strictEqual(atLimit.flagSelectionSent, true)
       sinon.assert.notCalled(log.error)
 
-      const overLimitUrl = base + 'p'.repeat(8193 - base.length - parameter.length)
+      const overLimitUrl = base + 'p'.repeat(8193 - base.length - capability.length - parameter.length)
       config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL = overLimitUrl
       const overLimit = createSourceConfig({ tags: ['mobile'] })
 
-      assert.strictEqual(overLimit.endpoint.toString(), overLimitUrl)
+      assert.strictEqual(overLimit.endpoint.toString(), `${overLimitUrl}${capability}`)
       assert.strictEqual(overLimit.flagSelectionSent, false)
       assertDropped('too_many_values', URL_LIMIT)
     })

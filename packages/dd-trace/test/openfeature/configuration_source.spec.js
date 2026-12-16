@@ -54,7 +54,8 @@ describe('OpenFeature configuration source', () => {
 
     assert.strictEqual(
       resolved.endpoint.toString(),
-      'https://ufc-server.ff-cdn.datadoghq.com/api/v2/feature-flagging/config/rules-based/server?dd_env=my+env'
+      'https://ufc-server.ff-cdn.datadoghq.com/api/v2/feature-flagging/config/rules-based/server' +
+      '?dd_env=my+env&cap_dependent-flags-variant-key=v1'
     )
     assert.strictEqual(resolved.apiKey, 'test-api-key')
     assert.strictEqual(resolved.pollIntervalMs, 30_000)
@@ -67,7 +68,8 @@ describe('OpenFeature configuration source', () => {
 
     assert.strictEqual(
       createSourceConfig().endpoint.toString(),
-      'https://ufc-server.ff-cdn.datad0g.com/api/v2/feature-flagging/config/rules-based/server?dd_env=staging'
+      'https://ufc-server.ff-cdn.datad0g.com/api/v2/feature-flagging/config/rules-based/server' +
+      '?dd_env=staging&cap_dependent-flags-variant-key=v1'
     )
   })
 
@@ -76,7 +78,8 @@ describe('OpenFeature configuration source', () => {
 
     assert.strictEqual(
       createSourceConfig().endpoint.toString(),
-      'https://ufc-server.ff-cdn.mock-intake.invalid/api/v2/feature-flagging/config/rules-based/server?dd_env=my+env'
+      'https://ufc-server.ff-cdn.mock-intake.invalid/api/v2/feature-flagging/config/rules-based/server' +
+      '?dd_env=my+env&cap_dependent-flags-variant-key=v1'
     )
   })
 
@@ -102,7 +105,8 @@ describe('OpenFeature configuration source', () => {
     const resolved = createSourceConfig()
     assert.strictEqual(
       resolved.endpoint.toString(),
-      'http://127.0.0.1:8080/api/v2/feature-flagging/config/rules-based/server'
+      'http://127.0.0.1:8080/api/v2/feature-flagging/config/rules-based/server' +
+      '?cap_dependent-flags-variant-key=v1'
     )
   })
 
@@ -113,7 +117,7 @@ describe('OpenFeature configuration source', () => {
       const resolved = createSourceConfig()
       assert.strictEqual(
         resolved.endpoint.toString(),
-        `${baseUrl}/api/v2/feature-flagging/config/rules-based/server`
+        `${baseUrl}/api/v2/feature-flagging/config/rules-based/server?cap_dependent-flags-variant-key=v1`
       )
       assert.strictEqual(resolved.apiKey, undefined)
     })
@@ -126,21 +130,34 @@ describe('OpenFeature configuration source', () => {
     const resolved = createSourceConfig()
     assert.strictEqual(
       resolved.endpoint.toString(),
-      'http://flags.dev.internal:8080/api/v2/feature-flagging/config/rules-based/server'
+      'http://flags.dev.internal:8080/api/v2/feature-flagging/config/rules-based/server' +
+      '?cap_dependent-flags-variant-key=v1'
     )
     assert.strictEqual(resolved.apiKey, undefined)
   })
 
-  it('preserves an exact configured path and query', () => {
+  it('preserves a custom query while setting the dependent flag capability', () => {
     config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL =
-      'https://example.com/custom/ufc?tenant=one'
+      'https://example.com/custom/ufc?tenant=one&cap_dependent-flags-variant-key=unsupported'
 
     const resolved = createSourceConfig()
     assert.strictEqual(
       resolved.endpoint.toString(),
-      'https://example.com/custom/ufc?tenant=one'
+      'https://example.com/custom/ufc?tenant=one&cap_dependent-flags-variant-key=v1'
     )
     assert.strictEqual(resolved.apiKey, undefined)
+  })
+
+  it('preserves raw custom query bytes while replacing the dependent flag capability', () => {
+    config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL =
+      'https://example.com/custom/ufc?token=a%20b&sig=~foo&&tenant&' +
+      'cap%5Fdependent-flags-variant-key=unsupported'
+
+    const resolved = createSourceConfig()
+    assert.strictEqual(
+      resolved.endpoint.toString(),
+      'https://example.com/custom/ufc?token=a%20b&sig=~foo&&tenant&cap_dependent-flags-variant-key=v1'
+    )
   })
 
   it('logs only the origin, dropping credentials, path, and query, when starting the agentless source', () => {
@@ -189,7 +206,8 @@ describe('OpenFeature configuration source', () => {
 
     assert.strictEqual(
       resolved.endpoint.toString(),
-      'https://ufc-server.ff-cdn.ddog-gov.com/api/v2/feature-flagging/config/rules-based/server?dd_env=prod'
+      'https://ufc-server.ff-cdn.ddog-gov.com/api/v2/feature-flagging/config/rules-based/server' +
+      '?dd_env=prod&cap_dependent-flags-variant-key=v1'
     )
     sinon.assert.calledOnce(AgentlessConfigurationSource)
     sinon.assert.calledWithNew(AgentlessConfigurationSource)
@@ -214,7 +232,10 @@ describe('OpenFeature configuration source', () => {
 
     const resolved = createSourceConfig()
 
-    assert.strictEqual(resolved.endpoint.toString(), 'https://flags.example.test/custom/ufc?tenant=test')
+    assert.strictEqual(
+      resolved.endpoint.toString(),
+      'https://flags.example.test/custom/ufc?tenant=test&cap_dependent-flags-variant-key=v1'
+    )
     sinon.assert.notCalled(log.warn)
   })
 
