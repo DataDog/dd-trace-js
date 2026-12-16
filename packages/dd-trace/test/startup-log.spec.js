@@ -16,7 +16,7 @@ const configWithStartupLogs = {
   scope: 'async_hooks',
   agent: { DD_TRACE_AGENT_URL: new URL('http://example.com:4321/') },
   debug: true,
-  startupLogs: true,
+  logging: { DD_TRACE_STARTUP_LOGS: true },
   sampling: {
     DD_TRACE_SAMPLE_RATE: 1,
   },
@@ -233,8 +233,7 @@ describe('startup log guards', () => {
     } = require('../src/startup-log')
     setStartupLogConfig({
       ...configWithStartupLogs,
-      logging: { ...configWithStartupLogs.logging },
-      startupLogs: false,
+      logging: { ...configWithStartupLogs.logging, DD_TRACE_STARTUP_LOGS: false },
     })
     setStartupLogPluginManager({ _pluginsByName: { http: {} } })
     startupLog()

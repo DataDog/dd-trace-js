@@ -18,9 +18,11 @@ describe('Multi-Tenant Routing', () => {
   let writer
 
   const config = {
-    agent: { DD_SITE: 'default-site.com' },
-    hostname: 'localhost',
-    port: 8126,
+    agent: {
+      DD_AGENT_HOST: 'localhost',
+      DD_SITE: 'default-site.com',
+      DD_TRACE_AGENT_PORT: 8126,
+    },
     DD_API_KEY: 'default-key',
   }
 

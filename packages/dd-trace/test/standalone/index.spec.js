@@ -31,7 +31,9 @@ describe('Disabled APM Tracing or Standalone', () => {
 
   beforeEach(() => {
     config = {
-      apmTracingEnabled: false,
+      tracing: {
+        DD_APM_TRACING_ENABLED: false,
+      },
 
       resource: {},
 
@@ -71,7 +73,7 @@ describe('Disabled APM Tracing or Standalone', () => {
     })
 
     it('should not subscribe to extract if apmTracing enabled', () => {
-      config.apmTracingEnabled = true
+      config.tracing.DD_APM_TRACING_ENABLED = true
 
       standalone.configure(config)
 
@@ -108,7 +110,9 @@ describe('Disabled APM Tracing or Standalone', () => {
     })
 
     it('should not return a prioritySampler when standalone ASM is disabled', () => {
-      const prioritySampler = standalone.configure({ apmTracingEnabled: true })
+      const prioritySampler = standalone.configure({
+        tracing: { DD_APM_TRACING_ENABLED: true },
+      })
 
       assert.strictEqual(prioritySampler, undefined)
     })
@@ -197,14 +201,14 @@ describe('Disabled APM Tracing or Standalone', () => {
             assert.match(injected.traceparent, /-01$/)
             assert.strictEqual(TraceState.fromString(injected.tracestate).get('ot'), 'rv:123456789abcde;extra:value')
           } finally {
-            standalone.configure({ apmTracingEnabled: true })
+            standalone.configure({ tracing: { DD_APM_TRACING_ENABLED: true } })
           }
         })
       }
     }
 
     it('should keep priority if apm tracing is enabled', () => {
-      config.apmTracingEnabled = true
+      config.tracing.DD_APM_TRACING_ENABLED = true
       standalone.configure(config)
 
       const carrier = {
@@ -287,12 +291,12 @@ describe('Disabled APM Tracing or Standalone', () => {
         assert.strictEqual(extracted._sampling.priority, USER_KEEP)
         assert.strictEqual(extracted._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], '02')
       } finally {
-        standalone.configure({ apmTracingEnabled: true })
+        standalone.configure({ tracing: { DD_APM_TRACING_ENABLED: true } })
       }
     })
 
     it('should inject trace context when standalone is disabled', () => {
-      config.apmTracingEnabled = true
+      config.tracing.DD_APM_TRACING_ENABLED = true
 
       const span = new DatadogSpan(tracer, processor, prioritySampler, {
         operationName: 'operation',

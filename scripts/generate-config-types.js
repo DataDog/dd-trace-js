@@ -35,7 +35,7 @@ const BASE_TYPES = {
 
 const SIMPLE_ALLOWED_VALUE = /^[A-Za-z0-9 _./:-]+$/
 const PROPERTY_TYPE_OVERRIDES = {
-  port: 'string | number',
+  'agent.DD_TRACE_AGENT_PORT': 'string | number',
   'sampling.DD_SPAN_SAMPLING_RULES': "import('../../../../index').SpanSamplingRule[]",
   'sampling.DD_TRACE_SAMPLING_RULES': "import('../../../../index').SamplingRule[]",
 }

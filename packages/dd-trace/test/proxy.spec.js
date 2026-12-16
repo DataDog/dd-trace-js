@@ -188,9 +188,11 @@ describe('TracerProxy', () => {
       },
       DD_INJECTION_ENABLED: undefined,
       logger: 'logger',
+      logging: {},
       profiling: {},
-      tracing: {},
-      apmTracingEnabled: false,
+      tracing: {
+        DD_APM_TRACING_ENABLED: false,
+      },
       appsec: {},
       iast: {},
       DD_CRASHTRACKING_ENABLED: false,
@@ -201,7 +203,6 @@ describe('TracerProxy', () => {
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: false,
       },
-      codeOriginForSpans: {},
       resource: {
         DD_TAGS: {},
       },
@@ -399,7 +400,7 @@ describe('TracerProxy', () => {
           for (const name of missing) {
             config[name] = undefined
           }
-          config.apmTracingEnabled = true
+          config.tracing.DD_APM_TRACING_ENABLED = true
 
           proxy.init()
 
@@ -888,7 +889,7 @@ describe('TracerProxy', () => {
 
       it('logs missing AI Guard configuration once across remote config updates', () => {
         config.DD_API_KEY = undefined
-        config.apmTracingEnabled = true
+        config.tracing.DD_APM_TRACING_ENABLED = true
 
         proxy.init()
 

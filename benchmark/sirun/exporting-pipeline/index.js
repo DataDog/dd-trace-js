@@ -49,7 +49,7 @@ const config = {
   stats: {
     DD_TRACE_STATS_COMPUTATION_ENABLED: WITH_STATS,
   },
-  tracing: {},
+  tracing: { DD_APM_TRACING_ENABLED: true },
   apmTracingEnabled: true,
   tags,
   resource: { DD_TAGS: tags },
