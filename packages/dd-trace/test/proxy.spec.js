@@ -188,6 +188,7 @@ describe('TracerProxy', () => {
       },
       DD_INJECTION_ENABLED: undefined,
       logger: 'logger',
+      logging: { DD_TRACE_STARTUP_LOGS_OUTPUT: 'stderr-json' },
       profiling: {},
       tracing: {},
       apmTracingEnabled: false,
