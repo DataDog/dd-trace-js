@@ -8,6 +8,7 @@ const {
   TELEMETRY_ENDPOINT_PAYLOAD_SERIALIZATION_MS,
   TELEMETRY_ENDPOINT_PAYLOAD_EVENTS_COUNT,
 } = require('../ci-visibility/telemetry')
+const log = require('../log')
 const { MsgpackChunk, MAX_SIZE, OverflowError } = require('../msgpack')
 const { AgentEncoder, STRING_CACHE_BYPASS_LIMIT } = require('./0.4')
 const {
@@ -26,10 +27,17 @@ const TEST_SESSION_KEYS_LENGTH = 10
 const TEST_AND_SPAN_KEYS_LENGTH = 11
 const EVENT_KEYS_LENGTH = 3
 
+// The intake answers a larger body with a 413, which is not retried, so every event in it is lost.
+const INTAKE_MAX_PAYLOAD_SIZE = 5 * 1024 * 1024 // 5MB
+// Checked before each event, so a payload holds at most this much plus one event.
 const INTAKE_SOFT_LIMIT = 2 * 1024 * 1024 // 2MB
 
 // Prefix is ~1 KB in practice; `MsgpackChunk` resizes on overflow.
 const PREFIX_CHUNK_INITIAL_SIZE = 2048
+// Room kept for the metadata prefix that `makePayload` adds to the events.
+const PREFIX_HEADROOM = 512 * 1024
+// A bigger event could push its payload over the intake limit, so it is dropped on its own instead.
+const MAX_EVENT_SIZE = INTAKE_MAX_PAYLOAD_SIZE - INTAKE_SOFT_LIMIT - PREFIX_HEADROOM
 
 /**
  * @param {string} key fixstr key, must be < 32 UTF-8 bytes.
@@ -93,9 +101,11 @@ function truncateTestLevelMetadataTags (tags) {
 class AgentlessCiVisibilityEncoder extends AgentEncoder {
   #cachedTestLevelsSource
   #cachedTestLevelsLookup
+  #writer
 
   constructor (writer, { tags }) {
     super(writer, INTAKE_SOFT_LIMIT)
+    this.#writer = writer
     // Holds a reference to the live `tags` object (instead of copying `env`/`runtime-id` out of it)
     // so a later change (e.g. a MicroVM clone resume) is picked up at flush time.
     this.tags = tags
@@ -108,6 +118,14 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     this.wildcardMetadataTags = {}
 
     this.reset()
+  }
+
+  /**
+   * Counts events rather than traces: a trace can be split across payloads and lose dropped
+   * events, so only the event count says whether anything is left to send.
+   */
+  count () {
+    return this._eventCount
   }
 
   addMetadataTags (tags) {
@@ -403,14 +421,33 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     }
     const testLevelsMetadataTags = this.#cachedTestLevelsLookup
 
-    this._eventCount += trace.length
-
     for (let i = 0; i < trace.length; i++) {
+      // Events are independent, so a trace too big for one payload goes out across several.
+      if (bytes.length > INTAKE_SOFT_LIMIT) {
+        this.#writer.flush()
+      }
+
       const span = trace[i]
       const type = ALLOWED_CONTENT_TYPES.has(span.type) ? span.type : 'span'
       const version = span.type === 'test' && span.meta && span.meta.test_session_id ? 2 : ENCODING_VERSION
       const content = normalizeSpan(truncateSpan(span))
+      const eventStart = bytes.length
       this._encodeEvent(bytes, type, version, content, testLevelsMetadataTags)
+
+      const eventSize = bytes.length - eventStart
+      if (eventSize > MAX_EVENT_SIZE) {
+        // Events hold copies of cached strings, never references to them, so cutting one out
+        // leaves the cache valid.
+        bytes.length = eventStart
+        log.error(
+          'Test Optimization dropped a %s event of %d bytes, over the %d byte limit for one event',
+          type,
+          eventSize,
+          MAX_EVENT_SIZE
+        )
+        continue
+      }
+      this._eventCount++
     }
 
     if (this._stringBytes.buffer !== stringBufferAtStart) {
