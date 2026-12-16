@@ -410,6 +410,81 @@ describe('spanFormat', () => {
       assert.strictEqual(trace.meta[ERROR_STACK], error.stack)
     })
 
+    describe('error type', () => {
+      function formatError (error) {
+        spanContext._tags.error = error
+        return spanFormat(span).meta
+      }
+
+      function captureError (fn) {
+        try {
+          fn()
+        } catch (error) {
+          return error
+        }
+        assert.fail('expected an error')
+      }
+
+      it('should use the constructor name of a subclass that does not set a name', () => {
+        class PaymentDeclinedError extends Error {}
+        class QuotaExceededError extends Error {}
+
+        function assertWithinLimit (requested, allowed, ErrorType) {
+          if (requested > allowed) {
+            throw new ErrorType(`Limit exceeded: requested ${requested}, allowed ${allowed}`)
+          }
+        }
+
+        const payment = formatError(captureError(() => assertWithinLimit(500, 100, PaymentDeclinedError)))
+        const quota = formatError(captureError(() => assertWithinLimit(20_000, 10_000, QuotaExceededError)))
+
+        assert.strictEqual(payment[ERROR_TYPE], 'PaymentDeclinedError')
+        assert.strictEqual(quota[ERROR_TYPE], 'QuotaExceededError')
+        assert.match(payment[ERROR_STACK], /^Error: Limit exceeded: requested 500, allowed 100\n {4}at assertWithinLimit/)
+      })
+
+      it('should use the constructor name of a subclass of a built-in error type', () => {
+        class InvalidAmountError extends TypeError {}
+
+        assert.strictEqual(formatError(new InvalidAmountError('boom'))[ERROR_TYPE], 'InvalidAmountError')
+      })
+
+      it('should keep a name set on the instance or the prototype', () => {
+        class NamedError extends Error {
+          constructor (message) {
+            super(message)
+            this.name = 'CustomName'
+          }
+        }
+        class PrototypeNamedError extends Error {}
+        PrototypeNamedError.prototype.name = 'PrototypeName'
+        class BuiltInNamedError extends Error {}
+        BuiltInNamedError.prototype.name = 'TypeError'
+        const assigned = new Error('boom')
+        assigned.name = 'AssignedName'
+
+        assert.strictEqual(formatError(new NamedError('boom'))[ERROR_TYPE], 'CustomName')
+        assert.strictEqual(formatError(new PrototypeNamedError('boom'))[ERROR_TYPE], 'PrototypeName')
+        assert.strictEqual(formatError(new BuiltInNamedError('boom'))[ERROR_TYPE], 'TypeError')
+        assert.strictEqual(formatError(assigned)[ERROR_TYPE], 'AssignedName')
+      })
+
+      it('should keep the name of built-in errors and DOMException', () => {
+        assert.strictEqual(formatError(new Error('boom'))[ERROR_TYPE], 'Error')
+        assert.strictEqual(formatError(new TypeError('boom'))[ERROR_TYPE], 'TypeError')
+        assert.strictEqual(formatError(new DOMException('boom', 'AbortError'))[ERROR_TYPE], 'AbortError')
+        assert.strictEqual(formatError(new DOMException('boom', 'TimeoutError'))[ERROR_TYPE], 'TimeoutError')
+        assert.strictEqual(formatError(new DOMException('boom', 'SyntaxError'))[ERROR_TYPE], 'SyntaxError')
+        assert.strictEqual(formatError(new DOMException('boom'))[ERROR_TYPE], 'Error')
+      })
+
+      it('should use the inherited name for an anonymous subclass', () => {
+        const error = new (class extends Error {})('boom')
+
+        assert.strictEqual(formatError(error)[ERROR_TYPE], 'Error')
+      })
+    })
+
     it('should skip error properties without a value', () => {
       const error = new Error('boom')
 

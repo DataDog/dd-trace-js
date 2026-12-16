@@ -398,7 +398,7 @@ describe('OTel Span', () => {
     span.recordException(error, datenow)
 
     const { _tags } = span._ddSpan.context()
-    assert.strictEqual(_tags[ERROR_TYPE], error.name)
+    assert.strictEqual(_tags[ERROR_TYPE], 'TestError')
     assert.strictEqual(_tags[ERROR_MESSAGE], error.message)
     assert.strictEqual(_tags[ERROR_STACK], error.stack)
     assert.strictEqual(_tags[ERROR_FULL_SERIALIZED], inspect(error))
@@ -454,7 +454,7 @@ describe('OTel Span', () => {
     span.recordException(error)
 
     const { _tags } = span._ddSpan.context()
-    assert.strictEqual(_tags[ERROR_TYPE], error.name)
+    assert.strictEqual(_tags[ERROR_TYPE], 'TestError')
     assert.strictEqual(_tags[ERROR_MESSAGE], error.message)
     assert.strictEqual(_tags[ERROR_STACK], error.stack)
 

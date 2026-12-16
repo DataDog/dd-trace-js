@@ -86,11 +86,34 @@ function normalizePluginEnvName (envPluginName, makeLowercase = false) {
   return makeLowercase ? envPluginName.toLowerCase() : envPluginName
 }
 
+const BUILT_IN_ERROR_NAMES = new Set([
+  'AggregateError',
+  'Error',
+  'EvalError',
+  'RangeError',
+  'ReferenceError',
+  'SuppressedError',
+  'SyntaxError',
+  'TypeError',
+  'URIError',
+])
+
+/** @param {Error} error */
+function getErrorType (error) {
+  if (Object.hasOwn(error, 'name')) return error.name
+  let prototype = Object.getPrototypeOf(error)
+  while (prototype && !Object.hasOwn(prototype, 'name')) {
+    prototype = Object.getPrototypeOf(prototype)
+  }
+  return (BUILT_IN_ERROR_NAMES.has(prototype?.constructor?.name) && error.constructor?.name) || error.name
+}
+
 function addErrorProperties (object, error) {
   object[ERROR_MESSAGE] = error.message || (error.code ?? '')
-  object[ERROR_TYPE] = (error.constructor ? error.constructor.name : error.name) ?? ''
+  object[ERROR_TYPE] = getErrorType(error) ?? ''
   object[ERROR_STACK] = error.stack ?? ''
   object[ERROR_FULL_SERIALIZED] = inspect(error, { colors: true })
+  return object
 }
 
 function addErrorTagsToSpan (span, error) {
