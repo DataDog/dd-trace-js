@@ -33,6 +33,8 @@ describe('Disabled APM Tracing or Standalone', () => {
     config = {
       apmTracingEnabled: false,
 
+      resource: {},
+
       baggage: {
         DD_TRACE_BAGGAGE_MAX_BYTES: 8192,
         DD_TRACE_BAGGAGE_MAX_ITEMS: 64,

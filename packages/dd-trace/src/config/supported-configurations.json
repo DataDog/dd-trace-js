@@ -1080,6 +1080,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "namespace": "resource",
         "configurationNames": [
           "env"
         ],
@@ -2162,6 +2163,7 @@
       {
         "implementation": "A",
         "type": "map",
+        "namespace": "resource",
         "default": "",
         "configurationNames": [
           "tags"
@@ -4214,6 +4216,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "configurationNames": [
           "reportHostname"
         ],
@@ -4521,6 +4524,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "namespace": "resource",
         "configurationNames": [
           "version"
         ],
