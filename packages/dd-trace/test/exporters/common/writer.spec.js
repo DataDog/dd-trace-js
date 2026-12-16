@@ -52,7 +52,30 @@ describe('common Writer', () => {
     writer.flush(done)
 
     sinon.assert.calledOnce(encoder.reset)
-    sinon.assert.calledOnce(log.error)
+    sinon.assert.calledOnceWithExactly(
+      log.error,
+      'Writer dropped %d trace(s) that exceeded the %d byte chunk cap',
+      2,
+      MAX_SIZE
+    )
+    sinon.assert.notCalled(writer._sendPayload)
+    sinon.assert.calledOnce(done)
+  })
+
+  it('logs the custom limit when makePayload throws an OverflowError with a lower cap', () => {
+    const customLimit = 5 * 1024 * 1024
+    encoder.makePayload.throws(new OverflowError(customLimit + 1, customLimit))
+    const done = sinon.stub()
+
+    writer.flush(done)
+
+    sinon.assert.calledOnce(encoder.reset)
+    sinon.assert.calledOnceWithExactly(
+      log.error,
+      'Writer dropped %d trace(s) that exceeded the %d byte chunk cap',
+      2,
+      customLimit
+    )
     sinon.assert.notCalled(writer._sendPayload)
     sinon.assert.calledOnce(done)
   })

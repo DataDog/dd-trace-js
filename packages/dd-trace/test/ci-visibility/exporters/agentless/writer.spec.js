@@ -3,10 +3,14 @@
 const assert = require('node:assert/strict')
 
 const { describe, it, beforeEach } = require('mocha')
-const sinon = require('sinon')
+const msgpack = require('@msgpack/msgpack')
 const proxyquire = require('proxyquire')
+const sinon = require('sinon')
 
 require('../../../../../dd-trace/test/setup/core')
+const id = require('../../../../src/id')
+const { INTAKE_MAX_PAYLOAD_SIZE } = require('../../../../src/encode/agentless-ci-visibility')
+const { MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION } = require('../../../../src/encode/tags-processors')
 
 let Writer
 let writer
@@ -228,6 +232,85 @@ describe('CI Visibility Writer', () => {
           )
           done()
         })
+      })
+    })
+  })
+
+  describe('payload size enforcement with real encoder', () => {
+    function createRealWriter () {
+      const sentPayloads = []
+      const realRequest = sinon.stub().callsFake((data, _options, callback) => {
+        sentPayloads.push(data)
+        callback(null, 'OK', 200)
+        return false
+      })
+      const realLog = { debug: sinon.stub(), error: sinon.stub() }
+      const RealWriter = proxyquire('../../../../src/ci-visibility/exporters/agentless/writer', {
+        '../agents': { getAgent },
+        '../request': realRequest,
+        '../../../ci-visibility/telemetry': { incrementCountMetric, distributionMetric },
+        '../../../log': realLog,
+      })
+      return {
+        realWriter: new RealWriter({ url, tags }),
+        sentPayloads,
+        realRequest,
+        realLog,
+      }
+    }
+
+    function createSpan (name, metaChunkCount) {
+      const value = 'x'.repeat(MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION)
+      const meta = {}
+      for (let i = 0; i < metaChunkCount; i++) {
+        meta[`k${i}`] = value
+      }
+      return {
+        trace_id: id('1234abcd1234abcd'),
+        span_id: id('1234abcd1234abcd'),
+        parent_id: id('1234abcd1234abcd'),
+        name,
+        resource: name,
+        service: 'test-service',
+        type: 'test',
+        error: 0,
+        meta,
+        metrics: {},
+        start: 123,
+        duration: 456,
+      }
+    }
+
+    it('splits oversized traces across requests so no payload sent to /api/v2/citestcycle exceeds 5 MiB', done => {
+      const { realWriter, sentPayloads } = createRealWriter()
+
+      assert.strictEqual(realWriter.append([createSpan('buffered-1.8m', 360)]), true)
+      assert.strictEqual(realWriter.append([createSpan('incoming-3.5m', 710)]), true)
+      assert.strictEqual(realWriter.append([createSpan('trailing-small', 1)]), true)
+
+      realWriter.flush(() => {
+        assert.strictEqual(sentPayloads.length, 3)
+        for (const payload of sentPayloads) {
+          assert.ok(Buffer.byteLength(payload) <= INTAKE_MAX_PAYLOAD_SIZE)
+        }
+        const names = sentPayloads.flatMap(payload =>
+          msgpack.decode(payload, { useBigInt64: true }).events.map(event => event.content.name)
+        )
+        assert.deepStrictEqual(names, ['buffered-1.8m', 'incoming-3.5m', 'trailing-small'])
+        done()
+      })
+    })
+
+    it('drops payloads cleanly without throwing if late metadata pushes makePayload past 5 MiB', done => {
+      const { realWriter, sentPayloads } = createRealWriter()
+
+      realWriter.append([createSpan('buffered', 360)])
+      realWriter.addMetadataTags({ '*': { late_meta: 'm'.repeat(3_600_000) } })
+
+      realWriter.flush(() => {
+        assert.strictEqual(sentPayloads.length, 0)
+        assert.strictEqual(realWriter._encoder.count(), 0)
+        done()
       })
     })
   })

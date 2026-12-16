@@ -28,16 +28,35 @@ describe('agentless-ci-visibility-encode', () => {
   let encoder
   let writer
   let logger
+  let incrementCountMetric
+  let distributionMetric
+  let monotonicNow
   let trace
   let AgentlessCiVisibilityEncoder
+  let INTAKE_MAX_PAYLOAD_SIZE
 
   beforeEach(() => {
     logger = {
       debug: sinon.stub(),
+      error: sinon.stub(),
     }
-    AgentlessCiVisibilityEncoder = proxyquire('../../src/encode/agentless-ci-visibility', {
+    incrementCountMetric = sinon.stub()
+    distributionMetric = sinon.stub()
+    let nowMs = 0
+    monotonicNow = sinon.stub().callsFake(() => nowMs)
+    monotonicNow.advance = deltaMs => {
+      nowMs += deltaMs
+    }
+    const encoderModule = proxyquire('../../src/encode/agentless-ci-visibility', {
       '../log': logger,
-    }).AgentlessCiVisibilityEncoder
+      '../ci-visibility/telemetry': {
+        incrementCountMetric,
+        distributionMetric,
+        monotonicNow,
+      },
+    })
+    AgentlessCiVisibilityEncoder = encoderModule.AgentlessCiVisibilityEncoder
+    INTAKE_MAX_PAYLOAD_SIZE = encoderModule.INTAKE_MAX_PAYLOAD_SIZE
     writer = { flush: sinon.spy() }
     encoder = new AgentlessCiVisibilityEncoder(writer, { tags: {} })
 
@@ -760,5 +779,401 @@ describe('agentless-ci-visibility-encode', () => {
     for (const key of Object.keys(encoder._stringMap)) {
       assert.strictEqual(encoder._stringMap[key].buffer, finalBuffer.buffer)
     }
+  })
+
+  describe('payload size limits', () => {
+    const CHUNK_VALUE = 'a'.repeat(MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION)
+
+    function createFlushingEncoder (tags = {}) {
+      const payloads = []
+      const flushingWriter = {
+        flush: sinon.spy(() => {
+          if (localEncoder.count() > 0) {
+            payloads.push(localEncoder.makePayload())
+          }
+        }),
+      }
+      const localEncoder = new AgentlessCiVisibilityEncoder(flushingWriter, { tags })
+      return { encoder: localEncoder, writer: flushingWriter, payloads }
+    }
+
+    function createSizedSpan (name, metaChunkCount, padLength = 1000) {
+      const meta = { pad: 'p'.repeat(padLength) }
+      for (let i = 0; i < metaChunkCount; i++) {
+        meta[`k${i}`] = CHUNK_VALUE
+      }
+      return {
+        ...trace[0],
+        type: 'test',
+        name,
+        meta,
+        metrics: {},
+      }
+    }
+
+    function measurePrefixSize (tags = {}, metadata = undefined) {
+      const probe = new AgentlessCiVisibilityEncoder({ flush: () => {} }, { tags })
+      if (metadata) probe.addMetadataTags(metadata)
+      return probe.makePayload().length
+    }
+
+    function createSpanWithExactEncodedSize (name, targetEventBytes) {
+      // Each 5000-byte value with a short fixstr key (`k0`..`k999`) encodes to ~5009-5011 bytes.
+      // Using two str32 pad keys (each adjustable across 32..5000 bytes) spans >9900 bytes with no gaps.
+      const approxChunkBytes = MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION + 10
+      let chunkCount = Math.max(0, Math.floor((targetEventBytes - 4000) / approxChunkBytes))
+      const basePad = 1000
+      const build = (count, padA, padB) => {
+        const span = createSizedSpan(name, count, padA)
+        span.meta.pad2 = 'q'.repeat(padB)
+        return span
+      }
+      const measure = count => {
+        const probeSpan = build(count, basePad, basePad)
+        const probe = new AgentlessCiVisibilityEncoder({ flush: () => {} }, { tags: {} })
+        probe._encodeEvent(probe._traceBytes, 'test', 1, {
+          ...probeSpan,
+          meta: { ...probeSpan.meta },
+          metrics: {},
+        })
+        return probe._traceBytes.length
+      }
+      let delta = targetEventBytes - measure(chunkCount)
+      const maxTotalPad = MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION * 2
+      while (basePad * 2 + delta > maxTotalPad) {
+        chunkCount++
+        delta = targetEventBytes - measure(chunkCount)
+      }
+      while (basePad * 2 + delta < 64 && chunkCount > 0) {
+        chunkCount--
+        delta = targetEventBytes - measure(chunkCount)
+      }
+      const totalPad = basePad * 2 + delta
+      const padA = Math.min(MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION, Math.max(32, Math.floor(totalPad / 2)))
+      const padB = totalPad - padA
+      assert.ok(
+        padA >= 32 && padA <= MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION &&
+        padB >= 32 && padB <= MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION,
+        `pad lengths (${padA}, ${padB}) must stay in str32 non-truncated range`
+      )
+      return build(chunkCount, padA, padB)
+    }
+
+    it('reports buffered event count across empty and multi-event traces', () => {
+      encoder.encode([])
+      assert.strictEqual(encoder.count(), 0)
+
+      encoder.encode([
+        { ...trace[0], name: 'span-1' },
+        { ...trace[0], name: 'span-2' },
+      ])
+      assert.strictEqual(encoder.count(), 2)
+    })
+
+    it('splits a single large trace across multiple payloads within the 5 MiB intake cap', () => {
+      const { encoder: localEncoder, payloads } = createFlushingEncoder()
+      const totalSpans = 140
+      const largeTrace = []
+      for (let i = 0; i < totalSpans; i++) {
+        largeTrace.push(createSizedSpan(`span-${i}`, 10))
+      }
+
+      localEncoder.encode(largeTrace)
+      if (localEncoder.count() > 0) {
+        payloads.push(localEncoder.makePayload())
+      }
+
+      assert.ok(payloads.length >= 3, `expected at least 3 payloads, got ${payloads.length}`)
+      const decodedNames = []
+      for (const payload of payloads) {
+        assert.ok(payload.length <= INTAKE_MAX_PAYLOAD_SIZE)
+        const decoded = msgpack.decode(payload, { useBigInt64: true })
+        for (const event of decoded.events) {
+          decodedNames.push(event.content.name)
+        }
+      }
+
+      assert.strictEqual(decodedNames.length, totalSpans)
+      assert.strictEqual(decodedNames[0], 'span-0')
+      assert.strictEqual(decodedNames[totalSpans - 1], `span-${totalSpans - 1}`)
+      sinon.assert.notCalled(incrementCountMetric)
+    })
+
+    it('flushes buffered events before a large event that would push the combined payload over 5 MiB', () => {
+      const { encoder: localEncoder, payloads } = createFlushingEncoder()
+      // ~1.8 MiB stays under the 2 MiB soft limit; ~3.5 MiB alone fits under 5 MiB,
+      // but together they exceed 5 MiB and previously sent a 5.3 MiB HTTP 413 payload.
+      const bufferedSpan = createSizedSpan('buffered-1.8m', 360)
+      const incomingSpan = createSizedSpan('incoming-3.5m', 710)
+
+      localEncoder.encode([bufferedSpan])
+      assert.strictEqual(payloads.length, 0)
+      assert.strictEqual(localEncoder.count(), 1)
+
+      localEncoder.encode([incomingSpan])
+
+      assert.strictEqual(payloads.length, 2)
+      assert.ok(payloads[0].length <= INTAKE_MAX_PAYLOAD_SIZE)
+      assert.ok(payloads[1].length <= INTAKE_MAX_PAYLOAD_SIZE)
+      assert.strictEqual(localEncoder.count(), 0)
+
+      const firstDecoded = msgpack.decode(payloads[0], { useBigInt64: true })
+      const secondDecoded = msgpack.decode(payloads[1], { useBigInt64: true })
+      assert.deepStrictEqual(firstDecoded.events.map(e => e.content.name), ['buffered-1.8m'])
+      assert.deepStrictEqual(secondDecoded.events.map(e => e.content.name), ['incoming-3.5m'])
+      sinon.assert.notCalled(incrementCountMetric)
+    })
+
+    it('accepts a combined payload at exact INTAKE_MAX_PAYLOAD_SIZE and splits at +1 byte', () => {
+      const prefixSize = measurePrefixSize()
+      const firstEventBytes = 1_800_000
+      const remainingBytes = INTAKE_MAX_PAYLOAD_SIZE - prefixSize - firstEventBytes
+      const firstSpan = createSpanWithExactEncodedSize('first', firstEventBytes)
+
+      // Exact boundary: both events fit together in one payload of exact INTAKE_MAX_PAYLOAD_SIZE.
+      const exactSecondSpan = createSpanWithExactEncodedSize('second-exact', remainingBytes)
+      const exactRun = createFlushingEncoder()
+      exactRun.encoder.encode([firstSpan])
+      assert.strictEqual(exactRun.payloads.length, 0)
+      exactRun.encoder.encode([exactSecondSpan])
+
+      assert.strictEqual(exactRun.payloads.length, 1)
+      assert.strictEqual(exactRun.payloads[0].length, INTAKE_MAX_PAYLOAD_SIZE)
+      assert.deepStrictEqual(
+        msgpack.decode(exactRun.payloads[0], { useBigInt64: true }).events.map(e => e.content.name),
+        ['first', 'second-exact']
+      )
+
+      // First rejected combined size (+1 byte): flushes first event, then puts second event in next payload.
+      const overByOneSecondSpan = createSpanWithExactEncodedSize('second-over', remainingBytes + 1)
+      const splitRun = createFlushingEncoder()
+      splitRun.encoder.encode([firstSpan])
+      splitRun.encoder.encode([overByOneSecondSpan])
+
+      assert.strictEqual(splitRun.payloads.length, 2)
+      assert.ok(splitRun.payloads[0].length <= INTAKE_MAX_PAYLOAD_SIZE)
+      assert.ok(splitRun.payloads[1].length <= INTAKE_MAX_PAYLOAD_SIZE)
+      assert.deepStrictEqual(
+        msgpack.decode(splitRun.payloads[0], { useBigInt64: true }).events.map(e => e.content.name),
+        ['first']
+      )
+      assert.deepStrictEqual(
+        msgpack.decode(splitRun.payloads[1], { useBigInt64: true }).events.map(e => e.content.name),
+        ['second-over']
+      )
+      sinon.assert.notCalled(incrementCountMetric)
+    })
+
+    it('accepts a single event at exact INTAKE_MAX_PAYLOAD_SIZE and drops at +1 byte', () => {
+      const prefixSize = measurePrefixSize()
+      const maxEventBytes = INTAKE_MAX_PAYLOAD_SIZE - prefixSize
+
+      const acceptedSpan = createSpanWithExactEncodedSize('exact-limit', maxEventBytes)
+      const acceptedRun = createFlushingEncoder()
+      acceptedRun.encoder.encode([acceptedSpan])
+
+      assert.strictEqual(acceptedRun.payloads.length, 1)
+      assert.strictEqual(acceptedRun.payloads[0].length, INTAKE_MAX_PAYLOAD_SIZE)
+      assert.strictEqual(acceptedRun.encoder.count(), 0)
+      sinon.assert.notCalled(incrementCountMetric)
+
+      const rejectedSpan = createSpanWithExactEncodedSize('over-by-one', maxEventBytes + 1)
+      const rejectedRun = createFlushingEncoder()
+      rejectedRun.encoder.encode([rejectedSpan])
+
+      assert.strictEqual(rejectedRun.payloads.length, 0)
+      assert.strictEqual(rejectedRun.encoder.count(), 0)
+      sinon.assert.calledOnce(logger.error)
+      sinon.assert.calledOnceWithExactly(
+        incrementCountMetric,
+        'endpoint_payload.dropped',
+        { endpoint: 'test_cycle', statusCode: undefined, errorType: 'encoder_limit' }
+      )
+    })
+
+    it('drops a single oversized event while preserving previously buffered and subsequent events', () => {
+      const { encoder: localEncoder, payloads } = createFlushingEncoder()
+      const beforeSpan = { ...trace[0], type: 'test', name: 'before' }
+      const oversizedSpan = createSizedSpan('too-big', 1100)
+      const afterSpan = { ...trace[0], type: 'test', name: 'after' }
+
+      localEncoder.encode([beforeSpan])
+      localEncoder.encode([oversizedSpan, afterSpan])
+      payloads.push(localEncoder.makePayload())
+
+      assert.strictEqual(payloads.length, 1)
+      assert.ok(payloads[0].length <= INTAKE_MAX_PAYLOAD_SIZE)
+      const decoded = msgpack.decode(payloads[0], { useBigInt64: true })
+      assert.deepStrictEqual(decoded.events.map(e => e.content.name), ['before', 'after'])
+      sinon.assert.calledOnce(logger.error)
+      sinon.assert.calledOnceWithExactly(
+        incrementCountMetric,
+        'endpoint_payload.dropped',
+        { endpoint: 'test_cycle', statusCode: undefined, errorType: 'encoder_limit' }
+      )
+    })
+
+    it('flushes previously buffered events when a mid-trace event hits OverflowError and keeps encoding', () => {
+      const { encoder: localEncoder, payloads } = createFlushingEncoder()
+      const firstSpan = { ...trace[0], type: 'test', name: 'buffered-ok' }
+      const overflowingSpan = { ...trace[0], type: 'test', name: 'triggers-overflow' }
+      const trailingSpan = { ...trace[0], type: 'test', name: 'after-recovery' }
+
+      localEncoder.encode([firstSpan])
+
+      const originalReserve = localEncoder._traceBytes.reserve.bind(localEncoder._traceBytes)
+      let failNextEvent = true
+      sinon.stub(localEncoder._traceBytes, 'reserve').callsFake(size => {
+        if (failNextEvent) {
+          failNextEvent = false
+          throw new OverflowError(MAX_SIZE + 1)
+        }
+        return originalReserve(size)
+      })
+
+      localEncoder.encode([overflowingSpan, trailingSpan])
+      if (localEncoder.count() > 0) {
+        payloads.push(localEncoder.makePayload())
+      }
+
+      assert.strictEqual(payloads.length, 2)
+      assert.deepStrictEqual(
+        msgpack.decode(payloads[0], { useBigInt64: true }).events.map(e => e.content.name),
+        ['buffered-ok']
+      )
+      assert.deepStrictEqual(
+        msgpack.decode(payloads[1], { useBigInt64: true }).events.map(e => e.content.name),
+        ['after-recovery']
+      )
+      sinon.assert.calledOnce(logger.error)
+      sinon.assert.calledOnceWithExactly(
+        incrementCountMetric,
+        'endpoint_payload.dropped',
+        { endpoint: 'test_cycle', statusCode: undefined, errorType: 'encoder_limit' }
+      )
+    })
+
+    it('accounts for metadata prefix size when enforcing the 5 MiB cap', () => {
+      const { encoder: localEncoder, payloads } = createFlushingEncoder()
+      localEncoder.addMetadataTags({
+        '*': { large_meta: 'm'.repeat(2 * 1024 * 1024) },
+      })
+
+      const fitsSpan = createSizedSpan('fits-with-meta', 360) // ~1.8 MiB + 2 MiB prefix = ~3.8 MiB
+      const exceedsSpan = createSizedSpan('exceeds-with-meta', 650) // ~3.25 MiB + 2 MiB prefix = ~5.25 MiB
+
+      localEncoder.encode([fitsSpan, exceedsSpan])
+
+      assert.strictEqual(payloads.length, 1)
+      assert.ok(payloads[0].length <= INTAKE_MAX_PAYLOAD_SIZE)
+      assert.deepStrictEqual(
+        msgpack.decode(payloads[0], { useBigInt64: true }).events.map(e => e.content.name),
+        ['fits-with-meta']
+      )
+      sinon.assert.calledOnceWithExactly(
+        incrementCountMetric,
+        'endpoint_payload.dropped',
+        { endpoint: 'test_cycle', statusCode: undefined, errorType: 'encoder_limit' }
+      )
+    })
+
+    it('drops events immediately when metadata prefix alone reaches INTAKE_MAX_PAYLOAD_SIZE', () => {
+      const { encoder: localEncoder, payloads } = createFlushingEncoder()
+      localEncoder.addMetadataTags({
+        '*': { huge_meta: 'm'.repeat(INTAKE_MAX_PAYLOAD_SIZE) },
+      })
+
+      localEncoder.encode([trace[0]])
+
+      assert.strictEqual(payloads.length, 0)
+      assert.strictEqual(localEncoder.count(), 0)
+      sinon.assert.calledOnce(logger.error)
+      sinon.assert.calledOnceWithExactly(
+        incrementCountMetric,
+        'endpoint_payload.dropped',
+        { endpoint: 'test_cycle', statusCode: undefined, errorType: 'encoder_limit' }
+      )
+    })
+
+    it('throws OverflowError and records telemetry when late metadata pushes makePayload over 5 MiB', () => {
+      encoder.encode([createSizedSpan('buffered', 360)]) // ~1.8 MiB
+      encoder.addMetadataTags({
+        '*': { late_meta: 'm'.repeat(3_600_000) },
+      })
+
+      assert.throws(() => encoder.makePayload(), err => {
+        assert.ok(err instanceof OverflowError)
+        assert.strictEqual(err.code, 'ERR_MSGPACK_CHUNK_OVERFLOW')
+        assert.strictEqual(err.limit, INTAKE_MAX_PAYLOAD_SIZE)
+        return true
+      })
+
+      sinon.assert.calledOnceWithExactly(
+        incrementCountMetric,
+        'endpoint_payload.dropped',
+        { endpoint: 'test_cycle', statusCode: undefined, errorType: 'encoder_limit' }
+      )
+      const eventsCountCalls = distributionMetric.getCalls()
+        .filter(call => call.args[0] === 'endpoint_payload.events_count')
+      assert.strictEqual(eventsCountCalls.length, 0)
+    })
+
+    it('refuses to exceed INTAKE_MAX_PAYLOAD_SIZE when writer.flush does not drain the encoder', () => {
+      const firstSpan = createSizedSpan('buffered-1.8m', 360)
+      const secondSpan = createSizedSpan('second-3.5m', 710)
+
+      encoder.encode([firstSpan])
+      encoder.encode([secondSpan])
+
+      sinon.assert.calledOnce(writer.flush)
+      sinon.assert.calledOnceWithExactly(
+        incrementCountMetric,
+        'endpoint_payload.dropped',
+        { endpoint: 'test_cycle', statusCode: undefined, errorType: 'encoder_limit' }
+      )
+
+      const buffer = encoder.makePayload()
+      assert.ok(buffer.length <= INTAKE_MAX_PAYLOAD_SIZE)
+      assert.deepStrictEqual(
+        msgpack.decode(buffer, { useBigInt64: true }).events.map(e => e.content.name),
+        ['buffered-1.8m']
+      )
+    })
+
+    it('excludes mid-trace flush duration from endpoint_payload.events_serialization_ms', () => {
+      const slowWriter = {
+        flush: sinon.spy(() => {
+          monotonicNow.advance(250)
+          if (localEncoder.count() > 0) {
+            localEncoder.makePayload()
+          }
+        }),
+      }
+      const localEncoder = new AgentlessCiVisibilityEncoder(slowWriter, { tags: {} })
+
+      const originalEncodeEvent = localEncoder._encodeEvent.bind(localEncoder)
+      sinon.stub(localEncoder, '_encodeEvent').callsFake((...args) => {
+        monotonicNow.advance(5)
+        return originalEncodeEvent(...args)
+      })
+
+      const twoLargeSpans = [
+        createSizedSpan('span-a', 450), // > 2 MiB -> triggers mid-trace flush
+        createSizedSpan('span-b', 10),
+      ]
+      localEncoder.encode(twoLargeSpans)
+
+      sinon.assert.calledOnce(slowWriter.flush)
+      const serializationCalls = distributionMetric.getCalls()
+        .filter(call => call.args[0] === 'endpoint_payload.events_serialization_ms')
+      assert.strictEqual(serializationCalls.length, 1)
+      assert.strictEqual(serializationCalls[0].args[2], 10)
+    })
+
+    it('rethrows non-overflow errors thrown while encoding an event', () => {
+      sinon.stub(encoder, '_encodeEvent').throws(new Error('unexpected failure'))
+
+      assert.throws(() => encoder.encode(trace), /unexpected failure/)
+    })
   })
 })

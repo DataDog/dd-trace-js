@@ -4,11 +4,14 @@ const { ITR_CORRELATION_ID, TEST_LEVELS_METADATA } = require('../../src/plugins/
 const id = require('../../src/id')
 const {
   distributionMetric,
+  incrementCountMetric,
   monotonicNow,
-  TELEMETRY_ENDPOINT_PAYLOAD_SERIALIZATION_MS,
+  TELEMETRY_ENDPOINT_PAYLOAD_DROPPED,
   TELEMETRY_ENDPOINT_PAYLOAD_EVENTS_COUNT,
+  TELEMETRY_ENDPOINT_PAYLOAD_SERIALIZATION_MS,
 } = require('../ci-visibility/telemetry')
-const { MsgpackChunk, MAX_SIZE, OverflowError } = require('../msgpack')
+const log = require('../log')
+const { MsgpackChunk, OverflowError } = require('../msgpack')
 const { AgentEncoder, STRING_CACHE_BYPASS_LIMIT } = require('./0.4')
 const {
   truncateSpan,
@@ -26,7 +29,17 @@ const TEST_SESSION_KEYS_LENGTH = 10
 const TEST_AND_SPAN_KEYS_LENGTH = 11
 const EVENT_KEYS_LENGTH = 3
 
-const INTAKE_SOFT_LIMIT = 2 * 1024 * 1024 // 2MB
+const INTAKE_SOFT_LIMIT = 2 * 1024 * 1024 // 2 MiB
+// Datadog Event Platform `/api/v2/citestcycle` rejects uncompressed payloads
+// above 5 MiB with a non-retriable HTTP 413.
+const INTAKE_MAX_PAYLOAD_SIZE = 5 * 1024 * 1024 // 5 MiB
+
+const TELEMETRY_TEST_CYCLE_TAGS = { endpoint: 'test_cycle' }
+const TELEMETRY_DROPPED_LIMIT_TAGS = {
+  endpoint: 'test_cycle',
+  statusCode: undefined,
+  errorType: 'encoder_limit',
+}
 
 // Prefix is ~1 KB in practice; `MsgpackChunk` resizes on overflow.
 const PREFIX_CHUNK_INITIAL_SIZE = 2048
@@ -91,11 +104,18 @@ function truncateTestLevelMetadataTags (tags) {
 }
 
 class AgentlessCiVisibilityEncoder extends AgentEncoder {
+  #writer
   #cachedTestLevelsSource
   #cachedTestLevelsLookup
+  #cachedPrefixSize
+  #cachedEnv
+  #cachedRuntimeId
+  #cachedMetadataTags
+  #cachedWildcardMetadataTags
 
   constructor (writer, { tags }) {
     super(writer, INTAKE_SOFT_LIMIT)
+    this.#writer = writer
     // Holds a reference to the live `tags` object (instead of copying `env`/`runtime-id` out of it)
     // so a later change (e.g. a MicroVM clone resume) is picked up at flush time.
     this.tags = tags
@@ -110,7 +130,13 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     this.reset()
   }
 
+  count () {
+    return this._eventCount
+  }
+
   addMetadataTags (tags) {
+    this.#cachedPrefixSize = undefined
+
     if (tags['*']) {
       this.wildcardMetadataTags = {
         ...this.wildcardMetadataTags,
@@ -391,9 +417,34 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     }
   }
 
-  _encode (bytes, trace) {
-    const startTime = monotonicNow()
-    const stringBufferAtStart = this._stringBytes.buffer
+  #getPrefixSize () {
+    const env = this.tags.env
+    const runtimeId = this.tags['runtime-id']
+    if (
+      this.#cachedPrefixSize === undefined ||
+      this.#cachedEnv !== env ||
+      this.#cachedRuntimeId !== runtimeId ||
+      this.#cachedMetadataTags !== this.metadataTags ||
+      this.#cachedWildcardMetadataTags !== this.wildcardMetadataTags
+    ) {
+      const prefixBytes = new MsgpackChunk(PREFIX_CHUNK_INITIAL_SIZE)
+      try {
+        this._encodePayloadStart(prefixBytes)
+        this.#cachedPrefixSize = prefixBytes.length
+      } catch (error) {
+        if (error.code !== 'ERR_MSGPACK_CHUNK_OVERFLOW') throw error
+        this.#resetStringCache()
+        this.#cachedPrefixSize = Infinity
+      }
+      this.#cachedEnv = env
+      this.#cachedRuntimeId = runtimeId
+      this.#cachedMetadataTags = this.metadataTags
+      this.#cachedWildcardMetadataTags = this.wildcardMetadataTags
+    }
+    return this.#cachedPrefixSize
+  }
+
+  #getTestLevelsLookup () {
     const testLevelsSource = this.metadataTags[TEST_LEVELS_METADATA]
     if (testLevelsSource !== this.#cachedTestLevelsSource) {
       this.#cachedTestLevelsSource = testLevelsSource
@@ -401,16 +452,145 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
         ? new Map(Object.entries(testLevelsSource))
         : undefined
     }
-    const testLevelsMetadataTags = this.#cachedTestLevelsLookup
+    return this.#cachedTestLevelsLookup
+  }
 
-    this._eventCount += trace.length
+  #resetStringCache () {
+    this._stringCount = 0
+    this._stringBytes.reset()
+    this._stringMap = Object.create(null)
+    this._cacheString('')
+  }
 
-    for (let i = 0; i < trace.length; i++) {
-      const span = trace[i]
-      const type = ALLOWED_CONTENT_TYPES.has(span.type) ? span.type : 'span'
-      const version = span.type === 'test' && span.meta && span.meta.test_session_id ? 2 : ENCODING_VERSION
-      const content = normalizeSpan(truncateSpan(span))
-      this._encodeEvent(bytes, type, version, content, testLevelsMetadataTags)
+  #flush () {
+    const flushStart = monotonicNow()
+    this.#writer.flush()
+    return monotonicNow() - flushStart
+  }
+
+  /**
+   * @param {string} type
+   * @param {number} size
+   * @param {string} [overflowMessage]
+   */
+  #recordDroppedEvent (type, size, overflowMessage) {
+    incrementCountMetric(TELEMETRY_ENDPOINT_PAYLOAD_DROPPED, TELEMETRY_DROPPED_LIMIT_TAGS)
+    if (overflowMessage) {
+      log.error('Dropping CI Visibility %s event: %s', type, overflowMessage)
+    } else {
+      log.error(
+        'Dropping CI Visibility %s event: encoded size (%d bytes) exceeds %d byte intake payload limit',
+        type,
+        size,
+        INTAKE_MAX_PAYLOAD_SIZE
+      )
+    }
+  }
+
+  encode (trace) {
+    const startTime = monotonicNow()
+    let flushDurationMs = 0
+    let stringBufferAtStart = this._stringBytes.buffer
+    let prefixSize = this.#getPrefixSize()
+    const testLevelsMetadataTags = this.#getTestLevelsLookup()
+
+    let i = 0
+    let eventStart = 0
+    let currentType = 'span'
+
+    while (i < trace.length) {
+      let encodingEvent = false
+      try {
+        for (; i < trace.length; i++) {
+          const span = trace[i]
+          const type = ALLOWED_CONTENT_TYPES.has(span.type) ? span.type : 'span'
+          currentType = type
+          const version = span.type === 'test' && span.meta && span.meta.test_session_id ? 2 : ENCODING_VERSION
+
+          if (prefixSize >= INTAKE_MAX_PAYLOAD_SIZE) {
+            this.#recordDroppedEvent(
+              type,
+              prefixSize,
+              prefixSize === Infinity
+                ? `metadata prefix exceeds ${INTAKE_MAX_PAYLOAD_SIZE} byte intake payload limit`
+                : undefined
+            )
+            continue
+          }
+
+          const content = normalizeSpan(truncateSpan(span))
+          const bytes = this._traceBytes
+          eventStart = bytes.length
+
+          encodingEvent = true
+          this._encodeEvent(bytes, type, version, content, testLevelsMetadataTags)
+          encodingEvent = false
+
+          const eventEnd = bytes.length
+          const eventSize = eventEnd - eventStart
+
+          if (prefixSize + eventEnd > INTAKE_MAX_PAYLOAD_SIZE) {
+            if (this._eventCount > 0 && prefixSize + eventSize <= INTAKE_MAX_PAYLOAD_SIZE) {
+              // This event fits on its own, just not alongside the already-buffered events.
+              // Preserve its encoded bytes, flush the prior events, then place it into the fresh buffer.
+              const pendingEvent = Buffer.from(bytes.buffer.subarray(eventStart, eventEnd))
+              bytes.length = eventStart
+              if (this._stringBytes.buffer !== stringBufferAtStart) {
+                this._refreshStringCache()
+              }
+              flushDurationMs += this.#flush()
+              stringBufferAtStart = this._stringBytes.buffer
+              prefixSize = this.#getPrefixSize()
+
+              const nextTotalSize = prefixSize + this._traceBytes.length + pendingEvent.length
+              if (nextTotalSize <= INTAKE_MAX_PAYLOAD_SIZE) {
+                this._traceBytes.set(pendingEvent)
+                this._eventCount++
+              } else {
+                // The writer did not drain on flush (or metadata grew); refuse to exceed the hard cap.
+                this.#recordDroppedEvent(type, nextTotalSize)
+                continue
+              }
+            } else {
+              // This single event (plus metadata prefix) exceeds the intake limit on its own.
+              bytes.length = eventStart
+              this.#recordDroppedEvent(type, prefixSize + eventSize)
+              continue
+            }
+          } else {
+            this._eventCount++
+          }
+
+          if (
+            prefixSize + this._traceBytes.length > INTAKE_SOFT_LIMIT ||
+            this._stringBytes.length > INTAKE_SOFT_LIMIT
+          ) {
+            if (this._stringBytes.buffer !== stringBufferAtStart) {
+              this._refreshStringCache()
+            }
+            log.debug('Buffer went over soft limit, flushing')
+            flushDurationMs += this.#flush()
+            stringBufferAtStart = this._stringBytes.buffer
+            prefixSize = this.#getPrefixSize()
+          }
+        }
+      } catch (error) {
+        if (!encodingEvent || error.code !== 'ERR_MSGPACK_CHUNK_OVERFLOW') throw error
+        // Rewind the partial event and preserve any previously buffered valid events.
+        // Clearing `_stringBytes` first keeps `makePayload` safe even if the string
+        // cache itself was the chunk that overflowed; `_traceBytes` holds raw copied bytes.
+        this._traceBytes.length = eventStart
+        this.#resetStringCache()
+        if (this._eventCount > 0) {
+          flushDurationMs += this.#flush()
+        }
+        // Guarantee clean state even if `flush()` did not drain (e.g. stubbed writer).
+        this.reset()
+        stringBufferAtStart = this._stringBytes.buffer
+        prefixSize = this.#getPrefixSize()
+        this.#recordDroppedEvent(currentType, 0, error.message)
+        i++
+      }
     }
 
     if (this._stringBytes.buffer !== stringBufferAtStart) {
@@ -419,21 +599,26 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
 
     distributionMetric(
       TELEMETRY_ENDPOINT_PAYLOAD_SERIALIZATION_MS,
-      { endpoint: 'test_cycle' },
-      monotonicNow() - startTime
+      TELEMETRY_TEST_CYCLE_TAGS,
+      monotonicNow() - startTime - flushDurationMs
     )
   }
 
   makePayload () {
-    distributionMetric(TELEMETRY_ENDPOINT_PAYLOAD_EVENTS_COUNT, { endpoint: 'test_cycle' }, this._eventCount)
-
     // Encode the payload prefix (version + metadata + events-array header) at flush time,
-    // not on the first `_encode`. The CI Visibility flow adds metadata across multiple
+    // not on the first `encode`. The CI Visibility flow adds metadata across multiple
     // diagnostic channels (`session:start` adds `test_session.name`, the async
     // `library-configuration` callback adds capability tags). Any span finished between
     // those calls would otherwise freeze the prefix with stale metadata.
     const prefixBytes = new MsgpackChunk(PREFIX_CHUNK_INITIAL_SIZE)
-    this._encodePayloadStart(prefixBytes)
+    try {
+      this._encodePayloadStart(prefixBytes)
+    } catch (error) {
+      if (error.code === 'ERR_MSGPACK_CHUNK_OVERFLOW') {
+        incrementCountMetric(TELEMETRY_ENDPOINT_PAYLOAD_DROPPED, TELEMETRY_DROPPED_LIMIT_TAGS)
+      }
+      throw error
+    }
 
     const eventsOffset = this._eventsOffset
     const eventsCount = this._eventCount
@@ -446,14 +631,15 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
     const eventsBytes = this._traceBytes
     const totalSize = prefixBytes.length + eventsBytes.length
 
-    // The metadata prefix (built here, not during `encode`) and the events are
-    // capped independently, so both can stay under the cap while the assembled
-    // payload crosses it. An oversized metadata tag also overflows the prefix
-    // chunk itself inside `_encodePayloadStart` above; either way the tagged
-    // error propagates to the writer's flush-time catch to drop the payload.
-    if (totalSize > MAX_SIZE) {
-      throw new OverflowError(totalSize)
+    // Metadata can still grow between `encode` and flush (e.g. via `addMetadataTags`
+    // or live `tags` updates), so enforce the intake cap again on the assembled buffer
+    // before handing it to the writer.
+    if (totalSize > INTAKE_MAX_PAYLOAD_SIZE) {
+      incrementCountMetric(TELEMETRY_ENDPOINT_PAYLOAD_DROPPED, TELEMETRY_DROPPED_LIMIT_TAGS)
+      throw new OverflowError(totalSize, INTAKE_MAX_PAYLOAD_SIZE)
     }
+
+    distributionMetric(TELEMETRY_ENDPOINT_PAYLOAD_EVENTS_COUNT, TELEMETRY_TEST_CYCLE_TAGS, eventsCount)
 
     const buffer = Buffer.allocUnsafe(totalSize)
     prefixBytes.buffer.copy(buffer, 0, 0, prefixBytes.length)
@@ -509,4 +695,8 @@ class AgentlessCiVisibilityEncoder extends AgentEncoder {
   }
 }
 
-module.exports = { AgentlessCiVisibilityEncoder }
+module.exports = {
+  AgentlessCiVisibilityEncoder,
+  INTAKE_MAX_PAYLOAD_SIZE,
+  INTAKE_SOFT_LIMIT,
+}
