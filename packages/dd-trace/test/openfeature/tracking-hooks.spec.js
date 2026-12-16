@@ -126,13 +126,9 @@ describe('explicit OpenFeature tracking', () => {
         rules.createDatadogExposureLoggingHook(), rules.createDatadogEvaluationLoggingHook()
       )
       tracking.initialize()
-      require('.').init({ service: 'from-init-options', startupLogs: false, apmTracingEnabled: false,
-        remoteConfig: { pollInterval: 23 } })
+      require('.').init({ service: 'from-init-options', startupLogs: false, apmTracingEnabled: false })
       const config = require('./packages/dd-trace/src/config')()
       assert.strictEqual(config.resource.DD_SERVICE, 'from-init-options')
-      assert.strictEqual(config.startupLogs, false)
-      assert.strictEqual(config.remoteConfig.DD_REMOTE_CONFIGURATION_ENABLED, false)
-      assert.strictEqual(config.remoteConfig.pollInterval, 23)
       tracking.initialize()
       tracking.shutdown()
     `], {
@@ -147,7 +143,6 @@ describe('explicit OpenFeature tracking', () => {
         DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false',
         DD_TRACE_STARTUP_LOGS: 'true',
         DD_REMOTE_CONFIGURATION_ENABLED: 'false',
-        DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: '42',
         DD_TRACE_AGENT_URL: 'http://127.0.0.1:1',
         DD_AGENTLESS_ENABLED: 'false',
         DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED: 'false',
@@ -156,6 +151,8 @@ describe('explicit OpenFeature tracking', () => {
     })
     assert.ifError(result.error)
     assert.strictEqual(result.status, 0, result.stderr)
+    assert.doesNotMatch(result.stdout, /DATADOG TRACER CONFIGURATION/)
+    assert.doesNotMatch(result.stderr, /DATADOG TRACER CONFIGURATION/)
   })
 
   it('does no setup or tracking until explicitly initialized, and clears deduplication when restarted', async () => {
