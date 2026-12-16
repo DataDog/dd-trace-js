@@ -36,6 +36,10 @@ class DataloaderTestSetup {
     return this.loader.loadMany(['b', 'c'])
   }
 
+  dataLoaderLoadManyEmpty () {
+    return this.loader.loadMany([])
+  }
+
   async dataLoaderLoadManyError () {
     return this.rejectingLoader.loadMany(['a'])
   }

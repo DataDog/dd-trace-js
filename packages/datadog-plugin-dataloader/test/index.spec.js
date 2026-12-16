@@ -113,6 +113,23 @@ describe('Plugin', () => {
             assert.strictEqual(batchStore?.span?.context()._name, 'dataloader.loadMany')
           })
 
+          it('should keep the promise ordering of an empty loadMany()', async () => {
+            const order = []
+            const traceAssertion = agent.assertFirstTraceSpan({ name: 'dataloader.loadMany' })
+
+            const result = testSetup.dataLoaderLoadManyEmpty().then(values => {
+              order.push('loadMany')
+              return values
+            })
+            // An uninstrumented empty loadMany() returns an already resolved promise, so its
+            // continuation runs before callbacks queued after the call.
+            await Promise.resolve().then(() => order.push('microtask'))
+
+            assert.deepStrictEqual(await result, [])
+            assert.deepStrictEqual(order, ['loadMany', 'microtask'])
+            await traceAssertion
+          })
+
           it('should preserve per-item errors without marking the span failed', async () => {
             const traceAssertion = agent.assertFirstTraceSpan(
               {

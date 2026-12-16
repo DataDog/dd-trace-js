@@ -3066,9 +3066,9 @@
     ],
     "DD_TRACE_ELECTRON_ENABLED": [
       {
-        "implementation": "A",
+        "implementation": "B",
         "type": "boolean",
-        "default": "true"
+        "default": "false"
       }
     ],
     "DD_TRACE_ENABLED": [

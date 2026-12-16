@@ -635,33 +635,43 @@ function configureDataloaderFastPath (_state, node, _parent, ancestry) {
     'CallExpression[callee.property.name="runStores"] CallExpression[callee.name="__apm$traced"]'
   )
 
+  const promiseAll = queryOne(
+    loadMany,
+    'ReturnStatement:has(> CallExpression[callee.object.name="Promise"][callee.property.name="all"])'
+  )
+  const empty = parse('__apm$emptyLoadMany = DD_PROMISES.length === 0').body[0].expression
+  replaceIdentifier(empty, 'DD_PROMISES', promiseAll.argument.arguments[0])
+  promiseAll.argument = { type: 'SequenceExpression', expressions: [empty, promiseAll.argument] }
+  loadMany.body.body.unshift(parse('let __apm$emptyLoadMany').body[0])
+
+  const nativePromise = queryOne(loadMany, 'IfStatement[test.left.operator="instanceof"]' +
+    '[test.right.left.property.name="constructor"]')
+  const test = parse('!__apm$emptyLoadMany && DD_NATIVE_PROMISE').body[0].expression
+  test.right = nativePromise.test
+  nativePromise.test = test
+
+  const traced = queryOne(loadMany, 'VariableDeclarator[id.name="__apm$traced"] > ArrowFunctionExpression')
+  traced.params.push({ type: 'Identifier', name: '__apm$suppressLoadSpan' })
+  tracedLoadMany.arguments.push({ type: 'Literal', value: true })
+
+  configureTraceFastPath(node, block, statement, '__apm$originalLoad', 'configureDataloaderFastPath')
   const scope = parse(`
-    const __apm$activeLoadMany = new Set()
-    function __apm$runLoadMany (loader, loadMany) {
-      if (__apm$activeLoadMany.has(loader)) {
-        return loadMany()
-      }
-      __apm$activeLoadMany.add(loader)
-      try {
-        return loadMany()
-      } finally {
-        __apm$activeLoadMany.delete(loader)
-      }
+    const __apm$instrumentedLoad = _proto.load
+    function __apm$loadForLoadMany (loader, load, key) {
+      if (load === __apm$instrumentedLoad) return __apm$originalLoad.call(loader, key)
+      return Reflect.apply(load, loader, [key])
     }
   `).body
-  assert(insertBeforeStatement(block, statement, scope))
+  block.body.splice(block.body.indexOf(statement) + 1, 0, ...scope)
 
-  const guard = configureTraceFastPath(node, block, statement, '__apm$originalLoad', 'configureDataloaderFastPath')
-  guard.test = {
-    type: 'LogicalExpression',
-    operator: '||',
-    left: parse('__apm$activeLoadMany.has(this)').body[0].expression,
-    right: guard.test,
-  }
-
-  const call = parse('__apm$runLoadMany(this, __apm$traced)').body[0].expression
-  tracedLoadMany.callee = call.callee
-  tracedLoadMany.arguments = call.arguments
+  const receiver = queryOne(traced, 'MemberExpression[object.type="CallExpression"]' +
+    '[object.callee.object.type="ThisExpression"][object.callee.property.name="load"]')
+  const load = receiver.object
+  const replacement = parse('__apm$suppressLoadSpan ? __apm$loadForLoadMany(this, this.load, DD_KEY) : DD_LOAD')
+    .body[0].expression
+  replacement.consequent.arguments[2] = load.arguments[0]
+  replacement.alternate = load
+  receiver.object = replacement
 }
 
 /**
