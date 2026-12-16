@@ -264,7 +264,7 @@ const web = {
     let childOf = pubsubSpan || this.extractIncomingServerContext(tracer, headers)
 
     // we may have headers signaling a router proxy span should be created (such as for AWS API Gateway)
-    if (tracer._config?.inferredProxyServicesEnabled) {
+    if (tracer._config?.tracing.DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED) {
       const proxySpan = createInferredProxySpan(headers, childOf, tracer, reqCtx, traceCtx, config, startSpanHelper)
       if (proxySpan) {
         childOf = proxySpan
@@ -549,7 +549,7 @@ function addRequestTags (context, spanType) {
 
   // if client ip has already been set by appsec, no need to run it again
   if (config.extractIp && !spanContext.hasTag(HTTP_CLIENT_IP)) {
-    const clientIp = config.extractIp(config, req)
+    const clientIp = config.extractIp(config.clientIpHeader, req)
 
     if (clientIp) {
       span.setTag(HTTP_CLIENT_IP, clientIp)

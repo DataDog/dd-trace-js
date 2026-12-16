@@ -547,7 +547,7 @@ describe('module', () => {
           llmobs: {
             DD_LLMOBS_AGENTLESS_ENABLED: true,
           },
-          startupLogs: true,
+          logging: { DD_TRACE_STARTUP_LOGS: true },
         })
 
         sinon.assert.calledWith(startupLogStub, INCOMPATIBLE_INITIALIZATION)
@@ -560,7 +560,7 @@ describe('module', () => {
           llmobs: {
             DD_LLMOBS_AGENTLESS_ENABLED: true,
           },
-          startupLogs: false,
+          logging: { DD_TRACE_STARTUP_LOGS: false },
         })
 
         sinon.assert.calledWith(consoleError, INCOMPATIBLE_INITIALIZATION)
@@ -569,7 +569,10 @@ describe('module', () => {
 
     describe('when no site is provided', () => {
       it('throws an error', () => {
-        enable({ llmobs: { DD_LLMOBS_AGENTLESS_ENABLED: true, apiKey: 'test' }, startupLogs: true })
+        enable({
+          llmobs: { DD_LLMOBS_AGENTLESS_ENABLED: true, apiKey: 'test' },
+          logging: { DD_TRACE_STARTUP_LOGS: true },
+        })
 
         sinon.assert.calledWith(startupLogStub, INCOMPATIBLE_INITIALIZATION)
       })
@@ -619,7 +622,10 @@ describe('module', () => {
 
         describe('when no API key is provided', () => {
           it('throws an error', () => {
-            enable({ llmobs: { DD_LLMOBS_ML_APP: 'test', site: 'datadoghq.com' }, startupLogs: true })
+            enable({
+              llmobs: { DD_LLMOBS_ML_APP: 'test', site: 'datadoghq.com' },
+              logging: { DD_TRACE_STARTUP_LOGS: true },
+            })
 
             sinon.assert.calledWith(startupLogStub, INCOMPATIBLE_INITIALIZATION)
           })
@@ -627,7 +633,10 @@ describe('module', () => {
 
         describe('when no site is provided', () => {
           it('throws an error', () => {
-            enable({ llmobs: { DD_LLMOBS_ML_APP: 'test', apiKey: 'test' }, startupLogs: true })
+            enable({
+              llmobs: { DD_LLMOBS_ML_APP: 'test', apiKey: 'test' },
+              logging: { DD_TRACE_STARTUP_LOGS: true },
+            })
 
             sinon.assert.calledWith(startupLogStub, INCOMPATIBLE_INITIALIZATION)
           })
@@ -702,7 +711,10 @@ describe('module', () => {
 
       describe('when no API key is provided', () => {
         it('throws an error', () => {
-          enable({ llmobs: { DD_LLMOBS_ML_APP: 'test', site: 'datadoghq.com' }, startupLogs: true })
+          enable({
+            llmobs: { DD_LLMOBS_ML_APP: 'test', site: 'datadoghq.com' },
+            logging: { DD_TRACE_STARTUP_LOGS: true },
+          })
 
           sinon.assert.calledWith(startupLogStub, INCOMPATIBLE_INITIALIZATION)
         })
@@ -710,7 +722,7 @@ describe('module', () => {
 
       describe('when no site is provided', () => {
         it('throws an error', () => {
-          enable({ llmobs: {}, DD_API_KEY: 'test', startupLogs: true })
+          enable({ llmobs: {}, DD_API_KEY: 'test', logging: { DD_TRACE_STARTUP_LOGS: true } })
 
           sinon.assert.calledWith(startupLogStub, INCOMPATIBLE_INITIALIZATION)
         })

@@ -166,9 +166,10 @@ describe('telemetry', () => {
           service_2: 'remapped_service_2',
         },
       },
-      agent: {},
-      hostname: 'localhost',
-      port: traceAgent.address().port,
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: traceAgent.address().port,
+      },
       resource: {
         DD_SERVICE: 'test service',
         DD_VERSION: '1.2.3-beta4',
@@ -333,9 +334,10 @@ describe('telemetry', () => {
           DD_TELEMETRY_HEARTBEAT_INTERVAL: 60000,
           DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
         },
-        agent: {},
-        hostname: 'localhost',
-        port: (/** @type {import('net').AddressInfo} */ (server.address())).port,
+        agent: {
+          DD_AGENT_HOST: 'localhost',
+          DD_TRACE_AGENT_PORT: (/** @type {import('net').AddressInfo} */ (server.address())).port,
+        },
         appsec: { DD_APPSEC_SCA_ENABLED: false },
       })
 
@@ -413,9 +415,10 @@ describe('telemetry app-heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
       resource: {
         DD_SERVICE: 'test service',
         DD_VERSION: '1.2.3-beta4',
@@ -491,9 +494,10 @@ describe('Telemetry profiler product', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: DEFAULT_HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
       resource: {
         DD_SERVICE: 'test service',
         DD_VERSION: '1.2.3-beta4',
@@ -704,9 +708,10 @@ describe('Telemetry extended heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
       resource: {
         DD_SERVICE: 'test service',
         DD_VERSION: '1.2.3-beta4',
@@ -753,9 +758,10 @@ describe('Telemetry extended heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
       resource: {
         DD_SERVICE: 'test service',
         DD_VERSION: '1.2.3-beta4',
@@ -864,9 +870,10 @@ describe('Telemetry extended heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
       resource: {
         DD_SERVICE: 'test service',
         DD_VERSION: '1.2.3-beta4',
@@ -964,9 +971,10 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
       resource: {
         DD_SERVICE: 'test service',
         DD_VERSION: '1.2.3-beta4',
@@ -1061,9 +1069,10 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
       resource: {
         DD_SERVICE: 'test service',
         DD_VERSION: '1.2.3-beta4',
@@ -1140,9 +1149,10 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
       resource: {
         DD_SERVICE: 'test service',
         DD_VERSION: '1.2.3-beta4',
@@ -1210,9 +1220,10 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
       resource: {
         DD_SERVICE: 'test service',
         DD_VERSION: '1.2.3-beta4',
@@ -1302,9 +1313,10 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
       resource: {
         DD_SERVICE: 'test service',
         DD_VERSION: '1.2.3-beta4',
@@ -1579,9 +1591,10 @@ describe('AVM OSS', () => {
               DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
             },
             tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: '' },
-            agent: {},
-            hostname: 'localhost',
-            port: traceAgent.address().port,
+            agent: {
+              DD_AGENT_HOST: 'localhost',
+              DD_TRACE_AGENT_PORT: traceAgent.address().port,
+            },
             resource: {
               DD_SERVICE: 'test service',
               DD_VERSION: '1.2.3-beta4',
@@ -1697,9 +1710,10 @@ describe('Telemetry runtime detection', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: DEFAULT_HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
       resource: {
         DD_SERVICE: 'test service',
         DD_VERSION: '1.2.3-beta4',

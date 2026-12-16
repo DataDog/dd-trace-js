@@ -13,7 +13,9 @@ require('../../setup/core')
 
 const getConfig = require('../../../src/config')
 const CiVisibilityExporterBase = require('../../../src/ci-visibility/exporters/ci-visibility-exporter')
-const { defaults: { hostname, port } } = require('../../../src/config/defaults')
+const {
+  defaults: { 'agent.DD_AGENT_HOST': hostname, 'agent.DD_TRACE_AGENT_PORT': port },
+} = require('../../../src/config/defaults')
 
 const ALL_FEATURE_GATES_ENABLED = {
   DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED: true,
