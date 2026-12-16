@@ -1,15 +1,15 @@
 /* eslint-disable no-console */
 
 import { readFileSync, writeFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+import { Readable } from 'node:stream'
 import { inspect } from 'node:util'
 
 import { findMatchingOwners, parseCodeowners } from 'codeowners-audit/lib/codeowners-parser.js'
 import { Octokit } from 'octokit'
 import pLimit from 'p-limit'
 
-import { getFailedJobs } from './workflow-jobs.mjs'
-
-/** @typedef {import('./test-recovery-evidence.mjs').RecoveredTest} RecoveredTest */
+import { getFailedJobIds } from './workflow-jobs.mjs'
 
 const {
   BRANCH,
@@ -41,11 +41,9 @@ const workflows = [
   '.github/workflows/test-optimization.yml',
 ]
 
-/** @type {Map<string, Map<string, string[]>>} */
-const flaky = new Map()
-/** @type {Map<string, Map<string, { result: RecoveredTest, urls: Set<string> }>>} */
-const testsByOwner = new Map()
 const codeowners = parseCodeowners(readFileSync(new URL('../.github/CODEOWNERS', import.meta.url), 'utf8'))
+const flaky = Object.create(null)
+const reported = new Set()
 const untilMatch = UNTIL?.match(/^\d{4}-\d{2}-\d{2}$/)?.[0]
 const endDate = untilMatch ?? new Date().toISOString().slice(0, 10)
 const startDate = new Date(new Date(endDate).getTime() - (Number(DAYS) - 1) * ONE_DAY).toISOString().slice(0, 10)
@@ -103,79 +101,73 @@ async function checkWorkflowRuns (id, page = 1) {
 }
 
 async function checkWorkflowJobs (run) {
-  const { jobIds, evidence } = await limit(() => getFailedJobs(octokit, run))
+  const jobIds = await limit(() => getFailedJobIds(octokit, run))
   // GraphQL cannot filter by attempt. Successful runs can still contain allowed failures.
-  const jobs = await Promise.all(jobIds.map(async jobId => {
+  const earlierJobs = await Promise.all(jobIds.map(async jobId => {
     const { data: job } = await limit(() => octokit.rest.actions.getJobForWorkflowRun({
-      owner: 'DataDog', repo: 'dd-trace-js', job_id: jobId,
+      owner: 'DataDog',
+      repo: 'dd-trace-js',
+      job_id: jobId,
     }))
     if (!Number.isSafeInteger(job?.run_attempt)) {
       throw new TypeError(`Missing attempt for workflow job ${jobId}.`)
     }
-    return { jobId, job }
+    return job.run_attempt < run.run_attempt ? job : undefined
   }))
-  const earlierJobs = new Map()
-  for (const { jobId, job } of jobs) {
-    if (job.run_attempt >= run.run_attempt) {
-      continue
-    }
-    earlierJobs.set(jobId, job)
+
+  for (const job of earlierJobs) {
+    if (!job) continue
     const workflow = job.workflow_name ?? run.name
     // Merge matrix runs of same job together.
     const name = MERGE === 'true' ? job.name.split(' ', 1)[0] : job.name
-    if (!flaky.has(workflow)) {
-      flaky.set(workflow, new Map())
+
+    flaky[workflow] ??= Object.create(null)
+    flaky[workflow][name] ??= []
+    flaky[workflow][name].push(job)
+
+    if (flaky[workflow][name].length >= OCCURRENCES) {
+      reported.add(workflow)
     }
-    const failuresByName = flaky.get(workflow)
-    if (!failuresByName.has(name)) {
-      failuresByName.set(name, [])
-    }
-    failuresByName.get(name).push(job.html_url)
   }
-  const failedJobs = new Set(jobIds)
-  for (const report of evidence) {
-    if (report.runId !== run.id || report.attempt > run.run_attempt) {
-      continue
-    }
-    for (const result of report.recoveries) {
-      const job = earlierJobs.get(result.jobId)
-      if (job && result.attempt === job.run_attempt && result.attempt < report.attempt &&
-          !failedJobs.has(result.retryJobId)) {
-        recordRecoveredTest(result, job.html_url)
+}
+
+/**
+ * @param {number} jobId
+ */
+async function readFailedFiles (jobId) {
+  const files = new Set()
+  try {
+    const { data } = await octokit.rest.actions.downloadJobLogsForWorkflowRun({
+      owner: 'DataDog',
+      repo: 'dd-trace-js',
+      job_id: jobId,
+      request: { parseSuccessResponseBody: false },
+    })
+    const lines = createInterface({ input: Readable.from(data), crlfDelay: Infinity })
+    let inFailedFiles = false
+    for await (const line of lines) {
+      // GitHub prefixes each line with a UTC timestamp.
+      const message = line.slice(line.indexOf(' ') + 1)
+      if (inFailedFiles) {
+        const row = /^- (.+) \(exit=(?:\d+|null) signal=(?:SIG[A-Z0-9]+|null)\)$/.exec(message)
+        if (row) {
+          files.add(row[1].replaceAll('\\', '/'))
+          continue
+        }
+      }
+      inFailedFiles = message === '=== Failed files ==='
+      if (message.startsWith('Failed test file: "')) {
+        try {
+          files.add(JSON.parse(message.slice('Failed test file: '.length)))
+        } catch (error) {
+          console.warn('Invalid failed test file in job %d (%s).', jobId, error.name)
+        }
       }
     }
+  } catch (error) {
+    console.warn('Could not read failed test files for job %d (%s).', jobId, error.status ?? error.name)
   }
-}
-
-/**
- * @param {RecoveredTest} result
- * @param {string} url
- */
-function recordRecoveredTest (result, url) {
-  const owners = findMatchingOwners(result.file, codeowners)?.filter(owner => /^@datadog\/[\w-]+$/i.test(owner))
-  if (!owners?.length) {
-    return
-  }
-
-  const team = owners.join(', ')
-  const testKey = JSON.stringify([result.file, result.suite, result.name])
-  if (!testsByOwner.has(team)) {
-    testsByOwner.set(team, new Map())
-  }
-  const tests = testsByOwner.get(team)
-  if (!tests.has(testKey)) {
-    tests.set(testKey, { result, urls: new Set() })
-  }
-  tests.get(testKey).urls.add(url)
-}
-
-/**
- * @param {string} text
- */
-function markdownText (text) {
-  return text.replaceAll(/\s+/g, ' ')
-    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
-    .replaceAll(/[\\`*_[\]~]/g, String.raw`\$&`)
+  return files
 }
 
 await Promise.all(workflows.map(w => checkWorkflowRuns(w)))
@@ -193,60 +185,58 @@ const pipelineBadge = pipelineSuccessRate >= 85 ? '🟢' : pipelineSuccessRate >
 
 let markdown = ''
 let slack = ''
-
-for (const [owners, tests] of [...testsByOwner].sort(([left], [right]) => left.localeCompare(right))) {
-  const recurring = [...tests.values()].filter(({ urls }) => urls.size >= OCCURRENCES)
-  if (recurring.length === 0) continue
-
-  markdown += `* ${owners}\n`
-  slack += String.raw`  ●   ${owners} (${recurring.length} ${recurring.length === 1 ? 'test' : 'tests'})\n`
-  for (const { result, urls } of recurring) {
-    const label = markdownText([result.file, result.suite, result.name].filter(Boolean).join(' › '))
-    const links = [...urls].sort().map((url, index) => `[${index + 1}](${url})`)
-    markdown += `    * ${label} (${links.join(', ')})\n`
-  }
-}
-if (markdown) {
-  const heading = `Flaky tests with at least ${OCCURRENCES} occurrences seen ${dateRange} (UTC)`
-  markdown = `**${heading}**\n${markdown}\n`
-  slack = String.raw`*${heading}*\n${slack}\n`
-}
+const ownerJobs = new Map()
 
 markdown += `**Flaky ${logString}**\n`
 slack += String.raw`*Flaky ${logString}*\n`
 
-let reportedJobs = false
-for (const [workflow, jobs] of [...flaky].sort()) {
-  /** @type {Array<[string, string[]]>} */
-  const entries = []
-  for (const [name, urls] of jobs) {
-    if (urls.length >= OCCURRENCES) {
-      entries.push([name, urls])
-    }
-  }
-  if (entries.length === 0) continue
-
-  reportedJobs = true
-  markdown += `* ${workflow}\n`
-  const failedJobCount = entries.length
-  const totalFailedRuns = entries.reduce((sum, [, urls]) => sum + urls.length, 0)
-  const maxJobFailures = Math.max(...entries.map(([, urls]) => urls.length))
-  const workflowBadge = (failedJobCount > 3 || maxJobFailures > 3)
-    ? ' 🔴'
-    : (failedJobCount >= 2 || maxJobFailures >= 2) ? ' 🟡' : ''
-
-  slack += String.raw`  ●   ${workflow} (${failedJobCount} jobs, ${totalFailedRuns} flakes)${workflowBadge}\n`
-
-  for (const [job, urls] of entries.sort()) {
-    // Padding is needed because Slack doesn't show single digits as links.
-    const markdownLinks = urls.map((url, idx) => `[${String(idx + 1).padStart(2, '0')}](${url})`)
-    const runsBadge = urls.length >= 3 ? ' 🔴' : urls.length === 2 ? ' 🟡' : ''
-    markdown += `    * ${job} (${markdownLinks.join(', ')})${runsBadge}\n`
-  }
-}
-if (!reportedJobs) {
+if (reported.size === 0) {
   markdown += 'None found.\n'
   slack += String.raw`None found.\n`
+} else {
+  for (const workflow of [...reported].sort()) {
+    markdown += `* ${workflow}\n`
+
+    const reportedJobs = Object.entries(flaky[workflow]).filter(([, failures]) => failures.length >= OCCURRENCES)
+    const failedJobCount = reportedJobs.length
+    const totalFailedRuns = reportedJobs.reduce((sum, [, urls]) => sum + urls.length, 0)
+    const maxJobFailures = Math.max(...reportedJobs.map(([, urls]) => urls.length))
+    const workflowBadge = (failedJobCount > 3 || maxJobFailures > 3)
+      ? ' 🔴'
+      : (failedJobCount >= 2 || maxJobFailures >= 2) ? ' 🟡' : ''
+
+    slack += String.raw`  ●   ${workflow} (${failedJobCount} jobs, ${totalFailedRuns} flakes)${workflowBadge}\n`
+
+    for (const [job, failures] of reportedJobs.sort()) {
+      // Read logs only for the recurring jobs and finish one group before retaining the next.
+      // eslint-disable-next-line no-await-in-loop
+      const filesByFailure = await Promise.all(failures.map(({ id }) => limit(() => readFailedFiles(id))))
+      // Padding is needed because Slack doesn't show single digits as links.
+      const markdownLinks = failures.map(({ html_url: url }, idx) => `[${String(idx + 1).padStart(2, '0')}](${url})`)
+      const runsBadge = failures.length >= 3 ? ' 🔴' : failures.length === 2 ? ' 🟡' : ''
+      markdown += `    * ${job} (${markdownLinks.join(', ')})${runsBadge}\n`
+      const occurrences = new Map()
+      for (const [index, files] of filesByFailure.entries()) {
+        for (const file of files.size ? files : ['']) {
+          if (!occurrences.has(file)) occurrences.set(file, [])
+          occurrences.get(file).push(index)
+        }
+      }
+      for (const [file, indexes] of [...occurrences].sort()) {
+        const matched = file && findMatchingOwners(file, codeowners)
+        const owners = matched?.length ? matched : ['Unknown test owner']
+        // A code span must use more backticks than the filename contains in sequence.
+        const fence = '`'.repeat(file.split('`').length)
+        const label = file ? ` — ${fence} ${file.replaceAll(/[\r\n]/g, ' ')} ${fence}` : ''
+        const links = indexes.map(i => markdownLinks[i])
+        markdown += `        * ${owners.join(', ')}${label} (${links.join(', ')})\n`
+        for (const owner of owners) {
+          if (!ownerJobs.has(owner)) ownerJobs.set(owner, new Set())
+          for (const index of indexes) ownerJobs.get(owner).add(failures[index].html_url)
+        }
+      }
+    }
+  }
 }
 
 if (GITHUB_REPOSITORY && GITHUB_RUN_ID) {
@@ -262,6 +252,19 @@ slack += String.raw`  ●   Total runs: ${totalCount}\n`
 slack += String.raw`  ●   Flaky runs: ${flakeCount}\n`
 slack += String.raw`  ●   Workflow success rate: ${workflowSuccessRate}%\n`
 slack += `  ●   Pipeline success rate (approx): ${pipelineSuccessRate}% ${pipelineBadge}`
+
+if (ownerJobs.size) {
+  const owners = [...ownerJobs].sort()
+  const heading = String.raw`*Failed test owners*\n`
+  const details = owners.map(([owner, urls]) =>
+    `  ●   ${owner} (${urls.size} ${urls.size === 1 ? 'job' : 'jobs'}, <${urls.values().next().value}|example>)`
+  ).join(String.raw`\n`)
+  // Slack limits a section to 3,000 characters. The full job links are in the GitHub report.
+  const summary = heading.length + details.length + slack.length + 4 <= 3000
+    ? details
+    : owners.map(([owner]) => owner).join(', ')
+  slack = heading + summary + String.raw`\n\n` + slack
+}
 
 markdown += '\n'
 markdown += '**Flakiness stats**\n'

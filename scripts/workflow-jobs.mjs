@@ -1,5 +1,3 @@
-import { decodeRecoveries, RECOVERY_ANNOTATION_COUNT, RECOVERY_CHECK_SUFFIX } from './test-recovery-evidence.mjs'
-
 /**
  * @typedef {{
  *   name: string,
@@ -42,19 +40,13 @@ import { decodeRecoveries, RECOVERY_ANNOTATION_COUNT, RECOVERY_CHECK_SUFFIX } fr
  *         nodes: CheckRun[],
  *         pageInfo: { hasNextPage: boolean, endCursor?: string | null },
  *       },
- *       recoveryChecks?: {
- *         nodes: Array<{ annotations?: { nodes?: Array<{ message: string }> } }>,
- *       },
  *     },
  *   } | null,
  * }} ChecksResponse
  */
 
 const CHECK_RUNS_QUERY = `
-  query WorkflowJobs(
-    $id: ID!, $after: String, $filter: CheckRunFilter!, $failedOnly: Boolean!,
-    $includeRecoveries: Boolean!, $recoveryCheckName: String
-  ) {
+  query WorkflowJobs($id: ID!, $after: String, $filter: CheckRunFilter!, $failedOnly: Boolean!) {
     node(id: $id) {
       ... on WorkflowRun {
         runAttempt
@@ -63,17 +55,12 @@ const CHECK_RUNS_QUERY = `
             pageInfo { hasNextPage endCursor }
             nodes {
               databaseId @include(if: $failedOnly)
-              name
+              name @skip(if: $failedOnly)
               detailsUrl @skip(if: $failedOnly)
               conclusion @skip(if: $failedOnly)
               startedAt @skip(if: $failedOnly)
               completedAt @skip(if: $failedOnly)
             }
-          }
-          recoveryChecks: checkRuns(first: 50, filterBy: {
-            checkName: $recoveryCheckName, checkType: ALL, conclusions: [SUCCESS]
-          }) @include(if: $includeRecoveries) {
-            nodes { annotations(last: ${RECOVERY_ANNOTATION_COUNT}) { nodes { message } } }
           }
         }
       }
@@ -84,42 +71,25 @@ const CHECK_RUNS_QUERY = `
 /**
  * @param {Pick<import('octokit').Octokit, 'graphql'>} api
  * @param {WorkflowRun} run
- * @param {string} [recoveryCheckName] Request failed checks and this workflow's recovery check.
- * @yields {{
- *   runAttempt: number,
- *   nodes: CheckRun[],
- *   recoveryChecks?: NonNullable<ChecksResponse['node']>['checkSuite']['recoveryChecks'],
- * }} The checks on the page and optional test recovery evidence.
+ * @param {boolean} failedOnly
+ * @yields {{ runAttempt: number, nodes: CheckRun[] }} A page of check runs and the latest workflow attempt.
  */
-async function * getCheckRunPages (api, run, recoveryCheckName) {
+async function * getCheckRunPages (api, run, failedOnly) {
   const attempt = run.run_attempt ?? 1
-  const failedOnly = recoveryCheckName !== undefined
   let after
 
   for (;;) {
     /** @type {ChecksResponse} */
-    let response
-    try {
-      // eslint-disable-next-line no-await-in-loop -- each page requires the preceding cursor
-      response = await api.graphql(CHECK_RUNS_QUERY, {
-        id: run.node_id,
-        after,
-        failedOnly,
-        includeRecoveries: failedOnly && after === undefined,
-        recoveryCheckName,
-        filter: {
-          checkType: failedOnly ? 'ALL' : 'LATEST',
-          conclusions: failedOnly ? ['FAILURE'] : undefined,
-        },
-      })
-    } catch (error) {
-      if (!error.data || !error.errors?.length || !error.errors.every(({ path }) =>
-        path?.[0] === 'node' && path[1] === 'checkSuite' && path[2] === 'recoveryChecks')) {
-        throw error
-      }
-      // The recovery field is optional. The failed check IDs on this page still belong to the report.
-      response = error.data
-    }
+    // eslint-disable-next-line no-await-in-loop -- each page requires the preceding cursor
+    const response = await api.graphql(CHECK_RUNS_QUERY, {
+      id: run.node_id,
+      after,
+      failedOnly,
+      filter: {
+        checkType: failedOnly ? 'ALL' : 'LATEST',
+        conclusions: failedOnly ? ['FAILURE'] : undefined,
+      },
+    })
     const node = response.node
     const checks = node?.checkSuite?.checkRuns
     if (!node || !Array.isArray(checks?.nodes)) {
@@ -129,7 +99,7 @@ async function * getCheckRunPages (api, run, recoveryCheckName) {
       throw new Error(`Unexpected attempt for workflow run ${run.id}.`)
     }
 
-    yield { runAttempt: node.runAttempt, nodes: checks.nodes, recoveryChecks: node.checkSuite.recoveryChecks }
+    yield { runAttempt: node.runAttempt, nodes: checks.nodes }
 
     if (!checks.pageInfo.hasNextPage) return
     if (!checks.pageInfo.endCursor || checks.pageInfo.endCursor === after) {
@@ -148,7 +118,7 @@ export async function getCheckRuns (api, run) {
   const attempt = run.run_attempt ?? 1
   const jobs = []
 
-  for await (const { runAttempt, nodes } of getCheckRunPages(api, run)) {
+  for await (const { runAttempt, nodes } of getCheckRunPages(api, run, false)) {
     if (runAttempt > attempt) return getRestJobs(api, run)
 
     for (const check of nodes) {
@@ -166,34 +136,21 @@ export async function getCheckRuns (api, run) {
 
 /**
  * @param {Pick<import('octokit').Octokit, 'graphql'>} api
- * @param {WorkflowRun & { name: string }} run
+ * @param {WorkflowRun} run
+ * @returns {Promise<number[]>}
  */
-export async function getFailedJobs (api, run) {
-  const recoveryCheckName = run.name + RECOVERY_CHECK_SUFFIX
-  const jobIds = []
-  const evidence = []
+export async function getFailedJobIds (api, run) {
+  const ids = []
 
-  for await (const { nodes, recoveryChecks } of getCheckRunPages(api, run, recoveryCheckName)) {
-    for (const { databaseId, name } of nodes) {
-      if (name === recoveryCheckName) {
-        continue
-      }
+  for await (const { nodes } of getCheckRunPages(api, run, true)) {
+    for (const { databaseId } of nodes) {
       if (!Number.isSafeInteger(databaseId)) {
         throw new TypeError(`Missing failed job ID for workflow run ${run.id}.`)
       }
-      jobIds.push(/** @type {number} */ (databaseId))
-    }
-    if (!recoveryChecks?.nodes) {
-      continue
-    }
-    for (const check of recoveryChecks.nodes) {
-      const report = decodeRecoveries(check?.annotations?.nodes ?? [])
-      if (report) {
-        evidence.push(report)
-      }
+      ids.push(/** @type {number} */ (databaseId))
     }
   }
-  return { jobIds, evidence }
+  return ids
 }
 
 /**

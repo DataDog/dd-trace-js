@@ -6,7 +6,6 @@ import { promisify } from 'node:util'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { compareArtifactUploads, parseJunitArtifactName } from './junit-artifacts.mjs'
 import { Semaphore } from './semaphore.mjs'
 
 /* eslint-disable no-console */
@@ -143,19 +142,14 @@ export async function downloadArtifacts (
   const toDownload = artifactLists.flatMap(({ runId, artifacts }) => {
     const artifactsByName = new Map()
     for (const artifact of artifacts) {
-      if (!artifact.name.startsWith('junit-') && !artifact.name.startsWith('coverage-')) {
-        continue
-      }
+      if (!artifact.name.startsWith('junit-') && !artifact.name.startsWith('coverage-')) continue
 
-      const parsed = parseJunitArtifactName(artifact.name)
-      const name = parsed?.name ?? artifact.name.replace(RETRY_PATTERN, '')
+      const retry = artifact.name.match(RETRY_PATTERN)
+      const name = retry ? artifact.name.slice(0, -retry[0].length) : artifact.name
       const existing = artifactsByName.get(name)
-      const entry = { artifact, id: artifact.id, attempt: parsed?.attempt, uploadRetry: parsed?.uploadRetry }
-      if (!existing || compareArtifactUploads(entry, existing) > 0) {
-        artifactsByName.set(name, entry)
-      }
+      if (!existing || artifact.id > existing.id) artifactsByName.set(name, artifact)
     }
-    return Array.from(artifactsByName.values(), ({ artifact }) => ({ runId, artifact }))
+    return Array.from(artifactsByName.values(), artifact => ({ runId, artifact }))
   })
 
   let failed = 0
