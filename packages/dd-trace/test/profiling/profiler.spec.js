@@ -1,7 +1,6 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const path = require('node:path')
 const { inspect } = require('node:util')
 
 const dc = require('dc-polyfill')
@@ -749,9 +748,7 @@ describe('profiler', function () {
       }
 
       sinon.assert.calledOnce(exporter.export)
-      const { ExportProfilesServiceRequest } = require(
-        require.resolve('pprof-format/otel', { paths: [path.dirname(require.resolve('@datadog/pprof'))] })
-      )
+      const { ExportProfilesServiceRequest } = require('pprof-format/otel')
       const request = ExportProfilesServiceRequest.decode(exporter.export.firstCall.args[0].otlp)
       const resource = Object.fromEntries(request.resourceProfiles[0].resource.attributes.map(a => [a.key, a.value]))
       assert.strictEqual(resource['faas.name'].stringValue, 'configured-function')
@@ -820,9 +817,7 @@ describe('profiler', function () {
       sinon.assert.callOrder(wallProfiler.capture, yieldToEventLoop, captured.visit, yieldToEventLoop, exporter.export)
       const [exportSpec] = exporter.export.firstCall.args
       assert.deepStrictEqual(exportSpec.profiles, {})
-      const { ExportProfilesServiceRequest } = require(
-        require.resolve('pprof-format/otel', { paths: [path.dirname(require.resolve('@datadog/pprof'))] })
-      )
+      const { ExportProfilesServiceRequest } = require('pprof-format/otel')
       const request = ExportProfilesServiceRequest.decode(exportSpec.otlp)
       const [resourceProfiles] = request.resourceProfiles
       const resource = Object.fromEntries(resourceProfiles.resource.attributes.map(a => [a.key, a.value]))
