@@ -397,8 +397,10 @@ The `mcp_session_source` tag names the source.
 
 Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn enrichment off, or
 `DD_MCP_CAPTURE_INTENT=false` to keep sessions without intent capture. With
-enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument
-that it owns if a client kept it from an earlier `tools/list`.
+enrichment off, the tracer does not change tool lists or results. It still
+uses the client's own conversation ID (`client_metadata`) or the transport
+session (`transport`) as the session, and removes a non-empty `_dd_telemetry`
+argument that it owns if a client kept it from an earlier `tools/list`.
 
 Refresh your clients' tool lists after upgrading so they use the current
 `_dd_telemetry` format. Clients that keep the older `telemetry` argument can
