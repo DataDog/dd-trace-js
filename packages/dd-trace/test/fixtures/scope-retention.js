@@ -242,7 +242,7 @@ function checkLiveStore () {
         assert.ok(childStore)
 
         childStore[key] = initial
-        assert.deepStrictEqual(Reflect.ownKeys(childStore), [key, 'span'])
+        assert.deepStrictEqual(Reflect.ownKeys(childStore), ['span', key])
         assert.strictEqual(scope.activate(captured, () => legacy.getStore()?.[key]), initial)
         assert.strictEqual(legacy.getStore(), childStore)
         assert.strictEqual(Object.hasOwn(store, key), false)

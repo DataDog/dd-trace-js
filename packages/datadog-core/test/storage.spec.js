@@ -128,7 +128,7 @@ describe('legacy store copies', () => {
 
     legacyStorage.run(activation, () => {
       const copy = legacyStorage.copyStore()
-      assert.deepStrictEqual(Reflect.ownKeys(copy), ['request', 'span', key])
+      assert.deepStrictEqual(Reflect.ownKeys(copy), Reflect.ownKeys({ span, request: true, [key]: true }))
       assert.deepStrictEqual(copy, { request: true, span, [key]: true })
       assert.strictEqual(copy.span, span)
       copy.request = false
@@ -137,6 +137,7 @@ describe('legacy store copies', () => {
   })
 
   it('preserves an own undefined span and omits a deleted span', () => {
+    const span = {}
     const scope = createLegacyScope({ request: true }, undefined)
     const activation = forkLegacyMetadata(scope, 'request', true)
 
@@ -150,6 +151,8 @@ describe('legacy store copies', () => {
 
         delete view.span
         assert.deepStrictEqual(legacyStorage.copyStore(), { request: true })
+        view.span = span
+        assert.deepStrictEqual(legacyStorage.copyStore(), { request: true, span })
       })
     })
   })
