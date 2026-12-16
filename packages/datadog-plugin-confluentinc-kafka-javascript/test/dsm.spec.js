@@ -16,12 +16,15 @@ const processTags = require('../../dd-trace/src/process-tags')
 const propagationHash = require('../../dd-trace/src/propagation-hash')
 const { waitForTopicReady } = require('./helpers')
 
-const getDsmPathwayHash = (testTopic, isProducer, parentHash) => {
+const getDsmPathwayHash = (testTopic, isProducer, parentHash, clusterId) => {
   let edgeTags
   if (isProducer) {
     edgeTags = ['direction:out', 'topic:' + testTopic, 'type:kafka']
   } else {
     edgeTags = ['direction:in', 'group:test-group-confluent', 'topic:' + testTopic, 'type:kafka']
+  }
+  if (clusterId) {
+    edgeTags.push(`kafka_cluster_id:${clusterId}`)
   }
 
   edgeTags.sort()
@@ -56,6 +59,7 @@ describe('Plugin', () => {
         let consumer
         let expectedProducerHash
         let expectedConsumerHash
+        let clusterId
 
         beforeEach(async () => {
           messages = [{ key: 'key1', value: 'test2' }]
@@ -94,12 +98,13 @@ describe('Plugin', () => {
             kafkaJS: { groupId, fromBeginning: true },
           })
           await consumer.connect()
+          clusterId = await consumer.clusterId?.()
           await consumer.subscribe({ topic: testTopic })
         })
 
         beforeEach(() => {
-          expectedProducerHash = getDsmPathwayHash(testTopic, true, ENTRY_PARENT_HASH)
-          expectedConsumerHash = getDsmPathwayHash(testTopic, false, expectedProducerHash)
+          expectedProducerHash = getDsmPathwayHash(testTopic, true, ENTRY_PARENT_HASH, clusterId)
+          expectedConsumerHash = getDsmPathwayHash(testTopic, false, expectedProducerHash, clusterId)
         })
 
         afterEach(async () => {
@@ -229,35 +234,24 @@ describe('Plugin', () => {
 
             await consumerRunPromise
 
-            // wait for the message to be processed before continuing
-            await sendMessages(kafka, testTopic, messages)
-            await messageProcessedPromise
-            await consumer.disconnect()
+            await Promise.all([sendMessages(kafka, testTopic, messages), messageProcessedPromise])
 
             for (const call of setOffsetSpy.getCalls()) {
               assert.notStrictEqual(call.args[0]?.type, 'kafka_commit')
             }
 
-            const newConsumer = kafka.consumer({
-              kafkaJS: { groupId, fromBeginning: true, autoCommit: false },
-            })
-            await newConsumer.connect()
-            await sendMessages(kafka, testTopic, [{ key: 'key1', value: 'test2' }])
-            await newConsumer.run({
-              eachMessage: async () => {
-                await newConsumer.disconnect()
-              },
-            })
             setOffsetSpy.resetHistory()
-            await newConsumer.commitOffsets()
+            await consumer.commitOffsets([{ ...commitMeta, offset: String(commitMeta.offset + 1) }])
 
             // Check our work
+            sinon.assert.calledOnce(setOffsetSpy)
             const runArg = setOffsetSpy.lastCall.args[0]
             assert.strictEqual(runArg?.offset, commitMeta.offset)
             assert.strictEqual(runArg?.partition, commitMeta.partition)
             assert.strictEqual(runArg?.topic, commitMeta.topic)
             assert.strictEqual(runArg?.type, 'kafka_commit')
             assert.strictEqual(runArg?.consumer_group, groupId)
+            assert.strictEqual(runArg?.kafka_cluster_id, clusterId)
           })
 
           it('Should add backlog on producer response', async () => {
@@ -369,6 +363,7 @@ describe('Plugin', () => {
 async function sendMessages (kafka, topic, messages) {
   const producer = kafka.producer()
   await producer.connect()
+  await producer.clusterId?.()
   await producer.send({
     topic,
     messages,
