@@ -56,7 +56,7 @@ class RemoteConfig {
    * @param {import('../config/config-base')} config - Tracer configuration
    */
   constructor (config) {
-    const pollInterval = Math.floor(config.remoteConfig.pollInterval * 1000)
+    const pollInterval = Math.floor(config.remoteConfig.DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS * 1000)
 
     this.#agentless = config.DD_AGENTLESS_ENABLED
     this.url = config.agent.DD_TRACE_AGENT_URL
