@@ -307,6 +307,12 @@ class TextMapPropagator {
   /** @type {ReturnType<import('../../config')>} */
   #config
 
+  /** @type {string[] | undefined} */
+  #injectStyles
+
+  /** @type {boolean | undefined} */
+  #injectLegacyBaggage
+
   /** @type {typeof extractB3SingleContext | typeof extractB3MultiContext} */
   #extractB3Context
 
@@ -322,9 +328,14 @@ class TextMapPropagator {
   /** Cached origin of the shared v5 propagation style. */
   #b3SharedOrigin
 
-  /** @param {ReturnType<import('../../config')>} config */
-  constructor (config) {
+  /**
+   * @param {ReturnType<import('../../config')>} config
+   * @param {{ injectStyles?: string[], injectLegacyBaggage?: boolean }} [options]
+   */
+  constructor (config, options) {
     this.#config = config
+    this.#injectStyles = options?.injectStyles
+    this.#injectLegacyBaggage = options?.injectLegacyBaggage
 
     // v6+: `'b3'` is always single-header. v5: `OTEL_PROPAGATORS` callers
     // expect single, legacy `DD_TRACE_PROPAGATION_STYLE` callers expect multi.
@@ -492,7 +503,7 @@ class TextMapPropagator {
   #injectBaggageItems (spanContext, carrier) {
     const baggageConfig = this.#config.baggage
     let injectedCarrier
-    if (baggageConfig.DD_TRACE_LEGACY_BAGGAGE_ENABLED) {
+    if (this.#injectLegacyBaggage ?? baggageConfig.DD_TRACE_LEGACY_BAGGAGE_ENABLED) {
       const baggageItems = spanContext?._baggageItems
       if (baggageItems) {
         for (const key of Object.keys(baggageItems)) {
@@ -771,7 +782,7 @@ class TextMapPropagator {
   #hasPropagationStyle (mode, name) {
     const styles = mode === 'extract'
       ? this.#config.propagation.DD_TRACE_PROPAGATION_STYLE_EXTRACT
-      : this.#config.propagation.DD_TRACE_PROPAGATION_STYLE_INJECT
+      : this.#injectStyles ?? this.#config.propagation.DD_TRACE_PROPAGATION_STYLE_INJECT
     return styles.includes(name)
   }
 

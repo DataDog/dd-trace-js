@@ -20,12 +20,10 @@ let datadogOnlyPropagator
 
 function getDatadogOnlyPropagator (tracer) {
   if (datadogOnlyPropagator) return datadogOnlyPropagator
-  const config = tracer._config
-  // Persist only Datadog trace headers. The live config still supplies the x-datadog-tags size limit.
-  const shadowConfig = Object.create(config)
-  shadowConfig.propagation = { ...config.propagation, DD_TRACE_PROPAGATION_STYLE_INJECT: ['datadog'] }
-  shadowConfig.baggage = { ...config.baggage, DD_TRACE_LEGACY_BAGGAGE_ENABLED: false }
-  datadogOnlyPropagator = new TextMapPropagator(shadowConfig)
+  datadogOnlyPropagator = new TextMapPropagator(tracer._config, {
+    injectStyles: ['datadog'],
+    injectLegacyBaggage: false,
+  })
   return datadogOnlyPropagator
 }
 
