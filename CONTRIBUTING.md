@@ -747,8 +747,7 @@ to the namespaced config property.
   "type": "boolean",
   "namespace": "appsec",
   "configurationNames": [
-    "appsec.apiSecurity.enabled",
-    "experimental.appsec.apiSecurity.enabled"
+    "appsec.apiSecurity.enabled"
   ],
   "default": "true"
 }]
