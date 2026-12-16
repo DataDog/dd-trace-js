@@ -50,11 +50,6 @@ function capSubrange (name, subrange) {
   }
 
   if (!subrange || subrange === 'latest') return latests[name]
-  // Remove after #11771: hoisted abstract handlers break nested resolver parenting on these two lines.
-  if (name === 'graphql-jit') {
-    if (subrange === '>=0.8.7 <0.9.0') return '>=0.8.7 <=0.8.11'
-    if (subrange === '>=0.9.1 <0.10.0') return '>=0.9.1 <=0.9.5'
-  }
   return `${new Range(subrange).range} <=${latests[name]}`.trim()
 }
 
