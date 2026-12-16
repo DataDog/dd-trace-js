@@ -479,23 +479,23 @@ describe('span processor', () => {
     it('exposes intent to a processor and omits it without an assignment', () => {
       let received
       processor.setUserSpanProcessor(span => {
-        received = span.intent
+        received = span
         span.input[0].content = '[redacted]'
         return span
       })
 
       const { meta } = processToolIntent()
       assert.strictEqual(Object.hasOwn(meta, 'intent'), false)
-      assert.strictEqual(received, 'Check the weather')
+      assert.strictEqual(received.capturedIntent, 'Check the weather')
+      assert.strictEqual(received.intent, undefined)
+      assert.strictEqual(Object.getOwnPropertyDescriptor(received, 'capturedIntent').writable, false)
+      assert.strictEqual(Object.keys(received).includes('capturedIntent'), false)
       assert.strictEqual(meta.input.value, '[redacted]')
     })
 
     for (const [description, change, expected] of [
       ['omits intent when copying enumerable fields', span => { Object.assign(span, { ...span }) }, undefined],
-      ['keeps intent on explicit assignment', span => {
-        const { intent } = span
-        span.intent = intent
-      }, 'Check the weather'],
+      ['keeps intent on explicit assignment', span => { span.intent = span.capturedIntent }, 'Check the weather'],
       ['sends redacted intent', span => { span.intent = '[redacted]' }, '[redacted]'],
       ['omits an empty string', span => { span.intent = '' }, undefined],
       ['omits intent assigned undefined', span => { span.intent = undefined }, undefined],

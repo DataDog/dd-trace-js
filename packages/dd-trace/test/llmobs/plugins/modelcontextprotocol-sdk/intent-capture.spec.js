@@ -430,8 +430,10 @@ describe('integrations', () => {
 
       it('omits unassigned intent for the current span when the processor deregisters', async () => {
         const { llmobs } = require('../../../../../..')
+        let capturedIntent
         llmobs.registerProcessor(span => {
           if (span.getTag('mcp_tool_kind') === 'server') {
+            capturedIntent = span.capturedIntent
             span.output[0].content = '[redacted]'
             llmobs.deregisterProcessor()
           }
@@ -443,6 +445,7 @@ describe('integrations', () => {
           const result = await client.callTool(request)
           const { llmobsSpan } = findServerToolSpan(await getEvents(2), 'weather')
           assert.equal(Object.hasOwn(llmobsSpan.meta, 'intent'), false)
+          assert.equal(capturedIntent, INTENT)
           assert.equal(llmobsSpan.meta.output.value, '[redacted]')
           assert.equal(result.isError, undefined)
 

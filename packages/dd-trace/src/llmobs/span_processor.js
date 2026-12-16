@@ -60,24 +60,6 @@ const LLMObsTagger = require('./tagger')
 
 class LLMObservabilitySpan {
   /**
-   * @param {LLMObservabilitySpan} span
-   * @param {string} intent
-   */
-  static exposeIntent (span, intent) {
-    // Copying enumerable fields must not opt this span into exporting captured intent.
-    Object.defineProperty(span, 'intent', {
-      configurable: true,
-      get () {
-        return intent
-      },
-      /** @param {string | undefined} value */
-      set (value) {
-        Object.defineProperty(this, 'intent', { configurable: true, enumerable: true, value, writable: true })
-      },
-    })
-  }
-
-  /**
    * @param {string} kind span kind
    */
   constructor (kind) {
@@ -341,12 +323,13 @@ class LLMObsSpanProcessor {
 
     if (userProcessor) {
       if (intent) {
-        LLMObservabilitySpan.exposeIntent(llmObsSpan, intent)
+        // Keep the captured value out of enumerable span data.
+        Object.defineProperty(llmObsSpan, 'capturedIntent', { value: intent })
       }
       processedSpan = this.#runProcessor(llmObsSpan, userProcessor)
       if (processedSpan === undefined) return null
 
-      intent = Object.getOwnPropertyDescriptor(processedSpan, 'intent')?.value
+      intent = Object.hasOwn(processedSpan, 'intent') ? processedSpan.intent : undefined
     }
     if (typeof intent === 'string' && intent) meta.intent = intent
 
