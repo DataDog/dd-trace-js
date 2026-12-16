@@ -605,7 +605,7 @@ class EvaluationReporter {
     let hasNewTags = false
 
     if (needsHttpClientIp) {
-      const clientIp = extractIp(this.#config.clientIp.DD_TRACE_CLIENT_IP_HEADER, request)
+      const clientIp = extractIp(this.#config.tracing.DD_TRACE_CLIENT_IP_HEADER, request)
       if (clientIp) {
         newTags[HTTP_CLIENT_IP] = clientIp
         hasNewTags = true

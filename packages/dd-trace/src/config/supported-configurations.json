@@ -888,7 +888,7 @@
       {
         "implementation": "A",
         "type": "boolean",
-        "namespace": "codeOriginForSpans",
+        "namespace": "tracing",
         "configurationNames": [
           "codeOriginForSpans.enabled"
         ],
@@ -899,7 +899,7 @@
       {
         "implementation": "A",
         "type": "boolean",
-        "namespace": "codeOriginForSpans",
+        "namespace": "tracing",
         "default": "false",
         "configurationNames": [
           "codeOriginForSpans.experimental.exit_spans.enabled"
@@ -2883,7 +2883,7 @@
       {
         "implementation": "A",
         "type": "boolean",
-        "namespace": "clientIp",
+        "namespace": "tracing",
         "configurationNames": [
           "clientIpEnabled"
         ],
@@ -2894,7 +2894,7 @@
       {
         "implementation": "B",
         "type": "string",
-        "namespace": "clientIp",
+        "namespace": "tracing",
         "configurationNames": [
           "clientIpHeader"
         ],

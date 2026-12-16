@@ -171,7 +171,6 @@ describe('TracerProxy', () => {
       DD_TRACE_ENABLED: true,
       agent: {},
       testOptimization: {},
-      clientIp: {},
       dataStreams: {},
       dbm: {},
       featureFlags: {
@@ -204,7 +203,6 @@ describe('TracerProxy', () => {
       runtimeMetrics: {
         DD_RUNTIME_METRICS_ENABLED: false,
       },
-      codeOriginForSpans: {},
       resource: {
         DD_TAGS: {},
       },

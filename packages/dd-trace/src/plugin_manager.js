@@ -183,14 +183,12 @@ module.exports = class PluginManager {
       lambda,
       DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP,
       agent,
-      codeOriginForSpans,
       dbm,
       dataStreams,
       DD_DATA_STREAMS_HTTP_ENABLED,
       DD_TRACE_HTTP_CLIENT_ERROR_STATUSES,
       DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE,
       DD_TRACE_HTTP_SERVER_ERROR_STATUSES,
-      clientIp,
       DD_TRACE_MEMCACHED_COMMAND_ENABLED,
       DD_TRACE_OTEL_SEMANTICS_ENABLED,
       DD_TRACE_GRAPHQL_COLLAPSE,
@@ -210,6 +208,8 @@ module.exports = class PluginManager {
     const {
       DD_LOGS_INJECTION: logInjection,
       DD_SERVICE_MAPPING: serviceMapping,
+      DD_TRACE_CLIENT_IP_ENABLED: clientIpEnabled,
+      DD_TRACE_CLIENT_IP_HEADER: clientIpHeader,
       DD_TRACE_HEADER_TAGS: headerTags,
       DD_TRACE_MIDDLEWARE_TRACING_ENABLED: middlewareTracingEnabled,
       DD_TRACE_WEBSOCKET_MESSAGES_ENABLED: traceWebsocketMessagesEnabled,
@@ -219,7 +219,7 @@ module.exports = class PluginManager {
 
     const sharedConfig = {
       codeOriginForSpans: {
-        enabled: codeOriginForSpans.DD_CODE_ORIGIN_FOR_SPANS_ENABLED,
+        enabled: tracing.DD_CODE_ORIGIN_FOR_SPANS_ENABLED,
       },
       dbmPropagationMode: dbm.DD_DBM_PROPAGATION_MODE,
       dsmEnabled: dataStreams.DD_DATA_STREAMS_ENABLED,
@@ -232,7 +232,7 @@ module.exports = class PluginManager {
       DD_TRACE_HTTP_CLIENT_ERROR_STATUSES,
       DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE,
       DD_TRACE_HTTP_SERVER_ERROR_STATUSES,
-      clientIpHeader: clientIp.DD_TRACE_CLIENT_IP_HEADER,
+      clientIpHeader,
       DD_TEST_SESSION_NAME,
       DD_AGENTLESS_LOG_SUBMISSION_ENABLED,
       isTestDynamicInstrumentationEnabled: testOptimization.DD_TEST_FAILED_TEST_REPLAY_ENABLED,
@@ -256,8 +256,8 @@ module.exports = class PluginManager {
       sharedConfig.service = serviceMapping[name]
     }
 
-    if (clientIp.DD_TRACE_CLIENT_IP_ENABLED !== undefined) {
-      sharedConfig.clientIpEnabled = clientIp.DD_TRACE_CLIENT_IP_ENABLED
+    if (clientIpEnabled !== undefined) {
+      sharedConfig.clientIpEnabled = clientIpEnabled
     }
 
     if (middlewareTracingEnabled !== undefined) {

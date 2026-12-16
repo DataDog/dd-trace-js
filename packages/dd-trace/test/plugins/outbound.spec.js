@@ -218,19 +218,19 @@ describe('OuboundPlugin', () => {
     describe('disabled', () => {
       const configs = [
         {
-          codeOriginForSpans: {
+          tracing: {
             DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
             DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
           },
         },
         {
-          codeOriginForSpans: {
+          tracing: {
             DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
             DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: true,
           },
         },
         {
-          codeOriginForSpans: {
+          tracing: {
             DD_CODE_ORIGIN_FOR_SPANS_ENABLED: true,
             DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
           },
@@ -248,7 +248,7 @@ describe('OuboundPlugin', () => {
 
     describe('enabled', () => {
       const config = {
-        codeOriginForSpans: {
+        tracing: {
           DD_CODE_ORIGIN_FOR_SPANS_ENABLED: true,
           DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: true,
         },

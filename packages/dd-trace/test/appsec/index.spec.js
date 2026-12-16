@@ -82,7 +82,6 @@ describe('AppSec Index', function () {
         DD_APM_TRACING_ENABLED: true,
         DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED: false,
       },
-      clientIp: {},
       appsec: {
         DD_APPSEC_ENABLED: true,
         DD_APPSEC_RULES: './path/rules.json',
@@ -419,7 +418,7 @@ describe('AppSec Index', function () {
     })
 
     it('uses the configured client IP header before forwarded headers', () => {
-      config.clientIp.DD_TRACE_CLIENT_IP_HEADER = 'x-client-ip'
+      config.tracing.DD_TRACE_CLIENT_IP_HEADER = 'x-client-ip'
       const rootSpan = { addTags: sinon.stub() }
       web.root.returns(rootSpan)
 

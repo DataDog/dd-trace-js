@@ -2423,14 +2423,6 @@ describe('Config', () => {
         DD_APPSEC_MAX_STACK_TRACES: 2,
         DD_APPSEC_WAF_TIMEOUT: 5e3,
       },
-      clientIp: {
-        DD_TRACE_CLIENT_IP_ENABLED: false,
-        DD_TRACE_CLIENT_IP_HEADER: undefined,
-      },
-      codeOriginForSpans: {
-        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: true,
-        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
-      },
       DD_CRASHTRACKING_ENABLED: true,
       debug: false,
       dogstatsd: {
@@ -2462,6 +2454,10 @@ describe('Config', () => {
       },
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: false },
       tracing: {
+        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: true,
+        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
+        DD_TRACE_CLIENT_IP_ENABLED: false,
+        DD_TRACE_CLIENT_IP_HEADER: undefined,
         DD_APM_TRACING_ENABLED: true,
         DD_TRACE_REPORT_HOSTNAME: false,
         DD_TRACE_EXPERIMENTAL_EXPORTER: '',
@@ -2937,14 +2933,6 @@ describe('Config', () => {
         DD_APPSEC_MAX_STACK_TRACES: 5,
         DD_APPSEC_WAF_TIMEOUT: 42,
       },
-      clientIp: {
-        DD_TRACE_CLIENT_IP_ENABLED: true,
-        DD_TRACE_CLIENT_IP_HEADER: 'x-true-client-ip',
-      },
-      codeOriginForSpans: {
-        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
-        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: true,
-      },
       DD_CRASHTRACKING_ENABLED: false,
       debug: true,
       dogstatsd: {
@@ -2983,6 +2971,10 @@ describe('Config', () => {
       },
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: true },
       tracing: {
+        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: true,
+        DD_TRACE_CLIENT_IP_ENABLED: true,
+        DD_TRACE_CLIENT_IP_HEADER: 'x-true-client-ip',
         DD_APM_TRACING_ENABLED: false,
         DD_TRACE_REPORT_HOSTNAME: true,
         DD_TRACE_EXPERIMENTAL_EXPORTER: 'log',
@@ -3740,14 +3732,6 @@ describe('Config', () => {
       appsec: {
         DD_APPSEC_ENABLED: false,
       },
-      clientIp: {
-        DD_TRACE_CLIENT_IP_ENABLED: true,
-        DD_TRACE_CLIENT_IP_HEADER: 'x-true-client-ip',
-      },
-      codeOriginForSpans: {
-        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
-        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: true,
-      },
       dogstatsd: {
         DD_DOGSTATSD_HOST: 'agent-dsd',
         DD_DOGSTATSD_PORT: 5218,
@@ -3781,6 +3765,10 @@ describe('Config', () => {
       },
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: true },
       tracing: {
+        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: true,
+        DD_TRACE_CLIENT_IP_ENABLED: true,
+        DD_TRACE_CLIENT_IP_HEADER: 'x-true-client-ip',
         DD_TRACE_REPORT_HOSTNAME: true,
         DD_TRACE_EXPERIMENTAL_EXPORTER: 'log',
         DD_TRACE_MIDDLEWARE_TRACING_ENABLED: false,
@@ -4496,14 +4484,6 @@ describe('Config', () => {
         DD_APPSEC_MAX_STACK_TRACES: 5,
         DD_APPSEC_WAF_TIMEOUT: 42,
       },
-      clientIp: {
-        DD_TRACE_CLIENT_IP_ENABLED: true,
-        DD_TRACE_CLIENT_IP_HEADER: 'x-true-client-ip',
-      },
-      codeOriginForSpans: {
-        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: true,
-        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
-      },
       dogstatsd: {
         DD_DOGSTATSD_HOST: 'server',
         DD_DOGSTATSD_PORT: 8888,
@@ -4539,6 +4519,10 @@ describe('Config', () => {
       },
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: false },
       tracing: {
+        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: true,
+        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
+        DD_TRACE_CLIENT_IP_ENABLED: true,
+        DD_TRACE_CLIENT_IP_HEADER: 'x-true-client-ip',
         DD_APM_TRACING_ENABLED: true,
         DD_TRACE_REPORT_HOSTNAME: false,
         DD_TRACE_EXPERIMENTAL_EXPORTER: 'agent',
@@ -7235,9 +7219,9 @@ rules:
 
     it('should resolve code origin for spans enablement to a nested property', () => {
       const config = getConfig()
-      assert.strictEqual(config.codeOriginForSpans.DD_CODE_ORIGIN_FOR_SPANS_ENABLED, true)
+      assert.strictEqual(config.tracing.DD_CODE_ORIGIN_FOR_SPANS_ENABLED, true)
       config.setRemoteConfig({ DD_CODE_ORIGIN_FOR_SPANS_ENABLED: 'false' })
-      assert.strictEqual(config.codeOriginForSpans.DD_CODE_ORIGIN_FOR_SPANS_ENABLED, false)
+      assert.strictEqual(config.tracing.DD_CODE_ORIGIN_FOR_SPANS_ENABLED, false)
     })
 
     it('should resolve logs injection enablement', () => {

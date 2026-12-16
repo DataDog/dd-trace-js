@@ -73,7 +73,7 @@ function incomingHttpStartTranslator ({ req, res, abortController }) {
   const rootSpan = web.root(req)
   if (!rootSpan) return
 
-  const clientIp = extractIp(config.clientIp.DD_TRACE_CLIENT_IP_HEADER, req)
+  const clientIp = extractIp(config.tracing.DD_TRACE_CLIENT_IP_HEADER, req)
 
   rootSpan.addTags({
     '_dd.appsec.enabled': 1,

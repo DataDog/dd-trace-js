@@ -61,18 +61,10 @@ export interface GeneratedConfig {
     DD_TRACE_BAGGAGE_TAG_KEYS: string[];
     DD_TRACE_LEGACY_BAGGAGE_ENABLED: boolean;
   };
-  clientIp: {
-    DD_TRACE_CLIENT_IP_ENABLED: boolean;
-    DD_TRACE_CLIENT_IP_HEADER: string | undefined;
-  };
   cloudPayloadTagging: {
     DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH: number;
     DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING: string[] | undefined;
     DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING: string[] | undefined;
-  };
-  codeOriginForSpans: {
-    DD_CODE_ORIGIN_FOR_SPANS_ENABLED: boolean;
-    DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: boolean;
   };
   dataStreams: {
     DD_DATA_STREAMS_ENABLED: boolean;
@@ -644,8 +636,12 @@ export interface GeneratedConfig {
   };
   tracing: {
     DD_APM_TRACING_ENABLED: boolean;
+    DD_CODE_ORIGIN_FOR_SPANS_ENABLED: boolean;
+    DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: boolean;
     DD_LOGS_INJECTION: boolean;
     DD_SERVICE_MAPPING: Record<string, string>;
+    DD_TRACE_CLIENT_IP_ENABLED: boolean;
+    DD_TRACE_CLIENT_IP_HEADER: string | undefined;
     DD_TRACE_EXPERIMENTAL_EXPORTER: string;
     DD_TRACE_HEADER_TAGS: string[];
     DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED: boolean;
