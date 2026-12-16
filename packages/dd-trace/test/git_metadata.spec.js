@@ -59,7 +59,6 @@ describe('git metadata', () => {
 
   it('reads DD_TAGS env var', () => {
     process.env.DD_TAGS = `git.commit.sha:${DUMMY_COMMIT_SHA},git.repository_url:${DUMMY_REPOSITORY_URL}`
-    process.env.DD_GIT_REPOSITORY_URL = DUMMY_REPOSITORY_URL
 
     const { config, getGitMetadata } = load()
     assert.deepStrictEqual(getGitMetadata(config), {
@@ -193,12 +192,15 @@ describe('git metadata', () => {
     const loadGitMetadata = proxyquire.noPreserveCache()
     const getGitMetadata = loadGitMetadata('../src/git_metadata', {})
 
-    const disabledConfig = { DD_TRACE_GIT_METADATA_ENABLED: false, tags: {} }
+    const disabledConfig = { DD_TRACE_GIT_METADATA_ENABLED: false, resource: { DD_TAGS: {} } }
     const enabledConfig = {
       DD_TRACE_GIT_METADATA_ENABLED: true,
-      DD_GIT_COMMIT_SHA: DUMMY_COMMIT_SHA,
-      DD_GIT_REPOSITORY_URL: DUMMY_REPOSITORY_URL,
-      tags: {},
+      resource: {
+        DD_TAGS: {
+          'git.commit.sha': DUMMY_COMMIT_SHA,
+          'git.repository_url': DUMMY_REPOSITORY_URL,
+        },
+      },
     }
 
     assert.deepStrictEqual(getGitMetadata(disabledConfig), {
@@ -209,7 +211,7 @@ describe('git metadata', () => {
       commitSHA: DUMMY_COMMIT_SHA,
       repositoryUrl: DUMMY_REPOSITORY_URL,
     })
-    assert.deepStrictEqual(getGitMetadata({ DD_TRACE_GIT_METADATA_ENABLED: false, tags: {} }), {
+    assert.deepStrictEqual(getGitMetadata({ DD_TRACE_GIT_METADATA_ENABLED: false, resource: { DD_TAGS: {} } }), {
       commitSHA: undefined,
       repositoryUrl: undefined,
     })

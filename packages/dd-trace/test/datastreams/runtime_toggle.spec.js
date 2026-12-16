@@ -25,8 +25,7 @@ const baseConfig = {
   hostname: '127.0.0.1',
   port: 8126,
   agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126') },
-  env: 'test',
-  resource: { DD_SERVICE: 'service1' },
+  resource: { DD_SERVICE: 'service1', DD_ENV: 'test' },
   flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
   dataStreams: { DD_DATA_STREAMS_ENABLED: false },
 }
