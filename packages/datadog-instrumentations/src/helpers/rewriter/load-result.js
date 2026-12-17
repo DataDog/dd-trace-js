@@ -1,5 +1,6 @@
 'use strict'
 
+const { getScaRewriteTarget } = require('./sca/targets')
 const { getRewriteTarget } = require('./targets')
 
 /** @type {typeof import('./index.js').rewrite | undefined} */
@@ -16,7 +17,7 @@ function rewriteLoadResult (result, url, context) {
   if (format !== 'module' || !result.source || !url.startsWith('file:')) return result
 
   const target = getRewriteTarget(url)
-  if (!target) return result
+  if (!target && !getScaRewriteTarget(url)) return result
 
   rewrite ??= require('./index').rewrite
   const original = result.source
