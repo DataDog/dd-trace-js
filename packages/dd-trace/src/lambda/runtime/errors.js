@@ -7,7 +7,13 @@
 
 class ExtendedError extends Error {
   constructor (reason) {
-    super(reason)
+    const { stackTraceLimit } = Error
+    Error.stackTraceLimit = 0
+    try {
+      super(reason)
+    } finally {
+      Error.stackTraceLimit = stackTraceLimit
+    }
     Object.setPrototypeOf(this, new.target.prototype)
   }
 }

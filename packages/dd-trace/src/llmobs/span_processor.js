@@ -11,8 +11,9 @@ const {
   ERROR_MESSAGE,
   ERROR_TYPE,
   ERROR_STACK,
+  ERROR_FULL_SERIALIZED,
 } = require('../constants')
-const { getErrorType } = require('../util')
+const { addErrorProperties, isError } = require('../util')
 const {
   SPAN_KIND,
   MODEL_NAME,
@@ -58,6 +59,8 @@ const { MANUAL_FRAMEWORK_NAME } = require('./agent-manifest')
 const { setGenAiApmTags } = require('./gen-ai-tags')
 const telemetry = require('./telemetry')
 const LLMObsTagger = require('./tagger')
+
+const ERROR_TAG_KEYS = [ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK, ERROR_FULL_SERIALIZED]
 
 class LLMObservabilitySpan {
   /**
@@ -306,11 +309,12 @@ class LLMObsSpanProcessor {
       outputType = 'value'
     }
 
-    const error = spanTags.error || spanTags[ERROR_TYPE]
+    const error = Boolean(spanTags.error || spanTags[ERROR_TYPE])
     if (error) {
-      meta[ERROR_MESSAGE] = spanTags[ERROR_MESSAGE] || error.message || error.code
-      meta[ERROR_TYPE] = spanTags[ERROR_TYPE] || getErrorType(error)
-      meta[ERROR_STACK] = spanTags[ERROR_STACK] || error.stack
+      if (isError(spanTags.error)) addErrorProperties(meta, spanTags.error)
+      for (const key of ERROR_TAG_KEYS) {
+        if (spanTags[key]) meta[key] = spanTags[key]
+      }
     }
 
     const metrics = mlObsTags[METRICS] || {}
@@ -319,7 +323,7 @@ class LLMObsSpanProcessor {
     const sessionId = mlObsTags[SESSION_ID]
     const parentId = mlObsTags[PARENT_ID_KEY]
 
-    const tags = this.#getTags(span, mlApp, sessionId, error)
+    const tags = this.#getTags(span, mlApp, sessionId, error, meta[ERROR_TYPE])
     llmObsSpan._tags = tags
 
     const processedSpan = this.#runProcessor(llmObsSpan)
@@ -507,6 +511,8 @@ class LLMObsSpanProcessor {
         this.#getMetaStructError(meta).type = value
       } else if (key === ERROR_STACK) {
         this.#getMetaStructError(meta).stack = value
+      } else if (key === ERROR_FULL_SERIALIZED) {
+        this.#getMetaStructError(meta).full_serialized = value
       } else {
         meta[key] = value
       }
@@ -586,7 +592,7 @@ class LLMObsSpanProcessor {
     return metadata._dd
   }
 
-  #getTags (span, mlApp, sessionId, error) {
+  #getTags (span, mlApp, sessionId, error, errorType) {
     let tags = {
       ...this.#config.parsedDdTags,
       version: this.#config.resource.DD_VERSION,
@@ -599,8 +605,7 @@ class LLMObsSpanProcessor {
       language: 'javascript',
     }
 
-    const errType = span.context().getTag(ERROR_TYPE) || getErrorType(error)
-    if (errType) tags.error_type = errType
+    if (errorType) tags.error_type = errorType
 
     if (sessionId) tags.session_id = sessionId
 

@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { inspect } = require('node:util')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
@@ -696,14 +697,14 @@ describe('span processor', () => {
       assertObjectContains(payload.tags, ['error_type:Error'])
     })
 
-    it('uses the class name of an error subclass without its own name', () => {
-      class FooError extends Error {}
+    it('uses the same error type in meta and tags for an error subclass', () => {
+      class RateLimitError extends Error {}
 
       span = {
         context () {
           return {
             _tags: {
-              error: new FooError('error message'),
+              error: new RateLimitError('rate limited'),
             },
             getTags () { return this._tags },
             getTag (key) { return this._tags[key] },
@@ -721,12 +722,69 @@ describe('span processor', () => {
       processor.process(span)
       const payload = writer.append.getCall(0).firstArg
 
-      assert.strictEqual(payload.meta['error.message'], 'error message')
-      assert.strictEqual(payload.meta['error.type'], 'FooError')
-      assert.ok(payload.meta['error.stack'])
-      assert.strictEqual(payload.status, 'error')
+      assert.strictEqual(payload.meta['error.type'], 'RateLimitError')
+      assertObjectContains(payload.tags, ['error_type:RateLimitError'])
+    })
 
-      assertObjectContains(payload.tags, ['error_type:FooError'])
+    it('keeps error fields from the error tag that the span does not set explicitly', () => {
+      const error = new Error('error message')
+
+      span = {
+        context () {
+          return {
+            _tags: {
+              error,
+              'error.type': 'ExplicitType',
+            },
+            getTags () { return this._tags },
+            getTag (key) { return this._tags[key] },
+            setTag (key, value) { this._tags[key] = value },
+            toTraceId () { return '123' },
+            toSpanId () { return '456' },
+          }
+        },
+      }
+
+      LLMObsTagger.tagMap.set(span, {
+        '_ml_obs.meta.span.kind': 'llm',
+      })
+
+      processor.process(span)
+      const payload = writer.append.getCall(0).firstArg
+
+      assert.strictEqual(payload.meta['error.type'], 'ExplicitType')
+      assert.strictEqual(payload.meta['error.message'], 'error message')
+      assert.strictEqual(payload.meta['error.stack'], error.stack)
+      assertObjectContains(payload.tags, ['error_type:ExplicitType'])
+    })
+
+    it('marks the span as an error without error fields when the error tag is not an error', () => {
+      span = {
+        context () {
+          return {
+            _tags: {
+              error: true,
+            },
+            getTags () { return this._tags },
+            getTag (key) { return this._tags[key] },
+            setTag (key, value) { this._tags[key] = value },
+            toTraceId () { return '123' },
+            toSpanId () { return '456' },
+          }
+        },
+      }
+
+      LLMObsTagger.tagMap.set(span, {
+        '_ml_obs.meta.span.kind': 'llm',
+      })
+
+      processor.process(span)
+      const payload = writer.append.getCall(0).firstArg
+
+      assert.strictEqual(payload.status, 'error')
+      assert.ok(!('error.type' in payload.meta))
+      assert.ok(!('error.full_serialized' in payload.meta))
+      assert.ok(!payload.tags.some(tag => tag.startsWith('error_type:')))
     })
 
     it('uses the span name from the tag if provided', () => {
@@ -1177,6 +1235,24 @@ describe('span processor', () => {
       sinon.assert.notCalled(writer.append)
       processor.processPending()
       sinon.assert.notCalled(writer.append)
+    })
+
+    it('nests the serialized error with the other error fields in meta_struct', () => {
+      const { apmTags, span } = createSpan({}, AUTO_KEEP)
+      const error = new Error('boom')
+      apmTags.error = error
+
+      processor.process(span)
+      processor.processTrace({ spans: [span], willExport: true })
+
+      const { meta } = span.meta_struct._llmobs
+      assert.deepStrictEqual(meta.error, {
+        message: 'boom',
+        type: 'Error',
+        stack: error.stack,
+        full_serialized: inspect(error),
+      })
+      assert.ok(!('error.full_serialized' in meta))
     })
 
     for (const priority of [USER_REJECT, AUTO_REJECT]) {

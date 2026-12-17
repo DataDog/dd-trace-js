@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const { ServerResponse } = require('node:http')
+const { inspect } = require('node:util')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
 const proxyquire = require('proxyquire').noPreserveCache()
@@ -15,7 +16,13 @@ const TraceSourcePrioritySampler = require('../src/standalone/tracesource_priori
 const getConfig = require('../src/config')
 const { AUTO_KEEP, AUTO_REJECT } = require('../../../ext/priority')
 const tags = require('../../../ext/tags')
-const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK, SAMPLING_PRIORITY_KEY } = require('../../dd-trace/src/constants')
+const {
+  ERROR_MESSAGE,
+  ERROR_TYPE,
+  ERROR_STACK,
+  ERROR_FULL_SERIALIZED,
+  SAMPLING_PRIORITY_KEY,
+} = require('../../dd-trace/src/constants')
 const { getConfigFresh } = require('./helpers/config')
 
 const SPAN_TYPE = tags.SPAN_TYPE
@@ -347,6 +354,67 @@ describe('Tracer', () => {
       assert.strictEqual(tags[ERROR_TYPE], 'FooError')
     })
 
+    it('should rethrow an error whose serialization throws and finish the span', () => {
+      class UninspectableError extends Error {
+        [inspect.custom] () {
+          throw new Error('inspect failed')
+        }
+      }
+      const error = new UninspectableError('boom')
+      let span
+
+      assert.throws(() => {
+        tracer.trace('name', {}, _span => {
+          span = _span
+          sinon.spy(span, 'finish')
+          throw error
+        })
+      }, error)
+
+      sinon.assert.calledOnce(span.finish)
+      const tags = span.context().getTags()
+      assert.strictEqual(tags[ERROR_TYPE], 'UninspectableError')
+      assert.strictEqual(tags[ERROR_MESSAGE], 'boom')
+      assert.ok(!(ERROR_FULL_SERIALIZED in tags))
+    })
+
+    it('should skip error properties without a value', () => {
+      const error = new Error('')
+      error.name = null
+      error.stack = undefined
+      let span
+
+      assert.throws(() => {
+        tracer.trace('name', {}, _span => {
+          span = _span
+          throw error
+        })
+      }, error)
+
+      const tags = span.context().getTags()
+      assert.ok(!(ERROR_MESSAGE in tags))
+      assert.ok(!(ERROR_TYPE in tags))
+      assert.ok(!(ERROR_STACK in tags))
+      assert.strictEqual(typeof tags[ERROR_FULL_SERIALIZED], 'string')
+    })
+
+    it('should rethrow a thrown non-error value and finish the span', () => {
+      let span
+
+      const reason = 'boom'
+
+      assert.throws(() => {
+        tracer.trace('name', {}, _span => {
+          span = _span
+          sinon.spy(span, 'finish')
+          throw reason
+        })
+      }, error => error === reason)
+
+      sinon.assert.calledOnce(span.finish)
+      assert.strictEqual(span.context().getTag(ERROR_FULL_SERIALIZED), "'boom'")
+    })
+
     describe('with a callback taking a callback', () => {
       for (const rejected of [false, true]) {
         it(`should preserve ${rejected ? 'rejected' : 'fulfilled'} thenables with explicit completion`, async () => {
@@ -426,6 +494,22 @@ describe('Tracer', () => {
           [ERROR_STACK]: error.stack,
         })
       })
+
+      it('should finish the span when called with a non-error value', () => {
+        let span
+        let done
+
+        tracer.trace('name', {}, (_span, _done) => {
+          span = _span
+          sinon.spy(span, 'finish')
+          done = _done
+        })
+
+        done('boom')
+
+        sinon.assert.calledOnce(span.finish)
+        assert.strictEqual(span.context().getTag(ERROR_FULL_SERIALIZED), "'boom'")
+      })
     })
 
     describe('with a callback returning a promise', () => {
@@ -475,6 +559,34 @@ describe('Tracer', () => {
             done()
           })
           .catch(done)
+      })
+
+      it('should reject with a non-error value and finish the span', async () => {
+        const reason = 42
+        let span
+
+        await assert.rejects(tracer.trace('name', {}, _span => {
+          span = _span
+          sinon.spy(span, 'finish')
+          return Promise.reject(reason)
+        }), error => error === reason)
+
+        sinon.assert.calledOnce(span.finish)
+        assert.strictEqual(span.context().getTag(ERROR_FULL_SERIALIZED), '42')
+      })
+
+      it('should not serialize a rejection without a value', async () => {
+        const noValue = () => {}
+        let span
+
+        await assert.rejects(tracer.trace('name', {}, _span => {
+          span = _span
+          sinon.spy(span, 'finish')
+          return Promise.reject(noValue())
+        }), error => error === undefined)
+
+        sinon.assert.calledOnce(span.finish)
+        assert.ok(!(ERROR_FULL_SERIALIZED in span.context().getTags()))
       })
 
       it('should preserve a false error tag on rejected promises', async () => {

@@ -19,7 +19,13 @@ const TracerProvider = require('../../src/opentelemetry/tracer_provider')
 const SpanContext = require('../../src/opentelemetry/span_context')
 const { NoopSpanProcessor } = require('../../src/opentelemetry/span_processor')
 
-const { ERROR_MESSAGE, ERROR_STACK, ERROR_TYPE, IGNORE_OTEL_ERROR } = require('../../src/constants')
+const {
+  ERROR_MESSAGE,
+  ERROR_STACK,
+  ERROR_TYPE,
+  ERROR_FULL_SERIALIZED,
+  IGNORE_OTEL_ERROR,
+} = require('../../src/constants')
 const { SERVICE_NAME, RESOURCE_NAME, SPAN_KIND } = require('../../../../ext/tags')
 const kinds = require('../../../../ext/kinds')
 const spanFormat = require('../../src/span_format')
@@ -528,6 +534,7 @@ describe('OTel Span', () => {
     assert.strictEqual(tags[ERROR_TYPE], 'TestError')
     assert.strictEqual(tags[ERROR_MESSAGE], error.message)
     assert.strictEqual(tags[ERROR_STACK], error.stack)
+    assert.strictEqual(tags[ERROR_FULL_SERIALIZED], inspect(error))
     assert.strictEqual(tags[IGNORE_OTEL_ERROR], true)
 
     const events = span._ddSpan._events
@@ -560,26 +567,76 @@ describe('OTel Span', () => {
     assert.strictEqual(formatted.meta['error.message'], 'foobar')
   })
 
+  it('should record the name and stack of an exception object without a message', () => {
+    const span = makeSpan('name')
+    const exception = { name: 'RemoteFailure', code: 42, stack: 'RemoteFailure\n    at remote' }
+
+    span.recordException(exception)
+
+    const tags = span._ddSpan.context().getTags()
+    assert.strictEqual(tags[ERROR_TYPE], 'RemoteFailure')
+    assert.strictEqual(tags[ERROR_MESSAGE], 42)
+    assert.strictEqual(tags[ERROR_STACK], exception.stack)
+    assert.strictEqual(tags[ERROR_FULL_SERIALIZED], inspect(exception))
+  })
+
+  it('should record an exception whose serialization throws', () => {
+    const span = makeSpan('name')
+    const exception = {
+      name: 'RemoteFailure',
+      [inspect.custom] () {
+        throw new Error('inspect failed')
+      },
+    }
+
+    span.recordException(exception)
+
+    const tags = span._ddSpan.context().getTags()
+    assert.strictEqual(tags[ERROR_TYPE], 'RemoteFailure')
+    assert.ok(!(ERROR_FULL_SERIALIZED in tags))
+    assert.strictEqual(tags[IGNORE_OTEL_ERROR], true)
+    assert.strictEqual(span._ddSpan._events.length, 1)
+  })
+
+  it('should record a string exception', () => {
+    const span = makeSpan('name')
+
+    span.recordException('boom')
+
+    const tags = span._ddSpan.context().getTags()
+    assert.strictEqual(tags[ERROR_FULL_SERIALIZED], "'boom'")
+    assert.strictEqual(tags[IGNORE_OTEL_ERROR], true)
+    assert.ok(!(ERROR_TYPE in tags))
+    assert.strictEqual(span._ddSpan._events.length, 1)
+  })
+
   it('should record exception without passing in time', () => {
     const stub = sinon.stub(performance, 'now').returns(60000)
     const span = makeSpan('name')
 
     class TestError extends Error {
-      constructor () {
-        super('test message')
+      abc = 123
+
+      deep = {
+        invisible: 'invisible',
       }
     }
 
     const time = timeInputToHrTime(60000 + timeOrigin)
     const timeInMilliseconds = time[0] * 1e3 + time[1] / 1e6
 
-    const error = new TestError()
+    const cause = new TypeError('cause')
+    const error = new TestError('test message', { cause })
     span.recordException(error)
 
     const tags = span._ddSpan.context().getTags()
     assert.strictEqual(tags[ERROR_TYPE], 'TestError')
     assert.strictEqual(tags[ERROR_MESSAGE], error.message)
     assert.strictEqual(tags[ERROR_STACK], error.stack)
+    assert.strictEqual(tags[ERROR_FULL_SERIALIZED], inspect(error))
+    assert.match(tags[ERROR_FULL_SERIALIZED], /^ {2}abc: 123,$/m)
+    assert.match(tags[ERROR_FULL_SERIALIZED], /^ {2}\[cause\]: TypeError: cause$/m)
+    assert.ok(!tags[ERROR_FULL_SERIALIZED].includes('\u001b'))
 
     const events = span._ddSpan._events
     assert.strictEqual(events.length, 1)

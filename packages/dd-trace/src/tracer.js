@@ -2,7 +2,6 @@
 
 const exporters = require('../../../ext/exporters')
 const tags = require('../../../ext/tags')
-const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = require('../../dd-trace/src/constants')
 const {
   flushStartupLogs,
   flushFrameworkWarnings,
@@ -11,7 +10,7 @@ const {
 const shimmer = require('../../datadog-shimmer')
 const Tracer = require('./opentracing/tracer')
 const Scope = require('./scope')
-const { getErrorType, isError } = require('./util')
+const { addErrorTagsToSpan } = require('./util')
 const { DataStreamsCheckpointer, DataStreamsManager, DataStreamsProcessor } = require('./datastreams')
 const { IS_SERVERLESS } = require('./serverless')
 const { flushServerlessTelemetry } = require('./flush')
@@ -114,7 +113,9 @@ class DatadogTracer extends Tracer {
     try {
       if (fn.length > 1) {
         return this.scope().activate(span, () => fn(span, err => {
-          addError(span, err)
+          if (err) {
+            addErrorTagsToSpan(span, err)
+          }
           span.finish()
         }))
       }
@@ -128,7 +129,7 @@ class DatadogTracer extends Tracer {
             return value
           },
           err => {
-            addError(span, err)
+            addErrorTagsToSpan(span, err)
             span.finish()
             throw err
           }
@@ -138,7 +139,7 @@ class DatadogTracer extends Tracer {
 
       return result
     } catch (e) {
-      addError(span, e)
+      addErrorTagsToSpan(span, e)
       span.finish()
       throw e
     }
@@ -213,16 +214,6 @@ class DatadogTracer extends Tracer {
     return `\
 <meta name="dd-trace-id" content="${traceId}" />\
 <meta name="dd-trace-time" content="${traceTime}" />`
-  }
-}
-
-function addError (span, error) {
-  if (isError(error)) {
-    span.addTags({
-      [ERROR_TYPE]: getErrorType(error),
-      [ERROR_MESSAGE]: error.message,
-      [ERROR_STACK]: error.stack,
-    })
   }
 }
 

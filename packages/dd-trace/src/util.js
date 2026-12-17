@@ -1,7 +1,9 @@
 'use strict'
 
 const path = require('path')
-const { types: { isTypedArray } } = require('node:util')
+const { inspect, types: { isTypedArray } } = require('node:util')
+
+const { ERROR_STACK, ERROR_MESSAGE, ERROR_TYPE, ERROR_FULL_SERIALIZED } = require('./constants')
 
 /**
  * @typedef {Int8Array | Uint8Array | Uint8ClampedArray | Int16Array | Uint16Array | Int32Array | Uint32Array |
@@ -197,6 +199,52 @@ function normalizePluginEnvName (envPluginName, makeLowercase = false) {
 }
 
 /**
+ * @typedef {{ name?: unknown, message?: unknown, code?: unknown, stack?: unknown }} ErrorLike
+ */
+
+/**
+ * Serializes a thrown value, or returns undefined when its custom inspection throws.
+ *
+ * @param {unknown} value
+ */
+function serializeError (value) {
+  let serialized
+  try {
+    serialized = inspect(value)
+  } catch {}
+  return serialized
+}
+
+/**
+ * @param {Record<string, unknown>} object
+ * @param {ErrorLike} error
+ * @returns {Record<string, unknown>}
+ */
+function addErrorProperties (object, error) {
+  const message = error.message || error.code
+  if (message != null) object[ERROR_MESSAGE] = message
+  const type = getErrorType(error)
+  if (type != null) object[ERROR_TYPE] = type
+  if (error.stack != null) object[ERROR_STACK] = error.stack
+  const serialized = serializeError(error)
+  if (serialized !== undefined) object[ERROR_FULL_SERIALIZED] = serialized
+  return object
+}
+
+/**
+ * @param {import('./opentracing/span')} span
+ * @param {unknown} error
+ */
+function addErrorTagsToSpan (span, error) {
+  if (isError(error)) {
+    span.addTags(addErrorProperties({}, /** @type {ErrorLike} */ (error)))
+  } else if (error != null) {
+    const serialized = serializeError(error)
+    if (serialized !== undefined) span.setTag(ERROR_FULL_SERIALIZED, serialized)
+  }
+}
+
+/**
  * Formats a sampling rate as a string with up to 6 decimal digits and no trailing zeros.
  *
  * @param {number} rate
@@ -260,6 +308,8 @@ function decodeFileUrl (url) {
 }
 
 module.exports = {
+  addErrorProperties,
+  addErrorTagsToSpan,
   isEmpty,
   isTrue,
   isFalse,
@@ -273,6 +323,7 @@ module.exports = {
   ddBasePath: globalThis.__DD_ESBUILD_BASEPATH ||
     calculateDDBasePath(typeof __dirname === 'string' ? __dirname : undefined),
   normalizePluginEnvName,
+  serializeError,
   formatKnuthRate,
   exceedsUtf8ByteLimit,
   truncateString,
