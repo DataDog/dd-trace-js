@@ -79,6 +79,10 @@ const BUILT_IN_ERROR_NAMES = new Set([
  */
 function getErrorType (error) {
   if (error === null || (typeof error !== 'object' && typeof error !== 'function')) return
+  // Fast path for plain errors: `constructor === Error` reported `error.name` before this change,
+  // and the walk below agrees on every supported shape. The name guard keeps name-less
+  // error-like values on the slow path.
+  if (error.constructor === Error && error.name != null) return error.name
   if (Object.hasOwn(error, 'name')) return error.name
   let prototype = Object.getPrototypeOf(error)
   while (prototype && !Object.hasOwn(prototype, 'name')) {
