@@ -1,8 +1,8 @@
 'use strict'
 
-const capture = Symbol('legacy scope capture')
 const activation = Symbol('legacy scope activation')
 const metadataKey = Symbol('legacy scope metadata')
+const emptyMetadata = Object.freeze({ span: undefined })
 
 /** @typedef {Record<string | symbol, unknown>} LegacyStore */
 /**
@@ -13,132 +13,150 @@ const metadataKey = Symbol('legacy scope metadata')
 class Capture {
   #metadata
 
-  /** @param {Record<string | symbol, unknown>} metadata */
+  /** @param {LegacyStore | undefined} metadata */
   constructor (metadata) {
     this.#metadata = metadata
   }
 
   get [metadataKey] () {
+    return this.#metadata ?? emptyMetadata
+  }
+
+  getWritableMetadata () {
+    this.#metadata ??= { span: undefined }
     return this.#metadata
   }
 }
 
-const empty = new Capture(Object.freeze({}))
-
-class SpanOnlyScope {
-  /** @param {object | null | undefined} span */
-  constructor (span) {
-    this.span = span
-  }
-
-  get [metadataKey] () {
-    return this
-  }
-}
-
 class MetadataScope {
-  #capture
+  #spanOrStore
+  /** @type {LegacyStore | Capture | undefined} */
   #metadata
   #view
 
   /**
    * @param {object | null | undefined} span
-   * @param {Record<string | symbol, unknown>} metadata
+   * @param {LegacyStore} [metadata]
    */
   constructor (span, metadata) {
-    this.span = span
+    this.#spanOrStore = span
     this.#metadata = metadata
+  }
+
+  get span () {
+    return this.#view === undefined
+      ? this.#spanOrStore
+      : Reflect.get(this.#spanOrStore, 'span', this.#view)
   }
 
   get [activation] () {
     return this
   }
 
-  get [capture] () {
-    this.#capture ??= new Capture(this.#metadata)
-    return this.#capture
-  }
-
-  get [metadataKey] () {
+  getCapture () {
+    if (!(this.#metadata instanceof Capture)) {
+      let metadata = this.#metadata
+      if (this.#view) {
+        // The flat store owns its span. A captured child only needs its metadata.
+        metadata = { ...metadata }
+        if (Object.hasOwn(metadata, 'span')) metadata.span = undefined
+      }
+      this.#metadata = new Capture(metadata)
+    }
     return this.#metadata
   }
 
+  get [metadataKey] () {
+    return this.#metadata instanceof Capture ? this.#metadata[metadataKey] : this.#metadata ?? emptyMetadata
+  }
+
   get noop () {
-    return this.#metadata.noop
+    return this[metadataKey].noop
   }
 
   // Legacy integrations read and write flat stores. Keep this view lazy so
   // trace creation and activation can use the underlying record directly.
   getStore () {
-    this.#view ??= new Proxy(this.#metadata, this)
+    if (this.#view === undefined) {
+      this.#metadata ??= {}
+      const flat = this.#metadata instanceof Capture ? { ...this.#metadata[metadataKey] } : this.#metadata
+      flat.span = this.#spanOrStore
+      this.#spanOrStore = flat
+      // V8 can skip an inherited get trap when the handler prototype also has symbol keys.
+      this.get = this.getStoreProperty
+      this.#view = new Proxy(flat, this)
+    }
     return this.#view
   }
 
   /**
-   * @param {Record<string | symbol, unknown>} metadata
+   * @param {LegacyStore} store
    * @param {string | symbol} key
+   * @param {unknown} receiver
    */
-  get (metadata, key) {
-    if (key === capture) {
-      return this[capture]
-    }
+  getStoreProperty (store, key, receiver) {
     if (key === activation) {
       return this
     }
     if (key === metadataKey) {
-      return metadata
+      return this[metadataKey]
     }
-    return key === 'span' ? this.span : metadata[key]
+    return Reflect.get(store, key, receiver)
   }
 
   /**
-   * @param {Record<string | symbol, unknown>} metadata
+   * @param {LegacyStore} store
    * @param {string | symbol} key
-   * @param {unknown} value
+   * @param {PropertyDescriptor} descriptor
    */
-  set (metadata, key, value) {
-    if (key !== 'span') return Reflect.set(metadata, key, value)
-    metadata.span = undefined
-    return Reflect.set(this, key, value)
+  defineProperty (store, key, descriptor) {
+    // Detach before installing an accessor so capture never evaluates user code.
+    if ('get' in descriptor || 'set' in descriptor) this.getCapture()
+    if (!Reflect.defineProperty(store, key, descriptor)) return false
+    if (this.#metadata instanceof Capture) {
+      const metadata = this.#metadata.getWritableMetadata()
+      const own = Object.getOwnPropertyDescriptor(store, key)
+      if (key === 'span') {
+        Object.defineProperty(metadata, key, {
+          configurable: true,
+          enumerable: own.enumerable,
+          writable: true,
+          value: undefined,
+        })
+      } else {
+        Object.defineProperty(metadata, key, own)
+      }
+    }
+    return true
   }
 
   /**
-   * @param {Record<string | symbol, unknown>} metadata
+   * @param {LegacyStore} store
    * @param {string | symbol} key
    */
-  getOwnPropertyDescriptor (metadata, key) {
-    return Reflect.getOwnPropertyDescriptor(key === 'span' ? this : metadata, key)
-  }
-
-  /**
-   * @param {Record<string | symbol, unknown>} metadata
-   * @param {string | symbol} key
-   */
-  deleteProperty (metadata, key) {
-    if (key === 'span') Reflect.deleteProperty(this, key)
-    return Reflect.deleteProperty(metadata, key)
+  deleteProperty (store, key) {
+    if (!Reflect.deleteProperty(store, key)) return false
+    if (this.#metadata instanceof Capture) Reflect.deleteProperty(this.#metadata.getWritableMetadata(), key)
+    return true
   }
 }
 
 /**
- * @param {Record<string | symbol, unknown> | SpanOnlyScope | MetadataScope | Capture | undefined} source
+ * @param {Record<string | symbol, unknown> | MetadataScope | Capture | undefined} source
  * @param {object | null | undefined} span
  */
 function createLegacyScope (source, span) {
-  if (!source) return new SpanOnlyScope(span)
+  if (!source) return new MetadataScope(span)
   const metadata = source[metadataKey]
   // Reserve the flat store's span slot without retaining the previous span.
   if (metadata === undefined) return new MetadataScope(span, { ...source, span: undefined })
-  if (source === empty || metadata === source) return new SpanOnlyScope(span)
+  if (metadata === emptyMetadata) return new MetadataScope(span)
   return new MetadataScope(span, { ...metadata, span: undefined })
 }
 
 /** @param {unknown} store */
 function getCapture (store) {
-  if (store instanceof SpanOnlyScope) {
-    return empty
-  }
-  return store?.[capture]
+  return store?.[activation]?.getCapture()
 }
 
 /** @param {Record<string, unknown> | undefined} store */
@@ -158,7 +176,7 @@ function copyLegacyStore (store) {
   }
 
   const copy = { ...scope[metadataKey] }
-  if (Object.hasOwn(scope, 'span')) {
+  if (Object.hasOwn(copy, 'span')) {
     copy.span = scope.span
   }
   return copy

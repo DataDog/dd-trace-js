@@ -12,8 +12,7 @@ const { Capture, copyLegacyStore, getCapture, getStoreView, unwrapLegacyScope } 
  * to the async resource, so the store is held directly and the handle is the
  * store. Pre-ACF `async_hooks` instead pinned the value onto the resource
  * object, where it was visible to logging and retained with the resource
- * graph; the `!isACFActive` block below restores the original WeakMap-handle
- * indirection that kept the real store off the resource on those runtimes.
+ * graph. On those runtimes an opaque handle keeps the value private.
  *
  * @template T
  * @typedef {Record<string, T>} Store
@@ -21,7 +20,7 @@ const { Capture, copyLegacyStore, getCapture, getStoreView, unwrapLegacyScope } 
 class DatadogStorage extends AsyncLocalStorage {
   /**
    * Reads the underlying ALS value. Under ACF the handle is the store.
-   * Without ACF the handle is the WeakMap key.
+   * Without ACF the handle holds the store in a private field.
    *
    * @returns {Store<unknown>}
    */
@@ -40,17 +39,10 @@ class DatadogStorage extends AsyncLocalStorage {
   }
 }
 
-// To handle all versions always correct, feature detect AsyncContextFrame and
-// fallback to manual approach if not active. With ACF `run` delegates to
-// `enterWith`, without ACF `run` does not.
-const isACFActive = (() => {
-  let active = false
-  const als = new AsyncLocalStorage()
-  als.enterWith = () => { active = true }
-  als.run(1, () => {})
-  als.disable()
-  return active
-})()
+// Only the async_hooks backend enables resource propagation per storage.
+// Older tracers can install _propagate on the frame backend as well.
+// @ts-expect-error Node does not declare the async_hooks enable hook.
+const isACFActive = typeof AsyncLocalStorage.prototype._enable !== 'function'
 
 const superEnterWith = AsyncLocalStorage.prototype.enterWith
 
@@ -59,10 +51,23 @@ if (!isACFActive) {
   // @ts-expect-error Node calls this undocumented AsyncLocalStorage hook.
   const superPropagate = AsyncLocalStorage.prototype._propagate
 
-  // Without ACF, ALS writes the entered value onto the async resource. Keep the
-  // real store off the resource by entering a small handle and mapping it to
-  // the store through a WeakMap, then reversing the lookup on read.
-  const stores = new WeakMap()
+  // ALS attaches this handle to the async resource. Loggers can inspect the noop
+  // flag without traversing the store and its request or span.
+  class StoreHandle {
+    #store
+    noop
+
+    /** @param {Store<unknown> | undefined} store */
+    constructor (store) {
+      this.#store = store
+      this.noop = store?.noop
+    }
+
+    /** @param {object | undefined} handle */
+    static resolve (handle) {
+      return handle !== null && typeof handle === 'object' && #store in handle ? handle.#store : undefined
+    }
+  }
 
   /**
    * Node can omit the trigger resource while the inspector is paused. Guard
@@ -82,9 +87,7 @@ if (!isACFActive) {
    * @param {Store<unknown>} [store]
    */
   DatadogStorage.prototype.enterWith = function enterWith (store) {
-    const handle = { noop: store?.noop }
-    stores.set(handle, store)
-    superEnterWith.call(this, handle)
+    superEnterWith.call(this, new StoreHandle(store))
   }
 
   /**
@@ -95,14 +98,12 @@ if (!isACFActive) {
     if (!handle) {
       handle = superGetStore.call(this)
     }
-    if (handle) {
-      return stores.get(handle)
-    }
+    return StoreHandle.resolve(handle)
   }
 
   /**
    * Without ACF, `super.run()` does not delegate to `enterWith()`, so the
-   * WeakMap handle is never created and `getStore()` would miss. Drive the
+   * opaque handle is never created and `getStore()` would miss. Drive the
    * handle path manually and restore the prior handle on the way out.
    *
    * @template R
@@ -164,8 +165,8 @@ class LegacyStorage extends DatadogStorage {
 }
 
 if (isACFActive) {
-  // Native run() saves getStore(), which can materialize the flat view.
-  // Preserve the raw activation and let enterWith() publish both transitions.
+  // Keep the raw activation and publish both transitions through enterWith().
+  // Native run() can read the flat view or restore a frame without calling enterWith().
   /**
    * @template R
    * @template {unknown[]} TArgs

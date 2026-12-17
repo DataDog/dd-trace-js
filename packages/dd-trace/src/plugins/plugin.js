@@ -5,7 +5,7 @@
 const dc = require('dc-polyfill')
 
 const { storage } = require('../../../datadog-core')
-const { getLegacyMetadata } = require('../../../datadog-core/src/legacy-scope')
+const { createLegacyScope } = require('../../../datadog-core/src/legacy-scope')
 const logger = require('../log')
 
 const legacyStorage = storage('legacy')
@@ -105,7 +105,7 @@ module.exports = class Plugin {
    */
   enter (span, store) {
     store ||= legacyStorage.getActivation()
-    legacyStorage.enterWith({ ...getLegacyMetadata(store), span })
+    legacyStorage.enterWith(createLegacyScope(store, span))
   }
 
   /**

@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { AsyncLocalStorage, AsyncResource } = require('node:async_hooks')
 const { execFile } = require('node:child_process')
 const { promisify } = require('node:util')
 
@@ -9,6 +10,7 @@ const sinon = require('sinon')
 
 const { Span } = require('opentracing')
 require('./setup/core')
+const { isACFActive } = require('../../datadog-core/src/storage')
 const Scope = require('../src/scope')
 
 const execFileAsync = promisify(execFile)
@@ -39,6 +41,18 @@ describe('Scope', () => {
       scope.activate(span, () => {})
 
       assert.strictEqual(scope.active(), null)
+    })
+
+    it('restores the span when an older resource disables an independent store', () => {
+      const independent = new AsyncLocalStorage()
+      independent.run('outer', () => {
+        const older = new AsyncResource('before activation')
+        scope.activate(span, () => older.runInAsyncScope(() => independent.disable()))
+        older.emitDestroy()
+
+        assert.strictEqual(scope.active(), null)
+        assert.strictEqual(independent.getStore(), isACFActive ? 'outer' : undefined)
+      })
     })
 
     it('should support an invalid callback', () => {
@@ -178,6 +192,9 @@ describe('Scope', () => {
 
 describe('scope retention', () => {
   const scenarios = {
+    middleware: 'releases middleware ancestors while a retained resource can re-enter the leaf span',
+    'plugin-enter': 'releases ancestors of directly entered plugin spans',
+    'plugin-bind': 'releases ancestors of context-bound plugin spans',
     native: 'releases finished spans in a timer chain',
     root: 'releases finished spans in a timer chain with explicit roots',
     metadata: 'releases finished spans when their scopes carry metadata',

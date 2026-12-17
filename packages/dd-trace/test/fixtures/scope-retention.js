@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { AsyncResource } = require('node:async_hooks')
 const { once } = require('node:events')
 const { inspect } = require('node:util')
 
@@ -34,6 +35,10 @@ if (scenario === 'capture') {
   checkTransitions()
 } else if (scenario === 'mixed') {
   checkMixedScope()
+} else if (scenario === 'middleware') {
+  checkMiddlewareRetention()
+} else if (scenario === 'plugin-enter' || scenario === 'plugin-bind') {
+  checkPluginRetention(scenario === 'plugin-bind')
 } else if (scenario === 'http' || scenario === 'http-metadata') {
   checkHttpClientRetention(scenario === 'http-metadata')
 } else if (scenario === 'http2' || scenario === 'http2-metadata') {
@@ -85,6 +90,89 @@ if (scenario === 'capture') {
   }
 
   poll()
+}
+
+/** @param {boolean} bind */
+function checkPluginRetention (bind) {
+  const TracingPlugin = require('../../src/plugins/tracing')
+  const plugin = new TracingPlugin(tracer, {})
+  const legacy = storage('legacy')
+  const sampled = new Map()
+  let resource
+  let leafId
+  tracer.trace('warmup', () => {})
+  legacy.run({ request: true }, () => enter(0))
+  setImmediate(() => {
+    try {
+      assert.strictEqual(resource.runInAsyncScope(() => scope.active().context().toSpanId()), leafId)
+      assertCollectedSpans(sampled)
+    } finally {
+      resource.emitDestroy()
+    }
+  })
+
+  function enter (depth) {
+    const ctx = {}
+    const span = plugin.startSpan('operation', {}, bind ? ctx : true)
+    function run () {
+      if (depth === 4) {
+        resource = new AsyncResource('retained operation')
+        leafId = span.context().toSpanId()
+      } else {
+        sampled.set(depth, new WeakRef(span))
+        enter(depth + 1)
+      }
+    }
+    if (bind) legacy.run(ctx.currentStore, run)
+    else run()
+    span.finish()
+  }
+}
+
+async function checkMiddlewareRetention () {
+  tracer.use('http', { client: false })
+  tracer.use('express')
+  tracer.use('router', { middleware: true })
+  const express = require('express')
+  const app = express()
+  const sampled = new Map()
+  let resource
+  let leafId
+  let sample = false
+  for (let i = 0; i < 4; i++) {
+    app.use((_req, _res, next) => {
+      if (sample) sampled.set(i, new WeakRef(scope.active()))
+      next()
+    })
+  }
+  app.get('/', (_req, res) => {
+    if (sample) {
+      resource = new AsyncResource('retained request')
+      leafId = scope.active().context().toSpanId()
+    }
+    res.end()
+  })
+
+  const server = app.listen(0, '127.0.0.1')
+  try {
+    await once(server, 'listening')
+    const address = /** @type {import('node:net').AddressInfo} */ (server.address())
+    const url = `http://127.0.0.1:${address.port}/`
+    // The exporter starts its flush timer during the first trace.
+    for (const shouldSample of [false, true, false]) {
+      sample = shouldSample
+      const res = await fetch(url, { headers: { connection: 'close' } })
+      assert.strictEqual(res.status, 200)
+      await res.text()
+    }
+    assert.strictEqual(sampled.size, 4)
+    assert.strictEqual(resource.runInAsyncScope(() => scope.active().context().toSpanId()), leafId)
+    await new Promise(resolve => setImmediate(resolve))
+    assertCollectedSpans(sampled)
+  } finally {
+    resource?.emitDestroy()
+    server.close()
+  }
 }
 
 /** @param {boolean} hasMetadata */
@@ -232,7 +320,7 @@ function checkLiveStore () {
   const updated = { hash: 3n }
 
   const parent = tracer.startSpan('raw parent')
-  for (const store of [{}, { span: parent }]) {
+  for (const store of [undefined, {}, { span: parent }]) {
     legacy.run(store, () => {
       tracer.trace('raw child', span => {
         assert.strictEqual(scope.active(), span)
@@ -245,7 +333,9 @@ function checkLiveStore () {
         assert.deepStrictEqual(Reflect.ownKeys(childStore), ['span', key])
         assert.strictEqual(scope.activate(captured, () => legacy.getStore()?.[key]), initial)
         assert.strictEqual(legacy.getStore(), childStore)
-        assert.strictEqual(Object.hasOwn(store, key), false)
+        if (store) assert.strictEqual(Object.hasOwn(store, key), false)
+        delete childStore[key]
+        assert.strictEqual(scope.activate(captured, () => legacy.getStore()?.[key]), undefined)
       })
     })
   }
