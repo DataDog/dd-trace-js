@@ -9,7 +9,7 @@ category:
 - messaging.producer
 systems:
 - activemq
-- eventhubs
+- azure.eventhubs
+- azure.servicebus
 - rabbitmq
-- servicebus
 creation_date: '2018-08-22'
