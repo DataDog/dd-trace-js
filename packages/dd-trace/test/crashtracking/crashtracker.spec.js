@@ -31,10 +31,15 @@ describeNotWindows('crashtracker', () => {
     binding = libdatadogExtras.load('crashtracker')
 
     config = {
-      url: new URL('http://127.0.0.1:7357'),
+      agent: {
+        DD_SITE: 'datadoghq.com',
+        DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:7357'),
+      },
       DD_AGENTLESS_ENABLED: false,
-      tags: {
-        foo: 'bar',
+      resource: {
+        DD_TAGS: {
+          foo: 'bar',
+        },
       },
     }
 
@@ -112,7 +117,7 @@ describeNotWindows('crashtracker', () => {
     })
 
     it('should handle unix sockets', () => {
-      config.url = new URL('unix:///var/datadog/apm/test.socket')
+      config.agent.DD_TRACE_AGENT_URL = new URL('unix:///var/datadog/apm/test.socket')
 
       crashtracker.start(config)
 
@@ -123,7 +128,7 @@ describeNotWindows('crashtracker', () => {
     it('should configure independent direct intakes in agentless mode', () => {
       config.DD_AGENTLESS_ENABLED = true
       config.DD_API_KEY = 'test-api-key'
-      config.site = 'US3.DatadogHQ.com'
+      config.agent.DD_SITE = 'US3.DatadogHQ.com'
 
       crashtracker.start(config)
 
@@ -142,7 +147,7 @@ describeNotWindows('crashtracker', () => {
     it('should use the staging telemetry intake in agentless mode', () => {
       config.DD_AGENTLESS_ENABLED = true
       config.DD_API_KEY = 'test-api-key'
-      config.site = 'datad0g.com'
+      config.agent.DD_SITE = 'datad0g.com'
 
       crashtracker.start(config)
 
@@ -159,7 +164,7 @@ describeNotWindows('crashtracker', () => {
     it('should preserve proxy and TLS settings in the receiver environment', () => {
       config.DD_AGENTLESS_ENABLED = true
       config.DD_API_KEY = 'test-api-key'
-      config.site = 'datadoghq.com'
+      config.agent.DD_SITE = 'datadoghq.com'
       getAgentlessTelemetryUrl.returns(new URL('http://127.0.0.1:1234'))
       const environment = {
         HTTP_PROXY: 'http://uppercase-http-proxy',
@@ -209,7 +214,7 @@ describeNotWindows('crashtracker', () => {
 
     it('should not initialize agentless crash tracking without an API key', () => {
       config.DD_AGENTLESS_ENABLED = true
-      config.site = 'datadoghq.com'
+      config.agent.DD_SITE = 'datadoghq.com'
 
       crashtracker.start(config)
 
@@ -222,7 +227,7 @@ describeNotWindows('crashtracker', () => {
     it('should reject an agentless site that could redirect the API key', () => {
       config.DD_AGENTLESS_ENABLED = true
       config.DD_API_KEY = 'test-api-key'
-      config.site = 'datadoghq.com@evil.example'
+      config.agent.DD_SITE = 'datadoghq.com@evil.example'
 
       crashtracker.start(config)
 
@@ -261,7 +266,13 @@ describeNotWindows('crashtracker', () => {
     it('should reconfigure the binding with refreshed tags when the identity-refresh channel fires', () => {
       crashtracker.start(config)
 
-      const refreshedConfig = { ...config, tags: { foo: 'baz' } }
+      const refreshedConfig = {
+        ...config,
+        resource: {
+          ...config.resource,
+          DD_TAGS: { foo: 'baz' },
+        },
+      }
       identityRefreshChannel.subscribe.firstCall.args[0](refreshedConfig)
 
       sinon.assert.called(binding.updateMetadata)

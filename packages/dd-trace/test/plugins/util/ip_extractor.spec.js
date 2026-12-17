@@ -32,7 +32,7 @@ describe('ip extractor', () => {
 
   function testIp (headers, expected, done) {
     controller = function (req) {
-      const ip = extractIp({}, req)
+      const ip = extractIp(undefined, req)
       try {
         assert.strictEqual(ip, expected)
         done()
@@ -73,7 +73,7 @@ describe('ip extractor', () => {
     const clientIpHeader = 'x-custom-ip-header'
     const expectedIp = '1.2.3.4'
     controller = function (req) {
-      const ip = extractIp({ clientIpHeader }, req)
+      const ip = extractIp(clientIpHeader, req)
       try {
         assert.strictEqual(ip, expectedIp)
         done()
@@ -92,7 +92,7 @@ describe('ip extractor', () => {
     const clientIpHeader = 'x-custom-ip-header'
     const expectedIp = '5a54:f844:006c:b8f1:0e96:9e54:54ac:4a2d'
     controller = function (req) {
-      const ip = extractIp({ clientIpHeader }, req)
+      const ip = extractIp(clientIpHeader, req)
       try {
         assert.strictEqual(ip, expectedIp)
         done()
@@ -111,7 +111,7 @@ describe('ip extractor', () => {
     const clientIpHeader = 'x-custom-ip-header'
     const invalidIp = 'evil-ip'
     controller = function (req) {
-      const ip = extractIp({ clientIpHeader }, req)
+      const ip = extractIp(clientIpHeader, req)
       try {
         assert.strictEqual(ip, undefined)
         done()
@@ -192,7 +192,7 @@ describe('ip extractor', () => {
 
   it('should detect socket address if nothing is configured', (done) => {
     controller = function (req) {
-      const ip = extractIp({}, req)
+      const ip = extractIp(undefined, req)
       try {
         assertObjectContains(['::1', '127.0.0.1'], [ip])
         done()
@@ -218,7 +218,7 @@ describe('ip extractor', () => {
 
   it('should detect socket address when no valid ip in headers', (done) => {
     controller = function (req) {
-      const ip = extractIp({}, req)
+      const ip = extractIp(undefined, req)
       try {
         assertObjectContains(['::1', '127.0.0.1'], [ip])
         done()
@@ -266,6 +266,50 @@ describe('ip extractor', () => {
     testIp({
       'x-forwarded-for': `"[${expectedIp}]:4485"`,
     }, expectedIp, done)
+  })
+
+  it('should detect an ipv4-mapped ipv6 address as ipv4', (done) => {
+    testIp({
+      'x-forwarded-for': '::ffff:1.2.3.4',
+    }, '1.2.3.4', done)
+  })
+
+  it('should detect an ipv4-mapped ipv6 address with brackets and port', (done) => {
+    testIp({
+      'x-forwarded-for': '"[::ffff:1.2.3.4]:4485"',
+    }, '1.2.3.4', done)
+  })
+
+  for (const invalidIp of ['[::ffff:192.0.2.1', '::ffff:192.0.2.1]:4485']) {
+    it(`should skip the ipv4-mapped address ${invalidIp} with an unmatched bracket`, (done) => {
+      testIp({
+        'x-forwarded-for': `${invalidIp}, 198.51.100.10`,
+      }, '198.51.100.10', done)
+    })
+  }
+
+  it('should prefer a public ip over a private ipv4-mapped ipv6 address', (done) => {
+    testIp({
+      'x-forwarded-for': '::ffff:10.0.0.1, 1.2.3.4',
+    }, '1.2.3.4', done)
+  })
+
+  it('should detect a private ipv4-mapped ipv6 address when all ips are private', (done) => {
+    testIp({
+      'x-forwarded-for': '::ffff:10.0.0.1',
+    }, '10.0.0.1', done)
+  })
+
+  it('should detect an ipv4-mapped ipv6 address in the Forwarded header', (done) => {
+    testIp({
+      Forwarded: 'for="[::ffff:1.2.3.4]:4485"',
+    }, '1.2.3.4', done)
+  })
+
+  it('should detect a bracketed ipv4-mapped ipv6 address without a port', (done) => {
+    testIp({
+      Forwarded: 'proto=https;for="[::FFFF:192.168.100.100]"',
+    }, '192.168.100.100', done)
   })
 
   describe('Forwarded header', () => {

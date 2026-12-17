@@ -119,7 +119,7 @@ class AgentExporter extends EventSerializer {
   /** @param {import('./event_serializer').TracerConfig} config */
   constructor (config) {
     super(config)
-    this._url = config.url
+    this._url = config.agent.DD_TRACE_AGENT_URL
 
     const [backoffTries, backoffTime] = computeRetries(config.DD_PROFILING_UPLOAD_TIMEOUT)
 

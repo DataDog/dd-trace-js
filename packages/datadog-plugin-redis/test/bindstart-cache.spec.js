@@ -69,7 +69,10 @@ describe('RedisPlugin bindStart service caching', () => {
       addLink () {},
     })
     plugin = new RedisPlugin(makeTracerStub(nomenclature, startSpan), {
-      codeOriginForSpans: { enabled: false, experimental: { exit_spans: { enabled: false } } },
+      tracing: {
+        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
+      },
     })
     plugin.configure({
       service: 'custom',
@@ -154,9 +157,9 @@ describe('RedisPlugin bindStart retention', () => {
         },
       }
       const plugin = new RedisPlugin(tracer, {
-        codeOriginForSpans: {
-          enabled: false,
-          experimental: { exit_spans: { enabled: false } },
+        tracing: {
+          DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+          DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
         },
       })
       plugin.configure({ enabled: false })
@@ -181,5 +184,69 @@ describe('RedisPlugin bindStart retention', () => {
 
     assert.strictEqual(result.status, 0, result.stderr)
     assert.strictEqual(result.stdout, '43200')
+  })
+})
+
+describe('RedisPlugin command filters', () => {
+  /**
+   * @param {object} config
+   * @returns {(command: string) => boolean} whether a command sent by the client starts a span
+   */
+  function configure (config) {
+    const startSpan = sinon.stub().returns({
+      _spanContext: { _tags: {} },
+      setTag () {},
+      finish () {},
+      addLink () {},
+    })
+    const plugin = new RedisPlugin(makeTracerStub(makeNomenclatureStub(), startSpan), {
+      tracing: {
+        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
+      },
+    })
+    plugin.configure({ enabled: false, ...config })
+
+    return command => {
+      startSpan.resetHistory()
+      plugin.bindStart({ ...makeCtx('test'), command })
+      return startSpan.calledOnce
+    }
+  }
+
+  it('matches string entries case-insensitively', () => {
+    const traces = configure({ blocklist: ['Set'] })
+
+    assert.strictEqual(traces('set'), false)
+    assert.strictEqual(traces('get'), true)
+  })
+
+  it('accepts a single string allowlist', () => {
+    const traces = configure({ allowlist: 'get' })
+
+    assert.strictEqual(traces('get'), true)
+    assert.strictEqual(traces('set'), false)
+  })
+
+  it('passes the upper-case command to regular expressions in an allowlist array', () => {
+    const traces = configure({ allowlist: [/^GET$/] })
+
+    assert.strictEqual(traces('get'), true)
+    assert.strictEqual(traces('set'), false)
+  })
+
+  it('passes the upper-case command to functions in a blocklist array', () => {
+    const traces = configure({ blocklist: [command => command === 'SET'] })
+
+    assert.strictEqual(traces('set'), false)
+    assert.strictEqual(traces('get'), true)
+  })
+
+  it('does not modify the list passed by the user', () => {
+    const blocklist = ['set']
+
+    configure({ blocklist })
+
+    assert.deepStrictEqual(blocklist, ['set'])
   })
 })

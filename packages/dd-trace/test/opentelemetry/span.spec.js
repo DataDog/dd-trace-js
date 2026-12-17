@@ -49,9 +49,9 @@ describe('OTel Span', () => {
   })
 
   it('should apply global config tags (DD_TAGS / OTEL_RESOURCE_ATTRIBUTES) to bridged spans', () => {
-    // OTEL_RESOURCE_ATTRIBUTES and DD_TAGS are parsed into config.tags; the OTel
+    // OTEL_RESOURCE_ATTRIBUTES and DD_TAGS are parsed into resource.DD_TAGS; the OTel
     // bridge must apply them to bridged spans just like the native path does.
-    const { tags } = tracer._tracer._config
+    const tags = tracer._tracer._config.resource.DD_TAGS
     tags.dd_llmobs_enabled = 'false'
     try {
       const span = makeSpan('name')
@@ -62,7 +62,7 @@ describe('OTel Span', () => {
   })
 
   it('should let explicit span attributes take precedence over global config tags', () => {
-    const { tags } = tracer._tracer._config
+    const tags = tracer._tracer._config.resource.DD_TAGS
     tags.custom_tag = 'from-config'
     try {
       const span = makeSpan('name', { attributes: { custom_tag: 'from-span' } })
@@ -74,10 +74,10 @@ describe('OTel Span', () => {
 
   it('should keep explicit service/resource/span.kind over colliding global config tags', () => {
     // OTEL_RESOURCE_ATTRIBUTES commonly carries service.name (the reserved
-    // SERVICE_NAME key), so it lands in config.tags and collides with the value
+    // SERVICE_NAME key), so it lands in resource.DD_TAGS and collides with the value
     // the bridge sets deliberately. The reserved value must win regardless of
     // ordering, so the span's service/resource/span.kind stay correct.
-    const { tags } = tracer._tracer._config
+    const tags = tracer._tracer._config.resource.DD_TAGS
     tags[SERVICE_NAME] = 'from-config-tags'
     tags[RESOURCE_NAME] = 'from-config-tags'
     tags[SPAN_KIND] = 'from-config-tags'
@@ -473,6 +473,46 @@ describe('OTel Span', () => {
     error.setStatus({ code: 2, message: 'error' })
     assert.strictEqual(errorCtx.getTag(ERROR_MESSAGE), 'error')
     assert.strictEqual(errorCtx.getTag(IGNORE_OTEL_ERROR), false)
+  })
+
+  for (const timing of ['at creation', 'before status', 'after status']) {
+    it(`should preserve ERROR status with a false error attribute set ${timing}`, () => {
+      const options = timing === 'at creation' ? { attributes: { error: false } } : {}
+      const span = makeSpan('name', options)
+
+      if (timing === 'before status') span.setAttribute('error', false)
+      span.setStatus({ code: api.SpanStatusCode.ERROR, message: 'boom' })
+      if (timing === 'after status') span.setAttribute('error', false)
+
+      const formatted = spanFormat(span._ddSpan)
+      assert.strictEqual(formatted.error, 1)
+      assert.strictEqual(formatted.meta[ERROR_MESSAGE], 'boom')
+    })
+  }
+
+  it('should keep exception recording neutral with a false error attribute', () => {
+    const span = makeSpan('name', { attributes: { error: false } })
+    const error = new Error('boom')
+
+    span.recordException(error)
+
+    const formatted = spanFormat(span._ddSpan)
+    assert.strictEqual(formatted.error, 0)
+    assert.strictEqual(formatted.meta[ERROR_MESSAGE], error.message)
+    assert.strictEqual(formatted.meta[ERROR_STACK], error.stack)
+  })
+
+  it('should preserve ERROR status when recording an exception with a false error attribute', () => {
+    const span = makeSpan('name', { attributes: { error: false } })
+    const error = new Error('boom')
+
+    span.setStatus({ code: api.SpanStatusCode.ERROR })
+    span.recordException(error)
+
+    const formatted = spanFormat(span._ddSpan)
+    assert.strictEqual(formatted.error, 1)
+    assert.strictEqual(formatted.meta[ERROR_MESSAGE], error.message)
+    assert.strictEqual(formatted.meta[ERROR_STACK], error.stack)
   })
 
   it('should record exceptions', () => {

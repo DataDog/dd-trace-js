@@ -44,7 +44,10 @@ describe('span processor', () => {
       '../config/helper': { getEnvironmentVariable },
     })
 
-    processor = new LLMObsSpanProcessor({ llmobs: { DD_LLMOBS_ENABLED: true } })
+    processor = new LLMObsSpanProcessor({
+      llmobs: { DD_LLMOBS_ENABLED: true },
+      resource: {},
+    })
     processor.setWriter(writer)
   })
 
@@ -443,7 +446,7 @@ describe('span processor', () => {
       assert.deepStrictEqual(payload.meta.tool_definitions, toolDefinitions)
     })
 
-    it('forwards the intent to the payload', () => {
+    function processToolIntent () {
       span = {
         context () {
           return {
@@ -460,13 +463,48 @@ describe('span processor', () => {
       LLMObsTagger.tagMap.set(span, {
         '_ml_obs.meta.span.kind': 'tool',
         '_ml_obs.meta.intent': 'Check the weather',
+        '_ml_obs.meta.input.value': 'Paris',
+        '_ml_obs.meta.output.value': 'sunny',
       })
 
       processor.process(span)
-      const payload = writer.append.getCall(0).firstArg
+      return writer.append.getCall(0).firstArg
+    }
 
+    it('forwards the intent to the payload', () => {
+      const payload = processToolIntent()
       assert.strictEqual(payload.meta.intent, 'Check the weather')
     })
+
+    it('passes the intent to a user processor and keeps it when unchanged', () => {
+      let received
+      processor.setUserSpanProcessor(span => {
+        received = span.intent
+        return span
+      })
+
+      const { meta } = processToolIntent()
+      assert.strictEqual(received, 'Check the weather')
+      assert.strictEqual(meta.intent, 'Check the weather')
+    })
+
+    for (const [how, change, expected] of [
+      ['leaves alone', () => {}, 'Check the weather'],
+      ['redacts', span => { span.intent = '[redacted]' }, '[redacted]'],
+      ['sets to undefined', span => { span.intent = undefined }, undefined],
+      ['deletes', span => { delete span.intent }, undefined],
+    ]) {
+      it(`sends the intent that a user processor ${how}`, () => {
+        processor.setUserSpanProcessor(span => {
+          change(span)
+          return span
+        })
+
+        const { meta } = processToolIntent()
+        assert.strictEqual(meta.intent, expected)
+        assert.strictEqual(Object.hasOwn(meta, 'intent'), expected !== undefined)
+      })
+    }
 
     it('preserves existing span event metadata _dd fields when setting cost tags', () => {
       span = {

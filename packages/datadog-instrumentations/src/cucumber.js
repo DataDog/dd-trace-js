@@ -1,5 +1,6 @@
 'use strict'
 
+const path = require('node:path')
 const { performance } = require('node:perf_hooks')
 
 const { createCoverageMap } = require('../../../vendor/dist/istanbul-lib-coverage')
@@ -19,13 +20,15 @@ const {
   resetCoverage,
   mergeCoverage,
   fromCoverageMapToCoverage,
+  detachPriorSessionCoverage,
+  finalizeSessionGlobalCoverage,
   getTestSuitePath,
   getRelativeCoverageFiles,
   CUCUMBER_WORKER_TRACE_PAYLOAD_CODE,
   CUCUMBER_WORKER_TELEMETRY_PAYLOAD_CODE,
   getIsFaultyEarlyFlakeDetection,
   applySkippedCoverageToCoverage,
-  getTestCoverageLinesPercentage,
+  getTestCoverageLinesData,
   recordTestManagementExecution,
   recordAttemptToFixExecution,
   collectTestOptimizationSummariesFromTraces,
@@ -55,6 +58,7 @@ const testSuiteFinishCh = channel('ci:cucumber:test-suite:finish')
 const testSuiteCodeCoverageCh = channel('ci:cucumber:test-suite:code-coverage')
 
 const libraryConfigurationCh = channel('ci:cucumber:library-configuration')
+const workerConfigurationCh = channel('ci:cucumber:worker:configuration')
 const knownTestsCh = channel('ci:cucumber:known-tests')
 const skippableSuitesCh = channel('ci:cucumber:test-suite:skippable')
 const sessionStartCh = channel('ci:cucumber:session:start')
@@ -88,7 +92,8 @@ const isMarkedAsUnskippable = (pickle) => {
 }
 
 // We'll preserve the original coverage here
-const originalCoverageMap = createCoverageMap()
+let originalCoverageMap = createCoverageMap()
+let hasCollectedSuiteCoverage = false
 
 // TODO: remove in a later major version
 const patched = new WeakSet()
@@ -113,15 +118,16 @@ const loggedAttemptToFixTests = new Set()
 
 let eventDataCollector = null
 let pickleByFile = {}
-const pickleResultByFile = {}
+let pickleResultByFile = {}
 
-let skippableSuites = []
+let skippableSuites
 let skippableSuitesCoverage
 let skippedSuitesCoverage = {}
 let itrCorrelationId = ''
 let isForcedToRun = false
 let isUnskippable = false
 let isItrEnabled = false
+let isCodeCoverageEnabled = false
 let isSuitesSkippingEnabled = false
 let isCoverageReportUploadEnabled = false
 let isEarlyFlakeDetectionEnabled = false
@@ -145,6 +151,10 @@ let skippedSuites = []
 let isSuitesSkipped = false
 let areAllSuitesSkipped = false
 let repositoryRoot
+let codeOwnersEntries
+let hasPublishedWorkerRepositoryMetadata = false
+let publishedWorkerRepositoryRoot
+let publishedWorkerCodeOwnersEntries
 
 function shouldRunEarlyFlakeDetection () {
   return isEarlyFlakeDetectionEnabled && hasEfdRetries(earlyFlakeDetectionRetryPolicy)
@@ -182,13 +192,22 @@ function getCucumberTestSessionCoverageFiles () {
 }
 
 function resetSuiteSkippingRunState () {
-  skippableSuites = []
+  skippableSuites = undefined
   skippableSuitesCoverage = undefined
   skippedSuitesCoverage = {}
   skippedSuites = []
   isSuitesSkipped = false
   areAllSuitesSkipped = false
+  isItrEnabled = false
+  isCodeCoverageEnabled = false
+  isSuitesSkippingEnabled = false
+  isCoverageReportUploadEnabled = false
+  pickleByFile = {}
+  pickleResultByFile = {}
+  originalCoverageMap = createCoverageMap()
+  hasCollectedSuiteCoverage = false
   repositoryRoot = undefined
+  codeOwnersEntries = undefined
   writeCoverageBackfillToCache({})
 }
 
@@ -268,11 +287,50 @@ function configureParallelWorkerWorldParameters (options) {
     options.worldParameters._ddTestManagementTests = testManagementTests
     options.worldParameters._ddTestManagementAttemptToFixRetries = testManagementAttemptToFixRetries
   }
+
+  if (repositoryRoot !== undefined) {
+    options.worldParameters._ddRepositoryRoot = repositoryRoot
+  }
+  if (codeOwnersEntries !== undefined) {
+    options.worldParameters._ddCodeOwnersEntries = codeOwnersEntries
+  }
+}
+
+/**
+ * Forwards coordinator-discovered repository root and CODEOWNERS entries to the worker plugin.
+ *
+ * @param {object} [worldParameters]
+ * @param {string} [worldParameters._ddRepositoryRoot]
+ * @param {Array<{ pattern: string, owners: string[] }>|null} [worldParameters._ddCodeOwnersEntries]
+ */
+function publishParallelWorkerRepositoryMetadata (worldParameters) {
+  if (!worldParameters) return
+
+  const workerRepositoryRoot = worldParameters._ddRepositoryRoot
+  const workerCodeOwnersEntries = worldParameters._ddCodeOwnersEntries
+  if (workerRepositoryRoot === undefined && workerCodeOwnersEntries === undefined) return
+  if (
+    hasPublishedWorkerRepositoryMetadata &&
+    workerRepositoryRoot === publishedWorkerRepositoryRoot &&
+    workerCodeOwnersEntries === publishedWorkerCodeOwnersEntries
+  ) {
+    return
+  }
+
+  hasPublishedWorkerRepositoryMetadata = true
+  publishedWorkerRepositoryRoot = workerRepositoryRoot
+  publishedWorkerCodeOwnersEntries = workerCodeOwnersEntries
+  workerConfigurationCh.publish({
+    codeOwnersEntries: workerCodeOwnersEntries,
+    repositoryRoot: workerRepositoryRoot,
+  })
 }
 
 function readParallelWorkerWorldParameters (options) {
   const worldParameters = options?.worldParameters
   if (!worldParameters) return
+
+  publishParallelWorkerRepositoryMetadata(worldParameters)
 
   isKnownTestsEnabled = !!worldParameters._ddIsKnownTestsEnabled
   if (isKnownTestsEnabled) {
@@ -638,24 +696,25 @@ function getErrorFromCucumberResult (cucumberResult) {
   return error
 }
 
-function getShouldBeSkippedSuite (pickle, suitesToSkip) {
+/**
+ * @param {{ uri: string, tags: Array<{ name: string }> }} pickle
+ * @param {Set<string>} suitesToSkip
+ */
+function getSkippedSuitePath (pickle, suitesToSkip) {
   const testSuitePath = getTestSuitePath(pickle.uri, process.cwd())
-  const isUnskippable = isMarkedAsUnskippable(pickle)
-  const isSkipped = suitesToSkip.includes(testSuitePath)
-
-  return [isSkipped && !isUnskippable, testSuitePath]
+  if (suitesToSkip.has(testSuitePath) && !isMarkedAsUnskippable(pickle)) return testSuitePath
 }
 
 // From cucumber@>=11
 function getFilteredPicklesNew (coordinator, suitesToSkip) {
   return coordinator.sourcedPickles.reduce((acc, sourcedPickle) => {
     const { pickle } = sourcedPickle
-    const [shouldBeSkipped, testSuitePath] = getShouldBeSkippedSuite(pickle, suitesToSkip)
+    const testSuitePath = getSkippedSuitePath(pickle, suitesToSkip)
 
-    if (shouldBeSkipped) {
-      acc.skippedSuites.add(testSuitePath)
-    } else {
+    if (testSuitePath === undefined) {
       acc.picklesToRun.push(sourcedPickle)
+    } else {
+      acc.skippedSuites.add(testSuitePath)
     }
     return acc
   }, { skippedSuites: new Set(), picklesToRun: [] })
@@ -664,12 +723,12 @@ function getFilteredPicklesNew (coordinator, suitesToSkip) {
 function getFilteredPickles (runtime, suitesToSkip) {
   return runtime.pickleIds.reduce((acc, pickleId) => {
     const pickle = runtime.eventDataCollector.getPickle(pickleId)
-    const [shouldBeSkipped, testSuitePath] = getShouldBeSkippedSuite(pickle, suitesToSkip)
+    const testSuitePath = getSkippedSuitePath(pickle, suitesToSkip)
 
-    if (shouldBeSkipped) {
-      acc.skippedSuites.add(testSuitePath)
-    } else {
+    if (testSuitePath === undefined) {
       acc.picklesToRun.push(pickleId)
+    } else {
+      acc.skippedSuites.add(testSuitePath)
     }
     return acc
   }, { skippedSuites: new Set(), picklesToRun: [] })
@@ -697,6 +756,43 @@ function getPickleByFile (runtimeOrCoodinator) {
     }
     return acc
   }, {})
+}
+
+/**
+ * Collects repo-relative feature and step definition files when loaded in-process
+ * so line-level diffs can skip unrelated changed files.
+ *
+ * @param {object} runtime
+ * @param {boolean} isParallel
+ * @param {boolean} isCoordinator
+ * @param {string | undefined} rootDir
+ * @returns {string[] | undefined}
+ */
+function getImpactedTestCandidateFiles (runtime, isParallel, isCoordinator, rootDir) {
+  const stepDefinitions = runtime?.supportCodeLibrary?.stepDefinitions
+  if (isParallel || !rootDir || !Array.isArray(stepDefinitions)) {
+    return
+  }
+
+  const candidateFiles = new Set()
+  const pickles = isCoordinator ? getPickleByFileNew(runtime) : getPickleByFile(runtime)
+  for (const uri of Object.keys(pickles)) {
+    if (!uri) continue
+    candidateFiles.add(getTestSuitePath(path.resolve(process.cwd(), uri), rootDir).replaceAll('\\', '/'))
+  }
+
+  for (const stepDefinition of stepDefinitions) {
+    if (!stepDefinition?.uri) {
+      // Fall back to a full diff if any step definition has no usable file URI.
+      return
+    }
+    candidateFiles.add(stepDefinition.uri.replaceAll('\\', '/'))
+    candidateFiles.add(
+      getTestSuitePath(path.resolve(process.cwd(), stepDefinition.uri), rootDir).replaceAll('\\', '/')
+    )
+  }
+
+  return candidateFiles.size ? [...candidateFiles] : undefined
 }
 
 function getFinalStatus ({
@@ -841,6 +937,7 @@ function wrapRun (pl, isLatestVersion, version) {
     if (getEnvironmentVariable('CUCUMBER_WORKER_ID') && satisfies(version, '>=7.0.0 <11.0.0')) {
       frameworkRetryCount = this.worldParameters._ddFrameworkRetryCount || 0
       if (satisfies(version, '>=8.0.0')) readParallelWorkerAtrParameters(this.worldParameters)
+      publishParallelWorkerRepositoryMetadata(this.worldParameters)
     }
 
     const testFileAbsolutePath = this.pickle.uri
@@ -1182,7 +1279,9 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
     const configurationResponse = await getChannelPromise(libraryConfigurationCh, { frameworkVersion }) || {}
 
     repositoryRoot = configurationResponse.repositoryRoot
+    codeOwnersEntries = configurationResponse.codeOwnersEntries
     isItrEnabled = configurationResponse.libraryConfig?.isItrEnabled
+    isCodeCoverageEnabled = configurationResponse.libraryConfig?.isCodeCoverageEnabled === true
     isEarlyFlakeDetectionEnabled = configurationResponse.libraryConfig?.isEarlyFlakeDetectionEnabled
     earlyFlakeDetectionRetryPolicy = configurationResponse.libraryConfig?.earlyFlakeDetectionRetryPolicy ??
       EMPTY_EFD_RETRY_POLICY
@@ -1206,17 +1305,28 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
     testManagementAttemptToFixRetries = configurationResponse.libraryConfig?.testManagementAttemptToFixRetries
     isImpactedTestsEnabled = configurationResponse.libraryConfig?.isImpactedTestsEnabled
 
+    const candidateFiles = isImpactedTestsEnabled
+      ? getImpactedTestCandidateFiles(this, isParallel, isCoordinator, repositoryRoot)
+      : undefined
+    const getModifiedFiles = () => getChannelPromise(
+      modifiedFilesCh,
+      candidateFiles ? { candidateFiles } : undefined
+    )
+
     const {
       knownTestsResponse,
       testManagementTestsResponse,
       skippableSuitesResponse,
+      modifiedFilesResponse,
     } = await getTestOptimizationRequestResults({
       isKnownTestsEnabled,
       isTestManagementTestsEnabled,
       isSuitesSkippingEnabled,
+      isImpactedTestsEnabled,
       getKnownTests: () => getChannelPromise(knownTestsCh),
       getTestManagementTests: () => getChannelPromise(testManagementTestsCh),
       getSkippableSuites: () => getChannelPromise(skippableSuitesCh),
+      getModifiedFiles,
     })
 
     if (isKnownTestsEnabled) {
@@ -1235,10 +1345,10 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
         { err: true }
 
       errorSkippableRequest = skippableResponse.err
-      skippableSuites = skippableResponse.skippableSuites ?? []
       skippableSuitesCoverage = skippableResponse.skippableSuitesCoverage
 
-      if (!errorSkippableRequest) {
+      if (!errorSkippableRequest && skippableResponse.skippableSuites?.length) {
+        skippableSuites = new Set(skippableResponse.skippableSuites)
         const filteredPickles = isCoordinator
           ? getFilteredPicklesNew(this, skippableSuites)
           : getFilteredPickles(this, skippableSuites)
@@ -1258,6 +1368,8 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
         }
 
         skippedSuites = [...filteredPickles.skippedSuites]
+      }
+      if (!errorSkippableRequest) {
         skippedSuitesCoverage = getSkippedSuitesCoverageForRun()
         writeCoverageBackfillToCache(skippedSuitesCoverage, getCoverageRootDir())
         itrCorrelationId = skippableResponse.itrCorrelationId
@@ -1290,7 +1402,7 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
     }
 
     if (isImpactedTestsEnabled) {
-      const impactedTestsResponse = await getChannelPromise(modifiedFilesCh)
+      const impactedTestsResponse = modifiedFilesResponse || await getModifiedFiles()
       if (impactedTestsResponse && !impactedTestsResponse.err) {
         modifiedFiles = impactedTestsResponse.modifiedFiles
       }
@@ -1323,10 +1435,47 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
       itrSkippedSuitesCh.publish({ skippedSuites, frameworkVersion })
     }
 
+    const shouldSeparatePriorCoverage = Boolean(
+      isCodeCoverageEnabled ||
+      isTiaCoverageBackfillEnabled() ||
+      !isSuitesSkipped ||
+      getCodeCoverageCh.hasSubscribers
+    )
+    const detachedPriorEntry = shouldSeparatePriorCoverage
+      ? detachPriorSessionCoverage(global.__coverage__)
+      : undefined
+
     let result
     try {
       result = await start.apply(this, arguments)
     } catch (error) {
+      if (hasCollectedSuiteCoverage || detachedPriorEntry) {
+        let hasSessionCoverage = hasCollectedSuiteCoverage
+        try {
+          if (global.__coverage__) {
+            mergeCoverage(global.__coverage__, originalCoverageMap)
+            hasSessionCoverage = true
+          }
+        } catch {
+          // ignore errors
+        }
+        try {
+          const updatedCoverage = finalizeSessionGlobalCoverage(
+            global.__coverage__,
+            hasSessionCoverage ? originalCoverageMap : undefined,
+            {
+              hasSessionCoverage,
+              shouldRestoreCoverage: true,
+              detachedPriorEntry,
+            }
+          )
+          if (updatedCoverage !== undefined) {
+            global.__coverage__ = updatedCoverage
+          }
+        } catch {
+          // ignore errors
+        }
+      }
       try {
         await getChannelPromise(sessionFinishCh, {
           status: 'fail',
@@ -1357,28 +1506,63 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
     let testCodeCoverageLinesTotal
     let testSessionCoverageFiles
 
-    if (global.__coverage__ || untestedCoverage) {
-      try {
-        let hasBackfilledCoverage = false
-        if (untestedCoverage) {
-          originalCoverageMap.merge(fromCoverageMapToCoverage(untestedCoverage))
+    if (global.__coverage__ || untestedCoverage || detachedPriorEntry) {
+      const needsSessionCoverageMap = Boolean(
+        hasCollectedSuiteCoverage ||
+        untestedCoverage ||
+        isTiaCoverageBackfillEnabled() ||
+        !isSuitesSkipped
+      )
+      if (needsSessionCoverageMap) {
+        let shouldRestoreCoverage = hasCollectedSuiteCoverage || Boolean(detachedPriorEntry)
+        let hasGlobalCoverageMerged = !global.__coverage__
+        try {
+          if (global.__coverage__ && !hasCollectedSuiteCoverage) {
+            mergeCoverage(global.__coverage__, originalCoverageMap)
+            hasGlobalCoverageMerged = true
+          }
+          let hasBackfilledCoverage = false
+          if (untestedCoverage) {
+            originalCoverageMap.merge(fromCoverageMapToCoverage(untestedCoverage))
+            if (hasGlobalCoverageMerged) {
+              shouldRestoreCoverage = true
+            }
+          }
+          hasBackfilledCoverage = applySkippedCoverageToCucumberCoverageMap()
+          if (hasBackfilledCoverage && hasGlobalCoverageMerged) {
+            shouldRestoreCoverage = true
+          }
+          const reportFiles = isTiaCoverageBackfillEnabled()
+          if (shouldReportCodeCoverageLinesPct(hasBackfilledCoverage)) {
+            const coverage = getTestCoverageLinesData(originalCoverageMap, undefined, getCoverageRootDir(), reportFiles)
+            testCodeCoverageLinesTotal = coverage.percentage
+            testSessionCoverageFiles = coverage.executableFiles
+          } else if (reportFiles) {
+            testSessionCoverageFiles = getCucumberTestSessionCoverageFiles()
+          }
+        } catch {
+          // ignore errors
         }
-        hasBackfilledCoverage = applySkippedCoverageToCucumberCoverageMap()
-        if (shouldReportCodeCoverageLinesPct(hasBackfilledCoverage)) {
-          testCodeCoverageLinesTotal = getTestCoverageLinesPercentage(
-            originalCoverageMap,
-            undefined,
-            getCoverageRootDir()
-          )
+        if (hasGlobalCoverageMerged || hasCollectedSuiteCoverage || detachedPriorEntry) {
+          const updatedCoverage = finalizeSessionGlobalCoverage(global.__coverage__, originalCoverageMap, {
+            hasSessionCoverage: hasGlobalCoverageMerged || hasCollectedSuiteCoverage,
+            shouldRestoreCoverage,
+            detachedPriorEntry,
+          })
+          if (updatedCoverage !== undefined) {
+            global.__coverage__ = updatedCoverage
+          }
         }
-        if (isTiaCoverageBackfillEnabled()) {
-          testSessionCoverageFiles = getCucumberTestSessionCoverageFiles()
+      } else if (detachedPriorEntry) {
+        const updatedCoverage = finalizeSessionGlobalCoverage(global.__coverage__, undefined, {
+          hasSessionCoverage: false,
+          shouldRestoreCoverage: true,
+          detachedPriorEntry,
+        })
+        if (updatedCoverage !== undefined) {
+          global.__coverage__ = updatedCoverage
         }
-      } catch {
-        // ignore errors
       }
-      // restore the original coverage
-      global.__coverage__ = fromCoverageMapToCoverage(originalCoverageMap)
     }
 
     const testCaseAttempts = (this.eventDataCollector || eventDataCollector).getTestCaseAttempts()
@@ -1441,7 +1625,7 @@ function getWrappedRunTestCase (runTestCaseFunction, isNewerCucumberVersion = fa
     // If it's a worker, suite events are handled in `getWrappedParseWorkerMessage`
     if (!isWorker && !pickleResultByFile[testFileAbsolutePath]) { // first test in suite
       isUnskippable = isMarkedAsUnskippable(pickle)
-      isForcedToRun = isUnskippable && skippableSuites.includes(testSuitePath)
+      isForcedToRun = isUnskippable && skippableSuites?.has(testSuitePath) === true
 
       testSuiteStartCh.publish({
         testFileAbsolutePath,
@@ -1625,7 +1809,7 @@ function getWrappedRunTestCase (runTestCaseFunction, isNewerCucumberVersion = fa
     if (!isWorker && pickleResultByFile[testFileAbsolutePath].length === pickleByFile[testFileAbsolutePath].length) {
       // last test in suite
       const testSuiteStatus = getSuiteStatusFromTestStatuses(pickleResultByFile[testFileAbsolutePath])
-      if (global.__coverage__) {
+      if (isCodeCoverageEnabled && global.__coverage__) {
         const coverageFiles = getCoveredFilesFromCoverage(global.__coverage__)
 
         testSuiteCodeCoverageCh.publish({
@@ -1636,6 +1820,7 @@ function getWrappedRunTestCase (runTestCaseFunction, isNewerCucumberVersion = fa
         // We need to reset coverage to get a code coverage per suite
         // Before that, we preserve the original coverage
         mergeCoverage(global.__coverage__, originalCoverageMap)
+        hasCollectedSuiteCoverage = true
         resetCoverage(global.__coverage__)
       }
 

@@ -75,9 +75,9 @@ const flare = {
     form.append('flare_file', file.data, { filename })
 
     request(form, {
-      url: tracerConfig.url,
-      hostname: tracerConfig.hostname,
-      port: tracerConfig.port,
+      url: tracerConfig.agent.DD_TRACE_AGENT_URL,
+      hostname: tracerConfig.agent.DD_AGENT_HOST,
+      port: tracerConfig.agent.DD_TRACE_AGENT_PORT,
       method: 'POST',
       path: '/tracer_flare/v1',
       headers: form.getHeaders(),

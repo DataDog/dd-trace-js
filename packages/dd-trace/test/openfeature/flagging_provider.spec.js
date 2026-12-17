@@ -37,9 +37,9 @@ describe('FlaggingProvider', () => {
     }
 
     mockConfig = {
-      service: 'test-service',
-      version: '1.0.0',
-      env: 'test',
+      resource: { DD_SERVICE: 'test-service', DD_VERSION: '1.0.0', DD_ENV: 'test' },
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+      logging: {},
       debug: true,
       DD_METRICS_OTEL_ENABLED: true,
       featureFlags: {
@@ -119,7 +119,7 @@ describe('FlaggingProvider', () => {
 
     it('logs the configuration source and an unset SDK environment', () => {
       mockConfig.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE = 'remote_config'
-      delete mockConfig.env
+      delete mockConfig.resource.DD_ENV
 
       // eslint-disable-next-line no-new
       new FlaggingProvider(mockTracer, mockConfig)
@@ -170,7 +170,15 @@ describe('FlaggingProvider', () => {
     it('creates exactly one EvalMetricsHook when OTel metrics are enabled', () => {
       new FlaggingProvider(mockTracer, mockConfig) // eslint-disable-line no-new
 
-      sinon.assert.calledOnceWithExactly(mockEvalMetricsHookClass, mockConfig)
+      sinon.assert.calledOnceWithExactly(mockEvalMetricsHookClass, mockConfig, false)
+    })
+
+    it('enables per-subject opt-out handling in EvalMetricsHook when configured', () => {
+      mockConfig.featureFlags.DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED = true
+
+      new FlaggingProvider(mockTracer, mockConfig) // eslint-disable-line no-new
+
+      sinon.assert.calledOnceWithExactly(mockEvalMetricsHookClass, mockConfig, true)
     })
 
     it('does not create or register EvalMetricsHook unless OTel metrics are strictly enabled', () => {

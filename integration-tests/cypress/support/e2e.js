@@ -75,3 +75,16 @@ if (getTestEnvironment('EARLY_BEFORE_EACH_FAILURE')) {
   })
 }
 require('dd-trace/ci/cypress/support')
+
+if (getTestEnvironment('PAIRED_AFTER_EACH_REQUIRES_BEFORE_EACH')) {
+  let pairedState
+
+  beforeEach(() => {
+    pairedState = []
+  })
+
+  afterEach(() => {
+    pairedState.forEach(() => {})
+    pairedState = undefined
+  })
+}

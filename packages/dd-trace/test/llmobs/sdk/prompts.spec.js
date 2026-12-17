@@ -26,7 +26,7 @@ describe('sdk prompts', () => {
     const config = getConfigFresh({})
     config.DD_API_KEY = undefined
     config.DD_APP_KEY = undefined
-    config.env = 'production'
+    config.resource.DD_ENV = 'production'
     const provider = {
       resolveObjectEvaluation: sinon.stub().resolves({
         value: { prompt_id: 'greeting', version: 1, template: 'Hello' },
@@ -69,7 +69,7 @@ describe('sdk prompts', () => {
 
   it('rejects instead of throwing when lazy manager creation fails', async () => {
     const config = getConfigFresh({})
-    config.site = 'datadoghq.com@collector.example'
+    config.agent.DD_SITE = 'datadoghq.com@collector.example'
     const llmobs = new LLMObsSDK(null, { disable () {} }, config)
     const expected = {
       name: 'PromptAuthError',

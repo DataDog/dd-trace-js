@@ -269,7 +269,12 @@ moduleTypes.forEach(({
               assert.ok(afterHookFailed, 'test with failing after() not found')
               assert.strictEqual(afterHookFailed.meta[TEST_FINAL_STATUS], 'fail')
 
-              // Hooks: before() failure causes tests in the suite to be skipped
+              // Cypress attributes a failed before() to the first test and skips the remaining tests.
+              const setupFailure = tests.find(t =>
+                t.resource === 'cypress/e2e/hook-describe-error.cy.js.before inherits the setup failure'
+              )
+              assert.strictEqual(setupFailure.meta[TEST_FINAL_STATUS], 'fail')
+              assert.match(setupFailure.meta[ERROR_MESSAGE], /error in before hook/)
               const beforeHookSkipped = tests.find(t =>
                 t.resource === 'cypress/e2e/hook-describe-error.cy.js.before will be skipped'
               )

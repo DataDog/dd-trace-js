@@ -27,6 +27,7 @@ const config = require('./config')
 const log = require('./log')
 
 require('./remote_config')
+require('./budget-status')
 
 /** @typedef {import('node:inspector').Debugger.EvaluateOnCallFrameReturnType} EvaluateOnCallFrameResult */
 

@@ -31,6 +31,9 @@ const privateCIDRs = [
   'fd00::/8',
 ]
 
+// Node reports IPv4 peers of dual-stack sockets as "::ffff:a.b.c.d".
+const IPV4_MAPPED_REGEX = /^(?:::ffff:([\d.]{7,15})|\[::ffff:([\d.]{7,15})\](?::\d+)?)$/i
+
 const privateIPMatcher = new net.BlockList()
 
 for (const cidr of privateCIDRs) {
@@ -39,16 +42,15 @@ for (const cidr of privateCIDRs) {
   privateIPMatcher.addSubnet(address, Number.parseInt(prefix, 10), net.isIPv6(address) ? 'ipv6' : 'ipv4')
 }
 
-function extractIp (config, req) {
+function extractIp (clientIpHeader, req) {
   const headers = req.headers
-  if (config.clientIpHeader) {
+  if (clientIpHeader) {
     if (!headers) return
 
-    const ipHeaderName = config.clientIpHeader
-    const header = headers[ipHeaderName]
+    const header = headers[clientIpHeader]
     if (typeof header !== 'string') return
 
-    const ip = findFirstIp(header, ipHeaderName === FORWARED_HEADER_NAME)
+    const ip = findFirstIp(header, clientIpHeader === FORWARED_HEADER_NAME)
     return ip.public || ip.private
   }
 
@@ -119,6 +121,12 @@ function findFirstIp (str, isForwardedHeader) {
 function cleanIp (input) {
   const colonIndex = input.indexOf(':')
   if (colonIndex !== -1 && input.includes('.')) {
+    // The bare and bracketed mapped forms start with "::" and "[::", respectively.
+    if (colonIndex < 2) {
+      const mapped = IPV4_MAPPED_REGEX.exec(input)
+      if (mapped) return mapped[1] ?? mapped[2]
+    }
+
     // treat it as ipv4 with port
     return input.slice(0, colonIndex).trim()
   }

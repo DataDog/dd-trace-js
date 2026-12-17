@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
+const Module = require('node:module')
 
 const { afterEach, before, beforeEach, describe, it } = require('mocha')
 const dc = require('dc-polyfill')
@@ -10,15 +11,31 @@ const sinon = require('sinon')
 
 const configUpdateChannel = dc.channel('datadog:config:update')
 
+// Node's module loader, which gets the requests proxyquire doesn't stub.
+const loader = /** @type {typeof Module & { _load: (request: string) => unknown }} */ (Module)
+
+// Running-state reports are scheduled as microtasks; this resolves after they have run.
+function flushReports () {
+  return new Promise(resolve => setImmediate(resolve))
+}
+
 describe('profiler', () => {
   let profiler
   let profilingModule
   let ssiHeuristics
   let FakeSSIHeuristics
   let log
+  let telemetry
 
   function publishConfig (enabled) {
     configUpdateChannel.publish({ profiling: { DD_PROFILING_ENABLED: enabled } })
+  }
+
+  // Like the real profiling layer, the fakes announce every change of their running state.
+  function setEnabled (enabled) {
+    if (profilingModule.profiler.enabled === enabled) return
+    profilingModule.profiler.enabled = enabled
+    profilingModule.profiler.emit('enabledChanged')
   }
 
   before(() => {
@@ -59,24 +76,27 @@ describe('profiler', () => {
       warn: sinon.spy(),
     }
 
+    telemetry = { updateProfilerEnabled: sinon.spy() }
+
     profiler = proxyquire('../src/profiler', {
       './profiling': profilingModule,
       './profiling/ssi-heuristics': { SSIHeuristics: FakeSSIHeuristics },
       './log': log,
+      './telemetry': telemetry,
     })
   })
 
-  beforeEach(() => {
+  beforeEach(async () => {
     // profiler.js reads `enabled` straight off the profiling layer rather than caching it, so the
     // fakes mirror the real Profiler class's start()/stop() by flipping it themselves.
     profilingModule.profiler.start.reset()
     profilingModule.profiler.start.callsFake(() => {
-      profilingModule.profiler.enabled = true
+      setEnabled(true)
       return true
     })
     profilingModule.profiler.stop.reset()
     profilingModule.profiler.stop.callsFake(() => {
-      profilingModule.profiler.enabled = false
+      setEnabled(false)
     })
     FakeSSIHeuristics.resetHistory()
     log.debug.resetHistory()
@@ -89,6 +109,8 @@ describe('profiler', () => {
     publishConfig('false')
     ssiHeuristics = undefined
     profilingModule.profiler.stop.resetHistory()
+    await flushReports()
+    telemetry.updateProfilerEnabled.resetHistory()
   })
 
   describe('config update', () => {
@@ -282,13 +304,13 @@ describe('profiler', () => {
         if (profilingModule.profiler.stopping) {
           throw new Error('Cannot start the profiler while a shutdown collection is still in flight')
         }
-        profilingModule.profiler.enabled = true
+        setEnabled(true)
         return true
       })
       profilingModule.profiler.stop.callsFake(() => {
         if (!profilingModule.profiler.enabled) return
-        profilingModule.profiler.enabled = false
         profilingModule.profiler.stopping = true
+        setEnabled(false)
       })
     })
 
@@ -476,6 +498,149 @@ describe('profiler', () => {
         sinon.assert.calledTwice(FakeSSIHeuristics)
         assert.strictEqual(profiler.isStarted(), false)
       })
+
+      it('keeps reporting a profiler that restarts for changed settings as running', async () => {
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: undefined })
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: false })
+        await flushReports()
+        settleShutdown()
+        await flushReports()
+
+        sinon.assert.alwaysCalledWithExactly(telemetry.updateProfilerEnabled, true)
+      })
+
+      it('reports a stopped profiler when an explicit stop retracts a pending restart', async () => {
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: undefined })
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: false })
+        await flushReports()
+        telemetry.updateProfilerEnabled.resetHistory()
+
+        profiler.stop()
+        await flushReports()
+
+        sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, false)
+      })
+
+      it('reports a stopped profiler when a disable published during the restart wins', async () => {
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: undefined })
+        publishSettings('true', { DD_PROFILING_HEAP_ENABLED: true })
+        publishSettings('false', { DD_PROFILING_HEAP_ENABLED: true })
+        await flushReports()
+        telemetry.updateProfilerEnabled.resetHistory()
+
+        settleShutdown()
+        await flushReports()
+
+        sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, false)
+      })
+    })
+  })
+
+  describe('ready', () => {
+    it('does not start the profiler', () => {
+      publishConfig('ready')
+
+      sinon.assert.notCalled(profilingModule.profiler.start)
+      assert.strictEqual(profiler.isStarted(), false)
+    })
+
+    it('stops a running profiler', () => {
+      publishConfig('true')
+
+      publishConfig('ready')
+
+      sinon.assert.calledOnce(profilingModule.profiler.stop)
+      assert.strictEqual(profiler.isStarted(), false)
+    })
+
+    it('disables the SSI heuristics', () => {
+      publishConfig('auto')
+      const heuristics = ssiHeuristics
+
+      publishConfig('ready')
+
+      sinon.assert.called(heuristics.disable)
+      assert.strictEqual(heuristics.triggeredCallback, undefined)
+    })
+
+    it('starts the profiler once a later configuration enables it', () => {
+      publishConfig('ready')
+
+      publishConfig('true')
+
+      sinon.assert.calledOnce(profilingModule.profiler.start)
+      assert.strictEqual(profiler.isStarted(), true)
+    })
+  })
+
+  // profiler.js loads the profiler once per process, so these tests each load a profiler.js of their own, with a
+  // config channel of its own.
+  describe('ready loading', () => {
+    /** @type {Array<() => void>} */
+    let cleanups
+
+    beforeEach(() => {
+      cleanups = []
+    })
+
+    afterEach(() => {
+      for (const cleanup of cleanups) cleanup()
+    })
+
+    function loadProfiler () {
+      /** @type {(config: object) => void} */
+      let subscriber = () => {}
+      const ownLog = { debug: sinon.spy(), error: sinon.spy(), warn: sinon.spy() }
+      const own = proxyquire('../src/profiler', {
+        'dc-polyfill': { channel: () => ({ subscribe (fn) { subscriber = fn } }) },
+        './profiling': {
+          profiler: Object.assign(new EventEmitter(), { enabled: false, isStopping: () => false, stop: sinon.stub() }),
+        },
+        './log': ownLog,
+        './telemetry': { updateProfilerEnabled () {} },
+      })
+      cleanups.push(() => globalThis[Symbol.for('dd-trace')].beforeExitHandlers.delete(own.stop))
+      return {
+        log: ownLog,
+        /** @param {string} enabled */
+        publish (enabled) { subscriber({ profiling: { DD_PROFILING_ENABLED: enabled } }) },
+      }
+    }
+
+    /**
+     * Counts the loads of the native binding, and makes them throw loadError when given.
+     *
+     * @param {Error} [loadError]
+     */
+    function watchLoads (loadError) {
+      const load = sinon.stub(loader, '_load').callThrough()
+      if (loadError) load.withArgs('@datadog/pprof').throws(loadError)
+      cleanups.push(() => load.restore())
+      return () => load.getCalls().filter(call => call.args[0] === '@datadog/pprof').length
+    }
+
+    it('loads the native binding once, unlike a disabled profiler', () => {
+      const { publish } = loadProfiler()
+      const pprofLoads = watchLoads()
+
+      publish('false')
+      assert.strictEqual(pprofLoads(), 0)
+
+      publish('ready')
+      publish('ready')
+      assert.strictEqual(pprofLoads(), 1)
+    })
+
+    it('logs a native binding that fails to load once, without throwing', () => {
+      const { log: ownLog, publish } = loadProfiler()
+      const error = new Error('No native binding')
+      const pprofLoads = watchLoads(error)
+
+      publish('ready')
+      publish('ready')
+
+      assert.strictEqual(pprofLoads(), 1)
+      sinon.assert.calledOnceWithExactly(ownLog.error, sinon.match.string, error)
     })
   })
 
@@ -489,6 +654,77 @@ describe('profiler', () => {
       sinon.assert.calledTwice(profilingModule.profiler.start)
       assert.strictEqual(profilingModule.profiler.start.secondCall.args[0], changed)
       assert.strictEqual(profiler.isStarted(), true)
+    })
+  })
+
+  describe('running state telemetry', () => {
+    it('reports a started profiler', async () => {
+      publishConfig('true')
+      await flushReports()
+
+      sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, true)
+    })
+
+    it('reports a stopped profiler', async () => {
+      publishConfig('true')
+      await flushReports()
+      telemetry.updateProfilerEnabled.resetHistory()
+
+      publishConfig('false')
+      await flushReports()
+
+      sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, false)
+    })
+
+    it('reports a profiler started by the SSI heuristics only once they start it', async () => {
+      publishConfig('auto')
+      await flushReports()
+      sinon.assert.notCalled(telemetry.updateProfilerEnabled)
+
+      ssiHeuristics.triggeredCallback()
+      await flushReports()
+
+      sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, true)
+    })
+
+    it('reports a profiler that fails to start as stopped', async () => {
+      profilingModule.profiler.start.returns(false)
+
+      publishConfig('true')
+      await flushReports()
+
+      sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, false)
+    })
+
+    it('reports a profiler whose start throws as stopped', async () => {
+      profilingModule.profiler.start.throws(new Error('No native binding'))
+
+      publishConfig('true')
+      await flushReports()
+
+      sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, false)
+    })
+
+    it('reports a profiler that stopped itself', async () => {
+      publishConfig('true')
+      await flushReports()
+      telemetry.updateProfilerEnabled.resetHistory()
+
+      setEnabled(false)
+      await flushReports()
+
+      sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, false)
+    })
+
+    it('reports a restart without a shutdown export once, as running', async () => {
+      configUpdateChannel.publish({ profiling: { DD_PROFILING_ENABLED: 'true' }, DD_PROFILING_HEAP_ENABLED: true })
+      await flushReports()
+      telemetry.updateProfilerEnabled.resetHistory()
+
+      configUpdateChannel.publish({ profiling: { DD_PROFILING_ENABLED: 'true' }, DD_PROFILING_HEAP_ENABLED: false })
+      await flushReports()
+
+      sinon.assert.calledOnceWithExactly(telemetry.updateProfilerEnabled, true)
     })
   })
 

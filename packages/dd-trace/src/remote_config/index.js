@@ -56,12 +56,12 @@ class RemoteConfig {
    * @param {import('../config/config-base')} config - Tracer configuration
    */
   constructor (config) {
-    const pollInterval = Math.floor(config.remoteConfig.pollInterval * 1000)
+    const pollInterval = Math.floor(config.remoteConfig.DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS * 1000)
 
     this.#agentless = config.DD_AGENTLESS_ENABLED
-    this.url = config.url
+    this.url = config.agent.DD_TRACE_AGENT_URL
 
-    tagger.add(config.tags, {
+    tagger.add(config.resource.DD_TAGS, {
       '_dd.rc.client_id': clientId,
     })
 
@@ -99,12 +99,12 @@ class RemoteConfig {
         products: /** @type {string[]} */ ([]), // updated by `updateProducts()`
         is_tracer: true,
         client_tracer: {
-          runtime_id: config.tags['runtime-id'],
+          runtime_id: config.resource.DD_TAGS['runtime-id'],
           language: 'node',
           tracer_version: tracerVersion,
-          service: config.service,
-          env: config.env,
-          app_version: config.version,
+          service: config.resource.DD_SERVICE,
+          env: config.resource.DD_ENV,
+          app_version: config.resource.DD_VERSION,
           extra_services: /** @type {string[]} */ ([]),
           tags: tracerTags,
           [processTags.REMOTE_CONFIG_FIELD_NAME]: processTags.tagsArray,
@@ -121,18 +121,19 @@ class RemoteConfig {
         log.error('[RC] DD_API_KEY is required for agentless Remote Config; Remote Config is disabled')
         return
       }
-      const siteUrl = createSiteUrl(config.site)
+      const siteUrl = createSiteUrl(config.agent.DD_SITE)
       if (siteUrl === undefined) {
-        log.error('[RC] Invalid DD_SITE for agentless Remote Config: %s; Remote Config is disabled', config.site)
+        log.error('[RC] Invalid DD_SITE for agentless Remote Config: %s; Remote Config is disabled',
+          config.agent.DD_SITE)
         return
       }
 
       this.#fetcher = createAgentlessFetcher({
         clientId,
-        runtimeId: config.tags['runtime-id'],
-        service: config.service,
-        env: config.env ?? '',
-        appVersion: config.version ?? '',
+        runtimeId: config.resource.DD_TAGS['runtime-id'],
+        service: config.resource.DD_SERVICE,
+        env: config.resource.DD_ENV ?? '',
+        appVersion: config.resource.DD_VERSION ?? '',
         tags: tracerTags,
         processTags: processTags.tagsArray,
         language: 'node',
@@ -771,11 +772,11 @@ function decodeCapabilities (encodedCapabilities) {
 function getTagsString (config, repositoryUrl, commitSHA) {
   const tags = repositoryUrl
     ? {
-        ...config.tags,
+        ...config.resource.DD_TAGS,
         [GIT_REPOSITORY_URL]: repositoryUrl,
         [GIT_COMMIT_SHA]: commitSHA,
       }
-    : config.tags
+    : config.resource.DD_TAGS
   return Object.entries(tags).map((pair) => pair.join(':'))
 }
 
@@ -788,9 +789,9 @@ function getTagsString (config, repositoryUrl, commitSHA) {
 function refreshIdentity (config) {
   clientId = uuid()
   if (client !== undefined) {
-    config.tags['_dd.rc.client_id'] = clientId
+    config.resource.DD_TAGS['_dd.rc.client_id'] = clientId
     client.id = clientId
-    client.client_tracer.runtime_id = config.tags['runtime-id']
+    client.client_tracer.runtime_id = config.resource.DD_TAGS['runtime-id']
     const { commitSHA, repositoryUrl } = getGitMetadata(config)
     client.client_tracer.tags = getTagsString(config, repositoryUrl, commitSHA)
   }

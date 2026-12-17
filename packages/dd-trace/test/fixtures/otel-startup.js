@@ -49,9 +49,9 @@ tracer.init(options)
 if (process.env.OTEL_STARTUP_MUTATE) {
   const getConfig = require('../../src/config')
   const config = getConfig()
-  config.service = 'changed-service'
-  config.tags.changed = 'changed'
-  if (Array.isArray(config.tags.mutable)) config.tags.mutable.push('changed')
+  config.resource.DD_SERVICE = 'changed-service'
+  config.resource.DD_TAGS.changed = 'changed'
+  if (Array.isArray(config.resource.DD_TAGS.mutable)) config.resource.DD_TAGS.mutable.push('changed')
   config.OTEL_EXPORTER_OTLP_LOGS_HEADERS = { authorization: 'changed-secret' }
 }
 
@@ -76,9 +76,15 @@ if (process.env.OTEL_STARTUP_EMIT) {
   const { logs } = require('@opentelemetry/api-logs')
   const { metrics } = require('@opentelemetry/api')
   logs.getLogger('startup-test').emit({ body: 'startup-test' })
-  metrics.getMeter('startup-test').createCounter('startup_test_counter').add(1)
+  const meterProvider = metrics.getMeterProvider()
+  meterProvider.getMeter('startup-test').createCounter('startup_test_counter').add(1)
   tracer.trace('startup-test', () => {})
-  process.on('message', () => process.exit(0))
+  meterProvider.shutdown(error => {
+    if (error) {
+      console.error(error)
+      process.exitCode = 1
+    }
+  })
 } else {
   process.exit(0)
 }

@@ -1,24 +1,23 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-
+const { AsyncLocalStorage } = require('node:async_hooks')
+const { execSync } = require('node:child_process')
 const { once } = require('node:events')
-const { exec, execSync } = require('child_process')
-const path = require('path')
-const fs = require('fs')
+const fs = require('node:fs')
+const path = require('node:path')
 const { inspect } = require('node:util')
 
 const satisfies = require('semifies')
 
-const { assertObjectContains } = require('../helpers')
-
 const {
+  assertObjectContains,
+  createParallelIt,
   sandboxCwd,
   useSandbox,
   getCiVisAgentlessConfig,
   getCiVisEvpProxyConfig,
 } = require('../helpers')
-const { FakeCiVisIntake } = require('../ci-visibility-intake')
 const {
   TEST_SUITE,
   TEST_STATUS,
@@ -62,43 +61,105 @@ const runTestsCommand = 'node ./ci-visibility/run-jest.js'
 
 const requestedJestVersion = process.env.JEST_VERSION || 'latest'
 const JEST_VERSION = requestedJestVersion === 'oldest' ? oldestJestVersion : requestedJestVersion
-const onlyLatestIt = JEST_VERSION === 'latest' ? it : it.skip
 const supportsImportedGlobals = JEST_VERSION === 'latest' || satisfies(JEST_VERSION, '>=26.0.0')
 const supportsConcurrentSnapshots = JEST_VERSION === 'latest' || satisfies(JEST_VERSION, '>=28.0.0')
+
+const DEFAULT_CONCURRENCY = 2
+const mochaIt = global.it
+const scenarioContext = new AsyncLocalStorage()
+let outputDirId = 0
+
+function getScenario () {
+  const store = scenarioContext.getStore()
+  if (!store) {
+    throw new Error('Test scenario context is not active')
+  }
+  return store
+}
+
+const receiver = new Proxy({}, {
+  get (_target, prop) {
+    if (prop === 'then') return undefined
+    const current = getScenario().receiver
+    const value = current[prop]
+    return typeof value === 'function' ? value.bind(current) : value
+  },
+})
+
+/**
+ * @param {string} command
+ * @param {import('node:child_process').ExecOptions} options
+ */
+function execTest (command, options) {
+  return getScenario().run(command, options)
+}
+
+/**
+ * @param {string} cwd
+ * @param {string} prefix
+ */
+function getUniqueOutputDir (cwd, prefix) {
+  return path.join(cwd, 'node_modules', '.cache', `${prefix}-${++outputDirId}`)
+}
+
+/**
+ * @param {import('mocha').TestFunction} baseIt
+ * @param {{
+ *   concurrency?: number,
+ *   setup?: (receiver: import('../ci-visibility-intake').FakeCiVisIntake) => void | Promise<void>
+ * }} [options]
+ */
+function createScenarioIt (baseIt, { concurrency = DEFAULT_CONCURRENCY, setup } = {}) {
+  const register = createParallelIt(baseIt, { concurrency, withReceiver: true })
+
+  const scenarioIt = (name, fn) => register(name, async (currentReceiver, run) => {
+    if (setup) {
+      await setup(currentReceiver)
+    }
+    await scenarioContext.run({ receiver: currentReceiver, run }, () => {
+      if (fn.length > 0) {
+        return new Promise((resolve, reject) => {
+          fn(error => (error ? reject(error) : resolve()))
+        })
+      }
+      return fn()
+    })
+  })
+  scenarioIt.skip = baseIt.skip.bind(baseIt)
+  return scenarioIt
+}
+
+/**
+ * @param {ReturnType<typeof createScenarioIt>} suiteIt
+ */
+function getOnlyLatestIt (suiteIt) {
+  return JEST_VERSION === 'latest' ? suiteIt : suiteIt.skip
+}
+
 // Jest resets the snapshot state of retried tests since 24.9.0
-const itIfRetriesResetSnapshots = JEST_VERSION === 'latest' || satisfies(JEST_VERSION, '>=24.9.0') ? it : it.skip
-const shouldInstallJestEnvironmentJsdom = JEST_VERSION === 'latest' || Number(JEST_VERSION.split('.')[0]) >= 28
+/**
+ * @param {ReturnType<typeof createScenarioIt>} suiteIt
+ */
+function getItIfRetriesResetSnapshots (suiteIt) {
+  return JEST_VERSION === 'latest' || satisfies(JEST_VERSION, '>=24.9.0') ? suiteIt : suiteIt.skip
+}
 
 // TODO: add ESM tests
 describe(`jest@${JEST_VERSION} commonJS`, () => {
-  let receiver
-  let childProcess
+  const it = createScenarioIt(mochaIt)
+  const onlyLatestIt = getOnlyLatestIt(it)
   let cwd
   useSandbox([
     `jest@${JEST_VERSION}`,
-    `jest-jasmine2@${JEST_VERSION}`,
     `babel-jest@${JEST_VERSION}`,
-    // jest-environment-jsdom is included in older versions of jest
-    shouldInstallJestEnvironmentJsdom ? `jest-environment-jsdom@${JEST_VERSION}` : '',
     // jest-circus is not included in older versions of jest
     JEST_VERSION !== 'latest' ? `jest-circus@${JEST_VERSION}` : '',
     ...getBabelDependencies(JEST_VERSION),
-    '@happy-dom/jest-environment',
     'jest-image-snapshot',
-    'office-addin-mock',
   ].filter(Boolean), true)
 
   before(function () {
     cwd = sandboxCwd()
-  })
-
-  beforeEach(async function () {
-    receiver = await new FakeCiVisIntake().start()
-  })
-
-  afterEach(async () => {
-    childProcess.kill()
-    await receiver.stop()
   })
 
   context('lage', () => {
@@ -124,7 +185,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           })
         })
 
-      childProcess = exec(
+      const childProcess = execTest(
         runTestsCommand,
         {
           cwd,
@@ -174,7 +235,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           )
         })
 
-      childProcess = exec(
+      const childProcess = execTest(
         'node ./ci-visibility/run-jest-lage-multi.js',
         {
           cwd,
@@ -247,7 +308,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           assert.ok(!(ITR_CORRELATION_ID in secondSuite), inspect(secondSuite))
         })
 
-      childProcess = exec(
+      const childProcess = execTest(
         'node ./ci-visibility/run-jest-lage-multi.js',
         {
           cwd,
@@ -269,7 +330,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
     })
   })
 
-  it('sets _dd.test.is_user_provided_service to true if DD_SERVICE is used', (done) => {
+  it('sets _dd.test.is_user_provided_service to true if DD_SERVICE is used', async () => {
     const eventsPromise = receiver
       .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), (payloads) => {
         const events = payloads.flatMap(({ payload }) => payload.events)
@@ -279,7 +340,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         })
       })
 
-    childProcess = exec(
+    const childProcess = execTest(
       runTestsCommand,
       {
         cwd,
@@ -291,11 +352,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
       }
     )
 
-    childProcess.on('exit', () => {
-      eventsPromise.then(() => {
-        done()
-      }).catch(done)
-    })
+    await Promise.all([once(childProcess, 'exit'), eventsPromise])
   })
 
   context('test automation exclusions', () => {
@@ -327,7 +384,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           check(tests, events)
         }
       )
-      childProcess = exec(runTestsCommand, {
+      const childProcess = execTest(runTestsCommand, {
         cwd,
         env: {
           ...getCiVisAgentlessConfig(receiver.port),
@@ -354,7 +411,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           EXCLUSIONS_ANNOTATED_ENVIRONMENT: annotated ? '1' : '0',
         }
         // Establish the native environment contract before checking the traced run.
-        execSync(runTestsCommand, {
+        const nativeProcess = execTest(runTestsCommand, {
           cwd,
           env: {
             ...process.env,
@@ -363,8 +420,9 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             TESTS_TO_RUN: 'test-management/test-exclusions-environment',
             SHOULD_CHECK_RESULTS: '1',
           },
-          stdio: 'pipe',
         })
+        const [nativeExitCode] = await once(nativeProcess, 'exit')
+        assert.strictEqual(nativeExitCode, 0)
         await runExclusions('test-exclusions-environment', 0, spans => {
           assert.strictEqual(spans.length, 1)
           assert.strictEqual(spans[0].meta[TEST_STATUS], 'pass')
@@ -967,23 +1025,26 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
 
   context('test management', () => {
     context('attempt to fix', () => {
-      beforeEach(() => {
-        receiver.setTestManagementTests({
-          jest: {
-            suites: {
-              'ci-visibility/test-management/test-attempt-to-fix-1.js': {
-                tests: {
-                  'attempt to fix tests can attempt to fix a test': {
-                    properties: {
-                      attempt_to_fix: true,
+      const it = createScenarioIt(mochaIt, {
+        setup: (currentReceiver) => {
+          currentReceiver.setTestManagementTests({
+            jest: {
+              suites: {
+                'ci-visibility/test-management/test-attempt-to-fix-1.js': {
+                  tests: {
+                    'attempt to fix tests can attempt to fix a test': {
+                      properties: {
+                        attempt_to_fix: true,
+                      },
                     },
                   },
                 },
               },
             },
-          },
-        })
+          })
+        },
       })
+      const onlyLatestIt = getOnlyLatestIt(it)
 
       const getTestAssertions = ({
         isAttemptToFix,
@@ -1105,7 +1166,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           shouldFailSometimes,
         })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -1128,56 +1189,54 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           stdout += chunk.toString()
         })
 
-        childProcess.on('exit', exitCode => {
-          testAssertionsPromise.then(() => {
-            assert.match(stdout, /I am running when attempt to fix/)
-            if (isAttemptToFix) {
+        Promise.all([once(childProcess, 'exit'), testAssertionsPromise]).then(([[exitCode]]) => {
+          assert.match(stdout, /I am running when attempt to fix/)
+          if (isAttemptToFix) {
+            assert.match(
+              stdout,
+              /Datadog Test Optimization: attempting to fix .*attempt to fix tests can attempt to fix a test/
+            )
+            assert.strictEqual(
+              (stdout.match(
+                /Datadog Test Optimization: attempting to fix .*attempt to fix tests can attempt to fix a test/g
+              ) || []).length,
+              1
+            )
+            assert.match(stdout, /Datadog Test Optimization/)
+            if (shouldAlwaysPass) {
+              assert.match(stdout, /Attempt to fix passed: all 4 execution\(s\) passed for 1 test\(s\)\./)
+            } else {
+              const numFailedExecutions = shouldFailSometimes ? 2 : 4
               assert.match(
                 stdout,
-                /Datadog Test Optimization: attempting to fix .*attempt to fix tests can attempt to fix a test/
-              )
-              assert.strictEqual(
-                (stdout.match(
-                  /Datadog Test Optimization: attempting to fix .*attempt to fix tests can attempt to fix a test/g
-                ) || []).length,
-                1
-              )
-              assert.match(stdout, /Datadog Test Optimization/)
-              if (shouldAlwaysPass) {
-                assert.match(stdout, /Attempt to fix passed: all 4 execution\(s\) passed for 1 test\(s\)\./)
-              } else {
-                const numFailedExecutions = shouldFailSometimes ? 2 : 4
-                assert.match(
-                  stdout,
-                  new RegExp(
-                    `Attempt to fix failed: ${numFailedExecutions} of 4 execution\\(s\\) failed ` +
-                    'across 1 of 1 test\\(s\\)\\.'
-                  )
+                new RegExp(
+                  `Attempt to fix failed: ${numFailedExecutions} of 4 execution\\(s\\) failed ` +
+                  'across 1 of 1 test\\(s\\)\\.'
                 )
-                assert.doesNotMatch(stdout, /executions? [\d, -]+:/)
-              }
-              if (isQuarantined || isDisabled) {
-                assert.doesNotMatch(stdout, /Errors are suppressed because this test is/)
-                assert.doesNotMatch(stdout, /test failure\(s\) were ignored/)
-              }
-              if (isQuarantined) {
-                assert.match(
-                  stdout,
-                  /Test was marked as quarantined but was not quarantined because it is attempt to fix\./
-                )
-              }
-              if (isDisabled) {
-                assert.match(stdout, /Test was marked as disabled but was run because it is attempt to fix\./)
-              }
+              )
+              assert.doesNotMatch(stdout, /executions? [\d, -]+:/)
             }
-            if (shouldAlwaysPass) {
-              assert.strictEqual(exitCode, 0)
-            } else {
-              assert.strictEqual(exitCode, 1)
+            if (isQuarantined || isDisabled) {
+              assert.doesNotMatch(stdout, /Errors are suppressed because this test is/)
+              assert.doesNotMatch(stdout, /test failure\(s\) were ignored/)
             }
-            done()
-          }).catch(done)
-        })
+            if (isQuarantined) {
+              assert.match(
+                stdout,
+                /Test was marked as quarantined but was not quarantined because it is attempt to fix\./
+              )
+            }
+            if (isDisabled) {
+              assert.match(stdout, /Test was marked as disabled but was run because it is attempt to fix\./)
+            }
+          }
+          if (shouldAlwaysPass) {
+            assert.strictEqual(exitCode, 0)
+          } else {
+            assert.strictEqual(exitCode, 1)
+          }
+          done()
+        }).catch(done)
       }
 
       it('reports skipped and todo attempt to fix tests', async () => {
@@ -1201,7 +1260,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           },
         })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -1300,7 +1359,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(atrRetries.length, 0)
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -1363,7 +1422,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(atrRetries.length, 0)
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -1421,7 +1480,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(efdRetries.length, 0)
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -1489,7 +1548,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             }
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -1551,7 +1610,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             }
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -1610,7 +1669,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(lastTest.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'true')
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -1684,7 +1743,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             }
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -1739,7 +1798,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             }
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -1846,7 +1905,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(passedTests.length, 2)
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -1897,7 +1956,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(passedTests.length, 4)
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -1959,13 +2018,14 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(passedTests.length, 2)
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
             env: {
               ...getCiVisAgentlessConfig(receiver.port),
               TESTS_TO_RUN: 'test-management/test-snapshot-image',
+              IMAGE_SNAPSHOT_DIFF_DIR: getUniqueOutputDir(cwd, 'image-snapshot-diff'),
             },
           }
         )
@@ -2081,7 +2141,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
               assert.strictEqual(passedTests.length, 4)
             })
 
-          childProcess = exec(
+          const childProcess = execTest(
             runTestsCommand,
             {
               cwd,
@@ -2102,23 +2162,26 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
     })
 
     context('disabled', () => {
-      beforeEach(() => {
-        receiver.setTestManagementTests({
-          jest: {
-            suites: {
-              'ci-visibility/test-management/test-disabled-1.js': {
-                tests: {
-                  'disable tests can disable a test': {
-                    properties: {
-                      disabled: true,
+      const it = createScenarioIt(mochaIt, {
+        setup: (currentReceiver) => {
+          currentReceiver.setTestManagementTests({
+            jest: {
+              suites: {
+                'ci-visibility/test-management/test-disabled-1.js': {
+                  tests: {
+                    'disable tests can disable a test': {
+                      properties: {
+                        disabled: true,
+                      },
                     },
                   },
                 },
               },
             },
-          },
-        })
+          })
+        },
       })
+      const onlyLatestIt = getOnlyLatestIt(it)
 
       const getTestAssertions = (isDisabling, isParallel) =>
         receiver
@@ -2173,7 +2236,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         let stdout = ''
         const testAssertionsPromise = getTestAssertions(isDisabling, isParallel)
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -2191,24 +2254,23 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           stdout += chunk.toString()
         })
 
-        childProcess.on('exit', exitCode => {
-          testAssertionsPromise.then(() => {
-            if (isDisabling) {
-              assert.doesNotMatch(stdout, /I am running/)
-              if (isReportEnabled) {
-                assert.match(stdout, /Disabled: 1 test skipped\./)
-              } else {
-                assert.doesNotMatch(stdout, /Datadog Test Optimization/)
-              }
-              // even though a test fails, the exit code is 0 because the test is disabled
-              assert.strictEqual(exitCode, 0)
+        Promise.all([once(childProcess, 'exit'), testAssertionsPromise]).then(([[exitCode]]) => {
+          assert.deepStrictEqual(receiver.getTestManagementRequestModules(), isDisabling ? ['jest'] : [])
+          if (isDisabling) {
+            assert.doesNotMatch(stdout, /I am running/)
+            if (isReportEnabled) {
+              assert.match(stdout, /Disabled: 1 test skipped\./)
             } else {
-              assert.match(stdout, /I am running/)
-              assert.strictEqual(exitCode, 1)
+              assert.doesNotMatch(stdout, /Datadog Test Optimization/)
             }
-            done()
-          }).catch(done)
-        })
+            // even though a test fails, the exit code is 0 because the test is disabled
+            assert.strictEqual(exitCode, 0)
+          } else {
+            assert.match(stdout, /I am running/)
+            assert.strictEqual(exitCode, 1)
+          }
+          done()
+        }).catch(done)
       }
 
       it('can disable tests', (done) => {
@@ -2268,7 +2330,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(passingTest.meta[TEST_STATUS], 'pass')
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -2379,7 +2441,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(disabledTestRestart.meta[TEST_FINAL_STATUS], 'skip')
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -2421,7 +2483,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(disabledTest.meta[TEST_FINAL_STATUS], 'skip')
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -2429,7 +2491,6 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
               ...getCiVisAgentlessConfig(receiver.port),
               TESTS_TO_RUN: 'test-management/test-disabled-1',
             },
-            stdio: 'inherit',
           }
         )
 
@@ -2441,23 +2502,26 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
     })
 
     context('quarantine', () => {
-      beforeEach(() => {
-        receiver.setTestManagementTests({
-          jest: {
-            suites: {
-              'ci-visibility/test-management/test-quarantine-1.js': {
-                tests: {
-                  'quarantine tests can quarantine a test': {
-                    properties: {
-                      quarantined: true,
+      const it = createScenarioIt(mochaIt, {
+        setup: (currentReceiver) => {
+          currentReceiver.setTestManagementTests({
+            jest: {
+              suites: {
+                'ci-visibility/test-management/test-quarantine-1.js': {
+                  tests: {
+                    'quarantine tests can quarantine a test': {
+                      properties: {
+                        quarantined: true,
+                      },
                     },
                   },
                 },
               },
             },
-          },
-        })
+          })
+        },
       })
+      const onlyLatestIt = getOnlyLatestIt(it)
 
       const getTestAssertions = (isQuarantining, isParallel) =>
         receiver
@@ -2515,7 +2579,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         let stdout = ''
         const testAssertionsPromise = getTestAssertions(isQuarantining, isParallel)
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -2633,7 +2697,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             )
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -2674,7 +2738,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(passingTest.meta[TEST_FINAL_STATUS], 'pass')
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -2682,7 +2746,6 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
               ...getCiVisAgentlessConfig(receiver.port),
               TESTS_TO_RUN: 'test-management/test-quarantine-1',
             },
-            stdio: 'inherit',
           }
         )
 
@@ -2722,7 +2785,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(lastExecution.meta[TEST_FINAL_STATUS], 'skip')
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -2761,7 +2824,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
               assert.strictEqual(session.meta[TEST_STATUS], 'pass')
             }
           )
-          childProcess = exec(runTestsCommand, {
+          const childProcess = execTest(runTestsCommand, {
             cwd,
             env: {
               ...getCiVisAgentlessConfig(receiver.port),
@@ -2814,7 +2877,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(tests.filter(test => test.meta[TEST_STATUS] === 'pass').length, 1)
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -2903,7 +2966,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.ok(passingFlakyTests.length > 0, 'at least one EFD retry should pass')
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -2957,7 +3020,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(testSession.meta[TEST_STATUS], 'pass')
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -3019,7 +3082,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(withQuarantineTag[0].meta[TEST_MANAGEMENT_IS_QUARANTINED], 'true')
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -3075,7 +3138,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(withQuarantineTag[0].meta[TEST_MANAGEMENT_IS_QUARANTINED], 'true')
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -3092,43 +3155,46 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
       })
 
       context('snapshot assertions', () => {
-        beforeEach(() => {
-          receiver.setTestManagementTests({
-            jest: {
-              suites: {
-                'ci-visibility/test-management/test-snapshot-quarantine.js': {
-                  tests: {
-                    'quarantine snapshot fails a snapshot': { properties: { quarantined: true } },
-                    'quarantine snapshot fails before a snapshot': { properties: { quarantined: true } },
-                    'quarantine snapshot fails a snapshot before passing': { properties: { quarantined: true } },
-                    'quarantine snapshot passes with an unused snapshot': { properties: { quarantined: true } },
+        const it = createScenarioIt(mochaIt, {
+          setup: (currentReceiver) => {
+            currentReceiver.setTestManagementTests({
+              jest: {
+                suites: {
+                  'ci-visibility/test-management/test-snapshot-quarantine.js': {
+                    tests: {
+                      'quarantine snapshot fails a snapshot': { properties: { quarantined: true } },
+                      'quarantine snapshot fails before a snapshot': { properties: { quarantined: true } },
+                      'quarantine snapshot fails a snapshot before passing': { properties: { quarantined: true } },
+                      'quarantine snapshot passes with an unused snapshot': { properties: { quarantined: true } },
+                    },
                   },
-                },
-                'ci-visibility/test-management/test-snapshot-image.js': {
-                  tests: {
-                    'snapshot can match': { properties: { quarantined: true } },
+                  'ci-visibility/test-management/test-snapshot-image.js': {
+                    tests: {
+                      'snapshot can match': { properties: { quarantined: true } },
+                    },
                   },
-                },
-                'ci-visibility/test-management/test-mixed-snapshot-quarantine.js': {
-                  tests: {
-                    'mixed snapshots quarantined snapshot': { properties: { quarantined: true } },
-                    'mixed snapshots quarantined unused snapshot': { properties: { quarantined: true } },
+                  'ci-visibility/test-management/test-mixed-snapshot-quarantine.js': {
+                    tests: {
+                      'mixed snapshots quarantined snapshot': { properties: { quarantined: true } },
+                      'mixed snapshots quarantined unused snapshot': { properties: { quarantined: true } },
+                    },
                   },
-                },
-                'ci-visibility/test-management/test-mixed-snapshot-overlap.js': {
-                  tests: {
-                    'overlapping snapshots quarantined snapshot': { properties: { quarantined: true } },
+                  'ci-visibility/test-management/test-mixed-snapshot-overlap.js': {
+                    tests: {
+                      'overlapping snapshots quarantined snapshot': { properties: { quarantined: true } },
+                    },
                   },
-                },
-                'ci-visibility/test-management/test-snapshot-ownership.js': {
-                  tests: {
-                    'snapshot ownership ordinary: quarantined': { properties: { quarantined: true } },
+                  'ci-visibility/test-management/test-snapshot-ownership.js': {
+                    tests: {
+                      'snapshot ownership ordinary: quarantined': { properties: { quarantined: true } },
+                    },
                   },
                 },
               },
-            },
-          })
+            })
+          },
         })
+        const itIfRetriesResetSnapshots = getItIfRetriesResetSnapshots(it)
 
         const runSnapshotTests = async (env, onEvents) => {
           let stdout = ''
@@ -3146,13 +3212,14 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
               onEvents(testSession, executions)
             })
 
-          childProcess = exec(
+          const childProcess = execTest(
             runTestsCommand,
             {
               cwd,
               env: {
                 ...getCiVisAgentlessConfig(receiver.port),
                 SHOULD_CHECK_RESULTS: '1',
+                IMAGE_SNAPSHOT_DIFF_DIR: getUniqueOutputDir(cwd, 'image-snapshot-diff'),
                 ...env,
               },
             }
@@ -3420,7 +3487,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
 
       const runJestWithBail = async (testsToRun, extraEnv = {}) => {
         let output = ''
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -3500,7 +3567,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           assert.strictEqual(tests.length, 1)
         }, 60000)
 
-      childProcess = exec(runTestsCommand, {
+      const childProcess = execTest(runTestsCommand, {
         cwd,
         env: {
           ...getCiVisAgentlessConfig(receiver.port),
@@ -3527,7 +3594,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
   })
 
   context('libraries capabilities', () => {
-    it('adds capabilities to tests', (done) => {
+    it('adds capabilities to tests', async () => {
       const eventsPromise = receiver
         .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), payloads => {
           const metadataDicts = payloads.flatMap(({ payload }) => payload.metadata)
@@ -3547,7 +3614,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           })
         })
 
-      childProcess = exec(
+      const childProcess = execTest(
         runTestsCommand,
         {
           cwd,
@@ -3558,16 +3625,12 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         }
       )
 
-      childProcess.on('exit', () => {
-        eventsPromise.then(() => {
-          done()
-        }).catch(done)
-      })
+      await Promise.all([once(childProcess, 'exit'), eventsPromise])
     })
   })
 
   context('custom tagging', () => {
-    it('does detect custom tags in the tests', (done) => {
+    it('does detect custom tags in the tests', async () => {
       const eventsPromise = receiver
         .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), payloads => {
           const events = payloads.flatMap(({ payload }) => payload.events)
@@ -3584,7 +3647,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           })
         })
 
-      childProcess = exec(
+      const childProcess = execTest(
         runTestsCommand,
         {
           cwd,
@@ -3595,14 +3658,10 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         }
       )
 
-      childProcess.on('exit', () => {
-        eventsPromise.then(() => {
-          done()
-        }).catch(done)
-      })
+      await Promise.all([once(childProcess, 'exit'), eventsPromise])
     })
 
-    it('does detect custom tags on test suites from beforeAll and afterAll hooks', (done) => {
+    it('does detect custom tags on test suites from beforeAll and afterAll hooks', async () => {
       const eventsPromise = receiver
         .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), payloads => {
           const events = payloads.flatMap(({ payload }) => payload.events)
@@ -3632,7 +3691,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           assert.strictEqual(afterAllSpan.trace_id.toString(), sessionTraceId)
         })
 
-      childProcess = exec(
+      const childProcess = execTest(
         runTestsCommand,
         {
           cwd,
@@ -3643,36 +3702,35 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         }
       )
 
-      childProcess.on('exit', () => {
-        eventsPromise.then(() => {
-          done()
-        }).catch(done)
-      })
+      await Promise.all([once(childProcess, 'exit'), eventsPromise])
     })
   })
 
   context('impacted tests', () => {
     const NUM_RETRIES = 3
 
-    beforeEach(() => {
-      receiver.setKnownTests({
-        jest: {
-          'ci-visibility/test-impacted-test/test-impacted-1.js': [
-            'impacted tests can pass normally',
-            'impacted tests use their duration retry budget',
-            'root-level impacted test declared last',
-          ],
-          'ci-visibility/test-impacted-test/test-impacted-2.js': [
-            'impacted tests 2 can pass normally',
-          ],
-          'ci-visibility/test-impacted-test/test-impacted-concurrent.js': [
-            'impacted concurrent tests can pass normally',
-            'impacted concurrent tests parameterized row can pass normally',
-            'impacted concurrent tests uses its duration retry budget',
-          ],
-        },
-      })
+    const it = createScenarioIt(mochaIt, {
+      setup: (currentReceiver) => {
+        currentReceiver.setKnownTests({
+          jest: {
+            'ci-visibility/test-impacted-test/test-impacted-1.js': [
+              'impacted tests can pass normally',
+              'impacted tests use their duration retry budget',
+              'root-level impacted test declared last',
+            ],
+            'ci-visibility/test-impacted-test/test-impacted-2.js': [
+              'impacted tests 2 can pass normally',
+            ],
+            'ci-visibility/test-impacted-test/test-impacted-concurrent.js': [
+              'impacted concurrent tests can pass normally',
+              'impacted concurrent tests parameterized row can pass normally',
+              'impacted concurrent tests uses its duration retry budget',
+            ],
+          },
+        })
+      },
     })
+    const onlyLatestIt = getOnlyLatestIt(it)
 
     // Modify test file to mark it as impacted
     before(() => {
@@ -3732,6 +3790,18 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           .replace('expect(slowLabel)', 'expect(durationLabel)')
       )
       execSync('git add ci-visibility/test-impacted-test/test-impacted-concurrent.js', { cwd, stdio: 'ignore' })
+
+      // Also modify the worker-restart fixture up front so individual tests stay read-only on git.
+      fs.writeFileSync(
+        path.join(cwd, 'ci-visibility/test-management/test-worker-restart-z-impacted.js'),
+        `const assert = require('assert')
+        describe('worker restart impacted tests', () => {
+          it('can pass normally', () => {
+            assert.strictEqual(1 + 2, 3)
+          })
+        })`
+      )
+      execSync('git add ci-visibility/test-management/test-worker-restart-z-impacted.js', { cwd, stdio: 'ignore' })
 
       execSync('git commit -m "modify test-impacted-1.js"', { cwd, stdio: 'ignore' })
     })
@@ -3842,7 +3912,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
     ) => {
       const testAssertionsPromise = getTestAssertions({ isModified, isEfd, isEfdEnabled, isParallel, isNew })
 
-      childProcess = exec(
+      const childProcess = execTest(
         runTestsCommand,
         {
           cwd,
@@ -3855,9 +3925,9 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         }
       )
 
-      childProcess.on('exit', () => {
-        testAssertionsPromise.then(done).catch(done)
-      })
+      Promise.all([once(childProcess, 'exit'), testAssertionsPromise]).then(() => {
+        done()
+      }).catch(done)
     }
 
     context('test is not new', () => {
@@ -3921,7 +3991,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             }
           }, 30_000)
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -3981,7 +4051,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             }
           }, 30_000)
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -4036,7 +4106,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
               assert.ok(!(TEST_IS_RETRY in tests[0].meta))
             }, 30_000)
 
-          childProcess = exec(
+          const childProcess = execTest(
             runTestsCommand,
             {
               cwd,
@@ -4119,7 +4189,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(efdRetries.length, 0)
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -4185,7 +4255,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             }
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -4249,7 +4319,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             }
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -4306,7 +4376,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           }, 30_000)
 
         let output = ''
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -4384,7 +4454,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           })
 
         let output = ''
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -4420,19 +4490,6 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
       it('should be detected as impacted after worker restart', async () => {
         receiver.setSettings({ impacted_tests_enabled: true })
 
-        // Modify the impacted file in test-management/ and commit so git diff picks it up
-        fs.writeFileSync(
-          path.join(cwd, 'ci-visibility/test-management/test-worker-restart-z-impacted.js'),
-          `const assert = require('assert')
-          describe('worker restart impacted tests', () => {
-            it('can pass normally', () => {
-              assert.strictEqual(1 + 2, 3)
-            })
-          })`
-        )
-        execSync('git add ci-visibility/test-management/test-worker-restart-z-impacted.js', { cwd, stdio: 'ignore' })
-        execSync('git commit --amend --no-edit', { cwd, stdio: 'ignore' })
-
         const eventsPromise = receiver
           .gatherPayloadsMaxTimeout(({ url }) => url.endsWith('/api/v2/citestcycle'), (payloads) => {
             const events = payloads.flatMap(({ payload }) => payload.events)
@@ -4446,7 +4503,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             assert.strictEqual(impactedTest.meta[TEST_IS_MODIFIED], 'true')
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -4526,7 +4583,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
             }
           })
 
-        childProcess = exec(
+        const childProcess = execTest(
           runTestsCommand,
           {
             cwd,
@@ -4570,7 +4627,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           assert.strictEqual(tests[0].meta[TEST_NAME], 'seed suffix should strip seed')
         })
 
-      childProcess = exec(
+      const childProcess = execTest(
         runTestsCommand,
         {
           cwd,
@@ -4615,7 +4672,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           assert.ok(!(TEST_IS_NEW in tests[0].meta))
         })
 
-      childProcess = exec(
+      const childProcess = execTest(
         runTestsCommand,
         {
           cwd,
@@ -4675,7 +4732,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           )
         })
 
-      childProcess = exec(
+      const childProcess = execTest(
         runTestsCommand,
         {
           cwd,
@@ -4696,7 +4753,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
   it('does not crash with mocks that are not dependencies', async () => {
     let testOutput = ''
 
-    childProcess = exec(
+    const childProcess = execTest(
       runTestsCommand,
       {
         cwd,
@@ -4736,6 +4793,8 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
   })
 
   context('coverage report upload', () => {
+    // Keep sequential because coverage report discovery reads the shared coverage/lcov.info path.
+    const it = createScenarioIt(mochaIt, { concurrency: 1 })
     const gitCommitSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
     const gitRepositoryUrl = 'https://github.com/datadog/test-repo.git'
 
@@ -4772,7 +4831,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           assert.strictEqual(coverageReport.eventFile.content[GIT_REPOSITORY_URL], gitRepositoryUrl)
         })
 
-      childProcess = exec(
+      const childProcess = execTest(
         runTestsCommand,
         {
           cwd,
@@ -4811,7 +4870,7 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
           assert.ok(coverageUploadMetric, 'coverage_upload.request telemetry metric should be sent')
         })
 
-      childProcess = exec(
+      const childProcess = execTest(
         runTestsCommand,
         {
           cwd,
@@ -4839,11 +4898,14 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
       })
 
       let coverageReportUploaded = false
-      receiver.assertPayloadReceived(() => {
-        coverageReportUploaded = true
-      }, ({ url }) => url === '/api/v2/cicovreprt')
+      const onMessage = ({ url }) => {
+        if (url === '/api/v2/cicovreprt') {
+          coverageReportUploaded = true
+        }
+      }
+      receiver.on('message', onMessage)
 
-      childProcess = exec(
+      const childProcess = execTest(
         runTestsCommand,
         {
           cwd,
@@ -4858,7 +4920,11 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         }
       )
 
-      await once(childProcess, 'exit')
+      try {
+        await once(childProcess, 'exit')
+      } finally {
+        receiver.off('message', onMessage)
+      }
 
       assert.strictEqual(coverageReportUploaded, false, 'coverage report should not be uploaded')
     })

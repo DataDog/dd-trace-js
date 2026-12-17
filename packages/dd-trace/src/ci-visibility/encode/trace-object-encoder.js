@@ -11,6 +11,7 @@ function normalizeNumber (value) {
  * @param {import('../../span_format').FormattedSpan['metrics']} metrics
  */
 function normalizeMetrics (metrics) {
+  if (!metrics) return metrics
   let result = metrics
   for (const key of Object.keys(metrics)) {
     const value = metrics[key]
@@ -28,6 +29,17 @@ function normalizeMetrics (metrics) {
     }
   }
   return result
+}
+
+/**
+ * Estimates UTF-8 byte length for a tag/field value without throwing on non-string values.
+ *
+ * @param {unknown} value
+ */
+function safeByteLength (value) {
+  if (typeof value === 'string') return Buffer.byteLength(value)
+  if (value === undefined) return 0
+  return Buffer.byteLength(String(value))
 }
 
 /**
@@ -61,14 +73,18 @@ function encodeTrace (includeAgentFields, trace) {
   for (const span of trace) {
     const encoded = encodeSpan(span)
     // Allow for fixed keys, IDs, numbers, and separators. Count UTF-8 text without building another serialized trace.
-    bytes += 320 + Buffer.byteLength(span.name) + Buffer.byteLength(span.resource) +
-      Buffer.byteLength(span.service ?? '') + Buffer.byteLength(span.type ?? '')
-    for (const key of Object.keys(encoded.meta)) {
-      bytes += Buffer.byteLength(key) + Buffer.byteLength(encoded.meta[key]) + 6
+    bytes += 320 + safeByteLength(span.name) + safeByteLength(span.resource) +
+      safeByteLength(span.service ?? '') + safeByteLength(span.type ?? '')
+    if (encoded.meta) {
+      for (const key of Object.keys(encoded.meta)) {
+        bytes += Buffer.byteLength(key) + safeByteLength(encoded.meta[key]) + 6
+      }
     }
-    for (const key of Object.keys(encoded.metrics)) {
-      const value = encoded.metrics[key]
-      bytes += Buffer.byteLength(key) + (typeof value === 'string' ? Buffer.byteLength(value) : 24) + 6
+    if (encoded.metrics) {
+      for (const key of Object.keys(encoded.metrics)) {
+        const value = encoded.metrics[key]
+        bytes += Buffer.byteLength(key) + (typeof value === 'string' ? Buffer.byteLength(value) : 24) + 6
+      }
     }
 
     const { meta_struct: metaStruct, span_events: spanEvents } = span

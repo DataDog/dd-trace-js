@@ -1,0 +1,329 @@
+{
+  "source": "datadog-lambda-js e9cf0369998fe4161b1cf998be5ddae1d47adf73 src/trace/context/extractors/*.spec.ts it.each missing-payload cases",
+  "cases": [
+    {
+      "kind": "sqs",
+      "name": "Records",
+      "event": {},
+      "calls": 0
+    },
+    {
+      "kind": "sqs",
+      "name": "Records first entry",
+      "event": {
+        "Records": []
+      },
+      "calls": 0
+    },
+    {
+      "kind": "sqs",
+      "name": "messageAttributes in first entry",
+      "event": {
+        "Records": [
+          {
+            "messageAttributes": "{}",
+            "eventSourceARN": "arn:aws:sqs:us-east-1:MyQueue"
+          }
+        ]
+      },
+      "calls": 1
+    },
+    {
+      "kind": "sqs",
+      "name": "_datadog in messageAttributes",
+      "event": {
+        "Records": [
+          {
+            "messageAttributes": {},
+            "eventSourceARN": "arn:aws:sqs:us-east-1:MyQueue"
+          }
+        ]
+      },
+      "calls": 1
+    },
+    {
+      "kind": "sqs",
+      "name": "stringValue in _datadog",
+      "event": {
+        "Records": [
+          {
+            "messageAttributes": {
+              "_datadog": {}
+            },
+            "eventSourceARN": "arn:aws:sqs:us-east-1:MyQueue"
+          }
+        ]
+      },
+      "calls": 1
+    },
+    {
+      "kind": "sns",
+      "name": "Records",
+      "event": {},
+      "calls": 0
+    },
+    {
+      "kind": "sns",
+      "name": "Records first entry",
+      "event": {
+        "Records": []
+      },
+      "calls": 0
+    },
+    {
+      "kind": "sns",
+      "name": "Records first entry Sns",
+      "event": {
+        "Records": [
+          {}
+        ]
+      },
+      "calls": 0
+    },
+    {
+      "kind": "sns",
+      "name": "MessageAttributes in Sns",
+      "event": {
+        "Records": [
+          {
+            "Sns": "{TopicArn: 'arn:aws:sns:eu-west-1:test'}"
+          }
+        ]
+      },
+      "calls": 0
+    },
+    {
+      "kind": "sns",
+      "name": "_datadog in MessageAttributes",
+      "event": {
+        "Records": [
+          {
+            "Sns": {
+              "MessageAttributes": {
+                "text": "Hello, world!"
+              },
+              "TopicArn": "arn:aws:sns:eu-west-1:test"
+            }
+          }
+        ]
+      },
+      "calls": 1
+    },
+    {
+      "kind": "sns",
+      "name": "Value in _datadog",
+      "event": {
+        "Records": [
+          {
+            "Sns": {
+              "MessageAttributes": {
+                "_datadog": {}
+              },
+              "TopicArn": "arn:aws:sns:eu-west-1:test"
+            }
+          }
+        ]
+      },
+      "calls": 1
+    },
+    {
+      "kind": "sns-sqs",
+      "name": "Records",
+      "event": {},
+      "calls": 0
+    },
+    {
+      "kind": "sns-sqs",
+      "name": "Records first entry",
+      "event": {
+        "Records": []
+      },
+      "calls": 0
+    },
+    {
+      "kind": "sns-sqs",
+      "name": "Records first entry body",
+      "event": {
+        "Records": [
+          {}
+        ]
+      },
+      "calls": 0
+    },
+    {
+      "kind": "sns-sqs",
+      "name": "valid data in body",
+      "event": {
+        "Records": [
+          {
+            "body": "{",
+            "eventSourceARN": "arn:aws:sqs:us-east-1:test"
+          }
+        ]
+      },
+      "calls": 1
+    },
+    {
+      "kind": "sns-sqs",
+      "name": "MessageAttributes in body",
+      "event": {
+        "Records": [
+          {
+            "body": "{}",
+            "eventSourceARN": "arn:aws:sqs:us-east-1:test"
+          }
+        ]
+      },
+      "calls": 1
+    },
+    {
+      "kind": "sns-sqs",
+      "name": "_datadog in MessageAttributes",
+      "event": {
+        "Records": [
+          {
+            "body": "{\"MessageAttributes\":{\"text\":\"Hello, world!\"}}",
+            "eventSourceARN": "arn:aws:sqs:us-east-1:test"
+          }
+        ]
+      },
+      "calls": 1
+    },
+    {
+      "kind": "sns-sqs",
+      "name": "Value in _datadog",
+      "event": {
+        "Records": [
+          {
+            "body": "{\"MessageAttributes\":{\"_datadog\":{}}}",
+            "eventSourceARN": "arn:aws:sqs:us-east-1:test"
+          }
+        ]
+      },
+      "calls": 1
+    },
+    {
+      "kind": "kinesis",
+      "name": "Records",
+      "event": {},
+      "calls": 0
+    },
+    {
+      "kind": "kinesis",
+      "name": "Records first entry",
+      "event": {
+        "Records": []
+      },
+      "calls": 0
+    },
+    {
+      "kind": "kinesis",
+      "name": "valid data in kinesis",
+      "event": {
+        "Records": [
+          {
+            "kinesis": {
+              "data": "{"
+            },
+            "eventSourceARN": "arn:aws:kinesis:test"
+          }
+        ]
+      },
+      "calls": 1
+    },
+    {
+      "kind": "kinesis",
+      "name": "_datadog in data",
+      "event": {
+        "Records": [
+          {
+            "kinesis": {
+              "data": "e30="
+            },
+            "eventSourceARN": "arn:aws:kinesis:test"
+          }
+        ]
+      },
+      "calls": 1
+    },
+    {
+      "kind": "event-bridge",
+      "name": "detail",
+      "event": {},
+      "calls": 0
+    },
+    {
+      "kind": "event-bridge",
+      "name": "_datadog in detail",
+      "event": {
+        "hello": "there"
+      },
+      "calls": 0
+    },
+    {
+      "kind": "event-bridge-sqs",
+      "name": "Records",
+      "event": {},
+      "calls": 0
+    },
+    {
+      "kind": "event-bridge-sqs",
+      "name": "Records first entry",
+      "event": {
+        "Records": []
+      },
+      "calls": 0
+    },
+    {
+      "kind": "event-bridge-sqs",
+      "name": "Records first entry body",
+      "event": {
+        "Records": [
+          {
+            "eventSourceARN": "arn:aws:sqs:us-east-1:test"
+          }
+        ]
+      },
+      "calls": 1
+    },
+    {
+      "kind": "event-bridge-sqs",
+      "name": "valid data in body",
+      "event": {
+        "Records": [
+          {
+            "body": "{",
+            "eventSourceARN": "arn:aws:sqs:us-east-1:test"
+          }
+        ]
+      },
+      "calls": 1
+    },
+    {
+      "kind": "event-bridge-sqs",
+      "name": "detail in body",
+      "event": {
+        "Records": [
+          {
+            "body": "{}",
+            "eventSourceARN": "arn:aws:sqs:us-east-1:test"
+          }
+        ]
+      },
+      "calls": 1
+    },
+    {
+      "kind": "event-bridge-sqs",
+      "name": "_datadog in detail",
+      "event": {
+        "Records": [
+          {
+            "body": "{\"detail\":{\"text\":\"Hello, world!\"}}",
+            "eventSourceARN": "arn:aws:sqs:us-east-1:test"
+          }
+        ]
+      },
+      "calls": 1
+    }
+  ]
+}

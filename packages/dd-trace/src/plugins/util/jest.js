@@ -23,6 +23,9 @@ function getFormattedJestTestParameters (testParameters) {
     return parameterArray
   }
   // Way 2.
+  if (typeof parameterArray?.[0] !== 'string') {
+    return
+  }
   const parameterKeys = parameterArray[0].split('|').map(key => key.trim())
   const formattedParameters = []
   let lastFormattedParameter = {}

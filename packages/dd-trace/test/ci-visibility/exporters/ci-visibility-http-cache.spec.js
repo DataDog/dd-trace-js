@@ -13,7 +13,9 @@ require('../../setup/core')
 
 const getConfig = require('../../../src/config')
 const CiVisibilityExporterBase = require('../../../src/ci-visibility/exporters/ci-visibility-exporter')
-const { defaults: { hostname, port } } = require('../../../src/config/defaults')
+const {
+  defaults: { 'agent.DD_AGENT_HOST': hostname, 'agent.DD_TRACE_AGENT_PORT': port },
+} = require('../../../src/config/defaults')
 
 const ALL_FEATURE_GATES_ENABLED = {
   DD_CIVISIBILITY_EARLY_FLAKE_DETECTION_ENABLED: true,
@@ -35,7 +37,8 @@ const TEST_MANAGEMENT_FEATURE_GATE_ENABLED = {
 function withTestOptimizationDefaults (Exporter) {
   return class CiVisibilityExporter extends Exporter {
     constructor (config = {}) {
-      super({ testOptimization: {}, ...config })
+      const { url, ...options } = config
+      super({ agent: { DD_TRACE_AGENT_URL: url }, resource: {}, testOptimization: {}, ...options })
     }
   }
 }

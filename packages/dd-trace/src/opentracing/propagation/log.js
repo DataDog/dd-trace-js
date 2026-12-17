@@ -20,23 +20,23 @@ class LogPropagator {
     let hasField = false
 
     if (spanContext) {
-      dd.trace_id = this._config.traceId128BitGenerationEnabled &&
-        this._config.traceId128BitLoggingEnabled && spanContext._trace.tags['_dd.p.tid']
+      dd.trace_id = this._config.traceId.DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED &&
+        this._config.traceId.DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED && spanContext._trace.tags['_dd.p.tid']
         ? spanContext.toTraceId(true)
         : spanContext.toTraceId()
       dd.span_id = spanContext.toSpanId()
       hasField = true
     }
-    if (this._config.service) {
-      dd.service = this._config.service
+    if (this._config.resource.DD_SERVICE) {
+      dd.service = this._config.resource.DD_SERVICE
       hasField = true
     }
-    if (this._config.version) {
-      dd.version = this._config.version
+    if (this._config.resource.DD_VERSION) {
+      dd.version = this._config.resource.DD_VERSION
       hasField = true
     }
-    if (this._config.env) {
-      dd.env = this._config.env
+    if (this._config.resource.DD_ENV) {
+      dd.env = this._config.resource.DD_ENV
       hasField = true
     }
 

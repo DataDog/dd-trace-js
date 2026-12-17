@@ -169,7 +169,10 @@ describe('TracerProxy', () => {
       DD_API_KEY: 'api-key',
       DD_APP_KEY: 'app-key',
       DD_TRACE_ENABLED: true,
+      agent: {},
       testOptimization: {},
+      dataStreams: {},
+      dbm: {},
       featureFlags: {
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_ENABLED: false,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 30_000,
@@ -185,8 +188,11 @@ describe('TracerProxy', () => {
       },
       DD_INJECTION_ENABLED: undefined,
       logger: 'logger',
+      logging: {},
       profiling: {},
-      apmTracingEnabled: false,
+      tracing: {
+        DD_APM_TRACING_ENABLED: false,
+      },
       appsec: {},
       iast: {},
       DD_CRASHTRACKING_ENABLED: false,
@@ -195,8 +201,12 @@ describe('TracerProxy', () => {
         DD_REMOTE_CONFIGURATION_ENABLED: true,
       },
       runtimeMetrics: {
-        enabled: false,
+        DD_RUNTIME_METRICS_ENABLED: false,
       },
+      resource: {
+        DD_TAGS: {},
+      },
+      websocket: {},
       setRemoteConfig: sinon.stub(),
       llmobs: {},
     }
@@ -390,7 +400,7 @@ describe('TracerProxy', () => {
           for (const name of missing) {
             config[name] = undefined
           }
-          config.apmTracingEnabled = true
+          config.tracing.DD_APM_TRACING_ENABLED = true
 
           proxy.init()
 
@@ -866,9 +876,20 @@ describe('TracerProxy', () => {
         sinon.assert.calledWith(pluginManager.configure, config)
       })
 
+      it('applies DD_DATA_STREAMS_ENABLED to the config before reconfiguring the tracer', () => {
+        proxy.init()
+        tracer.configure.resetHistory()
+
+        const handleApmTracing = handlers.get('APM_TRACING')
+        handleApmTracing(createApmTracingTransaction('dsm', { DD_DATA_STREAMS_ENABLED: 'true' }))
+
+        sinon.assert.calledWith(config.setRemoteConfig, { DD_DATA_STREAMS_ENABLED: 'true' })
+        sinon.assert.callOrder(config.setRemoteConfig, tracer.configure)
+      })
+
       it('logs missing AI Guard configuration once across remote config updates', () => {
         config.DD_API_KEY = undefined
-        config.apmTracingEnabled = true
+        config.tracing.DD_APM_TRACING_ENABLED = true
 
         proxy.init()
 
@@ -1190,7 +1211,7 @@ describe('TracerProxy', () => {
       })
 
       it('should start capturing runtimeMetrics when configured', () => {
-        config.runtimeMetrics.enabled = true
+        config.runtimeMetrics.DD_RUNTIME_METRICS_ENABLED = true
 
         proxy.init()
 
@@ -1198,7 +1219,7 @@ describe('TracerProxy', () => {
       })
 
       it('registers the runtime metrics flush with the serverless lifecycle', () => {
-        config.runtimeMetrics.enabled = true
+        config.runtimeMetrics.DD_RUNTIME_METRICS_ENABLED = true
         const done = sinon.spy()
 
         proxy.init()
@@ -1245,8 +1266,8 @@ describe('TracerProxy', () => {
       it('should expose noop metrics methods in agentless mode', () => {
         config.DD_AGENTLESS_ENABLED = true
         config.dogstatsd = {
-          hostname: 'localhost',
-          port: 9876,
+          DD_DOGSTATSD_HOST: 'localhost',
+          DD_DOGSTATSD_PORT: 9876,
         }
 
         proxy.init()
@@ -1258,10 +1279,10 @@ describe('TracerProxy', () => {
 
       it('should expose real metrics methods after init when configured', () => {
         config.dogstatsd = {
-          hostname: 'localhost',
-          port: 9876,
+          DD_DOGSTATSD_HOST: 'localhost',
+          DD_DOGSTATSD_PORT: 9876,
         }
-        config.tags = {
+        config.resource.DD_TAGS = {
           service: 'photos',
           env: 'prod',
           version: '1.2.3',
@@ -1272,7 +1293,7 @@ describe('TracerProxy', () => {
 
         const incs = dogStatsD._increments()
 
-        assert.strictEqual(dogStatsD._config().dogstatsd.hostname, 'localhost')
+        assert.strictEqual(dogStatsD._config().dogstatsd.DD_DOGSTATSD_HOST, 'localhost')
         assert.strictEqual(incs.length, 1)
         assert.strictEqual(incs[0][0], 'foo')
         assert.strictEqual(incs[0][1], 10)
@@ -2114,7 +2135,7 @@ describe('TracerProxy', () => {
       const RealCustomMetrics = loadCustomMetrics('../src/dogstatsd', { dgram }).CustomMetrics
 
       storeConfig = sinon.stub().callsFake(metadataConfig => {
-        storedRuntimeId = metadataConfig.tags['runtime-id']
+        storedRuntimeId = metadataConfig.resource.DD_TAGS['runtime-id']
         return {}
       })
 
@@ -2122,10 +2143,10 @@ describe('TracerProxy', () => {
       const CapturingConfig = (...args) => {
         capturedConfig = RealConfig(...args)
         capturedConfig.lookup = dns.lookup
-        capturedConfig.runtimeMetricsRuntimeId = true
+        capturedConfig.runtimeMetrics.DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED = true
         // Force the UDP send path so this test can observe the outgoing packet directly,
-        // instead of going through the HTTP-proxy-to-agent path config.url otherwise selects.
-        capturedConfig.url = undefined
+        // instead of going through the HTTP-proxy-to-agent path config.agent.DD_TRACE_AGENT_URL otherwise selects.
+        capturedConfig.agent.DD_TRACE_AGENT_URL = undefined
         return capturedConfig
       }
 
@@ -2180,14 +2201,14 @@ describe('TracerProxy', () => {
       // Constructed independently from the same real remote_config module proxy.js uses
       // internally — refreshClientId() mutates module-scoped state shared by every instance.
       const rc = new RealRemoteConfig(capturedConfig)
-      const originalRuntimeId = capturedConfig.tags['runtime-id']
+      const originalRuntimeId = capturedConfig.resource.DD_TAGS['runtime-id']
       const originalClientId = rc.state.client.id
 
       const customMetrics = microProxy.dogstatsd
 
       await triggerMicroVmRun(server)
 
-      assert.notStrictEqual(capturedConfig.tags['runtime-id'], originalRuntimeId)
+      assert.notStrictEqual(capturedConfig.resource.DD_TAGS['runtime-id'], originalRuntimeId)
       assert.notStrictEqual(rc.state.client.id, originalClientId)
 
       customMetrics.gauge('test.metric', 1)
@@ -2196,7 +2217,7 @@ describe('TracerProxy', () => {
       sinon.assert.called(udp4Send)
       const payload = udp4Send.firstCall.args[0].toString()
       assert.ok(
-        payload.includes(`runtime-id:${capturedConfig.tags['runtime-id']}`),
+        payload.includes(`runtime-id:${capturedConfig.resource.DD_TAGS['runtime-id']}`),
         `expected refreshed runtime-id in payload, got: ${payload}`
       )
     })
@@ -2204,7 +2225,7 @@ describe('TracerProxy', () => {
     it('stores process metadata once with the refreshed /run identity', async () => {
       microProxy.init()
 
-      const originalRuntimeId = capturedConfig.tags['runtime-id']
+      const originalRuntimeId = capturedConfig.resource.DD_TAGS['runtime-id']
       sinon.assert.notCalled(storeConfig)
 
       await triggerMicroVmRun(server)
@@ -2212,7 +2233,7 @@ describe('TracerProxy', () => {
 
       sinon.assert.calledOnceWithExactly(storeConfig, capturedConfig)
       assert.notStrictEqual(storedRuntimeId, originalRuntimeId)
-      assert.strictEqual(storedRuntimeId, capturedConfig.tags['runtime-id'])
+      assert.strictEqual(storedRuntimeId, capturedConfig.resource.DD_TAGS['runtime-id'])
     })
   })
 })

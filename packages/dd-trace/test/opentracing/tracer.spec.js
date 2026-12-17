@@ -93,12 +93,15 @@ describe('Tracer', () => {
     }
 
     config = {
-      service: 'service',
+      traceId: {},
+      resource: {
+        DD_SERVICE: 'service',
+        DD_TAGS: {},
+      },
       url: 'http://test:7777',
-      flushInterval: 2000,
+      flush: { DD_TRACE_FLUSH_INTERVAL: 2000 },
       sampleRate: 0.5,
       logger: 'logger',
-      tags: {},
       debug: true,
       experimental: {},
       rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: false },
@@ -332,7 +335,7 @@ describe('Tracer', () => {
     it('should start a span with the system hostname if reportHostname is enabled', () => {
       fields.tags = { foo: 'bar' }
       fields.startTime = 1234567890000000000
-      config.reportHostname = true
+      config.tracing.DD_TRACE_REPORT_HOSTNAME = true
       tracer = new Tracer(config)
       const testSpan = tracer.startSpan('name', fields)
 
@@ -383,7 +386,7 @@ describe('Tracer', () => {
     })
 
     it('should merge default tracer tags with span tags', () => {
-      config.tags = {
+      config.resource.DD_TAGS = {
         foo: 'tracer',
         bar: 'tracer',
       }
@@ -396,7 +399,7 @@ describe('Tracer', () => {
       tracer = new Tracer(config)
       tracer.startSpan('name', fields)
 
-      sinon.assert.calledWith(span.addTags, config.tags)
+      sinon.assert.calledWith(span.addTags, config.resource.DD_TAGS)
       sinon.assert.calledWith(span.addTags, fields.tags)
     })
 
@@ -417,7 +420,7 @@ describe('Tracer', () => {
 
     it('If span is granted a service name that differs from the global service name' +
       'ensure spans `version` tag is undefined.', () => {
-      config.tags = {
+      config.resource.DD_TAGS = {
         foo: 'tracer',
         bar: 'tracer',
       }
@@ -432,7 +435,7 @@ describe('Tracer', () => {
       tracer = new Tracer(config)
       const testSpan = tracer.startSpan('name', fields)
 
-      sinon.assert.calledWith(span.addTags, config.tags)
+      sinon.assert.calledWith(span.addTags, config.resource.DD_TAGS)
       sinon.assert.calledWith(span.addTags, { ...fields.tags, version: undefined })
       sinon.assert.calledWith(Span, tracer, processor, prioritySampler, {
         operationName: 'name',
@@ -448,7 +451,7 @@ describe('Tracer', () => {
     })
 
     it('should start a span with the trace ID generation configuration', () => {
-      config.traceId128BitGenerationEnabled = true
+      config.traceId.DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED = true
       tracer = new Tracer(config)
       const testSpan = tracer.startSpan('name', fields)
 

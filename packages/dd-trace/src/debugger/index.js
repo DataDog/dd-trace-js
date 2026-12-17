@@ -80,7 +80,7 @@ function isStarted () {
 function start (config, rcInstance) {
   if (worker !== null) return
   if (config.DD_AGENTLESS_ENABLED && getDebuggerConfig(config) === undefined) {
-    log.error('[debugger] Invalid DD_SITE for agentless Dynamic Instrumentation: %s', config.site)
+    log.error('[debugger] Invalid DD_SITE for agentless Dynamic Instrumentation: %s', config.agent.DD_SITE)
     return
   }
 
@@ -91,6 +91,7 @@ function start (config, rcInstance) {
   const probeChannel = new MessageChannel()
   const logChannel = new MessageChannel()
   configChannel = new MessageChannel()
+  const budgetChannel = new MessageChannel()
 
   const debuggerGlobals = globalThis[Symbol.for('dd-trace')]
   debuggerGlobals.utilTypes = types
@@ -107,7 +108,9 @@ function start (config, rcInstance) {
   metricsFlushTimer.unref?.()
   dc.subscribe(TELEMETRY_APP_CLOSING_CHANNEL, flushMetrics)
 
-  const probeSamplerBuffer = installProbeSampler(guardrailMetrics, config)
+  const probeSamplerBuffer = installProbeSampler(guardrailMetrics, config, (probeIndex, exhausted) => {
+    budgetChannel.port2.postMessage({ probeIndex, exhausted })
+  })
 
   readProbeFile(config.dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_PROBE_FILE, (probes) => {
     const action = 'apply'
@@ -157,11 +160,12 @@ function start (config, rcInstance) {
           probePort: probeChannel.port1,
           logPort: logChannel.port1,
           configPort: configChannel.port1,
+          budgetPort: budgetChannel.port1,
           probeSamplerBuffer,
           guardrailMetricsBuffer,
           pauseDurationBuffer,
         },
-        transferList: [probeChannel.port1, logChannel.port1, configChannel.port1],
+        transferList: [probeChannel.port1, logChannel.port1, configChannel.port1, budgetChannel.port1],
       }
     )
 
@@ -190,6 +194,8 @@ function start (config, rcInstance) {
     logChannel.port2.unref?.()
     configChannel.port1.unref?.()
     configChannel.port2.unref?.()
+    budgetChannel.port1.unref?.()
+    budgetChannel.port2.unref?.()
   })
 }
 
@@ -240,7 +246,7 @@ function configure (config) {
   if (configChannel === null) return
   const debuggerConfig = getDebuggerConfig(config, inputPath)
   if (debuggerConfig === undefined) {
-    log.error('[debugger] Invalid DD_SITE for agentless Dynamic Instrumentation: %s', config.site)
+    log.error('[debugger] Invalid DD_SITE for agentless Dynamic Instrumentation: %s', config.agent.DD_SITE)
     return
   }
   configureProbeSampler(config)
@@ -342,7 +348,7 @@ function detectDebuggerEndpoint (config, cb) {
 
   log.debug('[debugger] Detecting available debugger endpoints...')
 
-  fetchAgentInfo(/** @type {URL} */ (config.url), (err, agentInfo) => {
+  fetchAgentInfo(/** @type {URL} */ (config.agent.DD_TRACE_AGENT_URL), (err, agentInfo) => {
     if (err) {
       log.warn('[debugger] Failed to query agent %s endpoint, falling back to %s',
         DEBUGGER_INPUT_V2,

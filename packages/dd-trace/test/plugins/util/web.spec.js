@@ -802,8 +802,8 @@ describe('plugins/util/web', () => {
       assert.strictEqual(tags[INSTRUMENTATION_HTTP_RESOURCE], 'HTTP /users/:id')
 
       const prioritySampler = new PrioritySampler('test', {
-        sampleRate: 0,
-        rules: [{ sampleRate: 1, resource: 'HTTP /users/:id' }],
+        DD_TRACE_SAMPLE_RATE: 0,
+        DD_TRACE_SAMPLING_RULES: [{ sampleRate: 1, resource: 'HTTP /users/:id' }],
       })
       prioritySampler.sample(span.context())
       assert.strictEqual(span.context()._sampling.priority, USER_KEEP)
@@ -846,8 +846,8 @@ describe('plugins/util/web', () => {
         assert.strictEqual(tags[INSTRUMENTATION_HTTP_RESOURCE], resource)
 
         const prioritySampler = new PrioritySampler('test', {
-          sampleRate: 0,
-          rules: [{ sampleRate: 1, resource }],
+          DD_TRACE_SAMPLE_RATE: 0,
+          DD_TRACE_SAMPLING_RULES: [{ sampleRate: 1, resource }],
         })
         prioritySampler.sample(span.context())
         assert.strictEqual(span.context()._sampling.priority, USER_KEEP)
@@ -957,6 +957,21 @@ describe('plugins/util/web', () => {
       web.finishAll(web.getContext(req))
 
       assert.strictEqual(tags[USER_AGENT_TAG], 'test')
+    })
+
+    it('tags response headers that hold several values', () => {
+      const httpConfig = web.normalizeConfig({ headers: ['set-cookie', 'x-multi:custom.multi'] })
+      res.getHeader.withArgs('set-cookie').returns(['a=1', 'b=2'])
+      res.getHeader.withArgs('x-multi').returns(['p', 'q'])
+
+      web.startSpan(tracer, httpConfig, req, res, 'test.request')
+      span = web.root(req)
+      tags = span.context().getTags()
+
+      web.finishAll(web.getContext(req))
+
+      assert.strictEqual(tags[`${HTTP_RESPONSE_HEADERS}.set-cookie`], 'a=1,b=2')
+      assert.strictEqual(tags['custom.multi'], 'p,q')
     })
   })
 

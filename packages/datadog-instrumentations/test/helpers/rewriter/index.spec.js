@@ -1864,6 +1864,36 @@ describe('check-require-cache', () => {
     assert.strictEqual(disabled, source)
   })
 
+  it('reports pure targets that end in a line comment without a newline', () => {
+    const filename = resolve(__dirname, 'node_modules', 'test', 'unsupported.js')
+    const source = 'function work () { return true }\nmodule.exports = work\n//# sourceMappingURL=unsupported.js.map'
+    const rewritten = rewriter.rewrite(source, filename, 'commonjs', {
+      moduleName: '@azure/cosmos',
+      filePath: 'unsupported.js',
+      activate: true,
+    })
+    const loads = []
+    const loadChannel = channel('dd-trace:instrumentation:load:orchestrion')
+    const subscriber = message => loads.push(message)
+    loadChannel.subscribe(subscriber)
+
+    try {
+      const mod = new Module(filename, module.parent)
+      mod.filename = filename
+      mod.paths = Module._nodeModulePaths(dirname(filename))
+      mod._compile(rewritten, filename)
+
+      assert.strictEqual(mod.exports(), true)
+      assert.deepStrictEqual(loads, [{
+        moduleName: '@azure/cosmos',
+        result: 'unsupported',
+        version: '0.1',
+      }])
+    } finally {
+      loadChannel.unsubscribe(subscriber)
+    }
+  })
+
   it('does not report pure targets whose version cannot be resolved', () => {
     const directory = mkdtempSync(join(tmpdir(), 'dd-rewriter-missing-version-'))
     const filename = join(directory, 'activation.js')
@@ -1882,34 +1912,37 @@ describe('check-require-cache', () => {
 })
 
 describe('rewriter source-map trailer', () => {
-  const rewriterPath = require.resolve('../../../src/helpers/rewriter')
+  // utils.js builds the trailer that index.js appends.
+  for (const file of ['index.js', 'utils.js']) {
+    const rewriterPath = resolve(__dirname, '../../../src/helpers/rewriter', file)
 
-  it('does not embed a sourceMappingURL comment token in its own source', () => {
-    const source = readFileSync(rewriterPath, 'utf8')
+    it(`does not embed a sourceMappingURL comment token in ${file}`, () => {
+      const source = readFileSync(rewriterPath, 'utf8')
 
-    assert.doesNotMatch(source, /\/\/[#@]\s*sourceMappingURL=/)
-  })
+      assert.doesNotMatch(source, /\/\/[#@]\s*sourceMappingURL=/)
+    })
 
-  it('does not crash source-map-support when formatting a frame in its own file', () => {
-    const sourceMapSupport = require('source-map-support')
-    const originalPrepareStackTrace = Error.prepareStackTrace
-    sourceMapSupport.install({ environment: 'node', handleUncaughtExceptions: false })
+    it(`does not crash source-map-support when formatting a frame in ${file}`, () => {
+      const sourceMapSupport = require('source-map-support')
+      const originalPrepareStackTrace = Error.prepareStackTrace
+      sourceMapSupport.install({ environment: 'node', handleUncaughtExceptions: false })
 
-    try {
-      const boom = vm.runInThisContext(
-        '(function boom () { return new Error("boom") })',
-        { filename: rewriterPath }
-      )
+      try {
+        const boom = vm.runInThisContext(
+          '(function boom () { return new Error("boom") })',
+          { filename: rewriterPath }
+        )
 
-      const { stack } = boom()
+        const { stack } = boom()
 
-      assert.match(stack, /rewriter[/\\]index\.js/)
-    } finally {
-      Error.prepareStackTrace = originalPrepareStackTrace
-      sourceMapSupport.resetRetrieveHandlers()
-      delete require.cache[require.resolve('source-map-support')]
-    }
-  })
+        assert.ok(stack.includes(rewriterPath), stack)
+      } finally {
+        Error.prepareStackTrace = originalPrepareStackTrace
+        sourceMapSupport.resetRetrieveHandlers()
+        delete require.cache[require.resolve('source-map-support')]
+      }
+    })
+  }
 })
 
 describe('rewriter initialization', () => {

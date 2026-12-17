@@ -97,13 +97,12 @@ class ExposuresWriter extends BaseFFEWriter {
    * @param {ExposureRoute} [route] - Caller-supplied route
    */
   constructor (config, route) {
-    route ??= { url: config.url, basePath: EVP_PROXY_PATH_V2 }
+    route ??= { url: config.agent.DD_TRACE_AGENT_URL, basePath: EVP_PROXY_PATH_V2 }
     const headers = route.headers ?? {
       [EVP_SUBDOMAIN_HEADER_NAME]: EVP_EVENT_PLATFORM_SUBDOMAIN,
     }
 
     super({
-      config,
       agentUrl: route.url,
       endpoint: joinEVPProxyPath(route.basePath, EXPOSURES_ENDPOINT),
       payloadSizeLimit: EVP_PAYLOAD_SIZE_LIMIT,
@@ -121,15 +120,15 @@ class ExposuresWriter extends BaseFFEWriter {
 
     /** @type {ExposureContext} */
     const context = {
-      service: config.service,
+      service: config.resource.DD_SERVICE,
     }
 
-    if (config.version !== undefined) {
-      context.version = config.version
+    if (config.resource.DD_VERSION !== undefined) {
+      context.version = config.resource.DD_VERSION
     }
 
-    if (config.env !== undefined) {
-      context.env = config.env
+    if (config.resource.DD_ENV !== undefined) {
+      context.env = config.resource.DD_ENV
     }
 
     this.#context = context

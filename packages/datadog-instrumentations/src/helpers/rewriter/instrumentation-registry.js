@@ -34,6 +34,7 @@ const registry = [
     activate: { setup: () => require('../../claude-agent-sdk') },
     instrumentations: require('./instrumentations/claude-agent-sdk'),
   },
+  { instrumentations: require('./instrumentations/confluentinc-kafka-javascript') },
   {
     activate: { setup: () => require('../../elevenlabs') },
     instrumentations: require('./instrumentations/elevenlabs'),
@@ -65,6 +66,7 @@ const registry = [
     activate: /** @type {ActivationConfig} */ ({ setup: () => require('../../react-router') }),
     instrumentations: require('./instrumentations/react-router'),
   },
+  { instrumentations: require('./instrumentations/router') },
   { instrumentations: require('./instrumentations/vitest') },
   {
     activate: {

@@ -115,8 +115,8 @@ class BaseAwsSdkPlugin extends ClientPlugin {
         this.requestInject(span, request)
       })
 
-      if (this.constructor.isPayloadReporter && this.cloudTaggingConfig.request) {
-        const maxDepth = this.cloudTaggingConfig.maxDepth
+      if (this.constructor.isPayloadReporter && this.cloudTaggingConfig.DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING) {
+        const maxDepth = this.cloudTaggingConfig.DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH
         const requestTags = tagsFromRequest(this.payloadTaggingRules, request.params, { maxDepth })
         span.addTags(requestTags)
       }
@@ -195,6 +195,17 @@ class BaseAwsSdkPlugin extends ClientPlugin {
     })
   }
 
+  /**
+   * @template T
+   * @param {Record<string, unknown> | undefined} store
+   * @param {() => T} fn
+   */
+  withResponseStore (store, fn) {
+    const legacyStorage = storage('legacy')
+    // Node skips restoring the store when run() receives the already-active store.
+    return legacyStorage.run(store === legacyStorage.getStore() ? { ...store } : store, fn)
+  }
+
   requestInject (span, request) {
     // implemented by subclasses, or not
   }
@@ -246,8 +257,8 @@ class BaseAwsSdkPlugin extends ClientPlugin {
       span.addTags(extraTags)
     }
 
-    if (this.constructor.isPayloadReporter && this.cloudTaggingConfig.response) {
-      const maxDepth = this.cloudTaggingConfig.maxDepth
+    if (this.constructor.isPayloadReporter && this.cloudTaggingConfig.DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING) {
+      const maxDepth = this.cloudTaggingConfig.DD_TRACE_CLOUD_PAYLOAD_TAGGING_MAX_DEPTH
       const responseBody = this.extractResponseBody(response)
       const responseTags = tagsFromResponse(this.payloadTaggingRules, responseBody, { maxDepth })
       span.addTags(responseTags)

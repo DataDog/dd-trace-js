@@ -78,7 +78,8 @@ class AIGuardClient {
       'DD-AI-GUARD-SOURCE': 'SDK',
       'DD-AI-GUARD-LANGUAGE': 'nodejs',
     }
-    const endpoint = config.aiguard.DD_AI_GUARD_ENDPOINT || `https://${aiGuardHost(config.site)}/api/v2/ai-guard`
+    const endpoint = config.aiguard.DD_AI_GUARD_ENDPOINT ||
+      `https://${aiGuardHost(config.agent.DD_SITE)}/api/v2/ai-guard`
     this.#evaluateUrl = `${endpoint}/evaluate`
     this.#timeout = config.aiguard.DD_AI_GUARD_TIMEOUT
   }
@@ -87,7 +88,7 @@ class AIGuardClient {
    * Evaluates messages and converts the service response to the internal evaluation contract.
    *
    * @param {import('../../../../index').aiguard.Message[]} messages
-   * @param {{ service: string, env: string }} meta
+   * @param {{ service: string, env?: string }} meta
    * @param {import('../../../../index').aiguard.McpServer[]} [mcpServers] Servers that the MCP tool calls reference.
    * @returns {Promise<NonNullable<ReturnType<typeof parseEvaluationResponse>>>}
    */
@@ -121,7 +122,7 @@ class AIGuardClient {
   #parseResponse (response) {
     if (response.status !== 200) {
       throw new AIGuardClientError(`AI Guard service call failed, status ${response.status}`, {
-        errors: response.body?.errors,
+        errors: /** @type {{ errors?: Array<unknown> }|undefined} */ (response.body)?.errors,
         telemetryType: TAGS.ERROR_TYPE_STATUS,
       })
     }

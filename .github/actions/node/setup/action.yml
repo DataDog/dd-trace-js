@@ -14,7 +14,7 @@ runs:
   steps:
     # Resolve the version from the input alias. Exact patch versions come from
     # packages/dd-trace/test/plugins/versions/package.json, kept up-to-date by
-    # Dependabot. Falls back to the bare major when the file is absent
+    # Renovate. Falls back to the bare major when the file is absent
     # (e.g. sparse checkouts that only include .github/).
     - name: Resolve Node.js version
       id: node-version
@@ -49,7 +49,7 @@ runs:
     # .npmrc auth placeholder when it's set, and since v7.0.0 no longer backstops that
     # placeholder with a dummy NODE_AUTH_TOKEN, so an always-on registry-url broke Yarn
     # Classic (it hard-errors on an unresolved ${NODE_AUTH_TOKEN} env reference in .npmrc).
-    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: ${{ steps.node-version.outputs.version }}
         registry-url: ${{ inputs.registry-url }}

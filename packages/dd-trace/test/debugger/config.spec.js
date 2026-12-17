@@ -47,15 +47,15 @@ describe('getDebuggerConfig', function () {
       commitSHA: COMMIT_SHA,
       debug: tracerConfig.debug,
       dynamicInstrumentation: tracerConfig.dynamicInstrumentation,
-      env: tracerConfig.env,
-      hostname: tracerConfig.hostname,
-      logLevel: tracerConfig.logLevel,
-      port: tracerConfig.port,
+      env: tracerConfig.resource.DD_ENV,
+      hostname: tracerConfig.agent.DD_AGENT_HOST,
+      logLevel: tracerConfig.logging.DD_TRACE_LOG_LEVEL,
+      port: tracerConfig.agent.DD_TRACE_AGENT_PORT,
       repositoryUrl: REPOSITORY_URL,
-      runtimeId: tracerConfig.tags['runtime-id'],
-      service: tracerConfig.service,
-      url: tracerConfig.url.toString(),
-      version: tracerConfig.version,
+      runtimeId: tracerConfig.resource.DD_TAGS['runtime-id'],
+      service: tracerConfig.resource.DD_SERVICE,
+      url: tracerConfig.agent.DD_TRACE_AGENT_URL.toString(),
+      version: tracerConfig.resource.DD_VERSION,
     })
   })
 

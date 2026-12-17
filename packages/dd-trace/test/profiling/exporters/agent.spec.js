@@ -13,18 +13,18 @@ const express = require('express')
 const createMulter = require('multer')
 const upload = createMulter()
 
-const { Profile } = require('../../../../../vendor/dist/pprof-format')
+const { Profile } = require('pprof-format')
 require('../../setup/core')
 const tracer = require('../../../../../init')
 const WallProfiler = require('../../../src/profiling/profilers/wall')
 const SpaceProfiler = require('../../../src/profiling/profilers/space')
+const { encodeProfileAsync } = require('../../../src/profiling/profilers/shared')
 const { assertObjectContains } = require('../../../../../integration-tests/helpers')
 const version = require('../../../../../package.json').version
 const processTags = require('../../../src/process-tags')
 
 const RUNTIME_ID = 'a1b2c3d4-a1b2-a1b2-a1b2-a1b2c3d4e5f6'
 const ENV = 'test-env'
-const HOST = 'test-host'
 const SERVICE = 'test-service'
 const APP_VERSION = '1.2.3'
 
@@ -68,8 +68,12 @@ async function createProfile (periodType) {
 
   await wait(50)
 
-  const profile = profiler.profile(false)
-  return profiler.encode(profile)
+  // Build and encode the pprof profile as the profiler does
+  const captured = /** @type {import('@datadog/pprof').CapturedProfile} */ (profiler.capture(false))
+  const { PprofProfileBuilder } = require('@datadog/pprof')
+  const builder = new PprofProfileBuilder(profiler.pprofBuilderOptions)
+  captured.visit(builder.visitor())
+  return encodeProfileAsync(builder.build())
 }
 
 async function createProfiles () {
@@ -206,13 +210,16 @@ describe('exporters/agent', function () {
 
   function newAgentExporter ({ url, uploadTimeout = 100 }) {
     return new AgentExporter({
-      url,
+      agent: { DD_TRACE_AGENT_URL: url },
       DD_PROFILING_UPLOAD_TIMEOUT: uploadTimeout,
-      env: ENV,
-      service: SERVICE,
-      version: APP_VERSION,
-      hostname: HOST,
-      reportHostname: true,
+      resource: {
+        DD_ENV: ENV,
+        DD_SERVICE: SERVICE,
+        DD_VERSION: APP_VERSION,
+      },
+      tracing: {
+        DD_TRACE_REPORT_HOSTNAME: true,
+      },
     })
   }
 
@@ -387,13 +394,16 @@ describe('exporters/agent', function () {
         { '../../exporters/common/docker': docker, http, '../../log': logStub }
       )
       const exporter = new AgentExporterStubbed({
-        url,
+        agent: { DD_TRACE_AGENT_URL: url },
         DD_PROFILING_UPLOAD_TIMEOUT: 100,
-        env: ENV,
-        service: SERVICE,
-        version: APP_VERSION,
-        hostname: HOST,
-        reportHostname: true,
+        resource: {
+          DD_ENV: ENV,
+          DD_SERVICE: SERVICE,
+          DD_VERSION: APP_VERSION,
+        },
+        tracing: {
+          DD_TRACE_REPORT_HOSTNAME: true,
+        },
       })
       const start = new Date()
       const end = new Date()

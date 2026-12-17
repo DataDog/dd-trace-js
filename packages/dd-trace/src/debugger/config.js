@@ -10,7 +10,7 @@ const getGitMetadata = require('../git_metadata')
 module.exports = function getDebuggerConfig (config, inputPath) {
   const { commitSHA, repositoryUrl } = getGitMetadata(config)
   const agentless = config.DD_AGENTLESS_ENABLED
-  const agentlessUrl = agentless ? createSiteUrl(config.site, 'debugger-intake') : undefined
+  const agentlessUrl = agentless ? createSiteUrl(config.agent.DD_SITE, 'debugger-intake') : undefined
   if (agentless && agentlessUrl === undefined) return
 
   return {
@@ -19,16 +19,16 @@ module.exports = function getDebuggerConfig (config, inputPath) {
     commitSHA,
     debug: config.debug,
     dynamicInstrumentation: config.dynamicInstrumentation,
-    env: config.env,
-    hostname: config.hostname,
-    logLevel: config.logLevel,
-    port: config.port,
+    env: config.resource.DD_ENV,
+    hostname: config.agent.DD_AGENT_HOST,
+    logLevel: config.logging.DD_TRACE_LOG_LEVEL,
+    port: config.agent.DD_TRACE_AGENT_PORT,
     propagateProcessTags: { enabled: config.DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED },
     repositoryUrl,
-    runtimeId: config.tags['runtime-id'],
-    service: config.service,
-    url: agentlessUrl === undefined ? config.url.toString() : agentlessUrl.origin,
-    version: config.version,
+    runtimeId: config.resource.DD_TAGS['runtime-id'],
+    service: config.resource.DD_SERVICE,
+    url: agentlessUrl === undefined ? config.agent.DD_TRACE_AGENT_URL.toString() : agentlessUrl.origin,
+    version: config.resource.DD_VERSION,
     inputPath,
   }
 }

@@ -61,7 +61,8 @@ class FlaggingProvider extends DatadogNodeServerProvider {
     const telemetryHook = hook => enableOptOut ? new EvaluationTelemetryOptOutHook(hook) : hook
 
     if (config.DD_METRICS_OTEL_ENABLED === true) {
-      this.hooks.push(telemetryHook(new EvalMetricsHook(config)))
+      // Per-subject opt-out applies to identifiable telemetry, not the aggregate OTel counter.
+      this.hooks.push(new EvalMetricsHook(config, enableOptOut))
     } else {
       log.debug('Feature Flags: evaluation metrics disabled; set %s=true to enable', 'DD_METRICS_OTEL_ENABLED')
     }
@@ -82,7 +83,9 @@ class FlaggingProvider extends DatadogNodeServerProvider {
 
     this.#initializationTimeoutMs = config.featureFlags.DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS
     log.debug('Feature Flags: %s created (configuration source %s, sdk env=%s, initialization timeout %dms)',
-      this.constructor.name, config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE, config.env ?? 'unset',
+      this.constructor.name,
+      config.featureFlags.DD_FEATURE_FLAGS_CONFIGURATION_SOURCE,
+      config.resource.DD_ENV ?? 'unset',
       this.#initializationTimeoutMs)
 
     if (config.featureFlags?.DD_FLAGGING_EVALUATION_COUNTS_ENABLED !== false) {
@@ -97,7 +100,7 @@ class FlaggingProvider extends DatadogNodeServerProvider {
       log.error('Unable to configure Feature Flagging configuration source', error)
       // log.error prints only with debug logging enabled, so write the diagnostic like the startup logs do.
       // Only an explicit startupLogs=false (option or DD_TRACE_STARTUP_LOGS) hides it: v5 defaults it to false.
-      if (config.startupLogs || config.getOrigin('startupLogs') === 'default') {
+      if (config.logging.DD_TRACE_STARTUP_LOGS || config.getOrigin('logging.DD_TRACE_STARTUP_LOGS') === 'default') {
         warn(`DATADOG TRACER DIAGNOSTIC - Feature Flags: ${error.message}. ${SOURCE_UNAVAILABLE_CONSEQUENCE}`)
       }
     }

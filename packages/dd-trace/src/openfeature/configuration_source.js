@@ -75,8 +75,8 @@ function create (config, applyConfiguration) {
     pollIntervalMs: effectivePollIntervalSeconds * 1000,
     requestTimeoutMs: requestTimeoutSeconds * 1000,
     apiKey: hasCustomEndpoint ? undefined : config.DD_API_KEY,
-    env: config.env,
-    service: usageService(config.service),
+    env: config.resource.DD_ENV,
+    service: usageService(config.resource.DD_SERVICE),
   }, applyConfiguration)
 }
 
@@ -95,10 +95,10 @@ function endpoint (config, configuredBaseUrl) {
   const configured = configuredBaseUrl?.trim()
 
   if (!configured) {
-    const url = createSiteUrl(config.site, 'ufc-server.ff-cdn')
+    const url = createSiteUrl(config.agent.DD_SITE, 'ufc-server.ff-cdn')
     if (url === undefined) throw new Error('Invalid DD_SITE for Feature Flagging agentless configuration')
     url.pathname = DEFAULT_AGENTLESS_PATH
-    if (config.env) url.searchParams.set('dd_env', config.env)
+    if (config.resource.DD_ENV) url.searchParams.set('dd_env', config.resource.DD_ENV)
     return url
   }
 

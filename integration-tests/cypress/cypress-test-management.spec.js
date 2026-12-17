@@ -780,7 +780,19 @@ moduleTypes.forEach(({
           receiver.setSettings({ test_management: { enabled: true } })
 
           await runDisableAndQuarantineTest(true)
+          assert.deepStrictEqual(receiver.getTestManagementRequestModules(), ['cypress'])
         })
+
+        quarantineSessionStatusIt(
+          'does not run later root afterEach hooks when disabling a test in beforeEach',
+          async () => {
+            receiver.setSettings({ test_management: { enabled: true } })
+
+            await runDisableAndQuarantineTest(true, {
+              CYPRESS_PAIRED_AFTER_EACH_REQUIRES_BEFORE_EACH: '1',
+            })
+          }
+        )
 
         it('does not disable or quarantine tests if test management is not enabled', async () => {
           receiver.setSettings({ test_management: { enabled: false } })

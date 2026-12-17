@@ -37,7 +37,7 @@ function getAgentlessReceiverEnvironment (config) {
     throw new Error('DD_API_KEY is required for agentless crash tracking')
   }
 
-  const site = config.site.toLowerCase()
+  const site = config.agent.DD_SITE.toLowerCase()
   const telemetryUrl = getAgentlessTelemetryUrl(site).origin
 
   const environment = /** @type {Array<[string, string]>} */ ([
@@ -119,7 +119,7 @@ class Crashtracker {
   #getConfig (config) {
     let endpoint = null
     if (!config.DD_AGENTLESS_ENABLED) {
-      const url = config.url
+      const url = config.agent.DD_TRACE_AGENT_URL
       endpoint = {
         // TODO: Use the string directly when deserialization is fixed.
         url: {
@@ -153,7 +153,7 @@ class Crashtracker {
   }
 
   #getMetadata (config) {
-    const tags = Object.keys(config.tags).map(key => `${key}:${config.tags[key]}`)
+    const tags = Object.keys(config.resource.DD_TAGS).map(key => `${key}:${config.resource.DD_TAGS[key]}`)
 
     // Add process tags to the tags array
     for (const [key, value] of processTags.tags) {

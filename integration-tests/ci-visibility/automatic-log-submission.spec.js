@@ -417,10 +417,23 @@ describe('test optimization automatic log submission', () => {
           waitingTestResponse?.()
         })
       })
+      let logsServerClosed = false
+      const closeLogsServer = async () => {
+        if (logsServerClosed) return
+        logsServerClosed = true
+        firstLogResponse?.()
+        waitingTestResponse?.()
+        if (!logsServer.listening) return
+        await new Promise(resolve => {
+          logsServer.close(resolve)
+          logsServer.closeAllConnections?.()
+        })
+      }
       await new Promise((resolve, reject) => {
         logsServer.once('error', reject)
         logsServer.listen(0, resolve)
       })
+      run.onCleanup(closeLogsServer)
 
       try {
         const { port } = logsServer.address()
@@ -451,9 +464,7 @@ describe('test optimization automatic log submission', () => {
           once(childProcess.stderr, 'end'),
         ])
       } finally {
-        firstLogResponse?.()
-        waitingTestResponse?.()
-        await new Promise(resolve => logsServer.close(resolve))
+        await closeLogsServer()
       }
 
       assert.equal(childProcess.exitCode, 0, testOutput)

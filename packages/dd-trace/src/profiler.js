@@ -3,6 +3,7 @@
 const dc = require('dc-polyfill')
 
 const log = require('./log')
+const telemetry = require('./telemetry')
 
 const configUpdateChannel = dc.channel('datadog:config:update')
 
@@ -35,14 +36,32 @@ let deferredConfig
 // The profiler is stopping to apply new settings, not to stay disabled.
 let restartPending = false
 
+let runningStateReportScheduled = false
+
+let preloadAttempted = false
+
 function getProfilingModule () {
   if (profilingModule === undefined) {
     profilingModule = require('./profiling')
     // The profiling layer never restarts itself; it only reports that a shutdown export has
     // settled, which is when a configuration deferred during that window gets its decision.
     profilingModule.profiler.on('stopped', applyDeferredConfig)
+    profilingModule.profiler.on('enabledChanged', scheduleRunningStateReport)
   }
   return profilingModule
+}
+
+// Telemetry gets the outcome of each decision rather than every step, so that a restart for new
+// settings, which stops the profiler before starting it again, doesn't report it as stopped.
+function scheduleRunningStateReport () {
+  if (runningStateReportScheduled) return
+  runningStateReportScheduled = true
+  queueMicrotask(reportRunningState)
+}
+
+function reportRunningState () {
+  runningStateReportScheduled = false
+  telemetry.updateProfilerEnabled(isStarted() || restartPending)
 }
 
 // The profiling engine can stop itself (e.g. a collection error) without going through stop(), so
@@ -98,6 +117,10 @@ function start (config) {
       error
     )
     return false
+  } finally {
+    // A start that fails before the profiler runs (e.g. its native binding doesn't load) announces
+    // no change, yet telemetry may still assume the profiler runs because DD_PROFILING_ENABLED=true.
+    scheduleRunningStateReport()
   }
 }
 
@@ -105,7 +128,11 @@ function stop () {
   // An explicit stop is the latest desired state, so it retracts a configuration still waiting
   // for an in-flight shutdown to settle.
   deferredConfig = undefined
-  restartPending = false
+  if (restartPending) {
+    // The profiling layer is already stopped, so only this retraction changes the reported state.
+    restartPending = false
+    scheduleRunningStateReport()
+  }
 
   // A stop command for a profiler that has never been loaded is already satisfied.
   if (profilingModule === undefined) return
@@ -176,6 +203,28 @@ function applyDeferredConfig () {
   const restarting = restartPending
   restartPending = false
   applyConfig(config, restarting)
+  // The deferred configuration may leave the profiler stopped without it changing state.
+  if (restarting) scheduleRunningStateReport()
+}
+
+/**
+ * Loads the profiler's code, native binding included, without starting it, so that a later remote enablement adds
+ * as little as possible to the process's memory then.
+ */
+function preload () {
+  // A native binding that fails to load won't load later in the process either, so only the first
+  // DD_PROFILING_ENABLED=ready configuration tries, and logs a failure.
+  if (preloadAttempted) return
+  preloadAttempted = true
+  try {
+    getProfilingModule()
+    require('@datadog/pprof')
+  } catch (error) {
+    log.error(
+      'Error loading profiler. For troubleshooting tips, see <https://dtdg.co/nodejs-profiler-troubleshooting>',
+      error
+    )
+  }
 }
 
 /**
@@ -194,9 +243,10 @@ function applyConfig (config, restarting = false) {
     } else {
       start(config)
     }
-  } else if (enabled === 'false') {
+  } else if (enabled === 'false' || enabled === 'ready') {
     disableSSIHeuristics()
     stop()
+    if (enabled === 'ready') preload()
   } else if (enabled === 'auto') {
     // A running or restarting profiler has already passed the start decision; don't
     // re-run SSI heuristics on config updates.

@@ -61,13 +61,17 @@ const LLMObsTagger = require('./tagger')
 class LLMObservabilitySpan {
   /**
    * @param {string} kind span kind
+   * @param {string} [intent]
    */
-  constructor (kind) {
+  constructor (kind, intent) {
     this.input = []
     this.output = []
 
     /** @type {string} */
     this.kind = kind
+
+    /** @type {string | undefined} */
+    this.intent = intent
 
     this._tags = {}
   }
@@ -251,8 +255,6 @@ class LLMObsSpanProcessor {
       this.#addObject(mlObsTags[TOOL_DEFINITIONS], meta.tool_definitions)
     }
 
-    if (mlObsTags[INTENT]) meta.intent = mlObsTags[INTENT]
-
     // Surface the agent attribution resolved at registration, but only on spans that actually
     // have an agent ancestor. The id is always present in that case; the name may be missing when
     // it arrived id-only over distributed propagation (older/unsafe upstream). Emit the name as
@@ -267,7 +269,7 @@ class LLMObsSpanProcessor {
       }
     }
 
-    const llmObsSpan = new LLMObservabilitySpan(spanKind)
+    const llmObsSpan = new LLMObservabilitySpan(spanKind, mlObsTags[INTENT])
     const isExperiment = spanKind === 'experiment'
     const hasExperimentInput = isExperiment && Object.hasOwn(mlObsTags, EXPERIMENT_INPUT)
     const hasExperimentOutput = isExperiment && Object.hasOwn(mlObsTags, EXPERIMENT_OUTPUT)
@@ -321,6 +323,9 @@ class LLMObsSpanProcessor {
 
     const processedSpan = this.#runProcessor(llmObsSpan)
     if (processedSpan === undefined) return null
+
+    const { intent } = processedSpan
+    if (typeof intent === 'string' && intent) meta.intent = intent
 
     if (isExperiment) {
       const [processedInput] = processedSpan.input
@@ -583,9 +588,9 @@ class LLMObsSpanProcessor {
   #getTags (span, mlApp, sessionId, error) {
     let tags = {
       ...this.#config.parsedDdTags,
-      version: this.#config.version,
-      env: this.#config.env,
-      service: this.#config.service,
+      version: this.#config.resource.DD_VERSION,
+      env: this.#config.resource.DD_ENV,
+      service: this.#config.resource.DD_SERVICE,
       source: 'integration',
       ml_app: mlApp,
       'ddtrace.version': tracerVersion,
