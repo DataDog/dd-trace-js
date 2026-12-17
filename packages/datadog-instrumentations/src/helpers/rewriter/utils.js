@@ -1,8 +1,13 @@
 'use strict'
 
+/* eslint n/no-unsupported-features/node-builtins: ['error', {
+  ignores: ['process.features.require_module']
+}] */
+
 const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { compileFunction } = require('node:vm')
 
 /**
  * @typedef {object} InstrumentationMatcher
@@ -26,6 +31,28 @@ const SOURCE_MAP_PREFIX = '//# sourceMapping' + 'URL=data:application/json;base6
 // A required ESM file can also reach _compile, and async hooks run in a separate
 // thread. Keep the rewrite marker with the source rather than in a URL cache.
 const ESM_REWRITE_MARKER = '\n/* dd-trace:orchestrion-rewritten */\n'
+const COMMONJS_WRAPPER_PARAMETERS = ['exports', 'require', 'module', '__filename', '__dirname']
+
+/**
+ * require() gives untyped `.js` files no format, and Node.js loads them as ESM when they don't compile as CommonJS.
+ *
+ * @param {string|undefined} format
+ * @param {import('node:module').ModuleSource} content
+ */
+function getModuleType (format, content) {
+  if (format === 'module') return 'esm'
+  // Without require(esm), Node.js can't load such a file as ESM anyway.
+  if (format !== undefined || !('require_module' in process.features) || !process.features.require_module) return 'cjs'
+
+  try {
+    compileFunction(getSourceText(content), COMMONJS_WRAPPER_PARAMETERS)
+  } catch (error) {
+    if (error instanceof SyntaxError) return 'esm'
+    throw error
+  }
+
+  return 'cjs'
+}
 
 /**
  * @param {Transformer} transformer
@@ -156,6 +183,7 @@ module.exports = {
   ESM_REWRITE_MARKER,
   appendPublish,
   getDcPolyfillSpecifier,
+  getModuleType,
   getSourceText,
   getVersion,
   inlineSourceMap,
