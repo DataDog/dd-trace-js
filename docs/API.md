@@ -13,6 +13,14 @@ specific integrations. It accepts a comma-separated list of names: `anthropic`, 
 Names are case-sensitive; surrounding whitespace and empty entries are ignored. Unknown names have no effect.
 When unset or empty, all supported integrations are evaluated when AI Guard is enabled.
 
+```bash
+DD_AI_GUARD_ENABLED=true DD_AI_GUARD_DISABLED_INTEGRATIONS=anthropic,openai node app.js
+```
+
+APM spans, LLMObs traces, other AI Guard integrations, and manual `tracer.aiguard.evaluate()` calls remain enabled.
+Setting `DD_AI_GUARD_ENABLED=false` disables AI Guard entirely, regardless of this list.
+AI Guard is disabled by default and requires its API and application keys when enabled.
+
 Unless `DD_AI_GUARD_MCP_ENABLED` is `false`, the `openai` integration also identifies the MCP servers of the tool calls
 it evaluates: the provider-managed servers of the model request, and the client-managed servers whose tools
 `@modelcontextprotocol/sdk` 1.27.1 or later and `@modelcontextprotocol/client` 2 or later clients list. It also
@@ -22,14 +30,6 @@ the command or URL is not sent. The `anthropic` integration identifies the clien
 custom tools that have the input schema that such a client listed, or that the `@anthropic-ai/sdk` 0.72.0 or later
 `mcpTool` and `mcpTools` helpers made from it. AI Guard does not evaluate MCP tool calls on its own: a tool call that
 the application makes directly with `Client.callTool` is not evaluated.
-
-```bash
-DD_AI_GUARD_ENABLED=true DD_AI_GUARD_DISABLED_INTEGRATIONS=anthropic,openai node app.js
-```
-
-APM spans, LLMObs traces, other AI Guard integrations, and manual `tracer.aiguard.evaluate()` calls remain enabled.
-Setting `DD_AI_GUARD_ENABLED=false` disables AI Guard entirely, regardless of this list.
-AI Guard is disabled by default and requires its API and application keys when enabled.
 
 <h2 id="agentless-mode">Agentless mode</h2>
 
