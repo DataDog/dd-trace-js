@@ -7,10 +7,8 @@ const { Capture, copyLegacyStore, getCapture, getStoreView, unwrapLegacyScope } 
 /**
  * `AsyncLocalStorage` with a handle for reading a store from an earlier scope.
  *
- * Under AsyncContextFrame — Node's default ALS backend on every release that
- * ships it — the active value lives in the context frame and is never written
- * to the async resource, so the store is held directly and the handle is the
- * store. Pre-ACF `async_hooks` instead pinned the value onto the resource
+ * Under AsyncContextFrame the active value lives in the context frame, so the
+ * handle is the store. The `async_hooks` backend attaches the value to the resource
  * object, where it was visible to logging and retained with the resource
  * graph. On those runtimes an opaque handle keeps the value private.
  *
@@ -39,35 +37,35 @@ class DatadogStorage extends AsyncLocalStorage {
   }
 }
 
-// Only the async_hooks backend enables resource propagation per storage.
-// Older tracers can install _propagate on the frame backend as well.
-// @ts-expect-error Node does not declare the async_hooks enable hook.
-const isACFActive = typeof AsyncLocalStorage.prototype._enable !== 'function'
-
 const superEnterWith = AsyncLocalStorage.prototype.enterWith
 
-if (!isACFActive) {
-  const superGetStore = AsyncLocalStorage.prototype.getStore
-  // @ts-expect-error Node calls this undocumented AsyncLocalStorage hook.
-  const superPropagate = AsyncLocalStorage.prototype._propagate
+function getStoreHandleClass () {
+  const { NODE_MAJOR, NODE_MINOR } = require('../../../version')
+  // Node 16.4 added private brand checks. Older guardrail runtimes must still parse this module.
+  if (NODE_MAJOR > 16 || (NODE_MAJOR === 16 && NODE_MINOR >= 4)) {
+    return require('./store-handle')
+  }
 
-  // ALS attaches this handle to the async resource. Loggers can inspect the noop
-  // flag without traversing the store and its request or span.
-  class StoreHandle {
-    #store
-    noop
-
+  const stores = new WeakMap()
+  return class StoreHandle {
     /** @param {Store<unknown> | undefined} store */
     constructor (store) {
-      this.#store = store
+      stores.set(this, store)
       this.noop = store?.noop
     }
 
     /** @param {object | undefined} handle */
     static resolve (handle) {
-      return handle !== null && typeof handle === 'object' && #store in handle ? handle.#store : undefined
+      return stores.get(handle)
     }
   }
+}
+
+function patchAsyncHooksStorage () {
+  const StoreHandle = getStoreHandleClass()
+  const superGetStore = AsyncLocalStorage.prototype.getStore
+  // @ts-expect-error Node calls this undocumented AsyncLocalStorage hook.
+  const superPropagate = AsyncLocalStorage.prototype._propagate
 
   /**
    * Node can omit the trigger resource while the inspector is paused. Guard
@@ -164,6 +162,20 @@ class LegacyStorage extends DatadogStorage {
   }
 }
 
+/**
+ * For convenience, we use the `storage` function as a registry of namespaces
+ * corresponding to DatadogStorage instances. This lets us have separate
+ * storages for separate purposes.
+ * @type {Record<string, DatadogStorage>}
+ */
+const storages = Object.create(null)
+storages.legacy = new LegacyStorage()
+
+// Node attaches a unique store symbol to each async_hooks storage. Bun exposes
+// the propagation hooks but keeps the store in its native frame.
+// @ts-expect-error Node does not declare the async_hooks resource key.
+const isACFActive = typeof storages.legacy.kResourceStore !== 'symbol'
+
 if (isACFActive) {
   // Keep the raw activation and publish both transitions through enterWith().
   // Native run() can read the flat view or restore a frame without calling enterWith().
@@ -189,15 +201,9 @@ if (isACFActive) {
       this.enterWith(prior)
     }
   }
+} else {
+  patchAsyncHooksStorage()
 }
-
-/**
- * For convenience, we use the `storage` function as a registry of namespaces
- * corresponding to DatadogStorage instances. This lets us have separate
- * storages for separate purposes.
- * @type {Record<string, DatadogStorage>}
- */
-const storages = Object.create(null)
 
 /**
  * @overload
@@ -212,7 +218,7 @@ const storages = Object.create(null)
 /** @param {string} namespace */
 function storage (namespace) {
   if (!storages[namespace]) {
-    storages[namespace] = namespace === 'legacy' ? new LegacyStorage() : new DatadogStorage()
+    storages[namespace] = new DatadogStorage()
   }
   return storages[namespace]
 }
