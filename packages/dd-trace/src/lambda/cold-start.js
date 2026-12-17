@@ -14,6 +14,8 @@ const legacyCollectorPath = /[/\\]datadog-lambda-js[/\\](?:dist[/\\])?runtime[/\
  * @property {RequireNode[]} children
  */
 
+// The shim calls this before loading the handler; native wrapping calls it once it owns completion.
+// Merely initializing the tracer must not start a tree with no invocation lifecycle to drain it.
 function initialize () {
   // Configuration is not initialized yet; retain the shim's early, true-only environment gate.
   // Disabled instrumentation hooks no handler and loads no plugin, so nothing would drain the tree.

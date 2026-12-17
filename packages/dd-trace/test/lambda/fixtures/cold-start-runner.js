@@ -13,6 +13,8 @@ const dc = require('dc-polyfill')
 const start = dc.channel('dd-trace:moduleLoadStart')
 const end = dc.channel('dd-trace:moduleLoadEnd')
 const before = { start: start.hasSubscribers, end: end.hasSubscribers }
+const capture = require('../../../src/lambda/cold-start')
+capture.initialize()
 const tracer = require('../../../../..').init({
   startupLogs: false,
   runtimeMetrics: false,
@@ -20,8 +22,6 @@ const tracer = require('../../../../..').init({
   flushInterval: 0,
   experimental: { exporter: 'log' },
 })
-const capture = require('../../../src/lambda/cold-start')
-capture.initialize()
 capture.initialize()
 const subscribed = { start: start.hasSubscribers, end: end.hasSubscribers }
 if (config.inactive) {

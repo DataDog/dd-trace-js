@@ -24,10 +24,10 @@ if (!global._ddtrace) {
     }
   })
 
-  // Cold start capture must subscribe before tracer modules load; elsewhere, load none of it.
+  // Record sandbox initialization time without subscribing until a Lambda lifecycle requests capture.
   const { getEnvironmentVariable } = require('./config/helper')
   if (getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME') !== undefined) {
-    require('./lambda/cold-start').initialize()
+    require('./lambda/cold-start')
   }
 
   const TracerProxy = require('.')

@@ -146,6 +146,7 @@ describe('Lambda cold-start startup and lifecycle', () => {
 
   it('completes requires that follow an import reported without a load end', () => {
     const result = spawnSync(process.execPath, [
+      '--require', path.join(__dirname, 'fixtures/cold-start-preload.js'),
       '--import', path.join(__dirname, '../../../../initialize.mjs'),
       path.join(__dirname, 'fixtures/cold-start-esm.mjs'),
     ], { env: getEnv({ DD_TRACE_STARTUP_LOGS: 'false' }), encoding: 'utf8', timeout: 5000 })

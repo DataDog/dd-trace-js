@@ -12,7 +12,6 @@ module.exports = function initialize () {
   if (initialized || getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME') === undefined ||
     isInstrumentationDisabled()) return
 
-  require('./cold-start').initialize()
   registerHooks()
   initialized = true
 
