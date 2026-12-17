@@ -59,6 +59,39 @@ function isError (value) {
   return Boolean(value?.message || value instanceof Error)
 }
 
+const BUILT_IN_ERROR_NAMES = new Set([
+  'AggregateError',
+  'Error',
+  'EvalError',
+  'RangeError',
+  'ReferenceError',
+  'SuppressedError',
+  'SyntaxError',
+  'TypeError',
+  'URIError',
+])
+
+/**
+ * Returns the value for the `error.type` tag. An explicit `name` wins. A subclass that inherits its `name` from a
+ * built-in error (`class InvalidInputError extends Error {}`) reports its constructor name instead of `Error`.
+ *
+ * @param {unknown} error
+ */
+function getErrorType (error) {
+  if (error === null || (typeof error !== 'object' && typeof error !== 'function')) return
+  if (Object.hasOwn(error, 'name')) return error.name
+  let prototype = Object.getPrototypeOf(error)
+  while (prototype && !Object.hasOwn(prototype, 'name')) {
+    prototype = Object.getPrototypeOf(prototype)
+  }
+  if (!prototype) {
+    const name = error.constructor?.name
+    return name === 'Object' ? undefined : name
+  }
+  const isBuiltIn = Object.hasOwn(prototype, 'constructor') && BUILT_IN_ERROR_NAMES.has(prototype.constructor?.name)
+  return (isBuiltIn && error.constructor?.name) || error.name
+}
+
 // Matches a glob pattern to a given subject string
 function globMatch (pattern, subject) {
   if (typeof pattern === 'string') pattern = pattern.toLowerCase()
@@ -231,6 +264,7 @@ module.exports = {
   isTrue,
   isFalse,
   isError,
+  getErrorType,
   globMatch,
   getSegment,
   stripQueryAndFragment,

@@ -12,6 +12,7 @@ const {
   ERROR_TYPE,
   ERROR_STACK,
 } = require('../constants')
+const { getErrorType } = require('../util')
 const {
   SPAN_KIND,
   MODEL_NAME,
@@ -308,7 +309,7 @@ class LLMObsSpanProcessor {
     const error = spanTags.error || spanTags[ERROR_TYPE]
     if (error) {
       meta[ERROR_MESSAGE] = spanTags[ERROR_MESSAGE] || error.message || error.code
-      meta[ERROR_TYPE] = spanTags[ERROR_TYPE] || error.name
+      meta[ERROR_TYPE] = spanTags[ERROR_TYPE] || getErrorType(error)
       meta[ERROR_STACK] = spanTags[ERROR_STACK] || error.stack
     }
 
@@ -598,7 +599,7 @@ class LLMObsSpanProcessor {
       language: 'javascript',
     }
 
-    const errType = span.context().getTag(ERROR_TYPE) || error?.name
+    const errType = span.context().getTag(ERROR_TYPE) || getErrorType(error)
     if (errType) tags.error_type = errType
 
     if (sessionId) tags.session_id = sessionId
