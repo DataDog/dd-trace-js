@@ -815,6 +815,21 @@ describe('spanFormat', () => {
         assert.strictEqual(formatError(error)[ERROR_TYPE], 'Error')
       })
 
+      it('should keep a prototype name on a subclass named like a built-in', () => {
+        class TypeError extends Error {}
+        TypeError.prototype.name = 'PublicError'
+        class CancelledError extends TypeError {}
+
+        assert.strictEqual(formatError(new TypeError('boom'))[ERROR_TYPE], 'PublicError')
+        assert.strictEqual(formatError(new CancelledError('boom'))[ERROR_TYPE], 'PublicError')
+      })
+
+      it('should not report a type for an error-like value with an anonymous constructor', () => {
+        const meta = formatError(new (class { constructor () { this.message = 'boom' } })())
+
+        assert.ok(!(ERROR_TYPE in meta))
+      })
+
       it('should use the constructor name of an error-like value without a name', () => {
         class ServiceFailure {
           constructor () {

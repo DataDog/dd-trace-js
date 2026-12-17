@@ -90,9 +90,11 @@ function getErrorType (error) {
   }
   if (!prototype) {
     const name = error.constructor?.name
-    return name === 'Object' ? undefined : name
+    return name && name !== 'Object' ? name : undefined
   }
-  const isBuiltIn = Object.hasOwn(prototype, 'constructor') && BUILT_IN_ERROR_NAMES.has(prototype.constructor?.name)
+  // A native error prototype owns `message` in every realm; a user class merely named like a
+  // built-in does not, and keeps its explicit prototype name.
+  const isBuiltIn = Object.hasOwn(prototype, 'message') && BUILT_IN_ERROR_NAMES.has(prototype.constructor?.name)
   return (isBuiltIn && error.constructor?.name) || error.name
 }
 
