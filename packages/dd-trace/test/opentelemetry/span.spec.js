@@ -567,6 +567,18 @@ describe('OTel Span', () => {
     assert.strictEqual(formatted.meta['error.message'], 'foobar')
   })
 
+  it('should record a string exception', () => {
+    const span = makeSpan('name')
+
+    span.recordException('boom')
+
+    const tags = span._ddSpan.context().getTags()
+    assert.strictEqual(tags[ERROR_FULL_SERIALIZED], "'boom'")
+    assert.strictEqual(tags[IGNORE_OTEL_ERROR], true)
+    assert.ok(!(ERROR_TYPE in tags))
+    assert.strictEqual(span._ddSpan._events.length, 1)
+  })
+
   it('should record exception without passing in time', () => {
     const stub = sinon.stub(performance, 'now').returns(60000)
     const span = makeSpan('name')

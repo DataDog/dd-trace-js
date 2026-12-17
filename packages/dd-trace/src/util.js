@@ -210,8 +210,8 @@ function addErrorTagsToSpan (span, error) {
   if (isError(error)) {
     // TODO: Do not create a new object here, just add the properties to the span
     span.addTags(addErrorProperties({}, error))
-  } else {
-    span.addTag(ERROR_FULL_SERIALIZED, inspect(error))
+  } else if (error != null) {
+    span.setTag(ERROR_FULL_SERIALIZED, inspect(error))
   }
 }
 
