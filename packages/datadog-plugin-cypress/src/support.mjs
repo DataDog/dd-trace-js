@@ -600,6 +600,7 @@ export default function initializeBrowserSupport () {
       testAnnotations.push({
         testId: test.id,
         testName: test.fullTitle(),
+        pending: test.isPending && test.isPending() || undefined,
         mustFail: annotations.mustFail,
         noAutoRetry: annotations.noAutoRetry,
       })
@@ -1151,6 +1152,7 @@ export default function initializeBrowserSupport () {
         }
         if (shouldSkip) {
           // Test Optimization requested this runtime skip through the Cypress support hook.
+          currentTest._ddSkippedInBeforeEach = true
           this.skip()
         }
         if (rumCookiePromise) {
@@ -1234,7 +1236,7 @@ export default function initializeBrowserSupport () {
 
     afterEach(function () {
       const currentTest = Cypress.mocha.getRunner().suite.ctx.currentTest
-      if (currentTest._ddShouldDiscard) {
+      if (currentTest._ddShouldDiscard || currentTest._ddSkippedInBeforeEach) {
         return
       }
       const testName = currentTest.fullTitle()
@@ -1338,6 +1340,55 @@ export default function initializeBrowserSupport () {
         })
       }
     })
+
+    const rootSuite = Cypress.mocha.getRootSuite()
+    // Cypress 6 uses a browser without Array.prototype.at.
+    const ddAfterEachHook = Array.isArray(rootSuite._afterEach)
+      // eslint-disable-next-line unicorn/prefer-at
+      ? rootSuite._afterEach[rootSuite._afterEach.length - 1]
+      : undefined
+    const runner = Cypress.mocha.getRunner()
+    const oldHook = runner && runner.hook
+    if (typeof oldHook === 'function') {
+      // Mocha still runs all root afterEach hooks when a root beforeEach calls this.skip().
+      // Skipping Datadog's afterEach and any later root afterEach hooks avoids tearing down
+      // state whose paired beforeEach never ran (which can hang Cypress if an afterEach throws).
+      runner.hook = function (name, fn) {
+        const suite = this.suite
+        const test = this.test
+        if (
+          name === 'afterEach' &&
+          suite === Cypress.mocha.getRootSuite() &&
+          test &&
+          test._ddSkippedInBeforeEach &&
+          Array.isArray(suite._afterEach)
+        ) {
+          delete test._ddSkippedInBeforeEach
+          const ddAfterEachIndex = ddAfterEachHook ? suite._afterEach.indexOf(ddAfterEachHook) : -1
+          if (ddAfterEachIndex >= 0) {
+            const originalAfterEach = suite._afterEach
+            let restored = false
+            const restoreAfterEach = () => {
+              if (!restored) {
+                restored = true
+                suite._afterEach = originalAfterEach
+              }
+            }
+            suite._afterEach = originalAfterEach.slice(0, ddAfterEachIndex)
+            try {
+              return oldHook.call(this, name, function () {
+                restoreAfterEach()
+                return fn.apply(this, arguments)
+              })
+            } catch (err) {
+              restoreAfterEach()
+              throw err
+            }
+          }
+        }
+        return oldHook.apply(this, arguments)
+      }
+    }
   }
 
   const supportRoot = Cypress.mocha.getRootSuite()
