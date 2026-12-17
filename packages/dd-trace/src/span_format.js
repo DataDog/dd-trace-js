@@ -371,7 +371,7 @@ function extractError (formattedSpan, error) {
     for (const [key, value] of Object.entries(errorTags)) {
       writeErrorMeta(meta, key, value)
     }
-  } else {
+  } else if (error !== true && error !== 1) {
     writeErrorMeta(meta, ERROR_FULL_SERIALIZED, inspect(error))
   }
 }
