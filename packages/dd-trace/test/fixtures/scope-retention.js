@@ -39,6 +39,8 @@ if (scenario === 'capture') {
   checkMiddlewareRetention()
 } else if (scenario === 'plugin-enter' || scenario === 'plugin-bind') {
   checkPluginRetention(scenario === 'plugin-bind')
+} else if (scenario === 'fetch') {
+  checkFetchRetention()
 } else if (scenario === 'http' || scenario === 'http-metadata') {
   checkHttpClientRetention(scenario === 'http-metadata')
 } else if (scenario === 'http2' || scenario === 'http2-metadata') {
@@ -170,6 +172,62 @@ async function checkMiddlewareRetention () {
     await new Promise(resolve => setImmediate(resolve))
     assertCollectedSpans(sampled)
   } finally {
+    resource?.emitDestroy()
+    server.close()
+  }
+}
+
+async function checkFetchRetention () {
+  tracer.use('fetch')
+  const http = require('node:http')
+  const { channel } = require('dc-polyfill')
+  const create = channel('undici:request:create')
+  const sampled = new Map()
+  const spanIds = new Set()
+  let resource
+  let leafId
+  let traceId
+  let requests = 0
+  const server = http.createServer((_req, res) => res.end('ok'))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = /** @type {import('node:net').AddressInfo} */ (server.address())
+  const url = `http://127.0.0.1:${address.port}/`
+
+  // A dispatcher can schedule the next request while its fetch span is active.
+  function onCreate () {
+    const active = scope.active()
+    if (!active) {
+      return
+    }
+    if (++requests === 3 || requests === 5 || requests === 7) {
+      sampled.set(requests, new WeakRef(active))
+    }
+    const context = active.context()
+    traceId ??= context.toTraceId()
+    leafId = context.toSpanId()
+    spanIds.add(leafId)
+    resource = new AsyncResource('next fetch')
+  }
+
+  create.subscribe(onCreate)
+  try {
+    for (let i = 0; i < 10; i++) {
+      const previous = resource
+      const response = await (previous ? previous.runInAsyncScope(fetch, globalThis, url) : fetch(url))
+      await response.text()
+      previous?.emitDestroy()
+      assert.strictEqual(response.status, 200)
+      assert.strictEqual(requests, i + 1)
+      assert.strictEqual(spanIds.size, requests)
+      assert.strictEqual(resource.runInAsyncScope(() => scope.active().context().toTraceId()), traceId)
+    }
+    assert.strictEqual(sampled.size, 3)
+    assert.strictEqual(resource.runInAsyncScope(() => scope.active().context().toSpanId()), leafId)
+    await new Promise(resolve => setImmediate(resolve))
+    assertCollectedSpans(sampled)
+  } finally {
+    create.unsubscribe(onCreate)
     resource?.emitDestroy()
     server.close()
   }

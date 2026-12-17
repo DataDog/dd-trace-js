@@ -32,11 +32,9 @@ class HttpClientPlugin extends ClientPlugin {
   static id = 'http'
   static prefix = 'apm:http:client:request'
 
-  bindStart (message) {
+  bindStart (message, skipUndici = false) {
     const { args, http = {} } = message
-    // Fetch and Undici write metadata directly to the returned store.
-    const managed = this.constructor === HttpClientPlugin
-    const store = managed ? legacyStorage.getActivation() : legacyStorage.getStore()
+    const store = legacyStorage.getActivation()
     const options = args.options
     const agent = options.agent || options._defaultAgent || http.globalAgent || {}
     const protocol = options.protocol || agent.protocol || 'http:'
@@ -109,22 +107,23 @@ class HttpClientPlugin extends ClientPlugin {
         allowed &&
         !isAwsSdkRequest(store?.span, options.headers['amz-sdk-invocation-id'])
       ) {
-        const metadata = managed ? getLegacyMetadata(store) : store
+        const metadata = getLegacyMetadata(store)
         dataStreamsContext = setHttpClientCheckpoint(this.tracer, span, metadata?.dataStreamsContext, options.headers)
       }
     }
 
     message.span = span
     message.parentStore = store
-    if (managed) {
+    if (skipUndici) {
+      message.currentStore = forkLegacyMetadata(store, 'skipUndici', true, span)
+      if (dataStreamsContext) {
+        getLegacyMetadata(message.currentStore).dataStreamsContext = dataStreamsContext
+      }
+    } else {
       message.currentStore = dataStreamsContext
         ? forkLegacyMetadata(store, 'dataStreamsContext', dataStreamsContext, span)
         : createLegacyScope(store, span)
-    } else {
-      message.currentStore = { ...store, span }
-      if (dataStreamsContext) message.currentStore.dataStreamsContext = dataStreamsContext
     }
-
     return message.currentStore
   }
 

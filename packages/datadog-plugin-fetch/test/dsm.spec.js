@@ -6,6 +6,7 @@ const { afterEach, beforeEach, describe, it } = require('mocha')
 const sinon = require('sinon')
 
 const { storage } = require('../../datadog-core')
+const { getDataStreamsContext } = require('../../dd-trace/src/datastreams/context')
 const { DsmPathwayCodec } = require('../../dd-trace/src/datastreams/pathway')
 const { DataStreamsProcessor } = require('../../dd-trace/src/datastreams/processor')
 const agent = require('../../dd-trace/test/plugins/agent')
@@ -114,15 +115,20 @@ describe('Plugin', () => {
       })
 
       describe('when enabled', () => {
-        async function load (service) {
+        async function load (service, fetchConfig = {}) {
           process.env.DD_DATA_STREAMS_ENABLED = 'true'
-          await agent.load(['http', 'fetch'], {}, { service, env: 'test' })
+          await agent.load(['http', 'fetch'], [{}, fetchConfig], { service, env: 'test' })
           http = require('node:http')
           recordCheckpoint = sinon.spy(DataStreamsProcessor.prototype, 'recordCheckpoint')
         }
 
         it('records one out checkpoint per request and injects it', async () => {
-          await load('service-a')
+          let requestPathway
+          function request () {
+            requestPathway = getDataStreamsContext()
+          }
+
+          await load('service-a', { hooks: { request } })
           const port = await listen((req, res) => {
             downstreamHeaders = req.headers
             res.end()
@@ -135,6 +141,8 @@ describe('Plugin', () => {
           assert.deepStrictEqual(outs[0].edgeTags, ['direction:out', 'type:http'])
           assert.strictEqual(hashOf(outs[0].parentHash), '0')
           assert.strictEqual(hashOf(outs[0].hash), JAVA.serviceAHttpOutRoot)
+          assert.strictEqual(hashOf(requestPathway.hash), JAVA.serviceAHttpOutRoot)
+          assert.strictEqual(getDataStreamsContext(), null)
           assert.strictEqual(hashOf(decodedHeader(downstreamHeaders).hash), JAVA.serviceAHttpOutRoot)
           assert.strictEqual(hashOf(ins[0].parentHash), JAVA.serviceAHttpOutRoot)
         })

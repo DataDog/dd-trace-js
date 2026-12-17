@@ -200,6 +200,7 @@ describe('scope retention', () => {
     metadata: 'releases finished spans when their scopes carry metadata',
     rebind: 'releases finished spans when Data Streams replaces scope metadata',
     otel: 'releases finished OpenTelemetry spans in a timer chain',
+    fetch: 'releases earlier fetch spans when a request carries its context into the next fetch',
     http: 'releases finished spans in an HTTP polling chain',
     'http-metadata': 'releases finished spans when an HTTP polling chain carries metadata',
     http2: 'releases finished spans in an HTTP/2 polling chain',
