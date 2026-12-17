@@ -1001,6 +1001,36 @@ describe('spanFormat', () => {
         assert.ok(!(ERROR_FULL_SERIALIZED in trace.meta))
       })
 
+      it('should keep the error fields when serializing the error throws', () => {
+        class UninspectableError extends Error {
+          [inspect.custom] () {
+            throw new Error('inspect failed')
+          }
+        }
+        const error = new UninspectableError('boom')
+        spanContext._tags.error = error
+
+        trace = spanFormat(span)
+
+        assert.strictEqual(trace.error, 1)
+        assert.strictEqual(trace.meta[ERROR_TYPE], 'UninspectableError')
+        assert.strictEqual(trace.meta[ERROR_MESSAGE], 'boom')
+        assert.ok(!(ERROR_FULL_SERIALIZED in trace.meta))
+      })
+
+      it('should skip an error tag value whose serialization throws', () => {
+        spanContext._tags.error = {
+          [inspect.custom] () {
+            throw new Error('inspect failed')
+          },
+        }
+
+        trace = spanFormat(span)
+
+        assert.strictEqual(trace.error, 1)
+        assert.ok(!(ERROR_FULL_SERIALIZED in trace.meta))
+      })
+
       it('should not serialize an error tag set to 1', () => {
         spanContext._tags.error = 1
 

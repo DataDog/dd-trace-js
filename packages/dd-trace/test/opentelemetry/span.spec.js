@@ -567,6 +567,23 @@ describe('OTel Span', () => {
     assert.strictEqual(formatted.meta['error.message'], 'foobar')
   })
 
+  it('should record an exception whose serialization throws', () => {
+    const span = makeSpan('name')
+    const exception = {
+      name: 'RemoteFailure',
+      [inspect.custom] () {
+        throw new Error('inspect failed')
+      },
+    }
+
+    span.recordException(exception)
+
+    const tags = span._ddSpan.context().getTags()
+    assert.ok(!(ERROR_FULL_SERIALIZED in tags))
+    assert.strictEqual(tags[IGNORE_OTEL_ERROR], true)
+    assert.strictEqual(span._ddSpan._events.length, 1)
+  })
+
   it('should record a string exception', () => {
     const span = makeSpan('name')
 

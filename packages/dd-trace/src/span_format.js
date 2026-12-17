@@ -1,7 +1,5 @@
 'use strict'
 
-const { inspect } = require('node:util')
-
 const tags = require('../../../ext/tags')
 const constants = require('./constants')
 const {
@@ -11,7 +9,7 @@ const {
   MAX_METRIC_KEY_LENGTH,
 } = require('./encode/tags-processors')
 const id = require('./id')
-const { addErrorProperties, isError } = require('./util')
+const { addErrorProperties, isError, serializeError } = require('./util')
 const { registerExtraService } = require('./service-naming/extra-services')
 const { TRACING_FIELD_NAME } = require('./process-tags')
 
@@ -372,7 +370,8 @@ function extractError (formattedSpan, error) {
       writeErrorMeta(meta, key, value)
     }
   } else if (error !== true && error !== 1) {
-    writeErrorMeta(meta, ERROR_FULL_SERIALIZED, inspect(error))
+    const serialized = serializeError(error)
+    if (serialized !== undefined) writeErrorMeta(meta, ERROR_FULL_SERIALIZED, serialized)
   }
 }
 

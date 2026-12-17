@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const { ServerResponse } = require('node:http')
+const { inspect } = require('node:util')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
 const proxyquire = require('proxyquire').noPreserveCache()
@@ -351,6 +352,30 @@ describe('Tracer', () => {
         })
       }, FooError)
       assert.strictEqual(tags[ERROR_TYPE], 'FooError')
+    })
+
+    it('should rethrow an error whose serialization throws and finish the span', () => {
+      class UninspectableError extends Error {
+        [inspect.custom] () {
+          throw new Error('inspect failed')
+        }
+      }
+      const error = new UninspectableError('boom')
+      let span
+
+      assert.throws(() => {
+        tracer.trace('name', {}, _span => {
+          span = _span
+          sinon.spy(span, 'finish')
+          throw error
+        })
+      }, error)
+
+      sinon.assert.calledOnce(span.finish)
+      const tags = span.context().getTags()
+      assert.strictEqual(tags[ERROR_TYPE], 'UninspectableError')
+      assert.strictEqual(tags[ERROR_MESSAGE], 'boom')
+      assert.ok(!(ERROR_FULL_SERIALIZED in tags))
     })
 
     it('should skip error properties without a value', () => {

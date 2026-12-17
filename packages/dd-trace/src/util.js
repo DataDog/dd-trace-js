@@ -198,13 +198,25 @@ function normalizePluginEnvName (envPluginName, makeLowercase = false) {
   return makeLowercase ? envPluginName.toLowerCase() : envPluginName
 }
 
+/**
+ * Serializes a thrown value, or returns undefined when its custom inspection throws.
+ *
+ * @param {unknown} value
+ */
+function serializeError (value) {
+  try {
+    return inspect(value)
+  } catch {}
+}
+
 function addErrorProperties (object, error) {
   const message = error.message || error.code
   if (message != null) object[ERROR_MESSAGE] = message
   const type = getErrorType(error)
   if (type != null) object[ERROR_TYPE] = type
   if (error.stack != null) object[ERROR_STACK] = error.stack
-  object[ERROR_FULL_SERIALIZED] = inspect(error)
+  const serialized = serializeError(error)
+  if (serialized !== undefined) object[ERROR_FULL_SERIALIZED] = serialized
   return object
 }
 
@@ -213,7 +225,8 @@ function addErrorTagsToSpan (span, error) {
     // TODO: Do not create a new object here, just add the properties to the span
     span.addTags(addErrorProperties({}, error))
   } else if (error != null) {
-    span.setTag(ERROR_FULL_SERIALIZED, inspect(error))
+    const serialized = serializeError(error)
+    if (serialized !== undefined) span.setTag(ERROR_FULL_SERIALIZED, serialized)
   }
 }
 
@@ -296,6 +309,7 @@ module.exports = {
   ddBasePath: globalThis.__DD_ESBUILD_BASEPATH ||
     calculateDDBasePath(typeof __dirname === 'string' ? __dirname : undefined),
   normalizePluginEnvName,
+  serializeError,
   formatKnuthRate,
   exceedsUtf8ByteLimit,
   truncateString,
