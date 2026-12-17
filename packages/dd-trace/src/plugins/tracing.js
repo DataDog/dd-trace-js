@@ -1,7 +1,7 @@
 'use strict'
 
 const { storage } = require('../../../datadog-core')
-const { createLegacyScope, getLegacyMetadata, getStoreView } = require('../../../datadog-core/src/legacy-scope')
+const { createLegacyScope, getStoreView } = require('../../../datadog-core/src/legacy-scope')
 const analyticsSampler = require('../analytics_sampler')
 const { COMPONENT, SVC_SRC_KEY } = require('../constants')
 const { INTEGRATION_SERVICE } = require('../service-naming/source-resolver')
@@ -268,14 +268,14 @@ class TracingPlugin extends Plugin {
     analyticsSampler.sample(span, config.measured)
 
     // TODO: Remove this after migration to TracingChannel is done.
-    if (enterOrCtx === true) {
-      const currentStore = store === undefined
-        ? createLegacyScope(undefined, span)
-        : { ...getLegacyMetadata(store), span }
-      legacyStorage.enterWith(currentStore)
-    } else if (enterOrCtx) {
-      enterOrCtx.parentStore = getStoreView(store)
-      enterOrCtx.currentStore = { ...getLegacyMetadata(store), span }
+    if (enterOrCtx) {
+      const currentStore = createLegacyScope(store, span)
+      if (enterOrCtx === true) {
+        legacyStorage.enterWith(currentStore)
+      } else {
+        enterOrCtx.parentStore = getStoreView(store)
+        enterOrCtx.currentStore = getStoreView(currentStore)
+      }
     }
 
     return span
