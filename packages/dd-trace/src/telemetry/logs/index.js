@@ -61,14 +61,15 @@ function onErrorLog (msg) {
     } catch {
       return
     }
-    telLog.errorType = getErrorType(cause)
+    telLog.errorType = getErrorClassName(cause)
     if (cause instanceof SafeError) telLog.safeErrorMessage = cause.message
   }
 
   onLog(telLog)
 }
 
-function getErrorType (cause) {
+// Not the util `getErrorType`: telemetry always wants the error class name, never an explicit `name`.
+function getErrorClassName (cause) {
   try {
     return cause.constructor?.name || 'Error'
   } catch {

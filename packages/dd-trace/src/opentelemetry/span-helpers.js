@@ -235,9 +235,10 @@ function addOtelEvent (ddSpan, name, attributesOrStartTime, startTime) {
 function recordException (ddSpan, exception, timeInput, otelTraceSemanticsEnabled) {
   if (!isWritable(ddSpan)) return
 
+  const type = getErrorType(exception)
   if (!otelTraceSemanticsEnabled) {
     ddSpan.addTags({
-      [ERROR_TYPE]: getErrorType(exception),
+      [ERROR_TYPE]: type,
       [ERROR_MESSAGE]: exception.message,
       [ERROR_STACK]: exception.stack,
       [IGNORE_OTEL_ERROR]: ddSpan.context().getTag(IGNORE_OTEL_ERROR) ?? true,
@@ -250,7 +251,7 @@ function recordException (ddSpan, exception, timeInput, otelTraceSemanticsEnable
   if (exception.escaped) attributes['exception.escaped'] = exception.escaped
   if (exception.stack) attributes['exception.stacktrace'] = exception.stack
 
-  ddSpan.addEvent(exception.name ?? 'Error', attributes, timeInputToMilliseconds(timeInput))
+  ddSpan.addEvent(type ?? 'Error', attributes, timeInputToMilliseconds(timeInput))
 }
 
 /**

@@ -533,7 +533,7 @@ describe('OTel Span', () => {
     const events = span._ddSpan._events
     assert.strictEqual(events.length, 1)
     assert.deepStrictEqual(events, [{
-      name: error.name,
+      name: 'TestError',
       attributes: {
         'exception.message': error.message,
         'exception.stacktrace': error.stack,
@@ -584,7 +584,7 @@ describe('OTel Span', () => {
     const events = span._ddSpan._events
     assert.strictEqual(events.length, 1)
     assert.deepStrictEqual(events, [{
-      name: error.name,
+      name: 'TestError',
       attributes: {
         'exception.message': error.message,
         'exception.stacktrace': error.stack,
