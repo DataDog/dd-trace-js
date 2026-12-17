@@ -3,6 +3,7 @@
 const satisfies = require('../../../../../../vendor/dist/semifies')
 const log = require('../../../../../dd-trace/src/log')
 const {
+  ESM_REWRITE_MARKER,
   appendPublish,
   getDcPolyfillSpecifier,
   getSourceText,
@@ -40,7 +41,9 @@ function rewrite (content, filename, format, target) {
   if (configs.length === 0) return content
 
   const moduleType = format === 'module' ? 'esm' : 'cjs'
+  const isEsm = moduleType === 'esm'
   const source = getSourceText(content)
+  if (isEsm && source.includes(ESM_REWRITE_MARKER)) return content
   /** @type {{ code: string, map?: string|object }} */
   let rewritten = { code: source }
 
@@ -62,6 +65,7 @@ function rewrite (content, filename, format, target) {
     code = appendPublish(code, SCA_REWRITE_FAILED_CHANNEL, { moduleName, version, filePath, channelNames }, moduleType)
   }
 
+  if (isEsm && (code !== source || map)) code += ESM_REWRITE_MARKER
   return inlineSourceMap(code, map)
 }
 

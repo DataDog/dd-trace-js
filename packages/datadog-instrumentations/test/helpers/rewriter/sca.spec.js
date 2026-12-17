@@ -325,6 +325,36 @@ describe('rewriter Runtime SCA targets', () => {
     ])
   })
 
+  it('rewrites an ES module target once when its rewritten source comes back', async () => {
+    const failures = record('dd-trace:sca:rewrite:failed')
+    const entries = record('orchestrion:test-sca:declared')
+    const esmFilename = join(packageDirectory, 'index.mjs')
+    const target = { name: 'test-sca', versionRange: '>=1.0.0', filePath: 'index.mjs' }
+    const rewriter = createRewriter([
+      { module: target, functionQuery: { functionName: 'declared' }, channelName: 'declared' },
+      { module: target, functionQuery: { functionName: 'missing' }, channelName: 'missing-esm' },
+    ])
+
+    // Under synchronous hooks, require() hands the hook's rewritten ES module to Module#_compile as well.
+    const rewritten = rewriter.rewrite(readFileSync(esmFilename, 'utf8'), esmFilename, 'module')
+    assert.strictEqual(rewriter.rewrite(rewritten, esmFilename, 'module'), rewritten)
+
+    const directory = mkdtempSync(join(tmpdir(), 'dd-rewriter-sca-'))
+    try {
+      const file = join(directory, 'index.mjs')
+      writeFileSync(file, rewritten)
+      const { declared } = await import(pathToFileURL(file).href)
+      declared(1)
+    } finally {
+      rmSync(directory, { force: true, recursive: true })
+    }
+
+    assert.strictEqual(entries.length, 1)
+    assert.deepStrictEqual(failures, [
+      { moduleName: 'test-sca', version: '1.2.3', filePath: 'index.mjs', channelNames: ['missing-esm'] },
+    ])
+  })
+
   describe('in the ES module loader hooks', () => {
     const tablePath = join(rewriterDirectory, 'sca', 'instrumentations.json')
     const defaultsPath = resolve(__dirname, '../../../../dd-trace/src/config/defaults.js')
