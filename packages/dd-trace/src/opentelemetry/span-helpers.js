@@ -10,7 +10,7 @@ const TraceState = require('../opentracing/propagation/tracestate')
 const { DD_MAJOR } = require('../../../../version')
 
 const id = require('../id')
-const { addErrorTagsToSpan } = require('../util')
+const { addErrorProperties, addErrorTagsToSpan } = require('../util')
 
 const { timeOrigin } = performance
 
@@ -236,7 +236,11 @@ function recordException (ddSpan, exception, timeInput, otelTraceSemanticsEnable
   if (!isWritable(ddSpan)) return
 
   if (!otelTraceSemanticsEnabled) {
-    addErrorTagsToSpan(ddSpan, exception)
+    if (typeof exception === 'object' && exception !== null) {
+      ddSpan.addTags(addErrorProperties({}, exception))
+    } else {
+      addErrorTagsToSpan(ddSpan, exception)
+    }
     ddSpan.setTag(IGNORE_OTEL_ERROR, ddSpan.context().getTag(IGNORE_OTEL_ERROR) ?? true)
   }
 

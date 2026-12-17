@@ -567,6 +567,19 @@ describe('OTel Span', () => {
     assert.strictEqual(formatted.meta['error.message'], 'foobar')
   })
 
+  it('should record the name and stack of an exception object without a message', () => {
+    const span = makeSpan('name')
+    const exception = { name: 'RemoteFailure', code: 42, stack: 'RemoteFailure\n    at remote' }
+
+    span.recordException(exception)
+
+    const tags = span._ddSpan.context().getTags()
+    assert.strictEqual(tags[ERROR_TYPE], 'RemoteFailure')
+    assert.strictEqual(tags[ERROR_MESSAGE], 42)
+    assert.strictEqual(tags[ERROR_STACK], exception.stack)
+    assert.strictEqual(tags[ERROR_FULL_SERIALIZED], inspect(exception))
+  })
+
   it('should record an exception whose serialization throws', () => {
     const span = makeSpan('name')
     const exception = {
@@ -579,6 +592,7 @@ describe('OTel Span', () => {
     span.recordException(exception)
 
     const tags = span._ddSpan.context().getTags()
+    assert.strictEqual(tags[ERROR_TYPE], 'RemoteFailure')
     assert.ok(!(ERROR_FULL_SERIALIZED in tags))
     assert.strictEqual(tags[IGNORE_OTEL_ERROR], true)
     assert.strictEqual(span._ddSpan._events.length, 1)
