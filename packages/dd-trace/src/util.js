@@ -199,16 +199,27 @@ function normalizePluginEnvName (envPluginName, makeLowercase = false) {
 }
 
 /**
+ * @typedef {{ name?: unknown, message?: unknown, code?: unknown, stack?: unknown }} ErrorLike
+ */
+
+/**
  * Serializes a thrown value, or returns undefined when its custom inspection throws.
  *
  * @param {unknown} value
  */
 function serializeError (value) {
+  let serialized
   try {
-    return inspect(value)
+    serialized = inspect(value)
   } catch {}
+  return serialized
 }
 
+/**
+ * @param {Record<string, unknown>} object
+ * @param {ErrorLike} error
+ * @returns {Record<string, unknown>}
+ */
 function addErrorProperties (object, error) {
   const message = error.message || error.code
   if (message != null) object[ERROR_MESSAGE] = message
@@ -220,10 +231,13 @@ function addErrorProperties (object, error) {
   return object
 }
 
+/**
+ * @param {import('./opentracing/span')} span
+ * @param {unknown} error
+ */
 function addErrorTagsToSpan (span, error) {
   if (isError(error)) {
-    // TODO: Do not create a new object here, just add the properties to the span
-    span.addTags(addErrorProperties({}, error))
+    span.addTags(addErrorProperties({}, /** @type {ErrorLike} */ (error)))
   } else if (error != null) {
     const serialized = serializeError(error)
     if (serialized !== undefined) span.setTag(ERROR_FULL_SERIALIZED, serialized)

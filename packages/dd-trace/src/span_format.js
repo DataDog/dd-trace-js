@@ -364,9 +364,7 @@ function extractError (formattedSpan, error) {
 
   const meta = formattedSpan.meta
   if (isError(error)) {
-    const errorTags = {}
-    addErrorProperties(errorTags, error)
-    for (const [key, value] of Object.entries(errorTags)) {
+    for (const [key, value] of Object.entries(addErrorProperties({}, error))) {
       writeErrorMeta(meta, key, value)
     }
   } else if (error !== true && error !== 1) {
