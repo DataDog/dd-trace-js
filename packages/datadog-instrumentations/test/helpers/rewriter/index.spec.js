@@ -1718,7 +1718,7 @@ describe('check-require-cache', () => {
         for (const [name, source] of [
           ['ES module', esmSource],
           ['CommonJS', cjsSource],
-          ['CommonJS with a shebang', `#!/usr/bin/env node\n${cjsSource}`],
+          ['CommonJS with a shebang that mentions import', `#!/usr/bin/env node\n// import\n${cjsSource}`],
         ]) {
           const mod = new Module(filename, module)
           mod.filename = filename

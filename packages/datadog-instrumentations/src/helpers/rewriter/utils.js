@@ -32,6 +32,7 @@ const SOURCE_MAP_PREFIX = '//# sourceMapping' + 'URL=data:application/json;base6
 // thread. Keep the rewrite marker with the source rather than in a URL cache.
 const ESM_REWRITE_MARKER = '\n/* dd-trace:orchestrion-rewritten */\n'
 const COMMONJS_WRAPPER_PARAMETERS = ['exports', 'require', 'module', '__filename', '__dirname']
+const ESM_SYNTAX_HINT = /\b(?:import|export)\b/
 
 /**
  * require() gives untyped `.js` files no format, and Node.js loads them as ESM when they don't compile as CommonJS.
@@ -44,8 +45,11 @@ function getModuleType (format, content) {
   // Without require(esm), Node.js can't load such a file as ESM anyway.
   if (format !== undefined || !('require_module' in process.features) || !process.features.require_module) return 'cjs'
 
+  const source = getSourceText(content)
+  if (!ESM_SYNTAX_HINT.test(source)) return 'cjs'
+
   try {
-    compileFunction(getSourceText(content), COMMONJS_WRAPPER_PARAMETERS)
+    compileFunction(source, COMMONJS_WRAPPER_PARAMETERS)
   } catch (error) {
     if (error instanceof SyntaxError) return 'esm'
     throw error
