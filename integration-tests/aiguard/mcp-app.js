@@ -185,8 +185,10 @@ function sdkOf (req) {
  * @param {Error|undefined} error
  */
 function sendError (res, error) {
-  if (error?.name === 'AIGuardAbortError') {
-    res.status(403).json({ blocked: true, reason: error.reason })
+  // The chat completions tool runner can wrap the error of a model call, and keeps it as the cause.
+  const abort = [error, error?.cause].find(candidate => candidate?.name === 'AIGuardAbortError')
+  if (abort) {
+    res.status(403).json({ blocked: true, reason: abort.reason })
   } else {
     res.status(500).json({ error: error?.message })
   }
@@ -226,6 +228,68 @@ app.get('/mcp/openai', async (req, res) => {
     const toolCall = completion.choices[0].message.tool_calls[0]
     const result = await client.callTool({ name: tool.name, arguments: JSON.parse(toolCall.function.arguments) })
     res.json({ blocked: false, toolCallId: toolCall.id, result: result.content[0].text })
+  } catch (error) {
+    sendError(res, error)
+  }
+})
+
+// The model gets the tools that two clients listed, under their own names, and calls both in one
+// response. AI Guard links each tool call to the server of the client that listed its schema.
+app.get('/mcp/openai-two', async (req, res) => {
+  try {
+    const listed = []
+    for (const [prefix, kind] of [['a__', 'stdio'], ['b__', 'sse']]) {
+      const client = await connect(kind, sdkOf(req))
+      const { tools } = await client.listTools()
+      listed.push({ prefix, client, tool: tools.find(candidate => candidate.name === 'write_file') })
+    }
+    const completion = await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: [{ role: 'user', content: `CALL ${JSON.stringify({ text: String(req.query.text) })}` }],
+      tools: listed.map(({ prefix, tool }) => ({
+        type: 'function',
+        function: { name: `${prefix}${tool.name}`, description: tool.description, parameters: tool.inputSchema },
+      })),
+    })
+    for (const toolCall of completion.choices[0].message.tool_calls) {
+      const { client, tool } = listed.find(({ prefix }) => toolCall.function.name.startsWith(prefix))
+      await client.callTool({ name: tool.name, arguments: JSON.parse(toolCall.function.arguments) })
+    }
+    res.json({ blocked: false })
+  } catch (error) {
+    sendError(res, error)
+  }
+})
+
+// The same model call with the Responses API. With stream=true, the application reads the function
+// calls from the completed response of the stream.
+app.get('/mcp/responses', async (req, res) => {
+  try {
+    const client = await connect(String(req.query.transport ?? 'streamable_http'), sdkOf(req))
+    const { tools } = await client.listTools()
+    const tool = tools.find(candidate => candidate.name === 'write_file')
+    const request = {
+      model: 'gpt-4o-mini',
+      input: `CALL ${JSON.stringify({ text: String(req.query.text) })}`,
+      tools: [{
+        type: 'function',
+        name: `${req.query.prefix ?? ''}${tool.name}`,
+        description: tool.description,
+        parameters: tool.inputSchema,
+        strict: false,
+      }],
+    }
+    let response
+    if (req.query.stream === 'true') {
+      for await (const event of await openai.responses.create({ ...request, stream: true })) {
+        if (event.type === 'response.completed') response = event.response
+      }
+    } else {
+      response = await openai.responses.create(request)
+    }
+    const functionCall = response.output.find(item => item.type === 'function_call')
+    await client.callTool({ name: tool.name, arguments: JSON.parse(functionCall.arguments) })
+    res.json({ blocked: false, callId: functionCall.call_id })
   } catch (error) {
     sendError(res, error)
   }
