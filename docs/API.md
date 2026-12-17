@@ -13,14 +13,6 @@ specific integrations. It accepts a comma-separated list of names: `anthropic`, 
 Names are case-sensitive; surrounding whitespace and empty entries are ignored. Unknown names have no effect.
 When unset or empty, all supported integrations are evaluated when AI Guard is enabled.
 
-Unless `DD_AI_GUARD_MCP_ENABLED` is `false`, the `openai` integration also identifies the MCP servers of the tool calls
-it evaluates: the provider-managed servers of the model request, and the client-managed servers whose tools
-`@modelcontextprotocol/sdk` 1.27.1 or later and `@modelcontextprotocol/client` 2 or later clients list. It also
-identifies the MCP servers of `@openai/agents` 0.7.0 or later (`MCPServerStdio`, `MCPServerStreamableHttp`,
-`MCPServerSSE`), with the server name that the application configured; the name that `@openai/agents` generates from
-the command or URL is not sent. AI Guard does not evaluate MCP tool calls on its own: a tool call that the application
-makes directly with `Client.callTool` is not evaluated.
-
 ```bash
 DD_AI_GUARD_ENABLED=true DD_AI_GUARD_DISABLED_INTEGRATIONS=anthropic,openai node app.js
 ```
@@ -28,6 +20,14 @@ DD_AI_GUARD_ENABLED=true DD_AI_GUARD_DISABLED_INTEGRATIONS=anthropic,openai node
 APM spans, LLMObs traces, other AI Guard integrations, and manual `tracer.aiguard.evaluate()` calls remain enabled.
 Setting `DD_AI_GUARD_ENABLED=false` disables AI Guard entirely, regardless of this list.
 AI Guard is disabled by default and requires its API and application keys when enabled.
+
+Unless `DD_AI_GUARD_MCP_ENABLED` is `false`, the `openai` integration also identifies the MCP servers of the tool calls
+it evaluates: the provider-managed servers of the model request, and the client-managed servers whose tools
+`@modelcontextprotocol/sdk` 1.27.1 or later and `@modelcontextprotocol/client` 2 or later clients list. It also
+identifies the MCP servers of `@openai/agents` 0.7.0 or later (`MCPServerStdio`, `MCPServerStreamableHttp`,
+`MCPServerSSE`), with the server name that the application configured; the name that `@openai/agents` generates from
+the command or URL is not sent. AI Guard does not evaluate MCP tool calls on its own: a tool call that the application
+makes directly with `Client.callTool` is not evaluated.
 
 <h2 id="agentless-mode">Agentless mode</h2>
 
