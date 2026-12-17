@@ -1,9 +1,10 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { describe, it } = require('mocha')
+const { channel } = require('dc-polyfill')
+const { after, before, describe, it } = require('mocha')
 
-const { linkMcpTools, recordListedTools } = require('../../../src/aiguard/integrations/mcp')
+const mcp = require('../../../src/aiguard/integrations/mcp')
 const { createClientServer } = require('../../../src/aiguard/mcp-servers')
 const {
   normalizeOpenAIChatMessages,
@@ -21,16 +22,19 @@ const {
 } = require('../../../src/aiguard/messages/openai')
 
 /** @typedef {import('../../../src/aiguard/mcp-servers').ClientServer} ClientServer */
+/** @typedef {import('../../../src/aiguard/mcp-servers').TransportInfo} TransportInfo */
+
+const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
 
 /**
- * Lists one MCP tool of a server.
+ * Publishes one MCP tool that a client of the transport lists, as the instrumentation does.
  *
  * @param {string} name
- * @param {ClientServer} server
+ * @param {TransportInfo} transportInfo
  */
-function listTool (name, server) {
+function listTool (name, transportInfo) {
   const tool = { name, inputSchema: { type: 'object' } }
-  recordListedTools(server, [tool])
+  listToolsResultChannel.publish({ transportInfo, tools: [tool] })
   return tool
 }
 
@@ -50,7 +54,7 @@ function evaluateChatInput (request, link) {
  * @param {Array<object>} tools
  */
 function mustLink (tools) {
-  const link = linkMcpTools(tools, tool => tool.type === 'function' ? tool.function ?? tool : undefined)
+  const link = mcp.linkMcpTools(tools, tool => tool.type === 'function' ? tool.function ?? tool : undefined)
   assert.ok(link)
   return link
 }
@@ -560,15 +564,17 @@ describe('aiguard/messages/openai', () => {
   })
 
   describe('client-managed MCP servers', () => {
-    const server = /** @type {ClientServer} */ (
-      createClientServer({ type: 'streamable_http', url: 'https://mcp.example.com/mcp' })
-    )
-    const other = /** @type {ClientServer} */ (
-      createClientServer({ type: 'streamable_http', url: 'https://mcp.example.com/other' })
-    )
+    const serverTransport = /** @type {TransportInfo} */ ({ type: 'streamable_http', url: 'https://mcp.example.com/mcp' })
+    const otherTransport = /** @type {TransportInfo} */ ({ type: 'streamable_http', url: 'https://mcp.example.com/other' })
+    const server = /** @type {ClientServer} */ (createClientServer(serverTransport))
+    const other = /** @type {ClientServer} */ (createClientServer(otherTransport))
+
+    before(() => mcp.enable())
+
+    after(() => mcp.disable())
 
     it('references the server with copy-on-write', () => {
-      const listed = listTool('search', server)
+      const listed = listTool('search', serverTransport)
       const link = mustLink([{ type: 'function', function: { name: 'search', parameters: listed.inputSchema } }])
       const user = { role: 'user', content: 'Find it' }
       const toolCall = { id: 'call_1', type: 'function', function: { name: 'search', arguments: '{"q":"x"}' } }
@@ -591,7 +597,7 @@ describe('aiguard/messages/openai', () => {
     })
 
     it('sends the unlinked tool calls of a linked request without an mcp key', () => {
-      const listed = listTool('search', server)
+      const listed = listTool('search', serverTransport)
       const link = mustLink([{ type: 'function', function: { name: 'search', parameters: listed.inputSchema } }])
       // Replayed history can have an mcp reference of an earlier request.
       const stale = { id: 'call_old', function: { name: 'other', arguments: '{}' }, mcp: { server_id: 'mcp_1' } }
@@ -617,7 +623,7 @@ describe('aiguard/messages/openai', () => {
     })
 
     it('references only the chat completions tool calls of function tools', () => {
-      const listed = listTool('search', server)
+      const listed = listTool('search', serverTransport)
       const link = mustLink([{ type: 'function', function: { name: 'search', parameters: listed.inputSchema } }])
       const untyped = { id: 'call_untyped', function: { name: 'search', arguments: '{}' } }
       const custom = { id: 'call_custom', type: 'custom', custom: { name: 'search', input: '{}' } }
@@ -633,11 +639,11 @@ describe('aiguard/messages/openai', () => {
     })
 
     it('sends one entry for two connections to the same server', () => {
-      const first = listTool('search', server)
-      const sameServer = /** @type {ClientServer} */ (
-        createClientServer({ type: 'streamable_http', url: 'https://MCP.example.com/mcp?t=1' })
-      )
-      const second = listTool('fetch', sameServer)
+      const first = listTool('search', serverTransport)
+      const second = listTool('fetch', /** @type {TransportInfo} */ ({
+        type: 'streamable_http',
+        url: 'https://MCP.example.com/mcp?t=1',
+      }))
       const link = mustLink([
         { type: 'function', function: { name: 'a_search', parameters: first.inputSchema } },
         { type: 'function', function: { name: 'b_fetch', parameters: second.inputSchema } },
@@ -653,7 +659,6 @@ describe('aiguard/messages/openai', () => {
         }],
       }, link)
 
-      assert.notStrictEqual(sameServer, server)
       assert.deepStrictEqual(evaluation?.mcpServers, [
         { id: 'mcp_1', ...server, tools: { a_search: 'search', b_fetch: 'fetch' } },
       ])
@@ -664,8 +669,8 @@ describe('aiguard/messages/openai', () => {
     })
 
     it('numbers the servers of each evaluation from mcp_1, in the order of the conversation', () => {
-      const search = listTool('search', server)
-      const read = listTool('read', other)
+      const search = listTool('search', serverTransport)
+      const read = listTool('read', otherTransport)
       const link = mustLink([
         { type: 'function', function: { name: 'search', parameters: search.inputSchema } },
         { type: 'function', function: { name: 'read', parameters: read.inputSchema } },
@@ -712,7 +717,7 @@ describe('aiguard/messages/openai', () => {
       { id: 'call_untyped_null', function: null },
     ]) {
       it(`evaluates a linked request with the history tool call ${JSON.stringify(toolCall)}`, () => {
-        const listed = listTool('search', server)
+        const listed = listTool('search', serverTransport)
         const link = mustLink([{ type: 'function', function: { name: 'search', parameters: listed.inputSchema } }])
         const messages = [{ role: 'assistant', tool_calls: [toolCall] }]
 
@@ -721,7 +726,7 @@ describe('aiguard/messages/openai', () => {
     }
 
     it('numbers the hosted and the client-managed servers of one evaluation together', () => {
-      const search = listTool('search', server)
+      const search = listTool('search', serverTransport)
       const link = mustLink([
         { type: 'function', name: 'search', parameters: search.inputSchema },
         { type: 'mcp', server_label: 'hosted', server_url: 'https://hosted.example.com/mcp' },
