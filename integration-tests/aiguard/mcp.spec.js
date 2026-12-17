@@ -85,6 +85,51 @@ describe('AIGuard MCP client tool calls', () => {
         const response = await get(`/mcp/openai?sdk=${sdk}&text=${encodeURIComponent('bad [deny-mcp]')}`)
 
         assert.strictEqual(response.status, 403)
+        assert.strictEqual(JSON.parse(response.body).reason, 'Blocked by MCP policy')
+        assert.deepStrictEqual((await state()).inProcess, [])
+        assert.strictEqual(attributes().length, 2)
+        assert.strictEqual(mcpEvaluations().length, 1)
+      })
+
+      it(`stops the tool runner before it runs the MCP tool (${sdk})`, async () => {
+        // The runner runs the tool by itself once the response arrives, so only the verdict on the
+        // response can stop it.
+        const response = await get(`/mcp/runtools?sdk=${sdk}&text=${encodeURIComponent('bad [deny-mcp]')}`)
+
+        assert.strictEqual(response.status, 403)
+        assert.strictEqual(JSON.parse(response.body).reason, 'Blocked by MCP policy')
+        assert.deepStrictEqual((await state()).inProcess, [])
+        assert.strictEqual(attributes().length, 2)
+        assert.strictEqual(mcpEvaluations().length, 1)
+      })
+
+      it(`links the function call of a Responses API call to its server (${sdk})`, async () => {
+        const response = await get(`/mcp/responses?sdk=${sdk}&transport=stdio&text=resp&prefix=files__`)
+
+        assert.strictEqual(response.status, 200)
+        assert.strictEqual(response.body.callId, 'call_mcp_1')
+        assert.deepStrictEqual(await effects('stdio'), ['stdio:resp'])
+        const evaluations = attributes()
+        assert.strictEqual(evaluations.length, 2)
+        assert.deepStrictEqual(mcpEvaluations(), [evaluations[1]])
+        const [server] = evaluations[1].mcp_servers
+        assert.deepStrictEqual(evaluations[1].mcp_servers, [{
+          ...expectedServer('stdio', server),
+          tools: { files__write_file: 'write_file' },
+        }])
+        assert.deepStrictEqual(lastToolCall(evaluations[1]), {
+          id: 'call_mcp_1',
+          function: { name: 'files__write_file', arguments: '{"text":"resp"}' },
+          mcp: { server_id: server.id },
+        })
+        assertNoSecrets()
+      })
+
+      it(`blocks the function call of a Responses API call before it runs (${sdk})`, async () => {
+        const response = await get(`/mcp/responses?sdk=${sdk}&text=${encodeURIComponent('bad [deny-mcp]')}`)
+
+        assert.strictEqual(response.status, 403)
+        assert.strictEqual(JSON.parse(response.body).reason, 'Blocked by MCP policy')
         assert.deepStrictEqual((await state()).inProcess, [])
         assert.strictEqual(attributes().length, 2)
         assert.strictEqual(mcpEvaluations().length, 1)
@@ -132,17 +177,35 @@ describe('AIGuard MCP client tool calls', () => {
       assertNoSecrets()
     })
 
-    it('keeps the server of each client when two clients expose the same tool', async () => {
-      await get('/mcp/openai?transport=stdio&text=one')
-      await get('/mcp/openai?sdk=v2&transport=sse&text=two')
+    it('links each tool call of one response to the client that listed its tool', async () => {
+      // Two clients, one of each SDK, list the same tool before the model call, and the response calls both.
+      const response = await get('/mcp/openai-two?sseSdk=v2&text=both')
 
-      const [first, second] = mcpEvaluations()
-      assert.strictEqual(JSON.parse(lastToolCall(first).function.arguments).text, 'one')
-      assert.strictEqual(JSON.parse(lastToolCall(second).function.arguments).text, 'two')
-      assert.deepStrictEqual(first.mcp_servers, [expectedServer('stdio', first.mcp_servers[0])])
-      assert.deepStrictEqual(second.mcp_servers, [expectedServer('sse', second.mcp_servers[0])])
-      // Each evaluation request numbers its own servers. Policies identify the server from its data.
-      assert.deepStrictEqual([first.mcp_servers[0].id, second.mcp_servers[0].id], ['mcp_1', 'mcp_1'])
+      assert.strictEqual(response.status, 200)
+      const { inProcess, stdio } = await state()
+      assert.deepStrictEqual([stdio, inProcess], [['stdio:both'], ['sse:both']])
+      const evaluations = mcpEvaluations()
+      assert.strictEqual(attributes().length, 2)
+      assert.strictEqual(evaluations.length, 1)
+      const [evaluation] = evaluations
+      const serverOf = name => {
+        const { mcp } = evaluation.messages.at(-1).tool_calls.find(toolCall => toolCall.function.name === name)
+        return evaluation.mcp_servers.find(server => server.id === mcp.server_id)
+      }
+      const stdioServer = serverOf('a__write_file')
+      const sseServer = serverOf('b__write_file')
+      assert.deepStrictEqual(evaluation.mcp_servers.map(server => server.id).sort(), ['mcp_1', 'mcp_2'])
+      assert.deepStrictEqual(stdioServer, {
+        ...expectedServer('stdio', stdioServer),
+        id: stdioServer.id,
+        tools: { a__write_file: 'write_file' },
+      })
+      assert.deepStrictEqual(sseServer, {
+        ...expectedServer('sse', sseServer),
+        id: sseServer.id,
+        tools: { b__write_file: 'write_file' },
+      })
+      assertNoSecrets()
     })
 
     for (const sdk of SDKS) {
@@ -170,8 +233,7 @@ describe('AIGuard MCP client tool calls', () => {
         harness.envOverrides = {}
       })
 
-      beforeEach(harness.startApp)
-
+      // The beforeEach of the model calls starts the app with these overrides.
       for (const sdk of SDKS) {
         it(`links the tool calls of the streaming chat completions tool runner (${sdk})`, async () => {
           const response = await get(`/mcp/runtools?sdk=${sdk}&text=runner&stream=true`)
@@ -183,6 +245,41 @@ describe('AIGuard MCP client tool calls', () => {
           assert.deepStrictEqual(output.mcp_servers.map(server => server.id), ['mcp_1'])
           assert.deepStrictEqual(lastToolCall(output).mcp, { server_id: 'mcp_1' })
           assertNoSecrets()
+        })
+
+        it(`stops the streaming tool runner before it runs the MCP tool (${sdk})`, async () => {
+          const text = encodeURIComponent('bad [deny-mcp]')
+          const response = await get(`/mcp/runtools?sdk=${sdk}&text=${text}&stream=true`)
+
+          assert.strictEqual(response.status, 403)
+          assert.strictEqual(JSON.parse(response.body).reason, 'Blocked by MCP policy')
+          assert.deepStrictEqual((await state()).inProcess, [])
+          assert.strictEqual(attributes().length, 2)
+          assert.strictEqual(mcpEvaluations().length, 1)
+        })
+
+        it(`links the function call of a streaming Responses API call (${sdk})`, async () => {
+          const response = await get(`/mcp/responses?sdk=${sdk}&text=stream&stream=true`)
+
+          assert.strictEqual(response.status, 200)
+          assert.deepStrictEqual((await state()).inProcess, ['streamable_http:stream'])
+          const evaluations = attributes()
+          assert.strictEqual(evaluations.length, 2)
+          assert.deepStrictEqual(mcpEvaluations(), [evaluations[1]])
+          const [server] = evaluations[1].mcp_servers
+          assert.deepStrictEqual(evaluations[1].mcp_servers, [expectedServer('streamable_http', server)])
+          assert.deepStrictEqual(lastToolCall(evaluations[1]).mcp, { server_id: 'mcp_1' })
+          assertNoSecrets()
+        })
+
+        it(`blocks the function call of a streaming Responses API call before it runs (${sdk})`, async () => {
+          const text = encodeURIComponent('bad [deny-mcp]')
+          const response = await get(`/mcp/responses?sdk=${sdk}&text=${text}&stream=true`)
+
+          assert.strictEqual(response.status, 403)
+          assert.strictEqual(JSON.parse(response.body).reason, 'Blocked by MCP policy')
+          assert.deepStrictEqual((await state()).inProcess, [])
+          assert.strictEqual(attributes().length, 2)
         })
       }
     })
