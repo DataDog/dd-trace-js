@@ -353,6 +353,26 @@ describe('Tracer', () => {
       assert.strictEqual(tags[ERROR_TYPE], 'FooError')
     })
 
+    it('should skip error properties without a value', () => {
+      const error = new Error('')
+      error.name = null
+      error.stack = undefined
+      let span
+
+      assert.throws(() => {
+        tracer.trace('name', {}, _span => {
+          span = _span
+          throw error
+        })
+      }, error)
+
+      const tags = span.context().getTags()
+      assert.ok(!(ERROR_MESSAGE in tags))
+      assert.ok(!(ERROR_TYPE in tags))
+      assert.ok(!(ERROR_STACK in tags))
+      assert.strictEqual(typeof tags[ERROR_FULL_SERIALIZED], 'string')
+    })
+
     it('should rethrow a thrown non-error value and finish the span', () => {
       let span
 

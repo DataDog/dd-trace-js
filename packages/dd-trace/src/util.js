@@ -199,9 +199,11 @@ function normalizePluginEnvName (envPluginName, makeLowercase = false) {
 }
 
 function addErrorProperties (object, error) {
-  object[ERROR_MESSAGE] = error.message || (error.code ?? '')
-  object[ERROR_TYPE] = getErrorType(error) ?? ''
-  object[ERROR_STACK] = error.stack ?? ''
+  const message = error.message || error.code
+  if (message != null) object[ERROR_MESSAGE] = message
+  const type = getErrorType(error)
+  if (type != null) object[ERROR_TYPE] = type
+  if (error.stack != null) object[ERROR_STACK] = error.stack
   object[ERROR_FULL_SERIALIZED] = inspect(error)
   return object
 }
