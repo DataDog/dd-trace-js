@@ -18,10 +18,21 @@ const LOCAL_URLS = {
   streamable_http: /^http:\/\/127\.0\.0\.1:\d+\/mcp\/server$/,
 }
 
+const CALL_PREFIX = 'CALL '
+
 /**
- * A chat completions model that calls the first tool with the JSON after "CALL " in the last
- * user message, and answers "done" once it gets the tool result. A streamed request gets the same
- * message in one chunk.
+ * Returns the JSON after "CALL " in the text of a user message, or an empty object.
+ *
+ * @param {unknown} content
+ */
+function getCallArguments (content) {
+  return typeof content === 'string' && content.startsWith(CALL_PREFIX) ? content.slice(CALL_PREFIX.length) : '{}'
+}
+
+/**
+ * A model that calls each tool of the request with the JSON after "CALL " in the last user message,
+ * and answers "done" once it gets the tool results. It serves chat completions and the Responses API.
+ * A streamed request gets the same output in one chunk.
  *
  * @returns {Promise<import('node:http').Server>}
  */
@@ -37,17 +48,15 @@ function startModelMock () {
       message = { role: 'assistant', content: 'done' }
       finishReason = 'stop'
     } else {
-      const user = messages.findLast(message => message.role === 'user')
-      const content = typeof user?.content === 'string' ? user.content : ''
-      const args = content.startsWith('CALL ') ? content.slice(5) : '{}'
+      const args = getCallArguments(messages.findLast(entry => entry.role === 'user')?.content)
       message = {
         role: 'assistant',
         content: null,
-        tool_calls: [{
-          id: 'call_mcp_1',
+        tool_calls: tools.map((tool, index) => ({
+          id: `call_mcp_${index + 1}`,
           type: 'function',
-          function: { name: tools[0].function.name, arguments: args },
-        }],
+          function: { name: tool.function.name, arguments: args },
+        })),
       }
       finishReason = 'tool_calls'
     }
@@ -72,6 +81,51 @@ function startModelMock () {
       usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
       choices: [{ index: 0, message, finish_reason: finishReason }],
     })
+  })
+  app.post('/v1/responses', (req, res) => {
+    const { input, tools = [], model, stream } = req.body
+    const items = typeof input === 'string' ? [{ role: 'user', content: input }] : input
+    let output
+    if (items.some(item => item.type === 'function_call_output') || tools.length === 0) {
+      output = [{
+        id: 'msg_mcp',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'done', annotations: [] }],
+      }]
+    } else {
+      const args = getCallArguments(items.findLast(item => item.role === 'user')?.content)
+      output = tools.map((tool, index) => ({
+        id: `fc_mcp_${index + 1}`,
+        type: 'function_call',
+        status: 'completed',
+        call_id: `call_mcp_${index + 1}`,
+        name: tool.name,
+        arguments: args,
+      }))
+    }
+    const response = {
+      id: 'resp_mcp',
+      object: 'response',
+      created_at: 0,
+      status: 'completed',
+      model,
+      output,
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+    }
+
+    if (stream) {
+      const created = { ...response, status: 'in_progress', output: [], usage: null }
+      res.setHeader('content-type', 'text/event-stream')
+      res.end([
+        ['response.created', { type: 'response.created', response: created, sequence_number: 0 }],
+        ['response.completed', { type: 'response.completed', response, sequence_number: 1 }],
+      ].map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join(''))
+      return
+    }
+
+    res.json(response)
   })
   return new Promise(resolve => {
     const server = app.listen(0, '127.0.0.1', () => resolve(server))
