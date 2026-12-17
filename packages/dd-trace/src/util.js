@@ -105,7 +105,8 @@ function getErrorType (error) {
   while (prototype && !Object.hasOwn(prototype, 'name')) {
     prototype = Object.getPrototypeOf(prototype)
   }
-  return (BUILT_IN_ERROR_NAMES.has(prototype?.constructor?.name) && error.constructor?.name) || error.name
+  if (!prototype) return error.constructor?.name
+  return (BUILT_IN_ERROR_NAMES.has(prototype.constructor?.name) && error.constructor?.name) || error.name
 }
 
 function addErrorProperties (object, error) {

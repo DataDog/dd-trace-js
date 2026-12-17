@@ -483,6 +483,16 @@ describe('spanFormat', () => {
 
         assert.strictEqual(formatError(error)[ERROR_TYPE], 'Error')
       })
+
+      it('should use the constructor name of an error-like value without a name', () => {
+        class ServiceFailure {
+          constructor () {
+            this.message = 'unavailable'
+          }
+        }
+
+        assert.strictEqual(formatError(new ServiceFailure())[ERROR_TYPE], 'ServiceFailure')
+      })
     })
 
     it('should skip error properties without a value', () => {
