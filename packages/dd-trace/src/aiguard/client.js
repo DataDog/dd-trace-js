@@ -162,15 +162,18 @@ class AIGuardClient {
    * @param {{ status: number, body: unknown }} response
    * @returns {NonNullable<ReturnType<typeof parseEvaluationResponse>>}
    */
-  #parseResponse (response) {
-    if (response.status !== 200) {
-      throw new AIGuardClientError(`AI Guard service call failed, status ${response.status}`, {
-        errors: /** @type {{ errors?: Array<unknown> }|undefined} */ (response.body)?.errors,
+  #parseResponse ({ status, body }) {
+    if (status !== 200) {
+      const message = this.#transport.name === 'agent' && (status === 401 || status === 403)
+        ? `AI Guard rejected the Agent's credentials, status ${status}. Check the Agent's API and application keys.`
+        : `AI Guard service call failed, status ${status}`
+      throw new AIGuardClientError(message, {
+        errors: /** @type {{ errors?: Array<unknown> }|undefined} */ (body)?.errors,
         telemetryType: TAGS.ERROR_TYPE_STATUS,
       })
     }
 
-    const evaluation = parseEvaluationResponse(response.body)
+    const evaluation = parseEvaluationResponse(body)
     if (!evaluation) {
       throw new AIGuardClientError('AI Guard service returned an unexpected response', {
         telemetryType: TAGS.ERROR_TYPE_RESPONSE,

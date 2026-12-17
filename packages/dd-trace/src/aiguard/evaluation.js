@@ -436,7 +436,7 @@ class EvaluationReporter {
    * @param {string} errorType
    */
   fail (report, errorType) {
-    report.metaStruct.messages = this.#buildMessagesForMetaStruct(report.messages, report.telemetryTags)
+    // Only finish() has a verdict and any redaction replacements needed to report messages.
     aiguardMetrics.count(TAGS.TELEMETRY_REQUESTS, { error: true, ...report.telemetryTags }).inc(1)
     aiguardMetrics.count(TAGS.TELEMETRY_ERROR, { type: errorType, ...report.telemetryTags }).inc(1)
   }

@@ -205,6 +205,15 @@ describe('AI Guard Agent transport', () => {
   })
 
   for (const status of [401, 403]) {
+    it(`preserves forwarded API errors and the Agent credential diagnostic on ${status}`, async () => {
+      const errors = [{ status: String(status), code: 'insufficient_scope', title: 'Access denied' }]
+      evaluate = res => res.writeHead(status, { 'Datadog-Agent-Version': '7.79.0' }).end(JSON.stringify({ errors }))
+      await assert.rejects(client().evaluate(messages, meta), {
+        name: 'AIGuardClientError', message: /Agent's credentials/, telemetryType: 'bad_status', errors,
+      })
+      assert.deepEqual(requests.map(r => r.url), ['/prefix/info', path])
+    })
+
     it(`identifies rejected Agent credentials on ${status} even without JSON`, async () => {
       evaluate = res => res.writeHead(status).end('not authorized')
       await assert.rejects(client().evaluate(messages, meta), {

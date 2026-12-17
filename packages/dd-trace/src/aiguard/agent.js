@@ -123,12 +123,6 @@ class AgentRoute {
       agent_error: code ? (typeof code === 'string' && PROXY_ERRORS.has(code) ? code : 'other') : 'none',
     }).inc(1)
 
-    if (status === 401 || status === 403) {
-      throw new AIGuardClientError(
-        `AI Guard rejected the Agent's credentials, status ${status}. Check the Agent's API and application keys.`,
-        { telemetryType: TAGS.ERROR_TYPE_STATUS }
-      )
-    }
     // Registered Agent handlers set a version even on a forwarded 404. A late response from
     // a previous route must not invalidate a newly discovered one.
     if (status === 404 && headers['datadog-agent-version'] === undefined) {
