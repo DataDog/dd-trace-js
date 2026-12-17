@@ -201,6 +201,7 @@
       {
         "implementation": "E",
         "type": "string",
+        "namespace": "agent",
         "configurationNames": [
           "hostname"
         ],
@@ -292,7 +293,7 @@
           "experimental.aiguard.mcpEnabled"
         ],
         "default": "true",
-        "description": "Identify the MCP server of the MCP tool calls that AI Guard evaluates."
+        "description": "Identify the provider-managed MCP servers, and the client-managed MCP servers listed through @modelcontextprotocol/sdk 1.27.1 or later, of the tool calls that the AI Guard OpenAI integration evaluates, and add them to those evaluations."
       }
     ],
     "DD_AI_GUARD_REDACTION_ENABLED": [
@@ -409,6 +410,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "configurationNames": [
           "apmTracingEnabled"
         ],
@@ -886,6 +888,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "configurationNames": [
           "codeOriginForSpans.enabled"
         ],
@@ -896,6 +899,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "default": "false",
         "configurationNames": [
           "codeOriginForSpans.experimental.exit_spans.enabled"
@@ -1080,6 +1084,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "namespace": "resource",
         "configurationNames": [
           "env"
         ],
@@ -1765,6 +1770,7 @@
       {
         "implementation": "C",
         "type": "string",
+        "namespace": "logging",
         "default": "debug",
         "configurationNames": [
           "logLevel"
@@ -1891,7 +1897,7 @@
         "configurationNames": [
           "profiling"
         ],
-        "allowed": "false|true|auto|1|0",
+        "allowed": "false|true|auto|ready|1|0",
         "transform": "normalizeProfilingEnabled",
         "default": "false",
         "__TODO__": "The alias is deprecated and should log. This needs an re-implementation.",
@@ -2029,6 +2035,7 @@
       {
         "implementation": "A",
         "type": "decimal",
+        "namespace": "remoteConfig",
         "configurationNames": [
           "remoteConfig.pollInterval"
         ],
@@ -2169,6 +2176,7 @@
       {
         "implementation": "A",
         "type": "map",
+        "namespace": "resource",
         "default": "",
         "configurationNames": [
           "tags"
@@ -2357,6 +2365,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "namespace": "agent",
         "configurationNames": [
           "port"
         ],
@@ -2881,6 +2890,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "configurationNames": [
           "clientIpEnabled"
         ],
@@ -2891,6 +2901,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "namespace": "tracing",
         "configurationNames": [
           "clientIpHeader"
         ],
@@ -2902,6 +2913,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "namespace": "cloudPayloadTagging",
         "configurationNames": [
           "cloudPayloadTagging.maxDepth"
         ],
@@ -2913,6 +2925,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "namespace": "cloudPayloadTagging",
         "configurationNames": [
           "cloudPayloadTagging.request"
         ],
@@ -2924,6 +2937,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "namespace": "cloudPayloadTagging",
         "configurationNames": [
           "cloudPayloadTagging.response"
         ],
@@ -3419,6 +3433,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "default": "false",
         "configurationNames": [
           "inferredProxyServicesEnabled"
@@ -4221,6 +4236,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "namespace": "tracing",
         "configurationNames": [
           "reportHostname"
         ],
@@ -4359,6 +4375,7 @@
       {
         "implementation": "C",
         "type": "boolean",
+        "namespace": "logging",
         "configurationNames": [
           "startupLogs"
         ],
@@ -4528,6 +4545,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "namespace": "resource",
         "configurationNames": [
           "version"
         ],

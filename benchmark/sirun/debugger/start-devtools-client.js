@@ -76,6 +76,7 @@ const captureTimeoutMs = Number(process.env.DD_DYNAMIC_INSTRUMENTATION_CAPTURE_T
 const evaluationTimeoutMs = Number(process.env.DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS || '50')
 const url = new URL('http://127.0.0.1:8126')
 const service = 'debugger-benchmark'
+const tags = { 'runtime-id': 'debugger-benchmark' }
 const config = {
   DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED: false,
   DD_TRACE_GIT_METADATA_ENABLED: false,
@@ -91,12 +92,13 @@ const config = {
   },
   env: undefined,
   hostname: 'debugger-benchmark',
+  logging: { DD_TRACE_LOG_LEVEL: 'error' },
   logLevel: 'error',
   port: 8126,
   service,
-  resource: { DD_SERVICE: service },
-  tags: { 'runtime-id': 'debugger-benchmark' },
-  agent: { DD_TRACE_AGENT_URL: url },
+  resource: { DD_SERVICE: service, DD_TAGS: tags },
+  tags,
+  agent: { DD_AGENT_HOST: 'debugger-benchmark', DD_TRACE_AGENT_PORT: 8126, DD_TRACE_AGENT_URL: url },
   url,
   version: undefined,
 }
@@ -157,8 +159,9 @@ function startDebugger (onProbeInstalled) {
           maxLength: intEnv('MAX_LENGTH'),
         },
         // Accept every hit instead of letting the real-time per-probe limiter vary
-        // the amount of captured work.
+        // the amount of captured work, or the budget cap it.
         sampling: { snapshotsPerSecond: 1e10 },
+        budget: { limit: Number.MAX_SAFE_INTEGER },
       })
       cb(action, conf, 'id', (error) => {
         if (error) throw error

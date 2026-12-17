@@ -91,6 +91,7 @@ function start (config, rcInstance) {
   const probeChannel = new MessageChannel()
   const logChannel = new MessageChannel()
   configChannel = new MessageChannel()
+  const budgetChannel = new MessageChannel()
 
   const debuggerGlobals = globalThis[Symbol.for('dd-trace')]
   debuggerGlobals.utilTypes = types
@@ -107,7 +108,9 @@ function start (config, rcInstance) {
   metricsFlushTimer.unref?.()
   dc.subscribe(TELEMETRY_APP_CLOSING_CHANNEL, flushMetrics)
 
-  const probeSamplerBuffer = installProbeSampler(guardrailMetrics, config)
+  const probeSamplerBuffer = installProbeSampler(guardrailMetrics, config, (probeIndex, exhausted) => {
+    budgetChannel.port2.postMessage({ probeIndex, exhausted })
+  })
 
   readProbeFile(config.dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_PROBE_FILE, (probes) => {
     const action = 'apply'
@@ -157,11 +160,12 @@ function start (config, rcInstance) {
           probePort: probeChannel.port1,
           logPort: logChannel.port1,
           configPort: configChannel.port1,
+          budgetPort: budgetChannel.port1,
           probeSamplerBuffer,
           guardrailMetricsBuffer,
           pauseDurationBuffer,
         },
-        transferList: [probeChannel.port1, logChannel.port1, configChannel.port1],
+        transferList: [probeChannel.port1, logChannel.port1, configChannel.port1, budgetChannel.port1],
       }
     )
 
@@ -190,6 +194,8 @@ function start (config, rcInstance) {
     logChannel.port2.unref?.()
     configChannel.port1.unref?.()
     configChannel.port2.unref?.()
+    budgetChannel.port1.unref?.()
+    budgetChannel.port2.unref?.()
   })
 }
 

@@ -42,16 +42,15 @@ for (const cidr of privateCIDRs) {
   privateIPMatcher.addSubnet(address, Number.parseInt(prefix, 10), net.isIPv6(address) ? 'ipv6' : 'ipv4')
 }
 
-function extractIp (config, req) {
+function extractIp (clientIpHeader, req) {
   const headers = req.headers
-  if (config.clientIpHeader) {
+  if (clientIpHeader) {
     if (!headers) return
 
-    const ipHeaderName = config.clientIpHeader
-    const header = headers[ipHeaderName]
+    const header = headers[clientIpHeader]
     if (typeof header !== 'string') return
 
-    const ip = findFirstIp(header, ipHeaderName === FORWARED_HEADER_NAME)
+    const ip = findFirstIp(header, clientIpHeader === FORWARED_HEADER_NAME)
     return ip.public || ip.private
   }
 

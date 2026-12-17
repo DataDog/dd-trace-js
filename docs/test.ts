@@ -808,6 +808,10 @@ llmobs.registerProcessor((llmobsSpan) => {
     llmobsSpan.expectedOutput = { redacted: true }
   }
 
+  if (llmobsSpan.intent !== undefined) {
+    llmobsSpan.intent = '[redacted]'
+  }
+
   return llmobsSpan
 })
 

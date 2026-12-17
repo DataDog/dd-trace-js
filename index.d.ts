@@ -928,7 +928,9 @@ declare namespace tracer {
          */
         redactionEnabled?: boolean,
         /**
-         * Whether AI Guard identifies the MCP server of the MCP tool calls it evaluates.
+         * Whether the AI Guard OpenAI integration identifies the MCP servers of the tool calls it evaluates,
+         * and adds them to those evaluations: the provider-managed servers of the model request, and the
+         * client-managed servers whose tools `@modelcontextprotocol/sdk` 1.27.1 or later clients list.
          * When `false`, MCP tool calls are evaluated as ordinary tool calls.
          * @default true
          * @env DD_AI_GUARD_MCP_ENABLED
@@ -4704,6 +4706,12 @@ declare namespace tracer {
        * Delete this property or set it to `undefined` to omit the expected output.
        */
       expectedOutput?: JSONType
+
+      /**
+       * The intent that the agent gave for an MCP server tool call.
+       * Set it to a redacted value to redact it, or to `undefined` to omit it.
+       */
+      intent?: string
 
       /**
        * Get a tag from the span.
