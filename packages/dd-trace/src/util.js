@@ -202,7 +202,7 @@ function addErrorProperties (object, error) {
   object[ERROR_MESSAGE] = error.message || (error.code ?? '')
   object[ERROR_TYPE] = getErrorType(error) ?? ''
   object[ERROR_STACK] = error.stack ?? ''
-  object[ERROR_FULL_SERIALIZED] = inspect(error, { colors: true })
+  object[ERROR_FULL_SERIALIZED] = inspect(error)
   return object
 }
 
@@ -211,7 +211,7 @@ function addErrorTagsToSpan (span, error) {
     // TODO: Do not create a new object here, just add the properties to the span
     span.addTags(addErrorProperties({}, error))
   } else {
-    span.addTag(ERROR_FULL_SERIALIZED, inspect(error, { colors: true }))
+    span.addTag(ERROR_FULL_SERIALIZED, inspect(error))
   }
 }
 

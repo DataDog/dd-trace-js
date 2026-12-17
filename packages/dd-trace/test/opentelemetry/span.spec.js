@@ -590,6 +590,10 @@ describe('OTel Span', () => {
     assert.strictEqual(tags[ERROR_TYPE], 'TestError')
     assert.strictEqual(tags[ERROR_MESSAGE], error.message)
     assert.strictEqual(tags[ERROR_STACK], error.stack)
+    assert.strictEqual(tags[ERROR_FULL_SERIALIZED], inspect(error))
+    assert.match(tags[ERROR_FULL_SERIALIZED], /^ {2}abc: 123,$/m)
+    assert.match(tags[ERROR_FULL_SERIALIZED], /^ {2}\[cause\]: TypeError: cause$/m)
+    assert.ok(!tags[ERROR_FULL_SERIALIZED].includes('\u001b'))
 
     const events = span._ddSpan._events
     assert.strictEqual(events.length, 1)
