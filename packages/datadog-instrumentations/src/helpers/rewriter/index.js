@@ -8,6 +8,7 @@ const instrumentations = require('./instrumentations')
 const { getScaRewriteTarget } = require('./sca/targets')
 const { getRewriteTarget } = require('./targets')
 const {
+  ESM_REWRITE_MARKER,
   appendPublish,
   getDcPolyfillSpecifier,
   getSourceText,
@@ -56,11 +57,11 @@ function normalizeFilename (filename) {
 }
 
 /**
- * @param {string|Buffer|ArrayBuffer|Uint8Array} content
+ * @param {import('node:module').ModuleSource} content
  * @param {string} filename
  * @param {string} [format]
  * @param {{ moduleName: string, filePath: string, activate?: boolean, sourceMatch?: string }} [target]
- * @returns {string|Buffer|ArrayBuffer|Uint8Array}
+ * @returns {import('node:module').ModuleSource}
  */
 function rewrite (content, filename, format, target) {
   if (!content) return content
@@ -83,7 +84,9 @@ function rewrite (content, filename, format, target) {
     const version = getVersion(filename, filePath)
     if (!version) return content
 
-    const matchedSource = sourceMatch && getSourceText(content)
+    const isEsm = moduleType === 'esm'
+    const matchedSource = sourceMatch || isEsm ? getSourceText(content) : undefined
+    if (isEsm && matchedSource?.includes(ESM_REWRITE_MARKER)) return content
     if (sourceMatch && !matchedSource?.includes(sourceMatch)) return content
 
     const transformer = getMatcher(moduleType).getTransformer(moduleName, version, filePath)
@@ -93,12 +96,13 @@ function rewrite (content, filename, format, target) {
     const source = matchedSource ?? getSourceText(content)
 
     if (!transformer) {
-      return appendPublish(
+      const code = appendPublish(
         source,
         ORCHESTRION_LOAD_CHANNEL,
         { moduleName, version, result: 'unsupported' },
         moduleType
       )
+      return isEsm ? code + ESM_REWRITE_MARKER : code
     }
 
     let { code, map } = transformSource(transformer, source, moduleType)
@@ -108,6 +112,7 @@ function rewrite (content, filename, format, target) {
       code = appendPublish(code, ORCHESTRION_LOAD_CHANNEL, { moduleName, version, result }, moduleType)
     }
 
+    if (isEsm && (code !== source || map)) code += ESM_REWRITE_MARKER
     return inlineSourceMap(code, map)
   } catch (e) {
     log.error(e)

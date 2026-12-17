@@ -166,14 +166,15 @@ describe('telemetry', () => {
           service_2: 'remapped_service_2',
         },
       },
-      agent: {},
-      hostname: 'localhost',
-      port: traceAgent.address().port,
-      resource: { DD_SERVICE: 'test service' },
-      version: '1.2.3-beta4',
-      env: 'preprod',
-      tags: {
-        'runtime-id': '1a2b3c',
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: traceAgent.address().port,
+      },
+      resource: {
+        DD_SERVICE: 'test service',
+        DD_VERSION: '1.2.3-beta4',
+        DD_ENV: 'preprod',
+        DD_TAGS: { 'runtime-id': '1a2b3c' },
       },
       circularObject,
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
@@ -333,9 +334,10 @@ describe('telemetry', () => {
           DD_TELEMETRY_HEARTBEAT_INTERVAL: 60000,
           DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
         },
-        agent: {},
-        hostname: 'localhost',
-        port: (/** @type {import('net').AddressInfo} */ (server.address())).port,
+        agent: {
+          DD_AGENT_HOST: 'localhost',
+          DD_TRACE_AGENT_PORT: (/** @type {import('net').AddressInfo} */ (server.address())).port,
+        },
         appsec: { DD_APPSEC_SCA_ENABLED: false },
       })
 
@@ -413,18 +415,21 @@ describe('telemetry app-heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
-      resource: { DD_SERVICE: 'test service' },
-      version: '1.2.3-beta4',
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
+      resource: {
+        DD_SERVICE: 'test service',
+        DD_VERSION: '1.2.3-beta4',
+        DD_ENV: 'preprod',
+        DD_TAGS: {
+          'runtime-id': '1a2b3c',
+        },
+      },
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: {
-        'runtime-id': '1a2b3c',
-      },
     }, { _pluginsByName: pluginsByName })
     clock.tick(HEARTBEAT_INTERVAL)
     assert.strictEqual(beats, 1)
@@ -489,16 +494,19 @@ describe('Telemetry profiler product', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: DEFAULT_HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
-      resource: { DD_SERVICE: 'test service' },
-      version: '1.2.3-beta4',
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
+      resource: {
+        DD_SERVICE: 'test service',
+        DD_VERSION: '1.2.3-beta4',
+        DD_ENV: 'preprod',
+        DD_TAGS: { 'runtime-id': '1a2b3c' },
+      },
       appsec: { DD_APPSEC_ENABLED: false, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: profilingEnabled },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: { 'runtime-id': '1a2b3c' },
     }
     telemetry.start(config, { _pluginsByName: {} })
     return config
@@ -700,18 +708,21 @@ describe('Telemetry extended heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
-      resource: { DD_SERVICE: 'test service' },
-      version: '1.2.3-beta4',
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
+      resource: {
+        DD_SERVICE: 'test service',
+        DD_VERSION: '1.2.3-beta4',
+        DD_ENV: 'preprod',
+        DD_TAGS: {
+          'runtime-id': '1a2b3c',
+        },
+      },
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: {
-        'runtime-id': '1a2b3c',
-      },
     }, pluginManager)
     clock.tick(DEFAULT_EXTENDED_HEARTBEAT_INTERVAL)
     assert.strictEqual(extendedHeartbeatRequest, 'app-extended-heartbeat')
@@ -747,18 +758,21 @@ describe('Telemetry extended heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
-      resource: { DD_SERVICE: 'test service' },
-      version: '1.2.3-beta4',
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
+      resource: {
+        DD_SERVICE: 'test service',
+        DD_VERSION: '1.2.3-beta4',
+        DD_ENV: 'preprod',
+        DD_TAGS: {
+          'runtime-id': '1a2b3c',
+        },
+      },
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: {
-        'runtime-id': '1a2b3c',
-      },
     }
 
     telemetry.start(config, pluginManager)
@@ -856,18 +870,21 @@ describe('Telemetry extended heartbeat', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
-      resource: { DD_SERVICE: 'test service' },
-      version: '1.2.3-beta4',
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
+      resource: {
+        DD_SERVICE: 'test service',
+        DD_VERSION: '1.2.3-beta4',
+        DD_ENV: 'preprod',
+        DD_TAGS: {
+          'runtime-id': '1a2b3c',
+        },
+      },
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: {
-        'runtime-id': '1a2b3c',
-      },
     }
 
     telemetry.start(config, pluginManager)
@@ -954,18 +971,21 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
-      resource: { DD_SERVICE: 'test service' },
-      version: '1.2.3-beta4',
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
+      resource: {
+        DD_SERVICE: 'test service',
+        DD_VERSION: '1.2.3-beta4',
+        DD_ENV: 'preprod',
+        DD_TAGS: {
+          'runtime-id': '1a2b3c',
+        },
+      },
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: {
-        'runtime-id': '1a2b3c',
-      },
     }, {
       _pluginsByName: pluginsByName,
     })
@@ -1049,18 +1069,21 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
-      resource: { DD_SERVICE: 'test service' },
-      version: '1.2.3-beta4',
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
+      resource: {
+        DD_SERVICE: 'test service',
+        DD_VERSION: '1.2.3-beta4',
+        DD_ENV: 'preprod',
+        DD_TAGS: {
+          'runtime-id': '1a2b3c',
+        },
+      },
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: {
-        'runtime-id': '1a2b3c',
-      },
     }, {
       _pluginsByName: pluginsByName,
     })
@@ -1126,18 +1149,21 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
-      resource: { DD_SERVICE: 'test service' },
-      version: '1.2.3-beta4',
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
+      resource: {
+        DD_SERVICE: 'test service',
+        DD_VERSION: '1.2.3-beta4',
+        DD_ENV: 'preprod',
+        DD_TAGS: {
+          'runtime-id': '1a2b3c',
+        },
+      },
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: {
-        'runtime-id': '1a2b3c',
-      },
     }, {
       _pluginsByName: pluginsByName,
     })
@@ -1194,18 +1220,21 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
-      resource: { DD_SERVICE: 'test service' },
-      version: '1.2.3-beta4',
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
+      resource: {
+        DD_SERVICE: 'test service',
+        DD_VERSION: '1.2.3-beta4',
+        DD_ENV: 'preprod',
+        DD_TAGS: {
+          'runtime-id': '1a2b3c',
+        },
+      },
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: {
-        'runtime-id': '1a2b3c',
-      },
     }, {
       _pluginsByName: pluginsByName,
     })
@@ -1284,18 +1313,21 @@ describe('Telemetry retry', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
-      resource: { DD_SERVICE: 'test service' },
-      version: '1.2.3-beta4',
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
+      resource: {
+        DD_SERVICE: 'test service',
+        DD_VERSION: '1.2.3-beta4',
+        DD_ENV: 'preprod',
+        DD_TAGS: {
+          'runtime-id': '1a2b3c',
+        },
+      },
       appsec: { DD_APPSEC_ENABLED: true, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: true },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: {
-        'runtime-id': '1a2b3c',
-      },
     },
     {
       _pluginsByName: pluginsByName,
@@ -1559,14 +1591,15 @@ describe('AVM OSS', () => {
               DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
             },
             tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: '' },
-            agent: {},
-            hostname: 'localhost',
-            port: traceAgent.address().port,
-            resource: { DD_SERVICE: 'test service' },
-            version: '1.2.3-beta4',
-            env: 'preprod',
-            tags: {
-              'runtime-id': '1a2b3c',
+            agent: {
+              DD_AGENT_HOST: 'localhost',
+              DD_TRACE_AGENT_PORT: traceAgent.address().port,
+            },
+            resource: {
+              DD_SERVICE: 'test service',
+              DD_VERSION: '1.2.3-beta4',
+              DD_ENV: 'preprod',
+              DD_TAGS: { 'runtime-id': '1a2b3c' },
             },
             appsec: { DD_APPSEC_ENABLED: false, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
             profiling: { DD_PROFILING_ENABLED: false },
@@ -1677,16 +1710,19 @@ describe('Telemetry runtime detection', () => {
         DD_TELEMETRY_HEARTBEAT_INTERVAL: DEFAULT_HEARTBEAT_INTERVAL,
         DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
       },
-      agent: {},
-      hostname: 'localhost',
-      port: 0,
-      resource: { DD_SERVICE: 'test service' },
-      version: '1.2.3-beta4',
+      agent: {
+        DD_AGENT_HOST: 'localhost',
+        DD_TRACE_AGENT_PORT: 0,
+      },
+      resource: {
+        DD_SERVICE: 'test service',
+        DD_VERSION: '1.2.3-beta4',
+        DD_ENV: 'preprod',
+        DD_TAGS: { 'runtime-id': '1a2b3c' },
+      },
       appsec: { DD_APPSEC_ENABLED: false, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: 'false' },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-      env: 'preprod',
-      tags: { 'runtime-id': '1a2b3c' },
     }, { _pluginsByName: {} })
 
     return capturedApplication

@@ -94,11 +94,11 @@ describe('test agent helper', () => {
 
     it('rebuilds the tracer on close+load even with identical args', async () => {
       await agent.load([])
-      const firstId = global._ddtrace._tracer._config.tags['runtime-id']
+      const firstId = global._ddtrace._tracer._config.resource.DD_TAGS['runtime-id']
       await agent.close()
 
       await agent.load([])
-      const secondId = global._ddtrace._tracer._config.tags['runtime-id']
+      const secondId = global._ddtrace._tracer._config.resource.DD_TAGS['runtime-id']
       assert.notStrictEqual(secondId, firstId)
     })
 
@@ -203,34 +203,34 @@ describe('test agent helper', () => {
     it('rebuilds the tracer when tracerConfig differs between consecutive loads', async () => {
       await agent.load([], {}, { service: 'first', codeOriginForSpans: { enabled: false } })
       const firstConfig = global._ddtrace._tracer._config
-      assert.strictEqual(firstConfig.codeOriginForSpans.enabled, false)
+      assert.strictEqual(firstConfig.tracing.DD_CODE_ORIGIN_FOR_SPANS_ENABLED, false)
 
       await agent.load([], {}, { service: 'second', codeOriginForSpans: { enabled: true } })
       const secondConfig = global._ddtrace._tracer._config
       assert.notStrictEqual(secondConfig, firstConfig)
-      assert.strictEqual(secondConfig.codeOriginForSpans.enabled, true)
+      assert.strictEqual(secondConfig.tracing.DD_CODE_ORIGIN_FOR_SPANS_ENABLED, true)
       assert.strictEqual(secondConfig.resource.DD_SERVICE, 'second')
     })
 
     it('rebuilds when a previously-passed tracerConfig is mutated in place', async () => {
       const cfg = { service: 'first' }
       await agent.load([], {}, cfg)
-      const firstId = global._ddtrace._tracer._config.tags['runtime-id']
+      const firstId = global._ddtrace._tracer._config.resource.DD_TAGS['runtime-id']
 
       cfg.service = 'second'
       await agent.load([], {}, cfg)
-      assert.notStrictEqual(global._ddtrace._tracer._config.tags['runtime-id'], firstId)
+      assert.notStrictEqual(global._ddtrace._tracer._config.resource.DD_TAGS['runtime-id'], firstId)
       assert.strictEqual(global._ddtrace._tracer._config.resource.DD_SERVICE, 'second')
     })
 
     it('rebuilds the tracer when a DD_* env changes between consecutive loads', async () => {
       await agent.load([])
-      const firstId = global._ddtrace._tracer._config.tags['runtime-id']
+      const firstId = global._ddtrace._tracer._config.resource.DD_TAGS['runtime-id']
 
       process.env.DD_RUNTIME_METRICS_FLUSH_INTERVAL = '5000'
       try {
         await agent.load([])
-        assert.notStrictEqual(global._ddtrace._tracer._config.tags['runtime-id'], firstId)
+        assert.notStrictEqual(global._ddtrace._tracer._config.resource.DD_TAGS['runtime-id'], firstId)
       } finally {
         delete process.env.DD_RUNTIME_METRICS_FLUSH_INTERVAL
       }
@@ -238,12 +238,12 @@ describe('test agent helper', () => {
 
     it('rebuilds the tracer when an OTEL_* env changes between consecutive loads', async () => {
       await agent.load([])
-      const firstId = global._ddtrace._tracer._config.tags['runtime-id']
+      const firstId = global._ddtrace._tracer._config.resource.DD_TAGS['runtime-id']
 
       process.env.OTEL_LOG_LEVEL = 'debug'
       try {
         await agent.load([])
-        assert.notStrictEqual(global._ddtrace._tracer._config.tags['runtime-id'], firstId)
+        assert.notStrictEqual(global._ddtrace._tracer._config.resource.DD_TAGS['runtime-id'], firstId)
       } finally {
         delete process.env.OTEL_LOG_LEVEL
       }

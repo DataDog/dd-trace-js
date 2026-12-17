@@ -23,6 +23,9 @@ const moduleVersions = {}
 // string literals as this file's own inline map.
 // eslint-disable-next-line unicorn/no-useless-concat -- Keep the source-map marker non-contiguous.
 const SOURCE_MAP_PREFIX = '//# sourceMapping' + 'URL=data:application/json;base64,'
+// A required ESM file can also reach _compile, and async hooks run in a separate
+// thread. Keep the rewrite marker with the source rather than in a URL cache.
+const ESM_REWRITE_MARKER = '\n/* dd-trace:orchestrion-rewritten */\n'
 
 /**
  * @param {Transformer} transformer
@@ -150,6 +153,7 @@ function getVersion (filename, filePath) {
 }
 
 module.exports = {
+  ESM_REWRITE_MARKER,
   appendPublish,
   getDcPolyfillSpecifier,
   getSourceText,
