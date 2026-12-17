@@ -114,7 +114,14 @@ describe('storage', () => {
     assert.strictEqual(testStorage2.getStore(handle), store)
     assert.strictEqual(testStorage.getStore(() => {}), undefined)
     assert.strictEqual(testStorage.getStore(Object.create(Object.getPrototypeOf(handle))), undefined)
-    assert.strictEqual(testStorage.getStore(new Proxy(handle, {})), undefined)
+    const proxy = new Proxy(handle, {
+      get () { assert.fail('reading an unknown handle') },
+      getPrototypeOf () { assert.fail('inspecting an unknown handle') },
+    })
+    assert.strictEqual(testStorage.getStore(proxy), undefined)
+
+    Object.setPrototypeOf(handle, null)
+    assert.strictEqual(testStorage.getStore(handle), store)
   })
 
   it('should report no store once entered with undefined', () => {

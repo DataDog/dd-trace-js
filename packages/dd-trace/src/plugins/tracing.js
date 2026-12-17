@@ -272,6 +272,9 @@ class TracingPlugin extends Plugin {
       const currentStore = createLegacyScope(store, span)
       if (enterOrCtx === true) {
         legacyStorage.enterWith(currentStore)
+      } else if (this.constructor.bindsRawStore) {
+        enterOrCtx.parentStore = store
+        enterOrCtx.currentStore = currentStore
       } else {
         enterOrCtx.parentStore = getStoreView(store)
         enterOrCtx.currentStore = getStoreView(currentStore)
