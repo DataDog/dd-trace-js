@@ -11,7 +11,6 @@ const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 const { AIGuardAbortError } = require('../../../src/aiguard/errors')
-const { linkMcpTools, recordListedTools } = require('../../../src/aiguard/integrations/mcp')
 const { createClientServer } = require('../../../src/aiguard/mcp-servers')
 const { SOURCE_AUTO } = require('../../../src/aiguard/tags')
 
@@ -73,17 +72,6 @@ const exec = promisify(execFile)
  */
 function chatFunction (tool) {
   return tool.type === 'function' ? tool.function : undefined
-}
-
-/**
- * Links the request tools and fails the test when no tool links.
- *
- * @param {Parameters<typeof linkMcpTools>} args
- */
-function mustLink (...args) {
-  const link = linkMcpTools(...args)
-  assert.ok(link)
-  return link
 }
 
 describe('AIGuard MCP integration', () => {
@@ -582,41 +570,31 @@ describe('AIGuard MCP integration', () => {
   })
 
   describe('listed tool registry', () => {
-    const server = /** @type {import('../../../src/aiguard/mcp-servers').ClientServer} */ (
-      createClientServer({ type: 'streamable_http', url: 'https://mcp.example.com/mcp' })
-    )
-
-    /**
-     * @param {string} name
-     */
-    function listTool (name) {
-      const tool = { name, inputSchema: { type: 'object', properties: { q: { type: 'string' } } } }
-      recordListedTools(server, [tool])
-      return tool
-    }
+    const transportInfo = { type: 'streamable_http', url: 'https://mcp.example.com/mcp' }
 
     it('links a function tool by the identity of its parameters only', () => {
-      const listed = listTool('search')
+      const [listed] = listTools(createClient(transportInfo), ['search'])
 
-      const byName = linkMcpTools([
+      const byName = mcp.linkMcpTools([
         { type: 'function', function: { name: 'search', parameters: { ...listed.inputSchema } } },
       ], chatFunction)
-      const bySchema = mustLink([
+      const bySchema = mcp.linkMcpTools([
         { type: 'function', function: { name: 'srv__search', parameters: listed.inputSchema } },
       ], chatFunction)
 
       assert.strictEqual(byName, undefined)
-      assert.strictEqual(bySchema.get('srv__search')?.server, server)
+      assert.ok(bySchema)
+      assert.deepStrictEqual(bySchema.get('srv__search')?.server, createClientServer(transportInfo))
       assert.strictEqual(bySchema.get('srv__search')?.originalName, 'search')
       assert.strictEqual(bySchema.get('search'), undefined)
     })
 
     it('ignores listed tools without a server, a name or a schema', () => {
       const schema = { type: 'object' }
-      recordListedTools(undefined, [{ name: 'search', inputSchema: schema }])
-      recordListedTools(server, [{ name: 'search' }, { inputSchema: schema }, null])
+      listToolsResultChannel.publish({ transportInfo: undefined, tools: [{ name: 'search', inputSchema: schema }] })
+      listToolsResultChannel.publish({ transportInfo, tools: [{ name: 'search' }, { inputSchema: schema }, null] })
 
-      const link = linkMcpTools([
+      const link = mcp.linkMcpTools([
         { type: 'function', function: { name: 'search', parameters: schema } },
         null,
         'not a tool',

@@ -6,13 +6,14 @@ const { inspect, isDeepStrictEqual } = require('node:util')
 const vm = require('node:vm')
 
 const msgpack = require('@msgpack/msgpack')
+const { channel } = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 const { storage } = require('../../../datadog-core')
 const aiguardAutoInstrumentation = require('../../src/aiguard')
-const { linkMcpTools, recordListedTools } = require('../../src/aiguard/integrations/mcp')
+const mcpIntegration = require('../../src/aiguard/integrations/mcp')
 const { RequestServers, createClientServer } = require('../../src/aiguard/mcp-servers')
 const { getChatCompletionsOutputEvaluations } = require('../../src/aiguard/messages/openai')
 const NoopAIGuard = require('../../src/aiguard/noop')
@@ -21,6 +22,7 @@ const agent = require('../plugins/agent')
 const { assertObjectContains } = require('../../../../integration-tests/helpers')
 
 const tracerVersion = require('../../../../package.json').version
+const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
 const telemetryMetrics = require('../../src/telemetry/metrics')
 const aiguardMetrics = telemetryMetrics.manager.namespace('ai_guard')
 const { USER_KEEP } = require('../../../../ext/priority')
@@ -1695,9 +1697,14 @@ describe('AIGuard SDK', () => {
       mockRequest(allow)
       const search = { name: 'search', inputSchema: { type: 'object' } }
       const read = { name: 'read', inputSchema: { type: 'object' } }
-      recordListedTools(createClientServer({ type: 'sse', url: 'https://one.example.com/sse' }), [search])
-      recordListedTools(createClientServer({ type: 'stdio', command: '/usr/bin/uvx', args: ['pkg'] }), [read])
-      const link = linkMcpTools([
+      mcpIntegration.enable()
+      listToolsResultChannel.publish({ transportInfo: { type: 'sse', url: 'https://one.example.com/sse' }, tools: [search] })
+      listToolsResultChannel.publish({
+        transportInfo: { type: 'stdio', command: '/usr/bin/uvx', args: ['pkg'] },
+        tools: [read],
+      })
+      mcpIntegration.disable()
+      const link = mcpIntegration.linkMcpTools([
         { type: 'function', function: { name: 'one_search', parameters: search.inputSchema } },
         { type: 'function', function: { name: 'two_read', parameters: read.inputSchema } },
       ], tool => tool.function)

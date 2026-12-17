@@ -101,4 +101,4 @@ function linkMcpTools (requestTools, getFunction) {
   return tools
 }
 
-module.exports = { enable, disable, linkMcpTools, recordListedTools }
+module.exports = { enable, disable, linkMcpTools }
