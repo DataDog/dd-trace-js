@@ -83,7 +83,7 @@ const log = {
     const logger = options.logger
     const logLevel = options.logLevel ??
         getValueFromEnvSources('DD_TRACE_LOG_LEVEL', true) ??
-        defaults?.logLevel
+        defaults?.['logging.DD_TRACE_LOG_LEVEL']
     const enabled = getValueFromEnvSources('DD_TRACE_DEBUG', true) ??
       // TODO: Handle this by adding a log buffer so that configure may be called with the actual configurations.
       // eslint-disable-next-line eslint-rules/eslint-process-env

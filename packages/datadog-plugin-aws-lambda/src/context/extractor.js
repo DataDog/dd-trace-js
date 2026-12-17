@@ -1,14 +1,17 @@
 'use strict'
 
-// Ported from datadog-lambda-js at da9fc3c0; propagation itself stays core-owned.
+// Context extraction ported from datadog-lambda-js at da9fc3c0.
+// DSM checkpoints and Kinesis decoding follow e9cf0369; propagation stays core-owned.
 const log = require('../../../dd-trace/src/log')
 const guards = require('../event-type-guards')
 const { addMetadata, addStepFunctionContext } = require('../xray')
+const { checkpointRecords, setConsumeCheckpoint } = require('./data-streams')
 const {
   getSNSHeaders,
   getSNSSQSHeaders,
   getSQSHeaders,
   getEventBridgeSQSHeaders,
+  getKinesisHeaders,
   extractKinesis,
   extractMSK,
   extractDurableExecution,
@@ -33,7 +36,7 @@ class TraceContextExtractor {
 
   /**
    * One extractor per invocation keeps source first-use Step Functions caching invocation-local.
-   * @param {import('../../../dd-trace/src/opentracing/tracer')} tracer Core tracer.
+   * @param {import('../../../dd-trace/src/tracer')} tracer Core tracer.
    * @param {import('./types').ExtractorConfig} config Lambda configuration.
    */
   constructor (tracer, config) {
@@ -47,7 +50,16 @@ class TraceContextExtractor {
    * @returns {ExtractedContext|Promise<ExtractedContext>}
    */
   extract (event, context) {
-    if (this.#config.traceExtractor) return this.#extractCustom(event, context)
+    if (this.#config.traceExtractor) {
+      // The shim awaits its custom extractor before event fallback, including a synchronous throw.
+      return this.#extractCustom(event, context).then(extracted => {
+        if (extracted !== null) {
+          this.#addTraceContextToXray(extracted.spanContext)
+          return extracted
+        }
+        return this.#extractFallback(event, context)
+      })
+    }
     return this.#extractFallback(event, context)
   }
 
@@ -60,20 +72,17 @@ class TraceContextExtractor {
    *
    * @param {Record<string, unknown>} event Lambda event.
    * @param {Record<string, unknown>} context Lambda context.
-   * @returns {Promise<ExtractedContext>}
+   * @returns {Promise<ExtractedContext|null>}
    */
   async #extractCustom (event, context) {
     try {
       const custom = await this.#config.traceExtractor(event, context)
       const spanContext = fromTraceContext(custom)
-      if (spanContext !== null) {
-        this.#addTraceContextToXray(spanContext)
-        return { spanContext, source: custom.source }
-      }
+      if (spanContext !== null) return { spanContext, source: custom.source }
     } catch (error) {
       log.error('Unable to extract trace context. Custom extractor function failed: %s', error)
     }
-    return this.#extractFallback(event, context)
+    return null
   }
 
   /**
@@ -136,13 +145,18 @@ class TraceContextExtractor {
       return extractHTTP(event, this.#tracer, this.#config.decodeAuthorizerContext)
     }
     if (guards.isSNSEvent(event)) {
-      return this.#extractMessage(getSNSHeaders(event.Records[0]), getAWSTraceHeader())
+      const headers = checkpointRecords(event, this.#tracer, this.#config.dataStreamsEnabled, 'sns', getSNSHeaders)
+      return this.#extractMessage(headers || getSNSHeaders(event.Records[0]), getAWSTraceHeader())
     }
     if (guards.isSNSSQSEvent(event)) {
-      return this.#extractMessage(getSNSSQSHeaders(event.Records[0]), event.Records[0]?.attributes?.AWSTraceHeader)
+      const headers = checkpointRecords(event, this.#tracer, this.#config.dataStreamsEnabled, 'sqs', getSNSSQSHeaders)
+      return this.#extractMessage(
+        headers || getSNSSQSHeaders(event.Records[0]), event.Records[0]?.attributes?.AWSTraceHeader)
     }
     if (guards.isEventBridgeSQSEvent(event)) {
-      return this.#extractMessage(getEventBridgeSQSHeaders(event.Records[0]))
+      const headers = checkpointRecords(
+        event, this.#tracer, this.#config.dataStreamsEnabled, 'sqs', getEventBridgeSQSHeaders)
+      return this.#extractMessage(headers || getEventBridgeSQSHeaders(event.Records[0]))
     }
     if (guards.isAppSyncResolverEvent(event)) {
       event.headers = event.request.headers
@@ -150,10 +164,22 @@ class TraceContextExtractor {
     }
     if (guards.isMSKEvent(event)) return extractMSK(event, this.#tracer)
     if (guards.isSQSEvent(event)) {
-      return this.#extractMessage(getSQSHeaders(event.Records[0]), event.Records[0]?.attributes?.AWSTraceHeader)
+      const headers = checkpointRecords(event, this.#tracer, this.#config.dataStreamsEnabled, 'sqs', getSQSHeaders)
+      return this.#extractMessage(
+        headers || getSQSHeaders(event.Records[0]), event.Records[0]?.attributes?.AWSTraceHeader)
     }
-    if (guards.isKinesisStreamEvent(event)) return extractKinesis(event, this.#tracer)
-    if (guards.isEventBridgeEvent(event)) return this.#extractMessage(event?.detail?._datadog)
+    if (guards.isKinesisStreamEvent(event)) {
+      const headers = checkpointRecords(
+        event, this.#tracer, this.#config.dataStreamsEnabled, 'kinesis', getKinesisHeaders)
+      return extractKinesis(event, this.#tracer, headers)
+    }
+    if (guards.isEventBridgeEvent(event)) {
+      const headers = event?.detail?._datadog
+      if (this.#config.dataStreamsEnabled) {
+        setConsumeCheckpoint(this.#tracer, headers, 'eventbridge', event?.['detail-type'])
+      }
+      return this.#extractMessage(headers)
+    }
     return null
   }
 

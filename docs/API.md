@@ -376,7 +376,8 @@ as written so nested arguments keep their original requirements.
 With intent capture enabled, the argument requires `intent`. Session capture
 can add `conversation_id`. The tracer removes its argument before the tool runs
 and records intent during default span processing.
-The tracer omits the intent field when you register a user span processor.
+A user span processor receives the intent as `span.intent`. It can set it to a
+redacted value, or to `undefined` to omit it.
 
 The tool span gets a session ID from the first of these sources:
 
@@ -404,8 +405,10 @@ The `mcp_session_source` tag names the source.
 
 Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn enrichment off, or
 `DD_MCP_CAPTURE_INTENT=false` to keep sessions without intent capture. With
-enrichment off, the tracer still removes a non-empty `_dd_telemetry` argument
-that it owns if a client kept it from an earlier `tools/list`.
+enrichment off, the tracer does not change tool lists or results. It still
+uses the client's own conversation ID (`client_metadata`) or the transport
+session (`transport`) as the session, and removes a non-empty `_dd_telemetry`
+argument that it owns if a client kept it from an earlier `tools/list`.
 
 Refresh your clients' tool lists after upgrading so they use the current
 `_dd_telemetry` format. Clients that keep the older `telemetry` argument can

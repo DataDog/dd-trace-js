@@ -865,25 +865,31 @@ describe('Cypress native final status after late hooks', () => {
           finish: sinon.spy(),
         }
       }
-      const first = createSpan('pass')
-      const attempts = scenario.attempts.map(state => createSpan(state === 'passed' ? 'pass' : 'fail'))
       const spec = { relative: 'duplicate-late-hook.cy.js' }
       const title = ['duplicate title']
-      plugin.testSuiteSpan = createSpan('pass')
+      plugin.cypressConfig = { isTextTerminal: true }
+      plugin.getTestSuiteSpan = () => createSpan('pass')
+      plugin.getTestSpan = () => createSpan()
       plugin.ciVisEvent = () => {}
       plugin.getTestCodeOwners = () => undefined
-      plugin.finishedTestsByFile[spec.relative] = [
-        { testId: 'first', testName: title[0], testStatus: 'pass', testSpan: first, finishTime: 1 },
-        ...attempts.map((testSpan, index) => ({
-          testId: 'second',
-          testName: title[0],
-          testStatus: scenario.hook ? 'pass' : testSpan.tags['test.status'],
-          testSpan,
-          finishTime: index + 2,
-          hasNativeRetries: attempts.length > 1,
-          ...(scenario.browserStrategy !== undefined && { hasNativeExperimentalRetries: scenario.browserStrategy }),
-        })),
-      ]
+      const tasks = plugin.getTasks()
+      const declarations = ['first', 'second'].map(testId => ({ testId, testName: title[0], testSuite: spec.relative }))
+      tasks['dd:testSuiteStart']({ testSuite: spec.relative, testAnnotations: declarations })
+      const execute = (declaration, state) => {
+        tasks['dd:beforeEach'](declaration)
+        const span = plugin.activeTestSpan
+        tasks['dd:afterEach']({
+          test: {
+            ...declaration,
+            state,
+            hasNativeRetries: scenario.attempts.length > 1,
+            hasNativeExperimentalRetries: scenario.browserStrategy,
+          },
+        })
+        return span
+      }
+      const first = execute(declarations[0], 'passed')
+      const attempts = scenario.attempts.map(state => execute(declarations[1], scenario.hook ? 'passed' : state))
       await plugin.afterSpec(spec, {
         stats: { tests: 2, failures: scenario.final === 'fail' ? 1 : 0 },
         tests: [
