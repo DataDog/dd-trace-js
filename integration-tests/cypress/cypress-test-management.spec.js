@@ -29,6 +29,7 @@ const {
   TEST_NAME,
   TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX,
   TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED,
+  TEST_FINAL_STATUS,
   TEST_HAS_FAILED_ALL_RETRIES,
   TEST_RETRY_REASON_TYPES,
 } = require('../../packages/dd-trace/src/plugins/util/test')
@@ -295,6 +296,8 @@ moduleTypes.forEach(({
           isAttemptToFix,
           shouldAlwaysPass,
           shouldFailSometimes,
+          shouldFailFirst,
+          expectedStatuses,
           isQuarantined,
           isDisabled,
           attemptToFixRetries = MINIMUM_ATTEMPT_TO_FIX_RETRIES,
@@ -303,6 +306,7 @@ moduleTypes.forEach(({
             .gatherPayloadsUntilChildExit(child, ({ url }) => url.endsWith('/api/v2/citestcycle'), payloads => {
               const events = payloads.flatMap(({ payload }) => payload.events)
               const tests = events.filter(event => event.type === 'test').map(event => event.content)
+              const testSuite = events.find(event => event.type === 'test_suite_end')?.content
               const testSession = events.find(event => event.type === 'test_session_end').content
 
               if (isAttemptToFix) {
@@ -327,6 +331,18 @@ moduleTypes.forEach(({
                 assert.strictEqual(attemptToFixTests.length, attemptToFixRetries + 1)
               } else {
                 assert.strictEqual(attemptToFixTests.length, 1)
+              }
+
+              if (expectedStatuses) {
+                assert.deepStrictEqual(
+                  attemptToFixTests.map(test => test.meta[TEST_STATUS]),
+                  expectedStatuses
+                )
+                const expectedAggregateStatus = shouldAlwaysPass ? 'pass' : 'fail'
+                if (testSuite) {
+                  assert.strictEqual(testSuite.meta[TEST_STATUS], expectedAggregateStatus)
+                }
+                assert.strictEqual(testSession.meta[TEST_STATUS], expectedAggregateStatus)
               }
 
               for (let i = attemptToFixTests.length - 1; i >= 0; i--) {
@@ -357,15 +373,18 @@ moduleTypes.forEach(({
                   assert.strictEqual(test.meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atf)
                 }
                 if (isLastAttempt) {
-                  if (shouldFailSometimes) {
+                  if (shouldFailSometimes || shouldFailFirst) {
                     assert.ok(!(TEST_HAS_FAILED_ALL_RETRIES in test.meta))
                     assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+                    assert.strictEqual(test.meta[TEST_FINAL_STATUS], 'fail')
                   } else if (shouldAlwaysPass) {
                     assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'true')
+                    assert.strictEqual(test.meta[TEST_FINAL_STATUS], 'pass')
                     assert.ok(!(TEST_HAS_FAILED_ALL_RETRIES in test.meta))
                   } else {
                     assert.strictEqual(test.meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
                     assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+                    assert.strictEqual(test.meta[TEST_FINAL_STATUS], 'fail')
                   }
                 }
               }
@@ -376,6 +395,8 @@ moduleTypes.forEach(({
          *   isAttemptToFix?: boolean,
          *   shouldAlwaysPass?: boolean,
          *   shouldFailSometimes?: boolean,
+         *   shouldFailFirst?: boolean,
+         *   expectedStatuses?: string[],
          *   isQuarantined?: boolean,
          *   isDisabled?: boolean,
          *   attemptToFixRetries?: number,
@@ -386,6 +407,8 @@ moduleTypes.forEach(({
           isAttemptToFix,
           shouldAlwaysPass,
           shouldFailSometimes,
+          shouldFailFirst,
+          expectedStatuses,
           isQuarantined,
           isDisabled,
           attemptToFixRetries = MINIMUM_ATTEMPT_TO_FIX_RETRIES,
@@ -408,6 +431,7 @@ moduleTypes.forEach(({
                 ...extraEnvVars,
                 ...(shouldAlwaysPass ? { CYPRESS_SHOULD_ALWAYS_PASS: '1' } : {}),
                 ...(shouldFailSometimes ? { CYPRESS_SHOULD_FAIL_SOMETIMES: '1' } : {}),
+                ...(shouldFailFirst ? { CYPRESS_SHOULD_FAIL_FIRST: '1' } : {}),
               },
             }
           )
@@ -425,6 +449,8 @@ moduleTypes.forEach(({
             isAttemptToFix,
             shouldAlwaysPass,
             shouldFailSometimes,
+            shouldFailFirst,
+            expectedStatuses,
             isQuarantined,
             isDisabled,
             attemptToFixRetries,
@@ -492,6 +518,31 @@ moduleTypes.forEach(({
           })
 
           await runAttemptToFixTest({ isAttemptToFix: true, shouldFailSometimes: true })
+        })
+
+        it('fails the run when an attempt to fix test fails first and passes on the last attempt', async () => {
+          receiver.setSettings({
+            test_management: { enabled: true, attempt_to_fix_retries: MINIMUM_ATTEMPT_TO_FIX_RETRIES },
+          })
+
+          await runAttemptToFixTest({
+            isAttemptToFix: true,
+            shouldFailFirst: true,
+            expectedStatuses: ['fail', 'pass'],
+          })
+        })
+
+        it('fails the run when an attempt to fix test fails on a retry and passes on the last attempt', async () => {
+          receiver.setSettings({
+            test_management: { enabled: true, attempt_to_fix_retries: 2 },
+          })
+
+          await runAttemptToFixTest({
+            isAttemptToFix: true,
+            shouldFailSometimes: true,
+            attemptToFixRetries: 2,
+            expectedStatuses: ['pass', 'fail', 'pass'],
+          })
         })
 
         it('keeps after hook failures on attempt to fix tests', async () => {
