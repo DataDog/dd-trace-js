@@ -517,6 +517,21 @@ function reconcileNativeRetries (native, baseline, configured, actual) {
   return result
 }
 
+/**
+ * Finishes a span without allowing clock skew against an explicit finish
+ * timestamp (such as Cypress's wall-clock `endedAt`) to produce a negative duration.
+ *
+ * @param {{ _startTime?: number, finish: (finishTime?: number) => void }} span
+ * @param {number} [finishTime]
+ */
+function finishSpan (span, finishTime) {
+  if (typeof finishTime === 'number' && typeof span._startTime === 'number' && finishTime < span._startTime) {
+    span.finish(span._startTime)
+    return
+  }
+  span.finish(finishTime)
+}
+
 class CypressPlugin {
   #pendingTestSuiteSpans = new Map()
   #testsBySuite = new Map()
@@ -747,12 +762,15 @@ class CypressPlugin {
   }
 
   /**
-   * Returns the current time in the same coordinate system used by span
-   * start/finish. Captured at session span creation so it shares the same
-   * epoch as the trace without reaching into span internals.
-   *
+   * Returns the current time on the plugin's single monotonic clock so span
+   * start and finish timestamps share the same epoch and cannot go negative
+   * across wall-clock millisecond boundaries or NTP adjustments.
    */
   _now () {
+    if (!this._timeOrigin) {
+      this._timeOrigin = dateNow()
+      this._perfOrigin = performance.now()
+    }
     return this._timeOrigin + performance.now() - this._perfOrigin
   }
 
@@ -1192,7 +1210,7 @@ class CypressPlugin {
     return this.dynamicAtrRetryCountByTest.get(testSuite)?.get(testId)
   }
 
-  getTestSuiteSpan ({ testSuite, testSuiteAbsolutePath }) {
+  getTestSuiteSpan ({ testSuite, testSuiteAbsolutePath, startTime }) {
     const testSuiteSpanMetadata = {
       ...getTestSuiteCommonTags(this.command, this.frameworkVersion, testSuite, TEST_FRAMEWORK_NAME),
       ...this.getSessionRequestErrorTags(),
@@ -1219,6 +1237,7 @@ class CypressPlugin {
 
     const testSuiteSpan = this.tracer.startSpan(`${TEST_FRAMEWORK_NAME}.test_suite`, {
       childOf: this.testModuleSpan,
+      startTime: startTime ?? this._now(),
       tags: {
         [COMPONENT]: TEST_FRAMEWORK_NAME,
         ...this.testEnvironmentMetadata,
@@ -1294,7 +1313,7 @@ class CypressPlugin {
 
     return this.tracer.startSpan(`${TEST_FRAMEWORK_NAME}.test`, {
       childOf,
-      startTime,
+      startTime: startTime ?? this._now(),
       tags: {
         [COMPONENT]: TEST_FRAMEWORK_NAME,
         [ORIGIN_KEY]: CI_APP_ORIGIN,
@@ -1517,15 +1536,15 @@ class CypressPlugin {
       this.tracer._tracer._exporter.addMetadataTags(metadataTags)
     }
 
-    // Capture time references that match what startSpan records internally
-    // (trace.startTime = Date.now(), trace.ticks = performance.now()).
-    // This lets _now() produce values in the same coordinate system as
-    // span._startTime without accessing span internals.
+    // Anchor a single monotonic clock for the run so every session, module, suite,
+    // and test span starts and finishes in the same coordinate system.
     this._timeOrigin = dateNow()
     this._perfOrigin = performance.now()
+    const sessionStartTime = this._now()
 
     this.testSessionSpan = this.tracer.startSpan(`${TEST_FRAMEWORK_NAME}.test_session`, {
       childOf,
+      startTime: sessionStartTime,
       tags: {
         [COMPONENT]: TEST_FRAMEWORK_NAME,
         ...this.testEnvironmentMetadata,
@@ -1542,6 +1561,7 @@ class CypressPlugin {
     const sessionRequestErrorTags = getSessionRequestErrorTags(this.testSessionSpan)
     this.testModuleSpan = this.tracer.startSpan(`${TEST_FRAMEWORK_NAME}.test_module`, {
       childOf: this.testSessionSpan,
+      startTime: this._now(),
       tags: {
         [COMPONENT]: TEST_FRAMEWORK_NAME,
         ...this.testEnvironmentMetadata,
@@ -1653,9 +1673,10 @@ class CypressPlugin {
         newTestsWithDynamicNames: this.newTestsWithDynamicNames,
       })
 
-      this.testModuleSpan.finish()
+      const runFinishTime = this._now()
+      finishSpan(this.testModuleSpan, runFinishTime)
       this.ciVisEvent(TELEMETRY_EVENT_FINISHED, 'module')
-      this.testSessionSpan.finish()
+      finishSpan(this.testSessionSpan, runFinishTime)
       this.ciVisEvent(TELEMETRY_EVENT_FINISHED, 'session')
       incrementCountMetric(TELEMETRY_TEST_SESSION, {
         provider: this.ciProviderName,
@@ -1750,6 +1771,8 @@ class CypressPlugin {
     const screenshotUploadPromises = []
     const testSpanFinishes = []
 
+    const testSuiteFinishTime = finishTime ?? this._now()
+
     if (!this.testSuiteSpan) {
       // dd:testSuiteStart hasn't been triggered for whatever reason
       // We will create the test suite span on the spot if that's the case
@@ -1757,10 +1780,9 @@ class CypressPlugin {
       this.testSuiteSpan = this.getTestSuiteSpan({
         testSuite: spec.relative,
         testSuiteAbsolutePath: spec.absolute,
+        startTime: testSuiteFinishTime,
       })
     }
-
-    const testSuiteFinishTime = finishTime ?? this._now()
     const resolvedPath = spec.absolute && (resolveOriginalSourceFile(spec.absolute) || spec.absolute)
     const testSourceFile = resolvedPath && this.repositoryRoot
       ? getTestSuitePath(resolvedPath, this.repositoryRoot)
@@ -1993,7 +2015,7 @@ class CypressPlugin {
     } else {
       testSpansPromise = this.finishTestSpans(testSpanFinishes)
       if (testSuiteSpan) {
-        testSuiteSpan.finish(testSuiteFinishTime)
+        finishSpan(testSuiteSpan, testSuiteFinishTime)
         this.ciVisEvent(TELEMETRY_EVENT_FINISHED, 'suite')
       }
     }
@@ -2048,7 +2070,7 @@ class CypressPlugin {
         setScreenshotUploadTags(testSpan, screenshotUploadResult)
         setVideoUploadTags(testSpan, videoUploadResult, VIDEO_UPLOAD_SCOPE_TEST_SUITE)
         if (failedTestTraceId) this.screenshotUploadPromisesByTraceId.delete(failedTestTraceId)
-        testSpan.finish(finishTime)
+        finishSpan(testSpan, finishTime)
       }
       if (screenshotUploadResultPromise) {
         finishPromises.push(screenshotUploadResultPromise.then(finishTestSpan))
@@ -2171,7 +2193,7 @@ class CypressPlugin {
     const testSpansPromise = this.finishTestSpans(testSpanFinishes, uploadResult)
     if (testSuiteSpan) {
       setVideoUploadTags(testSuiteSpan, uploadResult, VIDEO_UPLOAD_SCOPE_TEST_SUITE)
-      testSuiteSpan.finish(testSuiteFinishTime)
+      finishSpan(testSuiteSpan, testSuiteFinishTime)
       this.ciVisEvent(TELEMETRY_EVENT_FINISHED, 'suite')
     }
     return testSpansPromise
@@ -2513,7 +2535,7 @@ class CypressPlugin {
         if (Array.isArray(commands) && commands.length > 0) {
           for (const command of commands) {
             const { startTime, endTime } = command
-            if (typeof startTime !== 'number' || typeof endTime !== 'number' || endTime < startTime) {
+            if (!Number.isFinite(startTime) || !Number.isFinite(endTime) || startTime <= 0 || endTime < startTime) {
               continue
             }
             const stepSpan = this.tracer.startSpan('cypress.step', {

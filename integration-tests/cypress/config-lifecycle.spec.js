@@ -8,9 +8,12 @@ const path = require('node:path')
 const { format } = require('node:util')
 const { runInNewContext } = require('node:vm')
 
-const proxyquire = require('proxyquire').noPreserveCache()
-const sinon = require('sinon')
+const Ajv = require('ajv')
 const { isEqual, cloneDeep } = require('lodash')
+const msgpack = require('@msgpack/msgpack')
+const proxyquire = require('proxyquire').noPreserveCache()
+const proxyquirePreservingCache = require('proxyquire')
+const sinon = require('sinon')
 const {
   TEST_STATUS,
   TEST_FINAL_STATUS,
@@ -33,6 +36,7 @@ const {
   VIDEO_UPLOAD_RESULT_UPLOADED,
   VIDEO_UPLOAD_SCOPE_TEST_SUITE,
 } = require('../../packages/dd-trace/src/ci-visibility/test-video')
+const ddLog = require('../../packages/dd-trace/src/log')
 
 function browserSupportModuleSource () {
   const source = fs.readFileSync(
@@ -3780,4 +3784,612 @@ describe('cypress config instrumentation', () => {
       assert.deepStrictEqual(getGeneratedFiles(projectRoot), [])
     })
   })
+})
+
+describe('Cypress final test-cycle payload schema validation', () => {
+  const INT64_MAX = '9223372036854775807'
+  const INT64_MIN = '-9223372036854775808'
+  const UINT64_MAX = '18446744073709551615'
+  const MIN_START_NS = '946684800000000000'
+
+  function createCiTestCycleValidator () {
+    const ajv = new Ajv({ allErrors: true })
+    ajv.addKeyword('bigintRange', {
+      validate (range, data) {
+        let value
+        if (typeof data === 'bigint') {
+          value = data
+        } else if (typeof data === 'number' && Number.isInteger(data)) {
+          value = BigInt(data)
+        } else {
+          return false
+        }
+        if (range.min !== undefined && value < BigInt(range.min)) return false
+        if (range.max !== undefined && value > BigInt(range.max)) return false
+        return true
+      },
+    })
+
+    const uint64Min1 = { bigintRange: { min: '1', max: UINT64_MAX } }
+    const uint64Min0 = { bigintRange: { min: '0', max: UINT64_MAX } }
+    const metaSchema = {
+      type: 'object',
+      additionalProperties: { anyOf: [{ type: 'string' }, { type: 'object' }] },
+    }
+    const metricsSchema = {
+      type: 'object',
+      additionalProperties: {
+        anyOf: [
+          { type: 'number' },
+          { bigintRange: { min: INT64_MIN, max: UINT64_MAX } },
+          { type: 'object' },
+        ],
+      },
+    }
+    const baseContentProperties = {
+      timestamp: { bigintRange: { min: '0', max: INT64_MAX } },
+      test_session_id: uint64Min1,
+      error: { type: 'integer', enum: [0, 1] },
+      name: { type: 'string' },
+      service: { type: 'string' },
+      resource: { type: 'string' },
+      start: { bigintRange: { min: MIN_START_NS, max: INT64_MAX } },
+      type: { type: 'string' },
+      duration: { bigintRange: { min: '0', max: INT64_MAX } },
+      meta: metaSchema,
+      metrics: metricsSchema,
+    }
+    const metadataTargetSchema = { type: 'object', additionalProperties: { type: 'string' } }
+
+    return ajv.compile({
+      type: 'object',
+      required: ['version', 'metadata', 'events'],
+      additionalProperties: false,
+      properties: {
+        version: { const: 1 },
+        metadata: {
+          type: 'object',
+          required: ['*'],
+          additionalProperties: false,
+          properties: {
+            '*': {
+              type: 'object',
+              required: ['language', 'runtime-id'],
+              additionalProperties: { type: 'string' },
+            },
+            test_levels: metadataTargetSchema,
+            span: metadataTargetSchema,
+            test: metadataTargetSchema,
+            test_suite_end: metadataTargetSchema,
+            test_module_end: metadataTargetSchema,
+            test_session_end: metadataTargetSchema,
+          },
+        },
+        events: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['type', 'version', 'content'],
+            additionalProperties: false,
+            properties: {
+              type: { enum: ['span', 'test', 'test_suite_end', 'test_module_end', 'test_session_end'] },
+              version: { enum: [1, 2] },
+              content: { type: 'object' },
+            },
+            allOf: [
+              {
+                if: { properties: { type: { const: 'test_session_end' } } },
+                then: {
+                  properties: {
+                    content: {
+                      type: 'object',
+                      additionalProperties: false,
+                      required: ['test_session_id', 'error', 'name', 'resource', 'start', 'duration'],
+                      properties: { ...baseContentProperties },
+                    },
+                  },
+                },
+              },
+              {
+                if: { properties: { type: { const: 'test_module_end' } } },
+                then: {
+                  properties: {
+                    content: {
+                      type: 'object',
+                      additionalProperties: false,
+                      required: [
+                        'test_session_id', 'test_module_id', 'error', 'name', 'resource', 'start', 'duration',
+                      ],
+                      properties: { ...baseContentProperties, test_module_id: uint64Min1 },
+                    },
+                  },
+                },
+              },
+              {
+                if: { properties: { type: { const: 'test_suite_end' } } },
+                then: {
+                  properties: {
+                    content: {
+                      type: 'object',
+                      additionalProperties: false,
+                      required: ['test_suite_id', 'error', 'name', 'resource', 'start', 'duration'],
+                      properties: {
+                        ...baseContentProperties,
+                        test_module_id: uint64Min1,
+                        test_suite_id: uint64Min1,
+                        itr_correlation_id: { type: 'string' },
+                      },
+                    },
+                  },
+                },
+              },
+              {
+                if: { properties: { type: { const: 'test' } } },
+                then: {
+                  properties: {
+                    content: {
+                      type: 'object',
+                      additionalProperties: false,
+                      required: ['trace_id', 'span_id', 'error', 'name', 'resource', 'start', 'duration'],
+                      properties: {
+                        ...baseContentProperties,
+                        trace_id: uint64Min1,
+                        span_id: uint64Min1,
+                        parent_id: uint64Min0,
+                        test_module_id: uint64Min1,
+                        test_suite_id: uint64Min1,
+                        itr_correlation_id: { type: 'string' },
+                      },
+                    },
+                  },
+                },
+              },
+              {
+                if: { properties: { type: { const: 'span' } } },
+                then: {
+                  properties: {
+                    content: {
+                      type: 'object',
+                      additionalProperties: false,
+                      required: ['trace_id', 'span_id', 'error', 'name', 'resource', 'start', 'duration'],
+                      properties: {
+                        ...baseContentProperties,
+                        trace_id: uint64Min1,
+                        span_id: uint64Min1,
+                        parent_id: uint64Min0,
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+    })
+  }
+
+  const validatePayload = createCiTestCycleValidator()
+
+  function createClockHarness () {
+    let wallMs = 1_760_000_000_100
+    let perfMs = 500.92
+    let dateNowStep
+    const realDateNow = Date.now
+
+    const clock = {
+      now () {
+        if (dateNowStep) return dateNowStep()
+        return wallMs
+      },
+      perfNow () {
+        return perfMs
+      },
+      advance (ms) {
+        wallMs += ms
+        perfMs += ms
+      },
+      stepWall (ms) {
+        wallMs += ms
+      },
+      setDateNowStep (fn) {
+        dateNowStep = fn
+      },
+      get wallMs () {
+        return wallMs
+      },
+    }
+
+    const perfStub = {
+      performance: {
+        now: () => clock.perfNow(),
+      },
+    }
+
+    Date.now = () => clock.now()
+    let DatadogTracer
+    let getFreshConfig
+    let cypressPlugin
+    try {
+      const Span = proxyquirePreservingCache('../../packages/dd-trace/src/opentracing/span', {
+        perf_hooks: perfStub,
+      })
+      DatadogTracer = proxyquirePreservingCache('../../packages/dd-trace/src/opentracing/tracer', {
+        './span': Span,
+      })
+      getFreshConfig = proxyquirePreservingCache('../../packages/dd-trace/src/config', {})
+      cypressPlugin = proxyquirePreservingCache('../../packages/datadog-plugin-cypress/src/cypress-plugin', {
+        perf_hooks: perfStub,
+      })
+    } finally {
+      Date.now = realDateNow
+    }
+
+    return { clock, DatadogTracer, getFreshConfig, cypressPlugin }
+  }
+
+  for (const debug of [false, true]) {
+    it(`encodes a schema-valid final Cypress test-cycle payload with clock skew (debug=${debug})`, async () => {
+      const savedEnv = {}
+      const envOverrides = {
+        DD_API_KEY: 'test-api-key',
+        DD_CIVISIBILITY_AGENTLESS_ENABLED: 'true',
+        DD_CIVISIBILITY_ENABLED: 'true',
+        DD_ENV: 'ci',
+        DD_SERVICE: 'cypress-schema-app',
+        DD_TEST_FAILURE_SCREENSHOTS_ENABLED: 'true',
+        DD_TEST_MANAGEMENT_REPORT_ENABLED: 'false',
+        DD_TRACE_DEBUG: debug ? 'true' : 'false',
+        GITHUB_ACTIONS: 'true',
+        GITHUB_JOB: 'e2e',
+        GITHUB_REF: 'refs/heads/main',
+        GITHUB_REPOSITORY: 'org/repo',
+        GITHUB_RUN_ATTEMPT: '1',
+        GITHUB_RUN_ID: '123456',
+        GITHUB_RUN_NUMBER: '42',
+        GITHUB_SHA: 'a'.repeat(40),
+        GITHUB_WORKFLOW: 'CI',
+      }
+      for (const [key, value] of Object.entries(envOverrides)) {
+        savedEnv[key] = process.env[key]
+        process.env[key] = value
+      }
+
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-cypress-schema-'))
+      const screenshotPath = path.join(tmpDir, 'failure.png')
+      fs.writeFileSync(screenshotPath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+      const appFile = path.join(process.cwd(), 'src/app.js')
+
+      try {
+        const logger = {
+          debug: sinon.stub(),
+          error: sinon.stub(),
+          info: sinon.stub(),
+          warn: sinon.stub(),
+        }
+        const { clock, DatadogTracer, getFreshConfig, cypressPlugin: plugin } = createClockHarness()
+        const tracerConfig = getFreshConfig({
+          env: 'ci',
+          experimental: { exporter: 'datadog' },
+          flushInterval: 0,
+          isCiVisibility: true,
+          logger,
+          service: 'cypress-schema-app',
+          startupLogs: false,
+        })
+        ddLog.configure({ logger })
+        const internalTracer = new DatadogTracer(tracerConfig)
+        const exporter = internalTracer._exporter
+        const proxyTracer = {
+          _tracer: internalTracer,
+          extract: (...args) => internalTracer.extract(...args),
+          scope: () => ({ active: () => null }),
+          startSpan: (...args) => internalTracer.startSpan(...args),
+        }
+
+        const capturedPayloads = []
+        exporter._writer._sendPayload = (data, _, done) => {
+          capturedPayloads.push(Buffer.from(data))
+          done()
+        }
+        exporter.getLibraryConfiguration = (_meta, cb) => cb(null, {
+          isCodeCoverageEnabled: true,
+          isCoverageReportUploadEnabled: true,
+          isEarlyFlakeDetectionEnabled: false,
+          isFlakyTestRetriesEnabled: true,
+          flakyTestRetriesCount: 2,
+          isItrEnabled: true,
+          isSuitesSkippingEnabled: true,
+          isTestManagementEnabled: true,
+          testManagementAttemptToFixRetries: 3,
+        })
+        exporter.getSkippableSuites = (_meta, cb) => cb(
+          null,
+          [{ suite: 'cypress/e2e/tia.cy.js', name: 'skips via TIA' }],
+          'corr-123456',
+          { 'src/app.js': Buffer.from([0b00000100]) }
+        )
+        exporter.getTestManagementTests = (_meta, cb) => cb(null, {
+          cypress: {
+            suites: {
+              'cypress/e2e/failing.cy.js': {
+                tests: {
+                  'quarantined failing test': { properties: { quarantined: true } },
+                  'disabled test': { properties: { disabled: true } },
+                  'atf test': { properties: { attempt_to_fix: true } },
+                },
+              },
+            },
+          },
+        })
+        exporter.getKnownTests = (_meta, cb) => cb(null, {})
+        exporter.exportCoverage = (_payload, cb) => cb && cb(null)
+        exporter.uploadTestScreenshot = (_opts, cb) => cb(null, { uploaded: true })
+
+        const config = {
+          env: {},
+          projectRoot: process.cwd(),
+          resolved: {},
+          retries: { openMode: 0, runMode: 0 },
+          screenshotOnRunFailure: true,
+          specPattern: 'cypress/e2e/**/*.cy.js',
+          version: '15.16.0',
+        }
+        await plugin.init(proxyTracer, config)
+        const tasks = plugin.getTasks()
+        const afterScreenshot = plugin.getAfterScreenshotHandler()
+
+        // Reproduce the exact beforeRun 1ms boundary tick between _timeOrigin = Date.now()
+        // and testSessionSpan's internal Date.now() capture.
+        let beforeRunDateNowCalls = 0
+        clock.setDateNowStep(() => {
+          beforeRunDateNowCalls++
+          if (beforeRunDateNowCalls === 1) return clock.wallMs
+          clock.setDateNowStep(undefined)
+          clock.stepWall(1)
+          return clock.wallMs
+        })
+
+        await plugin.beforeRun({
+          browser: { name: 'chrome', version: '120.0.0.0' },
+          config,
+          cypressVersion: '15.16.0',
+          specPattern: 'cypress/e2e/**/*.cy.js',
+        })
+
+        // Spec 1: TIA skipped test + passing test with compacted Istanbul coverage + command step boundaries
+        const spec1 = {
+          relative: 'cypress/e2e/tia.cy.js',
+          absolute: path.join(process.cwd(), 'cypress/e2e/tia.cy.js'),
+        }
+        tasks['dd:testSuiteStart']({ testSuite: spec1.relative, testSuiteAbsolutePath: spec1.absolute })
+        assert.deepStrictEqual(
+          tasks['dd:beforeEach']({ testSuite: spec1.relative, testName: 'skips via TIA', testId: 'r1' }),
+          { shouldSkip: true }
+        )
+        // Step wall clock forward relative to performance.now() (NTP/VM slew during a long run).
+        clock.stepWall(50)
+        tasks['dd:beforeEach']({ testSuite: spec1.relative, testName: 'passes with coverage', testId: 'r2' })
+        clock.advance(5)
+        tasks['dd:afterEach']({
+          test: {
+            duration: 5,
+            state: 'passed',
+            testId: 'r2',
+            testName: 'passes with coverage',
+            testSuite: spec1.relative,
+            testSuiteAbsolutePath: spec1.absolute,
+          },
+          coverage: JSON.stringify([[appFile, [1, 0, 1, 10, 2, 0, 2, 10], [1, 0], false]]),
+          commands: [
+            { name: 'zero-start', startTime: 0, endTime: 10 },
+            { name: 'nan-start', startTime: Number.NaN, endTime: 10 },
+            { name: 'valid-step', startTime: clock.wallMs, endTime: clock.wallMs },
+          ],
+        })
+        await plugin.afterSpec(spec1, {
+          screenshots: [],
+          spec: spec1,
+          stats: { failures: 0, passes: 1, pending: 1, skipped: 0, tests: 2 },
+          tests: [
+            { attempts: [{ state: 'pending' }], duration: 0, state: 'pending', title: ['skips via TIA'] },
+            { attempts: [{ state: 'passed' }], duration: 5, state: 'passed', title: ['passes with coverage'] },
+          ],
+        })
+
+        // Spec 2: Failed suite with screenshot upload, test management, and interrupted test.active recovery
+        const spec2 = {
+          relative: 'cypress/e2e/failing.cy.js',
+          absolute: path.join(process.cwd(), 'cypress/e2e/failing.cy.js'),
+        }
+        tasks['dd:testSuiteStart']({ testSuite: spec2.relative, testSuiteAbsolutePath: spec2.absolute })
+        tasks['dd:beforeEach']({ testSuite: spec2.relative, testName: 'fails with screenshot', testId: 'r3' })
+        afterScreenshot({
+          path: screenshotPath,
+          takenAt: new Date(clock.wallMs).toISOString(),
+          testFailure: true,
+        })
+        clock.advance(10)
+        tasks['dd:afterEach']({
+          test: {
+            duration: 10,
+            error: {
+              message: 'expected 1 to equal 2',
+              name: 'AssertionError',
+              stack: 'AssertionError: expected 1 to equal 2\n at Context.eval',
+            },
+            state: 'failed',
+            testId: 'r3',
+            testName: 'fails with screenshot',
+            testSuite: spec2.relative,
+            testSuiteAbsolutePath: spec2.absolute,
+          },
+        })
+        tasks['dd:beforeEach']({ testSuite: spec2.relative, testName: 'quarantined failing test', testId: 'r4' })
+        clock.advance(2)
+        tasks['dd:afterEach']({
+          test: {
+            duration: 2,
+            error: { message: 'flaky', name: 'Error', stack: 'Error: flaky' },
+            isQuarantined: true,
+            state: 'failed',
+            testId: 'r4',
+            testName: 'quarantined failing test',
+            testSuite: spec2.relative,
+            testSuiteAbsolutePath: spec2.absolute,
+          },
+        })
+        assert.deepStrictEqual(
+          tasks['dd:beforeEach']({ testSuite: spec2.relative, testName: 'disabled test', testId: 'r5' }),
+          { shouldSkip: true }
+        )
+        tasks['dd:beforeEach']({ testSuite: spec2.relative, testName: 'atf test', testId: 'r6' })
+        clock.advance(2)
+        tasks['dd:afterEach']({
+          test: {
+            duration: 2,
+            isAttemptToFix: true,
+            state: 'passed',
+            testId: 'r6',
+            testName: 'atf test',
+            testSuite: spec2.relative,
+            testSuiteAbsolutePath: spec2.absolute,
+          },
+        })
+        // Active test whose user beforeEach failed so dd:afterEach never ran (recovered in #afterSpec).
+        tasks['dd:beforeEach']({ testSuite: spec2.relative, testName: 'interrupted active test', testId: 'r7' })
+        await plugin.afterSpec(spec2, {
+          screenshots: [{
+            name: null,
+            path: screenshotPath,
+            takenAt: new Date(clock.wallMs).toISOString(),
+            testFailure: true,
+          }],
+          spec: spec2,
+          stats: { failures: 3, passes: 1, pending: 1, skipped: 0, tests: 5 },
+          tests: [
+            {
+              attempts: [{ state: 'failed' }],
+              displayError: 'AssertionError: expected 1 to equal 2',
+              duration: 10,
+              state: 'failed',
+              title: ['fails with screenshot'],
+            },
+            {
+              attempts: [{ state: 'failed' }],
+              displayError: 'Error: flaky',
+              duration: 2,
+              state: 'failed',
+              title: ['quarantined failing test'],
+            },
+            { attempts: [{ state: 'pending' }], duration: 0, state: 'pending', title: ['disabled test'] },
+            { attempts: [{ state: 'passed' }], duration: 2, state: 'passed', title: ['atf test'] },
+            {
+              attempts: [{ state: 'failed' }],
+              displayError: 'beforeEach hook failed',
+              duration: 0,
+              state: 'failed',
+              title: ['interrupted active test'],
+            },
+          ],
+        })
+
+        // Spec 3: All-skipped spec where dd:testSuiteStart never runs -> fallback testSuiteSpan in #afterSpec.
+        const spec3 = {
+          relative: 'cypress/e2e/all-skipped.cy.js',
+          absolute: path.join(process.cwd(), 'cypress/e2e/all-skipped.cy.js'),
+        }
+        await plugin.afterSpec(spec3, {
+          screenshots: [],
+          spec: spec3,
+          stats: { failures: 0, passes: 0, pending: 1, skipped: 0, tests: 1 },
+          tests: [{ attempts: [{ state: 'pending' }], duration: 0, state: 'pending', title: ['pending test'] }],
+        })
+
+        // Spec 4: Pending suite finalized in afterRun with endedAt earlier than suite start (wall-clock skew).
+        const spec4 = {
+          relative: 'cypress/e2e/pending-after-run.cy.js',
+          absolute: path.join(process.cwd(), 'cypress/e2e/pending-after-run.cy.js'),
+        }
+        tasks['dd:testSuiteStart']({ testSuite: spec4.relative, testSuiteAbsolutePath: spec4.absolute })
+        const earlierEndedAt = new Date(clock.wallMs - 200).toISOString()
+
+        await plugin.afterRun({
+          runs: [{
+            screenshots: [],
+            spec: spec4,
+            stats: { endedAt: earlierEndedAt, failures: 0, passes: 0, pending: 1, skipped: 0, tests: 1 },
+            tests: [{ attempts: [{ state: 'pending' }], duration: 0, state: 'pending', title: ['late test'] }],
+          }],
+          totalFailed: 3,
+          totalPassed: 2,
+          totalPending: 4,
+          totalSkipped: 0,
+          totalTests: 9,
+        })
+
+        assert.ok(capturedPayloads.length >= 1, 'expected at least one flushed test_cycle payload')
+
+        const allEvents = []
+        for (const payload of capturedPayloads) {
+          const decoded = msgpack.decode(payload, { useBigInt64: true })
+          const valid = validatePayload(decoded)
+          assert.strictEqual(
+            valid,
+            true,
+            `citestcycleraw schema validation failed: ${JSON.stringify(
+              validatePayload.errors,
+              (_key, value) => typeof value === 'bigint' ? value.toString() : value
+            )}`
+          )
+          allEvents.push(...decoded.events)
+        }
+
+        const sessionEvent = allEvents.find(event => event.type === 'test_session_end')
+        const moduleEvent = allEvents.find(event => event.type === 'test_module_end')
+        const suiteEvents = allEvents.filter(event => event.type === 'test_suite_end')
+        const screenshotEvent = allEvents.find(
+          event => event.type === 'test' && event.content.meta[TEST_FAILURE_SCREENSHOT_UPLOADED] === 'true'
+        )
+        const stepEvents = allEvents.filter(event => event.type === 'span' && event.content.name === 'cypress.step')
+
+        assert.ok(sessionEvent, 'expected test_session_end event')
+        assert.ok(moduleEvent, 'expected test_module_end event')
+        assert.strictEqual(suiteEvents.length, 4)
+        assert.strictEqual(sessionEvent.content.metrics[TEST_ITR_SKIPPING_COUNT], 1)
+        assert.strictEqual(sessionEvent.content.metrics['test.code_coverage.lines_pct'], 100)
+        assert.strictEqual(sessionEvent.content.meta['test.test_management.enabled'], 'true')
+        assert.ok(screenshotEvent, 'expected failed test with test.failure_screenshot.uploaded=true')
+        assert.strictEqual(stepEvents.length, 1, 'expected invalid command step spans to be dropped')
+
+        // Verify the plugin's own spans never went negative before encoder clamping.
+        for (const traceSpan of plugin.testSessionSpan.context()._trace.started) {
+          assert.ok(traceSpan._duration >= 0, `expected non-negative span._duration for ${traceSpan._name}`)
+        }
+
+        const eventByName = (type, metaKey, expected) => allEvents.find(
+          event => event.type === type && event.content.meta[metaKey] === expected
+        )
+        assert.strictEqual(eventByName('test', 'test.name', 'passes with coverage').content.duration, 5_000_000)
+        assert.strictEqual(eventByName('test', 'test.name', 'fails with screenshot').content.duration, 10_000_000)
+        assert.strictEqual(eventByName('test', 'test.name', 'interrupted active test').content.duration, 0)
+        assert.strictEqual(
+          eventByName('test_suite_end', 'test.suite', 'cypress/e2e/all-skipped.cy.js').content.duration,
+          0
+        )
+        assert.strictEqual(
+          eventByName('test_suite_end', 'test.suite', 'cypress/e2e/pending-after-run.cy.js').content.duration,
+          0
+        )
+        assert.strictEqual(logger.debug.called, debug)
+      } finally {
+        fs.rmSync(tmpDir, { force: true, recursive: true })
+        for (const [key, value] of Object.entries(savedEnv)) {
+          if (value === undefined) delete process.env[key]
+          else process.env[key] = value
+        }
+        ddLog.configure({})
+      }
+    })
+  }
 })
