@@ -17,9 +17,10 @@ function getEnv (env = {}) {
     DD_COLD_START_TRACING: 'true',
     DD_COLD_START_TRACE_SKIP_LIB: './opentracing/tracer',
     DD_LOGS_INJECTION: 'false',
+    DD_LAMBDA_HANDLER: 'index.handler',
     ...env,
   }
-  for (const key of ['SPEC', 'SERVICES', '_X_AMZN_TRACE_ID', 'AWS_LAMBDA_INITIALIZATION_TYPE',
+  for (const key of ['SPEC', 'SERVICES', '_X_AMZN_TRACE_ID', 'AWS_LAMBDA_INITIALIZATION_TYPE', 'LAMBDA_TASK_ROOT',
     'DD_TRACE_DISABLED_PLUGINS', 'DD_TRACE_DISABLED_INSTRUMENTATIONS', 'DD_TRACE_AWS_LAMBDA_ENABLED',
     'OTEL_TRACES_EXPORTER', 'OTEL_LOGS_EXPORTER', 'OTEL_METRICS_EXPORTER']) delete processEnv[key]
   Object.assign(processEnv, env)
@@ -137,6 +138,16 @@ describe('Lambda cold-start startup and lifecycle', () => {
     assert.strictEqual(spans.filter(s => s.name === 'aws.lambda').length, 0)
   })
 
+  it('starts capture at manual wrapping without the layer handler redirect', () => {
+    const spans = invoke({ capture: false }, { DD_LAMBDA_HANDLER: undefined })
+    const owners = spans.filter(s => s.name === 'aws.lambda')
+    assert.strictEqual(owners.length, 3)
+    assert.strictEqual(spans.filter(s => /cold-start-(?:parent|child)\.js$/.test(s.meta?.filename)).length, 0)
+    const warm = spans.filter(s => s.meta?.filename?.endsWith('cold-start-warm.js'))
+    assert.strictEqual(warm.length, 1)
+    assert.strictEqual(warm[0].parent_id, owners.find(s => s.meta.request_id === '1').span_id)
+  })
+
   for (const name of ['aws-lambda', 'lambda']) {
     it(`leaves startup without a collector while instrumentation ${name} is disabled`, () => {
       const spans = invoke({ inactive: true, capture: false }, { DD_TRACE_DISABLED_INSTRUMENTATIONS: name })
@@ -146,7 +157,6 @@ describe('Lambda cold-start startup and lifecycle', () => {
 
   it('completes requires that follow an import reported without a load end', () => {
     const result = spawnSync(process.execPath, [
-      '--require', path.join(__dirname, 'fixtures/cold-start-preload.js'),
       '--import', path.join(__dirname, '../../../../initialize.mjs'),
       path.join(__dirname, 'fixtures/cold-start-esm.mjs'),
     ], { env: getEnv({ DD_TRACE_STARTUP_LOGS: 'false' }), encoding: 'utf8', timeout: 5000 })

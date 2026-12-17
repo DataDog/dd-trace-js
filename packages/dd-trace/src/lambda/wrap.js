@@ -1,6 +1,7 @@
 'use strict'
 
 const { getWrappedHandler, wrapHandler } = require('../../../datadog-instrumentations/src/aws-lambda')
+const { initialize: initializeCapture, releaseCapture } = require('./cold-start')
 const { datadog: monitor } = require('./handler')
 
 /**
@@ -21,7 +22,8 @@ function withTimeoutMonitor (handler) {
   if (wrapped) return wrapped
   const existing = monitors.get(original)
   if (existing) return existing
-  const monitored = monitor(original)
+  // Without an invocation wrapper, no completion drains captured module loads.
+  const monitored = monitor(original, false, releaseCapture)
   monitors.set(original, monitored)
   originals.set(monitored, original)
   return monitored
@@ -39,7 +41,7 @@ function wrapLambdaHandler (handler, config) {
   // forceWrap(raw) replaces its wrapper; explicitly force-wrapping a span wrapper still nests it.
   const originals = globalThis[Symbol.for('dd-trace')]?.lambda?.originals
   const wrapped = wrapHandler(originals?.get(handler) || handler, config, monitor)
-  require('./cold-start').initialize()
+  initializeCapture()
   return wrapped
 }
 

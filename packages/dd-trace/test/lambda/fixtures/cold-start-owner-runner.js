@@ -11,20 +11,24 @@ const tracer = require('../../../../..').init({
   experimental: { exporter: 'log' },
 })
 const capture = require('../../../src/lambda/cold-start')
-const assertEmpty = () => {
+const assertReleased = () => {
   assert.strictEqual(capture.getTraceTree().length, 0, 'no roots without a capture owner')
+}
+const assertInactive = () => {
+  assertReleased()
   assert.strictEqual(globalThis[Symbol.for('dd-trace')].lambda?.coldStart, undefined)
 }
 
 async function main () {
-  assertEmpty()
-  if (mode === 'invalid') {
-    assert.throws(() => require('../../../src/lambda/facade').wrap(42), { name: 'TypeError' })
-  }
   if (mode === 'direct' || mode === 'invalid') {
+    assertInactive()
+    if (mode === 'invalid') {
+      assert.throws(() => require('../../../src/lambda/facade').wrap(42), { name: 'TypeError' })
+    }
     for (let i = 0; i < 1000; i++) require('node:fs')
-    assertEmpty()
+    assertInactive()
   } else {
+    assert.ok(capture.getTraceTree().length > 0, 'the handler redirect starts capture at bootstrap')
     let { handler } = require('./cold-start-ownerless-handler')
     for (let i = 0; i < 3; i++) {
       const owns = mode === 'promote' && i === 2
@@ -40,7 +44,7 @@ async function main () {
       if (owns) {
         assert.strictEqual(capture.getTraceTree().length, 0)
         assert.deepStrictEqual(globalThis[Symbol.for('dd-trace')].lambda.coldStart.stack, [])
-      } else assertEmpty()
+      } else assertReleased()
       assert.strictEqual(tracer.scope().active(), null)
     }
   }

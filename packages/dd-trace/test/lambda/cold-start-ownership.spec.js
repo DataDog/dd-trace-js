@@ -19,13 +19,12 @@ describe('Lambda cold-start collector ownership', () => {
           shim.subscribeToDC()
           return shim
         }
-        const native = require(${JSON.stringify(require.resolve('../../src/lambda/cold-start'))})
-        native.initialize()
         let shim
         if (${JSON.stringify(order)} === 'shim-first') shim = loadShim()
         require(${JSON.stringify(require.resolve('../../../..'))}).init({
           startupLogs: false, runtimeMetrics: false, remoteConfig: { enabled: false }
         })
+        const native = require(${JSON.stringify(require.resolve('../../src/lambda/cold-start'))})
         if (!shim) {
           assert.ok(native.getTraceTree().length > 0)
           shim = loadShim()
@@ -45,6 +44,7 @@ describe('Lambda cold-start collector ownership', () => {
         env: {
           ...process.env,
           AWS_LAMBDA_FUNCTION_NAME: 'collector-ownership',
+          DD_LAMBDA_HANDLER: 'index.handler',
           DD_TRACE_ENABLED: 'true',
           DD_INJECT_FORCE: 'true',
           DD_COLD_START_TRACING: 'true',
@@ -64,12 +64,11 @@ describe('Lambda cold-start collector ownership', () => {
         const file = require.resolve('./fixtures/' + fixture)
         const script = `
           const assert = require('node:assert/strict')
-          const native = require(${JSON.stringify(require.resolve('../../src/lambda/cold-start'))})
-          native.initialize()
           if (${first}) require(${JSON.stringify(file)})
           require(${JSON.stringify(require.resolve('../../../..'))}).init({
             startupLogs: false, runtimeMetrics: false, remoteConfig: { enabled: false }
           })
+          const native = require(${JSON.stringify(require.resolve('../../src/lambda/cold-start'))})
           if (!${first}) require(${JSON.stringify(file)})
           native.initialize()
           native.initialize()
@@ -79,6 +78,7 @@ describe('Lambda cold-start collector ownership', () => {
           env: {
             ...process.env,
             AWS_LAMBDA_FUNCTION_NAME: 'export-ownership',
+            DD_LAMBDA_HANDLER: 'index.handler',
             DD_TRACE_ENABLED: 'true',
             DD_INJECT_FORCE: 'true',
             DD_COLD_START_TRACING: 'true',

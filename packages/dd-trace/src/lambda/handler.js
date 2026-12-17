@@ -68,11 +68,13 @@ function crashFlush () {
  *
  * @param {Function} lambdaHandler a Lambda handler function.
  * @param {boolean} normalized whether datadog-lambda-js owns completion selection.
+ * @param {() => void} [onUnownedInvocation] Runs for invocations no outer monitor already owns.
  */
-exports.datadog = function datadog (lambdaHandler, normalized = false) {
+exports.datadog = function datadog (lambdaHandler, normalized = false, onUnownedInvocation) {
   function monitored (...args) {
     const context = extractContext(args)
     if (!context || monitoredContexts.has(context)) return Reflect.apply(lambdaHandler, this, args)
+    onUnownedInvocation?.()
 
     const timeout = checkTimeout(context)
     if (timeout === undefined) return Reflect.apply(lambdaHandler, this, args)

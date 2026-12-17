@@ -24,10 +24,12 @@ if (!global._ddtrace) {
     }
   })
 
-  // Record sandbox initialization time without subscribing until a Lambda lifecycle requests capture.
+  // Record sandbox initialization time. Behind the layer's handler redirect, a shim owns invocation
+  // completion, so capture starts before the customer module loads; otherwise wrapping a handler starts it.
   const { getEnvironmentVariable } = require('./config/helper')
   if (getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME') !== undefined) {
-    require('./lambda/cold-start')
+    const { initialize } = require('./lambda/cold-start')
+    if (getEnvironmentVariable('DD_LAMBDA_HANDLER') !== undefined) initialize()
   }
 
   const TracerProxy = require('.')

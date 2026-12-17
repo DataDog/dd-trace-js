@@ -14,7 +14,7 @@ const legacyCollectorPath = /[/\\]datadog-lambda-js[/\\](?:dist[/\\])?runtime[/\
  * @property {RequireNode[]} children
  */
 
-// The shim calls this before loading the handler; native wrapping calls it once it owns completion.
+// Bootstrap calls this behind the layer's handler redirect, and wrapping a handler calls it otherwise.
 // Merely initializing the tracer must not start a tree with no invocation lifecycle to drain it.
 function initialize () {
   // Configuration is not initialized yet; retain the shim's early, true-only environment gate.
@@ -94,7 +94,9 @@ function initialize () {
     state.roots = []
     state.stack = []
     delete state.refreshOwnership
+    delete state.release
   }
+  state.release = stopCapture
   state.refreshOwnership = () => {
     if (Object.values(require.cache).some(moduleOwnsCapture)) stopCapture()
   }
@@ -111,6 +113,11 @@ function isLegacyCollector (filename, exports) {
   return typeof filename === 'string' && legacyCollectorPath.test(filename) &&
     typeof exports?.subscribeToDC === 'function' && typeof exports?.getTraceTree === 'function' &&
     typeof exports?.clearTraceTree === 'function'
+}
+
+// An invocation reached a monitor that no invocation wrapper owns, so nothing will drain the tree.
+function releaseCapture () {
+  globalThis[Symbol.for('dd-trace')]?.lambda?.coldStart?.release?.()
 }
 
 /** @returns {RequireNode[]} */
@@ -141,6 +148,7 @@ function isProactiveInitialization () {
 
 module.exports = {
   initialize,
+  releaseCapture,
   getTraceTree,
   clearTraceTree,
   didFunctionColdStart,

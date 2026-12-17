@@ -17,12 +17,15 @@ describe('Lambda capture activation', () => {
         DD_COLD_START_TRACING: 'true',
         DD_LOGS_INJECTION: 'false',
         DD_TRACE_STARTUP_LOGS: 'false',
-        LAMBDA_TASK_ROOT: path.join(__dirname, 'fixtures'),
-        DD_LAMBDA_HANDLER: 'cold-start-ownerless-handler.handler',
       }
       for (const name of ['DD_TRACE_DISABLED_PLUGINS', 'DD_TRACE_DISABLED_INSTRUMENTATIONS',
         'DD_TRACE_AWS_LAMBDA_ENABLED', '_X_AMZN_TRACE_ID', 'OTEL_TRACES_EXPORTER', 'OTEL_LOGS_EXPORTER',
-        'OTEL_METRICS_EXPORTER']) delete env[name]
+        'OTEL_METRICS_EXPORTER', 'LAMBDA_TASK_ROOT', 'DD_LAMBDA_HANDLER']) delete env[name]
+      // The layer's handler redirect lets dd-trace hook the customer module with a monitor-only wrapper.
+      if (mode === 'monitor' || mode === 'promote') {
+        env.LAMBDA_TASK_ROOT = path.join(__dirname, 'fixtures')
+        env.DD_LAMBDA_HANDLER = 'cold-start-ownerless-handler.handler'
+      }
       const result = spawnSync(process.execPath, [require.resolve('./fixtures/cold-start-owner-runner'), mode], {
         env, encoding: 'utf8', timeout: 5000,
       })
