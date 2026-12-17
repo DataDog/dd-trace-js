@@ -31,10 +31,12 @@ class OverflowError extends RangeError {
 
   /**
    * @param {number} needed Requested total byte size.
+   * @param {number} [limit] Cap that was exceeded.
    */
-  constructor (needed) {
-    super(`MsgpackChunk capped at ${MAX_SIZE} bytes; requested ${needed}`)
+  constructor (needed, limit = MAX_SIZE) {
+    super(`MsgpackChunk capped at ${limit} bytes; requested ${needed}`)
     this.name = 'OverflowError'
+    this.limit = limit
   }
 }
 

@@ -63,7 +63,11 @@ class Writer {
         // RangeError escape into the host application; the agent would reject
         // the oversized payload at the network boundary anyway.
         this._encoder.reset()
-        log.error('Writer dropped %d trace(s) that exceeded the %d byte chunk cap', count, MAX_CHUNK_SIZE)
+        log.error(
+          'Writer dropped %d trace(s) that exceeded the %d byte chunk cap',
+          count,
+          error.limit ?? MAX_CHUNK_SIZE
+        )
         done()
         return
       }

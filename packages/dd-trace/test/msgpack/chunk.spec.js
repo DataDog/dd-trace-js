@@ -74,7 +74,15 @@ describe('MsgpackChunk', () => {
       // tag.
       assert.ok(Object.hasOwn(error, 'code'))
       assert.equal(error.code, 'ERR_MSGPACK_CHUNK_OVERFLOW')
+      assert.equal(error.limit, MsgpackChunk.MAX_SIZE)
       assert.ok(error.message.includes(String(needed)))
+      assert.ok(error.message.includes(String(MsgpackChunk.MAX_SIZE)))
+
+      const customLimit = 5 * 1024 * 1024
+      const customError = new MsgpackChunk.OverflowError(customLimit + 1, customLimit)
+      assert.equal(customError.code, 'ERR_MSGPACK_CHUNK_OVERFLOW')
+      assert.equal(customError.limit, customLimit)
+      assert.ok(customError.message.includes(String(customLimit)))
     })
 
     it('clamps the doubled capacity at MAX_SIZE when growth would otherwise overshoot', () => {
