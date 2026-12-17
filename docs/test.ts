@@ -462,7 +462,7 @@ tracer.use('koa');
 tracer.use('koa', httpServerOptions);
 tracer.use('koa', {
   hooks: {
-    request: (span?: Span, req?, res?, ctx?) => { }
+    request: (span?: Span, req?, res?, ctx?) => { ctx?.path; ctx?.state.user }
   }
 });
 tracer.use('langchain');
