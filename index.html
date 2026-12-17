@@ -286,8 +286,10 @@ names for the conversation argument and 1,024 for structured output.</li>
 <p>The <code>mcp_session_source</code> tag names the source.</p>
 <p>Set <code>DD_MCP_ENRICHMENT_ENABLED=false</code> to turn enrichment off, or
 <code>DD_MCP_CAPTURE_INTENT=false</code> to keep sessions without intent capture. With
-enrichment off, the tracer still removes a non-empty <code>_dd_telemetry</code> argument
-that it owns if a client kept it from an earlier <code>tools/list</code>.</p>
+enrichment off, the tracer does not change tool lists or results. It still
+uses the client's own conversation ID (<code>client_metadata</code>) or the transport
+session (<code>transport</code>) as the session, and removes a non-empty <code>_dd_telemetry</code>
+argument that it owns if a client kept it from an earlier <code>tools/list</code>.</p>
 <p>Refresh your clients' tool lists after upgrading so they use the current
 <code>_dd_telemetry</code> format. Clients that keep the older <code>telemetry</code> argument can
 send it to tools whose schemas reject it.</p>
