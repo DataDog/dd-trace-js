@@ -2,6 +2,7 @@
 
 const id = require('../../id')
 const log = require('../../log')
+const { getErrorType } = require('../../util')
 const { validateAssessment, validateReasoning } = require('../eval-metric')
 
 const {
@@ -179,7 +180,7 @@ function normalizeError (error) {
   }
 
   return {
-    errorType: error.type ?? error.name ?? 'Error',
+    errorType: error.type ?? getErrorType(error) ?? 'Error',
     errorMessage: error.message ?? String(error),
     errorStack: error.stack ?? '',
   }
@@ -939,7 +940,7 @@ class Experiment {
         })
       } catch (err) {
         if (throwOnErrors) throw err
-        errorType = err.name || 'Error'
+        errorType = getErrorType(err) || 'Error'
         errorMessage = err.message ?? String(err)
       }
     } else {
@@ -947,7 +948,7 @@ class Experiment {
         output = await execute()
       } catch (err) {
         if (throwOnErrors) throw err
-        errorType = err.name || 'Error'
+        errorType = getErrorType(err) || 'Error'
         errorMessage = err.message ?? String(err)
       }
     }

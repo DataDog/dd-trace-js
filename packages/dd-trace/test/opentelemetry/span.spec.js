@@ -525,7 +525,7 @@ describe('OTel Span', () => {
     span.recordException(error, datenow)
 
     const tags = span._ddSpan.context().getTags()
-    assert.strictEqual(tags[ERROR_TYPE], error.name)
+    assert.strictEqual(tags[ERROR_TYPE], 'TestError')
     assert.strictEqual(tags[ERROR_MESSAGE], error.message)
     assert.strictEqual(tags[ERROR_STACK], error.stack)
     assert.strictEqual(tags[IGNORE_OTEL_ERROR], true)
@@ -533,7 +533,7 @@ describe('OTel Span', () => {
     const events = span._ddSpan._events
     assert.strictEqual(events.length, 1)
     assert.deepStrictEqual(events, [{
-      name: error.name,
+      name: 'TestError',
       attributes: {
         'exception.message': error.message,
         'exception.stacktrace': error.stack,
@@ -577,14 +577,14 @@ describe('OTel Span', () => {
     span.recordException(error)
 
     const tags = span._ddSpan.context().getTags()
-    assert.strictEqual(tags[ERROR_TYPE], error.name)
+    assert.strictEqual(tags[ERROR_TYPE], 'TestError')
     assert.strictEqual(tags[ERROR_MESSAGE], error.message)
     assert.strictEqual(tags[ERROR_STACK], error.stack)
 
     const events = span._ddSpan._events
     assert.strictEqual(events.length, 1)
     assert.deepStrictEqual(events, [{
-      name: error.name,
+      name: 'TestError',
       attributes: {
         'exception.message': error.message,
         'exception.stacktrace': error.stack,
