@@ -476,25 +476,41 @@ describe('span processor', () => {
       assert.strictEqual(payload.meta.intent, 'Check the weather')
     })
 
-    it('passes the intent to a user processor and keeps it when unchanged', () => {
+    it('exposes intent to a processor and omits it without an assignment', () => {
       let received
       processor.setUserSpanProcessor(span => {
-        received = span.intent
+        received = span
+        span.input[0].content = '[redacted]'
         return span
       })
 
       const { meta } = processToolIntent()
-      assert.strictEqual(received, 'Check the weather')
-      assert.strictEqual(meta.intent, 'Check the weather')
+      assert.strictEqual(Object.hasOwn(meta, 'intent'), false)
+      assert.strictEqual(received.intent, 'Check the weather')
+      assert.strictEqual(Object.keys(received).includes('intent'), false)
+      assert.strictEqual(meta.input.value, '[redacted]')
     })
 
-    for (const [how, change, expected] of [
-      ['leaves alone', () => {}, 'Check the weather'],
-      ['redacts', span => { span.intent = '[redacted]' }, '[redacted]'],
-      ['sets to undefined', span => { span.intent = undefined }, undefined],
-      ['deletes', span => { delete span.intent }, undefined],
+    for (const [description, change, expected] of [
+      ['omits intent when copying enumerable fields', span => { Object.assign(span, { ...span }) }, undefined],
+      ['keeps intent on explicit assignment', span => {
+        const { intent } = span
+        span.intent = intent
+      }, 'Check the weather'],
+      ['sends redacted intent', span => { span.intent = '[redacted]' }, '[redacted]'],
+      ['omits an empty string', span => { span.intent = '' }, undefined],
+      ['omits intent assigned undefined', span => { span.intent = undefined }, undefined],
+      ['omits deleted intent', span => { delete span.intent }, undefined],
+      ['omits intent deleted after assignment', span => {
+        span.intent = '[redacted]'
+        delete span.intent
+      }, undefined],
+      ['sends intent assigned after deletion', span => {
+        delete span.intent
+        span.intent = '[redacted]'
+      }, '[redacted]'],
     ]) {
-      it(`sends the intent that a user processor ${how}`, () => {
+      it(description, () => {
         processor.setUserSpanProcessor(span => {
           change(span)
           return span

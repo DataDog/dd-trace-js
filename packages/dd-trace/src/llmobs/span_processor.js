@@ -61,17 +61,13 @@ const LLMObsTagger = require('./tagger')
 class LLMObservabilitySpan {
   /**
    * @param {string} kind span kind
-   * @param {string} [intent]
    */
-  constructor (kind, intent) {
+  constructor (kind) {
     this.input = []
     this.output = []
 
     /** @type {string} */
     this.kind = kind
-
-    /** @type {string | undefined} */
-    this.intent = intent
 
     this._tags = {}
   }
@@ -79,6 +75,14 @@ class LLMObservabilitySpan {
   getTag (key) {
     return this._tags[key]
   }
+}
+
+/**
+ * @this {LLMObservabilitySpan}
+ * @param {string | undefined} value
+ */
+function setProcessorIntent (value) {
+  Object.defineProperty(this, 'intent', { configurable: true, enumerable: true, value, writable: true })
 }
 
 class LLMObsSpanProcessor {
@@ -269,7 +273,7 @@ class LLMObsSpanProcessor {
       }
     }
 
-    const llmObsSpan = new LLMObservabilitySpan(spanKind, mlObsTags[INTENT])
+    const llmObsSpan = new LLMObservabilitySpan(spanKind)
     const isExperiment = spanKind === 'experiment'
     const hasExperimentInput = isExperiment && Object.hasOwn(mlObsTags, EXPERIMENT_INPUT)
     const hasExperimentOutput = isExperiment && Object.hasOwn(mlObsTags, EXPERIMENT_OUTPUT)
@@ -321,10 +325,27 @@ class LLMObsSpanProcessor {
     const tags = this.#getTags(span, mlApp, sessionId, error)
     llmObsSpan._tags = tags
 
-    const processedSpan = this.#runProcessor(llmObsSpan)
-    if (processedSpan === undefined) return null
+    const userProcessor = this.#userSpanProcessor
+    let processedSpan = llmObsSpan
+    let intent = mlObsTags[INTENT]
 
-    const { intent } = processedSpan
+    if (userProcessor) {
+      if (intent) {
+        const capturedIntent = intent
+        // Copying enumerable fields must not opt in to exporting captured intent.
+        Object.defineProperty(llmObsSpan, 'intent', {
+          configurable: true,
+          get () {
+            return capturedIntent
+          },
+          set: setProcessorIntent,
+        })
+      }
+      processedSpan = this.#runProcessor(llmObsSpan, userProcessor)
+      if (processedSpan === undefined) return null
+
+      intent = Object.getOwnPropertyDescriptor(processedSpan, 'intent')?.value
+    }
     if (typeof intent === 'string' && intent) meta.intent = intent
 
     if (isExperiment) {
@@ -659,12 +680,10 @@ class LLMObsSpanProcessor {
   /**
    * Runs the user span processor, emitting telemetry and adding some guardrails against invalid return types
    * @param {LLMObservabilitySpan} span
+   * @param {(span: LLMObservabilitySpan) => LLMObservabilitySpan | null} processor
    * @returns {LLMObservabilitySpan | undefined}
    */
-  #runProcessor (span) {
-    const processor = this.#userSpanProcessor
-    if (!processor) return span
-
+  #runProcessor (span, processor) {
     let error = false
 
     try {
