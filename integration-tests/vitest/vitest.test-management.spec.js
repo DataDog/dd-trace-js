@@ -40,31 +40,15 @@ function assertAttemptToFixFailures (tests, testName) {
     .filter(test => test.meta[TEST_NAME] === testName)
     .sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0))
 
-  assert.strictEqual(attemptedToFixTests.length, 4)
-  attemptedToFixTests.forEach((test, index) => {
-    const isFirstAttempt = index === 0
-    const isLastAttempt = index === attemptedToFixTests.length - 1
-
-    assert.strictEqual(test.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
-    assert.strictEqual(test.meta[TEST_STATUS], 'fail')
-    if (isFirstAttempt) {
-      assert.ok(!(TEST_IS_RETRY in test.meta))
-      assert.ok(!(TEST_RETRY_REASON in test.meta))
-      assert.ok(!(TEST_FINAL_STATUS in test.meta))
-    } else {
-      assert.strictEqual(test.meta[TEST_IS_RETRY], 'true')
-      assert.strictEqual(test.meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atf)
-    }
-
-    if (isLastAttempt) {
-      assert.strictEqual(test.meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
-      assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
-      assert.strictEqual(test.meta[TEST_FINAL_STATUS], 'fail')
-    } else {
-      assert.ok(!(TEST_HAS_FAILED_ALL_RETRIES in test.meta))
-      assert.ok(!(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED in test.meta))
-    }
-  })
+  assert.strictEqual(attemptedToFixTests.length, 1)
+  const test = attemptedToFixTests[0]
+  assert.strictEqual(test.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
+  assert.strictEqual(test.meta[TEST_STATUS], 'fail')
+  assert.ok(!(TEST_IS_RETRY in test.meta))
+  assert.ok(!(TEST_RETRY_REASON in test.meta))
+  assert.strictEqual(test.meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
+  assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+  assert.strictEqual(test.meta[TEST_FINAL_STATUS], 'fail')
 }
 
 versions.forEach((version) => {

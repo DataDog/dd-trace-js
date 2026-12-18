@@ -267,5 +267,39 @@ describe('Playwright IPC safety guards', () => {
         else delete process.connected
       }
     })
+
+    it('skips an Attempt to Fix retry clone when the main process reports an earlier failure', async () => {
+      originalSend = process.send || null
+      const baseMessageListeners = process.listenerCount('message')
+      const baseDisconnectListeners = process.listenerCount('disconnect')
+
+      const runTestSpy = sinon.spy(async function () {
+        return 'ran'
+      })
+      const workerMain = setupWorkerMain(runTestSpy)
+
+      process.send = sinon.stub()
+      const atfClone = createTestFixture({ id: 'atf-retry-1', repeatEachIndex: 2 })
+      const clonePromise = workerMain._runTest(atfClone)
+      sinon.assert.calledOnceWithExactly(process.send, {
+        type: 'ddEfdRetryCountRequest',
+        testId: 'atf-retry-1',
+      })
+
+      process.emit('message', {
+        type: 'ddEfdRetryCountResponse',
+        testId: 'atf-retry-1',
+        isEfdRetry: false,
+        isAttemptToFixRetry: true,
+        shouldSkipAttemptToFixRetry: true,
+      })
+
+      assert.strictEqual(await clonePromise, 'ran')
+      assert.strictEqual(atfClone._ddIsAttemptToFixRetry, true)
+      assert.strictEqual(atfClone._ddShouldSkipAttemptToFixRetry, true)
+      assert.strictEqual(atfClone.expectedStatus, 'skipped')
+      assert.strictEqual(process.listenerCount('message'), baseMessageListeners)
+      assert.strictEqual(process.listenerCount('disconnect'), baseDisconnectListeners)
+    })
   })
 })

@@ -31,11 +31,17 @@ export function setup () {
   const rumTestExecutionIdCookieName = providedContext.rumTestExecutionIdCookieName
   const testPropertiesByFilepath = providedContext.testPropertiesByFilepath || {}
   const setVitestTaskFn = globalThis[Symbol.for('dd-trace.vitest.set-fn')]
+  const getVitestSuiteHooks = globalThis[Symbol.for('dd-trace.vitest.get-hooks')]
+  const getCurrentVitestSuite = globalThis[Symbol.for('dd-trace.vitest.get-current-suite')]
   const skipVitestTask = globalThis[Symbol.for('dd-trace.vitest.skip-task')]
   const importVitestBrowserContext = globalThis[Symbol.for('dd-trace.vitest.browser-context-importer')]
   const earlyFlakeDetectionRetriesByTask = new WeakMap()
   const earlyFlakeDetectionSkippedResults = new WeakMap()
   const attemptToFixSkippedResults = new WeakMap()
+  const attemptToFixSkippedAttemptByTask = new WeakMap()
+  const ddSetupHooks = new WeakSet()
+  const wrappedUserHooks = new WeakSet()
+  let activeWrappedHook
   const earlyFlakeDetectionStartByTask = new WeakMap()
   const nextAttemptIndexByTask = new WeakMap()
   const retryAttemptIndexByTask = new WeakMap()
@@ -88,7 +94,21 @@ export function setup () {
       applyExecutionChanges(suite, isEfdSuiteAdmissionAllowed)
     })
 
-    beforeEach(function ({ onTestFinished, task, skip }) {
+    const registerSetupHook = (register, hookType, hookFn) => {
+      ddSetupHooks.add(hookFn)
+      const currentSuite = typeof getCurrentVitestSuite === 'function' ? getCurrentVitestSuite() : undefined
+      const previousLength = getSuiteHooks(currentSuite)?.[hookType]?.length ?? 0
+      register(hookFn)
+      const updatedSuite = currentSuite ||
+        (typeof getCurrentVitestSuite === 'function' ? getCurrentVitestSuite() : undefined)
+      const updatedHooks = getSuiteHooks(updatedSuite)?.[hookType]
+      if (Array.isArray(updatedHooks) && updatedHooks.length > previousLength) {
+        ddSetupHooks.add(updatedHooks.at(-1))
+      }
+    }
+
+    registerSetupHook(beforeEach, 'beforeEach', function ({ onTestFinished, task, skip }) {
+      if (activeWrappedHook) ddSetupHooks.add(activeWrappedHook)
       const testSuite = getTestSuite(task)
       const testName = getTestName(task)
       const annotations = task.meta?.__ddTestOptAnnotations || {}
@@ -141,7 +161,8 @@ export function setup () {
       })
     })
 
-    afterEach(function ({ task }) {
+    registerSetupHook(afterEach, 'afterEach', function ({ task }) {
+      if (activeWrappedHook) ddSetupHooks.add(activeWrappedHook)
       const attemptIndex = task.meta.__ddTestOptCurrentAttemptIndex
       const restoredSkippedResult = restoreEarlyFlakeDetectionSkippedResult(task) ||
         restoreAttemptToFixSkippedResult(task)
@@ -158,12 +179,61 @@ export function setup () {
     })
   }
 
+  function getSuiteHooks (suite) {
+    if (!suite) return
+    if (typeof getVitestSuiteHooks === 'function') {
+      try {
+        return getVitestSuiteHooks(suite)
+      } catch {}
+    }
+    return suite.hooks
+  }
+
+  function isAttemptToFixSkippedAttempt (task) {
+    if (!task) return false
+    if (task.meta?.__ddTestOptAtfSkipCurrentAttempt) return true
+    const skippedAttemptIndex = attemptToFixSkippedAttemptByTask.get(task)
+    return skippedAttemptIndex !== undefined &&
+      skippedAttemptIndex === task.meta?.__ddTestOptCurrentAttemptIndex
+  }
+
+  function wrapSuiteHooksForAttemptToFix (suite) {
+    const hooks = getSuiteHooks(suite)
+    if (!hooks) return
+    for (const hookType of ['beforeEach', 'afterEach']) {
+      const hookList = hooks[hookType]
+      if (!Array.isArray(hookList)) continue
+      for (let i = 0; i < hookList.length; i++) {
+        const hook = hookList[i]
+        if (typeof hook !== 'function' || ddSetupHooks.has(hook) || wrappedUserHooks.has(hook)) continue
+        const wrapped = function (...args) {
+          const task = args[0]?.task
+          if (!ddSetupHooks.has(hook) && isAttemptToFixSkippedAttempt(task)) {
+            return
+          }
+          const previousWrappedHook = activeWrappedHook
+          activeWrappedHook = hook
+          try {
+            return hook.apply(this, args)
+          } finally {
+            activeWrappedHook = previousWrappedHook
+          }
+        }
+        wrappedUserHooks.add(wrapped)
+        hookList[i] = wrapped
+      }
+    }
+  }
+
   function applyExecutionChanges (suite, isEfdSuiteAdmissionAllowed) {
     const tasks = suite?.tasks
+    let hasAttemptToFixTest = false
     if (tasks) {
       for (const task of tasks) {
         if (task.type === 'suite') {
-          applyExecutionChanges(task, isEfdSuiteAdmissionAllowed)
+          if (applyExecutionChanges(task, isEfdSuiteAdmissionAllowed)) {
+            hasAttemptToFixTest = true
+          }
           continue
         }
 
@@ -178,6 +248,7 @@ export function setup () {
           task.retry = 0
           task.repeats = attemptToFixRetries
           task.meta.__ddTestOptAtfRetries = attemptToFixRetries
+          hasAttemptToFixTest = true
         } else if (disabledTests[testSuite]?.[testName] && !annotations.mustFail) {
           task.mode = 'skip'
         } else if (!annotations.noAutoRetry && isEfdSuiteAdmissionAllowed &&
@@ -190,6 +261,10 @@ export function setup () {
         wrapRetryCondition(task)
       }
     }
+    if (hasAttemptToFixTest) {
+      wrapSuiteHooksForAttemptToFix(suite)
+    }
+    return hasAttemptToFixTest
   }
 
   /** @param {object} task */
@@ -487,9 +562,14 @@ export function setup () {
     }
 
     delete task.meta.__ddTestOptAtfSkipCurrentAttempt
-    const skippedResult = attemptToFixSkippedResults.get(task)
-    if (skippedResult) {
-      task.result = skippedResult
+    const skippedState = attemptToFixSkippedResults.get(task)
+    if (skippedState) {
+      if (skippedState.mode !== undefined) {
+        task.mode = skippedState.mode
+      }
+      if (skippedState.result) {
+        task.result = skippedState.result
+      }
       attemptToFixSkippedResults.delete(task)
     }
     return true
@@ -505,13 +585,19 @@ export function setup () {
       return false
     }
 
-    if (task.result) {
-      attemptToFixSkippedResults.set(task, {
-        ...task.result,
-        errors: task.result.errors?.slice(),
-      })
-    }
+    attemptToFixSkippedResults.set(task, {
+      mode: task.mode,
+      result: task.result
+        ? {
+            ...task.result,
+            state: 'fail',
+            pending: undefined,
+            errors: task.result.errors?.slice(),
+          }
+        : undefined,
+    })
     task.meta.__ddTestOptAtfSkipCurrentAttempt = true
+    attemptToFixSkippedAttemptByTask.set(task, attemptIndex)
     if (canReplaceTaskFn) {
       replaceVitestTaskFnWithNoop(task)
     } else {

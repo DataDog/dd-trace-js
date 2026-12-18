@@ -520,13 +520,15 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
         }
         if (feature === 'Attempt to Fix') setProperties(file, names, { attempt_to_fix: true })
         await runExclusions(file, 1, spans => {
-          assert.strictEqual(spans.length, 11, JSON.stringify(spans.map(span => ({
+          const expectedTotalSpans = feature === 'Attempt to Fix' ? 7 : 11
+          assert.strictEqual(spans.length, expectedTotalSpans, JSON.stringify(spans.map(span => ({
             name: span.meta[TEST_NAME], retry: span.meta[TEST_RETRY_REASON], excluded: span.meta[noAutoRetryTag],
           }))))
           for (const name of names) {
             const attempts = spans.filter(span => span.meta[TEST_NAME] === name)
             const excluded = name.startsWith('excluded')
-            assert.strictEqual(attempts.length, excluded ? 1 : 3, name)
+            const expectedAttempts = excluded || feature === 'Attempt to Fix' ? 1 : 3
+            assert.strictEqual(attempts.length, expectedAttempts, name)
             for (const span of attempts) {
               assert.strictEqual(span.meta[TEST_STATUS], 'fail', name)
               assert.strictEqual(span.meta[noAutoRetryTag], excluded ? 'true' : undefined, name)
@@ -535,8 +537,13 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
                 assert.strictEqual(span.meta[TEST_HAS_FAILED_ALL_RETRIES], undefined, name)
                 assert.strictEqual(span.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX],
                   feature === 'Attempt to Fix' ? 'true' : undefined, name)
+                assert.strictEqual(span.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], undefined, name)
                 assert.strictEqual(span.meta[TEST_FINAL_STATUS], 'fail', name)
                 if (feature === 'EFD') assert.strictEqual(span.meta[TEST_IS_NEW], 'true', name)
+              } else if (feature === 'Attempt to Fix') {
+                assert.strictEqual(span.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true', name)
+                assert.strictEqual(span.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false', name)
+                assert.strictEqual(span.meta[TEST_FINAL_STATUS], 'fail', name)
               }
             }
           }
@@ -639,8 +646,12 @@ describe(`jest@${JEST_VERSION} commonJS`, () => {
       receiver.setSettings({ test_management: { enabled: true, attempt_to_fix_retries: 2 } })
       setProperties('test-exclusions-repeated', ['annotation removal'], { quarantined: true, attempt_to_fix: true })
       await runExclusions('test-exclusions-repeated', 1, (spans, events) => {
-        assert.strictEqual(spans.length, 4)
+        assert.strictEqual(spans.length, 2)
         assert.strictEqual(spans.filter(span => span.meta[noAutoRetryTag] === 'true').length, 1)
+        const restoredSpan = spans.find(span => span.meta[noAutoRetryTag] === undefined)
+        assert.ok(restoredSpan)
+        assert.strictEqual(restoredSpan.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+        assert.strictEqual(restoredSpan.meta[TEST_FINAL_STATUS], 'fail')
         const sessions = events.filter(event => event.type === 'test_session_end')
         assert.strictEqual(sessions.length, 2)
         assert.strictEqual(sessions[0].content.meta[TEST_STATUS], 'pass')

@@ -1223,7 +1223,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      * @param {number|undefined} startedAt
      * @param {boolean} [passed]
      */
-    completePre30ConcurrentTest (concurrentTestState, startedAt, passed = true) {
+    completePre30ConcurrentTest (concurrentTestState, startedAt, passed = false) {
       if (!concurrentTestState.trackEfdCompletion) return
 
       concurrentTestState.trackEfdCompletion = false
@@ -2025,6 +2025,13 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
           tests[originalTestIndex++] = test
         }
       }
+      retryTests.sort((a, b) => {
+        const aIndex = attemptToFixRetryMetadataByTest.get(a)?.retryIndex ??
+          efdRetryMetadataByTest.get(a)?.retryIndex ?? 0
+        const bIndex = attemptToFixRetryMetadataByTest.get(b)?.retryIndex ??
+          efdRetryMetadataByTest.get(b)?.retryIndex ?? 0
+        return aIndex - bIndex
+      })
       for (const retryTest of retryTests) {
         tests[originalTestIndex++] = retryTest
       }
@@ -2461,7 +2468,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       if (event.name === 'test_done') {
         const retryCtx = testContexts.get(event.test)
         if (!hasConcurrentTestsStartEvent && retryCtx?.concurrentTestState) {
-          this.completePre30ConcurrentTest(retryCtx.concurrentTestState)
+          this.completePre30ConcurrentTest(retryCtx.concurrentTestState, undefined, !(event.test.errors?.length))
         }
         if (retryCtx?.detachedEfdRetryPromise) {
           await retryCtx.detachedEfdRetryPromise

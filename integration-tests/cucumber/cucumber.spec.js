@@ -865,11 +865,18 @@ describe(`cucumber@${version} commonJS`, () => {
             const { events, exitCode, output } = await run('budgets', {}, ['--name', '^duration 0$'])
             assert.strictEqual(exitCode, 1, output)
             const tests = events.filter(event => event.type === 'test').map(event => event.content)
-            assert.strictEqual(tests.length, 4)
             const retries = tests.filter(test => test.meta[TEST_IS_RETRY] === 'true')
-            assert.strictEqual(retries.length, 3)
-            const retryReason = reason === 'efd' ? TEST_RETRY_REASON_TYPES.efd : TEST_RETRY_REASON_TYPES.atf
-            assert.ok(retries.every(test => test.meta[TEST_RETRY_REASON] === retryReason))
+            if (reason === 'attempt_to_fix') {
+              assert.strictEqual(tests.length, 1)
+              assert.strictEqual(retries.length, 0)
+              assert.strictEqual(tests[0].meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
+              assert.strictEqual(tests[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+              assert.strictEqual(tests[0].meta[TEST_FINAL_STATUS], 'fail')
+            } else {
+              assert.strictEqual(tests.length, 4)
+              assert.strictEqual(retries.length, 3)
+              assert.ok(retries.every(test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd))
+            }
           })
         }
 
@@ -2748,22 +2755,20 @@ describe(`cucumber@${version} commonJS`, () => {
                   const tests = events.filter(event => event.type === 'test').map(event => event.content)
                   const suites = events.filter(event => event.type === 'test_suite_end').map(event => event.content)
                   const session = events.find(event => event.type === 'test_session_end').content
-                  assert.strictEqual(tests.length, NUM_RETRIES + 1)
-                  assert.strictEqual(tests.filter(test => test.meta[TEST_STATUS] === 'fail').length, 2)
-                  assert.strictEqual(tests.filter(test => test.meta[TEST_STATUS] === 'pass').length, 2)
+                  assert.strictEqual(tests.length, 1)
+                  assert.strictEqual(tests.filter(test => test.meta[TEST_STATUS] === 'fail').length, 1)
+                  assert.strictEqual(tests.filter(test => test.meta[TEST_STATUS] === 'pass').length, 0)
                   assert.strictEqual(suites.length, 1)
                   assert.strictEqual(suites[0].meta[TEST_STATUS], 'fail')
                   assert.strictEqual(session.meta[TEST_STATUS], 'fail')
                   const retries = tests.filter(test => test.meta[TEST_IS_RETRY] === 'true')
-                  assert.strictEqual(retries.length, NUM_RETRIES)
+                  assert.strictEqual(retries.length, 0)
                   for (const test of tests) {
                     assert.strictEqual(test.meta[TEST_IS_MODIFIED], 'true')
                     assert.strictEqual(test.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
                     assert.ok(!(TEST_IS_NEW in test.meta))
                     assert.ok(!(TEST_EARLY_FLAKE_ABORT_REASON in test.meta))
-                  }
-                  for (const retry of retries) {
-                    assert.strictEqual(retry.meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atf)
+                    assert.ok(!(TEST_RETRY_REASON in test.meta))
                   }
                   const finalTests = tests.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined)
                   assert.strictEqual(finalTests.length, 1)

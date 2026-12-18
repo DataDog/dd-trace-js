@@ -1,8 +1,22 @@
-import { describe, test, expect } from 'vitest'
+import { afterEach, beforeEach, describe, test, expect } from 'vitest'
 
 let numAttempt = 0
 
 describe('attempt to fix tests', () => {
+  beforeEach(() => {
+    if (process.env.LOG_ATF_HOOKS) {
+      // eslint-disable-next-line no-console
+      console.log('ATF_BEFORE_EACH')
+    }
+  })
+
+  afterEach(() => {
+    if (process.env.LOG_ATF_HOOKS) {
+      // eslint-disable-next-line no-console
+      console.log('ATF_AFTER_EACH')
+    }
+  })
+
   test('can attempt to fix a test', () => {
     // eslint-disable-next-line no-console
     console.log('I am running') // to check if this is being run

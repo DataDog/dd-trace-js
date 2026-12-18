@@ -2111,6 +2111,7 @@ SUPPORTED_VERSIONS.forEach((version) => {
 
       const exitCode = await Promise.all([
         runVitest({
+          LOG_ATF_HOOKS: '1',
           POOL_CONFIG: 'forks',
           TEST_DIR: 'ci-visibility/vitest-tests/test-attempt-to-fix.mjs',
         }),
@@ -2118,6 +2119,9 @@ SUPPORTED_VERSIONS.forEach((version) => {
       ]).then(([exitCode]) => exitCode)
 
       assert.strictEqual(exitCode, 1, testOutput)
+      assert.strictEqual((testOutput.match(/I am running/g) || []).length, 1, testOutput)
+      assert.strictEqual((testOutput.match(/ATF_BEFORE_EACH/g) || []).length, 1, testOutput)
+      assert.strictEqual((testOutput.match(/ATF_AFTER_EACH/g) || []).length, 1, testOutput)
     })
 
     it('applies no-worker setup data for auto test retries', async () => {
