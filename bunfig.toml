@@ -12,6 +12,8 @@ minimumReleaseAgeExcludes = [
   "@datadog/datadog-ci",
   "@datadog/flagging-core",
   "@datadog/libdatadog",
+  "@datadog/libdatadog-extras",
+  "@datadog/libdatadog-wasm",
   "@datadog/native-appsec",
   "@datadog/native-iast-taint-tracking",
   "@datadog/native-metrics",
