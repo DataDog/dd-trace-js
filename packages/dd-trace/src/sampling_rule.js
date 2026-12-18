@@ -1,6 +1,7 @@
 'use strict'
 
 const { globMatch } = require('../src/util')
+const { getSpanResource } = require('./http-resource')
 const RateLimiter = require('./rate_limiter')
 const Sampler = require('./sampler')
 
@@ -13,10 +14,11 @@ const Sampler = require('./sampler')
  * @callback Locator
  * A function that derives a string subject from a span.
  * @param {DatadogSpan} span
+ * @param {string} [pendingResource]
  * @returns {string|undefined}
  *
  * @typedef {object} RuleMatcher
- * @property {(span: DatadogSpan) => boolean} match - Returns true if the span matches.
+ * @property {(span: DatadogSpan, pendingResource?: string) => boolean} match - Returns true if the span matches.
  */
 
 /**
@@ -62,9 +64,10 @@ class GlobMatcher {
 
   /**
    * @param {DatadogSpan} span
+   * @param {string} [pendingResource]
    */
-  match (span) {
-    const subject = this.locator(span)
+  match (span, pendingResource) {
+    const subject = this.locator(span, pendingResource)
     if (!subject) return false
     return globMatch(this.pattern, subject)
   }
@@ -88,9 +91,10 @@ class RegExpMatcher {
 
   /**
    * @param {DatadogSpan} span
+   * @param {string} [pendingResource]
    */
-  match (span) {
-    const subject = this.locator(span)
+  match (span, pendingResource) {
+    const subject = this.locator(span, pendingResource)
     if (subject === undefined) return false
     if (!this.#resetLastIndex) return this.pattern.test(subject)
 
@@ -162,12 +166,12 @@ function serviceLocator (span) {
  * Extracts the resource name from the span context.
  *
  * @param {DatadogSpan} span
+ * @param {string} [pendingResource]
  * @returns {string|undefined}
  */
-function resourceLocator (span) {
-  const context = span.context()
-  return context.getTag('resource') ||
-    context.getTag('resource.name')
+function resourceLocator (span, pendingResource) {
+  const resource = getSpanResource(span.context())
+  return resource === undefined ? pendingResource : resource
 }
 
 /**
@@ -189,6 +193,8 @@ function resourceLocator (span) {
  * to decide whether a span should be sampled.
  */
 class SamplingRule {
+  #requiresResource = false
+
   /**
    * @param {SamplingRuleConfig} [config]
    */
@@ -202,7 +208,9 @@ class SamplingRule {
       this.matchers.push(matcher(service, serviceLocator))
     }
     if (resource !== undefined) {
-      this.matchers.push(matcher(resource, resourceLocator))
+      const resourceMatcher = matcher(resource, resourceLocator)
+      this.#requiresResource = resourceMatcher instanceof GlobMatcher || resourceMatcher instanceof RegExpMatcher
+      this.matchers.push(resourceMatcher)
     }
     if (tags) {
       for (const [key, value] of Object.entries(tags)) {
@@ -236,6 +244,10 @@ class SamplingRule {
     return this._sampler.rate()
   }
 
+  canKeepFromPendingResource () {
+    return this.#requiresResource && !this.discard && this.sampleRate === 1
+  }
+
   /**
    * Effective rate applied by the rate limiter, if configured.
    * @returns {number|undefined}
@@ -256,13 +268,11 @@ class SamplingRule {
    * Checks whether the provided span matches all configured criteria.
    *
    * @param {DatadogSpan} span
+   * @param {string} [pendingResource]
    */
-  match (span) {
+  match (span, pendingResource) {
     for (const matcher of this.matchers) {
-      // Rule is a special object with a .match() property.
-      // It has nothing to do with a regular expression.
-      // eslint-disable-next-line unicorn/prefer-regexp-test
-      if (!matcher.match(span)) {
+      if (!matcher.match(span, pendingResource)) {
         return false
       }
     }
