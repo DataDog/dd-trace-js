@@ -809,7 +809,7 @@ describePlaywrightTestManagement(({ contextNewVersions, it, runtime }) => {
 
           const proc = run(
             './node_modules/.bin/playwright test -c playwright.config.js ' +
-            'attempt-to-fix-serial-skipped-test.js --workers=2',
+            'attempt-to-fix-serial-skipped-test.js --workers=2 --retries=1',
             {
               cwd: runtime.cwd,
               env: {
@@ -844,6 +844,73 @@ describePlaywrightTestManagement(({ contextNewVersions, it, runtime }) => {
               assert.strictEqual(failedAtfRetries.length, 1)
               assert.strictEqual(failedAtfRetries[0].meta[TEST_FINAL_STATUS], 'fail')
               assert.strictEqual(failedAtfRetries[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+            },
+            { hardTimeout: 60000 }
+          )
+
+          const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
+          assert.strictEqual(exitCode, 1)
+        })
+
+      it('finalizes passing ATF clones when a serial prerequisite fails with retries and skips the original ATF test',
+        async (receiver, run) => {
+          receiver.setTestManagementTests({
+            playwright: {
+              suites: {
+                'attempt-to-fix-serial-skipped-test.js': {
+                  tests: {
+                    'serial attempt to fix after failing test attempt to fix after failing prerequisite': {
+                      properties: { attempt_to_fix: true },
+                    },
+                  },
+                },
+              },
+            },
+          })
+          receiver.setSettings({
+            test_management: { enabled: true, attempt_to_fix_retries: ATTEMPT_TO_FIX_NUM_RETRIES },
+          })
+
+          const proc = run(
+            './node_modules/.bin/playwright test -c playwright.config.js ' +
+            'attempt-to-fix-serial-skipped-test.js --workers=2 --retries=1',
+            {
+              cwd: runtime.cwd,
+              env: {
+                ...getCiVisAgentlessConfig(receiver.port),
+                PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir('test-management-attempt-to-fix-serial-skipped-pass'),
+                TEST_DIR: './ci-visibility/playwright-tests-test-management',
+                SHOULD_ALWAYS_PASS: '1',
+              },
+            }
+          )
+
+          const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+            proc,
+            ({ url }) => url === '/api/v2/citestcycle',
+            (payloads) => {
+              const tests = payloads.flatMap(({ payload }) => payload.events)
+                .filter(event => event.type === 'test')
+                .map(event => event.content)
+
+              const atfTests = tests.filter(
+                test => test.meta[TEST_NAME] ===
+                  'serial attempt to fix after failing test attempt to fix after failing prerequisite'
+              )
+              const atfRetries = atfTests.filter(
+                test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.atf
+              )
+              const finalPassedRetries = atfRetries.filter(
+                test => test.meta[TEST_FINAL_STATUS] !== undefined
+              )
+
+              assert.strictEqual(atfRetries.length, ATTEMPT_TO_FIX_NUM_RETRIES)
+              assert.ok(atfRetries.every(test => test.meta[TEST_STATUS] === 'pass'))
+              assert.strictEqual(finalPassedRetries.length, 1)
+              assert.strictEqual(finalPassedRetries[0].meta[TEST_FINAL_STATUS], 'pass')
+              assert.strictEqual(finalPassedRetries[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'true')
+              const nonFinalRetries = atfRetries.filter(test => test !== finalPassedRetries[0])
+              assert.ok(nonFinalRetries.every(test => test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED] === undefined))
             },
             { hardTimeout: 60000 }
           )

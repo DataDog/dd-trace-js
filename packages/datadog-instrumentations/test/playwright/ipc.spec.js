@@ -304,7 +304,29 @@ describe('Playwright IPC safety guards', () => {
   })
 
   describe('dispatcher Attempt to Fix coordination', () => {
-    it('releases waiting ATF clones for serial-skipped predecessors only once serial retries are exhausted', () => {
+    /**
+     * Runs a synthetic Playwright serial-suite dispatcher scenario where `ordinaryTest` fails
+     * and skips `atfOriginal` before `atfClone1` asks for its Attempt to Fix decision.
+     *
+     * @param {{
+     *   playwrightVersion: string,
+     *   ordinaryTestOverrides?: object,
+     *   atfOriginalOverrides?: object,
+     *   runScenario: (ctx: {
+     *     reporter: object,
+     *     workerProcess: EventEmitter,
+     *     sentMessages: object[],
+     *     ordinaryTest: object,
+     *     atfOriginal: object,
+     *   }) => void,
+     * }} options
+     */
+    function runSerialSkippedAtfScenario ({
+      playwrightVersion,
+      ordinaryTestOverrides = {},
+      atfOriginalOverrides = {},
+      runScenario,
+    }) {
       const { hooks } = loadPlaywrightHooks()
       const DatadogPlaywrightReporter = require('../../src/playwright-reporter')
       const dispatcherEntry = hooks.find(
@@ -379,6 +401,7 @@ describe('Playwright IPC safety guards', () => {
         parent: serialSuite,
         retries: 1,
         results: [{ status: 'failed', retry: 0, errors: [{ message: 'boom' }] }],
+        ...ordinaryTestOverrides,
       })
       const atfOriginal = createTestFixture({
         id: 'atf-orig',
@@ -387,6 +410,7 @@ describe('Playwright IPC safety guards', () => {
         _ddIsAttemptToFix: true,
         retries: 0,
         results: [{ status: 'skipped', retry: 0 }],
+        ...atfOriginalOverrides,
       })
       serialTests.push(ordinaryTest, atfOriginal)
 
@@ -421,7 +445,48 @@ describe('Playwright IPC safety guards', () => {
           workerProcess.emit('message', { type: 'ddEfdRetryCountRequest', testId: 'atf-clone-1' })
           assert.strictEqual(sentMessages.length, 0)
 
-          // Retry 0 skipped result while ordinaryTest still has retries remaining: keep waiting.
+          runScenario({ reporter, workerProcess, sentMessages, ordinaryTest, atfOriginal })
+          return { status: 'failed' }
+        }
+      }
+      runnerEntry.hook({ Runner }, playwrightVersion)
+
+      return new Runner().runAllTests().finally(() => {
+        libraryConfigCh.unsubscribe(onLibraryConfig)
+        testMgmtCh.unsubscribe(onTestMgmt)
+        knownTestsCh.unsubscribe(onKnownTests)
+        sessionFinishCh.unsubscribe(onSessionFinish)
+      })
+    }
+
+    it('releases waiting ATF clones immediately on Playwright <1.66 when skipped original has retries=0', () => {
+      return runSerialSkippedAtfScenario({
+        playwrightVersion: '1.57.0',
+        runScenario ({ reporter, sentMessages, atfOriginal }) {
+          // On Playwright <1.66, JobDispatcher._onDone does not propagate ordinaryTest.retries
+          // onto atfOriginal, so atfOriginal (retries=0) will not be requeued.
+          reporter.onTestEnd(atfOriginal, { status: 'skipped', retry: 0 })
+
+          assert.strictEqual(sentMessages.length, 1)
+          assert.deepStrictEqual(sentMessages[0], {
+            type: 'ddEfdRetryCountResponse',
+            testId: 'atf-clone-1',
+            isEfdRetry: false,
+            isAttemptToFixRetry: true,
+            shouldSkipAttemptToFixRetry: false,
+          })
+        },
+      })
+    })
+
+    it('defers waiting ATF clones on Playwright >=1.66 until synced serial retries are exhausted', () => {
+      return runSerialSkippedAtfScenario({
+        playwrightVersion: '1.66.0',
+        ordinaryTestOverrides: { _retries: [{ count: 1 }] },
+        atfOriginalOverrides: { _retries: [{ count: 0 }] },
+        runScenario ({ reporter, sentMessages, ordinaryTest, atfOriginal }) {
+          // Retry 0 skipped result while ordinaryTest still has retries remaining: Playwright 1.66+
+          // syncs atfOriginal.retries = ordinaryTest.retries and requeues the serial suite.
           reporter.onTestEnd(atfOriginal, { status: 'skipped', retry: 0 })
           assert.strictEqual(sentMessages.length, 0)
 
@@ -438,16 +503,7 @@ describe('Playwright IPC safety guards', () => {
             isAttemptToFixRetry: true,
             shouldSkipAttemptToFixRetry: false,
           })
-          return { status: 'failed' }
-        }
-      }
-      runnerEntry.hook({ Runner }, '1.55.0')
-
-      return new Runner().runAllTests().finally(() => {
-        libraryConfigCh.unsubscribe(onLibraryConfig)
-        testMgmtCh.unsubscribe(onTestMgmt)
-        knownTestsCh.unsubscribe(onKnownTests)
-        sessionFinishCh.unsubscribe(onSessionFinish)
+        },
       })
     })
   })

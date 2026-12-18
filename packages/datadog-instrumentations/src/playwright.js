@@ -580,14 +580,18 @@ function markAttemptToFixExecutionFinished (test, testStatus) {
 }
 
 /**
- * Reports whether an enclosing serial suite will re-run after synthesizing a skipped
- * result for `test` on the current retry attempt.
+ * Reports whether an enclosing serial suite will re-run `test` after synthesizing a skipped
+ * result for it on the current retry attempt.
  *
  * @param {object} test
  * @param {object} result
  */
 function willSerialSuiteRetryAfterSkippedTest (test, result) {
-  if (activeDispatcher?._isStopped || activeDispatcher?._hasReachedMaxFailures?.()) {
+  if (
+    activeDispatcher?._isStopped ||
+    activeDispatcher?._failureTracker?.hasReachedMaxFailures?.() ||
+    activeDispatcher?._testRun?.hasReachedMaxFailures?.()
+  ) {
     return false
   }
   const outermostSerialSuite = getOutermostSerialSuite(test)
@@ -595,6 +599,13 @@ function willSerialSuiteRetryAfterSkippedTest (test, result) {
     return false
   }
   const retryIndex = result?.retry ?? Math.max(0, (test.results?.length ?? 1) - 1)
+  const testResultCount = Math.max(test.results?.length ?? 0, retryIndex + 1)
+  // Playwright <1.66 does not propagate a failing sibling's retries onto other tests in the
+  // serial suite, so `test` is only requeued when its own retry limit allows another run.
+  const syncsSerialRetries = Array.isArray(test._retries)
+  if (!syncsSerialRetries && testResultCount >= (test.retries ?? 0) + 1) {
+    return false
+  }
   for (const sibling of outermostSerialSuite.allTests()) {
     if (sibling === test) break
     const siblingResult = sibling.results?.[retryIndex]
@@ -604,7 +615,13 @@ function willSerialSuiteRetryAfterSkippedTest (test, result) {
     if (siblingResult.status === 'interrupted' || nonRetriableFailedTestIds.has(sibling.id)) {
       return false
     }
-    if (testWillRetry(sibling, siblingResult.status, sibling.expectedStatus, siblingResult.errors)) {
+    const siblingRetries = getEffectiveTestRetries(
+      sibling, siblingResult.status, sibling.expectedStatus, siblingResult.errors
+    )
+    if (
+      testWillRetry(sibling, siblingResult.status, sibling.expectedStatus, siblingResult.errors) &&
+      (!syncsSerialRetries || testResultCount < siblingRetries + 1)
+    ) {
       return true
     }
   }
@@ -1454,7 +1471,8 @@ function testEndHandler ({
   }
 
   const isLastAttemptToFix = testStatus === 'fail' ||
-    testStatuses.length === testManagementAttemptToFixRetries + 1
+    testStatuses.length === testManagementAttemptToFixRetries + 1 ||
+    (test._ddIsAttemptToFixRetry === true && test._ddAtfRetryIndex === testManagementAttemptToFixRetries)
   if (!isSerialPrerequisiteRerun && isLastAttemptToFix && testProperties.attemptToFix) {
     if (testStatuses.includes('fail')) {
       test._ddHasFailedAttemptToFixRetries = true
