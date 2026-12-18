@@ -1,6 +1,10 @@
 'use strict'
 
 const assert = require('node:assert')
+const { execFile } = require('node:child_process')
+const { promisify } = require('node:util')
+
+const { FakeAgent, assertObjectContains } = require('../../../integration-tests/helpers')
 const agent = require('../../dd-trace/test/plugins/agent')
 const {
   ERROR_TYPE,
@@ -10,6 +14,36 @@ const {
 const { withVersions } = require('../../dd-trace/test/setup/mocha')
 const httpRequest = require('../../dd-trace/test/setup/helpers/http-client')
 const loadHono = require('../../dd-trace/test/setup/helpers/load-hono')
+
+const execFileAsync = promisify(execFile)
+
+withVersions('hono', 'hono', '>=5', versionKey => {
+  it('traces a Hono route loaded through require and shares the native prototype', async () => {
+    const fakeAgent = await new FakeAgent().start()
+    const spans = []
+    fakeAgent.on('message', ({ payload }) => spans.push(...payload.flat()))
+
+    try {
+      await execFileAsync(process.execPath, [require.resolve('./fixtures/require-hono'), versionKey], {
+        env: {
+          ...process.env,
+          NODE_OPTIONS: '',
+          DD_TRACE_AGENT_URL: `http://127.0.0.1:${fakeAgent.port}`,
+          DD_TRACE_FLUSH_INTERVAL: '0',
+        },
+      })
+
+      const span = spans.find(span => span.name === 'hono.request')
+      assert.ok(span, 'expected a hono.request span')
+      assertObjectContains(span, {
+        resource: 'GET /users/:id',
+        meta: { 'http.route': '/users/:id', 'http.status_code': '200' },
+      })
+    } finally {
+      await fakeAgent.stop()
+    }
+  })
+})
 
 describe('Plugin', () => {
   let tracer
