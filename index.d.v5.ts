@@ -5357,7 +5357,12 @@ declare namespace tracer {
       /**
        * Declares the agent this span represents. Only used on `agent` spans.
        */
-      agent?: Agent
+      agent?: Agent,
+
+      /**
+       * The intent that the agent gave for an MCP server tool call.
+       */
+      intent?: string
     }
 
     interface AnnotationContextOptions {
