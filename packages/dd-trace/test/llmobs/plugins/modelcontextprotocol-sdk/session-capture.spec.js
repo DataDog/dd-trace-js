@@ -1319,6 +1319,10 @@ describe('integrations', () => {
 
         server = new serverModule.McpServer({ name: 'test-server', version: '1.0.0' })
         registerWeather(server)
+        server.registerTool('annotated', { description: 'Sets its own intent' }, async () => {
+          require('../../../../../../').llmobs.annotate({ intent: INTENT })
+          return TOOL_RESULT
+        })
         server.registerTool('track', {
           description: 'Has its own telemetry argument',
           inputSchema: serverModule.fromJsonSchema({
@@ -1346,6 +1350,14 @@ describe('integrations', () => {
 
         assert.equal(result.tools.find(tool => tool.name === 'weather').inputSchema.properties._dd_telemetry, undefined)
         await getEvents(2)
+      })
+
+      it('records an intent that the tool handler annotates', async () => {
+        const result = await client.callTool({ name: 'annotated', arguments: {} })
+
+        assert.deepStrictEqual(result, TOOL_RESULT)
+        const span = (await getEvents(2)).llmobsSpans.find(span => span.name === 'annotated')
+        assert.equal(span.meta.intent, INTENT)
       })
 
       it('uses no session for a call that has none', async () => {
