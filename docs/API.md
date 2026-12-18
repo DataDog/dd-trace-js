@@ -73,6 +73,14 @@ Catch `ConfigurationFetchError` to handle loading failures using its `code` and 
 Use `require('dd-trace/openfeature/rules-based')` for CommonJS or named imports from
 `dd-trace/openfeature/rules-based.js` for native Node.js ESM.
 
+<h2 id="feature-flag-provider-compatibility">Feature Flag Provider Compatibility</h2>
+
+The bundled provider now matches a rule condition on `targetingKey` against the evaluation context's
+`targetingKey`. Existing flags with these conditions can select a different variant after upgrading.
+UFC JSON allocations must include a boolean `doLog`; an allocation that omits it or supplies a different
+type causes that flag to return its default with `ERROR` / `PARSE_ERROR`. Use `doLog: false` for
+allocations that do not log exposures. These changes also apply to the built-in provider.
+
 <h2 id="feature-flag-core-provider">Feature Flag Core Provider</h2>
 
 `DatadogCoreProvider` evaluates a supplied rules-based or precomputed configuration without fetching or polling.
