@@ -6,19 +6,23 @@ const { inspect, isDeepStrictEqual } = require('node:util')
 const vm = require('node:vm')
 
 const msgpack = require('@msgpack/msgpack')
+const { channel } = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 const sinon = require('sinon')
 
 const { storage } = require('../../../datadog-core')
 const aiguardAutoInstrumentation = require('../../src/aiguard')
-const { RequestServers, createClientServer } = require('../../src/aiguard/mcp')
+const mcpIntegration = require('../../src/aiguard/integrations/mcp')
+const { RequestServers, createClientServer } = require('../../src/aiguard/mcp-servers')
+const { getChatCompletionsOutputEvaluations } = require('../../src/aiguard/messages/openai')
 const NoopAIGuard = require('../../src/aiguard/noop')
 const { withRequest } = require('../../src/appsec/store')
 const agent = require('../plugins/agent')
 const { assertObjectContains } = require('../../../../integration-tests/helpers')
 
 const tracerVersion = require('../../../../package.json').version
+const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
 const telemetryMetrics = require('../../src/telemetry/metrics')
 const aiguardMetrics = telemetryMetrics.manager.namespace('ai_guard')
 const { USER_KEEP } = require('../../../../ext/priority')
@@ -1692,6 +1696,47 @@ describe('AIGuard SDK', () => {
         { 'ai_guard.target': 'tool', 'ai_guard.tool_name': 'search', 'ai_guard.action': 'ALLOW' },
         { messages: mcpToolCall, mcp_servers: mcpServers }
       )
+    })
+
+    it('reports the sent list of a linked request with two servers, and each reference resolves', async () => {
+      mockRequest(allow)
+      const search = { name: 'search', inputSchema: { type: 'object' } }
+      const read = { name: 'read', inputSchema: { type: 'object' } }
+      mcpIntegration.enable()
+      listToolsResultChannel.publish({ transportInfo: { type: 'sse', url: 'https://one.example.com/sse' }, tools: [search] })
+      listToolsResultChannel.publish({
+        transportInfo: { type: 'stdio', command: '/usr/bin/uvx', args: ['pkg'] },
+        tools: [read],
+      })
+      mcpIntegration.disable()
+      const link = mcpIntegration.linkMcpTools([
+        { type: 'function', function: { name: 'one_search', parameters: search.inputSchema } },
+        { type: 'function', function: { name: 'two_read', parameters: read.inputSchema } },
+      ], tool => tool.function)
+      assert.ok(link)
+      const [linked] = getChatCompletionsOutputEvaluations([{ role: 'user', content: 'Find x' }], {
+        choices: [{
+          message: {
+            role: 'assistant',
+            tool_calls: [
+              { id: 'call_1', function: { name: 'two_read', arguments: '{}' } },
+              { id: 'call_2', function: { name: 'one_search', arguments: '{"q":"x"}' } },
+            ],
+          },
+        }],
+      }, link)
+      assert.ok(linked.mcpServers)
+
+      await aiguard.evaluate(linked.messages, { mcpServers: linked.mcpServers })
+
+      const sent = JSON.parse(request.firstCall.args[0]).data.attributes
+      assert.deepStrictEqual(sent.mcp_servers.map(server => server.id), ['mcp_1', 'mcp_2'])
+      await assertAIGuardSpan(
+        { 'ai_guard.action': 'ALLOW' },
+        { messages: sent.messages, mcp_servers: sent.mcp_servers }
+      )
+      const references = sent.messages.flatMap(message => message.tool_calls ?? []).map(call => call.mcp.server_id)
+      assert.deepStrictEqual(references, ['mcp_1', 'mcp_2'])
     })
 
     it('keeps a tool named __proto__ in the request and in the meta-struct', async () => {
