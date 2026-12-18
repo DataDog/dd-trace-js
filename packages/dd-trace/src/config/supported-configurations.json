@@ -998,7 +998,7 @@
           "dynamicInstrumentation.enabled"
         ],
         "default": "false",
-        "remote": "packages/dd-trace/test/proxy.spec.js::should start and stop Dynamic Instrumentation from remote config"
+        "remote": "integration-tests/debugger/remote-config-enable.spec.js::should apply and revert DD_DYNAMIC_INSTRUMENTATION_ENABLED from remote config"
       }
     ],
     "DD_DYNAMIC_INSTRUMENTATION_EVALUATION_TIMEOUT_MS": [
@@ -1856,7 +1856,7 @@
         "allowed": "false|true|auto|1|0",
         "transform": "normalizeProfilingEnabled",
         "default": "false",
-        "remote": "packages/dd-trace/test/profiler.spec.js::should start and stop the profiler from remote config",
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_PROFILING_ENABLED from remote config",
         "__TODO__": "The alias is deprecated and should log. This needs an re-implementation.",
         "aliases": [
           "DD_EXPERIMENTAL_PROFILING_ENABLED"
@@ -1954,7 +1954,7 @@
         "implementation": "B",
         "type": "int",
         "default": "65",
-        "remote": "packages/dd-trace/test/profiler.spec.js::should restart the profiler with DD_PROFILING_UPLOAD_PERIOD from remote config"
+        "remote": "integration-tests/remote-config-settings.spec.js::should apply and revert DD_PROFILING_UPLOAD_PERIOD from remote config"
       }
     ],
     "DD_PROFILING_UPLOAD_TIMEOUT": [

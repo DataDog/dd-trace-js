@@ -97,30 +97,69 @@ describe('Remote Configuration settings', function () {
     return (await response.json()).injected
   }
 
-  const assertPriority = priority => span => {
-    assert.strictEqual(span.metrics._sampling_priority_v1, priority)
+  async function countProfileUploads (ms) {
+    let count = 0
+    const onMessage = ({ files }) => {
+      if (files) count++
+    }
+    agent.on('message', onMessage)
+    await sleep(ms)
+    agent.removeListener('message', onMessage)
+    return count
   }
+
+  function waitForProfileUploads (count, timeoutMs = 5000) {
+    return new Promise((resolve, reject) => {
+      let received = 0
+      const onMessage = ({ files }) => {
+        if (files && ++received === count) {
+          clearTimeout(timer)
+          agent.removeListener('message', onMessage)
+          resolve()
+        }
+      }
+      const timer = setTimeout(() => {
+        agent.removeListener('message', onMessage)
+        reject(new Error(`Expected ${count} profile uploads within ${timeoutMs}ms, got ${received}`))
+      }, timeoutMs)
+      agent.on('message', onMessage)
+    })
+  }
+
+  // Stopping or restarting the profiler uploads one final profile first.
+  async function assertNoProfileUploads () {
+    await sleep(500)
+    assert.strictEqual(await countProfileUploads(1500), 0)
+  }
+
+  const assertSampling = (priority, ruleRate) => span => {
+    assert.strictEqual(span.metrics._sampling_priority_v1, priority)
+    assert.strictEqual(span.metrics['_dd.rule_psr'], ruleRate)
+  }
+
+  // The profiler is not supported on Windows.
+  const profilerIt = process.platform === 'win32' ? it.skip : it
 
   it('should apply and revert DD_TRACE_SAMPLE_RATE from remote config', async () => {
     await startApp()
-    await requestSpan('/hello', assertPriority(AUTO_KEEP))
+    await requestSpan('/hello', assertSampling(AUTO_KEEP, undefined))
 
     const id = await applyRemoteConfig({ DD_TRACE_SAMPLE_RATE: '0' })
-    await requestSpan('/hello', assertPriority(USER_REJECT))
+    await requestSpan('/hello', assertSampling(USER_REJECT, 0))
 
     await removeRemoteConfig(id)
-    await requestSpan('/hello', assertPriority(AUTO_KEEP))
+    await requestSpan('/hello', assertSampling(AUTO_KEEP, undefined))
   })
 
   it('should apply and revert DD_TRACE_SAMPLING_RULES from remote config', async () => {
     await startApp()
-    await requestSpan('/hello', assertPriority(AUTO_KEEP))
+    await requestSpan('/hello', assertSampling(AUTO_KEEP, undefined))
 
     const id = await applyRemoteConfig({ DD_TRACE_SAMPLING_RULES: '[{"service":"node","sample_rate":0}]' })
-    await requestSpan('/hello', assertPriority(USER_REJECT))
+    await requestSpan('/hello', assertSampling(USER_REJECT, 0))
 
     await removeRemoteConfig(id)
-    await requestSpan('/hello', assertPriority(AUTO_KEEP))
+    await requestSpan('/hello', assertSampling(AUTO_KEEP, undefined))
   })
 
   it('should apply and revert DD_TAGS from remote config', async () => {
@@ -166,5 +205,28 @@ describe('Remote Configuration settings', function () {
 
     await removeRemoteConfig(id)
     assert.strictEqual(await countRequestSpans('/hello'), 1)
+  })
+
+  profilerIt('should apply and revert DD_PROFILING_ENABLED from remote config', async () => {
+    // Shortens the wait for an upload; the upload period isn't under test here.
+    await startApp({ DD_PROFILING_ENABLED: 'false', DD_PROFILING_UPLOAD_PERIOD: '1' })
+    assert.strictEqual(await countProfileUploads(1500), 0)
+
+    const id = await applyRemoteConfig({ DD_PROFILING_ENABLED: 'true' })
+    await waitForProfileUploads(1)
+
+    await removeRemoteConfig(id)
+    await assertNoProfileUploads()
+  })
+
+  profilerIt('should apply and revert DD_PROFILING_UPLOAD_PERIOD from remote config', async () => {
+    await startApp({ DD_PROFILING_ENABLED: 'true', DD_PROFILING_UPLOAD_PERIOD: '60' })
+
+    const id = await applyRemoteConfig({ DD_PROFILING_UPLOAD_PERIOD: '1' })
+    // The restart's final profile, then a second one a period later.
+    await waitForProfileUploads(2)
+
+    await removeRemoteConfig(id)
+    await assertNoProfileUploads()
   })
 })

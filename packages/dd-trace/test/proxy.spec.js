@@ -929,28 +929,6 @@ describe('TracerProxy', () => {
         sinon.assert.notCalled(dynamicInstrumentation.stop)
       })
 
-      // Referenced by `remote` in supported-configurations.json and checked by CI.
-      it('should start and stop Dynamic Instrumentation from remote config', () => {
-        config.setRemoteConfig.callsFake(conf => {
-          config.dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_ENABLED =
-            conf?.DD_DYNAMIC_INSTRUMENTATION_ENABLED === 'true'
-        })
-        proxy.init()
-        const handleApmTracing = handlers.get('APM_TRACING')
-        const sdkConfig = { DD_DYNAMIC_INSTRUMENTATION_ENABLED: 'true' }
-
-        handleApmTracing(createApmTracingTransaction('debugger', sdkConfig))
-
-        sinon.assert.calledOnceWithExactly(dynamicInstrumentation.start, config, rc)
-        sinon.assert.notCalled(dynamicInstrumentation.stop)
-
-        dynamicInstrumentation.isStarted.returns(true)
-        handleApmTracing(createApmTracingTransaction('debugger', sdkConfig, 'unapply'))
-
-        sinon.assert.calledOnce(dynamicInstrumentation.start)
-        sinon.assert.calledOnce(dynamicInstrumentation.stop)
-      })
-
       it('should support enabling debug logs for tracer flares', () => {
         const logLevel = 'debug'
 
