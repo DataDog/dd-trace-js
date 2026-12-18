@@ -1,6 +1,6 @@
 'use strict'
 
-const { beforeEach, describe } = require('mocha')
+const { after, before, describe } = require('mocha')
 
 const { itLinksAgentsMcpTools, useMcpApp } = require('./mcp-helpers')
 
@@ -15,7 +15,9 @@ describe('AIGuard MCP tools of @openai/agents 0.7.0, which uses MCP v1', () => {
     'zod',
   ])
 
-  beforeEach(harness.startApp)
+  before(() => harness.startApp())
+
+  after(() => harness.stopApp())
 
   itLinksAgentsMcpTools(harness, { prefixedToolNames: false })
 })
@@ -31,7 +33,9 @@ describe('AIGuard MCP tools of @openai/agents 0.15.0, which uses MCP v2', () => 
     'zod',
   ])
 
-  beforeEach(harness.startApp)
+  before(() => harness.startApp())
+
+  after(() => harness.stopApp())
 
   itLinksAgentsMcpTools(harness)
 })
@@ -50,7 +54,9 @@ describe('AIGuard MCP tools of the latest @openai/agents', () => {
     'zod',
   ])
 
-  beforeEach(harness.startApp)
+  before(() => harness.startApp())
+
+  after(() => harness.stopApp())
 
   itLinksAgentsMcpTools(harness)
 })

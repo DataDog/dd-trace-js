@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 
-const { after, before, beforeEach, describe, it } = require('mocha')
+const { after, before, describe, it } = require('mocha')
 
 const { spawnProcAndExpectExit } = require('../helpers')
 const { LOCAL_URLS, expectedServer, itLinksAgentsMcpTools, useMcpApp } = require('./mcp-helpers')
@@ -31,7 +31,9 @@ describe('AIGuard MCP client tool calls', () => {
   const { attributes, assertNoSecrets, effects, get, mcpEvaluations, state } = harness
 
   describe('model calls', () => {
-    beforeEach(harness.startApp)
+    before(() => harness.startApp())
+
+    after(() => harness.stopApp())
 
     for (const sdk of SDKS) {
       for (const transport of ['stdio', 'streamable_http', 'sse']) {
@@ -228,107 +230,86 @@ describe('AIGuard MCP client tool calls', () => {
     describe('of @openai/agents 0.14.3, which uses MCP v1', () => {
       itLinksAgentsMcpTools(harness)
     })
-
-    describe('with stream analysis on', () => {
-      before(() => {
-        harness.envOverrides = { DD_AI_GUARD_ANALYZE_STREAM_RESPONSES_ENABLED: 'true' }
-      })
-
-      after(() => {
-        harness.envOverrides = {}
-      })
-
-      // The beforeEach of the model calls starts the app with these overrides.
-      for (const sdk of SDKS) {
-        it(`links the tool calls of the streaming chat completions tool runner (${sdk})`, async () => {
-          const response = await get(`/mcp/runtools?sdk=${sdk}&text=runner&stream=true`)
-
-          assert.strictEqual(response.status, 200)
-          assert.deepStrictEqual(response.body, { blocked: false, content: 'done', calls: ['wrote runner'] })
-          assert.strictEqual(attributes().length, 4)
-          const [output] = mcpEvaluations()
-          assert.deepStrictEqual(output.mcp_servers.map(server => server.id), ['mcp_1'])
-          assert.deepStrictEqual(lastToolCall(output).mcp, { server_id: 'mcp_1' })
-          assertNoSecrets()
-        })
-
-        it(`stops the streaming tool runner before it runs the MCP tool (${sdk})`, async () => {
-          const text = encodeURIComponent('bad [deny-mcp]')
-          const response = await get(`/mcp/runtools?sdk=${sdk}&text=${text}&stream=true`)
-
-          assert.strictEqual(response.status, 403)
-          assert.strictEqual(JSON.parse(response.body).reason, 'Blocked by MCP policy')
-          assert.deepStrictEqual((await state()).inProcess, [])
-          assert.strictEqual(attributes().length, 2)
-          assert.strictEqual(mcpEvaluations().length, 1)
-        })
-
-        it(`links the function call of a streaming Responses API call (${sdk})`, async () => {
-          const response = await get(`/mcp/responses?sdk=${sdk}&text=stream&stream=true`)
-
-          assert.strictEqual(response.status, 200)
-          assert.deepStrictEqual((await state()).inProcess, ['streamable_http:stream'])
-          const evaluations = attributes()
-          assert.strictEqual(evaluations.length, 2)
-          assert.deepStrictEqual(mcpEvaluations(), [evaluations[1]])
-          const [server] = evaluations[1].mcp_servers
-          assert.deepStrictEqual(evaluations[1].mcp_servers, [expectedServer('streamable_http', server)])
-          assert.deepStrictEqual(lastToolCall(evaluations[1]).mcp, { server_id: 'mcp_1' })
-          assertNoSecrets()
-        })
-
-        it(`blocks the function call of a streaming Responses API call before it runs (${sdk})`, async () => {
-          const text = encodeURIComponent('bad [deny-mcp]')
-          const response = await get(`/mcp/responses?sdk=${sdk}&text=${text}&stream=true`)
-
-          assert.strictEqual(response.status, 403)
-          assert.strictEqual(JSON.parse(response.body).reason, 'Blocked by MCP policy')
-          assert.deepStrictEqual((await state()).inProcess, [])
-          assert.strictEqual(attributes().length, 2)
-        })
-      }
-    })
   })
 
-  for (const [label, envOverrides] of [
-    ['with the MCP kill switch off', { DD_AI_GUARD_MCP_ENABLED: 'false' }],
-  ]) {
-    describe(label, () => {
-      before(() => {
-        harness.envOverrides = envOverrides
+  describe('with stream analysis on', () => {
+    before(() => harness.startApp({ DD_AI_GUARD_ANALYZE_STREAM_RESPONSES_ENABLED: 'true' }))
+
+    after(() => harness.stopApp())
+
+    for (const sdk of SDKS) {
+      it(`links the tool calls of the streaming chat completions tool runner (${sdk})`, async () => {
+        const response = await get(`/mcp/runtools?sdk=${sdk}&text=runner&stream=true`)
+
+        assert.strictEqual(response.status, 200)
+        assert.deepStrictEqual(response.body, { blocked: false, content: 'done', calls: ['wrote runner'] })
+        assert.strictEqual(attributes().length, 4)
+        const [output] = mcpEvaluations()
+        assert.deepStrictEqual(output.mcp_servers.map(server => server.id), ['mcp_1'])
+        assert.deepStrictEqual(lastToolCall(output).mcp, { server_id: 'mcp_1' })
+        assertNoSecrets()
       })
 
-      after(() => {
-        harness.envOverrides = {}
+      it(`stops the streaming tool runner before it runs the MCP tool (${sdk})`, async () => {
+        const text = encodeURIComponent('bad [deny-mcp]')
+        const response = await get(`/mcp/runtools?sdk=${sdk}&text=${text}&stream=true`)
+
+        assert.strictEqual(response.status, 403)
+        assert.strictEqual(JSON.parse(response.body).reason, 'Blocked by MCP policy')
+        assert.deepStrictEqual((await state()).inProcess, [])
+        assert.strictEqual(attributes().length, 2)
+        assert.strictEqual(mcpEvaluations().length, 1)
       })
 
-      beforeEach(harness.startApp)
+      it(`links the function call of a streaming Responses API call (${sdk})`, async () => {
+        const response = await get(`/mcp/responses?sdk=${sdk}&text=stream&stream=true`)
 
-      for (const sdk of SDKS) {
-        it(`sends no MCP metadata (${sdk})`, async () => {
-          const model = await get(`/mcp/openai?sdk=${sdk}&text=hello`)
+        assert.strictEqual(response.status, 200)
+        assert.deepStrictEqual((await state()).inProcess, ['streamable_http:stream'])
+        const evaluations = attributes()
+        assert.strictEqual(evaluations.length, 2)
+        assert.deepStrictEqual(mcpEvaluations(), [evaluations[1]])
+        const [server] = evaluations[1].mcp_servers
+        assert.deepStrictEqual(evaluations[1].mcp_servers, [expectedServer('streamable_http', server)])
+        assert.deepStrictEqual(lastToolCall(evaluations[1]).mcp, { server_id: 'mcp_1' })
+        assertNoSecrets()
+      })
 
-          assert.strictEqual(model.status, 200)
-          assert.deepStrictEqual((await state()).inProcess, ['streamable_http:hello'])
-          // Only the generic input and output evaluations of the model call remain.
-          assert.strictEqual(attributes().length, 2)
-          const sent = JSON.stringify(harness.requests())
-          assert.ok(!sent.includes('"mcp"') && !sent.includes('"mcp_servers"'))
-        })
-      }
-    })
-  }
+      it(`blocks the function call of a streaming Responses API call before it runs (${sdk})`, async () => {
+        const text = encodeURIComponent('bad [deny-mcp]')
+        const response = await get(`/mcp/responses?sdk=${sdk}&text=${text}&stream=true`)
+
+        assert.strictEqual(response.status, 403)
+        assert.strictEqual(JSON.parse(response.body).reason, 'Blocked by MCP policy')
+        assert.deepStrictEqual((await state()).inProcess, [])
+        assert.strictEqual(attributes().length, 2)
+      })
+    }
+  })
+
+  describe('with the MCP kill switch off', () => {
+    before(() => harness.startApp({ DD_AI_GUARD_MCP_ENABLED: 'false' }))
+
+    after(() => harness.stopApp())
+
+    for (const sdk of SDKS) {
+      it(`sends no MCP metadata (${sdk})`, async () => {
+        const model = await get(`/mcp/openai?sdk=${sdk}&text=hello`)
+
+        assert.strictEqual(model.status, 200)
+        assert.deepStrictEqual((await state()).inProcess, ['streamable_http:hello'])
+        // Only the generic input and output evaluations of the model call remain.
+        assert.strictEqual(attributes().length, 2)
+        const sent = JSON.stringify(harness.requests())
+        assert.ok(!sent.includes('"mcp"') && !sent.includes('"mcp_servers"'))
+      })
+    }
+  })
 
   describe('with the MCP tracing plugin disabled', () => {
-    before(() => {
-      harness.envOverrides = { DD_TRACE_MODELCONTEXTPROTOCOL_SDK_ENABLED: 'false' }
-    })
+    before(() => harness.startApp({ DD_TRACE_MODELCONTEXTPROTOCOL_SDK_ENABLED: 'false' }))
 
-    after(() => {
-      harness.envOverrides = {}
-    })
-
-    beforeEach(harness.startApp)
+    after(() => harness.stopApp())
 
     it('still links model tool calls', async () => {
       const model = await get('/mcp/openai?text=hello')
