@@ -1,7 +1,14 @@
 'use strict'
 
+const { exceedsUtf8ByteLimit } = require('../../../dd-trace/src/util')
 const eventType = require('../event-type-guards')
 const { normalizeHeaders } = require('./headers')
+
+// Bound eager parser allocations in low-memory functions before the WAF can limit its input.
+const MAX_REQUEST_BODY_BYTES = 1024 * 1024
+const MAX_BASE64_BODY_LENGTH = 4 * Math.ceil(MAX_REQUEST_BODY_BYTES / 3)
+// Use the same depth budget as AppSec reporter request-body collection, before allocating JSON containers.
+const MAX_JSON_DEPTH = 20
 
 /**
  * @typedef {object} ExtractedHTTPData
@@ -209,17 +216,45 @@ function decodeBody (body, isBase64Encoded) {
   if (body === undefined || body === null) { return }
   let decoded = body
   if (isBase64Encoded) {
+    if (body.length > MAX_BASE64_BODY_LENGTH) { return }
     try {
-      decoded = Buffer.from(body, 'base64').toString('utf8')
+      const buffer = Buffer.from(body, 'base64')
+      if (buffer.length > MAX_REQUEST_BODY_BYTES) { return }
+      decoded = buffer.toString('utf8')
     } catch {
       return body
     }
   }
+  if (typeof decoded === 'string' &&
+    (exceedsUtf8ByteLimit(decoded, MAX_REQUEST_BODY_BYTES) || exceedsJsonDepth(decoded))) { return }
   try {
     return JSON.parse(decoded)
   } catch {
     return decoded
   }
+}
+
+/** @param {string} body */
+function exceedsJsonDepth (body) {
+  let depth = 0
+  let inString = false
+  for (let i = 0; i < body.length; i++) {
+    const code = body.charCodeAt(i)
+    if (inString) {
+      if (code === 92) {
+        i++ // Skip an escaped character, including quotes and backslashes.
+      } else if (code === 34) {
+        inString = false
+      }
+    } else if (code === 34) {
+      inString = true
+    } else if (code === 91 || code === 123) {
+      if (++depth > MAX_JSON_DEPTH) { return true }
+    } else if (code === 93 || code === 125) {
+      depth--
+    }
+  }
+  return false
 }
 
 module.exports = { extractHTTPDataFromEvent }
