@@ -11,7 +11,6 @@ const { Client } = require('@modelcontextprotocol/sdk/client/index.js')
 const { SSEClientTransport } = require('@modelcontextprotocol/sdk/client/sse.js')
 const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js')
 const { StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/client/streamableHttp.js')
-const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js')
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js')
 const { SSEServerTransport } = require('@modelcontextprotocol/sdk/server/sse.js')
 const { StreamableHTTPServerTransport } = require('@modelcontextprotocol/sdk/server/streamableHttp.js')
@@ -60,11 +59,9 @@ function createMcpServer (label) {
 const SDKS = {
   v1: {
     Client,
-    InMemoryTransport,
     SSEClientTransport,
     StdioClientTransport,
     StreamableHTTPClientTransport,
-    createInMemoryServer: createMcpServer,
   },
   v2: {
     Client: v2.Client,
@@ -144,11 +141,6 @@ function createTransport (kind, sdkName) {
       return new sdk.StreamableHTTPClientTransport(streamableHttpUrl(), { requestInit })
     case 'sse':
       return new sdk.SSEClientTransport(new URL(`http://127.0.0.1:${port}/sse?token=${SECRET}`), { requestInit })
-    case 'in_memory': {
-      const [clientTransport, serverTransport] = sdk.InMemoryTransport.createLinkedPair()
-      sdk.createInMemoryServer('in_memory').connect(serverTransport)
-      return clientTransport
-    }
     case 'idn': {
       // The URL object of the transport has a Unicode host. The fetch of the transport sends the
       // requests to the local server.
@@ -339,6 +331,12 @@ app.get('/mcp/runtools', async (req, res) => {
   } catch (error) {
     sendError(res, error)
   }
+})
+
+// The harness removes the side effect file of the stdio server before each test.
+app.get('/mcp/reset', (req, res) => {
+  inProcessEffects.length = 0
+  res.json({})
 })
 
 app.get('/mcp/state', (req, res) => {
