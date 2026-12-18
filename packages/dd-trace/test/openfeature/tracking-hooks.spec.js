@@ -347,6 +347,22 @@ describe('explicit OpenFeature tracking', () => {
       create('createDatadogExposureLoggingHook')), TypeError)
   })
 
+  it('rejects repeated controllers and repeated hooks inside nested groups', () => {
+    const exposure = create('createDatadogExposureLoggingHook')
+    const evaluation = create('createDatadogEvaluationLoggingHook')
+    const distinct = { name: 'TypeError', message: 'Tracking controllers must be distinct' }
+    for (const controller of [exposure, evaluation]) {
+      assert.throws(() => factories.composeDatadogTrackingHooks(controller, controller), distinct)
+      assert.throws(() => factories.composeDatadogTrackingHooks(
+        factories.composeDatadogTrackingHooks(controller), controller
+      ), distinct)
+    }
+    assert.throws(() => factories.composeDatadogTrackingHooks(exposure, create('createDatadogExposureLoggingHook')),
+      { name: 'TypeError', message: 'Use one exposure controller per tracking group' })
+    const independent = factories.composeDatadogTrackingHooks(evaluation, create('createDatadogEvaluationLoggingHook'))
+    assert.strictEqual(independent.hooks.length, 2)
+  })
+
   it('cleans up earlier controllers on initialization failure and continues shutdown after a failure', () => {
     const error = new Error('shutdown failed')
     const first = { hooks: [], providerOptions: {}, initialize: sinon.spy(), shutdown: sinon.stub().throws(error) }

@@ -45,5 +45,8 @@ export interface DatadogTrackingHooks {
 
 export function createDatadogExposureLoggingHook(): DatadogTrackingHooks;
 export function createDatadogEvaluationLoggingHook(): DatadogTrackingHooks;
-/** Own the supplied controllers' lifecycle. At most one exposure controller can supply provider state. */
+/**
+ * Own the supplied controllers' lifecycle. A controller must belong to only one group.
+ * At most one exposure controller can supply provider state.
+ */
 export function composeDatadogTrackingHooks(...controllers: DatadogTrackingHooks[]): DatadogTrackingHooks;

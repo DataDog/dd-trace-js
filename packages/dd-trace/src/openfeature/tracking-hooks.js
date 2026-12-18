@@ -161,12 +161,15 @@ function createDatadogEvaluationLoggingHook () {
  * @returns {TrackingHooks}
  */
 function composeDatadogTrackingHooks (...controllers) {
-  if (new Set(controllers).size !== controllers.length) throw new TypeError('Tracking controllers must be distinct')
+  const hooks = controllers.flatMap(controller => controller.hooks)
+  if (new Set(controllers).size !== controllers.length || new Set(hooks).size !== hooks.length) {
+    throw new TypeError('Tracking controllers must be distinct')
+  }
   const owners = controllers.filter(controller => controller.providerOptions.exposureCache !== undefined)
   if (owners.length > 1) throw new TypeError('Use one exposure controller per tracking group')
   let initialized = false
   return {
-    hooks: Object.freeze(controllers.flatMap(controller => controller.hooks)),
+    hooks: Object.freeze(hooks),
     providerOptions: owners[0]?.providerOptions ?? Object.freeze({}),
     initialize () {
       if (initialized || !canInitializeTracking()) return
