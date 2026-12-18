@@ -375,6 +375,7 @@ can add `conversation_id`. The tracer removes its argument before the tool runs
 and records intent during default span processing.
 A user span processor receives the intent as `span.intent`. It can set it to a
 redacted value, or to `undefined` to omit it.
+A tool handler can set the intent with `llmobs.annotate({ intent })`.
 
 The tool span gets a session ID from the first of these sources:
 
