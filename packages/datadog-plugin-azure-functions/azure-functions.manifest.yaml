@@ -11,7 +11,7 @@ category:
 - messaging.consumer
 systems:
 - azure.cosmosdb
+- azure.eventhubs
 - azure.functions
-- eventhubs
-- servicebus
+- azure.servicebus
 creation_date: '2024-10-10'
