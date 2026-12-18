@@ -1042,10 +1042,15 @@ export default function initializeBrowserSupport () {
         let retriedTests = []
         let retryMessage = ''
         if (isAtemptToFix) {
+          const attemptToFixState = { hasFailed: false, failedError: undefined }
           test._ddIsAttemptToFix = true
+          test._ddAttemptToFixState = attemptToFixState
           disableFrameworkRetries(test)
           retryMessage = 'because it is an attempt to fix'
           retriedTests = getRetriedTests(test, testManagementAttemptToFixRetries, ['_ddIsAttemptToFix'])
+          for (const retriedTest of retriedTests) {
+            retriedTest._ddAttemptToFixState = attemptToFixState
+          }
         } else if (isModified && isEarlyFlakeDetectionEnabled) {
           disableFrameworkRetries(test)
           retryMessage = 'to detect flakes because it is modified'
@@ -1240,6 +1245,13 @@ export default function initializeBrowserSupport () {
         return
       }
       const testName = currentTest.fullTitle()
+      const attemptToFixState = currentTest._ddAttemptToFixState
+      if (attemptToFixState && currentTest.state === 'failed') {
+        attemptToFixState.hasFailed = true
+        if (!attemptToFixState.failedError && currentTest.err) {
+          attemptToFixState.failedError = currentTest.err
+        }
+      }
 
       // Check if this was a test management test that we suppressed the failure for.
       const suppressedTestFailure = suppressedTestFailures.get(testName)
@@ -1336,6 +1348,18 @@ export default function initializeBrowserSupport () {
           // Changing the completed test here is too late for Cypress's retry lifecycle.
           if (taskResult && Number.isSafeInteger(taskResult.dynamicAtrRetryCount)) {
             dynamicAtrRetryCountByTest.set(getDynamicAtrTestKey(currentTest), taskResult.dynamicAtrRetryCount)
+          }
+          // Attempt-to-fix clones share the original runnable ID, so a later passing execution would
+          // overwrite Cypress's failed state and exit 0. Restore the prior failure after Datadog has
+          // recorded this execution's actual status so Cypress keeps the test failed.
+          if (attemptToFixState && attemptToFixState.hasFailed && currentTest.state !== 'failed') {
+            currentTest.state = 'failed'
+            if (currentTest._cypressTestStatusInfo && currentTest._cypressTestStatusInfo.outerStatus) {
+              currentTest._cypressTestStatusInfo.outerStatus = 'failed'
+            }
+            if (attemptToFixState.failedError) {
+              currentTest.err = attemptToFixState.failedError
+            }
           }
         })
       }

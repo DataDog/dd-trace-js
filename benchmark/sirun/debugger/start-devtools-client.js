@@ -90,17 +90,9 @@ const config = {
     DD_DYNAMIC_INSTRUMENTATION_REDACTION_EXCLUDED_IDENTIFIERS: [],
     DD_DYNAMIC_INSTRUMENTATION_UPLOAD_INTERVAL_SECONDS: 1,
   },
-  env: undefined,
-  hostname: 'debugger-benchmark',
   logging: { DD_TRACE_LOG_LEVEL: 'error' },
-  logLevel: 'error',
-  port: 8126,
-  service,
   resource: { DD_SERVICE: service, DD_TAGS: tags },
-  tags,
   agent: { DD_AGENT_HOST: 'debugger-benchmark', DD_TRACE_AGENT_PORT: 8126, DD_TRACE_AGENT_URL: url },
-  url,
-  version: undefined,
 }
 
 /**

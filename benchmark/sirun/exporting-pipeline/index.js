@@ -43,15 +43,11 @@ const flushMinSpans = 100
 const tags = {}
 const config = {
   agent: {},
-  // Benchmark CI runs this fixture against the baseline processor too.
-  flushMinSpans,
   flush: { DD_TRACE_PARTIAL_FLUSH_MIN_SPANS: flushMinSpans },
   stats: {
     DD_TRACE_STATS_COMPUTATION_ENABLED: WITH_STATS,
   },
   tracing: { DD_APM_TRACING_ENABLED: true },
-  apmTracingEnabled: true,
-  tags,
   resource: { DD_TAGS: tags },
   appsec: {},
 }
