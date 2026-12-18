@@ -12,6 +12,9 @@ const { executeRequest } = require('./util')
 
 // Every value that AI Guard must never receive contains this marker. mcp-app.js uses the same value.
 const SECRET = 'SECRET-VALUE'
+// The program name of the stdio server, the Node.js executable, as AI Guard sends it: lowercase and
+// without a .exe or .cmd suffix, so that node.exe on Windows is sent as node.
+const STDIO_PROGRAM = path.basename(process.execPath).toLowerCase().replace(/\.(exe|cmd)$/, '')
 // The URLs of the remote servers of mcp-app.js, without their query and fragment.
 const LOCAL_URLS = {
   sse: /^http:\/\/127\.0\.0\.1:\d+\/sse$/,
@@ -265,10 +268,10 @@ function useMcpApp (dependencies) {
  * @param {string} [name] The configured server name.
  */
 function expectedServer (transport, sent, name) {
-  // The stdio server runs with the Node.js executable. Only its program name is sent, and the
-  // arguments are not a package, so none is sent.
+  // Only the program name of the stdio server is sent, and its arguments are not a package, so none
+  // is sent.
   const server = transport === 'stdio'
-    ? { id: 'mcp_1', managed_by: 'client', transport, command: path.basename(process.execPath) }
+    ? { id: 'mcp_1', managed_by: 'client', transport, command: STDIO_PROGRAM }
     : { id: 'mcp_1', managed_by: 'client', transport, url: sent.url }
   if (transport !== 'stdio') assert.match(String(sent.url), LOCAL_URLS[transport])
   return { ...server, ...(name && { name }), tools: { write_file: 'write_file' } }
