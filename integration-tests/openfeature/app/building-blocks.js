@@ -129,12 +129,15 @@ async function main () {
   } finally {
     tracking.shutdown()
     await OpenFeature.clearProviders()
+    // Node.js 18 leaves idle keep-alive sockets open after server.close().
     server.close()
+    server.closeAllConnections()
   }
 }
 
 main().catch(error => {
   process.stderr.write(error.stack + '\n')
   server.close()
+  server.closeAllConnections()
   process.exitCode = 1
 })
