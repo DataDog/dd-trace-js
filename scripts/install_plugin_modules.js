@@ -375,10 +375,14 @@ async function assertWorkspaces () {
  * @param {boolean} [force]
  */
 function install (force = false) {
+  // Older Aerospike preinstalls run npm install, which rewrites package.json.
+  // Bun runs these scripts concurrently for copies sharing hardlinked files.
+  // Copy files so one preinstall cannot corrupt another copy's manifest.
+  const backend = workspaces.has('aerospike') ? ' --backend=copyfile' : ''
   try {
-    exec(`bun install --trust${force ? ' --force' : ''}`, { cwd: folder() })
+    exec(`bun install --trust${backend}${force ? ' --force' : ''}`, { cwd: folder() })
     // Install can reuse an older transitive version for a workspace range. Update each workspace to its own ceiling.
-    if (workspaces.size) exec('bun update --recursive --trust', { cwd: folder() })
+    if (workspaces.size) exec(`bun update --recursive --trust${backend}`, { cwd: folder() })
   } catch (error) {
     // A failure is most often an unresolvable version: a declared range spans a major version that was never
     // published. Point at the fix instead of leaving a bare bun error.
