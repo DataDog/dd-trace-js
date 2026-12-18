@@ -1,6 +1,11 @@
 'use strict'
 
+const { getValueFromEnvSources } = require('../config/helper')
 const log = require('../log')
+const { warn } = require('../log/writer')
+
+const EARLY_INITIALIZATION = 'Feature Flags: initialize the tracer before starting tracking'
+let earlyInitializationReported = false
 
 /** @typedef {import('../../../../openfeature/rules-based').DatadogTrackingHooks} TrackingHooks */
 /** @typedef {import('@openfeature/server-sdk').Hook} Hook */
@@ -13,7 +18,12 @@ function canInitializeTracking () {
   if (tracer && tracer._initialized === undefined) {
     log.debug('Feature Flags: tracking is disabled because the tracer is disabled')
   } else {
-    log.warn('Feature Flags: initialize the tracer before starting tracking')
+    log.warn(EARLY_INITIALIZATION)
+    // The tracer options are unavailable before init; only an explicit environment opt-out hides this diagnostic.
+    if (!earlyInitializationReported && getValueFromEnvSources('DD_TRACE_STARTUP_LOGS', true) !== false) {
+      earlyInitializationReported = true
+      warn(`DATADOG TRACER DIAGNOSTIC - ${EARLY_INITIALIZATION}. Call initialize() again after tracer.init().`)
+    }
   }
   return false
 }

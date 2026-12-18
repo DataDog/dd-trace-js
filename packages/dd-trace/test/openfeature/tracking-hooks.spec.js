@@ -24,11 +24,15 @@ describe('explicit OpenFeature tracking', () => {
   let controllers
   let tracer
   let log
+  let logWriter
+  let getValueFromEnvSources
 
   beforeEach(() => {
     tracer = global._ddtrace
     global._ddtrace = { _initialized: true }
     log = { debug: sinon.spy(), warn: sinon.spy(), error: sinon.spy() }
+    logWriter = { warn: sinon.spy() }
+    getValueFromEnvSources = sinon.stub().returns(undefined)
     config = { featureFlags: {} }
     getConfig = sinon.stub().returns(config)
     writers = []
@@ -40,6 +44,8 @@ describe('explicit OpenFeature tracking', () => {
     })
     factories = proxyquire('../../src/openfeature/tracking-hooks', {
       '../config': getConfig,
+      '../config/helper': { getValueFromEnvSources },
+      '../log/writer': logWriter,
       '../log': log,
       './writers/exposures': sinon.stub().callsFake(() => {
         const writer = { append: sinon.spy(), setEnabled: sinon.spy(), destroy: sinon.spy() }
@@ -95,11 +101,30 @@ describe('explicit OpenFeature tracking', () => {
       })
     }
 
+    it(`writes one visible diagnostic when ${name} initializes before the tracer`, () => {
+      global._ddtrace = { _initialized: false }
+      const tracking = create(name)
+      tracking.initialize()
+      tracking.initialize()
+      create(name).initialize()
+      sinon.assert.calledOnceWithExactly(logWriter.warn, 'DATADOG TRACER DIAGNOSTIC - Feature Flags: initialize the ' +
+        'tracer before starting tracking. Call initialize() again after tracer.init().')
+    })
+
+    it(`keeps the early ${name} diagnostic hidden when startup logs are disabled`, () => {
+      global._ddtrace = { _initialized: false }
+      getValueFromEnvSources.withArgs('DD_TRACE_STARTUP_LOGS', true).returns(false)
+      create(name).initialize()
+      sinon.assert.notCalled(logWriter.warn)
+      sinon.assert.calledOnce(log.warn)
+    })
+
     it(`leaves ${name} inactive with a no-op tracer without reading configuration`, () => {
       global._ddtrace = new NoopProxy()
       create(name).initialize()
       sinon.assert.notCalled(getConfig)
       sinon.assert.notCalled(log.warn)
+      sinon.assert.notCalled(logWriter.warn)
       sinon.assert.calledOnceWithExactly(log.debug,
         'Feature Flags: tracking is disabled because the tracer is disabled')
       assert.deepStrictEqual(writers, [])
@@ -153,6 +178,7 @@ describe('explicit OpenFeature tracking', () => {
     assert.strictEqual(result.status, 0, result.stderr)
     assert.doesNotMatch(result.stdout, /DATADOG TRACER CONFIGURATION/)
     assert.doesNotMatch(result.stderr, /DATADOG TRACER CONFIGURATION/)
+    assert.match(result.stderr, /DATADOG TRACER DIAGNOSTIC - Feature Flags: initialize the tracer before starting tracking/)
   })
 
   it('does no setup or tracking until explicitly initialized, and clears deduplication when restarted', async () => {

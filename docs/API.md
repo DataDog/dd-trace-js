@@ -103,7 +103,8 @@ The core provider installs no tracking. Initialize the tracer first, then explic
 tracking controllers you need. Controllers own their writers and exposure cache. They reuse the existing exposure
 deduplication and evaluation aggregation implementations with the tracer's privacy settings and delivery routes.
 They do not fetch flag configuration. Calling `initialize()` before tracer initialization leaves tracking inactive;
-call it again after `tracer.init()`.
+call it again after `tracer.init()`. An early call writes one startup diagnostic unless
+`DD_TRACE_STARTUP_LOGS=false`. `initialize()` can throw if tracking setup fails; handle the error in your application.
 
 ```javascript
 require('dd-trace').init()

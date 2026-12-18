@@ -81,6 +81,17 @@ describe('FlagEvalEVPHook', () => {
     selectRoute.firstCall.args[1](true, route)
   }
 
+  it('destroys its writer and preserves the cause when route initialization fails', () => {
+    const cause = new Error('route failure')
+    const failedWriter = { ...writer, destroy: sinon.spy() }
+    Writer.onSecondCall().returns(failedWriter)
+    selectRoute.onSecondCall().throws(cause)
+    assert.throws(() => new Hook(config), {
+      message: 'Feature Flags: evaluation tracking could not initialize', cause,
+    })
+    sinon.assert.calledOnce(failedWriter.destroy)
+  })
+
   it('captures only evaluation-routed split features, independently of context consent', () => {
     const result = details(false, {
       __dd_has_evaluation_features: true,

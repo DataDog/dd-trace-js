@@ -25,10 +25,15 @@ class FlagEvalEVPHook {
   constructor (config) {
     const writer = new FlagEvaluationsWriter(config)
     this.#writer = writer
-    this.#stopDeliveryStrategy = setExposureDeliveryStrategy(config, (enabled, route) => {
-      if (this.#closed) return
-      writer.setEnabled(enabled, route)
-    })
+    try {
+      this.#stopDeliveryStrategy = setExposureDeliveryStrategy(config, (enabled, route) => {
+        if (this.#closed) return
+        writer.setEnabled(enabled, route)
+      })
+    } catch (error) {
+      writer.destroy()
+      throw new Error('Feature Flags: evaluation tracking could not initialize', { cause: error })
+    }
   }
 
   /**
