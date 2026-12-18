@@ -13,6 +13,10 @@ class KoaPlugin extends RouterPlugin {
       this.setFramework(req, 'koa', this.config)
     })
 
+    this.addSub('apm:koa:request:context', ({ req, ctx }) => {
+      web.patch(req).frameworkContext = ctx
+    })
+
     this.addSub('apm:koa:request:route', ({ req, route }) => {
       web.setRoute(req, route)
     })
