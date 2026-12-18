@@ -53,6 +53,7 @@ function initialize () {
   const { types: { isProxy } } = require('node:util')
   const { getDataProperty } = require('../../../datadog-instrumentations/src/helpers/lambda-handler')
   const pending = Object.values(require.cache).filter(mod => !mod.loaded)
+  let inspected = new WeakMap()
   const isOwnedHandler = value => typeof value === 'function' && !isProxy(value) &&
     Object.getOwnPropertyDescriptor(value, '_ddWrapped')?.value === true
   const ownsCapture = (filename, exports) => {
@@ -60,10 +61,14 @@ function initialize () {
     // A bundled shim hides its collector filename, but its published handler keeps this source marker.
     if (typeof exports === 'function') return isOwnedHandler(exports)
     if (!exports || typeof exports !== 'object' || isProxy(exports)) return false
+    const mod = require.cache[filename]
+    if (mod?.loaded && inspected.get(mod)?.deref() === exports) return false
     for (const name of Object.keys(exports)) {
       const value = getDataProperty(exports, name)
       if (isOwnedHandler(value)) return true
     }
+    // Only cache completed modules, without retaining an exports object the application later replaces.
+    if (mod?.loaded) inspected.set(mod, new WeakRef(exports))
     return false
   }
   const moduleOwnsCapture = mod => ownsCapture(mod.filename, getDataProperty(mod, 'exports'))
@@ -79,13 +84,14 @@ function initialize () {
     state.stack.push(node)
   }
   const pop = data => {
+    const endTime = Date.now()
     // The pre-migration shim owns its collector. Do not retain a second, unused warm tree beside it.
     if (ownsCapture(data?.filename, data?.module) || pending.some(mod => mod.loaded && moduleOwnsCapture(mod))) {
       stopCapture()
       return
     }
     const node = state.stack.pop()
-    if (node) node.endTime = Date.now()
+    if (node) node.endTime = endTime
     if (state.stack.length === 0 && node) state.roots.push(node)
   }
   const stopCapture = () => {
@@ -96,6 +102,8 @@ function initialize () {
     delete state.refreshOwnership
   }
   state.refreshOwnership = () => {
+    // Repeated setup must notice markers assigned after a module first completed.
+    inspected = new WeakMap()
     if (Object.values(require.cache).some(moduleOwnsCapture)) stopCapture()
   }
   start.subscribe(push)

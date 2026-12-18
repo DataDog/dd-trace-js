@@ -28,6 +28,8 @@ class ColdStartTracer {
 
   /** @param {RequireNode[]} roots Completed module-load roots. */
   trace (roots) {
+    // Span creation can itself require modules; convert only the roots captured before conversion.
+    roots = [...roots]
     const startTime = roots[0]?.startTime
     const endTime = Math.min(roots.at(-1)?.endTime, this.#config.currentSpanStartTime)
     let parent = this.#config.parentSpan

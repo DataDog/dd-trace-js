@@ -23,6 +23,18 @@ const tracer = require('../../../../..').init({
   experimental: { exporter: 'log' },
 })
 capture.initialize()
+const stopScrubber = process.env.DD_TRACE_SPAN_LEAK_DEBUG === '1'
+  ? require('../../../src/spanleak').stopScrubber
+  : () => {}
+// Bound the debug regression on the broken implementation while preserving real span creation below the limit.
+if (config.min === 0 && process.env.DD_TRACE_SPAN_LEAK_DEBUG === '1') {
+  const startSpan = tracer._tracer.startSpan
+  let created = 0
+  sinon.stub(tracer._tracer, 'startSpan').callsFake(function (...args) {
+    assert.ok(++created <= 200, 'cold-start conversion must not consume its own module loads')
+    return Reflect.apply(startSpan, this, args)
+  })
+}
 const subscribed = { start: start.hasSubscribers, end: end.hasSubscribers }
 if (config.inactive) {
   assert.deepStrictEqual(subscribed, before)
@@ -103,9 +115,11 @@ async function main () {
   }
   process.stdout.write(JSON.stringify({ coldStartResult: { subscribed, before, invocations: invocation } }) + '\n')
   clock.restore()
+  stopScrubber()
 }
 main().catch(error => {
   clock.restore()
+  stopScrubber()
   process.stderr.write(String(error.stack || error) + '\n')
   process.exitCode = 1
 })

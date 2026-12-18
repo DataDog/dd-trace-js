@@ -102,6 +102,17 @@ describe('Lambda cold-start startup and lifecycle', () => {
     }
   }
 
+  for (const [outcome, inferred] of [['promise', false], ['callback', true], ['reject', true]]) {
+    it(`drains conversion loads at zero minimum with span-leak debugging and ${outcome}`, () => {
+      const spans = invoke({ min: 0, outcome, inferred }, { DD_TRACE_SPAN_LEAK_DEBUG: '1' })
+      // The zero threshold includes core-internal requires too; retain the source fixture graph assertions.
+      const graph = spans.filter(span => !span.name.startsWith('aws.lambda.require') ||
+        /cold-start-(?:parent|child|warm)\.js$/.test(span.meta?.filename))
+      assertGraph(graph, { inferred })
+      assert.ok(spans.some(span => span.meta?.filename?.endsWith('/spanleak.js')))
+    })
+  }
+
   it('sets sandbox state before awaiting a custom extractor and includes its module loads', () => {
     const spans = invoke({ customDelay: true })
     assertGraph(spans)
