@@ -1,5 +1,7 @@
-import type { Hook } from '@openfeature/server-sdk';
-import type { DatadogCoreProviderOptions } from '../vendor/dist/@datadog/openfeature-node-server/rules-based';
+import type {
+  DatadogCoreProvider,
+  DatadogCoreProviderOptions,
+} from '../vendor/dist/@datadog/openfeature-node-server/rules-based';
 
 export {
   configurationToString,
@@ -34,7 +36,7 @@ export type {
 
 /** Explicitly owned tracking resources. Constructing a controller starts no writer or configuration source. */
 export interface DatadogTrackingHooks {
-  readonly hooks: ReadonlyArray<Hook>;
+  readonly hooks: ReadonlyArray<DatadogCoreProvider['hooks'][number]>;
   /** Spread into the provider options unchanged to share exposure deduplication and dependency state. */
   readonly providerOptions: Pick<DatadogCoreProviderOptions, 'exposureCache' | 'dependencyTelemetrySidecar'>;
   /** Call after tracer.init(). Earlier calls stay inactive; repeated calls while active have no effect. */
