@@ -621,6 +621,85 @@ describe('Plugin', () => {
             )
           })
         })
+
+        describe('with trace context in the query string', () => {
+          const traceparent = '00-00000000000000000000000000000001-0000000000000002-01'
+          const tracestate = 'dd=s:1;o:rum'
+          const queryPath = (value) => `/${route}?active=true&dd-trace=${encodeURIComponent(value)}`
+
+          const assertConnectionSpan = (assertSpan) => agent.assertSomeTraces(traces => {
+            const span = findSpan(traces, s => s.name === 'web.request' && s.type === 'websocket')
+            assert.ok(span, 'Should have a web.request websocket span')
+            assertSpan(span)
+          })
+
+          beforeEach(() => {
+            wsServer.on('connection', ws => ws.close())
+          })
+
+          it('should extract the parent context from the dd-trace parameter', () => {
+            connectClient(queryPath(`traceparent:${traceparent}\ntracestate:${tracestate}`))
+
+            return assertConnectionSpan(span => {
+              assertObjectContains(span, {
+                trace_id: 1n,
+                parent_id: 2n,
+                meta: { '_dd.origin': 'rum' },
+                metrics: { _sampling_priority_v1: 1 },
+              })
+            })
+          })
+
+          it('should extract the parent context without tracestate', () => {
+            connectClient(queryPath(`traceparent:${traceparent}`))
+
+            return assertConnectionSpan(span => {
+              assertObjectContains(span, {
+                trace_id: 1n,
+                parent_id: 2n,
+                metrics: { _sampling_priority_v1: 1 },
+              })
+              assert.strictEqual(span.meta['_dd.origin'], undefined)
+            })
+          })
+
+          it('should prefer trace context from the handshake headers', () => {
+            connectClient(queryPath(`traceparent:${traceparent}`), {
+              headers: { 'x-datadog-trace-id': '123', 'x-datadog-parent-id': '456' },
+            })
+
+            return assertConnectionSpan(span => {
+              assertObjectContains(span, { trace_id: 123n, parent_id: 456n })
+            })
+          })
+
+          // Unlikely but it's cheap to be defensive here.
+          it('should keep baggage from the handshake headers', () => {
+            connectClient(queryPath(`traceparent:${traceparent}`), { headers: { baggage: 'user.id=42' } })
+
+            return assertConnectionSpan(span => {
+              assertObjectContains(span, {
+                trace_id: 1n,
+                meta: { 'baggage.user.id': '42' },
+              })
+            })
+          })
+
+          for (const [name, value] of [
+            ['an invalid traceparent', 'traceparent:00-not-a-valid-traceparent'],
+            ['a line without a separator', `traceparent${traceparent}`],
+            ['only tracestate', `tracestate:${tracestate}`],
+            ['an unsupported key', 'x-datadog-trace-id:123'],
+          ]) {
+            it(`should start a new trace for ${name}`, () => {
+              connectClient(queryPath(value))
+
+              return assertConnectionSpan(span => {
+                assert.strictEqual(span.parent_id, 0n)
+              })
+            })
+          }
+        })
       })
 
       for (const otelSemantics of [false, true]) {
