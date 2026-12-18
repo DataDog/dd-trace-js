@@ -12,48 +12,83 @@ const { channel } = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
 
-const { getScaInstrumentations } = require('../../../src/helpers/rewriter/sca/targets')
-const { getRewriteTarget } = require('../../../src/helpers/rewriter/targets')
+const satisfies = require('../../../../../vendor/dist/semifies')
 
 const packageDirectory = resolve(__dirname, 'node_modules', 'test-sca')
 const filename = join(packageDirectory, 'index.js')
 const source = readFileSync(filename, 'utf8')
 const rewriterDirectory = resolve(__dirname, '../../../src/helpers/rewriter')
+const LOG = '../../../../../dd-trace/src/log'
 
 /**
- * @param {string} channelName
- * @param {object} functionQuery
+ * A CVE data record in the format of the Runtime SCA reachability RFC.
+ *
+ * @param {string[]} names Functions of a file of test-sca, by name or as `Class.method`
  * @param {string} [versionRange]
+ * @param {string} [file]
  */
-function entry (channelName, functionQuery, versionRange = '>=1.0.0 <2.0.0') {
-  return { module: { name: 'test-sca', versionRange, filePath: 'index.js' }, functionQuery, channelName }
+function advisory (names, versionRange = '>=1.0.0 <2.0.0', file = 'index.js') {
+  return {
+    id: 'GHSA-test',
+    lang: 'nodejs',
+    dependency_name: 'test-sca',
+    package_versions: [versionRange],
+    targets: names.map(name => `test-sca/${file}:${name}`),
+  }
+}
+
+/**
+ * @param {string} name Function name or `Class.method`
+ * @param {string} [file]
+ */
+function entryChannel (name, file = 'index.js') {
+  return `orchestrion:test-sca:${file}:${name}`
+}
+
+/**
+ * @param {string} name
+ * @param {string|undefined} value
+ */
+function restoreEnv (name, value) {
+  if (value === undefined) {
+    delete process.env[name]
+  } else {
+    process.env[name] = value
+  }
 }
 
 describe('rewriter Runtime SCA targets', () => {
   let scaEnabled
+  let cveFile
   let subscriptions
 
   beforeEach(() => {
     scaEnabled = process.env.DD_APPSEC_SCA_ENABLED
+    cveFile = process.env._DD_APPSEC_SCA_CVE_FILE
     process.env.DD_APPSEC_SCA_ENABLED = 'true'
+    delete process.env._DD_APPSEC_SCA_CVE_FILE
     subscriptions = []
   })
 
   afterEach(() => {
-    if (scaEnabled === undefined) {
-      delete process.env.DD_APPSEC_SCA_ENABLED
-    } else {
-      process.env.DD_APPSEC_SCA_ENABLED = scaEnabled
-    }
+    restoreEnv('DD_APPSEC_SCA_ENABLED', scaEnabled)
+    restoreEnv('_DD_APPSEC_SCA_CVE_FILE', cveFile)
     for (const [name, subscriber] of subscriptions) channel(name).unsubscribe(subscriber)
   })
 
   /**
-   * @param {object[]} table
+   * @param {Record<string, object>} [stubs] Replacements for modules the Runtime SCA targets require
+   */
+  function loadTargets (stubs = {}) {
+    return proxyquire('../../../src/helpers/rewriter/sca/targets', stubs)
+  }
+
+  /**
+   * @param {object[]} [records] Bundled CVE data records; the bundled file when omitted
    * @param {Record<string, object>} [scaStubs] Replacements for modules the Runtime SCA rewriter requires
    */
-  function createRewriter (table, scaStubs = {}) {
-    const targets = proxyquire('../../../src/helpers/rewriter/sca/targets', { './instrumentations.json': table })
+  function createRewriter (records, scaStubs = {}) {
+    const targets = loadTargets(records ? { './cve-data.json': { targets: records } } : {})
     const scaRewriter = proxyquire('../../../src/helpers/rewriter/sca', { './targets': targets, ...scaStubs })
     return proxyquire('../../../src/helpers/rewriter', { './sca/targets': targets, './sca': scaRewriter })
   }
@@ -81,23 +116,38 @@ describe('rewriter Runtime SCA targets', () => {
     return messages
   }
 
+  /**
+   * @param {(directory: string) => void} callback
+   */
+  function withDirectory (callback) {
+    const directory = mkdtempSync(join(tmpdir(), 'dd-rewriter-sca-'))
+    try {
+      callback(directory)
+    } finally {
+      rmSync(directory, { force: true, recursive: true })
+    }
+  }
+
   it('publishes each time a vulnerable function is entered, without changing what it does', async () => {
-    const names = ['declared', 'arrow', 'named', 'constructor', 'method', 'property', 'async', 'generator', 'throws']
-    const rewriter = createRewriter([
-      entry('declared', { functionName: 'declared' }),
-      entry('arrow', { expressionName: 'arrow' }),
-      entry('named', { expressionName: 'named' }),
-      entry('constructor', { className: 'Derived' }),
-      entry('method', { className: 'Derived', methodName: 'method' }),
-      entry('property', { methodName: 'property' }),
-      entry('async', { functionName: 'asyncFunction' }),
-      entry('generator', { functionName: 'generator' }),
-      entry('throws', { functionName: 'throws' }),
-    ])
-    const { declared, arrow, named, Base, Derived, object, asyncFunction, generator, throws } =
+    const functions = {
+      declared: 'declared',
+      arrow: 'arrow',
+      named: 'named',
+      constructor: 'Derived.constructor',
+      method: 'Derived.method',
+      prototype: 'Legacy.read',
+      assigned: 'object.assigned',
+      async: 'asyncFunction',
+      generator: 'generator',
+      throws: 'throws',
+    }
+    const rewriter = createRewriter([advisory(Object.values(functions))])
+    const { declared, arrow, named, Base, Derived, object, Legacy, asyncFunction, generator, throws } =
       load(rewriter.rewrite(source, filename, 'commonjs'))
-    const entries = Object.fromEntries(names.map(name => [name, record(`orchestrion:test-sca:${name}`)]))
-    const entryCounts = () => Object.fromEntries(names.map(name => [name, entries[name].length]))
+    const entries = Object.fromEntries(
+      Object.entries(functions).map(([key, name]) => [key, record(entryChannel(name))])
+    )
+    const entryCounts = () => Object.fromEntries(Object.keys(functions).map(key => [key, entries[key].length]))
     const receiver = {}
 
     assert.deepStrictEqual(declared.call(receiver, 'a', 'b'), [receiver, 'a', 2])
@@ -109,7 +159,8 @@ describe('rewriter Runtime SCA targets', () => {
     assert.ok(instance instanceof Base)
     assert.strictEqual(instance.derived, true)
     assert.strictEqual(instance.method(2), 3)
-    assert.strictEqual(object.property(5), 5)
+    assert.strictEqual(new Legacy(4).read(), 4)
+    assert.strictEqual(object.assigned(5), 5)
     const promise = asyncFunction(6)
     assert.strictEqual(entries.async.length, 1)
     assert.strictEqual(await promise, 6)
@@ -124,68 +175,56 @@ describe('rewriter Runtime SCA targets', () => {
       named: 1,
       constructor: 1,
       method: 1,
-      property: 1,
+      prototype: 1,
+      assigned: 1,
       async: 1,
       generator: 1,
       throws: 1,
     })
   })
 
-  it('publishes once per call and channel when a target is rewritten again', () => {
-    // Several advisories can point at the same function.
-    const rewriter = createRewriter([
-      entry('named', { expressionName: 'named' }),
-      entry('named-again', { expressionName: 'named' }),
-    ])
+  it('publishes once per call when advisories share a function and its file is rewritten again', () => {
+    const rewriter = createRewriter([advisory(['named']), { ...advisory(['named'], '>=1.2.0'), id: 'GHSA-other' }])
     const rewritten = rewriter.rewrite(source, filename, 'commonjs')
     const { named } = load(rewriter.rewrite(rewritten, filename, 'commonjs'))
-    const entries = record('orchestrion:test-sca:named')
-    const entriesAgain = record('orchestrion:test-sca:named-again')
+    const entries = record(entryChannel('named'))
 
     named(1)
 
     assert.strictEqual(entries.length, 1)
-    assert.strictEqual(entriesAgain.length, 1)
   })
 
   it('publishes on its own channel when channel names differ only in punctuation', () => {
-    const rewriter = createRewriter([
-      entry('same-name', { functionName: 'declared' }),
-      entry('same_name', { expressionName: 'arrow' }),
-    ])
-    const { declared, arrow } = load(rewriter.rewrite(source, filename, 'commonjs'))
-    const hyphenated = record('orchestrion:test-sca:same-name')
-    const underscored = record('orchestrion:test-sca:same_name')
+    const rewriter = createRewriter([advisory(['object.assigned', 'object$assigned'])])
+    const { object, object$assigned } = load(rewriter.rewrite(source, filename, 'commonjs'))
+    const dotted = record(entryChannel('object.assigned'))
+    const dollar = record(entryChannel('object$assigned'))
 
-    declared('a')
-    arrow(2)
+    object.assigned(1)
+    object$assigned(2)
 
-    assert.strictEqual(hyphenated.length, 1)
-    assert.strictEqual(underscored.length, 1)
+    assert.strictEqual(dotted.length, 1)
+    assert.strictEqual(dollar.length, 1)
   })
 
   it('leaves targets untouched when Runtime SCA is disabled', () => {
     process.env.DD_APPSEC_SCA_ENABLED = 'false'
-    const rewriter = createRewriter([entry('declared', { functionName: 'declared' })])
+    const rewriter = createRewriter([advisory(['declared'])])
 
     assert.strictEqual(rewriter.rewrite(source, filename, 'commonjs'), source)
   })
 
   it('leaves versions outside the vulnerable range untouched', () => {
-    const rewriter = createRewriter([entry('declared', { functionName: 'declared' }, '>=2.0.0')])
+    const rewriter = createRewriter([advisory(['declared'], '>=2.0.0')])
 
     assert.strictEqual(rewriter.rewrite(source, filename, 'commonjs'), source)
   })
 
   it('publishes the vulnerable functions it could not rewrite when the module is evaluated', () => {
     const failures = record('dd-trace:sca:rewrite:failed')
-    const rewriter = createRewriter([
-      entry('declared', { functionName: 'declared' }),
-      entry('missing', { functionName: 'missing' }),
-      // The class matches, but the method is not defined in its body.
-      entry('undefined-method', { className: 'Derived', methodName: 'undefinedMethod' }),
-    ])
-    const entries = record('orchestrion:test-sca:declared')
+    // The class matches, but the method is not defined in its body.
+    const rewriter = createRewriter([advisory(['declared', 'missing', 'Derived.undefinedMethod'])])
+    const entries = record(entryChannel('declared'))
 
     const { declared } = load(rewriter.rewrite(source, filename, 'commonjs'))
     declared('a')
@@ -194,14 +233,14 @@ describe('rewriter Runtime SCA targets', () => {
       moduleName: 'test-sca',
       version: '1.2.3',
       filePath: 'index.js',
-      channelNames: ['missing', 'undefined-method'],
+      channelNames: ['index.js:missing', 'index.js:Derived.undefinedMethod'],
     }])
     assert.strictEqual(entries.length, 1)
   })
 
   it('keeps the original code and publishes every vulnerable function when none of them is found', () => {
     const failures = record('dd-trace:sca:rewrite:failed')
-    const rewriter = createRewriter([entry('missing', { functionName: 'missing' })])
+    const rewriter = createRewriter([advisory(['missing'])])
 
     const rewritten = rewriter.rewrite(source, filename, 'commonjs')
     const { arrow } = load(rewritten)
@@ -212,17 +251,14 @@ describe('rewriter Runtime SCA targets', () => {
       moduleName: 'test-sca',
       version: '1.2.3',
       filePath: 'index.js',
-      channelNames: ['missing'],
+      channelNames: ['index.js:missing'],
     }])
   })
 
   it('keeps the original code when the transformer no longer declares its diagnostics channel import', () => {
     const { publishEntry } = require('../../../src/helpers/rewriter/sca/entry')
     const failures = record('dd-trace:sca:rewrite:failed')
-    const rewriter = createRewriter([
-      entry('declared', { functionName: 'declared' }),
-      entry('arrow', { expressionName: 'arrow' }),
-    ], {
+    const rewriter = createRewriter([advisory(['declared', 'arrow'])], {
       // Stands in for a code-transformer version that renames or drops the import this transform builds on.
       './entry': {
         publishEntry: (state, ...args) =>
@@ -239,22 +275,19 @@ describe('rewriter Runtime SCA targets', () => {
       moduleName: 'test-sca',
       version: '1.2.3',
       filePath: 'index.js',
-      channelNames: ['declared', 'arrow'],
+      channelNames: ['index.js:declared', 'index.js:arrow'],
     }])
   })
 
   it('publishes every vulnerable function when the rewrite fails after instrumenting some of them', () => {
     const { publishEntry } = require('../../../src/helpers/rewriter/sca/entry')
     const failures = record('dd-trace:sca:rewrite:failed')
-    const entries = record('orchestrion:test-sca:declared')
-    const rewriter = createRewriter([
-      entry('declared', { functionName: 'declared' }),
-      entry('arrow', { expressionName: 'arrow' }),
-    ], {
+    const entries = record(entryChannel('declared'))
+    const rewriter = createRewriter([advisory(['declared', 'arrow'])], {
       // `declared` is instrumented before the transform of `arrow` throws.
       './entry': {
         publishEntry (state, ...args) {
-          if (state.channelName === 'arrow') throw new Error('transform failed')
+          if (state.channelName === 'index.js:arrow') throw new Error('transform failed')
           return publishEntry(state, ...args)
         },
       },
@@ -270,7 +303,7 @@ describe('rewriter Runtime SCA targets', () => {
       moduleName: 'test-sca',
       version: '1.2.3',
       filePath: 'index.js',
-      channelNames: ['declared', 'arrow'],
+      channelNames: ['index.js:declared', 'index.js:arrow'],
     }])
   })
 
@@ -278,11 +311,11 @@ describe('rewriter Runtime SCA targets', () => {
     const scopedFilename = resolve(__dirname, 'node_modules', '@test-sca', 'scoped', 'lib', 'index.js')
     const scopedSource = readFileSync(scopedFilename, 'utf8')
     const rewriter = createRewriter([{
-      module: { name: '@test-sca/scoped', versionRange: '>=1.0.0', filePath: 'lib/index.js' },
-      functionQuery: { functionName: 'scoped' },
-      channelName: 'scoped',
+      ...advisory([], '>=1.0.0'),
+      dependency_name: '@test-sca/scoped',
+      targets: ['@test-sca/scoped/lib/index.js:scoped'],
     }])
-    const entries = record('orchestrion:@test-sca/scoped:scoped')
+    const entries = record('orchestrion:@test-sca/scoped:lib/index.js:scoped')
 
     const { scoped } = load(rewriter.rewrite(scopedSource, scopedFilename, 'commonjs'), scopedFilename)
     const windowsFilename = scopedFilename.replaceAll('/', '\\')
@@ -299,14 +332,7 @@ describe('rewriter Runtime SCA targets', () => {
     const failures = record('dd-trace:sca:rewrite:failed')
     const esmFilename = join(packageDirectory, 'index.mjs')
     const trailer = '\n//# sourceMappingURL=index.js.map'
-    const rewriter = createRewriter([
-      entry('missing', { functionName: 'missing' }),
-      {
-        module: { name: 'test-sca', versionRange: '>=1.0.0', filePath: 'index.mjs' },
-        functionQuery: { functionName: 'missing' },
-        channelName: 'missing-esm',
-      },
-    ])
+    const rewriter = createRewriter([advisory(['missing']), advisory(['missing'], '>=1.0.0', 'index.mjs')])
 
     load(rewriter.rewrite(source.trimEnd() + trailer, filename, 'commonjs'))
     const directory = mkdtempSync(join(tmpdir(), 'dd-rewriter-sca-'))
@@ -320,20 +346,16 @@ describe('rewriter Runtime SCA targets', () => {
     }
 
     assert.deepStrictEqual(failures, [
-      { moduleName: 'test-sca', version: '1.2.3', filePath: 'index.js', channelNames: ['missing'] },
-      { moduleName: 'test-sca', version: '1.2.3', filePath: 'index.mjs', channelNames: ['missing-esm'] },
+      { moduleName: 'test-sca', version: '1.2.3', filePath: 'index.js', channelNames: ['index.js:missing'] },
+      { moduleName: 'test-sca', version: '1.2.3', filePath: 'index.mjs', channelNames: ['index.mjs:missing'] },
     ])
   })
 
   it('rewrites an ES module target once when its rewritten source comes back', async () => {
     const failures = record('dd-trace:sca:rewrite:failed')
-    const entries = record('orchestrion:test-sca:declared')
+    const entries = record(entryChannel('declared', 'index.mjs'))
     const esmFilename = join(packageDirectory, 'index.mjs')
-    const target = { name: 'test-sca', versionRange: '>=1.0.0', filePath: 'index.mjs' }
-    const rewriter = createRewriter([
-      { module: target, functionQuery: { functionName: 'declared' }, channelName: 'declared' },
-      { module: target, functionQuery: { functionName: 'missing' }, channelName: 'missing-esm' },
-    ])
+    const rewriter = createRewriter([advisory(['declared', 'missing'], '>=1.0.0', 'index.mjs')])
 
     // Under synchronous hooks, require() hands the hook's rewritten ES module to Module#_compile as well.
     const rewritten = rewriter.rewrite(readFileSync(esmFilename, 'utf8'), esmFilename, 'module')
@@ -351,12 +373,137 @@ describe('rewriter Runtime SCA targets', () => {
 
     assert.strictEqual(entries.length, 1)
     assert.deepStrictEqual(failures, [
-      { moduleName: 'test-sca', version: '1.2.3', filePath: 'index.mjs', channelNames: ['missing-esm'] },
+      { moduleName: 'test-sca', version: '1.2.3', filePath: 'index.mjs', channelNames: ['index.mjs:missing'] },
     ])
   })
 
+  describe('CVE data', () => {
+    const lodashCveData = resolve(__dirname, 'fixtures', 'lodash-cve-data.json')
+
+    it('replaces the bundled CVE data with the file in _DD_APPSEC_SCA_CVE_FILE', () => {
+      process.env._DD_APPSEC_SCA_CVE_FILE = lodashCveData
+      const { getScaInstrumentations } = loadTargets({ './cve-data.json': { targets: [advisory(['declared'])] } })
+
+      const versionRanges = {}
+      for (const { module: { name, versionRange }, channelName, functionQuery } of getScaInstrumentations()) {
+        const queryName = functionQuery.functionName ? 'functionName' : 'expressionName'
+        assert.deepStrictEqual(functionQuery, { [queryName]: 'template' })
+        versionRanges[`${name}:${channelName}`] = versionRange
+      }
+
+      assert.deepStrictEqual(Object.keys(versionRanges), [
+        'lodash:lodash.js:template',
+        'lodash:lodash.underscore.js:template',
+        'lodash:dist/lodash.js:template',
+        'lodash:dist/lodash.compat.js:template',
+        'lodash:dist/lodash.underscore.js:template',
+        'lodash:dist/lodash.legacy.js:template',
+        'lodash:dist/lodash.mobile.js:template',
+        'lodash:index.js:template',
+        'lodash:string/template.js:template',
+        'lodash:template.js:template',
+        'lodash-es:string/template.js:template',
+        'lodash-es:template.js:template',
+        'lodash.template:index.js:template',
+      ])
+      // Both advisories list lodash.js and template.js, with different fixed versions.
+      const lodashJs = versionRanges['lodash:lodash.js:template']
+      const templateJs = versionRanges['lodash:template.js:template']
+      for (const [version, expected] of [
+        ['0.10.0', true], ['2.4.2', true], ['3.10.1', false],
+        ['4.17.15', true], ['4.17.16', false], ['4.17.17', true], ['4.17.23', true], ['4.18.0', false],
+      ]) {
+        assert.strictEqual(satisfies(version, lodashJs), expected, `lodash.js ${version}`)
+      }
+      for (const [version, expected] of [['3.10.1', false], ['4.17.16', true], ['4.17.23', true], ['4.18.0', false]]) {
+        assert.strictEqual(satisfies(version, templateJs), expected, `template.js ${version}`)
+      }
+    })
+
+    it('rewrites the targets of the file in _DD_APPSEC_SCA_CVE_FILE', () => {
+      withDirectory(directory => {
+        const file = join(directory, 'cve-data.json')
+        writeFileSync(file, JSON.stringify({ targets: [advisory(['declared'])] }))
+        process.env._DD_APPSEC_SCA_CVE_FILE = file
+        const rewriter = createRewriter()
+        const entries = record(entryChannel('declared'))
+
+        const { declared } = load(rewriter.rewrite(source, filename, 'commonjs'))
+        declared('a')
+
+        assert.strictEqual(entries.length, 1)
+      })
+    })
+
+    it('loads no targets when the file in _DD_APPSEC_SCA_CVE_FILE cannot be used', () => {
+      withDirectory(directory => {
+        const invalidJson = join(directory, 'invalid.json')
+        const withoutRecords = join(directory, 'without-records.json')
+        writeFileSync(invalidJson, '{')
+        writeFileSync(withoutRecords, '{"entries":[]}')
+
+        for (const file of [join(directory, 'missing.json'), directory, invalidJson, withoutRecords, '']) {
+          const warnings = []
+          process.env._DD_APPSEC_SCA_CVE_FILE = file
+          const { getScaInstrumentations } = loadTargets({
+            './cve-data.json': { targets: [advisory(['declared'])] },
+            [LOG]: { warn: (...args) => warnings.push(args), debug () {} },
+          })
+
+          assert.deepStrictEqual(getScaInstrumentations(), [], file)
+          assert.strictEqual(warnings.length, 1, file)
+          assert.strictEqual(warnings[0][1], file)
+        }
+      })
+    })
+
+    it('skips the records and targets it cannot use', () => {
+      const skipped = []
+      const valid = advisory(['declared'])
+      const { getScaInstrumentations } = loadTargets({
+        './cve-data.json': {
+          targets: [
+            null,
+            { ...valid, lang: 'python' },
+            { ...valid, id: undefined },
+            { ...valid, package_versions: [] },
+            { ...valid, targets: 'test-sca/index.js:declared' },
+            {
+              ...valid,
+              targets: [
+                'test-sca/index.js',
+                'test-sca/:declared',
+                'other/index.js:declared',
+                'test-sca/index.js:object.assigned.call',
+                'test-sca/index.js:not-a-name',
+                'test-sca/index.js:arrow',
+              ],
+            },
+          ],
+        },
+        [LOG]: { warn () {}, debug: (...args) => skipped.push(args) },
+      })
+
+      const channelNames = new Set(getScaInstrumentations().map(({ channelName }) => channelName))
+      assert.deepStrictEqual([...channelNames], ['index.js:arrow'])
+      assert.strictEqual(skipped.length, 8)
+    })
+
+    it('leaves out the targets in files that are APM rewrite targets', () => {
+      const [modulePath, name] = Object.entries(require('../../../src/helpers/rewriter/targets.json'))[0]
+      const { getScaInstrumentations } = loadTargets({
+        './cve-data.json': {
+          targets: [advisory(['declared']), { ...advisory([]), dependency_name: name, targets: [`${modulePath}:run`] }],
+        },
+      })
+
+      const moduleNames = new Set(getScaInstrumentations().map(({ module }) => module.name))
+      assert.deepStrictEqual([...moduleNames], ['test-sca'])
+    })
+  })
+
   describe('in the ES module loader hooks', () => {
-    const tablePath = join(rewriterDirectory, 'sca', 'instrumentations.json')
+    const tablePath = join(rewriterDirectory, 'sca', 'cve-data.json')
     const defaultsPath = resolve(__dirname, '../../../../dd-trace/src/config/defaults.js')
     const targetFilename = join(packageDirectory, 'index.mjs')
     const targetSource = readFileSync(targetFilename, 'utf8')
@@ -390,31 +537,27 @@ describe('rewriter Runtime SCA targets', () => {
     }
 
     it('rewrites targets and leaves other modules untouched', () => {
-      const table = [{
-        module: { name: 'test-sca', versionRange: '>=1.0.0', filePath: 'index.mjs' },
-        functionQuery: { functionName: 'declared' },
-        channelName: 'declared',
-      }]
+      withDirectory(directory => {
+        const cveData = join(directory, 'cve-data.json')
+        writeFileSync(cveData, JSON.stringify({ targets: [advisory(['declared'], '>=1.0.0', 'index.mjs')] }))
 
-      runWithLoader(`
-        const exports = ${JSON.stringify(table)}
-        require.cache[tablePath] = { id: tablePath, filename: tablePath, loaded: true, exports }
+        runWithLoader(`
+          const other = await load('file:///app/node_modules/example/index.mjs', { format: 'module' }, nextLoad('export {}'))
+          assert.strictEqual(other.source, 'export {}')
 
-        const other = await load('file:///app/node_modules/example/index.mjs', { format: 'module' }, nextLoad('export {}'))
-        assert.strictEqual(other.source, 'export {}')
+          const { source } = await load(targetUrl, { format: 'module' }, nextLoad(targetSource))
+          const rewritten = join(${JSON.stringify(directory)}, 'index.mjs')
+          writeFileSync(rewritten, source)
 
-        const { source } = await load(targetUrl, { format: 'module' }, nextLoad(targetSource))
-        const rewritten = join(${JSON.stringify(mkdtempSync(join(tmpdir(), 'dd-rewriter-sca-')))}, 'index.mjs')
-        writeFileSync(rewritten, source)
+          const { channel } = require('dc-polyfill')
+          let entries = 0
+          channel(${JSON.stringify(entryChannel('declared', 'index.mjs'))}).subscribe(() => { entries++ })
+          const { declared } = await import(pathToFileURL(rewritten).href)
 
-        const { channel } = require('dc-polyfill')
-        let entries = 0
-        channel('orchestrion:test-sca:declared').subscribe(() => { entries++ })
-        const { declared } = await import(pathToFileURL(rewritten).href)
-
-        assert.strictEqual(declared(1), 1)
-        assert.strictEqual(entries, 1)
-      `, { ...process.env, DD_APPSEC_SCA_ENABLED: 'true' })
+          assert.strictEqual(declared(1), 1)
+          assert.strictEqual(entries, 1)
+        `, { ...process.env, DD_APPSEC_SCA_ENABLED: 'true', _DD_APPSEC_SCA_CVE_FILE: cveData })
+      })
     })
 
     it('loads neither the SCA table nor the configuration defaults when Runtime SCA is disabled', () => {
@@ -426,11 +569,5 @@ describe('rewriter Runtime SCA targets', () => {
         assert.strictEqual(defaultsPath in require.cache, false, 'the configuration defaults were loaded')
       `, { ...process.env, DD_APPSEC_SCA_ENABLED: undefined })
     })
-  })
-
-  it('lists no APM rewrite target', () => {
-    for (const { module: { name, filePath } } of getScaInstrumentations()) {
-      assert.strictEqual(getRewriteTarget(`/app/node_modules/${name}/${filePath}`), undefined, `${name}/${filePath}`)
-    }
   })
 })
