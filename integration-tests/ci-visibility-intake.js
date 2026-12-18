@@ -618,7 +618,7 @@ class FakeCiVisIntake extends FakeAgent {
       })
     })
 
-    app.post('/telemetry/proxy/api/v2/apmtelemetry', express.json(), (req, res) => {
+    app.post(['/api/v2/apmtelemetry', '/telemetry/proxy/api/v2/apmtelemetry'], express.json(), (req, res) => {
       res.status(200).send()
       if (req.body?.payload?.namespace !== 'civisibility') return
       this.emit('message', {
