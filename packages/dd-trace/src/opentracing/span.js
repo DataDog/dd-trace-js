@@ -12,6 +12,7 @@ const log = require('../log')
 const { storage } = require('../../../datadog-core')
 const { resolveServiceSource } = require('../service-naming/source-resolver')
 const telemetryMetrics = require('../telemetry/metrics')
+const { getErrorType } = require('../util')
 const { MANUAL_DROP, MANUAL_KEEP, SAMPLING_PRIORITY } = require('../../../../ext/tags')
 const { DD_MAJOR } = require('../../../../version')
 const SpanContext = require('./span_context')
@@ -326,12 +327,15 @@ class DatadogSpan {
    * @param {Record<string, SpanEventAttributeValue>} [attributes]
    */
   recordException (exception, attributes) {
-    const { message, name, stack } = exception
+    const { message, stack } = exception
     const eventAttributes = { ...attributes }
     eventAttributes['exception.message'] ??= message
 
-    if (typeof name === 'string') {
-      eventAttributes['exception.type'] ??= name
+    if (eventAttributes['exception.type'] == null) {
+      const type = getErrorType(exception)
+      if (typeof type === 'string') {
+        eventAttributes['exception.type'] = type
+      }
     }
     if (typeof stack === 'string') {
       eventAttributes['exception.stacktrace'] ??= stack
