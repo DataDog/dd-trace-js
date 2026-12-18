@@ -706,6 +706,50 @@ versions.forEach((version) => {
             assert.strictEqual(exitCode, 1)
           })
 
+          it('suppresses beforeEach and afterEach hooks on canceled attempt to fix repetitions after afterEach failure',
+            async () => {
+              const testName = 'attempt to fix tests can attempt to fix a test'
+              receiver.setSettings({ test_management: { enabled: true, attempt_to_fix_retries: 3 } })
+
+              const eventsPromise = receiver
+                .gatherPayloadsMaxTimeout(({ url }) => url === '/api/v2/citestcycle', payloads => {
+                  const events = payloads.flatMap(({ payload }) => payload.events)
+                  const tests = events.filter(event => event.type === 'test').map(event => event.content)
+                  assertAttemptToFixFailures(tests, testName)
+                })
+
+              let stdout = ''
+              childProcess = exec(
+                './node_modules/.bin/vitest run',
+                {
+                  cwd,
+                  env: {
+                    ...getCiVisAgentlessConfig(receiver.port),
+                    TEST_DIR: 'ci-visibility/vitest-tests/test-attempt-to-fix.mjs',
+                    NODE_OPTIONS: '--import dd-trace/register.js -r dd-trace/ci/init --no-warnings',
+                    SHOULD_ALWAYS_PASS: '1',
+                    LOG_ATF_HOOKS: '1',
+                    FAIL_AFTER_EACH: '1',
+                  },
+                }
+              )
+
+              childProcess.stdout?.on('data', (data) => { stdout += data })
+              childProcess.stderr?.on('data', (data) => { stdout += data })
+
+              const [[exitCode]] = await Promise.all([
+                once(childProcess, 'exit'),
+                once(childProcess.stdout, 'end'),
+                once(childProcess.stderr, 'end'),
+                eventsPromise,
+              ])
+
+              assert.strictEqual(exitCode, 1, stdout)
+              assert.strictEqual((stdout.match(/I am running/g) || []).length, 1, stdout)
+              assert.strictEqual((stdout.match(/ATF_BEFORE_EACH/g) || []).length, 1, stdout)
+              assert.strictEqual((stdout.match(/ATF_AFTER_EACH/g) || []).length, 1, stdout)
+            })
+
           it('preserves raw attempt statuses for quarantined attempt to fix tests', (done) => {
             receiver.setSettings({ test_management: { enabled: true, attempt_to_fix_retries: 3 } })
             receiver.setTestManagementTests({

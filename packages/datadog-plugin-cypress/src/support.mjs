@@ -1083,25 +1083,66 @@ export default function initializeBrowserSupport () {
         }
       }
 
+      const suiteTests = []
+      for (const entry of executionEntries) {
+        suiteTests.push(entry.test)
+        if (entry.retriedTests) {
+          suiteTests.push(...entry.retriedTests)
+        }
+      }
+      suite.tests = suiteTests
+
       if (!hasAttemptToFixWithRetries) {
-        const testsWithRetries = []
-        for (const entry of executionEntries) {
-          testsWithRetries.push(entry.test)
-          if (entry.retriedTests) {
-            testsWithRetries.push(...entry.retriedTests)
+        return oldRunTests.apply(runner, [suite, fn])
+      }
+
+      // Preserve complete suite membership on suite.tests so Cypress's afterEach/eachTest
+      // last-sibling check stays accurate while executing one batch or attempt at a time.
+      const runBatch = (batch, onDone) => {
+        const currentTests = suite.tests
+        let consumed = false
+        Object.defineProperty(currentTests, 'slice', {
+          configurable: true,
+          writable: true,
+          value (...sliceArgs) {
+            delete currentTests.slice
+            consumed = true
+            if (sliceArgs.length === 0) {
+              return [...batch]
+            }
+            return Array.prototype.slice.apply(currentTests, sliceArgs)
+          },
+        })
+        try {
+          return oldRunTests.call(runner, suite, onDone)
+        } finally {
+          if (!consumed) {
+            delete currentTests.slice
           }
         }
-        suite.tests = testsWithRetries
-        return oldRunTests.apply(runner, [suite, fn])
+      }
+
+      const removeFromSuiteTests = (testToRemove) => {
+        const index = suiteTests.indexOf(testToRemove)
+        if (index !== -1) {
+          suiteTests.splice(index, 1)
+        }
+      }
+
+      const insertAfterInSuiteTests = (anchorTest, testToInsert) => {
+        const index = suiteTests.indexOf(anchorTest)
+        if (index === -1) {
+          suiteTests.push(testToInsert)
+        } else {
+          suiteTests.splice(index + 1, 0, testToInsert)
+        }
       }
 
       // Schedule each Attempt to Fix retry only after the previous execution passes so
       // retries stop immediately on the first failure without running extra clones.
       let entryIndex = 0
-      const executedTests = []
 
       const finishSuite = (errSuite) => {
-        suite.tests = executedTests
         return fn(errSuite)
       }
 
@@ -1116,32 +1157,68 @@ export default function initializeBrowserSupport () {
         const entry = executionEntries[entryIndex++]
         if (!entry.isAttemptToFix || entry.maxRetries <= 0) {
           const batch = entry.retriedTests ? [entry.test, ...entry.retriedTests] : [entry.test]
-          executedTests.push(...batch)
-          suite.tests = batch
-          return oldRunTests.call(runner, suite, runNextEntry)
+          return runBatch(batch, runNextEntry)
         }
 
         let retriesRun = 0
         const runAttempt = (attemptTest) => {
-          executedTests.push(attemptTest)
-          suite.tests = [attemptTest]
-          return oldRunTests.call(runner, suite, (attemptErrSuite) => {
+          let pendingNextClone
+          if (retriesRun < entry.maxRetries) {
+            pendingNextClone = getRetriedTests(entry.test, 1, ['_ddIsAttemptToFix'])[0]
+            pendingNextClone._ddAttemptToFixState = entry.attemptToFixState
+            insertAfterInSuiteTests(attemptTest, pendingNextClone)
+          }
+
+          const cancelPendingClone = () => {
+            if (pendingNextClone) {
+              removeFromSuiteTests(pendingNextClone)
+            }
+          }
+
+          const onAttemptFail = (runnable) => {
+            if (runnable === attemptTest || (runnable && runnable.type === 'hook' && runner.test === attemptTest)) {
+              cancelPendingClone()
+            }
+          }
+
+          const onAttemptPending = (pendingTest) => {
+            if (pendingTest === attemptTest) {
+              cancelPendingClone()
+            }
+          }
+
+          const cleanupListeners = () => {
+            if (typeof runner.removeListener === 'function') {
+              runner.removeListener('fail', onAttemptFail)
+              runner.removeListener('pending', onAttemptPending)
+            }
+          }
+
+          if (pendingNextClone && typeof runner.on === 'function') {
+            runner.on('fail', onAttemptFail)
+            runner.on('pending', onAttemptPending)
+          }
+
+          return runBatch([attemptTest], (attemptErrSuite) => {
+            cleanupListeners()
             if (attemptErrSuite) {
+              cancelPendingClone()
               return finishSuite(attemptErrSuite)
             }
             if ((runner.failures && suite._bail) || runner._abort) {
+              cancelPendingClone()
               return finishSuite()
             }
             if (
               attemptTest.state === 'passed' &&
               !entry.attemptToFixState.hasFailed &&
+              pendingNextClone &&
               retriesRun < entry.maxRetries
             ) {
               retriesRun++
-              const [nextClone] = getRetriedTests(entry.test, 1, ['_ddIsAttemptToFix'])
-              nextClone._ddAttemptToFixState = entry.attemptToFixState
-              return runAttempt(nextClone)
+              return runAttempt(pendingNextClone)
             }
+            cancelPendingClone()
             return runNextEntry()
           })
         }

@@ -787,6 +787,70 @@ describePlaywrightTestManagement(({ contextNewVersions, it, runtime }) => {
         const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
         assert.strictEqual(exitCode, 1)
       })
+
+      it('releases ATF retry clones when a serial prerequisite fails and skips the original ATF test',
+        async (receiver, run) => {
+          receiver.setTestManagementTests({
+            playwright: {
+              suites: {
+                'attempt-to-fix-serial-skipped-test.js': {
+                  tests: {
+                    'serial attempt to fix after failing test attempt to fix after failing prerequisite': {
+                      properties: { attempt_to_fix: true },
+                    },
+                  },
+                },
+              },
+            },
+          })
+          receiver.setSettings({
+            test_management: { enabled: true, attempt_to_fix_retries: ATTEMPT_TO_FIX_NUM_RETRIES },
+          })
+
+          const proc = run(
+            './node_modules/.bin/playwright test -c playwright.config.js ' +
+            'attempt-to-fix-serial-skipped-test.js --workers=2',
+            {
+              cwd: runtime.cwd,
+              env: {
+                ...getCiVisAgentlessConfig(receiver.port),
+                PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir('test-management-attempt-to-fix-serial-skipped'),
+                TEST_DIR: './ci-visibility/playwright-tests-test-management',
+              },
+            }
+          )
+
+          const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+            proc,
+            ({ url }) => url === '/api/v2/citestcycle',
+            (payloads) => {
+              const tests = payloads.flatMap(({ payload }) => payload.events)
+                .filter(event => event.type === 'test')
+                .map(event => event.content)
+
+              const atfTests = tests.filter(
+                test => test.meta[TEST_NAME] ===
+                  'serial attempt to fix after failing test attempt to fix after failing prerequisite'
+              )
+              const atfRetries = atfTests.filter(
+                test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.atf
+              )
+              const failedAtfRetries = atfRetries.filter(test => test.meta[TEST_STATUS] === 'fail')
+              const passedAtfRetries = atfRetries.filter(test => test.meta[TEST_STATUS] === 'pass')
+
+              // Clone 1 passes, clone 2 fails and aborts clone 3.
+              assert.strictEqual(atfRetries.length, 2)
+              assert.strictEqual(passedAtfRetries.length, 1)
+              assert.strictEqual(failedAtfRetries.length, 1)
+              assert.strictEqual(failedAtfRetries[0].meta[TEST_FINAL_STATUS], 'fail')
+              assert.strictEqual(failedAtfRetries[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+            },
+            { hardTimeout: 60000 }
+          )
+
+          const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
+          assert.strictEqual(exitCode, 1)
+        })
     })
 
     it('does not crash if the request to get test management tests fails', async (receiver, run) => {

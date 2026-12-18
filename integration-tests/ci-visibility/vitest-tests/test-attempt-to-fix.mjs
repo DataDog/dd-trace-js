@@ -15,6 +15,9 @@ describe('attempt to fix tests', () => {
       // eslint-disable-next-line no-console
       console.log('ATF_AFTER_EACH')
     }
+    if (process.env.FAIL_AFTER_EACH) {
+      throw new Error('afterEach hook failed')
+    }
   })
 
   test('can attempt to fix a test', () => {

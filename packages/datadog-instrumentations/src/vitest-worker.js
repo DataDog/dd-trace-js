@@ -90,6 +90,7 @@ const quarantinedTasks = new WeakSet()
 const attemptToFixTasks = new WeakSet()
 const attemptToFixRetryTasks = new WeakSet()
 const attemptToFixFailedTasks = new WeakSet()
+const attemptToFixSkippedAttempts = new WeakSet()
 const attemptToFixSkippedRetryResults = new WeakMap()
 const modifiedTasks = new WeakSet()
 const efdRetryTasks = new WeakSet()
@@ -355,7 +356,7 @@ function getCurrentAttemptTestError (task, errors) {
 
 function wrapTestScopedFn (task, fn) {
   return shimmer.wrapFunction(fn, fn => function (...args) {
-    if (attemptToFixSkippedRetryResults.has(task) || efdSkippedRetryResults.has(task)) {
+    if (attemptToFixSkippedAttempts.has(task) || efdSkippedRetryResults.has(task)) {
       return
     }
     return testFnCh.runStores(taskToCtx.get(task), () => fn.apply(this, args))
@@ -555,7 +556,7 @@ function getTaskFromHookArgs (args, fallbackTask) {
 function wrapSuiteHookFn (hookType, fn, fallbackTask) {
   return shimmer.wrapFunction(fn, fn => function (...args) {
     const task = getTaskFromHookArgs(args, fallbackTask)
-    if (attemptToFixSkippedRetryResults.has(task)) {
+    if (attemptToFixSkippedAttempts.has(task)) {
       return
     }
     const result = testFnCh.runStores(taskToCtx.get(task), () => fn.apply(this, args))
@@ -681,6 +682,8 @@ function wrapVitestTestRunner (VitestTestRunner) {
   // `onAfterRunTask` is run after all repetitions or attempts are run
   // `onAfterRunTask` is an async function
   shimmer.wrap(VitestTestRunner.prototype, 'onAfterRunTask', onAfterRunTask => function (task) {
+    attemptToFixSkippedAttempts.delete(task)
+    attemptToFixSkippedRetryResults.delete(task)
     const { isTestManagementTestsEnabled } = getProvidedContext()
 
     // Vitest 5 aggregates failed repetitions into the final state. Preserve the last attempt's actual result.
@@ -795,10 +798,12 @@ function wrapVitestTestRunner (VitestTestRunner) {
     }
     if (isAtf && numRepetition > 0 && (attemptToFixFailedTasks.has(task) || lastExecutionStatus === 'fail')) {
       attemptToFixFailedTasks.add(task)
+      attemptToFixSkippedAttempts.add(task)
       task.repeats = numRepetition - 1
       if (task.result) {
         attemptToFixSkippedRetryResults.set(task, {
           ...task.result,
+          state: 'fail',
           errors: task.result.errors?.slice(),
         })
       }
@@ -809,6 +814,7 @@ function wrapVitestTestRunner (VitestTestRunner) {
       }
       return onBeforeTryTask.apply(this, arguments)
     }
+    attemptToFixSkippedAttempts.delete(task)
 
     // We finish the previous test here because we know it has failed already
     if (numAttempt > 0) {
@@ -972,9 +978,11 @@ function wrapVitestTestRunner (VitestTestRunner) {
         return result
       }
 
-      if (attemptToFixSkippedRetryResults.has(task)) {
-        task.result = attemptToFixSkippedRetryResults.get(task)
-        attemptToFixSkippedRetryResults.delete(task)
+      if (attemptToFixSkippedAttempts.has(task)) {
+        if (attemptToFixSkippedRetryResults.has(task)) {
+          task.result = attemptToFixSkippedRetryResults.get(task)
+          attemptToFixSkippedRetryResults.delete(task)
+        }
         return result
       }
 

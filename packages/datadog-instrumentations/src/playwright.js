@@ -51,6 +51,7 @@ const testSessionFinishCh = channel('ci:playwright:session:finish')
 const reporterErrorCh = channel('ci:playwright:reporter:error')
 const reporterRunSummaryCh = channel('ci:playwright:reporter:run-summary')
 const reporterSuiteHookErrorCh = channel('ci:playwright:reporter:suite-hook-error')
+const reporterTestEndCh = channel('ci:playwright:reporter:test-end')
 
 const libraryConfigurationCh = channel('ci:playwright:library-configuration')
 const knownTestsCh = channel('ci:playwright:known-tests')
@@ -152,11 +153,13 @@ const atfCompletedTestIds = new Set()
 const atfPredecessorByTestId = new Map()
 const atfWaitersByPredecessorId = new Map()
 const atfWaitersByTestKey = new Map()
+const nonRetriableFailedTestIds = new Set()
 const dynamicAtrRetryCountByTestKey = new Map()
 const automaticRetryProjects = new Set()
 const ddPropertiesByTestId = new Map()
 const ddPropertiesRequestsByTestId = new Map()
 const disabledTestIds = new Set()
+let activeDispatcher
 let rootDir = ''
 let sessionProjects = []
 
@@ -574,6 +577,38 @@ function markAttemptToFixExecutionFinished (test, testStatus) {
       resolveDecision(false)
     }
   }
+}
+
+/**
+ * Reports whether an enclosing serial suite will re-run after synthesizing a skipped
+ * result for `test` on the current retry attempt.
+ *
+ * @param {object} test
+ * @param {object} result
+ */
+function willSerialSuiteRetryAfterSkippedTest (test, result) {
+  if (activeDispatcher?._isStopped || activeDispatcher?._hasReachedMaxFailures?.()) {
+    return false
+  }
+  const outermostSerialSuite = getOutermostSerialSuite(test)
+  if (!outermostSerialSuite || typeof outermostSerialSuite.allTests !== 'function') {
+    return false
+  }
+  const retryIndex = result?.retry ?? Math.max(0, (test.results?.length ?? 1) - 1)
+  for (const sibling of outermostSerialSuite.allTests()) {
+    if (sibling === test) break
+    const siblingResult = sibling.results?.[retryIndex]
+    if (!siblingResult || siblingResult.status === 'skipped' || siblingResult.status === sibling.expectedStatus) {
+      continue
+    }
+    if (siblingResult.status === 'interrupted' || nonRetriableFailedTestIds.has(sibling.id)) {
+      return false
+    }
+    if (testWillRetry(sibling, siblingResult.status, sibling.expectedStatus, siblingResult.errors)) {
+      return true
+    }
+  }
+  return false
 }
 
 /** @param {object} test */
@@ -1641,6 +1676,7 @@ function prepareAttemptToFixGroups (testGroups) {
 }
 
 function prepareDispatcherRun (dispatcher, args) {
+  activeDispatcher = dispatcher
   let testGroups = args[0]
 
   for (const group of testGroups) {
@@ -1757,6 +1793,9 @@ function onDispatcherCreateWorker (dispatcher, worker) {
     }
     const test = getTestByTestId(dispatcher, testId)
     if (!test) return
+    if (hasNonRetriableError) {
+      nonRetriableFailedTestIds.add(test.id)
+    }
 
     const isTimeout = status === 'timedOut'
     const testStatus = STATUS_TO_TEST_STATUS[status]
@@ -1959,6 +1998,7 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
     }
 
     testsToTestStatuses.clear()
+    nonRetriableFailedTestIds.clear()
     reportedTestExecutions = new WeakMap()
     managedTestExecutionRetry = new WeakMap()
     serialGroupRetryInfoBySuite = new WeakMap()
@@ -2156,6 +2196,7 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
         }
       }
       restoreReporterConsoleError?.()
+      activeDispatcher = undefined
     }
 
     // Tests that have only skipped tests may reach this point
@@ -2262,6 +2303,7 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
     atfPredecessorByTestId.clear()
     atfWaitersByPredecessorId.clear()
     atfWaitersByTestKey.clear()
+    nonRetriableFailedTestIds.clear()
     ddPropertiesByTestId.clear()
     ddPropertiesRequestsByTestId.clear()
     disabledTestIds.clear()
@@ -2481,6 +2523,26 @@ reporterErrorCh.subscribe((error) => {
 
 reporterRunSummaryCh.subscribe((runSummary) => {
   playwrightRunSummary = runSummary
+})
+
+reporterTestEndCh.subscribe(({ test, result }) => {
+  if (!test || !result || !test._ddIsAttemptToFix || isManagedSerialPrerequisiteRerun(test)) {
+    return
+  }
+  if (result.status === 'failed' || result.status === 'timedOut' || result.status === 'interrupted') {
+    markAttemptToFixExecutionFinished(test, 'fail')
+    return
+  }
+  if (result.status === 'skipped') {
+    if (willSerialSuiteRetryAfterSkippedTest(test, result)) {
+      return
+    }
+    markAttemptToFixExecutionFinished(test, 'skip')
+    return
+  }
+  if (result.status === 'passed') {
+    markAttemptToFixExecutionFinished(test, 'pass')
+  }
 })
 
 /**
