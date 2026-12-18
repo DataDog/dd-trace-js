@@ -390,6 +390,30 @@ jobs:
           version: ${{ matrix.node-version }}
       - uses: ./.github/actions/install
       - run: npm run test:plugins:ci
+      - name: Collect Couchbase startup diagnostics
+        if: failure()
+        env:
+          COUCHBASE_CONTAINER: ${{ job.services.couchbase.id }}
+        run: |
+          docker inspect "$COUCHBASE_CONTAINER" --format '{{json .State}}'
+          docker top "$COUCHBASE_CONTAINER" -eo pid,comm || true
+          echo '::group::Host query probe'
+          curl -sS --max-time 5 -u Administrator:password --data-urlencode 'statement=SELECT 1+1' \
+            http://127.0.0.1:8093/query/service || true
+          echo '::endgroup::'
+          echo '::group::Container query probe'
+          docker exec "$COUCHBASE_CONTAINER" curl -sS --max-time 5 \
+            -u Administrator:password --data-urlencode 'statement=SELECT 1+1' \
+            http://127.0.0.1:8093/query/service || true
+          echo '::endgroup::'
+          docker cp "$COUCHBASE_CONTAINER:/opt/couchbase/var/lib/couchbase/logs" "$RUNNER_TEMP/couchbase-logs"
+          for log in query.log error.log babysitter.log; do
+            if [[ -f "$RUNNER_TEMP/couchbase-logs/$log" ]]; then
+              echo "::group::$log"
+              tail -n 200 "$RUNNER_TEMP/couchbase-logs/$log"
+              echo '::endgroup::'
+            fi
+          done
       - uses: ./.github/actions/coverage
         with:
           flags: apm-integrations-couchbase-${{ matrix.node-version }}
