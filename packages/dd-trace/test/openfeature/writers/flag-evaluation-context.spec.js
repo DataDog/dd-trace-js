@@ -46,6 +46,17 @@ describe('flag evaluation context snapshot', () => {
     })
   }
 
+  for (const position of ['first', 'last']) {
+    it(`reports the first root field beyond the budget after reserved fields (${position})`, () => {
+      const fields = Object.fromEntries(Array.from({ length: 257 }, (_, index) => ['field' + index, index]))
+      const reserved = { targetingKey: 'subject', dd_assignment_token: 'credential-canary' }
+      const context = position === 'first' ? { ...reserved, ...fields } : { ...fields, ...reserved }
+      const result = snapshotEvaluationContext(context)
+      assert.deepStrictEqual(Object.keys(result.attrs), Object.keys(fields).slice(0, 256))
+      assert.deepStrictEqual([...result.reasons], ['max_context_fields'])
+    })
+  }
+
   it('builds sorted scalar identity entries without invoking caller behavior', () => {
     const snapshot = Object.assign(Object.create(null), {
       z: null,

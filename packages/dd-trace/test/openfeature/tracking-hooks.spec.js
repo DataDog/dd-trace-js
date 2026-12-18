@@ -381,6 +381,26 @@ describe('explicit OpenFeature tracking', () => {
     sinon.assert.alwaysCalledWithExactly(log.error, 'Feature Flags: tracking shutdown failed', error)
   })
 
+  it('rolls back started members in reverse order and can retry initialization', () => {
+    const calls = []
+    let fail = true
+    const member = name => ({
+      hooks: [],
+      providerOptions: {},
+      initialize () {
+        if (name === 'c' && fail) throw new Error('c failed')
+        calls.push('+' + name)
+      },
+      shutdown () { calls.push('-' + name) },
+    })
+    const group = factories.composeDatadogTrackingHooks(member('a'), member('b'), member('c'))
+    assert.throws(() => group.initialize(), { message: 'c failed' })
+    fail = false
+    group.initialize()
+    group.shutdown()
+    assert.deepStrictEqual(calls, ['+a', '+b', '-b', '-a', '+a', '+b', '+c', '-c', '-b', '-a'])
+  })
+
   it('logs the shutdown error and releases the active controller', () => {
     const tracking = create('createDatadogEvaluationLoggingHook')
     tracking.initialize()
