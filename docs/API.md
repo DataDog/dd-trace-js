@@ -93,7 +93,11 @@ provider.setConfiguration(nextConfiguration)
 
 The rules-based entrypoint also exports `configurationFromRulesBinary` and `precomputeConfiguration`.
 The default `dd-trace/openfeature` entrypoint exports precomputed-only `configurationFromString`,
-`configurationToString`, `getPrecomputedContext`, and `fetchPrecomputedConfiguration` helpers without loading protobuf.
+`configurationToString`, `getPrecomputedContext`, and `fetchPrecomputedConfiguration` helpers,
+plus `ConfigurationFetchError` and `ExperimentationOptOutMode`, without loading protobuf.
+Each entrypoint has its own `ConfigurationFetchError` class: check an error with the class from
+the entrypoint that made the call. The `ExperimentationOptOutMode` objects are also entrypoint-specific.
+For native Node.js ESM, use named imports from `dd-trace/openfeature.js`.
 Use the `/rules-based` codecs to preserve rules when parsing or serializing a configuration.
 Fetch helpers use their explicit options, not tracer credentials or environment variables.
 
