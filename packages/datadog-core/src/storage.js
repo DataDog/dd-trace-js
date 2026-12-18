@@ -2,27 +2,23 @@
 
 const { AsyncLocalStorage } = require('async_hooks')
 
+const { Capture, copyLegacyStore, getCapture, getStoreView, unwrapLegacyScope } = require('./legacy-scope')
+
 /**
- * `AsyncLocalStorage` with a `getHandle()` escape hatch: a span stashes the
- * active handle at creation (see opentracing/span.js) so a later context can
- * recover its store without holding the store itself.
+ * `AsyncLocalStorage` with a handle for reading a store from an earlier scope.
  *
- * Under AsyncContextFrame — Node's default ALS backend on every release that
- * ships it — the active value lives in the context frame and is never written
- * to the async resource, so the store is held directly and the handle is the
- * store. Pre-ACF `async_hooks` instead pinned the value onto the resource
+ * Under AsyncContextFrame the active value lives in the context frame, so the
+ * handle is the store. The `async_hooks` backend attaches the value to the resource
  * object, where it was visible to logging and retained with the resource
- * graph; the `!isACFActive` block below restores the original WeakMap-handle
- * indirection that kept the real store off the resource on those runtimes.
+ * graph. On those runtimes an opaque handle keeps the value private.
  *
  * @template T
  * @typedef {Record<string, T>} Store
  */
 class DatadogStorage extends AsyncLocalStorage {
   /**
-   * Passthrough to the real `getStore()`. A span stashes this handle and feeds
-   * it back to `getStore(handle)` later. Identical in both modes: under ACF the
-   * handle is the store; without ACF it is the WeakMap key.
+   * Reads the underlying ALS value. Under ACF the handle is the store.
+   * Without ACF the handle holds the store in a private field.
    *
    * @returns {Store<unknown>}
    */
@@ -41,28 +37,35 @@ class DatadogStorage extends AsyncLocalStorage {
   }
 }
 
-// To handle all versions always correct, feature detect AsyncContextFrame and
-// fallback to manual approach if not active. With ACF `run` delegates to
-// `enterWith`, without ACF `run` does not.
-const isACFActive = (() => {
-  let active = false
-  const als = new AsyncLocalStorage()
-  als.enterWith = () => { active = true }
-  als.run(1, () => {})
-  als.disable()
-  return active
-})()
+const superEnterWith = AsyncLocalStorage.prototype.enterWith
 
-if (!isACFActive) {
+function getStoreHandleClass () {
+  const { NODE_MAJOR, NODE_MINOR } = require('../../../version')
+  // Node 16.4 added private brand checks. Older guardrail runtimes must still parse this module.
+  if (NODE_MAJOR > 16 || (NODE_MAJOR === 16 && NODE_MINOR >= 4)) {
+    return require('./store-handle')
+  }
+
+  const stores = new WeakMap()
+  return class StoreHandle {
+    /** @param {Store<unknown> | undefined} store */
+    constructor (store) {
+      stores.set(this, store)
+      this.noop = store?.noop
+    }
+
+    /** @param {object | undefined} handle */
+    static resolve (handle) {
+      return stores.get(handle)
+    }
+  }
+}
+
+function patchAsyncHooksStorage () {
+  const StoreHandle = getStoreHandleClass()
   const superGetStore = AsyncLocalStorage.prototype.getStore
-  const superEnterWith = AsyncLocalStorage.prototype.enterWith
   // @ts-expect-error Node calls this undocumented AsyncLocalStorage hook.
   const superPropagate = AsyncLocalStorage.prototype._propagate
-
-  // Without ACF, ALS writes the entered value onto the async resource. Keep the
-  // real store off the resource by entering a small handle and mapping it to
-  // the store through a WeakMap, then reversing the lookup on read.
-  const stores = new WeakMap()
 
   /**
    * Node can omit the trigger resource while the inspector is paused. Guard
@@ -82,9 +85,7 @@ if (!isACFActive) {
    * @param {Store<unknown>} [store]
    */
   DatadogStorage.prototype.enterWith = function enterWith (store) {
-    const handle = { noop: store?.noop }
-    stores.set(handle, store)
-    superEnterWith.call(this, handle)
+    superEnterWith.call(this, new StoreHandle(store))
   }
 
   /**
@@ -95,14 +96,12 @@ if (!isACFActive) {
     if (!handle) {
       handle = superGetStore.call(this)
     }
-    if (handle) {
-      return stores.get(handle)
-    }
+    return StoreHandle.resolve(handle)
   }
 
   /**
    * Without ACF, `super.run()` does not delegate to `enterWith()`, so the
-   * WeakMap handle is never created and `getStore()` would miss. Drive the
+   * opaque handle is never created and `getStore()` would miss. Drive the
    * handle path manually and restore the prior handle on the way out.
    *
    * @template R
@@ -124,6 +123,45 @@ if (!isACFActive) {
   }
 }
 
+class LegacyStorage extends DatadogStorage {
+  capture () {
+    const handle = this.getHandle()
+    if (handle === undefined) {
+      return
+    }
+
+    const store = isACFActive ? handle : super.getStore(handle)
+    return getCapture(store) ?? handle
+  }
+
+  /** @param {Store<unknown> | InstanceType<typeof Capture> | undefined} handle */
+  getCapturedScope (handle) {
+    if (isACFActive) {
+      return handle ?? this.getHandle()
+    }
+    return handle instanceof Capture ? handle : super.getStore(handle)
+  }
+
+  /** @param {Store<unknown>} handle */
+  restoreHandle (handle) {
+    superEnterWith.call(this, handle)
+  }
+
+  /** @param {Store<unknown>} [handle] */
+  getActivation (handle) {
+    return super.getStore(handle)
+  }
+
+  /** @param {Store<unknown>} [handle] */
+  getStore (handle) {
+    return getStoreView(super.getStore(handle))
+  }
+
+  copyStore () {
+    return copyLegacyStore(super.getStore())
+  }
+}
+
 /**
  * For convenience, we use the `storage` function as a registry of namespaces
  * corresponding to DatadogStorage instances. This lets us have separate
@@ -131,12 +169,53 @@ if (!isACFActive) {
  * @type {Record<string, DatadogStorage>}
  */
 const storages = Object.create(null)
+storages.legacy = new LegacyStorage()
+
+// Node attaches a unique store symbol to each async_hooks storage. Bun exposes
+// the propagation hooks but keeps the store in its native frame.
+// @ts-expect-error Node does not declare the async_hooks resource key.
+const isACFActive = typeof storages.legacy.kResourceStore !== 'symbol'
+
+if (isACFActive) {
+  // Keep the raw activation and publish both transitions through enterWith().
+  // Native run() can read the flat view or restore a frame without calling enterWith().
+  /**
+   * @template R
+   * @template {unknown[]} TArgs
+   * @param {Store<unknown>} store
+   * @param {(...args: TArgs) => R} fn
+   * @param {TArgs} args
+   * @returns {R}
+   */
+  LegacyStorage.prototype.run = function run (store, fn, ...args) {
+    const prior = this.getHandle()
+    const activation = unwrapLegacyScope(store)
+    if (Object.is(store, prior) || Object.is(activation, prior)) {
+      return Reflect.apply(fn, null, args)
+    }
+
+    this.enterWith(activation)
+    try {
+      return Reflect.apply(fn, null, args)
+    } finally {
+      this.enterWith(prior)
+    }
+  }
+} else {
+  patchAsyncHooksStorage()
+}
 
 /**
- *
- * @param {string} namespace The namespace to use
+ * @overload
+ * @param {'legacy'} namespace
+ * @returns {LegacyStorage}
+ */
+/**
+ * @overload
+ * @param {string} namespace
  * @returns {DatadogStorage}
  */
+/** @param {string} namespace */
 function storage (namespace) {
   if (!storages[namespace]) {
     storages[namespace] = new DatadogStorage()

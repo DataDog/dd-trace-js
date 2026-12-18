@@ -12,6 +12,8 @@ const MAX_COMMAND_LENGTH = 1000
 class RedisPlugin extends CachePlugin {
   static id = 'redis'
   static system = 'redis'
+  // Command completion only reads the span and restores the parent activation.
+  static bindsRawStore = true
 
   /** @type {string} */
   #rawCommandKey

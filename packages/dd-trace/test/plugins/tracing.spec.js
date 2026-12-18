@@ -7,6 +7,8 @@ const sinon = require('sinon')
 const { channel } = require('dc-polyfill')
 
 require('../setup/core')
+const { storage } = require('../../../datadog-core')
+const Scope = require('../../src/scope')
 const TracingPlugin = require('../../src/plugins/tracing')
 const { SVC_SRC_KEY } = require('../../src/constants')
 const DatadogSpanContext = require('../../src/opentracing/span_context')
@@ -45,6 +47,29 @@ describe('TracingPlugin', () => {
           childOf: 'some parent span',
         })
       )
+    })
+
+    it('preserves the parent store and isolates metadata on entered and bound spans', () => {
+      const legacy = storage('legacy')
+      const scope = new Scope()
+      const key = Symbol('request')
+      const request = {}
+      legacy.run({ [key]: request }, () => {
+        scope.activate({}, () => {
+          const parent = legacy.getStore()
+          const ctx = {}
+          const bound = plugin.startSpan('bound', {}, ctx)
+          assert.strictEqual(ctx.parentStore, parent)
+          assert.deepStrictEqual(ctx.currentStore, { span: bound, [key]: request })
+          delete ctx.currentStore[key]
+          assert.strictEqual(parent[key], request)
+
+          const entered = plugin.startSpan('entered')
+          assert.strictEqual(scope.active(), entered)
+          assert.strictEqual(legacy.getStore()[key], request)
+          assert.strictEqual(startSpanSpy.lastCall.args[1].childOf, parent.span)
+        })
+      })
     })
 
     it('sets SVC_SRC_KEY tag when service is provided as an object with source', () => {

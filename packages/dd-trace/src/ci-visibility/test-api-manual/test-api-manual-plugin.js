@@ -11,6 +11,8 @@ const { storage } = require('../../../../datadog-core')
 const legacyStorage = storage('legacy')
 
 class TestApiManualPlugin extends CiPlugin {
+  #previousStores = new WeakMap()
+
   static id = 'test-api-manual'
 
   constructor (...args) {
@@ -22,15 +24,15 @@ class TestApiManualPlugin extends CiPlugin {
       const store = legacyStorage.getStore()
       const testSuiteRelative = getTestSuitePath(testSuite, this.sourceRoot)
       const testSpan = this.startTestSpan(testName, testSuiteRelative)
+      this.#previousStores.set(testSpan, store)
       this.enter(testSpan, store)
     })
     this.unconfiguredAddSub('dd-trace:ci:manual:test:finish', ({ status, error }) => {
       const store = legacyStorage.getStore()
       const testSpan = store && store.span
       if (testSpan) {
-        const previousStore = testSpan._store === undefined
-          ? undefined
-          : legacyStorage.getStore(testSpan._store)
+        const previousStore = this.#previousStores.get(testSpan)
+        this.#previousStores.delete(testSpan)
         testSpan.setTag(TEST_STATUS, status)
         if (error) {
           testSpan.setTag('error', error)
