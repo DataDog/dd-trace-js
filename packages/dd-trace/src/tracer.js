@@ -11,7 +11,7 @@ const {
 const shimmer = require('../../datadog-shimmer')
 const Tracer = require('./opentracing/tracer')
 const Scope = require('./scope')
-const { isError } = require('./util')
+const { getErrorType, isError } = require('./util')
 const { DataStreamsCheckpointer, DataStreamsManager, DataStreamsProcessor } = require('./datastreams')
 const { IS_SERVERLESS } = require('./serverless')
 const { flushServerlessTelemetry } = require('./flush')
@@ -219,7 +219,7 @@ class DatadogTracer extends Tracer {
 function addError (span, error) {
   if (isError(error)) {
     span.addTags({
-      [ERROR_TYPE]: error.name,
+      [ERROR_TYPE]: getErrorType(error),
       [ERROR_MESSAGE]: error.message,
       [ERROR_STACK]: error.stack,
     })

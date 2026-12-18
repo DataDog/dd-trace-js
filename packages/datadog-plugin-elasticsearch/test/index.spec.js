@@ -6,6 +6,7 @@ const { inspect } = require('node:util')
 const { after, afterEach, before, beforeEach, describe, it } = require('mocha')
 
 const { ERROR_MESSAGE, ERROR_STACK, ERROR_TYPE } = require('../../dd-trace/src/constants')
+const { getErrorType } = require('../../dd-trace/src/util')
 const agent = require('../../dd-trace/test/plugins/agent')
 const { breakThen, unbreakThen } = require('../../dd-trace/test/plugins/helpers')
 const { withNamingSchema, withPeerService, withVersions } = require('../../dd-trace/test/setup/mocha')
@@ -233,7 +234,7 @@ describe('Plugin', () => {
               agent
                 .assertSomeTraces(traces => {
                   assertObjectContains(traces[0][0].meta, {
-                    [ERROR_TYPE]: error.name,
+                    [ERROR_TYPE]: getErrorType(error),
                     [ERROR_MESSAGE]: error.message,
                     [ERROR_STACK]: error.stack,
                     component: 'elasticsearch',
@@ -296,7 +297,7 @@ describe('Plugin', () => {
               assert.ok(error)
               assertObjectContains(span, {
                 meta: {
-                  [ERROR_TYPE]: error.name,
+                  [ERROR_TYPE]: getErrorType(error),
                   [ERROR_MESSAGE]: error.message,
                   [ERROR_STACK]: error.stack,
                   component: 'elasticsearch',
