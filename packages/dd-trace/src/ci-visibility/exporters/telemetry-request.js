@@ -67,7 +67,9 @@ function sendRequest (data, options, callback) {
   }
 
   try {
-    exporterRequest(data, options, onComplete)
+    // Disable exporterRequest retries by default so an Agent telemetry failure (including 5xx)
+    // triggers agentless fallback immediately instead of sleeping past TELEMETRY_FLUSH_TIMEOUT.
+    exporterRequest(data, { retry: false, ...options }, onComplete)
   } catch (error) {
     if (!settled) {
       settled = true

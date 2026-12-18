@@ -310,6 +310,63 @@ describe('Test Optimization telemetry request transport', () => {
     }
   })
 
+  it('disables exporterRequest retries by default so 5xx agent failures fall back before shutdown timeout', () => {
+    const clock = sinon.useFakeTimers()
+    try {
+      const transportCalls = []
+      const transport = sinon.stub().callsFake((data, options, callback) => {
+        transportCalls.push({ data, options, callback })
+      })
+      transport.writable = true
+
+      const realTelemetryRequest = proxyquire('../../../src/ci-visibility/exporters/telemetry-request', {
+        './request': proxyquire('../../../src/ci-visibility/exporters/request', {
+          '../../exporters/common/request': transport,
+        }),
+      })
+      const sendDataModule = proxyquire('../../../src/telemetry/send-data', {
+        '../ci-visibility/exporters/telemetry-request': realTelemetryRequest,
+      })
+
+      sendDataModule.sendData(
+        {
+          DD_API_KEY: 'secret-key',
+          isCiVisibility: true,
+          agent: {
+            DD_SITE: 'datadoghq.eu',
+            DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126'),
+          },
+          resource: { DD_TAGS: { 'runtime-id': '123' } },
+          testOptimization: { DD_CIVISIBILITY_AGENTLESS_ENABLED: false },
+          tracing: { DD_TRACE_EXPERIMENTAL_EXPORTER: '' },
+        },
+        { language_name: 'nodejs', tracer_version: 'version' },
+        { hostname: 'test-host' },
+        'generate-metrics',
+        { namespace: 'civisibility', series: [] }
+      )
+
+      assert.strictEqual(transportCalls.length, 1)
+      assert.strictEqual(transportCalls[0].options.path, '/telemetry/proxy/api/v2/apmtelemetry')
+
+      const onDone = sinon.spy()
+      realTelemetryRequest.waitForPendingRequests(onDone)
+      sinon.assert.notCalled(onDone)
+
+      // Agent returns 503: must start direct-intake fallback immediately without waiting on a retry timer.
+      const serverError = Object.assign(new Error('Service Unavailable'), { status: 503 })
+      transportCalls[0].callback(serverError, null, 503, {})
+      assert.strictEqual(transportCalls.length, 2)
+      assert.strictEqual(transportCalls[1].options.path, '/api/v2/apmtelemetry')
+      sinon.assert.notCalled(onDone)
+
+      transportCalls[1].callback(null, 'ok', 200, {})
+      sinon.assert.calledOnceWithExactly(onDone)
+    } finally {
+      clock.restore()
+    }
+  })
+
   it('ignores duplicate callbacks and cleans up when exporterRequest completes synchronously', () => {
     exporterRequest.callsFake((_data, _options, callback) => {
       callback(null, 'ok', 200)
