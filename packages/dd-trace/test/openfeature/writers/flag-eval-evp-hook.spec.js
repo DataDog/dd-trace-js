@@ -82,6 +82,17 @@ describe('FlagEvalEVPHook', () => {
     selectRoute.firstCall.args[1](true, route)
   }
 
+  it('destroys its writer and preserves the cause when route initialization fails', () => {
+    const cause = new Error('route failure')
+    const failedWriter = { ...writer, destroy: sinon.spy() }
+    Writer.onSecondCall().returns(failedWriter)
+    selectRoute.onSecondCall().throws(cause)
+    assert.throws(() => new Hook(config), {
+      message: 'Feature Flags: evaluation tracking could not initialize', cause,
+    })
+    sinon.assert.calledOnce(failedWriter.destroy)
+  })
+
   it('captures only evaluation-routed split features, independently of context consent', () => {
     const result = details(false, {
       __dd_has_evaluation_features: true,
@@ -110,6 +121,18 @@ describe('FlagEvalEVPHook', () => {
     sinon.assert.calledOnce(writer.enqueue)
     assert.deepStrictEqual({ ...writer.enqueue.firstCall.args[0].attrs }, { 'nested.plan': 'pro' })
     assert.strictEqual(metricValue('flagevaluation.rows.dropped', 'unavailable'), 0)
+  })
+
+  it('never queues assignment tokens even when full evaluation context is consented', () => {
+    enable()
+    const token = { secret: 'credential-canary' }
+    token.self = token
+    hook.finally({
+      flagKey: 'flag', context: { targetingKey: 'customer', dd_assignment_token: token, plan: 'pro' },
+    }, details())
+    sinon.assert.calledOnce(writer.enqueue)
+    assert.deepStrictEqual({ ...writer.enqueue.firstCall.args[0].attrs }, { plan: 'pro' })
+    assert.ok(!JSON.stringify(writer.enqueue.firstCall.args).includes('credential-canary'))
   })
 
   it('reuses route selection and captures detached context with evaluation-time metadata', () => {
