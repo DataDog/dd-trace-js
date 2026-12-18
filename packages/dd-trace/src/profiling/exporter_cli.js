@@ -15,8 +15,9 @@ const timeoutMs = 15 * 1000
 
 function exporterFromURL (url) {
   const resource = {}
+  const tracing = {}
   if (url.protocol === 'file:') {
-    return new FileExporter({ resource }, fileURLToPath(url))
+    return new FileExporter({ resource, tracing }, fileURLToPath(url))
   }
   // The subprocess has no tracer config, so mirror the canonical config property
   // names the exporters read. Normalize the raw env to the parsed profiling.DD_PROFILING_ENABLED
@@ -28,6 +29,7 @@ function exporterFromURL (url) {
   return new AgentExporter({
     agent: { DD_TRACE_AGENT_URL: url },
     resource,
+    tracing,
     DD_PROFILING_UPLOAD_TIMEOUT: timeoutMs,
     DD_INJECTION_ENABLED: getValueFromEnvSources('DD_INJECTION_ENABLED'),
     profiling: { DD_PROFILING_ENABLED: enabled },

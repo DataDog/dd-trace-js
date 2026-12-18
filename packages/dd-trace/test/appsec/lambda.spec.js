@@ -344,7 +344,7 @@ describe('AppSec Lambda handler', () => {
 
       apiSecurity.configure({
         appsec: { DD_API_SECURITY_ENABLED: true, DD_API_SECURITY_SAMPLE_DELAY: 30 },
-        apmTracingEnabled: true,
+        tracing: { DD_APM_TRACING_ENABLED: true },
       })
 
       lambda = proxyquire('../../src/appsec/lambda', {

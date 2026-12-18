@@ -200,11 +200,12 @@ describe('dogstatsd', () => {
         DD_DOGSTATSD_PORT: 8125,
       },
       lookup: dns.lookup,
-      tags: { 'runtime-id': 'ignored-runtime-id' },
       runtimeMetrics: {
         DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: false,
       },
-      resource: {},
+      resource: {
+        DD_TAGS: { 'runtime-id': 'ignored-runtime-id' },
+      },
     })
   }
 
@@ -1325,14 +1326,15 @@ describe('dogstatsd', () => {
         runtimeMetrics: {
           DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: true,
         },
-        resource: {},
-        tags: { 'runtime-id': 'initial-id' },
+        resource: {
+          DD_TAGS: { 'runtime-id': 'initial-id' },
+        },
       }
 
       client = new CustomMetrics(config)
       client.distribution('test.stale', 1)
 
-      config.tags['runtime-id'] = 'refreshed-id'
+      config.resource.DD_TAGS['runtime-id'] = 'refreshed-id'
       identityRefreshChannel.publish(config)
 
       client.gauge('test.avg', 10)
@@ -1341,7 +1343,7 @@ describe('dogstatsd', () => {
       assert.strictEqual(udp4.send.firstCall.args[0].toString(), 'test.avg:10|g|#runtime-id:refreshed-id\n')
 
       udp4.send.resetHistory()
-      config.tags = {}
+      config.resource.DD_TAGS = {}
       identityRefreshChannel.publish(config)
 
       client.gauge('test.avg', 20)
@@ -1361,8 +1363,9 @@ describe('dogstatsd', () => {
         runtimeMetrics: {
           DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: true,
         },
-        resource: {},
-        tags: { 'runtime-id': 'initial-id' },
+        resource: {
+          DD_TAGS: { 'runtime-id': 'initial-id' },
+        },
       }
 
       client = new CustomMetrics(config)

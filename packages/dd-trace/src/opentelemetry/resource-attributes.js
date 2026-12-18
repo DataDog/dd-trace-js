@@ -26,15 +26,15 @@ function refreshActiveResourceAttributes () {
  * @returns {Attributes}
  */
 function buildResourceAttributes (config) {
-  const { service, version, env, ...tags } = config.tags
+  const { service, version, env, ...tags } = config.resource.DD_TAGS
   const resourceAttributes = {
     'service.name': config.resource.DD_SERVICE,
-    'service.version': config.version,
-    'deployment.environment.name': config.env,
+    'service.version': config.resource.DD_VERSION,
+    'deployment.environment.name': config.resource.DD_ENV,
     ...tags,
   }
 
-  if (config.reportHostname) resourceAttributes['host.name'] = os.hostname()
+  if (config.tracing.DD_TRACE_REPORT_HOSTNAME) resourceAttributes['host.name'] = os.hostname()
 
   return resourceAttributes
 }

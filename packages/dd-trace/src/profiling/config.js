@@ -27,9 +27,9 @@ function getProfilingTags (config) {
   const functionName = getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME')
 
   const tags = {
-    ...config.tags,
+    ...config.resource.DD_TAGS,
     ...tagger.parse({
-      host: config.reportHostname ? require('os').hostname() : undefined,
+      host: config.tracing.DD_TRACE_REPORT_HOSTNAME ? require('os').hostname() : undefined,
       functionname: functionName,
     }),
     ...getAzureTagsFromMetadata(getIsAzureFunction() ? getAzureFunctionMetadata() : getAzureAppMetadata()),

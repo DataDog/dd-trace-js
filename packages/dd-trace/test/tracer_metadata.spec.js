@@ -16,12 +16,13 @@ describe('tracer_metadata', () => {
   let otelThreadCtxStub
 
   const baseConfig = {
-    agent: {},
-    hostname: 'test-host',
-    resource: { DD_SERVICE: 'test-service' },
-    tags: { 'runtime-id': 'test-runtime-id' },
-    env: 'test-env',
-    version: '1.0.0',
+    agent: { DD_AGENT_HOST: 'test-host' },
+    resource: {
+      DD_TAGS: { 'runtime-id': 'test-runtime-id' },
+      DD_SERVICE: 'test-service',
+      DD_ENV: 'test-env',
+      DD_VERSION: '1.0.0',
+    },
     DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED: false,
     DD_TRACE_OTEL_CTX_ENABLED: false,
   }
@@ -80,8 +81,10 @@ describe('tracer_metadata', () => {
   it('passes null when the service version is unavailable', () => {
     storeConfig({
       ...baseConfig,
-      resource: { ...baseConfig.resource },
-      version: undefined,
+      resource: {
+        ...baseConfig.resource,
+        DD_VERSION: undefined,
+      },
     })
 
     assert.strictEqual(TracerMetadataStub.firstCall.args[5], null)

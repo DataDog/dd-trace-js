@@ -15,6 +15,7 @@ const {
 const { createWebAppServer } = require('../ci-visibility/web-app-server')
 const {
   TEST_STATUS,
+  TEST_FINAL_STATUS,
   TEST_IS_NEW,
   TEST_IS_RETRY,
   TEST_EARLY_FLAKE_ENABLED,
@@ -964,6 +965,74 @@ versions.forEach((version) => {
               assert.strictEqual(failedFlakyTests.length, 1)
             }, PLAYWRIGHT_EFD_GATHER_TIMEOUT),
         ])
+      })
+
+      it('excludes serial reruns after a runtime-skipped EFD attempt', async (receiver, run) => {
+        receiver.setSettings({
+          early_flake_detection: {
+            enabled: true,
+            slow_test_retries: {
+              '5s': 1,
+            },
+            faulty_session_threshold: 100,
+          },
+          known_tests_enabled: true,
+          flaky_test_retries_enabled: true,
+        })
+
+        receiver.setKnownTests({
+          playwright: {
+            'retry-test.js': ['efd runtime skip with atr sibling known failing sibling'],
+          },
+        })
+
+        let output = ''
+        const proc = run(
+          './node_modules/.bin/playwright test -c playwright.config.js --workers=1',
+          {
+            cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              TEST_DIR: './ci-visibility/playwright-efd-serial-runtime-skip',
+              DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'true',
+              DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS: '1,1,1,1,1',
+              PLAYWRIGHT_OUTPUT_DIR: './test-results-efd-serial-runtime-skip',
+            },
+          }
+        )
+        proc.stdout?.on('data', chunk => { output += chunk.toString() })
+        proc.stderr?.on('data', chunk => { output += chunk.toString() })
+
+        const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+          proc,
+          ({ url }) => url === '/api/v2/citestcycle',
+          (payloads) => {
+            const tests = payloads.flatMap(({ payload }) => payload.events)
+              .filter(event => event.type === 'test')
+              .map(event => event.content)
+
+            const newTestAttempts = tests.filter(
+              test => test.meta[TEST_NAME] === 'efd runtime skip with atr sibling new runtime skipped prerequisite'
+            )
+            const efdRetries = newTestAttempts.filter(
+              test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.efd
+            )
+            const serialReruns = newTestAttempts.filter(
+              test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.ext
+            )
+            const finalAttempts = newTestAttempts.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined)
+
+            assert.strictEqual(efdRetries.length, 1)
+            assert.strictEqual(finalAttempts.length, 1)
+            assert.strictEqual(efdRetries[0].meta[TEST_STATUS], 'pass')
+            assert.strictEqual(efdRetries[0].meta[TEST_FINAL_STATUS], 'pass')
+            assert.ok(serialReruns.every(test => test.meta[TEST_FINAL_STATUS] === undefined))
+          },
+          { hardTimeout: PLAYWRIGHT_EFD_GATHER_TIMEOUT }
+        )
+
+        const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
+        assert.strictEqual(exitCode, 1, output)
       })
     })
   })

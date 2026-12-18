@@ -1828,6 +1828,24 @@ describe('sdk', () => {
       })
     })
 
+    it('annotates intent if present', () => {
+      llmobs.trace({ kind: 'tool', name: 'test' }, span => {
+        llmobs.annotate({ intent: 'Check the weather' })
+
+        assert.strictEqual(LLMObsTagger.tagMap.get(span)['_ml_obs.meta.intent'], 'Check the weather')
+      })
+    })
+
+    for (const intent of [123, '', { text: 'Check the weather' }]) {
+      it(`ignores an intent of ${JSON.stringify(intent)}`, () => {
+        llmobs.trace({ kind: 'tool', name: 'test' }, span => {
+          llmobs.annotate({ intent })
+
+          assert.strictEqual(Object.hasOwn(LLMObsTagger.tagMap.get(span), '_ml_obs.meta.intent'), false)
+        })
+      })
+    }
+
     it('strips invalid optional fields from toolDefinitions items', () => {
       const toolDefinitions = [
         { name: 'get_weather', description: 123, schema: 'not-an-object', version: 456 },

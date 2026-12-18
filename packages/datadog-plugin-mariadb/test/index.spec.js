@@ -14,6 +14,7 @@ const semver = require('semver')
 const { withNamingSchema, withPeerService, withVersions } = require('../../dd-trace/test/setup/mocha')
 const agent = require('../../dd-trace/test/plugins/agent')
 const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = require('../../dd-trace/src/constants')
+const { getErrorType } = require('../../dd-trace/src/util')
 const { ANY_STRING, assertObjectContains, useEnv } = require('../../../integration-tests/helpers')
 const { withFakeNow, withoutImmediateClockRead } = require('./helpers')
 const { expectedSchema, rawExpectedSchema } = require('./naming')
@@ -238,7 +239,7 @@ describe('Plugin', () => {
           agent
             .assertSomeTraces(traces => {
               assertObjectContains(traces[0][0].meta, {
-                [ERROR_TYPE]: error.name,
+                [ERROR_TYPE]: getErrorType(error),
                 [ERROR_MESSAGE]: error.message,
                 [ERROR_STACK]: error.stack,
                 component: 'mariadb',
@@ -443,7 +444,7 @@ describe('Plugin', () => {
               if (!error) throw new Error('Expected error to be set')
 
               assertObjectContains(traces[0][0].meta, {
-                [ERROR_TYPE]: error.name,
+                [ERROR_TYPE]: getErrorType(error),
                 [ERROR_MESSAGE]: error.message,
                 [ERROR_STACK]: error.stack,
                 component: 'mariadb',
@@ -1329,7 +1330,7 @@ describe('Plugin', () => {
           beforeEach(async () => {
             await connect({ dbmPropagationMode: 'full', service: 'post' })
             global._ddtrace._tracer.configure({
-              env: 'tester',
+              resource: { DD_ENV: 'tester' },
               sampling: { DD_TRACE_SAMPLE_RATE: 1 },
               dataStreams: global._ddtrace._tracer._config.dataStreams,
             })
