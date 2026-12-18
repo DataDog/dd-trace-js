@@ -2,11 +2,19 @@
 
 const assert = require('node:assert/strict')
 
+const { channel } = require('dc-polyfill')
+const proxyquire = require('proxyquire')
+
+const { storage } = require('../../datadog-core')
+const { setBaggageItem } = require('../../dd-trace/src/baggage')
 const id = require('../../dd-trace/src/id')
+const TextMapPropagator = require('../../dd-trace/src/opentracing/propagation/text_map')
 const SpanContext = require('../../dd-trace/src/opentracing/span_context')
 const { getConfigFresh } = require('../../dd-trace/test/helpers/config')
 
 const { saveTraceContextCheckpointIfUpdated } = require('../src/trace-checkpoint')
+
+const injectChannel = channel('dd-trace:span:inject')
 
 describe('trace-checkpoint', () => {
   it('does not save a checkpoint without a trace context', async () => {
@@ -128,7 +136,7 @@ describe('trace-checkpoint', () => {
     assert.deepEqual(recordedActions, [])
   })
 
-  it('saves when the current context adds a field the prior checkpoint lacked', async () => {
+  it('saves when injected trace tags add a field the prior checkpoint lacked', async () => {
     const recordedUpdates = []
     const checkpointManager = {
       checkpoint (_stepId, update) {
@@ -137,9 +145,6 @@ describe('trace-checkpoint', () => {
       },
     }
 
-    // Prior checkpoint shares every field the current span emits EXCEPT x-datadog-tags, which the
-    // current span introduces. A current key absent from the previous payload is a new value to
-    // propagate, so a new checkpoint must be written.
     const previousCheckpointHeaders = {
       'x-datadog-trace-id': '123',
       'x-datadog-parent-id': '111',
@@ -151,31 +156,42 @@ describe('trace-checkpoint', () => {
       spanId: id('456', 10),
       isRemote: false,
       sampling: { priority: 1 },
-      trace: { started: [], finished: [], tags: { '_dd.p.tid': '5d89697714596e3' } },
+      trace: { started: [], finished: [], tags: {} },
     })
 
-    await saveTraceContextCheckpointIfUpdated(
-      { _config: getConfigFresh() },
-      { context: () => spanContext },
-      { checkpoint: checkpointManager },
-      '999',
-      {
-        DurableExecutionArn: 'arn:aws:lambda:us-east-1:123456789012:durable-execution/test-exec',
-        InitialExecutionState: {
-          Operations: [
-            {
-              Id: 'trace-checkpoint-0',
-              Name: '_datadog_0',
-              Status: 'SUCCEEDED',
-              Payload: JSON.stringify(previousCheckpointHeaders),
-            },
-          ],
+    /** @param {{ traceTagReplacements?: string[], optionalTraceTagCount?: number }} injection */
+    const addTraceTags = (injection) => {
+      injection.traceTagReplacements = ['_dd.p.tid', '5d89697714596e3']
+      injection.optionalTraceTagCount = 0
+    }
+    injectChannel.subscribe(addTraceTags)
+    try {
+      await saveTraceContextCheckpointIfUpdated(
+        { _config: getConfigFresh() },
+        { context: () => spanContext },
+        { checkpoint: checkpointManager },
+        '999',
+        {
+          DurableExecutionArn: 'arn:aws:lambda:us-east-1:123456789012:durable-execution/test-exec',
+          InitialExecutionState: {
+            Operations: [
+              {
+                Id: 'trace-checkpoint-0',
+                Name: '_datadog_0',
+                Status: 'SUCCEEDED',
+                Payload: JSON.stringify(previousCheckpointHeaders),
+              },
+            ],
+          },
         },
-      },
-    )
+      )
+    } finally {
+      injectChannel.unsubscribe(addTraceTags)
+    }
 
     const succeed = recordedUpdates.find(update => update.Action === 'SUCCEED')
     assert.equal(succeed?.Name, '_datadog_1', 'a new x-datadog-tags field must write a new checkpoint')
+    assert.strictEqual(JSON.parse(succeed.Payload)['x-datadog-tags'], '_dd.p.tid=5d89697714596e3')
   })
 
   it('does not save when keys are missing and no new fields are added', async () => {
@@ -228,7 +244,9 @@ describe('trace-checkpoint', () => {
     assert.deepEqual(recordedActions, [])
   })
 
-  it('does not leak ot-baggage-* headers into the checkpoint payload', async () => {
+  it('injects Datadog checkpoint headers with the tracer tag limit and keeps HTTP propagation settings', async () => {
+    const loadCheckpoint = proxyquire.noPreserveCache()
+    const { saveTraceContextCheckpointIfUpdated: saveCheckpoint } = loadCheckpoint('../src/trace-checkpoint', {})
     const recordedUpdates = []
     const checkpointManager = {
       checkpoint (_stepId, update) {
@@ -238,6 +256,8 @@ describe('trace-checkpoint', () => {
     }
 
     const config = getConfigFresh()
+    config.DD_TRACE_X_DATADOG_TAGS_MAX_LENGTH = 0
+    config.propagation.DD_TRACE_PROPAGATION_STYLE_INJECT = ['tracecontext', 'baggage']
     config.baggage.DD_TRACE_LEGACY_BAGGAGE_ENABLED = true
 
     const spanContext = new SpanContext({
@@ -245,27 +265,52 @@ describe('trace-checkpoint', () => {
       spanId: id('456', 10),
       isRemote: false,
       baggageItems: { secret: 'do-not-propagate' },
-      trace: { started: [], finished: [], tags: {} },
+      trace: { started: [], finished: [], tags: { '_dd.p.dm': '-0' } },
     })
 
-    await saveTraceContextCheckpointIfUpdated(
-      { _config: config },
-      { context: () => spanContext },
-      { checkpoint: checkpointManager },
-      '999',
-      {
-        DurableExecutionArn: 'arn:aws:lambda:us-east-1:123456789012:durable-execution/test-exec',
-        InitialExecutionState: { Operations: [] },
-      },
-    )
+    function saveTrace () {
+      return saveCheckpoint(
+        { _config: config },
+        { context: () => spanContext },
+        { checkpoint: checkpointManager },
+        '999',
+        {
+          DurableExecutionArn: 'arn:aws:lambda:us-east-1:123456789012:durable-execution/test-exec',
+          InitialExecutionState: { Operations: [] },
+        },
+      )
+    }
+
+    const httpCarrier = await storage('baggage').run({}, async () => {
+      setBaggageItem('team', 'tracing')
+      await saveTrace()
+      return new TextMapPropagator(config).inject(spanContext, {})
+    })
 
     const succeed = recordedUpdates.find(update => update.Action === 'SUCCEED')
     assert.ok(succeed, 'expected SUCCEED checkpoint to be recorded')
     const payload = JSON.parse(succeed.Payload)
-    for (const key of Object.keys(payload)) {
-      assert.doesNotMatch(key, /^ot-baggage-/, `unexpected baggage header in checkpoint payload: ${key}`)
-    }
+    assert.strictEqual(payload.traceparent, undefined)
+    assert.strictEqual(payload.baggage, undefined)
+    assert.strictEqual(payload['ot-baggage-secret'], undefined)
+    assert.strictEqual(payload['x-datadog-tags'], undefined)
     assert.equal(payload['x-datadog-trace-id'], '123')
+
+    assert.ok(httpCarrier.traceparent)
+    assert.strictEqual(httpCarrier.baggage, 'team=tracing')
+    assert.strictEqual(httpCarrier['ot-baggage-secret'], 'do-not-propagate')
+    assert.strictEqual(httpCarrier['x-datadog-trace-id'], undefined)
+
+    recordedUpdates.length = 0
+    config.tracing.DD_APM_TRACING_ENABLED = false
+    await saveTrace()
+    assert.deepStrictEqual(recordedUpdates, [])
+
+    spanContext._trace.tags['_dd.p.ts'] = '02'
+    await saveTrace()
+    const standalone = recordedUpdates.find(update => update.Action === 'SUCCEED')
+    assert.ok(standalone)
+    assert.strictEqual(JSON.parse(standalone.Payload)['x-datadog-trace-id'], '123')
   })
 
   it('writes an incrementing _datadog_1 that carries the prior anchor when context changed', async () => {

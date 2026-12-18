@@ -237,7 +237,7 @@ for (const [canonicalName, entries] of Object.entries(supportedConfigurations)) 
     }
     const fullPropertyName = entry.namespace
       ? `${entry.namespace}.${canonicalName}`
-      : (entry.internalPropertyName ?? entry.configurationNames?.[0] ?? canonicalName)
+      : canonicalName
     const type = entry.type.toUpperCase()
     assert.ok(programmaticTypeCoercions[type])
 
