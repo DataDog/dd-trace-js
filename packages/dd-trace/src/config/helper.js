@@ -16,6 +16,8 @@
  * @property {string} [description]
  * @property {string|boolean} [deprecated]
  * @property {boolean} [sensitive] Excludes the configuration value from configuration telemetry.
+ * @property {string|false} [remote] Test that verifies enabling and disabling it through Remote Configuration,
+ *   as `<repo-relative path>::<test name>`, or false when Remote Configuration cannot change it.
  */
 
 /**
