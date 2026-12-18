@@ -66,6 +66,7 @@ describe('SpanContext', () => {
       _tracestate: TraceState.fromString('dd=s:-1;o:foo;t.dm:-4;t.usr.id:bar'),
       _otelSpanContext: undefined,
       _otelActiveSpan: undefined,
+      _isRumDocumentChild: false,
     }
     Object.setPrototypeOf(expected, SpanContext.prototype)
     assert.deepStrictEqual(spanContext, expected)
@@ -99,6 +100,7 @@ describe('SpanContext', () => {
       _tracestate: undefined,
       _otelSpanContext: undefined,
       _otelActiveSpan: undefined,
+      _isRumDocumentChild: false,
     }
     Object.setPrototypeOf(expected, SpanContext.prototype)
     assert.deepStrictEqual(spanContext, expected)

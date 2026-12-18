@@ -307,7 +307,8 @@ function extractRootTags (formattedSpan, span) {
   const context = span.context()
   const parentId = context._parentId
 
-  if (span !== context._trace.started[0] || (parentId && parentId.toString(10) !== '0')) return
+  if (span !== context._trace.started[0]) return
+  if (parentId && parentId.toString(10) !== '0' && !context._isRumDocumentChild) return
 
   const trace = context._trace
   const metrics = formattedSpan.metrics

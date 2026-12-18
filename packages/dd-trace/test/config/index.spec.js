@@ -2460,7 +2460,10 @@ describe('Config', () => {
         DD_AI_GUARD_TIMEOUT: 10_000,
         DD_AI_GUARD_MAX_CONTENT_SIZE: 512 * 1024,
       },
-      rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: false },
+      rum: {
+        DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: false,
+        DD_TRACE_EXPERIMENTAL_RUM_SERVER_TIMING_ENABLED: false,
+      },
       tracing: {
         DD_CODE_ORIGIN_FOR_SPANS_ENABLED: true,
         DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
@@ -2618,6 +2621,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: true, origin: 'default' },
       { name: 'DD_AI_GUARD_TIMEOUT', value: 10_000, origin: 'default' },
       { name: 'DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED', value: false, origin: 'default' },
+      { name: 'DD_TRACE_EXPERIMENTAL_RUM_SERVER_TIMING_ENABLED', value: false, origin: 'default' },
       { name: 'DD_TRACE_EXPERIMENTAL_EXPORTER', value: '', origin: 'default' },
       { name: 'DD_CIVISIBILITY_FLAKY_RETRY_COUNT', value: 5, origin: 'default' },
       { name: 'DD_TRACE_FLUSH_INTERVAL', value: 2000, origin: 'default' },
@@ -2884,6 +2888,7 @@ describe('Config', () => {
     process.env.DD_TRACE_ENABLED = 'true'
     process.env.DD_TRACE_EXPERIMENTAL_EXPORTER = 'log'
     process.env.DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED = 'true'
+    process.env.DD_TRACE_EXPERIMENTAL_RUM_SERVER_TIMING_ENABLED = 'true'
     process.env.DD_TRACE_EXPERIMENTAL_INTERNAL_ERRORS_ENABLED = 'true'
     process.env.DD_TRACE_GLOBAL_TAGS = 'foo:bar,baz:qux'
     process.env.DD_TRACE_MIDDLEWARE_TRACING_ENABLED = 'false'
@@ -2977,7 +2982,10 @@ describe('Config', () => {
         DD_AI_GUARD_REDACTION_ENABLED: false,
         DD_AI_GUARD_TIMEOUT: 2000,
       },
-      rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: true },
+      rum: {
+        DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: true,
+        DD_TRACE_EXPERIMENTAL_RUM_SERVER_TIMING_ENABLED: true,
+      },
       tracing: {
         DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
         DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: true,
@@ -3126,6 +3134,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_MCP_ENABLED', value: false, origin: 'env_var' },
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: false, origin: 'env_var' },
       { name: 'DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED', value: true, origin: 'env_var' },
+      { name: 'DD_TRACE_EXPERIMENTAL_RUM_SERVER_TIMING_ENABLED', value: true, origin: 'env_var' },
       { name: 'DD_TRACE_EXPERIMENTAL_EXPORTER', value: 'log', origin: 'env_var' },
       { name: 'DD_AGENT_HOST', value: 'agent', origin: 'env_var' },
       { name: 'DD_IAST_DB_ROWS_TO_TAINT', value: 2, origin: 'env_var' },
@@ -3665,6 +3674,7 @@ describe('Config', () => {
         },
         exporter: 'log',
         enableGetRumData: true,
+        rumServerTiming: true,
       },
       iast: {
         dbRowsToTaint: 2,
@@ -3771,7 +3781,10 @@ describe('Config', () => {
         DD_AI_GUARD_REDACTION_ENABLED: true,
         DD_AI_GUARD_TIMEOUT: 2000,
       },
-      rum: { DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: true },
+      rum: {
+        DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED: true,
+        DD_TRACE_EXPERIMENTAL_RUM_SERVER_TIMING_ENABLED: true,
+      },
       tracing: {
         DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
         DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: true,
@@ -3942,6 +3955,7 @@ describe('Config', () => {
       { name: 'DD_AI_GUARD_REDACTION_ENABLED', value: true, origin: 'code' },
       { name: 'DD_AI_GUARD_TIMEOUT', value: 2_000, origin: 'code' },
       { name: 'DD_TRACE_EXPERIMENTAL_GET_RUM_DATA_ENABLED', value: true, origin: 'code' },
+      { name: 'DD_TRACE_EXPERIMENTAL_RUM_SERVER_TIMING_ENABLED', value: true, origin: 'code' },
       { name: 'DD_TRACE_EXPERIMENTAL_EXPORTER', value: 'log', origin: 'code' },
       { name: 'DD_TRACE_FLUSH_INTERVAL', value: 5000, origin: 'code' },
       { name: 'DD_TRACE_PARTIAL_FLUSH_MIN_SPANS', value: 500, origin: 'code' },

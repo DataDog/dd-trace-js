@@ -122,7 +122,8 @@ tracer.init({
     }
   },
   experimental: {
-    exporter: 'log'
+    exporter: 'log',
+    rumServerTiming: true
   },
   iast: true,
   hostname: 'agent',

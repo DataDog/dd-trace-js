@@ -425,6 +425,20 @@ describe('spanFormat', () => {
       )
     })
 
+    it('should extract Datadog specific root tags from a root span parented under the RUM document', () => {
+      spanContext._isRumDocumentChild = true
+      spanContext._trace[SAMPLING_AGENT_DECISION] = 0.8
+      spanContext._trace[SAMPLING_RULE_DECISION] = 0.5
+
+      trace = spanFormat(span)
+
+      assert.strictEqual(trace.parent_id.toString(), spanContext._parentId.toString())
+      assertObjectContains(trace.metrics, {
+        [SAMPLING_AGENT_DECISION]: 0.8,
+        [SAMPLING_RULE_DECISION]: 0.5,
+      })
+    })
+
     it('should skip root tag decisions whose source value is undefined', () => {
       // The `typeof === 'number'` gate skips any decision the priority
       // sampler never set, so partial-decision spans emit only the metric

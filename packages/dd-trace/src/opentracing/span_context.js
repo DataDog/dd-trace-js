@@ -31,6 +31,7 @@ class DatadogSpanContext {
     }
     this._otelSpanContext = undefined
     this._otelActiveSpan = undefined
+    this._isRumDocumentChild = false
   }
 
   [util.inspect.custom] () {

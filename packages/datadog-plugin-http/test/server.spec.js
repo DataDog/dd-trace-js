@@ -456,6 +456,90 @@ describe('Plugin', () => {
         })
       })
 
+      describe('with initial document tracing', () => {
+        const documentHeaders = { 'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate' }
+        const metricsPattern = /traceparent;desc="00-([0-9a-f]{32})-([0-9a-f]{16})-01", dd-trace-time;desc="\d+"/
+        const sharedHeaders = { 'content-type': 'text/html', 'cache-control': 'no-store', 'server-timing': 'app;dur=1' }
+
+        for (const [enabled, tracerConfig] of [[true, { experimental: { rumServerTiming: true } }], [false, {}]]) {
+          describe(`${enabled ? 'enabled' : 'disabled'}`, () => {
+            beforeEach(async () => {
+              await agent.load('http', { client: false }, tracerConfig)
+              http = require(pluginToBeLoaded)
+            })
+
+            beforeEach(done => {
+              const server = new http.Server((req, res) => {
+                if (req.url === '/tuples') {
+                  res.writeHead(200, [['content-type', 'text/html'], ['cache-control', 'no-store']])
+                } else if (req.url === '/no-status-message') {
+                  res.setHeader('content-type', 'text/html')
+                  res.setHeader('cache-control', 'no-store')
+                  res.writeHead(200, undefined, { 'server-timing': 'app;dur=1' })
+                } else {
+                  res.writeHead(200, sharedHeaders)
+                }
+                res.end('<html></html>')
+              })
+              appListener = server.listen(0, 'localhost', () => {
+                port = appListener.address().port
+                done()
+              })
+            })
+
+            it(`${enabled ? 'adds' : 'does not add'} the trace context to HTML documents`, async () => {
+              const [response, traces] = await Promise.all([
+                httpRequest.get(`http://localhost:${port}/`, { headers: documentHeaders }),
+                agent.assertSomeTraces(traces => traces),
+              ])
+              const webRequest = traces[0][0]
+              const header = response.headers['server-timing']
+
+              if (!enabled) {
+                assert.strictEqual(header, 'app;dur=1')
+                assert.strictEqual(webRequest.parent_id, 0n)
+                return
+              }
+
+              const match = metricsPattern.exec(header)
+              assert.ok(match, header)
+              assert.match(header, /^app;dur=1, /)
+              assert.strictEqual(webRequest.trace_id.toString(16).padStart(16, '0'), match[1].slice(16))
+              assert.strictEqual(webRequest.parent_id.toString(16).padStart(16, '0'), match[2])
+              assert.strictEqual(sharedHeaders['server-timing'], 'app;dur=1')
+            })
+
+            if (enabled) {
+              it('does not add the trace context when the request continues an upstream trace', async () => {
+                const [response, traces] = await Promise.all([
+                  httpRequest.get(`http://localhost:${port}/`, {
+                    headers: { ...documentHeaders, 'x-datadog-trace-id': '123', 'x-datadog-parent-id': '456' },
+                  }),
+                  agent.assertSomeTraces(traces => traces),
+                ])
+
+                assert.strictEqual(response.headers['server-timing'], 'app;dur=1')
+                assert.strictEqual(traces[0][0].parent_id, 456n)
+              })
+
+              for (const path of ['/tuples', '/no-status-message']) {
+                it(`adds the trace context to the writeHead headers of ${path}`, async () => {
+                  const [response, traces] = await Promise.all([
+                    httpRequest.get(`http://localhost:${port}${path}`, { headers: documentHeaders }),
+                    agent.assertSomeTraces(traces => traces),
+                  ])
+                  const match = metricsPattern.exec(response.headers['server-timing'])
+
+                  assert.strictEqual(response.status, 200)
+                  assert.ok(match, response.headers['server-timing'])
+                  assert.strictEqual(traces[0][0].parent_id.toString(16).padStart(16, '0'), match[2])
+                })
+              }
+            }
+          })
+        }
+      })
+
       // see https://github.com/DataDog/dd-trace-js/issues/2334
       describe('with hooks configuration', () => {
         beforeEach(() => {

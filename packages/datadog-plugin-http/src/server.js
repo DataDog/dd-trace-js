@@ -82,6 +82,7 @@ class HttpServerPlugin extends ServerPlugin {
     }
 
     if (!context.instrumented) {
+      context.rumServerTiming = this._tracerConfig.rum.DD_TRACE_EXPERIMENTAL_RUM_SERVER_TIMING_ENABLED
       context.res.writeHead = web.wrapWriteHead(context)
       context.instrumented = true
     }

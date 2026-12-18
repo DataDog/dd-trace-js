@@ -252,6 +252,7 @@ describe('Plugin', function () {
           httpResourceRenamingEnabled = false,
           serverFile = 'server',
           httpServerErrorStatuses,
+          env,
         },
         schemaVersion = 'v0',
         defaultToGlobalService = false
@@ -285,6 +286,7 @@ describe('Plugin', function () {
               ...(httpServerErrorStatuses === undefined
                 ? undefined
                 : { DD_TRACE_HTTP_SERVER_ERROR_STATUSES: httpServerErrorStatuses }),
+              ...env,
             },
           })
 
@@ -1363,6 +1365,71 @@ describe('Plugin', function () {
           })
         })
       }
+
+      describe('with initial document tracing', () => {
+        startServer({
+          withConfig: false,
+          standalone: false,
+          env: { DD_TRACE_EXPERIMENTAL_RUM_SERVER_TIMING_ENABLED: 'true' },
+        })
+
+        const SERVER_TIMING = /traceparent;desc="00-([0-9a-f]{32})-([0-9a-f]{16})-01", dd-trace-time;desc="\d+"/
+        const documentHeaders = { 'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate', accept: 'text/html' }
+
+        const urlPattern = pathname =>
+          new RegExp(`${pathname.split('?')[0].replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\?|$)`)
+
+        async function request (pathname, headers) {
+          const [response, spans] = await Promise.all([
+            httpRequest.get(`http://127.0.0.1:${port}${pathname}`, { headers, validateStatus: () => true }),
+            agent.assertSomeTraces(traces => {
+              const spans = traces[0]
+              const webRequest = spans.find(span => span.name === 'web.request')
+              assert.ok(webRequest)
+              assert.match(webRequest.meta['http.url'], urlPattern(pathname))
+              return spans
+            }),
+          ])
+          return { header: response.headers['server-timing'], webRequest: spans.find(s => s.name === 'web.request') }
+        }
+
+        async function assertDocumentTraced (pathname) {
+          const { header, webRequest } = await request(pathname, documentHeaders)
+          const match = SERVER_TIMING.exec(header)
+          assert.ok(match, `expected a Server-Timing trace context, got ${header}`)
+          assert.strictEqual(webRequest.trace_id.toString(16).padStart(16, '0'), match[1].slice(16))
+          assert.strictEqual(webRequest.parent_id.toString(16).padStart(16, '0'), match[2])
+        }
+
+        async function assertNotTraced (pathname, headers = documentHeaders) {
+          const { header, webRequest } = await request(pathname, headers)
+          assert.strictEqual(header, undefined)
+          assert.strictEqual(webRequest.parent_id, 0n)
+        }
+
+        it('links a Pages Router document rendered by getServerSideProps', () =>
+          assertDocumentTraced('/error/not_found'))
+
+        it('links a Pages Router error page', () => assertDocumentTraced('/error/get_server_side_props'))
+
+        it('does not link a statically optimized Pages Router page', () => assertNotTraced('/hello/world'))
+
+        it('does not link API routes', () => assertNotTraced('/api/hello/world'))
+
+        it('does not link requests that are not document navigations', () =>
+          assertNotTraced('/error/not_found', { 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors', accept: '*/*' }))
+
+        if (satisfies(pkg.version, '>=14.0.0')) {
+          it('links a dynamic App Router document', () => assertDocumentTraced('/appDir/hello'))
+        }
+
+        if (satisfies(pkg.version, '>=13.4.0')) {
+          it('does not link a prerendered App Router page a CDN may cache', () => assertNotTraced('/cached'))
+
+          it('does not link React Server Component requests', () =>
+            assertNotTraced('/appDir/hello?_rsc=1', { rsc: '1', 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors' }))
+        }
+      })
 
       describe('with a custom server that forwards raw req.url', () => {
         startServer({ withConfig: false, standalone: false, serverFile: 'server-raw' })

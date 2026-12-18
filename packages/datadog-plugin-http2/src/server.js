@@ -51,6 +51,7 @@ class Http2ServerPlugin extends ServerPlugin {
     // single-listener request, which never adopts.
     if (ctx.adoptable) web.linkContextToStream(req.stream, context)
 
+    context.rumServerTiming = this._tracerConfig.rum.DD_TRACE_EXPERIMENTAL_RUM_SERVER_TIMING_ENABLED
     instrumentWriteHead(context)
 
     return ctx.currentStore
@@ -101,7 +102,7 @@ class Http2ServerPlugin extends ServerPlugin {
 // applies to the compatibility response that exposes it. Runs once per context:
 // the mixed path calls it again from `adopt` once the real response is in place.
 /**
- * @param {{ res: { writeHead?: Function }, instrumented?: boolean }} context
+ * @param {{ res: { writeHead?: Function }, instrumented?: boolean, rumServerTiming?: boolean }} context
  */
 function instrumentWriteHead (context) {
   if (!context.instrumented && typeof context.res.writeHead === 'function') {

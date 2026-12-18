@@ -3114,6 +3114,17 @@
         "default": "false"
       }
     ],
+    "DD_TRACE_EXPERIMENTAL_RUM_SERVER_TIMING_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "configurationNames": [
+          "experimental.rumServerTiming"
+        ],
+        "namespace": "rum",
+        "default": "false"
+      }
+    ],
     "DD_TRACE_EXPERIMENTAL_SPAN_COUNTS": [
       {
         "implementation": "A",

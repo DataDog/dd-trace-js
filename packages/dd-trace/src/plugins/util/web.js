@@ -14,6 +14,8 @@ const legacyStorage = storage('legacy')
 const urlFilter = require('./urlfilter')
 const { createInferredProxySpan, finishInferredProxySpan } = require('./inferred_proxy')
 const { getServerStatusValidator } = require('./status-validator')
+const { addRumServerTiming } = require('./rum-server-timing')
+const { findHeader, getHeaderValue, setHeaderValue } = require('./response-headers')
 const { extractURL, obfuscateQs, getQsObfuscator, calculateHttpEndpoint } = require('./url')
 const {
   HTTP_STATUS_ERROR,
@@ -23,6 +25,8 @@ const {
   otelHttpResourceName,
   setInstrumentationHttpResource,
 } = require('./http-otel-semantics')
+
+/** @typedef {import('./response-headers').ResponseHeaders} ResponseHeaders */
 
 const WEB = types.WEB
 const SERVER = kinds.SERVER
@@ -367,6 +371,11 @@ const web = {
     const writeHead = res.writeHead
 
     return function (statusCode, statusMessage, headers) {
+      if (context.rumServerTiming) {
+        const headerIndex = typeof statusMessage === 'string' || headers != null ? 2 : 1
+        const updatedHeaders = addRumServerTiming(context, statusCode, arguments[headerIndex])
+        if (updatedHeaders) arguments[headerIndex] = updatedHeaders
+      }
       if (req.method === 'OPTIONS' || req.method.toLowerCase() === 'options') {
         const headerIndex = typeof statusMessage === 'string' || headers != null ? 2 : 1
         const updatedHeaders = addAllowHeaders(req, res, arguments[headerIndex])
@@ -447,63 +456,9 @@ function addAllowHeaders (req, res, headers) {
 
   if (allowHeaders.length > 0) {
     const value = uniq(allowHeaders).join(',')
-    if (headers) return setAllowHeaders(headers, allowKey, value)
+    if (headers) return setHeaderValue(headers, allowKey, 'access-control-allow-headers', value)
     res.setHeader('access-control-allow-headers', value)
   }
-}
-
-/** @typedef {import('node:http').OutgoingHttpHeader} HeaderValue */
-/** @typedef {import('node:http').OutgoingHttpHeaders | Array<HeaderValue | [string, HeaderValue]>} ResponseHeaders */
-
-/**
- * @param {ResponseHeaders} headers
- * @param {string} name
- */
-function findHeader (headers, name) {
-  if (!headers) return
-  if (Array.isArray(headers)) {
-    const tuples = Array.isArray(headers[0])
-    for (let i = headers.length - (tuples ? 1 : 2); i >= 0; i -= tuples ? 1 : 2) {
-      const key = tuples ? headers[i][0] : headers[i]
-      if (typeof key === 'string' && key.toLowerCase() === name) return tuples ? i : i + 1
-    }
-  } else {
-    const keys = Object.keys(headers)
-    for (let i = keys.length - 1; i >= 0; i--) {
-      if (keys[i].toLowerCase() === name) return keys[i]
-    }
-  }
-}
-
-/**
- * @param {ResponseHeaders} headers
- * @param {string | number} key
- */
-function getHeaderValue (headers, key) {
-  return Array.isArray(headers) && Array.isArray(headers[0]) ? headers[key][1] : headers[key]
-}
-
-/**
- * @param {ResponseHeaders} headers
- * @param {string | number | undefined} key
- * @param {string} value
- */
-function setAllowHeaders (headers, key, value) {
-  if (Array.isArray(headers)) {
-    const result = []
-    const tuples = Array.isArray(headers[0])
-    // Native writeHead ignores custom array iterators.
-    for (let i = 0; i < headers.length; i++) result.push(headers[i])
-    if (key !== undefined) {
-      result[key] = tuples ? [headers[key][0], value] : value
-    } else if (tuples) {
-      result.push(['access-control-allow-headers', value])
-    } else {
-      result.push('access-control-allow-headers', value)
-    }
-    return result
-  }
-  return { ...headers, [key ?? 'access-control-allow-headers']: value }
 }
 
 function splitHeader (str) {

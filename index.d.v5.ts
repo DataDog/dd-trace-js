@@ -928,6 +928,18 @@ declare namespace tracer {
       enableGetRumData?: boolean
 
       /**
+       * Whether to add the trace context of HTML document responses to a
+       * `Server-Timing` header, so the RUM browser SDK can make the page load
+       * the root of the trace that rendered it. Only responses marked `private`,
+       * `no-store` or `no-cache` are linked, and never requests that continue an
+       * upstream trace or dropped traces.
+       * @default false
+       * @env DD_TRACE_EXPERIMENTAL_RUM_SERVER_TIMING_ENABLED
+       * Programmatic configuration takes precedence over the environment variables listed above.
+       */
+      rumServerTiming?: boolean
+
+      /**
        * Configuration of the IAST. Can be a boolean as an alias to `iast.enabled`.
        * @deprecated Please use the non-experimental `iast` option instead.
        */

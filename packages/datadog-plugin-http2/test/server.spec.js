@@ -291,6 +291,44 @@ describe('Plugin', () => {
         })
       })
 
+      describe('with initial document tracing', () => {
+        beforeEach(async () => {
+          await agent.load('http2', { client: false }, { experimental: { rumServerTiming: true } })
+          http2 = require(pluginToBeLoaded)
+        })
+
+        beforeEach(done => {
+          appListener = http2.createServer((req, res) => {
+            res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' })
+            res.end('<html></html>')
+          }).listen(0, 'localhost', () => {
+            port = appListener.address().port
+            done()
+          })
+        })
+
+        it('adds the trace context to HTML documents served through the compatibility API', async () => {
+          const client = http2.connect(`http://localhost:${port}`)
+          const req = client.request({
+            ':path': '/',
+            ':method': 'GET',
+            'sec-fetch-dest': 'document',
+            'sec-fetch-mode': 'navigate',
+          })
+          const [[headers], traces] = await Promise.all([
+            once(req, 'response'),
+            agent.assertSomeTraces(traces => traces),
+            req.end(),
+          ])
+          req.resume()
+          client.close()
+
+          const match = /traceparent;desc="00-[0-9a-f]{32}-([0-9a-f]{16})-01"/.exec(headers['server-timing'])
+          assert.ok(match, headers['server-timing'])
+          assert.strictEqual(traces[0][0].parent_id.toString(16).padStart(16, '0'), match[1])
+        })
+      })
+
       describe('without configuration', () => {
         beforeEach(() => {
           return agent.load('http2')
