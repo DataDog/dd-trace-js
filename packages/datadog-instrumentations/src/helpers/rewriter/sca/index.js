@@ -6,6 +6,7 @@ const {
   ESM_REWRITE_MARKER,
   appendPublish,
   getDcPolyfillSpecifier,
+  getModuleType,
   getSourceText,
   getVersion,
   inlineSourceMap,
@@ -39,9 +40,9 @@ function rewrite (content, filename, format, target) {
     .filter(({ module }) => satisfies(version, module.versionRange))
   if (configs.length === 0) return content
 
-  const moduleType = format === 'module' ? 'esm' : 'cjs'
-  const isEsm = moduleType === 'esm'
   const source = getSourceText(content)
+  const moduleType = getModuleType(format, source)
+  const isEsm = moduleType === 'esm'
   if (isEsm && source.includes(ESM_REWRITE_MARKER)) return content
   /** @type {{ code: string, map?: string|object }} */
   let rewritten = { code: source }

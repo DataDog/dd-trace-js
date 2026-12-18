@@ -377,6 +377,28 @@ describe('rewriter Runtime SCA targets', () => {
     ])
   })
 
+  it('rewrites as an ES module the ES module that require() loads without a format', function () {
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins
+    if (!process.features.require_module) this.skip()
+
+    const failures = record('dd-trace:sca:rewrite:failed')
+    const entries = record(entryChannel('declared', 'untyped-esm.js'))
+    const esmFilename = join(packageDirectory, 'untyped-esm.js')
+    const rewriter = createRewriter([advisory(['declared', 'missing'], '>=1.0.0', 'untyped-esm.js')])
+    const esmSource = 'export function declared (value) {\n  return value\n}\n'
+
+    const { declared } = load(rewriter.rewrite(esmSource, esmFilename, undefined), esmFilename)
+
+    assert.strictEqual(declared(1), 1)
+    assert.strictEqual(entries.length, 1)
+    assert.deepStrictEqual(failures, [{
+      moduleName: 'test-sca',
+      version: '1.2.3',
+      filePath: 'untyped-esm.js',
+      channelNames: ['untyped-esm.js:missing'],
+    }])
+  })
+
   describe('CVE data', () => {
     const lodashCveData = resolve(__dirname, 'fixtures', 'lodash-cve-data.json')
 
