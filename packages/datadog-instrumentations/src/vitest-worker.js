@@ -110,7 +110,10 @@ let sendEfdSuiteAdmissionMessage
 let isPreciseCoverageUnavailable = false
 let vitestCoverageSnapshot
 const wrappedCoverageWorkerStates = new WeakSet()
-const nonIsolatedCoverageFiles = new Set()
+const wrappedModuleRunners = new WeakSet()
+let activeSuiteImportedModules
+const VIRTUAL_MODULE_PREFIXES = ['\0', 'virtual:', '/@vite/', '/@id/', 'data:', 'node:']
+const WINDOWS_DRIVE_PREFIX_RE = /^\/[A-Za-z]:[\\/]/
 
 /**
  * Sends a command to a Node.js inspector session.
@@ -158,8 +161,32 @@ async function startPreciseCoverage () {
   }
 }
 
+/** @param {string} value */
+function isVirtualOrInternalModule (value) {
+  for (const prefix of VIRTUAL_MODULE_PREFIXES) {
+    if (value.startsWith(prefix)) return true
+  }
+  return false
+}
+
+/** @param {string} value */
+function stripQueryAndHash (value) {
+  const hashIndex = value.indexOf('#')
+  const withoutHash = hashIndex === -1 ? value : value.slice(0, hashIndex)
+  const queryIndex = withoutHash.indexOf('?')
+  return queryIndex === -1 ? withoutHash : withoutHash.slice(0, queryIndex)
+}
+
+/** @param {string} value */
+function stripFsPrefix (value) {
+  if (!value.startsWith('/@fs/')) return value
+
+  const stripped = value.slice(4)
+  return WINDOWS_DRIVE_PREFIX_RE.test(stripped) ? stripped.slice(1) : stripped
+}
+
 function getCoverageFilename (url) {
-  if (!url) return
+  if (typeof url !== 'string' || !url || isVirtualOrInternalModule(url)) return
 
   if (url.startsWith('file://')) {
     try {
@@ -169,7 +196,10 @@ function getCoverageFilename (url) {
     }
   }
 
-  if (path.isAbsolute(url)) return url
+  const normalized = stripFsPrefix(stripQueryAndHash(url))
+  if (!normalized || isVirtualOrInternalModule(normalized)) return
+
+  if (path.isAbsolute(normalized)) return normalized
 }
 
 function isFileInRepository (filename, repositoryRoot) {
@@ -179,6 +209,18 @@ function isFileInRepository (filename, repositoryRoot) {
     !path.isAbsolute(relativeFilename) &&
     !relativeFilename.startsWith(`node_modules${path.sep}`) &&
     !relativeFilename.includes(`${path.sep}node_modules${path.sep}`)
+}
+
+/**
+ * @param {string | undefined} value
+ * @param {string} repositoryRoot
+ */
+function resolveRepositoryFilename (value, repositoryRoot) {
+  const coverageFilename = getCoverageFilename(value)
+  if (!coverageFilename) return
+
+  const filename = realpath(coverageFilename)
+  if (isFileInRepository(filename, repositoryRoot)) return filename
 }
 
 function isV8ScriptCovered (scriptCoverage) {
@@ -191,53 +233,343 @@ function isV8ScriptCovered (scriptCoverage) {
 }
 
 function getCoveredFilesFromV8Result (coverage, repositoryRoot) {
-  const coveredFiles = []
+  const coveredFiles = new Set()
   const scriptCoverageResults = coverage?.result
   if (scriptCoverageResults) {
     for (const scriptCoverage of scriptCoverageResults) {
       if (!isV8ScriptCovered(scriptCoverage)) continue
 
-      const coverageFilename = getCoverageFilename(scriptCoverage.url)
-      if (!coverageFilename) continue
-
-      const filename = realpath(coverageFilename)
-      if (isFileInRepository(filename, repositoryRoot)) {
-        coveredFiles.push(filename)
+      const filename = resolveRepositoryFilename(scriptCoverage.url, repositoryRoot)
+      if (filename) {
+        coveredFiles.add(filename)
       }
     }
   }
-  return coveredFiles
+  return [...coveredFiles]
 }
 
 function getVitestCoverageOptions () {
   return globalThis.__vitest_worker__?.config?.coverage
 }
 
-/**
- * Check whether the current Vitest worker reuses its module cache across test suites.
- *
- */
-function isNonIsolatedRun () {
-  const config = globalThis.__vitest_worker__?.config
+/** @param {object | undefined} [runner] */
+function isNonIsolatedRun (runner) {
+  const config = globalThis.__vitest_worker__?.config || runner?.config
   if (config?.isolate === false) return true
 
   return config?.poolOptions?.[config.pool]?.isolate === false
 }
 
-/**
- * Conservatively include files covered by earlier suites when Vitest reuses its module cache.
- *
- * @param {string[] | undefined} coverageFiles
- * @returns {string[] | undefined}
- */
-function includePreviouslyCoveredFiles (coverageFiles) {
-  if (!coverageFiles || !isNonIsolatedRun()) return coverageFiles
+/** @param {object | undefined} runner */
+function wrapModuleRunnerImport (runner) {
+  const moduleRunner = globalThis.__vitest_worker__?.moduleRunner || runner?.moduleRunner
+  if (!moduleRunner || typeof moduleRunner.import !== 'function' || wrappedModuleRunners.has(moduleRunner)) return
 
-  // TODO: Track module cache hits per suite instead; cumulative coverage can under-skip with isolate:false.
-  for (const filename of coverageFiles) {
-    nonIsolatedCoverageFiles.add(filename)
+  wrappedModuleRunners.add(moduleRunner)
+  try {
+    shimmer.wrap(moduleRunner, 'import', originalImport => function (url) {
+      if (activeSuiteImportedModules && typeof url === 'string' && url) {
+        activeSuiteImportedModules.add(url)
+      }
+      return originalImport.apply(this, arguments)
+    })
+  } catch (error) {
+    log.warn('Could not wrap Vitest moduleRunner.import for TIA coverage: %s', error?.message)
   }
-  return [...nonIsolatedCoverageFiles]
+}
+
+/** @param {string} value */
+function getModuleLookupCandidates (value) {
+  const candidates = new Set()
+  if (typeof value !== 'string' || !value) return candidates
+
+  const addVariants = (candidate) => {
+    if (!candidate) return
+    candidates.add(candidate)
+    if (candidate.includes('\\')) {
+      candidates.add(candidate.replaceAll('\\', '/'))
+    }
+  }
+
+  addVariants(value)
+  addVariants(stripFsPrefix(stripQueryAndHash(value)))
+
+  const coverageFilename = getCoverageFilename(value)
+  if (coverageFilename) {
+    addVariants(coverageFilename)
+    addVariants(realpath(coverageFilename))
+  }
+
+  return candidates
+}
+
+/**
+ * @param {object | undefined} config
+ * @param {string} repositoryRoot
+ */
+function getSetupFilePaths (config, repositoryRoot) {
+  const setupFiles = config?.setupFiles
+  if (!setupFiles) return []
+
+  const rawSetupFiles = Array.isArray(setupFiles) ? setupFiles : [setupFiles]
+  const rootDir = typeof config?.root === 'string' && config.root ? config.root : repositoryRoot
+  const resolved = []
+  for (const setupFile of rawSetupFiles) {
+    if (typeof setupFile !== 'string' || !setupFile) continue
+    resolved.push(path.isAbsolute(setupFile) ? setupFile : path.resolve(rootDir, setupFile))
+  }
+  return resolved
+}
+
+/**
+ * @param {object} evaluatedModules
+ * @param {string} key
+ */
+function lookupEvaluatedModuleNodes (evaluatedModules, key) {
+  const nodes = new Set()
+  const addNode = (node) => {
+    if (node && typeof node === 'object') nodes.add(node)
+  }
+
+  for (const candidate of getModuleLookupCandidates(key)) {
+    const byFile = typeof evaluatedModules.getModulesByFile === 'function'
+      ? evaluatedModules.getModulesByFile(candidate)
+      : evaluatedModules.fileToModulesMap?.get?.(candidate)
+    if (byFile) {
+      for (const node of byFile) addNode(node)
+    }
+
+    const byId = typeof evaluatedModules.getModuleById === 'function'
+      ? evaluatedModules.getModuleById(candidate)
+      : evaluatedModules.idToModuleMap?.get?.(candidate)
+    addNode(byId)
+
+    const byUrl = typeof evaluatedModules.getModuleByUrl === 'function'
+      ? evaluatedModules.getModuleByUrl(candidate)
+      : evaluatedModules.urlToIdModuleMap?.get?.(candidate)
+    addNode(byUrl)
+  }
+
+  return nodes
+}
+
+/** @param {object} node */
+function isMockedOrUnevaluatedNode (node) {
+  return node.evaluated === false ||
+    Boolean(node.meta?.mockedModule) ||
+    (typeof node.id === 'string' && node.id.startsWith('mock:'))
+}
+
+/**
+ * @param {object} node
+ * @param {string} repositoryRoot
+ */
+function getEvaluatedNodeFilename (node, repositoryRoot) {
+  const rawCandidates = [
+    node.meta?.file === null ? undefined : node.meta?.file,
+    node.file,
+    node.meta?.externalize,
+    node.id,
+  ]
+  for (const candidate of rawCandidates) {
+    const filename = resolveRepositoryFilename(candidate, repositoryRoot)
+    if (filename) return filename
+  }
+}
+
+/**
+ * @param {object} evaluatedModules
+ * @param {Iterable<string>} seedKeys
+ * @param {string} repositoryRoot
+ * @param {Set<string>} coveredFiles
+ */
+function collectFromEvaluatedModules (evaluatedModules, seedKeys, repositoryRoot, coveredFiles) {
+  const visitedNodes = new Set()
+  const visitedKeys = new Set()
+  const queue = []
+
+  const enqueueKey = (key) => {
+    if (typeof key !== 'string' || !key || visitedKeys.has(key)) return
+    visitedKeys.add(key)
+    for (const node of lookupEvaluatedModuleNodes(evaluatedModules, key)) {
+      if (!visitedNodes.has(node)) {
+        visitedNodes.add(node)
+        queue.push(node)
+      }
+    }
+  }
+
+  for (const seed of seedKeys) {
+    enqueueKey(seed)
+  }
+
+  let index = 0
+  while (index < queue.length) {
+    const node = queue[index++]
+    if (isMockedOrUnevaluatedNode(node)) continue
+
+    const filename = getEvaluatedNodeFilename(node, repositoryRoot)
+    if (filename) {
+      coveredFiles.add(filename)
+    }
+
+    if (node.imports && typeof node.imports[Symbol.iterator] === 'function') {
+      for (const importedKey of node.imports) {
+        enqueueKey(importedKey)
+      }
+    }
+  }
+}
+
+/**
+ * Reads an entry from vite-node ModuleCacheMap without triggering its mutating get() on cache misses.
+ *
+ * @param {Map<string, object> | object} moduleCache
+ * @param {string} key
+ */
+function readModuleCacheEntry (moduleCache, key) {
+  if (moduleCache instanceof Map) {
+    return Map.prototype.get.call(moduleCache, key)
+  }
+  if (typeof moduleCache.has === 'function' && typeof moduleCache.get === 'function') {
+    return moduleCache.has(key) ? moduleCache.get(key) : undefined
+  }
+}
+
+/**
+ * @param {Map<string, object> | object} moduleCache
+ * @param {string} key
+ */
+function lookupModuleCacheEntry (moduleCache, key) {
+  const candidates = new Set()
+  for (const candidate of getModuleLookupCandidates(key)) {
+    candidates.add(candidate)
+    if (typeof moduleCache.normalizePath === 'function') {
+      const normalized = moduleCache.normalizePath(candidate)
+      if (typeof normalized === 'string' && normalized) {
+        candidates.add(normalized)
+      }
+    }
+  }
+
+  for (const candidate of candidates) {
+    const entry = readModuleCacheEntry(moduleCache, candidate)
+    if (entry && typeof entry === 'object') {
+      return { key: candidate, entry }
+    }
+  }
+}
+
+/** @param {object} entry */
+function isMockedOrUnevaluatedCacheEntry (entry) {
+  if (entry.evaluated === false || entry.meta?.mockedModule) return true
+
+  return entry.evaluated !== true &&
+    entry.exports === undefined &&
+    entry.promise === undefined &&
+    entry.code === undefined &&
+    !(entry.imports?.size > 0)
+}
+
+/**
+ * @param {Map<string, object> | object} moduleCache
+ * @param {Iterable<string>} seedKeys
+ * @param {string} repositoryRoot
+ * @param {Set<string>} coveredFiles
+ */
+function collectFromModuleCache (moduleCache, seedKeys, repositoryRoot, coveredFiles) {
+  const visitedEntries = new Set()
+  const visitedKeys = new Set()
+  const queue = []
+
+  const enqueueKey = (key) => {
+    if (typeof key !== 'string' || !key || visitedKeys.has(key)) return
+    visitedKeys.add(key)
+
+    const match = lookupModuleCacheEntry(moduleCache, key)
+    if (!match || visitedEntries.has(match.entry)) return
+
+    visitedEntries.add(match.entry)
+    queue.push(match)
+  }
+
+  for (const seed of seedKeys) {
+    enqueueKey(seed)
+  }
+
+  let index = 0
+  while (index < queue.length) {
+    const { key, entry } = queue[index++]
+    if (key.startsWith('mock:') || isMockedOrUnevaluatedCacheEntry(entry)) continue
+
+    const rawCandidates = [entry.meta?.file, entry.externalize, entry.meta?.externalize, key]
+    for (const candidate of rawCandidates) {
+      const filename = resolveRepositoryFilename(candidate, repositoryRoot)
+      if (filename) {
+        coveredFiles.add(filename)
+        break
+      }
+    }
+
+    if (entry.imports && typeof entry.imports[Symbol.iterator] === 'function') {
+      for (const importedKey of entry.imports) {
+        enqueueKey(importedKey)
+      }
+    }
+  }
+}
+
+/**
+ * @param {string[] | undefined} coverageFiles
+ * @param {string | undefined} testSuiteAbsolutePath
+ * @param {string} repositoryRoot
+ * @param {object | undefined} runner
+ * @param {Set<string> | undefined} suiteImportedModules
+ */
+function getNonIsolatedCoverageFiles (
+  coverageFiles,
+  testSuiteAbsolutePath,
+  repositoryRoot,
+  runner,
+  suiteImportedModules
+) {
+  if (!coverageFiles || !isNonIsolatedRun(runner)) return coverageFiles
+
+  const mergedFiles = new Set(coverageFiles)
+  try {
+    const workerState = globalThis.__vitest_worker__
+    const config = workerState?.config || runner?.config
+    const seedKeys = new Set()
+
+    if (typeof testSuiteAbsolutePath === 'string' && testSuiteAbsolutePath) {
+      seedKeys.add(testSuiteAbsolutePath)
+    }
+
+    for (const setupFile of getSetupFilePaths(config, repositoryRoot)) {
+      seedKeys.add(setupFile)
+    }
+
+    if (suiteImportedModules) {
+      for (const importedUrl of suiteImportedModules) {
+        seedKeys.add(importedUrl)
+      }
+    }
+
+    const evaluatedModules = workerState?.evaluatedModules ||
+      workerState?.moduleRunner?.evaluatedModules ||
+      runner?.moduleRunner?.evaluatedModules
+    const moduleCache = workerState?.moduleCache || runner?.moduleCache
+
+    if (evaluatedModules) {
+      collectFromEvaluatedModules(evaluatedModules, seedKeys, repositoryRoot, mergedFiles)
+    } else if (moduleCache) {
+      collectFromModuleCache(moduleCache, seedKeys, repositoryRoot, mergedFiles)
+    }
+  } catch (error) {
+    log.warn('Could not collect Vitest non-isolated module dependencies: %s', error?.message)
+  }
+
+  return [...mergedFiles]
 }
 
 function usesVitestV8CoverageSnapshot (coverageOptions) {
@@ -1131,8 +1463,21 @@ function getStartTestsWrapper (frameworkVersion) {
       isUnskippable: providedContext.unskippableSuites?.[testSuite] === true,
       isForcedToRun: providedContext.forcedToRunSuites?.[testSuite] === true,
     }
+    let suiteImportedModules
+    const previousSuiteImportedModules = activeSuiteImportedModules
+    if (providedContext.isCodeCoverageEnabled && isNonIsolatedRun(runner)) {
+      wrapModuleRunnerImport(runner)
+      suiteImportedModules = new Set()
+      activeSuiteImportedModules = suiteImportedModules
+    }
+
     testSuiteStartCh.runStores(testSuiteCtx, () => {})
-    const startTestsResponse = await startTests.apply(this, arguments)
+    let startTestsResponse
+    try {
+      startTestsResponse = await startTests.apply(this, arguments)
+    } finally {
+      activeSuiteImportedModules = previousSuiteImportedModules
+    }
 
     const testTasks = getTypeTasks(startTestsResponse[0].tasks)
     const testEventPromises = []
@@ -1294,7 +1639,13 @@ function getStartTestsWrapper (frameworkVersion) {
       const currentCoverageFiles = shouldUseVitestCoverage
         ? getVitestCoverageFiles(repositoryRoot)
         : await getPreciseCoverageFiles(repositoryRoot)
-      coverageFiles = includePreviouslyCoveredFiles(currentCoverageFiles)
+      coverageFiles = getNonIsolatedCoverageFiles(
+        currentCoverageFiles,
+        testSuiteAbsolutePath,
+        repositoryRoot,
+        runner,
+        suiteImportedModules
+      )
     }
 
     await getChannelPromise(testSuiteFinishCh, {

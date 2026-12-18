@@ -899,7 +899,24 @@ versions.forEach((version) => {
         })
       }
 
-      for (const { description, coverageProvider, env, expectCumulative, newerVitestOnly, poolOptions } of [
+      const sharedFirstSuite = 'ci-visibility/vitest-tests/tia-shared-first.mjs'
+      const sharedSecondSuite = 'ci-visibility/vitest-tests/tia-shared-second.mjs'
+      const sharedConstant = 'ci-visibility/vitest-tests/tia-shared-constant.mjs'
+      const sharedConstantDep = 'ci-visibility/vitest-tests/tia-shared-constant-dep.mjs'
+      const expectedSharedFirstCoverage = [
+        sharedFirstSuite,
+        'ci-visibility/vitest-tests/sum.mjs',
+        sharedConstant,
+        sharedConstantDep,
+      ].sort()
+      const expectedSharedSecondCoverage = [
+        sharedSecondSuite,
+        'ci-visibility/vitest-tests/bad-sum.mjs',
+        sharedConstant,
+        sharedConstantDep,
+      ].sort()
+
+      for (const { description, coverageProvider, env, newerVitestOnly, poolOptions } of [
         {
           description: 'without a coverage dependency',
           env: { NO_ISOLATE: 'true' },
@@ -927,7 +944,6 @@ versions.forEach((version) => {
             PROJECT_NO_ISOLATE: 'true',
             PROJECT_POOL_CONFIG: 'forks',
           },
-          expectCumulative: version === 'latest',
           newerVitestOnly: true,
         },
         {
@@ -949,37 +965,28 @@ versions.forEach((version) => {
             PROJECT_POOL_CONFIG: 'forks',
             PROJECT_POOL_NO_ISOLATE: 'true',
           },
-          expectCumulative: false,
           newerVitestOnly: true,
           poolOptions: true,
         },
       ]) {
-        const cumulativeCoverageIt =
+        const nonIsolatedCoverageIt =
           (newerVitestOnly && version === '1.6.0') || (poolOptions && version === 'latest')
             ? it.skip
             : it
-        cumulativeCoverageIt(`reports conservative coverage for cached modules ${description}`, async () => {
-          const sharedFirstSuite = 'ci-visibility/vitest-tests/tia-shared-first.mjs'
-          const sharedSecondSuite = 'ci-visibility/vitest-tests/tia-shared-second.mjs'
-          const sharedSource = 'ci-visibility/vitest-tests/sum.mjs'
-
+        nonIsolatedCoverageIt(`reports scoped per-suite coverage for cached modules ${description}`, async () => {
           await runTiaTests((payloads) => {
             const { coverageBySuite } = getTiaPayloads(payloads)
-            const firstCoverage = coverageBySuite.get(sharedFirstSuite)
-            const secondCoverage = coverageBySuite.get(sharedSecondSuite)
 
-            assert.ok(firstCoverage, testOutput)
-            assert.ok(secondCoverage, testOutput)
-            assert.ok(firstCoverage.includes(sharedSource), testOutput)
-            assert.ok(secondCoverage.includes(sharedSource), testOutput)
-            if (expectCumulative !== false) {
-              assert.ok(
-                [firstCoverage, secondCoverage].some(coverage =>
-                  coverage.includes(sharedFirstSuite) && coverage.includes(sharedSecondSuite)
-                ),
-                testOutput
-              )
-            }
+            assert.deepStrictEqual(
+              coverageBySuite.get(sharedFirstSuite),
+              expectedSharedFirstCoverage,
+              testOutput
+            )
+            assert.deepStrictEqual(
+              coverageBySuite.get(sharedSecondSuite),
+              expectedSharedSecondCoverage,
+              testOutput
+            )
           }, {
             command: './node_modules/.bin/vitest run --maxWorkers=1 --no-file-parallelism',
             coverageProvider,
@@ -992,6 +999,80 @@ versions.forEach((version) => {
           assert.strictEqual(childProcess.exitCode, 0, testOutput)
         })
       }
+
+      it('reports identical per-suite coverage regardless of execution order with isolation disabled', async () => {
+        const runInOrder = async (order) => {
+          testOutput = ''
+          let result
+          await runTiaTests((payloads) => {
+            const { testSuiteEvents, coverageBySuite } = getTiaPayloads(payloads)
+            const executedOrder = [...testSuiteEvents]
+              .sort((a, b) => (a.content.start < b.content.start ? -1 : a.content.start > b.content.start ? 1 : 0))
+              .map(({ content }) => content.meta[TEST_SUITE])
+            result = { executedOrder, coverageBySuite }
+          }, {
+            command: './node_modules/.bin/vitest run --maxWorkers=1 --no-file-parallelism',
+            env: {
+              CUSTOM_SEQUENCER: '1',
+              CUSTOM_SEQUENCER_ORDER: order,
+              NO_ISOLATE: 'true',
+              TEST_DIR: 'ci-visibility/vitest-tests/tia-shared-{first,second}.mjs',
+            },
+          })
+          assert.strictEqual(childProcess.exitCode, 0, testOutput)
+          return result
+        }
+
+        const forwardRun = await runInOrder('forward')
+        const reverseRun = await runInOrder('reverse')
+
+        assert.deepStrictEqual(forwardRun.executedOrder, [...reverseRun.executedOrder].reverse())
+        assert.deepStrictEqual(
+          forwardRun.coverageBySuite.get(sharedFirstSuite),
+          expectedSharedFirstCoverage
+        )
+        assert.deepStrictEqual(
+          reverseRun.coverageBySuite.get(sharedFirstSuite),
+          expectedSharedFirstCoverage
+        )
+        assert.deepStrictEqual(
+          forwardRun.coverageBySuite.get(sharedSecondSuite),
+          expectedSharedSecondCoverage
+        )
+        assert.deepStrictEqual(
+          reverseRun.coverageBySuite.get(sharedSecondSuite),
+          expectedSharedSecondCoverage
+        )
+      })
+
+      it('retains setup file dependencies across sequential suites with isolation disabled', async () => {
+        const setupFile = 'ci-visibility/vitest-tests/tia-setup.mjs'
+        const setupSource = 'ci-visibility/vitest-tests/tia-setup-source.mjs'
+
+        await runTiaTests((payloads) => {
+          const { coverageBySuite } = getTiaPayloads(payloads)
+
+          assert.deepStrictEqual(
+            coverageBySuite.get(sharedFirstSuite),
+            [...expectedSharedFirstCoverage, setupFile, setupSource].sort(),
+            testOutput
+          )
+          assert.deepStrictEqual(
+            coverageBySuite.get(sharedSecondSuite),
+            [...expectedSharedSecondCoverage, setupFile, setupSource].sort(),
+            testOutput
+          )
+        }, {
+          command: './node_modules/.bin/vitest run --maxWorkers=1 --no-file-parallelism',
+          env: {
+            NO_ISOLATE: 'true',
+            TEST_DIR: 'ci-visibility/vitest-tests/tia-shared-{first,second}.mjs',
+            VITEST_SETUP_FILE: setupFile,
+          },
+        })
+
+        assert.strictEqual(childProcess.exitCode, 0, testOutput)
+      })
 
       it('resets per-suite coverage when suites reuse one worker', async () => {
         await runTiaTests((payloads) => {

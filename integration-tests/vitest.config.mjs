@@ -13,7 +13,8 @@ class CustomSequencer extends BaseSequencer {
       // eslint-disable-next-line no-console
       console.log(process.env.CUSTOM_SEQUENCER_MARKER)
     }
-    return super.sort(files)
+    const sorted = await super.sort(files)
+    return process.env.CUSTOM_SEQUENCER_ORDER === 'reverse' ? [...sorted].reverse() : sorted
   }
 }
 
