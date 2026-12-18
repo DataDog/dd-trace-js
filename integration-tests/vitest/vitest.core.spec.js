@@ -1891,8 +1891,10 @@ for (const version of ['4.1.10', 'latest']) {
 
     for (const pool of ['forks', 'threads']) {
       for (const feature of ['atr', 'efd', 'atf']) {
-        for (const passAttempt of [2, 3]) {
-          const title = `reports each ${feature} attempt once when attempt ${passAttempt} passes with jsdom and ${pool}`
+        for (const targetAttempt of [2, 3]) {
+          const outcome = feature === 'atf' ? 'fails' : 'passes'
+          const title = `reports each ${feature} attempt once when attempt ${targetAttempt} ${outcome} ` +
+            `with jsdom and ${pool}`
           it(title, async () => {
             receiver.setSettings({
               itr_enabled: false,
@@ -1919,7 +1921,9 @@ for (const version of ['4.1.10', 'latest']) {
                 ...getCiVisAgentlessConfig(receiver.port),
                 NODE_OPTIONS: '--import dd-trace/register.js -r dd-trace/ci/init',
                 TEST_DIR: 'ci-visibility/vitest-tests/efd-retries.mjs',
-                EFD_PASS_ATTEMPT: String(passAttempt),
+                ...(feature === 'atf'
+                  ? { EFD_FAIL_ATTEMPT: String(targetAttempt) }
+                  : { EFD_PASS_ATTEMPT: String(targetAttempt) }),
                 POOL_CONFIG: pool,
                 VITEST_SETUP_FILE: 'ci-visibility/vitest-tests/runner-reuse-setup.mjs',
               },
@@ -1934,9 +1938,12 @@ for (const version of ['4.1.10', 'latest']) {
                 const tests = events
                   .filter(event => event.type === 'test').map(event => event.content)
                   .sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : 0)
-                const attempts = feature === 'atr' ? passAttempt : 3
+                const attempts = feature === 'efd' ? 3 : targetAttempt
                 const expected = Array.from({ length: attempts }, (_, index) => {
-                  return index + 1 === passAttempt ? 'pass' : 'fail'
+                  if (feature === 'atf') {
+                    return index + 1 === targetAttempt ? 'fail' : 'pass'
+                  }
+                  return index + 1 === targetAttempt ? 'pass' : 'fail'
                 })
                 assert.deepStrictEqual(tests.map(test => test.meta[TEST_STATUS]), expected, output)
                 assert.strictEqual(tests.at(-1).meta[TEST_FINAL_STATUS], feature === 'atf' ? 'fail' : 'pass')
@@ -1951,7 +1958,7 @@ for (const version of ['4.1.10', 'latest']) {
                 const suite = suites[0].content
                 assert.strictEqual(suite.meta[TEST_STATUS], feature === 'atf' ? 'fail' : 'pass')
                 if (feature === 'atf') {
-                  const failedAttempt = passAttempt === 3 ? tests[0] : tests.at(-1)
+                  const failedAttempt = tests.at(-1)
                   for (const field of [ERROR_TYPE, ERROR_MESSAGE, ERROR_STACK]) {
                     assert.ok(failedAttempt.meta[field], output)
                     assert.strictEqual(suite.meta[field], failedAttempt.meta[field], output)

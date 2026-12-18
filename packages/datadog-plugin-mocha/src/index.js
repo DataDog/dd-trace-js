@@ -1422,7 +1422,7 @@ class MochaPlugin extends CiPlugin {
 
     const hasManagedRetry = testStatus !== 'skip' && test.attempt < test.retryCount
     test.willRetry = hasManagedRetry && (
-      test.isAttemptToFix ||
+      (test.isAttemptToFix && testStatus === 'pass') ||
       test.isEarlyFlakeDetection ||
       (test.isAtr && testStatus === 'fail' && !test.hasFinalHookFailure)
     )
@@ -1619,9 +1619,10 @@ class MochaPlugin extends CiPlugin {
     if (!test.isEarlyFlakeDetection || status !== 'skip') {
       test.statuses.push(status)
     }
-    const hasFailedAllRetries = test.attempt > 0 &&
-      (test.isAttemptToFix || test.isAtr || test.isEarlyFlakeDetection) &&
-      test.statuses.every(testStatus => testStatus === 'fail')
+    const hasFailedAllRetries = (
+      (test.isAttemptToFix && test.retryCount > 0) ||
+      (test.attempt > 0 && (test.isAtr || test.isEarlyFlakeDetection))
+    ) && test.statuses.every(testStatus => testStatus === 'fail')
     const isSkipped = status === 'skip'
     const attemptToFixPassed = !isSkipped && test.isAttemptToFix &&
       test.statuses.every(testStatus => testStatus === 'pass')
