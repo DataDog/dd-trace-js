@@ -14,6 +14,21 @@ function applyFilter (filter, uri) {
   return filter === uri
 }
 
+/**
+ * @param {unknown} filter
+ */
+function normalizeRegExpFilter (filter) {
+  if (filter instanceof RegExp && (filter.global || filter.sticky)) {
+    return new RegExp(filter.source, filter.flags.replaceAll(/[gy]/g, ''))
+  }
+
+  if (Array.isArray(filter)) {
+    return filter.map(normalizeRegExpFilter)
+  }
+
+  return filter
+}
+
 const urlFilter = {
   getFilter (config) {
     if (typeof config.filter === 'function') {
@@ -22,8 +37,8 @@ const urlFilter = {
       log.error('Expected `filter` to be a function. Overriding filter property to default.')
     }
 
-    const allowlist = config.allowlist || config.whitelist || /.*/
-    const blocklist = config.blocklist || config.blacklist || []
+    const allowlist = normalizeRegExpFilter(config.allowlist || config.whitelist || /.*/)
+    const blocklist = normalizeRegExpFilter(config.blocklist || config.blacklist || [])
 
     return uri => applyFilter(allowlist, uri) && !applyFilter(blocklist, uri)
   },
