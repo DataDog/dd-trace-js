@@ -20,6 +20,7 @@ const identifierPattern = /^[$A-Z_a-z][$\w]*$/
 
 module.exports = {
   awaitContextCallback,
+  configureDataloaderFastPath,
   configureGraphqlJitCompileObject,
   configureGraphqlJitDeferredField,
   configureGraphqlJitExecute,
@@ -161,7 +162,7 @@ function configureGraphqlRootExecution (_state, node, _parent, ancestry) {
   resolver.right = fallback.expression
   assert(insertBeforeStatement(program, statement, [symbol]))
   context.properties.push(...bindings.expression.properties)
-  configureGraphqlTraceFastPath(
+  configureTraceFastPath(
     node, program, statement, '__apm$original_executeRootSelectionSet', 'configureGraphqlRootExecution'
   )
   const active = queryOne(node, 'CallExpression[callee.property.name="runStores"] > ArrowFunctionExpression')
@@ -616,6 +617,65 @@ function queryOne (root, selector) {
 
 /**
  * @param {object} _state
+ * @param {import('estree').FunctionExpression} node
+ * @param {import('estree').Node} _parent
+ * @param {import('estree').Node[]} ancestry
+ */
+function configureDataloaderFastPath (_state, node, _parent, ancestry) {
+  const statement = ancestry.find(ancestor => ancestor.type === 'ExpressionStatement')
+  const block = ancestry.find(ancestor => ancestor.type === 'BlockStatement' && ancestor.body.includes(statement))
+  assert(block, 'configureDataloaderFastPath: expected a block containing the prototype assignments')
+
+  const loadMany = queryOne(
+    block,
+    'AssignmentExpression[left.object.name="_proto"][left.property.name="loadMany"] > FunctionExpression'
+  )
+  const tracedLoadMany = queryOne(
+    loadMany,
+    'CallExpression[callee.property.name="runStores"] CallExpression[callee.name="__apm$traced"]'
+  )
+
+  const promiseAll = queryOne(
+    loadMany,
+    'ReturnStatement:has(> CallExpression[callee.object.name="Promise"][callee.property.name="all"])'
+  )
+  const empty = parse('__apm$emptyLoadMany = DD_PROMISES.length === 0').body[0].expression
+  replaceIdentifier(empty, 'DD_PROMISES', promiseAll.argument.arguments[0])
+  promiseAll.argument = { type: 'SequenceExpression', expressions: [empty, promiseAll.argument] }
+  loadMany.body.body.unshift(parse('let __apm$emptyLoadMany').body[0])
+
+  const nativePromise = queryOne(loadMany, 'IfStatement[test.left.operator="instanceof"]' +
+    '[test.right.left.property.name="constructor"]')
+  const test = parse('!__apm$emptyLoadMany && DD_NATIVE_PROMISE').body[0].expression
+  test.right = nativePromise.test
+  nativePromise.test = test
+
+  const traced = queryOne(loadMany, 'VariableDeclarator[id.name="__apm$traced"] > ArrowFunctionExpression')
+  traced.params.push({ type: 'Identifier', name: '__apm$suppressLoadSpan' })
+  tracedLoadMany.arguments.push({ type: 'Literal', value: true })
+
+  configureTraceFastPath(node, block, statement, '__apm$originalLoad', 'configureDataloaderFastPath')
+  const scope = parse(`
+    const __apm$instrumentedLoad = _proto.load
+    function __apm$loadForLoadMany (loader, load, key) {
+      if (load === __apm$instrumentedLoad) return __apm$originalLoad.call(loader, key)
+      return Reflect.apply(load, loader, [key])
+    }
+  `).body
+  block.body.splice(block.body.indexOf(statement) + 1, 0, ...scope)
+
+  const receiver = queryOne(traced, 'MemberExpression[object.type="CallExpression"]' +
+    '[object.callee.object.type="ThisExpression"][object.callee.property.name="load"]')
+  const load = receiver.object
+  const replacement = parse('__apm$suppressLoadSpan ? __apm$loadForLoadMany(this, this.load, DD_KEY) : DD_LOAD')
+    .body[0].expression
+  replacement.consequent.arguments[2] = load.arguments[0]
+  replacement.alternate = load
+  receiver.object = replacement
+}
+
+/**
+ * @param {object} _state
  * @param {import('estree').FunctionDeclaration} node
  * @param {import('estree').Node} parent
  * @param {import('estree').Node[]} ancestry
@@ -636,7 +696,7 @@ function configureGraphqlFastPath (_state, node, parent, ancestry) {
     0,
     'configureGraphqlFastPath: original function binding already exists'
   )
-  configureGraphqlTraceFastPath(
+  configureTraceFastPath(
     node,
     insertionRoot,
     insertionTarget,
@@ -652,7 +712,7 @@ function configureGraphqlFastPath (_state, node, parent, ancestry) {
  * @param {string} originalName
  * @param {string} transformName
  */
-function configureGraphqlTraceFastPath (node, insertionRoot, insertionTarget, originalName, transformName) {
+function configureTraceFastPath (node, insertionRoot, insertionTarget, originalName, transformName) {
   const tracedDeclaration = queryOne(
     node,
     'VariableDeclaration:has(VariableDeclarator[id.name="__apm$traced"])'
@@ -698,6 +758,7 @@ function configureGraphqlTraceFastPath (node, insertionRoot, insertionTarget, or
   statements.splice(subscriberGuardIndex, 1)
   statements.splice(statements.indexOf(tracedDeclaration), 1)
   statements.unshift(subscriberGuard)
+  return subscriberGuard
 }
 
 /**
@@ -748,7 +809,7 @@ function configureGraphqlJitExecute (_state, node, _parent, ancestry) {
     insertBeforeStatement(createBoundQuery.body, retDeclaration, bindings),
     'configureGraphqlJitExecute: could not insert query bindings'
   )
-  configureGraphqlTraceFastPath(
+  configureTraceFastPath(
     node,
     createBoundQuery.body,
     retDeclaration,
