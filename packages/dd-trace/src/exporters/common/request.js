@@ -271,26 +271,14 @@ function request (data, options, callback) {
       const client = connectionOptions.bypassInterceptors
         ? getHttpClient(connectionOptions.protocol)
         : (connectionOptions.protocol === 'https:' ? https : http)
-      let responseReceived = false
-      let abortedOnTimeout = false
-      const req = client.request(connectionOptions, (res) => {
-        responseReceived = true
-        clearImmediate(timeoutImmediate)
-        onResponse(res, complete, handleError)
-      })
+      const req = client.request(connectionOptions, (res) => onResponse(res, complete, handleError))
 
-      req.once('close', () => {
-        finalize()
-        if (abortedOnTimeout && !settled && !responseReceived) {
-          handleError(Object.assign(new Error('Request timed out'), { code: 'ETIMEDOUT' }))
-        }
-      })
+      req.once('close', finalize)
       if (!connectionOptions.deferTimeoutAbort) req.once('timeout', finalize)
       req.once('error', handleError)
 
       const abortRequest = () => {
-        if (settled || responseReceived) return
-        abortedOnTimeout = true
+        if (settled) return
         try {
           if (typeof req.abort === 'function') {
             req.abort()
@@ -303,7 +291,6 @@ function request (data, options, callback) {
       }
 
       req.setTimeout(timeout, () => {
-        if (settled || responseReceived) return
         if (!connectionOptions.deferTimeoutAbort) {
           abortRequest()
           return

@@ -30,6 +30,7 @@ const { getHttpClient } = require('../../../src/exporters/common/http-clients')
 const { defaults } = require('../../../src/config/defaults')
 const ciVisibilityLog = require('../../../src/log')
 const telemetry = require('../../../src/telemetry')
+const telemetryRequest = require('../../../src/ci-visibility/exporters/telemetry-request')
 const { incrementCountMetric: actualIncrementCountMetric } = require('../../../src/ci-visibility/telemetry')
 const { sendGitMetadata: actualSendGitMetadataRequest } =
   require('../../../src/ci-visibility/exporters/git/git_metadata')
@@ -1556,7 +1557,8 @@ describe('CI Visibility Exporter', () => {
         it(`flushes telemetry after ${trigger} data flush completes with ${outcome}`, () => {
           const clock = sinon.useFakeTimers()
           let completeTelemetry
-          const flushTelemetry = sinon.stub(telemetry, 'flush').callsFake(cb => {
+          const flushTelemetry = sinon.stub(telemetry, 'flush')
+          const waitForTelemetry = sinon.stub(telemetryRequest, 'waitForPendingRequests').callsFake(cb => {
             completeTelemetry = cb
           })
           const logError = sinon.stub(ciVisibilityLog, 'error')
@@ -1573,12 +1575,15 @@ describe('CI Visibility Exporter', () => {
             if (trigger === 'beforeExit') beforeExitHandler()
             else exporter.flush(onDone)
             sinon.assert.notCalled(flushTelemetry)
+            sinon.assert.notCalled(waitForTelemetry)
 
             const error = outcome === 'error' ? new Error('Upload failed') : undefined
             if (outcome === 'timeout') clock.tick(FINAL_FLUSH_TIMEOUT + FINAL_FLUSH_FALLBACK_DELAY)
             else completeWriter(error)
 
-            sinon.assert.calledOnce(flushTelemetry)
+            sinon.assert.calledOnceWithExactly(flushTelemetry)
+            sinon.assert.calledOnce(waitForTelemetry)
+            sinon.assert.callOrder(flushTelemetry, waitForTelemetry)
             assert.strictEqual(typeof completeTelemetry, 'function')
             if (trigger === 'final flush') sinon.assert.notCalled(onDone)
 
@@ -1594,7 +1599,7 @@ describe('CI Visibility Exporter', () => {
               sinon.assert.notCalled(logError)
             } else {
               sinon.assert.calledOnce(logError)
-              sinon.assert.callOrder(logError, flushTelemetry)
+              sinon.assert.callOrder(logError, flushTelemetry, waitForTelemetry)
               if (outcome === 'error') assert.strictEqual(logError.firstCall.args[1], error)
               else assert.strictEqual(logError.firstCall.args[1].code, 'ERR_DD_TEST_OPTIMIZATION_FLUSH_TIMEOUT')
             }
@@ -1609,6 +1614,7 @@ describe('CI Visibility Exporter', () => {
     it('bounds waiting for telemetry flush so a stalled telemetry endpoint cannot hang shutdown', () => {
       const clock = sinon.useFakeTimers()
       const flushTelemetry = sinon.stub(telemetry, 'flush')
+      const waitForTelemetry = sinon.stub(telemetryRequest, 'waitForPendingRequests')
       try {
         const exporter = new CiVisibilityExporter({ url })
         exporter._isInitialized = true
@@ -1616,7 +1622,8 @@ describe('CI Visibility Exporter', () => {
         const onDone = sinon.spy()
 
         exporter.flush(onDone)
-        sinon.assert.calledOnce(flushTelemetry)
+        sinon.assert.calledOnceWithExactly(flushTelemetry)
+        sinon.assert.calledOnce(waitForTelemetry)
         sinon.assert.notCalled(onDone)
 
         clock.tick(TELEMETRY_FLUSH_TIMEOUT - 1)
@@ -1632,6 +1639,7 @@ describe('CI Visibility Exporter', () => {
     it('completes final flush if telemetry flush throws synchronously', () => {
       const telemetryError = new Error('Telemetry flush failed')
       const flushTelemetry = sinon.stub(telemetry, 'flush').throws(telemetryError)
+      const waitForTelemetry = sinon.stub(telemetryRequest, 'waitForPendingRequests')
       const logError = sinon.stub(ciVisibilityLog, 'error')
       const exporter = new CiVisibilityExporter({ url })
       exporter._isInitialized = true
@@ -1641,12 +1649,14 @@ describe('CI Visibility Exporter', () => {
       exporter.flush(onDone)
 
       sinon.assert.calledOnce(flushTelemetry)
+      sinon.assert.notCalled(waitForTelemetry)
       sinon.assert.calledOnceWithExactly(logError, 'Error flushing Test Optimization telemetry', telemetryError)
       sinon.assert.calledOnceWithExactly(onDone, undefined)
     })
 
     it('does not flush telemetry on non-final flushes without a callback', () => {
       const flushTelemetry = sinon.stub(telemetry, 'flush')
+      const waitForTelemetry = sinon.stub(telemetryRequest, 'waitForPendingRequests')
       const exporter = new CiVisibilityExporter({ url })
       exporter._isInitialized = true
       exporter._writer = { flush: done => done() }
@@ -1654,6 +1664,7 @@ describe('CI Visibility Exporter', () => {
       exporter.flush()
 
       sinon.assert.notCalled(flushTelemetry)
+      sinon.assert.notCalled(waitForTelemetry)
     })
 
     it('reuses an expired final flush when exporter initialization never completes', () => {

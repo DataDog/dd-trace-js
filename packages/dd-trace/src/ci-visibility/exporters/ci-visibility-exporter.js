@@ -45,6 +45,7 @@ const {
 } = require('../telemetry')
 const { sendGitMetadata: sendGitMetadataRequest } = require('./git/git_metadata')
 const buildSettingsCacheKey = require('./settings-cache-key')
+const telemetryRequest = require('./telemetry-request')
 
 const hostname = getHostname()
 const EMPTY_SETTINGS = Object.freeze({})
@@ -896,7 +897,8 @@ class CiVisibilityExporter extends BufferingExporter {
       try {
         // Flush telemetry metrics and logs recorded through the final upload before releasing
         // runners that exit with process.exit() without emitting beforeExit.
-        telemetry.flush(finish)
+        telemetry.flush()
+        telemetryRequest.waitForPendingRequests(finish)
       } catch (telemetryError) {
         log.error('Error flushing Test Optimization telemetry', telemetryError)
         finish()

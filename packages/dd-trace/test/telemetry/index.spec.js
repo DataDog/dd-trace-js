@@ -50,31 +50,24 @@ describe('telemetry (proxy)', () => {
   })
 
   it('does not flush before telemetry is started', () => {
-    const onDone = sinon.spy()
     proxy.flush()
-    proxy.flush(onDone)
     sinon.assert.notCalled(telemetry.flush)
-    sinon.assert.calledOnceWithExactly(onDone)
   })
 
   it('should proxy when enabled', () => {
     const config = { resource: {}, telemetry: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: true } }
-    const onDone = sinon.spy()
 
     proxy.start(config)
     proxy.updateIntegrations()
     proxy.updateConfig([], config)
     proxy.appClosing()
     proxy.flush()
-    proxy.flush(onDone)
 
     sinon.assert.calledWith(telemetry.start, config)
     sinon.assert.called(telemetry.updateIntegrations)
     sinon.assert.called(telemetry.updateConfig)
     sinon.assert.called(telemetry.appClosing)
-    sinon.assert.calledTwice(telemetry.flush)
-    sinon.assert.calledWithExactly(telemetry.flush.firstCall)
-    sinon.assert.calledWithExactly(telemetry.flush.secondCall, onDone)
+    sinon.assert.called(telemetry.flush)
   })
 
   it('does not report the profiler state before telemetry is loaded', () => {
@@ -375,86 +368,8 @@ describe('telemetry', () => {
       _pluginsByName: pluginsByName,
     })
     notEnabledTelemetry.appClosing()
-    const onDone = sinon.spy()
     notEnabledTelemetry.flush()
-    notEnabledTelemetry.flush(onDone)
     assert.strictEqual(sendDataStub.called, false)
-    sinon.assert.calledOnceWithExactly(onDone)
-  })
-
-  it('should wait for both earlier appClosing sends and new flush sends before completing flush callback', () => {
-    const requestCallbacks = []
-    const requestStub = sinon.stub().callsFake((data, _options, cb) => {
-      requestCallbacks.push({ data: JSON.parse(data), cb })
-    })
-    const sendDataModule = proxyquire('../../src/telemetry/send-data', {
-      '../exporters/common/request': requestStub,
-    })
-    const metricsSend = sinon.stub().callsFake((cfg, app, hostObj) => {
-      sendDataModule.sendData(cfg, app, hostObj, 'generate-metrics', { namespace: 'civisibility', series: [] })
-    })
-    const logsSend = sinon.stub().callsFake((cfg, app, hostObj) => {
-      sendDataModule.sendData(cfg, app, hostObj, 'logs', { logs: [] })
-    })
-    const flushTelemetry = proxyquire('../../src/telemetry/telemetry', {
-      '../exporters/common/docker': { id () { return 'test docker id' } },
-      './send-data': sendDataModule,
-      './metrics': {
-        manager: {
-          send: metricsSend,
-        },
-      },
-      './logs': {
-        start: sinon.stub(),
-        send: logsSend,
-      },
-    })
-
-    flushTelemetry.start({
-      telemetry: {
-        DD_INSTRUMENTATION_TELEMETRY_ENABLED: true,
-        DD_TELEMETRY_HEARTBEAT_INTERVAL: DEFAULT_HEARTBEAT_INTERVAL,
-        DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
-      },
-      agent: { DD_AGENT_HOST: 'localhost', DD_TRACE_AGENT_PORT: 0 },
-      resource: { DD_SERVICE: 'test service', DD_TAGS: { 'runtime-id': '1a2b3c' } },
-      tracing: { DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0' },
-      appsec: { DD_APPSEC_ENABLED: false, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
-      profiling: { DD_PROFILING_ENABLED: 'false' },
-      dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
-    }, { _pluginsByName: {} })
-
-    // Complete startup sends first.
-    for (const entry of requestCallbacks.splice(0)) {
-      entry.cb(null)
-    }
-
-    // Earlier fire-and-forget appClosing() (as in Jest/Playwright before exporter.flush).
-    flushTelemetry.appClosing()
-    const earlierRequests = requestCallbacks.splice(0)
-    assert.ok(earlierRequests.some(({ data }) => data.request_type === 'app-closing'))
-    assert.ok(earlierRequests.some(({ data }) => data.request_type === 'generate-metrics'))
-    assert.ok(earlierRequests.some(({ data }) => data.request_type === 'logs'))
-
-    const onDone = sinon.spy()
-    flushTelemetry.flush(onDone)
-    const laterRequests = requestCallbacks.splice(0)
-    assert.strictEqual(laterRequests.length, 2)
-    sinon.assert.notCalled(onDone)
-
-    // Even if the later flush requests finish first, onDone waits for earlier appClosing requests.
-    for (const entry of laterRequests) {
-      entry.cb(null)
-    }
-    sinon.assert.notCalled(onDone)
-
-    for (let i = 0; i < earlierRequests.length - 1; i++) {
-      earlierRequests[i].cb(null)
-      sinon.assert.notCalled(onDone)
-    }
-
-    earlierRequests.at(-1).cb(null)
-    sinon.assert.calledOnceWithExactly(onDone)
   })
 })
 

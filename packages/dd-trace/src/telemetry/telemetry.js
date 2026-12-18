@@ -9,7 +9,7 @@ const logger = require('../log')
 const processTags = require('../process-tags')
 const dependencies = require('./dependencies')
 const endpoints = require('./endpoints')
-const { sendData, waitForPendingRequests } = require('./send-data')
+const { sendData } = require('./send-data')
 const { manager: metricsManager } = require('./metrics')
 const telemetryLogger = require('./logs')
 const sessionPropagation = require('./session-propagation')
@@ -219,23 +219,11 @@ function appClosing () {
   flush()
 }
 
-function flush (onDone) {
-  const hasCallback = typeof onDone === 'function'
-  if (!config?.telemetry.DD_INSTRUMENTATION_TELEMETRY_ENABLED) {
-    if (hasCallback) onDone()
-    return
-  }
+function flush () {
+  if (!config?.telemetry.DD_INSTRUMENTATION_TELEMETRY_ENABLED) return
 
   metricsManager.send(config, application, host)
   telemetryLogger.send(config, application, host)
-
-  if (hasCallback) {
-    if (typeof waitForPendingRequests === 'function') {
-      waitForPendingRequests(onDone)
-    } else {
-      onDone()
-    }
-  }
 }
 
 /**

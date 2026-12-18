@@ -72,33 +72,7 @@ const getAgentlessTelemetryUrl = require('./agentless-url')
 
 let agentTelemetry = true
 let getTestOptimizationAgent
-
-/** @type {Set<Set<() => void>>} */
-const activeRequests = new Set()
-
-/**
- * Invokes `onDone` once every telemetry request currently in flight has settled.
- *
- * @param {() => void} onDone
- */
-function waitForPendingRequests (onDone) {
-  if (typeof onDone !== 'function') return
-  if (activeRequests.size === 0) {
-    onDone()
-    return
-  }
-
-  let remaining = activeRequests.size
-  const completeOne = () => {
-    if (--remaining === 0) {
-      onDone()
-    }
-  }
-
-  for (const waiters of activeRequests) {
-    waiters.add(completeOne)
-  }
-}
+let testOptimizationRequest
 
 /**
  * @param {import('../config/config-base')} config
@@ -168,8 +142,13 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
     config.tracing.DD_TRACE_EXPERIMENTAL_EXPORTER === 'agentless'
   const isAgentlessMode = isCiVisibilityAgentlessMode || isApmTracingAgentlessMode
 
-  if (isCiVisibility && getTestOptimizationAgent === undefined) {
-    ({ getAgent: getTestOptimizationAgent } = require('../ci-visibility/exporters/agents'))
+  if (isCiVisibility) {
+    if (getTestOptimizationAgent === undefined) {
+      ({ getAgent: getTestOptimizationAgent } = require('../ci-visibility/exporters/agents'))
+    }
+    if (testOptimizationRequest === undefined) {
+      ({ sendRequest: testOptimizationRequest } = require('../ci-visibility/exporters/telemetry-request'))
+    }
   }
 
   if (isAgentlessMode) {
@@ -194,10 +173,8 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
   }
   if (isCiVisibility) {
     options.agent = getTestOptimizationAgent(url)
-    // Test Optimization runs inside test processes, where HTTP mocks can intercept its telemetry
-    // and synchronous compilation or test work can delay response processing past the socket timeout.
+    // Test Optimization runs inside test processes, where HTTP mocks can intercept its telemetry.
     options.bypassInterceptors = true
-    options.deferTimeoutAbort = true
   }
 
   const data = JSON.stringify({
@@ -212,85 +189,45 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
     host,
   })
 
-  const requestWaiters = new Set()
-  activeRequests.add(requestWaiters)
+  const sendRequest = isCiVisibility ? testOptimizationRequest : request
 
-  const notifyWaiters = () => {
-    const waiters = [...requestWaiters]
-    requestWaiters.clear()
-    for (const notify of waiters) {
-      try {
-        notify()
-      } catch (waiterError) {
-        log.error('Error completing telemetry flush waiter', waiterError)
+  sendRequest(data, options, (error) => {
+    if (!isAgentlessMode && error && config.DD_API_KEY && config.agent.DD_SITE) {
+      if (agentTelemetry) {
+        log.warn('Agent telemetry failed, started agentless telemetry')
+        agentTelemetry = false
       }
-    }
-  }
-
-  const finish = (error) => {
-    if (!activeRequests.delete(requestWaiters)) return
-    try {
-      cb(error, { payload, reqType })
-    } finally {
-      notifyWaiters()
-    }
-  }
-
-  try {
-    request(data, options, (error) => {
-      if (!isAgentlessMode && error && config.DD_API_KEY && config.agent.DD_SITE) {
-        if (agentTelemetry) {
-          log.warn('Agent telemetry failed, started agentless telemetry')
-          agentTelemetry = false
-        }
-        // figure out which data center to send to
-        let backendUrl
-        try {
-          backendUrl = getAgentlessTelemetryUrl(config.agent.DD_SITE)
-        } catch (urlError) {
-          log.error('Invalid Telemetry URL')
-          finish(urlError)
-          return
-        }
-        const backendHeader = { ...options.headers, 'DD-API-KEY': config.DD_API_KEY }
-        const backendOptions = {
-          ...options,
-          url: backendUrl,
-          headers: backendHeader,
-          path: '/api/v2/apmtelemetry',
-        }
-        if (isCiVisibility) backendOptions.agent = getTestOptimizationAgent(backendUrl)
-        try {
-          request(data, backendOptions, (fallbackError) => {
-            if (fallbackError) {
-              log.error('Error sending telemetry data', fallbackError)
-            }
-            finish(fallbackError)
-          })
-        } catch (fallbackThrowError) {
-          log.error('Error sending telemetry data', fallbackThrowError)
-          finish(fallbackThrowError)
-        }
+      // figure out which data center to send to
+      let backendUrl
+      try {
+        backendUrl = getAgentlessTelemetryUrl(config.agent.DD_SITE)
+      } catch {
+        log.error('Invalid Telemetry URL')
         return
       }
-
-      if (!isAgentlessMode && !error && !agentTelemetry) {
-        agentTelemetry = true
-        log.info('Started agent telemetry')
+      const backendHeader = { ...options.headers, 'DD-API-KEY': config.DD_API_KEY }
+      const backendOptions = {
+        ...options,
+        url: backendUrl,
+        headers: backendHeader,
+        path: '/api/v2/apmtelemetry',
       }
-
-      // call the callback function so that we can track the error and payload
-      finish(error)
-    })
-  } catch (requestError) {
-    if (activeRequests.delete(requestWaiters)) {
-      notifyWaiters()
+      if (isCiVisibility) backendOptions.agent = getTestOptimizationAgent(backendUrl)
+      sendRequest(data, backendOptions, (error) => {
+        if (error) {
+          log.error('Error sending telemetry data', error)
+        }
+      })
     }
-    throw requestError
-  }
+
+    if (!isAgentlessMode && !error && !agentTelemetry) {
+      agentTelemetry = true
+      log.info('Started agent telemetry')
+    }
+
+    // call the callback function so that we can track the error and payload
+    cb(error, { payload, reqType })
+  })
 }
 
-module.exports = {
-  sendData,
-  waitForPendingRequests,
-}
+module.exports = { sendData }

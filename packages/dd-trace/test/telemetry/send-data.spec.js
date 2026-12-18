@@ -20,11 +20,14 @@ describe('sendData', () => {
 
   let sendDataModule
   let request
+  let testOptimizationRequest
 
   beforeEach(() => {
     request = sinon.stub()
+    testOptimizationRequest = sinon.stub()
     sendDataModule = proxyquire('../../src/telemetry/send-data', {
       '../exporters/common/request': request,
+      '../ci-visibility/exporters/telemetry-request': { sendRequest: testOptimizationRequest },
     })
   })
 
@@ -215,8 +218,9 @@ describe('sendData', () => {
       'req-type'
     )
 
-    sinon.assert.calledOnce(request)
-    const options = request.getCall(0).args[1]
+    sinon.assert.calledOnce(testOptimizationRequest)
+    sinon.assert.notCalled(request)
+    const options = testOptimizationRequest.getCall(0).args[1]
     assertObjectContains(options, {
       method: 'POST',
       path: '/api/v2/apmtelemetry',
@@ -244,8 +248,9 @@ describe('sendData', () => {
       'req-type'
     )
 
-    sinon.assert.calledOnce(request)
-    const options = request.getCall(0).args[1]
+    sinon.assert.calledOnce(testOptimizationRequest)
+    sinon.assert.notCalled(request)
+    const options = testOptimizationRequest.getCall(0).args[1]
     const { url } = options
     assert.deepStrictEqual(url, new URL('https://my-intake.example/'))
     assert.strictEqual(options.agent, getAgent(url))
@@ -266,17 +271,17 @@ describe('sendData', () => {
       'req-type'
     )
 
-    sinon.assert.calledOnce(request)
-    const options = request.firstCall.args[1]
+    sinon.assert.calledOnce(testOptimizationRequest)
+    sinon.assert.notCalled(request)
+    const options = testOptimizationRequest.firstCall.args[1]
     assert.strictEqual(options.path, '/telemetry/proxy/api/v2/apmtelemetry')
     assert.strictEqual(options.agent, getAgent(url))
     assert.strictEqual(options.bypassInterceptors, true)
-    assert.strictEqual(options.deferTimeoutAbort, true)
   })
 
   it('selects the HTTPS Test Optimization agent when falling back to the agentless backend', () => {
-    request.onFirstCall().yields(new Error('agent unreachable'))
-    request.onSecondCall().yields(null)
+    testOptimizationRequest.onFirstCall().yields(new Error('agent unreachable'))
+    testOptimizationRequest.onSecondCall().yields(null)
 
     const url = new URL('http://127.0.0.1:8126')
     sendDataModule.sendData(
@@ -296,14 +301,13 @@ describe('sendData', () => {
       'req-type'
     )
 
-    assert.strictEqual(request.callCount, 2)
-    assert.strictEqual(request.firstCall.args[1].agent, getAgent(url))
+    assert.strictEqual(testOptimizationRequest.callCount, 2)
+    sinon.assert.notCalled(request)
+    assert.strictEqual(testOptimizationRequest.firstCall.args[1].agent, getAgent(url))
     const fallbackUrl = new URL('https://instrumentation-telemetry-intake.datadoghq.eu')
-    assert.strictEqual(request.secondCall.args[1].agent, getAgent(fallbackUrl))
-    assert.strictEqual(request.firstCall.args[1].bypassInterceptors, true)
-    assert.strictEqual(request.secondCall.args[1].bypassInterceptors, true)
-    assert.strictEqual(request.firstCall.args[1].deferTimeoutAbort, true)
-    assert.strictEqual(request.secondCall.args[1].deferTimeoutAbort, true)
+    assert.strictEqual(testOptimizationRequest.secondCall.args[1].agent, getAgent(fallbackUrl))
+    assert.strictEqual(testOptimizationRequest.firstCall.args[1].bypassInterceptors, true)
+    assert.strictEqual(testOptimizationRequest.secondCall.args[1].bypassInterceptors, true)
   })
 
   it('uses the direct telemetry intake for APM agentless mode without contacting the Agent', () => {
@@ -428,8 +432,6 @@ describe('sendData', () => {
 
   it('skips the agentless backend request when the endpoint URL is invalid', () => {
     request.yields(new Error('agent unreachable'))
-    const cb = sinon.spy()
-    const payload = { foo: 'bar' }
 
     sendDataModule.sendData(
       {
@@ -440,131 +442,9 @@ describe('sendData', () => {
       },
       application,
       host,
-      'req-type',
-      payload,
-      cb
+      'req-type'
     )
 
     assert.strictEqual(request.callCount, 1)
-    sinon.assert.calledOnce(cb)
-    assert.ok(cb.firstCall.args[0] instanceof Error)
-    assert.deepStrictEqual(cb.firstCall.args[1], { payload, reqType: 'req-type' })
-  })
-
-  for (const fallbackError of [null, new Error('intake unavailable')]) {
-    const outcome = fallbackError ? 'fails' : 'succeeds'
-    it(`waits for the agentless fallback request before invoking the callback when fallback ${outcome}`, () => {
-      let completeAgentRequest
-      let completeFallbackRequest
-      request.onFirstCall().callsFake((_data, _options, callback) => {
-        completeAgentRequest = callback
-      })
-      request.onSecondCall().callsFake((_data, _options, callback) => {
-        completeFallbackRequest = callback
-      })
-
-      const cb = sinon.spy()
-      const payload = { foo: 'bar' }
-
-      sendDataModule.sendData(
-        {
-          DD_API_KEY: 'secret-key',
-          isCiVisibility: true,
-          agent: {
-            DD_SITE: 'datadoghq.eu',
-            DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126'),
-          },
-          resource: { DD_TAGS: { 'runtime-id': '123' } },
-          testOptimization: { DD_CIVISIBILITY_AGENTLESS_ENABLED: false },
-          tracing,
-        },
-        application,
-        host,
-        'req-type',
-        payload,
-        cb
-      )
-
-      sinon.assert.calledOnce(request)
-      sinon.assert.notCalled(cb)
-
-      completeAgentRequest(new Error('agent unreachable'))
-      assert.strictEqual(request.callCount, 2)
-      sinon.assert.notCalled(cb)
-
-      completeFallbackRequest(fallbackError)
-      sinon.assert.calledOnceWithExactly(cb, fallbackError, { payload, reqType: 'req-type' })
-    })
-  }
-
-  describe('waitForPendingRequests', () => {
-    it('invokes the callback immediately when no requests are in flight', () => {
-      const onDone = sinon.spy()
-
-      sendDataModule.waitForPendingRequests(onDone)
-
-      sinon.assert.calledOnceWithExactly(onDone)
-    })
-
-    it('waits for in-flight requests and fallbacks without waiting for later requests', () => {
-      const callbacks = []
-      request.callsFake((_data, _options, callback) => {
-        callbacks.push(callback)
-      })
-
-      const config = {
-        DD_API_KEY: 'secret-key',
-        isCiVisibility: true,
-        agent: {
-          DD_SITE: 'datadoghq.eu',
-          DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126'),
-        },
-        resource: { DD_TAGS: { 'runtime-id': '123' } },
-        testOptimization: { DD_CIVISIBILITY_AGENTLESS_ENABLED: false },
-        tracing,
-      }
-
-      sendDataModule.sendData(config, application, host, 'generate-metrics')
-      sendDataModule.sendData(config, application, host, 'logs')
-      assert.strictEqual(callbacks.length, 2)
-
-      const onDone = sinon.spy()
-      sendDataModule.waitForPendingRequests(onDone)
-      sinon.assert.notCalled(onDone)
-
-      // A request started after waitForPendingRequests does not block the existing waiter.
-      sendDataModule.sendData(config, application, host, 'app-heartbeat')
-      assert.strictEqual(callbacks.length, 3)
-
-      // First request fails and enters agentless fallback; waiter must stay pending.
-      callbacks[0](new Error('agent unreachable'))
-      assert.strictEqual(callbacks.length, 4)
-      sinon.assert.notCalled(onDone)
-
-      // Second request settles; fallback is still pending.
-      callbacks[1](null)
-      sinon.assert.notCalled(onDone)
-
-      // Fallback settles; waiter completes even while the later heartbeat request is still pending.
-      callbacks[3](null)
-      sinon.assert.calledOnceWithExactly(onDone)
-    })
-
-    it('does not leave a leaked active request when request throws synchronously', () => {
-      request.throws(new Error('sync failure'))
-
-      assert.throws(() => {
-        sendDataModule.sendData(
-          { agent: {}, resource: { DD_TAGS: { 'runtime-id': '123' } }, tracing },
-          application,
-          host,
-          'req-type'
-        )
-      }, { message: 'sync failure' })
-
-      const onDone = sinon.spy()
-      sendDataModule.waitForPendingRequests(onDone)
-      sinon.assert.calledOnceWithExactly(onDone)
-    })
   })
 })

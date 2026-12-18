@@ -545,41 +545,6 @@ describe('request', function () {
     sinon.assert.notCalled(requestMessage.abort)
   })
 
-  it('settles with ETIMEDOUT if a timed-out request closes without emitting error', async () => {
-    const requestMessage = new EventEmitter()
-    requestMessage.abort = sinon.spy(() => {
-      requestMessage.emit('close')
-    })
-    requestMessage.setTimeout = (_timeout, callback) => {
-      requestMessage.once('timeout', callback)
-    }
-    requestMessage.write = sinon.spy()
-    requestMessage.end = sinon.spy()
-
-    const timeoutRequest = proxyquire('../../../src/exporters/common/request', {
-      '../../../../datadog-core': {
-        storage: () => ({ run: runInNoopContext }),
-      },
-      http: { ...http, request: () => requestMessage },
-      './docker': docker,
-      '../../log': log,
-      './retry': {
-        ...require('../../../src/exporters/common/retry'),
-        ...retryStubs,
-      },
-    })
-
-    const completed = new Promise(resolve => {
-      timeoutRequest('', { method: 'GET', retry: false }, error => resolve(error))
-    })
-
-    requestMessage.emit('timeout')
-
-    const error = await completed
-    assert.strictEqual(error.code, 'ETIMEDOUT')
-    sinon.assert.calledOnce(requestMessage.abort)
-  })
-
   it('should handle an http error', done => {
     nock('http://localhost:8080')
       .put('/path')
