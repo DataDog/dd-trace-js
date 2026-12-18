@@ -331,9 +331,11 @@ class DatadogSpan {
     const eventAttributes = { ...attributes }
     eventAttributes['exception.message'] ??= message
 
-    const type = getErrorType(exception)
-    if (typeof type === 'string') {
-      eventAttributes['exception.type'] ??= type
+    if (eventAttributes['exception.type'] == null) {
+      const type = getErrorType(exception)
+      if (typeof type === 'string') {
+        eventAttributes['exception.type'] = type
+      }
     }
     if (typeof stack === 'string') {
       eventAttributes['exception.stacktrace'] ??= stack
