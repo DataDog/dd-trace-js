@@ -45,7 +45,9 @@ describe('Lambda X-Ray transport context', () => {
       DD_TRACE_ENABLED: 'true',
       _X_AMZN_TRACE_ID: 'Root=1-5e272390-8c398be037738dc042009320;Parent=94ae789b969f1cc5;Sampled=1',
     }
-    tracer = await agent.load(['aws-lambda', 'dns'], [{}, {}], { experimental: { exporter: 'agent' } })
+    tracer = await agent.load(['aws-lambda', 'dns'], [{ coldStartTracing: false }, {}], {
+      experimental: { exporter: 'agent' },
+    })
     lookup = promisify(require('node:dns').lookup)
     delete require.cache[require.resolve('../../src/lambda/facade')]
     facade = require('../../src/lambda/facade')
