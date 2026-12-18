@@ -49,6 +49,8 @@ const agentsServerConstructors = [
 }))
 // @openai/agents gives the model a function tool with a copy of the listed schema, built by mcpToFunctionTool.
 const agentsFunctionToolEndChannel = tracingChannel('orchestrion:@openai/agents-core:mcpToFunctionTool').end
+// The mcpTool helper of @anthropic-ai/sdk gives the model a tool with a copy of the listed schema.
+const anthropicToolEndChannel = tracingChannel('orchestrion:@anthropic-ai/sdk:mcpTool').end
 
 /** @type {WeakMap<object, ListedTool>} */
 const toolsBySchema = new WeakMap()
@@ -59,8 +61,8 @@ const serversByAgentsServer = new WeakMap()
 let isEnabled = false
 
 /**
- * Subscribes AI Guard to the tools that MCP clients list, so that the OpenAI integration can
- * identify the servers of MCP tool calls.
+ * Subscribes AI Guard to the tools that MCP clients list, so that the OpenAI and Anthropic integrations
+ * can identify the servers of MCP tool calls.
  */
 function enable () {
   if (isEnabled) return
@@ -68,6 +70,7 @@ function enable () {
   listToolsResultChannel.subscribe(onListToolsResult)
   for (const { end, onEnd } of agentsServerConstructors) end.subscribe(onEnd)
   agentsFunctionToolEndChannel.subscribe(onAgentsFunctionTool)
+  anthropicToolEndChannel.subscribe(onAnthropicTool)
 
   isEnabled = true
 }
@@ -78,6 +81,7 @@ function disable () {
   listToolsResultChannel.unsubscribe(onListToolsResult)
   for (const { end, onEnd } of agentsServerConstructors) end.unsubscribe(onEnd)
   agentsFunctionToolEndChannel.unsubscribe(onAgentsFunctionTool)
+  anthropicToolEndChannel.unsubscribe(onAnthropicTool)
 
   isEnabled = false
 }
@@ -148,6 +152,21 @@ function onAgentsFunctionTool (ctx) {
 }
 
 /**
+ * Records the schema of the tool that the mcpTool helper of `@anthropic-ai/sdk` made from a listed MCP
+ * tool, so that the Anthropic integration links the tool to the server of the listed tool.
+ *
+ * @param {{ arguments: unknown[], result?: { input_schema?: unknown } }} ctx The context of mcpTool.
+ */
+function onAnthropicTool (ctx) {
+  try {
+    const mcpTool = /** @type {{ inputSchema?: unknown }|undefined} */ (ctx.arguments[0])
+    recordSchemaCopy(mcpTool?.inputSchema, ctx.result?.input_schema)
+  } catch (error) {
+    log.debug('AIGuard: unable to record the MCP tool of @anthropic-ai/sdk: %s', error?.message)
+  }
+}
+
+/**
  * Records the schema object of one MCP tool, so that a model request can link a function tool with
  * this parameters object to the MCP server.
  *
@@ -160,6 +179,19 @@ function recordToolSchema (server, schema, originalName) {
 
   toolsBySchema.set(schema, { server, originalName })
   hasRecordedTools = true
+}
+
+/**
+ * Records a copy of a listed tool schema, so that a model request with the copy links to the same tool.
+ *
+ * @param {unknown} schema The recorded schema of the listed tool.
+ * @param {unknown} copy The schema that a helper built from it.
+ */
+function recordSchemaCopy (schema, copy) {
+  if (schema === null || typeof schema !== 'object' || copy === null || typeof copy !== 'object') return
+
+  const listed = toolsBySchema.get(schema)
+  if (listed) toolsBySchema.set(copy, listed)
 }
 
 /**

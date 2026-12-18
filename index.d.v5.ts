@@ -997,10 +997,10 @@ declare namespace tracer {
          */
         redactionEnabled?: boolean,
         /**
-         * Whether the AI Guard OpenAI integration identifies the MCP servers of the tool calls it evaluates,
-         * and adds them to those evaluations: the provider-managed servers of the model request, and the
-         * client-managed servers whose tools `@modelcontextprotocol/sdk` 1.27.1 or later and
-         * `@modelcontextprotocol/client` 2 or later clients list.
+         * Whether the AI Guard OpenAI and Anthropic integrations identify the MCP servers of the tool calls
+         * they evaluate, and add them to those evaluations: the client-managed servers whose tools
+         * `@modelcontextprotocol/sdk` 1.27.1 or later and `@modelcontextprotocol/client` 2 or later clients
+         * list, and for OpenAI, the provider-managed servers of the model request.
          * When `false`, MCP tool calls are evaluated as ordinary tool calls.
          * @default true
          * @env DD_AI_GUARD_MCP_ENABLED
