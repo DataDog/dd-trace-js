@@ -11,6 +11,7 @@ const {
   ESM_REWRITE_MARKER,
   appendPublish,
   getDcPolyfillSpecifier,
+  getModuleType,
   getSourceText,
   getVersion,
   inlineSourceMap,
@@ -77,23 +78,30 @@ function rewrite (content, filename, format, target) {
       return scaRewriter.rewrite(content, filename, format, scaTarget)
     }
 
-    const moduleType = format === 'module' ? 'esm' : 'cjs'
     const { moduleName, filePath, activate, sourceMatch } = target
     if (disabled.has(moduleName)) return content
 
     const version = getVersion(filename, filePath)
     if (!version) return content
 
+    let source
+    if (sourceMatch) {
+      source = getSourceText(content)
+      if (!source.includes(sourceMatch)) return content
+    }
+
+    const moduleType = getModuleType(format, source ?? content)
     const isEsm = moduleType === 'esm'
-    const matchedSource = sourceMatch || isEsm ? getSourceText(content) : undefined
-    if (isEsm && matchedSource?.includes(ESM_REWRITE_MARKER)) return content
-    if (sourceMatch && !matchedSource?.includes(sourceMatch)) return content
+    if (isEsm) {
+      source ??= getSourceText(content)
+      if (source.includes(ESM_REWRITE_MARKER)) return content
+    }
 
     const transformer = getMatcher(moduleType).getTransformer(moduleName, version, filePath)
 
     if (!transformer && !activate) return content
 
-    const source = matchedSource ?? getSourceText(content)
+    source ??= getSourceText(content)
 
     if (!transformer) {
       const code = appendPublish(
