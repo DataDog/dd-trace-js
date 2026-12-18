@@ -13,8 +13,14 @@ exports.precomputeConfiguration = rules.precomputeConfiguration
 exports.fetchPrecomputedConfiguration = rules.fetchPrecomputedConfiguration
 exports.ExperimentationOptOutMode = rules.ExperimentationOptOutMode
 
-const helpers = require('../openfeature')
-exports.getPrecomputedContext = helpers.getPrecomputedContext
+/**
+ * Load the default bundle only when this helper is used; the rules bundle does not export it.
+ *
+ * @param {import('./rules-based').FlagsConfiguration} configuration - Precomputed configuration
+ */
+exports.getPrecomputedContext = function getPrecomputedContext (configuration) {
+  return require('../openfeature').getPrecomputedContext(configuration)
+}
 
 /** @returns {import('./rules-based').DatadogTrackingHooks} */
 exports.createDatadogExposureLoggingHook = function createDatadogExposureLoggingHook () {

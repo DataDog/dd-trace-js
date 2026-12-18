@@ -16,6 +16,7 @@ const {
   fetchPrecomputedConfiguration,
   configurationFromString,
   DatadogCoreProvider,
+  getPrecomputedContext,
   precomputeConfiguration,
 } = require('../../../../openfeature/rules-based')
 // Shared portable-wire fixture from openfeature-js-client's browser interoperability tests.
@@ -85,6 +86,7 @@ describe('standalone OpenFeature configuration helpers', () => {
       const wire = precomputedHelpers.configurationToString(precomputed)
       const restored = precomputedHelpers.configurationFromString(wire)
       assert.deepStrictEqual(precomputedHelpers.getPrecomputedContext(restored), context)
+      assert.deepStrictEqual(getPrecomputedContext(restored), context)
       provider.setConfiguration(restored)
       const local = await client.getBooleanDetails('test-flag', false, context)
       assert.strictEqual(local.value, before.value)
@@ -178,6 +180,10 @@ describe('standalone OpenFeature configuration helpers', () => {
           path.join(repoRoot, 'vendor/dist/@datadog/openfeature-node-server/rules-based')
         )})
         assert.strictEqual(require.cache[rulesBundle] !== undefined, ${isRulesBased})
+        const defaultBundle = require.resolve(${JSON.stringify(
+          path.join(repoRoot, 'vendor/dist/@datadog/openfeature-node-server')
+        )})
+        assert.strictEqual(require.cache[defaultBundle] !== undefined, ${!isRulesBased})
         assert.strictEqual(globalThis[Symbol.for('dd-trace')], undefined)
         const loaded = Object.keys(require.cache).map(file => file.replaceAll('\\\\', '/'))
         assert.ok(!loaded.some(file =>
