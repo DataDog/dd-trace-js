@@ -27,7 +27,7 @@ exports.createDatadogEvaluationLoggingHook = function createDatadogEvaluationLog
 }
 
 /**
- * @param {...import('./rules-based').DatadogTrackingHooks} controllers - Caller-owned controllers
+ * @param {...import('./rules-based').DatadogTrackingHooks} controllers - Controllers owned by the returned group
  * @returns {import('./rules-based').DatadogTrackingHooks}
  */
 exports.composeDatadogTrackingHooks = function composeDatadogTrackingHooks (...controllers) {
