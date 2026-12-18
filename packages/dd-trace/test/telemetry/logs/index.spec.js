@@ -322,5 +322,35 @@ describe('telemetry logs', () => {
         ],
       })
     })
+
+    it('should invoke the completion callback immediately when disabled or empty', () => {
+      const disabledDone = sinon.spy()
+      logs.send(defaultConfig, application, host, disabledDone)
+      sinon.assert.calledOnceWithExactly(disabledDone)
+
+      logs.start(defaultConfig)
+      logCollectorDrain.returns(undefined)
+      const emptyDone = sinon.spy()
+      logs.send(defaultConfig, application, host, emptyDone)
+      sinon.assert.calledOnceWithExactly(emptyDone)
+      sinon.assert.notCalled(sendData)
+    })
+
+    it('should wait for sendData before invoking the completion callback', () => {
+      let completeSend
+      sendData.callsFake((_config, _application, _host, _reqType, _payload, cb) => {
+        completeSend = cb
+      })
+      logs.start(defaultConfig)
+      const onDone = sinon.spy()
+
+      logs.send(defaultConfig, application, host, onDone)
+
+      sinon.assert.calledOnce(sendData)
+      sinon.assert.notCalled(onDone)
+
+      completeSend(new Error('network error'), { reqType: 'logs', payload: {} })
+      sinon.assert.calledOnceWithExactly(onDone)
+    })
   })
 })

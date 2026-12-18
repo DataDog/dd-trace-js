@@ -308,16 +308,37 @@ class NamespaceManager extends Map {
     return mapToJsonArray(this)
   }
 
-  send (config, application, host) {
+  send (config, application, host, onDone) {
+    let pending = 1
+    let completed = false
+    const completeOne = typeof onDone === 'function'
+      ? () => {
+          if (--pending === 0 && !completed) {
+            completed = true
+            onDone()
+          }
+        }
+      : undefined
+
     for (const namespace of this.values()) {
       const { metrics, sketches } = namespace.toJSON()
 
       if (metrics) {
-        sendData(config, application, host, 'generate-metrics', metrics)
+        if (completeOne) {
+          pending++
+          sendData(config, application, host, 'generate-metrics', metrics, completeOne)
+        } else {
+          sendData(config, application, host, 'generate-metrics', metrics)
+        }
       }
 
       if (sketches) {
-        sendData(config, application, host, 'sketches', sketches)
+        if (completeOne) {
+          pending++
+          sendData(config, application, host, 'sketches', sketches, completeOne)
+        } else {
+          sendData(config, application, host, 'sketches', sketches)
+        }
       }
 
       // TODO: This could also be clear() but then it'd have to rebuild all
@@ -325,6 +346,8 @@ class NamespaceManager extends Map {
       // with high cardinality and variability over time.
       namespace.reset()
     }
+
+    completeOne?.()
   }
 }
 

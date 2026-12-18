@@ -28,7 +28,16 @@ module.exports = {
   appClosing () {
     telemetry?.appClosing()
   },
-  flush () {
-    telemetry?.flush()
+  flush (onDone) {
+    const hasCallback = typeof onDone === 'function'
+    if (!telemetry) {
+      if (hasCallback) onDone()
+      return
+    }
+    if (hasCallback) {
+      telemetry.flush(onDone)
+    } else {
+      telemetry.flush()
+    }
   },
 }

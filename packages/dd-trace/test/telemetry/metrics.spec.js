@@ -254,6 +254,55 @@ describe('metrics', () => {
 
       sinon.assert.notCalled(sendData)
     })
+
+    it('should invoke the completion callback immediately when there are no metrics to send', () => {
+      const manager = new metrics.NamespaceManager()
+      const onDone = sinon.spy()
+
+      manager.send({}, {}, {}, onDone)
+
+      sinon.assert.notCalled(sendData)
+      sinon.assert.calledOnceWithExactly(onDone)
+    })
+
+    it('should wait for all metric and sketch requests before invoking the completion callback', () => {
+      const manager = new metrics.NamespaceManager()
+      const ns = manager.namespace('civisibility')
+      ns.count('test_session').inc()
+      ns.distribution('endpoint_payload.requests_ms').track(42)
+
+      const callbacks = []
+      sendData.callsFake((_config, _application, _host, _reqType, _payload, cb) => {
+        callbacks.push(cb)
+      })
+      const onDone = sinon.spy()
+
+      manager.send({}, {}, {}, onDone)
+
+      assert.strictEqual(callbacks.length, 2)
+      sinon.assert.notCalled(onDone)
+
+      callbacks[0](null, {})
+      sinon.assert.notCalled(onDone)
+
+      callbacks[1](null, {})
+      sinon.assert.calledOnceWithExactly(onDone)
+    })
+
+    it('should invoke the completion callback once when requests complete synchronously', () => {
+      const manager = new metrics.NamespaceManager()
+      const ns = manager.namespace('civisibility')
+      ns.count('test_session').inc()
+      ns.distribution('endpoint_payload.requests_ms').track(42)
+
+      sendData.callsFake((_config, _application, _host, _reqType, _payload, cb) => cb(null, {}))
+      const onDone = sinon.spy()
+
+      manager.send({}, {}, {}, onDone)
+
+      sinon.assert.calledTwice(sendData)
+      sinon.assert.calledOnceWithExactly(onDone)
+    })
   })
 
   describe('Namespace', () => {

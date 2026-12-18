@@ -307,6 +307,7 @@ function getReportingEvents (payloads, requestedVersion, frameworkAdapter) {
 
   return {
     media: payloads.filter(({ media }) => media),
+    telemetry: payloads.filter(({ url }) => url.endsWith('/api/v2/apmtelemetry')),
     session: sessions[0],
     module: modules[0],
     suites,
@@ -810,6 +811,49 @@ for (const version of versions) {
         assert.strictEqual(session.meta[MOCHA_IS_PARALLEL], 'true')
         assert.strictEqual(new Set(tests.map(test => test.metrics.process_id)).size, 2)
         assertOneTestPerSuiteExecution(suites, tests)
+      })
+    })
+
+    it('flushes telemetry metrics before WebdriverIO exits', async () => {
+      await runScenario('tdd', 1, ({ suites, telemetry, tests }) => {
+        assert.strictEqual(suites.length, 1)
+        assert.strictEqual(tests.length, 1)
+
+        const metrics = telemetry
+          .filter(({ payload }) => payload.request_type === 'generate-metrics')
+          .flatMap(({ payload }) => payload.payload.series)
+        const sketches = telemetry
+          .filter(({ payload }) => payload.request_type === 'sketches')
+          .flatMap(({ payload }) => payload.payload.series)
+
+        assert.ok(
+          metrics.some(({ metric }) => metric === 'test_session'),
+          `expected test_session telemetry metric, got: ${JSON.stringify(metrics)}`
+        )
+        assert.ok(
+          metrics.some(({ metric, tags }) =>
+            metric === 'event_finished' &&
+            tags.includes('event_type:test') &&
+            tags.includes('test_framework:webdriverio')
+          ),
+          `expected worker test event_finished telemetry metric, got: ${JSON.stringify(metrics)}`
+        )
+        assert.ok(
+          metrics.some(({ metric, tags }) =>
+            metric === 'endpoint_payload.requests' &&
+            tags.includes('endpoint:test_cycle')
+          ),
+          `expected test_cycle endpoint_payload.requests telemetry metric, got: ${JSON.stringify(metrics)}`
+        )
+        assert.ok(
+          sketches.some(({ metric, tags }) =>
+            metric === 'endpoint_payload.requests_ms' &&
+            tags.includes('endpoint:test_cycle')
+          ),
+          `expected test_cycle endpoint_payload.requests_ms telemetry sketch, got: ${JSON.stringify(sketches)}`
+        )
+      }, 0, {
+        env: { DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'true' },
       })
     })
   })

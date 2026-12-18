@@ -102,8 +102,12 @@ function stop () {
   errorLog.unsubscribe(onErrorLog)
 }
 
-function send (config, application, host) {
-  if (!enabled) return
+function send (config, application, host, onDone) {
+  const hasCallback = typeof onDone === 'function'
+  if (!enabled) {
+    if (hasCallback) onDone()
+    return
+  }
 
   let logs = logCollector.drain()
   if (logs) {
@@ -114,7 +118,13 @@ function send (config, application, host) {
         tags: entry.tags ? `${entry.tags},${tags}` : tags,
       }))
     }
-    sendData(config, application, host, 'logs', { logs })
+    if (hasCallback) {
+      sendData(config, application, host, 'logs', { logs }, () => onDone())
+    } else {
+      sendData(config, application, host, 'logs', { logs })
+    }
+  } else if (hasCallback) {
+    onDone()
   }
 }
 

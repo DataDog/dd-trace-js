@@ -219,11 +219,33 @@ function appClosing () {
   flush()
 }
 
-function flush () {
-  if (!config?.telemetry.DD_INSTRUMENTATION_TELEMETRY_ENABLED) return
+function flush (onDone) {
+  const hasCallback = typeof onDone === 'function'
+  if (!config?.telemetry.DD_INSTRUMENTATION_TELEMETRY_ENABLED) {
+    if (hasCallback) onDone()
+    return
+  }
 
-  metricsManager.send(config, application, host)
-  telemetryLogger.send(config, application, host)
+  if (!hasCallback) {
+    metricsManager.send(config, application, host)
+    telemetryLogger.send(config, application, host)
+    return
+  }
+
+  let pending = 1
+  let completed = false
+  const completeOne = () => {
+    if (--pending === 0 && !completed) {
+      completed = true
+      onDone()
+    }
+  }
+
+  pending++
+  metricsManager.send(config, application, host, completeOne)
+  pending++
+  telemetryLogger.send(config, application, host, completeOne)
+  completeOne()
 }
 
 /**
