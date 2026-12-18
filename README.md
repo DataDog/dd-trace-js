@@ -81,7 +81,7 @@ For more information, see the [section on ESM support](https://docs.datadoghq.co
 
 ### Experimental Bun ESM/CJS instrumentation
 
-On Bun 1.4.6 or later (currently canary builds only), you can opt in to a Bun `onLoad` plugin that
+On Bun 1.5.0 or later, you can opt in to a Bun `onLoad` plugin that
 instruments dependencies in `node_modules` instead of patching `require()`. Opt in by preloading one of these
 entry points:
 

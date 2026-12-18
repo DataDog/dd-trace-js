@@ -21,13 +21,13 @@ describe('Experimental Bun ESM/CJS instrumentation', function () {
 
     it('should not register the plugin on the older Bun runtime even when opted in', async function () {
       if (hasOnLoadPlugin(BUN)) {
-        // This test needs the pinned Bun to be older than 1.4.6.
+        // This test needs the pinned Bun to be older than 1.5.0.
         this.skip()
       }
       const { stderr } = await run(BUN, ['--preload', 'dd-trace/bun/register', 'orchestrion/formats.mjs'], {
         EXPECT_ORCHESTRION_PLUGIN: 'false',
       })
-      assert.match(stderr, /experimental Bun loader requires Bun >=1\.4\.6/)
+      assert.match(stderr, /experimental Bun loader requires Bun >=1\.5\.0/)
     })
 
     it('should not register the plugin without the opt-in preload', async function () {
@@ -279,8 +279,7 @@ const onLoadPluginSupport = new Map()
 function hasOnLoadPlugin (binary) {
   let supported = onLoadPluginSupport.get(binary)
   if (supported === undefined) {
-    // process.versions.bun (unlike --revision) reports the numeric version on canaries too.
-    supported = gte(execFileSync(binary, ['-p', 'process.versions.bun'], { encoding: 'utf8' }).trim(), '1.4.6')
+    supported = gte(execFileSync(binary, ['-p', 'process.versions.bun'], { encoding: 'utf8' }).trim(), '1.5.0')
     onLoadPluginSupport.set(binary, supported)
   }
   return supported
