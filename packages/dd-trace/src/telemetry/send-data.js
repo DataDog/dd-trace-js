@@ -72,6 +72,7 @@ const getAgentlessTelemetryUrl = require('./agentless-url')
 
 let agentTelemetry = true
 let getTestOptimizationAgent
+let testOptimizationRequest
 
 /**
  * @param {import('../config/config-base')} config
@@ -87,7 +88,7 @@ function getHeaders (config, application, reqType, apiKey) {
     'content-type': 'application/json',
     'dd-telemetry-api-version': 'v2',
     'dd-telemetry-request-type': reqType,
-    'dd-session-id': config.tags['runtime-id'],
+    'dd-session-id': config.resource.DD_TAGS['runtime-id'],
   }
   if (config.DD_ROOT_JS_SESSION_ID) {
     headers['dd-root-session-id'] = config.DD_ROOT_JS_SESSION_ID
@@ -129,8 +130,7 @@ function getPayload (payload) {
  */
 function sendData (config, application, host, reqType, payload = {}, cb = () => {}) {
   const {
-    hostname,
-    port,
+    agent: { DD_AGENT_HOST: hostname, DD_TRACE_AGENT_PORT: port },
     isCiVisibility,
     testOptimization,
   } = config
@@ -142,8 +142,13 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
     config.tracing.DD_TRACE_EXPERIMENTAL_EXPORTER === 'agentless'
   const isAgentlessMode = isCiVisibilityAgentlessMode || isApmTracingAgentlessMode
 
-  if (isCiVisibility && getTestOptimizationAgent === undefined) {
-    ({ getAgent: getTestOptimizationAgent } = require('../ci-visibility/exporters/agents'))
+  if (isCiVisibility) {
+    if (getTestOptimizationAgent === undefined) {
+      ({ getAgent: getTestOptimizationAgent } = require('../ci-visibility/exporters/agents'))
+    }
+    if (testOptimizationRequest === undefined) {
+      ({ sendRequest: testOptimizationRequest } = require('../ci-visibility/exporters/telemetry-request'))
+    }
   }
 
   if (isAgentlessMode) {
@@ -166,21 +171,27 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
     path: isAgentlessMode ? '/api/v2/apmtelemetry' : '/telemetry/proxy/api/v2/apmtelemetry',
     headers: getHeaders(config, application, reqType, isAgentlessMode ? config.DD_API_KEY : undefined),
   }
-  if (isCiVisibility) options.agent = getTestOptimizationAgent(url)
+  if (isCiVisibility) {
+    options.agent = getTestOptimizationAgent(url)
+    // Test Optimization runs inside test processes, where HTTP mocks can intercept its telemetry.
+    options.bypassInterceptors = true
+  }
 
   const data = JSON.stringify({
     api_version: 'v2',
     naming_schema_version: config.tracing.DD_TRACE_SPAN_ATTRIBUTE_SCHEMA ?? '',
     request_type: reqType,
     tracer_time: Math.floor(Date.now() / 1000),
-    runtime_id: config.tags['runtime-id'],
+    runtime_id: config.resource.DD_TAGS['runtime-id'],
     seq_id: ++seqId,
     payload: getPayload(payload),
     application,
     host,
   })
 
-  request(data, options, (error) => {
+  const sendRequest = isCiVisibility ? testOptimizationRequest : request
+
+  sendRequest(data, options, (error) => {
     if (!isAgentlessMode && error && config.DD_API_KEY && config.agent.DD_SITE) {
       if (agentTelemetry) {
         log.warn('Agent telemetry failed, started agentless telemetry')
@@ -202,7 +213,7 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
         path: '/api/v2/apmtelemetry',
       }
       if (isCiVisibility) backendOptions.agent = getTestOptimizationAgent(backendUrl)
-      request(data, backendOptions, (error) => {
+      sendRequest(data, backendOptions, (error) => {
         if (error) {
           log.error('Error sending telemetry data', error)
         }

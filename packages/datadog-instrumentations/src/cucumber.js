@@ -28,7 +28,7 @@ const {
   CUCUMBER_WORKER_TELEMETRY_PAYLOAD_CODE,
   getIsFaultyEarlyFlakeDetection,
   applySkippedCoverageToCoverage,
-  getTestCoverageLinesPercentage,
+  getTestCoverageLinesData,
   recordTestManagementExecution,
   recordAttemptToFixExecution,
   collectTestOptimizationSummariesFromTraces,
@@ -120,7 +120,7 @@ let eventDataCollector = null
 let pickleByFile = {}
 let pickleResultByFile = {}
 
-let skippableSuites = []
+let skippableSuites
 let skippableSuitesCoverage
 let skippedSuitesCoverage = {}
 let itrCorrelationId = ''
@@ -192,7 +192,7 @@ function getCucumberTestSessionCoverageFiles () {
 }
 
 function resetSuiteSkippingRunState () {
-  skippableSuites = []
+  skippableSuites = undefined
   skippableSuitesCoverage = undefined
   skippedSuitesCoverage = {}
   skippedSuites = []
@@ -485,7 +485,7 @@ function handleParallelTestCaseFinished (pickle, worstTestStepResult, usesNumeri
       attemptToFixTestsByTestFullname.set(testFullname, testStatuses)
     }
 
-    if (status === 'skip' || testStatuses.length === testManagementAttemptToFixRetries + 1) {
+    if (status === 'skip' || status === 'fail' || testStatuses.length === testManagementAttemptToFixRetries + 1) {
       finished.push(getTestStatusFromAttemptToFixExecutions(testStatuses))
       attemptToFixTestsByTestFullname.delete(testFullname)
     }
@@ -696,24 +696,25 @@ function getErrorFromCucumberResult (cucumberResult) {
   return error
 }
 
-function getShouldBeSkippedSuite (pickle, suitesToSkip) {
+/**
+ * @param {{ uri: string, tags: Array<{ name: string }> }} pickle
+ * @param {Set<string>} suitesToSkip
+ */
+function getSkippedSuitePath (pickle, suitesToSkip) {
   const testSuitePath = getTestSuitePath(pickle.uri, process.cwd())
-  const isUnskippable = isMarkedAsUnskippable(pickle)
-  const isSkipped = suitesToSkip.includes(testSuitePath)
-
-  return [isSkipped && !isUnskippable, testSuitePath]
+  if (suitesToSkip.has(testSuitePath) && !isMarkedAsUnskippable(pickle)) return testSuitePath
 }
 
 // From cucumber@>=11
 function getFilteredPicklesNew (coordinator, suitesToSkip) {
   return coordinator.sourcedPickles.reduce((acc, sourcedPickle) => {
     const { pickle } = sourcedPickle
-    const [shouldBeSkipped, testSuitePath] = getShouldBeSkippedSuite(pickle, suitesToSkip)
+    const testSuitePath = getSkippedSuitePath(pickle, suitesToSkip)
 
-    if (shouldBeSkipped) {
-      acc.skippedSuites.add(testSuitePath)
-    } else {
+    if (testSuitePath === undefined) {
       acc.picklesToRun.push(sourcedPickle)
+    } else {
+      acc.skippedSuites.add(testSuitePath)
     }
     return acc
   }, { skippedSuites: new Set(), picklesToRun: [] })
@@ -722,12 +723,12 @@ function getFilteredPicklesNew (coordinator, suitesToSkip) {
 function getFilteredPickles (runtime, suitesToSkip) {
   return runtime.pickleIds.reduce((acc, pickleId) => {
     const pickle = runtime.eventDataCollector.getPickle(pickleId)
-    const [shouldBeSkipped, testSuitePath] = getShouldBeSkippedSuite(pickle, suitesToSkip)
+    const testSuitePath = getSkippedSuitePath(pickle, suitesToSkip)
 
-    if (shouldBeSkipped) {
-      acc.skippedSuites.add(testSuitePath)
-    } else {
+    if (testSuitePath === undefined) {
       acc.picklesToRun.push(pickleId)
+    } else {
+      acc.skippedSuites.add(testSuitePath)
     }
     return acc
   }, { skippedSuites: new Set(), picklesToRun: [] })
@@ -1027,14 +1028,15 @@ function wrapRun (pl, isLatestVersion, version) {
           isDisabled = testProperties.disabled
           isQuarantined = testProperties.quarantined
 
-          if (isAttemptToFixRetry) {
+          if (isAttemptToFix) {
             const statuses = lastStatusByPickleId.get(this.pickle.id)
-            if (statuses.length === testManagementAttemptToFixRetries + 1) {
+            const isLastAttemptToFix = status === 'fail' || statuses.length === testManagementAttemptToFixRetries + 1
+            if (isLastAttemptToFix && status !== 'skip') {
               const { pass, fail } = statuses.reduce((acc, status) => {
                 acc[status]++
                 return acc
               }, { pass: 0, fail: 0 })
-              hasFailedAllRetries = fail === testManagementAttemptToFixRetries + 1
+              hasFailedAllRetries = fail === statuses.length
               hasPassedAllRetries = pass === testManagementAttemptToFixRetries + 1
               hasFailedAttemptToFix = fail > 0
             }
@@ -1149,7 +1151,8 @@ function wrapRun (pl, isLatestVersion, version) {
 
         const statuses = lastStatusByPickleId.get(this.pickle.id)
         const isLastEfdRetry = isEfdRetry && statuses?.length === efdRetryCount + 1
-        const isLastAttemptToFixRetry = isAttemptToFix && statuses?.length === testManagementAttemptToFixRetries + 1
+        const isLastAttemptToFixRetry = isAttemptToFix &&
+          (status === 'fail' || status === 'skip' || statuses?.length === testManagementAttemptToFixRetries + 1)
 
         // Intermediate (non-last EFD or ATF retries) executions do not report a final status
         const isIntermediateExecution = (isEfdRetry && !isLastEfdRetry) || (isAttemptToFix && !isLastAttemptToFixRetry)
@@ -1344,10 +1347,10 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
         { err: true }
 
       errorSkippableRequest = skippableResponse.err
-      skippableSuites = skippableResponse.skippableSuites ?? []
       skippableSuitesCoverage = skippableResponse.skippableSuitesCoverage
 
-      if (!errorSkippableRequest) {
+      if (!errorSkippableRequest && skippableResponse.skippableSuites?.length) {
+        skippableSuites = new Set(skippableResponse.skippableSuites)
         const filteredPickles = isCoordinator
           ? getFilteredPicklesNew(this, skippableSuites)
           : getFilteredPickles(this, skippableSuites)
@@ -1367,6 +1370,8 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
         }
 
         skippedSuites = [...filteredPickles.skippedSuites]
+      }
+      if (!errorSkippableRequest) {
         skippedSuitesCoverage = getSkippedSuitesCoverageForRun()
         writeCoverageBackfillToCache(skippedSuitesCoverage, getCoverageRootDir())
         itrCorrelationId = skippableResponse.itrCorrelationId
@@ -1529,14 +1534,12 @@ function getWrappedStart (start, frameworkVersion, isParallel = false, isCoordin
           if (hasBackfilledCoverage && hasGlobalCoverageMerged) {
             shouldRestoreCoverage = true
           }
+          const reportFiles = isTiaCoverageBackfillEnabled()
           if (shouldReportCodeCoverageLinesPct(hasBackfilledCoverage)) {
-            testCodeCoverageLinesTotal = getTestCoverageLinesPercentage(
-              originalCoverageMap,
-              undefined,
-              getCoverageRootDir()
-            )
-          }
-          if (isTiaCoverageBackfillEnabled()) {
+            const coverage = getTestCoverageLinesData(originalCoverageMap, undefined, getCoverageRootDir(), reportFiles)
+            testCodeCoverageLinesTotal = coverage.percentage
+            testSessionCoverageFiles = coverage.executableFiles
+          } else if (reportFiles) {
             testSessionCoverageFiles = getCucumberTestSessionCoverageFiles()
           }
         } catch {
@@ -1624,7 +1627,7 @@ function getWrappedRunTestCase (runTestCaseFunction, isNewerCucumberVersion = fa
     // If it's a worker, suite events are handled in `getWrappedParseWorkerMessage`
     if (!isWorker && !pickleResultByFile[testFileAbsolutePath]) { // first test in suite
       isUnskippable = isMarkedAsUnskippable(pickle)
-      isForcedToRun = isUnskippable && skippableSuites.includes(testSuitePath)
+      isForcedToRun = isUnskippable && skippableSuites?.has(testSuitePath) === true
 
       testSuiteStartCh.publish({
         testFileAbsolutePath,
@@ -1738,11 +1741,15 @@ function getWrappedRunTestCase (runTestCaseFunction, isNewerCucumberVersion = fa
     const lastTestStatus = testStatuses.at(-1)
 
     // Attempt to Fix owns retries for managed tests, including modified tests.
-    if (isAttemptToFix && lastTestStatus !== 'skip') {
+    // Retries continue only while every execution has passed.
+    if (isAttemptToFix && lastTestStatus === 'pass') {
       for (let retryIndex = 0; retryIndex < testManagementAttemptToFixRetries; retryIndex++) {
         numRetriesByPickleId.set(pickle.id, retryIndex + 1)
         // eslint-disable-next-line no-await-in-loop
         runTestCaseResult = await runTestCaseFunction.apply(this, arguments)
+        if (testStatuses.at(-1) !== 'pass') {
+          break
+        }
       }
     }
 
@@ -1785,7 +1792,10 @@ function getWrappedRunTestCase (runTestCaseFunction, isNewerCucumberVersion = fa
       }
     }
 
-    if (isAttemptToFix && testStatuses.length === testManagementAttemptToFixRetries + 1) {
+    if (
+      isAttemptToFix &&
+      (testStatuses.includes('fail') || testStatuses.length === testManagementAttemptToFixRetries + 1)
+    ) {
       testStatus = getTestStatusFromAttemptToFixExecutions(testStatuses)
       if (testStatus === 'fail') {
         this.success = false

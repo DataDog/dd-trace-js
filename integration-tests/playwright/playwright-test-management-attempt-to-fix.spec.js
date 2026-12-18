@@ -166,8 +166,16 @@ describePlaywrightTestManagement(({ contextNewVersions, it, runtime }) => {
               return
             }
 
+            const expectedFailedTestExecutions = shouldAlwaysPass
+              ? ATTEMPT_TO_FIX_NUM_RETRIES + 1
+              : shouldFailSometimes
+                ? 2
+                : 1
+            const expectedTotalExecutions = (ATTEMPT_TO_FIX_NUM_RETRIES + 1) + expectedFailedTestExecutions
+            const expectedRetryExecutions = ATTEMPT_TO_FIX_NUM_RETRIES + (expectedFailedTestExecutions - 1)
+
             if (isAttemptingToFix) {
-              assert.strictEqual(attemptedToFixTests.length, 2 * (ATTEMPT_TO_FIX_NUM_RETRIES + 1))
+              assert.strictEqual(attemptedToFixTests.length, expectedTotalExecutions)
             } else {
               assert.strictEqual(attemptedToFixTests.length, 2)
             }
@@ -177,7 +185,7 @@ describePlaywrightTestManagement(({ contextNewVersions, it, runtime }) => {
                 test.meta[TEST_MANAGEMENT_IS_DISABLED] === 'true'
               ).length
               // disabled tests with attemptToFix still run and are retried
-              assert.strictEqual(numDisabledTests, 2 * (ATTEMPT_TO_FIX_NUM_RETRIES + 1))
+              assert.strictEqual(numDisabledTests, expectedTotalExecutions)
               // disabled tests with attemptToFix should not be skipped - they should run with pass/fail status
               const skippedDisabledTests = attemptedToFixTests.filter(test =>
                 test.meta[TEST_MANAGEMENT_IS_DISABLED] === 'true' &&
@@ -191,7 +199,7 @@ describePlaywrightTestManagement(({ contextNewVersions, it, runtime }) => {
                 test.meta[TEST_MANAGEMENT_IS_QUARANTINED] === 'true'
               ).length
               // quarantined tests still run and are retried
-              assert.strictEqual(numQuarantinedTests, 2 * (ATTEMPT_TO_FIX_NUM_RETRIES + 1))
+              assert.strictEqual(numQuarantinedTests, expectedTotalExecutions)
             }
 
             // Retried tests are in randomly order, so we just count number of tests
@@ -219,8 +227,8 @@ describePlaywrightTestManagement(({ contextNewVersions, it, runtime }) => {
 
             // One of the tests is passing always
             if (isAttemptingToFix) {
-              assert.strictEqual(countAttemptToFixTests, 2 * (ATTEMPT_TO_FIX_NUM_RETRIES + 1))
-              assert.strictEqual(countRetriedAttemptToFixTests, 2 * ATTEMPT_TO_FIX_NUM_RETRIES)
+              assert.strictEqual(countAttemptToFixTests, expectedTotalExecutions)
+              assert.strictEqual(countRetriedAttemptToFixTests, expectedRetryExecutions)
               if (shouldAlwaysPass) {
                 assert.strictEqual(testsMarkedAsFailedAllRetries.length, 0)
                 assert.strictEqual(testsMarkedAsFailed, 0)
@@ -712,6 +720,204 @@ describePlaywrightTestManagement(({ contextNewVersions, it, runtime }) => {
           shouldIncludeFlakyTest: true,
         })
       })
+
+      it('excludes serial prerequisite reruns from attempt to fix accounting', async (receiver, run) => {
+        receiver.setTestManagementTests({
+          playwright: {
+            suites: {
+              'attempt-to-fix-serial-atr-test.js': {
+                tests: {
+                  'serial attempt to fix with atr sibling attempt to fix prerequisite': {
+                    properties: { attempt_to_fix: true },
+                  },
+                },
+              },
+            },
+          },
+        })
+        receiver.setSettings({
+          test_management: { enabled: true, attempt_to_fix_retries: ATTEMPT_TO_FIX_NUM_RETRIES },
+          flaky_test_retries_enabled: true,
+        })
+
+        const proc = run(
+          './node_modules/.bin/playwright test -c playwright.config.js attempt-to-fix-serial-atr-test.js --workers=1',
+          {
+            cwd: runtime.cwd,
+            env: {
+              ...getCiVisAgentlessConfig(receiver.port),
+              PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir('test-management-attempt-to-fix-serial'),
+              TEST_DIR: './ci-visibility/playwright-tests-test-management',
+              DD_CIVISIBILITY_DYNAMIC_ATR_ENABLED: 'false',
+              DD_CIVISIBILITY_FLAKY_RETRY_COUNT: '2',
+            },
+          }
+        )
+
+        const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+          proc,
+          ({ url }) => url === '/api/v2/citestcycle',
+          (payloads) => {
+            const tests = payloads.flatMap(({ payload }) => payload.events)
+              .filter(event => event.type === 'test')
+              .map(event => event.content)
+
+            const atfTests = tests.filter(
+              test => test.meta[TEST_NAME] === 'serial attempt to fix with atr sibling attempt to fix prerequisite'
+            )
+            const atfRetries = atfTests.filter(
+              test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.atf
+            )
+            const serialReruns = atfTests.filter(
+              test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.ext
+            )
+            const finalAtfTests = atfTests.filter(test => test.meta[TEST_FINAL_STATUS] !== undefined)
+
+            assert.strictEqual(atfRetries.length, ATTEMPT_TO_FIX_NUM_RETRIES)
+            assert.strictEqual(finalAtfTests.length, 1)
+            assert.strictEqual(finalAtfTests[0].meta[TEST_STATUS], 'fail')
+            assert.strictEqual(finalAtfTests[0].meta[TEST_FINAL_STATUS], 'fail')
+            assert.strictEqual(finalAtfTests[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+            assert.ok(serialReruns.every(test => test.meta[TEST_FINAL_STATUS] === undefined))
+            assert.ok(serialReruns.every(test => test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED] === undefined))
+          },
+          { hardTimeout: 120000 }
+        )
+
+        const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
+        assert.strictEqual(exitCode, 1)
+      })
+
+      it('releases ATF retry clones when a serial prerequisite fails and skips the original ATF test',
+        async (receiver, run) => {
+          receiver.setTestManagementTests({
+            playwright: {
+              suites: {
+                'attempt-to-fix-serial-skipped-test.js': {
+                  tests: {
+                    'serial attempt to fix after failing test attempt to fix after failing prerequisite': {
+                      properties: { attempt_to_fix: true },
+                    },
+                  },
+                },
+              },
+            },
+          })
+          receiver.setSettings({
+            test_management: { enabled: true, attempt_to_fix_retries: ATTEMPT_TO_FIX_NUM_RETRIES },
+          })
+
+          const proc = run(
+            './node_modules/.bin/playwright test -c playwright.config.js ' +
+            'attempt-to-fix-serial-skipped-test.js --workers=2 --retries=1',
+            {
+              cwd: runtime.cwd,
+              env: {
+                ...getCiVisAgentlessConfig(receiver.port),
+                PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir('test-management-attempt-to-fix-serial-skipped'),
+                TEST_DIR: './ci-visibility/playwright-tests-test-management',
+              },
+            }
+          )
+
+          const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+            proc,
+            ({ url }) => url === '/api/v2/citestcycle',
+            (payloads) => {
+              const tests = payloads.flatMap(({ payload }) => payload.events)
+                .filter(event => event.type === 'test')
+                .map(event => event.content)
+
+              const atfTests = tests.filter(
+                test => test.meta[TEST_NAME] ===
+                  'serial attempt to fix after failing test attempt to fix after failing prerequisite'
+              )
+              const atfRetries = atfTests.filter(
+                test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.atf
+              )
+              const failedAtfRetries = atfRetries.filter(test => test.meta[TEST_STATUS] === 'fail')
+              const passedAtfRetries = atfRetries.filter(test => test.meta[TEST_STATUS] === 'pass')
+
+              // Clone 1 passes, clone 2 fails and aborts clone 3.
+              assert.strictEqual(atfRetries.length, 2)
+              assert.strictEqual(passedAtfRetries.length, 1)
+              assert.strictEqual(failedAtfRetries.length, 1)
+              assert.strictEqual(failedAtfRetries[0].meta[TEST_FINAL_STATUS], 'fail')
+              assert.strictEqual(failedAtfRetries[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+            },
+            { hardTimeout: 60000 }
+          )
+
+          const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
+          assert.strictEqual(exitCode, 1)
+        })
+
+      it('finalizes passing ATF clones when a serial prerequisite fails with retries and skips the original ATF test',
+        async (receiver, run) => {
+          receiver.setTestManagementTests({
+            playwright: {
+              suites: {
+                'attempt-to-fix-serial-skipped-test.js': {
+                  tests: {
+                    'serial attempt to fix after failing test attempt to fix after failing prerequisite': {
+                      properties: { attempt_to_fix: true },
+                    },
+                  },
+                },
+              },
+            },
+          })
+          receiver.setSettings({
+            test_management: { enabled: true, attempt_to_fix_retries: ATTEMPT_TO_FIX_NUM_RETRIES },
+          })
+
+          const proc = run(
+            './node_modules/.bin/playwright test -c playwright.config.js ' +
+            'attempt-to-fix-serial-skipped-test.js --workers=2 --retries=1',
+            {
+              cwd: runtime.cwd,
+              env: {
+                ...getCiVisAgentlessConfig(receiver.port),
+                PLAYWRIGHT_OUTPUT_DIR: getUniqueOutputDir('test-management-attempt-to-fix-serial-skipped-pass'),
+                TEST_DIR: './ci-visibility/playwright-tests-test-management',
+                SHOULD_ALWAYS_PASS: '1',
+              },
+            }
+          )
+
+          const eventsPromise = receiver.gatherPayloadsUntilChildExit(
+            proc,
+            ({ url }) => url === '/api/v2/citestcycle',
+            (payloads) => {
+              const tests = payloads.flatMap(({ payload }) => payload.events)
+                .filter(event => event.type === 'test')
+                .map(event => event.content)
+
+              const atfTests = tests.filter(
+                test => test.meta[TEST_NAME] ===
+                  'serial attempt to fix after failing test attempt to fix after failing prerequisite'
+              )
+              const atfRetries = atfTests.filter(
+                test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.atf
+              )
+              const finalPassedRetries = atfRetries.filter(
+                test => test.meta[TEST_FINAL_STATUS] !== undefined
+              )
+
+              assert.strictEqual(atfRetries.length, ATTEMPT_TO_FIX_NUM_RETRIES)
+              assert.ok(atfRetries.every(test => test.meta[TEST_STATUS] === 'pass'))
+              assert.strictEqual(finalPassedRetries.length, 1)
+              assert.strictEqual(finalPassedRetries[0].meta[TEST_FINAL_STATUS], 'pass')
+              assert.strictEqual(finalPassedRetries[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'true')
+              const nonFinalRetries = atfRetries.filter(test => test !== finalPassedRetries[0])
+              assert.ok(nonFinalRetries.every(test => test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED] === undefined))
+            },
+            { hardTimeout: 60000 }
+          )
+
+          const [[exitCode]] = await Promise.all([once(proc, 'exit'), eventsPromise])
+          assert.strictEqual(exitCode, 1)
+        })
     })
 
     it('does not crash if the request to get test management tests fails', async (receiver, run) => {

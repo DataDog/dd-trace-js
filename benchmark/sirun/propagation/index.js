@@ -36,18 +36,13 @@ const baggage = {
   DD_TRACE_LEGACY_BAGGAGE_ENABLED: true,
 }
 
-// Benchmark CI runs this fixture on both revisions without loading the full Config.
 const config = {
   propagation: {
     DD_TRACE_PROPAGATION_STYLE_EXTRACT: styles,
     DD_TRACE_PROPAGATION_STYLE_INJECT: styles,
   },
+  tracing: { DD_APM_TRACING_ENABLED: true },
   baggage,
-  tracePropagationStyle: { extract: styles, inject: styles },
-  baggageMaxBytes: baggage.DD_TRACE_BAGGAGE_MAX_BYTES,
-  baggageMaxItems: baggage.DD_TRACE_BAGGAGE_MAX_ITEMS,
-  baggageTagKeys: baggage.DD_TRACE_BAGGAGE_TAG_KEYS,
-  legacyBaggageEnabled: baggage.DD_TRACE_LEGACY_BAGGAGE_ENABLED,
   DD_TRACE_X_DATADOG_TAGS_MAX_LENGTH: 512,
   DD_TRACE_PROPAGATION_EXTRACT_FIRST: false,
   DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT: 'continue',

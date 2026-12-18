@@ -3,6 +3,8 @@
 const assert = require('node:assert/strict')
 const cp = require('node:child_process')
 const fs = require('node:fs')
+const http = require('node:http')
+const https = require('node:https')
 const { hostname: getHostname } = require('node:os')
 const zlib = require('node:zlib')
 const { inspect } = require('node:util')
@@ -21,11 +23,14 @@ const { createEfdRetryPolicy } = require('../../../src/ci-visibility/efd-retry-p
 const {
   FINAL_FLUSH_FALLBACK_DELAY,
   FINAL_FLUSH_TIMEOUT,
+  TELEMETRY_FLUSH_TIMEOUT,
 } = require('../../../src/ci-visibility/final-flush')
 const getConfig = require('../../../src/config')
+const { getHttpClient } = require('../../../src/exporters/common/http-clients')
 const { defaults } = require('../../../src/config/defaults')
 const ciVisibilityLog = require('../../../src/log')
 const telemetry = require('../../../src/telemetry')
+const telemetryRequest = require('../../../src/ci-visibility/exporters/telemetry-request')
 const { incrementCountMetric: actualIncrementCountMetric } = require('../../../src/ci-visibility/telemetry')
 const { sendGitMetadata: actualSendGitMetadataRequest } =
   require('../../../src/ci-visibility/exporters/git/git_metadata')
@@ -39,7 +44,7 @@ const {
 
 const sketchesJsPath = require.resolve('../../../../../vendor/dist/@datadog/sketches-js')
 const DEFAULT_AGENT_URL = new URL(
-  `http://${defaults.hostname}:${defaults.port}`
+  `http://${defaults['agent.DD_AGENT_HOST']}:${defaults['agent.DD_TRACE_AGENT_PORT']}`
 )
 
 let sendGitMetadataRequest = actualSendGitMetadataRequest
@@ -89,8 +94,7 @@ class CiVisibilityExporter extends CiVisibilityExporterBase {
     const { url = DEFAULT_AGENT_URL, ...tracerConfig } = config
     super({
       agent: { DD_TRACE_AGENT_URL: url },
-      resource: {},
-      tags: {},
+      resource: { DD_TAGS: {} },
       testOptimization: {},
       flush: { DD_TRACE_FLUSH_INTERVAL: defaults['flush.DD_TRACE_FLUSH_INTERVAL'] },
       ...tracerConfig,
@@ -131,6 +135,15 @@ describe('CI Visibility Exporter', () => {
   afterEach(() => {
     getConfig().DD_API_KEY = originalApiKey
     sinon.restore()
+  })
+
+  describe('HTTP mocks', () => {
+    it('captures the HTTP clients for its requests when it starts', () => {
+      assert.ok(new CiVisibilityExporter({ url }))
+
+      assert.notStrictEqual(getHttpClient('http:'), http)
+      assert.notStrictEqual(getHttpClient('https:'), https)
+    })
   })
 
   describe('filterConfiguration', () => {
@@ -574,9 +587,10 @@ describe('CI Visibility Exporter', () => {
         const ciVisibilityExporter = new CiVisibilityExporter({
           url,
           testOptimization: { DD_CIVISIBILITY_ITR_ENABLED: true },
-          resource: {},
-          tags: {
-            'test.configuration.my_custom_config': 'my_custom_config_value',
+          resource: {
+            DD_TAGS: {
+              'test.configuration.my_custom_config': 'my_custom_config_value',
+            },
           },
         })
 
@@ -1094,9 +1108,10 @@ describe('CI Visibility Exporter', () => {
             DD_CIVISIBILITY_ITR_ENABLED: true,
             DD_CIVISIBILITY_GIT_UPLOAD_ENABLED: true,
           },
-          resource: {},
-          tags: {
-            'test.configuration.my_custom_config_2': 'my_custom_config_value_2',
+          resource: {
+            DD_TAGS: {
+              'test.configuration.my_custom_config_2': 'my_custom_config_value_2',
+            },
           },
         })
 
@@ -1537,42 +1552,120 @@ describe('CI Visibility Exporter', () => {
       )
     })
 
-    for (const outcome of ['success', 'error', 'timeout']) {
-      it(`flushes telemetry after the shutdown data flush completes with ${outcome}`, () => {
-        const clock = sinon.useFakeTimers()
-        const flushTelemetry = sinon.stub(telemetry, 'flush')
-        const logError = sinon.stub(ciVisibilityLog, 'error')
-        const beforeExitHandlers = globalThis[Symbol.for('dd-trace')].beforeExitHandlers
-        let beforeExitHandler
-        try {
-          const exporter = new CiVisibilityExporter({ url })
-          beforeExitHandler = [...beforeExitHandlers].at(-1)
-          let completeWriter
-          exporter._isInitialized = true
-          exporter._writer = { flush: done => { completeWriter = done } }
+    for (const trigger of ['final flush', 'beforeExit']) {
+      for (const outcome of ['success', 'error', 'timeout']) {
+        it(`flushes telemetry after ${trigger} data flush completes with ${outcome}`, () => {
+          const clock = sinon.useFakeTimers()
+          let completeTelemetry
+          const flushTelemetry = sinon.stub(telemetry, 'flush')
+          const waitForTelemetry = sinon.stub(telemetryRequest, 'waitForPendingRequests').callsFake(cb => {
+            completeTelemetry = cb
+          })
+          const logError = sinon.stub(ciVisibilityLog, 'error')
+          const beforeExitHandlers = globalThis[Symbol.for('dd-trace')].beforeExitHandlers
+          let beforeExitHandler
+          try {
+            const exporter = new CiVisibilityExporter({ url })
+            beforeExitHandler = [...beforeExitHandlers].at(-1)
+            let completeWriter
+            exporter._isInitialized = true
+            exporter._writer = { flush: done => { completeWriter = done } }
 
-          beforeExitHandler()
-          sinon.assert.notCalled(flushTelemetry)
+            const onDone = sinon.spy()
+            if (trigger === 'beforeExit') beforeExitHandler()
+            else exporter.flush(onDone)
+            sinon.assert.notCalled(flushTelemetry)
+            sinon.assert.notCalled(waitForTelemetry)
 
-          const error = outcome === 'error' ? new Error('Upload failed') : undefined
-          if (outcome === 'timeout') clock.tick(FINAL_FLUSH_TIMEOUT + FINAL_FLUSH_FALLBACK_DELAY)
-          else completeWriter(error)
+            const error = outcome === 'error' ? new Error('Upload failed') : undefined
+            if (outcome === 'timeout') clock.tick(FINAL_FLUSH_TIMEOUT + FINAL_FLUSH_FALLBACK_DELAY)
+            else completeWriter(error)
 
-          sinon.assert.calledOnceWithExactly(flushTelemetry)
-          if (outcome === 'success') {
-            sinon.assert.notCalled(logError)
-          } else {
-            sinon.assert.calledOnce(logError)
-            sinon.assert.callOrder(logError, flushTelemetry)
-            if (outcome === 'error') assert.strictEqual(logError.firstCall.args[1], error)
-            else assert.strictEqual(logError.firstCall.args[1].code, 'ERR_DD_TEST_OPTIMIZATION_FLUSH_TIMEOUT')
+            sinon.assert.calledOnceWithExactly(flushTelemetry)
+            sinon.assert.calledOnce(waitForTelemetry)
+            sinon.assert.callOrder(flushTelemetry, waitForTelemetry)
+            assert.strictEqual(typeof completeTelemetry, 'function')
+            if (trigger === 'final flush') sinon.assert.notCalled(onDone)
+
+            completeTelemetry()
+            if (trigger === 'final flush') {
+              sinon.assert.calledOnce(onDone)
+              if (outcome === 'success') assert.strictEqual(onDone.firstCall.args[0], undefined)
+              else if (outcome === 'error') assert.strictEqual(onDone.firstCall.args[0], error)
+              else assert.strictEqual(onDone.firstCall.args[0].code, 'ERR_DD_TEST_OPTIMIZATION_FLUSH_TIMEOUT')
+            }
+
+            if (outcome === 'success') {
+              sinon.assert.notCalled(logError)
+            } else {
+              sinon.assert.calledOnce(logError)
+              sinon.assert.callOrder(logError, flushTelemetry, waitForTelemetry)
+              if (outcome === 'error') assert.strictEqual(logError.firstCall.args[1], error)
+              else assert.strictEqual(logError.firstCall.args[1].code, 'ERR_DD_TEST_OPTIMIZATION_FLUSH_TIMEOUT')
+            }
+          } finally {
+            beforeExitHandlers.delete(beforeExitHandler)
+            clock.restore()
           }
-        } finally {
-          beforeExitHandlers.delete(beforeExitHandler)
-          clock.restore()
-        }
-      })
+        })
+      }
     }
+
+    it('bounds waiting for telemetry flush so a stalled telemetry endpoint cannot hang shutdown', () => {
+      const clock = sinon.useFakeTimers()
+      const flushTelemetry = sinon.stub(telemetry, 'flush')
+      const waitForTelemetry = sinon.stub(telemetryRequest, 'waitForPendingRequests')
+      try {
+        const exporter = new CiVisibilityExporter({ url })
+        exporter._isInitialized = true
+        exporter._writer = { flush: done => done() }
+        const onDone = sinon.spy()
+
+        exporter.flush(onDone)
+        sinon.assert.calledOnceWithExactly(flushTelemetry)
+        sinon.assert.calledOnce(waitForTelemetry)
+        sinon.assert.notCalled(onDone)
+
+        clock.tick(TELEMETRY_FLUSH_TIMEOUT - 1)
+        sinon.assert.notCalled(onDone)
+
+        clock.tick(1)
+        sinon.assert.calledOnceWithExactly(onDone, undefined)
+      } finally {
+        clock.restore()
+      }
+    })
+
+    it('completes final flush if telemetry flush throws synchronously', () => {
+      const telemetryError = new Error('Telemetry flush failed')
+      const flushTelemetry = sinon.stub(telemetry, 'flush').throws(telemetryError)
+      const waitForTelemetry = sinon.stub(telemetryRequest, 'waitForPendingRequests')
+      const logError = sinon.stub(ciVisibilityLog, 'error')
+      const exporter = new CiVisibilityExporter({ url })
+      exporter._isInitialized = true
+      exporter._writer = { flush: done => done() }
+      const onDone = sinon.spy()
+
+      exporter.flush(onDone)
+
+      sinon.assert.calledOnce(flushTelemetry)
+      sinon.assert.notCalled(waitForTelemetry)
+      sinon.assert.calledOnceWithExactly(logError, 'Error flushing Test Optimization telemetry', telemetryError)
+      sinon.assert.calledOnceWithExactly(onDone, undefined)
+    })
+
+    it('does not flush telemetry on non-final flushes without a callback', () => {
+      const flushTelemetry = sinon.stub(telemetry, 'flush')
+      const waitForTelemetry = sinon.stub(telemetryRequest, 'waitForPendingRequests')
+      const exporter = new CiVisibilityExporter({ url })
+      exporter._isInitialized = true
+      exporter._writer = { flush: done => done() }
+
+      exporter.flush()
+
+      sinon.assert.notCalled(flushTelemetry)
+      sinon.assert.notCalled(waitForTelemetry)
+    })
 
     it('reuses an expired final flush when exporter initialization never completes', () => {
       const clock = sinon.useFakeTimers()
@@ -2073,9 +2166,11 @@ describe('CI Visibility Exporter', () => {
           },
         }
         const ciVisibilityExporter = new CiVisibilityExporter({
-          resource: { DD_SERVICE: 'my-service' },
-          env: 'ci',
-          version: '1.0.0',
+          resource: {
+            DD_ENV: 'ci',
+            DD_VERSION: '1.0.0',
+            DD_SERVICE: 'my-service',
+          },
           url,
           testOptimization: { DD_TEST_FAILED_TEST_REPLAY_ENABLED: true },
         })

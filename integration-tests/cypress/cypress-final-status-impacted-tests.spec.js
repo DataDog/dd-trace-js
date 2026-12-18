@@ -22,6 +22,7 @@ const {
   TEST_IS_NEW,
   TEST_IS_RETRY,
   TEST_SUITE,
+  TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX,
   TEST_MANAGEMENT_IS_QUARANTINED,
   TEST_MANAGEMENT_IS_DISABLED,
   TEST_NAME,
@@ -269,7 +270,12 @@ moduleTypes.forEach(({
               assert.ok(afterHookFailed, 'test with failing after() not found')
               assert.strictEqual(afterHookFailed.meta[TEST_FINAL_STATUS], 'fail')
 
-              // Hooks: before() failure causes tests in the suite to be skipped
+              // Cypress attributes a failed before() to the first test and skips the remaining tests.
+              const setupFailure = tests.find(t =>
+                t.resource === 'cypress/e2e/hook-describe-error.cy.js.before inherits the setup failure'
+              )
+              assert.strictEqual(setupFailure.meta[TEST_FINAL_STATUS], 'fail')
+              assert.match(setupFailure.meta[ERROR_MESSAGE], /error in before hook/)
               const beforeHookSkipped = tests.find(t =>
                 t.resource === 'cypress/e2e/hook-describe-error.cy.js.before will be skipped'
               )
@@ -737,19 +743,12 @@ moduleTypes.forEach(({
               assert.strictEqual(quarantinedAfterEach.meta[TEST_MANAGEMENT_IS_QUARANTINED], 'true')
               assert.strictEqual(quarantinedAfterEach.meta[TEST_FINAL_STATUS], 'skip')
 
-              // 1 original + 1 ATF retry = 2 executions; all fail (default behavior)
+              // Failing ATF test stops on the first failure (1 execution)
               const atfTests = tests.filter(t => t.meta[TEST_NAME] === 'attempt to fix is attempt to fix')
-              assert.strictEqual(atfTests.length, 2)
-
-              const sorted = atfTests.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0))
-              sorted.forEach((test, idx) => {
-                if (idx < sorted.length - 1) {
-                  assert.ok(!(TEST_FINAL_STATUS in test.meta),
-                  `TEST_FINAL_STATUS should not be set on intermediate ATF run ${idx}`)
-                } else {
-                  assert.strictEqual(test.meta[TEST_FINAL_STATUS], 'fail')
-                }
-              })
+              assert.strictEqual(atfTests.length, 1)
+              assert.strictEqual(atfTests[0].meta[TEST_STATUS], 'fail')
+              assert.strictEqual(atfTests[0].meta[TEST_FINAL_STATUS], 'fail')
+              assert.strictEqual(atfTests[0].meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
             }, { hardTimeout: 60000 })
 
         await Promise.all([

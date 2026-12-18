@@ -39,11 +39,7 @@ const processor = new LLMObsSpanProcessor({
   llmobs: {
     DD_LLMOBS_ENABLED: true,
   },
-  // The comparison baseline reads these tags from the top level.
-  version,
-  env,
-  service,
-  resource: { DD_SERVICE: service },
+  resource: { DD_ENV: env, DD_SERVICE: service, DD_VERSION: version },
   parsedDdTags: {},
 })
 

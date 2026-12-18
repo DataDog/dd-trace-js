@@ -476,18 +476,35 @@ describe('span processor', () => {
       assert.strictEqual(payload.meta.intent, 'Check the weather')
     })
 
-    it('omits intent when a user processor redacts inputs and outputs', () => {
+    it('passes the intent to a user processor and keeps it when unchanged', () => {
+      let received
       processor.setUserSpanProcessor(span => {
-        span.input[0].content = '[redacted]'
-        span.output[0].content = '[redacted]'
+        received = span.intent
         return span
       })
 
       const { meta } = processToolIntent()
-      assert.strictEqual(meta.input.value, '[redacted]')
-      assert.strictEqual(meta.output.value, '[redacted]')
-      assert.strictEqual(Object.hasOwn(meta, 'intent'), false)
+      assert.strictEqual(received, 'Check the weather')
+      assert.strictEqual(meta.intent, 'Check the weather')
     })
+
+    for (const [how, change, expected] of [
+      ['leaves alone', () => {}, 'Check the weather'],
+      ['redacts', span => { span.intent = '[redacted]' }, '[redacted]'],
+      ['sets to undefined', span => { span.intent = undefined }, undefined],
+      ['deletes', span => { delete span.intent }, undefined],
+    ]) {
+      it(`sends the intent that a user processor ${how}`, () => {
+        processor.setUserSpanProcessor(span => {
+          change(span)
+          return span
+        })
+
+        const { meta } = processToolIntent()
+        assert.strictEqual(meta.intent, expected)
+        assert.strictEqual(Object.hasOwn(meta, 'intent'), expected !== undefined)
+      })
+    }
 
     it('preserves existing span event metadata _dd fields when setting cost tags', () => {
       span = {
@@ -677,6 +694,39 @@ describe('span processor', () => {
       assert.strictEqual(payload.status, 'error')
 
       assertObjectContains(payload.tags, ['error_type:Error'])
+    })
+
+    it('uses the class name of an error subclass without its own name', () => {
+      class FooError extends Error {}
+
+      span = {
+        context () {
+          return {
+            _tags: {
+              error: new FooError('error message'),
+            },
+            getTags () { return this._tags },
+            getTag (key) { return this._tags[key] },
+            setTag (key, value) { this._tags[key] = value },
+            toTraceId () { return '123' },
+            toSpanId () { return '456' },
+          }
+        },
+      }
+
+      LLMObsTagger.tagMap.set(span, {
+        '_ml_obs.meta.span.kind': 'llm',
+      })
+
+      processor.process(span)
+      const payload = writer.append.getCall(0).firstArg
+
+      assert.strictEqual(payload.meta['error.message'], 'error message')
+      assert.strictEqual(payload.meta['error.type'], 'FooError')
+      assert.ok(payload.meta['error.stack'])
+      assert.strictEqual(payload.status, 'error')
+
+      assertObjectContains(payload.tags, ['error_type:FooError'])
     })
 
     it('uses the span name from the tag if provided', () => {

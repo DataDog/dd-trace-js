@@ -11,7 +11,7 @@ const {
 const shimmer = require('../../datadog-shimmer')
 const Tracer = require('./opentracing/tracer')
 const Scope = require('./scope')
-const { isError } = require('./util')
+const { getErrorType, isError } = require('./util')
 const { DataStreamsCheckpointer, DataStreamsManager, DataStreamsProcessor } = require('./datastreams')
 const { IS_SERVERLESS } = require('./serverless')
 const { flushServerlessTelemetry } = require('./flush')
@@ -41,7 +41,7 @@ class DatadogTracer extends Tracer {
     // Curated frameworks (e.g. Next.js) silently no-op when loaded first and their users enable
     // no logging (#5430 / #5432), so surface those unconditionally.
     flushFrameworkWarnings(logDiagnostic)
-    if (config.startupLogs) {
+    if (config.logging.DD_TRACE_STARTUP_LOGS) {
       flushLoadOrderWarnings(logDiagnostic)
     }
 
@@ -59,7 +59,7 @@ class DatadogTracer extends Tracer {
   }
 
   configure (config) {
-    this._prioritySampler.configure(config.env, config.sampling, config)
+    this._prioritySampler.configure(config.resource.DD_ENV, config.sampling, config)
     this.#configureDataStreams(config.dataStreams.DD_DATA_STREAMS_ENABLED)
   }
 
@@ -219,7 +219,7 @@ class DatadogTracer extends Tracer {
 function addError (span, error) {
   if (isError(error)) {
     span.addTags({
-      [ERROR_TYPE]: error.name,
+      [ERROR_TYPE]: getErrorType(error),
       [ERROR_MESSAGE]: error.message,
       [ERROR_STACK]: error.stack,
     })

@@ -180,18 +180,23 @@ describe('Plugin', () => {
 
             // due to bug in couchbase for these versions (see JSCBC-945)
             if (!semver.satisfies(resolvedVersion, '3.2.0 - 3.2.1')) {
-              it('should catch errors in callback and report error in trace', done => {
+              it('should catch errors in callback and report error in trace', async () => {
                 const invalidQuery = 'SELECT'
                 const cb = sinon.spy()
-                agent
-                  .assertSomeTraces(traces => {
-                    const span = traces[0][0]
-                    sinon.assert.calledOnce(cb)
-                    // different couchbase sdk versions will have different error messages/types
-                    assert.strictEqual(span.error, 1)
-                  }).then(done).catch(done)
-                temporaryWarningExceptions.add(callbackDeprecationCode)
-                cluster.query(invalidQuery, cb)
+                await agent.assertSomeTraces(traces => {
+                  const span = traces[0][0]
+                  sinon.assert.calledOnce(cb)
+                  // different couchbase sdk versions will have different error messages/types
+                  assert.strictEqual(span.error, 1)
+                }, {
+                  operation: () => new Promise(resolve => {
+                    temporaryWarningExceptions.add(callbackDeprecationCode)
+                    cluster.query(invalidQuery, (err, result) => {
+                      cb(err, result)
+                      resolve()
+                    })
+                  }),
+                })
               })
             }
           })
