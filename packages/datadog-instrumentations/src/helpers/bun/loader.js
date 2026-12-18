@@ -13,7 +13,6 @@ const { publishModuleLoad } = require('../../../../dd-trace/src/esm-module-load'
 const log = require('../../../../dd-trace/src/log')
 const parse = require('../../../../../vendor/dist/module-details-from-path')
 const hooks = require('../hooks')
-const iitmExclusionRegExp = require('../iitm-exclusions')
 const { getDisabledInstrumentations, matchesInstrumentation } = require('../instrumentation-utils')
 const instrumentations = require('../instrumentations')
 const { isRelativeRequire } = require('../shared-utils')
@@ -116,10 +115,7 @@ function load ({ path }) {
         const contents = target ? rewrite(source, filename, format, target) : source
         return { contents: commonjs.wrap(/** @type {string} */ (contents), { package: name, path, version, baseDir }) }
       }
-      // Match the package and file, never a parent directory such as "middleware-service".
-      // The hook path for an entry point omits its filename, which can itself be excluded.
-      const modulePath = entry ? `${name}/${details.path.replaceAll('\\', '/')}` : path
-      if ((entry || hooks[name].esmFirst === true) && !iitmExclusionRegExp.test(modulePath)) {
+      if (entry || hooks[name].esmFirst === true) {
         // The original loads separately and is rewritten then.
         const facade = createFacade(filename, source, name, entry)
         if (facade) return { contents: facade }
