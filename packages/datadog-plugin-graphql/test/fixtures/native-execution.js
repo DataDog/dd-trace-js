@@ -5,6 +5,7 @@ const { dirname, join } = require('node:path')
 
 const dc = require('dc-polyfill')
 const { after, before, describe, it } = require('mocha')
+const semver = require('semver')
 
 const agent = require('../../../dd-trace/test/plugins/agent')
 const assertSubscriptionDelivery = require('../helpers/subscription')
@@ -159,7 +160,7 @@ describe('GraphQL.js native execution entry points', () => {
     assert.notStrictEqual(parentSpans[0].context().toTraceId(), parentSpans[1].context().toTraceId())
   })
 
-  it('preserves the native error for a non-callable default resolver', () => {
+  it('keeps GraphQL\'s own error for a non-callable default resolver', () => {
     const schema = graphql.buildSchema('type Query { value: String }')
     const args = graphql.validateExecutionArgs({
       schema,
@@ -180,6 +181,13 @@ describe('GraphQL.js native execution entry points', () => {
     assert.strictEqual(instrumented.errors.length, 1)
     assert.deepStrictEqual(instrumented.errors[0].path, ['value'])
     assert.ok(instrumented.errors[0].originalError instanceof TypeError)
-    assert.strictEqual(instrumented.errors[0].message, native.errors[0].message)
+    assert.strictEqual(native.errors[0].message, 'resolveFn is not a function')
+    // GraphQL wraps the resolver when graphql:resolve has a subscriber, so its own error names the wrapped function.
+    // Without process.getBuiltinModule (Node <20.16 and 21) GraphQL has no native channels and never wraps.
+    const wrapped = semver.satisfies(process.versions.node, '^20.16.0 || >=22.3.0')
+    assert.strictEqual(
+      instrumented.errors[0].message,
+      wrapped ? 'originalResolveFn is not a function' : 'resolveFn is not a function'
+    )
   })
 })
