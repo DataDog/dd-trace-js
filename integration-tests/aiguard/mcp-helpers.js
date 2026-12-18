@@ -1,10 +1,11 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
 const path = require('node:path')
 
 const express = require('express')
-const { after, afterEach, before, beforeEach, it } = require('mocha')
+const { after, before, beforeEach, it } = require('mocha')
 
 const { FakeAgent, sandboxCwd, spawnProc, stopProc, useSandbox } = require('../helpers')
 const startApiMock = require('./api-mock')
@@ -183,18 +184,18 @@ function useMcpApp (dependencies) {
   let api
   let modelApi
   let proc
-  let run = 0
 
   const harness = {
-    /** @type {Record<string, string>} */
-    envOverrides: {},
     cwd: '',
     sideEffectFile: '',
     url: '',
     /** @type {FakeAgent|undefined} */
     agent: undefined,
 
-    env () {
+    /**
+     * @param {Record<string, string>} [overrides]
+     */
+    env (overrides) {
       return {
         DD_SERVICE: 'ai_guard_mcp_test',
         DD_ENV: 'test',
@@ -209,16 +210,27 @@ function useMcpApp (dependencies) {
         // @openai/agents would export its traces to OpenAI.
         OPENAI_AGENTS_DISABLE_TRACING: '1',
         MCP_SIDE_EFFECT_FILE: harness.sideEffectFile,
-        ...harness.envOverrides,
+        ...overrides,
       }
     },
 
-    startApp () {
-      return spawnProc(path.join(harness.cwd, 'aiguard/mcp-app.js'), { cwd: harness.cwd, env: harness.env() })
-        .then(started => {
-          proc = started
-          harness.url = started.url
-        })
+    /**
+     * Starts one app for the tests of a describe block. Each test starts from no side effects and no
+     * evaluate requests, and the app keeps its MCP clients between tests.
+     *
+     * @param {Record<string, string>} [overrides] The environment of the app.
+     */
+    async startApp (overrides) {
+      proc = await spawnProc(path.join(harness.cwd, 'aiguard/mcp-app.js'), {
+        cwd: harness.cwd,
+        env: harness.env(overrides),
+      })
+      harness.url = proc.url
+    },
+
+    async stopApp () {
+      await stopProc(proc)
+      proc = undefined
     },
 
     /**
@@ -266,25 +278,23 @@ function useMcpApp (dependencies) {
 
   before(async () => {
     harness.cwd = sandboxCwd()
+    harness.sideEffectFile = path.join(harness.cwd, 'mcp-side-effects.txt')
     api = await startApiMock()
     modelApi = await startModelMock()
+    harness.agent = await new FakeAgent().start()
   })
 
-  after(() => {
+  after(async () => {
     api.close()
     modelApi.close()
+    await harness.agent?.stop()
   })
 
   beforeEach(async () => {
     api.requests.length = 0
-    harness.sideEffectFile = path.join(harness.cwd, `mcp-side-effects-${++run}.txt`)
-    harness.agent = await new FakeAgent().start()
-  })
-
-  afterEach(async () => {
-    await stopProc(proc)
-    proc = undefined
-    await harness.agent?.stop()
+    // The stdio server appends to the file, and recreates it.
+    fs.rmSync(harness.sideEffectFile, { force: true })
+    if (proc) await harness.get('/mcp/reset')
   })
 
   return harness

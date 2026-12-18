@@ -1,6 +1,6 @@
 'use strict'
 
-const { beforeEach, describe } = require('mocha')
+const { after, before, describe } = require('mocha')
 
 const { itLinksAnthropicMcpTools, useMcpApp } = require('./mcp-helpers')
 
@@ -19,7 +19,9 @@ describe('AIGuard MCP tools of the latest @anthropic-ai/sdk', () => {
     'zod',
   ])
 
-  beforeEach(harness.startApp)
+  before(() => harness.startApp())
+
+  after(() => harness.stopApp())
 
   itLinksAnthropicMcpTools(harness)
 })
