@@ -28,12 +28,13 @@ process.env.DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED = 'true'
 process.env.DD_FLAGGING_EVALUATION_COUNTS_ENABLED = 'true'
 process.env.DD_INSTRUMENTATION_TELEMETRY_ENABLED = 'false'
 
+const remoteConfigEnabled = process.env.DD_REMOTE_CONFIG_ENABLED === 'true'
 const requests = []
 const received = new EventEmitter()
 const server = http.createServer((request, response) => {
   if (request.url === '/info') {
     response.setHeader('Content-Type', 'application/json')
-    response.end(JSON.stringify({ endpoints: ['/evp_proxy/v2/'] }))
+    response.end(JSON.stringify({ endpoints: ['/evp_proxy/v2/', '/v0.7/config'] }))
     return
   }
   const chunks = []
@@ -43,6 +44,7 @@ const server = http.createServer((request, response) => {
     if (request.headers['content-encoding'] === 'gzip') bytes = zlib.gunzipSync(bytes)
     requests.push({ path: request.url, body: bytes.toString() })
     response.writeHead(202).end()
+    if (request.url === '/v0.7/config') received.emit('configuration')
     if (request.url.endsWith('/exposures')) received.emit('exposure')
     if (request.url.endsWith('/flagevaluation')) received.emit('evaluation')
   })
@@ -56,7 +58,7 @@ async function main () {
     service: 'offline-building-blocks',
     url: `http://127.0.0.1:${server.address().port}`,
     apmTracingEnabled: false,
-    remoteConfig: { enabled: false },
+    remoteConfig: { enabled: remoteConfigEnabled },
     startupLogs: false,
     telemetry: { enabled: false },
     experimental: { flaggingProvider: { enabled: false } },
@@ -86,8 +88,11 @@ async function main () {
     try {
       const exposure = once(received, 'exposure', { signal: controller.signal })
       const evaluation = once(received, 'evaluation', { signal: controller.signal })
+      const configurationRequest = remoteConfigEnabled
+        ? once(received, 'configuration', { signal: controller.signal })
+        : undefined
       // Attach the drain to discovery evidence before starting evaluations; observe both promises together.
-      const delivery = Promise.all([exposure.then(() => tracking.shutdown()), evaluation])
+      const delivery = Promise.all([exposure.then(() => tracking.shutdown()), evaluation, configurationRequest])
       for (let index = 0; index < 10; index++) {
         const result = await tracked.getBooleanDetails('test-flag', false, context)
         assert.strictEqual(result.value, first.value)
@@ -98,7 +103,9 @@ async function main () {
       clearTimeout(timeout)
     }
     assert.ok(!JSON.stringify(requests).includes('credential-canary'))
-    assert.ok(!requests.some(request => request.path.includes('/config/') || request.path.includes('remoteconfig')))
+    const configurationRequests = requests.filter(request => request.path.startsWith('/v0.7/config') ||
+      request.path.includes('/config/') || request.path.includes('remoteconfig'))
+    assert.deepStrictEqual(configurationRequests, [])
     const exposures = requests.filter(request => request.path.endsWith('/exposures'))
       .flatMap(request => JSON.parse(request.body).exposures)
     const evaluations = requests.filter(request => request.path.endsWith('/flagevaluation'))
@@ -107,7 +114,8 @@ async function main () {
     assert.ok(Number.isSafeInteger(exposures[0].timestamp))
     assert.strictEqual(exposures[0].flag.key, 'test-flag')
     assert.strictEqual(exposures[0].subject.id, 'subject')
-    assert.strictEqual(evaluations.reduce((total, event) => total + event.evaluation_count, 0), 10)
+    const evaluationCount = evaluations.reduce((total, event) => total + event.evaluation_count, 0)
+    assert.strictEqual(evaluationCount, 10)
     for (const event of evaluations) {
       assert.deepStrictEqual(event.context.evaluation, { country: 'US' })
       assert.strictEqual(event.targeting_key, 'subject')
@@ -115,8 +123,8 @@ async function main () {
     process.stdout.write(JSON.stringify({
       status: client.providerStatus,
       exposures: exposures.length,
-      evaluationCount: 10,
-      configurationRequests: 0,
+      evaluationCount,
+      configurationRequests: configurationRequests.length,
     }))
   } finally {
     tracking.shutdown()
