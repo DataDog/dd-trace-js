@@ -887,7 +887,9 @@ declare namespace tracer {
 
       aiguard?: {
         /**
-         * Set to `true` to enable the SDK.
+         * Set to `true` to enable AI Guard. With both `DD_API_KEY` and `DD_APP_KEY`, evaluations go
+         * directly to the API. If either key is missing, the configured Datadog Agent must advertise
+         * the AI Guard proxy and supply its own credentials or SDK evaluations reject with AIGuardClientError.
          * @env DD_AI_GUARD_ENABLED
          * Programmatic configuration takes precedence over the environment variables listed above.
          */
@@ -902,7 +904,7 @@ declare namespace tracer {
          */
         block?: boolean,
         /**
-         * URL of the AI Guard REST API.
+         * URL of the AI Guard REST API for direct requests. Ignored when using the Agent.
          * @env DD_AI_GUARD_ENDPOINT
          * Programmatic configuration takes precedence over the environment variables listed above.
          */

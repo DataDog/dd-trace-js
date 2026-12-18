@@ -313,6 +313,10 @@ class NamespaceManager extends Map {
       const { metrics, sketches } = namespace.toJSON()
 
       if (metrics) {
+        // Gauges use the flush interval in seconds. Rates already carry their own measurement interval.
+        for (const metric of metrics.series) {
+          if (metric.type === 'gauge') metric.interval = config.telemetry.DD_TELEMETRY_HEARTBEAT_INTERVAL / 1000
+        }
         sendData(config, application, host, 'generate-metrics', metrics)
       }
 
