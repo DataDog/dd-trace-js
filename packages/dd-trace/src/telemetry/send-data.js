@@ -194,8 +194,10 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
   }
   if (isCiVisibility) {
     options.agent = getTestOptimizationAgent(url)
-    // Test Optimization runs inside test processes, where HTTP mocks can intercept its telemetry.
+    // Test Optimization runs inside test processes, where HTTP mocks can intercept its telemetry
+    // and synchronous compilation or test work can delay response processing past the socket timeout.
     options.bypassInterceptors = true
+    options.deferTimeoutAbort = true
   }
 
   const data = JSON.stringify({
