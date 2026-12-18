@@ -89,6 +89,8 @@ const disabledTasks = new WeakSet()
 const quarantinedTasks = new WeakSet()
 const attemptToFixTasks = new WeakSet()
 const attemptToFixRetryTasks = new WeakSet()
+const attemptToFixFailedTasks = new WeakSet()
+const attemptToFixSkippedRetryResults = new WeakMap()
 const modifiedTasks = new WeakSet()
 const efdRetryTasks = new WeakSet()
 const efdDeterminedRetries = new WeakMap()
@@ -353,6 +355,9 @@ function getCurrentAttemptTestError (task, errors) {
 
 function wrapTestScopedFn (task, fn) {
   return shimmer.wrapFunction(fn, fn => function (...args) {
+    if (attemptToFixSkippedRetryResults.has(task) || efdSkippedRetryResults.has(task)) {
+      return
+    }
     return testFnCh.runStores(taskToCtx.get(task), () => fn.apply(this, args))
   })
 }
@@ -550,6 +555,9 @@ function getTaskFromHookArgs (args, fallbackTask) {
 function wrapSuiteHookFn (hookType, fn, fallbackTask) {
   return shimmer.wrapFunction(fn, fn => function (...args) {
     const task = getTaskFromHookArgs(args, fallbackTask)
+    if (attemptToFixSkippedRetryResults.has(task)) {
+      return
+    }
     const result = testFnCh.runStores(taskToCtx.get(task), () => fn.apply(this, args))
 
     if (hookType === 'beforeEach') {
@@ -778,6 +786,30 @@ function wrapVitestTestRunner (VitestTestRunner) {
       efdExecutionStartByTask.set(task, performance.now())
     }
 
+    const isAtf = attemptToFixTasks.has(task)
+    let lastExecutionStatus = task.result.state
+    if (lastExecutionStatus === 'run' && numRepetition > 0) {
+      // Vitest 5 resets the state before each repetition but retains errors from earlier attempts.
+      const reportedErrorCount = taskToReportedErrorCount.get(task) ?? 0
+      lastExecutionStatus = (task.result.errors?.length ?? 0) > reportedErrorCount ? 'fail' : 'pass'
+    }
+    if (isAtf && numRepetition > 0 && (attemptToFixFailedTasks.has(task) || lastExecutionStatus === 'fail')) {
+      attemptToFixFailedTasks.add(task)
+      task.repeats = numRepetition - 1
+      if (task.result) {
+        attemptToFixSkippedRetryResults.set(task, {
+          ...task.result,
+          errors: task.result.errors?.slice(),
+        })
+      }
+      if (vitestSetFn) {
+        const noop = function () {}
+        noop.__ddTraceWrapped = true
+        vitestSetFn(task, noop)
+      }
+      return onBeforeTryTask.apply(this, arguments)
+    }
+
     // We finish the previous test here because we know it has failed already
     if (numAttempt > 0) {
       const shouldWaitForHitProbe = isDiEnabled && isFailedTestReplayAllowed && numAttempt > 1
@@ -804,13 +836,6 @@ function wrapVitestTestRunner (VitestTestRunner) {
       }
     }
 
-    let lastExecutionStatus = task.result.state
-    if (lastExecutionStatus === 'run' && numRepetition > 0) {
-      // Vitest 5 resets the state before each repetition but retains errors from earlier attempts.
-      const reportedErrorCount = taskToReportedErrorCount.get(task) ?? 0
-      lastExecutionStatus = (task.result.errors?.length ?? 0) > reportedErrorCount ? 'fail' : 'pass'
-    }
-    const isAtf = attemptToFixTasks.has(task)
     const isEfd = efdRetryTasks.has(task)
     const shouldTrackStatuses = isEfd || isAtf
     const shouldResetStatus = isEfd || isAtf
@@ -947,6 +972,12 @@ function wrapVitestTestRunner (VitestTestRunner) {
         return result
       }
 
+      if (attemptToFixSkippedRetryResults.has(task)) {
+        task.result = attemptToFixSkippedRetryResults.get(task)
+        attemptToFixSkippedRetryResults.delete(task)
+        return result
+      }
+
       if (isDiEnabled && isFailedTestReplayAllowed && retryInfo.retry > 1) {
         await waitForHitProbe()
       }
@@ -970,10 +1001,14 @@ function wrapVitestTestRunner (VitestTestRunner) {
       let attemptToFixFailed = false
       if (attemptToFixTasks.has(task)) {
         const statuses = attemptToFixTaskToStatuses.get(task)
-        if (statuses.length === testManagementAttemptToFixRetries) {
+        if (status === 'fail') {
+          attemptToFixFailedTasks.add(task)
+          task.repeats = retryInfo.repeats ?? 0
+          attemptToFixFailed = true
+        } else if (statuses.length === testManagementAttemptToFixRetries) {
           if (status === 'pass' && statuses.every(status => status === 'pass')) {
             attemptToFixPassed = true
-          } else if (status === 'fail' || statuses.includes('fail')) {
+          } else if (statuses.includes('fail')) {
             attemptToFixFailed = true
           }
         }

@@ -1422,7 +1422,7 @@ class MochaPlugin extends CiPlugin {
 
     const hasManagedRetry = testStatus !== 'skip' && test.attempt < test.retryCount
     test.willRetry = hasManagedRetry && (
-      test.isAttemptToFix ||
+      (test.isAttemptToFix && testStatus === 'pass') ||
       test.isEarlyFlakeDetection ||
       (test.isAtr && testStatus === 'fail' && !test.hasFinalHookFailure)
     )

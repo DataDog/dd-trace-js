@@ -166,8 +166,16 @@ describePlaywrightTestManagement(({ contextNewVersions, it, runtime }) => {
               return
             }
 
+            const expectedFailedTestExecutions = shouldAlwaysPass
+              ? ATTEMPT_TO_FIX_NUM_RETRIES + 1
+              : shouldFailSometimes
+                ? 2
+                : 1
+            const expectedTotalExecutions = (ATTEMPT_TO_FIX_NUM_RETRIES + 1) + expectedFailedTestExecutions
+            const expectedRetryExecutions = ATTEMPT_TO_FIX_NUM_RETRIES + (expectedFailedTestExecutions - 1)
+
             if (isAttemptingToFix) {
-              assert.strictEqual(attemptedToFixTests.length, 2 * (ATTEMPT_TO_FIX_NUM_RETRIES + 1))
+              assert.strictEqual(attemptedToFixTests.length, expectedTotalExecutions)
             } else {
               assert.strictEqual(attemptedToFixTests.length, 2)
             }
@@ -177,7 +185,7 @@ describePlaywrightTestManagement(({ contextNewVersions, it, runtime }) => {
                 test.meta[TEST_MANAGEMENT_IS_DISABLED] === 'true'
               ).length
               // disabled tests with attemptToFix still run and are retried
-              assert.strictEqual(numDisabledTests, 2 * (ATTEMPT_TO_FIX_NUM_RETRIES + 1))
+              assert.strictEqual(numDisabledTests, expectedTotalExecutions)
               // disabled tests with attemptToFix should not be skipped - they should run with pass/fail status
               const skippedDisabledTests = attemptedToFixTests.filter(test =>
                 test.meta[TEST_MANAGEMENT_IS_DISABLED] === 'true' &&
@@ -191,7 +199,7 @@ describePlaywrightTestManagement(({ contextNewVersions, it, runtime }) => {
                 test.meta[TEST_MANAGEMENT_IS_QUARANTINED] === 'true'
               ).length
               // quarantined tests still run and are retried
-              assert.strictEqual(numQuarantinedTests, 2 * (ATTEMPT_TO_FIX_NUM_RETRIES + 1))
+              assert.strictEqual(numQuarantinedTests, expectedTotalExecutions)
             }
 
             // Retried tests are in randomly order, so we just count number of tests
@@ -219,8 +227,8 @@ describePlaywrightTestManagement(({ contextNewVersions, it, runtime }) => {
 
             // One of the tests is passing always
             if (isAttemptingToFix) {
-              assert.strictEqual(countAttemptToFixTests, 2 * (ATTEMPT_TO_FIX_NUM_RETRIES + 1))
-              assert.strictEqual(countRetriedAttemptToFixTests, 2 * ATTEMPT_TO_FIX_NUM_RETRIES)
+              assert.strictEqual(countAttemptToFixTests, expectedTotalExecutions)
+              assert.strictEqual(countRetriedAttemptToFixTests, expectedRetryExecutions)
               if (shouldAlwaysPass) {
                 assert.strictEqual(testsMarkedAsFailedAllRetries.length, 0)
                 assert.strictEqual(testsMarkedAsFailed, 0)

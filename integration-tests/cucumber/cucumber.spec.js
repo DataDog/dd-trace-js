@@ -1303,7 +1303,8 @@ describe(`cucumber@${version} commonJS`, () => {
             )
 
             if (isAttemptToFix) {
-              assert.strictEqual(retriedTests.length, numRetries + 1)
+              const expectedExecutionCount = shouldAlwaysPass ? numRetries + 1 : shouldFailSometimes ? 2 : 1
+              assert.strictEqual(retriedTests.length, expectedExecutionCount)
             } else {
               assert.strictEqual(retriedTests.length, 1)
             }
@@ -1503,18 +1504,6 @@ describe(`cucumber@${version} commonJS`, () => {
                 isAttemptToFix: 'true',
                 isRetry: undefined,
                 retryReason: undefined,
-              },
-              {
-                status: 'fail',
-                isAttemptToFix: 'true',
-                isRetry: 'true',
-                retryReason: TEST_RETRY_REASON_TYPES.atf,
-              },
-              {
-                status: 'fail',
-                isAttemptToFix: 'true',
-                isRetry: 'true',
-                retryReason: TEST_RETRY_REASON_TYPES.atf,
               },
             ])
 
@@ -2234,9 +2223,9 @@ describe(`cucumber@${version} commonJS`, () => {
             .filter(test => test.meta[TEST_NAME] === 'Say attempt to fix parallel')
             .sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0))
 
-          assert.strictEqual(attemptToFixTests.length, 4)
+          assert.strictEqual(attemptToFixTests.length, 2)
           assert.strictEqual(attemptToFixTests[0].meta[TEST_STATUS], 'pass')
-          assert.strictEqual(attemptToFixTests.filter(test => test.meta[TEST_STATUS] === 'fail').length, 3)
+          assert.strictEqual(attemptToFixTests.filter(test => test.meta[TEST_STATUS] === 'fail').length, 1)
 
           attemptToFixTests.forEach((test, index) => {
             assert.strictEqual(test.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')

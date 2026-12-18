@@ -147,6 +147,11 @@ const efdRetryTestsById = new Map()
 const efdScheduledOriginalTestKeys = new Set()
 const efdStartedOriginalTestKeys = new Set()
 const efdSlowAbortedTests = new Set()
+const atfAbortedTestKeys = new Set()
+const atfCompletedTestIds = new Set()
+const atfPredecessorByTestId = new Map()
+const atfWaitersByPredecessorId = new Map()
+const atfWaitersByTestKey = new Map()
 const dynamicAtrRetryCountByTestKey = new Map()
 const automaticRetryProjects = new Set()
 const ddPropertiesByTestId = new Map()
@@ -159,6 +164,8 @@ const MINIMUM_SUPPORTED_VERSION_RANGE_EFD = '>=1.38.0' // TODO: remove this once
 const MINIMUM_FAILURE_VIDEO_UPLOAD_VERSION_RANGE = '>=1.38.0'
 const EFD_RETRY_COUNT_REQUEST = 'ddEfdRetryCountRequest'
 const EFD_RETRY_COUNT_RESPONSE = 'ddEfdRetryCountResponse'
+const ATF_RETRY_DECISION_REQUEST = 'ddAtfRetryDecisionRequest'
+const ATF_RETRY_DECISION_RESPONSE = 'ddAtfRetryDecisionResponse'
 const DD_PROPERTIES_REQUEST = 'ddPropertiesRequest'
 const DD_PROPERTIES_RESPONSE = 'ddProperties'
 const kDdPlaywrightDisabledTestIds = Symbol('ddPlaywrightDisabledTestIds')
@@ -409,12 +416,7 @@ function shouldRequestEfdRetryCount (test) {
   return test._ddIsEfdRetry || test.repeatEachIndex > 0
 }
 
-function waitForEfdRetryCount (test) {
-  if (!process.send || process.connected === false || !shouldRequestEfdRetryCount(test)) {
-    return Promise.resolve()
-  }
-
-  const testEfdKey = getTestEfdKey(test)
+function requestWorkerRetryMessage (requestPayload, responseType, testId, onResponse) {
   return new Promise(resolve => {
     let settled = false
     const finish = () => {
@@ -426,13 +428,8 @@ function waitForEfdRetryCount (test) {
     }
     const messageHandler = (message) => {
       if (!message || typeof message !== 'object') return
-      if (message.type === EFD_RETRY_COUNT_RESPONSE && message.testId === test.id) {
-        if (message.isEfdRetry) {
-          test._ddIsEfdRetry = true
-          test._ddEfdRetryIndex = message.retryIndex
-          test._ddEfdRetryCount = message.retryCount
-          efdRetryCountByTestKey.set(testEfdKey, message.retryCount)
-        }
+      if (message.type === responseType && message.testId === testId) {
+        onResponse(message)
         finish()
       }
     }
@@ -440,14 +437,32 @@ function waitForEfdRetryCount (test) {
     process.on('message', messageHandler)
     process.once('disconnect', finish)
     try {
-      process.send({
-        type: EFD_RETRY_COUNT_REQUEST,
-        testId: test.id,
-      })
+      process.send(requestPayload)
     } catch {
       finish()
     }
   })
+}
+
+function waitForEfdRetryCount (test) {
+  if (!process.send || process.connected === false || !shouldRequestEfdRetryCount(test)) {
+    return Promise.resolve()
+  }
+
+  const testEfdKey = getTestEfdKey(test)
+  return requestWorkerRetryMessage(
+    { type: EFD_RETRY_COUNT_REQUEST, testId: test.id },
+    EFD_RETRY_COUNT_RESPONSE,
+    test.id,
+    (message) => {
+      if (message.isEfdRetry) {
+        test._ddIsEfdRetry = true
+        test._ddEfdRetryIndex = message.retryIndex
+        test._ddEfdRetryCount = message.retryCount
+        efdRetryCountByTestKey.set(testEfdKey, message.retryCount)
+      }
+    }
+  )
 }
 
 function shouldSkipEfdRetryTest (test) {
@@ -456,6 +471,108 @@ function shouldSkipEfdRetryTest (test) {
   }
   const retryCount = test._ddEfdRetryCount ?? efdRetryCountByTestKey.get(getTestEfdKey(test))
   return shouldSkipEfdRetry(test._ddEfdRetryIndex, retryCount)
+}
+
+/** @param {object} test */
+function shouldSkipAttemptToFixRetryTest (test) {
+  return Boolean(test._ddIsAttemptToFixRetry && atfAbortedTestKeys.has(getTestEfdKey(test)))
+}
+
+function sendAtfRetryDecisionToWorker (workerProcess, testId, shouldSkip) {
+  workerProcess.send({
+    type: ATF_RETRY_DECISION_RESPONSE,
+    testId,
+    shouldSkip,
+  })
+}
+
+function sendAtfRetryDecisionToWorkerWhenAvailable (workerProcess, testId) {
+  const entry = atfPredecessorByTestId.get(testId)
+  if (!entry) {
+    sendAtfRetryDecisionToWorker(workerProcess, testId, false)
+    return
+  }
+
+  const { testAtfKey, predecessorTestId } = entry
+  if (atfAbortedTestKeys.has(testAtfKey)) {
+    sendAtfRetryDecisionToWorker(workerProcess, testId, true)
+    return
+  }
+  if (atfCompletedTestIds.has(predecessorTestId)) {
+    sendAtfRetryDecisionToWorker(workerProcess, testId, false)
+    return
+  }
+
+  let resolved = false
+  const resolveDecision = (shouldSkip) => {
+    if (resolved) return
+    resolved = true
+    sendAtfRetryDecisionToWorker(workerProcess, testId, shouldSkip)
+  }
+
+  let predecessorWaiters = atfWaitersByPredecessorId.get(predecessorTestId)
+  if (!predecessorWaiters) {
+    predecessorWaiters = []
+    atfWaitersByPredecessorId.set(predecessorTestId, predecessorWaiters)
+  }
+  predecessorWaiters.push(resolveDecision)
+
+  let keyWaiters = atfWaitersByTestKey.get(testAtfKey)
+  if (!keyWaiters) {
+    keyWaiters = []
+    atfWaitersByTestKey.set(testAtfKey, keyWaiters)
+  }
+  keyWaiters.push(resolveDecision)
+}
+
+/**
+ * Updates Attempt to Fix retry coordination after one execution completes.
+ *
+ * @param {object} test
+ * @param {string} testStatus
+ */
+function markAttemptToFixExecutionFinished (test, testStatus) {
+  const testAtfKey = getTestEfdKey(test)
+  if (testStatus !== 'pass') {
+    atfAbortedTestKeys.add(testAtfKey)
+    const keyWaiters = atfWaitersByTestKey.get(testAtfKey)
+    if (keyWaiters) {
+      atfWaitersByTestKey.delete(testAtfKey)
+      for (const resolveDecision of keyWaiters) {
+        resolveDecision(true)
+      }
+    }
+    return
+  }
+
+  atfCompletedTestIds.add(test.id)
+  const predecessorWaiters = atfWaitersByPredecessorId.get(test.id)
+  if (predecessorWaiters) {
+    atfWaitersByPredecessorId.delete(test.id)
+    for (const resolveDecision of predecessorWaiters) {
+      resolveDecision(false)
+    }
+  }
+}
+
+/**
+ * @param {object} test
+ */
+function waitForAttemptToFixDecision (test) {
+  if (!process.send || process.connected === false || (!test._ddIsAttemptToFixRetry && !(test.repeatEachIndex > 0))) {
+    return Promise.resolve()
+  }
+
+  return requestWorkerRetryMessage(
+    { type: ATF_RETRY_DECISION_REQUEST, testId: test.id },
+    ATF_RETRY_DECISION_RESPONSE,
+    test.id,
+    (message) => {
+      if (message.shouldSkip) {
+        test._ddShouldSkipAttemptToFixRetry = true
+      }
+    }
+  )
 }
 
 /** @param {object} test */
@@ -1006,6 +1123,10 @@ function testBeginHandler (test, browserName, shouldCreateTestSpan) {
     test._ddShouldSkipEfdRetry = true
     return
   }
+  if (shouldSkipAttemptToFixRetryTest(test)) {
+    test._ddShouldSkipAttemptToFixRetry = true
+    return
+  }
   test._ddStartTime = performance.now()
   if (isTestEfdManaged(test) && !test._ddIsEfdRetry) {
     efdStartedOriginalTestKeys.add(getTestEfdKey(test))
@@ -1186,8 +1307,14 @@ function testEndHandler ({
     return
   }
 
-  if (test._ddShouldSkipEfdRetry || shouldSkipEfdRetryTest(test)) {
-    test._ddShouldSkipEfdRetry = true
+  if (
+    test._ddShouldSkipEfdRetry ||
+    shouldSkipEfdRetryTest(test) ||
+    test._ddShouldSkipAttemptToFixRetry ||
+    shouldSkipAttemptToFixRetryTest(test)
+  ) {
+    if (shouldSkipEfdRetryTest(test)) test._ddShouldSkipEfdRetry = true
+    if (shouldSkipAttemptToFixRetryTest(test)) test._ddShouldSkipAttemptToFixRetry = true
     remainingTestsByFile[testSuiteAbsolutePath] = remainingTestsByFile[testSuiteAbsolutePath]
       .filter(currentTest => currentTest !== test)
     finishTestSuiteIfDone(testSuiteAbsolutePath, projects)
@@ -1199,7 +1326,9 @@ function testEndHandler ({
   const isSerialPrerequisiteRerun = isManagedSerialPrerequisiteRerun(test)
   const testFqn = getTestFullyQualifiedName(test)
   // Dynamic ATR budgets and retry status must be isolated per Playwright project.
-  const testStatusKey = (isEfdManagedTest || isDynamicAtrEnabled) ? getTestEfdKey(test) : testFqn
+  const testStatusKey = (isEfdManagedTest || isDynamicAtrEnabled || testProperties.attemptToFix)
+    ? getTestEfdKey(test)
+    : testFqn
   const testStatuses = testsToTestStatuses.get(testStatusKey) || []
 
   if (!isSerialPrerequisiteRerun) {
@@ -1284,8 +1413,13 @@ function testEndHandler ({
     recordedTestOptimizationExecutions.add(test)
   }
 
-  if (!isSerialPrerequisiteRerun && testStatuses.length === testManagementAttemptToFixRetries + 1 &&
-    testProperties.attemptToFix) {
+  if (!isSerialPrerequisiteRerun && testProperties.attemptToFix) {
+    markAttemptToFixExecutionFinished(test, testStatus)
+  }
+
+  const isLastAttemptToFix = testStatus === 'fail' ||
+    testStatuses.length === testManagementAttemptToFixRetries + 1
+  if (!isSerialPrerequisiteRerun && isLastAttemptToFix && testProperties.attemptToFix) {
     if (testStatuses.includes('fail')) {
       test._ddHasFailedAttemptToFixRetries = true
     }
@@ -1460,6 +1594,51 @@ function deferEfdRetryGroups (testGroups) {
   return [...groupsWithOriginalTests, ...efdRetryOnlyGroups]
 }
 
+/** @param {object} test */
+function getAtfRetryIndex (test) {
+  return test._ddIsAttemptToFixRetry ? (test._ddAtfRetryIndex || 1) : 0
+}
+
+/** @param {{ tests: object[] }} group */
+function getAtfGroupRetryIndex (group) {
+  let minRetryIndex = Infinity
+  for (const test of group.tests) {
+    const retryIndex = getAtfRetryIndex(test)
+    if (retryIndex < minRetryIndex) minRetryIndex = retryIndex
+  }
+  return minRetryIndex === Infinity ? 0 : minRetryIndex
+}
+
+/**
+ * Orders Attempt to Fix test groups by attempt index and records each retry's predecessor
+ * so retries execute sequentially and stop immediately on the first failure.
+ *
+ * @param {Array<{ tests: object[] }>} testGroups
+ */
+function prepareAttemptToFixGroups (testGroups) {
+  for (const group of testGroups) {
+    if (group.tests.some(test => test._ddIsAttemptToFixRetry)) {
+      group.tests.sort((a, b) => getAtfRetryIndex(a) - getAtfRetryIndex(b))
+    }
+  }
+
+  const orderedGroups = [...testGroups].sort((a, b) => getAtfGroupRetryIndex(a) - getAtfGroupRetryIndex(b))
+  const lastScheduledByKey = new Map()
+  for (const group of orderedGroups) {
+    for (const test of group.tests) {
+      if (!test._ddIsAttemptToFix) continue
+      const testAtfKey = getTestEfdKey(test)
+      const predecessorTestId = lastScheduledByKey.get(testAtfKey)
+      if (predecessorTestId !== undefined) {
+        atfPredecessorByTestId.set(test.id, { testAtfKey, predecessorTestId })
+      }
+      lastScheduledByKey.set(testAtfKey, test.id)
+    }
+  }
+
+  return orderedGroups
+}
+
 function prepareDispatcherRun (dispatcher, args) {
   let testGroups = args[0]
 
@@ -1478,6 +1657,7 @@ function prepareDispatcherRun (dispatcher, args) {
     }
     // Remove empty groups
     testGroups = testGroups.filter(group => group.tests.length > 0)
+    testGroups = prepareAttemptToFixGroups(testGroups)
   }
 
   if (shouldRunEarlyFlakeDetection()) {
@@ -2061,6 +2241,11 @@ function runAllTestsWrapper (runAllTests, playwrightVersion) {
     efdScheduledOriginalTestKeys.clear()
     efdStartedOriginalTestKeys.clear()
     efdSlowAbortedTests.clear()
+    atfAbortedTestKeys.clear()
+    atfCompletedTestIds.clear()
+    atfPredecessorByTestId.clear()
+    atfWaitersByPredecessorId.clear()
+    atfWaitersByTestKey.clear()
     ddPropertiesByTestId.clear()
     ddPropertiesRequestsByTestId.clear()
     disabledTestIds.clear()
@@ -2586,7 +2771,11 @@ function processRootSuite (createRootSuiteReturnValue) {
         '_ddIsAttemptToFix',
         '_ddIsAttemptToFixRetry',
       ],
-      testManagementAttemptToFixRetries
+      testManagementAttemptToFixRetries,
+      (copiedTest, originalTest, retryIndex) => {
+        copiedTest._ddAtfRetryIndex = retryIndex
+        copiedTest._ddEfdOriginalRepeatEachIndex = getTestEfdRepeatEachIndex(originalTest)
+      }
     )
   }
 
@@ -2734,6 +2923,10 @@ function finishProcessHostStartRunner (processHost) {
   processHost.process.on('message', (message) => {
     if (message?.type === EFD_RETRY_COUNT_REQUEST) {
       sendEfdRetryCountToWorkerWhenAvailable(processHost.process, message.testId)
+      return
+    }
+    if (message?.type === ATF_RETRY_DECISION_REQUEST) {
+      sendAtfRetryDecisionToWorkerWhenAvailable(processHost.process, message.testId)
       return
     }
     if (message?.type === DD_PROPERTIES_REQUEST) {
@@ -2929,8 +3122,13 @@ function instrumentWorkerMainMethods (workerMain) {
       test.expectedStatus = 'skipped'
     }
     await waitForEfdRetryCount(test)
+    await waitForAttemptToFixDecision(test)
     if (shouldSkipEfdRetryTest(test)) {
       test._ddShouldSkipEfdRetry = true
+      test.expectedStatus = 'skipped'
+    }
+    if (test._ddShouldSkipAttemptToFixRetry || shouldSkipAttemptToFixRetryTest(test)) {
+      test._ddShouldSkipAttemptToFixRetry = true
       test.expectedStatus = 'skipped'
     }
     if (test.expectedStatus === 'skipped') {

@@ -1010,10 +1010,13 @@ export default function initializeBrowserSupport () {
       }
       // We copy the tests array and add retries to it, then assign it back to suite.tests
       // to avoid modifying the array while iterating over it
-      const testsWithRetries = []
+      const runner = this
+      const originalTests = [...suite.tests]
+      const executionEntries = []
+      let hasAttemptToFixWithRetries = false
 
-      for (let testIndex = 0; testIndex < suite.tests.length; testIndex++) {
-        const test = suite.tests[testIndex]
+      for (let testIndex = 0; testIndex < originalTests.length; testIndex++) {
+        const test = originalTests[testIndex]
         const testName = test.fullTitle()
         const { isAttemptToFix } = getTestProperties(testName)
         const isSkipped = test.isPending()
@@ -1031,50 +1034,122 @@ export default function initializeBrowserSupport () {
           test._ddIsNew = true
         }
 
-        // Add the original test first
-        testsWithRetries.push(test)
-
         if (!isTestIsolationEnabled || annotations.noAutoRetry) {
+          executionEntries.push({ test })
           continue
         }
 
         // Then add retries right after it
-        let retriedTests = []
         let retryMessage = ''
         if (isAtemptToFix) {
           const attemptToFixState = { hasFailed: false, failedError: undefined }
           test._ddIsAttemptToFix = true
           test._ddAttemptToFixState = attemptToFixState
           disableFrameworkRetries(test)
-          retryMessage = 'because it is an attempt to fix'
-          retriedTests = getRetriedTests(test, testManagementAttemptToFixRetries, ['_ddIsAttemptToFix'])
-          for (const retriedTest of retriedTests) {
-            retriedTest._ddAttemptToFixState = attemptToFixState
+          if (testManagementAttemptToFixRetries > 0) {
+            hasAttemptToFixWithRetries = true
+            retryMessage = 'because it is an attempt to fix'
           }
+          executionEntries.push({
+            test,
+            isAttemptToFix: true,
+            attemptToFixState,
+            maxRetries: testManagementAttemptToFixRetries,
+          })
         } else if (isModified && isEarlyFlakeDetectionEnabled) {
           disableFrameworkRetries(test)
           retryMessage = 'to detect flakes because it is modified'
-          retriedTests = getRetriedTests(test, earlyFlakeDetectionSchedulingRetryCount, [
+          const retriedTests = getRetriedTests(test, earlyFlakeDetectionSchedulingRetryCount, [
             '_ddIsModified',
             '_ddIsEfdRetry',
             isKnownTestsEnabled && isNewTest(test) && '_ddIsNew',
           ])
+          executionEntries.push({ test, retriedTests })
         } else if (isNew && isEarlyFlakeDetectionEnabled) {
           disableFrameworkRetries(test)
           retryMessage = 'to detect flakes because it is new'
-          retriedTests = getRetriedTests(test, earlyFlakeDetectionSchedulingRetryCount, ['_ddIsNew', '_ddIsEfdRetry'])
+          const retriedTests = getRetriedTests(
+            test,
+            earlyFlakeDetectionSchedulingRetryCount,
+            ['_ddIsNew', '_ddIsEfdRetry']
+          )
+          executionEntries.push({ test, retriedTests })
+        } else {
+          executionEntries.push({ test })
         }
-
-        testsWithRetries.push(...retriedTests)
 
         if (retryMessage) {
           retryReasonsByTestName.set(testName, retryMessage)
         }
       }
 
-      suite.tests = testsWithRetries
+      if (!hasAttemptToFixWithRetries) {
+        const testsWithRetries = []
+        for (const entry of executionEntries) {
+          testsWithRetries.push(entry.test)
+          if (entry.retriedTests) {
+            testsWithRetries.push(...entry.retriedTests)
+          }
+        }
+        suite.tests = testsWithRetries
+        return oldRunTests.apply(runner, [suite, fn])
+      }
 
-      return oldRunTests.apply(this, [suite, fn])
+      // Schedule each Attempt to Fix retry only after the previous execution passes so
+      // retries stop immediately on the first failure without running extra clones.
+      let entryIndex = 0
+      const executedTests = []
+
+      const finishSuite = (errSuite) => {
+        suite.tests = executedTests
+        return fn(errSuite)
+      }
+
+      const runNextEntry = (errSuite) => {
+        if (errSuite) {
+          return finishSuite(errSuite)
+        }
+        if ((runner.failures && suite._bail) || runner._abort || entryIndex >= executionEntries.length) {
+          return finishSuite()
+        }
+
+        const entry = executionEntries[entryIndex++]
+        if (!entry.isAttemptToFix || entry.maxRetries <= 0) {
+          const batch = entry.retriedTests ? [entry.test, ...entry.retriedTests] : [entry.test]
+          executedTests.push(...batch)
+          suite.tests = batch
+          return oldRunTests.call(runner, suite, runNextEntry)
+        }
+
+        let retriesRun = 0
+        const runAttempt = (attemptTest) => {
+          executedTests.push(attemptTest)
+          suite.tests = [attemptTest]
+          return oldRunTests.call(runner, suite, (attemptErrSuite) => {
+            if (attemptErrSuite) {
+              return finishSuite(attemptErrSuite)
+            }
+            if ((runner.failures && suite._bail) || runner._abort) {
+              return finishSuite()
+            }
+            if (
+              attemptTest.state === 'passed' &&
+              !entry.attemptToFixState.hasFailed &&
+              retriesRun < entry.maxRetries
+            ) {
+              retriesRun++
+              const [nextClone] = getRetriedTests(entry.test, 1, ['_ddIsAttemptToFix'])
+              nextClone._ddAttemptToFixState = entry.attemptToFixState
+              return runAttempt(nextClone)
+            }
+            return runNextEntry()
+          })
+        }
+
+        return runAttempt(entry.test)
+      }
+
+      return runNextEntry()
     }
 
     /**

@@ -485,7 +485,7 @@ function handleParallelTestCaseFinished (pickle, worstTestStepResult, usesNumeri
       attemptToFixTestsByTestFullname.set(testFullname, testStatuses)
     }
 
-    if (status === 'skip' || testStatuses.length === testManagementAttemptToFixRetries + 1) {
+    if (status === 'skip' || status === 'fail' || testStatuses.length === testManagementAttemptToFixRetries + 1) {
       finished.push(getTestStatusFromAttemptToFixExecutions(testStatuses))
       attemptToFixTestsByTestFullname.delete(testFullname)
     }
@@ -1028,14 +1028,15 @@ function wrapRun (pl, isLatestVersion, version) {
           isDisabled = testProperties.disabled
           isQuarantined = testProperties.quarantined
 
-          if (isAttemptToFixRetry) {
+          if (isAttemptToFix) {
             const statuses = lastStatusByPickleId.get(this.pickle.id)
-            if (statuses.length === testManagementAttemptToFixRetries + 1) {
+            const isLastAttemptToFix = status === 'fail' || statuses.length === testManagementAttemptToFixRetries + 1
+            if (isLastAttemptToFix && status !== 'skip') {
               const { pass, fail } = statuses.reduce((acc, status) => {
                 acc[status]++
                 return acc
               }, { pass: 0, fail: 0 })
-              hasFailedAllRetries = fail === testManagementAttemptToFixRetries + 1
+              hasFailedAllRetries = fail === statuses.length
               hasPassedAllRetries = pass === testManagementAttemptToFixRetries + 1
               hasFailedAttemptToFix = fail > 0
             }
@@ -1150,7 +1151,8 @@ function wrapRun (pl, isLatestVersion, version) {
 
         const statuses = lastStatusByPickleId.get(this.pickle.id)
         const isLastEfdRetry = isEfdRetry && statuses?.length === efdRetryCount + 1
-        const isLastAttemptToFixRetry = isAttemptToFix && statuses?.length === testManagementAttemptToFixRetries + 1
+        const isLastAttemptToFixRetry = isAttemptToFix &&
+          (status === 'fail' || status === 'skip' || statuses?.length === testManagementAttemptToFixRetries + 1)
 
         // Intermediate (non-last EFD or ATF retries) executions do not report a final status
         const isIntermediateExecution = (isEfdRetry && !isLastEfdRetry) || (isAttemptToFix && !isLastAttemptToFixRetry)
@@ -1739,11 +1741,15 @@ function getWrappedRunTestCase (runTestCaseFunction, isNewerCucumberVersion = fa
     const lastTestStatus = testStatuses.at(-1)
 
     // Attempt to Fix owns retries for managed tests, including modified tests.
-    if (isAttemptToFix && lastTestStatus !== 'skip') {
+    // Retries continue only while every execution has passed.
+    if (isAttemptToFix && lastTestStatus === 'pass') {
       for (let retryIndex = 0; retryIndex < testManagementAttemptToFixRetries; retryIndex++) {
         numRetriesByPickleId.set(pickle.id, retryIndex + 1)
         // eslint-disable-next-line no-await-in-loop
         runTestCaseResult = await runTestCaseFunction.apply(this, arguments)
+        if (testStatuses.at(-1) !== 'pass') {
+          break
+        }
       }
     }
 
@@ -1786,7 +1792,10 @@ function getWrappedRunTestCase (runTestCaseFunction, isNewerCucumberVersion = fa
       }
     }
 
-    if (isAttemptToFix && testStatuses.length === testManagementAttemptToFixRetries + 1) {
+    if (
+      isAttemptToFix &&
+      (testStatuses.includes('fail') || testStatuses.length === testManagementAttemptToFixRetries + 1)
+    ) {
       testStatus = getTestStatusFromAttemptToFixExecutions(testStatuses)
       if (testStatus === 'fail') {
         this.success = false

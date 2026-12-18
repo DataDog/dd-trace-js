@@ -2825,6 +2825,13 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
               test => test.meta[TEST_NAME] === 'attempt to fix tests can attempt to fix a test'
             )
 
+            if (isAttemptToFix) {
+              const expectedExecutionCount = shouldAlwaysPass ? 4 : shouldFailSometimes ? 2 : 1
+              assert.strictEqual(retriedTests.length, expectedExecutionCount)
+            } else {
+              assert.strictEqual(retriedTests.length, 1)
+            }
+
             for (let i = 0; i < retriedTests.length; i++) {
               const test = retriedTests[i]
               const isFirstAttempt = i === 0
@@ -3017,26 +3024,19 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
               .filter(test => test.meta[TEST_NAME] === testName)
               .sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0))
 
-            assert.strictEqual(tests.length, NUM_RETRIES + 1)
+            assert.strictEqual(tests.length, 1)
             assert.strictEqual(tests[0].meta[TEST_STATUS], 'fail')
             assert.ok(!(TEST_IS_RETRY in tests[0].meta))
             assert.ok(!(TEST_RETRY_REASON in tests[0].meta))
-
-            const retriedTests = tests.slice(1)
-            retriedTests.forEach(test => {
-              assert.strictEqual(test.meta[TEST_STATUS], 'pass')
-              assert.strictEqual(test.meta[TEST_IS_RETRY], 'true')
-              assert.strictEqual(test.meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atf)
-            })
 
             const externalRetries = tests.filter(
               test => test.meta[TEST_RETRY_REASON] === TEST_RETRY_REASON_TYPES.ext
             )
             assert.strictEqual(externalRetries.length, 0)
 
-            assert.strictEqual(tests[tests.length - 1].meta[TEST_FINAL_STATUS], 'fail')
+            assert.strictEqual(tests[0].meta[TEST_FINAL_STATUS], 'fail')
             assert.strictEqual(
-              tests[tests.length - 1].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED],
+              tests[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED],
               'false'
             )
           })
@@ -3188,7 +3188,7 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
                 .filter(test => test.meta[TEST_NAME] ===
                   'attempt to fix tests can attempt to fix a test that always fails')
                 .sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0))
-              assert.strictEqual(retriedTestsAlwaysFails.length, NUM_RETRIES + 1)
+              assert.strictEqual(retriedTestsAlwaysFails.length, 1)
 
               // Tags test
               retriedTestsAlwaysPass.forEach((test, index) => {
@@ -3212,26 +3212,12 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
                 }
               })
 
-              retriedTestsAlwaysFails.forEach((test, index) => {
-                if (index === 0) {
-                  assert.ok(!(TEST_IS_RETRY in test.meta))
-                } else {
-                  assert.ok(TEST_IS_RETRY in test.meta)
-                  assert.ok(TEST_RETRY_REASON in test.meta)
-                  assert.strictEqual(test.meta[TEST_IS_RETRY], 'true')
-                  assert.strictEqual(test.meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atf)
-                }
-
-                if (index < NUM_RETRIES) {
-                  assert.ok(!(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED in test.meta))
-                  assert.ok(!(TEST_HAS_FAILED_ALL_RETRIES in test.meta))
-                } else {
-                  assert.ok(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED in test.meta)
-                  assert.ok(TEST_HAS_FAILED_ALL_RETRIES in test.meta)
-                  assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
-                  assert.strictEqual(test.meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
-                }
-              })
+              const failedAttempt = retriedTestsAlwaysFails[0]
+              assert.ok(!(TEST_IS_RETRY in failedAttempt.meta))
+              assert.strictEqual(failedAttempt.meta[TEST_STATUS], 'fail')
+              assert.strictEqual(failedAttempt.meta[TEST_FINAL_STATUS], 'fail')
+              assert.strictEqual(failedAttempt.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+              assert.strictEqual(failedAttempt.meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
             })
 
           childProcess = exec(
@@ -3250,7 +3236,7 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
           })
         })
 
-      onlyLatestIt('omits final status on intermediate attempt to fix hook failures', async () => {
+      onlyLatestIt('stops attempt to fix and sets final status on afterEach hook failure', async () => {
         const NUM_RETRIES = 3
         const testName = 'attempt to fix tests with failing afterEach ' +
           'can attempt to fix a test whose afterEach fails before the last attempt'
@@ -3283,20 +3269,21 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
 
             assert.strictEqual(retriedTests.length, 2)
 
-            const finalStatusTests = retriedTests.filter(test => TEST_FINAL_STATUS in test.meta)
-            assert.strictEqual(finalStatusTests.length, 0)
-
             retriedTests.forEach((test, index) => {
               assert.strictEqual(test.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
               assert.strictEqual(test.meta[TEST_MANAGEMENT_IS_QUARANTINED], 'true')
 
-              if (index === 1) {
+              if (index === 0) {
+                assert.strictEqual(test.meta[TEST_STATUS], 'pass')
+                assert.ok(!(TEST_FINAL_STATUS in test.meta))
+                assert.ok(!(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED in test.meta))
+                assert.ok(!(TEST_HAS_FAILED_ALL_RETRIES in test.meta))
+              } else {
                 assert.strictEqual(test.meta[TEST_STATUS], 'fail')
+                assert.strictEqual(test.meta[TEST_FINAL_STATUS], 'fail')
+                assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+                assert.ok(!(TEST_HAS_FAILED_ALL_RETRIES in test.meta))
               }
-
-              assert.ok(!(TEST_FINAL_STATUS in test.meta))
-              assert.ok(!(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED in test.meta))
-              assert.ok(!(TEST_HAS_FAILED_ALL_RETRIES in test.meta))
             })
           })
 
@@ -3385,8 +3372,8 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
             assert.strictEqual(sessionEvent.meta[MOCHA_IS_PARALLEL], 'true')
             assert.strictEqual(sessionEvent.meta[TEST_MANAGEMENT_ENABLED], 'true')
 
-            // Each file: 1 initial attempt + NUM_RETRIES retries = (NUM_RETRIES + 1) per file, 2 files
-            assert.strictEqual(tests.length, (NUM_RETRIES + 1) * 2)
+            // Each file: 1 initial attempt (stops on first failure), 2 files
+            assert.strictEqual(tests.length, 2)
 
             // All attempts fail (tests always throw)
             tests.forEach(test => {

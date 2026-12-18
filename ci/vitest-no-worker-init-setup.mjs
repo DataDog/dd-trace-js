@@ -35,6 +35,7 @@ export function setup () {
   const importVitestBrowserContext = globalThis[Symbol.for('dd-trace.vitest.browser-context-importer')]
   const earlyFlakeDetectionRetriesByTask = new WeakMap()
   const earlyFlakeDetectionSkippedResults = new WeakMap()
+  const attemptToFixSkippedResults = new WeakMap()
   const earlyFlakeDetectionStartByTask = new WeakMap()
   const nextAttemptIndexByTask = new WeakMap()
   const retryAttemptIndexByTask = new WeakMap()
@@ -109,7 +110,10 @@ export function setup () {
       if (!isAttemptToFixTest && !annotations.mustFail && disabledTests[testSuite]?.[testName]) {
         skip('Skipped by Datadog Test Optimization')
       } else if (isAttemptToFixTest && attemptIndex > 0) {
-        task.result.state = 'run'
+        const isSkippedRepeat = prepareAttemptToFixAttempt(task, attemptIndex, skip)
+        if (!isSkippedRepeat) {
+          task.result.state = 'run'
+        }
       } else if (isEarlyFlakeDetectionTestAttempt) {
         const isSkippedRepeat = prepareEarlyFlakeDetectionAttempt(task, attemptIndex, skip)
         if (!isSkippedRepeat && attemptIndex > 0) {
@@ -120,11 +124,15 @@ export function setup () {
       prepareRumCorrelation(task, attemptIndex)
 
       onTestFinished(() => {
+        if (task.meta.__ddTestOptAtfSkipCurrentAttempt) {
+          return
+        }
         recordTestAttemptTiming(task, attemptIndex, attemptStart)
         recordRetryErrorCount(task)
-        if (isEarlyFlakeDetectionTestAttempt || isQuarantinedTest ||
-          (isAttemptToFixTest && attemptIndex === getFinalAttemptIndex(task))) {
-          if (isAttemptToFixTest || isEarlyFlakeDetectionTestAttempt) {
+        if (isEarlyFlakeDetectionTestAttempt || isQuarantinedTest || isAttemptToFixTest) {
+          if (isAttemptToFixTest) {
+            recordTestOptimizationStatus(task, attemptIndex, false)
+          } else if (isEarlyFlakeDetectionTestAttempt) {
             recordTestOptimizationStatus(task, attemptIndex, attemptIndex === getFinalAttemptIndex(task))
           }
           switchQuarantinedFinalFailure(task)
@@ -135,11 +143,16 @@ export function setup () {
 
     afterEach(function ({ task }) {
       const attemptIndex = task.meta.__ddTestOptCurrentAttemptIndex
-      const restoredEarlyFlakeDetectionResult = restoreEarlyFlakeDetectionSkippedResult(task)
-      if (!restoredEarlyFlakeDetectionResult && attemptIndex === getFinalAttemptIndex(task)) {
+      const restoredSkippedResult = restoreEarlyFlakeDetectionSkippedResult(task) ||
+        restoreAttemptToFixSkippedResult(task)
+      const testSuite = getTestSuite(task)
+      const testName = getTestName(task)
+      const isAttemptToFixTest = attemptToFixTests[testSuite]?.[testName] &&
+        !task.meta?.__ddTestOptAnnotations?.noAutoRetry
+      if (!restoredSkippedResult && (attemptIndex === getFinalAttemptIndex(task) || isAttemptToFixTest)) {
         recordTestOptimizationStatus(task, attemptIndex)
       }
-      if (!restoredEarlyFlakeDetectionResult) {
+      if (!restoredSkippedResult) {
         switchQuarantinedFinalFailure(task)
       }
     })
@@ -468,6 +481,45 @@ export function setup () {
     return true
   }
 
+  function restoreAttemptToFixSkippedResult (task) {
+    if (!task.meta.__ddTestOptAtfSkipCurrentAttempt) {
+      return false
+    }
+
+    delete task.meta.__ddTestOptAtfSkipCurrentAttempt
+    const skippedResult = attemptToFixSkippedResults.get(task)
+    if (skippedResult) {
+      task.result = skippedResult
+      attemptToFixSkippedResults.delete(task)
+    }
+    return true
+  }
+
+  function prepareAttemptToFixAttempt (task, attemptIndex, skip) {
+    if (!task.meta.__ddTestOptAtfStatuses?.includes('fail')) {
+      return false
+    }
+
+    const canReplaceTaskFn = canReplaceVitestTaskFn()
+    if (!canReplaceTaskFn && typeof skipVitestTask !== 'function') {
+      return false
+    }
+
+    if (task.result) {
+      attemptToFixSkippedResults.set(task, {
+        ...task.result,
+        errors: task.result.errors?.slice(),
+      })
+    }
+    task.meta.__ddTestOptAtfSkipCurrentAttempt = true
+    if (canReplaceTaskFn) {
+      replaceVitestTaskFnWithNoop(task)
+    } else {
+      skipVitestTask(skip)
+    }
+    return true
+  }
+
   function getFinalAttemptIndex (task) {
     const testSuite = getTestSuite(task)
     const testName = getTestName(task)
@@ -575,7 +627,7 @@ export function setup () {
     }
     task.meta.__ddTestOptEfdSkipCurrentAttempt = true
     if (canReplaceTaskFn) {
-      replaceVitestTaskFn(task, noopTest)
+      replaceVitestTaskFnWithNoop(task)
     } else {
       skipVitestTask(skip)
     }
@@ -600,13 +652,12 @@ export function setup () {
   }
 
   /**
-   * Replaces the function Vitest runs for a task.
+   * Replaces the function Vitest runs for a task with a no-op.
    *
    * @param {object} task
-   * @param {(...args: unknown[]) => unknown} testFn
    */
-  function replaceVitestTaskFn (task, testFn) {
-    setVitestTaskFn(task, testFn)
+  function replaceVitestTaskFnWithNoop (task) {
+    setVitestTaskFn(task, noopTest)
   }
 
   function isEarlyFlakeDetectionTest (testSuite, testName) {
@@ -858,18 +909,34 @@ function getManualRepeatStatus (task, errorCounts, repeatCount) {
 }
 
 function recordAttemptToFixStatus (task, attemptIndex, onlyIfNewErrors) {
+  if (task.meta.__ddTestOptAtfSkipCurrentAttempt || task.result?.state === 'skip' || task.mode === 'skip') {
+    return
+  }
+  if (
+    task.meta.__ddTestOptAtfStatuses?.includes('fail') &&
+    attemptIndex >= task.meta.__ddTestOptAtfStatuses.length
+  ) {
+    return
+  }
   if (onlyIfNewErrors && !hasNewErrors(task.meta.__ddTestOptAtfErrorCounts, attemptIndex, task)) {
     return
   }
 
-  task.meta.__ddTestOptAtfStatuses ||= []
-  task.meta.__ddTestOptAtfErrorCounts ||= []
-  task.meta.__ddTestOptAtfStatuses[attemptIndex] = getAttemptStatus(
+  const status = getAttemptStatus(
     task,
     task.meta.__ddTestOptAtfErrorCounts,
     attemptIndex
   )
+
+  task.meta.__ddTestOptAtfStatuses ||= []
+  task.meta.__ddTestOptAtfErrorCounts ||= []
+  task.meta.__ddTestOptAtfStatuses[attemptIndex] = status
   task.meta.__ddTestOptAtfErrorCounts[attemptIndex] = task.result?.errors?.length || 0
+
+  if (status === 'fail') {
+    task.repeats = attemptIndex
+    task.meta.__ddTestOptAtfRetries = attemptIndex
+  }
 
   if (
     attemptIndex === getAttemptToFixRetryCount(task) &&

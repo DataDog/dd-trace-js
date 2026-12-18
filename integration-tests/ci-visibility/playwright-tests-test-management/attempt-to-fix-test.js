@@ -3,14 +3,15 @@
 const { test, expect } = require('@playwright/test')
 
 test.describe('attempt to fix', () => {
-  test('should attempt to fix failed test', async () => {
+  // eslint-disable-next-line no-empty-pattern
+  test('should attempt to fix failed test', async ({}, testInfo) => {
     let textToAssert
 
     if (process.env.SHOULD_ALWAYS_PASS) {
       textToAssert = 'Hello World'
     } else if (process.env.SHOULD_FAIL_SOMETIMES) {
-      // can't use numAttempt++ because we're running in parallel
-      if (Number(process.env.TEST_WORKER_INDEX) % 2 === 0) {
+      // Fail on the first Attempt to Fix retry (repeatEachIndex = 2); subsequent retries must not run.
+      if (testInfo.repeatEachIndex === 2) {
         throw new Error('Hello Warld')
       }
       textToAssert = 'Hello World'

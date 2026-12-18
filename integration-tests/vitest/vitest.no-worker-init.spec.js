@@ -1983,7 +1983,7 @@ SUPPORTED_VERSIONS.forEach((version) => {
           test_session_end: 1,
           test_module_end: 1,
           test_suite_end: 4,
-          test: 9,
+          test: 7,
         })
 
         const tests = getEventContents(events, 'test')
@@ -2008,7 +2008,7 @@ SUPPORTED_VERSIONS.forEach((version) => {
         assert.ok(!(ERROR_MESSAGE in quarantinedSuite.meta), inspect(quarantinedSuite.meta))
 
         const attemptedToFixTests = getTestsByName(tests, 'attempt to fix tests can attempt to fix a test')
-        assert.strictEqual(attemptedToFixTests.length, 3)
+        assert.strictEqual(attemptedToFixTests.length, 1)
 
         attemptedToFixTests.forEach((test, index) => {
           assert.strictEqual(test.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
@@ -2049,7 +2049,7 @@ SUPPORTED_VERSIONS.forEach((version) => {
       assert.match(testOutput, /Disabled: 1 test skipped\./)
       assert.match(
         testOutput,
-        /Attempt to fix failed: 3 of 5 execution\(s\) failed across 1 of 3 test\(s\)\./
+        /Attempt to fix failed: 1 of 3 execution\(s\) failed across 1 of 3 test\(s\)\./
       )
     })
 
@@ -2082,14 +2082,14 @@ SUPPORTED_VERSIONS.forEach((version) => {
           test_session_end: 1,
           test_module_end: 1,
           test_suite_end: 1,
-          test: 3,
+          test: 1,
         })
 
         const attemptedToFixTests = getTestsByName(
           getEventContents(events, 'test'),
           'attempt to fix tests can attempt to fix a test'
         )
-        assert.strictEqual(attemptedToFixTests.length, 3)
+        assert.strictEqual(attemptedToFixTests.length, 1)
 
         attemptedToFixTests.forEach((test, index) => {
           assert.strictEqual(test.meta[TEST_STATUS], 'fail')

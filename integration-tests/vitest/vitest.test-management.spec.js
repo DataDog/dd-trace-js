@@ -383,6 +383,11 @@ versions.forEach((version) => {
 
                 if (expectedExecutionCount !== undefined) {
                   assert.strictEqual(attemptedToFixTests.length, expectedExecutionCount)
+                } else if (isAttemptingToFix) {
+                  const defaultExpectedCount = shouldAlwaysPass ? 4 : shouldFailSometimes ? 2 : 1
+                  assert.strictEqual(attemptedToFixTests.length, defaultExpectedCount)
+                } else {
+                  assert.strictEqual(attemptedToFixTests.length, 1)
                 }
 
                 for (let i = 0; i < attemptedToFixTests.length; i++) {
@@ -400,15 +405,14 @@ versions.forEach((version) => {
                     if (isFirstAttempt) {
                       assert.ok(!(TEST_IS_RETRY in test.meta))
                       assert.ok(!(TEST_RETRY_REASON in test.meta))
-                      assert.ok(!(TEST_FINAL_STATUS in test.meta))
-                      continue
+                    } else {
+                      assert.strictEqual(test.meta[TEST_IS_RETRY], 'true')
+                      assert.strictEqual(test.meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atf)
                     }
-                    assert.strictEqual(test.meta[TEST_IS_RETRY], 'true')
-                    assert.strictEqual(test.meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atf)
                     if (isLastAttempt) {
                       if (shouldAlwaysPass) {
                         assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'true')
-                      } else if (shouldFailSometimes || shouldFailFirstOnly) {
+                      } else if (shouldFailSometimes) {
                         assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
                         assert.ok(!(TEST_HAS_FAILED_ALL_RETRIES in test.meta))
                       } else {
@@ -562,8 +566,14 @@ versions.forEach((version) => {
                   .filter(event => event.type === 'test')
                   .map(event => event.content)
 
-                assert.ok(attempts.length > 1, testOutput)
-                assert.ok(attempts.some(test => test.meta[TEST_IS_RETRY] === 'true'), testOutput)
+                if (shouldAlwaysPass) {
+                  assert.strictEqual(attempts.length, 4, testOutput)
+                  assert.ok(attempts.some(test => test.meta[TEST_IS_RETRY] === 'true'), testOutput)
+                } else {
+                  assert.strictEqual(attempts.length, 1, testOutput)
+                  assert.strictEqual(attempts[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false', testOutput)
+                  assert.strictEqual(attempts[0].meta[TEST_FINAL_STATUS], 'fail', testOutput)
+                }
               }
             )
 
@@ -629,7 +639,7 @@ versions.forEach((version) => {
             runAttemptToFixTest(done, {
               isAttemptingToFix: true,
               shouldFailFirstOnly: true,
-              expectedExecutionCount: 3,
+              expectedExecutionCount: 1,
               vitestCommand: './node_modules/.bin/vitest run --retry=1',
             })
           })
