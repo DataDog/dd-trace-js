@@ -21,7 +21,7 @@ let agentErrorAlreadyRan = false
  * Excludes integrations_loaded since plugins haven't loaded yet.
  */
 function startupLog () {
-  if (configAlreadyRan || !config || !config.startupLogs) {
+  if (configAlreadyRan || !config || !config.logging.DD_TRACE_STARTUP_LOGS) {
     return
   }
 
@@ -37,7 +37,7 @@ function startupLog () {
  * by which time the app has loaded its dependencies.
  */
 function logIntegrations () {
-  if (integrationsAlreadyRan || !config || !config.startupLogs || !pluginManager) {
+  if (integrationsAlreadyRan || !config || !config.logging.DD_TRACE_STARTUP_LOGS || !pluginManager) {
     return
   }
 
@@ -51,7 +51,7 @@ function logIntegrations () {
  * @param {{ status: number, message: string }} agentError
  */
 function logAgentError (agentError) {
-  if (agentErrorAlreadyRan || !config || !config.startupLogs) {
+  if (agentErrorAlreadyRan || !config || !config.logging.DD_TRACE_STARTUP_LOGS) {
     return
   }
 
@@ -65,7 +65,7 @@ function logAgentError (agentError) {
 }
 
 function logGenericError (message) {
-  if (!config?.startupLogs) {
+  if (!config?.logging.DD_TRACE_STARTUP_LOGS) {
     return
   }
 
@@ -77,7 +77,7 @@ function logGenericError (message) {
  * @returns {Record<string, unknown>}
  */
 function configInfo () {
-  const url = config.url
+  const url = config.agent.DD_TRACE_AGENT_URL
   const profilingEnabled = config.profiling.DD_PROFILING_ENABLED
 
   const startupLog = {
@@ -96,23 +96,23 @@ function configInfo () {
     version: tracerVersion,
     lang: 'nodejs',
     lang_version: process.versions.node,
-    env: config.env,
+    env: config.resource.DD_ENV,
     enabled: config.enabled,
-    service: config.service,
+    service: config.resource.DD_SERVICE,
     agent_url: url,
     debug: !!config.debug,
     sample_rate: config.sampling.DD_TRACE_SAMPLE_RATE,
     sample_rate_limit: config.sampling.DD_TRACE_RATE_LIMIT,
     sampling_rules: samplingRules,
-    tags: config.tags,
-    log_injection_enabled: !!config.logInjection,
+    tags: config.resource.DD_TAGS,
+    log_injection_enabled: !!config.tracing.DD_LOGS_INJECTION,
     runtime_metrics_enabled: !!config.runtimeMetrics,
     profiling_enabled: profilingEnabled === 'true' || profilingEnabled === 'auto',
     appsec_enabled: config.appsec.DD_APPSEC_ENABLED,
     data_streams_enabled: !!config.dataStreams.DD_DATA_STREAMS_ENABLED,
     ...otelConfig,
   }
-  if (config.tags?.version) startupLog.dd_version = config.tags.version
+  if (config.resource.DD_TAGS?.version) startupLog.dd_version = config.resource.DD_TAGS.version
   return startupLog
 }
 

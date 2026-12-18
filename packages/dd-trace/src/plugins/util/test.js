@@ -8,7 +8,7 @@ const { getLageTestSessionName } = require('../../ci-visibility/lage')
 const resolveRunfilePath = require('../../ci-visibility/resolve-runfile-path')
 const log = require('../../log')
 const { getEnvironmentVariable, getValueFromEnvSources } = require('../../config/helper')
-const { getSegment } = require('../../util')
+const { decodeFileUrl, getSegment } = require('../../util')
 const { parse } = require('../../../../../vendor/dist/jest-docblock')
 const satisfies = require('../../../../../vendor/dist/semifies')
 
@@ -617,6 +617,9 @@ module.exports = {
   resetCoverage,
   mergeCoverage,
   fromCoverageMapToCoverage,
+  restoreCoverage,
+  detachPriorSessionCoverage,
+  finalizeSessionGlobalCoverage,
   getTestLineStart,
   getTestEndLine,
   removeInvalidMetadata,
@@ -1830,27 +1833,35 @@ function getCoverageMap (coverage) {
 }
 
 function getCoveredFilesFromCoverage (coverage) {
-  const coverageMap = getCoverageMap(coverage)
-  const coverageFiles = []
-
-  for (const filename of coverageMap.files()) {
-    const fileCoverage = coverageMap.fileCoverageFor(filename)
-    const bitmap = getLineCoverageBitmap(fileCoverage.getLineCoverage(), true)
-    if (bitmap) {
-      coverageFiles.push({ filename, bitmap })
-    }
-  }
-
-  return coverageFiles
+  return getCoverageFiles(coverage, true)
 }
 
 function getExecutableFilesFromCoverage (coverage) {
+  return getCoverageFiles(coverage, false)
+}
+
+/**
+ * For Istanbul's nonnegative counters, any hit on a line is equivalent to taking
+ * the maximum per line. Other providers may define line coverage differently.
+ * @param {import('istanbul-lib-coverage').FileCoverage} file
+ */
+function getIstanbulStatementData (file) {
+  if (file.getLineCoverage === istanbul.classes.FileCoverage.prototype.getLineCoverage) return file.data
+}
+
+/**
+ * @param {object} coverage
+ * @param {boolean} onlyCoveredLines
+ */
+function getCoverageFiles (coverage, onlyCoveredLines) {
   const coverageMap = getCoverageMap(coverage)
   const coverageFiles = []
 
   for (const filename of coverageMap.files()) {
     const fileCoverage = coverageMap.fileCoverageFor(filename)
-    const bitmap = getLineCoverageBitmap(fileCoverage.getLineCoverage())
+    const data = getIstanbulStatementData(fileCoverage)
+    const hits = data?.s ?? fileCoverage.getLineCoverage()
+    const bitmap = getLineCoverageBitmap(hits, onlyCoveredLines, data?.statementMap)
     if (bitmap) {
       coverageFiles.push({ filename, bitmap })
     }
@@ -1866,15 +1877,29 @@ function getRelativeCoverageFiles (coverageFiles, rootDir) {
   }))
 }
 
-function getLineCoverageBitmap (lineCoverage, onlyCoveredLines = false) {
+/**
+ * @param {string} id
+ * @param {FileCoverageData['statementMap']} [statementMap]
+ */
+function getCoverageLine (id, statementMap) {
+  const line = Number(statementMap ? statementMap[id]?.start?.line : id)
+  return Number.isSafeInteger(line) && line > 0 ? line : 0
+}
+
+/**
+ * @param {Record<string, number>} hits
+ * @param {boolean} [onlyCoveredLines]
+ * @param {FileCoverageData['statementMap']} [statementMap] When hits are keyed by statement ID instead of line.
+ */
+function getLineCoverageBitmap (hits, onlyCoveredLines = false, statementMap) {
   let maxLine = 0
   const lines = []
 
-  for (const [line, hits] of Object.entries(lineCoverage)) {
-    if (onlyCoveredLines && !hits) continue
+  for (const id of Object.keys(hits)) {
+    if (onlyCoveredLines && !hits[id]) continue
 
-    const lineNumber = Number(line)
-    if (!Number.isSafeInteger(lineNumber) || lineNumber <= 0) continue
+    const lineNumber = getCoverageLine(id, statementMap)
+    if (!lineNumber) continue
 
     lines.push(lineNumber)
     if (lineNumber > maxLine) {
@@ -1892,29 +1917,31 @@ function getLineCoverageBitmap (lineCoverage, onlyCoveredLines = false) {
   return bitmap
 }
 
-function getLineCoverageBitmaps (lineCoverage) {
+/** @param {import('istanbul-lib-coverage').FileCoverage} fileCoverage */
+function getLineCoverageBitmaps (fileCoverage) {
+  const data = getIstanbulStatementData(fileCoverage)
+  const hits = data?.s ?? fileCoverage.getLineCoverage()
+  const statementMap = data?.statementMap
+  const ids = Object.keys(hits)
   let maxLine = 0
-  const entries = Object.entries(lineCoverage)
 
-  for (const [line] of entries) {
-    const lineNumber = Number(line)
-    if (Number.isSafeInteger(lineNumber) && lineNumber > maxLine) {
-      maxLine = lineNumber
-    }
+  for (const id of ids) {
+    const line = getCoverageLine(id, statementMap)
+    if (line > maxLine) maxLine = line
   }
   if (maxLine === 0) return {}
 
   const length = Math.ceil((maxLine + 1) / 8)
   const coveredBitmap = Buffer.alloc(length)
   const executableBitmap = Buffer.alloc(length)
-  for (const [line, hits] of entries) {
-    const lineNumber = Number(line)
-    if (!Number.isSafeInteger(lineNumber) || lineNumber <= 0) continue
+  for (const id of ids) {
+    const lineNumber = getCoverageLine(id, statementMap)
+    if (!lineNumber) continue
 
     const byteIndex = lineNumber >> 3
     const bit = 1 << (lineNumber % 8)
     executableBitmap[byteIndex] |= bit
-    if (hits) coveredBitmap[byteIndex] |= bit
+    if (hits[id]) coveredBitmap[byteIndex] |= bit
   }
 
   return { coveredBitmap, executableBitmap }
@@ -2006,7 +2033,7 @@ function getTestCoverageLinesData (coverage, skippedCoverage, rootDir, includeEx
 
   for (const filename of coverageMap.files()) {
     const fileCoverage = coverageMap.fileCoverageFor(filename)
-    const { coveredBitmap, executableBitmap } = getLineCoverageBitmaps(fileCoverage.getLineCoverage())
+    const { coveredBitmap, executableBitmap } = getLineCoverageBitmaps(fileCoverage)
     if (!executableBitmap) continue
 
     const relativeFilename = rootDir ? getTestSuitePath(filename, rootDir) : filename
@@ -2105,6 +2132,47 @@ function resetCoverage (coverage) {
     })
 }
 
+/**
+ * Istanbul keeps the original location objects when merging but can renumber or
+ * coalesce their IDs. Only reuse IDs when every counter still maps to the same item.
+ * @param {Record<string, number | number[]>} sourceHits
+ * @param {Record<string, number | number[]>} targetHits
+ * @param {Record<string, object>} sourceMap
+ * @param {Record<string, object>} targetMap
+ */
+function getMatchingCounterIds (sourceHits, targetHits, sourceMap, targetMap) {
+  const ids = Object.keys(sourceHits)
+  if (ids.length !== Object.keys(targetHits).length) return
+  for (const id of ids) {
+    if (!Object.hasOwn(targetHits, id) || !sourceMap[id] || sourceMap[id] !== targetMap[id]) return
+  }
+  return ids
+}
+
+/**
+ * @param {FileCoverageData} source
+ * @param {FileCoverageData} target
+ */
+function tryMergeCoverageById (source, target) {
+  if (source.path !== target.path || source.all || target.all || source.bT || target.bT) return false
+
+  const statements = getMatchingCounterIds(source.s, target.s, source.statementMap, target.statementMap)
+  if (!statements) return false
+  const functions = getMatchingCounterIds(source.f, target.f, source.fnMap, target.fnMap)
+  if (!functions) return false
+  const branches = getMatchingCounterIds(source.b, target.b, source.branchMap, target.branchMap)
+  if (!branches) return false
+
+  for (const id of statements) target.s[id] += source.s[id]
+  for (const id of functions) target.f[id] += source.f[id]
+  for (const id of branches) {
+    const counts = target.b[id]
+    const hits = source.b[id]
+    for (let i = 0; i < counts.length; i++) counts[i] += hits[i] || 0
+  }
+  return true
+}
+
 function mergeCoverage (coverage, targetCoverage) {
   const coverageMap = istanbul.createCoverageMap(coverage)
   return coverageMap
@@ -2115,8 +2183,11 @@ function mergeCoverage (coverage, targetCoverage) {
       // If the fileCoverage is not there for this filename,
       // we create it to force a merge between the fileCoverages
       // instead of a reference assignment (which would not work if the coverage is reset later on)
-      if (!targetCoverage.data[filename]) {
+      const existing = targetCoverage.data[filename]
+      if (!existing) {
         targetCoverage.addFileCoverage(istanbul.createFileCoverage(filename))
+      } else if (tryMergeCoverageById(fileCoverage.data, existing.data)) {
+        return
       }
       targetCoverage.addFileCoverage(fileCoverage)
       const targetFileCoverage = targetCoverage.fileCoverageFor(filename)
@@ -2133,6 +2204,342 @@ function fromCoverageMapToCoverage (coverageMap) {
     acc[filename] = fileCoverage.data
     return acc
   }, {})
+}
+
+/**
+ * @typedef {{ line: number, column: number }} CoveragePosition
+ * @typedef {{ start: CoveragePosition, end: CoveragePosition }} CoverageLocation
+ * @typedef {{
+ *   path: string,
+ *   statementMap: Record<string, CoverageLocation>,
+ *   fnMap: Record<string, { loc?: CoverageLocation }>,
+ *   branchMap: Record<string, { locations?: CoverageLocation[] }>,
+ *   s: Record<string, number>,
+ *   f: Record<string, number>,
+ *   b: Record<string, number[]>,
+ *   bT?: Record<string, number[]>,
+ *   all?: boolean,
+ * }} FileCoverageData
+ * @typedef {{ priorCoverageMap: object, appliedToGlobal: boolean }} PriorSessionCoverageEntry
+ */
+
+// Tracks cumulative totals from completed in-process sessions per live global coverage object
+// so reruns can start from clean per-suite counters without detaching live Istanbul objects.
+const priorSessionCoverageByGlobal = new WeakMap()
+
+/**
+ * @param {FileCoverageData} data
+ * @returns {FileCoverageData}
+ */
+function cloneFileCoverageData (data) {
+  const cloned = {
+    ...data,
+    s: data.s ? { ...data.s } : {},
+    f: data.f ? { ...data.f } : {},
+    b: {},
+  }
+  if (data.b) {
+    for (const [key, branches] of Object.entries(data.b)) {
+      cloned.b[key] = Array.isArray(branches) ? [...branches] : branches
+    }
+  }
+  if (data.bT) {
+    cloned.bT = {}
+    for (const [key, branches] of Object.entries(data.bT)) {
+      cloned.bT[key] = Array.isArray(branches) ? [...branches] : branches
+    }
+  }
+  return cloned
+}
+
+/**
+ * @param {object} sourceCoverageMap
+ * @param {object} targetCoverageMap
+ */
+function mergeCoverageMaps (sourceCoverageMap, targetCoverageMap) {
+  for (const filename of sourceCoverageMap.files()) {
+    const sourceData = sourceCoverageMap.fileCoverageFor(filename).data
+    const existing = targetCoverageMap.data[filename]
+    if (!existing) {
+      targetCoverageMap.addFileCoverage(cloneFileCoverageData(sourceData))
+    } else if (existing.data.all === true && sourceData.all !== true) {
+      targetCoverageMap.data[filename] = istanbul.createFileCoverage(cloneFileCoverageData(sourceData))
+    } else {
+      targetCoverageMap.addFileCoverage(cloneFileCoverageData(sourceData))
+    }
+  }
+}
+
+/**
+ * @param {CoverageLocation | undefined} aLoc
+ * @param {CoverageLocation | undefined} bLoc
+ */
+function hasSameCoverageLoc (aLoc, bLoc) {
+  if (!aLoc?.start || !aLoc?.end || !bLoc?.start || !bLoc?.end) return false
+  return aLoc.start.line === bLoc.start.line &&
+    aLoc.start.column === bLoc.start.column &&
+    aLoc.end.line === bLoc.end.line &&
+    aLoc.end.column === bLoc.end.column
+}
+
+/**
+ * @param {CoverageLocation | undefined} loc
+ */
+function getCoverageLocKey (loc) {
+  if (!loc?.start || !loc?.end) return
+  return `${loc.start.line}|${loc.start.column}|${loc.end.line}|${loc.end.column}`
+}
+
+/**
+ * @param {CoverageLocation | undefined} statementMeta
+ * @returns {CoverageLocation | undefined}
+ */
+function getStatementMetaLoc (statementMeta) {
+  return statementMeta
+}
+
+/**
+ * @param {{ loc?: CoverageLocation } | undefined} fnMeta
+ * @returns {CoverageLocation | undefined}
+ */
+function getFnMetaLoc (fnMeta) {
+  return fnMeta?.loc
+}
+
+/**
+ * @param {{ locations?: CoverageLocation[] } | undefined} branchMeta
+ * @returns {CoverageLocation | undefined}
+ */
+function getBranchMetaLoc (branchMeta) {
+  return branchMeta?.locations?.[0]
+}
+
+/**
+ * @param {Record<string, number> | undefined} targetHits
+ * @param {Record<string, unknown> | undefined} targetMap
+ * @param {Record<string, number> | undefined} sourceHits
+ * @param {Record<string, unknown> | undefined} sourceMap
+ * @param {(meta: unknown) => CoverageLocation | undefined} getMetaLoc
+ * @param {'set' | 'add' | 'subtract'} mode
+ */
+function applyScalarCountersInPlace (targetHits, targetMap, sourceHits, sourceMap, getMetaLoc, mode) {
+  if (!targetHits || !sourceHits) return
+
+  let sourceByLoc
+  for (const key of Object.keys(targetHits)) {
+    let sourceValue
+    const targetLoc = getMetaLoc(targetMap?.[key])
+    const directSourceLoc = getMetaLoc(sourceMap?.[key])
+    if (Object.hasOwn(sourceHits, key) && (!targetLoc || hasSameCoverageLoc(targetLoc, directSourceLoc))) {
+      sourceValue = sourceHits[key]
+    } else if (targetLoc) {
+      if (!sourceByLoc) {
+        sourceByLoc = new Map()
+        for (const [sourceKey, value] of Object.entries(sourceHits)) {
+          const locKey = getCoverageLocKey(getMetaLoc(sourceMap?.[sourceKey]))
+          if (locKey !== undefined) sourceByLoc.set(locKey, value)
+        }
+      }
+      sourceValue = sourceByLoc.get(getCoverageLocKey(targetLoc))
+    }
+
+    if (typeof sourceValue !== 'number') continue
+    if (mode === 'subtract') {
+      targetHits[key] = Math.max(0, targetHits[key] - sourceValue)
+    } else if (mode === 'add') {
+      targetHits[key] += sourceValue
+    } else {
+      targetHits[key] = sourceValue
+    }
+  }
+}
+
+/**
+ * @param {Record<string, number[]> | undefined} targetBranches
+ * @param {Record<string, { locations?: CoverageLocation[] }> | undefined} targetMap
+ * @param {Record<string, number[]> | undefined} sourceBranches
+ * @param {Record<string, { locations?: CoverageLocation[] }> | undefined} sourceMap
+ * @param {'set' | 'add' | 'subtract'} mode
+ */
+function applyBranchCountersInPlace (targetBranches, targetMap, sourceBranches, sourceMap, mode) {
+  if (!targetBranches || !sourceBranches) return
+
+  let sourceByLoc
+  for (const key of Object.keys(targetBranches)) {
+    const targetCounts = targetBranches[key]
+    if (!Array.isArray(targetCounts)) continue
+
+    let sourceCounts
+    const targetLoc = getBranchMetaLoc(targetMap?.[key])
+    const directSourceLoc = getBranchMetaLoc(sourceMap?.[key])
+    if (Object.hasOwn(sourceBranches, key) && (!targetLoc || hasSameCoverageLoc(targetLoc, directSourceLoc))) {
+      sourceCounts = sourceBranches[key]
+    } else if (targetLoc) {
+      if (!sourceByLoc) {
+        sourceByLoc = new Map()
+        for (const [sourceKey, value] of Object.entries(sourceBranches)) {
+          const locKey = getCoverageLocKey(getBranchMetaLoc(sourceMap?.[sourceKey]))
+          if (locKey !== undefined) sourceByLoc.set(locKey, value)
+        }
+      }
+      sourceCounts = sourceByLoc.get(getCoverageLocKey(targetLoc))
+    }
+
+    if (!Array.isArray(sourceCounts)) continue
+    for (let i = 0; i < targetCounts.length; i++) {
+      const sourceValue = sourceCounts[i]
+      if (typeof sourceValue !== 'number') continue
+      if (mode === 'subtract') {
+        targetCounts[i] = Math.max(0, targetCounts[i] - sourceValue)
+      } else if (mode === 'add') {
+        targetCounts[i] += sourceValue
+      } else {
+        targetCounts[i] = sourceValue
+      }
+    }
+  }
+}
+
+/**
+ * @param {Record<string, FileCoverageData> | undefined} targetCoverage
+ * @param {object} sourceCoverageMap
+ * @param {'set' | 'add' | 'subtract'} mode
+ * @returns {Record<string, FileCoverageData> | undefined}
+ */
+function applyCoverageMapToTargetInPlace (targetCoverage, sourceCoverageMap, mode) {
+  if (!targetCoverage || typeof targetCoverage !== 'object') {
+    if (mode !== 'set') return targetCoverage
+    const restored = {}
+    for (const filename of sourceCoverageMap.files()) {
+      restored[filename] = cloneFileCoverageData(sourceCoverageMap.fileCoverageFor(filename).data)
+    }
+    return restored
+  }
+
+  for (const filename of sourceCoverageMap.files()) {
+    const sourceData = sourceCoverageMap.fileCoverageFor(filename).data
+    const liveData = targetCoverage[filename]
+    if (!liveData) {
+      if (mode === 'set' || mode === 'add') {
+        targetCoverage[filename] = cloneFileCoverageData(sourceData)
+      }
+      continue
+    }
+    if (liveData.all === true && sourceData.all !== true) {
+      if (mode === 'set' || mode === 'add') {
+        targetCoverage[filename] = cloneFileCoverageData(sourceData)
+      }
+      continue
+    }
+    if (mode === 'set' && sourceData.all === true && liveData.all !== true) continue
+
+    applyScalarCountersInPlace(
+      liveData.s,
+      liveData.statementMap,
+      sourceData.s,
+      sourceData.statementMap,
+      getStatementMetaLoc,
+      mode
+    )
+    applyScalarCountersInPlace(
+      liveData.f,
+      liveData.fnMap,
+      sourceData.f,
+      sourceData.fnMap,
+      getFnMetaLoc,
+      mode
+    )
+    applyBranchCountersInPlace(liveData.b, liveData.branchMap, sourceData.b, sourceData.branchMap, mode)
+    if (liveData.bT && sourceData.bT) {
+      applyBranchCountersInPlace(liveData.bT, liveData.branchMap, sourceData.bT, sourceData.branchMap, mode)
+    }
+  }
+
+  return targetCoverage
+}
+
+/**
+ * Restores hit counts from a CoverageMap into the live global coverage object in place,
+ * preserving existing file coverage and counter references used by Istanbul-instrumented modules.
+ *
+ * @param {Record<string, FileCoverageData> | undefined} targetCoverage
+ * @param {object} sourceCoverageMap
+ * @returns {Record<string, FileCoverageData>}
+ */
+function restoreCoverage (targetCoverage, sourceCoverageMap) {
+  return applyCoverageMapToTargetInPlace(targetCoverage, sourceCoverageMap, 'set')
+}
+
+/**
+ * Separates previously finalized session totals from live global coverage counters
+ * before a new in-process test run starts.
+ *
+ * @param {Record<string, FileCoverageData> | undefined} globalCoverage
+ * @returns {PriorSessionCoverageEntry | undefined}
+ */
+function detachPriorSessionCoverage (globalCoverage) {
+  if (!globalCoverage || typeof globalCoverage !== 'object') return
+
+  const entry = priorSessionCoverageByGlobal.get(globalCoverage)
+  if (!entry || !entry.appliedToGlobal) return
+
+  applyCoverageMapToTargetInPlace(globalCoverage, entry.priorCoverageMap, 'subtract')
+  entry.appliedToGlobal = false
+  return entry
+}
+
+/**
+ * Updates cumulative in-process coverage totals and restores live global coverage counters in place.
+ *
+ * @param {Record<string, FileCoverageData> | undefined} globalCoverage
+ * @param {object | undefined} sessionCoverageMap
+ * @param {{
+ *   hasSessionCoverage?: boolean,
+ *   shouldRestoreCoverage?: boolean,
+ *   detachedPriorEntry?: PriorSessionCoverageEntry,
+ * }} [options]
+ * @returns {Record<string, FileCoverageData> | undefined}
+ */
+function finalizeSessionGlobalCoverage (globalCoverage, sessionCoverageMap, {
+  hasSessionCoverage = false,
+  shouldRestoreCoverage = false,
+  detachedPriorEntry,
+} = {}) {
+  const existingEntry = globalCoverage && typeof globalCoverage === 'object'
+    ? priorSessionCoverageByGlobal.get(globalCoverage)
+    : undefined
+  const entry = detachedPriorEntry || existingEntry || {
+    priorCoverageMap: istanbul.createCoverageMap(),
+    appliedToGlobal: false,
+  }
+
+  let updatedCoverage = globalCoverage
+  if (hasSessionCoverage && sessionCoverageMap) {
+    mergeCoverageMaps(sessionCoverageMap, entry.priorCoverageMap)
+    if (shouldRestoreCoverage || detachedPriorEntry || existingEntry) {
+      updatedCoverage = restoreCoverage(globalCoverage, entry.priorCoverageMap)
+    }
+    entry.appliedToGlobal = true
+  } else if (detachedPriorEntry) {
+    if (globalCoverage && typeof globalCoverage === 'object') {
+      try {
+        mergeCoverage(globalCoverage, entry.priorCoverageMap)
+        updatedCoverage = restoreCoverage(globalCoverage, entry.priorCoverageMap)
+      } catch {
+        // If merging current coverage fails, still add back detached prior totals in place.
+        updatedCoverage = applyCoverageMapToTargetInPlace(globalCoverage, entry.priorCoverageMap, 'add')
+      }
+    } else {
+      updatedCoverage = restoreCoverage(globalCoverage, entry.priorCoverageMap)
+    }
+    entry.appliedToGlobal = true
+  }
+
+  if (updatedCoverage && typeof updatedCoverage === 'object') {
+    priorSessionCoverageByGlobal.set(updatedCoverage, entry)
+  }
+
+  return updatedCoverage
 }
 
 /**
@@ -2160,6 +2567,9 @@ function parseStackFrameLocation (frame, expectedPath) {
     if (previousPathStart === -1) break
     pathStart = previousPathStart
   }
+  // ESM frames show percent-encoded file URLs, but CommonJS frames and debugger snapshots show literal file paths. A
+  // Windows repository root, such as `C:/repo`, follows the third slash of `file:///`.
+  const isFileUrl = frame.endsWith('file://', pathStart) || frame.endsWith('file:///', pathStart)
   const scope = frame.slice(pathStart)
   let end = scope.length
   if (scope.charCodeAt(end - 1) === 0x29 /* ) */) end--
@@ -2189,9 +2599,11 @@ function parseStackFrameLocation (frame, expectedPath) {
         while (scope.charCodeAt(end - 1) === 0x29 /* ) */) end--
         continue
       }
-      return { file: scope.slice(0, fileEnd), line: Number(scope.slice(lineStart, colonBeforeLast)) }
+      const file = scope.slice(0, fileEnd)
+      return { file: isFileUrl ? decodeFileUrl(file) : file, line: Number(scope.slice(lineStart, colonBeforeLast)) }
     }
-    return { file: scope.slice(0, colonBeforeLast), line: Number(scope.slice(lastNumberStart, end)) }
+    const file = scope.slice(0, colonBeforeLast)
+    return { file: isFileUrl ? decodeFileUrl(file) : file, line: Number(scope.slice(lastNumberStart, end)) }
   }
 }
 
@@ -2831,6 +3243,22 @@ function buildFileLevelModifiedFiles (changedFiles) {
 }
 
 /**
+ * Validates that a filesystem-cached modified-files payload maps filenames to line-number arrays.
+ *
+ * @param {unknown} data
+ */
+function isValidCachedModifiedFiles (data) {
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return false
+  for (const lines of Object.values(data)) {
+    if (!Array.isArray(lines)) return false
+    for (const line of lines) {
+      if (!Number.isSafeInteger(line) || line < 0) return false
+    }
+  }
+  return true
+}
+
+/**
  * Resolves modified files for impacted tests detection using async Git commands,
  * shortcut paths for merge commits and default-branch tips, granularity-aware diffs,
  * and optional cross-process filesystem caching.
@@ -3128,7 +3556,7 @@ async function getModifiedFilesForCheckout ({
     }, (err, modifiedFiles) => {
       if (err) return reject(err)
       resolve(modifiedFiles)
-    })
+    }, undefined, isValidCachedModifiedFiles)
   })
 }
 

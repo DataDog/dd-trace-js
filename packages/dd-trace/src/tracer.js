@@ -1,5 +1,6 @@
 'use strict'
 
+const exporters = require('../../../ext/exporters')
 const tags = require('../../../ext/tags')
 const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = require('../../dd-trace/src/constants')
 const {
@@ -40,11 +41,15 @@ class DatadogTracer extends Tracer {
     // Curated frameworks (e.g. Next.js) silently no-op when loaded first and their users enable
     // no logging (#5430 / #5432), so surface those unconditionally.
     flushFrameworkWarnings(logDiagnostic)
-    if (config.startupLogs) {
+    if (config.logging.DD_TRACE_STARTUP_LOGS) {
       flushLoadOrderWarnings(logDiagnostic)
     }
 
-    if (!IS_SERVERLESS) {
+    if (!IS_SERVERLESS && (
+      !config.isCiVisibility ||
+      config.DD_TRACE_OTEL_CTX_ENABLED ||
+      config.tracing.DD_TRACE_EXPERIMENTAL_EXPORTER === exporters.AGENT_PROXY
+    )) {
       const storeConfig = require('./tracer_metadata')
       const metadata = storeConfig(config)
       if (metadata === undefined) {
@@ -54,7 +59,7 @@ class DatadogTracer extends Tracer {
   }
 
   configure (config) {
-    this._prioritySampler.configure(config.env, config.sampling, config)
+    this._prioritySampler.configure(config.resource.DD_ENV, config.sampling, config)
     this.#configureDataStreams(config.dataStreams.DD_DATA_STREAMS_ENABLED)
   }
 

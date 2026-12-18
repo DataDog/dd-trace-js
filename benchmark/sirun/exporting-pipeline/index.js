@@ -39,11 +39,16 @@ let exported = 0
 let lastFormatted
 const exporter = { export (formatted) { exported += formatted.length; lastFormatted = formatted } }
 const prioritySampler = new PrioritySampler()
+const flushMinSpans = 100
+const tags = {}
 const config = {
-  flushMinSpans: 100,
+  agent: {},
+  flush: { DD_TRACE_PARTIAL_FLUSH_MIN_SPANS: flushMinSpans },
   stats: {
     DD_TRACE_STATS_COMPUTATION_ENABLED: WITH_STATS,
   },
+  tracing: { DD_APM_TRACING_ENABLED: true },
+  resource: { DD_TAGS: tags },
   appsec: {},
 }
 const sp = new SpanProcessor(exporter, prioritySampler, config)

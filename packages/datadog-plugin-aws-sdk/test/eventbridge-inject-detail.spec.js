@@ -14,16 +14,12 @@ const requestStartChannel = channel('apm:aws:request:start:eventbridge')
 const activePlugins = []
 const tracerConfig = {
   cloudPayloadTagging: {},
-  codeOriginForSpans: {
-    enabled: false,
-    experimental: {
-      exit_spans: {
-        enabled: false,
-      },
-    },
+  tracing: {
+    DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+    DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
+    DD_TRACE_PEER_SERVICE_MAPPING: {},
+    DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED: false,
   },
-  peerServiceMapping: {},
-  spanComputePeerService: false,
 }
 const TRACE_CONTEXT = {
   'x-datadog-trace-id': '123',

@@ -413,22 +413,27 @@ class Config extends ConfigBase {
       setAndTrack(this, 'featureFlags.DD_FEATURE_FLAGS_ENABLED', false)
     }
 
-    if (this.url ||
+    if (this.agent.DD_TRACE_AGENT_URL ||
         os.type() !== 'Windows_NT' &&
-        !trackedConfigOrigins.has('hostname') &&
-        !trackedConfigOrigins.has('port') &&
+        !trackedConfigOrigins.has('agent.DD_AGENT_HOST') &&
+        !trackedConfigOrigins.has('agent.DD_TRACE_AGENT_PORT') &&
         fs.existsSync('/var/run/datadog/apm.socket')) {
-      setAndTrack(this, 'url', new URL(this.url || 'unix:///var/run/datadog/apm.socket'))
+      setAndTrack(this, 'agent.DD_TRACE_AGENT_URL',
+        new URL(this.agent.DD_TRACE_AGENT_URL || 'unix:///var/run/datadog/apm.socket'))
     } else {
-      setAndTrack(this, 'url', new URL(format({ protocol: 'http:', hostname: this.hostname, port: this.port })))
+      setAndTrack(this, 'agent.DD_TRACE_AGENT_URL', new URL(format({
+        protocol: 'http:',
+        hostname: this.agent.DD_AGENT_HOST,
+        port: this.agent.DD_TRACE_AGENT_PORT,
+      })))
     }
 
     if (this.isCiVisibility) {
-      setAndTrack(this, 'isServiceUserProvided', trackedConfigOrigins.has('service'))
-      this.tags[ORIGIN_KEY] = 'ciapp-test'
+      setAndTrack(this, 'isServiceUserProvided', trackedConfigOrigins.has('resource.DD_SERVICE'))
+      this.resource.DD_TAGS[ORIGIN_KEY] = 'ciapp-test'
     }
     // Compute OTLP logs and metrics URLs to send payloads to the active Datadog Agent
-    const agentHostname = this.hostname || /** @type {URL} */ (this.url).hostname
+    const agentHostname = this.agent.DD_AGENT_HOST || this.agent.DD_TRACE_AGENT_URL.hostname
 
     if (!trackedConfigOrigins.has('dogstatsd.DD_DOGSTATSD_HOST')) {
       setAndTrack(this, 'dogstatsd.DD_DOGSTATSD_HOST', agentHostname)
@@ -480,32 +485,34 @@ class Config extends ConfigBase {
       setAndTrack(this, 'DD_TRACE_OTEL_CTX_ENABLED', true)
     }
 
-    if (!this.apmTracingEnabled) {
+    if (!this.tracing.DD_APM_TRACING_ENABLED) {
       setAndTrack(this, 'stats.DD_TRACE_STATS_COMPUTATION_ENABLED', false)
     } else if (!trackedConfigOrigins.has('stats.DD_TRACE_STATS_COMPUTATION_ENABLED')) {
       setAndTrack(this, 'stats.DD_TRACE_STATS_COMPUTATION_ENABLED', getIsGCPFunction() || getIsAzureFunction())
     }
 
     // TODO: Remove the experimental env vars as a major or deprecate the option?
-    if (this.experimental?.b3) {
-      if (!this.tracePropagationStyle.inject.includes('b3')) {
-        this.tracePropagationStyle.inject.push('b3')
+    if (this.propagation.DD_TRACE_EXPERIMENTAL_B3_ENABLED) {
+      const extract = this.propagation.DD_TRACE_PROPAGATION_STYLE_EXTRACT
+      const inject = this.propagation.DD_TRACE_PROPAGATION_STYLE_INJECT
+      if (!inject.includes('b3')) {
+        inject.push('b3')
       }
-      if (!this.tracePropagationStyle.extract.includes('b3')) {
-        this.tracePropagationStyle.extract.push('b3')
+      if (!extract.includes('b3')) {
+        extract.push('b3')
       }
-      if (!this.tracePropagationStyle.inject.includes('b3 single header')) {
-        this.tracePropagationStyle.inject.push('b3 single header')
+      if (!inject.includes('b3 single header')) {
+        inject.push('b3 single header')
       }
-      if (!this.tracePropagationStyle.extract.includes('b3 single header')) {
-        this.tracePropagationStyle.extract.push('b3 single header')
+      if (!extract.includes('b3 single header')) {
+        extract.push('b3 single header')
       }
-      setAndTrack(this, 'tracePropagationStyle.inject', this.tracePropagationStyle.inject)
-      setAndTrack(this, 'tracePropagationStyle.extract', this.tracePropagationStyle.extract)
+      setAndTrack(this, 'propagation.DD_TRACE_PROPAGATION_STYLE_INJECT', inject)
+      setAndTrack(this, 'propagation.DD_TRACE_PROPAGATION_STYLE_EXTRACT', extract)
     }
 
     if (IS_AWS_LAMBDA && !fs.existsSync(DATADOG_MINI_AGENT_PATH)) {
-      setAndTrack(this, 'flushInterval', 0)
+      setAndTrack(this, 'flush.DD_TRACE_FLUSH_INTERVAL', 0)
     }
 
     if (!trackedConfigOrigins.has('lambda.DD_LAMBDA_FIPS_MODE') &&
@@ -513,15 +520,16 @@ class Config extends ConfigBase {
       setAndTrack(this, 'lambda.DD_LAMBDA_FIPS_MODE', true)
     }
 
-    if (!trackedConfigOrigins.has('apmTracingEnabled') &&
+    if (!trackedConfigOrigins.has('tracing.DD_APM_TRACING_ENABLED') &&
         trackedConfigOrigins.has('appsec.DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED')) {
-      setAndTrack(this, 'apmTracingEnabled', !this.appsec.DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED)
+      setAndTrack(this, 'tracing.DD_APM_TRACING_ENABLED', !this.appsec.DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED)
     }
 
-    if (this.cloudPayloadTagging?.request || this.cloudPayloadTagging?.response) {
+    if (this.cloudPayloadTagging?.DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING ||
+        this.cloudPayloadTagging?.DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING) {
       setAndTrack(this, 'cloudPayloadTagging.rules', appendRules(
-        this.cloudPayloadTagging.request,
-        this.cloudPayloadTagging.response
+        this.cloudPayloadTagging.DD_TRACE_CLOUD_REQUEST_PAYLOAD_TAGGING,
+        this.cloudPayloadTagging.DD_TRACE_CLOUD_RESPONSE_PAYLOAD_TAGGING
       ))
     }
 
@@ -529,8 +537,9 @@ class Config extends ConfigBase {
       setAndTrack(this, 'instrumentationSource', 'ssi')
     }
 
-    if (!trackedConfigOrigins.has('runtimeMetrics.enabled') && this.OTEL_METRICS_EXPORTER === 'none') {
-      setAndTrack(this, 'runtimeMetrics.enabled', false)
+    if (!trackedConfigOrigins.has('runtimeMetrics.DD_RUNTIME_METRICS_ENABLED') &&
+        this.OTEL_METRICS_EXPORTER === 'none') {
+      setAndTrack(this, 'runtimeMetrics.DD_RUNTIME_METRICS_ENABLED', false)
     }
 
     if (this.DD_SPAN_SAMPLING_RULES_FILE) {
@@ -555,57 +564,58 @@ class Config extends ConfigBase {
 
     if (this.llmobs.DD_LLMOBS_ENABLED) {
       // LLMObs payloads use APM structured metadata, which is only supported by protocol v0.4.
-      if (this.protocolVersion !== '0.4') {
-        log.warn('LLM Observability requires protocol version 0.4 - overriding choice of %s', this.protocolVersion)
+      if (this.agent.DD_TRACE_AGENT_PROTOCOL_VERSION !== '0.4') {
+        log.warn('LLM Observability requires protocol version 0.4 - overriding choice of %s',
+          this.agent.DD_TRACE_AGENT_PROTOCOL_VERSION)
       }
-      setAndTrack(this, 'protocolVersion', '0.4')
+      setAndTrack(this, 'agent.DD_TRACE_AGENT_PROTOCOL_VERSION', '0.4')
     }
 
     if (this.OTEL_RESOURCE_ATTRIBUTES) {
       for (const [key, value] of Object.entries(this.OTEL_RESOURCE_ATTRIBUTES)) {
         // Not replacing existing tags keeps the order of the tags as before.
-        if (!this.tags[key]) {
-          this.tags[key] = value
+        if (!this.resource.DD_TAGS[key]) {
+          this.resource.DD_TAGS[key] = value
         }
       }
     }
     if (this.DD_TRACE_TAGS) {
       // TODO: This is a hack to keep the order of the tags as before.
       // That hack is not sufficient, since it does not handle other cases where the tags are set by the user.
-      if (trackedConfigOrigins.get('tags') === 'code') {
+      if (trackedConfigOrigins.get('resource.DD_TAGS') === 'code') {
         for (const [key, value] of Object.entries(this.DD_TRACE_TAGS)) {
           // Not replacing existing tags keeps the order of the tags as before.
-          if (!this.tags[key]) {
-            this.tags[key] = value
+          if (!this.resource.DD_TAGS[key]) {
+            this.resource.DD_TAGS[key] = value
           }
         }
       } else {
-        Object.assign(this.tags, this.DD_TRACE_TAGS)
+        Object.assign(this.resource.DD_TAGS, this.DD_TRACE_TAGS)
       }
     }
 
     if (!this.#parsedDdTags) {
-      this.#parsedDdTags = rfdc(this.tags)
+      this.#parsedDdTags = rfdc(this.resource.DD_TAGS)
     }
 
-    if (!this.env && this.tags.env !== undefined) {
-      setAndTrack(this, 'env', this.tags.env)
+    if (!this.resource.DD_ENV && this.resource.DD_TAGS.env !== undefined) {
+      setAndTrack(this, 'resource.DD_ENV', this.resource.DD_TAGS.env)
     }
 
-    if (!this.version) {
-      setAndTrack(this, 'version', this.tags.version || pkg.version)
-      this.tags.version ??= pkg.version
+    if (!this.resource.DD_VERSION) {
+      setAndTrack(this, 'resource.DD_VERSION', this.resource.DD_TAGS.version || pkg.version)
+      this.resource.DD_TAGS.version ??= pkg.version
     }
 
     let isServiceNameInferred = false
-    if (!trackedConfigOrigins.has('service')) {
-      if (this.tags.service) {
-        setAndTrack(this, 'service', this.tags.service)
+    if (!trackedConfigOrigins.has('resource.DD_SERVICE')) {
+      if (this.resource.DD_TAGS.service) {
+        setAndTrack(this, 'resource.DD_SERVICE', this.resource.DD_TAGS.service)
       } else {
         const NX_TASK_TARGET_PROJECT = getEnvironmentVariable('NX_TASK_TARGET_PROJECT')
         if (NX_TASK_TARGET_PROJECT) {
           if (DD_MAJOR >= 6 || this.DD_ENABLE_NX_SERVICE_NAME) {
-            setAndTrack(this, 'service', normalizeService(NX_TASK_TARGET_PROJECT) || 'node')
+            setAndTrack(this, 'resource.DD_SERVICE', normalizeService(NX_TASK_TARGET_PROJECT) || 'node')
             isServiceNameInferred = true
           } else if (DD_MAJOR < 6) {
             log.warn(
@@ -618,7 +628,7 @@ class Config extends ConfigBase {
         }
       }
 
-      if (!this.service) {
+      if (!this.resource.DD_SERVICE) {
         const serverlessName = IS_SERVERLESS
           ? (
               getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME') ||
@@ -628,8 +638,9 @@ class Config extends ConfigBase {
             )
           : undefined
 
-        setAndTrack(this, 'service', normalizeService(serverlessName) || normalizeService(pkg.name) || 'node')
-        this.tags.service ??= /** @type {string} */ (this.service)
+        setAndTrack(this, 'resource.DD_SERVICE',
+          normalizeService(serverlessName) || normalizeService(pkg.name) || 'node')
+        this.resource.DD_TAGS.service ??= /** @type {string} */ (this.resource.DD_SERVICE)
         isServiceNameInferred = true
       }
     }
@@ -639,20 +650,20 @@ class Config extends ConfigBase {
     set(this, 'isServiceNameInferred', isServiceNameInferred)
 
     // Add missing tags, in case they are defined otherwise.
-    if (this.service) {
-      this.tags.service = this.service
+    if (this.resource.DD_SERVICE) {
+      this.resource.DD_TAGS.service = this.resource.DD_SERVICE
     }
-    if (this.env) {
-      this.tags.env = this.env
+    if (this.resource.DD_ENV) {
+      this.resource.DD_TAGS.env = this.resource.DD_ENV
     }
-    if (this.version) {
-      this.tags.version = this.version
+    if (this.resource.DD_VERSION) {
+      this.resource.DD_TAGS.version = this.resource.DD_VERSION
     }
-    this.tags['runtime-id'] = getRuntimeId()
+    this.resource.DD_TAGS['runtime-id'] = getRuntimeId()
     const platformTags = getServerlessPlatformTags()
     if (platformTags) {
       for (let i = 0; i < platformTags.length; i += 2) {
-        this.tags[platformTags[i]] ??= platformTags[i + 1]
+        this.resource.DD_TAGS[platformTags[i]] ??= platformTags[i + 1]
       }
     }
 
@@ -665,13 +676,16 @@ class Config extends ConfigBase {
     if (this.isCiVisibility) {
       // Test Optimization reports its metrics through instrumentation telemetry, not DogStatsD.
       set(this, 'dogstatsd', undefined)
-      setAndTrack(this, 'runtimeMetrics.enabled', false)
+      setAndTrack(this, 'runtimeMetrics.DD_RUNTIME_METRICS_ENABLED', false)
     }
 
     const isTestOptimizationWorker = this.isCiVisibility &&
       TEST_OPTIMIZATION_WORKER_EXPORTERS.has(this.tracing.DD_TRACE_EXPERIMENTAL_EXPORTER)
     if (isTestOptimizationWorker) {
       setAndTrack(this, 'telemetry.DD_INSTRUMENTATION_TELEMETRY_ENABLED', false)
+      if (!trackedConfigOrigins.has('DD_CRASHTRACKING_ENABLED')) {
+        setAndTrack(this, 'DD_CRASHTRACKING_ENABLED', false)
+      }
     }
 
     if (this.DD_AGENTLESS_ENABLED) {
@@ -684,7 +698,7 @@ class Config extends ConfigBase {
       if (this.DD_API_KEY === undefined) {
         setAndTrack(this, 'dynamicInstrumentation.DD_DYNAMIC_INSTRUMENTATION_ENABLED', false)
       }
-      setAndTrack(this, 'runtimeMetrics.enabled', false)
+      setAndTrack(this, 'runtimeMetrics.DD_RUNTIME_METRICS_ENABLED', false)
       setAndTrack(this, 'dataStreams.DD_DATA_STREAMS_ENABLED', false)
       // Without an agent, there's no agent destination for pprof profiles. With OTLP, the agent destination stands
       // for the OTLP profiles endpoint, which agentless mode has.
@@ -729,10 +743,10 @@ class Config extends ConfigBase {
       // Disable client-side stats computation
       setAndTrack(this, 'stats.DD_TRACE_STATS_COMPUTATION_ENABLED', false)
       // Enable hostname reporting
-      setAndTrack(this, 'reportHostname', true)
+      setAndTrack(this, 'tracing.DD_TRACE_REPORT_HOSTNAME', true)
       // Agentless intake only accepts 64-bit trace IDs; disable 128-bit generation
-      if (!trackedConfigOrigins.has('traceId128BitGenerationEnabled')) {
-        setAndTrack(this, 'traceId128BitGenerationEnabled', false)
+      if (!trackedConfigOrigins.has('traceId.DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED')) {
+        setAndTrack(this, 'traceId.DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED', false)
       }
     }
 
@@ -750,12 +764,6 @@ class Config extends ConfigBase {
       } catch {
         this.#deactivate('DD_LOGS_OTEL_ENABLED', 'DD_LOGS_OTEL_ENABLED requires the @opentelemetry/api-logs package.')
       }
-    }
-
-    // Disable log injection when OTEL logs are enabled
-    // OTEL logs and DD log injection are mutually exclusive
-    if (this.DD_LOGS_OTEL_ENABLED) {
-      setAndTrack(this, 'logInjection', false)
     }
 
     // OTEL_PROPAGATORS is not an alias, as its values differ: an empty value is unset and `none` disables
@@ -797,7 +805,8 @@ class Config extends ConfigBase {
       }
     }
 
-    if (this.OTEL_TRACES_EXPORTER === 'otlp' && trackedConfigOrigins.has('protocolVersion')) {
+    if (this.OTEL_TRACES_EXPORTER === 'otlp' &&
+        trackedConfigOrigins.has('agent.DD_TRACE_AGENT_PROTOCOL_VERSION')) {
       log.warn('DD_TRACE_AGENT_PROTOCOL_VERSION is set, disabling OTLP traces export')
       setAndTrack(this, 'OTEL_TRACES_EXPORTER', 'none')
       if (this.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
@@ -806,18 +815,19 @@ class Config extends ConfigBase {
     }
 
     if (this.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
-      if (this.spanAttributeSchema !== 'v0') {
+      if (this.tracing.DD_TRACE_SPAN_ATTRIBUTE_SCHEMA !== 'v0') {
         log.warn('DD_TRACE_OTEL_SEMANTICS_ENABLED requires DD_TRACE_SPAN_ATTRIBUTE_SCHEMA to be "v0". Resetting')
       }
-      if (this.spanComputePeerService) {
+      if (this.tracing.DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED) {
         log.warn(
           'DD_TRACE_OTEL_SEMANTICS_ENABLED requires DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED to be false. Resetting'
         )
       }
-      setAndTrack(this, 'spanAttributeSchema', 'v0')
-      setAndTrack(this, 'spanComputePeerService', false)
-    } else if (!trackedConfigOrigins.has('spanComputePeerService') && this.spanAttributeSchema !== 'v0') {
-      setAndTrack(this, 'spanComputePeerService', true)
+      setAndTrack(this, 'tracing.DD_TRACE_SPAN_ATTRIBUTE_SCHEMA', 'v0')
+      setAndTrack(this, 'tracing.DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED', false)
+    } else if (!trackedConfigOrigins.has('tracing.DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED') &&
+      this.tracing.DD_TRACE_SPAN_ATTRIBUTE_SCHEMA !== 'v0') {
+      setAndTrack(this, 'tracing.DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED', true)
     }
 
     // An explicit OTel sampler also applies to native trace exporters.
@@ -839,7 +849,7 @@ class Config extends ConfigBase {
     // agent (DD_AGENT_HOST / DD_TRACE_AGENT_URL) also reach OTLP on that host. In agentless mode
     // there is no agent to relay through, so OTLP goes straight to the per-site intake instead.
     const otlpAgentlessOrigin = agentlessTracingEnabled && !this.OTEL_EXPORTER_OTLP_ENDPOINT
-      ? createSiteUrl(this.site, 'otlp')?.origin
+      ? createSiteUrl(this.agent.DD_SITE, 'otlp')?.origin
       : undefined
     const defaultOtlpBase = otlpAgentlessOrigin ??
       this.OTEL_EXPORTER_OTLP_ENDPOINT?.replace(/\/$/, '') ?? `http://${agentHostname}:4318`
@@ -895,7 +905,7 @@ class Config extends ConfigBase {
     if (unsupportedRuntime !== undefined) {
       if (unsupportedRuntime === 'Bun') {
         this.#deactivate(
-          'runtimeMetrics.native',
+          'runtimeMetrics.DD_RUNTIME_METRICS_NATIVE',
           'Native runtime metrics are disabled, because they do not work on Bun.'
         )
         this.#deactivate(
@@ -923,7 +933,7 @@ class Config extends ConfigBase {
     }
 
     // Single tags update is tracked as a calculated value.
-    setAndTrack(this, 'tags', this.tags)
+    setAndTrack(this, 'resource.DD_TAGS', this.resource.DD_TAGS)
 
     telemetry.updateConfig([...configWithOrigin.values()], this)
   }
@@ -947,7 +957,8 @@ class Config extends ConfigBase {
     const current = get(this, name)
     if (!current || current === value) return
 
-    if (this.startupLogs && trackedConfigOrigins.has(name) && !this.#explainedDeactivations.has(name)) {
+    if (this.logging.DD_TRACE_STARTUP_LOGS &&
+        trackedConfigOrigins.has(name) && !this.#explainedDeactivations.has(name)) {
       this.#explainedDeactivations.add(name)
       // `log.warn` only prints with debug logging enabled, so write the diagnostic like the startup logs do
       warn(`DATADOG TRACER DIAGNOSTIC - ${reason}`)
@@ -1016,10 +1027,10 @@ function warnWrongOtelSettings () {
   // differs from the variable name. The first equivalent tags `otel.env.invalid`.
   for (const [otelEnvVar, ddEnvVars, key = otelEnvVar] of /** @type {Array<[string, string[], string?]>} */ ([
     // eslint-disable-next-line eslint-rules/eslint-env-aliases
-    ['OTEL_LOG_LEVEL', ['DD_TRACE_LOG_LEVEL'], 'logLevel'],
+    ['OTEL_LOG_LEVEL', ['DD_TRACE_LOG_LEVEL'], 'logging.DD_TRACE_LOG_LEVEL'],
     ['OTEL_PROPAGATORS', ['DD_TRACE_PROPAGATION_STYLE']],
     // eslint-disable-next-line eslint-rules/eslint-env-aliases
-    ['OTEL_SERVICE_NAME', ['DD_SERVICE'], 'service'],
+    ['OTEL_SERVICE_NAME', ['DD_SERVICE'], 'resource.DD_SERVICE'],
     ['OTEL_TRACES_SAMPLER', ['DD_TRACE_SAMPLE_RATE']],
     ['OTEL_TRACES_SAMPLER_ARG', ['DD_TRACE_SAMPLE_RATE']],
     ['OTEL_TRACES_EXPORTER', ['DD_TRACE_ENABLED']],
@@ -1065,5 +1076,5 @@ function getConfig (options) {
  */
 function refreshRuntimeId (config) {
   runtimeId = uuid()
-  config.tags['runtime-id'] = runtimeId
+  config.resource.DD_TAGS['runtime-id'] = runtimeId
 }

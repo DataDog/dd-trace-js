@@ -42,8 +42,8 @@ class OutboundPlugin extends TracingPlugin {
   startSpan (name, options, enterOrCtx) {
     const span = super.startSpan(name, options, enterOrCtx)
     if (
-      this._tracerConfig.codeOriginForSpans.enabled &&
-      this._tracerConfig.codeOriginForSpans.experimental.exit_spans.enabled
+      this._tracerConfig.tracing.DD_CODE_ORIGIN_FOR_SPANS_ENABLED &&
+      this._tracerConfig.tracing.DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED
     ) {
       span.addTags(exitTags(this.startSpan))
     }
@@ -94,7 +94,7 @@ class OutboundPlugin extends TracingPlugin {
      * peer service and add the value we overrode.
      */
     const peerService = peerData[PEER_SERVICE_KEY]
-    const mappedService = this._tracerConfig.peerServiceMapping?.[peerService]
+    const mappedService = this._tracerConfig.tracing.DD_TRACE_PEER_SERVICE_MAPPING?.[peerService]
     if (peerService && mappedService) {
       return {
         ...peerData,
@@ -124,7 +124,7 @@ class OutboundPlugin extends TracingPlugin {
    * @param {import('../../../..').Span} span
    */
   tagPeerService (span) {
-    if (this._tracerConfig.spanComputePeerService) {
+    if (this._tracerConfig.tracing.DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED) {
       const tags = span.context().getTags()
       if (tags[PEER_SERVICE_SOURCE_KEY] !== undefined) return
 

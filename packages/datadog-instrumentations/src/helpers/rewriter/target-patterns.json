@@ -21,6 +21,11 @@
   },
   {
     "name": "@modelcontextprotocol/server",
+    "source": "^dist\\/index\\.[cm]js$",
+    "flags": ""
+  },
+  {
+    "name": "@modelcontextprotocol/server",
     "source": "^dist\\/mcp-[\\w-]+\\.[cm]js$",
     "flags": ""
   },

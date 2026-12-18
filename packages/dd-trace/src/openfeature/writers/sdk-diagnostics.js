@@ -14,12 +14,13 @@ const MAX_QUEUE_AGE_MS = 60 * 60 * 1000
 class SDKDiagnosticsWriter extends BaseFFEWriter {
   #enabled = false
   #closed = false
+  #context
   #stopDeliveryStrategy
 
   /** @param {import('../../config/config-base')} config */
   constructor (config) {
     super({
-      config,
+      agentUrl: config.agent.DD_TRACE_AGENT_URL,
       endpoint: joinEVPProxyPath(EVP_PROXY_PATH_V2, FLAG_EVALUATION_ENDPOINT),
       payloadSizeLimit: EVP_PAYLOAD_SIZE_LIMIT,
       eventSizeLimit: EVP_EVENT_SIZE_LIMIT,
@@ -29,6 +30,8 @@ class SDKDiagnosticsWriter extends BaseFFEWriter {
         : 'none',
     })
     this._bufferLimit = MAX_PENDING_DIAGNOSTICS
+    const { DD_SERVICE: service, DD_ENV: env, DD_VERSION: version } = config.resource
+    this.#context = { service, env, version }
     try {
       this.#stopDeliveryStrategy = setEventDeliveryStrategy(config, (enabled, route) => {
         if (this.#closed) return
@@ -68,7 +71,7 @@ class SDKDiagnosticsWriter extends BaseFFEWriter {
   /** @param {object[]} diagnostics */
   makePayload (diagnostics) {
     return {
-      context: { service: this._config.service, env: this._config.env, version: this._config.version },
+      context: this.#context,
       flagEvaluations: [],
       diagnostics,
     }

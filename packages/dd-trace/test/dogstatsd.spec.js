@@ -192,12 +192,20 @@ describe('dogstatsd', () => {
 
   function createCustomMetrics (CustomMetricsCtor = CustomMetrics) {
     return new CustomMetricsCtor({
+      agent: {
+        DD_TRACE_AGENT_URL: undefined,
+      },
       dogstatsd: {
         DD_DOGSTATSD_HOST: '127.0.0.1',
         DD_DOGSTATSD_PORT: 8125,
       },
       lookup: dns.lookup,
-      runtimeMetricsRuntimeId: false,
+      runtimeMetrics: {
+        DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: false,
+      },
+      resource: {
+        DD_TAGS: { 'runtime-id': 'ignored-runtime-id' },
+      },
     })
   }
 
@@ -1309,19 +1317,24 @@ describe('dogstatsd', () => {
 
     it('should refresh its tags when the identity-refresh channel fires', () => {
       const config = {
+        agent: { DD_TRACE_AGENT_URL: undefined },
         dogstatsd: {
           DD_DOGSTATSD_HOST: '127.0.0.1',
           DD_DOGSTATSD_PORT: 8125,
         },
         lookup: dns.lookup,
-        runtimeMetricsRuntimeId: true,
-        tags: { 'runtime-id': 'initial-id' },
+        runtimeMetrics: {
+          DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: true,
+        },
+        resource: {
+          DD_TAGS: { 'runtime-id': 'initial-id' },
+        },
       }
 
       client = new CustomMetrics(config)
       client.distribution('test.stale', 1)
 
-      config.tags['runtime-id'] = 'refreshed-id'
+      config.resource.DD_TAGS['runtime-id'] = 'refreshed-id'
       identityRefreshChannel.publish(config)
 
       client.gauge('test.avg', 10)
@@ -1330,7 +1343,7 @@ describe('dogstatsd', () => {
       assert.strictEqual(udp4.send.firstCall.args[0].toString(), 'test.avg:10|g|#runtime-id:refreshed-id\n')
 
       udp4.send.resetHistory()
-      config.tags = {}
+      config.resource.DD_TAGS = {}
       identityRefreshChannel.publish(config)
 
       client.gauge('test.avg', 20)
@@ -1341,13 +1354,18 @@ describe('dogstatsd', () => {
 
     it('should preserve buffered metrics when an identity refresh does not change its tags', () => {
       const config = {
+        agent: { DD_TRACE_AGENT_URL: undefined },
         dogstatsd: {
           DD_DOGSTATSD_HOST: '127.0.0.1',
           DD_DOGSTATSD_PORT: 8125,
         },
         lookup: dns.lookup,
-        runtimeMetricsRuntimeId: true,
-        tags: { 'runtime-id': 'initial-id' },
+        runtimeMetrics: {
+          DD_RUNTIME_METRICS_RUNTIME_ID_ENABLED: true,
+        },
+        resource: {
+          DD_TAGS: { 'runtime-id': 'initial-id' },
+        },
       }
 
       client = new CustomMetrics(config)

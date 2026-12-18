@@ -7,6 +7,7 @@ const formats = require('../../../ext/formats')
 const HTTP_HEADERS = formats.HTTP_HEADERS
 const { getClientStatusValidator } = require('../../dd-trace/src/plugins/util/status-validator')
 const { buildClientHttpUrl } = require('../../dd-trace/src/plugins/util/url')
+const { clientResourceName } = require('../../dd-trace/src/plugins/util/path-quantization')
 const { stripQueryAndFragment } = require('../../dd-trace/src/util')
 const { CLIENT_PORT_KEY } = require('../../dd-trace/src/constants')
 const {
@@ -79,6 +80,13 @@ class UndiciPlugin extends HttpClientPlugin {
     const allowed = this.config.filter(uri)
     const otelSemantics = this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED
     let resource = method
+    if (otelSemantics) {
+      resource = otelHttpResourceName(method)
+    } else if (this.config.DD_TRACE_HTTP_CLIENT_RESOURCE_NAME_QUANTIZE &&
+      (method !== 'CONNECT' || request.method !== 'CONNECT' || request.upgrade === 'websocket')) {
+      // Undici matches CONNECT case-sensitively. In HTTP/2, only the 'websocket' upgrade uses extended CONNECT.
+      resource = clientResourceName(method, pathname, true)
+    }
     const childOf = store && allowed ? store.span : null
 
     const meta = {
@@ -88,7 +96,6 @@ class UndiciPlugin extends HttpClientPlugin {
       'out.host': hostname,
     }
     if (otelSemantics) {
-      resource = otelHttpResourceName(method)
       meta[INSTRUMENTATION_HTTP_RESOURCE] = resource
     }
 

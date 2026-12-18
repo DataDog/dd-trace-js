@@ -215,14 +215,18 @@ class TimeBuckets extends Map {
 class DataStreamsProcessor {
   constructor ({
     dataStreams,
-    hostname,
-    port,
-    url,
-    env,
-    tags,
-    version,
-    service,
-    flushInterval,
+    agent: {
+      DD_AGENT_HOST: hostname,
+      DD_TRACE_AGENT_PORT: port,
+      DD_TRACE_AGENT_URL: url,
+    } = {},
+    resource: {
+      DD_ENV: env,
+      DD_TAGS: tags,
+      DD_VERSION: version,
+      DD_SERVICE: service,
+    },
+    flush: { DD_TRACE_FLUSH_INTERVAL: flushInterval },
   } = {}) {
     this.writer = new DataStreamsWriter({
       hostname,

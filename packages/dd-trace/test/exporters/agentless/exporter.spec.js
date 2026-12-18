@@ -48,32 +48,37 @@ describe('AgentlessExporter', () => {
 
   describe('constructor', () => {
     it('should construct intake URL from site', () => {
-      exporter = new Exporter({ site: 'datadoghq.eu' })
+      exporter = new Exporter({ agent: { DD_SITE: 'datadoghq.eu' } })
 
       const expectedUrl = new URL('https://public-trace-http-intake.logs.datadoghq.eu')
       sinon.assert.match(exporter._url.href, expectedUrl.href)
     })
 
-    it('should send to the https intake and ignore the agent URL (config.url)', () => {
-      exporter = new Exporter({ url: 'http://127.0.0.1:8126', site: 'datadoghq.com' })
+    it('should send to the https intake and ignore the agent URL', () => {
+      exporter = new Exporter({
+        agent: {
+          DD_SITE: 'datadoghq.com',
+          DD_TRACE_AGENT_URL: 'http://127.0.0.1:8126',
+        },
+      })
 
       assert.strictEqual(exporter._url.href, 'https://public-trace-http-intake.logs.datadoghq.com/')
     })
 
     it('should default to datadoghq.com site', () => {
-      exporter = new Exporter({})
+      exporter = new Exporter({ agent: {} })
 
       sinon.assert.match(exporter._url.hostname, 'public-trace-http-intake.logs.datadoghq.com')
     })
 
     it('should map a regional site to its data-center intake host', () => {
-      exporter = new Exporter({ site: 'us3.datadoghq.com' })
+      exporter = new Exporter({ agent: { DD_SITE: 'us3.datadoghq.com' } })
 
       assert.strictEqual(exporter._url.hostname, 'trace.browser-intake-us3-datadoghq.com')
     })
 
     it('should register beforeExit handler', () => {
-      exporter = new Exporter({})
+      exporter = new Exporter({ agent: {} })
 
       // Should have added one handler
       sinon.assert.match(
@@ -90,7 +95,7 @@ describe('AgentlessExporter', () => {
         '../../log': log,
       })
 
-      exporter = new Exporter({ site: 'bad host' })
+      exporter = new Exporter({ agent: { DD_SITE: 'bad host' } })
 
       sinon.assert.calledOnce(log.error)
       assert.strictEqual(exporter._url, null)
@@ -109,9 +114,11 @@ describe('AgentlessExporter', () => {
       })
 
       exporter = new Exporter({
-        site: 'datadoghq.com',
-        env: 'production',
-        tags: { 'runtime-id': 'test-uuid' },
+        agent: { DD_SITE: 'datadoghq.com' },
+        resource: {
+          DD_ENV: 'production',
+          DD_TAGS: { 'runtime-id': 'test-uuid' },
+        },
       })
 
       assert.ok(writerOptions.metadata)
@@ -139,8 +146,8 @@ describe('AgentlessExporter', () => {
       })
 
       exporter = new Exporter({
-        site: 'datadoghq.com',
-        tags: { 'runtime-id': 'test-uuid' },
+        agent: { DD_SITE: 'datadoghq.com' },
+        resource: { DD_TAGS: { 'runtime-id': 'test-uuid' } },
       })
 
       assert.strictEqual(Object.hasOwn(writerOptions.metadata, 'containerID'), false)
@@ -158,14 +165,16 @@ describe('AgentlessExporter', () => {
       })
 
       const config = {
-        site: 'datadoghq.com',
-        env: 'production',
-        tags: { 'runtime-id': 'test-uuid' },
+        agent: { DD_SITE: 'datadoghq.com' },
+        resource: {
+          DD_ENV: 'production',
+          DD_TAGS: { 'runtime-id': 'test-uuid' },
+        },
       }
 
       exporter = new Exporter(config)
 
-      config.tags['runtime-id'] = 'new-uuid'
+      config.resource.DD_TAGS['runtime-id'] = 'new-uuid'
 
       assert.strictEqual(writerOptions.metadata.runtimeID, 'new-uuid')
     })
@@ -182,14 +191,16 @@ describe('AgentlessExporter', () => {
       })
 
       const config = {
-        site: 'datadoghq.com',
-        env: 'production',
-        tags: { 'runtime-id': 'test-uuid' },
+        agent: { DD_SITE: 'datadoghq.com' },
+        resource: {
+          DD_ENV: 'production',
+          DD_TAGS: { 'runtime-id': 'test-uuid' },
+        },
       }
 
       exporter = new Exporter(config)
 
-      config.env = 'staging'
+      config.resource.DD_ENV = 'staging'
 
       assert.strictEqual(writerOptions.metadata.env, 'staging')
     })
@@ -197,7 +208,7 @@ describe('AgentlessExporter', () => {
 
   describe('export', () => {
     it('should append spans to writer and schedule flush', () => {
-      exporter = new Exporter({ flushInterval: 1000 })
+      exporter = new Exporter({ agent: {}, resource: { DD_TAGS: {} }, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
       const spans = [{ name: 'test' }]
 
       exporter.export(spans)
@@ -211,7 +222,7 @@ describe('AgentlessExporter', () => {
     })
 
     it('should batch multiple exports into one flush', () => {
-      exporter = new Exporter({ flushInterval: 1000 })
+      exporter = new Exporter({ agent: {}, resource: { DD_TAGS: {} }, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
       const spans = [{ name: 'test' }]
 
       exporter.export(spans)
@@ -227,7 +238,7 @@ describe('AgentlessExporter', () => {
     })
 
     it('should re-arm timer after flush for subsequent exports', () => {
-      exporter = new Exporter({ flushInterval: 1000 })
+      exporter = new Exporter({ agent: {}, resource: { DD_TAGS: {} }, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
       const spans = [{ name: 'test' }]
 
       // First cycle
@@ -244,7 +255,7 @@ describe('AgentlessExporter', () => {
     })
 
     it('should flush immediately when flushInterval is 0', () => {
-      exporter = new Exporter({ flushInterval: 0 })
+      exporter = new Exporter({ agent: {}, resource: { DD_TAGS: {} }, flush: { DD_TRACE_FLUSH_INTERVAL: 0 } })
       const spans = [{ name: 'test' }]
 
       exporter.export(spans)
@@ -256,7 +267,7 @@ describe('AgentlessExporter', () => {
 
   describe('flush', () => {
     beforeEach(() => {
-      exporter = new Exporter({ flushInterval: 1000 })
+      exporter = new Exporter({ agent: {}, resource: { DD_TAGS: {} }, flush: { DD_TRACE_FLUSH_INTERVAL: 1000 } })
     })
 
     it('should flush writer immediately', () => {
@@ -296,7 +307,7 @@ describe('AgentlessExporter', () => {
         '../../log': log,
       })
 
-      exporter = new Exporter({})
+      exporter = new Exporter({ agent: {} })
     })
 
     it('should update URL on exporter and writer', () => {

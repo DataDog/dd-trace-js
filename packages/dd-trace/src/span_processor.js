@@ -52,8 +52,8 @@ class SpanProcessor {
         !config.appsec?.DD_EXPERIMENTAL_APPSEC_STANDALONE_ENABLED) {
       const { SpanStatsProcessor, spanMetricsLifecycle } = require('./span_stats')
       this._stats = new SpanStatsProcessor(config, otlpStatsExporter)
+      this.spanMetricsLifecycle = spanMetricsLifecycle
       if (otlpStatsExporter) {
-        this.spanMetricsLifecycle = spanMetricsLifecycle
         this.#spanMetricsStartupConfig = {
           protocol: otlpStatsExporter.protocol,
           resourceAttributes: otlpStatsExporter.getStartupResourceAttributes(),
@@ -106,7 +106,8 @@ class SpanProcessor {
     const active = []
     const formatted = []
     const trace = spanContext._trace
-    const { flushMinSpans, DD_TRACE_ENABLED } = this._config
+    const { DD_TRACE_ENABLED } = this._config
+    const { DD_TRACE_PARTIAL_FLUSH_MIN_SPANS: flushMinSpans } = this._config.flush
     const { started, finished } = trace
 
     if (trace.record === false) return
@@ -129,7 +130,7 @@ class SpanProcessor {
       }
 
       let isFirstSpanInChunk = true
-      const stampApmDisabled = this._config.apmTracingEnabled === false
+      const stampApmDisabled = this._config.tracing.DD_APM_TRACING_ENABLED === false
       const exportOtlpTraces = this.#exportOtlpTraces && !(spanContext._sampling.priority < AUTO_KEEP)
       let traceState
 

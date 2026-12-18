@@ -16,6 +16,7 @@ const getConfig = require('../src/config')
 const { AUTO_KEEP, AUTO_REJECT } = require('../../../ext/priority')
 const tags = require('../../../ext/tags')
 const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK, SAMPLING_PRIORITY_KEY } = require('../../dd-trace/src/constants')
+const { getConfigFresh } = require('./helpers/config')
 
 const SPAN_TYPE = tags.SPAN_TYPE
 const RESOURCE_NAME = tags.RESOURCE_NAME
@@ -40,9 +41,21 @@ describe('Tracer', () => {
     it('should pass the sampling options to the priority sampler', () => {
       const env = 'test'
       const sampling = { DD_TRACE_SAMPLE_RATE: 0.5 }
-      const options = { env, sampling, dataStreams: config.dataStreams }
+      const options = { resource: { DD_ENV: env }, sampling, dataStreams: config.dataStreams }
       tracer.configure(options)
       sinon.assert.calledOnceWithExactly(tracer._prioritySampler.configure, env, sampling, options)
+    })
+
+    it('should use Agent sampling rates for the configured environment', () => {
+      const config = getConfigFresh({ service: 'service', env: 'test' })
+      const tracer = new Tracer(config)
+      const exportSpans = sinon.stub(tracer._exporter, 'export')
+      tracer._prioritySampler.update({ 'service:,env:': 1, 'service:service,env:test': 0 })
+      tracer.startSpan('before reconfiguration').finish()
+      tracer.configure(config)
+      tracer.startSpan('after reconfiguration').finish()
+      const priorities = exportSpans.args.map(([spans]) => spans[0].metrics[SAMPLING_PRIORITY_KEY])
+      assert.deepStrictEqual(priorities, [AUTO_REJECT, AUTO_REJECT])
     })
 
     for (const [appsec, iast, firstPriority] of [
@@ -55,11 +68,11 @@ describe('Tracer', () => {
         try {
           const options = {
             ...config,
-            apmTracingEnabled: false,
+            tracing: { ...config.tracing, DD_APM_TRACING_ENABLED: false },
             appsec: { DD_APPSEC_ENABLED: appsec },
             iast: { DD_IAST_ENABLED: iast },
           }
-          const standaloneTracer = new Tracer(options, new TraceSourcePrioritySampler(options.env))
+          const standaloneTracer = new Tracer(options, new TraceSourcePrioritySampler(options.resource.DD_ENV))
           const exportSpans = sinon.stub(standaloneTracer._exporter, 'export')
           standaloneTracer.configure(options)
           standaloneTracer.startSpan('first').finish()
@@ -855,6 +868,85 @@ describe('Tracer', () => {
       new PatchedTracer(getConfig({ service: 'service' }))
 
       sinon.assert.notCalled(storeConfig)
+    })
+  })
+
+  describe('Test Optimization service discovery metadata', () => {
+    let originalOtelCtx
+
+    beforeEach(() => {
+      originalOtelCtx = process.env.DD_TRACE_OTEL_CTX_ENABLED
+      delete process.env.DD_TRACE_OTEL_CTX_ENABLED
+    })
+
+    afterEach(() => {
+      if (originalOtelCtx === undefined) delete process.env.DD_TRACE_OTEL_CTX_ENABLED
+      else process.env.DD_TRACE_OTEL_CTX_ENABLED = originalOtelCtx
+    })
+
+    it('should skip storing service discovery metadata when Test Optimization is enabled', () => {
+      process.env.DD_TRACE_OTEL_CTX_ENABLED = 'false'
+
+      const storeConfig = sinon.stub()
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({
+        isCiVisibility: true,
+        experimental: { exporter: 'playwright_worker' },
+      }))
+
+      sinon.assert.notCalled(storeConfig)
+    })
+
+    it('should store service discovery metadata when thread context is enabled under Test Optimization', () => {
+      const storeConfig = sinon.stub().returns({})
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      process.env.DD_TRACE_OTEL_CTX_ENABLED = 'true'
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({
+        isCiVisibility: true,
+        experimental: { exporter: 'playwright_worker' },
+      }))
+
+      sinon.assert.calledOnce(storeConfig)
+    })
+
+    it('should store service discovery metadata for Agent-backed Test Optimization coordinators', () => {
+      const storeConfig = sinon.stub().returns({})
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({
+        isCiVisibility: true,
+        experimental: { exporter: 'agent_proxy' },
+      }))
+
+      sinon.assert.calledOnce(storeConfig)
+    })
+
+    it('should store service discovery metadata for regular APM tracer instances', () => {
+      const storeConfig = sinon.stub().returns({})
+      const freshGetConfig = proxyquire('../src/config', {})
+      const PatchedTracer = proxyquire('../src/tracer', {
+        './tracer_metadata': storeConfig,
+      })
+
+      // eslint-disable-next-line no-new
+      new PatchedTracer(freshGetConfig({ service: 'service' }))
+
+      sinon.assert.calledOnce(storeConfig)
     })
   })
 })

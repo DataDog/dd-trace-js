@@ -274,7 +274,7 @@ class Tracer extends NoopProxy {
         metrics = initializeOpenTelemetryMetrics(config)
       }
 
-      if (config.runtimeMetrics.enabled) {
+      if (config.runtimeMetrics.DD_RUNTIME_METRICS_ENABLED) {
         runtimeMetrics.start(config)
         // Agent trace response metrics are recorded asynchronously, so drain
         // runtime metrics after the trace export has completed.
@@ -318,6 +318,10 @@ class Tracer extends NoopProxy {
         // We instantiate the client but do not start the Worker here. The worker is started lazily
         getDynamicInstrumentationClient(config)
       }
+
+      require('../../datadog-instrumentations/src/helpers/rewriter/loader.js').onFirstRequireEsm(() => {
+        require('./register-loader').registerRewriteFallback()
+      })
     } catch (e) {
       log.error('Error initializing tracer', e)
       // TODO: Should we stop everything started so far?
@@ -428,7 +432,7 @@ class Tracer extends NoopProxy {
         this._modules.llmobs.enable(config)
       }
       if (!this._tracingInitialized) {
-        const prioritySampler = config.apmTracingEnabled === false
+        const prioritySampler = config.tracing.DD_APM_TRACING_ENABLED === false
           ? require('./standalone').configure(config)
           : undefined
         this._tracer = new DatadogTracer(config, prioritySampler)

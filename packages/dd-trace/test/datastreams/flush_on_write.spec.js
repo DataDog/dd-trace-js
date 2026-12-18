@@ -20,13 +20,17 @@ const DEFAULT_TIMESTAMP = Number(new Date('2023-04-20T16:20:00.000Z'))
 
 const baseConfig = {
   dataStreams: { DD_DATA_STREAMS_ENABLED: true },
-  hostname: '127.0.0.1',
-  port: 8126,
-  url: new URL('http://127.0.0.1:8126'),
-  env: 'test',
-  version: 'v1',
-  service: 'service1',
-  tags: { foo: 'foovalue', bar: 'barvalue' },
+  agent: {
+    DD_AGENT_HOST: '127.0.0.1',
+    DD_TRACE_AGENT_PORT: 8126,
+    DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126'),
+  },
+  resource: {
+    DD_SERVICE: 'service1',
+    DD_ENV: 'test',
+    DD_TAGS: { foo: 'foovalue', bar: 'barvalue' },
+    DD_VERSION: 'v1',
+  },
 }
 
 const checkpoint = {
@@ -55,7 +59,10 @@ describe('DataStreamsProcessor flush-on-write', () => {
 
   describe('with flushInterval 0', () => {
     beforeEach(() => {
-      processor = new DataStreamsProcessor({ ...baseConfig, flushInterval: 0 })
+      processor = new DataStreamsProcessor({
+        ...baseConfig,
+        flush: { DD_TRACE_FLUSH_INTERVAL: 0 },
+      })
     })
 
     it('does not arm an interval timer', () => {
@@ -83,7 +90,10 @@ describe('DataStreamsProcessor flush-on-write', () => {
 
   describe('with a non-zero flushInterval', () => {
     beforeEach(() => {
-      processor = new DataStreamsProcessor({ ...baseConfig, flushInterval: 1000 })
+      processor = new DataStreamsProcessor({
+        ...baseConfig,
+        flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
+      })
     })
 
     it('arms an interval timer', () => {

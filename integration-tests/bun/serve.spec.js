@@ -2,7 +2,6 @@
 
 const assert = require('node:assert/strict')
 const http = require('node:http')
-const net = require('node:net')
 const { join } = require('node:path')
 
 const { BUN } = require('../helpers/bun')
@@ -46,8 +45,9 @@ describe('Bun.serve', function () {
   /**
    * @param {string} [testCase]
    * @param {string} [filename]
+   * @param {Record<string, string>} [env]
    */
-  async function start (testCase = '', filename = 'server.js') {
+  async function start (testCase = '', filename = 'server.js', env) {
     child = await spawnProc(join(sandboxCwd(), 'bun/serve', filename), {
       execPath: BUN,
       env: {
@@ -55,6 +55,7 @@ describe('Bun.serve', function () {
         DD_TRACE_AGENT_URL: `http://127.0.0.1:${agent.port}`,
         DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false',
         TEST_CASE: testCase,
+        ...env,
       },
     })
     return child.url
@@ -68,6 +69,139 @@ describe('Bun.serve', function () {
       check(servers[0])
     }, 10_000)
   }
+
+  /** @param {string} path */
+  function directRequest (path) {
+    const response = new Promise(resolve => {
+      const onMessage = message => {
+        if (message.event !== 'direct') return
+        child.off('message', onMessage)
+        resolve(message)
+      }
+      child.on('message', onMessage)
+    })
+    child.send({ event: 'direct', path })
+    return response
+  }
+
+  const appsecEnv = () => ({
+    DD_APPSEC_ENABLED: 'true',
+    DD_APPSEC_RULES: join(sandboxCwd(), 'bun/serve/appsec-rules.json'),
+    DD_APPSEC_RASP_ENABLED: 'false',
+    DD_API_SECURITY_ENABLED: 'false',
+  })
+
+  for (const { action, path, status, handler } of [
+    { action: 'block', path: '/', status: 403, handler: 'fetch' },
+    { action: 'empty', path: '/', status: 204, handler: 'fetch' },
+    { action: 'redirect', path: '/native/123', status: 303, handler: 'route' },
+  ]) {
+    it(`enforces an AppSec ${action} before dispatching ${path}`, async () => {
+      const url = await start(undefined, 'appsec.js', appsecEnv())
+      const received = serverSpan(span => {
+        assert.strictEqual(span.meta['appsec.blocked'], 'true')
+        assert.strictEqual(span.meta['http.status_code'], String(status))
+      })
+      const [response] = await Promise.all([
+        request(url + path, { headers: { 'x-test-policy': action } }), received,
+      ])
+      assert.strictEqual(response.status, status)
+      if (action === 'block') {
+        assert.strictEqual(response.headers['content-type'], 'application/json')
+        assert.ok(JSON.parse(response.body).errors.length)
+      } else if (action === 'redirect') {
+        assert.strictEqual(response.headers.location, '/policy-response')
+        assert.strictEqual(response.body, '')
+      } else {
+        assert.strictEqual(response.headers['content-length'], undefined)
+        assert.strictEqual(response.body, '')
+      }
+      const allowed = await request(url + path)
+      assert.strictEqual(allowed.status, 200)
+      assert.strictEqual(allowed.body, `${handler}:1`)
+    })
+  }
+
+  for (const host of ['[', 'invalid host']) {
+    it(`blocks using the request target when Host is "${host}"`, async () => {
+      const url = await start(undefined, 'appsec.js', appsecEnv())
+      const received = serverSpan(span => {
+        assert.strictEqual(span.meta['appsec.blocked'], 'true')
+        assert.strictEqual(span.meta['http.status_code'], '403')
+      })
+      const [response] = await Promise.all([request(url + '/inspect?value=1', { headers: { host } }), received])
+      assert.strictEqual(response.status, 403)
+
+      const allowed = await request(url + '/inspect?value=2', { headers: { host } })
+      assert.strictEqual(allowed.status, 200)
+      assert.strictEqual(allowed.body, 'unparsed')
+    })
+  }
+
+  for (const [path, callsErrorHandler] of [
+    ['/programmatic', true],
+    ['/async-programmatic', true],
+    ['/error-handler', false],
+    ['/async-error-handler', false],
+  ]) {
+    it(`returns a manual AppSec response when ${path} stops with an error`, async () => {
+      const url = await start(undefined, 'appsec.js', appsecEnv())
+      let trace
+      const received = serverSpan(span => { trace = span })
+      const [response] = await Promise.all([request(url + path), received])
+      assert.strictEqual(response.status, 403)
+      assert.strictEqual(trace.meta['appsec.blocked'], 'true')
+      assert.strictEqual(trace.meta['test.error_handler_called'], callsErrorHandler ? 'true' : undefined)
+      assert.strictEqual(trace.error, 0)
+      assert.strictEqual(trace.meta['http.status_code'], '403')
+    })
+  }
+
+  for (const path of ['/programmatic', '/async-programmatic']) {
+    it(`preserves the rejection from direct server.fetch(${path}) after blocking`, async () => {
+      await start(undefined, 'appsec.js', appsecEnv())
+      const received = serverSpan(span => {
+        assert.strictEqual(span.meta['appsec.blocked'], 'true')
+        assert.strictEqual(span.meta['test.error_handler_called'], undefined)
+      })
+      const [result] = await Promise.all([directRequest(path), received])
+      assert.deepStrictEqual(result, { event: 'direct', rejectedWithOriginalError: true })
+    })
+  }
+
+  it('preserves the default error response when the error handler rethrows without blocking', async () => {
+    const url = await start(undefined, 'appsec.js', appsecEnv())
+    const received = serverSpan(span => {
+      assert.strictEqual(span.meta['appsec.blocked'], undefined)
+      assert.strictEqual(span.meta['error.message'], '/unhandled-error')
+      assert.strictEqual(span.meta['http.status_code'], '500')
+    })
+    const [response] = await Promise.all([request(url + '/unhandled-error'), received])
+    assert.strictEqual(response.status, 500)
+  })
+
+  it('can still block after a rejected WebSocket upgrade', async () => {
+    const url = await start(undefined, 'appsec.js', appsecEnv())
+    const received = serverSpan(span => {
+      assert.strictEqual(span.meta['test.block_result'], 'true')
+      assert.strictEqual(span.meta['appsec.blocked'], 'true')
+      assert.strictEqual(span.meta['http.status_code'], '403')
+    })
+    const [response] = await Promise.all([request(url + '/ws'), received])
+    assert.strictEqual(response.status, 403)
+  })
+
+  it('keeps the application response when a finish hook attempts to block', async () => {
+    const url = await start(undefined, 'appsec.js', appsecEnv())
+    const received = serverSpan(span => {
+      assert.strictEqual(span.meta['test.block_result'], 'false')
+      assert.strictEqual(span.meta['appsec.blocked'], undefined)
+      assert.strictEqual(span.meta['http.status_code'], '200')
+    })
+    const [response] = await Promise.all([request(url + '/completed'), received])
+    assert.strictEqual(response.status, 200)
+    assert.strictEqual(response.body, 'fetch:1')
+  })
 
   for (const path of ['/', '/async']) {
     it(`traces ${path} with standard HTTP tags and request context`, async () => {
@@ -178,47 +312,53 @@ describe('Bun.serve', function () {
     assert.strictEqual(responses[1].body, '2')
   })
 
-  it('records successful WebSocket upgrades as 101 without an error', async () => {
-    const url = await start()
-    const received = serverSpan(span => {
-      assert.strictEqual(span.meta['http.status_code'], '101')
-      assert.strictEqual(span.error, 0)
-      assert.strictEqual(span.meta['error.message'], undefined)
+  for (const appsec of [false, true]) {
+    it(`records a successful WebSocket upgrade as 101 with AppSec ${appsec ? 'on' : 'off'}`, async () => {
+      const url = appsec ? await start(undefined, 'appsec.js', appsecEnv()) : await start()
+      const received = serverSpan(span => {
+        assert.strictEqual(span.meta['http.status_code'], '101')
+        assert.strictEqual(span.error, 0)
+        assert.strictEqual(span.meta['error.message'], undefined)
+        assert.strictEqual(span.meta['appsec.blocked'], undefined)
+        assert.strictEqual(span.meta['test.block_result'], appsec ? 'false' : undefined)
+      })
+      await Promise.all([
+        spawnProcAndExpectExit(join(sandboxCwd(), 'bun/serve/websocket-client.js'), {
+          execPath: BUN,
+          env: { ...process.env, SERVER_URL: url },
+        }),
+        received,
+      ])
     })
-    await Promise.all([
-      spawnProcAndExpectExit(join(sandboxCwd(), 'bun/serve/websocket-client.js'), {
-        execPath: BUN,
-        env: { ...process.env, SERVER_URL: url },
-      }),
-      received,
-    ])
-  })
+  }
 
-  it('finishes client aborts like Node HTTP without inventing a 500', async () => {
-    const url = await start()
-    const received = serverSpan(span => {
-      assert.strictEqual(span.meta['http.status_code'], '200')
-      assert.strictEqual(span.meta['test.aborted'], 'true')
-      assert.strictEqual(span.error, 0)
-      assert.strictEqual(span.meta['error.message'], undefined)
+  for (const appsec of [false, true]) {
+    it(`finishes client aborts without inventing a 500 with AppSec ${appsec ? 'on' : 'off'}`, async () => {
+      const url = await start(undefined, undefined, appsec ? appsecEnv() : undefined)
+      const received = serverSpan(span => {
+        assert.strictEqual(span.meta['http.status_code'], '200')
+        assert.strictEqual(span.meta['test.aborted'], 'true')
+        assert.strictEqual(span.error, 0)
+        assert.strictEqual(span.meta['error.message'], undefined)
+      })
+      await Promise.all([
+        new Promise((resolve, reject) => {
+          const req = http.get(url + '/abort')
+          const onMessage = ({ event }) => {
+            if (event !== 'pending') return
+            child.off('message', onMessage)
+            req.destroy()
+          }
+          child.on('message', onMessage)
+          req.once('error', error => {
+            if (error.code === 'ECONNRESET') resolve()
+            else reject(error)
+          })
+        }),
+        received,
+      ])
     })
-    await Promise.all([
-      new Promise((resolve, reject) => {
-        const req = http.get(url + '/abort')
-        const onMessage = ({ event }) => {
-          if (event !== 'pending') return
-          child.off('message', onMessage)
-          req.destroy()
-        }
-        child.on('message', onMessage)
-        req.once('error', error => {
-          if (error.code === 'ECONNRESET') resolve()
-          else reject(error)
-        })
-      }),
-      received,
-    ])
-  })
+  }
 
   for (const [path, status, message] of [
     ['/direct', 200],
@@ -233,16 +373,7 @@ describe('Bun.serve', function () {
         assert.strictEqual(span.error, message ? 1 : 0)
         assert.strictEqual(span.meta['error.message'], message)
       })
-      const response = new Promise(resolve => {
-        const onMessage = message => {
-          if (message.event !== 'direct') return
-          child.off('message', onMessage)
-          resolve(message)
-        }
-        child.on('message', onMessage)
-      })
-      child.send({ event: 'direct', path })
-      const [result] = await Promise.all([response, received])
+      const [result] = await Promise.all([directRequest(path), received])
       // Bun rethrows direct dispatch failures to the caller; tracing must preserve them.
       assert.deepStrictEqual(result, message
         ? { event: 'direct', error: message }
@@ -250,20 +381,15 @@ describe('Bun.serve', function () {
     })
   }
 
-  it('passes requests with unparseable URLs to the application untraced', async () => {
+  it('traces requests with unparseable URLs and preserves the application response', async () => {
     const url = await start()
-    const response = await new Promise((resolve, reject) => {
-      const socket = net.connect(new URL(url).port, '127.0.0.1', () => {
-        socket.end('GET / HTTP/1.1\r\nHost: [\r\nConnection: close\r\n\r\n')
-      })
-      let data = ''
-      socket.setEncoding('utf8')
-      socket.on('data', chunk => { data += chunk })
-      socket.on('end', () => resolve(data))
-      socket.on('error', reject)
+    const received = serverSpan(span => {
+      assert.strictEqual(span.meta['http.url'], 'http://[/')
+      assert.strictEqual(span.meta['http.status_code'], '200')
     })
-    assert.match(response, /^HTTP\/1\.1 200 /)
-    assert.match(response, /\r\n\r\nunparsed$/)
+    const [response] = await Promise.all([request(url, { headers: { host: '[' } }), received])
+    assert.strictEqual(response.status, 200)
+    assert.strictEqual(response.body, 'unparsed')
   })
 
   for (const [path, testCase, status, message] of [

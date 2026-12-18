@@ -30,9 +30,9 @@ describe('FlaggingProvider Initialization Timeout', () => {
 
     mockConfig = {
       getOrigin: sinon.stub().returns('default'),
-      service: 'test-service',
-      version: '1.0.0',
-      env: 'test',
+      resource: { DD_SERVICE: 'test-service', DD_VERSION: '1.0.0', DD_ENV: 'test' },
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
+      logging: {},
       featureFlags: {
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_ENABLED: true,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 30_000, // Default timeout
@@ -62,6 +62,8 @@ describe('FlaggingProvider Initialization Timeout', () => {
         create: sinon.stub(),
       },
       './writers/flag-eval-evp-hook': sinon.stub().returns({ destroy: sinon.spy() }),
+      // sdk-telemetry.spec.js covers diagnostics; its writer timers would skew the hold timer counts here.
+      './sdk-telemetry': { create: () => undefined },
       '../../../../vendor/dist/@datadog/openfeature-node-server': { DatadogNodeServerProvider },
     })
   })
@@ -632,8 +634,8 @@ describe('FlaggingProvider Initialization Timeout', () => {
     beforeEach(() => {
       sourceError = new Error(SOURCE_ERROR_MESSAGE)
       writer = { warn: sinon.spy() }
-      mockConfig.startupLogs = true
-      mockConfig.getOrigin = name => name === 'startupLogs' ? 'env_var' : 'default'
+      mockConfig.logging.DD_TRACE_STARTUP_LOGS = true
+      mockConfig.getOrigin = name => name === 'logging.DD_TRACE_STARTUP_LOGS' ? 'env_var' : 'default'
 
       FlaggingProvider = proxyquire('../../src/openfeature/flagging_provider', {
         'dc-polyfill': {
@@ -645,6 +647,7 @@ describe('FlaggingProvider Initialization Timeout', () => {
           create: sinon.stub().throws(sourceError),
         },
         './writers/flag-eval-evp-hook': sinon.stub().returns({ destroy: sinon.spy() }),
+        './sdk-telemetry': { create: () => undefined },
         '../../../../vendor/dist/@datadog/openfeature-node-server': { DatadogNodeServerProvider },
       })
     })
@@ -686,8 +689,8 @@ describe('FlaggingProvider Initialization Timeout', () => {
     })
 
     it('writes the cause when startup logs are off by default', () => {
-      mockConfig.startupLogs = false
-      mockConfig.getOrigin = name => name === 'startupLogs' ? 'default' : 'env_var'
+      mockConfig.logging.DD_TRACE_STARTUP_LOGS = false
+      mockConfig.getOrigin = name => name === 'logging.DD_TRACE_STARTUP_LOGS' ? 'default' : 'env_var'
 
       // eslint-disable-next-line no-new
       new FlaggingProvider(mockTracer, mockConfig)
@@ -696,7 +699,7 @@ describe('FlaggingProvider Initialization Timeout', () => {
     })
 
     it('does not write the diagnostic when startup logs are explicitly disabled', () => {
-      mockConfig.startupLogs = false
+      mockConfig.logging.DD_TRACE_STARTUP_LOGS = false
 
       // eslint-disable-next-line no-new
       new FlaggingProvider(mockTracer, mockConfig)

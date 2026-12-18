@@ -28,8 +28,7 @@ describe('Tracing Remote Config', () => {
     }
 
     config = {
-      service: 'test-service',
-      env: 'test-env',
+      resource: { DD_SERVICE: 'test-service', DD_ENV: 'test-env' },
       setRemoteConfig: sinon.spy(),
     }
 

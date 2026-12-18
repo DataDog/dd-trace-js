@@ -31,11 +31,22 @@ describe('Disabled APM Tracing or Standalone', () => {
 
   beforeEach(() => {
     config = {
-      apmTracingEnabled: false,
+      tracing: {
+        DD_APM_TRACING_ENABLED: false,
+      },
 
-      tracePropagationStyle: {
-        inject: ['datadog', 'tracecontext', 'b3multi'],
-        extract: ['datadog'],
+      resource: {},
+
+      baggage: {
+        DD_TRACE_BAGGAGE_MAX_BYTES: 8192,
+        DD_TRACE_BAGGAGE_MAX_ITEMS: 64,
+        DD_TRACE_BAGGAGE_TAG_KEYS: [],
+        DD_TRACE_LEGACY_BAGGAGE_ENABLED: true,
+      },
+
+      propagation: {
+        DD_TRACE_PROPAGATION_STYLE_INJECT: ['datadog', 'tracecontext', 'b3multi'],
+        DD_TRACE_PROPAGATION_STYLE_EXTRACT: ['datadog'],
       },
     }
 
@@ -62,7 +73,7 @@ describe('Disabled APM Tracing or Standalone', () => {
     })
 
     it('should not subscribe to extract if apmTracing enabled', () => {
-      config.apmTracingEnabled = true
+      config.tracing.DD_APM_TRACING_ENABLED = true
 
       standalone.configure(config)
 
@@ -99,7 +110,9 @@ describe('Disabled APM Tracing or Standalone', () => {
     })
 
     it('should not return a prioritySampler when standalone ASM is disabled', () => {
-      const prioritySampler = standalone.configure({ apmTracingEnabled: true })
+      const prioritySampler = standalone.configure({
+        tracing: { DD_APM_TRACING_ENABLED: true },
+      })
 
       assert.strictEqual(prioritySampler, undefined)
     })
@@ -163,8 +176,10 @@ describe('Disabled APM Tracing or Standalone', () => {
     for (const style of ['datadog', 'tracecontext']) {
       for (const priority of [-1, 0, 1, USER_KEEP]) {
         it(`marks an inherited ${style} priority ${priority} with a trace source as non-probabilistic`, () => {
-          config.tracePropagationStyle.extract = style === 'datadog' ? ['datadog', 'tracecontext'] : ['tracecontext']
-          config.tracePropagationStyle.inject = ['tracecontext']
+          config.propagation.DD_TRACE_PROPAGATION_STYLE_EXTRACT = style === 'datadog'
+            ? ['datadog', 'tracecontext']
+            : ['tracecontext']
+          config.propagation.DD_TRACE_PROPAGATION_STYLE_INJECT = ['tracecontext']
           standalone.configure(config)
 
           try {
@@ -186,14 +201,14 @@ describe('Disabled APM Tracing or Standalone', () => {
             assert.match(injected.traceparent, /-01$/)
             assert.strictEqual(TraceState.fromString(injected.tracestate).get('ot'), 'rv:123456789abcde;extra:value')
           } finally {
-            standalone.configure({ apmTracingEnabled: true })
+            standalone.configure({ tracing: { DD_APM_TRACING_ENABLED: true } })
           }
         })
       }
     }
 
     it('should keep priority if apm tracing is enabled', () => {
-      config.apmTracingEnabled = true
+      config.tracing.DD_APM_TRACING_ENABLED = true
       standalone.configure(config)
 
       const carrier = {
@@ -251,8 +266,8 @@ describe('Disabled APM Tracing or Standalone', () => {
     })
 
     it('should keep the standalone trace source when other trace tags exceed the tracestate budget', () => {
-      config.tracePropagationStyle.inject = ['tracecontext']
-      config.tracePropagationStyle.extract = ['tracecontext']
+      config.propagation.DD_TRACE_PROPAGATION_STYLE_INJECT = ['tracecontext']
+      config.propagation.DD_TRACE_PROPAGATION_STYLE_EXTRACT = ['tracecontext']
 
       const span = new DatadogSpan(tracer, processor, prioritySampler, {
         operationName: 'operation',
@@ -276,12 +291,12 @@ describe('Disabled APM Tracing or Standalone', () => {
         assert.strictEqual(extracted._sampling.priority, USER_KEEP)
         assert.strictEqual(extracted._trace.tags[TRACE_SOURCE_PROPAGATION_KEY], '02')
       } finally {
-        standalone.configure({ apmTracingEnabled: true })
+        standalone.configure({ tracing: { DD_APM_TRACING_ENABLED: true } })
       }
     })
 
     it('should inject trace context when standalone is disabled', () => {
-      config.apmTracingEnabled = true
+      config.tracing.DD_APM_TRACING_ENABLED = true
 
       const span = new DatadogSpan(tracer, processor, prioritySampler, {
         operationName: 'operation',
@@ -331,7 +346,7 @@ describe('Disabled APM Tracing or Standalone', () => {
     })
 
     it('should return a carrier when baggage remains after trace context is suppressed', () => {
-      config.legacyBaggageEnabled = true
+      config.baggage.DD_TRACE_LEGACY_BAGGAGE_ENABLED = true
       const span = new DatadogSpan(tracer, processor, prioritySampler, {
         operationName: 'operation',
       })

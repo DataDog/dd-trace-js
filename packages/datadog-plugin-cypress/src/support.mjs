@@ -600,6 +600,7 @@ export default function initializeBrowserSupport () {
       testAnnotations.push({
         testId: test.id,
         testName: test.fullTitle(),
+        pending: test.isPending && test.isPending() || undefined,
         mustFail: annotations.mustFail,
         noAutoRetry: annotations.noAutoRetry,
       })
@@ -740,6 +741,8 @@ export default function initializeBrowserSupport () {
     let isModifiedTest = false
     let isTestIsolationEnabled = false
     let isDynamicAtrEnabled = false
+    let shouldCollectCoverage = false
+    let useStatementCoverage = false
     let hasWarnedMissingBeforeEachTaskResult = false
     let hasWarnedMissingBeforeEachRetryResult = false
     // Array of test names that have been retried and the reason
@@ -750,11 +753,34 @@ export default function initializeBrowserSupport () {
     // Track test errors suppressed by test management so we can still report them to Datadog.
     const suppressedTestFailures = new Map()
 
-    // Track the most recently loaded window in the AUT. Updated via the 'window:load'
-    // event so we always get the real app window (after cy.visit()), not the
-    // about:blank window that exists when beforeEach runs. If the test later navigates
-    // to a cross-origin URL, safeGetRum() handles the access error.
+    // A shared app can load once in before(), before any test-scoped cy.on listener exists.
     let originalWindow
+    let coverageSnapshot
+    Cypress.on('window:load', (win) => {
+      originalWindow = win
+      coverageSnapshot = undefined
+    })
+
+    // User beforeEach hooks can run after ours. Observe resets before the test has a
+    // chance to bring the counters back to their previous values.
+    Cypress.on('runnable:after:run:async', (attributes, runnable) => {
+      if (!coverageSnapshot || runnable.type !== 'hook' || runnable.hookName !== 'before each') return
+      const test = runnable.ctx && runnable.ctx.currentTest
+      if (!test || test._ddShouldDiscard) return
+      try {
+        for (const [filename, prior] of coverageSnapshot.files) {
+          for (const id of Object.keys(prior.indices)) {
+            if (prior.counters[id] < prior.hits[prior.indices[id]]) {
+              coverageSnapshot.files.delete(filename)
+              break
+            }
+          }
+        }
+      } catch {
+        // The previous application window may no longer be accessible.
+        coverageSnapshot = undefined
+      }
+    })
 
     let currentTestCommands = []
     const commandStartTimes = new Map()
@@ -984,10 +1010,13 @@ export default function initializeBrowserSupport () {
       }
       // We copy the tests array and add retries to it, then assign it back to suite.tests
       // to avoid modifying the array while iterating over it
-      const testsWithRetries = []
+      const runner = this
+      const originalTests = [...suite.tests]
+      const executionEntries = []
+      let hasAttemptToFixWithRetries = false
 
-      for (let testIndex = 0; testIndex < suite.tests.length; testIndex++) {
-        const test = suite.tests[testIndex]
+      for (let testIndex = 0; testIndex < originalTests.length; testIndex++) {
+        const test = originalTests[testIndex]
         const testName = test.fullTitle()
         const { isAttemptToFix } = getTestProperties(testName)
         const isSkipped = test.isPending()
@@ -1005,45 +1034,199 @@ export default function initializeBrowserSupport () {
           test._ddIsNew = true
         }
 
-        // Add the original test first
-        testsWithRetries.push(test)
-
         if (!isTestIsolationEnabled || annotations.noAutoRetry) {
+          executionEntries.push({ test })
           continue
         }
 
         // Then add retries right after it
-        let retriedTests = []
         let retryMessage = ''
         if (isAtemptToFix) {
+          const attemptToFixState = { hasFailed: false, failedError: undefined }
           test._ddIsAttemptToFix = true
+          test._ddAttemptToFixState = attemptToFixState
           disableFrameworkRetries(test)
-          retryMessage = 'because it is an attempt to fix'
-          retriedTests = getRetriedTests(test, testManagementAttemptToFixRetries, ['_ddIsAttemptToFix'])
+          if (testManagementAttemptToFixRetries > 0) {
+            hasAttemptToFixWithRetries = true
+            retryMessage = 'because it is an attempt to fix'
+          }
+          executionEntries.push({
+            test,
+            isAttemptToFix: true,
+            attemptToFixState,
+            maxRetries: testManagementAttemptToFixRetries,
+          })
         } else if (isModified && isEarlyFlakeDetectionEnabled) {
           disableFrameworkRetries(test)
           retryMessage = 'to detect flakes because it is modified'
-          retriedTests = getRetriedTests(test, earlyFlakeDetectionSchedulingRetryCount, [
+          const retriedTests = getRetriedTests(test, earlyFlakeDetectionSchedulingRetryCount, [
             '_ddIsModified',
             '_ddIsEfdRetry',
             isKnownTestsEnabled && isNewTest(test) && '_ddIsNew',
           ])
+          executionEntries.push({ test, retriedTests })
         } else if (isNew && isEarlyFlakeDetectionEnabled) {
           disableFrameworkRetries(test)
           retryMessage = 'to detect flakes because it is new'
-          retriedTests = getRetriedTests(test, earlyFlakeDetectionSchedulingRetryCount, ['_ddIsNew', '_ddIsEfdRetry'])
+          const retriedTests = getRetriedTests(
+            test,
+            earlyFlakeDetectionSchedulingRetryCount,
+            ['_ddIsNew', '_ddIsEfdRetry']
+          )
+          executionEntries.push({ test, retriedTests })
+        } else {
+          executionEntries.push({ test })
         }
-
-        testsWithRetries.push(...retriedTests)
 
         if (retryMessage) {
           retryReasonsByTestName.set(testName, retryMessage)
         }
       }
 
-      suite.tests = testsWithRetries
+      const suiteTests = []
+      for (const entry of executionEntries) {
+        suiteTests.push(entry.test)
+        if (entry.retriedTests) {
+          suiteTests.push(...entry.retriedTests)
+        }
+      }
+      suite.tests = suiteTests
 
-      return oldRunTests.apply(this, [suite, fn])
+      if (!hasAttemptToFixWithRetries) {
+        return oldRunTests.apply(runner, [suite, fn])
+      }
+
+      // Preserve complete suite membership on suite.tests so Cypress's afterEach/eachTest
+      // last-sibling check stays accurate while executing one batch or attempt at a time.
+      const runBatch = (batch, onDone) => {
+        const currentTests = suite.tests
+        let consumed = false
+        Object.defineProperty(currentTests, 'slice', {
+          configurable: true,
+          writable: true,
+          value (...sliceArgs) {
+            delete currentTests.slice
+            consumed = true
+            if (sliceArgs.length === 0) {
+              return [...batch]
+            }
+            return Array.prototype.slice.apply(currentTests, sliceArgs)
+          },
+        })
+        try {
+          return oldRunTests.call(runner, suite, onDone)
+        } finally {
+          if (!consumed) {
+            delete currentTests.slice
+          }
+        }
+      }
+
+      const removeFromSuiteTests = (testToRemove) => {
+        const index = suiteTests.indexOf(testToRemove)
+        if (index !== -1) {
+          suiteTests.splice(index, 1)
+        }
+      }
+
+      const insertAfterInSuiteTests = (anchorTest, testToInsert) => {
+        const index = suiteTests.indexOf(anchorTest)
+        if (index === -1) {
+          suiteTests.push(testToInsert)
+        } else {
+          suiteTests.splice(index + 1, 0, testToInsert)
+        }
+      }
+
+      // Schedule each Attempt to Fix retry only after the previous execution passes so
+      // retries stop immediately on the first failure without running extra clones.
+      let entryIndex = 0
+
+      const finishSuite = (errSuite) => {
+        return fn(errSuite)
+      }
+
+      const runNextEntry = (errSuite) => {
+        if (errSuite) {
+          return finishSuite(errSuite)
+        }
+        if ((runner.failures && suite._bail) || runner._abort || entryIndex >= executionEntries.length) {
+          return finishSuite()
+        }
+
+        const entry = executionEntries[entryIndex++]
+        if (!entry.isAttemptToFix || entry.maxRetries <= 0) {
+          const batch = entry.retriedTests ? [entry.test, ...entry.retriedTests] : [entry.test]
+          return runBatch(batch, runNextEntry)
+        }
+
+        let retriesRun = 0
+        const runAttempt = (attemptTest) => {
+          let pendingNextClone
+          if (retriesRun < entry.maxRetries) {
+            pendingNextClone = getRetriedTests(entry.test, 1, ['_ddIsAttemptToFix'])[0]
+            pendingNextClone._ddAttemptToFixState = entry.attemptToFixState
+            insertAfterInSuiteTests(attemptTest, pendingNextClone)
+          }
+
+          const cancelPendingClone = () => {
+            if (pendingNextClone) {
+              removeFromSuiteTests(pendingNextClone)
+            }
+          }
+
+          const onAttemptFail = (runnable) => {
+            if (runnable === attemptTest || (runnable && runnable.type === 'hook' && runner.test === attemptTest)) {
+              cancelPendingClone()
+            }
+          }
+
+          const onAttemptPending = (pendingTest) => {
+            if (pendingTest === attemptTest) {
+              cancelPendingClone()
+            }
+          }
+
+          const cleanupListeners = () => {
+            if (typeof runner.removeListener === 'function') {
+              runner.removeListener('fail', onAttemptFail)
+              runner.removeListener('pending', onAttemptPending)
+            }
+          }
+
+          if (pendingNextClone && typeof runner.on === 'function') {
+            runner.on('fail', onAttemptFail)
+            runner.on('pending', onAttemptPending)
+          }
+
+          return runBatch([attemptTest], (attemptErrSuite) => {
+            cleanupListeners()
+            if (attemptErrSuite) {
+              cancelPendingClone()
+              return finishSuite(attemptErrSuite)
+            }
+            if ((runner.failures && suite._bail) || runner._abort) {
+              cancelPendingClone()
+              return finishSuite()
+            }
+            if (
+              attemptTest.state === 'passed' &&
+              !entry.attemptToFixState.hasFailed &&
+              pendingNextClone &&
+              retriesRun < entry.maxRetries
+            ) {
+              retriesRun++
+              return runAttempt(pendingNextClone)
+            }
+            cancelPendingClone()
+            return runNextEntry()
+          })
+        }
+
+        return runAttempt(entry.test)
+      }
+
+      return runNextEntry()
     }
 
     /**
@@ -1108,10 +1291,6 @@ export default function initializeBrowserSupport () {
       currentTestCommands = []
       commandStartTimes.clear()
 
-      cy.on('window:load', (win) => {
-        originalWindow = win
-      })
-
       runBeforeEachTask({
         testId: currentTest.id,
         testName,
@@ -1120,7 +1299,8 @@ export default function initializeBrowserSupport () {
         isEfdRetry: Cypress.mocha.getRunner().suite.ctx.currentTest._ddIsEfdRetry,
         efdRetryIndex: Cypress.mocha.getRunner().suite.ctx.currentTest._ddEfdRetryIndex,
       }).then(({ traceId, shouldSkip, shouldDiscard }) => {
-        if (shouldDiscard) {
+        if (shouldDiscard || shouldSkip) {
+          // No active span was opened. after:spec reports the skip without another browser round trip.
           this.currentTest._ddShouldDiscard = true
         }
         let rumCookiePromise
@@ -1129,6 +1309,7 @@ export default function initializeBrowserSupport () {
         }
         if (shouldSkip) {
           // Test Optimization requested this runtime skip through the Cypress support hook.
+          currentTest._ddSkippedInBeforeEach = true
           this.skip()
         }
         if (rumCookiePromise) {
@@ -1176,6 +1357,8 @@ export default function initializeBrowserSupport () {
           isModifiedTest = suiteConfig.isModifiedTest
           isTestIsolationEnabled = suiteConfig.isTestIsolationEnabled
           isDynamicAtrEnabled = suiteConfig.isDynamicAtrEnabled
+          shouldCollectCoverage = Boolean(suiteConfig.shouldCollectCoverage)
+          useStatementCoverage = suiteConfig.coverageFormat === 'statements'
           isTextTerminal = suiteConfig.isTextTerminal
           if (isTextTerminal) {
             // The first test event can precede this task, and an earlier user hook can skip our beforeEach.
@@ -1210,10 +1393,17 @@ export default function initializeBrowserSupport () {
 
     afterEach(function () {
       const currentTest = Cypress.mocha.getRunner().suite.ctx.currentTest
-      if (currentTest._ddShouldDiscard) {
+      if (currentTest._ddShouldDiscard || currentTest._ddSkippedInBeforeEach) {
         return
       }
       const testName = currentTest.fullTitle()
+      const attemptToFixState = currentTest._ddAttemptToFixState
+      if (attemptToFixState && currentTest.state === 'failed') {
+        attemptToFixState.hasFailed = true
+        if (!attemptToFixState.failedError && currentTest.err) {
+          attemptToFixState.failedError = currentTest.err
+        }
+      }
 
       // Check if this was a test management test that we suppressed the failure for.
       const suppressedTestFailure = suppressedTestFailures.get(testName)
@@ -1267,6 +1457,10 @@ export default function initializeBrowserSupport () {
       // Snapshot before any DD-owned Cypress commands so they are not reported as test steps.
       const commandsToReport = [...currentTestCommands]
 
+      if (isTestManagementTestThatFailed) {
+        suppressedTestFailures.delete(testName)
+      }
+
       const rum = safeGetRum(originalWindow)
       if (rum) {
         testInfo.isRUMActive = true
@@ -1274,33 +1468,170 @@ export default function initializeBrowserSupport () {
           rum.stopSession()
           // eslint-disable-next-line cypress/no-unnecessary-waiting
           cy.wait(rumFlushWaitMillis)
+          // cy.wait only queues the delay. Freeze statement hits once the flush completes.
+          if (shouldCollectCoverage) return cy.then(reportTest)
         }
       }
-      let coverage
-      try {
-        coverage = originalWindow.__coverage__
-      } catch {
-        // ignore error and continue
-      }
+      return reportTest()
 
-      // Clean up the suppressed error tracking.
-      if (isTestManagementTestThatFailed) {
-        suppressedTestFailures.delete(testName)
-      }
-
-      cy.task('dd:afterEach', { test: testInfo, coverage, commands: commandsToReport }).then((taskResult) => {
-        // Preserve the first-attempt result until Cypress starts the retry runnable.
-        // Changing the completed test here is too late for Cypress's retry lifecycle.
-        if (taskResult && Number.isSafeInteger(taskResult.dynamicAtrRetryCount)) {
-          dynamicAtrRetryCountByTest.set(getDynamicAtrTestKey(currentTest), taskResult.dynamicAtrRetryCount)
+      function reportTest () {
+        let coverage
+        if (shouldCollectCoverage && originalWindow) {
+          const previous = coverageSnapshot
+          coverageSnapshot = undefined
+          try {
+            const data = originalWindow.__coverage__
+            if (data && useStatementCoverage) {
+              // The suite can override the global isolation setting. Only a shared page needs a baseline.
+              const snapshot = Cypress.config('testIsolation') === true ? undefined : new Map()
+              const baseline = previous && previous.source === data ? previous.files : undefined
+              coverage = serializeCoverage(data, baseline, snapshot)
+              if (snapshot) coverageSnapshot = { source: data, files: snapshot }
+            } else {
+              coverage = data
+            }
+          } catch {
+            // The app can be cross-origin or expose invalid coverage. Still finish the test.
+          }
         }
-      })
+
+        return cy.task('dd:afterEach', { test: testInfo, coverage, commands: commandsToReport }).then((taskResult) => {
+          // Preserve the first-attempt result until Cypress starts the retry runnable.
+          // Changing the completed test here is too late for Cypress's retry lifecycle.
+          if (taskResult && Number.isSafeInteger(taskResult.dynamicAtrRetryCount)) {
+            dynamicAtrRetryCountByTest.set(getDynamicAtrTestKey(currentTest), taskResult.dynamicAtrRetryCount)
+          }
+          // Attempt-to-fix clones share the original runnable ID, so a later passing execution would
+          // overwrite Cypress's failed state and exit 0. Restore the prior failure after Datadog has
+          // recorded this execution's actual status so Cypress keeps the test failed.
+          if (attemptToFixState && attemptToFixState.hasFailed && currentTest.state !== 'failed') {
+            currentTest.state = 'failed'
+            if (currentTest._cypressTestStatusInfo && currentTest._cypressTestStatusInfo.outerStatus) {
+              currentTest._cypressTestStatusInfo.outerStatus = 'failed'
+            }
+            if (attemptToFixState.failedError) {
+              currentTest.err = attemptToFixState.failedError
+            }
+          }
+        })
+      }
     })
+
+    const rootSuite = Cypress.mocha.getRootSuite()
+    // Cypress 6 uses a browser without Array.prototype.at.
+    const ddAfterEachHook = Array.isArray(rootSuite._afterEach)
+      // eslint-disable-next-line unicorn/prefer-at
+      ? rootSuite._afterEach[rootSuite._afterEach.length - 1]
+      : undefined
+    const runner = Cypress.mocha.getRunner()
+    const oldHook = runner && runner.hook
+    if (typeof oldHook === 'function') {
+      // Mocha still runs all root afterEach hooks when a root beforeEach calls this.skip().
+      // Skipping Datadog's afterEach and any later root afterEach hooks avoids tearing down
+      // state whose paired beforeEach never ran (which can hang Cypress if an afterEach throws).
+      runner.hook = function (name, fn) {
+        const suite = this.suite
+        const test = this.test
+        if (
+          name === 'afterEach' &&
+          suite === Cypress.mocha.getRootSuite() &&
+          test &&
+          test._ddSkippedInBeforeEach &&
+          Array.isArray(suite._afterEach)
+        ) {
+          delete test._ddSkippedInBeforeEach
+          const ddAfterEachIndex = ddAfterEachHook ? suite._afterEach.indexOf(ddAfterEachHook) : -1
+          if (ddAfterEachIndex >= 0) {
+            const originalAfterEach = suite._afterEach
+            let restored = false
+            const restoreAfterEach = () => {
+              if (!restored) {
+                restored = true
+                suite._afterEach = originalAfterEach
+              }
+            }
+            suite._afterEach = originalAfterEach.slice(0, ddAfterEachIndex)
+            try {
+              return oldHook.call(this, name, function () {
+                restoreAfterEach()
+                return fn.apply(this, arguments)
+              })
+            } catch (err) {
+              restoreAfterEach()
+              throw err
+            }
+          }
+        }
+        return oldHook.apply(this, arguments)
+      }
+    }
   }
 
   const supportRoot = Cypress.mocha.getRootSuite()
   supportRoot[Symbol.for('dd-trace.cypress.install-lifecycle')] = installLifecycleHooks
   if (!supportRoot[Symbol.for('dd-trace.cypress.defer-lifecycle')]) installLifecycleHooks()
+}
+
+/**
+ * @typedef {{
+ *   counters: Record<string, number>, indices: Record<string, number>, locations: number[], hits: number[]
+ * }} FileSnapshot
+ */
+
+/**
+ * Statement IDs can be sparse or reassigned when the app is rebuilt.
+ * @param {FileSnapshot} previous
+ * @param {string} id
+ * @param {import('istanbul-lib-coverage').Range} location
+ */
+function previousHits (previous, id, { start, end }) {
+  const index = previous.indices[id]
+  if (index === undefined) return 0
+  const offset = index * 4
+  const { locations } = previous
+  if (locations[offset] !== start.line || locations[offset + 1] !== start.column ||
+      locations[offset + 2] !== end.line || locations[offset + 3] !== end.column) return 0
+  return previous.hits[index]
+}
+
+/**
+ * Keep the Istanbul object graph out of cy.task: Cypress scans nested objects for binary data
+ * with a linear search through all previously visited objects. Only statements feed line coverage.
+ * @param {Record<string, import('istanbul-lib-coverage').FileCoverageData & { all?: boolean }>} coverage
+ * @param {Map<string, FileSnapshot> | undefined} previous
+ * @param {Map<string, FileSnapshot> | undefined} snapshot
+ */
+function serializeCoverage (coverage, previous, snapshot) {
+  const files = []
+  for (const filename of Object.keys(coverage)) {
+    const file = coverage[filename]
+    const prior = previous && previous.get(filename)
+    const sameCounters = prior && prior.counters === file.s
+    const indices = snapshot && Object.create(null)
+    const locations = []
+    const hits = []
+    const totals = sameCounters ? [] : hits
+    let reset = false
+    for (const id of Object.keys(file.s)) {
+      const location = file.statementMap[id]
+      const { start, end } = location
+      locations.push(start.line, start.column, end.line, end.column)
+      if (indices) indices[id] = hits.length
+      const count = file.s[id]
+      if (sameCounters) {
+        totals.push(count)
+        const before = previousHits(prior, id, location)
+        // A decrease reveals a file reset even if other statements already reached their previous counts.
+        if (count < before) reset = true
+        hits.push(count - before)
+      } else {
+        hits.push(count)
+      }
+    }
+    if (snapshot) snapshot.set(filename, { counters: file.s, indices, locations, hits: totals })
+    files.push([filename, locations, reset ? totals : hits, file.all === true])
+  }
+  return JSON.stringify(files)
 }
 
 // If the test is using multi domain with cy.origin, trying to access

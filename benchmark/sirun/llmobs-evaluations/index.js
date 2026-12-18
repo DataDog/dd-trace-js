@@ -25,8 +25,7 @@ const { VARIANT } = process.env
 const OPERATIONS = Number(process.env.OPERATIONS)
 
 const writer = new LLMObsEvalMetricsWriter({
-  apiKey: 'placeholder-api-key',
-  site: 'datadoghq.com',
+  agent: { DD_SITE: 'datadoghq.com' },
 })
 writer.setAgentless(true)
 clearInterval(writer._periodic)

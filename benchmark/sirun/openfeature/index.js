@@ -67,7 +67,7 @@ if (hasEVP) {
     './flag-evaluations': Writer,
     './util': {
       setExposureDeliveryStrategy: (config, onRoute) => onRoute(true, {
-        url: config.url, basePath: '/evp_proxy/v2',
+        url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2',
       }),
     },
   })
@@ -124,15 +124,16 @@ async function main () {
       else if (message.type === 'stats') ({ collected, rows, bytes, privacyValid } = message)
     })
     await waitFor(() => collectorUrl !== undefined, 'collector startup')
+    const url = new URL(collectorUrl)
+    const service = 'openfeature-benchmark'
     const config = {
-      url: new URL(collectorUrl),
-      service: 'openfeature-benchmark',
+      agent: { DD_TRACE_AGENT_URL: url },
+      resource: { DD_SERVICE: service },
+      logging: {},
       featureFlags: {
         DD_FLAGGING_EVALUATION_COUNTS_ENABLED: true,
         DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS: 1000,
       },
-      // The same benchmark fixture also runs against baseline revisions with the legacy internal config shape.
-      experimental: { flaggingProvider: { initializationTimeoutMs: 1000 } },
     }
     provider = new Provider({}, config)
     provider.setConfiguration({

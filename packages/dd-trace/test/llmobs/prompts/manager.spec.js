@@ -58,8 +58,8 @@ function makeConfig (overrides = {}) {
     DD_LLMOBS_PROMPTS_CACHE_TTL: 60,
     DD_LLMOBS_PROMPTS_FILE_CACHE_ENABLED: false,
     DD_LLMOBS_PROMPTS_TIMEOUT: 5,
-    env: undefined,
-    site: 'datadoghq.com',
+    resource: { DD_ENV: undefined },
+    agent: { DD_SITE: 'datadoghq.com' },
     ...overrides,
   }
 }
@@ -140,7 +140,10 @@ describe('PromptManager', () => {
   })
 
   it('rejects DD_SITE values containing URL authority delimiters', async () => {
-    const manager = new PromptManager(makeConfig({ site: 'datadoghq.com@collector.example' }), () => provider)
+    const manager = new PromptManager(
+      makeConfig({ agent: { DD_SITE: 'datadoghq.com@collector.example' } }),
+      () => provider
+    )
     await assert.rejects(manager.getPrompt('greeting'), {
       name: 'PromptAuthError',
       status: 0,
@@ -154,7 +157,7 @@ describe('PromptManager', () => {
     const manager = new PromptManager(makeConfig({
       DD_API_KEY: undefined,
       DD_APP_KEY: undefined,
-      env: 'production',
+      resource: { DD_ENV: 'production' },
     }), () => provider)
     const fallback = sinon.spy()
 
@@ -180,7 +183,7 @@ describe('PromptManager', () => {
 
   it('treats a null version as absent', async () => {
     provider.resolveObjectEvaluation.resolves({ value: promptResponse({ user_version: 'ff-v1' }) })
-    const manager = new PromptManager(makeConfig({ env: 'production' }), () => provider)
+    const manager = new PromptManager(makeConfig({ resource: { DD_ENV: 'production' } }), () => provider)
 
     const prompt = await manager.getPrompt('greeting', { version: null })
 
@@ -193,7 +196,7 @@ describe('PromptManager', () => {
     let resolveProvider
     provider.resolveObjectEvaluation.returns(new Promise(resolve => { resolveProvider = resolve }))
     fetchStub.resolves(response(200, promptResponse()))
-    const manager = new PromptManager(makeConfig({ env: 'production' }), () => provider)
+    const manager = new PromptManager(makeConfig({ resource: { DD_ENV: 'production' } }), () => provider)
     const attributes = { tier: 'old' }
 
     const pending = manager.getPrompt('greeting', { attributes })
@@ -220,8 +223,11 @@ describe('PromptManager', () => {
       if (outcome instanceof Error) provider.resolveObjectEvaluation.rejects(outcome)
       else provider.resolveObjectEvaluation.resolves(outcome)
       fetchStub.resolves(response(200, promptResponse()))
-      const manager = new PromptManager(makeConfig({ env: 'production', DD_LLMOBS_PROMPTS_CACHE_TTL: 0 }),
-        () => provider)
+      const manager = new PromptManager(makeConfig({
+        resource: { DD_ENV: 'production' },
+        DD_LLMOBS_PROMPTS_CACHE_TTL: 0,
+      }),
+      () => provider)
 
       const prompt = await manager.getPrompt('greeting')
 
@@ -234,8 +240,11 @@ describe('PromptManager', () => {
   it('sends the JSON:API resolve body and omits absent targeting fields', async () => {
     fetchStub.onFirstCall().resolves(response(200, promptResponse()))
     fetchStub.onSecondCall().resolves(response(200, promptResponse()))
-    const manager = new PromptManager(makeConfig({ env: 'production', DD_LLMOBS_PROMPTS_CACHE_TTL: 0 }),
-      () => provider)
+    const manager = new PromptManager(makeConfig({
+      resource: { DD_ENV: 'production' },
+      DD_LLMOBS_PROMPTS_CACHE_TTL: 0,
+    }),
+    () => provider)
 
     await manager.getPrompt('greeting', { targetingKey: 'user-1', attributes: { tier: 'gold' } })
     await manager.getPrompt('greeting')
@@ -257,7 +266,7 @@ describe('PromptManager', () => {
     const manager = new PromptManager(makeConfig({
       DD_API_KEY: undefined,
       DD_APP_KEY: undefined,
-      env: 'production',
+      resource: { DD_ENV: 'production' },
     }), () => provider)
     const fallback = sinon.stub().returns({
       template: 'Local {name}',
@@ -314,7 +323,7 @@ describe('PromptManager', () => {
 
   it('isolates resolve selectors and canonicalizes attribute order', async () => {
     fetchStub.resolves(response(200, promptResponse()))
-    const manager = new PromptManager(makeConfig({ env: 'production' }), () => provider)
+    const manager = new PromptManager(makeConfig({ resource: { DD_ENV: 'production' } }), () => provider)
 
     await manager.getPrompt('greeting', { targetingKey: 'u1', attributes: { tier: 'gold', beta: true } })
     await manager.getPrompt('greeting', { targetingKey: 'u1', attributes: { beta: true, tier: 'gold' } })
@@ -338,7 +347,7 @@ describe('PromptManager', () => {
     const updated = { version: 2, template: 'Updated {name}', config: { temperature: 0.7 } }
     fetchStub.onSecondCall().resolves(response(200, promptResponse(updated)))
     fetchStub.onThirdCall().resolves(response(500, { detail: 'temporary' }))
-    const manager = new PromptManager(makeConfig({ env: 'production' }), () => provider)
+    const manager = new PromptManager(makeConfig({ resource: { DD_ENV: 'production' } }), () => provider)
 
     await manager.getPrompt('greeting')
     const refreshed = await manager.refreshPrompt('greeting')
@@ -513,7 +522,7 @@ describe('PromptManager', () => {
     cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-prompt-manager-'))
     fetchStub.resolves(response(200, promptResponse()))
     const config = makeConfig({
-      env: 'production',
+      resource: { DD_ENV: 'production' },
       DD_LLMOBS_PROMPTS_CACHE_DIR: cacheDir,
       DD_LLMOBS_PROMPTS_FILE_CACHE_ENABLED: true,
     })
@@ -522,7 +531,7 @@ describe('PromptManager', () => {
     await resolvingManager.getPrompt('greeting')
     assert.deepStrictEqual(fs.readdirSync(resolvingManager.warmCache.cacheDir), [])
 
-    const registryManager = new PromptManager({ ...config, env: undefined }, () => provider)
+    const registryManager = new PromptManager({ ...config, resource: { DD_ENV: undefined } }, () => provider)
     await registryManager.getPrompt('greeting')
     assert.notDeepStrictEqual(fs.readdirSync(registryManager.warmCache.cacheDir), [])
   })
@@ -654,14 +663,20 @@ describe('PromptManager', () => {
       assert.strictEqual(call.args[1].headers['DD-APPLICATION-KEY'], undefined)
     }
 
-    const noResolveApi = new PromptManager(makeConfig({ DD_API_KEY: undefined, env: 'production' }), () => provider)
+    const noResolveApi = new PromptManager(
+      makeConfig({ DD_API_KEY: undefined, resource: { DD_ENV: 'production' } }),
+      () => provider
+    )
     await assert.rejects(noResolveApi.getPrompt('greeting'), {
       name: 'PromptAuthError',
       status: 0,
       detail: 'DD_API_KEY is required for prompt operations',
     })
 
-    const noResolveApp = new PromptManager(makeConfig({ DD_APP_KEY: undefined, env: 'production' }), () => provider)
+    const noResolveApp = new PromptManager(
+      makeConfig({ DD_APP_KEY: undefined, resource: { DD_ENV: 'production' } }),
+      () => provider
+    )
     await assert.rejects(noResolveApp.getPrompt('greeting'), {
       message: "Prompt 'greeting' could not be fetched and no fallback was provided: " +
         'DD_APP_KEY is required to resolve prompts for an environment',

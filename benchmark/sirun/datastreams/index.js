@@ -16,14 +16,14 @@ const { VARIANT } = process.env
 
 const OPERATIONS = Number(process.env.OPERATIONS)
 const dsmEnabled = true
+const flushInterval = 2_147_483_647
+const service = 'bench-svc'
+const env = 'bench-env'
 
 const processor = new DataStreamsProcessor({
-  // Benchmark CI runs this fixture against the baseline implementation too.
-  dsmEnabled,
   dataStreams: { DD_DATA_STREAMS_ENABLED: dsmEnabled },
-  service: 'bench-svc',
-  env: 'bench-env',
-  flushInterval: 2_147_483_647,
+  resource: { DD_SERVICE: service, DD_ENV: env },
+  flush: { DD_TRACE_FLUSH_INTERVAL: flushInterval },
 })
 processor.writer.flush = () => {}
 clearInterval(processor.timer)

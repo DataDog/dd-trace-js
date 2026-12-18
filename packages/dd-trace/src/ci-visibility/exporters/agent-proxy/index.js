@@ -39,9 +39,9 @@ class AgentProxyCiVisibilityExporter extends CiVisibilityExporter {
     super(config)
 
     const {
-      tags,
+      resource: { DD_TAGS: tags },
       lookup,
-      protocolVersion,
+      agent: { DD_TRACE_AGENT_PROTOCOL_VERSION: protocolVersion },
       headers,
       testOptimization,
     } = config

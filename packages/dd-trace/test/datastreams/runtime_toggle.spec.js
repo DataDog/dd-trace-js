@@ -22,12 +22,13 @@ const DatadogTracer = proxyquire('../../src/tracer', {
 
 const edgeTags = ['direction:out', 'type:kafka', 'topic:t']
 const baseConfig = {
-  hostname: '127.0.0.1',
-  port: 8126,
-  url: new URL('http://127.0.0.1:8126'),
-  env: 'test',
-  service: 'service1',
-  flushInterval: 1000,
+  agent: {
+    DD_AGENT_HOST: '127.0.0.1',
+    DD_TRACE_AGENT_PORT: 8126,
+    DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126'),
+  },
+  resource: { DD_SERVICE: 'service1', DD_ENV: 'test' },
+  flush: { DD_TRACE_FLUSH_INTERVAL: 1000 },
   dataStreams: { DD_DATA_STREAMS_ENABLED: false },
 }
 
@@ -110,7 +111,7 @@ describe('Data Streams Monitoring runtime toggle', () => {
     })
 
     it('does not arm a timer for flush-on-write when started', () => {
-      const processor = new DataStreamsProcessor({ ...baseConfig, flushInterval: 0 })
+      const processor = new DataStreamsProcessor({ ...baseConfig, flush: { DD_TRACE_FLUSH_INTERVAL: 0 } })
 
       processor.start()
       processor.setCheckpoint(edgeTags, null, null)
@@ -137,7 +138,7 @@ describe('Data Streams Monitoring runtime toggle', () => {
       process.env.DD_DATA_STREAMS_ENABLED = String(dsmEnabled)
       const createConfig = proxyquire('../../src/config', {})
       config = createConfig({ service: 'service' })
-      config.flushInterval = 1000
+      config.flush.DD_TRACE_FLUSH_INTERVAL = 1000
       tracer = new DatadogTracer(config)
       tracer._prioritySampler.configure = sinon.stub()
     }
@@ -263,7 +264,7 @@ describe('Data Streams Monitoring runtime toggle', () => {
       process.env.DD_DATA_STREAMS_ENABLED = 'true'
       const createConfig = proxyquire('../../src/config', {})
       config = createConfig({ service: 'service' })
-      config.flushInterval = 1000
+      config.flush.DD_TRACE_FLUSH_INTERVAL = 1000
       // Required here: proxyquire.noPreserveCache above can evict the module cache at load time.
       const { DataStreamsWriter } = require('../../src/datastreams/writer')
       flush = sinon.stub(DataStreamsWriter.prototype, 'flush')

@@ -429,13 +429,17 @@ class SpanStatsProcessor {
         DD_TRACE_STATS_COMPUTATION_ENABLED: enabled = false,
         interval = 10,
       } = {},
-      hostname,
-      port,
-      url,
-      env,
-      tags,
-      version: appVersion,
-      reportHostname,
+      agent: {
+        DD_AGENT_HOST: hostname,
+        DD_TRACE_AGENT_PORT: port,
+        DD_TRACE_AGENT_URL: url,
+      },
+      resource: {
+        DD_ENV: env,
+        DD_TAGS: tags,
+        DD_VERSION: appVersion,
+      },
+      tracing: { DD_TRACE_REPORT_HOSTNAME: reportHostname },
       _DD_TRACE_METRICS_OTEL_FLUSH_INTERVAL: flushIntervalMs,
     } = config
     if (!otlpExporter) {
@@ -450,9 +454,6 @@ class SpanStatsProcessor {
     this.hostname = reportHostname ? os.hostname() : ''
     this.enabled = enabled
     this.otlpExporter = otlpExporter || null
-    if (otlpExporter) {
-      this.onSpanFinished = this.#onOtlpSpanFinished
-    }
     this.env = env
     this.#config = config
     this.sequence = 0
@@ -476,7 +477,7 @@ class SpanStatsProcessor {
    * computed before the first answer carry no peer tags; while the Agent does not answer, the last answer applies.
    */
   #refreshPeerTagKeys () {
-    const { url } = this.#config
+    const url = this.#config.agent.DD_TRACE_AGENT_URL
     // Without an Agent URL, as in partial configurations built by benchmarks, there is no `/info` to read.
     if (!this.enabled || this.otlpExporter || this.#fetchingAgentInfo || !url) return
 
@@ -514,7 +515,7 @@ class SpanStatsProcessor {
         Stats: this.#toV06Payload(drained),
         Lang: 'javascript',
         TracerVersion: pkg.version,
-        RuntimeID: this.#config.tags['runtime-id'],
+        RuntimeID: this.#config.resource.DD_TAGS['runtime-id'],
         Sequence: ++this.sequence,
         ProcessTags: processTags.serialized,
       }, done)
@@ -549,21 +550,11 @@ class SpanStatsProcessor {
 
   /** @param {import('./span_format').FormattedSpan} span */
   onSpanFinished (span) {
-    if (this.enabled) {
-      this.#recordSpan(span, Boolean(span.metrics[TOP_LEVEL_KEY]))
+    if (!this.enabled && !this.otlpExporter) {
+      return
     }
-  }
 
-  /** @param {import('./span_format').FormattedSpan} span */
-  #onOtlpSpanFinished (span) {
-    this.#recordSpan(span, Boolean(span.metrics[TOP_LEVEL_KEY] || span.span_id[serviceEntry]))
-  }
-
-  /**
-   * @param {import('./span_format').FormattedSpan} span
-   * @param {boolean} isTopLevel
-   */
-  #recordSpan (span, isTopLevel) {
+    const isTopLevel = Boolean(span.metrics[TOP_LEVEL_KEY] || span.span_id[serviceEntry])
     if (!isTopLevel && !span.metrics[MEASURED]) {
       return
     }

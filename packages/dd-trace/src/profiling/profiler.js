@@ -4,18 +4,13 @@ const { EventEmitter } = require('events')
 const { setImmediate: yieldToEventLoop } = require('node:timers/promises')
 const dc = require('dc-polyfill')
 const { version } = require('../../../../package.json')
-const {
-  getAzureAppMetadata,
-  getAzureFunctionMetadata,
-  getAzureResourceAttributesFromMetadata,
-} = require('../azure_metadata')
 const crashtracker = require('../crashtracking')
 const { getEnvironmentVariable } = require('../config/helper')
 const getGitMetadata = require('../git_metadata')
 const log = require('../log')
 const { transformAttributes } = require('../opentelemetry/otlp/attributes')
 const { buildResourceAttributes } = require('../opentelemetry/resource-attributes')
-const { getIsAzureFunction } = require('../serverless')
+const { getCloudResourceAttributes } = require('./cloud-resource-attributes')
 const { buildProfilingRuntime, getProfilingTags } = require('./config')
 const { snapshotKinds } = require('./constants')
 const { createOtelLinkExtractor, encodeProfileAsync, threadNamePrefix } = require('./profilers/shared')
@@ -54,17 +49,17 @@ function findWebSpan (startedSpans, spanId) {
  * The OTLP resource of the profiles: the attributes the other OTLP signals send, the SDK's, and what pprof uploads
  * have as tags, as semantic-convention attributes: the process's (process_id and runtime_version), the source code's
  * Git metadata (git.commit.sha and git.repository_url), the AWS Lambda function's name (functionname) and the Azure
- * App Service or Functions metadata (aas.*). The backend turns them back into those tags. Where the configured
- * resource attributes have the source code's, the function's or the Azure ones, as the other signals send them, they're
- * kept. Unset values are left out.
+ * App Service or Functions metadata (aas.*). The backend turns them back into those tags. It also has the managed
+ * cloud platform, which uploads through serverless-init get tags for: Cloud Run, Azure Container Apps. Where the
+ * configured resource attributes have the source code's, the function's or the cloud ones, as the other signals send
+ * them, they're kept. Unset values are left out.
  *
  * @param {import('../config/config-base')} config
  */
 function buildOtlpResourceAttributes (config) {
   const resourceAttributes = buildResourceAttributes(config)
-  const azureMetadata = getIsAzureFunction() ? getAzureFunctionMetadata() : getAzureAppMetadata()
   const attributes = {
-    ...getAzureResourceAttributesFromMetadata(azureMetadata),
+    ...getCloudResourceAttributes(config),
     ...resourceAttributes,
     'telemetry.sdk.name': 'datadog',
     'telemetry.sdk.language': 'nodejs',

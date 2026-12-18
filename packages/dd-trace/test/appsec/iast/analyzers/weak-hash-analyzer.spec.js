@@ -58,6 +58,37 @@ describe('weak-hash-analyzer', () => {
     }
   })
 
+  describe('DD_IAST_WEAK_HASH_ALGORITHMS', () => {
+    function configure (algorithms) {
+      const tracerConfig = { iast: { DD_IAST_WEAK_HASH_ALGORITHMS: algorithms } }
+      weakHashAnalyzer.configure({ enabled: true, tracerConfig })
+    }
+
+    afterEach(() => configure(undefined))
+
+    it('should replace the default list with the configured one', () => {
+      configure(['sha256'])
+
+      assert.strictEqual(weakHashAnalyzer._isVulnerable('SHA256'), true)
+      assert.strictEqual(weakHashAnalyzer._isVulnerable(VULNERABLE_ALGORITHM), false)
+    })
+
+    it('should keep the default list when the configured list is empty', () => {
+      configure([])
+
+      assert.strictEqual(weakHashAnalyzer._isVulnerable(VULNERABLE_ALGORITHM), true)
+      assert.strictEqual(weakHashAnalyzer._isVulnerable('sha256'), false)
+    })
+
+    it('should restore the default list when IAST is enabled again without the setting', () => {
+      configure(['sha256'])
+      configure(undefined)
+
+      assert.strictEqual(weakHashAnalyzer._isVulnerable(VULNERABLE_ALGORITHM), true)
+      assert.strictEqual(weakHashAnalyzer._isVulnerable('sha256'), false)
+    })
+  })
+
   it('should report "WEAK_HASH" vulnerability', () => {
     const addVulnerability = sinon.stub()
     const iastContext = {
@@ -216,6 +247,29 @@ describe('weak-hash-analyzer', () => {
         const crypto = require('crypto')
         crypto.createHash(VULNERABLE_ALGORITHM)
       }, 'WEAK_HASH')
+    })
+
+    describe('with DD_IAST_WEAK_HASH_ALGORITHMS', () => {
+      beforeEach(() => {
+        process.env.DD_IAST_WEAK_HASH_ALGORITHMS = 'SHA256'
+      })
+
+      afterEach(() => {
+        delete process.env.DD_IAST_WEAK_HASH_ALGORITHMS
+      })
+
+      prepareTestServerForIast('inside request', (
+        testThatRequestHasVulnerability,
+        testThatRequestHasNoVulnerability
+      ) => {
+        testThatRequestHasVulnerability(() => {
+          require('node:crypto').createHash('sha256')
+        }, 'WEAK_HASH', undefined, undefined, undefined, 'should report a configured algorithm')
+
+        testThatRequestHasNoVulnerability(() => {
+          require('node:crypto').createHash(VULNERABLE_ALGORITHM)
+        }, 'WEAK_HASH', undefined, 'should not report a default algorithm that is not configured')
+      })
     })
   })
 })

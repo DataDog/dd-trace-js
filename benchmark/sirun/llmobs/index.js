@@ -28,8 +28,7 @@ const {
 const OPERATIONS = Number(process.env.OPERATIONS)
 
 const writer = new LLMObsSpanWriter({
-  apiKey: 'placeholder-api-key',
-  site: 'datadoghq.com',
+  agent: { DD_SITE: 'datadoghq.com' },
 })
 writer.setAgentless(true)
 clearInterval(writer._periodic)

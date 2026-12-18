@@ -199,6 +199,19 @@ describe('AIGuard OpenAI integration', () => {
       ])
     })
 
+    it('evaluates the output with the input messages of the call, not those added while it is pending', async () => {
+      const params = { messages: [{ role: 'user', content: 'Hello' }] }
+      const ctx = intercept(chatCompletionsInterceptChannel, { arguments: [params] })
+      params.messages.push({ role: 'user', content: 'Added later' })
+
+      await ctx.onResult({ choices: [{ message: { role: 'assistant', content: 'Hi' } }] })
+
+      assert.deepStrictEqual(evaluate.firstCall.args[0], [
+        { role: 'user', content: 'Hello' },
+        { role: 'assistant', content: 'Hi' },
+      ])
+    })
+
     it('evaluates the output once however many readers observe it', async () => {
       const body = { choices: [{ message: { role: 'assistant', content: 'Hi' } }] }
       const ctx = intercept(chatCompletionsInterceptChannel, { arguments: args })

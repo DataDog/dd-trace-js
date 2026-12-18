@@ -664,8 +664,8 @@ describe('Plugin', () => {
 
         beforeEach(() => {
           const plugin = tracer._pluginManager._pluginsByName.mysql
-          computeStub = sinon.stub(plugin._tracerConfig, 'spanComputePeerService')
-          remapStub = sinon.stub(plugin._tracerConfig, 'peerServiceMapping')
+          computeStub = sinon.stub(plugin._tracerConfig.tracing, 'DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED')
+          remapStub = sinon.stub(plugin._tracerConfig.tracing, 'DD_TRACE_PEER_SERVICE_MAPPING')
         })
 
         afterEach(() => {
@@ -845,7 +845,7 @@ describe('Plugin', () => {
           })
 
           global._ddtrace._tracer.configure({
-            env: 'tester',
+            resource: { DD_ENV: 'tester' },
             sampling: { DD_TRACE_SAMPLE_RATE: 1 },
             dataStreams: global._ddtrace._tracer._config.dataStreams,
           })
@@ -881,7 +881,7 @@ describe('Plugin', () => {
 
         it('query text should contain rejected sampling decision in the traceparent', done => {
           global._ddtrace._tracer.configure({
-            env: 'tester',
+            resource: { DD_ENV: 'tester' },
             sampling: { DD_TRACE_SAMPLE_RATE: 0 },
             dataStreams: global._ddtrace._tracer._config.dataStreams,
           })
@@ -948,7 +948,7 @@ describe('Plugin', () => {
           })
 
           global._ddtrace._tracer.configure({
-            env: 'tester',
+            resource: { DD_ENV: 'tester' },
             sampling: { DD_TRACE_SAMPLE_RATE: 1 },
             dataStreams: global._ddtrace._tracer._config.dataStreams,
           })
@@ -984,7 +984,7 @@ describe('Plugin', () => {
 
         it('query text should contain rejected sampling decision in the traceparent', done => {
           global._ddtrace._tracer.configure({
-            env: 'tester',
+            resource: { DD_ENV: 'tester' },
             sampling: { DD_TRACE_SAMPLE_RATE: 0 },
             dataStreams: global._ddtrace._tracer._config.dataStreams,
           })

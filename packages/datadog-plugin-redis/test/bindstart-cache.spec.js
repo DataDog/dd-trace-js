@@ -69,7 +69,10 @@ describe('RedisPlugin bindStart service caching', () => {
       addLink () {},
     })
     plugin = new RedisPlugin(makeTracerStub(nomenclature, startSpan), {
-      codeOriginForSpans: { enabled: false, experimental: { exit_spans: { enabled: false } } },
+      tracing: {
+        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
+      },
     })
     plugin.configure({
       service: 'custom',
@@ -154,9 +157,9 @@ describe('RedisPlugin bindStart retention', () => {
         },
       }
       const plugin = new RedisPlugin(tracer, {
-        codeOriginForSpans: {
-          enabled: false,
-          experimental: { exit_spans: { enabled: false } },
+        tracing: {
+          DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+          DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
         },
       })
       plugin.configure({ enabled: false })
@@ -197,7 +200,10 @@ describe('RedisPlugin command filters', () => {
       addLink () {},
     })
     const plugin = new RedisPlugin(makeTracerStub(makeNomenclatureStub(), startSpan), {
-      codeOriginForSpans: { enabled: false, experimental: { exit_spans: { enabled: false } } },
+      tracing: {
+        DD_CODE_ORIGIN_FOR_SPANS_ENABLED: false,
+        DD_CODE_ORIGIN_FOR_SPANS_EXPERIMENTAL_EXIT_SPANS_ENABLED: false,
+      },
     })
     plugin.configure({ enabled: false, ...config })
 

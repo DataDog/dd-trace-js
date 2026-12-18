@@ -7,6 +7,7 @@ const { storage } = require('../../datadog-core')
 const { getEnvironmentVariable } = require('../../dd-trace/src/config/helper')
 const TracingPlugin = require('../../dd-trace/src/plugins/tracing')
 const log = require('../../dd-trace/src/log')
+const { setDataStreamsContext } = require('../../dd-trace/src/datastreams/context')
 const TraceContextExtractor = require('./context/extractor')
 const { injectAuthorizerSpan } = require('./context/http')
 const SpanInferrer = require('./span-inferrer')
@@ -14,6 +15,7 @@ const { patchConsole, unpatchConsole } = require('./console-patcher')
 const { extractDurableFunctionContext, extractDurableExecutionStatus } = require('./context/durable-function')
 const { getInvocationTags } = require('./invocation-metadata')
 const { tagObject } = require('./payload')
+const { processAppsecRequest, processAppsecResponse } = require('./appsec')
 const { getSpanPointerAttributes } = require('./span-pointers')
 const { addLambdaTriggerTags } = require('./xray')
 const { parseEventSource, extractTriggerTags, extractHTTPStatusCodeTag } = require('./trigger')
@@ -22,6 +24,7 @@ const legacyStorage = storage('legacy')
 
 const invocationStartChannel = dc.channel('datadog:aws-lambda:invocation:start')
 const invocationEndChannel = dc.channel('datadog:aws-lambda:invocation:end')
+const appsecStartChannel = dc.channel('datadog:lambda:start-invocation')
 
 class AwsLambdaPlugin extends TracingPlugin {
   /** @param {...object} args Plugin constructor arguments. */
@@ -39,6 +42,10 @@ class AwsLambdaPlugin extends TracingPlugin {
     const config = {
       traceExtractor: context.config?.traceExtractor ?? this.config.traceExtractor,
       decodeAuthorizerContext: context.config?.decodeAuthorizerContext ?? this.config.decodeAuthorizerContext,
+      // The shim falls back only for undefined; an explicit null stays disabled.
+      dataStreamsEnabled: context.config?.dataStreamsEnabled === undefined
+        ? this.config.dataStreamsEnabled
+        : context.config.dataStreamsEnabled,
     }
     const extractor = new TraceContextExtractor(this.tracer, config)
     const apply = extracted => {
@@ -58,7 +65,23 @@ class AwsLambdaPlugin extends TracingPlugin {
       log.debug('Unable to finish stale Lambda span: %s', error)
     }
     try {
-      const extracted = this.tracer.scope().activate(null, () => extractor.extract(context.event, context.context))
+      let dataStreamsContext
+      let extracted
+      try {
+        extracted = this.tracer.scope().activate(null, () => {
+          try {
+            return extractor.extract(context.event, context.context)
+          } finally {
+            if (config.dataStreamsEnabled && !config.traceExtractor) {
+              dataStreamsContext = legacyStorage.getStore()?.dataStreamsContext
+            }
+          }
+        })
+      } finally {
+        // Default shim extraction leaves its consume pathway in the caller's scope, even when it
+        // throws. Custom fallback retains its separate async scope; preserve that source distinction.
+        if (config.dataStreamsEnabled && !config.traceExtractor) setDataStreamsContext(dataStreamsContext)
+      }
       if (config.traceExtractor) {
         context.preparation = extracted.then(apply).catch(error => {
           log.error('Unable to prepare Lambda trace context: %s', error)
@@ -87,10 +110,11 @@ class AwsLambdaPlugin extends TracingPlugin {
     if (context.config?.createInferredSpan ?? this.config.createInferredSpan) {
       const inferrer = new SpanInferrer(this.tracer, {
         service: getEnvironmentVariable('DD_SERVICE'),
-        serviceMapping: this._tracerConfig.serviceMapping,
+        serviceMapping: this._tracerConfig.tracing.DD_SERVICE_MAPPING,
         serviceRepresentationEnabled: context.config?.serviceRepresentationEnabled ??
           this.config.serviceRepresentationEnabled,
-        removeIntegrationServiceNamesEnabled: this._tracerConfig.spanRemoveIntegrationFromService,
+        removeIntegrationServiceNamesEnabled:
+          this._tracerConfig.tracing.DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED,
       })
       try {
         // The source listener gates inferred authorizer decoding with encodeAuthorizerContext.
@@ -143,9 +167,21 @@ class AwsLambdaPlugin extends TracingPlugin {
         log.debug('Unable to patch Lambda console: %s', error)
       }
     }
+    const appsecEnabled = context.config?.appsecEnabled === undefined
+      ? this.config.appsecEnabled
+      : context.config.appsecEnabled
+    // Core AppSec owns activation; explicit Lambda overrides retain their legacy precedence.
+    if (appsecEnabled === undefined ? appsecStartChannel.hasSubscribers : appsecEnabled) {
+      context.appsecEnabled = true
+    }
     invocationStartChannel.publish(context)
 
     return context.currentStore
+  }
+
+  /** @param {{ appsecEnabled?: boolean, event: unknown, lambdaSpan?: object }} context Invocation channel context. */
+  start (context) {
+    if (context.appsecEnabled) processAppsecRequest(context.event, context.lambdaSpan)
   }
 
   /**
@@ -227,13 +263,26 @@ class AwsLambdaPlugin extends TracingPlugin {
       log.debug('Unable to capture Lambda payload: %s', error)
     }
     try {
-      const status = extractHTTPStatusCodeTag(context.triggerTags, context.result, context.isResponseStream)
-      if (context.triggerTags) {
-        context.triggerTags['http.status_code'] = status
-        context.lambdaSpan.setTag('http.status_code', status)
-        context.inferredSpan?.span.setTag('http.status_code', status)
+      let status
+      try {
+        status = extractHTTPStatusCodeTag(context.triggerTags, context.result, context.isResponseStream)
+        if (context.triggerTags) {
+          context.triggerTags['http.status_code'] = status
+          context.lambdaSpan.setTag('http.status_code', status)
+          context.inferredSpan?.span.setTag('http.status_code', status)
+        }
+      } finally {
+        // A failed status read or tag must still release the request's WAF context and report its metrics.
+        if (context.appsecEnabled) {
+          processAppsecResponse({
+            span: context.lambdaSpan,
+            event: context.event,
+            result: context.result,
+            statusCode: status,
+            responseStream: context.isResponseStream,
+          })
+        }
       }
-      // TODO: Port AppSec here: API Security needs the tagged status, and 5xx responses must reach the WAF.
       // Preserve the source's inferred-span guard and its early return before Durable tagging.
       if (context.inferredSpan && status?.length === 3 && status.startsWith('5')) {
         this.addError(context.error, context.lambdaSpan)

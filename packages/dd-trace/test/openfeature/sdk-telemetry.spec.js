@@ -21,10 +21,8 @@ describe('Feature Flags SDK diagnostics', () => {
     clock = sinon.useFakeTimers({ now: NOW })
     handlers = new Set(globalThis[Symbol.for('dd-trace')].beforeExitHandlers)
     config = {
-      service: 'checkout',
-      env: 'staging',
-      version: 'app-version',
-      url: new URL('http://localhost:8126'),
+      resource: { DD_SERVICE: 'checkout', DD_ENV: 'staging', DD_VERSION: 'app-version' },
+      agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       featureFlags: {
         DD_FLAGGING_EVALUATION_COUNTS_ENABLED: false,
         DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED: false,
@@ -34,7 +32,7 @@ describe('Feature Flags SDK diagnostics', () => {
     request = sinon.stub().callsFake((body, options, callback) => callback(null, '', 202))
     stopDelivery = sinon.spy()
     selectRoute = sinon.stub().callsFake((config, notify) => {
-      notify(true, { url: config.url, basePath: '/evp_proxy/v2' })
+      notify(true, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' })
       return stopDelivery
     })
     const Base = proxyquire('../../src/openfeature/writers/base', {
@@ -159,10 +157,10 @@ describe('Feature Flags SDK diagnostics', () => {
     })
   })
 
-  for (const field of ['service', 'env']) {
+  for (const field of ['DD_SERVICE', 'DD_ENV']) {
     for (const value of [undefined, null, 42, '', ' ', ' leading', 'x'.repeat(201), 'contains\ncontrol']) {
       it(`skips diagnostics work with invalid ${field}: ${String(value).slice(0, 10)}`, async () => {
-        config[field] = value
+        config.resource[field] = value
         await ready()
         await provider.onClose()
         assert.strictEqual(onFetchResult, undefined)
@@ -175,7 +173,7 @@ describe('Feature Flags SDK diagnostics', () => {
 
     for (const outcome of ['ready', 'failed', 'closed']) {
       it(`preserves ${outcome} initialization without ${field}`, async () => {
-        delete config[field]
+        delete config.resource[field]
         const pending = create().initialize()
         const error = new Error('configuration failed')
         if (outcome === 'failed') {
@@ -199,12 +197,12 @@ describe('Feature Flags SDK diagnostics', () => {
   }
 
   it('accepts service and environment names at the schema length limit', async () => {
-    config.service = 's'.repeat(200)
-    config.env = 'e'.repeat(200)
+    config.resource.DD_SERVICE = 's'.repeat(200)
+    config.resource.DD_ENV = 'e'.repeat(200)
     await ready()
     await provider.onClose()
-    assert.strictEqual(events()[0].service_id, config.service)
-    assert.strictEqual(events()[0].environment, config.env)
+    assert.strictEqual(events()[0].service_id, config.resource.DD_SERVICE)
+    assert.strictEqual(events()[0].environment, config.resource.DD_ENV)
   })
 
   it('keeps initialization successful if diagnostics cannot select a route', async () => {
@@ -245,7 +243,8 @@ describe('Feature Flags SDK diagnostics', () => {
       sinon.assert.notCalled(request)
 
       // Complete real strategy discovery asynchronously, while initialization is still pending.
-      setTimeout(() => discover.firstCall.args[2](null, { url: config.url, basePath: '/evp_proxy/v2' }), 10)
+      const route = { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' }
+      setTimeout(() => discover.firstCall.args[2](null, route), 10)
       await clock.tickAsync(10)
       if (outcome === 'ready') {
         provider.setConfiguration(configuration)
@@ -268,7 +267,7 @@ describe('Feature Flags SDK diagnostics', () => {
     selectRoute.returns(stopDelivery)
     await ready()
     await provider.onClose()
-    selectRoute.firstCall.args[1](true, { url: config.url, basePath: '/evp_proxy/v2' })
+    selectRoute.firstCall.args[1](true, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' })
     await clock.tickAsync(1000)
     sinon.assert.notCalled(request)
     sinon.assert.calledOnce(stopDelivery)
@@ -282,14 +281,14 @@ describe('Feature Flags SDK diagnostics', () => {
       onFetchResult(false)
       await clock.tickAsync(60_000)
     }
-    selectRoute.firstCall.args[1](true, { url: config.url, basePath: '/evp_proxy/v2' })
+    selectRoute.firstCall.args[1](true, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' })
     await clock.tickAsync(1000)
     assert.strictEqual(events().length, 16)
     selectRoute.firstCall.args[1](false)
     onFetchResult(true)
     onFetchResult(false)
     await clock.tickAsync(60 * 60 * 1000)
-    selectRoute.firstCall.args[1](true, { url: config.url, basePath: '/evp_proxy/v2' })
+    selectRoute.firstCall.args[1](true, { url: config.agent.DD_TRACE_AGENT_URL, basePath: '/evp_proxy/v2' })
     await clock.tickAsync(1000)
     assert.strictEqual(events().length, 16)
   })
@@ -297,7 +296,7 @@ describe('Feature Flags SDK diagnostics', () => {
   it('uses safe local rejection fallback without changing the payload', async () => {
     selectRoute.callsFake((config, notify) => {
       notify(true, {
-        url: config.url,
+        url: config.agent.DD_TRACE_AGENT_URL,
         basePath: '/evp_proxy/v4',
         fallback: {
           url: new URL('https://event-platform-intake.datadoghq.com'),

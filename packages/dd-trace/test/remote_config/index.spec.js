@@ -93,17 +93,20 @@ describe('RemoteConfig', () => {
     config = {
       DD_AGENTLESS_ENABLED: false,
       DD_API_KEY: 'api-key',
-      url: new URL('http://127.0.0.1:1337'),
-      hostname: 'host',
-      site: 'datadoghq.com',
-      tags: {
-        'runtime-id': 'runtimeId',
+      agent: {
+        DD_SITE: 'datadoghq.com',
+        DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337'),
       },
-      service: 'serviceName',
-      env: 'serviceEnv',
-      version: 'appVersion',
+      resource: {
+        DD_TAGS: {
+          'runtime-id': 'runtimeId',
+        },
+        DD_SERVICE: 'serviceName',
+        DD_ENV: 'serviceEnv',
+        DD_VERSION: 'appVersion',
+      },
       remoteConfig: {
-        pollInterval: 5,
+        DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: 5,
       },
     }
 
@@ -129,7 +132,7 @@ describe('RemoteConfig', () => {
 
     assert.strictEqual(rc.url.toString(), 'http://127.0.0.1:1337/')
 
-    sinon.assert.calledOnceWithExactly(tagger.add, config.tags, {
+    sinon.assert.calledOnceWithExactly(tagger.add, config.resource.DD_TAGS, {
       '_dd.rc.client_id': '1234-5678',
     })
 
@@ -147,12 +150,12 @@ describe('RemoteConfig', () => {
         products: [],
         is_tracer: true,
         client_tracer: {
-          runtime_id: config.tags['runtime-id'],
+          runtime_id: config.resource.DD_TAGS['runtime-id'],
           language: 'node',
           tracer_version: '3.0.0',
-          service: config.service,
-          env: config.env,
-          app_version: config.version,
+          service: config.resource.DD_SERVICE,
+          env: config.resource.DD_ENV,
+          app_version: config.resource.DD_VERSION,
           extra_services: [],
           tags: ['runtime-id:runtimeId'],
           process_tags: rc.state.client.client_tracer.process_tags,
@@ -178,8 +181,8 @@ describe('RemoteConfig', () => {
       setStorage.resetHistory()
       storage.resetHistory()
       storageRun.resetHistory()
-      config.env = undefined
-      config.version = undefined
+      config.resource.DD_ENV = undefined
+      config.resource.DD_VERSION = undefined
       rc = new RemoteConfig(config)
       rc.updateCapabilities(Capabilities.SDK_CONFIGURATION, true)
       sinon.assert.calledOnceWithExactly(
@@ -410,7 +413,7 @@ describe('RemoteConfig', () => {
     })
 
     it('should stop when the site is invalid', () => {
-      config.site = 'datadoghq.com@evil.example'
+      config.agent.DD_SITE = 'datadoghq.com@evil.example'
       RemoteConfigFetcher.resetHistory()
       setStorage.resetHistory()
       scheduler.start.resetHistory()
@@ -425,7 +428,7 @@ describe('RemoteConfig', () => {
       sinon.assert.calledOnceWithExactly(
         log.error,
         '[RC] Invalid DD_SITE for agentless Remote Config: %s; Remote Config is disabled',
-        config.site
+        config.agent.DD_SITE
       )
     })
 
@@ -1171,30 +1174,30 @@ describe('RemoteConfig', () => {
     it('should replace client_tracer.runtime_id when identity is updated', () => {
       assert.strictEqual(rc.state.client.client_tracer.runtime_id, 'runtimeId')
 
-      config.tags['runtime-id'] = 'refreshed-runtime-id'
+      config.resource.DD_TAGS['runtime-id'] = 'refreshed-runtime-id'
       channel('datadog:identity:update').publish(config)
 
       assert.strictEqual(rc.state.client.client_tracer.runtime_id, 'refreshed-runtime-id')
 
-      config.tags['runtime-id'] = 'runtimeId' // restore for other tests
+      config.resource.DD_TAGS['runtime-id'] = 'runtimeId' // restore for other tests
     })
 
     it('should include refreshed runtime_id and id in the JSON payload', () => {
       uuid.returns('refreshed-client-id')
-      config.tags['runtime-id'] = 'live-runtime-id'
+      config.resource.DD_TAGS['runtime-id'] = 'live-runtime-id'
       channel('datadog:identity:update').publish(config)
       const payload = JSON.parse(rc.getPayload())
 
       assert.strictEqual(payload.client.client_tracer.runtime_id, 'live-runtime-id')
       assert.strictEqual(payload.client.id, 'refreshed-client-id')
 
-      config.tags['runtime-id'] = 'runtimeId'
+      config.resource.DD_TAGS['runtime-id'] = 'runtimeId'
     })
 
     it('should cache client_tracer.tags and only refresh it on datadog:identity:update', () => {
       const originalTags = rc.state.client.client_tracer.tags
 
-      config.tags['new-tag'] = 'new-value'
+      config.resource.DD_TAGS['new-tag'] = 'new-value'
 
       // unlike runtime_id, tags is a cached string, so a direct config mutation isn't picked up
       assert.strictEqual(rc.state.client.client_tracer.tags, originalTags)
@@ -1204,7 +1207,7 @@ describe('RemoteConfig', () => {
       assert.notStrictEqual(rc.state.client.client_tracer.tags, originalTags)
       assert.ok(rc.state.client.client_tracer.tags.includes('new-tag:new-value'))
 
-      delete config.tags['new-tag']
+      delete config.resource.DD_TAGS['new-tag']
     })
   })
 
@@ -1249,12 +1252,14 @@ describe('RemoteConfig', () => {
 
     it('should rebuild client_tracer.tags to reflect the refreshed _dd.rc.client_id', () => {
       const rcConfig = {
-        url: new URL('http://127.0.0.1:1337'),
-        tags: { 'runtime-id': 'runtimeId', '_dd.rc.client_id': 'old-client-id' },
-        service: 'serviceName',
-        env: 'serviceEnv',
-        version: 'appVersion',
-        remoteConfig: { pollInterval: 5 },
+        agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
+        resource: {
+          DD_TAGS: { 'runtime-id': 'runtimeId', '_dd.rc.client_id': 'old-client-id' },
+          DD_SERVICE: 'serviceName',
+          DD_ENV: 'serviceEnv',
+          DD_VERSION: 'appVersion',
+        },
+        remoteConfig: { DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: 5 },
       }
       const rcInstance = new RemoteConfigWithId(rcConfig)
       assert.deepStrictEqual(rcInstance.state.client.client_tracer.tags, [
@@ -1262,10 +1267,10 @@ describe('RemoteConfig', () => {
         '_dd.rc.client_id:old-client-id',
       ])
 
-      delete rcConfig.tags['_dd.rc.client_id']
+      delete rcConfig.resource.DD_TAGS['_dd.rc.client_id']
       refreshIdentity(rcConfig)
 
-      assert.strictEqual(rcConfig.tags['_dd.rc.client_id'], 'new-client-id-uuid')
+      assert.strictEqual(rcConfig.resource.DD_TAGS['_dd.rc.client_id'], 'new-client-id-uuid')
       const refreshedTags = rcInstance.state.client.client_tracer.tags
       assert.deepStrictEqual(refreshedTags, [
         'runtime-id:runtimeId',
@@ -1275,33 +1280,37 @@ describe('RemoteConfig', () => {
 
     it('should set clientId to the value returned by uuid after a client exists', () => {
       const rcConfig = {
-        url: new URL('http://127.0.0.1:1337'),
-        tags: { 'runtime-id': 'runtimeId', '_dd.rc.client_id': 'old' },
-        service: 'serviceName',
-        env: 'serviceEnv',
-        version: 'appVersion',
-        remoteConfig: { pollInterval: 5 },
+        agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
+        resource: {
+          DD_TAGS: { 'runtime-id': 'runtimeId', '_dd.rc.client_id': 'old' },
+          DD_SERVICE: 'serviceName',
+          DD_ENV: 'serviceEnv',
+          DD_VERSION: 'appVersion',
+        },
+        remoteConfig: { DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: 5 },
       }
       const rcInstance = new RemoteConfigWithId(rcConfig)
       assert.strictEqual(rcInstance.state.client.id, '1234-5678')
 
       refreshIdentity(rcConfig)
 
-      assert.strictEqual(rcConfig.tags['_dd.rc.client_id'], 'new-client-id-uuid')
+      assert.strictEqual(rcConfig.resource.DD_TAGS['_dd.rc.client_id'], 'new-client-id-uuid')
     })
 
-    it('should not add config.tags[_dd.rc.client_id] before a client exists', () => {
+    it('should not add DD_TAGS[_dd.rc.client_id] before a client exists', () => {
       const rcConfig = {
-        url: new URL('http://127.0.0.1:1337'),
-        tags: { 'runtime-id': 'runtimeId' },
-        service: 'serviceName',
-        env: 'serviceEnv',
-        version: 'appVersion',
-        remoteConfig: { pollInterval: 5 },
+        agent: { DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:1337') },
+        resource: {
+          DD_TAGS: { 'runtime-id': 'runtimeId' },
+          DD_SERVICE: 'serviceName',
+          DD_ENV: 'serviceEnv',
+          DD_VERSION: 'appVersion',
+        },
+        remoteConfig: { DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS: 5 },
       }
       refreshIdentity(rcConfig)
 
-      assert.strictEqual(rcConfig.tags['_dd.rc.client_id'], undefined)
+      assert.strictEqual(rcConfig.resource.DD_TAGS['_dd.rc.client_id'], undefined)
     })
 
     it('should call uuid again to generate the new ID', () => {

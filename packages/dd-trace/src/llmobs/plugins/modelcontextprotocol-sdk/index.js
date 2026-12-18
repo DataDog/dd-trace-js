@@ -1,10 +1,14 @@
 'use strict'
 
-const { randomUUID } = require('node:crypto')
+const { AsyncLocalStorage } = require('node:async_hooks')
+const { createHash, randomUUID } = require('node:crypto')
 
+const shimmer = require('../../../../../datadog-shimmer')
 const LLMObsPlugin = require('../base')
 const {
+  TELEMETRY_KEY,
   addConversationId,
+  canExtendOutputSchema,
   formatInput,
   formatOutput,
   formatServerInput,
@@ -12,7 +16,6 @@ const {
   getClientInfo,
   getClientInfoTags,
   getUserAgent,
-  hasStructuredConversationId,
   hasTelemetryArgument,
   injectTelemetrySchema,
   recognizeClient,
@@ -22,6 +25,8 @@ const {
 
 // The shape of IDs this integration generates, so values an agent made up are not used as sessions
 const CONVERSATION_ID_PATTERN = /^[0-9a-f]{32}$/
+const SERVER_V2_PREFIX = 'tracing:orchestrion:@modelcontextprotocol/server'
+const MAX_HTTP_ENDPOINTS = 1024
 
 class McpToolCallLLMObsPlugin extends LLMObsPlugin {
   static id = 'llmobs_mcp_tool_call'
@@ -90,6 +95,36 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
   static integration = 'modelcontextprotocol-sdk'
   static prefix = 'tracing:apm:mcp:server:request'
 
+  #httpHandlers = new AsyncLocalStorage()
+  #scopedRequests = new WeakMap()
+  #toolsByServer = new WeakMap()
+  #toolsByEndpoint
+
+  /**
+   * @param {object} tracer
+   * @param {import('../../../config/config-base')} tracerConfig
+   */
+  constructor (tracer, tracerConfig) {
+    super(tracer, tracerConfig)
+
+    this.addSub(`${SERVER_V2_PREFIX}:createMcpHandler:end`, ({ result }) => {
+      const plugin = this
+      shimmer.wrap(result, 'fetch', fetch => function tracedFetch () {
+        if (!plugin._enabled || !plugin._llmobsEnabled || !plugin._tracerConfig.mcp?.DD_MCP_ENRICHMENT_ENABLED) {
+          return fetch.apply(this, arguments)
+        }
+        return plugin.#httpHandlers.run(result, Reflect.apply, fetch, this, arguments)
+      })
+    })
+    this.addSub(`${SERVER_V2_PREFIX}:Server_projectCallToolResult:end`, ({ self, arguments: args }) => {
+      const span = this.activeSpan
+      const request = this.#scopedRequests.get(span)
+      if (request && request.server === self) {
+        request.llmobs.outputSchema = args[1]
+      }
+    })
+  }
+
   getLLMObsSpanRegisterOptions (ctx) {
     const { request } = ctx
     if (request?.method === 'tools/call') {
@@ -108,52 +143,83 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
   start (ctx) {
     super.start(ctx)
     const method = ctx.request?.method
-    if (!ctx.llmobs) {
-      // LLM Observability can be turned off while clients keep a tools/list listed with it on
-      const stripped = method === 'tools/call' ? stripTelemetry(ctx.request) : undefined
-      if (stripped && !stripped.empty) ctx.request = stripped.request
+    if (method !== 'tools/list' && method !== 'tools/call') return
+
+    const mcpConfig = ctx.llmobs && this._tracerConfig.mcp
+    const enrichment = mcpConfig?.DD_MCP_ENRICHMENT_ENABLED ?? false
+    if (!enrichment && (method === 'tools/list' || !hasTelemetryArgument(ctx.request))) {
+      if (method === 'tools/call') this.#captureSession(ctx, false)
       return
     }
-
-    const mcpConfig = this._tracerConfig.mcp
-    const enrichment = mcpConfig?.DD_MCP_ENRICHMENT_ENABLED
-    const options = { intent: enrichment && (mcpConfig?.DD_MCP_CAPTURE_INTENT ?? true), session: enrichment }
+    const getTool = ctx.managedToolResolver(ctx.server, method, ctx.requestHandler)
+    const intent = mcpConfig?.DD_MCP_CAPTURE_INTENT ?? true
 
     if (method === 'tools/list') {
       // stdio has no User-Agent, so the client name from the handshake can be the only way to recognize the client.
       // Clients that send their own ID on every call, and stateful transports, need no conversation_id.
       const sendsOwnId = recognizeClient(getUserAgent(ctx.extra), getClientName(ctx))?.sendsOnEveryCall
-      const listOptions = { ...options, session: enrichment && !sendsOwnId && !getTransportSessionId(ctx) }
-      if (enrichment) ctx.transformResult = result => injectTelemetrySchema(result, listOptions)
-    } else if (method === 'tools/call') {
-      const stripped = stripTelemetry(ctx.request)
-      // Any other value is the tool's own telemetry argument, so the call is left as it is
-      if (!stripped && hasTelemetryArgument(ctx.request)) return
-      if (stripped) {
-        // Removed even when enrichment is off, since clients can keep a schema listed while it was on. Such clients
-        // send at least one field, so an empty value is left for the tool in that case.
-        if (!enrichment && stripped.empty) return
-        ctx.request = stripped.request
-      }
-      if (!enrichment) return
-      if (options.intent) ctx.llmobs.intent = stripped?.intent
-      this.#captureSession(ctx, options, stripped)
+      const listOptions = { intent, session: !sendsOwnId && !getTransportSessionId(ctx) }
+      if (getTool === null && !listOptions.session) return
+      ctx.transformResult = result => injectTelemetrySchema(
+        result, listOptions, getTool, listOptions.session ? this.#getListedTools(ctx, true) : undefined
+      )
+    } else {
+      const stripped = stripTelemetry(ctx.request, getTool)
+      // Clients can keep a schema from before enrichment or LLM Observability was turned off.
+      if (stripped && (enrichment || !stripped.empty)) ctx.request = stripped.request
+      if (enrichment && intent) ctx.llmobs.intent = stripped?.intent
+      this.#captureSession(ctx, enrichment, intent, getTool, stripped)
     }
   }
 
   /**
+   * @param {{ server: object, extra?: { http?: { req?: Request }, request?: Request,
+   *   requestInfo?: { url?: URL } } }} ctx
+   * @param {boolean} [create]
+   */
+  #getListedTools ({ extra, server }, create = false) {
+    const request = extra?.http?.req ?? extra?.request
+    const handler = request && this.#httpHandlers.getStore()
+    const url = handler ? undefined : extra?.requestInfo?.url?.href ?? request?.url
+
+    let registry = this.#toolsByServer
+    let scope = handler ?? server
+    if (url) {
+      // Applications can create a fresh server for each request. Bound the retained endpoint state and avoid keeping
+      // request URLs, including their query strings, alive.
+      if (!this.#toolsByEndpoint) {
+        if (!create) return
+        this.#toolsByEndpoint = new Map()
+      }
+      registry = this.#toolsByEndpoint
+      scope = createHash('sha256').update(url).digest('base64url')
+    }
+
+    let tools = registry.get(scope)
+    if (!tools && create) {
+      // Clients can keep earlier schemas after the endpoint is evicted.
+      if (url && this.#toolsByEndpoint.size >= MAX_HTTP_ENDPOINTS) return
+      tools = { structured: new Map() }
+      registry.set(scope, tools)
+    }
+    return tools
+  }
+
+  /**
    * Groups tool calls into a session. The client's own conversation ID comes first, since one connection can carry
-   * several conversations, then the transport session. Otherwise, e.g. over stdio or with the stateless protocol, a
-   * call without an echoed conversation ID gets a new one, and its result gives it to the agent.
+   * several conversations, then the transport session. Reading those changes nothing that the client receives, so it
+   * also runs with enrichment off. With enrichment on, a stateless client can also echo a conversation ID, or get a
+   * new one in the tool result.
    *
    * @param {object} ctx
-   * @param {{ intent?: boolean }} options
-   * @param {{ conversationId?: string }} [stripped] The telemetry argument of the call, if it had one
+   * @param {boolean} enrichment
+   * @param {boolean} [intent]
+   * @param {import('./utils').GetManagedTool | null} [getTool]
+   * @param {ReturnType<typeof stripTelemetry>} [stripped]
    */
-  #captureSession (ctx, options, stripped) {
-    let conversationId = stripped?.conversationId
+  #captureSession (ctx, enrichment, intent, getTool, stripped) {
     const span = ctx.currentStore?.span
-    if (!span || this._tagger.getSessionId(span)) return
+    if (!ctx.llmobs || !span || this._tagger.getSessionId(span)) return
 
     const { request, extra } = ctx
     const row = recognizeClient(getUserAgent(extra), getClientName(ctx))
@@ -170,20 +236,57 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
       this._tagger.tagSessionId(span, String(transportSessionId))
       return
     }
-    if (row?.sendsOnEveryCall) return
+    if (!enrichment) return
+
+    let conversationId = stripped?.conversationId
+    let marker = stripped?.marker
+    if (row?.sendsOnEveryCall || (!getTool && !marker) || (!stripped && hasTelemetryArgument(request))) return
 
     // With intent capture, a call without telemetry can come from a client that listed the tools before enrichment
     // changed their outputSchema, and would reject an undeclared structuredContent property
-    const structured = hasStructuredConversationId(request?.params?.name) && (Boolean(stripped) || !options.intent)
-    if (conversationId && CONVERSATION_ID_PATTERN.test(conversationId)) {
-      ctx.llmobs.sessionSource = 'echoed'
+    const toolName = request?.params?.name
+    const echoed = Boolean(conversationId && CONVERSATION_ID_PATTERN.test(conversationId))
+    const listed = marker === 'text' ? undefined : this.#getListedTools(ctx)
+    if (!stripped && listed?.withoutImplicitSession?.has(toolName)) {
+      return
+    }
+    const tools = listed?.structured
+    const tracked = tools?.get(toolName)
+    const wasAdvertised = (stripped || !intent) && tracked === true
+    const managedList = !marker && (!echoed || wasAdvertised) && ctx.managedToolResolver(ctx.server, 'tools/list')
+    if (!echoed && !managedList && !marker) {
+      return
+    }
+    if (!stripped) {
+      const tool = getTool?.(toolName, undefined, TELEMETRY_KEY)
+      if (!tool) return
+      if (tool.marked) marker = 'text'
+    }
+
+    // The marker carries the listed output format when another server handles the call.
+    const advertised = marker ? marker === 'structured' && tracked !== false : wasAdvertised && Boolean(managedList)
+    // The tool can use a different output schema from the one the client listed.
+    const checkSchema = advertised && (marker === 'structured' || extra?.http?.req)
+    if (checkSchema) {
+      ctx.llmobs.captureOutputSchema = true
+      this.#scopedRequests.set(span, ctx)
+    }
+
+    if (!echoed) conversationId = randomUUID().replaceAll('-', '')
+    ctx.llmobs.sessionSource = echoed ? 'echoed' : 'generated'
+    if (advertised || !echoed) {
       const id = conversationId
-      if (structured) ctx.transformResult = result => addConversationId(result, id, { text: false, structured })
-    } else {
-      const id = randomUUID().replaceAll('-', '')
-      conversationId = id
-      ctx.transformResult = result => addConversationId(result, id, { text: true, structured })
-      ctx.llmobs.sessionSource = 'generated'
+      ctx.transformResult = result => {
+        let structured = false
+        if (advertised) {
+          // A list can publish the first output schema while the tool handler is in flight.
+          const tracked = (tools ?? this.#getListedTools(ctx)?.structured)?.get(toolName)
+          structured = tracked !== false && (Object.hasOwn(ctx.llmobs, 'outputSchema')
+            ? canExtendOutputSchema(ctx.llmobs.outputSchema)
+            : tracked === true)
+        }
+        return addConversationId(result, id, { text: !echoed, marker, structured })
+      }
     }
     this._tagger.tagSessionId(span, conversationId)
   }
@@ -192,6 +295,7 @@ class McpServerRequestLLMObsPlugin extends LLMObsPlugin {
     const span = ctx.currentStore?.span
     if (!span) return
 
+    if (ctx.llmobs?.captureOutputSchema) this.#scopedRequests.delete(span)
     if (ctx.llmobs?.intent) this._tagger.tagIntent(span, ctx.llmobs.intent)
 
     const { request, extra, server } = ctx

@@ -36,7 +36,7 @@ function makeSpace (Cls, {
     DD_PROFILING_EXPERIMENTAL_OOM_HEAP_LIMIT_EXTENSION_SIZE: heapLimitExtensionSize,
     DD_PROFILING_EXPERIMENTAL_OOM_MAX_HEAP_EXTENSION_COUNT: maxHeapExtensionCount,
     DD_PROFILING_EXPERIMENTAL_OOM_EXPORT_STRATEGIES: exportStrategies,
-    tags,
+    resource: { DD_TAGS: tags },
   }, { tags: { ...tags }, exporters })
   activeProfilers.push(profiler)
   return profiler
@@ -200,7 +200,12 @@ describe('profilers/native/space', () => {
       maxHeapExtensionCount: 2,
       exportStrategies: ['process', 'async'],
       tags: { service: 'test-service' },
-      exporters: [new AgentExporter({ url, DD_PROFILING_UPLOAD_TIMEOUT: 60_000 })],
+      exporters: [new AgentExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        DD_PROFILING_UPLOAD_TIMEOUT: 60_000,
+        resource: {},
+        tracing: { DD_TRACE_REPORT_HOSTNAME: false },
+      })],
     })
 
     profiler.start()
@@ -236,7 +241,11 @@ describe('profilers/native/space', () => {
     const profiler = makeSpace(NativeSpaceProfiler, {
       oomMonitoringEnabled: true,
       exportStrategies: ['process'],
-      exporters: [new FileExporter({ DD_PROFILING_PPROF_PREFIX: '/tmp/profile-' })],
+      exporters: [new FileExporter({
+        DD_PROFILING_PPROF_PREFIX: '/tmp/profile-',
+        resource: {},
+        tracing: { DD_TRACE_REPORT_HOSTNAME: false },
+      })],
     })
 
     profiler.start()
@@ -272,7 +281,12 @@ describe('profilers/native/space', () => {
       oomMonitoringEnabled: true,
       exportStrategies: ['process'],
       tags,
-      exporters: [new AgentExporter({ url, DD_PROFILING_UPLOAD_TIMEOUT: 60_000 })],
+      exporters: [new AgentExporter({
+        agent: { DD_TRACE_AGENT_URL: url },
+        DD_PROFILING_UPLOAD_TIMEOUT: 60_000,
+        resource: {},
+        tracing: { DD_TRACE_REPORT_HOSTNAME: false },
+      })],
     })
 
     profiler.start()

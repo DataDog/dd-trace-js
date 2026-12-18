@@ -158,7 +158,8 @@ class PromptManager {
     this.getProvider = getProvider
     this.ttlMs = Math.round(config.DD_LLMOBS_PROMPTS_CACHE_TTL * 1000)
     this.timeoutMs = Math.round(config.DD_LLMOBS_PROMPTS_TIMEOUT * 1000)
-    const origin = getEnvironmentVariable('_DD_LLMOBS_OVERRIDE_ORIGIN') || createSiteUrl(config.site, 'api')?.origin
+    const origin = getEnvironmentVariable('_DD_LLMOBS_OVERRIDE_ORIGIN') ||
+      createSiteUrl(config.agent.DD_SITE, 'api')?.origin
     this.origin = origin?.replace(/\/$/, '')
     this.cacheGeneration = 0
     this.fetchTokens = new Map()
@@ -408,7 +409,7 @@ class PromptManager {
     }
 
     const request = promptRequest(promptId, {
-      env: this.config.env,
+      env: this.config.resource.DD_ENV,
       targetingKey,
       attributes,
     })
@@ -430,7 +431,7 @@ class PromptManager {
   async refreshPrompt (promptId) {
     this.#requireOrigin()
     this.#requireApiKey()
-    const request = promptRequest(promptId, { env: this.config.env })
+    const request = promptRequest(promptId, { env: this.config.resource.DD_ENV })
     this.pendingFetches.delete(request.key)
     const result = await this.#fetchAndCache(request)
     return result.prompt

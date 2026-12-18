@@ -52,7 +52,7 @@ const supportedProxies = {
 }
 
 function createInferredProxySpan (headers, childOf, tracer, reqCtx, traceCtx, config, startSpanHelper) {
-  if (!headers || !tracer._config?.inferredProxyServicesEnabled) {
+  if (!headers) {
     return null
   }
 
@@ -70,7 +70,7 @@ function createInferredProxySpan (headers, childOf, tracer, reqCtx, traceCtx, co
   log.debug('Successfully extracted inferred span info %s for proxy:', proxyContext, proxyContext.proxySystemName)
 
   const meta = {
-    service: proxyContext.domainName || tracer._config.service,
+    service: proxyContext.domainName || tracer._config.resource.DD_SERVICE,
     component: proxySpanInfo.component,
     [SPAN_TYPE]: 'web',
     [SPAN_KIND]: 'server',

@@ -18,7 +18,7 @@ class SDKTelemetry {
 
   /** @param {import('../config/config-base')} config */
   static create (config) {
-    if (!validIdentity(config.service) || !validIdentity(config.env)) return
+    if (!validIdentity(config.resource.DD_SERVICE) || !validIdentity(config.resource.DD_ENV)) return
     return new SDKTelemetry(config)
   }
 
@@ -39,7 +39,7 @@ class SDKTelemetry {
   /** @param {import('@datadog/openfeature-node-server').SDKDiagnostic} observation */
   emit (observation) {
     if (this.#closed) return
-    const { service, env } = this.#config
+    const { DD_SERVICE: service, DD_ENV: env } = this.#config.resource
     if (!validIdentity(service) || !validIdentity(env)) return
     try {
       this.#writer?.append({

@@ -16,11 +16,13 @@ describe('tracer_metadata', () => {
   let otelThreadCtxStub
 
   const baseConfig = {
-    tags: { 'runtime-id': 'test-runtime-id' },
-    hostname: 'test-host',
-    service: 'test-service',
-    env: 'test-env',
-    version: '1.0.0',
+    agent: { DD_AGENT_HOST: 'test-host' },
+    resource: {
+      DD_TAGS: { 'runtime-id': 'test-runtime-id' },
+      DD_SERVICE: 'test-service',
+      DD_ENV: 'test-env',
+      DD_VERSION: '1.0.0',
+    },
     DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED: false,
     DD_TRACE_OTEL_CTX_ENABLED: false,
   }
@@ -74,6 +76,18 @@ describe('tracer_metadata', () => {
     assert.strictEqual(args[5], '1.0.0')
 
     sinon.assert.calledOnce(storeMetadataStub)
+  })
+
+  it('passes null when the service version is unavailable', () => {
+    storeConfig({
+      ...baseConfig,
+      resource: {
+        ...baseConfig.resource,
+        DD_VERSION: undefined,
+      },
+    })
+
+    assert.strictEqual(TracerMetadataStub.firstCall.args[5], null)
   })
 
   it('passes null for process_tags when propagateProcessTags is disabled', () => {
@@ -135,8 +149,11 @@ describe('tracer_metadata', () => {
     assert.strictEqual(args[8], undefined)
   })
 
-  it('passes null for service when config.service is falsy', () => {
-    storeConfig({ ...baseConfig, service: undefined })
+  it('passes null for service when DD_SERVICE is falsy', () => {
+    storeConfig({
+      ...baseConfig,
+      resource: { ...baseConfig.resource, DD_SERVICE: undefined },
+    })
 
     const args = TracerMetadataStub.firstCall.args
     assert.strictEqual(args[3], null)
