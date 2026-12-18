@@ -1,0 +1,26 @@
+{
+  "billing_tag": "elevenlabs_agents_billing:conversation",
+  "estimate_tag": "elevenlabs_agents_estimates",
+  "cases": [
+    {
+      "name": "default",
+      "option": null,
+      "expected": "false"
+    },
+    {
+      "name": "disabled",
+      "option": false,
+      "expected": "false"
+    },
+    {
+      "name": "enabled",
+      "option": true,
+      "expected": "true"
+    },
+    {
+      "name": "strict_boolean",
+      "option": "true",
+      "expected": "false"
+    }
+  ]
+}

@@ -50,7 +50,9 @@ function wav (part, rate, expected) {
 
 describe('integrations', () => {
   describe('elevenlabs', () => {
-    const { getEvents } = useLlmObs({ plugin: 'elevenlabs', tracerConfigOptions: {} })
+    const { getEvents } = useLlmObs({
+      plugin: 'elevenlabs', tracerConfigOptions: {},
+    })
     withVersions('elevenlabs', '@elevenlabs/elevenlabs-js', '>=2.75.0 <3', version => {
       let Conversation, ClientTools, clock, conversation, socket, audio, tools, outputSpy
 
@@ -120,6 +122,45 @@ describe('integrations', () => {
       }
       function vad (score) { socket.deliver({ type: 'vad_score', vad_score_event: { vad_score: score } }) }
       function close () { clock.tick(2000); conversation.endSession() }
+
+      const billingPolicy = require('../../fixtures/elevenlabs-agents-billing-policy.json')
+      for (const testCase of billingPolicy.cases) {
+        it(`freezes and emits conversation billing policy: ${testCase.name}`, async () => {
+          const tracer = require('../../../../../..')
+          // Include malformed options to verify that only boolean true opts in.
+          tracer.use('elevenlabs', /** @type {any} */ ({ estimatedCostEnabled: testCase.option }))
+          try {
+            await start()
+            tracer.use('elevenlabs', { estimatedCostEnabled: testCase.option !== true })
+            response()
+            event('context_usage', 'context_usage_event', 1,
+              { model: 'gpt-4o', context_tokens: 100, context_limit_tokens: 1000 })
+            close()
+            const { llmobsSpans } = await getEvents(2)
+            const llm = byName(llmobsSpans, 'elevenlabs response')
+            assert.ok(llm.tags.includes(billingPolicy.billing_tag))
+            assert.ok(llm.tags.includes(`${billingPolicy.estimate_tag}:${testCase.expected}`))
+            assert.deepEqual(llm.metrics, {})
+          } finally { tracer.use('elevenlabs', {}) }
+        })
+      }
+
+      it('ends a conversation without requesting billing', async () => {
+        const get = sinon.stub(conversation.client.conversationalAi.conversations, 'get')
+          .rejects(new Error('unexpected conversation-details request'))
+        clock.restore()
+        clock = sinon.useFakeTimers({ now: 1_000_000, toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+        try {
+          await start()
+          response()
+          conversation.endSession()
+          conversation.endSession()
+          await clock.tickAsync(40000)
+          sinon.assert.notCalled(get)
+        } finally {
+          get.restore()
+        }
+      })
 
       it('exports bounded WAVs and direct phase children with explicit TTFA opt-out', async () => {
         await start()

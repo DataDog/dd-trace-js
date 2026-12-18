@@ -7,6 +7,8 @@ const llmobs = tracer.init({
   }
 }).llmobs;
 
+tracer.use('elevenlabs', { estimatedCostEnabled: true });
+
 class Test {
   @llmobs.decorate({ kind: 'agent' })
   runChain (input: string) {
