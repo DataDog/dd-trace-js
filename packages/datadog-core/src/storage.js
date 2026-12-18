@@ -3,26 +3,19 @@
 const { AsyncLocalStorage } = require('async_hooks')
 
 /**
- * `AsyncLocalStorage` with a `getHandle()` escape hatch: a span stashes the
- * active handle at creation (see opentracing/span.js) so a later context can
- * recover its store without holding the store itself.
+ * A span saves the active handle at creation so it can recover the store
+ * when it is activated in another context.
  *
- * Under AsyncContextFrame — Node's default ALS backend on every release that
- * ships it — the active value lives in the context frame and is never written
- * to the async resource, so the store is held directly and the handle is the
- * store. Pre-ACF `async_hooks` instead pinned the value onto the resource
- * object, where it was visible to logging and retained with the resource
- * graph; the `!isACFActive` block below restores the original WeakMap-handle
- * indirection that kept the real store off the resource on those runtimes.
+ * AsyncContextFrame keeps the store in the frame. The async_hooks backend
+ * attaches its value to the resource, so it needs an opaque handle to keep
+ * the store out of logs when an application prints the resource.
  *
  * @template T
  * @typedef {Record<string, T>} Store
  */
 class DatadogStorage extends AsyncLocalStorage {
   /**
-   * Passthrough to the real `getStore()`. A span stashes this handle and feeds
-   * it back to `getStore(handle)` later. Identical in both modes: under ACF the
-   * handle is the store; without ACF it is the WeakMap key.
+   * Under AsyncContextFrame the handle is the store itself.
    *
    * @returns {Store<unknown>}
    */
@@ -53,16 +46,35 @@ const isACFActive = (() => {
   return active
 })()
 
+function getStoreHandles () {
+  const { NODE_MAJOR } = require('../../../version')
+  // Guardrail startup still loads storage on older runtimes that cannot parse class static blocks.
+  if (NODE_MAJOR >= 18) {
+    return require('./store-handle')
+  }
+
+  const stores = new WeakMap()
+  class StoreHandle {
+    /** @param {Store<unknown> | undefined} store */
+    constructor (store) {
+      stores.set(this, store)
+      this.noop = store?.noop
+    }
+  }
+
+  return {
+    StoreHandle,
+    /** @param {object | undefined} handle */
+    resolve: handle => stores.get(handle),
+  }
+}
+
 if (!isACFActive) {
+  const { StoreHandle, resolve } = getStoreHandles()
   const superGetStore = AsyncLocalStorage.prototype.getStore
   const superEnterWith = AsyncLocalStorage.prototype.enterWith
   // @ts-expect-error Node calls this undocumented AsyncLocalStorage hook.
   const superPropagate = AsyncLocalStorage.prototype._propagate
-
-  // Without ACF, ALS writes the entered value onto the async resource. Keep the
-  // real store off the resource by entering a small handle and mapping it to
-  // the store through a WeakMap, then reversing the lookup on read.
-  const stores = new WeakMap()
 
   /**
    * Node can omit the trigger resource while the inspector is paused. Guard
@@ -82,9 +94,7 @@ if (!isACFActive) {
    * @param {Store<unknown>} [store]
    */
   DatadogStorage.prototype.enterWith = function enterWith (store) {
-    const handle = { noop: store?.noop }
-    stores.set(handle, store)
-    superEnterWith.call(this, handle)
+    superEnterWith.call(this, new StoreHandle(store))
   }
 
   /**
@@ -95,14 +105,12 @@ if (!isACFActive) {
     if (!handle) {
       handle = superGetStore.call(this)
     }
-    if (handle) {
-      return stores.get(handle)
-    }
+    return resolve(handle)
   }
 
   /**
    * Without ACF, `super.run()` does not delegate to `enterWith()`, so the
-   * WeakMap handle is never created and `getStore()` would miss. Drive the
+   * opaque handle is never created and `getStore()` would miss. Drive the
    * handle path manually and restore the prior handle on the way out.
    *
    * @template R
