@@ -2507,7 +2507,8 @@ class CypressPlugin {
             this.activeTestSpan.setTag(TEST_IS_RETRY, 'true')
             this.activeTestSpan.setTag(TEST_RETRY_REASON, TEST_RETRY_REASON_TYPES.atf)
           }
-          const isLastAttempt = attempts.length === this.testManagementAttemptToFixRetries + 1
+          const isLastAttempt = testStatus === 'fail' ||
+            attempts.length === this.testManagementAttemptToFixRetries + 1
           if (isLastAttempt) {
             if (attempts.some(attempt => attempt.testStatus === 'fail')) {
               this.activeTestSpan.setTag(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED, 'false')
