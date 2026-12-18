@@ -20,11 +20,14 @@ describe('sendData', () => {
 
   let sendDataModule
   let request
+  let testOptimizationRequest
 
   beforeEach(() => {
     request = sinon.stub()
+    testOptimizationRequest = sinon.stub()
     sendDataModule = proxyquire('../../src/telemetry/send-data', {
       '../exporters/common/request': request,
+      '../ci-visibility/exporters/telemetry-request': { sendRequest: testOptimizationRequest },
     })
   })
 
@@ -215,8 +218,9 @@ describe('sendData', () => {
       'req-type'
     )
 
-    sinon.assert.calledOnce(request)
-    const options = request.getCall(0).args[1]
+    sinon.assert.calledOnce(testOptimizationRequest)
+    sinon.assert.notCalled(request)
+    const options = testOptimizationRequest.getCall(0).args[1]
     assertObjectContains(options, {
       method: 'POST',
       path: '/api/v2/apmtelemetry',
@@ -244,8 +248,9 @@ describe('sendData', () => {
       'req-type'
     )
 
-    sinon.assert.calledOnce(request)
-    const options = request.getCall(0).args[1]
+    sinon.assert.calledOnce(testOptimizationRequest)
+    sinon.assert.notCalled(request)
+    const options = testOptimizationRequest.getCall(0).args[1]
     const { url } = options
     assert.deepStrictEqual(url, new URL('https://my-intake.example/'))
     assert.strictEqual(options.agent, getAgent(url))
@@ -266,16 +271,17 @@ describe('sendData', () => {
       'req-type'
     )
 
-    sinon.assert.calledOnce(request)
-    const options = request.firstCall.args[1]
+    sinon.assert.calledOnce(testOptimizationRequest)
+    sinon.assert.notCalled(request)
+    const options = testOptimizationRequest.firstCall.args[1]
     assert.strictEqual(options.path, '/telemetry/proxy/api/v2/apmtelemetry')
     assert.strictEqual(options.agent, getAgent(url))
     assert.strictEqual(options.bypassInterceptors, true)
   })
 
   it('selects the HTTPS Test Optimization agent when falling back to the agentless backend', () => {
-    request.onFirstCall().yields(new Error('agent unreachable'))
-    request.onSecondCall().yields(null)
+    testOptimizationRequest.onFirstCall().yields(new Error('agent unreachable'))
+    testOptimizationRequest.onSecondCall().yields(null)
 
     const url = new URL('http://127.0.0.1:8126')
     sendDataModule.sendData(
@@ -295,12 +301,13 @@ describe('sendData', () => {
       'req-type'
     )
 
-    assert.strictEqual(request.callCount, 2)
-    assert.strictEqual(request.firstCall.args[1].agent, getAgent(url))
+    assert.strictEqual(testOptimizationRequest.callCount, 2)
+    sinon.assert.notCalled(request)
+    assert.strictEqual(testOptimizationRequest.firstCall.args[1].agent, getAgent(url))
     const fallbackUrl = new URL('https://instrumentation-telemetry-intake.datadoghq.eu')
-    assert.strictEqual(request.secondCall.args[1].agent, getAgent(fallbackUrl))
-    assert.strictEqual(request.firstCall.args[1].bypassInterceptors, true)
-    assert.strictEqual(request.secondCall.args[1].bypassInterceptors, true)
+    assert.strictEqual(testOptimizationRequest.secondCall.args[1].agent, getAgent(fallbackUrl))
+    assert.strictEqual(testOptimizationRequest.firstCall.args[1].bypassInterceptors, true)
+    assert.strictEqual(testOptimizationRequest.secondCall.args[1].bypassInterceptors, true)
   })
 
   it('uses the direct telemetry intake for APM agentless mode without contacting the Agent', () => {
