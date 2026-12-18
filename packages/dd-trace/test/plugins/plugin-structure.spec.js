@@ -54,6 +54,7 @@ const missingInstrumentationHooks = [
   'aws-lambda', // AWS Lambda is activated by the serverless bootstrap rather than a module load
   'azure-cosmos',
   'bullmq',
+  'claude-agent-sdk',
   'fetch', // fetch is provided by Node.js, and is automatically instrumented if it exists
   'langchain',
   'langgraph',
@@ -212,6 +213,7 @@ describe('Plugin Structure Validation', () => {
 
   it('registers pure Orchestrion integrations only as rewrite targets', () => {
     const names = [
+      '@anthropic-ai/claude-agent-sdk',
       '@azure/cosmos',
       '@langchain/core',
       '@langchain/langgraph',
