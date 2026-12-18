@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 const { AsyncLocalStorage } = require('node:async_hooks')
+const { once } = require('node:events')
 const { inspect } = require('node:util')
 
 const { after, afterEach, before, beforeEach, describe, it } = require('mocha')
@@ -31,6 +32,81 @@ describe('Plugin', () => {
 
       afterEach(done => {
         appListener.close(() => done())
+      })
+
+      describe('request hook context', () => {
+        const koaHook = sinon.spy((span, req, res, context) => {
+          span.setTag('hook.item.id', context?.params?.id)
+        })
+        const expressHook = sinon.spy()
+
+        before(() => agent.load(['koa', 'express', 'http'], [
+          { hooks: { request: koaHook }, middleware: false },
+          { hooks: { request: expressHook } },
+          { client: false },
+        ]))
+
+        after(() => agent.close())
+
+        beforeEach(() => {
+          koaHook.resetHistory()
+          expressHook.resetHistory()
+        })
+
+        it('receives the live Koa context after middleware runs', async () => {
+          const app = new Koa()
+          let middlewareContext
+
+          app.use(async (context, next) => {
+            await next()
+            context.params = { id: '42' }
+          })
+          app.use(context => {
+            middlewareContext = context
+            context.request.body = { item: 'widget' }
+            context.body = 'ok'
+          })
+
+          appListener = app.listen(0, 'localhost')
+          await once(appListener, 'listening')
+          const [response] = await Promise.all([
+            httpRequest.get(`http://localhost:${appListener.address().port}/items/42?limit=1`),
+            agent.assertFirstTraceSpan({ name: 'koa.request', meta: { 'hook.item.id': '42' } }),
+          ])
+
+          assert.strictEqual(response.status, 200)
+          assert.strictEqual(koaHook.callCount, 1)
+          const [span, req, res, context] = koaHook.firstCall.args
+          assert.ok(span)
+          assert.ok(context)
+          assert.strictEqual(context, middlewareContext)
+          assert.strictEqual(req, context.req)
+          assert.strictEqual(res, context.res)
+          assert.deepStrictEqual(context.request.body, { item: 'widget' })
+          assert.strictEqual(context.request.query.limit, '1')
+          assert.deepStrictEqual(context.params, { id: '42' })
+        })
+
+        it('preserves the Express request hook when Express responds inside Koa', async () => {
+          const express = require('../../../versions/express@5').get()
+          const expressApp = express()
+          expressApp.get('/', (req, res) => res.status(200).end('ok'))
+
+          const app = new Koa()
+          app.use(context => {
+            context.respond = false
+            expressApp(context.req, context.res)
+          })
+
+          appListener = app.listen(0, 'localhost')
+          await once(appListener, 'listening')
+          const response = await httpRequest.get(`http://localhost:${appListener.address().port}/`)
+
+          assert.strictEqual(koaHook.callCount, 0)
+          assert.strictEqual(expressHook.callCount, 1)
+          assert.strictEqual(expressHook.firstCall.args.length, 3)
+          assert.strictEqual(response.status, 200)
+        })
       })
 
       describe('without configuration', () => {
