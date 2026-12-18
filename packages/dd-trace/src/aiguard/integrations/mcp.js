@@ -1,6 +1,6 @@
 'use strict'
 
-const { channel } = require('dc-polyfill')
+const { channel, tracingChannel } = require('dc-polyfill')
 
 const log = require('../../log')
 const { createClientServer } = require('../mcp-servers')
@@ -19,11 +19,42 @@ const { createClientServer } = require('../mcp-servers')
  *   model-visible name.
  */
 
+/**
+ * @typedef {object} AgentsServerOptions The options of an MCP server class of `@openai/agents`.
+ * @property {unknown} [name]
+ * @property {unknown} [command]
+ * @property {unknown} [args]
+ * @property {unknown} [fullCommand]
+ * @property {unknown} [url]
+ */
+
+/**
+ * @typedef {object} ConstructorContext The context of a rewritten constructor.
+ * @property {object} [self]
+ * @property {unknown[]} arguments
+ * @property {unknown} [error]
+ */
+
 const listToolsResultChannel = channel('dd-trace:mcp:listTools:result')
+// The rewriter adds these channels to @openai/agents-core. From 0.14.3, its MCP server objects list their tools
+// with raw requests, which publish no listTools event, so the server comes from the constructor options.
+const agentsServerConstructors = [
+  ['MCPServerStdio', 'stdio'],
+  ['MCPServerStreamableHttp', 'streamable_http'],
+  ['MCPServerSSE', 'sse'],
+].map(([className, type]) => ({
+  end: tracingChannel(`orchestrion:@openai/agents-core:${className}_constructor`).end,
+  /** @param {ConstructorContext} ctx */
+  onEnd: ctx => onAgentsServer(type, ctx),
+}))
+// @openai/agents gives the model a function tool with a copy of the listed schema, built by mcpToFunctionTool.
+const agentsFunctionToolEndChannel = tracingChannel('orchestrion:@openai/agents-core:mcpToFunctionTool').end
 
 /** @type {WeakMap<object, ListedTool>} */
 const toolsBySchema = new WeakMap()
-let hasListedTools = false
+let hasRecordedTools = false
+/** @type {WeakMap<object, ClientServer>} */
+const serversByAgentsServer = new WeakMap()
 
 let isEnabled = false
 
@@ -35,6 +66,8 @@ function enable () {
   if (isEnabled) return
 
   listToolsResultChannel.subscribe(onListToolsResult)
+  for (const { end, onEnd } of agentsServerConstructors) end.subscribe(onEnd)
+  agentsFunctionToolEndChannel.subscribe(onAgentsFunctionTool)
 
   isEnabled = true
 }
@@ -43,6 +76,8 @@ function disable () {
   if (!isEnabled) return
 
   listToolsResultChannel.unsubscribe(onListToolsResult)
+  for (const { end, onEnd } of agentsServerConstructors) end.unsubscribe(onEnd)
+  agentsFunctionToolEndChannel.unsubscribe(onAgentsFunctionTool)
 
   isEnabled = false
 }
@@ -59,6 +94,75 @@ function onListToolsResult (ctx) {
 }
 
 /**
+ * Returns the transport values of an MCP server of `@openai/agents`, as it passes them to the MCP SDK
+ * transport. It splits a full command at each space, as `@openai/agents` does.
+ *
+ * @param {string} type
+ * @param {AgentsServerOptions} options
+ * @returns {TransportInfo}
+ */
+function describeAgentsTransport (type, options) {
+  if (type !== 'stdio') return { type, url: options.url }
+
+  if (typeof options.fullCommand === 'string') {
+    const [command, ...args] = options.fullCommand.split(' ')
+    return { type, command, args }
+  }
+  return { type, command: options.command, args: options.args }
+}
+
+/**
+ * Keeps the server of a new MCP server object of `@openai/agents`, with the name that the application
+ * configured. Without a name, `@openai/agents` makes one from the command or the URL, which is not sent.
+ *
+ * @param {string} type
+ * @param {ConstructorContext} ctx
+ */
+function onAgentsServer (type, ctx) {
+  // A constructor that throws makes no server object.
+  if (ctx.error) return
+
+  try {
+    const options = /** @type {AgentsServerOptions} */ (ctx.arguments[0])
+    const server = createClientServer(describeAgentsTransport(type, options), options.name)
+    if (server) serversByAgentsServer.set(/** @type {object} */ (ctx.self), server)
+  } catch (error) {
+    log.debug('AIGuard: unable to read the MCP server of @openai/agents: %s', error?.message)
+  }
+}
+
+/**
+ * Records the schema of the function tool that `@openai/agents` made from a listed MCP tool, so that
+ * the OpenAI integration links the function tool to the server of the tool.
+ *
+ * @param {{ arguments: unknown[], result?: { parameters?: unknown } }} ctx The context of mcpToFunctionTool.
+ */
+function onAgentsFunctionTool (ctx) {
+  try {
+    const [mcpTool, agentsServer] = /** @type {[{ name?: unknown }|undefined, object|undefined]} */ (ctx.arguments)
+    const server = agentsServer && serversByAgentsServer.get(agentsServer)
+    recordToolSchema(server, ctx.result?.parameters, mcpTool?.name)
+  } catch (error) {
+    log.debug('AIGuard: unable to record the MCP tool of @openai/agents: %s', error?.message)
+  }
+}
+
+/**
+ * Records the schema object of one MCP tool, so that a model request can link a function tool with
+ * this parameters object to the MCP server.
+ *
+ * @param {ClientServer|undefined} server
+ * @param {unknown} schema
+ * @param {unknown} originalName The original MCP tool name.
+ */
+function recordToolSchema (server, schema, originalName) {
+  if (!server || schema === null || typeof schema !== 'object' || typeof originalName !== 'string') return
+
+  toolsBySchema.set(schema, { server, originalName })
+  hasRecordedTools = true
+}
+
+/**
  * Records the input schema of each listed tool, so that a model request can link a function tool
  * to its MCP server by schema identity.
  *
@@ -68,25 +172,20 @@ function onListToolsResult (ctx) {
 function recordListedTools (server, tools) {
   if (!server || !Array.isArray(tools)) return
 
-  for (const tool of tools) {
-    const schema = tool?.inputSchema
-    if (schema === null || typeof schema !== 'object' || typeof tool.name !== 'string') continue
-
-    toolsBySchema.set(schema, { server, originalName: tool.name })
-    hasListedTools = true
-  }
+  for (const tool of tools) recordToolSchema(server, tool?.inputSchema, tool?.name)
 }
 
 /**
- * Links the function tools of one model request to the MCP tools that a client listed. A function
- * tool links only when its parameters object is the listed input schema, never by its name alone.
+ * Links the function tools of one model request to recorded MCP tools. A function tool links only when
+ * its parameters object is a recorded tool schema, never by its name alone: the input schema that a client
+ * listed, or the schema that `@openai/agents` built from it.
  *
  * @param {unknown} requestTools
  * @param {(tool: object) => { name?: unknown, parameters?: unknown }|undefined} getFunction
  * @returns {McpToolLink|undefined} undefined when no tool links.
  */
 function linkMcpTools (requestTools, getFunction) {
-  if (!hasListedTools || !Array.isArray(requestTools)) return
+  if (!hasRecordedTools || !Array.isArray(requestTools)) return
 
   /** @type {McpToolLink|undefined} */
   let tools
