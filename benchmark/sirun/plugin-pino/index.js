@@ -21,14 +21,8 @@ const traceId = {
   DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED: true,
 }
 const config = {
-  // Benchmark CI runs this fixture against the baseline propagator too.
-  service,
   resource: { DD_SERVICE: service, DD_VERSION: version, DD_ENV: env },
-  version,
-  env,
   traceId,
-  traceId128BitGenerationEnabled: traceId.DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED,
-  traceId128BitLoggingEnabled: traceId.DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED,
 }
 const propagator = new LogPropagator(config)
 
