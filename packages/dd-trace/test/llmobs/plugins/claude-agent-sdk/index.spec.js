@@ -2,6 +2,8 @@
 
 const assert = require('node:assert')
 const { createRequire } = require('node:module')
+
+const { tracingChannel } = require('dc-polyfill')
 const semifies = require('semifies')
 const { withVersions } = require('../../../setup/mocha')
 const {
@@ -39,6 +41,73 @@ describe('Plugin', () => {
         `@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}/claude`
       )
     })
+
+    for (const replayFormat of [undefined, 'strings', 'text blocks']) {
+      const replayUserMessages = replayFormat !== undefined
+      const name = replayUserMessages
+        ? `preserves replayed ${replayFormat} on a follow-up`
+        : 'omits unattributed follow-up input'
+
+      it(name, async () => {
+        const queryChannel = tracingChannel('orchestrion:@anthropic-ai/claude-agent-sdk:query')
+        const inputs = ['first prompt', 'second prompt'].map(text => ({
+          type: 'user',
+          parent_tool_use_id: null,
+          message: { role: 'user', content: replayFormat === 'strings' ? text : [{ type: 'text', text }] },
+        }))
+        const prompt = {
+          async * [Symbol.asyncIterator] () {
+            yield * inputs
+          },
+        }
+        const options = replayUserMessages
+          ? { includePartialMessages: true, extraArgs: { 'replay-user-messages': null } }
+          : {}
+        const ctx = { arguments: [{ prompt, options }] }
+        const stream = queryChannel.traceSync(() => ({
+          async * [Symbol.asyncIterator] () {
+            yield { type: 'system', subtype: 'init', session_id: 'session' }
+            for (const [index, text] of ['first answer', 'second answer'].entries()) {
+              if (replayUserMessages) {
+                yield { ...inputs[index], isReplay: true }
+              }
+              yield {
+                type: 'assistant',
+                parent_tool_use_id: null,
+                message: { id: text, model: 'claude-sonnet-4-6', content: [{ type: 'text', text }] },
+              }
+              if (replayUserMessages) {
+                yield { type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_stop' } }
+              }
+              yield { type: 'result', subtype: 'success', result: text }
+            }
+          },
+        }), ctx)
+
+        const [{ hooks: [onPrompt] }] = ctx.arguments[0].options.hooks.UserPromptSubmit
+        for await (const { message: { content } } of prompt) {
+          await onPrompt({ prompt: typeof content === 'string' ? content : content[0].text, session_id: 'session' })
+        }
+        for await (const message of stream) {
+          assert.ok(message.type)
+        }
+
+        const { llmobsSpans } = await getEvents(5)
+        const llms = llmobsSpans.filter(span => span.meta['span.kind'] === 'llm')
+        assert.strictEqual(llms.length, 2)
+        const first = llms.find(span => span.meta.output.messages[0].content === 'first answer')
+        const second = llms.find(span => span.meta.output.messages[0].content === 'second answer')
+        const firstPrompt = { role: 'user', content: 'first prompt' }
+        if (replayFormat === 'strings') {
+          assert.deepStrictEqual(first?.meta.input.messages, [firstPrompt])
+        } else {
+          assert.deepStrictEqual(first?.meta.input.messages[0], firstPrompt)
+        }
+        assert.ok(second)
+        const expected = replayUserMessages ? { role: 'user', content: 'second prompt' } : undefined
+        assert.deepStrictEqual(second.meta.input.messages?.at(-1), expected)
+      })
+    }
 
     it('instruments a full agentic call with subagents', async function () {
       this.timeout(15000)

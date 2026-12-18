@@ -202,7 +202,9 @@ class LlmLlmObsPlugin extends LLMObsPlugin {
     const { chunks, llmStartIdx, llmEndIdx, parentToolUseId, initialPrompt, systemPrompt, usage } = ctx
 
     if (chunks) {
-      const inputMessages = this.#buildInputMessages(chunks, llmStartIdx, parentToolUseId, initialPrompt, systemPrompt)
+      const inputMessages = ctx.llmInputIncomplete
+        ? undefined
+        : this.#buildInputMessages(chunks, llmStartIdx, parentToolUseId, initialPrompt, systemPrompt)
       const outputMessages = buildOutputMessages(chunks, llmStartIdx, llmEndIdx)
       this._tagger.tagLLMIO(span, inputMessages, outputMessages)
     }
@@ -227,6 +229,7 @@ class LlmLlmObsPlugin extends LLMObsPlugin {
     }
     if (initialPrompt) messages.push({ role: 'user', content: initialPrompt })
     const seenIds = new Set()
+    let sawUserReplay = false
 
     for (let i = 0; i < llmStartIdx; i++) {
       const c = chunks[i]
@@ -257,6 +260,14 @@ class LlmLlmObsPlugin extends LLMObsPlugin {
       } else if (c.type === 'user') {
         const content = c.message?.content
         if (!content) continue
+        const isFirstReplay = c.isReplay === true && !sawUserReplay
+        sawUserReplay ||= isFirstReplay
+        if (typeof content === 'string') {
+          if (!isFirstReplay || content !== initialPrompt) {
+            messages.push({ role: 'user', content })
+          }
+          continue
+        }
         for (const block of content) {
           if (block.type === 'text') {
             messages.push({ role: 'user', content: block.text ?? '' })
