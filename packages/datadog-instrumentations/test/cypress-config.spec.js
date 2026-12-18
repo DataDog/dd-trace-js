@@ -1762,3 +1762,131 @@ describe('Cypress IPC JSON property context', () => {
     })
   }
 })
+
+describe('Cypress attempt-to-fix failure reconciliation', () => {
+  const createSpan = status => {
+    const tags = status ? { 'test.status': status } : {}
+    return {
+      tags,
+      context: () => ({
+        getTag: key => tags[key],
+        getTags: () => tags,
+        toTraceId: () => '123',
+        toSpanId: () => '456',
+      }),
+      setTag: (key, value) => { tags[key] = value },
+      finish: sinon.spy(),
+    }
+  }
+
+  it('keeps a passing last attempt status when a prior non-hook error mentions hook', async () => {
+    const CypressPlugin = require('../../datadog-plugin-cypress/src/cypress-plugin').constructor
+    const plugin = new CypressPlugin()
+    plugin.isTestManagementTestsEnabled = true
+    plugin.testManagementAttemptToFixRetries = 1
+    const spec = { relative: 'use-hook.cy.js' }
+    const title = ['attempt to fix', 'fails first then passes']
+    const testName = title.join(' ')
+    const suiteSpan = createSpan('pass')
+    plugin.cypressConfig = { isTextTerminal: true }
+    plugin.getTestSuiteSpan = () => suiteSpan
+    plugin.getTestSpan = () => createSpan()
+    plugin.ciVisEvent = () => {}
+    plugin.getTestCodeOwners = () => undefined
+    const tasks = plugin.getTasks()
+    const declaration = { testId: 'r3', testName, testSuite: spec.relative }
+    tasks['dd:testSuiteStart']({ testSuite: spec.relative, testAnnotations: [declaration] })
+
+    const execute = (state, error) => {
+      tasks['dd:beforeEach'](declaration)
+      const span = plugin.activeTestSpan
+      tasks['dd:afterEach']({
+        test: {
+          ...declaration,
+          state,
+          error,
+          isAttemptToFix: true,
+        },
+      })
+      return span
+    }
+
+    const firstAttempt = execute('failed', { message: 'expected hook value to match' })
+    const secondAttempt = execute('passed')
+
+    await plugin.afterSpec(spec, {
+      stats: { tests: 1, passes: 0, failures: 1 },
+      tests: [
+        {
+          title,
+          state: 'failed',
+          displayError: 'AssertionError: expected hook value to match\n    at cypress/e2e/use-hook.cy.js:10:5',
+          attempts: [{ state: 'failed', failedFromHookId: null }],
+        },
+      ],
+    })
+
+    assert.strictEqual(firstAttempt.tags['test.status'], 'fail')
+    assert.strictEqual(secondAttempt.tags['test.status'], 'pass')
+    assert.strictEqual(secondAttempt.tags['test.test_management.attempt_to_fix_passed'], 'false')
+    assert.strictEqual(secondAttempt.tags['test.final_status'], 'fail')
+    assert.strictEqual(suiteSpan.tags['test.status'], 'fail')
+    sinon.assert.calledOnce(firstAttempt.finish)
+    sinon.assert.calledOnce(secondAttempt.finish)
+  })
+
+  it('marks the last attempt failed when Cypress reports a hook failure via failedFromHookId', async () => {
+    const CypressPlugin = require('../../datadog-plugin-cypress/src/cypress-plugin').constructor
+    const plugin = new CypressPlugin()
+    plugin.isTestManagementTestsEnabled = true
+    plugin.testManagementAttemptToFixRetries = 1
+    const spec = { relative: 'after-hook.cy.js' }
+    const title = ['attempt to fix', 'fails in after hook']
+    const testName = title.join(' ')
+    const suiteSpan = createSpan('pass')
+    plugin.cypressConfig = { isTextTerminal: true }
+    plugin.getTestSuiteSpan = () => suiteSpan
+    plugin.getTestSpan = () => createSpan()
+    plugin.ciVisEvent = () => {}
+    plugin.getTestCodeOwners = () => undefined
+    const tasks = plugin.getTasks()
+    const declaration = { testId: 'r3', testName, testSuite: spec.relative }
+    tasks['dd:testSuiteStart']({ testSuite: spec.relative, testAnnotations: [declaration] })
+
+    const execute = state => {
+      tasks['dd:beforeEach'](declaration)
+      const span = plugin.activeTestSpan
+      tasks['dd:afterEach']({
+        test: {
+          ...declaration,
+          state,
+          isAttemptToFix: true,
+        },
+      })
+      return span
+    }
+
+    const firstAttempt = execute('passed')
+    const secondAttempt = execute('passed')
+
+    await plugin.afterSpec(spec, {
+      stats: { tests: 1, passes: 0, failures: 1 },
+      tests: [
+        {
+          title,
+          state: 'failed',
+          displayError: 'Error: boom',
+          attempts: [{ state: 'failed', failedFromHookId: 'h1' }],
+        },
+      ],
+    })
+
+    assert.strictEqual(firstAttempt.tags['test.status'], 'pass')
+    assert.strictEqual(secondAttempt.tags['test.status'], 'fail')
+    assert.strictEqual(secondAttempt.tags['test.test_management.attempt_to_fix_passed'], 'false')
+    assert.strictEqual(secondAttempt.tags['test.final_status'], 'fail')
+    assert.strictEqual(suiteSpan.tags['test.status'], 'fail')
+    sinon.assert.calledOnce(firstAttempt.finish)
+    sinon.assert.calledOnce(secondAttempt.finish)
+  })
+})
