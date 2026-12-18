@@ -91,6 +91,74 @@ describe('scripts/install_plugin_modules.js', function () {
     ])
   })
 
+  it('isolates manifests rewritten by Aerospike preinstalls', function () {
+    if (process.arch === 'arm64') {
+      // Aerospike fixture generation is disabled on ARM64.
+      this.skip()
+    }
+
+    const archives = {}
+    for (const version of ['4.0.0', '5.1.1']) {
+      const fixture = path.join(wrapperDirectory, 'aerospike', version, 'package')
+      fs.mkdirSync(fixture, { recursive: true })
+      fs.writeFileSync(path.join(fixture, 'package.json'), JSON.stringify({
+        name: 'aerospike',
+        version,
+        scripts: { preinstall: 'node install.js' },
+      }) + '\n')
+      fs.writeFileSync(path.join(fixture, 'install.js'), String.raw`
+const fs = require('node:fs')
+const manifest = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+manifest.preinstalled = true
+fs.writeFileSync('package.json', JSON.stringify(manifest) + '\n')
+`)
+      archives[version] = path.join(wrapperDirectory, `aerospike-${version}.tgz`)
+      const packed = spawnSync('tar', ['-czf', archives[version], '-C', path.dirname(fixture), 'package'], {
+        encoding: 'utf8',
+      })
+      assert.strictEqual(packed.status, 0, packed.stderr)
+    }
+
+    const preload = path.join(wrapperDirectory, 'aerospike-override.js')
+    fs.writeFileSync(preload, `
+const fs = require('node:fs/promises')
+const path = require('node:path')
+const writeFile = fs.writeFile
+fs.writeFile = (file, data, ...options) => {
+  if (String(file).endsWith('package.json')) {
+    const manifest = JSON.parse(data)
+    if (manifest.dependencies?.aerospike) {
+      const version = path.basename(path.dirname(file)).startsWith('aerospike@4') ? '4.0.0' : '5.1.1'
+      manifest.dependencies.aerospike = 'file:' + ${JSON.stringify(archives)}[version]
+      data = JSON.stringify(manifest)
+    }
+  }
+  return writeFile(file, data, ...options)
+}
+`)
+
+    const cache = path.join(versionsDir, '.aerospike-cache')
+    try {
+      runInstall('aerospike', undefined, undefined, {
+        NODE_OPTIONS: `--require=${preload}`,
+        PACKAGE_VERSION_RANGE: '>=4.0.0 <5.2.0',
+        BUN_INSTALL_CACHE_DIR: cache,
+      })
+
+      const first = path.join(versionsDir, 'aerospike@4.0.0/node_modules/aerospike/package.json')
+      const second = path.join(versionsDir, 'aerospike@4/node_modules/aerospike/package.json')
+      assert.notStrictEqual(fs.realpathSync(first), fs.realpathSync(second))
+      const original = fs.readFileSync(second, 'utf8')
+      assert.strictEqual(JSON.parse(original).preinstalled, true)
+
+      fs.writeFileSync(first, JSON.stringify({ name: 'aerospike', version: '4.0.0', rewritten: true }) + '\n')
+
+      assert.strictEqual(fs.readFileSync(second, 'utf8'), original)
+    } finally {
+      fs.rmSync(cache, { recursive: true, force: true })
+    }
+  })
+
   it('installs the latest GraphQL executor in each major despite older transitive dependencies', () => {
     runInstall('graphql')
 
