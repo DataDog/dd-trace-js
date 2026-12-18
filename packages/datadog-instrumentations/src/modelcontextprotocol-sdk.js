@@ -480,4 +480,11 @@ for (const build of ['cjs', 'esm']) {
   }
 }
 
-module.exports = { addTraceContextToRequest, callRequestHandler, managedToolResolver, trackManagedToolHandlers }
+module.exports = {
+  addTraceContextToRequest,
+  callRequestHandler,
+  captureTransport,
+  managedToolResolver,
+  trackManagedToolHandlers,
+  wrapClient,
+}
