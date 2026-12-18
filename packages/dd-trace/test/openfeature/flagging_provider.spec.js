@@ -37,6 +37,7 @@ describe('FlaggingProvider', () => {
     }
 
     mockConfig = {
+      getOrigin: sinon.stub().returns('default'),
       resource: { DD_SERVICE: 'test-service', DD_VERSION: '1.0.0', DD_ENV: 'test' },
       agent: { DD_TRACE_AGENT_URL: new URL('http://localhost:8126') },
       logging: {},
