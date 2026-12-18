@@ -53,6 +53,7 @@ const missingPlugins = [
 const missingInstrumentationHooks = [
   'ai',
   'async-mutex',
+  'aws-durable-execution-sdk-js',
   'aws-lambda', // AWS Lambda is activated by the serverless bootstrap rather than a module load
   'azure-cosmos',
   'bullmq',
@@ -209,6 +210,7 @@ describe('Plugin Structure Validation', () => {
 
   it('registers pure Orchestrion integrations only as rewrite targets', () => {
     const names = [
+      '@aws/durable-execution-sdk-js',
       '@azure/cosmos',
       '@langchain/core',
       '@langchain/langgraph',
