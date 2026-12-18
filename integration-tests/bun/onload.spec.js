@@ -17,7 +17,7 @@ describe('Experimental Bun ESM/CJS instrumentation: onLoad', function () {
 
   before(async function () {
     const { stdout } = await exec(runtime, ['-p', 'process.versions.bun'])
-    if (!gte(stdout.trim(), '1.4.6')) {
+    if (!gte(stdout.trim(), '1.5.0')) {
       // Older Bun releases cannot load CommonJS source from onLoad.
       this.skip()
     }

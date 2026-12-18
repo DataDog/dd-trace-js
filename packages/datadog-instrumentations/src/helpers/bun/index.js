@@ -3,9 +3,8 @@
 const satisfies = require('../../../../../vendor/dist/semifies')
 const state = require('./state')
 
-// Bun 1.4.6 fixes returning CommonJS source and falling through on undefined (oven-sh/bun#44833).
-// 1.4.5 does not include the fix; until 1.4.6 is released, only its canary builds do.
-const SUPPORTED_BUN_RANGE = '>=1.4.6'
+// Bun 1.5.0 includes the onLoad fixes for CommonJS source and undefined fallthrough (oven-sh/bun#44833).
+const SUPPORTED_BUN_RANGE = '>=1.5.0'
 
 let isRequested = false
 
