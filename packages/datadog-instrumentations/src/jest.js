@@ -167,6 +167,7 @@ const originalHookFns = new WeakMap()
 const concurrentHookContextQueues = new WeakMap()
 const concurrentHookFns = new WeakMap()
 const efdRetryMetadataByTest = new WeakMap()
+const attemptToFixRetryMetadataByTest = new WeakMap()
 const removedRetryTests = new WeakSet()
 const retriedTestsToNumAttempts = new Map()
 const efdTestStatuses = new Map()
@@ -215,6 +216,8 @@ const handledJestEvents = new WeakSet()
  * @typedef {object} ConcurrentTestOptions
  * @property {(...args: unknown[]) => unknown} [concurrentTest]
  * @property {unknown} [concurrentTestThisArg]
+ * @property {EfdRetryGate[]} [attemptToFixRetryGates]
+ * @property {number} [attemptToFixRetryIndex]
  * @property {EfdRetryGate[]} [efdRetryGates]
  * @property {boolean} [isAttemptToFixRetry]
  * @property {boolean} [isEfdRetry]
@@ -228,6 +231,7 @@ const handledJestEvents = new WeakSet()
 /**
  * @typedef {object} JestRetryOptions
  * @property {object} [concurrentTestState]
+ * @property {EfdRetryGate[]} [attemptToFixRetryGates]
  * @property {EfdRetryGate[]} [efdRetryGates]
  * @property {object} jestEvent
  * @property {object} state
@@ -688,6 +692,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
 
   return class DatadogEnvironment extends BaseEnvironment {
     #activeDetachedEfdRetries
+    #attemptToFixRetryGatesByName
     #boundTestEach = new WeakSet()
     #describeRetryAttempts
     #detachedEfdRetryConcurrency
@@ -1113,6 +1118,8 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         isEfdRetry: options?.isEfdRetry === true,
         efdRetryGates: options?.efdRetryGates,
         efdRetryIndex: options?.efdRetryIndex,
+        attemptToFixRetryGates: options?.attemptToFixRetryGates,
+        attemptToFixRetryIndex: options?.attemptToFixRetryIndex,
         ...policy,
         isAttemptToFixRetry: options?.isAttemptToFixRetry === true,
         isJestRetry: false,
@@ -1214,8 +1221,9 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
     /**
      * @param {object} concurrentTestState
      * @param {number|undefined} startedAt
+     * @param {boolean} [passed]
      */
-    completePre30ConcurrentTest (concurrentTestState, startedAt) {
+    completePre30ConcurrentTest (concurrentTestState, startedAt, passed = false) {
       if (!concurrentTestState.trackEfdCompletion) return
 
       concurrentTestState.trackEfdCompletion = false
@@ -1223,6 +1231,9 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       if (startedAt !== undefined) {
         ctx.efdDurationMs = performance.now() - startedAt
         this.determineEfdRetries(ctx.name, ctx.efdDurationMs)
+      }
+      if (ctx.isAttemptToFix && !ctx.isAttemptToFixRetry) {
+        this.resolveAttemptToFixRetryGates(ctx.name, 0, passed)
       }
       this.#pendingPre30ConcurrentTests--
       this.drainDetachedEfdRetries()
@@ -1236,13 +1247,20 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      */
     trackPre30ConcurrentTest (concurrentTestState, result, startedAt) {
       if (typeof result?.then !== 'function') {
-        this.completePre30ConcurrentTest(concurrentTestState, startedAt)
+        this.completePre30ConcurrentTest(concurrentTestState, startedAt, true)
         return result
       }
 
-      return Promise.resolve(result).finally(() => {
-        this.completePre30ConcurrentTest(concurrentTestState, startedAt)
-      })
+      return Promise.resolve(result).then(
+        value => {
+          this.completePre30ConcurrentTest(concurrentTestState, startedAt, true)
+          return value
+        },
+        error => {
+          this.completePre30ConcurrentTest(concurrentTestState, startedAt, false)
+          throw error
+        }
+      )
     }
 
     /**
@@ -1353,6 +1371,10 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      */
     finishDetachedEfdRetry (retry) {
       this.#activeDetachedEfdRetries--
+      if (retry.ctx.isAttemptToFixRetry && retry.ctx.attemptToFixRetryGates) {
+        const passed = retry.ctx.detachedEfdRetryError === undefined
+        this.resolveAttemptToFixRetryGates(retry.ctx.name, retry.ctx.attemptToFixRetryIndex, passed)
+      }
       retry.resolve()
       this.drainDetachedEfdRetries()
     }
@@ -1417,7 +1439,8 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         return result
       }
 
-      const retryGate = ctx.efdRetryGates?.[ctx.efdRetryIndex - 1]
+      const retryGate = ctx.efdRetryGates?.[ctx.efdRetryIndex - 1] ??
+        ctx.attemptToFixRetryGates?.[ctx.attemptToFixRetryIndex - 1]
       if (retryGate && !hasConcurrentTestsStartEvent) {
         ctx.detachedEfdRetryPromise = this.enqueueDetachedEfdRetry(retryGate, ctx, runTestInContext)
         return
@@ -1436,7 +1459,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       try {
         result = runTestInContext()
       } catch (error) {
-        this.completePre30ConcurrentTest(concurrentTestState, startedAt)
+        this.completePre30ConcurrentTest(concurrentTestState, startedAt, false)
         throw error
       }
       return this.trackPre30ConcurrentTest(concurrentTestState, result, startedAt)
@@ -1708,6 +1731,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      * @param {JestRetryOptions} options
      */
     retryTest ({
+      attemptToFixRetryGates,
       concurrentTestState: registeredConcurrentTestState,
       efdRetryGates,
       jestEvent,
@@ -1721,7 +1745,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       const isEfdRetry = retryType === 'Impacted tests' || retryType === 'Early flake detection'
       const concurrentTestState = registeredConcurrentTestState || this.concurrentTestStates.get(fn)
       let originalTest
-      if (isEfdRetry && !efdRetryGates) {
+      if ((isEfdRetry && !efdRetryGates) || (isAttemptToFixRetry && !attemptToFixRetryGates)) {
         originalTest = getTestEntries(state.currentDescribeBlock)?.at(-1)
         if (originalTest?.fn !== fn) {
           log.error('%s could not retain its original Jest test', retryType)
@@ -1746,10 +1770,12 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
             undefined,
             concurrentTestState.state,
             {
+              attemptToFixRetryGates,
+              attemptToFixRetryIndex: isAttemptToFixRetry ? retryIndex : undefined,
               concurrentTest: concurrentTestState.concurrentTest,
               concurrentTestThisArg: concurrentTestState.concurrentTestThisArg,
               efdRetryGates,
-              efdRetryIndex: retryIndex,
+              efdRetryIndex: isEfdRetry ? retryIndex : undefined,
               isAttemptToFixRetry,
               isEfdRetry,
               isModified: isModified ?? concurrentTestState.ctx.isModified,
@@ -1769,17 +1795,24 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
           continue
         }
 
-        if (isEfdRetry) {
+        if (isEfdRetry || isAttemptToFixRetry) {
           const retryTest = testEntries?.length === initialTestCount + 1 ? testEntries.at(-1) : undefined
           if (retryTest?.fn !== retryFn) {
             log.error('%s could not retain its pre-registered Jest retry', retryType)
             continue
           }
-          efdRetryMetadataByTest.set(retryTest, {
-            isModified: Boolean(isModified),
-            originalTest,
-            retryIndex,
-          })
+          if (isEfdRetry) {
+            efdRetryMetadataByTest.set(retryTest, {
+              isModified: Boolean(isModified),
+              originalTest,
+              retryIndex,
+            })
+          } else {
+            attemptToFixRetryMetadataByTest.set(retryTest, {
+              originalTest,
+              retryIndex,
+            })
+          }
         }
         registeredRetryCount++
       }
@@ -1829,23 +1862,25 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         }
       }
       this.#efdRetryGatesByName?.delete(retryOptions.testFullName)
+      this.#attemptToFixRetryGatesByName?.delete(retryOptions.testFullName)
       log.error('%s did not register every retry', retryOptions.retryType)
       return false
     }
 
     /**
-     * Drops the pre-registered EFD retries that exceed the retry count Jest may still run.
+     * Drops pre-registered retries exceeding the retry count Jest may still run.
      *
      * @param {string} testName
-     * @param {object} executedTest The Jest test node that selected the retry count.
+     * @param {object} executedTest The Jest test node whose retries are being trimmed.
+     * @param {WeakMap<object, { originalTest?: object }>} retryMetadataByTest
      * @param {number} [retryCount] Retries to keep. Every retry is dropped when omitted.
      */
-    discardEfdRetries (testName, executedTest, retryCount = 0) {
+    discardManagedRetries (testName, executedTest, retryMetadataByTest, retryCount = 0) {
       const siblings = getTestEntries(executedTest.parent)
       const executedTestIndex = siblings ? siblings.indexOf(executedTest) : -1
       if (executedTestIndex === -1) return 0
 
-      const originalTest = efdRetryMetadataByTest.get(executedTest)?.originalTest ?? executedTest
+      const originalTest = retryMetadataByTest.get(executedTest)?.originalTest ?? executedTest
 
       // Circus iterates children live, so only entries after the test that just ran may move.
       // Whichever pre-registered slot runs first is the original execution; the next retryCount
@@ -1854,7 +1889,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       let writeIndex = executedTestIndex + 1
       for (let readIndex = writeIndex; readIndex < siblings.length; readIndex++) {
         const sibling = siblings[readIndex]
-        const siblingOriginalTest = efdRetryMetadataByTest.get(sibling)?.originalTest
+        const siblingOriginalTest = retryMetadataByTest.get(sibling)?.originalTest
         if (sibling === originalTest || siblingOriginalTest === originalTest) {
           if (runnableRetryCount >= retryCount) {
             removedRetryTests.add(sibling)
@@ -1884,6 +1919,47 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
     }
 
     /**
+     * Drops the pre-registered EFD retries that exceed the retry count Jest may still run.
+     *
+     * @param {string} testName
+     * @param {object} executedTest The Jest test node that selected the retry count.
+     * @param {number} [retryCount] Retries to keep. Every retry is dropped when omitted.
+     */
+    discardEfdRetries (testName, executedTest, retryCount = 0) {
+      return this.discardManagedRetries(testName, executedTest, efdRetryMetadataByTest, retryCount)
+    }
+
+    /**
+     * Drops remaining pre-registered Attempt to Fix retries after a failed or skipped execution.
+     *
+     * @param {string} testName
+     * @param {object} executedTest
+     */
+    discardAttemptToFixRetries (testName, executedTest) {
+      return this.discardManagedRetries(testName, executedTest, attemptToFixRetryMetadataByTest, 0)
+    }
+
+    /**
+     * Releases the next concurrent Attempt to Fix retry on pass, or cancels all remaining retries on failure.
+     *
+     * @param {string} testName
+     * @param {number} attemptIndex 0-based index of the execution that just completed.
+     * @param {boolean} passed
+     */
+    resolveAttemptToFixRetryGates (testName, attemptIndex, passed) {
+      const retryGates = this.#attemptToFixRetryGatesByName?.get(testName)
+      if (!retryGates) return
+
+      if (passed) {
+        retryGates[attemptIndex]?.resolve(true)
+        return
+      }
+      for (let gateIndex = attemptIndex; gateIndex < retryGates.length; gateIndex++) {
+        retryGates[gateIndex].resolve(false)
+      }
+    }
+
+    /**
      * @param {object} describeBlock
      * @param {boolean} hasFocusedTests
      * @param {RegExp|undefined} testNamePattern
@@ -1901,6 +1977,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
           child.type !== 'test' ||
           !child.concurrent ||
           efdRetryMetadataByTest.has(child) ||
+          attemptToFixRetryMetadataByTest.has(child) ||
           isJestTestSkipped(child, hasFocusedTests, testNamePattern)
         ) {
           continue
@@ -1937,17 +2014,24 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
      * @param {object[]} tests
      */
     orderConcurrentEfdRetries (tests) {
-      if (!this.#efdRetryGatesByName) return
+      if (!this.#efdRetryGatesByName && !this.#attemptToFixRetryGatesByName) return
 
       const retryTests = []
       let originalTestIndex = 0
       for (const test of tests) {
-        if (efdRetryMetadataByTest.has(test)) {
+        if (efdRetryMetadataByTest.has(test) || attemptToFixRetryMetadataByTest.has(test)) {
           retryTests.push(test)
         } else {
           tests[originalTestIndex++] = test
         }
       }
+      retryTests.sort((a, b) => {
+        const aIndex = attemptToFixRetryMetadataByTest.get(a)?.retryIndex ??
+          efdRetryMetadataByTest.get(a)?.retryIndex ?? 0
+        const bIndex = attemptToFixRetryMetadataByTest.get(b)?.retryIndex ??
+          efdRetryMetadataByTest.get(b)?.retryIndex ?? 0
+        return aIndex - bIndex
+      })
       for (const retryTest of retryTests) {
         tests[originalTestIndex++] = retryTest
       }
@@ -2027,7 +2111,15 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       if (isAttemptToFix && !isSkipped) {
         retriedTestsToNumAttempts.set(testFullName, 0)
         testsToBeRetried.add(testFullName)
+        const attemptToFixRetryGates = concurrentTestState
+          ? this.createEfdRetryGates(testManagementAttemptToFixRetries)
+          : undefined
+        if (attemptToFixRetryGates) {
+          this.#attemptToFixRetryGatesByName ??= new Map()
+          this.#attemptToFixRetryGatesByName.set(testFullName, attemptToFixRetryGates)
+        }
         const retriesRegistered = this.registerRetryTests({
+          attemptToFixRetryGates,
           concurrentTestState,
           jestEvent: event,
           state,
@@ -2127,7 +2219,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         event.name === 'run_describe_start' &&
         !hasConcurrentTestsStartEvent &&
         !event.describeBlock.parent &&
-        this.#efdRetryGatesByName?.size > 0
+        (this.#efdRetryGatesByName?.size > 0 || this.#attemptToFixRetryGatesByName?.size > 0)
       ) {
         this.preparePre30ConcurrentTests(event.describeBlock, state)
       }
@@ -2177,8 +2269,9 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         } else if (event.test.concurrent) {
           concurrentCtx = this.getNextConcurrentTestContext(testName)
         }
-        if (hasConcurrentTestsStartEvent && concurrentCtx?.efdRetryGates) {
-          const retryGate = concurrentCtx.efdRetryGates[concurrentCtx.efdRetryIndex - 1]
+        if (hasConcurrentTestsStartEvent && (concurrentCtx?.efdRetryGates || concurrentCtx?.attemptToFixRetryGates)) {
+          const retryGate = concurrentCtx.efdRetryGates?.[concurrentCtx.efdRetryIndex - 1] ??
+            concurrentCtx.attemptToFixRetryGates?.[concurrentCtx.attemptToFixRetryIndex - 1]
           const shouldRun = await retryGate.promise
           if (!shouldRun) {
             concurrentCtx.isDiscardedEfdRetry = true
@@ -2375,7 +2468,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
       if (event.name === 'test_done') {
         const retryCtx = testContexts.get(event.test)
         if (!hasConcurrentTestsStartEvent && retryCtx?.concurrentTestState) {
-          this.completePre30ConcurrentTest(retryCtx.concurrentTestState)
+          this.completePre30ConcurrentTest(retryCtx.concurrentTestState, undefined, !(event.test.errors?.length))
         }
         if (retryCtx?.detachedEfdRetryPromise) {
           await retryCtx.detachedEfdRetryPromise
@@ -2420,10 +2513,14 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
               attemptToFixRetriedTestsStatuses.set(testName, [status])
             }
             const testStatuses = attemptToFixRetriedTestsStatuses.get(testName)
-            // Check if this is the last attempt to fix.
-            // If it is, we'll set the failedAllTests flag to true if all the tests failed
-            // If all tests passed, we'll set the attemptToFixPassed flag to true
-            if (testStatuses.length === testManagementAttemptToFixRetries + 1) {
+            const isAttemptToFixStopped = status === 'fail'
+            if (this.#attemptToFixRetryGatesByName?.has(testName)) {
+              this.resolveAttemptToFixRetryGates(testName, testStatuses.length - 1, status === 'pass')
+            } else if (isAttemptToFixStopped) {
+              this.discardAttemptToFixRetries(testName, event.test)
+            }
+            // Check if this is the last attempt to fix (stopped on failure or budget exhausted).
+            if (isAttemptToFixStopped || testStatuses.length === testManagementAttemptToFixRetries + 1) {
               if (testStatuses.includes('fail')) {
                 attemptToFixFailed = true
               }
@@ -2674,13 +2771,15 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         attemptToFixRetriedTestsStatuses.clear()
         testsToBeRetried.clear()
         this.#efdRetryGatesByName = undefined
+        this.#attemptToFixRetryGatesByName = undefined
         this.#detachedEfdRetryQueue = undefined
         testSuiteDatadogEnvironments.delete(this.testSuiteAbsolutePath)
       } else if (event.name === 'test_skip' || event.name === 'test_todo') {
         const testName = getJestTestName(event.test)
-        const retryGates = this.#efdRetryGatesByName?.get(testName)
+        const retryGates = this.#efdRetryGatesByName?.get(testName) ??
+          this.#attemptToFixRetryGatesByName?.get(testName)
         if (retryGates) {
-          if (efdRetryMetadataByTest.has(event.test)) {
+          if (efdRetryMetadataByTest.has(event.test) || attemptToFixRetryMetadataByTest.has(event.test)) {
             this.#discardedEfdRetryTests ??= new Set()
             this.#discardedEfdRetryTests.add(event.test)
             return
@@ -2690,6 +2789,7 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
           }
         } else {
           this.discardEfdRetries(testName, event.test)
+          this.discardAttemptToFixRetries(testName, event.test)
         }
         const policy = this.getTestPolicy(testName, event.test.fn)
         testSkippedCh.publish({
@@ -2745,13 +2845,16 @@ function getWrappedEnvironment (BaseEnvironment, jestVersion) {
         this.isTestManagementTestsEnabled &&
         isAttemptToFix &&
         Number.isFinite(testManagementAttemptToFixRetries)
-      const isFinalAttemptToFixExecution = isAttemptToFixEnabled &&
-        numberOfExecutedRetries >= (testManagementAttemptToFixRetries + 1)
+      const testStatuses = attemptToFixRetriedTestsStatuses.get(testName)
+      const executedAttempts = testStatuses?.length ?? numberOfExecutedRetries
+      const isFinalAttemptToFixExecution = isAttemptToFixEnabled && (
+        Boolean(testStatuses?.includes('fail')) ||
+        executedAttempts >= (testManagementAttemptToFixRetries + 1)
+      )
 
       let finalStatus
       if (isAttemptToFixEnabled && isFinalAttemptToFixExecution) {
         // For Attempt to Fix: 'pass' only if ALL attempts passed, 'fail' if ANY failed
-        const testStatuses = attemptToFixRetriedTestsStatuses.get(testName)
         finalStatus = testStatuses && testStatuses.every(status => status === 'pass') ? 'pass' : 'fail'
       }
 

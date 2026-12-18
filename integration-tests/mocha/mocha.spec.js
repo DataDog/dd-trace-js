@@ -1450,7 +1450,7 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
         )
         assert.deepStrictEqual(
           testEvents.map(event => event.content.meta[TEST_STATUS]),
-          ['fail', 'pass', 'fail', 'pass']
+          ['fail', 'fail', 'pass']
         )
       },
       { hardTimeout: 20_000 }
@@ -1458,7 +1458,7 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
 
     const [[exitCode]] = await Promise.all([once(childProcess, 'exit'), eventsPromise])
     assert.strictEqual(exitCode, 0, testOutput)
-    assert.strictEqual((testOutput.match(/MOCHA REUSABLE TEST EXECUTED/g) || []).length, 4)
+    assert.strictEqual((testOutput.match(/MOCHA REUSABLE TEST EXECUTED/g) || []).length, 3)
   })
 
   it('can run tests and report tests with the APM protocol (old agents)', (done) => {

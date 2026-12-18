@@ -328,7 +328,14 @@ moduleTypes.forEach(({
               )
 
               if (isAttemptToFix) {
-                assert.strictEqual(attemptToFixTests.length, attemptToFixRetries + 1)
+                const expectedExecutionCount = expectedStatuses
+                  ? expectedStatuses.length
+                  : shouldAlwaysPass
+                    ? attemptToFixRetries + 1
+                    : shouldFailSometimes
+                      ? 2
+                      : 1
+                assert.strictEqual(attemptToFixTests.length, expectedExecutionCount)
               } else {
                 assert.strictEqual(attemptToFixTests.length, 1)
               }
@@ -373,7 +380,7 @@ moduleTypes.forEach(({
                   assert.strictEqual(test.meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atf)
                 }
                 if (isLastAttempt) {
-                  if (shouldFailSometimes || shouldFailFirst) {
+                  if (shouldFailSometimes) {
                     assert.ok(!(TEST_HAS_FAILED_ALL_RETRIES in test.meta))
                     assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
                     assert.strictEqual(test.meta[TEST_FINAL_STATUS], 'fail')
@@ -520,7 +527,7 @@ moduleTypes.forEach(({
           await runAttemptToFixTest({ isAttemptToFix: true, shouldFailSometimes: true })
         })
 
-        it('fails the run when an attempt to fix test fails first and passes on the last attempt', async () => {
+        it('stops retrying and fails the run when an attempt to fix test fails first', async () => {
           receiver.setSettings({
             test_management: { enabled: true, attempt_to_fix_retries: MINIMUM_ATTEMPT_TO_FIX_RETRIES },
           })
@@ -528,11 +535,11 @@ moduleTypes.forEach(({
           await runAttemptToFixTest({
             isAttemptToFix: true,
             shouldFailFirst: true,
-            expectedStatuses: ['fail', 'pass'],
+            expectedStatuses: ['fail'],
           })
         })
 
-        it('fails the run when an attempt to fix test fails on a retry and passes on the last attempt', async () => {
+        it('stops retrying and fails the run when an attempt to fix test fails on a retry', async () => {
           receiver.setSettings({
             test_management: { enabled: true, attempt_to_fix_retries: 2 },
           })
@@ -541,7 +548,7 @@ moduleTypes.forEach(({
             isAttemptToFix: true,
             shouldFailSometimes: true,
             attemptToFixRetries: 2,
-            expectedStatuses: ['pass', 'fail', 'pass'],
+            expectedStatuses: ['pass', 'fail'],
           })
         })
 
