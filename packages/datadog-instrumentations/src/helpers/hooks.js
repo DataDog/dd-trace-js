@@ -1,7 +1,6 @@
 'use strict'
 
 module.exports = {
-  '@elevenlabs/elevenlabs-js': () => require('../elevenlabs'),
   // Only list unprefixed node modules. They will automatically be instrumented as prefixed and unprefixed.
   child_process: () => require('../child_process'),
   crypto: () => require('../crypto'),
@@ -16,7 +15,6 @@ module.exports = {
   vm: () => require('../vm'),
   zlib: () => require('../zlib'),
   // Non Node.js modules
-  '@anthropic-ai/claude-agent-sdk': { esmFirst: true, fn: () => require('../claude-agent-sdk') },
   '@anthropic-ai/sdk': { esmFirst: true, fn: () => require('../anthropic') },
   '@apollo/server': () => require('../apollo-server'),
   '@apollo/gateway': () => require('../apollo'),
