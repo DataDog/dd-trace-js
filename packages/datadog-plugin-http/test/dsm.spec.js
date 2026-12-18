@@ -9,6 +9,7 @@ const { afterEach, beforeEach, describe, it } = require('mocha')
 const sinon = require('sinon')
 
 const { storage } = require('../../datadog-core')
+const { getDataStreamsContext } = require('../../dd-trace/src/datastreams/context')
 const { DsmPathwayCodec } = require('../../dd-trace/src/datastreams/pathway')
 const { DataStreamsProcessor } = require('../../dd-trace/src/datastreams/processor')
 const agent = require('../../dd-trace/test/plugins/agent')
@@ -141,12 +142,23 @@ describe('Plugin', () => {
               res.end()
             })
 
-            await get(port)
+            // The callback passed to http.get runs in the caller's scope.
+            let requestPathway
+            await new Promise((resolve, reject) => {
+              http.get({ host: 'localhost', port }).once('response', res => {
+                requestPathway = getDataStreamsContext()
+                res.once('error', reject)
+                res.once('end', resolve)
+                res.resume()
+              }).once('error', reject)
+            })
 
             const [out] = checkpoints('out', 1)
             assert.deepStrictEqual(out.edgeTags, ['direction:out', 'type:http'])
             assert.strictEqual(hashOf(out.parentHash), '0')
             assert.strictEqual(hashOf(out.hash), JAVA.serviceAHttpOutRoot)
+            assert.strictEqual(hashOf(requestPathway.hash), JAVA.serviceAHttpOutRoot)
+            assert.strictEqual(getDataStreamsContext(), null)
             assert.strictEqual(out.payloadSize, 0)
             assert.strictEqual(hashOf(decodedHeader(downstreamHeaders).hash), JAVA.serviceAHttpOutRoot)
           })
