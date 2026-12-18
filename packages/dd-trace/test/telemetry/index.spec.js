@@ -382,24 +382,31 @@ describe('telemetry', () => {
     sinon.assert.calledOnceWithExactly(onDone)
   })
 
-  it('should wait for both metrics and logs before completing flush callback', () => {
-    let completeMetrics
-    let completeLogs
+  it('should wait for both earlier appClosing sends and new flush sends before completing flush callback', () => {
+    const requestCallbacks = []
+    const requestStub = sinon.stub().callsFake((data, _options, cb) => {
+      requestCallbacks.push({ data: JSON.parse(data), cb })
+    })
+    const sendDataModule = proxyquire('../../src/telemetry/send-data', {
+      '../exporters/common/request': requestStub,
+    })
+    const metricsSend = sinon.stub().callsFake((cfg, app, hostObj) => {
+      sendDataModule.sendData(cfg, app, hostObj, 'generate-metrics', { namespace: 'civisibility', series: [] })
+    })
+    const logsSend = sinon.stub().callsFake((cfg, app, hostObj) => {
+      sendDataModule.sendData(cfg, app, hostObj, 'logs', { logs: [] })
+    })
     const flushTelemetry = proxyquire('../../src/telemetry/telemetry', {
       '../exporters/common/docker': { id () { return 'test docker id' } },
-      './send-data': { sendData: sinon.stub() },
+      './send-data': sendDataModule,
       './metrics': {
         manager: {
-          send: sinon.stub().callsFake((_config, _application, _host, cb) => {
-            completeMetrics = cb
-          }),
+          send: metricsSend,
         },
       },
       './logs': {
         start: sinon.stub(),
-        send: sinon.stub().callsFake((_config, _application, _host, cb) => {
-          completeLogs = cb
-        }),
+        send: logsSend,
       },
     })
 
@@ -411,19 +418,42 @@ describe('telemetry', () => {
       },
       agent: { DD_AGENT_HOST: 'localhost', DD_TRACE_AGENT_PORT: 0 },
       resource: { DD_SERVICE: 'test service', DD_TAGS: { 'runtime-id': '1a2b3c' } },
+      tracing: { DD_TRACE_SPAN_ATTRIBUTE_SCHEMA: 'v0' },
       appsec: { DD_APPSEC_ENABLED: false, DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED: false },
       profiling: { DD_PROFILING_ENABLED: 'false' },
       dynamicInstrumentation: { DD_DYNAMIC_INSTRUMENTATION_ENABLED: false },
     }, { _pluginsByName: {} })
 
+    // Complete startup sends first.
+    for (const entry of requestCallbacks.splice(0)) {
+      entry.cb(null)
+    }
+
+    // Earlier fire-and-forget appClosing() (as in Jest/Playwright before exporter.flush).
+    flushTelemetry.appClosing()
+    const earlierRequests = requestCallbacks.splice(0)
+    assert.ok(earlierRequests.some(({ data }) => data.request_type === 'app-closing'))
+    assert.ok(earlierRequests.some(({ data }) => data.request_type === 'generate-metrics'))
+    assert.ok(earlierRequests.some(({ data }) => data.request_type === 'logs'))
+
     const onDone = sinon.spy()
     flushTelemetry.flush(onDone)
+    const laterRequests = requestCallbacks.splice(0)
+    assert.strictEqual(laterRequests.length, 2)
     sinon.assert.notCalled(onDone)
 
-    completeMetrics()
+    // Even if the later flush requests finish first, onDone waits for earlier appClosing requests.
+    for (const entry of laterRequests) {
+      entry.cb(null)
+    }
     sinon.assert.notCalled(onDone)
 
-    completeLogs()
+    for (let i = 0; i < earlierRequests.length - 1; i++) {
+      earlierRequests[i].cb(null)
+      sinon.assert.notCalled(onDone)
+    }
+
+    earlierRequests.at(-1).cb(null)
     sinon.assert.calledOnceWithExactly(onDone)
   })
 })

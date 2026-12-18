@@ -425,6 +425,8 @@ describe('sendData', () => {
 
   it('skips the agentless backend request when the endpoint URL is invalid', () => {
     request.yields(new Error('agent unreachable'))
+    const cb = sinon.spy()
+    const payload = { foo: 'bar' }
 
     sendDataModule.sendData(
       {
@@ -435,9 +437,131 @@ describe('sendData', () => {
       },
       application,
       host,
-      'req-type'
+      'req-type',
+      payload,
+      cb
     )
 
     assert.strictEqual(request.callCount, 1)
+    sinon.assert.calledOnce(cb)
+    assert.ok(cb.firstCall.args[0] instanceof Error)
+    assert.deepStrictEqual(cb.firstCall.args[1], { payload, reqType: 'req-type' })
+  })
+
+  for (const fallbackError of [null, new Error('intake unavailable')]) {
+    const outcome = fallbackError ? 'fails' : 'succeeds'
+    it(`waits for the agentless fallback request before invoking the callback when fallback ${outcome}`, () => {
+      let completeAgentRequest
+      let completeFallbackRequest
+      request.onFirstCall().callsFake((_data, _options, callback) => {
+        completeAgentRequest = callback
+      })
+      request.onSecondCall().callsFake((_data, _options, callback) => {
+        completeFallbackRequest = callback
+      })
+
+      const cb = sinon.spy()
+      const payload = { foo: 'bar' }
+
+      sendDataModule.sendData(
+        {
+          DD_API_KEY: 'secret-key',
+          isCiVisibility: true,
+          agent: {
+            DD_SITE: 'datadoghq.eu',
+            DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126'),
+          },
+          resource: { DD_TAGS: { 'runtime-id': '123' } },
+          testOptimization: { DD_CIVISIBILITY_AGENTLESS_ENABLED: false },
+          tracing,
+        },
+        application,
+        host,
+        'req-type',
+        payload,
+        cb
+      )
+
+      sinon.assert.calledOnce(request)
+      sinon.assert.notCalled(cb)
+
+      completeAgentRequest(new Error('agent unreachable'))
+      assert.strictEqual(request.callCount, 2)
+      sinon.assert.notCalled(cb)
+
+      completeFallbackRequest(fallbackError)
+      sinon.assert.calledOnceWithExactly(cb, fallbackError, { payload, reqType: 'req-type' })
+    })
+  }
+
+  describe('waitForPendingRequests', () => {
+    it('invokes the callback immediately when no requests are in flight', () => {
+      const onDone = sinon.spy()
+
+      sendDataModule.waitForPendingRequests(onDone)
+
+      sinon.assert.calledOnceWithExactly(onDone)
+    })
+
+    it('waits for in-flight requests and fallbacks without waiting for later requests', () => {
+      const callbacks = []
+      request.callsFake((_data, _options, callback) => {
+        callbacks.push(callback)
+      })
+
+      const config = {
+        DD_API_KEY: 'secret-key',
+        isCiVisibility: true,
+        agent: {
+          DD_SITE: 'datadoghq.eu',
+          DD_TRACE_AGENT_URL: new URL('http://127.0.0.1:8126'),
+        },
+        resource: { DD_TAGS: { 'runtime-id': '123' } },
+        testOptimization: { DD_CIVISIBILITY_AGENTLESS_ENABLED: false },
+        tracing,
+      }
+
+      sendDataModule.sendData(config, application, host, 'generate-metrics')
+      sendDataModule.sendData(config, application, host, 'logs')
+      assert.strictEqual(callbacks.length, 2)
+
+      const onDone = sinon.spy()
+      sendDataModule.waitForPendingRequests(onDone)
+      sinon.assert.notCalled(onDone)
+
+      // A request started after waitForPendingRequests does not block the existing waiter.
+      sendDataModule.sendData(config, application, host, 'app-heartbeat')
+      assert.strictEqual(callbacks.length, 3)
+
+      // First request fails and enters agentless fallback; waiter must stay pending.
+      callbacks[0](new Error('agent unreachable'))
+      assert.strictEqual(callbacks.length, 4)
+      sinon.assert.notCalled(onDone)
+
+      // Second request settles; fallback is still pending.
+      callbacks[1](null)
+      sinon.assert.notCalled(onDone)
+
+      // Fallback settles; waiter completes even while the later heartbeat request is still pending.
+      callbacks[3](null)
+      sinon.assert.calledOnceWithExactly(onDone)
+    })
+
+    it('does not leave a leaked active request when request throws synchronously', () => {
+      request.throws(new Error('sync failure'))
+
+      assert.throws(() => {
+        sendDataModule.sendData(
+          { agent: {}, resource: { DD_TAGS: { 'runtime-id': '123' } }, tracing },
+          application,
+          host,
+          'req-type'
+        )
+      }, { message: 'sync failure' })
+
+      const onDone = sinon.spy()
+      sendDataModule.waitForPendingRequests(onDone)
+      sinon.assert.calledOnceWithExactly(onDone)
+    })
   })
 })

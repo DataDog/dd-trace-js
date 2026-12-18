@@ -73,6 +73,33 @@ const getAgentlessTelemetryUrl = require('./agentless-url')
 let agentTelemetry = true
 let getTestOptimizationAgent
 
+/** @type {Set<Set<() => void>>} */
+const activeRequests = new Set()
+
+/**
+ * Invokes `onDone` once every telemetry request currently in flight has settled.
+ *
+ * @param {() => void} onDone
+ */
+function waitForPendingRequests (onDone) {
+  if (typeof onDone !== 'function') return
+  if (activeRequests.size === 0) {
+    onDone()
+    return
+  }
+
+  let remaining = activeRequests.size
+  const completeOne = () => {
+    if (--remaining === 0) {
+      onDone()
+    }
+  }
+
+  for (const waiters of activeRequests) {
+    waiters.add(completeOne)
+  }
+}
+
 /**
  * @param {import('../config/config-base')} config
  * @param {TelemetryApplication} application
@@ -183,43 +210,85 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
     host,
   })
 
-  request(data, options, (error) => {
-    if (!isAgentlessMode && error && config.DD_API_KEY && config.agent.DD_SITE) {
-      if (agentTelemetry) {
-        log.warn('Agent telemetry failed, started agentless telemetry')
-        agentTelemetry = false
-      }
-      // figure out which data center to send to
-      let backendUrl
+  const requestWaiters = new Set()
+  activeRequests.add(requestWaiters)
+
+  const notifyWaiters = () => {
+    const waiters = [...requestWaiters]
+    requestWaiters.clear()
+    for (const notify of waiters) {
       try {
-        backendUrl = getAgentlessTelemetryUrl(config.agent.DD_SITE)
-      } catch {
-        log.error('Invalid Telemetry URL')
+        notify()
+      } catch (waiterError) {
+        log.error('Error completing telemetry flush waiter', waiterError)
+      }
+    }
+  }
+
+  const finish = (error) => {
+    if (!activeRequests.delete(requestWaiters)) return
+    try {
+      cb(error, { payload, reqType })
+    } finally {
+      notifyWaiters()
+    }
+  }
+
+  try {
+    request(data, options, (error) => {
+      if (!isAgentlessMode && error && config.DD_API_KEY && config.agent.DD_SITE) {
+        if (agentTelemetry) {
+          log.warn('Agent telemetry failed, started agentless telemetry')
+          agentTelemetry = false
+        }
+        // figure out which data center to send to
+        let backendUrl
+        try {
+          backendUrl = getAgentlessTelemetryUrl(config.agent.DD_SITE)
+        } catch (urlError) {
+          log.error('Invalid Telemetry URL')
+          finish(urlError)
+          return
+        }
+        const backendHeader = { ...options.headers, 'DD-API-KEY': config.DD_API_KEY }
+        const backendOptions = {
+          ...options,
+          url: backendUrl,
+          headers: backendHeader,
+          path: '/api/v2/apmtelemetry',
+        }
+        if (isCiVisibility) backendOptions.agent = getTestOptimizationAgent(backendUrl)
+        try {
+          request(data, backendOptions, (fallbackError) => {
+            if (fallbackError) {
+              log.error('Error sending telemetry data', fallbackError)
+            }
+            finish(fallbackError)
+          })
+        } catch (fallbackThrowError) {
+          log.error('Error sending telemetry data', fallbackThrowError)
+          finish(fallbackThrowError)
+        }
         return
       }
-      const backendHeader = { ...options.headers, 'DD-API-KEY': config.DD_API_KEY }
-      const backendOptions = {
-        ...options,
-        url: backendUrl,
-        headers: backendHeader,
-        path: '/api/v2/apmtelemetry',
+
+      if (!isAgentlessMode && !error && !agentTelemetry) {
+        agentTelemetry = true
+        log.info('Started agent telemetry')
       }
-      if (isCiVisibility) backendOptions.agent = getTestOptimizationAgent(backendUrl)
-      request(data, backendOptions, (error) => {
-        if (error) {
-          log.error('Error sending telemetry data', error)
-        }
-      })
-    }
 
-    if (!isAgentlessMode && !error && !agentTelemetry) {
-      agentTelemetry = true
-      log.info('Started agent telemetry')
+      // call the callback function so that we can track the error and payload
+      finish(error)
+    })
+  } catch (requestError) {
+    if (activeRequests.delete(requestWaiters)) {
+      notifyWaiters()
     }
-
-    // call the callback function so that we can track the error and payload
-    cb(error, { payload, reqType })
-  })
+    throw requestError
+  }
 }
 
-module.exports = { sendData }
+module.exports = {
+  sendData,
+  waitForPendingRequests,
+}

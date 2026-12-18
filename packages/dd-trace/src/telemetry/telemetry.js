@@ -9,7 +9,7 @@ const logger = require('../log')
 const processTags = require('../process-tags')
 const dependencies = require('./dependencies')
 const endpoints = require('./endpoints')
-const { sendData } = require('./send-data')
+const { sendData, waitForPendingRequests } = require('./send-data')
 const { manager: metricsManager } = require('./metrics')
 const telemetryLogger = require('./logs')
 const sessionPropagation = require('./session-propagation')
@@ -226,26 +226,16 @@ function flush (onDone) {
     return
   }
 
-  if (!hasCallback) {
-    metricsManager.send(config, application, host)
-    telemetryLogger.send(config, application, host)
-    return
-  }
+  metricsManager.send(config, application, host)
+  telemetryLogger.send(config, application, host)
 
-  let pending = 1
-  let completed = false
-  const completeOne = () => {
-    if (--pending === 0 && !completed) {
-      completed = true
+  if (hasCallback) {
+    if (typeof waitForPendingRequests === 'function') {
+      waitForPendingRequests(onDone)
+    } else {
       onDone()
     }
   }
-
-  pending++
-  metricsManager.send(config, application, host, completeOne)
-  pending++
-  telemetryLogger.send(config, application, host, completeOne)
-  completeOne()
 }
 
 /**
