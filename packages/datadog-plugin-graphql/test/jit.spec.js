@@ -205,9 +205,10 @@ describe('Plugin', () => {
     }
 
     /**
+     * @param {import('graphql').GraphQLFieldResolver<{ value: string }, unknown>} [resolvePetValue]
      * @returns {import('graphql').GraphQLSchema}
      */
-    function buildCoordinateSchema () {
+    function buildCoordinateSchema (resolvePetValue) {
       const Profile = new graphql.GraphQLInterfaceType({
         name: 'Profile',
         fields: {
@@ -233,7 +234,7 @@ describe('Plugin', () => {
         name: 'PetProfile',
         interfaces: [Profile],
         fields: {
-          value: { type: graphql.GraphQLString },
+          value: { type: graphql.GraphQLString, resolve: resolvePetValue },
         },
       })
       const Human = new graphql.GraphQLObjectType({
@@ -1162,9 +1163,13 @@ void generatedResolver
             'Query.results',
           ])
 
+          const results = spans.find(span => span.meta['graphql.field.coordinates'] === 'Query.results')
           for (const name of ['Human', 'Pet']) {
             const profile = spans.find(span => span.meta['graphql.field.coordinates'] === `${name}.profile`)
             const value = spans.find(span => span.meta['graphql.field.coordinates'] === `${name}Profile.value`)
+            assert.strictEqual(profile.meta['graphql.field.path'], 'results.*.profile')
+            assert.strictEqual(value.meta['graphql.field.path'], 'results.*.profile.value')
+            assert.strictEqual(profile.parent_id.toString(), results.span_id.toString())
             assert.strictEqual(value.parent_id.toString(), profile.span_id.toString())
           }
         })
@@ -1174,6 +1179,130 @@ void generatedResolver
             { profile: { value: 'animal' } },
           ],
         })
+      })
+
+      it('reuses abstract handlers while parenting the same concrete child under different types', async () => {
+        const schema = graphql.buildSchema(`
+          interface Item { child: Item, name: String }
+          type A implements Item { child: Item, name: String }
+          type B implements Item { child: Item, name: String }
+          type Query { items: [Item] }
+        `)
+        const compiled = compileQuery(
+          schema,
+          graphql.parse('query SharedChildren { items { child { child { child { name } } } } }'),
+          undefined,
+          { debug: { enabled: true } }
+        )
+        const code = compiled.__DO_NOT_USE_THIS_OR_YOU_WILL_BE_FIRED_compilation
+        // Compilers that hoist handlers need one per concrete type per level, not one per ancestry.
+        const handlers = code.match(/function __resolve[AB](?:\$\d+)?\(/g)
+        if (handlers) assert.strictEqual(handlers.length, 8)
+
+        const child = { __typename: 'B', child: { __typename: 'A', child: { __typename: 'B', name: 'shared' } } }
+        const items = [{ __typename: 'A', child }, { __typename: 'B', child }]
+        const result = await executeWithTrace(() => compiled.query({ items }, {}, {}), /SharedChildren/, traces => {
+          const spans = traces[0].filter(span => span.name === 'graphql.resolve')
+          const root = spans.find(span => span.meta['graphql.field.path'] === 'items')
+          assert.strictEqual(spans.length, 9)
+          for (const type of ['A', 'B']) {
+            let parent = spans.find(span => span.parent_id.toString() === root.span_id.toString() &&
+              span.meta['graphql.field.coordinates'] === `${type}.child`)
+            for (const coordinate of ['B.child', 'A.child', 'B.name']) {
+              const next = spans.find(span => span.parent_id.toString() === parent.span_id.toString())
+              assert.strictEqual(next.meta['graphql.field.coordinates'], coordinate)
+              parent = next
+            }
+            assert.strictEqual(parent.meta['graphql.field.path'], 'items.*.child.child.child.name')
+          }
+        })
+        const expected = { child: { child: { child: { name: 'shared' } } } }
+        assert.deepStrictEqual(result.data, { items: [expected, expected] })
+      })
+
+      it('parents deferred abstract children by alias and both list indexes', async () => {
+        const schema = graphql.buildSchema(`
+          interface Item { children: [Item], child: Item, name: String }
+          type A implements Item { children: [Item], child: Item, name: String }
+          type B implements Item { children: [Item], child: Item, name: String }
+          type Query { items: [Item] }
+        `)
+        for (const type of ['A', 'B']) {
+          schema.getType(type).getFields().child.resolve = async source => source.child
+        }
+        const { query } = compileQuery(schema, graphql.parse(`
+          query DeferredChildren { left: items { ...Tree } right: items { ...Tree } }
+          fragment Tree on Item { children { child { name } } }
+        `))
+        const items = ['A', 'B'].map(type => ({
+          __typename: type,
+          children: ['A', 'B'].map(child => ({ __typename: child, child: { __typename: 'A', name: type + child } })),
+        }))
+        const first = await executeWithTrace(() => query({ items }, {}, {}), /DeferredChildren/)
+        assert.strictEqual(first.errors, undefined)
+        // Reuse the compiled metadata with a different ordering of concrete parents.
+        items.reverse()
+        const result = await executeWithTrace(() => query({ items }, {}, {}), /DeferredChildren/, traces => {
+          const spans = traces[0].filter(span => span.name === 'graphql.resolve')
+          const byId = new Map(spans.map(span => [span.span_id.toString(), span]))
+          const leaves = spans.filter(span => span.meta['graphql.field.coordinates'] === 'A.name')
+          const ancestry = leaves.map(leaf => {
+            const child = byId.get(leaf.parent_id.toString())
+            const children = byId.get(child.parent_id.toString())
+            const root = byId.get(children.parent_id.toString())
+            const alias = root.meta['graphql.field.path']
+            assert.strictEqual(leaf.meta['graphql.field.path'], `${alias}.*.children.*.child.name`)
+            const outer = children.meta['graphql.field.coordinates']
+            return `${alias}/${outer}/${child.meta['graphql.field.coordinates']}`
+          })
+          assert.deepStrictEqual(ancestry.sort(), [
+            'left/A.children/A.child', 'left/A.children/B.child', 'left/B.children/A.child', 'left/B.children/B.child',
+            'right/A.children/A.child', 'right/A.children/B.child',
+            'right/B.children/A.child', 'right/B.children/B.child',
+          ])
+        })
+        assert.strictEqual(result.errors, undefined)
+        assert.deepStrictEqual(result.data.left, result.data.right)
+        assert.deepStrictEqual(result.data.left, [...first.data.left].reverse())
+      })
+
+      it('keeps uncollapsed abstract fields distinct and correctly parented across aliases', async () => {
+        agent.reload('graphql', { collapse: false })
+        try {
+          const { query } = compileQuery(
+            buildCoordinateSchema(source => source.value),
+            graphql.parse(`
+              query AbstractAliases {
+                first: results { ...Profiles }
+                second: results { ...Profiles }
+              }
+              fragment Profiles on Named { profile { value } }
+            `)
+          )
+
+          const result = await executeWithTrace(() => query({}, {}, {}), /AbstractAliases/, traces => {
+            const spans = traces[0].filter(span => span.name === 'graphql.resolve')
+            assert.strictEqual(spans.length, 10)
+            const spansByPath = new Map(spans.map(span => [span.meta['graphql.field.path'], span]))
+            for (const alias of ['first', 'second']) {
+              const results = spansByPath.get(alias)
+              assert.ok(results, `expected ${alias} span`)
+              for (const index of [0, 1]) {
+                const profilePath = `${alias}.${index}.profile`
+                const profile = spansByPath.get(profilePath)
+                const value = spansByPath.get(`${profilePath}.value`)
+                assert.ok(profile, `expected ${profilePath} span`)
+                assert.ok(value, `expected ${profilePath}.value span`)
+                assert.strictEqual(profile.parent_id.toString(), results.span_id.toString())
+                assert.strictEqual(value.parent_id.toString(), profile.span_id.toString())
+              }
+            }
+          })
+          const results = [{ profile: { value: 'person' } }, { profile: { value: 'animal' } }]
+          assert.deepStrictEqual(result.data, { first: results, second: results })
+        } finally {
+          agent.reload('graphql', { variables: ['id', 'name'] })
+        }
       })
 
       it('reuses collapsed explicit resolver fields across list items', async () => {
@@ -2239,12 +2368,15 @@ void generatedResolver
           { debug: { enabled: true } }
         )
         const { query } = compiled
+        // graphql-jit 0.10.2 preserves negative zero when emitting scalar literals.
+        const preservesNegativeZero = semifies(graphqlJit.version(), '>=0.10.2')
+        const ratio = preservesNegativeZero ? -0 : 0
         await assertGeneratedArgumentFactory(
           compiled.__DO_NOT_USE_THIS_OR_YOU_WILL_BE_FIRED_compilation,
           [
             "Object.hasOwn(variableValues, 'text')",
             'const args = {',
-            '"ratio":0',
+            preservesNegativeZero ? '"ratio":-0' : '"ratio":0',
             '"kind":"FAST"',
             "args['tags']['1'] = ddTraceVariable0",
             "args['filter']['name'] = ddTraceVariable0",
@@ -2298,7 +2430,7 @@ void generatedResolver
             fixedText: "it's \\ path\nnext \"quote\"",
             kind: 'FAST',
             nullable: 'nullable-default',
-            ratio: 0,
+            ratio,
             tags: ['a', null],
             text: 'text-default',
           })
@@ -2341,7 +2473,7 @@ void generatedResolver
           fixedText: "it's \\ path\nnext \"quote\"",
           kind: 'FAST',
           nullable: null,
-          ratio: 0,
+          ratio,
           tags: ['a', ''],
           text: '',
         })
@@ -2937,6 +3069,73 @@ void generatedResolver
           emptyString: { value: null },
         })
       })
+    })
+  })
+
+  describe('graphql-jit shared abstract handlers', () => {
+    // Earlier matrix versions inline these handlers and never exercise runtime path binding.
+    useSandbox(["'graphql-jit@0.10.2'", "'graphql'"], false, [], undefined, { useCheckoutTracer: true })
+
+    let query
+    const items = ['A', 'B', 'A'].map(__typename => ({
+      __typename,
+      boxes: ['one', 'two'].map(name => ({ child: { __typename: 'A', name } })),
+    }))
+
+    before(async () => {
+      await agent.load('graphql')
+      const sandboxRequire = createRequire(join(sandboxCwd(), 'package.json'))
+      const graphql = sandboxRequire('graphql')
+      const { compileQuery } = sandboxRequire('graphql-jit')
+      const schema = graphql.buildSchema(`
+        interface Item { boxes: [Box], name: String }
+        type A implements Item { boxes: [Box], name: String }
+        type B implements Item { boxes: [Box], name: String }
+        type Box { child: Item }
+        type Query { items: [Item] }
+      `)
+      schema.getType('Box').getFields().child.resolve = async box => box.child
+      const compiled = compileQuery(schema, graphql.parse('query Boxes { items { boxes { child { name } } } }'))
+      assert.ok(compiled.query, compiled.errors?.[0]?.message)
+      query = compiled.query
+    })
+
+    after(() => agent.close())
+
+    it('reuses the first parent when alternating concrete types share a child', async () => {
+      const result = await executeWithTrace(() => query({ items }, {}, {}), /Boxes/, traces => {
+        const spans = traces[0].filter(span => span.name === 'graphql.resolve')
+        assert.strictEqual(spans.length, 7)
+        const byId = new Map(spans.map(span => [span.span_id.toString(), span]))
+        const names = spans.filter(span => span.meta['graphql.field.path'] === 'items.*.boxes.*.child.name')
+        const parents = names.map(name => {
+          const child = byId.get(name.parent_id.toString())
+          assert.strictEqual(child.meta['graphql.field.coordinates'], 'Box.child')
+          return byId.get(child.parent_id.toString()).meta['graphql.field.coordinates']
+        })
+        assert.deepStrictEqual(parents.sort(), ['A.boxes', 'B.boxes'])
+      })
+      assert.strictEqual(result.errors, undefined)
+    })
+
+    it('retains the list indexes inside and outside a shared handler when not collapsing', async () => {
+      agent.reload('graphql', { collapse: false })
+      const result = await executeWithTrace(() => query({ items }, {}, {}), /Boxes/, traces => {
+        const spans = traces[0].filter(span => span.name === 'graphql.resolve')
+        assert.strictEqual(spans.length, 16)
+        const paths = new Map(spans.map(span => [span.meta['graphql.field.path'], span]))
+        for (const [i, item] of items.entries()) {
+          const boxes = paths.get(`items.${i}.boxes`)
+          assert.strictEqual(boxes.parent_id.toString(), paths.get('items').span_id.toString())
+          for (const j of item.boxes.keys()) {
+            const path = `items.${i}.boxes.${j}.child`
+            const child = paths.get(path)
+            assert.strictEqual(child.parent_id.toString(), boxes.span_id.toString())
+            assert.strictEqual(paths.get(`${path}.name`).parent_id.toString(), child.span_id.toString())
+          }
+        }
+      })
+      assert.strictEqual(result.errors, undefined)
     })
   })
 
