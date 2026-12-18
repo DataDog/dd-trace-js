@@ -72,6 +72,7 @@ const getAgentlessTelemetryUrl = require('./agentless-url')
 
 let agentTelemetry = true
 let getTestOptimizationAgent
+let testOptimizationRequest
 
 /**
  * @param {import('../config/config-base')} config
@@ -141,8 +142,13 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
     config.tracing.DD_TRACE_EXPERIMENTAL_EXPORTER === 'agentless'
   const isAgentlessMode = isCiVisibilityAgentlessMode || isApmTracingAgentlessMode
 
-  if (isCiVisibility && getTestOptimizationAgent === undefined) {
-    ({ getAgent: getTestOptimizationAgent } = require('../ci-visibility/exporters/agents'))
+  if (isCiVisibility) {
+    if (getTestOptimizationAgent === undefined) {
+      ({ getAgent: getTestOptimizationAgent } = require('../ci-visibility/exporters/agents'))
+    }
+    if (testOptimizationRequest === undefined) {
+      ({ sendRequest: testOptimizationRequest } = require('../ci-visibility/exporters/telemetry-request'))
+    }
   }
 
   if (isAgentlessMode) {
@@ -183,7 +189,9 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
     host,
   })
 
-  request(data, options, (error) => {
+  const sendRequest = isCiVisibility ? testOptimizationRequest : request
+
+  sendRequest(data, options, (error) => {
     if (!isAgentlessMode && error && config.DD_API_KEY && config.agent.DD_SITE) {
       if (agentTelemetry) {
         log.warn('Agent telemetry failed, started agentless telemetry')
@@ -205,7 +213,7 @@ function sendData (config, application, host, reqType, payload = {}, cb = () => 
         path: '/api/v2/apmtelemetry',
       }
       if (isCiVisibility) backendOptions.agent = getTestOptimizationAgent(backendUrl)
-      request(data, backendOptions, (error) => {
+      sendRequest(data, backendOptions, (error) => {
         if (error) {
           log.error('Error sending telemetry data', error)
         }

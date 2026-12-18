@@ -35,6 +35,7 @@ const {
   createFinalFlushTimeoutError,
   FINAL_FLUSH_FALLBACK_DELAY,
   FINAL_FLUSH_TIMEOUT,
+  TELEMETRY_FLUSH_TIMEOUT,
 } = require('../final-flush')
 const {
   incrementCountMetric,
@@ -44,6 +45,7 @@ const {
 } = require('../telemetry')
 const { sendGitMetadata: sendGitMetadataRequest } = require('./git/git_metadata')
 const buildSettingsCacheKey = require('./settings-cache-key')
+const telemetryRequest = require('./telemetry-request')
 
 const hostname = getHostname()
 const EMPTY_SETTINGS = Object.freeze({})
@@ -278,8 +280,8 @@ class CiVisibilityExporter extends BufferingExporter {
       }
     })
 
-    // Final upload errors are recorded after telemetry's initial app-closing drain.
-    globalThis[Symbol.for('dd-trace')].beforeExitHandlers.add(() => this.flush(() => telemetry.flush()))
+    // Final flush drains buffered uploads and then flushes telemetry before shutdown completes.
+    globalThis[Symbol.for('dd-trace')].beforeExitHandlers.add(() => this.flush(() => {}))
   }
 
   shouldRequestSkippableSuites () {
@@ -873,16 +875,38 @@ class CiVisibilityExporter extends BufferingExporter {
         return
       }
 
-      finalFlush.completed = true
-      finalFlush.error = error
-      const callbacks = finalFlush.callbacks
-      finalFlush.callbacks = []
-      for (const callback of callbacks) {
-        try {
-          callback(error)
-        } catch (callbackError) {
-          log.error('Error completing Test Optimization flush callback', callbackError)
+      let finished = false
+      let telemetryTimeoutId
+      const finish = () => {
+        if (finished) return
+        finished = true
+        clearTimeout(telemetryTimeoutId)
+        finalFlush.completed = true
+        finalFlush.error = error
+        const callbacks = finalFlush.callbacks
+        finalFlush.callbacks = []
+        for (const callback of callbacks) {
+          try {
+            callback(error)
+          } catch (callbackError) {
+            log.error('Error completing Test Optimization flush callback', callbackError)
+          }
         }
+      }
+
+      try {
+        // Flush telemetry metrics and logs recorded through the final upload before releasing
+        // runners that exit with process.exit() without emitting beforeExit.
+        telemetry.flush()
+        telemetryRequest.waitForPendingRequests(finish)
+      } catch (telemetryError) {
+        log.error('Error flushing Test Optimization telemetry', telemetryError)
+        finish()
+        return
+      }
+
+      if (!finished) {
+        telemetryTimeoutId = setTimeout(finish, TELEMETRY_FLUSH_TIMEOUT)
       }
     }
 

@@ -1546,6 +1546,48 @@ describe(`mocha@${MOCHA_VERSION}`, function () {
     ])
   })
 
+  it('flushes telemetry metrics before exiting when run with --exit', async () => {
+    childProcess = exec(
+      'node ./node_modules/mocha/bin/mocha --exit ./ci-visibility/mocha-plugin-tests/passing.js',
+      {
+        cwd,
+        env: {
+          ...getCiVisAgentlessConfig(receiver.port),
+          DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'true',
+        },
+      }
+    )
+
+    const telemetryPromise = receiver.gatherPayloadsUntilChildExit(
+      childProcess,
+      ({ url }) => url === '/api/v2/apmtelemetry',
+      (payloads) => {
+        const metrics = payloads
+          .filter(({ payload }) => payload.request_type === 'generate-metrics')
+          .flatMap(({ payload }) => payload.payload.series)
+
+        assert.ok(
+          metrics.some(({ metric }) => metric === 'test_session'),
+          `expected test_session telemetry metric, got: ${JSON.stringify(metrics)}`
+        )
+        assert.ok(
+          metrics.some(({ metric, tags }) =>
+            metric === 'endpoint_payload.requests' &&
+            tags.includes('endpoint:test_cycle')
+          ),
+          `expected test_cycle endpoint_payload.requests telemetry metric, got: ${JSON.stringify(metrics)}`
+        )
+      },
+      { gracePeriod: 0 }
+    )
+
+    const [[exitCode]] = await Promise.all([
+      once(childProcess, 'exit'),
+      telemetryPromise,
+    ])
+    assert.strictEqual(exitCode, 0)
+  })
+
   parallelIt('round-trips trace, span, and parent IDs from a parallel worker', async () => {
     childProcess = exec(
       'node ./node_modules/mocha/bin/mocha --parallel --jobs 2' +
