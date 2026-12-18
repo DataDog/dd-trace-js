@@ -3,10 +3,15 @@
 const assert = require('node:assert/strict')
 
 const { describe, it, beforeEach } = require('mocha')
+const msgpack = require('@msgpack/msgpack')
 const sinon = require('sinon')
 const proxyquire = require('proxyquire')
 
 require('../../../../../dd-trace/test/setup/core')
+const id = require('../../../../src/id')
+
+// The intake answers a larger body with a 413.
+const INTAKE_MAX_PAYLOAD_SIZE = 5 * 1024 * 1024
 
 let Writer
 let writer
@@ -204,6 +209,46 @@ describe('CI Visibility Writer', () => {
         clock?.restore()
         process.hrtime.bigint = originalHrtimeBigint
       }
+    })
+
+    it('sends a trace too big for the intake as several payloads it accepts', (done) => {
+      const RealEncoderWriter = proxyquire('../../../../src/ci-visibility/exporters/agentless/writer', {
+        '../agents': { getAgent },
+        '../request': request,
+        '../../../ci-visibility/telemetry': { incrementCountMetric, distributionMetric },
+        '../../../log': log,
+      })
+      const realWriter = new RealEncoderWriter({ url, tags })
+      // About 4 KB per event, so the whole trace would make a single payload of about 6 MB.
+      const spans = Array.from({ length: 1500 }, (_, i) => ({
+        trace_id: id('1', 10),
+        span_id: id(String(i + 1), 10),
+        parent_id: id('1', 10),
+        name: 'http.request',
+        resource: 'GET',
+        service: 'test-s',
+        type: 'http',
+        error: 0,
+        meta: { 'http.url': 'a'.repeat(4000) },
+        metrics: {},
+        start: 1,
+        duration: 1,
+      }))
+
+      realWriter.append(spans)
+      realWriter.flush(() => {
+        const bodies = request.getCalls().map(call => call.args[0])
+        assert.ok(bodies.length > 1, `expected several payloads, got ${bodies.length}`)
+        for (const body of bodies) {
+          assert.ok(body.length < INTAKE_MAX_PAYLOAD_SIZE, `payload of ${body.length} bytes is over the intake limit`)
+        }
+        assert.deepStrictEqual(
+          bodies.flatMap(body => msgpack.decode(body, { useBigInt64: true }).events
+            .map(event => event.content.span_id.toString())),
+          spans.map(span => span.span_id.toString(10))
+        )
+        done()
+      })
     })
 
     describe('when request fails', function () {
