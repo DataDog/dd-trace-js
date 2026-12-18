@@ -1,6 +1,8 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { existsSync, readFileSync } = require('node:fs')
+const path = require('node:path')
 
 const { ErrorCode, OpenFeature, ProviderEvents, ServerProviderStatus, StandardResolutionReasons } =
   require('@openfeature/server-sdk')
@@ -14,6 +16,8 @@ const log = require('../../src/log')
 const { EXPOSURE_CHANNEL } = require('../../src/openfeature/constants/constants')
 const { enable } = require('../../src/openfeature/remote_config')
 const RemoteConfig = require('../../src/remote_config')
+
+const sharedData = path.join(__dirname, 'ffe-system-test-data')
 
 // Keep the bundled evaluator real; only bypass configuration discovery.
 const FlaggingProvider = proxyquire('../../src/openfeature/flagging_provider', {
@@ -95,6 +99,32 @@ describe('bundled flagging provider smoke tests', () => {
     assert.strictEqual(details.variant, 'on')
     assert.strictEqual(details.reason, 'STATIC')
     assert.strictEqual(details.errorCode, undefined)
+  })
+
+  it('follows the shared required-doLog evaluation cases through the bundled provider', async () => {
+    assert.ok(existsSync(path.join(sharedData, 'ufc-config.json')),
+      'The ffe-system-test-data submodule is missing; run git submodule update --init')
+    const read = file => JSON.parse(readFileSync(path.join(sharedData, file), 'utf8'))
+    const cases = read('evaluation-cases/test-case-dolog-required.json')
+    provider.setConfiguration(read('ufc-config.json'))
+    for (const { description, flag, defaultValue, targetingKey, attributes, result } of cases) {
+      const details = await provider.resolveStringEvaluation(flag, defaultValue, { targetingKey, ...attributes }, log)
+      assert.deepStrictEqual(
+        { value: details.value, reason: details.reason, errorCode: details.errorCode },
+        { value: result.value, reason: result.reason, errorCode: result.errorCode },
+        description
+      )
+    }
+  })
+
+  it('matches targetingKey conditions against the evaluation targeting key through the bundled provider', async () => {
+    const selected = ruleConfiguration('ONE_OF', ['user'])
+    selected.flags.flag.allocations[0].rules[0].conditions[0].attribute = 'targetingKey'
+    provider.setConfiguration(selected)
+    const matched = await provider.resolveBooleanEvaluation('flag', false, { targetingKey: 'user' }, log)
+    const other = await provider.resolveBooleanEvaluation('flag', false, { targetingKey: 'other' }, log)
+    assert.deepStrictEqual([matched.value, matched.reason], [true, 'TARGETING_MATCH'])
+    assert.deepStrictEqual([other.value, other.reason], [false, 'STATIC'])
   })
 
   describe('OpenFeature lifecycle', () => {
