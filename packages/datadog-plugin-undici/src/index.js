@@ -11,9 +11,12 @@ const { clientResourceName } = require('../../dd-trace/src/plugins/util/path-qua
 const { stripQueryAndFragment } = require('../../dd-trace/src/util')
 const { CLIENT_PORT_KEY } = require('../../dd-trace/src/constants')
 const {
+  HTTP_RESPONSE_STATUS_CODE,
   HTTP_STATUS_ERROR,
   INSTRUMENTATION_HTTP_RESOURCE,
   otelHttpResourceName,
+  setOtelClientUrlTags,
+  setOtelRequestMethod,
 } = require('../../dd-trace/src/plugins/util/http-otel-semantics')
 
 const {
@@ -89,22 +92,28 @@ class UndiciPlugin extends HttpClientPlugin {
     }
     const childOf = store && allowed ? store.span : null
 
-    const meta = {
-      'span.kind': 'client',
-      'http.method': method,
-      'http.url': otelSemantics ? buildClientHttpUrl(this.config, base, path, uri) : uri,
-      'out.host': hostname,
-    }
+    const meta = { 'span.kind': 'client' }
+    let metrics
     if (otelSemantics) {
+      // Recorded at span creation so sampling rules and `inject` below see the OTel names.
+      setOtelRequestMethod(meta, method)
+      setOtelClientUrlTags(meta, {
+        url: buildClientHttpUrl(this.config, base, path, uri),
+        hostname,
+        port,
+      })
       meta[INSTRUMENTATION_HTTP_RESOURCE] = resource
+    } else {
+      meta['http.method'] = method
+      meta['http.url'] = uri
+      meta['out.host'] = hostname
+      metrics = { [CLIENT_PORT_KEY]: port ? Number.parseInt(port, 10) : undefined }
     }
 
     const span = this.startSpan(this.operationName(), {
       childOf,
       meta,
-      metrics: {
-        [CLIENT_PORT_KEY]: port ? Number.parseInt(port, 10) : undefined,
-      },
+      metrics,
       service: this.serviceName({ pluginConfig: this.config, sessionDetails: { host: hostname, port } }),
       resource,
       type: 'http',
@@ -155,7 +164,8 @@ class UndiciPlugin extends HttpClientPlugin {
     const statusCode = response?.statusCode
 
     if (statusCode) {
-      span.setTag(HTTP_STATUS_CODE, statusCode)
+      const statusTag = this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED ? HTTP_RESPONSE_STATUS_CODE : HTTP_STATUS_CODE
+      span.setTag(statusTag, statusCode)
 
       if (!this.config.validateStatus(statusCode)) {
         span.setTag('error', 1)
