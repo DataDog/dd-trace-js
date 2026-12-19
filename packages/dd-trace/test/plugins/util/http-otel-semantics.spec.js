@@ -9,6 +9,7 @@ const {
   otelHttpResourceName,
   setOtelClientUrlTags,
   setOtelRequestMethod,
+  setOtelServerRequestUrlTags,
   setOtelServerUrlTags,
 } = require('../../../src/plugins/util/http-otel-semantics')
 
@@ -489,6 +490,43 @@ describe('http-otel-semantics', () => {
   })
 
   describe('record-time helpers', () => {
+    describe('setOtelServerRequestUrlTags', () => {
+      const config = { queryStringObfuscation: /password=[^&]*/gi }
+
+      it('reads an HTTP/1 request from the socket, Host header and request target', () => {
+        const tags = {}
+        setOtelServerRequestUrlTags(tags, config, {
+          headers: { host: 'example.com:8443' },
+          socket: { encrypted: true },
+          url: '/a?x=1&password=secret',
+          originalUrl: '/mount/a?x=1&password=secret',
+        })
+        assert.deepStrictEqual(tags, {
+          'url.path': '/mount/a',
+          'url.query': 'x=1&<redacted>',
+          'url.scheme': 'https',
+          'server.address': 'example.com',
+          'server.port': 8443,
+        })
+      })
+
+      it('reads an HTTP/2 request from the pseudo-headers', () => {
+        const tags = {}
+        setOtelServerRequestUrlTags(tags, config, {
+          stream: {},
+          headers: { ':scheme': 'http', ':authority': 'example.com', ':path': '/a?password=secret' },
+          url: '/ignored',
+        })
+        assert.deepStrictEqual(tags, {
+          'url.path': '/a',
+          'url.query': '<redacted>',
+          'url.scheme': 'http',
+          'server.address': 'example.com',
+          'server.port': 80,
+        })
+      })
+    })
+
     describe('setOtelRequestMethod', () => {
       it('records a known method as is', () => {
         const tags = {}

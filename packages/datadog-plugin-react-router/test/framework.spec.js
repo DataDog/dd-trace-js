@@ -101,6 +101,15 @@ async function prepareEsmRequest (versionKey, agentPort, host = 'http', env) {
 }
 
 /**
+ * The OTLP export drops `span.type`, so the request span is also recognised by its OTel method attribute.
+ *
+ * @param {{ type?: string, meta: Record<string, string> }} span
+ */
+function isRequestSpan (span) {
+  return span.type === 'web' || span.meta['http.request.method'] !== undefined
+}
+
+/**
  * @param {(request: Request) => Promise<Response>} handleRequest
  * @param {boolean} [hasRoute]
  * @param {string} [path]
@@ -130,7 +139,7 @@ async function assertHttpRoute (
 
   try {
     const trace = agent.assertSomeTraces(traces => {
-      const span = traces[0].find(span => span.type === 'web')
+      const span = traces[0].find(isRequestSpan)
       assert.ok(span)
       if (requestHeaders?.Host) assert.equal(span.meta['http.url'], `http://${requestHeaders.Host}${path}`)
       assert.equal(span.meta['http.route'], hasRoute ? route : undefined)
@@ -191,7 +200,77 @@ function createBuild (routeModule = {}, rootModule = {}, entryModule = {}) {
   }
 }
 
+/**
+ * Sends the request target as written, since HTTP clients normalize dot segments.
+ *
+ * @param {(request: Request) => Promise<Response>} handleRequest
+ * @param {string} rawPath
+ * @param {string} route
+ */
+async function assertRawPathRoute (handleRequest, rawPath, route) {
+  const http = require('node:http')
+  const server = http.createServer(async (req, res) => {
+    const response = await handleRequest(new Request(`http://localhost${req.url}`, { method: req.method }))
+    res.writeHead(response.status)
+    res.end(await response.text())
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+
+  try {
+    const trace = agent.assertSomeTraces(traces => {
+      const span = traces[0].find(isRequestSpan)
+      assert.ok(span)
+      assert.equal(span.meta['url.path'], rawPath)
+      assert.equal(span.meta['http.url'], undefined)
+      assert.equal(span.meta['http.route'], route)
+    })
+    const { port } = /** @type {import('node:net').AddressInfo} */ (server.address())
+    const request = http.request({ host: '127.0.0.1', port, path: rawPath }, response => response.resume())
+    request.end()
+    await Promise.all([trace, once(request, 'close')])
+  } finally {
+    const closed = once(server, 'close')
+    server.close()
+    await closed
+  }
+}
+
 describe('Plugin', () => {
+  describe('react-router Framework Mode with OTel semantics', () => {
+    withVersions('react-router', 'react-router', version => {
+      let createRequestHandler
+      let tracer
+
+      before(async () => {
+        process.env.DD_TRACE_OTEL_SEMANTICS_ENABLED = 'true'
+        tracer = await agent.load(['react-router', 'http'], [{}, { client: false }])
+        tracer.use('react-router', false)
+        createRequestHandler = require(`../../../versions/react-router@${version}`).get().createRequestHandler
+      })
+
+      after(async () => {
+        delete process.env.DD_TRACE_OTEL_SEMANTICS_ENABLED
+        await agent.close()
+      })
+
+      afterEach(() => tracer.use('react-router', false))
+
+      it('sets the route from the url.path recorded on the root span', async () => {
+        tracer.use('react-router', {})
+        const handleRequest = createRequestHandler(createBuild(), 'test')
+        await assertHttpRoute(handleRequest)
+        await assertHttpRoute(handleRequest, true, '/users/123.data', 200, false)
+      })
+
+      it('sets the route for a request target with a dot segment', async () => {
+        tracer.use('react-router', {})
+        const handleRequest = createRequestHandler(createBuild(), 'test')
+        await assertRawPathRoute(handleRequest, '/users/./42', '/users/:id')
+      })
+    })
+  })
+
   describe('react-router Framework Mode', () => {
     withVersions('react-router', 'react-router', (version, moduleName, resolvedVersion) => {
       let createRequestHandler

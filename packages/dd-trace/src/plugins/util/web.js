@@ -16,12 +16,17 @@ const { createInferredProxySpan, finishInferredProxySpan } = require('./inferred
 const { getServerStatusValidator } = require('./status-validator')
 const { extractURL, obfuscateQs, getQsObfuscator, calculateHttpEndpoint } = require('./url')
 const {
+  HTTP_RESPONSE_STATUS_CODE,
   HTTP_STATUS_ERROR,
   INSTRUMENTATION_HTTP_RESOURCE,
   isInstrumentationOwnedResource,
   NETWORK_PEER_ADDRESS,
   otelHttpResourceName,
   setInstrumentationHttpResource,
+  setOtelRequestMethod,
+  setOtelServerRequestUrlTags,
+  URL_PATH,
+  USER_AGENT_ORIGINAL,
 } = require('./http-otel-semantics')
 
 const WEB = types.WEB
@@ -236,7 +241,11 @@ const web = {
     const started = span.context()._trace.started
     while (span) {
       const context = span.context()
-      if (context.getTag(SPAN_KIND) === SERVER && typeof context.getTag(HTTP_URL) === 'string') return span
+      // Spans that record the OTel names carry `url.path` instead of `http.url`.
+      if (
+        context.getTag(SPAN_KIND) === SERVER &&
+        (typeof context.getTag(HTTP_URL) === 'string' || typeof context.getTag(URL_PATH) === 'string')
+      ) return span
 
       const parentId = context._parentId
       if (!parentId) return
@@ -520,19 +529,31 @@ function addRequestTags (context, spanType) {
   // second call would re-extract the URL, re-obfuscate the query string,
   // and re-publish five `tagsUpdateCh` events with the same values. The
   // serverless path skips `startSpan` and lands here first, in which case
-  // HTTP_URL is unset and the work runs normally.
-  if (spanContext.hasTag(HTTP_URL)) return
+  // the URL tag is unset and the work runs normally.
+  const otelSemantics = config.DD_TRACE_OTEL_SEMANTICS_ENABLED
+  // A span that another integration already tagged with `http.url` keeps its own names.
+  if (spanContext.hasTag(HTTP_URL) || (otelSemantics && spanContext.hasTag(URL_PATH))) return
 
-  const url = extractURL(req)
   const type = spanType ?? WEB
 
-  span.addTags({
-    [HTTP_URL]: obfuscateQs(config, url),
-    [HTTP_METHOD]: req.method,
-    [SPAN_KIND]: SERVER,
-    [SPAN_TYPE]: type,
-    [HTTP_USERAGENT]: req.headers['user-agent'],
-  })
+  if (otelSemantics) {
+    // OTel names are recorded now, rather than renamed at export, so sampling rules can match them.
+    // The parts come from request data at hand: no URL is parsed on the request path.
+    const otelTags = { [SPAN_KIND]: SERVER, [SPAN_TYPE]: type }
+    if (req.method !== undefined) setOtelRequestMethod(otelTags, req.method)
+    const userAgent = req.headers['user-agent']
+    if (userAgent !== undefined) otelTags[USER_AGENT_ORIGINAL] = userAgent
+    setOtelServerRequestUrlTags(otelTags, config, req)
+    span.addTags(otelTags)
+  } else {
+    span.addTags({
+      [HTTP_URL]: obfuscateQs(config, extractURL(req)),
+      [HTTP_METHOD]: req.method,
+      [SPAN_KIND]: SERVER,
+      [SPAN_TYPE]: type,
+      [HTTP_USERAGENT]: req.headers['user-agent'],
+    })
+  }
 
   // OTel `network.peer.address` is the immediate socket peer. It has no Datadog
   // equivalent and the socket isn't available at serialization, so (unlike the
@@ -574,9 +595,10 @@ function addResponseTags (context) {
 
   applyRouteOrEndpointTag(context)
 
-  span.addTags({
-    [HTTP_STATUS_CODE]: res.statusCode,
-  })
+  // The OTel status attribute is an integer; make sure a string status is recorded as a metric.
+  span.addTags(context.config.DD_TRACE_OTEL_SEMANTICS_ENABLED
+    ? { [HTTP_RESPONSE_STATUS_CODE]: Number(res.statusCode) }
+    : { [HTTP_STATUS_CODE]: res.statusCode })
   inferredProxySpan?.addTags({
     [HTTP_STATUS_CODE]: res.statusCode,
   })
@@ -610,7 +632,9 @@ function applyRouteOrEndpointTag (context) {
   // Route unavailable. Compute the http.endpoint fallback once across both calls.
   if (!config.resourceRenamingEnabled || spanContext.hasTag(HTTP_ENDPOINT)) return
 
-  const url = spanContext.getTag(HTTP_URL)
+  // Spans that have not migrated to the OTel names (other integrations) still carry `http.url`.
+  const url = (config.DD_TRACE_OTEL_SEMANTICS_ENABLED && spanContext.getTag(URL_PATH)) ||
+    spanContext.getTag(HTTP_URL)
   const endpoint = url ? calculateHttpEndpoint(url) : '/'
   span.setTag(HTTP_ENDPOINT, endpoint)
 }
