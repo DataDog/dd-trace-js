@@ -102,7 +102,7 @@ describe('Throng experiment task', () => {
         },
       },
     })
-    const task = factory({ repo, model: 'ollama/local', timeout: 300 })
+    const task = factory({ repo, model: 'ollama/local', timeoutMs: 300 })
     await assert.rejects(task('plan'), /timed out/)
     await delay(1100)
     assert.ok(existsSync(join(repo, 'ready')))
@@ -114,6 +114,6 @@ describe('Throng experiment task', () => {
     assert.throws(() => createTask({ ...options, install: 'false' }), TypeError)
     assert.throws(() => createTask({ ...options, repo: '.' }), TypeError)
     assert.throws(() => createTask({ ...options, model: '--yes' }), TypeError)
-    assert.throws(() => createTask({ ...options, timeout: 0 }), TypeError)
+    assert.throws(() => createTask({ ...options, timeoutMs: 0 }), TypeError)
   })
 })

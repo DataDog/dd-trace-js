@@ -12,17 +12,17 @@ const release = 'aqua:Mattbusel/throng@0.5.20'
  * and installation policy, never the experiment config or dataset. A timeout
  * stops the process group on POSIX and the direct child on Windows.
  *
- * @param {{ repo: string, model: string, install?: boolean, timeout?: number }} options
+ * @param {{ repo: string, model: string, install?: boolean, timeoutMs?: number }} options
  * @returns {(input: string) => Promise<string>}
  */
-function createThrongTask ({ repo, model, install = false, timeout = 300_000 }) {
+function createThrongTask ({ repo, model, install = false, timeoutMs = 300_000 }) {
   if (typeof repo !== 'string' || !isAbsolute(repo)) {
     throw new TypeError('An absolute repository path is required')
   }
   if (typeof model !== 'string' || !model.trim() || model.startsWith('-')) {
     throw new TypeError('A model is required')
   }
-  if (typeof install !== 'boolean' || !Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 2_147_483_647) {
+  if (typeof install !== 'boolean' || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
     throw new TypeError('Expected a boolean install flag and a positive timeout in milliseconds')
   }
 
@@ -41,7 +41,7 @@ function createThrongTask ({ repo, model, install = false, timeout = 300_000 }) 
       throw new Error('Throng experiments require a checkout without repository MCP or model configuration')
     }))
 
-    const options = { cwd: repo, timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }
+    const options = { cwd: repo, timeout: timeoutMs, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }
     let binary = 'throng'
     if (install) {
       // Launch the resolved binary directly so timeouts also stop the agent on Windows.

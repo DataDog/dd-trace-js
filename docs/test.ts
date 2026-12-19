@@ -875,6 +875,9 @@ class ExampleSummaryEvaluator extends llmobs.experiments.BaseSummaryEvaluator {
 }
 
 function checkEvaluatorTypes (dataset: ReturnType<typeof llmobs.experiments.createDataset>) {
+  const plan = llmobs.experiments.createThrongTask({ repo: '/checkout', model: 'ollama/local', install: false, timeoutMs: 1000 })
+  const output: Promise<string> = plan('Inspect parser')
+  llmobs.experiments.experiment({ name: 'planning', dataset, task: plan, evaluators: [] })
   llmobs.experiments.experiment({
     name: 'typed-experiment',
     dataset,
