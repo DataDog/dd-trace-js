@@ -14,14 +14,21 @@ module.exports = { publishEntry }
  * the tracing transforms, the function is not wrapped. A generator publishes on its first `next()`.
  * Returns whether the function now publishes on entry.
  *
- * @param {{ channelName: string, module: { name: string }, transforms: Record<string, Function> }} state
+ * @param {{
+ *   channelName: string,
+ *   functionQuery: { className?: string },
+ *   module: { name: string },
+ *   transforms: Record<string, Function>
+ * }} state
  * @param {import('estree').Node} node
  * @param {import('estree').Node} _parent
  * @param {import('estree').Node[]} ancestry
  */
 function publishEntry (state, node, _parent, ancestry) {
-  // Class selectors also match the class itself; only its methods are instrumented.
+  // Class selectors also match the class itself, and any function with its name; only its methods are instrumented.
   if (!functionTypes.has(node.type)) return false
+  const { className } = state.functionQuery
+  if (className !== undefined && node.id?.name === className) return false
 
   // Each character an identifier cannot hold becomes `$` and its four-digit code, `$` included, so distinct channel
   // names never share a variable (`a-b` and `a_b` would with a plain substitution).

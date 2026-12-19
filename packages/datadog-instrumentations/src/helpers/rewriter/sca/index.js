@@ -12,7 +12,7 @@ const {
   inlineSourceMap,
   transformSource,
 } = require('../utils')
-const { getScaInstrumentations } = require('./targets')
+const { getScaFileInstrumentations, getScaInstrumentations } = require('./targets')
 
 // Published on the application thread by a Runtime SCA target whose vulnerable functions were not all rewritten.
 const SCA_REWRITE_FAILED_CHANNEL = 'dd-trace:sca:rewrite:failed'
@@ -36,9 +36,8 @@ function rewrite (content, filename, format, target) {
   const version = getVersion(filename, filePath)
   if (!version) return content
 
-  const configs = getScaInstrumentations().filter(({ module }) =>
-    module.name === moduleName && module.filePath === filePath && satisfies(version, module.versionRange)
-  )
+  const configs = getScaFileInstrumentations(moduleName, filePath)
+    .filter(({ module }) => satisfies(version, module.versionRange))
   if (configs.length === 0) return content
 
   const source = getSourceText(content)
@@ -58,11 +57,12 @@ function rewrite (content, filename, format, target) {
   }
 
   let { code, map } = rewritten
-  const channelNames = []
+  const failedChannels = new Set()
   for (const { channelName } of configs) {
-    if (!instrumentedEntries.has(channelName)) channelNames.push(channelName)
+    if (!instrumentedEntries.has(channelName)) failedChannels.add(channelName)
   }
-  if (channelNames.length > 0) {
+  if (failedChannels.size > 0) {
+    const channelNames = [...failedChannels]
     code = appendPublish(code, SCA_REWRITE_FAILED_CHANNEL, { moduleName, version, filePath, channelNames }, moduleType)
   }
 
