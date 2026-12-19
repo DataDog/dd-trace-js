@@ -7,8 +7,12 @@ const { getSegment } = require('../../dd-trace/src/util')
 const { getQsObfuscator, obfuscateQs } = require('../../dd-trace/src/plugins/util/url')
 const {
   INSTRUMENTATION_HTTP_RESOURCE,
+  HTTP_RESPONSE_STATUS_CODE,
   NETWORK_PEER_ADDRESS,
+  USER_AGENT_ORIGINAL,
   otelHttpResourceName,
+  setOtelRequestMethod,
+  setOtelServerUrlTags,
 } = require('../../dd-trace/src/plugins/util/http-otel-semantics')
 const {
   createWebSocketSpanContext,
@@ -50,16 +54,12 @@ class WSServerPlugin extends TracingPlugin {
     options.headers = Object.fromEntries(headers)
     options.method = req.method
 
-    const protocol = `${getRequestProtocol(req)}:`
+    const scheme = getRequestProtocol(req)
     const host = options.headers.host
     const url = req.url
     const indexOfParam = url.indexOf('?')
     const path = indexOfParam === -1 ? url : url.slice(0, indexOfParam)
     const otelSemantics = this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED
-    const requestTarget = otelSemantics
-      ? obfuscateQs(this.config, url)
-      : path
-    const uri = `${protocol}//${host}${requestTarget}`
     const resourceName = otelSemantics ? otelHttpResourceName(options.method) : `${options.method} ${path}`
 
     ctx.args = { options }
@@ -71,19 +71,22 @@ class WSServerPlugin extends TracingPlugin {
     const meta = {
       'span.type': 'websocket',
       'http.upgraded': 'websocket',
-      'http.method': options.method,
-      'http.url': uri,
       'resource.name': resourceName,
       'span.kind': 'server',
     }
     if (otelSemantics) {
       meta[INSTRUMENTATION_HTTP_RESOURCE] = resourceName
+      setOtelRequestMethod(meta, options.method)
+      setOtelServerUrlTags(meta, { scheme, host, target: obfuscateQs(this.config, url) })
 
       const userAgent = options.headers['user-agent']
-      if (userAgent !== undefined) meta['http.useragent'] = userAgent
+      if (userAgent !== undefined) meta[USER_AGENT_ORIGINAL] = userAgent
 
       const peerAddress = req.socket?.remoteAddress
       if (peerAddress) meta[NETWORK_PEER_ADDRESS] = peerAddress
+    } else {
+      meta['http.method'] = options.method
+      meta['http.url'] = `${scheme}://${host}${path}`
     }
 
     const span = this.startSpan(this.operationName(), {
@@ -108,7 +111,12 @@ class WSServerPlugin extends TracingPlugin {
   }
 
   bindAsyncStart (ctx) {
-    ctx.span.setTag(HTTP_STATUS_CODE, ctx.req.resStatus)
+    const status = ctx.req.resStatus
+    if (this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
+      ctx.span.setTag(HTTP_RESPONSE_STATUS_CODE, Number(status))
+    } else {
+      ctx.span.setTag(HTTP_STATUS_CODE, status)
+    }
 
     return ctx.parentStore
   }
