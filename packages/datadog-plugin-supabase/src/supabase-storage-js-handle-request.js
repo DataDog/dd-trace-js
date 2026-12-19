@@ -2,8 +2,11 @@
 
 const StoragePlugin = require('../../dd-trace/src/plugins/storage')
 const {
+  HTTP_RESPONSE_STATUS_CODE,
   INSTRUMENTATION_HTTP_RESOURCE,
   otelHttpResourceName,
+  setOtelClientUrlTags,
+  setOtelRequestMethod,
 } = require('../../dd-trace/src/plugins/util/http-otel-semantics')
 const {
   buildClientHttpUrl,
@@ -11,7 +14,7 @@ const {
   getQsObfuscator,
 } = require('../../dd-trace/src/plugins/util/url')
 const { stripQueryAndFragment } = require('../../dd-trace/src/util')
-const getHostname = require('./url')
+const getHostAndPort = require('./url')
 
 /**
  * @typedef {{
@@ -76,14 +79,18 @@ class SupabaseStorageHandleRequestPlugin extends StoragePlugin {
     const meta = {
       component: 'supabase',
       'span.kind': 'client',
-      'http.method': method,
-      'http.url': otelSemantics
-        ? buildClientHttpUrl(this.config, '', rawUrl, rawUrl)
-        : stripQueryAndFragment(rawUrl),
-      'out.host': getHostname(url),
     }
     if (otelSemantics) {
       meta[INSTRUMENTATION_HTTP_RESOURCE] = resource
+      setOtelRequestMethod(meta, method)
+      setOtelClientUrlTags(meta, {
+        url: buildClientHttpUrl(this.config, '', rawUrl, rawUrl),
+        ...getHostAndPort(url),
+      })
+    } else {
+      meta['http.method'] = method
+      meta['http.url'] = stripQueryAndFragment(rawUrl)
+      meta['out.host'] = getHostAndPort(url).hostname
     }
 
     this.startSpan('supabase.storage.request', {
@@ -99,7 +106,12 @@ class SupabaseStorageHandleRequestPlugin extends StoragePlugin {
   /** @param {StorageContext} ctx */
   error (ctx) {
     const status = ctx.error?.status
-    if (status) ctx.currentStore?.span.setTag('http.status_code', status)
+    if (status) {
+      ctx.currentStore?.span.setTag(
+        this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED ? HTTP_RESPONSE_STATUS_CODE : 'http.status_code',
+        status
+      )
+    }
     super.error(ctx)
   }
 

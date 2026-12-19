@@ -3,15 +3,19 @@
 const { URL } = require('node:url')
 
 /**
- * Extracts a hostname without allowing malformed SDK input to break instrumentation.
+ * Extracts the hostname and explicit port of a request URL without allowing malformed SDK input to
+ * break instrumentation.
  *
  * @param {string|URL} url Request URL.
- * @returns {string|undefined} Parsed hostname.
+ * @returns {{ hostname?: string, port?: string }} Parsed hostname and port (empty when the URL has none).
  */
-function getHostname (url) {
+function getHostAndPort (url) {
   try {
-    return new URL(url).hostname
-  } catch {}
+    const { hostname, port } = new URL(url)
+    return { hostname, port: port || undefined }
+  } catch {
+    return {}
+  }
 }
 
-module.exports = getHostname
+module.exports = getHostAndPort
