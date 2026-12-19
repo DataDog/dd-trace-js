@@ -8,7 +8,7 @@ const { ANY_STRING, assertObjectContains } = require('../../../integration-tests
 const log = require('../../dd-trace/src/log')
 const { createIntegrationTestSuite } = require('../../dd-trace/test/setup/helpers/plugin-test-helpers')
 const { withPeerService } = require('../../dd-trace/test/setup/mocha')
-const getHostname = require('../src/url')
+const getHostAndPort = require('../src/url')
 const TestSetup = require('./test-setup')
 
 const serverlessClassification = 'serverless-child'
@@ -164,10 +164,17 @@ describe('serverless return behavior evidence', () => {
   })
 })
 
-describe('getHostname', () => {
-  it('extracts valid hostnames without throwing for malformed URLs', () => {
-    assert.strictEqual(getHostname('https://project.supabase.co/auth/v1/user'), 'project.supabase.co')
-    assert.strictEqual(getHostname('not a URL'), undefined)
+describe('getHostAndPort', () => {
+  it('extracts valid hosts without throwing for malformed URLs', () => {
+    assert.deepStrictEqual(getHostAndPort('https://project.supabase.co/auth/v1/user'), {
+      hostname: 'project.supabase.co',
+      port: undefined,
+    })
+    assert.deepStrictEqual(getHostAndPort('http://localhost:54321/auth/v1/user'), {
+      hostname: 'localhost',
+      port: '54321',
+    })
+    assert.deepStrictEqual(getHostAndPort('not a URL'), {})
   })
 })
 
@@ -1071,6 +1078,53 @@ describe('with OpenTelemetry HTTP semantics', () => {
       })
     }
 
+    for (const { plugin, method, url, run } of [
+      {
+        plugin: '@supabase/storage-js:handleRequest',
+        method: 'POST',
+        url: 'https://project.supabase.co/storage/v1/object/list/files',
+        run: () => otelTestSetup.storageFileList(),
+      },
+      {
+        plugin: '@supabase/auth-js:GoTrueClient_getUser',
+        method: 'GET',
+        url: 'https://project.supabase.co/auth/v1/user',
+        run: () => otelTestSetup.goTrueClientGetUser(),
+      },
+      {
+        plugin: '@supabase/functions-js:FunctionsClient_invoke',
+        method: 'POST',
+        url: 'https://project.supabase.co/functions/v1/hello',
+        run: () => otelTestSetup.functionsClientInvoke(),
+      },
+    ]) {
+      it(`records the OTel attributes when the ${plugin} span starts`, async () => {
+        const channel = require('dc-polyfill').channel(`tracing:orchestrion:${plugin}:start`)
+        let live
+        const onStart = ctx => { live = { ...ctx.currentStore.span.context().getTags() } }
+        channel.subscribe(onStart)
+        try {
+          const [, result] = await Promise.all([
+            meta.agent.assertFirstTraceSpan({ name: method }),
+            run(),
+          ])
+          assert.ifError(result.error)
+        } finally {
+          channel.unsubscribe(onStart)
+        }
+
+        assertObjectContains(live, {
+          'http.request.method': method,
+          'url.full': url,
+          'server.address': 'project.supabase.co',
+          'server.port': 443,
+        })
+        for (const key of ['http.method', 'http.url', 'out.host', 'http.status_code']) {
+          assert.ok(!Object.hasOwn(live, key), `${key} must not be recorded in OTel mode`)
+        }
+      })
+    }
+
     it('preserves Functions invalid URL errors', async () => {
       const { FunctionsClient } = meta.versionMod.get('@supabase/functions-js')
       const fetch = sinon.stub()
@@ -1205,9 +1259,12 @@ describe('with OpenTelemetry HTTP semantics', () => {
           assertObjectContains(span, {
             name: resource,
             resource,
-            meta: { 'http.request.method': method, 'url.full': url },
-            metrics: { _sampling_priority_v1: 2, '_dd.rule_psr': 1 },
+            meta: { 'http.request.method': method, 'url.full': url, 'server.address': 'project.supabase.co' },
+            metrics: { _sampling_priority_v1: 2, '_dd.rule_psr': 1, 'server.port': 443 },
           })
+          for (const key of ['http.url', 'out.host', 'http.status_code']) {
+            assert.strictEqual(Object.hasOwn(span.meta, key), false)
+          }
           if (method === '_OTHER') {
             assert.strictEqual(span.meta['http.request.method_original'], 'PROPFIND')
           }

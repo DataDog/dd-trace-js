@@ -2,13 +2,16 @@
 
 const ClientPlugin = require('../../dd-trace/src/plugins/client')
 const {
+  HTTP_RESPONSE_STATUS_CODE,
   INSTRUMENTATION_HTTP_RESOURCE,
   otelHttpResourceName,
+  setOtelClientUrlTags,
+  setOtelRequestMethod,
 } = require('../../dd-trace/src/plugins/util/http-otel-semantics')
 const { extractPathFromUrl } = require('../../dd-trace/src/plugins/util/url')
 const { stripQueryAndFragment } = require('../../dd-trace/src/util')
 const normalizeError = require('./error')
-const getHostname = require('./url')
+const getHostAndPort = require('./url')
 
 /**
  * @typedef {{
@@ -32,12 +35,15 @@ class SupabaseGoTrueClientGetUserPlugin extends ClientPlugin {
     const meta = {
       component: 'supabase',
       'span.kind': 'client',
-      'http.method': method,
-      'http.url': url,
-      'out.host': getHostname(url),
     }
     if (otelSemantics) {
       meta[INSTRUMENTATION_HTTP_RESOURCE] = resource
+      setOtelRequestMethod(meta, method)
+      setOtelClientUrlTags(meta, { url, ...getHostAndPort(url) })
+    } else {
+      meta['http.method'] = method
+      meta['http.url'] = url
+      meta['out.host'] = getHostAndPort(url).hostname
     }
 
     this.startSpan('supabase.http.getuser', {
@@ -70,7 +76,12 @@ class SupabaseGoTrueClientGetUserPlugin extends ClientPlugin {
     const status = ctx.result?.error?.status ??
       ctx.error?.status ??
       (ctx.result && !ctx.result.error ? 200 : undefined)
-    if (status) ctx.currentStore?.span.setTag('http.status_code', status)
+    if (status) {
+      ctx.currentStore?.span.setTag(
+        this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED ? HTTP_RESPONSE_STATUS_CODE : 'http.status_code',
+        status
+      )
+    }
 
     super.finish(ctx)
   }
