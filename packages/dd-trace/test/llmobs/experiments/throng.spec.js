@@ -43,7 +43,12 @@ describe('Throng experiment task', () => {
               if (result instanceof Error) return child.emit('error', result)
               const output = binary === 'mise' ? join(repo, 'throng') : 'intermediate event\n' + JSON.stringify(result)
               child.stdout.end(output)
-              child.emit('close', 0)
+              if (options.detached) {
+                child.emit('message', 'complete')
+                child.emit('close', null, 'SIGKILL')
+              } else {
+                child.emit('close', 0)
+              }
             },
           })
           return child
@@ -94,19 +99,59 @@ describe('Throng experiment task', () => {
     await assert.rejects(task('review'), { message: 'Throng task process failed or timed out' })
   })
 
-  it('stops a tool holding stdout open after the CLI exits on POSIX', async function () {
-    if (process.platform === 'win32') this.skip()
-    this.timeout(5000)
-    writeFileSync(join(repo, 'throng'), '#!/bin/sh\nread -r prompt; touch ready; (sleep 1; touch survived) &\n', {
-      mode: 0o700,
-    })
-    const factory = proxyquire('../../../src/llmobs/experiments/throng', {
+  function localTaskFactory () {
+    return proxyquire('../../../src/llmobs/experiments/throng', {
       'node:child_process': {
         spawn (binary, args, options) {
           return spawn(binary, args, { ...options, env: { ...options.env, PATH: repo + ':/usr/bin:/bin' } })
         },
       },
     })
+  }
+
+  it('returns the complete plan and stops helpers with redirected output on POSIX', async function () {
+    if (process.platform === 'win32') this.skip()
+    this.timeout(10000)
+    const text = 'x'.repeat(512 * 1024)
+    writeFileSync(join(repo, 'throng'), `#!${process.execPath}
+const { spawn } = require('node:child_process')
+process.stdin.resume()
+process.stdin.once('end', () => {
+  const source = 'require("node:net").connect("ready.sock", () => process.send("ready"))'
+  const helper = spawn(process.execPath, ['-e', source], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+  helper.once('message', () => {
+    helper.disconnect()
+    helper.unref()
+    console.log(JSON.stringify({ type: 'result', exit_code: 0, outcome: { text: 'x'.repeat(512 * 1024) } }))
+  })
+})
+`, { mode: 0o700 })
+    const server = createServer()
+    server.listen(join(repo, 'ready.sock'))
+    await once(server, 'listening')
+    const closed = once(server, 'connection').then(async ([socket]) => {
+      socket.resume()
+      socket.setTimeout(2000, () => socket.destroy(new Error('Helper survived completed plan')))
+      await once(socket, 'close')
+    })
+    try {
+      const factory = localTaskFactory()
+      const task = factory({ repo, model: 'ollama/local', timeoutMs: 5000 })
+      const [plan] = await Promise.all([task('review'), closed])
+      assert.equal(plan.length, text.length)
+      assert.equal(plan, text)
+    } finally {
+      server.close()
+    }
+  })
+
+  it('stops a tool holding stdout open after the CLI exits on POSIX', async function () {
+    if (process.platform === 'win32') this.skip()
+    this.timeout(5000)
+    writeFileSync(join(repo, 'throng'), '#!/bin/sh\nread -r prompt; touch ready; (sleep 1; touch survived) &\n', {
+      mode: 0o700,
+    })
+    const factory = localTaskFactory()
     const task = factory({ repo, model: 'ollama/local', timeoutMs: 300 })
     await assert.rejects(task('plan'), /timed out/)
     await delay(1100)

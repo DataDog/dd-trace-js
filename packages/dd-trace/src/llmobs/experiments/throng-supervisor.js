@@ -19,10 +19,12 @@ if (require.main === module && process.connected) {
     process.stdout.once('error', stop)
     command.once('error', stop)
     // Keep supervising tools that inherit stdout even if the CLI itself exits.
-    command.stdout.pipe(process.stdout)
+    command.stdout.pipe(process.stdout, { end: false })
     command.once('close', code => {
-      process.removeListener('disconnect', stop)
-      process.exitCode = code === 0 ? 0 : 1
+      if (code !== 0) return stop()
+      // Flush the full response and success marker before the live group
+      // leader terminates itself and any helpers with redirected output.
+      process.stdout.end(() => process.send('complete', stop))
     })
   })
 }

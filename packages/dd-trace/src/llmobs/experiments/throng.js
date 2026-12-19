@@ -96,20 +96,17 @@ function run (binary, args, options, input) {
     const chunks = []
     let bytes = 0
     let failed = false
+    let completed = false
     const timer = setTimeout(stop, timeout)
 
     function stop () {
       if (failed) return
       failed = true
       clearTimeout(timer)
-      // A tool may still hold stdout open even after the CLI has exited.
-      if (child.pid) {
-        try {
-          if (detached) process.kill(-child.pid, 'SIGKILL')
-          else child.kill('SIGKILL')
-        } catch {
-          // The process may have exited between the timeout and the signal.
-        }
+      if (detached) {
+        if (child.connected) child.disconnect()
+      } else if (child.pid && child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL')
       }
       // Experiment errors are recorded remotely. Never include stderr or raw events.
       reject(new Error('Throng task process failed or timed out'))
@@ -123,9 +120,15 @@ function run (binary, args, options, input) {
       if (bytes > maxBuffer) return stop()
       chunks.push(chunk)
     })
-    child.once('close', code => {
+    if (detached) {
+      child.once('message', message => {
+        completed = message === 'complete'
+      })
+    }
+    child.once('close', (code, signal) => {
       clearTimeout(timer)
-      if (code !== 0) return stop()
+      const success = detached ? completed && signal === 'SIGKILL' : code === 0
+      if (!success) return stop()
       if (!failed) resolve(Buffer.concat(chunks).toString('utf8'))
     })
     if (detached && child.pid) child.send({ nodeOptions: NODE_OPTIONS })
