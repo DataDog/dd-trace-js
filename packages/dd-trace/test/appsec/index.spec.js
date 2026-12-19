@@ -417,6 +417,27 @@ describe('AppSec Index', function () {
       }, req)
     })
 
+    it('writes client.address instead of http.client_ip with OTel semantics', () => {
+      config.DD_TRACE_OTEL_SEMANTICS_ENABLED = true
+      const rootSpan = { addTags: sinon.stub() }
+      web.root.returns(rootSpan)
+
+      const req = {
+        url: '/path',
+        method: 'GET',
+        headers: { 'x-forwarded-for': '5.6.7.8' },
+        socket: { remoteAddress: '127.0.0.1' },
+      }
+      AppSec.incomingHttpStartTranslator({ req, res: {} })
+
+      sinon.assert.calledOnceWithExactly(rootSpan.addTags, {
+        '_dd.appsec.enabled': 1,
+        '_dd.runtime_family': 'nodejs',
+        'client.address': '5.6.7.8',
+      })
+      sinon.assert.calledOnceWithMatch(waf.run, { 'http.client_ip': '5.6.7.8' }, req)
+    })
+
     it('uses the configured client IP header before forwarded headers', () => {
       config.tracing.DD_TRACE_CLIENT_IP_HEADER = 'x-client-ip'
       const rootSpan = { addTags: sinon.stub() }

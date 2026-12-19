@@ -1,6 +1,7 @@
 'use strict'
 
 const { HTTP_CLIENT_IP } = require('../../../../../ext/tags')
+const { CLIENT_ADDRESS } = require('../../plugins/util/http-otel-semantics')
 const log = require('../../log')
 const web = require('../../plugins/util/web')
 const { extractIp } = require('../../plugins/util/ip_extractor')
@@ -78,7 +79,7 @@ function incomingHttpStartTranslator ({ req, res, abortController }) {
   rootSpan.addTags({
     '_dd.appsec.enabled': 1,
     '_dd.runtime_family': 'nodejs',
-    [HTTP_CLIENT_IP]: clientIp,
+    [config.DD_TRACE_OTEL_SEMANTICS_ENABLED ? CLIENT_ADDRESS : HTTP_CLIENT_IP]: clientIp,
   })
 
   if (config.tracing.DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED) {

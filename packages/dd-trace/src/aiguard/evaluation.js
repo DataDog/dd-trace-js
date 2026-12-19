@@ -21,6 +21,7 @@ const { ERROR_MESSAGE, ERROR_STACK, ERROR_TYPE, PROCESS_ID, SAMPLING_PRIORITY_KE
 const { MAX_META_KEY_LENGTH, MAX_META_VALUE_LENGTH } = require('../encode/tags-processors')
 const log = require('../log')
 const { keepTrace } = require('../priority_sampler')
+const { CLIENT_ADDRESS, USER_AGENT_ORIGINAL } = require('../plugins/util/http-otel-semantics')
 const { extractIp } = require('../plugins/util/ip_extractor')
 const { AI_GUARD } = require('../standalone/product')
 const telemetryMetrics = require('../telemetry/metrics')
@@ -275,6 +276,13 @@ const SERVICE_ENTRY_TAG_MAPPINGS = [
   [USER_ID, TAGS.USR_ID_TAG_KEY],
   [USER_SESSION_ID, TAGS.USR_SESSION_ID_TAG_KEY],
 ]
+
+// In OTel mode the service entry span records these under the OTel names instead.
+/** @type {Map<string, string>} */
+const OTEL_SERVICE_ENTRY_TAG_ALIASES = new Map([
+  [HTTP_USERAGENT, USER_AGENT_ORIGINAL],
+  [HTTP_CLIENT_IP, CLIENT_ADDRESS],
+])
 
 // Backend extra tags never override what the tracer computes itself, nor keys that control the
 // span or its trace (sampling, service, resource, error state). Internal _dd keys are covered by
@@ -593,7 +601,8 @@ class EvaluationReporter {
    */
   #setRootSpanClientIpTags (rootSpan) {
     const currentTags = rootSpan.context().getTags()
-    const needsHttpClientIp = !Object.hasOwn(currentTags, HTTP_CLIENT_IP)
+    const needsHttpClientIp = !Object.hasOwn(currentTags, HTTP_CLIENT_IP) &&
+      !Object.hasOwn(currentTags, CLIENT_ADDRESS)
     const needsNetworkClientIp = !Object.hasOwn(currentTags, NETWORK_CLIENT_IP)
 
     if (!needsHttpClientIp && !needsNetworkClientIp) return
@@ -607,7 +616,7 @@ class EvaluationReporter {
     if (needsHttpClientIp) {
       const clientIp = extractIp(this.#config.tracing.DD_TRACE_CLIENT_IP_HEADER, request)
       if (clientIp) {
-        newTags[HTTP_CLIENT_IP] = clientIp
+        newTags[this.#config.DD_TRACE_OTEL_SEMANTICS_ENABLED ? CLIENT_ADDRESS : HTTP_CLIENT_IP] = clientIp
         hasNewTags = true
       }
     }
@@ -634,7 +643,11 @@ class EvaluationReporter {
   #copyServiceEntryTagsToGuardSpan (guardSpan, rootSpan) {
     const rootTags = rootSpan.context().getTags()
     for (const [sourceTag, destinationTag] of SERVICE_ENTRY_TAG_MAPPINGS) {
-      const value = rootTags[sourceTag]
+      let value = rootTags[sourceTag]
+      if (value === undefined || value === null) {
+        const alias = OTEL_SERVICE_ENTRY_TAG_ALIASES.get(sourceTag)
+        if (alias !== undefined) value = rootTags[alias]
+      }
       if (value !== undefined && value !== null) {
         guardSpan.setTag(destinationTag, value)
       }

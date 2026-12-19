@@ -16,6 +16,7 @@ const { createInferredProxySpan, finishInferredProxySpan } = require('./inferred
 const { getServerStatusValidator } = require('./status-validator')
 const { extractURL, obfuscateQs, getQsObfuscator, calculateHttpEndpoint } = require('./url')
 const {
+  CLIENT_ADDRESS,
   HTTP_RESPONSE_STATUS_CODE,
   HTTP_STATUS_ERROR,
   INSTRUMENTATION_HTTP_RESOURCE,
@@ -569,11 +570,11 @@ function addRequestTags (context, spanType) {
   }
 
   // if client ip has already been set by appsec, no need to run it again
-  if (config.extractIp && !spanContext.hasTag(HTTP_CLIENT_IP)) {
+  if (config.extractIp && !spanContext.hasTag(HTTP_CLIENT_IP) && !spanContext.hasTag(CLIENT_ADDRESS)) {
     const clientIp = config.extractIp(config.clientIpHeader, req)
 
     if (clientIp) {
-      span.setTag(HTTP_CLIENT_IP, clientIp)
+      span.setTag(otelSemantics ? CLIENT_ADDRESS : HTTP_CLIENT_IP, clientIp)
       inferredProxySpan?.setTag(HTTP_CLIENT_IP, clientIp)
     }
   }

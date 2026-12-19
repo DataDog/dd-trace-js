@@ -1399,6 +1399,74 @@ describe('AIGuard SDK', () => {
     })
   })
 
+  describe('with OTel semantics', () => {
+    beforeEach(() => {
+      aiguard = new AIGuard(tracer, { ...config, DD_TRACE_OTEL_SEMANTICS_ENABLED: true })
+    })
+
+    it('writes client.address and not http.client_ip when the root span has no client IP', async () => {
+      mockRequest({
+        body: { data: { attributes: { action: 'ALLOW', reason: 'OK', is_blocking_enabled: false } } },
+      })
+
+      const req = { headers: { 'x-forwarded-for': '8.8.8.8' }, socket: { remoteAddress: '10.0.0.1' } }
+      await tracer.trace('root', async () => {
+        const legacyStorage = storage('legacy')
+        await legacyStorage.run(withRequest(legacyStorage.getStore(), req), () =>
+          aiguard.evaluate(prompt, { block: false })
+        )
+      })
+
+      await agent.assertSomeTraces(traces => {
+        const rootSpan = traces[0].find(span => span.name === 'root')
+        const guardSpan = traces[0].find(span => span.name === 'ai_guard')
+        assertObjectContains(rootSpan.meta, {
+          'client.address': '8.8.8.8',
+          [NETWORK_CLIENT_IP]: '10.0.0.1',
+        })
+        assert.ok(!Object.hasOwn(rootSpan.meta, HTTP_CLIENT_IP))
+        assert.strictEqual(guardSpan.meta['ai_guard.http.client_ip'], '8.8.8.8')
+      })
+    })
+
+    it('skips the client IP when the root span already has client.address', async () => {
+      mockRequest({
+        body: { data: { attributes: { action: 'ALLOW', reason: 'OK', is_blocking_enabled: false } } },
+      })
+
+      const req = { headers: { 'x-forwarded-for': '8.8.8.8' }, socket: { remoteAddress: '10.0.0.1' } }
+      await tracer.trace('root', { tags: { 'client.address': '1.1.1.1' } }, async () => {
+        const legacyStorage = storage('legacy')
+        await legacyStorage.run(withRequest(legacyStorage.getStore(), req), () =>
+          aiguard.evaluate(prompt, { block: false })
+        )
+      })
+
+      await agent.assertSomeTraces(traces => {
+        const rootSpan = traces[0].find(span => span.name === 'root')
+        const guardSpan = traces[0].find(span => span.name === 'ai_guard')
+        assert.strictEqual(rootSpan.meta['client.address'], '1.1.1.1')
+        assert.ok(!Object.hasOwn(rootSpan.meta, HTTP_CLIENT_IP))
+        assert.strictEqual(guardSpan.meta['ai_guard.http.client_ip'], '1.1.1.1')
+      })
+    })
+
+    it('copies user_agent.original to the ai_guard span', async () => {
+      mockRequest({
+        body: { data: { attributes: { action: 'ALLOW', reason: 'OK', is_blocking_enabled: false } } },
+      })
+
+      await tracer.trace('root', { tags: { 'user_agent.original': 'agent/1.0' } }, async () => {
+        await aiguard.evaluate(prompt, { block: false })
+      })
+
+      await agent.assertSomeTraces(traces => {
+        const guardSpan = traces[0].find(span => span.name === 'ai_guard')
+        assert.strictEqual(guardSpan.meta['ai_guard.http.useragent'], 'agent/1.0')
+      })
+    })
+  })
+
   it('parents the ai_guard span under the explicit childOf span', async () => {
     mockRequest({
       body: { data: { attributes: { action: 'ALLOW', reason: 'OK', is_blocking_enabled: false } } },
