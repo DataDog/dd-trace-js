@@ -116,6 +116,56 @@ describe('Plugin', () => {
           }
         })
 
+        for (const [attribute, value] of [['http.request.method', 'GET'], ['server.address', 'localhost']]) {
+          it(`records the OpenTelemetry attributes before inject and samples with ${attribute}`, async () => {
+            const otelTracer = await agent.load('http2', { server: false }, {
+              samplingRules: [{ tags: { [attribute]: value }, sampleRate: 0 }],
+            })
+            http2 = require(loadPlugin)
+            const injected = []
+            const originalInject = otelTracer._tracer.inject
+            otelTracer._tracer.inject = function (span, ...args) {
+              injected.push({ ...span.context().getTags() })
+              return originalInject.call(this, span, ...args)
+            }
+            try {
+              let priority
+              appListener = server((stream, headers) => {
+                priority = headers['x-datadog-sampling-priority']
+                stream.respond({ ':status': 200 })
+                stream.end()
+              }, () => {})
+              await once(appListener, 'listening')
+              const { port } = appListener.address()
+              const client = http2.connect(`${protocol}://localhost:${port}`)
+              try {
+                await once(client, 'connect')
+                const request = client.request({ ':path': '/user' })
+                request.resume()
+                request.end()
+                await once(request, 'close')
+              } finally {
+                client.close()
+              }
+
+              assert.strictEqual(injected.length, 1)
+              assertObjectContains(injected[0], {
+                'http.request.method': 'GET',
+                'url.full': `${protocol}://localhost:${port}/user`,
+                'server.address': 'localhost',
+                'server.port': port,
+              })
+              for (const key of ['http.method', 'http.url', 'out.host', 'network.destination.port']) {
+                assert.ok(!Object.hasOwn(injected[0], key), `${key} must not be recorded in OTel mode`)
+              }
+              // The rule rejects the trace when the request is sent, before the response arrives.
+              assert.strictEqual(priority, '-1')
+            } finally {
+              otelTracer._tracer.inject = originalInject
+            }
+          })
+        }
+
         it('emits OpenTelemetry client attributes and omits the Datadog ones', done => {
           const app = (stream, headers) => {
             stream.respond({ ':status': 200 })
