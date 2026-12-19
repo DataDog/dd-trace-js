@@ -3,13 +3,15 @@
 const assert = require('node:assert/strict')
 const { Agent } = require('node:http')
 
-const { describe, it, afterEach } = require('mocha')
+const { describe, it, afterEach, beforeEach } = require('mocha')
 
 require('../../setup/core')
 const agent = require('../agent')
 const { assertObjectContains } = require('../../../../../integration-tests/helpers')
 const { createInferredProxySpan } = require('../../../src/plugins/util/inferred_proxy')
 const httpRequest = require('../../setup/helpers/http-client')
+const { USER_KEEP } = require('../../../../../ext/priority')
+const PrioritySampler = require('../../../src/priority_sampler')
 
 // Create httpRequest instance with no connection pooling
 const httpClient = httpRequest.create({
@@ -909,5 +911,92 @@ describe('Inferred Proxy Spans - various edge case tests', function () {
         name: 'web.request',
       })
     })
+  })
+})
+
+describe('Inferred Proxy Spans - OTel attributes at span start', () => {
+  let tracer
+  let web
+  let config
+  let req
+  let res
+
+  beforeEach(() => {
+    tracer = require('../../../../dd-trace').init({ plugins: false })._tracer
+    tracer._config.tracing.DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED = true
+    web = require('../../../src/plugins/util/web')
+    config = web.normalizeConfig({ DD_TRACE_OTEL_SEMANTICS_ENABLED: true, clientIpEnabled: true })
+    req = {
+      method: 'GET',
+      url: '/test',
+      headers: {
+        host: 'localhost',
+        'x-forwarded-for': '8.8.8.8',
+        'x-dd-proxy': 'aws-apigateway',
+        'x-dd-proxy-request-time-ms': '1729780025473',
+        'x-dd-proxy-path': '/test',
+        'x-dd-proxy-httpmethod': 'POST',
+        'x-dd-proxy-domain-name': 'example.com',
+        'x-dd-proxy-stage': 'dev',
+      },
+    }
+    res = {
+      statusCode: 200,
+      end () {},
+      getHeader () {},
+      setHeader () {},
+      writeHead () {},
+    }
+  })
+
+  it('records the OTel attributes on the inferred span at creation and not the Datadog ones', () => {
+    web.startSpan(tracer, config, req, res, 'test.request')
+    const tags = web.getContext(req).inferredProxySpan.context().getTags()
+
+    assertObjectContains(tags, {
+      'span.kind': 'server',
+      'http.request.method': 'POST',
+      'url.scheme': 'https',
+      'server.address': 'example.com',
+      'server.port': 443,
+      'url.path': '/test',
+    })
+    for (const key of ['http.method', 'http.url', 'http.client_ip', 'http.status_code']) {
+      assert.ok(!Object.hasOwn(tags, key), `${key} must not be recorded in OTel mode`)
+    }
+  })
+
+  it('records the root path when the proxy request has no path header', () => {
+    delete req.headers['x-dd-proxy-path']
+    web.startSpan(tracer, config, req, res, 'test.request')
+    const tags = web.getContext(req).inferredProxySpan.context().getTags()
+
+    assertObjectContains(tags, { 'http.request.method': 'POST', 'url.path': '/', 'server.address': 'example.com' })
+  })
+
+  it('records client.address and http.response.status_code on the inferred span', () => {
+    web.startSpan(tracer, config, req, res, 'test.request')
+    const context = web.getContext(req)
+    const tags = context.inferredProxySpan.context().getTags()
+    assert.strictEqual(tags['client.address'], '8.8.8.8')
+
+    web.finishAll(context)
+
+    assert.strictEqual(tags['http.response.status_code'], 200)
+    assert.ok(!Object.hasOwn(tags, 'http.client_ip'))
+    assert.ok(!Object.hasOwn(tags, 'http.status_code'))
+  })
+
+  it('matches a sampling rule on http.request.method when the inferred span is the root', () => {
+    const span = web.startSpan(tracer, config, req, res, 'test.request')
+    const sampler = new PrioritySampler('test', {
+      DD_TRACE_SAMPLE_RATE: 0,
+      DD_TRACE_SAMPLING_RULES: [{ sampleRate: 1, tags: { 'http.request.method': 'POST' } }],
+    })
+
+    sampler.sample(span.context())
+
+    assert.strictEqual(span.context()._trace.started[0], web.getContext(req).inferredProxySpan)
+    assert.strictEqual(span.context()._sampling.priority, USER_KEEP)
   })
 })

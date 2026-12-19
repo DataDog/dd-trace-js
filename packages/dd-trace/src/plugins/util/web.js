@@ -575,7 +575,7 @@ function addRequestTags (context, spanType) {
 
     if (clientIp) {
       span.setTag(otelSemantics ? CLIENT_ADDRESS : HTTP_CLIENT_IP, clientIp)
-      inferredProxySpan?.setTag(HTTP_CLIENT_IP, clientIp)
+      inferredProxySpan?.setTag(otelSemantics ? CLIENT_ADDRESS : HTTP_CLIENT_IP, clientIp)
     }
   }
 
@@ -601,7 +601,7 @@ function addResponseTags (context) {
     ? { [HTTP_RESPONSE_STATUS_CODE]: Number(res.statusCode) }
     : { [HTTP_STATUS_CODE]: res.statusCode })
   inferredProxySpan?.addTags({
-    [HTTP_STATUS_CODE]: res.statusCode,
+    [context.config.DD_TRACE_OTEL_SEMANTICS_ENABLED ? HTTP_RESPONSE_STATUS_CODE : HTTP_STATUS_CODE]: res.statusCode,
   })
 
   addResponseHeaders(context)
