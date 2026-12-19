@@ -745,6 +745,33 @@ describe('Plugin', () => {
               })
             }
 
+            it('records the OTel attributes on the connection span when it starts', async () => {
+              const startChannel = dc.channel('tracing:ws:server:connect:start')
+              let live
+              const onStart = ctx => { live = { ...ctx.span.context().getTags() } }
+              startChannel.subscribe(onStart)
+              try {
+                wsServer.once('connection', socket => socket.close())
+                const socket = connectClient('/chat?a=1', { headers: { 'user-agent': 'test-user-agent' } })
+                await once(socket, 'close')
+              } finally {
+                startChannel.unsubscribe(onStart)
+              }
+
+              assertObjectContains(live, {
+                'http.request.method': 'GET',
+                'url.path': '/chat',
+                'url.scheme': 'http',
+                'url.query': 'a=1',
+                'server.address': '127.0.0.1',
+                'server.port': clientPort,
+                'user_agent.original': 'test-user-agent',
+              })
+              for (const key of ['http.method', 'http.url', 'http.useragent', 'http.status_code']) {
+                assert.ok(!Object.hasOwn(live, key), `${key} must not be recorded in OTel mode`)
+              }
+            })
+
             it('preserves the path when the server closes the connection', async () => {
               wsServer.once('connection', socket => socket.close(1000, 'done'))
               const trace = agent.assertSomeTraces(traces => {
