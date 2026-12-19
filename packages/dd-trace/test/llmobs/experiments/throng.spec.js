@@ -1,10 +1,13 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { mkdtempSync, rmSync, writeFileSync } = require('node:fs')
+const { spawn } = require('node:child_process')
+const { EventEmitter } = require('node:events')
+const { existsSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
-const { Writable } = require('node:stream')
+const { PassThrough, Writable } = require('node:stream')
+const { setTimeout: delay } = require('node:timers/promises')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const proxyquire = require('proxyquire')
@@ -23,23 +26,25 @@ describe('Throng experiment task', () => {
     result = { type: 'result', exit_code: 0, outcome: { text: 'inspect migrations' } }
     createTask = proxyquire('../../../src/llmobs/experiments/throng', {
       'node:child_process': {
-        execFile (binary, args, options, callback) {
+        spawn (binary, args, options) {
           const call = { binary, args, options, stdin: '' }
           calls.push(call)
-          return {
-            stdin: new Writable({
-              write (chunk, encoding, done) {
-                call.stdin += chunk
-                done()
-              },
-              final (done) {
-                done()
-                if (result instanceof Error) return callback(result)
-                if (binary === 'mise') return callback(undefined, join(repo, 'throng'))
-                callback(undefined, 'intermediate event\n' + JSON.stringify(result) + '\n')
-              },
-            }),
-          }
+          const child = new EventEmitter()
+          child.stdout = new PassThrough()
+          child.stdin = new Writable({
+            write (chunk, encoding, done) {
+              call.stdin += chunk
+              done()
+            },
+            final (done) {
+              done()
+              if (result instanceof Error) return child.emit('error', result)
+              const output = binary === 'mise' ? join(repo, 'throng') : 'intermediate event\n' + JSON.stringify(result)
+              child.stdout.end(output)
+              child.emit('close', 0)
+            },
+          })
+          return child
         },
       },
     })
@@ -85,6 +90,23 @@ describe('Throng experiment task', () => {
     await assert.rejects(task('review'), /did not finish/)
     result = new Error('sensitive stderr')
     await assert.rejects(task('review'), { message: 'Throng task process failed or timed out' })
+  })
+
+  it('stops a tool holding stdout open after the CLI exits on POSIX', async function () {
+    if (process.platform === 'win32') this.skip()
+    this.timeout(5000)
+    const factory = proxyquire('../../../src/llmobs/experiments/throng', {
+      'node:child_process': {
+        spawn (binary, args, options) {
+          return spawn('/bin/sh', ['-c', 'touch ready; (sleep 1; touch survived) & exit 0'], options)
+        },
+      },
+    })
+    const task = factory({ repo, model: 'ollama/local', timeout: 300 })
+    await assert.rejects(task('plan'), /timed out/)
+    await delay(1100)
+    assert.ok(existsSync(join(repo, 'ready')))
+    assert.ok(!existsSync(join(repo, 'survived')))
   })
 
   it('validates operator settings before execution', () => {

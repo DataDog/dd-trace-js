@@ -1,6 +1,6 @@
 'use strict'
 
-const { execFile } = require('node:child_process')
+const { spawn } = require('node:child_process')
 const { lstat } = require('node:fs/promises')
 const { isAbsolute, join } = require('node:path')
 
@@ -9,7 +9,8 @@ const release = 'aqua:Mattbusel/throng@0.5.20'
 /**
  * Build a read-only experiment task for a trusted, isolated repository.
  * Dataset values are plain prompts. The caller owns the checkout, model
- * and installation policy, never the experiment config or dataset.
+ * and installation policy, never the experiment config or dataset. A timeout
+ * stops the process group on POSIX and the direct child on Windows.
  *
  * @param {{ repo: string, model: string, install?: boolean, timeout?: number }} options
  * @returns {(input: string) => Promise<string>}
@@ -72,22 +73,51 @@ function createThrongTask ({ repo, model, install = false, timeout = 300_000 }) 
 /**
  * @param {string} binary
  * @param {string[]} args
- * @param {import('node:child_process').ExecFileOptions} options
+ * @param {{ cwd: string, timeout: number, maxBuffer: number, windowsHide: boolean }} options
  * @param {string} [input]
  * @returns {Promise<string>}
  */
 function run (binary, args, options, input) {
   return new Promise((resolve, reject) => {
-    const child = execFile(binary, args, { ...options, encoding: 'utf8' }, (err, stdout) => {
-      // Experiment errors are recorded remotely. Never include child stderr or raw events.
-      if (err) return reject(new Error('Throng task process failed or timed out'))
-      resolve(stdout)
+    const { timeout, maxBuffer, ...settings } = options
+    const detached = process.platform !== 'win32'
+    const child = spawn(binary, args, { ...settings, detached, stdio: ['pipe', 'pipe', 'ignore'] })
+    const chunks = []
+    let bytes = 0
+    let failed = false
+    const timer = setTimeout(stop, timeout)
+
+    function stop () {
+      if (failed) return
+      failed = true
+      clearTimeout(timer)
+      // A tool may still hold stdout open even after the CLI has exited.
+      if (child.pid) {
+        try {
+          if (detached) process.kill(-child.pid, 'SIGKILL')
+          else child.kill('SIGKILL')
+        } catch {
+          // The process may have exited between the timeout and the signal.
+        }
+      }
+      // Experiment errors are recorded remotely. Never include stderr or raw events.
+      reject(new Error('Throng task process failed or timed out'))
+    }
+
+    child.once('error', stop)
+    child.stdin.once('error', stop)
+    child.stdout.once('error', stop)
+    child.stdout.on('data', chunk => {
+      bytes += chunk.length
+      if (bytes > maxBuffer) return stop()
+      chunks.push(chunk)
     })
-    child.stdin?.once('error', () => {
-      child.kill()
-      reject(new Error('Could not deliver Throng input'))
+    child.once('close', code => {
+      clearTimeout(timer)
+      if (code !== 0) return stop()
+      if (!failed) resolve(Buffer.concat(chunks).toString('utf8'))
     })
-    child.stdin?.end(input)
+    child.stdin.end(input)
   })
 }
 
