@@ -104,6 +104,36 @@ describe('Plugin', () => {
           }
         })
 
+        it('records the OpenTelemetry client attributes before the trace context is injected', async () => {
+          const injected = []
+          const originalInject = tracer._tracer.inject
+          tracer._tracer.inject = function (span, ...args) {
+            injected.push({ ...span.context().getTags() })
+            return originalInject.call(this, span, ...args)
+          }
+          try {
+            appListener = server((req, res) => res.end(), () => {})
+            await once(appListener, 'listening')
+            const { port } = appListener.address()
+            const traceReceived = agent.assertFirstTraceSpan(() => {})
+            const request = http.get(`${protocol}://localhost:${port}/user?a=1`, response => response.resume())
+            await Promise.all([traceReceived, once(request, 'close')])
+
+            assert.strictEqual(injected.length, 1)
+            assertObjectContains(injected[0], {
+              'http.request.method': 'GET',
+              'url.full': `${protocol}://localhost:${port}/user?a=1`,
+              'server.address': 'localhost',
+              'server.port': port,
+            })
+            for (const key of ['http.method', 'http.url', 'out.host', 'http.status_code', 'network.destination.port']) {
+              assert.ok(!Object.hasOwn(injected[0], key), `${key} must not be recorded in OTel mode`)
+            }
+          } finally {
+            tracer._tracer.inject = originalInject
+          }
+        })
+
         it('emits OpenTelemetry client attributes and omits the Datadog ones', async () => {
           const app = express()
           app.all('/user', (req, res) => {
@@ -141,6 +171,30 @@ describe('Plugin', () => {
           const request = http.request(`${protocol}://localhost:${port}/user`, { method: 'PROPFIND' }, response => response.resume())
           request.end()
           await Promise.all([traceReceived, once(request, 'close')])
+        })
+
+        describe('with a tag sampling rule on an OpenTelemetry attribute', () => {
+          for (const [attribute, value] of [['http.request.method', 'GET'], ['server.address', 'localhost']]) {
+            it(`samples a root client span at inject using ${attribute}`, async () => {
+              await agent.close()
+              tracer = await agent.load('http', { server: false }, {
+                samplingRules: [{ tags: { [attribute]: value }, sampleRate: 0 }],
+              })
+              http = require(pluginToBeLoaded)
+              let priority
+              appListener = server((req, res) => {
+                priority = req.headers['x-datadog-sampling-priority']
+                res.end()
+              }, () => {})
+              await once(appListener, 'listening')
+              const { port } = appListener.address()
+              const request = http.get(`${protocol}://localhost:${port}/user`, response => response.resume())
+              await once(request, 'close')
+
+              // The rule rejects the trace when the request is sent, before any response arrives.
+              assert.strictEqual(priority, '-1')
+            })
+          }
         })
 
         for (const scenario of [

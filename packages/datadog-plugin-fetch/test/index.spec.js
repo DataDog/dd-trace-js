@@ -2,6 +2,8 @@
 
 const assert = require('node:assert/strict')
 
+const { once } = require('node:events')
+
 const { afterEach, beforeEach, describe, it } = require('mocha')
 
 const tags = require('../../../ext/tags')
@@ -78,6 +80,56 @@ describe('Plugin', function () {
 
           fetch(`http://localhost:${port}/user?foo=bar`)
         })
+      })
+    })
+
+    describe('with OTel semantics enabled and a tag sampling rule', () => {
+      let tracer
+
+      beforeEach(async () => {
+        process.env.DD_TRACE_OTEL_SEMANTICS_ENABLED = 'true'
+        tracer = await agent.load('fetch', {}, {
+          samplingRules: [{ tags: { 'http.request.method': 'GET' }, sampleRate: 0 }],
+        })
+        fetch = globalThis.fetch
+      })
+
+      afterEach(() => {
+        delete process.env.DD_TRACE_OTEL_SEMANTICS_ENABLED
+      })
+
+      it('records the OTel attributes before inject and samples with them', async () => {
+        const injected = []
+        const originalInject = tracer._tracer.inject
+        tracer._tracer.inject = function (span, ...args) {
+          injected.push({ ...span.context().getTags() })
+          return originalInject.call(this, span, ...args)
+        }
+        try {
+          let priority
+          appListener = server((req, res) => {
+            priority = req.headers['x-datadog-sampling-priority']
+            res.end()
+          }, () => {})
+          await once(appListener, 'listening')
+          const { port } = appListener.address()
+          await (await fetch(`http://localhost:${port}/user`)).text()
+
+          assert.strictEqual(injected.length, 1)
+          assertObjectContains(injected[0], {
+            'http.request.method': 'GET',
+            'url.full': `http://localhost:${port}/user`,
+            'server.address': 'localhost',
+            'server.port': port,
+          })
+          for (const key of ['http.method', 'http.url', 'out.host']) {
+            assert.ok(!Object.hasOwn(injected[0], key), `${key} must not be recorded in OTel mode`)
+          }
+          // The rule on http.request.method rejects the trace before the response arrives.
+          assert.strictEqual(priority, '-1')
+        } finally {
+          tracer._tracer.inject = originalInject
+        }
       })
     })
 
