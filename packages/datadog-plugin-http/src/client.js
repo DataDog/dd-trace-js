@@ -9,9 +9,12 @@ const formats = require('../../../ext/formats')
 const HTTP_HEADERS = formats.HTTP_HEADERS
 const urlFilter = require('../../dd-trace/src/plugins/util/urlfilter')
 const {
+  HTTP_RESPONSE_STATUS_CODE,
   HTTP_STATUS_ERROR,
   INSTRUMENTATION_HTTP_RESOURCE,
   otelHttpResourceName,
+  setOtelClientUrlTags,
+  setOtelRequestMethod,
 } = require('../../dd-trace/src/plugins/util/http-otel-semantics')
 const { getClientStatusValidator } = require('../../dd-trace/src/plugins/util/status-validator')
 const { buildClientHttpUrl, getQsObfuscator } = require('../../dd-trace/src/plugins/util/url')
@@ -67,12 +70,18 @@ class HttpClientPlugin extends ClientPlugin {
       'span.kind': 'client',
       'resource.name': resource,
       'span.type': 'http',
-      'http.method': method,
-      'http.url': otelUrl,
-      'out.host': hostname,
     }
+    let metrics
     if (otelSemantics) {
+      // Recorded at span creation so sampling rules and `inject` below see the OTel names.
+      setOtelRequestMethod(meta, method)
+      setOtelClientUrlTags(meta, { url: otelUrl, hostname, port: options.port })
       meta[INSTRUMENTATION_HTTP_RESOURCE] = resource
+    } else {
+      meta['http.method'] = method
+      meta['http.url'] = otelUrl
+      meta['out.host'] = hostname
+      metrics = { [CLIENT_PORT_KEY]: Number.parseInt(options.port, 10) }
     }
 
     const span = this.startSpan(this.operationName(), {
@@ -80,9 +89,7 @@ class HttpClientPlugin extends ClientPlugin {
       integrationName: this.component,
       service: this.serviceName({ pluginConfig: this.config, sessionDetails: extractSessionDetails(options) }),
       meta,
-      metrics: {
-        [CLIENT_PORT_KEY]: Number.parseInt(options.port, 10),
-      },
+      metrics,
     }, false)
 
     // TODO: Figure out a better way to do this for any span.
@@ -134,7 +141,7 @@ class HttpClientPlugin extends ClientPlugin {
     if (res) {
       const status = res.status || res.statusCode
 
-      span.setTag(HTTP_STATUS_CODE, status)
+      span.setTag(this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED ? HTTP_RESPONSE_STATUS_CODE : HTTP_STATUS_CODE, status)
 
       if (!this.config.validateStatus(status)) {
         span.setTag('error', 1)
