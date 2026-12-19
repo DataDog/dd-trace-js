@@ -124,6 +124,10 @@ function decomposeServerUrl (url) {
 
 const ERROR_TYPE = 'error.type'
 
+// OTel attributes that a server span derives from `http.url` at span start. A client span records
+// the destination separately (`server.address`, `server.port`), so only `url.full` is derived there.
+const SERVER_URL_DERIVED_META_KEYS = new Set([URL_PATH, URL_QUERY, URL_SCHEME, SERVER_ADDRESS])
+
 function toHttpScheme (scheme) {
   if (scheme === 'ws') return 'http'
   if (scheme === 'wss') return 'https'
@@ -171,6 +175,98 @@ function defaultPortForUrl (url) {
 }
 
 /**
+ * Record `http.request.method`, plus `http.request.method_original` when the verb is not a known
+ * HTTP method (the value becomes `_OTHER`), as the OTel HTTP semantic conventions require.
+ *
+ * @param {Record<string, unknown>} tags
+ * @param {string} method
+ */
+function setOtelRequestMethod (tags, method) {
+  if (KNOWN_METHODS.has(method)) {
+    tags[HTTP_REQUEST_METHOD] = method
+  } else {
+    tags[HTTP_REQUEST_METHOD] = '_OTHER'
+    tags[HTTP_REQUEST_METHOD_ORIGINAL] = method
+  }
+}
+
+/**
+ * Split a `Host` header (or `:authority`) value into `server.address` and `server.port`
+ * without parsing a URL. Returns an empty object when the host is missing.
+ *
+ * @param {string | undefined} host
+ * @param {string | undefined} scheme
+ * @returns {{ address?: string, port?: number }}
+ */
+function splitHost (host, scheme) {
+  if (typeof host !== 'string' || host === '' || host === 'undefined') return {}
+
+  let address = host
+  let rawPort
+  if (host.charCodeAt(0) === 91 /* [ */) {
+    const close = host.indexOf(']')
+    if (close === -1) return {}
+    address = host.slice(1, close)
+    if (host.charCodeAt(close + 1) === 58 /* : */) rawPort = host.slice(close + 2)
+  } else {
+    const colon = host.lastIndexOf(':')
+    if (colon !== -1) {
+      address = host.slice(0, colon)
+      rawPort = host.slice(colon + 1)
+    }
+  }
+  if (address === '') return {}
+
+  let port
+  if (rawPort) {
+    port = Number.parseInt(rawPort, 10)
+    if (!Number.isFinite(port)) port = undefined
+  } else {
+    port = defaultPortForUrl(`${scheme}:`)
+  }
+  // Port 0 is not a usable server port; leave `server.port` unset.
+  if (port === 0) port = undefined
+  return { address, port }
+}
+
+/**
+ * Record `url.path`, `url.query`, `url.scheme`, `server.address` and `server.port` for a server
+ * request from data that is already at hand. Never parses a URL, so it is cheap enough for the
+ * request hot path. The target's query must already be obfuscated.
+ *
+ * @param {Record<string, unknown>} tags
+ * @param {{ scheme?: string, host?: string, target: string }} parts `target` is the request target
+ *   (`req.originalUrl || req.url`).
+ */
+function setOtelServerUrlTags (tags, { scheme, host, target }) {
+  const queryIndex = target.indexOf('?')
+  const path = queryIndex === -1 ? target : target.slice(0, queryIndex)
+  tags[URL_PATH] = path || '/'
+  if (queryIndex !== -1 && queryIndex < target.length - 1) tags[URL_QUERY] = target.slice(queryIndex + 1)
+
+  if (scheme !== undefined) tags[URL_SCHEME] = toHttpScheme(scheme)
+
+  const { address, port } = splitHost(host, scheme)
+  if (address !== undefined) tags[SERVER_ADDRESS] = address
+  if (port !== undefined) tags[SERVER_PORT] = port
+}
+
+/**
+ * Record `url.full` (credentials redacted), `server.address` and `server.port` for a client
+ * request. `server.port` falls back to the scheme default when the request names no port.
+ *
+ * @param {Record<string, unknown>} tags
+ * @param {{ url: string, hostname?: string, port?: number | string }} parts
+ */
+function setOtelClientUrlTags (tags, { url, hostname, port }) {
+  tags[URL_FULL] = redactUrlCredentials(url)
+  if (hostname !== undefined) tags[SERVER_ADDRESS] = stripIpv6Brackets(hostname)
+  let serverPort = typeof port === 'string' ? Number.parseInt(port, 10) : port
+  if (serverPort === undefined || !Number.isFinite(serverPort)) serverPort = defaultPortForUrl(url)
+  if (serverPort !== undefined) tags[SERVER_PORT] = serverPort
+}
+
+/**
  * @typedef {object} FormattedHttpSpan
  * @property {Record<string, string>} meta
  * @property {Record<string, number>} metrics
@@ -178,13 +274,14 @@ function defaultPortForUrl (url) {
  */
 
 /**
- * Rewrite a formatted span's Datadog HTTP tags to OpenTelemetry HTTP
- * semantic-convention names, in place. Called at serialization time (from
- * `span_format`) when `DD_TRACE_OTEL_SEMANTICS_ENABLED` is set, so every HTTP
- * integration is covered from one place. No-op for non-HTTP spans. The span
- * keeps the Datadog tag names throughout its lifetime — only the serialized
- * output is renamed — so runtime consumers (peer.service, AppSec)
- * are unaffected.
+ * Normalize a formatted span's HTTP tags to OpenTelemetry HTTP semantic-convention names, in
+ * place. Called at serialization time (from `span_format`) when `DD_TRACE_OTEL_SEMANTICS_ENABLED`
+ * is set. No-op for non-HTTP spans.
+ *
+ * Integrations that record OTel names when they create the span pass through unchanged. This
+ * is also a fallback for spans that still carry Datadog names (integrations not yet migrated,
+ * manual spans, hooks): a Datadog key, when present, is converted and wins over a captured
+ * OTel value.
  *
  * @param {FormattedHttpSpan} formattedSpan
  */
@@ -193,9 +290,13 @@ function applyHttpOtelSemantics (formattedSpan) {
   const metrics = formattedSpan.metrics
   const method = meta['http.method']
   const url = meta['http.url']
+  const otelMethod = meta[HTTP_REQUEST_METHOD]
   // Hooks can remove the method and URL; the resource marker still identifies HTTP spans whose
   // remaining tags need renaming.
-  if (method === undefined && url === undefined && meta[INSTRUMENTATION_HTTP_RESOURCE] === undefined) {
+  if (
+    method === undefined && url === undefined && otelMethod === undefined &&
+    meta[INSTRUMENTATION_HTTP_RESOURCE] === undefined
+  ) {
     // Rebuild to remove an orphaned internal marker without demoting `meta` to V8 dictionary mode.
     if (Object.hasOwn(meta, HTTP_STATUS_ERROR)) {
       const cleanMeta = {}
@@ -211,34 +312,46 @@ function applyHttpOtelSemantics (formattedSpan) {
   // keys. Deleting them in place demotes the formatted span to V8 dictionary
   // mode (~40% slower than this rebuild, measured); a fresh object keeps fast
   // properties and can't leak a renamed key as `undefined` on the OTLP path.
+  // A Datadog key wins over the OTel value recorded at span start: when a hook sets `http.url` or
+  // `http.method`, the OTel attributes derived from them are recomputed below, so the recorded ones
+  // would be stale (for example a query the hook removed).
+  const kind = meta['span.kind']
+  const isServer = kind === 'server'
   const newMeta = {}
   for (const key of Object.keys(meta)) {
-    if (!DD_HTTP_META_KEYS.has(key)) newMeta[key] = meta[key]
+    if (DD_HTTP_META_KEYS.has(key)) continue
+    if (url !== undefined && (isServer ? SERVER_URL_DERIVED_META_KEYS.has(key) : key === URL_FULL)) continue
+    if (method !== undefined && key === HTTP_REQUEST_METHOD_ORIGINAL) continue
+    newMeta[key] = meta[key]
   }
 
   const newMetrics = {}
   for (const key of Object.keys(metrics)) {
-    if (key !== NETWORK_DESTINATION_PORT) newMetrics[key] = metrics[key]
+    if (key === NETWORK_DESTINATION_PORT || (url !== undefined && isServer && key === SERVER_PORT)) continue
+    newMetrics[key] = metrics[key]
   }
 
-  const kind = meta['span.kind']
-
-  if (method !== undefined) {
-    if (KNOWN_METHODS.has(method)) {
-      newMeta[HTTP_REQUEST_METHOD] = method
-    } else {
-      newMeta[HTTP_REQUEST_METHOD] = '_OTHER'
-      newMeta[HTTP_REQUEST_METHOD_ORIGINAL] = method
-    }
-    // Comparing against the recorded value keeps a manual resource shaped like "GET /custom".
-    if (isInstrumentationOwnedResource(formattedSpan.resource, meta[INSTRUMENTATION_HTTP_RESOURCE])) {
-      formattedSpan.resource = otelHttpResourceName(method, kind === 'server' ? meta['http.route'] : undefined)
-    }
+  if (method !== undefined) setOtelRequestMethod(newMeta, method)
+  // An already-recorded OTel method is `_OTHER` for unknown verbs and names the span `HTTP`.
+  const resourceMethod = method ?? otelMethod
+  // Comparing against the recorded value keeps a manual resource shaped like "GET /custom".
+  if (
+    resourceMethod !== undefined &&
+    isInstrumentationOwnedResource(formattedSpan.resource, meta[INSTRUMENTATION_HTTP_RESOURCE])
+  ) {
+    formattedSpan.resource = otelHttpResourceName(resourceMethod, kind === 'server' ? meta['http.route'] : undefined)
   }
 
-  const status = meta['http.status_code']
+  let status = meta['http.status_code']
   let statusCode
-  if (status !== undefined) {
+  if (status === undefined) {
+    // Recorded under the OTel name when the span was created; the tag bag stores it as a metric.
+    const recorded = metrics[HTTP_RESPONSE_STATUS_CODE]
+    if (recorded !== undefined) {
+      statusCode = recorded
+      status = String(recorded)
+    }
+  } else {
     statusCode = Number.parseInt(status, 10)
     if (Number.isFinite(statusCode)) newMetrics[HTTP_RESPONSE_STATUS_CODE] = statusCode
   }
@@ -267,8 +380,8 @@ function applyHttpOtelSemantics (formattedSpan) {
     if (outHost !== undefined) newMeta[SERVER_ADDRESS] = stripIpv6Brackets(outHost)
     const clientPort = metrics[NETWORK_DESTINATION_PORT]
     if (clientPort === undefined) {
-      // server.port is required for client spans; fall back to the scheme default.
-      const defaultPort = defaultPortForUrl(url)
+      // server.port is required for client spans; keep a recorded one, else fall back to the scheme default.
+      const defaultPort = newMetrics[SERVER_PORT] === undefined ? defaultPortForUrl(url) : undefined
       if (defaultPort !== undefined) newMetrics[SERVER_PORT] = defaultPort
     } else {
       newMetrics[SERVER_PORT] = clientPort
@@ -290,8 +403,22 @@ module.exports = {
   HTTP_STATUS_ERROR,
   INSTRUMENTATION_HTTP_RESOURCE,
   NETWORK_PEER_ADDRESS, // imported by web.js (set from req.socket, not at serialization)
+  HTTP_REQUEST_METHOD,
+  HTTP_RESPONSE_STATUS_CODE,
+  URL_FULL,
+  URL_PATH,
+  URL_SCHEME,
+  URL_QUERY,
+  SERVER_ADDRESS,
+  SERVER_PORT,
+  USER_AGENT_ORIGINAL,
+  CLIENT_ADDRESS,
+  HTTP_REQUEST_METHOD_ORIGINAL,
   isInstrumentationOwnedResource,
   otelHttpResourceName,
   setInstrumentationHttpResource,
+  setOtelRequestMethod,
+  setOtelServerUrlTags,
+  setOtelClientUrlTags,
   applyHttpOtelSemantics,
 }

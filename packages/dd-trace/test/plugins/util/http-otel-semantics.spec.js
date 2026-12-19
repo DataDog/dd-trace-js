@@ -7,6 +7,9 @@ const {
   INSTRUMENTATION_HTTP_RESOURCE,
   applyHttpOtelSemantics,
   otelHttpResourceName,
+  setOtelClientUrlTags,
+  setOtelRequestMethod,
+  setOtelServerUrlTags,
 } = require('../../../src/plugins/util/http-otel-semantics')
 
 describe('http-otel-semantics', () => {
@@ -482,6 +485,262 @@ describe('http-otel-semantics', () => {
       )
 
       assert.ok(!Object.hasOwn(span.meta, 'error.type'))
+    })
+  })
+
+  describe('record-time helpers', () => {
+    describe('setOtelRequestMethod', () => {
+      it('records a known method as is', () => {
+        const tags = {}
+        setOtelRequestMethod(tags, 'POST')
+        assert.deepStrictEqual(tags, { 'http.request.method': 'POST' })
+      })
+
+      it('records an unknown method as _OTHER and keeps the original', () => {
+        const tags = {}
+        setOtelRequestMethod(tags, 'PROPFIND')
+        assert.deepStrictEqual(tags, {
+          'http.request.method': '_OTHER',
+          'http.request.method_original': 'PROPFIND',
+        })
+      })
+    })
+
+    describe('setOtelServerUrlTags', () => {
+      for (const [name, parts, expected] of [
+        ['host with port and query', { scheme: 'http', host: 'localhost:8080', target: '/a/b?x=1' }, {
+          'url.scheme': 'http',
+          'server.address': 'localhost',
+          'server.port': 8080,
+          'url.path': '/a/b',
+          'url.query': 'x=1',
+        }],
+        ['default http port', { scheme: 'http', host: 'h', target: '/p' }, {
+          'url.scheme': 'http', 'server.address': 'h', 'server.port': 80, 'url.path': '/p',
+        }],
+        ['default https port', { scheme: 'https', host: 'h', target: '/p' }, {
+          'url.scheme': 'https', 'server.address': 'h', 'server.port': 443, 'url.path': '/p',
+        }],
+        ['IPv6 host with port', { scheme: 'http', host: '[::1]:3000', target: '/p' }, {
+          'url.scheme': 'http', 'server.address': '::1', 'server.port': 3000, 'url.path': '/p',
+        }],
+        ['IPv6 host without port', { scheme: 'http', host: '[::1]', target: '/p' }, {
+          'url.scheme': 'http', 'server.address': '::1', 'server.port': 80, 'url.path': '/p',
+        }],
+        ['missing host', { scheme: 'http', host: undefined, target: '/p' }, {
+          'url.scheme': 'http', 'url.path': '/p',
+        }],
+        ['host of "undefined"', { scheme: 'http', host: 'undefined', target: '/p' }, {
+          'url.scheme': 'http', 'url.path': '/p',
+        }],
+        ['port 0', { scheme: 'http', host: 'h:0', target: '/p' }, {
+          'url.scheme': 'http', 'server.address': 'h', 'url.path': '/p',
+        }],
+        ['empty query', { scheme: 'http', host: 'h', target: '/p?' }, {
+          'url.scheme': 'http', 'server.address': 'h', 'server.port': 80, 'url.path': '/p',
+        }],
+        ['ws scheme maps to http', { scheme: 'ws', host: 'h', target: '/p' }, {
+          'url.scheme': 'http', 'server.address': 'h', 'server.port': 80, 'url.path': '/p',
+        }],
+        ['empty target', { scheme: 'http', host: 'h', target: '' }, {
+          'url.scheme': 'http', 'server.address': 'h', 'server.port': 80, 'url.path': '/',
+        }],
+      ]) {
+        it(`records ${name}`, () => {
+          const tags = {}
+          setOtelServerUrlTags(tags, parts)
+          assert.deepStrictEqual(tags, expected)
+        })
+      }
+    })
+
+    describe('setOtelClientUrlTags', () => {
+      it('records the URL, host and explicit port', () => {
+        const tags = {}
+        setOtelClientUrlTags(tags, { url: 'http://localhost:8080/u?x=1', hostname: 'localhost', port: 8080 })
+        assert.deepStrictEqual(tags, {
+          'url.full': 'http://localhost:8080/u?x=1', 'server.address': 'localhost', 'server.port': 8080,
+        })
+      })
+
+      it('uses the scheme default port, strips IPv6 brackets and redacts credentials', () => {
+        const tags = {}
+        setOtelClientUrlTags(tags, { url: 'https://user:pw@[::1]/u', hostname: '[::1]' })
+        assert.deepStrictEqual(tags, {
+          'url.full': 'https://REDACTED:REDACTED@[::1]/u', 'server.address': '::1', 'server.port': 443,
+        })
+      })
+
+      it('accepts a numeric string port', () => {
+        const tags = {}
+        setOtelClientUrlTags(tags, { url: 'http://h:81/', hostname: 'h', port: '81' })
+        assert.strictEqual(tags['server.port'], 81)
+      })
+    })
+  })
+
+  describe('applyHttpOtelSemantics with recorded OTel attributes', () => {
+    const run = (meta, metrics = {}, error = 0, resource) => {
+      const span = { meta, metrics, error, resource }
+      applyHttpOtelSemantics(span)
+      return span
+    }
+
+    it('passes through a span that carries only OTel keys', () => {
+      const meta = {
+        'span.kind': 'server',
+        'http.request.method': 'POST',
+        'url.path': '/x',
+        'url.scheme': 'http',
+        'server.address': 'localhost',
+        'user_agent.original': 'ua',
+        'client.address': '1.2.3.4',
+        'http.route': '/x',
+        [INSTRUMENTATION_HTTP_RESOURCE]: 'POST /x',
+      }
+      const span = run(meta, { 'server.port': 8080, 'http.response.status_code': 200 }, 0, 'POST /x')
+
+      assert.deepStrictEqual(span.meta, {
+        'span.kind': 'server',
+        'http.request.method': 'POST',
+        'url.path': '/x',
+        'url.scheme': 'http',
+        'server.address': 'localhost',
+        'user_agent.original': 'ua',
+        'client.address': '1.2.3.4',
+        'http.route': '/x',
+      })
+      assert.deepStrictEqual(span.metrics, { 'server.port': 8080, 'http.response.status_code': 200 })
+      assert.strictEqual(span.resource, 'POST /x')
+    })
+
+    it('lets a Datadog key win over a captured OTel value', () => {
+      const span = run({
+        'span.kind': 'server',
+        'http.request.method': 'GET',
+        'http.method': 'POST',
+        'url.path': '/old',
+        'http.url': 'http://h:81/new?q=1',
+        'user_agent.original': 'old',
+        'http.useragent': 'new',
+      }, { 'server.port': 80 })
+
+      assert.strictEqual(span.meta['http.request.method'], 'POST')
+      assert.strictEqual(span.meta['url.path'], '/new')
+      assert.strictEqual(span.meta['url.query'], 'q=1')
+      assert.strictEqual(span.meta['user_agent.original'], 'new')
+      assert.strictEqual(span.metrics['server.port'], 81)
+      assert.ok(!('http.method' in span.meta))
+      assert.ok(!('http.url' in span.meta))
+    })
+
+    it('drops the recorded URL attributes when a hook sets an http.url without them', () => {
+      const span = run({
+        'span.kind': 'server',
+        'http.request.method': 'GET',
+        'url.path': '/old',
+        'url.query': 'email=a@b.com',
+        'url.scheme': 'https',
+        'server.address': 'old-host',
+        'http.url': 'http://new-host/new',
+      }, { 'server.port': 8443 })
+
+      assert.strictEqual(span.meta['url.path'], '/new')
+      assert.strictEqual(span.meta['url.scheme'], 'http')
+      assert.strictEqual(span.meta['server.address'], 'new-host')
+      assert.ok(!('url.query' in span.meta))
+      assert.strictEqual(span.metrics['server.port'], 80)
+    })
+
+    it('drops a recorded url.full but keeps the destination when a hook sets an http.url on a client span', () => {
+      const span = run({
+        'span.kind': 'client',
+        'http.request.method': 'GET',
+        'url.full': 'https://old-host:8443/old?email=a@b.com',
+        'server.address': 'old-host',
+        'http.url': 'https://old-host:8443/new',
+      }, { 'server.port': 8443 })
+
+      assert.strictEqual(span.meta['url.full'], 'https://old-host:8443/new')
+      assert.strictEqual(span.meta['server.address'], 'old-host')
+      assert.strictEqual(span.metrics['server.port'], 8443)
+    })
+
+    it('keeps a recorded explicit client port when the hook URL names the same port', () => {
+      const span = run({
+        'span.kind': 'client',
+        'http.request.method': 'GET',
+        'url.full': 'http://h:9000/old',
+        'server.address': 'h',
+        'http.url': 'http://h:9000/new?x=1',
+      }, { 'server.port': 9000 })
+
+      assert.strictEqual(span.meta['url.full'], 'http://h:9000/new?x=1')
+      assert.strictEqual(span.metrics['server.port'], 9000)
+    })
+
+    it('drops the recorded original method when a hook sets a known http.method', () => {
+      const span = run({
+        'span.kind': 'server',
+        'http.request.method': '_OTHER',
+        'http.request.method_original': 'PROPFIND',
+        'http.method': 'GET',
+      })
+
+      assert.strictEqual(span.meta['http.request.method'], 'GET')
+      assert.ok(!('http.request.method_original' in span.meta))
+    })
+
+    it('still converts a manual span with http.url and http.method', () => {
+      const span = run({ 'span.kind': 'client', 'http.method': 'GET', 'http.url': 'http://h/p' })
+
+      assert.strictEqual(span.meta['http.request.method'], 'GET')
+      assert.strictEqual(span.meta['url.full'], 'http://h/p')
+      assert.strictEqual(span.metrics['server.port'], 80)
+    })
+
+    it('derives error.type from http.response.status_code and the status-error marker', () => {
+      const span = run(
+        { 'span.kind': 'client', 'http.request.method': 'GET', [HTTP_STATUS_ERROR]: '503' },
+        { 'http.response.status_code': 503 },
+        1
+      )
+
+      assert.strictEqual(span.meta['error.type'], '503')
+      assert.ok(!Object.hasOwn(span.meta, HTTP_STATUS_ERROR))
+    })
+
+    it('does not set error.type when the marker does not match the recorded status', () => {
+      const span = run(
+        { 'span.kind': 'client', 'http.request.method': 'GET', [HTTP_STATUS_ERROR]: '503' },
+        { 'http.response.status_code': 200 },
+        1
+      )
+
+      assert.ok(!Object.hasOwn(span.meta, 'error.type'))
+    })
+
+    it('names an instrumentation-owned resource from the OTel method and route', () => {
+      const span = run({
+        'span.kind': 'server',
+        'http.request.method': '_OTHER',
+        'http.request.method_original': 'PROPFIND',
+        'http.route': '/r',
+        [INSTRUMENTATION_HTTP_RESOURCE]: 'stale',
+      }, {}, 0, 'stale')
+
+      assert.strictEqual(span.resource, 'HTTP /r')
+      assert.strictEqual(span.meta['http.request.method_original'], 'PROPFIND')
+    })
+
+    it('keeps an application-owned resource', () => {
+      const span = run({
+        'span.kind': 'server',
+        'http.request.method': 'GET',
+        [INSTRUMENTATION_HTTP_RESOURCE]: 'GET /r',
+      }, {}, 0, 'custom')
+
+      assert.strictEqual(span.resource, 'custom')
     })
   })
 })
