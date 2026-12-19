@@ -5,6 +5,7 @@ const analyticsSampler = require('../../dd-trace/src/analytics_sampler')
 const { getRequest } = require('../../dd-trace/src/appsec/store')
 const { COMPONENT } = require('../../dd-trace/src/constants')
 const log = require('../../dd-trace/src/log')
+const { URL_PATH } = require('../../dd-trace/src/plugins/util/http-otel-semantics')
 const web = require('../../dd-trace/src/plugins/util/web')
 const WebPlugin = require('../../datadog-plugin-web/src')
 const { HTTP_ROUTE, HTTP_URL, RESOURCE_NAME } = require('../../../ext/tags')
@@ -49,11 +50,15 @@ class ReactRouterPlugin extends WebPlugin {
       /** @type {import('../../dd-trace/src/opentracing/span') | undefined} */ (store?.span)
     )
     if (!span) return
-    const httpUrl = /** @type {string} */ (span.context().getTag(HTTP_URL))
-
+    const context = span.context()
+    // OTel mode records the request path as `url.path`; otherwise it is parsed out of the full URL.
+    // Both are normalized the same way (dot segments, backslashes) before matching the route.
+    const urlPath = context.getTag(URL_PATH)
     let pathname
     try {
-      pathname = new URL(httpUrl, 'http://localhost').pathname
+      pathname = typeof urlPath === 'string'
+        ? new URL(`http://localhost${urlPath}`).pathname
+        : new URL(/** @type {string} */ (context.getTag(HTTP_URL)), 'http://localhost').pathname
     } catch (error) {
       log.debug('Skipping React Router route for invalid HTTP URL: %s', error)
       return
