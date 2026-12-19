@@ -1,0 +1,94 @@
+'use strict'
+
+const { execFile } = require('node:child_process')
+const { lstat } = require('node:fs/promises')
+const { isAbsolute, join } = require('node:path')
+
+const release = 'aqua:Mattbusel/throng@0.5.20'
+
+/**
+ * Build a read-only experiment task for a trusted, isolated repository.
+ * Dataset values are plain prompts. The caller owns the checkout, model
+ * and installation policy, never the experiment config or dataset.
+ *
+ * @param {{ repo: string, model: string, install?: boolean, timeout?: number }} options
+ * @returns {(input: string) => Promise<string>}
+ */
+function createThrongTask ({ repo, model, install = false, timeout = 300_000 }) {
+  if (typeof repo !== 'string' || !isAbsolute(repo)) {
+    throw new TypeError('An absolute repository path is required')
+  }
+  if (typeof model !== 'string' || !model.trim() || model.startsWith('-')) {
+    throw new TypeError('A model is required')
+  }
+  if (typeof install !== 'boolean' || !Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 2_147_483_647) {
+    throw new TypeError('Expected a boolean install flag and a positive timeout in milliseconds')
+  }
+
+  return async function throngPlan (input) {
+    if (typeof input !== 'string' || !input.trim()) {
+      throw new TypeError('Throng expects a non-empty string input')
+    }
+
+    // Throng reads repository settings and discovers MCP servers even in plan mode.
+    await Promise.all(['.mcp.json', '.throng/mcp.json', '.throng/config.toml'].map(async name => {
+      try {
+        await lstat(join(repo, name))
+      } catch (err) {
+        if (err.code === 'ENOENT') return
+      }
+      throw new Error('Throng experiments require a checkout without repository MCP or model configuration')
+    }))
+
+    const options = { cwd: repo, timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }
+    let binary = 'throng'
+    if (install) {
+      // Launch the resolved binary directly so timeouts also stop the agent on Windows.
+      await run('mise', ['--no-config', 'install', release], options)
+      const resolved = await run('mise', ['--no-config', 'which', '--tool', release, 'throng'], options)
+      binary = resolved.trim()
+      if (!isAbsolute(binary)) throw new Error('Could not locate the installed Throng CLI')
+    }
+
+    const args = ['--repo', '.', '--mode', 'plan', '--model', model, '--json', '-p', '-']
+    const stdout = await run(binary, args, options, input)
+    const stream = stdout.trimEnd()
+    let result
+    try {
+      result = JSON.parse(stream.slice(stream.lastIndexOf('\n') + 1))
+    } catch {
+      throw new Error('Missing final Throng result')
+    }
+
+    const text = result?.outcome?.text
+    if (result?.type !== 'result' || result.exit_code !== 0 || result.outcome?.stopped ||
+      typeof text !== 'string' || !text.trim()) {
+      throw new Error('Throng did not finish a plan')
+    }
+    return text
+  }
+}
+
+/**
+ * @param {string} binary
+ * @param {string[]} args
+ * @param {import('node:child_process').ExecFileOptions} options
+ * @param {string} [input]
+ * @returns {Promise<string>}
+ */
+function run (binary, args, options, input) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(binary, args, { ...options, encoding: 'utf8' }, (err, stdout) => {
+      // Experiment errors are recorded remotely. Never include child stderr or raw events.
+      if (err) return reject(new Error('Throng task process failed or timed out'))
+      resolve(stdout)
+    })
+    child.stdin?.once('error', () => {
+      child.kill()
+      reject(new Error('Could not deliver Throng input'))
+    })
+    child.stdin?.end(input)
+  })
+}
+
+module.exports = createThrongTask

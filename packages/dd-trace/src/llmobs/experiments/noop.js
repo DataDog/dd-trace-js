@@ -267,6 +267,15 @@ class NoopExperiments {
     log.warn('LLMObs experiments unavailable: %s', this.#reason)
   }
 
+  /**
+   * Build a planning task without starting an agent until an experiment runs.
+   * @param {Parameters<typeof import('./throng')>[0]} options
+   */
+  createThrongTask (options) {
+    const createThrongTask = require('./throng')
+    return createThrongTask(options)
+  }
+
   get BaseEvaluator () {
     return getEvaluatorTypes().BaseEvaluator
   }
