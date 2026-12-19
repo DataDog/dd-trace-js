@@ -264,6 +264,31 @@ describe('azure-functions HTTP invocation lifecycle', () => {
     })
   })
 
+  it('records the OTel HTTP attributes at span start and not the Datadog ones', () => {
+    const { span } = bindHttpStart('?page=2', { DD_TRACE_OTEL_SEMANTICS_ENABLED: true }, 'items/{id}')
+    const tags = span.context().getTags()
+
+    assert.strictEqual(tags['http.request.method'], 'GET')
+    assert.strictEqual(tags['url.path'], '/api/items/42')
+    assert.strictEqual(tags['url.scheme'], 'https')
+    assert.strictEqual(tags['server.address'], 'request-host')
+    assert.strictEqual(tags['server.port'], 443)
+    for (const key of ['http.method', 'http.url', 'http.useragent', 'http.status_code']) {
+      assert.ok(!Object.hasOwn(tags, key), `${key} must not be recorded in OTel mode`)
+    }
+  })
+
+  it('records http.response.status_code when the invocation finishes', () => {
+    const ctx = bindHttpStart('', { DD_TRACE_OTEL_SEMANTICS_ENABLED: true }, 'items/{id}')
+    const tags = ctx.span.context().getTags()
+    assert.ok(!Object.hasOwn(tags, 'http.response.status_code'))
+
+    plugin.asyncStart({ ...ctx, result: { status: 201 } })
+
+    assert.strictEqual(tags['http.response.status_code'], 201)
+    assert.ok(!Object.hasOwn(tags, 'http.status_code'))
+  })
+
   for (const [route, expectedRoute] of [
     [undefined, '/test-function'],
     ['', '/test-function'],
