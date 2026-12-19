@@ -8,6 +8,7 @@ const sinon = require('sinon')
 require('./setup/core')
 
 const webTagsCache = require('../src/web-tags-cache')
+const { endpointNameFromTags, finalEndpoint } = require('../src/profiling/webspan-utils')
 
 // One trace's started-spans list, shared by every span the helpers below build,
 // mirroring how DatadogSpanContext._trace.started is shared across a trace. The
@@ -327,6 +328,83 @@ describe('web-tags-cache', () => {
       const span = makeSpan(trace, { spanId: 'a', tags: { ...WEB } })
       tagsUpdateCh.publish(span)
       sinon.assert.notCalled(resolved)
+    })
+  })
+
+  describe('OTel HTTP method tags', () => {
+    // Integrations record `http.request.method` in place of `http.method` in OTel mode. Each case
+    // pairs a Datadog tag bag with the OTel tag bag for the same request.
+    for (const [name, datadog, otel, expected] of [
+      [
+        'method and route',
+        { 'http.method': 'GET', 'http.route': '/x' },
+        { 'http.request.method': 'GET', 'http.route': '/x' },
+        'GET /x',
+      ],
+      [
+        'resource name',
+        { 'http.method': 'GET', 'resource.name': 'GET /resolved' },
+        { 'http.request.method': 'GET', 'resource.name': 'GET /resolved' },
+        'GET /resolved',
+      ],
+      [
+        'unknown method with route',
+        { 'http.method': 'PROPFIND', 'http.route': '/x' },
+        { 'http.request.method': '_OTHER', 'http.request.method_original': 'PROPFIND', 'http.route': '/x' },
+        'PROPFIND /x',
+      ],
+      [
+        'route only',
+        { 'http.route': '/x' },
+        { 'http.route': '/x' },
+        '/x',
+      ],
+      [
+        'method-only placeholder resource',
+        { 'http.method': 'GET', 'resource.name': 'GET' },
+        { 'http.request.method': 'GET', 'resource.name': 'GET' },
+        undefined,
+      ],
+      [
+        'unknown method placeholder resource',
+        { 'http.method': 'PROPFIND', 'resource.name': 'PROPFIND' },
+        { 'http.request.method': '_OTHER', 'http.request.method_original': 'PROPFIND', 'resource.name': 'PROPFIND' },
+        undefined,
+      ],
+      [
+        'instrumentation-owned unknown method resource',
+        { 'http.method': 'PROPFIND', 'resource.name': 'HTTP', '_dd.otel.instrumentation_http_resource': 'HTTP' },
+        {
+          'http.request.method': '_OTHER',
+          'http.request.method_original': 'PROPFIND',
+          'resource.name': 'HTTP',
+          '_dd.otel.instrumentation_http_resource': 'HTTP',
+        },
+        undefined,
+      ],
+    ]) {
+      it(`resolves the same endpoint for a Datadog and an OTel tag bag: ${name}`, () => {
+        assert.equal(finalEndpoint({ ...WEB, ...datadog }), expected)
+        assert.equal(finalEndpoint({ ...WEB, ...otel }), expected)
+        if (expected !== undefined) {
+          assert.equal(endpointNameFromTags(otel), endpointNameFromTags(datadog))
+        }
+      })
+    }
+
+    it('announces an OTel-tagged web-server span once its endpoint name settles', () => {
+      const trace = makeTrace()
+      const tags = { ...WEB, 'http.request.method': 'GET', 'resource.name': 'GET' }
+      const span = makeSpan(trace, { spanId: 'a', tags })
+      webTagsCache.getCachedWebTags(span)
+
+      tagsUpdateCh.publish(span)
+      sinon.assert.notCalled(endpointResolved)
+
+      tags['resource.name'] = 'GET /page'
+      tagsUpdateCh.publish(span)
+      sinon.assert.calledOnce(endpointResolved)
+      sinon.assert.calledWith(endpointResolved, span)
     })
   })
 

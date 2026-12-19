@@ -88,6 +88,21 @@ describe('profilers/native/wall', () => {
     }), 'GET /foo/bar')
   })
 
+  it('should build the same endpoint from OTel tags', () => {
+    assert.strictEqual(endpointNameFromTags({
+      'http.request.method': 'GET',
+      'http.route': '/foo/bar',
+    }), 'GET /foo/bar')
+  })
+
+  it('should use the original method for an unknown OTel method', () => {
+    assert.strictEqual(endpointNameFromTags({
+      'http.request.method': '_OTHER',
+      'http.request.method_original': 'PROPFIND',
+      'http.route': '/foo/bar',
+    }), 'PROPFIND /foo/bar')
+  })
+
   it('should use the route when the method is missing', () => {
     assert.strictEqual(endpointNameFromTags({ 'http.route': '/foo/bar' }), '/foo/bar')
   })
@@ -478,6 +493,14 @@ describe('profilers/native/wall', () => {
     expectLabels({
       timestamp: 1234n,
       context: { ref: { webTags: { 'http.method': 'GET', 'http.route': '/foo/bar' } } },
+    }, {
+      ...threadInfoWithTimestamp,
+      'trace endpoint': 'GET /foo/bar',
+    })
+
+    expectLabels({
+      timestamp: 1234n,
+      context: { ref: { webTags: { 'http.request.method': 'GET', 'http.route': '/foo/bar' } } },
     }, {
       ...threadInfoWithTimestamp,
       'trace endpoint': 'GET /foo/bar',

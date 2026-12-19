@@ -2,17 +2,36 @@
 
 const { HTTP_METHOD, HTTP_ROUTE, RESOURCE_NAME, SPAN_TYPE } = require('../../../../ext/tags')
 const { WEB } = require('../../../../ext/types')
-const { INSTRUMENTATION_HTTP_RESOURCE, otelHttpResourceName } = require('../plugins/util/http-otel-semantics')
+const {
+  HTTP_REQUEST_METHOD,
+  HTTP_REQUEST_METHOD_ORIGINAL,
+  INSTRUMENTATION_HTTP_RESOURCE,
+  otelHttpResourceName,
+} = require('../plugins/util/http-otel-semantics')
 
 function isWebServerSpan (tags) {
   return tags[SPAN_TYPE] === WEB
+}
+
+// The request method as the Datadog tag bag reports it. In OTel mode integrations record
+// `http.request.method` in place of `http.method`; an unknown verb is `_OTHER` there, with the
+// real verb on `http.request.method_original`.
+/**
+ * @param {Record<string, unknown>} tags
+ * @returns {unknown}
+ */
+function requestMethodFromTags (tags) {
+  const method = tags[HTTP_METHOD]
+  if (method !== undefined) return method
+  const otelMethod = tags[HTTP_REQUEST_METHOD]
+  return otelMethod === '_OTHER' ? tags[HTTP_REQUEST_METHOD_ORIGINAL] ?? otelMethod : otelMethod
 }
 
 function endpointNameFromTags (tags) {
   const resource = tags[RESOURCE_NAME]
   if (resource) return resource
 
-  let endpoint = tags[HTTP_METHOD] || ''
+  let endpoint = requestMethodFromTags(tags) || ''
   const route = tags[HTTP_ROUTE]
   if (route) endpoint += endpoint ? ` ${route}` : route
   return endpoint
@@ -44,8 +63,9 @@ function finalEndpoint (tags) {
   // the string building inside endpointNameFromTags.
   if (tags[RESOURCE_NAME] == null && tags[HTTP_ROUTE] == null) return
   const endpoint = endpointNameFromTags(tags)
-  if (!endpoint || endpoint === tags[HTTP_METHOD] ||
-      (endpoint === tags[INSTRUMENTATION_HTTP_RESOURCE] && endpoint === otelHttpResourceName(tags[HTTP_METHOD]))) return
+  const method = requestMethodFromTags(tags)
+  if (!endpoint || endpoint === method ||
+      (endpoint === tags[INSTRUMENTATION_HTTP_RESOURCE] && endpoint === otelHttpResourceName(method))) return
   return endpoint
 }
 
