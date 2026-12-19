@@ -64,7 +64,8 @@ describe('Lambda DSM invocation pathways', () => {
    * @param {object} [plugin] Lambda overrides.
    */
   async function initialize (enabled = true, plugin = {}) {
-    tracer = await agent.load(['aws-lambda', 'dns'], [{ createInferredSpan: false, ...plugin }, {}], {
+    const lambda = { createInferredSpan: false, coldStartTracing: false, ...plugin }
+    tracer = await agent.load(['aws-lambda', 'dns'], [lambda, {}], {
       dsmEnabled: enabled, experimental: { exporter: 'agent' },
     })
     lookup = promisify(require('node:dns').lookup)
