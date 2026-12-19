@@ -4,6 +4,8 @@ const { spawn } = require('node:child_process')
 const { lstat } = require('node:fs/promises')
 const { isAbsolute, join } = require('node:path')
 
+const { getEnvironmentVariables } = require('../../config/helper')
+
 const release = 'aqua:Mattbusel/throng@0.5.20'
 
 /**
@@ -81,7 +83,16 @@ function run (binary, args, options, input) {
   return new Promise((resolve, reject) => {
     const { timeout, maxBuffer, ...settings } = options
     const detached = process.platform !== 'win32'
-    const child = spawn(binary, args, { ...settings, detached, stdio: ['pipe', 'pipe', 'ignore'] })
+    // Don't preload application code into the supervisor. Restore NODE_OPTIONS only for its command.
+    const { NODE_OPTIONS, ...env } = detached ? getEnvironmentVariables() : {}
+    const child = detached
+      ? spawn(process.execPath, [join(__dirname, 'throng-supervisor.js'), binary, ...args], {
+        ...settings,
+        detached: true,
+        env,
+        stdio: ['pipe', 'pipe', 'ignore', 'ipc'],
+      })
+      : spawn(binary, args, { ...settings, stdio: ['pipe', 'pipe', 'ignore'] })
     const chunks = []
     let bytes = 0
     let failed = false
@@ -117,6 +128,7 @@ function run (binary, args, options, input) {
       if (code !== 0) return stop()
       if (!failed) resolve(Buffer.concat(chunks).toString('utf8'))
     })
+    if (detached && child.pid) child.send({ nodeOptions: NODE_OPTIONS })
     child.stdin.end(input)
   })
 }

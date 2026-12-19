@@ -2,8 +2,9 @@
 
 const assert = require('node:assert/strict')
 const { spawn } = require('node:child_process')
-const { EventEmitter } = require('node:events')
+const { EventEmitter, once } = require('node:events')
 const { existsSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs')
+const { createServer } = require('node:net')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { PassThrough, Writable } = require('node:stream')
@@ -26,7 +27,8 @@ describe('Throng experiment task', () => {
     result = { type: 'result', exit_code: 0, outcome: { text: 'inspect migrations' } }
     createTask = proxyquire('../../../src/llmobs/experiments/throng', {
       'node:child_process': {
-        spawn (binary, args, options) {
+        spawn (executable, argv, options) {
+          const [binary, ...args] = executable === process.execPath ? argv.slice(1) : [executable, ...argv]
           const call = { binary, args, options, stdin: '' }
           calls.push(call)
           const child = new EventEmitter()
@@ -95,10 +97,13 @@ describe('Throng experiment task', () => {
   it('stops a tool holding stdout open after the CLI exits on POSIX', async function () {
     if (process.platform === 'win32') this.skip()
     this.timeout(5000)
+    writeFileSync(join(repo, 'throng'), '#!/bin/sh\nread -r prompt; touch ready; (sleep 1; touch survived) &\n', {
+      mode: 0o700,
+    })
     const factory = proxyquire('../../../src/llmobs/experiments/throng', {
       'node:child_process': {
         spawn (binary, args, options) {
-          return spawn('/bin/sh', ['-c', 'touch ready; (sleep 1; touch survived) & exit 0'], options)
+          return spawn(binary, args, { ...options, env: { ...options.env, PATH: repo + ':/usr/bin:/bin' } })
         },
       },
     })
@@ -108,6 +113,53 @@ describe('Throng experiment task', () => {
     assert.ok(existsSync(join(repo, 'ready')))
     assert.ok(!existsSync(join(repo, 'survived')))
   })
+
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGKILL', 'handled SIGINT']) {
+    it(`stops both process groups on parent exit (${signal})`, async function () {
+      if (process.platform === 'win32') this.skip()
+      this.timeout(10000)
+      // A descendant holds stdout and a test socket open after the CLI exits.
+      writeFileSync(join(repo, 'throng'), `#!/bin/sh
+read -r prompt
+"${process.execPath}" -e 'require("node:net").connect("ready.sock")' &
+`, { mode: 0o700 })
+      const server = createServer()
+      server.listen(join(repo, 'ready.sock'))
+      await once(server, 'listening')
+      const host = spawn(process.execPath, ['-e', `
+        const plan = require(process.argv[1])({ repo: process.cwd(), model: 'local', timeoutMs: 5000 })
+        if (process.argv[2] === 'handled SIGINT') process.prependOnceListener('SIGINT', () => process.exit(12))
+        Promise.all([plan('first'), plan('second')]).catch(() => process.exit(1))
+      `, require.resolve('../../../src/llmobs/experiments/throng'), signal], {
+        cwd: repo,
+        env: { PATH: repo },
+        stdio: 'ignore',
+      })
+      const sockets = []
+      const closed = new Promise((resolve, reject) => {
+        host.once('exit', () => {
+          if (sockets.length !== 2) reject(new Error('Tools failed to start'))
+        })
+        server.on('connection', socket => {
+          sockets.push(socket)
+          socket.resume()
+          socket.setTimeout(4000, () => reject(new Error('Tool survived parent exit')))
+          if (sockets.length === 2) {
+            const done = Promise.all(sockets.map(stream => once(stream, 'close')))
+            host.kill(signal === 'handled SIGINT' ? 'SIGINT' : signal)
+            done.then(resolve, reject)
+          }
+        })
+      })
+      try {
+        const [status] = await Promise.all([once(host, 'exit'), closed])
+        assert.deepEqual(status, signal === 'handled SIGINT' ? [12, null] : [null, signal])
+      } finally {
+        server.close()
+        for (const socket of sockets) socket.destroy()
+      }
+    })
+  }
 
   it('validates operator settings before execution', () => {
     const options = { model: 'ollama/local', repo }
