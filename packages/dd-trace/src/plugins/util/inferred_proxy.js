@@ -2,7 +2,12 @@
 
 const log = require('../../log')
 const tags = require('../../../../../ext/tags')
-const { INSTRUMENTATION_HTTP_RESOURCE, otelHttpResourceName } = require('./http-otel-semantics')
+const {
+  INSTRUMENTATION_HTTP_RESOURCE,
+  otelHttpResourceName,
+  setOtelRequestMethod,
+  setOtelServerUrlTags,
+} = require('./http-otel-semantics')
 
 const RESOURCE_NAME = tags.RESOURCE_NAME
 const SPAN_TYPE = tags.SPAN_TYPE
@@ -74,10 +79,16 @@ function createInferredProxySpan (headers, childOf, tracer, reqCtx, traceCtx, co
     component: proxySpanInfo.component,
     [SPAN_TYPE]: 'web',
     [SPAN_KIND]: 'server',
-    [HTTP_METHOD]: proxyContext.method,
-    [HTTP_URL]: 'https://' + proxyContext.domainName + proxyContext.path,
     stage: proxyContext.stage,
     region: proxyContext.region,
+  }
+  if (otelSemantics) {
+    // Recorded at span creation: this span is the local root, so it is the one sampling rules match.
+    setOtelRequestMethod(meta, proxyContext.method)
+    setOtelServerUrlTags(meta, { scheme: 'https', host: proxyContext.domainName, target: proxyContext.path ?? '/' })
+  } else {
+    meta[HTTP_METHOD] = proxyContext.method
+    meta[HTTP_URL] = 'https://' + proxyContext.domainName + proxyContext.path
   }
   if (proxyContext.resourcePath) meta[HTTP_ROUTE] = proxyContext.resourcePath
   if (proxyContext.accountId) meta.account_id = proxyContext.accountId
