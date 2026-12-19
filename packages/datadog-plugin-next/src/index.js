@@ -7,16 +7,19 @@ const { storage } = require('../../datadog-core')
 const analyticsSampler = require('../../dd-trace/src/analytics_sampler')
 const { COMPONENT, SVC_SRC_KEY } = require('../../dd-trace/src/constants')
 const {
+  HTTP_RESPONSE_STATUS_CODE,
   HTTP_STATUS_ERROR,
   INSTRUMENTATION_HTTP_RESOURCE,
   isInstrumentationOwnedResource,
   NETWORK_PEER_ADDRESS,
   otelHttpResourceName,
   setInstrumentationHttpResource,
+  setOtelRequestMethod,
+  setOtelServerRequestUrlTags,
+  USER_AGENT_ORIGINAL,
 } = require('../../dd-trace/src/plugins/util/http-otel-semantics')
 const web = require('../../dd-trace/src/plugins/util/web')
 const { HTTP_ROUTE, RESOURCE_NAME } = require('../../../ext/tags')
-const { extractURL, obfuscateQs } = require('../../dd-trace/src/plugins/util/url')
 
 const errorPages = new Set(['/404', '/500', '/_error', '/_not-found', '/_not-found/page'])
 const reusedNextRequestStores = new WeakSet()
@@ -112,13 +115,17 @@ class NextPlugin extends ServerPlugin {
       'resource.name': req.method,
       'span.type': 'web',
       'span.kind': 'server',
-      'http.method': req.method,
     }
     if (serviceSource !== undefined) tags[SVC_SRC_KEY] = serviceSource
     if (this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
+      // Recorded at span creation so sampling rules can match the OTel names.
+      setOtelRequestMethod(tags, req.method)
       const resource = otelHttpResourceName(req.method)
       tags['resource.name'] = resource
       tags[INSTRUMENTATION_HTTP_RESOURCE] = resource
+      addOtelRequestTags(tags, this.config, req)
+    } else {
+      tags['http.method'] = req.method
     }
 
     const span = this.tracer.startSpan(this.operationName(), {
@@ -126,8 +133,6 @@ class NextPlugin extends ServerPlugin {
       tags,
       integrationName: this.constructor.id,
     })
-
-    if (this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED) addOtelRequestTags(span, this.config, req)
 
     this.stampIntegrationService(span, serviceName)
 
@@ -177,7 +182,7 @@ class NextPlugin extends ServerPlugin {
     }
 
     span.addTags({
-      'http.status_code': res.statusCode,
+      [this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED ? HTTP_RESPONSE_STATUS_CODE : 'http.status_code']: res.statusCode,
     })
 
     this.config.hooks.request(span, req, res)
@@ -297,16 +302,16 @@ function setInstrumentationHttpResourceIfOwned (span, resource) {
   }
 }
 /**
- * @param {import('../../dd-trace/src/opentracing/span')} span
+ * @param {Record<string, unknown>} tags
  * @param {Record<string, unknown>} config
  * @param {import('node:http').IncomingMessage} req
  */
-function addOtelRequestTags (span, config, req) {
+function addOtelRequestTags (tags, config, req) {
   const userAgent = req.headers['user-agent']
   const peerAddress = req.socket?.remoteAddress
-  span.setTag('http.url', obfuscateQs(config, extractURL(req)))
-  if (userAgent !== undefined) span.setTag('http.useragent', userAgent)
-  if (peerAddress) span.setTag(NETWORK_PEER_ADDRESS, peerAddress)
+  setOtelServerRequestUrlTags(tags, config, req)
+  if (userAgent !== undefined) tags[USER_AGENT_ORIGINAL] = userAgent
+  if (peerAddress) tags[NETWORK_PEER_ADDRESS] = peerAddress
 }
 
 module.exports = NextPlugin
