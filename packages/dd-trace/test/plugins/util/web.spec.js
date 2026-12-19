@@ -233,6 +233,47 @@ describe('plugins/util/web', () => {
       assert.strictEqual(span.context().getTag(HTTP_CLIENT_IP), '8.8.8.8')
     })
 
+    describe('with OTel semantics', () => {
+      let otelConfig
+
+      beforeEach(() => {
+        otelConfig = web.normalizeConfig({ clientIpEnabled: true, DD_TRACE_OTEL_SEMANTICS_ENABLED: true })
+        req.headers['x-forwarded-for'] = '8.8.8.8'
+      })
+
+      it('records client.address and not http.client_ip', () => {
+        const span = web.startSpan(tracer, otelConfig, req, res, 'test.request')
+
+        assert.strictEqual(span.context().getTag('client.address'), '8.8.8.8')
+        assert.strictEqual(span.context().hasTag(HTTP_CLIENT_IP), false)
+      })
+
+      it('sets client.address once when AppSec has already set it', () => {
+        const root = tracer.startSpan('test.request', { tags: { 'client.address': '1.1.1.1' } })
+        const setTag = sinon.spy(root, 'setTag')
+        web.patch(req)
+        const context = web.getContext(req)
+        Object.assign(context, { span: root, req, res, config: otelConfig })
+
+        web.finishAll(context)
+
+        assert.strictEqual(root.context().getTag('client.address'), '1.1.1.1')
+        assert.strictEqual(root.context().hasTag(HTTP_CLIENT_IP), false)
+        sinon.assert.neverCalledWith(setTag, 'client.address')
+      })
+
+      it('leaves an AppSec http.client_ip untouched', () => {
+        const root = tracer.startSpan('test.request', { tags: { [HTTP_CLIENT_IP]: '1.1.1.1' } })
+        web.patch(req)
+        const context = web.getContext(req)
+        Object.assign(context, { span: root, req, res, config: otelConfig })
+
+        web.finishAll(context)
+
+        assert.strictEqual(root.context().hasTag('client.address'), false)
+      })
+    })
+
     it('leaves the client IP tag unset when clientIpEnabled is not set', () => {
       const config = web.normalizeConfig({})
       req.headers['x-forwarded-for'] = '8.8.8.8'
