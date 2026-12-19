@@ -8,12 +8,13 @@ const { KMSService } = require('./kms-service')
  * Resolve on first invocation, not during proactive initialization: temporary AWS credentials may expire meanwhile.
  * The lifecycle owner will cache this promise; this helper does not create an independent cache or metrics queue.
  * @param {{ apiKey: string, apiKeyKMS: string, apiKeySecretARN: string }} config Normalized shim metrics options.
+ * @param {{ decrypt(key: string): Promise<string> }} [kmsClient] Source wrapper-time KMS service.
  */
-async function getAPIKey (config) {
+async function getAPIKey (config, kmsClient) {
   if (config.apiKey !== '') return config.apiKey
   if (config.apiKeyKMS !== '') {
     try {
-      return await new KMSService().decrypt(config.apiKeyKMS)
+      return await (kmsClient || new KMSService()).decrypt(config.apiKeyKMS)
     } catch (error) {
       log.error("couldn't decrypt kms api key: %s", error)
     }

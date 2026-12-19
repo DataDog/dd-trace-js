@@ -121,6 +121,21 @@ describe('Lambda metrics key resolution source contracts', () => {
     assert.deepStrictEqual(decrypt.secondCall.args[0].EncryptionContext, { LambdaFunctionName: '' })
   })
 
+  it('retains the wrapper-time KMS encryption context when key resolution starts later', async () => {
+    let functionName = 'before'
+    const decrypt = sinon.stub().onFirstCall().rejects().resolves({ Plaintext: plaintext })
+    const { KMSService } = proxyquire('../../src/metrics/kms-service', {
+      'aws-sdk/clients/kms': class { decrypt (input) { return { promise: () => decrypt(input) } } },
+      '../fips': { FIPS_MODE_ENABLED: false },
+      '../../../dd-trace/src/config/helper': { getEnvironmentVariable: () => functionName },
+    })
+    const kms = new KMSService()
+    functionName = 'after'
+    const { getAPIKey } = require('../../src/metrics/api-key')
+    assert.strictEqual(await getAPIKey({ ...config, apiKeyKMS: ciphertext }, kms), 'myDecryptedKey')
+    assert.deepStrictEqual(decrypt.secondCall.args[0].EncryptionContext, { LambdaFunctionName: 'before' })
+  })
+
   function loadKeyResolver (decrypt, getSecretValue, fips = false, SecretsManager) {
     const construct = sinon.spy()
     const getAPIKey = proxyquire('../../src/metrics/api-key', {
