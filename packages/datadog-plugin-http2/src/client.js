@@ -10,9 +10,12 @@ const formats = require('../../../ext/formats')
 const { COMPONENT, CLIENT_PORT_KEY } = require('../../dd-trace/src/constants')
 const urlFilter = require('../../dd-trace/src/plugins/util/urlfilter')
 const {
+  HTTP_RESPONSE_STATUS_CODE,
   HTTP_STATUS_ERROR,
   INSTRUMENTATION_HTTP_RESOURCE,
   otelHttpResourceName,
+  setOtelClientUrlTags,
+  setOtelRequestMethod,
 } = require('../../dd-trace/src/plugins/util/http-otel-semantics')
 const { getClientStatusValidator } = require('../../dd-trace/src/plugins/util/status-validator')
 const { buildClientHttpUrl, getQsObfuscator } = require('../../dd-trace/src/plugins/util/url')
@@ -76,12 +79,22 @@ class Http2ClientPlugin extends ClientPlugin {
       [SPAN_KIND]: CLIENT,
       'resource.name': resource,
       'span.type': 'http',
-      'http.method': method,
-      'http.url': otelSemantics ? buildClientHttpUrl(this.config, otelBase, path, otelUri) : uri,
-      'out.host': sessionDetails.host,
     }
+    let metrics
     if (otelSemantics) {
+      // Recorded at span creation so sampling rules and `inject` below see the OTel names.
+      setOtelRequestMethod(meta, method)
+      setOtelClientUrlTags(meta, {
+        url: buildClientHttpUrl(this.config, otelBase, path, otelUri),
+        hostname: sessionDetails.host,
+        port: sessionDetails.port,
+      })
       meta[INSTRUMENTATION_HTTP_RESOURCE] = resource
+    } else {
+      meta['http.method'] = method
+      meta['http.url'] = uri
+      meta['out.host'] = sessionDetails.host
+      metrics = { [CLIENT_PORT_KEY]: Number.parseInt(sessionDetails.port, 10) }
     }
 
     const span = this.startSpan(this.operationName(), {
@@ -89,9 +102,7 @@ class Http2ClientPlugin extends ClientPlugin {
       integrationName: this.constructor.id,
       service: this.serviceName({ pluginConfig: this.config, sessionDetails }),
       meta,
-      metrics: {
-        [CLIENT_PORT_KEY]: Number.parseInt(sessionDetails.port, 10),
-      },
+      metrics,
     }, false)
 
     // TODO: Figure out a better way to do this for any span.
@@ -140,7 +151,8 @@ class Http2ClientPlugin extends ClientPlugin {
   _onResponse (store, headers) {
     const status = headers && headers[HTTP2_HEADER_STATUS]
 
-    store.span.setTag(HTTP_STATUS_CODE, status)
+    const statusTag = this.config.DD_TRACE_OTEL_SEMANTICS_ENABLED ? HTTP_RESPONSE_STATUS_CODE : HTTP_STATUS_CODE
+    store.span.setTag(statusTag, status)
 
     if (!this.config.validateStatus(status)) {
       storage('legacy').run(store, () => this.addError())
