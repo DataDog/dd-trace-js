@@ -15,6 +15,7 @@ const { assertObjectContains } = require('../../../integration-tests/helpers')
 const { NODE_MAJOR } = require('../../../version')
 const { storage } = require('../../datadog-core')
 const { ERROR_MESSAGE, ERROR_STACK, ERROR_TYPE } = require('../../dd-trace/src/constants')
+const web = require('../../dd-trace/src/plugins/util/web')
 const agent = require('../../dd-trace/test/plugins/agent')
 const { temporaryWarningExceptions } = require('../../dd-trace/test/setup/core')
 const { withVersions } = require('../../dd-trace/test/setup/mocha')
@@ -97,6 +98,59 @@ describe('Plugin', () => {
               .then(() => done())
               .catch(done)
           })
+        })
+      })
+
+      describe('with OTel semantics enabled', () => {
+        before(() => {
+          process.env.DD_TRACE_OTEL_SEMANTICS_ENABLED = 'true'
+          return agent.load(['express', 'http', 'router'], [{}, { client: false }, {}])
+        })
+
+        after(() => {
+          delete process.env.DD_TRACE_OTEL_SEMANTICS_ENABLED
+          return agent.close()
+        })
+
+        beforeEach(() => {
+          express = require(`../../../versions/express@${version}`).get()
+        })
+
+        it('records the OpenTelemetry request attributes on the root span at span start', async () => {
+          const app = express()
+          let live
+
+          app.post('/x', (req, res) => {
+            live = { ...web.root(req).context().getTags() }
+            res.status(200).send()
+          })
+
+          appListener = app.listen(0, 'localhost')
+          await once(appListener, 'listening')
+          const { port } = appListener.address()
+
+          await Promise.all([
+            agent.assertSomeTraces(traces => {
+              const span = traces[0].find(span => span.meta['span.kind'] === 'server')
+              assertObjectContains(span, {
+                resource: 'POST /x',
+                meta: { 'http.request.method': 'POST', 'http.route': '/x', 'url.path': '/x' },
+                metrics: { 'http.response.status_code': 200 },
+              })
+            }),
+            httpRequest.request(`http://localhost:${port}/x`, { method: 'POST' }),
+          ])
+
+          assertObjectContains(live, {
+            'http.request.method': 'POST',
+            'url.path': '/x',
+            'url.scheme': 'http',
+            'server.address': 'localhost',
+            'server.port': port,
+          })
+          for (const key of ['http.method', 'http.url', 'http.useragent']) {
+            assert.ok(!Object.hasOwn(live, key), `${key} must not be recorded in OTel mode`)
+          }
         })
       })
 

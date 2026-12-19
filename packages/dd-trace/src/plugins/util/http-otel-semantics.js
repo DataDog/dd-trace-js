@@ -1,6 +1,6 @@
 'use strict'
 
-const { extractPathFromUrl } = require('./url')
+const { extractPathFromUrl, obfuscateQs } = require('./url')
 
 // OpenTelemetry HTTP semantic-convention attribute names, emitted in place of
 // the Datadog ones when `DD_TRACE_OTEL_SEMANTICS_ENABLED` is set.
@@ -251,6 +251,38 @@ function setOtelServerUrlTags (tags, { scheme, host, target }) {
   if (port !== undefined) tags[SERVER_PORT] = port
 }
 
+const HTTP2_HEADER_AUTHORITY = ':authority'
+const HTTP2_HEADER_PATH = ':path'
+const HTTP2_HEADER_SCHEME = ':scheme'
+
+/**
+ * Record the URL attributes of an incoming HTTP/1 or HTTP/2 server request (see
+ * {@link setOtelServerUrlTags}). HTTP/2 requests carry the parts in pseudo-headers; HTTP/1 requests
+ * in the socket, the `Host` header and the request target. The query is obfuscated per `config`.
+ *
+ * @param {Record<string, unknown>} tags
+ * @param {object} config Plugin config holding the query string obfuscation settings.
+ * @param {import('http').IncomingMessage | import('http2').Http2ServerRequest} req
+ */
+function setOtelServerRequestUrlTags (tags, config, req) {
+  const headers = req.headers
+  // `req.stream` only exists on HTTP/2 compatibility requests.
+  if (/** @type {import('http2').Http2ServerRequest} */ (req).stream) {
+    setOtelServerUrlTags(tags, {
+      scheme: headers[HTTP2_HEADER_SCHEME],
+      host: headers[HTTP2_HEADER_AUTHORITY],
+      target: obfuscateQs(config, headers[HTTP2_HEADER_PATH] ?? ''),
+    })
+  } else {
+    const httpReq = /** @type {import('http').IncomingMessage & { originalUrl?: string }} */ (req)
+    setOtelServerUrlTags(tags, {
+      scheme: httpReq.socket?.encrypted ? 'https' : 'http',
+      host: headers.host,
+      target: obfuscateQs(config, httpReq.originalUrl || httpReq.url || ''),
+    })
+  }
+}
+
 /**
  * Record `url.full` (credentials redacted), `server.address` and `server.port` for a client
  * request. `server.port` falls back to the scheme default when the request names no port.
@@ -419,6 +451,7 @@ module.exports = {
   setInstrumentationHttpResource,
   setOtelRequestMethod,
   setOtelServerUrlTags,
+  setOtelServerRequestUrlTags,
   setOtelClientUrlTags,
   applyHttpOtelSemantics,
 }

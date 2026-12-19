@@ -284,12 +284,16 @@ describe('azure-functions HTTP invocation lifecycle', () => {
     ['?page=2&code=fake-function-key', defaults.DD_TRACE_OBFUSCATION_QUERY_STRING_REGEXP, ''],
     ['?C%4FDE=fake-function-key&C%4FDE=another-key&page=2', '', ''],
   ]) {
-    it(`tags the expected URL for ${search}`, () => {
+    it(`tags the expected URL parts for ${search}`, () => {
       const { span } = bindHttpStart(search, {
         DD_TRACE_OTEL_SEMANTICS_ENABLED: true,
         queryStringObfuscation: obfuscation,
       })
-      assert.strictEqual(span.context().getTag('http.url'), `https://request-host/api/items/42${expectedSearch}`)
+      const tags = span.context().getTags()
+      assert.strictEqual(tags['url.scheme'], 'https')
+      assert.strictEqual(tags['url.path'], '/api/items/42')
+      assert.strictEqual(tags['url.query'], expectedSearch.slice(1) || undefined)
+      assert.ok(!Object.hasOwn(tags, 'http.url'))
     })
   }
 

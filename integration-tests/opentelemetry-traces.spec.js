@@ -137,4 +137,40 @@ describe('OTLP Trace Export', () => {
       ])
     })
   }
+
+  it('applies a tag sampling rule on an OpenTelemetry HTTP attribute to server spans', async () => {
+    const received = []
+    const onExport = received.push.bind(received)
+    agent.once('otlp-traces', onExport)
+    try {
+      await spawnProcAndExpectExit(join(cwd, 'opentelemetry/otel-http-sampling-rules.js'), {
+        cwd,
+        env: {
+          DD_TRACE_AGENT_PORT: agent.port,
+          DD_TRACE_OTEL_SEMANTICS_ENABLED: 'true',
+          DD_TRACE_SAMPLING_RULES: JSON.stringify([
+            { tags: { 'http.request.method': 'POST' }, sample_rate: 1 },
+            { sample_rate: 0 },
+          ]),
+          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `http://127.0.0.1:${agent.port}/v1/traces`,
+          DD_SERVICE: 'otel-http-sampling-rules',
+        },
+      }, undefined, undefined, timeout)
+    } finally {
+      agent.off('otlp-traces', onExport)
+    }
+
+    // OTLP export drops traces that the sampler rejects, so only the POST trace is exported.
+    const spans = received.flatMap(({ payload }) => payload.resourceSpans)
+      .flatMap(resourceSpan => resourceSpan.scopeSpans)
+      .flatMap(scopeSpan => scopeSpan.spans)
+    assert.strictEqual(spans.length, 1, 'only the POST trace should be exported')
+    const [span] = spans
+    assertObjectContains(span, { name: 'POST', kind: 2 })
+    assertObjectContains(span.attributes, [
+      { key: 'http.request.method', value: { stringValue: 'POST' } },
+      { key: 'url.path', value: { stringValue: '/sampled' } },
+      { key: '_dd.rule_psr', value: { intValue: 1 } },
+    ])
+  })
 })

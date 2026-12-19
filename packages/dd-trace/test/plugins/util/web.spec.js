@@ -306,8 +306,6 @@ describe('plugins/util/web', () => {
   })
 
   describe('OTel semantics request-start tags', () => {
-    // The HTTP tag renames happen centrally in span_format; only network.peer.address
-    // is set here (the socket isn't available at serialization).
     it('sets network.peer.address from the socket when OTel semantics are enabled', () => {
       const otelConfig = web.normalizeConfig({ DD_TRACE_OTEL_SEMANTICS_ENABLED: true })
       req.method = 'PROPFIND'
@@ -318,6 +316,145 @@ describe('plugins/util/web', () => {
       assert.strictEqual(span.context().getTag('network.peer.address'), '10.0.0.1')
       assert.strictEqual(span.context().getTag('resource.name'), 'HTTP')
       assert.strictEqual(span.context().getTag(INSTRUMENTATION_HTTP_RESOURCE), 'HTTP')
+    })
+
+    describe('OTel names recorded at span start', () => {
+      let otelConfig
+
+      beforeEach(() => {
+        otelConfig = web.normalizeConfig({ DD_TRACE_OTEL_SEMANTICS_ENABLED: true, queryStringObfuscation: false })
+        req.method = 'POST'
+        req.url = '/x?a=1'
+        req.headers.host = 'localhost:8080'
+        req.headers['user-agent'] = 'ua'
+      })
+
+      it('records the OTel request attributes and not the Datadog ones', () => {
+        const live = web.startSpan(tracer, otelConfig, req, res, 'test.request').context().getTags()
+
+        assert.strictEqual(live['http.request.method'], 'POST')
+        assert.strictEqual(live['url.path'], '/x')
+        assert.strictEqual(live['url.query'], 'a=1')
+        assert.strictEqual(live['url.scheme'], 'http')
+        assert.strictEqual(live['server.address'], 'localhost')
+        assert.strictEqual(live['server.port'], 8080)
+        assert.strictEqual(live['user_agent.original'], 'ua')
+        assert.strictEqual(live['span.kind'], 'server')
+        assert.strictEqual(live['span.type'], 'web')
+        for (const key of ['http.method', 'http.url', 'http.useragent']) {
+          assert.ok(!Object.hasOwn(live, key), `${key} must not be recorded`)
+        }
+      })
+
+      it('uses req.originalUrl and obfuscates the query like the full URL', () => {
+        otelConfig = web.normalizeConfig({ DD_TRACE_OTEL_SEMANTICS_ENABLED: true })
+        req.originalUrl = '/mounted/x?a=1'
+
+        const live = web.startSpan(tracer, otelConfig, req, res, 'test.request').context().getTags()
+
+        assert.strictEqual(live['url.path'], '/mounted/x')
+        assert.ok(!Object.hasOwn(live, 'url.query'))
+      })
+
+      it('records https and the default port for an encrypted socket', () => {
+        req.socket = { encrypted: true }
+        req.headers.host = 'example.com'
+
+        const live = web.startSpan(tracer, otelConfig, req, res, 'test.request').context().getTags()
+
+        assert.strictEqual(live['url.scheme'], 'https')
+        assert.strictEqual(live['server.address'], 'example.com')
+        assert.strictEqual(live['server.port'], 443)
+      })
+
+      it('strips the brackets of an IPv6 Host', () => {
+        req.headers.host = '[::1]:3000'
+
+        const live = web.startSpan(tracer, otelConfig, req, res, 'test.request').context().getTags()
+
+        assert.strictEqual(live['server.address'], '::1')
+        assert.strictEqual(live['server.port'], 3000)
+      })
+
+      it('omits server.address and server.port without a Host header', () => {
+        delete req.headers.host
+
+        const live = web.startSpan(tracer, otelConfig, req, res, 'test.request').context().getTags()
+
+        assert.strictEqual(live['url.path'], '/x')
+        assert.ok(!Object.hasOwn(live, 'server.address'))
+        assert.ok(!Object.hasOwn(live, 'server.port'))
+      })
+
+      it('records an unknown method as _OTHER with the original method', () => {
+        req.method = 'PROPFIND'
+
+        const live = web.startSpan(tracer, otelConfig, req, res, 'test.request').context().getTags()
+
+        assert.strictEqual(live['http.request.method'], '_OTHER')
+        assert.strictEqual(live['http.request.method_original'], 'PROPFIND')
+      })
+
+      it('reads the HTTP/2 pseudo-headers', () => {
+        req.stream = {}
+        req.headers = {
+          ':scheme': 'https',
+          ':authority': 'example.com:8443',
+          ':path': '/h2?q=1',
+          'user-agent': 'ua',
+        }
+
+        const live = web.startSpan(tracer, otelConfig, req, res, 'test.request').context().getTags()
+
+        assert.strictEqual(live['url.scheme'], 'https')
+        assert.strictEqual(live['server.address'], 'example.com')
+        assert.strictEqual(live['server.port'], 8443)
+        assert.strictEqual(live['url.path'], '/h2')
+        assert.strictEqual(live['url.query'], 'q=1')
+      })
+
+      it('records the request attributes once when the span is finished', () => {
+        const span = web.startSpan(tracer, otelConfig, req, res, 'test.request')
+        const addTags = sinon.spy(span, 'addTags')
+
+        web.finishAll(web.getContext(req))
+
+        for (const [added] of addTags.args) {
+          assert.ok(!Object.hasOwn(added, 'url.path'))
+          assert.ok(!Object.hasOwn(added, 'http.request.method'))
+        }
+        assert.strictEqual(span.context().getTag('http.response.status_code'), 200)
+        assert.ok(!Object.hasOwn(span.context().getTags(), 'http.status_code'))
+      })
+
+      it('finds migrated and unmigrated server spans from a descendant', () => {
+        const migrated = web.startSpan(tracer, otelConfig, req, res, 'test.request')
+        const child = tracer.startSpan('child', { childOf: migrated })
+        assert.strictEqual(web.rootFromSpan(child), migrated)
+
+        const unmigrated = tracer.startSpan('legacy.request')
+        unmigrated.addTags({ 'span.kind': 'server', 'http.url': 'http://localhost/legacy' })
+        const legacyChild = tracer.startSpan('child', { childOf: unmigrated })
+        assert.strictEqual(web.rootFromSpan(legacyChild), unmigrated)
+      })
+
+      for (const [name, tagName, tagValue] of [
+        ['a migrated span', 'url.path', '/api/orders/12345/items'],
+        ['an unmigrated span', 'http.url', 'http://localhost/api/orders/12345/items?foo=bar'],
+      ]) {
+        it(`derives the http.endpoint fallback for ${name}`, () => {
+          otelConfig = web.normalizeConfig({ DD_TRACE_OTEL_SEMANTICS_ENABLED: true, resourceRenamingEnabled: true })
+          const root = tracer.startSpan('test.request')
+          root.addTags({ [tagName]: tagValue, 'span.kind': 'server' })
+          web.patch(req)
+          const context = web.getContext(req)
+          Object.assign(context, { span: root, req, res, config: otelConfig })
+
+          web.finishAll(context)
+
+          assert.strictEqual(root.context().getTag(HTTP_ENDPOINT), '/api/orders/{param:int}/items')
+        })
+      }
     })
 
     it('does not set network.peer.address when OTel semantics are disabled', () => {

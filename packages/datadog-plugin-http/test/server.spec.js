@@ -10,6 +10,7 @@ const sinon = require('sinon')
 const { assertObjectContains } = require('../../../integration-tests/helpers')
 const { incomingHttpRequestStart } = require('../../dd-trace/src/appsec/channels')
 const { storage } = require('../../datadog-core')
+const web = require('../../dd-trace/src/plugins/util/web')
 const { isACFActive } = require('../../datadog-core/src/storage')
 const { getRequest } = require('../../dd-trace/src/appsec/store')
 const agent = require('../../dd-trace/test/plugins/agent')
@@ -100,6 +101,64 @@ describe('Plugin', () => {
               headers: { 'User-Agent': 'dd-trace-test' },
             }),
           ])
+        })
+      })
+
+      describe('with OTel semantics enabled and the span still open', () => {
+        let otelPort
+        let live
+
+        beforeEach(async () => {
+          process.env.DD_TRACE_OTEL_SEMANTICS_ENABLED = 'true'
+          await agent.load('http', { client: false })
+          http = require(pluginToBeLoaded)
+          listener = (req, res) => {
+            // The tags the request span carries at span start, before the response is written.
+            live = { ...web.root(req).context().getTags() }
+            res.writeHead(200)
+            res.end()
+          }
+          appListener = new http.Server(listener).listen(0, 'localhost')
+          await once(appListener, 'listening')
+          otelPort = appListener.address().port
+        })
+
+        afterEach(() => {
+          delete process.env.DD_TRACE_OTEL_SEMANTICS_ENABLED
+        })
+
+        it('records the OpenTelemetry request attributes at span start', async () => {
+          await Promise.all([
+            agent.assertSomeTraces(() => {}),
+            httpRequest.request(`http://localhost:${otelPort}/x?a=1&password=secret`, {
+              method: 'POST',
+              headers: { 'User-Agent': 'dd-trace-test' },
+            }),
+          ])
+
+          assertObjectContains(live, {
+            'span.kind': 'server',
+            'http.request.method': 'POST',
+            'url.path': '/x',
+            'url.query': 'a=1&<redacted>',
+            'url.scheme': 'http',
+            'server.address': 'localhost',
+            'server.port': otelPort,
+            'user_agent.original': 'dd-trace-test',
+          })
+          for (const key of ['http.method', 'http.url', 'http.useragent', 'http.status_code']) {
+            assert.ok(!Object.hasOwn(live, key), `${key} must not be recorded in OTel mode`)
+          }
+        })
+
+        it('records an unknown method as _OTHER with the original method', async () => {
+          await Promise.all([
+            agent.assertSomeTraces(() => {}),
+            httpRequest.request(`http://localhost:${otelPort}/x`, { method: 'PROPFIND' }),
+          ])
+
+          assert.strictEqual(live['http.request.method'], '_OTHER')
+          assert.strictEqual(live['http.request.method_original'], 'PROPFIND')
         })
       })
 
