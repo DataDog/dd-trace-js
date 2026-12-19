@@ -31,6 +31,7 @@ const instrumentations = require('../../datadog-instrumentations/src/helpers/ins
 require('../../datadog-instrumentations/src/next')
 const { withNamingSchema, withVersions } = require('../../dd-trace/test/setup/mocha')
 const agent = require('../../dd-trace/test/plugins/agent')
+const { endpointNameFromTags } = require('../../dd-trace/src/profiling/webspan-utils')
 const { NODE_MAJOR } = require('../../../version')
 const { rawExpectedSchema } = require('./naming')
 
@@ -2571,6 +2572,57 @@ describe('compiled Next runtimes', () => {
         }
       })
     }
+
+    it('records the OTel request attributes at span start and not the Datadog ones', async () => {
+      const pathname = '/live-tags'
+      let live
+      class RouteModule {
+        definition = { pathname, page: pathname }
+
+        render () {
+          // The request span is open and has not seen a response yet.
+          live = { ...storage('legacy').getStore().span.context().getTags() }
+          return Promise.resolve()
+        }
+      }
+      applyCompiledRuntimeHook('pages-api', { PagesAPIRouteModule: RouteModule })
+
+      const request = {
+        headers: { host: 'example.com:8080', 'user-agent': 'test-agent/1.0' },
+        method: 'PROPFIND',
+        url: `${pathname}?a=1`,
+      }
+      const response = new http.ServerResponse(request)
+      response.statusCode = 503
+      let exported
+      const trace = agent.assertSomeTraces(traces => { exported = traces[0][0] })
+
+      await Promise.all([trace, (async () => {
+        await new RouteModule().render(request, response, { page: pathname })
+        response.emit('finish')
+      })()])
+
+      // The exported resource and the profiling endpoint are the same as without the start-time names.
+      assertObjectContains(exported, {
+        resource: 'HTTP /live-tags',
+        metrics: { 'http.response.status_code': 503 },
+      })
+      assert.strictEqual(Object.hasOwn(exported.meta, 'http.status_code'), false)
+      assert.strictEqual(endpointNameFromTags(live), exported.resource)
+
+      assertObjectContains(live, {
+        'http.request.method': '_OTHER',
+        'http.request.method_original': 'PROPFIND',
+        'url.path': pathname,
+        'url.scheme': 'http',
+        'server.address': 'example.com',
+        'server.port': 8080,
+        'user_agent.original': 'test-agent/1.0',
+      })
+      for (const key of ['http.method', 'http.url', 'http.useragent', 'http.status_code']) {
+        assert.ok(!Object.hasOwn(live, key), `${key} must not be recorded in OTel mode`)
+      }
+    })
 
     it('preserves Node request attributes through the App Route lifecycle', async () => {
       class AppRouteRouteModule {
