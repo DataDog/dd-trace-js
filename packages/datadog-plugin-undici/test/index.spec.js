@@ -120,6 +120,48 @@ describe('Plugin', () => {
           }
         })
 
+        for (const [attribute, value] of [['http.request.method', 'GET'], ['server.address', 'localhost']]) {
+          it(`records the OpenTelemetry attributes before inject and samples with ${attribute}`, async () => {
+            const tracer = await agent.load('undici', { service: 'test' }, {
+              samplingRules: [{ tags: { [attribute]: value }, sampleRate: 0 }],
+            })
+            fetch = require(`../../../versions/undici@${version}`, {}).get()
+            const injected = []
+            const originalInject = tracer._tracer.inject
+            tracer._tracer.inject = function (span, ...args) {
+              injected.push({ ...span.context().getTags() })
+              return originalInject.call(this, span, ...args)
+            }
+            try {
+              let priority
+              appListener = require('http').createServer((req, res) => {
+                priority = req.headers['x-datadog-sampling-priority']
+                res.end()
+              })
+              appListener.listen(0, 'localhost')
+              await once(appListener, 'listening')
+              const { port } = appListener.address()
+              const response = await fetch.fetch(`http://localhost:${port}/user`)
+              await response.arrayBuffer()
+
+              assert.strictEqual(injected.length, 1)
+              assertObjectContains(injected[0], {
+                'http.request.method': 'GET',
+                'url.full': `http://localhost:${port}/user`,
+                'server.address': 'localhost',
+                'server.port': port,
+              })
+              for (const key of ['http.method', 'http.url', 'out.host', 'network.destination.port']) {
+                assert.ok(!Object.hasOwn(injected[0], key), `${key} must not be recorded in OTel mode`)
+              }
+              // The rule rejects the trace when the request is sent, before the response arrives.
+              assert.strictEqual(priority, '-1')
+            } finally {
+              tracer._tracer.inject = originalInject
+            }
+          })
+        }
+
         it('emits OpenTelemetry client attributes and omits the Datadog ones', done => {
           const app = express()
           app.all('/user', (req, res) => {
