@@ -29,30 +29,7 @@ function getTraceHeaders () {
 
 const { sendDistributionMetric, sendDistributionMetricWithDate } = require('./metrics')
 
-/**
- * Renders a handler-load failure (error span + error metric) for a failure the plugin lifecycle
- * cannot observe: the customer module failed during evaluation, so there is no invocation.
- *
- * @param {{ error: Error, functionName: string, startTime: number }} failure Init failure details.
- */
-function reportInitFailure (failure) {
-  throw new Error(notImplemented('reportInitFailure'))
-}
-
-/**
- * Builds the message for a facade entry point whose implementation has not landed yet.
- *
- * The shim requires the same internal contract on each supported tracer line. Throwing keeps the gap loud:
- * a silent no-op here would drop customer metrics with no error anywhere.
- * The shim's integration lands only after these are implemented, so the throw never ships to a
- * shim user.
- *
- * @param {string} name Facade entry point.
- */
-function notImplemented (name) {
-  return `Internal Lambda ${name}() is not implemented yet. ` +
-    'Keep using datadog-lambda-js for custom metrics until the metrics pipeline is ported.'
-}
+const { reportInitFailure } = require('./init-failure')
 
 module.exports = {
   getTraceHeaders,
