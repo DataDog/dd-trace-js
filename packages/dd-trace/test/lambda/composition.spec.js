@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { EventEmitter } = require('node:events')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const sinon = require('sinon')
 
@@ -26,6 +27,7 @@ describe('Lambda facade and hook composition', () => {
     oldEnv = process.env
     process.env = {
       ...oldEnv,
+      DD_FLUSH_TO_LOG: 'true',
       AWS_LAMBDA_FUNCTION_NAME: 'composition-test',
       LAMBDA_TASK_ROOT: '/var/task',
       DD_TRACE_ENABLED: 'true',
@@ -152,7 +154,7 @@ describe('Lambda facade and hook composition', () => {
           : (_event, _context, callback) => callback(null, 'done')
         if (streaming) handler[HANDLER_STREAMING] = STREAM_RESPONSE
         const wrapped = wrap(entry, handler)
-        const args = streaming ? [{}, {}, context] : [{}, context]
+        const args = streaming ? [{}, new EventEmitter(), context] : [{}, context]
         assert.strictEqual(await wrapped(...args), 'done')
         assert.strictEqual(unexpected.callCount, 0)
         assertExactlyOneLambdaSpan(traces)
@@ -177,10 +179,11 @@ describe('Lambda facade and hook composition', () => {
         // even though the completion adapter selected the synchronous return.
         assert.strictEqual(clock.countTimers(), 0)
 
-        let complete
-        const warm = facade.wrap((_event, _context, callback) => { complete = callback })
+        let complete, started
+        const ready = new Promise(resolve => { started = resolve })
+        const warm = facade.wrap((_event, _context, callback) => { complete = callback; started() })
         const result = warm({}, context)
-        await Promise.resolve()
+        await ready
         assert.strictEqual(clock.countTimers(), 1)
         lateCallback?.(null, 'late')
         await Promise.resolve()
@@ -202,20 +205,22 @@ describe('Lambda facade and hook composition', () => {
       assert.strictEqual(wrapped[HANDLER_STREAMING], STREAM_RESPONSE)
       assert.strictEqual(wrapped[highWaterMark], 16384)
       assert.strictEqual(wrapped.length, 3)
-      assert.strictEqual(await wrapped({}, {}, context), 'streamed')
+      assert.strictEqual(await wrapped({}, new EventEmitter(), context), 'streamed')
       assertExactlyOneLambdaSpan(traces)
       assert.strictEqual(clock.countTimers(), 0)
     })
   }
 
   it('waits for a callback through the internal facade despite an incidental sync return', async () => {
-    let complete
+    let complete, started
+    const ready = new Promise(resolve => { started = resolve })
     const wrapped = facade.wrap((_event, _context, callback) => {
       complete = callback
+      started()
       return 'incidental'
     })
     const result = wrapped({}, context)
-    await Promise.resolve()
+    await ready
     assert.strictEqual(traces.length, 0)
     assert.strictEqual(clock.countTimers(), 1)
     complete(null, 'callback result')
@@ -226,10 +231,11 @@ describe('Lambda facade and hook composition', () => {
 
   for (const name of ['done', 'succeed', 'fail']) {
     it(`waits for context.${name} through the internal facade`, async () => {
-      let customerContext
-      const wrapped = facade.wrap((_event, ctx) => { customerContext = ctx })
+      let customerContext, started
+      const ready = new Promise(resolve => { started = resolve })
+      const wrapped = facade.wrap((_event, ctx) => { customerContext = ctx; started() })
       const result = wrapped({}, context)
-      await Promise.resolve()
+      await ready
       assert.strictEqual(traces.length, 0)
       assert.strictEqual(clock.countTimers(), 1)
       if (name === 'done') customerContext.done(null, 'done')
@@ -252,7 +258,7 @@ describe('Lambda facade and hook composition', () => {
       }
       handler[HANDLER_STREAMING] = STREAM_RESPONSE
       const wrapped = facade.wrap(handler)
-      await assert.rejects(wrapped({}, {}, context), e => e === error)
+      await assert.rejects(wrapped({}, new EventEmitter(), context), e => e === error)
       const span = assertExactlyOneLambdaSpan(traces)
       assert.strictEqual(span.meta['error.message'], 'stream failure')
       assert.strictEqual(clock.countTimers(), 0)
@@ -292,7 +298,7 @@ describe('Lambda facade and hook composition', () => {
   })
 
   it('preserves the streaming shape through both the monitor-only hook and the facade', async () => {
-    const stream = {}
+    const stream = new EventEmitter()
     const handler = function (event, responseStream, ctx) {
       assert.strictEqual(responseStream, stream)
       assert.strictEqual(ctx, context)

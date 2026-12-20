@@ -178,7 +178,7 @@ describe('Lambda span pointer lifecycle', () => {
         if (completion === 'streaming') handler[HANDLER_STREAMING] = STREAM_RESPONSE
         const wrapped = facade.wrap(handler, { injectLogContext: false })
         const pending = completion === 'streaming'
-          ? wrapped(input, {}, { ...context })
+          ? wrapped(input, new EventEmitter(), { ...context })
           : wrapped(input, { ...context })
         if (completion === 'throw' || completion === 'reject') await assert.rejects(pending, error => error === failure)
         else assert.strictEqual(await pending, result)
@@ -194,16 +194,17 @@ describe('Lambda span pointer lifecycle', () => {
         await init()
         process.env._X_AMZN_TRACE_ID = 'Root=1-5e272390-8c398be037738dc042009320;Parent=94ae789b969f1cc5;Sampled=1'
         process.env.AWS_XRAY_DAEMON_ADDRESS = '127.0.0.1:2000'
+        assert.ok(tracer.dogstatsd)
         const sockets = []
         sinon.stub(dgram, 'createSocket').callsFake(() => {
           const socket = new EventEmitter()
           const first = sockets.length === 0
           socket.send = sinon.spy((buffer, start, length, port, address, callback) => {
+            sockets.push(socket)
             socket.callback = callback
             if (!first) callback(null, buffer.length)
           })
           socket.close = sinon.spy()
-          sockets.push(socket)
           return socket
         })
         const result = { done: true }

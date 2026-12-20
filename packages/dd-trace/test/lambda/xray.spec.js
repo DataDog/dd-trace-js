@@ -75,11 +75,14 @@ describe('Lambda X-Ray metadata lifecycle', () => {
     tracer = await agent.load('aws-lambda', {}, { experimental: { exporter: 'agent' } })
     delete require.cache[require.resolve('../../src/lambda/facade')]
     facade = require('../../src/lambda/facade')
+    // Public metrics clients have process-lifetime sockets/timers; isolate X-Ray's invocation transport.
+    assert.ok(tracer.dogstatsd)
     traces = []; messages = []; sockets = []; order = []
     sinon.stub(tracer._tracer._exporter, 'export').callsFake(trace => traces.push(trace))
     createSocket = sinon.stub(dgram, 'createSocket').callsFake(() => {
       const socket = new EventEmitter()
       socket.send = sinon.spy((buffer, start, length, port, address, callback) => {
+        sockets.push(socket)
         assert.strictEqual(port, 2000)
         assert.strictEqual(address, '127.0.0.1')
         assert.strictEqual(start, 0)
@@ -98,7 +101,6 @@ describe('Lambda X-Ray metadata lifecycle', () => {
         callback(null, buffer.length)
       })
       socket.close = sinon.spy()
-      sockets.push(socket)
       return socket
     })
     clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
@@ -294,7 +296,7 @@ describe('Lambda X-Ray metadata lifecycle', () => {
       else process.env._X_AMZN_TRACE_ID = value
       const span = await invoke(httpEvent(), { createInferredSpan: false })
       assert.strictEqual(span.parent_id.toString(10), '5678')
-      assert.strictEqual(createSocket.callCount, 0)
+      assert.strictEqual(sockets.length, 0)
     })
   }
 
@@ -315,7 +317,9 @@ describe('Lambda X-Ray metadata lifecycle', () => {
       const wrappedHandler = () => handler()
       if (streaming) wrappedHandler[HANDLER_STREAMING] = STREAM_RESPONSE
       const wrapped = facade.wrap(name === 'callback' ? handler : wrappedHandler, { injectLogContext: false })
-      const pending = streaming ? wrapped(httpEvent(), {}, { ...context }) : wrapped(httpEvent(), { ...context })
+      const pending = streaming
+        ? wrapped(httpEvent(), new EventEmitter(), { ...context })
+        : wrapped(httpEvent(), { ...context })
       if (name === 'throw' || name === 'reject') await assert.rejects(pending, { message: 'handler failed' })
       else assert.deepStrictEqual(await pending, result)
       assert.strictEqual(messages[1].lambda_function_tags['http.status_code'], status)
@@ -437,13 +441,14 @@ describe('Lambda X-Ray metadata lifecycle', () => {
 
   for (const throws of [false, true]) {
     it(`keeps the handler ${throws ? 'error' : 'result'} when X-Ray transport fails`, async () => {
-      createSocket.throws(Error('socket failed'))
       const failure = Error('customer failure')
       const result = { statusCode: 200 }
       const wrapped = facade.wrap(() => {
         if (throws) throw failure
         return result
       }, { injectLogContext: false })
+      createSocket.resetHistory()
+      createSocket.throws(Error('socket failed'))
       const pending = wrapped(httpEvent(), { ...context })
       if (throws) await assert.rejects(pending, error => error === failure)
       else assert.strictEqual(await pending, result)
@@ -530,9 +535,8 @@ describe('Lambda X-Ray metadata lifecycle', () => {
       it(`contains async UDP errors during handler=${duringHandler} with customer error=${throws}`, async () => {
         createSocket.callsFake(() => {
           const socket = new EventEmitter()
-          socket.send = sinon.spy()
+          socket.send = sinon.spy(() => sockets.push(socket))
           socket.close = sinon.spy()
-          sockets.push(socket)
           return socket
         })
         const result = { statusCode: 200 }
@@ -589,7 +593,7 @@ describe('Lambda X-Ray metadata lifecycle', () => {
     tracer.use('aws-lambda', false)
     const wrapped = facade.wrap(async () => 'done')
     assert.strictEqual(await wrapped(httpEvent(), { ...context }), 'done')
-    assert.strictEqual(createSocket.callCount, 0)
+    assert.strictEqual(sockets.length, 0)
     assert.strictEqual(traces.flat().length, 0)
   })
 })
