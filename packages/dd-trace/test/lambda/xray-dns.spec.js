@@ -51,6 +51,8 @@ describe('Lambda X-Ray transport context', () => {
     lookup = promisify(require('node:dns').lookup)
     delete require.cache[require.resolve('../../src/lambda/facade')]
     facade = require('../../src/lambda/facade')
+    // Initialize the process-lifetime public client before tracking per-invocation X-Ray sockets.
+    assert.ok(tracer.dogstatsd)
     traces = []; starts = []; closes = []; messages = []; finished = new Set()
     waiting = undefined
     sinon.stub(tracer._tracer._exporter, 'export').callsFake(trace => traces.push(trace))

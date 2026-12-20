@@ -18,14 +18,22 @@ const prepareChannel = dc.channel('datadog:aws-lambda:invocation:prepare')
 const invocationChannel = dc.tracingChannel('datadog:aws-lambda:invoke')
 
 /**
+ * @typedef {object} InvocationLifecycle
+ * @property {(context: object) => void} initialize Invocation entry before trace extraction.
+ * @property {(context: object) => void} beforeHandler Work with the invocation span active.
+ * @property {(context: object, invoke: () => Promise<unknown>) => Promise<unknown>} invoke Awaited lifecycle.
+ */
+
+/**
  * Wraps one customer handler with the shared Lambda invocation channel.
  *
  * @param {Function} handler Customer Lambda handler.
  * @param {Record<string, unknown>} [config] Per-handler configuration overrides.
  * @param {Function} [monitor] Monitors the shim adapter for impending timeouts.
+ * @param {(config?: Record<string, unknown>) => InvocationLifecycle} [createLifecycle] Private Lambda lifecycle.
  * @returns {Function} Wrapped handler, or the existing wrapper when already marked.
  */
-function wrapHandler (handler, config, monitor) {
+function wrapHandler (handler, config, monitor, createLifecycle) {
   if (typeof handler !== 'function') {
     throw new TypeError('AWS Lambda handler must be a function')
   }
@@ -35,6 +43,7 @@ function wrapHandler (handler, config, monitor) {
   const isResponseStream = getDataProperty(handler, HANDLER_STREAMING) === STREAM_RESPONSE
   const completion = promisifiedHandler(handler)
   const invoke = monitor ? monitor(completion, true) : completion
+  const lifecycle = createLifecycle?.(config)
 
   function wrappedHandler (...args) {
     const invocationContext = {
@@ -45,15 +54,21 @@ function wrapHandler (handler, config, monitor) {
       responseStream: isResponseStream ? args[1] : undefined,
     }
 
+    lifecycle?.initialize(invocationContext)
+
     // The shim awaits its startup listeners before calling the adapter. Preserve that boundary so
     // legacy RIC captures native context completion methods before the adapter replaces them.
     // Resolve parent context before the invocation span starts. Diagnostic-channel publishing is synchronous,
     // so the plugin supplies `preparation` when extraction must be awaited.
     if (prepareChannel.hasSubscribers) prepareChannel.publish(invocationContext)
     const invokeHandler = () => invocationChannel.tracePromise(
-      () => Promise.resolve().then(() => Reflect.apply(invoke, this, args)),
+      () => Promise.resolve().then(() => {
+        lifecycle?.beforeHandler(invocationContext)
+        return Reflect.apply(invoke, this, args)
+      }),
       invocationContext
     )
+    if (lifecycle) return lifecycle.invoke(invocationContext, invokeHandler)
     return invocationContext.preparation
       ? invocationContext.preparation.then(invokeHandler)
       : invokeHandler()

@@ -38,7 +38,9 @@ async function main () {
         functionName: 'owner-test', awsRequestId: String(i), getRemainingTimeInMillis: () => 30000,
       }), 42)
       if (owns) {
-        assert.strictEqual(capture.getTraceTree().length, 0)
+        // Source first-flush lazy loading is drained on the next owned invocation.
+        assert.deepStrictEqual(capture.getTraceTree().map(node => node.filename),
+          [require.resolve('../../../src/dogstatsd')])
         assert.deepStrictEqual(globalThis[Symbol.for('dd-trace')].lambda.coldStart.stack, [])
       } else assertEmpty()
       assert.strictEqual(tracer.scope().active(), null)
