@@ -191,4 +191,9 @@ function getMetricsConfig (config) {
   return result
 }
 
-module.exports = { createMetricsLifecycle, sendDistributionMetric, sendDistributionMetricWithDate }
+module.exports = {
+  createMetricsLifecycle,
+  getMetricsConfig,
+  sendDistributionMetric,
+  sendDistributionMetricWithDate,
+}
