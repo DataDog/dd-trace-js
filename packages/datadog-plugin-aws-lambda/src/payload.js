@@ -4,8 +4,8 @@ const log = require('../../dd-trace/src/log')
 const { exceedsUtf8ByteLimit } = require('../../dd-trace/src/util')
 
 const redactableKeys = new Set(['authorization', 'x-authorization', 'password', 'token'])
-// Unlike the shim, leave larger strings undecoded to bound eager parser allocations in low-memory functions, as
-// AppSec request-body extraction does.
+// Unlike the shim, omit larger strings: parsing them allocates eagerly in low-memory functions, and tagging their raw
+// text would bypass the field-level redaction of any JSON inside.
 const MAX_PARSED_STRING_BYTES = 1024 * 1024
 
 /**
@@ -33,8 +33,8 @@ function tagObject (span, key, value, depth = 0, maxDepth = 10) {
   depth++
   if (typeof value === 'string') {
     if (exceedsUtf8ByteLimit(value, MAX_PARSED_STRING_BYTES)) {
-      log.debug('Lambda payload string larger than %d bytes, tagging it unparsed', MAX_PARSED_STRING_BYTES)
-      return span.setTag(key, redactValue(key, value.slice(0, 5000)))
+      log.debug('Lambda payload string larger than %d bytes, omitting it from span tags', MAX_PARSED_STRING_BYTES)
+      return
     }
     let parsed
     try {
