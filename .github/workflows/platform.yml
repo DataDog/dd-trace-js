@@ -222,7 +222,9 @@ jobs:
       - uses: ./.github/actions/node
         with:
           version: ${{ matrix.version }}
-      - run: node node_modules/.bin/mocha --colors --timeout 30000 integration-tests/init.spec.js
+      - run: >-
+          node node_modules/.bin/mocha --config integration-tests/mocha-guardrails.js
+          --timeout 30000 integration-tests/init.spec.js
       - uses: ./.github/actions/upload-junit-artifacts
         if: "!cancelled()"
         with:

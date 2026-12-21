@@ -509,6 +509,7 @@
 /integration-tests/init.spec.js @DataDog/lang-platform-js
 /integration-tests/helpers/fake-agent.js @DataDog/lang-platform-js @DataDog/feature-flagging-and-experimentation-sdk
 /integration-tests/memory-leak/ @DataDog/lang-platform-js
+/integration-tests/mocha-guardrails.js @DataDog/lang-platform-js
 /integration-tests/mocha-parallel-files-fixtures/ @DataDog/lang-platform-js
 /integration-tests/mocha-parallel-files.spec.js @DataDog/lang-platform-js
 /integration-tests/package-guardrails/ @DataDog/lang-platform-js
