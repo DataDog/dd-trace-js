@@ -1,10 +1,11 @@
 'use strict'
 
-const assert = require('node:assert')
+const assert = require('node:assert/strict')
 const os = require('node:os')
 const { performance } = require('node:perf_hooks')
 const { setImmediate, setTimeout } = require('node:timers/promises')
 const util = require('node:util')
+const v8 = require('node:v8')
 
 const { describe, it, beforeEach, afterEach } = require('mocha')
 const proxyquire = require('proxyquire')
@@ -680,6 +681,80 @@ NATIVE_METRICS_VARIANTS.forEach((nativeMetrics) => {
         })
       })
 
+      describe('heap allocation count', () => {
+        const metric = 'runtime.node.heap.total_allocated'
+        let heapStats
+        let heapStatsStub
+
+        beforeEach(() => {
+          runtimeMetrics.stop()
+          heapStats = { ...v8.getHeapStatistics(), total_allocated_bytes: 1000 }
+          heapStatsStub = sinon.stub(v8, 'getHeapStatistics').returns(heapStats)
+          runtimeMetrics.start(config)
+        })
+
+        afterEach(() => {
+          heapStatsStub.restore()
+        })
+
+        it('reports bytes allocated since start and between automatic and explicit flushes', () => {
+          heapStats.total_allocated_bytes = 1300
+          clock.tick(10000)
+          heapStats.total_allocated_bytes = 1800
+          runtimeMetrics.flush()
+          runtimeMetrics.flush()
+
+          const counts = client.increment.getCalls().filter(call => call.args[0] === metric)
+          assert.deepStrictEqual(counts.map(call => call.args[1]), [300, 500, 0])
+          sinon.assert.neverCalledWith(client.gauge, metric)
+        })
+
+        it('takes a fresh baseline when restarted, including a zero baseline', () => {
+          heapStats.total_allocated_bytes = 1300
+          runtimeMetrics.flush()
+          runtimeMetrics.stop()
+
+          heapStats.total_allocated_bytes = 0
+          runtimeMetrics.start(config)
+          heapStats.total_allocated_bytes = 200
+          runtimeMetrics.flush()
+
+          const counts = client.increment.getCalls().filter(call => call.args[0] === metric)
+          assert.deepStrictEqual(counts.map(call => call.args[1]), [300, 200])
+        })
+
+        it('excludes allocations made while stopped', () => {
+          runtimeMetrics.stop()
+          heapStats.total_allocated_bytes = 2000
+          clock.tick(10000)
+          runtimeMetrics.flush()
+          sinon.assert.neverCalledWith(client.increment, metric)
+
+          runtimeMetrics.start(config)
+          heapStats.total_allocated_bytes = 2300
+          runtimeMetrics.flush()
+          sinon.assert.calledWith(client.increment, metric, 300)
+        })
+
+        for (const value of [undefined, '1000']) {
+          it(`omits the metric when total_allocated_bytes is ${value}`, () => {
+            runtimeMetrics.stop()
+            if (value === undefined) {
+              delete heapStats.total_allocated_bytes
+            } else {
+              heapStats.total_allocated_bytes = value
+            }
+            runtimeMetrics.start(config)
+            clock.tick(10000)
+            runtimeMetrics.flush()
+
+            sinon.assert.neverCalledWith(client.increment, metric)
+            sinon.assert.neverCalledWith(client.gauge, metric)
+            sinon.assert.calledWith(client.gauge, 'runtime.node.heap.total_heap_size', heapStats.total_heap_size)
+          })
+        }
+      })
+
       describe('Event Loop Utilization', () => {
         it('should calculate utilization correctly with delta values', () => {
           const firstElu = { idle: 80000000, active: 20000000, utilization: 0.2 }
@@ -863,7 +938,14 @@ NATIVE_METRICS_VARIANTS.forEach((nativeMetrics) => {
             // If event loop count or gc count is zero, the metrics are not reported.
             assert.strictEqual(metrics.size, 22)
             assert.strictEqual(client.histogram.getCalls().length, 0)
-            assert.strictEqual(client.increment.getCalls().length, 0)
+            // @ts-expect-error - Available on newer Node.js versions.
+            if (typeof v8.getHeapStatistics().total_allocated_bytes === 'number') {
+              sinon.assert.calledOnce(client.increment)
+              sinon.assert.calledWith(client.increment, 'runtime.node.heap.total_allocated',
+                sinon.match(value => typeof value === 'number' && value >= 0))
+            } else {
+              sinon.assert.notCalled(client.increment)
+            }
           }
         })
 
