@@ -21,8 +21,6 @@ const rewriterDirectory = resolve(__dirname, '../../../src/helpers/rewriter')
 const LOG = '../../../../../dd-trace/src/log'
 
 /**
- * A CVE data record in the format of the Runtime SCA reachability RFC.
- *
  * @param {string[]} names Functions of a file of test-sca, by name or as `Class.method`
  * @param {string} [versionRange]
  * @param {string} [file]
@@ -205,6 +203,23 @@ describe('rewriter Runtime SCA targets', () => {
 
     assert.strictEqual(dotted.length, 1)
     assert.strictEqual(dollar.length, 1)
+  })
+
+  it('matches a function name where the function is defined, not where another object gets that property', () => {
+    const failures = record('dd-trace:sca:rewrite:failed')
+    const rewriter = createRewriter([advisory(['assigned'])])
+    const { object } = load(rewriter.rewrite(source, filename, 'commonjs'))
+    const entries = record(entryChannel('assigned'))
+
+    object.assigned(1)
+
+    assert.strictEqual(entries.length, 0)
+    assert.deepStrictEqual(failures, [{
+      moduleName: 'test-sca',
+      version: '1.2.3',
+      filePath: 'index.js',
+      channelNames: ['index.js:assigned'],
+    }])
   })
 
   it('leaves targets untouched when Runtime SCA is disabled', () => {
@@ -407,9 +422,8 @@ describe('rewriter Runtime SCA targets', () => {
       const { getScaInstrumentations } = loadTargets({ './cve-data.json': { targets: [advisory(['declared'])] } })
 
       const versionRanges = {}
-      for (const { module: { name, versionRange }, channelName, functionQuery } of getScaInstrumentations()) {
-        const queryName = functionQuery.functionName ? 'functionName' : 'expressionName'
-        assert.deepStrictEqual(functionQuery, { [queryName]: 'template' })
+      for (const { module: { name, versionRange }, channelName, functionQuery, astQuery } of getScaInstrumentations()) {
+        assert.ok(functionQuery ? functionQuery.functionName === 'template' : astQuery.includes('[id.name="template"]'))
         versionRanges[`${name}:${channelName}`] = versionRange
       }
 

@@ -165,7 +165,13 @@ function parseTarget (name, target) {
 function getQueries (qualifiedName) {
   const [objectName, propertyName] = qualifiedName.split('.')
   if (propertyName === undefined) {
-    return [{ functionQuery: { functionName: objectName } }, { functionQuery: { expressionName: objectName } }]
+    return [
+      { functionQuery: { functionName: objectName } },
+      {
+        astQuery: `:matches(VariableDeclarator[id.name="${objectName}"], ` +
+          `AssignmentExpression[left.name="${objectName}"]) > :matches(FunctionExpression, ArrowFunctionExpression)`,
+      },
+    ]
   }
 
   return [
