@@ -3,6 +3,7 @@
 /* eslint-disable no-console -- Exercise the customer console API through the real Lambda lifecycle. */
 
 const assert = require('node:assert/strict')
+const { EventEmitter } = require('node:events')
 
 const dc = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
@@ -147,7 +148,7 @@ describe('Lambda invocation metadata', () => {
         const wrapped = facade.wrap(handler, { createInferredSpan, injectLogContext: false })
         const input = fixture('api-gateway-v1')
         const pending = streaming
-          ? wrapped(input, {}, { ...defaultContext })
+          ? wrapped(input, new EventEmitter(), { ...defaultContext })
           : wrapped(input, { ...defaultContext })
         await assert.rejects(pending, error => error === failure)
         const span = assertExactlyOneLambdaSpan(traces)
@@ -195,7 +196,7 @@ describe('Lambda invocation metadata', () => {
       if (streaming) handler[HANDLER_STREAMING] = STREAM_RESPONSE
       const wrapped = facade.wrap(handler, { injectLogContext: false })
       const pending = streaming
-        ? wrapped(fixture('api-gateway-v1'), {}, { ...defaultContext })
+        ? wrapped(fixture('api-gateway-v1'), new EventEmitter(), { ...defaultContext })
         : wrapped(fixture('api-gateway-v1'), { ...defaultContext })
       assert.strictEqual(await pending, undefined)
       const span = assertExactlyOneLambdaSpan(traces)
