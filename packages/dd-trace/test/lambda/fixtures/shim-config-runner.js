@@ -68,12 +68,24 @@ if (require.main === module) {
     experimental: { exporter: 'log' },
   })
   const defaults = { ...require('./shim-config.json') }
-  const binding = {
+  const api = {
     defaultConfig: defaults,
-    datadogLambdaVersion: '12.144.0',
-    getEnvValue: (name, fallback) => process.env[name] ?? fallback,
+    wrap (handler, overrides) {
+    // Supply resolved values at this native consumer boundary; real shim parsing is compared separately.
+      const config = overrides === undefined ? defaults : { ...defaults, ...overrides }
+      if (overrides?.enhancedMetrics === undefined) config.enhancedMetrics = process.env.DD_ENHANCED_METRICS === 'true'
+      if (overrides?.captureLambdaPayload === undefined) {
+        config.captureLambdaPayload = process.env.DD_CAPTURE_LAMBDA_PAYLOAD === 'true'
+      }
+      config.logForwarding = true
+      config.injectLogContext = false
+      return facade.wrap(handler, config, {
+        datadogLambdaVersion: '12.144.0',
+        userConfig: overrides,
+        getConfig: () => defaults,
+      })
+    },
   }
-  const api = { defaultConfig: defaults, wrap: (handler, config) => facade.wrap(handler, config, binding) }
   runDefaultMutation(api, tracer)
     .then(report => process.stdout.write(JSON.stringify({ shimDefaultMutation: report }) + '\n'), error => {
       process.stderr.write(error.stack + '\n')

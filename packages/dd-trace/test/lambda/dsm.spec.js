@@ -12,8 +12,7 @@ const { storage } = require('../../../datadog-core')
 const { DsmPathwayCodec } = require('../../src/datastreams/pathway')
 const { getDataStreamsContext, setDataStreamsContext } = require('../../src/datastreams/context')
 const agent = require('../plugins/agent')
-const sourceDefaults = require('./fixtures/shim-config.json')
-const { assertExactlyOneLambdaSpan } = require('./helpers')
+const { assertExactlyOneLambdaSpan, wrapWithShimConfig } = require('./helpers')
 
 const originalEnv = process.env
 const context = {
@@ -169,17 +168,11 @@ describe('Lambda DSM invocation pathways', () => {
       it(`resolves activation: ${name}, shim=${useShim}`, async () => {
         if (env !== undefined) process.env.DD_DATA_STREAMS_ENABLED = env
         await initialize(enabled, plugin === undefined ? {} : { dataStreamsEnabled: plugin })
-        const binding = useShim
-          ? {
-              defaultConfig: { ...sourceDefaults },
-              datadogLambdaVersion: '12.144.0',
-              getEnvValue: (key, fallback) => process.env[key] ?? fallback,
-            }
-          : undefined
-        const wrapped = facade.wrap(() => 42, {
+        const wrap = useShim ? (handler, config) => wrapWithShimConfig(facade, handler, config) : facade.wrap
+        const wrapped = wrap(() => 42, {
           injectLogContext: false,
           ...(wrapper === undefined ? {} : { dataStreamsEnabled: wrapper }),
-        }, binding)
+        })
         assert.strictEqual(await wrapped(fixture.event('sqs'), { ...context }), 42)
         assertExactlyOneLambdaSpan(traces)
         assert.strictEqual(checkpoints.callCount, expected ? 1 : 0)
@@ -191,15 +184,10 @@ describe('Lambda DSM invocation pathways', () => {
   for (const useShim of [false, true]) {
     it(`follows core disable/re-enable without duplicate checkpoints or stale parents, shim=${useShim}`, async () => {
       await initialize()
-      const wrapped = facade.wrap(() => tracer.trace('customer', () => 42), {
+      const wrap = useShim ? (handler, config) => wrapWithShimConfig(facade, handler, config) : facade.wrap
+      const wrapped = wrap(() => tracer.trace('customer', () => 42), {
         injectLogContext: false, createInferredSpan: false,
-      }, useShim
-        ? {
-            defaultConfig: { ...sourceDefaults },
-            datadogLambdaVersion: '12.144.0',
-            getEnvValue: (key, fallback) => process.env[key] ?? fallback,
-          }
-        : undefined)
+      })
       for (const [index, enabled] of [true, false, true, false, true].entries()) {
         const config = tracer._tracer._config
         config.dataStreams.DD_DATA_STREAMS_ENABLED = enabled
