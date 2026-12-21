@@ -23,6 +23,10 @@ When unset or empty, all supported integrations are evaluated when AI Guard is e
 <p>APM spans, LLMObs traces, other AI Guard integrations, and manual <code>tracer.aiguard.evaluate()</code> calls remain enabled.
 Setting <code>DD_AI_GUARD_ENABLED=false</code> disables AI Guard entirely, regardless of this list.
 AI Guard is disabled by default and requires its API and application keys when enabled.</p>
+<p>Unless <code>DD_AI_GUARD_MCP_ENABLED</code> is <code>false</code>, the <code>openai</code> integration also identifies the MCP servers of the tool calls
+it evaluates: the provider-managed servers of the model request, and the client-managed servers whose tools
+<code>@modelcontextprotocol/sdk</code> 1.27.1 or later clients list. AI Guard does not evaluate MCP tool calls on its own: a tool
+call that the application makes directly with <code>Client.callTool</code> is not evaluated.</p>
 <h2 id="agentless-mode">Agentless mode</h2>
 <p>Set <code>DD_AGENTLESS_ENABLED=true</code> to send supported telemetry directly to Datadog without a local Agent.
 Agentless mode disables features that require an Agent.</p>
@@ -260,7 +264,8 @@ With intent capture enabled, the argument requires <code>intent</code>. Session 
 can add <code>conversation_id</code>. The tracer removes its argument before the tool runs
 and records intent during default span processing.
 A user span processor receives the intent as <code>span.intent</code>. It can set it to a
-redacted value, or to <code>undefined</code> to omit it.</p>
+redacted value, or to <code>undefined</code> to omit it.
+A tool handler can set the intent with <code>llmobs.annotate({ intent })</code>.</p>
 <p>The tool span gets a session ID from the first of these sources:</p>
 <ol>
 <li>A session ID that the span already has.</li>
