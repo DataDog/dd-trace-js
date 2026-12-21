@@ -79,6 +79,29 @@ Please read the [CONTRIBUTING.md](https://github.com/DataDog/dd-trace-js/blob/ma
 ESM support requires an _additional_ command line argument when starting the Node.js process.
 For more information, see the [section on ESM support](https://docs.datadoghq.com/tracing/trace_collection/automatic_instrumentation/dd_libraries/nodejs/#esm-applications-only-import-the-loader) in the Node.js tracer documentation.
 
+### Experimental Bun ESM/CJS instrumentation
+
+On Bun 1.5.0 or later, you can enable automatic tracing for supported dependencies loaded with `import` or `require()`:
+
+```sh
+bun --preload dd-trace/bun app.js
+```
+
+This initializes the tracer before your application starts. If your application calls `require('dd-trace').init()`
+itself, use `dd-trace/bun/register` instead and initialize the tracer before loading any dependencies you want to trace.
+If your entry point uses static imports, use `dd-trace/bun` so tracing starts before those imports run.
+
+You can also add either entry point to `preload` in `bunfig.toml`. List it before other preloads.
+
+**Known limitations:**
+
+- Automatic dependency tracing is limited to packages in `node_modules`. Files outside it, such as AWS Lambda
+  handlers, are not automatically instrumented.
+- If another Bun plugin needs to transform the same dependency, exclude it from Datadog instrumentation
+  (for example, `DD_TRACE_DISABLED_INSTRUMENTATIONS=pino`). Disabling tracing alone is not sufficient.
+- Instrumented ESM files may include `?dd-trace-bun-original` in `import.meta.url`. If you import an instrumented
+  file as text, its contents may differ from the original source.
+
 
 ## Serverless / Lambda
 
