@@ -107,11 +107,7 @@ async function main () {
     })
     if (config.outcome === 'reject') await assert.rejects(result, error => error === failure)
     else assert.strictEqual(await result, 42)
-    // The source's first public flush loads its lazy client after cold conversion; the next call drains it.
-    const remaining = capture.getTraceTree().map(node => node.filename)
-    assert.deepStrictEqual(remaining, i === 0 && config.capture
-      ? [require.resolve('../../../src/dogstatsd')]
-      : [], 'only the source first-flush client load can remain until the next invocation')
+    assert.strictEqual(capture.getTraceTree().length, 0, 'completed invocations drain all recorded roots')
     if (!config.inactive) {
       assert.deepStrictEqual(globalThis[Symbol.for('dd-trace')].lambda.coldStart.stack, [], 'no load stays open')
     }
