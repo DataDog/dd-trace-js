@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict')
 
+const { channel } = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const semver = require('semver')
 
@@ -103,6 +104,144 @@ describe('Plugin', () => {
           })
           connection.execSql(request)
         })
+      })
+
+      describe('diagnostic channels', () => {
+        let events
+        let observers
+
+        beforeEach(() => {
+          events = []
+          observers = ['start', 'error', 'finish'].map(event => {
+            const ch = channel(`apm:tedious:request:${event}`)
+            const observe = context => events.push({ event, context, active: tracer.scope().active() })
+            ch.subscribe(observe)
+            return { ch, observe }
+          })
+        })
+
+        afterEach(() => {
+          for (const { ch, observe } of observers) ch.unsubscribe(observe)
+        })
+
+        for (const method of ['execSql', 'execSqlBatch']) {
+          for (const fails of [false, true]) {
+            it(`should preserve ${fails ? 'error' : 'success'} channels and context for ${method}`, async () => {
+              const query = fails ? 'SELECT missing_channel_column' : 'SELECT 1 AS solution'
+              const parent = tracer.startSpan('channel-parent')
+              let request
+              let callback
+              let receivedError
+              let receiver
+              let restoredCallback
+              await tracer.scope().activate(parent, () => new Promise(resolve => {
+                request = new tds.Request(query, function (error) {
+                  receivedError = error
+                  receiver = this
+                  restoredCallback = request.callback
+                  events.push({ event: 'callback', active: tracer.scope().active() })
+                  resolve()
+                })
+                callback = request.callback
+                connection[method](request)
+              }))
+              parent.finish()
+
+              assert.deepEqual(events.map(({ event }) => event),
+                fails ? ['start', 'error', 'finish', 'callback'] : ['start', 'finish', 'callback'])
+              const context = events[0].context
+              assert.equal(context.queryOrProcedure, query)
+              assert.equal(context.connectionConfig, connection.config)
+              assert.equal(context.sql, query)
+              assert.equal(events[0].active, context.currentStore.span)
+              for (const event of events.slice(0, -1)) assert.equal(event.context, context)
+              assert.equal(events.at(-2).active, parent)
+              assert.equal(events.at(-1).active, parent)
+              assert.equal(receiver, request)
+              assert.equal(restoredCallback, callback)
+              if (fails) {
+                assert.equal(receivedError.code, 'EREQUEST')
+                assert.equal(context.error, receivedError)
+              } else {
+                assert.ifError(receivedError)
+                assert.equal(context.error, undefined)
+              }
+            })
+          }
+        }
+
+        it('should publish one lifecycle per callback-triggered Request reuse', async () => {
+          let calls = 0
+          await new Promise((resolve, reject) => {
+            const request = new tds.Request('SELECT 1', error => {
+              if (error) return reject(error)
+              events.push({ event: 'callback' })
+              if (++calls === 3) resolve()
+              else connection.execSqlBatch(request)
+            })
+            connection.execSqlBatch(request)
+          })
+          assert.deepEqual(events.map(({ event }) => event), Array(3).fill(['start', 'finish', 'callback']).flat())
+          const starts = events.filter(({ event }) => event === 'start')
+          assert.equal(new Set(starts.map(({ context }) => context)).size, 3)
+          for (let i = 0; i < events.length; i += 3) assert.equal(events[i].context, events[i + 1].context)
+        })
+
+        // Before version 10, construction starts connecting and there is no idle Connection to exercise.
+        if (semver.intersects(version, '>=10')) {
+          it('should preserve the database error lifecycle when the application callback throws', () => {
+            const disconnected = new tds.Connection(config)
+            const failure = new Error('application callback')
+            let databaseError
+            const request = new tds.Request('SELECT 1', error => {
+              databaseError = error
+              events.push({ event: 'callback' })
+              throw failure
+            })
+            const callback = request.callback
+            try {
+              assert.throws(() => disconnected.execSql(request), error => error === failure)
+              assert.deepEqual(events.map(({ event }) => event), ['start', 'error', 'finish', 'callback'])
+              assert.equal(databaseError.code, 'EINVALIDSTATE')
+              assert.equal(events[0].context, events[1].context)
+              assert.equal(events[0].context, events[2].context)
+              assert.equal(events[1].context.error, databaseError)
+              assert.equal(request.callback, callback)
+            } finally {
+              disconnected.close()
+            }
+          })
+        }
+
+        // Match the DBM tests' supported version range for server-observed SQL changes.
+        if (semver.intersects(version, '>=10')) {
+          for (const method of ['execSql', 'execSqlBatch']) {
+            it(`should preserve subscriber SQL changes through ${method} with tracing disabled`, async () => {
+              tracer.use('tedious', false)
+              const query = 'SELECT text FROM sys.dm_exec_requests ' +
+              'CROSS APPLY sys.dm_exec_sql_text(sql_handle) WHERE session_id = @@SPID'
+              const sql = `/* channel subscriber */ ${query}`
+              const start = channel('apm:tedious:request:start')
+              const inject = context => { context.sql = sql }
+              start.subscribe(inject)
+              try {
+                const rows = []
+                await new Promise((resolve, reject) => {
+                  const request = new tds.Request(query, error => error ? reject(error) : resolve())
+                  request.on('row', columns => rows.push(columns[0].value))
+                  connection[method](request)
+                })
+                assert.deepEqual(rows, [sql])
+                assert.deepEqual(events.map(({ event }) => event), ['start', 'finish'])
+                assert.equal(events[0].context.queryOrProcedure, query)
+                assert.equal(events[0].context.connectionConfig, connection.config)
+                assert.equal(events[1].context, events[0].context)
+              } finally {
+                start.unsubscribe(inject)
+              }
+            })
+          }
+        }
       })
 
       it('should run the Request callback in the parent context', done => {
