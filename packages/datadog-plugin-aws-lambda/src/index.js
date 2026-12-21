@@ -372,7 +372,7 @@ class AwsLambdaPlugin extends TracingPlugin {
 /**
  * A shim-bound config has already applied source undefined-only defaults; retain explicit null values.
  * @param {{ config?: Record<string, unknown>, shimConfig?: object }} context Invocation context.
- * @param {keyof import('../../dd-trace/src/lambda/config').LambdaConfig} name Legacy option name.
+ * @param {string} name Legacy option name.
  * @param {unknown} fallback Core plugin value used by native facade calls.
  */
 function getHandlerConfig (context, name, fallback) {

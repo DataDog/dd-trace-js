@@ -16,4 +16,19 @@ function assertExactlyOneLambdaSpan (traces) {
   return spans[0]
 }
 
-module.exports = { assertExactlyOneLambdaSpan }
+/**
+ * Constructs resolved private-facade inputs; source parsing is tested in the shim.
+ * @param {{ wrap: Function }} facade Actual native Lambda facade.
+ * @param {Function} handler Customer handler.
+ * @param {Record<string, unknown>} config Raw wrapper overrides for activation tests.
+ */
+function wrapWithShimConfig (facade, handler, config) {
+  const resolved = { ...require('./fixtures/shim-config.json'), ...config }
+  return facade.wrap(handler, resolved, {
+    userConfig: config,
+    datadogLambdaVersion: '12.144.0',
+    getConfig: () => resolved,
+  })
+}
+
+module.exports = { assertExactlyOneLambdaSpan, wrapWithShimConfig }

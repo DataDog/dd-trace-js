@@ -8,8 +8,7 @@ const sinon = require('sinon')
 
 const { getConfigFresh } = require('../helpers/config')
 const agent = require('../plugins/agent')
-const sourceDefaults = require('./fixtures/shim-config.json')
-const { assertExactlyOneLambdaSpan } = require('./helpers')
+const { assertExactlyOneLambdaSpan, wrapWithShimConfig } = require('./helpers')
 
 const originalEnv = process.env
 const context = {
@@ -113,14 +112,7 @@ describe('Lambda AppSec resolved activation', () => {
         const config = { injectLogContext: false }
         if (wrapper !== undefined) config.appsecEnabled = wrapper
         const handler = sinon.stub().returns(result)
-        const binding = useShim
-          ? {
-              defaultConfig: { ...sourceDefaults },
-              datadogLambdaVersion: '12.144.0',
-              getEnvValue: (key, fallback) => process.env[key] ?? fallback,
-            }
-          : undefined
-        const wrapped = facade.wrap(handler, config, binding)
+        const wrapped = useShim ? wrapWithShimConfig(facade, handler, config) : facade.wrap(handler, config)
         assert.strictEqual(await wrapped(event(), { ...context }), result)
         sinon.assert.calledOnce(handler)
         const invocation = assertExactlyOneLambdaSpan(traces)
@@ -155,7 +147,8 @@ describe('Lambda AppSec resolved activation', () => {
       subscribe(dc.channel('dd-trace:span:finish'), span => finished.add(span.context().toSpanId()))
       let call = 0
       const result = { statusCode: 200 }
-      const wrapped = facade.wrap(() => tracer.trace('customer', async () => {
+      const wrap = useShim ? (handler, config) => wrapWithShimConfig(facade, handler, config) : facade.wrap
+      const wrapped = wrap(() => tracer.trace('customer', async () => {
         await lookup('localhost', { family: 4 })
         return result
       }), {
@@ -164,13 +157,7 @@ describe('Lambda AppSec resolved activation', () => {
         traceExtractor: async () => ({
           traceId: String(8000 + call), parentId: String(9000 + call++), sampleMode: 2, source: 'event',
         }),
-      }, useShim
-        ? {
-            defaultConfig: { ...sourceDefaults },
-            datadogLambdaVersion: '12.144.0',
-            getEnvValue: (key, fallback) => process.env[key] ?? fallback,
-          }
-        : undefined)
+      })
       for (const [index, enabled] of [false, true, false, true].entries()) {
         if (enabled) appsec.enable(getConfigFresh({ appsec: true }))
         else appsec.disable()

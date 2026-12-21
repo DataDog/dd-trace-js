@@ -6,7 +6,7 @@ const { MetricsListener } = require('../../../datadog-plugin-aws-lambda/src/metr
 
 const tracer = require('../../../..')
 const { getEnvironmentVariable } = require('../config/helper')
-const { getConfig } = require('./config')
+const { getMetricsConfig } = require('./metrics')
 
 const SPAN_NAME = 'aws.lambda'
 
@@ -21,7 +21,7 @@ const SPAN_NAME = 'aws.lambda'
 /**
  * Renders a load failure before a handler exists, separately from invocation instrumentation.
  * @param {InitFailure} failure Source error and metadata.
- * @param {import('./config').ShimConfig} [shimConfig] Shim-owned defaults and version.
+ * @param {import('./facade').ShimConfig} [shimConfig] Shim-owned defaults and version.
  */
 async function reportInitFailure (failure, shimConfig) {
   if ((getEnvironmentVariable('DD_TRACE_ENABLED') ?? 'true').toLowerCase() === 'true') {
@@ -45,7 +45,7 @@ async function reportInitFailure (failure, shimConfig) {
     // SpanWrapper.finish supplies Date.now() explicitly, including for a zero-duration load failure.
     span.finish(Date.now())
   }
-  const config = getConfig(undefined, shimConfig?.defaultConfig, shimConfig?.getEnvValue)
+  const config = shimConfig ? shimConfig.getConfig() : getMetricsConfig()
   if (config.enhancedMetrics) {
     const listener = new MetricsListener(new KMSService(), config, tracer)
     // eslint-disable-next-line unicorn/no-useless-undefined -- Required event parameter; no invocation exists.
