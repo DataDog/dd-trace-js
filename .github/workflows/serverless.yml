@@ -57,6 +57,7 @@ jobs:
           - dynamodb
           - eventbridge
           - kinesis
+          - kms
           - lambda
           - s3
           - serverless-peer-service
