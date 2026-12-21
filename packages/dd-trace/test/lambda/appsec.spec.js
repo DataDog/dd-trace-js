@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { EventEmitter } = require('node:events')
 
 const dc = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
@@ -100,17 +101,17 @@ describe('Lambda AppSec lifecycle', () => {
     })
   }
 
-  it('publishes request data during invocation start while customer code remains deferred', async () => {
+  it('awaits listener preparation before publishing AppSec start and invoking customer code', async () => {
     const handler = sinon.spy(() => { order.push('handler'); return 42 })
     const wrapped = facade.wrap(handler, { appsecEnabled: true, injectLogContext: false })
     const invocation = wrapped(httpEvent(), { ...context })
 
-    assert.deepStrictEqual(order, ['appsec:start'])
+    assert.deepStrictEqual(order, [])
     sinon.assert.notCalled(handler)
-    assert.strictEqual(requests[0].active, requests[0].data.span)
     assert.strictEqual(tracer.scope().active(), null)
 
     assert.strictEqual(await invocation, 42)
+    assert.strictEqual(requests[0].active, requests[0].data.span)
     assert.deepStrictEqual(order, ['appsec:start', 'handler', 'appsec:end'])
     sinon.assert.calledOnce(handler)
     assertExactlyOneLambdaSpan(traces)
@@ -343,7 +344,7 @@ describe('Lambda AppSec lifecycle', () => {
     const handler = (event, stream, ctx) => { assert.ok(stream); assert.ok(ctx); return result }
     Object.defineProperty(handler, HANDLER_STREAMING, { value: STREAM_RESPONSE })
     const wrapped = facade.wrap(handler, { appsecEnabled: true, injectLogContext: false })
-    assert.strictEqual(await wrapped(httpEvent(), {}, { ...context }), result)
+    assert.strictEqual(await wrapped(httpEvent(), new EventEmitter(), { ...context }), result)
     assert.strictEqual(responses.length, 1)
     assert.strictEqual(responses[0].data.responseBody, undefined)
     assert.strictEqual(responses[0].data.responseHeaders, undefined)

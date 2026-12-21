@@ -71,9 +71,7 @@ describe('Lambda facade', () => {
     assert.deepStrictEqual(lambda.getTraceHeaders(), {})
   })
 
-  it('fails loudly on the entry points that land with the metrics pipeline', () => {
-    assert.throws(() => lambda.sendDistributionMetric('m', 1), /not implemented yet/)
-    assert.throws(() => lambda.sendDistributionMetricWithDate('m', 1, new Date()), /not implemented yet/)
+  it('fails loudly on init-failure reporting until that port lands', () => {
     assert.throws(
       () => lambda.reportInitFailure({ error: new Error('x'), functionName: 'f', startTime: 0 }),
       /not implemented yet/

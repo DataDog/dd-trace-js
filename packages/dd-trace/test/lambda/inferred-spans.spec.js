@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { EventEmitter } = require('node:events')
 
 const dc = require('dc-polyfill')
 const { afterEach, beforeEach, describe, it } = require('mocha')
@@ -209,7 +210,7 @@ describe('Lambda inferred span lifecycle', () => {
         if (streaming) customer[HANDLER_STREAMING] = STREAM_RESPONSE
         const wrapped = facade.wrap(customer, { traceExtractor: () => parent })
         const pending = streaming
-          ? wrapped(event(fixture), {}, { ...invocationContext })
+          ? wrapped(event(fixture), new EventEmitter(), { ...invocationContext })
           : wrapped(event(fixture), { ...invocationContext })
         const failed = ['throw', 'reject', 'callback error', 'streaming error'].includes(completion)
         if (failed) await assert.rejects(pending, error => error === failure)
