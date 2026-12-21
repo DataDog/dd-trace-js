@@ -15,9 +15,8 @@ const parse = require('../../../../../vendor/dist/module-details-from-path')
 const hooks = require('../hooks')
 const { getDisabledInstrumentations, matchesInstrumentation } = require('../instrumentation-utils')
 const instrumentations = require('../instrumentations')
-const { isRelativeRequire } = require('../shared-utils')
 const { rewrite } = require('../rewriter')
-const { getRewriteTarget, getRewriteTargetNames } = require('../rewriter/targets')
+const { getRewriteTarget, isRewriteTargetName } = require('../rewriter/targets')
 const commonjs = require('./commonjs')
 const { getFormat } = require('./format')
 const esm = require('./esm')
@@ -34,19 +33,6 @@ const { getBun } = require('./runtime')
  */
 
 const disabledInstrumentations = getDisabledInstrumentations()
-// Names that Bun also treats as builtins, such as `undici`, stay hooked: their files in node_modules belong to the
-// npm package, but a bare specifier loads Bun's builtin, so no such file is an entry point.
-/** @type {Set<string>} */
-const hookedPackages = new Set()
-for (const name of Object.keys(hooks)) {
-  if (!isRelativeRequire(name) && !disabledInstrumentations.has(name)) hookedPackages.add(name)
-}
-// Packages with rewrite targets, to skip the target lookup for every other file.
-/** @type {Set<string>} */
-const rewriteTargets = new Set()
-for (const name of getRewriteTargetNames()) {
-  if (!disabledInstrumentations.has(name)) rewriteTargets.add(name)
-}
 /** @type {Set<string>} */
 const loadedHooks = new Set()
 /** @type {Map<string, { entryPoints: Array<string|undefined>, version: string|undefined }>} */
@@ -93,8 +79,10 @@ function load ({ path }) {
     if (original === undefined) reportPackage(filename, details.basedir)
 
     const { name } = details
-    const canRewrite = rewriteTargets.has(name)
-    const canHook = original === undefined && hookedPackages.has(name)
+    if (disabledInstrumentations.has(name)) return
+
+    const canRewrite = isRewriteTargetName(name)
+    const canHook = original === undefined && Object.hasOwn(hooks, name)
     if (!canRewrite && !canHook) return
 
     const normalized = process.platform === 'win32' ? filename.replaceAll('\\', '/') : filename
@@ -169,13 +157,15 @@ function getHookedPackage (filename, { name, basedir, path }) {
   let cached = packages.get(basedir)
   if (!cached) {
     // Bun's onLoad has no specifier. A bare import or require of the package name loads an entry point.
+    // For names like `undici`, the bare specifier resolves to a Bun builtin, not a file in the npm package.
+    const packageJsonPath = join(basedir, 'package.json')
     const entryPoints = [
       resolveEntryPoint(() => getBun().resolveSync(name, basedir)),
-      resolveEntryPoint(() => Module.createRequire(join(basedir, 'package.json')).resolve(name)),
+      resolveEntryPoint(() => Module.createRequire(packageJsonPath).resolve(name)),
     ]
     cached = { entryPoints, version: undefined }
     try {
-      cached.version = JSON.parse(readFileSync(join(basedir, 'package.json'), 'utf8')).version
+      cached.version = JSON.parse(readFileSync(packageJsonPath, 'utf8')).version
     } catch {
       // Without a version, the bundler dispatcher matches every version range.
     }
