@@ -137,7 +137,7 @@ function startModelMock () {
 }
 
 /**
- * Sets up the sandbox, the AI Guard and model mocks, and a fake agent for each test. The harness
+ * Sets up the sandbox, the AI Guard and model mocks, and one fake agent for all the tests. The harness
  * starts aiguard/mcp-app.js and reads the evaluate requests that the app sent.
  *
  * @param {string[]} dependencies The packages of the sandbox.
