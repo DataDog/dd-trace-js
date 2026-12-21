@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { EventEmitter } = require('node:events')
 
 const { afterEach, beforeEach, describe, it } = require('mocha')
 const sinon = require('sinon')
@@ -187,7 +188,9 @@ describe('Lambda facade context extraction', () => {
             channel.subscribe(onEnd)
             try {
               const wrapped = facade.wrap(handler, { traceExtractor })
-              const pending = streaming ? wrapped({ headers }, {}, context) : wrapped({ headers }, context)
+              const pending = streaming
+                ? wrapped({ headers }, new EventEmitter(), context)
+                : wrapped({ headers }, context)
               await assert.rejects(pending, actual => actual === error)
               const span = assertExactlyOneLambdaSpan(traces)
               assert.strictEqual(span.error, 1)
@@ -391,7 +394,7 @@ describe('Lambda facade context extraction', () => {
   })
 
   it('preserves streaming context and the pinned completion helper after awaited extraction', async () => {
-    const stream = {}
+    const stream = new EventEmitter()
     const handler = function (event, responseStream, ctx) {
       assert.strictEqual(responseStream, stream)
       assert.strictEqual(ctx, context)

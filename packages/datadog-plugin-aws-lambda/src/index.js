@@ -5,6 +5,8 @@ const dc = require('dc-polyfill')
 const { storage } = require('../../datadog-core')
 
 const { getEnvironmentVariable } = require('../../dd-trace/src/config/helper')
+const { ERROR_MESSAGE, ERROR_TYPE, ERROR_STACK } = require('../../dd-trace/src/constants')
+const { isError } = require('../../dd-trace/src/util')
 const TracingPlugin = require('../../dd-trace/src/plugins/tracing')
 const log = require('../../dd-trace/src/log')
 const { setDataStreamsContext } = require('../../dd-trace/src/datastreams/context')
@@ -199,7 +201,16 @@ class AwsLambdaPlugin extends TracingPlugin {
    * @param {{ error?: unknown, lambdaSpan?: object }} context Invocation channel context.
    */
   error (context) {
-    this.addError(context.error, context.lambdaSpan)
+    // Match tracer.wrap(), which the shim uses: a rejected primitive is still rethrown, but only
+    // Error-like values add exception tags. Inferred HTTP 5xx marking remains independent.
+    const error = context.error
+    if (isError(error)) {
+      context.lambdaSpan?.addTags({
+        [ERROR_TYPE]: error.name,
+        [ERROR_MESSAGE]: error.message,
+        [ERROR_STACK]: error.stack,
+      })
+    }
   }
 
   /**
@@ -219,37 +230,17 @@ class AwsLambdaPlugin extends TracingPlugin {
    */
   asyncStart (context) {
     try {
-      this.#endInvocation(context)
+      const responseIs5xx = this.#endInvocation(context)
+      context.onEndingInvocation?.(responseIs5xx)
       invocationEndChannel.publish(context)
       // Span.finish() is idempotent, so a span the impending-timeout monitor already finished when
       // it fired is left untouched here.
       // The shim's tracer.wrap finishes the invocation before onCompleteInvocation finishes its parent.
       context.lambdaSpan?.finish()
-      try {
-        if (context.triggerTags) addLambdaTriggerTags(context.triggerTags)
-      } catch (error) {
-        log.debug('Unable to add Lambda trigger tags to X-Ray metadata: %s', error)
-      }
-      const inferred = context.inferredSpan
-      let finishTime
-      try {
-        if (inferred) {
-          if (context.error && !inferred.isAsync) inferred.span.setTag('error', context.error)
-          finishTime = inferred.isAsync ? context.lambdaSpan._startTime : Date.now()
-          inferred.span.finish(finishTime)
-        }
-      } catch (error) {
-        log.debug('Unable to finish Lambda inferred span: %s', error)
-      }
-      if ((context.config?.encodeAuthorizerContext ?? this.config.encodeAuthorizerContext) &&
-          context.result?.principalId && context.result?.policyDocument) {
-        try {
-          const span = inferred?.span || context.lambdaSpan
-          finishTime ??= span._startTime + span._duration
-          injectAuthorizerSpan(this.tracer, context.result, span, context.event?.requestContext?.requestId, finishTime)
-        } catch (error) {
-          log.debug('Unable to inject Lambda authorizer context: %s', error)
-        }
+      if (context.deferTraceCompletion) {
+        context.completeTrace = () => this.#completeTrace(context)
+      } else {
+        this.#completeTrace(context)
       }
     } catch (error) {
       // The shim catches onCompleteInvocation failures outside the listener and retries next invocation.
@@ -257,6 +248,36 @@ class AwsLambdaPlugin extends TracingPlugin {
       if (error instanceof Error) log.debug('Failed to complete Lambda listener: %s', error)
     } finally {
       if (context.lambdaLogContext) context.lambdaLogContext.active = false
+    }
+  }
+
+  /** @param {object} context Invocation channel context, after its span and metrics finish. */
+  #completeTrace (context) {
+    try {
+      if (context.triggerTags) addLambdaTriggerTags(context.triggerTags)
+    } catch (error) {
+      log.debug('Unable to add Lambda trigger tags to X-Ray metadata: %s', error)
+    }
+    const inferred = context.inferredSpan
+    let finishTime
+    try {
+      if (inferred) {
+        if (context.error && !inferred.isAsync) inferred.span.setTag('error', context.error)
+        finishTime = inferred.isAsync ? context.lambdaSpan._startTime : Date.now()
+        inferred.span.finish(finishTime)
+      }
+    } catch (error) {
+      log.debug('Unable to finish Lambda inferred span: %s', error)
+    }
+    if ((context.config?.encodeAuthorizerContext ?? this.config.encodeAuthorizerContext) &&
+        context.result?.principalId && context.result?.policyDocument) {
+      try {
+        const span = inferred?.span || context.lambdaSpan
+        finishTime ??= span._startTime + span._duration
+        injectAuthorizerSpan(this.tracer, context.result, span, context.event?.requestContext?.requestId, finishTime)
+      } catch (error) {
+        log.debug('Unable to inject Lambda authorizer context: %s', error)
+      }
     }
   }
 
@@ -315,7 +336,7 @@ class AwsLambdaPlugin extends TracingPlugin {
       // Preserve the source's inferred-span guard and its early return before Durable tagging.
       if (context.inferredSpan && status?.length === 3 && status.startsWith('5')) {
         this.addError(context.error, context.lambdaSpan)
-        return
+        return true
       }
       if (context.durableFunctionContext) context.lambdaSpan.addTags(context.durableFunctionContext)
       const executionStatus = extractDurableExecutionStatus(context.event, context.result)

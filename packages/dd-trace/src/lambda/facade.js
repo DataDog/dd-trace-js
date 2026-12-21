@@ -27,19 +27,7 @@ function getTraceHeaders () {
   return headers
 }
 
-/**
- * Submits a custom Lambda distribution metric.
- */
-function sendDistributionMetric () {
-  throw new Error(notImplemented('sendDistributionMetric'))
-}
-
-/**
- * Submits a timestamped custom Lambda distribution metric.
- */
-function sendDistributionMetricWithDate () {
-  throw new Error(notImplemented('sendDistributionMetricWithDate'))
-}
+const { sendDistributionMetric, sendDistributionMetricWithDate } = require('./metrics')
 
 /**
  * Renders a handler-load failure (error span + error metric) for a failure the plugin lifecycle

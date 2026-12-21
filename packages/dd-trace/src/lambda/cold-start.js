@@ -21,31 +21,13 @@ function initialize () {
   // Disabled instrumentation hooks no handler and loads no plugin, so nothing would drain the tree.
   if (getEnvironmentVariable('AWS_LAMBDA_FUNCTION_NAME') === undefined ||
     require('./index').isInstrumentationDisabled()) return
-  const ddGlobal = globalThis[Symbol.for('dd-trace')] ??= { beforeExitHandlers: new Set() }
-  const lambda = ddGlobal.lambda ??= {}
-  if (lambda.coldStart) {
-    lambda.coldStart.refreshOwnership?.()
+  const state = initializeSandbox()
+  if (state.captureInitialized) {
+    state.refreshOwnership?.()
     return
   }
-
+  state.captureInitialized = true
   const dc = require('dc-polyfill')
-  const state = lambda.coldStart = {
-    initTime,
-    invoked: false,
-    coldStart: true,
-    proactive: false,
-    roots: [],
-    stack: [],
-  }
-  dc.channel('datadog:aws-lambda:invocation:prepare').subscribe(() => {
-    state.proactive = !state.invoked && Date.now() - state.initTime > 10_000
-    state.coldStart = !state.invoked && !state.proactive
-    state.invoked = true
-  })
-  // Disabled native plugins still receive the preparation boundary, but have no converter to drain the tree.
-  dc.tracingChannel('datadog:aws-lambda:invoke').asyncEnd.subscribe(context => {
-    if (!context.lambdaSpan) clearTraceTree()
-  })
 
   if ((getEnvironmentVariable('DD_COLD_START_TRACING') ?? 'true').toLowerCase() !== 'true' ||
     isManagedInstancesMode()) return
@@ -111,6 +93,40 @@ function initialize () {
   state.refreshOwnership()
 }
 
+// Sandbox tags also serve explicitly wrapped metrics-only invocations, without enabling capture.
+function initializeSandbox () {
+  const ddGlobal = globalThis[Symbol.for('dd-trace')] ??= { beforeExitHandlers: new Set() }
+  const lambda = ddGlobal.lambda ??= {}
+  if (lambda.coldStart) return lambda.coldStart
+  const state = lambda.coldStart = {
+    initTime,
+    invoked: false,
+    coldStart: true,
+    proactive: false,
+    roots: [],
+    stack: [],
+  }
+  const dc = require('dc-polyfill')
+  dc.channel('datadog:aws-lambda:invocation:prepare').subscribe(context => prepareForInvocation(context))
+  dc.tracingChannel('datadog:aws-lambda:invoke').asyncEnd.subscribe(context => {
+    if (!context.lambdaSpan) clearTraceTree()
+  })
+  return state
+}
+
+/**
+ * @param {object} context Private invocation context, shared with the preparation channel.
+ * @param {number} [startTime] Invocation entry time, before trace extraction.
+ */
+function prepareForInvocation (context, startTime = Date.now()) {
+  if (context.coldStartPrepared) return
+  const state = initializeSandbox()
+  state.proactive = !state.invoked && startTime - state.initTime > 10_000
+  state.coldStart = !state.invoked && !state.proactive
+  state.invoked = true
+  context.coldStartPrepared = true
+}
+
 /**
  * @param {string|undefined} filename Loaded module filename.
  * @param {Record<string, unknown>|undefined} exports Loaded module exports.
@@ -149,6 +165,7 @@ function isProactiveInitialization () {
 
 module.exports = {
   initialize,
+  prepareForInvocation,
   getTraceTree,
   clearTraceTree,
   didFunctionColdStart,
