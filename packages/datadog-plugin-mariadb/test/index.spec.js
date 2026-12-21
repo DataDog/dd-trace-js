@@ -1294,9 +1294,18 @@ describe('Plugin', () => {
           })
 
           it('should preserve native callback errors for invalid SQL', async () => {
+            // Depending on the driver release, the native TypeError is either thrown synchronously or
+            // passed to the callback. Either way the tracer must not alter it.
             for (const sql of [undefined, null, 0, false, NaN]) {
               await withCallbackConnection(async callbackConnection => {
-                assert.throws(() => callbackConnection.query(sql, () => {}), TypeError)
+                const error = await new Promise(resolve => {
+                  try {
+                    callbackConnection.query(sql, resolve)
+                  } catch (err) {
+                    resolve(err)
+                  }
+                })
+                assert.ok(error instanceof TypeError, `expected a TypeError for ${String(sql)}, got ${error}`)
               })
             }
             await withCallbackConnection(async callbackConnection => {
