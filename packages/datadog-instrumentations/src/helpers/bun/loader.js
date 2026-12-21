@@ -7,7 +7,7 @@
 
 const { readFileSync } = require('node:fs')
 const Module = require('node:module')
-const { isAbsolute, join } = require('node:path')
+const { dirname, isAbsolute, join } = require('node:path')
 
 const { publishModuleLoad } = require('../../../../dd-trace/src/esm-module-load')
 const log = require('../../../../dd-trace/src/log')
@@ -53,7 +53,8 @@ function install () {
       name: 'dd-trace',
       setup ({ onLoad }) {
         // A query is only handled for the original of an ESM facade.
-        onLoad({ filter: /[/\\]node_modules[/\\].+\.[cm]?js(?:\?|$)/, namespace: 'file' }, load)
+        const filter = /[/\\](?:node_modules[/\\].+\.[cm]?js(?:\?|$)|runtime[/\\]library\.js$)/
+        onLoad({ filter, namespace: 'file' }, load)
       },
     })
     installed = true
@@ -75,7 +76,7 @@ function load ({ path }) {
 
   try {
     const details = parse(filename)
-    if (!details) return
+    if (!details) return loadGeneratedPrismaClient(filename)
     if (original === undefined) reportPackage(filename, details.basedir)
 
     const { name } = details
@@ -117,6 +118,26 @@ function load ({ path }) {
   } catch (error) {
     log.debug('Could not instrument Bun module %s: %s', filename, error)
   }
+}
+
+/**
+ * Prisma's custom output uses require('./runtime/library.js') outside node_modules.
+ * Bun only gives us the resolved path, so verify the generated package name before wrapping.
+ *
+ * @param {string} filename
+ */
+function loadGeneratedPrismaClient (filename) {
+  const name = './runtime/library.js'
+  if (disabledInstrumentations.has(name)) return
+
+  const baseDir = dirname(dirname(filename))
+  const pkg = JSON.parse(readFileSync(join(baseDir, 'package.json'), 'utf8'))
+  if (!/^prisma-client-[a-f0-9]{64}$/.test(pkg.name) || !pkg.version) return
+
+  const { version } = pkg
+  if (!isInstrumented({ name, path: name, version, baseDir, entry: false })) return
+  const source = readFileSync(filename, 'utf8')
+  return { contents: commonjs.wrap(source, { package: name, path: name, version, baseDir }) }
 }
 
 /**

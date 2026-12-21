@@ -30,6 +30,27 @@ function fixture (name, version, file, source) {
 }
 
 switch (scenario) {
+  case 'prisma': {
+    const { channel } = tracerRequire('dc-polyfill')
+    let clients = 0
+    channel('apm:prisma:helper:init').subscribe(() => { clients++ })
+    for (const [name, version, expected] of [
+      ['app', '6.19.0', 0],
+      [`prisma-client-${'a'.repeat(64)}`, '6.0.0', 0],
+      [`prisma-client-${'b'.repeat(64)}`, '6.1.0', 1],
+    ]) {
+      const root = resolve(scenario, name)
+      mkdirSync(`${root}/runtime`, { recursive: true })
+      writeFileSync(`${root}/package.json`, JSON.stringify({ name, version }))
+      writeFileSync(`${root}/index.js`, "module.exports = require('./runtime/library.js').getPrismaClient({})")
+      writeFileSync(`${root}/runtime/library.js`, 'exports.getPrismaClient = () => class { _engine = {} }')
+      const Client = require(root)
+      const client = new Client()
+      assert.strictEqual(clients, expected)
+      assert.strictEqual(Boolean(client._engine.tracingHelper), expected === 1)
+    }
+    break
+  }
   case 'directory': {
     const root = resolve('middleware-service/node_modules/hono')
     cpSync(resolve('node_modules/hono'), root, { recursive: true })

@@ -27,6 +27,7 @@ describe('Experimental Bun ESM/CJS instrumentation: onLoad', function () {
 
   for (const [scenario, description] of Object.entries({
     directory: 'instrument Hono under a middleware-service directory',
+    prisma: 'instrument Prisma clients generated outside node_modules',
     facade: 'load the original ESM exports when facade creation throws',
     rewrite: 'load the original source when transformer initialization throws',
     hook: 'preserve CommonJS exports when a hook throws',
