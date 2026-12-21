@@ -414,7 +414,7 @@ describe('Plugin', () => {
       beforeEach(async () => {
         // Pin the service version so the injected `ddpv` is deterministic; without it the tag falls back
         // to `pkg.version` (the nearest package.json to mocha), which drifts on every mocha bump.
-        await agent.load('tedious', { dbmPropagationMode: 'service', service: 'custom' }, { version: '1.0.0' })
+        tracer = await agent.load('tedious', { dbmPropagationMode: 'service', service: 'custom' }, { version: '1.0.0' })
         tds = require(`../../../versions/tedious@${version}`).get()
       })
 
@@ -449,28 +449,170 @@ describe('Plugin', () => {
         connection.close()
       })
 
-      it('should inject the correct DBM comment into query but not into trace', done => {
-        const query = 'SELECT 1 + 1 AS solution'
+      const currentSql = 'SELECT text FROM sys.dm_exec_requests ' +
+        'CROSS APPLY sys.dm_exec_sql_text(sql_handle) WHERE session_id = @@SPID'
+      const comment = "/*dddb='master',dddbs='custom',dde='tester'," +
+        "ddh='localhost',ddps='test',ddpv='1.0.0'*/ "
 
-        const request = new tds.Request(query, (err) => {
-          if (err) return done(err)
-          promise.then(done, done)
+      function run (method, query, parameters = []) {
+        return new Promise((resolve, reject) => {
+          const rows = []
+          const request = new tds.Request(query, error => error ? reject(error) : resolve(rows))
+          for (const [name, type, value] of parameters) request.addParameter(name, type, value)
+          request.on('row', columns => rows.push(columns.map(column => column.value)))
+          connection[method](request)
         })
+      }
 
-        const promise = agent
-          .assertSomeTraces(traces => {
-            assert.strictEqual(traces[0][0].resource, 'SELECT 1 + 1 AS solution')
-            // Some tedious majors route `execSql` through `sp_executesql`, so the injected query lands in
-            // the `statement`/`stmt` parameter instead of `sqlTextOrProcedure`; read it where the
-            // instrumentation wrote it (see `getQueryOrProcedure`).
-            const injectedQuery = request.parametersByName?.statement?.value ??
-              request.parametersByName?.stmt?.value ??
-              request.sqlTextOrProcedure
-            assert.strictEqual(injectedQuery, "/*dddb='master',dddbs='custom',dde='tester'," +
-              "ddh='localhost',ddps='test',ddpv='1.0.0'*/ SELECT 1 + 1 AS solution")
+      for (const mode of ['service', 'full', 'disabled']) {
+        for (const method of ['execSql', 'execSqlBatch']) {
+          it(`should send ${mode} DBM SQL through ${method} without changing the span resource`, async () => {
+            tracer.use('tedious', { dbmPropagationMode: mode, service: 'custom' })
+            const traces = agent.assertSomeTraces(traces => {
+              assert.equal(traces[0][0].resource, currentSql)
+            })
+            const [rows] = await Promise.all([run(method, currentSql), traces])
+            assert.equal(rows.length, 1)
+            assert.equal(rows[0][0], (mode === 'disabled' ? '' : comment) + currentSql)
           })
+        }
+      }
 
-        connection.execSql(request)
+      for (const name of ['stmt', 'statement', 'other']) {
+        it(`should preserve the user parameter ${name}`, async () => {
+          const query = `${currentSql} AND @${name} = N'hello'`
+          const rows = await run('execSql', query, [[name, tds.TYPES.NVarChar, 'hello']])
+          assert.equal(rows.length, 1)
+          assert.equal(rows[0][0].slice(-(comment + query).length), comment + query)
+        })
+      }
+
+      it('should preserve ordinary stored procedure names and SQL-like user parameters', async () => {
+        await run('execSqlBatch', 'CREATE PROCEDURE #ddDbmValues @stmt nvarchar(5), @statement nvarchar(5) ' +
+          'AS SELECT @stmt, @statement')
+        const rows = await run('callProcedure', '#ddDbmValues', [
+          ['stmt', tds.TYPES.NVarChar, 'hello'],
+          ['statement', tds.TYPES.NVarChar, 'world'],
+        ])
+        assert.deepEqual(rows, [['hello', 'world']])
+      })
+
+      for (const method of semver.intersects(version, '>=11.0.10') ? ['execSql', 'execSqlBatch'] : ['execSqlBatch']) {
+        it(`should preserve SQL and callback ownership when a Request is reused through ${method}`, async () => {
+          const query = currentSql
+          const rows = []
+          const traces = agent.assertSomeTraces(traces => {
+            const spans = traces.flat()
+            const parent = spans.find(span => span.name === 'parent')
+            assert.ok(parent)
+            const requests = spans.filter(span => span.name === expectedSchema.outbound.opName)
+            assert.equal(requests.length, 3)
+            assert.equal(new Set(requests.map(span => span.span_id)).size, 3)
+            for (const span of requests) {
+              assert.equal(span.parent_id, parent.span_id)
+              assert.equal(span.resource, query)
+              assert.equal(span.error, 0)
+            }
+          })
+          const parent = tracer.startSpan('parent')
+          await new Promise((resolve, reject) => {
+            let count = 0
+            const request = new tds.Request(query, function (error) {
+              if (error) return reject(error)
+              try {
+                assert.equal(tracer.scope().active(), parent)
+                assert.equal(request.callback, callback)
+                assert.equal(request.sqlTextOrProcedure, query)
+                if (++count === 3) return resolve()
+                connection[method](request)
+              } catch (error) {
+                reject(error)
+              }
+            })
+            const callback = request.callback
+            request.on('row', columns => rows.push(columns[0].value))
+            tracer.scope().activate(parent, () => connection[method](request))
+          })
+          parent.finish()
+          await traces
+          assert.deepEqual(rows, Array(3).fill(comment + query))
+        })
+      }
+
+      for (const length of [4000, 4001]) {
+        it(`should resolve injected Unicode SQL at ${length} characters`, async () => {
+          const query = `${currentSql} /*${'界'.repeat(length - comment.length - currentSql.length - 5)}*/`
+          const rows = await run('execSql', query)
+          assert.equal(rows.length, 1)
+          assert.equal(rows[0][0].slice(-(comment + query).length), comment + query)
+        })
+      }
+
+      it('should preserve invalid parameter errors', async () => {
+        await assert.rejects(run('execSql', 'SELECT @num', [['num', tds.TYPES.Int, 'invalid']]), { code: 'EPARAM' })
+      })
+
+      it('should restore callback ownership when an invalid-state callback throws synchronously', async () => {
+        const disconnected = new tds.Connection(config)
+        const failure = new Error('application callback')
+        let calls = 0
+        const request = new tds.Request('SELECT 1', function (error) {
+          calls++
+          assert.equal(this, request)
+          assert.equal(error.code, 'EINVALIDSTATE')
+          throw failure
+        })
+        const callback = request.callback
+        const trace = agent.assertSomeTraces(traces => {
+          assert.equal(traces[0][0].meta[ERROR_MESSAGE].includes('Requests can only be made'), true)
+          assert.equal(traces[0][0].error, 1)
+        })
+        assert.throws(() => disconnected.execSql(request), error => error === failure)
+        assert.equal(calls, 1)
+        assert.equal(request.callback, callback)
+        disconnected.close()
+        await trace
+      })
+
+      it('should propagate DBM SQL through native prepare, execute, and unprepare', async () => {
+        const query = `${currentSql} AND @stmt = N'hello'`
+        const traces = agent.assertSomeTraces(traces => {
+          const spans = traces.flat()
+          const parent = spans.find(span => span.name === 'prepared-parent')
+          assert.ok(parent)
+          const requests = spans.filter(span => span.name === expectedSchema.outbound.opName)
+          assert.equal(requests.length, 3)
+          for (const span of requests) {
+            assert.equal(span.parent_id, parent.span_id)
+            assert.equal(span.resource, query)
+            assert.equal(span.error, 0)
+          }
+        })
+        const parent = tracer.startSpan('prepared-parent')
+        const rows = []
+        let complete
+        const request = new tds.Request(query, error => complete(error))
+        request.addParameter('stmt', tds.TYPES.NVarChar)
+        request.on('row', columns => rows.push(columns[0].value))
+        await tracer.scope().activate(parent, async () => {
+          await new Promise((resolve, reject) => {
+            request.once('prepared', resolve)
+            request.once('error', reject)
+            connection.prepare(request)
+          })
+          await new Promise((resolve, reject) => {
+            complete = error => error ? reject(error) : resolve()
+            connection.execute(request, { stmt: 'hello' })
+          })
+          await new Promise((resolve, reject) => {
+            complete = error => error ? reject(error) : resolve()
+            connection.unprepare(request)
+          })
+        })
+        parent.finish()
+        await traces
+        assert.equal(rows.length, 1)
+        assert.equal(rows[0].slice(-(comment + query).length), comment + query)
       })
     })
   })
