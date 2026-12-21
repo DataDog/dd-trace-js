@@ -36,7 +36,7 @@ if (process.env.TEST_CASE === 'hono') {
     // Bun can pass a request URL that the application cannot parse.
     if (url === null) return new Response('unparsed')
     if (url.pathname.startsWith('/direct')) {
-      const passesServer = globalThis.Bun.semver.satisfies(globalThis.Bun.version, '>=1.4.6')
+      const passesServer = globalThis.Bun.semver.satisfies(globalThis.Bun.version, '>=1.5.0')
       assert.strictEqual(arguments.length, passesServer ? 2 : 1)
       assert.strictEqual(server, passesServer ? this : undefined)
       assert.ok(tracer.scope().active())

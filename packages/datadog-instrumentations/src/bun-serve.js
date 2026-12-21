@@ -31,7 +31,7 @@ shimmer.wrap(globalThis.Bun, 'serve', serve => function (options, ...args) {
   const handlers = {}
   const server = serve.call(this, wrapOptions(options, errors, upgraded, handlers), ...args)
   // Native server.fetch invokes the handler synchronously, with the same arguments as network requests
-  // since Bun 1.4.6. Restore the previous server for nested calls and synchronous failures.
+  // since Bun 1.5.0. Restore the previous server for nested calls and synchronous failures.
   shimmer.wrap(server, 'fetch', fetch => function () {
     const previous = directServer
     directServer = this
