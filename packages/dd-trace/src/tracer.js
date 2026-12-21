@@ -63,6 +63,10 @@ class DatadogTracer extends Tracer {
     this.#configureDataStreams(config.dataStreams.DD_DATA_STREAMS_ENABLED)
   }
 
+  hasPendingResourceRules () {
+    return this._prioritySampler.hasPendingResourceRules()
+  }
+
   /**
    * Applies Data Streams Monitoring updates from Remote Configuration.
    *

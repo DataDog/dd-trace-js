@@ -14,7 +14,7 @@ class RouterPlugin extends WebPlugin {
   constructor (...args) {
     super(...args)
 
-    this.addSub(`apm:${this.constructor.id}:middleware:enter`, ({ req, name, route }) => {
+    this.addSub(`apm:${this.constructor.id}:middleware:enter`, ({ req, name, route, routeContext, readRoute }) => {
       // One ALS hop covers both the parent-span fallback (when no
       // per-request context exists yet) and the `storeStack` push below.
       // The previous shape paid an ALS read inside `#getStoreSpan` and a
@@ -41,7 +41,7 @@ class RouterPlugin extends WebPlugin {
       this.enter(span, store)
 
       web.patch(req)
-      web.setRoute(req, context.route)
+      web.setRoute(req, context.route, route === context.route ? routeContext : undefined, readRoute)
     })
 
     this.addSub(`apm:${this.constructor.id}:middleware:next`, ({ req }) => {

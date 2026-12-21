@@ -8,6 +8,7 @@ const tags = require('../../../../../ext/tags')
 const types = require('../../../../../ext/types')
 const kinds = require('../../../../../ext/kinds')
 const { ERROR_MESSAGE } = require('../../constants')
+const { clearPendingResource, httpResourceName, trackPendingResource } = require('../../http-resource')
 const TracingPlugin = require('../tracing')
 const { storage } = require('../../../../datadog-core')
 const legacyStorage = storage('legacy')
@@ -148,13 +149,21 @@ const web = {
     }
   },
 
-  setRoute (req, path) {
+  setRoute (req, path, routeContext, readRoute) {
     const context = contexts.get(req)
 
     if (!context?.span) return
 
-    if (!path || !context.config?.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
+    const otel = context.config?.DD_TRACE_OTEL_SEMANTICS_ENABLED
+    if (!path || !otel) {
       context.paths = [path]
+      if (!otel && routeContext && path && context.tracer.hasPendingResourceRules()) {
+        context.tracksPendingResource = true
+        trackPendingResource(context.span.context(), routeContext, path, readRoute)
+      } else if (context.tracksPendingResource) {
+        clearPendingResource(context.span.context())
+        context.tracksPendingResource = false
+      }
       return
     }
 
@@ -633,11 +642,7 @@ function addResourceTag (context) {
   if (!config.DD_TRACE_OTEL_SEMANTICS_ENABLED) {
     if (currentResource) return
 
-    let resource = req.method
-    const route = spanContext.getTag(HTTP_ROUTE)
-
-    if (route) resource += ` ${route}`
-    span.setTag(RESOURCE_NAME, resource)
+    span.setTag(RESOURCE_NAME, httpResourceName(req.method, spanContext.getTag(HTTP_ROUTE)))
     return
   }
 
