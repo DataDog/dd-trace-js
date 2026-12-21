@@ -12,17 +12,7 @@ const {
 const { getEnvironmentVariable } = require('../config/helper')
 const log = require('../log')
 const { prepareForInvocation } = require('./cold-start')
-
-// The source reuses this object when config is omitted, retaining its first nonempty key/site values.
-const defaultMetricsConfig = {
-  apiKey: '',
-  apiKeyKMS: '',
-  apiKeySecretARN: '',
-  siteURL: '',
-  shouldRetryMetrics: false,
-  logForwarding: false,
-  enhancedMetrics: true,
-}
+const { getConfig } = require('./config')
 
 function getMetricsState () {
   const ddGlobal = globalThis[Symbol.for('dd-trace')] ??= { beforeExitHandlers: new Set() }
@@ -34,16 +24,18 @@ function getMetricsState () {
 /**
  * Metrics are independent of APM/plugin initialization, including when DD_TRACE_ENABLED=false.
  * @param {Partial<import('../../../datadog-plugin-aws-lambda/src/metrics/listener').MetricsConfig>} [config] Overrides.
+ * @param {import('./config').ShimConfig} [shimConfig] Already-normalized shim configuration binding.
  * @returns {import('../../../datadog-instrumentations/src/aws-lambda').InvocationLifecycle} Private lifecycle.
  */
-function createMetricsLifecycle (config) {
-  const finalConfig = getMetricsConfig(config)
+function createMetricsLifecycle (config, shimConfig) {
+  const finalConfig = shimConfig ? config : getConfig(config)
   const listener = new MetricsListener(new KMSService(), finalConfig, require('../../../..'))
-  const shimVersion = finalConfig.datadogLambdaVersion
+  const shimVersion = shimConfig?.datadogLambdaVersion ?? finalConfig.datadogLambdaVersion
 
   return {
     /** @param {object} context Invocation context before trace extraction. */
     initialize (context) {
+      context.shimConfig = shimConfig
       context.metricsStartTime = new Date()
       prepareForInvocation(context, context.metricsStartTime.getTime())
       getMetricsState().currentListener = listener
@@ -172,28 +164,8 @@ function getDDTags () {
   return tags
 }
 
-/**
- * @param {Partial<import('../../../datadog-plugin-aws-lambda/src/metrics/listener').MetricsConfig>} [config] Overrides.
- * @returns {import('../../../datadog-plugin-aws-lambda/src/metrics/listener').MetricsConfig} Source metric options.
- */
-function getMetricsConfig (config) {
-  const result = config === undefined ? defaultMetricsConfig : { ...defaultMetricsConfig, ...config }
-  if (result.apiKey === '') result.apiKey = getEnvironmentVariable('DD_API_KEY') ?? ''
-  if (result.apiKeyKMS === '') result.apiKeyKMS = getEnvironmentVariable('DD_KMS_API_KEY') ?? ''
-  if (result.apiKeySecretARN === '') result.apiKeySecretARN = getEnvironmentVariable('DD_API_KEY_SECRET_ARN') ?? ''
-  if (result.siteURL === '') result.siteURL = getEnvironmentVariable('DD_SITE') ?? 'datadoghq.com'
-  if (config?.logForwarding === undefined) {
-    result.logForwarding = (getEnvironmentVariable('DD_FLUSH_TO_LOG') ?? 'false').toLowerCase() === 'true'
-  }
-  if (config?.enhancedMetrics === undefined) {
-    result.enhancedMetrics = (getEnvironmentVariable('DD_ENHANCED_METRICS') ?? 'true').toLowerCase() === 'true'
-  }
-  return result
-}
-
 module.exports = {
   createMetricsLifecycle,
-  getMetricsConfig,
   sendDistributionMetric,
   sendDistributionMetricWithDate,
 }
