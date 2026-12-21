@@ -4,9 +4,10 @@
 
 const assert = require('node:assert/strict')
 
-const { describe, it, beforeEach } = require('mocha')
+const { afterEach, describe, it, beforeEach } = require('mocha')
 const sinon = require('sinon')
 
+const log = require('../../dd-trace/src/log')
 const { tagObject } = require('../src/payload')
 describe('tagObject', () => {
   const setTag = sinon.stub()
@@ -129,4 +130,28 @@ describe('tagObject', () => {
       sinon.assert.calledOnceWithExactly(setTag, 'function.request.value', 'x'.repeat(expectedLength))
     })
   }
+  describe('oversized strings', () => {
+    const maxBytes = 1024 * 1024
+    const field = 'a'.repeat(maxBytes - '{"field":""}'.length)
+    const body = JSON.stringify({ field })
+    afterEach(() => sinon.restore())
+    it('parses a JSON string at the byte limit', () => {
+      assert.strictEqual(Buffer.byteLength(body), maxBytes)
+      tagObject({ setTag }, 'function.request.body', body)
+      sinon.assert.calledOnceWithExactly(setTag, 'function.request.body.field', field.slice(0, 5000))
+    })
+    it('tags a string one byte over the limit as unparsed text', () => {
+      const parse = sinon.spy(JSON, 'parse')
+      const debug = sinon.spy(log, 'debug')
+      tagObject({ setTag }, 'function.request.body', body + ' ')
+      sinon.assert.notCalled(parse)
+      sinon.assert.calledOnceWithExactly(setTag, 'function.request.body', body.slice(0, 5000))
+      sinon.assert.calledOnceWithExactly(debug,
+        'Lambda payload string larger than %d bytes, tagging it unparsed', maxBytes)
+    })
+    it('still redacts an oversized secret', () => {
+      tagObject({ setTag }, 'function.request.token', body + ' ')
+      sinon.assert.calledOnceWithExactly(setTag, 'function.request.token', 'redacted')
+    })
+  })
 })

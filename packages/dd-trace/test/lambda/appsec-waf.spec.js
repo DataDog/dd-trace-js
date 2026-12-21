@@ -208,51 +208,48 @@ describe('Lambda AppSec real WAF and API Security', () => {
   }
 
   for (const kind of ['v1', 'v2', 'url', 'alb']) {
-    for (const reason of ['size', 'depth']) {
-      for (const encoded of [false, true]) {
-        const name = 'keeps ' + kind + ' inspection after ' + reason + ' overflow (base64=' + encoded + ')'
-        it(name, async () => {
-          const input = event(kind)
-          const body = reason === 'size' ? ' '.repeat(1024 * 1024 + 1) : '['.repeat(21) + '0' + ']'.repeat(21)
-          input.body = encoded ? Buffer.from(body).toString('base64') : body
-          input.isBase64Encoded = encoded
-          let expectedBody = input.body
-          const result = { statusCode: 200 }
-          const handler = sinon.spy(received => {
-            tracer.trace('customer.child', () => {})
-            assert.strictEqual(received.body, expectedBody)
-            return result
-          })
-          const wrapped = facade.wrap(handler, { injectLogContext: false })
-          assert.strictEqual(await wrapped(input, { ...context }), result)
-          sinon.assert.calledOnce(handler)
-          const first = assertExactlyOneLambdaSpan(traces)
-          const firstRequest = run.firstCall.args[1]
-          assert.strictEqual(first.meta['appsec.event'], 'true')
-          assert.ok(first.meta['_dd.appsec.json'])
-          assert.strictEqual(first.meta['_dd.appsec.json'].includes('dd-sensitive-sentinel'), false)
-          assert.strictEqual(Object.hasOwn(run.firstCall.args[0], 'server.request.body'), false)
-          assert.strictEqual(run.firstCall.args[0]['server.request.query'].password, sensitive)
-          const child = traces.flat().find(span => span.name === 'customer.child')
-          assert.ok(child)
-          assert.strictEqual(child.trace_id.toString(), first.trace_id.toString())
-          assert.strictEqual(child.parent_id.toString(), first.span_id.toString())
-          sinon.assert.calledOnceWithExactly(dispose, firstRequest)
-          sinon.assert.calledOnce(finishRequest)
-
-          const clean = event(kind, false)
-          expectedBody = clean.body
-          traces.length = 0
-          run.resetHistory()
-          assert.strictEqual(await wrapped(clean, { ...context }), result)
-          const second = assertExactlyOneLambdaSpan(traces)
-          assert.strictEqual(second.meta['appsec.event'], undefined)
-          assert.deepStrictEqual(run.firstCall.args[0]['server.request.body'], { field: true })
-          assert.notStrictEqual(firstRequest, run.firstCall.args[1])
-          assert.strictEqual(dispose.callCount, 2)
-          assert.strictEqual(finishRequest.callCount, 2)
+    for (const encoded of [false, true]) {
+      it(`keeps ${kind} inspection after size overflow (base64=${encoded})`, async () => {
+        const input = event(kind)
+        const body = ' '.repeat(1024 * 1024 + 1)
+        input.body = encoded ? Buffer.from(body).toString('base64') : body
+        input.isBase64Encoded = encoded
+        let expectedBody = input.body
+        const result = { statusCode: 200 }
+        const handler = sinon.spy(received => {
+          tracer.trace('customer.child', () => {})
+          assert.strictEqual(received.body, expectedBody)
+          return result
         })
-      }
+        const wrapped = facade.wrap(handler, { injectLogContext: false })
+        assert.strictEqual(await wrapped(input, { ...context }), result)
+        sinon.assert.calledOnce(handler)
+        const first = assertExactlyOneLambdaSpan(traces)
+        const firstRequest = run.firstCall.args[1]
+        assert.strictEqual(first.meta['appsec.event'], 'true')
+        assert.ok(first.meta['_dd.appsec.json'])
+        assert.strictEqual(first.meta['_dd.appsec.json'].includes('dd-sensitive-sentinel'), false)
+        assert.strictEqual(Object.hasOwn(run.firstCall.args[0], 'server.request.body'), false)
+        assert.strictEqual(run.firstCall.args[0]['server.request.query'].password, sensitive)
+        const child = traces.flat().find(span => span.name === 'customer.child')
+        assert.ok(child)
+        assert.strictEqual(child.trace_id.toString(), first.trace_id.toString())
+        assert.strictEqual(child.parent_id.toString(), first.span_id.toString())
+        sinon.assert.calledOnceWithExactly(dispose, firstRequest)
+        sinon.assert.calledOnce(finishRequest)
+
+        const clean = event(kind, false)
+        expectedBody = clean.body
+        traces.length = 0
+        run.resetHistory()
+        assert.strictEqual(await wrapped(clean, { ...context }), result)
+        const second = assertExactlyOneLambdaSpan(traces)
+        assert.strictEqual(second.meta['appsec.event'], undefined)
+        assert.deepStrictEqual(run.firstCall.args[0]['server.request.body'], { field: true })
+        assert.notStrictEqual(firstRequest, run.firstCall.args[1])
+        assert.strictEqual(dispose.callCount, 2)
+        assert.strictEqual(finishRequest.callCount, 2)
+      })
     }
   }
 
@@ -268,7 +265,7 @@ describe('Lambda AppSec real WAF and API Security', () => {
         callback(error)
       }, { injectLogContext: false })
       const input = event('url')
-      input.body = '['.repeat(21) + '0' + ']'.repeat(21)
+      input.body = ' '.repeat(1024 * 1024 + 1)
       input.isBase64Encoded = false
       await assert.rejects(wrapped(input, { ...context }), caught => caught === error)
       assert.strictEqual(assertExactlyOneLambdaSpan(traces).error, 1)
@@ -287,7 +284,7 @@ describe('Lambda AppSec real WAF and API Security', () => {
     })
   }
 
-  it('still detects a normal JSON body independently of its content type', async () => {
+  function addBodyProbeRule () {
     waf.updateConfig('ASM', 'lambda-body', 'lambda-body-regression', {
       custom_rules: [{
         id: 'lambda-body-field',
@@ -299,6 +296,10 @@ describe('Lambda AppSec real WAF and API Security', () => {
         }],
       }],
     })
+  }
+
+  it('still detects a normal JSON body independently of its content type', async () => {
+    addBodyProbeRule()
     const input = event('url', false)
     input.body = '{"field":"body-probe"}'
     input.isBase64Encoded = false
@@ -312,6 +313,41 @@ describe('Lambda AppSec real WAF and API Security', () => {
     sinon.assert.calledOnce(dispose)
     sinon.assert.calledOnce(finishRequest)
   })
+
+  for (const kind of ['v1', 'v2', 'url', 'alb']) {
+    for (const encoded of [false, true]) {
+      // The WAF truncates each branch at its own depth limit, so nesting must not hide a shallow attack.
+      for (const depth of [21, 500000]) {
+        it(`detects a ${kind} body field beside ${depth} nested arrays (base64=${encoded})`, async () => {
+          addBodyProbeRule()
+          const input = event(kind, false)
+          const body = '{"field":"body-probe","nested":' + '['.repeat(depth) + ']'.repeat(depth) + '}'
+          input.body = encoded ? Buffer.from(body).toString('base64') : body
+          input.isBase64Encoded = encoded
+          const result = { statusCode: 200 }
+          const handler = sinon.spy(received => {
+            tracer.trace('customer.child', () => {})
+            assert.strictEqual(received.body, input.body)
+            return result
+          })
+          const wrapped = facade.wrap(handler, { injectLogContext: false })
+          assert.strictEqual(await wrapped(input, { ...context }), result)
+          sinon.assert.calledOnce(handler)
+          const invocation = assertExactlyOneLambdaSpan(traces)
+          assert.strictEqual(invocation.meta['appsec.event'], 'true')
+          const report = JSON.parse(invocation.meta['_dd.appsec.json'])
+          assert.ok(report.triggers.some(trigger => trigger.rule.id === 'lambda-body-field'))
+          assert.strictEqual(invocation.metrics['_dd.appsec.truncated.container_depth'], 20)
+          assert.strictEqual(run.firstCall.args[0]['server.request.body'].field, 'body-probe')
+          const child = traces.flat().find(span => span.name === 'customer.child')
+          assert.ok(child)
+          assert.strictEqual(child.parent_id.toString(), invocation.span_id.toString())
+          sinon.assert.calledOnce(dispose)
+          sinon.assert.calledOnce(finishRequest)
+        })
+      }
+    }
+  }
 
   it('extracts an inferred HTTP response body schema', async () => {
     const result = { inferredPayload: [{ value: 1 }] }

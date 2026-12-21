@@ -6,9 +6,18 @@ const { spawnSync } = require('node:child_process')
 const { afterEach, describe, it } = require('mocha')
 const sinon = require('sinon')
 
+const log = require('../../../dd-trace/src/log')
 const { extractHTTPDataFromEvent } = require('../../src/appsec/event-data-extractor')
 
 const maxBytes = 1024 * 1024
+const skipMessage = '[ASM] Lambda request body larger than %d bytes, skipping body inspection'
+
+/** @param {unknown} value */
+function arrayDepth (value) {
+  let depth = 0
+  for (; Array.isArray(value); value = value[0]) depth++
+  return depth
+}
 
 /** @param {string} kind */
 function httpEvent (kind) {
@@ -48,8 +57,12 @@ describe('Lambda AppSec request body limits', () => {
           assert.strictEqual(extract(JSON.stringify(value)), value)
         })
 
-        it('omits a body one byte over the limit', () => {
+        it('omits a body one byte over the limit and logs the skip', () => {
+          const debug = sinon.spy(log, 'debug')
+          assert.strictEqual(extract(' '.repeat(maxBytes)), ' '.repeat(maxBytes))
+          sinon.assert.notCalled(debug)
           assert.strictEqual(extract(' '.repeat(maxBytes + 1)) === undefined, true)
+          sinon.assert.calledOnceWithExactly(debug, skipMessage, maxBytes)
         })
 
         for (const character of ['é', '😀']) {
@@ -63,20 +76,12 @@ describe('Lambda AppSec request body limits', () => {
           })
         }
 
-        it('accepts twenty nested containers and omits the twenty-first', () => {
-          const allowed = '['.repeat(20) + '0' + ']'.repeat(20)
-          assert.deepStrictEqual(extract(allowed), JSON.parse(allowed))
-          assert.strictEqual(extract('[' + allowed + ']') === undefined, true)
-          const objects = '{"key":'.repeat(20) + '0' + '}'.repeat(20)
+        it('parses nesting of any depth within the byte limit, leaving truncation to the WAF', () => {
+          const objects = '{"key":'.repeat(21) + '0' + '}'.repeat(21)
           assert.deepStrictEqual(extract(objects), JSON.parse(objects))
-          assert.strictEqual(extract('[' + objects + ']') === undefined, true)
-        })
-
-        it('ignores brackets and escaped quotes inside JSON strings', () => {
-          const value = { text: '[{ "quoted": "a\\\\\\"b" } ]'.repeat(100) }
-          assert.deepStrictEqual(extract(JSON.stringify(value)), value)
-          const nested = '['.repeat(19) + JSON.stringify(value) + ']'.repeat(19)
-          assert.deepStrictEqual(extract(nested), JSON.parse(nested))
+          for (const depth of [21, maxBytes / 2]) {
+            assert.strictEqual(arrayDepth(extract('['.repeat(depth) + ']'.repeat(depth))), depth)
+          }
         })
 
         it('retains small scalars, malformed JSON and plain-text fallback', () => {
@@ -101,9 +106,11 @@ describe('Lambda AppSec request body limits', () => {
     }
     const decode = sinon.spy(Buffer, 'from')
     const parse = sinon.spy(JSON, 'parse')
+    const debug = sinon.spy(log, 'debug')
     assert.strictEqual(extractHTTPDataFromEvent(input).body === undefined, true)
     sinon.assert.notCalled(decode)
     sinon.assert.notCalled(parse)
+    sinon.assert.calledOnceWithExactly(debug, skipMessage, maxBytes)
   })
 
   it('checks decoded bytes when the encoded length rounds to the same base64 block', () => {
@@ -111,45 +118,49 @@ describe('Lambda AppSec request body limits', () => {
     assert.strictEqual(body.length, 4 * Math.ceil(maxBytes / 3))
     const input = { ...httpEvent('url'), body, isBase64Encoded: true }
     const parse = sinon.spy(JSON, 'parse')
+    const debug = sinon.spy(log, 'debug')
     assert.strictEqual(extractHTTPDataFromEvent(input).body === undefined, true)
     sinon.assert.notCalled(parse)
+    sinon.assert.calledOnceWithExactly(debug, skipMessage, maxBytes)
   })
 
   it('checks UTF-8 replacement characters after decoding non-UTF-8 input', () => {
     const body = Buffer.alloc(Math.floor(maxBytes / 2), 255).toString('base64')
     const input = { ...httpEvent('url'), body, isBase64Encoded: true }
+    const debug = sinon.spy(log, 'debug')
     assert.strictEqual(extractHTTPDataFromEvent(input).body === undefined, true)
+    sinon.assert.calledOnceWithExactly(debug, skipMessage, maxBytes)
   })
 
-  it('rejects excessive depth before parsing', () => {
-    const input = { ...httpEvent('url'), body: '['.repeat(100000) + '0' + ']'.repeat(100000) }
-    const parse = sinon.spy(JSON, 'parse')
-    assert.strictEqual(extractHTTPDataFromEvent(input).body === undefined, true)
-    sinon.assert.notCalled(parse)
-  })
-
-  it('contains the reported attack and wide arrays under a small heap', function () {
+  it('contains the reported attack and parses the densest accepted bodies under a small heap', function () {
     this.timeout(20000)
     const script = [
       "const assert = require('node:assert/strict')",
       'const { extractHTTPDataFromEvent: extract } = require(' +
         JSON.stringify(require.resolve('../../src/appsec/event-data-extractor')) + ')',
       'const events = ' + JSON.stringify(['v1', 'v2', 'alb', 'url'].map(httpEvent)),
-      'const bodies = [',
+      'const oversized = [',
       "  '['.repeat(2500000) + '0' + ']'.repeat(2500000),",
       "  '['.repeat(2000000) + '0' + ']'.repeat(2000000),",
       "  '[' + '0,'.repeat(600000) + '0]',",
-      "  '['.repeat(100000) + '0' + ']'.repeat(100000),",
       ']',
+      // The deepest and the most object-dense JSON at exactly the byte limit.
+      'const accepted = [',
+      "  '['.repeat(" + maxBytes / 2 + ") + ']'.repeat(" + maxBytes / 2 + '),',
+      "  '[' + '{},'.repeat(" + (maxBytes - 4) / 3 + ") + '{}]',",
+      ']',
+      'for (const body of accepted) assert.strictEqual(Buffer.byteLength(body), ' + maxBytes + ')',
       'for (const event of events) {',
-      '  for (const body of bodies) {',
-      '    for (const encoded of [false, true]) {',
-      '      const input = { ...event,',
-      "        headers: { 'content-type': 'text/plain' },",
-      "        body: encoded ? Buffer.from(body).toString('base64') : body,",
-      '        isBase64Encoded: encoded,',
+      "  for (const [bodies, type] of [[oversized, 'undefined'], [accepted, 'object']]) {",
+      '    for (const body of bodies) {',
+      '      for (const encoded of [false, true]) {',
+      '        const input = { ...event,',
+      "          headers: { 'content-type': 'text/plain' },",
+      "          body: encoded ? Buffer.from(body).toString('base64') : body,",
+      '          isBase64Encoded: encoded,',
+      '        }',
+      '        assert.strictEqual(typeof extract(input).body, type)',
       '      }',
-      '      assert.strictEqual(extract(input).body === undefined, true)',
       '    }',
       '  }',
       '  assert.deepStrictEqual(extract({ ...event, body: \'{"safe":true}\' }).body, { safe: true })',
