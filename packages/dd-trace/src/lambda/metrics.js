@@ -38,7 +38,11 @@ function getMetricsState () {
  */
 function createMetricsLifecycle (config) {
   const finalConfig = getMetricsConfig(config)
-  const listener = new MetricsListener(new KMSService(), finalConfig, require('../../../..'))
+  const tracer = require('../../../..')
+  // Serverless tracers create this client lazily. The source's first flush loads it after cold-start
+  // conversion, so the next warm invocation would get a stale require span; load it during init instead.
+  void tracer.dogstatsd
+  const listener = new MetricsListener(new KMSService(), finalConfig, tracer)
   const shimVersion = finalConfig.datadogLambdaVersion
 
   return {
