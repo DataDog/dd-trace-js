@@ -19,6 +19,8 @@ const routeChannel = channel('apm:bun:server:request:route')
 const load = channel('dd-trace:instrumentation:load')
 const incomingHttpRequestStart = channel('dd-trace:incomingHttpRequestStart')
 
+let directServer
+
 // Bun.serve is a native runtime function, so source rewriting cannot intercept it.
 shimmer.wrap(globalThis.Bun, 'serve', serve => function (options, ...args) {
   load.publish({ name: 'http' })
@@ -28,6 +30,17 @@ shimmer.wrap(globalThis.Bun, 'serve', serve => function (options, ...args) {
   const upgraded = new WeakSet()
   const handlers = {}
   const server = serve.call(this, wrapOptions(options, errors, upgraded, handlers), ...args)
+  // Native server.fetch invokes the handler synchronously, with the same arguments as network requests
+  // since Bun 1.4.6. Restore the previous server for nested calls and synchronous failures.
+  shimmer.wrap(server, 'fetch', fetch => function () {
+    const previous = directServer
+    directServer = this
+    try {
+      return fetch.apply(this, arguments)
+    } finally {
+      directServer = previous
+    }
+  })
   shimmer.wrap(server, 'upgrade', upgrade => function (request) {
     const result = upgrade.apply(this, arguments)
     if (result) {
@@ -63,9 +76,8 @@ function wrapOptions (options, errors, upgraded, handlers) {
 
     const rawUrl = request.url
     const url = URL.parse(rawUrl)
-    // Direct `server.fetch(request)` calls omit the server argument but still bind the server as `this`.
-    const direct = server === undefined
     const bunServer = server ?? this
+    const direct = bunServer === directServer
     const address = bunServer.requestIP(request)
     const headers = Object.fromEntries(request.headers)
     // Requests constructed for direct dispatch can lack the Host header that network requests always carry.
@@ -165,7 +177,7 @@ function wrapOptions (options, errors, upgraded, handlers) {
     if (route) routeChannel.publish({ req, route })
     try {
       if (res.blockingResponse) return complete(res.blockingResponse)
-      const result = fetch.call(this, request, server)
+      const result = fetch.apply(this, arguments)
       return result && typeof result.then === 'function'
         ? wait(result)
         : complete(result)
