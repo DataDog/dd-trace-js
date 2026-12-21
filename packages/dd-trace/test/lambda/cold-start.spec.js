@@ -110,6 +110,10 @@ describe('Lambda cold-start startup and lifecycle', () => {
         /cold-start-(?:parent|child|warm)\.js$/.test(span.meta?.filename))
       assertGraph(graph, { inferred })
       assert.ok(spans.some(span => span.meta?.filename?.endsWith('/spanleak.js')))
+      // Wrapping loads the lazy public metrics client inside the cold start, never under a later warm invocation.
+      const clients = spans.filter(span => span.meta?.filename === require.resolve('../../src/dogstatsd'))
+      assert.deepStrictEqual(clients.map(span => spans.find(parent => parent.span_id === span.parent_id)?.name),
+        ['aws.lambda.load'])
     })
   }
 
