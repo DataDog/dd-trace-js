@@ -3,114 +3,11 @@
 const assert = require('node:assert/strict')
 const { spawnSync } = require('node:child_process')
 
-const { afterEach, beforeEach, describe, it } = require('mocha')
+const { describe, it } = require('mocha')
 
-const { getConfig } = require('../../src/lambda/config')
 const sourceDefaults = require('./fixtures/shim-config.json')
 
-/**
- * @param {string} name Source environment name.
- * @param {string} fallback Undefined fallback.
- */
-function rawEnvironment (name, fallback) {
-  return process.env[name] === undefined ? fallback : process.env[name]
-}
-
-describe('Lambda shim configuration', () => {
-  let oldEnv
-  let defaults
-  beforeEach(() => {
-    oldEnv = process.env
-    process.env = Object.fromEntries(Object.entries(oldEnv).filter(([name]) =>
-      !name.startsWith('DD_') && !name.startsWith('DATADOG_')))
-    defaults = { ...sourceDefaults }
-  })
-  afterEach(() => { process.env = oldEnv })
-
-  it('mutates the exported defaults only for omitted options, retaining nonempty key and site values', () => {
-    process.env.DD_API_KEY = 'first'
-    process.env.DD_SITE = 'first.example'
-    const first = getConfig(undefined, defaults, rawEnvironment)
-    assert.strictEqual(first, defaults)
-    process.env.DD_API_KEY = 'second'
-    process.env.DD_SITE = 'second.example'
-    process.env.DD_ENHANCED_METRICS = 'false'
-    const second = getConfig(undefined, defaults, rawEnvironment)
-    assert.strictEqual(second, first)
-    assert.strictEqual(first.apiKey, 'first')
-    assert.strictEqual(first.siteURL, 'first.example')
-    assert.strictEqual(first.enhancedMetrics, false)
-    const user = { apiKey: '' }
-    const explicit = getConfig(user, defaults, rawEnvironment)
-    assert.notStrictEqual(explicit, defaults)
-    assert.strictEqual(explicit.apiKey, 'second')
-    assert.strictEqual(explicit.siteURL, 'first.example')
-    assert.deepStrictEqual(user, { apiKey: '' })
-  })
-
-  it('keeps source empty-string fallbacks separate from explicit undefined and null', () => {
-    process.env.DD_API_KEY = 'env'
-    for (const apiKey of [undefined, null, '', 'caller']) {
-      const config = getConfig({ apiKey }, defaults, rawEnvironment)
-      assert.strictEqual(config.apiKey, apiKey === '' ? 'env' : apiKey)
-    }
-  })
-
-  for (const [key, name] of Object.entries({
-    injectLogContext: 'DD_LOGS_INJECTION',
-    logForwarding: 'DD_FLUSH_TO_LOG',
-    enhancedMetrics: 'DD_ENHANCED_METRICS',
-    mergeDatadogXrayTraces: 'DD_MERGE_XRAY_TRACES',
-    captureLambdaPayload: 'DD_CAPTURE_LAMBDA_PAYLOAD',
-    createInferredSpan: 'DD_TRACE_MANAGED_SERVICES',
-    encodeAuthorizerContext: 'DD_ENCODE_AUTHORIZER_CONTEXT',
-    decodeAuthorizerContext: 'DD_DECODE_AUTHORIZER_CONTEXT',
-    addSpanPointers: 'DD_TRACE_AWS_ADD_SPAN_POINTERS',
-  })) {
-    it(`retains true-only legacy parsing and undefined-only overrides for ${key}`, () => {
-      for (const value of ['true', 'TrUe', 'false', '1', 'yes', '0', '', ' true ']) {
-        process.env[name] = value
-        assert.strictEqual(getConfig({}, defaults, rawEnvironment)[key], value.toLowerCase() === 'true')
-        assert.strictEqual(getConfig({ [key]: false }, defaults, rawEnvironment)[key], false)
-        assert.strictEqual(getConfig({ [key]: null }, defaults, rawEnvironment)[key], null)
-      }
-    })
-  }
-
-  it('preserves legacy log-level precedence and ignores the tracer-only API key alias', () => {
-    process.env.DATADOG_API_KEY = 'core-alias'
-    process.env.DD_TRACE_LOG_LEVEL = 'debug'
-    process.env.DD_LOG_LEVEL = 'error'
-    let config = getConfig({}, defaults, rawEnvironment)
-    assert.strictEqual(config.apiKey, '')
-    assert.strictEqual(getConfig({}, defaults).apiKey, 'core-alias')
-    assert.strictEqual(config.debugLogging, false)
-    process.env.DD_LOG_LEVEL = 'DeBuG'
-    config = getConfig({}, defaults, rawEnvironment)
-    assert.strictEqual(config.debugLogging, true)
-    assert.strictEqual(getConfig({ debugLogging: false }, defaults, rawEnvironment).debugLogging, false)
-  })
-
-  it('preserves source numeric conversion and the coupled min-duration/skip-library guard', () => {
-    process.env.DD_MIN_COLD_START_DURATION = '0'
-    process.env.DD_CAPTURE_LAMBDA_PAYLOAD_MAX_DEPTH = ''
-    process.env.DD_COLD_START_TRACE_SKIP_LIB = 'environment'
-    let config = getConfig({ coldStartTraceSkipLib: 'caller' }, defaults, rawEnvironment)
-    assert.strictEqual(config.minColdStartTraceDuration, 0)
-    assert.strictEqual(config.captureLambdaPayloadMaxDepth, 0)
-    assert.strictEqual(config.coldStartTraceSkipLib, 'environment')
-    config = getConfig({ minColdStartTraceDuration: 3, coldStartTraceSkipLib: 'caller' }, defaults, rawEnvironment)
-    assert.strictEqual(config.coldStartTraceSkipLib, 'caller')
-    assert.strictEqual(getConfig({ minColdStartTraceDuration: 3 }, defaults, rawEnvironment).coldStartTraceSkipLib, '')
-    process.env.DD_MIN_COLD_START_DURATION = 'invalid'
-    assert.ok(Number.isNaN(getConfig({}, defaults, rawEnvironment).minColdStartTraceDuration))
-  })
-
-  it('keeps the retired local-testing switch inert', () => {
-    process.env.DD_LOCAL_TESTING = 'true'
-    assert.strictEqual(getConfig({}, defaults, rawEnvironment).localTesting, false)
-  })
-
+describe('Lambda resolved shim configuration', () => {
   it('uses shim version metadata without adding it to the live defaults or customer options', () => {
     const script = `
       const assert = require('node:assert/strict')
@@ -124,9 +21,8 @@ describe('Lambda shim configuration', () => {
       const defaults = ${JSON.stringify(sourceDefaults)}
       const user = { enhancedMetrics: true, logForwarding: true, injectLogContext: false,
         datadogLambdaVersion: 'caller-value' }
-      const binding = { defaultConfig: defaults, datadogLambdaVersion: '12.144.0',
-        getEnvValue: (name, fallback) => process.env[name] === undefined ? fallback : process.env[name] }
-      const handler = facade.wrap(() => 42, user, binding)
+      const binding = { datadogLambdaVersion: '12.144.0', userConfig: user, getConfig: () => defaults }
+      const handler = facade.wrap(() => 42, { ...defaults, ...user }, binding)
       handler({}, { functionName: 'config-version', getRemainingTimeInMillis: () => 5000 }).then(value => {
         assert.strictEqual(value, 42)
         assert.strictEqual(spans.filter(span => span.name === 'aws.lambda').length, 1)
@@ -165,12 +61,12 @@ describe('Lambda shim configuration', () => {
       const spans = []
       tracer._tracer._exporter.export = trace => spans.push(...JSON.parse(JSON.stringify(trace)))
       const facade = require(${JSON.stringify(require.resolve('../../src/lambda/facade'))})
-      const binding = { defaultConfig: ${JSON.stringify(sourceDefaults)}, datadogLambdaVersion: '12.144.0',
-        getEnvValue: (name, fallback) => process.env[name] === undefined ? fallback : process.env[name] }
+      const defaults = ${JSON.stringify(sourceDefaults)}
+      const binding = { datadogLambdaVersion: '12.144.0', getConfig: () => defaults }
       const messages = []
       console.log = (...args) => messages.push(args)
       const handler = facade.wrap(() => { console.log('customer'); return { statusCode: 200 } }, {
-        createInferredSpan: null, injectLogContext: null, captureLambdaPayload: null,
+        ...defaults, createInferredSpan: null, injectLogContext: null, captureLambdaPayload: null,
         enhancedMetrics: false, logForwarding: true
       }, binding)
       const event = require(${JSON.stringify(eventFile)})

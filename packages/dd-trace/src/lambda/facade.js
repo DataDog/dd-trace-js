@@ -8,6 +8,14 @@ const { writeDatadogTraceId, writeDatadogParentId, writeDatadogSamplingPriority 
 const { wrapLambdaHandler } = require('./wrap')
 
 /**
+ * @typedef {object} ShimConfig
+ * @property {string} datadogLambdaVersion Raw shim package version.
+ * @property {Record<string, unknown>} [userConfig] Overrides before shim normalization.
+ * @property {() => import('../../../datadog-plugin-aws-lambda/src/metrics/listener').MetricsConfig} getConfig
+ * Resolves shim defaults only after an init-failure span has finished, preserving source ordering.
+ */
+
+/**
  * Returns Datadog propagation headers for the active Lambda invocation span.
  *
  * @returns {Record<string, string>} Trace propagation headers, or an empty object outside an invocation.
