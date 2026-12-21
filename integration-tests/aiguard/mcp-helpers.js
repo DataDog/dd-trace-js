@@ -169,6 +169,9 @@ function useMcpApp (dependencies) {
         DD_APP_KEY: 'DD_APP_KEY',
         OPENAI_BASE_URL: `http://127.0.0.1:${modelApi.address().port}/v1`,
         MCP_SIDE_EFFECT_FILE: harness.sideEffectFile,
+        // The environment replaces the one of the test process, and the CI sets this flag to run the tracer
+        // on a runtime it does not support yet.
+        ...(process.env.DD_INJECT_FORCE && { DD_INJECT_FORCE: process.env.DD_INJECT_FORCE }),
         ...overrides,
       }
     },
