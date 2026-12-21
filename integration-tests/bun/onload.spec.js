@@ -7,16 +7,15 @@ const { promisify } = require('node:util')
 const { gte } = require('semver')
 
 const { sandboxCwd, useSandbox } = require('../helpers')
-const { BUN } = require('../helpers/bun')
+const { BUN_RUNTIME } = require('../helpers/bun')
 
 const exec = promisify(execFile)
-const runtime = process.env.DD_TEST_BUN || BUN
 
 describe('Experimental Bun ESM/CJS instrumentation: onLoad', function () {
   this.timeout(30_000)
 
   before(async function () {
-    const { stdout } = await exec(runtime, ['-p', 'process.versions.bun'])
+    const { stdout } = await exec(BUN_RUNTIME, ['-p', 'process.versions.bun'])
     if (!gte(stdout.trim(), '1.5.0')) {
       // Older Bun releases cannot load CommonJS source from onLoad.
       this.skip()
@@ -34,7 +33,7 @@ describe('Experimental Bun ESM/CJS instrumentation: onLoad', function () {
     application: 'propagate the original application error through import and require',
   })) {
     it(`should ${description}`, async () => {
-      const { stdout } = await exec(runtime, ['--preload', 'dd-trace/bun', 'onload/app.mjs', scenario], {
+      const { stdout } = await exec(BUN_RUNTIME, ['--preload', 'dd-trace/bun', 'onload/app.mjs', scenario], {
         cwd: sandboxCwd(),
         timeout: 20_000,
         env: { ...process.env, DD_INSTRUMENTATION_TELEMETRY_ENABLED: 'false', DD_TRACE_STARTUP_LOGS: 'false' },

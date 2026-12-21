@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const http = require('node:http')
 const { join } = require('node:path')
 
-const { BUN } = require('../helpers/bun')
+const { BUN_RUNTIME } = require('../helpers/bun')
 const { FakeAgent, useSandbox, sandboxCwd, spawnProc, spawnProcAndExpectExit, stopProc } = require('../helpers')
 
 /**
@@ -49,7 +49,7 @@ describe('Bun.serve', function () {
    */
   async function start (testCase = '', filename = 'server.js', env) {
     child = await spawnProc(join(sandboxCwd(), 'bun/serve', filename), {
-      execPath: BUN,
+      execPath: BUN_RUNTIME,
       env: {
         ...process.env,
         DD_TRACE_AGENT_URL: `http://127.0.0.1:${agent.port}`,
@@ -324,7 +324,7 @@ describe('Bun.serve', function () {
       })
       await Promise.all([
         spawnProcAndExpectExit(join(sandboxCwd(), 'bun/serve/websocket-client.js'), {
-          execPath: BUN,
+          execPath: BUN_RUNTIME,
           env: { ...process.env, SERVER_URL: url },
         }),
         received,
