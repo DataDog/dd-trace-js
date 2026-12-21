@@ -19,6 +19,7 @@ const exposedEnvironmentVariables = [
   'RUM_COOKIE_STALE_TEST',
   'RUM_LOG_FAILURE',
   'SHOULD_ALWAYS_PASS',
+  'SHOULD_FAIL_FIRST',
   'SHOULD_FAIL_SOMETIMES',
 ]
 

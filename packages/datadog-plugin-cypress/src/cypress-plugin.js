@@ -401,8 +401,13 @@ function getSuiteStatus (suiteStats) {
 function isCypressHookFailure (cypressTest) {
   // Duplicate titles can leave the aggregate state passed even when the final attempt has a hook failure.
   const lastAttempt = cypressTest.attempts?.at(-1)
-  return (cypressTest.state === 'failed' || lastAttempt?.state === 'failed') &&
-    /\bhook\b/.test(String(cypressTest.displayError || ''))
+  if (cypressTest.state !== 'failed' && lastAttempt?.state !== 'failed') {
+    return false
+  }
+  if (lastAttempt && 'failedFromHookId' in lastAttempt) {
+    return Boolean(lastAttempt.failedFromHookId)
+  }
+  return /\bhook\b/.test(String(cypressTest.displayError || ''))
 }
 
 const FINAL_STATUS_RETRY_KIND = {
@@ -2502,7 +2507,8 @@ class CypressPlugin {
             this.activeTestSpan.setTag(TEST_IS_RETRY, 'true')
             this.activeTestSpan.setTag(TEST_RETRY_REASON, TEST_RETRY_REASON_TYPES.atf)
           }
-          const isLastAttempt = attempts.length === this.testManagementAttemptToFixRetries + 1
+          const isLastAttempt = testStatus === 'fail' ||
+            attempts.length === this.testManagementAttemptToFixRetries + 1
           if (isLastAttempt) {
             if (attempts.some(attempt => attempt.testStatus === 'fail')) {
               this.activeTestSpan.setTag(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED, 'false')

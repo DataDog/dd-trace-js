@@ -21,10 +21,10 @@
   "license": "ISC",
   "dependencies": {
     "@apollo/server": "6.0.0",
-    "@aws-sdk/client-sqs": "3.1189.0",
+    "@aws-sdk/client-sqs": "3.1190.0",
     "@koa/router": "15.7.1",
-    "@langchain/core": "1.5.4",
-    "@langchain/langgraph": "1.8.0",
+    "@langchain/core": "1.5.5",
+    "@langchain/langgraph": "1.8.1",
     "@smithy/smithy-client": "4.15.2",
     "ai": "7.1.5",
     "aws-sdk": "2.1693.0",
@@ -33,7 +33,8 @@
     "express": "4.22.3",
     "knex": "3.3.0",
     "koa": "3.3.0",
-    "openai": "7.74.0",
+    "openai": "7.74.1",
+    "ws": "8.23.1",
     "zod": "4.6.7"
   }
 }

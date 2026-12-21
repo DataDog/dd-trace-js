@@ -40,31 +40,15 @@ function assertAttemptToFixFailures (tests, testName) {
     .filter(test => test.meta[TEST_NAME] === testName)
     .sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0))
 
-  assert.strictEqual(attemptedToFixTests.length, 4)
-  attemptedToFixTests.forEach((test, index) => {
-    const isFirstAttempt = index === 0
-    const isLastAttempt = index === attemptedToFixTests.length - 1
-
-    assert.strictEqual(test.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
-    assert.strictEqual(test.meta[TEST_STATUS], 'fail')
-    if (isFirstAttempt) {
-      assert.ok(!(TEST_IS_RETRY in test.meta))
-      assert.ok(!(TEST_RETRY_REASON in test.meta))
-      assert.ok(!(TEST_FINAL_STATUS in test.meta))
-    } else {
-      assert.strictEqual(test.meta[TEST_IS_RETRY], 'true')
-      assert.strictEqual(test.meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atf)
-    }
-
-    if (isLastAttempt) {
-      assert.strictEqual(test.meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
-      assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
-      assert.strictEqual(test.meta[TEST_FINAL_STATUS], 'fail')
-    } else {
-      assert.ok(!(TEST_HAS_FAILED_ALL_RETRIES in test.meta))
-      assert.ok(!(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED in test.meta))
-    }
-  })
+  assert.strictEqual(attemptedToFixTests.length, 1)
+  const test = attemptedToFixTests[0]
+  assert.strictEqual(test.meta[TEST_MANAGEMENT_IS_ATTEMPT_TO_FIX], 'true')
+  assert.strictEqual(test.meta[TEST_STATUS], 'fail')
+  assert.ok(!(TEST_IS_RETRY in test.meta))
+  assert.ok(!(TEST_RETRY_REASON in test.meta))
+  assert.strictEqual(test.meta[TEST_HAS_FAILED_ALL_RETRIES], 'true')
+  assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
+  assert.strictEqual(test.meta[TEST_FINAL_STATUS], 'fail')
 }
 
 versions.forEach((version) => {
@@ -383,6 +367,11 @@ versions.forEach((version) => {
 
                 if (expectedExecutionCount !== undefined) {
                   assert.strictEqual(attemptedToFixTests.length, expectedExecutionCount)
+                } else if (isAttemptingToFix) {
+                  const defaultExpectedCount = shouldAlwaysPass ? 4 : shouldFailSometimes ? 2 : 1
+                  assert.strictEqual(attemptedToFixTests.length, defaultExpectedCount)
+                } else {
+                  assert.strictEqual(attemptedToFixTests.length, 1)
                 }
 
                 for (let i = 0; i < attemptedToFixTests.length; i++) {
@@ -400,15 +389,14 @@ versions.forEach((version) => {
                     if (isFirstAttempt) {
                       assert.ok(!(TEST_IS_RETRY in test.meta))
                       assert.ok(!(TEST_RETRY_REASON in test.meta))
-                      assert.ok(!(TEST_FINAL_STATUS in test.meta))
-                      continue
+                    } else {
+                      assert.strictEqual(test.meta[TEST_IS_RETRY], 'true')
+                      assert.strictEqual(test.meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atf)
                     }
-                    assert.strictEqual(test.meta[TEST_IS_RETRY], 'true')
-                    assert.strictEqual(test.meta[TEST_RETRY_REASON], TEST_RETRY_REASON_TYPES.atf)
                     if (isLastAttempt) {
                       if (shouldAlwaysPass) {
                         assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'true')
-                      } else if (shouldFailSometimes || shouldFailFirstOnly) {
+                      } else if (shouldFailSometimes) {
                         assert.strictEqual(test.meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false')
                         assert.ok(!(TEST_HAS_FAILED_ALL_RETRIES in test.meta))
                       } else {
@@ -562,8 +550,14 @@ versions.forEach((version) => {
                   .filter(event => event.type === 'test')
                   .map(event => event.content)
 
-                assert.ok(attempts.length > 1, testOutput)
-                assert.ok(attempts.some(test => test.meta[TEST_IS_RETRY] === 'true'), testOutput)
+                if (shouldAlwaysPass) {
+                  assert.strictEqual(attempts.length, 4, testOutput)
+                  assert.ok(attempts.some(test => test.meta[TEST_IS_RETRY] === 'true'), testOutput)
+                } else {
+                  assert.strictEqual(attempts.length, 1, testOutput)
+                  assert.strictEqual(attempts[0].meta[TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED], 'false', testOutput)
+                  assert.strictEqual(attempts[0].meta[TEST_FINAL_STATUS], 'fail', testOutput)
+                }
               }
             )
 
@@ -629,7 +623,7 @@ versions.forEach((version) => {
             runAttemptToFixTest(done, {
               isAttemptingToFix: true,
               shouldFailFirstOnly: true,
-              expectedExecutionCount: 3,
+              expectedExecutionCount: 1,
               vitestCommand: './node_modules/.bin/vitest run --retry=1',
             })
           })
@@ -711,6 +705,50 @@ versions.forEach((version) => {
             assert.match(stdout, /Attempt to fix failed: 1 of 4 execution\(s\) failed across 1 of 1 test\(s\)\./)
             assert.strictEqual(exitCode, 1)
           })
+
+          it('suppresses beforeEach and afterEach hooks on canceled attempt to fix repetitions after afterEach failure',
+            async () => {
+              const testName = 'attempt to fix tests can attempt to fix a test'
+              receiver.setSettings({ test_management: { enabled: true, attempt_to_fix_retries: 3 } })
+
+              const eventsPromise = receiver
+                .gatherPayloadsMaxTimeout(({ url }) => url === '/api/v2/citestcycle', payloads => {
+                  const events = payloads.flatMap(({ payload }) => payload.events)
+                  const tests = events.filter(event => event.type === 'test').map(event => event.content)
+                  assertAttemptToFixFailures(tests, testName)
+                })
+
+              let stdout = ''
+              childProcess = exec(
+                './node_modules/.bin/vitest run',
+                {
+                  cwd,
+                  env: {
+                    ...getCiVisAgentlessConfig(receiver.port),
+                    TEST_DIR: 'ci-visibility/vitest-tests/test-attempt-to-fix.mjs',
+                    NODE_OPTIONS: '--import dd-trace/register.js -r dd-trace/ci/init --no-warnings',
+                    SHOULD_ALWAYS_PASS: '1',
+                    LOG_ATF_HOOKS: '1',
+                    FAIL_AFTER_EACH: '1',
+                  },
+                }
+              )
+
+              childProcess.stdout?.on('data', (data) => { stdout += data })
+              childProcess.stderr?.on('data', (data) => { stdout += data })
+
+              const [[exitCode]] = await Promise.all([
+                once(childProcess, 'exit'),
+                once(childProcess.stdout, 'end'),
+                once(childProcess.stderr, 'end'),
+                eventsPromise,
+              ])
+
+              assert.strictEqual(exitCode, 1, stdout)
+              assert.strictEqual((stdout.match(/I am running/g) || []).length, 1, stdout)
+              assert.strictEqual((stdout.match(/ATF_BEFORE_EACH/g) || []).length, 1, stdout)
+              assert.strictEqual((stdout.match(/ATF_AFTER_EACH/g) || []).length, 1, stdout)
+            })
 
           it('preserves raw attempt statuses for quarantined attempt to fix tests', (done) => {
             receiver.setSettings({ test_management: { enabled: true, attempt_to_fix_retries: 3 } })

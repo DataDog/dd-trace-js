@@ -402,6 +402,9 @@ class CucumberPlugin extends CiPlugin {
       if (isAttemptToFixRetry) {
         span.setTag(TEST_IS_RETRY, 'true')
         span.setTag(TEST_RETRY_REASON, TEST_RETRY_REASON_TYPES.atf)
+      }
+
+      if (isAttemptToFix) {
         if (hasPassedAllRetries) {
           span.setTag(TEST_MANAGEMENT_ATTEMPT_TO_FIX_PASSED, 'true')
         } else if (hasFailedAttemptToFix) {

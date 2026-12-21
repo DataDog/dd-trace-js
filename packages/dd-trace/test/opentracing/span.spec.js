@@ -439,6 +439,15 @@ describe('Span', () => {
       assert.strictEqual(span.context().getTag('error.type'), undefined)
     })
 
+    it('should record the class name of an error subclass without its own name', () => {
+      span = new Span(tracer, processor, prioritySampler, { operationName: 'operation' })
+      class FooError extends Error {}
+
+      span.recordException(new FooError('boom'))
+
+      assert.strictEqual(span._events[0].attributes['exception.type'], 'FooError')
+    })
+
     it('should record exception objects without optional fields', () => {
       span = new Span(tracer, processor, prioritySampler, { operationName: 'operation' })
 
