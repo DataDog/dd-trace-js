@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict')
 
 const { channel } = require('dc-polyfill')
+const semver = require('semver')
 
 /**
  * Watch real rewrite/activation events, including the subscriber count at each activation.
@@ -29,8 +30,12 @@ function checkActivation (publication) {
       return subscribe.call(this, listener)
     }
   }
-  channel(publication).subscribe(({ moduleName, package: pkg, result, activate }) => {
-    if (moduleName === 'ai' || pkg === 'ai') rewrites.push(result ?? activate)
+  channel(publication).subscribe(({ moduleName, package: pkg, result, activate, version }) => {
+    if (moduleName !== 'ai' && pkg !== 'ai') return
+    // From 7.1.14 dist/index.js only re-exports the chunks that hold the instrumented functions,
+    // so it has nothing to rewrite and reports itself as unsupported.
+    if (result === 'unsupported' && semver.gte(version, '7.1.14')) return
+    rewrites.push(result ?? activate)
   })
   channel('dd-trace:instrumentation:load').subscribe(({ name }) => {
     if (name === 'ai') activations.push([...subscriptions])
