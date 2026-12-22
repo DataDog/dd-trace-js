@@ -21,8 +21,9 @@ const SPAN_NAME = 'aws.lambda'
 /**
  * Renders a load failure before a handler exists, separately from invocation instrumentation.
  * @param {InitFailure} failure Source error and metadata.
+ * @param {import('./facade').ShimConfig} [shimConfig] Shim-owned defaults and version.
  */
-async function reportInitFailure (failure) {
+async function reportInitFailure (failure, shimConfig) {
   if ((getEnvironmentVariable('DD_TRACE_ENABLED') ?? 'true').toLowerCase() === 'true') {
     const options = {
       tags: {
@@ -44,12 +45,12 @@ async function reportInitFailure (failure) {
     // SpanWrapper.finish supplies Date.now() explicitly, including for a zero-duration load failure.
     span.finish(Date.now())
   }
-  const config = getMetricsConfig()
+  const config = shimConfig ? shimConfig.getConfig() : getMetricsConfig()
   if (config.enhancedMetrics) {
     const listener = new MetricsListener(new KMSService(), config, tracer)
     // eslint-disable-next-line unicorn/no-useless-undefined -- Required event parameter; no invocation exists.
     await listener.onStartInvocation(undefined)
-    incrementErrorsMetric(listener, undefined, failure.datadogLambdaVersion)
+    incrementErrorsMetric(listener, undefined, shimConfig?.datadogLambdaVersion ?? failure.datadogLambdaVersion)
     await listener.onCompleteInvocation()
   }
 }

@@ -32,14 +32,18 @@ function withTimeoutMonitor (handler) {
  *
  * @param {Function} handler Customer handler or a monitor-only hook wrapper.
  * @param {Record<string, unknown>} [config] Per-handler overrides.
+ * @param {import('./facade').ShimConfig} [shimConfig] Shim-owned defaults and package version.
  * @returns {Function} Instrumented handler.
  */
-function wrapLambdaHandler (handler, config) {
+function wrapLambdaHandler (handler, config, shimConfig) {
   // Normalize the original so a hook-first call has the same completion boundary as facade-first.
   // forceWrap(raw) replaces its wrapper; explicitly force-wrapping a span wrapper still nests it.
   const originals = globalThis[Symbol.for('dd-trace')]?.lambda?.originals
   const { createMetricsLifecycle } = require('./metrics')
-  const wrapped = wrapHandler(originals?.get(handler) || handler, config, monitor, createMetricsLifecycle)
+  const createLifecycle = shimConfig
+    ? config => createMetricsLifecycle(config, shimConfig)
+    : createMetricsLifecycle
+  const wrapped = wrapHandler(originals?.get(handler) || handler, config, monitor, createLifecycle)
   require('./cold-start').initialize()
   return wrapped
 }
