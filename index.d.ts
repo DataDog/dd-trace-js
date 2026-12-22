@@ -764,6 +764,7 @@ declare namespace tracer {
     exporter?: {
       /**
        * Milliseconds a socket may take to connect before it is destroyed and the request is retried.
+       * Through an HTTPS proxy, this covers connecting to the proxy and opening the tunnel.
        * `0` disables the timeout, leaving connects to the operating system's timeout.
        * @default 0
        * @env DD_TRACE_AGENT_CONNECT_TIMEOUT_MS

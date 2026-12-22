@@ -2,9 +2,55 @@
 
 const { isIPv6 } = require('node:net')
 
+const { settings } = require('./settings')
+
 let defaultAgentKey
 let getProxyForUrl
 let proxyAgents
+let ProxyAgent
+
+/**
+ * Returns an HttpsProxyAgent that fails a proxy connection with a retriable ETIMEDOUT unless the proxy accepts the
+ * tunnel within the configured connect timeout. The proxy agent opens its own sockets, so the timeout in
+ * `agents.js` does not reach them.
+ */
+function getProxyAgentClass () {
+  if (ProxyAgent) return ProxyAgent
+
+  const { HttpsProxyAgent } = require('../../../../../vendor/dist/https-proxy-agent')
+
+  ProxyAgent = class ProxyAgent extends HttpsProxyAgent {
+    async connect (request, options) {
+      const timeoutMs = settings.connectTimeoutMs
+      if (!timeoutMs) return super.connect(request, options)
+
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), timeoutMs)
+      timer.unref?.()
+
+      // The socket to the proxy is created synchronously from `connectOpts` when `connect()` starts.
+      const { connectOpts } = this
+      this.connectOpts = { ...connectOpts, signal: controller.signal }
+      let connecting
+      try {
+        connecting = super.connect(request, options)
+      } finally {
+        this.connectOpts = connectOpts
+      }
+
+      try {
+        return await connecting
+      } catch (error) {
+        if (!controller.signal.aborted) throw error
+        throw Object.assign(new Error(`Connection timed out after ${timeoutMs}ms`), { code: 'ETIMEDOUT' })
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+  }
+
+  return ProxyAgent
+}
 
 /**
  * Selects a proxy agent for an HTTPS target while preserving the direct agent's pool boundaries.
@@ -39,7 +85,7 @@ function getHttpsProxyAgent (url, directAgent) {
 
   let agent = agents.get(proxyUrl)
   if (agent === undefined) {
-    const { HttpsProxyAgent } = require('../../../../../vendor/dist/https-proxy-agent')
+    const HttpsProxyAgent = getProxyAgentClass()
     const options = directAgent
       ? { keepAlive: directAgent.keepAlive, maxSockets: directAgent.maxSockets }
       : undefined
