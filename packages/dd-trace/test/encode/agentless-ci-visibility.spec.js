@@ -34,6 +34,7 @@ describe('agentless-ci-visibility-encode', () => {
   beforeEach(() => {
     logger = {
       debug: sinon.stub(),
+      error: sinon.stub(),
     }
     AgentlessCiVisibilityEncoder = proxyquire('../../src/encode/agentless-ci-visibility', {
       '../log': logger,
@@ -198,6 +199,131 @@ describe('agentless-ci-visibility-encode', () => {
     encoder._traceBytes.length = MAX_SIZE + 1
 
     assert.throws(() => encoder.makePayload(), OverflowError)
+  })
+
+  describe('payload size', () => {
+    const INTAKE_MAX_PAYLOAD_SIZE = 5 * 1024 * 1024
+    const INTAKE_SOFT_LIMIT = 2 * 1024 * 1024
+    const MAX_EVENT_SIZE = 2.5 * 1024 * 1024
+    // 512 of these fill the soft limit exactly.
+    const SMALL_EVENT_SIZE = INTAKE_SOFT_LIMIT / 512
+    const TAG_VALUE = 'a'.repeat(4000)
+
+    let payloads
+    let emptyPayloadSize
+
+    beforeEach(() => {
+      payloads = []
+      writer.flush = () => payloads.push(encoder.makePayload())
+      emptyPayloadSize = new AgentlessCiVisibilityEncoder({ flush () {} }, { tags: {} }).makePayload().length
+    })
+
+    function decode (payload) {
+      return msgpack.decode(payload, { useBigInt64: true })
+    }
+
+    function eventSize (span) {
+      const probe = new AgentlessCiVisibilityEncoder({ flush () {} }, { tags: {} })
+      probe.encode([span])
+      return probe.makePayload().length - emptyPayloadSize
+    }
+
+    /**
+     * Builds a span whose event encodes to exactly `size` bytes. Meta values are cut at
+     * MAX_META_VALUE_LENGTH_TEST_OPTIMIZATION characters, so the size comes from as many tags
+     * as fit, plus one whose value takes up the rest.
+     *
+     * @param {number} size
+     */
+    function spanOfEventSize (size) {
+      const span = { ...trace[0], meta: {} }
+      const baseSize = eventSize(span)
+      const tagSize = eventSize({ ...span, meta: { 'tag.00000': TAG_VALUE } }) - baseSize
+      const fillerOverhead = eventSize({ ...span, meta: { filler: 'b'.repeat(32) } }) - baseSize - 32
+      const tagCount = Math.floor((size - baseSize - fillerOverhead - 32) / tagSize)
+      for (let i = 0; i < tagCount; i++) {
+        span.meta[`tag.${String(i).padStart(5, '0')}`] = TAG_VALUE
+      }
+      span.meta.filler = 'b'.repeat(size - baseSize - tagCount * tagSize - fillerOverhead)
+      return span
+    }
+
+    function withSpanId (span, spanId) {
+      return { ...span, span_id: id(String(spanId), 10) }
+    }
+
+    it('flushes before an event that would start past the soft limit, splitting the trace', () => {
+      const small = spanOfEventSize(SMALL_EVENT_SIZE)
+      const spans = Array.from({ length: 1000 }, (_, i) => withSpanId(small, i + 1))
+
+      encoder.encode(spans)
+
+      // 512 events reach the soft limit without passing it, so the 513th still joins them.
+      assert.deepStrictEqual(payloads.map(payload => payload.length), [emptyPayloadSize + 513 * SMALL_EVENT_SIZE])
+      assert.strictEqual(encoder.count(), 487)
+
+      payloads.push(encoder.makePayload())
+      const decoded = payloads.map(decode)
+      assert.deepStrictEqual(decoded.map(({ events }) => events.length), [513, 487])
+      assert.deepStrictEqual(
+        decoded.flatMap(({ events }) => events.map(event => event.content.span_id.toString())),
+        spans.map(span => span.span_id.toString(10))
+      )
+      // The flush empties the string cache partway through the trace; later events encode from a fresh one.
+      for (const { metadata, events } of decoded) {
+        assert.strictEqual(metadata['*'].language, 'javascript')
+        assertObjectContains(events.at(-1), {
+          type: 'span',
+          content: { name: 'test', resource: 'test-r', service: 'test-s', meta: { filler: small.meta.filler } },
+        })
+      }
+    })
+
+    it('keeps an event at the per-event limit, with its payload still under the intake limit', () => {
+      const small = spanOfEventSize(SMALL_EVENT_SIZE)
+      const largest = spanOfEventSize(MAX_EVENT_SIZE)
+
+      encoder.encode([...Array.from({ length: 512 }, (_, i) => withSpanId(small, i + 1)), withSpanId(largest, 513)])
+
+      assert.deepStrictEqual(payloads.map(payload => payload.length), [
+        emptyPayloadSize + INTAKE_SOFT_LIMIT + MAX_EVENT_SIZE,
+      ])
+      assert.ok(payloads[0].length < INTAKE_MAX_PAYLOAD_SIZE)
+      const { events } = decode(payloads[0])
+      assert.strictEqual(events.length, 513)
+      assert.strictEqual(events[512].content.span_id.toString(), '513')
+      sinon.assert.notCalled(logger.error)
+    })
+
+    it('drops an event a byte over the per-event limit and keeps the rest of its trace', () => {
+      const small = spanOfEventSize(SMALL_EVENT_SIZE)
+
+      encoder.encode([
+        withSpanId(small, 1),
+        withSpanId(spanOfEventSize(MAX_EVENT_SIZE + 1), 2),
+        withSpanId(small, 3),
+      ])
+
+      assert.strictEqual(encoder.count(), 2)
+      const { events } = decode(encoder.makePayload())
+      assert.deepStrictEqual(events.map(event => event.content.span_id.toString()), ['1', '3'])
+      assert.strictEqual(payloads.length, 0)
+      sinon.assert.calledOnceWithExactly(
+        logger.error,
+        'Test Optimization dropped a %s event of %d bytes, over the %d byte limit for one event',
+        'span',
+        MAX_EVENT_SIZE + 1,
+        MAX_EVENT_SIZE
+      )
+    })
+
+    it('leaves nothing to send when every event of a trace is dropped', () => {
+      encoder.encode([spanOfEventSize(MAX_EVENT_SIZE + 1)])
+
+      assert.strictEqual(payloads.length, 0)
+      assert.strictEqual(encoder.count(), 0)
+      assert.strictEqual(encoder.makePayload().length, emptyPayloadSize)
+    })
   })
 
   it('should truncate name, service, type and resource when they are too long', () => {
